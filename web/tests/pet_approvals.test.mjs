@@ -120,3 +120,13 @@ test("only a valid recommendation is selected, labeled and explained", () => {
     assert.doesNotMatch(render(invalid), /Pet recommendation|Should stay hidden|\bselected\b/);
   }
 });
+
+test("pending approvals with no usable resolution time keep waiting", async () => {
+  const {petApprovalWaitingMinutes} = await import("../build/pet_approvals.js");
+  const created_at = "2026-11-27T09:00:00Z";
+  const now = Date.parse("2026-11-27T12:40:00Z");
+  for (const resolved_at of ["0001-01-01T00:00:00Z", "", "invalid", undefined]) {
+    assert.equal(petApprovalWaitingMinutes({id: "pending", status: "pending", created_at, resolved_at}, now), 220, String(resolved_at));
+  }
+  assert.equal(petApprovalWaitingMinutes({id: "approved", status: "approved", created_at, resolved_at: "2026-11-27T10:15:00Z"}, now), 75);
+});

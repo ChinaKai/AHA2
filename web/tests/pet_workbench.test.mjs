@@ -805,8 +805,8 @@ test("workbench keeps approval and worklog paging for the Records groups", async
   // is the overview's "for you" list).
   assert.match(main, /let petApprovalStatusFilter[^=]*= "all";/);
   assert.match(main, /let petApprovalFilter: [^=]+= "all";/);
-  assert.match(main, /let approvalLimit = 10;/);
-  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 10, PET_APPROVAL_MAX_LIMIT\)/);
+  assert.match(main, /let approvalLimit = 30;/);
+  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 30, PET_APPROVAL_MAX_LIMIT\)/);
   assert.match(main, /let worklogLimit = 30;/);
   assert.match(main, /else worklogLimit \+= 30;/);
   assert.match(main, /renderPetApprovalLoadMore\(page, loadingMore === "approval", t, icon\("spinner", true\), capped\)/);
@@ -978,7 +978,7 @@ test("document editors share one attribute and the approval footer caps at 200",
   assert.match(loader, /const section = button\.dataset\.petDocSection \|\| binding\.section \|\| ""/);
   assert.match(loader, /details\.open = true/);
   assert.match(loader, /textarea\.focus\(\)/);
-  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 10, PET_APPROVAL_MAX_LIMIT\)/);
+  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 30, PET_APPROVAL_MAX_LIMIT\)/);
   assert.match(main, /if \(loadingMore !== kind\) return;/);
   assert.match(approvals, /petWorkbench\.pendingFirstHint/);
 });
@@ -1809,8 +1809,8 @@ test("the records tab reads its data only when opened and keeps the copy in the 
   const i18n = await readFile(resolve(root, "web/src/i18n.ts"), "utf8");
   assert.match(main, /api\.petWorkbenchInsights\(controller\.signal, \{records: true\}\)/);
   assert.match(main, /loadRecordsData\(deskModule\);/);
-  assert.match(main, /if \(!needsRecordsData\(\)\) \{\s*recordsController\?\.abort\(\);/);
-  assert.match(main, /if \(!body\.isConnected \|\| petWorkbenchPageKeeper\.binding !== binding \|\| !needsRecordsData\(\)\) return;/);
+  assert.match(main, /if \(active !== "records"\) clearRecordsData\(\);/);
+  assert.match(main, /if \(!body\.isConnected \|\| petWorkbenchPageKeeper\.binding !== binding \|\| active !== "records"\) return;/);
   assert.doesNotMatch(i18n, /petWorkbench\.records\./, "records copy is not in the first-screen catalog");
 });
 
@@ -1950,7 +1950,7 @@ test("approval history lists the most recently settled first", async () => {
   const {sortPetApprovalHistory} = await import("../build/pet_desk.js");
   const items = [
     {id: "old", status: "approved", created_at: "2026-11-20T00:00:00Z", resolved_at: "2026-11-20T01:00:00Z"},
-    {id: "pending", status: "pending", created_at: "2026-11-25T00:00:00Z"},
+    {id: "pending", status: "pending", created_at: "2026-11-25T00:00:00Z", resolved_at: "0001-01-01T00:00:00Z"},
     {id: "late", status: "rejected", created_at: "2026-11-19T00:00:00Z", resolved_at: "2026-11-26T00:00:00Z"},
     {id: "bad", status: "cancelled", created_at: "not a time"},
   ];
@@ -2088,23 +2088,6 @@ test("both overview fallbacks keep the same three groups, even with recent data"
         ["follows", "unfollowed", "ignored"]);
       assert.doesNotMatch(html, /id="pet-overview-recent"|\b0 stalled/);
     }
-  } finally {
-    i18n.applyLocale("zh-CN");
-  }
-});
-
-test("a finished task keeps its watch buttons unless it has no choice yet", async () => {
-  const i18n = await deskCatalog("en-US");
-  try {
-    const recent = ["followed", "ignored", "unfollowed"].map(state =>
-      ({task_id: "t-" + state, task_code: "task-" + state, title: "Failed run", status: "failed", state, last_active: "2026-11-26T01:45:00Z"}));
-    const html = renderPetRecords([], [], {translate: i18n.t, emptyCore: "Empty", emptyWorklog: "Empty", tasks: deskOptions(i18n, {recent, recent_total: 3})});
-    const buttons = id => [...html.matchAll(new RegExp(`<button type="button" data-pet-watch-[a-z]+(?:="(?:true|false)")? data-pet-watch-task="${id}"( disabled)?>`, "g"))].map(match => Boolean(match[1]));
-    // The server refuses only a finished task with no row; a followed or
-    // ignored one still moves between the three states.
-    assert.deepEqual(buttons("t-followed"), [false, false]);
-    assert.deepEqual(buttons("t-ignored"), [false, false]);
-    assert.deepEqual(buttons("t-unfollowed"), [true, true]);
   } finally {
     i18n.applyLocale("zh-CN");
   }
@@ -2253,4 +2236,55 @@ test("the progress footer uses the same weekly counts and preserves wait and err
   assert.match(html, /<p class="pet-week-extras">想法 1 条 · 这 7 天用了 50,000 Token<\/p>/);
   assert.match(html, /<header>[^]*?pet-desk-insights-range[^]*?<\/header>/);
   assert.doesNotMatch(renderPetInsightsBody({...value,wakes:{...value.wakes,token_scope:"cumulative"}}, options), /Token/);
+});
+
+test("records format ledger entries while preserving groups and prose", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const content = "# Loops\n## Work\nFormat: state | task | detail\n- waiting | 2026-09-03 | Windows setup | Wait for results | Not deployed\n- open | Local docs | <script>test</script>\n  - indented material\n## Later\n- next | Archive drafts | Follow up";
+    const html = renderPetRecords([{name: "loops.md", content}], [], {group:"promises", translate:i18n.t, emptyCore:"Empty", emptyWorklog:"Empty"});
+    assert.match(html, /<h5 data-i18n-ignore>Work<\/h5>[\s\S]*Format: state \| task \| detail[\s\S]*<strong data-i18n-ignore>Windows setup<\/strong><time datetime="2026-09-03"/);
+    assert.match(html, /Wait for results · Not deployed[\s\S]*<strong data-i18n-ignore>Local docs<\/strong>[\s\S]*&lt;script&gt;test[\s\S]*  - indented material[\s\S]*>Later<\/h5>/);
+    assert.doesNotMatch(html, /<script>/);
+    assert.equal((html.match(/<li class="pet-ledger-entry">/g) || []).length, 3);
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("record Markdown creates semantic markup without executable HTML or links", async () => {
+  const i18n = await deskCatalog("en-US");
+  const content = "# Heading\n\n## Section\n\n- **Summary**: `cmd`\n\n<script>test</script> <img src=x onerror=test()> [JS](javascript:alert(1)) [Data](data:text/html,probe) [Safe](https://example.com)";
+  try {
+    for (const group of ["worklog", "judgment"]) {
+      const html = renderPetRecords([{name:"identity.md",content}], [{date:"2026-11-27",content}],
+        {group, translate:i18n.t, emptyCore:"Empty", emptyWorklog:"Empty"});
+      assert.match(html, /<h1>Heading<\/h1><h2>Section<\/h2><ul><li><strong>Summary<\/strong>: <code>cmd<\/code>/);
+      assert.match(html, /&lt;script&gt;test&lt;\/script&gt; &lt;img src=x onerror=test\(\)&gt; JS Data <a href="https:\/\/example.com"/);
+      assert.doesNotMatch(html, /<script>|<img |href="(?:javascript|data):/);
+    }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("recent activity shows watch buttons only when a state can change", async () => {
+  const i18n = await deskCatalog("en-US");
+  const title = "Recent task";
+  const cases = [
+    ["completed", "unfollowed", 0], ["failed", "unfollowed", 0], ["cancelled", "unfollowed", 0],
+    ["completed", "followed", 2], ["failed", "ignored", 2], ["waiting_user", "unfollowed", 2],
+  ];
+  try {
+    for (const [status,state,count] of cases) {
+      const recent = [{task_id:"t-1", task_code:"task-1", title, status, state, last_active:"2026-11-27T12:00:00Z"}];
+      const html = renderPetRecords([], [], {group:"tasks", translate:i18n.t, emptyCore:"Empty", emptyWorklog:"Empty",
+        tasks:{...deskOptions(i18n, {recent, recent_total:1})}});
+      assert.equal((html.match(/data-pet-watch-task="t-1"/g) || []).length, count, status + " + " + state);
+      assert.match(html, /data-pet-overview-task="t-1"/);
+      assert.doesNotMatch(html, /<button[^>]* disabled/);
+    }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
 });

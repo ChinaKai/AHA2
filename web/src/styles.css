@@ -3002,7 +3002,6 @@ dialog.agent-config-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) 
 @media (prefers-reduced-motion: reduce) { .assistant-pet.thinking .assistant-thinking b { animation: pet-question 1.15s ease-in-out infinite !important; } }
 
 .pet-doc-entry { border: 1px solid var(--color-border); border-radius: var(--radius-card); padding: var(--space-2) var(--space-3); min-width: 0; }
-.pet-doc-entry pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; font: inherit; color: var(--muted); }
 
 .pet-workbench-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .pet-workbench-tabs button { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
@@ -4341,6 +4340,17 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-record-picker { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-bottom: var(--space-2); }
 .pet-record-document > header { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; }
 .pet-record-document h4 { margin: 0; font-size: var(--font-size-14); overflow-wrap: anywhere; }
+.pet-document-markdown, .pet-record-ledger { margin-top: var(--space-2); overflow-wrap: anywhere; }
+:is(.pet-record-document, .pet-settings-inspect) .pet-document-markdown :is(h1,h2,h3,h4,h5,h6) { font-size: var(--font-size-13); }
+.pet-record-ledger { display: grid; gap: var(--space-2); }
+.pet-record-ledger :is(ul,h5,p) { margin: 0; }
+.pet-record-ledger h5 { color: var(--color-text); font-size: var(--font-size-13); }
+.pet-record-ledger ul { padding: 0; list-style: none; }
+.pet-record-ledger .pet-ledger-entry { border-bottom: 1px solid var(--color-border-subtle); padding-block: var(--space-1); }
+.pet-record-ledger-prose { white-space: pre-wrap; color: var(--color-text-muted); }
+.pet-record-ledger .pet-ledger-detail:not(.expanded) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.pet-record-ledger-toggle { min-height: 0; padding: 0; border: 0; background: none; color: var(--color-accent-ink); font-size: var(--font-size-12); }
+.pet-record-ledger-toggle[hidden] { display: none; }
 .pet-record-promises, .pet-record-worklog-layout { display: grid; gap: var(--space-2); align-items: start; }
 .pet-record-promises { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .pet-record-worklog-layout { grid-template-columns: auto minmax(0, 1fr); }
@@ -4351,6 +4361,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-recent-table :is(th, td):nth-child(3) { width: 17%; }
 .pet-recent-table :is(th, td):nth-child(4) { width: 10%; }
 .pet-recent-table :is(th, td):last-child { width: max(23%, 232px); }
+.pet-recent-table tbody :is(th, td) { padding-block: var(--space-1); vertical-align: middle; }
+.pet-recent-table .pet-watch-row-actions button { min-height: 28px; padding-block: var(--space-1); }
 [data-pet-record-knowledge] { display: grid; gap: var(--space-2); }
 .pet-record-knowledge-summary { color: var(--color-text-muted); font-size: var(--font-size-13); }
 

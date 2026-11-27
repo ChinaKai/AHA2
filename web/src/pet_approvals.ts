@@ -188,13 +188,24 @@ export function petApprovalDurationText(minutes: number, translate: PetApprovalT
     : translate("petWorkbench.waitDaysOnly", {days: String(days)});
 }
 
+const zeroApprovalTime = Date.parse("0001-01-01T00:00:00Z");
+
+export function petApprovalResolvedTime(value: string | undefined): number | undefined {
+  const time = Date.parse(value || "");
+  return Number.isFinite(time) && time !== zeroApprovalTime ? time : undefined;
+}
+
+export function petApprovalActivityTime(item: Pick<PetApprovalLike, "created_at" | "resolved_at">): number {
+  return petApprovalResolvedTime(item.resolved_at) ?? (Date.parse(item.created_at || "") || 0);
+}
+
 // Waiting time is measured from creation until resolution; a pending row keeps
 // growing with the reference clock. Clock skew or a bad timestamp renders as
 // zero instead of NaN.
 export function petApprovalWaitingMinutes(item: PetApprovalLike, now = Date.now()): number | null {
   const start = Date.parse(String(item.created_at || ""));
   if (!Number.isFinite(start)) return null;
-  const end = item.resolved_at ? Date.parse(String(item.resolved_at)) : now;
+  const end = petApprovalResolvedTime(item.resolved_at) ?? now;
   if (!Number.isFinite(end)) return null;
   return Math.max(0, Math.floor((end - start) / 60_000));
 }
@@ -225,7 +236,7 @@ export function sortPetApprovals<T extends PetApprovalLike>(items: T[]): T[] {
     if (leftRank < 2) {
       return time(left.created_at) - time(right.created_at);
     }
-    return time(right.resolved_at || right.created_at) - time(left.resolved_at || left.created_at);
+    return petApprovalActivityTime(right) - petApprovalActivityTime(left);
   });
 }
 

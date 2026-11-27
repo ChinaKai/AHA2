@@ -9955,7 +9955,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
   let loadError = "";
   // The approval history pages 10 rows at a time; the worklog keeps its
   // existing 30-row page.
-  let approvalLimit = 10;
+  let approvalLimit = 30;
   let worklogLimit = 30;
   let loadingMore: "approval" | "worklog" | null = null;
   let approvalRefreshQueued = false;
@@ -10009,7 +10009,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
       // A full load (document save, retry) may already be in flight; folding a
       // bigger limit into it is impossible, so wait for the next click.
       if (loadingMore || loader.busy()) return;
-      if (kind === "approval") approvalLimit = Math.min(approvalLimit + 10, PET_APPROVAL_MAX_LIMIT);
+      if (kind === "approval") approvalLimit = Math.min(approvalLimit + 30, PET_APPROVAL_MAX_LIMIT);
       else worklogLimit += 30;
       loadingMore = kind;
       // Repaint so the button shows the same disabled/spinner state as the
@@ -10089,9 +10089,12 @@ async function bindPetWorkbenchPage(): Promise<void> {
   // live nodes of the current binding, and a finished result is reused.
   let recordsData: PetInsights | null | undefined;
   let recordsController: AbortController | null = null;
-  const needsRecordsData = () => active === "records" && ["corrections", "promises", "knowledge"].includes(petRecordsGroup);
+  const clearRecordsData = () => {
+    recordsController?.abort();
+    recordsController = null;
+    recordsData = undefined;
+  };
   const loadRecordsData = (module: PetDeskModule): void => {
-    if (!needsRecordsData()) return;
     const paint = (value: PetInsights | null) => {
       const knowledge = body.querySelector<HTMLElement>("[data-pet-record-knowledge]");
       const corrections = body.querySelector<HTMLElement>("[data-pet-record-corrections]");
@@ -10122,8 +10125,8 @@ async function bindPetWorkbenchPage(): Promise<void> {
         window.clearTimeout(timer);
         if (recordsController !== controller) return;
         recordsController = null;
-        if (!body.isConnected || petWorkbenchPageKeeper.binding !== binding || !needsRecordsData()) return;
-        if (value) recordsData = value;
+        if (!body.isConnected || petWorkbenchPageKeeper.binding !== binding || active !== "records") return;
+        recordsData = value;
         paint(value);
       });
   };
@@ -10214,7 +10217,10 @@ async function bindPetWorkbenchPage(): Promise<void> {
       });
   };
 
+  let disposeRecordLedger: (() => void) | undefined;
   const renderTab = () => {
+    disposeRecordLedger?.();
+    disposeRecordLedger = undefined;
     active = mapPetWorkbenchTab(active);
     if (active !== "overview") {
       insightsController?.abort();
@@ -10222,10 +10228,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
       // Records and settings do not refresh on a timer.
       deskRefresher?.stop();
     }
-    if (!needsRecordsData()) {
-      recordsController?.abort();
-      recordsController = null;
-    }
+    if (active !== "records") clearRecordsData();
     body.closest(".pet-workbench-page")?.setAttribute("data-pet-workbench-active", active);
     tabs.forEach(tab => {
       const selected = tab.dataset.petWorkbenchTab === active;
@@ -10333,13 +10336,14 @@ async function bindPetWorkbenchPage(): Promise<void> {
       deskModule.bindPetDocEditorButtons(body, {
         translate: t,
         save: (section, name, content) => api.savePetWorkbenchDocument(section, name, content),
-        reload: load,
+        reload: () => { clearRecordsData(); return load(); },
         cancel: renderTab,
       });
       bindOverviewActions();
       bindPetWatchActions();
       bindWorkbenchLifecycle(deskModule, "records");
       bindRecordToc();
+      disposeRecordLedger = deskModule.bindPetRecordLedger(body, t);
       loadRecordsData(deskModule);
       // The approval history group: the old approvals tab's filters and
       // paging, inside the records tab.
@@ -10382,12 +10386,10 @@ async function bindPetWorkbenchPage(): Promise<void> {
       loadingMore = null;
       fetchedAt = Date.now();
       refreshFailed = false;
-      // A full reload (save, retry, tab entry) re-reads the last 7 days and
-      // the records data too. A background overview refresh re-reads the
-      // week at most once a minute.
+      // A full reload re-reads the week. A background overview refresh
+      // re-reads it at most once a minute.
       const minimum = petDeskPage.loaded()?.PET_DESK_REFRESH.insightsMinMs ?? 0;
       if (!backgroundRead || Date.now() - insightsReadAt >= minimum) insights = undefined;
-      recordsData = undefined;
       void refreshPetPendingApprovalCount();
       if (active === "overview" || (active === "records" && petRecordsGroup === "tasks")) repaintOverviewKeepingState();
       else renderTab();
@@ -10422,8 +10424,8 @@ async function bindPetWorkbenchPage(): Promise<void> {
     }
     insightsController?.abort();
     insightsController = null;
-    recordsController?.abort();
-    recordsController = null;
+    clearRecordsData();
+    disposeRecordLedger?.();
     loader.dispose();
   }};
   binding = petWorkbenchPageKeeper.adopt(body, body.closest<HTMLElement>(".pet-workbench-page"), pageRequests, active);
@@ -10465,6 +10467,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
   // an in-flight request queues exactly one follow-up so a commit that landed
   // after the read is not missed.
   const refreshApprovals = (): void => {
+    if (active === "records") clearRecordsData();
     if (loader.busy()) {
       // The in-flight request may have read the database before this event's
       // commit; attach one follow-up instead of dropping the event.

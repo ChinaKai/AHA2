@@ -6,7 +6,8 @@
 // which the shell needs before this chunk arrives.
 import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetKnowledgeHealth, PetKnowledgePending, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
 import {currentLocale} from "./i18n.js";
-import {petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
+import {renderMarkdown} from "./markdown.js";
+import {petApprovalActivityTime, petApprovalResolvedTime, petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
 import type {PetRecordGroup} from "./pet_workbench.js";
 import {petWatchActionKeys} from "./ui_helpers.js";
 
@@ -61,8 +62,9 @@ export function bindPetDocEditorButtons(root: ParentNode, binding: PetDocEditorB
       event.preventDefault();
       event.stopPropagation();
       const details = button.closest("details");
-      const pre = (details ?? button.closest(".pet-doc-entry"))?.querySelector<HTMLElement>("pre");
-      if (!pre) return;
+      const entry = details ?? button.closest(".pet-doc-entry");
+      const content = entry?.querySelector<HTMLElement>("[data-pet-doc-source]") ?? entry?.querySelector<HTMLElement>("pre");
+      if (!content) return;
       if (details) details.open = true;
       const name = button.dataset.petDocName || "";
       // The merged records tab renders core and worklog entries in one body,
@@ -72,7 +74,8 @@ export function bindPetDocEditorButtons(root: ParentNode, binding: PetDocEditorB
       const editor = document.createElement("div");
       editor.className = "pet-doc-editor";
       const textarea = document.createElement("textarea");
-      textarea.value = pre.textContent || "";
+      const raw = content.dataset.petDocSource;
+      textarea.value = raw === undefined ? content.textContent || "" : JSON.parse(raw);
       textarea.ariaLabel = name;
       textarea.rows = Math.max(8, Math.min(24, textarea.value.split("\n").length + 2));
       const actions = document.createElement("div");
@@ -86,7 +89,7 @@ export function bindPetDocEditorButtons(root: ParentNode, binding: PetDocEditorB
       cancel.textContent = binding.translate("common.cancel");
       actions.append(save, cancel);
       editor.append(textarea, actions);
-      pre.replaceWith(editor);
+      content.replaceWith(editor);
       button.remove();
       textarea.focus();
       cancel.addEventListener("click", binding.cancel);
@@ -317,24 +320,20 @@ function renderLegacyPetOverview(options: PetOverviewOptions): string {
 
   const watched = watches.filter(item => petWatchState(item) === "followed");
 
-  const activities: Array<{time: string; html: string}> = [];
+  const activities: Array<{time: number; html: string}> = [];
   for (const item of approvals) {
     activities.push({
-      time: item.resolved_at || item.created_at || "",
+      time: petApprovalActivityTime(item),
       html: `<button type="button" class="pet-overview-activity" data-pet-approval-open="${escapeHTML(item.id)}"><span class="pet-overview-activity-kind">${escapeHTML(translate("petWorkbench.overviewApprovalKind"))}</span><strong>${escapeHTML(item.title || "")}</strong><small>${escapeHTML(options.formatTime(item.created_at || ""))}</small></button>`,
     });
   }
   for (const item of watched) {
     activities.push({
-      time: item.updated_at || "",
+      time: Date.parse(item.updated_at || "") || 0,
       html: `<button type="button" class="pet-overview-activity" data-pet-task-lifecycle="${escapeHTML(item.task_id)}"><span class="pet-overview-activity-kind">${escapeHTML(translate("petWorkbench.overviewTaskKind"))}</span><strong data-i18n-ignore>${escapeHTML(item.title || item.task_id)}</strong><small>${escapeHTML(options.formatTime(item.updated_at || ""))}</small></button>`,
     });
   }
-  activities.sort((left, right) => {
-    const leftTime = Date.parse(left.time) || 0;
-    const rightTime = Date.parse(right.time) || 0;
-    return rightTime - leftTime;
-  });
+  activities.sort((left, right) => right.time - left.time);
   const recent = activities.length
     ? activities.slice(0, 5).map(item => item.html).join("")
     : `<div class="field-help">${escapeHTML(translate("petWorkbench.overviewEmptyActivity"))}</div>`;
@@ -1287,12 +1286,79 @@ export function sortPetWorklog<T extends {date?: string}>(entries: T[]): T[] {
   return [...entries].sort((left, right) => String(right.date || "").localeCompare(String(left.date || "")));
 }
 
+function renderRecordLedger(content: string): string {
+  const blocks: string[] = [];
+  let entries: string[] = [];
+  let prose: string[] = [];
+  const flushEntries = () => {
+    if (entries.length) blocks.push(`<ul>${entries.join("")}</ul>`);
+    entries = [];
+  };
+  const flushProse = () => {
+    if (prose.some(line => line.trim())) blocks.push(deskText(prose.join("\n").trimEnd(), "p", "pet-record-ledger-prose"));
+    prose = [];
+  };
+  for (const line of content.split(/\r?\n/)) {
+    const heading = line.match(/^#{1,6}\s+(.+?)\s*$/);
+    if (heading) {
+      flushEntries();
+      flushProse();
+      blocks.push(deskText(heading[1], "h5"));
+      continue;
+    }
+    const entry = line === line.trim() ? line.match(/^[-*] (.+)$/)?.[1] : undefined;
+    const status = entry?.split("|", 1)[0].trim().replace(/^\[+|\]+$/g, "").trim() ?? "";
+    if (entry && /^[\p{L}_-]{1,16}$/u.test(status) && parsePetLedgerLine(entry)) {
+      flushProse();
+      entries.push(renderPetLedgerLine(entry));
+    } else {
+      flushEntries();
+      if (prose.length || line.trim()) prose.push(line);
+    }
+  }
+  flushEntries();
+  flushProse();
+  return blocks.join("");
+}
+
+export function bindPetRecordLedger(root: ParentNode, translate: Translate): () => void {
+  const details = root.querySelectorAll<HTMLElement>(".pet-record-ledger .pet-ledger-detail");
+  if (!details.length) return () => {};
+  const buttons = new Map<Element, HTMLButtonElement>();
+  const observer = new ResizeObserver(entries => {
+    for (const {target} of entries) {
+      const button = buttons.get(target);
+      if (button?.getAttribute("aria-expanded") === "false") button.hidden = target.scrollHeight <= target.clientHeight + 1;
+    }
+  });
+  const labels = petRecordsText(translate);
+  details.forEach((detail, index) => {
+    detail.id = `pet-record-ledger-detail-${index}`;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "pet-record-ledger-toggle";
+    button.hidden = true;
+    button.setAttribute("aria-controls", detail.id);
+    const setExpanded = (open: boolean) => {
+      button.setAttribute("aria-expanded", String(open));
+      button.textContent = labels(open ? "petWorkbench.records.ledgerCollapse" : "petWorkbench.records.ledgerExpand");
+      detail.classList.toggle("expanded", open);
+    };
+    setExpanded(false);
+    button.addEventListener("click", () => setExpanded(button.getAttribute("aria-expanded") !== "true"));
+    detail.after(button);
+    buttons.set(detail, button);
+    observer.observe(detail);
+  });
+  return () => observer.disconnect();
+}
+
 function renderRecordDocument(name: string, content: string, section: "core" | "worklog", translate: Translate, ledger = false): string {
   const counts = ledger ? `<span data-pet-ledger-counts="${escapeHTML(name)}">${escapeHTML(translate("common.loading"))}</span>` : "";
   const filename = section === "worklog" ? name + ".md" : name;
   return `<section class="pet-doc-entry pet-record-document"><header><h4>${deskText(name)}</h4>${counts}
     <button type="button" class="pet-doc-edit" data-pet-doc-edit data-pet-doc-section="${section}" data-pet-doc-name="${escapeHTML(filename)}">${escapeHTML(translate("common.edit"))}</button>
-    </header><pre data-i18n-ignore>${escapeHTML(content)}</pre></section>`;
+    </header><div class="${ledger ? "pet-record-ledger" : "pet-document-markdown markdown-body"}" data-pet-doc-source="${escapeHTML(JSON.stringify(content))}" data-i18n-ignore>${ledger ? renderRecordLedger(content) : renderMarkdown(content)}</div></section>`;
 }
 
 const PET_RECORD_JUDGMENT = ["identity.md", "principles.md", "changes.md"];
@@ -1330,7 +1396,7 @@ function renderRecentActivity(options: PetOverviewOptions): string {
         <td>${escapeHTML(watchCopy(state))}</td>
         <td><div class="pet-watch-row-actions">
           <button type="button" data-pet-overview-task="${id}">${escapeHTML(options.translate("petWorkbench.openTask"))}</button>
-          ${watchActionButtons(item.task_id, state, options.translate, terminal)}
+          ${terminal && state === "unfollowed" ? "" : watchActionButtons(item.task_id, state, options.translate)}
         </div></td>
       </tr>`;
     }).join("")}</tbody></table>
@@ -1453,6 +1519,8 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "approvalsEmpty": "还没有审批记录。",
     "promises": "它答应的事",
     "promisesIntro": "宠物记下的未闭环事项和自己的议程，标题旁是各状态的条数。",
+    "ledgerExpand": "展开说明",
+    "ledgerCollapse": "收起说明",
     "ledgerEmpty": "没有条目",
     "ledgerUnavailable": "暂时读不到状态计数。",
     "worklog": "它做过的事",
@@ -1508,6 +1576,8 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "approvalsEmpty": "No approvals yet.",
     "promises": "What it promised",
     "promisesIntro": "The pet's open loops and its own agenda, with the count per status next to each title.",
+    "ledgerExpand": "Expand details",
+    "ledgerCollapse": "Collapse details",
     "ledgerEmpty": "no entries",
     "ledgerUnavailable": "Status counts are not available right now.",
     "worklog": "What it did",
@@ -1547,11 +1617,7 @@ export function petRecordsText(translate: Translate): Translate {
 // executing rows sort by when they were created, resolved rows by when they
 // were resolved. The input array is not touched.
 export function sortPetApprovalHistory<T extends {status?: string; created_at?: string; resolved_at?: string}>(items: T[]): T[] {
-  const time = (item: T): number => {
-    const parsed = Date.parse(String(item.resolved_at || item.created_at || ""));
-    return Number.isFinite(parsed) ? parsed : 0;
-  };
-  return [...items].sort((left, right) => time(right) - time(left));
+  return [...items].sort((left, right) => petApprovalActivityTime(right) - petApprovalActivityTime(left));
 }
 
 export interface PetApprovalHistoryOptions {
@@ -1575,7 +1641,7 @@ export function renderPetApprovalHistory(items: PetApproval[], options: PetAppro
     const pending = item.status === "pending" || item.status === "executing";
     const minutes = petApprovalWaitingMinutes(item, options.now);
     const duration = pending ? petApprovalWaitingText(item, options.now, translate) :
-      item.resolved_at && minutes !== null ? petApprovalDurationText(minutes, translate) : "";
+      petApprovalResolvedTime(item.resolved_at) !== undefined && minutes !== null ? petApprovalDurationText(minutes, translate) : "";
     const decision = item.decision_reason || (item.kind === "owner_decision" && item.status === "approved" ? item.resolution : undefined);
     return `<tr data-pet-record-approval-row>
       <td>${deskText(options.formatTime?.(item.created_at) ?? item.created_at)}</td>
