@@ -13,7 +13,7 @@ const root = resolve(import.meta.dirname, "..");
 function mediaBlocks(css, query) {
   // Match the entire condition so a compound query with the same opening
   // clause does not stand in for this breakpoint.
-  const marker = `@media (${query}) {`;
+  const marker = `@container ui-viewport (${query}) {`;
   const blocks = [];
   let from = 0;
   for (;;) {
@@ -179,7 +179,7 @@ test("the old seven-column desktop contract is gone", async () => {
   assert.doesNotMatch(css, /models-table th:nth-child\(5\)/);
   assert.doesNotMatch(css, /models-table th:nth-child\(6\)/);
   assert.doesNotMatch(css, /models-table td:nth-child\(5\)/);
-  assert.doesNotMatch(css, /@media \(max-width: 1500px\)/);
+  assert.doesNotMatch(css, /@container ui-viewport \(max-width: 1500px\)/);
   assert.doesNotMatch(css, /grid-template-columns: minmax\(260px,1fr\) minmax\(760px/);
 });
 

@@ -1,3 +1,4 @@
+import {layoutPixels, layoutRect, layoutViewportHeight} from "./ui_helpers.js";
 // Lazy chunk for the Task shared-control "内置浏览器" mode. The targets
 // popover only renders the compact profile/attach form (`selector`); the tab
 // strip, address bar, bookmark bar and read-only preview live in the main
@@ -705,7 +706,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const placeControlSink = (sink: HTMLTextAreaElement): void => {
-    const rect = sink.parentElement?.getBoundingClientRect();
+    const rect = sink.parentElement ? layoutRect(sink.parentElement) : null;
     if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const left = Math.max(0, Math.min(rect.width - 2, controlLastPointer.rx * rect.width - 1));
     const top = Math.max(0, Math.min(rect.height - 4, controlLastPointer.ry * rect.height - 2));
@@ -1122,7 +1123,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         }
         return;
       }
-      const distance = Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY);
+      const distance = layoutPixels(Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY));
       // A hand click wobbles a few pixels; only a deliberate move becomes a drag.
       if (distance > 8) gesture.moved = true;
       if (gesture.pointerType === "touch") {
@@ -1160,7 +1161,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           flushControlWheel();
           return;
         }
-        const distance = Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY);
+        const distance = layoutPixels(Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY));
         if (!startPoint || distance > 12) return;
         if (Date.now() - gesture.startedAt >= 500) {
           // Long press is the touch equivalent of the right mouse button.
@@ -1560,11 +1561,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     let anchor: HTMLElement | null = null;
     if (state.bookmarksMenu === "folder") anchor = visibleFolderChip(state.bookmarksMenuFolder);
     anchor = anchor || container.querySelector<HTMLElement>("#desktop-browser-bookmarks-more");
-    const barRect = bar.getBoundingClientRect();
+    const barRect = layoutRect(bar);
     const style = getComputedStyle(bar);
     const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0;
     const borderTop = Number.parseFloat(style.borderTopWidth) || 0;
-    const anchorRect = anchor?.getBoundingClientRect();
+    const anchorRect = anchor ? layoutRect(anchor) : null;
     // Absolute children are positioned from the bar's padding box.
     const maxLeft = Math.max(0, bar.clientWidth - menu.offsetWidth);
     const desiredLeft = anchorRect && anchorRect.width
@@ -1578,11 +1579,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     // available space wins over the CSS preferred height; a very short window
     // gets a short, internally scrollable menu instead of a 96px minimum that
     // overflows.
-    const panelRect = container.getBoundingClientRect();
-    const viewportBottom = Math.min(window.innerHeight, panelRect.bottom) - 8;
-    const menuRect = menu.getBoundingClientRect();
+    const panelRect = layoutRect(container);
+    const viewportBottom = Math.min(layoutViewportHeight(), panelRect.bottom) - 8;
+    const menuRect = layoutRect(menu);
     const available = Math.max(0, viewportBottom - menuRect.top);
-    const preferred = Math.min(window.innerHeight * 0.45, 320);
+    const preferred = Math.min(layoutViewportHeight() * 0.45, 320);
     menu.style.maxHeight = `${Math.max(0, Math.floor(Math.min(available, preferred)))}px`;
   };
 

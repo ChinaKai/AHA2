@@ -895,9 +895,7 @@ try {
   assert.equal(await failPage.locator("#pet-workbench-body .pet-desk").count(), 1, "the desk stays on screen");
   await failPage.close();
 
-  // Round 4, item 6: entering the workbench folds the sidebar to the icon
-  // rail (no task band); leaving restores the full sidebar with the width the
-  // owner dragged and the notes' state. Phones keep the bottom navigation.
+  // Step 6: each tab shares the full sidebar, including the saved width.
   const railPage = await browser.newPage({viewport: {width: 1440, height: 900}, locale: "en-US"});
   railPage.on("pageerror", error => errors.push(error.message));
   await railPage.addInitScript(() => {
@@ -923,17 +921,17 @@ try {
     };
   });
   let rail = await shellState();
-  assert.deepEqual([rail.rail, rail.task, rail.width, rail.resizer, rail.band, rail.memo, rail.labels], [true, false, 64, false, false, false, false], `the workbench shows the icon rail: ${JSON.stringify(rail)}`);
+  assert.deepEqual([rail.rail, rail.task, rail.width, rail.resizer, rail.band, rail.memo, rail.labels], [false, false, 300, true, false, true, true], `the workbench shows the saved full sidebar: ${JSON.stringify(rail)}`);
   assert.equal(rail.petActive, true, "the pet entry stays selected");
   assert.equal(rail.petBadge, "2", "the pending badge stays");
   assert.match(rail.petTitle, /2 pending approvals \(Alt\+P\)/);
-  // Every workbench tab sits right after the rail (the board fills the
+  // Every workbench tab sits right after the sidebar (the board fills the
   // viewport; records and settings are ordinary pages in the same column).
   for (const tab of ["records", "settings", "overview"]) {
     await railPage.click(`[data-pet-workbench-tab="${tab}"]`);
     await railPage.waitForTimeout(150);
     const box = await railPage.evaluate(() => { const ws = document.querySelector(".workspace").getBoundingClientRect(); return {left: Math.round(ws.left), width: Math.round(ws.width)}; });
-    assert.deepEqual(box, {left: 64, width: 1440 - 64}, `${tab}: the workspace starts right after the rail`);
+    assert.deepEqual(box, {left: 308, width: 1440 - 308}, `${tab}: the workspace starts right after the sidebar`);
   }
   await railPage.locator('.sidebar [data-view="projects"]').click();
   await railPage.waitForSelector(".pet-workbench-page", {state: "detached"});
@@ -941,16 +939,14 @@ try {
   assert.deepEqual([rail.rail, rail.width, rail.resizer, rail.labels, rail.memoCollapsed], [false, 300, true, true, true], `leaving restores the sidebar width and notes state: ${JSON.stringify(rail)}`);
   await railPage.locator('.sidebar [data-view="pet-workbench"]').click();
   await railPage.waitForSelector("#pet-workbench-body .pet-desk", {timeout: 15000});
-  assert.equal((await shellState()).width, 64);
+  assert.equal((await shellState()).width, 300);
   // Phone: the bottom navigation, no rail.
   await railPage.setViewportSize({width: 390, height: 844});
   assert.equal(await railPage.locator(".bottom-nav").isVisible(), true);
   assert.equal(await railPage.locator(".sidebar").isVisible(), false);
   assert.equal(await railPage.locator('.bottom-nav [data-view="pet-workbench"].active').count(), 1);
   await railPage.close();
-  // The board with the rail at four viewports: no page scroll, block headers
-  // in view. The content cap stays 1600px (wide enough for three columns at
-  // 1920; the rail freed 164px, which widens the board at 1440 and below).
+  // The board and the shared sidebar fit without page-level scrolling.
   const boardPage = await browser.newPage({viewport: {width: 1920, height: 912}, locale: "en-US"});
   for (const [width, height] of [[1920, 912], [1440, 900], [1366, 768], [1100, 640]]) {
     await boardPage.setViewportSize({width, height});
@@ -961,9 +957,9 @@ try {
       return {doc: document.documentElement.scrollHeight - innerHeight, workspace: workspace.scrollHeight - workspace.clientHeight, sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         rail: Math.round(document.querySelector(".sidebar").getBoundingClientRect().width), page: Math.round(document.querySelector(".pet-workbench-page").getBoundingClientRect().width)};
     });
-    assert.ok(m.doc <= 0 && m.workspace <= 0 && m.sideways <= 0, `${width}x${height} with the rail does not scroll: ${JSON.stringify(m)}`);
-    assert.equal(m.rail, 64);
-    assert.equal(m.page, Math.min(1600, width - 64), `${width}x${height}: the board uses the freed width up to the 1600px cap`);
+    assert.ok(m.doc <= 0 && m.workspace <= 0 && m.sideways <= 0, `${width}x${height} with the full sidebar does not scroll: ${JSON.stringify(m)}`);
+    assert.equal(m.rail, 228);
+    assert.equal(m.page, Math.min(1820, width - 236), `${width}x${height}: the board uses the common page width`);
   }
   await boardPage.close();
 

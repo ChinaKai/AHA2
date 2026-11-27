@@ -1,3 +1,4 @@
+import {layoutPixels, layoutRect} from "./ui_helpers.js";
 import {api, workspaceViewerEndpoints} from "./api.js";
 import {currentLocale, formatLocaleDateTime, t} from "./i18n.js";
 import {icon} from "./icons.js";
@@ -390,7 +391,7 @@ function bindFileSidebar(layout: HTMLElement): void {
     else layout.style.removeProperty("--wv-side-width");
     resizer.setAttribute("aria-valuemin", String(minWidth));
     resizer.setAttribute("aria-valuemax", String(maxWidth()));
-    resizer.setAttribute("aria-valuenow", String(clampWidth(side.getBoundingClientRect().width)));
+    resizer.setAttribute("aria-valuenow", String(clampWidth(layoutRect(side).width)));
   }
 
   function render(): void {
@@ -427,7 +428,7 @@ function bindFileSidebar(layout: HTMLElement): void {
     const step = event.key === "ArrowRight" ? 8 : event.key === "ArrowLeft" ? -8 : 0;
     if (event.key !== "Home" && event.key !== "End" && !step) return;
     event.preventDefault();
-    const current = side.getBoundingClientRect().width;
+    const current = layoutRect(side).width;
     width = clampWidth(event.key === "Home" ? minWidth : event.key === "End" ? maxWidth() : current + step);
     applyWidth();
     save();
@@ -437,12 +438,12 @@ function bindFileSidebar(layout: HTMLElement): void {
     if (event.button !== 0) return;
     event.preventDefault();
     resizer.focus({preventScroll: true});
-    drag = {id: event.pointerId, x: event.clientX, width: side.getBoundingClientRect().width};
+    drag = {id: event.pointerId, x: event.clientX, width: layoutRect(side).width};
     resizer.setPointerCapture(event.pointerId);
   });
   resizer.addEventListener("pointermove", event => {
     if (drag?.id !== event.pointerId) return;
-    width = clampWidth(drag.width + event.clientX - drag.x);
+    width = clampWidth(drag.width + layoutPixels(event.clientX - drag.x));
     applyWidth();
   });
   resizer.addEventListener("lostpointercapture", () => {
@@ -1272,7 +1273,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     content.querySelector(".wv-current-hunk")?.classList.remove("wv-current-hunk");
     const hunk = hunks[currentHunk];
     hunk.classList.add("wv-current-hunk");
-    code.scrollTop += hunk.getBoundingClientRect().top - code.getBoundingClientRect().top;
+    code.scrollTop += layoutRect(hunk).top - layoutRect(code).top;
   });
   renderHeader();
   renderTabs();

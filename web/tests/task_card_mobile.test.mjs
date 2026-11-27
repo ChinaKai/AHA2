@@ -42,26 +42,26 @@ test("mobile task cards move the status badge above the row actions", async () =
   assert.match(styles, /\.task-card-actions-status \{ display: none; \}/);
   assert.match(
     styles,
-    /@media \(max-width: 760px\)[\s\S]*?\.task-card-title \.task-card-title-status \{ display: none; \}/,
+    /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-card-title \.task-card-title-status \{ display: none; \}/,
   );
   // Fixed button tracks: the spanning badge must not feed auto track sizing,
   // or a long translated label ("Waiting for input") widens the whole column.
   assert.match(
     styles,
-    /@media \(max-width: 760px\)[\s\S]*?\.task-card-actions\.has-status \{[^}]*display: grid;[^}]*grid-template-columns: 36px 36px;[^}]*justify-items: end;/,
+    /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-card-actions\.has-status \{[^}]*display: grid;[^}]*grid-template-columns: 36px 36px;[^}]*justify-items: end;/,
   );
   assert.match(
     styles,
-    /@media \(max-width: 760px\)[\s\S]*?\.task-card-actions \.task-card-actions-status \{[^}]*display: inline-flex;[^}]*grid-column: 1 \/ -1;[^}]*max-width: 100%;/,
+    /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-card-actions \.task-card-actions-status \{[^}]*display: inline-flex;[^}]*grid-column: 1 \/ -1;[^}]*max-width: 100%;/,
   );
   assert.match(
     styles,
-    /@media \(max-width: 760px\)[\s\S]*?\.task-card-actions-status-text \{[^}]*min-width: 0;[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;/,
+    /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-card-actions-status-text \{[^}]*min-width: 0;[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;/,
   );
   // The action buttons must keep their normal hit area on mobile.
   assert.doesNotMatch(
     styles,
-    /@media \(max-width: 760px\)[\s\S]*?\.task-card-actions[^}]*button[^}]*\{[^}]*min-height:/,
+    /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-card-actions[^}]*button[^}]*\{[^}]*min-height:/,
     "the mobile layout shrinks the row action buttons",
   );
 });

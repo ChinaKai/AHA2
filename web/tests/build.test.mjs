@@ -229,21 +229,21 @@ test("forms and action groups stay aligned without narrow-window button distorti
   assert.match(styles, /\.managed-profile-meta \{[^}]*grid-template-columns:\s*minmax\(160px,240px\) max-content;[^}]*justify-content:\s*start/);
   assert.match(styles, /\.managed-profile-meta label \{[^}]*margin:\s*0/);
   assert.match(styles, /\.dialog-actions \{[^}]*flex-wrap:\s*wrap/);
-  assert.match(styles, /@media \(max-width:\s*760px\)[\s\S]*?\.dialog-actions \{[^}]*grid-template-columns:\s*repeat\(auto-fit,minmax\(120px,1fr\)\)/);
-  assert.match(styles, /@media \(max-width:\s*520px\)[\s\S]*?\.managed-profile-card-actions[^\{]*\{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.dialog-actions \{[^}]*grid-template-columns:\s*repeat\(auto-fit,minmax\(120px,1fr\)\)/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*520px\)[\s\S]*?\.managed-profile-card-actions[^\{]*\{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
   assert.match(styles, /\.actions > button, \.row-actions > button, \.task-card-actions > button \{[^}]*white-space:\s*nowrap/);
   assert.match(styles, /\.task-channel-switcher label \{[^}]*margin:\s*0/);
   assert.match(styles, /dialog > \.dialog-head \{[^}]*padding:\s*18px 18px 0/);
-  assert.match(styles, /@media \(max-width:\s*760px\)[\s\S]*?\.provider-layout \.provider-row \{[^}]*grid-template-columns:\s*minmax\(0,1fr\) auto/);
-  assert.match(styles, /@media \(max-width:\s*400px\)[\s\S]*?\.dialog-actions \{[^}]*grid-template-columns:\s*minmax\(0,1fr\)/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.provider-layout \.provider-row \{[^}]*grid-template-columns:\s*minmax\(0,1fr\) auto/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*400px\)[\s\S]*?\.dialog-actions \{[^}]*grid-template-columns:\s*minmax\(0,1fr\)/);
   assert.match(styles, /\.models-table-wrap \.models-table th:nth-child\(3\)/);
   assert.doesNotMatch(styles, /\n\s*th:nth-child\(2\),\s*td:nth-child\(2\)/);
-  assert.match(styles, /@media \(max-width:\s*760px\)[\s\S]*?\.task-draft-banner button \{[^}]*grid-column:\s*1 \/ -1/);
-  assert.match(styles, /@media \(max-width:\s*760px\)[\s\S]*?\.remote-readonly-actions \{[^}]*grid-column:\s*1 \/ -1/);
-  assert.match(styles, /@media \(max-width:\s*760px\)[\s\S]*?\.sync-domain-grid \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\);[^}]*overflow:\s*visible/);
-  assert.match(styles, /@media \(max-width:\s*760px\)[\s\S]*?\.hardware-group-row \{[^}]*grid-template-columns:\s*minmax\(0,1fr\) 34px/);
-  assert.match(styles, /@media \(max-width:\s*360px\)[\s\S]*?\.agent-turn-row code \{[^}]*display:\s*none/);
-  assert.match(styles, /@media \(max-width:\s*360px\)[\s\S]*?\.hardware-terminal-keys \{[^}]*grid-template-columns:\s*repeat\(4,minmax\(0,1fr\)\);[^}]*overflow:\s*visible/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.task-draft-banner button \{[^}]*grid-column:\s*1 \/ -1/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.remote-readonly-actions \{[^}]*grid-column:\s*1 \/ -1/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.sync-domain-grid \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\);[^}]*overflow:\s*visible/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.hardware-group-row \{[^}]*grid-template-columns:\s*minmax\(0,1fr\) 34px/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*360px\)[\s\S]*?\.agent-turn-row code \{[^}]*display:\s*none/);
+  assert.match(styles, /@container ui-viewport \(max-width:\s*360px\)[\s\S]*?\.hardware-terminal-keys \{[^}]*grid-template-columns:\s*repeat\(4,minmax\(0,1fr\)\);[^}]*overflow:\s*visible/);
 });
 
 test("task channel selector explains and confirms occupied destination takeover", async () => {
@@ -856,7 +856,7 @@ test("opt-in perf panel reports timing metrics with copy and close controls", as
   // Resolve the media rule that actually wraps a selector, so the panel offset
   // and `.bottom-nav` can be compared without assuming rule order.
   const mediaRuleFor = (selector) => {
-    for (const match of styles.matchAll(/@media \(max-width: (\d+)px\) \{/g)) {
+    for (const match of styles.matchAll(/@container ui-viewport \(max-width: (\d+)px\) \{/g)) {
       let depth = 1;
       let index = match.index + match[0].length;
       const bodyStart = index;
@@ -881,8 +881,8 @@ test("opt-in perf panel reports timing metrics with copy and close controls", as
   assert.doesNotMatch(withoutNavScope, /\.perf-panel \{[^}]*bottom: calc/);
   // The shell renders `.bottom-nav`; only then is the panel lifted by its height.
   assert.match(perfPanelMedia.body, /body:has\(\.bottom-nav\) \.perf-panel \{[^}]*bottom: calc\(var\(--mobile-bottom-nav-height\) \+ 8px\);/);
-  assert.doesNotMatch(styles, /@media \(max-width: 640px\) \{ \.perf-panel \{[^}]*bottom: 8px;/);
-  assert.doesNotMatch(styles, /@media \(max-width: 640px\) \{ \.perf-panel \{[^}]*bottom: calc/);
+  assert.doesNotMatch(styles, /@container ui-viewport \(max-width: 640px\) \{ \.perf-panel \{[^}]*bottom: 8px;/);
+  assert.doesNotMatch(styles, /@container ui-viewport \(max-width: 640px\) \{ \.perf-panel \{[^}]*bottom: calc/);
 });
 
 test("API request timings are opt-in, query-free, and bounded in the perf panel", async () => {
@@ -1199,7 +1199,7 @@ test("sidebar shows service version and live uptime", async () => {
   assert.match(styles, /max-height: 240px/);
   assert.match(styles, /\.sidebar-memo-item\.editing \{ border-color: var\(--blue\); \}/);
   assert.doesNotMatch(script, /class="sidebar-memo-item[^"]*\bempty\b/);
-  assert.match(styles, /@media \(max-width: 760px\)[\s\S]*?\.sidebar-resizer \{ display: none; \}/);
+  assert.match(styles, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.sidebar-resizer \{ display: none; \}/);
 });
 
 test("task detail can bind one primary private or group channel", async () => {
@@ -1286,7 +1286,7 @@ test("built web contains responsive application", async () => {
   assert.match(promptAdmin, /data-ui-key="prompt-template-content:\$\{escapeHTML\(selected\.id\)\}"/);
   assert.match(promptAdmin, /data-prompt-edit/);
   assert.match(promptAdmin, /editContent/);
-  assert.match(css, /\.prompt-page \{[^}]*height: calc\(100vh - 52px\);[^}]*overflow: hidden;/);
+  assert.match(css, /\.prompt-page \{[^}]*height: calc\(calc\(100 \* var\(--layout-vh\)\) - 52px\);[^}]*overflow: hidden;/);
   assert.match(css, /\.prompt-template-list \{[^}]*overflow-y: auto;/);
   assert.match(css, /\.prompt-editor textarea \{[^}]*height: 100%;[^}]*overflow: auto;/);
   assert.match(api, /auth\/recover/);
@@ -1357,7 +1357,7 @@ test("built web contains responsive application", async () => {
   assert.match(css, /\.knowledge-read-layout\.reader-open \.knowledge-directory \{ display: none; \}/);
   assert.match(css, /\.skill-package-files > span \{ display: grid;/);
   assert.match(css, /\.skill-package-files code \{[^}]*overflow-wrap: anywhere;/);
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*?\.skill-grid \{ grid-template-columns: 1fr; \}/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.skill-grid \{ grid-template-columns: 1fr; \}/);
   assert.doesNotMatch(knowledgeWorkspace, /Source Path/);
   assert.doesNotMatch(knowledgeWorkspace, /knowledge graph/i);
   assert.match(script, /agent-config-form/);
@@ -1388,7 +1388,7 @@ test("built web contains responsive application", async () => {
   assert.match(css, /\.conversation \{[^}]*height:\s*100%;[^}]*overflow:\s*hidden/);
   assert.match(css, /\.task-tool-panel \{[^}]*min-height:\s*0;[^}]*overflow:\s*hidden/);
   assert.match(css, /#task-tool-panel-body \{[^}]*height:\s*100%;[^}]*min-height:\s*0;[^}]*overflow:\s*auto/);
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*?\.task-grid\.task-tool-open\.task-tool-split \.task-tool-panel \{[^}]*position: absolute;/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-grid\.task-tool-open\.task-tool-split \.task-tool-panel \{[^}]*position: absolute;/);
   assert.match(script, /addEventListener\("paste",/);
   assert.match(script, /clipboardImageFiles\(event\)/);
   assert.match(script, /item\.type\.startsWith\("image\/"\)/);
@@ -1609,9 +1609,9 @@ test("built web contains responsive application", async () => {
   assert.doesNotMatch(codexAccounts, /codex-quota-grid|flatMap\(limit/);
   assert.match(css, /\.codex-limit-row/);
   assert.match(css, /\.provider-sidebar/);
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*?\.codex-account-head \{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,1fr\)/);
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*?\.ws-row \.workspace-detection \{[^}]*grid-column:\s*1 \/ -1/);
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*?\.ws-row \.proto-badges \{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.codex-account-head \{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,1fr\)/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.ws-row \.workspace-detection \{[^}]*grid-column:\s*1 \/ -1/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.ws-row \.proto-badges \{[^}]*flex-wrap:\s*wrap/);
   assert.doesNotMatch(codexAccounts, /device-auth|setInterval/);
   assert.doesNotMatch(promptAdmin, /prompt-route-list|Effective Prompt|Context Manifest/);
   assert.doesNotMatch(api, /prompts\/routes|prompts\/preview|context\/resources/);
@@ -1725,7 +1725,7 @@ test("built web contains responsive application", async () => {
   assert.doesNotMatch(css, /\.task-tool-panel\s*\{[^}]*position:\s*fixed;/s);
   assert.doesNotMatch(css, /\.task-tool-panel \.ctx-token-grid/);
   assert.match(css, /\.task-memory-tool\s*\{[^}]*width:\s*min\(960px,100%\);[^}]*margin:\s*0 auto;/s);
-  assert.match(css, /@media \(max-width: 760px\)/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)/);
   assert.match(css, /\.mobile-header \{ display: none; \}/);
   assert.match(script, /taskDraft/);
   assert.match(script, /taskRuntimeSignature/);
@@ -2411,7 +2411,7 @@ test("message send clears draft state before awaiting the request", async () => 
 test("pending knowledge libraries fit mobile width", async () => {
   const root = resolve(import.meta.dirname, "..");
   const styles = await readFile(resolve(root, "build", "styles.css"), "utf8");
-  assert.match(styles, /@media \(max-width: 760px\)[\s\S]*?\.knowledge-library-grid \{[^}]*grid-template-columns:\s*minmax\(0,1fr\);[^}]*overflow:\s*hidden/);
+  assert.match(styles, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.knowledge-library-grid \{[^}]*grid-template-columns:\s*minmax\(0,1fr\);[^}]*overflow:\s*hidden/);
   assert.match(styles, /\.knowledge-library-card > footer label \{[^}]*grid-template-columns:\s*1fr;[^}]*white-space:\s*normal/);
   assert.match(styles, /\.knowledge-library-card > footer button \{[^}]*width:\s*100%/);
 });
@@ -2876,7 +2876,7 @@ test("project knowledge keeps a merged view while exposing source labels and fil
   assert.match(source, /knowledge\.sourceProject/);
   assert.match(source, /knowledge\.manage\.bound/);
   assert.match(styles, /\.knowledge-source-toolbar \{[^}]*display:\s*flex/);
-  assert.match(styles, /@media \(max-width: 760px\)[\s\S]*?\.knowledge-source-toolbar \{[^}]*flex-direction:\s*column/);
+  assert.match(styles, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.knowledge-source-toolbar \{[^}]*flex-direction:\s*column/);
 });
 
 test("knowledge library bindings distinguish collaboration from external reference", async () => {
@@ -3144,7 +3144,7 @@ test("task list filters combine multi-select project, status, and device choices
   }
   assert.match(styles, /\.task-filter-hint/);
   assert.match(styles, /\.task-filter-menu/);
-  assert.match(styles, /@media \(max-width: 760px\)[\s\S]*?\.task-filters \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(styles, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-filters \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
 });
 
 test("stale knowledge action means keeping the current content", async () => {
@@ -3153,7 +3153,7 @@ test("stale knowledge action means keeping the current content", async () => {
   const styles = await readFile(resolve(root, "build", "styles.css"), "utf8");
   assert.match(source, /knowledge\.review\.verify/);
   assert.ok(!source.includes("重新确认"));
-  assert.match(styles, /@media \(max-width: 640px\)[\s\S]*?\.knowledge-review-actions \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(styles, /@container ui-viewport \(max-width: 640px\)[\s\S]*?\.knowledge-review-actions \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
 });
 
 test("knowledge review keeps only approve and reject as primary actions", async () => {
@@ -3163,7 +3163,7 @@ test("knowledge review keeps only approve and reject as primary actions", async 
   for (const marker of ["data-knowledge-proposal-approve", "data-knowledge-proposal-reject"]) assert.match(source, new RegExp(marker));
   for (const key of ["knowledge.review.approve", "knowledge.review.reject"]) assert.ok(source.includes(key));
   assert.doesNotMatch(source, /data-knowledge-proposal-view/);
-  assert.match(styles, /@media \(max-width: 640px\)[\s\S]*?\.knowledge-review-actions \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(styles, /@container ui-viewport \(max-width: 640px\)[\s\S]*?\.knowledge-review-actions \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\)/);
   assert.match(styles, /\.knowledge-proposal-full \.markdown-body \{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere/);
 });
 
@@ -3363,7 +3363,7 @@ test("sidebar pages are not duplicated as advanced settings entries", async () =
   const cards = [...main.matchAll(/<article class="panel advanced-tool-card">[^\n]*?data-view="([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(cards.sort(), ["data", "mcp", "other", "prompts", "proxy", "sync"]);
   assert.match(main, /resources: \(\) => shell\(renderResourcesPage\(\{/);
-  assert.match(main, /"pet-workbench": \(\) => shell\(petWorkbenchView\(\), \{railShell: true\}\)/);
+  assert.match(main, /"pet-workbench": \(\) => shell\(petWorkbenchView\(\)\)/);
   assert.doesNotMatch(main, /(?:hardware|"pet-workbench"): \(\) => advancedSubview/);
 });
 
@@ -3485,7 +3485,7 @@ test("task channel page is a compact member picker with pending approvals", asyn
   // Two-column cards carry the identity control; narrow screens use one.
   assert.match(styles, /\.task-channel-member-list \{[^}]*grid-template-columns: repeat\(2,minmax\(0,1fr\)\)/);
   assert.match(styles, /\.task-channel-member:has\(input\[name="contact_id"\]:checked\) \.task-channel-member-role \{ display: block; \}/);
-  assert.match(styles, /@media \(max-width: 760px\)[\s\S]*?\.task-channel-member-list \{ grid-template-columns: minmax\(0,1fr\)/);
+  assert.match(styles, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-channel-member-list \{ grid-template-columns: minmax\(0,1fr\)/);
   assert.doesNotMatch(styles, /\.task-channel-permissions\.has-pending \{ order:/);
   // New visible copy has both directions in the dictionary.
   assert.match(i18n, /"查看历史": "View history"/);
@@ -3644,7 +3644,7 @@ test("data management shows scoped sizes and safe cleanup actions", async () => 
   // negative margin, and narrow screens stack the table into readable rows.
   assert.ok(styles.includes(".data-management-page .field-help { margin: 0; }"));
   assert.ok(styles.includes(".data-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; }"));
-  assert.match(styles, /@media \(max-width: 640px\) \{[\s\S]*?\.data-table thead \{ display: none; \}/);
+  assert.match(styles, /@container ui-viewport \(max-width: 640px\) \{[\s\S]*?\.data-table thead \{ display: none; \}/);
   assert.match(styles, /\.data-table tr \{ display: block; padding: 12px 16px;/);
   // The global input rule makes checkboxes full-width; the B dialog resets
   // them so the label stays attached on phones.
@@ -3837,8 +3837,8 @@ test("knowledge navigation hierarchy, mode switching, unsaved guard, and mobile 
   assert.match(source, /data-knowledge-edit/);
   assert.match(source, /data-knowledge-unsaved/);
   assert.match(source, /markEditorDirty/);
-  assert.match(styles, /@media \(max-width: 1040px\)[\s\S]*?\.knowledge-section-nav \{ order: 2; display: grid;[^}]*grid-template-columns: repeat\(4,minmax\(0,1fr\)\)/);
-  assert.match(styles, /@media \(max-width: 640px\)[\s\S]*?\.knowledge-settings \{ position: fixed; inset: 0;/);
+  assert.match(styles, /@container ui-viewport \(max-width: 1040px\)[\s\S]*?\.knowledge-section-nav \{ order: 2; display: grid;[^}]*grid-template-columns: repeat\(4,minmax\(0,1fr\)\)/);
+  assert.match(styles, /@container ui-viewport \(max-width: 640px\)[\s\S]*?\.knowledge-settings \{ position: fixed; inset: 0;/);
   assert.doesNotMatch(styles, /\.knowledge-secondary/);
 });
 
@@ -3850,7 +3850,7 @@ test("knowledge section nav cannot overflow between 641 and 1040px in either loc
   const styles = await readFile(resolve(import.meta.dirname, "..", "src", "styles.css"), "utf8");
   assert.doesNotMatch(styles, /\.knowledge-section-nav \{[^}]*flex: 0 0 auto/);
   assert.match(styles, /\.knowledge-section-nav \{[^}]*flex: 0 1 auto;[^}]*min-width: 0/);
-  const band = styles.match(/@media \(max-width: 1040px\) \{\r?\n  \.knowledge-section-nav \{[\s\S]*?\n\}/);
+  const band = styles.match(/@container ui-viewport \(max-width: 1040px\) \{\r?\n  \.knowledge-section-nav \{[\s\S]*?\n\}/);
   assert.ok(band, "the 641-1040px band must own the folded nav rule");
   assert.match(band[0], /\.knowledge-section-nav \{ order: 2; display: grid; flex: 1 1 100%;[^}]*grid-template-columns: repeat\(4,minmax\(0,1fr\)\); width: 100%/);
   assert.match(band[0], /\.knowledge-section-nav button \{[^}]*min-width: 0;[^}]*white-space: normal/);
@@ -3880,7 +3880,7 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const root = resolve(import.meta.dirname, "..");
   const dist = resolve(root, "dist");
   const index = await readFile(resolve(dist, "index.html"), "utf8");
-  const scripts = [...index.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="([^"]*\.js[^"]*)"/g)].map(match => match[1]);
+  const scripts = [...index.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="([^"]*\.js[^"]*)"/g)].map(match => match[1]).filter(path => path.startsWith("/app."));
   // A modulepreload plus the module script, both on the same URL: one fetch.
   assert.equal(scripts.length, 2, "first screen must request a single JS entry");
   assert.equal(new Set(scripts).size, 1);
@@ -4062,7 +4062,10 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // 71b9cac (230,425 JS + 58,440 CSS = 288,865), the same masked-query,
   // level-5 build measures 230,636 JS + 58,991 CSS = 289,627. Ceil to the
   // next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 289792;
+  // Step six scales the shared shell and adds a parser-blocking script for
+  // the boot paint. Base 37f8e9c is 289,642 bytes with the same masked level-5
+  // gzip, and this build is 232,013 JS + 59,448 CSS + 491 bootstrap bytes.
+  const FIRST_SCREEN_GZIP_BUDGET = 292096;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the
@@ -4090,8 +4093,13 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   assert.match(stylesheet, /^\/styles\.[a-f0-9]{12}\.css$/);
   // The first paint transfers the stylesheet too; budget the whole screen.
   const stylesheetGzip = firstScreenGzip(await readFile(resolve(dist, stylesheet.slice(1)), "utf8"));
-  assert.ok(gzipped + stylesheetGzip <= FIRST_SCREEN_GZIP_BUDGET, `first-screen JS+CSS gzip is ${gzipped + stylesheetGzip} bytes`);
-  assert.equal((index.match(/<script\b/g) || []).length, 1, "index must load one module script");
+  const bootstrapGzip = firstScreenGzip(await readFile(resolve(dist, "assets/assistant/ui-scale.js"), "utf8"));
+  assert.ok(gzipped + stylesheetGzip + bootstrapGzip <= FIRST_SCREEN_GZIP_BUDGET,
+    `first-screen JS+CSS gzip is ${gzipped + stylesheetGzip + bootstrapGzip} bytes`);
+  const scaleScript = "/assets/assistant/ui-scale.js";
+  assert.ok(index.indexOf(`<script src="${scaleScript}"></script>`) < index.indexOf("<body>"));
+  assert.match(index, /<script src="\/assets\/assistant\/ui-scale\.js"><\/script>/);
+  assert.equal((index.match(/<script\b/g) || []).length, 2, "scale bootstrap and one app module");
   assert.ok(!index.includes('src="/app.js"'));
 });
 

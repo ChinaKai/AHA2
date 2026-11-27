@@ -1,3 +1,4 @@
+import {uiScale} from "./ui_helpers.js";
 const stylesheets = new Map<string, Promise<void>>();
 let terminalScript: Promise<void> | undefined;
 
@@ -40,4 +41,23 @@ export function loadTerminalAssets(): Promise<void> {
     });
   }
   return Promise.all([terminalScript, loadStylesheet("/vendor/xterm.css")]).then(() => {});
+}
+
+// The CSS terminal hosts cancel the app zoom. Scale the font explicitly so
+// xterm's renderer, browser mouse coordinates and selection all use pixels
+// in the same coordinate system.
+export const terminalFontSize = (): number => 13 * uiScale();
+
+export function bindTerminalScale(terminal: {options?: {fontSize?: number}}, fit: () => void): () => void {
+  let frame = 0;
+  const update = () => {
+    if (terminal.options && terminal.options.fontSize !== terminalFontSize()) terminal.options.fontSize = terminalFontSize();
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(fit);
+  };
+  window.addEventListener("resize", update);
+  return () => {
+    window.removeEventListener("resize", update);
+    cancelAnimationFrame(frame);
+  };
 }

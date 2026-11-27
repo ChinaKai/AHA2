@@ -154,9 +154,15 @@ function containsAssertedProperty(block) {
   return ASSERTED_PROPERTY_PATTERN.test(block);
 }
 
-function evaluateContainer(condition, containerWidth, block) {
+function evaluateContainer(condition, containerWidth, block, viewportWidth) {
   const firstParen = condition.indexOf("(");
   const name = firstParen > 0 ? condition.slice(0, firstParen).trim() : "";
+  if (name === "ui-viewport") {
+    // The root size container is the viewport in the unscaled test fixtures.
+    const dimensions = condition.slice(firstParen).replace(/\((min|max)-height:\s*([\d.]+)px\)/g,
+      (_, bound, value) => (bound === "min" ? 1080 >= Number(value) : 1080 <= Number(value)) ? "all" : "print");
+    return evaluateMedia(dimensions, viewportWidth);
+  }
   if (name && !KNOWN_CONTAINERS.has(name)) {
     if (containsAssertedProperty(block)) {
       throw new Error(`unmodeled container ${name} affects asserted properties; add the container name or remove the rule`);
@@ -363,7 +369,7 @@ function parseStylesheet(source, viewportWidth = DEFAULT_VIEWPORT, containerWidt
         } else if (atName === "supports") {
           parseBlock(block, applies && evaluateSupports(condition), layer);
         } else if (atName === "container") {
-          parseBlock(block, applies && evaluateContainer(condition, containerWidth, block), layer);
+          parseBlock(block, applies && evaluateContainer(condition, containerWidth, block, viewportWidth), layer);
         } else if (atName === "layer") {
           const names = condition.split(",").map(item => item.trim()).filter(Boolean);
           if (names.length === 0) names.push(`__anonymous_${anonymousLayer++}`);
@@ -1417,7 +1423,7 @@ test("focus and reduced-motion affordances are present", () => {
   const reduced = css.match(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/);
   assert.ok(reduced, "prefers-reduced-motion block exists");
   assert.match(reduced[1], /animation-duration: 1ms !important/);
-  assert.match(reduced[1], /transition-duration: 1ms !important/);
+  assert.match(reduced[1], /transition-duration: 0s !important/);
   assert.match(reduced[1], /scroll-behavior: auto !important/);
 });
 

@@ -1,3 +1,4 @@
+import {layoutPixels, layoutRect, uiScale} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import type {TaskDetail} from "./types.js";
@@ -649,10 +650,10 @@ function constrainMouseControl(binding: Binding): void {
   const ball = binding.root.querySelector<HTMLElement>("#desktop-mouse-ball");
   const panel = binding.root.querySelector<HTMLElement>("#desktop-mouse-panel");
   if (!control || control.hidden || !observation || !ball) return;
-  const bounds = observation.getBoundingClientRect();
+  const bounds = layoutRect(observation);
   if (bounds.width <= 0 || bounds.height <= 0) return;
-  const ballWidth = ball.getBoundingClientRect().width || 44;
-  const ballHeight = ball.getBoundingClientRect().height || 44;
+  const ballWidth = layoutRect(ball).width || 44;
+  const ballHeight = layoutRect(ball).height || 44;
   const panelWidth = panel?.offsetWidth || 238;
   const panelHeight = panel?.offsetHeight || 214;
   const currentLeft = Number.parseFloat(control.style.left);
@@ -924,7 +925,7 @@ function layoutPreview(binding: Binding): void {
 function frameOptions(binding: Binding): FrameOptions {
   const options = desktopFrameOptions(binding.state.videoMode, binding.state.adaptive.level);
   const width = binding.root.querySelector<HTMLElement>("#desktop-preview")?.clientWidth;
-  if (width) options.max_width = Math.max(320, Math.min(options.max_width, Math.round(width * Math.min(window.devicePixelRatio || 1, 2))));
+  if (width) options.max_width = Math.max(320, Math.min(options.max_width, Math.round(width * uiScale() * Math.min(window.devicePixelRatio || 1, 2))));
   return options;
 }
 
@@ -1557,8 +1558,8 @@ function applyZoomAt(binding: Binding, zoom: number, anchor?: {clientX: number; 
   if (!viewport) return;
   const viewportBounds = viewport.getBoundingClientRect();
   const before = image?.getBoundingClientRect();
-  const clientX = anchor?.clientX ?? viewportBounds.left + viewport.clientWidth / 2;
-  const clientY = anchor?.clientY ?? viewportBounds.top + viewport.clientHeight / 2;
+  const clientX = anchor?.clientX ?? viewportBounds.left + viewportBounds.width / 2;
+  const clientY = anchor?.clientY ?? viewportBounds.top + viewportBounds.height / 2;
   const ratioX = before && before.width > 0
     ? Math.max(0, Math.min(1, (clientX - before.left) / before.width)) : .5;
   const ratioY = before && before.height > 0
@@ -1567,8 +1568,8 @@ function applyZoomAt(binding: Binding, zoom: number, anchor?: {clientX: number; 
   layoutPreview(binding);
   const after = image?.getBoundingClientRect();
   if (before && after && before.width > 0 && before.height > 0 && after.width > 0 && after.height > 0) {
-    viewport.scrollLeft += after.left + after.width * ratioX - clientX;
-    viewport.scrollTop += after.top + after.height * ratioY - clientY;
+    viewport.scrollLeft += layoutPixels(after.left + after.width * ratioX - clientX);
+    viewport.scrollTop += layoutPixels(after.top + after.height * ratioY - clientY);
   }
 }
 
@@ -2107,8 +2108,8 @@ export function bindDesktopPanel(detail: TaskDetail, notify: Notice): void {
       pointerID: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      originLeft: ballBounds.left - bounds.left,
-      originTop: ballBounds.top - bounds.top,
+      originLeft: layoutPixels(ballBounds.left - bounds.left),
+      originTop: layoutPixels(ballBounds.top - bounds.top),
       moved: false,
     };
     binding.mouseSuppressClick = false;
@@ -2118,12 +2119,12 @@ export function bindDesktopPanel(detail: TaskDetail, notify: Notice): void {
     const drag = binding.mouseDrag;
     const observation = root.querySelector<HTMLElement>(".desktop-observation");
     if (!drag || drag.pointerID !== event.pointerId || !mouseControl || !observation) return;
-    const deltaX = event.clientX - drag.startX;
-    const deltaY = event.clientY - drag.startY;
+    const deltaX = layoutPixels(event.clientX - drag.startX);
+    const deltaY = layoutPixels(event.clientY - drag.startY);
     if (!drag.moved && Math.hypot(deltaX, deltaY) < 5) return;
     drag.moved = true;
     binding.mouseSuppressClick = true;
-    const bounds = observation.getBoundingClientRect();
+    const bounds = layoutRect(observation);
     mouseControl.style.left = `${drag.originLeft + deltaX}px`;
     mouseControl.style.top = `${drag.originTop + deltaY}px`;
     constrainMouseControl(binding);

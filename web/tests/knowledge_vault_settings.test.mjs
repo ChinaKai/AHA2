@@ -639,7 +639,7 @@ test("the import form labels its fields and only shows the selected source mode"
     assert.match(injected[0].textContent, /\.knowledge-vault-import input\[type="radio"\][^{]*\{ width: auto; height: auto; min-height: 0; padding: 0; margin: 0; \}/);
     assert.match(injected[0].textContent, /\.knowledge-vault-import-actions button \{ width: 100%; min-height: 40px; \}/);
     assert.match(injected[0].textContent, /\.knowledge-vault-import-field\[hidden\] \{ display: none; \}/);
-    assert.match(injected[0].textContent, /@media \(max-width: 760px\)/);
+    assert.match(injected[0].textContent, /@container ui-viewport \(max-width: 760px\)/);
 
     // Switching modes only toggles rows; the typed values stay in the inputs.
     pathInput.value = "/srv/existing";

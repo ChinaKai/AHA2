@@ -32,7 +32,7 @@ import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel} from "./task_tools.js";
 import type {TaskTool, TaskToolMode} from "./task_tools.js";
-import {TASK_SLASH_COMMANDS, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, protoBadges, readPerfPanelPreference, renderModelHealthCell, renderProtocolProbeStatus, renderWorkspaceDetection, replaceInteractiveRegion, restoreInteractiveRegion, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, writePerfPanelPreference} from "./ui_helpers.js";
+import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, protoBadges, readPerfPanelPreference, renderModelHealthCell, renderProtocolProbeStatus, renderWorkspaceDetection, replaceInteractiveRegion, restoreInteractiveRegion, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
 import {
   compactNumber,
@@ -640,9 +640,9 @@ const taskBandCollapsedKey = "aha2.task-band-collapsed";
 // The band is wider than the icon rail and the detail pane needs the space
 // first. Below this width the band automatically becomes the rail; widening
 // the window restores whatever preference the owner last saved.
-const TASK_BAND_AUTO_COLLAPSE_QUERY = "(max-width: 1100px)";
+const TASK_BAND_AUTO_COLLAPSE_WIDTH = 1100;
 function taskBandNarrow(): boolean {
-  return window.matchMedia(TASK_BAND_AUTO_COLLAPSE_QUERY).matches;
+  return layoutViewportWidth() <= TASK_BAND_AUTO_COLLAPSE_WIDTH;
 }
 function loadTaskBandCollapsed(): boolean {
   try {
@@ -2436,7 +2436,10 @@ function openCommandPalette(): void {
   commandPaletteDebouncer.cancel();
   input.value = "";
   applyCommandPaletteQuery("");
-  if (!root.open) root.showModal();
+  if (!root.open) {
+    root.showModal();
+    anchorViewportDialog(root, commandPaletteOpenedFrom?.closest("[data-command-palette-open]") ?? null);
+  }
   input.focus();
 }
 
@@ -3513,9 +3516,9 @@ async function restoreNavigationState(saved = loadNavigationSnapshot()): Promise
 }
 function syncVisualViewportHeight(): void {
   const viewport = window.visualViewport;
-  const height = Math.round(viewport?.height || window.innerHeight);
-  const offsetTop = Math.round(viewport?.offsetTop || 0);
-  const layoutHeight = Math.round(window.innerHeight || height);
+  const height = Math.round(layoutPixels(viewport?.height || window.innerHeight));
+  const offsetTop = Math.round(layoutPixels(viewport?.offsetTop || 0));
+  const layoutHeight = Math.round(layoutViewportHeight() || height);
   const bottomInset = Math.max(0, layoutHeight - offsetTop - height);
   document.documentElement.style.setProperty("--visual-viewport-height", `${height}px`);
   document.documentElement.style.setProperty("--visual-viewport-offset-top", `${offsetTop}px`);
@@ -3742,14 +3745,14 @@ function applySidebarLayout(): void {
   shellElement.querySelector<HTMLElement>("#sidebar-resizer")?.setAttribute("aria-valuenow", String(state.sidebarWidth));
 }
 
-function resizeSidebar(clientX: number): void {
-  const availableMax = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, window.innerWidth - 420));
-  state.sidebarWidth = Math.round(Math.min(availableMax, Math.max(SIDEBAR_MIN_WIDTH, clientX)));
+function resizeSidebar(width: number): void {
+  const availableMax = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, layoutViewportWidth() - 420));
+  state.sidebarWidth = Math.round(Math.min(availableMax, Math.max(SIDEBAR_MIN_WIDTH, width)));
   applySidebarLayout();
 }
 
 function adjustSidebarWidth(delta: number): void {
-  const availableMax = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, window.innerWidth - 420));
+  const availableMax = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, layoutViewportWidth() - 420));
   state.sidebarWidth = Math.round(Math.min(availableMax, Math.max(SIDEBAR_MIN_WIDTH, state.sidebarWidth + delta)));
 }
 
@@ -3796,11 +3799,13 @@ function bindSidebarControls(): void {
     applySidebarLayout();
   });
   resizer.addEventListener("pointerdown", event => {
-    if (window.matchMedia("(max-width: 760px)").matches) return;
+    if (layoutViewportWidth() <= 760) return;
     event.preventDefault();
     resizer.setPointerCapture?.(event.pointerId);
     document.body.classList.add("sidebar-resizing");
-    const move = (moveEvent: PointerEvent) => resizeSidebar(moveEvent.clientX);
+    const startX = event.clientX;
+    const startWidth = state.sidebarWidth;
+    const move = (moveEvent: PointerEvent) => resizeSidebar(startWidth + layoutPixels(moveEvent.clientX - startX));
     const finish = () => {
       document.body.classList.remove("sidebar-resizing");
       window.removeEventListener("pointermove", move);
@@ -3835,15 +3840,15 @@ function applyTaskToolLayout(): void {
   }
 }
 
-function resizeTaskTool(clientX: number, grid: HTMLElement): void {
-  const rect = grid.getBoundingClientRect();
-  if (rect.width <= 0) return;
-  const minTool = Math.min(320, rect.width * .4);
-  const minConversation = Math.min(360, rect.width * .45);
-  const minWidth = Math.max(rect.width * .3, minTool);
-  const maxWidth = Math.min(rect.width * .7, rect.width - minConversation);
-  const width = Math.min(maxWidth, Math.max(minWidth, rect.right - clientX));
-  state.taskToolWidth = normalizeTaskToolWidth(width / rect.width * 100);
+function resizeTaskTool(desiredWidth: number, grid: HTMLElement): void {
+  const width = grid.clientWidth;
+  if (width <= 0) return;
+  const minTool = Math.min(320, width * .4);
+  const minConversation = Math.min(360, width * .45);
+  const minWidth = Math.max(width * .3, minTool);
+  const maxWidth = Math.min(width * .7, width - minConversation);
+  const toolWidth = Math.min(maxWidth, Math.max(minWidth, desiredWidth));
+  state.taskToolWidth = normalizeTaskToolWidth(toolWidth / width * 100);
   applyTaskToolLayout();
 }
 
@@ -3873,11 +3878,13 @@ function bindTaskToolLayout(): void {
     applyTaskToolLayout();
   });
   resizer.addEventListener("pointerdown", event => {
-    if (window.matchMedia("(max-width: 760px)").matches || state.taskToolMode !== "split") return;
+    if (layoutViewportWidth() <= 760 || state.taskToolMode !== "split") return;
     event.preventDefault();
     resizer.setPointerCapture?.(event.pointerId);
     document.body.classList.add("task-tool-resizing");
-    const move = (moveEvent: PointerEvent) => resizeTaskTool(moveEvent.clientX, grid);
+    const startX = event.clientX;
+    const startWidth = grid.clientWidth * state.taskToolWidth / 100;
+    const move = (moveEvent: PointerEvent) => resizeTaskTool(startWidth - layoutPixels(moveEvent.clientX - startX), grid);
     const finish = () => {
       document.body.classList.remove("task-tool-resizing");
       window.removeEventListener("pointermove", move);
@@ -4411,7 +4418,7 @@ function navButton(view: View, glyph: string, label: Parameters<typeof t>[0]): s
   return `<button data-view="${view}" class="${state.view === view ? "active" : ""}${pending > 0 ? " has-pending" : ""}" title="${escapeHTML(description)}" aria-label="${escapeHTML(description)}"${shortcut}>${icon(glyph)}<span>${t(label)}</span>${petPendingApprovalBadge(pending)}</button>`;
 }
 
-function shell(content: string, options: {taskShell?: boolean; taskBand?: string; railShell?: boolean} = {}): string {
+function shell(content: string, options: {taskShell?: boolean; taskBand?: string} = {}): string {
   const nav = [
     ["projects", "projects", "nav.projects"],
     ["tasks", "tasks", "nav.tasks"],
@@ -4425,14 +4432,10 @@ function shell(content: string, options: {taskShell?: boolean; taskBand?: string
   // The Task detail shell fixes the sidebar to its icon rail and inserts the
   // task band between nav and workspace. Every other page keeps the existing
   // resizable sidebar.
-  // The pet workbench folds the sidebar to the same icon rail without the
-  // band, so its board gets the width. The saved sidebar width and the notes'
-  // state are left untouched and come back on every other page.
   const taskShell = options.taskShell === true;
-  const railShell = !taskShell && options.railShell === true;
   const bandExpanded = taskShell && taskBandExpanded();
   const bandOverlay = taskShell && taskBandNarrow() && state.taskBandNarrowOpen;
-  const shellClass = `app-shell${taskShell ? " task-shell" : ""}${railShell ? " rail-shell" : ""}${taskShell && !bandExpanded ? " task-band-collapsed" : ""}${bandOverlay ? " task-band-overlay" : ""}`;
+  const shellClass = `app-shell${taskShell ? " task-shell" : ""}${taskShell && !bandExpanded ? " task-band-collapsed" : ""}${bandOverlay ? " task-band-overlay" : ""}`;
   return `<div class="${shellClass}">
     <aside class="sidebar">
       <div class="brand-lockup"><span class="brand-mark"><img src="/assets/aha-logo.svg" alt=""></span><div><strong>AHA</strong><small>${t("brand.tagline")}</small></div></div>
@@ -4446,7 +4449,7 @@ function shell(content: string, options: {taskShell?: boolean; taskBand?: string
       <div class="system-meta"><span>AHA2 ${escapeHTML(state.system.web_version || state.system.version || "dev")}</span><span id="system-uptime">${systemUptimeText()}</span></div>
       <div class="owner-block"><button id="owner-avatar" class="avatar" type="button" title="Owner">O</button><div><strong>${escapeHTML(state.auth?.username || "Owner")}</strong><small>${t("owner.signedIn")}</small></div><div class="owner-actions"><button id="advanced-settings" class="icon-button" type="button" data-view="advanced" title="${t("owner.advanced")}" aria-label="${t("owner.advanced")}">${icon("settings")}</button><button id="logout" class="icon-button" title="${t("owner.logout")}">${icon("logout")}</button></div></div>
     </aside>
-    ${taskShell || railShell ? "" : `<div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin="${SIDEBAR_MIN_WIDTH}" aria-valuemax="${SIDEBAR_MAX_WIDTH}" aria-valuenow="${state.sidebarWidth}" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>`}
+    ${taskShell ? "" : `<div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin="${SIDEBAR_MIN_WIDTH}" aria-valuemax="${SIDEBAR_MAX_WIDTH}" aria-valuenow="${state.sidebarWidth}" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>`}
     ${taskShell ? (options.taskBand || "") : ""}
     <header class="mobile-header"><div class="brand-lockup"><span class="brand-mark"><img src="/assets/aha-logo.svg" alt=""></span><strong>AHA</strong></div><button id="mobile-context" class="icon-button">${icon("menu")}</button></header>
     <main class="workspace">${resourceStatusHTML()}${banner()}${content}</main>
@@ -4738,6 +4741,8 @@ function modelsView(): string {
   </section>`);
 }
 
+const uiScaleOptions = ["auto", "100", "125", "150", "175", "200"] as const;
+
 function advancedSettingsView(): string {
   const language = normalizeLanguagePreference(state.generalSettings.language);
   return shell(`<section class="page advanced-settings-page">
@@ -4750,6 +4755,10 @@ function advancedSettingsView(): string {
         <option value="en-US" ${language === "en-US" ? "selected" : ""}>${t("language.en")}</option>
       </select></label>
       <p class="field-help">${t("language.note")}</p>
+      <label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
+        ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
+      </select></label>
+      <p class="field-help">${t("uiScale.note")}</p>
     </section>
     <section class="advanced-tools-grid">
       <article class="panel advanced-tool-card"><div>${icon("bot")}<span><strong>${t("advanced.prompts.title")}</strong><small>${t("advanced.prompts.desc")}</small></span></div><button type="button" data-view="prompts">${t("advanced.prompts.action")}</button></article>
@@ -4901,6 +4910,17 @@ function dataManagementView(): string {
 }
 
 function bindLanguageSetting(): void {
+  const zoom = document.querySelector<HTMLSelectElement>("#ui-scale-setting");
+  zoom?.addEventListener("change", () => {
+    const value = uiScaleOptions.find(option => option === zoom.value) ?? "auto";
+    document.documentElement.dataset.uiScalePreference = value;
+    try {
+      localStorage.setItem("aha2.ui-scale", value);
+    } catch {
+      // The choice still applies in this tab when storage is unavailable.
+    }
+    window.dispatchEvent(new Event("resize"));
+  });
   const select = document.querySelector<HTMLSelectElement>("#language-setting");
   select?.addEventListener("change", () => {
     const language = normalizeLanguagePreference(select.value);
@@ -6417,9 +6437,9 @@ function conversationContentTop(): number {
 
 function captureConversationAnchor(list: HTMLElement | null): ConversationAnchor | null {
   if (!list) return null;
-  const listTop = list.getBoundingClientRect().top;
+  const listTop = layoutRect(list).top;
   for (const node of conversationMessageNodes(list)) {
-    const rect = node.getBoundingClientRect();
+    const rect = layoutRect(node);
     if (rect.bottom > listTop + 1) {
       const key = node.dataset.messageId || "";
       if (key) return {key, viewportOffset: rect.top - listTop};
@@ -6444,7 +6464,7 @@ function restoreConversationAnchor(list: HTMLElement, anchor: ConversationAnchor
   if (!anchor?.key) return;
   const node = conversationMessageNodes(list).find(item => item.dataset.messageId === anchor.key);
   if (node) {
-    const delta = (node.getBoundingClientRect().top - list.getBoundingClientRect().top) - anchor.viewportOffset;
+    const delta = (layoutRect(node).top - layoutRect(list).top) - anchor.viewportOffset;
     if (Math.abs(delta) >= 0.5) list.scrollTop += delta;
     return;
   }
@@ -6463,7 +6483,7 @@ function measureConversationChrome(list: HTMLElement): void {
   let headerHeight = 0;
   if (header) {
     const style = window.getComputedStyle(header);
-    headerHeight = header.getBoundingClientRect().height
+    headerHeight = layoutRect(header).height
       + (Number.parseFloat(style.marginTop) || 0)
       + (Number.parseFloat(style.marginBottom) || 0);
   }
@@ -6479,7 +6499,7 @@ function measureConversationChrome(list: HTMLElement): void {
 // differ, and adjacent sibling margins do not collapse through a spacer.
 function conversationNodeHeight(node: HTMLElement): number {
   const style = window.getComputedStyle(node);
-  return node.getBoundingClientRect().height
+  return layoutRect(node).height
     + (Number.parseFloat(style.marginTop) || 0)
     + (Number.parseFloat(style.marginBottom) || 0);
 }
@@ -6549,7 +6569,7 @@ function conversationFocusedMessageKey(): string {
 
 function liveConversationViewport(list: HTMLElement | null): ConversationViewport {
   if (!list) {
-    return {scrollTop: 0, clientHeight: Math.max(320, Math.round(window.innerHeight * 0.6)), atBottom: true, anchor: null};
+    return {scrollTop: 0, clientHeight: Math.max(320, Math.round(layoutViewportHeight() * 0.6)), atBottom: true, anchor: null};
   }
   return {
     scrollTop: list.scrollTop,
@@ -6654,7 +6674,7 @@ function updateConversationWindow(force = false): void {
 // Doing it here rather than in the image handler also covers the case where
 // the observer reports the image's new size before its load event runs.
 function compensateConversationGrowthAboveViewport(list: HTMLElement): void {
-  const listTop = list.getBoundingClientRect().top;
+  const listTop = layoutRect(list).top;
   let growth = 0;
   for (const node of conversationMessageNodes(list)) {
     const previous = conversationHeights.get(node.dataset.messageId || "");
@@ -6666,7 +6686,7 @@ function compensateConversationGrowthAboveViewport(list: HTMLElement): void {
     // anchor row, its top did not move, and the existing anchor capture
     // handles it. Only a row entirely above the viewport shifts every visible
     // row.
-    if (node.getBoundingClientRect().bottom - delta > listTop + 1) continue;
+    if (layoutRect(node).bottom - delta > listTop + 1) continue;
     growth += delta;
   }
   if (Math.abs(growth) >= 0.5) list.scrollTop += growth;
@@ -7184,7 +7204,7 @@ function conversationImageLoaded(image: HTMLImageElement): void {
   if (!list?.isConnected || !image.isConnected) return;
   // Only an image that occupies space above the reader's viewport pushes every
   // row the reader is looking at downwards.
-  const grewAboveViewport = image.getBoundingClientRect().top < list.getBoundingClientRect().top + 1;
+  const grewAboveViewport = layoutRect(image).top < layoutRect(list).top + 1;
   refreshConversationMeasurements();
   observeConversationRows(list);
   if (!grewAboveViewport || !conversationFollowBottom || composingConversationTouch) return;
@@ -7557,7 +7577,7 @@ function render(): void {
       other: otherSettingsView,
       mcp: mcpView,
       "pet-settings": () => advancedSubview(`<section class="page pet-settings-page"><div id="pet-settings-host"><div class="field-help">正在打开宠物设置…</div></div></section>`),
-      "pet-workbench": () => shell(petWorkbenchView(), {railShell: true}),
+      "pet-workbench": () => shell(petWorkbenchView()),
     };
     content = views[state.view]();
   }
@@ -8875,7 +8895,7 @@ function bindMessageComposer(): void {
       return;
     }
     const plainEnter = event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
-    const touchInput = window.matchMedia("(max-width: 760px), (pointer: coarse)").matches || navigator.maxTouchPoints > 0;
+    const touchInput = (layoutViewportWidth() <= 760 || window.matchMedia("(pointer: coarse)").matches) || navigator.maxTouchPoints > 0;
     if (plainEnter && !touchInput) {
       event.preventDefault();
       if (commands.length && !exactTaskSlashCommand(textarea.value)) {
@@ -9735,7 +9755,11 @@ window.addEventListener("resize", syncVisualViewportHeight);
 // Crossing the auto-collapse breakpoint re-renders the band so the detail can
 // reclaim the width immediately. The saved preference is deliberately left
 // alone: widening the window restores whatever the owner chose.
-window.matchMedia(TASK_BAND_AUTO_COLLAPSE_QUERY).addEventListener?.("change", () => {
+let collapsedForViewport = taskBandNarrow();
+window.addEventListener("resize", () => {
+  const collapsed = taskBandNarrow();
+  if (collapsed === collapsedForViewport) return;
+  collapsedForViewport = collapsed;
   state.taskBandNarrowOpen = false;
   if (state.selectedTask) render();
 });
@@ -9840,13 +9864,13 @@ function bindMCPView(): void {
 }
 
 function petWorkbenchView(): string {
-  return `<section class="page pet-workbench-page">
-    <header class="page-head"><div><h1>${t("petWorkbench.title")}</h1><p>${t("petWorkbench.subtitle")}</p></div></header>
+  return `<section class="page pet-workbench-page" data-pet-workbench-active="${normalizedPetWorkbenchTab()}">
+    <header class="page-head"><div><h1>${t("petWorkbench.title")}</h1><p>${t("petWorkbench.subtitle")}</p></div>
     <div class="pet-workbench-tabs" role="tablist">
       <button type="button" role="tab" class="active" data-pet-workbench-tab="overview">${t("petWorkbench.overview")}</button>
       <button type="button" role="tab" data-pet-workbench-tab="records">${t("petWorkbench.records")}</button>
       <button type="button" role="tab" data-pet-workbench-tab="settings">${t("petWorkbench.settings")}</button>
-    </div>
+    </div></header>
     <div id="pet-workbench-body" class="pet-workbench-body"><div class="field-help">${t("common.loading")}</div></div>
   </section>`;
 }
@@ -10141,7 +10165,12 @@ async function bindPetWorkbenchPage(): Promise<void> {
       recordsController?.abort();
       recordsController = null;
     }
-    tabs.forEach(tab => tab.classList.toggle("active", tab.dataset.petWorkbenchTab === active));
+    body.closest(".pet-workbench-page")?.setAttribute("data-pet-workbench-active", active);
+    tabs.forEach(tab => {
+      const selected = tab.dataset.petWorkbenchTab === active;
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-selected", String(selected));
+    });
     if (!view) {
       showLoadState();
       return;
@@ -10227,7 +10256,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
     } else if (active === "records" && deskModule) {
       if (petRecordsTocOpen === null) {
         // Phones open the records tab on the body, not on a full-height index.
-        petRecordsTocOpen = !window.matchMedia("(max-width: 640px)").matches;
+        petRecordsTocOpen = layoutViewportWidth() > 640;
       }
       body.innerHTML = deskModule.renderPetRecords(view.core, view.worklog, {
         translate: t,
@@ -10398,12 +10427,14 @@ async function bindPetWorkbenchPage(): Promise<void> {
   // Dialogs live outside #app so a background refresh cannot detach them while
   // the owner is reading an approval or adjusting filters.
   const createWorkbenchDialog = (className: string, html: string): HTMLDialogElement => {
+    const trigger = document.activeElement;
     closePetWorkbenchDialogs();
     const dialog = document.createElement("dialog");
     dialog.className = className;
     dialog.innerHTML = `<div class="pet-approval-dialog-body">${html}</div>`;
     document.body.appendChild(dialog);
     petWorkbenchDialog = dialog;
+    anchorViewportDialog(dialog, trigger);
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
       closePetWorkbenchDialogs();

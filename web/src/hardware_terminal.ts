@@ -1,3 +1,4 @@
+import {bindTerminalScale, terminalFontSize} from "./terminal_assets.js";
 import type {HardwareTerminalStatus} from "./types.js";
 
 type Transport = "serial" | "network";
@@ -9,7 +10,7 @@ interface XTermDisposable {
 interface XTerm {
   cols: number;
   rows: number;
-  options: {disableStdin?: boolean};
+  options: {disableStdin?: boolean; fontSize?: number};
   textarea?: HTMLTextAreaElement;
   buffer: {
     active: {
@@ -104,7 +105,7 @@ function terminalOptions(status: HardwareTerminalStatus): Record<string, unknown
     convertEol: false,
     disableStdin: status.read_only || !status.connected,
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
-    fontSize: 13,
+    fontSize: terminalFontSize(),
     scrollback: 10000,
     theme: {
       background: "#11151b",
@@ -376,6 +377,7 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
   disposables.push(terminal.onBinary(data => {
     queueInput(Uint8Array.from(data, character => character.charCodeAt(0) & 0xff));
   }));
+  const stopScale = bindTerminalScale(terminal, scheduleFit);
   const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(scheduleFit);
   observer?.observe(options.container);
   if (connectionEnabled) connect();
@@ -443,6 +445,7 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
         current.send(JSON.stringify({type: "close"}));
       }
       current?.close();
+      stopScale();
       terminal.dispose();
       options.container.replaceChildren();
     },
