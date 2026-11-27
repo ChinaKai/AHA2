@@ -9994,6 +9994,8 @@ async function bindPetWorkbenchPage(): Promise<void> {
     if (!host) return;
     const paint = (value: PetInsights | null) => {
       host.innerHTML = module.renderPetInsightsBody(value, {translate: t, formatTime: formatDateTime});
+      const week = body.querySelector<HTMLElement>("[data-pet-progress-week]");
+      if (week) week.innerHTML = module.renderPetProgressWeek(value, t);
     };
     if (insights !== undefined) {
       paint(insights);
@@ -10129,6 +10131,21 @@ async function bindPetWorkbenchPage(): Promise<void> {
     if (state) deskDecisions?.restore(state as Parameters<NonNullable<typeof deskDecisions>["restore"]>[0]);
   };
 
+  const bindWorkbenchLifecycle = (module: PetDeskModule, tab: "overview" | "records"): void => {
+      module.bindPetDeskLifecycle(body, {
+        createDialog: () => createWorkbenchDialog("pet-lifecycle-dialog", ""),
+        read: async (id, signal) => (await api.taskLifecycle(id, signal)).lifecycle,
+        timeoutMs: PET_WORKBENCH_TIMEOUT_MS,
+        openTask: openOverviewTask,
+        close: closePetWorkbenchDialogs,
+        canReturnFocus: () => active === tab && !petWorkbenchDialog,
+        formatTime: formatDateTime,
+        formatDuration,
+        statusLabel: taskStatusText,
+        translate: t,
+      });
+  };
+
   const renderTab = () => {
     active = mapPetWorkbenchTab(active);
     if (active !== "overview") {
@@ -10183,6 +10200,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
         formatTime: formatDateTime,
         statusLabel: taskStatusText,
         desk: deskContinue.visible(view.desk),
+        insights,
         now: Date.now(),
         // An approval asking for a choice keeps "Review" only: the choice is
         // made in the detail dialog. The workbench page holds the newest 10
@@ -10192,34 +10210,35 @@ async function bindPetWorkbenchPage(): Promise<void> {
           const known = view?.approvals.find(item => item.id === approvalID);
           if (known) return petApprovalOptions(known).length > 0;
           const need = (view?.desk?.needs_owner || []).find(item => item.approval_id === approvalID);
-          return need?.approval_kind === "owner_decision";
+          const attached = view?.desk?.progress?.find(item => item.approval?.id === approvalID)?.approval;
+          return (need?.approval_kind ?? attached?.kind) === "owner_decision";
         },
       });
       deskModule.bindPetDesk(body);
       ensureDeskDecisions(deskModule).bind();
       deskContinue.restore();
       bindOverviewActions();
-      deskModule.bindPetDeskLifecycle(body, {
-        createDialog: () => createWorkbenchDialog("pet-lifecycle-dialog", ""),
-        read: async (id, signal) => (await api.taskLifecycle(id, signal)).lifecycle,
-        timeoutMs: PET_WORKBENCH_TIMEOUT_MS,
-        openTask: openOverviewTask,
-        close: closePetWorkbenchDialogs,
-        canReturnFocus: () => active === "overview" && !petWorkbenchDialog,
-        formatTime: formatDateTime,
-        formatDuration,
-        statusLabel: taskStatusText,
-        translate: t,
-      });
+      bindWorkbenchLifecycle(deskModule, "overview");
       bindPetWatchActions();
-      loadInsights(deskModule);
+      const footer = body.querySelector<HTMLDetailsElement>("#pet-progress-footer");
+      if (footer) {
+        let requested = false;
+        const read = () => {
+          if (requested || !footer.isConnected || active !== "overview") return;
+          requested = true;
+          loadInsights(deskModule);
+        };
+        footer.addEventListener("toggle", () => { if (footer.open) read(); });
+        if (window.requestIdleCallback) window.requestIdleCallback(read, {timeout: 2500});
+        else window.setTimeout(read, 600);
+      } else loadInsights(deskModule);
       paintFreshness();
       ensureDeskRefresher(deskModule).start();
       if (petWorkbenchFocusNeeds) {
         petWorkbenchFocusNeeds = false;
         // "Handle pending approvals": bring the "for you" list into view and
         // put focus on it, so the keyboard starts there.
-        const needs = body.querySelector<HTMLElement>("#pet-desk-needs");
+        const needs = body.querySelector<HTMLElement>("#pet-desk-needs") ?? body.querySelector<HTMLElement>("#pet-progress-table");
         needs?.scrollIntoView({block: "nearest"});
         petWorkbenchFocusTarget = needs?.querySelector<HTMLElement>(".pet-desk-scroll") || needs?.querySelector<HTMLElement>("h3[tabindex]") || null;
         petWorkbenchFocusTarget?.focus({preventScroll: true});
@@ -10234,6 +10253,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
         emptyCore: t("petWorkbench.emptyCore"),
         emptyWorklog: t("petWorkbench.emptyWorklog"),
         tocOpen: petRecordsTocOpen,
+        tasks: {watches: view.watches, desk: view.desk, translate: t, formatTime: formatDateTime, statusLabel: taskStatusText},
       }) + loadMoreFooter("worklog", view.worklog.length, view.worklog_total ?? view.worklog.length);
       deskModule.bindPetDocEditorButtons(body, {
         translate: t,
@@ -10241,6 +10261,9 @@ async function bindPetWorkbenchPage(): Promise<void> {
         reload: load,
         cancel: renderTab,
       });
+      bindOverviewActions();
+      bindPetWatchActions();
+      bindWorkbenchLifecycle(deskModule, "records");
       bindRecordToc();
       bindRecordTocToggle();
       loadRecordsData(deskModule);
@@ -10283,7 +10306,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
       if (!backgroundRead || Date.now() - insightsReadAt >= minimum) insights = undefined;
       recordsData = undefined;
       void refreshPetPendingApprovalCount();
-      if (backgroundRead && active === "overview") repaintOverviewKeepingState();
+      if (active === "overview") repaintOverviewKeepingState();
       else renderTab();
       if ((view.approvals || []).some(item => item.status === "executing")) scheduleApprovalExecutionPoll();
     },

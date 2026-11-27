@@ -220,14 +220,71 @@ const lifecycleFixture = {
   stats: {turns: 3, duration_seconds: 780, tokens: 12345},
 };
 const compactLifecycle = {...lifecycleFixture, timeline: lifecycleFixture.timeline.filter(event => ["created", "goal", "approval_resolved", "line_closed"].includes(event.kind))};
+const progressLine = (id, title, owner, step, blocker = "", plan = "", who = "") => ({
+  id, title, owner, step, blocker, plan, who, state: owner === "self" ? "open" : "waiting", updated_at: minutesAgo(8),
+});
+const progressRow = (id, title, state, age, details = {}) => ({
+  task_id: "t-" + id, task_code: "task-" + id, title, state, project: "AHA2",
+  who: "", since: minutesAgo(age), last_active: minutesAgo(age), watched: false,
+  now: "", next: "", questions: [], lines: [], lines_recorded: false, ...details,
+});
+const progressRows = [
+  progressRow("813", "宠物工作台改造计划", "needs_owner", 10, {
+    now: "内容上的三处毛病已修好；版面改成进展表，设计图已出，等你看。",
+    lines_recorded: true,
+    lines: [progressLine("push", "宠物主动推进", "self", "已派工，实现中"),
+      progressLine("desk", "概览版面调整", "owner", "设计图已发给你", "版面没定，前端不能开工", "你回一句“可以”，或者指出要改的地方"),
+      progressLine("fix", "内容三处修复", "self", "评审通过，等和版面一起合并")],
+  }),
+  progressRow("790", "更新工作区访问控制", "stalled", 42, {
+    now: "白名单已改完，还差回归测试。", next: "跑一遍访问控制的回归用例。",
+  }),
+  progressRow("276", "BulbCam 本地录制改标志 MP4 + 录制音频开关", "waiting_others", 105, {
+    now: "四条线并行，都在等现场和合作方的结果。", who: "现场人员、王小二、产品", watched: true, lines_recorded: true,
+    lines: [
+      progressLine("card", "实体换卡", "other", "等现场安排并回传换卡结果", "要人到现场换卡，远端没法代做", "请现场今天换卡并回传日志", "现场人员"),
+      progressLine("fault", "同一挂载下 record_fault 恢复", "other", "还没测", "没有可靠的触发方法，也没有自然故障样本", "拿到触发方法或自然样本后再验证", "现场或合作方测试"),
+      progressLine("board", "王小二侧整合、遗留改动和板测", "other", "等 6a01747 上板核对", "缺带统计的原始块计数和小时行证据", "请上板后回传计数", "王小二"),
+      progressLine("report", "关录像后 NOWORK 的上报口径", "other", "两种情况已经区分开", "口径没定", "等产品定口径", "产品"),
+    ],
+    pet_last_message: {at: minutesAgo(12), text: "已提审批，批准后在群里催现场换卡。"},
+  }),
+  progressRow("811", "通宵稳定性测试", "running", 12, {now: "对比最近两次运行的丢帧数。"}),
+  progressRow("801", "T32BV2（BulbCam v1.2）镜像瘦身", "idle", 1440),
+];
+const progressDesk = {
+  ...desk, progress: progressRows, progress_total: 5,
+  progress_counts: {needs_owner: 1, stalled: 1, trouble: 0, waiting_others: 1, running: 1, idle: 1},
+  needs_owner: [{kind: "approval", approval_id: "cleanup", approval_kind: "delete_workspace", title: "清理 30 天前的任务工作区", detail: "预计释放 12 GB", risk: "medium", since: minutesAgo(120)}],
+  later: [], stalled: [{task_id: "t-790"}], stalled_total: 1, corrections: [], open_loops: ["等待合作方"], open_loops_total: 1, agenda: ["核对渠道"], agenda_total: 1,
+  recent: [{task_id: "t-801", task_code: "task-801", title: "T32BV2 镜像瘦身", status: "waiting_user", watched: false, last_active: minutesAgo(80)}], recent_total: 1,
+  last_reply: {text: "给 task-276 提了催办审批，给 task-790 发了“继续”", finished_at: minutesAgo(12), noop: false, from_wake: true},
+};
+const progressInsights = {...ownerInsights, actions: 283, corrections: 17,
+  approvals: {...ownerInsights.approvals, total: 60, approved: 29, rejected: 22}, wakes: {...ownerInsights.wakes, turns: 1479}};
+const moreProgress = {
+  ...progressDesk, progress_total: 50, progress_counts: {...progressDesk.progress_counts, trouble: 3, idle: 43},
+  progress: [...progressRows, ...["blocked", "failed", "stopped"].map(state => progressRow(state, "Problem " + state, state, 200, {error: "Failure <img src=x>"})),
+    ...Array.from({length: 42}, (_, i) => progressRow("extra-" + i, "Extra work " + i, "idle", 7))],
+};
+const longText = "VeryLongServerValue".repeat(22);
+const longProgress = {
+  ...progressDesk, progress_total: 1,
+  progress: [progressRow("813", "Long workstreams <img src=x>", "needs_owner", 10, {
+    approval: {id: "attached", title: "Attached approval", kind: "create_task", risk: "low"},
+    now: longText, lines_recorded: true,
+    lines: Array.from({length: 8}, (_, i) => progressLine(String(i), longText, i === 7 ? "owner" : "other", longText, longText, longText, longText)),
+  })],
+};
 const bootstrap = `
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const params = new URLSearchParams(location.search);
-const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}};
+const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}};
 const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
-const weekInsights = layoutDesks[params.get("desk")] ? ${JSON.stringify(ownerInsights)} : ${JSON.stringify(insights)};
+const weekInsights = params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
+  layoutDesks[params.get("desk")] ? ${JSON.stringify(ownerInsights)} : ${JSON.stringify(insights)};
 window.__workbenchQueries = [];
 window.__taskReads = [];
 window.__lifecycleReads = [];
@@ -362,6 +419,11 @@ window.fetch = async (input, init = {}) => {
     if (window.__lifecycleMode === "fail") return json({ok: false, message: "Read interrupted"}, 500);
     if (window.__lifecycleMode === "slow") await new Promise(resolve => window.__lifecycleWaiters.set(id, resolve));
     const source = window.__lifecycleCompact ? compactLifecycle : lifecycleFixture;
+    if (params.get("desk")?.startsWith("progress")) {
+      source.lines[0].plan = "Reserve a bench <img src=x>";
+      source.timeline = [...source.timeline, {kind:"line_updated",title:"New plan",at:new Date().toISOString(),line:{owner:"owner",state:"waiting",plan:"Reserve a bench"}},
+        {kind:"pet_message",detail:"Pet ping <script>",at:new Date().toISOString()}];
+    }
     const fixture = id === "t-813" ? source : {...source, task: {...source.task, id, code: id, title: "Lifecycle for " + id}};
     if (window.__lifecycleMode === "empty") return json({ok: true, lifecycle: {...fixture,
       now: {status: "", next_steps: [], open_questions: [], updated_at: "${zeroTime}", idle_since: "${zeroTime}", lines_recorded: false},
@@ -377,6 +439,11 @@ window.fetch = async (input, init = {}) => {
     if (mode === "fail") return json({ok: false, message: ${JSON.stringify("Send rejected: " + markup)}}, 400);
     window.__desk.stalled = window.__desk.stalled.filter(item => item.task_id !== id);
     window.__desk.stalled_total--;
+    if (window.__desk.progress) {
+      window.__desk.progress = window.__desk.progress.filter(item => item.task_id !== id);
+      window.__desk.progress_total--;
+      window.__desk.progress_counts.stalled--;
+    }
     return json({ok: true, turn: {id: "new-turn"}});
   }
   if (path.startsWith("/api/v1/tasks/")) {
@@ -425,7 +492,15 @@ const server = createServer(async (request, response) => {
       }
     }
     response.setHeader("Content-Security-Policy", csp);
-    if (name === "/" || name === "/index.html") {
+    if (name.startsWith("/qa-font/") && process.env.AHA_PET_PROGRESS_FONT_DIR) {
+      const file = name.slice("/qa-font/".length);
+      if (!/^(?:400\.css|700\.css|files\/[a-z0-9.-]+\.(?:woff|woff2))$/.test(file)) {
+        response.writeHead(404).end();
+        return;
+      }
+      response.setHeader("Content-Type", file.endsWith(".css") ? "text/css" : file.endsWith(".woff2") ? "font/woff2" : "font/woff");
+      response.end(await readFile(resolve(process.env.AHA_PET_PROGRESS_FONT_DIR, file)));
+    } else if (name === "/" || name === "/index.html") {
       response.setHeader("Content-Type", "text/html");
       response.end(html);
     } else if (name === "/fixture.js") {
@@ -1508,6 +1583,120 @@ try {
   await body.locator(".pet-record-correction").first().waitFor({timeout: 15000});
   assert.deepEqual(await body.locator(".pet-record-section h3").allInnerTexts(), ["它是谁、怎么判断", "你的纠正", "审批记录", "它答应的事", "它做过的事"]);
   assert.deepEqual(await body.locator(".pet-record-correction-state").allInnerTexts(), ["还没消化", "已写进原则", "已过期"]);
+
+  const progress = await browser.newPage({viewport: {width: 1920, height: 912}, locale: "en-US"});
+  const measure = () => progress.evaluate(() => {
+    const doc = document.scrollingElement;
+    const work = document.querySelector(".workspace");
+    const list = document.querySelector(".pet-progress-list");
+    return [doc.scrollHeight-doc.clientHeight, doc.scrollWidth-doc.clientWidth, work.scrollHeight-work.clientHeight,
+      work.scrollWidth-work.clientWidth, list.scrollHeight-list.clientHeight];
+  });
+  for (const [width, height] of [[1920,912], [1440,900], [1366,768], [1100,640]]) {
+    await progress.setViewportSize({width,height});
+    for (const mode of ["progressMany", "progressLong", "progress"]) {
+      await openOverview(progress, "?desk=" + mode);
+      if (mode === "progress") {
+        await progress.locator("#pet-progress-toggle").click();
+        assert.ok((await progress.locator("#pet-progress-footer").boundingBox()).height <= height * 0.4 + 1);
+        const left = await progress.locator("#pet-desk-pet").boundingBox();
+        const right = await progress.locator("#pet-desk-insights").boundingBox();
+        assert.ok(Math.abs(right.y - left.y) < 70 && right.x > left.x + left.width,
+          "expanded summary columns must be side by side and stay on the same row");
+      }
+      const dimensions = await measure();
+      assert.ok(dimensions.slice(0,4).every(size => size <= 1), `${width}×${height} ${mode} overflow ${dimensions}`);
+      if (mode === "progressMany") {
+        assert.equal(await progress.locator(".pet-progress-task").count(), 50);
+        assert.ok(dimensions[4] > 10, "main list must scroll");
+      }
+      if (mode === "progressLong") {
+        assert.equal(await progress.locator(".pet-progress-lines tbody tr").count(), 8);
+        assert.equal(await progress.locator(".pet-progress-lines tbody tr").first().getAttribute("class"), "pet-progress-owner");
+        const cell = progress.locator(".pet-progress-lines .pet-progress-clamp").first();
+        assert.ok(await cell.evaluate(node => node.scrollHeight > node.clientHeight), "long text is clamped");
+        assert.equal(await cell.getAttribute("title"), longText);
+      }
+    }
+  }
+  await progress.setViewportSize({width:390,height:844});
+  await openOverview(progress, "?desk=progressMany");
+  const phone = await measure();
+  assert.ok(phone[0] > 0 || phone[2] > 0, "narrow layout must scroll as one flow");
+  assert.ok(phone[1] <= 1 && phone[3] <= 1, "narrow layout must not overflow horizontally");
+  await progress.setViewportSize({width:1440,height:900});
+  await openOverview(progress, "?desk=progressMany");
+  for (const state of ["needs_owner","stalled","blocked","failed","stopped","waiting_others","running","idle"]) {
+    assert.ok(await progress.locator(`[data-progress-state="${state}"]`).count(), state);
+  }
+  assert.match(await progress.locator('[data-progress-state="stalled"]').innerText(), /No workstreams recorded/);
+  assert.match(await progress.locator('[data-progress-state="blocked"]').innerText(), /Failure <img src=x>/);
+  assert.equal(await progress.locator(".pet-progress-list").getAttribute("tabindex"), "0");
+  assert.deepEqual(await untranslated(progress), []);
+  await progress.locator('[data-pet-task-lifecycle="t-813"]').click();
+  const modal = progress.locator("dialog.pet-lifecycle-dialog");
+  await modal.getByText("Message from the pet").waitFor();
+  assert.match(await modal.innerText(), /How to unblock[\s\S]*Reserve a bench/);
+  assert.equal(await modal.locator("img, script").count(), 0);
+  assert.deepEqual(await untranslated(progress), []);
+  await progress.keyboard.press("Escape");
+  const standalone = progress.locator("#pet-desk-needs");
+  await standalone.locator("[data-pet-desk-approve]").click();
+  await standalone.locator("[data-pet-desk-confirm-yes]").click();
+  await progress.waitForFunction(() => window.__resolves.some(row => row.decision === "approve"));
+  await standalone.locator("[data-pet-desk-reject]").click();
+  await standalone.locator("[data-pet-desk-reject-reason]").fill("wait for owner input");
+  await progress.evaluate(() => {
+    document.querySelector("#pet-progress-footer").open = true;
+    document.querySelector(".pet-progress-list").scrollTop = 200;
+    document.querySelector("#pet-progress-table").dataset.progressProbe = "old";
+    window.__emit("task_status_changed");
+  });
+  await progress.waitForFunction(() => !document.querySelector("#pet-progress-table[data-progress-probe]"));
+  assert.equal(await progress.locator("#pet-progress-footer").getAttribute("open"), "");
+  assert.equal(await progress.locator(".pet-progress-list").evaluate(el => el.scrollTop), 200);
+  assert.equal(await standalone.locator("[data-pet-desk-reject-reason]:focus").inputValue(), "wait for owner input");
+  await standalone.locator("[data-pet-desk-reject-confirm]").click();
+  await progress.waitForFunction(() => window.__resolves.some(row => row.decision === "reject" && row.note === "wait for owner input"));
+  await progress.locator('[data-pet-desk-continue="t-790"]').click();
+  await progress.locator('[data-pet-desk-send="t-790"]').click();
+  await progress.waitForFunction(() => window.__continueWrites.length === 1);
+  await progress.locator('[data-pet-desk-stalled="t-790"]').waitFor({state:"detached"});
+  for (const [control, method] of [["follow", "POST"], ["ignore","PATCH"]]) {
+    await progress.locator(`[data-pet-watch-${control}][data-pet-watch-task="t-813"]`).click();
+    await progress.waitForFunction(expected => window.__watchWrites?.some(([verb,id]) => verb === expected && id === "t-813"), method);
+  }
+  await progress.locator('[data-pet-workbench-tab="records"]').click();
+  await progress.locator("#pet-record-tasks").waitFor();
+  assert.equal(await progress.locator(".pet-record-section h3").first().innerText(), "Tasks");
+  assert.equal(await progress.locator('#pet-record-toc-nav [data-pet-record-goto]').first().getAttribute("data-pet-record-goto"), "pet-record-tasks");
+  assert.equal(await progress.locator("#pet-record-tasks .pet-follow-list").count(), 3);
+  await progress.locator('#pet-record-tasks [data-pet-watch-follow][data-pet-watch-task="t-801"]').click();
+  await progress.waitForFunction(() => window.__watchWrites?.some(([method,id]) => method === "POST" && id === "t-801"));
+
+  const progressShots = process.env.AHA_PET_PROGRESS_SCREENSHOT_DIR;
+  if (progressShots) {
+    assert.ok(process.env.AHA_PET_PROGRESS_FONT_DIR, "Chinese screenshots need the scratch font package");
+    await mkdir(progressShots, {recursive: true});
+    const setupChinese = async (width, height) => {
+      await progress.setViewportSize({width,height});
+      await openOverview(progress, "?desk=progress&language=zh-CN");
+      for (const weight of [400,700]) await progress.addStyleTag({url: url + `/qa-font/${weight}.css`});
+      await progress.addStyleTag({content:'body,button {font-family:"Noto Sans SC",sans-serif!important}'});
+      await progress.evaluate(async () => {
+        await document.fonts.load('400 13px "Noto Sans SC"', "宠物工作台");
+        await document.fonts.ready;
+      });
+      await progress.waitForFunction(() => document.querySelector("[data-pet-progress-week]")?.textContent);
+    };
+    await setupChinese(1920,912);
+    await progress.screenshot({path:resolve(progressShots,"progress-1920x912.png")});
+    await progress.locator("#pet-progress-toggle").click();
+    await progress.screenshot({path:resolve(progressShots,"progress-expanded-1920x912.png")});
+    await setupChinese(1100,640);
+    await progress.screenshot({path:resolve(progressShots,"progress-1100x640.png")});
+  }
+  await progress.close();
 
   assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
   console.log("pet desk browser checks passed");

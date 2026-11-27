@@ -4203,3 +4203,88 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   .wv-term-screen { margin-inline: 3px; }
 }
 /* workspace-terminal:end */
+
+/* Pet workbench progress table */
+.pet-progress-desk { min-width: 0; font-size: var(--font-size-13); }
+.pet-progress-task { border: 1px solid var(--color-border-subtle); border-inline-start: 4px solid var(--progress-tone, var(--color-border-strong)); border-radius: var(--radius-control); padding: var(--space-2) var(--space-3); min-width: 0; }
+.pet-progress-task[data-progress-state="needs_owner"] { --progress-tone: var(--color-accent); --progress-chip: var(--color-accent-soft); }
+.pet-progress-task[data-progress-state="stalled"] { --progress-tone: var(--color-warning); --progress-chip: var(--color-warning-soft); }
+.pet-progress-task[data-progress-state="running"] { --progress-tone: var(--color-success); --progress-chip: var(--color-success-soft); }
+.pet-progress-task:is([data-progress-state="blocked"], [data-progress-state="failed"], [data-progress-state="stopped"]) { --progress-tone: var(--color-danger); --progress-chip: var(--color-danger-soft); }
+.pet-progress-task[data-progress-state="idle"] { --progress-tone: var(--color-border); }
+.pet-progress-task-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.pet-progress-task-head h4 { margin: 0; min-width: 0; font-size: var(--font-size-16); }
+.pet-progress-task-head .pet-desk-item-main { display: block; font-weight: 700; width: 100%; min-width: 0; overflow: hidden; }
+.pet-progress-task-head .pet-desk-item-main span, .pet-progress-now, .pet-progress-note, .pet-progress-summary, .pet-progress-chip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pet-progress-actions { margin-inline-start: auto; align-items: center; }
+.pet-progress-actions .pet-progress-continue { color: var(--color-accent); border-color: var(--color-accent); }
+.pet-progress-chip { max-width: 30%; border: 1px solid var(--color-border); border-radius: 999px; padding: 1px var(--space-2); font-size: var(--font-size-12); color: var(--color-text-muted); }
+.pet-progress-chip { background: var(--progress-chip, var(--color-surface-muted)); }
+.pet-progress-age, .pet-progress-note, .pet-progress-now > span:not([data-i18n-ignore]), .pet-progress-prose > span:not([data-i18n-ignore]) { color: var(--color-text-muted); }
+.pet-progress-age { white-space: nowrap; }
+.pet-progress-now, .pet-progress-prose, .pet-progress-note { margin: var(--space-1) 0 0; }
+.pet-progress-prose { overflow-wrap: anywhere; }
+.pet-progress-note { font-size: var(--font-size-12); }
+.pet-progress-note strong { color: var(--color-text); font-weight: 500; }
+.pet-progress-lines { width: 100%; margin-top: var(--space-1); border-collapse: collapse; table-layout: fixed; }
+.pet-progress-lines col:nth-child(1) { width: 19%; }
+.pet-progress-lines col:nth-child(2) { width: 11%; }
+.pet-progress-lines col:nth-child(3) { width: 21%; }
+.pet-progress-lines col:nth-child(4) { width: 23%; }
+.pet-progress-lines col:nth-child(5) { width: 26%; }
+.pet-progress-lines :is(th, td) { padding: var(--space-1) var(--space-2) var(--space-1) 0; vertical-align: top; text-align: start; overflow-wrap: anywhere; border-bottom: 1px solid var(--color-border-subtle); line-height: 1.45; }
+.pet-progress-lines thead th { color: var(--color-text-muted); font-weight: 500; font-size: var(--font-size-12); }
+.pet-progress-lines tbody tr:last-child > * { border-bottom: 0; }
+.pet-progress-owner { background: var(--color-accent-soft); }
+.pet-progress-owner th { box-shadow: inset 3px 0 var(--color-accent); padding-inline-start: var(--space-2); }
+.pet-progress-owner td:first-of-type { color: var(--color-accent-ink); font-weight: 700; }
+.pet-progress-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.pet-progress-approvals h3 { margin: 0; font-size: var(--font-size-14); }
+.pet-progress-approvals h3 small { color: var(--color-text-muted); font-weight: 400; }
+.pet-progress-approvals .pet-desk-scroll { max-height: 7rem; overflow-y: auto; }
+.pet-progress-linked { margin-top: var(--space-1); }
+.pet-progress-list { display: flex; flex-direction: column; gap: var(--space-2); padding-bottom: var(--space-2); }
+.pet-progress-table { padding-bottom: 0; }
+.pet-progress-footer { border-radius: var(--radius-card); border: 1px solid var(--color-border); background: var(--color-surface); min-width: 0; }
+.pet-progress-footer summary { display: flex; align-items: center; list-style: none; padding: var(--space-2) var(--space-3); gap: var(--space-3); color: var(--color-text-muted); font-size: var(--font-size-12); cursor: pointer; }
+.pet-progress-summary { flex: 1 1 0; min-width: 0; }
+.pet-progress-summary + .pet-progress-summary { border-inline-start: 1px solid var(--color-border); padding-inline-start: var(--space-3); }
+.pet-progress-summary strong { color: var(--color-text); font-size: var(--font-size-13); }
+.pet-progress-expand, .pet-progress-collapse { border: 1px solid var(--color-border); border-radius: var(--radius-control); padding: 2px var(--space-2); white-space: nowrap; }
+.pet-progress-footer:not([open]) .pet-progress-collapse, .pet-progress-footer[open] .pet-progress-expand { display: none; }
+.pet-progress-foot-body { max-height: calc(40dvh - 40px); overflow-y: auto; padding: 0 var(--space-3) var(--space-2); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); align-items: start; }
+.pet-progress-foot-body .pet-desk-scroll { overflow: visible; }
+@media (min-width: 1100px) and (min-height: 640px) {
+  .workspace:has(.pet-progress-desk) { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  .workspace:has(.pet-progress-desk) > * { flex: 0 0 auto; }
+  .workspace > .pet-workbench-page:has(.pet-progress-desk) { flex: 1 1 auto; min-height: 0; width: min(1600px, 100%); padding: var(--space-4) var(--space-5); grid-template-rows: auto minmax(0, 1fr); align-items: stretch; }
+  .pet-progress-desk > .pet-progress-table { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .pet-progress-list > * { flex: 0 0 auto; }
+  .pet-progress-approvals { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-3); }
+}
+@media (max-width: 1099px), (max-height: 639px) {
+  .pet-progress-task-head, .pet-progress-actions, .pet-progress-footer summary { flex-wrap: wrap; }
+  .pet-progress-actions { margin-inline-start: 0; }
+  .pet-progress-chip { max-width: 100%; }
+  .pet-progress-foot-body { grid-template-columns: minmax(0, 1fr); max-height: none; }
+}
+@media (max-width: 1099px), (max-height: 639px) {
+  .pet-workbench-body:has(> .pet-progress-desk) { min-width: 0; }
+  .pet-progress-desk, .pet-progress-list { min-width: 0; max-width: 100%; }
+  .pet-progress-table, .pet-progress-approvals { grid-template-columns: minmax(0, 1fr); }
+  .pet-progress-task-head .pet-progress-age { max-width: 100%; white-space: normal; }
+  .pet-progress-actions { padding-inline-start: 0; }
+}
+.pet-progress-foot-body > .pet-desk-insights { grid-area: auto; }
+@media (min-width: 1100px) and (min-height: 640px) {
+  .pet-progress-approvals .pet-desk-item-body, .pet-progress-approvals .pet-desk-item-main {
+    display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap;
+  }
+  .pet-progress-approvals .pet-desk-reject-form { flex-basis: 100%; }
+}
+.pet-progress-task:is([data-progress-state="needs_owner"], [data-progress-state="stalled"]) .pet-progress-chip {
+  color: var(--progress-tone); font-weight: 700;
+}
+@media (max-width: 1199px) {
+  .pet-progress-footer summary { padding-inline-end: var(--space-7); }
+}

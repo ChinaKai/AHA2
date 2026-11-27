@@ -23,7 +23,7 @@ test("state card shows open lines first, escapes server text and folds closed li
   const card = {...memory, lines: [
     {id: "docs", title: "Finish docs", owner: "self", state: "closed", updated_at: stamp},
     {id: "device", title: "Validate <b>", owner: "other", who: 'Lab & "QA"', state: "blocked",
-      step: "Build <sent>", blocker: "<img src=x>", updated_at: stamp},
+      step: "Build <sent>", blocker: "<img src=x>", plan: "Ask <QA> to reserve a bench", updated_at: stamp},
   ]};
   try {
     applyLocale("zh-CN");
@@ -39,11 +39,12 @@ test("state card shows open lines first, escapes server text and folds closed li
     assert.ok(activeAt < summaryAt && summaryAt < closedAt, "closed work must be inside the fold after active work");
     assert.match(zh, /进展.+Build &lt;sent&gt;/);
     assert.match(zh, /卡点.+&lt;img src=x&gt;/);
-    assert.doesNotMatch(zh, /<img src=x>|Validate <b>|Build <sent>/);
+    assert.match(zh, /怎么解.+Ask &lt;QA&gt; to reserve a bench/);
+    assert.doesNotMatch(zh, /<img src=x>|Validate <b>|Build <sent>|<QA>/);
 
     applyLocale("en-US");
     const en = renderTaskMemory(card);
-    for (const word of ["Workstreams", "Blocked", "Responsible", "Progress", "Blocker", "Closed workstreams (1)", "The Task"]) {
+    for (const word of ["Workstreams", "Blocked", "Responsible", "Progress", "Blocker", "How to unblock", "Closed workstreams (1)", "The Task"]) {
       assert.ok(en.includes(word), `missing English label: ${word}`);
     }
     assert.doesNotMatch(en, /\p{Script=Han}/u);

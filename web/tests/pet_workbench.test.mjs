@@ -1572,7 +1572,7 @@ test("every desk catalog key exists in both locales", async () => {
 
 test("the workbench passes the desk and a fresh clock to the overview", async () => {
   const main = await readFile(resolve(root, "web/src/main.ts"), "utf8");
-  assert.match(main, /desk: deskContinue\.visible\(view\.desk\),\n\s*now: Date\.now\(\),/);
+  assert.match(main, /desk: deskContinue\.visible\(view\.desk\),\n\s*insights,\n\s*now: Date\.now\(\),/);
   assert.match(main, /jump === "records"/);
   assert.match(main, /openOverviewApproval\(button\.dataset\.petApprovalOpen \|\| ""\)/);
   const types = await readFile(resolve(root, "web/src/types.ts"), "utf8");
@@ -1686,7 +1686,7 @@ test("the last 7 days block renders counts, outcomes and the token scope", async
   assert.match(html, /你纠正了 2 次/);
   assert.match(html, /宠物被唤醒 40 次，其中 31 次没有要推进的事<\/strong><small>这 7 天用了 1,234,567 Token<\/small>/);
   html = renderPetInsightsBody({...insights, wakes: {...insights.wakes, token_scope: "cumulative"}}, options);
-  assert.match(html, /宠物任务累计用了 1,234,567 Token（这 7 天的用量拆不出来）/);
+  assert.doesNotMatch(html, /宠物任务累计用了|1,234,567 Token/);
   assert.doesNotMatch(html, /这 7 天用了/);
   for (const failed of [null, undefined, [], "x"]) {
     assert.match(renderPetInsightsBody(failed, options), /暂时读不到近 7 天的数据。/);
@@ -1706,7 +1706,7 @@ test("the English insights, loop waits and last reply have no Chinese interface 
     const chrome = html => html.replace(/<(\w+)[^>]*data-i18n-ignore[^>]*>[\s\S]*?<\/\1>/g, "");
     const body = renderPetInsightsBody({from: "a", to: "b", actions: 1, approvals: {total: 1, approved: 1, rejected: 0, cancelled: 0, pending: 0, ideas: 0}, corrections: 0, wakes: {turns: 2, noop: 1, tokens: 5, token_scope: "cumulative"}}, {translate: i18n.t, formatTime: v => v});
     assert.doesNotMatch(body, /[一-鿿]/);
-    assert.match(body, /Tokens for the whole pet task: 5/);
+    assert.doesNotMatch(body, /Tokens for the whole pet task/);
     const english = renderPetInsightsBody({from: "2026-11-18T16:00:00Z", to: "2026-11-26T02:00:00Z", actions: 0, approvals: {}, corrections: 0, wakes: {}}, {translate: i18n.t, formatTime: v => v});
     assert.match(english, /\d{4}-\d\d-\d\d to today<\/small>/);
     assert.doesNotMatch(renderPetInsightsBody(null, {translate: i18n.t, formatTime: v => v}), /[一-鿿]/);
@@ -2200,6 +2200,42 @@ test("lifecycle timeline words line changes, closing events and review verdicts 
     assert.match(zh, /<p>任务自己 · 进行中<\/p>/);
     assert.match(zh, /<strong>评审结论<\/strong> · 通过 /);
     assert.doesNotMatch(zh.replace(/<span data-i18n-ignore>[\s\S]*?<\/span>/g, "").replace(/<[^>]+>/g, " "), /\b(self|open|waiting|blocked|APPROVE|skipped)\b/, "no raw enum words outside server text");
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("progress payload selects the new overview and leaves unrecorded fields empty", async () => {
+  const {renderPetOverview, renderPetRecords} = await import("../build/pet_desk.js");
+  const i18n = await deskCatalog("en-US");
+  try {
+    const old = deskFixture();
+    const options = deskOptions(i18n, old);
+    const progress = {...old,
+      needs_owner: [{kind: "approval", title: "Standalone approval", approval_id: "solo"}],
+      progress_total: 1,
+      progress: [{
+        task_id: "p-1", task_code: "task-7", title: "Inspect <img>", state: "waiting_others",
+        who: "QA <Lab>", last_active: "2026-11-26T13:00:00Z", lines_recorded: true,
+        lines: [{title: "Bench", owner: "other", who: "Lab", blocker: "Busy", plan: "Request <slot>"}],
+        approval: {kind: "owner_decision", id: "linked", title: "<Plan> approval"},
+      }],
+    };
+    const html = renderPetOverview({...options, desk: progress});
+    assert.match(html, /pet-progress-table/);
+    assert.doesNotMatch(html, /pet-desk-board|pet-desk-follows/);
+    assert.match(html, /QA &lt;Lab&gt;/);
+    assert.match(html, /scope="col">How to unblock/);
+    assert.match(html, /scope="row"[\s\S]+Request &lt;slot&gt;/);
+    assert.match(html, /data-pet-desk-approval="linked"/);
+    assert.match(html, /data-pet-desk-approval="solo"/);
+    assert.doesNotMatch(html, /<img>|<slot>|<Plan>/);
+    assert.match(renderPetOverview(options), /pet-desk-board/);
+    assert.match(renderPetOverview({...options, desk: {...progress, progress: []}}), /No work in progress/);
+    const records = renderPetRecords([], [], {translate: i18n.t, emptyCore: "Empty", emptyWorklog: "Empty",
+      tasks: {...options, desk: {...progress, recent: [], recent_total: 0}}});
+    assert.match(records, /data-pet-record-goto="pet-record-tasks">Tasks/);
+    assert.match(records, /id="pet-record-tasks"[\s\S]+Recent activity \(0\)/);
   } finally {
     i18n.applyLocale("zh-CN");
   }
