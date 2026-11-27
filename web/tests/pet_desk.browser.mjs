@@ -288,6 +288,27 @@ const longProgress = {
     lines: Array.from({length: 8}, (_, i) => progressLine(String(i), longText, i === 7 ? "owner" : "other", longText, longText, longText, longText)),
   })],
 };
+const watch8Named = [
+  ...progressRows.map(row => ({task_id: row.task_id, code: row.task_code, title: row.title, status: "waiting_user",
+    state: row.watched ? "followed" : "unfollowed", watched: row.watched, ignored: false, reason: row.watched ? "manual" : "",
+    created_at: row.last_active, updated_at: row.last_active})),
+  ...watchSet(3, 3, 3).map((row, i) => ({...row, code: "task-" + (823 + i),
+    title: ["核对发布窗口", "验收本地录制", "跟进渠道可用性", "过时的同步试验", "旧工作区整理", "关闭的迁移提案", "检查构建日志", "清理旧镜像", "补齐打包说明"][i],
+    ignored_at: row.ignored ? row.updated_at : undefined})),
+];
+const watch8Sample = {...progressDesk,
+  recent: [...watch8Named].sort((a,b) => b.updated_at.localeCompare(a.updated_at)).map(row => ({task_id: row.task_id, task_code: row.code, title: row.title,
+    status: row.status, last_active: row.updated_at, watched: row.watched, ignored: row.ignored})),
+  recent_total: watch8Named.length,
+};
+const watch8Desk = {
+  empty: progressDesk, one: progressDesk, many: progressDesk, sample: watch8Sample,
+  busy: {...progressDesk, progress: moreProgress.progress.slice(0, 15), progress_total: 15},
+};
+const watch8Many = watchSet(30, 30, 30).map((row, i) => !row.ignored ? row : {
+  ...row, ignored_at: row.updated_at, watched: i % 2 === 0, reason: i % 2 === 0 ? "auto" : "ignored",
+});
+const watch8Sets = {empty: [], one: watchSet(1, 1, 1), many: watch8Many, busy: watch8Many, sample: watch8Named};
 const phase7Core = [
   {name:"identity.md",content:"# 身份\n\n我是 AHA 的宠物，负责协助巡检和跟进任务。"},
   {name:"principles.md",content:"# 做事准则\n\n" + "遇到卡点先保留证据，下一轮沿着已有结果继续。\n".repeat(180)},
@@ -339,6 +360,14 @@ const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
 if (phase7) window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
+const watch8 = params.get("watch8");
+const watch8Desks = ${JSON.stringify(watch8Desk)};
+const watch8Lists = ${JSON.stringify(watch8Sets)};
+if (watch8) window.__desk = watch8Desks[watch8];
+const watchRows = watch8 ? watch8Lists[watch8] : (phase7 ? (phase7Empty ? [] : ${JSON.stringify(phase7Watches)}) :
+  (params.get("desk") === "workstreams" ? workstreamWatches : watchSets[params.get("watches")]) ||
+  (layoutDesks[params.get("desk")] ? ${JSON.stringify(layoutWatches)} : ${JSON.stringify(watches)}));
+window.__watchReadWaiters = [];
 const weekInsights = params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
   layoutDesks[params.get("desk")] ? ${JSON.stringify(ownerInsights)} : ${JSON.stringify(insights)};
 window.__workbenchQueries = [];
@@ -424,15 +453,30 @@ window.fetch = async (input, init = {}) => {
     const method = init.method || "GET";
     (window.__watchWrites ||= []).push([method, id]);
     const recent = window.__desk?.recent?.find(item => item.task_id === id);
-    if (recent) {
-      const ignored = method === "PATCH" && JSON.parse(init.body).ignored;
-      if (method === "POST") recent.watched = true;
-      if (ignored) {
-        window.__desk.recent = window.__desk.recent.filter(item => item.task_id !== id);
-        window.__desk.recent_total--;
-      }
-      workstreamWatches.push({...recent, code: recent.task_code, updated_at: recent.last_active, created_at: recent.last_active, reason: "manual", ignored});
+    const progress = window.__desk?.progress?.find(item => item.task_id === id);
+    const watched = method === "POST";
+    const ignored = method === "PATCH" && JSON.parse(init.body).ignored;
+    const state = watched ? "followed" : ignored ? "ignored" : "unfollowed";
+    const flags = {state, watched, ignored};
+    let row = watchRows.find(item => item.task_id === id);
+    if (!row && (recent || progress)) {
+      row = {task_id:id, code:(recent || progress).task_code, title:(recent || progress).title,
+        status:recent?.status ?? "waiting_user", created_at:(recent || progress).last_active,
+        updated_at:(recent || progress).last_active};
+      watchRows.push(row);
     }
+    if (row) Object.assign(row, flags, {reason: watched ? "manual" : ignored ? "ignored" : "", ignored_at: ignored ? row.updated_at : undefined});
+    if (recent) Object.assign(recent, flags);
+    if (progress) {
+      progress.watched = watched;
+      if (ignored) {
+        window.__desk.progress = window.__desk.progress.filter(item => item !== progress);
+        window.__desk.progress_total--;
+        const count = ["failed","blocked","stopped"].includes(progress.state) ? "trouble" : progress.state;
+        window.__desk.progress_counts[count]--;
+      }
+    }
+    return json({ok:true, watch:row});
   }
   if (path.startsWith("/api/v1/pet/approvals/") && path.endsWith("/resolve")) {
     const id = decodeURIComponent(path.split("/")[5]);
@@ -475,6 +519,12 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/pet/workbench") {
     const limit = Number(url.searchParams.get("approval_limit") || 50);
     window.__workbenchQueries.push(limit);
+    if (window.__holdWatchReads) {
+      const snapshot = json({ok:true, core:[], worklog:[], approvals:[], watches:watchRows, desk:window.__desk,
+        updated_at:new Date().toISOString(), inspection:{health:"ok"}});
+      await new Promise(resolve => window.__watchReadWaiters.push(resolve));
+      return snapshot;
+    }
     if (phase7 === "fail") return json({ok:false,message:"Workbench unavailable"},400);
     if (phase7 === "loading") await new Promise(() => {});
     if (phase7) {
@@ -486,7 +536,7 @@ window.fetch = async (input, init = {}) => {
 
       return json({ok:true,core:phase7Empty ? [] : ${JSON.stringify(phase7Core)},worklog:log,
         worklog_total:phase7 === "paging" ? 31 : log.length,desk:window.__desk,approvals,approval_total:phase7Empty?0:60,
-        watches:phase7Empty?[]:${JSON.stringify(phase7Watches)},channels:[],updated_at:new Date().toISOString()});
+        watches:watchRows,channels:[],updated_at:new Date().toISOString()});
     }
     if (window.__workbenchFailAfter && window.__workbenchQueries.length > 1) return json({ok: false, error: "workbench_refresh_failed"}, 500);
     const history = params.get("history") === "1";
@@ -495,7 +545,7 @@ window.fetch = async (input, init = {}) => {
     return json({
       ok: true, core: [{name: "loops.md", content: "loops"}, {name: "identity.md", content: "identity"}, {name: "principles.md", content: "principles"}, {name: "agenda.md", content: "agenda"}], worklog: [{date: "2026-11-25", content: "做了一件事"}], worklog_total: 1, approvals, approval_total: history ? historyApprovals.length : allApprovals.length,
       approval_counts: history ? Object.values(historyApprovals.reduce((groups, item) => { const key = (item.kind === "idea" ? "idea" : "owner_decision") + item.status; groups[key] = groups[key] || {kind: item.kind, status: item.status, count: 0}; groups[key].count++; return groups; }, {})) : [{kind: "idea", status: "pending", count: 1}, {kind: "owner_decision", status: "pending", count: 1}],
-      watches: (params.get("desk") === "workstreams" ? workstreamWatches : watchSets[params.get("watches")]) || (layoutDesks[params.get("desk")] ? ${JSON.stringify(layoutWatches)} : ${JSON.stringify(watches)}), updated_at: new Date().toISOString(),
+      watches: watchRows, updated_at: new Date().toISOString(),
       inspection: {health: "ok", version: "9.9.9", web_version: "web-1", uptime_minutes: 125, checked_at: new Date().toISOString(), pending_approvals: 2},
       channels: [{id: "c-1", name: "Mail", status: "degraded", pending: 3, degraded: true}], channel_total: 1,
       ...(window.__desk ? {desk: window.__desk} : {}),
@@ -566,7 +616,7 @@ window.__workbenchFailAfter = params.get("workbench") === "fail-after";
 sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "pet-workbench"}));
 `;
 
-const html = `<!doctype html><html lang="en-US"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"></head><body><div id="app"></div><div id="app-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div><script src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
+const html = `<!doctype html><html lang="en-US"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"><script src="/assets/assistant/ui-scale.js"></script></head><body><div id="app"></div><div id="app-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div><script src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
 
 // While deskChunkFailures > 0 the server refuses the lazy desk module, so the
 // test can prove a failed chunk shows a retry card instead of a blank tab.
@@ -601,7 +651,7 @@ const server = createServer(async (request, response) => {
     } else if (name === "/favicon.ico") {
       response.writeHead(204).end();
     } else if (name.startsWith("/assets/")) {
-      response.setHeader("Content-Type", name.endsWith(".svg") ? "image/svg+xml" : "image/png");
+      response.setHeader("Content-Type", name.endsWith(".js") ? "text/javascript" : name.endsWith(".svg") ? "image/svg+xml" : "image/png");
       response.end(await readFile(resolve(root, "web/build", name.replace(/^\//, ""))));
     } else {
       if (!/^\/[a-z0-9_]+\.(?:js|css)$/.test(name)) { response.writeHead(404).end(); return; }
@@ -651,9 +701,185 @@ const closeDialog = async page => {
   await page.waitForSelector("dialog.pet-approval-detail-dialog", {state: "detached"});
 };
 
+// Step eight: watch panels, canonical actions and a last-7-days records pane.
+async function checkWatchLists(browser) {
+  const shots = process.env.AHA_PET_WATCH_SCREENSHOT_DIR;
+  if (shots) await mkdir(shots, {recursive:true});
+  const page = await browser.newPage({viewport:{width:1920,height:1080},locale:shots ? "zh-CN" : "en-US", reducedMotion:"reduce"});
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const open = (mode, hash = "") => openOverview(page, `?watch8=${mode}&language=${shots ? "zh-CN" : "en-US"}${hash}`);
+  const geom = () => page.evaluate(() => {
+    const doc = document.scrollingElement, work = document.querySelector(".workspace");
+    const list = document.querySelector(".pet-progress-list");
+    const task = list.firstElementChild;
+    const scale = Number(document.documentElement.style.getPropertyValue("--ui-scale")) || 1;
+    const bounds = node => node.getBoundingClientRect();
+    const groups = [...document.querySelectorAll(".pet-desk-follows > section")].map(section => {
+      const body = section.querySelector(".pet-follow-body");
+      const r = bounds(section);
+      return {title:section.querySelector("h3").innerText, count:body.querySelectorAll("article").length,
+        x:r.x/scale, y:r.y/scale, width:r.width/scale, height:r.height/scale,
+        visible:r.height>0 && r.top>=0 && r.bottom<=innerHeight+1 && body.clientHeight>0,
+        scroll:body.scrollHeight-body.clientHeight};
+    });
+    return {
+      pageOverflow:[doc.scrollHeight-doc.clientHeight, doc.scrollWidth-doc.clientWidth,
+        work.scrollHeight-work.clientHeight, work.scrollWidth-work.clientWidth],
+      complete:bounds(task).top>=bounds(list).top-1 && bounds(task).bottom<=bounds(list).bottom+1,
+      groups, scale, visibleTaskCount:list.querySelectorAll(".pet-progress-task").length,
+      mainHeight:bounds(list).height/scale,
+    };
+  });
+  const titles = shots ? ["关注","非关注","忽略"] : ["Following","Not following","Ignored"];
+  const verify = async (width, height, mode, count) => {
+    const label = `${width}×${height} ${mode}`;
+    const m = await geom();
+    assert.ok(m.pageOverflow.every(x => x <= 1), label + " document/workspace " + m.pageOverflow);
+    assert.ok(m.complete, label + " first progress task must fit");
+    assert.deepEqual(m.groups.map(group => group.count), [count,count,count], label);
+    assert.deepEqual(m.groups.map(group => group.title),
+      titles.map(title => shots ? title + "（" + count + "）" : title + " (" + count + ")"), label);
+    assert.ok(m.groups.every(group => group.visible && group.y === m.groups[0].y &&
+      Math.abs(group.width - m.groups[0].width) <= 1), label + " three equal-width, visible headings");
+    if (count === 30) assert.ok(m.groups.every(group => group.scroll > 0), label + " three independent scrollers");
+    if (mode === "busy") assert.equal(m.visibleTaskCount, 15);
+    return m;
+  };
+  if (!shots) {
+    for (const [width,height] of [[1920,1080],[1440,900],[1280,720],[1100,640]]) {
+      await page.setViewportSize({width,height});
+      let smallHeight = 0;
+      for (const [mode,count] of [["empty",0],["one",1],["many",30],["busy",30]]) {
+        await open(mode);
+        const m = await verify(width,height,mode,count);
+        if (mode === "one") {
+          smallHeight = m.groups[0].height;
+          assert.ok(m.groups.every(group => group.scroll <= 1), "one row per group fits without scrolling");
+        }
+        if (mode === "many") assert.ok(smallHeight < m.groups[0].height, `${width}×${height}: short lists shrink with their content (${smallHeight} vs ${m.groups[0].height})`);
+      }
+    }
+    let normalized;
+    for (const [width,height,scale] of [[1920,1080,1],[2560,1440,4/3],[3840,2160,2]]) {
+      await page.setViewportSize({width,height});
+      await open("busy");
+      const m = await verify(width,height,"busy",30);
+      assert.ok(Math.abs(m.scale-scale)<.001);
+      const sizes = [m.mainHeight, ...m.groups.flatMap(group => [group.x,group.y,group.width,group.height])];
+      normalized ??= sizes;
+      assert.ok(sizes.every((size,i) => Math.abs(size-normalized[i])<=4), "scaled geometry " + sizes + " vs " + normalized);
+    }
+    await page.setViewportSize({width:390,height:844});
+    await open("busy");
+    const narrow = await geom();
+    assert.ok(narrow.pageOverflow[0]>0 || narrow.pageOverflow[2]>0);
+    assert.ok(narrow.pageOverflow[1]<=1 && narrow.pageOverflow[3]<=1);
+    assert.ok(narrow.groups.every((group,i) => i===0 || group.y>narrow.groups[i-1].y));
+
+    await page.setViewportSize({width:1920,height:1080});
+    await open("sample");
+    const row = (section,id) => page.locator(section).locator("article, .pet-progress-task").filter({has:page.locator(`[data-pet-task-lifecycle="${id}"]`)});
+    const actions = (section,id) => row(section,id).locator("[data-pet-watch-task]");
+    const click = async button => {
+      await button.evaluate(el => el.focus({preventScroll:true}));
+      await page.keyboard.press("Enter");
+    };
+    assert.deepEqual(await actions("#pet-overview-ignored","t-fi0").allInnerTexts(), ["Follow","Stop ignoring"]);
+    assert.deepEqual(await actions("#pet-overview-unfollowed","t-813").allInnerTexts(), ["Follow","Ignore"]);
+    assert.deepEqual(await actions("#pet-overview-follows","t-276").allInnerTexts(), ["Unfollow","Ignore"]);
+    assert.match(await row("#pet-overview-ignored","t-fi0").innerText(), /Ignored at/);
+    assert.match(await row("#pet-overview-follows","t-276").innerText(), /Manual/i);
+    const list = page.locator(".pet-progress-list");
+    const scrollTop = await list.evaluate(el => { el.scrollTop = 10; return el.scrollTop; });
+    assert.ok(scrollTop > 0, "the progress list was scrolled before the watch action");
+    // Start a GET with an old snapshot before the mutation. The action must
+    // update both surfaces immediately and survive that response.
+    await page.evaluate(() => {
+      window.__holdWatchReads = true;
+      window.__emit("task_status_changed");
+    });
+    await page.waitForFunction(() => window.__watchReadWaiters.length > 0);
+    await click(actions(".pet-progress-list","t-813").first());
+    await row("#pet-overview-follows","t-813").waitFor();
+    assert.deepEqual(await actions(".pet-progress-list","t-813").allInnerTexts(), ["Unfollow","Ignore"]);
+    assert.equal(await page.locator(':focus[data-pet-task-lifecycle="t-813"]').count(), 1);
+    assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
+    await page.evaluate(() => window.__watchReadWaiters.shift()());
+    await page.waitForFunction(() => window.__watchReadWaiters.length > 0);
+    assert.deepEqual(await actions(".pet-progress-list","t-813").allInnerTexts(), ["Unfollow","Ignore"]);
+    assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
+    await page.evaluate(() => {
+      window.__holdWatchReads = false;
+      window.__watchReadWaiters.shift()();
+    });
+    await actions("#pet-overview-follows","t-813").last().click();
+    await row("#pet-overview-ignored","t-813").waitFor();
+    assert.equal(await row(".pet-progress-list","t-813").count(), 0);
+    assert.deepEqual(await actions("#pet-overview-ignored","t-813").allInnerTexts(), ["Follow","Stop ignoring"]);
+    await actions("#pet-overview-ignored","t-813").last().click();
+    await row("#pet-overview-unfollowed","t-813").waitFor();
+    await actions("#pet-overview-ignored","t-fi0").first().click();
+    await row("#pet-overview-follows","t-fi0").waitFor();
+    assert.doesNotMatch(await page.locator(".pet-progress-desk").innerText(), /\b(?:Restore|Resume)\b/);
+    assert.deepEqual(await untranslated(page), []);
+
+    await page.goto(`${url}/?watch8=sample&language=en-US#pet-workbench?tab=records&group=tasks`);
+    const recent = page.locator("#pet-record-tasks");
+    await recent.locator("table").waitFor();
+    assert.equal(await recent.locator("h3").innerText(), "Recent activity");
+    assert.equal(await recent.locator(".pet-follow-list").count(), 0);
+    assert.equal(await page.locator('[data-pet-record-count="tasks"]').innerText(), String(watch8Named.length));
+    assert.equal(await recent.locator("thead th[scope=col]").count(), 5);
+    const recentRow = recent.locator("tbody tr").filter({has:page.locator('[data-pet-task-lifecycle="t-fi1"]')});
+    assert.equal(await recentRow.locator("th[scope=row]").evaluate(el => getComputedStyle(el).textTransform), "none");
+    await page.evaluate(() => { window.__holdWatchReads = true; });
+    await click(recentRow.locator('[data-pet-watch-ignore="false"]'));
+    await recentRow.getByText("Not following",{exact:true}).waitFor();
+    assert.deepEqual(await recentRow.locator("[data-pet-watch-task]").allInnerTexts(), ["Follow","Ignore"]);
+    assert.equal(await recentRow.locator(':focus[data-pet-task-lifecycle="t-fi1"]').count(), 1);
+    assert.equal(await recent.locator(".pet-record-scroll").getAttribute("tabindex"), "0");
+    assert.deepEqual(await untranslated(page), []);
+    await page.evaluate(() => {
+      window.__holdWatchReads = false;
+      window.__watchReadWaiters.splice(0).forEach(resolve => resolve());
+    });
+    // Reserve enough clearance for the default pet at the bottom right.
+    await open("many");
+    const ignored = page.locator("#pet-overview-ignored .pet-follow-body");
+    await ignored.focus();
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => document.querySelector("#pet-overview-ignored .pet-follow-body").scrollTop > 100);
+    const lastButton = ignored.locator("[data-pet-watch-ignore]").last();
+    await lastButton.click({trial:true});
+  } else {
+    for (const [width,height,mode,name] of [
+      [1920,1080,"sample","overview-1920x1080"],[1920,1080,"many","overview-30-each-1920x1080"],
+      [1100,640,"sample","overview-1100x640"],
+    ]) {
+      await page.setViewportSize({width,height});
+      await open(mode);
+      if (mode === "many") await verify(width,height,mode,30);
+      else assert.ok((await geom()).complete, name + " first progress task must fit");
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({path:resolve(shots,name+".png"),animations:"disabled"});
+    }
+    await page.setViewportSize({width:1920,height:1080});
+    await page.goto(`${url}/?watch8=sample&language=zh-CN#pet-workbench?tab=records&group=tasks`);
+    await page.locator("#pet-record-tasks .pet-recent-table").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({path:resolve(shots,"records-recent-1920x1080.png"),animations:"disabled"});
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log("pet watch browser checks passed");
+}
+
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
+  await checkWatchLists(browser);
+  if (!process.env.AHA_PET_WATCH_SCREENSHOT_DIR && !process.env.AHA_PET_WATCH_CHECK_ONLY) {
   const page = await browser.newPage({viewport: {width: 1400, height: 1000}, locale: "en-US"});
   const errors = [];
   // The Task stub answers 404 on purpose: this test only proves the click asks
@@ -1459,10 +1685,10 @@ try {
         assert.ok(!list.scrolls || list.height === tallest, `${label}: a scrolling list is the full strip height`);
       }
       if (set === "small") {
-        assert.deepEqual(f.lists.map(list => list.rows), [1, 2, 1]);
-        assert.ok(f.lists[0].height < tallest && f.lists[2].height < tallest || width < 1366, `${label}: the one-row lists are shorter than the two-row list`);
+        assert.deepEqual(f.lists.map(list => list.rows), [1, 1, 2]);
+        assert.ok(f.lists[0].height < tallest && f.lists[1].height < tallest || width < 1366, `${label}: the one-row lists are shorter than the two-row list`);
       } else {
-        assert.deepEqual(f.lists.map(list => list.rows), [200, 300, 50]);
+        assert.deepEqual(f.lists.map(list => list.rows), [200, 50, 300]);
         assert.ok(f.lists.every(list => list.scrolls), `${label}: every long list scrolls inside`);
         // Scrolling a list keeps its title where it is and the page still.
         const ignoredBody = layoutPage.locator("#pet-overview-ignored .pet-follow-body");
@@ -1470,7 +1696,7 @@ try {
         await layoutPage.keyboard.press("End");
         await layoutPage.waitForFunction(() => document.querySelector("#pet-overview-ignored .pet-follow-body").scrollTop > 0);
         const after = await followStrip(layoutPage);
-        assert.equal(after.lists[1].title, f.lists[1].title, `${label}: the title does not scroll away`);
+        assert.equal(after.lists[2].title, f.lists[2].title, `${label}: the title does not scroll away`);
         fitsBoard(await layout(layoutPage), `${label} scrolled`);
       }
     }
@@ -1523,14 +1749,9 @@ try {
   assert.doesNotMatch(await locator("#pet-desk-later").innerText(), /obsolete question/);
   await locator("#pet-desk-later summary").click();
   assert.match(await locator("#pet-desk-waiting .kind-line").innerText(), /Waiting for Design, Docs[\s\S]+Navigation diagram[\s\S]+Docs pass/);
-  assert.deepEqual(await locator(".pet-desk-follows > section").evaluateAll(el => el.map(node => node.id)), ["pet-overview-follows", "pet-overview-recent", "pet-overview-ignored"]);
-  const recent = locator("#pet-overview-recent");
-  assert.deepEqual(await recent.locator("[data-pet-task-lifecycle]").evaluateAll(el => el.map(node => node.dataset.petTaskLifecycle)), ["t-recent-done", "t-recent-watched", "t-recent-cancelled"]);
-  assert.match(await recent.innerText(), /Recent activity \(5\)[\s\S]+Profiled the task list[\s\S]+Completed[\s\S]+\d{4}-\d{2}-\d{2}[\s\S]+2 more not shown/i);
-  assert.equal(await recent.locator(".pet-watch-row.terminal").count(), 2);
-  assert.equal(await recent.locator("[data-pet-watch-follow]").count(), 2);
-  assert.equal(await recent.locator("[data-pet-watch-unfollow]").count(), 0);
-  assert.equal(await recent.locator("[data-pet-watch-ignore]").count(), 3);
+  assert.deepEqual(await locator(".pet-desk-follows > section").evaluateAll(el => el.map(node => node.id)),
+    ["pet-overview-follows", "pet-overview-unfollowed", "pet-overview-ignored"]);
+  assert.equal(await locator(".pet-recent-table").count(), 0);
   assert.deepEqual(await untranslated(streamsPage), []);
   assert.equal(await streamsPage.evaluate(() => window.__lifecycleReads.length), 0, "zero lifecycle reads on overview load");
 
@@ -1593,11 +1814,6 @@ try {
   await backgroundRefresh();
   assert.equal(await round.getAttribute("open"), "");
   assert.equal(await streamsPage.evaluate(() => window.__lifecycleReads.length), modalReads);
-  // Even if an older server posts out-of-order timestamps, the browser
-  // preserves its response order.
-  await streamsPage.evaluate(() => window.__desk.recent.reverse());
-  await backgroundRefresh();
-  assert.deepEqual(await recent.locator("[data-pet-task-lifecycle]").evaluateAll(el => el.map(node => node.dataset.petTaskLifecycle)), ["t-recent-cancelled", "t-recent-watched", "t-recent-done"]);
   for (const [width, height] of [[1920, 912], [1440, 900], [1366, 768], [1100, 640]]) {
     await streamsPage.setViewportSize({width, height});
     fitsBoard(await layout(streamsPage), `lifecycle ${width}x${height}`);
@@ -1610,7 +1826,7 @@ try {
   await locator('#pet-desk-needs [data-pet-task-lifecycle="t-813"]:focus').waitFor();
 
   await locator("#pet-desk-later summary").click();
-  for (const id of ["t-later", "t-line", "t-805", "t-811", "t-stall-one", "t-w", "t-recent-done", "t-ig0"]) {
+  for (const id of ["t-later", "t-line", "t-805", "t-811", "t-stall-one", "t-w", "t-ig0"]) {
     const trigger = locator(`[data-pet-task-lifecycle="${id}"]`);
     await launchLifecycle(trigger);
     assert.ok((await lifecycle.locator("h2").innerText()).includes(id), id);
@@ -1688,11 +1904,24 @@ try {
   assert.match(await locator(".pet-desk-status-counts").innerText(), /2 for you\s+1 stalled/);
   await streamsPage.clock.runFor(5000);
   await streamsPage.waitForFunction(count => window.__workbenchQueries.length > count, preSendReads);
-  await recent.locator('[data-pet-watch-follow][data-pet-watch-task="t-recent-done"]').click();
+  // The records table preserves the server's order even for older payloads.
+  await streamsPage.evaluate(() => window.__desk.recent.reverse());
+  await backgroundRefresh();
+  await streamsPage.locator('[data-pet-workbench-tab="records"]').click();
+  const recent = locator(".pet-recent-table");
+  await recent.waitFor();
+  assert.deepEqual(await recent.locator("[data-pet-task-lifecycle]").evaluateAll(el => el.map(node => node.dataset.petTaskLifecycle)), ["t-recent-cancelled", "t-recent-watched", "t-recent-done"]);
+  assert.match(await locator("#pet-record-tasks").innerText(), /Recent activity[\s\S]+Profiled the task list[\s\S]+Completed[\s\S]+\d{4}-\d{2}-\d{2}[\s\S]+2 more not shown/i);
+  assert.equal(await recent.locator('[data-pet-watch-follow]:disabled').count(), 2);
+  await streamsPage.evaluate(() => { window.__lifecycleMode = "ok"; });
+  await launchLifecycle(recent.locator('[data-pet-task-lifecycle="t-recent-done"]'));
+  assert.match(await lifecycle.locator("h2").innerText(), /t-recent-done/);
+  await closeLifecycle();
+  await recent.locator('[data-pet-task-lifecycle="t-recent-done"]:focus').waitFor();
   await recent.locator('[data-pet-watch-ignore][data-pet-watch-task="t-recent-watched"]').click();
-  await recent.locator('[data-pet-task-lifecycle="t-recent-watched"]').waitFor({state: "detached"});
-  await recent.locator('[data-pet-watch-follow][data-pet-watch-task="t-recent-done"]').waitFor({state: "detached"});
-  assert.deepEqual(await streamsPage.evaluate(() => window.__watchWrites), [["POST", "t-recent-done"], ["PATCH", "t-recent-watched"]]);
+  await recent.locator('[data-pet-watch-ignore="false"][data-pet-watch-task="t-recent-watched"]').waitFor();
+  assert.deepEqual(await streamsPage.evaluate(() => window.__watchWrites), [["PATCH", "t-recent-watched"]]);
+  await backToOverview(streamsPage);
 
   await streamsPage.evaluate(() => { window.__lifecycleMode = "old"; });
   await ownerTrigger.click();
@@ -1763,7 +1992,7 @@ try {
   assert.match(await progress.locator('[data-progress-state="blocked"]').innerText(), /Failure <img src=x>/);
   assert.equal(await progress.locator(".pet-progress-list").getAttribute("tabindex"), "0");
   assert.deepEqual(await untranslated(progress), []);
-  await progress.locator('[data-pet-task-lifecycle="t-813"]').click();
+  await progress.locator('.pet-progress-table [data-pet-task-lifecycle="t-813"]').click();
   const modal = progress.locator("dialog.pet-lifecycle-dialog");
   await modal.getByText("Message from the pet").waitFor();
   assert.match(await modal.innerText(), /How to unblock[\s\S]*Reserve a bench/);
@@ -1804,14 +2033,15 @@ try {
   await progress.waitForFunction(() => window.__continueWrites.length === 1);
   await progress.locator('[data-pet-desk-stalled="t-790"]').waitFor({state:"detached"});
   for (const [control, method] of [["follow", "POST"], ["ignore","PATCH"]]) {
-    await progress.locator(`[data-pet-watch-${control}][data-pet-watch-task="t-813"]`).click();
+    await progress.locator(`.pet-progress-table [data-pet-watch-${control}][data-pet-watch-task="t-813"]`).click();
     await progress.waitForFunction(expected => window.__watchWrites?.some(([verb,id]) => verb === expected && id === "t-813"), method);
   }
   await progress.locator('[data-pet-workbench-tab="records"]').click();
   await progress.locator("#pet-record-tasks").waitFor();
-  assert.equal(await progress.locator(".pet-record-section h3").first().innerText(), "Tasks");
+  assert.equal(await progress.locator(".pet-record-section h3").first().innerText(), "Recent activity");
   assert.equal(await progress.locator('#pet-record-toc-nav [data-pet-record-group]').first().getAttribute("data-pet-record-group"), "tasks");
-  assert.equal(await progress.locator("#pet-record-tasks .pet-follow-list").count(), 3);
+  assert.equal(await progress.locator("#pet-record-tasks .pet-follow-list").count(), 0);
+  assert.equal(await progress.locator("#pet-record-tasks .pet-recent-table").count(), 1);
   await progress.locator('#pet-record-tasks [data-pet-watch-follow][data-pet-watch-task="t-801"]').click();
   await progress.waitForFunction(() => window.__watchWrites?.some(([method,id]) => method === "POST" && id === "t-801"));
 
@@ -2031,7 +2261,7 @@ try {
     await phasePage.locator("#pet-record-" + key).waitFor();
     assert.equal(await phasePage.locator(".pet-record-section").count(),1);
     for (const empty of ({
-      tasks:["No watched tasks"],approvals:["No approvals yet"],corrections:["You have not corrected"],
+      tasks:["No recent activity"],approvals:["No approvals yet"],corrections:["You have not corrected"],
       judgment:["No core"],promises:["No core"],worklog:["No work"],knowledge:["No entries need revision"],
     })[key]) {
       await phasePage.locator(".pet-record-scroll").getByText(new RegExp(empty,"i")).first().waitFor();
@@ -2063,6 +2293,7 @@ try {
   await phasePage.close();
   assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
   console.log("pet desk browser checks passed");
+  }
 } finally {
   await browser?.close();
   server.close();

@@ -3391,38 +3391,29 @@ test("pet workbench overview exposes unfollow and ignore actions", async () => {
   assert.match(workbench, /data-pet-watch-unfollow/);
   assert.match(workbench, /data-pet-watch-ignore="true"/);
   assert.match(workbench, /data-pet-watch-ignore="false"/);
-  assert.match(workbench, /petWatchActionKeys\(item\)/);
+  assert.match(workbench, /petWatchActionKeys\(state\)/);
   assert.match(main, /bindPetWatchActions\(\)/);
   assert.match(api, /followPetTask/);
   assert.match(api, /removePetTaskWatch/);
   assert.match(api, /setPetTaskWatchIgnored/);
-  assert.match(i18n, /"petWorkbench\.follows": "关注"/);
-  assert.match(i18n, /"petWorkbench\.follows": "Following"/);
   assert.match(i18n, /"petWorkbench\.followTask": "关注"/);
   assert.match(i18n, /"petWorkbench\.followTask": "Follow"/);
-  assert.match(i18n, /"petWorkbench\.restoreIgnored": "恢复"/);
-  assert.match(i18n, /"petWorkbench\.restoreIgnored": "Restore"/);
+  assert.doesNotMatch(i18n, /petWorkbench\.restore(?:Follow|Ignored)/);
+  assert.match(workbench, /cancelIgnore: "取消忽略"/);
+  assert.match(workbench, /cancelIgnore: "Stop ignoring"/);
 });
 
-test("pet workbench actions cover unfollowed, followed, ignored, and restored rows", async () => {
+test("each task watch state offers the two other states", async () => {
   const root = resolve(import.meta.dirname, "..");
   const {petWatchActionKeys} = await import(pathToFileURL(resolve(root, "build", "ui_helpers.js")));
-  // An unfollowed row offers follow and ignore without a prior follow.
-  assert.deepEqual(petWatchActionKeys({watched: false, ignored: false}), ["follow", "ignore"]);
-  // A followed row keeps unfollow plus ignore.
-  assert.deepEqual(petWatchActionKeys({watched: true, ignored: false}), ["unfollow", "ignore"]);
-  // Restoring a followed row resumes following; restoring an ignore-only row
-  // returns it to the unfollowed list instead of silently following it.
-  assert.deepEqual(petWatchActionKeys({watched: true, ignored: true}), ["restoreFollow"]);
-  assert.deepEqual(petWatchActionKeys({watched: false, ignored: true}), ["restoreIgnored"]);
-
+  assert.deepEqual(petWatchActionKeys("unfollowed"), ["follow", "ignore"]);
+  assert.deepEqual(petWatchActionKeys("followed"), ["unfollow", "ignore"]);
+  assert.deepEqual(petWatchActionKeys("ignored"), ["follow", "cancelIgnore"]);
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
   const workbench = await readFile(resolve(root, "src", "pet_desk.ts"), "utf8");
-  // The unwatched branch renders the same ignore action, and its restore
-  // button reuses the existing ignored=false handler.
   assert.match(workbench, /case "ignore": return `<button[^`]*data-pet-watch-ignore="true"/);
-  assert.match(workbench, /case "restoreIgnored": return `<button[^`]*data-pet-watch-ignore="false"/);
-  assert.match(main, /\[data-pet-watch-ignore\]"\)\.forEach[\s\S]*?const ignored = button\.dataset\.petWatchIgnore === "true"[\s\S]*?api\.setPetTaskWatchIgnored\(taskID, ignored\)[\s\S]*?await load\(\)/);
+  assert.match(workbench, /case "cancelIgnore": return `<button[^`]*data-pet-watch-ignore="false"/);
+  assert.match(main, /const ignored = button\.dataset\.petWatchIgnore === "true"[\s\S]*?api\.setPetTaskWatchIgnored\(taskID, ignored\)[\s\S]*?applyPetWatchState\(view, taskID, state\)/);
 });
 
 test("task detail renders owner permission request decisions inside the channel page", async () => {
@@ -4077,6 +4068,10 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // gzip, and this build is 232,013 JS + 59,448 CSS + 491 bootstrap bytes.
   // Steps five to seven merged: 233,923 JS + 62,063 CSS and boot script =
   // 295,986. Ceil to the next 256-byte boundary.
+  // Step eight adds the watch strip and recent table. The three-state
+  // actions and list labels stay in the lazy desk module. Base c31e23e:
+  // 233,992 JS + 61,566 CSS + 491 bootstrap = 296,049. Watch branch:
+  // 234,008 JS + 61,682 CSS + 491 bootstrap = 296,181.
   const FIRST_SCREEN_GZIP_BUDGET = 296192;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

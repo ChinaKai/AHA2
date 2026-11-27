@@ -1856,6 +1856,8 @@ export interface PetApproval {
   resolved_at?: string;
 }
 
+export type PetWatchState = "followed" | "unfollowed" | "ignored";
+
 export interface PetTaskWatch {
   task_id: string;
   code: string;
@@ -1864,6 +1866,7 @@ export interface PetTaskWatch {
   watched: boolean;
   reason: string;
   ignored: boolean;
+  state?: PetWatchState;
   ignored_at?: string;
   created_at: string;
   updated_at: string;
@@ -2023,6 +2026,8 @@ export interface PetDeskRecent {
   title: string;
   status: string;
   watched: boolean;
+  ignored?: boolean;
+  state?: PetWatchState;
   last_active: string;
 }
 
@@ -2065,7 +2070,7 @@ export interface PetDesk {
   needs_owner_total: number;
   stalled?: PetDeskStalled[];
   stalled_total?: number;
-  /** Absent on servers that still use the unfollowed list. */
+  /** Absent on older servers. */
   recent?: PetDeskRecent[] | null;
   recent_total?: number;
   later: PetDeskNeed[];
