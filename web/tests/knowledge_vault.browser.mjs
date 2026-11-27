@@ -1207,6 +1207,32 @@ try {
   assert.ok(skillLayout.titleWidth > 80, "a long skill name keeps a usable title width");
   assert.ok(skillLayout.cardOverflow <= 1, "long skill cards do not overflow internally");
   assert.ok(skillLayout.overflow <= 1, "skills tab has no horizontal overflow");
+  // The skills tab is a card grid, not a reading column: it spans the page and
+  // gains columns on wider screens instead of stopping at a fixed width.
+  const skillGrid = () => page.evaluate(() => {
+    const grid = document.querySelector(".kv-skill-grid");
+    const bar = document.querySelector(".kv-topbar").getBoundingClientRect();
+    const rect = grid.getBoundingClientRect();
+    return {
+      columns: getComputedStyle(grid).gridTemplateColumns.split(" ").length,
+      leftGap: Math.abs(rect.left - bar.left),
+      rightGap: Math.abs(bar.right - rect.right),
+      cardWidth: grid.querySelector(".kv-skill-card").getBoundingClientRect().width,
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+    };
+  });
+  let grid = await skillGrid();
+  assert.ok(grid.leftGap < 2 && grid.rightGap < 2, "1280px skills grid spans the page width");
+  assert.equal(grid.columns, 3, "1280px skills grid has three columns");
+  await page.setViewportSize({width: 1920, height: 1080});
+  await page.waitForTimeout(60);
+  grid = await skillGrid();
+  assert.ok(grid.leftGap < 2 && grid.rightGap < 2, "1920px skills grid spans the page width");
+  assert.equal(grid.columns, 5, "1920px skills grid has five columns");
+  assert.ok(grid.cardWidth >= 280 && grid.cardWidth <= 360, "1920px skill cards keep a readable width");
+  assert.ok(grid.overflow <= 1, "1920px skills tab has no horizontal overflow");
+  await page.setViewportSize({width: 1280, height: 900});
+  await page.waitForTimeout(60);
   await page.screenshot({path: resolve(screenshots, "knowledge-vault-skills.png"), fullPage: false});
 
   await axe(page, "desktop");

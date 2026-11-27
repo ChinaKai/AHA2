@@ -3810,7 +3810,9 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .kv-blocked-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 .kv-state-blocked .kv-blocked-note { color: var(--color-text-muted); font-size: var(--font-size-11); }
 
-.kv-feed, .kv-inbox, .kv-skills { max-width: 980px; }
+/* Feeds are reading columns and stay narrow. The skills tab is a card grid, so
+   it takes the whole page width and adds columns as the page gets wider. */
+.kv-feed, .kv-inbox { max-width: 980px; }
 .kv-feed-day { margin-bottom: var(--space-5); }
 .kv-feed-day h2 { margin: 0 0 8px; font-size: var(--font-size-13); font-weight: 700; color: var(--color-text-muted); letter-spacing: .03em; }
 .kv-feed-day ul, .kv-inbox-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
@@ -3834,7 +3836,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .kv-skill-group > header span { color: var(--color-text-subtle); font-size: var(--font-size-12); }
 .kv-skill-project-groups { display: grid; gap: var(--space-4); }
 .kv-skill-project-group > h3 { margin: 0 0 var(--space-2); color: var(--color-text-muted); font-size: var(--font-size-12); }
-.kv-skill-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--space-3); margin-top: var(--space-3); }
+.kv-skill-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-3); margin-top: var(--space-3); }
 .kv-skill-card { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-card); background: var(--color-surface); min-width: 0; }
 .kv-skill-card header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0; }
 .kv-skill-card header strong { min-width: 0; overflow-wrap: anywhere; }
