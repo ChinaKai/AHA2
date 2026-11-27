@@ -175,3 +175,35 @@ func TestPetDeskProgressCountsBeforeIndependentLimits(t *testing.T) {
 		t.Fatalf("limits or order: running=%d progress=%d/%d counts=%+v", len(desk.Running), len(desk.Progress), desk.ProgressTotal, desk.ProgressCounts)
 	}
 }
+
+func TestPetDeskProjectsChannelMentionPreviews(t *testing.T) {
+	f := newPetDeskFixture(t)
+	task := f.task("mention-target", domain.TaskWaitingUser, time.Minute)
+	for _, item := range []domain.PetApproval{
+		{ID: "named", Payload: `{"task_id":"mention-target","mention_identity_link_ids":["one"],"mention_display_names":["王小二"]}`},
+		{ID: "legacy", Payload: `{"mention_identity_link_ids":["one","two"]}`},
+		{ID: "announcement", Payload: `{"mention_none":true}`},
+	} {
+		item.Title, item.Kind, item.Status, item.CreatedAt = item.ID, "external_channel_send", "pending", f.now
+		if err := f.database.CreatePetApproval(f.ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	desk := f.desk()
+	got := make(map[string]*PetChannelMentionPreview)
+	for _, need := range desk.NeedsOwner {
+		got[need.ApprovalID] = need.Mentions
+	}
+	for id, count := range map[string]int{"named": 1, "legacy": 2, "announcement": 0} {
+		if got[id] == nil || got[id].Count != count {
+			t.Fatalf("%s preview = %#v, want count %d", id, got[id], count)
+		}
+	}
+	if len(desk.Progress) != 1 || desk.Progress[0].TaskID != task.ID || desk.Progress[0].Approval == nil {
+		t.Fatalf("missing attached approval: %+v", desk.Progress)
+	}
+	preview := desk.Progress[0].Approval.Mentions
+	if preview == nil || preview.Count != 1 || !slices.Equal(preview.Names, []string{"王小二"}) {
+		t.Fatalf("attached preview = %#v", preview)
+	}
+}

@@ -44,10 +44,11 @@ type PetDeskProgressLine struct {
 }
 
 type PetDeskProgressApproval struct {
-	ID    string `json:"id"`
-	Kind  string `json:"kind"`
-	Title string `json:"title"`
-	Risk  string `json:"risk"`
+	ID       string                    `json:"id"`
+	Kind     string                    `json:"kind"`
+	Title    string                    `json:"title"`
+	Risk     string                    `json:"risk"`
+	Mentions *PetChannelMentionPreview `json:"mentions,omitempty"`
 }
 
 type PetDeskProgressCounts struct {
@@ -128,7 +129,7 @@ func (s *Service) fillDeskProgress(ctx context.Context, desk *PetDesk, eligible 
 		switch item.Kind {
 		case PetDeskNeedApproval:
 			if approvals[item.TaskID] == item.ApprovalID {
-				add(item.TaskID, "needs_owner", item.Since, "", &PetDeskProgressApproval{ID: item.ApprovalID, Kind: item.ApprovalKind, Title: item.Title, Risk: item.Risk})
+				add(item.TaskID, "needs_owner", item.Since, "", &PetDeskProgressApproval{ID: item.ApprovalID, Kind: item.ApprovalKind, Title: item.Title, Risk: item.Risk, Mentions: item.Mentions})
 			}
 		case PetDeskNeedQuestion:
 			add(item.TaskID, "needs_owner", item.Since, "", nil)
@@ -138,7 +139,7 @@ func (s *Service) fillDeskProgress(ctx context.Context, desk *PetDesk, eligible 
 	}
 	for _, item := range desk.Later {
 		if item.Kind == PetDeskLaterIdea && approvals[item.TaskID] == item.ApprovalID {
-			add(item.TaskID, "needs_owner", item.Since, "", &PetDeskProgressApproval{ID: item.ApprovalID, Kind: item.ApprovalKind, Title: item.Title, Risk: item.Risk})
+			add(item.TaskID, "needs_owner", item.Since, "", &PetDeskProgressApproval{ID: item.ApprovalID, Kind: item.ApprovalKind, Title: item.Title, Risk: item.Risk, Mentions: item.Mentions})
 		}
 	}
 	for _, item := range desk.Stalled {

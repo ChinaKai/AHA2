@@ -292,7 +292,30 @@ type PetChannelSendInput struct {
 	Reason                 string   `json:"reason"`
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
+	MentionNone            bool     `json:"mention_none"`
 	AttachmentIDs          []string `json:"attachment_ids"`
+}
+
+// PetChannelMentionPreview is the recipient information needed by desk cards,
+// which are loaded independently of the current page of approval details.
+type PetChannelMentionPreview struct {
+	Count int      `json:"count"`
+	Names []string `json:"names,omitempty"`
+}
+
+func petChannelMentionPreview(payload string) *PetChannelMentionPreview {
+	var fields struct {
+		IDs   []string `json:"mention_identity_link_ids"`
+		Names []string `json:"mention_display_names"`
+	}
+	_ = json.Unmarshal([]byte(payload), &fields)
+	count := 0
+	for _, id := range fields.IDs {
+		if strings.TrimSpace(id) != "" {
+			count++
+		}
+	}
+	return &PetChannelMentionPreview{Count: count, Names: fields.Names}
 }
 
 func (s *Service) PetRequestChannelSend(ctx context.Context, input PetChannelSendInput) (domain.PetApproval, error) {
@@ -334,26 +357,43 @@ func (s *Service) PetRequestChannelSend(ctx context.Context, input PetChannelSen
 	if err != nil {
 		return domain.PetApproval{}, err
 	}
-	available := map[string]bool{}
+	if len(input.MentionIdentityLinkIDs) == 0 && !input.MentionNone {
+		available := make([]string, 0, len(contacts))
+		for _, contact := range contacts {
+			available = append(available, fmt.Sprintf("%q (identity_link_id=%q)", contact.DisplayName, contact.IdentityLinkID))
+		}
+		if len(available) == 0 {
+			available = append(available, "暂无")
+		}
+		return domain.PetApproval{}, fmt.Errorf("请填写 mention_identity_link_ids；仅群公告可传 mention_none: true。当前群可 @ 的联系人：%s", strings.Join(available, "、"))
+	}
+	if input.MentionNone && len(input.MentionIdentityLinkIDs) > 0 {
+		return domain.PetApproval{}, fmt.Errorf("mention_none: true 与 mention_identity_link_ids 不能同时使用")
+	}
+	available := make(map[string]string, len(contacts))
 	for _, contact := range contacts {
-		available[contact.IdentityLinkID] = true
+		available[contact.IdentityLinkID] = contact.DisplayName
 	}
 	mentions := make([]string, 0, len(input.MentionIdentityLinkIDs))
+	names := make([]string, 0, len(input.MentionIdentityLinkIDs))
 	seen := map[string]bool{}
 	for _, raw := range input.MentionIdentityLinkIDs {
 		identityID := strings.TrimSpace(raw)
-		if identityID == "" || seen[identityID] || !available[identityID] {
+		name, found := available[identityID]
+		if identityID == "" || seen[identityID] || !found {
 			return domain.PetApproval{}, fmt.Errorf("渠道联系人 %s 不在当前群聊", identityID)
 		}
 		seen[identityID] = true
 		mentions = append(mentions, identityID)
+		names = append(names, name)
 	}
 	requestID := domain.NewID("pet_channel_send")
 	turnID := "pet_channel_" + requestID
 	payload, _ := json.Marshal(map[string]any{
 		"task_id": task.ID, "request_id": requestID, "turn_id": turnID,
 		"purpose": "blocker", "message": message,
-		"mention_identity_link_ids": mentions, "attachment_ids": input.AttachmentIDs,
+		"mention_identity_link_ids": mentions, "mention_display_names": names,
+		"mention_none": input.MentionNone, "attachment_ids": input.AttachmentIDs,
 	})
 	return s.CreatePetApproval(ctx, PetApprovalInput{
 		Kind:    "external_channel_send",

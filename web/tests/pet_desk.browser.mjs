@@ -434,6 +434,30 @@ if (overview10) {
     needs_owner:standalone10 ? [independent[0]] : [], later:standalone10 ? [independent[1]] : []};
 }
 const countGate = overview10 === "mixed" ? new Promise(resolve => { window.__releaseApprovalCount = resolve; }) : null;
+const mentionProbe = params.has("mention19");
+const mentionCases = [
+  ["named", {mention_identity_link_ids:["first","second"],mention_display_names:["王小二","<img src=x onerror=alert(1)>"]},
+    {count:2,names:["王小二","<img src=x onerror=alert(1)>"]}],
+  ["none", {mention_none:true,mention_identity_link_ids:[]}, {count:0}],
+  ["legacy", {mention_identity_link_ids:["first","second"]}, {count:2}],
+  ["old-empty", {}, {count:0}],
+];
+const mentionApprovals = [];
+if (mentionProbe) {
+  window.__desk = {...window.__desk, needs_owner:[], later:[], progress:[], progress_total:mentionCases.length};
+  for (const [kind, payload, mentions] of mentionCases) {
+    for (const area of ["standalone","task"]) {
+      const id = area+"-"+kind;
+      const approval = {id,kind:"external_channel_send",title:id,summary:"Send to the channel",risk:"high",
+        status:"pending",payload:JSON.stringify(payload),created_at:new Date().toISOString()};
+      mentionApprovals.push(approval);
+      if (area === "standalone") window.__desk.needs_owner.push({
+        kind:"approval",approval_id:id,approval_kind:approval.kind,title:id,since:approval.created_at,mentions});
+      else window.__desk.progress.push({task_id:"mention-"+kind,state:"needs_owner",title:"Task "+kind,
+        since:approval.created_at,lines_recorded:false,approval:{...approval,mentions}});
+    }
+  }
+}
 const watch8 = params.get("watch8");
 const watch8Desks = ${JSON.stringify(watch8Desk)};
 const watch8Lists = ${JSON.stringify(watch8Sets)};
@@ -579,7 +603,7 @@ window.fetch = async (input, init = {}) => {
   if (path.startsWith("/api/v1/pet/approvals/") && (init.method || "GET").toUpperCase() === "GET") {
     const id = decodeURIComponent(path.split("/")[5]);
     window.__approvalReads.push(id);
-    const item = (records9 ? phase7Approvals : allApprovals).find(approval => approval.id === id);
+    const item = (mentionProbe ? mentionApprovals : records9 ? phase7Approvals : allApprovals).find(approval => approval.id === id);
     return item ? json({ok: true, approval: item}) : json({ok: false, error: "pet_approval_not_found"}, 404);
   }
   if (path === "/api/v1/pet/workbench/insights" && url.searchParams.get("records") === "1") {
@@ -628,7 +652,8 @@ window.fetch = async (input, init = {}) => {
     }
     if (window.__workbenchFailAfter && window.__workbenchQueries.length > 1) return json({ok: false, error: "workbench_refresh_failed"}, 500);
     const history = params.get("history") === "1";
-    const approvals = window.__decide ? window.__decideApprovals.filter(item => !recommend || item.id !== "d-recommended-high").slice(0, limit) : history ? historyApprovals.slice(0, limit) : limit >= 200 ? allApprovals : pageApprovals;
+    // Simulate the cards coming from the desk beyond the approval details page.
+    const approvals = mentionProbe ? [] : window.__decide ? window.__decideApprovals.filter(item => !recommend || item.id !== "d-recommended-high").slice(0, limit) : history ? historyApprovals.slice(0, limit) : limit >= 200 ? allApprovals : pageApprovals;
     if (window.__decide) window.__desk = decideDesk();
     return json({
       ok: true, core: [{name: "loops.md", content: "loops"}, {name: "identity.md", content: "identity"}, {name: "principles.md", content: "principles"}, {name: "agenda.md", content: "agenda"}], worklog: [{date: "2026-11-25", content: "做了一件事"}], worklog_total: 1, approvals, approval_total: history ? historyApprovals.length : allApprovals.length,
@@ -1317,18 +1342,59 @@ async function checkOverviewTen(browser) {
   console.log("pet overview step ten browser checks passed");
 }
 
+async function checkChannelMentions(browser) {
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  const dialog = page.locator("dialog.pet-approval-detail-dialog");
+  for (const language of ["zh-CN","en-US"]) {
+    await openOverview(page, `?mention19=1&language=${language}`);
+    const zh = language === "zh-CN";
+    for (const area of ["standalone","task"]) {
+      for (const kind of ["named","legacy","none","old-empty"]) {
+        const row = page.locator(`[data-pet-desk-approval="${area}-${kind}"]`);
+        assert.equal(await row.count(),1);
+        const check = async host => {
+          const preview = host.locator(".pet-approval-mentions");
+          assert.equal(await preview.count(),1, area+"/"+kind+" "+language);
+          const text = await preview.innerText();
+          if (kind === "named") {
+            assert.ok(text.startsWith(zh ? "会 @：" : "Will mention:"));
+            assert.match(text,/王小二/);
+            assert.match(text,/<img src=x onerror=alert\(1\)>/);
+            assert.match(await preview.locator("[data-i18n-ignore]").innerText(),/王小二/);
+            assert.equal(await preview.locator("img").count(),0);
+          } else if (kind === "legacy") {
+            assert.equal(text,zh ? "会 @ 2 人" : "People mentioned: 2");
+          } else {
+            assert.equal(text,zh ? "不会 @ 任何人，只发到群里" : "No one will be mentioned. The message only goes to the group.");
+            assert.equal(await preview.evaluate(el=>el.classList.contains("warning")),true);
+          }
+        };
+        await check(row);
+        await row.locator("button[data-pet-approval-open]").first().press("Enter");
+        await dialog.locator(".pet-approval-card").waitFor();
+        await check(dialog);
+        await closeDialog(page);
+      }
+    }
+  }
+  await page.close();
+  console.log("pet channel mention browser checks passed");
+}
+
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
+  const mentionOnly = process.env.AHA_PET_MENTION_CHECK_ONLY;
   const overviewTenOnly = process.env.AHA_PET_OVERVIEW10_CHECK_ONLY;
   const recordsOnly = process.env.AHA_PET_RECORDS9_SCREENSHOT_DIR || process.env.AHA_PET_RECORDS9_CHECK_ONLY;
   const watchOnly = process.env.AHA_PET_WATCH_SCREENSHOT_DIR || process.env.AHA_PET_WATCH_CHECK_ONLY;
   const spaceOnly = process.env.AHA_PET_SPACE9_CHECK_ONLY;
-  if (!recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
-  if (!overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
-  if (!overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
-  if (!overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
-  if (!overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {
+  if (!overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
+  if (!mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
+  if (!mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
+  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
+  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
+  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {
   const page = await browser.newPage({viewport: {width: 1400, height: 1000}, locale: "en-US"});
   const errors = [];
   // The Task stub answers 404 on purpose: this test only proves the click asks

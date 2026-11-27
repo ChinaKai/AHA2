@@ -4084,7 +4084,11 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // the overview space rules. From 81f431c (234,086 JS + 62,103 CSS + 491
   // bootstrap = 296,680), the merge measures 234,184 + 62,585 + 491 =
   // 297,260 bytes. Ceil to the next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 297472;
+  // Channel-send approvals add recipient previews to cards and dialogs.
+  // Base 29acf16 measures 234,324 JS + 62,653 CSS + 491 bootstrap =
+  // 297,468 bytes. The same build now measures 234,656 + 62,687 + 491 =
+  // 297,834 bytes. Ceil to the next 256-byte boundary.
+  const FIRST_SCREEN_GZIP_BUDGET = 297984;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

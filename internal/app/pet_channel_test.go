@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 type stubPetChannelSender struct {
@@ -140,6 +143,25 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	people := []struct{ id, name string }{{"contact-wang", "王小二"}, {"contact-li", "李四"}}
+	var chosen []store.TaskChannelContactInput
+	for _, person := range people {
+		contact, err := fixture.database.UpsertChannelParticipant(fixture.ctx, domain.ChannelIdentityLink{
+			ID: person.id, InstanceID: instance.ID, ExternalUserID: "provider-" + person.id,
+			DisplayName: person.name, Role: "participant", Status: "active", LinkedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.database.UpsertChannelConversationMember(fixture.ctx, conversation.ID, contact.ID, false, now); err != nil {
+			t.Fatal(err)
+		}
+		chosen = append(chosen, store.TaskChannelContactInput{IdentityLinkID: contact.ID})
+	}
+	if err := fixture.database.ReplaceTaskChannelContacts(fixture.ctx, task.ID, instance.ID, conversation.ID, chosen, now); err != nil {
+		t.Fatal(err)
+	}
+
 	channels, err := fixture.service.PetListChannels(fixture.ctx)
 	if err != nil || len(channels) != 1 || channels[0].ID != instance.ID || channels[0].Status != "ready" {
 		t.Fatalf("channels=%#v err=%v", channels, err)
@@ -162,14 +184,65 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 	if _, err := fixture.service.PetRequestChannelSend(fixture.ctx, PetChannelSendInput{TaskID: task.ID, Message: "缺少原因"}); err == nil || !strings.Contains(err.Error(), "reason") {
 		t.Fatalf("channel send without reason was accepted: %v", err)
 	}
-	approval, err := fixture.service.PetRequestChannelSend(fixture.ctx, PetChannelSendInput{
-		TaskID: task.ID, Message: "这是宠物申请发送的测试消息", Reason: "主人需要这条测试消息",
-	})
+	input := PetChannelSendInput{TaskID: task.ID, Message: "王小二，这是宠物申请发送的测试消息", Reason: "主人需要这条测试消息"}
+	if _, err := fixture.service.PetRequestChannelSend(fixture.ctx, input); err == nil ||
+		!strings.Contains(err.Error(), "mention_none: true") ||
+		!strings.Contains(err.Error(), `"王小二" (identity_link_id="contact-wang")`) ||
+		!strings.Contains(err.Error(), `"李四" (identity_link_id="contact-li")`) {
+		t.Fatalf("missing mention choice should return the current contacts: %v", err)
+	}
+	if _, err := fixture.service.petMCPTool(fixture.ctx, petTaskID, "pet_request_approval", json.RawMessage(
+		`{"kind":" external_channel_send ","title":"绕过专用入口","summary":"测试通用入口"}`)); err == nil || !strings.Contains(err.Error(), "aha_send_channel_message") {
+		t.Fatalf("generic approval tool accepted channel send: %v", err)
+	}
+
+	announcementInput := input
+	announcementInput.MentionNone = true
+	args, err := json.Marshal(announcementInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := fixture.service.petMCPTool(fixture.ctx, petTaskID, "aha_send_channel_message", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var announcement domain.PetApproval
+	if err := json.Unmarshal([]byte(raw), &announcement); err != nil {
+		t.Fatal(err)
+	}
+	var announcementPayload struct {
+		MentionNone bool     `json:"mention_none"`
+		IDs         []string `json:"mention_identity_link_ids"`
+	}
+	if err := json.Unmarshal([]byte(announcement.Payload), &announcementPayload); err != nil ||
+		!announcementPayload.MentionNone || len(announcementPayload.IDs) != 0 {
+		t.Fatalf("explicit announcement was not stored: payload=%s err=%v", announcement.Payload, err)
+	}
+	input.MentionIdentityLinkIDs = []string{"not-in-group"}
+	if _, err := fixture.service.PetRequestChannelSend(fixture.ctx, input); err == nil || !strings.Contains(err.Error(), "不在当前群聊") {
+		t.Fatalf("mention for a nonmember was accepted: %v", err)
+	}
+	input.MentionIdentityLinkIDs = []string{"contact-li", "contact-wang"}
+	contradictory := input
+	contradictory.MentionNone = true
+	if _, err := fixture.service.PetRequestChannelSend(fixture.ctx, contradictory); err == nil {
+		t.Fatal("accepted both mention_none and a mention list")
+	}
+	approval, err := fixture.service.PetRequestChannelSend(fixture.ctx, input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if approval.Kind != "external_channel_send" || approval.Status != petApprovalPending {
 		t.Fatalf("approval=%#v", approval)
+	}
+	wantNames := []string{"李四", "王小二"}
+	var payload struct {
+		IDs   []string `json:"mention_identity_link_ids"`
+		Names []string `json:"mention_display_names"`
+	}
+	if err := json.Unmarshal([]byte(approval.Payload), &payload); err != nil ||
+		!slices.Equal(payload.IDs, input.MentionIdentityLinkIDs) || !slices.Equal(payload.Names, wantNames) {
+		t.Fatalf("approval payload=%s err=%v", approval.Payload, err)
 	}
 	if sender.calls != 0 {
 		t.Fatal("channel send happened before approval")
@@ -181,8 +254,9 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 	if resolved.Status != petApprovalApproved || sender.calls != 1 {
 		t.Fatalf("resolved=%#v calls=%d", resolved, sender.calls)
 	}
-	if sender.taskID != task.ID || sender.message != "这是宠物申请发送的测试消息" || sender.requestID == "" {
-		t.Fatalf("sender args task=%q message=%q request=%q", sender.taskID, sender.message, sender.requestID)
+	if sender.taskID != task.ID || sender.message != input.Message || sender.requestID == "" ||
+		!slices.Equal(sender.mentions, input.MentionIdentityLinkIDs) {
+		t.Fatalf("sender args task=%q message=%q request=%q mentions=%v", sender.taskID, sender.message, sender.requestID, sender.mentions)
 	}
 
 	enableApproval, err := fixture.service.PetRequestChannelEnabled(fixture.ctx, instance.ID, false)
@@ -211,5 +285,43 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 	}
 	if _, err := fixture.service.PetRequestChannelLifecycle(fixture.ctx, instance.ID, "purge", "清理已归档渠道"); err == nil {
 		t.Fatal("purging a non-archived channel was accepted")
+	}
+}
+
+func TestPetChannelSendToolAndWakeExplainMentions(t *testing.T) {
+	found := false
+	for _, tool := range ahaPetTools() {
+		if tool.Name != "aha_send_channel_message" {
+			continue
+		}
+		for _, text := range []string{"正文里写名字不会 @", "identity_link_id 放进 mention_identity_link_ids", "mention_none 只用于确实不点人的群公告"} {
+			if !strings.Contains(tool.Description, text) {
+				t.Fatalf("tool description missing %q: %s", text, tool.Description)
+			}
+		}
+		props := tool.Parameters["properties"].(map[string]any)
+		none, _ := props["mention_none"].(map[string]any)
+		if none["type"] != "boolean" {
+			t.Fatalf("tool schema is missing boolean mention_none: %v", none)
+		}
+		found = true
+		break
+	}
+	if !found {
+		t.Fatal("aha_send_channel_message tool is missing")
+	}
+	for _, test := range []struct {
+		english bool
+		phrases []string
+	}{
+		{false, []string{"@ 被催的人", "联系人不在群里", "不发消息"}},
+		{true, []string{"@ the person you are following up with", "contact is not in the group", "do not send"}},
+	} {
+		rules := petTaskAdvanceRules(test.english, domain.OwnerAssistant{})
+		for _, phrase := range test.phrases {
+			if !strings.Contains(rules, phrase) {
+				t.Fatalf("wake rule missing %q", phrase)
+			}
+		}
 	}
 }

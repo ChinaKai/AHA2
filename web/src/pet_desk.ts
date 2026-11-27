@@ -7,7 +7,7 @@
 import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetKnowledgeHealth, PetKnowledgePending, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
 import {currentLocale} from "./i18n.js";
 import {renderMarkdown, renderMarkdownInline} from "./markdown.js";
-import {petApprovalActivityTime, petApprovalResolvedTime, petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
+import {petApprovalMentionPreview, renderPetApprovalMentions, petApprovalActivityTime, petApprovalResolvedTime, petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
 import type {PetRecordGroup} from "./pet_workbench.js";
 import {petWatchActionKeys} from "./ui_helpers.js";
 
@@ -646,6 +646,12 @@ function renderDeskNeed(item: PetDeskNeed, position: number | null, options: Pet
   } else if (detail) {
     body = deskDetail(detail, kind === "next_step" ? escapeHTML(translate("petWorkbench.desk.nextStep")) : "");
   }
+  let channelMentions = "";
+  if (item.approval_kind === "external_channel_send") {
+    const approval = item.mentions ? undefined : options.approvals?.find(approval => approval.id === approvalID);
+    const mentions = item.mentions ?? (approval ? petApprovalMentionPreview(approval.payload) : undefined);
+    if (mentions) channelMentions = renderPetApprovalMentions(mentions, translate);
+  }
   const actions: string[] = [];
   const needsChoice = isApproval && Boolean(options.approvalNeedsChoice?.(approvalID));
   if (isApproval) actions.push(deskDecisionControls(approvalID, textValue(item.title) || approvalID, needsChoice, petDeskApprovalNeedsConfirm(item), translate, options.approvalRecommendation?.(approvalID)));
@@ -655,7 +661,7 @@ function renderDeskNeed(item: PetDeskNeed, position: number | null, options: Pet
   const status = isApproval ? `<p class="pet-desk-decision-status" data-pet-desk-status="${escapeHTML(approvalID)}" role="status" aria-live="polite"></p>` : "";
   return `<li class="pet-desk-item kind-${deskKindClass(kind)}"${isApproval ? ` data-pet-desk-approval="${escapeHTML(approvalID)}"` : ""}>
     ${index}
-    <div class="pet-desk-item-body">${main}${body}${status}</div>
+    <div class="pet-desk-item-body">${main}${body}${channelMentions}${status}</div>
     ${actions.length ? `<div class="pet-desk-item-actions">${actions.join("")}</div>` : ""}
   </li>`;
 }
@@ -1248,7 +1254,7 @@ function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, 
         ${watchActionButtons(item.task_id, watchState, translate, item.state === "failed")}
       </div>
     </header>
-    ${approval ? `<ul class="pet-desk-list pet-progress-linked">${renderDeskNeed({kind: "approval", approval_id: approval.id, approval_kind: approval.kind, title: approval.title, risk: approval.risk, since: ""}, null, options, now)}</ul>` : ""}
+    ${approval ? `<ul class="pet-desk-list pet-progress-linked">${renderDeskNeed({kind: "approval", approval_id: approval.id, approval_kind: approval.kind, mentions: approval.mentions, title: approval.title, risk: approval.risk, since: ""}, null, options, now)}</ul>` : ""}
     ${item.now || (!lines.length && (item.next || !item.lines_recorded)) ? `<p class="pet-progress-now">${item.now ? `<span>${escapeHTML(progressCopy("now"))}</span> ${progressText(item.now)}` : ""}
       ${!lines.length && item.next ? `<span>${escapeHTML(progressCopy("next"))}</span> ${progressText(item.next)}` : ""}
       ${!lines.length && !item.lines_recorded ? `<span class="pet-progress-age">${escapeHTML(deskCopy("noLines"))}</span>` : ""}</p>` : ""}

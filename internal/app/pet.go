@@ -1401,12 +1401,13 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_channel_contacts", Description: "只读查看渠道目的地的联系人", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"conversation_id": map[string]any{"type": "string"}}, "required": []string{"conversation_id"},
 		}},
-		{Name: "aha_send_channel_message", Description: "提交对外渠道发送审批；owner 批准后才发送到已绑定的群聊渠道", Parameters: map[string]any{
+		{Name: "aha_send_channel_message", Description: "提交对外渠道发送审批；owner 批准后才发送到已绑定的群聊渠道。正文里写名字不会 @；要让对方收到 @，把对方的 identity_link_id 放进 mention_identity_link_ids。mention_none 只用于确实不点人的群公告。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":                   map[string]any{"type": "string"},
 				"message":                   map[string]any{"type": "string"},
 				"reason":                    map[string]any{"type": "string", "description": "为什么需要对外发送；至少 8 个字符"},
-				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要 @ 的当前群联系人 identity_link_id；没有 mention_none: true 时至少填一个"},
+				"mention_none":              map[string]any{"type": "boolean", "description": "仅在确实不点人的群公告中传 true；不得同时填写 @ 名单"},
 				"attachment_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"task_id", "message", "reason"},
 		}},
@@ -2103,7 +2104,7 @@ func ahaPetTools() []gateway.ChatTool {
 		}},
 		{Name: "pet_request_approval", Description: "向 owner 申请一次需要授权的操作；只创建审批，不执行操作；任务相关审批在 payload 中带 task_id", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"kind":    map[string]any{"type": "string", "description": "操作类型，例如 external_channel_send、delete_task、owner_decision"},
+				"kind":    map[string]any{"type": "string", "description": "操作类型，例如 delete_task、owner_decision；对外渠道发送使用 aha_send_channel_message"},
 				"title":   map[string]any{"type": "string"},
 				"summary": map[string]any{"type": "string"},
 				"reason":  map[string]any{"type": "string", "description": "为什么需要这次审批；高风险审批必填"},
@@ -3422,6 +3423,9 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 		}
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid approval request")
+		}
+		if strings.EqualFold(strings.TrimSpace(input.Kind), "external_channel_send") {
+			return "", fmt.Errorf("对外渠道发送审批请使用 aha_send_channel_message，并明确要 @ 的联系人")
 		}
 		// MCP management kinds are reserved for the dedicated tools below. They
 		// create server-side titles/summaries/risk and enforce manage_system;

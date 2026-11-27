@@ -1,3 +1,5 @@
+import type {PetChannelMentionPreview} from "./types.js";
+
 // Owner-decision approvals may carry the choices the pet is asking about in
 // payload.options (for example ["replay","skip"]). The chosen value is sent
 // back verbatim as the approval note, so labels are display-only.
@@ -57,6 +59,26 @@ export function parsePetApprovalPayload(payload: unknown): Record<string, unknow
     }
   }
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function nonemptyMentionStrings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && !!item.trim()) : [];
+}
+
+export function petApprovalMentionPreview(payload: unknown): PetChannelMentionPreview {
+  const fields = parsePetApprovalPayload(payload);
+  return {count: nonemptyMentionStrings(fields.mention_identity_link_ids).length, names: nonemptyMentionStrings(fields.mention_display_names)};
+}
+
+export function renderPetApprovalMentions(mentions: PetChannelMentionPreview, translate: PetApprovalTranslate): string {
+  const names = nonemptyMentionStrings(mentions.names);
+  const count = mentions.count;
+  if (!count) {
+    return `<p class="pet-approval-mentions warning">${escapeHTML(translate("petApproval.mentionNone"))}</p>`;
+  }
+  return `<p class="pet-approval-mentions">${names.length === count
+    ? `${escapeHTML(translate("petApproval.mentionNames"))} <span data-i18n-ignore>${escapeHTML(names.join(translate("petApproval.mentionSeparator")))}</span>`
+    : escapeHTML(translate("petApproval.mentionCount", {count}))}</p>`;
 }
 
 // Returns the selectable options, or [] when the approval should keep the
@@ -322,6 +344,7 @@ export function renderPetApprovalDetail(item: PetApprovalLike, options: PetAppro
     </header>
     ${item.reason ? `<p class="pet-approval-reason"><strong>${escapeHTML(translate("petApproval.reason"))}:</strong> ${escapeHTML(item.reason)}</p>` : ""}
     <p>${escapeHTML(item.summary || "")}</p>
+    ${item.kind === "external_channel_send" ? renderPetApprovalMentions(petApprovalMentionPreview(item.payload), translate) : ""}
     ${renderPetApprovalModelBatch(item, translate)}
     ${typeof rationale === "string" && rationale.trim() ? `<p class="pet-approval-reason"><strong>${escapeHTML(options.recommendationLabel ?? "")}</strong> <span data-i18n-ignore>${escapeHTML(rationale)}</span></p>` : ""}
     ${executing ? `<p class="field-help">${escapeHTML(translate("petWorkbench.approvalExecutingHint"))}</p>` : ""}

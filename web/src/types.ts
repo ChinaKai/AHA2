@@ -1956,12 +1956,18 @@ export interface PetDeskLine {
   who?: string;
 }
 
+export interface PetChannelMentionPreview {
+  count: number;
+  names?: string[];
+}
+
 /** Something waiting on the Owner (`needs_owner`) or parked for later (`later`). */
 export interface PetDeskNeed {
   /** approval | question | blocked | failed | stopped; later: idea | next_step. */
   kind: string;
   approval_id?: string;
   approval_kind?: string;
+  mentions?: PetChannelMentionPreview;
   risk?: string;
   task_id?: string;
   task_code?: string;
@@ -2048,7 +2054,7 @@ export interface PetDeskProgress {
   error?: string;
   lines?: Omit<TaskLine, "opened_at" | "closed_at">[];
   lines_recorded: boolean;
-  approval?: {id: string; kind: string; title: string; risk?: string};
+  approval?: {id: string; kind: string; title: string; risk?: string; mentions?: PetChannelMentionPreview};
   pet_last_message?: {at: string; text: string};
   watched: boolean;
 }

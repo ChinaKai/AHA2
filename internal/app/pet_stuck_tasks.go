@@ -130,7 +130,7 @@ func petTaskAdvanceRules(english bool, assistant domain.OwnerAssistant) string {
 		}
 		rules = append(rules, owner+" Include task_id, line_id if known, options, recommended (one of the options), and reason in payload. Skip if pending_approval_id is set. For high risk, also supply top-level reason. Record the waiting item in core/agenda.md or core/loops.md.",
 			"The Owner must decide personally: merging, deploying, publishing; deleting; spending money; external messages; changing permissions or security settings; changing a Task's goal or scope; and decisions reserved by the principles.",
-			"Waiting for someone else: if the Task has a bound channel and the person is reachable, request external-send approval once to follow up. If unreachable, report who is holding up the Task and for how long. Skip if an approval is pending.")
+			"Waiting for someone else: if the Task has a bound channel and the contact is in the group, request external-send approval once and @ the person you are following up with. If the contact is not in the group or unreachable, report who you are waiting for and for how long; do not send. Skip if an approval is pending.")
 		rules = append(rules, petStalledAdvanceRule(english, assistant))
 		rules = append(rules, "If stuck_task_details_truncated is set, read the full authorized details before deciding. For private rows, respect view permissions and report why you could not act. In the final inspection, account for each stuck_tasks and stalled_tasks row and what you did or why you left it. Reply NOOP only when no other work is pending and either both lists are empty or every row already has a pending approval or a message within 60 minutes.")
 	} else {
@@ -143,7 +143,7 @@ func petTaskAdvanceRules(english bool, assistant domain.OwnerAssistant) string {
 		}
 		rules = append(rules, owner+" payload 带 task_id、line_id（有的话）、options、recommended（必须是 options 之一）和 reason。有 pending_approval_id 就不再提。高风险另填顶层 reason。在 core/agenda.md 或 core/loops.md 记一条 waiting。",
 			"必须 owner 亲自定的事：合并、部署、发布；删除；花钱；对外发消息；改权限或安全设置；改任务的目标或范围；以及原则里写明要 owner 定的。",
-			"等别人的事，任务绑定了渠道且能联系到对方，就提一次对外发送审批去催。联系不到就汇报在等谁、等了多久。已有待处理审批就不再提。")
+			"等别人的事，任务绑定了渠道且对方是群内联系人，就提一次对外发送审批去催，并 @ 被催的人。联系人不在群里或联系不到，就汇报在等谁、等了多久，不发消息。已有待处理审批就不再提。")
 		rules = append(rules, petStalledAdvanceRule(english, assistant))
 		rules = append(rules, "stuck_task_details_truncated 表示详情已精简，决定前先读取有权限查看的完整详情。看不到详情时遵守查看权限，说明为什么没动。最终巡检摘要逐条交代 stuck_tasks 和 stalled_tasks 做了什么，或为什么没动。只有没有其他工作，且两份名单都空或每一条都已有待处理审批或 60 分钟内发过消息，才回 NOOP。")
 	}

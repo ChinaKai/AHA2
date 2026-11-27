@@ -57,18 +57,19 @@ const (
 // PetDeskNeed is one thing on the Owner's side of the desk: an approval to
 // resolve or a Task that cannot move until the Owner answers.
 type PetDeskNeed struct {
-	Kind         string        `json:"kind"`
-	ApprovalID   string        `json:"approval_id,omitempty"`
-	ApprovalKind string        `json:"approval_kind,omitempty"`
-	Risk         string        `json:"risk,omitempty"`
-	TaskID       string        `json:"task_id,omitempty"`
-	TaskCode     string        `json:"task_code,omitempty"`
-	Title        string        `json:"title"`
-	Questions    []string      `json:"questions,omitempty"`
-	StuckOn      string        `json:"stuck_on,omitempty"`
-	Lines        []PetDeskLine `json:"lines,omitempty"`
-	Detail       string        `json:"detail,omitempty"`
-	Since        time.Time     `json:"since"`
+	Kind         string                    `json:"kind"`
+	ApprovalID   string                    `json:"approval_id,omitempty"`
+	ApprovalKind string                    `json:"approval_kind,omitempty"`
+	Mentions     *PetChannelMentionPreview `json:"mentions,omitempty"`
+	Risk         string                    `json:"risk,omitempty"`
+	TaskID       string                    `json:"task_id,omitempty"`
+	TaskCode     string                    `json:"task_code,omitempty"`
+	Title        string                    `json:"title"`
+	Questions    []string                  `json:"questions,omitempty"`
+	StuckOn      string                    `json:"stuck_on,omitempty"`
+	Lines        []PetDeskLine             `json:"lines,omitempty"`
+	Detail       string                    `json:"detail,omitempty"`
+	Since        time.Time                 `json:"since"`
 }
 
 // PetDeskWait is something that is moving without the Owner: a review in
@@ -267,6 +268,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		need := PetDeskNeed{
 			Kind: PetDeskNeedApproval, ApprovalID: approval.ID, ApprovalKind: approval.Kind, Risk: approval.Risk,
 			Title: approval.Title, Detail: truncateAssistantText(approval.Summary, petDeskDetailRunes), Since: approval.CreatedAt,
+		}
+		if approval.Kind == "external_channel_send" {
+			need.Mentions = petChannelMentionPreview(approval.Payload)
 		}
 		if task, ok := taskByID[petApprovalTargetTaskID(approval)]; ok {
 			need.TaskID, need.TaskCode = task.ID, task.Code
