@@ -3891,9 +3891,10 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .knowledge-vault :focus-visible { outline: 2px solid var(--color-accent, #7c3b2b); outline-offset: 2px; }
 
 @container ui-viewport (max-width: 1180px) {
-  /* Below the wide layout the controls keep their own line instead of
-     squeezing the tab strip. The tabs scroll horizontally as one row. */
-  .kv-controls { flex: 1 1 100%; justify-content: flex-end; margin-left: 0; }
+  /* Below the wide layout search and settings stay on the tab row for as long
+     as they fit. .kv-topbar-main wraps here, so when the row is too narrow the
+     whole group drops below the tabs and its auto margin keeps it on the
+     right; the tab strip itself never breaks into two rows. */
   .kv-select { flex: 0 1 190px; min-width: 0; }
   .kv-select select { width: 100%; max-width: 190px; }
   .kv-workspace { grid-template-columns: var(--kv-tree-width) minmax(0, 1fr); }

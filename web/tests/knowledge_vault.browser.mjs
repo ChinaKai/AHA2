@@ -590,8 +590,9 @@ try {
   await page.waitForSelector('[data-kv-toggle="g-index"]');
 
   // The topbar keeps heading + tabs on one line and centers the controls with
-  // them at 1280. Mid widths move the whole controls group below the tab row
-  // rather than letting the tabs break into a second line.
+  // them. Mid widths keep search and settings on that same row for as long as
+  // they fit; only a row too narrow for them moves the whole controls group
+  // below the tabs, and the tabs never break into a second line.
   const topbarLayout = page => page.evaluate(() => {
     const box = element => {
       const rect = element.getBoundingClientRect();
@@ -643,9 +644,20 @@ try {
     layout = await topbarLayout(page);
     assert.ok(layout.overflow <= 1, `${width}px has no horizontal overflow`);
     assert.ok(layout.tabTopSpread < 1, `${width}px keeps both tabs on one row`);
-    assert.ok(layout.controls.top >= layout.tabBottom - 1, `${width}px wraps the controls below the tabs as a group`);
+    assert.ok(layout.controls.top < layout.tabBottom, `${width}px keeps the controls on the tab row while they fit`);
+    assert.ok(Math.abs(layout.main.centerY - layout.controls.centerY) < 8, `${width}px centers controls with the tabs`);
+    assert.ok(layout.controls.left >= layout.tabRight - 1, `${width}px keeps the controls clear of the tabs`);
     assert.ok(Math.abs(layout.controls.right - layout.topbarRight) < 3, `${width}px keeps the controls right-aligned`);
   }
+  // Squeeze the row itself to stand in for copy that is too long for it: the
+  // controls then drop below the tabs as one right-aligned group.
+  await page.evaluate(() => { document.querySelector(".kv-topbar-main").style.maxWidth = "300px"; });
+  layout = await topbarLayout(page);
+  assert.ok(layout.tabTopSpread < 1, "a row too narrow for the controls keeps both tabs on one row");
+  assert.ok(layout.controls.top >= layout.tabBottom - 1, "a row too narrow for the controls wraps them below the tabs as a group");
+  assert.ok(Math.abs(layout.search.centerY - layout.settings.centerY) < 2, "the wrapped controls stay together on one line");
+  assert.ok(Math.abs(layout.controls.right - layout.main.right) < 3, "the wrapped controls stay right-aligned");
+  await page.evaluate(() => { document.querySelector(".kv-topbar-main").style.maxWidth = ""; });
   await page.setViewportSize({width: 1280, height: 900});
   await page.waitForTimeout(60);
 

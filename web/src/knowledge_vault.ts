@@ -400,8 +400,9 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
   .knowledge-vault[data-kv-sidebar-collapsed="true"] .kv-workspace { grid-template-columns: var(--kv-tree-width) minmax(0, 1fr); }
 }
 @container ui-viewport (max-width: 1180px) {
-  /* The controls are inside .kv-topbar-main now; let them wrap as the same
-     full-width second line they occupied before the mobile row layout. */
+  /* The controls share the tab row while it has room. Wrapping is allowed so
+     that a row too narrow for them moves the group below the tabs instead of
+     squeezing the tab strip. */
   .kv-topbar-main { flex-wrap: wrap; }
 }
 @container ui-viewport (max-width: 760px) {
