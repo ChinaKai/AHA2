@@ -1518,7 +1518,8 @@ try {
   assert.deepEqual(await body.locator("[data-pet-record-group]").evaluateAll(buttons => buttons.map(button => button.dataset.petRecordGroup)),
     ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"]);
   assert.equal(await body.locator(".pet-record-section").count(), 1);
-  assert.equal(await page.evaluate(() => window.__recordsReads || 0), 0);
+  await page.waitForFunction(() => document.querySelector('[data-pet-record-count="corrections"]')?.textContent === "3");
+  assert.equal(await page.evaluate(() => window.__recordsReads), 1);
   await group("corrections");
   await body.locator(".pet-record-correction").first().waitFor();
   assert.deepEqual(await body.locator(".pet-record-correction-state").allInnerTexts(), ["Not absorbed yet", "In its principles", "Expired"]);
@@ -1560,9 +1561,9 @@ try {
   await body.locator(".pet-record-correction").first().waitFor();
   await page.click('[data-pet-workbench-tab="overview"]');
   await page.click('[data-pet-workbench-tab="records"]');
+  await body.locator(".pet-record-correction").first().waitFor();
   assert.equal(await body.locator(".pet-record-correction").count(), 3);
-  await page.waitForTimeout(300);
-  assert.equal(await page.evaluate(() => window.__recordsReads), 1);
+  assert.equal(await page.evaluate(() => window.__recordsReads), 2);
 
   await openRecords("?records=slow");
   await group("corrections");
@@ -2285,10 +2286,9 @@ try {
   assert.equal(await mixed.evaluate(el => getComputedStyle(el).fontSize), "14px");
   assert.equal(await mixed.locator("button").evaluate(el => getComputedStyle(el).textAlign), "start");
   assert.match(await mixed.innerText(), /record_fault/);
-  for (const total of [20,30,40,50,60]) {
-    await phasePage.locator('[data-pet-load-more="approval"]').click();
-    await phasePage.waitForFunction(n => document.querySelectorAll(".pet-record-approval-table tbody tr").length === n,total);
-  }
+  assert.equal(await rows.count(), 30);
+  await phasePage.locator('[data-pet-load-more="approval"]').click();
+  await phasePage.waitForFunction(() => document.querySelectorAll(".pet-record-approval-table tbody tr").length === 60);
   await phaseGroup("judgment");
   const principle = phasePage.locator('[data-pet-record-file="principles.md"]');
   await principle.focus();

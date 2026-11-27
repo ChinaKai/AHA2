@@ -805,8 +805,8 @@ test("workbench keeps approval and worklog paging for the Records groups", async
   // is the overview's "for you" list).
   assert.match(main, /let petApprovalStatusFilter[^=]*= "all";/);
   assert.match(main, /let petApprovalFilter: [^=]+= "all";/);
-  assert.match(main, /let approvalLimit = 10;/);
-  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 10, PET_APPROVAL_MAX_LIMIT\)/);
+  assert.match(main, /let approvalLimit = 30;/);
+  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 30, PET_APPROVAL_MAX_LIMIT\)/);
   assert.match(main, /let worklogLimit = 30;/);
   assert.match(main, /else worklogLimit \+= 30;/);
   assert.match(main, /renderPetApprovalLoadMore\(page, loadingMore === "approval", t, icon\("spinner", true\), capped\)/);
@@ -978,7 +978,7 @@ test("document editors share one attribute and the approval footer caps at 200",
   assert.match(loader, /const section = button\.dataset\.petDocSection \|\| binding\.section \|\| ""/);
   assert.match(loader, /details\.open = true/);
   assert.match(loader, /textarea\.focus\(\)/);
-  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 10, PET_APPROVAL_MAX_LIMIT\)/);
+  assert.match(main, /approvalLimit = Math\.min\(approvalLimit \+ 30, PET_APPROVAL_MAX_LIMIT\)/);
   assert.match(main, /if \(loadingMore !== kind\) return;/);
   assert.match(approvals, /petWorkbench\.pendingFirstHint/);
 });
@@ -1809,8 +1809,8 @@ test("the records tab reads its data only when opened and keeps the copy in the 
   const i18n = await readFile(resolve(root, "web/src/i18n.ts"), "utf8");
   assert.match(main, /api\.petWorkbenchInsights\(controller\.signal, \{records: true\}\)/);
   assert.match(main, /loadRecordsData\(deskModule\);/);
-  assert.match(main, /if \(!needsRecordsData\(\)\) \{\s*recordsController\?\.abort\(\);/);
-  assert.match(main, /if \(!body\.isConnected \|\| petWorkbenchPageKeeper\.binding !== binding \|\| !needsRecordsData\(\)\) return;/);
+  assert.match(main, /if \(active !== "records"\) clearRecordsData\(\);/);
+  assert.match(main, /if \(!body\.isConnected \|\| petWorkbenchPageKeeper\.binding !== binding \|\| active !== "records"\) return;/);
   assert.doesNotMatch(i18n, /petWorkbench\.records\./, "records copy is not in the first-screen catalog");
 });
 
