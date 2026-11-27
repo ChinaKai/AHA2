@@ -43,10 +43,10 @@ const allApprovals = [
   ...pageApprovals,
   {id: "a-old", task_id: "pet-task", kind: "owner_decision", title: "是否合并 task-801 的候选", summary: "宠物的理由摘要", risk: "high", status: "pending", created_at: minutesAgo(60)},
 ];
-// ?history=1 serves an approval history of 14 rows in mixed states, paged 10
+// ?history=1 serves an approval history of 44 rows in mixed states, paged 30
 // at a time like the server: the records tab's history group must show every
 // status newest first, filter by kind and status, and load the next page.
-const historyApprovals = Array.from({length: 14}, (_, i) => ({
+const historyApprovals = Array.from({length: 44}, (_, i) => ({
   id: `h-${String(i).padStart(2, "0")}`, task_id: "pet-task", kind: i % 4 === 0 ? "idea" : "owner_decision",
   title: `历史审批 ${i}`, summary: "历史", risk: "low",
   status: ["approved", "rejected", "cancelled", "pending"][i % 4],
@@ -357,11 +357,41 @@ const phase7Desk = {...progressDesk, recent: Array.from({length:12},(_,i)=>({
   task_id:"recent-"+i,task_code:"task-"+(801+i),title:i===0?"很长的最近活动标题 "+"long_".repeat(80):"较新的工作 "+i,
   watched:false,status:"waiting_user",last_active:minutesAgo(30+i),
 })),recent_total:12};
+const records9LongNote = "等待 owner 在新机器实测反馈，结果补到任务 276，按回传日志核对重启和录像行为。".repeat(10);
+const records9Loops = "# 未闭环\n\n格式提示：状态 | 事项 | 下一步 | 关闭条件\n\n## 工作\n- waiting | 2026-09-03 | Win10 本地改造 | " + records9LongNote + " | 未部署\n- open | 更新验收说明 | 补截图\n\n## 之后再看\n说明：现场回传后再排后续工作。\n- blocked | 合作方板测 | 等板卡借出";
+const records9Agenda = "# 议程\n\n## 本周\n- next | 核对渠道设置 | 看评审记录\n- next | 2026-11-28 | 记录发布窗口 | 核对告知文案";
+const records9Markup = "# 2026-11-27\n\n## 00:07 自由时间\n\n- **task-813 进入运行中**，已核对 `record_fault`。\n- 验收本地录制，保留现场日志。";
+const records9Unsafe = "\n\n<script>window.__recordScriptRan = true</script> <img src=x onerror=window.__recordScriptRan=true> [Bad JS](javascript:alert(1)) [Bad data](data:text/html,probe) [Safe](https://example.com)";
+const records9Approvals = [
+  ...Array.from({length:9},(_,i)=>({id:"records9-pending-"+i,task_id:"task_pet",kind:"owner_decision",
+    title:["确认现场实测范围","审议发布窗口","归档已结束任务"][i%3]+" · "+(i+1),status:"pending",risk:"medium",
+    created_at:minutesAgo(220+i),resolved_at:zeroTime})),
+  ...phase7Approvals.filter(row => row.status !== "pending"),
+];
+const records9Desk = {...phase7Desk,
+  needs_owner:records9Approvals.slice(0,9).map(decideNeed), needs_owner_total:9,
+  last_reply:{text:records9Markup,finished_at:minutesAgo(4),from_wake:true},
+  recent:phase7Desk.recent.map((row,i)=>({...row,
+    title:["完成宠物工作台布局回归","检查本地录制日志","回传渠道检查结果","归档部署说明"][i%4],
+    status:["completed","failed","waiting_user","cancelled"][i%4],
+    state:["unfollowed","followed","unfollowed","ignored"][i%4],
+    watched:i%4===1, ignored:i%4===3,
+  })),
+};
 const bootstrap = `
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const params = new URLSearchParams(location.search);
 const phase7 = params.get("phase7");
 const phase7Empty = phase7 === "empty";
+const records9 = phase7 === "records9";
+const records9Security = records9 && params.get("security") === "1";
+const records9Probe = records9Security ? ${JSON.stringify(records9Unsafe)} : "";
+const phaseCore = records9 ? [
+  {name:"loops.md",content:${JSON.stringify(records9Loops)} + (records9Security ? ${JSON.stringify("\n- open | Safety probe | <script>window.__recordScriptRan = true</script>")} : "")},
+  {name:"agenda.md",content:${JSON.stringify(records9Agenda)}},
+  {name:"identity.md",content:${JSON.stringify(records9Markup)} + records9Probe},
+] : ${JSON.stringify(phase7Core)};
+const phaseLog = records9 ? [{date:"2026-11-27",content:${JSON.stringify(records9Markup)} + records9Probe}] : ${JSON.stringify(phase7Log)};
 const phase7Assistant = {id:"assistant",character:"gugugaga",name:"AHA",nickname:"AHA",pet_enabled:true,enabled:true,
   pet_idle_minutes:5,pet_hourly_limit:6,pet_free_daily_turns:3,pet_quiet_enabled:true,pet_quiet_start:23,pet_quiet_end:8,
   pet_allow_view_tasks:true,pet_allow_message_tasks:true,pet_allow_delegate_answers:true,pet_allow_create_tasks:true,
@@ -369,13 +399,17 @@ const phase7Assistant = {id:"assistant",character:"gugugaga",name:"AHA",nickname
 window.__settingsWrites = [];
 window.__brainCalls = 0;
 window.__resetWrites = [];
-const phase7Approvals = ${JSON.stringify(phase7Approvals)};
+const phase7Approvals = records9 ? ${JSON.stringify(records9Approvals)} : ${JSON.stringify(phase7Approvals)};
 
 const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}, footerEmpty:${JSON.stringify(footerEmpty)}, footerFew:${JSON.stringify(footerFew)}, footerLong:${JSON.stringify(footerLong)}, footerDigest:${JSON.stringify(footerDigest)}};
 const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
 if (phase7) window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
+if (records9) {
+  window.__desk = ${JSON.stringify(records9Desk)};
+  window.__desk.last_reply.text += records9Probe;
+}
 const watch8 = params.get("watch8");
 const watch8Desks = ${JSON.stringify(watch8Desk)};
 const watch8Lists = ${JSON.stringify(watch8Sets)};
@@ -406,7 +440,9 @@ window.__recordsData = {
     {at: new Date(Date.now() - 3 * 86400e3).toISOString(), approval_id: "a-8", kind: "owner_decision", title: "合并 task-700", owner_note: "先评审再合", state: "absorbed"},
     {at: new Date(Date.now() - 9 * 86400e3).toISOString(), approval_id: "a-7", kind: "owner_decision", title: "换模型", owner_note: "等下个月", state: "expired"},
   ],
-  ledgers: [{name: "loops.md", counts: {open: 2, waiting: 1}, total: 3}, {name: "agenda.md", counts: {next: 1}, total: 1}],
+  ledgers: records9
+    ? [{name:"loops.md",counts:{open:records9Security?2:1,blocked:1,waiting:1},total:records9Security?4:3}, {name:"agenda.md",counts:{next:2},total:2}]
+    : [{name:"loops.md",counts:{open:2,waiting:1},total:3}, {name:"agenda.md",counts:{next:1},total:1}],
   knowledge: {
     entries: 42, pending: 2, helped: 7, helped_partial: true, truncated: false, failed: 0, projects: 3, elapsed_ms: 4, spaces: [],
     pending_items: [{id: "k-1", title: "过时的部署说明", scope: "project", project_id: "p-1", space: "AHA2", status: "stale"}],
@@ -462,7 +498,10 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/pet/approvals/pending-count") return json({ok: true, pending: 2});
   if (path.startsWith("/api/v1/pet/workbench/core/") && (init.method || "GET").toUpperCase() === "PUT") {
     if (window.__docFailure) return json({ok:false,message:"Document save rejected"},400);
-    window.__savedDocs = [...(window.__savedDocs || []), decodeURIComponent(path.split("/").pop())];
+    const name = decodeURIComponent(path.split("/").pop());
+    window.__savedDocs = [...(window.__savedDocs || []), name];
+    const file = phaseCore.find(item => item.name === name);
+    if (file) file.content = JSON.parse(init.body).content;
     return json({ok: true});
   }
   if (path.startsWith("/api/v1/pet/watches/")) {
@@ -508,7 +547,7 @@ window.fetch = async (input, init = {}) => {
   if (path.startsWith("/api/v1/pet/approvals/") && (init.method || "GET").toUpperCase() === "GET") {
     const id = decodeURIComponent(path.split("/")[5]);
     window.__approvalReads.push(id);
-    const item = allApprovals.find(approval => approval.id === id);
+    const item = (records9 ? phase7Approvals : allApprovals).find(approval => approval.id === id);
     return item ? json({ok: true, approval: item}) : json({ok: false, error: "pet_approval_not_found"}, 404);
   }
   if (path === "/api/v1/pet/workbench/insights" && url.searchParams.get("records") === "1") {
@@ -546,13 +585,13 @@ window.fetch = async (input, init = {}) => {
     if (phase7 === "loading") await new Promise(() => {});
     if (phase7) {
       const approvals = phase7Empty ? [] : phase7Approvals.slice(0,limit);
-      const log = phase7Empty ? [] : ${JSON.stringify(phase7Log)};
+      const log = phase7Empty ? [] : [...phaseLog];
       if (phase7 === "paging" && Number(url.searchParams.get("worklog_limit")) > 30) {
         for (let i=1;i<=5;i++) log.push({date:"2026-10-0"+i,content:"Earlier log"});
       }
 
-      return json({ok:true,core:phase7Empty ? [] : ${JSON.stringify(phase7Core)},worklog:log,
-        worklog_total:phase7 === "paging" ? 31 : log.length,desk:window.__desk,approvals,approval_total:phase7Empty?0:60,
+      return json({ok:true,core:phase7Empty ? [] : phaseCore,worklog:log,
+        worklog_total:phase7 === "paging" ? 31 : log.length,desk:window.__desk,approvals,approval_total:phase7Empty?0:phase7Approvals.length,
         watches:watchRows,channels:[],updated_at:new Date().toISOString()});
     }
     if (window.__workbenchFailAfter && window.__workbenchQueries.length > 1) return json({ok: false, error: "workbench_refresh_failed"}, 500);
@@ -892,11 +931,172 @@ async function checkWatchLists(browser) {
   console.log("pet watch browser checks passed");
 }
 
+// Step nine: direct entry to each record group, document rendering and the
+// records/overview agreement on the pending approval clock.
+async function checkRecordsNine(browser) {
+  const shots = process.env.AHA_PET_RECORDS9_SCREENSHOT_DIR;
+  const page = await browser.newPage({viewport:{width:1920,height:1080},locale:shots?"zh-CN":"en-US",reducedMotion:"reduce"});
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const groups = ["tasks","approvals","corrections","judgment","promises","worklog","knowledge"];
+  const open = async (group, extra = "") => {
+    const hash = group === "settings" ? "#pet-workbench?tab=settings" : group === "overview" ? "" : "#pet-workbench?tab=records&group=" + group;
+    await page.goto(url + "/?phase7=records9&entry=" + group + "&language=" + (shots?"zh-CN":"en-US") + extra + hash);
+    const panel = page.locator(group === "settings" ? "#pet-settings-sweep" : group === "overview" ? ".pet-progress-desk" : "#pet-record-" + group);
+    await panel.waitFor();
+    return panel;
+  };
+  const totals = () => page.waitForFunction(() =>
+    document.querySelector('[data-pet-record-count="corrections"]')?.textContent === "3" &&
+    /2$/.test(document.querySelector('[data-pet-record-count="knowledge"]')?.textContent ?? ""));
+  const reads = () => page.evaluate(() => window.__recordsReads ?? 0);
+  if (shots) {
+    await mkdir(shots,{recursive:true});
+    for (const [group,selector] of [
+      ["approvals",".pet-record-approval-table"], ["promises",".pet-record-ledger-counts"],
+      ["worklog",".pet-document-markdown h1"], ["tasks",".pet-recent-table"], ["settings","#pet-settings-sweep h1"],
+    ]) {
+      const panel = await open(group);
+      const content = group === "settings" ? page.locator(selector) : panel.locator(selector);
+      await content.first().waitFor();
+      if (group !== "settings") await totals();
+      if (group === "worklog") await panel.locator("[data-pet-doc-edit]").waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      if (group === "promises") await panel.locator(".pet-record-ledger-toggle:visible").first().waitFor();
+      await page.screenshot({path:resolve(shots,group+"-1920x1080.png"),animations:"disabled"});
+    }
+  } else {
+    for (const group of groups) {
+      await open(group);
+      await totals();
+      assert.equal(await reads(),1,group);
+      assert.deepEqual(await untranslated(page),[],group);
+    }
+    const overview = await open("overview");
+    const approvalID = "records9-pending-0";
+    const need = overview.locator('[data-pet-approval-open="' + approvalID + '"] small');
+    await need.waitFor();
+    const minutes = value => {
+      const hour = value.match(/(\d+) h\b/);
+      const minute = value.match(/(\d+) min\b/);
+      assert.ok(hour && minute,value);
+      return 60*Number(hour[1])+Number(minute[1]);
+    };
+    const overviewWait = minutes(await need.innerText());
+    assert.ok(overviewWait>=220);
+    assert.equal(await reads(),0,"overview has no records request");
+
+    const approvals = await open("approvals");
+    const rows = approvals.locator("tbody tr");
+    assert.equal(await rows.count(),30);
+    const pending = rows.filter({has:page.locator('[data-pet-approval-open="' + approvalID + '"]')});
+    const pendingWait = minutes(await pending.locator("td").nth(4).innerText());
+    assert.ok(Math.abs(overviewWait-pendingWait)<=1);
+    assert.equal(await rows.filter({has:page.locator('[data-pet-approval-open="phase7-1"]')}).locator("td").nth(4).innerText(),"20 min");
+    await approvals.locator('[data-pet-load-more="approval"]').click();
+    await page.waitForFunction(() => document.querySelectorAll(".pet-record-approval-table tbody tr").length === 60);
+    assert.deepEqual(await page.evaluate(() => window.__workbenchQueries),[30,60]);
+    assert.equal(await reads(),1,"paging reuses the counts");
+    await approvals.locator('[data-pet-approval-filters-open]').click();
+    const filters = page.locator("dialog.pet-approval-filter-dialog");
+    await filters.locator('[data-pet-approval-status-filter="pending"]').click();
+    await filters.locator("[data-pet-approval-filters-close]").click();
+    assert.equal(await rows.count(),9);
+    await pending.locator("th button").press("Enter");
+    const approvalDetail = page.locator("dialog.pet-approval-detail-dialog[open]");
+    await approvalDetail.waitFor();
+    await page.keyboard.press("Escape");
+    await approvalDetail.waitFor({state:"detached"});
+
+    await open("approvals","&records=fail");
+    await page.waitForFunction(() => window.__recordsReads === 1);
+    assert.equal(await page.locator('[data-pet-record-count="corrections"]').innerText(),"—");
+    assert.match(await page.locator('[data-pet-record-count="knowledge"]').innerText(),/—$/);
+    assert.equal(await rows.count(),30);
+    await page.locator('[data-pet-record-group="knowledge"]').click();
+    await page.getByText("Knowledge health is not available right now.").waitFor();
+    assert.equal(await reads(),1,"failure is reused when switching groups");
+
+    const promises = await open("promises","&security=1");
+    const loops = promises.locator(".pet-record-document").filter({has:page.getByRole("heading",{name:"loops.md",exact:true})});
+    await loops.locator(".pet-record-ledger-counts").waitFor();
+    assert.match(await loops.locator(".pet-record-ledger-counts").innerText(),/open 2 · blocked 1 · waiting 1/);
+    assert.deepEqual(await loops.locator("h5").allInnerTexts(),["未闭环","工作","之后再看"]);
+    assert.match(await loops.locator(".pet-record-ledger-prose").first().innerText(),/格式提示：状态 \| 事项/);
+    assert.match(await loops.locator(".pet-record-ledger-prose").last().innerText(),/现场回传后再排后续工作/);
+    const long = loops.locator(".pet-ledger-entry").first();
+    assert.deepEqual(await long.locator("[data-ledger-state], strong, time").allInnerTexts(),["Waiting","Win10 本地改造","2026-09-03"]);
+    assert.doesNotMatch(await loops.locator(".pet-record-ledger").innerText(),/^- waiting \|/m);
+    assert.equal(await loops.locator(".pet-record-ledger script").count(),0);
+    const note = long.locator(".pet-ledger-detail"), toggle = long.locator("button");
+    await toggle.waitFor();
+    const noteSize = () => note.evaluate(el => [el.clientHeight,el.scrollHeight]);
+    const [short,full] = await noteSize();
+    assert.ok(short < full && short > 0);
+    assert.match(await toggle.innerText(),/Expand details/);
+    await toggle.press("Enter");
+    assert.equal(await toggle.getAttribute("aria-expanded"),"true");
+    assert.match(await toggle.innerText(),/Collapse details/);
+    assert.ok((await noteSize())[0]>short);
+    await toggle.press("Enter");
+    assert.deepEqual(await noteSize(),[short,full]);
+    assert.equal(await loops.locator(".pet-ledger-entry").nth(1).locator("button:visible").count(),0);
+    await loops.locator("[data-pet-doc-edit]").click();
+    const raw = loops.locator("textarea");
+    assert.match(await raw.inputValue(), /^# 未闭环[\s\S]*- waiting \| 2026-09-03/);
+    await raw.fill((await raw.inputValue())+"\n- open | Saved ledger item | Keep original text");
+    await loops.locator("button.primary").click();
+    await loops.getByText("Saved ledger item",{exact:true}).waitFor();
+    assert.equal(await page.evaluate(() => window.__savedDocs.at(-1)),"loops.md");
+    assert.deepEqual(await untranslated(page),[]);
+
+    for (const group of ["worklog","judgment","settings"]) {
+      const panel = await open(group,"&security=1");
+      const document = group === "settings" ? panel : panel.locator(".pet-document-markdown");
+      assert.equal(await document.locator("h1").innerText(),"2026-11-27");
+      assert.match(await document.locator("h2").innerText(),/00:07 自由时间/);
+      assert.match(await document.locator("li strong").innerText(),/task-813 进入运行中/);
+      assert.equal(await document.locator("code").innerText(),"record_fault");
+      assert.equal(await document.locator('script,img,a[href^="javascript:"],a[href^="data:"]').count(),0,group);
+      assert.equal(await document.locator("a").getAttribute("href"),"https://example.com");
+      assert.equal(await page.evaluate(() => Boolean(window.__recordScriptRan)),false);
+      assert.equal(await document.getAttribute("data-i18n-ignore"),"");
+      assert.ok(await document.locator("h1").evaluate(el => parseFloat(getComputedStyle(el).fontSize) <
+        parseFloat(getComputedStyle(el.closest("section").querySelector("header h4, h3")).fontSize)),group);
+      if (group !== "settings") {
+        await panel.locator("[data-pet-doc-edit]").click();
+        assert.equal(await panel.locator("textarea").inputValue(),records9Markup+records9Unsafe);
+      }
+    }
+
+    const recent = await open("tasks");
+    const recentRows = recent.locator("tbody tr");
+    assert.equal(await recentRows.first().locator("[data-pet-watch-task]").count(),0);
+    assert.equal(await recentRows.first().locator("[data-pet-overview-task]").count(),1);
+    assert.equal(await recentRows.nth(1).locator("[data-pet-watch-task]:enabled").count(),2);
+    assert.equal(await recentRows.nth(2).locator("[data-pet-watch-task]:enabled").count(),2);
+    assert.equal(await recentRows.nth(3).locator("[data-pet-watch-task]:enabled").count(),2);
+    const workspaceScale = () => page.evaluate(() => Number(document.documentElement.style.getPropertyValue("--ui-scale")) || 1);
+    assert.ok((await recentRows.first().boundingBox()).height / await workspaceScale() < 41,"recent rows are compact");
+    await recent.locator(".pet-record-scroll").focus();
+    assert.equal(await recent.locator(".pet-record-scroll:focus").count(),1);
+    await recentRows.first().locator("[data-pet-overview-task]").focus();
+    assert.equal(await recentRows.first().locator("[data-pet-overview-task]:focus").count(),1);
+  }
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log("pet records step nine browser checks passed");
+}
+
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
-  await checkWatchLists(browser);
-  if (!process.env.AHA_PET_WATCH_SCREENSHOT_DIR && !process.env.AHA_PET_WATCH_CHECK_ONLY) {
+  const recordsOnly = process.env.AHA_PET_RECORDS9_SCREENSHOT_DIR || process.env.AHA_PET_RECORDS9_CHECK_ONLY;
+  const watchOnly = process.env.AHA_PET_WATCH_SCREENSHOT_DIR || process.env.AHA_PET_WATCH_CHECK_ONLY;
+  if (!watchOnly) await checkRecordsNine(browser);
+  if (!recordsOnly) await checkWatchLists(browser);
+  if (!recordsOnly && !watchOnly) {
   const page = await browser.newPage({viewport: {width: 1400, height: 1000}, locale: "en-US"});
   const errors = [];
   // The Task stub answers 404 on purpose: this test only proves the click asks
@@ -1099,22 +1299,23 @@ try {
   assert.equal(await history.locator("thead th").count(), 7);
   assert.match(await history.locator(".pet-record-intro").innerText(), /Pending ones are on the overview under “For you”/);
   const historyIDs = () => history.locator("[data-pet-approval-open]").evaluateAll(rows => rows.map(row => row.dataset.petApprovalOpen));
-  // Ten per page, every status, newest first: a resolved row by when it was
+  // Thirty per page, every status, newest first: a resolved row by when it was
   // resolved, a pending one by when it was created (h-03 and h-07 are pending
   // and older than their resolved neighbours).
-  assert.deepEqual(await historyIDs(), ["h-00", "h-01", "h-02", "h-04", "h-03", "h-05", "h-06", "h-08", "h-07", "h-09"]);
+  assert.equal((await historyIDs()).length, 30);
+  assert.deepEqual((await historyIDs()).slice(0,10), ["h-00", "h-01", "h-02", "h-04", "h-03", "h-05", "h-06", "h-08", "h-07", "h-09"]);
   assert.match(await history.locator(".pet-approval-filter-count").innerText(), /^0$/, "no filter by default");
   await history.locator("[data-pet-load-more=\"approval\"]").click();
-  await historyPage.waitForFunction(() => document.querySelectorAll("#pet-record-approvals [data-pet-approval-open]").length === 14);
+  await historyPage.waitForFunction(() => document.querySelectorAll("#pet-record-approvals [data-pet-approval-open]").length === 44);
   // Filter: ideas only, then also pending only.
   await history.locator("[data-pet-approval-filters-open]").click();
   await historyPage.click('dialog.pet-approval-filter-dialog [data-pet-approval-filter="idea"]');
-  assert.deepEqual(await historyIDs(), ["h-00", "h-04", "h-08", "h-12"]);
+  assert.deepEqual(await historyIDs(), historyApprovals.filter(row => row.kind === "idea").map(row => row.id));
   await historyPage.click('dialog.pet-approval-filter-dialog [data-pet-approval-status-filter="rejected"]');
   assert.deepEqual(await historyIDs(), [], "no rejected ideas");
   assert.match(await history.innerText(), /No matching records\./);
   await historyPage.click('dialog.pet-approval-filter-dialog [data-pet-approval-filter="all"]');
-  assert.deepEqual(await historyIDs(), ["h-01", "h-05", "h-09", "h-13"]);
+  assert.deepEqual(await historyIDs(), historyApprovals.filter(row => row.status === "rejected").map(row => row.id));
   await historyPage.click("dialog.pet-approval-filter-dialog [data-pet-approval-filters-close]");
   await historyPage.waitForSelector("dialog.pet-approval-filter-dialog", {state: "detached"});
   assert.equal(await history.locator(".pet-approval-filter-count").innerText(), "1");

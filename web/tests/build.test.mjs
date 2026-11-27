@@ -4080,8 +4080,10 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // Both halves of step eight merged, with the merge-time layout rules:
   // 234,086 JS + 62,594 CSS and boot script = 296,680. Ceil to the next
   // 256-byte boundary.
-  // Step nine approval timestamps normalize the zero value. On 81f431c
-  // the total is 296,680; with the timestamp change it is 296,746.
+  // Step nine normalizes approval timestamps and updates the records UI.
+  // 81f431c: 234,086 JS + 62,103 CSS + 491 bootstrap = 296,680.
+  // Records branch: 234,183 JS + 62,263 CSS + 491 bootstrap = 296,937.
+  // Ceil to the next 256-byte boundary.
   const FIRST_SCREEN_GZIP_BUDGET = 296960;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
