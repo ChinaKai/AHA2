@@ -10217,7 +10217,10 @@ async function bindPetWorkbenchPage(): Promise<void> {
       });
   };
 
+  let disposeRecordLedger: (() => void) | undefined;
   const renderTab = () => {
+    disposeRecordLedger?.();
+    disposeRecordLedger = undefined;
     active = mapPetWorkbenchTab(active);
     if (active !== "overview") {
       insightsController?.abort();
@@ -10340,6 +10343,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
       bindPetWatchActions();
       bindWorkbenchLifecycle(deskModule, "records");
       bindRecordToc();
+      disposeRecordLedger = deskModule.bindPetRecordLedger(body, t);
       loadRecordsData(deskModule);
       // The approval history group: the old approvals tab's filters and
       // paging, inside the records tab.
@@ -10421,6 +10425,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
     insightsController?.abort();
     insightsController = null;
     clearRecordsData();
+    disposeRecordLedger?.();
     loader.dispose();
   }};
   binding = petWorkbenchPageKeeper.adopt(body, body.closest<HTMLElement>(".pet-workbench-page"), pageRequests, active);

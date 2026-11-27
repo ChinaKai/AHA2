@@ -1950,7 +1950,7 @@ test("approval history lists the most recently settled first", async () => {
   const {sortPetApprovalHistory} = await import("../build/pet_desk.js");
   const items = [
     {id: "old", status: "approved", created_at: "2026-11-20T00:00:00Z", resolved_at: "2026-11-20T01:00:00Z"},
-    {id: "pending", status: "pending", created_at: "2026-11-25T00:00:00Z"},
+    {id: "pending", status: "pending", created_at: "2026-11-25T00:00:00Z", resolved_at: "0001-01-01T00:00:00Z"},
     {id: "late", status: "rejected", created_at: "2026-11-19T00:00:00Z", resolved_at: "2026-11-26T00:00:00Z"},
     {id: "bad", status: "cancelled", created_at: "not a time"},
   ];
@@ -2253,4 +2253,34 @@ test("the progress footer uses the same weekly counts and preserves wait and err
   assert.match(html, /<p class="pet-week-extras">想法 1 条 · 这 7 天用了 50,000 Token<\/p>/);
   assert.match(html, /<header>[^]*?pet-desk-insights-range[^]*?<\/header>/);
   assert.doesNotMatch(renderPetInsightsBody({...value,wakes:{...value.wakes,token_scope:"cumulative"}}, options), /Token/);
+});
+
+test("records format ledger entries while preserving groups and prose", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const content = "# Loops\n## Work\nFormat: state | task | detail\n- waiting | 2026-09-03 | Windows setup | Wait for results | Not deployed\n- open | Local docs | <script>test</script>\n  - indented material\n## Later\n- next | Archive drafts | Follow up";
+    const html = renderPetRecords([{name: "loops.md", content}], [], {group:"promises", translate:i18n.t, emptyCore:"Empty", emptyWorklog:"Empty"});
+    assert.match(html, /<h5 data-i18n-ignore>Work<\/h5>[\s\S]*Format: state \| task \| detail[\s\S]*<strong data-i18n-ignore>Windows setup<\/strong><time datetime="2026-09-03"/);
+    assert.match(html, /Wait for results · Not deployed[\s\S]*<strong data-i18n-ignore>Local docs<\/strong>[\s\S]*&lt;script&gt;test[\s\S]*  - indented material[\s\S]*>Later<\/h5>/);
+    assert.doesNotMatch(html, /<script>/);
+    assert.equal((html.match(/<li class="pet-ledger-entry">/g) || []).length, 3);
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("record Markdown creates semantic markup without executable HTML or links", async () => {
+  const i18n = await deskCatalog("en-US");
+  const content = "# Heading\n\n## Section\n\n- **Summary**: `cmd`\n\n<script>test</script> <img src=x onerror=test()> [JS](javascript:alert(1)) [Data](data:text/html,probe) [Safe](https://example.com)";
+  try {
+    for (const group of ["worklog", "judgment"]) {
+      const html = renderPetRecords([{name:"identity.md",content}], [{date:"2026-11-27",content}],
+        {group, translate:i18n.t, emptyCore:"Empty", emptyWorklog:"Empty"});
+      assert.match(html, /<h1>Heading<\/h1><h2>Section<\/h2><ul><li><strong>Summary<\/strong>: <code>cmd<\/code>/);
+      assert.match(html, /&lt;script&gt;test&lt;\/script&gt; &lt;img src=x onerror=test\(\)&gt; JS Data <a href="https:\/\/example.com"/);
+      assert.doesNotMatch(html, /<script>|<img |href="(?:javascript|data):/);
+    }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
 });

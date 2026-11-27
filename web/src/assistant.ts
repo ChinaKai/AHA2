@@ -1,5 +1,6 @@
 import {layoutPixels, layoutRect, layoutViewportWidth, layoutViewportHeight} from "./ui_helpers.js";
 import {api} from "./api.js";
+import {renderMarkdown} from "./markdown.js";
 import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import {computeSpeechBubblePlacement} from "./pet_bubble.js";
@@ -254,7 +255,7 @@ export function mountAssistant(): void {
             </div>
             <div class="pet-settings-inspect"><button type="button" id="pet-brain-trigger" class="assistant-settings-trigger">${t("pet.settings.inspectNow")}</button>
             <p id="pet-brain-status" class="assistant-settings-note" role="status">正在读取…</p>
-            <p id="pet-settings-sweep" data-i18n-ignore class="assistant-settings-note" hidden></p></div>
+            <div id="pet-settings-sweep" data-i18n-ignore class="assistant-settings-note pet-document-markdown markdown-body" hidden></div></div>
             </section>
           <section class="assistant-settings-danger"><h3>恢复出厂设置</h3>
             <p class="assistant-settings-note">只清理本机宠物 Workspace、Task、工作记录/身份设定、审批与活动记录、聊天记录，并停用本机宠物。宠物项目、同步镜像和其他设备的宠物不受影响；模型、形象和权限设置会保留。</p>
@@ -853,7 +854,7 @@ export async function showPetSettings(lastSweep = ""): Promise<void> {
       card?.removeAttribute("role");
       card?.removeAttribute("aria-modal");
       const sweep = settingsPanel.querySelector<HTMLElement>("#pet-settings-sweep")!;
-      sweep.textContent = lastSweep;
+      sweep.innerHTML = renderMarkdown(lastSweep);
       sweep.hidden = !lastSweep;
       return;
     }
