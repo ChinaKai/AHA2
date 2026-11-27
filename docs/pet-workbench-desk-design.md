@@ -1175,3 +1175,9 @@ owner 在 2026-11-27 部署 v0.5.580 体验后提的四条，合成这一步。
 - `aha/task_e40adf343e3e375b5f7c-footer`：16.5（只前端）。动 `renderPetProgress` 里 `<details class="pet-progress-footer">` **里面**的内容、`renderDeskPetSide`、`renderDeskLastReply`、`renderPetInsightsBody`、`renderPetProgressWeek` 和它们的样式、文案。
 
 `.pet-progress-desk` 这一层的行高分配两边都可能要碰：`-watch` 负责加三栏那一行；`-footer` 只管展开区自己的最大高度，不改其他行。两边合到一起后一屏高度对不上的地方由 Main 处理。
+
+### 16.8 实现记录（关注）
+
+- 旧忽略记录在读取时统一按忽略显示。取消忽略和取消关注分别按状态删除，过期的请求不会删掉另一种状态的记录。owner 显式关注已忽略的任务时，更新它刚读到的忽略记录，写成手动关注，并清空通知去重字段。
+- 概览的三种版面共用同一套名单。改状态成功后，进展表上已有的行和名单会一起更新，再重读服务端的排序和分类。最近活动保留近 7 天内的忽略任务，地址继续用 `group=tasks`。
+- 宽屏名单沿用原看板的高度上限，少量行按内容收缩。滚动发生在标题下方，最右栏的按钮给右下角的宠物形象留出空间。
