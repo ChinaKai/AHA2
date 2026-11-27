@@ -44,13 +44,18 @@ type PetStuckTask struct {
 }
 
 func petStuckTask(task petOpenTaskCandidate, card store.TaskStateCard, wait taskLineWait, turn store.MainTurnBrief,
-	goalChange, pendingID string, lastMessage, now time.Time, canViewTasks bool) (PetStuckTask, bool) {
-	if task.Status != domain.TaskWaitingUser || turn.FinishedAt.IsZero() || goalChange == "complete" || goalChange == "pause" {
+	goalChange, pendingID string, lastMessage, now time.Time, canViewTasks, underReview bool) (PetStuckTask, bool) {
+	// A Task under review is moving: the desk files it under the review, and
+	// the Owner has nothing to answer until the verdict is in.
+	if task.Status != domain.TaskWaitingUser || turn.FinishedAt.IsZero() || goalChange == "complete" || goalChange == "pause" || underReview {
 		return PetStuckTask{}, false
 	}
 	questions := petDeskQuestions(card.OpenQuestions)
 	on := wait.on
-	if on == taskStuckUnknown && len(questions) > 0 {
+	// Same rule as the desk: when no open line says who holds the Task, a
+	// question on the state card means it waits for the Owner. That covers a
+	// Task that never recorded lines and one whose lines are all closed.
+	if (on == taskStuckUnknown || on == taskStuckNone) && len(questions) > 0 {
 		on = taskStuckOwner
 	}
 	elapsed := now.Sub(turn.FinishedAt)

@@ -361,3 +361,48 @@ func TestPetNextWorkWakeAndFreeTimeUseSavedAnswerSetting(t *testing.T) {
 		t.Fatalf("free-time wake acquired work instructions: %q", free)
 	}
 }
+
+// The pet's list has to agree with the desk on two cases the lines alone do
+// not settle: a question written after every line closed, and a Task whose
+// review is still running.
+func TestPetStuckTasksFollowTheDeskOnClosedLinesAndReviews(t *testing.T) {
+	f := newPetDeskFixture(t)
+	newTask := func(id string) domain.Task {
+		task := f.task(id, domain.TaskWaitingUser, 4*time.Hour)
+		f.lifecycleTurn(task, "main", domain.TurnSucceeded, f.now.Add(-time.Hour))
+		if err := f.database.UpsertPetTaskWatch(f.ctx, task.ID, "manual", f.now); err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	closedAsk := newTask("closed-ask")
+	f.card(closedAsk.ID, "waiting", nil, []string{"keep the old endpoint?"}, f.now)
+	f.lines(closedAsk, stallPatch("done", "self", "open", ""))
+	f.lines(closedAsk, stallPatch("done", "self", "closed", ""))
+	closedQuiet := newTask("closed-quiet")
+	f.lines(closedQuiet, stallPatch("done", "self", "open", ""))
+	f.lines(closedQuiet, stallPatch("done", "self", "closed", ""))
+	reviewed := newTask("reviewed")
+	f.lines(reviewed, stallPatch("ask", "owner", "waiting", ""))
+	review := f.task("review-task", domain.TaskActive, time.Minute)
+	if err := f.database.CreatePetCodeReviewLink(f.ctx, review.ID, reviewed.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := f.service.PetWorkStateWithOptions(f.ctx, PetWorkStateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, task := range state.StuckTasks {
+		got[task.ID] = task.StuckOn
+	}
+	if len(got) != 1 || got[closedAsk.ID] != "owner" {
+		t.Fatalf("stuck tasks = %v, want only %s waiting for the owner", got, closedAsk.ID)
+	}
+	for _, task := range state.StalledTasks {
+		if task.ID == closedAsk.ID || task.ID == reviewed.ID {
+			t.Fatalf("task %s is both stalled and accounted for elsewhere", task.ID)
+		}
+	}
+}

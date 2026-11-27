@@ -674,7 +674,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 				item.LastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
 			}
 			stalled = append(stalled, item)
-		} else if item, ok := petStuckTask(task, card, wait, turn, goalChanges[task.ID], approval.PendingID, lastMessages[task.ID], now, canViewTasks); ok {
+		} else if item, ok := petStuckTask(task, card, wait, turn, goalChanges[task.ID], approval.PendingID, lastMessages[task.ID], now, canViewTasks, activeReviews[task.ID] != ""); ok {
 			stuck = append(stuck, item)
 		}
 		item := PetOpenTask{
