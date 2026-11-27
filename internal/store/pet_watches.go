@@ -33,9 +33,24 @@ func (s *Store) UpsertPetTaskWatch(ctx context.Context, taskID, reason string, a
 		INSERT INTO pet_task_watches(task_id,reason,created_at,updated_at)
 		VALUES(?,?,?,?)
 		ON CONFLICT(task_id) DO UPDATE SET reason=excluded.reason,updated_at=excluded.updated_at
-		WHERE pet_task_watches.ignored_at=''`,
-		taskID, reason, timeString(at), timeString(at))
+		WHERE pet_task_watches.ignored_at='' AND pet_task_watches.reason<>?`,
+		taskID, reason, timeString(at), timeString(at), domain.PetWatchIgnoredReason)
 	return err
+}
+
+// FollowIgnoredPetTaskWatch applies an explicit Owner action to the ignore
+// the caller observed. A newer ignore or cancellation invalidates that read.
+func (s *Store) FollowIgnoredPetTaskWatch(ctx context.Context, taskID string, observedAt, now time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE pet_task_watches
+		SET reason='manual', ignored_at='', updated_at=?, last_notified_status='', last_notified_turn_id=''
+		WHERE task_id=? AND updated_at=? AND (ignored_at<>'' OR reason=?)`,
+		timeString(now), taskID, timeString(observedAt), domain.PetWatchIgnoredReason)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count != 0, err
 }
 
 func (s *Store) PetTaskWatch(ctx context.Context, taskID string) (domain.PetTaskWatch, error) {
@@ -65,54 +80,48 @@ func (s *Store) DeletePetTaskWatch(ctx context.Context, taskID string) error {
 	return err
 }
 
-// IgnorePetTaskWatch marks a Task ignored without changing whether it is
-// followed. When no row exists the insert also writes ignored_at, so creating
-// an ignore-only row is one atomic statement and no notification window opens
-// between "watch created" and "watch ignored". ignoreOnlyReason is used only on
-// insert; an existing real follow keeps its reason.
-func (s *Store) IgnorePetTaskWatch(ctx context.Context, taskID, ignoreOnlyReason string, at time.Time) error {
+// IgnorePetTaskWatch replaces the follow source atomically with an ignore.
+func (s *Store) IgnorePetTaskWatch(ctx context.Context, taskID, reason string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO pet_task_watches(task_id,reason,created_at,updated_at,ignored_at)
 		VALUES(?,?,?,?,?)
-		ON CONFLICT(task_id) DO UPDATE SET ignored_at=excluded.ignored_at,updated_at=excluded.updated_at`,
-		taskID, ignoreOnlyReason, timeString(at), timeString(at), timeString(at))
+		ON CONFLICT(task_id) DO UPDATE SET reason=excluded.reason,ignored_at=excluded.ignored_at,updated_at=excluded.updated_at`,
+		taskID, reason, timeString(at), timeString(at), timeString(at))
 	return err
 }
 
-// RestorePetTaskWatch clears an ignored watch. An ignore-only row is deleted so
-// the Task returns to the unfollowed list. Resuming a real follow resets its
-// notification deduplication so the next status change can wake the pet.
-// The DELETE is scoped by reason, so it can never remove a follow that raced in
-// between the Owner's ignore and restore actions.
-func (s *Store) RestorePetTaskWatch(ctx context.Context, taskID, ignoreOnlyReason string, at time.Time) (removed, found bool, err error) {
+// CancelPetTaskWatchIgnore deletes both legacy and new ignore rows. A newer
+// follow, including one from another request, cannot match this predicate.
+func (s *Store) CancelPetTaskWatchIgnore(ctx context.Context, taskID string) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
-		DELETE FROM pet_task_watches WHERE task_id=? AND reason=?`, taskID, ignoreOnlyReason)
+		DELETE FROM pet_task_watches WHERE task_id=? AND (ignored_at<>'' OR reason=?)`,
+		taskID, domain.PetWatchIgnoredReason)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
-	if affected, _ := result.RowsAffected(); affected > 0 {
-		return true, true, nil
-	}
-	result, err = s.db.ExecContext(ctx, `
-		UPDATE pet_task_watches
-		SET last_notified_status=CASE WHEN ignored_at<>'' THEN '' ELSE last_notified_status END,
-		    last_notified_turn_id=CASE WHEN ignored_at<>'' THEN '' ELSE last_notified_turn_id END,
-		    ignored_at='',updated_at=?
-		WHERE task_id=?`,
-		timeString(at), taskID)
+	count, err := result.RowsAffected()
+	return count != 0, err
+}
+
+// RemovePetTaskFollow leaves an ignore intact even when the unfollow request
+// was sent before the ignore or from an old view of the watch list.
+func (s *Store) RemovePetTaskFollow(ctx context.Context, taskID string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		DELETE FROM pet_task_watches WHERE task_id=? AND ignored_at='' AND reason<>?`,
+		taskID, domain.PetWatchIgnoredReason)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
-	affected, _ := result.RowsAffected()
-	return false, affected > 0, nil
+	count, err := result.RowsAffected()
+	return count != 0, err
 }
 
 func (s *Store) MarkPetTaskWatchNotified(ctx context.Context, taskID, status, turnID string, at time.Time) error {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE pet_task_watches
 		SET last_status=?,last_turn_id=?,last_notified_status=?,last_notified_turn_id=?,updated_at=?
-		WHERE task_id=? AND ignored_at=''`,
-		status, turnID, status, turnID, timeString(at), taskID)
+		WHERE task_id=? AND ignored_at='' AND reason<>?`,
+		status, turnID, status, turnID, timeString(at), taskID, domain.PetWatchIgnoredReason)
 	if err != nil {
 		return err
 	}

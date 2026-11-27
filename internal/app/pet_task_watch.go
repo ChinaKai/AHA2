@@ -14,24 +14,22 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-// petWatchReasonIgnored marks a row created by ignoring a Task the Owner never
-// followed. The row only remembers the ignore decision, so restoring it returns
-// the Task to the unfollowed list instead of silently starting a follow.
-const petWatchReasonIgnored = "ignored"
+const petWatchReasonIgnored = domain.PetWatchIgnoredReason
 
 // PetTaskWatchView is the Owner-facing row for the Pet Workbench follows tab.
 // Unwatched rows are ordinary non-terminal Tasks the Owner can start following.
 type PetTaskWatchView struct {
-	TaskID    string            `json:"task_id"`
-	Code      string            `json:"code"`
-	Title     string            `json:"title"`
-	Status    domain.TaskStatus `json:"status"`
-	Watched   bool              `json:"watched"`
-	Reason    string            `json:"reason"`
-	Ignored   bool              `json:"ignored"`
-	IgnoredAt time.Time         `json:"ignored_at,omitempty"`
-	CreatedAt time.Time         `json:"created_at"`
-	UpdatedAt time.Time         `json:"updated_at"`
+	TaskID    string               `json:"task_id"`
+	Code      string               `json:"code"`
+	Title     string               `json:"title"`
+	Status    domain.TaskStatus    `json:"status"`
+	Watched   bool                 `json:"watched"`
+	State     domain.PetWatchState `json:"state"`
+	Reason    string               `json:"reason"`
+	Ignored   bool                 `json:"ignored"`
+	IgnoredAt time.Time            `json:"ignored_at,omitempty"`
+	CreatedAt time.Time            `json:"created_at"`
+	UpdatedAt time.Time            `json:"updated_at"`
 }
 
 func petStatusNotifies(status domain.TaskStatus) bool {
@@ -64,7 +62,7 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 		return
 	}
 	watch, err := s.store.PetTaskWatch(ctx, change.TaskID)
-	if err != nil || watch.Ignored {
+	if err != nil || watch.IsIgnored() {
 		return
 	}
 	task, err := s.store.Task(ctx, change.TaskID)
@@ -115,7 +113,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 	// cleanup, including when delivery was deferred during quiet hours.
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
-	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.Ignored {
+	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.IsIgnored() {
 		return
 	}
 	if err := s.submitPetWakeLocked(ctx, message, false); err != nil {
@@ -125,7 +123,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 		return
 	}
 	if removeWatch {
-		if err := s.store.DeletePetTaskWatch(ctx, taskID); err != nil {
+		if _, err := s.store.RemovePetTaskFollow(ctx, taskID); err != nil {
 			log.Printf("remove completed pet task watch: %v", err)
 		}
 	}
@@ -196,7 +194,7 @@ func (s *Service) PetWatchTask(ctx context.Context, taskID string) (domain.PetTa
 	if task.ID == petTaskID {
 		return domain.PetTaskWatch{}, fmt.Errorf("不能关注宠物自己的 Task")
 	}
-	if watch, watchErr := s.store.PetTaskWatch(ctx, task.ID); watchErr == nil && watch.Ignored {
+	if watch, watchErr := s.store.PetTaskWatch(ctx, task.ID); watchErr == nil && watch.IsIgnored() {
 		return domain.PetTaskWatch{}, fmt.Errorf("该任务已被 owner 忽略，不能重新关注")
 	}
 	now := s.now().UTC()
@@ -209,7 +207,7 @@ func (s *Service) PetWatchTask(ctx context.Context, taskID string) (domain.PetTa
 	}
 	// An ignore may have landed between the pre-check and the upsert. The
 	// conditional upsert preserves it, so report the same error as before.
-	if watch.Ignored {
+	if watch.IsIgnored() {
 		return domain.PetTaskWatch{}, fmt.Errorf("该任务已被 owner 忽略，不能重新关注")
 	}
 	return watch, nil
@@ -226,10 +224,11 @@ func (s *Service) PetUnwatchTask(ctx context.Context, taskID string) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if watch.Ignored {
+	if watch.IsIgnored() {
 		return fmt.Errorf("该任务已被 owner 忽略，请由 owner 在宠物工作台取消关注")
 	}
-	return s.store.DeletePetTaskWatch(ctx, task.ID)
+	_, err = s.store.RemovePetTaskFollow(ctx, task.ID)
+	return err
 }
 
 // PetTaskWatchList returns the Owner workbench follows: ordinary open Tasks and
@@ -280,9 +279,10 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 			continue
 		}
 		watch, hasWatch := watchByTask[task.ID]
-		// An ignore-only row exists to keep the ignored Task visible so the Owner
-		// can restore it. It is not a follow and must not show as watched.
-		watched := hasWatch && watch.Reason != petWatchReasonIgnored
+		state, reason := watch.State(), watch.Reason
+		if state == domain.PetWatchIgnored {
+			reason = petWatchReasonIgnored
+		}
 		if !hasWatch && (task.Status.Terminal() || !ordinaryProjects[task.ProjectID]) {
 			continue
 		}
@@ -292,7 +292,7 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 		}
 		views = append(views, PetTaskWatchView{
 			TaskID: task.ID, Code: task.Code, Title: task.Title, Status: task.Status,
-			Watched: watched, Reason: watch.Reason, Ignored: watch.Ignored,
+			Watched: state == domain.PetWatchFollowed, State: state, Reason: reason, Ignored: state == domain.PetWatchIgnored,
 			IgnoredAt: watch.IgnoredAt, CreatedAt: task.CreatedAt, UpdatedAt: updatedAt,
 		})
 	}
@@ -305,68 +305,86 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 	return views, nil
 }
 
-// FollowPetTask is the Owner-facing follow action for an ordinary non-terminal
-// Task that the pet is not already watching.
+// ownerWatchableTask enforces the Owner's existing scope for creating follows
+// and ignores. Removing a choice is also allowed for archived Tasks.
+func (s *Service) ownerWatchableTask(ctx context.Context, taskID, action string) error {
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil {
+		return fmt.Errorf("Task 不存在")
+	}
+	if task.ID == petTaskID {
+		return fmt.Errorf("不能%s宠物自己的 Task", action)
+	}
+	project, err := s.store.Project(ctx, task.ProjectID)
+	if err != nil {
+		return fmt.Errorf("Task 所属项目不存在")
+	}
+	if domain.IsSystemManagedProject(project) {
+		return fmt.Errorf("系统托管任务不能%s", action)
+	}
+	if task.Status.Terminal() {
+		return fmt.Errorf("只能%s未结束的任务", action)
+	}
+	return nil
+}
+
+// FollowPetTask is the explicit Owner action, including from an ignore.
 func (s *Service) FollowPetTask(ctx context.Context, taskID string) (domain.PetTaskWatch, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return domain.PetTaskWatch{}, fmt.Errorf("task_id 不能为空")
 	}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		return domain.PetTaskWatch{}, fmt.Errorf("Task 不存在")
+	s.petTaskMu.Lock()
+	defer s.petTaskMu.Unlock()
+	if err := s.ownerWatchableTask(ctx, taskID, "关注"); err != nil {
+		return domain.PetTaskWatch{}, err
 	}
-	if task.ID == petTaskID {
-		return domain.PetTaskWatch{}, fmt.Errorf("不能关注宠物自己的 Task")
-	}
-	project, err := s.store.Project(ctx, task.ProjectID)
-	if err != nil {
-		return domain.PetTaskWatch{}, fmt.Errorf("Task 所属项目不存在")
-	}
-	if domain.IsSystemManagedProject(project) {
-		return domain.PetTaskWatch{}, fmt.Errorf("系统托管任务不能关注")
-	}
-	if task.Status.Terminal() {
-		return domain.PetTaskWatch{}, fmt.Errorf("只能关注未结束的任务")
-	}
-	if watch, watchErr := s.store.PetTaskWatch(ctx, task.ID); watchErr == nil {
-		if watch.Ignored {
-			return domain.PetTaskWatch{}, fmt.Errorf("该任务已被忽略，请恢复关注")
+	watch, err := s.store.PetTaskWatch(ctx, taskID)
+	now := s.now().UTC()
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if err := s.store.UpsertPetTaskWatch(ctx, taskID, "manual", now); err != nil {
+			return domain.PetTaskWatch{}, err
 		}
+	case err != nil:
+		return domain.PetTaskWatch{}, err
+	case watch.IsIgnored():
+		changed, err := s.store.FollowIgnoredPetTaskWatch(ctx, taskID, watch.UpdatedAt, now)
+		if err != nil {
+			return domain.PetTaskWatch{}, err
+		}
+		if !changed {
+			return domain.PetTaskWatch{}, fmt.Errorf("任务的关注状态已变化，请重试")
+		}
+	default:
 		return watch, nil
 	}
-	if err := s.store.UpsertPetTaskWatch(ctx, task.ID, "manual", s.now().UTC()); err != nil {
-		return domain.PetTaskWatch{}, err
+	watch, err = s.store.PetTaskWatch(ctx, taskID)
+	if err == nil && watch.IsIgnored() {
+		return domain.PetTaskWatch{}, fmt.Errorf("任务的关注状态已变化，请重试")
 	}
-	watch, err := s.store.PetTaskWatch(ctx, task.ID)
-	if err != nil {
-		return domain.PetTaskWatch{}, err
-	}
-	// An ignore may have landed between the pre-check and the upsert. The
-	// conditional upsert preserves it, so report the same error as before.
-	if watch.Ignored {
-		return domain.PetTaskWatch{}, fmt.Errorf("该任务已被忽略，请恢复关注")
-	}
-	return watch, nil
+	return watch, err
 }
 
-// RemovePetTaskWatch is the Owner-facing unfollow action. Unlike the pet tool,
-// it may remove an ignored watch as well.
+// RemovePetTaskWatch clears a follow, leaving any newer ignore intact.
 func (s *Service) RemovePetTaskWatch(ctx context.Context, taskID string) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return fmt.Errorf("task_id 不能为空")
 	}
-	if _, err := s.store.PetTaskWatch(ctx, taskID); err != nil {
+	s.petTaskMu.Lock()
+	defer s.petTaskMu.Unlock()
+	removed, err := s.store.RemovePetTaskFollow(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if !removed {
 		return fmt.Errorf("该任务未被关注")
 	}
-	return s.store.DeletePetTaskWatch(ctx, taskID)
+	return nil
 }
 
-// SetPetTaskWatchIgnored mutes or restores one watch from the Owner workbench.
-// Ignoring an unfollowed Task stores an ignore-only row in one statement, so
-// the Owner can mute a Task without following it first. Restoring such a row
-// deletes it and the Task returns to the ordinary unfollowed list.
+// SetPetTaskWatchIgnored applies an ignore or cancels an existing ignore.
 func (s *Service) SetPetTaskWatchIgnored(ctx context.Context, taskID string, ignored bool) (domain.PetTaskWatch, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
@@ -374,55 +392,30 @@ func (s *Service) SetPetTaskWatchIgnored(ctx context.Context, taskID string, ign
 	}
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
-	now := s.now().UTC()
 	if ignored {
-		// Validate a Task that is not already watched. An existing follow needs
-		// no re-validation; the atomic store operation applies the ignore flag
-		// without touching its reason.
-		if _, err := s.store.PetTaskWatch(ctx, taskID); errors.Is(err, sql.ErrNoRows) {
-			task, err := s.store.Task(ctx, taskID)
-			if err != nil {
-				return domain.PetTaskWatch{}, fmt.Errorf("Task 不存在")
-			}
-			if task.ID == petTaskID {
-				return domain.PetTaskWatch{}, fmt.Errorf("不能关注宠物自己的 Task")
-			}
-			project, err := s.store.Project(ctx, task.ProjectID)
-			if err != nil {
-				return domain.PetTaskWatch{}, fmt.Errorf("Task 所属项目不存在")
-			}
-			if domain.IsSystemManagedProject(project) {
-				return domain.PetTaskWatch{}, fmt.Errorf("系统托管任务不能忽略")
-			}
-			if task.Status.Terminal() {
-				return domain.PetTaskWatch{}, fmt.Errorf("只能忽略未结束的任务")
-			}
-		} else if err != nil {
+		if err := s.ownerWatchableTask(ctx, taskID, "忽略"); err != nil {
 			return domain.PetTaskWatch{}, err
 		}
-		if err := s.store.IgnorePetTaskWatch(ctx, taskID, petWatchReasonIgnored, now); err != nil {
+		if err := s.store.IgnorePetTaskWatch(ctx, taskID, petWatchReasonIgnored, s.now().UTC()); err != nil {
 			return domain.PetTaskWatch{}, err
 		}
 		return s.store.PetTaskWatch(ctx, taskID)
 	}
-	removed, found, err := s.store.RestorePetTaskWatch(ctx, taskID, petWatchReasonIgnored, now)
+	removed, err := s.store.CancelPetTaskWatchIgnore(ctx, taskID)
 	if err != nil {
 		return domain.PetTaskWatch{}, err
 	}
-	if !found {
-		return domain.PetTaskWatch{}, fmt.Errorf("该任务未被关注")
+	if !removed {
+		return domain.PetTaskWatch{}, fmt.Errorf("该任务未被忽略")
 	}
-	if removed {
-		return domain.PetTaskWatch{TaskID: taskID}, nil
-	}
-	return s.store.PetTaskWatch(ctx, taskID)
+	return domain.PetTaskWatch{TaskID: taskID}, nil
 }
 
 func (s *Service) watchPetTask(ctx context.Context, taskID, reason string) {
 	if s == nil || s.store == nil || strings.TrimSpace(taskID) == "" || taskID == petTaskID {
 		return
 	}
-	if watch, err := s.store.PetTaskWatch(ctx, taskID); err == nil && watch.Ignored {
+	if watch, err := s.store.PetTaskWatch(ctx, taskID); err == nil && watch.IsIgnored() {
 		return
 	}
 	_ = s.store.UpsertPetTaskWatch(ctx, taskID, reason, s.now().UTC())

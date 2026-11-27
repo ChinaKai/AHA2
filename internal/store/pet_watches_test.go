@@ -22,7 +22,7 @@ func openPetWatchTestStore(t *testing.T) (*Store, context.Context) {
 	return database, ctx
 }
 
-func TestRestorePetTaskWatchKeepsRealFollow(t *testing.T) {
+func TestCancelPetTaskWatchIgnoreDeletesPreviousFollow(t *testing.T) {
 	database, ctx := openPetWatchTestStore(t)
 	now := time.Now().UTC()
 	const taskID, ignoreOnlyReason = "task-followed-ignore", "ignored"
@@ -34,7 +34,7 @@ func TestRestorePetTaskWatchKeepsRealFollow(t *testing.T) {
 		t.Fatal(err)
 	}
 	watch, err := database.PetTaskWatch(ctx, taskID)
-	if err != nil || !watch.Ignored || watch.Reason != "manual" {
+	if err != nil || !watch.Ignored || watch.Reason != ignoreOnlyReason {
 		t.Fatalf("followed ignored watch=%#v err=%v", watch, err)
 	}
 	// A status listener may have read the follow before the Owner muted it.
@@ -45,13 +45,15 @@ func TestRestorePetTaskWatchKeepsRealFollow(t *testing.T) {
 		t.Fatalf("notification changed ignored watch: got=%+v want=%+v err=%v", stored, watch, err)
 	}
 
-	removed, found, err := database.RestorePetTaskWatch(ctx, taskID, ignoreOnlyReason, now.Add(2*time.Second))
-	if err != nil || removed || !found {
-		t.Fatalf("restore removed=%v found=%v err=%v", removed, found, err)
+	// Simulate a pre-three-state row: an ignored Task still recorded its follow source.
+	if _, err := database.db.ExecContext(ctx, "UPDATE pet_task_watches SET reason='manual' WHERE task_id=?", taskID); err != nil {
+		t.Fatal(err)
 	}
-	watch, err = database.PetTaskWatch(ctx, taskID)
-	if err != nil || watch.Ignored || watch.Reason != "manual" {
-		t.Fatalf("restored follow=%#v err=%v", watch, err)
+	if removed, err := database.CancelPetTaskWatchIgnore(ctx, taskID); err != nil || !removed {
+		t.Fatalf("cancel ignore removed=%v err=%v", removed, err)
+	}
+	if _, err := database.PetTaskWatch(ctx, taskID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("legacy ignore remained: %v", err)
 	}
 }
 
@@ -78,9 +80,9 @@ func TestIgnoredRowCannotBeOverwrittenByFollowAndRestoresToUnfollowed(t *testing
 		t.Fatalf("follow overwrote ignore row=%#v err=%v", watch, err)
 	}
 
-	removed, found, err := database.RestorePetTaskWatch(ctx, taskID, ignoreOnlyReason, now.Add(2*time.Second))
-	if err != nil || !removed || !found {
-		t.Fatalf("restore removed=%v found=%v err=%v", removed, found, err)
+	removed, err := database.CancelPetTaskWatchIgnore(ctx, taskID)
+	if err != nil || !removed {
+		t.Fatalf("cancel ignore removed=%v err=%v", removed, err)
 	}
 	if _, err := database.PetTaskWatch(ctx, taskID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("ignore-only restore left a watch row: %v", err)
@@ -122,24 +124,42 @@ func TestConcurrentIgnoreAndFollowNeverCorruptsWatchState(t *testing.T) {
 		if err != nil || !watch.Ignored {
 			t.Fatalf("watch after race=%#v err=%v", watch, err)
 		}
-		removed, found, err := database.RestorePetTaskWatch(ctx, taskID, ignoreOnlyReason, now.Add(time.Second))
-		if err != nil || !found {
-			t.Fatalf("restore %s removed=%v found=%v err=%v", taskID, removed, found, err)
+		if watch.Reason != ignoreOnlyReason {
+			t.Fatalf("ignore left follow provenance: %+v", watch)
 		}
-		watch, err = database.PetTaskWatch(ctx, taskID)
-		if errors.Is(err, sql.ErrNoRows) {
-			if !removed {
-				t.Fatalf("restore %s deleted an ignore-only row without reporting removal", taskID)
-			}
-			continue
+		if removed, err := database.RemovePetTaskFollow(ctx, taskID); err != nil || removed {
+			t.Fatalf("stale unfollow removed an ignore: %v, %v", removed, err)
 		}
-		if err != nil {
-			t.Fatalf("watch after restore %s: %v", taskID, err)
+		if removed, err := database.CancelPetTaskWatchIgnore(ctx, taskID); err != nil || !removed {
+			t.Fatalf("cancel ignore removed=%v err=%v", removed, err)
 		}
-		// A surviving row must be a real follow that was un-ignored, never an
-		// ignore-only row left in a half-restored state.
-		if removed || watch.Ignored || watch.Reason == ignoreOnlyReason {
-			t.Fatalf("corrupt watch after restore %s: %#v removed=%v", taskID, watch, removed)
+		if _, err := database.PetTaskWatch(ctx, taskID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("ignore cancelled but row remained: %v", err)
 		}
+	}
+}
+
+func TestOwnerWatchActionsDoNotOverwriteStaleState(t *testing.T) {
+	database, ctx := openPetWatchTestStore(t)
+	now := time.Now().UTC()
+	const id = "task-race-owner"
+	if err := database.IgnorePetTaskWatch(ctx, id, "ignored", now); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(time.Second)
+	if err := database.IgnorePetTaskWatch(ctx, id, "ignored", later); err != nil {
+		t.Fatal(err)
+	}
+	if followed, err := database.FollowIgnoredPetTaskWatch(ctx, id, now, later); err != nil || followed {
+		t.Fatalf("stale follow changed a newer ignore: %v, %v", followed, err)
+	}
+	if followed, err := database.FollowIgnoredPetTaskWatch(ctx, id, later, later); err != nil || !followed {
+		t.Fatalf("explicit follow of current ignore failed: %v, %v", followed, err)
+	}
+	if removed, err := database.CancelPetTaskWatchIgnore(ctx, id); err != nil || removed {
+		t.Fatalf("stale cancellation removed the follow: %v, %v", removed, err)
+	}
+	if watch, err := database.PetTaskWatch(ctx, id); err != nil || watch.IsIgnored() || watch.Reason != "manual" {
+		t.Fatalf("owner's follow was lost: %+v, %v", watch, err)
 	}
 }

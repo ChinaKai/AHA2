@@ -1,11 +1,13 @@
 package app
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing.T) {
@@ -55,7 +57,7 @@ func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(watches) != 1 || !watches[0].Watched || !watches[0].Ignored || watches[0].TaskID != task.ID {
+	if len(watches) != 1 || watches[0].Watched || !watches[0].Ignored || watches[0].State != domain.PetWatchIgnored || watches[0].TaskID != task.ID {
 		t.Fatalf("ignored watches=%#v", watches)
 	}
 
@@ -102,6 +104,13 @@ func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing
 	if err := fixture.database.UpdateTaskStatus(fixture.ctx, task.ID, domain.TaskFailed, domain.TaskWaitingUser, timeString(fixture.service.now().UTC()), ""); err != nil {
 		t.Fatal(err)
 	}
+	if got := statusMessages(); len(got) != 0 {
+		t.Fatalf("cancelling ignore followed the task: %q", got)
+	}
+	if _, err := fixture.service.FollowPetTask(fixture.ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	fixture.service.handlePetTaskStatusChange(fixture.ctx, store.TaskStatusChange{TaskID: task.ID, To: domain.TaskWaitingUser})
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		messages := statusMessages()
@@ -123,7 +132,7 @@ func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing
 	waitForTask(t, fixture.database, petTaskID, domain.TaskWaitingUser)
 }
 
-func TestRestoredPetWatchNotifiesOnSameStatusAndTurn(t *testing.T) {
+func TestOwnerFollowOfIgnoredTaskNotifiesOnSameStatusAndTurn(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, PetSettingsInput{
 		Enabled: true, ChatModelID: fixture.model.ID, Actions: []string{"walk"},
@@ -207,21 +216,22 @@ func TestRestoredPetWatchNotifiesOnSameStatusAndTurn(t *testing.T) {
 	if messages := statusMessages(); len(messages) != 1 {
 		t.Fatalf("completed Task woke the pet while ignored: %q", messages)
 	}
-	restored, err := fixture.service.SetPetTaskWatchIgnored(fixture.ctx, task.ID, false)
-	if err != nil || restored.Ignored || restored.Reason != ignored.Reason {
-		t.Fatalf("restored follow=%+v err=%v", restored, err)
-	}
-	// Reopen re-enters waiting_user without creating a new Main Turn.
+	// Reopen while ignored, then explicitly follow the current ignore.
 	if err := fixture.service.ReopenTask(fixture.ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
+	followed, err := fixture.service.FollowPetTask(fixture.ctx, task.ID)
+	if err != nil || followed.IsIgnored() || followed.Reason != "manual" || followed.LastNotifiedStatus != "" || followed.LastNotifiedTurnID != "" {
+		t.Fatalf("new follow did not clear deduplication: %+v err=%v", followed, err)
+	}
+	fixture.service.handlePetTaskStatusChange(fixture.ctx, store.TaskStatusChange{TaskID: task.ID, To: domain.TaskWaitingUser})
 	if latest, err := fixture.database.LatestTurnForAgent(fixture.ctx, task.ID, "main"); err != nil || latest.ID != turn.ID {
 		t.Fatalf("reopen changed the latest Main Turn: got %s want %s err=%v", latest.ID, turn.ID, err)
 	}
 	waitForWakes(2)
 	assertNotified()
-	if _, err := fixture.service.SetPetTaskWatchIgnored(fixture.ctx, task.ID, false); err != nil {
-		t.Fatal(err)
+	if _, err := fixture.service.SetPetTaskWatchIgnored(fixture.ctx, task.ID, false); err == nil {
+		t.Fatal("stale unignore unexpectedly changed an active follow")
 	}
 	assertNotified()
 	waitForTask(t, fixture.database, petTaskID, domain.TaskWaitingUser)
@@ -588,5 +598,27 @@ func TestCompletedTaskIsHiddenFromFollowsWithLegacyWatch(t *testing.T) {
 		if view.TaskID == task.ID {
 			t.Fatalf("completed task with legacy watch was listed: %#v", view)
 		}
+	}
+}
+
+func TestLegacyIgnoreHasNoVisibleFollowSource(t *testing.T) {
+	f := newPetDeskFixture(t)
+	task := f.task("legacy-ignore", domain.TaskWaitingUser, time.Hour)
+	if err := f.database.IgnorePetTaskWatch(f.ctx, task.ID, "created", f.now); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.service.PetTaskWatchList(f.ctx)
+	if err != nil || len(rows) != 1 || rows[0].State != domain.PetWatchIgnored ||
+		rows[0].Watched || !rows[0].Ignored || rows[0].Reason != petWatchReasonIgnored {
+		t.Fatalf("legacy row exposed follow source: %+v, %v", rows, err)
+	}
+	if raw, err := f.database.PetTaskWatch(f.ctx, task.ID); err != nil || raw.Reason != "created" {
+		t.Fatalf("read changed legacy row: %+v, %v", raw, err)
+	}
+	if _, err := f.service.SetPetTaskWatchIgnored(f.ctx, task.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.PetTaskWatch(f.ctx, task.ID); err != sql.ErrNoRows {
+		t.Fatalf("legacy row was not removed: %v", err)
 	}
 }

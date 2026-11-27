@@ -96,6 +96,15 @@ type AssistantHint struct {
 	Priority   int    `json:"priority"`
 }
 
+type PetWatchState string
+
+const (
+	PetWatchFollowed      PetWatchState = "followed"
+	PetWatchUnfollowed    PetWatchState = "unfollowed"
+	PetWatchIgnored       PetWatchState = "ignored"
+	PetWatchIgnoredReason               = "ignored"
+)
+
 // PetTaskWatch is a Task the pet wants status notifications for. The watch is
 // created automatically when the pet creates, starts, or messages a Task, and
 // can also be managed manually.
@@ -110,6 +119,21 @@ type PetTaskWatch struct {
 	LastNotifiedTurnID string    `json:"last_notified_turn_id,omitempty"`
 	Ignored            bool      `json:"ignored,omitempty"`
 	IgnoredAt          time.Time `json:"ignored_at,omitempty"`
+}
+
+// IsIgnored also recognizes older ignore-only rows without a timestamp.
+func (watch PetTaskWatch) IsIgnored() bool {
+	return watch.Ignored || watch.Reason == PetWatchIgnoredReason
+}
+
+func (watch PetTaskWatch) State() PetWatchState {
+	if watch.IsIgnored() {
+		return PetWatchIgnored
+	}
+	if watch.TaskID == "" {
+		return PetWatchUnfollowed
+	}
+	return PetWatchFollowed
 }
 
 type PetEvent struct {
