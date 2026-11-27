@@ -2114,8 +2114,14 @@ try {
         rightGutter:box.right-Math.max(collapse.right,card("#pet-desk-insights").x+card("#pet-desk-insights").w),
         countFits:wakes.getBoundingClientRect().height<=parseFloat(getComputedStyle(wakes).lineHeight)+1,
         page:doc.scrollHeight-doc.clientHeight,workspace:workspace.scrollHeight-workspace.clientHeight,
-        horizontal:doc.scrollWidth-doc.clientWidth};
+        horizontal:doc.scrollWidth-doc.clientWidth,
+        firstTask:(() => {
+          const list = document.querySelector("#pet-progress-table .pet-progress-list").getBoundingClientRect();
+          const first = document.querySelector("#pet-progress-table .pet-progress-list > *")?.getBoundingClientRect();
+          return !first || (first.top>=list.top-1 && first.bottom<=list.bottom+1);
+        })()};
     });
+    assert.ok(layout.firstTask, label+" keeps one whole task in the progress table");
     assert.ok(Math.abs(layout.left.y-layout.right.y)<=1 && Math.abs(layout.left.h-layout.right.h)<=1, label+" equal cards");
     assert.ok(Math.abs(layout.left.w/layout.right.w-1.5)<.03, label+" 3:2");
     assert.ok(layout.page<=1 && layout.workspace<=1 && layout.horizontal<=1 && layout.bottom<=await footerPage.evaluate(()=>innerHeight)+1, label+" one screen");
@@ -2178,14 +2184,23 @@ try {
   await petScroll.focus();
   await footerPage.keyboard.press("PageDown");
   await footerPage.waitForFunction(()=>document.querySelector("#pet-desk-pet .pet-desk-scroll").scrollTop>0);
-  // Reserve a quarter of the desk as the future watch strip would, and
-  // check that the footer stays inside the frame with that sibling present.
-  await footer.evaluate(el=>{
-    const strip = document.createElement("div");
-    strip.style.cssText = "flex:0 0 auto;height:" + Math.round(el.parentElement.clientHeight/4) + "px";
-    el.before(strip);
+  // The three watch lists sit between the progress table and this footer.
+  // While the footer is open they step aside so the table keeps its room,
+  // and they come back when it closes.
+  const stripState = () => footer.evaluate(el=>{
+    const lists = el.previousElementSibling;
+    return {isStrip:lists?.classList.contains("pet-desk-follows"),columns:lists?.querySelectorAll(":scope > .pet-follow-list").length,
+      height:Math.round(lists?.getBoundingClientRect().height ?? -1)};
   });
-  await checkFooterLayout("with a reserved watch strip",true);
+  let strip = await stripState();
+  assert.ok(strip.isStrip && strip.columns===3, "the watch lists sit right above the footer");
+  assert.equal(strip.height,0,"an open footer hides the watch lists");
+  await checkFooterLayout("with the watch lists stepping aside",true);
+  await footerToggle.click();
+  strip = await stripState();
+  assert.ok(strip.height>40,"the watch lists return when the footer closes");
+  await footerToggle.click();
+  await weekSide.locator(".pet-week-grid").waitFor();
 
   await footerPage.setViewportSize({width:1920,height:1080});
   await openFooter("footerDigest");

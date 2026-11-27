@@ -4077,8 +4077,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // actions and list labels stay in the lazy desk module. Base c31e23e:
   // 233,992 JS + 61,566 CSS + 491 bootstrap = 296,049. Watch branch:
   // 234,008 JS + 61,682 CSS + 491 bootstrap = 296,181.
-  // Both halves of step eight merged: 234,086 JS + 62,547 CSS and boot
-  // script = 296,633. Ceil to the next 256-byte boundary.
+  // Both halves of step eight merged, with the merge-time layout rules:
+  // 234,086 JS + 62,594 CSS and boot script = 296,680. Ceil to the next
+  // 256-byte boundary.
   const FIRST_SCREEN_GZIP_BUDGET = 296704;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

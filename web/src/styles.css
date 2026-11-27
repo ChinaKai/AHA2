@@ -4273,6 +4273,12 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   /* Task-813: the three watch lists take at most a quarter of the content
      height. The progress table above them keeps the remaining space. */
   .pet-progress-desk > .pet-desk-follows { flex: 0 0 auto; }
+  /* An open footer and the watch lists together would squeeze the progress
+     table to less than one task, so the lists step aside while the footer is
+     open and come back when it closes. The footer's own cap is a little lower
+     than its standalone default for the same reason. */
+  .pet-progress-desk { --pet-progress-footer-max: calc(30 * var(--layout-dvh) - 40px); }
+  .pet-progress-desk:has(> .pet-progress-footer[open]) > .pet-desk-follows { display: none; }
   .pet-progress-list > * { flex: 0 0 auto; }
   .pet-progress-approvals { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-3); }
 }
@@ -4339,8 +4345,12 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-record-promises { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .pet-record-worklog-layout { grid-template-columns: auto minmax(0, 1fr); }
 .pet-record-worklog-layout .pet-record-picker { flex-direction: column; flex-wrap: nowrap; max-height: calc(48 * var(--layout-dvh)); overflow-y: auto; }
-.pet-recent-table :is(th, td):is(:nth-child(2), :nth-child(3), :nth-child(4)) { width: 16%; }
-.pet-recent-table :is(th, td):last-child { width: 30%; }
+/* The task title gets what the short columns leave, so a long title stays on
+   one line on a wide page; the actions keep room for three buttons. */
+.pet-recent-table :is(th, td):nth-child(2) { width: 12%; }
+.pet-recent-table :is(th, td):nth-child(3) { width: 17%; }
+.pet-recent-table :is(th, td):nth-child(4) { width: 10%; }
+.pet-recent-table :is(th, td):last-child { width: max(23%, 232px); }
 [data-pet-record-knowledge] { display: grid; gap: var(--space-2); }
 .pet-record-knowledge-summary { color: var(--color-text-muted); font-size: var(--font-size-13); }
 
