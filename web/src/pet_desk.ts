@@ -1648,12 +1648,14 @@ export function petRecordsText(translate: Translate): Translate {
 
 /* Records page: approval history ------------------------------------------- */
 
-// Newest first: the history is for looking back, unlike the old approvals
-// tab, which was the pending queue (oldest pending first). Pending and
-// executing rows sort by when they were created, resolved rows by when they
-// were resolved. The input array is not touched.
-export function sortPetApprovalHistory<T extends {status?: string; created_at?: string; resolved_at?: string}>(items: T[]): T[] {
-  return [...items].sort((left, right) => petApprovalActivityTime(right) - petApprovalActivityTime(left));
+// Newest first by when the pet raised it, which is the time the first column
+// shows: the history is for looking back, unlike the old approvals tab, which
+// was the pending queue (oldest pending first). Sorting resolved rows by their
+// resolution time made the visible column jump around (owner, 2026-11-27).
+// Rows without a readable creation time go last. The input array is not touched.
+export function sortPetApprovalHistory<T extends {created_at?: string}>(items: T[]): T[] {
+  const created = (item: T): number => Date.parse(item.created_at || "") || 0;
+  return [...items].sort((left, right) => created(right) - created(left));
 }
 
 export interface PetApprovalHistoryOptions {

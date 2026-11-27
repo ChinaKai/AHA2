@@ -1437,11 +1437,11 @@ try {
   assert.equal(await history.locator("thead th").count(), 7);
   assert.match(await history.locator(".pet-record-intro").innerText(), /Pending ones are on the overview under “For you”/);
   const historyIDs = () => history.locator("[data-pet-approval-open]").evaluateAll(rows => rows.map(row => row.dataset.petApprovalOpen));
-  // Thirty per page, every status, newest first: a resolved row by when it was
-  // resolved, a pending one by when it was created (h-03 and h-07 are pending
-  // and older than their resolved neighbours).
+  // Thirty per page, every status, newest first by when the pet raised it,
+  // which is the time column: pending h-03 and h-07 stay in creation order even
+  // though h-04 and h-08 were resolved more recently than they were raised.
   assert.equal((await historyIDs()).length, 30);
-  assert.deepEqual((await historyIDs()).slice(0,10), ["h-00", "h-01", "h-02", "h-04", "h-03", "h-05", "h-06", "h-08", "h-07", "h-09"]);
+  assert.deepEqual((await historyIDs()).slice(0,10), ["h-00", "h-01", "h-02", "h-03", "h-04", "h-05", "h-06", "h-07", "h-08", "h-09"]);
   assert.match(await history.locator(".pet-approval-filter-count").innerText(), /^0$/, "no filter by default");
   await history.locator("[data-pet-load-more=\"approval\"]").click();
   await historyPage.waitForFunction(() => document.querySelectorAll("#pet-record-approvals [data-pet-approval-open]").length === 44);

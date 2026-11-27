@@ -1946,7 +1946,7 @@ test("an event during a read that outlasts the minimum interval never starts a s
   refresher.stop();
 });
 
-test("approval history lists the most recently settled first", async () => {
+test("approval history lists the most recently raised first", async () => {
   const {sortPetApprovalHistory} = await import("../build/pet_desk.js");
   const items = [
     {id: "old", status: "approved", created_at: "2026-11-20T00:00:00Z", resolved_at: "2026-11-20T01:00:00Z"},
@@ -1954,7 +1954,9 @@ test("approval history lists the most recently settled first", async () => {
     {id: "late", status: "rejected", created_at: "2026-11-19T00:00:00Z", resolved_at: "2026-11-26T00:00:00Z"},
     {id: "bad", status: "cancelled", created_at: "not a time"},
   ];
-  assert.deepEqual(sortPetApprovalHistory(items).map(item => item.id), ["late", "pending", "old", "bad"]);
+  // "late" was settled last but raised first; the visible time column is the
+  // creation time, so it sorts by that.
+  assert.deepEqual(sortPetApprovalHistory(items).map(item => item.id), ["pending", "old", "late", "bad"]);
   assert.deepEqual(items.map(item => item.id), ["old", "pending", "late", "bad"], "the input is left untouched");
 });
 
