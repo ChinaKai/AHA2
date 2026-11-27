@@ -406,9 +406,32 @@ func TestPetAutonomyStatusCountsOnlyCurrentHour(t *testing.T) {
 		},
 	}
 	fixture.service.petBrainMu.Unlock()
-	if _, _, runs := fixture.service.petAutonomyStatus(assistant); runs != 2 {
+	if _, _, runs := fixture.service.petAutonomyStatus(fixture.ctx, assistant); runs != 2 {
 		t.Fatalf("status counted stale runs: runs=%d, want 2", runs)
 	}
+}
+
+func TestPetAutonomyStatusUsesLatestFinishedMainTurn(t *testing.T) {
+	fixture := newPetInsightsFixture(t)
+	assistant := domain.OwnerAssistant{PetEnabled: true, PetTaskID: fixture.pet.ID}
+	check := func(t *testing.T, want time.Time) {
+		t.Helper()
+		last, _, _ := fixture.service.petAutonomyStatus(fixture.ctx, assistant)
+		if !last.Equal(want) {
+			t.Fatalf("last inspection = %v, want %v", last, want)
+		}
+	}
+	t.Run("neither source", func(t *testing.T) { check(t, time.Time{}) })
+
+	// A finished Main Turn counts even if it ended without writing a reply.
+	main := fixture.turn("main", fixture.now.Add(-10*time.Minute), "", nil)
+	fixture.turn("sub", fixture.now.Add(-5*time.Minute), "later sub reply", nil)
+	t.Run("database only after restart", func(t *testing.T) { check(t, main.FinishedAt) })
+
+	fixture.service.petAutonomyLast = main.FinishedAt.Add(-time.Minute)
+	t.Run("database is later", func(t *testing.T) { check(t, main.FinishedAt) })
+	fixture.service.petAutonomyLast = main.FinishedAt.Add(time.Minute)
+	t.Run("scheduler is later", func(t *testing.T) { check(t, fixture.service.petAutonomyLast) })
 }
 
 func TestPetAutonomySkipOnlyHidesExpectedSkips(t *testing.T) {

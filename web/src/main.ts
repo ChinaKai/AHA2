@@ -4399,6 +4399,7 @@ function updatePetPendingApprovalIndicators(): void {
   const pending = petApprovalCounter.pending;
   const added = seenPendingApprovals === null ? 0 : pending - seenPendingApprovals;
   seenPendingApprovals = pending;
+  petDeskPage.loaded()?.paintPetProgressApprovalCount(document, pending);
   if (added > 0) announceStatus(t("a11y.newApprovals", {count: added}));
   document.querySelectorAll<HTMLElement>('[data-view="pet-workbench"]').forEach(button => {
     button.classList.toggle("has-pending", pending > 0);
@@ -10268,9 +10269,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
         watches: view.watches || [],
         channels: view.channels || [],
         channelTotal: view.channel_total,
-        pendingApprovals: typeof view.inspection?.pending_approvals === "number"
-          ? view.inspection.pending_approvals
-          : petApprovalCounter.pending,
+        pendingApprovals: petApprovalCounter.pending,
         translate: t,
         formatTime: formatDateTime,
         statusLabel: taskStatusText,

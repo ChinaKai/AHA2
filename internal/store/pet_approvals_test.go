@@ -31,6 +31,7 @@ func TestPetApprovalCountsGroupByKindAndStatus(t *testing.T) {
 		{"delete_task", "approved"},
 		{"delete_task", "rejected"},
 		{"delete_task", "cancelled"},
+		{"delete_task", "executing"},
 		{"owner_decision", "pending"},
 	} {
 		if err := database.CreatePetApproval(ctx, domain.PetApproval{
@@ -56,9 +57,15 @@ func TestPetApprovalCountsGroupByKindAndStatus(t *testing.T) {
 		"delete_task/approved":   2,
 		"delete_task/rejected":   1,
 		"delete_task/cancelled":  1,
+		"delete_task/executing":  1,
 		"owner_decision/pending": 1,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("counts=%#v want %#v", got, want)
+	}
+	// The badge and the overview count both include pending ideas, and an
+	// approval already being executed no longer needs the owner's decision.
+	if pending, err := database.CountPendingPetApprovals(ctx); err != nil || pending != 3 {
+		t.Fatalf("pending count = %d, err = %v; want 3", pending, err)
 	}
 }

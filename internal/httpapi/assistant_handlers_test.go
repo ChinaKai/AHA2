@@ -49,7 +49,10 @@ func TestOwnerAssistantAPIRequiresAuthAndReturnsSingleton(t *testing.T) {
 			Name      string `json:"name"`
 			Character string `json:"character"`
 		} `json:"assistant"`
-		Tools []struct {
+		PetLastBrainAt *time.Time `json:"pet_last_brain_at"`
+		PetNextBrainAt *time.Time `json:"pet_next_brain_at"`
+		PetBrainRuns   *int       `json:"pet_brain_runs"`
+		Tools          []struct {
 			Name string `json:"name"`
 		} `json:"tools"`
 	}
@@ -62,6 +65,10 @@ func TestOwnerAssistantAPIRequiresAuthAndReturnsSingleton(t *testing.T) {
 	}
 	if response.StatusCode != http.StatusOK || payload.Assistant.ID != "assistant_default" || payload.Assistant.Name == "" || payload.Assistant.Character != "gugugaga" || len(payload.Tools) < 8 || !hasPetSay {
 		t.Fatalf("assistant response=%d %#v", response.StatusCode, payload)
+	}
+
+	if payload.PetLastBrainAt == nil || payload.PetNextBrainAt == nil || payload.PetBrainRuns == nil {
+		t.Fatalf("assistant response is missing inspection status: %#v", payload)
 	}
 
 	response = requestJSON(t, client, http.MethodPut, server.URL+"/api/v1/assistant", map[string]any{"character": "deepseek_fish"}, csrf)

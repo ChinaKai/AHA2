@@ -404,7 +404,7 @@ const phaseCore = records9 ? [
 ] : ${JSON.stringify(phase7Core)};
 const phaseLog = records9 ? [{date:"2026-11-27",content:${JSON.stringify(records9Markup)} + records9Probe}] : ${JSON.stringify(phase7Log)};
 const phase7Assistant = {id:"assistant",character:params.get("character") || "gugugaga",name:"AHA",nickname:"AHA",pet_enabled:true,enabled:true,
-  pet_idle_minutes:5,pet_hourly_limit:6,pet_free_daily_turns:3,pet_quiet_enabled:true,pet_quiet_start:23,pet_quiet_end:8,
+  pet_idle_minutes:5,pet_hourly_limit:phase7 === "unlimited" ? 0 : 6,pet_free_daily_turns:3,pet_quiet_enabled:true,pet_quiet_start:23,pet_quiet_end:8,
   pet_allow_view_tasks:true,pet_allow_message_tasks:true,pet_allow_delegate_answers:true,pet_allow_create_tasks:true,
   pet_allow_manage_knowledge:true,pet_allow_manage_channels:true};
 window.__settingsWrites = [];
@@ -421,6 +421,17 @@ if (records9) {
   window.__desk = ${JSON.stringify(records9Desk)};
   window.__desk.last_reply.text += records9Probe;
 }
+const overview10 = params.get("overview10");
+const standalone10 = overview10 === "mixed" || overview10 === "standalone";
+const attached10 = overview10 === "mixed" || overview10 === "attached";
+if (overview10) {
+  const independent = ${JSON.stringify([overviewApprovals[0], overviewApprovals.at(-1)])};
+  const task = ${JSON.stringify(progressRows[0])};
+  if (attached10) task.approval = {id:"attached-10",kind:"send_channel_message",title:"任务里的审批"};
+  window.__desk = {...window.__desk, progress:[task],progress_total:1,
+    needs_owner:standalone10 ? [independent[0]] : [], later:standalone10 ? [independent[1]] : []};
+}
+const countGate = overview10 === "mixed" ? new Promise(resolve => { window.__releaseApprovalCount = resolve; }) : null;
 const watch8 = params.get("watch8");
 const watch8Desks = ${JSON.stringify(watch8Desk)};
 const watch8Lists = ${JSON.stringify(watch8Sets)};
@@ -487,7 +498,8 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/system") return json({system: {web_version: "test", version: "test", started_at: new Date().toISOString()}});
   if (phase7 && path === "/api/v1/assistant") return json({
     assistant:phase7Assistant,messages:[],models:[],tools:[],pet_model_source:"official",
-    pet_model_label:"gpt-6.2-sol",pet_wire_model:"gpt-6.2-sol",pet_model_available:true,pet_last_brain_at:"2026-11-26T21:16:00Z",
+    pet_model_label:"gpt-6.2-sol",pet_wire_model:"gpt-6.2-sol",pet_model_available:true,pet_last_brain_at:phase7 === "never-run" ? "0001-01-01T00:00:00Z" : "2026-11-26T21:16:00Z",
+    pet_brain_runs:phase7 === "unlimited" ? 7 : undefined,
   });
   if (phase7 && path === "/api/v1/pet/settings") {
     if (window.__settingsFailure) return json({ok:false,message:"Settings rejected"},400);
@@ -506,7 +518,14 @@ window.fetch = async (input, init = {}) => {
   }
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false, pet_enabled: params.get("desk")?.startsWith("footer")}, messages: [], models: [], tools: []});
   if (path === "/api/v1/pet") return json({state:{id:"pet",mood:"neutral",action:"idle",zone:"desk"}});
-  if (path === "/api/v1/pet/approvals/pending-count") return json({ok: true, pending: 2});
+  if (path === "/api/v1/pet/approvals/pending-count") {
+    if (countGate) await countGate;
+    const desk = params.get("desk");
+    const previousSpaceFixture = ["footerFewTasks","footerManyTasks","footerNoApprovals","footerApprovalOnly"].includes(desk);
+    const pending = overview10 ? Number(standalone10)*2 + Number(attached10)
+      : previousSpaceFixture ? window.__desk.needs_owner.length + window.__desk.later.length : 2;
+    return json({ok: true, pending});
+  }
   if (path.startsWith("/api/v1/pet/workbench/core/") && (init.method || "GET").toUpperCase() === "PUT") {
     if (window.__docFailure) return json({ok:false,message:"Document save rejected"},400);
     const name = decodeURIComponent(path.split("/").pop());
@@ -613,7 +632,7 @@ window.fetch = async (input, init = {}) => {
       ok: true, core: [{name: "loops.md", content: "loops"}, {name: "identity.md", content: "identity"}, {name: "principles.md", content: "principles"}, {name: "agenda.md", content: "agenda"}], worklog: [{date: "2026-11-25", content: "做了一件事"}], worklog_total: 1, approvals, approval_total: history ? historyApprovals.length : allApprovals.length,
       approval_counts: history ? Object.values(historyApprovals.reduce((groups, item) => { const key = (item.kind === "idea" ? "idea" : "owner_decision") + item.status; groups[key] = groups[key] || {kind: item.kind, status: item.status, count: 0}; groups[key].count++; return groups; }, {})) : [{kind: "idea", status: "pending", count: 1}, {kind: "owner_decision", status: "pending", count: 1}],
       watches: watchRows, updated_at: new Date().toISOString(),
-      inspection: {health: "ok", version: "9.9.9", web_version: "web-1", uptime_minutes: 125, checked_at: new Date().toISOString(), pending_approvals: 2},
+      inspection: {health: "ok", version: "9.9.9", web_version: "web-1", uptime_minutes: 125, checked_at: new Date().toISOString(), pending_approvals: overview10 ? 99 : 2},
       channels: [{id: "c-1", name: "Mail", status: "degraded", pending: 3, degraded: true}], channel_total: 1,
       ...(window.__desk ? {desk: window.__desk} : {}),
       ...(recommend ? {desk_approval_recommendations: {"d-recommended-high": ${JSON.stringify(longRecommendation)}}} : {}),
@@ -831,7 +850,8 @@ async function checkOverviewSpace(browser) {
         const minimum = tasks === 2 ? (width === 1100 ? 3 : 5) : (width === 1100 ? 2 : 3);
         assert.ok(m.approvals >= minimum && m.approvals <= 5, label+" "+JSON.stringify(m));
         assert.equal(await page.locator(".pet-progress-approvals h3 small").innerText(), "9");
-        assert.match(await page.locator(".pet-desk-status-counts").innerText(), /9 to approve|9 条要你批/);
+        const approvalCount = page.locator(".pet-desk-status-counts").getByText(/9 to approve|9 条要你批/);
+        await approvalCount.waitFor();
         const list = page.locator(".pet-progress-approvals .pet-desk-scroll");
         await list.focus();
         await page.keyboard.press("End");
@@ -1225,16 +1245,70 @@ async function checkRecordsNine(browser) {
   console.log("pet records step nine browser checks passed");
 }
 
+async function checkOverviewTen(browser) {
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  const badge = page.locator('.sidebar [data-view="pet-workbench"] .task-tool-badge');
+  const status = page.locator(".pet-desk-status-counts");
+  const approvals = page.locator("#pet-progress-approvals-title");
+  const attachedHint = approvals.locator("[data-pet-progress-attached]");
+  for (const language of ["zh-CN","en-US"]) {
+    const chinese = language === "zh-CN";
+    for (const [mode, independent, attached] of [["mixed",2,1],["standalone",2,0],["empty",0,0],["attached",0,1]]) {
+      await openOverview(page, `?overview10=${mode}&language=${language}`);
+      const total = independent + attached;
+      if (mode === "mixed") {
+        // The desk arrives while pending-count is still in flight. They must
+        // start and update together even though inspection reports 99.
+        assert.equal(await badge.count(),0);
+        assert.doesNotMatch(await status.innerText(), /to approve|条要你批/);
+        await page.evaluate(() => window.__releaseApprovalCount());
+      }
+      if (total) {
+        await status.getByText(chinese ? `${total} 条要你批` : `${total} to approve`,{exact:true}).waitFor();
+        assert.equal(await badge.innerText(),String(total));
+        assert.equal(await approvals.locator("small").first().innerText(),String(independent));
+        assert.equal(await page.locator(".pet-progress-approvals li").count(),independent);
+      } else {
+        assert.equal(await badge.count(),0);
+        assert.equal(await approvals.count(),0);
+        assert.doesNotMatch(await status.innerText(), /to approve|条要你批/);
+      }
+      if (attached) {
+        assert.equal(await attachedHint.count(),1);
+        assert.match(await attachedHint.innerText(),chinese ? /另 1 条在下面的任务里/ : /1 more in the tasks below/);
+        assert.equal(await page.locator('.pet-progress-task [data-pet-approval-open="attached-10"]').count(),1);
+      } else assert.equal(await attachedHint.count(),0);
+    }
+    await page.goto(url + `/?phase7=unlimited&character=none&language=${language}#pet-workbench?tab=settings`);
+    const brainStatus = page.locator("#pet-brain-status");
+    await brainStatus.waitFor();
+    await page.waitForFunction(chinese => {
+      const text = document.querySelector("#pet-brain-status")?.textContent ?? "";
+      return text.startsWith(chinese ? "上次：" : "Last:");
+    },chinese);
+    const brainText = await brainStatus.innerText();
+    assert.match(brainText, chinese ? /本小时 7 次（不限）/ : /This hour: 7 \(unlimited\)/);
+    assert.doesNotMatch(brainText, /7\/0|尚未运行|Not run yet/i);
+  }
+  await page.goto(url + "/?phase7=never-run&character=none&language=zh-CN#pet-workbench?tab=settings");
+  const neverRun = page.locator("#pet-brain-status").getByText(/^上次：尚未运行 ·/);
+  await neverRun.waitFor();
+  await page.close();
+  console.log("pet overview step ten browser checks passed");
+}
+
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
+  const overviewTenOnly = process.env.AHA_PET_OVERVIEW10_CHECK_ONLY;
   const recordsOnly = process.env.AHA_PET_RECORDS9_SCREENSHOT_DIR || process.env.AHA_PET_RECORDS9_CHECK_ONLY;
   const watchOnly = process.env.AHA_PET_WATCH_SCREENSHOT_DIR || process.env.AHA_PET_WATCH_CHECK_ONLY;
   const spaceOnly = process.env.AHA_PET_SPACE9_CHECK_ONLY;
-  if (!watchOnly && !spaceOnly) await checkRecordsNine(browser);
-  if (!recordsOnly && !spaceOnly) await checkWatchLists(browser);
-  if (!recordsOnly && !watchOnly) await checkOverviewSpace(browser);
-  if (!recordsOnly && !watchOnly && !spaceOnly) {
+  if (!recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
+  if (!overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
+  if (!overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
+  if (!overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
+  if (!overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {
   const page = await browser.newPage({viewport: {width: 1400, height: 1000}, locale: "en-US"});
   const errors = [];
   // The Task stub answers 404 on purpose: this test only proves the click asks

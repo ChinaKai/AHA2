@@ -126,7 +126,7 @@ func (s *Service) recordPetAutonomyError(ctx context.Context, err error) {
 	})
 }
 
-func (s *Service) petAutonomyStatus(assistant domain.OwnerAssistant) (time.Time, time.Time, int) {
+func (s *Service) petAutonomyStatus(ctx context.Context, assistant domain.OwnerAssistant) (time.Time, time.Time, int) {
 	if !assistant.PetEnabled {
 		return time.Time{}, time.Time{}, 0
 	}
@@ -144,6 +144,11 @@ func (s *Service) petAutonomyStatus(assistant domain.OwnerAssistant) (time.Time,
 		}
 	}
 	s.petBrainMu.Unlock()
+	if assistant.PetTaskID != "" {
+		if finished, err := s.store.LatestFinishedMainTurnAt(ctx, assistant.PetTaskID); err == nil && finished.After(last) {
+			last = finished
+		}
+	}
 	if next.IsZero() {
 		next = s.now().UTC().Add(petAutonomyInterval(assistant))
 	}

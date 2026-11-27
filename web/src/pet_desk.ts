@@ -1153,7 +1153,7 @@ function renderPetDesk(desk: PetDesk, options: PetOverviewOptions): string {
 const PROGRESS_COPY = {
   "zh-CN": {
     tasks: "任务", table: "正在推进的事", approvals: "要你批的", empty: "没有正在推进的事。",
-    total: "{n} 件事在推进", needs: "{n} 件等你", approvalCount: "{n} 条要你批", trouble: "{n} 件出了问题",
+    total: "{n} 件事在推进", needs: "{n} 件等你", approvalCount: "{n} 条要你批", attachedApprovals: "另 {n} 条在下面的任务里", trouble: "{n} 件出了问题",
     needs_owner: "等你", stalled: "停着没人推", blocked: "受阻", failed: "失败", stopped: "这一轮没跑完",
     waiting_others: "等别人", running: "在跑", idle: "等你下一句话",
     stream: "线", owner: "谁负责", step: "走到哪", blocker: "卡点", plan: "怎么解",
@@ -1163,7 +1163,7 @@ const PROGRESS_COPY = {
   },
   "en-US": {
     tasks: "Tasks", table: "Work in progress", approvals: "Approvals for you", empty: "No work in progress.",
-    total: "{n} in progress", needs: "{n} waiting on you", approvalCount: "{n} to approve", trouble: "{n} need attention",
+    total: "{n} in progress", needs: "{n} waiting on you", approvalCount: "{n} to approve", attachedApprovals: "{n} more in the tasks below", trouble: "{n} need attention",
     needs_owner: "Waiting on you", stalled: "Stalled", blocked: "Blocked", failed: "Failed", stopped: "Turn did not finish",
     waiting_others: "Waiting for others", running: "Running", idle: "Waiting for your next message",
     stream: "Workstream", owner: "Responsible", step: "Current step", blocker: "Blocker", plan: "How to unblock",
@@ -1174,6 +1174,17 @@ const PROGRESS_COPY = {
 };
 function progressCopy(key: keyof typeof PROGRESS_COPY["en-US"], n?: number): string {
   return PROGRESS_COPY[currentLocale()][key].replace("{n}", String(n ?? 0));
+}
+
+function progressApprovalCount(pending: number): string {
+  return pending > 0 ? progressCopy("approvalCount", pending) : "";
+}
+
+export function paintPetProgressApprovalCount(root: ParentNode, pending: number): void {
+  const node = root.querySelector<HTMLElement>("[data-pet-progress-approval-count]");
+  if (!node) return;
+  node.textContent = progressApprovalCount(pending);
+  node.hidden = !node.textContent;
 }
 
 function progressText(text: string | undefined, className = ""): string {
@@ -1243,9 +1254,11 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
   const total = deskTotal(desk.progress_total, desk.progress?.length ?? 0);
   const approvals = [...deskList<PetDeskNeed>(desk.needs_owner), ...deskList<PetDeskNeed>(desk.later)]
     .filter(item => !item.task_id && item.approval_id && (item.kind === "approval" || item.kind === "idea"));
+  // The global count comes from the sidebar's unpaginated pending endpoint.
+  // The hint only counts approvals actually shown on the task cards below.
+  const attachedApprovals = deskList<PetDeskProgress>(desk.progress).filter(item => item.approval?.id).length;
+  const approvalCount = progressApprovalCount(countValue(options.pendingApprovals) ?? 0);
   const checks = [
-    progressCopy("total", total), progressCopy("needs", counts?.needs_owner ?? 0),
-    approvals.length ? progressCopy("approvalCount", approvals.length) : "",
     counts?.stalled ? deskCopy("stalledCount", {count: String(counts.stalled)}) : "",
     counts?.trouble ? progressCopy("trouble", counts.trouble) : "",
   ].filter(Boolean);
@@ -1268,13 +1281,17 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
     <section class="pet-desk-status">
       <strong>${escapeHTML(translate("petWorkbench.overviewStatusTitle"))}</strong>
       <span class="pet-inspection-health ${healthClass}">${escapeHTML(translate(health === "ok" ? "petWorkbench.inspectionHealthy" : health === "degraded" ? "petWorkbench.inspectionDegraded" : "petWorkbench.inspectionUnknown"))}</span>
-      <span class="pet-desk-status-counts">${checks.map(value => `<span>${escapeHTML(value)}</span>`).join("")}</span>
+      <span class="pet-desk-status-counts">
+        <span>${escapeHTML(progressCopy("total", total))}</span><span>${escapeHTML(progressCopy("needs", counts?.needs_owner ?? 0))}</span>
+        <span data-pet-progress-approval-count${approvalCount ? "" : " hidden"}>${escapeHTML(approvalCount)}</span>
+        ${checks.map(value => `<span>${escapeHTML(value)}</span>`).join("")}
+      </span>
       ${checkedAt ? `<small class="pet-desk-checked">${escapeHTML(translate("petWorkbench.desk.checkedAt", {time: options.formatTime(checkedAt)}))}</small>` : ""}
       <small class="pet-desk-updated" data-pet-desk-updated role="status" aria-live="polite"></small>
     </section>
-    ${approvals.length ? `<section id="pet-desk-needs" class="pet-desk-section pet-progress-approvals" aria-labelledby="pet-progress-approvals-title">
-      <h3 id="pet-progress-approvals-title" tabindex="-1">${escapeHTML(progressCopy("approvals"))} <small>${approvals.length}</small></h3>
-      <ul class="pet-desk-list pet-desk-scroll" tabindex="0" aria-labelledby="pet-progress-approvals-title">${approvals.map(item => renderDeskNeed(item, null, options, now)).join("")}</ul>
+    ${approvals.length || attachedApprovals ? `<section id="pet-desk-needs" class="pet-desk-section pet-progress-approvals" aria-labelledby="pet-progress-approvals-title">
+      <h3 id="pet-progress-approvals-title" tabindex="-1">${escapeHTML(progressCopy("approvals"))} <small>${approvals.length}</small>${attachedApprovals ? ` <small data-pet-progress-attached>· ${escapeHTML(progressCopy("attachedApprovals", attachedApprovals))}</small>` : ""}</h3>
+      ${approvals.length ? `<ul class="pet-desk-list pet-desk-scroll" tabindex="0" aria-labelledby="pet-progress-approvals-title">${approvals.map(item => renderDeskNeed(item, null, options, now)).join("")}</ul>` : ""}
     </section>` : ""}
     <section class="pet-desk-section pet-progress-table" id="pet-progress-table" aria-labelledby="pet-progress-title">
       <header><h3 tabindex="-1" id="pet-progress-title">${escapeHTML(progressCopy("table"))}</h3></header>
