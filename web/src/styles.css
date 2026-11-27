@@ -4215,6 +4215,9 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-progress-note { font-size: var(--font-size-12); }
 .pet-progress-note strong { color: var(--color-text); font-weight: 500; }
 .pet-progress-lines { width: 100%; margin-top: var(--space-1); border-collapse: collapse; table-layout: fixed; }
+.pet-progress-line-disclosure > summary { color: var(--color-accent-ink); cursor: pointer; margin-top: var(--space-1); }
+.pet-progress-line-disclosure:not([open]) .pet-progress-line-collapse,
+.pet-progress-line-disclosure[open] .pet-progress-line-expand { display: none; }
 .pet-progress-lines col:nth-child(1) { width: 19%; }
 .pet-progress-lines col:nth-child(2) { width: 11%; }
 .pet-progress-lines col:nth-child(3) { width: 21%; }
@@ -4261,7 +4264,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-progress-foot-body > .pet-desk-section > .pet-desk-scroll { overflow-y: auto; overscroll-behavior: contain; flex: 1 1 auto; min-height: 0; }
 .pet-side-sweep { display: grid; padding: 0 0 var(--space-2); border: 0; border-bottom: 1px solid var(--color-border-subtle); border-radius: 0; }
 .pet-side-sweep h4, .pet-side-sweep p { margin: 0; }
-.pet-sweep-head, .pet-sweep-preview { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); min-width: 0; }
+.pet-sweep-markdown { min-width: 0; overflow-wrap: anywhere; }
+.pet-sweep-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); min-width: 0; }
 .pet-week-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-1); list-style: none; margin: 0; padding: 0; }
 .pet-week-grid > li { min-width: 0; display: grid; align-content: start; gap: 2px; border-radius: var(--radius-control); background: var(--color-surface-muted); padding: var(--space-1) var(--space-2); overflow-wrap: anywhere; }
 .pet-week-grid strong { font-size: var(--font-size-20); line-height: 1.2; font-variant-numeric: tabular-nums; }

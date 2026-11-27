@@ -871,6 +871,14 @@ export function petDeskReplyPreview(text: string): string {
   return text.replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
 }
 
+function petDeskReplyFirstSentence(text: string): string {
+  const firstLine = text.trim().split(/[\r\n]/, 1)[0];
+  const plain = petDeskReplyPreview(firstLine.replace(/^\s*(?:#{1,6}\s+|[-+*]\s+|>\s*)/, ""));
+  const end = plain.search(/。|\.(?=\s|$)/u);
+  const chars = Array.from(end < 0 ? plain : plain.slice(0, end + 1));
+  return chars.length > 60 ? chars.slice(0, 59).join("") + "…" : chars.join("");
+}
+
 // The expand control's copy lives in this chunk, like the records copy, so
 // the shared first-screen catalog does not grow for a desk-only button.
 export const PET_DESK_COPY = {
@@ -880,6 +888,9 @@ export const PET_DESK_COPY = {
     ledgerDoing: "进行中", ledgerDone: "已完成", ledgerClosed: "已闭环", ledgerCancelled: "已取消", ledgerFailed: "失败",
     insightActions: "宠物自己办了", insightAsked: "提给你", insightCorrections: "你纠正了", insightWakes: "被唤醒",
     insightNoop: "其中 {count} 次没有要推进的事",
+    wakeTokens: "用了约 {count} 万 token", wakeTokensHistory: "用了约 {count} 万 token（全部历史）",
+    wakeNoopSummary: "上次巡检{time}：没有要动的事", wakeSummaryTime: "（{time}）",
+    ledgerWaitTotal: "承诺和议程里仍在等 {count} 条（已提待审批的不计）",
     stalled: "停着没人推", stalledCount: "{count} 个停着", continueTask: "让它继续", send: "发送", sending: "发送中…", sent: "已发送继续消息",
     continueMessage: "继续：按状态卡上的下一步往下做；做不了就说明卡在哪。", sendFailed: "发送失败：{message}", sendFailedUnknown: "没有收到失败原因",
     noLines: "没有记录分线", linesForYou: "有 {count} 条线等你", blocker: "卡点：", waitingOn: "等", recent: "最近活动（{count}）", emptyRecent: "没有最近活动。",
@@ -896,6 +907,9 @@ export const PET_DESK_COPY = {
     ledgerDoing: "In progress", ledgerDone: "Done", ledgerClosed: "Closed", ledgerCancelled: "Cancelled", ledgerFailed: "Failed",
     insightActions: "Handled by the pet", insightAsked: "Put to you", insightCorrections: "Your corrections", insightWakes: "Wake-ups",
     insightNoop: "{count} with nothing to move",
+    wakeTokens: "About {count}k tokens", wakeTokensHistory: "About {count}k tokens (all history)",
+    wakeNoopSummary: "Last check{time}: Nothing needed attention", wakeSummaryTime: " ({time})",
+    ledgerWaitTotal: "Waiting entries in open loops and agenda: {count} (excludes pending approvals)",
     stalled: "Stalled", stalledCount: "{count} stalled", continueTask: "Ask to continue", send: "Send", sending: "Sending…", sent: "Continue message sent",
     continueMessage: "Continue with the next step on your status card. If you cannot proceed, say what is blocking you.", sendFailed: "Could not send: {message}", sendFailedUnknown: "No reason was returned",
     noLines: "No workstreams recorded", linesForYou: "Workstreams for you ({count})", blocker: "Blocker:", waitingOn: "Waiting for", recent: "Recent activity ({count})", emptyRecent: "No recent activity.",
@@ -940,7 +954,7 @@ const PET_DESK_REPLY_SHORT = 40;
 // one-line preview and an expand button; bindPetDesk wires the button.
 function renderDeskLastReply(reply: PetDeskLastReply | undefined, options: PetOverviewOptions, now: number, inPetCard = false): string {
   if (!reply || typeof reply !== "object" || Array.isArray(reply)) return "";
-  const text = textValue(reply.text);
+  const text = textValue(inPetCard ? reply.full_text ?? reply.text : reply.text);
   if (!text && !reply.noop) return "";
   const translate = options.translate;
   const label = translate(reply.from_wake ? "petWorkbench.desk.lastWake" : "petWorkbench.desk.lastReply");
@@ -951,11 +965,9 @@ function renderDeskLastReply(reply: PetDeskLastReply | undefined, options: PetOv
     : "";
   if (inPetCard) {
     const title = escapeHTML(deskCopy(reply.from_wake ? "lastInspection" : "lastPetReply"));
-    const content = reply.noop
-      ? `<p class="pet-desk-reply-noop">${escapeHTML(translate("petWorkbench.desk.lastNoop"))}</p>`
-      : `<div class="pet-sweep-preview">${deskText(petDeskReplyPreview(text), "span", "pet-desk-reply-text")}
-        <button type="button" class="pet-desk-reply-toggle" id="pet-side-reply-toggle" data-pet-desk-reply-toggle aria-expanded="false" aria-controls="pet-desk-reply-full">${escapeHTML(deskCopy("expand"))}</button>
-      </div><div class="pet-desk-reply-full" id="pet-desk-reply-full" tabindex="0" data-i18n-ignore hidden>${escapeHTML(text)}</div>`;
+    const content = text
+      ? `<div class="pet-sweep-markdown markdown-body" data-i18n-ignore>${renderMarkdown(text)}</div>`
+      : `<p class="pet-desk-reply-noop">${escapeHTML(translate("petWorkbench.desk.lastNoop"))}</p>`;
     return `<div class="pet-desk-reply pet-side-sweep"><div class="pet-sweep-head"><h4>${title}</h4>${time}</div>${content}</div>`;
   }
   if (reply.noop) {
@@ -1092,12 +1104,12 @@ export function renderPetInsightsBody(insights: PetInsights | null | undefined, 
       [deskCopy("insightActions"), insightCount(insights.actions), ""],
       [deskCopy("insightAsked"), insightCount(approvals.total), `<small class="pet-week-outcomes">${distribution}</small>`],
       [deskCopy("insightCorrections"), insightCount(insights.corrections), ""],
-      [deskCopy("insightWakes"), insightCount(wakes.turns), `<small>${escapeHTML(deskCopy("insightNoop", {count: String(insightCount(wakes.noop))}))}</small>`],
+      [deskCopy("insightWakes"), insightCount(wakes.turns), `<small>${escapeHTML(deskCopy("insightNoop", {count: String(insightCount(wakes.noop))}))}</small>${petWakeTokenNote(wakes)}`],
     ] as const;
-    const extras = [translate("petWorkbench.insights.ideas", {count: insightCount(approvals.ideas)}), tokens].filter(Boolean);
+    const ideas = translate("petWorkbench.insights.ideas", {count: insightCount(approvals.ideas)});
     return `<header><h3 id="pet-desk-insights-title">${escapeHTML(title)}</h3>${range}</header>
       ${deskScroll(`<ul class="pet-week-grid">${stats.map(([label, count, note]) => `<li><strong>${count}</strong><span>${escapeHTML(label)}</span>${note}</li>`).join("")}</ul>
-        <p class="pet-week-extras">${escapeHTML(extras.join(" · "))}</p>`, "pet-desk-insights-title")}`;
+        <p class="pet-week-extras">${escapeHTML(ideas)}</p>`, "pet-desk-insights-title")}`;
   }
   const rows: Array<[string, string]> = [
     [translate("petWorkbench.insights.actions", {count: insightCount(insights.actions)}), ""],
@@ -1107,6 +1119,15 @@ export function renderPetInsightsBody(insights: PetInsights | null | undefined, 
     [translate("petWorkbench.insights.wakes", {count: insightCount(wakes.turns), noop: insightCount(wakes.noop)}), tokens],
   ];
   return `${header}${deskScroll(`${range}<ul class="pet-desk-insights-list">${rows.map(([line, detail]) => `<li><strong>${escapeHTML(line)}</strong>${detail ? `<small>${escapeHTML(detail)}</small>` : ""}</li>`).join("")}</ul>`)}`;
+}
+
+function petWakeTokenNote(wakes: PetInsights["wakes"]): string {
+  const total = countValue(wakes.tokens);
+  if (total === null) return "";
+  const locale = currentLocale();
+  const scale = locale === "zh-CN" ? 10_000 : 1_000;
+  const amount = new Intl.NumberFormat(locale, {maximumFractionDigits: total < scale / 100 ? 4 : 2}).format(total / scale);
+  return `<small class="pet-week-wake-tokens">${escapeHTML(deskCopy(wakes.token_scope === "window" ? "wakeTokens" : "wakeTokensHistory", {count: amount}))}</small>`;
 }
 
 function formatTokens(value: number): string {
@@ -1185,8 +1206,7 @@ const PROGRESS_COPY = {
     waiting_others: "等别人", running: "在跑", idle: "等你下一句话",
     stream: "线", owner: "谁负责", step: "走到哪", blocker: "卡点", plan: "怎么解",
     you: "你", self: "任务自己", other: "别人", now: "现在：", next: "下一步：", questions: "等你定：",
-    petMessage: "宠物 {n} 分钟前：", lastSweep: "上次巡检：", corrections: "纠正 {n}",
-    loops: "未闭环 {n}", agenda: "议程 {n}", waits: "记下的等待 {n}", channels: "渠道积压 {n}",
+    petMessage: "宠物 {n} 分钟前：", progressingLines: "另 {n} 条线在推进", collapseLines: "收起推进中的线",
   },
   "en-US": {
     tasks: "Tasks", table: "Work in progress", approvals: "Approvals for you", empty: "No work in progress.",
@@ -1195,8 +1215,7 @@ const PROGRESS_COPY = {
     waiting_others: "Waiting for others", running: "Running", idle: "Waiting for your next message",
     stream: "Workstream", owner: "Responsible", step: "Current step", blocker: "Blocker", plan: "How to unblock",
     you: "You", self: "The task", other: "Someone else", now: "Now: ", next: "Next: ", questions: "For you: ",
-    petMessage: "Pet {n} min ago: ", lastSweep: "Last check: ", corrections: "Corrections: {n}",
-    loops: "Open loops: {n}", agenda: "Agenda: {n}", waits: "Recorded waits: {n}", channels: "Queued messages: {n}",
+    petMessage: "Pet {n} min ago: ", progressingLines: "Other workstreams in progress: {n}", collapseLines: "Hide workstreams in progress",
   },
 };
 function progressCopy(key: keyof typeof PROGRESS_COPY["en-US"], n?: number): string {
@@ -1230,6 +1249,26 @@ function progressLineTable(lines: NonNullable<PetDeskProgress["lines"]>): string
     </tr>`).join("")}</tbody></table>`;
 }
 
+function progressLineNeedsAttention(line: NonNullable<PetDeskProgress["lines"]>[number]): boolean {
+  return !!textValue(line.blocker) || line.owner === "owner" ||
+    (line.owner === "other" && (line.state === "waiting" || line.state === "blocked"));
+}
+
+function renderProgressLines(lines: NonNullable<PetDeskProgress["lines"]>, taskID: string): string {
+  const attention = lines.filter(progressLineNeedsAttention);
+  if (!attention.length || attention.length === lines.length) return progressLineTable(lines);
+  const progressing = lines.filter(line => !progressLineNeedsAttention(line));
+  const id = escapeHTML(taskID);
+  return `${progressLineTable(attention)}
+    <details class="pet-progress-line-disclosure" data-pet-progress-lines-for="${id}">
+      <summary id="pet-progress-lines-toggle-${id}">
+        <span class="pet-progress-line-expand">${escapeHTML(progressCopy("progressingLines", progressing.length))}</span>
+        <span class="pet-progress-line-collapse">${escapeHTML(progressCopy("collapseLines"))}</span>
+      </summary>
+      ${progressLineTable(progressing)}
+    </details>`;
+}
+
 function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, now: number, watchState: PetWatchState): string {
   const translate = options.translate;
   const id = escapeHTML(item.task_id);
@@ -1258,9 +1297,9 @@ function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, 
     ${item.now || (!lines.length && (item.next || !item.lines_recorded)) ? `<p class="pet-progress-now">${item.now ? `<span>${escapeHTML(progressCopy("now"))}</span> ${progressText(item.now)}` : ""}
       ${!lines.length && item.next ? `<span>${escapeHTML(progressCopy("next"))}</span> ${progressText(item.next)}` : ""}
       ${!lines.length && !item.lines_recorded ? `<span class="pet-progress-age">${escapeHTML(deskCopy("noLines"))}</span>` : ""}</p>` : ""}
-    ${lines.length ? progressLineTable(lines) : `${questions.length ? `<p class="pet-progress-prose"><span>${escapeHTML(progressCopy("questions"))}</span> ${questions.map(value => progressText(value)).join(" · ")}</p>` : ""}
+    ${lines.length ? renderProgressLines(lines, item.task_id) : `${questions.length ? `<p class="pet-progress-prose"><span>${escapeHTML(progressCopy("questions"))}</span> ${questions.map(value => progressText(value)).join(" · ")}</p>` : ""}
       ${item.error ? `<p class="pet-progress-prose">${progressText(item.error)}</p>` : ""}`}
-    ${message && minutes !== null ? `<p class="pet-progress-note">${escapeHTML(progressCopy("petMessage", minutes))}<strong>${progressText(message.text)}</strong></p>` : ""}
+    ${message && minutes !== null && now - Date.parse(message.at) <= 24 * 60 * 60_000 ? `<p class="pet-progress-note">${escapeHTML(progressCopy("petMessage", minutes))}<strong>${progressText(message.text)}</strong></p>` : ""}
     ${state === "stalled" ? deskContinueForm(item.task_id) : ""}
   </section>`;
 }
@@ -1293,17 +1332,17 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
   const healthClass = health === "ok" ? "ok" : health === "degraded" ? "degraded" : "unknown";
   const checkedAt = textValue(options.inspection?.checked_at);
   const reply = desk.last_reply;
-  const side: string[] = [];
-  if (reply?.text || reply?.noop) {
-    side.push(escapeHTML(reply.from_wake ? progressCopy("lastSweep") : translate("petWorkbench.desk.lastReply") + ": ") + (reply.noop ? escapeHTML(translate("petWorkbench.desk.lastNoop")) : progressText(petDeskReplyPreview(reply.text))));
+  let side = "";
+  if (reply?.noop) {
+    const time = petDeskElapsedMinutes(reply.finished_at, now) === null
+      ? "" : deskCopy("wakeSummaryTime", {time: options.formatTime(reply.finished_at)});
+    side = deskText(deskCopy("wakeNoopSummary", {time}));
+  } else if (reply?.text) {
+    side = deskText(petDeskReplyFirstSentence(reply.full_text ?? reply.text));
   }
-  side.push(...[
-    progressCopy("corrections", deskList(desk.corrections).length),
-    progressCopy("loops", deskTotal(desk.open_loops_total, deskList(desk.open_loops).length)),
-    progressCopy("agenda", deskTotal(desk.agenda_total, deskList(desk.agenda).length)),
-    progressCopy("waits", deskList<PetDeskWait>(desk.waiting_others).filter(item => item.kind === "loop").length),
-    progressCopy("channels", (options.channels ?? []).reduce((sum, item) => sum + (item.pending ?? 0), 0)),
-  ].map(escapeHTML));
+  const recordedWaits = deskTotal(desk.ledger_waits_total, deskList<PetDeskWait>(desk.waiting_others).filter(item => item.kind === "loop").length);
+  const waitSummary = recordedWaits
+    ? `<p class="field-help pet-ledger-wait-total">${escapeHTML(deskCopy("ledgerWaitTotal", {count: String(recordedWaits)}))}</p>` : "";
   return `<div class="pet-overview pet-desk pet-progress-desk">
     <section class="pet-desk-status">
       <strong>${escapeHTML(translate("petWorkbench.overviewStatusTitle"))}</strong>
@@ -1329,12 +1368,12 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
     ${renderOverviewWatchLists(options.watches || [], options)}
     <details class="pet-progress-footer" id="pet-progress-footer">
       <summary id="pet-progress-toggle">
-        <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> <span class="pet-progress-summary-text">${side.join(" · ")}</span></span>
+        <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> <span class="pet-progress-summary-text">${side}</span></span>
         <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.insights.title"))}</strong> <span class="pet-progress-summary-text" data-pet-progress-week>${renderPetProgressWeek(options.insights, translate)}</span></span>
         <span class="pet-progress-expand">${escapeHTML(deskCopy("expand"))}</span><span class="pet-progress-collapse">${escapeHTML(deskCopy("collapse"))}</span>
       </summary>
       <div class="pet-progress-foot-body">
-        ${renderDeskPetSide(desk, translate, renderDeskLastReply(reply, options, now, true))}
+        ${renderDeskPetSide(desk, translate, renderDeskLastReply(reply, options, now, true) + waitSummary)}
         ${renderPetInsightsPlaceholder(translate, true)}
       </div>
     </details>
@@ -2027,6 +2066,7 @@ export interface PetDeskPlace {
   scrolls: Array<[string, number]>;
   laterOpen: boolean;
   progressFooterOpen: boolean;
+  expandedProgressLines: string[];
   replyOpen: boolean;
   focused: string;
   focusedWatchTask?: string;
@@ -2045,6 +2085,8 @@ export function capturePetDeskState(root: HTMLElement): PetDeskPlace {
   return {
     scrolls,
     progressFooterOpen: root.querySelector<HTMLDetailsElement>("#pet-progress-footer")?.open ?? false,
+    expandedProgressLines: Array.from(root.querySelectorAll<HTMLDetailsElement>("[data-pet-progress-lines-for][open]"),
+      disclosure => disclosure.dataset.petProgressLinesFor ?? ""),
     laterOpen: root.querySelector<HTMLDetailsElement>("#pet-desk-later")?.open ?? false,
     replyOpen: root.querySelector("[data-pet-desk-reply-toggle]")?.getAttribute("aria-expanded") === "true",
     focused: active instanceof HTMLElement && root.contains(active) ? petDeskNodeKey(active) : "",
@@ -2059,6 +2101,10 @@ export function restorePetDeskState(root: HTMLElement, place: PetDeskPlace, rest
   if (later && place.laterOpen) later.open = true;
   const footer = root.querySelector<HTMLDetailsElement>("#pet-progress-footer");
   if (footer && place.progressFooterOpen) footer.open = true;
+  for (const id of place.expandedProgressLines) {
+    const disclosure = root.querySelector<HTMLDetailsElement>(`[data-pet-progress-lines-for="${CSS.escape(id)}"]`);
+    if (disclosure) disclosure.open = true;
+  }
   if (place.replyOpen) {
     const toggle = root.querySelector<HTMLButtonElement>("[data-pet-desk-reply-toggle]");
     if (toggle?.getAttribute("aria-expanded") === "false") toggle.click();

@@ -143,6 +143,7 @@ type PetDesk struct {
 	Corrections        []PetCorrection       `json:"corrections"`
 	OpenLoops          []string              `json:"open_loops"`
 	OpenLoopsTotal     int                   `json:"open_loops_total"`
+	LedgerWaitsTotal   int                   `json:"ledger_waits_total"`
 	Agenda             []string              `json:"agenda"`
 	AgendaTotal        int                   `json:"agenda_total"`
 	// LastReply is the pet's latest finished reply; nil when it has none.
@@ -398,7 +399,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	}
 	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
 	loops, agenda := petReadCoreFile(root, petCoreLoopsPath), petReadCoreFile(root, petCoreAgendaPath)
-	desk.WaitingOthers = append(desk.WaitingOthers, petDeskLedgerWaits(loops, agenda, pendingIDs)...)
+	ledgerWaits := petDeskLedgerWaits(loops, agenda, pendingIDs)
+	desk.LedgerWaitsTotal = len(ledgerWaits)
+	desk.WaitingOthers = append(desk.WaitingOthers, ledgerWaits...)
 	desk.OpenLoops, desk.OpenLoopsTotal = petOpenLoopItems(loops, petDeskLoopLimit, petDeskLedgerRunes)
 	desk.Agenda, desk.AgendaTotal = petAgendaItems(agenda, petDeskAgendaLimit, petDeskLedgerRunes)
 

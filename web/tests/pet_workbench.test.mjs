@@ -2235,9 +2235,11 @@ test("the progress footer uses the same weekly counts and preserves wait and err
   assert.deepEqual([...html.matchAll(/<li><strong>(\d+)<\/strong>/g)].map(match=>+match[1]), [283,61,17,1497]);
   assert.match(html.replace(/<[^>]*>/g, ""), /已批准 29 · 已否决 22 · 已取消 9 · 还在等 1/);
   assert.match(html, /其中 273 次没有要推进的事/);
-  assert.match(html, /<p class="pet-week-extras">想法 1 条 · 这 7 天用了 50,000 Token<\/p>/);
+  assert.match(html, /<p class="pet-week-extras">想法 1 条<\/p>/);
+  assert.match(html, /<small class="pet-week-wake-tokens">用了约 5 万 token<\/small>/);
   assert.match(html, /<header>[^]*?pet-desk-insights-range[^]*?<\/header>/);
-  assert.doesNotMatch(renderPetInsightsBody({...value,wakes:{...value.wakes,token_scope:"cumulative"}}, options), /Token/);
+  assert.match(renderPetInsightsBody({...value,wakes:{...value.wakes,token_scope:"cumulative"}}, options), /用了约 5 万 token（全部历史）/);
+  assert.doesNotMatch(renderPetInsightsBody({...value,wakes:{...value.wakes,tokens:undefined}}, options), /pet-week-wake-tokens/);
 });
 
 test("records format ledger entries while preserving groups and prose", async () => {

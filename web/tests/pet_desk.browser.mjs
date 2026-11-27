@@ -288,6 +288,27 @@ const longProgress = {
     lines: Array.from({length: 8}, (_, i) => progressLine(String(i), longText, i === 7 ? "owner" : "other", longText, longText, longText, longText)),
   })],
 };
+const overviewEleven = {...progressDesk, open_loops_total:15, ledger_waits_total:33, progress_total:2, progress:[
+  progressRow("mixed-11", "Mixed workstreams", "needs_owner", 10, {lines_recorded:true, lines:[
+    progressLine("self-block", "Self with blocker", "self", "Investigating", "Out of capacity"),
+    progressLine("owner", "Owner without blocker", "owner", "Awaiting reply"),
+    progressLine("other-wait", "Other waiting", "other", "Waiting"),
+    {...progressLine("other-block", "Other blocked", "other", "Waiting"), state:"blocked"},
+    progressLine("self", "Self in progress", "self", "Working"),
+    {...progressLine("other-open", "Other open", "other", "Working"), state:"open"},
+  ],pet_last_message:{at:minutesAgo(1439),text:"Recent pet note"}}),
+  progressRow("fallback-11", "Fallback workstreams", "running", 10, {lines_recorded:true, lines:[
+    progressLine("one", "Fall back to all", "self", "Working"),
+    {...progressLine("two", "No attention needed", "other", "Working"), state:"open"},
+  ],pet_last_message:{at:minutesAgo(1441),text:"Old pet note"}}),
+]};
+const overviewElevenReplies = {
+  period:"**巡检完成。** 后面不是结论。\n\n- **完整内容** with `code` and [guide](https://example.com)\n\n" +
+    "正文".repeat(250) + " 尾部 <script>unsafe</script> <img src=x onerror=unsafe()> [blocked](javascript:ignored)",
+  newline:"First line\nSecond line is not a summary.",
+  limit:"🐾".repeat(64),
+  noop:"NOOP · read all tasks.",
+};
 const footerReply = {text:"巡检完成。已经核对任务状态和 owner 的决定，跟进安装器配置、渠道回执和 Windows 本地部署。这一轮没有新增的任务需要打扰 owner，等待现有反馈再继续。" + "后续只在结果发生变化时更新清单。".repeat(8) + " <img src=x> 完整巡检尾句。",
   finished_at:minutesAgo(7),from_wake:true,noop:false};
 const footerEmpty = {...progressDesk,open_loops:[],open_loops_total:0,agenda:[],agenda_total:0,corrections:[],last_reply:undefined};
@@ -418,6 +439,13 @@ const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JS
 const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
+if (params.get("desk") === "overview11") {
+  const replies = ${JSON.stringify(overviewElevenReplies)};
+  const mode = params.get("reply11") || "period";
+  window.__desk = ${JSON.stringify(overviewEleven)};
+  window.__desk.last_reply = {text:mode==="period" ? "巡检完成。旧预览。" : replies[mode],finished_at:"2026-11-27T12:30:00Z",
+    full_text:mode==="period" ? replies[mode] : undefined,from_wake:true,noop:mode==="noop"};
+}
 if (phase7 && phase7 !== "overview9") window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
 if (records9) {
   window.__desk = ${JSON.stringify(records9Desk)};
@@ -466,7 +494,9 @@ const watchRows = phase7 === "overview9" ? ${JSON.stringify(layoutWatches)} : wa
   (params.get("desk") === "workstreams" ? workstreamWatches : watchSets[params.get("watches")]) ||
   (layoutDesks[params.get("desk")] ? ${JSON.stringify(layoutWatches)} : ${JSON.stringify(watches)}));
 window.__watchReadWaiters = [];
-const weekInsights = params.get("desk")?.startsWith("footer") ? ${JSON.stringify(footerWeek)} : params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
+const weekInsights = params.get("desk") === "overview11"
+  ? {wakes:{turns:40,noop:2,tokens:123456,token_scope:params.get("token11") || "window"}}
+  : params.get("desk")?.startsWith("footer") ? ${JSON.stringify(footerWeek)} : params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
   layoutDesks[params.get("desk")] ? ${JSON.stringify(ownerInsights)} : ${JSON.stringify(insights)};
 window.__workbenchQueries = [];
 window.__taskReads = [];
@@ -1381,20 +1411,83 @@ async function checkChannelMentions(browser) {
   console.log("pet channel mention browser checks passed");
 }
 
+async function checkOverviewEleven(browser) {
+  const page = await browser.newPage({viewport:{width:1440,height:900},timezoneId:"UTC"});
+  const footer = page.locator("#pet-progress-footer");
+  const conclusion = footer.locator(".pet-progress-summary-text").first();
+  const tokenNote = footer.locator(".pet-week-wake-tokens");
+  const go = (language, extra = "") => openOverview(page, `?desk=overview11&language=${language}${extra}`);
+  for (const language of ["zh-CN","en-US"]) {
+    const zh = language === "zh-CN";
+    await go(language);
+    const mixed = page.locator('.pet-progress-task[aria-labelledby$="mixed-11"]');
+    const fallback = page.locator('.pet-progress-task[aria-labelledby$="fallback-11"]');
+    const expand = mixed.locator("details > summary");
+    const visibleLines = host => host.locator(".pet-progress-lines tbody tr:visible th").allTextContents();
+    assert.deepEqual(await visibleLines(mixed),["Owner without blocker","Self with blocker","Other waiting","Other blocked"]);
+    assert.deepEqual(await visibleLines(fallback),["Fall back to all","No attention needed"]);
+    assert.equal(await fallback.locator("details").count(),0);
+    assert.match(await mixed.locator(".pet-progress-note").innerText(),/Recent pet note/);
+    assert.equal(await fallback.locator(".pet-progress-note").count(),0);
+    assert.equal(await expand.innerText(),zh ? "另 2 条线在推进" : "Other workstreams in progress: 2");
+    await expand.press("Enter");
+    assert.equal((await visibleLines(mixed)).length,6);
+    assert.equal(await expand.innerText(),zh ? "收起推进中的线" : "Hide workstreams in progress");
+    await page.evaluate(() => {
+      document.querySelector("#pet-progress-table").dataset.step11Probe = "old";
+      window.__emit("task_status_changed");
+    });
+    await page.waitForFunction(() => !document.querySelector("#pet-progress-table[data-step11-probe]"));
+    assert.equal((await visibleLines(mixed)).length,6);
+    assert.equal(await expand.evaluate(node=>document.activeElement === node),true);
+    await expand.press("Enter");
+    assert.equal((await visibleLines(mixed)).length,4);
+
+    assert.equal(await conclusion.innerText(),"巡检完成。");
+    assert.equal(await conclusion.locator("[data-i18n-ignore]").count(),1);
+    await footer.locator("summary").press("Enter");
+    const full = footer.locator(".pet-sweep-markdown[data-i18n-ignore]");
+    assert.equal(await full.locator("strong").count(),2);
+    assert.equal(await full.locator("strong").last().innerText(),"完整内容");
+    assert.equal(await full.locator("code").innerText(),"code");
+    assert.equal(await full.locator('a[href="https://example.com"]').count(),1);
+    assert.equal(await full.locator('script,img,a[href^="javascript:"]').count(),0);
+    assert.match(await full.innerText(),/尾部/);
+    assert.match(await footer.locator(".pet-ledger-wait-total").innerText(),zh ? /承诺和议程里仍在等 33 条/ : /Waiting entries in open loops and agenda: 33/);
+    await tokenNote.waitFor();
+    assert.equal(await tokenNote.innerText(),zh ? "用了约 12.35 万 token" : "About 123.46k tokens");
+    assert.equal(await tokenNote.locator("xpath=..").locator("strong").innerText(),"40");
+
+    await go(language,"&reply11=noop&token11=cumulative");
+    assert.match(await conclusion.innerText(),zh ? /上次巡检（.+）：没有要动的事/ : /Last check \(.+\): Nothing needed attention/);
+    await footer.locator("summary").press("Enter");
+    await tokenNote.waitFor();
+    assert.equal(await tokenNote.innerText(),zh ? "用了约 12.35 万 token（全部历史）" : "About 123.46k tokens (all history)");
+  }
+  await go("en-US","&reply11=newline");
+  assert.equal(await conclusion.innerText(),"First line");
+  await go("zh-CN","&reply11=limit");
+  assert.equal(await conclusion.innerText(),"🐾".repeat(59)+"…");
+  await page.close();
+  console.log("pet overview step eleven browser checks passed");
+}
+
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
+  const overviewElevenOnly = process.env.AHA_PET_OVERVIEW11_CHECK_ONLY;
   const mentionOnly = process.env.AHA_PET_MENTION_CHECK_ONLY;
   const overviewTenOnly = process.env.AHA_PET_OVERVIEW10_CHECK_ONLY;
   const recordsOnly = process.env.AHA_PET_RECORDS9_SCREENSHOT_DIR || process.env.AHA_PET_RECORDS9_CHECK_ONLY;
   const watchOnly = process.env.AHA_PET_WATCH_SCREENSHOT_DIR || process.env.AHA_PET_WATCH_CHECK_ONLY;
   const spaceOnly = process.env.AHA_PET_SPACE9_CHECK_ONLY;
-  if (!overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
-  if (!mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
-  if (!mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
-  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
-  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
-  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {
+  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewEleven(browser);
+  if (!overviewElevenOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
+  if (!overviewElevenOnly && !mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
+  if (!overviewElevenOnly && !mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
+  if (!overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
+  if (!overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
+  if (!overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {
   const page = await browser.newPage({viewport: {width: 1400, height: 1000}, locale: "en-US"});
   const errors = [];
   // The Task stub answers 404 on purpose: this test only proves the click asks
@@ -2650,15 +2743,16 @@ try {
   assert.equal(await petSide.locator("img,script").count(),0);
   assert.deepEqual(await untranslated(footerPage),[]);
   assert.deepEqual(await weekSide.locator(".pet-week-grid li > strong").allTextContents(),["283","61","17","1497"]);
-  assert.match(await weekSide.locator(".pet-week-extras").innerText(),/Ideas: 1 · Tokens in these 7 days: 50,000/);
+  assert.equal(await weekSide.locator(".pet-week-extras").innerText(),"Ideas: 1");
+  assert.equal(await weekSide.locator(".pet-week-wake-tokens").innerText(),"About 50k tokens");
   assert.match(await weekSide.locator(".pet-week-outcomes").textContent(),/approved 29 · rejected 22 · cancelled 9 · still waiting 1/);
   assert.match(await weekSide.locator(".pet-week-grid li").nth(3).innerText(),/273 with nothing to move/);
   assert.equal(await weekSide.locator("header .pet-desk-insights-range").count(),1);
   await footerToggle.focus();
-  // Header jump, both scroll regions, the reveal button and the ledger link are reachable.
+  // Header jump, both scroll regions, and the ledger link are reachable.
   const visited = await (async () => {
     const values = [];
-    for(let n=0;n<5;n++) {
+    for(let n=0;n<4;n++) {
       await footerPage.keyboard.press("Tab");
       values.push(await footerPage.evaluate(()=>[
         document.activeElement?.dataset.petOverviewJump,
@@ -2669,14 +2763,8 @@ try {
     }
     return values;
   })();
-  assert.deepEqual(visited,["records","pet-desk-pet-title","pet-side-reply-toggle","https://example.com","pet-desk-insights-title"]);
-  const reveal = petSide.locator("[data-pet-desk-reply-toggle]");
-  await reveal.focus();
-  await footerPage.keyboard.press("Enter");
-  assert.equal(await reveal.getAttribute("aria-expanded"),"true");
-  assert.match(await petSide.locator(".pet-desk-reply-full").innerText(),/完整巡检尾句/);
-  await footerPage.keyboard.press("Enter");
-  assert.equal(await reveal.getAttribute("aria-expanded"),"false");
+  assert.deepEqual(visited,["records","pet-desk-pet-title","https://example.com","pet-desk-insights-title"]);
+  assert.match(await petSide.locator(".pet-sweep-markdown").innerText(),/完整巡检尾句/);
   await footerToggle.click();
   assert.equal(await footer.locator(".pet-progress-summary:visible").count(),2);
   assert.match(await footer.locator("[data-pet-progress-week]").textContent(),/283/);

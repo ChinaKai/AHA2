@@ -2088,6 +2088,7 @@ export interface PetDesk {
   corrections: PetDeskCorrection[];
   open_loops: string[];
   open_loops_total: number;
+  ledger_waits_total?: number;
   agenda: string[];
   agenda_total: number;
   /** The pet's latest finished reply; absent when it has none. */
@@ -2149,6 +2150,8 @@ export interface TaskLifecycle {
 export interface PetDeskLastReply {
   /** At most 400 characters. */
   text: string;
+  /** Present when the overview needs the full text beyond the short preview. */
+  full_text?: string;
   finished_at: string;
   /** The reply starts with NOOP: the wake had nothing to move. */
   noop: boolean;

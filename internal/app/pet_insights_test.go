@@ -221,8 +221,9 @@ func TestPetDeskLastReplyPrefersWakesAndMarksNoop(t *testing.T) {
 	if err != nil || reply == nil {
 		t.Fatalf("reply=%+v err=%v", reply, err)
 	}
-	if !reply.FromWake || reply.Noop || len([]rune(reply.Text)) != petLastReplyRunes || !strings.HasSuffix(reply.Text, "…") {
-		t.Fatalf("the newest wake reply wins over a newer chat reply and is cut to 400 runes: %+v (len %d)", reply, len([]rune(reply.Text)))
+	if !reply.FromWake || reply.Noop || reply.FullText != long ||
+		len([]rune(reply.Text)) != petLastReplyRunes || !strings.HasSuffix(reply.Text, "…") {
+		t.Fatalf("the newest wake reply wins and supplies both the overview full text and the 400-rune preview: %+v (len %d)", reply, len([]rune(reply.Text)))
 	}
 	f.turn("main", f.now.Add(-time.Hour), "NOOP · nothing to move", nil, domain.PetWakeSourceKind, "owner_message")
 	if reply, _ = f.service.petDeskLastReply(f.ctx); !reply.Noop || !reply.FromWake || !reply.FinishedAt.Equal(f.now.Add(-time.Hour+time.Minute).UTC()) {
@@ -233,7 +234,7 @@ func TestPetDeskLastReplyPrefersWakesAndMarksNoop(t *testing.T) {
 	g := newPetInsightsFixture(t)
 	g.turn("main", g.now.Add(-time.Hour), "hello owner", nil, "owner_message")
 	g.turn("main", g.now.Add(-30*time.Minute), "", nil, domain.PetWakeSourceKind) // no text: skipped
-	if reply, err = g.service.petDeskLastReply(g.ctx); err != nil || reply == nil || reply.FromWake || reply.Text != "hello owner" {
+	if reply, err = g.service.petDeskLastReply(g.ctx); err != nil || reply == nil || reply.FromWake || reply.Text != "hello owner" || reply.FullText != "" {
 		t.Fatalf("fallback reply = %+v err=%v", reply, err)
 	}
 }
@@ -293,6 +294,9 @@ func TestPetDeskListsLedgerWaitsExceptClosedAndApprovalLinked(t *testing.T) {
 	if desk.WaitingOthersTotal != len(desk.WaitingOthers) || desk.WaitingOthersTotal < 3 {
 		t.Fatalf("loop waits count toward the total: total=%d rows=%d", desk.WaitingOthersTotal, len(desk.WaitingOthers))
 	}
+	if desk.LedgerWaitsTotal != 3 || desk.OpenLoopsTotal != 4 {
+		t.Fatalf("ledger waits=%d, open loops=%d; want 3 and 4", desk.LedgerWaitsTotal, desk.OpenLoopsTotal)
+	}
 }
 
 func TestPetDeskLedgerWaitsShareTheWaitingLimit(t *testing.T) {
@@ -318,6 +322,9 @@ func TestPetDeskLedgerWaitsShareTheWaitingLimit(t *testing.T) {
 	desk := f.desk()
 	if len(desk.WaitingOthers) != petDeskWaitingLimit || desk.WaitingOthersTotal != petDeskWaitingLimit+6 {
 		t.Fatalf("waiting rows=%d total=%d, want %d of %d", len(desk.WaitingOthers), desk.WaitingOthersTotal, petDeskWaitingLimit, petDeskWaitingLimit+6)
+	}
+	if desk.LedgerWaitsTotal != petDeskWaitingLimit+5 {
+		t.Fatalf("untruncated ledger waits = %d, want %d", desk.LedgerWaitsTotal, petDeskWaitingLimit+5)
 	}
 	if first := desk.WaitingOthers[0]; first.Kind != PetDeskWaitExecuting {
 		t.Fatalf("timed waits lead the untimed loop waits: first=%+v", first)
