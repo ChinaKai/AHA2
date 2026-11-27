@@ -9953,8 +9953,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
   petWorkbenchTab = active;
   let view: Awaited<ReturnType<typeof api.petWorkbench>> | null = null;
   let loadError = "";
-  // The approval history pages 10 rows at a time; the worklog keeps its
-  // existing 30-row page.
+  // The approval history and the worklog both page 30 rows at a time.
   let approvalLimit = 30;
   let worklogLimit = 30;
   let loadingMore: "approval" | "worklog" | null = null;

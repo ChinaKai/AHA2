@@ -36,7 +36,7 @@ const fixtures = {
   assistant:{assistant:{character:"gugugaga",name:"AHA",nickname:"AHA",pet_enabled:true},messages:[],models:[],tools:[]},
   pet:{state:{id:"pet",mood:"neutral",action:"idle",zone:"desk"}},"pet/activity":{events:[]},
   "pet/approvals/pending-count":{ok:true,pending:1},
-  "pet/workbench":{ok:true,core:[],worklog:[],approvals:[approval],watches:[],desk},
+  "pet/workbench":{ok:true,core:[{name:"identity.md",content:"界面描述文字需要保持适合阅读的行长。".repeat(20)}],worklog:[],approvals:[approval],watches:[],desk},
   "pet/workbench/insights":{ok:true,insights:{actions:4,ideas:1,approvals:{total:1},wakes:{turns:2},corrections:0}},
   "pet/approvals/a":{ok:true,approval},
   projects:{projects:[project],has_more:false},
@@ -177,7 +177,52 @@ try {
     assert.equal(value[5],"24px");
   }
 
+  // An ultrawide screen keeps the same scale but can use its extra width.
+  // Check physical gutters so this also catches zoom and rounding drift.
+  const wideShots=process.env.AHA_STEP9_WIDE_SHOTS;
+  if(wideShots) await mkdir(wideShots,{recursive:true});
+  const fillsWorkspace=async (content,label)=>{
+    const geometry=await page.locator(content).evaluate(el=>{
+      const workspace=el.closest(".workspace");
+      const outer=workspace.getBoundingClientRect();
+      const inner=el.getBoundingClientRect();
+      return {left:inner.left-outer.left,right:outer.right-inner.right,
+        overflow:Math.max(workspace.scrollWidth-workspace.clientWidth,document.documentElement.scrollWidth-document.documentElement.clientWidth)};
+    });
+    assert.ok(Math.abs(geometry.left-geometry.right)<=2 && geometry.overflow<=1,label+" "+JSON.stringify(geometry));
+  };
+  for(const [width,height] of [[2552,1227],[3440,1440],[1920,1080],[2560,1440],[3840,2160]]) {
+    await resize(width,height,Math.min(width/1920,height/1080));
+    for(const [name,content] of cases.filter(item=>item[0]!=="task-detail")) {
+      await goto(name);
+      if(name==="pet-workbench") await page.locator('[data-pet-workbench-tab="overview"]').press("Enter");
+      await frame();
+      await fillsWorkspace(content,name+" "+width+"×"+height);
+      if(wideShots && width===3440) {
+        await page.evaluate(()=>document.fonts.ready);
+        await page.screenshot({path:resolve(wideShots,name+"-3440x1440.png"),animations:"disabled"});
+      }
+      if(name==="pet-workbench") {
+        for(const tab of ["records","settings"]) {
+          await page.locator('[data-pet-workbench-tab="'+tab+'"]').press("Enter");
+          await frame();
+          await fillsWorkspace(content,tab+" "+width+"×"+height);
+          if(tab==="records" && width===3440) {
+            await page.locator('[data-pet-record-group="judgment"]').press("Enter");
+            const text=page.locator(".pet-record-document > :is(pre,.markdown-body)");
+            await text.waitFor();
+            assert.ok(await text.evaluate(el=>el.offsetWidth<el.parentElement.clientWidth/2), "record prose keeps a reading width");
+          }
+        }
+      }
+    }
+  }
+
+  if (wideShots) {
+    console.log("wide shell geometry and screenshots passed");
+  } else {
   await goto("pet-workbench");
+  await page.locator('[data-pet-workbench-tab="overview"]').press("Enter");
   const tabs=await page.locator(".pet-workbench-tabs > button").evaluateAll(items=>items.map(el=>el.getBoundingClientRect().width));
   assert.equal(tabs.length,3);
   assert.ok(Math.max(...tabs)-Math.min(...tabs)<=1);
@@ -338,6 +383,7 @@ try {
   await page.evaluate(()=>{window.testBinding.dispose();document.querySelector("#scale-test-terminal").remove();});
   assert.deepEqual(errors,[]);
   console.log("shell scaling, screen geometry, navigation and xterm passed");
+  }
 } finally {
   await browser?.close();
   server.closeAllConnections();

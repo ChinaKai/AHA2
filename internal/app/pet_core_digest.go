@@ -96,12 +96,8 @@ func buildPetCoreDigest(root string, english bool) PetCoreDigest {
 	digest.Version = hex.EncodeToString(hash.Sum(nil))[:12]
 	digest.Identity, digest.IdentityTruncated = petDigestSection(contents[petCoreIdentityPath], petDigestIdentityLimit, petDigestIdentityLineLimit, petCoreIdentityPath, english)
 	digest.Principles, digest.PrinciplesTruncated = petDigestSection(contents[petCorePrinciplesPath], petDigestPrinciplesLimit, petDigestPrinciplesLine, petCorePrinciplesPath, english)
-	digest.OpenLoops, digest.OpenLoopsTotal = petDigestLedgerItems(activePetLoops(contents[petCoreLoopsPath]), petDigestLoopItems, func(status string) bool {
-		return !isPetClosedStatus(status)
-	})
-	digest.Agenda, digest.AgendaTotal = petDigestLedgerItems(contents[petCoreAgendaPath], petDigestAgendaItems, func(status string) bool {
-		return status == "next" || status == "waiting"
-	})
+	digest.OpenLoops, digest.OpenLoopsTotal = petOpenLoopItems(contents[petCoreLoopsPath], petDigestLoopItems, petDigestItemLimit)
+	digest.Agenda, digest.AgendaTotal = petAgendaItems(contents[petCoreAgendaPath], petDigestAgendaItems, petDigestItemLimit)
 	return digest
 }
 
@@ -218,8 +214,20 @@ func parsePetLedger(content string) []petLedgerEntry {
 	return entries
 }
 
-// petDigestLedgerItems picks ledger entries whose status passes keep.
-func petDigestLedgerItems(content string, limit int, keep func(status string) bool) ([]string, int) {
+func petOpenLoopItems(content string, limit, maxRunes int) ([]string, int) {
+	return petLedgerItems(activePetLoops(content), limit, maxRunes, func(status string) bool {
+		return !isPetClosedStatus(status)
+	})
+}
+
+func petAgendaItems(content string, limit, maxRunes int) ([]string, int) {
+	return petLedgerItems(content, limit, maxRunes, func(status string) bool {
+		return status == "next" || status == "waiting"
+	})
+}
+
+// petLedgerItems counts every entry that passes keep, even past the display limit.
+func petLedgerItems(content string, limit, maxRunes int, keep func(status string) bool) ([]string, int) {
 	items := []string{}
 	total := 0
 	for _, entry := range parsePetLedger(content) {
@@ -228,7 +236,7 @@ func petDigestLedgerItems(content string, limit int, keep func(status string) bo
 		}
 		total++
 		if len(items) < limit {
-			items = append(items, truncateAssistantText(entry.Body, petDigestItemLimit))
+			items = append(items, truncateAssistantText(entry.Body, maxRunes))
 		}
 	}
 	return items, total

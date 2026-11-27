@@ -20,6 +20,9 @@ const (
 	petDeskDetailRunes  = 240
 	petDeskStalledLimit = 30
 	petDeskRecentLimit  = 30
+	petDeskLoopLimit    = 20
+	petDeskAgendaLimit  = 10
+	petDeskLedgerRunes  = 400
 	petDeskRecentWindow = 7 * 24 * time.Hour
 )
 
@@ -390,9 +393,10 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		pendingIDs = append(pendingIDs, approval.ID)
 	}
 	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
-	desk.WaitingOthers = append(desk.WaitingOthers, petDeskLedgerWaits(
-		petReadCoreFile(root, petCoreLoopsPath), petReadCoreFile(root, petCoreAgendaPath), pendingIDs,
-	)...)
+	loops, agenda := petReadCoreFile(root, petCoreLoopsPath), petReadCoreFile(root, petCoreAgendaPath)
+	desk.WaitingOthers = append(desk.WaitingOthers, petDeskLedgerWaits(loops, agenda, pendingIDs)...)
+	desk.OpenLoops, desk.OpenLoopsTotal = petOpenLoopItems(loops, petDeskLoopLimit, petDeskLedgerRunes)
+	desk.Agenda, desk.AgendaTotal = petAgendaItems(agenda, petDeskAgendaLimit, petDeskLedgerRunes)
 
 	if err := s.fillDeskProgress(ctx, &desk, open, input, projectNames, cards, turns, finishes, pendingByTask); err != nil {
 		return PetDesk{}, err
@@ -436,14 +440,6 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	if corrections := s.petOpenCorrections(ctx); len(corrections) > 0 {
 		desk.Corrections = corrections
 	}
-	digest := s.petCoreDigest(ctx, false)
-	if len(digest.OpenLoops) > 0 {
-		desk.OpenLoops = digest.OpenLoops
-	}
-	if len(digest.Agenda) > 0 {
-		desk.Agenda = digest.Agenda
-	}
-	desk.OpenLoopsTotal, desk.AgendaTotal = digest.OpenLoopsTotal, digest.AgendaTotal
 	// A failed read leaves the line off; the rest of the desk still renders.
 	if reply, replyErr := s.petDeskLastReply(ctx); replyErr == nil {
 		desk.LastReply = reply
