@@ -231,13 +231,14 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	if err != nil {
 		return PetDesk{}, err
 	}
+	recentCutoff := input.now.Add(-petDeskRecentWindow)
 	for _, id := range recentIDs {
 		task := taskByID[id]
 		last := task.UpdatedAt
 		if finishes[id].After(last) {
 			last = finishes[id]
 		}
-		if (task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled) && last.Before(input.now.Add(-petDeskRecentWindow)) {
+		if last.Before(recentCutoff) {
 			continue
 		}
 		_, watched := input.watches[id]
