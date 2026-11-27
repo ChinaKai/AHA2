@@ -160,7 +160,7 @@ func TestTaskStateCardRendersInTheTaskSection(t *testing.T) {
 		NextSteps: []string{"Run integration tests"}, OpenQuestions: []string{"Fix the log leak too?"},
 		Constraints: []domain.TaskMemoryNote{{Text: "Do not change the public API"}},
 		Lines: []domain.TaskLine{
-			{ID: "lab-run", Title: "Device verification", Owner: "other", Who: "QA team", State: "waiting", Step: "Build is ready", Blocker: "Waiting for the bench"},
+			{ID: "lab-run", Title: "Device verification", Owner: "other", Who: "QA team", State: "waiting", Step: "Build is ready", Blocker: "Waiting for the bench", Plan: "QA will reserve the next slot"},
 			{ID: "done-line", Title: "Completed handoff", Owner: "self", State: "closed"},
 		},
 	}
@@ -168,8 +168,8 @@ func TestTaskStateCardRendersInTheTaskSection(t *testing.T) {
 	for _, expected := range []string{
 		"## Task state card", "where things stand: Fix written; integration tests pending.",
 		"Run integration tests", "Do not change the public API", "Fix the log leak too?",
-		"Give each parallel effort a `lines` entry", "The Owner and pet use them", "Skip lines for a single piece of work",
-		"lab-run: Device verification (owner: other / QA team, state: waiting) | step: Build is ready | blocker: Waiting for the bench",
+		"Give each parallel effort a `lines` entry", "The Owner and pet use them", "Skip lines for one piece of work", "Use `plan` for how to clear a blocker and who must act",
+		"lab-run: Device verification (owner: other / QA team, state: waiting) | step: Build is ready | blocker: Waiting for the bench | plan: QA will reserve the next slot",
 	} {
 		if !strings.Contains(prompt, expected) {
 			t.Fatalf("state card is missing %q:\n%s", expected, prompt)
@@ -199,8 +199,8 @@ func TestTaskStateCardRendersInTheTaskSection(t *testing.T) {
 	zh.Language = domain.LanguageSimplified
 	zhPrompt := build(zh)
 	for _, expected := range []string{
-		"同时在推进几件事时，用 `lines` 分开记", "做完一条就标为 `closed`", "只有一件事时不用分线",
-		"owner 和宠物靠这些记录判断", "lab-run：Device verification（负责方：other / QA team，状态：waiting）｜进展：Build is ready｜卡点：Waiting for the bench",
+		"同时在推进几件事时，用 `lines` 分开记", "做完一条就标为 `closed`", "只有一件事时不用分线", "有卡点时，用 `plan` 写打算怎么解、需要谁做什么",
+		"owner 和宠物靠这些记录判断", "lab-run：Device verification（负责方：other / QA team，状态：waiting）｜进展：Build is ready｜卡点：Waiting for the bench｜怎么解：QA will reserve the next slot",
 	} {
 		if !strings.Contains(zhPrompt, expected) {
 			t.Fatalf("Chinese prompt is missing %q:\n%s", expected, zhPrompt)

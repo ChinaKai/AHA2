@@ -80,7 +80,8 @@ func TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt(t *testing.T) {
 	waitForTurn(t, fixture.database, first.ID, domain.TurnSucceeded)
 
 	title, owner, state, step := "Verify on a device", "self", "open", "Build sent to the device"
-	patches := []domain.TaskLinePatch{{ID: "device", Title: &title, Owner: &owner, State: &state, Step: &step}}
+	plan := "Ask QA for a loaner"
+	patches := []domain.TaskLinePatch{{ID: "device", Title: &title, Owner: &owner, State: &state, Step: &step, Plan: &plan}}
 	if err := fixture.database.UpdateTaskMemory(fixture.ctx, task.ID, first, fixture.now, patches,
 		func(memory *domain.TaskMemory) (*domain.TaskGoalChange, error) {
 			return applyMemoryUpdate(memory, first, fixture.now, MemoryUpdate{Lines: patches})
@@ -96,7 +97,7 @@ func TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt(t *testing.T) {
 	if len(prompts) < 2 {
 		t.Fatalf("received %d executor prompts for two Turns", len(prompts))
 	}
-	patch := "device: Verify on a device (owner: self, state: open) | step: Build sent to the device"
+	patch := "device: Verify on a device (owner: self, state: open) | step: Build sent to the device | plan: Ask QA for a loaner"
 	last := prompts[len(prompts)-1]
 	if strings.Contains(prompts[0], patch) || !strings.Contains(last, patch) {
 		t.Fatalf("expected the persisted line in the second prompt: %q", last)

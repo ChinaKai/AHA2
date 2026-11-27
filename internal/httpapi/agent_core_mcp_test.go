@@ -706,7 +706,7 @@ func TestAgentCoreMCPMemoryAndProgressMatchHTTP(t *testing.T) {
 	if call := coreMCPCallTool(t, url, token, "memory_update", map[string]any{
 		"add_constraints": []string{"mcp-constraint"}, "status": "do-not-log-this-value",
 		"current_goal": "mcp goal", "goal_reason": "the tool can change the goal",
-		"lines": []map[string]string{{"id": "sql-device", "title": "Device tests", "owner": "self", "state": "open"}},
+		"lines": []map[string]string{{"id": "sql-device", "title": "Device tests", "owner": "self", "state": "open", "plan": "Ask the lab"}},
 	}); call.Status != http.StatusOK || call.IsError {
 		t.Fatalf("mcp memory status=%d payload=%#v", call.Status, call)
 	}
@@ -719,7 +719,7 @@ func TestAgentCoreMCPMemoryAndProgressMatchHTTP(t *testing.T) {
 	}
 	response = agentRequest(t, memoryURL, http.MethodPatch, token, map[string]any{
 		"next_steps": []string{"http-step"},
-		"lines":      []map[string]string{{"id": "sql-device", "step": "Installed"}},
+		"lines":      []map[string]string{{"id": "sql-device", "plan": "Confirm installation"}},
 	})
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("http memory status=%d body=%s", response.StatusCode, readBody(t, response))
@@ -728,7 +728,7 @@ func TestAgentCoreMCPMemoryAndProgressMatchHTTP(t *testing.T) {
 		Memory domain.TaskMemory `json:"memory"`
 	}
 	decodeResponse(t, response, &updated)
-	if len(updated.Memory.Lines) != 1 || updated.Memory.Lines[0].Title != "Device tests" || updated.Memory.Lines[0].Step != "Installed" {
+	if len(updated.Memory.Lines) != 1 || updated.Memory.Lines[0].Title != "Device tests" || updated.Memory.Lines[0].Plan != "Confirm installation" {
 		t.Fatalf("HTTP update returned the wrong lines: %+v", updated.Memory.Lines)
 	}
 	response = agentRequest(t, h.server.URL+"/api/v1/agent/tasks/"+task.ID, http.MethodGet, token, nil)
@@ -736,19 +736,35 @@ func TestAgentCoreMCPMemoryAndProgressMatchHTTP(t *testing.T) {
 		Memory domain.TaskMemory `json:"memory"`
 	}{}
 	decodeResponse(t, response, &readback)
-	if response.StatusCode != http.StatusOK || len(readback.Memory.Lines) != 1 || readback.Memory.Lines[0].Step != "Installed" {
+	if response.StatusCode != http.StatusOK || len(readback.Memory.Lines) != 1 || readback.Memory.Lines[0].Plan != "Confirm installation" {
 		t.Fatalf("Agent HTTP read did not return the line: %+v, status=%d", readback, response.StatusCode)
 	}
 	readTool := coreMCPCallTool(t, url, token, "task_get", map[string]any{})
 	var toolView app.AgentCoreTaskView
 	if readTool.Status != http.StatusOK || readTool.IsError || json.Unmarshal([]byte(readTool.Text), &toolView) != nil ||
-		toolView.StateCard == nil || len(toolView.StateCard.Lines) != 1 || toolView.StateCard.Lines[0].Step != "Installed" {
+		toolView.StateCard == nil || len(toolView.StateCard.Lines) != 1 || toolView.StateCard.Lines[0].Plan != "Confirm installation" {
 		t.Fatalf("Agent MCP read did not return the line: %+v", readTool)
 	}
 	history, err := h.database.TaskLineEvents(h.ctx, task.ID)
 	if err != nil || len(history) != 2 || history[0].Kind != "opened" || history[1].Kind != "updated" ||
-		history[0].TurnID != turn.ID || history[1].RoundID != turn.RoundID {
+		history[0].TurnID != turn.ID || history[1].RoundID != turn.RoundID ||
+		history[1].Before == nil || history[1].Before.Plan != "Ask the lab" || history[1].After.Plan != "Confirm installation" {
 		t.Fatalf("unexpected MCP and HTTP line history: %+v, %v", history, err)
+	}
+	for _, plan := range []string{"Confirm installation", strings.Repeat("解", 201)} {
+		patched := agentRequest(t, memoryURL, http.MethodPatch, token, map[string]any{
+			"lines": []map[string]string{{"id": "sql-device", "plan": plan}},
+		})
+		payload := readBody(t, patched)
+		if plan == "Confirm installation" && patched.StatusCode != http.StatusOK {
+			t.Fatalf("repeating plan failed: %s", payload)
+		}
+		if len([]rune(plan)) > 200 && (patched.StatusCode != http.StatusBadRequest || !strings.Contains(payload, "plan holds at most 200")) {
+			t.Fatalf("overlong plan did not get a clear error: %s", payload)
+		}
+	}
+	if after, err := h.database.TaskLineEvents(h.ctx, task.ID); err != nil || len(after) != len(history) {
+		t.Fatalf("repeated or invalid plan created events: %v, %v", after, err)
 	}
 	memory, err := h.database.TaskMemory(h.ctx, task.ID)
 	if err != nil {

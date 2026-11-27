@@ -62,13 +62,13 @@ PATCH 请求直接提交要更新的字段。`status`、`next_steps` 和 `open_q
 `lines` 记录并行分线。下面的请求新增 `device-test`，并关闭已有的 `docs`：
 
 ```json
-{"lines":[{"id":"device-test","title":"在设备上验证","owner":"other","who":"实验室同事","state":"waiting","step":"安装包已发","blocker":"等设备空闲"},{"id":"docs","state":"closed"}]}
+{"lines":[{"id":"device-test","title":"在设备上验证","owner":"other","who":"实验室同事","state":"waiting","step":"安装包已发","blocker":"等设备空闲","plan":"请实验室同事确认下一个可用时段"},{"id":"docs","state":"closed"}]}
 ```
 
 - `id` 在任务内唯一，匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`。新分线还需 `title`、`owner` 和 `state`，初始状态可用 `open`、`waiting` 或 `blocked`。
 - `owner` 可填 `self`（任务自己）、`owner` 或 `other`。`other` 要用 `who` 写清负责的人或团队。服务端会清空其他负责方的 `who`。
-- 按 `id` 合并，没提交的线和字段保留原值。`step`、`blocker` 可用空字符串清空。显式写 `state: closed` 关闭，写 `state: open` 可用原 ID 重开。
-- 未闭环最多 8 条。`title`、`who`、`step`、`blocker` 每项最多 200 个字符。服务端填写 `opened_at`、`updated_at`、`closed_at`，状态卡保留最近闭环的 8 条，事件历史保留所有开线、更新、闭环和重开记录。重复提交相同内容只记一次。
+- 按 `id` 合并，没提交的线和字段保留原值。`step`、`blocker`、`plan` 可用空字符串清空。显式写 `state: closed` 关闭，写 `state: open` 可用原 ID 重开。
+- 未闭环最多 8 条。`title`、`who`、`step`、`blocker`、`plan` 每项最多 200 个字符。服务端填写 `opened_at`、`updated_at`、`closed_at`，状态卡保留最近闭环的 8 条，事件历史保留所有开线、更新、闭环和重开记录。重复提交相同内容只记一次。
 - PATCH 返回 `memory`，有分线时可在 `memory.lines` 读取。GET `/api/v1/agent/tasks/{task}` 也返回状态卡。
 
 Task Memory 的旧 decisions/facts/progress/verification/next_actions 数组只为兼容和迁移保留。Task Memory 页面和 Agent 状态显示当前目标及最近 20 次目标变更。进度消息会立即写入 Conversation 并通过 Event Hub 推送。

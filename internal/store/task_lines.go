@@ -197,6 +197,7 @@ func applyTaskLinePatch(before *domain.TaskLine, patch domain.TaskLinePatch, now
 		{"who", patch.Who, &line.Who},
 		{"step", patch.Step, &line.Step},
 		{"blocker", patch.Blocker, &line.Blocker},
+		{"plan", patch.Plan, &line.Plan},
 	} {
 		if field.from != nil {
 			if utf8.RuneCountInString(*field.from) > domain.TaskLineMaxTextRunes {

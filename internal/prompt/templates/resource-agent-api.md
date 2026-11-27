@@ -68,10 +68,10 @@ The memory endpoint (and the `memory_update` tool) writes the Task state card: t
 For parallel work, send `lines`. This example opens one line and explicitly closes an existing one:
 
 ```json
-{"lines":[{"id":"device-test","title":"Validate on the device","owner":"other","who":"Lab team","state":"waiting","step":"Sent the build","blocker":"Waiting for the device slot"},{"id":"docs","state":"closed"}]}
+{"lines":[{"id":"device-test","title":"Validate on the device","owner":"other","who":"Lab team","state":"waiting","step":"Sent the build","blocker":"Waiting for the device slot","plan":"Ask the lab team for the next available slot"},{"id":"docs","state":"closed"}]}
 ```
 
-IDs match `^[a-z0-9][a-z0-9_-]{0,31}$` and stay unique within the Task. A new line needs `id`, `title`, `owner` and `state`. Owners are `self`, `owner`, or `other` (which requires `who`). States are `open`, `waiting`, `blocked`, and `closed`. Omitted lines and fields keep their values. Set `state` to `open` to reopen a closed line by its original ID. There can be up to 8 lines that are not closed, and each of `title`, `who`, `step`, and `blocker` holds up to 200 characters. Send an empty string to clear `step` or `blocker`. The server supplies timestamps and keeps the latest 8 closures on the state card.
+IDs match `^[a-z0-9][a-z0-9_-]{0,31}$` and stay unique within the Task. A new line needs `id`, `title`, `owner` and `state`. Owners are `self`, `owner`, or `other` (which requires `who`). States are `open`, `waiting`, `blocked`, and `closed`. Omitted lines and fields keep their values. Set `state` to `open` to reopen a closed line by its original ID. There can be up to 8 lines that are not closed, and each of `title`, `who`, `step`, `blocker`, and `plan` holds up to 200 characters. Send an empty string to clear `step`, `blocker`, or `plan`. The server supplies timestamps and keeps the latest 8 closures on the state card.
 
 When the active goal changes, add `current_goal`, `goal_change_type` (`set`, `revise`, `pause`, `resume`, `complete`, or `reopen`), and a concise `goal_reason` to the same call. The server records the change as a goal event and updates the authoritative Task goal. Do not update the goal for ordinary progress. Completing or reopening a Task is recorded on the goal timeline by the server.
 

@@ -1,5 +1,5 @@
 import {icon} from "./icons.js";
-import {formatLocaleDateTime, t, tr} from "./i18n.js";
+import {currentLocale, formatLocaleDateTime, t, tr} from "./i18n.js";
 import {fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
 import type {CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskMemory, Turn} from "./types.js";
@@ -305,7 +305,8 @@ function renderTaskLines(lines: TaskLine[]): string {
     return `<li><strong data-i18n-ignore>${escapeHTML(line.title)}</strong> · ${t(`task.memory.${line.state}`)}
       <div>${t("task.memory.responsible")} <span data-i18n-ignore>${escapeHTML(owner)}</span>${updated ? `<time datetime="${escapeHTML(line.updated_at)}">${escapeHTML(updated)}</time>` : ""}</div>
       ${line.step ? `<div>${t("task.memory.step")} <span data-i18n-ignore>${escapeHTML(line.step)}</span></div>` : ""}
-      ${line.blocker ? `<div>${t("task.memory.blocker")} <span data-i18n-ignore>${escapeHTML(line.blocker)}</span></div>` : ""}</li>`;
+      ${line.blocker ? `<div>${t("task.memory.blocker")} <span data-i18n-ignore>${escapeHTML(line.blocker)}</span></div>` : ""}
+      ${line.plan ? `<div>${currentLocale() === "en-US" ? "How to unblock" : "怎么解"} <span data-i18n-ignore>${escapeHTML(line.plan)}</span></div>` : ""}</li>`;
   }).join("")}</ul>` : "";
   return `<section class="memory-section memory-lines"><header><strong>${t("task.memory.lines")}</strong></header>${list(active)}
     ${closed.length ? `<details><summary>${t("task.memory.closedCount", {count: closed.length})}</summary>${list(closed)}</details>` : ""}</section>`;

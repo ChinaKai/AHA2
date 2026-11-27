@@ -836,6 +836,7 @@ export interface TaskLine {
   state: "open" | "waiting" | "blocked" | "closed";
   step?: string;
   blocker?: string;
+  plan?: string;
   opened_at: string;
   updated_at: string;
   closed_at?: string;

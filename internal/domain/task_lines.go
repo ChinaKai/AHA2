@@ -26,6 +26,7 @@ type TaskLine struct {
 	State     string     `json:"state"`
 	Step      string     `json:"step,omitempty"`
 	Blocker   string     `json:"blocker,omitempty"`
+	Plan      string     `json:"plan,omitempty"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	OpenedAt  time.Time  `json:"opened_at"`
 	ClosedAt  *time.Time `json:"closed_at,omitempty"`
@@ -40,6 +41,7 @@ type TaskLinePatch struct {
 	State   *string `json:"state,omitempty"`
 	Step    *string `json:"step,omitempty"`
 	Blocker *string `json:"blocker,omitempty"`
+	Plan    *string `json:"plan,omitempty"`
 }
 
 type TaskLineEvent struct {

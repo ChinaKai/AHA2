@@ -20,4 +20,4 @@
 - 等 owner 决定：{{range .MemoryOpenQuestions}}
   - {{.}}{{end}}{{end}}{{if .MemoryLines}}
 - 未闭环分线：{{range .MemoryLines}}
-  - {{.ID}}：{{.Title}}（负责方：{{.Owner}}{{if .Who}} / {{.Who}}{{end}}，状态：{{.State}}）{{if .Step}}｜进展：{{.Step}}{{end}}{{if .Blocker}}｜卡点：{{.Blocker}}{{end}}{{end}}{{end}}{{end}}
+  - {{.ID}}：{{.Title}}（负责方：{{.Owner}}{{if .Who}} / {{.Who}}{{end}}，状态：{{.State}}）{{if .Step}}｜进展：{{.Step}}{{end}}{{if .Blocker}}｜卡点：{{.Blocker}}{{end}}{{if .Plan}}｜怎么解：{{.Plan}}{{end}}{{end}}{{end}}{{end}}

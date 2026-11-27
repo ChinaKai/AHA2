@@ -165,6 +165,7 @@ func TestTaskLinesValidationAndWriteRollback(t *testing.T) {
 		{"long who", domain.TaskLinePatch{ID: "open", Who: tooLong}, "who holds at most 200"},
 		{"long step", domain.TaskLinePatch{ID: "open", Step: tooLong}, "step holds at most 200"},
 		{"long blocker", domain.TaskLinePatch{ID: "open", Blocker: tooLong}, "blocker holds at most 200"},
+		{"long plan", domain.TaskLinePatch{ID: "open", Plan: tooLong}, "plan holds at most 200"},
 		{"invalid owner", domain.TaskLinePatch{ID: "open", Owner: stringPtr("stranger")}, "owner must be"},
 		{"invalid state", domain.TaskLinePatch{ID: "open", State: stringPtr("finished")}, "state must be"},
 		{"other without who", domain.TaskLinePatch{ID: "open", Owner: stringPtr("other"), Who: stringPtr(" ")}, "needs who"},

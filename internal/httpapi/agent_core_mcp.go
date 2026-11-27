@@ -628,6 +628,7 @@ func taskLinePatchSchema() map[string]any {
 				"state":   map[string]any{"type": "string", "enum": []string{domain.TaskLineOpen, domain.TaskLineWaiting, domain.TaskLineBlocked, domain.TaskLineClosed}},
 				"step":    text("Where the work stands, in one sentence."),
 				"blocker": text("What blocks the line. Send an empty string to clear it."),
+				"plan":    text("How to unblock the line and who needs to act. Send an empty string to clear it."),
 			},
 		},
 	}

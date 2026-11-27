@@ -20,4 +20,4 @@ Warning: the previous Turn ended without updating this card, so it may be out of
 - waiting on the Owner:{{range .MemoryOpenQuestions}}
   - {{.}}{{end}}{{end}}{{if .MemoryLines}}
 - active lines:{{range .MemoryLines}}
-  - {{.ID}}: {{.Title}} (owner: {{.Owner}}{{if .Who}} / {{.Who}}{{end}}, state: {{.State}}){{if .Step}} | step: {{.Step}}{{end}}{{if .Blocker}} | blocker: {{.Blocker}}{{end}}{{end}}{{end}}{{end}}
+  - {{.ID}}: {{.Title}} (owner: {{.Owner}}{{if .Who}} / {{.Who}}{{end}}, state: {{.State}}){{if .Step}} | step: {{.Step}}{{end}}{{if .Blocker}} | blocker: {{.Blocker}}{{end}}{{if .Plan}} | plan: {{.Plan}}{{end}}{{end}}{{end}}{{end}}
