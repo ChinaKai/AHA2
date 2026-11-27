@@ -87,7 +87,7 @@ func (s *Server) updatePetWatch(writer http.ResponseWriter, request *http.Reques
 		})
 		return
 	}
-	s.audit(request, "pet.watch.update", "task", taskID, map[string]any{"ignored": watch.Ignored})
+	s.audit(request, "pet.watch.update", "task", taskID, map[string]any{"ignored": watch.IsIgnored()})
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "watch": watch})
 }
 

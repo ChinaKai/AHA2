@@ -185,6 +185,13 @@ func TestPetOverviewRequiresViewTasksPermission(t *testing.T) {
 	if overview.Failed != 1 || len(overview.Attention) == 0 || overview.Attention[0].ID != other.ID {
 		t.Fatalf("overview=%#v", overview)
 	}
+	if err := fixture.database.UpsertPetTaskWatch(fixture.ctx, other.ID, domain.PetWatchIgnoredReason, fixture.createdAt); err != nil {
+		t.Fatal(err)
+	}
+	overview, err = fixture.service.PetAHAOverview(fixture.ctx)
+	if err != nil || overview.Failed != 1 || len(overview.Attention) != 0 {
+		t.Fatalf("legacy ignore should hide attention details, overview=%#v err=%v", overview, err)
+	}
 	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, PetSettingsInput{
 		Enabled: true, ChatModelID: fixture.model.ID, Actions: []string{"walk"},
 		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,

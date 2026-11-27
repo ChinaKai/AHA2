@@ -849,7 +849,7 @@ func (s *Service) PetAHAOverview(ctx context.Context) (PetAHAOverview, error) {
 		case domain.TaskBlocked:
 			overview.Blocked++
 		}
-		if task.ID == petTaskID || watches[task.ID].Ignored {
+		if task.ID == petTaskID || watches[task.ID].IsIgnored() {
 			continue
 		}
 		switch task.Status {
