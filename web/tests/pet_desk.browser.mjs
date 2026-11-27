@@ -301,6 +301,17 @@ const footerFew = {...footerEmpty,open_loops:[fixtureLoops[0],"无法拆分的�
   corrections:[{title:"需要纠正的建议 <img src=x>",owner_note:"沿用 owner 的表述 <script>"}],last_reply:footerReply};
 const footerDigest = {...footerEmpty,open_loops:fixtureLoops,open_loops_total:15,last_reply:footerReply};
 const footerLong = {...footerDigest,open_loops:[...fixtureLoops,...Array.from({length:12},(_,i)=>"waiting | 2026-09-10 | 跟进现场 "+(i+1)+" | " + "长说明要在卡片内部换行滚动。".repeat(18) + "…")]};
+const overviewApprovals = Array.from({length:9}, (_,i) => ({
+  kind:i===8 ? "idea" : "approval", approval_id:"overview-"+i, approval_kind:"owner_decision",
+  title:["确认今晚的自动巡检时间","核对新机器安装结果","确认渠道的催办消息","更新归档保留时间",
+    "确认测试用例的范围","是否导出本周进展","检查知识库条目","审阅部署前的提示","把进展汇总到任务页"][i],
+  detail:"请确认是否按任务里记录的方案继续", risk:"low", since:minutesAgo(155+i),
+}));
+const overviewTwo = [progressRows[0],progressRows[2]];
+const footerFewTasks = {...footerLong,progress:overviewTwo,progress_total:2,needs_owner:overviewApprovals.slice(0,8),later:overviewApprovals.slice(8)};
+const footerManyTasks = {...footerFewTasks,progress:moreProgress.progress.slice(0,15),progress_total:15};
+const footerNoApprovals = {...footerFewTasks,needs_owner:[],later:[]};
+const footerApprovalOnly = {...footerFewTasks,progress:[],progress_total:0};
 const footerWeek = {...progressInsights,from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",
   approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1,ideas:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
 
@@ -362,7 +373,7 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), {statu
 const params = new URLSearchParams(location.search);
 const phase7 = params.get("phase7");
 const phase7Empty = phase7 === "empty";
-const phase7Assistant = {id:"assistant",character:"gugugaga",name:"AHA",nickname:"AHA",pet_enabled:true,enabled:true,
+const phase7Assistant = {id:"assistant",character:params.get("character") || "gugugaga",name:"AHA",nickname:"AHA",pet_enabled:true,enabled:true,
   pet_idle_minutes:5,pet_hourly_limit:6,pet_free_daily_turns:3,pet_quiet_enabled:true,pet_quiet_start:23,pet_quiet_end:8,
   pet_allow_view_tasks:true,pet_allow_message_tasks:true,pet_allow_delegate_answers:true,pet_allow_create_tasks:true,
   pet_allow_manage_knowledge:true,pet_allow_manage_channels:true};
@@ -371,16 +382,16 @@ window.__brainCalls = 0;
 window.__resetWrites = [];
 const phase7Approvals = ${JSON.stringify(phase7Approvals)};
 
-const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}, footerEmpty:${JSON.stringify(footerEmpty)}, footerFew:${JSON.stringify(footerFew)}, footerLong:${JSON.stringify(footerLong)}, footerDigest:${JSON.stringify(footerDigest)}};
+const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}, footerEmpty:${JSON.stringify(footerEmpty)}, footerFew:${JSON.stringify(footerFew)}, footerLong:${JSON.stringify(footerLong)}, footerDigest:${JSON.stringify(footerDigest)},footerFewTasks:${JSON.stringify(footerFewTasks)},footerManyTasks:${JSON.stringify(footerManyTasks)},footerNoApprovals:${JSON.stringify(footerNoApprovals)},footerApprovalOnly:${JSON.stringify(footerApprovalOnly)}};
 const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
-if (phase7) window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
+if (phase7 && phase7 !== "overview9") window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
 const watch8 = params.get("watch8");
 const watch8Desks = ${JSON.stringify(watch8Desk)};
 const watch8Lists = ${JSON.stringify(watch8Sets)};
 if (watch8) window.__desk = watch8Desks[watch8];
-const watchRows = watch8 ? watch8Lists[watch8] : (phase7 ? (phase7Empty ? [] : ${JSON.stringify(phase7Watches)}) :
+const watchRows = phase7 === "overview9" ? ${JSON.stringify(layoutWatches)} : watch8 ? watch8Lists[watch8] : (phase7 ? (phase7Empty ? [] : ${JSON.stringify(phase7Watches)}) :
   (params.get("desk") === "workstreams" ? workstreamWatches : watchSets[params.get("watches")]) ||
   (layoutDesks[params.get("desk")] ? ${JSON.stringify(layoutWatches)} : ${JSON.stringify(watches)}));
 window.__watchReadWaiters = [];
@@ -718,6 +729,131 @@ const closeDialog = async page => {
   await page.waitForSelector("dialog.pet-approval-detail-dialog", {state: "detached"});
 };
 
+async function checkOverviewSpace(browser) {
+  const shots = process.env.AHA_PET_SPACE9_SCREENSHOT_DIR;
+  const page = await browser.newPage({locale: shots ? "zh-CN" : "en-US", reducedMotion: "reduce"});
+  const viewports = [[1920,1080],[1440,900],[1280,720],[1100,640]];
+  const open = async (mode, extra = "") => {
+    await openOverview(page, `?desk=${mode}&language=${shots ? "zh-CN" : "en-US"}${extra}`);
+    await page.locator(".pet-progress-desk").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  };
+  const metrics = () => page.evaluate(() => {
+    const select = selector => document.querySelector(selector);
+    const rect = node => node?.getBoundingClientRect();
+    const complete = (row, list) => row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
+    const approvals = select(".pet-progress-approvals .pet-desk-scroll");
+    const table = select(".pet-progress-table");
+    const tasks = select(".pet-progress-list");
+    const footer = select(".pet-progress-footer");
+    const tableRight = rect(table).right - parseFloat(getComputedStyle(table).paddingRight) - table.clientLeft;
+    const ignored = select("#pet-overview-ignored");
+    const ignoredRow = ignored.querySelector(".pet-watch-row");
+    const watchPadding = ignoredRow ? parseFloat(getComputedStyle(ignoredRow).paddingRight) : 0;
+    const cornerButton = select(footer.open ? ".pet-progress-collapse" : ".pet-progress-expand");
+    const avatar = rect(select(".assistant-pet:not([hidden], .character-loading)"));
+    const button = rect(cornerButton);
+    const documentScroll = document.scrollingElement;
+    const workspace = select(".workspace");
+    const body = select(".pet-workbench-body");
+    return {
+      scroll: Math.max(documentScroll.scrollHeight-documentScroll.clientHeight, workspace.scrollHeight-workspace.clientHeight, body.scrollHeight-body.clientHeight),
+      horizontal: workspace.scrollWidth-workspace.clientWidth,
+      approvals: approvals ? [...approvals.children].filter(el => complete(rect(el), rect(approvals))).length : 0,
+      approvalGeometry: approvals ? [rect(approvals).height, approvals.parentElement.style.getPropertyValue("--pet-approval-room"), rect(tasks).height, rect(tasks.firstElementChild).height,[...approvals.children].map(el=>[rect(el).height,rect(el).top-rect(approvals).top])] : null,
+      approvalCap: !approvals || rect(approvals.parentElement).height <= rect(select(".pet-progress-desk")).height/3 + 1,
+      firstTask: !tasks.firstElementChild.matches(".pet-progress-task") || complete(rect(tasks.firstElementChild), rect(tasks)),
+      alignButton: Math.abs(tableRight - button.right),
+      alignCard: footer.open ? Math.abs(tableRight - rect(select("#pet-desk-insights")).right) : null,
+      alignWatch: footer.open ? null : Math.abs(rect(table).right - rect(ignored).right),
+      watchPadding,
+      avatar: Boolean(avatar?.width),
+      buttonClear: !avatar?.width || button.right <= avatar.left || button.bottom <= avatar.top || button.top >= avatar.bottom,
+      watchHidden: getComputedStyle(select(".pet-desk-follows")).display === "none",
+      footerLabels: select("#pet-progress-toggle").innerText,
+      cardTopDiff: Math.abs(rect(select("#pet-desk-pet")).top - rect(select("#pet-desk-insights")).top),
+      cardHeightDiff: rect(select("#pet-desk-pet")).height - rect(select("#pet-desk-insights")).height,
+      cardAlign: getComputedStyle(select("#pet-desk-insights")).alignSelf,
+    };
+  });
+  const modeName = tasks => tasks === 0 ? "footerNoApprovals" : tasks === 2 ? "footerFewTasks" : "footerManyTasks";
+  for (const [width,height] of viewports) {
+    await page.setViewportSize({width,height});
+    for (const tasks of [0,2,15]) {
+      await open(modeName(tasks));
+      const label = `${width}×${height}, ${tasks || 2} tasks and ${tasks ? 9 : 0} approvals`;
+      const m = await metrics();
+      assert.ok(m.scroll <= 1 && m.horizontal <= 1 && m.firstTask && m.approvalCap, label+" "+JSON.stringify(m));
+      if (!tasks) {
+        assert.equal(await page.locator(".pet-progress-approvals").count(),0);
+        assert.doesNotMatch(await page.locator(".pet-desk-status-counts").innerText(), /to approve|条要你批/);
+      } else {
+        const minimum = tasks === 2 ? (width === 1100 ? 3 : 5) : (width === 1100 ? 2 : 3);
+        assert.ok(m.approvals >= minimum && m.approvals <= 5, label+" "+JSON.stringify(m));
+        assert.equal(await page.locator(".pet-progress-approvals h3 small").innerText(), "9");
+        assert.match(await page.locator(".pet-desk-status-counts").innerText(), /9 to approve|9 条要你批/);
+        const list = page.locator(".pet-progress-approvals .pet-desk-scroll");
+        await list.focus();
+        await page.keyboard.press("End");
+        await page.waitForFunction(() => document.querySelector(".pet-progress-approvals .pet-desk-scroll").scrollTop > 0);
+      }
+      await page.locator("#pet-progress-toggle").focus();
+      await page.keyboard.press("Enter");
+      const week = page.locator("#pet-desk-insights");
+      await week.locator(".pet-week-grid").waitFor();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const expanded = await metrics();
+      assert.ok(expanded.firstTask && expanded.watchHidden && expanded.scroll <= 1, label+" expanded "+JSON.stringify(expanded));
+      assert.match(expanded.footerLabels.trim(), /^(Collapse|收起)$/);
+      assert.ok(expanded.cardTopDiff <= 1 && expanded.cardAlign === "start" && (height < 900 || expanded.cardHeightDiff > 5), label+" shorter week card "+JSON.stringify(expanded));
+      assert.equal(await page.locator("#pet-desk-pet .pet-ledger-entry").count(),15);
+    }
+  }
+
+  await page.setViewportSize({width:1100,height:640});
+  await open("footerApprovalOnly");
+  await page.locator(".pet-progress-approvals").evaluate(el => el.style.setProperty("--pet-approval-row-height","56px"));
+  assert.ok((await metrics()).approvalCap, "taller approval rows with no competing tasks still use at most one third");
+
+  await page.setViewportSize({width:2552,height:1227});
+  await open("footerFewTasks", "&phase7=overview9");
+  await page.locator(".assistant-pet:not([hidden], .character-loading)").waitFor();
+  const withAvatar = await metrics();
+  assert.ok(withAvatar.buttonClear && withAvatar.avatar && withAvatar.alignButton > 40 && withAvatar.watchPadding > 40);
+  // Change the real setting in the same document. Layout must follow the
+  // avatar element's visibility as soon as the save response is applied.
+  await page.evaluate(() => { window.__layoutOwnerDocument = true; });
+  await page.locator('[data-pet-workbench-tab="settings"]').click();
+  await page.locator('[data-pet-character="none"]').click();
+  await page.locator("#pet-settings-save").click();
+  await page.waitForFunction(() => window.__settingsWrites.some(item => item.character === "none"));
+  await backToOverview(page);
+  await page.locator(".assistant-pet").waitFor({state:"hidden"});
+  assert.equal(await page.evaluate(() => window.__layoutOwnerDocument),true);
+  const withoutAvatar = await metrics();
+  assert.ok(!withoutAvatar.avatar && withoutAvatar.alignButton <= 2 && withoutAvatar.alignWatch <= 2 && withoutAvatar.watchPadding < 20, JSON.stringify(withoutAvatar));
+  if (shots) {
+    await mkdir(shots,{recursive:true});
+    await page.screenshot({path:resolve(shots,"overview-2552x1227-collapsed.png"),animations:"disabled"});
+  }
+  await page.locator("#pet-progress-toggle").click();
+  await page.locator("#pet-desk-insights .pet-week-grid").waitFor();
+  const openWithoutAvatar = await metrics();
+  assert.ok(openWithoutAvatar.alignButton <= 2 && openWithoutAvatar.alignCard <= 2, JSON.stringify(openWithoutAvatar));
+  if (shots) {
+    await page.screenshot({path:resolve(shots,"overview-2552x1227-expanded.png"),animations:"disabled"});
+    await page.setViewportSize({width:1920,height:1080});
+    await open("footerManyTasks", "&phase7=overview9&character=none");
+    await page.screenshot({path:resolve(shots,"overview-1920x1080-15-tasks.png"),animations:"disabled"});
+    await page.setViewportSize({width:3440,height:1440});
+    await open("footerFewTasks", "&phase7=overview9&character=none");
+    await page.screenshot({path:resolve(shots,"pet-workbench-3440x1440.png"),animations:"disabled"});
+  }
+  await page.close();
+  console.log("pet overview spacing browser checks passed");
+}
+
 // Step eight: watch panels, canonical actions and a last-7-days records pane.
 async function checkWatchLists(browser) {
   const shots = process.env.AHA_PET_WATCH_SCREENSHOT_DIR;
@@ -895,8 +1031,9 @@ async function checkWatchLists(browser) {
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
-  await checkWatchLists(browser);
-  if (!process.env.AHA_PET_WATCH_SCREENSHOT_DIR && !process.env.AHA_PET_WATCH_CHECK_ONLY) {
+  if (!process.env.AHA_PET_SPACE9_CHECK_ONLY) await checkWatchLists(browser);
+  if (!process.env.AHA_PET_WATCH_CHECK_ONLY) await checkOverviewSpace(browser);
+  if (!process.env.AHA_PET_WATCH_SCREENSHOT_DIR && !process.env.AHA_PET_WATCH_CHECK_ONLY && !process.env.AHA_PET_SPACE9_CHECK_ONLY) {
   const page = await browser.newPage({viewport: {width: 1400, height: 1000}, locale: "en-US"});
   const errors = [];
   // The Task stub answers 404 on purpose: this test only proves the click asks
@@ -1363,7 +1500,7 @@ try {
     });
     assert.ok(m.doc <= 0 && m.workspace <= 0 && m.sideways <= 0, `${width}x${height} with the full sidebar does not scroll: ${JSON.stringify(m)}`);
     assert.equal(m.rail, 228);
-    assert.equal(m.page, Math.min(1820, width - 236), `${width}x${height}: the board uses the common page width`);
+    assert.equal(m.page, width - 236, `${width}x${height}: the board uses the common page width`);
   }
   await boardPage.close();
 
@@ -2122,7 +2259,7 @@ try {
         })()};
     });
     assert.ok(layout.firstTask, label+" keeps one whole task in the progress table");
-    assert.ok(Math.abs(layout.left.y-layout.right.y)<=1 && Math.abs(layout.left.h-layout.right.h)<=1, label+" equal cards");
+    assert.ok(Math.abs(layout.left.y-layout.right.y)<=1, label+" card tops align");
     assert.ok(Math.abs(layout.left.w/layout.right.w-1.5)<.03, label+" 3:2");
     assert.ok(layout.page<=1 && layout.workspace<=1 && layout.horizontal<=1 && layout.bottom<=await footerPage.evaluate(()=>innerHeight)+1, label+" one screen");
     assert.ok(layout.rightGutter>=64, label+" keep the pet corner clear");
@@ -2134,7 +2271,7 @@ try {
     for (const mode of ["footerEmpty","footerFew","footerLong"]) {
       await openFooter(mode);
       await checkFooterLayout(width+"×"+height+" "+mode,mode==="footerLong");
-      assert.equal(await footer.locator(".pet-progress-summary-text:visible").count(),0);
+      assert.equal(await footer.locator(".pet-progress-summary:visible").count(),0);
       assert.equal(await footer.locator(".pet-desk-reply:not(.pet-side-sweep)").count(),0);
       assert.equal(await petSide.locator(".pet-side-sweep").count(),mode==="footerEmpty" ? 0 : 1);
       assert.equal(await petSide.locator(".pet-desk-ledger-group").count(),mode==="footerEmpty" ? 0 : mode==="footerFew" ? 3 : 1);
@@ -2176,8 +2313,8 @@ try {
   await footerPage.keyboard.press("Enter");
   assert.equal(await reveal.getAttribute("aria-expanded"),"false");
   await footerToggle.click();
-  assert.equal(await footer.locator(".pet-progress-summary-text:visible").count(),2);
-  assert.match(await footer.locator("[data-pet-progress-week]").innerText(),/283/);
+  assert.equal(await footer.locator(".pet-progress-summary:visible").count(),2);
+  assert.match(await footer.locator("[data-pet-progress-week]").textContent(),/283/);
 
   await openFooter("footerLong");
   assert.match(await petSide.locator(".pet-ledger-empty").textContent(),/No pending corrections · No agenda items/);
