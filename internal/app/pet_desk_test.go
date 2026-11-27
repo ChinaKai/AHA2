@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -280,6 +281,40 @@ func TestPetDeskBoundsListsAndKeepsTotals(t *testing.T) {
 	}
 	if want := fmt.Sprintf("task-failed-%03d", total-1); desk.NeedsOwner[0].TaskID != want {
 		t.Fatalf("oldest row = %s, want %s", desk.NeedsOwner[0].TaskID, want)
+	}
+}
+
+func TestPetDeskLedgerCapacityIsIndependentOfPromptDigest(t *testing.T) {
+	fixture := newPetDeskFixture(t)
+	root := fixture.service.petWorkspaceRoot(fixture.ctx)
+	long := strings.Repeat("说明", 230)
+	loops := strings.Repeat("- open | 事项 | "+long+"\n", 23) +
+		"- done | 已完成 | 不显示\n\n## 已关闭\n- open | 已归档 | 不显示\n"
+	agenda := strings.Repeat("- next | 议程 | "+long+"\n", 12) + "- doing | 执行中 | 不显示\n"
+	writePetCoreFixture(t, root, map[string]string{petCoreLoopsPath: loops, petCoreAgendaPath: agenda})
+
+	desk := fixture.desk()
+	digest := fixture.service.petCoreDigest(fixture.ctx, false)
+	for _, check := range []struct {
+		name                              string
+		items                             []string
+		total, wantTotal, limit, maxRunes int
+	}{
+		{"desk loops", desk.OpenLoops, desk.OpenLoopsTotal, 23, 20, 400},
+		{"desk agenda", desk.Agenda, desk.AgendaTotal, 12, 10, 400},
+		{"digest loops", digest.OpenLoops, digest.OpenLoopsTotal, 23, 3, 120},
+		{"digest agenda", digest.Agenda, digest.AgendaTotal, 12, 2, 120},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			if len(check.items) != check.limit || check.total != check.wantTotal {
+				t.Fatalf("got %d items out of %d; want %d out of %d", len(check.items), check.total, check.limit, check.wantTotal)
+			}
+			for _, item := range check.items {
+				if utf8.RuneCountInString(item) != check.maxRunes || !strings.HasSuffix(item, "…") {
+					t.Fatalf("bad truncation: %q", item)
+				}
+			}
+		})
 	}
 }
 
