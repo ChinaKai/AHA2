@@ -71,6 +71,10 @@ const server = createServer(async (req,res)=>{
     for(const stream of eventStreams) stream.write("event: update\ndata: "+message+"\n\n");
     return res.writeHead(204).end();
   }
+  if (pathname === "/fixture/message") {
+    history.push({...history.at(-1),id:"message-"+(history.length+1),sequence:history.length+1,summary:"新消息，用来验证跳到最新。"});
+    return res.writeHead(204).end();
+  }
   if (pathname.startsWith("/api/v1/")) {
     const key = pathname.slice(8);
     const value = key.endsWith("/conversation")
@@ -128,6 +132,7 @@ try {
   const box=async item=>Object.values(await bounds(item));
   const currentScale=()=>page.evaluate(()=>+document.documentElement.style.getPropertyValue("--ui-scale"));
   const near=(left,right,label)=>left.forEach((x,i)=>assert.ok(Math.abs(x-right[i])<=1,label+" ["+i+"] "+x+" vs "+right[i]));
+  const frame=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const headingOf=name=>name==="task-detail"
     ? page.locator(".task-screen h1, .task-screen .task-title, .task-screen .task-header h2").first()
     : page.locator(".workspace .page-head h1").first();
@@ -156,11 +161,14 @@ try {
       box(page.locator(".sidebar")),box(headingOf(name)).then(rect=>rect.slice(0,2)),box(page.locator(content)).then(([x,,width])=>[x,x+width]),box(first),
     ])).flat().map(x=>Math.round(x/scale));
     if (name==="resources") assert.equal(await first.evaluate(el=>getComputedStyle(el).borderRadius),"10px");
+    await page.locator(".sidebar").waitFor();
+    await frame();
     const expected=await measure(1);
     if(name!=="task-detail") anchors.push([expected[2],expected[4],expected[5],expected[6],expected[7],await headingOf(name).evaluate(el=>getComputedStyle(el).fontSize)]);
     for(const [width,height,scale] of [[1920,1080,1],[2560,1440,4/3],[3840,2160,2]]) {
       await resize(width,height,scale);
-        near(expected,await measure(scale),name+": "+width+"×"+height);
+        await frame();
+      near(expected,await measure(scale),name+": "+width+"×"+height);
       if(shots && scale!==4/3) await page.screenshot({path:resolve(shots,name+"-"+width+"x"+height+".png"),animations:"disabled"});
     }
   }
@@ -249,7 +257,6 @@ try {
     return {key:row?.dataset.messageId, gap:el.scrollHeight-el.clientHeight-el.scrollTop, top:el.scrollTop,
       offset:(row?.getBoundingClientRect().top-y)/Number(document.documentElement.style.getPropertyValue("--ui-scale"))};
   });
-  const frame=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   await frame();
   const beforeChange=await visibleAnchor();
   // Resizing at the same effective layout width keeps the windowed list's
@@ -260,6 +267,14 @@ try {
   assert.ok(beforeChange.key===afterChange.key && Math.abs(afterChange.offset-beforeChange.offset)<4,
     "conversation scroll survives resize: "+JSON.stringify({beforeChange,afterChange}));
   await resize(3840,2160,2);
+  await page.evaluate(()=>fetch("/fixture/message"));
+  const newest=page.locator("#conversation-new-messages");
+  await newest.click({timeout:15000});
+  await page.waitForFunction(()=>{
+    const el=document.querySelector("#conversation-list");
+    return el.scrollHeight-el.clientHeight-el.scrollTop<4 && document.querySelector("#conversation-new-messages").hidden;
+  });
+
 
   for(const [width,height,scale] of [[2560,1080,1],[2560,1600,4/3],[1366,768,1],[1100,640,1]]) {
     await resize(width,height,scale);
