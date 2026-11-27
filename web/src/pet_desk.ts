@@ -4,7 +4,7 @@
 // first screen of every other page does not carry them. The loader, page
 // keeper, tab mapping and approvals-tab helpers stay in pet_workbench.ts,
 // which the shell needs before this chunk arrives.
-import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetKnowledgeHealth, PetKnowledgePending, PetLedgerCounts, PetTaskWatch, TaskLifecycle} from "./types.js";
+import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetKnowledgeHealth, PetKnowledgePending, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
 import {currentLocale} from "./i18n.js";
 import {petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
 import type {PetRecordGroup} from "./pet_workbench.js";
@@ -114,8 +114,8 @@ export function petWatchAnomaly(item: {status?: string}): boolean {
   return (PET_WATCH_ANOMALY_STATUSES as readonly string[]).includes(status);
 }
 
-export function countPetWatchAnomalies(items: Array<{status?: string; watched?: boolean; ignored?: boolean}>): number {
-  return items.filter(item => item.watched !== false && !item.ignored && petWatchAnomaly(item)).length;
+export function countPetWatchAnomalies(items: Array<{status?: string; state?: PetWatchState; watched?: boolean; ignored?: boolean}>): number {
+  return items.filter(item => petWatchState(item) === "followed" && petWatchAnomaly(item)).length;
 }
 
 export interface PetOverviewOptions {
@@ -150,40 +150,59 @@ function watchReasonLabel(reason: string, translate: Translate): string {
   return label === key ? reason : label;
 }
 
-function watchActionButtons(item: Pick<PetTaskWatch, "task_id" | "watched" | "ignored">, translate: Translate, recent: boolean): string {
-  const actions = petWatchActionKeys(item);
-  return actions.filter(action => !recent || action === "follow" || action === "ignore").map(action => {
+const PET_WATCH_COPY = {
+  "zh-CN": {followed: "关注", unfollowed: "非关注", ignored: "忽略", cancelIgnore: "取消忽略", ignoredAt: "忽略于 {time}", count: "{state}（{count}）"},
+  "en-US": {followed: "Following", unfollowed: "Not following", ignored: "Ignored", cancelIgnore: "Stop ignoring", ignoredAt: "Ignored at {time}", count: "{state} ({count})"},
+};
+
+function watchCopy(key: keyof typeof PET_WATCH_COPY["en-US"], values: Record<string, string> = {}): string {
+  return PET_WATCH_COPY[currentLocale() === "en-US" ? "en-US" : "zh-CN"][key].replace(/\{(\w+)\}/g, (_, key) => values[key] ?? "");
+}
+
+// Older servers can still supply both booleans on an ignored row.
+function petWatchState(item: {state?: PetWatchState; watched?: boolean; ignored?: boolean}): PetWatchState {
+  return item.state ?? (item.ignored ? "ignored" : item.watched ? "followed" : "unfollowed");
+}
+
+function petWatchTerminal(status: string): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function watchActionButtons(taskID: string, state: PetWatchState, translate: Translate, terminal = false): string {
+  const target = `data-pet-watch-task="${escapeHTML(taskID)}"`;
+  return petWatchActionKeys(state).map(action => {
+    const disabled = terminal && (action === "follow" || action === "ignore") ? " disabled" : "";
     switch (action) {
-      case "follow": return `<button type="button" data-pet-watch-follow data-pet-watch-task="${escapeHTML(item.task_id)}">${escapeHTML(translate("petWorkbench.followTask"))}</button>`;
-      case "unfollow": return `<button type="button" data-pet-watch-unfollow data-pet-watch-task="${escapeHTML(item.task_id)}">${escapeHTML(translate("petWorkbench.unfollowTask"))}</button>`;
-      case "ignore": return `<button type="button" data-pet-watch-ignore="true" data-pet-watch-task="${escapeHTML(item.task_id)}">${escapeHTML(translate("petWorkbench.ignoreTask"))}</button>`;
-      case "restoreIgnored": return `<button type="button" data-pet-watch-ignore="false" data-pet-watch-task="${escapeHTML(item.task_id)}">${escapeHTML(translate("petWorkbench.restoreIgnored"))}</button>`;
-      case "restoreFollow": return `<button type="button" data-pet-watch-ignore="false" data-pet-watch-task="${escapeHTML(item.task_id)}">${escapeHTML(translate("petWorkbench.restoreFollow"))}</button>`;
-      default: return "";
+      case "follow": return `<button type="button" data-pet-watch-follow ${target}${disabled}>${escapeHTML(translate("petWorkbench.followTask"))}</button>`;
+      case "unfollow": return `<button type="button" data-pet-watch-unfollow ${target}>${escapeHTML(translate("petWorkbench.unfollowTask"))}</button>`;
+      case "ignore": return `<button type="button" data-pet-watch-ignore="true" ${target}${disabled}>${escapeHTML(translate("petWorkbench.ignoreTask"))}</button>`;
+      case "cancelIgnore": return `<button type="button" data-pet-watch-ignore="false" ${target}>${escapeHTML(watchCopy("cancelIgnore"))}</button>`;
     }
   }).join("");
 }
 
-// A watched task is one compact row: title, status and last change on the
-// left, open plus the state-specific follow action on the right. Anomalous
-// tasks are tinted so the overview card count points to something visible
-// without opening every row.
-function renderWatchRow(item: Pick<PetTaskWatch, "task_id" | "code" | "title" | "status" | "updated_at" | "reason" | "watched" | "ignored">, options: PetOverviewOptions, recent = false): string {
+function renderWatchRow(item: PetTaskWatch, options: PetOverviewOptions): string {
   const title = `${item.code || item.task_id} · ${item.title || item.task_id}`;
-  const tone = recent && ["completed", "cancelled"].includes(item.status) ? " terminal" : petWatchAnomaly(item) ? " anomaly" : "";
-  const status = overviewStatusLabel(item.status, options);
+  const state = petWatchState(item);
+  const terminal = petWatchTerminal(item.status);
   const time = petDeskElapsedMinutes(item.updated_at, Date.now()) === null ? "" : options.formatTime(item.updated_at);
-  const meta = recent
-    ? `<small class="pet-desk-recent-meta">${deskText(status)}${time ? `<time datetime="${escapeHTML(item.updated_at)}">${escapeHTML(time)}</time>` : ""}</small>`
-    : `<small>${deskText(status)}${time ? ` · ${escapeHTML(time)}` : ""}${item.reason ? ` · ${deskText(watchReasonLabel(item.reason, options.translate))}` : ""}</small>`;
-  return `<article class="pet-watch-row${tone}">
+  const metadata = [overviewStatusLabel(item.status, options)];
+  if (state === "ignored" && item.ignored_at && petDeskElapsedMinutes(item.ignored_at, Date.now()) !== null) {
+    metadata.push(watchCopy("ignoredAt", {time: options.formatTime(item.ignored_at)}));
+    if (item.updated_at !== item.ignored_at) metadata.push(time);
+  } else {
+    metadata.push(time);
+    if (state === "followed" && item.reason) metadata.push(watchReasonLabel(item.reason, options.translate));
+  }
+  const details = escapeHTML(metadata.filter(Boolean).join(" · "));
+  return `<article class="pet-watch-row${petWatchAnomaly(item) ? " anomaly" : ""}">
     <button type="button" class="pet-watch-row-main" data-pet-task-lifecycle="${escapeHTML(item.task_id)}">
-      <strong data-i18n-ignore>${escapeHTML(title)}</strong>
-      ${meta}
+      <strong data-i18n-ignore title="${escapeHTML(title)}">${escapeHTML(title)}</strong>
+      <small data-i18n-ignore title="${details}">${details}</small>
     </button>
     <div class="pet-watch-row-actions">
       <button type="button" data-pet-overview-task="${escapeHTML(item.task_id)}">${escapeHTML(options.translate("petWorkbench.openTask"))}</button>
-      ${watchActionButtons(item, options.translate, recent)}
+      ${watchActionButtons(item.task_id, state, options.translate, terminal)}
     </div>
   </article>`;
 }
@@ -196,32 +215,54 @@ function overviewCard(jump: string, count: number, label: string, hint: string, 
   </button>`;
 }
 
-// Watch lists and recent activity share the same bounded, independently
-// scrolling body. Leave headings outside it and omit an empty tab stop.
-function renderOverviewWatchLists(watches: PetTaskWatch[], options: PetOverviewOptions, desk?: PetDesk): {watched: PetTaskWatch[]; lists: string} {
-  const translate = options.translate;
-  const watched = watches.filter(item => item.watched && !item.ignored);
-  const ignored = watches.filter(item => item.ignored);
-  const watchRows = (items: PetTaskWatch[]) => items.map(item => renderWatchRow(item, options));
-  const list = (id: string, className: string, title: string, rows: string[], empty: string, more = "") => {
-    const focus = rows.length ? ` tabindex="0" aria-labelledby="${id}-title"` : "";
-    const content = rows.length ? rows.join("") : `<div class="field-help pet-follow-empty">${escapeHTML(empty)}</div>`;
-    return `<section class="${className} pet-follow-list" id="${id}" aria-labelledby="${id}-title"><h3 class="pet-follow-title" id="${id}-title">${escapeHTML(title)}</h3><div class="${className}-body pet-follow-body"${focus}>${content}${more}</div></section>`;
-  };
-  const follows = list("pet-overview-follows", "pet-overview-follows", translate("petWorkbench.overviewFollows", {count: String(watched.length)}), watchRows(watched), translate("petWorkbench.emptyFollows"));
-  const ignoredList = list("pet-overview-ignored", "pet-overview-other", translate("petWorkbench.otherFollows", {count: String(ignored.length)}), watchRows(ignored), translate("petWorkbench.emptyIgnored"));
-  if (desk?.recent !== undefined) {
-    const recent = deskList<PetDeskRecent>(desk.recent);
-    const total = deskTotal(desk.recent_total, recent.length);
-    const recentList = list("pet-overview-recent", "pet-overview-other", deskCopy("recent", {count: String(total)}),
-      recent.map(item => renderWatchRow({...item, code: item.task_code, updated_at: item.last_active, ignored: false}, options, true)),
-      deskCopy("emptyRecent"), deskTruncated(total, recent.length, translate));
-    return {watched, lists: [follows, recentList, ignoredList].join("")};
+function renderOverviewWatchLists(watches: PetTaskWatch[], options: PetOverviewOptions): string {
+  const groups = [
+    {state: "followed", id: "follows", className: "pet-overview-follows", empty: options.translate("petWorkbench.emptyFollows")},
+    {state: "unfollowed", id: "unfollowed", className: "pet-overview-other", empty: deskCopy("emptyUnfollowed")},
+    {state: "ignored", id: "ignored", className: "pet-overview-other", empty: options.translate("petWorkbench.emptyIgnored")},
+  ] as const;
+  const lists = groups.map(({state, id: key, className, empty}) => {
+    const items = watches.filter(item => petWatchState(item) === state);
+    const id = "pet-overview-" + key;
+    const title = watchCopy("count", {state: watchCopy(state), count: String(items.length)});
+    const focus = items.length ? ` tabindex="0" aria-labelledby="${id}-title"` : "";
+    const content = items.length ? items.map(item => renderWatchRow(item, options)).join("") : `<div class="field-help pet-follow-empty">${escapeHTML(empty)}</div>`;
+    return `<section class="${className} pet-follow-list" id="${id}" aria-labelledby="${id}-title"><h3 class="pet-follow-title" id="${id}-title">${escapeHTML(title)}</h3><div class="${className}-body pet-follow-body"${focus}>${content}</div></section>`;
+  });
+  return `<div class="pet-desk-follows">${lists.join("")}</div>`;
+}
+
+// Reflect a successful mutation immediately, even if the workbench GET is
+// still in flight. That read supplies server order, timestamps and backfill.
+export function applyPetWatchState(view: PetWorkbench, taskID: string, state: PetWatchState): void {
+  const desk = view.desk;
+  const recent = desk?.recent?.find(row => row.task_id === taskID);
+  const progress = desk?.progress?.find(row => row.task_id === taskID);
+  const watched = state === "followed";
+  const ignored = state === "ignored";
+  const previous = view.watches.find(row => row.task_id === taskID);
+  if (previous || (state !== "unfollowed" && (recent || progress))) {
+    const now = new Date().toISOString();
+    const row = {
+      task_id: taskID, code: recent?.task_code ?? progress?.task_code ?? "", title: recent?.title ?? progress?.title ?? "",
+      status: recent?.status ?? "", created_at: now, ...previous,
+      state, watched, ignored, updated_at: now, ignored_at: ignored ? now : undefined,
+      reason: ignored ? "ignored" : watched ? "manual" : "",
+    };
+    view.watches = [row, ...view.watches.filter(item => item.task_id !== taskID)];
   }
-  const unfollowed = watches.filter(item => !item.watched && !item.ignored);
-  return {watched, lists: [follows, ignoredList,
-    list("pet-overview-unfollowed", "pet-overview-other", translate("petWorkbench.unfollowedTasks", {count: String(unfollowed.length)}), watchRows(unfollowed), deskCopy("emptyUnfollowed")),
-  ].join("")};
+  if (recent) Object.assign(recent, {state, watched, ignored});
+  if (progress && desk) {
+    progress.watched = watched;
+    if (ignored) {
+      desk.progress = desk.progress?.filter(row => row !== progress);
+      if (typeof desk.progress_total === "number") desk.progress_total--;
+      if (desk.progress_counts) {
+        const count = progress.state === "blocked" || progress.state === "failed" || progress.state === "stopped" ? "trouble" : progress.state;
+        desk.progress_counts[count] = Math.max(0, (desk.progress_counts[count] ?? 0) - 1);
+      }
+    }
+  }
 }
 
 // renderPetOverview is the landing tab. With a desk (task-813) it is the pet's
@@ -272,7 +313,7 @@ function renderLegacyPetOverview(options: PetOverviewOptions): string {
   const checkedAt = textValue(inspection?.checked_at);
   if (checkedAt) meta.push(`${translate("petWorkbench.inspectionCheckedAt")}: ${escapeHTML(options.formatTime(checkedAt))}`);
 
-  const {watched, lists: watchLists} = renderOverviewWatchLists(watches, options);
+  const watched = watches.filter(item => petWatchState(item) === "followed");
 
   const activities: Array<{time: string; html: string}> = [];
   for (const item of approvals) {
@@ -296,7 +337,7 @@ function renderLegacyPetOverview(options: PetOverviewOptions): string {
     ? activities.slice(0, 5).map(item => item.html).join("")
     : `<div class="field-help">${escapeHTML(translate("petWorkbench.overviewEmptyActivity"))}</div>`;
 
-  return `<div class="pet-overview">
+  return `<div class="pet-overview pet-overview-legacy">
     <section class="pet-overview-status">
       <header><strong>${escapeHTML(translate("petWorkbench.overviewStatusTitle"))}</strong><span class="pet-inspection-health ${healthClass}">${escapeHTML(healthLabel)}</span></header>
       ${meta.length ? `<div class="pet-inspection-meta">${meta.map(item => `<span>${item}</span>`).join("")}</div>` : ""}
@@ -306,7 +347,7 @@ function renderLegacyPetOverview(options: PetOverviewOptions): string {
       ${overviewCard("follows", anomalies, translate("petWorkbench.overviewAnomalies"), translate("petWorkbench.overviewAnomaliesHint"), anomalies ? "attention" : "")}
       ${overviewCard("channels", degraded, translate("petWorkbench.overviewChannels"), translate("petWorkbench.overviewChannelsHint", {total: String(channelTotal)}), degraded ? "attention" : "")}
     </div>
-    ${watchLists}
+    ${renderOverviewWatchLists(watches, options)}
     <section class="pet-overview-recent" id="pet-overview-legacy-recent">
       <h3>${escapeHTML(translate("petWorkbench.overviewRecent"))}</h3>
       <div class="pet-overview-activity-list">${recent}</div>
@@ -1057,7 +1098,6 @@ function renderPetDesk(desk: PetDesk, options: PetOverviewOptions): string {
     running.map(item => renderDeskRun(item, options, now)),
     totals.running, translate("petWorkbench.desk.emptyRunning"), translate,
   );
-  const {lists} = renderOverviewWatchLists(options.watches || [], options, desk);
   // The board is three columns on a wide screen: for-you in the middle (first
   // in the markup, so it is also first for the keyboard and on a phone),
   // waiting and the pet's side on the left, running and the last 7 days on
@@ -1070,7 +1110,7 @@ function renderPetDesk(desk: PetDesk, options: PetOverviewOptions): string {
       <div class="pet-desk-col pet-desk-col-side">${waitingSection}${renderDeskPetSide(desk, translate)}</div>
       <div class="pet-desk-col pet-desk-col-run">${runningSection}${renderPetInsightsPlaceholder(translate)}</div>
     </div>
-    <div class="pet-desk-follows">${lists}</div>
+    ${renderOverviewWatchLists(options.watches || [], options)}
   </div>`;
 }
 
@@ -1116,7 +1156,7 @@ function progressLineTable(lines: NonNullable<PetDeskProgress["lines"]>): string
     </tr>`).join("")}</tbody></table>`;
 }
 
-function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, now: number): string {
+function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, now: number, watchState: PetWatchState): string {
   const translate = options.translate;
   const id = escapeHTML(item.task_id);
   const state = Object.hasOwn(PROGRESS_COPY["en-US"], item.state) ? item.state : "idle";
@@ -1137,7 +1177,7 @@ function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, 
       <div class="pet-progress-actions pet-desk-item-actions">
         ${state === "stalled" ? `<button class="pet-progress-continue" type="button" data-pet-desk-continue="${id}" aria-expanded="false">${escapeHTML(deskCopy("continueTask"))}</button>` : ""}
         ${deskOpenTaskButton(item.task_id, translate)}
-        ${watchActionButtons({task_id: item.task_id, watched: item.watched, ignored: false}, translate, false)}
+        ${watchActionButtons(item.task_id, watchState, translate, item.state === "failed")}
       </div>
     </header>
     ${approval ? `<ul class="pet-desk-list pet-progress-linked">${renderDeskNeed({kind: "approval", approval_id: approval.id, approval_kind: approval.kind, title: approval.title, risk: approval.risk, since: ""}, null, options, now)}</ul>` : ""}
@@ -1162,6 +1202,7 @@ export function renderPetProgressWeek(insights: PetInsights | null | undefined, 
 function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
   const translate = options.translate;
   const now = options.now ?? Date.now();
+  const watches = new Map(options.watches?.map(row => [row.task_id, petWatchState(row)]));
   const counts = desk.progress_counts;
   const total = deskTotal(desk.progress_total, desk.progress?.length ?? 0);
   const checks = [
@@ -1201,9 +1242,10 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
     <section class="pet-desk-section pet-progress-table" id="pet-progress-table" aria-labelledby="pet-progress-title">
       <header><h3 tabindex="-1" id="pet-progress-title">${escapeHTML(progressCopy("table"))}</h3></header>
       <div class="pet-desk-scroll pet-progress-list" tabindex="0" role="region" aria-labelledby="pet-progress-title">
-        ${desk.progress?.length ? desk.progress.map(item => renderProgressTask(item, options, now)).join("") + deskTruncated(total, desk.progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
+        ${desk.progress?.length ? desk.progress.map(item => renderProgressTask(item, options, now, watches.get(item.task_id) ?? petWatchState(item))).join("") + deskTruncated(total, desk.progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
       </div>
     </section>
+    ${renderOverviewWatchLists(options.watches || [], options)}
     <details class="pet-progress-footer" id="pet-progress-footer">
       <summary id="pet-progress-toggle">
         <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> <span class="pet-progress-summary-text">${side.join(" · ")}</span></span>
@@ -1266,6 +1308,33 @@ export function petRecordInsightCounts(insights: PetInsights | null | undefined)
   };
 }
 
+function renderRecentActivity(options: PetOverviewOptions): string {
+  const translate = petRecordsText(options.translate);
+  const label = (key: string) => escapeHTML(translate("petWorkbench.records." + key));
+  const rows = deskList<PetDeskRecent>(options.desk?.recent);
+  if (!rows.length) return `<p class="field-help">${escapeHTML(deskCopy("emptyRecent"))}</p>`;
+  const watches = new Map(options.watches?.map(row => [row.task_id, petWatchState(row)]));
+  return `<table class="pet-record-table pet-recent-table">
+    <thead><tr>${["recentTask", "state", "recentAt", "recentWatch", "recentActions"].map(key => `<th scope="col">${label(key)}</th>`).join("")}</tr></thead>
+    <tbody>${rows.map(item => {
+      const id = escapeHTML(item.task_id);
+      const state = item.state ?? watches.get(item.task_id) ?? petWatchState(item);
+      const terminal = petWatchTerminal(item.status);
+      const title = `${item.task_code || item.task_id} · ${item.title || item.task_id}`;
+      return `<tr>
+        <th scope="row"><button type="button" class="pet-watch-row-main" data-pet-task-lifecycle="${id}">${deskText(title)}</button></th>
+        <td>${deskText(overviewStatusLabel(item.status, options))}</td>
+        <td><time datetime="${escapeHTML(item.last_active)}" data-i18n-ignore>${escapeHTML(options.formatTime(item.last_active))}</time></td>
+        <td>${escapeHTML(watchCopy(state))}</td>
+        <td><div class="pet-watch-row-actions">
+          <button type="button" data-pet-overview-task="${id}">${escapeHTML(options.translate("petWorkbench.openTask"))}</button>
+          ${watchActionButtons(item.task_id, state, options.translate, terminal)}
+        </div></td>
+      </tr>`;
+    }).join("")}</tbody></table>
+    ${deskTruncated(deskTotal(options.desk?.recent_total, rows.length), rows.length, options.translate)}`;
+}
+
 export function renderPetRecords(
   core: Array<{name: string; content: string}>,
   worklog: PetRecordEntry[],
@@ -1283,9 +1352,8 @@ export function renderPetRecords(
   const selectedFile = documents.find(file => file.name === options.file) ?? documents[0];
   const selectedDate = dated.find(entry => entry.date === options.date) ?? dated[0];
   const summary = petRecordInsightCounts(options.counts);
-  const watches = options.tasks?.watches ?? [];
   const count: Record<PetRecordGroup, string> = {
-    tasks: copy("taskCounts", {watched: watches.filter(item => item.watched && !item.ignored).length, recent: options.tasks?.desk?.recent_total ?? options.tasks?.desk?.recent?.length ?? 0}),
+    tasks: String(options.tasks?.desk?.recent_total ?? options.tasks?.desk?.recent?.length ?? 0),
     approvals: String(countValue(options.approvalTotal) ?? 0),
     corrections: summary.corrections,
     judgment: copy("fileCount", {count: documents.length}),
@@ -1299,13 +1367,9 @@ export function renderPetRecords(
   const loading = `<p class="field-help" role="status">${escapeHTML(translate("common.loading"))}</p>`;
   let body: string;
   switch (group) {
-    case "tasks": {
-      const lists = options.tasks ? renderOverviewWatchLists(watches, options.tasks, {
-        ...options.tasks.desk, recent: options.tasks.desk?.recent ?? [],
-      } as PetDesk).lists : "";
-      body = `<div class="pet-desk-follows">${lists}</div>`;
+    case "tasks":
+      body = options.tasks ? renderRecentActivity(options.tasks) : "";
       break;
-    }
     case "approvals":
       body = '<div id="pet-approval-rows-host" aria-live="polite"></div><div id="pet-approval-more-host"></div>';
       break;
@@ -1348,9 +1412,12 @@ export function renderPetRecords(
 // translate for anything else.
 const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
   "zh-CN": {
-    "tasks": "任务",
-    "tasksIntro": "关注、最近活动和已忽略的任务。",
-    "taskCounts": "关注 {watched} · 最近 {recent}",
+    "tasks": "最近活动",
+    "tasksIntro": "最近 7 天有动静的任务，新的在上。",
+    "recentTask": "任务",
+    "recentAt": "最后活动时间",
+    "recentWatch": "对宠物的状态",
+    "recentActions": "动作",
     "fileCount": "{count} 个文件",
     "promiseCount": "未闭环 {count}",
     "dayCount": "{count} 天",
@@ -1400,9 +1467,12 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "knowledgeStatus.wrong": "错误",
   },
   "en-US": {
-    "tasks": "Tasks",
-    "tasksIntro": "Followed tasks, recent activity and ignored tasks.",
-    "taskCounts": "Following {watched} · Recent {recent}",
+    "tasks": "Recent activity",
+    "tasksIntro": "Tasks active in the last 7 days, newest first.",
+    "recentTask": "Task",
+    "recentAt": "Last active",
+    "recentWatch": "Watch state",
+    "recentActions": "Actions",
     "fileCount": "Files: {count}",
     "promiseCount": "Open: {count}",
     "dayCount": "Days: {count}",
@@ -1774,11 +1844,12 @@ export function petDeskNodeKey(node: HTMLElement): string {
       const action = attribute === "data-pet-watch-task"
         ? ["data-pet-watch-follow", "data-pet-watch-unfollow", "data-pet-watch-ignore"].find(name => node.hasAttribute(name))
         : undefined;
-      const suffix = action ? `[${action}]` : node.classList.contains("pet-desk-item-main") ? ".pet-desk-item-main" : "";
+      const suffix = action === "data-pet-watch-ignore" ? `[${action}="${node.dataset.petWatchIgnore}"]`
+        : action ? `[${action}]` : node.classList.contains("pet-desk-item-main") ? ".pet-desk-item-main" : "";
       return `${scope} [${attribute}="${CSS.escape(value)}"]${suffix}`.trim();
     }
   }
-  for (const className of ["pet-desk-scroll", "pet-follow-body", "pet-desk-col", "pet-desk-later-body", "pet-desk-reply-full"]) {
+  for (const className of ["pet-desk-scroll", "pet-follow-body", "pet-desk-col", "pet-desk-later-body", "pet-desk-reply-full", "pet-record-scroll"]) {
     if (node.classList.contains(className)) {
       if (className === "pet-desk-col") return `.pet-desk-col.${CSS.escape(node.classList[1] || "")}`;
       return scope ? `${scope} .${className}` : "";
@@ -1788,7 +1859,7 @@ export function petDeskNodeKey(node: HTMLElement): string {
 }
 
 
-const PET_DESK_SCROLLERS = ".pet-desk-scroll, .pet-follow-body, .pet-desk-col, .pet-desk-later-body, .pet-desk-reply-full";
+const PET_DESK_SCROLLERS = ".pet-desk-scroll, .pet-follow-body, .pet-desk-col, .pet-desk-later-body, .pet-desk-reply-full, .pet-record-scroll";
 
 export interface PetDeskPlace {
   scrolls: Array<[string, number]>;
@@ -1796,6 +1867,7 @@ export interface PetDeskPlace {
   progressFooterOpen: boolean;
   replyOpen: boolean;
   focused: string;
+  focusedWatchTask?: string;
 }
 
 // capturePetDeskState records what the owner did to the overview: every
@@ -1814,6 +1886,9 @@ export function capturePetDeskState(root: HTMLElement): PetDeskPlace {
     laterOpen: root.querySelector<HTMLDetailsElement>("#pet-desk-later")?.open ?? false,
     replyOpen: root.querySelector("[data-pet-desk-reply-toggle]")?.getAttribute("aria-expanded") === "true",
     focused: active instanceof HTMLElement && root.contains(active) ? petDeskNodeKey(active) : "",
+    focusedWatchTask: active instanceof HTMLElement && root.contains(active)
+      ? active.dataset.petWatchTask ?? (active.classList.contains("pet-watch-row-main") ? active.dataset.petTaskLifecycle : undefined)
+      : undefined,
   };
 }
 
@@ -1830,7 +1905,11 @@ export function restorePetDeskState(root: HTMLElement, place: PetDeskPlace, rest
     const node = root.querySelector<HTMLElement>(key);
     if (node) node.scrollTop = top;
   }
-  if (restoreFocus && place.focused) root.querySelector<HTMLElement>(place.focused)?.focus({preventScroll: true});
+  if (restoreFocus && place.focused) {
+    const target = root.querySelector<HTMLElement>(place.focused);
+    const task = place.focusedWatchTask ? CSS.escape(place.focusedWatchTask) : "";
+    (target ?? (task ? root.querySelector<HTMLElement>(`[data-pet-task-lifecycle="${task}"]`) : null))?.focus({preventScroll: true});
+  }
 }
 
 /* Inline approve / reject controller -------------------------------------- */

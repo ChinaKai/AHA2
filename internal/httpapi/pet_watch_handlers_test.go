@@ -142,14 +142,16 @@ func TestPetWatchAPIListIgnoreAndRemove(t *testing.T) {
 	response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/pet/workbench", nil, "")
 	var workbench struct {
 		Watches []struct {
-			TaskID  string `json:"task_id"`
-			Watched bool   `json:"watched"`
-			Ignored bool   `json:"ignored"`
+			TaskID  string               `json:"task_id"`
+			Watched bool                 `json:"watched"`
+			Ignored bool                 `json:"ignored"`
+			State   domain.PetWatchState `json:"state"`
 		} `json:"watches"`
+		Desk app.PetDesk `json:"desk"`
 	}
 	decodeResponse(t, response, &workbench)
 	if response.StatusCode != http.StatusOK || len(workbench.Watches) != 1 ||
-		workbench.Watches[0].TaskID != task.ID || workbench.Watches[0].Watched || workbench.Watches[0].Ignored {
+		workbench.Watches[0].TaskID != task.ID || workbench.Watches[0].Watched || workbench.Watches[0].Ignored || workbench.Watches[0].State != domain.PetWatchUnfollowed {
 		t.Fatalf("workbench=%d %#v", response.StatusCode, workbench)
 	}
 	if _, err := database.PetTaskWatch(ctx, task.ID); !errors.Is(err, sql.ErrNoRows) {
@@ -173,17 +175,23 @@ func TestPetWatchAPIListIgnoreAndRemove(t *testing.T) {
 	response.Body.Close()
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/pet/workbench", nil, "")
 	var ignoredWorkbench struct {
+		Desk       app.PetDesk       `json:"desk"`
 		Inspection app.PetInspection `json:"inspection"`
 		Watches    []struct {
-			TaskID    string    `json:"task_id"`
-			Watched   bool      `json:"watched"`
-			Ignored   bool      `json:"ignored"`
-			IgnoredAt time.Time `json:"ignored_at"`
+			TaskID    string               `json:"task_id"`
+			Watched   bool                 `json:"watched"`
+			Ignored   bool                 `json:"ignored"`
+			IgnoredAt time.Time            `json:"ignored_at"`
+			State     domain.PetWatchState `json:"state"`
 		} `json:"watches"`
 	}
 	decodeResponse(t, response, &ignoredWorkbench)
-	if len(ignoredWorkbench.Watches) != 1 || ignoredWorkbench.Watches[0].Watched || !ignoredWorkbench.Watches[0].Ignored {
+	if len(ignoredWorkbench.Watches) != 1 || ignoredWorkbench.Watches[0].Watched || !ignoredWorkbench.Watches[0].Ignored || ignoredWorkbench.Watches[0].State != domain.PetWatchIgnored {
 		t.Fatalf("ignored-unwatched workbench=%#v", ignoredWorkbench.Watches)
+	}
+	if len(ignoredWorkbench.Desk.Recent) != 1 || ignoredWorkbench.Desk.Recent[0].State != domain.PetWatchIgnored ||
+		ignoredWorkbench.Desk.Recent[0].Watched || !ignoredWorkbench.Desk.Recent[0].Ignored {
+		t.Fatalf("ignored row remains in recent activity: %+v", ignoredWorkbench.Desk.Recent)
 	}
 	watch, err := database.PetTaskWatch(ctx, task.ID)
 	if err != nil || watch.Reason != "ignored" || watch.IgnoredAt.IsZero() || !watch.IgnoredAt.Equal(ignoredWorkbench.Watches[0].IgnoredAt) {
@@ -239,6 +247,15 @@ func TestPetWatchAPIListIgnoreAndRemove(t *testing.T) {
 		t.Fatalf("ignore=%d %#v", response.StatusCode, ignored)
 	}
 
+	// Owner follow is the other action available from an ignored row.
+	response = requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/pet/watches/"+task.ID, nil, csrf)
+	var refollowed struct {
+		Watch domain.PetTaskWatch `json:"watch"`
+	}
+	decodeResponse(t, response, &refollowed)
+	if response.StatusCode != http.StatusOK || refollowed.Watch.IsIgnored() || refollowed.Watch.Reason != "manual" {
+		t.Fatalf("follow from ignored: %d %+v", response.StatusCode, refollowed)
+	}
 	response = requestJSON(t, client, http.MethodDelete, server.URL+"/api/v1/pet/watches/"+task.ID, nil, csrf)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("remove=%d", response.StatusCode)

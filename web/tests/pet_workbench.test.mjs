@@ -1009,9 +1009,9 @@ test("the three workbench tabs default to overview and absorb legacy names", asy
 
 const overviewTranslations = {
   "petWorkbench.overviewChannelsHint": "{total} channels",
-  "petWorkbench.overviewFollows": "关注任务（{count}）",
-  "petWorkbench.otherFollows": "忽略的任务（{count}）",
-  "petWorkbench.unfollowedTasks": "未关注的任务（{count}）",
+  "petWorkbench.overviewFollows": "关注（{count}）",
+  "petWorkbench.otherFollows": "忽略（{count}）",
+  "petWorkbench.unfollowedTasks": "非关注（{count}）",
   "petWorkbench.emptyIgnored": "没有忽略的任务。",
   "petWorkbench.recordsToc": "目录",
   "petWorkbench.recordsTocCollapse": "收起目录",
@@ -1055,14 +1055,14 @@ test("overview counts pending approvals, watched anomalies and degraded channels
   assert.match(html, /2 channels/);
   assert.match(html, /id="pet-overview-follows"/);
   // The three follow lists are always open: a plain heading, no <details>.
-  assert.match(html, /<section class="pet-overview-follows pet-follow-list" id="pet-overview-follows" aria-labelledby="pet-overview-follows-title"><h3 class="pet-follow-title" id="pet-overview-follows-title">关注任务（2）<\/h3>/);
+  assert.match(html, /<section class="pet-overview-follows pet-follow-list" id="pet-overview-follows" aria-labelledby="pet-overview-follows-title"><h3 class="pet-follow-title" id="pet-overview-follows-title">关注（2）<\/h3>/);
   assert.doesNotMatch(html, /<details|<summary/);
   const ignoredList = html.match(/<section [^>]*id="pet-overview-ignored"[\s\S]*?<\/section>/)?.[0] ?? "";
   const unfollowedList = html.match(/<section [^>]*id="pet-overview-unfollowed"[\s\S]*?<\/section>/)?.[0] ?? "";
-  assert.match(ignoredList, /<h3 class="pet-follow-title" id="pet-overview-ignored-title">忽略的任务（1）<\/h3>/);
+  assert.match(ignoredList, /<h3 class="pet-follow-title" id="pet-overview-ignored-title">忽略（1）<\/h3>/);
   assert.match(ignoredList, /data-pet-watch-ignore="false" data-pet-watch-task="t-ignored"/);
   assert.doesNotMatch(ignoredList, /t-unwatched/);
-  assert.match(unfollowedList, /<h3 class="pet-follow-title" id="pet-overview-unfollowed-title">未关注的任务（1）<\/h3>/);
+  assert.match(unfollowedList, /<h3 class="pet-follow-title" id="pet-overview-unfollowed-title">非关注（1）<\/h3>/);
   assert.match(unfollowedList, /data-pet-watch-ignore="true" data-pet-watch-task="t-unwatched"/);
   assert.doesNotMatch(unfollowedList, /t-ignored/);
   // A list with rows is a keyboard-reachable scroll area under its heading.
@@ -1101,12 +1101,12 @@ test("empty watch lists stay open with a one-line empty state and zero counts", 
     translate: overviewText,
     formatTime: identityTime,
   });
-  assert.match(html, /id="pet-overview-follows-title">关注任务（0）<\/h3><div class="pet-overview-follows-body pet-follow-body"><div class="field-help pet-follow-empty">暂无关注的任务。<\/div><\/div>/);
-  assert.match(html, /id="pet-overview-ignored-title">忽略的任务（0）<\/h3>/);
+  assert.match(html, /id="pet-overview-follows-title">关注（0）<\/h3><div class="pet-overview-follows-body pet-follow-body"><div class="field-help pet-follow-empty">暂无关注的任务。<\/div><\/div>/);
+  assert.match(html, /id="pet-overview-ignored-title">忽略（0）<\/h3>/);
   assert.match(html, /没有忽略的任务。/);
   // The unfollowed list is always present now, with its own empty line; an
   // empty list is not a focusable scroll area.
-  assert.match(html, /id="pet-overview-unfollowed-title">未关注的任务（0）<\/h3><div class="pet-overview-other-body pet-follow-body"><div class="field-help pet-follow-empty">/);
+  assert.match(html, /id="pet-overview-unfollowed-title">非关注（0）<\/h3><div class="pet-overview-other-body pet-follow-body"><div class="field-help pet-follow-empty">/);
   assert.doesNotMatch(html, /pet-follow-body" tabindex/);
   assert.doesNotMatch(html, /<details|<summary/);
   assert.doesNotMatch(html, /class="pet-overview-inspection"/);
@@ -1202,19 +1202,20 @@ test("watch lists align titles, status and actions to the left", async () => {
   assert.doesNotMatch(mobile, /\.pet-watch-row-actions \{[^}]*justify-content: flex-end/);
 });
 
-test("ignored and unfollowed lists have labels in both locales", async () => {
-  const i18n = await readFile(resolve(root, "web/src/i18n.ts"), "utf8");
-  assert.match(i18n, /"petWorkbench\.otherFollows": "忽略的任务（\{count\}）"/);
-  assert.match(i18n, /"petWorkbench\.otherFollows": "Ignored tasks \(\{count\}\)"/);
-  assert.match(i18n, /"petWorkbench\.unfollowedTasks": "未关注的任务（\{count\}）"/);
-  assert.match(i18n, /"petWorkbench\.unfollowedTasks": "Unfollowed tasks \(\{count\}\)"/);
-  assert.match(i18n, /"petWorkbench\.emptyIgnored": "没有忽略的任务。"/);
-  assert.match(i18n, /"petWorkbench\.emptyIgnored": "No ignored tasks\."/);
-  assert.doesNotMatch(i18n, /其他关注|Other watches/);
-  // Followed tasks expose the count in the same title; legacy ignore/follow
-  // data attributes and API calls are unchanged.
-  assert.match(i18n, /"petWorkbench\.overviewFollows": "关注任务（\{count\}）"/);
-  assert.match(i18n, /"petWorkbench\.overviewFollows": "Watched tasks \(\{count\}\)"/);
+test("watch list labels and actions are localized", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const html = renderPetOverview({watches: [{task_id: "t-1", title: "Older ignored", watched: true, ignored: true}],
+      channels: [], translate: i18n.t, formatTime: identityTime});
+    assert.match(html, /Following \(0\)/);
+    assert.match(html, /Not following \(0\)/);
+    assert.match(html, /Ignored \(1\)/);
+    assert.match(html, />Follow<\/button>/);
+    assert.match(html, />Stop ignoring<\/button>/);
+    assert.doesNotMatch(html, /Restore|Resume|[一-鿿]/u);
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
 });
 
 test("records share a canonical group URL with the legacy entry names", async () => {
@@ -1411,12 +1412,12 @@ test("desk pet side lists corrections, loops and agenda with totals", async () =
 test("desk layout replaces the cards and recent activity but keeps the follow lists", async () => {
   const i18n = await deskCatalog("zh-CN");
   const html = renderDesk(deskOptions(i18n, deskFixture()));
-  const order = ["pet-desk-status", "pet-desk-board", "pet-desk-col-main", "pet-desk-needs", "pet-desk-col-side", "pet-desk-waiting", "pet-desk-pet", "pet-desk-col-run", "pet-desk-running", "pet-desk-insights", "pet-overview-follows", "pet-overview-ignored", "pet-overview-unfollowed"]
+  const order = ["pet-desk-status", "pet-desk-board", "pet-desk-col-main", "pet-desk-needs", "pet-desk-col-side", "pet-desk-waiting", "pet-desk-pet", "pet-desk-col-run", "pet-desk-running", "pet-desk-insights", "pet-overview-follows", "pet-overview-unfollowed", "pet-overview-ignored"]
     .map(marker => html.indexOf(marker));
   assert.ok(order.every(index => index >= 0), `every block renders: ${order}`);
   assert.deepEqual([...order].sort((a, b) => a - b), order, "top-to-bottom order");
   assert.doesNotMatch(html, /pet-overview-cards|pet-overview-card\b|pet-overview-recent|pet-overview-activity/);
-  assert.match(html, /id="pet-overview-follows-title">关注任务（1）<\/h3>/);
+  assert.match(html, /id="pet-overview-follows-title">关注（1）<\/h3>/);
   assert.doesNotMatch(html, /<details class="pet-overview/);
   assert.match(html, /data-pet-watch-ignore="false" data-pet-watch-task="t-i"/, "follow actions are unchanged");
 });
@@ -1495,7 +1496,7 @@ test("without a desk the overview falls back to the pre-desk layout", async () =
     assert.match(html, /class="pet-overview-cards"/);
     assert.match(html, /class="pet-overview-recent"/);
     assert.match(html, /data-pet-approval-open="a-1"/);
-    assert.doesNotMatch(html, /pet-desk/);
+    assert.doesNotMatch(html, /pet-desk-status|pet-desk-board|pet-progress-desk/);
   }
 });
 
@@ -1570,7 +1571,7 @@ test("a desk that is an array is treated as no desk", async () => {
     assert.equal(petDeskPresent(desk), false, JSON.stringify(desk).slice(0, 20));
     const html = renderDesk(deskOptions(i18n, desk));
     assert.match(html, /class="pet-overview-cards"/, "legacy overview");
-    assert.doesNotMatch(html, /pet-desk/);
+    assert.doesNotMatch(html, /pet-desk-status|pet-desk-board|pet-progress-desk/);
   }
   assert.equal(petDeskPresent(deskFixture()), true);
   // Rows that are arrays are not records either.
@@ -2077,17 +2078,39 @@ test("desk and lifecycle copy have matching locale keys and placeholders", async
   }
 });
 
-test("desk keeps an empty recent list distinct from an older response", async () => {
+test("both overview fallbacks keep the same three groups, even with recent data", async () => {
   const i18n = await deskCatalog("en-US");
   try {
-    const legacy = renderDesk(deskOptions(i18n, {}));
-    assert.match(legacy, /id="pet-overview-unfollowed"/);
-    assert.doesNotMatch(legacy, /id="pet-overview-recent"|\b0 stalled/);
-    for (const recent of [null, []]) {
-      const current = renderDesk(deskOptions(i18n, {recent, recent_total: 0}));
-      assert.match(section(current, "pet-overview-recent"), /Recent activity \(0\)[\s\S]+No recent activity/);
-      assert.doesNotMatch(current, /id="pet-overview-unfollowed"/);
+    const options = deskOptions(i18n, {});
+    for (const desk of [undefined, options.desk, {...options.desk, recent: [], recent_total: 0}]) {
+      const html = renderPetOverview({...options, desk});
+      assert.deepEqual([...html.matchAll(/id="pet-overview-(follows|unfollowed|ignored)-title"/g)].map(match => match[1]),
+        ["follows", "unfollowed", "ignored"]);
+      assert.doesNotMatch(html, /id="pet-overview-recent"|\b0 stalled/);
     }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("recent activity honors explicit state, escapes titles and preserves the tasks route", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const recent = [
+      {task_id: "t-followed", task_code: "task-1", title: "<img>", status: "active", state: "followed", watched: false, last_active: "2026-11-26T01:45:00Z"},
+      {task_id: "t-unfollowed", task_code: "task-2", title: "Draft notes", status: "active", state: "unfollowed", watched: true, last_active: "2026-11-26T01:20:00Z"},
+      {task_id: "t-ignored", task_code: "task-3", title: "Wait for sample", status: "active", state: "ignored", watched: true, last_active: "2026-11-26T01:15:00Z"},
+    ];
+    const options = deskOptions(i18n, {recent, recent_total: 5});
+    const html = renderPetRecords([], [], {translate: i18n.t, emptyCore: "Empty", emptyWorklog: "Empty", tasks: options});
+    const rows = [...html.matchAll(/<tr>\s*<th scope="row"[\s\S]*?<\/tr>/g)].map(match => match[0]);
+    assert.equal(rows.length, 3);
+    assert.match(html, /data-pet-record-group="tasks" aria-current="page">\s*<span>Recent activity<\/span><small data-pet-record-count="tasks">5/);
+    assert.match(html, /<table class="pet-record-table pet-recent-table">/);
+    assert.doesNotMatch(html, /<img>|pet-follow-list|Restore|Resume|[一-鿿]/u);
+    assert.match(rows[0], /data-i18n-ignore>task-1 · &lt;img&gt;[\s\S]+<td>Following<\/td>[\s\S]+data-pet-watch-unfollow[\s\S]+data-pet-watch-ignore="true"/);
+    assert.match(rows[1], /<td>Not following<\/td>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="true"/);
+    assert.match(rows[2], /<td>Ignored<\/td>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="false"/);
   } finally {
     i18n.applyLocale("zh-CN");
   }
@@ -2164,8 +2187,8 @@ test("progress payload selects the new overview and leaves unrecorded fields emp
       }],
     };
     const html = renderPetOverview({...options, desk: progress});
-    assert.match(html, /pet-progress-table/);
-    assert.doesNotMatch(html, /pet-desk-board|pet-desk-follows/);
+    assert.match(html, /pet-progress-table[\s\S]+pet-desk-follows[\s\S]+pet-progress-footer/);
+    assert.doesNotMatch(html, /pet-desk-board/);
     assert.match(html, /QA &lt;Lab&gt;/);
     assert.match(html, /scope="col">How to unblock/);
     assert.match(html, /scope="row"[\s\S]+Request &lt;slot&gt;/);
@@ -2176,8 +2199,8 @@ test("progress payload selects the new overview and leaves unrecorded fields emp
     assert.match(renderPetOverview({...options, desk: {...progress, progress: []}}), /No work in progress/);
     const records = renderPetRecords([], [], {translate: i18n.t, emptyCore: "Empty", emptyWorklog: "Empty",
       tasks: {...options, desk: {...progress, recent: [], recent_total: 0}}});
-    assert.match(records, /data-pet-record-group="tasks" aria-current="page">\s*<span>Tasks/);
-    assert.match(records, /id="pet-record-tasks"[\s\S]+Recent activity \(0\)/);
+    assert.match(records, /data-pet-record-group="tasks" aria-current="page">\s*<span>Recent activity/);
+    assert.match(records, /id="pet-record-tasks"[\s\S]+No recent activity/);
   } finally {
     i18n.applyLocale("zh-CN");
   }

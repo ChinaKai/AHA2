@@ -212,7 +212,7 @@ PATCH /api/v1/agent/turn/memory	httpapi	internal/httpapi/server.go	updateAgentMe
 PATCH /api/v1/browser/profiles/{id}	httpapi	internal/httpapi/browser_handlers.go	renameBrowserProfile	owner_session	v2:bee066f5f1a0	pending	pending	pending	pending	pending
 PATCH /api/v1/channel-instances/{id}	httpapi	internal/httpapi/server.go	updateChannelInstance	owner_session	v2:16eab1ca5439	pending	pending	pending	pending	pending
 PATCH /api/v1/channel-plugins/{id}	httpapi	internal/httpapi/server.go	updateChannelPlugin	owner_session	v2:6b91729592f6	pending	pending	pending	pending	pending
-PATCH /api/v1/pet/watches/{task}	httpapi	internal/httpapi/server.go	updatePetWatch	owner_session	v2:e273d425e125	pending	pending	pending	pending	pending
+PATCH /api/v1/pet/watches/{task}	httpapi	internal/httpapi/server.go	updatePetWatch	owner_session	v2:54c4e13fcae4	pending	pending	pending	pending	pending
 PATCH /api/v1/settings/proxy/profiles/{id}	httpapi	internal/httpapi/server.go	patchProxyProfile	owner_session	v2:60b9dbb06cbc	pending	pending	pending	pending	pending
 PATCH /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	updateTaskTitle	owner_session	v2:ffd385a2b1fa	pending	pending	pending	pending	pending
 PATCH /api/v1/tasks/{id}/agents/{agent}	httpapi	internal/httpapi/server.go	updateAgentConfig	owner_session	v2:db840ad5d105	pending	pending	pending	pending	pending

@@ -94,12 +94,14 @@ type PetDeskLine struct {
 }
 
 type PetDeskRecentTask struct {
-	TaskID     string            `json:"task_id"`
-	TaskCode   string            `json:"task_code"`
-	Title      string            `json:"title"`
-	Status     domain.TaskStatus `json:"status"`
-	Watched    bool              `json:"watched"`
-	LastActive time.Time         `json:"last_active"`
+	TaskID     string               `json:"task_id"`
+	TaskCode   string               `json:"task_code"`
+	Title      string               `json:"title"`
+	Status     domain.TaskStatus    `json:"status"`
+	Watched    bool                 `json:"watched"`
+	Ignored    bool                 `json:"ignored"`
+	State      domain.PetWatchState `json:"state"`
+	LastActive time.Time            `json:"last_active"`
 }
 
 // PetDeskRun is a Task that is being worked on right now.
@@ -186,7 +188,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	for _, task := range input.tasks {
 		taskByID[task.ID] = task
 		watch, hasWatch := input.watches[task.ID]
-		if task.ID == petTaskID || petWorkStateWatchIgnored(watch) {
+		if task.ID == petTaskID {
 			continue
 		}
 		// Same visibility rule as the follow list: a Task in a system-managed
@@ -196,6 +198,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		}
 		if task.Status != domain.TaskDraft {
 			recentIDs = append(recentIDs, task.ID)
+		}
+		if petWorkStateWatchIgnored(watch) {
+			continue
 		}
 		if task.Status == domain.TaskWaitingUser {
 			stallIDs = append(stallIDs, task.ID)
@@ -246,9 +251,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		if last.Before(recentCutoff) {
 			continue
 		}
-		_, watched := input.watches[id]
+		state := input.watches[id].State()
 		desk.Recent = append(desk.Recent, PetDeskRecentTask{
-			TaskID: id, TaskCode: task.Code, Title: task.Title, Status: task.Status, Watched: watched, LastActive: last,
+			TaskID: id, TaskCode: task.Code, Title: task.Title, Status: task.Status, State: state, Watched: state == domain.PetWatchFollowed, Ignored: state == domain.PetWatchIgnored, LastActive: last,
 		})
 	}
 	sort.SliceStable(desk.Recent, func(i, j int) bool { return desk.Recent[i].LastActive.After(desk.Recent[j].LastActive) })

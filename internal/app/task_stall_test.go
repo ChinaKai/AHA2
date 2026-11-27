@@ -211,15 +211,16 @@ func TestPetDeskRecentActivityScopeAndLimits(t *testing.T) {
 	f.project, f.workspace = ordinaryProject, ordinaryWorkspace
 
 	desk := f.desk()
-	want := []string{closedRecently.ID, watched.ID, openRecently.ID, systemWatched.ID, openEdge.ID, edge.ID}
+	want := []string{closedRecently.ID, watched.ID, ignored.ID, openRecently.ID, systemWatched.ID, openEdge.ID, edge.ID}
 	var got []string
 	for _, item := range desk.Recent {
 		got = append(got, item.TaskID)
 	}
 	if !slices.Equal(got, want) || desk.RecentTotal != len(want) || !desk.Recent[0].LastActive.Equal(stamp.Add(time.Nanosecond)) ||
-		!desk.Recent[2].LastActive.Equal(recentTurn) || !desk.Recent[4].LastActive.Equal(f.now.Add(-petDeskRecentWindow)) ||
-		desk.Recent[0].Watched || !desk.Recent[1].Watched || !desk.Recent[3].Watched {
-		t.Fatalf("recent got %v want %v; excluded %v; rows %+v", got, want, []string{tooOld.ID, openTooOld.ID, draft.ID, ignored.ID, systemHidden.ID}, desk.Recent)
+		!desk.Recent[3].LastActive.Equal(recentTurn) || !desk.Recent[5].LastActive.Equal(f.now.Add(-petDeskRecentWindow)) ||
+		desk.Recent[0].Watched || !desk.Recent[1].Watched || !desk.Recent[4].Watched ||
+		desk.Recent[2].State != domain.PetWatchIgnored || !desk.Recent[2].Ignored || desk.Recent[2].Watched {
+		t.Fatalf("recent got %v want %v; excluded %v; rows %+v", got, want, []string{tooOld.ID, openTooOld.ID, draft.ID, systemHidden.ID}, desk.Recent)
 	}
 	for i := range 34 {
 		task := f.task(fmt.Sprintf("old-%02d", i), domain.TaskWaitingUser, time.Duration(90+i)*time.Minute)
@@ -227,7 +228,7 @@ func TestPetDeskRecentActivityScopeAndLimits(t *testing.T) {
 		f.card(task.ID, "", []string{"next"}, nil, f.now)
 	}
 	desk = f.desk()
-	if desk.RecentTotal != 40 || len(desk.Recent) != 30 || desk.StalledTotal != 34 || len(desk.Stalled) != 30 ||
+	if desk.RecentTotal != 41 || len(desk.Recent) != 30 || desk.StalledTotal != 34 || len(desk.Stalled) != 30 ||
 		desk.Stalled[0].TaskID != "old-33" || desk.Stalled[29].TaskID != "old-04" {
 		t.Fatalf("recent %d/%d, stalled %d/%d, first/last=%+v/%+v", len(desk.Recent), desk.RecentTotal,
 			len(desk.Stalled), desk.StalledTotal, desk.Stalled[0], desk.Stalled[29])

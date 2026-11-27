@@ -1,13 +1,10 @@
-import type {DetectedModel, Project, Task, Workspace, WorkspaceProbe} from "./types.js";
+import type {DetectedModel, PetWatchState, Project, Task, Workspace, WorkspaceProbe} from "./types.js";
 
-export type PetWatchAction = "follow" | "unfollow" | "ignore" | "restoreIgnored" | "restoreFollow";
+export type PetWatchAction = "follow" | "unfollow" | "ignore" | "cancelIgnore";
 
-// The follows tab lists both watched and unwatched Tasks. Ignoring is available
-// in either case, but restore must return an ignore-only row to the unfollowed
-// state instead of silently following it.
-export function petWatchActionKeys(item: {watched: boolean; ignored: boolean}): PetWatchAction[] {
-  if (!item.watched) return item.ignored ? ["restoreIgnored"] : ["follow", "ignore"];
-  return item.ignored ? ["restoreFollow"] : ["unfollow", "ignore"];
+export function petWatchActionKeys(state: PetWatchState): PetWatchAction[] {
+  if (state === "ignored") return ["follow", "cancelIgnore"];
+  return [state === "followed" ? "unfollow" : "follow", "ignore"];
 }
 
 export interface NavigationSnapshot {

@@ -95,6 +95,7 @@ import type {
   Model,
   PetApproval,
   PetInsights,
+  PetWatchState,
   MCPServer,
   Project,
   Provider,
@@ -10356,8 +10357,14 @@ async function bindPetWorkbenchPage(): Promise<void> {
   };
 
   let binding: PetWorkbenchPageBinding | null = null;
+  const pendingWatchTasks = new Set<string>();
+  const recentWatchChanges = new Map<string, {state: PetWatchState; revision: number}>();
+  let watchRevision = 0;
   const loader = createPetWorkbenchLoader({
-    read: signal => api.petWorkbench({approvalLimit, worklogLimit}, signal),
+    read: async signal => {
+      const revision = watchRevision;
+      return {value: await api.petWorkbench({approvalLimit, worklogLimit}, signal), revision};
+    },
     // A render replaces the body; a superseded loader must not write its result
     // or error into the detached node, and must not clear the new loader's state.
     isCurrent: () => body.isConnected && petWorkbenchPageKeeper.binding === binding,
@@ -10365,7 +10372,11 @@ async function bindPetWorkbenchPage(): Promise<void> {
       loadError = "";
       if (!view) showLoadState();
     },
-    onData: value => {
+    onData: ({value, revision}) => {
+      for (const [id, change] of recentWatchChanges) {
+        if (change.revision > revision) petDeskPage.loaded()?.applyPetWatchState(value, id, change.state);
+        else recentWatchChanges.delete(id);
+      }
       view = value;
       deskContinue?.accept(view.desk);
       loadingMore = null;
@@ -10378,7 +10389,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
       if (!backgroundRead || Date.now() - insightsReadAt >= minimum) insights = undefined;
       recordsData = undefined;
       void refreshPetPendingApprovalCount();
-      if (active === "overview") repaintOverviewKeepingState();
+      if (active === "overview" || (active === "records" && petRecordsGroup === "tasks")) repaintOverviewKeepingState();
       else renderTab();
       if ((view.approvals || []).some(item => item.status === "executing")) scheduleApprovalExecutionPoll();
     },
@@ -10747,46 +10758,34 @@ async function bindPetWorkbenchPage(): Promise<void> {
   };
 
   const bindPetWatchActions = () => {
-    body.querySelectorAll<HTMLButtonElement>("[data-pet-watch-follow]").forEach(button => {
+    body.querySelectorAll<HTMLButtonElement>("button[data-pet-watch-task]").forEach(button => {
       button.addEventListener("click", async () => {
         const taskID = button.dataset.petWatchTask || "";
-        if (!taskID) return;
-        button.disabled = true;
-        try {
-          await api.followPetTask(taskID);
-          await load();
-        } catch (error) {
-          button.disabled = false;
-          body.insertAdjacentHTML("afterbegin", `<div class="field-help" data-i18n-ignore>${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
-        }
-      });
-    });
-    body.querySelectorAll<HTMLButtonElement>("[data-pet-watch-unfollow]").forEach(button => {
-      button.addEventListener("click", async () => {
-        const taskID = button.dataset.petWatchTask || "";
-        if (!taskID) return;
-        button.disabled = true;
-        try {
-          await api.removePetTaskWatch(taskID);
-          await load();
-        } catch (error) {
-          button.disabled = false;
-          body.insertAdjacentHTML("afterbegin", `<div class="field-help" data-i18n-ignore>${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
-        }
-      });
-    });
-    body.querySelectorAll<HTMLButtonElement>("[data-pet-watch-ignore]").forEach(button => {
-      button.addEventListener("click", async () => {
-        const taskID = button.dataset.petWatchTask || "";
+        if (!taskID || pendingWatchTasks.has(taskID)) return;
+        const follow = button.hasAttribute("data-pet-watch-follow");
+        const unfollow = button.hasAttribute("data-pet-watch-unfollow");
         const ignored = button.dataset.petWatchIgnore === "true";
-        if (!taskID) return;
-        button.disabled = true;
+        const state: PetWatchState = follow ? "followed" : ignored ? "ignored" : "unfollowed";
+        pendingWatchTasks.add(taskID);
+        button.setAttribute("aria-busy", "true");
         try {
-          await api.setPetTaskWatchIgnored(taskID, ignored);
-          await load();
+          if (follow) await api.followPetTask(taskID);
+          else if (unfollow) await api.removePetTaskWatch(taskID);
+          else await api.setPetTaskWatchIgnored(taskID, ignored);
+          if (!view || !body.isConnected || petWorkbenchPageKeeper.binding !== binding) return;
+          recentWatchChanges.set(taskID, {state, revision: ++watchRevision});
+          petDeskPage.loaded()?.applyPetWatchState(view, taskID, state);
+          if (active === "overview" || (active === "records" && petRecordsGroup === "tasks")) repaintOverviewKeepingState();
+          // A pre-mutation read can be in flight. Keep the local transition
+          // through that repaint, then get a fresh server order and counts.
+          void (loader.busy() ? load().then(load) : load());
         } catch (error) {
-          button.disabled = false;
-          body.insertAdjacentHTML("afterbegin", `<div class="field-help" data-i18n-ignore>${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
+          if (body.isConnected && petWorkbenchPageKeeper.binding === binding) {
+            body.insertAdjacentHTML("afterbegin", `<div class="field-help" role="alert" data-i18n-ignore>${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
+          }
+        } finally {
+          pendingWatchTasks.delete(taskID);
+          button.removeAttribute("aria-busy");
         }
       });
     });

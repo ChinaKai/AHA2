@@ -577,7 +577,7 @@ func petWorkStateTurnResult(value string, chars int) string {
 }
 
 func petWorkStateWatchIgnored(watch domain.PetTaskWatch) bool {
-	return watch.Ignored || watch.Reason == petWatchReasonIgnored
+	return watch.IsIgnored()
 }
 
 type petOpenTaskCandidate struct {
