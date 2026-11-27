@@ -4217,7 +4217,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-progress-list { display: flex; flex-direction: column; gap: var(--space-2); padding-bottom: var(--space-2); }
 .pet-progress-table { padding-bottom: 0; }
 .pet-progress-footer { border-radius: var(--radius-card); border: 1px solid var(--color-border); background: var(--color-surface); min-width: 0; }
-.pet-progress-footer summary { display: flex; align-items: center; list-style: none; padding: var(--space-2) var(--space-3); gap: var(--space-3); color: var(--color-text-muted); font-size: var(--font-size-12); cursor: pointer; }
+/* The page's pet character sits over the bottom right corner; keep the expand control clear of it at every width. */
+.pet-progress-footer summary { display: flex; align-items: center; list-style: none; padding: var(--space-2) calc(var(--space-7) + var(--space-6)) var(--space-2) var(--space-3); gap: var(--space-3); color: var(--color-text-muted); font-size: var(--font-size-12); cursor: pointer; }
 .pet-progress-summary { flex: 1 1 0; min-width: 0; }
 .pet-progress-summary + .pet-progress-summary { border-inline-start: 1px solid var(--color-border); padding-inline-start: var(--space-3); }
 .pet-progress-summary strong { color: var(--color-text); font-size: var(--font-size-13); }
@@ -4252,9 +4253,6 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 }
 .pet-progress-task:is([data-progress-state="needs_owner"], [data-progress-state="stalled"]) .pet-progress-chip {
   color: var(--progress-tone); font-weight: 700;
-}
-@container ui-viewport (max-width: 1199px) {
-  .pet-progress-footer summary { padding-inline-end: var(--space-7); }
 }
 
 /* Workbench records and the shared pet settings form. */
