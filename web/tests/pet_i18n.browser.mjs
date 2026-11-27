@@ -205,6 +205,7 @@ try{
  assert.equal(await nav.first().locator(".task-tool-badge").innerText(),"5");
  await setCount(3);
  await page.locator('[data-pet-workbench-tab="records"]').click();
+ await page.locator('[data-pet-record-group="approvals"]').click();
  await page.waitForSelector('#pet-record-approvals [data-pet-approval-open="approval-1"]');
  for(const [id,decision,want] of [["approval-1","approve",2],["approval-2","reject",1],["idea-1","cancel",0]]){
   await page.locator('[data-pet-approval-open="'+id+'"]').click();
@@ -225,7 +226,7 @@ try{
  assert.equal(new URL(page.url()).hash,"#pet-workbench");
  await page.waitForSelector('[data-pet-workbench-tab="overview"].active');
  assert.equal(await page.locator('[data-pet-workbench-tab="approvals"]').count(),0,"no approvals tab");
- await page.evaluate(()=>document.querySelector('[data-pet-workbench-tab="records"]')?.click());await page.waitForSelector("#pet-record-approvals [data-pet-approval-filters-open]");await page.waitForTimeout(300);await scan("pet approval history");
+ await page.evaluate(()=>document.querySelector('[data-pet-workbench-tab="records"]')?.click());await page.locator('[data-pet-record-group="approvals"]').click();await page.waitForSelector("#pet-record-approvals [data-pet-approval-filters-open]");await page.waitForTimeout(300);await scan("pet approval history");
  await page.locator("[data-pet-approval-filters-open]").click();
  await page.waitForSelector("dialog.pet-approval-filter-dialog[open]");
  await page.evaluate(()=>document.querySelector('[data-pet-approval-filter="idea"]')?.click());await page.waitForTimeout(200);await scan("pet ideas filter");
@@ -236,7 +237,7 @@ try{
  const delegateAnswers = page.locator("#pet-allow-delegate-answers");
  await delegateAnswers.waitFor();
  assert.equal(await delegateAnswers.isChecked(), true);
- assert.match(await delegateAnswers.locator("..").innerText(), /Answer on my behalf/);
+ assert.match(await delegateAnswers.locator("..").innerText(), /Answer task questions for you/);
  await delegateAnswers.uncheck();
  await page.locator("#pet-settings-save").click();
  await page.waitForFunction(() => window.delegateAnswersSaved === false);

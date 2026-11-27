@@ -139,6 +139,7 @@ try {
   // bindPetWorkbenchPage attaches its tab listeners would be a no-op.
   await page.waitForSelector(".pet-overview", {timeout: 20000});
   await page.click('[data-pet-workbench-tab="records"]');
+  await page.locator('[data-pet-record-group="approvals"]').click();
   await page.waitForSelector('#pet-record-approvals [data-pet-approval-filters-open]', {timeout: 15000});
   await page.waitForSelector('[data-pet-approval-open="a-1"]', {timeout: 15000});
   // The history shows every status by default; this test follows the pending
@@ -197,7 +198,7 @@ try {
   const announcementsBeforePatch = (await announcements(page)).length;
   await page.evaluate(() => { window.__approvals.find(item => item.id === "a-2").title = "改名后的审批"; });
   await emitApproval(page);
-  await page.waitForFunction(() => document.querySelector('[data-pet-approval-open="a-2"] strong')?.textContent === "改名后的审批", null, {timeout: 15000});
+  await page.waitForFunction(() => document.querySelector('[data-pet-approval-open="a-2"]')?.textContent === "改名后的审批", null, {timeout: 15000});
   await page.waitForTimeout(300);
   assert.equal((await announcements(page)).length, announcementsBeforePatch, "an ordinary list patch must not announce");
 

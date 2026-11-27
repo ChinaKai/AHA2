@@ -637,7 +637,7 @@ test("workbench defaults to overview and removes journal UI/API while retaining 
   assert.doesNotMatch(main, /data-pet-workbench-tab="diary"|view\.diary|diaryLimit|petDiary/);
   assert.doesNotMatch(api, /petDiary|diary_limit|diaryLimit/);
   assert.doesNotMatch(assistant + i18n, /日记|diary/i);
-  assert.match(main, /value === "pet-diary"\) return "pet-workbench"/);
+  assert.match(main, /value === "pet-diary"[\s\S]{0,100} return "pet-workbench"/);
   assert.match(main, /setInterval\(\(\) => void refreshPetPendingApprovalCount\(\), 60_000\)/);
   assert.match(main, /await api.resolvePetApproval[\s\S]*?await refreshPetPendingApprovalCount\(true\)/);
   assert.doesNotMatch(main, /view\.approvals\.filter\(item => item\.status === "pending"\)\.length/);
@@ -660,7 +660,7 @@ test("live pet_approval events refresh the mounted approval list", async () => {
   assert.match(main, /void load\(\)\.then\(\(\) => \{\s*approvalRefreshQueued = false;/);
   // A failed refresh keeps the last good list instead of clearing it.
   assert.match(main, /if \(view && active === "records"\) renderTab\(\);/);
-  assert.match(main, /loadError \? renderPetWorkbenchLoadError\(loadError, t\) : ""/);
+  assert.match(main, /if \(loadError\) body\.querySelector\("\.pet-record-scroll"\)/);
   assert.match(loader, /refresh\?: \(\) => void;/);
   // The resolve path uses the same queued refresh instead of a plain load.
   assert.match(main, /await refreshPetPendingApprovalCount\(true\);[\s\S]{0,80}?refreshApprovals\(\);/);
@@ -793,16 +793,14 @@ test("approval load-more markup matches the task list component and loading stat
   assert.equal(renderPetApprovalLoadMore({shown: 0, total: 0, canLoadMore: false}, false, approvalText), "");
 });
 
-test("workbench collapses core documents and opens approvals on pending with ten-row pages", async () => {
+test("workbench keeps approval and worklog paging for the Records groups", async () => {
   const main = await readFile(resolve(root, "web/src/main.ts"), "utf8");
   const loader = await readFile(resolve(root, "web/src/pet_workbench.ts"), "utf8");
   // The records renderer moved to the pet_desk route chunk (task-813).
   const desk = await readFile(resolve(root, "web/src/pet_desk.ts"), "utf8");
   assert.match(main, /renderPetRecords\(view\.core, view\.worklog,/);
-  // Records render core documents in their groups (task-813 step three).
-  assert.match(desk, /entries\.map\(entry => renderCoreEntry\(entry, entry\.index, translate, ledger\)\)/);
-  assert.match(desk, /<details class="pet-doc-entry" id="pet-record-core-\$\{index\}">/);
-  assert.doesNotMatch(desk, /<details class="pet-doc-entry" open>/);
+  assert.match(desk, /data-pet-record-file|recordPicker/);
+  assert.match(desk, /<section class="pet-doc-entry pet-record-document">/);
   // The approval history shows every status by default (the pending queue
   // is the overview's "for you" list).
   assert.match(main, /let petApprovalStatusFilter[^=]*= "all";/);
@@ -973,10 +971,9 @@ test("document editors share one attribute and the approval footer caps at 200",
   // Document editing renders and binds from the pet_desk route chunk.
   const loader = await readFile(resolve(root, "web/src/pet_desk.ts"), "utf8");
   const approvals = await readFile(resolve(root, "web/src/pet_approvals.ts"), "utf8");
-  const coreEdit = loader.match(/function renderCoreEntry\([\s\S]*?\n}/)?.[0] || "";
-  const worklogEdit = loader.match(/function renderWorklogEntry\([\s\S]*?\n}/)?.[0] || "";
-  assert.ok(coreEdit.includes('class="pet-doc-edit" data-pet-doc-edit data-pet-doc-section="core"'));
-  assert.ok(worklogEdit.includes('class="pet-doc-edit" data-pet-doc-edit data-pet-doc-section="worklog"'));
+  assert.match(loader, /data-pet-doc-section="[$]/);
+  assert.match(loader, /renderRecordDocument\(selectedFile\.name, selectedFile\.content, "core"/);
+  assert.match(loader, /renderRecordDocument\(selectedDate\.date, selectedDate\.content, "worklog"/);
   assert.match(loader, /querySelectorAll<HTMLButtonElement>\("\[data-pet-doc-edit\]"\)/);
   assert.match(loader, /const section = button\.dataset\.petDocSection \|\| binding\.section \|\| ""/);
   assert.match(loader, /details\.open = true/);
@@ -1153,45 +1150,27 @@ test("one filter button reports the active count and keeps pending as the defaul
   assert.doesNotMatch(renderPetApprovalFilters("all", "pending", overviewText), /data-pet-approval-pending-hint/);
 });
 
-test("records pin core documents above a newest-first worklog with a collapsible TOC", () => {
+test("records only render the selected group and sort days without mutating the response", () => {
   const worklog = [
     {date: "2026-01-02", content: "middle"},
     {date: "2026-01-03", content: "newest"},
     {date: "2026-01-01", content: "oldest"},
   ];
   assert.deepEqual(sortPetWorklog(worklog).map(entry => entry.date), ["2026-01-03", "2026-01-02", "2026-01-01"]);
-  assert.deepEqual(worklog.map(entry => entry.date), ["2026-01-02", "2026-01-03", "2026-01-01"], "sorting must not mutate the response");
-  const html = renderPetRecords(
-    [{name: "identity.md", content: "identity"}, {name: "principles.md", content: "principles"}],
-    worklog,
-    {translate: overviewText, emptyCore: "no core", emptyWorklog: "no worklog", tocOpen: true},
-  );
-  assert.match(html, /<div class="pet-records">/);
-  assert.match(html, /<aside class="pet-record-toc" id="pet-record-toc">/);
-  assert.match(html, /<nav id="pet-record-toc-nav">/);
-  assert.match(html, /data-pet-record-toc-toggle aria-expanded="true" aria-controls="pet-record-toc-nav">收起目录</);
-  // The contents follow the four groups (task-813 step three), with each
-  // core document under its group.
-  assert.match(html, /data-pet-record-goto="pet-record-judgment"/);
-  assert.match(html, /data-pet-record-goto="pet-record-core-0"/);
-  assert.match(html, /data-pet-record-goto="pet-record-corrections"/);
-  assert.match(html, /data-pet-record-goto="pet-record-promises"/);
-  assert.match(html, /data-pet-record-goto="pet-record-worklog"/);
-  // The index lists each dated worklog entry, not only the section heading.
-  assert.match(html, /data-pet-record-goto="pet-record-worklog-0">2026-01-03</);
-  assert.match(html, /data-pet-record-goto="pet-record-worklog-1">2026-01-02</);
-  assert.match(html, /data-pet-record-goto="pet-record-worklog-2">2026-01-01</);
-  assert.match(html, /id="pet-record-worklog-0"/);
-  assert.ok(html.indexOf('id="pet-record-judgment"') < html.indexOf('id="pet-record-worklog"'), "core stays pinned on top");
-  assert.ok(html.indexOf("newest") < html.indexOf("middle") && html.indexOf("middle") < html.indexOf("oldest"));
-  assert.match(html, /data-pet-doc-section="core" data-pet-doc-name="identity\.md"/);
-  assert.match(html, /data-pet-doc-section="worklog" data-pet-doc-name="2026-01-03\.md"/);
-
-  const collapsed = renderPetRecords([], [], {
-    translate: overviewText, emptyCore: "no core", emptyWorklog: "no worklog", tocOpen: false,
-  });
-  assert.match(collapsed, /<div class="pet-records toc-collapsed">/);
-  assert.match(collapsed, /data-pet-record-toc-toggle aria-expanded="false"[^>]*>展开目录</);
+  assert.deepEqual(worklog.map(entry => entry.date), ["2026-01-02", "2026-01-03", "2026-01-01"]);
+  const options = {translate: overviewText, emptyCore: "no core", emptyWorklog: "no worklog"};
+  const docs = [{name: "principles.md", content: "rules"}, {name: "identity.md", content: "identity"}];
+  const defaultTab = renderPetRecords(docs, worklog, options);
+  assert.match(defaultTab, /data-pet-record-group="tasks" aria-current="page"/);
+  assert.doesNotMatch(defaultTab, /data-pet-doc-edit/);
+  const journal = renderPetRecords(docs, worklog, {...options, group: "worklog"});
+  assert.match(journal, /data-pet-record-date="2026-01-03" aria-pressed="true"/);
+  assert.match(journal, /data-pet-doc-section="worklog" data-pet-doc-name="2026-01-03\.md"/);
+  assert.doesNotMatch(journal, /<pre[^>]*>(?:middle|oldest)<\/pre>/);
+  const identity = renderPetRecords(docs, worklog, {...options, group: "judgment"});
+  assert.match(identity, /data-pet-record-file="identity\.md" aria-pressed="true"/);
+  assert.match(identity, /data-pet-doc-section="core" data-pet-doc-name="identity\.md"/);
+  assert.doesNotMatch(identity, /<pre[^>]*>rules<\/pre>/);
 });
 
 test("phones fit the three tabs and turn approval dialogs into full-screen sheets", async () => {
@@ -1205,8 +1184,7 @@ test("phones fit the three tabs and turn approval dialogs into full-screen sheet
   assert.match(mobile, /\.pet-overview-card-label \{[^}]*white-space: nowrap;[^}]*text-overflow: ellipsis;/);
   assert.match(mobile, /\.pet-overview-card small \{ display: none; \}/);
   assert.match(mobile, /\.pet-watch-row-actions \{ width: 100%; justify-content: flex-start; \}/);
-  assert.match(mobile, /\.pet-records \{ grid-template-columns: minmax\(0, 1fr\); \}/);
-  assert.match(mobile, /\.pet-record-toc-toggle \{ width: 100%; justify-content: flex-start; \}/);
+  assert.match(css, /\.pet-records, \.pet-record-promises, \.pet-record-worklog-layout \{ grid-template-columns: minmax\(0, 1fr\); \}/);
   assert.match(mobile, /dialog\.pet-approval-detail-dialog, dialog\.pet-approval-filter-dialog \{[^}]*width: 100vw;[^}]*height: 100dvh;/);
   assert.match(css, /\.pet-approval-row \{[^}]*grid-template-columns: 32px minmax\(0, 1fr\) auto auto;/);
 });
@@ -1218,7 +1196,7 @@ test("watch lists align titles, status and actions to the left", async () => {
   assert.match(css, /\.pet-watch-row-main strong, \.pet-watch-row-main small \{[^}]*text-align: left;/);
   assert.match(css, /\.pet-watch-row-actions \{[^}]*justify-content: flex-start;/);
   assert.match(css, /\.pet-overview-follows, \.pet-overview-other \{ text-align: left; \}/);
-  assert.match(css, /\.pet-record-toc button \{[^}]*text-align: left;[^}]*justify-content: flex-start;/);
+  assert.match(css, /\.pet-record-toc button,[^}]*text-align: start;/);
   const mobile = css.slice(css.lastIndexOf("@media (max-width: 640px)"));
   assert.match(mobile, /\.pet-watch-row-actions \{ width: 100%; justify-content: flex-start; \}/);
   assert.doesNotMatch(mobile, /\.pet-watch-row-actions \{[^}]*justify-content: flex-end/);
@@ -1239,30 +1217,14 @@ test("ignored and unfollowed lists have labels in both locales", async () => {
   assert.match(i18n, /"petWorkbench\.overviewFollows": "Watched tasks \(\{count\}\)"/);
 });
 
-test("records use a collapsible left contents column that survives tab switches", async () => {
-  const css = await readFile(resolve(root, "web/src/styles.css"), "utf8");
-  const main = await readFile(resolve(root, "web/src/main.ts"), "utf8");
-  // The records renderer is in the pet_desk route chunk.
-  const loader = await readFile(resolve(root, "web/src/pet_desk.ts"), "utf8");
-  assert.match(css, /\.pet-records \{ display: grid; grid-template-columns: minmax\(180px, 220px\) minmax\(0, 1fr\); gap: 12px; align-items: start; \}/);
-  assert.match(css, /\.pet-records\.toc-collapsed \{ grid-template-columns: minmax\(0, 1fr\); \}/);
-  assert.match(css, /\.pet-records\.toc-collapsed \.pet-record-toc \{ display: none; \}/);
-  assert.match(css, /\.pet-record-toc \{[^}]*position: sticky;/);
-  assert.match(css, /\.pet-record-content \{[^}]*min-width: 0;/);
-  const mobile = css.slice(css.lastIndexOf("@media (max-width: 640px)"));
-  assert.match(mobile, /\.pet-records \{ grid-template-columns: minmax\(0, 1fr\); \}/);
-  assert.match(mobile, /\.pet-record-toc \{ position: static; max-height: none; \}/);
-
-  // Phones default to folded; the module-level flag is read on every records
-  // render, so switching tabs does not reset an owner's choice.
-  assert.match(main, /let petRecordsTocOpen: boolean \| null = null;/);
-  assert.match(main, /petRecordsTocOpen = !window\.matchMedia\("\(max-width: 640px\)"\)\.matches;/);
-  assert.match(main, /tocOpen: petRecordsTocOpen,/);
-  assert.match(main, /petRecordsTocOpen = open;/);
-  assert.match(main, /classList\.toggle\("toc-collapsed", !open\)/);
-  assert.match(main, /bindRecordTocToggle\(\);/);
-  assert.match(loader, /tocOpen \? "" : " toc-collapsed"/);
-  assert.match(loader, /aria-expanded="\$\{tocOpen\}"/);
+test("records share a canonical group URL with the legacy entry names", async () => {
+  const {PET_RECORD_GROUPS, petRecordGroupFor, petWorkbenchHash} = await import("../build/pet_workbench.js");
+  assert.deepEqual([...PET_RECORD_GROUPS], ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"]);
+  for (const name of ["ideas", "approvals"]) assert.equal(petRecordGroupFor(name), "approvals");
+  assert.equal(petRecordGroupFor("core"), "judgment");
+  assert.equal(petRecordGroupFor("invalid"), "tasks");
+  assert.equal(petWorkbenchHash("records", "knowledge"), "#pet-workbench?tab=records&group=knowledge");
+  assert.equal(petWorkbenchHash("settings", "knowledge"), "#pet-workbench?tab=settings");
 });
 
 /* Pet desk overview (task-813, design doc section 10) --------------------- */
@@ -1747,40 +1709,19 @@ const recordCore = [
   {name: "principles.md", content: "principles"},
 ];
 
-test("the records page shows five groups in order, each with a one-line intro", async () => {
+test("all seven groups have counts, a heading and one mounted pane", async () => {
   const i18n = await deskCatalog("zh-CN");
-  const html = renderPetRecords(recordCore, [{date: "2026-11-25", content: "did"}], {translate: i18n.t, emptyCore: "无", emptyWorklog: "无", tocOpen: true});
-  // The approval history (the former approvals tab) follows the corrections.
-  const ids = ["pet-record-judgment", "pet-record-corrections", "pet-record-approvals", "pet-record-promises", "pet-record-worklog"];
-  const positions = ids.map(id => html.indexOf(`<section class="pet-record-section" id="${id}"`));
-  assert.ok(positions.every(position => position >= 0), `all groups: ${positions}`);
-  assert.deepEqual([...positions].sort((a, b) => a - b), positions, "group order");
-  for (const [id, title, intro] of [
-    ["pet-record-judgment", "它是谁、怎么判断", "宠物的身份和做事准则"],
-    ["pet-record-corrections", "你的纠正", "你否决审批时写的原因"],
-    ["pet-record-approvals", "审批记录", "宠物提给你的审批和想法，新的在上，可以按种类和状态筛选。待处理的在概览的“要你定”里。"],
-    ["pet-record-promises", "它答应的事", "宠物记下的未闭环事项和自己的议程"],
-    ["pet-record-worklog", "它做过的事", "宠物按日期写的工作记录"],
-  ]) {
-    const group = html.match(new RegExp(`<section class="pet-record-section" id="${id}"[^>]*>[\\s\\S]*?</section>`))?.[0] ?? "";
-    assert.match(group, new RegExp(`<h3 id="${id}-title" tabindex="-1">${title}</h3>\\s*<p class="pet-record-intro">${intro}`), id);
+  const groups = ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"];
+  const options = {translate: i18n.t, emptyCore: "无", emptyWorklog: "无", approvalTotal: 60, worklogTotal: 26};
+  for (const group of groups) {
+    const html = renderPetRecords(recordCore, [{date: "2026-11-25", content: "did"}], {...options, group});
+    assert.deepEqual([...html.matchAll(/data-pet-record-group="([^"]+)"/g)].map(x => x[1]), groups);
+    assert.deepEqual([...html.matchAll(/data-pet-record-count="([^"]+)"/g)].map(x => x[1]), groups);
+    assert.equal([...html.matchAll(/class="pet-record-section"/g)].length, 1);
+    assert.ok(html.includes('id="pet-record-' + group + '"'));
+    assert.match(html, /<p class="pet-record-intro">[^<]+<\/p>/);
   }
-  // Files land in their group in a fixed order; ids keep the response index.
-  const judgment = html.match(/<section class="pet-record-section" id="pet-record-judgment"[^>]*>[\s\S]*?<\/section>/)[0];
-  assert.deepEqual([...judgment.matchAll(/data-pet-doc-name="([^"]+)"/g)].map(match => match[1]), ["identity.md", "principles.md", "changes.md"]);
-  const promises = html.match(/<section class="pet-record-section" id="pet-record-promises"[^>]*>[\s\S]*?<\/section>/)[0];
-  assert.deepEqual([...promises.matchAll(/data-pet-doc-name="([^"]+)"/g)].map(match => match[1]), ["loops.md", "agenda.md"]);
-  assert.match(promises, /id="pet-record-core-0"><summary><span>loops\.md<\/span><span class="pet-record-ledger-slot" data-pet-ledger-counts="loops\.md"><\/span><button type="button" class="pet-doc-edit" data-pet-doc-edit data-pet-doc-section="core" data-pet-doc-name="loops\.md">/);
-  assert.match(judgment, /id="pet-record-core-1"><summary><span>identity\.md<\/span><button type="button" class="pet-doc-edit" data-pet-doc-edit/, "judgment files have no counts slot");
-  // The contents mirror the groups.
-  const toc = html.match(/<nav id="pet-record-toc-nav">([\s\S]*?)<\/nav>/)[1];
-  assert.deepEqual([...toc.matchAll(/data-pet-record-goto="([^"]+)"/g)].map(match => match[1]),
-    ["pet-record-judgment", "pet-record-core-1", "pet-record-core-4", "pet-record-core-3", "pet-record-corrections", "pet-record-approvals", "pet-record-promises", "pet-record-core-0", "pet-record-core-2", "pet-record-worklog", "pet-record-worklog-0"]);
-  // The knowledge line and corrections start as placeholders.
-  assert.ok(html.indexOf("data-pet-record-knowledge") < html.indexOf('id="pet-record-judgment"'), "knowledge line on top");
-  assert.match(html, /data-pet-record-corrections/);
-  // An unknown core file is not dropped.
-  assert.match(renderPetRecords([{name: "notes.md", content: "x"}], [], {translate: i18n.t, emptyCore: "无", emptyWorklog: "无"}), /<section class="pet-record-section" id="pet-record-judgment"[^>]*>[\s\S]*notes\.md/);
+  assert.match(renderPetRecords([{name: "notes.md", content: "x"}], [], {...options, group: "judgment"}), /data-pet-doc-name="notes\.md"/);
 });
 
 test("corrections show the three states, newest first, and an empty or failed read", async () => {
@@ -1793,13 +1734,14 @@ test("corrections show the three states, newest first, and an empty or failed re
     {at: "2026-11-10T01:00:00Z", title: "", owner_note: "太早", state: "expired"},
     {at: "0001-01-01T00:00:00Z", title: "怪状态", owner_note: "x", state: "weird"},
   ], options);
-  const rows = [...html.matchAll(/<li class="pet-record-correction state-(\w+)">[\s\S]*?<\/li>/g)];
-  assert.deepEqual(rows.map(row => row[1]), ["open", "absorbed", "expired", "open"], "server order; unknown state shows as open");
-  assert.match(rows[0][0], /<strong><span data-i18n-ignore>删除 &lt;X&gt;<\/span><\/strong><span class="pet-record-correction-state">还没消化<\/span><small>at 2026-11-26T01:00:00Z<\/small>/);
-  assert.match(rows[0][0], /<p><span data-i18n-ignore>留着 &lt;对比&gt;<\/span><\/p>/);
+  const rows = [...html.matchAll(/<tr class="pet-record-correction">[\s\S]*?<\/tr>/g)];
+  assert.deepEqual(rows.map(row => row[0].match(/data-level="(\w+)"/)[1]), ["open", "absorbed", "expired", "open"]);
+  assert.match(rows[0][0], /data-i18n-ignore>删除 &lt;X&gt;/);
+  assert.match(rows[0][0], /data-i18n-ignore>留着 &lt;对比&gt;/);
+  assert.match(rows[0][0], /2026-11-26T01:00:00Z/);
   assert.match(rows[1][0], /已写进原则/);
-  assert.match(rows[2][0], /<strong>（无标题）<\/strong><span class="pet-record-correction-state">已过期<\/span>/);
-  assert.doesNotMatch(rows[3][0], /<small>/, "zero time shows no time");
+  assert.match(rows[2][0], /（无标题）[\s\S]*已过期/);
+  assert.doesNotMatch(rows[3][0], /0001-01-01/);
   assert.match(renderPetCorrectionHistory([], options), /你还没有纠正过宠物。/);
   for (const failed of [null, undefined, {}, "x"]) assert.match(renderPetCorrectionHistory(failed, options), /暂时读不到纠正记录。/);
 });
@@ -1853,8 +1795,8 @@ test("the English records page has no Chinese interface copy", async () => {
       renderPetLedgerCounts({name: "loops.md", counts: {}, total: 0}, i18n.t),
     ];
     for (const piece of pieces) assert.doesNotMatch(chrome(piece), /[一-鿿]/, chrome(piece).match(/.{0,40}[一-鿿].{0,40}/)?.[0]);
-    assert.match(pieces[0], /tabindex="-1">What it promised<\/h3>/);
-    assert.match(pieces[0], /tabindex="-1">Approval history<\/h3>/);
+    assert.match(pieces[0], /data-pet-record-group="promises"[\s\S]+What it promised/);
+    assert.match(pieces[0], /data-pet-record-group="approvals"[\s\S]+Approval history/);
     assert.match(pieces[1], /Not absorbed yet[\s\S]*Expired/);
   } finally {
     i18n.applyLocale("zh-CN");
@@ -1866,8 +1808,8 @@ test("the records tab reads its data only when opened and keeps the copy in the 
   const i18n = await readFile(resolve(root, "web/src/i18n.ts"), "utf8");
   assert.match(main, /api\.petWorkbenchInsights\(controller\.signal, \{records: true\}\)/);
   assert.match(main, /loadRecordsData\(deskModule\);/);
-  assert.match(main, /if \(active !== "records"\) \{\s*recordsController\?\.abort\(\);/);
-  assert.match(main, /if \(!knowledgeHost\.isConnected \|\| petWorkbenchPageKeeper\.binding !== binding\) return;/);
+  assert.match(main, /if \(!needsRecordsData\(\)\) \{\s*recordsController\?\.abort\(\);/);
+  assert.match(main, /if \(!body\.isConnected \|\| petWorkbenchPageKeeper\.binding !== binding \|\| !needsRecordsData\(\)\) return;/);
   assert.doesNotMatch(i18n, /petWorkbench\.records\./, "records copy is not in the first-screen catalog");
 });
 
@@ -2234,7 +2176,7 @@ test("progress payload selects the new overview and leaves unrecorded fields emp
     assert.match(renderPetOverview({...options, desk: {...progress, progress: []}}), /No work in progress/);
     const records = renderPetRecords([], [], {translate: i18n.t, emptyCore: "Empty", emptyWorklog: "Empty",
       tasks: {...options, desk: {...progress, recent: [], recent_total: 0}}});
-    assert.match(records, /data-pet-record-goto="pet-record-tasks">Tasks/);
+    assert.match(records, /data-pet-record-group="tasks" aria-current="page">\s*<span>Tasks/);
     assert.match(records, /id="pet-record-tasks"[\s\S]+Recent activity \(0\)/);
   } finally {
     i18n.applyLocale("zh-CN");

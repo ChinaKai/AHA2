@@ -3580,7 +3580,7 @@ test("pet settings live inside the pet workbench", async () => {
   // that no longer applies.
   assert.match(assistant, /const inline = settingsPanel\.classList\.contains\("assistant-settings-inline"\)/);
   assert.match(assistant, /if \(inline\) \{\s*renderPetSettings\(\);/);
-  assert.match(styles, /assistant-settings-inline #pet-settings-back \{ display: none; \}/);
+  assert.match(styles, /\.pet-workbench-settings #pet-settings-back \{ display: none; \}/);
 });
 
 test("pet factory reset requires typed confirmation", async () => {
@@ -4068,7 +4068,11 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // recommendation wiring alone measure 231,033 JS + 59,039 CSS = 290,072.
   // Merged, with the progress table's row headers restyled: 231,272 JS +
   // 60,308 CSS = 291,580. Ceil to the next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 291584;
+  // task-813 step seven adds shared settings state and records layout styles.
+  // 7f631e6 measures 231,272 JS + 60,308 CSS = 291,580 before the change.
+  // The same masked level-5 build now measures 232,528 JS + 61,254 CSS =
+  // 293,782. Ceil to the next 256-byte boundary.
+  const FIRST_SCREEN_GZIP_BUDGET = 293888;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

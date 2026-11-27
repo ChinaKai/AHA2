@@ -5,8 +5,8 @@ import type {CommandItem, CommandSection, CommandSectionID} from "./command_pale
 import type {OnboardingChecklist} from "./onboarding.js";
 import {handlePetStreamEvent, mountAssistant, showPetSettings, notifyPetTaskIdle, notifyPetTaskReply, notifyPetTaskThinking, resumePetNavigation, setAssistantVisible} from "./assistant.js";
 import {MODEL_WIRE_OPTIONS, backendSelectOptionsHTML, backendsPanelHTML, modelWireEditOptionsHTML, persistedWireValue, resolveBackendOptions} from "./backends.js";
-import {createPetWorkbenchLoader, createPetWorkbenchPageKeeper, mapPetWorkbenchTab, petWorkbenchIntentTab, petWorkbenchTabAnchor, PET_APPROVAL_MAX_LIMIT, PET_WORKBENCH_TIMEOUT_MS, petApprovalMatches, petApprovalPage, renderPetApprovalLoadMore, renderPetWorkbenchLoadError, swapPetWorkbenchPage} from "./pet_workbench.js";
-import type {PetWorkbenchIntent, PetWorkbenchPageBinding} from "./pet_workbench.js";
+import {createPetWorkbenchLoader, createPetWorkbenchPageKeeper, mapPetWorkbenchTab, petRecordGroupFor, petWorkbenchHash, petWorkbenchIntentTab, PET_APPROVAL_MAX_LIMIT, PET_WORKBENCH_TIMEOUT_MS, petApprovalMatches, petApprovalPage, renderPetApprovalLoadMore, renderPetWorkbenchLoadError, swapPetWorkbenchPage} from "./pet_workbench.js";
+import type {PetRecordGroup, PetWorkbenchIntent, PetWorkbenchPageBinding} from "./pet_workbench.js";
 import {conversationItemKeys, conversationRenderableItems, conversationWindow, renderConversationList} from "./conversation_ui.js";
 import type {ConversationWindow, ConversationWindowOptions} from "./conversation_ui.js";
 import {chunkErrorHTML, chunkLoadingHTML, createLazyPage, retryLazyPage} from "./lazy_page.js";
@@ -868,7 +868,7 @@ function notifyPetDesk(kind: "event" | "wake"): void {
 // Records table of contents: wide screens start open, phones start folded. The
 // choice lives here, not in the rendered node, so switching tabs (which
 // replaces the body) keeps it for the rest of the session.
-let petRecordsTocOpen: boolean | null = null;
+let petRecordsGroup: PetRecordGroup = "tasks";
 // The workbench binds against a node that render() replaces wholesale. The
 // keeper lets the mounted page survive same-view renders so an unrelated
 // render cannot abort and restart its request; leaving the view releases it.
@@ -2073,7 +2073,7 @@ async function runWithFeedback(
 }
 
 function viewFromName(value: unknown): View | null {
-  if (value === "pet-diary") return "pet-workbench"; // Legacy bookmarks and saved navigation.
+  if (value === "pet-diary" || value === "approvals" || value === "ideas") return "pet-workbench"; // Legacy bookmarks and saved navigation.
   if (value === "hardware") return "resources";
   const views: View[] = ["projects", "channels", "models", "resources", "tasks", "knowledge", "prompts", "proxy", "sync", "advanced", "data", "other", "mcp", "pet-settings", "pet-workbench"];
   return views.includes(value as View) ? value as View : null;
@@ -2088,7 +2088,18 @@ function applyLocationHash(): boolean {
   const view = viewFromName(name);
   if (!view) return false;
   state.view = view;
-  if (name === "pet-diary") window.history.replaceState(null, "", "#pet-workbench");
+  if (view === "pet-workbench") {
+    const params = new URLSearchParams(query);
+    const requested = params.get("tab") || (name === "approvals" || name === "ideas" ? name : "overview");
+    if (params.has("tab") || name !== "pet-workbench" || !petWorkbenchPageKeeper.binding) {
+      petWorkbenchTab = mapPetWorkbenchTab(requested);
+      petRecordsGroup = petRecordGroupFor(params.get("group") || requested);
+    }
+    if (name === "pet-diary" && !query) window.history.replaceState(null, "", "#pet-workbench");
+    else if (name !== "pet-workbench" || (params.has("tab") && petWorkbenchTab === "records")) {
+      window.history.replaceState(null, "", petWorkbenchHash(petWorkbenchTab, petRecordsGroup));
+    }
+  }
   if (view === "resources") {
     const params = new URLSearchParams(query);
     state.resourcesTab = params.get("tab") === "mail" ? "mail" : params.get("tab") === "browser" ? "browser" : "hardware";
@@ -9728,6 +9739,9 @@ window.addEventListener("aha-mail-show-archived", event => {
 });
 window.addEventListener("hashchange", () => {
   if (!applyLocationHash()) return;
+  if (state.view === "pet-workbench" && window.location.hash.startsWith("#pet-workbench?tab=")) {
+    petWorkbenchPageKeeper.binding?.show?.(petWorkbenchTab);
+  }
   void ensureViewData(state.view).then(() => render());
 });
 syncVisualViewportHeight();
@@ -9897,8 +9911,20 @@ async function bindPetWorkbenchPage(): Promise<void> {
   // Fetch the renderer chunk alongside the workbench data, not after it.
   void petDeskPage.load();
   // An old approvals/ideas link opens the records tab on its approval history.
-  let recordsAnchor = petWorkbenchTabAnchor(petWorkbenchTab);
-  let active = normalizedPetWorkbenchTab();
+  if (petWorkbenchTab !== "records" && normalizedPetWorkbenchTab() === "records") petRecordsGroup = petRecordGroupFor(petWorkbenchTab);
+  let active = mapPetWorkbenchTab(petWorkbenchTab);
+  let recordFile = "";
+  let recordDate = "";
+  const writeWorkbenchHash = (replace = false) => {
+    const hash = petWorkbenchHash(active, petRecordsGroup);
+    if (window.location.hash === hash) return;
+    if (replace) window.history.replaceState(null, "", hash);
+    else {
+      if (!window.location.hash || window.location.hash === "#pet-workbench") window.history.replaceState(null, "", petWorkbenchHash("overview", "tasks"));
+      window.history.pushState(null, "", hash);
+    }
+  };
+  if (active === "records") writeWorkbenchHash(true);
   petWorkbenchTab = active;
   let view: Awaited<ReturnType<typeof api.petWorkbench>> | null = null;
   let loadError = "";
@@ -10029,22 +10055,30 @@ async function bindPetWorkbenchPage(): Promise<void> {
   // live nodes of the current binding, and a finished result is reused.
   let recordsData: PetInsights | null | undefined;
   let recordsController: AbortController | null = null;
+  const needsRecordsData = () => active === "records" && ["corrections", "promises", "knowledge"].includes(petRecordsGroup);
   const loadRecordsData = (module: PetDeskModule): void => {
-    const knowledgeHost = body.querySelector<HTMLElement>("[data-pet-record-knowledge]");
-    const correctionsHost = body.querySelector<HTMLElement>("[data-pet-record-corrections]");
-    if (!knowledgeHost || !correctionsHost) return;
+    if (!needsRecordsData()) return;
     const paint = (value: PetInsights | null) => {
-      knowledgeHost.innerHTML = module.renderPetKnowledgeHealth(value && !value.knowledge_error ? value.knowledge : null, t);
-      correctionsHost.innerHTML = module.renderPetCorrectionHistory(value && !value.corrections_error ? value.correction_history : null, {translate: t, formatTime: formatDateTime});
+      const knowledge = body.querySelector<HTMLElement>("[data-pet-record-knowledge]");
+      const corrections = body.querySelector<HTMLElement>("[data-pet-record-corrections]");
+      if (knowledge) knowledge.innerHTML = module.renderPetKnowledgeHealth(value && !value.knowledge_error ? value.knowledge : null, t);
+      if (corrections) corrections.innerHTML = module.renderPetCorrectionHistory(value && !value.corrections_error ? value.correction_history : null, {translate: t, formatTime: formatDateTime});
       body.querySelectorAll<HTMLElement>("[data-pet-ledger-counts]").forEach(slot => {
-        slot.innerHTML = module.renderPetLedgerCounts(value?.ledgers?.find(item => item?.name === slot.dataset.petLedgerCounts), t);
+        const counts = module.renderPetLedgerCounts(value?.ledgers?.find(item => item?.name === slot.dataset.petLedgerCounts), t);
+        if (counts) slot.innerHTML = counts;
+        else slot.textContent = module.petRecordsText(t)("petWorkbench.records.ledgerUnavailable");
       });
+      const counts = module.petRecordInsightCounts(value);
+      const correctionCount = body.querySelector<HTMLElement>('[data-pet-record-count="corrections"]');
+      const knowledgeCount = body.querySelector<HTMLElement>('[data-pet-record-count="knowledge"]');
+      if (correctionCount) correctionCount.textContent = counts.corrections;
+      if (knowledgeCount) knowledgeCount.textContent = module.petRecordsText(t)("petWorkbench.records.knowledgeCount", {count: counts.knowledge});
     };
     if (recordsData !== undefined) {
       paint(recordsData);
       return;
     }
-    recordsController?.abort();
+    if (recordsController) return;
     const controller = new AbortController();
     recordsController = controller;
     const timer = window.setTimeout(() => controller.abort(), PET_WORKBENCH_TIMEOUT_MS);
@@ -10052,9 +10086,9 @@ async function bindPetWorkbenchPage(): Promise<void> {
       .then(result => result?.insights ?? null, () => null)
       .then(value => {
         window.clearTimeout(timer);
-        if (recordsController === controller) recordsController = null;
-        if (controller.signal.aborted && recordsController !== null) return;
-        if (!knowledgeHost.isConnected || petWorkbenchPageKeeper.binding !== binding) return;
+        if (recordsController !== controller) return;
+        recordsController = null;
+        if (!body.isConnected || petWorkbenchPageKeeper.binding !== binding || !needsRecordsData()) return;
         if (value) recordsData = value;
         paint(value);
       });
@@ -10154,7 +10188,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
       // Records and settings do not refresh on a timer.
       deskRefresher?.stop();
     }
-    if (active !== "records") {
+    if (!needsRecordsData()) {
       recordsController?.abort();
       recordsController = null;
     }
@@ -10246,17 +10280,17 @@ async function bindPetWorkbenchPage(): Promise<void> {
         petWorkbenchFocusTarget?.focus({preventScroll: true});
       }
     } else if (active === "records" && deskModule) {
-      if (petRecordsTocOpen === null) {
-        // Phones open the records tab on the body, not on a full-height index.
-        petRecordsTocOpen = !window.matchMedia("(max-width: 640px)").matches;
-      }
       body.innerHTML = deskModule.renderPetRecords(view.core, view.worklog, {
         translate: t,
         emptyCore: t("petWorkbench.emptyCore"),
         emptyWorklog: t("petWorkbench.emptyWorklog"),
-        tocOpen: petRecordsTocOpen,
+        group: petRecordsGroup, file: recordFile, date: recordDate, counts: recordsData,
+        approvalTotal: view.approval_total ?? view.approvals?.length,
+        worklogTotal: view.worklog_total,
+        worklogMore: petRecordsGroup === "worklog" ? loadMoreFooter("worklog", view.worklog.length, view.worklog_total ?? view.worklog.length) : "",
         tasks: {watches: view.watches, desk: view.desk, translate: t, formatTime: formatDateTime, statusLabel: taskStatusText},
-      }) + loadMoreFooter("worklog", view.worklog.length, view.worklog_total ?? view.worklog.length);
+      });
+      if (loadError) body.querySelector(".pet-record-scroll")?.insertAdjacentHTML("afterbegin", renderPetWorkbenchLoadError(loadError, t));
       deskModule.bindPetDocEditorButtons(body, {
         translate: t,
         save: (section, name, content) => api.savePetWorkbenchDocument(section, name, content),
@@ -10267,21 +10301,19 @@ async function bindPetWorkbenchPage(): Promise<void> {
       bindPetWatchActions();
       bindWorkbenchLifecycle(deskModule, "records");
       bindRecordToc();
-      bindRecordTocToggle();
       loadRecordsData(deskModule);
       // The approval history group: the old approvals tab's filters and
       // paging, inside the records tab.
       const toolbar = body.querySelector<HTMLElement>("[data-pet-approval-toolbar]");
       if (toolbar) {
-        toolbar.innerHTML = (loadError ? renderPetWorkbenchLoadError(loadError, t) : "") + `<button type="button" class="pet-approval-filter-button" data-pet-approval-filters-open>${icon("filter")}<span>${escapeHTML(t("petWorkbench.filterButton"))}</span><span class="pet-approval-filter-count" data-pet-approval-filter-count>${petApprovalFilterCount(petApprovalFilter, petApprovalStatusFilter)}</span></button>`;
+        toolbar.innerHTML = `<button type="button" class="pet-approval-filter-button" data-pet-approval-filters-open>${icon("filter")}<span>${escapeHTML(t("petWorkbench.filterButton"))}</span><span class="pet-approval-filter-count" data-pet-approval-filter-count>${petApprovalFilterCount(petApprovalFilter, petApprovalStatusFilter)}</span></button>`;
         toolbar.querySelector<HTMLButtonElement>("[data-pet-approval-filters-open]")?.addEventListener("click", openApprovalFilters);
       }
       renderApprovalRows();
-      bindLoadMore();
-      revealRecordsAnchor();
+      if (petRecordsGroup === "worklog") bindLoadMore();
     } else if (active === "settings") {
       body.innerHTML = `<div id="pet-settings-host" class="pet-workbench-settings"></div>`;
-      void showPetSettings();
+      void showPetSettings(view.desk?.last_reply?.text);
     }
   };
 
@@ -10355,25 +10387,21 @@ async function bindPetWorkbenchPage(): Promise<void> {
   };
   binding.show = (tab: string) => {
     if (!body.isConnected || petWorkbenchPageKeeper.binding !== binding) return;
-    const anchor = petWorkbenchTabAnchor(tab);
     const next = mapPetWorkbenchTab(tab);
     closePetWorkbenchDialogs();
     active = next;
     petWorkbenchTab = next;
     if (binding) binding.tab = next;
-    if (next !== "records") {
-      renderTab();
-      return;
+    if (next === "records" && tab !== "records") {
+      petRecordsGroup = petRecordGroupFor(tab);
+      writeWorkbenchHash();
     }
-    // Records re-reads its approval history; land on the anchor once the
-    // fresh data has painted, so the repaint does not drop the focus.
     renderTab();
-    approvalEventMissed = false;
-    void load().then(() => {
-      if (anchor) recordsAnchor = anchor;
-      if (body.isConnected && petWorkbenchPageKeeper.binding === binding && active === "records") revealRecordsAnchor();
-      focusPetWorkbenchTarget();
-    });
+    if (next === "records" && approvalEventMissed) {
+      approvalEventMissed = false;
+      void load();
+    }
+    if (next === "records" && tab !== "records") focusRecordHeading();
   };
   // Only the tabs that render from the chunk repaint when it settles; the
   // approvals and settings tabs keep their mounted state.
@@ -10548,11 +10576,15 @@ async function bindPetWorkbenchPage(): Promise<void> {
       host.innerHTML = deskModule.renderPetApprovalHistory(items, {
         translate: petApprovalText,
         now: Date.now(),
+        formatTime: formatDateTime,
         empty: filtering ? t("petWorkbench.emptyFiltered") : deskModule.petRecordsText(t)("petWorkbench.records.approvalsEmpty"),
       });
       host.querySelectorAll<HTMLButtonElement>("[data-pet-approval-open]").forEach(button => {
         button.addEventListener("click", () => openApprovalDetail(button.dataset.petApprovalOpen || ""));
       });
+      host.querySelectorAll("[data-pet-record-approval-row]").forEach(row => row.addEventListener("click", event => {
+        if (event.target instanceof Element && !event.target.closest("button")) row.querySelector("button")?.click();
+      }));
     }
     const more = body.querySelector<HTMLElement>("#pet-approval-more-host");
     if (more) more.innerHTML = approvalLoadMoreFooter();
@@ -10611,11 +10643,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
         } else if (jump === "channels") {
           switchView("channels");
         } else if (jump === "records") {
-          closePetWorkbenchDialogs();
-          active = "records";
-          petWorkbenchTab = active;
-          if (binding) binding.tab = active;
-          renderTab();
+          showRecordGroup("promises");
         } else {
           // The legacy overview's anomaly card jumps to the watch list, which
           // is always open; bring it into view and move focus to it.
@@ -10633,53 +10661,49 @@ async function bindPetWorkbenchPage(): Promise<void> {
     });
   };
 
-  // showApprovalHistory switches to the records tab and lands on its
-  // approval history group.
-  const showApprovalHistory = (): void => {
-    closePetWorkbenchDialogs();
-    active = "records";
-    petWorkbenchTab = active;
-    recordsAnchor = "pet-record-approvals";
-    if (binding) binding.tab = active;
-    renderTab();
-  };
-
-  // Scroll to and focus the group a request asked for (once per request).
-  const revealRecordsAnchor = (): void => {
-    if (!recordsAnchor) return;
-    const target = document.getElementById(recordsAnchor);
-    if (!target) return;
-    recordsAnchor = "";
-    target.scrollIntoView({block: "start"});
-    petWorkbenchFocusTarget = target.querySelector<HTMLElement>("h3[tabindex]");
+  const focusRecordHeading = (): void => {
+    petWorkbenchFocusTarget = body.querySelector<HTMLElement>(".pet-record-section h3");
     petWorkbenchFocusTarget?.focus({preventScroll: true});
   };
 
+  const showRecordGroup = (group: PetRecordGroup): void => {
+    closePetWorkbenchDialogs();
+    active = "records";
+    petWorkbenchTab = active;
+    petRecordsGroup = group;
+    if (binding) binding.tab = active;
+    writeWorkbenchHash();
+    renderTab();
+    focusRecordHeading();
+  };
+  const showApprovalHistory = (): void => showRecordGroup("approvals");
+
   const bindRecordToc = (): void => {
-    body.querySelectorAll<HTMLButtonElement>("[data-pet-record-goto]").forEach(button => {
+    const buttons = Array.from(body.querySelectorAll<HTMLButtonElement>("[data-pet-record-group]"));
+    buttons.forEach((button, index) => {
       button.addEventListener("click", () => {
-        const target = document.getElementById(button.dataset.petRecordGoto || "");
-        if (!target) return;
-        if (target instanceof HTMLDetailsElement) target.open = true;
-        target.scrollIntoView({block: "start", behavior: "smooth"});
+        const group = petRecordGroupFor(button.dataset.petRecordGroup);
+        showRecordGroup(group);
+        body.querySelector<HTMLButtonElement>(`[data-pet-record-group="${group}"]`)?.focus();
+      });
+      button.addEventListener("keydown", event => {
+        const delta = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+        if (!delta) return;
+        event.preventDefault();
+        buttons[(index + delta + buttons.length) % buttons.length].focus();
       });
     });
-  };
-
-  // Collapse/expand without a repaint, so open document entries stay open and
-  // the state stays in petRecordsTocOpen for the next render.
-  const bindRecordTocToggle = (): void => {
-    body.querySelectorAll<HTMLButtonElement>("[data-pet-record-toc-toggle]").forEach(button => {
-      button.addEventListener("click", () => {
-        const open = !(petRecordsTocOpen ?? true);
-        petRecordsTocOpen = open;
-        body.querySelector<HTMLElement>(".pet-records")?.classList.toggle("toc-collapsed", !open);
-        body.querySelectorAll<HTMLButtonElement>("[data-pet-record-toc-toggle]").forEach(toggle => {
-          toggle.setAttribute("aria-expanded", String(open));
-          toggle.textContent = t(open ? "petWorkbench.recordsTocCollapse" : "petWorkbench.recordsTocExpand");
+    for (const field of ["file", "date"] as const) {
+      body.querySelectorAll<HTMLButtonElement>(`[data-pet-record-${field}]`).forEach(button => {
+        button.addEventListener("click", () => {
+          const key = button.getAttribute("data-pet-record-" + field) ?? "";
+          if (field === "file") recordFile = key;
+          else recordDate = key;
+          renderTab();
+          body.querySelector<HTMLButtonElement>(`[data-pet-record-${field}][aria-pressed="true"]`)?.focus();
         });
       });
-    });
+    }
   };
 
   const bindPetWatchActions = () => {
@@ -10693,7 +10717,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
           await load();
         } catch (error) {
           button.disabled = false;
-          body.insertAdjacentHTML("afterbegin", `<div class="field-help">${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
+          body.insertAdjacentHTML("afterbegin", `<div class="field-help" data-i18n-ignore>${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
         }
       });
     });
@@ -10707,7 +10731,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
           await load();
         } catch (error) {
           button.disabled = false;
-          body.insertAdjacentHTML("afterbegin", `<div class="field-help">${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
+          body.insertAdjacentHTML("afterbegin", `<div class="field-help" data-i18n-ignore>${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
         }
       });
     });
@@ -10722,7 +10746,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
           await load();
         } catch (error) {
           button.disabled = false;
-          body.insertAdjacentHTML("afterbegin", `<div class="field-help">${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
+          body.insertAdjacentHTML("afterbegin", `<div class="field-help" data-i18n-ignore>${escapeHTML(error instanceof Error ? error.message : String(error))}</div>`);
         }
       });
     });
@@ -10734,7 +10758,9 @@ async function bindPetWorkbenchPage(): Promise<void> {
     void load();
   });
   tabs.forEach(tab => tab.addEventListener("click", () => {
+    const wasRecords = active === "records";
     active = mapPetWorkbenchTab(tab.dataset.petWorkbenchTab);
+    if (wasRecords || active === "records") writeWorkbenchHash();
     petWorkbenchTab = active;
     closePetWorkbenchDialogs();
     if (binding) binding.tab = active;

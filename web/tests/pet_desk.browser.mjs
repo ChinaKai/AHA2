@@ -288,13 +288,57 @@ const longProgress = {
     lines: Array.from({length: 8}, (_, i) => progressLine(String(i), longText, i === 7 ? "owner" : "other", longText, longText, longText, longText)),
   })],
 };
+const phase7Core = [
+  {name:"identity.md",content:"# 身份\n\n我是 AHA 的宠物，负责协助巡检和跟进任务。"},
+  {name:"principles.md",content:"# 做事准则\n\n" + "遇到卡点先保留证据，下一轮沿着已有结果继续。\n".repeat(180)},
+  {name:"changes.md",content:"# 变更\n\n2026-11-26 记录新的巡检原则。"},
+  {name:"loops.md",content:"# 未闭环\n\n- waiting | 等现场回传日志 | 明天再问"},
+  {name:"agenda.md",content:"# 议程\n\n- next | 核对下周发布计划 | 看评审记录"},
+];
+const phase7Log = Array.from({length:26},(_,i)=>({
+  date: "2026-11-" + String(26-i).padStart(2,"0"),
+  content: "# 工作记录\n\n跟进 BulbCam 上板验收和宠物工作台。" + (i ? "" : "\n\n当日工作证据。"),
+}));
+const phase7Approvals = Array.from({length:60}, (_, i)=>({
+  id:"phase7-"+i, task_id:"task_pet", kind:i%9===7?"idea":"owner_decision",
+  title: [
+    "task-276 PC 实播归属：本方接原片还是合作方本地验",
+    "task-276：容量误报与 record_fault 调试",
+    "task-276 V2 收口：安排现场验证窗口？",
+    "task-276：5166 停在 debug 模式，需现场清 .debug_flag",
+    "task-276：实板验收怎么走", "测试审批，看概览效果",
+  ][i%6], summary:"验证消息", risk:i%4===3?"medium":"low",
+  status:i%10===9?"pending":i%6===2?"rejected":i%6===5?"cancelled":"approved",
+  decision_reason:i%3===0?"按建议：本方接原片":"",
+  created_at:minutesAgo(120+i*30), resolved_at:i%10===9?"":minutesAgo(100+i*30),
+}));
+const phase7Watches = [
+  {task_id:"t-813",code:"task-813",title:"很长的任务标题 record_fault ".repeat(30), status:"waiting_user",watched:true,ignored:false,updated_at:minutesAgo(17),created_at:minutesAgo(100),reason:"manual"},
+  {task_id:"t-276",code:"task-276",title:"BulbCam 录像问题",status:"waiting_user",watched:false,ignored:true,updated_at:minutesAgo(4),created_at:minutesAgo(110),reason:"manual"},
+];
+const phase7Desk = {...progressDesk, recent: Array.from({length:12},(_,i)=>({
+  task_id:"recent-"+i,task_code:"task-"+(801+i),title:i===0?"很长的最近活动标题 "+"long_".repeat(80):"较新的工作 "+i,
+  watched:false,status:"waiting_user",last_active:minutesAgo(30+i),
+})),recent_total:12};
 const bootstrap = `
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const params = new URLSearchParams(location.search);
+const phase7 = params.get("phase7");
+const phase7Empty = phase7 === "empty";
+const phase7Assistant = {id:"assistant",character:"gugugaga",name:"AHA",nickname:"AHA",pet_enabled:true,enabled:true,
+  pet_idle_minutes:5,pet_hourly_limit:6,pet_free_daily_turns:3,pet_quiet_enabled:true,pet_quiet_start:23,pet_quiet_end:8,
+  pet_allow_view_tasks:true,pet_allow_message_tasks:true,pet_allow_delegate_answers:true,pet_allow_create_tasks:true,
+  pet_allow_manage_knowledge:true,pet_allow_manage_channels:true};
+window.__settingsWrites = [];
+window.__brainCalls = 0;
+window.__resetWrites = [];
+const phase7Approvals = ${JSON.stringify(phase7Approvals)};
+
 const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}};
 const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
+if (phase7) window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
 const weekInsights = params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
   layoutDesks[params.get("desk")] ? ${JSON.stringify(ownerInsights)} : ${JSON.stringify(insights)};
 window.__workbenchQueries = [];
@@ -349,9 +393,29 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: params.get("language") || "en-US"}});
   if (path === "/api/v1/system") return json({system: {web_version: "test", version: "test", started_at: new Date().toISOString()}});
+  if (phase7 && path === "/api/v1/assistant") return json({
+    assistant:phase7Assistant,messages:[],models:[],tools:[],pet_model_source:"official",
+    pet_model_label:"gpt-6.2-sol",pet_wire_model:"gpt-6.2-sol",pet_model_available:true,pet_last_brain_at:"2026-11-26T21:16:00Z",
+  });
+  if (phase7 && path === "/api/v1/pet/settings") {
+    if (window.__settingsFailure) return json({ok:false,message:"Settings rejected"},400);
+    const values=JSON.parse(init.body);
+    window.__settingsWrites.push(values);
+    for (const [key,value] of Object.entries(values)) phase7Assistant[key.startsWith("allow_") || /^(idle_minutes|hourly_limit|quiet_|free_daily_turns)/.test(key) || key === "enabled" ? "pet_"+key : key] = value;
+    return json({ok:true,assistant:phase7Assistant,models:[],pet_model_source:"official",pet_model_label:"gpt-6.2-sol",pet_wire_model:"gpt-6.2-sol"});
+  }
+  if (phase7 && path === "/api/v1/pet/brain") {
+    window.__brainCalls++;
+    return json({ok:true,say:"巡检完成",actions:[]});
+  }
+  if (phase7 && path === "/api/v1/pet/reset") {
+    window.__resetWrites.push(JSON.parse(init.body));
+    return json({ok:true,result:{}});
+  }
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/pet/approvals/pending-count") return json({ok: true, pending: 2});
   if (path.startsWith("/api/v1/pet/workbench/core/") && (init.method || "GET").toUpperCase() === "PUT") {
+    if (window.__docFailure) return json({ok:false,message:"Document save rejected"},400);
     window.__savedDocs = [...(window.__savedDocs || []), decodeURIComponent(path.split("/").pop())];
     return json({ok: true});
   }
@@ -395,6 +459,7 @@ window.fetch = async (input, init = {}) => {
       (window.__recordsSignals ||= []).push(init.signal);
       await new Promise(resolve => (window.__recordsWaiters ||= []).push(resolve));
     }
+    if (phase7Empty) return json({ok:true,insights:{correction_history:[],ledgers:[],knowledge:{entries:0,pending:0,pending_items:[]}}});
     return json({ok: true, insights: {...${JSON.stringify(insights)}, ...window.__recordsData}});
   }
   if (path === "/api/v1/pet/workbench/insights") {
@@ -410,6 +475,19 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/pet/workbench") {
     const limit = Number(url.searchParams.get("approval_limit") || 50);
     window.__workbenchQueries.push(limit);
+    if (phase7 === "fail") return json({ok:false,message:"Workbench unavailable"},400);
+    if (phase7 === "loading") await new Promise(() => {});
+    if (phase7) {
+      const approvals = phase7Empty ? [] : phase7Approvals.slice(0,limit);
+      const log = phase7Empty ? [] : ${JSON.stringify(phase7Log)};
+      if (phase7 === "paging" && Number(url.searchParams.get("worklog_limit")) > 30) {
+        for (let i=1;i<=5;i++) log.push({date:"2026-10-0"+i,content:"Earlier log"});
+      }
+
+      return json({ok:true,core:phase7Empty ? [] : ${JSON.stringify(phase7Core)},worklog:log,
+        worklog_total:phase7 === "paging" ? 31 : log.length,desk:window.__desk,approvals,approval_total:phase7Empty?0:60,
+        watches:phase7Empty?[]:${JSON.stringify(phase7Watches)},channels:[],updated_at:new Date().toISOString()});
+    }
     if (window.__workbenchFailAfter && window.__workbenchQueries.length > 1) return json({ok: false, error: "workbench_refresh_failed"}, 500);
     const history = params.get("history") === "1";
     const approvals = window.__decide ? window.__decideApprovals.filter(item => !recommend || item.id !== "d-recommended-high").slice(0, limit) : history ? historyApprovals.slice(0, limit) : limit >= 200 ? allApprovals : pageApprovals;
@@ -661,11 +739,12 @@ try {
 
   // Item 12: after a repaint (tab round trip) the desk buttons still work.
   await page.click('[data-pet-workbench-tab="records"]');
+  await page.locator('[data-pet-record-group="approvals"]').click();
   await page.waitForSelector("#pet-record-approvals [data-pet-approval-filters-open]");
   await backToOverview(page);
   await body.locator("#pet-desk-pet [data-pet-overview-jump=\"records\"]").click();
   await page.waitForSelector('[data-pet-workbench-tab="records"].active');
-  await body.locator(".pet-records").waitFor();
+  await body.locator("#pet-record-promises").waitFor();
   await backToOverview(page);
 
   // A channel row jumps to the channel cards.
@@ -770,12 +849,11 @@ try {
   await historyPage.waitForSelector("#pet-workbench-body .pet-desk", {timeout: 20000});
   assert.deepEqual(await historyPage.locator("[data-pet-workbench-tab]").evaluateAll(tabs => tabs.map(tab => tab.dataset.petWorkbenchTab)), ["overview", "records", "settings"]);
   await historyPage.click('[data-pet-workbench-tab="records"]');
+  await historyPage.locator('[data-pet-record-group="approvals"]').click();
   const history = historyPage.locator("#pet-record-approvals");
   await history.locator("[data-pet-approval-open]").first().waitFor({timeout: 15000});
-  assert.ok(await historyPage.evaluate(() => {
-    const corrections = document.getElementById("pet-record-corrections").getBoundingClientRect().top;
-    return corrections < document.getElementById("pet-record-approvals").getBoundingClientRect().top;
-  }), "approval history follows the corrections");
+  assert.equal(await historyPage.locator(".pet-record-section").count(), 1);
+  assert.equal(await history.locator("thead th").count(), 7);
   assert.match(await history.locator(".pet-record-intro").innerText(), /Pending ones are on the overview under “For you”/);
   const historyIDs = () => history.locator("[data-pet-approval-open]").evaluateAll(rows => rows.map(row => row.dataset.petApprovalOpen));
   // Ten per page, every status, newest first: a resolved row by when it was
@@ -940,26 +1018,20 @@ try {
   await livePage.evaluate(() => window.dispatchEvent(new Event("focus")));
   await livePage.clock.runFor(4000);
   await livePage.waitForFunction(base => window.__workbenchQueries.length > base, before);
-  // Elapsed labels move on their own every 30 seconds without a read. The
-  // fake clock moves Date.now, so after ten minutes "waited 1 h 30 min" is
-  // "waited 1 h 40 min" before any request.
-  // Mark the node: a repaint would replace it, so a still-marked node with a
-  // new text was updated in place by the tick, not by a read.
+  // Elapsed labels tick in place. Reconnect just before measuring so the
+  // next one-minute poll cannot replace the element in our 31-second window.
   const firstWait = livePage.locator("#pet-desk-needs .pet-desk-elapsed").first();
   const waitedBefore = await firstWait.innerText();
-  await firstWait.evaluate(el => { el.dataset.probe = "kept"; });
   await livePage.clock.runFor(10 * 60_000);
-  const after = await livePage.evaluate(() => {
-    const node = document.querySelector('#pet-desk-needs .pet-desk-elapsed[data-probe="kept"]');
-    return node ? node.textContent : null;
-  });
-  // Ten minutes include polls that repaint; check the tick on a fresh mark.
-  await firstWait.evaluate(el => { el.dataset.probe = "tick"; });
-  const textAtMark = await firstWait.innerText();
+  assert.notEqual(await firstWait.innerText(), waitedBefore);
+  await firstWait.evaluate(el => { el.dataset.probe = "old"; });
+  await livePage.evaluate(() => window.__reopen());
+  await livePage.clock.runFor(4000);
+  await livePage.waitForFunction(() => !document.querySelector('[data-probe="old"]'));
+  await firstWait.evaluate(el => { el.dataset.probe = "tick"; el.textContent = "Tick pending"; });
   await livePage.clock.runFor(31_000);
-  const ticked = await livePage.evaluate(() => document.querySelector('#pet-desk-needs .pet-desk-elapsed[data-probe="tick"]')?.textContent ?? null);
-  assert.ok(after !== null || ticked !== null, "an elapsed label was updated in place at least once");
-  assert.notEqual(textAtMark, waitedBefore, `ten minutes later the label moved (${waitedBefore} -> ${textAtMark})`);
+  const ticked = await livePage.evaluate(() => document.querySelector('.pet-desk-elapsed[data-probe="tick"]')?.textContent ?? null);
+  assert.ok(ticked && ticked !== "Tick pending", "the tick updates the existing node without a repaint");
   // The records and settings tabs do not refresh on a timer.
   await livePage.click('[data-pet-workbench-tab="settings"]');
   await livePage.waitForSelector("#pet-settings-host");
@@ -1196,87 +1268,72 @@ try {
   assert.equal(await approveRecommendation(recommended).innerText(), "按建议办：" + recommendationValue);
   await recommendedPage.close();
 
-  // Step three, items 9-11: the records tab.
-  await openOverview(page);
-  await page.click('[data-pet-workbench-tab="records"]');
-  await body.locator(".pet-records").waitFor({timeout: 15000});
-  const groups = await page.evaluate(() => [...document.querySelectorAll("#pet-workbench-body .pet-record-section")].map(section => [section.id, section.querySelector("h3")?.textContent, Boolean(section.querySelector(".pet-record-intro")?.textContent.trim())]));
-  assert.deepEqual(groups, [
-    ["pet-record-judgment", "Who it is and how it judges", true],
-    ["pet-record-corrections", "Your corrections", true],
-    ["pet-record-approvals", "Approval history", true],
-    ["pet-record-promises", "What it promised", true],
-    ["pet-record-worklog", "What it did", true],
-  ]);
-  await body.locator(".pet-record-correction").first().waitFor({timeout: 15000});
+  // Grouped Records still show the contents and reuse the existing readers.
+  const group = (key, target = page) => target.locator('[data-pet-record-group="' + key + '"]').click();
+  const openRecords = async (query = "") => {
+    await openOverview(page, query);
+    await page.click('[data-pet-workbench-tab="records"]');
+    await body.locator(".pet-records").waitFor();
+  };
+  await openRecords();
+  assert.deepEqual(await body.locator("[data-pet-record-group]").evaluateAll(buttons => buttons.map(button => button.dataset.petRecordGroup)),
+    ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"]);
+  assert.equal(await body.locator(".pet-record-section").count(), 1);
+  assert.equal(await page.evaluate(() => window.__recordsReads || 0), 0);
+  await group("corrections");
+  await body.locator(".pet-record-correction").first().waitFor();
   assert.deepEqual(await body.locator(".pet-record-correction-state").allInnerTexts(), ["Not absorbed yet", "In its principles", "Expired"]);
   assert.match(await body.locator(".pet-record-correction").first().innerText(), /删除工作区 X[\s\S]*这个还要留着对比/);
+  await group("promises");
   assert.match(await body.locator('[data-pet-ledger-counts="loops.md"]').innerText(), /open 2 · waiting 1/);
   assert.match(await body.locator('[data-pet-ledger-counts="agenda.md"]').innerText(), /next 1/);
-  assert.match(await body.locator("[data-pet-record-knowledge]").innerText(), /Knowledge: 42 entries · 2 to revise · 7 helped \(the new knowledge base does not keep this count\)/);
-  assert.equal(await body.locator("[data-pet-knowledge-link]").getAttribute("href"), "#knowledge?doc=k-1&scope=project&project=p-1");
-  // English only (titles and notes are content, marked data-i18n-ignore).
-  assert.deepEqual(await untranslated(page).then(items => items.filter(text => !/^(identity|principles|loops|agenda)$/.test(text) && text !== "做了一件事")), []);
-  // The table of contents follows the groups and still jumps.
-  const tocTargets = await page.evaluate(() => [...document.querySelectorAll("#pet-record-toc-nav [data-pet-record-goto]")].map(button => button.dataset.petRecordGoto));
-  assert.deepEqual(tocTargets.filter(target => !target.startsWith("pet-record-core-") && !target.startsWith("pet-record-worklog-")),
-    ["pet-record-judgment", "pet-record-corrections", "pet-record-approvals", "pet-record-promises", "pet-record-worklog"]);
-  await body.locator('#pet-record-toc-nav [data-pet-record-goto="pet-record-promises"]').click();
-  // The edit button on a document in a regrouped section still edits and saves it.
-  // agenda.md is the fourth core document in the response (index 3); its id
-  // stays put whichever group it renders in. The edit button that carries the
-  // name is removed once the editor opens, so select by id.
-  const agenda = body.locator("#pet-record-promises #pet-record-core-3");
-  assert.equal(await agenda.locator('[data-pet-doc-name="agenda.md"]').count(), 1);
+  const agenda = body.locator(".pet-record-document").filter({has: page.getByRole("heading",{name:"agenda.md",exact:true})});
   await agenda.locator("[data-pet-doc-edit]").click();
   await agenda.locator("textarea").fill("新的议程");
   await agenda.locator("button.primary").click();
-  await page.waitForFunction(() => (window.__savedDocs || []).includes("agenda.md"), null, {timeout: 15000});
-  // The knowledge link opens the knowledge page.
+  await page.waitForFunction(() => (window.__savedDocs || []).includes("agenda.md"));
+  await body.locator('[data-pet-doc-name="agenda.md"]').waitFor();
+  await group("knowledge");
+  await body.locator("[data-pet-knowledge-link]").waitFor();
+  assert.match(await body.locator("[data-pet-record-knowledge]").innerText(), /Knowledge: 42 entries · 2 to revise · 7 helped/);
+  assert.equal(await body.locator("[data-pet-knowledge-link]").getAttribute("href"), "#knowledge?doc=k-1&scope=project&project=p-1");
+  assert.deepEqual(await untranslated(page), []);
   await body.locator("[data-pet-knowledge-link]").click();
-  await page.waitForSelector(".pet-workbench-page", {state: "detached", timeout: 15000});
-  assert.match(await page.evaluate(() => location.hash), /^#knowledge/);
+  await page.waitForSelector(".pet-workbench-page", {state: "detached"});
+  assert.match(new URL(page.url()).hash, /^#knowledge/);
 
-  // A failed records read: the line and the corrections say so, the documents
-  // still render and their edit buttons still exist.
-  await openOverview(page, "?records=fail");
-  await page.click('[data-pet-workbench-tab="records"]');
-  await page.waitForFunction(() => document.querySelector("[data-pet-record-knowledge]")?.textContent.includes("not available"), null, {timeout: 15000});
-  assert.match(await body.locator("[data-pet-record-corrections]").innerText(), /Corrections are not available right now\./);
-  assert.equal(await body.locator("#pet-record-judgment [data-pet-doc-edit]").count(), 2);
-  assert.equal(await body.locator(".pet-record-ledger-counts").count(), 0, "no counts without data");
-  assert.deepEqual(await untranslated(page).then(items => items.filter(text => !/^(identity|principles|loops|agenda)$/.test(text) && text !== "做了一件事")), []);
+  await openRecords("?records=fail");
+  await group("knowledge");
+  await body.getByText("Knowledge health is not available right now.").waitFor();
+  await group("corrections");
+  await body.getByText("Corrections are not available right now.").waitFor();
+  await group("promises");
+  await body.getByText("Status counts are not available right now.").first().waitFor();
+  assert.equal(await body.locator("[data-pet-doc-edit]").count(), 2);
+  assert.deepEqual(await untranslated(page), []);
 
-  // No corrections yet: the empty state.
-  await openOverview(page, "?corrections=none");
-  await page.click('[data-pet-workbench-tab="records"]');
-  await page.waitForFunction(() => document.querySelector("[data-pet-record-corrections]")?.textContent.includes("You have not corrected"), null, {timeout: 15000});
+  await openRecords("?corrections=none");
+  await group("corrections");
+  await body.getByText("You have not corrected the pet yet.").waitFor();
 
-  // The records read happens only on the records tab, once per page, and a
-  // tab switch while it is in flight aborts it.
-  await openOverview(page);
-  await body.locator("#pet-desk-insights .pet-desk-insights-list").waitFor({timeout: 15000});
-  assert.equal(await page.evaluate(() => window.__recordsReads || 0), 0, "the overview never asks for records data");
-  await page.click('[data-pet-workbench-tab="records"]');
-  await body.locator(".pet-record-correction").first().waitFor({timeout: 15000});
-  // Overview and back repaints the tab without a reload: the result is reused.
+  await openRecords();
+  await group("corrections");
+  await body.locator(".pet-record-correction").first().waitFor();
   await page.click('[data-pet-workbench-tab="overview"]');
   await page.click('[data-pet-workbench-tab="records"]');
-  assert.equal(await body.locator(".pet-record-correction").count(), 3, "repaint fills from the cached result at once");
+  assert.equal(await body.locator(".pet-record-correction").count(), 3);
   await page.waitForTimeout(300);
-  assert.equal(await page.evaluate(() => window.__recordsReads), 1, "a finished records read is reused");
+  assert.equal(await page.evaluate(() => window.__recordsReads), 1);
 
-  // Leaving the records tab while its read is in flight aborts it, and the
-  // late answer never writes into the page.
-  await openOverview(page, "?records=slow");
-  await page.click('[data-pet-workbench-tab="records"]');
+  await openRecords("?records=slow");
+  await group("corrections");
   await page.waitForFunction(() => (window.__recordsSignals || []).length === 1);
   await page.click('[data-pet-workbench-tab="overview"]');
-  assert.equal(await page.evaluate(() => window.__recordsSignals[0].aborted), true, "leaving records aborts its read");
+  assert.equal(await page.evaluate(() => window.__recordsSignals[0].aborted), true);
   await page.evaluate(() => { for (const resolve of window.__recordsWaiters.splice(0)) resolve(); });
   await page.waitForTimeout(200);
-  assert.equal(await body.locator(".pet-desk").count(), 1, "the overview is untouched by the late answer");
-  assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
+  assert.equal(await body.locator(".pet-desk").count(), 1);
+  assert.deepEqual(errors, [], "page errors: " + errors.join(" | "));
 
   // Layout (owner, 2026-11-26): on a wide screen the overview is one board
   // that fills the viewport. Neither the document nor the workspace scrolls;
@@ -1649,8 +1706,9 @@ try {
   // Chinese records page.
   await openOverview(page, "?language=zh-CN");
   await page.click('[data-pet-workbench-tab="records"]');
+  await group("corrections");
   await body.locator(".pet-record-correction").first().waitFor({timeout: 15000});
-  assert.deepEqual(await body.locator(".pet-record-section h3").allInnerTexts(), ["它是谁、怎么判断", "你的纠正", "审批记录", "它答应的事", "它做过的事"]);
+  assert.deepEqual(await body.locator(".pet-record-section h3").allInnerTexts(), ["你的纠正"]);
   assert.deepEqual(await body.locator(".pet-record-correction-state").allInnerTexts(), ["还没消化", "已写进原则", "已过期"]);
 
   const progress = await browser.newPage({viewport: {width: 1920, height: 912}, locale: "en-US"});
@@ -1749,7 +1807,7 @@ try {
   await progress.locator('[data-pet-workbench-tab="records"]').click();
   await progress.locator("#pet-record-tasks").waitFor();
   assert.equal(await progress.locator(".pet-record-section h3").first().innerText(), "Tasks");
-  assert.equal(await progress.locator('#pet-record-toc-nav [data-pet-record-goto]').first().getAttribute("data-pet-record-goto"), "pet-record-tasks");
+  assert.equal(await progress.locator('#pet-record-toc-nav [data-pet-record-group]').first().getAttribute("data-pet-record-group"), "tasks");
   assert.equal(await progress.locator("#pet-record-tasks .pet-follow-list").count(), 3);
   await progress.locator('#pet-record-tasks [data-pet-watch-follow][data-pet-watch-task="t-801"]').click();
   await progress.waitForFunction(() => window.__watchWrites?.some(([method,id]) => method === "POST" && id === "t-801"));
@@ -1778,6 +1836,225 @@ try {
   }
   await progress.close();
 
+  // Step seven covers the selected pane, deep links, the reused settings form,
+  // and scroll geometry with content that exceeds a viewport.
+  const phasePage = await browser.newPage({viewport:{width:1920,height:912},locale:"en-US"});
+  phasePage.on("pageerror", error => errors.push(error.message));
+  const phaseGroups = ["tasks","approvals","corrections","judgment","promises","worklog","knowledge"];
+  const phaseURL = (mode, hash, language = "en-US") => url + "/?phase7=" + mode + "&language=" + language + "#" + hash;
+  const route = group => "pet-workbench?tab=records&group=" + group;
+  const phaseGroup = async key => {
+    await phasePage.locator('[data-pet-record-group="' + key + '"]').click();
+    await phasePage.locator("#pet-record-" + key).waitFor();
+  };
+  await phasePage.goto(phaseURL("big", route("tasks")), {waitUntil:"domcontentloaded"});
+  await phasePage.locator("#pet-record-tasks").waitFor();
+  assert.equal(await phasePage.locator("[data-pet-record-count]").count(), 7);
+  await phasePage.locator('[data-pet-record-group="tasks"]').focus();
+  await phasePage.keyboard.press("ArrowDown");
+  assert.equal(await phasePage.locator('[data-pet-record-group="approvals"]:focus').count(), 1);
+  await phasePage.keyboard.press("Enter");
+  await phasePage.locator("#pet-record-approvals").waitFor();
+  assert.equal(new URL(phasePage.url()).hash, "#" + route("approvals"));
+  await phasePage.reload();
+  await phasePage.locator("#pet-record-approvals").waitFor();
+  await phaseGroup("judgment");
+  await phasePage.goBack();
+  await phasePage.locator("#pet-record-approvals").waitFor();
+  await phasePage.goForward();
+  await phasePage.locator("#pet-record-judgment").waitFor();
+  for (const old of ["approvals","ideas"]) {
+    await phasePage.goto(phaseURL("big", "pet-workbench?tab=" + old));
+    await phasePage.locator("#pet-record-approvals").waitFor();
+    assert.equal(new URL(phasePage.url()).hash, "#" + route("approvals"));
+  }
+  await phasePage.locator('[data-pet-approval-open="phase7-1"]').focus();
+  await phasePage.keyboard.press("Enter");
+  await phasePage.locator("dialog.pet-approval-detail-dialog[open]").waitFor();
+  await phasePage.keyboard.press("Escape");
+  await phasePage.locator("dialog.pet-approval-detail-dialog").waitFor({state:"detached"});
+  await phasePage.locator('[data-pet-record-approval-row]').first().locator("td").first().click();
+  await phasePage.locator("dialog.pet-approval-detail-dialog[open]").waitFor();
+  await phasePage.keyboard.press("Escape");
+  const rows = phasePage.locator(".pet-record-approval-table tbody tr");
+  assert.equal(await phasePage.locator(".pet-record-approval-table thead th").count(), 7);
+  assert.match(await rows.first().locator("td").nth(4).innerText(), /^20 min$/);
+  assert.doesNotMatch(await rows.first().locator("td").nth(4).innerText(), /waiting|waited/i);
+  assert.match(await rows.filter({has:phasePage.locator('[data-level="pending"]')}).first().locator("td").nth(4).innerText(), /waiting|waited/i);
+  const mixed = rows.filter({hasText:"record_fault"}).first().locator("th");
+  assert.equal(await mixed.evaluate(el => getComputedStyle(el).textTransform), "none");
+  assert.equal(await mixed.evaluate(el => getComputedStyle(el).fontSize), "14px");
+  assert.equal(await mixed.locator("button").evaluate(el => getComputedStyle(el).textAlign), "start");
+  assert.match(await mixed.innerText(), /record_fault/);
+  for (const total of [20,30,40,50,60]) {
+    await phasePage.locator('[data-pet-load-more="approval"]').click();
+    await phasePage.waitForFunction(n => document.querySelectorAll(".pet-record-approval-table tbody tr").length === n,total);
+  }
+  await phaseGroup("judgment");
+  const principle = phasePage.locator('[data-pet-record-file="principles.md"]');
+  await principle.focus();
+  await phasePage.keyboard.press("Enter");
+  assert.equal(await principle.getAttribute("aria-pressed"), "true");
+  const editor = phasePage.locator(".pet-record-document");
+  await editor.locator("[data-pet-doc-edit]").click();
+  await editor.locator("textarea").fill("temporary note");
+  await phasePage.evaluate(() => window.__docFailure = true);
+  await editor.locator("button.primary").click();
+  await editor.getByText("Document save rejected").waitFor();
+  await editor.getByRole("button",{name:"Cancel",exact:true}).click();
+  assert.match(await editor.locator("pre").innerText(), /做事准则/);
+  await phasePage.evaluate(() => window.__docFailure = false);
+  await editor.locator("[data-pet-doc-edit]").click();
+  await editor.locator("button.primary").click();
+  await phasePage.waitForFunction(() => window.__savedDocs?.includes("principles.md"));
+  await editor.locator("pre").waitFor();
+  await phaseGroup("worklog");
+  const date = phasePage.locator('[data-pet-record-date="2026-11-25"]');
+  await date.focus();
+  await phasePage.keyboard.press("Enter");
+  assert.equal(await date.getAttribute("aria-pressed"), "true");
+
+  const size = () => phasePage.evaluate(() => {
+    const doc = document.scrollingElement, space = document.querySelector(".workspace");
+    return [doc.scrollHeight-doc.clientHeight, doc.scrollWidth-doc.clientWidth, space.scrollHeight-space.clientHeight, space.scrollWidth-space.clientWidth];
+  });
+  const fullScreen = async (width,height,label) => {
+    const overflow = await size();
+    assert.ok(overflow.every(value => value <= 1), width + "x" + height + " " + label + " overflow " + overflow);
+  };
+  for (const [width,height] of [[1920,912],[1440,900],[1366,768],[1100,640]]) {
+    await phasePage.setViewportSize({width,height});
+    for (const key of phaseGroups) {
+      await phaseGroup(key);
+      if (key === "approvals") {
+        assert.equal(await rows.count(), 60);
+        const canScroll = await phasePage.locator(".pet-record-scroll").evaluate(el => {
+          el.scrollTop = 25;
+          const moved = el.scrollTop > 0;
+          el.scrollTop = 0;
+          return moved && el.scrollHeight > el.clientHeight;
+        });
+        assert.equal(canScroll, true, "approval pane owns its scrolling");
+      }
+      if (key === "judgment") await phasePage.locator('[data-pet-record-file="principles.md"]').click();
+      if (key === "worklog") assert.equal(await phasePage.locator("[data-pet-record-date]").count(), 26);
+      assert.equal(await phasePage.locator(".pet-record-section").count(), 1);
+      await fullScreen(width,height,key);
+    }
+    await phasePage.locator('[data-pet-workbench-tab="settings"]').click();
+    await phasePage.locator("#pet-settings-host #pet-enabled").waitFor();
+    assert.equal(await phasePage.locator(".pet-settings-column").count(), 3);
+    assert.equal(await phasePage.locator(".pet-settings-column section").count(), 6);
+    const firstCard = await phasePage.locator(".pet-settings-column section").first().boundingBox();
+    assert.ok(firstCard && firstCard.height < 170, "small cards keep their content height");
+    assert.equal(await phasePage.locator("#pet-settings-back").isVisible(), false);
+    await fullScreen(width,height,"settings");
+    const bar = await phasePage.locator(".assistant-settings-foot").boundingBox();
+    assert.ok(bar && bar.y + bar.height <= height, "save bar stays in viewport");
+    if (width === 1920) {
+      const cardBottom = await phasePage.locator(".pet-settings-column section")
+        .evaluateAll(cards => Math.max(...cards.map(card => card.getBoundingClientRect().bottom)));
+      assert.ok(bar.y - cardBottom < 24, "unused height stays below the save bar");
+    }
+    await phasePage.locator('[data-pet-workbench-tab="records"]').click();
+    await phasePage.locator(".pet-record-toc").waitFor();
+  }
+  await phasePage.setViewportSize({width:390,height:844});
+  await phaseGroup("approvals");
+  const narrow = await size();
+  assert.ok(narrow[0] > 0 || narrow[2] > 0, "the narrow view can page-scroll");
+  assert.ok(narrow[1] <= 1 && narrow[3] <= 1, "narrow approval table fits without overflow: " + narrow);
+  await phasePage.locator('[data-pet-workbench-tab="settings"]').click();
+  await phasePage.locator("#pet-settings-save").waitFor();
+  const narrowSettings = await size();
+  assert.ok((narrowSettings[0] > 0 || narrowSettings[2] > 0) && narrowSettings[1] <= 1 && narrowSettings[3] <= 1, "single-column phone settings fit: " + narrowSettings);
+  await phasePage.setViewportSize({width:1440,height:900});
+  const saveSettings = phasePage.locator("#pet-settings-save"), cancelSettings = phasePage.locator("#pet-settings-cancel");
+  await phasePage.waitForFunction(() => document.querySelector("#pet-idle-minutes")?.value === "5");
+  assert.equal(await saveSettings.isDisabled(), true);
+  assert.equal(await cancelSettings.isDisabled(), true);
+  assert.deepEqual(await phasePage.locator("#pet-settings-host [id^=pet-allow-]").evaluateAll(inputs => inputs.map(input => input.id)),
+    ["pet-allow-view-tasks","pet-allow-message-tasks","pet-allow-delegate-answers","pet-allow-create-tasks","pet-allow-create-workspaces",
+      "pet-allow-manage-models","pet-allow-manage-knowledge","pet-allow-manage-channels","pet-allow-manage-system"]);
+  for (const id of ["pet-enabled","pet-chat-model","pet-model-source-host","pet-idle-minutes","pet-hourly-limit","pet-free-daily-turns",
+    "pet-free-used","pet-quiet-enabled","pet-quiet-start","pet-quiet-end","pet-character-options","pet-brain-status","pet-brain-trigger","pet-reset-open"]) {
+    assert.equal(await phasePage.locator("#pet-settings-host #" + id).count(),1,id);
+  }
+  await phasePage.locator("#pet-quiet-enabled").focus();
+  await phasePage.keyboard.press("Space");
+  assert.equal(await phasePage.locator("#pet-quiet-start").isDisabled(), true);
+  await phasePage.keyboard.press("Space");
+  assert.equal(await phasePage.locator("#pet-quiet-start").isDisabled(), false);
+  await phasePage.locator("#pet-allow-message-tasks").uncheck();
+  assert.equal(await phasePage.locator("#pet-allow-delegate-answers").isDisabled(), true);
+  await phasePage.getByText("Turn on task messaging first.").waitFor();
+  await phasePage.locator("#pet-idle-minutes").fill("9");
+  assert.equal(await phasePage.locator("#pet-settings-draft").innerText(), "Unsaved changes: 2");
+  await cancelSettings.click();
+  assert.equal(await phasePage.locator("#pet-idle-minutes").inputValue(), "5");
+  assert.equal(await phasePage.locator("#pet-allow-message-tasks").isChecked(), true);
+  assert.equal(await phasePage.locator("#pet-allow-delegate-answers").isDisabled(), false);
+  await phasePage.locator("#pet-allow-delegate-answers").uncheck();
+  await phasePage.evaluate(() => window.__settingsFailure = true);
+  await saveSettings.click();
+  await phasePage.getByText("Settings rejected").waitFor();
+  assert.equal(await phasePage.locator("#pet-allow-delegate-answers").isChecked(), false);
+  await phasePage.evaluate(() => window.__settingsFailure = false);
+  await saveSettings.click();
+  await phasePage.getByText("Settings saved.").waitFor();
+  assert.equal(await phasePage.evaluate(() => window.__settingsWrites[0].allow_delegate_answers), false);
+  assert.equal(await saveSettings.isDisabled(), true);
+  await phasePage.locator("#pet-brain-trigger").click();
+  await phasePage.waitForFunction(() => window.__brainCalls > 0);
+  await phasePage.locator("#pet-reset-open").click();
+  assert.equal(await phasePage.locator("#pet-reset-execute").isDisabled(), true);
+  await phasePage.locator("#pet-reset-confirm").fill("重置宠物");
+  await phasePage.locator("#pet-reset-execute").click();
+  await phasePage.waitForFunction(() => window.__resetWrites.some(item => item.confirm === "重置宠物"));
+  await phasePage.goto(phaseURL("advanced", "pet-settings"), {waitUntil:"domcontentloaded"});
+  await phasePage.locator(".pet-settings-page #pet-settings-back").waitFor();
+  await phasePage.locator(".pet-settings-page #pet-settings-back").click();
+  await phasePage.locator(".pet-settings-page").waitFor({state:"detached"});
+
+  for (const key of phaseGroups) {
+    await phasePage.goto(phaseURL("loading", route(key)), {waitUntil:"domcontentloaded"});
+    await phasePage.locator("#pet-workbench-body").getByText("Loading…",{exact:true}).waitFor();
+    await phasePage.goto(phaseURL("fail", route(key)), {waitUntil:"domcontentloaded"});
+    await phasePage.locator("[data-pet-workbench-retry]").waitFor();
+    await phasePage.goto(phaseURL("empty", route(key)), {waitUntil:"domcontentloaded"});
+    await phasePage.locator("#pet-record-" + key).waitFor();
+    assert.equal(await phasePage.locator(".pet-record-section").count(),1);
+    for (const empty of ({
+      tasks:["No watched tasks"],approvals:["No approvals yet"],corrections:["You have not corrected"],
+      judgment:["No core"],promises:["No core"],worklog:["No work"],knowledge:["No entries need revision"],
+    })[key]) {
+      await phasePage.locator(".pet-record-scroll").getByText(new RegExp(empty,"i")).first().waitFor();
+    }
+  }
+
+  await phasePage.goto(phaseURL("paging", route("worklog")), {waitUntil:"domcontentloaded"});
+  await phasePage.locator('[data-pet-load-more="worklog"]').click();
+  await phasePage.waitForFunction(() => document.querySelectorAll("[data-pet-record-date]").length === 31);
+
+  const recordShots = process.env.AHA_PET_RECORDS_SCREENSHOT_DIR;
+  if (recordShots) {
+    await mkdir(recordShots,{recursive:true});
+    const snap = async (width,height,key) => {
+      await phasePage.setViewportSize({width,height});
+      await phasePage.goto(phaseURL("big", key === "settings" ? "pet-workbench?tab=settings" : route(key), "zh-CN"), {waitUntil:"domcontentloaded"});
+      await phasePage.locator(key === "settings" ? "#pet-settings-save" : ("#pet-record-" + key)).waitFor();
+      if (key === "corrections") await phasePage.locator(".pet-record-correction").first().waitFor();
+      if (key === "knowledge") await phasePage.locator("[data-pet-knowledge-link]").first().waitFor();
+      if (key === "promises") await phasePage.locator(".pet-record-ledger-counts").first().waitFor();
+      if (key === "approvals") await phasePage.locator(".pet-record-approval-table").waitFor();
+      if (key === "settings") await phasePage.locator("#pet-idle-minutes").fill("6");
+      await phasePage.evaluate(() => document.fonts.ready);
+      await phasePage.screenshot({path:resolve(recordShots,key+"-"+width+"x"+height+".png")});
+    };
+    for (const key of [...phaseGroups,"settings"]) await snap(1920,912,key);
+    for (const key of ["approvals","settings"]) await snap(1100,640,key);
+  }
+  await phasePage.close();
   assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
   console.log("pet desk browser checks passed");
 } finally {

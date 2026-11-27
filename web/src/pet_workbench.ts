@@ -437,6 +437,19 @@ export function petWorkbenchTabAnchor(value: unknown): string {
   }
 }
 
+export const PET_RECORD_GROUPS = ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"] as const;
+export type PetRecordGroup = typeof PET_RECORD_GROUPS[number];
+
+export function petRecordGroupFor(value: unknown): PetRecordGroup {
+  if (value === "ideas") return "approvals";
+  if (value === "core") return "judgment";
+  return PET_RECORD_GROUPS.includes(value as PetRecordGroup) ? value as PetRecordGroup : "tasks";
+}
+
+export function petWorkbenchHash(tab: PetWorkbenchTab, group: PetRecordGroup): string {
+  return `#pet-workbench?tab=${tab}${tab === "records" ? "&group=" + group : ""}`;
+}
+
 // The two intents an entry point can have. Handling pending approvals goes
 // to the overview (its "for you" list); looking at past decisions goes to the
 // records tab's approval history.

@@ -1,5 +1,5 @@
 import {api} from "./api.js";
-import {t} from "./i18n.js";
+import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import {computeSpeechBubblePlacement} from "./pet_bubble.js";
 import {isPetNoCharacter, PET_NO_CHARACTER, shouldRenderPetAvatar} from "./pet_character.js";
@@ -232,8 +232,17 @@ export function mountAssistant(): void {
           <button id="assistant-settings-close" class="icon-button" type="button" aria-label="关闭宠物设置">×</button>
         </header>
         <div class="assistant-settings-body">
-          <label class="assistant-settings-switch"><input type="checkbox" id="pet-enabled" aria-describedby="pet-enabled-details"><span><b id="pet-enabled-label"></b><small id="pet-enabled-details"></small></span></label>
-          <section><h3>自主行为</h3>
+          <div class="pet-settings-column">
+            <section><h3>${t("pet.settings.pet")}</h3><label class="assistant-settings-switch"><input type="checkbox" id="pet-enabled" aria-describedby="pet-enabled-details"><span><b id="pet-enabled-label"></b><small id="pet-enabled-details"></small></span></label></section>
+            <section><h3>形象</h3><div id="pet-character-options" class="pet-character-options"></div></section>
+          <section><h3>模型</h3>
+            <label class="assistant-settings-field">助手聊天模型<input id="pet-chat-model" type="text" readonly aria-describedby="pet-chat-model-help"></label>
+            <div id="pet-model-source-host"></div>
+            <p class="assistant-settings-note" id="pet-chat-model-help">聊天和自主行为使用同一个模型；下面的「模型来源 / 模型账号」是唯一修改入口。不可用来源不会回退。</p>
+          </section>
+          </div>
+          <div class="pet-settings-column">
+            <section><h3>${t("pet.settings.inspect")}</h3>
             <div class="pet-budget-grid">
               <label class="assistant-settings-field">空闲触发（分钟，最低 5 分钟复盘）<input id="pet-idle-minutes" type="number" min="1" max="120"></label>
               <label class="assistant-settings-field">每小时上限（次，0=不限）<input id="pet-hourly-limit" type="number" min="0" max="60"></label>
@@ -242,33 +251,33 @@ export function mountAssistant(): void {
               <label class="assistant-settings-field">免打扰开始（点）<input id="pet-quiet-start" type="number" min="0" max="23"></label>
               <label class="assistant-settings-field">免打扰结束（点）<input id="pet-quiet-end" type="number" min="0" max="23"></label>
             </div>
+            <div class="pet-settings-inspect"><button type="button" id="pet-brain-trigger" class="assistant-settings-trigger">${t("pet.settings.inspectNow")}</button>
+            <p id="pet-brain-status" class="assistant-settings-note" role="status">正在读取…</p>
+            <p id="pet-settings-sweep" data-i18n-ignore class="assistant-settings-note" hidden></p></div>
+            </section>
+          <section class="assistant-settings-danger"><h3>恢复出厂设置</h3>
+            <p class="assistant-settings-note">只清理本机宠物 Workspace、Task、工作记录/身份设定、审批与活动记录、聊天记录，并停用本机宠物。宠物项目、同步镜像和其他设备的宠物不受影响；模型、形象和权限设置会保留。</p>
+            <button type="button" id="pet-reset-open" class="assistant-settings-trigger danger">恢复出厂设置…</button>
           </section>
-          <section><h3>形象</h3><div id="pet-character-options" class="pet-character-options"></div></section>
-          <section><h3>自主行为</h3><div id="pet-brain-status" class="assistant-settings-note">正在读取…</div><button type="button" id="pet-brain-trigger" class="assistant-settings-trigger">立即触发一次自主行为</button></section>
+          </div>
+          <div class="pet-settings-column">
           <section><h3>权限</h3>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-view-tasks"><span><b>查看其他任务信息</b><small>只读巡检；关闭后只能看到汇总数量</small></span></label>
+            <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-message-tasks"><span><b>给其他任务发消息</b><small>内部消息显示为 pet；对外渠道仍需审批</small></span></label>
+            <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-delegate-answers" aria-describedby="pet-delegate-help pet-delegate-lock"><span><b>${t("pet.settings.delegateLabel")}</b><small id="pet-delegate-help">仅限有明确依据的内部任务决定</small><small id="pet-delegate-lock" hidden>${t("pet.settings.delegateLocked")}</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-create-tasks"><span><b>主动创建/管理任务</b><small>创建、启动、完成、重开、中断和修改普通 AHA Task</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-create-workspaces"><span><b>主动管理项目/Workspace</b><small>创建、修改、删除和检测本地项目及 Workspace</small></span></label>
-            <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-message-tasks"><span><b>给其他任务发消息</b><small>内部消息显示为 pet；对外渠道仍需审批</small></span></label>
-            <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-delegate-answers"><span><b>允许代答</b><small>仅限有明确依据的内部任务决定</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-manage-models"><span><b>管理模型/Provider</b><small>创建、修改、删除模型/Provider/Env Group；不读取凭据值</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-manage-knowledge"><span><b>管理知识/Skill/Prompt</b><small>提交知识候选、维护 Skill、读取 Prompt；Prompt 修改和删除需要审批</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-manage-channels"><span><b>管理渠道</b><small>查看渠道实例、目的地和联系人；对外发送需要审批</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-manage-system"><span><b>管理系统设置</b><small>查看安全/代理设置；安全设置修改需要审批</small></span></label>
             <p class="assistant-settings-note">权限变更立即生效，不重置会话；无权限的工具调用会被服务端拒绝。删除 Task/项目/Workspace 会先创建审批，owner 批准后才执行。</p>
           </section>
-          <section><h3>模型</h3>
-            <label class="assistant-settings-field">助手聊天模型<input id="pet-chat-model" type="text" readonly aria-describedby="pet-chat-model-help"></label>
-            <div id="pet-model-source-host"></div>
-            <p class="assistant-settings-note" id="pet-chat-model-help">聊天和自主行为使用同一个模型；下面的「模型来源 / 模型账号」是唯一修改入口。不可用来源不会回退。</p>
-          </section>
-          <section class="assistant-settings-danger"><h3>恢复出厂设置</h3>
-            <p class="assistant-settings-note">只清理本机宠物 Workspace、Task、工作记录/身份设定、审批与活动记录、聊天记录，并停用本机宠物。宠物项目、同步镜像和其他设备的宠物不受影响；模型、形象和权限设置会保留。</p>
-            <button type="button" id="pet-reset-open" class="assistant-settings-trigger danger">恢复出厂设置…</button>
-          </section>
-          <p id="pet-settings-error" class="assistant-settings-error" hidden></p>
+          </div>
         </div>
         <footer class="assistant-settings-foot">
+          <div class="pet-settings-saving"><span id="pet-settings-draft" role="status"></span><span id="pet-settings-saved" role="status"></span>
+            <p id="pet-settings-error" class="assistant-settings-error" role="alert" data-i18n-ignore hidden></p></div>
           <button id="pet-settings-back" type="button">返回高级设置</button>
           <button id="pet-settings-cancel" type="button">取消</button>
           <button id="pet-settings-save" type="button" class="primary">保存</button>
@@ -289,7 +298,7 @@ export function mountAssistant(): void {
         </ul>
         <p class="assistant-settings-note">宠物项目、同步镜像和其他设备的宠物会保留；模型、形象和权限设置也会保留。本机宠物会被停用，重新启用后才会创建新的宠物 Task。</p>
         <label class="assistant-settings-field">请输入“重置宠物”以确认<input id="pet-reset-confirm" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="重置宠物"></label>
-        <p id="pet-reset-error" class="assistant-settings-error" hidden></p>
+        <p id="pet-reset-error" class="assistant-settings-error" role="alert" data-i18n-ignore hidden></p>
         <div class="dialog-actions">
           <button id="pet-reset-cancel" type="button">取消</button>
           <button id="pet-reset-execute" type="button" class="danger" disabled>确认重置</button>
@@ -518,7 +527,9 @@ function bindEvents(): void {
   });
   window.addEventListener("aha:pet-settings", () => { void openPetSettings(); });
   settingsPanel.querySelector("#assistant-settings-close")!.addEventListener("click", closePetSettings);
-  settingsPanel.querySelector("#pet-settings-cancel")!.addEventListener("click", closePetSettings);
+  settingsPanel.querySelector("#pet-settings-cancel")!.addEventListener("click", renderPetSettings);
+  settingsPanel.addEventListener("input", updatePetSettingsDraft);
+  settingsPanel.addEventListener("change", updatePetSettingsDraft);
   settingsPanel.querySelector("#pet-settings-back")!.addEventListener("click", () => {
     closePetSettings();
     window.dispatchEvent(new CustomEvent("aha:open-advanced"));
@@ -545,7 +556,11 @@ function bindEvents(): void {
   settingsCharacters.addEventListener("click", event => {
     const option = (event.target as HTMLElement).closest<HTMLElement>("[data-pet-character]");
     if (!option) return;
-    settingsCharacters.querySelectorAll("[data-pet-character]").forEach(item => item.classList.toggle("active", item === option));
+    settingsCharacters.querySelectorAll("[data-pet-character]").forEach(item => {
+      item.classList.toggle("active", item === option);
+      item.setAttribute("aria-pressed", String(item === option));
+    });
+    updatePetSettingsDraft();
   });
   settingsPanel.addEventListener("pointerdown", event => event.stopPropagation());
   characterOptions.addEventListener("click", event => {
@@ -769,17 +784,18 @@ function renderPetSettings(): void {
   settingsEnabled.checked = Boolean(view.assistant.pet_enabled);
   settingsPanel.querySelector("#pet-enabled-label")!.textContent = t("pet.settings.enable");
   settingsPanel.querySelector("#pet-enabled-details")!.textContent = t("pet.settings.enableDetails");
-  settingsCharacters.innerHTML = ASSISTANT_CHARACTERS.map(character => `<button type="button" class="pet-character-option ${character.id === view!.assistant.character ? "active" : ""}" data-pet-character="${escapeHTML(character.id)}">
+  settingsCharacters.innerHTML = ASSISTANT_CHARACTERS.map(character => `<button type="button" class="pet-character-option ${character.id === view!.assistant.character ? "active" : ""}" data-pet-character="${escapeHTML(character.id)}" aria-pressed="${character.id === view!.assistant.character}">
     <span class="assistant-character-preview">${characterMarkup(character)}</span>
     <strong>${escapeHTML(isPetNoCharacter(character.id) ? character.name : character.nickname)}</strong>
   </button>`).join("");
   // Read-only mirror of the unified model. It is rendered from the same
   // pet_model_* fields that seed the source picker below, so the two cannot
   // show different values.
-  settingsChatModel.value = String(view.pet_model_label || "未配置模型");
+  settingsChatModel.value = String(view.pet_model_label || tr("未配置模型"));
+  settingsChatModel.setAttribute("data-i18n-ignore", "");
   settingsChatModel.title = view.pet_model_available === false
-    ? `当前配置不可用：${view.pet_model_unavailable_reason || "请重新选择"}`
-    : "聊天和自主行为使用同一个模型；请用下面的「模型来源 / 模型账号」修改";
+    ? t("pet.settings.modelUnavailable", {reason: view.pet_model_unavailable_reason || t("pet.settings.reselect")})
+    : tr("聊天和自主行为使用同一个模型；请用下面的「模型来源 / 模型账号」修改");
   settingsChatModel.classList.toggle("is-unavailable", view.pet_model_available === false);
   renderPetModelPicker();
   settingsIdleMinutes.value = String(view.assistant.pet_idle_minutes || 5);
@@ -809,9 +825,12 @@ function renderPetSettings(): void {
   const budget = view.pet_brain_runs ?? brainRunsThisHour().length;
   settingsBrainStatus.textContent = `上次：${last ? new Date(last).toLocaleString() : "尚未运行"} · 下次预计：${nextText} · 本小时 ${budget}/${petHourlyLimit()}${inQuietHours() ? " · 当前安静时段" : ""}`;
   settingsError.hidden = true;
+  savedPetSettings = readPetSettings();
+  settingsPanel.querySelector("#pet-settings-saved")!.textContent = "";
+  updatePetSettingsDraft();
 }
 
-export async function showPetSettings(): Promise<void> {
+export async function showPetSettings(lastSweep = ""): Promise<void> {
   if (!mounted || !layer) return;
   if (!view) {
     await refreshAssistant();
@@ -820,16 +839,21 @@ export async function showPetSettings(): Promise<void> {
   characterMenu.hidden = true;
   motionMenu.hidden = true;
   try { await loadPetModelContext(true); } catch (error) { console.error("load pet model catalog failed", error); }
-  try { renderPetSettings(); } catch (error) { console.error("pet settings render failed", error); }
   let attempts = 0;
   const mountInline = () => {
     const host = document.querySelector<HTMLElement>("#pet-settings-host");
     if (host) {
-      host.appendChild(settingsPanel);
+      host.replaceChildren(settingsPanel);
       settingsPanel.hidden = false;
       settingsPanel.removeAttribute("hidden");
       settingsPanel.classList.add("assistant-settings-inline");
-      Object.assign(settingsPanel.style, {position: "static", inset: "auto", zIndex: "auto", display: "block", background: "transparent", padding: "0"});
+      try { renderPetSettings(); } catch (error) { console.error("pet settings render failed", error); }
+      const card = settingsPanel.querySelector(".assistant-settings-card");
+      card?.removeAttribute("role");
+      card?.removeAttribute("aria-modal");
+      const sweep = settingsPanel.querySelector<HTMLElement>("#pet-settings-sweep")!;
+      sweep.textContent = lastSweep;
+      sweep.hidden = !lastSweep;
       return;
     }
     if (attempts++ < 30) window.requestAnimationFrame(mountInline);
@@ -867,21 +891,17 @@ function applyPetEnabled(enabled: boolean): void {
   scheduleRoam(1200);
 }
 
-async function savePetSettings(): Promise<void> {
-  if (!view) return;
-  const inline = settingsPanel.classList.contains("assistant-settings-inline");
-  const character = settingsCharacters.querySelector<HTMLElement>(".active")?.dataset.petCharacter || view.assistant.character;
-  const actions = ["walk", "jump", "happy", "angry"];
-  const enabled = settingsEnabled.checked;
-  const picker = await loadPetModelPicker();
-  const petRuntime = picker.readModelSourceSelection("pet-model");
-  settingsError.hidden = true;
-  try {
-    const result = await api.updatePetSettings({
-      enabled, character,
+function readPetSettings() {
+  const selected = petModelSelection();
+  const petRuntime = petModelPicker?.readModelSourceSelection("pet-model") ?? {
+    model_source: selected.source, model_id: selected.modelID, wire_model: selected.wireModel, codex_account_id: selected.accountID,
+  };
+  return {
+      enabled: settingsEnabled.checked,
+      character: settingsCharacters.querySelector<HTMLElement>(".active")?.dataset.petCharacter || view?.assistant.character || "",
       pet_model_source: petRuntime.model_source, pet_model_id: petRuntime.model_id,
       pet_wire_model: petRuntime.wire_model, pet_codex_account_id: petRuntime.codex_account_id,
-      actions,
+      actions: ["walk", "jump", "happy", "angry"],
       idle_minutes: Number(settingsIdleMinutes.value) || 5,
       hourly_limit: Number(settingsHourlyLimit.value) || 0,
       free_daily_turns: Math.max(0, Number(settingsFreeDailyTurns.value) || 0),
@@ -897,7 +917,35 @@ async function savePetSettings(): Promise<void> {
       allow_manage_knowledge: settingsAllowManageKnowledge.checked,
       allow_manage_channels: settingsAllowManageChannels.checked,
       allow_manage_system: settingsAllowManageSystem.checked,
-    });
+  };
+}
+
+let savedPetSettings: ReturnType<typeof readPetSettings> | undefined;
+let savingPetSettings = false;
+function updatePetSettingsDraft(event?: Event): void {
+  settingsAllowDelegateAnswers.disabled = !settingsAllowMessageTasks.checked;
+  settingsPanel.querySelector<HTMLElement>("#pet-delegate-lock")!.hidden = !settingsAllowDelegateAnswers.disabled;
+  if (!savedPetSettings) return;
+  const current = readPetSettings();
+  const modelKeys: ReadonlySet<string> = new Set(["pet_model_source", "pet_model_id", "pet_wire_model", "pet_codex_account_id"]);
+  const changed = (Object.keys(current) as Array<keyof typeof current>)
+    .filter(key => key !== "actions" && current[key] !== savedPetSettings?.[key]);
+  const count = changed.filter(key => !modelKeys.has(key)).length + Number(changed.some(key => modelKeys.has(key)));
+  settingsPanel.querySelector("#pet-settings-draft")!.textContent = count ? t("pet.settings.unsaved", {count}) : "";
+  if (event) settingsPanel.querySelector("#pet-settings-saved")!.textContent = "";
+  for (const button of settingsPanel.querySelectorAll<HTMLButtonElement>("#pet-settings-save, #pet-settings-cancel")) {
+    button.disabled = savingPetSettings || count === 0;
+  }
+}
+
+async function savePetSettings(): Promise<void> {
+  if (!view || savingPetSettings) return;
+  const inline = settingsPanel.classList.contains("assistant-settings-inline");
+  savingPetSettings = true;
+  updatePetSettingsDraft();
+  settingsError.hidden = true;
+  try {
+    const result = await api.updatePetSettings(readPetSettings());
     view = {
       ...view, assistant: result.assistant, models: result.models || view.models,
       model_name: result.model_name ?? view.model_name, brain_model_name: result.brain_model_name ?? view.brain_model_name,
@@ -916,6 +964,7 @@ async function savePetSettings(): Promise<void> {
     applyPetEnabled(result.assistant.pet_enabled);
     if (inline) {
       renderPetSettings();
+      settingsPanel.querySelector("#pet-settings-saved")!.textContent = t("pet.settings.saved");
     } else {
       closePetSettings();
       window.dispatchEvent(new CustomEvent("aha:open-advanced"));
@@ -924,6 +973,9 @@ async function savePetSettings(): Promise<void> {
   } catch (error) {
     settingsError.textContent = error instanceof Error ? error.message : String(error);
     settingsError.hidden = false;
+  } finally {
+    savingPetSettings = false;
+    updatePetSettingsDraft();
   }
 }
 

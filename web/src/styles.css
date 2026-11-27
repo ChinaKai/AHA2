@@ -2768,9 +2768,9 @@ dialog.agent-config-dialog { width: min(760px,calc(100vw - 32px)); }
 .assistant-settings-switch span { display: grid; gap: 2px; }
 .assistant-settings-switch b { font-size: 12px; }
 .assistant-settings-switch small { color: #71869b; font-size: 10px; line-height: 1.4; }
-.pet-character-options { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
-.pet-character-option { display: grid; place-items: center; gap: 4px; padding: 8px; border: 1px solid #dbe8f7; border-radius: 11px; background: #f8fbff; color: #25517d; font-size: 11px; }
-.pet-character-option.active { border-color: #7eb2e8; background: #e8f3ff; }
+.pet-character-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: var(--space-2); }
+.pet-character-option { display: grid; place-items: center; gap: var(--space-1); padding: var(--space-2); border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: var(--font-size-12); }
+.pet-character-option.active { border-color: var(--color-accent); background: var(--color-accent-soft); color: var(--color-accent-ink); }
 .pet-character-option .assistant-character-preview { width: 48px; height: 48px; }
 .pet-character-option .assistant-character-preview .pet-img { max-height: 42px; max-width: 42px; }
 .pet-action-options { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -2995,15 +2995,14 @@ dialog.agent-config-dialog { width: min(760px,calc(100vw - 32px)); }
 .assistant-pet.pet-typing .assistant-thinking { display: none !important; }
 @media (prefers-reduced-motion: reduce) { .assistant-pet.thinking .assistant-thinking b { animation: pet-question 1.15s ease-in-out infinite !important; } }
 
-.pet-doc-entry { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; min-width: 0; }
-.pet-doc-entry summary { cursor: pointer; font-weight: 800; }
+.pet-doc-entry { border: 1px solid var(--color-border); border-radius: var(--radius-card); padding: var(--space-2) var(--space-3); min-width: 0; }
 .pet-doc-entry pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; font: inherit; color: var(--muted); }
 
 .pet-workbench-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .pet-workbench-tabs button { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
 .pet-workbench-tabs button.active { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .pet-workbench-body { display: grid; gap: 8px; }
-.pet-doc-edit { margin-left: 10px; border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 5px; padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
+.pet-doc-edit { margin-inline-start: auto; border: 1px solid var(--color-border); background: transparent; color: var(--color-text-muted); border-radius: var(--radius-control); padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 .pet-doc-editor { display: grid; gap: 8px; margin-top: 8px; }
 .pet-doc-editor textarea { width: 100%; min-height: 160px; resize: vertical; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .pet-doc-editor-actions { display: flex; gap: 8px; }
@@ -3152,21 +3151,11 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
 .pet-record-section > h3:focus-visible, .pet-desk-section > header h3:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 #pet-record-approvals .pet-approvals-toolbar { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
 .pet-record-intro { margin: 0 0 var(--space-2); color: var(--color-text-muted); font-size: var(--font-size-13); }
-.pet-record-knowledge { display: grid; gap: var(--space-1); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-card); background: var(--color-surface); padding: var(--space-2) var(--space-3); font-size: var(--font-size-13); color: var(--color-text-muted); }
 .pet-record-knowledge-summary strong { color: var(--color-text); }
 .pet-record-knowledge-pending { margin: 0; padding-left: var(--space-4); display: grid; gap: 2px; }
 .pet-record-knowledge-pending li { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); align-items: baseline; min-width: 0; }
 .pet-record-knowledge-pending a { color: var(--color-accent-ink); overflow-wrap: anywhere; }
 .pet-record-knowledge-pending small { font-size: var(--font-size-12); }
-.pet-record-correction-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
-.pet-record-correction { border: 1px solid var(--color-border-subtle); border-radius: var(--radius-control); padding: var(--space-2); display: grid; gap: var(--space-1); min-width: 0; }
-.pet-record-correction p { margin: 0; font-size: var(--font-size-13); overflow-wrap: anywhere; }
-.pet-record-correction-head { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); align-items: baseline; min-width: 0; }
-.pet-record-correction-head strong { overflow-wrap: anywhere; }
-.pet-record-correction-head small { color: var(--color-text-muted); font-size: var(--font-size-12); }
-.pet-record-correction-state { border-radius: 999px; padding: 0 var(--space-2); font-size: var(--font-size-12); border: 1px solid var(--color-border); color: var(--color-text-muted); }
-.pet-record-correction.state-open .pet-record-correction-state { color: var(--color-warning-ink); background: var(--color-warning-soft); border-color: color-mix(in srgb, var(--color-warning) 35%, var(--color-border)); }
-.pet-record-correction.state-absorbed .pet-record-correction-state { color: var(--color-success-ink); background: var(--color-success-soft); border-color: color-mix(in srgb, var(--color-success) 35%, var(--color-border)); }
 .pet-record-ledger-counts { color: var(--color-text-muted); font-size: var(--font-size-12); font-weight: 400; margin-left: var(--space-2); }
 .pet-desk-reply { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-card); background: var(--color-surface); padding: var(--space-2) var(--space-3); font-size: var(--font-size-13); min-width: 0; }
 .pet-desk-reply > strong { flex: 0 0 auto; }
@@ -3235,21 +3224,6 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
   .pet-desk-checked { margin-left: 0; }
 }
 
-.pet-records { display: grid; grid-template-columns: minmax(180px, 220px) minmax(0, 1fr); gap: 12px; align-items: start; }
-.pet-records.toc-collapsed { grid-template-columns: minmax(0, 1fr); }
-.pet-records.toc-collapsed .pet-record-toc { display: none; }
-.pet-record-toc { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; position: sticky; top: 12px; max-height: calc(100vh - 96px); overflow: auto; min-width: 0; }
-.pet-record-toc strong { display: block; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
-.pet-record-toc nav { display: grid; gap: 2px; }
-.pet-record-toc button { width: 100%; border: 0; background: transparent; color: var(--text); text-align: left; justify-content: flex-start; padding: 4px 0; cursor: pointer; font: inherit; overflow-wrap: anywhere; }
-.pet-record-toc button:hover { color: var(--accent); }
-.pet-record-toc .pet-record-toc-sub { padding-left: 14px; color: var(--muted); font-size: 12px; }
-.pet-record-content { display: grid; gap: 12px; min-width: 0; }
-.pet-record-toolbar { display: flex; justify-content: flex-start; }
-.pet-record-toc-toggle { justify-content: flex-start; border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; }
-.pet-record-toc-toggle:hover { border-color: var(--accent); color: var(--text); }
-.pet-record-section { display: grid; gap: 8px; min-width: 0; }
-.pet-record-section h3 { margin: 0; font-size: 14px; }
 
 .pet-approvals-toolbar { display: flex; justify-content: flex-end; margin-bottom: 8px; }
 .pet-approval-filter-button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
@@ -3331,9 +3305,6 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .assistant-settings.assistant-settings-inline .assistant-settings-card { width: 100% !important; max-height: none !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
 
 .assistant-settings.assistant-settings-inline > .assistant-settings-card > .assistant-settings-head .icon-button { display: none; }
-.assistant-settings.assistant-settings-inline #pet-settings-cancel { display: none; }
-.assistant-settings.assistant-settings-inline #pet-settings-back { display: none; }
-.pet-workbench-settings #assistant-settings .assistant-settings-body { max-width: 760px; width: 100%; margin: 0 auto; }
 .assistant-settings-danger { border-top: 1px solid color-mix(in srgb, var(--color-danger) 35%, var(--line)); padding-top: 12px; }
 .assistant-settings-danger h3 { color: var(--color-danger); }
 
@@ -3674,9 +3645,6 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   .pet-overview-card small { display: none; }
   .pet-watch-row { align-items: flex-start; flex-wrap: wrap; }
   .pet-watch-row-actions { width: 100%; justify-content: flex-start; }
-  .pet-records { grid-template-columns: minmax(0, 1fr); }
-  .pet-record-toc { position: static; max-height: none; }
-  .pet-record-toc-toggle { width: 100%; justify-content: flex-start; }
   .pet-approval-row { grid-template-columns: 28px minmax(0, 1fr) auto; }
   .pet-approval-wait { grid-column: 2 / -1; }
   dialog.pet-approval-detail-dialog, dialog.pet-approval-filter-dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: 16px; }
@@ -4290,4 +4258,106 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 }
 @media (max-width: 1199px) {
   .pet-progress-footer summary { padding-inline-end: var(--space-7); }
+}
+
+/* Workbench records and the shared pet settings form. */
+.pet-records { display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: var(--space-2); align-items: start; min-width: 0; font-size: var(--font-size-14); }
+.pet-record-toc, .pet-record-section, .pet-settings-column > section, .assistant-settings-inline .assistant-settings-foot {
+  border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface);
+}
+.pet-record-toc { display: grid; gap: 2px; padding: var(--space-2); }
+.pet-record-toc button, .pet-record-picker button { font: inherit; font-size: var(--font-size-13); display: flex; align-items: center; text-align: start; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-muted); cursor: pointer; }
+.pet-record-toc small { color: var(--color-text-muted); font-size: var(--font-size-12); margin-inline-start: auto; }
+.pet-record-toc button[aria-current], .pet-record-picker button[aria-pressed="true"] { color: var(--color-accent-ink); background: var(--color-accent-soft); }
+.pet-record-toc button[aria-current] > span { font-weight: 700; }
+.pet-record-section { display: flex; flex-direction: column; min-width: 0; padding: var(--space-2) var(--space-3); }
+.pet-record-section > header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); border-bottom: 1px solid var(--color-border-subtle); }
+.pet-record-section h3, .assistant-settings-inline .pet-settings-column h3 { margin: 0 0 var(--space-1); color: var(--color-text); font-size: var(--font-size-16); letter-spacing: normal; }
+.pet-record-scroll { min-width: 0; min-height: 0; padding-top: var(--space-2); }
+.pet-record-scroll:focus-visible, .pet-record-toc button:focus-visible, .pet-record-picker button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.pet-record-table { table-layout: fixed; border-collapse: collapse; width: 100%; }
+.pet-record-table :is(th,td) { padding: var(--space-2) var(--space-1); text-align: start; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--color-border-subtle); }
+.pet-record-table th { text-transform: none; letter-spacing: normal; font-weight: 400; color: var(--color-text-muted); font-size: var(--font-size-13); background: transparent; }
+.pet-record-table tbody th { color: var(--color-text); font-size: var(--font-size-14); }
+.pet-record-table td { font-size: var(--font-size-14); }
+.pet-record-table th button { display: block; min-height: 0; color: inherit; font: inherit; text-align: start; white-space: normal; border: 0; background: transparent; padding: 0; width: 100%; cursor: pointer; }
+.pet-record-table tr[data-pet-record-approval-row]:hover { background: var(--color-surface-muted); cursor: pointer; }
+.pet-record-approval-table thead th:nth-child(1) { width: 9%; }
+.pet-record-approval-table thead th:nth-child(2) { width: 37%; }
+.pet-record-approval-table thead th:nth-child(3), .pet-record-approval-table thead th:nth-child(4) { width: 6%; }
+.pet-record-approval-table thead th:nth-child(5) { width: 8%; }
+.pet-record-approval-table thead th:nth-child(6) { width: 11%; }
+.pet-record-approval-table td:is(:first-child,:nth-child(6),:last-child) { color: var(--color-text-muted); font-size: var(--font-size-12); }
+.pet-record-tag { padding: 0 var(--space-1); border: 1px solid var(--color-border); border-radius: var(--radius-control); color: var(--color-text-muted); font-size: var(--font-size-12); }
+.pet-record-tag:is([data-level="approved"],[data-level="absorbed"]) { color: var(--color-success-ink); background: var(--color-success-soft); }
+.pet-record-tag:is([data-level="rejected"],[data-level="high"]) { color: var(--color-danger-ink); background: var(--color-danger-soft); }
+.pet-record-tag:is([data-level="open"],[data-level="medium"]) { color: var(--color-warning-ink); background: var(--color-warning-soft); }
+.pet-record-picker { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-bottom: var(--space-2); }
+.pet-record-document > header { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; }
+.pet-record-document h4 { margin: 0; font-size: var(--font-size-14); overflow-wrap: anywhere; }
+.pet-record-promises, .pet-record-worklog-layout { display: grid; gap: var(--space-2); align-items: start; }
+.pet-record-promises { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pet-record-worklog-layout { grid-template-columns: auto minmax(0, 1fr); }
+.pet-record-worklog-layout .pet-record-picker { flex-direction: column; flex-wrap: nowrap; max-height: 48dvh; overflow-y: auto; }
+.pet-record-scroll .pet-watch-row-main { min-width: 0; }
+.pet-record-scroll .pet-watch-row-main strong { overflow-wrap: anywhere; }
+[data-pet-record-knowledge] { display: grid; gap: var(--space-2); }
+.pet-record-knowledge-summary { color: var(--color-text-muted); font-size: var(--font-size-13); }
+
+.pet-workbench-settings .assistant-settings-head, .pet-workbench-settings #pet-settings-back { display: none; }
+.assistant-settings.assistant-settings-inline #pet-settings-cancel { display: inline-flex; align-items: center; }
+.assistant-settings-inline .assistant-settings-card { background: transparent; }
+.assistant-settings-inline .assistant-settings-body { padding: 0; gap: var(--space-2); align-items: start; max-width: none; font-size: var(--font-size-14); }
+.pet-settings-column { min-width: 0; display: grid; align-content: start; gap: var(--space-2); }
+.pet-settings-column > section { padding: var(--space-2) var(--space-3); min-width: 0; }
+.assistant-settings-inline .pet-settings-column :is(.assistant-settings-note, .assistant-settings-switch small, .assistant-settings-field) { color: var(--color-text-muted); font-size: var(--font-size-12); }
+.assistant-settings-inline .assistant-settings-switch { background: transparent; border: 0; border-radius: 0; padding: var(--space-1) 0; min-width: 0; }
+.assistant-settings-inline .assistant-settings-switch :is(span, small) { min-width: 0; overflow-wrap: anywhere; }
+.assistant-settings-inline .assistant-settings-switch b { font-size: var(--font-size-14); font-weight: 500; }
+.assistant-settings-inline .assistant-settings-switch input { appearance: none; position: relative; width: 30px; height: 17px; min-height: 0; padding: 0; border: 0; border-radius: 999px; background: var(--color-border-strong); }
+.assistant-settings-inline .assistant-settings-switch input:checked { background: var(--color-accent); }
+.assistant-settings-inline .assistant-settings-switch input::after { content: ""; position: absolute; inset-block-start: 2px; inset-inline-start: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--color-surface-raised); }
+.assistant-settings-inline .assistant-settings-switch input:checked::after { inset-inline-start: 15px; }
+.assistant-settings-inline .assistant-settings-switch input:disabled { opacity: .55; }
+.assistant-settings-inline .pet-budget-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.assistant-settings-inline .pet-budget-grid .assistant-settings-switch { grid-column: auto; }
+.assistant-settings-inline .pet-settings-column input:not([type="checkbox"]), .assistant-settings-inline .pet-settings-column select {
+  border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); width: 100%; min-width: 0;
+}
+.assistant-settings-inline .pet-settings-column input.is-unavailable { border-color: var(--color-danger); color: var(--color-danger-ink); }
+.assistant-settings-inline .assistant-settings-danger { border: 1px solid var(--color-danger); }
+.assistant-settings-inline .assistant-settings-danger h3 { color: var(--color-danger-ink); }
+.assistant-settings-inline .assistant-settings-trigger, .assistant-settings-inline .assistant-settings-foot button { width: auto; align-self: start; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text-muted); padding: var(--space-1) var(--space-2); }
+.assistant-settings-inline .assistant-settings-trigger.danger { color: var(--color-danger-ink); border-color: var(--color-danger); }
+.assistant-settings-inline .assistant-settings-foot button.primary { color: var(--color-text-inverse); background: var(--color-accent); }
+.assistant-settings-inline .assistant-settings-foot { margin-top: var(--space-2); align-items: baseline; }
+.pet-settings-saving { margin-inline-end: auto; color: var(--color-text-muted); font-size: var(--font-size-12); overflow-wrap: anywhere; }
+
+@media (min-width: 1100px) and (min-height: 640px) {
+  .pet-records { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: start; }
+  .pet-record-toc { align-self: stretch; align-content: start; }
+  .pet-record-section { height: 100%; min-height: 0; }
+  .pet-record-scroll { flex: 1; overflow-y: auto; }
+  .assistant-settings-inline .assistant-settings-body { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .pet-workbench-settings, .pet-workbench-settings .assistant-settings-inline, .pet-workbench-settings .assistant-settings-card { height: 100%; min-height: 0; }
+  .pet-workbench-settings .assistant-settings-body { flex: 0 1 auto; min-height: 0; grid-template-rows: minmax(0, 1fr); overflow: hidden; }
+  .pet-workbench-settings .pet-settings-column { max-height: 100%; overflow-y: auto; }
+  .pet-workbench-settings .assistant-settings-foot { flex: 0 0 auto; }
+}
+
+@media (max-width: 1099px), (max-height: 639px) {
+  .pet-records, .pet-record-promises, .pet-record-worklog-layout { grid-template-columns: minmax(0, 1fr); }
+  .pet-record-worklog-layout .pet-record-picker { flex-direction: row; flex-wrap: wrap; max-height: none; overflow: visible; }
+  .pet-record-tag { overflow-wrap: anywhere; }
+}
+
+/* Step six shell integration: Main reconciles this temporary height bridge. */
+@media (min-width: 1100px) and (min-height: 640px) {
+  .workspace:has(.pet-records, .pet-workbench-settings) { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  .workspace > .pet-workbench-page:has(.pet-records, .pet-workbench-settings) { flex: 1 1 auto; min-height: 0; grid-template-rows: auto minmax(0, 1fr); }
+  .pet-workbench-body:has(.pet-records, .pet-workbench-settings) { display: flex; flex-direction: column; min-height: 0; align-self: stretch; overflow: hidden; }
+}
+
+@media (max-width: 1199px) {
+  .pet-workbench-settings .assistant-settings-foot { padding-inline-end: var(--space-7); }
 }
