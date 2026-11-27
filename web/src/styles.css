@@ -3156,6 +3156,14 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
 .pet-ledger-state:is([data-ledger-state="done"], [data-ledger-state="closed"]) { background: var(--color-success-soft); color: var(--color-success-ink); }
 .pet-ledger-entry time, .pet-ledger-detail, .pet-ledger-empty { color: var(--color-text-muted); font-size: var(--font-size-12); }
 .pet-ledger-detail, .pet-ledger-empty { margin: 0; }
+.pet-workbench-skeleton { padding: var(--space-3); }
+.pet-workbench-skeleton::after {
+  content: ""; display: block; margin-top: var(--space-3); height: 100px;
+  background: repeating-linear-gradient(to bottom, var(--color-surface-muted) 0 20px, transparent 20px 32px);
+}
+.pet-ledger-age { color: var(--color-text-muted); font-size: var(--font-size-12); }
+.pet-ledger-age.overdue { color: var(--color-danger-ink); font-weight: 700; }
+.pet-ledger-controls button { min-height: 24px; padding: 0 var(--space-2); font-size: var(--font-size-12); }
 .pet-desk-quote { color: var(--color-text-muted); }
 .pet-desk-quote::before { content: " — "; }
 /* .field-help pulls itself up for form hints; desk notes sit in normal flow. */

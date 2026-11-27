@@ -391,11 +391,18 @@ const records9Desk = {...phase7Desk,
     watched:i%4===1, ignored:i%4===3,
   })),
 };
+const speedLedger = "# Open\n- waiting | 2026-09-03 | Waiting probe\n";
+const speedClosed = "# Open\n\n## 已关闭\n- done | 2026-09-03 | Waiting probe\n";
 const bootstrap = `
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const params = new URLSearchParams(location.search);
 const phase7 = params.get("phase7");
 const phase7Empty = phase7 === "empty";
+const speed11 = phase7 === "speed11";
+window.__speedReads = [];
+window.__speedWrites = [];
+let speedClosed = false;
+let speedHash = "snapshot-1";
 const records9 = phase7 === "records9";
 const records9Security = records9 && params.get("security") === "1";
 const records9Probe = records9Security ? ${JSON.stringify(records9Unsafe)} : "";
@@ -628,9 +635,31 @@ window.fetch = async (input, init = {}) => {
     }
     return json({ok: true, insights: weekInsights});
   }
+  if (speed11 && path === "/api/v1/pet/workbench/core/loops.md/close-entry") {
+    const change = JSON.parse(init.body);
+    window.__speedWrites.push(change);
+    if (window.__speedConflict) {
+      window.__speedConflict = false;
+      speedHash = "snapshot-2";
+      return json({ok:false,error:"pet_ledger_changed"},409);
+    }
+    speedClosed = change.hash === speedHash && change.line === 2 && change.status === "done";
+    return json({ok:speedClosed},speedClosed ? 200 : 400);
+  }
   if (path === "/api/v1/pet/workbench") {
     const limit = Number(url.searchParams.get("approval_limit") || 50);
     window.__workbenchQueries.push(limit);
+    if (speed11) {
+      const light = url.searchParams.get("view") === "overview";
+      window.__speedReads.push(light ? "overview" : "records");
+      if (window.__speedHold) await new Promise(resolve => window.__speedRelease = resolve);
+      const source = {hash:speedHash,lines:speedClosed ? [] : [2]};
+      const desk = {...window.__desk,open_loops:speedClosed?[]:["waiting | 2026-09-03 | Waiting probe"],
+        open_loops_total:speedClosed?0:1,open_loop_source:source};
+      return json({ok:true,core:light?[]:[{name:"loops.md",content:speedClosed?${JSON.stringify(speedClosed)}:${JSON.stringify(speedLedger)},ledger:source}],
+        worklog:light?[]:phaseLog,worklog_total:phaseLog.length,desk,approvals:light?[]:phase7Approvals.slice(0,limit),approval_total:60,
+        watches:watchRows,channels:[],updated_at:new Date().toISOString()});
+    }
     if (window.__holdWatchReads) {
       const snapshot = json({ok:true, core:[], worklog:[], approvals:[], watches:watchRows, desk:window.__desk,
         updated_at:new Date().toISOString(), inspection:{health:"ok"}});
@@ -1381,6 +1410,70 @@ async function checkChannelMentions(browser) {
   console.log("pet channel mention browser checks passed");
 }
 
+async function checkSpeedEleven(browser) {
+  const page = await browser.newPage({viewport:{width:1920,height:1080},locale:"en-US"});
+  page.setDefaultTimeout(9000);
+  const requests = [];
+  const errors = [];
+  page.on("request", request => requests.push(new URL(request.url()).pathname));
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(url + "/?phase7=speed11#projects");
+  const workbench = page.locator('.sidebar [data-view="pet-workbench"]');
+  await workbench.waitFor();
+  await page.waitForFunction(() => performance.getEntriesByType("resource").some(entry => new URL(entry.name).pathname === "/pet_desk.js"));
+  assert.ok(requests.includes("/pet_desk.js"),"the idle app prefetched the renderer");
+  assert.equal(await page.evaluate(() => window.__speedReads.length),0,"idle prefetch is code only");
+
+  await page.evaluate(() => { window.__speedHold = true; });
+  await workbench.click();
+  await page.locator(".pet-workbench-skeleton").waitFor();
+  await page.waitForFunction(() => typeof window.__speedRelease === "function");
+  assert.deepEqual(await page.evaluate(() => window.__speedReads),["overview"]);
+  await page.evaluate(() => { window.__speedHold = false; window.__speedRelease(); window.__speedRelease = null; });
+  await page.locator(".pet-progress-desk").waitFor();
+
+  await page.locator('.sidebar [data-view="projects"]').click();
+  await page.locator(".pet-workbench-page").waitFor({state:"detached"});
+  await page.evaluate(() => {
+    window.__speedHold = true;
+    window.__speedEntered = performance.now();
+    document.querySelector('.sidebar [data-view="pet-workbench"]').click();
+  });
+  await page.locator(".pet-progress-desk").waitFor({timeout:300});
+  const elapsed = await page.evaluate(() => performance.now() - window.__speedEntered);
+  assert.ok(elapsed<300,`cache re-entry: ${elapsed.toFixed(1)}ms`);
+  await page.locator("[data-pet-desk-updated]").getByText("Updating…",{exact:true}).waitFor();
+  await page.waitForFunction(() => typeof window.__speedRelease === "function");
+  assert.deepEqual(await page.evaluate(() => window.__speedReads),["overview","overview"]);
+  await page.evaluate(() => { window.__speedHold = false; window.__speedRelease(); window.__speedRelease = null; });
+  await page.locator("[data-pet-desk-updated]").getByText(/Updated /).waitFor();
+
+  await page.locator("#pet-progress-footer summary").click();
+  const row = page.locator("#pet-progress-footer .pet-ledger-entry").filter({hasText:"Waiting probe"});
+  await row.locator(".pet-ledger-age.overdue").waitFor();
+  await page.evaluate(() => { window.__speedConflict = true; });
+  await row.locator('[data-pet-ledger-close="done"]').click();
+  await page.getByText("The ledger changed and was reloaded.").waitFor();
+  assert.equal(await row.locator(".pet-ledger-controls").getAttribute("data-ledger-hash"),"snapshot-2");
+  assert.deepEqual(await page.evaluate(() => window.__speedReads),["overview","overview","overview"]);
+
+  await page.locator('[data-pet-workbench-tab="records"]').click();
+  await page.locator('[data-pet-record-group="promises"]').click();
+  const record = page.locator("#pet-record-promises .pet-ledger-entry").filter({hasText:"Waiting probe"});
+  await record.locator('[data-pet-ledger-close="done"]').press("Enter");
+  await page.waitForFunction(() => window.__speedWrites.length === 2);
+  await page.locator("#pet-record-promises h5").getByText("已关闭",{exact:true}).waitFor();
+  assert.equal(await record.locator("[data-pet-ledger-close]").count(),0);
+  assert.match(await record.innerText(),/Done/);
+  assert.deepEqual(await page.evaluate(() => window.__speedWrites),[
+    {hash:"snapshot-1",line:2,status:"done"}, {hash:"snapshot-2",line:2,status:"done"},
+  ]);
+  assert.deepEqual((await page.evaluate(() => window.__speedReads)).slice(-2),["records","records"]);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log(`pet desk speed and closing checks passed, warmed content ${elapsed.toFixed(1)}ms`);
+}
+
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
@@ -1389,6 +1482,9 @@ try {
   const recordsOnly = process.env.AHA_PET_RECORDS9_SCREENSHOT_DIR || process.env.AHA_PET_RECORDS9_CHECK_ONLY;
   const watchOnly = process.env.AHA_PET_WATCH_SCREENSHOT_DIR || process.env.AHA_PET_WATCH_CHECK_ONLY;
   const spaceOnly = process.env.AHA_PET_SPACE9_CHECK_ONLY;
+  const speedOnly = process.env.AHA_PET_SPEED11_CHECK_ONLY;
+  if (speedOnly || (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly)) await checkSpeedEleven(browser);
+  if (!speedOnly) {
   if (!overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
   if (!mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
   if (!mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
@@ -2960,6 +3056,7 @@ try {
   await phasePage.close();
   assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
   console.log("pet desk browser checks passed");
+  }
   }
 } finally {
   await browser?.close();

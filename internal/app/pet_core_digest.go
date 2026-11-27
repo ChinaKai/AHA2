@@ -165,9 +165,11 @@ func petDigestTruncationMarker(omitted, shortened int, relative string, english 
 // "- status | item | next | ...". Body is the row after the bullet, Columns
 // are the trimmed "|" fields after the status.
 type petLedgerEntry struct {
-	Status  string
-	Columns []string
-	Body    string
+	Line     int
+	Archived bool
+	Status   string
+	Columns  []string
+	Body     string
 }
 
 // Column returns the index-th field after the status, or "".
@@ -186,7 +188,11 @@ func (entry petLedgerEntry) Column(index int) string {
 // "|", so neither is an entry.
 func parsePetLedger(content string) []petLedgerEntry {
 	entries := []petLedgerEntry{}
-	for _, line := range strings.Split(content, "\n") {
+	archived := false
+	for index, line := range strings.Split(content, "\n") {
+		if level, title := petMarkdownHeading(line); level == 1 || level == 2 {
+			archived = level == 2 && isPetClosedLoopsHeading(title)
+		}
 		if strings.TrimSpace(line) != strings.TrimRight(line, "\r") {
 			continue
 		}
@@ -209,7 +215,7 @@ func parsePetLedger(content string) []petLedgerEntry {
 		for _, field := range fields[1:] {
 			columns = append(columns, strings.TrimSpace(field))
 		}
-		entries = append(entries, petLedgerEntry{Status: status, Columns: columns, Body: body})
+		entries = append(entries, petLedgerEntry{Line: index + 1, Archived: archived, Status: status, Columns: columns, Body: body})
 	}
 	return entries
 }

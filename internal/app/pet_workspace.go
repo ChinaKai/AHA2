@@ -134,8 +134,9 @@ func (s *Service) ensurePetWorkspaceFiles(ctx context.Context, assistant *domain
 }
 
 type PetWorkspaceDocument struct {
-	Name    string `json:"name"`
-	Content string `json:"content"`
+	Name    string           `json:"name"`
+	Content string           `json:"content"`
+	Ledger  *PetLedgerSource `json:"ledger,omitempty"`
 }
 
 // PetCoreDocuments returns the pet-owned identity and principles files for the
@@ -163,7 +164,11 @@ func (s *Service) PetCoreDocuments(ctx context.Context) ([]PetWorkspaceDocument,
 			}
 			return nil, err
 		}
-		items = append(items, PetWorkspaceDocument{Name: filepath.Base(relative), Content: string(data)})
+		item := PetWorkspaceDocument{Name: filepath.Base(relative), Content: string(data)}
+		if relative == petCoreLoopsPath || relative == petCoreAgendaPath {
+			item.Ledger = petLedgerSource(item.Content)
+		}
+		items = append(items, item)
 	}
 	return items, nil
 }

@@ -1835,9 +1835,15 @@ export interface PetMarkdownEntry {
   content: string;
 }
 
+export interface PetLedgerSource {
+  hash: string;
+  lines: number[];
+}
+
 export interface PetWorkspaceDocument {
   name: string;
   content: string;
+  ledger?: PetLedgerSource;
 }
 
 export interface PetApproval {
@@ -2088,6 +2094,8 @@ export interface PetDesk {
   corrections: PetDeskCorrection[];
   open_loops: string[];
   open_loops_total: number;
+  open_loop_source?: PetLedgerSource;
+  agenda_source?: PetLedgerSource;
   agenda: string[];
   agenda_total: number;
   /** The pet's latest finished reply; absent when it has none. */

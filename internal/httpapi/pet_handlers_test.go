@@ -582,3 +582,62 @@ func TestPetPendingApprovalCountAndRetiredRoutes(t *testing.T) {
 	}
 	response.Body.Close()
 }
+
+func TestPetWorkbenchLedgerCloseAndLightRead(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	secretStore, err := secrets.Open(filepath.Join(t.TempDir(), "secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authService := auth.NewService(database, "setup-test", time.Hour)
+	appService := app.NewService(database, secretStore, app.StubExecutor{})
+	server := httptest.NewServer(New(Config{Store: database, Auth: authService, App: appService}).Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, server.URL)
+	apiURL := server.URL + "/api/v1/pet/workbench"
+	closeURL := apiURL + "/core/loops.md/close-entry"
+	response := requestJSON(t, &http.Client{}, http.MethodPost, closeURL, map[string]any{"hash": "x", "line": 2, "status": "done"}, "")
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous close=%d", response.StatusCode)
+	}
+	response = requestJSON(t, client, http.MethodPut, apiURL+"/core/loops.md", map[string]any{
+		"content": "# Open\n- waiting | 2026-09-03 | Pending check\n",
+	}, csrf)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("save=%d", response.StatusCode)
+	}
+	response = requestJSON(t, client, http.MethodGet, apiURL+"?view=overview", nil, "")
+	var overview app.PetWorkbenchView
+	decodeResponse(t, response, &overview)
+	if response.StatusCode != http.StatusOK || len(overview.Core) != 0 || len(overview.Worklog) != 0 ||
+		overview.Desk == nil || overview.Desk.OpenLoopSource == nil || len(overview.Desk.OpenLoopSource.Lines) != 1 {
+		t.Fatalf("overview=%+v", overview)
+	}
+	source := overview.Desk.OpenLoopSource
+	input := map[string]any{"hash": source.Hash, "line": source.Lines[0], "status": "done"}
+	response = requestJSON(t, client, http.MethodPost, closeURL, input, csrf)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("close=%d", response.StatusCode)
+	}
+	response = requestJSON(t, client, http.MethodPost, closeURL, input, csrf)
+	response.Body.Close()
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("stale close=%d", response.StatusCode)
+	}
+	response = requestJSON(t, client, http.MethodGet, apiURL, nil, "")
+	var records app.PetWorkbenchView
+	decodeResponse(t, response, &records)
+	if len(records.Core) == 0 || len(records.Worklog) != 1 || records.Desk == nil || records.Desk.OpenLoopsTotal != 0 {
+		t.Fatalf("records=%+v", records)
+	}
+}

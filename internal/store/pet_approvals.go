@@ -196,6 +196,31 @@ func (s *Store) ListPetApprovalsWithTotal(ctx context.Context, limit int) ([]dom
 	return items, total, rows.Err()
 }
 
+// PetWorkbenchActiveApprovals supplies the options for decisions on the desk
+// without reading the settled approval history.
+func (s *Store) PetWorkbenchActiveApprovals(ctx context.Context) ([]domain.PetApproval, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id,task_id,kind,title,summary,risk,reason,payload_json,status,resolution,decision_reason,created_at,resolved_at
+		FROM pet_approvals WHERE status IN ('pending','executing')
+		ORDER BY created_at DESC LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []domain.PetApproval{}
+	for rows.Next() {
+		var item domain.PetApproval
+		var created, resolved string
+		if err := rows.Scan(&item.ID, &item.TaskID, &item.Kind, &item.Title, &item.Summary, &item.Risk, &item.Reason, &item.Payload,
+			&item.Status, &item.Resolution, &item.DecisionReason, &created, &resolved); err != nil {
+			return nil, err
+		}
+		item.CreatedAt, item.ResolvedAt = parseTime(created), parseTime(resolved)
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 // PetApprovalCounts groups the whole approval table by kind and status. The
 // workbench pages approvals in the database (pending first) but filters them in
 // the browser, so it needs the untruncated per-kind/status totals to decide

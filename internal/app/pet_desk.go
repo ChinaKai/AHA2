@@ -8,6 +8,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // The desk lists are bounded for rendering; every list keeps its untruncated
@@ -145,6 +146,8 @@ type PetDesk struct {
 	OpenLoopsTotal     int                   `json:"open_loops_total"`
 	Agenda             []string              `json:"agenda"`
 	AgendaTotal        int                   `json:"agenda_total"`
+	OpenLoopSource     *PetLedgerSource      `json:"open_loop_source,omitempty"`
+	AgendaSource       *PetLedgerSource      `json:"agenda_source,omitempty"`
 	// LastReply is the pet's latest finished reply; nil when it has none.
 	LastReply *PetDeskLastReply `json:"last_reply,omitempty"`
 }
@@ -152,11 +155,13 @@ type PetDesk struct {
 // petDeskInput carries the reads the workbench already made, so building the
 // desk does not repeat them.
 type petDeskInput struct {
-	tasks     []domain.Task
-	watches   map[string]domain.PetTaskWatch
-	approvals []domain.PetApproval
-	channels  []PetChannelHealth
-	now       time.Time
+	tasks      []domain.Task
+	watches    map[string]domain.PetTaskWatch
+	approvals  []domain.PetApproval
+	pending    []domain.PetApproval
+	skipRecent bool
+	channels   []PetChannelHealth
+	now        time.Time
 }
 
 // petDesk classifies every open, non-ignored Task and every unresolved pet
@@ -170,9 +175,13 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		NeedsOwner: []PetDeskNeed{}, Later: []PetDeskNeed{}, WaitingOthers: []PetDeskWait{},
 		Running: []PetDeskRun{}, Corrections: []PetCorrection{}, OpenLoops: []string{}, Agenda: []string{},
 	}
-	pendingApprovals, err := s.store.ListPendingPetApprovals(ctx, 200)
-	if err != nil {
-		return PetDesk{}, err
+	pendingApprovals := input.pending
+	if pendingApprovals == nil {
+		var err error
+		pendingApprovals, err = s.store.ListPendingPetApprovals(ctx, 200)
+		if err != nil {
+			return PetDesk{}, err
+		}
 	}
 	projects, err := s.store.ListProjects(ctx)
 	if err != nil {
@@ -200,7 +209,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		if !hasWatch && !ordinaryProjects[task.ProjectID] {
 			continue
 		}
-		if task.Status != domain.TaskDraft {
+		if !input.skipRecent && task.Status != domain.TaskDraft {
 			recentIDs = append(recentIDs, task.ID)
 		}
 		if petWorkStateWatchIgnored(watch) {
@@ -220,31 +229,45 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		open = append(open, task)
 		turnIDs = append(turnIDs, task.ID)
 	}
-	cards, err := s.store.TaskStateCards(ctx, turnIDs)
-	if err != nil {
-		return PetDesk{}, err
+	var cards map[string]store.TaskStateCard
+	var turns map[string]store.MainTurnBrief
+	var goalChanges map[string]string
+	var reviews map[string][]store.PetCodeReviewLink
+	var finishes map[string]time.Time
+	var unresolved map[string]bool
+	reads, readCtx := errgroup.WithContext(ctx)
+	reads.SetLimit(2)
+	reads.Go(func() error { var err error; cards, err = s.store.TaskStateCards(readCtx, turnIDs); return err })
+	reads.Go(func() error { var err error; turns, err = s.store.LatestMainTurnBriefs(readCtx, turnIDs); return err })
+	reads.Go(func() error {
+		var err error
+		goalChanges, err = s.store.LatestTaskGoalChangeTypes(readCtx, stallIDs)
+		return err
+	})
+	reads.Go(func() error {
+		var err error
+		reviews, err = s.store.PetCodeReviewLinksBySource(readCtx, waitingIDs)
+		return err
+	})
+	reads.Go(func() error {
+		var err error
+		unresolved, err = s.store.TasksWithUnresolvedPetApproval(readCtx)
+		return err
+	})
+	finishIDs := recentIDs
+	if input.skipRecent {
+		finishIDs = turnIDs
 	}
-	turns, err := s.store.LatestMainTurnBriefs(ctx, turnIDs)
-	if err != nil {
-		return PetDesk{}, err
-	}
-	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, stallIDs)
-	if err != nil {
-		return PetDesk{}, err
-	}
-	reviews, err := s.store.PetCodeReviewLinksBySource(ctx, waitingIDs)
-	if err != nil {
+	reads.Go(func() error {
+		var err error
+		finishes, err = s.store.LatestTaskTurnFinishes(readCtx, finishIDs)
+		return err
+	})
+
+	if err := reads.Wait(); err != nil {
 		return PetDesk{}, err
 	}
 	pendingByTask := petPendingApprovalTaskMap(pendingApprovals)
-	unresolved, err := s.store.TasksWithUnresolvedPetApproval(ctx)
-	if err != nil {
-		return PetDesk{}, err
-	}
-	finishes, err := s.store.LatestTaskTurnFinishes(ctx, recentIDs)
-	if err != nil {
-		return PetDesk{}, err
-	}
 	recentCutoff := input.now.Add(-petDeskRecentWindow)
 	for _, id := range recentIDs {
 		task := taskByID[id]
@@ -399,8 +422,8 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
 	loops, agenda := petReadCoreFile(root, petCoreLoopsPath), petReadCoreFile(root, petCoreAgendaPath)
 	desk.WaitingOthers = append(desk.WaitingOthers, petDeskLedgerWaits(loops, agenda, pendingIDs)...)
-	desk.OpenLoops, desk.OpenLoopsTotal = petOpenLoopItems(loops, petDeskLoopLimit, petDeskLedgerRunes)
-	desk.Agenda, desk.AgendaTotal = petAgendaItems(agenda, petDeskAgendaLimit, petDeskLedgerRunes)
+	desk.OpenLoops, desk.OpenLoopsTotal, desk.OpenLoopSource = petDeskLedgerRows(loops, petDeskLoopLimit, false)
+	desk.Agenda, desk.AgendaTotal, desk.AgendaSource = petDeskLedgerRows(agenda, petDeskAgendaLimit, true)
 
 	if err := s.fillDeskProgress(ctx, &desk, open, input, projectNames, cards, turns, finishes, pendingByTask); err != nil {
 		return PetDesk{}, err
@@ -437,8 +460,14 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	if len(desk.Running) > petDeskRunningLimit {
 		desk.Running = desk.Running[:petDeskRunningLimit]
 	}
-	for index := range desk.Running {
-		desk.Running[index].Hardware = s.petDeskHardware(ctx, desk.Running[index].TaskID)
+	runningIDs := make([]string, 0, len(desk.Running))
+	for _, row := range desk.Running {
+		runningIDs = append(runningIDs, row.TaskID)
+	}
+	if labels, err := s.store.PetDeskHardwareLabels(ctx, runningIDs); err == nil {
+		for index := range desk.Running {
+			desk.Running[index].Hardware = labels[desk.Running[index].TaskID]
+		}
 	}
 
 	if corrections := s.petOpenCorrections(ctx); len(corrections) > 0 {
@@ -501,24 +530,6 @@ func petDeskFirst(items []string) string {
 
 // petDeskHardware names the hardware resources bound to a running Task. A
 // failed lookup leaves the row without hardware instead of failing the desk.
-func (s *Service) petDeskHardware(ctx context.Context, taskID string) []string {
-	bindings, err := s.store.TaskHardwareBindings(ctx, taskID)
-	if err != nil || len(bindings) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
-		name := binding.ResourceID
-		if resource, resourceErr := s.store.HardwareResource(ctx, binding.ResourceID); resourceErr == nil {
-			if description := strings.TrimSpace(resource.Description); description != "" {
-				name = description
-			}
-		}
-		names = append(names, name)
-	}
-	return names
-}
-
 // PetTaskStateCard is the Task's own "where it stands" note as the pet reads
 // it: the short status, what comes next and what waits on the Owner.
 type PetTaskStateCard struct {

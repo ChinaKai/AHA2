@@ -156,6 +156,7 @@ web/src/api.ts	PATCH	/api/v1/pet/watches/${encodeURIComponent(taskID)}	1
 web/src/api.ts	POST	/api/v1/pet/watches/${encodeURIComponent(taskID)}	1
 web/src/api.ts	GET/see-source	"/api/v1/pet/workbench${suffix ? `?${suffix}` : """"}"	1
 web/src/api.ts	PUT	/api/v1/pet/workbench/${encodeURIComponent(section)}/${encodeURIComponent(name)}	1
+web/src/api.ts	POST	/api/v1/pet/workbench/core/${encodeURIComponent(name)}/close-entry	1
 web/src/api.ts	GET/see-source	"/api/v1/pet/workbench/insights${options.records ? ""?records=1"" : """"}"	1
 web/src/api.ts	POST	/api/v1/projects	1
 web/src/api.ts	GET/see-source	"/api/v1/projects${query.size ? `?${query}` : """"}"	1

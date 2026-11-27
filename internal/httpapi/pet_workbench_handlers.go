@@ -14,15 +14,19 @@ import (
 )
 
 func (s *Server) petWorkbench(writer http.ResponseWriter, request *http.Request) {
+	start := time.Now()
 	// A workbench read can wait behind a busy database. Bound it so the page
 	// gets a retryable error instead of an indefinite "reading" state.
 	ctx, cancel := context.WithTimeout(request.Context(), 10*time.Second)
 	defer cancel()
 	query := request.URL.Query()
+	overview := query.Get("view") == "overview"
 	view, err := s.app.PetWorkbenchWithOptions(ctx, app.PetWorkbenchOptions{
 		ApprovalLimit: petWorkbenchQueryLimit(query.Get("approval_limit"), 50),
 		WorklogLimit:  petWorkbenchQueryLimit(query.Get("worklog_limit"), 30),
+		OverviewOnly:  overview,
 	})
+	defer view.LogSlowResponse(start, overview)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "pet_workbench_failed")
 		return
@@ -31,8 +35,9 @@ func (s *Server) petWorkbench(writer http.ResponseWriter, request *http.Request)
 		"ok":   true,
 		"core": view.Core, "worklog": view.Worklog, "worklog_total": view.WorklogTotal,
 		"approvals": view.Approvals, "approval_total": view.ApprovalTotal,
-		"approval_counts": view.ApprovalCounts,
-		"watches":         view.Watches, "task": view.Task, "updated_at": view.UpdatedAt,
+		"desk_approval_recommendations": view.DeskApprovalRecommendations,
+		"approval_counts":               view.ApprovalCounts,
+		"watches":                       view.Watches, "task": view.Task, "updated_at": view.UpdatedAt,
 		"channels": view.Channels, "channel_total": view.ChannelTotal, "channel_note": view.ChannelNote,
 		"inspection": view.Inspection, "desk": view.Desk,
 	})
@@ -108,6 +113,29 @@ func (s *Server) savePetWorkbenchDocument(section string) http.HandlerFunc {
 		s.audit(request, "pet.workbench.document.save", "pet_workspace", section+"/"+name, nil)
 		writeJSON(writer, http.StatusOK, map[string]any{"ok": true})
 	}
+}
+
+func (s *Server) closePetLedgerEntry(writer http.ResponseWriter, request *http.Request) {
+	var input struct {
+		Hash   string `json:"hash"`
+		Line   int    `json:"line"`
+		Status string `json:"status"`
+	}
+	if err := decodeJSON(request, &input); err != nil || input.Hash == "" || input.Line <= 0 {
+		writeError(writer, http.StatusBadRequest, "invalid_ledger_entry")
+		return
+	}
+	name := request.PathValue("name")
+	if err := s.app.ClosePetLedgerEntry(request.Context(), name, input.Hash, input.Line, input.Status); err != nil {
+		if errors.Is(err, app.ErrPetLedgerChanged) {
+			writeError(writer, http.StatusConflict, "pet_ledger_changed")
+			return
+		}
+		writeError(writer, http.StatusBadRequest, "close_pet_ledger_entry_failed")
+		return
+	}
+	s.audit(request, "pet.workbench.ledger.close", "pet_workspace", "core/"+name, map[string]any{"line": input.Line, "status": input.Status})
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) resolvePetApproval(writer http.ResponseWriter, request *http.Request) {

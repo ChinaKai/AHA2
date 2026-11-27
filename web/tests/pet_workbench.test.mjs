@@ -595,7 +595,7 @@ test("workbench wiring uses the guarded loader and a compact overview", async ()
   const api = await readFile(resolve(root, "web/src/api.ts"), "utf8");
   const loader = await readFile(resolve(root, "web/src/pet_workbench.ts"), "utf8");
   assert.match(main, /createPetWorkbenchLoader\(/);
-  assert.match(main, /api\.petWorkbench\(\{approvalLimit, worklogLimit\}, signal\)/);
+  assert.match(main, /api\.petWorkbench\(\{approvalLimit, worklogLimit, overviewOnly: scope === "overview"\}, signal\)/);
   assert.match(main, /isCurrent: \(\) => body\.isConnected && petWorkbenchPageKeeper\.binding === binding/);
   assert.match(main, /renderPetOverview\(\{/);
   assert.match(main, /inspection: view\.inspection/);
@@ -653,7 +653,7 @@ test("live pet_approval events refresh the mounted approval list", async () => {
   // and entering records re-reads because events that arrived on another tab
   // cannot patch the mounted rows.
   assert.match(main, /binding\.refresh = \(\) => \{\s*if \(active === "records"\) refreshApprovals\(\);\s*else approvalEventMissed = true;\s*\};/);
-  assert.match(main, /if \(active === "records" && approvalEventMissed\) \{\s*approvalEventMissed = false;\s*void load\(\);/);
+  assert.match(main, /\(active === "records" && approvalEventMissed\)\) \{\s*approvalEventMissed = false;\s*void loadForScope\(\);/);
   // An event during an in-flight read queues exactly one follow-up.
   assert.match(main, /if \(approvalRefreshQueued\) return;/);
   assert.match(main, /approvalRefreshQueued = true;/);
@@ -2357,6 +2357,25 @@ test("record documents hide only a matching first level-one heading", async () =
     assert.match(render("## "+date), /<h2>2026-11-27<\/h2>/);
     assert.match(render("Intro\n\n# "+date), /<p>Intro<\/p><h1>2026-11-27<\/h1>/);
     assert.match(render("    # "+date), /# 2026-11-27/);
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("live ledger rows sort by age and leave archive order untouched", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const content = "# loops.md\n- waiting | 2025-05-01 | newer\n- open | undated\n- waiting | 2023/02/05 | older\n## Closed\n- done | 2021-04-05 | archived first\n- done | 2020-01-01 | archived second";
+    const html = renderPetRecords([{name:"loops.md",content,ledger:{hash:"same-file",lines:[2,3,4]}}],[],
+      {group:"promises",translate:i18n.t,emptyCore:"Empty",emptyWorklog:"Empty"});
+    const rows = [...html.matchAll(/<li class="pet-ledger-entry">[\s\S]*?<\/li>/g)].map(match => match[0]);
+    assert.deepEqual(rows.map(row => row.match(/<strong data-i18n-ignore>([^<]+)</)?.[1]),
+      ["older","newer","undated","archived first","archived second"]);
+    assert.match(rows[0], /pet-ledger-age overdue[^>]*>Waiting days: \d+/);
+    assert.match(rows[0], /data-ledger-hash="same-file" data-ledger-line="4"/);
+    assert.match(rows[2], /data-pet-ledger-close="done"/);
+    assert.doesNotMatch(rows[2], /pet-ledger-age/);
+    assert.doesNotMatch(rows[3], /pet-ledger-age|data-pet-ledger-close/);
   } finally {
     i18n.applyLocale("zh-CN");
   }
