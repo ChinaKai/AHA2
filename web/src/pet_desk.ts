@@ -1313,7 +1313,7 @@ function renderRecordLedger(content: string): string {
       entries.push(renderPetLedgerLine(entry));
     } else {
       flushEntries();
-      prose.push(line);
+      if (prose.length || line.trim()) prose.push(line);
     }
   }
   flushEntries();
@@ -1328,7 +1328,7 @@ export function bindPetRecordLedger(root: ParentNode, translate: Translate): () 
   const observer = new ResizeObserver(entries => {
     for (const {target} of entries) {
       const button = buttons.get(target);
-      if (button?.getAttribute("aria-expanded") === "false") button.hidden = target.scrollHeight <= target.clientHeight;
+      if (button?.getAttribute("aria-expanded") === "false") button.hidden = target.scrollHeight <= target.clientHeight + 1;
     }
   });
   const labels = petRecordsText(translate);
