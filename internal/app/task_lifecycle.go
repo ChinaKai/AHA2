@@ -205,8 +205,12 @@ func (s *Service) setLifecycleIdleSince(ctx context.Context, view *TaskLifecycle
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	goalChange := ""
+	if history := card.GoalHistory; len(history) > 0 {
+		goalChange = history[len(history)-1].ChangeType
+	}
 	row, stalled := taskStall(task, store.TaskStateCard{NextSteps: card.NextSteps, OpenQuestions: card.OpenQuestions},
-		wait, store.MainTurnBrief{Status: string(turn.Status), FinishedAt: turn.FinishedAt}, s.now().UTC(),
+		wait, store.MainTurnBrief{Status: string(turn.Status), FinishedAt: turn.FinishedAt}, goalChange, s.now().UTC(),
 		petWorkStateWatchIgnored(watch),
 		slices.ContainsFunc(approvals, func(a domain.PetApproval) bool { return a.Status == "pending" || a.Status == "executing" }),
 		slices.ContainsFunc(reviews, func(r store.TaskLifecycleReviewResult) bool { return petCodeReviewInFlight(r.Status) }))

@@ -593,6 +593,10 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	if err != nil {
 		return nil, nil, err
 	}
+	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, waitingIDs)
+	if err != nil {
+		return nil, nil, err
+	}
 	unresolved, err := s.store.TasksWithUnresolvedPetApproval(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -603,7 +607,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	for _, task := range tasks {
 		card := cards[task.ID]
 		if row, ok := taskStall(task.Task, card, taskStuckOn(card.Lines), finishes[task.ID],
-			now, false, unresolved[task.ID], activeReviews[task.ID] != ""); ok {
+			goalChanges[task.ID], now, false, unresolved[task.ID], activeReviews[task.ID] != ""); ok {
 			item := PetStalledTask{ID: row.TaskID, Code: row.TaskCode, IdleMinutes: int(now.Sub(row.Since) / time.Minute)}
 			if canViewTasks || task.createdByPet {
 				item.Title, item.LineID, item.LineTitle, item.Detail = row.Title, row.LineID, row.LineTitle, row.Detail

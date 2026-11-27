@@ -177,7 +177,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	}
 	taskByID := make(map[string]domain.Task, len(input.tasks))
 	var open []domain.Task
-	var waitingIDs, turnIDs, recentIDs []string
+	var waitingIDs, stallIDs, turnIDs, recentIDs []string
 	for _, task := range input.tasks {
 		taskByID[task.ID] = task
 		watch, hasWatch := input.watches[task.ID]
@@ -191,6 +191,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		}
 		if task.Status != domain.TaskDraft {
 			recentIDs = append(recentIDs, task.ID)
+		}
+		if task.Status == domain.TaskWaitingUser {
+			stallIDs = append(stallIDs, task.ID)
 		}
 		switch task.Status {
 		case domain.TaskWaitingUser, domain.TaskBlocked, domain.TaskFailed:
@@ -208,6 +211,10 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		return PetDesk{}, err
 	}
 	turns, err := s.store.LatestMainTurnBriefs(ctx, turnIDs)
+	if err != nil {
+		return PetDesk{}, err
+	}
+	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, stallIDs)
 	if err != nil {
 		return PetDesk{}, err
 	}
@@ -306,7 +313,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		if task.Status == domain.TaskWaitingUser {
 			wait := taskStuckOn(card.Lines)
 			need.StuckOn = wait.on
-			if idle, ok := taskStall(task, card, wait, turn, input.now, false, unresolved[task.ID], false); ok {
+			if idle, ok := taskStall(task, card, wait, turn, goalChanges[task.ID], input.now, false, unresolved[task.ID], false); ok {
 				desk.Stalled = append(desk.Stalled, idle)
 				continue
 			}

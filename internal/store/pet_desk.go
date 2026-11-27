@@ -189,3 +189,43 @@ func (s *Store) TasksWithUnresolvedPetApproval(ctx context.Context) (map[string]
 	}
 	return targets, rows.Err()
 }
+
+// LatestTaskGoalChangeTypes reads each Task's latest goal event by sequence.
+// Tasks with no goal history are absent from the result.
+func (s *Store) LatestTaskGoalChangeTypes(ctx context.Context, taskIDs []string) (map[string]string, error) {
+	result := make(map[string]string, len(taskIDs))
+	for start := 0; start < len(taskIDs); start += petDeskBatchSize {
+		end := min(start+petDeskBatchSize, len(taskIDs))
+		args := make([]any, end-start)
+		for index, id := range taskIDs[start:end] {
+			args[index] = id
+		}
+		if err := s.latestTaskGoalChangeTypeBatch(ctx, args, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func (s *Store) latestTaskGoalChangeTypeBatch(ctx context.Context, args []any, result map[string]string) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT t.id,COALESCE((
+			SELECT change_type FROM task_goal_events WHERE task_id=t.id
+			ORDER BY sequence DESC LIMIT 1
+		),'')
+		FROM tasks t WHERE t.id IN (`+placeholders(len(args))+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, changeType string
+		if err := rows.Scan(&id, &changeType); err != nil {
+			return err
+		}
+		if changeType != "" {
+			result[id] = changeType
+		}
+	}
+	return rows.Err()
+}

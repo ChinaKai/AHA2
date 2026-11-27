@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -516,4 +517,109 @@ func TestPetDeskCardOnlyStallExpiresButAnOpenLineDoesNot(t *testing.T) {
 			t.Fatalf("a dormant card-only task waits for the next message: %s = %+v", id, later[id])
 		}
 	}
+}
+
+func TestStallListsUseLatestGoalEvent(t *testing.T) {
+	f := newPetDeskFixture(t)
+	finished := f.now.Add(-30 * time.Minute)
+	histories := []struct {
+		taskID      string
+		stop, start string
+		line        bool
+	}{
+		{"legacy-complete", "complete", "reopen", false},
+		{"line-pause", "pause", "resume", true},
+		{"line-complete", "complete", "revise", true},
+		{"legacy-pause", "pause", "set", false},
+		{"no-goal-history", "", "", false},
+	}
+	for _, history := range histories {
+		task := f.task(history.taskID, domain.TaskWaitingUser, time.Hour)
+		f.lifecycleTurn(task, "main", domain.TurnSucceeded, finished)
+		f.card(task.ID, "plan", []string{"next action"}, nil, finished)
+		if history.line {
+			f.lines(task, stallPatch("own-work", "self", "open", ""))
+		}
+		if err := f.database.UpsertPetTaskWatch(f.ctx, task.ID, "manual", finished); err != nil {
+			t.Fatal(err)
+		}
+		if history.stop == "" {
+			// Simulate an imported Task whose goal events were never recorded.
+			raw, err := sql.Open("sqlite", f.databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = raw.ExecContext(f.ctx, "DELETE FROM task_goal_events WHERE task_id=?", task.ID)
+			raw.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := f.database.UpdateTaskGoalWithEvent(f.ctx, domain.TaskGoalChange{
+			TaskID: task.ID, GoalAfter: task.CurrentGoal, ChangeType: history.stop, Reason: "stop", CreatedAt: f.now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(stalledIDs []string) {
+		t.Helper()
+		desk := f.desk()
+		state, err := f.service.PetWorkState(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var deskIDs, petIDs []string
+		for _, item := range desk.Stalled {
+			deskIDs = append(deskIDs, item.TaskID)
+		}
+		for _, item := range state.StalledTasks {
+			petIDs = append(petIDs, item.ID)
+		}
+		slices.Sort(deskIDs)
+		slices.Sort(petIDs)
+		slices.Sort(stalledIDs)
+		if !slices.Equal(deskIDs, stalledIDs) || desk.StalledTotal != len(stalledIDs) {
+			t.Errorf("desk stalled = %v (total %d), want %v", deskIDs, desk.StalledTotal, stalledIDs)
+		}
+		if !slices.Equal(petIDs, stalledIDs) {
+			t.Errorf("pet stalled = %v, want %v", petIDs, stalledIDs)
+		}
+		for _, id := range []string{"legacy-complete", "line-pause", "line-complete", "legacy-pause", "no-goal-history"} {
+			task, err := f.database.Task(f.ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := f.service.TaskLifecycle(f.ctx, task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantIdle := time.Time{}
+			if slices.Contains(stalledIDs, id) {
+				wantIdle = finished
+			}
+			if !view.Now.IdleSince.Equal(wantIdle) {
+				t.Errorf("lifecycle %s idle_since = %v, want %v", id, view.Now.IdleSince, wantIdle)
+			}
+			inLater := slices.ContainsFunc(desk.Later, func(item PetDeskNeed) bool {
+				return item.TaskID == id && item.Kind == PetDeskLaterNextStep
+			})
+			if inLater == slices.Contains(stalledIDs, id) {
+				t.Errorf("desk %s later = %v, expected the opposite of stalled membership", id, inLater)
+			}
+		}
+	}
+	read([]string{"no-goal-history"})
+	for _, history := range histories {
+		if history.start == "" {
+			continue
+		}
+		// Sequence, not the event's timestamp, decides which event wins.
+		if err := f.database.UpdateTaskGoalWithEvent(f.ctx, domain.TaskGoalChange{
+			TaskID: history.taskID, GoalAfter: "New goal " + history.taskID, ChangeType: history.start, Reason: "continue", CreatedAt: finished,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read([]string{"legacy-complete", "line-pause", "line-complete", "legacy-pause", "no-goal-history"})
 }

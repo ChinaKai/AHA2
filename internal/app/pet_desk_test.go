@@ -323,6 +323,15 @@ func TestStoreDeskBatchesReadAcrossBatchBoundary(t *testing.T) {
 	if empty, err := fixture.database.TaskStateCards(fixture.ctx, nil); err != nil || len(empty) != 0 {
 		t.Fatalf("empty cards = %+v, %v", empty, err)
 	}
+	if err := fixture.database.UpdateTaskGoalWithEvent(fixture.ctx, domain.TaskGoalChange{
+		TaskID: last.ID, GoalAfter: last.CurrentGoal, ChangeType: "pause", Reason: "wait", CreatedAt: fixture.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	goals, err := fixture.database.LatestTaskGoalChangeTypes(fixture.ctx, ids)
+	if err != nil || len(goals) != 2 || goals[first.ID] != "set" || goals[last.ID] != "pause" {
+		t.Fatalf("goal change types across batches = %+v, %v", goals, err)
+	}
 }
 
 func TestPetReadsTaskStateCardQuestions(t *testing.T) {

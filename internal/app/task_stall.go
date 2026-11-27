@@ -74,10 +74,10 @@ type PetDeskStalledTask struct {
 }
 
 func taskStall(task domain.Task, card store.TaskStateCard, wait taskLineWait, turn store.MainTurnBrief,
-	now time.Time, ignored, awaitingApproval, underReview bool) (PetDeskStalledTask, bool) {
+	goalChange string, now time.Time, ignored, awaitingApproval, underReview bool) (PetDeskStalledTask, bool) {
 	if task.Status != domain.TaskWaitingUser || !domain.TurnStatus(turn.Status).EndedCleanly() ||
 		turn.FinishedAt.IsZero() || now.Sub(turn.FinishedAt) <= taskStallGrace ||
-		ignored || awaitingApproval || underReview {
+		ignored || awaitingApproval || underReview || goalChange == "complete" || goalChange == "pause" {
 		return PetDeskStalledTask{}, false
 	}
 	detail := wait.self.Step
