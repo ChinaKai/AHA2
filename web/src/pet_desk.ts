@@ -6,7 +6,7 @@
 // which the shell needs before this chunk arrives.
 import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetKnowledgeHealth, PetKnowledgePending, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
 import {currentLocale} from "./i18n.js";
-import {petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
+import {petApprovalActivityTime, petApprovalResolvedTime, petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
 import type {PetRecordGroup} from "./pet_workbench.js";
 import {petWatchActionKeys} from "./ui_helpers.js";
 
@@ -317,24 +317,20 @@ function renderLegacyPetOverview(options: PetOverviewOptions): string {
 
   const watched = watches.filter(item => petWatchState(item) === "followed");
 
-  const activities: Array<{time: string; html: string}> = [];
+  const activities: Array<{time: number; html: string}> = [];
   for (const item of approvals) {
     activities.push({
-      time: item.resolved_at || item.created_at || "",
+      time: petApprovalActivityTime(item),
       html: `<button type="button" class="pet-overview-activity" data-pet-approval-open="${escapeHTML(item.id)}"><span class="pet-overview-activity-kind">${escapeHTML(translate("petWorkbench.overviewApprovalKind"))}</span><strong>${escapeHTML(item.title || "")}</strong><small>${escapeHTML(options.formatTime(item.created_at || ""))}</small></button>`,
     });
   }
   for (const item of watched) {
     activities.push({
-      time: item.updated_at || "",
+      time: Date.parse(item.updated_at || "") || 0,
       html: `<button type="button" class="pet-overview-activity" data-pet-task-lifecycle="${escapeHTML(item.task_id)}"><span class="pet-overview-activity-kind">${escapeHTML(translate("petWorkbench.overviewTaskKind"))}</span><strong data-i18n-ignore>${escapeHTML(item.title || item.task_id)}</strong><small>${escapeHTML(options.formatTime(item.updated_at || ""))}</small></button>`,
     });
   }
-  activities.sort((left, right) => {
-    const leftTime = Date.parse(left.time) || 0;
-    const rightTime = Date.parse(right.time) || 0;
-    return rightTime - leftTime;
-  });
+  activities.sort((left, right) => right.time - left.time);
   const recent = activities.length
     ? activities.slice(0, 5).map(item => item.html).join("")
     : `<div class="field-help">${escapeHTML(translate("petWorkbench.overviewEmptyActivity"))}</div>`;
@@ -1547,11 +1543,7 @@ export function petRecordsText(translate: Translate): Translate {
 // executing rows sort by when they were created, resolved rows by when they
 // were resolved. The input array is not touched.
 export function sortPetApprovalHistory<T extends {status?: string; created_at?: string; resolved_at?: string}>(items: T[]): T[] {
-  const time = (item: T): number => {
-    const parsed = Date.parse(String(item.resolved_at || item.created_at || ""));
-    return Number.isFinite(parsed) ? parsed : 0;
-  };
-  return [...items].sort((left, right) => time(right) - time(left));
+  return [...items].sort((left, right) => petApprovalActivityTime(right) - petApprovalActivityTime(left));
 }
 
 export interface PetApprovalHistoryOptions {
@@ -1575,7 +1567,7 @@ export function renderPetApprovalHistory(items: PetApproval[], options: PetAppro
     const pending = item.status === "pending" || item.status === "executing";
     const minutes = petApprovalWaitingMinutes(item, options.now);
     const duration = pending ? petApprovalWaitingText(item, options.now, translate) :
-      item.resolved_at && minutes !== null ? petApprovalDurationText(minutes, translate) : "";
+      petApprovalResolvedTime(item.resolved_at) !== undefined && minutes !== null ? petApprovalDurationText(minutes, translate) : "";
     const decision = item.decision_reason || (item.kind === "owner_decision" && item.status === "approved" ? item.resolution : undefined);
     return `<tr data-pet-record-approval-row>
       <td>${deskText(options.formatTime?.(item.created_at) ?? item.created_at)}</td>
