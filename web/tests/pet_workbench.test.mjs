@@ -670,7 +670,7 @@ const approvalRow = (id, kind, status) => ({id, kind, status, title: id, summary
 const approvalCount = (kind, status, count) => ({kind, status, count});
 const approvalTranslations = {
   "petWorkbench.loadMore": "加载更多",
-  "petWorkbench.loadingMore": "加载中…",
+  "petWorkbench.loadingMore": "读取中…",
   "petWorkbench.loadedCount": "已显示 {shown} / 共 {total} 条",
   "petWorkbench.approvalLimitReached": "审批仅加载最近 {limit} 条。",
 };
@@ -785,7 +785,7 @@ test("approval load-more markup matches the task list component and loading stat
 
   const loading = renderPetApprovalLoadMore({shown: 10, total: 15, canLoadMore: true}, true, approvalText, '<svg class="spin"></svg>');
   assert.match(loading, /<button type="button" data-pet-load-more="approval" disabled>/);
-  assert.match(loading, /<svg class="spin"><\/svg>加载中…/);
+  assert.match(loading, /<svg class="spin"><\/svg>读取中…/);
 
   const complete = renderPetApprovalLoadMore({shown: 3, total: 3, canLoadMore: false}, false, approvalText);
   assert.doesNotMatch(complete, /<button/);
@@ -1402,7 +1402,7 @@ test("desk pet side lists corrections, loops and agenda with totals", async () =
   const i18n = await deskCatalog("zh-CN");
   const html = renderDesk(deskOptions(i18n, deskFixture()));
   const pet = section(html, "pet-desk-pet");
-  assert.match(pet, /<h4>你最近的纠正（1）<\/h4><ul class="pet-desk-ledger"><li><strong><span data-i18n-ignore>Delete workspace X<\/span><\/strong><span class="pet-desk-quote"><span data-i18n-ignore>Keep it for comparison<\/span><\/span><\/li><\/ul>/);
+  assert.match(pet, /<h4>你最近的纠正（1）<\/h4>\s*<ul class="pet-desk-ledger"><li><strong><span data-i18n-ignore>Delete workspace X<\/span><\/strong><span class="pet-desk-quote"><span data-i18n-ignore>Keep it for comparison<\/span><\/span><\/li><\/ul>/);
   assert.match(pet, /<h4>未闭环 5 条<\/h4>[\s\S]*loop three[\s\S]*还有 2 条未显示/);
   assert.match(pet, /<h4>议程 3 条<\/h4>[\s\S]*agenda two[\s\S]*还有 1 条未显示/);
   assert.match(pet, /<button type="button" data-pet-overview-jump="records">到记录页看全部<\/button>/);
@@ -2181,4 +2181,36 @@ test("progress payload selects the new overview and leaves unrecorded fields emp
   } finally {
     i18n.applyLocale("zh-CN");
   }
+});
+
+test("ledger rows preserve titles, dates, unknown statuses and trailing excerpts", async () => {
+  const {parsePetLedgerLine} = await import("../build/pet_desk.js");
+  for (const [input, expected] of [
+    ["waiting | 2026-09-03 | Local install | Waiting for feedback | Not deployed", {status:"waiting", date:"2026-09-03", title:"Local install", detail:"Waiting for feedback · Not deployed"}],
+    ["open | Collect logs | Next turn", {status:"open", date:"", title:"Collect logs", detail:"Next turn"}],
+    ["next | Follow up", {status:"next", date:"", title:"Follow up", detail:""}],
+    ["A raw note", null],
+    ["waiting | 2026-09-03 |  | Some detail", null],
+    ["waiting |  | More detail", null],
+    ["blocked | Title |  | note | ", {status:"blocked", date:"", title:"Title", detail:"note"}],
+    ["custom | Title | truncated…", {status:"custom", date:"", title:"Title", detail:"truncated…"}],
+    ["waiting | 2026-09-03 | Trunc…", {status:"waiting", date:"2026-09-03", title:"Trunc…", detail:""}],
+  ]) assert.deepEqual(parsePetLedgerLine(input), expected, input);
+});
+
+test("the progress footer uses the same weekly counts and preserves wait and error states", async () => {
+  const {renderPetInsightsBody, renderPetInsightsPlaceholder} = await import("../build/pet_desk.js");
+  const i18n = await deskCatalog("zh-CN");
+  const options = {translate:i18n.t, formatTime:v=>v, footer:true};
+  assert.match(renderPetInsightsPlaceholder(i18n.t, true), /data-pet-insights="footer"[\s\S]*读取中/);
+  assert.match(renderPetInsightsBody(null, options), /role="status">暂时读不到近 7 天的数据/);
+  const value = {from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",actions:283,corrections:17,ideas:1,
+    approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
+  const html = renderPetInsightsBody(value, options);
+  assert.deepEqual([...html.matchAll(/<li><strong>(\d+)<\/strong>/g)].map(match=>+match[1]), [283,61,17,1497]);
+  assert.match(html.replace(/<[^>]*>/g, ""), /已批准 29 · 已否决 22 · 已取消 9 · 还在等 1/);
+  assert.match(html, /其中 273 次没有要推进的事/);
+  assert.match(html, /<p class="pet-week-extras">想法 1 条 · 这 7 天用了 50,000 Token<\/p>/);
+  assert.match(html, /<header>[^]*?pet-desk-insights-range[^]*?<\/header>/);
+  assert.doesNotMatch(renderPetInsightsBody({...value,wakes:{...value.wakes,token_scope:"cumulative"}}, options), /Token/);
 });

@@ -4077,7 +4077,12 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // gzip, and this build is 232,013 JS + 59,448 CSS + 491 bootstrap bytes.
   // Steps five to seven merged: 233,923 JS + 62,063 CSS and boot script =
   // 295,986. Ceil to the next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 296192;
+  // Step eight's footer shares rendering helpers but adds styles and
+  // keeps the focused weekly scroller through a refresh. Measured with
+  // masked-query level-5 gzip, including the scale bootstrap:
+  // c31e23e 233,992 JS + 61,566 CSS + 491 bootstrap = 296,049 bytes.
+  // The footer is 234,053 JS + 61,951 CSS + 491 bootstrap = 296,495 bytes.
+  const FIRST_SCREEN_GZIP_BUDGET = 296704;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

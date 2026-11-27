@@ -398,8 +398,9 @@ function deskTruncated(total: number, shown: number, translate: Translate): stri
 // deskScroll wraps a block's rows. On a wide screen the desk fits the
 // viewport and each block scrolls inside this wrapper under its fixed header;
 // tabindex lets the keyboard reach a wrapper whose rows have no buttons.
-function deskScroll(inner: string): string {
-  return `<div class="pet-desk-scroll" tabindex="0">${inner}</div>`;
+function deskScroll(inner: string, labelID?: string): string {
+  const label = labelID ? ` role="region" aria-labelledby="${labelID}"` : "";
+  return `<div class="pet-desk-scroll" tabindex="0"${label}>${inner}</div>`;
 }
 
 // deskDetail is a row's explanatory line. CSS clamps it to two lines; the
@@ -746,33 +747,53 @@ function renderDeskStatus(desk: PetDesk, options: PetOverviewOptions, totals: {n
   </section>`;
 }
 
-function renderDeskPetSide(desk: PetDesk, translate: Translate): string {
+// The source sends pipe-separated ledger rows, sometimes cut off by the
+// digest's text limit. A null result preserves the whole original row.
+export function parsePetLedgerLine(row: string): {status: string; title: string; date: string; detail: string} | null {
+  const [status, first, ...rest] = row.split("|").map(part => part.trim());
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(first ?? "") ? first : "";
+  const [title, ...detail] = date ? rest : [first, ...rest];
+  return title ? {status, title, date, detail: detail.filter(Boolean).join(" · ")} : null;
+}
+
+function renderPetLedgerLine(row: string): string {
+  const fields = parsePetLedgerLine(row);
+  if (!fields) return deskText(row, "li");
+  const status = fields.status.replace(/^\[|\]$/g, "").toLowerCase();
+  const keys = {waiting: "ledgerWaiting", open: "ledgerOpen", blocked: "ledgerBlocked", next: "ledgerNext"} as const;
+  const known = Object.hasOwn(keys, status) ? keys[status as keyof typeof keys] : undefined;
+  const chip = known
+    ? `<span class="pet-ledger-state" data-ledger-state="${status}">${escapeHTML(deskCopy(known))}</span>`
+    : fields.status ? deskText(fields.status, "span", "pet-ledger-state") : "";
+  return `<li class="pet-ledger-entry"><div>${chip}${deskText(fields.title, "strong")}${fields.date ? `<time datetime="${escapeHTML(fields.date)}" data-i18n-ignore>${escapeHTML(fields.date)}</time>` : ""}</div>
+    ${fields.detail ? deskText(fields.detail, "p", "pet-ledger-detail") : ""}</li>`;
+}
+
+function renderDeskPetSide(desk: PetDesk, translate: Translate, sweep = ""): string {
   const corrections = deskList<PetDeskCorrection>(desk.corrections).filter(item => textValue(item.owner_note));
   const loops = deskStrings(desk.open_loops);
   const agenda = deskStrings(desk.agenda);
   const loopsTotal = deskTotal(desk.open_loops_total, loops.length);
   const agendaTotal = deskTotal(desk.agenda_total, agenda.length);
   const title = translate("petWorkbench.desk.petSide");
-  const correctionTitle = translate("petWorkbench.desk.corrections", {count: String(corrections.length)});
-  const correctionBody = corrections.length
-    ? `<ul class="pet-desk-ledger">${corrections.map(item => `<li><strong>${deskTitleHTML(item, translate)}</strong><span class="pet-desk-quote">${deskText(textValue(item.owner_note))}</span></li>`).join("")}</ul>`
-    : `<div class="field-help">${escapeHTML(translate("petWorkbench.desk.emptyCorrections"))}</div>`;
-  const ledger = (key: string, items: string[], total: number): string => `<div class="pet-desk-ledger-group">
-      <h4>${escapeHTML(translate(key, {count: String(total)}))}</h4>
-      ${items.length ? `<ul class="pet-desk-ledger">${items.map(item => deskText(item, "li")).join("")}</ul>${deskTruncated(total, items.length, translate)}` : ""}
-    </div>`;
-  const header = `<header><h3>${escapeHTML(title)}</h3><button type="button" data-pet-overview-jump="records">${escapeHTML(translate("petWorkbench.desk.toRecords"))}</button></header>`;
-  if (!corrections.length && loopsTotal === 0 && agendaTotal === 0) {
-    return `<section class="pet-desk-section pet-desk-pet" id="pet-desk-pet" aria-label="${escapeHTML(title)}">
+  const correctionRows = corrections.map(item => `<li><strong>${deskTitleHTML(item, translate)}</strong><span class="pet-desk-quote">${deskText(textValue(item.owner_note))}</span></li>`).join("");
+  const groups = [
+    {key: "openLoops", empty: "noLedgerLoops", rows: loops.map(renderPetLedgerLine).join(""), total: loopsTotal, shown: loops.length},
+    {key: "corrections", empty: "noLedgerCorrections", rows: correctionRows, total: corrections.length, shown: corrections.length},
+    {key: "agenda", empty: "noLedgerAgenda", rows: agenda.map(renderPetLedgerLine).join(""), total: agendaTotal, shown: agenda.length},
+  ] as const;
+  const filled = groups.filter(group => group.total > 0);
+  const header = `<header><h3 id="pet-desk-pet-title">${escapeHTML(title)}</h3><button type="button" data-pet-overview-jump="records">${escapeHTML(translate("petWorkbench.desk.toRecords"))}</button></header>`;
+  const text = filled.length
+    ? filled.map(({key, total, rows, shown}) => `<div class="pet-desk-ledger-group">
+        <h4>${escapeHTML(translate("petWorkbench.desk." + key, {count: String(total)}))}</h4>
+        ${rows ? `<ul class="pet-desk-ledger">${rows}</ul>` : ""}${deskTruncated(total, shown, translate)}
+      </div>`).join("") +
+      (filled.length < groups.length ? `<p class="pet-ledger-empty">${escapeHTML(groups.filter(group => !group.total).map(group => deskCopy(group.empty)).join(" · "))}</p>` : "")
+    : `<div class="field-help pet-desk-empty">${escapeHTML(translate("petWorkbench.desk.emptyPetSide"))}</div>`;
+  return `<section class="pet-desk-section pet-desk-pet" id="pet-desk-pet" aria-labelledby="pet-desk-pet-title">
     ${header}
-    <div class="field-help pet-desk-empty">${escapeHTML(translate("petWorkbench.desk.emptyPetSide"))}</div>
-  </section>`;
-  }
-  return `<section class="pet-desk-section pet-desk-pet" id="pet-desk-pet" aria-label="${escapeHTML(title)}">
-    ${header}
-    ${deskScroll(`<div class="pet-desk-ledger-group"><h4>${escapeHTML(correctionTitle)}</h4>${correctionBody}</div>
-    ${ledger("petWorkbench.desk.openLoops", loops, loopsTotal)}
-    ${ledger("petWorkbench.desk.agenda", agenda, agendaTotal)}`)}
+    ${filled.length || sweep ? deskScroll(sweep + text, "pet-desk-pet-title") : text}
   </section>`;
 }
 
@@ -787,6 +808,10 @@ export function petDeskReplyPreview(text: string): string {
 // the shared first-screen catalog does not grow for a desk-only button.
 export const PET_DESK_COPY = {
   "zh-CN": {expand: "展开", collapse: "收起", emptyUnfollowed: "没有未关注的任务。", updatedAt: "更新于 {time}", updateFailed: "刷新失败，稍后会再试；显示的是 {time} 的数据",
+    lastInspection: "上次巡检", lastPetReply: "宠物上次回复", noLedgerLoops: "没有未闭环的事", noLedgerCorrections: "没有待消化的纠正", noLedgerAgenda: "没有议程",
+    ledgerWaiting: "等待", ledgerOpen: "未闭环", ledgerBlocked: "卡住", ledgerNext: "待推进",
+    insightActions: "宠物自己办了", insightAsked: "提给你", insightCorrections: "你纠正了", insightWakes: "被唤醒",
+    insightNoop: "其中 {count} 次没有要推进的事",
     stalled: "停着没人推", stalledCount: "{count} 个停着", continueTask: "让它继续", send: "发送", sending: "发送中…", sent: "已发送继续消息",
     continueMessage: "继续：按状态卡上的下一步往下做；做不了就说明卡在哪。", sendFailed: "发送失败：{message}", sendFailedUnknown: "没有收到失败原因",
     noLines: "没有记录分线", linesForYou: "有 {count} 条线等你", blocker: "卡点：", waitingOn: "等", recent: "最近活动（{count}）", emptyRecent: "没有最近活动。",
@@ -798,6 +823,10 @@ export const PET_DESK_COPY = {
     confirmApprove: "确认批准？", confirm: "确认", cancel: "算了", working: "处理中…", approveFailed: "没有处理成功：{message}",
     rejectReason: "原因（宠物会记下来，写一句）", rejectReasonNamed: "否决“{title}”的原因", rejectConfirm: "确认否决", rejectNeedsReason: "写一句原因再否决"},
   "en-US": {expand: "Expand", collapse: "Collapse", emptyUnfollowed: "No unfollowed tasks.", updatedAt: "Updated {time}", updateFailed: "Refresh failed, will retry; showing data from {time}",
+    lastInspection: "Last check", lastPetReply: "Last pet reply", noLedgerLoops: "No open loops", noLedgerCorrections: "No pending corrections", noLedgerAgenda: "No agenda items",
+    ledgerWaiting: "Waiting", ledgerOpen: "Open", ledgerBlocked: "Blocked", ledgerNext: "Next",
+    insightActions: "Handled by the pet", insightAsked: "Put to you", insightCorrections: "Your corrections", insightWakes: "Wake-ups",
+    insightNoop: "{count} with nothing to move",
     stalled: "Stalled", stalledCount: "{count} stalled", continueTask: "Ask to continue", send: "Send", sending: "Sending…", sent: "Continue message sent",
     continueMessage: "Continue with the next step on your status card. If you cannot proceed, say what is blocking you.", sendFailed: "Could not send: {message}", sendFailedUnknown: "No reason was returned",
     noLines: "No workstreams recorded", linesForYou: "Workstreams for you ({count})", blocker: "Blocker:", waitingOn: "Waiting for", recent: "Recent activity ({count})", emptyRecent: "No recent activity.",
@@ -840,7 +869,7 @@ const PET_DESK_REPLY_SHORT = 40;
 // renderDeskLastReply is one line under the status row: what the pet said
 // in its latest finished round. No reply, no line. A longer reply shows a
 // one-line preview and an expand button; bindPetDesk wires the button.
-function renderDeskLastReply(reply: PetDeskLastReply | undefined, options: PetOverviewOptions, now: number): string {
+function renderDeskLastReply(reply: PetDeskLastReply | undefined, options: PetOverviewOptions, now: number, inPetCard = false): string {
   if (!reply || typeof reply !== "object" || Array.isArray(reply)) return "";
   const text = textValue(reply.text);
   if (!text && !reply.noop) return "";
@@ -851,6 +880,15 @@ function renderDeskLastReply(reply: PetDeskLastReply | undefined, options: PetOv
   const time = finished && petDeskElapsedMinutes(finished, now) !== null
     ? `<small>${escapeHTML(options.formatTime(finished))}</small>`
     : "";
+  if (inPetCard) {
+    const title = escapeHTML(deskCopy(reply.from_wake ? "lastInspection" : "lastPetReply"));
+    const content = reply.noop
+      ? `<p class="pet-desk-reply-noop">${escapeHTML(translate("petWorkbench.desk.lastNoop"))}</p>`
+      : `<div class="pet-sweep-preview">${deskText(petDeskReplyPreview(text), "span", "pet-desk-reply-text")}
+        <button type="button" class="pet-desk-reply-toggle" id="pet-side-reply-toggle" data-pet-desk-reply-toggle aria-expanded="false" aria-controls="pet-desk-reply-full">${escapeHTML(deskCopy("expand"))}</button>
+      </div><div class="pet-desk-reply-full" id="pet-desk-reply-full" tabindex="0" data-i18n-ignore hidden>${escapeHTML(text)}</div>`;
+    return `<div class="pet-desk-reply pet-side-sweep"><div class="pet-sweep-head"><h4>${title}</h4>${time}</div>${content}</div>`;
+  }
   if (reply.noop) {
     return `<section class="pet-desk-reply" aria-label="${escapeHTML(label)}"><strong>${escapeHTML(label)}</strong><span class="pet-desk-reply-noop">${escapeHTML(translate("petWorkbench.desk.lastNoop"))}</span>${time}</section>`;
   }
@@ -885,9 +923,9 @@ export function bindPetDesk(root: ParentNode): void {
 // The block starts as a placeholder inside the desk; the page fills it after
 // the insights request settles, so a slow or failed count never holds up the
 // desk itself.
-export function renderPetInsightsPlaceholder(translate: Translate): string {
+export function renderPetInsightsPlaceholder(translate: Translate, footer = false): string {
   const title = translate("petWorkbench.insights.title");
-  return `<section class="pet-desk-section pet-desk-insights" id="pet-desk-insights" aria-label="${escapeHTML(title)}" data-pet-insights>
+  return `<section class="pet-desk-section pet-desk-insights" id="pet-desk-insights" aria-label="${escapeHTML(title)}" data-pet-insights${footer ? '="footer"' : ""}>
     <header><h3>${escapeHTML(title)}</h3></header>
     <div class="field-help pet-desk-empty">${escapeHTML(translate("common.loading"))}</div>
   </section>`;
@@ -909,6 +947,7 @@ function insightCount(value: unknown): number {
 }
 
 export interface PetInsightsRenderOptions {
+  footer?: boolean;
   translate: Translate;
   formatTime: FormatTime;
 }
@@ -932,15 +971,30 @@ export function renderPetInsightsBody(insights: PetInsights | null | undefined, 
   const range = fromDate && to
     ? `<small class="pet-desk-insights-range">${escapeHTML(translate("petWorkbench.insights.range", {from: fromDate}))}</small>`
     : "";
-  const outcomes = [
+  const outcomeLabels = [
     translate("petWorkbench.insights.approved", {count: insightCount(approvals.approved)}),
     translate("petWorkbench.insights.rejected", {count: insightCount(approvals.rejected)}),
     translate("petWorkbench.insights.cancelled", {count: insightCount(approvals.cancelled)}),
     translate("petWorkbench.insights.pending", {count: insightCount(approvals.pending)}),
-  ].join(" · ");
+  ];
+  const outcomes = outcomeLabels.join(" · ");
   const tokens = wakes.token_scope === "window" && typeof wakes.tokens === "number" && Number.isFinite(wakes.tokens) && wakes.tokens >= 0
     ? translate("petWorkbench.insights.tokensWindow", {tokens: formatTokens(Math.trunc(wakes.tokens))})
     : "";
+  if (options.footer) {
+    const distribution = outcomeLabels.map(label => `<span>${escapeHTML(label)}</span>`)
+      .join('<span class="pet-week-separator" aria-hidden="true"> · </span>');
+    const stats = [
+      [deskCopy("insightActions"), insightCount(insights.actions), ""],
+      [deskCopy("insightAsked"), insightCount(approvals.total), `<small class="pet-week-outcomes">${distribution}</small>`],
+      [deskCopy("insightCorrections"), insightCount(insights.corrections), ""],
+      [deskCopy("insightWakes"), insightCount(wakes.turns), `<small>${escapeHTML(deskCopy("insightNoop", {count: String(insightCount(wakes.noop))}))}</small>`],
+    ] as const;
+    const extras = [translate("petWorkbench.insights.ideas", {count: insightCount(insights.ideas)}), tokens].filter(Boolean);
+    return `<header><h3 id="pet-desk-insights-title">${escapeHTML(title)}</h3>${range}</header>
+      ${deskScroll(`<ul class="pet-week-grid">${stats.map(([label, count, note]) => `<li><strong>${count}</strong><span>${escapeHTML(label)}</span>${note}</li>`).join("")}</ul>
+        <p class="pet-week-extras">${escapeHTML(extras.join(" · "))}</p>`, "pet-desk-insights-title")}`;
+  }
   const rows: Array<[string, string]> = [
     [translate("petWorkbench.insights.actions", {count: insightCount(insights.actions)}), ""],
     [translate("petWorkbench.insights.asked", {count: insightCount(approvals.total)}), outcomes],
@@ -1152,13 +1206,13 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
     </section>
     <details class="pet-progress-footer" id="pet-progress-footer">
       <summary id="pet-progress-toggle">
-        <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> ${side.join(" · ")}</span>
-        <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.insights.title"))}</strong> <span data-pet-progress-week>${renderPetProgressWeek(options.insights, translate)}</span></span>
+        <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> <span class="pet-progress-summary-text">${side.join(" · ")}</span></span>
+        <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.insights.title"))}</strong> <span class="pet-progress-summary-text" data-pet-progress-week>${renderPetProgressWeek(options.insights, translate)}</span></span>
         <span class="pet-progress-expand">${escapeHTML(deskCopy("expand"))}</span><span class="pet-progress-collapse">${escapeHTML(deskCopy("collapse"))}</span>
       </summary>
-      <div class="pet-desk-scroll pet-progress-foot-body" tabindex="0">
-        <div>${renderDeskLastReply(reply, options, now)}${renderDeskPetSide(desk, translate)}</div>
-        ${renderPetInsightsPlaceholder(translate)}
+      <div class="pet-progress-foot-body">
+        ${renderDeskPetSide(desk, translate, renderDeskLastReply(reply, options, now, true))}
+        ${renderPetInsightsPlaceholder(translate, true)}
       </div>
     </details>
   </div>`;
