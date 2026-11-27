@@ -622,3 +622,51 @@ func TestLegacyIgnoreHasNoVisibleFollowSource(t *testing.T) {
 		t.Fatalf("legacy row was not removed: %v", err)
 	}
 }
+
+// A followed Task that later fails still sits in the follow list with both
+// state buttons, so each of them has to keep working; only a failed Task with
+// no choice yet is outside what the Owner can start following or ignoring.
+func TestFailedTaskWithWatchMovesBetweenAllThreeStates(t *testing.T) {
+	f := newPetDeskFixture(t)
+	task := f.task("failed-followed", domain.TaskFailed, time.Hour)
+	if err := f.database.UpsertPetTaskWatch(f.ctx, task.ID, "manual", f.now); err != nil {
+		t.Fatal(err)
+	}
+	state := func() domain.PetWatchState {
+		t.Helper()
+		rows, err := f.service.PetTaskWatchList(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.TaskID == task.ID {
+				return row.State
+			}
+		}
+		return domain.PetWatchUnfollowed
+	}
+	if got := state(); got != domain.PetWatchFollowed {
+		t.Fatalf("followed failed task is listed as %q", got)
+	}
+	if _, err := f.service.SetPetTaskWatchIgnored(f.ctx, task.ID, true); err != nil {
+		t.Fatalf("ignore a followed failed task: %v", err)
+	}
+	if got := state(); got != domain.PetWatchIgnored {
+		t.Fatalf("after ignore the task is %q", got)
+	}
+	if _, err := f.service.FollowPetTask(f.ctx, task.ID); err != nil {
+		t.Fatalf("follow an ignored failed task: %v", err)
+	}
+	if got := state(); got != domain.PetWatchFollowed {
+		t.Fatalf("after follow the task is %q", got)
+	}
+	if err := f.service.RemovePetTaskWatch(f.ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.FollowPetTask(f.ctx, task.ID); err == nil {
+		t.Fatal("a failed task with no choice yet was followed")
+	}
+	if _, err := f.service.SetPetTaskWatchIgnored(f.ctx, task.ID, true); err == nil {
+		t.Fatal("a failed task with no choice yet was ignored")
+	}
+}

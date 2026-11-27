@@ -336,13 +336,17 @@ func (s *Service) FollowPetTask(ctx context.Context, taskID string) (domain.PetT
 	}
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
-	if err := s.ownerWatchableTask(ctx, taskID, "关注"); err != nil {
-		return domain.PetTaskWatch{}, err
-	}
 	watch, err := s.store.PetTaskWatch(ctx, taskID)
 	now := s.now().UTC()
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		// Only a Task with no choice yet is checked against the Owner's scope.
+		// A row that already exists stays movable between the three states,
+		// so a followed or ignored Task that has since failed keeps both of
+		// its buttons working.
+		if err := s.ownerWatchableTask(ctx, taskID, "关注"); err != nil {
+			return domain.PetTaskWatch{}, err
+		}
 		if err := s.store.UpsertPetTaskWatch(ctx, taskID, "manual", now); err != nil {
 			return domain.PetTaskWatch{}, err
 		}
@@ -393,7 +397,14 @@ func (s *Service) SetPetTaskWatchIgnored(ctx context.Context, taskID string, ign
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	if ignored {
-		if err := s.ownerWatchableTask(ctx, taskID, "忽略"); err != nil {
+		// As with a follow, only a Task with no choice yet is checked against
+		// the Owner's scope; an existing follow can always be turned into an
+		// ignore, whatever the Task's status has become.
+		if _, err := s.store.PetTaskWatch(ctx, taskID); errors.Is(err, sql.ErrNoRows) {
+			if err := s.ownerWatchableTask(ctx, taskID, "忽略"); err != nil {
+				return domain.PetTaskWatch{}, err
+			}
+		} else if err != nil {
 			return domain.PetTaskWatch{}, err
 		}
 		if err := s.store.IgnorePetTaskWatch(ctx, taskID, petWatchReasonIgnored, s.now().UTC()); err != nil {
