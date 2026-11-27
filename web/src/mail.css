@@ -10,7 +10,7 @@
 .mail-resources-view { display: grid; gap: 12px; min-width: 0; }
 .mail-resources-panel { display: grid; gap: 12px; min-width: 0; }
 .mail-resource-list { display: grid; gap: 7px; }
-.mail-resource-row { display: grid; grid-template-columns: minmax(220px,1fr) auto auto; align-items: center; gap: 16px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.mail-resource-row { display: grid; grid-template-columns: minmax(220px,1fr) auto auto; align-items: center; gap: 16px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--color-surface); border-color: var(--color-border); }
 .mail-resource-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .mail-resource-identity > div { display: grid; min-width: 0; gap: 3px; }
 .mail-resource-identity strong, .mail-resource-identity small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -61,14 +61,14 @@
 .mail-attachment-name small { color: var(--muted); font-weight: 400; }
 .mail-attachment-list code { flex: 1 1 220px; overflow: hidden; color: var(--muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .mail-filters select { min-width: 120px; }
-.mail-compose-dialog, .task-mail-compose-dialog, .mail-message-detail-dialog { width: min(820px, calc(100vw - 32px)); max-height: calc(100vh - 48px); }
+.mail-compose-dialog, .task-mail-compose-dialog, .mail-message-detail-dialog { width: min(820px, calc(calc(100 * var(--layout-vw)) - 32px)); max-height: calc(calc(100 * var(--layout-vh)) - 48px); }
 /* Compose is a fixed header / scrollable body / always-visible footer shell. */
 .task-mail-compose-dialog[open] { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
 .task-mail-compose-dialog > form { display: grid; grid-template-rows: auto minmax(0,1fr) auto; flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; overflow: hidden; }
 .task-mail-compose-dialog .dialog-head { flex: 0 0 auto; margin: 0; padding: 16px 18px 12px; border-bottom: 1px solid var(--line); }
 .task-mail-compose-dialog .dialog-body { min-height: 0; max-height: none; overflow-y: auto; padding: 16px 18px; }
 .task-mail-compose-dialog .dialog-actions { flex: 0 0 auto; position: sticky; bottom: 0; z-index: 1; margin: 0; padding: 12px 18px; border-top: 1px solid var(--line); background: #fff; }
-.mail-message-detail-dialog .dialog-body { max-height: min(68vh, 760px); overflow: auto; }
+.mail-message-detail-dialog .dialog-body { max-height: min(calc(68 * var(--layout-vh)), 760px); overflow: auto; }
 .mail-compose-variables { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
 .mail-compose-variables label { display: grid; gap: 3px; font-size: 10px; color: var(--muted); }
 .mail-compose-attachments { display: grid; gap: 7px; padding: 8px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcfe; min-width: 0; }
@@ -180,7 +180,7 @@
 .hardware-resource-empty strong { font-size: 15px; }
 .hardware-resource-empty > span { max-width: 46ch; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .hardware-resource-empty > button { margin-top: 4px; }
-@media (max-width: 760px) {
+@container ui-viewport (max-width: 760px) {
   .resource-tabs, .mail-subtabs { flex-wrap: nowrap; }
   .resource-panel-toolbar { display: grid; gap: 8px; }
   .resource-panel-toolbar button { justify-self: start; }
@@ -196,7 +196,7 @@
   .mail-resource-actions .icon-button { width: 28px; min-width: 28px; padding: 0; }
   .mail-form-grid, .mail-compose-variables, .mail-template-defaults { grid-template-columns: minmax(0,1fr); }
   .task-mail-binding-form { grid-template-columns: minmax(0,1fr); }
-  .task-mail-compose-dialog, .mail-message-detail-dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
+  .task-mail-compose-dialog, .mail-message-detail-dialog { width: calc(100 * var(--layout-vw)); max-width: calc(100 * var(--layout-vw)); height: calc(100 * var(--layout-dvh)); max-height: calc(100 * var(--layout-dvh)); margin: 0; border-radius: 0; }
   .task-mail-compose-dialog[open] { display: flex; flex-direction: column; padding: 0; }
   .task-mail-compose-dialog > form { display: grid; grid-template-rows: auto minmax(0,1fr) auto; height: 100%; min-height: 0; padding: 0; }
   .task-mail-compose-dialog .dialog-body { max-height: none; overflow-y: auto; }
@@ -255,7 +255,7 @@
 .mail-template-preview-actions small { color: var(--muted); font-size: 10px; }
 .link-danger { border: 0; padding: 0 4px; background: none; color: var(--red); font-size: 10px; cursor: pointer; }
 .link-danger:hover { text-decoration: underline; }
-.mail-preview-dialog { width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 48px); }
+.mail-preview-dialog { width: min(720px, calc(calc(100 * var(--layout-vw)) - 32px)); max-height: calc(calc(100 * var(--layout-vh)) - 48px); }
 .mail-preview-dialog-body { display: grid; gap: 10px; }
 .mail-preview-warning { padding: 8px 10px; border: 1px solid #f1d9a8; border-radius: 5px; background: #fffaf0; color: #a15c00; font-size: 11px; }
 .mail-preview-warning ul { margin: 4px 0 0; padding-left: 18px; }
@@ -285,7 +285,7 @@
 .mail-preview-samples-grid label { display: grid; gap: 3px; min-width: 0; color: var(--muted); font-size: 10px; }
 .mail-preview-samples-grid input { min-width: 0; }
 
-@media (max-width: 560px) {
+@container ui-viewport (max-width: 560px) {
   .mail-template-toolbar-actions { justify-content: flex-start; }
   .mail-template-toolbar-actions, .mail-template-toolbar-actions button { width: 100%; }
   .task-mail-binding-form { grid-template-columns: minmax(0,1fr); }
@@ -293,9 +293,9 @@
   .mail-compose-attachment-bar { align-items: stretch; }
   .mail-compose-attachment-toggle { width: 100%; }
   .mail-attachment-chip-name { max-width: 140px; }
-  .mail-attachment-list-scroll { max-height: 40vh; }
+  .mail-attachment-list-scroll { max-height: calc(40 * var(--layout-vh)); }
   .mail-preview-samples-grid { grid-template-columns: minmax(0,1fr); }
-  .mail-preview-dialog { width: calc(100vw - 16px); max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
+  .mail-preview-dialog { width: calc(calc(100 * var(--layout-vw)) - 16px); max-width: calc(calc(100 * var(--layout-vw)) - 16px); max-height: calc(calc(100 * var(--layout-dvh)) - 16px); }
   .mail-preview-dialog .dialog-body { padding: 12px; }
   .mail-preview-envelope { grid-template-columns: minmax(0,1fr); gap: 2px; }
   .mail-preview-envelope dt { margin-top: 4px; }

@@ -3,7 +3,7 @@ import {api} from "./api.js";
 import {mountHardwareTerminal} from "./hardware_terminal.js";
 import type {HardwareTerminalBinding} from "./hardware_terminal.js";
 import {icon} from "./icons.js";
-import {copyText} from "./ui_helpers.js";
+import {copyText, layoutViewportWidth} from "./ui_helpers.js";
 import type {
   HardwareGroup,
   HardwareIOEvent,
@@ -360,7 +360,7 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice): void {
   const state = panelState(detail);
   const generation = ++pollGeneration;
   syncTitleGroupSwitcher(state);
-  if (window.innerWidth <= 760) root.querySelector<HTMLDetailsElement>(".hardware-config")?.removeAttribute("open");
+  if (layoutViewportWidth() <= 760) root.querySelector<HTMLDetailsElement>(".hardware-config")?.removeAttribute("open");
   const config = root.querySelector<HTMLDetailsElement>(".hardware-config");
   config?.addEventListener("toggle", () => {
     state.configCollapsed = !config.open;

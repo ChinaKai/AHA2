@@ -29,7 +29,7 @@ const user = {
 };
 
 function mediaBlocks(css, query) {
-  const marker = `@media (${query})`;
+  const marker = `@container ui-viewport (${query})`;
   const blocks = [];
   let from = 0;
   for (;;) {

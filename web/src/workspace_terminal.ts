@@ -1,6 +1,7 @@
+import {layoutPixels, layoutViewportHeight} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {currentLocale} from "./i18n.js";
-import {loadStylesheet, loadTerminalAssets} from "./terminal_assets.js";
+import {bindTerminalScale, loadStylesheet, loadTerminalAssets, terminalFontSize} from "./terminal_assets.js";
 import {icon} from "./icons.js";
 import type {SecuritySettings} from "./types.js";
 
@@ -194,7 +195,7 @@ function makeTerminalView(endpoint: string, session: SessionInfo, cwd: string, s
   }
   const terminal = new Constructor({
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
-    fontSize: 13, scrollback: 3000, cursorBlink: true, disableStdin: true,
+    fontSize: terminalFontSize(), scrollback: 3000, cursorBlink: true, disableStdin: true,
     theme: {background: "#0d1117", foreground: "#e6edf3", cursor: "#e6edf3", selectionBackground: "#304565"},
   });
   const encoder = new TextEncoder();
@@ -218,10 +219,12 @@ function makeTerminalView(endpoint: string, session: SessionInfo, cwd: string, s
     const rendered = screen.querySelector<HTMLElement>(".xterm-screen")?.getBoundingClientRect();
     const cellWidth = rendered?.width ? rendered.width / terminal.cols : 8;
     const cellHeight = rendered?.height ? rendered.height / terminal.rows : 16;
-    const viewport = screen.querySelector<HTMLElement>(".xterm-viewport");
-    const width = Math.min(screen.clientWidth, viewport?.clientWidth || screen.clientWidth);
+    const host = screen.querySelector<HTMLElement>(".xterm");
+    if (!host) return;
+    const viewport = host.querySelector<HTMLElement>(".xterm-viewport");
+    const width = Math.min(host.clientWidth, viewport?.clientWidth || host.clientWidth);
     const cols = Math.max(2, Math.min(500, Math.floor(width / cellWidth)));
-    const rows = Math.max(1, Math.min(250, Math.floor(screen.clientHeight / cellHeight)));
+    const rows = Math.max(1, Math.min(250, Math.floor(host.clientHeight / cellHeight)));
     if (cols !== terminal.cols || rows !== terminal.rows) terminal.resize(cols, rows);
     const size = JSON.stringify({cols, rows});
     if (socket?.readyState === WebSocket.OPEN && size !== lastSize) {
@@ -230,6 +233,7 @@ function makeTerminalView(endpoint: string, session: SessionInfo, cwd: string, s
     }
   }
 
+  const stopScale = bindTerminalScale(terminal, fit);
   const observer = new ResizeObserver(fit);
   observer.observe(screen);
 
@@ -286,6 +290,7 @@ function makeTerminalView(endpoint: string, session: SessionInfo, cwd: string, s
       clearTimeout(reconnect);
       observer.disconnect();
       socket?.close();
+      stopScale();
       terminal.dispose();
       element.remove();
     },
@@ -385,8 +390,8 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
 
   function updateHeight(): void {
     const reserve = Math.max(18, editorTabs?.clientHeight || 0);
-    const max = Math.max(37, (editor?.clientHeight || innerHeight) - reserve);
-    const normal = height || Math.round(innerHeight * 0.42);
+    const max = Math.max(37, (editor?.clientHeight || layoutViewportHeight()) - reserve);
+    const normal = height || Math.round(layoutViewportHeight() * 0.42);
     element.style.setProperty("--drawer-height", (maximized ? max : Math.min(max, Math.max(160, normal))) + "px");
   }
 
@@ -689,7 +694,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
   });
   resizer.addEventListener("pointermove", event => {
     if (drag?.id !== event.pointerId) return;
-    height = Math.max(160, drag.height + drag.y - event.clientY);
+    height = Math.max(160, drag.height + layoutPixels(drag.y - event.clientY));
     updateHeight();
   });
   function saveHeight(): void {

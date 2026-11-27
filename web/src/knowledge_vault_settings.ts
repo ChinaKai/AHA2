@@ -239,10 +239,10 @@ const IMPORT_STYLES = `
 .knowledge-vault-import-actions { display: flex; }
 .knowledge-vault-import-actions button { width: 100%; min-height: 40px; }
 .knowledge-vault-import-help { margin: 0; }
-@media (max-width: 560px) {
+@container ui-viewport (max-width: 560px) {
   .knowledge-vault-facts > div { grid-template-columns: minmax(0,1fr); gap: 1px; }
 }
-@media (max-width: 760px) {
+@container ui-viewport (max-width: 760px) {
   .knowledge-vault-settings-panel { padding-bottom: calc(56px + env(safe-area-inset-bottom)); }
   .knowledge-vault-import > summary { min-height: 46px; padding: 12px; }
 }

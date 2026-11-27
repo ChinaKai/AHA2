@@ -1175,7 +1175,7 @@ test("records only render the selected group and sort days without mutating the 
 
 test("phones fit the three tabs and turn approval dialogs into full-screen sheets", async () => {
   const css = await readFile(resolve(root, "web/src/styles.css"), "utf8");
-  const mobile = css.slice(css.lastIndexOf("@media (max-width: 640px)"));
+  const mobile = css.slice(css.lastIndexOf("@container ui-viewport (max-width: 640px)"));
   assert.notEqual(mobile, css, "a phone breakpoint must exist");
   assert.match(mobile, /\.pet-workbench-tabs \{ display: grid; grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); gap: 4px; \}/);
   assert.match(mobile, /\.pet-workbench-tabs button \{[^}]*min-width: 0;[^}]*overflow: hidden;/);
@@ -1185,7 +1185,7 @@ test("phones fit the three tabs and turn approval dialogs into full-screen sheet
   assert.match(mobile, /\.pet-overview-card small \{ display: none; \}/);
   assert.match(mobile, /\.pet-watch-row-actions \{ width: 100%; justify-content: flex-start; \}/);
   assert.match(css, /\.pet-records, \.pet-record-promises, \.pet-record-worklog-layout \{ grid-template-columns: minmax\(0, 1fr\); \}/);
-  assert.match(mobile, /dialog\.pet-approval-detail-dialog, dialog\.pet-approval-filter-dialog \{[^}]*width: 100vw;[^}]*height: 100dvh;/);
+  assert.match(mobile, /dialog\.pet-approval-detail-dialog, dialog\.pet-approval-filter-dialog \{[^}]*width: calc\(100 \* var\(--layout-vw\)\);[^}]*height: calc\(100 \* var\(--layout-dvh\)\);/);
   assert.match(css, /\.pet-approval-row \{[^}]*grid-template-columns: 32px minmax\(0, 1fr\) auto auto;/);
 });
 
@@ -1197,7 +1197,7 @@ test("watch lists align titles, status and actions to the left", async () => {
   assert.match(css, /\.pet-watch-row-actions \{[^}]*justify-content: flex-start;/);
   assert.match(css, /\.pet-overview-follows, \.pet-overview-other \{ text-align: left; \}/);
   assert.match(css, /\.pet-record-toc button,[^}]*text-align: start;/);
-  const mobile = css.slice(css.lastIndexOf("@media (max-width: 640px)"));
+  const mobile = css.slice(css.lastIndexOf("@container ui-viewport (max-width: 640px)"));
   assert.match(mobile, /\.pet-watch-row-actions \{ width: 100%; justify-content: flex-start; \}/);
   assert.doesNotMatch(mobile, /\.pet-watch-row-actions \{[^}]*justify-content: flex-end/);
 });

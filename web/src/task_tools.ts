@@ -16,7 +16,7 @@ export function normalizeTaskToolMode(value: unknown): TaskToolMode {
 export function normalizeTaskToolWidth(value: unknown): number {
   const width = Number(value);
   if (!Number.isFinite(width)) return TASK_TOOL_DEFAULT_WIDTH;
-  return Math.min(70, Math.max(30, Math.round(width * 10) / 10));
+  return Math.min(70, Math.max(30, Math.round(width * 1000) / 1000));
 }
 
 export function normalizePinnedTaskTool(value: unknown): TaskTool | "" {

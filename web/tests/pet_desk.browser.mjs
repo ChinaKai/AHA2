@@ -1056,9 +1056,7 @@ try {
   assert.equal(await failPage.locator("#pet-workbench-body .pet-desk").count(), 1, "the desk stays on screen");
   await failPage.close();
 
-  // Round 4, item 6: entering the workbench folds the sidebar to the icon
-  // rail (no task band); leaving restores the full sidebar with the width the
-  // owner dragged and the notes' state. Phones keep the bottom navigation.
+  // Step 6: each tab shares the full sidebar, including the saved width.
   const railPage = await browser.newPage({viewport: {width: 1440, height: 900}, locale: "en-US"});
   railPage.on("pageerror", error => errors.push(error.message));
   await railPage.addInitScript(() => {
@@ -1084,17 +1082,17 @@ try {
     };
   });
   let rail = await shellState();
-  assert.deepEqual([rail.rail, rail.task, rail.width, rail.resizer, rail.band, rail.memo, rail.labels], [true, false, 64, false, false, false, false], `the workbench shows the icon rail: ${JSON.stringify(rail)}`);
+  assert.deepEqual([rail.rail, rail.task, rail.width, rail.resizer, rail.band, rail.memo, rail.labels], [false, false, 300, true, false, true, true], `the workbench shows the saved full sidebar: ${JSON.stringify(rail)}`);
   assert.equal(rail.petActive, true, "the pet entry stays selected");
   assert.equal(rail.petBadge, "2", "the pending badge stays");
   assert.match(rail.petTitle, /2 pending approvals \(Alt\+P\)/);
-  // Every workbench tab sits right after the rail (the board fills the
+  // Every workbench tab sits right after the sidebar (the board fills the
   // viewport; records and settings are ordinary pages in the same column).
   for (const tab of ["records", "settings", "overview"]) {
     await railPage.click(`[data-pet-workbench-tab="${tab}"]`);
     await railPage.waitForTimeout(150);
     const box = await railPage.evaluate(() => { const ws = document.querySelector(".workspace").getBoundingClientRect(); return {left: Math.round(ws.left), width: Math.round(ws.width)}; });
-    assert.deepEqual(box, {left: 64, width: 1440 - 64}, `${tab}: the workspace starts right after the rail`);
+    assert.deepEqual(box, {left: 308, width: 1440 - 308}, `${tab}: the workspace starts right after the sidebar`);
   }
   await railPage.locator('.sidebar [data-view="projects"]').click();
   await railPage.waitForSelector(".pet-workbench-page", {state: "detached"});
@@ -1102,16 +1100,14 @@ try {
   assert.deepEqual([rail.rail, rail.width, rail.resizer, rail.labels, rail.memoCollapsed], [false, 300, true, true, true], `leaving restores the sidebar width and notes state: ${JSON.stringify(rail)}`);
   await railPage.locator('.sidebar [data-view="pet-workbench"]').click();
   await railPage.waitForSelector("#pet-workbench-body .pet-desk", {timeout: 15000});
-  assert.equal((await shellState()).width, 64);
+  assert.equal((await shellState()).width, 300);
   // Phone: the bottom navigation, no rail.
   await railPage.setViewportSize({width: 390, height: 844});
   assert.equal(await railPage.locator(".bottom-nav").isVisible(), true);
   assert.equal(await railPage.locator(".sidebar").isVisible(), false);
   assert.equal(await railPage.locator('.bottom-nav [data-view="pet-workbench"].active').count(), 1);
   await railPage.close();
-  // The board with the rail at four viewports: no page scroll, block headers
-  // in view. The content cap stays 1600px (wide enough for three columns at
-  // 1920; the rail freed 164px, which widens the board at 1440 and below).
+  // The board and the shared sidebar fit without page-level scrolling.
   const boardPage = await browser.newPage({viewport: {width: 1920, height: 912}, locale: "en-US"});
   for (const [width, height] of [[1920, 912], [1440, 900], [1366, 768], [1100, 640]]) {
     await boardPage.setViewportSize({width, height});
@@ -1122,9 +1118,9 @@ try {
       return {doc: document.documentElement.scrollHeight - innerHeight, workspace: workspace.scrollHeight - workspace.clientHeight, sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         rail: Math.round(document.querySelector(".sidebar").getBoundingClientRect().width), page: Math.round(document.querySelector(".pet-workbench-page").getBoundingClientRect().width)};
     });
-    assert.ok(m.doc <= 0 && m.workspace <= 0 && m.sideways <= 0, `${width}x${height} with the rail does not scroll: ${JSON.stringify(m)}`);
-    assert.equal(m.rail, 64);
-    assert.equal(m.page, Math.min(1600, width - 64), `${width}x${height}: the board uses the freed width up to the 1600px cap`);
+    assert.ok(m.doc <= 0 && m.workspace <= 0 && m.sideways <= 0, `${width}x${height} with the full sidebar does not scroll: ${JSON.stringify(m)}`);
+    assert.equal(m.rail, 228);
+    assert.equal(m.page, Math.min(1820, width - 236), `${width}x${height}: the board uses the common page width`);
   }
   await boardPage.close();
 
@@ -1450,7 +1446,12 @@ try {
       const f = await followStrip(layoutPage);
       assert.equal(f.details, 0, `${label}: no collapse control`);
       assert.ok(f.strip <= Math.max(150, (height - 210) / 4) + 2, `${label}: the strip stays within its cap (${f.strip}px)`);
-      assert.ok(f.shown.every(rows => rows >= 2), `${label}: every block above shows its title and two rows (${f.shown})`);
+      // The legacy board is the fallback for a server without desk.progress.
+      // With the full sidebar back (step six) its columns are 228px narrower:
+      // at the smallest one-screen viewport the running block keeps its title
+      // and one row and scrolls for the rest.
+      const rowsRequired = width === 1100 ? 1 : 2;
+      assert.ok(f.shown.every(rows => rows >= rowsRequired), `${label}: every block above shows its title and ${rowsRequired} row(s) (${f.shown})`);
       const tallest = Math.max(...f.lists.map(list => list.height));
       assert.equal(f.strip, tallest, `${label}: the longest list sets the strip height`);
       for (const list of f.lists) {
@@ -1728,8 +1729,10 @@ try {
         assert.ok((await progress.locator("#pet-progress-footer").boundingBox()).height <= height * 0.4 + 1);
         const left = await progress.locator("#pet-desk-pet").boundingBox();
         const right = await progress.locator("#pet-desk-insights").boundingBox();
-        assert.ok(Math.abs(right.y - left.y) < 70 && right.x > left.x + left.width,
-          "expanded summary columns must be side by side and stay on the same row");
+        // Side by side means the two columns overlap vertically. The left one
+        // starts lower by however many lines the pet's last reply wraps to.
+        assert.ok(right.y < left.y + left.height && left.y < right.y + right.height && right.x > left.x + left.width,
+          `${width}x${height}: expanded summary columns must be side by side and stay on the same row (${JSON.stringify(left)} ${JSON.stringify(right)})`);
       }
       const dimensions = await measure();
       assert.ok(dimensions.slice(0,4).every(size => size <= 1), `${width}×${height} ${mode} overflow ${dimensions}`);
@@ -1946,7 +1949,10 @@ try {
     assert.equal(await phasePage.locator(".pet-settings-column").count(), 3);
     assert.equal(await phasePage.locator(".pet-settings-column section").count(), 6);
     const firstCard = await phasePage.locator(".pet-settings-column section").first().boundingBox();
-    assert.ok(firstCard && firstCard.height < 170, "small cards keep their content height");
+    // Not stretched to the column: the card is as tall as its text. With the
+    // full sidebar the columns are about 260px wide at 1100px, so the same
+    // text wraps onto more lines there.
+    assert.ok(firstCard && firstCard.height < (width === 1100 ? 240 : 170), `${width}x${height}: small cards keep their content height (${JSON.stringify(firstCard)})`);
     assert.equal(await phasePage.locator("#pet-settings-back").isVisible(), false);
     await fullScreen(width,height,"settings");
     const bar = await phasePage.locator(".assistant-settings-foot").boundingBox();

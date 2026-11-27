@@ -308,6 +308,6 @@ test("main.ts wires the shortcut, dialog semantics, IME guard and routing", asyn
 
   const styles = await readFile(resolve(webRoot, "src", "styles.css"), "utf8");
   assert.match(styles, /#command-palette \{ width: min\(680px/);
-  assert.match(styles, /@media \(max-width: 760px\)[\s\S]*?#command-palette \{ position: fixed;[\s\S]*?height: var\(--visual-viewport-height\)/);
+  assert.match(styles, /@container ui-viewport \(max-width: 760px\)[\s\S]*?#command-palette \{ position: fixed;[\s\S]*?height: var\(--visual-viewport-height\)/);
   assert.match(styles, /env\(safe-area-inset-bottom\)/);
 });

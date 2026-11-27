@@ -310,9 +310,9 @@ test("the sidebar defaults to 270px, collapses to a rail and exposes a 6px separ
   assert.match(css, /\.kv-tree-resizer::after \{[^}]*background: var\(--color-border-strong\); opacity: 1;/);
   assert.match(css, /\.kv-tree-resizer:hover::after, \.kv-tree-resizer:focus-visible::after \{ background: var\(--color-text-muted\); opacity: 1; \}/);
   // Phones hide the collapse rail but keep the file/tree mode toggle.
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*\.kv-sidebar-toggle\[data-kv-sidebar-toggle\], \.kv-tree-resizer \{ display: none; \}/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*\.kv-sidebar-toggle\[data-kv-sidebar-toggle\], \.kv-tree-resizer \{ display: none; \}/);
   assert.match(css, /\.kv-tree-panel\.collapsed \.kv-panel-tools,\s*\.kv-tree-panel\.collapsed \.kv-files-mode \{ display: none; \}/);
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*\.kv-tree-panel\.collapsed \.kv-tree-body \{ display: block; \}/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*\.kv-tree-panel\.collapsed \.kv-tree-body \{ display: block; \}/);
   // The files-mode switch is a labeled pill, not a second square collapse
   // icon: it must not borrow the collapse button's class.
   const expandedHead = html.slice(html.indexOf('<div class="kv-panel-head">'), html.indexOf('<div class="kv-panel-tools">'));
@@ -322,8 +322,8 @@ test("the sidebar defaults to 270px, collapses to a rail and exposes a 6px separ
   assert.equal((expandedHead.match(/data-kv-sidebar-toggle/g) || []).length, 1, "one collapse control only");
   // Collapsed pages omit the resizer element, so the grid drops its track as
   // well; otherwise the reader would be laid into the 0px resizer column.
-  assert.match(css, /@media \(min-width: 1181px\) \{\s*\.knowledge-vault\[data-kv-sidebar-collapsed="true"\] \.kv-workspace \{ grid-template-columns: var\(--kv-tree-width\) minmax\(0, 1fr\) var\(--kv-context-width\); \}/);
-  assert.match(css, /@media \(min-width: 761px\) and \(max-width: 1180px\) \{\s*\.knowledge-vault\[data-kv-sidebar-collapsed="true"\] \.kv-workspace \{ grid-template-columns: var\(--kv-tree-width\) minmax\(0, 1fr\); \}/);
+  assert.match(css, /@container ui-viewport \(min-width: 1181px\) \{\s*\.knowledge-vault\[data-kv-sidebar-collapsed="true"\] \.kv-workspace \{ grid-template-columns: var\(--kv-tree-width\) minmax\(0, 1fr\) var\(--kv-context-width\); \}/);
+  assert.match(css, /@container ui-viewport \(min-width: 761px\) and \(max-width: 1180px\) \{\s*\.knowledge-vault\[data-kv-sidebar-collapsed="true"\] \.kv-workspace \{ grid-template-columns: var\(--kv-tree-width\) minmax\(0, 1fr\); \}/);
 });
 
 test("the mixed tree roots at the real global and projects directories", () => {
@@ -558,7 +558,7 @@ test("recent rows open an in-page preview and only 打开原文 links to the rea
 
   const source = await readFile(resolve(root, "src", "knowledge_vault.ts"), "utf8");
   assert.match(source, /\.kv-preview-panel \{[^}]*position: fixed; z-index: 60/);
-  assert.match(source, /@media \(max-width: 760px\) \{[\s\S]*?\.kv-preview-panel \{[\s\S]*?height: calc\(100dvh - var\(--mobile-bottom-nav-height\)\)/);
+  assert.match(source, /@container ui-viewport \(max-width: 760px\) \{[\s\S]*?\.kv-preview-panel \{[\s\S]*?height: calc\(calc\(100 \* var\(--layout-dvh\)\) - var\(--mobile-bottom-nav-height\)\)/);
 });
 
 test("recent preview defaults to a unified diff and keeps a full-text switch", async () => {
@@ -646,7 +646,7 @@ test("recent preview explains committed, empty and unavailable diffs", async () 
 
   const source = await readFile(resolve(root, "src", "knowledge_vault.ts"), "utf8");
   assert.match(source, /if \(!state\.previewDiff\.available\) state\.previewTab = "full";/, "an unavailable diff switches the tab automatically");
-  assert.match(source, /@media \(max-width: 760px\) \{[\s\S]*?\.kv-diff-row \{ grid-template-columns: 34px 34px 16px minmax\(0, 1fr\); \}/);
+  assert.match(source, /@container ui-viewport \(max-width: 760px\) \{[\s\S]*?\.kv-diff-row \{ grid-template-columns: 34px 34px 16px minmax\(0, 1fr\); \}/);
   assert.match(source, /\.kv-diff-row code \{[^}]*white-space: pre-wrap; overflow-wrap: anywhere;/, "long diff lines wrap on phones instead of widening the sheet");
 });
 
@@ -691,7 +691,7 @@ test("topbar CSS puts tabs, search and settings on one phone row and shows both 
   assert.match(css, /\.kv-controls \{[^}]*align-items: center/);
   // The phone row lives in the lazy route chunk: title on its own line, then
   // tabs + search + settings with 40px touch targets.
-  assert.match(source, /@media \(max-width: 760px\) \{[\s\S]*?\.kv-topbar-main \{ flex-direction: row; flex-wrap: wrap; align-items: center;/);
+  assert.match(source, /@container ui-viewport \(max-width: 760px\) \{[\s\S]*?\.kv-topbar-main \{ flex-direction: row; flex-wrap: wrap; align-items: center;/);
   assert.match(source, /\.kv-heading \{ flex: 1 1 100%; \}/);
   assert.match(source, /\.kv-tabs \{ flex: 1 1 auto; width: auto; \}/);
   assert.match(source, /\.kv-controls \{ order: 0; flex: 0 0 auto; justify-content: flex-end; margin-left: 0;/);
@@ -711,7 +711,7 @@ test("document and skill actions are compact icon controls on every viewport", a
   assert.match(css, /\.kv-open-actions\.compact \.kv-open \{ width: 29px; height: 29px; \}/);
   assert.match(css, /\.kv-open:disabled \{[^}]*opacity: \.45/);
   assert.match(css, /\.kv-skill-actions \{[^}]*justify-content: flex-end/);
-  assert.match(css, /@media \(max-width: 760px\) \{[\s\S]*?\.kv-doc-actions \.kv-open \{ width: 28px; height: 28px; \}/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\) \{[\s\S]*?\.kv-doc-actions \.kv-open \{ width: 28px; height: 28px; \}/);
   assert.doesNotMatch(css, /\.kv-open-desktop/);
   assert.doesNotMatch(css, /\.kv-doc-tools/);
 });

@@ -1,3 +1,4 @@
+import {layoutPixels, layoutRect, layoutViewportWidth, layoutViewportHeight} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
@@ -474,11 +475,11 @@ function bindEvents(): void {
   });
   pet.addEventListener("pointermove", event => {
     if (!dragging) return;
-    const dx = event.clientX - dragStartX;
-    const dy = event.clientY - dragStartY;
+    const dx = layoutPixels(event.clientX - dragStartX);
+    const dy = layoutPixels(event.clientY - dragStartY);
     if (Math.abs(dx) + Math.abs(dy) > 4) dragMoved = true;
-    petX = Math.max(4, Math.min(window.innerWidth - PET_SIZE - 4, dragOriginX + dx));
-    petY = Math.max(4, Math.min(window.innerHeight - PET_SIZE - 4, dragOriginY + dy));
+    petX = Math.max(4, Math.min(layoutViewportWidth() - PET_SIZE - 4, dragOriginX + dx));
+    petY = Math.max(4, Math.min(layoutViewportHeight() - PET_SIZE - 4, dragOriginY + dy));
     pet.style.transform = `translate3d(${petX}px, ${petY}px, 0)`;
     positionBubble();
     lastInteraction = Date.now();
@@ -704,8 +705,8 @@ async function dismissHint(hint: AssistantHint): Promise<void> {
 function saveLocalPetPosition(): void {
   try {
     localStorage.setItem(PET_POSITION_KEY, JSON.stringify({
-      x: Math.max(0, Math.min(1, petX / window.innerWidth)),
-      y: Math.max(0, Math.min(1, petY / window.innerHeight)),
+      x: Math.max(0, Math.min(1, petX / layoutViewportWidth())),
+      y: Math.max(0, Math.min(1, petY / layoutViewportHeight())),
     }));
   } catch {
     // Private mode or a full quota should not break the pet.
@@ -718,7 +719,7 @@ function restoreLocalPetPosition(): boolean {
     if (!raw) return false;
     const point = JSON.parse(raw) as {x?: number; y?: number};
     if (typeof point.x !== "number" || typeof point.y !== "number") return false;
-    setPetPosition(point.x * window.innerWidth, point.y * window.innerHeight);
+    setPetPosition(point.x * layoutViewportWidth(), point.y * layoutViewportHeight());
     return true;
   } catch {
     // Ignore malformed local state and keep the dock position.
@@ -1037,8 +1038,8 @@ function petDeviceID(): string {
 
 function zonePoint(zone: string): {x: number; y: number} {
   const margin = 18;
-  const width = window.innerWidth;
-  const height = window.innerHeight;
+  const width = layoutViewportWidth();
+  const height = layoutViewportHeight();
   switch (zone) {
     case "left": return {x: margin, y: height * 0.55};
     case "right": return {x: width - PET_SIZE - margin, y: height * 0.55};
@@ -1177,8 +1178,8 @@ function applyPetBrainAction(action: PetBrainAction, forceMove = false): void {
       break;
     case "move_to":
       if (action.x != null && action.y != null) {
-        const x = action.x * window.innerWidth - PET_SIZE / 2;
-        const y = action.y * window.innerHeight - PET_SIZE / 2;
+        const x = action.x * layoutViewportWidth() - PET_SIZE / 2;
+        const y = action.y * layoutViewportHeight() - PET_SIZE / 2;
         positionAt({x, y}, forceMove, 3000);
       } else {
         positionAt(zonePoint(action.zone || "dock"), forceMove, 3000);
@@ -1733,8 +1734,8 @@ function setPanelOpen(open: boolean): void {
 }
 
 function currentPetLayout(): PetLayout {
-  const petRect = pet.getBoundingClientRect();
-  const panelRect = panel && !panel.hidden ? panel.getBoundingClientRect() : null;
+  const petRect = layoutRect(pet);
+  const panelRect = panel && !panel.hidden ? layoutRect(panel) : null;
   const elements: Array<{name: string; x: number; y: number; w: number; h: number}> = [];
   const selectors: Array<[string, string]> = [
     [".mobile-header", "mobile_header"],
@@ -1748,13 +1749,13 @@ function currentPetLayout(): PetLayout {
   for (const [selector, name] of selectors) {
     const element = document.querySelector<HTMLElement>(selector);
     if (!element || element.hidden) continue;
-    const rect = element.getBoundingClientRect();
+    const rect = layoutRect(element);
     if (rect.width < 1 || rect.height < 1) continue;
     elements.push({name, x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height)});
   }
   return {
-    viewport_width: window.innerWidth,
-    viewport_height: window.innerHeight,
+    viewport_width: layoutViewportWidth(),
+    viewport_height: layoutViewportHeight(),
     scroll_y: Math.round(window.scrollY),
     pet: {x: Math.round(petRect.x), y: Math.round(petRect.y), w: Math.round(petRect.width), h: Math.round(petRect.height)},
     panel: panelRect ? {x: Math.round(panelRect.x), y: Math.round(panelRect.y), w: Math.round(panelRect.width), h: Math.round(panelRect.height)} : undefined,
@@ -1791,7 +1792,7 @@ function dockPoint(): {x: number; y: number} {
   if (panelOpen && panel && !panel.hidden) {
     // Default: sit inside the chat panel, just under its header and clear of
     // the composer. The owner can drag the pet anywhere from there.
-    const rect = panel.getBoundingClientRect();
+    const rect = layoutRect(panel);
     const x = Math.max(8, rect.right - PET_SIZE - 10);
     const y = Math.max(rect.top + 8, Math.min(rect.top + 58, rect.bottom - PET_SIZE - 76));
     return {x, y};
@@ -1800,10 +1801,10 @@ function dockPoint(): {x: number; y: number} {
   // the pet does not cover the nav or the last card's action row.
   const nav = document.querySelector<HTMLElement>(".bottom-nav");
   const navHeight = nav && window.getComputedStyle(nav).display !== "none"
-    ? nav.getBoundingClientRect().height
+    ? layoutRect(nav).height
     : 0;
-  const maxY = Math.max(12, window.innerHeight - navHeight - PET_SIZE - 12);
-  const rightX = Math.max(12, window.innerWidth - PET_SIZE - 22);
+  const maxY = Math.max(12, layoutViewportHeight() - navHeight - PET_SIZE - 12);
+  const rightX = Math.max(12, layoutViewportWidth() - PET_SIZE - 22);
   const leftX = 12;
   // A short landscape window has content right up to the bottom-right corner.
   // Prefer the usual corner, then the opposite corner and the side edges,
@@ -1811,8 +1812,8 @@ function dockPoint(): {x: number; y: number} {
   const candidates = [
     {x: rightX, y: maxY},
     {x: leftX, y: maxY},
-    {x: rightX, y: Math.max(12, Math.round((window.innerHeight - navHeight - PET_SIZE) / 2))},
-    {x: leftX, y: Math.max(12, Math.round((window.innerHeight - navHeight - PET_SIZE) / 2))},
+    {x: rightX, y: Math.max(12, Math.round((layoutViewportHeight() - navHeight - PET_SIZE) / 2))},
+    {x: leftX, y: Math.max(12, Math.round((layoutViewportHeight() - navHeight - PET_SIZE) / 2))},
     {x: rightX, y: 12},
     {x: leftX, y: 12},
   ];
@@ -1823,21 +1824,21 @@ function hintPoint(hint: AssistantHint): {x: number; y: number} | null {
   if (hint.target_type !== "task") return null;
   const target = document.querySelector<HTMLElement>(`[data-task="${CSS.escape(hint.target_id)}"]`);
   if (!target) return null;
-  const rect = target.getBoundingClientRect();
-  if (rect.bottom < 40 || rect.top > window.innerHeight - 80) return null;
+  const rect = layoutRect(target);
+  if (rect.bottom < 40 || rect.top > layoutViewportHeight() - 80) return null;
   const gap = 10;
   let x = rect.right + gap;
-  if (x + PET_SIZE > window.innerWidth - 12) x = rect.left - PET_SIZE - gap;
+  if (x + PET_SIZE > layoutViewportWidth() - 12) x = rect.left - PET_SIZE - gap;
   if (x < 12) x = 12;
-  const y = Math.max(12, Math.min(window.innerHeight - PET_SIZE - 12, rect.top + 12));
+  const y = Math.max(12, Math.min(layoutViewportHeight() - PET_SIZE - 12, rect.top + 12));
   return {x, y};
 }
 
 function safePoint(): {x: number; y: number} {
   // Global bottom layer: roam the viewport, but never park on top of the page
   // heading, a resource toolbar/empty state or an actual control.
-  const maxX = Math.max(1, window.innerWidth - PET_SIZE - 16);
-  const maxY = Math.max(1, window.innerHeight - PET_SIZE - 16);
+  const maxX = Math.max(1, layoutViewportWidth() - PET_SIZE - 16);
+  const maxY = Math.max(1, layoutViewportHeight() - PET_SIZE - 16);
   for (let attempt = 0; attempt < 24; attempt++) {
     const point = {x: 8 + Math.random() * maxX, y: 8 + Math.random() * maxY};
     if (!blockedAt(point.x, point.y)) return point;
@@ -1848,7 +1849,7 @@ function safePoint(): {x: number; y: number} {
 function blockedAt(x: number, y: number): boolean {
   // Check the whole pet, not only its top-left point: its body can cover a
   // control even when the anchor lands on empty text.
-  const size = pet?.getBoundingClientRect().width || PET_SIZE;
+  const size = pet ? layoutRect(pet).width : PET_SIZE;
   const points = [
     [x + 2, y + 2],
     [x + size - 2, y + 2],
@@ -1935,8 +1936,8 @@ function walkPath(points: Array<{x: number; y: number} | [number, number]>, dura
   const duration = Math.max(1000, Math.min(30000, durationMs));
   const normalized = points.map(point => Array.isArray(point) ? {x: point[0], y: point[1]} : point);
   const coords = normalized.map(point => ({
-    x: Math.max(8, Math.min(window.innerWidth - PET_SIZE - 8, point.x * window.innerWidth - PET_SIZE / 2)),
-    y: Math.max(8, Math.min(window.innerHeight - PET_SIZE - 8, point.y * window.innerHeight - PET_SIZE / 2)),
+    x: Math.max(8, Math.min(layoutViewportWidth() - PET_SIZE - 8, point.x * layoutViewportWidth() - PET_SIZE / 2)),
+    y: Math.max(8, Math.min(layoutViewportHeight() - PET_SIZE - 8, point.y * layoutViewportHeight() - PET_SIZE / 2)),
   }));
   // Start from the current center, then follow the requested points.
   coords.unshift({x: petX, y: petY});
@@ -1984,8 +1985,8 @@ function positionAt(point: {x: number; y: number}, force = false, fixedDuration 
   if (petFrozen && !force) return;
   if (fixedDuration > 0) actionMoveUntil = Math.max(actionMoveUntil, Date.now() + fixedDuration + 500);
   const target = {
-    x: Math.max(8, Math.min(window.innerWidth - PET_SIZE - 8, point.x)),
-    y: Math.max(8, Math.min(window.innerHeight - PET_SIZE - 8, point.y)),
+    x: Math.max(8, Math.min(layoutViewportWidth() - PET_SIZE - 8, point.x)),
+    y: Math.max(8, Math.min(layoutViewportHeight() - PET_SIZE - 8, point.y)),
   };
   const distance = Math.hypot(target.x - petX, target.y - petY);
   if (distance < 4) {
@@ -2040,14 +2041,14 @@ function positionAtDock(animate: boolean): void {
 function positionBubble(): void {
   if (!bubble || bubble.hidden) return;
   const speech = bubble.classList.contains("speech");
-  const rect = pet.getBoundingClientRect();
+  const rect = layoutRect(pet);
   if (speech) {
-    const width = Math.min(264, window.innerWidth - 24);
+    const width = Math.min(264, layoutViewportWidth() - 24);
     bubble.style.width = width + "px";
     const height = Math.max(1, bubble.offsetHeight || 0);
     const placement = computeSpeechBubblePlacement(
       {left: rect.left, top: rect.top, width: rect.width, height: rect.height},
-      width, height, window.innerWidth, window.innerHeight,
+      width, height, layoutViewportWidth(), layoutViewportHeight(),
     );
     clearBubbleTail();
     bubble.classList.add(placement.tail);
@@ -2057,13 +2058,13 @@ function positionBubble(): void {
     bubble.style.setProperty("--tail-x", placement.tailX + "px");
     return;
   }
-  const width = Math.min(280, window.innerWidth - 24);
+  const width = Math.min(280, layoutViewportWidth() - 24);
   const height = bubble.offsetHeight || 0;
   let left = rect.left + rect.width / 2 - width / 2;
-  left = Math.max(12, Math.min(window.innerWidth - width - 12, left));
+  left = Math.max(12, Math.min(layoutViewportWidth() - width - 12, left));
   let top = rect.top - height - 10;
   if (top < 8) top = rect.bottom + 10;
-  if (top + height > window.innerHeight - 8) top = Math.max(8, window.innerHeight - height - 8);
+  if (top + height > layoutViewportHeight() - 8) top = Math.max(8, layoutViewportHeight() - height - 8);
   clearBubbleTail();
   bubble.style.width = width + "px";
   bubble.style.left = left + "px";

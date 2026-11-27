@@ -1,3 +1,4 @@
+import {layoutPixels, layoutViewportWidth} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {t, currentLocale, formatLocaleDateTime} from "./i18n.js";
 import {icon} from "./icons.js";
@@ -251,7 +252,7 @@ const GIT_STYLES = `
 .kv-settings-copy { display: flex; align-items: flex-start; gap: 6px; }
 .kv-settings-copy > span { min-width: 0; overflow-wrap: anywhere; }
 .kv-settings-copy .kv-copy { flex: 0 0 auto; }
-@media (max-width: 760px) {
+@container ui-viewport (max-width: 760px) {
   .kv-git-form { grid-template-columns: minmax(0, 1fr); }
   .kv-git-form button { justify-self: start; }
   .kv-git-commit-label, #kv-git-commit { grid-column: 1; }
@@ -275,7 +276,7 @@ const TREE_STYLES = `
 /* The resizer is omitted from the DOM while collapsed, so the grid must drop
    its column too or every following item shifts one track left and the reader
    lands in the zero-width resizer track. */
-@media (min-width: 1181px) {
+@container ui-viewport (min-width: 1181px) {
   .knowledge-vault[data-kv-sidebar-collapsed="true"] .kv-workspace { grid-template-columns: var(--kv-tree-width) minmax(0, 1fr) var(--kv-context-width); }
 }
 .kv-panel-head { align-items: center; }
@@ -364,7 +365,7 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
    widths; this control only exists to leave the phone's reader pane. */
 .kv-activity-back { display: none; }
 .kv-activity-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
-.kv-activity-head h1 { margin: 0 0 4px; font-size: clamp(24px, 3vw, 34px); line-height: 1.2; overflow-wrap: anywhere; }
+.kv-activity-head h1 { margin: 0 0 4px; font-size: 24px; line-height: 1.2; overflow-wrap: anywhere; }
 .kv-activity-block { display: grid; gap: var(--space-3); min-width: 0; }
 /* The feed/inbox blocks are grid items inside the reader column. Without an
    explicit zero minimum their longest unbreakable path becomes the column's
@@ -386,24 +387,24 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
 .kv-inbox-group-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .kv-inbox-group-head h3 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-13); }
 .kv-inbox-group-head .kv-chip { flex: 0 0 auto; }
-@media (min-width: 761px) {
+@container ui-viewport (min-width: 761px) {
   .kv-workspace.kv-workspace-activity { grid-template-columns: var(--kv-tree-width) var(--kv-resizer-width) minmax(0, 1fr); }
   .knowledge-vault[data-kv-sidebar-collapsed="true"] .kv-workspace.kv-workspace-activity { grid-template-columns: var(--kv-tree-width) minmax(0, 1fr); }
 }
-@media (max-width: 1180px) {
+@container ui-viewport (max-width: 1180px) {
   .kv-workspace { grid-template-columns: var(--kv-tree-width) var(--kv-resizer-width) minmax(0, 1fr); }
 }
 /* Mid widths hide the context panel, so there are only two tracks; mobile
    keeps its single stacked column and never uses this override. */
-@media (min-width: 761px) and (max-width: 1180px) {
+@container ui-viewport (min-width: 761px) and (max-width: 1180px) {
   .knowledge-vault[data-kv-sidebar-collapsed="true"] .kv-workspace { grid-template-columns: var(--kv-tree-width) minmax(0, 1fr); }
 }
-@media (max-width: 1180px) {
+@container ui-viewport (max-width: 1180px) {
   /* The controls are inside .kv-topbar-main now; let them wrap as the same
      full-width second line they occupied before the mobile row layout. */
   .kv-topbar-main { flex-wrap: wrap; }
 }
-@media (max-width: 760px) {
+@container ui-viewport (max-width: 760px) {
   .knowledge-vault { --kv-tree-toggle-size: 32px; }
   .kv-workspace { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .kv-tree-toggle, .kv-tree-toggle-space, .kv-tree-folder-title { height: 36px; }
@@ -440,7 +441,7 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
 const PREVIEW_STYLES = `
 .kv-preview-panel {
   position: fixed; z-index: 60; top: 72px; left: 50%; transform: translateX(-50%);
-  width: min(680px, calc(100vw - 32px)); max-height: min(80dvh, 760px);
+  width: min(680px, calc(calc(100 * var(--layout-vw)) - 32px)); max-height: min(calc(80 * var(--layout-dvh)), 760px);
   display: flex; flex-direction: column; gap: var(--space-3);
   padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-card);
   background: var(--color-surface-raised); box-shadow: 0 24px 70px rgba(43, 33, 27, .24);
@@ -487,12 +488,12 @@ const PREVIEW_STYLES = `
 }
 .kv-preview-open:hover { background: var(--color-accent-hover); color: var(--color-text-inverse); }
 .kv-preview-open .icon { width: 16px; height: 16px; }
-@media (max-width: 760px) {
+@container ui-viewport (max-width: 760px) {
   /* Full-width sheet above the bottom navigation; the body scrolls inside it. */
   .kv-preview-panel {
-    top: 0; left: 0; transform: none; width: 100vw;
-    height: calc(100dvh - var(--mobile-bottom-nav-height));
-    max-height: calc(100dvh - var(--mobile-bottom-nav-height));
+    top: 0; left: 0; transform: none; width: calc(100 * var(--layout-vw));
+    height: calc(calc(100 * var(--layout-dvh)) - var(--mobile-bottom-nav-height));
+    max-height: calc(calc(100 * var(--layout-dvh)) - var(--mobile-bottom-nav-height));
     border-radius: 0; padding: 12px;
   }
   .kv-preview-actions .kv-preview-open { width: 100%; }
@@ -641,7 +642,7 @@ const SIDEBAR_RESIZER_WIDTH = 6;
 const SIDEBAR_STEP = 12;
 
 function sidebarMaximumWidth(): number {
-  const viewport = typeof window === "undefined" ? 0 : window.innerWidth;
+  const viewport = layoutViewportWidth();
   if (!Number.isFinite(viewport) || viewport <= 0) return SIDEBAR_MAX_WIDTH;
   // The sidebar never takes more than 40% of the viewport, even when the
   // persisted desktop width is wider than the current window.
@@ -1216,8 +1217,8 @@ function blockedPageHTML(): string {
       : `<span class="kv-badge">${kt("kv.blocked.statusDisabled")}</span>`;
   const kind = migration ? "needs_migration" : uninitialized ? "needs_rebuild" : "disabled";
   const action = migration ? kt("kv.blocked.action") : kt("kv.blocked.actionInit");
-  return `<div class="knowledge-vault knowledge-vault-blocked" data-kv-blocked="${kind}">
-    <header class="kv-topbar"><div class="kv-topbar-main"><div class="kv-heading"><strong>${t("kv.title")}</strong><small>${t("kv.subtitle")}</small></div></div></header>
+  return `<div class="page knowledge-vault knowledge-vault-blocked" data-kv-blocked="${kind}">
+    <header class="page-head kv-topbar"><div class="kv-topbar-main"><div class="kv-heading"><h1>${t("kv.title")}</h1><p>${t("kv.subtitle")}</p></div></div></header>
     <div class="kv-state kv-state-blocked" role="status">
       ${status}
       <strong>${kt("kv.blocked.title")}</strong>
@@ -1236,12 +1237,12 @@ export function renderKnowledgeVaultPage(_context: KnowledgeVaultContext): strin
   // falls back to the legacy workspace UI.
   if (state.blocked) return blockedPageHTML();
   if (!state.initialized || state.loading === "loading") {
-    return `<div class="knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("loading")}</div>`;
+    return `<div class="page knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("loading")}</div>`;
   }
   if (state.loading === "error") {
-    return `<div class="knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("error", state.error, true)}</div>`;
+    return `<div class="page knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("error", state.error, true)}</div>`;
   }
-  return `<div class="knowledge-vault${state.contextOpen ? " context-open" : ""}" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>
+  return `<div class="page knowledge-vault${state.contextOpen ? " context-open" : ""}" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>
     ${topbarHTML()}
     ${searchPanelHTML()}
     ${previewPanelHTML()}
@@ -1259,9 +1260,9 @@ function topbarHTML(): string {
     ["knowledge", "knowledge", "kv.tab.knowledge"],
     ["skills", "bot", "kv.tab.skills"],
   ];
-  return `<header class="kv-topbar">
+  return `<header class="page-head kv-topbar">
     <div class="kv-topbar-main">
-      <div class="kv-heading"><strong>${t("kv.title")}</strong><small>${t("kv.subtitle")}</small></div>
+      <div class="kv-heading"><h1>${t("kv.title")}</h1><p>${t("kv.subtitle")}</p></div>
       <nav class="kv-tabs" aria-label="${t("kv.sections")}">
         ${tabs.map(([tab, glyph, key]) => `<button type="button" aria-current="${state.tab === tab ? "page" : "false"}" class="kv-tab kv-tab-${tab}" data-kv-tab-button="${tab}">${icon(glyph)}<span>${t(key)}</span></button>`).join("")}
       </nav>
@@ -2408,7 +2409,7 @@ function bindSidebarResizer(root: HTMLElement): void {
       try { resizer.releasePointerCapture(pointerID); } catch { /* already released */ }
     }
     pointerID = -1;
-    applySidebarWidth(root, dragStartWidth + (event.clientX - dragStartX), true);
+    applySidebarWidth(root, dragStartWidth + layoutPixels(event.clientX - dragStartX), true);
   };
   resizer.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
@@ -2423,7 +2424,7 @@ function bindSidebarResizer(root: HTMLElement): void {
   });
   resizer.addEventListener("pointermove", event => {
     if (!dragging) return;
-    applySidebarWidth(root, dragStartWidth + (event.clientX - dragStartX), false);
+    applySidebarWidth(root, dragStartWidth + layoutPixels(event.clientX - dragStartX), false);
   });
   resizer.addEventListener("pointerup", finish);
   resizer.addEventListener("pointercancel", finish);
@@ -2955,7 +2956,7 @@ function clearDocHash(): void {
 }
 
 function isMobileViewport(): boolean {
-  const width = typeof window === "undefined" ? 0 : Number(window.innerWidth);
+  const width = layoutViewportWidth();
   return Number.isFinite(width) && width > 0 && width <= 760;
 }
 

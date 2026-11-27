@@ -10,7 +10,7 @@ import {resolve} from "node:path";
 const root = resolve(import.meta.dirname, "..");
 
 function mediaBlocks(css, query) {
-  const marker = `@media (${query})`;
+  const marker = `@container ui-viewport (${query})`;
   const blocks = [];
   let from = 0;
   for (;;) {
@@ -155,5 +155,5 @@ test("the compact desktop table no longer hides or narrows the action column", a
 test("the pet docks above the phone bottom navigation", async () => {
   const assistant = await readFile(resolve(root, "src", "assistant.ts"), "utf8");
   assert.match(assistant, /const nav = document\.querySelector<HTMLElement>\("\.bottom-nav"\)/);
-  assert.match(assistant, /window\.innerHeight - navHeight - PET_SIZE - 12/);
+  assert.match(assistant, /layoutViewportHeight\(\) - navHeight - PET_SIZE - 12/);
 });

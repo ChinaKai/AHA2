@@ -751,7 +751,7 @@ test("binding form grid keeps labels, selects and button on one baseline", async
   assert.match(container[1], /\.task-mail-binding-form\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(container[1], /\.task-mail-binding-form button\s*\{\s*width:\s*100%/);
 
-  const narrow = css.match(/@media \(max-width: 560px\) \{([\s\S]*?)\n\}/);
+  const narrow = css.match(/@container ui-viewport \(max-width: 560px\) \{([\s\S]*?)\n\}/);
   assert.ok(narrow, "560px viewport fallback exists");
   assert.match(narrow[1], /\.task-mail-binding-form\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(narrow[1], /\.task-mail-binding-form button\s*\{\s*width:\s*100%/);
@@ -818,7 +818,7 @@ test("template row keeps edit/preview visible and moves archive/purge into more"
 test("mobile resource rows use a horizontal compact action bar", async () => {
   const css = await readFile(resolve(modulesDir, "styles.css"), "utf8");
   assert.doesNotMatch(css, /\.mail-resource-actions[^{]*\{[^}]*flex-direction:\s*column/, "resource actions never stack vertically");
-  const mobile = [...css.matchAll(/@media \(max-width: 760px\) \{([\s\S]*?)\n\}/g)]
+  const mobile = [...css.matchAll(/@container ui-viewport \(max-width: 760px\) \{([\s\S]*?)\n\}/g)]
     .map(match => match[1])
     .filter(block => block.includes(".mail-resource-actions"))
     .at(-1);

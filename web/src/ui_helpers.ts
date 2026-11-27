@@ -1036,3 +1036,72 @@ export function createLatestRequest<T>(options: LatestRequestOptions<T>): Latest
     },
   };
 }
+
+// CSS zoom leaves client coordinates and bounding rects in viewport pixels.
+// Layout sizes (clientHeight, scrollTop and lengths written to CSS) are local.
+export function uiScale(): number {
+  return typeof document === "undefined" ? 1
+    : Number(document.documentElement?.style?.getPropertyValue("--ui-scale")) || 1;
+}
+
+export function layoutPixels(viewportPixels: number): number {
+  return viewportPixels / uiScale();
+}
+
+export function layoutViewportWidth(): number {
+  return typeof window === "undefined" ? 0 : layoutPixels(window.innerWidth);
+}
+
+export function layoutViewportHeight(): number {
+  return typeof window === "undefined" ? 0 : layoutPixels(window.innerHeight);
+}
+
+export function layoutRect(element: Element): DOMRect {
+  const rect = element.getBoundingClientRect();
+  const scale = uiScale();
+  return scale === 1 ? rect : new DOMRect(rect.x / scale, rect.y / scale, rect.width / scale, rect.height / scale);
+}
+
+// Keep an anchored top-layer dialog inside the logical viewport, including
+// after lazy content changes its height. Native dialog focus/trapping stays
+// in effect. Keyboard-only opens can keep the normal modal position.
+export function anchorViewportDialog(dialog: HTMLDialogElement, trigger: Element | null): void {
+  if (!trigger?.isConnected || trigger === document.body) return;
+  const place = () => {
+    if (!dialog.open || !trigger.isConnected || layoutViewportWidth() <= 760) {
+      dialog.style.removeProperty("inset");
+      dialog.style.removeProperty("margin");
+      return;
+    }
+    const anchor = layoutRect(trigger);
+    if (!anchor.width || !anchor.height) return;
+    const {width, height} = layoutRect(dialog);
+    const gap = 8;
+    const maxX = Math.max(gap, layoutViewportWidth() - width - gap);
+    const maxY = Math.max(gap, layoutViewportHeight() - height - gap);
+    const side = anchor.right + gap <= maxX ? anchor.right + gap
+      : anchor.left - width - gap >= gap ? anchor.left - width - gap : null;
+    const left = Math.max(gap, Math.min(maxX, side ?? anchor.left));
+    const top = Math.max(gap, Math.min(maxY, side === null ? anchor.bottom + gap : anchor.top));
+    dialog.style.margin = "0";
+    dialog.style.inset = `${top}px auto auto ${left}px`;
+  };
+  const observer = new ResizeObserver(place);
+  const start = () => {
+    if (!dialog.open) return;
+    opening.disconnect();
+    place();
+    observer.observe(dialog);
+    window.addEventListener("resize", place);
+  };
+  const opening = new MutationObserver(start);
+  dialog.addEventListener("close", () => {
+    opening.disconnect();
+    observer.disconnect();
+    window.removeEventListener("resize", place);
+    dialog.style.removeProperty("inset");
+    dialog.style.removeProperty("margin");
+  }, {once: true});
+  if (dialog.open) start();
+  else opening.observe(dialog, {attributes: true, attributeFilter: ["open"]});
+}
