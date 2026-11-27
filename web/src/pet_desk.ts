@@ -171,7 +171,9 @@ function petWatchTerminal(status: string): boolean {
 function watchActionButtons(taskID: string, state: PetWatchState, translate: Translate, terminal = false): string {
   const target = `data-pet-watch-task="${escapeHTML(taskID)}"`;
   return petWatchActionKeys(state).map(action => {
-    const disabled = terminal && (action === "follow" || action === "ignore") ? " disabled" : "";
+    // The server only refuses a finished Task that has no choice yet. A
+    // followed or ignored one can still move between the three states.
+    const disabled = terminal && state === "unfollowed" ? " disabled" : "";
     switch (action) {
       case "follow": return `<button type="button" data-pet-watch-follow ${target}${disabled}>${escapeHTML(translate("petWorkbench.followTask"))}</button>`;
       case "unfollow": return `<button type="button" data-pet-watch-unfollow ${target}>${escapeHTML(translate("petWorkbench.unfollowTask"))}</button>`;
