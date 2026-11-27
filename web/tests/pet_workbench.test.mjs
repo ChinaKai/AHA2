@@ -2204,8 +2204,8 @@ test("the progress footer uses the same weekly counts and preserves wait and err
   const options = {translate:i18n.t, formatTime:v=>v, footer:true};
   assert.match(renderPetInsightsPlaceholder(i18n.t, true), /data-pet-insights="footer"[\s\S]*读取中/);
   assert.match(renderPetInsightsBody(null, options), /role="status">暂时读不到近 7 天的数据/);
-  const value = {from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",actions:283,corrections:17,ideas:1,
-    approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
+  const value = {from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",actions:283,corrections:17,
+    approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1,ideas:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
   const html = renderPetInsightsBody(value, options);
   assert.deepEqual([...html.matchAll(/<li><strong>(\d+)<\/strong>/g)].map(match=>+match[1]), [283,61,17,1497]);
   assert.match(html.replace(/<[^>]*>/g, ""), /已批准 29 · 已否决 22 · 已取消 9 · 还在等 1/);

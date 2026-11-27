@@ -990,7 +990,7 @@ export function renderPetInsightsBody(insights: PetInsights | null | undefined, 
       [deskCopy("insightCorrections"), insightCount(insights.corrections), ""],
       [deskCopy("insightWakes"), insightCount(wakes.turns), `<small>${escapeHTML(deskCopy("insightNoop", {count: String(insightCount(wakes.noop))}))}</small>`],
     ] as const;
-    const extras = [translate("petWorkbench.insights.ideas", {count: insightCount(insights.ideas)}), tokens].filter(Boolean);
+    const extras = [translate("petWorkbench.insights.ideas", {count: insightCount(approvals.ideas)}), tokens].filter(Boolean);
     return `<header><h3 id="pet-desk-insights-title">${escapeHTML(title)}</h3>${range}</header>
       ${deskScroll(`<ul class="pet-week-grid">${stats.map(([label, count, note]) => `<li><strong>${count}</strong><span>${escapeHTML(label)}</span>${note}</li>`).join("")}</ul>
         <p class="pet-week-extras">${escapeHTML(extras.join(" · "))}</p>`, "pet-desk-insights-title")}`;

@@ -301,8 +301,8 @@ const footerFew = {...footerEmpty,open_loops:[fixtureLoops[0],"无法拆分的�
   corrections:[{title:"需要纠正的建议 <img src=x>",owner_note:"沿用 owner 的表述 <script>"}],last_reply:footerReply};
 const footerDigest = {...footerEmpty,open_loops:fixtureLoops,open_loops_total:15,last_reply:footerReply};
 const footerLong = {...footerDigest,open_loops:[...fixtureLoops,...Array.from({length:12},(_,i)=>"waiting | 2026-09-10 | 跟进现场 "+(i+1)+" | " + "长说明要在卡片内部换行滚动。".repeat(18) + "…")]};
-const footerWeek = {...progressInsights,from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",ideas:1,
-  approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
+const footerWeek = {...progressInsights,from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",
+  approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1,ideas:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
 
 const phase7Core = [
   {name:"identity.md",content:"# 身份\n\n我是 AHA 的宠物，负责协助巡检和跟进任务。"},
