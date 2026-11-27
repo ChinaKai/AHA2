@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -244,8 +245,16 @@ func petDeskLedgerWaits(loops, agenda string, pendingApprovalIDs []string) []Pet
 		{petCoreAgendaPath, agenda},
 	} {
 		for _, entry := range parsePetLedger(source.content) {
-			item := entry.Column(0)
-			if entry.Status != "waiting" || item == "" {
+			if entry.Status != "waiting" {
+				continue
+			}
+			since, dated := petDeskLedgerSince(entry.Column(0))
+			itemColumn := 0
+			if dated {
+				itemColumn++
+			}
+			item := entry.Column(itemColumn)
+			if item == "" {
 				continue
 			}
 			// The whole row: an approval can be cited in any column, for
@@ -256,12 +265,34 @@ func petDeskLedgerWaits(loops, agenda string, pendingApprovalIDs []string) []Pet
 			result = append(result, PetDeskWait{
 				Kind:   PetDeskWaitLoop,
 				Title:  truncateAssistantText(item, petDeskDetailRunes),
-				Detail: truncateAssistantText(entry.Column(1), petDeskDetailRunes),
+				Detail: truncateAssistantText(entry.Column(itemColumn+1), petDeskDetailRunes),
 				On:     source.path,
+				Since:  since,
 			})
 		}
 	}
 	return result
+}
+
+var petDeskLedgerDate = regexp.MustCompile(`^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}/[0-9]{2}/[0-9]{2}|[0-9]{4}\.[0-9]{2}\.[0-9]{2})(?: [0-9]{2}:[0-9]{2})?$`)
+var petDeskLedgerDateSeparators = strings.NewReplacer("/", "-", ".", "-")
+
+// petDeskLedgerSince recognizes a date in the first column without changing
+// how the core digest and records page read the same ledger. Even an invalid
+// date-shaped column is skipped when choosing the title.
+func petDeskLedgerSince(value string) (time.Time, bool) {
+	if !petDeskLedgerDate.MatchString(value) {
+		return time.Time{}, false
+	}
+	layout := time.DateOnly
+	if strings.Contains(value, " ") {
+		layout += " 15:04"
+	}
+	parsed, err := time.ParseInLocation(layout, petDeskLedgerDateSeparators.Replace(value), time.Local)
+	if err != nil {
+		return time.Time{}, true
+	}
+	return time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, time.Local), true
 }
 
 func petLedgerNamesApproval(text string, ids []string) bool {

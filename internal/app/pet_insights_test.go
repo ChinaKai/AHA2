@@ -338,3 +338,60 @@ func TestPetApprovalReadsOneApprovalOrNoRows(t *testing.T) {
 		t.Fatalf("missing approval err = %v, want sql.ErrNoRows", err)
 	}
 }
+
+func TestPetDeskLedgerDatesUseItemColumnsAndSortWithTimedWaits(t *testing.T) {
+	f := newPetDeskFixture(t)
+	root := f.service.petWorkspaceRoot(f.ctx)
+	if err := os.MkdirAll(filepath.Join(root, "core"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	loops := strings.Join([]string{
+		"- waiting | 等正式答复 | 等邮件 | 销项",
+		"- waiting | 2026-09-03 | 等设备 | 打包 | 销项",
+		"- waiting | 2026/09/01 | 等日志 | 看日志 | 销项",
+		"- waiting | 2026-09-05 14:20 | Win10 本地改造 | 等测试 | 销项",
+		"- waiting | 2026-09-02",
+		"- waiting | 2026-09-02 | | 只有下一步",
+		"- waiting | 2026 年的计划 | 约会 | 销项",
+		"- waiting | 2026-09-03 发布 | 发公告 | 销项",
+		"- waiting | 2026-09-31 | 日期写错的事项 | 待核对 | 销项",
+	}, "\n")
+	agenda := "- waiting | 2026.09.04 | 等审核 | 修改文稿 | 销项"
+	for name, body := range map[string]string{petCoreLoopsPath: loops, petCoreAgendaPath: agenda} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolved := time.Date(2026, time.September, 3, 12, 0, 0, 0, time.Local)
+	if err := f.database.CreatePetApproval(f.ctx, domain.PetApproval{
+		ID: "between-dates", TaskID: petTaskID, Kind: "delete_workspace", Title: "执行中", Status: petApprovalExecuting,
+		CreatedAt: resolved.Add(-time.Hour), ResolvedAt: resolved,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	day := func(n int) time.Time { return time.Date(2026, time.September, n, 0, 0, 0, 0, time.Local) }
+	want := []struct {
+		title, detail string
+		since         time.Time
+	}{
+		{"等日志", "看日志", day(1)},
+		{"等设备", "打包", day(3)},
+		{"执行中", "", resolved},
+		{"等审核", "修改文稿", day(4)},
+		{"Win10 本地改造", "等测试", day(5)},
+		{"等正式答复", "等邮件", time.Time{}},
+		{"2026 年的计划", "约会", time.Time{}},
+		{"2026-09-03 发布", "发公告", time.Time{}},
+		{"日期写错的事项", "待核对", time.Time{}},
+	}
+	desk := f.desk()
+	if len(desk.WaitingOthers) != len(want) || desk.WaitingOthersTotal != len(want) {
+		t.Fatalf("waiting = %+v, total=%d, want %d", desk.WaitingOthers, desk.WaitingOthersTotal, len(want))
+	}
+	for index, row := range desk.WaitingOthers {
+		expected := want[index]
+		if row.Title != expected.title || row.Detail != expected.detail || !row.Since.Equal(expected.since) {
+			t.Errorf("waiting row %d = %+v, want %+v", index, row, expected)
+		}
+	}
+}

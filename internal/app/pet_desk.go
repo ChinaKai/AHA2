@@ -46,8 +46,8 @@ const (
 	PetDeskWaitLine      = "line"
 	PetDeskWaitExecuting = "executing"
 	PetDeskWaitChannel   = "channel"
-	// PetDeskWaitLoop is a "waiting" row the pet wrote in core/loops.md or
-	// core/agenda.md. The files carry no time, so Since stays zero.
+	// PetDeskWaitLoop is a "waiting" row from core/loops.md or core/agenda.md.
+	// Since is local midnight when the row starts with a date.
 	PetDeskWaitLoop = "loop"
 )
 
@@ -386,9 +386,8 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	// The longest-waiting item is the one most likely forgotten, so it leads.
 	// Finished rounds are the opposite: the most recent is the freshest context.
 	sort.SliceStable(desk.NeedsOwner, func(i, j int) bool { return desk.NeedsOwner[i].Since.Before(desk.NeedsOwner[j].Since) })
-	// Loop waits carry no time. They follow the timed waits in file order, so a
-	// long ledger cannot push a running review or a queued channel past the
-	// list limit.
+	// Untimed waits follow the timed waits in file order, so a long undated
+	// ledger cannot push a running review or a queued channel past the limit.
 	sort.SliceStable(desk.WaitingOthers, func(i, j int) bool {
 		left, right := desk.WaitingOthers[i].Since, desk.WaitingOthers[j].Since
 		if left.IsZero() != right.IsZero() {
