@@ -193,6 +193,7 @@ const petLastReplyRunes = 400
 // PetDeskLastReply is the pet's most recent finished reply on the desk.
 type PetDeskLastReply struct {
 	Text       string    `json:"text"`
+	FullText   string    `json:"full_text,omitempty"`
 	FinishedAt time.Time `json:"finished_at"`
 	Noop       bool      `json:"noop"`
 	// FromWake is true when the Turn answered a server wake (agent_inbox
@@ -221,12 +222,19 @@ func (s *Service) petDeskLastReply(ctx context.Context) (*PetDeskLastReply, erro
 	if err != nil {
 		return nil, err
 	}
-	return &PetDeskLastReply{
-		Text:       truncateAssistantText(reply.Result, petLastReplyRunes),
+	full := strings.TrimSpace(reply.Result)
+	result := &PetDeskLastReply{
+		Text:       truncateAssistantText(full, petLastReplyRunes),
 		FinishedAt: reply.FinishedAt,
-		Noop:       petReplyIsNoop(reply.Result),
+		Noop:       petReplyIsNoop(full),
 		FromWake:   reply.FromWake,
-	}, nil
+	}
+	// The settings view still uses the short reply. Only send an extra field
+	// when the overview would otherwise lose part of the reply on expansion.
+	if result.Text != full {
+		result.FullText = full
+	}
+	return result, nil
 }
 
 /* Waiting items from the pet's ledgers ------------------------------------ */

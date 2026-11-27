@@ -288,6 +288,27 @@ const longProgress = {
     lines: Array.from({length: 8}, (_, i) => progressLine(String(i), longText, i === 7 ? "owner" : "other", longText, longText, longText, longText)),
   })],
 };
+const overviewEleven = {...progressDesk, open_loops_total:15, ledger_waits_total:33, progress_total:2, progress:[
+  progressRow("mixed-11", "Mixed workstreams", "needs_owner", 10, {lines_recorded:true, lines:[
+    progressLine("self-block", "Self with blocker", "self", "Investigating", "Out of capacity"),
+    progressLine("owner", "Owner without blocker", "owner", "Awaiting reply"),
+    progressLine("other-wait", "Other waiting", "other", "Waiting"),
+    {...progressLine("other-block", "Other blocked", "other", "Waiting"), state:"blocked"},
+    progressLine("self", "Self in progress", "self", "Working"),
+    {...progressLine("other-open", "Other open", "other", "Working"), state:"open"},
+  ],pet_last_message:{at:minutesAgo(1439),text:"Recent pet note"}}),
+  progressRow("fallback-11", "Fallback workstreams", "running", 10, {lines_recorded:true, lines:[
+    progressLine("one", "Fall back to all", "self", "Working"),
+    {...progressLine("two", "No attention needed", "other", "Working"), state:"open"},
+  ],pet_last_message:{at:minutesAgo(1441),text:"Old pet note"}}),
+]};
+const overviewElevenReplies = {
+  period:"**巡检完成。** 后面不是结论。\n\n- **完整内容** with `code` and [guide](https://example.com)\n\n" +
+    "正文".repeat(250) + " 尾部 <script>unsafe</script> <img src=x onerror=unsafe()> [blocked](javascript:ignored)",
+  newline:"First line\nSecond line is not a summary.",
+  limit:"🐾".repeat(64),
+  noop:"NOOP · read all tasks.",
+};
 const footerReply = {text:"巡检完成。已经核对任务状态和 owner 的决定，跟进安装器配置、渠道回执和 Windows 本地部署。这一轮没有新增的任务需要打扰 owner，等待现有反馈再继续。" + "后续只在结果发生变化时更新清单。".repeat(8) + " <img src=x> 完整巡检尾句。",
   finished_at:minutesAgo(7),from_wake:true,noop:false};
 const footerEmpty = {...progressDesk,open_loops:[],open_loops_total:0,agenda:[],agenda_total:0,corrections:[],last_reply:undefined};
@@ -418,10 +439,31 @@ const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JS
 const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
+if (params.get("desk") === "overview11") {
+  const replies = ${JSON.stringify(overviewElevenReplies)};
+  const mode = params.get("reply11") || "period";
+  window.__desk = ${JSON.stringify(overviewEleven)};
+  window.__desk.last_reply = {text:mode==="period" ? "巡检完成。旧预览。" : replies[mode],finished_at:"2026-11-27T12:30:00Z",
+    full_text:mode==="period" ? replies[mode] : undefined,from_wake:true,noop:mode==="noop"};
+}
 if (phase7 && phase7 !== "overview9") window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
 if (records9) {
   window.__desk = ${JSON.stringify(records9Desk)};
   window.__desk.last_reply.text += records9Probe;
+}
+const mobile11 = params.has("mobile11");
+if (mobile11) {
+  const tasks = ${JSON.stringify(overviewEleven.progress)};
+  const titles = ["巡检卡在回传日志","等你确认验收范围","等现场反馈","等协作者解除阻塞","正在整理检查结果","已交给现场核对"];
+  tasks[0].title = "宠物工作台手机宽度验收";
+  tasks[0].lines.forEach((line,i)=>Object.assign(line,{
+    title:titles[i],step:"核对安装和回执，记录现场反馈。",blocker:line.blocker ? "还缺本次回归的原始日志。" : "",
+    who:line.owner==="other"?"现场人员":"",plan:i===1?"先确定本轮验收范围，再开始截图。":"补齐现场信息之后继续验证。",
+  }));
+  tasks[0].pet_last_message.text = "已发出催办审批，等主人确认。";
+  tasks[1].title = "调整本地录制的验收说明";
+  tasks[1].lines.forEach((line,i)=>Object.assign(line,{title:["补流程截图","补回归说明"][i],step:"正在按记录逐条核对。"}));
+  window.__desk = {...window.__desk,progress:tasks,progress_total:tasks.length,open_loops:["waiting | 2026-11-20 | 回传截图 | 核对移动端样式"],open_loops_total:1,ledger_waits_total:2};
 }
 const overview10 = params.get("overview10");
 const standalone10 = overview10 === "mixed" || overview10 === "standalone";
@@ -462,11 +504,13 @@ const watch8 = params.get("watch8");
 const watch8Desks = ${JSON.stringify(watch8Desk)};
 const watch8Lists = ${JSON.stringify(watch8Sets)};
 if (watch8) window.__desk = watch8Desks[watch8];
-const watchRows = phase7 === "overview9" ? ${JSON.stringify(layoutWatches)} : watch8 ? watch8Lists[watch8] : (phase7 ? (phase7Empty ? [] : ${JSON.stringify(phase7Watches)}) :
+const watchRows = mobile11 ? ${JSON.stringify(watch8Named.slice(5))} : phase7 === "overview9" ? ${JSON.stringify(layoutWatches)} : watch8 ? watch8Lists[watch8] : (phase7 ? (phase7Empty ? [] : ${JSON.stringify(phase7Watches)}) :
   (params.get("desk") === "workstreams" ? workstreamWatches : watchSets[params.get("watches")]) ||
   (layoutDesks[params.get("desk")] ? ${JSON.stringify(layoutWatches)} : ${JSON.stringify(watches)}));
 window.__watchReadWaiters = [];
-const weekInsights = params.get("desk")?.startsWith("footer") ? ${JSON.stringify(footerWeek)} : params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
+const weekInsights = mobile11 ? ${JSON.stringify(footerWeek)} : params.get("desk") === "overview11"
+  ? {wakes:{turns:40,noop:2,tokens:123456,token_scope:params.get("token11") || "window"}}
+  : params.get("desk")?.startsWith("footer") ? ${JSON.stringify(footerWeek)} : params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
   layoutDesks[params.get("desk")] ? ${JSON.stringify(ownerInsights)} : ${JSON.stringify(insights)};
 window.__workbenchQueries = [];
 window.__taskReads = [];
@@ -548,7 +592,7 @@ window.fetch = async (input, init = {}) => {
     if (countGate) await countGate;
     const desk = params.get("desk");
     const previousSpaceFixture = ["footerFewTasks","footerManyTasks","footerNoApprovals","footerApprovalOnly"].includes(desk);
-    const pending = overview10 ? Number(standalone10)*2 + Number(attached10)
+    const pending = mobile11 ? 9 : overview10 ? Number(standalone10)*2 + Number(attached10)
       : previousSpaceFixture ? window.__desk.needs_owner.length + window.__desk.later.length : 2;
     return json({ok: true, pending});
   }
@@ -1381,20 +1425,226 @@ async function checkChannelMentions(browser) {
   console.log("pet channel mention browser checks passed");
 }
 
+async function checkOverviewEleven(browser) {
+  const page = await browser.newPage({viewport:{width:1440,height:900},timezoneId:"UTC"});
+  const footer = page.locator("#pet-progress-footer");
+  const conclusion = footer.locator(".pet-progress-summary-text").first();
+  const tokenNote = footer.locator(".pet-week-wake-tokens");
+  const go = (language, extra = "") => openOverview(page, `?desk=overview11&language=${language}${extra}`);
+  for (const language of ["zh-CN","en-US"]) {
+    const zh = language === "zh-CN";
+    await go(language);
+    const mixed = page.locator('.pet-progress-task[aria-labelledby$="mixed-11"]');
+    const fallback = page.locator('.pet-progress-task[aria-labelledby$="fallback-11"]');
+    const expand = mixed.locator("details > summary");
+    const visibleLines = host => host.locator(".pet-progress-lines tbody tr:visible th").allTextContents();
+    assert.deepEqual(await visibleLines(mixed),["Owner without blocker","Self with blocker","Other waiting","Other blocked"]);
+    assert.deepEqual(await visibleLines(fallback),["Fall back to all","No attention needed"]);
+    assert.equal(await fallback.locator("details").count(),0);
+    assert.match(await mixed.locator(".pet-progress-note").innerText(),/Recent pet note/);
+    assert.equal(await fallback.locator(".pet-progress-note").count(),0);
+    assert.equal(await expand.innerText(),zh ? "另 2 条线在推进" : "Other workstreams in progress: 2");
+    await expand.press("Enter");
+    assert.equal((await visibleLines(mixed)).length,6);
+    assert.equal(await expand.innerText(),zh ? "收起推进中的线" : "Hide workstreams in progress");
+    await page.evaluate(() => {
+      document.querySelector("#pet-progress-table").dataset.step11Probe = "old";
+      window.__emit("task_status_changed");
+    });
+    await page.waitForFunction(() => !document.querySelector("#pet-progress-table[data-step11-probe]"));
+    assert.equal((await visibleLines(mixed)).length,6);
+    assert.equal(await expand.evaluate(node=>document.activeElement === node),true);
+    await expand.press("Enter");
+    assert.equal((await visibleLines(mixed)).length,4);
+
+    assert.equal(await conclusion.innerText(),"巡检完成。");
+    assert.equal(await conclusion.locator("[data-i18n-ignore]").count(),1);
+    await footer.locator("summary").press("Enter");
+    const full = footer.locator(".pet-sweep-markdown[data-i18n-ignore]");
+    assert.equal(await full.locator("strong").count(),2);
+    assert.equal(await full.locator("strong").last().innerText(),"完整内容");
+    assert.equal(await full.locator("code").innerText(),"code");
+    assert.equal(await full.locator('a[href="https://example.com"]').count(),1);
+    assert.equal(await full.locator('script,img,a[href^="javascript:"]').count(),0);
+    assert.match(await full.innerText(),/尾部/);
+    assert.match(await footer.locator(".pet-ledger-wait-total").innerText(),zh ? /承诺和议程里仍在等 33 条/ : /Waiting entries in open loops and agenda: 33/);
+    await tokenNote.waitFor();
+    assert.equal(await tokenNote.innerText(),zh ? "用了约 12.35 万 token" : "About 123.46k tokens");
+    assert.equal(await tokenNote.locator("xpath=..").locator("strong").innerText(),"40");
+
+    await go(language,"&reply11=noop&token11=cumulative");
+    assert.match(await conclusion.innerText(),zh ? /上次巡检（.+）：没有要动的事/ : /Last check \(.+\): Nothing needed attention/);
+    await footer.locator("summary").press("Enter");
+    await tokenNote.waitFor();
+    assert.equal(await tokenNote.innerText(),zh ? "用了约 12.35 万 token（全部历史）" : "About 123.46k tokens (all history)");
+  }
+  await go("en-US","&reply11=newline");
+  assert.equal(await conclusion.innerText(),"First line");
+  await go("zh-CN","&reply11=limit");
+  assert.equal(await conclusion.innerText(),"🐾".repeat(59)+"…");
+  await page.close();
+  console.log("pet overview step eleven browser checks passed");
+}
+
+async function checkMobileEleven(browser) {
+  const screenshots = process.env.AHA_PET_MOBILE11_SCREENSHOT_DIR;
+  if (screenshots) await mkdir(screenshots,{recursive:true});
+  const page = await browser.newPage({locale:"zh-CN",reducedMotion:"reduce"});
+  page.setDefaultTimeout(7500);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const tab = key => page.locator(`[data-pet-workbench-tab="${key}"]`);
+  const groups = ["tasks","approvals","corrections","judgment","promises","worklog","knowledge"];
+  const open = async (group = "overview") => {
+    const hash = group === "settings" ? "#pet-workbench?tab=settings" :
+      group === "overview" ? "" : "#pet-workbench?tab=records&group="+group;
+    await page.goto(url+"/?phase7=records9&mobile11=1&language=zh-CN"+hash);
+    const panel = page.locator(group === "settings" ? ".assistant-settings-inline" :
+      group === "overview" ? ".pet-progress-desk" : "#pet-record-"+group);
+    await panel.waitFor();
+    return panel;
+  };
+  const noOverflow = async label => {
+    const geometry = await page.evaluate(()=>{
+      const root = document.querySelector(".pet-workbench-page");
+      const r = root.getBoundingClientRect();
+      const boxes = [...root.querySelectorAll("button,input,summary,.pet-ledger-entry,.pet-mobile-table tbody tr")].map(node=>[node,node.getBoundingClientRect()]);
+      const escaped = boxes.filter(([,box])=>box.width > 0 && (box.left < r.left-1 || box.right > r.right+1))
+        .map(([node])=>node.textContent.trim().slice(0,36) || node.id);
+      const workspace = root.closest(".workspace");
+      const doc = document.scrollingElement;
+      return {page:doc.scrollWidth-doc.clientWidth,work:workspace.scrollWidth-workspace.clientWidth,panel:root.scrollWidth-root.clientWidth,escaped};
+    });
+    assert.ok(geometry.page<=1 && geometry.work<=1 && geometry.panel<=1 && !geometry.escaped.length,`${label}: ${JSON.stringify(geometry)}`);
+  };
+  const card = async row => {
+    await row.waitFor();
+    return row.evaluate(node=>{
+      const cells = [...node.cells].sort((a,b)=>a.getBoundingClientRect().top-b.getBoundingClientRect().top);
+      const labels = [...node.querySelectorAll(".pet-mobile-cell-label")].filter(el=>el.getBoundingClientRect().height>0);
+      const labelsFit = labels.every(label=>{
+        const r = label.getBoundingClientRect();
+        return r.right<=label.nextElementSibling.getBoundingClientRect().left && r.height>0 && label.scrollWidth<=label.clientWidth+1;
+      });
+      const stack = cells.every((cell,i)=>!i || cell.getBoundingClientRect().top>=cells[i-1].getBoundingClientRect().bottom-.5);
+      return {display:getComputedStyle(node).display,stack,labelsFit,labels:labels.map(label=>label.textContent)};
+    });
+  };
+  const screen = async (w,h,name) => {
+    if (!screenshots) return;
+    await page.evaluate(async()=>{await document.fonts.ready; window.scrollTo(0,0);});
+    await page.screenshot({path:resolve(screenshots,`${w}x${h}-${name}.png`),fullPage:true,animations:"disabled"});
+  };
+  const checkCard = async (panel,label) => {
+    const layout = await card(panel.locator(".pet-mobile-table > tbody > tr").first());
+    assert.equal(layout.display,"grid",label);
+    assert.ok(layout.stack && layout.labelsFit && layout.labels.length>=3,label+" "+JSON.stringify(layout));
+  };
+  const dialog = page.locator("dialog.pet-approval-detail-dialog[open]");
+  const approvalClick = async button => {
+    await button.click();
+    await dialog.waitFor();
+    await dialog.locator("button").first().click();
+    await dialog.waitFor({state:"detached"});
+  };
+  for (const [width,height] of [[390,844],[430,932],[768,1024]]) {
+    await page.setViewportSize({width,height});
+    const overview = await open();
+    await tab("records").click({trial:true});
+    const task = overview.locator(".pet-progress-task").first();
+    assert.deepEqual(await card(task.locator(".pet-progress-lines tbody tr").first()),{
+      display:"grid",stack:true,labelsFit:true,labels:["谁负责","走到哪","卡点","怎么解"],
+    });
+    assert.match(await task.locator("h4").innerText(),/宠物工作台手机宽度验收/);
+    await task.locator("details > summary").click();
+    await checkCard(task.locator("details[open]"),width+" 折叠线");
+    await task.locator(".pet-progress-actions [data-pet-watch-ignore]").click({trial:true});
+    await approvalClick(overview.locator(".pet-progress-approvals [data-pet-approval-open]").first());
+    for (const id of ["#pet-overview-follows","#pet-overview-unfollowed","#pet-overview-ignored"]) {
+      const list = overview.locator(id);
+      await list.waitFor();
+      await list.locator("[data-pet-watch-task]:enabled").first().click({trial:true});
+    }
+    await overview.locator("#pet-progress-toggle").click();
+    await overview.locator(".pet-week-grid").waitFor();
+    await overview.locator("#pet-desk-pet [data-pet-overview-jump]").click({trial:true});
+    await noOverflow(width+" 概览展开");
+    await screen(width,height,"overview");
+
+    for (const group of groups) {
+      const section = await open(group);
+      const selector = {tasks:".pet-recent-table",approvals:".pet-record-approval-table",corrections:".pet-record-correction",
+        judgment:".pet-document-markdown",promises:".pet-record-ledger",worklog:".pet-document-markdown",knowledge:"[data-pet-knowledge-link]"}[group];
+      await section.locator(selector).first().waitFor();
+      await page.locator('[data-pet-record-group="'+group+'"]').click({trial:true});
+      if (["tasks","approvals","corrections"].includes(group)) await checkCard(section,width+" "+group);
+      if (group==="tasks") await section.locator("[data-pet-watch-follow]:enabled").first().click({trial:true});
+      if (group==="approvals") {
+        await section.locator("[data-pet-approval-filters-open]").click({trial:true});
+        await approvalClick(section.locator("[data-pet-approval-open]").first());
+      }
+      if (["judgment","promises","worklog"].includes(group)) await section.locator("[data-pet-doc-edit]").first().click({trial:true});
+      if (group==="knowledge") await section.locator("[data-pet-knowledge-link]").first().click({trial:true});
+      if (group==="promises") {
+        await section.locator(".pet-record-ledger-toggle:visible").first().click({trial:true});
+        await screen(width,height,"promises");
+      }
+      await noOverflow(width+" "+group);
+    }
+    const settings = await open("settings");
+    await settings.locator('[data-pet-character="none"]').click({trial:true});
+    await settings.locator("#pet-idle-minutes").fill("6");
+    await settings.locator("#pet-settings-save").click({trial:true});
+    await settings.locator("#pet-settings-cancel").click();
+    await noOverflow(width+" 设置");
+    await screen(width,height,"settings");
+  }
+
+  // The same populated progress view must still fit the desktop workspace.
+  for (const [width,height] of [[1920,1080],[2560,1440],[3840,2160],[2552,1227]]) {
+    await page.setViewportSize({width,height});
+    const overview = await open();
+    const row = overview.locator(".pet-progress-lines tbody tr").first();
+    assert.equal(await row.evaluate(node=>getComputedStyle(node).display),"table-row");
+    assert.equal(await row.locator(".pet-mobile-cell-label:visible").count(),0);
+    const layout = await page.evaluate(()=>{
+      const doc = document.scrollingElement;
+      const work = document.querySelector(".workspace");
+      const panel = document.querySelector(".pet-workbench-body");
+      const pageRect = panel.parentElement.getBoundingClientRect();
+      const workRect = work.getBoundingClientRect();
+      const list = document.querySelector(".pet-progress-list");
+      const first = list.firstElementChild.getBoundingClientRect();
+      const visible = list.getBoundingClientRect();
+      return {fills:Math.abs(pageRect.right-workRect.right)<=1,
+        oneTask:first.top>=visible.top-.5 && first.bottom<=visible.bottom+1,
+        noScroll:[doc,work,panel].every(el=>el.scrollHeight<=el.clientHeight+1)};
+    });
+    assert.deepEqual(layout,{fills:true,oneTask:true,noScroll:true},`${width}×${height}`);
+  }
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log("pet workbench mobile checks passed");
+}
+
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
+  const mobileOnly = process.env.AHA_PET_MOBILE11_CHECK_ONLY;
+  const overviewElevenOnly = process.env.AHA_PET_OVERVIEW11_CHECK_ONLY;
   const mentionOnly = process.env.AHA_PET_MENTION_CHECK_ONLY;
   const overviewTenOnly = process.env.AHA_PET_OVERVIEW10_CHECK_ONLY;
   const recordsOnly = process.env.AHA_PET_RECORDS9_SCREENSHOT_DIR || process.env.AHA_PET_RECORDS9_CHECK_ONLY;
   const watchOnly = process.env.AHA_PET_WATCH_SCREENSHOT_DIR || process.env.AHA_PET_WATCH_CHECK_ONLY;
   const spaceOnly = process.env.AHA_PET_SPACE9_CHECK_ONLY;
-  if (!overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
-  if (!mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
-  if (!mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
-  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
-  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
-  if (!mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {
+  if (mobileOnly || (!mentionOnly && !overviewElevenOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly)) await checkMobileEleven(browser);
+  if (!mobileOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewEleven(browser);
+  if (!mobileOnly && !overviewElevenOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
+  if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
+  if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
+  if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
+  if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
+  if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {
   const page = await browser.newPage({viewport: {width: 1400, height: 1000}, locale: "en-US"});
   const errors = [];
   // The Task stub answers 404 on purpose: this test only proves the click asks
@@ -2650,15 +2900,16 @@ try {
   assert.equal(await petSide.locator("img,script").count(),0);
   assert.deepEqual(await untranslated(footerPage),[]);
   assert.deepEqual(await weekSide.locator(".pet-week-grid li > strong").allTextContents(),["283","61","17","1497"]);
-  assert.match(await weekSide.locator(".pet-week-extras").innerText(),/Ideas: 1 · Tokens in these 7 days: 50,000/);
+  assert.equal(await weekSide.locator(".pet-week-extras").innerText(),"Ideas: 1");
+  assert.equal(await weekSide.locator(".pet-week-wake-tokens").innerText(),"About 50k tokens");
   assert.match(await weekSide.locator(".pet-week-outcomes").textContent(),/approved 29 · rejected 22 · cancelled 9 · still waiting 1/);
   assert.match(await weekSide.locator(".pet-week-grid li").nth(3).innerText(),/273 with nothing to move/);
   assert.equal(await weekSide.locator("header .pet-desk-insights-range").count(),1);
   await footerToggle.focus();
-  // Header jump, both scroll regions, the reveal button and the ledger link are reachable.
+  // Header jump, both scroll regions, and the ledger link are reachable.
   const visited = await (async () => {
     const values = [];
-    for(let n=0;n<5;n++) {
+    for(let n=0;n<4;n++) {
       await footerPage.keyboard.press("Tab");
       values.push(await footerPage.evaluate(()=>[
         document.activeElement?.dataset.petOverviewJump,
@@ -2669,14 +2920,8 @@ try {
     }
     return values;
   })();
-  assert.deepEqual(visited,["records","pet-desk-pet-title","pet-side-reply-toggle","https://example.com","pet-desk-insights-title"]);
-  const reveal = petSide.locator("[data-pet-desk-reply-toggle]");
-  await reveal.focus();
-  await footerPage.keyboard.press("Enter");
-  assert.equal(await reveal.getAttribute("aria-expanded"),"true");
-  assert.match(await petSide.locator(".pet-desk-reply-full").innerText(),/完整巡检尾句/);
-  await footerPage.keyboard.press("Enter");
-  assert.equal(await reveal.getAttribute("aria-expanded"),"false");
+  assert.deepEqual(visited,["records","pet-desk-pet-title","https://example.com","pet-desk-insights-title"]);
+  assert.match(await petSide.locator(".pet-sweep-markdown").innerText(),/完整巡检尾句/);
   await footerToggle.click();
   assert.equal(await footer.locator(".pet-progress-summary:visible").count(),2);
   assert.match(await footer.locator("[data-pet-progress-week]").textContent(),/283/);
