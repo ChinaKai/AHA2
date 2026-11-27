@@ -1396,7 +1396,7 @@ function renderRecentActivity(options: PetOverviewOptions): string {
         <td>${escapeHTML(watchCopy(state))}</td>
         <td><div class="pet-watch-row-actions">
           <button type="button" data-pet-overview-task="${id}">${escapeHTML(options.translate("petWorkbench.openTask"))}</button>
-          ${watchActionButtons(item.task_id, state, options.translate, terminal)}
+          ${terminal && state === "unfollowed" ? "" : watchActionButtons(item.task_id, state, options.translate)}
         </div></td>
       </tr>`;
     }).join("")}</tbody></table>

@@ -1930,7 +1930,7 @@ try {
   await recent.waitFor();
   assert.deepEqual(await recent.locator("[data-pet-task-lifecycle]").evaluateAll(el => el.map(node => node.dataset.petTaskLifecycle)), ["t-recent-cancelled", "t-recent-watched", "t-recent-done"]);
   assert.match(await locator("#pet-record-tasks").innerText(), /Recent activity[\s\S]+Profiled the task list[\s\S]+Completed[\s\S]+\d{4}-\d{2}-\d{2}[\s\S]+2 more not shown/i);
-  assert.equal(await recent.locator('[data-pet-watch-follow]:disabled').count(), 2);
+  assert.equal(await recent.locator('tr').filter({has:streamsPage.locator('[data-pet-task-lifecycle="t-recent-done"]')}).locator("[data-pet-watch-task]").count(), 0);
   await streamsPage.evaluate(() => { window.__lifecycleMode = "ok"; });
   await launchLifecycle(recent.locator('[data-pet-task-lifecycle="t-recent-done"]'));
   assert.match(await lifecycle.locator("h2").innerText(), /t-recent-done/);
@@ -2301,12 +2301,12 @@ try {
   await editor.locator("button.primary").click();
   await editor.getByText("Document save rejected").waitFor();
   await editor.getByRole("button",{name:"Cancel",exact:true}).click();
-  assert.match(await editor.locator("pre").innerText(), /做事准则/);
+  assert.match(await editor.locator(".pet-document-markdown").innerText(), /做事准则/);
   await phasePage.evaluate(() => window.__docFailure = false);
   await editor.locator("[data-pet-doc-edit]").click();
   await editor.locator("button.primary").click();
   await phasePage.waitForFunction(() => window.__savedDocs?.includes("principles.md"));
-  await editor.locator("pre").waitFor();
+  await editor.locator(".pet-document-markdown").waitFor();
   await phaseGroup("worklog");
   const date = phasePage.locator('[data-pet-record-date="2026-11-25"]');
   await date.focus();

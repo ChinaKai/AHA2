@@ -2093,23 +2093,6 @@ test("both overview fallbacks keep the same three groups, even with recent data"
   }
 });
 
-test("a finished task keeps its watch buttons unless it has no choice yet", async () => {
-  const i18n = await deskCatalog("en-US");
-  try {
-    const recent = ["followed", "ignored", "unfollowed"].map(state =>
-      ({task_id: "t-" + state, task_code: "task-" + state, title: "Failed run", status: "failed", state, last_active: "2026-11-26T01:45:00Z"}));
-    const html = renderPetRecords([], [], {translate: i18n.t, emptyCore: "Empty", emptyWorklog: "Empty", tasks: deskOptions(i18n, {recent, recent_total: 3})});
-    const buttons = id => [...html.matchAll(new RegExp(`<button type="button" data-pet-watch-[a-z]+(?:="(?:true|false)")? data-pet-watch-task="${id}"( disabled)?>`, "g"))].map(match => Boolean(match[1]));
-    // The server refuses only a finished task with no row; a followed or
-    // ignored one still moves between the three states.
-    assert.deepEqual(buttons("t-followed"), [false, false]);
-    assert.deepEqual(buttons("t-ignored"), [false, false]);
-    assert.deepEqual(buttons("t-unfollowed"), [true, true]);
-  } finally {
-    i18n.applyLocale("zh-CN");
-  }
-});
-
 test("recent activity honors explicit state, escapes titles and preserves the tasks route", async () => {
   const i18n = await deskCatalog("en-US");
   try {
@@ -2279,6 +2262,27 @@ test("record Markdown creates semantic markup without executable HTML or links",
       assert.match(html, /<h1>Heading<\/h1><h2>Section<\/h2><ul><li><strong>Summary<\/strong>: <code>cmd<\/code>/);
       assert.match(html, /&lt;script&gt;test&lt;\/script&gt; &lt;img src=x onerror=test\(\)&gt; JS Data <a href="https:\/\/example.com"/);
       assert.doesNotMatch(html, /<script>|<img |href="(?:javascript|data):/);
+    }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("recent activity shows watch buttons only when a state can change", async () => {
+  const i18n = await deskCatalog("en-US");
+  const title = "Recent task";
+  const cases = [
+    ["completed", "unfollowed", 0], ["failed", "unfollowed", 0], ["cancelled", "unfollowed", 0],
+    ["completed", "followed", 2], ["failed", "ignored", 2], ["waiting_user", "unfollowed", 2],
+  ];
+  try {
+    for (const [status,state,count] of cases) {
+      const recent = [{task_id:"t-1", task_code:"task-1", title, status, state, last_active:"2026-11-27T12:00:00Z"}];
+      const html = renderPetRecords([], [], {group:"tasks", translate:i18n.t, emptyCore:"Empty", emptyWorklog:"Empty",
+        tasks:{...deskOptions(i18n, {recent, recent_total:1})}});
+      assert.equal((html.match(/data-pet-watch-task="t-1"/g) || []).length, count, status + " + " + state);
+      assert.match(html, /data-pet-overview-task="t-1"/);
+      assert.doesNotMatch(html, /<button[^>]* disabled/);
     }
   } finally {
     i18n.applyLocale("zh-CN");

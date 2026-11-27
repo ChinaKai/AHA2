@@ -4360,6 +4360,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-recent-table :is(th, td):nth-child(3) { width: 17%; }
 .pet-recent-table :is(th, td):nth-child(4) { width: 10%; }
 .pet-recent-table :is(th, td):last-child { width: max(23%, 232px); }
+.pet-recent-table tbody :is(th, td) { padding-block: var(--space-1); vertical-align: middle; }
+.pet-recent-table .pet-watch-row-actions button { min-height: 28px; padding-block: var(--space-1); }
 [data-pet-record-knowledge] { display: grid; gap: var(--space-2); }
 .pet-record-knowledge-summary { color: var(--color-text-muted); font-size: var(--font-size-13); }
 
