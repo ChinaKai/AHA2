@@ -10043,7 +10043,16 @@ async function bindPetWorkbenchPage(): Promise<void> {
     const host = body.querySelector<HTMLElement>("[data-pet-insights]");
     if (!host) return;
     const paint = (value: PetInsights | null) => {
-      host.innerHTML = module.renderPetInsightsBody(value, {translate: t, formatTime: formatDateTime});
+      const footer = host.dataset.petInsights === "footer";
+      const previousScroll = footer ? host.querySelector<HTMLElement>(".pet-desk-scroll") : null;
+      const top = previousScroll?.scrollTop;
+      const focused = previousScroll !== null && previousScroll === document.activeElement;
+      host.innerHTML = module.renderPetInsightsBody(value, {translate: t, formatTime: formatDateTime, footer});
+      if (previousScroll) {
+        const scroll = host.querySelector<HTMLElement>(".pet-desk-scroll");
+        if (scroll && top !== undefined) scroll.scrollTop = top;
+        if (focused) scroll?.focus({preventScroll: true});
+      }
       const week = body.querySelector<HTMLElement>("[data-pet-progress-week]");
       if (week) week.innerHTML = module.renderPetProgressWeek(value, t);
     };

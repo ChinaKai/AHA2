@@ -288,6 +288,22 @@ const longProgress = {
     lines: Array.from({length: 8}, (_, i) => progressLine(String(i), longText, i === 7 ? "owner" : "other", longText, longText, longText, longText)),
   })],
 };
+const footerReply = {text:"巡检完成。已经核对任务状态和 owner 的决定，跟进安装器配置、渠道回执和 Windows 本地部署。这一轮没有新增的任务需要打扰 owner，等待现有反馈再继续。" + "后续只在结果发生变化时更新清单。".repeat(8) + " <img src=x> 完整巡检尾句。",
+  finished_at:minutesAgo(7),from_wake:true,noop:false};
+const footerEmpty = {...progressDesk,open_loops:[],open_loops_total:0,agenda:[],agenda_total:0,corrections:[],last_reply:undefined};
+const fixtureLoops = [
+  "waiting | 2026-09-03 | Win10 本地改造 | 等 owner 在新机器实测反馈，启动后核对 WSL 后端与数据目录 | 未部署",
+  "waiting | 2026-09-04 | 安装器 0.5.1x | 等 owner 安排重新注册系统安装器，保留原有的备份目录和运行日志 | 未重新注册",
+  "blocked | 2026-09-05 | 低内存部署健康余量 | 等 owner 确认取舍。后续只在诊断接口和预检。 | 未改动源码",
+];
+const footerFew = {...footerEmpty,open_loops:[fixtureLoops[0],"无法拆分的旧条目 <script>"],open_loops_total:2,
+  agenda:["next | 核对渠道 | 先检查消息回执"],agenda_total:1,
+  corrections:[{title:"需要纠正的建议 <img src=x>",owner_note:"沿用 owner 的表述 <script>"}],last_reply:footerReply};
+const footerDigest = {...footerEmpty,open_loops:fixtureLoops,open_loops_total:15,last_reply:footerReply};
+const footerLong = {...footerDigest,open_loops:[...fixtureLoops,...Array.from({length:12},(_,i)=>"waiting | 2026-09-10 | 跟进现场 "+(i+1)+" | " + "长说明要在卡片内部换行滚动。".repeat(18) + "…")]};
+const footerWeek = {...progressInsights,from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",ideas:1,
+  approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
+
 const phase7Core = [
   {name:"identity.md",content:"# 身份\n\n我是 AHA 的宠物，负责协助巡检和跟进任务。"},
   {name:"principles.md",content:"# 做事准则\n\n" + "遇到卡点先保留证据，下一轮沿着已有结果继续。\n".repeat(180)},
@@ -334,12 +350,12 @@ window.__brainCalls = 0;
 window.__resetWrites = [];
 const phase7Approvals = ${JSON.stringify(phase7Approvals)};
 
-const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}};
+const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}, footerEmpty:${JSON.stringify(footerEmpty)}, footerFew:${JSON.stringify(footerFew)}, footerLong:${JSON.stringify(footerLong)}, footerDigest:${JSON.stringify(footerDigest)}};
 const watchSets = ${JSON.stringify(watchSets)};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
 if (phase7) window.__desk = phase7Empty ? {...window.__desk, recent:[],recent_total:0} : ${JSON.stringify(phase7Desk)};
-const weekInsights = params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
+const weekInsights = params.get("desk")?.startsWith("footer") ? ${JSON.stringify(footerWeek)} : params.get("desk")?.startsWith("progress") ? ${JSON.stringify(progressInsights)} :
   layoutDesks[params.get("desk")] ? ${JSON.stringify(ownerInsights)} : ${JSON.stringify(insights)};
 window.__workbenchQueries = [];
 window.__taskReads = [];
@@ -412,7 +428,8 @@ window.fetch = async (input, init = {}) => {
     window.__resetWrites.push(JSON.parse(init.body));
     return json({ok:true,result:{}});
   }
-  if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
+  if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false, pet_enabled: params.get("desk")?.startsWith("footer")}, messages: [], models: [], tools: []});
+  if (path === "/api/v1/pet") return json({state:{id:"pet",mood:"neutral",action:"idle",zone:"desk"}});
   if (path === "/api/v1/pet/approvals/pending-count") return json({ok: true, pending: 2});
   if (path.startsWith("/api/v1/pet/workbench/core/") && (init.method || "GET").toUpperCase() === "PUT") {
     if (window.__docFailure) return json({ok:false,message:"Document save rejected"},400);
@@ -601,7 +618,7 @@ const server = createServer(async (request, response) => {
     } else if (name === "/favicon.ico") {
       response.writeHead(204).end();
     } else if (name.startsWith("/assets/")) {
-      response.setHeader("Content-Type", name.endsWith(".svg") ? "image/svg+xml" : "image/png");
+      response.setHeader("Content-Type", name.endsWith(".js") ? "text/javascript" : name.endsWith(".svg") ? "image/svg+xml" : "image/png");
       response.end(await readFile(resolve(root, "web/build", name.replace(/^\//, ""))));
     } else {
       if (!/^\/[a-z0-9_]+\.(?:js|css)$/.test(name)) { response.writeHead(404).end(); return; }
@@ -1837,6 +1854,140 @@ try {
     await setupChinese(1100,640);
     await progress.screenshot({path:resolve(progressShots,"progress-1100x640.png")});
   }
+  // Step eight footer. Keep these fixtures local to the footer checks.
+  const footerPage = await browser.newPage({viewport:{width:1920,height:1080},locale:"en-US"});
+  footerPage.on("pageerror", error => errors.push(error.message));
+  const footer = footerPage.locator("#pet-progress-footer");
+  const footerToggle = footer.locator("summary");
+  const petSide = footer.locator("#pet-desk-pet");
+  const weekSide = footer.locator("#pet-desk-insights");
+  const petScroll = petSide.locator(".pet-desk-scroll");
+  const openFooter = async (mode, lang = "en-US") => {
+    await openOverview(footerPage, "?desk=" + mode + "&language=" + lang);
+    await footerToggle.click();
+    await weekSide.locator(".pet-week-grid").waitFor();
+  };
+  const checkFooterLayout = async (label, scrollExpected) => {
+    const layout = await footer.evaluate(el => {
+      const workspace = document.querySelector(".workspace");
+      const doc = document.scrollingElement;
+      const card = id => {
+        const section = el.querySelector(id);
+        const box = section.getBoundingClientRect();
+        const scroll = section.querySelector(".pet-desk-scroll");
+        return {x:box.x,y:box.y,w:box.width,h:box.height,overflow:scroll ? scroll.scrollHeight-scroll.clientHeight : 0};
+      };
+      const box = el.getBoundingClientRect();
+      const collapse = el.querySelector(".pet-progress-collapse").getBoundingClientRect();
+      const wakes = el.querySelector(".pet-week-grid li:last-child strong");
+      return {left:card("#pet-desk-pet"),right:card("#pet-desk-insights"),bottom:box.bottom,
+        rightGutter:box.right-Math.max(collapse.right,card("#pet-desk-insights").x+card("#pet-desk-insights").w),
+        countFits:wakes.getBoundingClientRect().height<=parseFloat(getComputedStyle(wakes).lineHeight)+1,
+        page:doc.scrollHeight-doc.clientHeight,workspace:workspace.scrollHeight-workspace.clientHeight,
+        horizontal:doc.scrollWidth-doc.clientWidth};
+    });
+    assert.ok(Math.abs(layout.left.y-layout.right.y)<=1 && Math.abs(layout.left.h-layout.right.h)<=1, label+" equal cards");
+    assert.ok(Math.abs(layout.left.w/layout.right.w-1.5)<.03, label+" 3:2");
+    assert.ok(layout.page<=1 && layout.workspace<=1 && layout.horizontal<=1 && layout.bottom<=await footerPage.evaluate(()=>innerHeight)+1, label+" one screen");
+    assert.ok(layout.rightGutter>=64, label+" keep the pet corner clear");
+    assert.ok(layout.countFits, label+" keep the wake count on one line");
+    if(scrollExpected) assert.ok(layout.left.overflow>20, label+" scroll inside pet card");
+  };
+  for (const [width,height] of [[1920,1080],[1440,900],[1280,720],[1100,640]]) {
+    await footerPage.setViewportSize({width,height});
+    for (const mode of ["footerEmpty","footerFew","footerLong"]) {
+      await openFooter(mode);
+      await checkFooterLayout(width+"×"+height+" "+mode,mode==="footerLong");
+      assert.equal(await footer.locator(".pet-progress-summary-text:visible").count(),0);
+      assert.equal(await footer.locator(".pet-desk-reply:not(.pet-side-sweep)").count(),0);
+      assert.equal(await petSide.locator(".pet-side-sweep").count(),mode==="footerEmpty" ? 0 : 1);
+      assert.equal(await petSide.locator(".pet-desk-ledger-group").count(),mode==="footerEmpty" ? 0 : mode==="footerFew" ? 3 : 1);
+      assert.equal(await petSide.locator(".pet-ledger-entry").count(),mode==="footerEmpty" ? 0 : mode==="footerFew" ? 2 : 15);
+    }
+  }
+  await openFooter("footerFew");
+  assert.match(await petSide.locator(".pet-ledger-entry").first().innerText(),/Waiting[\s\S]+Win10[\s\S]+2026-09-03[\s\S]+新机器/);
+  assert.doesNotMatch(await petSide.locator(".pet-ledger-entry").first().innerText(),/\|/);
+  assert.match(await petSide.locator(".pet-desk-ledger li[data-i18n-ignore]").innerText(),/无法拆分的旧条目 <script>/);
+  assert.ok((await petSide.locator(".pet-side-sweep").innerText()).startsWith("Last check"));
+  assert.equal(await petSide.locator("img,script").count(),0);
+  assert.deepEqual(await untranslated(footerPage),[]);
+  assert.deepEqual(await weekSide.locator(".pet-week-grid li > strong").allTextContents(),["283","61","17","1497"]);
+  assert.match(await weekSide.locator(".pet-week-extras").innerText(),/Ideas: 1 · Tokens in these 7 days: 50,000/);
+  assert.match(await weekSide.locator(".pet-week-outcomes").textContent(),/approved 29 · rejected 22 · cancelled 9 · still waiting 1/);
+  assert.match(await weekSide.locator(".pet-week-grid li").nth(3).innerText(),/273 with nothing to move/);
+  assert.equal(await weekSide.locator("header .pet-desk-insights-range").count(),1);
+  await footerToggle.focus();
+  // Header jump, both scroll regions and the reveal button are reachable.
+  const visited = await (async () => {
+    const values = [];
+    for(let n=0;n<4;n++) {
+      await footerPage.keyboard.press("Tab");
+      values.push(await footerPage.evaluate(()=>[
+        document.activeElement?.dataset.petOverviewJump,
+        document.activeElement?.getAttribute("aria-labelledby"),
+        document.activeElement?.id,
+      ].filter(Boolean).join(" ")));
+    }
+    return values;
+  })();
+  assert.deepEqual(visited,["records","pet-desk-pet-title","pet-side-reply-toggle","pet-desk-insights-title"]);
+  const reveal = petSide.locator("[data-pet-desk-reply-toggle]");
+  await reveal.focus();
+  await footerPage.keyboard.press("Enter");
+  assert.equal(await reveal.getAttribute("aria-expanded"),"true");
+  assert.match(await petSide.locator(".pet-desk-reply-full").innerText(),/完整巡检尾句/);
+  await footerPage.keyboard.press("Enter");
+  assert.equal(await reveal.getAttribute("aria-expanded"),"false");
+  await footerToggle.click();
+  assert.equal(await footer.locator(".pet-progress-summary-text:visible").count(),2);
+  assert.match(await footer.locator("[data-pet-progress-week]").innerText(),/283/);
+
+  await openFooter("footerLong");
+  assert.match(await petSide.locator(".pet-ledger-empty").textContent(),/No pending corrections · No agenda items/);
+  await petScroll.focus();
+  await footerPage.keyboard.press("PageDown");
+  await footerPage.waitForFunction(()=>document.querySelector("#pet-desk-pet .pet-desk-scroll").scrollTop>0);
+  // Reserve a quarter of the desk as the future watch strip would, and
+  // check that the footer stays inside the frame with that sibling present.
+  await footer.evaluate(el=>{
+    const strip = document.createElement("div");
+    strip.style.cssText = "flex:0 0 auto;height:" + Math.round(el.parentElement.clientHeight/4) + "px";
+    el.before(strip);
+  });
+  await checkFooterLayout("with a reserved watch strip",true);
+
+  await footerPage.setViewportSize({width:1920,height:1080});
+  await openFooter("footerDigest");
+  await footerPage.addScriptTag({url:url+"/assets/assistant/ui-scale.js"});
+  const dimensionsAtScale = scale => footer.evaluate((el, scale)=>{
+    const box = el.getBoundingClientRect();
+    const children = [...el.querySelectorAll(".pet-progress-foot-body > section")].map(section => section.getBoundingClientRect());
+    return [box, ...children].flatMap(rect=>[rect.x,rect.y,rect.width,rect.height].map(value=>value/scale));
+  },scale);
+  const expectedFooter = await dimensionsAtScale(1);
+  for(const [width,height,scale] of [[2560,1440,4/3],[3840,2160,2]]) {
+    await footerPage.setViewportSize({width,height});
+    await footerPage.waitForFunction(value=>Math.abs(+document.documentElement.style.getPropertyValue("--ui-scale")-value)<.001,scale);
+    const actual = await dimensionsAtScale(scale);
+    assert.ok(actual.every((value,i)=>Math.abs(value-expectedFooter[i])<=3), JSON.stringify({expectedFooter,actual}));
+  }
+
+  const footerShots = process.env.AHA_PET_FOOTER_SCREENSHOT_DIR;
+  if (footerShots) {
+    await mkdir(footerShots,{recursive:true});
+    await footerPage.setViewportSize({width:1920,height:1080});
+    await openFooter("footerDigest","zh-CN");
+    await footerPage.screenshot({path:resolve(footerShots,"footer-expanded-1920x1080.png")});
+    await footerToggle.click();
+    await footerPage.screenshot({path:resolve(footerShots,"footer-collapsed-1920x1080.png")});
+    await openFooter("footerEmpty","zh-CN");
+    await footerPage.screenshot({path:resolve(footerShots,"footer-empty-1920x1080.png")});
+    await footerPage.setViewportSize({width:1100,height:640});
+    await openFooter("footerDigest","zh-CN");
+    await footerPage.screenshot({path:resolve(footerShots,"footer-expanded-1100x640.png")});
+  }
+  await footerPage.close();
   await progress.close();
 
   // Step seven covers the selected pane, deep links, the reused settings form,
