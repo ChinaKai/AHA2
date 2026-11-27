@@ -2019,6 +2019,8 @@ const legacyEnglish: Record<string, string> = {
   "只读巡检；关闭后只能看到汇总数量": "Read-only inspection; when off, only aggregate counts are shown",
   "创建、启动、完成、重开、中断和修改普通 AHA Task": "Create, start, complete, reopen, interrupt, and edit ordinary AHA Tasks",
   "创建、修改、删除和检测本地项目及 Workspace": "Create, edit, delete, and detect local projects and Workspaces",
+  "允许代答": "Answer on my behalf",
+  "仅限有明确依据的内部任务决定": "Only internal task decisions with clear precedent",
   "内部消息显示为 pet；对外渠道仍需审批": "Internal messages appear as pet; external channels still need approval",
   "创建、修改、删除模型/Provider/Env Group；不读取凭据值": "Create, edit, and delete models, providers, and env groups; credential values are never read",
   "提交知识候选、维护 Skill、读取 Prompt；Prompt 修改和删除需要审批": "Submit knowledge candidates, maintain Skills, and read Prompts; prompt edits and deletions need approval",

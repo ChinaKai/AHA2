@@ -144,7 +144,7 @@ func TestOwnerPetSettingsAPI(t *testing.T) {
 		"identity": "should be ignored", "principles": "should be ignored",
 		"idle_minutes": 10, "hourly_limit": 4, "quiet_start": 22, "quiet_end": 7,
 		"allow_view_tasks": false, "allow_create_tasks": true,
-		"allow_create_workspaces": true, "allow_message_tasks": true, "allow_manage_models": true, "allow_manage_knowledge": true, "allow_manage_channels": true, "allow_manage_system": true,
+		"allow_create_workspaces": true, "allow_message_tasks": true, "allow_delegate_answers": false, "allow_manage_models": true, "allow_manage_knowledge": true, "allow_manage_channels": true, "allow_manage_system": true,
 	}, csrf)
 	var payload struct {
 		Assistant struct {
@@ -158,6 +158,7 @@ func TestOwnerPetSettingsAPI(t *testing.T) {
 			AllowViewTasks        bool     `json:"pet_allow_view_tasks"`
 			AllowCreateTasks      bool     `json:"pet_allow_create_tasks"`
 			AllowCreateWorkspaces bool     `json:"pet_allow_create_workspaces"`
+			AllowDelegateAnswers  bool     `json:"pet_allow_delegate_answers"`
 			AllowMessageTasks     bool     `json:"pet_allow_message_tasks"`
 			AllowManageModels     bool     `json:"pet_allow_manage_models"`
 			AllowManageKnowledge  bool     `json:"pet_allow_manage_knowledge"`
@@ -167,7 +168,7 @@ func TestOwnerPetSettingsAPI(t *testing.T) {
 	}
 	decodeResponse(t, response, &payload)
 	if response.StatusCode != http.StatusOK || payload.Assistant.PetEnabled || payload.Assistant.Character != "deepseek_fish" || len(payload.Assistant.PetActions) != 2 || payload.Assistant.PetIdentity != "" || payload.Assistant.IdleMinutes != 10 || payload.Assistant.HourlyLimit != 4 ||
-		payload.Assistant.AllowViewTasks || !payload.Assistant.AllowCreateTasks || !payload.Assistant.AllowCreateWorkspaces || !payload.Assistant.AllowMessageTasks || !payload.Assistant.AllowManageModels || !payload.Assistant.AllowManageKnowledge || !payload.Assistant.AllowManageChannels || !payload.Assistant.AllowManageSystem {
+		payload.Assistant.AllowDelegateAnswers || payload.Assistant.AllowViewTasks || !payload.Assistant.AllowCreateTasks || !payload.Assistant.AllowCreateWorkspaces || !payload.Assistant.AllowMessageTasks || !payload.Assistant.AllowManageModels || !payload.Assistant.AllowManageKnowledge || !payload.Assistant.AllowManageChannels || !payload.Assistant.AllowManageSystem {
 		t.Fatalf("pet settings=%d %#v", response.StatusCode, payload)
 	}
 	response = requestJSON(t, client, http.MethodPut, server.URL+"/api/v1/pet/workbench/core/identity.md", map[string]any{

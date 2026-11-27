@@ -131,6 +131,7 @@ export interface PetOverviewOptions {
   desk?: PetDesk | null;
   /** True for an approval that needs a choice in the detail dialog first. */
   approvalNeedsChoice?: (approvalID: string) => boolean;
+  approvalRecommendation?: (approvalID: string) => string;
 }
 
 function overviewStatusLabel(status: string, options: PetOverviewOptions): string {
@@ -524,11 +525,20 @@ export interface PetDeskApprovalChoice {
 // buttons' names include the approval title (server text), so they carry
 // data-i18n-ignore like other desk text; their own words are already in the
 // page's language.
-function deskDecisionControls(approvalID: string, title: string, needsChoice: boolean, confirm: boolean, translate: Translate): string {
+export function petDeskRecommendationLabel(): string {
+  return deskCopy("recommendation");
+}
+
+function deskRecommendedApproval(id: string, recommendation: string, confirm: boolean): string {
+  const label = deskCopy("approveRecommended", {option: recommendation});
+  return `<button type="button" class="pet-desk-approve" data-pet-desk-approve="${id}" data-pet-desk-approve-option="${escapeHTML(recommendation)}" title="${escapeHTML(label)}"${confirm ? " data-pet-desk-confirm" : ""} data-i18n-ignore>${escapeHTML(label)}</button>`;
+}
+
+function deskDecisionControls(approvalID: string, title: string, needsChoice: boolean, confirm: boolean, translate: Translate, recommendation = ""): string {
   const id = escapeHTML(approvalID);
   const name = escapeHTML(title);
   if (needsChoice) {
-    return `<button type="button" data-pet-approval-open="${id}" data-i18n-ignore aria-label="${escapeHTML(deskCopy("reviewNamed", {title}))}">${escapeHTML(translate("petWorkbench.desk.review"))}</button>`;
+    return (recommendation ? deskRecommendedApproval(id, recommendation, confirm) : "") + `<button type="button" data-pet-approval-open="${id}" data-i18n-ignore aria-label="${escapeHTML(deskCopy("reviewNamed", {title}))}">${escapeHTML(translate("petWorkbench.desk.review"))}</button>`;
   }
   return `<button type="button" class="pet-desk-approve" data-pet-desk-approve="${id}"${confirm ? " data-pet-desk-confirm" : ""} data-i18n-ignore aria-label="${escapeHTML(deskCopy("approveNamed", {title}))}" data-pet-desk-title="${name}">${escapeHTML(deskCopy("approve"))}</button><button type="button" class="pet-desk-reject" data-pet-desk-reject="${id}" data-i18n-ignore aria-label="${escapeHTML(deskCopy("rejectNamed", {title}))}" data-pet-desk-title="${name}">${escapeHTML(deskCopy("reject"))}</button>`;
 }
@@ -588,7 +598,7 @@ function renderDeskNeed(item: PetDeskNeed, position: number | null, options: Pet
   }
   const actions: string[] = [];
   const needsChoice = isApproval && Boolean(options.approvalNeedsChoice?.(approvalID));
-  if (isApproval) actions.push(deskDecisionControls(approvalID, textValue(item.title) || approvalID, needsChoice, petDeskApprovalNeedsConfirm(item), translate));
+  if (isApproval) actions.push(deskDecisionControls(approvalID, textValue(item.title) || approvalID, needsChoice, petDeskApprovalNeedsConfirm(item), translate, options.approvalRecommendation?.(approvalID)));
   if (taskID) actions.push(deskOpenTaskButton(taskID, translate));
   const index = position === null ? "" : `<span class="pet-desk-index" aria-hidden="true">${petDeskIndexLabel(position)}</span>`;
   // The status line (busy, error, confirmation) is announced to screen readers.
@@ -776,6 +786,7 @@ export const PET_DESK_COPY = {
     lifecycleTitle: "任务生命周期", lifecycleOpen: "打开任务", lifecycleRefresh: "刷新", lifecycleClose: "关闭", lifecycleRetry: "重试",
     lifecycleLoading: "正在读取任务生命周期…", lifecycleLoaded: "已读取任务生命周期。",
     lifecycleMissing: "这个任务已不存在。", lifecycleUnavailable: "当前服务端无法提供任务生命周期。", lifecycleFailed: "读取任务生命周期失败。", lifecycleTimedOut: "请求超时。",
+    recommendation: "宠物建议", approveRecommended: "按建议办：{option}", confirmRecommended: "确认按建议办：{option}？",
     approve: "批准", reject: "否决", approveNamed: "批准：{title}", rejectNamed: "否决：{title}", reviewNamed: "去处理：{title}",
     confirmApprove: "确认批准？", confirm: "确认", cancel: "算了", working: "处理中…", approveFailed: "没有处理成功：{message}",
     rejectReason: "原因（宠物会记下来，写一句）", rejectReasonNamed: "否决“{title}”的原因", rejectConfirm: "确认否决", rejectNeedsReason: "写一句原因再否决"},
@@ -786,6 +797,7 @@ export const PET_DESK_COPY = {
     lifecycleTitle: "Task lifecycle", lifecycleOpen: "Open task", lifecycleRefresh: "Refresh", lifecycleClose: "Close", lifecycleRetry: "Retry",
     lifecycleLoading: "Loading task lifecycle…", lifecycleLoaded: "Task lifecycle loaded.",
     lifecycleMissing: "This task no longer exists.", lifecycleUnavailable: "Task lifecycle is unavailable on this server.", lifecycleFailed: "Could not load the task lifecycle.", lifecycleTimedOut: "The request timed out.",
+    recommendation: "Pet recommendation", approveRecommended: "Approve recommendation: {option}", confirmRecommended: "Approve the recommendation: {option}?",
     approve: "Approve", reject: "Reject", approveNamed: "Approve: {title}", rejectNamed: "Reject: {title}", reviewNamed: "Review: {title}",
     confirmApprove: "Approve?", confirm: "Confirm", cancel: "Never mind", working: "Working…", approveFailed: "That did not work: {message}",
     rejectReason: "Reason (the pet keeps it; one line)", rejectReasonNamed: "Reason for rejecting “{title}”", rejectConfirm: "Confirm reject", rejectNeedsReason: "Write a reason to reject"},
@@ -1627,10 +1639,11 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
     holder.dataset.petDeskConfirmFor = id;
     holder.innerHTML = `<button type="button" class="primary" data-pet-desk-confirm-yes>${escapeHTML(deskCopy("confirm"))}</button><button type="button" data-pet-desk-confirm-no>${escapeHTML(deskCopy("cancel"))}</button>`;
     actions.prepend(holder);
-    status(id, deskCopy("confirmApprove"));
+    const option = button.dataset.petDeskApproveOption || "";
+    status(id, option ? deskCopy("confirmRecommended", {option}) : deskCopy("confirmApprove"));
     holder.querySelector<HTMLButtonElement>("[data-pet-desk-confirm-yes]")?.addEventListener("click", () => {
       foldConfirm();
-      void run(id, "approve", "");
+      void run(id, "approve", option);
     });
     holder.querySelector<HTMLButtonElement>("[data-pet-desk-confirm-no]")?.addEventListener("click", () => {
       foldConfirm();
@@ -1684,11 +1697,15 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
   return {
     bind() {
       confirmTimer = null;
+      for (const id of busy) {
+        setBusy(id, true);
+        status(id, deskCopy("working"));
+      }
       root.querySelectorAll<HTMLButtonElement>("[data-pet-desk-approve]").forEach(button => button.addEventListener("click", () => {
         const id = button.dataset.petDeskApprove || "";
         if (!id || busy.has(id)) return;
         if (button.hasAttribute("data-pet-desk-confirm")) askConfirm(button, id);
-        else void run(id, "approve", "");
+        else void run(id, "approve", button.dataset.petDeskApproveOption || "");
       }));
       root.querySelectorAll<HTMLButtonElement>("[data-pet-desk-reject]").forEach(button => button.addEventListener("click", () => {
         const id = button.dataset.petDeskReject || "";

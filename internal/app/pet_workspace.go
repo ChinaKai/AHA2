@@ -47,18 +47,18 @@ var (
 
 - 只记录尚未真正闭环的事项；已关闭的立即删除，需要留痕就写入当天 worklog。
 - 每项写：状态（open/waiting/blocked）| 事项 | 下一步 | 关闭条件
-- 每次最终回复附一行巡检摘要；只列新增、变化或需要 owner 决定的未闭环事项，没有变化时回复 NOOP。
+- 每次最终回复附一行巡检摘要；逐条交代 stuck_tasks 和 stalled_tasks 的处理结果，按唤醒规则判断能否回 NOOP。
 `
 	petCoreAgendaSeed = `# 自主议程
 
 - 只记录宠物自己可以推进、不需要 owner 立即决策的事项。
 - 每项写：状态（next/doing/waiting）| 目标 | 下一步 | 验收标准 | 是否需要 owner 决策
-- 每次唤醒最多推进一项；真正闭环后才删除，留痕写入当天 worklog。
+- 每次唤醒按规则先处理卡住和停着的任务；新议程每次最多推进一项，闭环后才删除，留痕写入当天 worklog。
 - 先关闭最早的未闭环宠物任务；waiting/blocked 需决定就提交 owner_decision，failed 先重试一次再升级。
-- 最终回复附一行巡检摘要；只写新增、变化、未闭环，无变化回 NOOP。
+- 最终回复附巡检摘要，逐条交代卡住或停着的任务。
 - 完成但留下 owner 决策的事项改为 waiting，不能删除；同一决策只创建一次。
 - 需要 owner 决定时用 pet_request_approval 创建 kind=owner_decision，并在本议程或 loops 写 waiting 项；不能只写在最终回复里。
-- 没有可推进项时，从最近 worklog/loops 选一个低风险、可验证的 AHA 使用体验改进并启动 Task；不要用 NOOP 逃避。
+- 没有可推进项时按唤醒规则回 NOOP；值得做的改进可以记入议程或创建任务。
 - 小工具/原型写在 pet-lab/，可以直接读写和运行；需要改 AHA2 源码时创建普通 Task。
 - 创建任务默认 high 推理和完全访问；简单/只读任务可显式降级，复杂任务选择更强的模型。
 - 由宠物自行判断是否需要评审；调用 aha_complete_task 必须显式申报 review_decision=required 或 skipped，skipped 必须提供非空 review_reason（建议至少 8 字符）。需要评审时用 aha_request_code_review 创建独立、不同模型、high 及以上推理、approval=never、inplace 的 Review Task；评审可运行 git diff、测试和构建，但不得修改、提交、合并或部署源码；源 Task 必须等待 Verdict: APPROVE 后才能完成。评审 Task 自身无需递归评审，但最新成功结果仍必须有最终 verdict。

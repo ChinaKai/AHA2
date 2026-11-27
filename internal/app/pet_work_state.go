@@ -145,18 +145,19 @@ type PetInspection struct {
 }
 
 type PetStalledTask struct {
-	ID          string `json:"id"`
-	Code        string `json:"code"`
-	Title       string `json:"title,omitempty"`
-	LineID      string `json:"line_id,omitempty"`
-	LineTitle   string `json:"line_title,omitempty"`
-	Detail      string `json:"detail,omitempty"`
-	IdleMinutes int    `json:"idle_minutes"`
+	ID                    string `json:"id"`
+	Code                  string `json:"code"`
+	Title                 string `json:"title,omitempty"`
+	LineID                string `json:"line_id,omitempty"`
+	LineTitle             string `json:"line_title,omitempty"`
+	Detail                string `json:"detail,omitempty"`
+	IdleMinutes           int    `json:"idle_minutes"`
+	LastPetMessageMinutes *int   `json:"last_pet_message_minutes,omitempty"`
 }
 
-const petStalledTaskNote = "这些任务自己能往下走却停着，逐个给它发一句继续，或者说明为什么不该继续。"
-
 type PetWorkState struct {
+	StuckTasks       []PetStuckTask       `json:"stuck_tasks"`
+	StuckTasksNote   string               `json:"stuck_tasks_note,omitempty"`
 	StalledTasks     []PetStalledTask     `json:"stalled_tasks"`
 	StalledTasksNote string               `json:"stalled_tasks_note,omitempty"`
 	PendingApprovals int                  `json:"pending_approvals"`
@@ -191,7 +192,8 @@ type PetWorkState struct {
 	NotificationsTruncated bool `json:"notifications_truncated,omitempty"`
 	// OpenTaskDetailsTruncated reports that the default budget shortened
 	// details of followed Tasks. Every row and its ID, code and status remain.
-	OpenTaskDetailsTruncated bool `json:"open_task_details_truncated,omitempty"`
+	OpenTaskDetailsTruncated  bool `json:"open_task_details_truncated,omitempty"`
+	StuckTaskDetailsTruncated bool `json:"stuck_task_details_truncated,omitempty"`
 }
 
 // PetWorkStateOptions controls the size of the wake-up briefing. The zero value
@@ -274,18 +276,19 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 	}
 	candidates := petOpenTaskCandidates(ids, tasks, watches)
 	pendingByTask := petPendingApprovalTaskMap(pendingApprovals)
-	openTasks, stalledTasks, err := s.petOpenTasks(ctx, candidates, pendingByTask, opts, assistant.PetAllowViewTasks)
+	openTasks, stalledTasks, stuckTasks, err := s.petOpenTasks(ctx, candidates, opts, assistant.PetAllowViewTasks)
 	if err != nil {
 		return PetWorkState{}, err
 	}
 	openTaskTotal, attentionTasks := petOpenTaskCounts(candidates, pendingByTask)
 	loops := s.PetOpenLoops(ctx)
 	agenda := s.PetAgenda(ctx)
-	core := s.petCoreDigest(ctx, s.petUsesEnglish(ctx))
+	english := s.petUsesEnglish(ctx)
+	core := s.petCoreDigest(ctx, english)
 	state := PetWorkState{
 		Core:      core,
 		Approvals: approvals, PendingApprovals: len(pendingApprovals),
-		OpenTasks: openTasks, StalledTasks: stalledTasks, Inspection: s.petInspection(ctx, tasks, pendingApprovals, openTaskTotal, attentionTasks),
+		OpenTasks: openTasks, StalledTasks: stalledTasks, StuckTasks: stuckTasks, Inspection: s.petInspection(ctx, tasks, pendingApprovals, openTaskTotal, attentionTasks),
 		IgnoredTasks:  make([]PetIgnoredTask, 0),
 		Notifications: make([]PetNotification, 0),
 		Work:          make([]PetWorkItem, 0),
@@ -294,7 +297,10 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		LabPath: s.petLabPath(ctx),
 	}
 	if len(stalledTasks) > 0 {
-		state.StalledTasksNote = petStalledTaskNote
+		state.StalledTasksNote = petStalledAdvanceRule(english, assistant)
+	}
+	if len(stuckTasks) > 0 {
+		state.StuckTasksNote = petTaskAdvanceRules(english, assistant)
 	}
 	for _, task := range tasks {
 		if watch := watches[task.ID]; petWorkStateWatchIgnored(watch) && petTaskInFollowLists(task) {
@@ -467,6 +473,40 @@ func (state *PetWorkState) fitDefaultBudget(limit int) {
 	}
 	if len(data) > limit {
 		state.fitFollowedTaskDetails(limit)
+		state.fitStuckTaskDetails(limit)
+	}
+}
+
+// Keep each task and every open line addressable when prose alone would
+// exceed the budget. The pet can fetch full authorized details before acting.
+func (state *PetWorkState) fitStuckTaskDetails(limit int) {
+	for _, runes := range []int{80, 24, 0} {
+		if data, err := json.Marshal(state); err != nil || len(data) <= limit {
+			return
+		}
+		for i := range state.StuckTasks {
+			task := &state.StuckTasks[i]
+			trim := func(text string) string {
+				short := truncateAssistantText(text, runes)
+				state.StuckTaskDetailsTruncated = state.StuckTaskDetailsTruncated || short != text
+				return short
+			}
+			task.Title = trim(task.Title)
+			for j := range task.Questions {
+				task.Questions[j] = trim(task.Questions[j])
+			}
+			for j := range task.Who {
+				task.Who[j] = trim(task.Who[j])
+			}
+			if runes == 0 {
+				task.Questions, task.Who = nil, nil
+			}
+			for j := range task.Lines {
+				line := &task.Lines[j]
+				line.Title, line.Who = trim(line.Title), trim(line.Who)
+				line.Step, line.Blocker, line.Plan = trim(line.Step), trim(line.Blocker), trim(line.Plan)
+			}
+		}
 	}
 }
 
@@ -571,10 +611,10 @@ func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string
 	return candidates
 }
 
-func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, pendingByTask map[string]string, opts PetWorkStateOptions, canViewTasks bool) ([]PetOpenTask, []PetStalledTask, error) {
+func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, opts PetWorkStateOptions, canViewTasks bool) ([]PetOpenTask, []PetStalledTask, []PetStuckTask, error) {
 	activeReviews, err := s.petActiveReviewLabels(ctx, tasks)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// Private watched Tasks may be classified, but the response only includes
 	// their identifiers and age. A missing card never qualifies as stalled.
@@ -589,34 +629,57 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		}
 	}
 	cards, _ := s.store.TaskStateCards(ctx, cardIDs)
-	finishes, err := s.store.LatestMainTurnBriefs(ctx, waitingIDs)
+	finishes, err := s.store.LatestMainTurnBriefsWithResults(ctx, cardIDs, opts.IncludeTurnResults)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, waitingIDs)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	unresolved, err := s.store.TasksWithUnresolvedPetApproval(ctx)
+	approvalIDs := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		approvalIDs = append(approvalIDs, task.ID)
+	}
+	approvals, err := s.store.TaskPetApprovalStates(ctx, approvalIDs)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	lastMessages, err := s.store.LatestPetDelegatedMessageTimes(ctx, waitingIDs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	projects, _ := s.store.ListProjects(ctx)
+	projectNames := make(map[string]string, len(projects))
+	for _, project := range projects {
+		projectNames[project.ID] = project.Name
+	}
+	workspaces, _ := s.store.ListWorkspaces(ctx, "")
+	workspaceNames := make(map[string]string, len(workspaces))
+	for _, workspace := range workspaces {
+		workspaceNames[workspace.ID] = workspace.Name
 	}
 	now := s.now().UTC()
 	open := make([]PetOpenTask, 0, len(tasks))
 	stalled := []PetStalledTask{}
+	stuck := []PetStuckTask{}
 	for _, task := range tasks {
 		card := cards[task.ID]
-		if row, ok := taskStall(task.Task, card, taskStuckOn(card.Lines), finishes[task.ID],
-			goalChanges[task.ID], now, false, unresolved[task.ID], activeReviews[task.ID] != ""); ok {
+		wait, turn, approval := taskStuckOn(card.Lines), finishes[task.ID], approvals[task.ID]
+		if row, ok := taskStall(task.Task, card, wait, turn,
+			goalChanges[task.ID], now, false, approval.Unresolved, activeReviews[task.ID] != ""); ok {
 			item := PetStalledTask{ID: row.TaskID, Code: row.TaskCode, IdleMinutes: int(now.Sub(row.Since) / time.Minute)}
 			if canViewTasks || task.createdByPet {
 				item.Title, item.LineID, item.LineTitle, item.Detail = row.Title, row.LineID, row.LineTitle, row.Detail
+				item.LastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
 			}
 			stalled = append(stalled, item)
+		} else if item, ok := petStuckTask(task, card, wait, turn, goalChanges[task.ID], approval.PendingID, lastMessages[task.ID], now, canViewTasks); ok {
+			stuck = append(stuck, item)
 		}
 		item := PetOpenTask{
 			ID: task.ID, Code: task.Code, CreatedByPet: task.createdByPet,
-			PendingApprovalID: pendingByTask[task.ID],
+			PendingApprovalID: approval.PendingID,
 		}
 		item.NeedsAttention = task.needsAttention(item.PendingApprovalID)
 		// Keep the followed Task in the list even when its details are private.
@@ -632,18 +695,11 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		if item.AgeMinutes < 0 {
 			item.AgeMinutes = 0
 		}
-		if project, projectErr := s.store.Project(ctx, task.ProjectID); projectErr == nil {
-			item.Project = project.Name
-		}
-		if workspace, workspaceErr := s.store.Workspace(ctx, task.WorkspaceID); workspaceErr == nil {
-			item.Workspace = workspace.Name
-		}
-		if turn, turnErr := s.store.LatestTurnForAgent(ctx, task.ID, "main"); turnErr == nil {
-			item.LastTurnStatus = string(turn.Status)
-			item.LastTurnError = truncateAssistantText(turn.Error, 800)
-			if opts.IncludeTurnResults {
-				item.LastTurnResult = petWorkStateTurnResult(turn.Result, opts.TurnResultChars)
-			}
+		item.Project, item.Workspace = projectNames[task.ProjectID], workspaceNames[task.WorkspaceID]
+		item.LastTurnStatus = turn.Status
+		item.LastTurnError = truncateAssistantText(turn.Error, 800)
+		if opts.IncludeTurnResults {
+			item.LastTurnResult = petWorkStateTurnResult(turn.Result, opts.TurnResultChars)
 		}
 		if task.createdByPet {
 			item.AttentionReason = petOpenTaskAttentionReason(task.Status, domain.TurnStatus(item.LastTurnStatus), activeReviews[task.ID])
@@ -653,7 +709,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		}
 		open = append(open, item)
 	}
-	return open, stalled, nil
+	return open, stalled, oldestPetStuckTasks(stuck), nil
 }
 
 func petApprovalTargetTaskID(item domain.PetApproval) string {

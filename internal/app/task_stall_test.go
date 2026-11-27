@@ -282,7 +282,7 @@ func TestPetWorkStateStalledPermissionAndBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(state.StalledTasks) != 2 || state.StalledTasksNote != petStalledTaskNote || !state.HistoryTruncated {
+		if len(state.StalledTasks) != 2 || state.StalledTasksNote != petStalledAdvanceRule(false, domain.OwnerAssistant{}) || !state.HistoryTruncated {
 			t.Fatalf("stalled=%+v note=%q history_truncated=%v", state.StalledTasks, state.StalledTasksNote, state.HistoryTruncated)
 		}
 		payload, err := json.Marshal(state)

@@ -4400,6 +4400,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateTaskLines(ctx); err != nil {
 		return fmt.Errorf("apply schema v167 task lines: %w", err)
 	}
+	if err := s.migratePetDelegateAnswers(ctx); err != nil {
+		return fmt.Errorf("apply schema v168 pet delegate answers: %w", err)
+	}
 	return nil
 }
 

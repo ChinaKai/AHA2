@@ -3113,6 +3113,7 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
 /* Inline approve / reject on the desk (task-813 round 4). */
 .pet-desk-open-mark { display: none; }
 .pet-desk-item-actions .pet-desk-approve { border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-border)); color: var(--color-accent-ink); }
+.pet-desk-item-actions [data-pet-desk-approve-option] { display: inline-block; max-width: min(15rem, 32vw); overflow: hidden; text-overflow: ellipsis; }
 .pet-desk-item-actions .pet-desk-reject { color: var(--color-danger-ink); }
 .pet-desk-item-actions button[disabled] { opacity: .55; cursor: default; }
 .pet-desk-item-actions button.primary { border-color: var(--color-accent); background: var(--color-accent); color: var(--color-on-accent, #fff); }
@@ -3123,7 +3124,7 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
 .pet-desk-continue-form { margin: 2px 0; }
 .pet-desk-continue-form p { margin: 2px 0 4px; font-size: var(--font-size-13); overflow-wrap: anywhere; }
 .pet-desk-continue-form .pet-desk-item-actions { padding: 0; }
-.pet-desk-decision-status { margin: 0; font-size: var(--font-size-12); color: var(--color-text-muted); }
+.pet-desk-decision-status { margin: 0; overflow-wrap: anywhere; font-size: var(--font-size-12); color: var(--color-text-muted); }
 .pet-desk-decision-status:empty { display: none; }
 .pet-desk-decision-status.failed { color: var(--color-danger-ink); }
 .pet-desk-reject-form { display: flex; flex-wrap: wrap; gap: var(--space-1); align-items: center; margin-top: var(--space-1); }

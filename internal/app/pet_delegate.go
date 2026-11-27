@@ -44,11 +44,12 @@ func petApprovalRunsInBackground(kind string) bool {
 }
 
 type PetWorkbenchView struct {
-	Core          []PetWorkspaceDocument `json:"core"`
-	Worklog       []PetMarkdownEntry     `json:"worklog"`
-	WorklogTotal  int                    `json:"worklog_total"`
-	Approvals     []domain.PetApproval   `json:"approvals"`
-	ApprovalTotal int                    `json:"approval_total"`
+	Core                        []PetWorkspaceDocument `json:"core"`
+	Worklog                     []PetMarkdownEntry     `json:"worklog"`
+	WorklogTotal                int                    `json:"worklog_total"`
+	Approvals                   []domain.PetApproval   `json:"approvals"`
+	DeskApprovalRecommendations map[string]string      `json:"desk_approval_recommendations,omitempty"`
+	ApprovalTotal               int                    `json:"approval_total"`
 	// ApprovalCounts is the untruncated kind/status breakdown of the approval
 	// table. The page returns only a pending-first slice, so the browser needs
 	// these totals to page and label a client-side filter accurately.
@@ -125,6 +126,7 @@ func (s *Service) PetWorkbenchWithOptions(ctx context.Context, options PetWorkbe
 		tasks: tasks, watches: watchByTask, approvals: approvals, channels: channels.Health, now: now,
 	}); deskErr == nil {
 		view.Desk = &desk
+		view.DeskApprovalRecommendations = s.petDeskApprovalRecommendations(ctx, desk, approvals)
 	}
 	if task, taskErr := s.store.Task(ctx, petTaskID); taskErr == nil {
 		view.Task = &task
@@ -214,6 +216,67 @@ func (s *Service) CreatePetApprovalDeduped(ctx context.Context, input PetApprova
 	return stored, nil
 }
 
+func (s *Service) petDeskApprovalRecommendations(ctx context.Context, desk PetDesk, page []domain.PetApproval) map[string]string {
+	inPage := make(map[string]bool, len(page))
+	for _, approval := range page {
+		inPage[approval.ID] = true
+	}
+	var missing []string
+	for _, row := range desk.NeedsOwner {
+		if row.ApprovalKind == "owner_decision" && !inPage[row.ApprovalID] {
+			missing = append(missing, row.ApprovalID)
+		}
+	}
+	payloads, err := s.store.PendingOwnerDecisionPayloads(ctx, missing)
+	if err != nil {
+		return nil // Keep the usual Review button when the lookup fails.
+	}
+	result := make(map[string]string)
+	for id, payload := range payloads {
+		if recommended, err := petOwnerDecisionRecommendation(payload); err == nil && recommended != "" {
+			result[id] = recommended
+		}
+	}
+	return result
+}
+
+type petOwnerDecisionChoices struct {
+	Options []any `json:"options"`
+}
+
+func (choices petOwnerDecisionChoices) hasOption(value string) bool {
+	if strings.TrimSpace(value) == "" {
+		return false
+	}
+	for _, option := range choices.Options {
+		if text, ok := option.(string); ok && text == value {
+			return true
+		}
+	}
+	return false
+}
+
+func petOwnerDecisionRecommendation(payload string) (string, error) {
+	// Existing owner_decision payloads can omit these fields entirely.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+		return "", nil
+	}
+	raw := fields["recommended"]
+	var recommended string
+	if len(raw) > 0 && json.Unmarshal(raw, &recommended) != nil {
+		return "", fmt.Errorf("recommended 必须是 options 中的字符串")
+	}
+	if strings.TrimSpace(recommended) == "" {
+		return "", nil
+	}
+	var choices petOwnerDecisionChoices
+	if err := json.Unmarshal([]byte(payload), &choices); err != nil || !choices.hasOption(recommended) {
+		return "", fmt.Errorf("recommended 必须是 options 之一")
+	}
+	return recommended, nil
+}
+
 func (s *Service) buildPetApproval(input PetApprovalInput) (domain.PetApproval, error) {
 	kind := strings.TrimSpace(input.Kind)
 	title := strings.TrimSpace(input.Title)
@@ -243,6 +306,11 @@ func (s *Service) buildPetApproval(input PetApprovalInput) (domain.PetApproval, 
 	}
 	if !json.Valid([]byte(payload)) {
 		return domain.PetApproval{}, fmt.Errorf("审批附加数据必须是合法 JSON")
+	}
+	if kind == "owner_decision" {
+		if _, err := petOwnerDecisionRecommendation(payload); err != nil {
+			return domain.PetApproval{}, err
+		}
 	}
 	if risk == "high" && reason == "" {
 		reason = summary
@@ -313,16 +381,23 @@ func (s *Service) resolvePetApproval(ctx context.Context, id, decision, note str
 			return domain.PetApproval{}, fmt.Errorf("审批已批准但执行失败：%w", err)
 		}
 	}
+	noteForStore := strings.TrimSpace(note)
+	if status == petApprovalApproved && item.Kind == "owner_decision" {
+		var choices petOwnerDecisionChoices
+		if json.Unmarshal([]byte(item.Payload), &choices) == nil && choices.hasOption(note) {
+			noteForStore = note
+		}
+	}
 	now := s.now().UTC()
-	if err := s.store.ResolvePetApproval(ctx, id, status, strings.TrimSpace(note), now, strings.TrimSpace(note)); err != nil {
+	if err := s.store.ResolvePetApproval(ctx, id, status, noteForStore, now, noteForStore); err != nil {
 		if err == sql.ErrNoRows {
 			return domain.PetApproval{}, fmt.Errorf("审批已经处理过")
 		}
 		return domain.PetApproval{}, err
 	}
 	item.Status = status
-	item.Resolution = strings.TrimSpace(note)
-	item.DecisionReason = strings.TrimSpace(note)
+	item.Resolution = noteForStore
+	item.DecisionReason = noteForStore
 	if status == petApprovalRejected {
 		// A rejection always carries the Owner's reason. Keep it in front of
 		// the pet until it has turned the reason into a principle.

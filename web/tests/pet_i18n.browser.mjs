@@ -42,6 +42,12 @@ window.fetch=async(input,init={})=>{
  if(path==="/api/v1/auth/status")return json({authenticated:true,csrf_token:"csrf",owner:{id:"owner-1",username:"owner"}});
  if(path==="/api/v1/settings/general")return json({ok:true,general:{language:new URLSearchParams(location.search).get("language")||"en-US"}});
  if(path==="/api/v1/assistant"&&method==="GET")return json({assistant,messages:[],models:[{id:"model-1",display_name:"Model",wire_api:"chat"}],model_name:"Model",brain_model_name:"Model",tools:[],pet_last_brain_at:new Date(Date.now()-600000).toISOString(),pet_next_brain_at:new Date(Date.now()+600000).toISOString(),pet_brain_runs:2});
+ if(path==="/api/v1/pet/settings"&&method==="PUT"){
+   const input=JSON.parse(init.body);
+   window.delegateAnswersSaved=input.allow_delegate_answers;
+   assistant.pet_allow_delegate_answers=input.allow_delegate_answers;
+   return json({ok:true,assistant});
+ }
  if(path==="/api/v1/assistant/hints")return json({hints:[]});
  if(path==="/api/v1/pet")return json({state:{id:"pet",mood:"neutral",action:"idle",zone:"desk"}});
  if(path==="/api/v1/pet/activity")return json({events:[]});
@@ -227,6 +233,18 @@ try{
  await page.locator("dialog.pet-approval-filter-dialog [data-pet-approval-filters-close]").click();
  await page.waitForSelector("dialog.pet-approval-filter-dialog",{state:"detached"});
  await page.evaluate(()=>document.querySelector('[data-pet-workbench-tab="settings"]')?.click());await page.waitForTimeout(600);await scan("pet settings");
+ const delegateAnswers = page.locator("#pet-allow-delegate-answers");
+ await delegateAnswers.waitFor();
+ assert.equal(await delegateAnswers.isChecked(), true);
+ assert.match(await delegateAnswers.locator("..").innerText(), /Answer on my behalf/);
+ await delegateAnswers.uncheck();
+ await page.locator("#pet-settings-save").click();
+ await page.waitForFunction(() => window.delegateAnswersSaved === false);
+ await page.evaluate(() => document.querySelector('[data-pet-workbench-tab="overview"]')?.click());
+ await page.evaluate(() => document.querySelector('[data-pet-workbench-tab="settings"]')?.click());
+ await delegateAnswers.waitFor();
+ assert.equal(await delegateAnswers.isChecked(), false);
+
  await page.evaluate(()=>document.querySelector("#assistant-pet")?.click());await page.waitForTimeout(300);await scan("assistant panel");
  await page.goto(url+"/?language=zh-CN#pet-workbench",{waitUntil:"networkidle"});
  await page.waitForSelector('[data-pet-workbench-tab="overview"].active');

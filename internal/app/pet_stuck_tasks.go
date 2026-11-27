@@ -1,0 +1,159 @@
+package app
+
+import (
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
+)
+
+const (
+	// The Owner set these thresholds on 2026-11-27. A Task qualifies
+	// as soon as the full interval has elapsed, including the boundary.
+	petStuckOwnerWait             = 30 * time.Minute
+	petStuckOtherWait             = 2 * time.Hour
+	petStuckTaskLimit             = 20
+	petTaskMessageCooldownMinutes = 60
+)
+
+type PetStuckTaskLine struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Owner   string `json:"owner"`
+	Who     string `json:"who,omitempty"`
+	State   string `json:"state"`
+	Step    string `json:"step,omitempty"`
+	Blocker string `json:"blocker,omitempty"`
+	Plan    string `json:"plan,omitempty"`
+}
+
+type PetStuckTask struct {
+	ID                    string             `json:"id"`
+	Code                  string             `json:"code"`
+	Title                 string             `json:"title,omitempty"`
+	StuckOn               string             `json:"stuck_on"`
+	Who                   []string           `json:"who,omitempty"`
+	WaitingMinutes        int                `json:"waiting_minutes"`
+	Lines                 []PetStuckTaskLine `json:"lines,omitempty"`
+	Questions             []string           `json:"questions,omitempty"`
+	PendingApprovalID     string             `json:"pending_approval_id,omitempty"`
+	LastPetMessageMinutes *int               `json:"last_pet_message_minutes,omitempty"`
+	since                 time.Time
+}
+
+func petStuckTask(task petOpenTaskCandidate, card store.TaskStateCard, wait taskLineWait, turn store.MainTurnBrief,
+	goalChange, pendingID string, lastMessage, now time.Time, canViewTasks bool) (PetStuckTask, bool) {
+	if task.Status != domain.TaskWaitingUser || turn.FinishedAt.IsZero() || goalChange == "complete" || goalChange == "pause" {
+		return PetStuckTask{}, false
+	}
+	questions := petDeskQuestions(card.OpenQuestions)
+	on := wait.on
+	if on == taskStuckUnknown && len(questions) > 0 {
+		on = taskStuckOwner
+	}
+	elapsed := now.Sub(turn.FinishedAt)
+	switch on {
+	case taskStuckOwner:
+		if elapsed < petStuckOwnerWait {
+			return PetStuckTask{}, false
+		}
+	case taskStuckOther:
+		if elapsed < petStuckOtherWait {
+			return PetStuckTask{}, false
+		}
+	default:
+		return PetStuckTask{}, false
+	}
+	item := PetStuckTask{ID: task.ID, Code: task.Code, StuckOn: on, WaitingMinutes: int(elapsed / time.Minute), since: turn.FinishedAt}
+	if canViewTasks || task.createdByPet {
+		item.Title, item.Who, item.Questions = task.Title, wait.who, questions
+		item.PendingApprovalID = pendingID
+		item.LastPetMessageMinutes = petMessageAgeMinutes(lastMessage, now)
+		for _, line := range card.Lines {
+			if line.State == domain.TaskLineClosed {
+				continue
+			}
+			item.Lines = append(item.Lines, PetStuckTaskLine{
+				ID: line.ID, Title: line.Title, Owner: line.Owner, Who: line.Who,
+				State: line.State, Step: line.Step, Blocker: line.Blocker,
+				// TODO(step5-merge): set Plan from line.Plan once the table branch lands
+			})
+		}
+	}
+	return item, true
+}
+
+func petMessageAgeMinutes(lastMessage, now time.Time) *int {
+	if lastMessage.IsZero() {
+		return nil
+	}
+	minutes := max(0, int(now.Sub(lastMessage)/time.Minute))
+	return &minutes
+}
+
+func oldestPetStuckTasks(tasks []PetStuckTask) []PetStuckTask {
+	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].since.Before(tasks[j].since) })
+	return tasks[:min(len(tasks), petStuckTaskLimit)]
+}
+
+func petStalledAdvanceRule(english bool, assistant domain.OwnerAssistant) string {
+	if english {
+		if assistant.PetAllowMessageTasks {
+			return "For stalled_tasks, send a short message to continue, or report why it should wait. Use last_pet_message_minutes and do not message the same Task again within 60 minutes."
+		}
+		return "For stalled_tasks, report what is waiting to move and that task messaging is off."
+	}
+	if assistant.PetAllowMessageTasks {
+		return "stalled_tasks 逐个发一句继续，或者说明为什么不该继续。看 last_pet_message_minutes，同一个任务 60 分钟内不重复发消息。"
+	}
+	return "stalled_tasks 逐个汇报哪里停着，并说明给任务发消息的权限关着。"
+}
+
+// The same instructions guide a wake and the work-state read. The switch is
+// evaluated on each call so the Owner can change what the next wake may do.
+func petTaskAdvanceRules(english bool, assistant domain.OwnerAssistant) string {
+	var rules []string
+	canAnswer := assistant.PetAllowDelegateAnswers && assistant.PetAllowMessageTasks
+	if english {
+		if canAnswer {
+			rules = append(rules, "Waiting for the Owner: if core/principles.md gives an explicit answer or the Owner clearly decided an equivalent case, and the decision is not reserved below, use aha_send_task_message. Start with 【宠物代答】, give the answer, cite the principle or decision, and say the Owner can override it.")
+		}
+		owner := "Waiting for the Owner: file one owner_decision via pet_request_approval."
+		if canAnswer {
+			owner = "For other Owner decisions, file one owner_decision via pet_request_approval."
+		}
+		rules = append(rules, owner+" Include task_id, line_id if known, options, recommended (one of the options), and reason in payload. Skip if pending_approval_id is set. For high risk, also supply top-level reason. Record the waiting item in core/agenda.md or core/loops.md.",
+			"The Owner must decide personally: merging, deploying, publishing; deleting; spending money; external messages; changing permissions or security settings; changing a Task's goal or scope; and decisions reserved by the principles.",
+			"Waiting for someone else: if the Task has a bound channel and the person is reachable, request external-send approval once to follow up. If unreachable, report who is holding up the Task and for how long. Skip if an approval is pending.")
+		rules = append(rules, petStalledAdvanceRule(english, assistant))
+		rules = append(rules, "If stuck_task_details_truncated is set, read the full authorized details before deciding. For private rows, respect view permissions and report why you could not act. In the final inspection, account for each stuck_tasks and stalled_tasks row and what you did or why you left it. Reply NOOP only when no other work is pending and either both lists are empty or every row already has a pending approval or a message within 60 minutes.")
+	} else {
+		if canAnswer {
+			rules = append(rules, "等 owner 的事，如果 core/principles.md 有明确答案，或 owner 对同类问题有过明确决定，且不属于下列必须 owner 亲自定的事，用 aha_send_task_message 代答。以「【宠物代答】」开头，写清答案、引用的原则或决定，并说明 owner 可以推翻。")
+		}
+		owner := "等 owner 的事，用 pet_request_approval 提一次 owner_decision。"
+		if canAnswer {
+			owner = "其余等 owner 的事，用 pet_request_approval 提一次 owner_decision。"
+		}
+		rules = append(rules, owner+" payload 带 task_id、line_id（有的话）、options、recommended（必须是 options 之一）和 reason。有 pending_approval_id 就不再提。高风险另填顶层 reason。在 core/agenda.md 或 core/loops.md 记一条 waiting。",
+			"必须 owner 亲自定的事：合并、部署、发布；删除；花钱；对外发消息；改权限或安全设置；改任务的目标或范围；以及原则里写明要 owner 定的。",
+			"等别人的事，任务绑定了渠道且能联系到对方，就提一次对外发送审批去催。联系不到就汇报在等谁、等了多久。已有待处理审批就不再提。")
+		rules = append(rules, petStalledAdvanceRule(english, assistant))
+		rules = append(rules, "stuck_task_details_truncated 表示详情已精简，决定前先读取有权限查看的完整详情。看不到详情时遵守查看权限，说明为什么没动。最终巡检摘要逐条交代 stuck_tasks 和 stalled_tasks 做了什么，或为什么没动。只有没有其他工作，且两份名单都空或每一条都已有待处理审批或 60 分钟内发过消息，才回 NOOP。")
+	}
+	return strings.Join(rules, "\n")
+}
+
+func petWakeActionContract(english bool, assistant domain.OwnerAssistant) string {
+	rules := petTaskAdvanceRules(english, assistant)
+	if english {
+		return "\n\nThis is a work wake-up. Call aha_pet_work_state and read inspection, stuck_tasks, stalled_tasks, open_tasks, ignored_tasks, core/agenda.md and pending approvals. Leave ignored_tasks on hold unless the Owner asks you to act.\n" +
+			rules + "\nHandle events and pending work before starting anything new. Pick the oldest open Task with created_by_pet=true, including takeovers. Verify before completing or cancelling it. Escalate real blockers once and retry failed Tasks once before escalating. For followed Tasks with created_by_pet=false, leave completion or cancellation to the Owner.\n" +
+			"Add a compact inspection line with scope, result, changes and unclosed work. Approvals and ideas go in the approval center once, agenda/loops keep references and status, and worklog keeps execution evidence. Do not invent work to avoid NOOP."
+	}
+	return "\n\n这是工作唤醒。先调用 aha_pet_work_state，读取 inspection、stuck_tasks、stalled_tasks、open_tasks、ignored_tasks、core/agenda.md 和待审批项。ignored_tasks 由 owner 搁置，只在 owner 明确要求时处理。\n" +
+		rules + "\n先处理事件和待办，再考虑新工作。挑出 created_by_pet=true 的任务里最早还没闭环的一个（包括接管的任务），验证后再完成或取消。真实阻塞只升级一次，失败先重试一次再升级。created_by_pet=false 的关注任务由 owner 决定完成或取消。\n" +
+		"巡检摘要附一行范围、结果、变化和未闭环情况。审批和想法只在审批中心建一次，agenda/loops 写引用和状态，worklog 留执行证据。不要为了不回 NOOP 而找事做。"
+}

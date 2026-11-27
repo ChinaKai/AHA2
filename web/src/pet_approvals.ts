@@ -32,6 +32,7 @@ export interface PetApprovalRenderOptions {
   /** Reference clock for the waiting duration; defaults to Date.now(). */
   now?: number;
   statusLabel?: (status: string) => string;
+  recommendationLabel?: string;
   /** Replaces the default empty hint, e.g. "no pending approvals". */
   empty?: string;
 }
@@ -72,13 +73,22 @@ export function petApprovalOptions(approval: {kind?: string; status?: string; pa
   return result;
 }
 
+export function petApprovalRecommendation(approval: {kind?: string; status?: string; payload?: unknown}): string {
+  const preferred = parsePetApprovalPayload(approval.payload).recommended;
+  return typeof preferred === "string" ? selectedPetApprovalOption(petApprovalOptions(approval), preferred) : "";
+}
+
 export function petApprovalOptionLabel(value: string): string {
   return optionLabels[value] ?? value;
 }
 
-export function renderPetApprovalOptionPicker(approvalID: string, options: string[], translate: (text: string) => string = text => text): string {
+export function renderPetApprovalOptionPicker(approvalID: string, options: string[], translate: (text: string) => string = text => text, recommended = "", recommendationLabel = ""): string {
   if (!options.length) return "";
-  const choices = options.map(option => `<option value="${escapeHTML(option)}">${escapeHTML(translate(petApprovalOptionLabel(option)))}</option>`).join("");
+  const choices = options.map(option => {
+    const preferred = option === recommended;
+    const label = translate(petApprovalOptionLabel(option));
+    return `<option value="${escapeHTML(option)}"${preferred ? " selected" : ""} data-i18n-ignore>${escapeHTML(preferred && recommendationLabel ? `${label} · ${recommendationLabel}` : label)}</option>`;
+  }).join("");
   return `<label class="pet-approval-choice">${escapeHTML(translate("选择方案"))}<select data-pet-approval-option="${escapeHTML(approvalID)}"><option value="">${escapeHTML(translate("请选择方案"))}</option>${choices}</select></label>`;
 }
 
@@ -286,7 +296,9 @@ export function renderPetApprovalDetail(item: PetApprovalLike, options: PetAppro
   const risk = String(item.risk || "").trim();
   const riskLabel = risk ? petApprovalRiskLabel(risk, translate) : "";
   const waiting = petApprovalWaitingText(item, options.now ?? Date.now(), translate);
-  const picker = pending ? renderPetApprovalOptionPicker(item.id, petApprovalOptions(item), translate) : "";
+  const recommendation = petApprovalRecommendation(item);
+  const rationale = recommendation ? parsePetApprovalPayload(item.payload).reason : undefined;
+  const picker = pending ? renderPetApprovalOptionPicker(item.id, petApprovalOptions(item), translate, recommendation, options.recommendationLabel) : "";
   const actions = pending
     ? `${picker}<div class="pet-approval-actions"><button type="button" class="primary" data-pet-approval-decision="approve" data-pet-approval-id="${escapeHTML(item.id)}">${escapeHTML(translate("批准"))}</button><button type="button" data-pet-approval-decision="reject" data-pet-approval-id="${escapeHTML(item.id)}">${escapeHTML(translate("拒绝"))}</button><button type="button" data-pet-approval-decision="cancel" data-pet-approval-id="${escapeHTML(item.id)}">${escapeHTML(translate("取消"))}</button></div>`
     : "";
@@ -300,6 +312,7 @@ export function renderPetApprovalDetail(item: PetApprovalLike, options: PetAppro
     ${item.reason ? `<p class="pet-approval-reason"><strong>${escapeHTML(translate("petApproval.reason"))}:</strong> ${escapeHTML(item.reason)}</p>` : ""}
     <p>${escapeHTML(item.summary || "")}</p>
     ${renderPetApprovalModelBatch(item, translate)}
+    ${typeof rationale === "string" && rationale.trim() ? `<p class="pet-approval-reason"><strong>${escapeHTML(options.recommendationLabel ?? "")}</strong> <span data-i18n-ignore>${escapeHTML(rationale)}</span></p>` : ""}
     ${executing ? `<p class="field-help">${escapeHTML(translate("petWorkbench.approvalExecutingHint"))}</p>` : ""}
     ${item.decision_reason ? `<small>${escapeHTML(translate("petApproval.decisionReason"))}: ${escapeHTML(item.decision_reason)}</small>` : item.resolution ? `<small>${escapeHTML(item.resolution)}</small>` : ""}
     ${actions}

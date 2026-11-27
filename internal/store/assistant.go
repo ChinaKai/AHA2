@@ -23,26 +23,27 @@ func (s *Store) EnsureOwnerAssistant(ctx context.Context, now time.Time) (domain
 func (s *Store) OwnerAssistant(ctx context.Context, id string) (domain.OwnerAssistant, error) {
 	var item domain.OwnerAssistant
 	var created, updated, actions string
-	var enabled, quietEnabled int
+	var enabled, quietEnabled, allowDelegateAnswers int
 	var allowViewTasks, allowCreateTasks, allowCreateWorkspaces, allowMessageTasks, allowManageModels, allowManageKnowledge, allowManageChannels, allowManageSystem int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id,name,model_id,COALESCE(NULLIF(character,''),'gugugaga'),
 			pet_enabled,pet_brain_model_id,pet_actions,pet_identity,pet_principles,
 			pet_idle_minutes,pet_quiet_enabled,pet_quiet_start,pet_quiet_end,pet_hourly_limit,pet_task_id,
 			pet_free_daily_turns,pet_free_day,pet_free_used,
-			pet_allow_view_tasks,pet_allow_create_tasks,pet_allow_create_workspaces,pet_allow_message_tasks,pet_allow_manage_models,pet_allow_manage_knowledge,pet_allow_manage_channels,pet_allow_manage_system,
+			pet_allow_view_tasks,pet_allow_create_tasks,pet_allow_create_workspaces,pet_allow_message_tasks,pet_allow_manage_models,pet_allow_manage_knowledge,pet_allow_manage_channels,pet_allow_manage_system,pet_allow_delegate_answers,
 			created_at,updated_at
 		FROM owner_assistants WHERE id=?`, id).
 		Scan(&item.ID, &item.Name, &item.ModelID, &item.Character, &enabled, &item.BrainModelID, &actions, &item.PetIdentity, &item.PetPrinciples,
 			&item.PetIdleMinutes, &quietEnabled, &item.PetQuietStart, &item.PetQuietEnd, &item.PetHourlyLimit, &item.PetTaskID,
 			&item.PetFreeDailyTurns, &item.PetFreeDay, &item.PetFreeUsed,
-			&allowViewTasks, &allowCreateTasks, &allowCreateWorkspaces, &allowMessageTasks, &allowManageModels, &allowManageKnowledge, &allowManageChannels, &allowManageSystem,
+			&allowViewTasks, &allowCreateTasks, &allowCreateWorkspaces, &allowMessageTasks, &allowManageModels, &allowManageKnowledge, &allowManageChannels, &allowManageSystem, &allowDelegateAnswers,
 			&created, &updated)
 	item.PetEnabled = enabled != 0
 	item.PetQuietEnabled = quietEnabled != 0
 	item.PetAllowViewTasks = allowViewTasks != 0
 	item.PetAllowCreateTasks = allowCreateTasks != 0
 	item.PetAllowCreateWorkspaces = allowCreateWorkspaces != 0
+	item.PetAllowDelegateAnswers = allowDelegateAnswers != 0
 	item.PetAllowMessageTasks = allowMessageTasks != 0
 	item.PetAllowManageModels = allowManageModels != 0
 	item.PetAllowManageKnowledge = allowManageKnowledge != 0
@@ -152,6 +153,11 @@ func (s *Store) UpdateOwnerPetPermissions(ctx context.Context, id string, viewTa
 		WHERE id=?`,
 		petBoolInt(viewTasks), petBoolInt(createTasks), petBoolInt(createWorkspaces), petBoolInt(messageTasks), petBoolInt(manageModels), petBoolInt(manageKnowledge), petBoolInt(manageChannels), petBoolInt(manageSystem),
 		timeString(updatedAt), id)
+	return err
+}
+
+func (s *Store) UpdateOwnerPetDelegateAnswers(ctx context.Context, id string, enabled bool, updatedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE owner_assistants SET pet_allow_delegate_answers=?,updated_at=? WHERE id=?`, petBoolInt(enabled), timeString(updatedAt), id)
 	return err
 }
 
@@ -403,4 +409,32 @@ func (s *Store) ReleasePetFreeTurn(ctx context.Context, id, day string) error {
 func (s *Store) UpdateOwnerPetTask(ctx context.Context, id, taskID string, updatedAt time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE owner_assistants SET pet_task_id=?,updated_at=? WHERE id=?`, taskID, timeString(updatedAt), id)
 	return err
+}
+
+func (s *Store) migratePetDelegateAnswers(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=168)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	// A restored migration ledger can predate the actual table. In that
+	// case repair the marker without overwriting a saved off setting.
+	var columnExists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('owner_assistants')
+		WHERE name='pet_allow_delegate_answers')`).Scan(&columnExists); err != nil {
+		return err
+	}
+	if !columnExists {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE owner_assistants ADD COLUMN pet_allow_delegate_answers INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(168,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -12,7 +12,7 @@ import type {ConversationWindow, ConversationWindowOptions} from "./conversation
 import {chunkErrorHTML, chunkLoadingHTML, createLazyPage, retryLazyPage} from "./lazy_page.js";
 import type {LazyPage} from "./lazy_page.js";
 import {icon} from "./icons.js";
-import {createPetApprovalCounter, petApprovalFilterCount, petPendingApprovalBadge, petApprovalOptions, renderPetApprovalDetail, renderPetApprovalFilters, selectedPetApprovalOption} from "./pet_approvals.js";
+import {createPetApprovalCounter, petApprovalFilterCount, petPendingApprovalBadge, petApprovalOptions, petApprovalRecommendation, renderPetApprovalDetail, renderPetApprovalFilters, selectedPetApprovalOption} from "./pet_approvals.js";
 import {applyLocale, normalizeLanguagePreference, startUITranslationObserver, t, tr, translateUI} from "./i18n.js";
 import {bindHardwarePanel, refreshHardwarePanel, stopHardwarePanel} from "./hardware_panel.js";
 import type {ResourcesTab} from "./resources.js";
@@ -10184,10 +10184,12 @@ async function bindPetWorkbenchPage(): Promise<void> {
         statusLabel: taskStatusText,
         desk: deskContinue.visible(view.desk),
         now: Date.now(),
-        // An approval asking for a choice keeps "Review" only: the choice is
-        // made in the detail dialog. The workbench page holds the newest 10
-        // approvals; an older one (not loaded) gets inline buttons only when
-        // its kind cannot carry options.
+        // Unknown owner-decision options still require the detail dialog.
+        // The server supplies recommendations for desk rows outside the newest page.
+        approvalRecommendation: approvalID => {
+          const known = view?.approvals.find(item => item.id === approvalID);
+          return known ? petApprovalRecommendation(known) : view?.desk_approval_recommendations?.[approvalID] || "";
+        },
         approvalNeedsChoice: approvalID => {
           const known = view?.approvals.find(item => item.id === approvalID);
           if (known) return petApprovalOptions(known).length > 0;
@@ -10439,6 +10441,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
     if (!approval) return;
     const dialog = createWorkbenchDialog("pet-approval-detail-dialog", renderPetApprovalDetail(approval, {
       translate: petApprovalText,
+      recommendationLabel: petDeskPage.loaded()?.petDeskRecommendationLabel(),
       now: Date.now(),
     }));
     dialog.querySelector<HTMLButtonElement>("[data-pet-approval-detail-close]")?.addEventListener("click", closePetWorkbenchDialogs);
