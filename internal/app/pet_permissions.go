@@ -13,6 +13,7 @@ type PetPermissionsView struct {
 	ViewTasks        bool `json:"view_tasks"`
 	CreateTasks      bool `json:"create_tasks"`
 	CreateWorkspaces bool `json:"create_workspaces"`
+	DelegateAnswers  bool `json:"delegate_answers"`
 	MessageTasks     bool `json:"message_tasks"`
 	ManageModels     bool `json:"manage_models"`
 	ManageKnowledge  bool `json:"manage_knowledge"`
@@ -30,7 +31,8 @@ func (s *Service) PetPermissions(ctx context.Context) (PetPermissionsView, error
 
 func petPermissionsView(assistant domain.OwnerAssistant) PetPermissionsView {
 	return PetPermissionsView{
-		ViewTasks: assistant.PetAllowViewTasks, CreateTasks: assistant.PetAllowCreateTasks,
+		DelegateAnswers: assistant.PetAllowDelegateAnswers,
+		ViewTasks:       assistant.PetAllowViewTasks, CreateTasks: assistant.PetAllowCreateTasks,
 		CreateWorkspaces: assistant.PetAllowCreateWorkspaces, MessageTasks: assistant.PetAllowMessageTasks,
 		ManageModels: assistant.PetAllowManageModels, ManageKnowledge: assistant.PetAllowManageKnowledge,
 		ManageChannels: assistant.PetAllowManageChannels, ManageSystem: assistant.PetAllowManageSystem,
@@ -42,6 +44,7 @@ var petPermissionLabels = map[string]string{
 	"create_tasks":      "主动创建/管理任务",
 	"create_workspaces": "主动管理项目/Workspace",
 	"message_tasks":     "给其他任务发消息",
+	"delegate_answers":  "允许代答",
 	"manage_models":     "管理模型/Provider",
 	"manage_knowledge":  "管理知识/Skill/Prompt",
 	"manage_channels":   "管理渠道",
@@ -109,6 +112,10 @@ func (s *Service) applyPetPermissionChange(ctx context.Context, permission strin
 		assistant.PetAllowCreateWorkspaces = enabled
 	case "message_tasks":
 		assistant.PetAllowMessageTasks = enabled
+	case "delegate_answers":
+		if err := s.store.UpdateOwnerPetDelegateAnswers(ctx, assistant.ID, enabled, s.now().UTC()); err != nil {
+			return err
+		}
 	case "manage_models":
 		assistant.PetAllowManageModels = enabled
 	case "manage_knowledge":

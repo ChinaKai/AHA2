@@ -75,6 +75,7 @@ type MainTurnBrief struct {
 	TaskID     string
 	Status     string
 	Error      string
+	Result     string
 	QueuedAt   time.Time
 	StartedAt  time.Time
 	FinishedAt time.Time
@@ -84,30 +85,23 @@ type MainTurnBrief struct {
 // selects the same row as LatestTurnForAgent(task, "main") for every Task in
 // one statement per batch, so the query count does not grow with the list.
 func (s *Store) LatestMainTurnBriefs(ctx context.Context, taskIDs []string) (map[string]MainTurnBrief, error) {
-	result := make(map[string]MainTurnBrief, len(taskIDs))
-	for start := 0; start < len(taskIDs); start += petDeskBatchSize {
-		end := start + petDeskBatchSize
-		if end > len(taskIDs) {
-			end = len(taskIDs)
-		}
-		batch := taskIDs[start:end]
-		args := make([]any, len(batch))
-		for index, id := range batch {
-			args[index] = id
-		}
-		if err := s.latestMainTurnBriefBatch(ctx, args, result); err != nil {
-			return nil, err
-		}
-	}
-	return result, nil
+	return s.LatestMainTurnBriefsWithResults(ctx, taskIDs, false)
 }
 
-func (s *Store) latestMainTurnBriefBatch(ctx context.Context, args []any, result map[string]MainTurnBrief) error {
+func (s *Store) LatestMainTurnBriefsWithResults(ctx context.Context, taskIDs []string, includeResult bool) (map[string]MainTurnBrief, error) {
+	result := make(map[string]MainTurnBrief, len(taskIDs))
+	err := petTaskIDBatches(taskIDs, func(args []any) error {
+		return s.latestMainTurnBriefBatch(ctx, args, includeResult, result)
+	})
+	return result, err
+}
+
+func (s *Store) latestMainTurnBriefBatch(ctx context.Context, args []any, includeResult bool, result map[string]MainTurnBrief) error {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT t.task_id,t.status,t.error,t.queued_at,t.started_at,t.finished_at
+		SELECT t.task_id,t.status,t.error,CASE WHEN ? THEN t.result ELSE '' END,t.queued_at,t.started_at,t.finished_at
 		FROM turns t
 		WHERE t.agent_id='main' AND t.task_id IN (`+placeholders(len(args))+`)
-		  AND t.sequence=(SELECT MAX(sequence) FROM turns WHERE task_id=t.task_id AND agent_id='main')`, args...)
+		  AND t.sequence=(SELECT MAX(sequence) FROM turns WHERE task_id=t.task_id AND agent_id='main')`, append([]any{includeResult}, args...)...)
 	if err != nil {
 		return err
 	}
@@ -115,7 +109,7 @@ func (s *Store) latestMainTurnBriefBatch(ctx context.Context, args []any, result
 	for rows.Next() {
 		var item MainTurnBrief
 		var queuedAt, startedAt, finishedAt string
-		if err := rows.Scan(&item.TaskID, &item.Status, &item.Error, &queuedAt, &startedAt, &finishedAt); err != nil {
+		if err := rows.Scan(&item.TaskID, &item.Status, &item.Error, &item.Result, &queuedAt, &startedAt, &finishedAt); err != nil {
 			return err
 		}
 		item.QueuedAt = parseTime(queuedAt)

@@ -118,7 +118,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.Ignored {
 		return
 	}
-	if err := s.submitPetWakeLocked(ctx, message); err != nil {
+	if err := s.submitPetWakeLocked(ctx, message, false); err != nil {
 		if !errors.Is(err, errPetDisabled) {
 			log.Printf("notify pet task about watched task status: %v", err)
 		}
@@ -163,7 +163,6 @@ func (s *Service) petTaskStatusMessage(ctx context.Context, task domain.Task, st
 	} else {
 		b.WriteString("\n可用 aha_task_detail / aha_task_turns 查看细节。")
 	}
-	b.WriteString(petWakeActionContract(english))
 	return b.String()
 }
 

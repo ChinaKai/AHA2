@@ -140,6 +140,18 @@ const decideApprovals = [
 ];
 const decideNeed = item => ({kind: item.kind === "idea" ? "idea" : "approval", approval_id: item.id, approval_kind: item.kind, risk: item.risk, title: item.title, detail: item.summary, since: item.created_at});
 
+const recommendationValue = 'Proceed <keep "this">';
+const longRecommendation = 'Keep ' + 'this-phase-'.repeat(75);
+const recommendationApprovals = ["d-recommended", "d-recommended-high", "d-invalid"].map((id, index) => ({
+  id, task_id: "pet-task", kind: "owner_decision", status: "pending", created_at: minutesAgo(40 - index),
+  title: "Choose " + id, summary: "Compare plans", risk: index === 1 ? "high" : "low",
+  payload: JSON.stringify({
+    options: ["Later", index === 1 ? longRecommendation : recommendationValue],
+    recommended: index === 2 ? "not offered" : index === 1 ? longRecommendation : recommendationValue,
+    reason: 'Recommendation for <img src=x onerror="window.__unsafe = true">',
+  }),
+}));
+
 const zeroTime = "0001-01-01T00:00:00Z";
 const continueEN = "Continue with the next step on your status card. If you cannot proceed, say what is blocking you.";
 const continueZH = "继续：按状态卡上的下一步往下做；做不了就说明卡在哪。";
@@ -316,8 +328,9 @@ window.__releaseInsights = () => { for (const resolve of window.__insightWaiters
 const pageApprovals = ${JSON.stringify(pageApprovals)};
 const allApprovals = ${JSON.stringify(allApprovals)};
 const historyApprovals = ${JSON.stringify(historyApprovals)};
-window.__decide = params.get("decide") === "1";
-window.__decideApprovals = ${JSON.stringify(decideApprovals)};
+const recommend = params.get("recommend") === "1";
+window.__decide = params.get("decide") === "1" || recommend;
+window.__decideApprovals = recommend ? ${JSON.stringify(recommendationApprovals)} : ${JSON.stringify(decideApprovals)};
 window.__resolves = [];
 window.__resolveFailNext = false;
 window.__resolveHold = false;
@@ -399,7 +412,7 @@ window.fetch = async (input, init = {}) => {
     window.__workbenchQueries.push(limit);
     if (window.__workbenchFailAfter && window.__workbenchQueries.length > 1) return json({ok: false, error: "workbench_refresh_failed"}, 500);
     const history = params.get("history") === "1";
-    const approvals = window.__decide ? window.__decideApprovals.slice(0, limit) : history ? historyApprovals.slice(0, limit) : limit >= 200 ? allApprovals : pageApprovals;
+    const approvals = window.__decide ? window.__decideApprovals.filter(item => !recommend || item.id !== "d-recommended-high").slice(0, limit) : history ? historyApprovals.slice(0, limit) : limit >= 200 ? allApprovals : pageApprovals;
     if (window.__decide) window.__desk = decideDesk();
     return json({
       ok: true, core: [{name: "loops.md", content: "loops"}, {name: "identity.md", content: "identity"}, {name: "principles.md", content: "principles"}, {name: "agenda.md", content: "agenda"}], worklog: [{date: "2026-11-25", content: "做了一件事"}], worklog_total: 1, approvals, approval_total: history ? historyApprovals.length : allApprovals.length,
@@ -408,6 +421,7 @@ window.fetch = async (input, init = {}) => {
       inspection: {health: "ok", version: "9.9.9", web_version: "web-1", uptime_minutes: 125, checked_at: new Date().toISOString(), pending_approvals: 2},
       channels: [{id: "c-1", name: "Mail", status: "degraded", pending: 3, degraded: true}], channel_total: 1,
       ...(window.__desk ? {desk: window.__desk} : {}),
+      ...(recommend ? {desk_approval_recommendations: {"d-recommended-high": ${JSON.stringify(longRecommendation)}}} : {}),
     });
   }
   const lifecycle = path.match(/^\\/api\\/v1\\/tasks\\/([^/]+)\\/lifecycle$/);
@@ -1126,6 +1140,61 @@ try {
   await decidePage.waitForFunction(() => !document.querySelector('[data-pet-desk-approval="d-idea"]'), null, {timeout: 10000});
   assert.deepEqual(await untranslated(decidePage), [], "English inline controls");
   await decidePage.close();
+
+  const recommendedPage = await browser.newPage({viewport: {width: 1920, height: 912}, locale: "en-US"});
+  recommendedPage.on("pageerror", error => errors.push(error.message));
+  await recommendedPage.clock.install();
+  await openOverview(recommendedPage, "?recommend=1");
+  const recommendationRow = id => recommendedPage.locator(`[data-pet-desk-approval="${id}"]`);
+  const recommended = recommendationRow("d-recommended");
+  const highRecommendation = recommendationRow("d-recommended-high");
+  const badRecommendation = recommendationRow("d-invalid");
+  const approveRecommendation = row => row.locator("[data-pet-desk-approve-option]");
+  const decisions = () => recommendedPage.evaluate(() => window.__resolves);
+  assert.equal(await approveRecommendation(badRecommendation).count(), 0);
+  assert.equal(await badRecommendation.locator("button[data-pet-approval-open]", {hasText: "Review"}).count(), 1);
+  const direct = approveRecommendation(recommended);
+  assert.equal(await direct.innerText(), "Approve recommendation: " + recommendationValue);
+  assert.equal(await direct.getAttribute("data-pet-desk-approve-option"), recommendationValue);
+  await recommended.locator("button[data-pet-approval-open]", {hasText: "Review"}).click();
+  const details = recommendedPage.locator("dialog.pet-approval-detail-dialog");
+  const select = details.locator("select[data-pet-approval-option]");
+  await select.waitFor();
+  assert.equal(await select.inputValue(), recommendationValue);
+  assert.match(await select.locator("option:checked").textContent(), /Pet recommendation/);
+  assert.match(await details.innerText(), /Recommendation for <img/);
+  assert.equal(await details.locator("img").count(), 0);
+  await closeDialog(recommendedPage);
+
+  await recommendedPage.evaluate(() => { window.__resolveFailNext = true; });
+  await direct.click();
+  await recommended.locator("[data-pet-desk-status].failed").waitFor();
+  assert.equal(await direct.isEnabled(), true);
+  await recommendedPage.evaluate(() => { window.__resolveHold = true; });
+  await direct.click();
+  await recommendedPage.waitForFunction(() => window.__resolveWaiters.length === 1);
+  assert.equal(await direct.isDisabled(), true);
+  await direct.evaluate(button => button.dispatchEvent(new MouseEvent("click", {bubbles: true})));
+  assert.equal((await decisions()).length, 2, "a held request prevents a second submission");
+  await recommendedPage.evaluate(() => {
+    window.__resolveHold = false;
+    for (const done of window.__resolveWaiters.splice(0)) done();
+  });
+  await recommended.waitFor({state: "detached"});
+  assert.deepEqual((await decisions()).map(item => item.note), [recommendationValue, recommendationValue]);
+
+  // The client can use the server's recommendation even when that old
+  // approval is outside the loaded history page.
+  assert.ok((await approveRecommendation(highRecommendation).boundingBox()).width <= 240);
+  await approveRecommendation(highRecommendation).click();
+  assert.match(await highRecommendation.locator("[data-pet-desk-status]").innerText(), /Approve the recommendation/);
+  assert.equal((await decisions()).length, 2);
+  await highRecommendation.locator("[data-pet-desk-confirm-yes]").click();
+  await highRecommendation.waitFor({state: "detached"});
+  assert.equal((await decisions()).at(-1).note, longRecommendation);
+  await openOverview(recommendedPage, "?recommend=1&language=zh-CN");
+  assert.equal(await approveRecommendation(recommended).innerText(), "按建议办：" + recommendationValue);
+  await recommendedPage.close();
 
   // Step three, items 9-11: the records tab.
   await openOverview(page);

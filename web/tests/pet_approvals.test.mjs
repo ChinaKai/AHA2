@@ -5,7 +5,7 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
-const {parsePetApprovalPayload, petApprovalOptions, petApprovalOptionLabel, petApprovalModelBatch, renderPetApprovalModelBatch, renderPetApprovalOptionPicker, selectedPetApprovalOption} = await import(
+const {parsePetApprovalPayload, petApprovalOptions, petApprovalOptionLabel, petApprovalModelBatch, renderPetApprovalModelBatch, petApprovalRecommendation, renderPetApprovalDetail, renderPetApprovalOptionPicker, selectedPetApprovalOption} = await import(
   pathToFileURL(resolve(root, "build", "pet_approvals.js")).href
 );
 
@@ -44,7 +44,7 @@ test("picker escapes values and approve note must be an offered option", () => {
   assert.match(html, /选择方案/);
   assert.match(html, /data-pet-approval-option="a&quot;1"/);
   assert.match(html, /<option value="">请选择方案<\/option>/);
-  assert.match(html, /<option value="skip">跳过<\/option>/);
+  assert.match(html, /<option value="skip" data-i18n-ignore>跳过<\/option>/);
   assert.match(html, /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
   assert.doesNotMatch(html, /<b>/);
   assert.equal(selectedPetApprovalOption(["replay", "skip"], "skip"), "skip");
@@ -89,7 +89,7 @@ test("approval cards wire the picker into approve and keep reject/cancel paths",
   // The detail dialog is rendered by the shared approval module; main only
   // binds the decisions.
   assert.match(main, /renderPetApprovalDetail\(approval, \{[\s\S]{0,120}translate: petApprovalText/);
-  assert.match(approvals, /renderPetApprovalOptionPicker\(item\.id, petApprovalOptions\(item\), translate\)/);
+  assert.match(approvals, /renderPetApprovalOptionPicker\(item\.id, petApprovalOptions\(item\), translate, recommendation, options\.recommendationLabel\)/);
   assert.match(main, /if \(decision === "approve"\) \{[\s\S]{0,700}selectedPetApprovalOption\(options, select\?\.value\)[\s\S]{0,300}if \(!decisionReason\) \{[\s\S]{0,300}return;/);
   assert.match(main, /if \(decision === "reject"\) \{\s*decisionReason = \(window\.prompt\(t\("petApproval\.rejectReasonPrompt"\)\)/);
   assert.match(main, /api\.resolvePetApproval\(approvalID, decision, decisionReason\)/);
@@ -100,4 +100,23 @@ test("approval cards wire the picker into approve and keep reject/cancel paths",
   assert.match(main, /showDialogError\(dialog, error instanceof Error \? error\.message : String\(error\)\)/);
   const app = await readFile(resolve(root, "build", "app.js"), "utf8");
   assert.match(app, /\.\/pet_approvals\.js\?v=[a-f0-9]{12}/);
+});
+
+
+test("only a valid recommendation is selected, labeled and explained", () => {
+  const option = '<img src=x onerror="alert(1)">';
+  const render = approval => renderPetApprovalDetail({id: "owner-decision", ...approval}, {
+    translate: text => text, recommendationLabel: "Pet recommendation",
+  });
+  const approval = pending({options: ["other", option], recommended: option, reason: "<script>reason</script>"});
+  assert.equal(petApprovalRecommendation(approval), option);
+  const html = render(approval);
+  assert.match(html, /value="&lt;img [^"]+" selected data-i18n-ignore>[^<]+Pet recommendation<\/option>/);
+  assert.match(html, /data-i18n-ignore>&lt;script&gt;reason&lt;\/script&gt;<\/span>/);
+  assert.doesNotMatch(html, /<(?:img|script)/);
+  for (const recommended of [undefined, "missing", "", 7]) {
+    const invalid = pending({options: ["other"], recommended, reason: "Should stay hidden"});
+    assert.equal(petApprovalRecommendation(invalid), "");
+    assert.doesNotMatch(render(invalid), /Pet recommendation|Should stay hidden|\bselected\b/);
+  }
 });

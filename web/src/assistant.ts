@@ -148,6 +148,7 @@ let settingsAllowViewTasks: HTMLInputElement;
 let settingsAllowCreateTasks: HTMLInputElement;
 let settingsAllowCreateWorkspaces: HTMLInputElement;
 let settingsAllowMessageTasks: HTMLInputElement;
+let settingsAllowDelegateAnswers: HTMLInputElement;
 let settingsAllowManageModels: HTMLInputElement;
 let settingsAllowManageKnowledge: HTMLInputElement;
 let settingsAllowManageChannels: HTMLInputElement;
@@ -249,6 +250,7 @@ export function mountAssistant(): void {
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-create-tasks"><span><b>主动创建/管理任务</b><small>创建、启动、完成、重开、中断和修改普通 AHA Task</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-create-workspaces"><span><b>主动管理项目/Workspace</b><small>创建、修改、删除和检测本地项目及 Workspace</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-message-tasks"><span><b>给其他任务发消息</b><small>内部消息显示为 pet；对外渠道仍需审批</small></span></label>
+            <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-delegate-answers"><span><b>允许代答</b><small>仅限有明确依据的内部任务决定</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-manage-models"><span><b>管理模型/Provider</b><small>创建、修改、删除模型/Provider/Env Group；不读取凭据值</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-manage-knowledge"><span><b>管理知识/Skill/Prompt</b><small>提交知识候选、维护 Skill、读取 Prompt；Prompt 修改和删除需要审批</small></span></label>
             <label class="assistant-settings-switch"><input type="checkbox" id="pet-allow-manage-channels"><span><b>管理渠道</b><small>查看渠道实例、目的地和联系人；对外发送需要审批</small></span></label>
@@ -325,6 +327,7 @@ export function mountAssistant(): void {
   settingsAllowViewTasks = layer.querySelector<HTMLInputElement>("#pet-allow-view-tasks")!;
   settingsAllowCreateTasks = layer.querySelector<HTMLInputElement>("#pet-allow-create-tasks")!;
   settingsAllowCreateWorkspaces = layer.querySelector<HTMLInputElement>("#pet-allow-create-workspaces")!;
+  settingsAllowDelegateAnswers = layer.querySelector<HTMLInputElement>("#pet-allow-delegate-answers")!;
   settingsAllowMessageTasks = layer.querySelector<HTMLInputElement>("#pet-allow-message-tasks")!;
   settingsAllowManageModels = layer.querySelector<HTMLInputElement>("#pet-allow-manage-models")!;
   settingsAllowManageKnowledge = layer.querySelector<HTMLInputElement>("#pet-allow-manage-knowledge")!;
@@ -791,6 +794,7 @@ function renderPetSettings(): void {
   settingsAllowViewTasks.checked = view.assistant.pet_allow_view_tasks !== false;
   settingsAllowCreateTasks.checked = Boolean(view.assistant.pet_allow_create_tasks);
   settingsAllowCreateWorkspaces.checked = Boolean(view.assistant.pet_allow_create_workspaces);
+  settingsAllowDelegateAnswers.checked = view.assistant.pet_allow_delegate_answers ?? true;
   settingsAllowMessageTasks.checked = Boolean(view.assistant.pet_allow_message_tasks);
   settingsAllowManageModels.checked = Boolean(view.assistant.pet_allow_manage_models);
   settingsAllowManageKnowledge.checked = Boolean(view.assistant.pet_allow_manage_knowledge);
@@ -888,6 +892,7 @@ async function savePetSettings(): Promise<void> {
       allow_create_tasks: settingsAllowCreateTasks.checked,
       allow_create_workspaces: settingsAllowCreateWorkspaces.checked,
       allow_message_tasks: settingsAllowMessageTasks.checked,
+      allow_delegate_answers: settingsAllowDelegateAnswers.checked,
       allow_manage_models: settingsAllowManageModels.checked,
       allow_manage_knowledge: settingsAllowManageKnowledge.checked,
       allow_manage_channels: settingsAllowManageChannels.checked,

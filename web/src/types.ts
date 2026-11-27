@@ -1629,6 +1629,7 @@ export interface OwnerAssistant {
   pet_allow_create_tasks: boolean;
   pet_allow_create_workspaces: boolean;
   pet_allow_message_tasks: boolean;
+  pet_allow_delegate_answers?: boolean;
   pet_allow_manage_models: boolean;
   pet_allow_manage_knowledge: boolean;
   pet_allow_manage_channels: boolean;
@@ -1922,6 +1923,7 @@ export interface PetWorkbench {
   core: PetWorkspaceDocument[];
   worklog: PetMarkdownEntry[];
   worklog_total?: number;
+  desk_approval_recommendations?: Record<string, string>;
   approvals: PetApproval[];
   approval_total?: number;
   approval_counts?: PetApprovalCount[];

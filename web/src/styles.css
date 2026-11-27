@@ -3113,6 +3113,7 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
 /* Inline approve / reject on the desk (task-813 round 4). */
 .pet-desk-open-mark { display: none; }
 .pet-desk-item-actions .pet-desk-approve { border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-border)); color: var(--color-accent-ink); }
+.pet-desk-item-actions [data-pet-desk-approve-option] { display: inline-block; max-width: min(15rem, 32vw); overflow: hidden; text-overflow: ellipsis; }
 .pet-desk-item-actions .pet-desk-reject { color: var(--color-danger-ink); }
 .pet-desk-item-actions button[disabled] { opacity: .55; cursor: default; }
 .pet-desk-item-actions button.primary { border-color: var(--color-accent); background: var(--color-accent); color: var(--color-on-accent, #fff); }
@@ -3123,7 +3124,7 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
 .pet-desk-continue-form { margin: 2px 0; }
 .pet-desk-continue-form p { margin: 2px 0 4px; font-size: var(--font-size-13); overflow-wrap: anywhere; }
 .pet-desk-continue-form .pet-desk-item-actions { padding: 0; }
-.pet-desk-decision-status { margin: 0; font-size: var(--font-size-12); color: var(--color-text-muted); }
+.pet-desk-decision-status { margin: 0; overflow-wrap: anywhere; font-size: var(--font-size-12); color: var(--color-text-muted); }
 .pet-desk-decision-status:empty { display: none; }
 .pet-desk-decision-status.failed { color: var(--color-danger-ink); }
 .pet-desk-reject-form { display: flex; flex-wrap: wrap; gap: var(--space-1); align-items: center; margin-top: var(--space-1); }
@@ -3302,7 +3303,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-lifecycle-scroll dd { margin: 0; }
 .pet-lifecycle-scroll table { width: 100%; text-align: start; border-collapse: collapse; }
 .pet-lifecycle-scroll th, .pet-lifecycle-scroll td { padding: 3px 6px; border-bottom: 1px solid var(--color-border-subtle); text-align: start; vertical-align: top; }
-.pet-lifecycle-scroll th[scope="row"] { text-transform: none; letter-spacing: normal; color: var(--color-text); }
+.pet-lifecycle-scroll th[scope="row"] { text-transform: none; letter-spacing: normal; color: var(--color-text); font-size: inherit; }
 .pet-lifecycle-scroll details details, .pet-lifecycle-scroll table + details { margin-top: 4px; }
 
 
@@ -4234,6 +4235,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-progress-lines col:nth-child(5) { width: 26%; }
 .pet-progress-lines :is(th, td) { padding: var(--space-1) var(--space-2) var(--space-1) 0; vertical-align: top; text-align: start; overflow-wrap: anywhere; border-bottom: 1px solid var(--color-border-subtle); line-height: 1.45; }
 .pet-progress-lines thead th { color: var(--color-text-muted); font-weight: 500; font-size: var(--font-size-12); }
+/* Row headers carry the task's own words: the global table-header style (small, uppercase) must not restyle them. */
+.pet-progress-lines tbody th { text-transform: none; letter-spacing: normal; color: var(--color-text); font-size: inherit; font-weight: 700; }
 .pet-progress-lines tbody tr:last-child > * { border-bottom: 0; }
 .pet-progress-owner { background: var(--color-accent-soft); }
 .pet-progress-owner th { box-shadow: inset 3px 0 var(--color-accent); padding-inline-start: var(--space-2); }

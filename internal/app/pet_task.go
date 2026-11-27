@@ -346,18 +346,27 @@ func (s *Service) ensurePetTaskStarted(ctx context.Context, task domain.Task) {
 // submitPetWake serializes notifications and autonomous submissions with
 // disabling the pet. Settings use the same lock as lazy Task startup.
 func (s *Service) submitPetWake(ctx context.Context, message string) error {
-	s.petTaskMu.Lock()
-	defer s.petTaskMu.Unlock()
-	return s.submitPetWakeLocked(ctx, message)
+	return s.submitPetWakeWithMode(ctx, message, false)
 }
 
-func (s *Service) submitPetWakeLocked(ctx context.Context, message string) error {
+func (s *Service) submitPetWakeWithMode(ctx context.Context, message string, freeTime bool) error {
+	s.petTaskMu.Lock()
+	defer s.petTaskMu.Unlock()
+	return s.submitPetWakeLocked(ctx, message, freeTime)
+}
+
+func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeTime bool) error {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
 		return err
 	}
 	if !assistant.PetEnabled {
 		return errPetDisabled
+	}
+	// Attach the rules at enqueue time. A notification prepared during quiet
+	// hours uses the permissions in effect when it is actually sent.
+	if !freeTime {
+		message += petWakeActionContract(s.petUsesEnglish(ctx), assistant)
 	}
 	return s.enqueuePetWake(ctx, petTaskID, message)
 }

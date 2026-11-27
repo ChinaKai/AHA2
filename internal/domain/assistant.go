@@ -33,6 +33,7 @@ type OwnerAssistant struct {
 	PetAllowViewTasks        bool `json:"pet_allow_view_tasks"`
 	PetAllowCreateTasks      bool `json:"pet_allow_create_tasks"`
 	PetAllowCreateWorkspaces bool `json:"pet_allow_create_workspaces"`
+	PetAllowDelegateAnswers  bool `json:"pet_allow_delegate_answers"`
 	PetAllowMessageTasks     bool `json:"pet_allow_message_tasks"`
 	PetAllowManageModels     bool `json:"pet_allow_manage_models"`
 	PetAllowManageKnowledge  bool `json:"pet_allow_manage_knowledge"`

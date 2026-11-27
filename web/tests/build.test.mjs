@@ -4062,11 +4062,13 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // 71b9cac (230,425 JS + 58,440 CSS = 288,865), the same masked-query,
   // level-5 build measures 230,636 JS + 58,991 CSS = 289,627. Ceil to the
   // next 256-byte boundary.
-  // task-813 step five adds the progress table's shared styles and a little
-  // state-card and workbench wiring. On 9f99439 the masked level-5 build is
-  // 230,637 JS + 59,005 CSS = 289,642; after the table it is 230,906 JS +
-  // 60,254 CSS = 291,160. Ceil to the next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 291328;
+  // task-813 step five, two branches from 9f99439 (230,637 JS + 59,005 CSS =
+  // 289,642). The progress table's shared styles and state-card wiring alone
+  // measure 230,906 JS + 60,254 CSS = 291,160; the settings switch and the
+  // recommendation wiring alone measure 231,033 JS + 59,039 CSS = 290,072.
+  // Merged, with the progress table's row headers restyled: 231,272 JS +
+  // 60,308 CSS = 291,580. Ceil to the next 256-byte boundary.
+  const FIRST_SCREEN_GZIP_BUDGET = 291584;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the
@@ -4078,6 +4080,8 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const deskChunk = jsNames.find(name => name.startsWith("pet_desk."));
   const deskSource = await readFile(resolve(dist, deskChunk), "utf8");
   assert.ok(deskSource.includes("pet-desk-insights"));
+  assert.ok(deskSource.includes("Pet recommendation"));
+  assert.ok([...seen.values()].every(text => !text.includes("Pet recommendation") && !text.includes("按建议办")), "recommendation copy stays in the lazy desk chunk");
   const lifecycleChunk = jsNames.find(name => name.startsWith("pet_lifecycle."));
   assert.ok(deskSource.includes(`import("./${lifecycleChunk}?v=${version}")`), "the lifecycle renderer loads only from the desk");
   const lifecycleCopy = "No turning points recorded.";
