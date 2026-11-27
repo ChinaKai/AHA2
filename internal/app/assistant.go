@@ -114,7 +114,7 @@ func (s *Service) OwnerAssistant(ctx context.Context) (OwnerAssistantView, error
 		}
 	}
 	view.Tools = petToolInfos()
-	view.PetLastBrainAt, view.PetNextBrainAt, view.PetBrainRuns = s.petAutonomyStatus(assistant)
+	view.PetLastBrainAt, view.PetNextBrainAt, view.PetBrainRuns = s.petAutonomyStatus(ctx, view.Assistant)
 	return view, nil
 }
 

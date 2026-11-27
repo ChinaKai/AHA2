@@ -99,6 +99,9 @@ func (s *Server) updateOwnerPetSettings(writer http.ResponseWriter, request *htt
 		"pet_model_label": view.PetModelLabel, "pet_model_available": view.PetModelAvailable,
 		"pet_model_unavailable_reason": view.PetModelUnavailableReason,
 		"pet_workspace_id":             view.PetWorkspaceID,
+		"pet_last_brain_at":            view.PetLastBrainAt,
+		"pet_next_brain_at":            view.PetNextBrainAt,
+		"pet_brain_runs":               view.PetBrainRuns,
 	})
 }
 

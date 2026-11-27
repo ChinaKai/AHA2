@@ -156,6 +156,16 @@ type PetLastReply struct {
 	Mixed    bool
 }
 
+// LatestFinishedMainTurnAt also includes turns that ended without a reply.
+func (s *Store) LatestFinishedMainTurnAt(ctx context.Context, taskID string) (time.Time, error) {
+	var finished string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT finished_at FROM turns
+		WHERE task_id=? AND agent_id='main' AND finished_at<>''
+		ORDER BY rtrim(finished_at,'Z') DESC LIMIT 1`, taskID).Scan(&finished)
+	return parseTime(finished), err
+}
+
 // LatestFinishedMainTurnReply returns the Task's most recent Main Agent Turn
 // that has finished (finished_at set), plus the source kinds of the inbox
 // batch it consumed. Only Turns with a non-empty result are considered:

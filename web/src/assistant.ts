@@ -623,7 +623,8 @@ async function refreshAssistant(): Promise<void> {
       pet_model_name: result.pet_model_name, pet_account_name: result.pet_account_name,
       pet_model_label: result.pet_model_label, pet_model_available: result.pet_model_available,
       pet_model_unavailable_reason: result.pet_model_unavailable_reason,
-      pet_workspace_id: result.pet_workspace_id};
+      pet_workspace_id: result.pet_workspace_id,
+      pet_last_brain_at: result.pet_last_brain_at, pet_next_brain_at: result.pet_next_brain_at, pet_brain_runs: result.pet_brain_runs};
     rememberCharacter(view.assistant.character);
     renderCharacter();
     renderCharacterMenu();
@@ -820,12 +821,14 @@ function renderPetSettings(): void {
   settingsAllowManageSystem.checked = Boolean(view.assistant.pet_allow_manage_system);
   const idleMs = Math.max(1, Number(view.assistant.pet_idle_minutes) || 5) * 60_000;
   const serverLast = Date.parse(view.pet_last_brain_at || "");
-  const last = serverLast || lastPetBrain || storedBrainLast();
+  const last = serverLast > 0 ? serverLast : lastPetBrain || storedBrainLast();
   const serverNext = Date.parse(view.pet_next_brain_at || "");
-  const next = serverNext || last + idleMs;
+  const next = serverNext > 0 ? serverNext : last + idleMs;
   const nextText = next > Date.now() ? new Date(next).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "等待下一次检查";
   const budget = view.pet_brain_runs ?? brainRunsThisHour().length;
-  settingsBrainStatus.textContent = `上次：${last ? new Date(last).toLocaleString() : "尚未运行"} · 下次预计：${nextText} · 本小时 ${budget}/${petHourlyLimit()}${inQuietHours() ? " · 当前安静时段" : ""}`;
+  const limit = petHourlyLimit();
+  const hourly = limit === 0 ? `${budget} 次（不限）` : `${budget}/${limit}`;
+  settingsBrainStatus.textContent = `上次：${last ? new Date(last).toLocaleString() : "尚未运行"} · 下次预计：${nextText} · 本小时 ${hourly}${inQuietHours() ? " · 当前安静时段" : ""}`;
   settingsError.hidden = true;
   savedPetSettings = readPetSettings();
   settingsPanel.querySelector("#pet-settings-saved")!.textContent = "";
@@ -958,6 +961,9 @@ async function savePetSettings(): Promise<void> {
       pet_model_available: result.pet_model_available ?? view.pet_model_available,
       pet_model_unavailable_reason: result.pet_model_unavailable_reason ?? view.pet_model_unavailable_reason,
       pet_workspace_id: result.pet_workspace_id ?? view.pet_workspace_id,
+      pet_last_brain_at: result.pet_last_brain_at ?? view.pet_last_brain_at,
+      pet_next_brain_at: result.pet_next_brain_at ?? view.pet_next_brain_at,
+      pet_brain_runs: result.pet_brain_runs ?? view.pet_brain_runs,
     };
     rememberCharacter(view.assistant.character);
     renderCharacter();

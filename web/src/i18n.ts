@@ -3137,12 +3137,13 @@ function translatePatternText(text: string): string | null {
   if (match) return `Open ${legacyEnglish[match[1].trim()] ?? match[1]} assistant`;
   match = /^(.+?) 助手$/.exec(text);
   if (match) return `${legacyEnglish[match[1].trim()] ?? match[1]} assistant`;
-  match = /^上次：(.*?) · 下次预计：(.*?) · 本小时 (\d+)\/(\d+)(?: · (.*))?$/.exec(text);
+  match = /^上次：(.*?) · 下次预计：(.*?) · 本小时 (\d+)(?:\/(\d+)| 次（不限）)(?: · (.*))?$/.exec(text);
   if (match) {
     const last = legacyEnglish[match[1].trim()] ?? match[1];
     const next = legacyEnglish[match[2].trim()] ?? match[2];
     const quiet = match[5] ? ` · ${legacyEnglish[match[5].trim()] ?? match[5]}` : "";
-    return `Last: ${last} · Next: ${next} · ${match[3]}/${match[4]} this hour${quiet}`;
+    const hourly = match[4] ? `${match[3]}/${match[4]} this hour` : `This hour: ${match[3]} (unlimited)`;
+    return `Last: ${last} · Next: ${next} · ${hourly}${quiet}`;
   }
   match = /^(待审批|已批准|已拒绝|已取消) · (low|medium|high)$/.exec(text);
   if (match) return `${legacyEnglish[match[1]] ?? match[1]} · ${match[2]}`;
