@@ -88,6 +88,7 @@ type lifecycleEventLine struct {
 	State   string `json:"state"`
 	Step    string `json:"step"`
 	Blocker string `json:"blocker"`
+	Plan    string `json:"plan"`
 }
 
 type lifecycleTurn struct {
@@ -195,7 +196,11 @@ func (s *Service) TaskLifecycle(ctx context.Context, task domain.Task) (TaskLife
 	if err != nil {
 		return TaskLifecycle{}, err
 	}
-	view.buildTimeline(task, card, approvals, reviews, lineEvents)
+	messages, err := s.store.PetTaskMessages(ctx, task.ID)
+	if err != nil {
+		return TaskLifecycle{}, err
+	}
+	view.buildTimeline(task, card, approvals, reviews, lineEvents, messages)
 	return view, nil
 }
 
@@ -221,7 +226,7 @@ func (s *Service) setLifecycleIdleSince(ctx context.Context, view *TaskLifecycle
 }
 
 func (view *TaskLifecycle) buildTimeline(task domain.Task, card domain.TaskMemory, approvals []domain.PetApproval,
-	reviews []store.TaskLifecycleReviewResult, lines []domain.TaskLineEvent) {
+	reviews []store.TaskLifecycleReviewResult, lines []domain.TaskLineEvent, messages []store.PetTaskMessage) {
 	events := []lifecycleEvent{{At: task.CreatedAt, Kind: "created", Title: task.Title, RefID: task.ID}}
 	for _, goal := range card.GoalHistory {
 		events = append(events, lifecycleEvent{
@@ -280,10 +285,16 @@ func (view *TaskLifecycle) buildTimeline(task domain.Task, card domain.TaskMemor
 		if after.Blocker != "" {
 			detail = append(detail, after.Blocker)
 		}
+		if after.Plan != "" {
+			detail = append(detail, after.Plan)
+		}
 		events = append(events, lifecycleEvent{
 			At: line.CreatedAt, Kind: "line_" + line.Kind, Title: after.Title, Detail: strings.Join(detail, " · "), RefID: line.LineID,
-			Line: &lifecycleEventLine{Owner: after.Owner, Who: after.Who, State: after.State, Step: after.Step, Blocker: after.Blocker},
+			Line: &lifecycleEventLine{Owner: after.Owner, Who: after.Who, State: after.State, Step: after.Step, Blocker: after.Blocker, Plan: after.Plan},
 		})
+	}
+	for _, message := range messages {
+		events = append(events, lifecycleEvent{At: message.At, Kind: "pet_message", Detail: message.Text, RefID: message.ID})
 	}
 	// The Task keeps one closing time. A cancelled Task has none, so its last
 	// update stands in for it.

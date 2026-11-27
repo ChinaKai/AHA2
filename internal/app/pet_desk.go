@@ -119,23 +119,26 @@ type PetDeskRun struct {
 // already keeps: pet approvals, Task status, Task state cards, review links,
 // channel outbox health, the pet's ledgers and the Owner's corrections.
 type PetDesk struct {
-	Stalled            []PetDeskStalledTask `json:"stalled"`
-	StalledTotal       int                  `json:"stalled_total"`
-	Recent             []PetDeskRecentTask  `json:"recent"`
-	RecentTotal        int                  `json:"recent_total"`
-	NeedsOwner         []PetDeskNeed        `json:"needs_owner"`
-	NeedsOwnerTotal    int                  `json:"needs_owner_total"`
-	Later              []PetDeskNeed        `json:"later"`
-	LaterTotal         int                  `json:"later_total"`
-	WaitingOthers      []PetDeskWait        `json:"waiting_others"`
-	WaitingOthersTotal int                  `json:"waiting_others_total"`
-	Running            []PetDeskRun         `json:"running"`
-	RunningTotal       int                  `json:"running_total"`
-	Corrections        []PetCorrection      `json:"corrections"`
-	OpenLoops          []string             `json:"open_loops"`
-	OpenLoopsTotal     int                  `json:"open_loops_total"`
-	Agenda             []string             `json:"agenda"`
-	AgendaTotal        int                  `json:"agenda_total"`
+	Progress           []PetDeskProgress     `json:"progress"`
+	ProgressTotal      int                   `json:"progress_total"`
+	ProgressCounts     PetDeskProgressCounts `json:"progress_counts"`
+	Stalled            []PetDeskStalledTask  `json:"stalled"`
+	StalledTotal       int                   `json:"stalled_total"`
+	Recent             []PetDeskRecentTask   `json:"recent"`
+	RecentTotal        int                   `json:"recent_total"`
+	NeedsOwner         []PetDeskNeed         `json:"needs_owner"`
+	NeedsOwnerTotal    int                   `json:"needs_owner_total"`
+	Later              []PetDeskNeed         `json:"later"`
+	LaterTotal         int                   `json:"later_total"`
+	WaitingOthers      []PetDeskWait         `json:"waiting_others"`
+	WaitingOthersTotal int                   `json:"waiting_others_total"`
+	Running            []PetDeskRun          `json:"running"`
+	RunningTotal       int                   `json:"running_total"`
+	Corrections        []PetCorrection       `json:"corrections"`
+	OpenLoops          []string              `json:"open_loops"`
+	OpenLoopsTotal     int                   `json:"open_loops_total"`
+	Agenda             []string              `json:"agenda"`
+	AgendaTotal        int                   `json:"agenda_total"`
 	// LastReply is the pet's latest finished reply; nil when it has none.
 	LastReply *PetDeskLastReply `json:"last_reply,omitempty"`
 }
@@ -170,7 +173,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		return PetDesk{}, err
 	}
 	ordinaryProjects := make(map[string]bool, len(projects))
+	projectNames := make(map[string]string, len(projects))
 	for _, project := range projects {
+		projectNames[project.ID] = project.Name
 		if !domain.IsSystemManagedProject(project) {
 			ordinaryProjects[project.ID] = true
 		}
@@ -383,6 +388,10 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	desk.WaitingOthers = append(desk.WaitingOthers, petDeskLedgerWaits(
 		petReadCoreFile(root, petCoreLoopsPath), petReadCoreFile(root, petCoreAgendaPath), pendingIDs,
 	)...)
+
+	if err := s.fillDeskProgress(ctx, &desk, open, input, projectNames, cards, turns, finishes, pendingByTask); err != nil {
+		return PetDesk{}, err
+	}
 
 	// The longest-waiting item is the one most likely forgotten, so it leads.
 	// Finished rounds are the opposite: the most recent is the freshest context.

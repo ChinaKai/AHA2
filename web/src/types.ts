@@ -2024,7 +2024,41 @@ export interface PetDeskRecent {
   last_active: string;
 }
 
+export type PetDeskProgressState = "needs_owner" | "stalled" | "blocked" | "failed" | "stopped" | "waiting_others" | "running" | "idle";
+
+export interface PetDeskProgress {
+  task_id: string;
+  task_code: string;
+  title: string;
+  project: string;
+  state: PetDeskProgressState;
+  who?: string;
+  since: string;
+  last_active: string;
+  now?: string;
+  next?: string;
+  questions?: string[];
+  error?: string;
+  lines?: Omit<TaskLine, "opened_at" | "closed_at">[];
+  lines_recorded: boolean;
+  approval?: {id: string; kind: string; title: string; risk?: string};
+  pet_last_message?: {at: string; text: string};
+  watched: boolean;
+}
+
+export interface PetDeskProgressCounts {
+  needs_owner: number;
+  stalled: number;
+  trouble: number;
+  waiting_others: number;
+  running: number;
+  idle: number;
+}
+
 export interface PetDesk {
+  progress?: PetDeskProgress[];
+  progress_total?: number;
+  progress_counts?: PetDeskProgressCounts;
   needs_owner: PetDeskNeed[];
   needs_owner_total: number;
   stalled?: PetDeskStalled[];
@@ -2054,7 +2088,7 @@ export interface TaskLifecycleEvent {
   detail?: string;
   ref_id?: string;
   /** line_* events: the line as it stood after the change. */
-  line?: {owner: string; who?: string; state: string; step?: string; blocker?: string};
+  line?: {owner: string; who?: string; state: string; step?: string; blocker?: string; plan?: string};
 }
 
 export interface TaskLifecycle {

@@ -8,7 +8,7 @@ const EN = {
   self: "The task can continue", owner: "Owner", other: "Someone else", none: "The next message",
   lines: "Workstreams", noLines: "This task has no recorded workstreams.", closedLines: "{count} closed",
   stream: "Workstream", responsible: "Responsible", taskItself: "Task itself",
-  step: "Current step", blocker: "Blocker", updated: "Last updated",
+  step: "Current step", blocker: "Blocker", plan: "How to unblock", updated: "Last updated",
   parallel: "Parallel work", subs: "Sub-agents", noSubs: "No sub-agents recorded.",
   reviews: "Reviews", noReviews: "No related reviews.",
   timeline: "Turning points", noEvents: "No turning points recorded.", noApprovals: "No approval events shown.",
@@ -25,7 +25,7 @@ const EN = {
   lineReopened: "Workstream reopened", event: "Task event",
   taskCompleted: "Task completed", taskCancelled: "Task cancelled",
   stateOpen: "in progress", stateWaiting: "waiting", stateBlocked: "blocked", stateClosed: "closed",
-  blockerIs: "Blocker: {text}",
+  blockerIs: "Blocker: {text}", planIs: "How to unblock: {text}", petMessage: "Message from the pet",
   reviewApprove: "Approved", reviewChanges: "Changes requested", reviewRequired: "Review required", reviewSkipped: "Review skipped",
 } as const;
 
@@ -35,7 +35,7 @@ const ZH: Record<keyof typeof EN, string> = {
   self: "任务自己能继续", owner: "Owner", other: "别人", none: "等下一句话",
   lines: "分线", noLines: "这个任务没有记录分线。", closedLines: "已闭环 {count} 条",
   stream: "线", responsible: "谁负责", taskItself: "任务自己",
-  step: "走到哪", blocker: "卡点", updated: "更新时间",
+  step: "走到哪", blocker: "卡点", plan: "怎么解", updated: "更新时间",
   parallel: "系统知道的并行", subs: "Sub", noSubs: "没有记录派出的 Sub。",
   reviews: "关联评审", noReviews: "没有关联的评审任务。",
   timeline: "转折点", noEvents: "没有记录转折点。", noApprovals: "这里没有审批事件。",
@@ -52,7 +52,7 @@ const ZH: Record<keyof typeof EN, string> = {
   lineReopened: "分线重开", event: "任务事件",
   taskCompleted: "任务完成", taskCancelled: "任务取消",
   stateOpen: "进行中", stateWaiting: "等待中", stateBlocked: "受阻", stateClosed: "已闭环",
-  blockerIs: "卡点：{text}",
+  blockerIs: "卡点：{text}", planIs: "怎么解：{text}", petMessage: "宠物发来的消息",
   reviewApprove: "通过", reviewChanges: "要求修改", reviewRequired: "需要评审", reviewSkipped: "跳过评审",
 };
 
@@ -91,11 +91,11 @@ function disclosure(key: CopyKey, html: string, open = false): string {
 }
 
 function lineTable(lines: TaskLine[], date: (value?: string) => string): string {
-  const headers: CopyKey[] = ["stream", "responsible", "step", "blocker", "updated"];
+  const headers: CopyKey[] = ["stream", "responsible", "step", "blocker", "plan", "updated"];
   return `<table><thead><tr>${headers.map(header => `<th scope="col">${copy(header)}</th>`).join("")}</tr></thead><tbody>
     ${lines.map(line => {
       const responsible = responsibleFor(line);
-      return `<tr><th scope="row">${serverText(line.title) || "—"}</th><td>${responsible}</td><td>${serverText(line.step) || "—"}</td><td>${serverText(line.blocker) || "—"}</td><td>${date(line.updated_at) || "—"}</td></tr>`;
+      return `<tr><th scope="row">${serverText(line.title) || "—"}</th><td>${responsible}</td><td>${serverText(line.step) || "—"}</td><td>${serverText(line.blocker) || "—"}</td><td>${serverText(line.plan) || "—"}</td><td>${date(line.updated_at) || "—"}</td></tr>`;
     }).join("")}
   </tbody></table>`;
 }
@@ -104,7 +104,7 @@ const EVENT_LABELS = new Map<string, CopyKey>([
   ["created", "created"], ["constraint", "constraint"], ["approval_requested", "approvalRequested"],
   ["review", "review"], ["line_opened", "lineOpened"], ["line_updated", "lineUpdated"],
   ["line_closed", "lineClosed"], ["line_reopened", "lineReopened"],
-  ["completed", "taskCompleted"], ["cancelled", "taskCancelled"],
+  ["pet_message", "petMessage"], ["completed", "taskCompleted"], ["cancelled", "taskCancelled"],
 ]);
 // These events are about the task itself; the dialog header already names it.
 const UNTITLED_EVENTS = new Set(["created", "completed", "cancelled"]);
@@ -134,6 +134,7 @@ function lineChange(item: TaskLifecycleEvent): string {
   return [
     responsibleFor(line), state ? copy(state) : serverText(line.state), serverText(line.step),
     line.blocker ? copy("blockerIs", {text: serverText(line.blocker)}) : "",
+    line.plan ? copy("planIs", {text: serverText(line.plan)}) : "",
   ].filter(Boolean).join(" · ");
 }
 
