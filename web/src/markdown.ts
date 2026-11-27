@@ -353,6 +353,10 @@ function renderBlocks(lines: string[], depth = 0): string {
   return blocks.join("");
 }
 
+export function renderMarkdownInline(value: string): string {
+  return renderInline(value);
+}
+
 export function renderMarkdown(value: unknown): string {
   const source = String(value ?? "").replace(/\r\n?/g, "\n");
   return renderBlocks(source.split("\n"));

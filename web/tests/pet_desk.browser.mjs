@@ -296,7 +296,9 @@ const fixtureLoops = [
   "waiting | 2026-09-04 | 安装器 0.5.1x | 等 owner 安排重新注册系统安装器，保留原有的备份目录和运行日志 | 未重新注册",
   "blocked | 2026-09-05 | 低内存部署健康余量 | 等 owner 确认取舍。后续只在诊断接口和预检。 | 未改动源码",
 ];
-const footerFew = {...footerEmpty,open_loops:[fixtureLoops[0],"无法拆分的旧条目 <script>"],open_loops_total:2,
+const ledgerInline = "See `record_fault` with **logs** and *notes*: [guide](https://example.com)";
+const ledgerUnsafe = " [blocked](javascript:alert(1)) <script>probe</script> <img src=x onerror=probe()>";
+const footerFew = {...footerEmpty,open_loops:[fixtureLoops[0]+" · "+ledgerInline+ledgerUnsafe,"无法拆分的旧条目 <script>"],open_loops_total:2,
   agenda:["next | 核对渠道 | 先检查消息回执"],agenda_total:1,
   corrections:[{title:"需要纠正的建议 <img src=x>",owner_note:"沿用 owner 的表述 <script>"}],last_reply:footerReply};
 const footerDigest = {...footerEmpty,open_loops:fixtureLoops,open_loops_total:15,last_reply:footerReply};
@@ -370,7 +372,7 @@ const phase7Desk = {...progressDesk, recent: Array.from({length:12},(_,i)=>({
 })),recent_total:12};
 const records9LongNote = "等待 owner 在新机器实测反馈，结果补到任务 276，按回传日志核对重启和录像行为。".repeat(10);
 const records9Loops = "# 未闭环\n\n格式提示：状态 | 事项 | 下一步 | 关闭条件\n\n## 工作\n- waiting | 2026-09-03 | Win10 本地改造 | " + records9LongNote + " | 未部署\n- open | 更新验收说明 | 补截图\n\n## 之后再看\n说明：现场回传后再排后续工作。\n- blocked | 合作方板测 | 等板卡借出";
-const records9Agenda = "# 议程\n\n## 本周\n- next | 核对渠道设置 | 看评审记录\n- next | 2026-11-28 | 记录发布窗口 | 核对告知文案";
+const records9Agenda = "# 议程\n\n## 本周\n- next | 核对渠道设置 | 看评审记录\n- in_progress | 2026-11-28 | 记录发布窗口 | "+ledgerInline;
 const records9Markup = "# 2026-11-27\n\n## 00:07 自由时间\n\n- **task-813 进入运行中**，已核对 `record_fault`。\n- 验收本地录制，保留现场日志。";
 const records9Unsafe = "\n\n<script>window.__recordScriptRan = true</script> <img src=x onerror=window.__recordScriptRan=true> [Bad JS](javascript:alert(1)) [Bad data](data:text/html,probe) [Safe](https://example.com)";
 const records9Approvals = [
@@ -399,7 +401,7 @@ const records9Security = records9 && params.get("security") === "1";
 const records9Probe = records9Security ? ${JSON.stringify(records9Unsafe)} : "";
 const phaseCore = records9 ? [
   {name:"loops.md",content:${JSON.stringify(records9Loops)} + (records9Security ? ${JSON.stringify("\n- open | Safety probe | <script>window.__recordScriptRan = true</script>")} : "")},
-  {name:"agenda.md",content:${JSON.stringify(records9Agenda)}},
+  {name:"agenda.md",content:${JSON.stringify(records9Agenda)} + (records9Security ? ${JSON.stringify(ledgerUnsafe)} : "")},
   {name:"identity.md",content:${JSON.stringify(records9Markup)} + records9Probe},
 ] : ${JSON.stringify(phase7Core)};
 const phaseLog = records9 ? [{date:"2026-11-27",content:${JSON.stringify(records9Markup)} + records9Probe}] : ${JSON.stringify(phase7Log)};
@@ -452,7 +454,7 @@ window.__recordsData = {
     {at: new Date(Date.now() - 9 * 86400e3).toISOString(), approval_id: "a-7", kind: "owner_decision", title: "换模型", owner_note: "等下个月", state: "expired"},
   ],
   ledgers: records9
-    ? [{name:"loops.md",counts:{open:records9Security?2:1,blocked:1,waiting:1},total:records9Security?4:3}, {name:"agenda.md",counts:{next:2},total:2}]
+    ? [{name:"loops.md",counts:{open:records9Security?2:1,blocked:1,waiting:1},total:records9Security?4:3}, {name:"agenda.md",counts:{next:1,in_progress:1},total:2}]
     : [{name:"loops.md",counts:{open:2,waiting:1},total:3}, {name:"agenda.md",counts:{next:1},total:1}],
   knowledge: {
     entries: 42, pending: 2, helped: 7, helped_partial: true, truncated: false, failed: 0, projects: 3, elapsed_ms: 4, spaces: [],
@@ -1067,6 +1069,16 @@ async function checkWatchLists(browser) {
   console.log("pet watch browser checks passed");
 }
 
+const assertLedgerInline = async row => {
+  const detail = row.locator(".pet-ledger-detail");
+  assert.equal(await detail.locator("code").innerText(),"record_fault");
+  assert.equal(await detail.locator("strong").innerText(),"logs");
+  assert.equal(await detail.locator("em").innerText(),"notes");
+  assert.equal(await detail.locator("a").getAttribute("href"),"https://example.com");
+  assert.equal(await detail.locator('script,img,[href^="javascript:"]').count(),0);
+  assert.equal(await detail.getAttribute("data-i18n-ignore"),"");
+};
+
 // Step nine: direct entry to each record group, document rendering and the
 // records/overview agreement on the pending approval clock.
 async function checkRecordsNine(browser) {
@@ -1091,7 +1103,7 @@ async function checkRecordsNine(browser) {
     await mkdir(shots,{recursive:true});
     for (const [group,selector] of [
       ["approvals",".pet-record-approval-table"], ["promises",".pet-record-ledger-counts"],
-      ["worklog",".pet-document-markdown h1"], ["tasks",".pet-recent-table"], ["settings","#pet-settings-sweep h1"],
+      ["worklog",".pet-document-markdown h2"], ["tasks",".pet-recent-table"], ["settings","#pet-settings-sweep h1"],
     ]) {
       const panel = await open(group);
       const content = group === "settings" ? page.locator(selector) : panel.locator(selector);
@@ -1157,8 +1169,13 @@ async function checkRecordsNine(browser) {
     const promises = await open("promises","&security=1");
     const loops = promises.locator(".pet-record-document").filter({has:page.getByRole("heading",{name:"loops.md",exact:true})});
     await loops.locator(".pet-record-ledger-counts").waitFor();
-    assert.match(await loops.locator(".pet-record-ledger-counts").innerText(),/open 2 · blocked 1 · waiting 1/);
+    assert.match(await loops.locator(".pet-record-ledger-counts").innerText(),/Open 2 · Blocked 1 · Waiting 1/);
     assert.deepEqual(await loops.locator("h5").allInnerTexts(),["未闭环","工作","之后再看"]);
+    const agenda = promises.locator(".pet-record-document").filter({has:page.getByRole("heading",{name:"agenda.md",exact:true})});
+    assert.match(await agenda.locator(".pet-record-ledger-counts").innerText(),/In progress 1 · Next 1/);
+    const doing = agenda.locator('.pet-ledger-entry').filter({has:page.locator('[data-ledger-state="doing"]')});
+    assert.equal(await doing.locator('[data-ledger-state="doing"]').innerText(),"In progress");
+    await assertLedgerInline(doing);
     assert.match(await loops.locator(".pet-record-ledger-prose").first().innerText(),/格式提示：状态 \| 事项/);
     assert.match(await loops.locator(".pet-record-ledger-prose").last().innerText(),/现场回传后再排后续工作/);
     const long = loops.locator(".pet-ledger-entry").first();
@@ -1190,7 +1207,10 @@ async function checkRecordsNine(browser) {
     for (const group of ["worklog","judgment","settings"]) {
       const panel = await open(group,"&security=1");
       const document = group === "settings" ? panel : panel.locator(".pet-document-markdown");
-      assert.equal(await document.locator("h1").innerText(),"2026-11-27");
+      if (group === "worklog") {
+        assert.equal(await document.locator("h1").count(),0);
+        assert.equal(await panel.locator(".pet-record-document > header h4").innerText(),"2026-11-27");
+      } else assert.equal(await document.locator("h1").innerText(),"2026-11-27");
       assert.match(await document.locator("h2").innerText(),/00:07 自由时间/);
       assert.match(await document.locator("li strong").innerText(),/task-813 进入运行中/);
       assert.equal(await document.locator("code").innerText(),"record_fault");
@@ -1198,7 +1218,7 @@ async function checkRecordsNine(browser) {
       assert.equal(await document.locator("a").getAttribute("href"),"https://example.com");
       assert.equal(await page.evaluate(() => Boolean(window.__recordScriptRan)),false);
       assert.equal(await document.getAttribute("data-i18n-ignore"),"");
-      assert.ok(await document.locator("h1").evaluate(el => parseFloat(getComputedStyle(el).fontSize) <
+      assert.ok(await document.locator("h2").evaluate(el => parseFloat(getComputedStyle(el).fontSize) <
         parseFloat(getComputedStyle(el.closest("section").querySelector("header h4, h3")).fontSize)),group);
       if (group !== "settings") {
         await panel.locator("[data-pet-doc-edit]").click();
@@ -1864,8 +1884,8 @@ try {
   assert.deepEqual(await body.locator(".pet-record-correction-state").allInnerTexts(), ["Not absorbed yet", "In its principles", "Expired"]);
   assert.match(await body.locator(".pet-record-correction").first().innerText(), /删除工作区 X[\s\S]*这个还要留着对比/);
   await group("promises");
-  assert.match(await body.locator('[data-pet-ledger-counts="loops.md"]').innerText(), /open 2 · waiting 1/);
-  assert.match(await body.locator('[data-pet-ledger-counts="agenda.md"]').innerText(), /next 1/);
+  assert.match(await body.locator('[data-pet-ledger-counts="loops.md"]').innerText(), /Open 2 · Waiting 1/);
+  assert.match(await body.locator('[data-pet-ledger-counts="agenda.md"]').innerText(), /Next 1/);
   const agenda = body.locator(".pet-record-document").filter({has: page.getByRole("heading",{name:"agenda.md",exact:true})});
   await agenda.locator("[data-pet-doc-edit]").click();
   await agenda.locator("textarea").fill("新的议程");
@@ -2484,6 +2504,7 @@ try {
   await openFooter("footerFew");
   assert.match(await petSide.locator(".pet-ledger-entry").first().innerText(),/Waiting[\s\S]+Win10[\s\S]+2026-09-03[\s\S]+新机器/);
   assert.doesNotMatch(await petSide.locator(".pet-ledger-entry").first().innerText(),/\|/);
+  await assertLedgerInline(petSide.locator(".pet-ledger-entry").first());
   assert.match(await petSide.locator(".pet-desk-ledger li[data-i18n-ignore]").innerText(),/无法拆分的旧条目 <script>/);
   assert.ok((await petSide.locator(".pet-side-sweep").innerText()).startsWith("Last check"));
   assert.equal(await petSide.locator("img,script").count(),0);
@@ -2494,20 +2515,21 @@ try {
   assert.match(await weekSide.locator(".pet-week-grid li").nth(3).innerText(),/273 with nothing to move/);
   assert.equal(await weekSide.locator("header .pet-desk-insights-range").count(),1);
   await footerToggle.focus();
-  // Header jump, both scroll regions and the reveal button are reachable.
+  // Header jump, both scroll regions, the reveal button and the ledger link are reachable.
   const visited = await (async () => {
     const values = [];
-    for(let n=0;n<4;n++) {
+    for(let n=0;n<5;n++) {
       await footerPage.keyboard.press("Tab");
       values.push(await footerPage.evaluate(()=>[
         document.activeElement?.dataset.petOverviewJump,
         document.activeElement?.getAttribute("aria-labelledby"),
         document.activeElement?.id,
+        document.activeElement?.getAttribute("href"),
       ].filter(Boolean).join(" ")));
     }
     return values;
   })();
-  assert.deepEqual(visited,["records","pet-desk-pet-title","pet-side-reply-toggle","pet-desk-insights-title"]);
+  assert.deepEqual(visited,["records","pet-desk-pet-title","pet-side-reply-toggle","https://example.com","pet-desk-insights-title"]);
   const reveal = petSide.locator("[data-pet-desk-reply-toggle]");
   await reveal.focus();
   await footerPage.keyboard.press("Enter");
