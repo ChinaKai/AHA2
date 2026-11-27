@@ -352,6 +352,7 @@ type Service struct {
 	collaborationTimers map[string]*time.Timer
 	assistantMu         sync.Mutex
 	petTaskMu           sync.Mutex
+	petWorkbenchFilesMu sync.Mutex
 	petBrainMu          sync.Mutex
 	petBrainAt          map[string]time.Time
 	petAutonomyLast     time.Time

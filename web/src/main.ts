@@ -874,6 +874,7 @@ let petRecordsGroup: PetRecordGroup = "tasks";
 // keeper lets the mounted page survive same-view renders so an unrelated
 // render cannot abort and restart its request; leaving the view releases it.
 const petWorkbenchPageKeeper = createPetWorkbenchPageKeeper();
+const petWorkbenchSnapshots: Partial<Record<"overview" | "records", {view: Awaited<ReturnType<typeof api.petWorkbench>>; at: number}>> = {};
 let petApprovalFilter: "all" | "idea" | "decision" = "all";
 // The approval history (records tab) shows every status by default: the
 // pending queue is the overview's "for you" list now.
@@ -3474,6 +3475,7 @@ function prefetchSecondaryData(): void {
     if (document.hidden) return;
     secondaryPrefetchDone = true;
     perfMetrics.prefetchRuns++;
+    void petDeskPage.load();
     // ensureViewData issues all of its loader calls synchronously, so the count
     // window only needs to cover the call itself; counting in its finally would
     // also attribute unrelated loads that start while it is in flight.
@@ -7469,6 +7471,10 @@ function render(): void {
   // request and starting another. Leaving the view or ending the session
   // (logout) releases and aborts it before any other render path can return
   // early. A changed programmatic tab is followed on the preserved page.
+  if (!state.auth?.authenticated) {
+    delete petWorkbenchSnapshots.overview;
+    delete petWorkbenchSnapshots.records;
+  }
   const preservedWorkbenchPage = petWorkbenchPageKeeper.beforeRender({
     view: state.view,
     authenticated: Boolean(state.auth?.authenticated),
@@ -9831,6 +9837,8 @@ window.addEventListener("aha:open-advanced", () => {
   void ensureViewData("advanced").then(() => render());
 });
 window.addEventListener("aha:pet-reset", event => {
+  delete petWorkbenchSnapshots.overview;
+  delete petWorkbenchSnapshots.records;
   const detail = (event as CustomEvent<{tasks?: number; workspaces?: number; warnings?: string[]}>).detail;
   const warning = detail?.warnings?.length ? `，${detail.warnings.length} 项文件清理警告` : "";
   setMessage("notice", `宠物本机数据已重置：清理 ${detail?.tasks ?? 0} 个本机 Task、${detail?.workspaces ?? 0} 个本机 Workspace；宠物项目和其他设备数据保留${warning}`);
@@ -9879,6 +9887,10 @@ function bindMCPView(): void {
   });
 }
 
+function petWorkbenchSkeleton(): string {
+  return `<div class="pet-workbench-skeleton field-help" role="status">${escapeHTML(t("common.loading"))}</div>`;
+}
+
 function petWorkbenchView(): string {
   return `<section class="page pet-workbench-page" data-pet-workbench-active="${normalizedPetWorkbenchTab()}">
     <header class="page-head"><div><h1>${t("petWorkbench.title")}</h1><p>${t("petWorkbench.subtitle")}</p></div>
@@ -9887,7 +9899,7 @@ function petWorkbenchView(): string {
       <button type="button" role="tab" data-pet-workbench-tab="records">${t("petWorkbench.records")}</button>
       <button type="button" role="tab" data-pet-workbench-tab="settings">${t("petWorkbench.settings")}</button>
     </div></header>
-    <div id="pet-workbench-body" class="pet-workbench-body"><div class="field-help">${t("common.loading")}</div></div>
+    <div id="pet-workbench-body" class="pet-workbench-body">${petWorkbenchSkeleton()}</div>
   </section>`;
 }
 
@@ -9952,7 +9964,9 @@ async function bindPetWorkbenchPage(): Promise<void> {
   };
   if (active === "records") writeWorkbenchHash(true);
   petWorkbenchTab = active;
-  let view: Awaited<ReturnType<typeof api.petWorkbench>> | null = null;
+  const activeScope = () => active === "records" ? "records" : "overview";
+  let viewScope = activeScope();
+  let view = petWorkbenchSnapshots[viewScope]?.view ?? null;
   let loadError = "";
   // The approval history and the worklog both page 30 rows at a time.
   let approvalLimit = 30;
@@ -10029,7 +10043,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
     if (loadError) {
       body.innerHTML = renderPetWorkbenchLoadError(loadError, t);
     } else {
-      body.innerHTML = `<div class="field-help">${escapeHTML(t("common.loading"))}</div>`;
+      body.innerHTML = petWorkbenchSkeleton();
     }
   };
 
@@ -10158,12 +10172,13 @@ async function bindPetWorkbenchPage(): Promise<void> {
 
   // Freshness of the data on screen and whether the latest background
   // refresh failed; painted into the desk's status row.
-  let fetchedAt = 0;
+  let fetchedAt = petWorkbenchSnapshots[viewScope]?.at ?? 0;
+  let updating = false;
   let refreshFailed = false;
   let backgroundRead = false;
   let insightsReadAt = 0;
   const paintFreshness = (): void => {
-    petDeskPage.loaded()?.paintPetDeskUpdated(body, fetchedAt, refreshFailed);
+    petDeskPage.loaded()?.paintPetDeskUpdated(body, fetchedAt, refreshFailed, updating);
   };
 
   // A background refresh repaints the overview without disturbing what the
@@ -10222,6 +10237,13 @@ async function bindPetWorkbenchPage(): Promise<void> {
     disposeRecordLedger?.();
     disposeRecordLedger = undefined;
     active = mapPetWorkbenchTab(active);
+    if (viewScope !== activeScope()) {
+      viewScope = activeScope();
+      view = petWorkbenchSnapshots[viewScope]?.view ?? null;
+      fetchedAt = petWorkbenchSnapshots[viewScope]?.at ?? 0;
+      refreshFailed = false;
+      loadError = "";
+    }
     if (active !== "overview") {
       insightsController?.abort();
       insightsController = null;
@@ -10352,29 +10374,46 @@ async function bindPetWorkbenchPage(): Promise<void> {
       }
       renderApprovalRows();
       if (petRecordsGroup === "worklog") bindLoadMore();
+      paintFreshness();
     } else if (active === "settings") {
       body.innerHTML = `<div id="pet-settings-host" class="pet-workbench-settings"></div>`;
       void showPetSettings(view.desk?.last_reply?.text);
     }
+    deskModule?.bindPetLedgerActions(body, (name, hash, line, status) => api.closePetLedgerEntry(name, hash, line, status), () => {
+      delete petWorkbenchSnapshots.overview;
+      delete petWorkbenchSnapshots.records;
+      clearRecordsData();
+      return loadForScope();
+    });
   };
 
   let binding: PetWorkbenchPageBinding | null = null;
   const pendingWatchTasks = new Set<string>();
   const recentWatchChanges = new Map<string, {state: PetWatchState; revision: number}>();
   let watchRevision = 0;
+  let requestedScope = activeScope();
   const loader = createPetWorkbenchLoader({
     read: async signal => {
       const revision = watchRevision;
-      return {value: await api.petWorkbench({approvalLimit, worklogLimit}, signal), revision};
+      const scope = activeScope();
+      const scopeChanged = requestedScope !== scope;
+      requestedScope = scope;
+      const value = await api.petWorkbench({approvalLimit, worklogLimit, overviewOnly: scope === "overview"}, signal);
+      return {value, scope, scopeChanged, revision};
     },
     // A render replaces the body; a superseded loader must not write its result
     // or error into the detached node, and must not clear the new loader's state.
     isCurrent: () => body.isConnected && petWorkbenchPageKeeper.binding === binding,
     onLoading: () => {
       loadError = "";
+      updating = true;
       if (!view) showLoadState();
+      else paintFreshness();
     },
-    onData: ({value, revision}) => {
+    onData: ({value, scope, scopeChanged, revision}) => {
+      petWorkbenchSnapshots[scope] = {view: value, at: Date.now()};
+      if (scope !== activeScope()) return;
+      updating = false;
       for (const [id, change] of recentWatchChanges) {
         if (change.revision > revision) petDeskPage.loaded()?.applyPetWatchState(value, id, change.state);
         else recentWatchChanges.delete(id);
@@ -10382,18 +10421,20 @@ async function bindPetWorkbenchPage(): Promise<void> {
       view = value;
       deskContinue?.accept(view.desk);
       loadingMore = null;
-      fetchedAt = Date.now();
+      fetchedAt = petWorkbenchSnapshots[scope].at;
       refreshFailed = false;
       // A full reload re-reads the week. A background overview refresh
       // re-reads it at most once a minute.
       const minimum = petDeskPage.loaded()?.PET_DESK_REFRESH.insightsMinMs ?? 0;
-      if (!backgroundRead || Date.now() - insightsReadAt >= minimum) insights = undefined;
+      if (scope === "overview" && !scopeChanged && (!backgroundRead || Date.now() - insightsReadAt >= minimum)) insights = undefined;
       void refreshPetPendingApprovalCount();
       if (active === "overview" || (active === "records" && petRecordsGroup === "tasks")) repaintOverviewKeepingState();
       else renderTab();
       if ((view.approvals || []).some(item => item.status === "executing")) scheduleApprovalExecutionPoll();
     },
     onError: message => {
+      if (requestedScope !== activeScope()) return;
+      updating = false;
       loadingMore = null;
       loadError = message;
       // A failed refresh of the records tab keeps the last good documents and
@@ -10401,7 +10442,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
       // refresh of the overview keeps the desk and says so in the status row;
       // the refresher tries again on the next event or poll. Other cases keep
       // the original full retry state.
-      if (view && backgroundRead && active === "overview") {
+      if (view && active === "overview") {
         loadError = "";
         refreshFailed = true;
         paintFreshness();
@@ -10437,6 +10478,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
   binding.show = (tab: string) => {
     if (!body.isConnected || petWorkbenchPageKeeper.binding !== binding) return;
     const next = mapPetWorkbenchTab(tab);
+    const previousScope = activeScope();
     closePetWorkbenchDialogs();
     active = next;
     petWorkbenchTab = next;
@@ -10446,11 +10488,12 @@ async function bindPetWorkbenchPage(): Promise<void> {
       writeWorkbenchHash();
     }
     renderTab();
-    if (next === "records" && approvalEventMissed) {
+    if (previousScope !== activeScope() || (next === "records" && approvalEventMissed)) {
       approvalEventMissed = false;
-      void load();
-    }
-    if (next === "records" && tab !== "records") focusRecordHeading();
+      void loadForScope().then(() => {
+        if (active === "records" && tab !== "records") focusRecordHeading();
+      });
+    } else if (next === "records" && tab !== "records") focusRecordHeading();
   };
   // Only the tabs that render from the chunk repaint when it settles; the
   // approvals and settings tabs keep their mounted state.
@@ -10459,7 +10502,10 @@ async function bindPetWorkbenchPage(): Promise<void> {
     if (active === "overview" || active === "records") renderTab();
   };
   const load = () => loader.load();
-
+  const loadForScope = () => {
+    const scope = activeScope();
+    return loader.busy() ? load().then(() => activeScope() === scope ? load() : undefined) : load();
+  };
 
   // Live approval events use the same loader as user actions. An event during
   // an in-flight request queues exactly one follow-up so a commit that landed
@@ -10719,6 +10765,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
   };
 
   const showRecordGroup = (group: PetRecordGroup): void => {
+    const changedScope = activeScope() !== "records";
     closePetWorkbenchDialogs();
     active = "records";
     petWorkbenchTab = active;
@@ -10726,7 +10773,8 @@ async function bindPetWorkbenchPage(): Promise<void> {
     if (binding) binding.tab = active;
     writeWorkbenchHash();
     renderTab();
-    focusRecordHeading();
+    if (changedScope) void loadForScope().then(() => { if (active === "records") focusRecordHeading(); });
+    else focusRecordHeading();
   };
   const showApprovalHistory = (): void => showRecordGroup("approvals");
 
@@ -10807,11 +10855,12 @@ async function bindPetWorkbenchPage(): Promise<void> {
     renderTab();
     // Entering records re-reads its approval history when an approval event
     // arrived while another tab was open: those cannot patch hidden rows.
-    if (active === "records" && approvalEventMissed) {
+    if (wasRecords !== (active === "records") || (active === "records" && approvalEventMissed)) {
       approvalEventMissed = false;
-      void load();
+      void loadForScope();
     }
   }));
+  renderTab();
   await load();
 }
 

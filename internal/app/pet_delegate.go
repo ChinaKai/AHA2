@@ -13,6 +13,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -64,11 +65,18 @@ type PetWorkbenchView struct {
 	// nil means the desk read failed and the rest of the workbench still works.
 	Desk      *PetDesk  `json:"desk,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
+	timing    petWorkbenchTiming
 }
 
 type PetWorkbenchOptions struct {
 	ApprovalLimit int
 	WorklogLimit  int
+	OverviewOnly  bool
+	trace         func(petWorkbenchTiming)
+}
+
+type petWorkbenchTiming struct {
+	Core, Worklog, Approvals, Tasks, Watches, Channels, Inspection, Desk, PetTask, Total time.Duration
 }
 
 // PetWorkbench is the data behind the pet's workbench page. It is owner-only
@@ -77,70 +85,155 @@ func (s *Service) PetWorkbench(ctx context.Context) (PetWorkbenchView, error) {
 	return s.PetWorkbenchWithOptions(ctx, PetWorkbenchOptions{})
 }
 
-func (s *Service) PetWorkbenchWithOptions(ctx context.Context, options PetWorkbenchOptions) (PetWorkbenchView, error) {
-	core, err := s.PetCoreDocuments(ctx)
-	if err != nil {
-		return PetWorkbenchView{}, err
-	}
-	worklog, worklogTotal, err := s.PetWorklogPage(ctx, petWorkbenchLimit(options.WorklogLimit, 30))
-	if err != nil {
-		return PetWorkbenchView{}, err
-	}
-	approvals, approvalTotal, err := s.PetApprovalsWithTotal(ctx, petWorkbenchLimit(options.ApprovalLimit, 50))
-	if err != nil {
-		return PetWorkbenchView{}, err
-	}
-	approvalCounts, err := s.store.PetApprovalCounts(ctx)
-	if err != nil {
-		return PetWorkbenchView{}, err
-	}
-	// The watch list and the inspection snapshot share one task read; the
-	// inspection also shares the channel snapshot with the channel cards so a
-	// busy database is not queried twice for the same rows.
-	tasks, err := s.store.ListTasks(ctx, "")
-	if err != nil {
-		return PetWorkbenchView{}, err
-	}
-	watchByTask, err := s.petTaskWatchIndex(ctx)
-	if err != nil {
-		return PetWorkbenchView{}, err
-	}
-	watches, err := s.petTaskWatchListWithTasks(ctx, tasks, watchByTask)
-	if err != nil {
-		return PetWorkbenchView{}, err
+func (s *Service) PetWorkbenchWithOptions(ctx context.Context, options PetWorkbenchOptions) (view PetWorkbenchView, err error) {
+	var timing petWorkbenchTiming
+	start := time.Now()
+	defer func() {
+		timing.Total = time.Since(start)
+		view.timing = timing
+		if options.trace != nil {
+			options.trace(timing)
+		}
+	}()
+	measure := func(target *time.Duration, read func() error) error {
+		begin := time.Now()
+		defer func() { *target = time.Since(begin) }()
+		return read()
 	}
 	now := s.now().UTC()
-	channels := s.petChannelSnapshotValues(ctx, now)
-	view := PetWorkbenchView{
-		Core: core, Worklog: worklog, WorklogTotal: worklogTotal,
-		Approvals: approvals, ApprovalTotal: approvalTotal, ApprovalCounts: approvalCounts, Watches: watches,
-		Channels: channels.Health, ChannelTotal: channels.Total, ChannelNote: channels.Note,
-		UpdatedAt: now,
+	view = PetWorkbenchView{Core: []PetWorkspaceDocument{}, Worklog: []PetMarkdownEntry{}, UpdatedAt: now}
+	var tasks []domain.Task
+	var watches map[string]domain.PetTaskWatch
+	var channels petChannelSnapshotValues
+	reads, readCtx := errgroup.WithContext(ctx)
+	reads.SetLimit(2)
+	reads.Go(func() error {
+		return measure(&timing.Tasks, func() error {
+			var err error
+			tasks, err = s.store.PetWorkbenchTasks(readCtx)
+			return err
+		})
+	})
+	reads.Go(func() error {
+		return measure(&timing.Watches, func() error {
+			var err error
+			watches, err = s.petTaskWatchIndex(readCtx)
+			return err
+		})
+	})
+	reads.Go(func() error {
+		return measure(&timing.Approvals, func() error {
+			var err error
+			if options.OverviewOnly {
+				view.Approvals, err = s.store.PetWorkbenchActiveApprovals(readCtx)
+			} else {
+				view.Approvals, view.ApprovalTotal, err = s.PetApprovalsWithTotal(readCtx, petWorkbenchLimit(options.ApprovalLimit, 50))
+			}
+			if err != nil {
+				return err
+			}
+			view.ApprovalCounts, err = s.store.PetApprovalCounts(readCtx)
+			if options.OverviewOnly {
+				for _, count := range view.ApprovalCounts {
+					view.ApprovalTotal += count.Count
+				}
+			}
+			return err
+		})
+	})
+	reads.Go(func() error {
+		return measure(&timing.Channels, func() error {
+			channels = s.petChannelSnapshotValues(readCtx, now)
+			view.Channels, view.ChannelTotal, view.ChannelNote = channels.Health, channels.Total, channels.Note
+			return nil
+		})
+	})
+	if !options.OverviewOnly {
+		reads.Go(func() error {
+			return measure(&timing.Core, func() error {
+				var err error
+				view.Core, err = s.PetCoreDocuments(readCtx)
+				return err
+			})
+		})
+		reads.Go(func() error {
+			return measure(&timing.Worklog, func() error {
+				var err error
+				view.Worklog, view.WorklogTotal, err = s.PetWorklogPage(readCtx, petWorkbenchLimit(options.WorklogLimit, 30))
+				return err
+			})
+		})
 	}
-	// The summary is additive: a failed inspection read must not take the rest
-	// of the workbench down, and the client shows an explicit empty state.
-	if inspection, inspectErr := s.petWorkbenchInspection(ctx, tasks, watchByTask, now, channels); inspectErr == nil {
-		view.Inspection = &inspection
+	if err := reads.Wait(); err != nil {
+		return PetWorkbenchView{}, err
 	}
-	if desk, deskErr := s.petDesk(ctx, petDeskInput{
-		tasks: tasks, watches: watchByTask, approvals: approvals, channels: channels.Health, now: now,
-	}); deskErr == nil {
-		view.Desk = &desk
-		view.DeskApprovalRecommendations = s.petDeskApprovalRecommendations(ctx, desk, approvals)
+	shared, sharedCtx := errgroup.WithContext(ctx)
+	var pending []domain.PetApproval
+	var pendingErr error
+	shared.Go(func() error {
+		pending, pendingErr = s.store.ListPendingPetApprovals(sharedCtx, 200)
+		return nil
+	})
+	shared.Go(func() error {
+		begin := time.Now()
+		var err error
+		view.Watches, err = s.petTaskWatchListWithTasks(sharedCtx, tasks, watches)
+		timing.Watches += time.Since(begin)
+		return err
+	})
+	if err := shared.Wait(); err != nil {
+		return PetWorkbenchView{}, err
 	}
-	if task, taskErr := s.store.Task(ctx, petTaskID); taskErr == nil {
-		view.Task = &task
+	var panels errgroup.Group
+	// The desk and inspection are additive; a pending approval read failure
+	// should not hide the Owner's documents or history.
+	if pendingErr == nil {
+		panels.Go(func() error {
+			return measure(&timing.Inspection, func() error {
+				if inspection, err := s.petWorkbenchInspection(ctx, tasks, watches, pending, now, channels); err == nil {
+					view.Inspection = &inspection
+				}
+				return nil
+			})
+		})
+		panels.Go(func() error {
+			return measure(&timing.Desk, func() error {
+				if desk, err := s.petDesk(ctx, petDeskInput{
+					tasks: tasks, watches: watches, approvals: view.Approvals, pending: pending, skipRecent: options.OverviewOnly, channels: channels.Health, now: now,
+				}); err == nil {
+					view.Desk = &desk
+					view.DeskApprovalRecommendations = s.petDeskApprovalRecommendations(ctx, desk, view.Approvals)
+				}
+				return nil
+			})
+		})
 	}
+	panels.Go(func() error {
+		return measure(&timing.PetTask, func() error {
+			if task, err := s.store.Task(ctx, petTaskID); err == nil {
+				view.Task = &task
+			}
+			return nil
+		})
+	})
+	_ = panels.Wait()
 	return view, nil
+}
+
+// LogSlowResponse includes encoding and the response write in the total.
+func (view PetWorkbenchView) LogSlowResponse(start time.Time, overview bool) {
+	elapsed := time.Since(start)
+	if elapsed < 500*time.Millisecond {
+		return
+	}
+	t := view.timing
+	log.Printf("slow pet workbench overview=%t total=%s read=%s response=%s core=%s worklog=%s approvals=%s tasks=%s watches=%s channels=%s inspection=%s desk=%s pet_task=%s",
+		overview, elapsed, t.Total, elapsed-t.Total, t.Core, t.Worklog, t.Approvals, t.Tasks, t.Watches, t.Channels, t.Inspection, t.Desk, t.PetTask)
 }
 
 // petWorkbenchInspection counts the same open-task candidates as the wake-up
 // briefing without enriching each Task for display.
-func (s *Service) petWorkbenchInspection(ctx context.Context, tasks []domain.Task, watches map[string]domain.PetTaskWatch, now time.Time, channels petChannelSnapshotValues) (PetInspection, error) {
-	pendingApprovals, err := s.store.ListPendingPetApprovals(ctx, 200)
-	if err != nil {
-		return PetInspection{}, err
-	}
+func (s *Service) petWorkbenchInspection(ctx context.Context, tasks []domain.Task, watches map[string]domain.PetTaskWatch, pendingApprovals []domain.PetApproval, now time.Time, channels petChannelSnapshotValues) (PetInspection, error) {
 	ids, err := s.store.PetCreatedTaskIDs(ctx)
 	if err != nil {
 		return PetInspection{}, err

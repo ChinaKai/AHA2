@@ -4088,10 +4088,11 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // Base 29acf16 measures 234,324 JS + 62,653 CSS + 491 bootstrap =
   // 297,468 bytes. The same build now measures 234,656 + 62,687 + 491 =
   // 297,834 bytes. Ceil to the next 256-byte boundary.
-  // Pet workbench mobile cards add shared CSS. From 2f52505 (297,870 bytes),
-  // the same level-5 gzip build measures 234,656 JS + 63,040 CSS + 491
-  // bootstrap = 298,187 bytes. Ceil to the next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 298240;
+  // Step eleven merged: focused overview, mobile cards, scoped workbench
+  // reads, warm cache and ledger actions. From b1b1464 (297,834 bytes), the
+  // merge measures 235,033 JS + 63,148 CSS + 491 bootstrap = 298,672 bytes.
+  // Ceil to the next 256-byte boundary.
+  const FIRST_SCREEN_GZIP_BUDGET = 298752;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

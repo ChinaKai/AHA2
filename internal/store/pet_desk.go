@@ -120,6 +120,55 @@ func (s *Store) latestMainTurnBriefBatch(ctx context.Context, args []any, includ
 	return rows.Err()
 }
 
+// PetWorkbenchTasks reads the columns used for the desk, watches and inspection.
+func (s *Store) PetWorkbenchTasks(ctx context.Context) ([]domain.Task, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,project_id,code,title,status,created_at,updated_at
+		FROM tasks ORDER BY created_at DESC,id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tasks := []domain.Task{}
+	for rows.Next() {
+		var task domain.Task
+		var created, updated string
+		if err := rows.Scan(&task.ID, &task.ProjectID, &task.Code, &task.Title, &task.Status, &created, &updated); err != nil {
+			return nil, err
+		}
+		task.CreatedAt, task.UpdatedAt = parseTime(created), parseTime(updated)
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
+}
+
+// PetDeskHardwareLabels gives the running rows their hardware names in one read.
+func (s *Store) PetDeskHardwareLabels(ctx context.Context, ids []string) (map[string][]string, error) {
+	result := map[string][]string{}
+	err := petTaskIDBatches(ids, func(args []any) error {
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT b.task_id,b.resource_id,COALESCE(h.description,'')
+			FROM task_hardware_bindings b LEFT JOIN hardware_resources h ON h.id=b.resource_id
+			WHERE b.task_id IN (`+placeholders(len(args))+`) ORDER BY b.task_id,b.position,b.id`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, resource, description string
+			if err := rows.Scan(&id, &resource, &description); err != nil {
+				return err
+			}
+			name := strings.TrimSpace(description)
+			if name == "" {
+				name = resource
+			}
+			result[id] = append(result[id], name)
+		}
+		return rows.Err()
+	})
+	return result, err
+}
+
 // LatestTaskTurnFinishes finds the last activity from any agent, including a
 // finished Sub when the Main or a newer Turn is still running. Stored times
 // are UTC RFC3339Nano. Removing the Z makes a whole second sort before a

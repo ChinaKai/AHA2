@@ -39,6 +39,12 @@ func (s *Service) PetSaveWorkbenchDocument(ctx context.Context, section, name, c
 	default:
 		return fmt.Errorf("未知的工作台分区")
 	}
+	s.petWorkbenchFilesMu.Lock()
+	defer s.petWorkbenchFilesMu.Unlock()
+	return writePetWorkbenchFile(directory, name, content)
+}
+
+func writePetWorkbenchFile(directory, name, content string) error {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}

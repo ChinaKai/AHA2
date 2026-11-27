@@ -368,6 +368,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/pet/workbench", s.withAuth(http.HandlerFunc(s.petWorkbench)))
 	mux.Handle("GET /api/v1/pet/workbench/insights", s.withAuth(http.HandlerFunc(s.petInsights)))
 	mux.Handle("PUT /api/v1/pet/workbench/core/{name}", s.withAuth(s.savePetWorkbenchDocument("core")))
+	mux.Handle("POST /api/v1/pet/workbench/core/{name}/close-entry", s.withAuth(http.HandlerFunc(s.closePetLedgerEntry)))
 	mux.Handle("PUT /api/v1/pet/workbench/worklog/{name}", s.withAuth(s.savePetWorkbenchDocument("worklog")))
 	mux.Handle("POST /api/v1/pet/watches/{task}", s.withAuth(http.HandlerFunc(s.followPetWatch)))
 	mux.Handle("DELETE /api/v1/pet/watches/{task}", s.withAuth(http.HandlerFunc(s.deletePetWatch)))
