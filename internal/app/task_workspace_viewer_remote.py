@@ -374,12 +374,33 @@ def worktree_git_dir(root, directory, common):
         os.close(handle)
 
 
-def open_worktree(workspace, directory, common):
-    if not os.path.isabs(workspace) or not os.path.isabs(directory):
-        return None, "", "outside"
+def valid_absolute_path(value):
+    if not value.startswith("/") or os.path.normpath(value) != value:
+        return False
+    if any(char in value for char in "\\:\x00"):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return all(part and part not in (".", "..") for part in value.split("/")[1:])
+
+
+def inside_workspace(workspace, directory):
+    if not workspace:
+        return False
     relative = os.path.relpath(directory, workspace)
-    if relative != "." and not valid_repository_path(relative):
+    return relative == "." or not (relative == ".." or relative.startswith(".." + os.sep))
+
+
+def open_worktree(workspace, directory, common):
+    if not workspace or not os.path.isabs(workspace) or not os.path.isabs(directory) or not valid_absolute_path(directory):
         return None, "", "outside"
+    inside = inside_workspace(workspace, directory)
+    if inside:
+        relative = os.path.relpath(directory, workspace)
+        if relative != "." and not valid_repository_path(relative):
+            return None, "", "outside"
     if os.path.realpath(directory) != directory:
         return None, "", "outside"
     try:
@@ -395,13 +416,16 @@ def open_worktree(workspace, directory, common):
     except OSError:
         return None, "", "unreadable"
     try:
+        # worktree_git_dir verifies that the checkout's Git metadata points at
+        # this repository's common directory, so an outside path is accepted
+        # only when it is genuinely another worktree of the same repository.
         git_dir = worktree_git_dir(root, directory, common)
         if git_dir:
             return root, git_dir, ""
     except OSError:
         pass
     os.close(root)
-    return None, "", "unreadable"
+    return None, "", "outside" if not inside else "unreadable"
 
 
 def worktree_paths(req, git_dir):
@@ -413,13 +437,15 @@ def worktree_paths(req, git_dir):
     common = os.fsdecode(data[:-1] if data.endswith(b"\n") else data)
     if not os.path.isabs(common) or os.path.realpath(common) != common:
         common = ""
-    statuses = []
+    statuses, outside = [], []
     for directory in req.get("worktree_paths", []):
         handle, _, status = open_worktree(workspace, directory, common)
         if handle is not None:
             os.close(handle)
         statuses.append(status)
-    return {"worktree_paths": {"root": workspace, "current": current, "common": common, "status": statuses}}
+        outside.append(status == "" and not inside_workspace(workspace, directory))
+    return {"worktree_paths": {"root": workspace, "current": current, "common": common,
+                               "status": statuses, "outside": outside}}
 
 
 def read(req):

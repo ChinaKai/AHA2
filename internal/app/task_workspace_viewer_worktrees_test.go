@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -39,7 +40,60 @@ func (source viewerWorktreeProbeFixture) checkWorktreePaths(ctx context.Context,
 	case <-ctx.Done():
 		return viewerWorktreePaths{}, ctx.Err()
 	case <-time.After(source.pathsDelay):
-		return viewerWorktreePaths{Current: viewerProbeCheckout, Status: []string{""}}, source.pathsErr
+		return viewerWorktreePaths{Current: viewerProbeCheckout, Status: []string{""}, Outside: []bool{false}}, source.pathsErr
+	}
+}
+
+func TestWorkspaceViewerWorktreePathScope(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is unavailable")
+	}
+	dir := t.TempDir()
+	runViewerFixtureGit(t, dir, "init", "-b", "main")
+	writeViewerFixture(t, dir, "readme.txt", "one\n")
+	runViewerFixtureGit(t, dir, "add", ".")
+	runViewerFixtureGit(t, dir, "commit", "-m", "one")
+	const slug = "task_0123456789abcdef"
+	outside := filepath.Join(t.TempDir(), slug)
+	runViewerFixtureGit(t, dir, "worktree", "add", "-b", "aha/"+slug, outside)
+
+	unrelated := t.TempDir()
+	runViewerFixtureGit(t, unrelated, "init", "-b", "main")
+	writeViewerFixture(t, unrelated, "readme.txt", "unrelated\n")
+	runViewerFixtureGit(t, unrelated, "add", ".")
+	runViewerFixtureGit(t, unrelated, "commit", "-m", "unrelated")
+	plain := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	traversal := outside + "/../" + filepath.Base(outside)
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	source := nativeViewerFS{root: root, dir: dir}
+	dirs := []string{dir, outside, unrelated, plain, link, traversal}
+	check, err := source.checkWorktreePaths(t.Context(), dir, dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatus := []string{"", "", "outside", "outside", "outside", "outside"}
+	wantOutside := []bool{false, true, false, false, false, false}
+	if !slices.Equal(check.Status, wantStatus) || !slices.Equal(check.Outside, wantOutside) {
+		t.Fatalf("status %v, outside %v", check.Status, check.Outside)
+	}
+	if got := viewerWorktreeTaskSlug("aha/"+slug, slug); got != slug {
+		t.Fatalf("task slug: %q", got)
+	}
+	if got := viewerWorktreeTaskSlug("main", "topic"); got != "" {
+		t.Fatalf("unexpected task slug: %q", got)
+	}
+	items := parseViewerWorktrees([]byte("worktree " + outside + "\x00branch refs/heads/aha/" + slug + "\x00\x00"))
+	if len(items) != 1 || items[0].TaskSlug != slug {
+		t.Fatalf("parsed worktree: %+v", items)
 	}
 }
 
@@ -147,28 +201,38 @@ func TestWorkspaceViewerWorktrees(t *testing.T) {
 		}
 		state := readState("")
 		if state.Base != base || state.Branch != "task" || state.Ahead != 1 || state.Behind != 0 ||
-			len(state.Worktrees) < 4 || !state.Worktrees[0].Main || state.Worktrees[0].Head != head[:7] {
+			len(state.Worktrees) < 6 || !state.Worktrees[0].Main || state.Worktrees[0].Head != head[:7] {
 			t.Fatalf("task state: %+v", state)
 		}
 		byName := map[string]viewerWorktree{}
 		for _, item := range state.Worktrees {
 			byName[item.Name] = item
 		}
-		if !byName["task"].Default || !byName["task"].Task || byName["missing"].Unavailable != "missing" ||
-			byName["unreadable"].Unavailable != "unreadable" || byName["outside"].ID != "" ||
+		if !byName["task"].Default || !byName["task"].Task || !byName["task"].OutsideRoot ||
+			byName["missing"].Unavailable != "missing" || byName["unreadable"].Unavailable != "unreadable" ||
+			!byName["outside"].OutsideRoot || byName["outside"].ID == "" || byName["outside"].Unavailable != "" ||
 			(hasSymlink && byName["replaced"].ID != "") {
 			t.Fatalf("worktrees: %+v", state.Worktrees)
 		}
 		metadata, err := json.Marshal(state.Worktrees)
-		if err != nil || strings.Contains(string(metadata), filepath.ToSlash(dir)) {
-			t.Fatalf("metadata includes a checkout path: %s, %v", metadata, err)
+		if err != nil || !strings.Contains(string(metadata), `"outsideRoot":true`) ||
+			!strings.Contains(string(metadata), filepath.ToSlash(outside)) {
+			t.Fatalf("worktree metadata: %s, %v", metadata, err)
 		}
-		for _, dir := range []string{outside, replaced, taskDir} {
-			if dir == replaced && !hasSymlink {
-				continue
+		for dir, text := range map[string]string{outside: "main commit\n", taskDir: "task commit\n"} {
+			got, err := view(WorkspaceViewerRequest{View: "file", Path: "readme.txt", Worktree: viewerWorktreeID(filepath.ToSlash(dir))})
+			if err != nil || got != (viewerContent{Text: text}) {
+				t.Fatalf("outside worktree %s: %+v, %v", dir, got, err)
 			}
-			if _, err := view(WorkspaceViewerRequest{View: "file", Path: "readme.txt", Worktree: viewerWorktreeID(filepath.ToSlash(dir))}); !errors.Is(err, ErrViewerWorktree) {
-				t.Fatalf("out-of-scope worktree: %v", err)
+		}
+		outsideState := readState(byName["outside"].ID)
+		if outsideState.Branch != "outside" || outsideState.Head != head ||
+			outsideState.Ahead != 0 || outsideState.Behind != 0 {
+			t.Fatalf("outside worktree state: %+v", outsideState)
+		}
+		if hasSymlink {
+			if _, err := view(WorkspaceViewerRequest{View: "file", Path: "readme.txt", Worktree: viewerWorktreeID(filepath.ToSlash(replaced))}); !errors.Is(err, ErrViewerWorktree) {
+				t.Fatalf("symlink-escaped worktree: %v", err)
 			}
 		}
 		for _, name := range []string{"missing", "unreadable"} {

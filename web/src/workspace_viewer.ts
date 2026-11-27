@@ -77,11 +77,14 @@ interface Repository {
 interface Worktree {
   id: string;
   name: string;
+  path?: string;
   branch?: string;
   head?: string;
   main: boolean;
   default: boolean;
   task: boolean;
+  outsideRoot?: boolean;
+  taskSlug?: string;
   unavailable?: "missing" | "unreadable";
 }
 
@@ -157,6 +160,7 @@ const copy: Record<string, Record<string, string>> = {
     switchWorktree: "切换 worktree",
     taskWorktree: "任务 worktree",
     mainWorktree: "主 worktree",
+    outsideWorktree: "Workspace 根外",
     missingWorktree: "目录已不存在",
     unreadableWorktree: "目录或 Git 信息不可读",
     invalidWorktree: "所选 worktree 已不在可查看的列表中。",
@@ -244,6 +248,7 @@ const copy: Record<string, Record<string, string>> = {
     switchWorktree: "Switch worktree",
     taskWorktree: "Task worktree",
     mainWorktree: "Main worktree",
+    outsideWorktree: "Outside workspace root",
     missingWorktree: "Directory no longer exists",
     unreadableWorktree: "Cannot read directory or Git data",
     invalidWorktree: "The selected worktree is no longer in the available list.",
@@ -596,6 +601,8 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     const worktreeLabel = (item: Worktree) => [
       item.name, item.branch || (item.head ? label("detached", {head: item.head}) : ""),
       item.branch ? item.head : "", item.task ? label("taskWorktree") : "", item.main ? label("mainWorktree") : "",
+      item.outsideRoot ? label("outsideWorktree") : "",
+      item.taskSlug && item.taskSlug !== item.name ? item.taskSlug : "",
       item.unavailable === "missing" ? label("missingWorktree") : item.unavailable ? label("unreadableWorktree") : "",
     ].filter(Boolean).join(" · ");
     const comparison = state ? html(label("comparison", {ahead: state.ahead, behind: state.behind})) : "";
@@ -607,7 +614,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       <div class="wv-meta">
         ${currentWorktree ? `<label class="wv-worktree-picker"><span>worktree</span>
           <select data-wv-worktree aria-label="${label("switchWorktree")}" title="${html(worktreeLabel(currentWorktree))}">
-            ${worktrees.map(item => `<option value="${html(item.id)}" ${item === currentWorktree ? "selected" : ""} ${item.unavailable ? "disabled" : ""}>${html(worktreeLabel(item))}</option>`).join("")}
+            ${worktrees.map(item => `<option value="${html(item.id)}" title="${html(item.path || "")}" ${item === currentWorktree ? "selected" : ""} ${item.unavailable ? "disabled" : ""}>${html(worktreeLabel(item))}</option>`).join("")}
           </select></label>` : ""}
         ${repositories.length > 0 ? `<select data-wv-repo aria-label="${label("repository")}" title="${html(currentRepository ? repositoryLabel(currentRepository) : label("repository"))}">
           ${repositories.map(item => `<option value="${html(item.id)}" ${item.id === repo ? "selected" : ""}>${html(repositoryLabel(item))}</option>`).join("")}

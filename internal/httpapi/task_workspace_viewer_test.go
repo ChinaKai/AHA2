@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -88,6 +89,126 @@ func TestTaskWorkspaceViewerHTTP(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNotFound {
 		t.Fatalf("missing worktree: HTTP %d", response.StatusCode)
+	}
+}
+
+func TestTaskWorkspaceViewerWorktreeListHTTP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Git fixture uses a POSIX script")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is unavailable")
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), realGit, append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid"}, args...)...)
+		cmd.Dir = dir
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	fixture := newTaskDetailFixture(t, false)
+	item, err := fixture.database.Workspace(t.Context(), fixture.task.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(item.RootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(root, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(root, "readme.txt"), []byte("root\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(root, "add", ".")
+	runGit(root, "commit", "-m", "root")
+	head := runGit(root, "rev-parse", "HEAD")
+
+	const outsideSlug = "task_0123456789abcdef"
+	outside := filepath.Join(t.TempDir(), outsideSlug)
+	runGit(root, "worktree", "add", "-b", "aha/"+outsideSlug, outside)
+	if err := os.WriteFile(filepath.Join(outside, "readme.txt"), []byte("outside worktree\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "task_deadbeefdeadbeef")
+	runGit(root, "worktree", "add", "-b", "aha/task_deadbeefdeadbeef", missing)
+	if err := os.RemoveAll(missing); err != nil {
+		t.Fatal(err)
+	}
+	strange := t.TempDir()
+
+	gitBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(gitBin, "git"), []byte(`#!/bin/sh
+case " $* " in
+  *" worktree list --porcelain -z "*)
+    [ "$AHA_TEST_VIEWER_FAILURE" = "list" ] && exit 1
+    printf 'worktree %s\000HEAD %s\000branch refs/heads/main\000\000' "$AHA_TEST_VIEWER_MAIN" "$AHA_TEST_VIEWER_HEAD"
+    printf 'worktree %s\000branch refs/heads/aha/%s\000\000' "$AHA_TEST_VIEWER_OUTSIDE" "$AHA_TEST_VIEWER_OUTSIDE_SLUG"
+    printf 'worktree %s\000branch refs/heads/aha/task_deadbeefdeadbeef\000\000' "$AHA_TEST_VIEWER_MISSING"
+    printf 'worktree %s\000branch refs/heads/strange\000\000' "$AHA_TEST_VIEWER_STRANGE"
+    ;;
+  *" rev-parse --path-format=absolute --git-common-dir "*)
+    [ "$AHA_TEST_VIEWER_FAILURE" = "paths" ] && exit 1
+    printf '%s\n' "$AHA_TEST_VIEWER_COMMON_DIR"
+    ;;
+  *) exec "$AHA_TEST_VIEWER_REAL_GIT" "$@" ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", gitBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AHA_TEST_VIEWER_MAIN", root)
+	t.Setenv("AHA_TEST_VIEWER_HEAD", head)
+	t.Setenv("AHA_TEST_VIEWER_OUTSIDE", outside)
+	t.Setenv("AHA_TEST_VIEWER_OUTSIDE_SLUG", outsideSlug)
+	t.Setenv("AHA_TEST_VIEWER_MISSING", missing)
+	t.Setenv("AHA_TEST_VIEWER_STRANGE", strange)
+	t.Setenv("AHA_TEST_VIEWER_COMMON_DIR", filepath.Join(root, ".git"))
+	t.Setenv("AHA_TEST_VIEWER_REAL_GIT", realGit)
+
+	base := fixture.server.URL + "/api/v1/tasks/" + fixture.task.ID + "/workspace/"
+	response := requestJSON(t, fixture.client, http.MethodGet, base+"state", nil, "")
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("state: HTTP %d %s (%v)", response.StatusCode, body, err)
+	}
+	for _, want := range []string{`"outsideRoot":true`, `"taskSlug":"` + outsideSlug + `"`, filepath.Base(missing), `"missing"`} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("state is missing %s: %s", want, body)
+		}
+	}
+	if strings.Contains(string(body), strange) {
+		t.Fatalf("state includes a path that is not a worktree: %s", body)
+	}
+
+	outsideID := fmt.Sprintf("%x", sha256.Sum256([]byte(outside)))
+	missingID := fmt.Sprintf("%x", sha256.Sum256([]byte(missing)))
+	strangeID := fmt.Sprintf("%x", sha256.Sum256([]byte(strange)))
+	for _, tc := range []struct {
+		name, failure, id string
+		status            int
+		code              string
+	}{
+		{"outside worktree", "", outsideID, 200, "outside worktree"},
+		{"unknown ID", "", strings.Repeat("f", 64), 400, "workspace_viewer_invalid_worktree"},
+		{"missing worktree", "", missingID, 404, "workspace_viewer_worktree_unavailable"},
+		{"not a worktree", "", strangeID, 400, "workspace_viewer_invalid_worktree"},
+		{"failed enumeration", "list", outsideID, 503, "workspace_viewer_git_failed"},
+		{"failed validation", "paths", outsideID, 503, "workspace_viewer_git_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AHA_TEST_VIEWER_FAILURE", tc.failure)
+			response := requestJSON(t, fixture.client, http.MethodGet, base+"file?path=readme.txt&worktree="+tc.id, nil, "")
+			defer response.Body.Close()
+			data, err := io.ReadAll(response.Body)
+			if err != nil || response.StatusCode != tc.status || !strings.Contains(string(data), tc.code) {
+				t.Fatalf("HTTP %d %s (%v), want %d %s", response.StatusCode, data, err, tc.status, tc.code)
+			}
+		})
 	}
 }
 
