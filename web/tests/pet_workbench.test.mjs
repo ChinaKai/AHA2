@@ -1735,7 +1735,7 @@ test("corrections show the three states, newest first, and an empty or failed re
     {at: "2026-11-10T01:00:00Z", title: "", owner_note: "太早", state: "expired"},
     {at: "0001-01-01T00:00:00Z", title: "怪状态", owner_note: "x", state: "weird"},
   ], options);
-  const rows = [...html.matchAll(/<tr class="pet-record-correction">[\s\S]*?<\/tr>/g)];
+  const rows = [...html.matchAll(/<tr role="row" class="pet-record-correction">[\s\S]*?<\/tr>/g)];
   assert.deepEqual(rows.map(row => row[0].match(/data-level="(\w+)"/)[1]), ["open", "absorbed", "expired", "open"]);
   assert.match(rows[0][0], /data-i18n-ignore>删除 &lt;X&gt;/);
   assert.match(rows[0][0], /data-i18n-ignore>留着 &lt;对比&gt;/);
@@ -2105,14 +2105,14 @@ test("recent activity honors explicit state, escapes titles and preserves the ta
     ];
     const options = deskOptions(i18n, {recent, recent_total: 5});
     const html = renderPetRecords([], [], {translate: i18n.t, emptyCore: "Empty", emptyWorklog: "Empty", tasks: options});
-    const rows = [...html.matchAll(/<tr>\s*<th scope="row"[\s\S]*?<\/tr>/g)].map(match => match[0]);
+    const rows = [...html.matchAll(/<tr role="row">\s*<th scope="row"[\s\S]*?<\/tr>/g)].map(match => match[0]);
     assert.equal(rows.length, 3);
     assert.match(html, /data-pet-record-group="tasks" aria-current="page">\s*<span>Recent activity<\/span><small data-pet-record-count="tasks">5/);
-    assert.match(html, /<table class="pet-record-table pet-recent-table">/);
+    assert.match(html, /<table class="pet-record-table pet-recent-table pet-mobile-table" role="table">/);
     assert.doesNotMatch(html, /<img>|pet-follow-list|Restore|Resume|[一-鿿]/u);
-    assert.match(rows[0], /data-i18n-ignore>task-1 · &lt;img&gt;[\s\S]+<td>Following<\/td>[\s\S]+data-pet-watch-unfollow[\s\S]+data-pet-watch-ignore="true"/);
-    assert.match(rows[1], /<td>Not following<\/td>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="true"/);
-    assert.match(rows[2], /<td>Ignored<\/td>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="false"/);
+    assert.match(rows[0], /data-i18n-ignore>task-1 · &lt;img&gt;[\s\S]+pet-mobile-cell-value">Following<\/div>[\s\S]+data-pet-watch-unfollow[\s\S]+data-pet-watch-ignore="true"/);
+    assert.match(rows[1], /pet-mobile-cell-value">Not following<\/div>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="true"/);
+    assert.match(rows[2], /pet-mobile-cell-value">Ignored<\/div>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="false"/);
   } finally {
     i18n.applyLocale("zh-CN");
   }

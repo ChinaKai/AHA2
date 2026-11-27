@@ -1237,15 +1237,22 @@ function progressText(text: string | undefined, className = ""): string {
   return text ? `<span class="${className}" title="${escapeHTML(text)}" data-i18n-ignore>${escapeHTML(text)}</span>` : "—";
 }
 
+function mobileTableHead(labels: string[]): string {
+  return `<thead role="rowgroup"><tr role="row">${labels.map(label => `<th scope="col">${escapeHTML(label)}</th>`).join("")}</tr></thead>`;
+}
+
+function mobileTableCell(label: string, html: string): string {
+  return `<td role="cell"><span class="pet-mobile-cell-label" aria-hidden="true">${escapeHTML(label)}</span><div class="pet-mobile-cell-value">${html}</div></td>`;
+}
+
 function progressLineTable(lines: NonNullable<PetDeskProgress["lines"]>): string {
   const ordered = [...lines].sort((a, b) => Number(b.owner === "owner") - Number(a.owner === "owner"));
-  const heads = (["stream", "owner", "step", "blocker", "plan"] as const)
-    .map(key => `<th scope="col">${escapeHTML(progressCopy(key))}</th>`).join("");
-  return `<table class="pet-progress-lines"><colgroup><col><col><col><col><col></colgroup><thead><tr>${heads}</tr></thead><tbody>
-    ${ordered.map(line => `<tr${line.owner === "owner" ? ' class="pet-progress-owner"' : ""}>
-      <th scope="row">${progressText(line.title, "pet-progress-clamp")}</th>
-      <td>${line.owner === "other" && line.who ? progressText(line.who, "pet-progress-clamp") : escapeHTML(progressCopy(line.owner === "owner" ? "you" : line.owner === "self" ? "self" : "other"))}</td>
-      ${[line.step, line.blocker, line.plan].map(value => `<td>${progressText(value, "pet-progress-clamp")}</td>`).join("")}
+  const labels = (["stream", "owner", "step", "blocker", "plan"] as const).map(key => progressCopy(key));
+  return `<table class="pet-progress-lines pet-mobile-table" role="table"><colgroup><col><col><col><col><col></colgroup>${mobileTableHead(labels)}<tbody role="rowgroup">
+    ${ordered.map(line => `<tr role="row"${line.owner === "owner" ? ' class="pet-progress-owner"' : ""}>
+      <th scope="row" role="rowheader">${progressText(line.title, "pet-progress-clamp")}</th>
+      ${mobileTableCell(labels[1], line.owner === "other" && line.who ? progressText(line.who, "pet-progress-clamp") : escapeHTML(progressCopy(line.owner === "owner" ? "you" : line.owner === "self" ? "self" : "other")))}
+      ${[line.step, line.blocker, line.plan].map((value, index) => mobileTableCell(labels[index + 2], progressText(value, "pet-progress-clamp"))).join("")}
     </tr>`).join("")}</tbody></table>`;
 }
 
@@ -1505,26 +1512,27 @@ export function petRecordInsightCounts(insights: PetInsights | null | undefined)
 
 function renderRecentActivity(options: PetOverviewOptions): string {
   const translate = petRecordsText(options.translate);
-  const label = (key: string) => escapeHTML(translate("petWorkbench.records." + key));
   const rows = deskList<PetDeskRecent>(options.desk?.recent);
   if (!rows.length) return `<p class="field-help">${escapeHTML(deskCopy("emptyRecent"))}</p>`;
   const watches = new Map(options.watches?.map(row => [row.task_id, petWatchState(row)]));
-  return `<table class="pet-record-table pet-recent-table">
-    <thead><tr>${["recentTask", "state", "recentAt", "recentWatch", "recentActions"].map(key => `<th scope="col">${label(key)}</th>`).join("")}</tr></thead>
-    <tbody>${rows.map(item => {
+  const labels = ["recentTask", "state", "recentAt", "recentWatch", "recentActions"]
+    .map(key => translate("petWorkbench.records." + key));
+  return `<table class="pet-record-table pet-recent-table pet-mobile-table" role="table">
+    ${mobileTableHead(labels)}
+    <tbody role="rowgroup">${rows.map(item => {
       const id = escapeHTML(item.task_id);
       const state = item.state ?? watches.get(item.task_id) ?? petWatchState(item);
       const terminal = petWatchTerminal(item.status);
       const title = `${item.task_code || item.task_id} · ${item.title || item.task_id}`;
-      return `<tr>
-        <th scope="row"><button type="button" class="pet-watch-row-main" data-pet-task-lifecycle="${id}">${deskText(title)}</button></th>
-        <td>${deskText(overviewStatusLabel(item.status, options))}</td>
-        <td><time datetime="${escapeHTML(item.last_active)}" data-i18n-ignore>${escapeHTML(options.formatTime(item.last_active))}</time></td>
-        <td>${escapeHTML(watchCopy(state))}</td>
-        <td><div class="pet-watch-row-actions">
+      return `<tr role="row">
+        <th scope="row" role="rowheader"><button type="button" class="pet-watch-row-main" data-pet-task-lifecycle="${id}">${deskText(title)}</button></th>
+        ${mobileTableCell(labels[1], deskText(overviewStatusLabel(item.status, options)))}
+        ${mobileTableCell(labels[2], `<time datetime="${escapeHTML(item.last_active)}" data-i18n-ignore>${escapeHTML(options.formatTime(item.last_active))}</time>`)}
+        ${mobileTableCell(labels[3], escapeHTML(watchCopy(state)))}
+        ${mobileTableCell(labels[4], `<div class="pet-watch-row-actions">
           <button type="button" data-pet-overview-task="${id}">${escapeHTML(options.translate("petWorkbench.openTask"))}</button>
           ${terminal && state === "unfollowed" ? "" : watchActionButtons(item.task_id, state, options.translate)}
-        </div></td>
+        </div>`)}
       </tr>`;
     }).join("")}</tbody></table>
     ${deskTruncated(deskTotal(options.desk?.recent_total, rows.length), rows.length, options.translate)}`;
@@ -1757,8 +1765,9 @@ export interface PetApprovalHistoryOptions {
 }
 
 function recordTable(heads: string[], rows: string[], className = ""): string {
-  return `<table class="pet-record-table ${className}"><thead><tr>${heads.map(head => `<th scope="col">${escapeHTML(head)}</th>`).join("")}</tr></thead>
-    <tbody>${rows.join("")}</tbody></table>`;
+  const variant = className ? ` ${className}` : "";
+  return `<table class="pet-record-table${variant} pet-mobile-table" role="table">${mobileTableHead(heads)}
+    <tbody role="rowgroup">${rows.join("")}</tbody></table>`;
 }
 
 export function renderPetApprovalHistory(items: PetApproval[], options: PetApprovalHistoryOptions & {formatTime?: FormatTime}): string {
@@ -1772,13 +1781,14 @@ export function renderPetApprovalHistory(items: PetApproval[], options: PetAppro
     const duration = pending ? petApprovalWaitingText(item, options.now, translate) :
       petApprovalResolvedTime(item.resolved_at) !== undefined && minutes !== null ? petApprovalDurationText(minutes, translate) : "";
     const decision = item.decision_reason || (item.kind === "owner_decision" && item.status === "approved" ? item.resolution : undefined);
-    return `<tr data-pet-record-approval-row>
-      <td>${deskText(options.formatTime?.(item.created_at) ?? item.created_at)}</td>
-      <th scope="row"><button type="button" data-pet-approval-open="${escapeHTML(item.id)}">${deskText(item.title)}</button></th>
-      <td>${escapeHTML(petApprovalKindLabel(item.kind, translate))}</td>
-      <td>${item.risk ? `<span class="pet-record-tag" data-level="${escapeHTML(item.risk)}">${escapeHTML(petApprovalRiskLabel(item.risk, translate))}</span>` : "—"}</td>
-      <td><span class="pet-record-tag" data-level="${escapeHTML(item.status)}">${escapeHTML(petApprovalStatusLabel(item.status, translate))}</span></td>
-      <td>${escapeHTML(duration || "—")}</td><td>${decision ? deskText(decision) : "—"}</td>
+    return `<tr role="row" data-pet-record-approval-row>
+      ${mobileTableCell(heads[0], deskText(options.formatTime?.(item.created_at) ?? item.created_at))}
+      <th scope="row" role="rowheader"><button type="button" data-pet-approval-open="${escapeHTML(item.id)}">${deskText(item.title)}</button></th>
+      ${mobileTableCell(heads[2], escapeHTML(petApprovalKindLabel(item.kind, translate)))}
+      ${mobileTableCell(heads[3], item.risk ? `<span class="pet-record-tag" data-level="${escapeHTML(item.risk)}">${escapeHTML(petApprovalRiskLabel(item.risk, translate))}</span>` : "—")}
+      ${mobileTableCell(heads[4], `<span class="pet-record-tag" data-level="${escapeHTML(item.status)}">${escapeHTML(petApprovalStatusLabel(item.status, translate))}</span>`)}
+      ${mobileTableCell(heads[5], escapeHTML(duration || "—"))}
+      ${mobileTableCell(heads[6], decision ? deskText(decision) : "—")}
     </tr>`;
   }), "pet-record-approval-table");
 }
@@ -1807,11 +1817,11 @@ export function renderPetCorrectionHistory(records: PetCorrectionRecord[] | null
   return recordTable(heads, rows.map(item => {
     const state = PET_CORRECTION_STATES.includes(item.state) ? item.state : "open";
     const title = textValue(item.title);
-    return `<tr class="pet-record-correction">
-      <td>${petDeskElapsedMinutes(item.at, Date.now()) !== null ? deskText(options.formatTime(item.at)) : "—"}</td>
-      <th scope="row">${title ? deskText(title) : escapeHTML(translate("petWorkbench.desk.untitled"))}</th>
-      <td>${deskText(textValue(item.owner_note))}</td>
-      <td><span class="pet-record-tag pet-record-correction-state" data-level="${state}">${escapeHTML(translate(`petWorkbench.records.correctionState.${state}`))}</span></td>
+    return `<tr role="row" class="pet-record-correction">
+      ${mobileTableCell(heads[0], petDeskElapsedMinutes(item.at, Date.now()) !== null ? deskText(options.formatTime(item.at)) : "—")}
+      <th scope="row" role="rowheader">${title ? deskText(title) : escapeHTML(translate("petWorkbench.desk.untitled"))}</th>
+      ${mobileTableCell(heads[2], deskText(textValue(item.owner_note)))}
+      ${mobileTableCell(heads[3], `<span class="pet-record-tag pet-record-correction-state" data-level="${state}">${escapeHTML(translate(`petWorkbench.records.correctionState.${state}`))}</span>`)}
     </tr>`;
   }));
 }

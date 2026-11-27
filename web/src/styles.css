@@ -4441,6 +4441,38 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   .pet-record-tag { overflow-wrap: anywhere; }
 }
 
+.pet-mobile-cell-label { display: none; }
+.pet-mobile-cell-value { display: contents; }
+
+@container ui-viewport (max-width: 1099px) {
+  .pet-workbench-page[data-pet-workbench-active] > .page-head { display: grid; gap: var(--space-2); }
+  .pet-record-toc { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
+  .pet-record-toc button, .pet-record-document > header > *, .pet-ledger-entry > * { min-width: 0; overflow-wrap: anywhere; }
+  .pet-record-document > header, .pet-ledger-entry > :is(div, footer), .assistant-settings-inline .assistant-settings-foot { flex-wrap: wrap; }
+
+  .pet-mobile-table { display: block; min-width: 0; }
+  .pet-mobile-table > colgroup { display: none; }
+  .pet-mobile-table > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .pet-mobile-table > tbody { display: grid; gap: var(--space-2); }
+  .pet-mobile-table > tbody > tr {
+    display: grid;
+    min-width: 0;
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-control);
+    padding: var(--space-2);
+  }
+  .pet-mobile-table tbody > tr > :is(th, td) { width: auto; min-width: 0; padding: var(--space-1); border: 0; box-shadow: none; }
+  .pet-mobile-table tbody > tr > th { grid-row: 1; font-weight: 700; overflow-wrap: anywhere; }
+  .pet-mobile-table tbody > tr > td { display: grid; grid-template-columns: minmax(4.5em, 27%) minmax(0, 1fr); gap: var(--space-2); }
+  .pet-mobile-table .pet-mobile-cell-label { display: block; color: var(--color-text-muted); font-size: var(--font-size-12); }
+  .pet-mobile-table .pet-mobile-cell-value { display: block; min-width: 0; overflow-wrap: anywhere; }
+  .pet-progress-lines .pet-progress-clamp { display: block; overflow: visible; }
+
+  .pet-progress-desk .pet-desk-item-actions { padding-inline-start: 0; flex-wrap: wrap; }
+  :is(.pet-progress-approvals, .pet-progress-linked) .pet-desk-item { flex-wrap: wrap; }
+  :is(.pet-progress-approvals, .pet-progress-linked) .pet-desk-item-body { flex-basis: 100%; }
+}
+
 @container ui-viewport (max-width: 1199px) {
   .pet-workbench-settings .assistant-settings-foot { padding-inline-end: var(--space-7); }
 }
