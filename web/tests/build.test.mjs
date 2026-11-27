@@ -4064,8 +4064,8 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // next 256-byte boundary.
   // task-813 step five adds the progress table's shared styles and a little
   // state-card and workbench wiring. On 9f99439 the masked level-5 build is
-  // 230,637 JS + 59,005 CSS = 289,642; after the table it is 230,904 JS +
-  // 60,254 CSS = 291,158. Ceil to the next 256-byte boundary.
+  // 230,637 JS + 59,005 CSS = 289,642; after the table it is 230,906 JS +
+  // 60,254 CSS = 291,160. Ceil to the next 256-byte boundary.
   const FIRST_SCREEN_GZIP_BUDGET = 291328;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

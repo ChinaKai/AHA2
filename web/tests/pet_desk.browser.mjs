@@ -1641,7 +1641,16 @@ try {
   assert.deepEqual(await untranslated(progress), []);
   await progress.keyboard.press("Escape");
   const standalone = progress.locator("#pet-desk-needs");
+  const repaintProgress = async () => {
+    await progress.evaluate(() => {
+      document.querySelector("#pet-progress-table").dataset.progressProbe = "old";
+      window.__emit("task_status_changed");
+    });
+    await progress.waitForFunction(() => !document.querySelector("#pet-progress-table[data-progress-probe]"));
+  };
   await standalone.locator("[data-pet-desk-approve]").click();
+  await repaintProgress();
+  assert.equal(await standalone.locator("[data-pet-desk-confirm-yes]:focus").count(), 1);
   await standalone.locator("[data-pet-desk-confirm-yes]").click();
   await progress.waitForFunction(() => window.__resolves.some(row => row.decision === "approve"));
   await standalone.locator("[data-pet-desk-reject]").click();
@@ -1659,6 +1668,8 @@ try {
   await standalone.locator("[data-pet-desk-reject-confirm]").click();
   await progress.waitForFunction(() => window.__resolves.some(row => row.decision === "reject" && row.note === "wait for owner input"));
   await progress.locator('[data-pet-desk-continue="t-790"]').click();
+  await repaintProgress();
+  assert.equal(await progress.locator('[data-pet-desk-send="t-790"]:focus').count(), 1);
   await progress.locator('[data-pet-desk-send="t-790"]').click();
   await progress.waitForFunction(() => window.__continueWrites.length === 1);
   await progress.locator('[data-pet-desk-stalled="t-790"]').waitFor({state:"detached"});

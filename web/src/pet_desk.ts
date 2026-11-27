@@ -1704,7 +1704,7 @@ export interface PetDeskDecisionOptions {
   clearTimer?: (handle: unknown) => void;
 }
 
-export interface PetDeskDecisionState {
+interface PetDeskRejectDraft {
   approvalID: string;
   reason: string;
   selectionStart: number | null;
@@ -1712,10 +1712,21 @@ export interface PetDeskDecisionState {
   focused: boolean;
 }
 
+interface PetDeskApprovalConfirmation {
+  approvalID: string;
+  expiresAt: number;
+  focused: "yes" | "no" | "";
+}
+
+export interface PetDeskDecisionState {
+  rejection?: PetDeskRejectDraft;
+  confirmation?: PetDeskApprovalConfirmation;
+}
+
 export interface PetDeskDecisions {
   /** Wire the controls of a freshly painted overview. */
   bind: () => void;
-  /** The open reject form, if any, so a repaint can put it back. */
+  /** Inline decision state that a repaint must retain. */
   capture: () => PetDeskDecisionState | null;
   restore: (state: PetDeskDecisionState) => void;
 }
@@ -1733,6 +1744,7 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
   const clearTimer = options.clearTimer ?? ((handle: unknown) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
   const root = options.root;
   let confirmTimer: unknown = null;
+  let confirmation: {approvalID: string; expiresAt: number} | undefined;
   const busy = new Set<string>();
 
   const row = (id: string) => root.querySelector<HTMLElement>(`[data-pet-desk-approval="${CSS.escape(id)}"]`);
@@ -1773,6 +1785,7 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
   const foldConfirm = () => {
     if (confirmTimer !== null) clearTimer(confirmTimer);
     confirmTimer = null;
+    confirmation = undefined;
     root.querySelectorAll<HTMLElement>(".pet-desk-confirm").forEach(node => {
       const id = node.dataset.petDeskConfirmFor || "";
       node.remove();
@@ -1782,10 +1795,11 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
     });
   };
 
-  const askConfirm = (button: HTMLButtonElement, id: string) => {
+  const askConfirm = (button: HTMLButtonElement, id: string, expiresAt = Date.now() + PET_DESK_CONFIRM_MS, focus = "yes") => {
     foldConfirm();
     const actions = button.closest(".pet-desk-item-actions");
-    if (!actions) return;
+    if (!actions || expiresAt <= Date.now()) return;
+    confirmation = {approvalID: id, expiresAt};
     actions.querySelectorAll<HTMLElement>("[data-pet-desk-approve], [data-pet-desk-reject]").forEach(other => { other.hidden = true; });
     const holder = document.createElement("span");
     holder.className = "pet-desk-confirm";
@@ -1801,8 +1815,8 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
       foldConfirm();
       row(id)?.querySelector<HTMLElement>("[data-pet-desk-approve]")?.focus();
     });
-    holder.querySelector<HTMLButtonElement>("[data-pet-desk-confirm-yes]")?.focus();
-    confirmTimer = setTimer(foldConfirm, PET_DESK_CONFIRM_MS);
+    if (focus) holder.querySelector<HTMLButtonElement>(`[data-pet-desk-confirm-${focus}]`)?.focus({preventScroll: true});
+    confirmTimer = setTimer(foldConfirm, Math.max(0, expiresAt - Date.now()));
   };
 
   const closeReject = (id: string, focusButton = true) => {
@@ -1848,7 +1862,7 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
 
   return {
     bind() {
-      confirmTimer = null;
+      foldConfirm();
       root.querySelectorAll<HTMLButtonElement>("[data-pet-desk-approve]").forEach(button => button.addEventListener("click", () => {
         const id = button.dataset.petDeskApprove || "";
         if (!id || busy.has(id)) return;
@@ -1864,22 +1878,33 @@ export function createPetDeskDecisions(options: PetDeskDecisionOptions): PetDesk
     capture() {
       const form = root.querySelector<HTMLElement>("[data-pet-desk-reject-form]");
       const input = form?.querySelector<HTMLInputElement>("[data-pet-desk-reject-reason]");
-      if (!form || !input) return null;
-      return {
-        approvalID: form.dataset.petDeskRejectForm || "", reason: input.value,
-        selectionStart: input.selectionStart, selectionEnd: input.selectionEnd,
-        focused: document.activeElement === input,
-      };
+      const active = root.contains(document.activeElement) ? document.activeElement : null;
+      if (!confirmation && (!form || !input)) return null;
+      const state: PetDeskDecisionState = {};
+      if (form && input) {
+        state.rejection = {approvalID: form.dataset.petDeskRejectForm || "", reason: input.value,
+          selectionStart: input.selectionStart, selectionEnd: input.selectionEnd, focused: active === input};
+      }
+      if (confirmation) {
+        state.confirmation = {...confirmation, focused: active?.hasAttribute("data-pet-desk-confirm-yes") ? "yes" :
+          active?.hasAttribute("data-pet-desk-confirm-no") ? "no" : ""};
+      }
+      return state;
     },
     restore(state) {
-      const title = row(state.approvalID)?.querySelector<HTMLElement>("[data-pet-desk-reject]")?.dataset.petDeskTitle;
-      // The approval left the list (resolved elsewhere): nothing to restore.
-      if (title === undefined) return;
-      const input = openReject(state.approvalID, title, state.reason);
-      if (!input) return;
-      if (state.focused) {
-        input.focus({preventScroll: true});
-        if (state.selectionStart !== null) input.setSelectionRange(state.selectionStart, state.selectionEnd ?? state.selectionStart);
+      if (state.rejection) {
+        const {approvalID, reason, selectionStart, selectionEnd, focused} = state.rejection;
+        const title = row(approvalID)?.querySelector<HTMLElement>("[data-pet-desk-reject]")?.dataset.petDeskTitle;
+        const input = title === undefined ? null : openReject(approvalID, title, reason);
+        if (input && focused) {
+          input.focus({preventScroll: true});
+          if (selectionStart !== null) input.setSelectionRange(selectionStart, selectionEnd ?? selectionStart);
+        }
+      }
+      if (state.confirmation) {
+        const {approvalID, expiresAt, focused} = state.confirmation;
+        const button = row(approvalID)?.querySelector<HTMLButtonElement>("[data-pet-desk-approve][data-pet-desk-confirm]");
+        if (button && !busy.has(approvalID)) askConfirm(button, approvalID, expiresAt, focused);
       }
     },
   };

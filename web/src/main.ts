@@ -10108,7 +10108,7 @@ async function bindPetWorkbenchPage(): Promise<void> {
     const saved = module.capturePetDeskState(body);
     const inline = captureInlineDecision();
     renderTab();
-    module.restorePetDeskState(body, saved, inline === null);
+    module.restorePetDeskState(body, saved, true);
     if (inline) restoreInlineDecision(inline);
   };
   // The inline approve/reject controls on the overview (from the chunk).
