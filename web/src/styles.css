@@ -1243,9 +1243,9 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .markdown-body blockquote { margin: 8px 0; padding: 2px 0 2px 10px; border-left: 3px solid #cbd5e1; color: #526071; }
 .markdown-body blockquote > :last-child { margin-bottom: 0; }
 .markdown-body pre { max-width: 100%; margin: 8px 0; overflow: auto; padding: 9px 10px; border-radius: 4px; background: #171a20; color: #e8edf4; font: 10px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
-.markdown-body code { padding: 1px 4px; border-radius: 3px; background: #eef1f4; color: #334155; font: .92em/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.markdown-body code, .pet-ledger-entry code { padding: 1px 4px; border-radius: 3px; background: #eef1f4; color: #334155; font: .92em/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .markdown-body pre code { padding: 0; background: transparent; color: inherit; font: inherit; }
-.markdown-body a { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; }
+.markdown-body a, .pet-ledger-entry a { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; }
 .markdown-body img { display: block; max-width: min(100%,640px); max-height: 480px; margin: 8px 0; border-radius: 4px; object-fit: contain; }
 .markdown-table-wrap { max-width: 100%; margin: 8px 0; overflow-x: auto; }
 .markdown-body table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: .95em; }
@@ -3149,7 +3149,9 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
 .pet-ledger-entry > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--space-2); }
 .pet-ledger-state { border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); padding-inline: var(--space-2); font-size: var(--font-size-12); }
 .pet-ledger-state[data-ledger-state="waiting"] { background: var(--color-warning-soft); }
-.pet-ledger-state[data-ledger-state="blocked"] { background: var(--color-danger-soft); color: var(--color-danger-ink); }
+.pet-ledger-state:is([data-ledger-state="blocked"], [data-ledger-state="failed"]) { background: var(--color-danger-soft); color: var(--color-danger-ink); }
+.pet-ledger-state[data-ledger-state="doing"] { background: var(--color-accent-soft); color: var(--color-accent-ink); }
+.pet-ledger-state:is([data-ledger-state="done"], [data-ledger-state="closed"]) { background: var(--color-success-soft); color: var(--color-success-ink); }
 .pet-ledger-entry time, .pet-ledger-detail, .pet-ledger-empty { color: var(--color-text-muted); font-size: var(--font-size-12); }
 .pet-ledger-detail, .pet-ledger-empty { margin: 0; }
 .pet-desk-quote { color: var(--color-text-muted); }

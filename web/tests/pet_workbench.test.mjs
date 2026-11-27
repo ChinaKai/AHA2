@@ -1751,7 +1751,7 @@ test("ledger counts come from the server, largest first", async () => {
   const {renderPetLedgerCounts} = await import("../build/pet_desk.js");
   const i18n = await deskCatalog("zh-CN");
   assert.equal(renderPetLedgerCounts({name: "loops.md", counts: {waiting: 1, open: 3, "<x>": 2}, total: 6}, i18n.t),
-    '<span class="pet-record-ledger-counts"><span data-i18n-ignore>open</span> 3 · <span data-i18n-ignore>&lt;x&gt;</span> 2 · <span data-i18n-ignore>waiting</span> 1</span>');
+    '<span class="pet-record-ledger-counts">未闭环 3 · <span data-i18n-ignore>&lt;x&gt;</span> 2 · 等待 1</span>');
   assert.match(renderPetLedgerCounts({name: "agenda.md", counts: {}, total: 0}, i18n.t), /没有条目/);
   assert.equal(renderPetLedgerCounts(undefined, i18n.t), "", "no data, no counts");
 });
@@ -2286,6 +2286,77 @@ test("recent activity shows watch buttons only when a state can change", async (
       assert.match(html, /data-pet-overview-task="t-1"/);
       assert.doesNotMatch(html, /<button[^>]* disabled/);
     }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("ledger rows and counts use the same localized status vocabulary", async () => {
+  const {renderPetLedgerCounts} = await import("../build/pet_desk.js");
+  const states = [
+    ["open","open","未闭环","Open"], ["waiting","waiting","等待","Waiting"], ["blocked","blocked","卡住","Blocked"],
+    ["next","next","待推进","Next"], ["doing","doing","进行中","In progress"], ["in_progress","doing","进行中","In progress"],
+    ["failed","failed","失败","Failed"], ["done","done","已完成","Done"], ["completed","done","已完成","Done"],
+    ["closed","closed","已闭环","Closed"], ["cancelled","cancelled","已取消","Cancelled"], ["canceled","cancelled","已取消","Cancelled"],
+    ["已完成","done","已完成","Done"], ["已关闭","closed","已闭环","Closed"], ["已闭环","closed","已闭环","Closed"], ["已取消","cancelled","已取消","Cancelled"],
+  ];
+  const content = states.map(([state]) => "- " + state + " | Item").join("\n") + "\n- [Snoozed] | Deferred";
+  try {
+    for (const [locale,labelColumn] of [["zh-CN",2],["en-US",3]]) {
+      const i18n = await deskCatalog(locale);
+      const html = renderPetRecords([{name:"loops.md",content}],[],{group:"promises",translate:i18n.t,emptyCore:"Empty",emptyWorklog:"Empty"});
+      assert.deepEqual([...html.matchAll(/data-ledger-state="([^"]+)">([^<]+)</g)].map(match => match.slice(1)),states.map(state => [state[1],state[labelColumn]]));
+      assert.match(html, /class="pet-ledger-state" data-i18n-ignore>\[Snoozed\]</);
+      for (const [index,state] of states.entries()) {
+        const counts = renderPetLedgerCounts({name:"loops.md",counts:{[state[0]]:index+1},total:index+1},i18n.t);
+        assert.ok(counts.includes(state[labelColumn]+" "+(index+1)),counts);
+      }
+      const summary = renderPetLedgerCounts({name:"agenda.md",counts:{in_progress:2,doing:3,constructor:1,"<xx>":1},total:7},i18n.t);
+      assert.ok(summary.includes(states[4][labelColumn]+" 5"),summary);
+      assert.doesNotMatch(summary,/in_progress|doing/);
+      assert.match(summary, /data-i18n-ignore>constructor<\/span> 1/);
+      assert.match(summary, /data-i18n-ignore>&lt;xx&gt;<\/span> 1/);
+    }
+  } finally {
+    (await deskCatalog("zh-CN")).applyLocale("zh-CN");
+  }
+});
+
+test("ledger titles and details render safe inline Markdown in records and overview", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const row = "open | Ship **notes** | # Use `record_fault` beside *notes* [guide](https://example.com) [bad](javascript:alert(1)) [data](data:text/html,probe) <script>probe</script> <img src=x onerror=probe()>";
+    const htmls = [
+      renderPetRecords([{name:"loops.md",content:"- "+row}],[],{group:"promises",translate:i18n.t,emptyCore:"Empty",emptyWorklog:"Empty"}),
+      renderPetOverview(deskOptions(i18n,{progress:[],open_loops:[row],open_loops_total:1})),
+    ];
+    for (const html of htmls) {
+      const entry = html.match(/<li class="pet-ledger-entry">[\s\S]*?<\/li>/)?.[0] ?? "";
+      assert.match(entry, /<strong data-i18n-ignore>Ship <strong>notes<\/strong><\/strong>/);
+      assert.match(entry, /<code>record_fault<\/code> beside <em>notes<\/em> <a href="https:\/\/example.com"/);
+      assert.match(entry, /&lt;script&gt;probe&lt;\/script&gt;.*&lt;img src=x onerror=probe\(\)&gt;/);
+      assert.doesNotMatch(entry, /<(?:script|img|h[1-6]|ol|pre)\b|href="(?:javascript|data):/);
+    }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("record documents hide only a matching first level-one heading", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const date = "2026-11-27";
+    const render = content => renderPetRecords([], [{date,content}], {group:"worklog",translate:i18n.t,emptyCore:"Empty",emptyWorklog:"Empty"});
+    const raw = "\r\n \r\n  # 2026-11-27  # \r\n\r\n## Notes\r\n\r\n# 2026-11-27";
+    const html = render(raw);
+    assert.match(html, /<h4><span data-i18n-ignore>2026-11-27<\/span><\/h4>/);
+    assert.equal((html.match(/<h1>2026-11-27<\/h1>/g) || []).length,1,"only the first duplicate is hidden");
+    assert.match(html, /<h2>Notes<\/h2><h1>2026-11-27<\/h1>/);
+    assert.match(html, /data-pet-doc-source="&quot;\\r\\n \\r\\n  # 2026-11-27  # /);
+    assert.match(render("# Different"), /<h1>Different<\/h1>/);
+    assert.match(render("## "+date), /<h2>2026-11-27<\/h2>/);
+    assert.match(render("Intro\n\n# "+date), /<p>Intro<\/p><h1>2026-11-27<\/h1>/);
+    assert.match(render("    # "+date), /# 2026-11-27/);
   } finally {
     i18n.applyLocale("zh-CN");
   }

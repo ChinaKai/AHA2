@@ -6,7 +6,7 @@
 // which the shell needs before this chunk arrives.
 import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetKnowledgeHealth, PetKnowledgePending, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
 import {currentLocale} from "./i18n.js";
-import {renderMarkdown} from "./markdown.js";
+import {renderMarkdown, renderMarkdownInline} from "./markdown.js";
 import {petApprovalActivityTime, petApprovalResolvedTime, petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
 import type {PetRecordGroup} from "./pet_workbench.js";
 import {petWatchActionKeys} from "./ui_helpers.js";
@@ -798,17 +798,36 @@ export function parsePetLedgerLine(row: string): {status: string; title: string;
   return title ? {status, title, date, detail: detail.filter(Boolean).join(" · ")} : null;
 }
 
+const LEDGER_STATUS_KEYS = {
+  waiting: "ledgerWaiting", open: "ledgerOpen", blocked: "ledgerBlocked", next: "ledgerNext",
+  doing: "ledgerDoing", done: "ledgerDone", closed: "ledgerClosed", cancelled: "ledgerCancelled", failed: "ledgerFailed",
+} as const;
+
+const LEDGER_STATUS_ALIASES = {
+  in_progress: "doing", completed: "done", canceled: "cancelled",
+  已完成: "done", 已关闭: "closed", 已闭环: "closed", 已取消: "cancelled",
+} as const satisfies Record<string, keyof typeof LEDGER_STATUS_KEYS>;
+
+function petLedgerStatus(status: string): string {
+  const key = status.replace(/^\[+|\]+$/g, "").trim().toLowerCase();
+  if (Object.hasOwn(LEDGER_STATUS_ALIASES, key)) return LEDGER_STATUS_ALIASES[key as keyof typeof LEDGER_STATUS_ALIASES];
+  return Object.hasOwn(LEDGER_STATUS_KEYS, key) ? key : status;
+}
+
+function renderPetLedgerStatus(status: string, chip = false): string {
+  if (Object.hasOwn(LEDGER_STATUS_KEYS, status)) {
+    const label = escapeHTML(deskCopy(LEDGER_STATUS_KEYS[status as keyof typeof LEDGER_STATUS_KEYS]));
+    return chip ? `<span class="pet-ledger-state" data-ledger-state="${status}">${label}</span>` : label;
+  }
+  return status ? deskText(status, "span", chip ? "pet-ledger-state" : "") : "";
+}
+
 function renderPetLedgerLine(row: string): string {
   const fields = parsePetLedgerLine(row);
   if (!fields) return deskText(row, "li");
-  const status = fields.status.replace(/^\[|\]$/g, "").toLowerCase();
-  const keys = {waiting: "ledgerWaiting", open: "ledgerOpen", blocked: "ledgerBlocked", next: "ledgerNext"} as const;
-  const known = Object.hasOwn(keys, status) ? keys[status as keyof typeof keys] : undefined;
-  const chip = known
-    ? `<span class="pet-ledger-state" data-ledger-state="${status}">${escapeHTML(deskCopy(known))}</span>`
-    : fields.status ? deskText(fields.status, "span", "pet-ledger-state") : "";
-  return `<li class="pet-ledger-entry"><div>${chip}${deskText(fields.title, "strong")}${fields.date ? `<time datetime="${escapeHTML(fields.date)}" data-i18n-ignore>${escapeHTML(fields.date)}</time>` : ""}</div>
-    ${fields.detail ? deskText(fields.detail, "p", "pet-ledger-detail") : ""}</li>`;
+  const chip = renderPetLedgerStatus(petLedgerStatus(fields.status), true);
+  return `<li class="pet-ledger-entry"><div>${chip}<strong data-i18n-ignore>${renderMarkdownInline(fields.title)}</strong>${fields.date ? `<time datetime="${escapeHTML(fields.date)}" data-i18n-ignore>${escapeHTML(fields.date)}</time>` : ""}</div>
+    ${fields.detail ? `<p class="pet-ledger-detail" data-i18n-ignore>${renderMarkdownInline(fields.detail)}</p>` : ""}</li>`;
 }
 
 function renderDeskPetSide(desk: PetDesk, translate: Translate, sweep = ""): string {
@@ -852,6 +871,7 @@ export const PET_DESK_COPY = {
   "zh-CN": {expand: "展开", collapse: "收起", emptyUnfollowed: "没有未关注的任务。", updatedAt: "更新于 {time}", updateFailed: "刷新失败，稍后会再试；显示的是 {time} 的数据",
     lastInspection: "上次巡检", lastPetReply: "宠物上次回复", noLedgerLoops: "没有未闭环的事", noLedgerCorrections: "没有待消化的纠正", noLedgerAgenda: "没有议程",
     ledgerWaiting: "等待", ledgerOpen: "未闭环", ledgerBlocked: "卡住", ledgerNext: "待推进",
+    ledgerDoing: "进行中", ledgerDone: "已完成", ledgerClosed: "已闭环", ledgerCancelled: "已取消", ledgerFailed: "失败",
     insightActions: "宠物自己办了", insightAsked: "提给你", insightCorrections: "你纠正了", insightWakes: "被唤醒",
     insightNoop: "其中 {count} 次没有要推进的事",
     stalled: "停着没人推", stalledCount: "{count} 个停着", continueTask: "让它继续", send: "发送", sending: "发送中…", sent: "已发送继续消息",
@@ -867,6 +887,7 @@ export const PET_DESK_COPY = {
   "en-US": {expand: "Expand", collapse: "Collapse", emptyUnfollowed: "No unfollowed tasks.", updatedAt: "Updated {time}", updateFailed: "Refresh failed, will retry; showing data from {time}",
     lastInspection: "Last check", lastPetReply: "Last pet reply", noLedgerLoops: "No open loops", noLedgerCorrections: "No pending corrections", noLedgerAgenda: "No agenda items",
     ledgerWaiting: "Waiting", ledgerOpen: "Open", ledgerBlocked: "Blocked", ledgerNext: "Next",
+    ledgerDoing: "In progress", ledgerDone: "Done", ledgerClosed: "Closed", ledgerCancelled: "Cancelled", ledgerFailed: "Failed",
     insightActions: "Handled by the pet", insightAsked: "Put to you", insightCorrections: "Your corrections", insightWakes: "Wake-ups",
     insightNoop: "{count} with nothing to move",
     stalled: "Stalled", stalledCount: "{count} stalled", continueTask: "Ask to continue", send: "Send", sending: "Sending…", sent: "Continue message sent",
@@ -1389,12 +1410,20 @@ export function bindPetRecordLedger(root: ParentNode, translate: Translate): () 
   return () => observer.disconnect();
 }
 
+function recordDocumentPreview(name: string, content: string): string {
+  const lines = content.split(/\r\n?|\n/);
+  const first = lines.findIndex(line => line.trim());
+  const heading = lines[first]?.match(/^ {0,3}#[ \t]+(.*)$/)?.[1].replace(/\s+#+\s*$/, "").trim();
+  return heading === name.trim() ? lines.slice(first + 1).join("\n") : content;
+}
+
 function renderRecordDocument(name: string, content: string, section: "core" | "worklog", translate: Translate, ledger = false): string {
   const counts = ledger ? `<span data-pet-ledger-counts="${escapeHTML(name)}">${escapeHTML(translate("common.loading"))}</span>` : "";
   const filename = section === "worklog" ? name + ".md" : name;
+  const preview = recordDocumentPreview(name, content);
   return `<section class="pet-doc-entry pet-record-document"><header><h4>${deskText(name)}</h4>${counts}
     <button type="button" class="pet-doc-edit" data-pet-doc-edit data-pet-doc-section="${section}" data-pet-doc-name="${escapeHTML(filename)}">${escapeHTML(translate("common.edit"))}</button>
-    </header><div class="${ledger ? "pet-record-ledger" : "pet-document-markdown markdown-body"}" data-pet-doc-source="${escapeHTML(JSON.stringify(content))}" data-i18n-ignore>${ledger ? renderRecordLedger(content) : renderMarkdown(content)}</div></section>`;
+    </header><div class="${ledger ? "pet-record-ledger" : "pet-document-markdown markdown-body"}" data-pet-doc-source="${escapeHTML(JSON.stringify(content))}" data-i18n-ignore>${ledger ? renderRecordLedger(preview) : renderMarkdown(preview)}</div></section>`;
 }
 
 const PET_RECORD_JUDGMENT = ["identity.md", "principles.md", "changes.md"];
@@ -1725,15 +1754,19 @@ export function renderPetCorrectionHistory(records: PetCorrectionRecord[] | null
   }));
 }
 
-// renderPetLedgerCounts is the "open 2 · waiting 1" line next to a ledger's
-// title. Statuses are the pet's own words, so they are shown as written.
+// Keep counts ordered by size, combining spellings of the same status.
 export function renderPetLedgerCounts(counts: PetLedgerCounts | undefined, pageTranslate: Translate): string {
   const translate = petRecordsText(pageTranslate);
   if (!counts || typeof counts !== "object" || !counts.counts || typeof counts.counts !== "object") return "";
-  const parts = Object.entries(counts.counts)
-    .filter(([status, count]) => status && typeof count === "number" && count > 0)
+  const totals = new Map<string, number>();
+  for (const [status, count] of Object.entries(counts.counts)) {
+    if (!status || typeof count !== "number" || !(count > 0)) continue;
+    const key = petLedgerStatus(status);
+    totals.set(key, (totals.get(key) ?? 0) + count);
+  }
+  const parts = [...totals]
     .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
-    .map(([status, count]) => `${deskText(status)} ${count}`);
+    .map(([status, count]) => `${renderPetLedgerStatus(status)} ${count}`);
   if (!parts.length) return `<span class="pet-record-ledger-counts">${escapeHTML(translate("petWorkbench.records.ledgerEmpty"))}</span>`;
   return `<span class="pet-record-ledger-counts">${parts.join(" · ")}</span>`;
 }
