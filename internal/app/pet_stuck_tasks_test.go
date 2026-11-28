@@ -266,6 +266,9 @@ func TestPetDelegateAnswersSettingsAndRules(t *testing.T) {
 			if got := strings.Contains(rules, "发一句继续") || strings.Contains(rules, "send a short message to continue"); got != permissions.message {
 				t.Fatalf("unexpected ability to nudge: %q", rules)
 			}
+			if got := strings.Contains(rules, "line_title") && strings.Contains(rules, "line_id"); got != permissions.message {
+				t.Fatalf("unexpected directions to identify a stalled workstream: %q", rules)
+			}
 			petPermissions, err := f.service.PetMCPTool(f.ctx, "aha_pet_permissions", nil)
 			if err != nil || !strings.Contains(petPermissions, fmt.Sprintf(`"delegate_answers":%t`, permissions.answer)) {
 				t.Fatalf("MCP permissions=%s err=%v", petPermissions, err)

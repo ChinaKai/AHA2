@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 func TestTaskStuckOnPrecedence(t *testing.T) {
 	self := domain.TaskLine{Owner: "self", State: "open"}
-	waiting := domain.TaskLine{Owner: "self", State: "waiting"}
-	blocked := domain.TaskLine{Owner: "self", State: "blocked"}
+	waiting := domain.TaskLine{Owner: "self", State: "waiting", Blocker: "Waiting for a device"}
+	blocked := domain.TaskLine{Owner: "self", State: "blocked", Blocker: "The device is offline"}
 	owner := domain.TaskLine{Owner: "owner", State: "blocked"}
 	qa := domain.TaskLine{Owner: "other", State: "waiting", Who: "QA"}
 	ops := domain.TaskLine{Owner: "other", State: "open", Who: "Operations"}
@@ -40,6 +41,85 @@ func TestTaskStuckOnPrecedence(t *testing.T) {
 				t.Fatalf("got %+v, want %s/%v", got, test.on, test.who)
 			}
 		})
+	}
+}
+
+func TestTaskStallSelfLines(t *testing.T) {
+	now := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
+	task := domain.Task{ID: "task", Status: domain.TaskWaitingUser}
+	turn := store.MainTurnBrief{Status: string(domain.TurnSucceeded), FinishedAt: now.Add(-20 * time.Minute)}
+	for _, test := range []struct {
+		name, state, blocker string
+		stalled              bool
+	}{
+		{"open", domain.TaskLineOpen, "recorded but still open", true},
+		{"waiting without blocker", domain.TaskLineWaiting, "", true},
+		{"waiting with blocker", domain.TaskLineWaiting, "Waiting for QA", false},
+		{"blocked without blocker", domain.TaskLineBlocked, "", true},
+		{"blocked with whitespace", domain.TaskLineBlocked, " \t ", true},
+		{"blocked with blocker", domain.TaskLineBlocked, "Waiting for the lab", false},
+		{"closed", domain.TaskLineClosed, "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			line := domain.TaskLine{ID: "verify", Title: "Verify the payload", Step: "Run the test", Owner: domain.TaskLineOwnerSelf, State: test.state, Blocker: test.blocker}
+			wait := taskStuckOn([]domain.TaskLine{line})
+			row, stalled := taskStall(task, store.TaskStateCard{}, wait, turn, "", now, false, false, false)
+			if (wait.on == taskStuckSelf) != test.stalled || stalled != test.stalled {
+				t.Fatalf("self line classification=%q stalled=%t, want stalled=%t", wait.on, stalled, test.stalled)
+			}
+			if stalled && (row.LineID != line.ID || row.LineTitle != line.Title || row.Detail != line.Step) {
+				t.Fatalf("stalled row lost workstream details: %+v", row)
+			}
+		})
+	}
+}
+
+func TestPetDeskAndWorkStateShareStalledSelfLines(t *testing.T) {
+	f := newPetDeskFixture(t)
+	allow := true
+	if _, err := f.service.UpdateOwnerPetSettings(f.ctx, PetSettingsInput{
+		Enabled: true, ChatModelID: f.model.ID, Actions: []string{"walk"}, IdleMinutes: 5,
+		QuietStart: 22, QuietEnd: 8, HourlyLimit: 2, AllowViewTasks: &allow, AllowMessageTasks: &allow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ id, state, blocker string }{
+		{"waiting", domain.TaskLineWaiting, ""},
+		{"blocked", domain.TaskLineBlocked, ""},
+		{"waiting-on-qa", domain.TaskLineWaiting, "Waiting for QA"},
+		{"blocked-on-device", domain.TaskLineBlocked, "Waiting for a device"},
+	} {
+		task := f.task(test.id, domain.TaskWaitingUser, time.Hour)
+		line := stallPatch("line-"+test.id, domain.TaskLineOwnerSelf, test.state, "")
+		line.Blocker = &test.blocker
+		f.lines(task, line)
+		f.lifecycleTurn(task, "main", domain.TurnSucceeded, f.now.Add(-20*time.Minute))
+		if err := f.database.UpsertPetTaskWatch(f.ctx, task.ID, "manual", f.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	desk := f.desk()
+	work, err := f.service.PetWorkState(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desk.StalledTotal != 2 || desk.ProgressCounts.Stalled != 2 || len(desk.Stalled) != 2 || len(work.StalledTasks) != 2 {
+		t.Fatalf("desk stalled=%d progress stalled=%d, work_state=%+v", desk.StalledTotal, desk.ProgressCounts.Stalled, work.StalledTasks)
+	}
+	deskByID := map[string]PetDeskStalledTask{}
+	for _, row := range desk.Stalled {
+		deskByID[row.TaskID] = row
+	}
+	for _, row := range work.StalledTasks {
+		shown := deskByID[row.ID]
+		if shown.LineID != "line-"+row.ID || row.LineID != shown.LineID || row.LineTitle != shown.LineTitle || shown.LineTitle == "" {
+			t.Fatalf("work_state row %+v disagrees with desk row %+v", row, shown)
+		}
+	}
+	for _, field := range []string{"line_title", "line_id", "last_pet_message_minutes"} {
+		if !strings.Contains(work.StalledTasksNote, field) {
+			t.Fatalf("nudge instructions omit %q: %s", field, work.StalledTasksNote)
+		}
 	}
 }
 
