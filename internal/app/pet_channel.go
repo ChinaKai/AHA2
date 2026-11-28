@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -56,6 +58,7 @@ type PetChannelContactBrief struct {
 	DisplayName    string `json:"display_name"`
 	Role           string `json:"role"`
 	IsBot          bool   `json:"is_bot"`
+	ProviderActive bool   `json:"provider_active"`
 	LastSeenAt     string `json:"last_seen_at,omitempty"`
 }
 
@@ -171,11 +174,17 @@ func (s *Service) PetChannelContacts(ctx context.Context, conversationID string)
 	}
 	ownerID, err := s.store.PrimaryOwnerID(ctx)
 	if err != nil {
-		return PetChannelContactsView{}, fmt.Errorf("本机还没有 Owner 账号")
+		if errors.Is(err, sql.ErrNoRows) {
+			return PetChannelContactsView{}, fmt.Errorf("本机还没有 Owner 账号")
+		}
+		return PetChannelContactsView{}, err
 	}
 	destination, err := s.store.ChannelDestination(ctx, ownerID, conversationID)
 	if err != nil {
-		return PetChannelContactsView{}, fmt.Errorf("渠道目的地不存在")
+		if errors.Is(err, sql.ErrNoRows) {
+			return PetChannelContactsView{}, fmt.Errorf("渠道目的地不存在")
+		}
+		return PetChannelContactsView{}, err
 	}
 	contacts, err := s.store.ChannelContactsForConversation(ctx, destination.InstanceID, conversationID, 50)
 	if err != nil {
@@ -192,7 +201,7 @@ func (s *Service) PetChannelContacts(ctx context.Context, conversationID string)
 		}
 		view.Contacts = append(view.Contacts, PetChannelContactBrief{
 			IdentityLinkID: contact.IdentityLinkID, DisplayName: contact.DisplayName,
-			Role: contact.Role, IsBot: contact.IsBot, LastSeenAt: seenAt,
+			Role: contact.Role, IsBot: contact.IsBot, ProviderActive: contact.ProviderActive, LastSeenAt: seenAt,
 		})
 	}
 	return view, nil

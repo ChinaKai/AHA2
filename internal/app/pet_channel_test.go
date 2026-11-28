@@ -68,6 +68,41 @@ func (s *stubPetSecurityApplier) ApplyPetSecuritySettings(_ context.Context, val
 	return domain.SecuritySettings{ValidateOrigin: validateOrigin, AccessScope: accessScope}, nil
 }
 
+func TestPetMCPChannelContactsTimesOutWaitingForDatabase(t *testing.T) {
+	acquired := make(chan struct{}, 1)
+	release := make(chan struct{})
+	store.SetSQLQueryObserverForTest(func(query string) {
+		if !strings.Contains(query, "SELECT id FROM owners ORDER BY") {
+			return
+		}
+		select {
+		case acquired <- struct{}{}:
+			<-release
+		case <-release:
+		}
+	})
+	defer store.SetSQLQueryObserverForTest(nil)
+	fixture := newPetTaskFixture(t)
+	defer close(release)
+	ctx, cancel := context.WithTimeout(fixture.ctx, 8*time.Second)
+	defer cancel()
+	for range fixture.database.PoolStats().MaxOpenConnections {
+		go func() { _, _ = fixture.database.PrimaryOwnerID(ctx) }()
+		select {
+		case <-acquired:
+		case <-ctx.Done():
+			t.Fatal("database connection was not held")
+		}
+	}
+
+	start := time.Now()
+	_, err := fixture.service.PetMCPToolForTask(ctx, petTaskID, "aha_channel_contacts", json.RawMessage(`{"conversation_id":"conversation-test"}`))
+	t.Logf("contact lookup waiting for database took %s", time.Since(start))
+	if code, ok := AsCodedError(err); !ok || code.Code != "channel_contacts_unavailable" || ctx.Err() != nil {
+		t.Fatalf("got %v with caller context %v, want channel_contacts_unavailable before caller deadline", err, ctx.Err())
+	}
+}
+
 func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	if _, err := fixture.service.OwnerAssistant(fixture.ctx); err != nil {
@@ -174,10 +209,54 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 	if err != nil || len(destinations) != 1 || destinations[0].TargetTaskID != task.ID {
 		t.Fatalf("destinations=%#v err=%v", destinations, err)
 	}
-	contacts, err := fixture.service.PetChannelContacts(fixture.ctx, conversation.ID)
-	if err != nil || contacts.Channel.DisplayName != "测试群" {
-		t.Fatalf("contacts=%#v err=%v", contacts, err)
-	}
+	t.Run("observed contacts without provider roster", func(t *testing.T) {
+		contacts, err := fixture.service.PetChannelContacts(fixture.ctx, conversation.ID)
+		if err != nil || contacts.Channel.DisplayName != "测试群" || len(contacts.Contacts) != len(people) {
+			t.Fatalf("contacts=%#v err=%v", contacts, err)
+		}
+	})
+	t.Run("contacts from local membership without message history", func(t *testing.T) {
+		bot, err := fixture.database.UpsertChannelParticipant(fixture.ctx, domain.ChannelIdentityLink{
+			ID: "contact-bot", InstanceID: instance.ID, ExternalUserID: "provider-bot",
+			DisplayName: "测试机器人", LinkedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.database.ReplaceProviderChannelMembers(fixture.ctx, conversation.ID, []store.ChannelMemberInput{
+			{IdentityLinkID: bot.ID, IsBot: true},
+			{IdentityLinkID: people[0].id},
+			{IdentityLinkID: people[1].id},
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		raw, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_channel_contacts", json.RawMessage(`{"conversation_id":"conversation-test"}`))
+		t.Logf("local contact lookup took %s", time.Since(start))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Contacts []struct {
+				PetChannelContactBrief
+				ProviderActive *bool `json:"provider_active"`
+			} `json:"contacts"`
+		}
+		if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result.Contacts) != 3 {
+			t.Fatalf("unexpected contacts: %s (err=%v)", raw, err)
+		}
+		for _, contact := range result.Contacts {
+			if contact.IdentityLinkID != bot.ID {
+				continue
+			}
+			if contact.DisplayName != bot.DisplayName || contact.Role != "participant" || !contact.IsBot ||
+				contact.ProviderActive == nil || !*contact.ProviderActive || contact.LastSeenAt != now.Format(time.RFC3339) {
+				t.Fatalf("unexpected bot contact: %s", raw)
+			}
+			return
+		}
+		t.Fatalf("provider-only bot is missing: %s", raw)
+	})
 
 	sender := &stubPetChannelSender{}
 	fixture.service.SetPetChannelSender(sender)
