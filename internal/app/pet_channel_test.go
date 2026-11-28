@@ -239,7 +239,8 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 		var result struct {
 			Contacts []struct {
 				PetChannelContactBrief
-				ProviderActive *bool `json:"provider_active"`
+				ProviderActive *bool   `json:"provider_active"`
+				LastSeenAt     *string `json:"last_seen_at"`
 			} `json:"contacts"`
 		}
 		if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result.Contacts) != 3 {
@@ -250,7 +251,7 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 				continue
 			}
 			if contact.DisplayName != bot.DisplayName || contact.Role != "participant" || !contact.IsBot ||
-				contact.ProviderActive == nil || !*contact.ProviderActive || contact.LastSeenAt != now.Format(time.RFC3339) {
+				contact.ProviderActive == nil || !*contact.ProviderActive || contact.LastSeenAt != nil {
 				t.Fatalf("unexpected bot contact: %s", raw)
 			}
 			return

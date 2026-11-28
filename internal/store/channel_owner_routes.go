@@ -102,14 +102,16 @@ func (s *Store) ChannelContactsForConversation(ctx context.Context, instanceID, 
 	}
 	// Keep observed participants alongside the provider roster. The provider
 	// flag indicates which contacts were present in the latest roster.
+	// Trim the UTC suffix so timestamps within the same second sort correctly
+	// with or without fractional seconds. Empty observation times sort last.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT identity.id,identity.display_name,identity.role,member.is_bot,member.provider_active,
-		       CASE WHEN member.observed_at<>'' THEN member.observed_at ELSE member.provider_seen_at END AS seen_at
+		       member.observed_at
 		FROM channel_conversation_members member
 		JOIN channel_identity_links identity ON identity.id=member.identity_link_id
 		WHERE member.conversation_id=? AND identity.instance_id=? AND identity.status='active' AND identity.role='participant'
 		  AND (member.observed_at<>'' OR member.provider_active=1)
-		ORDER BY seen_at DESC,identity.display_name,identity.id
+		ORDER BY rtrim(member.observed_at, 'Z') DESC,identity.display_name,identity.id
 		LIMIT ?`, conversationID, instanceID, limit)
 	if err != nil {
 		return nil, err
