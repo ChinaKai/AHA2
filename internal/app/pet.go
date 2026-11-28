@@ -12,6 +12,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 type PetLayoutRect struct {
@@ -2154,8 +2155,21 @@ func (s *Service) PetMCPToolForTask(ctx context.Context, taskID, name string, ar
 	return s.petMCPTool(ctx, taskID, name, args)
 }
 
-func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, args json.RawMessage) (string, error) {
+const petChannelContactsTimeout = 3 * time.Second
+
+func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, args json.RawMessage) (_ string, err error) {
 	name = strings.TrimSpace(strings.ToLower(name))
+	if name == "aha_channel_contacts" {
+		// Include the shared permission lookup in this tool's SQLite budget.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, petChannelContactsTimeout)
+		defer cancel()
+		defer func() {
+			if errors.Is(err, context.DeadlineExceeded) || store.IsSQLiteBusy(err) {
+				err = newCodedError("channel_contacts_unavailable", "本地渠道联系人查询超时或数据库繁忙", http.StatusServiceUnavailable)
+			}
+		}()
+	}
 	if isAhaPetTool(name) {
 		assistant, err := s.petAssistant(ctx)
 		if err != nil {

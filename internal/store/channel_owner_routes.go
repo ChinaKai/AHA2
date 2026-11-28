@@ -91,36 +91,37 @@ func (s *Store) ChannelDestination(ctx context.Context, ownerID, conversationID 
 	return scanChannelDestination(s.db.QueryRowContext(ctx, channelDestinationQuery+` AND c.id=?`, ownerID, conversationID))
 }
 
-func (s *Store) ChannelContactsForConversation(ctx context.Context, instanceID, conversationID string, limit int) ([]domain.ChannelContact, error) {
+type ChannelConversationContact struct {
+	domain.ChannelContact
+	ProviderActive bool
+}
+
+func (s *Store) ChannelContactsForConversation(ctx context.Context, instanceID, conversationID string, limit int) ([]ChannelConversationContact, error) {
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
+	// Keep observed participants alongside the provider roster. The provider
+	// flag indicates which contacts were present in the latest roster.
+	// Trim the UTC suffix so timestamps within the same second sort correctly
+	// with or without fractional seconds. Empty observation times sort last.
 	rows, err := s.db.QueryContext(ctx, `
-		WITH observed(identity_link_id,seen_at) AS (
-			SELECT json_extract(ci.payload_json,'$.channel_context.actor.identity_link_id'),ci.created_at
-			FROM conversation_items ci
-			WHERE json_extract(ci.payload_json,'$.channel_context.conversation_id')=?
-			UNION ALL
-			SELECT json_extract(mention.value,'$.identity_link_id'),ci.created_at
-			FROM conversation_items ci, json_each(ci.payload_json,'$.channel_context.mentions') mention
-			WHERE json_extract(ci.payload_json,'$.channel_context.conversation_id')=?
-		)
-		SELECT identity.id,identity.display_name,identity.role,MAX(observed.seen_at)
-		FROM observed
-		JOIN channel_identity_links identity ON identity.id=observed.identity_link_id
-		WHERE observed.identity_link_id<>'' AND identity.instance_id=? AND identity.status='active' AND identity.role='participant'
-		GROUP BY identity.id,identity.display_name,identity.role
-		ORDER BY MAX(observed.seen_at) DESC,identity.display_name,identity.id
-		LIMIT ?`, conversationID, conversationID, instanceID, limit)
+		SELECT identity.id,identity.display_name,identity.role,member.is_bot,member.provider_active,
+		       member.observed_at
+		FROM channel_conversation_members member
+		JOIN channel_identity_links identity ON identity.id=member.identity_link_id
+		WHERE member.conversation_id=? AND identity.instance_id=? AND identity.status='active' AND identity.role='participant'
+		  AND (member.observed_at<>'' OR member.provider_active=1)
+		ORDER BY rtrim(member.observed_at, 'Z') DESC,identity.display_name,identity.id
+		LIMIT ?`, conversationID, instanceID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []domain.ChannelContact{}
+	items := []ChannelConversationContact{}
 	for rows.Next() {
-		var item domain.ChannelContact
+		var item ChannelConversationContact
 		var seenAt string
-		if err := rows.Scan(&item.IdentityLinkID, &item.DisplayName, &item.Role, &seenAt); err != nil {
+		if err := rows.Scan(&item.IdentityLinkID, &item.DisplayName, &item.Role, &item.IsBot, &item.ProviderActive, &seenAt); err != nil {
 			return nil, err
 		}
 		item.DisplayName = strings.TrimSpace(item.DisplayName)

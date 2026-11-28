@@ -1841,7 +1841,9 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		return err
 	}
 	if endpointKind == domain.ChannelEndpointGroupDigitalHuman {
-		_ = s.store.UpsertChannelConversationMember(ctx, conversation.ID, identity.ID, envelope.SenderIsBot, envelope.OccurredAt)
+		if err := s.store.UpsertChannelConversationMember(ctx, conversation.ID, identity.ID, envelope.SenderIsBot, envelope.OccurredAt); err != nil {
+			s.logger.Warn("record channel member observation failed", "conversation_id", conversation.ID, "identity_link_id", identity.ID, "error", err)
+		}
 	}
 	targetTaskID, routeMode := conversation.HostTaskID, "assistant"
 	if groupRoute.ID != "" {
@@ -1920,7 +1922,9 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 			Role: "participant", DisplayName: mentionDisplayName, Status: "active", LinkedAt: s.now().UTC(),
 		}, safeChannelDisplayName("", fallback, instance.ID, mention.ExternalUserID))
 		if linkErr == nil {
-			_ = s.store.UpsertChannelConversationMember(ctx, conversation.ID, linked.ID, mention.IsBot, envelope.OccurredAt)
+			if err := s.store.UpsertChannelConversationMember(ctx, conversation.ID, linked.ID, mention.IsBot, envelope.OccurredAt); err != nil {
+				s.logger.Warn("record channel member observation failed", "conversation_id", conversation.ID, "identity_link_id", linked.ID, "error", err)
+			}
 			mentions = append(mentions, map[string]any{"identity_link_id": linked.ID, "display_name": linked.DisplayName, "is_bot": mention.IsBot})
 		}
 	}
