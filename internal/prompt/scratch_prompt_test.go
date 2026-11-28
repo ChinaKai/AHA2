@@ -170,7 +170,7 @@ func TestTaskStateCardRendersInTheTaskSection(t *testing.T) {
 		"Run integration tests", "Do not change the public API", "Fix the log leak too?",
 		"Give each parallel effort a `lines` entry", "The Owner and pet use them", "Skip lines for one piece of work", "Use `plan` for how to clear a blocker and who must act",
 		"Keep working on your own lines this Turn when you can. Do not stop after one and wait.",
-		"\n- Do workstreams you can advance yourself first, then follow up on blockers (nudge others, request approval, or ask the Owner).\n",
+		"\n- First send quick asks others must act on (nudges, approvals, Owner questions), then do your own work, then revisit blockers.\n",
 		"Mark your own line `waiting` or `blocked` only if its blocker names what and whom you await. Otherwise keep going.",
 		"lab-run: Device verification (owner: other / QA team, state: waiting) | step: Build is ready | blocker: Waiting for the bench | plan: QA will reserve the next slot",
 	} {
@@ -204,7 +204,7 @@ func TestTaskStateCardRendersInTheTaskSection(t *testing.T) {
 	for _, expected := range []string{
 		"同时在推进几件事时，用 `lines` 分开记", "做完一条就标为 `closed`", "只有一件事时不用分线", "有卡点时，用 `plan` 写打算怎么解、需要谁做什么",
 		"自己负责的线，这一轮能做就接着做，不要做完一条就停下等人开口。",
-		"\n- 顺序：先做自己能独立推进的线，再处理有卡点的线（催人、提审批、问 owner）。\n",
+		"\n- 顺序：先用一两句把要别人做的请求发出去（催人、提审批、问 owner），再埋头做自己能独立推进的线，最后回头看还卡着的。\n",
 		"自己负责的线要标成 `waiting` 或 `blocked`，必须在卡点里写清在等什么、等谁。写不出来就是能做，接着做。",
 		"owner 和宠物靠这些记录判断", "lab-run：Device verification（负责方：other / QA team，状态：waiting）｜进展：Build is ready｜卡点：Waiting for the bench｜怎么解：QA will reserve the next slot",
 	} {
