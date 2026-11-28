@@ -20,11 +20,11 @@ const (
 	// it for a nudge. Exactly 15 minutes is still inside that grace period.
 	taskStallGrace = 15 * time.Minute
 
-	// Without an open line of its own, the only sign that a Task could go on
+	// Without a ready line of its own, the only sign that a Task could go on
 	// is a next step left on its state card, and every Task that was ever
 	// parked with one has that. Past this window such a Task is dormant, not
 	// stalled: listing it would have the pet nudge work nobody has touched in
-	// weeks. A Task that names an open line of its own is listed however old.
+	// weeks. A Task with a ready line of its own is listed however old.
 	taskStallCardWindow = 7 * 24 * time.Hour
 )
 
@@ -48,7 +48,8 @@ func taskStuckOn(lines []domain.TaskLine) taskLineWait {
 		}
 		wait.unclosed++
 		switch {
-		case line.Owner == domain.TaskLineOwnerSelf && line.State == domain.TaskLineOpen:
+		case line.Owner == domain.TaskLineOwnerSelf && (line.State == domain.TaskLineOpen ||
+			((line.State == domain.TaskLineWaiting || line.State == domain.TaskLineBlocked) && strings.TrimSpace(line.Blocker) == "")):
 			return taskLineWait{on: taskStuckSelf, self: line}
 		case line.Owner == domain.TaskLineOwnerOwner:
 			wait.on = taskStuckOwner
@@ -85,8 +86,8 @@ func taskStall(task domain.Task, card store.TaskStateCard, wait taskLineWait, tu
 	case wait.on == taskStuckSelf:
 	// A Task that closed every line and then stopped is the case this list
 	// exists for: it reads like a Task that never recorded lines, so the state
-	// card decides. A paused or blocked line of its own is a stated reason to
-	// wait and never counts.
+	// card decides. Self-owned waiting or blocked lines with a recorded
+	// blocker stay out unless another line can proceed.
 	case wait.on == taskStuckUnknown, wait.on == taskStuckNone && wait.unclosed == 0:
 		detail = truncateAssistantText(petDeskFirst(card.NextSteps), petDeskDetailRunes)
 		if detail == "" || len(petDeskQuestions(card.OpenQuestions)) > 0 || now.Sub(turn.FinishedAt) > taskStallCardWindow {

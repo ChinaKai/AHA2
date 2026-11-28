@@ -105,12 +105,12 @@ func oldestPetStuckTasks(tasks []PetStuckTask) []PetStuckTask {
 func petStalledAdvanceRule(english bool, assistant domain.OwnerAssistant) string {
 	if english {
 		if assistant.PetAllowMessageTasks {
-			return "For stalled_tasks, send a short message to continue, or report why it should wait. Use last_pet_message_minutes and do not message the same Task again within 60 minutes."
+			return "For stalled_tasks, send a short message to continue, or report why it should wait. In a nudge, name the workstream with line_title or line_id when available. Use last_pet_message_minutes and do not message the same Task again within 60 minutes."
 		}
 		return "For stalled_tasks, report what is waiting to move and that task messaging is off."
 	}
 	if assistant.PetAllowMessageTasks {
-		return "stalled_tasks 逐个发一句继续，或者说明为什么不该继续。看 last_pet_message_minutes，同一个任务 60 分钟内不重复发消息。"
+		return "stalled_tasks 逐个发一句继续，或者说明为什么不该继续。催促时用 line_title 或 line_id 点出是哪条线（字段存在时）。看 last_pet_message_minutes，同一个任务 60 分钟内不重复发消息。"
 	}
 	return "stalled_tasks 逐个汇报哪里停着，并说明给任务发消息的权限关着。"
 }
