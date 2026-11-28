@@ -374,6 +374,12 @@ def worktree_git_dir(root, directory, common):
         os.close(handle)
 
 
+# ":" and "\\" are rejected so outside paths follow the same character policy
+# as in-workspace paths (valid_repository_path). The native reader applies that
+# policy only to in-root relative paths, so an exotic outside path containing
+# either character is accepted natively but rejected over SSH. AHA-generated
+# worktree paths never contain them, and Windows workspaces never reach this
+# POSIX worker, so this stricter rule stays as defense in depth.
 def valid_absolute_path(value):
     if not value.startswith("/") or os.path.normpath(value) != value:
         return False

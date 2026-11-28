@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -97,6 +98,95 @@ func TestWorkspaceViewerWorktreePathScope(t *testing.T) {
 	}
 }
 
+func TestWorkspaceViewerSSHWorktreeRejections(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the SSH worker fixture requires a POSIX test host")
+	}
+	for _, name := range []string{"git", "sh", "python3"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("%s is unavailable", name)
+		}
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runViewerFixtureGit(t, dir, "init", "-b", "main")
+	writeViewerFixture(t, dir, "readme.txt", "one\n")
+	runViewerFixtureGit(t, dir, "add", ".")
+	runViewerFixtureGit(t, dir, "commit", "-m", "one")
+	head := runViewerFixtureGit(t, dir, "rev-parse", "HEAD")
+	valid := filepath.Join(t.TempDir(), "task_0123456789abcdef")
+	runViewerFixtureGit(t, dir, "worktree", "add", "-b", "aha/task_0123456789abcdef", valid)
+	writeViewerFixture(t, valid, "readme.txt", "valid outside\n")
+	unrelated := t.TempDir()
+	runViewerFixtureGit(t, unrelated, "init", "-b", "main")
+	writeViewerFixture(t, unrelated, "readme.txt", "unrelated\n")
+	runViewerFixtureGit(t, unrelated, "add", ".")
+	runViewerFixtureGit(t, unrelated, "commit", "-m", "unrelated")
+	plain := t.TempDir()
+	link := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(valid, link); err != nil {
+		t.Fatal(err)
+	}
+	traversal := valid + "/../" + filepath.Base(valid)
+
+	gitBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(gitBin, "git"), []byte(`#!/bin/sh
+case " $* " in
+  *" worktree list --porcelain -z "*)
+    printf 'worktree %s\000HEAD %s\000branch refs/heads/main\000\000' "$AHA_TEST_VIEWER_MAIN" "$AHA_TEST_VIEWER_HEAD"
+    printf 'worktree %s\000branch refs/heads/valid\000\000' "$AHA_TEST_VIEWER_VALID"
+    printf 'worktree %s\000branch refs/heads/unrelated\000\000' "$AHA_TEST_VIEWER_UNRELATED"
+    printf 'worktree %s\000branch refs/heads/plain\000\000' "$AHA_TEST_VIEWER_PLAIN"
+    printf 'worktree %s\000branch refs/heads/linked\000\000' "$AHA_TEST_VIEWER_LINK"
+    printf 'worktree %s\000branch refs/heads/traversal\000\000' "$AHA_TEST_VIEWER_TRAVERSAL"
+    ;;
+  *" rev-parse --path-format=absolute --git-common-dir "*)
+    printf '%s\n' "$AHA_TEST_VIEWER_COMMON_DIR"
+    ;;
+  *) exec "$AHA_TEST_VIEWER_REAL_GIT" "$@" ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", gitBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AHA_TEST_VIEWER_MAIN", dir)
+	t.Setenv("AHA_TEST_VIEWER_HEAD", head)
+	t.Setenv("AHA_TEST_VIEWER_VALID", valid)
+	t.Setenv("AHA_TEST_VIEWER_UNRELATED", unrelated)
+	t.Setenv("AHA_TEST_VIEWER_PLAIN", plain)
+	t.Setenv("AHA_TEST_VIEWER_LINK", link)
+	t.Setenv("AHA_TEST_VIEWER_TRAVERSAL", traversal)
+	t.Setenv("AHA_TEST_VIEWER_COMMON_DIR", filepath.Join(dir, ".git"))
+	t.Setenv("AHA_TEST_VIEWER_REAL_GIT", realGit)
+
+	source := remoteViewerFS{root: dir, runner: viewerSSHFixture(t)}
+	// readWorkspaceView is the path the HTTP handler takes; ErrViewerWorktree
+	// becomes 400 workspace_viewer_invalid_worktree.
+	request := func(worktree string) error {
+		value, err := readWorkspaceView(t.Context(), source, domain.Task{}, "fixture", "fixture", WorkspaceViewerRequest{
+			View: "file", Path: "readme.txt", Worktree: viewerWorktreeID(filepath.ToSlash(worktree)), workspaceRoot: dir,
+		})
+		if err == nil && value != (viewerContent{Text: "valid outside\n"}) {
+			t.Fatalf("SSH worktree %s read %+v", worktree, value)
+		}
+		return err
+	}
+	if err := request(valid); err != nil {
+		t.Fatalf("valid outside worktree: %v", err)
+	}
+	for name, path := range map[string]string{
+		"unrelated repository": unrelated, "plain directory": plain,
+		"symlink escape": link, "dot-dot traversal": traversal,
+	} {
+		if err := request(path); !errors.Is(err, ErrViewerWorktree) {
+			t.Fatalf("SSH %s: %v, want %v", name, err, ErrViewerWorktree)
+		}
+	}
+}
+
 func TestWorkspaceViewerWorktreeProbes(t *testing.T) {
 	transport := fmt.Errorf("worker connection failed: %w", ErrViewerTransport)
 	for _, tc := range []struct {
@@ -162,6 +252,11 @@ func TestWorkspaceViewerWorktrees(t *testing.T) {
 		} {
 			runViewerFixtureGit(t, dir, "worktree", "add", "-b", name, checkout)
 		}
+		if err := os.MkdirAll(filepath.Join(outside, "keys"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeViewerFixture(t, outside, ".env", "outside secret\n")
+		writeViewerFixture(t, outside, filepath.Join("keys", "id_rsa"), "outside key\n")
 		if err := os.RemoveAll(missing); err != nil {
 			t.Fatal(err)
 		}
@@ -229,6 +324,23 @@ func TestWorkspaceViewerWorktrees(t *testing.T) {
 		if outsideState.Branch != "outside" || outsideState.Head != head ||
 			outsideState.Ahead != 0 || outsideState.Behind != 0 {
 			t.Fatalf("outside worktree state: %+v", outsideState)
+		}
+		outsideID := byName["outside"].ID
+		for _, path := range []string{".env", "keys/id_rsa"} {
+			got, err := view(WorkspaceViewerRequest{View: "file", Path: path, Worktree: outsideID})
+			if err != nil || got != (viewerContent{Placeholder: "masked"}) {
+				t.Fatalf("outside worktree file %s: %+v, %v", path, got, err)
+			}
+		}
+		for _, test := range []struct{ path, entry string }{
+			{"", ".env"}, {"keys", "keys/id_rsa"},
+		} {
+			value, err := view(WorkspaceViewerRequest{View: "tree", Path: test.path, Worktree: outsideID})
+			if err != nil || !slices.ContainsFunc(value.(viewerTree).Entries, func(entry viewerEntry) bool {
+				return entry.Path == test.entry && entry.Masked
+			}) {
+				t.Fatalf("outside worktree tree %q does not mask %s: %+v, %v", test.path, test.entry, value, err)
+			}
 		}
 		if hasSymlink {
 			if _, err := view(WorkspaceViewerRequest{View: "file", Path: "readme.txt", Worktree: viewerWorktreeID(filepath.ToSlash(replaced))}); !errors.Is(err, ErrViewerWorktree) {
