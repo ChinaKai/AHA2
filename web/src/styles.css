@@ -4223,9 +4223,6 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-progress-note { font-size: var(--font-size-12); }
 .pet-progress-note strong { color: var(--color-text); font-weight: 500; }
 .pet-progress-lines { width: 100%; margin-top: var(--space-1); border-collapse: collapse; table-layout: fixed; }
-.pet-progress-line-disclosure > summary { color: var(--color-accent-ink); cursor: pointer; margin-top: var(--space-1); }
-.pet-progress-line-disclosure:not([open]) .pet-progress-line-collapse,
-.pet-progress-line-disclosure[open] .pet-progress-line-expand { display: none; }
 .pet-progress-lines col:nth-child(1) { width: 19%; }
 .pet-progress-lines col:nth-child(2) { width: 11%; }
 .pet-progress-lines col:nth-child(3) { width: 21%; }
@@ -4239,6 +4236,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-progress-owner { background: var(--color-accent-soft); }
 .pet-progress-owner th { box-shadow: inset 3px 0 var(--color-accent); padding-inline-start: var(--space-2); }
 .pet-progress-owner td:first-of-type { color: var(--color-accent-ink); font-weight: 700; }
+.pet-progress-self-pending { color: var(--color-warning-ink); background: var(--color-warning-soft); font-weight: 700; }
 .pet-progress-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .pet-progress-approvals { --pet-approval-row-height: 30px; }
 .pet-progress-approvals h3 { margin: 0; font-size: var(--font-size-14); }
@@ -4318,6 +4316,10 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   }
   .pet-progress-approvals .pet-desk-item-main small { flex-shrink: 0; }
   .pet-progress-approvals :is(.pet-desk-detail:focus, .pet-desk-decision-status, .pet-desk-reject-form, .pet-approval-mentions) { grid-column: 1 / -1; }
+}
+@container ui-viewport (min-width: 1100px) and (min-height: 640px) and (max-height: 780px) {
+  /* Keep the first full task and its approval rows in view on short screens. */
+  .pet-progress-lines :is(th, td) { padding-block: 1px; }
 }
 @container ui-viewport (min-width: 1100px) and (min-height: 640px) and (max-height: 699px) {
   .pet-progress-desk:has(> .pet-progress-approvals) { gap: var(--space-1); }
@@ -4474,7 +4476,6 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   .pet-mobile-table tbody > tr > td { display: grid; grid-template-columns: minmax(4.5em, 27%) minmax(0, 1fr); gap: var(--space-2); }
   .pet-mobile-table .pet-mobile-cell-label { display: block; color: var(--color-text-muted); font-size: var(--font-size-12); }
   .pet-mobile-table .pet-mobile-cell-value { display: block; min-width: 0; overflow-wrap: anywhere; }
-  .pet-progress-lines .pet-progress-clamp { display: block; overflow: visible; }
 
   .pet-progress-desk .pet-desk-item-actions { padding-inline-start: 0; flex-wrap: wrap; }
   :is(.pet-progress-approvals, .pet-progress-linked) .pet-desk-item { flex-wrap: wrap; }
