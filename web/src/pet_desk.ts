@@ -1257,8 +1257,8 @@ const PROGRESS_COPY = {
     needs_owner: "等你", stalled: "停着没人推", blocked: "受阻", failed: "失败", stopped: "这一轮没跑完",
     waiting_others: "等别人", running: "在跑", idle: "等你下一句话",
     stream: "线", owner: "谁负责", step: "走到哪", blocker: "卡点", plan: "怎么解",
-    you: "你", self: "任务自己", other: "别人", now: "现在：", next: "下一步：", questions: "等你定：",
-    petMessage: "宠物 {n} 分钟前：", progressingLines: "另 {n} 条线在推进", collapseLines: "收起推进中的线",
+    you: "你", selfDoing: "任务自己（在做）", selfPending: "任务自己（待做）", other: "别人", now: "现在：", next: "下一步：", questions: "等你定：",
+    petMessage: "宠物 {n} 分钟前：",
   },
   "en-US": {
     tasks: "Tasks", table: "Work in progress", approvals: "Approvals for you", empty: "No work in progress.",
@@ -1266,8 +1266,8 @@ const PROGRESS_COPY = {
     needs_owner: "Waiting on you", stalled: "Stalled", blocked: "Blocked", failed: "Failed", stopped: "Turn did not finish",
     waiting_others: "Waiting for others", running: "Running", idle: "Waiting for your next message",
     stream: "Workstream", owner: "Responsible", step: "Current step", blocker: "Blocker", plan: "How to unblock",
-    you: "You", self: "The task", other: "Someone else", now: "Now: ", next: "Next: ", questions: "For you: ",
-    petMessage: "Pet {n} min ago: ", progressingLines: "Other workstreams in progress: {n}", collapseLines: "Hide workstreams in progress",
+    you: "You", selfDoing: "Task itself (doing)", selfPending: "Task itself (to do)", other: "Someone else", now: "Now: ", next: "Next: ", questions: "For you: ",
+    petMessage: "Pet {n} min ago: ",
   },
 };
 function progressCopy(key: keyof typeof PROGRESS_COPY["en-US"], n?: number): string {
@@ -1297,35 +1297,33 @@ function mobileTableCell(label: string, html: string): string {
   return `<td role="cell"><span class="pet-mobile-cell-label" aria-hidden="true">${escapeHTML(label)}</span><div class="pet-mobile-cell-value">${html}</div></td>`;
 }
 
-function progressLineTable(lines: NonNullable<PetDeskProgress["lines"]>): string {
-  const ordered = [...lines].sort((a, b) => Number(b.owner === "owner") - Number(a.owner === "owner"));
+function progressLineRank(line: NonNullable<PetDeskProgress["lines"]>[number]): number {
+  if (line.owner === "owner") return 0;
+  const blocked = !!textValue(line.blocker);
+  const waits = line.state === "waiting" || line.state === "blocked";
+  if (line.owner === "self" && !blocked && (line.state === "open" || waits)) return 1;
+  if (blocked || (line.owner === "other" && waits)) return 2;
+  return 3;
+}
+
+function progressLineTable(lines: NonNullable<PetDeskProgress["lines"]>, running: boolean): string {
+  const ordered = [...lines].sort((a, b) => progressLineRank(a) - progressLineRank(b));
   const labels = (["stream", "owner", "step", "blocker", "plan"] as const).map(key => progressCopy(key));
   return `<table class="pet-progress-lines pet-mobile-table" role="table"><colgroup><col><col><col><col><col></colgroup>${mobileTableHead(labels)}<tbody role="rowgroup">
-    ${ordered.map(line => `<tr role="row"${line.owner === "owner" ? ' class="pet-progress-owner"' : ""}>
+    ${ordered.map(line => {
+      let responsible = escapeHTML(progressCopy(line.owner === "owner" ? "you" : "other"));
+      if (line.owner === "self") {
+        responsible = running ? escapeHTML(progressCopy("selfDoing"))
+          : `<span class="pet-progress-self-pending">${escapeHTML(progressCopy("selfPending"))}</span>`;
+      } else if (line.owner === "other" && line.who) {
+        responsible = progressText(line.who, "pet-progress-clamp");
+      }
+      return `<tr role="row"${line.owner === "owner" ? ' class="pet-progress-owner"' : ""}>
       <th scope="row" role="rowheader">${progressText(line.title, "pet-progress-clamp")}</th>
-      ${mobileTableCell(labels[1], line.owner === "other" && line.who ? progressText(line.who, "pet-progress-clamp") : escapeHTML(progressCopy(line.owner === "owner" ? "you" : line.owner === "self" ? "self" : "other")))}
+      ${mobileTableCell(labels[1], responsible)}
       ${[line.step, line.blocker, line.plan].map((value, index) => mobileTableCell(labels[index + 2], progressText(value, "pet-progress-clamp"))).join("")}
-    </tr>`).join("")}</tbody></table>`;
-}
-
-function progressLineNeedsAttention(line: NonNullable<PetDeskProgress["lines"]>[number]): boolean {
-  return !!textValue(line.blocker) || line.owner === "owner" ||
-    (line.owner === "other" && (line.state === "waiting" || line.state === "blocked"));
-}
-
-function renderProgressLines(lines: NonNullable<PetDeskProgress["lines"]>, taskID: string): string {
-  const attention = lines.filter(progressLineNeedsAttention);
-  if (!attention.length || attention.length === lines.length) return progressLineTable(lines);
-  const progressing = lines.filter(line => !progressLineNeedsAttention(line));
-  const id = escapeHTML(taskID);
-  return `${progressLineTable(attention)}
-    <details class="pet-progress-line-disclosure" data-pet-progress-lines-for="${id}">
-      <summary id="pet-progress-lines-toggle-${id}">
-        <span class="pet-progress-line-expand">${escapeHTML(progressCopy("progressingLines", progressing.length))}</span>
-        <span class="pet-progress-line-collapse">${escapeHTML(progressCopy("collapseLines"))}</span>
-      </summary>
-      ${progressLineTable(progressing)}
-    </details>`;
+    </tr>`;
+    }).join("")}</tbody></table>`;
 }
 
 function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, now: number, watchState: PetWatchState): string {
@@ -1356,7 +1354,7 @@ function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, 
     ${item.now || (!lines.length && (item.next || !item.lines_recorded)) ? `<p class="pet-progress-now">${item.now ? `<span>${escapeHTML(progressCopy("now"))}</span> ${progressText(item.now)}` : ""}
       ${!lines.length && item.next ? `<span>${escapeHTML(progressCopy("next"))}</span> ${progressText(item.next)}` : ""}
       ${!lines.length && !item.lines_recorded ? `<span class="pet-progress-age">${escapeHTML(deskCopy("noLines"))}</span>` : ""}</p>` : ""}
-    ${lines.length ? renderProgressLines(lines, item.task_id) : `${questions.length ? `<p class="pet-progress-prose"><span>${escapeHTML(progressCopy("questions"))}</span> ${questions.map(value => progressText(value)).join(" · ")}</p>` : ""}
+    ${lines.length ? progressLineTable(lines, state === "running") : `${questions.length ? `<p class="pet-progress-prose"><span>${escapeHTML(progressCopy("questions"))}</span> ${questions.map(value => progressText(value)).join(" · ")}</p>` : ""}
       ${item.error ? `<p class="pet-progress-prose">${progressText(item.error)}</p>` : ""}`}
     ${message && minutes !== null && now - Date.parse(message.at) <= 24 * 60 * 60_000 ? `<p class="pet-progress-note">${escapeHTML(progressCopy("petMessage", minutes))}<strong>${progressText(message.text)}</strong></p>` : ""}
     ${state === "stalled" ? deskContinueForm(item.task_id) : ""}
@@ -2137,7 +2135,6 @@ export interface PetDeskPlace {
   scrolls: Array<[string, number]>;
   laterOpen: boolean;
   progressFooterOpen: boolean;
-  expandedProgressLines: string[];
   replyOpen: boolean;
   focused: string;
   focusedWatchTask?: string;
@@ -2156,8 +2153,6 @@ export function capturePetDeskState(root: HTMLElement): PetDeskPlace {
   return {
     scrolls,
     progressFooterOpen: root.querySelector<HTMLDetailsElement>("#pet-progress-footer")?.open ?? false,
-    expandedProgressLines: Array.from(root.querySelectorAll<HTMLDetailsElement>("[data-pet-progress-lines-for][open]"),
-      disclosure => disclosure.dataset.petProgressLinesFor ?? ""),
     laterOpen: root.querySelector<HTMLDetailsElement>("#pet-desk-later")?.open ?? false,
     replyOpen: root.querySelector("[data-pet-desk-reply-toggle]")?.getAttribute("aria-expanded") === "true",
     focused: active instanceof HTMLElement && root.contains(active) ? petDeskNodeKey(active) : "",
@@ -2172,10 +2167,6 @@ export function restorePetDeskState(root: HTMLElement, place: PetDeskPlace, rest
   if (later && place.laterOpen) later.open = true;
   const footer = root.querySelector<HTMLDetailsElement>("#pet-progress-footer");
   if (footer && place.progressFooterOpen) footer.open = true;
-  for (const id of place.expandedProgressLines) {
-    const disclosure = root.querySelector<HTMLDetailsElement>(`[data-pet-progress-lines-for="${CSS.escape(id)}"]`);
-    if (disclosure) disclosure.open = true;
-  }
   if (place.replyOpen) {
     const toggle = root.querySelector<HTMLButtonElement>("[data-pet-desk-reply-toggle]");
     if (toggle?.getAttribute("aria-expanded") === "false") toggle.click();

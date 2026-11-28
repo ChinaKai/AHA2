@@ -290,12 +290,13 @@ const longProgress = {
 };
 const overviewEleven = {...progressDesk, open_loops_total:15, ledger_waits_total:33, progress_total:2, progress:[
   progressRow("mixed-11", "Mixed workstreams", "needs_owner", 10, {lines_recorded:true, lines:[
-    progressLine("self-block", "Self with blocker", "self", "Investigating", "Out of capacity"),
+    {...progressLine("other-open", "Other open", "other", "Working"), state:"open"},
+    {...progressLine("self-block", "Self waiting with blocker", "self", "Investigating", "Out of capacity"), state:"waiting"},
     progressLine("owner", "Owner without blocker", "owner", "Awaiting reply"),
     progressLine("other-wait", "Other waiting", "other", "Waiting"),
     {...progressLine("other-block", "Other blocked", "other", "Waiting"), state:"blocked"},
-    progressLine("self", "Self in progress", "self", "Working"),
-    {...progressLine("other-open", "Other open", "other", "Working"), state:"open"},
+    {...progressLine("self-wait", "Self waiting without blocker", "self", "Ready to continue", " "), state:"waiting"},
+    progressLine("self", "Self open", "self", "Working"),
   ],pet_last_message:{at:minutesAgo(1439),text:"Recent pet note"}}),
   progressRow("fallback-11", "Fallback workstreams", "running", 10, {lines_recorded:true, lines:[
     progressLine("one", "Fall back to all", "self", "Working"),
@@ -461,11 +462,11 @@ if (records9) {
 const mobile11 = params.has("mobile11");
 if (mobile11) {
   const tasks = ${JSON.stringify(overviewEleven.progress)};
-  const titles = ["巡检卡在回传日志","等你确认验收范围","等现场反馈","等协作者解除阻塞","正在整理检查结果","已交给现场核对"];
+  const titles = ["已交给现场核对","巡检卡在回传日志","等你确认验收范围","等现场反馈","等协作者解除阻塞","等输入但没有卡点","正在整理检查结果"];
   tasks[0].title = "宠物工作台手机宽度验收";
   tasks[0].lines.forEach((line,i)=>Object.assign(line,{
-    title:titles[i],step:"核对安装和回执，记录现场反馈。",blocker:line.blocker ? "还缺本次回归的原始日志。" : "",
-    who:line.owner==="other"?"现场人员":"",plan:i===1?"先确定本轮验收范围，再开始截图。":"补齐现场信息之后继续验证。",
+    title:titles[i],step:"核对安装和回执，记录现场反馈。",blocker:line.blocker.trim() ? "还缺本次回归的原始日志。" : "",
+    who:line.owner==="other"?"现场人员":"",plan:i===2?"先确定本轮验收范围，再开始截图。":"补齐现场信息之后继续验证。",
   }));
   tasks[0].pet_last_message.text = "已发出催办审批，等主人确认。";
   tasks[1].title = "调整本地录制的验收说明";
@@ -1465,26 +1466,39 @@ async function checkOverviewEleven(browser) {
     await go(language);
     const mixed = page.locator('.pet-progress-task[aria-labelledby$="mixed-11"]');
     const fallback = page.locator('.pet-progress-task[aria-labelledby$="fallback-11"]');
-    const expand = mixed.locator("details > summary");
     const visibleLines = host => host.locator(".pet-progress-lines tbody tr:visible th").allTextContents();
-    assert.deepEqual(await visibleLines(mixed),["Owner without blocker","Self with blocker","Other waiting","Other blocked"]);
+    const ordered = [
+      "Owner without blocker","Self waiting without blocker","Self open",
+      "Self waiting with blocker","Other waiting","Other blocked","Other open",
+    ];
+    assert.deepEqual(await visibleLines(mixed),ordered);
     assert.deepEqual(await visibleLines(fallback),["Fall back to all","No attention needed"]);
-    assert.equal(await fallback.locator("details").count(),0);
+    assert.equal(await page.locator(".pet-progress-task details").count(),0);
     assert.match(await mixed.locator(".pet-progress-note").innerText(),/Recent pet note/);
     assert.equal(await fallback.locator(".pet-progress-note").count(),0);
-    assert.equal(await expand.innerText(),zh ? "另 2 条线在推进" : "Other workstreams in progress: 2");
-    await expand.press("Enter");
-    assert.equal((await visibleLines(mixed)).length,6);
-    assert.equal(await expand.innerText(),zh ? "收起推进中的线" : "Hide workstreams in progress");
+    const pending = mixed.locator(".pet-progress-self-pending");
+    const toDo = zh ? "任务自己（待做）" : "Task itself (to do)";
+    const doing = zh ? "任务自己（在做）" : "Task itself (doing)";
+    assert.deepEqual(await pending.allTextContents(),[toDo,toDo,toDo]);
+    assert.notEqual(await pending.first().evaluate(el=>getComputedStyle(el).backgroundColor),"rgba(0, 0, 0, 0)");
+    assert.equal(await fallback.getByText(doing,{exact:true}).count(),1);
+    assert.equal(await fallback.locator(".pet-progress-self-pending").count(),0);
+
+    const taskTitle = mixed.locator("h4 button");
+    await taskTitle.focus();
     await page.evaluate(() => {
-      document.querySelector("#pet-progress-table").dataset.step11Probe = "old";
+      document.querySelector("#pet-progress-table").dataset.step12Probe = "old";
+      window.__desk.progress.find(task=>task.task_id==="t-mixed-11").state = "running";
       window.__emit("task_status_changed");
     });
-    await page.waitForFunction(() => !document.querySelector("#pet-progress-table[data-step11-probe]"));
-    assert.equal((await visibleLines(mixed)).length,6);
-    assert.equal(await expand.evaluate(node=>document.activeElement === node),true);
-    await expand.press("Enter");
-    assert.equal((await visibleLines(mixed)).length,4);
+    await page.waitForFunction(() => !document.querySelector("#pet-progress-table[data-step12-probe]"));
+    assert.deepEqual(await visibleLines(mixed),ordered);
+    assert.equal(await mixed.getByText(doing,{exact:true}).count(),3);
+    assert.equal(await pending.count(),0);
+    assert.equal(await taskTitle.evaluate(node=>document.activeElement === node),true);
+    assert.ok(await page.evaluate(() =>
+      [document.scrollingElement,document.querySelector(".workspace"),document.querySelector(".pet-workbench-body")]
+        .every(el=>el.scrollHeight<=el.clientHeight+1)));
 
     assert.equal(await conclusion.innerText(),"巡检完成。");
     assert.equal(await conclusion.locator("[data-i18n-ignore]").count(),1);
@@ -1585,8 +1599,13 @@ async function checkMobileEleven(browser) {
       display:"grid",stack:true,labelsFit:true,labels:["谁负责","走到哪","卡点","怎么解"],
     });
     assert.match(await task.locator("h4").innerText(),/宠物工作台手机宽度验收/);
-    await task.locator("details > summary").click();
-    await checkCard(task.locator("details[open]"),width+" 折叠线");
+    assert.deepEqual(await task.locator(".pet-progress-lines tbody tr:visible th").allTextContents(),[
+      "等你确认验收范围","等输入但没有卡点","正在整理检查结果","巡检卡在回传日志","等现场反馈","等协作者解除阻塞","已交给现场核对",
+    ]);
+    assert.equal(await task.locator("details").count(),0);
+    assert.deepEqual(await task.locator(".pet-progress-self-pending").allTextContents(),Array(3).fill("任务自己（待做）"));
+    assert.equal(await overview.locator(".pet-progress-task").nth(1).getByText("任务自己（在做）",{exact:true}).count(),1);
+    assert.equal(await task.locator(".pet-progress-clamp").first().evaluate(node=>getComputedStyle(node).webkitLineClamp),"2");
     await task.locator(".pet-progress-actions [data-pet-watch-ignore]").click({trial:true});
     await approvalClick(overview.locator(".pet-progress-approvals [data-pet-approval-open]").first());
     for (const id of ["#pet-overview-follows","#pet-overview-unfollowed","#pet-overview-ignored"]) {
