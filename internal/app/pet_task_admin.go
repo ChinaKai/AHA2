@@ -373,7 +373,11 @@ type PetConversationItem struct {
 	Kind      string `json:"kind"`
 	Summary   string `json:"summary"`
 	CreatedAt string `json:"created_at"`
+	TurnID    string `json:"turn_id,omitempty"`
+	*PetTurnResultMeta
 }
+
+const petTaskConversationSummaryLimit = 2000
 
 func (s *Service) PetTaskConversation(ctx context.Context, taskID string, limit int) ([]PetConversationItem, error) {
 	task, err := s.petViewableTask(ctx, taskID)
@@ -386,45 +390,81 @@ func (s *Service) PetTaskConversation(ctx context.Context, taskID string, limit 
 	}
 	items := make([]PetConversationItem, 0, len(page.Items))
 	for _, item := range page.Items {
-		items = append(items, PetConversationItem{
+		row := PetConversationItem{
 			Sequence: item.Sequence, ID: item.ID, AgentID: item.AgentID,
 			Category: item.Category, Kind: item.Kind,
-			Summary: truncateAssistantText(item.Summary, 2000), CreatedAt: item.CreatedAt.Format(time.RFC3339),
-		})
+			CreatedAt: item.CreatedAt.Format(time.RFC3339),
+		}
+		switch {
+		case item.TurnID != "" && (item.RouteKind == "turn_result" ||
+			(item.RouteKind == "" && (item.Kind == "agent_message" || item.Kind == "agent_result"))):
+			row.TurnID = item.TurnID
+			row.Summary, row.PetTurnResultMeta = petTurnResultPreview(item.Summary, petTaskConversationSummaryLimit)
+		default:
+			row.Summary = truncateAssistantText(item.Summary, petTaskConversationSummaryLimit)
+			if item.TurnID != "" && (item.Kind == "agent_result_routed" || item.Kind == "collaboration_result_routed") {
+				if result, _ := item.Payload["result"].(string); result != "" {
+					row.TurnID = item.TurnID
+					_, row.PetTurnResultMeta = petTurnResultPreview(result, 0)
+					// The summary includes a routing header. Restart at zero
+					// when it no longer contains all of the raw result.
+					if row.Summary != item.Summary {
+						start := 0
+						row.Truncated, row.NextOffset = true, &start
+					}
+				}
+			}
+		}
+		items = append(items, row)
 	}
 	return items, nil
 }
 
 type PetTurnBrief struct {
-	ID        string `json:"id"`
-	AgentID   string `json:"agent_id"`
-	Sequence  int    `json:"sequence"`
-	Status    string `json:"status"`
-	Result    string `json:"result,omitempty"`
-	Error     string `json:"error,omitempty"`
-	CreatedAt string `json:"created_at,omitempty"`
+	ID        string  `json:"id"`
+	AgentID   string  `json:"agent_id"`
+	Sequence  int     `json:"sequence"`
+	Status    string  `json:"status"`
+	Result    *string `json:"result,omitempty"`
+	Error     string  `json:"error,omitempty"`
+	CreatedAt string  `json:"created_at,omitempty"`
+	*PetTurnResultMeta
 }
 
 func (s *Service) PetTaskTurns(ctx context.Context, taskID string, limit int) ([]PetTurnBrief, error) {
+	return s.petTaskTurns(ctx, taskID, limit, "", nil)
+}
+
+func (s *Service) petTaskTurns(ctx context.Context, taskID string, limit int, turnID string, page *petTurnResultPage) ([]PetTurnBrief, error) {
 	task, err := s.petViewableTask(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 || limit > 50 {
-		limit = 20
-	}
-	turns, err := s.store.ListTurns(ctx, task.ID)
-	if err != nil {
-		return nil, err
-	}
-	if len(turns) > limit {
-		turns = turns[len(turns)-limit:]
+	var turns []domain.Turn
+	if turnID = strings.TrimSpace(turnID); turnID != "" {
+		turn, err := s.petResultTurn(ctx, task.ID, turnID)
+		if err != nil {
+			return nil, err
+		}
+		turns = []domain.Turn{turn}
+	} else {
+		if limit <= 0 || limit > 50 {
+			limit = 20
+		}
+		turns, err = s.store.ListTurns(ctx, task.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(turns) > limit {
+			turns = turns[len(turns)-limit:]
+		}
 	}
 	items := make([]PetTurnBrief, 0, len(turns))
 	for _, turn := range turns {
+		result, meta := page.read(turn.Result, petTaskTurnsResultLimit)
 		items = append(items, PetTurnBrief{
 			ID: turn.ID, AgentID: turn.AgentID, Sequence: turn.Sequence,
-			Status: string(turn.Status), Result: truncateAssistantText(turn.Result, 3000),
+			Status: string(turn.Status), Result: result, PetTurnResultMeta: meta,
 			Error: truncateAssistantText(turn.Error, 2000), CreatedAt: turn.QueuedAt.Format(time.RFC3339),
 		})
 	}

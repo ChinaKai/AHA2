@@ -72,6 +72,7 @@ func (s *Store) taskStateCardBatch(ctx context.Context, args []any, result map[s
 // needs to tell "still running", "finished cleanly" and "stopped with an
 // error" apart.
 type MainTurnBrief struct {
+	ID         string
 	TaskID     string
 	Status     string
 	Error      string
@@ -98,7 +99,7 @@ func (s *Store) LatestMainTurnBriefsWithResults(ctx context.Context, taskIDs []s
 
 func (s *Store) latestMainTurnBriefBatch(ctx context.Context, args []any, includeResult bool, result map[string]MainTurnBrief) error {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT t.task_id,t.status,t.error,CASE WHEN ? THEN t.result ELSE '' END,t.queued_at,t.started_at,t.finished_at
+		SELECT t.id,t.task_id,t.status,t.error,CASE WHEN ? THEN t.result ELSE '' END,t.queued_at,t.started_at,t.finished_at
 		FROM turns t
 		WHERE t.agent_id='main' AND t.task_id IN (`+placeholders(len(args))+`)
 		  AND t.sequence=(SELECT MAX(sequence) FROM turns WHERE task_id=t.task_id AND agent_id='main')`, append([]any{includeResult}, args...)...)
@@ -109,7 +110,7 @@ func (s *Store) latestMainTurnBriefBatch(ctx context.Context, args []any, includ
 	for rows.Next() {
 		var item MainTurnBrief
 		var queuedAt, startedAt, finishedAt string
-		if err := rows.Scan(&item.TaskID, &item.Status, &item.Error, &item.Result, &queuedAt, &startedAt, &finishedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.TaskID, &item.Status, &item.Error, &item.Result, &queuedAt, &startedAt, &finishedAt); err != nil {
 			return err
 		}
 		item.QueuedAt = parseTime(queuedAt)

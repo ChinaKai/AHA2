@@ -1223,7 +1223,7 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_overview", Description: "只读查看 AHA2 项目、任务、渠道的汇总和需要关注的任务", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_pet_work_state", Description: "开始工作前查看：巡检快照、未闭环且我创建或关注的任务（open_tasks）、owner 已搁置的任务（ignored_tasks，只在 owner 明确要求时处理）、审批、未处理的知识库自动同步异常（notifications）和最近 Task 进展。默认只返回最近 8 条审批/工作动态且不含 last_turn_result（默认以 16KB 为预算，保留全部未闭环任务；history_truncated 表示压掉了历史，open_task_details_truncated 表示精简了关注任务的详情）；需要完整历史时传 history_limit（最多 50）和 include_turn_results=true，open_tasks 里 owner_questions>0 表示该任务的状态卡写了等 owner 决定的事；stuck_tasks 列出等 owner 或等别人已超时的任务；stalled_tasks 列出自己能继续却停下的已关注任务或我创建的任务；单任务详情用 aha_task_detail/aha_task_turns", Parameters: map[string]any{
+		{Name: "aha_pet_work_state", Description: "开始工作前查看：巡检快照、未闭环且我创建或关注的任务（open_tasks）、owner 已搁置的任务（ignored_tasks，只在 owner 明确要求时处理）、审批、未处理的知识库自动同步异常（notifications）和最近 Task 进展。默认只返回最近 8 条审批/工作动态且不含 last_turn_result（默认以 16KB 为预算，保留全部未闭环任务；history_truncated 表示压掉了历史，open_task_details_truncated 表示精简了关注任务的详情）；需要完整历史时传 history_limit（最多 50）和 include_turn_results=true。结果预览带 turn_id、truncated、total_chars、offset，截断时用对应 task_id、turn_id 和 offset=next_offset 调用 aha_task_turns 续读。长度和偏移按 Unicode 码点计算。open_tasks 里 owner_questions>0 表示该任务的状态卡写了等 owner 决定的事；stuck_tasks 列出等 owner 或等别人已超时的任务；stalled_tasks 列出自己能继续却停下的已关注任务或我创建的任务；单任务详情用 aha_task_detail/aha_task_turns", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"history_limit": map[string]any{
 					"type": "integer", "minimum": 0, "maximum": 50,
@@ -1235,7 +1235,7 @@ func ahaPetTools() []gateway.ChatTool {
 				},
 				"turn_result_chars": map[string]any{
 					"type": "integer", "minimum": 0, "maximum": 20000,
-					"description": "include_turn_results=true 时 last_turn_result 的最大字符数；0 或缺省表示不截断",
+					"description": "include_turn_results=true 时 last_turn_result 预览的最大 Unicode 码点数；0 或缺省表示无长度上限",
 				},
 			},
 		}},
@@ -1266,9 +1266,12 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":  map[string]any{"type": "string", "description": "为什么需要这项权限；必填"},
 			}, "required": []string{"permission", "enabled", "reason"},
 		}},
-		{Name: "aha_task_detail", Description: "只读查看一个 Task 的状态、目标、状态卡（state_card：现在到哪、下一步、分线、等 owner 决定的事）和最近一次 Turn 的错误/结果", Parameters: map[string]any{
+		{Name: "aha_task_detail", Description: "只读查看 Task 状态、目标、状态卡和最近一次 Turn 的错误/结果。传 turn_id 可固定读取指定 Turn（last_turn_status、last_error、last_result 对应该 Turn）。默认保留 2000 码点的结果预览，传 offset 或 limit 读取原文片段。truncated 表示还有内容可读，total_chars、offset、next_offset 均按 Unicode 码点计算。续读传 task_id、返回的 turn_id 和 offset=next_offset；offset 大于等于 total_chars 时返回空字符串。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
+				"turn_id": map[string]any{"type": "string", "description": "指定 Turn ID，缺省读取最近一次"},
+				"offset":  map[string]any{"type": "integer", "minimum": 0, "description": "原文片段起点，默认 0"},
+				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": petTaskDetailResultLimit, "description": "原文片段最大码点数，默认 2000"},
 			}, "required": []string{"task_id"},
 		}},
 		{Name: "aha_list_projects", Description: "只读列出项目和 Workspace，用于选择创建 Task 的位置", Parameters: map[string]any{
@@ -2018,16 +2021,19 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_reset_task_session", Description: "重置 Task main Agent 的 Backend Session", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_conversation", Description: "只读读取 Task 的会话记录", Parameters: map[string]any{
+		{Name: "aha_task_conversation", Description: "只读读取 Task 的会话记录。最终回复和转发的单条 Turn 结果摘要带 turn_id、truncated、total_chars、offset。截断时用 task_id、turn_id 和 offset=next_offset 调用 aha_task_turns 续读，长度和偏移按 Unicode 码点计算。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_turns", Description: "只读读取 Task 的 Turn 状态、结果和错误", Parameters: map[string]any{
+		{Name: "aha_task_turns", Description: "只读读取 Task 的 Turn 状态、结果和错误。默认列出最近 20 个 Turn，每个结果保留 3000 码点的预览。传 turn_id 时数组只含该 Turn。传 offset 或 result_limit 读取原文片段；truncated 表示还有内容可读，total_chars、offset、next_offset 均按 Unicode 码点计算。续读传 task_id、该行 id（作为 turn_id）和 offset=next_offset；offset 大于等于 total_chars 时返回空字符串。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"task_id": map[string]any{"type": "string"},
-				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
+				"task_id":      map[string]any{"type": "string"},
+				"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "列表的 Turn 数，默认 20；指定 turn_id 时只返回该 Turn"},
+				"turn_id":      map[string]any{"type": "string", "description": "指定 Turn ID，固定读取同一结果"},
+				"offset":       map[string]any{"type": "integer", "minimum": 0, "description": "原文片段起点，默认 0"},
+				"result_limit": map[string]any{"type": "integer", "minimum": 1, "maximum": petTaskTurnsResultLimit, "description": "每条原文片段最大码点数，默认 3000"},
 			}, "required": []string{"task_id"},
 		}},
 		{Name: "aha_list_mcp_servers", Description: "只读列出 MCP server 的 id、name、transport、enabled、builtin、health 和工具数量；只返回 env/header 键名，绝不返回值。", Parameters: map[string]any{
@@ -2275,12 +2281,19 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 		return string(data), nil
 	case "aha_task_detail":
 		var input struct {
-			TaskID string `json:"task_id"`
+			TaskID string          `json:"task_id"`
+			TurnID string          `json:"turn_id"`
+			Offset json.RawMessage `json:"offset"`
+			Limit  json.RawMessage `json:"limit"`
 		}
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid task_id")
 		}
-		detail, err := s.PetTaskDetail(ctx, input.TaskID)
+		page, err := parsePetTurnResultPage(input.Offset, input.Limit, petTaskDetailResultLimit, "limit")
+		if err != nil {
+			return "", err
+		}
+		detail, err := s.petTaskDetail(ctx, input.TaskID, input.TurnID, page)
 		if err != nil {
 			return "", err
 		}
@@ -3379,13 +3392,20 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 		return string(data), nil
 	case "aha_task_turns":
 		var input struct {
-			TaskID string `json:"task_id"`
-			Limit  int    `json:"limit"`
+			TaskID      string          `json:"task_id"`
+			Limit       int             `json:"limit"`
+			TurnID      string          `json:"turn_id"`
+			Offset      json.RawMessage `json:"offset"`
+			ResultLimit json.RawMessage `json:"result_limit"`
 		}
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid task turns request")
 		}
-		items, err := s.PetTaskTurns(ctx, input.TaskID, input.Limit)
+		page, err := parsePetTurnResultPage(input.Offset, input.ResultLimit, petTaskTurnsResultLimit, "result_limit")
+		if err != nil {
+			return "", err
+		}
+		items, err := s.petTaskTurns(ctx, input.TaskID, input.Limit, input.TurnID, page)
 		if err != nil {
 			return "", err
 		}

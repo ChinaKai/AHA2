@@ -2,9 +2,11 @@ package app
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -76,7 +78,7 @@ func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing
 		t.Fatalf("ignored watch was notified: %#v", watch)
 	}
 	// Exercise the delivery-time gate for a callback queued before the ignore.
-	fixture.service.deliverPetTaskStatusMessage(task.ID, fixture.service.petTaskStatusMessage(fixture.ctx, task, domain.TaskCompleted), true)
+	fixture.service.deliverPetTaskStatusMessage(task.ID, fixture.service.petTaskStatusMessage(fixture.ctx, task, domain.TaskCompleted, domain.Turn{}), true)
 	if watch, err := fixture.database.PetTaskWatch(fixture.ctx, task.ID); err != nil || !watch.Ignored {
 		t.Fatalf("deferred delivery removed ignore: watch=%+v err=%v", watch, err)
 	}
@@ -408,7 +410,7 @@ func TestPetWatchedTaskStatusNotification(t *testing.T) {
 	}
 	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, PetSettingsInput{
 		Enabled: true, ChatModelID: fixture.model.ID, Actions: []string{"walk"},
-		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
+		IdleMinutes: 5, QuietEnabled: boolPointer(false), QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
 		AllowViewTasks: boolPointer(true), AllowCreateTasks: boolPointer(true),
 		AllowCreateWorkspaces: boolPointer(true), AllowMessageTasks: boolPointer(true),
 		AllowManageModels: boolPointer(true), AllowManageKnowledge: boolPointer(true),
@@ -444,38 +446,66 @@ func TestPetWatchedTaskStatusNotification(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := fixture.service.now().UTC()
+	input := domain.Message{
+		ID: domain.NewID("message"), TaskID: task.ID, Role: "user", Sender: "owner", Content: "go", CreatedAt: now,
+	}
+	if err := fixture.database.AddMessage(fixture.ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	turn := domain.Turn{
+		ID: domain.NewID("turn"), TaskID: task.ID, AgentID: "main", Sequence: 1,
+		InputMessageID: input.ID, Status: domain.TurnFailed, RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID,
+		Result: strings.Repeat("结果👩‍💻\n", 360) + "结束", QueuedAt: now, FinishedAt: now,
+	}
+	if err := fixture.database.CreateTurn(fixture.ctx, turn); err != nil {
+		t.Fatal(err)
+	}
 	if err := fixture.database.UpdateTaskStatus(fixture.ctx, task.ID, domain.TaskDraft, domain.TaskPreparing, now.Format(time.RFC3339Nano), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := fixture.database.UpdateTaskStatus(fixture.ctx, task.ID, domain.TaskPreparing, domain.TaskFailed, now.Format(time.RFC3339Nano), ""); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
+	wantMeta := fmt.Sprintf("task_id=%s turn_id=%s truncated=true total_chars=%d offset=0 next_offset=1199",
+		task.ID, turn.ID, utf8.RuneCountInString(turn.Result))
+	wantPreview := truncateAssistantText(turn.Result, 1200)
+	var message string
 	for {
-		watch, watchErr := fixture.database.PetTaskWatch(fixture.ctx, task.ID)
-		if watchErr == nil && watch.LastNotifiedStatus == string(domain.TaskFailed) {
+		messages, err := fixture.database.ListMessages(fixture.ctx, petTaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range messages {
+			if strings.HasPrefix(item.Content, "[任务动态]") {
+				message = item.Content
+				break
+			}
+		}
+		if message != "" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("watch was not notified: %#v err=%v", watch, watchErr)
+			t.Fatal("Task status did not enqueue a wake")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	message := fixture.service.petTaskStatusMessage(fixture.ctx, task, domain.TaskFailed)
-	if !strings.Contains(message, task.Code) || !strings.Contains(message, "failed") {
+	if !strings.Contains(message, task.Code) || !strings.Contains(message, "failed") ||
+		!strings.Contains(message, wantMeta) || !strings.Contains(message, "\n结果："+wantPreview+"\n") {
 		t.Fatalf("notification message=%q", message)
 	}
 	if _, err := fixture.database.UpdateGeneralSettings(fixture.ctx, domain.GeneralSettings{Language: domain.LanguageEnglish}); err != nil {
 		t.Fatal(err)
 	}
-	english := fixture.service.petTaskStatusMessage(fixture.ctx, task, domain.TaskFailed)
-	if !strings.Contains(english, "[Task update]") || !strings.Contains(english, "changed status to failed") || strings.Contains(english, "任务动态") {
+	english := fixture.service.petTaskStatusMessage(fixture.ctx, task, domain.TaskFailed, turn)
+	if !strings.Contains(english, "[Task update]") || !strings.Contains(english, "changed status to failed") ||
+		!strings.Contains(english, wantMeta) || !strings.Contains(english, "\nResult: "+wantPreview+"\n") {
 		t.Fatalf("English task update=%q", english)
 	}
 
 	// The store listener should not notify for intermediate states.
 	watch, err := fixture.database.PetTaskWatch(fixture.ctx, task.ID)
-	if err != nil || watch.LastNotifiedStatus != string(domain.TaskFailed) {
+	if err != nil || watch.LastNotifiedStatus != string(domain.TaskFailed) || watch.LastNotifiedTurnID != turn.ID {
 		t.Fatalf("watch=%#v err=%v", watch, err)
 	}
 }
