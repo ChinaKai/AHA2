@@ -329,7 +329,7 @@ func (s *Store) AddConversationItemWithAttachments(ctx context.Context, item dom
 		return domain.ConversationItem{}, err
 	}
 	defer tx.Rollback()
-	attachments, err := bindAttachmentsTx(ctx, tx, item.TaskID, item.ID, attachmentIDs)
+	attachments, err := s.bindAttachmentsTx(ctx, tx, item.TaskID, item.ID, attachmentIDs)
 	if err != nil {
 		return domain.ConversationItem{}, err
 	}

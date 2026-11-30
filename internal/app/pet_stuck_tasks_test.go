@@ -91,7 +91,7 @@ func TestPetWorkStateStuckTasks(t *testing.T) {
 	}{{"earlier", 5 * time.Minute}, {"latest", 10 * time.Second}} {
 		if _, _, _, err := f.database.EnqueuePetDelegatedMessage(f.ctx, domain.Message{
 			ID: msg.id, TaskID: "owner-edge", Sender: "pet", Role: "user", Content: "answer", CreatedAt: f.now.Add(-msg.ago),
-		}, "main", nil); err != nil {
+		}, "main", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

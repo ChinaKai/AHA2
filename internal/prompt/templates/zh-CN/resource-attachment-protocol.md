@@ -4,7 +4,7 @@
 
 ## 上传与绑定
 
-对每个 Task，发送图片或文件都需要在允许的 Task 工作区内准备实际文件字节。
+上传新文件前，在允许的 Task 工作区内准备好实际文件。
 
 1. 使用 `POST /api/v1/agent/turn/attachments` 以 multipart/form-data 上传文件，包含一个 `file` 字段。
 2. 验证成功并读取返回的 `attachment.id`。
@@ -12,9 +12,15 @@
 
 仅上传不会发布消息；生成的预览、描述、Markdown 和本地路径都不是附件。
 
+## 发给另一个 Task
+
+把本 Task 的附件 ID 放进消息工具的 `attachment_ids`。普通 Main 用 `aha2_core.task_message` 发给同一 Project 内可写的 Task。宠物用 `aha_send_task_message`，沿用 `message_tasks` 权限和原有的目标范围，包括已有的跨 Project 发消息能力。宠物也可以照常发送已在目标 Task 下的未绑定附件。
+
+服务端给转存的附件分配目标 Task 下的新 ID，绑定到消息后返回新 ID 和 `message_id`。源附件及原有绑定继续保留，也可以发送以前 Turn 上传的附件。每条消息最多带 8 份附件，转存的单份文件最多 200 MiB。目标 Task 用新 ID 读取附件。
+
 ## 边界
 
-- 绝不要复用或猜测其他 Task 的附件 ID。
+- 上传、绑定和读取时，只用当前 Task 的附件 ID。跨 Task 投递时，通过消息工具发送有权使用的附件 ID。
 - 如果文件创建、上传或消息绑定失败，如实报告失败阶段。
 - 成功绑定只确认与 AHA 消息的关联；只有在结果或 Owner 反馈确认后，才能声称 Web 可见、渠道投递或回执。
 - 群组进度更新不发送附件；仅 Web 的 Task 不会自动镜像到外部渠道。

@@ -48,7 +48,11 @@ func (s *Store) EventsAfter(ctx context.Context, aggregateType, aggregateID stri
 }
 
 func (s *Store) AppendAudit(ctx context.Context, ownerID, action, resourceType, resourceID string, data map[string]any, occurredAt string) error {
-	_, err := s.db.ExecContext(ctx, `
+	return appendAudit(ctx, s.db, ownerID, action, resourceType, resourceID, data, occurredAt)
+}
+
+func appendAudit(ctx context.Context, db conversationExecer, ownerID, action, resourceType, resourceID string, data map[string]any, occurredAt string) error {
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO audit_events(id,owner_id,action,resource_type,resource_id,data_json,occurred_at)
 		VALUES(?,?,?,?,?,?,?)`,
 		domain.NewID("audit"), ownerID, action, resourceType, resourceID, encodeJSON(data), occurredAt,

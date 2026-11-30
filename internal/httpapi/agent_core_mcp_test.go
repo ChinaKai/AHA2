@@ -520,11 +520,36 @@ func TestAgentCoreMCPTaskScopeAndPeerMessageSource(t *testing.T) {
 		t.Fatalf("task_list leaked or missed tasks: %s", list.Text)
 	}
 
+	source, err := h.database.CreateAttachment(h.ctx, base.ID, "peer.txt", "text/plain", []byte("peer attachment"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetDraft, err := h.database.CreateAttachment(h.ctx, peer.ID, "draft.txt", "text/plain", []byte("target draft"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if denied := coreMCPCallTool(t, url, token, "task_message", map[string]any{
+		"target_task_id": peer.ID, "attachment_ids": []string{targetDraft.ID},
+	}); !denied.IsError || denied.Text != "attachment_not_found" {
+		t.Fatalf("peer used target draft attachment: %+v", denied)
+	}
 	sent := coreMCPCallTool(t, url, token, "task_message", map[string]any{
-		"target_task_id": peer.ID, "content": "hello peer",
+		"target_task_id": peer.ID, "content": "hello peer", "attachment_ids": []string{source.ID},
 	})
 	if sent.Status != http.StatusOK || sent.IsError || !strings.Contains(sent.Text, peer.ID) {
 		t.Fatalf("task_message status=%d payload=%#v", sent.Status, sent)
+	}
+	var receipt struct {
+		MessageID     string   `json:"message_id"`
+		AttachmentIDs []string `json:"attachment_ids"`
+	}
+	decodeMCPText(t, sent, &receipt)
+	if len(receipt.AttachmentIDs) != 1 || receipt.AttachmentIDs[0] == source.ID || receipt.MessageID == "" {
+		t.Fatalf("peer delivery receipt=%+v", receipt)
+	}
+	if targetAttachment, err := h.database.Attachment(h.ctx, peer.ID, receipt.AttachmentIDs[0]); err != nil ||
+		targetAttachment.SHA256 != source.SHA256 || targetAttachment.MessageID != receipt.MessageID {
+		t.Fatalf("peer target attachment=%+v err=%v", targetAttachment, err)
 	}
 	waitForTaskStatus(t, h.database, peer.ID, domain.TaskWaitingUser)
 	page, err := h.database.ConversationPageForAgent(h.ctx, peer.ID, "main", 0, 0, 50, nil)
@@ -555,7 +580,7 @@ func TestAgentCoreMCPTaskScopeAndPeerMessageSource(t *testing.T) {
 		t.Fatalf("cross project task_message status=%d payload=%#v", call.Status, call)
 	}
 	if call := coreMCPCallTool(t, url, token, "task_message", map[string]any{
-		"target_task_id": peer.ID, "content": "strict", "attachment_ids": []string{"a"},
+		"target_task_id": peer.ID, "content": "strict", "source_task_id": foreign.ID,
 	}); !call.IsError || call.Status != http.StatusOK {
 		t.Fatalf("unknown argument status=%d payload=%#v", call.Status, call)
 	}

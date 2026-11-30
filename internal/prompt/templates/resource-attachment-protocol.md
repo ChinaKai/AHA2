@@ -4,7 +4,7 @@ This is the complete procedure for attaching a file to an AHA message. Read it w
 
 ## Upload and bind
 
-For every Task, sending an image or file requires the actual file bytes inside the permitted Task workspace.
+For a new upload, prepare the actual file bytes inside the permitted Task workspace.
 
 1. Upload the file with `POST /api/v1/agent/turn/attachments` as multipart/form-data with one `file` field.
 2. Verify success and read the returned `attachment.id`.
@@ -12,9 +12,15 @@ For every Task, sending an image or file requires the actual file bytes inside t
 
 Upload alone does not publish a message; generated previews, descriptions, Markdown, and local paths are not attachments.
 
+## Send to another Task
+
+Pass the IDs of attachments owned by this Task in the message tool's `attachment_ids`. Use `aha2_core.task_message` as Main for a writable Task in the same Project. The pet uses `aha_send_task_message` under its existing `message_tasks` permission and destination rules, including its existing access across Projects. The pet can also send an unbound attachment already in the target Task as before.
+
+The server gives transferred attachments new IDs in the target Task and returns those IDs with `message_id` after binding them. The source files and bindings stay available, including uploads from earlier Turns. Each message accepts up to 8 attachments. Each transferred file is limited to 200 MiB. Use the target IDs to read attachments from the target Task.
+
 ## Boundaries
 
-- Never reuse or guess an attachment ID from another Task.
+- Never reuse or guess an attachment ID from another Task in upload, bind, or read operations. Use the message tool and IDs you are authorized to send for cross-Task delivery.
 - If file creation, upload, or message binding fails, report that stage honestly.
 - Successful binding confirms only association with the AHA message; claim Web visibility, channel delivery, or receipt only from a confirmed result or Owner feedback.
 - Group progress updates do not send attachments, and a Web-only Task is not automatically mirrored to an external channel.

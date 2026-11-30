@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,9 @@ import (
 )
 
 const maxAttachmentNameRunes = 180
+
+// MaxAttachmentBytes is the per-file upload and cross-Task delivery limit.
+const MaxAttachmentBytes = 200 << 20
 
 func cleanAttachmentName(value string) string {
 	value = filepath.Base(strings.TrimSpace(value))
@@ -136,7 +140,7 @@ func scanAttachment(scanner interface{ Scan(...any) error }) (domain.Attachment,
 }
 
 func (s *Store) Attachment(ctx context.Context, taskID, id string) (domain.Attachment, error) {
-	return scanAttachment(s.db.QueryRowContext(ctx, `SELECT id,task_id,message_id,name,media_type,size_bytes,sha256,created_at FROM attachments WHERE id=? AND task_id=?`, id, taskID))
+	return taskAttachment(ctx, s.db, taskID, id)
 }
 
 func (s *Store) ListTaskAttachments(ctx context.Context, taskID string) ([]domain.Attachment, error) {
@@ -222,29 +226,33 @@ func (s *Store) OpenAttachmentContent(item domain.Attachment) (*os.File, error) 
 	return os.Open(filepath.Join(s.dataDir, "attachments", "blobs", item.SHA256[:2], item.SHA256))
 }
 
-func (s *Store) ValidateDraftAttachments(ctx context.Context, taskID string, ids []string) error {
-	if len(ids) > 8 {
-		return fmt.Errorf("at most 8 attachments are allowed")
-	}
-	seen := map[string]bool{}
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			return fmt.Errorf("invalid attachment selection")
-		}
-		seen[id] = true
-		item, err := s.Attachment(ctx, taskID, id)
-		if err != nil {
-			return fmt.Errorf("attachment %s: %w", id, err)
-		}
-		if item.MessageID != "" {
-			return fmt.Errorf("attachment is already sent")
-		}
-	}
-	return nil
+// TaskMessageAttachmentSource is derived from the authorized caller by the
+// message service. The pet may also bind an unsent attachment in the target
+// Task for compatibility with existing pet uploads.
+type TaskMessageAttachmentSource struct {
+	TaskID            string
+	Actor             string
+	AllowTargetDrafts bool
 }
 
-func bindAttachmentsTx(ctx context.Context, tx *sql.Tx, taskID, messageID string, ids []string) ([]domain.Attachment, error) {
+type attachmentQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func taskAttachment(ctx context.Context, db attachmentQueryer, taskID, id string) (domain.Attachment, error) {
+	return scanAttachment(db.QueryRowContext(ctx, `SELECT id,task_id,message_id,name,media_type,size_bytes,sha256,created_at FROM attachments WHERE id=? AND task_id=?`, id, taskID))
+}
+
+func (s *Store) ValidateDraftAttachments(ctx context.Context, taskID string, ids []string) error {
+	return s.ValidateTaskMessageAttachments(ctx, taskID, ids, nil)
+}
+
+func (s *Store) ValidateTaskMessageAttachments(ctx context.Context, taskID string, ids []string, source *TaskMessageAttachmentSource) error {
+	_, err := s.resolveMessageAttachments(ctx, s.db, taskID, ids, source)
+	return err
+}
+
+func (s *Store) resolveMessageAttachments(ctx context.Context, db attachmentQueryer, taskID string, ids []string, source *TaskMessageAttachmentSource) ([]domain.Attachment, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -259,20 +267,89 @@ func bindAttachmentsTx(ctx context.Context, tx *sql.Tx, taskID, messageID string
 			return nil, fmt.Errorf("invalid attachment selection")
 		}
 		seen[id] = true
-		item, err := scanAttachment(tx.QueryRowContext(ctx, `SELECT id,task_id,message_id,name,media_type,size_bytes,sha256,created_at FROM attachments WHERE id=? AND task_id=?`, id, taskID))
+		ownerTaskID := taskID
+		if source != nil && !source.AllowTargetDrafts {
+			ownerTaskID = source.TaskID
+		}
+		item, err := taskAttachment(ctx, db, ownerTaskID, id)
+		if source != nil && source.AllowTargetDrafts && errors.Is(err, sql.ErrNoRows) {
+			item, err = taskAttachment(ctx, db, source.TaskID, id)
+		}
+		if source != nil && errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("attachment_not_found")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("attachment %s: %w", id, err)
 		}
-		if item.MessageID != "" {
+		if item.TaskID != taskID {
+			if err := s.validateTransferAttachment(item); err != nil {
+				return nil, err
+			}
+		} else if item.MessageID != "" {
 			return nil, fmt.Errorf("attachment is already sent")
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE attachments SET message_id=? WHERE id=? AND task_id=? AND message_id=''`, messageID, id, taskID); err != nil {
-			return nil, err
-		}
-		item.MessageID = messageID
 		result = append(result, item)
 	}
 	return result, nil
+}
+
+func (s *Store) validateTransferAttachment(item domain.Attachment) error {
+	if item.Size > MaxAttachmentBytes {
+		return fmt.Errorf("attachment_too_large: maximum file size is 200 MiB")
+	}
+	file, err := s.OpenAttachmentContent(item)
+	if err != nil {
+		return fmt.Errorf("attachment_content_not_found")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("attachment_content_not_found")
+	}
+	if info.Size() > MaxAttachmentBytes {
+		return fmt.Errorf("attachment_too_large: maximum file size is 200 MiB")
+	}
+	if item.Size < 1 || info.Size() != item.Size {
+		return fmt.Errorf("attachment_integrity_failed")
+	}
+	return nil
+}
+
+func (s *Store) bindAttachmentsTx(ctx context.Context, tx *sql.Tx, taskID, messageID string, ids []string) ([]domain.Attachment, error) {
+	return s.bindTaskMessageAttachmentsTx(ctx, tx, taskID, messageID, ids, nil, time.Time{})
+}
+
+func (s *Store) bindTaskMessageAttachmentsTx(ctx context.Context, tx *sql.Tx, taskID, messageID string, ids []string, source *TaskMessageAttachmentSource, now time.Time) ([]domain.Attachment, error) {
+	items, err := s.resolveMessageAttachments(ctx, tx, taskID, ids, source)
+	if err != nil {
+		return nil, err
+	}
+	for i, item := range items {
+		item.MessageID = messageID
+		if item.TaskID == taskID {
+			if _, err := tx.ExecContext(ctx, `UPDATE attachments SET message_id=? WHERE id=? AND task_id=? AND message_id=''`, messageID, item.ID, taskID); err != nil {
+				return nil, err
+			}
+		} else {
+			// Blobs are immutable and addressed by hash. The target owns a new
+			// attachment row and shares the durable blob with the source row.
+			sourceID := item.ID
+			item.ID, item.TaskID, item.CreatedAt = domain.NewID("attachment"), taskID, now
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO attachments(id,task_id,message_id,name,media_type,size_bytes,sha256,created_at)
+				VALUES(?,?,?,?,?,?,?,?)`, item.ID, taskID, messageID, item.Name, item.MediaType, item.Size, item.SHA256, timeString(now)); err != nil {
+				return nil, err
+			}
+			if err := appendAudit(ctx, tx, source.Actor, "attachment.transfer", "attachment", item.ID, map[string]any{
+				"source_task_id": source.TaskID, "target_task_id": taskID,
+				"source_attachment_id": sourceID, "message_id": messageID, "size": item.Size,
+			}, timeString(now)); err != nil {
+				return nil, err
+			}
+		}
+		items[i] = item
+	}
+	return items, nil
 }
 
 func (s *Store) DeleteDraftAttachment(ctx context.Context, taskID, id string) error {

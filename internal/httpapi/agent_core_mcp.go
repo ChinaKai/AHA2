@@ -304,23 +304,31 @@ func (s *Server) callAgentCoreMCPTool(writer http.ResponseWriter, request *http.
 
 	case "task_message":
 		var args struct {
-			TargetTaskID string `json:"target_task_id"`
-			Content      string `json:"content"`
+			TargetTaskID  string   `json:"target_task_id"`
+			Content       string   `json:"content"`
+			AttachmentIDs []string `json:"attachment_ids"`
 		}
 		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil ||
 			strings.TrimSpace(args.TargetTaskID) == "" ||
-			strings.TrimSpace(args.Content) == "" || len([]rune(args.Content)) > 8000 {
+			(strings.TrimSpace(args.Content) == "" && len(args.AttachmentIDs) == 0) || len([]rune(args.Content)) > 8000 {
 			auditResult = "invalid"
-			toolError("task_message needs target_task_id and 1-8000 characters of content")
+			toolError("task_message needs target_task_id and content or attachment_ids, with at most 8000 characters of text")
 			return
 		}
-		turn, err := s.app.SubmitPeerTaskMessage(request.Context(), claims, args.TargetTaskID, args.Content)
+		result, err := s.app.SubmitPeerTaskMessage(request.Context(), claims, args.TargetTaskID, args.Content, args.AttachmentIDs)
 		if err != nil {
 			auditResult = "error"
 			fail(err)
 			return
 		}
-		respondJSON(map[string]any{"ok": true, "target_task_id": args.TargetTaskID, "turn_id": turn.ID})
+		reply := map[string]any{"ok": true, "target_task_id": args.TargetTaskID, "turn_id": result.ID, "message_id": result.MessageID}
+		if len(result.AttachmentIDs) > 0 {
+			reply["attachment_ids"] = result.AttachmentIDs
+		}
+		if result.ScheduleFailed {
+			reply["schedule_failed"] = true
+		}
+		respondJSON(reply)
 
 	case "attachment_materialize":
 		var args materializeAttachmentInput
@@ -557,8 +565,8 @@ func coreMCPTools() []mcpTool {
 		},
 		{
 			Name: "task_message",
-			Description: "Send a message to another Task in the same Project. Main Agent only. " +
-				"The target sees the source as a peer Task, never as the Owner.",
+			Description: "Send an internal message or attachments to another writable Task in the same Project. Main Agent only. " +
+				"The target sees the source as a peer Task. Returns message_id and any new target attachment_ids.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -566,11 +574,15 @@ func coreMCPTools() []mcpTool {
 						"type": "string", "description": "Target Task ID in the same Project.",
 					},
 					"content": map[string]any{
-						"type": "string", "minLength": 1, "maxLength": 8000,
-						"description": "Message text, 1 to 8000 characters.",
+						"type": "string", "maxLength": 8000,
+						"description": "Message text. Required when sending without attachments.",
+					},
+					"attachment_ids": map[string]any{
+						"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"},
+						"description": "Attachment IDs in the sending Task, bound or unbound. The server transfers up to 8 files, each at most 200 MiB.",
 					},
 				},
-				"required": []string{"target_task_id", "content"}, "additionalProperties": false,
+				"required": []string{"target_task_id"}, "additionalProperties": false,
 			},
 		},
 		{

@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-const petAttachmentLimit = 200 << 20
+const petAttachmentLimit = store.MaxAttachmentBytes
 
 // validatePetAttachmentSize is split out so boundary tests can cover the
 // 200MiB cap without constructing a 200MiB payload.

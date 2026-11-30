@@ -10,6 +10,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 // ErrAgentReadOnly refuses a write made by a read-only Agent. It is kept
@@ -199,27 +200,28 @@ func (s *Service) AgentCoreTaskList(ctx context.Context, claims agentapi.Claims,
 // Project. The target must be writable and not the caller itself. The message
 // is visibly sourced from the sending Task, never from the Owner, so the target
 // cannot treat it as an owner instruction or permission grant.
-func (s *Service) SubmitPeerTaskMessage(ctx context.Context, claims agentapi.Claims, targetTaskID, content string) (domain.Turn, error) {
+func (s *Service) SubmitPeerTaskMessage(ctx context.Context, claims agentapi.Claims, targetTaskID, content string, attachmentIDs []string) (TaskMessageDelivery, error) {
 	call, err := s.agentWriteCallContext(ctx, claims)
 	if err != nil {
-		return domain.Turn{}, err
+		return TaskMessageDelivery{}, err
 	}
 	targetTaskID = strings.TrimSpace(targetTaskID)
-	if targetTaskID == "" || targetTaskID == call.Task.ID {
-		return domain.Turn{}, ErrAgentCallForbidden
+	if targetTaskID == "" || targetTaskID == call.Task.ID || call.Task.ID == petTaskID {
+		return TaskMessageDelivery{}, ErrAgentCallForbidden
 	}
 	target, err := s.store.Task(ctx, targetTaskID)
 	if err != nil || target.ProjectID != call.Project.ID || target.ID == petTaskID || target.ReadOnly {
-		return domain.Turn{}, ErrAgentCallForbidden
+		return TaskMessageDelivery{}, ErrAgentCallForbidden
 	}
 	content = strings.TrimSpace(content)
-	if content == "" || len([]rune(content)) > coreTaskMessageMaxRunes {
-		return domain.Turn{}, fmt.Errorf("message must be 1-%d characters", coreTaskMessageMaxRunes)
+	if (content == "" && len(attachmentIDs) == 0) || len([]rune(content)) > coreTaskMessageMaxRunes {
+		return TaskMessageDelivery{}, fmt.Errorf("message or attachment is required, with at most %d characters of text", coreTaskMessageMaxRunes)
 	}
-	return s.submitMessageWithSource(
-		ctx, target.ID, "main", content, nil,
-		"", "", "", nil, "task:"+call.Task.ID, peerTaskMessageKind, false,
-	)
+	source := &store.TaskMessageAttachmentSource{TaskID: call.Task.ID, Actor: "agent:" + call.Turn.AgentID}
+	return taskMessageDelivery(s.submitMessageWithSourceResult(
+		ctx, target.ID, "main", content, attachmentIDs,
+		"", "", "", nil, "task:"+call.Task.ID, peerTaskMessageKind, false, nil, source,
+	))
 }
 
 // AddAgentCoreProgress records progress from the Main Agent only. The HTTP

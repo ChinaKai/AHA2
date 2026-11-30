@@ -85,6 +85,15 @@ Task Memory 的旧 decisions/facts/progress/verification/next_actions 数组只�
 
 Native 使用本机文件系统；POSIX SSH 和 WSL 用执行主机上的 `python3` 写入 scratch。Windows SSH 暂不支持，不会回退到控制面主机写文件。任何附件内容都应按不可信输入处理。
 
+### 发附件给另一个 Task
+
+- 普通 Main 使用 `aha2_core.task_message`，传 `target_task_id`、可选的 `content` 和 `attachment_ids`。目标必须是同一 Project 下另一个可写的普通 Task。附件 ID 必须属于发送方 Task。
+- 宠物使用现有的 `aha_send_task_message`（`POST /api/v1/pet/mcp`），传 `task_id`、可选的 `content` 和 `attachment_ids`。需要当前可写 Main Turn 的 capability 和 owner 开启的 `message_tasks`。目标沿用宠物发消息的范围，包括可写的跨 Project 目标，启动草稿仍需要原有权限。宠物也可以绑定已在目标 Task 下的未发送附件。
+
+新文件先用 multipart 上传到发送方的 `POST /api/v1/agent/turn/attachments`。发送时只传附件 ID。发送方的已绑定附件、未绑定附件以及以前 Turn 上传的附件都可用。每条消息最多 8 份附件，转存的单份文件上限为 200 MiB。附件缺失或归属不符时返回 `attachment_not_found`，单份超限返回 `attachment_too_large`。目标端读取时仍按上文的 materialize 上限执行。
+
+服务端在同一个事务内创建目标附件记录、绑定消息并写入 `attachment.transfer` 审计。两个 Task 的附件记录各自独立，文件内容复用持久存储里的同一份数据。结果的 `message_id` 是已经写入的消息，`attachment_ids` 按请求顺序返回目标 ID。已经属于目标 Task 的未绑定附件保留原 ID。目标正在运行时，消息仍可入队，此时 Turn ID 可能为空。收到 `schedule_failed` 表示消息和附件已保存、Turn 调度失败，重复调用会再写一条消息。
+
 ### 协作批次重复 assignment
 
 同一个 Main Turn 内，同一个子 Agent 只能有一条 `assignment`；同一批次的 `actions`

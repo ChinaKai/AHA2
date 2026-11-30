@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-const maxAttachmentBytes int64 = 200 << 20
+const maxAttachmentBytes int64 = store.MaxAttachmentBytes
 
 // maxMultipartMemory is the in-memory multipart threshold, not the upload cap.
 // Anything larger spills to a temporary file, so the 200MiB request does not

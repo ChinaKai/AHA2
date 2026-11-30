@@ -1704,11 +1704,11 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_retire_remote_workspace_mirror", Description: "移除其他设备的只读 Workspace 镜像", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"workspace_id": map[string]any{"type": "string"}}, "required": []string{"workspace_id"},
 		}},
-		{Name: "aha_send_task_message", Description: "给另一个 AHA Task 发内部消息，对话框显示发送者为 pet；不会发送到外部渠道", Parameters: map[string]any{
+		{Name: "aha_send_task_message", Description: "需要 message_tasks 权限。给另一个 AHA Task 发内部消息，显示发送者为 pet。发送宠物 Task 的附件时，服务端转存并返回目标附件 ID。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":        map[string]any{"type": "string"},
 				"content":        map[string]any{"type": "string"},
-				"attachment_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"attachment_ids": map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"}, "description": "宠物 Task 的已绑定或未绑定附件（含以前 Turn 的上传），或目标 Task 的未绑定附件。每条最多 8 份，转存每份最多 200 MiB。返回的 attachment_ids 在目标 Task 下使用。"},
 			}, "required": []string{"task_id"},
 		}},
 		{Name: "aha_list_task_attachments", Description: "列出 Task 附件元数据，不返回文件内容", Parameters: map[string]any{
@@ -2962,11 +2962,11 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid task message request")
 		}
-		turn, err := s.PetSendTaskMessage(ctx, input)
+		result, err := s.petSendTaskMessage(ctx, input)
 		if err != nil {
 			return "", err
 		}
-		data, _ := json.Marshal(turn)
+		data, _ := json.Marshal(result)
 		return string(data), nil
 	case "aha_list_task_attachments":
 		var input struct {

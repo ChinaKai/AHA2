@@ -539,7 +539,7 @@ func (s *Store) enqueueChannelMessage(
 		createdRound = true
 	}
 	payload := map[string]any{"channel_receipt_id": receiptID, "channel_context": provenance}
-	attachments, err := bindAttachmentsTx(ctx, tx, message.TaskID, message.ID, attachmentIDs)
+	attachments, err := s.bindAttachmentsTx(ctx, tx, message.TaskID, message.ID, attachmentIDs)
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, err
 	}

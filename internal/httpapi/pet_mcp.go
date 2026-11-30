@@ -94,6 +94,17 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 		if len(call.Arguments) == 0 {
 			call.Arguments = json.RawMessage(`{}`)
 		}
+		if strings.EqualFold(strings.TrimSpace(call.Name), "aha_send_task_message") {
+			current, err := s.app.AgentCallContext(request.Context(), claims, true)
+			if err != nil {
+				writeAgentControlError(writer, err)
+				return
+			}
+			if !s.app.AgentWriteAllowed(request.Context(), current) {
+				writeAgentControlError(writer, app.ErrAgentCallForbidden)
+				return
+			}
+		}
 		text, err := s.app.PetMCPToolForTask(request.Context(), callerTaskID, call.Name, call.Arguments)
 		if err != nil {
 			respond(map[string]any{

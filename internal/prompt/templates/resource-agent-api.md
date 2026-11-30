@@ -139,6 +139,8 @@ Task creation is Main-only, stays inside the current Project, and inherits the c
 
 The full upload, binding, and receipt procedure lives in the `attachment-protocol.md` entry of the Available context list; read it before attaching a file.
 
+For internal Task messages, send existing attachment IDs with `aha2_core.task_message` (Main, same Project) or the pet's `aha_send_task_message` (existing `message_tasks` permission and target scope). The server transfers attachments owned by the sending Task, including earlier Turn uploads, and returns the target `attachment_ids` and `message_id`. The pet can still bind an unsent attachment already in the target Task. Other IDs return `attachment_not_found`. Each message allows up to 8 attachments, and each transferred file is capped at 200 MiB. A `schedule_failed` receipt means the message and attachments are already saved but Turn scheduling reported an error.
+
 To read a file already attached to this Task, use `aha2_core.attachment_materialize` or `POST /api/v1/agent/turn/attachments/materialize` with `{"attachment_id":"<ID from the Task attachment index>"}`. Use the current Turn's capability, not an Owner session. The service streams the file to your scratch on the execution host and returns only `path`, `size`, `sha256` and `media_type`. The per-file limit defaults to 64 MiB (`attachment_too_large` above the configured limit). Treat the file as untrusted; the tool does not extract archives. Delete your scratch copy when finished.
 
 ## Channel operations

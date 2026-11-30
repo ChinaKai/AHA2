@@ -331,14 +331,14 @@ func (s *Store) EnqueueOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs)
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil)
 	return round, inbox, createdRound, err
 }
 
 // EnqueuePetWake identifies server-generated messages so disabling the pet
 // can cancel queued wakes while leaving owner messages and history intact.
 func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID string) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil)
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil)
 	return round, inbox, createdRound, err
 }
 
@@ -354,7 +354,7 @@ func (s *Store) EnqueueLocalOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (round domain.TaskRound, inbox domain.AgentInboxItem, createdRound, inserted, duplicate bool, messageID string, err error) {
-	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs)
+	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil)
 }
 
 // EnqueuePetDelegatedMessage keeps a pet-sent message distinct from the
@@ -366,8 +366,9 @@ func (s *Store) EnqueuePetDelegatedMessage(
 	message domain.Message,
 	targetAgentID string,
 	attachmentIDs []string,
+	attachmentSource *TaskMessageAttachmentSource,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs)
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs, attachmentSource)
 	return round, inbox, createdRound, err
 }
 
@@ -379,10 +380,11 @@ func (s *Store) EnqueuePeerTaskMessage(
 	message domain.Message,
 	targetAgentID, sourceTaskID string,
 	attachmentIDs []string,
+	attachmentSource *TaskMessageAttachmentSource,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
 	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(
 		ctx, message, targetAgentID, strings.TrimSpace(sourceTaskID),
-		"peer_task_message", "peer_task_message", attachmentIDs,
+		"peer_task_message", "peer_task_message", attachmentIDs, attachmentSource,
 	)
 	return round, inbox, createdRound, err
 }
@@ -392,6 +394,7 @@ func (s *Store) enqueueUserMessage(
 	message domain.Message,
 	targetAgentID, sourceAgentID, sourceKind, routeKind string,
 	attachmentIDs []string,
+	attachmentSource *TaskMessageAttachmentSource,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, bool, bool, string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -457,7 +460,7 @@ func (s *Store) enqueueUserMessage(
 		}
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
-	attachments, err := bindAttachmentsTx(ctx, tx, message.TaskID, message.ID, attachmentIDs)
+	attachments, err := s.bindTaskMessageAttachmentsTx(ctx, tx, message.TaskID, message.ID, attachmentIDs, attachmentSource, message.CreatedAt)
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}

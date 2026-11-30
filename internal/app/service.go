@@ -935,15 +935,37 @@ func (s *Service) submitMessageWithSource(ctx context.Context, taskID, agentID, 
 	result, err := s.submitMessageWithSourceResult(
 		ctx, taskID, agentID, content, attachmentIDs,
 		channelReceiptID, channelReceiptLeaseID, channelConversationID,
-		channelProvenance, sender, sourceKind, channelContinuation, nil,
+		channelProvenance, sender, sourceKind, channelContinuation, nil, nil,
 	)
 	return result.Turn, err
 }
 
 type submittedMessage struct {
-	Turn      domain.Turn
-	MessageID string
-	Duplicate bool
+	Turn          domain.Turn
+	MessageID     string
+	Duplicate     bool
+	AttachmentIDs []string
+}
+
+// TaskMessageDelivery keeps the Turn fields used by existing pet callers and
+// identifies the committed message even when a new Turn was not started.
+type TaskMessageDelivery struct {
+	domain.Turn
+	MessageID      string   `json:"message_id,omitempty"`
+	AttachmentIDs  []string `json:"attachment_ids,omitempty"`
+	ScheduleFailed bool     `json:"schedule_failed,omitempty"`
+}
+
+func taskMessageDelivery(result submittedMessage, err error) (TaskMessageDelivery, error) {
+	if err != nil && len(result.AttachmentIDs) == 0 {
+		return TaskMessageDelivery{}, err
+	}
+	// The enqueue transaction committed. Report that receipt if the separate
+	// scheduling step fails so the caller does not resend the attachment.
+	return TaskMessageDelivery{
+		Turn: result.Turn, MessageID: result.MessageID,
+		AttachmentIDs: result.AttachmentIDs, ScheduleFailed: err != nil,
+	}, nil
 }
 
 // localOwnerMessageMeta carries the provenance of a message written by the
@@ -954,7 +976,7 @@ type localOwnerMessageMeta struct {
 	ClientRequestID string
 }
 
-func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, agentID, content string, attachmentIDs []string, channelReceiptID, channelReceiptLeaseID, channelConversationID string, channelProvenance map[string]any, sender, sourceKind string, channelContinuation bool, local *localOwnerMessageMeta) (submittedMessage, error) {
+func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, agentID, content string, attachmentIDs []string, channelReceiptID, channelReceiptLeaseID, channelConversationID string, channelProvenance map[string]any, sender, sourceKind string, channelContinuation bool, local *localOwnerMessageMeta, attachmentSource *store.TaskMessageAttachmentSource) (submittedMessage, error) {
 	content = strings.TrimSpace(content)
 	if content == "" && len(attachmentIDs) == 0 {
 		return submittedMessage{}, fmt.Errorf("message or attachment is required")
@@ -973,7 +995,7 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	if task.Status == domain.TaskDraft {
 		return submittedMessage{}, fmt.Errorf("task must be started before sending messages")
 	}
-	if err := s.store.ValidateDraftAttachments(ctx, task.ID, attachmentIDs); err != nil {
+	if err := s.store.ValidateTaskMessageAttachments(ctx, task.ID, attachmentIDs, attachmentSource); err != nil {
 		return submittedMessage{}, err
 	}
 	if task.CollaborationMode == "single" && agentID != "main" {
@@ -1040,14 +1062,14 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 			round, inbox, createdRound, inserted, err = s.store.EnqueueChannelOwnerMessage(ctx, channelReceiptID, channelReceiptLeaseID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
 		}
 	} else if sourceKind == "pet_delegate_message" {
-		round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessage(ctx, message, agentID, attachmentIDs)
+		round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessage(ctx, message, agentID, attachmentIDs, attachmentSource)
 		inserted = err == nil
 	} else if sourceKind == domain.PetWakeSourceKind {
 		round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID)
 		inserted = err == nil
 	} else if sourceKind == peerTaskMessageKind {
 		round, inbox, createdRound, err = s.store.EnqueuePeerTaskMessage(
-			ctx, message, agentID, strings.TrimPrefix(sender, "task:"), attachmentIDs,
+			ctx, message, agentID, strings.TrimPrefix(sender, "task:"), attachmentIDs, attachmentSource,
 		)
 		inserted = err == nil
 	} else if local != nil {
@@ -1065,6 +1087,13 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 		// that request; retries that need to repair delivery go through
 		// SubmitLocalOwnerMessage's explicit reschedule path after a status check.
 		return submittedMessage{MessageID: enqueuedMessageID, Duplicate: true}, nil
+	}
+	result := submittedMessage{MessageID: message.ID}
+	if attachmentSource != nil {
+		attachments, _ := inbox.Payload["attachments"].([]domain.Attachment)
+		for _, item := range attachments {
+			result.AttachmentIDs = append(result.AttachmentIDs, item.ID)
+		}
 	}
 	if createdRound && inserted {
 		s.emit(ctx, task.ID, "round", round.ID, "round_started", map[string]any{
@@ -1089,12 +1118,12 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	if err != nil {
 		// The message is already committed at this point, so keep its identity
 		// for callers that must report a persisted-but-unscheduled result.
-		return submittedMessage{MessageID: message.ID, Duplicate: duplicate}, err
+		return result, err
 	}
-	if !started {
-		return submittedMessage{MessageID: message.ID, Duplicate: duplicate}, nil
+	if started {
+		result.Turn = turn
 	}
-	return submittedMessage{Turn: turn, MessageID: message.ID, Duplicate: duplicate}, nil
+	return result, nil
 }
 
 func (s *Service) InterruptTurn(ctx context.Context, turnID string) error {

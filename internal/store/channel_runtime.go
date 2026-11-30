@@ -805,7 +805,7 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 		"kind": "agent_outreach", "purpose": purpose, "task_id": taskID, "text": message,
 		"mention_identity_link_ids": identityIDs,
 	}
-	attachments, err := bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
+	attachments, err := s.bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
 	}
@@ -1070,7 +1070,7 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 			payload["mention_identity_link_ids"] = mentionIDs
 		}
 	}
-	attachments, err := bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
+	attachments, err := s.bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
 	}

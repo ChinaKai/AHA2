@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 type PetWorkspaceBrief struct {
@@ -466,46 +467,57 @@ type PetSendTaskMessageInput struct {
 }
 
 func (s *Service) PetSendTaskMessage(ctx context.Context, input PetSendTaskMessageInput) (domain.Turn, error) {
+	result, err := s.petSendTaskMessage(ctx, input)
+	return result.Turn, err
+}
+
+func (s *Service) petSendTaskMessage(ctx context.Context, input PetSendTaskMessageInput) (TaskMessageDelivery, error) {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
-		return domain.Turn{}, err
+		return TaskMessageDelivery{}, err
 	}
 	if !assistant.PetAllowMessageTasks {
-		return domain.Turn{}, fmt.Errorf("owner 未开启给其他任务发消息权限")
+		return TaskMessageDelivery{}, fmt.Errorf("owner 未开启给其他任务发消息权限")
 	}
 	taskID := strings.TrimSpace(input.TaskID)
 	content := strings.TrimSpace(input.Content)
 	if taskID == "" || taskID == petTaskID {
-		return domain.Turn{}, fmt.Errorf("不能给宠物自己的 Task 发消息")
+		return TaskMessageDelivery{}, fmt.Errorf("不能给宠物自己的 Task 发消息")
 	}
 	if content == "" && len(input.AttachmentIDs) == 0 {
-		return domain.Turn{}, fmt.Errorf("消息或附件不能为空")
+		return TaskMessageDelivery{}, fmt.Errorf("消息或附件不能为空")
 	}
 	if len([]rune(content)) > 8000 {
-		return domain.Turn{}, fmt.Errorf("消息不能超过 8000 个字符")
+		return TaskMessageDelivery{}, fmt.Errorf("消息不能超过 8000 个字符")
 	}
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
-		return domain.Turn{}, fmt.Errorf("Task 不存在")
+		return TaskMessageDelivery{}, fmt.Errorf("Task 不存在")
 	}
 	if task.ReadOnly {
-		return domain.Turn{}, fmt.Errorf("该 Task 只读，不能发消息")
+		return TaskMessageDelivery{}, fmt.Errorf("该 Task 只读，不能发消息")
 	}
+	source := &store.TaskMessageAttachmentSource{TaskID: petTaskID, Actor: "pet", AllowTargetDrafts: true}
 	if task.Status == domain.TaskDraft {
 		if !assistant.PetAllowCreateTasks {
-			return domain.Turn{}, fmt.Errorf("目标 Task 还是草稿；owner 未开启启动任务权限")
+			return TaskMessageDelivery{}, fmt.Errorf("目标 Task 还是草稿；owner 未开启启动任务权限")
+		}
+		if err := s.store.ValidateTaskMessageAttachments(ctx, task.ID, input.AttachmentIDs, source); err != nil {
+			return TaskMessageDelivery{}, err
 		}
 		if _, err := s.StartTask(ctx, task.ID); err != nil {
-			return domain.Turn{}, fmt.Errorf("启动目标 Task 失败：%w", err)
+			return TaskMessageDelivery{}, fmt.Errorf("启动目标 Task 失败：%w", err)
 		}
 	}
-	s.watchPetTask(ctx, task.ID, "messaged")
-	turn, err := s.SubmitPetDelegatedMessageWithAttachments(ctx, task.ID, content, input.AttachmentIDs)
+	submitted, err := s.submitMessageWithSourceResult(ctx, task.ID, "main", content, input.AttachmentIDs,
+		"", "", "", nil, "pet", "pet_delegate_message", false, nil, source)
+	result, err := taskMessageDelivery(submitted, err)
 	if err != nil {
-		return domain.Turn{}, err
+		return TaskMessageDelivery{}, err
 	}
-	s.recordPetWork(ctx, "task_message_sent", task.ID, turn.ID)
-	return turn, nil
+	s.watchPetTask(ctx, task.ID, "messaged")
+	s.recordPetWork(ctx, "task_message_sent", task.ID, result.ID)
+	return result, nil
 }
 
 func (s *Service) petAssistant(ctx context.Context) (domain.OwnerAssistant, error) {
