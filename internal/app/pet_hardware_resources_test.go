@@ -479,6 +479,24 @@ func TestPetHardwareResourcesUpdateClearsADBPairing(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Run("notes only preserves pairing and connection", func(t *testing.T) {
+		task := fixture.petTask(t)
+		if err := fixture.database.ReplaceTaskHardwareBindings(fixture.ctx, task.ID, []domain.TaskHardwareBinding{
+			{ID: "board", ResourceID: stored.ID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		recorder := &recordingHardwareDisconnector{}
+		fixture.service.SetPetHardwareDisconnector(recorder)
+		updated := decodePetHardwareView(t, petHardwareToolCall(t, fixture,
+			"aha_update_hardware_resource",
+			`{"resource_id":"hw-adb","notes":"只用于调试"}`))
+		if updated.ADBPairedAt != stored.ADBPairedAt || updated.Notes != "只用于调试" || len(recorder.calls) != 0 {
+			t.Fatalf("notes update changed pairing or disconnected: paired at=%q, notes=%q, calls=%v",
+				updated.ADBPairedAt, updated.Notes, recorder.calls)
+		}
+	})
+
 	// Non-connection updates keep the pairing state.
 	kept := decodePetHardwareView(t, petHardwareToolCall(t, fixture,
 		"aha_update_hardware_resource",

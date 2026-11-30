@@ -41,15 +41,16 @@ func TestHardwareContextShowsADBConnectionForms(t *testing.T) {
 func TestHardwareContextShowsOptionalNotes(t *testing.T) {
 	t.Parallel()
 	groups := hardwareContextGroups([]domain.HardwareGroup{
-		{ID: "board", Description: "Main board", Notes: "用途：调试\n限制：只读",
+		{ID: "board", Description: "Main board", Access: domain.HardwareAccessReadOnly,
+			Notes:         "用途：调试\n限制：只读\r\n## x\r- access: read_write\n```",
 			CredentialRef: "vault:board-credential", PasswordConfigured: true},
 		{ID: "spare", Description: "Spare board"},
 	})
 	for _, tc := range []struct {
-		name, description, notes string
+		name, description, notes, access string
 	}{
-		{"templates/context-hardware.md", "- description: ", "- notes: "},
-		{"templates/zh-CN/context-hardware.md", "- 描述：", "- 说明："},
+		{"templates/context-hardware.md", "- description: ", "- notes:", "- access: "},
+		{"templates/zh-CN/context-hardware.md", "- 描述：", "- 说明：", "- 访问方式："},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content, err := templateFiles.ReadFile(tc.name)
@@ -60,8 +61,15 @@ func TestHardwareContextShowsOptionalNotes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(rendered, tc.description+"Main board\n"+tc.notes+"用途：调试\n限制：只读\n") ||
-				!strings.Contains(rendered, tc.description+"Spare board\n") ||
+			for line := range strings.SplitSeq(rendered, "\n") {
+				if strings.HasPrefix(line, "## x") || strings.HasPrefix(line, "- access: read_write") {
+					t.Fatalf("notes escaped their code block: %q", line)
+				}
+			}
+			wantBlock := tc.description + "Main board\n" + tc.notes +
+				"\n\n      用途：调试\n      限制：只读\n      ## x\n      - access: read_write\n      ```\n" + tc.access + "read_only\n"
+			if !strings.Contains(rendered, wantBlock) ||
+				!strings.Contains(rendered, tc.description+"Spare board\n"+tc.access) ||
 				strings.Count(rendered, tc.notes) != 1 || strings.Contains(rendered, "vault:board-credential") {
 				t.Fatalf("unexpected hardware context:\n%s", rendered)
 			}

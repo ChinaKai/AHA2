@@ -363,6 +363,71 @@ func TestHardwareResourcesAreSystemLevelAndBindToTasks(t *testing.T) {
 	}
 }
 
+func TestHardwareResourcePUTNotesAndPasswordConnectionLifecycle(t *testing.T) {
+	f := newHardwareAuthorizationFixture(t, false)
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, f.server.URL)
+	url := f.server.URL + "/api/v1/hardware-resources/" + f.board.ID
+	payload := hardwareGroupPayload{
+		Description: f.board.Description, Mode: f.board.Mode, Access: f.board.Access,
+		Serial: f.board.Serial, Network: f.board.Network, Username: f.board.Username,
+	}
+	put := func(t *testing.T, notes, password string, clearPassword bool) domain.HardwareResource {
+		t.Helper()
+		payload.Notes, payload.Password, payload.ClearSecret = notes, password, clearPassword
+		response := requestJSON(t, client, http.MethodPut, url, payload, csrf)
+		var result struct {
+			Resource domain.HardwareResource `json:"resource"`
+		}
+		decodeResponse(t, response, &result)
+		if response.StatusCode != http.StatusOK || result.Resource.Notes != notes {
+			t.Fatalf("update status=%d notes=%q, want 200 and %q", response.StatusCode, result.Resource.Notes, notes)
+		}
+		return result.Resource
+	}
+	connected := func() bool {
+		return f.manager.Status(f.task.ID, "board", domain.HardwareTransportNetwork, false).Connected
+	}
+	connect := func(t *testing.T) {
+		t.Helper()
+		connectURL := f.server.URL + "/api/v1/tasks/" + f.task.ID + "/hardware/board/connect?transport=network"
+		response := requestJSON(t, client, http.MethodPost, connectURL, nil, csrf)
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK || !connected() {
+			t.Fatalf("fixture connection failed: status=%d", response.StatusCode)
+		}
+		_ = f.connection(t)
+	}
+
+	// Use the canonical credential reference before rotation so the next
+	// password write changes the secret value while retaining the reference.
+	put(t, "", f.secret, false)
+	connect(t)
+
+	t.Run("notes only keeps connection", func(t *testing.T) {
+		result := put(t, "Read-only diagnostics", "", false)
+		if !connected() || !result.PasswordConfigured {
+			t.Fatal("updating just notes must keep the connection and configured password")
+		}
+	})
+	t.Run("notes and password rotation disconnect", func(t *testing.T) {
+		result := put(t, "Diagnostics after rotation", f.secret+"-rotated", false)
+		if connected() || !result.PasswordConfigured {
+			t.Fatal("password rotation must disconnect and leave a password configured")
+		}
+	})
+	t.Run("notes and password removal disconnect", func(t *testing.T) {
+		if !connected() {
+			connect(t)
+		}
+		result := put(t, "Diagnostics without managed login", "", true)
+		if connected() || result.PasswordConfigured {
+			t.Fatal("password removal must disconnect and clear the configured password")
+		}
+	})
+}
+
 func TestHardwareADBPairUsesSeparatePortAndDoesNotPersistCode(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

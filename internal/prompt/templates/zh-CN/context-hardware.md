@@ -4,7 +4,9 @@
 {{range .HardwareGroups}}
 ## {{.ID}}
 - 描述：{{.Description}}
-{{if .Notes}}- 说明：{{.Notes}}
+{{if .Notes}}- 说明：
+
+{{.NotesCodeBlock}}
 {{end}}- 访问方式：{{.Access}}
 - 模式：{{.Mode}}
 {{if .HasSerial}}- 串口：{{.SerialDevice}} @ {{.SerialBaudrate}}

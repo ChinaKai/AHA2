@@ -230,6 +230,13 @@ type hardwareContextGroup struct {
 	PasswordConfigured bool
 }
 
+// NotesCodeBlock keeps notes literal inside their Markdown list item.
+func (group hardwareContextGroup) NotesCodeBlock() string {
+	const indent = "      " // Two spaces for the list item, four for the code block.
+	notes := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(group.Notes)
+	return indent + strings.ReplaceAll(notes, "\n", "\n"+indent)
+}
+
 type attachmentIndexEntry struct {
 	ID              string
 	Name            string

@@ -4,7 +4,9 @@ Credentials are never included in this file.
 {{range .HardwareGroups}}
 ## {{.ID}}
 - description: {{.Description}}
-{{if .Notes}}- notes: {{.Notes}}
+{{if .Notes}}- notes:
+
+{{.NotesCodeBlock}}
 {{end}}- access: {{.Access}}
 - mode: {{.Mode}}
 {{if .HasSerial}}- serial: {{.SerialDevice}} @ {{.SerialBaudrate}}

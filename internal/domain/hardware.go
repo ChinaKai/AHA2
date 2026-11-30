@@ -173,7 +173,8 @@ func (item HardwareResource) IsNotesOnlyUpdate(previous HardwareResource) bool {
 		item.Description == previous.Description && item.Mode == previous.Mode &&
 		item.Serial == previous.Serial && item.Network == previous.Network &&
 		item.Username == previous.Username && item.Access == previous.Access &&
-		item.CredentialRef == previous.CredentialRef && item.PasswordConfigured == previous.PasswordConfigured
+		item.CredentialRef == previous.CredentialRef && item.PasswordConfigured == previous.PasswordConfigured &&
+		item.ADBPairedAt == previous.ADBPairedAt
 }
 
 type HardwareGroup struct {
