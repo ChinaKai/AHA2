@@ -1374,12 +1374,16 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
   const now = options.now ?? Date.now();
   const watches = new Map(options.watches?.map(row => [row.task_id, petWatchState(row)]));
   const counts = desk.progress_counts;
-  const total = deskTotal(desk.progress_total, desk.progress?.length ?? 0);
+  const progress = deskList<PetDeskProgress>(desk.progress);
+  const total = deskTotal(desk.progress_total, progress.length);
+  const attachedApprovalIDs = new Set<string>();
+  for (const item of progress) {
+    if (item.approval?.id) attachedApprovalIDs.add(item.approval.id);
+  }
   const approvals = [...deskList<PetDeskNeed>(desk.needs_owner), ...deskList<PetDeskNeed>(desk.later)]
-    .filter(item => !item.task_id && item.approval_id && (item.kind === "approval" || item.kind === "idea"));
+    .filter(item => item.approval_id && (item.kind === "approval" || item.kind === "idea") && !attachedApprovalIDs.has(item.approval_id));
+  const attachedApprovals = attachedApprovalIDs.size;
   // The global count comes from the sidebar's unpaginated pending endpoint.
-  // The hint only counts approvals actually shown on the task cards below.
-  const attachedApprovals = deskList<PetDeskProgress>(desk.progress).filter(item => item.approval?.id).length;
   const approvalCount = progressApprovalCount(countValue(options.pendingApprovals) ?? 0);
   const checks = [
     counts?.stalled ? deskCopy("stalledCount", {count: String(counts.stalled)}) : "",
@@ -1419,7 +1423,7 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
     <section class="pet-desk-section pet-progress-table" id="pet-progress-table" aria-labelledby="pet-progress-title">
       <header><h3 tabindex="-1" id="pet-progress-title">${escapeHTML(progressCopy("table"))}</h3></header>
       <div class="pet-desk-scroll pet-progress-list" tabindex="0" role="region" aria-labelledby="pet-progress-title">
-        ${desk.progress?.length ? desk.progress.map(item => renderProgressTask(item, options, now, watches.get(item.task_id) ?? petWatchState(item))).join("") + deskTruncated(total, desk.progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
+        ${progress.length ? progress.map(item => renderProgressTask(item, options, now, watches.get(item.task_id) ?? petWatchState(item))).join("") + deskTruncated(total, progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
       </div>
     </section>
     ${renderOverviewWatchLists(options.watches || [], options)}

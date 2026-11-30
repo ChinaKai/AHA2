@@ -179,7 +179,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	pendingApprovals := input.pending
 	if pendingApprovals == nil {
 		var err error
-		pendingApprovals, err = s.store.ListPendingPetApprovals(ctx, 200)
+		pendingApprovals, err = s.store.ListAllPendingPetApprovals(ctx)
 		if err != nil {
 			return PetDesk{}, err
 		}
@@ -451,12 +451,8 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	sort.SliceStable(desk.Running, func(i, j int) bool { return desk.Running[i].Since.Before(desk.Running[j].Since) })
 	desk.NeedsOwnerTotal, desk.LaterTotal = len(desk.NeedsOwner), len(desk.Later)
 	desk.WaitingOthersTotal, desk.RunningTotal = len(desk.WaitingOthers), len(desk.Running)
-	if len(desk.NeedsOwner) > petDeskNeedLimit {
-		desk.NeedsOwner = desk.NeedsOwner[:petDeskNeedLimit]
-	}
-	if len(desk.Later) > petDeskLaterLimit {
-		desk.Later = desk.Later[:petDeskLaterLimit]
-	}
+	desk.NeedsOwner = limitPetDeskNeeds(desk.NeedsOwner, petDeskNeedLimit)
+	desk.Later = limitPetDeskNeeds(desk.Later, petDeskLaterLimit)
 	if len(desk.WaitingOthers) > petDeskWaitingLimit {
 		desk.WaitingOthers = desk.WaitingOthers[:petDeskWaitingLimit]
 	}
@@ -481,6 +477,18 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		desk.LastReply = reply
 	}
 	return desk, nil
+}
+
+// Keep pending approvals available even when the desk list is truncated.
+func limitPetDeskNeeds(rows []PetDeskNeed, limit int) []PetDeskNeed {
+	limit = min(len(rows), limit)
+	kept := rows[:limit]
+	for _, row := range rows[limit:] {
+		if row.ApprovalID != "" {
+			kept = append(kept, row)
+		}
+	}
+	return kept
 }
 
 // petDeskActiveReview returns the code of the newest linked review that is

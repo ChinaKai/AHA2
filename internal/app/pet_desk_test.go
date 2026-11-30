@@ -284,6 +284,37 @@ func TestPetDeskBoundsListsAndKeepsTotals(t *testing.T) {
 	}
 }
 
+func TestPetDeskKeepsPendingApprovalsBeyondListLimits(t *testing.T) {
+	fixture := newPetDeskFixture(t)
+	completed := fixture.task("completed", domain.TaskCompleted, time.Hour)
+	const perKind = 101
+	for _, kind := range []string{"owner_decision", "idea"} {
+		for index := range perKind {
+			if err := fixture.database.CreatePetApproval(fixture.ctx, domain.PetApproval{
+				ID: fmt.Sprintf("%s-%d", kind, index), Kind: kind, Title: kind,
+				Status: petApprovalPending, Payload: fmt.Sprintf(`{"task_id":%q}`, completed.ID),
+				CreatedAt: fixture.now.Add(-time.Duration(index) * time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	view, err := fixture.service.PetWorkbenchWithOptions(fixture.ctx, PetWorkbenchOptions{OverviewOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk := view.Desk
+	if desk == nil {
+		t.Fatal("workbench desk missing")
+	}
+	if len(desk.NeedsOwner) != perKind || len(desk.Later) != perKind {
+		t.Fatalf("approval lists: got %d decisions and %d ideas, want %d of each", len(desk.NeedsOwner), len(desk.Later), perKind)
+	}
+	if len(desk.Progress) != 0 || desk.ProgressCounts.NeedsOwner != 0 {
+		t.Fatalf("completed task has progress: %+v, counts: %+v", desk.Progress, desk.ProgressCounts)
+	}
+}
+
 func TestPetDeskLedgerCapacityIsIndependentOfPromptDigest(t *testing.T) {
 	fixture := newPetDeskFixture(t)
 	root := fixture.service.petWorkspaceRoot(fixture.ctx)

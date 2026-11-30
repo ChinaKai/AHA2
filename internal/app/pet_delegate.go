@@ -171,7 +171,7 @@ func (s *Service) PetWorkbenchWithOptions(ctx context.Context, options PetWorkbe
 	var pending []domain.PetApproval
 	var pendingErr error
 	shared.Go(func() error {
-		pending, pendingErr = s.store.ListPendingPetApprovals(sharedCtx, 200)
+		pending, pendingErr = s.store.ListAllPendingPetApprovals(sharedCtx)
 		return nil
 	})
 	shared.Go(func() error {
