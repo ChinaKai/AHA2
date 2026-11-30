@@ -37,3 +37,34 @@ func TestHardwareContextShowsADBConnectionForms(t *testing.T) {
 		}
 	}
 }
+
+func TestHardwareContextShowsOptionalNotes(t *testing.T) {
+	t.Parallel()
+	groups := hardwareContextGroups([]domain.HardwareGroup{
+		{ID: "board", Description: "Main board", Notes: "用途：调试\n限制：只读",
+			CredentialRef: "vault:board-credential", PasswordConfigured: true},
+		{ID: "spare", Description: "Spare board"},
+	})
+	for _, tc := range []struct {
+		name, description, notes string
+	}{
+		{"templates/context-hardware.md", "- description: ", "- notes: "},
+		{"templates/zh-CN/context-hardware.md", "- 描述：", "- 说明："},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content, err := templateFiles.ReadFile(tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rendered, err := renderTemplate(tc.name, string(content), templateData{HardwareGroups: groups})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(rendered, tc.description+"Main board\n"+tc.notes+"用途：调试\n限制：只读\n") ||
+				!strings.Contains(rendered, tc.description+"Spare board\n") ||
+				strings.Count(rendered, tc.notes) != 1 || strings.Contains(rendered, "vault:board-credential") {
+				t.Fatalf("unexpected hardware context:\n%s", rendered)
+			}
+		})
+	}
+}

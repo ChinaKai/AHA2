@@ -113,7 +113,7 @@ func TestReplaceHardwareGroupsKeepsUSBNetworkSideOfBothMode(t *testing.T) {
 	defer database.Close()
 	task := createStoreTestTask(t, database)
 	if err := database.ReplaceHardwareGroups(ctx, task.ID, []domain.HardwareGroup{{
-		ID: "board", Mode: domain.HardwareModeBoth, Access: domain.HardwareAccessReadWrite,
+		ID: "board", Notes: "用于调试", Mode: domain.HardwareModeBoth, Access: domain.HardwareAccessReadWrite,
 		Serial:  domain.HardwareSerialConfig{Device: "/dev/ttyUSB0", Baudrate: 115200},
 		Network: domain.HardwareNetworkConfig{Protocol: "adb", SSHAuth: "auto", ADBConnection: "usb", ADBSerial: "SERIAL-A"},
 	}}); err != nil {
@@ -125,6 +125,9 @@ func TestReplaceHardwareGroupsKeepsUSBNetworkSideOfBothMode(t *testing.T) {
 	}
 	var usb domain.HardwareGroup
 	for _, group := range groups {
+		if group.Notes != "用于调试" {
+			t.Fatalf("notes lost on %s side: %#v", group.Mode, group)
+		}
 		if group.Mode == domain.HardwareModeNetwork {
 			usb = group
 		}

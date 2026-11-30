@@ -4,7 +4,8 @@
 {{range .HardwareGroups}}
 ## {{.ID}}
 - 描述：{{.Description}}
-- 访问方式：{{.Access}}
+{{if .Notes}}- 说明：{{.Notes}}
+{{end}}- 访问方式：{{.Access}}
 - 模式：{{.Mode}}
 {{if .HasSerial}}- 串口：{{.SerialDevice}} @ {{.SerialBaudrate}}
 {{end}}{{if .HasNetwork}}{{if .ADBUSB}}- 网络：ADB USB 直连，设备序列号 {{.ADBSerial}}

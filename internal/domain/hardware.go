@@ -133,6 +133,7 @@ func ValidADBUSBSerial(serial string) bool {
 type HardwareResource struct {
 	ID                 string                `json:"id"`
 	Description        string                `json:"description"`
+	Notes              string                `json:"notes"`
 	Mode               string                `json:"mode"`
 	Serial             HardwareSerialConfig  `json:"serial"`
 	Network            HardwareNetworkConfig `json:"network"`
@@ -166,12 +167,22 @@ func (item HardwareResource) Supports(transport string) bool {
 	}
 }
 
+// IsNotesOnlyUpdate identifies edits that can leave active connections intact.
+func (item HardwareResource) IsNotesOnlyUpdate(previous HardwareResource) bool {
+	return item.Notes != previous.Notes &&
+		item.Description == previous.Description && item.Mode == previous.Mode &&
+		item.Serial == previous.Serial && item.Network == previous.Network &&
+		item.Username == previous.Username && item.Access == previous.Access &&
+		item.CredentialRef == previous.CredentialRef && item.PasswordConfigured == previous.PasswordConfigured
+}
+
 type HardwareGroup struct {
 	TaskID             string                `json:"task_id"`
 	ID                 string                `json:"id"`
 	ResourceID         string                `json:"resource_id,omitempty"`
 	Position           int                   `json:"position"`
 	Description        string                `json:"description"`
+	Notes              string                `json:"notes"`
 	Mode               string                `json:"mode"`
 	Serial             HardwareSerialConfig  `json:"serial"`
 	Network            HardwareNetworkConfig `json:"network"`

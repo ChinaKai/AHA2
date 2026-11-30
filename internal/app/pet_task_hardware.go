@@ -14,6 +14,7 @@ type PetTaskHardwareGroupBrief struct {
 	ResourceID         string `json:"resource_id,omitempty"`
 	Position           int    `json:"position"`
 	Description        string `json:"description"`
+	Notes              string `json:"notes"`
 	Mode               string `json:"mode"`
 	Username           string `json:"username,omitempty"`
 	PasswordConfigured bool   `json:"password_configured"`
@@ -60,7 +61,7 @@ func (s *Service) PetTaskHardware(ctx context.Context, taskID string) (PetTaskHa
 	for _, group := range groups {
 		view.Groups = append(view.Groups, PetTaskHardwareGroupBrief{
 			ID: group.ID, ResourceID: group.ResourceID, Position: group.Position,
-			Description: group.Description, Mode: group.Mode, Username: group.Username,
+			Description: group.Description, Notes: group.Notes, Mode: group.Mode, Username: group.Username,
 			PasswordConfigured: group.PasswordConfigured,
 		})
 	}

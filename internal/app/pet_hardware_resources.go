@@ -19,6 +19,7 @@ import (
 type PetHardwareResourceView struct {
 	ID                 string                       `json:"id"`
 	Description        string                       `json:"description"`
+	Notes              string                       `json:"notes"`
 	Mode               string                       `json:"mode"`
 	Access             string                       `json:"access"`
 	Serial             domain.HardwareSerialConfig  `json:"serial"`
@@ -49,6 +50,7 @@ type PetHardwareResourceInput struct {
 	ID          string                   `json:"id"`
 	ResourceID  string                   `json:"resource_id"`
 	Description *string                  `json:"description"`
+	Notes       *string                  `json:"notes"`
 	Mode        *string                  `json:"mode"`
 	Access      *string                  `json:"access"`
 	Username    *string                  `json:"username"`
@@ -133,6 +135,9 @@ func (input PetHardwareResourceInput) applyTo(base hardwareconfig.GroupPayload) 
 	if input.Description != nil {
 		base.Description = *input.Description
 	}
+	if input.Notes != nil {
+		base.Notes = *input.Notes
+	}
 	if input.Mode != nil {
 		base.Mode = *input.Mode
 	}
@@ -205,7 +210,7 @@ func validatePetHardwareResourceInput(payload hardwareconfig.GroupPayload, input
 
 func petHardwareResourceFromGroup(group domain.HardwareGroup) domain.HardwareResource {
 	resource := domain.HardwareResource{
-		ID: group.ID, Description: group.Description, Mode: group.Mode, Serial: group.Serial,
+		ID: group.ID, Description: group.Description, Notes: group.Notes, Mode: group.Mode, Serial: group.Serial,
 		Network: group.Network, Username: group.Username, CredentialRef: group.CredentialRef,
 		PasswordConfigured: group.PasswordConfigured, Access: group.Access,
 		CreatedAt: group.CreatedAt, UpdatedAt: group.UpdatedAt,
@@ -223,7 +228,7 @@ func petHardwareResourceFromGroup(group domain.HardwareGroup) domain.HardwareRes
 
 func petHardwareResourceView(item domain.HardwareResource) PetHardwareResourceView {
 	return PetHardwareResourceView{
-		ID: item.ID, Description: item.Description, Mode: item.Mode, Access: item.Access,
+		ID: item.ID, Description: item.Description, Notes: item.Notes, Mode: item.Mode, Access: item.Access,
 		Serial: item.Serial, Network: item.Network, Username: item.Username,
 		PasswordConfigured: item.PasswordConfigured, ADBPairedAt: item.ADBPairedAt,
 		BindingCount: item.BindingCount, UpdatedAt: item.UpdatedAt,
@@ -234,6 +239,9 @@ func petHardwareResourceChangedFields(before, after domain.HardwareResource) []s
 	changed := make([]string, 0, 10)
 	if before.Description != after.Description {
 		changed = append(changed, "description")
+	}
+	if before.Notes != after.Notes {
+		changed = append(changed, "notes")
 	}
 	if before.Mode != after.Mode {
 		changed = append(changed, "mode")
@@ -366,7 +374,7 @@ func (s *Service) PetUpdateHardwareResource(ctx context.Context, input PetHardwa
 		return PetHardwareResourceView{}, fmt.Errorf("hardware_resource_not_found: 硬件资源 %s 不存在", resourceID)
 	}
 	payload := input.applyTo(hardwareconfig.GroupPayload{
-		ID: existing.ID, Description: existing.Description, Mode: existing.Mode,
+		ID: existing.ID, Description: existing.Description, Notes: existing.Notes, Mode: existing.Mode,
 		Access: existing.Access, Username: existing.Username,
 		Serial: existing.Serial, Network: existing.Network,
 	})
@@ -399,7 +407,9 @@ func (s *Service) PetUpdateHardwareResource(ctx context.Context, input PetHardwa
 	if err := s.store.UpsertHardwareResource(ctx, resource); err != nil {
 		return PetHardwareResourceView{}, fmt.Errorf("update_hardware_resource_failed: %w", err)
 	}
-	s.disconnectPetHardwareResource(ctx, existing)
+	if !resource.IsNotesOnlyUpdate(existing) {
+		s.disconnectPetHardwareResource(ctx, existing)
+	}
 	// Mirror the owner handler: drop the old owner-configured secret once the
 	// resource no longer references it (for example after switching to ADB).
 	if s.secrets != nil && existing.CredentialRef != "" && existing.CredentialRef != resource.CredentialRef {

@@ -250,20 +250,58 @@ func TestHardwareResourcesAreSystemLevelAndBindToTasks(t *testing.T) {
 	client := &http.Client{Jar: jar}
 	csrf := registerOwner(t, client, server.URL)
 
-	response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/hardware-resources", map[string]any{
+	resourcesURL := server.URL + "/api/v1/hardware-resources"
+	payload := map[string]any{
 		"description": "Shared board", "mode": "network", "access": "read_write",
 		"network":  map[string]any{"host": "192.0.2.50", "port": 23, "protocol": "raw"},
-		"username": "root", "password": "board-secret",
-	}, csrf)
+		"username": "root", "notes": strings.Repeat("限", 2001),
+	}
+	checkInvalidNotes := func(method, url string) {
+		t.Helper()
+		response := requestJSON(t, client, method, url, payload, csrf)
+		var rejected struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		decodeResponse(t, response, &rejected)
+		if response.StatusCode != http.StatusBadRequest || rejected.Error != "hardware_resource_invalid" ||
+			!strings.Contains(rejected.Message, "说明（notes）超过 2000 字符") {
+			t.Fatalf("%s invalid notes status=%d payload=%#v", method, response.StatusCode, rejected)
+		}
+	}
+	checkInvalidNotes(http.MethodPost, resourcesURL)
+	notes := strings.Repeat("限", 2000)
+	payload["notes"] = " \n" + notes + "　"
+	payload["password"] = "board-secret"
+	response := requestJSON(t, client, http.MethodPost, resourcesURL, payload, csrf)
 	var created struct {
 		Resource domain.HardwareResource `json:"resource"`
 	}
 	decodeResponse(t, response, &created)
-	if response.StatusCode != http.StatusCreated || created.Resource.ID == "" || !created.Resource.PasswordConfigured {
+	if response.StatusCode != http.StatusCreated || created.Resource.ID == "" || !created.Resource.PasswordConfigured ||
+		created.Resource.Description != "Shared board" || created.Resource.Notes != notes {
 		t.Fatalf("create resource status=%d payload=%#v", response.StatusCode, created)
 	}
 	if secretsStore.values["hardware-resource/"+created.Resource.ID+"/credential"] != "board-secret" {
 		t.Fatal("system hardware password was not stored out of band")
+	}
+	resourceURL := resourcesURL + "/" + created.Resource.ID
+	delete(payload, "password")
+	payload["notes"] = strings.Repeat("限", 2001)
+	checkInvalidNotes(http.MethodPut, resourceURL)
+	if stored, err := database.HardwareResource(ctx, created.Resource.ID); err != nil || stored.Notes != notes {
+		t.Fatalf("invalid update changed stored notes: %#v, err=%v", stored, err)
+	}
+	notes = "用途：调试\n限制：只读"
+	payload["notes"] = "\t" + notes + " \n"
+	response = requestJSON(t, client, http.MethodPut, resourceURL, payload, csrf)
+	var updated struct {
+		Resource domain.HardwareResource `json:"resource"`
+	}
+	decodeResponse(t, response, &updated)
+	if response.StatusCode != http.StatusOK || updated.Resource.Notes != notes || !updated.Resource.PasswordConfigured ||
+		updated.Resource.Description != created.Resource.Description {
+		t.Fatalf("update resource status=%d payload=%#v", response.StatusCode, updated)
 	}
 
 	for index, task := range []domain.Task{firstTask, secondTask} {
@@ -274,21 +312,42 @@ func TestHardwareResourcesAreSystemLevelAndBindToTasks(t *testing.T) {
 			Groups []domain.HardwareGroup `json:"groups"`
 		}
 		decodeResponse(t, response, &bound)
-		if response.StatusCode != http.StatusOK || len(bound.Groups) != 1 || bound.Groups[0].ResourceID != created.Resource.ID || bound.Groups[0].Access != created.Resource.Access {
+		if response.StatusCode != http.StatusOK || len(bound.Groups) != 1 || bound.Groups[0].ResourceID != created.Resource.ID ||
+			bound.Groups[0].Access != created.Resource.Access || bound.Groups[0].Notes != notes {
 			t.Fatalf("bind task %d status=%d payload=%#v", index, response.StatusCode, bound)
 		}
 	}
 
-	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/hardware-resources", nil, "")
+	response = requestJSON(t, client, http.MethodGet, resourcesURL, nil, "")
 	var listed struct {
 		Resources []domain.HardwareResource `json:"resources"`
 	}
 	decodeResponse(t, response, &listed)
-	if response.StatusCode != http.StatusOK || len(listed.Resources) != 1 || listed.Resources[0].BindingCount != 2 {
+	if response.StatusCode != http.StatusOK || len(listed.Resources) != 1 || listed.Resources[0].BindingCount != 2 ||
+		listed.Resources[0].Notes != notes {
 		t.Fatalf("list resources status=%d payload=%#v", response.StatusCode, listed)
 	}
 
-	response = requestJSON(t, client, http.MethodDelete, server.URL+"/api/v1/hardware-resources/"+created.Resource.ID, nil, csrf)
+	response = requestJSON(t, client, http.MethodGet, resourceURL, nil, "")
+	var detail struct {
+		Resource domain.HardwareResource `json:"resource"`
+	}
+	decodeResponse(t, response, &detail)
+	if response.StatusCode != http.StatusOK || detail.Resource != listed.Resources[0] {
+		t.Fatalf("get resource status=%d payload=%#v", response.StatusCode, detail)
+	}
+
+	// A full PUT from a client that omits notes stores an empty string.
+	delete(payload, "notes")
+	response = requestJSON(t, client, http.MethodPut, resourceURL, payload, csrf)
+	var cleared struct {
+		Resource map[string]any `json:"resource"`
+	}
+	decodeResponse(t, response, &cleared)
+	if response.StatusCode != http.StatusOK || cleared.Resource["notes"] != "" || cleared.Resource["description"] != "Shared board" {
+		t.Fatalf("update without notes status=%d payload=%#v", response.StatusCode, cleared)
+	}
+	response = requestJSON(t, client, http.MethodDelete, resourceURL, nil, csrf)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("delete resource status=%d", response.StatusCode)
 	}

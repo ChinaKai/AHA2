@@ -908,6 +908,7 @@ export interface HardwareGroup {
 export interface HardwareResource {
   id: string;
   description: string;
+  notes?: string;
   mode: "off" | "serial" | "network" | "both";
   serial: HardwareSerialConfig;
   network: HardwareNetworkConfig;

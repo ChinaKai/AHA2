@@ -506,6 +506,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/hardware/serial-ports", s.withAuth(http.HandlerFunc(s.hardwareSerialPorts)))
 	mux.Handle("GET /api/v1/hardware-resources", s.withAuth(http.HandlerFunc(s.listHardwareResources)))
 	mux.Handle("POST /api/v1/hardware-resources", s.withAuth(http.HandlerFunc(s.createHardwareResource)))
+	mux.Handle("GET /api/v1/hardware-resources/{id}", s.withAuth(http.HandlerFunc(s.getHardwareResource)))
 	mux.Handle("PUT /api/v1/hardware-resources/{id}", s.withAuth(http.HandlerFunc(s.updateHardwareResource)))
 	mux.Handle("DELETE /api/v1/hardware-resources/{id}", s.withAuth(http.HandlerFunc(s.deleteHardwareResource)))
 	mux.Handle(hardwareADBPairRoute, s.withAuth(http.HandlerFunc(s.pairHardwareADB)))

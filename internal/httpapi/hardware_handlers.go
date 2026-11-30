@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net"
@@ -34,6 +35,19 @@ func (s *Server) listHardwareResources(writer http.ResponseWriter, request *http
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "resources": resources})
 }
 
+func (s *Server) getHardwareResource(writer http.ResponseWriter, request *http.Request) {
+	resource, err := s.store.HardwareResource(request.Context(), request.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(writer, http.StatusNotFound, "hardware_resource_not_found")
+		return
+	}
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "hardware_resource_failed")
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "resource": resource})
+}
+
 func resourceFromPayload(
 	id string,
 	raw hardwareGroupPayload,
@@ -57,7 +71,7 @@ func resourceFromPayload(
 		pairedAt = ""
 	}
 	return domain.HardwareResource{
-		ID: group.ID, Description: group.Description, Mode: group.Mode, Serial: group.Serial,
+		ID: group.ID, Description: group.Description, Notes: group.Notes, Mode: group.Mode, Serial: group.Serial,
 		Network: group.Network, Username: group.Username, CredentialRef: group.CredentialRef,
 		PasswordConfigured: group.PasswordConfigured, ADBPairedAt: pairedAt, Access: group.Access,
 		CreatedAt: group.CreatedAt, UpdatedAt: group.UpdatedAt,
@@ -187,7 +201,9 @@ func (s *Server) updateHardwareResource(writer http.ResponseWriter, request *htt
 		writeError(writer, http.StatusInternalServerError, "update_hardware_resource_failed")
 		return
 	}
-	s.disconnectHardwareResource(request.Context(), existing)
+	if payload.Password != "" || !resource.IsNotesOnlyUpdate(existing) {
+		s.disconnectHardwareResource(request.Context(), existing)
+	}
 	if s.secrets != nil && oldSecretRef != "" && oldSecretRef != resource.CredentialRef {
 		shared, sharedErr := s.store.HardwareCredentialReferenced(request.Context(), oldSecretRef, resource.ID)
 		if sharedErr == nil && !shared {

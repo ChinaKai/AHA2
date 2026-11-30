@@ -18,6 +18,7 @@ var invalidID = regexp.MustCompile(`[^a-z0-9_-]+`)
 type GroupPayload struct {
 	ID                    string                       `json:"id"`
 	Description           string                       `json:"description"`
+	Notes                 string                       `json:"notes"`
 	Mode                  string                       `json:"mode"`
 	Serial                domain.HardwareSerialConfig  `json:"serial"`
 	Network               domain.HardwareNetworkConfig `json:"network"`
@@ -64,6 +65,10 @@ func NormalizeGroup(
 	description := strings.TrimSpace(raw.Description)
 	if utf8.RuneCountInString(description) > 2000 {
 		return domain.HardwareGroup{}, fmt.Errorf("硬件组 %s 的描述超过 2000 字符", id)
+	}
+	notes := strings.TrimSpace(raw.Notes)
+	if utf8.RuneCountInString(notes) > 2000 {
+		return domain.HardwareGroup{}, fmt.Errorf("硬件组 %s 的说明（notes）超过 2000 字符", id)
 	}
 	raw.Serial.Device = strings.TrimSpace(raw.Serial.Device)
 	if raw.Serial.Baudrate <= 0 {
@@ -130,7 +135,7 @@ func NormalizeGroup(
 		username = ""
 	}
 	return domain.HardwareGroup{
-		TaskID: taskID, ID: id, Position: position, Description: description, Mode: mode,
+		TaskID: taskID, ID: id, Position: position, Description: description, Notes: notes, Mode: mode,
 		Serial: raw.Serial, Network: raw.Network, Username: username,
 		CredentialRef: existing.CredentialRef, PasswordConfigured: existing.PasswordConfigured,
 		Access: access, CreatedAt: createdAt, UpdatedAt: now,

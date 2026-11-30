@@ -99,6 +99,7 @@ GET /api/v1/codex-accounts/login/{id}	httpapi	internal/httpapi/server.go	codexAc
 GET /api/v1/env-groups	httpapi	internal/httpapi/server.go	listEnvGroups	owner_session	v2:316e49c0ec1f	pending	pending	pending	pending	pending
 GET /api/v1/events	httpapi	internal/httpapi/server.go	allEvents	owner_session	v2:a719a26e3053	pending	pending	pending	pending	pending
 GET /api/v1/hardware-resources	httpapi	internal/httpapi/server.go	listHardwareResources	owner_session	v2:2545df9a0721	pending	pending	pending	pending	pending
+GET /api/v1/hardware-resources/{id}	httpapi	internal/httpapi/server.go	getHardwareResource	owner_session	v2:11b289315dd4	pending	pending	pending	pending	pending
 GET /api/v1/hardware/serial-ports	httpapi	internal/httpapi/server.go	hardwareSerialPorts	owner_session	v2:6ed2cbf78294	pending	pending	pending	pending	pending
 GET /api/v1/knowledge	httpapi	internal/httpapi/server.go	listKnowledge	owner_session	v2:b684a0a76902	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/doc/{id}	httpapi	internal/httpapi/server.go	knowledgeVaultDocument	owner_session	v2:e82e2c0e1f9d	pending	pending	pending	pending	pending
@@ -429,7 +430,7 @@ PUT /api/v1/channel-instances/{id}/credentials	httpapi	internal/httpapi/server.g
 PUT /api/v1/channel-instances/{id}/knowledge-bindings	httpapi	internal/httpapi/server.go	updateChannelKnowledgeBindings	owner_session	v2:7bfc0c9c0399	pending	pending	pending	pending	pending
 PUT /api/v1/channel-instances/{id}/knowledge-bindings/group	httpapi	internal/httpapi/server.go	updateChannelGroupKnowledgeBindings	owner_session	v2:0ba17fa269f0	pending	pending	pending	pending	pending
 PUT /api/v1/channel-instances/{id}/knowledge-policy	httpapi	internal/httpapi/server.go	updateChannelKnowledgePolicy	owner_session	v2:f5aad66f0102	pending	pending	pending	pending	pending
-PUT /api/v1/hardware-resources/{id}	httpapi	internal/httpapi/server.go	updateHardwareResource	owner_session	v2:0ee734bc798f	pending	pending	pending	pending	pending
+PUT /api/v1/hardware-resources/{id}	httpapi	internal/httpapi/server.go	updateHardwareResource	owner_session	v2:7ff58ee9d509	pending	pending	pending	pending	pending
 PUT /api/v1/knowledge-vault/git/remote	httpapi	internal/httpapi/server.go	updateKnowledgeVaultGitRemote	owner_session	v2:8079dac31ef4	pending	pending	pending	pending	pending
 PUT /api/v1/knowledge-vault/skills/auto-attach	httpapi	internal/httpapi/server.go	updateKnowledgeVaultSkillAutoAttach	owner_session	v2:47838ddf6fb0	pending	pending	pending	pending	pending
 PUT /api/v1/knowledge/{id}	httpapi	internal/httpapi/server.go	updateKnowledge	owner_session	v2:638df0425dbd	pending	pending	pending	pending	pending

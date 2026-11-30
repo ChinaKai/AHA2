@@ -212,6 +212,7 @@ type mailContextGuideTemplate struct {
 type hardwareContextGroup struct {
 	ID                 string
 	Description        string
+	Notes              string
 	Access             string
 	Mode               string
 	HasSerial          bool
@@ -2220,7 +2221,7 @@ func hardwareContextGroups(groups []domain.HardwareGroup) []hardwareContextGroup
 	result := make([]hardwareContextGroup, 0, len(groups))
 	for _, group := range groups {
 		item := hardwareContextGroup{
-			ID: group.ID, Description: group.Description, Access: string(group.Access), Mode: string(group.Mode),
+			ID: group.ID, Description: group.Description, Notes: group.Notes, Access: string(group.Access), Mode: string(group.Mode),
 			HasSerial: group.Supports(domain.HardwareTransportSerial), SerialDevice: group.Serial.Device, SerialBaudrate: group.Serial.Baudrate,
 			HasNetwork: group.Supports(domain.HardwareTransportNetwork), NetworkHost: group.Network.Host, NetworkPort: group.Network.Port,
 			NetworkProtocol: string(group.Network.Protocol), Username: group.Username, PasswordConfigured: group.PasswordConfigured,

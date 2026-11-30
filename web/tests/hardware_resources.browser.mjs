@@ -119,11 +119,20 @@ try {
   });
   assert.match(await page.locator(".hardware-resource-row").first().innerText(), /Main board/);
   assert.match(await page.locator(".hardware-resource-row").first().innerText(), /2 个任务启用/);
+  assert.equal(await page.locator("[data-hardware-resource-notes]").count(), 0);
 
   await page.click("#add-hardware-resource");
   await page.waitForSelector(".hardware-resource-dialog[open]");
   const form = page.locator("#hardware-resource-form");
-  await form.locator('input[name="description"]').fill("Network lab board");
+  const name = form.locator('input[name="description"]');
+  const notes = form.getByLabel("说明（可选，Agent 可见）");
+  assert.equal(await name.getAttribute("required"), "");
+  assert.equal(await notes.getAttribute("required"), null);
+  assert.equal(await notes.getAttribute("maxlength"), "2000");
+  assert.equal(await notes.inputValue(), "");
+  const notesText = '用于调试\n</textarea><img src=x onerror="window.__noteInjected=true">';
+  await name.fill("Network lab board");
+  await notes.fill(" " + notesText + " ");
   await form.locator('select[name="mode"]').selectOption("network");
   const sshAuth = form.locator('[data-resource-config="ssh"]');
   assert.equal(await sshAuth.isHidden(), true, "SSH auth remained visible for Telnet");
@@ -136,11 +145,27 @@ try {
   await form.locator('button[type="submit"]').click();
   await page.waitForFunction(() => window.__createdResource !== null);
   const created = await page.evaluate(() => window.__createdResource);
+  assert.equal(created.notes, notesText);
   assert.equal(created.mode, "network");
   assert.equal(created.network.host, "192.0.2.60");
   assert.equal(created.network.protocol, "ssh");
   assert.equal(created.password, "secret");
   await page.waitForFunction(() => document.querySelectorAll(".hardware-resource-row").length === 2);
+  const networkRow = page.locator('[data-hardware-resource="resource-new-2"]');
+  assert.equal(await networkRow.locator("strong").innerText(), "Network lab board");
+  assert.equal(await networkRow.locator("[data-hardware-resource-notes]").textContent(), notesText);
+  assert.equal(await networkRow.locator("img").count(), 0);
+  await networkRow.locator("[data-hardware-resource-edit]").click();
+  await page.waitForSelector(".hardware-resource-dialog[open]");
+  assert.equal(await notes.inputValue(), notesText);
+  assert.equal(await form.locator("img").count(), 0);
+  await notes.fill("");
+  await form.locator('button[type="submit"]').click();
+  await page.waitForFunction(() => window.__updatedResource?.notes === "");
+  await page.waitForSelector('[data-hardware-resource="resource-new-2"] [data-hardware-resource-notes]', {state: "detached"});
+  assert.equal(await networkRow.locator("strong").innerText(), "Network lab board");
+  assert.equal(await page.evaluate(() => window.__noteInjected), undefined);
+  await page.evaluate(() => { window.__updatedResource = null; });
 
   await page.click("#add-hardware-resource");
   await page.waitForSelector(".hardware-resource-dialog[open]");
@@ -156,6 +181,7 @@ try {
   await adbForm.locator('button[type="submit"]').click();
   await page.waitForFunction(() => window.__createdResource?.network?.protocol === "adb");
   const adbCreated = await page.evaluate(() => window.__createdResource);
+  assert.equal(adbCreated.notes, "");
   assert.equal(adbCreated.network.host, "192.0.2.61");
   assert.equal(adbCreated.network.port, 5555);
   assert.equal(Object.hasOwn(adbCreated.network, "adb_pair_port"), false);

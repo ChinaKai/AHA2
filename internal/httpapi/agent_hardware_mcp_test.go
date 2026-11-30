@@ -34,7 +34,7 @@ func newHardwareMCPFixture(t *testing.T) *hardwareMCPFixture {
 	now := time.Now().UTC()
 	if err := h.database.ReplaceHardwareGroups(h.ctx, task.ID, []domain.HardwareGroup{
 		{
-			TaskID: task.ID, ID: "board", Position: 0, Description: "Main board",
+			TaskID: task.ID, ID: "board", Position: 0, Description: "Main board", Notes: "Use for debugging only.",
 			Mode:     domain.HardwareModeSerial,
 			Serial:   domain.HardwareSerialConfig{Device: "/dev/ttyUSB7", Baudrate: 115200},
 			Username: "root", CredentialRef: "vault:hw-secret", PasswordConfigured: true,
@@ -236,11 +236,13 @@ func TestAgentHardwareMCPListOnlyExposesBoundNonSensitiveFields(t *testing.T) {
 	}
 	var payload struct {
 		Hardware []struct {
-			HardwareID string `json:"hardware_id"`
-			Mode       string `json:"mode"`
-			Access     string `json:"access"`
-			ReadOnly   bool   `json:"read_only"`
-			Transports []struct {
+			HardwareID  string  `json:"hardware_id"`
+			Description string  `json:"description"`
+			Notes       *string `json:"notes"`
+			Mode        string  `json:"mode"`
+			Access      string  `json:"access"`
+			ReadOnly    bool    `json:"read_only"`
+			Transports  []struct {
 				Transport string `json:"transport"`
 				Status    string `json:"status"`
 			} `json:"transports"`
@@ -258,11 +260,17 @@ func TestAgentHardwareMCPListOnlyExposesBoundNonSensitiveFields(t *testing.T) {
 		byID[item.HardwareID] = index
 	}
 	board := payload.Hardware[byID["board"]]
+	if board.Description != "Main board" || board.Notes == nil || *board.Notes != "Use for debugging only." {
+		t.Fatalf("board name or notes incorrect: %s", call.Text)
+	}
 	if board.Mode != domain.HardwareModeSerial || board.Access != domain.HardwareAccessReadWrite || board.ReadOnly ||
 		len(board.Transports) != 1 || board.Transports[0].Transport != domain.HardwareTransportSerial {
 		t.Fatalf("board=%#v", board)
 	}
 	router := payload.Hardware[byID["router"]]
+	if router.Notes != nil {
+		t.Fatalf("router has an empty notes field: %s", call.Text)
+	}
 	if router.Mode != domain.HardwareModeNetwork || router.Access != domain.HardwareAccessReadOnly || !router.ReadOnly ||
 		len(router.Transports) != 1 || router.Transports[0].Transport != domain.HardwareTransportNetwork {
 		t.Fatalf("router=%#v", router)
@@ -277,7 +285,7 @@ func TestAgentHardwareMCPListOnlyExposesBoundNonSensitiveFields(t *testing.T) {
 	}
 
 	audit := waitForHardwareMCPAudit(t, f.h.dbPath, "hardware_list")
-	for _, needle := range []string{"vault:hw-secret", "/dev/ttyUSB7", "10.20.30.40", "admin"} {
+	for _, needle := range []string{"vault:hw-secret", "/dev/ttyUSB7", "10.20.30.40", "admin", "Use for debugging only."} {
 		if strings.Contains(audit, needle) {
 			t.Fatalf("hardware_list audit leaked %q: %s", needle, audit)
 		}

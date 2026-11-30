@@ -4403,6 +4403,16 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetDelegateAnswers(ctx); err != nil {
 		return fmt.Errorf("apply schema v168 pet delegate answers: %w", err)
 	}
+	if !s.tableHasColumn(ctx, "hardware_resources", "notes") {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE hardware_resources ADD COLUMN notes TEXT NOT NULL DEFAULT ''`); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("apply schema v169 hardware resource notes: %w", err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(169, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return fmt.Errorf("record schema v169: %w", err)
+	}
 	return nil
 }
 

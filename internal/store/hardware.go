@@ -10,7 +10,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-const hardwareResourceColumns = `id,description,mode,serial_device,serial_baudrate,
+const hardwareResourceColumns = `id,description,notes,mode,serial_device,serial_baudrate,
 	network_host,network_port,network_protocol,ssh_auth,username,credential_ref,
 	password_configured,adb_paired_at,access,created_at,updated_at,adb_connection,adb_serial`
 
@@ -19,7 +19,7 @@ func scanHardwareResource(scanner interface{ Scan(...any) error }) (domain.Hardw
 	var passwordConfigured int
 	var createdAt, updatedAt string
 	err := scanner.Scan(
-		&item.ID, &item.Description, &item.Mode, &item.Serial.Device, &item.Serial.Baudrate,
+		&item.ID, &item.Description, &item.Notes, &item.Mode, &item.Serial.Device, &item.Serial.Baudrate,
 		&item.Network.Host, &item.Network.Port, &item.Network.Protocol, &item.Network.SSHAuth,
 		&item.Username, &item.CredentialRef, &passwordConfigured, &item.ADBPairedAt, &item.Access, &createdAt, &updatedAt,
 		&item.Network.ADBConnection, &item.Network.ADBSerial,
@@ -33,7 +33,7 @@ func scanHardwareResource(scanner interface{ Scan(...any) error }) (domain.Hardw
 
 func (s *Store) HardwareResources(ctx context.Context) ([]domain.HardwareResource, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.id,r.description,r.mode,r.serial_device,r.serial_baudrate,
+		SELECT r.id,r.description,r.notes,r.mode,r.serial_device,r.serial_baudrate,
 		       r.network_host,r.network_port,r.network_protocol,r.ssh_auth,r.username,
 		       r.credential_ref,r.password_configured,r.adb_paired_at,r.access,r.created_at,r.updated_at,
 		       r.adb_connection,r.adb_serial,COUNT(b.task_id)
@@ -51,7 +51,7 @@ func (s *Store) HardwareResources(ctx context.Context) ([]domain.HardwareResourc
 		var passwordConfigured int
 		var createdAt, updatedAt string
 		if err := rows.Scan(
-			&item.ID, &item.Description, &item.Mode, &item.Serial.Device, &item.Serial.Baudrate,
+			&item.ID, &item.Description, &item.Notes, &item.Mode, &item.Serial.Device, &item.Serial.Baudrate,
 			&item.Network.Host, &item.Network.Port, &item.Network.Protocol, &item.Network.SSHAuth,
 			&item.Username, &item.CredentialRef, &passwordConfigured, &item.ADBPairedAt, &item.Access,
 			&createdAt, &updatedAt, &item.Network.ADBConnection, &item.Network.ADBSerial, &item.BindingCount,
@@ -106,19 +106,19 @@ func (s *Store) UpsertHardwareResource(ctx context.Context, item domain.Hardware
 	network := item.Network.NormalizedADB()
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO hardware_resources(
-			id,description,mode,serial_device,serial_baudrate,network_host,network_port,
+			id,description,notes,mode,serial_device,serial_baudrate,network_host,network_port,
 			network_protocol,ssh_auth,username,credential_ref,password_configured,adb_paired_at,access,
 			created_at,updated_at,adb_connection,adb_serial
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
-			description=excluded.description,mode=excluded.mode,
+			description=excluded.description,notes=excluded.notes,mode=excluded.mode,
 			serial_device=excluded.serial_device,serial_baudrate=excluded.serial_baudrate,
 			network_host=excluded.network_host,network_port=excluded.network_port,
 			network_protocol=excluded.network_protocol,ssh_auth=excluded.ssh_auth,
 			username=excluded.username,credential_ref=excluded.credential_ref,
 			password_configured=excluded.password_configured,adb_paired_at=excluded.adb_paired_at,access=excluded.access,
 			updated_at=excluded.updated_at,adb_connection=excluded.adb_connection,adb_serial=excluded.adb_serial`,
-		item.ID, item.Description, item.Mode, item.Serial.Device, item.Serial.Baudrate,
+		item.ID, item.Description, item.Notes, item.Mode, item.Serial.Device, item.Serial.Baudrate,
 		item.Network.Host, item.Network.Port, item.Network.Protocol, item.Network.SSHAuth,
 		item.Username, item.CredentialRef, boolInt(item.PasswordConfigured), item.ADBPairedAt, item.Access,
 		timeString(item.CreatedAt), timeString(item.UpdatedAt), network.ADBConnection, network.ADBSerial,
@@ -233,7 +233,7 @@ func (s *Store) ReplaceTaskHardwareBindings(ctx context.Context, taskID string, 
 
 func (s *Store) HardwareGroups(ctx context.Context, taskID string) ([]domain.HardwareGroup, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT b.task_id,b.id,b.resource_id,b.position,r.description,r.mode,
+		SELECT b.task_id,b.id,b.resource_id,b.position,r.description,r.notes,r.mode,
 		       r.serial_device,r.serial_baudrate,r.network_host,r.network_port,
 		       r.network_protocol,r.ssh_auth,r.username,r.credential_ref,
 		       r.password_configured,r.access,b.created_at,b.updated_at,
@@ -252,7 +252,7 @@ func (s *Store) HardwareGroups(ctx context.Context, taskID string) ([]domain.Har
 		var passwordConfigured int
 		var createdAt, updatedAt string
 		if err := rows.Scan(
-			&item.TaskID, &item.ID, &item.ResourceID, &item.Position, &item.Description,
+			&item.TaskID, &item.ID, &item.ResourceID, &item.Position, &item.Description, &item.Notes,
 			&item.Mode, &item.Serial.Device, &item.Serial.Baudrate, &item.Network.Host,
 			&item.Network.Port, &item.Network.Protocol, &item.Network.SSHAuth, &item.Username,
 			&item.CredentialRef, &passwordConfigured, &item.Access, &createdAt, &updatedAt,
@@ -302,11 +302,11 @@ func (s *Store) ReplaceHardwareGroups(ctx context.Context, taskID string, groups
 		}
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO hardware_resources(
-				id,description,mode,serial_device,serial_baudrate,network_host,network_port,
+				id,description,notes,mode,serial_device,serial_baudrate,network_host,network_port,
 				network_protocol,ssh_auth,username,credential_ref,password_configured,adb_paired_at,access,
 				created_at,updated_at,adb_connection,adb_serial
-			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			resource.ID, resource.Description, resource.Mode, resource.Serial.Device,
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			resource.ID, resource.Description, resource.Notes, resource.Mode, resource.Serial.Device,
 			resource.Serial.Baudrate, resource.Network.Host, resource.Network.Port,
 			resource.Network.Protocol, resource.Network.SSHAuth, resource.Username,
 			resource.CredentialRef, boolInt(resource.PasswordConfigured), resource.ADBPairedAt, resource.Access,
@@ -326,7 +326,7 @@ func (s *Store) ReplaceHardwareGroups(ctx context.Context, taskID string, groups
 				if group.Serial.Device != "" {
 					resources = append(resources, domain.HardwareResource{
 						ID: domain.NewID("hardware_resource"), Description: group.Description + " · 串口",
-						Mode: domain.HardwareModeSerial, Serial: group.Serial, Username: group.Username,
+						Notes: group.Notes, Mode: domain.HardwareModeSerial, Serial: group.Serial, Username: group.Username,
 						CredentialRef: group.CredentialRef, PasswordConfigured: group.PasswordConfigured,
 						Access: group.Access, CreatedAt: group.CreatedAt, UpdatedAt: group.UpdatedAt,
 					})
@@ -335,7 +335,7 @@ func (s *Store) ReplaceHardwareGroups(ctx context.Context, taskID string, groups
 				if group.Network.Host != "" || group.Network.ADBUSB() && group.Network.ADBSerial != "" {
 					resources = append(resources, domain.HardwareResource{
 						ID: domain.NewID("hardware_resource"), Description: group.Description + " · 网络",
-						Mode: domain.HardwareModeNetwork, Network: group.Network, Username: group.Username,
+						Notes: group.Notes, Mode: domain.HardwareModeNetwork, Network: group.Network, Username: group.Username,
 						CredentialRef: group.CredentialRef, PasswordConfigured: group.PasswordConfigured,
 						Access: group.Access, CreatedAt: group.CreatedAt, UpdatedAt: group.UpdatedAt,
 					})
@@ -361,7 +361,7 @@ func (s *Store) ReplaceHardwareGroups(ctx context.Context, taskID string, groups
 				credentialRef = "hardware-resource/" + resourceID + "/credential"
 			}
 			if err := insertResource(domain.HardwareResource{
-				ID: resourceID, Description: group.Description, Mode: group.Mode,
+				ID: resourceID, Description: group.Description, Notes: group.Notes, Mode: group.Mode,
 				Serial: group.Serial, Network: group.Network, Username: group.Username,
 				CredentialRef: credentialRef, PasswordConfigured: group.PasswordConfigured,
 				Access: group.Access, CreatedAt: group.CreatedAt, UpdatedAt: group.UpdatedAt,

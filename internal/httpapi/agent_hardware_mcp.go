@@ -325,6 +325,7 @@ type agentHardwareMCPItem struct {
 	HardwareID  string                      `json:"hardware_id"`
 	ResourceID  string                      `json:"resource_id,omitempty"`
 	Description string                      `json:"description,omitempty"`
+	Notes       string                      `json:"notes,omitempty"`
 	Mode        string                      `json:"mode"`
 	Access      string                      `json:"access"`
 	ReadOnly    bool                        `json:"read_only"`
@@ -356,7 +357,7 @@ func (s *Server) agentHardwareMCPList(ctx context.Context, call app.AgentCallCon
 			})
 		}
 		items = append(items, agentHardwareMCPItem{
-			HardwareID: group.ID, ResourceID: group.ResourceID, Description: group.Description,
+			HardwareID: group.ID, ResourceID: group.ResourceID, Description: group.Description, Notes: group.Notes,
 			Mode: group.Mode, Access: group.Access, ReadOnly: readOnly, Transports: transports,
 		})
 	}
@@ -591,7 +592,7 @@ func agentHardwareMCPTools() []mcpTool {
 		{
 			Name: "hardware_list",
 			Description: "List the hardware resources bound to this Task. Each row carries the hardware and " +
-				"resource ID, mode, access, read-only state and per-transport health. Passwords, credential " +
+				"resource ID, name, optional notes, mode, access, read-only state and per-transport health. Passwords, credential " +
 				"references, serial device paths and network configuration are never returned.",
 			InputSchema: object(map[string]any{}),
 		},

@@ -21,7 +21,7 @@ func TestHardwareGroupsAndIOPersistence(t *testing.T) {
 	task := createStoreTestTask(t, database)
 	now := time.Now().UTC()
 	groups := []domain.HardwareGroup{{
-		TaskID: task.ID, ID: "board-console", Position: 0, Description: "Main board",
+		TaskID: task.ID, ID: "board-console", Position: 0, Description: "Main board", Notes: "Use read-only commands.",
 		Mode:   domain.HardwareModeSerial,
 		Serial: domain.HardwareSerialConfig{Device: "COM3", Baudrate: 115200},
 		Network: domain.HardwareNetworkConfig{
@@ -43,6 +43,9 @@ func TestHardwareGroupsAndIOPersistence(t *testing.T) {
 	if stored[0].Network.SSHAuth != domain.HardwareSSHAuthAuto {
 		t.Fatalf("unexpected SSH auth mode: %#v", stored[0].Network)
 	}
+	if stored[0].Notes != groups[0].Notes {
+		t.Fatalf("stored notes = %q, want %q", stored[0].Notes, groups[0].Notes)
+	}
 	for index, data := range []string{"boot\r\n", "login: "} {
 		sequence, err := database.AppendHardwareIO(ctx, domain.HardwareIOEvent{
 			ID: domain.NewID("hardware_io"), TaskID: task.ID, HardwareID: stored[0].ID,
@@ -63,6 +66,58 @@ func TestHardwareGroupsAndIOPersistence(t *testing.T) {
 	page, err = database.HardwareIOPage(ctx, task.ID, stored[0].ID, domain.HardwareTransportSerial, page.Items[0].Sequence-1, 10)
 	if err != nil || len(page.Items) != 1 {
 		t.Fatalf("incremental page: %#v %v", page, err)
+	}
+}
+
+func TestMigrationV169HardwareResourceNotes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "aha2.db")
+	open := func() *Store {
+		t.Helper()
+		database, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = database.Close() })
+		return database
+	}
+	database := open()
+	for _, statement := range []string{
+		`ALTER TABLE hardware_resources DROP COLUMN notes`,
+		`DELETE FROM schema_migrations WHERE version=169`,
+		`INSERT INTO hardware_resources(id,description,mode,serial_device,created_at,updated_at)
+		  VALUES('legacy','Legacy board','serial','COM3','','')`,
+	} {
+		if _, err := database.db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database = open()
+	legacy, err := database.HardwareResource(ctx, "legacy")
+	if err != nil || legacy.Notes != "" || legacy.Description != "Legacy board" || legacy.Serial.Device != "COM3" {
+		t.Fatalf("upgraded resource = %#v, err = %v", legacy, err)
+	}
+	legacy.Notes = "用途：调试\n限制：只读"
+	if err := database.UpsertHardwareResource(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database = open()
+	reloaded, err := database.HardwareResources(ctx)
+	if err != nil || len(reloaded) != 1 || reloaded[0].Notes != legacy.Notes {
+		t.Fatalf("reopened resource list = %#v, err = %v", reloaded, err)
+	}
+	var recorded int
+	if err := database.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version=169`).Scan(&recorded); err != nil || recorded != 1 {
+		t.Fatalf("schema v169 recorded = %d, err = %v", recorded, err)
 	}
 }
 

@@ -107,8 +107,9 @@ export function renderHardwareResources(resources: HardwareResource[]): string {
     const pairState = adbWireless(network)
       ? `<span class="hardware-resource-pair-state ${resource.adb_paired_at ? "paired" : ""}">${resource.adb_paired_at ? "已配对" : "未配对"}</span>`
       : "";
+    const notes = resource.notes ? `<small data-hardware-resource-notes data-i18n-ignore title="${escapeHTML(resource.notes)}">${escapeHTML(resource.notes)}</small>` : "";
     return `<article class="hardware-resource-row" data-hardware-resource="${escapeHTML(resource.id)}">
-    <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("hardware")}</span><div><strong>${escapeHTML(resource.description || resource.id)}</strong><small>${escapeHTML(modeLabel(resource.mode))}${resource.mode === "network" ? ` · ${escapeHTML(networkProtocolLabel(network))}` : ""} · ${escapeHTML(endpointLabel(resource))}</small></div></div>
+    <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("hardware")}</span><div><strong>${escapeHTML(resource.description || resource.id)}</strong><small>${escapeHTML(modeLabel(resource.mode))}${resource.mode === "network" ? ` · ${escapeHTML(networkProtocolLabel(network))}` : ""} · ${escapeHTML(endpointLabel(resource))}</small>${notes}</div></div>
     <div class="hardware-resource-meta">${pairState}<span>${escapeHTML(accessLabel(resource.access))}</span><span>${resource.password_configured ? "凭据已配置" : "无保存凭据"}</span><span>${resource.binding_count} 个任务启用</span></div>
     <div class="hardware-resource-actions">${adbPair}<button type="button" class="icon-button" data-hardware-resource-edit="${escapeHTML(resource.id)}" title="编辑硬件资源" aria-label="编辑硬件资源">${icon("edit")}</button><button type="button" class="icon-button danger" data-hardware-resource-delete="${escapeHTML(resource.id)}" title="删除硬件资源" aria-label="删除硬件资源">${icon("close")}</button></div>
   </article>`;
@@ -177,6 +178,7 @@ function resourceDialog(resource?: HardwareResource, ports: SerialPort[] = []): 
   dialog.innerHTML = `<form id="hardware-resource-form">
     <div class="dialog-head"><h2>${resource ? "编辑硬件资源" : "添加硬件资源"}</h2><button type="button" data-close class="icon-button" aria-label="关闭">${icon("close")}</button></div>
     <label>名称<input name="description" maxlength="2000" required value="${escapeHTML(resource?.description || "")}" placeholder="例如：主控板串口"></label>
+    <label>说明（可选，Agent 可见）<textarea name="notes" rows="3" maxlength="2000">${escapeHTML(resource?.notes || "")}</textarea></label>
     <div class="two"><label>连接方式<select name="mode">${modeOptions(resource?.mode === "network" ? "network" : "serial")}</select></label><label>权限<select name="access">${accessOptions(resource?.access || "read_write")}</select></label></div>
     <section data-resource-config="serial">
       <div class="two"><label>串口设备<input name="serial_device" list="hardware-resource-ports" value="${escapeHTML(serial?.device || "")}" placeholder="COM3 或 /dev/ttyUSB0"></label><label>波特率<input name="serial_baudrate" type="number" min="1" value="${Number(serial?.baudrate || 115200)}"></label></div>
@@ -301,6 +303,7 @@ export function bindHardwareResources(
         const adb = protocol === "adb";
         const payload = {
           description: String(data.get("description") || "").trim(),
+          notes: String(data.get("notes") || "").trim(),
           mode: String(data.get("mode") || "serial"),
           access: String(data.get("access") || "read_write"),
           serial: {

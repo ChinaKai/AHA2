@@ -76,7 +76,7 @@ func TestPetHardwareResourcesCreateUpdateSerial(t *testing.T) {
 
 	createdRaw := petHardwareToolCall(t, fixture,
 		"aha_create_hardware_resource",
-		`{"id":"hw-serial-test","description":"测试串口","mode":"serial","access":"read_only","serial":{"device":"/dev/ttyUSB9","baudrate":9600}}`,
+		`{"id":"hw-serial-test","description":"测试串口","notes":" 用于调试\n只读 ","mode":"serial","access":"read_only","serial":{"device":"/dev/ttyUSB9","baudrate":9600}}`,
 	)
 	for _, forbidden := range []string{"credential_ref", `"password":`} {
 		if strings.Contains(createdRaw, forbidden) {
@@ -85,6 +85,7 @@ func TestPetHardwareResourcesCreateUpdateSerial(t *testing.T) {
 	}
 	created := decodePetHardwareView(t, createdRaw)
 	if created.ID != "hw-serial-test" || created.Mode != domain.HardwareModeSerial ||
+		created.Description != "测试串口" || created.Notes != "用于调试\n只读" ||
 		created.Serial.Device != "/dev/ttyUSB9" || created.Serial.Baudrate != 9600 ||
 		created.Access != domain.HardwareAccessReadOnly || created.PasswordConfigured {
 		t.Fatalf("created resource=%#v", created)
@@ -94,7 +95,7 @@ func TestPetHardwareResourcesCreateUpdateSerial(t *testing.T) {
 	}
 
 	list := petHardwareToolCall(t, fixture, "aha_hardware_resources", `{}`)
-	for _, want := range []string{`"serial":{"device":"/dev/ttyUSB9","baudrate":9600}`, `"username":""`, `"updated_at":`} {
+	for _, want := range []string{`"serial":{"device":"/dev/ttyUSB9","baudrate":9600}`, `"username":""`, `"updated_at":`, `"notes":"用于调试\n只读"`} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("hardware list %s missing %s", list, want)
 		}
@@ -107,20 +108,25 @@ func TestPetHardwareResourcesCreateUpdateSerial(t *testing.T) {
 		"aha_update_hardware_resource",
 		`{"resource_id":"hw-serial-test","serial":{"baudrate":115200}}`,
 	))
-	if updated.Serial.Baudrate != 115200 || updated.Serial.Device != "/dev/ttyUSB9" {
+	if updated.Serial.Baudrate != 115200 || updated.Serial.Device != "/dev/ttyUSB9" || updated.Notes != created.Notes {
 		t.Fatalf("updated resource=%#v", updated)
 	}
 	stored, err := fixture.database.HardwareResource(fixture.ctx, "hw-serial-test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Serial.Baudrate != 115200 {
-		t.Fatalf("stored baudrate=%d", stored.Serial.Baudrate)
+	if stored.Serial.Baudrate != 115200 || stored.Notes != created.Notes {
+		t.Fatalf("stored baudrate=%d notes=%q", stored.Serial.Baudrate, stored.Notes)
 	}
 	if _, err := fixture.service.PetMCPTool(fixture.ctx, "aha_update_hardware_resource",
 		json.RawMessage(`{"resource_id":"hw-serial-test","serial":{"baudrate":0}}`)); err == nil ||
 		!strings.Contains(err.Error(), "hardware_resource_invalid") {
 		t.Fatalf("update invalid baudrate err=%v", err)
+	}
+	tooLong := fmt.Sprintf(`{"resource_id":"hw-serial-test","notes":%q}`, strings.Repeat("限", 2001))
+	if _, err := fixture.service.PetMCPTool(fixture.ctx, "aha_update_hardware_resource", json.RawMessage(tooLong)); err == nil ||
+		!strings.Contains(err.Error(), "说明（notes）超过 2000 字符") {
+		t.Fatalf("update with oversized notes err=%v", err)
 	}
 
 	audits := auditDataByAction(t, fixture.databasePath)
@@ -133,9 +139,14 @@ func TestPetHardwareResourcesCreateUpdateSerial(t *testing.T) {
 		t.Fatalf("update audit=%q all=%v", updateData, audits)
 	}
 	for action, data := range audits {
-		if strings.Contains(data, "credential_ref") || strings.Contains(data, "password") {
+		if strings.Contains(data, "credential_ref") || strings.Contains(data, "password") || strings.Contains(data, "用于调试") {
 			t.Fatalf("audit %s leaked credential material: %s", action, data)
 		}
+	}
+	cleared := decodePetHardwareView(t, petHardwareToolCall(t, fixture, "aha_update_hardware_resource",
+		`{"resource_id":"hw-serial-test","description":" ","notes":" "}`))
+	if cleared.Notes != "" || cleared.Description != cleared.ID {
+		t.Fatalf("clear notes and fall back to ID: %#v", cleared)
 	}
 }
 
@@ -422,6 +433,16 @@ func TestPetHardwareResourcesUpdateDisconnectsBoundResource(t *testing.T) {
 	}
 
 	petHardwareToolCall(t, fixture, "aha_update_hardware_resource",
+		`{"resource_id":"hw-bound-serial","notes":" Use only during tests. "}`)
+	if len(recorder.calls) != 0 {
+		t.Fatalf("notes-only update disconnected hardware: %v", recorder.calls)
+	}
+	detail := petHardwareToolCall(t, fixture, "aha_task_hardware", fmt.Sprintf(`{"task_id":%q}`, task.ID))
+	if !strings.Contains(detail, `"description":"串口","notes":"Use only during tests."`) {
+		t.Fatalf("bound hardware detail missing name and notes: %s", detail)
+	}
+
+	petHardwareToolCall(t, fixture, "aha_update_hardware_resource",
 		`{"resource_id":"hw-bound-serial","serial":{"device":"/dev/ttyUSB2"}}`)
 	petHardwareToolCall(t, fixture, "aha_update_hardware_resource",
 		`{"resource_id":"hw-bound-net","network":{"host":"10.0.0.6"}}`)
@@ -517,6 +538,13 @@ func TestPetHardwareResourceToolRegistrationAndSchema(t *testing.T) {
 	for _, tool := range ahaPetTools() {
 		params := tool.Parameters
 		required, _ := params["required"].([]string)
+		if tool.Name == "aha_create_hardware_resource" || tool.Name == "aha_update_hardware_resource" {
+			properties, _ := params["properties"].(map[string]any)
+			notes, _ := properties["notes"].(map[string]any)
+			if notes["type"] != "string" {
+				t.Fatalf("%s schema missing notes: %#v", tool.Name, properties)
+			}
+		}
 		switch tool.Name {
 		case "aha_create_hardware_resource":
 			if len(required) != 1 || required[0] != "mode" {

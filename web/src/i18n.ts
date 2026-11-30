@@ -2131,6 +2131,7 @@ const legacyEnglish: Record<string, string> = {
   "添加后可在任意任务中启用。": "Add one and enable it in any Task.",
   "一个资源只对应一种连接方式。串口设备属于当前运行设备；网络资源只要当前设备能够访问即可使用。任务启用后直接继承这里的权限。": "Each resource uses one connection type. Serial devices belong to the current device; network resources are usable when reachable. Enabling a resource in a Task uses these permissions.",
   "编辑硬件资源": "Edit hardware resource",
+  "说明（可选，Agent 可见）": "Notes (optional, visible to agents)",
   "添加硬件资源": "Add hardware resource",
   "删除硬件资源": "Delete hardware resource",
   "配对 ADB 设备": "Pair ADB device",

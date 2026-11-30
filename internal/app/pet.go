@@ -1747,6 +1747,7 @@ func ahaPetTools() []gateway.ChatTool {
 			"type": "object", "properties": map[string]any{
 				"id":          map[string]any{"type": "string", "description": "可选；不传则由服务端生成"},
 				"description": map[string]any{"type": "string", "description": "可选；为空时使用资源 ID"},
+				"notes":       map[string]any{"type": "string", "description": "可选；绑定此资源的 Agent 可见，去掉首尾空白后最多 2000 字符"},
 				"mode": map[string]any{"type": "string", "enum": []string{
 					domain.HardwareModeSerial, domain.HardwareModeNetwork,
 				}, "description": "必填；只支持串口或网络二选一"},
@@ -1785,6 +1786,7 @@ func ahaPetTools() []gateway.ChatTool {
 			"type": "object", "properties": map[string]any{
 				"resource_id": map[string]any{"type": "string"},
 				"description": map[string]any{"type": "string"},
+				"notes":       map[string]any{"type": "string", "description": "可选；绑定此资源的 Agent 可见，去掉首尾空白后最多 2000 字符，传空字符串可清除"},
 				"mode": map[string]any{"type": "string", "enum": []string{
 					domain.HardwareModeSerial, domain.HardwareModeNetwork,
 				}},

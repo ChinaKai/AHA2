@@ -4,7 +4,8 @@ Credentials are never included in this file.
 {{range .HardwareGroups}}
 ## {{.ID}}
 - description: {{.Description}}
-- access: {{.Access}}
+{{if .Notes}}- notes: {{.Notes}}
+{{end}}- access: {{.Access}}
 - mode: {{.Mode}}
 {{if .HasSerial}}- serial: {{.SerialDevice}} @ {{.SerialBaudrate}}
 {{end}}{{if .HasNetwork}}{{if .ADBUSB}}- network: ADB USB direct, device serial {{.ADBSerial}}
