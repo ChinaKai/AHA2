@@ -421,7 +421,7 @@ func TestTaskLifecycleWaitingSummary(t *testing.T) {
 	}
 }
 
-func TestPetDeskStallChecksApprovalsBeyondVisibleLimit(t *testing.T) {
+func TestPetDeskOldPendingApprovalKeepsTaskFromStalling(t *testing.T) {
 	f := newPetDeskFixture(t)
 	task := f.task("older-approval-target", domain.TaskWaitingUser, time.Hour)
 	f.lifecycleTurn(task, "main", domain.TurnSucceeded, f.now.Add(-30*time.Minute))
@@ -439,9 +439,13 @@ func TestPetDeskStallChecksApprovalsBeyondVisibleLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if desk := f.desk(); desk.StalledTotal != 0 || desk.NeedsOwnerTotal != 200 {
-		t.Fatalf("pending approval outside desk page incorrectly allowed a stall: count=%d approvals=%d",
-			desk.StalledTotal, desk.NeedsOwnerTotal)
+	desk := f.desk()
+	if desk.StalledTotal != 0 || desk.NeedsOwnerTotal != 201 || len(desk.NeedsOwner) != 201 {
+		t.Fatalf("pending approval was omitted or allowed a stall: stalled=%d needs_owner=%d/%d",
+			desk.StalledTotal, len(desk.NeedsOwner), desk.NeedsOwnerTotal)
+	}
+	if len(desk.Progress) != 1 || desk.Progress[0].Approval == nil || desk.Progress[0].Approval.ID != "target-approval" {
+		t.Fatalf("task card missing the oldest approval: %+v", desk.Progress)
 	}
 }
 

@@ -2208,6 +2208,57 @@ test("progress payload selects the new overview and leaves unrecorded fields emp
   }
 });
 
+test("progress overview lists pending approvals missing from the task cards", async t => {
+  const i18n = await deskCatalog("zh-CN");
+  const attached = {kind: "approval", approval_id: "attached", task_id: "active", task_code: "task-832", title: "First decision"};
+  const task = {
+    task_id: "active", task_code: "task-832", title: "Active task", state: "needs_owner", lines_recorded: true,
+    approval: {id: "attached", kind: "owner_decision", title: attached.title},
+  };
+  const completed = {
+    kind: "approval", approval_id: "completed", approval_kind: "owner_decision", risk: "high",
+    task_id: "completed-task", task_code: "task-830", title: "Decision for completed task",
+  };
+  const second = {...attached, kind: "idea", approval_id: "second", title: "Second decision"};
+  const render = (desk, pendingApprovals) => renderPetOverview(deskOptions(i18n, {
+    progress: [], needs_owner: [], later: [], ...desk,
+  }, {pendingApprovals}));
+  const list = html => html.match(/<section id="pet-desk-needs"[\s\S]*?<\/section>/)?.[0] ?? "";
+
+  await t.test("a completed task's approval has a list row and usable decision controls", () => {
+    const html = render({needs_owner: [completed]}, 1);
+    assert.match(html, /data-pet-progress-approval-count>1 条要你批/);
+    const section = list(html);
+    assert.match(section, /要你批的 <small>1<\/small>/);
+    assert.match(section, /data-pet-approval-open="completed"/);
+    assert.match(section, /task-830/);
+    assert.match(section, /data-pet-desk-approve="completed"[^>]*data-pet-desk-confirm/);
+    assert.doesNotMatch(section, /data-pet-progress-attached/);
+  });
+
+  await t.test("a card's approval is counted in the hint and appears only once", () => {
+    const html = render({needs_owner: [attached], progress: [task]}, 1);
+    assert.match(list(html), /要你批的 <small>0<\/small>.*另 1 条在下面的任务里/);
+    assert.doesNotMatch(list(html), /data-pet-desk-approval=/);
+    assert.equal(html.match(/data-pet-desk-approval="attached"/g)?.length, 1);
+  });
+
+  await t.test("a second approval for the same task appears in the list", () => {
+    const html = render({needs_owner: [attached], later: [second], progress: [task]}, 2);
+    assert.match(html, /data-pet-progress-approval-count>2 条要你批/);
+    const section = list(html);
+    assert.match(section, /要你批的 <small>1<\/small>.*另 1 条在下面的任务里/);
+    assert.match(section, /data-pet-approval-open="second"/);
+    assert.doesNotMatch(section, /data-pet-desk-approval="attached"/);
+  });
+
+  await t.test("an empty approval queue hides the section", () => {
+    const html = render({needs_owner: [{kind: "question", task_id: "active"}]}, 0);
+    assert.doesNotMatch(html, /pet-progress-approvals/);
+    assert.match(html, /data-pet-progress-approval-count hidden/);
+  });
+});
+
 test("ledger rows preserve titles, dates, unknown statuses and trailing excerpts", async () => {
   const {parsePetLedgerLine} = await import("../build/pet_desk.js");
   for (const [input, expected] of [

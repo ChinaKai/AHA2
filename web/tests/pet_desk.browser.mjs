@@ -471,6 +471,7 @@ if (mobile11) {
   tasks[0].pet_last_message.text = "已发出催办审批，等主人确认。";
   tasks[1].title = "调整本地录制的验收说明";
   tasks[1].lines.forEach((line,i)=>Object.assign(line,{title:["补流程截图","补回归说明"][i],step:"正在按记录逐条核对。"}));
+  Object.assign(window.__desk.needs_owner[0], {task_id:"completed-task",task_code:"task-830"});
   window.__desk = {...window.__desk,progress:tasks,progress_total:tasks.length,open_loops:["waiting | 2026-11-20 | 回传截图 | 核对移动端样式"],open_loops_total:1,ledger_waits_total:2};
 }
 const overview10 = params.get("overview10");
@@ -479,9 +480,17 @@ const attached10 = overview10 === "mixed" || overview10 === "attached";
 if (overview10) {
   const independent = ${JSON.stringify([overviewApprovals[0], overviewApprovals.at(-1)])};
   const task = ${JSON.stringify(progressRows[0])};
-  if (attached10) task.approval = {id:"attached-10",kind:"send_channel_message",title:"任务里的审批"};
+  const needs = standalone10 ? [independent[0]] : [];
+  if (overview10 === "mixed") {
+    Object.assign(independent[0], {task_id:"completed-task",task_code:"task-830"});
+    Object.assign(independent[1], {task_id:task.task_id,task_code:task.task_code});
+  }
+  if (attached10) {
+    task.approval = {id:"attached-10",kind:"send_channel_message",title:"任务里的审批"};
+    needs.push({kind:"approval",approval_id:task.approval.id,approval_kind:task.approval.kind,title:task.approval.title,task_id:task.task_id});
+  }
   window.__desk = {...window.__desk, progress:[task],progress_total:1,
-    needs_owner:standalone10 ? [independent[0]] : [], later:standalone10 ? [independent[1]] : []};
+    needs_owner:needs, later:standalone10 ? [independent[1]] : []};
 }
 const countGate = overview10 === "mixed" ? new Promise(resolve => { window.__releaseApprovalCount = resolve; }) : null;
 const mentionProbe = params.has("mention19");
@@ -1607,7 +1616,9 @@ async function checkMobileEleven(browser) {
     assert.equal(await overview.locator(".pet-progress-task").nth(1).getByText("任务自己（在做）",{exact:true}).count(),1);
     assert.equal(await task.locator(".pet-progress-clamp").first().evaluate(node=>getComputedStyle(node).webkitLineClamp),"2");
     await task.locator(".pet-progress-actions [data-pet-watch-ignore]").click({trial:true});
-    await approvalClick(overview.locator(".pet-progress-approvals [data-pet-approval-open]").first());
+    const completedApproval = overview.locator('.pet-progress-approvals [data-pet-approval-open="records9-pending-0"]');
+    assert.match(await completedApproval.innerText(), /task-830/);
+    await approvalClick(completedApproval);
     for (const id of ["#pet-overview-follows","#pet-overview-unfollowed","#pet-overview-ignored"]) {
       const list = overview.locator(id);
       await list.waitFor();

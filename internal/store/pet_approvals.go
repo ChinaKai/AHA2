@@ -111,13 +111,20 @@ func (s *Store) ListPetApprovals(ctx context.Context, limit int) ([]domain.PetAp
 	return items, rows.Err()
 }
 
-// ListPendingPetApprovals returns every pending request. The work-state
-// briefing uses this full set to avoid reporting a stale pending count and to
-// recognize a Task that already has an owner decision waiting.
+// ListPendingPetApprovals returns a bounded list of the newest pending requests.
 func (s *Store) ListPendingPetApprovals(ctx context.Context, limit int) ([]domain.PetApproval, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
+	return s.listPendingPetApprovals(ctx, limit)
+}
+
+// ListAllPendingPetApprovals supplies the complete workbench approval queue.
+func (s *Store) ListAllPendingPetApprovals(ctx context.Context) ([]domain.PetApproval, error) {
+	return s.listPendingPetApprovals(ctx, -1) // SQLite treats a negative LIMIT as unbounded.
+}
+
+func (s *Store) listPendingPetApprovals(ctx context.Context, limit int) ([]domain.PetApproval, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id,task_id,kind,title,summary,risk,reason,payload_json,status,resolution,decision_reason,created_at,resolved_at
 		FROM pet_approvals WHERE status='pending'
