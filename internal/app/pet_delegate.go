@@ -1002,7 +1002,8 @@ type PetTaskDetail struct {
 	UpdatedAt     string                   `json:"updated_at,omitempty"`
 	LastTurn      string                   `json:"last_turn_status,omitempty"`
 	LastError     string                   `json:"last_error,omitempty"`
-	LastResult    string                   `json:"last_result,omitempty"`
+	LastResult    *string                  `json:"last_result,omitempty"`
+	TurnID        string                   `json:"turn_id,omitempty"`
 	RecentTurns   int                      `json:"recent_turns"`
 	ReadOnly      bool                     `json:"read_only,omitempty"`
 	OwnerDeviceID string                   `json:"owner_device_id,omitempty"`
@@ -1010,12 +1011,17 @@ type PetTaskDetail struct {
 	// StateCard is the Task's own status note, including the decisions it says
 	// are waiting on the Owner. Nil when the Task never wrote one.
 	StateCard *PetTaskStateCard `json:"state_card,omitempty"`
+	*PetTurnResultMeta
 }
 
 // PetTaskDetail exposes one task to the pet only when the owner enabled the
 // view-tasks permission. The result is bounded: no prompts, secrets, or full
 // transcripts.
 func (s *Service) PetTaskDetail(ctx context.Context, taskID string) (PetTaskDetail, error) {
+	return s.petTaskDetail(ctx, taskID, "", nil)
+}
+
+func (s *Service) petTaskDetail(ctx context.Context, taskID, turnID string, page *petTurnResultPage) (PetTaskDetail, error) {
 	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
 	if err != nil {
 		return PetTaskDetail{}, err
@@ -1060,13 +1066,31 @@ func (s *Service) PetTaskDetail(ctx context.Context, taskID string) (PetTaskDeta
 	if cards, cardErr := s.store.TaskStateCards(ctx, []string{task.ID}); cardErr == nil {
 		detail.StateCard = petTaskStateCard(cards[task.ID])
 	}
-	turns, err := s.store.ListTurns(ctx, task.ID)
-	if err == nil && len(turns) > 0 {
-		detail.RecentTurns = len(turns)
-		last := turns[len(turns)-1]
-		detail.LastTurn = string(last.Status)
-		detail.LastError = truncateAssistantText(last.Error, 1200)
-		detail.LastResult = truncateAssistantText(last.Result, 2000)
+	var turn domain.Turn
+	if turnID = strings.TrimSpace(turnID); turnID != "" {
+		turn, err = s.petResultTurn(ctx, task.ID, turnID)
+		if err != nil {
+			return PetTaskDetail{}, err
+		}
+		detail.RecentTurns, err = s.store.TaskTurnCount(ctx, task.ID)
+		if err != nil {
+			return PetTaskDetail{}, err
+		}
+	} else {
+		turns, turnsErr := s.store.ListTurns(ctx, task.ID)
+		if turnsErr != nil && page != nil {
+			return PetTaskDetail{}, turnsErr
+		}
+		if len(turns) > 0 {
+			detail.RecentTurns = len(turns)
+			turn = turns[len(turns)-1]
+		}
+	}
+	if turn.ID != "" {
+		detail.TurnID = turn.ID
+		detail.LastTurn = string(turn.Status)
+		detail.LastError = truncateAssistantText(turn.Error, 1200)
+		detail.LastResult, detail.PetTurnResultMeta = page.read(turn.Result, petTaskDetailResultLimit)
 	}
 	return detail, nil
 }

@@ -69,17 +69,14 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	if err != nil {
 		return
 	}
-	turnID := ""
-	if turn, turnErr := s.store.LatestTurnForAgent(ctx, task.ID, "main"); turnErr == nil {
-		turnID = turn.ID
-	}
-	if watch.LastNotifiedStatus == string(change.To) && watch.LastNotifiedTurnID == turnID {
+	turn, _ := s.store.LatestTurnForAgent(ctx, task.ID, "main")
+	if watch.LastNotifiedStatus == string(change.To) && watch.LastNotifiedTurnID == turn.ID {
 		return
 	}
-	if err := s.store.MarkPetTaskWatchNotified(ctx, task.ID, string(change.To), turnID, s.now().UTC()); err != nil {
+	if err := s.store.MarkPetTaskWatchNotified(ctx, task.ID, string(change.To), turn.ID, s.now().UTC()); err != nil {
 		return
 	}
-	message := s.petTaskStatusMessage(ctx, task, change.To)
+	message := s.petTaskStatusMessage(ctx, task, change.To, turn)
 	assistant, err := s.petAssistant(ctx)
 	if err != nil || !assistant.PetEnabled {
 		return
@@ -129,7 +126,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 	}
 }
 
-func (s *Service) petTaskStatusMessage(ctx context.Context, task domain.Task, status domain.TaskStatus) string {
+func (s *Service) petTaskStatusMessage(ctx context.Context, task domain.Task, status domain.TaskStatus, turn domain.Turn) string {
 	english := s.petUsesEnglish(ctx)
 	var b strings.Builder
 	if english {
@@ -137,29 +134,32 @@ func (s *Service) petTaskStatusMessage(ctx context.Context, task domain.Task, st
 	} else {
 		fmt.Fprintf(&b, "[任务动态] 你关注的 Task %s「%s」状态变为 %s。", task.Code, task.Title, status)
 	}
-	if turn, err := s.store.LatestTurnForAgent(ctx, task.ID, "main"); err == nil {
+	fmt.Fprintf(&b, "\ntask_id=%s", task.ID)
+	if turn.ID != "" {
+		fmt.Fprintf(&b, " turn_id=%s", turn.ID)
+		result, meta := petTurnResultPreview(turn.Result, petTaskWakeResultLimit)
+		if meta != nil {
+			fmt.Fprintf(&b, " truncated=%t total_chars=%d offset=%d", meta.Truncated, meta.TotalChars, meta.Offset)
+			if meta.NextOffset != nil {
+				fmt.Fprintf(&b, " next_offset=%d", *meta.NextOffset)
+			}
+		}
+		turnLabel, errorLabel, resultLabel := "最后 Turn：", "错误：", "结果："
 		if english {
-			fmt.Fprintf(&b, "\nLatest Turn: %s", turn.Status)
-			if errText := strings.TrimSpace(turn.Error); errText != "" {
-				fmt.Fprintf(&b, "\nError: %s", truncateAssistantText(errText, 1200))
-			}
-			if result := strings.TrimSpace(turn.Result); result != "" {
-				fmt.Fprintf(&b, "\nResult: %s", truncateAssistantText(result, 1200))
-			}
-		} else {
-			fmt.Fprintf(&b, "\n最后 Turn：%s", turn.Status)
-			if errText := strings.TrimSpace(turn.Error); errText != "" {
-				fmt.Fprintf(&b, "\n错误：%s", truncateAssistantText(errText, 1200))
-			}
-			if result := strings.TrimSpace(turn.Result); result != "" {
-				fmt.Fprintf(&b, "\n结果：%s", truncateAssistantText(result, 1200))
-			}
+			turnLabel, errorLabel, resultLabel = "Latest Turn: ", "Error: ", "Result: "
+		}
+		fmt.Fprintf(&b, "\n%s%s", turnLabel, turn.Status)
+		if errText := truncateAssistantText(turn.Error, 1200); errText != "" {
+			fmt.Fprintf(&b, "\n%s%s", errorLabel, errText)
+		}
+		if result != "" {
+			fmt.Fprintf(&b, "\n%s%s", resultLabel, result)
 		}
 	}
 	if english {
-		b.WriteString("\nUse aha_task_detail/aha_task_turns for details.")
+		b.WriteString("\nUse aha_task_detail/aha_task_turns with task_id, turn_id and offset=next_offset to continue a truncated result. Offsets and total_chars count Unicode code points.")
 	} else {
-		b.WriteString("\n可用 aha_task_detail / aha_task_turns 查看细节。")
+		b.WriteString("\n可用 aha_task_detail / aha_task_turns 查看细节。结果截断时，传 task_id、turn_id 和 offset=next_offset 续读。偏移和 total_chars 按 Unicode 码点计算。")
 	}
 	return b.String()
 }

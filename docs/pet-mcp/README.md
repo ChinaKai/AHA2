@@ -36,6 +36,22 @@ go test ./internal/petcoverage ./internal/httpapi -run 'PetCoverage|MCPToolCatal
 
 受保护功能需要真实申请、状态与 owner 安全输入/授权交接，不能标成 owner_only 后略过；账本也不接受 owner_only 这个状态。
 
+## Task 结果预览与续读
+
+宠物通过 `POST /api/v1/pet/mcp` 调用以下工具。读取指定 Turn 仍需要 `view_tasks`。
+
+| 入口 | 结果字段或位置 | 默认预览与续读参数 |
+| --- | --- | --- |
+| `aha_task_detail` | `last_result`，用响应里的 `turn_id` 定位 | 默认预览最近一次 Turn，最多 2,000 码点。传 `turn_id` 固定目标，传 `offset` 或 `limit` 读取原文片段。 |
+| `aha_task_turns` | 每行的 `result`，行 `id` 即 Turn ID | 默认列出最近 20 个 Turn，每条结果预览最多 3,000 码点。原有 `limit` 仍控制列表行数（1–50，缺省或整数越界时取 20）。传 `turn_id` 时数组只含对应 Turn。传 `offset` 或 `result_limit` 读取原文片段。 |
+| `aha_pet_work_state` | `work[].last_turn_result` 和 `open_tasks[].last_turn_result` | 默认省略结果。传 `include_turn_results=true` 可查看结果，`turn_result_chars` 为可选预览上限（0 或缺省时无长度上限，正数最多 20,000）。用 `target_id` 或 `id` 作为 `task_id`，配合该行的 `turn_id` 到前两个工具续读。 |
+| `aha_task_conversation` | 最终回复和转发的单条 Turn 结果的 `summary` | 预览最多 2,000 码点。用请求的 `task_id` 和该行的 `turn_id` 到前两个工具续读。转发摘要包含路由标题，截断时从 `offset=0` 重读原文。 |
+| 关注任务的状态更新唤醒 | 消息内的结果预览 | 预览最多 1,200 码点。消息标出 `task_id`、`turn_id` 和结果元数据，供前两个工具续读。 |
+
+结果元数据包含 `truncated`、`total_chars` 和 `offset`。`truncated=true` 时用 `offset=next_offset` 继续，末页省略 `next_offset`。长度和偏移都按存储原文的 Unicode 码点计算，偏移从 0 开始。旧预览继续使用原先的空白裁剪和省略号，合成的省略号不计入续读偏移。要直接拼回原文，从显式 `offset=0` 开始逐页读取。预览裁掉首尾空白时，`next_offset=0` 提示从原文开头重读。
+
+显式分页的 `offset` 必须是非负整数，缺省为 0。`limit` 或 `result_limit` 必须在 1 和对应工具的单条结果上限之间，缺省取该上限。非法值返回 MCP 工具错误。偏移达到或超过 `total_chars` 时返回空字符串，带回请求偏移和总长，且 `truncated=false`。详情选择了指定 Turn 时，`last_turn_status`、`last_error` 和 `last_result` 都对应这一 Turn。
+
 首批实现中，宠物 core 不再提前退出注入；知识只补指南和反馈，其他知识与 Skill 操作复用宠物已有入口；Workspace、浏览器与硬件按当前绑定、授权和实时查看权限注入。硬件写入另外要求 Main、可写 snapshot、可写资源以及宠物实时 Task 管理权限。普通 Task、只读 Task 和渠道 Turn 的原作用域继续生效。`capabilities` 新增各 MCP 域和硬件写入的实际门禁标志，原 HTTP 能力标志仍表示该 HTTP 面是否存在。
 
 公共 operation adapter 是逐操作固定 handler 和 schema 的适配，不接受任意 URL、方法或 Task 身份，不携带 owner Cookie、CSRF 或 Authorization。复用原 Agent handler 的服务与资源授权；结果只返回指定字段或有界字节，内部错误不回显。凭据、host key 信任和配对暂未新增可执行入口；对应安全交接仍是后续实现范围。

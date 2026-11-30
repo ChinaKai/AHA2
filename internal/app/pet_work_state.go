@@ -60,6 +60,8 @@ type PetWorkItem struct {
 	LastTurnError  string `json:"last_turn_error,omitempty"`
 	LastTurnResult string `json:"last_turn_result,omitempty"`
 	Note           string `json:"note,omitempty"`
+	TurnID         string `json:"turn_id,omitempty"`
+	*PetTurnResultMeta
 }
 
 // PetOpenTask is a still-open Task the pet created, took over, or follows.
@@ -80,12 +82,14 @@ type PetOpenTask struct {
 	LastTurnStatus    string `json:"last_turn_status,omitempty"`
 	LastTurnError     string `json:"last_turn_error,omitempty"`
 	LastTurnResult    string `json:"last_turn_result,omitempty"`
+	TurnID            string `json:"turn_id,omitempty"`
 	NeedsAttention    bool   `json:"needs_attention"`
 	AttentionReason   string `json:"attention_reason,omitempty"`
 	PendingApprovalID string `json:"pending_approval_id,omitempty"`
 	// OwnerQuestions counts the decisions the Task's own state card says are
 	// waiting on the Owner. aha_task_detail returns their text.
 	OwnerQuestions int `json:"owner_questions,omitempty"`
+	*PetTurnResultMeta
 }
 
 type PetIgnoredTask struct {
@@ -377,8 +381,9 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 						last := turns[len(turns)-1]
 						item.LastTurnStatus = string(last.Status)
 						item.LastTurnError = truncateAssistantText(last.Error, 1200)
-						if opts.IncludeTurnResults {
-							item.LastTurnResult = petWorkStateTurnResult(last.Result, opts.TurnResultChars)
+						if opts.IncludeTurnResults && last.Result != "" {
+							item.TurnID = last.ID
+							item.LastTurnResult, item.PetTurnResultMeta = petTurnResultPreview(last.Result, opts.TurnResultChars)
 						}
 					}
 				}
@@ -569,13 +574,6 @@ func trimNotificationDetails(state *PetWorkState) bool {
 	return changed
 }
 
-func petWorkStateTurnResult(value string, chars int) string {
-	if chars <= 0 {
-		return strings.TrimSpace(value)
-	}
-	return truncateAssistantText(value, chars)
-}
-
 func petWorkStateWatchIgnored(watch domain.PetTaskWatch) bool {
 	return watch.IsIgnored()
 }
@@ -698,8 +696,9 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		item.Project, item.Workspace = projectNames[task.ProjectID], workspaceNames[task.WorkspaceID]
 		item.LastTurnStatus = turn.Status
 		item.LastTurnError = truncateAssistantText(turn.Error, 800)
-		if opts.IncludeTurnResults {
-			item.LastTurnResult = petWorkStateTurnResult(turn.Result, opts.TurnResultChars)
+		if opts.IncludeTurnResults && turn.Result != "" {
+			item.TurnID = turn.ID
+			item.LastTurnResult, item.PetTurnResultMeta = petTurnResultPreview(turn.Result, opts.TurnResultChars)
 		}
 		if task.createdByPet {
 			item.AttentionReason = petOpenTaskAttentionReason(task.Status, domain.TurnStatus(item.LastTurnStatus), activeReviews[task.ID])

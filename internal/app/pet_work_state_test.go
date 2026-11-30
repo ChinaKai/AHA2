@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -859,8 +860,8 @@ func TestPetWorkStateDefaultBudgetAndExpansion(t *testing.T) {
 		t.Fatalf("default work rows = %d, want %d", len(defaultState.Work), petWorkStateDefaultHistoryLimit)
 	}
 	for _, item := range defaultState.Work {
-		if item.LastTurnResult != "" {
-			t.Fatalf("default work row leaked last_turn_result: %#v", item)
+		if item.LastTurnResult != "" || item.TurnID != "" || item.PetTurnResultMeta != nil {
+			t.Fatalf("default work row leaked Turn result fields: %#v", item)
 		}
 	}
 	var defaultPayload map[string]any
@@ -884,8 +885,10 @@ func TestPetWorkStateDefaultBudgetAndExpansion(t *testing.T) {
 		defaultState.OpenTasks[1].ID != followedTaskID || defaultState.OpenTasks[1].CreatedByPet {
 		t.Fatalf("default open_tasks = %#v", defaultState.OpenTasks)
 	}
-	if defaultState.OpenTasks[0].LastTurnResult != "" {
-		t.Fatalf("default open task leaked last_turn_result: %#v", defaultState.OpenTasks[0])
+	for _, item := range defaultState.OpenTasks {
+		if item.LastTurnResult != "" || item.TurnID != "" || item.PetTurnResultMeta != nil {
+			t.Fatalf("default open task leaked Turn result fields: %#v", item)
+		}
 	}
 
 	// Dropping the history lists must not alter any fixed field.
@@ -970,14 +973,24 @@ func TestPetWorkStateDefaultBudgetAndExpansion(t *testing.T) {
 	if wantTruncated == "" || len([]rune(wantTruncated)) != 120 {
 		t.Fatalf("truncateAssistantText(longResult, 120) = %q (%d runes)", wantTruncated, len([]rune(wantTruncated)))
 	}
+	checkResultMeta := func(taskID, turnID, result string, meta *PetTurnResultMeta) {
+		t.Helper()
+		turn, err := fixture.database.LatestTurnForAgent(ctx, taskID, "main")
+		if err != nil || turnID != turn.ID || meta == nil || !meta.Truncated || meta.Offset != 0 ||
+			meta.TotalChars != utf8.RuneCountInString(result) || meta.NextOffset == nil || *meta.NextOffset != 119 {
+			t.Fatalf("task=%s turn=%s want=%s, metadata=%+v, err=%v", taskID, turnID, turn.ID, meta, err)
+		}
+	}
 	startedRows := 0
 	for _, item := range truncated.Work {
 		if item.TargetID == openTask.ID {
+			checkResultMeta(item.TargetID, item.TurnID, openTaskResult, item.PetTurnResultMeta)
 			if want := truncateAssistantText(openTaskResult, 120); item.LastTurnResult != want {
 				t.Fatalf("open task result = %q, want %q", item.LastTurnResult, want)
 			}
 			continue
 		}
+		checkResultMeta(item.TargetID, item.TurnID, longResult, item.PetTurnResultMeta)
 		if item.LastTurnResult != wantTruncated {
 			t.Fatalf("turn result = %q, want %q", item.LastTurnResult, wantTruncated)
 		}
@@ -990,6 +1003,8 @@ func TestPetWorkStateDefaultBudgetAndExpansion(t *testing.T) {
 		truncated.OpenTasks[1].LastTurnResult != wantTruncated {
 		t.Fatalf("truncated open_tasks = %#v", truncated.OpenTasks)
 	}
+	checkResultMeta(openTask.ID, truncated.OpenTasks[0].TurnID, openTaskResult, truncated.OpenTasks[0].PetTurnResultMeta)
+	checkResultMeta(followedTaskID, truncated.OpenTasks[1].TurnID, longResult, truncated.OpenTasks[1].PetTurnResultMeta)
 
 	// Oversized approvals must still respect the default result budget.
 	fixture.service.now = time.Now
