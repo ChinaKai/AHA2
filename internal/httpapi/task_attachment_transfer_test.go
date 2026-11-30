@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -16,11 +17,50 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
+
+func TestPetCannotUsePeerMessageForSameProjectAttachment(t *testing.T) {
+	h := newCoreMCPHarness(t)
+	base := createHardwareAPITask(t, h.database)
+	pet := createPetTaskInStore(t, h.database, base)
+	turn := createCoreTurn(t, h.database, pet, "main", "batch-pet-peer-guard")
+	snapshot, err := h.database.RuntimeSnapshot(h.ctx, pet.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := h.service.CreateTask(h.ctx, app.CreateTaskInput{
+		ProjectID: pet.ProjectID, WorkspaceID: pet.WorkspaceID, Title: "Same-project peer",
+		Request: "fixture only", ModelID: snapshot.ModelID, AllowSystemProject: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createCoreTurn(t, h.database, target, "main", "batch-pet-peer-target")
+	attachment, err := h.database.CreateAttachment(h.ctx, pet.ID, "source.txt", "text/plain", []byte("fixture content"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise the service guard directly. The HTTP core tool catalog already
+	// filters task_message for the pet, and a cross-project target would be
+	// rejected even if the service's pet-specific check disappeared.
+	claims := agentapi.Claims{TaskID: pet.ID, AgentID: "main", TurnID: turn.ID}
+	delivery, err := h.service.SubmitPeerTaskMessage(h.ctx, claims, target.ID, "", []string{attachment.ID})
+	if !errors.Is(err, app.ErrAgentCallForbidden) {
+		t.Fatalf("expected pet peer-message denial, got message_id=%q err=%v", delivery.MessageID, err)
+	}
+	if items, err := h.database.ListTaskAttachmentsIncludingDrafts(h.ctx, target.ID); err != nil || len(items) != 0 {
+		t.Fatalf("target attachments after denial: %v, err=%v", items, err)
+	}
+	if inbox, err := h.database.PendingAgentInbox(h.ctx, target.ID, "main"); err != nil || len(inbox) != 0 {
+		t.Fatalf("target inbox after denial: %v, err=%v", inbox, err)
+	}
+}
 
 func TestPetTaskAttachmentTransfer(t *testing.T) {
 	h := newCoreMCPHarness(t)
