@@ -45,18 +45,20 @@ func agyMCPRegistrations(ctx context.Context, request Request) ([]any, map[strin
 	namespaces := make(map[string]bool)
 	for _, server := range request.MCPServers {
 		namespace := strings.ReplaceAll(server.Name, "-", "_")
-		if !agyToolIdentifier.MatchString(server.Name) || namespaces[namespace] {
+		namespaceKey := strings.ToLower(namespace)
+		if !agyToolIdentifier.MatchString(server.Name) || namespaces[namespaceKey] {
 			return nil, nil, nil, errors.New("agy ACP: invalid or ambiguous MCP server namespace")
 		}
 		// A flat tool name has no delimiter separating namespaces that
 		// share an underscore-delimited prefix. This ambiguity exists even
-		// when only one of the two tools appears in AllowedTools.
+		// when only one of the two tools appears in AllowedTools. Compare
+		// case-insensitively in case agy also folds names to lowercase.
 		for registered := range namespaces {
-			if strings.HasPrefix(namespace, registered+"_") || strings.HasPrefix(registered, namespace+"_") {
+			if strings.HasPrefix(namespaceKey, registered+"_") || strings.HasPrefix(registered, namespaceKey+"_") {
 				return nil, nil, nil, errors.New("agy ACP: ambiguous MCP server namespace prefix")
 			}
 		}
-		namespaces[namespace] = true
+		namespaces[namespaceKey] = true
 		switch server.Transport {
 		case "http":
 			if proxy == nil {
