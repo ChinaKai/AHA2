@@ -554,7 +554,20 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		}
 	}
 	appService.SetAgentAPI(agentCapabilities, resolvedAgentAPIURL)
-	channelService := channel.New(channel.Config{Store: database, App: appService, Secrets: secretStore, DataDir: absoluteDataDir, Logger: logger})
+	channelService := channel.New(channel.Config{
+		Store: database, App: appService, Secrets: secretStore, DataDir: absoluteDataDir, Logger: logger,
+		// Runtime selection must know whether the machine behind a channel
+		// Workspace can authenticate Claude Code before it hands it a native
+		// runtime. The probe runs on that Workspace's transport, in the same
+		// non-interactive environment the executor lends a native run.
+		ClaudeNativeAuth: func(ctx context.Context, workspaceID string) (bool, string) {
+			item, err := database.Workspace(ctx, workspaceID)
+			if err != nil {
+				return false, "渠道工作区不可访问"
+			}
+			return workspace.ClaudeNativeAuthAvailable(ctx, item)
+		},
+	})
 	appService.SetPetChannelSender(channelService)
 	if err := channelService.RefreshPlugins(ctx); err != nil {
 		logger.Warn("channel plugin discovery failed", "error", err)

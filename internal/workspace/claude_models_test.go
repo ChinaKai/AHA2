@@ -89,3 +89,32 @@ func TestClaudeProbeKeepsStderrWhenAuthCommandFails(t *testing.T) {
 		t.Fatalf("auth_error = %q, want the stderr text preserved", detail)
 	}
 }
+
+// Runtime selection asks availability, not just model presence, so every
+// uncertain probe answer must read as unavailable. A logged-out or unreadable
+// probe that reported "available" would put the failure back on the first Turn.
+func TestClaudeNativeAuthAvailableFailsClosed(t *testing.T) {
+	cases := []struct {
+		name        string
+		auth        Result
+		want        bool
+		detailShard string
+	}{
+		{name: "logged in", auth: Result{Stdout: `{"loggedIn":true,"authMethod":"oauth_token"}` + "\n"}, want: true},
+		{name: "logged out", auth: Result{Stdout: `{"loggedIn":false,"authMethod":"none"}` + "\n", ExitCode: 1}, want: false, detailShard: "未登录"},
+		{name: "empty reply", auth: Result{}, want: false, detailShard: "退出码 0"},
+		{name: "unreadable reply", auth: Result{Stdout: "not json"}, want: false, detailShard: "claude auth status"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			item := domain.Workspace{ID: "ws", RootPath: "/tmp/ws"}
+			available, detail := claudeNativeAuthAvailableWithRunner(context.Background(), claudeAuthRunner{auth: testCase.auth}, item)
+			if available != testCase.want {
+				t.Fatalf("available=%v, want %v (detail %q)", available, testCase.want, detail)
+			}
+			if testCase.detailShard != "" && !strings.Contains(detail, testCase.detailShard) {
+				t.Fatalf("detail=%q, want it to mention %q", detail, testCase.detailShard)
+			}
+		})
+	}
+}

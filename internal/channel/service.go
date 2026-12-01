@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,7 @@ type Service struct {
 	processFailures    map[string]int
 	runtimeBaseURL     string
 	runCtx             context.Context
+	claudeNativeAuth   func(ctx context.Context, workspaceID string) (available bool, detail string)
 }
 
 type RuntimeClaims struct {
@@ -99,6 +101,13 @@ type Config struct {
 	PluginsRoot   string
 	Logger        *slog.Logger
 	RuntimeDevice string
+	// ClaudeNativeAuth reports whether workspaceID can authenticate the Claude
+	// Code native runtime right now. It is injected so the channel service can
+	// reuse the workspace login probe without importing the workspace package.
+	// detail is a short, redacted explanation used when the answer is false.
+	// A nil probe means "cannot verify", which runtime selection treats as
+	// unavailable.
+	ClaudeNativeAuth func(ctx context.Context, workspaceID string) (available bool, detail string)
 }
 
 func New(config Config) *Service {
@@ -119,6 +128,7 @@ func New(config Config) *Service {
 		store: config.Store, application: config.App, secrets: config.Secrets, pluginsRoot: pluginsRoot,
 		instancesRoot: filepath.Join(config.DataDir, "channels", "instances"), runtimeDeviceID: device,
 		logger: logger, now: time.Now, wakeInbound: make(chan struct{}, 1), processes: map[string]*managedPluginProcess{}, processRetry: map[string]time.Time{}, processFailures: map[string]int{},
+		claudeNativeAuth: config.ClaudeNativeAuth,
 	}
 }
 
@@ -2927,7 +2937,7 @@ func (s *Service) continueFinishedChannelTask(ctx context.Context, instance doma
 		// Models can be deleted after the Task finished. Falling back to the
 		// instance runtime keeps the channel usable instead of dropping the
 		// message with a silent continuation failure.
-		fallback, fallbackErr := s.resolveChannelRuntime(ctx, instance)
+		fallback, fallbackErr := s.resolveChannelRuntimeForWorkspace(ctx, instance, finished.WorkspaceID)
 		if fallbackErr != nil {
 			return domain.Task{}, fmt.Errorf("continuation runtime is unavailable: %w", fallbackErr)
 		}
@@ -3087,9 +3097,11 @@ func (s *Service) executeCreateTaskAction(ctx context.Context, action domain.Cha
 		config["runtime_default"] = map[string]any{"model_id": modelID, "codex_account_id": stringField(intent, "codex_account_id")}
 		instance.Config = config
 	}
-	runtimeChoice, err := s.resolveChannelRuntime(ctx, instance)
+	// The Task runs in the Workspace chosen for it, which is not necessarily
+	// the channel host, so native availability is checked there.
+	runtimeChoice, err := s.resolveChannelRuntimeForWorkspace(ctx, instance, workspace.ID)
 	if err != nil {
-		return fmt.Errorf("task runtime is unavailable")
+		return fmt.Errorf("task runtime is unavailable: %w", err)
 	}
 	taskID := stableID("task", action.ID)
 	task, err := s.store.Task(ctx, taskID)
@@ -3221,7 +3233,7 @@ func (s *Service) ensureConversation(ctx context.Context, instance domain.Channe
 }
 
 func (s *Service) createChannelHostTask(ctx context.Context, instance domain.ChannelInstance, endpoint domain.ChannelEndpoint, envelope domain.ChannelInboundEnvelope) (domain.Task, error) {
-	runtimeChoice, err := s.resolveChannelRuntime(ctx, instance)
+	runtimeChoice, err := s.resolveChannelRuntimeForWorkspace(ctx, instance, instance.HostWorkspaceID)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -3281,6 +3293,17 @@ type channelRuntimeChoice struct {
 }
 
 func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.ChannelInstance) (channelRuntimeChoice, error) {
+	return s.resolveChannelRuntimeForWorkspace(ctx, instance, instance.HostWorkspaceID)
+}
+
+// resolveChannelRuntimeForWorkspace resolves the runtime a channel Task will
+// execute with in executionWorkspaceID.
+//
+// Claude Code native availability is a property of the machine that runs the
+// Turn, so the login probe must target that Workspace, not the control plane's
+// own environment. Callers that create a Task somewhere other than the channel
+// host pass that Workspace explicitly.
+func (s *Service) resolveChannelRuntimeForWorkspace(ctx context.Context, instance domain.ChannelInstance, executionWorkspaceID string) (channelRuntimeChoice, error) {
 	runtimeConfig, _ := mapField(instance.Config, "runtime_default")
 	if runtimeConfig == nil {
 		runtimeConfig = map[string]any{}
@@ -3308,6 +3331,14 @@ func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.Cha
 		if model, modelErr := s.store.Model(ctx, modelID); modelErr == nil {
 			if effort == "" {
 				effort = model.DefaultEffort
+			}
+			// An explicit native choice is honored as written: never rewrite it to
+			// another source. If the login is not usable the owner gets an error
+			// that says where to fix it, instead of a Task that fails on Turn one.
+			if source == domain.ModelSourceClaudeNative {
+				if available, detail := s.channelClaudeNativeAvailable(ctx, executionWorkspaceID); !available {
+					return channelRuntimeChoice{}, channelClaudeNativeUnavailableError(detail)
+				}
 			}
 			return channelRuntimeChoice{
 				Model: model, ModelSource: source, WireModel: firstNonEmpty(wireModel, model.WireModel),
@@ -3356,6 +3387,9 @@ func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.Cha
 				ProxyEnabled: boolFieldDefault(runtimeConfig, "proxy_enabled", account.ProxyEnabled),
 			}, nil
 		case domain.ModelSourceClaudeNative:
+			if available, detail := s.channelClaudeNativeAvailable(ctx, executionWorkspaceID); !available {
+				return channelRuntimeChoice{}, channelClaudeNativeUnavailableError(detail)
+			}
 			model := domain.Model{
 				ID: domain.ClaudeNativeModelID(wireModel), DisplayName: wireModel,
 				ProviderID: domain.OfficialClaudeProviderID, Source: domain.ModelSourceClaudeNative,
@@ -3369,11 +3403,28 @@ func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.Cha
 		return channelRuntimeChoice{}, fmt.Errorf("channel runtime: model_source 必须是 provider、official 或 claude_native")
 	}
 
+	// Fallback reuses the runtime of the owner's own Tasks. The order is
+	// explicit -- newest Task first, then id descending -- rather than whatever
+	// order the store happened to return, so the same database always resolves
+	// to the same runtime.
 	tasks, _ := s.store.ListTasks(ctx, "")
+	candidates := make([]domain.Task, 0, len(tasks))
 	for _, task := range tasks {
 		if task.ReadOnly || task.ProjectID == instance.HostProjectID || s.store.IsManagedChannelTask(ctx, task.ID) {
 			continue
 		}
+		candidates = append(candidates, task)
+	}
+	sort.SliceStable(candidates, func(left, right int) bool {
+		a, b := candidates[left], candidates[right]
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.After(b.CreatedAt)
+		}
+		return a.ID > b.ID
+	})
+	// The login probe can cost a subprocess, so ask at most once per resolution.
+	nativeAuth := channelClaudeNativeAuthCache{}
+	for _, task := range candidates {
 		snapshot, snapshotErr := s.store.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
 		if snapshotErr != nil {
 			continue
@@ -3382,6 +3433,16 @@ func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.Cha
 		accountID := snapshot.CodexAccountID
 		if modelErr != nil || !s.channelRuntimeModelAvailable(ctx, model, accountID, snapshot.WireModel) {
 			continue
+		}
+		// A native snapshot is only usable when the machine that will run this
+		// channel Task can actually authenticate. The catalog cannot answer that;
+		// the login probe can, and an uncertain answer counts as unavailable. The
+		// Env Group identifies a native snapshot even if the model row predates
+		// the source column.
+		if model.Source == domain.ModelSourceClaudeNative || snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
+			if available, _ := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, &nativeAuth); !available {
+				continue
+			}
 		}
 		return channelRuntimeChoice{
 			Model: model, ModelSource: domain.RuntimeModelSource(snapshot.EnvGroupID, accountID),
@@ -3392,7 +3453,7 @@ func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.Cha
 
 	models, err := s.store.ListModels(ctx)
 	if err != nil {
-		return channelRuntimeChoice{}, fmt.Errorf("channel runtime model is unavailable")
+		return channelRuntimeChoice{}, channelRuntimeUnavailableError()
 	}
 	accounts, _ := s.store.ListCodexAccounts(ctx)
 	for _, model := range models {
@@ -3421,7 +3482,46 @@ func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.Cha
 			}, nil
 		}
 	}
-	return channelRuntimeChoice{}, fmt.Errorf("channel runtime model is unavailable")
+	return channelRuntimeChoice{}, channelRuntimeUnavailableError()
+}
+
+type channelClaudeNativeAuthCache struct {
+	checked   bool
+	available bool
+	detail    string
+}
+
+func (s *Service) cachedChannelClaudeNativeAvailable(ctx context.Context, workspaceID string, cache *channelClaudeNativeAuthCache) (bool, string) {
+	if cache.checked {
+		return cache.available, cache.detail
+	}
+	cache.available, cache.detail = s.channelClaudeNativeAvailable(ctx, workspaceID)
+	cache.checked = true
+	return cache.available, cache.detail
+}
+
+// channelClaudeNativeAvailable asks the injected probe whether the execution
+// Workspace can authenticate a native Claude run. A missing probe or Workspace
+// cannot answer the question, and an unanswerable question must not authorize a
+// runtime that would fail on its first Turn -- the answer is then "no".
+func (s *Service) channelClaudeNativeAvailable(ctx context.Context, workspaceID string) (bool, string) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if s == nil || s.claudeNativeAuth == nil || workspaceID == "" {
+		return false, ""
+	}
+	return s.claudeNativeAuth(ctx, workspaceID)
+}
+
+func channelClaudeNativeUnavailableError(detail string) error {
+	message := "channel runtime: 所选 claude_native 运行时当前不可用"
+	if detail = strings.TrimSpace(detail); detail != "" {
+		message += "（" + detail + "）"
+	}
+	return fmt.Errorf("%s。请在该渠道工作区登录 Claude Code（claude auth status --json）或改用其他运行时", message)
+}
+
+func channelRuntimeUnavailableError() error {
+	return fmt.Errorf("没有可用的渠道运行时：请配置 runtime_default，或在该渠道工作区登录 Claude Code（claude auth status --json）")
 }
 
 func (s *Service) channelConversationTitle(ctx context.Context, instance domain.ChannelInstance, endpointKind string, envelope domain.ChannelInboundEnvelope) string {

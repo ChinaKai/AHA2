@@ -12,6 +12,10 @@ import (
 )
 
 func newChannelRuntimeStore(t *testing.T) (*store.Store, *Service, domain.Model, domain.CodexAccount) {
+	return newChannelRuntimeStoreWithProbe(t, nil)
+}
+
+func newChannelRuntimeStoreWithProbe(t *testing.T, probe func(context.Context, string) (bool, string)) (*store.Store, *Service, domain.Model, domain.CodexAccount) {
 	t.Helper()
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
@@ -45,7 +49,7 @@ func newChannelRuntimeStore(t *testing.T) (*store.Store, *Service, domain.Model,
 			t.Fatal(err)
 		}
 	}
-	return database, New(Config{Store: database, DataDir: t.TempDir()}), model, account
+	return database, New(Config{Store: database, DataDir: t.TempDir(), ClaudeNativeAuth: probe}), model, account
 }
 
 func TestNormalizeChannelRuntimeConfigSupportsAllSources(t *testing.T) {
@@ -113,8 +117,10 @@ func TestNormalizeChannelRuntimeConfigRejectsInvalidCombinations(t *testing.T) {
 
 func TestResolveChannelRuntimeHonorsExplicitSourceWithoutFallback(t *testing.T) {
 	ctx := context.Background()
-	database, service, model, account := newChannelRuntimeStore(t)
-	instance := domain.ChannelInstance{ID: "channel-runtime-test", Config: map[string]any{}}
+	database, service, model, account := newChannelRuntimeStoreWithProbe(t, func(context.Context, string) (bool, string) {
+		return true, ""
+	})
+	instance := domain.ChannelInstance{ID: "channel-runtime-test", HostWorkspaceID: "workspace-runtime-test", Config: map[string]any{}}
 
 	instance.Config = map[string]any{"runtime_default": map[string]any{"model_source": "official", "wire_model": "gpt-channel-official", "codex_account_id": account.ID}}
 	choice, err := service.resolveChannelRuntime(ctx, instance)
