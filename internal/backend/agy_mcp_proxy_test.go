@@ -2,6 +2,8 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -140,5 +142,142 @@ func TestAgyMCPProxyFailsClosedWithoutSecureRoute(t *testing.T) {
 		if proxy != nil || err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Fatalf("expected fail-closed error containing %q, got %v", test.want, err)
 		}
+	}
+}
+
+func TestAgyMCPProxyClosesDuringACPCancel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	proxyURL := make(chan string, 1)
+	promptStarted := make(chan struct{})
+	cancelStarted := make(chan struct{})
+	finishCancel := make(chan struct{}, 1)
+	releaseCancel := func() {
+		select {
+		case finishCancel <- struct{}{}:
+		default:
+		}
+	}
+	runner := &agyTestRunner{run: func(processCtx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+		var promptID json.RawMessage
+		for line := range command.Input {
+			var request agyWireMessage
+			if err := json.Unmarshal([]byte(line), &request); err != nil {
+				return workspace.Result{}, err
+			}
+			switch request.Method {
+			case "initialize":
+				agyTestEncode(t, onLine, agyRPCMessage{ID: request.ID, Result: map[string]int{"protocolVersion": 1}})
+			case "session/new":
+				var params struct {
+					MCPServers []agyHTTPMCP `json:"mcpServers"`
+				}
+				if json.Unmarshal(request.Params, &params) != nil || len(params.MCPServers) != 1 {
+					return workspace.Result{}, errors.New("missing ACP proxy registration")
+				}
+				proxyURL <- params.MCPServers[0].URL
+				agyTestEncode(t, onLine, agyRPCMessage{ID: request.ID, Result: map[string]any{
+					"sessionId": "fixture",
+					"modes":     map[string]any{"availableModes": []map[string]string{{"id": "plan"}}},
+				}})
+			case "session/set_mode":
+				agyTestEncode(t, onLine, agyRPCMessage{ID: request.ID, Result: map[string]any{}})
+			case "session/prompt":
+				promptID = request.ID
+				close(promptStarted)
+			case "session/cancel":
+				close(cancelStarted)
+				select {
+				case <-finishCancel:
+				case <-processCtx.Done():
+					return workspace.Result{}, processCtx.Err()
+				}
+				agyTestEncode(t, onLine, agyRPCMessage{ID: promptID, Result: map[string]string{"stopReason": "cancelled"}})
+			default:
+				t.Errorf("unexpected ACP method %s", request.Method)
+				return workspace.Result{}, errors.New("unexpected ACP method")
+			}
+		}
+		return workspace.Result{}, nil
+	}}
+	finished := make(chan struct{})
+	var executeErr error
+	go func() {
+		defer close(finished)
+		_, executeErr = (Agy{}).Execute(ctx, Request{
+			Runner: runner, WorkDir: "/task", Filesystem: "read-only",
+			MCPServers: []MCPServer{{Name: "fixture", Transport: "http", URL: upstream.URL}},
+		}, nil)
+	}()
+	defer func() {
+		cancel()
+		releaseCancel()
+		<-finished
+	}()
+
+	select {
+	case <-promptStarted:
+	case <-finished:
+		t.Fatalf("ACP stopped before prompting: %v", executeErr)
+	case <-ctx.Done():
+		t.Fatal("ACP did not start prompting")
+	}
+	address, err := url.Parse(<-proxyURL)
+	if err != nil {
+		t.Fatal("invalid ACP proxy URL")
+	}
+	client := &http.Client{Timeout: time.Second}
+	response, err := client.Get(address.String())
+	if err != nil {
+		t.Fatal("proxy could not be reached before cancelling")
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("proxy returned %d before cancelling", response.StatusCode)
+	}
+
+	cancel()
+	timer := time.NewTimer(agyShutdownGrace / 2)
+	defer timer.Stop()
+	select {
+	case <-cancelStarted:
+	case <-finished:
+		t.Fatalf("ACP exited before session/cancel: %v", executeErr)
+	case <-timer.C:
+		t.Fatal("ACP did not reach the cancellation grace window")
+	}
+
+	// The fake still owes session/prompt a response. Execute cannot reach
+	// its deferred proxy cleanup while we hold that response.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		conn, err := net.DialTimeout("tcp", address.Host, 50*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+		} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+			break
+		}
+		select {
+		case <-finished:
+			t.Fatal("ACP exited before the listener closure could be verified")
+		case <-timer.C:
+			t.Fatal("the MCP proxy accepted connections during ACP cancellation")
+		case <-ticker.C:
+		}
+	}
+	select {
+	case <-finished:
+		t.Fatal("listener closure was observed after Execute returned")
+	default:
+	}
+	releaseCancel()
+	<-finished
+	if !errors.Is(executeErr, context.Canceled) {
+		t.Fatalf("Execute did not report cancellation: %v", executeErr)
 	}
 }

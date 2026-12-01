@@ -45,6 +45,37 @@ func agyTestEncode(t *testing.T, onLine workspace.LineHandler, message agyRPCMes
 	onLine(string(line))
 }
 
+func agyTestPermission(t *testing.T, onLine workspace.LineHandler, id, sessionID, tool string) {
+	t.Helper()
+	requestID, err := json.Marshal(id)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	agyTestEncode(t, onLine, agyRPCMessage{
+		ID: requestID, Method: "session/request_permission", Params: map[string]any{
+			"sessionId": sessionID,
+			"toolCall":  map[string]string{"name": tool, "kind": "other"},
+			"options":   []map[string]string{{"optionId": "a", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}},
+		},
+	})
+}
+
+func agyTestPermissionOption(t *testing.T, data json.RawMessage) string {
+	t.Helper()
+	var result struct {
+		Outcome struct {
+			Kind string `json:"outcome"`
+			ID   string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	if json.Unmarshal(data, &result) != nil || result.Outcome.Kind != "selected" {
+		t.Error("invalid ACP permission response")
+		return ""
+	}
+	return result.Outcome.ID
+}
+
 func TestAgyACPLifecycle(t *testing.T) {
 	for _, resume := range []bool{false, true} {
 		name := "new"
@@ -55,24 +86,20 @@ func TestAgyACPLifecycle(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			const token = "synthetic-test-credential"
+			const mcpBearerEnv = "AGY_TEST_MCP_BEARER"
 			var methods []string
 			var permissions []string
 			runner := &agyTestRunner{run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 				if command.Dir != "/task" || command.Executable != "agy" || command.Args[0] != "acp" ||
-					!command.KillTree || command.Env["AHA2_AGENT_API_TOKEN"] != "" ||
-					strings.Contains(strings.Join(command.Args, " "), token) {
+					!command.KillTree || strings.Contains(strings.Join(command.Args, " "), token) {
 					t.Error("invalid process invocation")
+				}
+				if command.Env["AHA2_AGENT_API_TOKEN"] != "" || command.Env[mcpBearerEnv] != "" {
+					t.Error("the ACP process inherited an AHA API or MCP bearer credential")
 				}
 				update := func(kind string, data map[string]any) {
 					data["sessionUpdate"] = kind
 					agyTestEncode(t, onLine, agyRPCMessage{Method: "session/update", Params: map[string]any{"sessionId": "s1", "update": data}})
-				}
-				permission := func(id, name string) {
-					agyTestEncode(t, onLine, agyRPCMessage{ID: json.RawMessage(id), Method: "session/request_permission", Params: map[string]any{
-						"sessionId": "s1",
-						"toolCall":  map[string]string{"name": name, "kind": "other"},
-						"options":   []map[string]string{{"optionId": "a", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}},
-					}})
 				}
 				var promptID json.RawMessage
 				for line := range command.Input {
@@ -127,20 +154,13 @@ func TestAgyACPLifecycle(t *testing.T) {
 						result = map[string]any{}
 					case "session/prompt":
 						promptID = message.ID
-						permission("\"permission-a\"", "mcp_aha2_core_inbox_wait")
-						permission("\"permission-b\"", "mcp_aha2_core_unknown")
+						agyTestPermission(t, onLine, "permission-a", "s1", "mcp_aha2_core_inbox_wait")
+						agyTestPermission(t, onLine, "permission-b", "s1", "mcp_aha2_core_unknown")
+						agyTestPermission(t, onLine, "permission-cross-session", "other-session", "mcp_aha2_core_inbox_wait")
 						continue
 					case "":
-						var result struct {
-							Outcome struct {
-								ID string `json:"optionId"`
-							} `json:"outcome"`
-						}
-						if json.Unmarshal(message.Result, &result) != nil {
-							t.Error("invalid ACP permission response")
-						}
-						permissions = append(permissions, result.Outcome.ID)
-						if len(permissions) == 2 {
+						permissions = append(permissions, agyTestPermissionOption(t, message.Result))
+						if len(permissions) == 3 {
 							update("agent_thought_chunk", map[string]any{"content": map[string]string{"type": "text", "text": "reason"}})
 							update("tool_call_update", map[string]any{"status": "completed", "content": []any{}})
 							update("agent_message_chunk", map[string]any{"content": map[string]string{"type": "text", "text": "reply synthetic-test-"}})
@@ -160,12 +180,16 @@ func TestAgyACPLifecycle(t *testing.T) {
 			}}
 			request := Request{
 				Runner: runner, WorkDir: "/task", Filesystem: filesystem, Model: "provider-model",
-				Environment: map[string]string{"API_URL": "http://127.0.0.1:8766", "AHA2_AGENT_API_TOKEN": token},
+				Environment: map[string]string{
+					"API_URL":              "http://127.0.0.1:8766",
+					"AHA2_AGENT_API_TOKEN": token,
+					mcpBearerEnv:           "synthetic-mcp-credential",
+				},
 				MCPProxyExpose: func(_ context.Context, _ string) (string, io.Closer, error) {
 					return "http://127.0.0.1:9191", io.NopCloser(strings.NewReader("")), nil
 				},
 				MCPServers: []MCPServer{
-					{Name: "aha2_core", Transport: "http", URLFromEnv: "API_URL", URLPath: "/mcp", BearerTokenEnv: "AHA2_AGENT_API_TOKEN"},
+					{Name: "aha2_core", Transport: "http", URLFromEnv: "API_URL", URLPath: "/mcp", BearerTokenEnv: mcpBearerEnv},
 					{Name: "stdio", Transport: "stdio", Command: "mcp"},
 				},
 				AllowedTools: []string{"mcp__aha2_core__inbox_wait"},
@@ -189,7 +213,7 @@ func TestAgyACPLifecycle(t *testing.T) {
 			if got := strings.Join(methods, " "); got != "initialize session/"+name+" session/set_mode session/set_model session/prompt" {
 				t.Errorf("ACP methods = %s", got)
 			}
-			if got := strings.Join(permissions, " "); got != "a r" {
+			if got := strings.Join(permissions, " "); got != "a r r" {
 				t.Errorf("permission decisions = %s", got)
 			}
 			if usage["input_tokens"] != int64(9) || usage["context_window"] != int64(1024) {
@@ -206,6 +230,7 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 	for _, dirty := range []bool{false, true} {
 		ctx, cancel := context.WithCancel(context.Background())
 		sawCancel := false
+		cancelPermission := ""
 		runner := &agyTestRunner{dirty: dirty, run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 			var promptID json.RawMessage
 			for line := range command.Input {
@@ -227,6 +252,13 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 					if len(request.ID) == 0 && strings.Contains(string(request.Params), "\"sessionId\":\"s1\"") && ctx.Err() == nil {
 						sawCancel = true
 					}
+					agyTestPermission(t, onLine, "during-cancel", "s1", "mcp_fixture_read")
+					continue
+				case "":
+					if string(request.ID) != `"during-cancel"` {
+						t.Error("unexpected permission response during cancel")
+					}
+					cancelPermission = agyTestPermissionOption(t, request.Result)
 					agyTestEncode(t, onLine, agyRPCMessage{ID: promptID, Result: map[string]string{"stopReason": "cancelled"}})
 					continue
 				}
@@ -234,10 +266,17 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 			}
 			return workspace.Result{}, nil
 		}}
-		_, err := (Agy{}).Execute(ctx, Request{Runner: runner, WorkDir: "/task", Filesystem: "read-only"}, nil)
+		_, err := (Agy{}).Execute(ctx, Request{
+			Runner: runner, WorkDir: "/task", Filesystem: "read-only",
+			MCPServers:   []MCPServer{{Name: "fixture", Transport: "stdio", Command: "fixture"}},
+			AllowedTools: []string{"mcp__fixture__read"},
+		}, nil)
 		cancel()
 		if !sawCancel {
 			t.Fatal("no ACP cancel notification was sent before shutting down")
+		}
+		if cancelPermission != "r" {
+			t.Errorf("permission during cancellation = %q, want reject_once", cancelPermission)
 		}
 		if dirty {
 			if err == nil || !strings.Contains(err.Error(), "workspace changed") {
@@ -246,6 +285,45 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 		} else if !errors.Is(err, context.Canceled) {
 			t.Errorf("cancel error = %v", err)
 		}
+	}
+}
+
+func TestAgyACPRejectsMismatchedLoadedSession(t *testing.T) {
+	runner := &agyTestRunner{run: func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+		for line := range command.Input {
+			var request agyWireMessage
+			if err := json.Unmarshal([]byte(line), &request); err != nil {
+				return workspace.Result{}, err
+			}
+			switch request.Method {
+			case "initialize":
+				agyTestEncode(t, onLine, agyRPCMessage{ID: request.ID, Result: map[string]any{
+					"protocolVersion": 1, "agentCapabilities": map[string]bool{"loadSession": true},
+				}})
+			case "session/load":
+				var params struct {
+					SessionID string `json:"sessionId"`
+				}
+				if json.Unmarshal(request.Params, &params) != nil || params.SessionID != "expected-session" {
+					t.Error("ACP did not request the saved session")
+				}
+				agyTestEncode(t, onLine, agyRPCMessage{ID: request.ID, Result: map[string]any{
+					"sessionId": "different-session",
+					"modes":     map[string]any{"availableModes": []map[string]string{{"id": "plan"}}},
+				}})
+			default:
+				t.Errorf("ACP continued with %s after a mismatched session/load response", request.Method)
+				return workspace.Result{}, errors.New("unexpected ACP method")
+			}
+		}
+		return workspace.Result{}, nil
+	}}
+	_, err := (Agy{}).Execute(context.Background(), Request{
+		Runner: runner, WorkDir: "/task", Filesystem: "read-only",
+		ProviderSessionID: "expected-session",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "loaded session ID did not match") {
+		t.Fatalf("expected the mismatched session to be rejected, got %v", err)
 	}
 }
 

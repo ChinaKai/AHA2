@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -193,6 +194,27 @@ func TestTaskRouteAddsNarrowChannelMCP(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAgyDefaultMCPNamespacesHaveNoAmbiguousPrefixes(t *testing.T) {
+	ctx, _, service, task, _ := newStreamCompatFixture(t)
+	servers, _ := service.mcpRuntimeForTurn(ctx, task, "main", "http://127.0.0.1:8766", "")
+	names := make([]string, 0, len(servers))
+	for _, server := range servers {
+		names = append(names, strings.ReplaceAll(server.Name, "-", "_"))
+	}
+	slices.Sort(names)
+	want := []string{"aha2_collab", "aha2_core", "aha2_knowledge", "aha2_workspace"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("default MCP namespaces = %v, want %v", names, want)
+	}
+	for index, name := range names {
+		for _, other := range names[index+1:] {
+			if name == other || strings.HasPrefix(other, name+"_") {
+				t.Fatalf("default MCP namespaces %q and %q can collide after flattening", name, other)
+			}
+		}
 	}
 }
 
