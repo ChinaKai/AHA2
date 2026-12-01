@@ -4092,7 +4092,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // reads, warm cache and ledger actions. From b1b1464 (297,834 bytes), the
   // merge measures 235,033 JS + 63,148 CSS + 491 bootstrap = 298,672 bytes.
   // Ceil to the next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 298752;
+  // Workspace detection and the shared agy Official picker (task-852) take
+  // the measured bundle from 298,683 to 299,404 bytes. Keep the 256-byte rule.
+  const FIRST_SCREEN_GZIP_BUDGET = 299520;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

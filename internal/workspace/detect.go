@@ -55,13 +55,21 @@ func RunnerFor(item domain.Workspace) Runner {
 }
 
 func Detect(ctx context.Context, item domain.Workspace) (domain.Workspace, error) {
+	return (Detector{AgyBinary: os.Getenv("AHA2_AGY_BIN")}).Detect(ctx, item)
+}
+
+type Detector struct {
+	AgyBinary string
+}
+
+func (detector Detector) Detect(ctx context.Context, item domain.Workspace) (domain.Workspace, error) {
 	if item.Transport == "ssh" {
 		item.Platform = ""
 	}
-	return detectWithRunner(ctx, item, RunnerFor(item))
+	return detector.detectWithRunner(ctx, item, RunnerFor(item))
 }
 
-func detectWithRunner(ctx context.Context, item domain.Workspace, runner Runner) (domain.Workspace, error) {
+func (detector Detector) detectWithRunner(ctx context.Context, item domain.Workspace, runner Runner) (domain.Workspace, error) {
 	now := time.Now().UTC()
 	detectedPlatform := strings.TrimSpace(item.Platform)
 	item.LastDetectedAt, item.UpdatedAt = now, now
@@ -115,6 +123,9 @@ func detectWithRunner(ctx context.Context, item domain.Workspace, runner Runner)
 		item.Capabilities[executable], failed = probeBackend(ctx, runner, item, executable)
 		degraded = degraded || failed
 	}
+	agy, failed := probeAgyBackend(ctx, runner, item, detector.AgyBinary)
+	item.Capabilities["agy"] = agy
+	degraded = degraded || failed
 	item.Health = "ready"
 	if degraded {
 		item.Health = "degraded"

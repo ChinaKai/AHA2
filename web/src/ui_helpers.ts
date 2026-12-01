@@ -220,8 +220,9 @@ function escapeWorkspaceHTML(value: unknown): string {
 }
 
 function failedProbe(label: string, probe?: WorkspaceProbe): string {
-  if (probe?.status === "not_installed") return `${label} 未安装`;
+  if (probe?.status === "not_installed") return probe.error || `${label} 未安装`;
   if (probe?.status === "execution_failed") return probe.error || `${label} 检测执行失败`;
+  if (probe?.status === "unsupported") return probe.error || `当前 Workspace 不支持 ${label}`;
   return "";
 }
 
@@ -247,6 +248,10 @@ export function renderWorkspaceDetection(workspace: Workspace): string {
   if (capabilities.dsh?.status === "ready") {
     badges.push(backendBadge("DSH", "dsh", capabilities.dsh));
   }
+  if (capabilities.agy?.status === "ready") {
+    badges.push(backendBadge("agy", "agy", capabilities.agy));
+    details.push({kind: "muted", text: `agy Official · ${capabilities.agy.model_ids?.length || 0} 个模型 · 当前 ${capabilities.agy.current_model_id || "未知"}`});
+  }
   if (workspaceProbe?.status === "unavailable") {
     details.push({kind: "bad", text: workspaceProbe.error || "Workspace 不可访问"});
   } else {
@@ -260,7 +265,7 @@ export function renderWorkspaceDetection(workspace: Workspace): string {
     if (capabilities.platform?.status === "execution_failed") {
       details.push({kind: "bad", text: capabilities.platform.error || "平台检测执行失败"});
     }
-    for (const [label, probe] of [["Codex", capabilities.codex], ["Claude", capabilities.claude], ["DSH", capabilities.dsh]] as Array<[string, WorkspaceProbe | undefined]>) {
+    for (const [label, probe] of [["Codex", capabilities.codex], ["Claude", capabilities.claude], ["DSH", capabilities.dsh], ["agy", capabilities.agy]] as Array<[string, WorkspaceProbe | undefined]>) {
       const text = failedProbe(label, probe);
       if (text) details.push({kind: probe?.status === "execution_failed" ? "bad" : "muted", text});
     }

@@ -81,6 +81,8 @@ const MCP = {
 
 const bootstrap = `
 window.__patches = [];
+window.__creates = [];
+window.__detectCalls = 0;
 window.__confirms = [];
 window.__confirmAnswer = false;
 window.confirm = message => {
@@ -89,7 +91,10 @@ window.confirm = message => {
 };
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASK = ${JSON.stringify(TASK)};
-const AGENT = ${JSON.stringify(AGENT)};
+const AGENT = {...${JSON.stringify(AGENT)}, ...JSON.parse(sessionStorage.getItem("fixture.agent") || "{}")};
+const agy = sessionStorage.getItem("fixture.agyUnavailable")
+  ? {status: "execution_failed", error: "Workspace 主机上的 agy 登录已失效，请刷新。"}
+  : {status: "ready", version: "1.5.20", current_model_id: "current-id", model_ids: ["current-id", "selected-id"]};
 const SKILLS = ${JSON.stringify(SKILLS)};
 const VAULT_SKILLS = ${JSON.stringify(VAULT_SKILLS)};
 const MCP = ${JSON.stringify(MCP)};
@@ -109,8 +114,16 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks" && method === "GET") return json({tasks: [TASK], has_more: false, counts: {}});
+  if (path === "/api/v1/tasks" && method === "POST") {
+    window.__creates.push(JSON.parse(init.body || "{}"));
+    return json({task: {...TASK, status: "draft"}});
+  }
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project One", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"}], has_more: false});
-  if (path === "/api/v1/workspaces") return json({workspaces: [{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}}}]});
+  if (path === "/api/v1/workspaces") return json({workspaces: [{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}, agy}}]});
+  if (path.endsWith("/detect")) {
+    window.__detectCalls++;
+    return json({}, 500);
+  }
   if (path === "/api/v1/skills") return json({skills: SKILLS});
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills: VAULT_SKILLS});
   if (path === "/api/v1/mcp-servers") return json({servers: [MCP]});
@@ -129,7 +142,9 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/tasks/t-active/agents/main" && method === "PATCH") {
     const body = JSON.parse(init.body || "{}");
     window.__patches.push({method, path, body});
-    return json({agent: {...AGENT, ...body}});
+    Object.assign(AGENT, body);
+    sessionStorage.setItem("fixture.agent", JSON.stringify(AGENT));
+    return json({agent: AGENT});
   }
   if (path.startsWith("/api/v1/")) return json({});
   return json({});
@@ -245,8 +260,52 @@ try {
   assert.equal(saved[1].body.fast_mode, true, "Fast mode was not saved");
   assert.equal(saved[1].body.filesystem, "read-only");
   assert.equal((await confirms()).length, 2, "saving should not ask about unsaved changes");
+
+  const runtime = ({backend, model_source, wire_model}) => ({backend, model_source, wire_model});
+  const agyRuntime = wire_model => ({backend: "agy", model_source: "agy_native", wire_model});
+  await openDialog();
+  await page.selectOption("#agent-config-backend", "agy");
+  assert.equal(await page.locator("#agent-config-model-source").inputValue(), "agy_native");
+  assert.equal(await page.locator("#agent-config-agy-native-model").inputValue(), "default");
+  await page.selectOption("#agent-config-agy-native-model", "selected-id");
+  await page.locator("#agent-config-form button.primary").click();
+  await page.waitForFunction(() => window.__patches.length === 4);
+  await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open);
+  assert.deepEqual(runtime((await patches()).at(-1).body), agyRuntime("selected-id"));
+  await openDialog();
+  assert.equal(await page.locator("#agent-config-agy-native-model").inputValue(), "selected-id");
+  await page.locator("#agent-config-dialog .agent-config-actions [data-close]").click();
+  assert.equal(await page.evaluate(() => window.__detectCalls), 0);
+
+  await page.locator("#back-tasks").click();
+  await page.locator('[data-dialog="task"]').click();
+  await page.fill('#task-form input[name="title"]', "Create agy Task");
+  await page.fill('#task-form textarea[name="request"]', "Use the current CLI model");
+  await page.selectOption("#task-backend", "agy");
+  assert.equal(await page.locator("#task-model-source").inputValue(), "agy_native");
+  assert.deepEqual(await page.locator("#task-agy-native-model option").evaluateAll(options => options.map(item => item.value)),
+    ["default", "current-id", "selected-id"]);
+  await page.locator("#task-form button.primary").click();
+  await page.waitForFunction(() => window.__creates.length === 1);
+  const created = await page.evaluate(() => window.__creates[0]);
+  assert.deepEqual(runtime(created), agyRuntime("default"));
+  assert.equal("model_id" in created, false);
+  assert.equal(await page.evaluate(() => window.__detectCalls), 0);
+
+  await page.evaluate(() => sessionStorage.setItem("fixture.agyUnavailable", "true"));
+  await page.reload({waitUntil: "networkidle"});
+  const card = page.locator('.task-card[data-task="t-active"]');
+  if (await card.isVisible()) await card.click();
+  await openDialog();
+  assert.equal(await page.locator("#agent-config-backend").inputValue(), "agy");
+  assert.equal(await page.locator("#agent-config-agy-native-model").inputValue(), "selected-id");
+  assert.match(await page.locator("#agent-config-agy-native-help").textContent(), /登录已失效/);
+  await page.locator("#agent-config-form button.primary").click();
+  await page.waitForFunction(() => window.__patches.length === 2);
+  assert.deepEqual(runtime((await patches()).at(-1).body), agyRuntime("selected-id"));
+  assert.equal(await page.evaluate(() => window.__detectCalls), 0);
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");
-  console.log("task Agent config save/cancel/unsaved-close verified in the built Web bundle");
+  console.log("task Agent config and agy Official create/edit/retention verified in the built Web bundle");
 } finally {
   await browser?.close();
   server.close();

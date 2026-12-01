@@ -96,6 +96,32 @@ func TestPetCreateTaskProviderSourceDoesNotRegress(t *testing.T) {
 	}
 }
 
+func TestPetCreateTaskAgyNativeWithoutModelID(t *testing.T) {
+	fixture, project, workspace := petReviewFixture(t)
+	for _, wireModel := range []string{"", "selected-id"} {
+		want := wireModel
+		if want == "" {
+			want = "default"
+		}
+		t.Run(want, func(t *testing.T) {
+			task, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+				ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "agy " + want,
+				Request: "选择 agy Official 模型", ModelSource: domain.ModelSourceAgyNative,
+				WireModel: wireModel, Start: boolPointer(false),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot := reviewRuntimeSnapshot(t, fixture, task.ID)
+			if snapshot.Backend != "agy" || snapshot.WireModel != want ||
+				snapshot.EnvGroupID != domain.AgyNativeEnvGroupID || snapshot.ModelID != domain.AgyNativeModelID(want) ||
+				snapshot.CodexAccountID != "" {
+				t.Fatalf("unexpected agy runtime: %#v", snapshot)
+			}
+		})
+	}
+}
+
 // An explicit source that contradicts the catalog entry must fail with the
 // stable mismatch error and must not create a Task.
 func TestPetCreateTaskRejectsSourceMismatch(t *testing.T) {
@@ -226,7 +252,7 @@ func TestPetCreateTaskSchemaExposesModelSource(t *testing.T) {
 	}
 	source, _ := properties["model_source"].(map[string]any)
 	enum, _ := source["enum"].([]string)
-	want := []string{domain.ModelSourceProvider, domain.ModelSourceOfficial, domain.ModelSourceClaudeNative}
+	want := []string{domain.ModelSourceProvider, domain.ModelSourceOfficial, domain.ModelSourceClaudeNative, domain.ModelSourceAgyNative}
 	if len(enum) != len(want) {
 		t.Fatalf("model_source enum = %v, want %v", enum, want)
 	}

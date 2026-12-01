@@ -50,15 +50,18 @@ func (runner *windowsDetectRunner) DetectedPlatform() string { return "windows/a
 func TestDetectUsesSSHRunnerTargetPlatformWithoutUnixProbe(t *testing.T) {
 	runner := &windowsDetectRunner{}
 	item := domain.Workspace{ID: "workspace-windows", Locality: "remote", Transport: "ssh", RootPath: `C:\workspace`}
-	detected, err := detectWithRunner(context.Background(), item, runner)
+	detected, err := (Detector{}).detectWithRunner(context.Background(), item, runner)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if detected.Platform != "windows/amd64" || detected.Health != "ready" {
 		t.Fatalf("unexpected Windows detection: %#v", detected)
 	}
-	if strings.Contains(strings.Join(runner.commands, ","), "uname") {
-		t.Fatalf("Windows target ran Unix platform probe: %#v", runner.commands)
+	if containsString(runner.commands, "uname") || containsString(runner.commands, "agy") {
+		t.Fatalf("Windows target ran a Unix-only probe: %#v", runner.commands)
+	}
+	if detected.Capabilities["agy"].(map[string]any)["status"] != "unsupported" {
+		t.Fatal("agy should be unsupported on Windows")
 	}
 }
 
@@ -69,7 +72,7 @@ func TestDetectClearsStaleStateBeforeWorkspaceAccessFailure(t *testing.T) {
 		Capabilities: map[string]any{"codex": map[string]any{"status": "ready"}},
 		Repository:   map[string]any{"is_git": true, "branch": "old"},
 	}
-	detected, err := detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
+	detected, err := (Detector{}).detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
 		if command.Executable != "pwd" {
 			t.Fatalf("probe %q ran after workspace access failed", command.Executable)
 		}
@@ -92,7 +95,7 @@ func TestDetectClearsStaleStateBeforeWorkspaceAccessFailure(t *testing.T) {
 
 func TestDetectDistinguishesRepositoryAndBackendResults(t *testing.T) {
 	item := domain.Workspace{ID: "workspace-probes", Locality: "remote", Transport: "ssh", RootPath: "/srv/project"}
-	detected, err := detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
+	detected, err := (Detector{}).detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
 		switch command.Executable {
 		case "pwd":
 			return Result{Stdout: "/srv/project\n"}, nil
@@ -131,7 +134,7 @@ func TestDetectDistinguishesRepositoryAndBackendResults(t *testing.T) {
 
 func TestDetectReportsClaudeNativeLoginStatus(t *testing.T) {
 	item := domain.Workspace{ID: "workspace-claude-native", Locality: "local", Transport: "wsl", RootPath: "/home/owner/project"}
-	detected, err := detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
+	detected, err := (Detector{}).detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
 		switch command.Executable {
 		case "pwd":
 			return Result{Stdout: item.RootPath}, nil
@@ -194,7 +197,7 @@ func containsString(values []string, expected string) bool {
 
 func TestDetectDistinguishesGitExecutionFailure(t *testing.T) {
 	item := domain.Workspace{ID: "workspace-git-error", Locality: "remote", Transport: "ssh", RootPath: "/srv/project"}
-	detected, err := detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
+	detected, err := (Detector{}).detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
 		switch command.Executable {
 		case "pwd":
 			return Result{Stdout: item.RootPath}, nil
@@ -220,7 +223,7 @@ func TestDetectRetriesOneTransientWSLDeadline(t *testing.T) {
 	t.Parallel()
 	item := domain.Workspace{ID: "workspace-wsl", Locality: "local", Transport: "wsl", RootPath: "/srv/project"}
 	pwdCalls := 0
-	detected, err := detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
+	detected, err := (Detector{}).detectWithRunner(context.Background(), item, detectRunnerFunc(func(command Command) (Result, error) {
 		switch command.Executable {
 		case "pwd":
 			pwdCalls++
@@ -232,7 +235,7 @@ func TestDetectRetriesOneTransientWSLDeadline(t *testing.T) {
 			return Result{Stdout: "Linux"}, nil
 		case "git":
 			return Result{ExitCode: 128, Stderr: "not a git repository"}, nil
-		case "codex", "claude", "dsh":
+		case "codex", "claude", "dsh", "agy":
 			return Result{ExitCode: 127, Stderr: "command not found"}, nil
 		default:
 			return Result{}, errors.New("unexpected command")

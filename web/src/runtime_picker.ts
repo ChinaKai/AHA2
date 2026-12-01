@@ -1,4 +1,4 @@
-import type {ClaudeModelOption, CodexAccount, CodexModelOption, Model} from "./types.js";
+import type {ClaudeModelOption, CodexAccount, CodexModelOption, Model, WorkspaceProbe} from "./types.js";
 import {supportedBackendName} from "./backends.js";
 
 export type RuntimeSelection = {
@@ -113,6 +113,32 @@ function officialModelOptions(catalog: ClaudeOfficialCatalog | undefined, select
   )).join("");
 }
 
+export function agyOfficialModelOptions(probe: WorkspaceProbe | undefined, saved: string, selected = ""): string {
+  const ready = probe?.status === "ready";
+  if (!ready) return saved ? option(saved, saved === "default" ? "CLI 当前模型" : saved, true) : "";
+  const ids = (probe.model_ids || []).filter(id => id !== "default");
+  const current = probe.current_model_id ? ` · ${probe.current_model_id}` : "";
+  const available = ["default", ...ids];
+  if (saved && !available.includes(saved)) available.push(saved);
+  const value = available.includes(selected) ? selected : "default";
+  return available.map(id => option(id,
+    id === "default" ? `CLI 当前模型${current}` : ids.includes(id) ? id : `${id}（当前未检测到）`,
+    value === id,
+  )).join("");
+}
+
+export function setAgyOfficialCatalog(prefix: string, probe?: WorkspaceProbe): void {
+  const select = document.querySelector<HTMLSelectElement>(`#${prefix}-agy-native-model`);
+  const help = document.querySelector<HTMLElement>(`#${prefix}-agy-native-help`);
+  if (!select || !help) return;
+  const saved = select.dataset.savedModel || "";
+  select.innerHTML = agyOfficialModelOptions(probe, saved, select.value);
+  select.dataset.ready = String(probe?.status === "ready");
+  help.textContent = probe?.status === "ready"
+    ? `已检测到 ${probe.model_ids?.length || 0} 个模型。可在项目的 Workspace 刷新状态。`
+    : probe?.error || "请先在项目的 Workspace 刷新状态，检测 agy Official 模型。";
+}
+
 // The Backend list is derived from the stored selection first, then every
 // configured Env model, then a Codex account. The shared Agent config form uses
 // the same resolver so its fold summaries agree with the picker.
@@ -120,11 +146,13 @@ export function runtimeBackendChoices(
   models: Model[],
   accounts: CodexAccount[],
   selection: RuntimeSelection = {},
+  agyReady = false,
 ): string[] {
   return [...new Set([
     ...(selection.backend ? [selection.backend] : []),
-    ...models.filter(model => model.source !== "official" && model.source !== "claude_native").map(model => model.backend),
+    ...models.filter(model => model.source !== "official" && model.source !== "claude_native" && model.backend !== "agy").map(model => model.backend),
     ...(accounts.length ? ["codex"] : []),
+    ...(agyReady ? ["agy"] : []),
   ])];
 }
 
@@ -156,6 +184,8 @@ export function runtimeFieldsHTML(
   const envModels = models.filter(model => model.source !== "official" && model.source !== "claude_native" && model.backend === backend);
   const official = backend === "codex" && source === "official";
   const native = backend === "claude" && source === "claude_native";
+  const agy = backend === "agy";
+  const savedAgyModel = selection.backend === "agy" ? selection.wire_model || "default" : "";
   const existingSelection = Object.keys(selection).length > 0;
   const streamIdleTimeoutMS = Number(selection.stream_idle_timeout_ms || 0) ||
     (existingSelection ? 300000 : 120000);
@@ -169,9 +199,9 @@ export function runtimeFieldsHTML(
       ? `${option("env", "Env Provider", source === "env")}${option("claude_native", "Official", source === "claude_native")}`
       : backend === "codex"
         ? `${option("env", "Env", source === "env")}${option("official", "Official", source === "official")}`
-        : option("env", "Env Provider", true)}</select></label>
+        : agy ? option("agy_native", "agy Official", true) : option("env", "Env Provider", true)}</select></label>
   </div>
-  <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native ? "hidden" : ""}>Env 模型<select name="model_id" id="${prefix}-model" ${official || native ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
+  <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Env 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
   <div id="${prefix}-official-fields" class="two runtime-picker${runtimeClass}" ${official ? "" : "hidden"}>
     <label>Codex 账号<select name="codex_account_id" id="${prefix}-codex-account" required>${accounts.map(account => option(account.id, accountName(account), account.id === accountID)).join("")}</select></label>
     <label>官方模型<select name="wire_model" id="${prefix}-wire-model" required>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
@@ -179,6 +209,10 @@ export function runtimeFieldsHTML(
   <div id="${prefix}-claude-native-fields" class="two runtime-picker${runtimeClass}" ${native ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-claude-native-model" ${native && claudeCatalog?.availability === "ready" ? "required" : "disabled"}>${officialModelOptions(claudeCatalog, selection.wire_model || "default")}</select></label>
     <div class="field-help" id="${prefix}-claude-native-help">${escapeHTML(claudeCatalog?.message || "选择 Official 后检测当前 Workspace 的 Claude Code 登录状态和模型。")}</div>
+  </div>
+  <div id="${prefix}-agy-native-fields" class="two runtime-picker${runtimeClass}" ${agy ? "" : "hidden"}>
+    <label>官方模型<select name="wire_model" id="${prefix}-agy-native-model" data-saved-model="${escapeHTML(savedAgyModel)}" ${savedAgyModel ? "required" : "disabled"}>${agyOfficialModelOptions(undefined, savedAgyModel)}</select></label>
+    <div class="field-help" id="${prefix}-agy-native-help"></div>
   </div>
   <div id="${prefix}-codex-stream-settings" class="two runtime-picker${runtimeClass}" ${backend === "codex" ? "" : "hidden"}>
     <label>SSE 无数据超时（秒）<input name="stream_idle_timeout_seconds" type="number" min="30" max="1800" step="1" value="${Math.round(streamIdleTimeoutMS / 1000)}" required></label>
@@ -209,6 +243,8 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   const wireSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-wire-model`);
   const nativeFields = document.querySelector<HTMLElement>(`#${prefix}-claude-native-fields`);
   const nativeSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-claude-native-model`);
+  const agyFields = document.querySelector<HTMLElement>(`#${prefix}-agy-native-fields`);
+  const agySelect = document.querySelector<HTMLSelectElement>(`#${prefix}-agy-native-model`);
   const streamSettings = document.querySelector<HTMLElement>(`#${prefix}-codex-stream-settings`);
   const streamOfficialHelp = document.querySelector<HTMLElement>(`#${prefix}-codex-stream-official-help`);
   const fastModeRow = document.querySelector<HTMLElement>(`#${prefix}-fast-mode-row`);
@@ -217,20 +253,21 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
 
   const supportsOfficial = backend === "codex";
   const supportsNative = backend === "claude";
-  const expectedSourceValues = supportsOfficial ? "env,official" : supportsNative ? "env,claude_native" : "env";
+  const agy = backend === "agy";
+  const expectedSourceValues = supportsOfficial ? "env,official" : supportsNative ? "env,claude_native" : agy ? "agy_native" : "env";
   const currentSourceValues = [...sourceSelect.options].map(item => item.value).join(",");
   const desiredOptions = supportsOfficial
     ? `${option("env", "Env", sourceSelect.value === "env")}${option("official", "Official", sourceSelect.value === "official")}`
     : supportsNative
       ? `${option("env", "Env Provider", sourceSelect.value === "env")}${option("claude_native", "Official", sourceSelect.value === "claude_native")}`
-      : option("env", "Env", true);
+      : agy ? option("agy_native", "agy Official", true) : option("env", "Env", true);
   if (currentSourceValues !== expectedSourceValues) {
     const current = sourceSelect.value;
     sourceSelect.innerHTML = desiredOptions;
-    restoreSourceValue(sourceSelect, current, supportsOfficial, supportsNative);
+    if (!agy) restoreSourceValue(sourceSelect, current, supportsOfficial, supportsNative);
   }
-  sourceField.hidden = !supportsOfficial && !supportsNative;
-  sourceSelect.disabled = !supportsOfficial && !supportsNative;
+  sourceField.hidden = !supportsOfficial && !supportsNative && !agy;
+  sourceSelect.disabled = sourceField.hidden;
   if (!supportsOfficial && sourceSelect.value === "official") sourceSelect.value = "env";
   if (!supportsNative && sourceSelect.value === "claude_native") sourceSelect.value = "env";
   const nativeOption = sourceSelect.querySelector<HTMLOptionElement>('option[value="claude_native"]');
@@ -251,9 +288,9 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   // made while another Backend is selected would clear a stored tier.
   if (fastModeRow) fastModeRow.hidden = !supportsOfficial;
   if (fastModeFold) fastModeFold.hidden = !supportsOfficial;
-  envField.hidden = official || native;
-  modelSelect.disabled = official || native;
-  modelSelect.required = !official && !native;
+  envField.hidden = official || native || agy;
+  modelSelect.disabled = envField.hidden;
+  modelSelect.required = !envField.hidden;
   officialFields.hidden = !official;
   accountSelect.disabled = !official;
   wireSelect.disabled = !official;
@@ -263,6 +300,11 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   nativeSelect.disabled = !native || (claudeCatalog?.availability !== "ready" && !preserveUnavailable);
   nativeSelect.required = native && claudeCatalog?.availability === "ready";
   nativeSelect.dataset.ready = claudeCatalog?.availability === "ready" ? "true" : "false";
+  if (agyFields && agySelect) {
+    agyFields.hidden = !agy;
+    agySelect.disabled = !agy || !(agySelect.dataset.ready === "true" || agySelect.dataset.savedModel);
+    agySelect.required = !agySelect.disabled;
+  }
 
   if (official) {
     const accountID = accountSelect.value || accounts[0]?.id || "";
@@ -276,7 +318,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   } else if (native) {
     const previousNative = nativeSelect.value || "default";
     nativeSelect.innerHTML = officialModelOptions(claudeCatalog, previousNative);
-  } else {
+  } else if (!agy) {
     const previousModel = modelSelect.value;
     const available = models.filter(model => model.source !== "official" && model.source !== "claude_native" && model.backend === backend);
     modelSelect.innerHTML = available.length
@@ -294,7 +336,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   effort.innerHTML = effortLevels.map(level => option(level, level, level === previousEffort)).join("");
   const selectedModel = official
     ? accountModels(accounts, accountSelect.value).find(model => model.wire_model === wireSelect.value)
-    : native
+    : native || agy
       ? undefined
       : models.find(model => model.id === modelSelect.value);
   // Once someone picks an effort explicitly, changing the model must not

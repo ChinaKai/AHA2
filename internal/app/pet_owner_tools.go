@@ -129,7 +129,8 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 		return domain.Task{}, fmt.Errorf("任务需求不能为空且不能超过 20000 个字符")
 	}
 	modelID := strings.TrimSpace(input.ModelID)
-	if modelID == "" {
+	modelSource, _ := domain.NormalizeModelSource(input.ModelSource)
+	if modelID == "" && modelSource != domain.ModelSourceAgyNative {
 		modelID = assistant.ModelID
 	}
 	reasoningEffort := strings.ToLower(strings.TrimSpace(input.ReasoningEffort))

@@ -8,6 +8,23 @@ bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MC
 
 默认从 Workspace 宿主的 PATH 查找 `agy`。也可以为 AHA 服务设置 `AHA2_AGY_BIN=/usr/local/bin/agy`，或传入 `aha serve --agy-bin /usr/local/bin/agy`。SSH Workspace 使用远端路径和远端 SSH 用户的登录态。
 
+1. 打开项目，在对应 Workspace 点「刷新状态」。检测成功后，Workspace 会显示 agy 版本、模型数量和 CLI 当前模型。模型页的「支持的 Backend」可查看 Antigravity CLI 和 ACP 文档。
+2. 创建 Task 或编辑 Main Agent 配置，选择 Backend **Antigravity CLI**。模型使用方式为 **agy Official**，下拉列表来自这个 Workspace 的 ACP 检测结果。选「CLI 当前模型」会保存 `default`，也可选检测到的具体模型 ID。
+3. CLI 更新、登录态变化或模型列表调整后，在同一 Workspace 再点「刷新状态」。检测失败或已选 ID 从列表消失时，编辑已有 Task 仍会回显并保留原选择。
+
+Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].modelId`。表单直接使用这份结果。模型列表随 Workspace 宿主和 agy 登录用户变化，由该入口刷新。
+
+### 检测状态
+
+- `ready` 表示 CLI 已响应 ACP 握手并提供模型列表。
+- `not_installed` 表示 Workspace 主机找不到配置的 agy 命令。核对该主机的 PATH 或 AHA 服务里的 agy 路径。
+- `unsupported` 表示该平台无法完成检测。Windows 原生 Workspace 不支持 agy 运行时。Linux Workspace，包括 SSH 的 Linux 主机和支持隔离的 WSL，需要主机上已有可用的 `bwrap`（bubblewrap）。其他 Unix 平台的检测暂未支持。
+- `execution_failed` 表示版本或 ACP 检测失败。Workspace 会提示检查主机登录状态、CLI 版本、只读隔离或检测超时。
+
+检测经 Workspace Runner 执行，agy 两步探测共用 15 秒上限。ACP `session/new` 会尝试写入 CLI 状态，因此用 `bwrap` 将宿主文件系统挂为只读。检测仅发 `initialize` 和 `session/new`，MCP 列表为空，CLI 复用宿主已有登录态。检测结果只保存版本、模型 ID 和固定的状态提示。
+
+### Task API 与宠物工具
+
 使用现有的 owner Task API `POST /api/v1/tasks` 创建任务。以下请求示例需要替换 Project 和 Workspace ID。
 
 ```json
@@ -26,7 +43,9 @@ bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MC
 }
 ```
 
-`wire_model` 省略或填 `default` 时使用 CLI 当前模型。指定模型时，填写 ACP 返回的 `models.availableModels[].modelId`。AHA 每次启动或恢复会话时检查该 ID，并在需要时调用 `session/set_model`。CLI 不可用、指定模型不可用或会话无法恢复时，当前 Turn 会报告失败。`session/load` 和其他 ACP 握手请求共用 45 秒上限，长会话重放超时会导致续接失败。v1 通过 Task API 选择该 backend。
+`wire_model` 省略或填 `default` 时使用 CLI 当前模型。指定模型时，填写 ACP 返回的 `models.availableModels[].modelId`。AHA 每次启动或恢复会话时检查该 ID，并在需要时调用 `session/set_model`。CLI 不可用、指定模型不可用或会话无法恢复时，当前 Turn 会报告失败。`session/load` 和其他 ACP 握手请求共用 45 秒上限，长会话重放超时会导致续接失败。
+
+宠物调用 `aha_create_task` 时可传 `model_source: "agy_native"` 并省略 `model_id`。创建时省略 `wire_model` 会使用 CLI 当前模型。调用 `aha_update_task_agent` 切换模型时，可用 `wire_model: "default"` 恢复使用 CLI 当前模型。
 
 ## 工作区与工具权限
 
@@ -48,6 +67,12 @@ bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MC
 go test ./internal/backend ./internal/execution ./internal/app ./internal/httpapi ./internal/workspace
 go vet ./...
 go build ./...
+```
+
+在已登录 agy 且可运行 `bwrap` 的 Linux 主机上，单独运行下列测试可复用产品的只读检测代码。输出包含版本、当前模型和可选模型 ID。
+
+```bash
+AHA2_TEST_AGY=1 go test ./internal/workspace -run '^TestDetectAgyReal$' -count=1 -v
 ```
 
 在有 agy 登录态的 Linux 宿主上，可用合成凭据验证 HTTP MCP 代理、只读文件读取、跨进程续聊和取消。测试逐字节检查对应会话数据库以及日志，并确认代理 URL 在 Turn 结束后失效。

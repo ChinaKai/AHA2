@@ -13,7 +13,7 @@ export interface BackendProtocol {
 }
 
 export interface SupportedBackend {
-  id: "claude" | "codex" | "dsh";
+  id: "claude" | "codex" | "dsh" | "agy";
   name: string;
   tagline: string;
   protocols: BackendProtocol[];
@@ -74,6 +74,13 @@ export const SUPPORTED_BACKENDS: readonly SupportedBackend[] = [
     ],
     docURL: "https://deepseek-harness.github.io/deepseek-harness/",
   },
+  {
+    id: "agy",
+    name: "Antigravity CLI",
+    tagline: "通过 ACP 运行。agy Official 模型由 Workspace 的「刷新状态」检测。",
+    protocols: [],
+    docURL: "https://antigravity.google/docs/cli/acp/",
+  },
 ];
 
 // MODEL_WIRE_OPTIONS is the single source for the model-add protocol picker.
@@ -106,7 +113,7 @@ export function resolveBackendOptions(input: BackendOptionInput): string[] {
   }
   const present = new Set(input.presentBackends);
   if (input.hasCodexAccount) present.add("codex");
-  return SUPPORTED_BACKEND_IDS.filter(id => present.has(id));
+  return SUPPORTED_BACKEND_IDS.filter(id => id !== "agy" && present.has(id));
 }
 
 // The API persists Chat Completions as "chat"; probes and add-model requests
@@ -134,7 +141,8 @@ export function supportedBackendName(id: string): string {
 }
 
 export function backendSelectOptionsHTML(): string {
-  return SUPPORTED_BACKENDS.map(backend => `<option value="${escapeHTML(backend.id)}">${escapeHTML(backend.name)}</option>`).join("");
+  return SUPPORTED_BACKENDS.filter(backend => backend.protocols.length > 0)
+    .map(backend => `<option value="${escapeHTML(backend.id)}">${escapeHTML(backend.name)}</option>`).join("");
 }
 
 function escapeHTML(value: string): string {
@@ -156,7 +164,7 @@ export function backendsPanelHTML(): string {
         <a class="backend-doc-link" href="${escapeHTML(backend.docURL)}" target="_blank" rel="noopener noreferrer">官方文档</a>
       </div>
       <p class="backend-tagline">${escapeHTML(backend.tagline)}</p>
-      <div class="backend-protocols">${protocolTagsHTML(backend.protocols)}</div>
+      ${backend.protocols.length ? `<div class="backend-protocols">${protocolTagsHTML(backend.protocols)}</div>` : ""}
     </article>`).join("");
   return `<section class="panel spaced supported-backends-panel" id="supported-backends" aria-labelledby="supported-backends-title">
     <div class="panel-head"><strong id="supported-backends-title">AHA 支持的 Backend</strong><span>Agent 运行时，不是 Provider 或模型协议</span></div>

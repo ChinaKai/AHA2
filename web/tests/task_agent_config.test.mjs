@@ -5,6 +5,7 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
+const {agyOfficialModelOptions, runtimeBackendChoices} = await import(pathToFileURL(resolve(root, "build", "runtime_picker.js")).href);
 const {
   agentConfigChanged,
   agentConfigSnapshot,
@@ -77,6 +78,26 @@ test("create and detail render the same Agent config component in the same order
   assert.match(app, /任务设置/);
   assert.match(create, /高级配置/);
   assert.match(detail, /高级配置/);
+});
+
+test("agy Official uses the Workspace catalog and preserves a saved model", () => {
+  const managedModel = {...model, backend: "agy", source: "agy_native"};
+  assert.deepEqual(runtimeBackendChoices([managedModel], []), []);
+  assert.deepEqual(runtimeBackendChoices([managedModel], [], {}, true), ["agy"]);
+  const selection = {backend: "agy", model_source: "agy_native", wire_model: "saved-id"};
+  assert.deepEqual(runtimeBackendChoices([], [], selection), ["agy"]);
+  const html = createForm({selection});
+  assert.match(html, /<option value="agy_native" selected>agy Official<\/option>/);
+  assert.match(html, /data-saved-model="saved-id" required><option value="saved-id" selected>/);
+  assert.match(html, /id="task-env-model-field"[^>]* hidden/);
+
+  const probe = {status: "ready", model_ids: ["current-id", "next-id"], current_model_id: "current-id"};
+  const options = agyOfficialModelOptions(probe, "");
+  assert.match(options, /^<option value="default" selected>CLI 当前模型 · current-id/);
+  assert.match(options, /<option value="next-id" >next-id<\/option>/);
+  assert.match(agyOfficialModelOptions(probe, "saved-id", "saved-id"), /value="saved-id" selected>saved-id（当前未检测到）/);
+  assert.equal(agyOfficialModelOptions({status: "execution_failed"}, "saved-id", "next-id"),
+    '<option value="saved-id" selected>saved-id</option>');
 });
 
 test("model and reasoning are visible, advanced folds start collapsed, and effort defaults to high", () => {

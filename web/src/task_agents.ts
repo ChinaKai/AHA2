@@ -516,7 +516,7 @@ function renderAgentConfigCard(item: ConversationItem): string {
   const inherited = Boolean(payload.inherit_main);
   const rows = inherited ? [["配置", "继承 Main"]] : [
     ["Backend", String(payload.backend || "-")],
-    ["模型", `${String(payload.model_source || "env") === "official" || String(payload.model_source || "env") === "claude_native" ? "Official" : "Env"} · ${String(payload.model_name || payload.wire_model || "-")}`],
+    ["模型", `${["official", "claude_native", "agy_native"].includes(String(payload.model_source)) ? "Official" : "Env"} · ${String(payload.model_name || payload.wire_model || "-")}`],
     ...(payload.codex_account_name ? [["账号", String(payload.codex_account_name)]] : []),
     ["推理", String(payload.reasoning_effort || "-")],
     ...(payload.backend === "codex" ? [
@@ -637,6 +637,7 @@ export function validateAgentConfigInput(input: AgentConfigValidationInput): str
   if (source === "env" && !modelID) errors.push("请选择模型");
   if (source === "official" && !modelID) errors.push("请选择 Codex 官方模型");
   if (source === "claude_native" && !modelID) errors.push("请选择 Claude 官方模型");
+  if (source === "agy_native" && !modelID) errors.push("请选择 agy Official 模型");
   const levels = effortLevelsForBackend(backend);
   const effort = String(input.reasoningEffort || "");
   if (!levels.includes(effort)) errors.push(`推理强度无效，可选值：${levels.join(" / ")}`);

@@ -84,6 +84,10 @@ func TestAgyACPLifecycle(t *testing.T) {
 		if resume {
 			name, mode, filesystem = "load", "plan", "read-only"
 		}
+		wireModel := "provider-model"
+		if resume {
+			wireModel = "default"
+		}
 		t.Run(name, func(t *testing.T) {
 			const token = "synthetic-test-credential"
 			const mcpBearerEnv = "AGY_TEST_MCP_BEARER"
@@ -179,7 +183,7 @@ func TestAgyACPLifecycle(t *testing.T) {
 				return workspace.Result{}, nil
 			}}
 			request := Request{
-				Runner: runner, WorkDir: "/task", Filesystem: filesystem, Model: "provider-model",
+				Runner: runner, WorkDir: "/task", Filesystem: filesystem, Model: wireModel,
 				Environment: map[string]string{
 					"API_URL":              "http://127.0.0.1:8766",
 					"AHA2_AGENT_API_TOKEN": token,
@@ -210,7 +214,12 @@ func TestAgyACPLifecycle(t *testing.T) {
 			if err != nil || result.Reply != "reply [redacted]" || result.ProviderSessionID != "s1" {
 				t.Fatalf("unexpected result: %+v, error: %v", result, err)
 			}
-			if got := strings.Join(methods, " "); got != "initialize session/"+name+" session/set_mode session/set_model session/prompt" {
+			wantMethods := "initialize session/" + name + " session/set_mode"
+			if wireModel != "default" {
+				wantMethods += " session/set_model"
+			}
+			wantMethods += " session/prompt"
+			if got := strings.Join(methods, " "); got != wantMethods {
 				t.Errorf("ACP methods = %s", got)
 			}
 			if got := strings.Join(permissions, " "); got != "a r r" {

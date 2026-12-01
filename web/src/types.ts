@@ -418,9 +418,10 @@ export interface Workspace {
   capabilities?: Record<string, unknown> & {
     workspace?: WorkspaceProbe;
     platform?: WorkspaceProbe;
-  codex?: WorkspaceProbe;
-  claude?: WorkspaceProbe;
-  dsh?: WorkspaceProbe;
+    codex?: WorkspaceProbe;
+    claude?: WorkspaceProbe;
+    dsh?: WorkspaceProbe;
+    agy?: WorkspaceProbe;
     agent_api?: WorkspaceProbe & {url?: string};
     git?: boolean;
   };
@@ -490,6 +491,8 @@ export interface WorkspaceProbe {
   models?: ClaudeModelOption[];
   models_error?: string;
   models_updated_at?: string;
+  model_ids?: string[];
+  current_model_id?: string;
 }
 
 export interface ClaudeModelOption {

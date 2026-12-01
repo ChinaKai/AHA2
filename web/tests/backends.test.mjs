@@ -7,10 +7,10 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "..");
 const backends = await import(pathToFileURL(resolve(root, "build", "backends.js")));
 
-test("supported backend catalog covers claude, codex and dsh", () => {
+test("supported backend catalog covers Claude, Codex, DSH and Antigravity", () => {
   const catalog = backends.SUPPORTED_BACKENDS;
-  assert.deepEqual(catalog.map(item => item.id), ["claude", "codex", "dsh"]);
-  assert.deepEqual(catalog.map(item => item.name), ["Claude Code", "Codex CLI", "DeepSeek Harness"]);
+  assert.deepEqual(catalog.map(item => item.id), ["claude", "codex", "dsh", "agy"]);
+  assert.deepEqual(catalog.map(item => item.name), ["Claude Code", "Codex CLI", "DeepSeek Harness", "Antigravity CLI"]);
   // Product-shape gate: adding a backend or wire protocol must be a deliberate
   // change here, not just a new row in the catalog.
   assert.deepEqual(backends.MODEL_WIRE_OPTIONS.map(item => item.value), ["responses", "chat_completions", "anthropic_messages"]);
@@ -20,6 +20,7 @@ test("supported backend catalog covers claude, codex and dsh", () => {
   assert.deepEqual(byID.codex.protocols.map(item => item.wire), ["responses", "chat_completions"]);
   assert.deepEqual(byID.dsh.protocols.map(item => item.wire), ["responses", "chat_completions", "anthropic_messages"]);
   assert.equal(byID.dsh.docURL, "https://deepseek-harness.github.io/deepseek-harness/");
+  assert.deepEqual(byID.agy.protocols, []);
   for (const item of catalog) {
     assert.ok(item.tagline.length > 0, `${item.id} needs a one-line description`);
     assert.match(item.docURL, /^https:\/\//);
@@ -56,6 +57,10 @@ test("backends panel renders names, identifiers, protocols and safe documentatio
       id: "dsh", name: "DeepSeek Harness", tagline: "DeepSeek Harness（DSH）agent 运行时", protocols: ["Responses", "Chat Completions", "Anthropic Messages"],
       href: "https://deepseek-harness.github.io/deepseek-harness/",
     },
+    {
+      id: "agy", name: "Antigravity CLI", tagline: "通过 ACP 运行", protocols: [],
+      href: "https://antigravity.google/docs/cli/acp/",
+    },
   ];
   for (const item of expected) {
     assert.match(html, new RegExp(`data-backend-id="${item.id}"`), `${item.id} card missing`);
@@ -83,7 +88,7 @@ test("backends panel renders names, identifiers, protocols and safe documentatio
   assert.doesNotMatch(html, /npm install -g/);
 
   // The panel is display-only: no images, scripts, fetches, or credential fields.
-  assert.doesNotMatch(html, /<img|<script|<iframe|fetch\(|XMLHttpRequest|EventSource/);
+  assert.doesNotMatch(html, /<button|<img|<script|<iframe|fetch\(|XMLHttpRequest|EventSource/);
   assert.doesNotMatch(html, /api[_-]?key|password|secret|token=/i);
   assert.doesNotMatch(html, /http:\/\//);
 });
@@ -116,7 +121,8 @@ test("runtime wire matrix and backend dropdowns derive from the catalog", async 
 
   // Bidirectional set check: an unknown backend added to the runtime matrix
   // (or a catalog entry missing from it) must fail.
-  assert.deepEqual([...new Set(options.flatMap(item => item.backends))].sort(), catalogIDs);
+  const providerBackends = backends.SUPPORTED_BACKENDS.filter(item => item.protocols.length);
+  assert.deepEqual([...new Set(options.flatMap(item => item.backends))].sort(), providerBackends.map(item => item.id).sort());
   for (const option of options) {
     for (const backend of option.backends) {
       assert.ok(catalogIDs.includes(backend), `${option.value} lists unknown backend ${backend}`);
@@ -130,7 +136,7 @@ test("runtime wire matrix and backend dropdowns derive from the catalog", async 
 
   const selectHTML = backends.backendSelectOptionsHTML();
   assert.deepEqual([...selectHTML.matchAll(/<option value="([a-z]+)">([^<]+)<\/option>/g)].map(match => [match[1], match[2]]),
-    backends.SUPPORTED_BACKENDS.map(backend => [backend.id, backend.name]));
+    providerBackends.map(backend => [backend.id, backend.name]));
 
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
   assert.match(main, /import \{[^}]*MODEL_WIRE_OPTIONS[^}]*backendSelectOptionsHTML[^}]*backendsPanelHTML[^}]*\} from "\.\/backends\.js"/);
@@ -144,6 +150,7 @@ test("runtime wire matrix and backend dropdowns derive from the catalog", async 
   assert.equal(picker.backendLabel("claude"), "Claude Code");
   assert.equal(picker.backendLabel("codex"), "Codex CLI");
   assert.equal(picker.backendLabel("dsh"), "DeepSeek Harness");
+  assert.equal(picker.backendLabel("agy"), "Antigravity CLI");
   assert.equal(picker.backendLabel("future"), "future");
 });
 
@@ -170,7 +177,7 @@ test("workspace backend options derive from catalog membership", async () => {
   // Before detection the fallback is configured models plus the Codex account;
   // unknown backend ids never leak into the picker.
   assert.deepEqual(
-    resolveBackendOptions({detected: false, presentBackends: ["dsh", "ghost-backend"], hasCodexAccount: true}),
+    resolveBackendOptions({detected: false, presentBackends: ["dsh", "agy", "ghost-backend"], hasCodexAccount: true}),
     SUPPORTED_BACKEND_IDS.filter(id => id === "codex" || id === "dsh"),
   );
 

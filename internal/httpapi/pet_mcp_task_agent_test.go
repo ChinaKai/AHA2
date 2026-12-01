@@ -289,4 +289,21 @@ func TestPetMCPUpdateTaskAgentSwitchesModelSource(t *testing.T) {
 	if !foundEvent {
 		t.Fatal("pet audit event missing")
 	}
+
+	enablePet(true)
+	for _, wireModel := range []string{"selected-id", "default"} {
+		call = petCall("aha_update_task_agent",
+			`{"task_id":"`+task.ID+`","model_source":"agy_native","wire_model":"`+wireModel+`"}`)
+		if call.IsError || !strings.Contains(call.Text, `"status":"updated"`) {
+			t.Fatalf("agy native switch through MCP failed: %#v", call)
+		}
+		agents, err = service.TaskAgents(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(agents) == 0 || agents[0].Backend != "agy" || agents[0].ModelSource != domain.ModelSourceAgyNative ||
+			agents[0].WireModel != wireModel || agents[0].CodexAccountID != "" {
+			t.Fatalf("MCP did not persist the requested agy runtime: %#v", agents)
+		}
+	}
 }

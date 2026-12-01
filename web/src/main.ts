@@ -24,7 +24,7 @@ import {forgetAllModelHealth as clearAllModelHealth, forgetModelHealth as clearM
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
-import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeFieldsHTML, setClaudeOfficialCatalog, setClaudeOfficialLoading, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
+import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setClaudeOfficialLoading, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskStatusGroupCounts} from "./task_filters.js";
@@ -1637,6 +1637,7 @@ function syncTaskBackend(): void {
   const options = backendOptionsForWorkspace(ws);
   setRuntimeBackends("task", options);
   setClaudeOfficialCatalog("task", claudeOfficialCatalog(ws));
+  setAgyOfficialCatalog("task", ws?.capabilities?.agy);
   // Create Task always starts at high; a model default must not replace it.
   syncRuntimeFields("task", state.models, state.codexAccounts, false);
   syncTaskGitIsolation();
@@ -1647,6 +1648,7 @@ function syncTakeoverTaskBackend(): void {
   const workspace = state.workspaces.find(item => item.id === wsID);
   setRuntimeBackends("takeover-task", backendOptionsForWorkspace(workspace));
   setClaudeOfficialCatalog("takeover-task", claudeOfficialCatalog(workspace));
+  setAgyOfficialCatalog("takeover-task", workspace?.capabilities?.agy);
   syncRuntimeFields("takeover-task", state.models, state.codexAccounts);
 }
 
@@ -4143,6 +4145,10 @@ function syncAgentConfigFields(): void {
   });
   if (!inherited) {
     const workspace = state.workspaces.find(item => item.id === state.selectedTask?.task.workspace_id);
+    const agent = state.selectedTask?.agents.find(item => item.agent_id === state.selectedTaskAgent);
+    const agy = workspace?.capabilities?.agy;
+    setRuntimeBackends("agent-config", runtimeBackendChoices(state.models, state.codexAccounts, agent, agy?.status === "ready"));
+    setAgyOfficialCatalog("agent-config", agy);
     setClaudeOfficialCatalog("agent-config", claudeOfficialCatalog(workspace));
     syncRuntimeFields("agent-config", state.models, state.codexAccounts, false);
   }
@@ -4743,7 +4749,7 @@ function modelsView(): string {
   </article>`).join("");
   const codexPage = paginateItems(state.codexAccounts, state.codexAccountPage, CODEX_ACCOUNT_PAGE_SIZE);
   return shell(`<section class="page models-page">
-    ${pageHead("模型", "Models 管理 Provider / Env 模型与 Agent Backend；Codex 与 Claude Code 官方账号在创建或编辑 Task 时选择。", onboarding?.showModelReturn ? `<button type="button" data-onboarding-return>${t("onboarding.return")}</button>` : "")}
+    ${pageHead("模型", "管理 Provider 和 Env 模型。创建或编辑 Task 时可以选择官方模型。", onboarding?.showModelReturn ? `<button type="button" data-onboarding-return>${t("onboarding.return")}</button>` : "")}
     ${backendsPanelHTML()}
     <div class="provider-layout">
       <div class="provider-sidebar">

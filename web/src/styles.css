@@ -455,7 +455,7 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .provider-layout { display: grid; grid-template-columns: 1fr 1.5fr; align-items: start; gap: 16px; }
 .provider-sidebar { display: grid; align-content: start; gap: 16px; min-width: 0; }
 .provider-layout .list-row { grid-template-columns: minmax(0,1fr) auto auto; }
-.supported-backends-list { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; padding: 12px; }
+.supported-backends-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; padding: 12px; }
 .backend-card { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-xs); }
 .backend-card-head { display: flex; align-items: center; min-height: 22px; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .backend-identity { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
@@ -1585,6 +1585,7 @@ dialog.agent-config-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) 
 .proto.codex { background: #edf4ff; color: #1d4ed8; }
 .proto.claude { background: #f3ecff; color: #7c3aed; }
 .proto.dsh { background: #e8f7f1; color: #087f5b; }
+.proto.agy { background: var(--color-info-soft); color: var(--color-info-ink); }
 .proto.none { background: #eef1f4; color: var(--muted); }
 .capability-badge { display: inline-block; margin-left: 6px; padding: 1px 5px; border-radius: 999px; background: #e8f7f1; color: #087f5b; font-size: 9px; font-weight: 800; vertical-align: 1px; }
 .model-health-cell { min-width: 0; }
