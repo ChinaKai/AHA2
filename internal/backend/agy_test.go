@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -55,7 +56,8 @@ func TestAgyACPLifecycle(t *testing.T) {
 			var permissions []string
 			runner := &agyTestRunner{run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 				if command.Dir != "/task" || command.Executable != "agy" || command.Args[0] != "acp" ||
-					!command.KillTree || strings.Contains(strings.Join(command.Args, " "), token) {
+					!command.KillTree || command.Env["AHA2_AGENT_API_TOKEN"] != "" ||
+					strings.Contains(strings.Join(command.Args, " "), token) {
 					t.Error("invalid process invocation")
 				}
 				update := func(kind string, data map[string]any) {
@@ -95,7 +97,7 @@ func TestAgyACPLifecycle(t *testing.T) {
 						} else {
 							var http agyHTTPMCP
 							var stdio agyStdioMCP
-							if json.Unmarshal(params.MCP[0], &http) != nil || http.URL != "http://127.0.0.1:9191/mcp" ||
+							if json.Unmarshal(params.MCP[0], &http) != nil || !strings.HasPrefix(http.URL, "http://127.0.0.1:9191/mcp/") ||
 								http.Headers == nil || len(http.Headers) != 0 {
 								t.Error("invalid HTTP MCP headers or forwarded address")
 							}
@@ -153,17 +155,14 @@ func TestAgyACPLifecycle(t *testing.T) {
 				}
 				return workspace.Result{}, nil
 			}}
-			run := runner.run
-			runner.run = func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
-				command.ReverseForward.OnResolved("http://127.0.0.1:9191")
-				return run(ctx, command, onLine)
-			}
 			request := Request{
 				Runner: runner, WorkDir: "/task", Filesystem: filesystem, Model: "provider-model",
-				Environment:    map[string]string{"API_URL": "http://127.0.0.1:8766", "AHA2_AGENT_API_TOKEN": token},
-				ReverseForward: &workspace.ReverseForward{EnvName: "API_URL"},
+				Environment: map[string]string{"API_URL": "http://127.0.0.1:8766", "AHA2_AGENT_API_TOKEN": token},
+				MCPProxyExpose: func(_ context.Context, _ string) (string, io.Closer, error) {
+					return "http://127.0.0.1:9191", io.NopCloser(strings.NewReader("")), nil
+				},
 				MCPServers: []MCPServer{
-					{Name: "aha2_core", Transport: "http", URLFromEnv: "API_URL", URLPath: "/mcp"},
+					{Name: "aha2_core", Transport: "http", URLFromEnv: "API_URL", URLPath: "/mcp", BearerTokenEnv: "AHA2_AGENT_API_TOKEN"},
 					{Name: "stdio", Transport: "stdio", Command: "mcp"},
 				},
 				AllowedTools: []string{"mcp__aha2_core__inbox_wait"},
@@ -281,17 +280,16 @@ func TestAgyACPErrorMapping(t *testing.T) {
 	}
 }
 
-func TestAgyACPRejectsMCPRegistrationsWithCredentialsBeforeStarting(t *testing.T) {
-	for _, server := range []MCPServer{
-		{Name: "core", Transport: "http", BearerTokenEnv: "AHA2_AGENT_API_TOKEN"},
-		{Name: "headers", Transport: "http", Headers: map[string]string{"Authorization": "synthetic"}},
-		{Name: "stdio", Transport: "stdio", Env: map[string]string{"TOKEN": "synthetic"}},
-	} {
-		// The nil runner would fail a later transport check. The credential
-		// guard must report the incompatibility before spawning any process.
-		_, err := (Agy{}).Execute(context.Background(), Request{MCPServers: []MCPServer{server}}, nil)
-		if err == nil || !strings.Contains(err.Error(), "MCP credentials are disabled") {
-			t.Errorf("%s did not fail closed before startup: %v", server.Name, err)
-		}
+func TestAgyACPRejectsStdioCredentialsBeforeStarting(t *testing.T) {
+	runner := &agyTestRunner{run: func(context.Context, workspace.Command, workspace.LineHandler) (workspace.Result, error) {
+		t.Error("agy process started with rejected stdio credentials")
+		return workspace.Result{}, errors.New("unexpected agy launch")
+	}}
+	_, err := (Agy{}).Execute(context.Background(), Request{
+		Runner: runner, WorkDir: "/task",
+		MCPServers: []MCPServer{{Name: "stdio", Transport: "stdio", Env: map[string]string{"TOKEN": "synthetic"}}},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "stdio MCP credentials are disabled") {
+		t.Fatalf("unsafe stdio registration did not fail closed: %v", err)
 	}
 }

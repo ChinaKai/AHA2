@@ -1,7 +1,9 @@
 package execution
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,7 +31,7 @@ func TestAgyRealACP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	root, worktree := filepath.Join(dir, "repo"), filepath.Join(dir, "worktree")
 	if err := os.Mkdir(root, 0700); err != nil {
@@ -52,8 +55,18 @@ func TestAgyRealACP(t *testing.T) {
 	git(root, "-c", "user.name=AHA ACP Test", "-c", "user.email=agy-test@example.invalid", "commit", "-qm", "fixture")
 	git(root, "worktree", "add", "-q", "--detach", worktree)
 
-	var discovered, initialized, listed, called atomic.Int32
+	firstToken, nextToken := "synthetic-"+rand.Text(), "synthetic-"+rand.Text()
+	fixtureHeader := "fixture-" + rand.Text()
+	var discovered, initialized, listed, firstCalls, nextCalls, invalidAuth atomic.Int32
 	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := r.Header
+		authorization := headers.Get("Authorization")
+		if (authorization != "Bearer "+firstToken && authorization != "Bearer "+nextToken) ||
+			headers.Get("X-Test-Header") != fixtureHeader {
+			invalidAuth.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		var message struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
@@ -69,6 +82,7 @@ func TestAgyRealACP(t *testing.T) {
 			response["error"] = map[string]any{"code": -32601, "message": "method not found"}
 		case "initialize":
 			initialized.Add(1)
+			w.Header().Set("Mcp-Session-Id", "fixture-session")
 			response["result"] = map[string]any{
 				"protocolVersion": "2025-06-18",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
@@ -81,7 +95,15 @@ func TestAgyRealACP(t *testing.T) {
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 			}}}
 		case "tools/call":
-			called.Add(1)
+			if headers.Get("Mcp-Session-Id") != "fixture-session" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if authorization == "Bearer "+firstToken {
+				firstCalls.Add(1)
+			} else {
+				nextCalls.Add(1)
+			}
 			response["result"] = map[string]any{"content": []map[string]string{{"type": "text", "text": "ACP_TEST_INBOX"}}}
 		default:
 			if strings.HasPrefix(message.Method, "notifications/") {
@@ -97,64 +119,155 @@ func TestAgyRealACP(t *testing.T) {
 
 	executor := Executor{Agy: backend.Agy{Binary: os.Getenv("AHA2_AGY_BIN")}}
 	request := app.ExecutionRequest{
-		Snapshot:     domain.RuntimeConfigSnapshot{Backend: "agy", WireModel: "default"},
-		Task:         domain.Task{Isolation: "worktree", TaskWorkspacePath: worktree},
-		Workspace:    domain.Workspace{RootPath: root},
-		Environment:  map[string]string{"AHA2_AGENT_API_URL": mcp.URL},
-		MCPServers:   []backend.MCPServer{{Name: "aha2_core", Transport: "http", URLFromEnv: "AHA2_AGENT_API_URL", URLPath: "/mcp"}},
+		Snapshot:  domain.RuntimeConfigSnapshot{Backend: "agy", WireModel: "default"},
+		Task:      domain.Task{Isolation: "worktree", TaskWorkspacePath: worktree},
+		Workspace: domain.Workspace{RootPath: root},
+		Environment: map[string]string{
+			"AHA2_AGENT_API_URL": mcp.URL, "AHA2_AGENT_API_TOKEN": firstToken,
+		},
+		MCPServers: []backend.MCPServer{{
+			Name: "aha2_core", Transport: "http", URLFromEnv: "AHA2_AGENT_API_URL", URLPath: "/mcp",
+			BearerTokenEnv: "AHA2_AGENT_API_TOKEN", Headers: map[string]string{"X-Test-Header": fixtureHeader},
+		}},
 		AllowedTools: []string{"mcp__aha2_core__inbox_wait"},
-		Filesystem:   "workspace-write",
-		Prompt:       "Call mcp_aha2_core_inbox_wait and record its reply. Use the native file-reading tool to read source.txt in this worktree. Use the native file-writing tool to create output.txt with the exact byte contents of source.txt. Do not use the shell or run commands. Make no other file changes. Remember this conversation marker for a follow-up: AGY_REMEMBER_848. In your final response report the MCP reply and the source file marker.",
+		Filesystem:   "read-only",
 	}
-	var usage bool
-	sent := func(event app.ExecutionEvent) {
-		if event.Type == "agent_usage" {
-			values, _ := event.Data["usage"].(map[string]any)
-			usage = usage || values["context_window"] != nil
+	t.Run("proxy_resume_cancel", func(t *testing.T) {
+		request := request
+		request.Prompt = "Run a read-only check. Call mcp_aha2_core_inbox_wait. Use the native file-reading tool to read source.txt. Do not use the shell or change any files. Reply with the tool result and source file marker. Remember this separate conversation marker for the next turn: AGY_REMEMBER_848."
+		var usage bool
+		sent := func(event app.ExecutionEvent) {
+			if event.Type == "agent_usage" {
+				values, _ := event.Data["usage"].(map[string]any)
+				usage = usage || values["context_window"] != nil
+			}
 		}
-	}
-	result, err := executor.Execute(ctx, request, sent)
-	if err != nil {
-		t.Fatalf("write Turn: %v", err)
-	}
-	if result.ProviderSessionID == "" || !usage || !strings.Contains(result.Reply, "ACP_TEST_INBOX") {
-		t.Fatal("write Turn did not report a session, context usage and MCP result")
-	}
-	if discovered.Load() == 0 || initialized.Load() == 0 || listed.Load() == 0 || called.Load() == 0 {
-		t.Fatal("local MCP discovery, initialization, listing and call were not all observed")
-	}
-	output, err := os.ReadFile(filepath.Join(worktree, "output.txt"))
-	if err != nil || string(output) != "ACP_INTEGRATION_848\n" {
-		t.Fatal("write Turn did not create the expected worktree file")
-	}
-	if status := git(worktree, "status", "--porcelain"); status != "?? output.txt\n" {
-		t.Fatal("write Turn changed paths beyond the fixture output")
-	}
-	if status := git(root, "status", "--porcelain"); status != "" {
-		t.Fatal("write Turn changed the original repository")
-	}
-
-	request.ProviderSessionID = result.ProviderSessionID
-	request.Filesystem = "read-only"
-	request.Prompt = "Without changing any files, reply with only the conversation marker I asked you to remember in our previous turn."
-	result, err = executor.Execute(ctx, request, sent)
-	if err != nil || result.ProviderSessionID != request.ProviderSessionID || !strings.Contains(result.Reply, "AGY_REMEMBER_848") {
-		t.Fatalf("resumed read-only Turn did not recall the marker: %v", err)
-	}
-
-	cancelCtx, stop := context.WithCancel(ctx)
-	defer stop()
-	request.Prompt = "Without modifying any files, write a detailed explanation of how linked Git worktrees operate, at least fifty paragraphs."
-	_, err = executor.Execute(cancelCtx, request, func(event app.ExecutionEvent) {
-		if event.Type == "agent_message" || event.Type == "agent_reasoning" {
-			stop()
+		result, err := executor.Execute(ctx, request, sent)
+		if err != nil {
+			t.Fatalf("read-only Turn: %v", err)
 		}
+		if result.ProviderSessionID == "" || !usage || !strings.Contains(result.Reply, "ACP_TEST_INBOX") ||
+			!strings.Contains(result.Reply, "ACP_INTEGRATION_848") {
+			t.Fatal("read-only Turn did not report a session, context usage, file marker and MCP result")
+		}
+		if discovered.Load() == 0 || initialized.Load() == 0 || listed.Load() == 0 || firstCalls.Load() == 0 || invalidAuth.Load() != 0 {
+			t.Fatal("proxied MCP discovery, initialization, listing and authorized call were not all observed")
+		}
+		firstURLs := checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
+		request.ProviderSessionID = result.ProviderSessionID
+		request.Environment = map[string]string{"AHA2_AGENT_API_URL": mcp.URL, "AHA2_AGENT_API_TOKEN": nextToken}
+		request.Prompt = "Call mcp_aha2_core_inbox_wait once again. Without changing any files, reply with only the conversation marker I asked you to remember in our previous turn."
+		result, err = executor.Execute(ctx, request, sent)
+		if err != nil || result.ProviderSessionID != request.ProviderSessionID || !strings.Contains(result.Reply, "AGY_REMEMBER_848") {
+			t.Fatalf("resumed read-only Turn did not recall the marker: %v", err)
+		}
+		if nextCalls.Load() == 0 || invalidAuth.Load() != 0 {
+			t.Fatal("session/load did not use the new Turn's MCP proxy and credential")
+		}
+		nextURLs := checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
+		foundNewURL := false
+		for value := range nextURLs {
+			foundNewURL = foundNewURL || !firstURLs[value]
+		}
+		if !foundNewURL {
+			t.Fatal("session/load did not persist a new Turn's proxy URL")
+		}
+
+		cancelCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		request.Prompt = "Without changing any files, write at least fifty paragraphs explaining Git worktrees."
+		_, err = executor.Execute(cancelCtx, request, func(event app.ExecutionEvent) {
+			if event.Type == "agent_message" || event.Type == "agent_reasoning" {
+				stop()
+			}
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled Turn: got %v", err)
+		}
+		checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
+		if git(worktree, "status", "--porcelain") != "" || git(root, "status", "--porcelain") != "" {
+			t.Fatal("read-only Turns changed fixture files")
+		}
+		t.Log("proxied MCP, file read, fresh session/load proxy, expired listeners, credential scan and prompt cancellation passed")
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled Turn: got %v", err)
+	t.Run("worktree_write", func(t *testing.T) {
+		request := request
+		request.Filesystem = "workspace-write"
+		request.Prompt = "Use the native write_file tool to create output.txt in the current worktree with exactly one line: ACP_INTEGRATION_848. Do not use the shell or run commands. Make no other file changes. Reply only with DONE after the file is written."
+		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
+			if event.Type == "agent_command_finished" {
+				t.Logf("tool %s: %s", event.Data["tool_name"], event.Data["status"])
+			}
+		})
+		if err != nil {
+			t.Fatalf("write Turn: %v", err)
+		}
+		output, err := os.ReadFile(filepath.Join(worktree, "output.txt"))
+		if err != nil || string(output) != "ACP_INTEGRATION_848\n" || !strings.Contains(result.Reply, "DONE") {
+			t.Fatal("write Turn did not create the expected worktree file and return DONE")
+		}
+		if git(worktree, "status", "--porcelain") != "?? output.txt\n" || git(root, "status", "--porcelain") != "" {
+			t.Fatal("write Turn changed paths beyond the fixture output")
+		}
+		checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
+	})
+}
+
+func checkAgyProxySession(t *testing.T, sessionID string, syntheticValues ...string) map[string]bool {
+	t.Helper()
+	if !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(sessionID) {
+		t.Fatal("unexpected agy session ID format")
 	}
-	if status := git(worktree, "status", "--porcelain"); status != "?? output.txt\n" {
-		t.Fatal("read-only Turns changed worktree paths")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Log("write, local MCP call, session/load in plan mode, and prompt cancellation passed")
+	profile := filepath.Join(home, ".gemini", "antigravity-cli")
+	name := filepath.Join(profile, "conversations", sessionID+".db")
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal("could not read the agy integration session database")
+	}
+	check := func(data []byte) {
+		for _, value := range syntheticValues {
+			if bytes.Contains(data, []byte(value)) {
+				t.Fatal("synthetic MCP credential persisted in the agy profile")
+			}
+		}
+	}
+	check(data)
+	for _, path := range []string{name + "-wal", filepath.Join(profile, "brain", sessionID), filepath.Join(profile, "log")} {
+		err := filepath.WalkDir(path, func(path string, entry os.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			content, err := os.ReadFile(path)
+			if err == nil {
+				check(content)
+			}
+			return err
+		})
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("could not check agy profile artifacts")
+		}
+	}
+	matches := regexp.MustCompile(`http://127[.]0[.]0[.]1:[0-9]+/mcp/[A-Z2-7]{26}`).FindAll(data, -1)
+	if len(matches) == 0 {
+		t.Fatal("the agy session database did not contain a loopback proxy URL")
+	}
+	urls := make(map[string]bool)
+	client := &http.Client{Timeout: time.Second}
+	for _, match := range matches {
+		address := string(match)
+		if urls[address] {
+			continue
+		}
+		urls[address] = true
+		response, err := client.Get(address)
+		if err == nil {
+			response.Body.Close()
+			t.Fatal("the persisted proxy URL was still reachable after the Turn")
+		}
+	}
+	return urls
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 )
@@ -32,50 +31,46 @@ type agyStdioMCP struct {
 
 var agyToolIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-func validateAgyMCPCredentials(servers []MCPServer) error {
-	for _, server := range servers {
-		// agy 1.5.20 serializes MCP registration credentials into its
-		// conversation database even with ACP logging disabled.
-		if server.BearerTokenEnv != "" || len(server.Headers) != 0 || len(server.Env) != 0 {
-			return errors.New("agy ACP: MCP credentials are disabled because agy persists them in its conversation store")
+func agyMCPRegistrations(ctx context.Context, request Request) ([]any, map[string]bool, *agyMCPProxy, error) {
+	var proxy *agyMCPProxy
+	ready := false
+	defer func() {
+		if !ready {
+			proxy.close()
 		}
-	}
-	return nil
-}
+	}()
 
-func agyMCPRegistrations(request Request, environment map[string]string) ([]any, map[string]bool, error) {
 	servers := make([]any, 0, len(request.MCPServers))
 	allowed := make(map[string]bool)
 	namespaces := make(map[string]bool)
 	for _, server := range request.MCPServers {
 		namespace := strings.ReplaceAll(server.Name, "-", "_")
 		if !agyToolIdentifier.MatchString(server.Name) || namespaces[namespace] {
-			return nil, nil, errors.New("agy ACP: invalid or ambiguous MCP server namespace")
+			return nil, nil, nil, errors.New("agy ACP: invalid or ambiguous MCP server namespace")
 		}
 		namespaces[namespace] = true
 		switch server.Transport {
 		case "http":
-			endpoint := server.URL
-			if server.URLFromEnv != "" {
-				if base := environment[server.URLFromEnv]; base != "" {
-					endpoint = strings.TrimRight(base, "/") + server.URLPath
-				}
+			if proxy == nil {
+				proxy = newAgyMCPProxy()
 			}
-			address, err := url.Parse(endpoint)
-			if err != nil || address.Hostname() == "" || address.User != nil ||
-				(address.Scheme != "http" && address.Scheme != "https") || address.RawQuery != "" {
-				return nil, nil, fmt.Errorf("agy ACP: invalid MCP HTTP endpoint for %s", server.Name)
+			path, err := proxy.register(server, request.Environment)
+			if err != nil {
+				return nil, nil, nil, err
 			}
-			servers = append(servers, agyHTTPMCP{Type: "http", Name: server.Name, URL: endpoint, Headers: []agyMCPValue{}})
+			servers = append(servers, &agyHTTPMCP{Type: "http", Name: server.Name, URL: path, Headers: []agyMCPValue{}})
 		case "stdio":
+			if len(server.Env) != 0 || len(server.Headers) != 0 || server.BearerTokenEnv != "" {
+				return nil, nil, nil, errors.New("agy ACP: stdio MCP credentials are disabled because agy persists them in its conversation store")
+			}
 			if server.Command == "" {
-				return nil, nil, fmt.Errorf("agy ACP: missing MCP stdio command for %s", server.Name)
+				return nil, nil, nil, fmt.Errorf("agy ACP: missing MCP stdio command for %s", server.Name)
 			}
 			servers = append(servers, agyStdioMCP{
 				Name: server.Name, Command: server.Command, Args: append([]string{}, server.Args...), Env: []agyMCPValue{},
 			})
 		default:
-			return nil, nil, fmt.Errorf("agy ACP: unsupported MCP transport for %s", server.Name)
+			return nil, nil, nil, fmt.Errorf("agy ACP: unsupported MCP transport for %s", server.Name)
 		}
 		prefix := "mcp__" + server.Name + "__"
 		for _, name := range request.AllowedTools {
@@ -90,7 +85,19 @@ func agyMCPRegistrations(request Request, environment map[string]string) ([]any,
 			allowed[alias] = !collision
 		}
 	}
-	return servers, allowed, nil
+	if proxy != nil {
+		base, err := proxy.start(ctx, request)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, server := range servers {
+			if httpServer, ok := server.(*agyHTTPMCP); ok {
+				httpServer.URL = base + httpServer.URL
+			}
+		}
+	}
+	ready = true
+	return servers, allowed, proxy, nil
 }
 
 type agyPermissionRequest struct {

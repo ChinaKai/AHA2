@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/agentproxy"
+	"github.com/ChinaKai/AHA2/internal/backend"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
@@ -21,6 +23,7 @@ const (
 	agentAPIPathStdioOverride = "stdio-override"
 	agentAPIPathTunnel        = "tunnel"
 	agentAPIPathLAN           = "lan"
+	agentAPIPathAgyMCP        = "agy-loopback-mcp"
 )
 
 // agentAPITurnSetup is how one Turn reaches AHA from inside its workspace.
@@ -32,6 +35,9 @@ type agentAPITurnSetup struct {
 	// Turn ends. Its lifetime is the Turn's: the remote helper is a child of
 	// that session, so closing the session stops it.
 	Proxy *workspacepkg.AgentAPIProxy
+	// MCPProxyExpose carries the agy proxy across SSH. The upstream URL stays
+	// on the control-plane side.
+	MCPProxyExpose backend.MCPProxyExpose
 	// Path names the transport that was selected.
 	Path string
 	// Note records a fallback that the operator should see in the log.
@@ -52,6 +58,24 @@ type agentAPITurnSetup struct {
 // the previous resolution runs, so a workspace without a usable helper behaves
 // exactly as it did before the stdio transport existed.
 func (s *Service) prepareAgentAPIForTurn(ctx context.Context, item domain.Workspace, task domain.Task, workDir, backend string) (agentAPITurnSetup, error) {
+	if backend == "agy" {
+		settings, err := s.AgentAPISettings(ctx)
+		if err != nil {
+			return agentAPITurnSetup{}, err
+		}
+		setup := agentAPITurnSetup{URL: settings.EffectiveURL, Path: agentAPIPathAgyMCP}
+		if item.Transport == "ssh" {
+			setup.MCPProxyExpose = func(ctx context.Context, target string) (string, io.Closer, error) {
+				tunnel, err := s.startAgentAPIProxyForTurn(ctx, item, task, workDir, target, "http", s.backendBinary(backend))
+				if err != nil {
+					return "", nil, err
+				}
+				return tunnel.URL, tunnel, nil
+			}
+		}
+		return setup, nil
+	}
+
 	if item.Transport != "ssh" {
 		url, err := s.AgentAPIURLForWorkspace(ctx, item)
 		return agentAPITurnSetup{URL: url, Path: agentAPIPathDirect}, err

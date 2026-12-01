@@ -56,6 +56,44 @@ func agentProxyTestWorkspaceItem() domain.Workspace {
 	}
 }
 
+func TestPrepareAgentAPIForTurnUsesDedicatedAgyMCPProxy(t *testing.T) {
+	service, _ := newAgentAPIProxyTestService(t)
+	ctx := context.Background()
+	item := agentProxyTestWorkspaceItem()
+	item.AgentAPIMode = "manual"
+	item.AgentAPIURL = "https://workspace.example.test"
+	task := domain.Task{ID: "task-1"}
+	workDir := t.TempDir()
+	calls := 0
+	proxy := &workspacepkg.AgentAPIProxy{URL: "http://127.0.0.1:41000", Runtime: "node"}
+	service.agentAPIProxyStartFn = func(_ context.Context, got domain.Workspace, proxiedTask domain.Task, dir, target, scheme, _ string) (*workspacepkg.AgentAPIProxy, error) {
+		calls++
+		if got.ID != item.ID || proxiedTask.ID != task.ID || dir != workDir || target != "127.0.0.1:43210" || scheme != "http" {
+			t.Fatal("tunnel did not target the Turn-local listener")
+		}
+		if calls == 2 {
+			return nil, fmt.Errorf("fixture tunnel unavailable")
+		}
+		return proxy, nil
+	}
+	setup, err := service.prepareAgentAPIForTurn(ctx, item, task, workDir, "agy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if setup.URL != service.agentAPIURL || setup.Path != agentAPIPathAgyMCP || setup.Proxy != nil ||
+		setup.MCPProxyExpose == nil || calls != 0 {
+		t.Fatal("agy setup should keep the upstream local and defer opening the dedicated tunnel")
+	}
+	url, closer, err := setup.MCPProxyExpose(ctx, "127.0.0.1:43210")
+	if err != nil || url != proxy.URL || closer != proxy || calls != 1 {
+		t.Fatal("agy setup did not expose the dedicated SSH loopback endpoint")
+	}
+	url, closer, err = setup.MCPProxyExpose(ctx, "127.0.0.1:43210")
+	if err == nil || url != "" || closer != nil || calls != 2 {
+		t.Fatal("agy setup did not fail closed on tunnel startup failure")
+	}
+}
+
 // TestPrepareAgentAPIForTurnUsesStdioWithLegacyOptOut covers the upgrade path:
 // a database row written while stdio was opt-in and turned off must not keep the
 // workspace on the old transport. The stored flag is no longer read.

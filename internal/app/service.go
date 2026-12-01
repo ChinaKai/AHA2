@@ -50,6 +50,7 @@ type ExecutionRequest struct {
 	Filesystem      string
 	Approval        string
 	MCPServers      []backend.MCPServer
+	MCPProxyExpose  backend.MCPProxyExpose
 	AllowedTools    []string
 	// LiveInbox is set for Claude and Codex Turns. Each adapter uses it whenever
 	// the runner can stream stdin (Claude stream-json, Codex app-server
@@ -1399,6 +1400,12 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		return
 	}
 	agentAPIURL := agentAPISetup.URL
+	promptAgentAPIURL := agentAPIURL
+	if snapshot.Backend == "agy" {
+		// agy receives scoped MCP endpoints. The direct Agent API credentials
+		// and its HTTP fallback instructions belong outside the CLI.
+		promptAgentAPIURL = ""
+	}
 	if agentAPISetup.Proxy != nil {
 		// The helper is a child of this SSH session; closing it here is what
 		// keeps a finished or failed Turn from leaving a process behind.
@@ -1594,7 +1601,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		MailAccounts: mailAccounts, MailTemplates: mailTemplates, MailDefaultTemplates: mailDefaultTemplates,
 		Attachments: attachments, UserMessage: userMessage,
 		RecoveryConversation: conversation.Items,
-		Handoff:              handoff.Summary, AgentAPIURL: agentAPIURL, CurrentTurnID: turn.ID, CurrentRoundID: turn.RoundID,
+		Handoff:              handoff.Summary, AgentAPIURL: promptAgentAPIURL, CurrentTurnID: turn.ID, CurrentRoundID: turn.RoundID,
 		IncludeRecentContext: includeRecentContext, IncludeRecoveryHandoff: includeRecoveryHandoff, IncludeTurnDiagnostics: includeTurnDiagnostics,
 		ChannelContext: channelContext, Identity: petTaskIdentity(task), IdentitySupplement: identitySupplement,
 		Language: responseLanguage,
@@ -1722,7 +1729,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		defer s.agentAPI.Revoke(capabilityToken)
 		environment["AHA2_AGENT_API_URL"] = agentAPIURL
 		environment["AHA2_AGENT_API_TOKEN"] = capabilityToken
-		if agentAPISetup.Proxy == nil {
+		if snapshot.Backend != "agy" && agentAPISetup.Proxy == nil {
 			// A reverse tunnel would target the proxy's own remote port when the
 			// stdio path is already carrying the Agent API.
 			agentAPIForward = agentAPIReverseForward(workspace, agentAPIURL)
@@ -1827,7 +1834,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		ProviderSessionID: providerSession, BackendSessionID: sessionID,
 		AgentAPIForward: agentAPIForward,
 		Filesystem:      filesystem, Approval: approval,
-		MCPServers: mcpServers, AllowedTools: allowedTools,
+		MCPServers: mcpServers, AllowedTools: allowedTools, MCPProxyExpose: agentAPISetup.MCPProxyExpose,
 		LiveInbox: liveInbox,
 	}, func(event ExecutionEvent) {
 		now := s.now().UTC()

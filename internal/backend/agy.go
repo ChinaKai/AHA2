@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +26,6 @@ type Agy struct {
 const AgyRunSessionEnv = "AHA2_AGY_BACKEND_SESSION_ID"
 
 func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event)) (result Result, turnErr error) {
-	if err := validateAgyMCPCredentials(request.MCPServers); err != nil {
-		return Result{}, err
-	}
 	if !workspace.StreamsInput(request.Runner) {
 		return Result{}, errors.New("agy ACP requires a workspace transport with streaming stdin")
 	}
@@ -73,23 +71,19 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		return Result{}, err
 	}
 
+	servers, allowed, proxy, err := agyMCPRegistrations(ctx, request)
+	if err != nil {
+		return Result{}, err
+	}
+	defer proxy.close()
+
 	binary := strings.TrimSpace(adapter.Binary)
 	if binary == "" {
 		binary = "agy"
 	}
-	environment := maps.Clone(request.Environment)
-	if environment == nil {
-		environment = make(map[string]string)
-	}
 	command := workspace.Command{
 		Executable: binary, Args: []string{"acp", "--log-file", "/dev/null", "--cli_log_file", "/dev/null"},
-		Dir: request.WorkDir, Env: environment, KillTree: true, OutputLimit: 4096,
-	}
-	forwardURL := make(chan string, 1)
-	if request.ReverseForward != nil {
-		forward := *request.ReverseForward
-		forward.OnResolved = func(url string) { forwardURL <- url }
-		command.ReverseForward = &forward
+		Dir: request.WorkDir, Env: agyProcessEnvironment(request, proxy != nil), KillTree: true, OutputLimit: 4096,
 	}
 
 	rpc := startAgyRPC(ctx, request.Runner, command)
@@ -115,21 +109,6 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	}
 	if initialize.ProtocolVersion != 1 {
 		return Result{}, errors.New("agy ACP: unsupported protocol version")
-	}
-	// The runner resolves a reverse forward before it launches agy and sends
-	// initialize. Resolve MCP URLs against the same endpoint the process uses.
-	mcpEnvironment := maps.Clone(request.Environment)
-	select {
-	case url := <-forwardURL:
-		if mcpEnvironment == nil {
-			mcpEnvironment = make(map[string]string)
-		}
-		mcpEnvironment[request.ReverseForward.EnvName] = url
-	default:
-	}
-	servers, allowed, err := agyMCPRegistrations(request, mcpEnvironment)
-	if err != nil {
-		return Result{}, err
 	}
 	turn.allowedTools = allowed
 	turn.agentToken = request.Environment["AHA2_AGENT_API_TOKEN"]
@@ -161,6 +140,32 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	}
 	turn.sendEvent("agent_session", map[string]any{"provider_session_id": turn.sessionID})
 	return turn.prompt(ctx, request.Prompt, adapter.IdleTimeout)
+}
+
+func agyProcessEnvironment(request Request, hasProxy bool) map[string]string {
+	environment := maps.Clone(request.Environment)
+	if environment == nil {
+		environment = make(map[string]string)
+	}
+	// Empty overrides also clear credentials inherited by the native runner
+	// from the AHA process. The proxy uses the original request in memory.
+	environment["AHA2_AGENT_API_TOKEN"] = ""
+	environment["AHA2_AGENT_API_URL"] = ""
+	for _, server := range request.MCPServers {
+		if name := server.BearerTokenEnv; name != "" {
+			environment[name] = ""
+		}
+	}
+	if hasProxy {
+		for _, name := range []string{"NO_PROXY", "no_proxy"} {
+			value, ok := environment[name]
+			if !ok {
+				value = os.Getenv(name)
+			}
+			environment[name] = strings.TrimRight("127.0.0.1,"+value, ",")
+		}
+	}
+	return environment
 }
 
 type agyMode struct {

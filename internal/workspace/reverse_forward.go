@@ -21,9 +21,6 @@ type ReverseForward struct {
 	// EnvName receives the workspace-side base URL of the forward, so the
 	// backend process can be told where AHA is without knowing about any of this.
 	EnvName string
-	// OnResolved receives the effective URL before the remote command starts.
-	// Protocol adapters can use it to address services inside their messages.
-	OnResolved func(string)
 }
 
 // serveReverseForward proxies every connection accepted on listener to target

@@ -41,6 +41,8 @@ type Request struct {
 	// --mcp-config.
 	MCPServers   []MCPServer
 	AllowedTools []string
+	// MCPProxyExpose opens a workspace-side endpoint for agy's Turn-scoped MCP proxy.
+	MCPProxyExpose MCPProxyExpose
 	// LiveInbox lets a backend that can take input while a Turn is running
 	// pull Owner and channel messages into it. Nil, or a backend that cannot
 	// stream input, leaves those messages to the Agent API and the next Turn.
