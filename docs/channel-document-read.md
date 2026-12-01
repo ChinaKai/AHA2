@@ -1,5 +1,7 @@
 # 渠道文档只读
 
+飞书私聊和群聊里的 wiki、docx 链接随消息原样进入对话。需要标题或正文时，由 Agent 调用工具读取。
+
 - `aha2_channel.channel_doc_read` 在普通 Task 的 Main Turn 可用，要求 Task 有生效的私聊或群聊渠道路由。渠道参与者通过消息提出请求，由 Agent 调用工具。独立的群问答宿主没有这个入口。
 - 内置 `mcp_pet`（运行时名 `aha2-pet`）也提供 `channel_doc_read`。它要求宠物自己的活跃 Main Turn，以及 owner 开启查看任务或管理渠道权限。
 

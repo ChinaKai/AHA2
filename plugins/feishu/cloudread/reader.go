@@ -36,13 +36,6 @@ type Document struct {
 	Truncated  bool   `json:"truncated"`
 }
 
-// ReadForInbound keeps the legacy annotation's error format, trimmed content
-// and title behavior. Its caller supplies the shared batch deadline.
-func (r Reader) ReadForInbound(ctx context.Context, link Link) (string, string, error) {
-	doc, err := r.read(ctx, link, false, nil)
-	return doc.Title, strings.TrimSpace(doc.Text), err
-}
-
 func (r Reader) ReadDocument(ctx context.Context, link Link) (Document, error) {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
@@ -57,7 +50,7 @@ func (r Reader) ReadDocument(ctx context.Context, link Link) (Document, error) {
 		}
 		options = append(options, larkcore.WithTenantAccessToken(token))
 	}
-	doc, err := r.read(ctx, link, true, options)
+	doc, err := r.read(ctx, link, options)
 	if err != nil {
 		return Document{}, toolError(ctx, err)
 	}
@@ -74,7 +67,7 @@ func (r Reader) ReadDocument(ctx context.Context, link Link) (Document, error) {
 	return doc, nil
 }
 
-func (r Reader) read(ctx context.Context, link Link, metadata bool, options []larkcore.RequestOptionFunc) (Document, error) {
+func (r Reader) read(ctx context.Context, link Link, options []larkcore.RequestOptionFunc) (Document, error) {
 	if r.wiki == nil || r.docx == nil {
 		return Document{}, errors.New("cloud_doc_client_missing")
 	}
@@ -95,16 +88,13 @@ func (r Reader) read(ctx context.Context, link Link, metadata bool, options []la
 		kind = strings.ToLower(strings.TrimSpace(larkcore.StringValue(node.ObjType)))
 		title = strings.TrimSpace(larkcore.StringValue(node.Title))
 	}
-	if metadata && kind != "docx" {
+	if kind != "docx" {
 		return Document{}, errUnsupportedType
 	}
 	if id == "" {
 		return Document{}, errors.New("cloud_doc_token_missing")
 	}
-	if kind != "docx" {
-		return Document{}, errUnsupportedType
-	}
-	if metadata && !validToken(id) {
+	if !validToken(id) {
 		return Document{}, errors.New("cloud_doc_token_invalid")
 	}
 	response, err := r.docx.Document.RawContent(ctx, larkdocx.NewRawContentDocumentReqBuilder().DocumentId(id).Build(), options...)
@@ -117,7 +107,7 @@ func (r Reader) read(ctx context.Context, link Link, metadata bool, options []la
 	if response.Data == nil || response.Data.Content == nil {
 		return Document{}, errors.New("cloud_doc_content_missing")
 	}
-	if metadata && link.Kind == "docx" {
+	if link.Kind == "docx" {
 		info, err := r.docx.Document.Get(ctx, larkdocx.NewGetDocumentReqBuilder().DocumentId(id).Build(), options...)
 		if err != nil {
 			return Document{}, readError{cause: err}

@@ -27,15 +27,11 @@ The plugin uses `github.com/larksuite/oapi-sdk-go/v3` v3.12.2 for Device Authori
 - Channel runtime capabilities slide forward on authenticated use, so a continuously polling plugin does not lose its capability at the original 24-hour boundary.
 - Plugin stderr is retained in the control-plane log instead of being discarded.
 
-## Cloud document read (1.1.5)
+## Cloud document read
 
-Messages containing up to three Feishu wiki or docx links now include the
-resolved document text in the same untrusted inbound message. Wiki links are
-resolved with `GET /open-apis/wiki/v2/spaces/get_node`; docx content is read
-with `GET /open-apis/docx/v1/documents/:document_id/raw_content`. The plugin
-only accepts links whose host is under `feishu.cn`, `larksuite.com`, or
-`larkoffice.com`, applies a five-second total timeout, and caps appended source
-text at 24,000 runes.
+Inbound private and group messages retain Feishu wiki and docx links alongside
+the sender's text. Agents can fetch the document title and text on demand with
+the [channel document read tool](../../docs/channel-document-read.md).
 
 The optional `cloud_docs_read` permission requests `wiki:node:read` and
 `docx:document:readonly`. API scope alone is insufficient: the AHA2 app must
@@ -43,8 +39,7 @@ also be granted access to the specific document, or to the containing wiki
 space. Existing applications must explicitly select the new permission through
 reauthorization. AHA submits the application release after Feishu accepts the
 incremental scopes; administrator approval and the final release state remain
-authoritative on Feishu. See the [channel document read tool](../../docs/channel-document-read.md)
-for Agent-initiated reads.
+authoritative on Feishu.
 
 ## Reply and quote context (1.1.4)
 

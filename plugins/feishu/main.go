@@ -544,52 +544,7 @@ func runChannel(ctx context.Context, runtime *runtimeClient, boot bootstrap) err
 	})
 	go reporter.run(ctx)
 	registerChannelHealth(channel, reporter.set)
-	channel.OnMessage(func(eventCtx context.Context, message *channeltypes.NormalizedMessage) error {
-		if !allowInboundMessage(message, allowlist) {
-			return nil
-		}
-		healthState.inbound()
-		threadID, rootID := inboundTopic(message)
-		listenOnly := message.ChatType == "group" && !message.MentionedBot && threadID == ""
-		replyContextResult := make(chan map[string]any, 1)
-		go func() {
-			if listenOnly {
-				replyContextResult <- nil
-				return
-			}
-			replyContextResult <- inboundReplyContext(eventCtx, client, message)
-		}()
-		restoreInboundMentionTypes(message)
-		content, resources := normalizedInboundMedia(message)
-		cloudDocumentResult := make(chan string, 1)
-		go func() {
-			if listenOnly {
-				cloudDocumentResult <- content
-				return
-			}
-			cloudDocumentResult <- enrichInboundCloudDocuments(eventCtx, larkCloudDocumentReader{client: client}, content)
-		}()
-		chatName, senderName := feishuDisplayNames(eventCtx, client, message)
-		content = <-cloudDocumentResult
-		if listenOnly {
-			resources = nil
-		}
-		if senderName == "" && inboundSenderIsBot(message) {
-			senderName = "其他机器人"
-		}
-		payload := map[string]any{"schema_version": 1, "request_id": message.EventID, "instance_id": runtime.instanceID, "external_event_id": message.EventID, "event_type": "message", "occurred_at": time.UnixMilli(message.CreateTimeMs).UTC(), "chat_type": message.ChatType, "external_chat_id": message.ChatID, "external_sender_id": message.UserID, "external_message_id": message.MessageID, "content": content, "chat_display_name": chatName, "sender_display_name": senderName, "sender_is_bot": inboundSenderIsBot(message), "sender_type": inboundSenderType(message), "thread_id": threadID, "root_id": rootID, "mentions": normalizedInboundMentions(message, selfBotOpenID), "mentioned_bot": message.MentionedBot, "resources": resources}
-		if replyContext := <-replyContextResult; replyContext != nil {
-			payload["reply_context"] = replyContext
-		}
-		if err := runtime.inbound(eventCtx, payload); err != nil {
-			return err
-		}
-		if runtime.groupTopics && message.ChatType == "group" && threadID != "" && !message.MentionedBot && inboundSenderIsBot(message) {
-			healthState.observeNonMentionBotTopic()
-			reporter.notify()
-		}
-		return nil
-	})
+	channel.OnMessage(runtime.inboundMessageHandler(client, allowlist, selfBotOpenID, reporter))
 	wsClient.EventHandler().OnP2BotMenuV6(func(eventCtx context.Context, event *larkapplication.P2BotMenuV6) error {
 		if event == nil || event.Event == nil || event.Event.Operator == nil || event.Event.Operator.OperatorId == nil || event.Event.Operator.OperatorId.OpenId == nil || event.Event.EventKey == nil || event.EventV2Base == nil || event.EventV2Base.Header == nil {
 			return nil
@@ -630,6 +585,46 @@ func runChannel(ctx context.Context, runtime *runtimeClient, boot bootstrap) err
 	go runtime.deliveryLoop(ctx, client)
 	go runtime.commandLoop(ctx, client, boot)
 	return channel.Start(ctx)
+}
+
+func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowlist []string, selfBotOpenID string, reporter *channelHealthReporter) func(context.Context, *channeltypes.NormalizedMessage) error {
+	return func(eventCtx context.Context, message *channeltypes.NormalizedMessage) error {
+		if !allowInboundMessage(message, allowlist) {
+			return nil
+		}
+		reporter.state.inbound()
+		threadID, rootID := inboundTopic(message)
+		listenOnly := message.ChatType == "group" && !message.MentionedBot && threadID == ""
+		replyContextResult := make(chan map[string]any, 1)
+		go func() {
+			if listenOnly {
+				replyContextResult <- nil
+				return
+			}
+			replyContextResult <- inboundReplyContext(eventCtx, client, message)
+		}()
+		restoreInboundMentionTypes(message)
+		content, resources := normalizedInboundMedia(message)
+		chatName, senderName := feishuDisplayNames(eventCtx, client, message)
+		if listenOnly {
+			resources = nil
+		}
+		if senderName == "" && inboundSenderIsBot(message) {
+			senderName = "其他机器人"
+		}
+		payload := map[string]any{"schema_version": 1, "request_id": message.EventID, "instance_id": runtime.instanceID, "external_event_id": message.EventID, "event_type": "message", "occurred_at": time.UnixMilli(message.CreateTimeMs).UTC(), "chat_type": message.ChatType, "external_chat_id": message.ChatID, "external_sender_id": message.UserID, "external_message_id": message.MessageID, "content": content, "chat_display_name": chatName, "sender_display_name": senderName, "sender_is_bot": inboundSenderIsBot(message), "sender_type": inboundSenderType(message), "thread_id": threadID, "root_id": rootID, "mentions": normalizedInboundMentions(message, selfBotOpenID), "mentioned_bot": message.MentionedBot, "resources": resources}
+		if replyContext := <-replyContextResult; replyContext != nil {
+			payload["reply_context"] = replyContext
+		}
+		if err := runtime.inbound(eventCtx, payload); err != nil {
+			return err
+		}
+		if runtime.groupTopics && message.ChatType == "group" && threadID != "" && !message.MentionedBot && inboundSenderIsBot(message) {
+			reporter.state.observeNonMentionBotTopic()
+			reporter.notify()
+		}
+		return nil
+	}
 }
 
 func normalizedCardActionValue(values map[string]any) map[string]any {
