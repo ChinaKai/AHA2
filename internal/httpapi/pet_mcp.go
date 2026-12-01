@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -79,6 +80,9 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 	case "tools/list":
 		tools := make([]petMCPTool, 0)
 		for _, tool := range s.app.PetMCPTools(request.Context()) {
+			if tool.Name == app.ChannelDocumentToolName && !s.petChannelDocumentAllowed(request) {
+				continue
+			}
 			tools = append(tools, petMCPTool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Parameters})
 		}
 		respond(map[string]any{"tools": tools}, nil)
@@ -105,7 +109,27 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 				return
 			}
 		}
-		text, err := s.app.PetMCPToolForTask(request.Context(), callerTaskID, call.Name, call.Arguments)
+		var text string
+		var err error
+		if strings.EqualFold(strings.TrimSpace(call.Name), app.ChannelDocumentToolName) {
+			current, contextErr := s.app.AgentCallContext(request.Context(), claims, true)
+			if contextErr != nil {
+				writeAgentControlError(writer, contextErr)
+				return
+			}
+			doc, readErr := s.app.AgentReadPetChannelDocument(request.Context(), current, call.Arguments)
+			if errors.Is(readErr, app.ErrAgentCallForbidden) {
+				writeAgentControlError(writer, readErr)
+				return
+			}
+			err = readErr
+			if err == nil {
+				raw, _ := json.Marshal(doc)
+				text = string(raw)
+			}
+		} else {
+			text, err = s.app.PetMCPToolForTask(request.Context(), callerTaskID, call.Name, call.Arguments)
+		}
 		if err != nil {
 			respond(map[string]any{
 				"isError": true,
@@ -125,6 +149,12 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 		}
 		respond(nil, map[string]any{"code": -32601, "message": "method not found"})
 	}
+}
+
+func (s *Server) petChannelDocumentAllowed(request *http.Request) bool {
+	claims, _ := agentClaimsFromContext(request.Context())
+	call, err := s.app.AgentCallContext(request.Context(), claims, true)
+	return err == nil && s.app.PetChannelDocumentTurnAllowed(request.Context(), call)
 }
 
 func isLoopbackHost(host string) bool {

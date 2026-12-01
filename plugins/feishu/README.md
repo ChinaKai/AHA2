@@ -43,7 +43,8 @@ also be granted access to the specific document, or to the containing wiki
 space. Existing applications must explicitly select the new permission through
 reauthorization. AHA submits the application release after Feishu accepts the
 incremental scopes; administrator approval and the final release state remain
-authoritative on Feishu.
+authoritative on Feishu. See the [channel document read tool](../../docs/channel-document-read.md)
+for Agent-initiated reads.
 
 ## Reply and quote context (1.1.4)
 

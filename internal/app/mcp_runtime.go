@@ -527,11 +527,16 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 		return servers, allowed
 	}
 	agentID = strings.TrimSpace(agentID)
-	if s.feishuTopicRoute(ctx, agentID, inboxBatchID) != "" {
-		if !slices.ContainsFunc(servers, func(server backend.MCPServer) bool { return server.Name == channelMCPName }) {
-			servers = append(servers, channelMCPServer(agentAPIURL))
-		}
+	topicWake := s.feishuTopicRoute(ctx, agentID, inboxBatchID) != ""
+	docRead := s.channelDocumentRoute(ctx, task, agentID) != ""
+	if (topicWake || docRead) && !slices.ContainsFunc(servers, func(server backend.MCPServer) bool { return server.Name == channelMCPName }) {
+		servers = append(servers, channelMCPServer(agentAPIURL))
+	}
+	if topicWake {
 		allowed = append(allowed, "mcp__"+channelMCPName+"__channel_revoke_topic_wake")
+	}
+	if docRead {
+		allowed = append(allowed, "mcp__"+channelMCPName+"__"+ChannelDocumentToolName)
 	}
 	agent, agentErr := s.store.TaskAgent(ctx, task.ID, agentID)
 	write := agentErr == nil && s.agentSnapshotWritable(ctx, task, agent.RuntimeConfigSnapshotID, agentID)

@@ -64,6 +64,9 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 				case "task_route":
 					tools = append(tools, channelTopicWakeMCPTool())
 				}
+				if s.app.AgentChannelDocumentAllowed(request.Context(), call) {
+					tools = append(tools, channelDocumentMCPTool())
+				}
 			}
 		}
 		respond(map[string]any{"tools": tools})
@@ -88,7 +91,12 @@ type mcpTool struct {
 }
 
 func channelMCPTools() []mcpTool {
-	return append(channelRoutingMCPTools(), channelTopicWakeMCPTool())
+	return append(channelRoutingMCPTools(), channelTopicWakeMCPTool(), channelDocumentMCPTool())
+}
+
+func channelDocumentMCPTool() mcpTool {
+	doc := app.ChannelDocumentTool()
+	return mcpTool{Name: doc.Name, Description: doc.Description, InputSchema: doc.Parameters}
 }
 
 func channelRoutingMCPTools() []mcpTool {
@@ -224,10 +232,6 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			"content": []map[string]any{{"type": "text", "text": message}},
 		})
 	}
-	if s.channels == nil {
-		toolError("channel reply is unavailable")
-		return
-	}
 	var call struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -241,6 +245,27 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 	}
 	if len(call.Arguments) == 0 {
 		call.Arguments = json.RawMessage(`{}`)
+	}
+	if call.Name == app.ChannelDocumentToolName {
+		agentCall, err := s.app.AgentCallContext(request.Context(), claims, true)
+		if err != nil {
+			toolError(err.Error())
+			return
+		}
+		doc, err := s.app.AgentReadChannelDocument(request.Context(), agentCall, call.Arguments)
+		if err != nil {
+			toolError(err.Error())
+			return
+		}
+		raw, _ := json.Marshal(doc)
+		respond(map[string]any{
+			"content": []map[string]any{{"type": "text", "text": string(raw)}},
+		})
+		return
+	}
+	if s.channels == nil {
+		toolError("channel reply is unavailable")
+		return
 	}
 	switch call.Name {
 	case "channel_reply":

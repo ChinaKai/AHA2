@@ -1176,7 +1176,7 @@ func petToolAllowed(assistant domain.OwnerAssistant, name string) bool {
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageKnowledge || assistant.PetAllowCreateTasks
 	case "aha_submit_knowledge", "aha_create_skill", "aha_update_skill", "aha_delete_skill", "aha_delete_knowledge", "aha_prompt_template_detail", "aha_update_prompt_template":
 		return assistant.PetAllowManageKnowledge
-	case "aha_list_channels", "aha_channel_detail", "aha_list_channel_destinations", "aha_channel_contacts":
+	case "aha_list_channels", "aha_channel_detail", "aha_list_channel_destinations", "aha_channel_contacts", ChannelDocumentToolName:
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageChannels
 	case "aha_send_channel_message", "aha_set_channel_enabled", "aha_reset_channel_binding", "aha_archive_channel", "aha_purge_channel":
 		return assistant.PetAllowManageChannels
@@ -1220,6 +1220,7 @@ func isAhaPetTool(name string) bool {
 
 func ahaPetTools() []gateway.ChatTool {
 	return []gateway.ChatTool{
+		ChannelDocumentTool(),
 		{Name: "aha_overview", Description: "只读查看 AHA2 项目、任务、渠道的汇总和需要关注的任务", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},

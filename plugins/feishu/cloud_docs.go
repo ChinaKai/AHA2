@@ -8,9 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ChinaKai/AHA2/plugins/feishu/cloudread"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
-	larkdocx "github.com/larksuite/oapi-sdk-go/v3/service/docx/v1"
-	larkwiki "github.com/larksuite/oapi-sdk-go/v3/service/wiki/v2"
 )
 
 const (
@@ -19,7 +18,7 @@ const (
 	maxCloudDocumentRunes = 24000
 )
 
-var inboundCloudDocumentLink = regexp.MustCompile(`https?://([A-Za-z0-9.-]+)/(wiki|docx)/([A-Za-z0-9_-]+)(?:[?#][^\s<>()\[\]]*)?`)
+var inboundCloudDocumentLink = regexp.MustCompile(`https?://([A-Za-z0-9.-]+)/(wiki|docx)/(` + cloudread.TokenPattern + `)(?:[?#][^\s<>()\[\]]*)?`)
 
 type cloudDocumentLink struct {
 	kind  string
@@ -82,7 +81,7 @@ func inboundCloudDocumentLinks(content string) []cloudDocumentLink {
 			break
 		}
 		host := strings.ToLower(strings.TrimSpace(match[1]))
-		if !isFeishuCloudDocumentHost(host) {
+		if !cloudread.IsDocumentSubdomain(host) {
 			continue
 		}
 		kind := strings.ToLower(strings.TrimSpace(match[2]))
@@ -97,61 +96,12 @@ func inboundCloudDocumentLinks(content string) []cloudDocumentLink {
 	return links
 }
 
-func isFeishuCloudDocumentHost(host string) bool {
-	for _, suffix := range []string{".feishu.cn", ".larksuite.com", ".larkoffice.com"} {
-		if strings.HasSuffix(host, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
 func (reader larkCloudDocumentReader) Read(ctx context.Context, link cloudDocumentLink) (string, string, error) {
 	if reader.client == nil {
 		return "", "", errors.New("cloud_doc_client_missing")
 	}
-	title := ""
-	documentID := link.token
-	documentType := link.kind
-	if link.kind == "wiki" {
-		response, err := reader.client.Wiki.V2.Space.GetNode(
-			ctx,
-			larkwiki.NewGetNodeSpaceReqBuilder().Token(link.token).ObjType("wiki").Build(),
-		)
-		if err != nil {
-			return "", "", errors.New("cloud_doc_transport_failed")
-		}
-		if !response.Success() {
-			return "", "", fmt.Errorf("cloud_doc_provider_%d", response.Code)
-		}
-		if response.Data == nil || response.Data.Node == nil {
-			return "", "", errors.New("cloud_doc_node_missing")
-		}
-		node := response.Data.Node
-		documentID = optionalString(node.ObjToken)
-		documentType = strings.ToLower(optionalString(node.ObjType))
-		title = optionalString(node.Title)
-	}
-	if documentID == "" {
-		return "", "", errors.New("cloud_doc_token_missing")
-	}
-	if documentType != "docx" {
-		return "", "", errors.New("cloud_doc_type_unsupported")
-	}
-	response, err := reader.client.Docx.V1.Document.RawContent(
-		ctx,
-		larkdocx.NewRawContentDocumentReqBuilder().DocumentId(documentID).Build(),
-	)
-	if err != nil {
-		return "", "", errors.New("cloud_doc_transport_failed")
-	}
-	if !response.Success() {
-		return "", "", fmt.Errorf("cloud_doc_provider_%d", response.Code)
-	}
-	if response.Data == nil || response.Data.Content == nil {
-		return "", "", errors.New("cloud_doc_content_missing")
-	}
-	return title, strings.TrimSpace(*response.Data.Content), nil
+	return cloudread.FromServices(reader.client.Wiki.V2, reader.client.Docx.V1).
+		ReadForInbound(ctx, cloudread.Link{Kind: link.kind, Token: link.token})
 }
 
 func truncateCloudDocumentRunes(content string, limit int) string {
