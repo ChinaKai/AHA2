@@ -224,6 +224,8 @@ type agyTurn struct {
 	activity     chan string
 	contextUsed  int64
 	contextSize  int64
+	tools        map[string]*agyToolActivity
+	toolOrder    []string
 }
 
 func (turn *agyTurn) configure(ctx context.Context, session agySessionState, mode, model string) error {
@@ -285,6 +287,17 @@ func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time
 	result := Result{Reply: strings.TrimSpace(turn.reply.String()), ProviderSessionID: turn.sessionID}
 	if err == nil {
 		turn.emitUsage(response.Usage)
+		// agy 1.5.20 can finish with end_turn after a tool call without ever
+		// sending an agent_message_chunk (for example when a permission is
+		// denied). The tools already ran, so a silent normal finish must not
+		// discard their outcome as a failed Turn. Turns with no text and no
+		// tool activity still fail below.
+		if response.StopReason == "end_turn" && result.Reply == "" {
+			if summary := turn.toolActivitySummary(); summary != "" {
+				result.Reply = summary
+				turn.sendEvent("agent_message", map[string]any{"text": summary})
+			}
+		}
 		err = agyStopError(response.StopReason, result.Reply)
 	}
 	if err != nil {

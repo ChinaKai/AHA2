@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -12,17 +13,19 @@ type agyPromptResult struct {
 	Usage      map[string]json.RawMessage `json:"usage"`
 }
 
+type agyUpdatePayload struct {
+	Type    string          `json:"sessionUpdate"`
+	Used    int64           `json:"used"`
+	Size    int64           `json:"size"`
+	Name    string          `json:"name"`
+	ID      string          `json:"toolCallId"`
+	Status  string          `json:"status"`
+	Content json.RawMessage `json:"content"`
+}
+
 type agyUpdate struct {
-	SessionID string `json:"sessionId"`
-	Update    struct {
-		Type    string          `json:"sessionUpdate"`
-		Used    int64           `json:"used"`
-		Size    int64           `json:"size"`
-		Name    string          `json:"name"`
-		ID      string          `json:"toolCallId"`
-		Status  string          `json:"status"`
-		Content json.RawMessage `json:"content"`
-	} `json:"update"`
+	SessionID string           `json:"sessionId"`
+	Update    agyUpdatePayload `json:"update"`
 }
 
 func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) error {
@@ -67,6 +70,7 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 		turn.contextUsed, turn.contextSize = update.Used, update.Size
 		turn.emitUsage(nil)
 	case "tool_call", "tool_call_update":
+		turn.recordTool(update)
 		eventType := "agent_command_started"
 		if update.Type == "tool_call_update" {
 			if update.Status != "completed" && update.Status != "failed" {
@@ -82,6 +86,92 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 		})
 	}
 	return nil
+}
+
+// agyToolActivity keeps the last name and status seen for one toolCallId so a
+// silent end_turn can still report what the Turn actually did.
+type agyToolActivity struct {
+	name   string
+	status string
+}
+
+func (turn *agyTurn) recordTool(update agyUpdatePayload) {
+	id := update.ID
+	if id == "" {
+		return
+	}
+	if turn.tools == nil {
+		turn.tools = make(map[string]*agyToolActivity)
+	}
+	tool := turn.tools[id]
+	if tool == nil {
+		tool = &agyToolActivity{}
+		turn.tools[id] = tool
+		turn.toolOrder = append(turn.toolOrder, id)
+	}
+	if update.Name != "" {
+		tool.name = turn.redact(update.Name)
+	}
+	if update.Status != "" {
+		tool.status = turn.redact(update.Status)
+	}
+}
+
+// toolActivitySummary describes the tool calls seen in this Turn. It returns an
+// empty string when no tool ran, which keeps an empty end_turn a failure.
+func (turn *agyTurn) toolActivitySummary() string {
+	if len(turn.toolOrder) == 0 {
+		return ""
+	}
+	type counts struct {
+		total, completed, failed, other int
+	}
+	order := make([]string, 0, len(turn.toolOrder))
+	byName := make(map[string]*counts)
+	for _, id := range turn.toolOrder {
+		tool := turn.tools[id]
+		if tool == nil {
+			continue
+		}
+		name := tool.name
+		if name == "" {
+			name = "未知工具"
+		}
+		entry := byName[name]
+		if entry == nil {
+			entry = &counts{}
+			byName[name] = entry
+			order = append(order, name)
+		}
+		entry.total++
+		switch tool.status {
+		case "completed":
+			entry.completed++
+		case "failed":
+			entry.failed++
+		default:
+			entry.other++
+		}
+	}
+	if len(order) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(order))
+	for _, name := range order {
+		entry := byName[name]
+		status := make([]string, 0, 3)
+		if entry.completed > 0 {
+			status = append(status, fmt.Sprintf("完成 %d", entry.completed))
+		}
+		if entry.failed > 0 {
+			status = append(status, fmt.Sprintf("失败 %d", entry.failed))
+		}
+		if entry.other > 0 {
+			status = append(status, fmt.Sprintf("未完成 %d", entry.other))
+		}
+		parts = append(parts, fmt.Sprintf("%s %d 次（%s）", name, entry.total, strings.Join(status, "、")))
+	}
+	return fmt.Sprintf("agy 本轮以 end_turn 正常结束，但没有返回最终文本。工具调用：%s。请查看工具结果和工作区变更。", strings.Join(parts, "、"))
 }
 
 func (turn *agyTurn) emitUsage(tokens map[string]json.RawMessage) {

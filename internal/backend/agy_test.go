@@ -297,6 +297,92 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 	}
 }
 
+func TestAgyACPToolOnlyEndTurn(t *testing.T) {
+	run := func(t *testing.T, toolOnly bool) (Result, error, []Event) {
+		t.Helper()
+		runner := &agyTestRunner{run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+			var promptID json.RawMessage
+			for line := range command.Input {
+				var message agyWireMessage
+				if err := json.Unmarshal([]byte(line), &message); err != nil {
+					return workspace.Result{}, err
+				}
+				update := func(kind string, data map[string]any) {
+					data["sessionUpdate"] = kind
+					agyTestEncode(t, onLine, agyRPCMessage{Method: "session/update", Params: map[string]any{"sessionId": "s1", "update": data}})
+				}
+				var result any
+				switch message.Method {
+				case "initialize":
+					result = map[string]any{"protocolVersion": 1}
+				case "session/new":
+					result = map[string]any{
+						"sessionId": "s1",
+						"modes":     map[string]any{"availableModes": []map[string]string{{"id": "default"}}},
+					}
+				case "session/set_mode":
+					result = map[string]any{}
+				case "session/prompt":
+					promptID = message.ID
+					if toolOnly {
+						update("tool_call", map[string]any{"toolCallId": "call-1", "name": "write_file", "status": "in_progress"})
+						update("tool_call_update", map[string]any{"toolCallId": "call-1", "name": "write_file", "status": "pending"})
+						update("tool_call_update", map[string]any{"toolCallId": "call-1", "name": "write_file", "status": "completed"})
+						update("tool_call", map[string]any{"toolCallId": "call-2", "name": "run_command", "status": "in_progress"})
+						update("tool_call_update", map[string]any{"toolCallId": "call-2", "name": "run_command", "status": "failed"})
+					}
+					// agy emits no agent_message_chunk before this response.
+					agyTestEncode(t, onLine, agyRPCMessage{ID: promptID, Result: map[string]string{"stopReason": "end_turn"}})
+					continue
+				default:
+					t.Errorf("unhandled method %s", message.Method)
+				}
+				agyTestEncode(t, onLine, agyRPCMessage{ID: message.ID, Result: result})
+			}
+			return workspace.Result{}, nil
+		}}
+		var events []Event
+		result, err := (Agy{}).Execute(context.Background(), Request{
+			Runner: runner, WorkDir: "/task", AgyWorkspaceRoot: "/task",
+			Filesystem: "workspace-write", Approval: "never",
+		}, func(event Event) {
+			events = append(events, event)
+		})
+		return result, err, events
+	}
+
+	t.Run("tools_run", func(t *testing.T) {
+		result, err, events := run(t, true)
+		if err != nil || result.ExitCode != 0 {
+			t.Fatalf("tool-only end_turn was treated as a failure: result=%+v err=%v", result, err)
+		}
+		for _, want := range []string{"end_turn", "没有返回最终文本", "write_file 1 次（完成 1）", "run_command 1 次（失败 1）"} {
+			if !strings.Contains(result.Reply, want) {
+				t.Errorf("tool summary %q is missing %q", result.Reply, want)
+			}
+		}
+		var agentMessages int
+		for _, event := range events {
+			if event.Type == "agent_message" {
+				agentMessages++
+				if event.Data["text"] != result.Reply {
+					t.Errorf("agent_message = %v, want the tool summary", event.Data["text"])
+				}
+			}
+		}
+		if agentMessages != 1 {
+			t.Errorf("agent_message events = %d, want exactly the synthesized summary", agentMessages)
+		}
+	})
+
+	t.Run("no_tools", func(t *testing.T) {
+		result, err, _ := run(t, false)
+		if err == nil || !strings.Contains(err.Error(), "agy returned no agent message") || result.ExitCode != 1 {
+			t.Fatalf("empty end_turn should still fail: result=%+v err=%v", result, err)
+		}
+	})
+}
+
 func TestAgyACPRejectsMismatchedLoadedSession(t *testing.T) {
 	runner := &agyTestRunner{run: func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 		for line := range command.Input {
@@ -367,6 +453,12 @@ func TestAgyACPErrorMapping(t *testing.T) {
 		if agyStopError(reason, "partial reply") == nil {
 			t.Errorf("stop reason %q was treated as success", reason)
 		}
+	}
+	if err := agyStopError("end_turn", ""); err == nil || !strings.Contains(err.Error(), "no agent message") {
+		t.Errorf("empty end_turn error = %v", err)
+	}
+	if err := agyStopError("end_turn", "reply"); err != nil {
+		t.Errorf("end_turn with text failed: %v", err)
 	}
 }
 

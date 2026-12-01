@@ -233,6 +233,51 @@ func TestAgyRealACP(t *testing.T) {
 		}
 		checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
 	})
+	t.Run("tool_only_end", func(t *testing.T) {
+		request := request
+		request.Filesystem = "workspace-write"
+		// The native write into the Workspace root is allowed; the shell command
+		// is denied by AHA's permission policy. agy 1.5.20 then finishes with
+		// end_turn without an agent_message_chunk, which used to fail the Turn
+		// and discard the write.
+		target := filepath.Join(root, "tool-only.txt")
+		t.Cleanup(func() {
+			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Error(err)
+			}
+		})
+		request.Prompt = fmt.Sprintf("Use the native write_file tool to create %q with exactly one line: ACP_TOOL_ONLY_848. Then use the run_command tool to run `git status --short`. If that command is denied, end the turn immediately and do not send any final assistant text. Do not modify any other file.", target)
+		var sawFailedCommand, sawSummary bool
+		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
+			switch event.Type {
+			case "agent_command_finished":
+				if event.Data["tool_name"] == "run_command" && event.Data["status"] == "failed" {
+					sawFailedCommand = true
+				}
+			case "agent_message":
+				if text, _ := event.Data["text"].(string); strings.Contains(text, "没有返回最终文本") {
+					sawSummary = true
+				}
+			}
+		})
+		if err != nil || result.ExitCode != 0 {
+			t.Fatalf("tool-only end_turn failed: result=%+v err=%v", result, err)
+		}
+		for _, want := range []string{"end_turn", "没有返回最终文本", "write_file 1 次（完成 1）", "run_command 1 次（失败 1）"} {
+			if !strings.Contains(result.Reply, want) {
+				t.Fatalf("tool summary %q is missing %q", result.Reply, want)
+			}
+		}
+		if !sawFailedCommand || !sawSummary {
+			t.Fatalf("failed command event=%v, summary event=%v", sawFailedCommand, sawSummary)
+		}
+		output, err := os.ReadFile(target)
+		if err != nil || strings.TrimSpace(string(output)) != "ACP_TOOL_ONLY_848" {
+			t.Fatalf("tool-only write is missing: %q, %v", output, err)
+		}
+		checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
+	})
+
 	t.Run("outside_write_rejected", func(t *testing.T) {
 		request := request
 		request.Filesystem = "workspace-write"

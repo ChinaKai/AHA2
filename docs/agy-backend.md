@@ -62,6 +62,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 - agy 会把 MCP 工具名扁平化。服务名把 `-` 归一成 `_` 后，若两个命名空间相同，或其中一个加 `_` 后是另一个的前缀，agy Turn 会在注册时失败。普通 Main Turn 默认注入的 `aha2_collab`、`aha2_core`、`aha2_knowledge`、`aha2_workspace` 互不冲突。协作方式、知识开关和工作区绑定会影响实际列表。
 - `plan` 和 `default` 都按 AHA 提供的工具许可名单放行 MCP，端点继续独立检查权限。默认绑定工作区的可写 Main Turn 可使用 `workspace_process_start` 和 `workspace_process_stop`。只读 Task、只读权限快照和只读工作区没有这两项工作区写工具。托管进程启动会检查 cwd，进程本身继承宿主权限。原生 `write_file` 的路径限制只覆盖 ACP 文件审批。已授权的 MCP 工具可在自己的服务能力范围内执行命令或产生副作用。
 - AHA 在取消或超时时先向活跃会话发送 `session/cancel`，随后关掉 stdin，需要时终止进程树。ACP 原始流和 stderr 不进入 AHA 日志。CLI 的 ACP 日志参数指向 `/dev/null`。CLI 自身仍会写运行日志和会话数据。
+- agy 1.5.20 在工具权限被拒绝后可能以 `end_turn` 正常结束，却不发送任何 `agent_message_chunk`。AHA 不再把这种情况直接判为失败：只要本轮有工具调用记录，就用工具名和最终状态生成一条简短摘要作为 Turn 结果，例如 `write_file 完成`、`run_command 失败`，已经执行的写入不会因为缺少最终文本而丢失。既没有文本、也没有任何工具调用的 `end_turn` 仍会失败；`cancelled`、`max_tokens`、`max_turn_requests`、`refusal` 等停止原因的语义不变。
 
 ## 验证
 
@@ -83,10 +84,10 @@ AHA2_TEST_AGY=1 go test ./internal/workspace -run '^TestDetectAgyReal$' -count=1
 AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^proxy_resume_cancel$' -count=1 -v
 ```
 
-同一测试验证 `workspace-write` 的 Workspace 内写入、根外拒绝，以及 `danger-full-access` 的根外写入。
+同一测试验证 `workspace-write` 的 Workspace 内写入、根外拒绝、`danger-full-access` 的根外写入，以及权限被拒后只有工具、没有最终文本的 `end_turn` 仍返回可读的 Turn 结果。
 
 ```bash
-AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^(worktree_workspace_root_write|outside_write_rejected|full_access_outside_workspace|inplace_write)$' -count=1 -v
+AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^(worktree_workspace_root_write|outside_write_rejected|full_access_outside_workspace|inplace_write|tool_only_end)$' -count=1 -v
 ```
 
 设置 `AHA2_TEST_AGY_SSH=1` 可在同一台宿主上用临时 OpenSSH daemon 和测试密钥验证真实 agy 经 SSH runner 在两种 Task 隔离模式下执行原生写入。worktree 用例还覆盖 Node stdio MCP 隧道。测试需要 `sshd`、`ssh-keygen`、Node 和可启动测试 daemon 的用户权限。
