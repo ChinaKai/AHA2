@@ -176,7 +176,7 @@ func toolError(ctx context.Context, err error) error {
 			return Error{"channel_doc_scope_denied", "请为所选渠道实例扫码授权 cloud_docs_read"}
 		case response.code == 131006 || response.code == 1770032 || response.code == 91403:
 			return resourcePermissionError()
-		case response.code == 131005 || response.code == 1770002 || response.code == 91402:
+		case response.code == 131005 || response.code == 1770002 || response.code == 1770003 || response.code == 91402:
 			return Error{"channel_doc_not_found", "飞书返回文档或知识库节点不存在"}
 		case response.status == http.StatusForbidden || response.status == http.StatusNotFound:
 			return resourcePermissionError()

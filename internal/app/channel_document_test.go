@@ -64,7 +64,7 @@ func TestChannelDocumentInstanceSelection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = service.readChannelDocument(ctx, task.ID, boundID, raw)
+		_, err = service.readChannelDocument(ctx, task.ID, channelDocumentAccess{boundID: boundID, crossInstance: true}, raw)
 		if err == nil || !strings.HasPrefix(err.Error(), wantError+":") || !slices.Equal(secrets.reads, wantRefs) {
 			t.Fatalf("bound=%q explicit=%q: error=%v credential refs=%v, want %s %v", boundID, explicitID, err, secrets.reads, wantError, wantRefs)
 		}

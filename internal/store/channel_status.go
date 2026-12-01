@@ -246,27 +246,20 @@ func (s *Store) ChannelContextForReceipt(
 }
 
 func (s *Store) HasActiveTaskGroupRoute(ctx context.Context, taskID string) (bool, error) {
-	id, err := s.activeTaskRouteInstanceID(ctx, taskID, domain.ChannelEndpointGroupDigitalHuman)
-	return id != "", err
+	return s.hasActiveTaskRoute(ctx, taskID, domain.ChannelEndpointGroupDigitalHuman)
 }
 
-// HasActiveChannelTaskRoute reports whether a private assistant or group
-// conversation is currently routed to the Task.
+// HasActiveChannelTaskRoute reports whether the Task is currently routed by a
+// private assistant or group conversation in task_route mode. Both route modes
+// have no automatic reply mirror and use the narrow channel MCP instead.
 func (s *Store) HasActiveChannelTaskRoute(ctx context.Context, taskID string) (bool, error) {
-	id, err := s.ActiveChannelTaskRouteInstanceID(ctx, taskID)
-	return id != "", err
-}
-
-// ActiveChannelTaskRouteInstanceID returns the instance of the Task's active
-// private or group route, or an empty ID when there is no such route.
-func (s *Store) ActiveChannelTaskRouteInstanceID(ctx context.Context, taskID string) (string, error) {
-	return s.activeTaskRouteInstanceID(ctx, taskID,
+	return s.hasActiveTaskRoute(ctx, taskID,
 		domain.ChannelEndpointGroupDigitalHuman, domain.ChannelEndpointAssistantDM)
 }
 
-func (s *Store) activeTaskRouteInstanceID(ctx context.Context, taskID string, endpointKinds ...string) (string, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return "", nil
+func (s *Store) hasActiveTaskRoute(ctx context.Context, taskID string, endpointKinds ...string) (bool, error) {
+	if strings.TrimSpace(taskID) == "" || len(endpointKinds) == 0 {
+		return false, nil
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(endpointKinds)), ",")
 	args := make([]any, 0, len(endpointKinds)+1)
@@ -274,19 +267,18 @@ func (s *Store) activeTaskRouteInstanceID(ctx context.Context, taskID string, en
 	for _, kind := range endpointKinds {
 		args = append(args, kind)
 	}
-	var instanceID string
+	var active bool
 	err := s.db.QueryRowContext(ctx, `
-		SELECT route.instance_id
-		FROM channel_task_routes route
-		JOIN channel_conversations conversation ON conversation.id=route.conversation_id
-		JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
-		WHERE route.target_task_id=? AND route.state='active'
-		  AND conversation.status='active'
-		  AND endpoint.kind IN (`+placeholders+`)`, args...).Scan(&instanceID)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	return instanceID, err
+		SELECT EXISTS(
+			SELECT 1
+			FROM channel_task_routes route
+			JOIN channel_conversations conversation ON conversation.id=route.conversation_id
+			JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
+			WHERE route.target_task_id=? AND route.state='active'
+			  AND conversation.status='active'
+			  AND endpoint.kind IN (`+placeholders+`)
+		)`, args...).Scan(&active)
+	return active, err
 }
 
 func channelStatusReasonTextTx(ctx context.Context, tx *sql.Tx, taskID, receiptID string) (string, error) {

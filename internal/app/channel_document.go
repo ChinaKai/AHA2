@@ -65,7 +65,7 @@ func ChannelDocumentTool() gateway.ChatTool {
 				"url":                 map[string]any{"type": "string", "description": "飞书 wiki 或 docx 链接，可带查询参数"},
 				"token":               map[string]any{"type": "string", "description": "备选飞书文档标识，与 kind 搭配"},
 				"kind":                map[string]any{"type": "string", "enum": []string{"wiki", "docx"}},
-				"channel_instance_id": map[string]any{"type": "string", "description": "可选渠道实例 ID。省略时优先使用当前 Task 绑定的实例"},
+				"channel_instance_id": map[string]any{"type": "string", "description": "可选渠道实例 ID。省略时优先使用 Task 绑定的实例。渠道来源的 Turn 只能使用自身路由实例"},
 			},
 			"oneOf": []map[string]any{
 				{"required": []string{"url"}, "not": map[string]any{"anyOf": []map[string]any{{"required": []string{"token"}}, {"required": []string{"kind"}}}}},
@@ -76,58 +76,70 @@ func ChannelDocumentTool() gateway.ChatTool {
 	}
 }
 
-func (s *Service) channelDocumentRoute(ctx context.Context, task domain.Task, agentID string) string {
-	if agentID != "main" || task.ID == petTaskID || task.ProjectID == petProjectID {
-		return ""
+func ordinaryChannelDocumentAgent(task domain.Task, agentID string) bool {
+	return agentID == "main" && task.ID != petTaskID && task.ProjectID != petProjectID
+}
+
+func (s *Service) channelDocumentRoute(ctx context.Context, task domain.Task, agentID string) bool {
+	if !ordinaryChannelDocumentAgent(task, agentID) {
+		return false
 	}
-	instanceID, _ := s.store.ActiveChannelTaskRouteInstanceID(ctx, task.ID)
-	return instanceID
+	binding, err := s.store.ChannelDocumentRoute(ctx, task.ID)
+	return err == nil && binding.InstanceID != ""
+}
+
+type channelDocumentAccess struct {
+	boundID       string
+	crossInstance bool
+}
+
+func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallContext, pet bool) (channelDocumentAccess, bool) {
+	if pet {
+		if call.Task.ID != petTaskID || call.Task.ProjectID != petProjectID || call.Turn.AgentID != "main" {
+			return channelDocumentAccess{}, false
+		}
+		if _, err := s.petChannelReadable(ctx); err != nil {
+			return channelDocumentAccess{}, false
+		}
+	} else if !ordinaryChannelDocumentAgent(call.Task, call.Turn.AgentID) {
+		return channelDocumentAccess{}, false
+	}
+	binding, err := s.store.ChannelDocumentRoute(ctx, call.Task.ID)
+	if err != nil || (!pet && binding.InstanceID == "") {
+		return channelDocumentAccess{}, false
+	}
+	ownerOnly, err := s.store.ChannelDocumentTurnScope(ctx, call.Turn, binding)
+	if err != nil {
+		return channelDocumentAccess{}, false
+	}
+	return channelDocumentAccess{boundID: binding.InstanceID, crossInstance: ownerOnly || binding.InstanceID == ""}, true
 }
 
 func (s *Service) AgentChannelDocumentAllowed(ctx context.Context, call AgentCallContext) bool {
-	return s.channelDocumentRoute(ctx, call.Task, call.Turn.AgentID) != ""
-}
-
-func (s *Service) AgentReadChannelDocument(ctx context.Context, call AgentCallContext, args json.RawMessage) (ChannelDocument, error) {
-	instanceID := s.channelDocumentRoute(ctx, call.Task, call.Turn.AgentID)
-	if instanceID == "" {
-		s.auditChannelDocument(ctx, call.Task.ID, "", "", "channel_doc_forbidden")
-		return ChannelDocument{}, ErrAgentCallForbidden
-	}
-	return s.readChannelDocument(ctx, call.Task.ID, instanceID, args)
-}
-
-func (s *Service) petChannelDocumentAccess(ctx context.Context, call AgentCallContext) (string, bool) {
-	if call.Task.ID != petTaskID || call.Task.ProjectID != petProjectID || call.Turn.AgentID != "main" {
-		return "", false
-	}
-	if _, err := s.petChannelReadable(ctx); err != nil {
-		return "", false
-	}
-	instanceID, err := s.store.ActiveChannelTaskRouteInstanceID(ctx, call.Task.ID)
-	if err != nil {
-		return "", false
-	}
-	// A host Turn without a Task route cannot acquire owner-wide document access.
-	if instanceID == "" && call.Turn.InboxBatchID != "" {
-		routed, err := s.store.InboxBatchHasChannelContext(ctx, call.Turn.InboxBatchID)
-		return "", err == nil && !routed
-	}
-	return instanceID, true
-}
-
-func (s *Service) PetChannelDocumentTurnAllowed(ctx context.Context, call AgentCallContext) bool {
-	_, allowed := s.petChannelDocumentAccess(ctx, call)
+	_, allowed := s.channelDocumentTurnAccess(ctx, call, false)
 	return allowed
 }
 
+func (s *Service) PetChannelDocumentTurnAllowed(ctx context.Context, call AgentCallContext) bool {
+	_, allowed := s.channelDocumentTurnAccess(ctx, call, true)
+	return allowed
+}
+
+func (s *Service) AgentReadChannelDocument(ctx context.Context, call AgentCallContext, args json.RawMessage) (ChannelDocument, error) {
+	return s.readChannelDocumentForTurn(ctx, call, false, args)
+}
+
 func (s *Service) AgentReadPetChannelDocument(ctx context.Context, call AgentCallContext, args json.RawMessage) (ChannelDocument, error) {
-	instanceID, allowed := s.petChannelDocumentAccess(ctx, call)
+	return s.readChannelDocumentForTurn(ctx, call, true, args)
+}
+
+func (s *Service) readChannelDocumentForTurn(ctx context.Context, call AgentCallContext, pet bool, args json.RawMessage) (ChannelDocument, error) {
+	access, allowed := s.channelDocumentTurnAccess(ctx, call, pet)
 	if !allowed {
 		s.auditChannelDocument(ctx, call.Task.ID, "", "", "channel_doc_forbidden")
 		return ChannelDocument{}, ErrAgentCallForbidden
 	}
-	return s.readChannelDocument(ctx, call.Task.ID, instanceID, args)
+	return s.readChannelDocument(ctx, call.Task.ID, access, args)
 }
 
 type channelDocumentError struct {
@@ -151,7 +163,7 @@ func (s *Service) auditChannelDocument(ctx context.Context, taskID, instanceID, 
 	}, s.now().UTC().Format(time.RFC3339Nano))
 }
 
-func (s *Service) readChannelDocument(ctx context.Context, taskID, boundID string, args json.RawMessage) (_ ChannelDocument, err error) {
+func (s *Service) readChannelDocument(ctx context.Context, taskID string, access channelDocumentAccess, args json.RawMessage) (_ ChannelDocument, err error) {
 	var instance domain.ChannelInstance
 	var provider string
 	defer func() {
@@ -177,7 +189,10 @@ func (s *Service) readChannelDocument(ctx context.Context, taskID, boundID strin
 
 	selectedID := strings.TrimSpace(input.InstanceID)
 	if selectedID == "" {
-		selectedID = boundID
+		selectedID = access.boundID
+	} else if !access.crossInstance && selectedID != access.boundID {
+		instance.ID = access.boundID
+		return ChannelDocument{}, channelDocumentError{"channel_doc_instance_forbidden", "当前 Turn 只能读取已绑定渠道实例有权访问的文档"}
 	}
 	if selectedID != "" {
 		item, lookupErr := s.store.ChannelInstance(ctx, selectedID)

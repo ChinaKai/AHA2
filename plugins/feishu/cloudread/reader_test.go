@@ -119,6 +119,7 @@ func TestReadDocumentErrors(t *testing.T) {
 		{"wiki authorization", "wiki", `{"code":131006,"msg":"upstream-secret"}`, "channel_doc_resource_denied", http.StatusBadRequest},
 		{"docx authorization", "docx", `{"code":1770032}`, "channel_doc_resource_denied", http.StatusOK},
 		{"concealed resource", "docx", "upstream-secret", "channel_doc_resource_denied", http.StatusNotFound},
+		{"deleted docx", "docx", `{"code":1770003}`, "channel_doc_not_found", http.StatusBadRequest},
 		{"known missing resource", "docx", `{"code":1770002}`, "channel_doc_not_found", http.StatusNotFound},
 		{"missing wiki node", "wiki", `{"code":131005}`, "channel_doc_not_found", http.StatusBadRequest},
 		{"wiki spreadsheet", "wiki", `{"code":0,"data":{"node":{"obj_type":"sheet","obj_token":"sheet-id"}}}`, "channel_doc_unsupported_type", http.StatusOK},

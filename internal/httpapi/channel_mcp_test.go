@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -107,7 +110,8 @@ func TestAgentChannelMCPRequiresCapabilityAndExposesOnlyTwoTools(t *testing.T) {
 func TestChannelDocumentMCPDispatch(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	task := createHardwareAPITask(t, h.database)
-	turn := createCoreTurn(t, h.database, task, "main", "")
+	turn := createCoreTurn(t, h.database, task, "main", "batch-document-web")
+	seedKnowledgeMCPInbox(t, h.dbPath, task, turn, "plain")
 	token := h.issue(task.ID, turn.AgentID, turn.ID)
 	url := h.server.URL + "/api/v1/agent/channel/mcp"
 	args := map[string]any{"url": "https://example.feishu.cn/wiki/mock-token"}
@@ -128,6 +132,24 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 	// This real route belongs to the test provider, so passing the gate must
 	// reach provider selection, and must not touch the network.
 	check(token, true, "channel_doc_unsupported_provider")
+	route, other := alternateDocumentInstance(t, h, task)
+	args["channel_instance_id"] = other.InstanceID
+	check(token, true, "channel_doc_unsupported_provider") // Owner's Web input can select another owned instance.
+
+	// A live group message confines even a Turn with Owner input to its route.
+	seedDocumentChannelInbox(t, h, task, turn, route, true)
+	check(token, true, "channel_doc_instance_forbidden")
+	args["channel_instance_id"] = route.InstanceID
+	check(token, true, "channel_doc_unsupported_provider")
+	delete(args, "channel_instance_id")
+	check(token, true, "channel_doc_unsupported_provider")
+
+	// Rebinding cannot send the new instance's credentials to a Turn with
+	// provenance from the old conversation, even when both are the same owner.
+	if _, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, other.InstanceID, other.ID, task.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	check(token, false, app.ErrAgentCallForbidden.Error())
 	retireCoreTurn(t, h.database, turn)
 	sub := createCoreTurn(t, h.database, task, "sub-001", "")
 	check(h.issue(task.ID, sub.AgentID, sub.ID), false, app.ErrAgentCallForbidden.Error())
@@ -138,7 +160,8 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	base := createHardwareAPITask(t, h.database)
 	pet := createPetDomainHTTPTask(t, h, base)
-	turn := createCoreTurn(t, h.database, pet, "main", "")
+	turn := createCoreTurn(t, h.database, pet, "main", "batch-pet-document")
+	seedKnowledgeMCPInbox(t, h.dbPath, pet, turn, "plain")
 	token := h.issue(pet.ID, turn.AgentID, turn.ID)
 	url := h.server.URL + "/api/v1/pet/mcp"
 	args := map[string]any{"url": "https://example.feishu.cn/wiki/mock-token"}
@@ -155,6 +178,26 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 	call = coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, args)
 	if !call.IsError || !strings.HasPrefix(call.Text, "channel_doc_unsupported_provider:") {
 		t.Fatalf("bound pet did not use its binding: %#v", call)
+	}
+	route, other := alternateDocumentInstance(t, h, pet)
+	seedDocumentChannelInbox(t, h, pet, turn, route, false)
+	args["channel_instance_id"] = other.InstanceID
+	call = coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, args)
+	if !call.IsError || !strings.HasPrefix(call.Text, "channel_doc_instance_forbidden:") {
+		t.Fatalf("channel-sourced pet Turn selected another instance: %#v", call)
+	}
+	delete(args, "channel_instance_id")
+	// An inconsistent active route cannot turn into the pet's unbound
+	// fallback, even if a second ready instance belongs to the same owner.
+	if _, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, other.InstanceID, route.ConversationID, pet.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	call = coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, args)
+	if call.Status != http.StatusForbidden {
+		t.Fatalf("mismatched route used another instance: %#v", call)
+	}
+	if _, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, route.InstanceID, route.ConversationID, pet.ID, time.Now()); err != nil {
+		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	assistant, err := h.database.EnsureOwnerAssistant(h.ctx, now)
@@ -178,5 +221,63 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 	call = coreMCPCallTool(t, url, h.issue(base.ID, foreign.AgentID, foreign.ID), app.ChannelDocumentToolName, args)
 	if call.Status != http.StatusForbidden {
 		t.Fatalf("foreign capability entered pet dispatch: %#v", call)
+	}
+}
+
+func alternateDocumentInstance(t *testing.T, h *coreMCPHarness, task domain.Task) (domain.ChannelTaskRoute, domain.ChannelConversation) {
+	t.Helper()
+	route, err := h.database.ActiveChannelTaskRouteForTask(h.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := h.database.ChannelInstance(h.ctx, route.InstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	instance.ID, instance.ProviderTenantID, instance.Name = domain.NewID("channel"), "other-tenant", "Other channel"
+	endpoint := domain.ChannelEndpoint{ID: domain.NewID("endpoint"), InstanceID: instance.ID,
+		Kind: domain.ChannelEndpointGroupDigitalHuman, Enabled: true, CreatedAt: now, UpdatedAt: now}
+	if err := h.database.CreateChannelInstance(h.ctx, instance, []domain.ChannelEndpoint{endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	conversation := domain.ChannelConversation{ID: domain.NewID("conversation"), InstanceID: instance.ID, EndpointID: endpoint.ID,
+		ScopeKeyVersion: 1, ScopeKey: "alternate", Status: "active", CreatedAt: now, UpdatedAt: now}
+	if err := h.database.CreateChannelConversation(h.ctx, conversation, domain.ChannelSession{ID: domain.NewID("session"),
+		ConversationID: conversation.ID, Generation: 1, Mode: "task_route", Status: "active", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	return route, conversation
+}
+
+func seedDocumentChannelInbox(t *testing.T, h *coreMCPHarness, task domain.Task, turn domain.Turn, route domain.ChannelTaskRoute, live bool) {
+	t.Helper()
+	db, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	payload, err := json.Marshal(map[string]any{
+		"channel_context": map[string]any{
+			"instance_id": route.InstanceID, "conversation_id": route.ConversationID,
+			"route": map[string]any{"mode": "task_route", "target_task_id": task.ID},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchID, deliveredTurn, status := turn.InboxBatchID, "", "claimed"
+	if live {
+		batchID, deliveredTurn, status = "", turn.ID, "delivered_in_turn"
+	}
+	_, err = db.ExecContext(h.ctx, `
+		INSERT INTO agent_inbox(
+			id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,message_id,
+			content,payload_json,status,batch_id,created_at,claimed_at,processed_at,delivered_turn_id
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		domain.NewID("inbox"), task.ID, turn.RoundID, turn.AgentID, "channel", "channel_group_message", "", turn.InputMessageID,
+		"fixture", string(payload), status, batchID, time.Now().UTC().Format(time.RFC3339Nano), "", "", deliveredTurn)
+	if err != nil {
+		t.Fatal(err)
 	}
 }

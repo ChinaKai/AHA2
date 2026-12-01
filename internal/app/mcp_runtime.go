@@ -528,7 +528,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	}
 	agentID = strings.TrimSpace(agentID)
 	topicWake := s.feishuTopicRoute(ctx, agentID, inboxBatchID) != ""
-	docRead := s.channelDocumentRoute(ctx, task, agentID) != ""
+	docRead := s.channelDocumentRoute(ctx, task, agentID)
 	if (topicWake || docRead) && !slices.ContainsFunc(servers, func(server backend.MCPServer) bool { return server.Name == channelMCPName }) {
 		servers = append(servers, channelMCPServer(agentAPIURL))
 	}
