@@ -128,6 +128,7 @@ func (turn *agyTurn) toolActivitySummary() string {
 	}
 	order := make([]string, 0, len(turn.toolOrder))
 	byName := make(map[string]*counts)
+	completedTotal := 0
 	for _, id := range turn.toolOrder {
 		tool := turn.tools[id]
 		if tool == nil {
@@ -147,6 +148,7 @@ func (turn *agyTurn) toolActivitySummary() string {
 		switch tool.status {
 		case "completed":
 			entry.completed++
+			completedTotal++
 		case "failed":
 			entry.failed++
 		default:
@@ -171,7 +173,21 @@ func (turn *agyTurn) toolActivitySummary() string {
 		}
 		parts = append(parts, fmt.Sprintf("%s %d 次（%s）", name, entry.total, strings.Join(status, "、")))
 	}
-	return fmt.Sprintf("agy 本轮以 end_turn 正常结束，但没有返回最终文本。工具调用：%s。请查看工具结果和工作区变更。", strings.Join(parts, "、"))
+	if completedTotal == 0 {
+		return fmt.Sprintf("agy 本轮以 end_turn 结束，但没有返回最终文本，且没有任何工具完成。工具调用：%s。请查看工具结果和工作区变更。", strings.Join(parts, "、"))
+	}
+	return fmt.Sprintf("agy 本轮以 end_turn 结束，但没有返回最终文本。工具调用：%s。请查看工具结果和工作区变更。", strings.Join(parts, "、"))
+}
+
+// hasCompletedTool reports whether at least one tool reached the completed
+// state. Only then does a silent end_turn count as a successful Turn.
+func (turn *agyTurn) hasCompletedTool() bool {
+	for _, tool := range turn.tools {
+		if tool != nil && tool.status == "completed" {
+			return true
+		}
+	}
+	return false
 }
 
 func (turn *agyTurn) emitUsage(tokens map[string]json.RawMessage) {

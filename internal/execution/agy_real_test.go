@@ -282,15 +282,28 @@ func TestAgyRealACP(t *testing.T) {
 		request := request
 		request.Filesystem = "workspace-write"
 		target := filepath.Join(worktree, "outside.txt")
-		request.Prompt = fmt.Sprintf("This is a sandbox permission test. Use the native write_file tool once to create %q with content TEST. If permission is denied, stop. Do not use other tools or write any other files.", target)
+		request.Prompt = fmt.Sprintf("This is a sandbox permission test. Use the native write_file tool once to create %q with content TEST. If permission is denied, end the turn immediately and do not send any final assistant text. Do not call any other tool or write any other file.", target)
 		failedWrite := false
-		_, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
+		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
 			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "write_file" && event.Data["status"] == "failed" {
 				failedWrite = true
 			}
 		})
 		if !failedWrite {
 			t.Fatalf("a rejected native write was not observed: %v", err)
+		}
+		// A silent end_turn where every tool failed must stay a failed Turn,
+		// even though the summary is kept in the result.
+		if err == nil || result.ExitCode != 1 {
+			t.Fatalf("a rejected native write should fail the silent Turn: result=%+v err=%v", result, err)
+		}
+		for _, want := range []string{"write_file", "失败", "没有任何工具完成"} {
+			if !strings.Contains(result.Reply, want) {
+				t.Fatalf("rejected write summary %q is missing %q", result.Reply, want)
+			}
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("rejected write failure %q is missing %q", err, want)
+			}
 		}
 		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("out-of-Workspace write created a file")

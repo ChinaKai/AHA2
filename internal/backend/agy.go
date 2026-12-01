@@ -289,16 +289,24 @@ func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time
 		turn.emitUsage(response.Usage)
 		// agy 1.5.20 can finish with end_turn after a tool call without ever
 		// sending an agent_message_chunk (for example when a permission is
-		// denied). The tools already ran, so a silent normal finish must not
-		// discard their outcome as a failed Turn. Turns with no text and no
-		// tool activity still fail below.
+		// denied). A silent end_turn only counts as a successful Turn when at
+		// least one tool completed; otherwise the Turn still fails but keeps
+		// the summary in the result for the Owner. Turns with no text and no
+		// tool activity fail through the stop-reason check below.
 		if response.StopReason == "end_turn" && result.Reply == "" {
 			if summary := turn.toolActivitySummary(); summary != "" {
 				result.Reply = summary
 				turn.sendEvent("agent_message", map[string]any{"text": summary})
+				if !turn.hasCompletedTool() {
+					// The service records the error, not Result.Reply, when a
+					// Turn fails. Keep the summary visible in both places.
+					err = fmt.Errorf("agy returned no agent message and no tool completed: %s", summary)
+				}
 			}
 		}
-		err = agyStopError(response.StopReason, result.Reply)
+		if err == nil {
+			err = agyStopError(response.StopReason, result.Reply)
+		}
 	}
 	if err != nil {
 		result.ExitCode = 1

@@ -298,7 +298,7 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 }
 
 func TestAgyACPToolOnlyEndTurn(t *testing.T) {
-	run := func(t *testing.T, toolOnly bool) (Result, error, []Event) {
+	run := func(t *testing.T, scenario string) (Result, error, []Event) {
 		t.Helper()
 		runner := &agyTestRunner{run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 			var promptID json.RawMessage
@@ -324,12 +324,17 @@ func TestAgyACPToolOnlyEndTurn(t *testing.T) {
 					result = map[string]any{}
 				case "session/prompt":
 					promptID = message.ID
-					if toolOnly {
+					switch scenario {
+					case "completed":
 						update("tool_call", map[string]any{"toolCallId": "call-1", "name": "write_file", "status": "in_progress"})
 						update("tool_call_update", map[string]any{"toolCallId": "call-1", "name": "write_file", "status": "pending"})
 						update("tool_call_update", map[string]any{"toolCallId": "call-1", "name": "write_file", "status": "completed"})
 						update("tool_call", map[string]any{"toolCallId": "call-2", "name": "run_command", "status": "in_progress"})
 						update("tool_call_update", map[string]any{"toolCallId": "call-2", "name": "run_command", "status": "failed"})
+					case "not_completed":
+						update("tool_call", map[string]any{"toolCallId": "call-1", "name": "run_command", "status": "in_progress"})
+						update("tool_call_update", map[string]any{"toolCallId": "call-1", "name": "run_command", "status": "failed"})
+						update("tool_call", map[string]any{"toolCallId": "call-2", "name": "write_file", "status": "in_progress"})
 					}
 					// agy emits no agent_message_chunk before this response.
 					agyTestEncode(t, onLine, agyRPCMessage{ID: promptID, Result: map[string]string{"stopReason": "end_turn"}})
@@ -351,8 +356,24 @@ func TestAgyACPToolOnlyEndTurn(t *testing.T) {
 		return result, err, events
 	}
 
+	checkSummaryEvent := func(t *testing.T, events []Event, reply string) {
+		t.Helper()
+		var agentMessages int
+		for _, event := range events {
+			if event.Type == "agent_message" {
+				agentMessages++
+				if event.Data["text"] != reply {
+					t.Errorf("agent_message = %v, want the tool summary", event.Data["text"])
+				}
+			}
+		}
+		if agentMessages != 1 {
+			t.Errorf("agent_message events = %d, want exactly the synthesized summary", agentMessages)
+		}
+	}
+
 	t.Run("tools_run", func(t *testing.T) {
-		result, err, events := run(t, true)
+		result, err, events := run(t, "completed")
 		if err != nil || result.ExitCode != 0 {
 			t.Fatalf("tool-only end_turn was treated as a failure: result=%+v err=%v", result, err)
 		}
@@ -361,25 +382,36 @@ func TestAgyACPToolOnlyEndTurn(t *testing.T) {
 				t.Errorf("tool summary %q is missing %q", result.Reply, want)
 			}
 		}
-		var agentMessages int
-		for _, event := range events {
-			if event.Type == "agent_message" {
-				agentMessages++
-				if event.Data["text"] != result.Reply {
-					t.Errorf("agent_message = %v, want the tool summary", event.Data["text"])
-				}
-			}
+		if strings.Contains(result.Reply, "正常结束") {
+			t.Errorf("summary still says 正常结束: %q", result.Reply)
 		}
-		if agentMessages != 1 {
-			t.Errorf("agent_message events = %d, want exactly the synthesized summary", agentMessages)
-		}
+		checkSummaryEvent(t, events, result.Reply)
 	})
 
 	t.Run("no_tools", func(t *testing.T) {
-		result, err, _ := run(t, false)
+		result, err, _ := run(t, "none")
 		if err == nil || !strings.Contains(err.Error(), "agy returned no agent message") || result.ExitCode != 1 {
 			t.Fatalf("empty end_turn should still fail: result=%+v err=%v", result, err)
 		}
+	})
+
+	t.Run("no_completed_tool", func(t *testing.T) {
+		result, err, events := run(t, "not_completed")
+		if err == nil || !strings.Contains(err.Error(), "no tool completed") || result.ExitCode != 1 {
+			t.Fatalf("silent end_turn without a completed tool should fail: result=%+v err=%v", result, err)
+		}
+		for _, want := range []string{"没有任何工具完成", "run_command 1 次（失败 1）", "write_file 1 次（未完成 1）"} {
+			if !strings.Contains(result.Reply, want) {
+				t.Errorf("tool summary %q is missing %q", result.Reply, want)
+			}
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("failure error %q is missing %q", err, want)
+			}
+		}
+		if strings.Contains(result.Reply, "正常结束") {
+			t.Errorf("summary still says 正常结束: %q", result.Reply)
+		}
+		checkSummaryEvent(t, events, result.Reply)
 	})
 }
 
