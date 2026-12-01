@@ -1819,6 +1819,9 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		return
 	}
 	filesystem, approval := parsePermissionsJSON(snapshot.PermissionsJSON)
+	if snapshot.Backend == "agy" && !strictSnapshotWritable(snapshot.PermissionsJSON) {
+		filesystem = "read-only"
+	}
 	latestSessionUsage := cloneUsageMap(sessionUsageBaseline)
 	mcpServers, allowedTools := s.mcpRuntimeForTurn(ctx, task, turn.AgentID, agentAPIURL, turn.InboxBatchID)
 	var liveInbox backend.LiveInbox

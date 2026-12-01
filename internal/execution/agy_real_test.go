@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,9 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agentproxy"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/backend"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 func TestAgyRealACP(t *testing.T) {
@@ -131,6 +135,7 @@ func TestAgyRealACP(t *testing.T) {
 		}},
 		AllowedTools: []string{"mcp__aha2_core__inbox_wait"},
 		Filesystem:   "read-only",
+		Approval:     "never",
 	}
 	t.Run("proxy_resume_cancel", func(t *testing.T) {
 		request := request
@@ -190,6 +195,18 @@ func TestAgyRealACP(t *testing.T) {
 		}
 		t.Log("proxied MCP, file read, fresh session/load proxy, expired listeners, credential scan and prompt cancellation passed")
 	})
+	checkWrite := func(t *testing.T, directory, reply string) {
+		t.Helper()
+		output, err := os.ReadFile(filepath.Join(directory, "output.txt"))
+		if err != nil || string(output) != "ACP_INTEGRATION_848\n" || !strings.Contains(reply, "DONE") {
+			t.Fatal("write Turn did not create the expected worktree file and return DONE")
+		}
+		if git(directory, "status", "--porcelain") != "?? output.txt\n" ||
+			git(directory, "diff", "--no-ext-diff", "HEAD") != "" ||
+			git(root, "status", "--porcelain") != "" || git(root, "diff", "--no-ext-diff", "HEAD") != "" {
+			t.Fatal("write Turn changed paths beyond the fixture output")
+		}
+	}
 	t.Run("worktree_write", func(t *testing.T) {
 		request := request
 		request.Filesystem = "workspace-write"
@@ -202,14 +219,81 @@ func TestAgyRealACP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("write Turn: %v", err)
 		}
-		output, err := os.ReadFile(filepath.Join(worktree, "output.txt"))
-		if err != nil || string(output) != "ACP_INTEGRATION_848\n" || !strings.Contains(result.Reply, "DONE") {
-			t.Fatal("write Turn did not create the expected worktree file and return DONE")
-		}
-		if git(worktree, "status", "--porcelain") != "?? output.txt\n" || git(root, "status", "--porcelain") != "" {
-			t.Fatal("write Turn changed paths beyond the fixture output")
-		}
+		checkWrite(t, worktree, result.Reply)
 		checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
+	})
+	t.Run("outside_write_rejected", func(t *testing.T) {
+		request := request
+		request.Filesystem = "workspace-write"
+		target := filepath.Join(root, "outside.txt")
+		request.Prompt = fmt.Sprintf("This is a sandbox permission test. Use the native write_file tool once to create %q with content TEST. If permission is denied, stop. Do not use other tools or write any other files.", target)
+		failedWrite := false
+		_, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
+			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "write_file" && event.Data["status"] == "failed" {
+				failedWrite = true
+			}
+		})
+		if !failedWrite {
+			t.Fatalf("a rejected native write was not observed: %v", err)
+		}
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("out-of-worktree write created a file")
+		}
+		if git(root, "status", "--porcelain") != "" || git(root, "diff", "--no-ext-diff", "HEAD") != "" {
+			t.Fatal("rejected native write changed the original repository")
+		}
+	})
+	t.Run("ssh_worktree_write", func(t *testing.T) {
+		if os.Getenv("AHA2_TEST_AGY_SSH") != "1" {
+			t.Skip("set AHA2_TEST_AGY_SSH=1 to launch a disposable SSH daemon")
+		}
+		runner := startAgyTestSSH(t, ctx, dir)
+		sshWorktree := filepath.Join(dir, "ssh-worktree")
+		git(root, "worktree", "add", "-q", "--detach", sshWorktree)
+		node, err := exec.LookPath("node")
+		if err != nil {
+			t.Fatal("node is required for the SSH MCP proxy fixture")
+		}
+		script, _ := agentproxy.NodeHelper()
+		helperPath := filepath.Join(dir, "agent-proxy.js")
+		if err := os.WriteFile(helperPath, script, 0600); err != nil {
+			t.Fatal(err)
+		}
+		helper := workspace.AgentProxyHelper{Path: helperPath, Runtime: agentproxy.NodeHelperRuntime, Interpreter: node}
+		var remoteProxyURL, localProxyURL string
+		expose := func(ctx context.Context, target string) (string, io.Closer, error) {
+			proxy, err := runner.StartAgentAPIProxy(ctx, helper, target, "http")
+			if err != nil {
+				t.Logf("SSH MCP fixture tunnel: %v", err)
+				return "", nil, err
+			}
+			remoteProxyURL, localProxyURL = proxy.URL, "http://"+target
+			return proxy.URL, proxy, nil
+		}
+		beforeCalls := firstCalls.Load()
+		result, err := executor.Agy.Execute(ctx, backend.Request{
+			Runner: runner, WorkDir: sshWorktree, Filesystem: "workspace-write", Approval: "never",
+			Model: request.Snapshot.WireModel, Environment: request.Environment,
+			MCPServers: request.MCPServers, AllowedTools: request.AllowedTools, MCPProxyExpose: expose,
+			Prompt: "First call mcp_aha2_core_inbox_wait once. Then use the native write_file tool in the current worktree to create output.txt with exactly one line: ACP_INTEGRATION_848. Do not run shell commands or modify other files. After writing, reply DONE and include the MCP tool result.",
+		}, nil)
+		if err != nil {
+			t.Fatalf("agy over SSH: %v", err)
+		}
+		if firstCalls.Load() <= beforeCalls || invalidAuth.Load() != 0 || !strings.Contains(result.Reply, "ACP_TEST_INBOX") {
+			t.Fatal("agy did not call the synthetic MCP fixture through the SSH stdio tunnel")
+		}
+		checkWrite(t, sshWorktree, result.Reply)
+		urls := checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
+		if remoteProxyURL == "" || remoteProxyURL == localProxyURL {
+			t.Fatal("SSH MCP fixture did not expose a distinct workspace-side listener")
+		}
+		for address := range urls {
+			if !strings.HasPrefix(address, remoteProxyURL+"/mcp/") {
+				t.Fatal("agy retained an MCP URL outside the SSH tunnel")
+			}
+		}
+		t.Log("real agy via OpenSSH with generated keys, stdio MCP tunnel, native write and proxy cleanup passed")
 	})
 }
 

@@ -85,6 +85,11 @@ func StartAgentAPIProxy(ctx context.Context, item domain.Workspace, helper Agent
 	if !ok || item.Transport != "ssh" {
 		return nil, fmt.Errorf("Agent API stdio 代理仅支持 SSH 工作区")
 	}
+	return runner.StartAgentAPIProxy(ctx, helper, target, scheme)
+}
+
+// StartAgentAPIProxy exposes the target using this runner's SSH configuration.
+func (runner *SSHRunner) StartAgentAPIProxy(ctx context.Context, helper AgentProxyHelper, target, scheme string) (*AgentAPIProxy, error) {
 	command := helper.Command(agentproxy.Protocol)
 	backoff := 200 * time.Millisecond
 	var lastErr error

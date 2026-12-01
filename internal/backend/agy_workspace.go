@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"path"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ test "$(git rev-parse --is-inside-work-tree)" = true
 test -z "$(git rev-parse --show-prefix)"
 if [ "$1" = write ]; then
   test "$(git rev-parse --absolute-git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)"
+  pwd -P
   exit
 fi
 {
@@ -42,7 +44,7 @@ fi
 func checkAgyWorkspace(ctx context.Context, request Request, mode string) (string, error) {
 	result, err := request.Runner.Run(ctx, workspace.Command{
 		Executable: "bash", Args: []string{"-c", agyWorkspaceCheck, "aha2-agy-workspace", mode},
-		Dir: request.WorkDir, Timeout: 30 * time.Second, OutputLimit: 1024, KillTree: true,
+		Dir: request.WorkDir, Timeout: 30 * time.Second, OutputLimit: 8192, KillTree: true,
 	}, nil)
 	if ctx.Err() != nil {
 		return "", context.Cause(ctx)
@@ -52,6 +54,13 @@ func checkAgyWorkspace(ctx context.Context, request Request, mode string) (strin
 			return "", errors.New("agy write Turns require an independent Git worktree")
 		}
 		return "", errors.New("agy could not fingerprint the read-only Git workspace")
+	}
+	if mode == "write" {
+		root := strings.TrimSuffix(result.Stdout, "\n")
+		if root == "/" || !path.IsAbs(root) || strings.ContainsAny(root, "\r\n") {
+			return "", errors.New("agy could not resolve the independent worktree root")
+		}
+		return root, nil
 	}
 	fingerprint := strings.TrimSpace(result.Stdout)
 	if mode == "read" && len(fingerprint) != 40 && len(fingerprint) != 64 {

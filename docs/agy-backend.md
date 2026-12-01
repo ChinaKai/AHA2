@@ -1,6 +1,6 @@
 # Antigravity CLI backend
 
-`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 宿主上启动 CLI，使用该用户已有的 agy 登录态和会话存储。验证环境为 bu2 上的 agy 1.5.20。CLI 需要由宿主用户提前安装并登录。此实现依赖 Bash 和 Git。
+`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 宿主上启动 CLI，使用该用户已有的 agy 登录态和会话存储。验证环境为 bu2 上的 agy 1.5.20。CLI 需要由宿主用户提前安装并登录。此实现依赖 Bash、Git 和 `stat`。
 
 bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MCP 的 `env` 写入 agy 会话库。日志参数指向 `/dev/null` 时也会发生。AHA 在每个 Turn 建一个 loopback HTTP MCP 代理。agy 收到随机路径的本地 URL，代理在内存中把注册的 headers 和 bearer 注入上游请求。
 
@@ -32,12 +32,12 @@ bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MC
 
 - 只读 Turn 要求 Git 工作区根目录，启动时强制切到 `plan`。AHA 在进程启动前和退出后核对 HEAD、索引、tracked 内容变化及 Git 可见的 untracked 文件。检测到变化会使 Turn 失败，变更留在原地供检查。
 - 写 Turn 使用 `default` 模式。Task 需要配置 `isolation: "worktree"`，AHA 会在宿主上确认工作目录是独立的 Git worktree。
-- agy 本身可以访问宿主用户可访问的文件。以上检查只覆盖工作区内 Git 可见的变更，范围外的路径、Git 忽略文件和在两次检查间恢复的变更无法通过该检查发现。该 backend 的边界是 Git worktree 和进程用户权限。
+- agy 本身可以访问宿主用户可访问的文件。以上检查只覆盖工作区内 Git 可见的变更，范围外的路径、Git 忽略文件和在两次检查间恢复的变更无法通过该检查发现。审批时的路径检查覆盖请求当时的文件系统状态。检查和工具实际打开文件分两步，宿主需要负责阻止并发进程替换路径。该 backend 的边界是 Git worktree 和进程用户权限。
 - MCP 使用 AHA 已有的 Turn 注册和工具许可名单。HTTP 代理只转发本 Turn 注册的 MCP 端点。带认证的上游必须使用 HTTPS 或本机 loopback HTTP。代理拒绝上游重定向，并保留 `Mcp-Session-Id` 等 MCP 传输头。agy 探测 `server/discover` 收到标准 `-32601` 后会继续发送 `initialize`。
 - SSH Workspace 通过现有 Agent API stdio 隧道访问远端 loopback。代理启动失败时 Turn 会报错。原生 Unix Workspace 直连本机代理。带 HTTP MCP 的 WSL Workspace 需要有可用的 loopback 隧道。
 - 随机 URL 在本 Turn 内具备访问对应 MCP 端点的能力。内置工具仍按 Turn capability 和各自的读写策略校验。Turn 结束或取消后代理关闭，agy 会话库中的旧 URL 随即失效。恢复会话时会重新注册本 Turn 的 URL。
 - HTTP MCP 的凭据只留在 AHA 代理侧。agy 进程不带 AHA Agent API bearer，需用已注册的 MCP 工具访问 AHA。只有 Agent Control HTTP API 提供的能力在 agy 中不可用，例如附件字节上传。带 `env` 的 stdio MCP 注册会在启动 CLI 前报错。
-- AHA 仅选择明确匹配本 Turn 注册和许可名单的 MCP 工具的 `allow_once`。其他权限请求会被拒绝，包含需要额外许可的原生命令及文件操作。
+- AHA 可为匹配本 Turn 许可名单的 MCP 工具和通过路径检查的原生 `write_file` 返回 `allow_once`。原生写入需要有效的 AHA 写入策略和独立 worktree。目标取自 `rawInput.Path`，请求中的其他路径字段如有提供必须一致。AHA 在 agy 所在宿主检查路径，并拒绝 worktree 外的目标、符号链接、硬链接、非普通文件和 Git 元数据。只读 Turn、无法识别的写请求以及原生命令继续拒绝。
 - AHA 在取消或超时时先向活跃会话发送 `session/cancel`，随后关掉 stdin，需要时终止进程树。ACP 原始流和 stderr 不进入 AHA 日志。CLI 的 ACP 日志参数指向 `/dev/null`。CLI 自身仍会写运行日志和会话数据。
 
 ## 验证
@@ -54,8 +54,14 @@ go build ./...
 AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^proxy_resume_cancel$' -count=1 -v
 ```
 
-同一测试的 `worktree_write` 子用例验证原生写入。bu2 上 agy 1.5.20 在 `default` 模式对 `write_file` 发出 ACP 权限请求，AHA 按当前策略返回 `reject_once`，写文件验收仍待解决。
+同一测试的 `worktree_write` 和 `outside_write_rejected` 子用例验证原生写入成功及 worktree 外写入被拒绝。
 
 ```bash
-AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^worktree_write$' -count=1 -v
+AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^(worktree_write|outside_write_rejected)$' -count=1 -v
+```
+
+设置 `AHA2_TEST_AGY_SSH=1` 可在同一台宿主上用临时 OpenSSH daemon 和合成密钥验证真实 agy、SSH runner、Node stdio MCP 隧道及原生写入的组合。该子用例需要 `sshd`、`ssh-keygen`、Node 和可启动测试 daemon 的用户权限。
+
+```bash
+AHA2_TEST_AGY=1 AHA2_TEST_AGY_SSH=1 go test ./internal/execution -run '^TestAgyRealACP$/^ssh_worktree_write$' -count=1 -v
 ```

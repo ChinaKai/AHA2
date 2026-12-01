@@ -50,6 +50,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var writeScope *agyWriteScope
 	if mode == "plan" {
 		before, err := checkAgyWorkspace(ctx, request, "read")
 		if err != nil {
@@ -67,8 +68,14 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 				turnErr = err
 			}
 		}()
-	} else if _, err := checkAgyWorkspace(ctx, request, "write"); err != nil {
-		return Result{}, err
+	} else {
+		root, err := checkAgyWorkspace(ctx, request, "write")
+		if err != nil {
+			return Result{}, err
+		}
+		if agyNativeWriteAllowed(request.Filesystem, request.Approval) {
+			writeScope = &agyWriteScope{runner: request.Runner, workDir: request.WorkDir, root: root}
+		}
 	}
 
 	servers, allowed, proxy, err := agyMCPRegistrations(ctx, request)
@@ -92,7 +99,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 			result.ExitCode, turnErr = 1, err
 		}
 	}()
-	turn := &agyTurn{rpc: rpc, emit: emit, sessionID: request.ProviderSessionID}
+	turn := &agyTurn{rpc: rpc, emit: emit, sessionID: request.ProviderSessionID, writeScope: writeScope}
 	rpc.handle = turn.handleUpdate
 
 	var initialize struct {
@@ -192,6 +199,7 @@ type agyTurn struct {
 	sessionID    string
 	prompting    bool
 	allowedTools map[string]bool
+	writeScope   *agyWriteScope
 	agentToken   string
 	reply        strings.Builder
 	textTail     string

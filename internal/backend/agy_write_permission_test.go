@@ -1,0 +1,159 @@
+package backend
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/ChinaKai/AHA2/internal/workspace"
+)
+
+func TestAgyNativeWritePermission(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("agy write checks run on a Unix workspace")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("agy write checks require bash")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, outside := filepath.Join(base, "worktree"), filepath.Join(base, "worktree-sibling")
+	for _, dir := range []string{root, outside} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsideFile := filepath.Join(outside, "sentinel")
+	for _, file := range []string{outsideFile, filepath.Join(root, "regular")} {
+		if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, destination := range map[string]string{
+		"escape-dir": outside, "escape-file": outsideFile,
+		"dangling": filepath.Join(outside, "absent"), "internal-link": filepath.Join(root, "regular"),
+	} {
+		if err := os.Symlink(destination, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(outsideFile, filepath.Join(root, "shared-inode")); err != nil {
+		t.Fatal(err)
+	}
+	scope := &agyWriteScope{runner: workspace.LocalRunner{}, workDir: root, root: root}
+	write := func(target string) json.RawMessage {
+		data, err := json.Marshal(map[string]any{"Path": target, "Content": "fixture", "Overwrite": false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	for _, tc := range []struct {
+		name            string
+		rawInput        json.RawMessage
+		args            json.RawMessage
+		location        string
+		readOnly        bool
+		ambiguousOption bool
+		allow           bool
+	}{
+		{name: "absolute new file", rawInput: write(filepath.Join(root, "new")), allow: true},
+		{name: "relative new directory", rawInput: write("new dir/file"), allow: true},
+		{name: "existing regular file", rawInput: write("regular"), args: write("regular"), location: "regular", allow: true},
+		{name: "URI", rawInput: write("file:///outside")},
+		{name: "ambiguous allow option", rawInput: write("new"), ambiguousOption: true},
+		{name: "absolute sibling", rawInput: write(outsideFile)},
+		{name: "relative traversal", rawInput: write("../worktree-sibling/sentinel")},
+		{name: "absolute traversal", rawInput: write(root + "/../worktree-sibling/sentinel")},
+		{name: "escaped symlink parent", rawInput: write("escape-dir/file")},
+		{name: "escaped symlink target", rawInput: write("escape-file")},
+		{name: "dangling symlink", rawInput: write("dangling")},
+		{name: "symlink inside worktree", rawInput: write("internal-link")},
+		{name: "shared inode", rawInput: write("shared-inode")},
+		{name: "directory", rawInput: write(root)},
+		{name: "git pointer", rawInput: write(".git")},
+		{name: "file as parent", rawInput: write("regular/child")},
+		{name: "missing path", rawInput: json.RawMessage(`{"Content":"fixture"}`)},
+		{name: "path not a string", rawInput: json.RawMessage(`{"Path":12}`)},
+		{name: "duplicate path", rawInput: json.RawMessage(`{"Path":"outside","Path":"new"}`)},
+		{name: "unknown input field", rawInput: json.RawMessage(`{"Path":"new","OtherPath":"outside"}`)},
+		{name: "conflicting arguments", rawInput: write("new"), args: write(outsideFile)},
+		{name: "conflicting location", rawInput: write("new"), location: outsideFile},
+		{name: "read only", rawInput: write("new"), readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := agyTurn{
+				rpc:       &agyRPC{input: make(chan string, 1), done: make(chan struct{})},
+				sessionID: "fixture", prompting: true,
+			}
+			if !tc.readOnly {
+				turn.writeScope = scope
+			}
+			tool := map[string]any{"name": "write_file", "kind": "edit", "rawInput": tc.rawInput}
+			if tc.args != nil {
+				tool["args"] = tc.args
+			}
+			if tc.location != "" {
+				tool["locations"] = []map[string]string{{"path": tc.location}}
+			}
+			options := []map[string]string{
+				{"optionId": "grant-once", "kind": "allow_once"},
+				{"optionId": "deny-once", "kind": "reject_once"},
+			}
+			if tc.ambiguousOption {
+				options = append(options, map[string]string{"optionId": "grant-once", "kind": "allow_always"})
+			}
+			params, err := json.Marshal(map[string]any{
+				"sessionId": "fixture", "toolCall": tool, "options": options,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := turn.handlePermission(context.Background(), agyWireMessage{ID: json.RawMessage("1"), Params: params}); err != nil {
+				t.Fatal(err)
+			}
+			var response struct {
+				Result struct {
+					Outcome struct {
+						OptionID string `json:"optionId"`
+					} `json:"outcome"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(<-turn.rpc.input), &response); err != nil {
+				t.Fatal(err)
+			}
+			want := "deny-once"
+			if tc.allow {
+				want = "grant-once"
+			}
+			if response.Result.Outcome.OptionID != want {
+				t.Errorf("permission = %q, want %q", response.Result.Outcome.OptionID, want)
+			}
+		})
+	}
+}
+
+func TestAgyNativeWritePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		filesystem, approval string
+		allow                bool
+	}{
+		{"workspace-write", "never", true},
+		{"workspace-write", "auto", true},
+		{"danger-full-access", "auto", true},
+		{"workspace-write", "", false},
+		{"workspace-write", "unknown", false},
+		{"read-only", "auto", false},
+		{"", "never", false},
+	} {
+		if agyNativeWriteAllowed(tc.filesystem, tc.approval) != tc.allow {
+			t.Errorf("write policy (%q, %q) did not match %t", tc.filesystem, tc.approval, tc.allow)
+		}
+	}
+}

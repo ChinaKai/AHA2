@@ -21,6 +21,9 @@ func (*agyTestRunner) StreamsInput() bool { return true }
 
 func (runner *agyTestRunner) Run(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 	if command.Executable == "bash" {
+		if command.Args[len(command.Args)-1] == "write" {
+			return workspace.Result{Stdout: command.Dir + "\n"}, nil
+		}
 		runner.scans++
 		digit := "a"
 		if runner.dirty && runner.scans > 1 {

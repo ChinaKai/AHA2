@@ -101,12 +101,9 @@ func agyMCPRegistrations(ctx context.Context, request Request) ([]any, map[strin
 }
 
 type agyPermissionRequest struct {
-	SessionID string `json:"sessionId"`
-	ToolCall  struct {
-		Name string `json:"name"`
-		Kind string `json:"kind"`
-	} `json:"toolCall"`
-	Options []struct {
+	SessionID string                `json:"sessionId"`
+	ToolCall  agyPermissionToolCall `json:"toolCall"`
+	Options   []struct {
 		ID   string `json:"optionId"`
 		Kind string `json:"kind"`
 	} `json:"options"`
@@ -116,16 +113,23 @@ func (turn *agyTurn) handlePermission(ctx context.Context, message agyWireMessag
 	var params agyPermissionRequest
 	valid := json.Unmarshal(message.Params, &params) == nil && turn.prompting &&
 		turn.sessionID != "" && params.SessionID == turn.sessionID
-	allow := valid && params.ToolCall.Kind == "other" && turn.allowedTools[params.ToolCall.Name]
-	kind := "reject_once"
-	if allow {
-		kind = "allow_once"
+	allow := valid && ((params.ToolCall.Kind == "other" && turn.allowedTools[params.ToolCall.Name]) ||
+		turn.writeScope.allows(ctx, params.ToolCall.writePath()))
+	ids := make(map[string]int, len(params.Options))
+	for _, option := range params.Options {
+		ids[option.ID]++
 	}
 	outcome := map[string]string{"outcome": "cancelled"}
 	for _, option := range params.Options {
-		if option.Kind == kind && option.ID != "" {
+		if option.ID == "" || ids[option.ID] != 1 {
+			continue
+		}
+		if allow && option.Kind == "allow_once" {
 			outcome = map[string]string{"outcome": "selected", "optionId": option.ID}
 			break
+		}
+		if option.Kind == "reject_once" {
+			outcome = map[string]string{"outcome": "selected", "optionId": option.ID}
 		}
 	}
 	return turn.rpc.send(ctx, agyRPCMessage{ID: message.ID, Result: map[string]any{"outcome": outcome}})
