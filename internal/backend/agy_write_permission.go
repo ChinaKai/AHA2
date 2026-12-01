@@ -102,10 +102,8 @@ func (scope *agyWriteScope) allows(ctx context.Context, target string) bool {
 			return false
 		}
 	}
-	for _, component := range strings.Split(relative, "/") {
-		if component == ".." || strings.EqualFold(component, ".git") {
-			return false
-		}
+	if agyUnsafePathComponent(relative) {
+		return false
 	}
 	relative = path.Clean(relative)
 	if relative == "." || path.IsAbs(relative) {
@@ -116,6 +114,15 @@ func (scope *agyWriteScope) allows(ctx context.Context, target string) bool {
 		Dir: scope.workDir, Timeout: 10 * time.Second, OutputLimit: 1024, KillTree: true,
 	}, nil)
 	return err == nil && ctx.Err() == nil && result.ExitCode == 0
+}
+
+func agyUnsafePathComponent(target string) bool {
+	for _, component := range strings.Split(target, "/") {
+		if component == ".." || strings.EqualFold(component, ".git") {
+			return true
+		}
+	}
+	return false
 }
 
 // Check the path on the host running agy, including a separate SSH command

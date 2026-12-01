@@ -41,6 +41,9 @@ type Request struct {
 	// --mcp-config.
 	MCPServers   []MCPServer
 	AllowedTools []string
+	// AgyInplace tells agy that WorkDir is the configured Workspace root.
+	// Otherwise agy verifies a linked worktree before running a write Turn.
+	AgyInplace bool
 	// MCPProxyExpose opens a workspace-side endpoint for agy's Turn-scoped MCP proxy.
 	MCPProxyExpose MCPProxyExpose
 	// LiveInbox lets a backend that can take input while a Turn is running

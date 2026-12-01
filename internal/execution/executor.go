@@ -138,9 +138,12 @@ func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, reques
 	if request.Workspace.ReadOnly || request.Task.ReadOnly {
 		backendRequest.Filesystem = "read-only"
 	}
-	if backendRequest.Filesystem != "read-only" &&
+	if request.Task.Isolation == "inplace" {
+		backendRequest.WorkDir = request.Workspace.RootPath
+		backendRequest.AgyInplace = true
+	} else if backendRequest.Filesystem != "read-only" &&
 		(request.Task.Isolation != "worktree" || request.Task.TaskWorkspacePath == "") {
-		return app.ExecutionResult{}, fmt.Errorf("agy write Turns require a Task worktree")
+		return app.ExecutionResult{}, fmt.Errorf("agy write Turn has no prepared worktree for this Task isolation")
 	}
 	result, err := adapter.Execute(ctx, backendRequest, func(event backend.Event) {
 		emit(app.ExecutionEvent{Type: event.Type, Data: event.Data})

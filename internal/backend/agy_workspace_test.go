@@ -75,3 +75,41 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 		t.Fatal("untracked content change with the same status was missed")
 	}
 }
+
+func TestAgyInplaceWorkspaceRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("agy workspace checks use Bash")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is unavailable")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	metadata := filepath.Join(root, ".git")
+	if err := os.Mkdir(metadata, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, workDir, want string }{
+		{"plain workspace", root, root},
+		{"trailing slash", root + "/", root},
+		{"symlink", alias, ""},
+		{"missing", filepath.Join(root, "missing"), ""},
+		{"parent traversal", alias + "/..", ""},
+		{"git metadata", metadata, ""},
+		{"filesystem root", "/", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := Request{Runner: workspace.LocalRunner{}, WorkDir: tc.workDir}
+			got, err := checkAgyWorkspace(context.Background(), request, "inplace")
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("resolved root = %q, err = %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}

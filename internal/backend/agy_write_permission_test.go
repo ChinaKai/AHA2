@@ -23,8 +23,8 @@ func TestAgyNativeWritePermission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, outside := filepath.Join(base, "worktree"), filepath.Join(base, "worktree-sibling")
-	for _, dir := range []string{root, outside} {
+	root, outside := filepath.Join(base, "workspace"), filepath.Join(base, "workspace-sibling")
+	for _, dir := range []string{root, outside, filepath.Join(root, "subdir")} {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +46,15 @@ func TestAgyNativeWritePermission(t *testing.T) {
 	if err := os.Link(outsideFile, filepath.Join(root, "shared-inode")); err != nil {
 		t.Fatal(err)
 	}
-	scope := &agyWriteScope{runner: workspace.LocalRunner{}, workDir: root, root: root}
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	runner := workspace.LocalRunner{}
+	writeRoot, err := checkAgyWorkspace(context.Background(), Request{Runner: runner, WorkDir: root}, "inplace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := &agyWriteScope{runner: runner, workDir: root, root: writeRoot}
 	write := func(target string) json.RawMessage {
 		data, err := json.Marshal(map[string]any{"Path": target, "Content": "fixture", "Overwrite": false})
 		if err != nil {
@@ -69,15 +77,18 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		{name: "URI", rawInput: write("file:///outside")},
 		{name: "ambiguous allow option", rawInput: write("new"), ambiguousOption: true},
 		{name: "absolute sibling", rawInput: write(outsideFile)},
-		{name: "relative traversal", rawInput: write("../worktree-sibling/sentinel")},
-		{name: "absolute traversal", rawInput: write(root + "/../worktree-sibling/sentinel")},
+		{name: "relative traversal", rawInput: write("../workspace-sibling/sentinel")},
+		{name: "absolute traversal", rawInput: write(root + "/../workspace-sibling/sentinel")},
 		{name: "escaped symlink parent", rawInput: write("escape-dir/file")},
 		{name: "escaped symlink target", rawInput: write("escape-file")},
 		{name: "dangling symlink", rawInput: write("dangling")},
-		{name: "symlink inside worktree", rawInput: write("internal-link")},
+		{name: "symlink inside workspace", rawInput: write("internal-link")},
 		{name: "shared inode", rawInput: write("shared-inode")},
-		{name: "directory", rawInput: write(root)},
+		{name: "workspace root", rawInput: write(root)},
+		{name: "non-regular file", rawInput: write("subdir")},
+		{name: "git metadata", rawInput: write(".git/config")},
 		{name: "git pointer", rawInput: write(".git")},
+		{name: "case variant of git metadata", rawInput: write(".GIT/config")},
 		{name: "file as parent", rawInput: write("regular/child")},
 		{name: "missing path", rawInput: json.RawMessage(`{"Content":"fixture"}`)},
 		{name: "path not a string", rawInput: json.RawMessage(`{"Path":12}`)},

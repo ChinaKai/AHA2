@@ -69,9 +69,16 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 			}
 		}()
 	} else {
-		root, err := checkAgyWorkspace(ctx, request, "write")
+		check := "write"
+		if request.AgyInplace {
+			check = "inplace"
+		}
+		root, err := checkAgyWorkspace(ctx, request, check)
 		if err != nil {
 			return Result{}, err
+		}
+		if request.AgyInplace {
+			request.WorkDir = root
 		}
 		if agyNativeWriteAllowed(request.Filesystem, request.Approval) {
 			writeScope = &agyWriteScope{runner: request.Runner, workDir: request.WorkDir, root: root}

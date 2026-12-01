@@ -3,11 +3,15 @@ package execution
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/backend"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
@@ -47,6 +51,32 @@ func TestConfiguredAdaptersUseTenMinuteAndTenHourDefaults(t *testing.T) {
 	if codex.IdleTimeout != 10*time.Minute || claude.IdleTimeout != 10*time.Minute || dsh.IdleTimeout != 10*time.Minute || agy.IdleTimeout != 10*time.Minute ||
 		codex.Timeout != 10*time.Hour || claude.Timeout != 10*time.Hour || dsh.Timeout != 10*time.Hour || agy.Timeout != 10*time.Hour {
 		t.Fatalf("unexpected defaults: codex=%#v claude=%#v dsh=%#v agy=%#v", codex, claude, dsh, agy)
+	}
+}
+
+func TestAgyInplaceWriteTurnReachesACP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("agy requires a Unix workspace")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("agy workspace checks require Bash")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := Executor{Agy: backend.Agy{Binary: filepath.Join(root, "missing-agy")}}
+	request := app.ExecutionRequest{
+		Snapshot:   domain.RuntimeConfigSnapshot{Backend: "agy"},
+		Task:       domain.Task{Isolation: "inplace"},
+		Workspace:  domain.Workspace{RootPath: root},
+		Filesystem: "workspace-write",
+		Approval:   "never",
+	}
+	_, err = executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
+	// The missing executable makes initialize fail after the workspace check.
+	if err == nil || !strings.HasPrefix(err.Error(), "agy ACP initialize:") {
+		t.Fatalf("inplace write Turn did not reach ACP initialization: %v", err)
 	}
 }
 

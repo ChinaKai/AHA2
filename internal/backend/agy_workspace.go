@@ -14,6 +14,10 @@ import (
 // content. It does not write objects and disables Git's optional index writes.
 const agyWorkspaceCheck = `
 set -euo pipefail
+if [ "$1" = inplace ]; then
+  pwd -P
+  exit
+fi
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 export GIT_OPTIONAL_LOCKS=0
 test "$(git rev-parse --is-inside-work-tree)" = true
@@ -48,6 +52,17 @@ func checkAgyWorkspace(ctx context.Context, request Request, mode string) (strin
 	}, nil)
 	if ctx.Err() != nil {
 		return "", context.Cause(ctx)
+	}
+	if mode == "inplace" {
+		root := strings.TrimSuffix(result.Stdout, "\n")
+		// Match the configured root against the host's physical cwd before
+		// using that cwd for both ACP and write permission checks.
+		if err != nil || result.ExitCode != 0 || root == "/" || !path.IsAbs(root) ||
+			strings.ContainsAny(root, "\x00\r\n\\\uFFFD") || agyUnsafePathComponent(root) ||
+			agyUnsafePathComponent(request.WorkDir) || root != path.Clean(request.WorkDir) {
+			return "", errors.New("agy could not resolve the inplace Workspace root")
+		}
+		return root, nil
 	}
 	if err != nil || result.ExitCode != 0 {
 		if mode == "write" {

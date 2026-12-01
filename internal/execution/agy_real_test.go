@@ -199,12 +199,14 @@ func TestAgyRealACP(t *testing.T) {
 		t.Helper()
 		output, err := os.ReadFile(filepath.Join(directory, "output.txt"))
 		if err != nil || string(output) != "ACP_INTEGRATION_848\n" || !strings.Contains(reply, "DONE") {
-			t.Fatal("write Turn did not create the expected worktree file and return DONE")
+			t.Fatal("write Turn did not create the expected file and return DONE")
 		}
 		if git(directory, "status", "--porcelain") != "?? output.txt\n" ||
-			git(directory, "diff", "--no-ext-diff", "HEAD") != "" ||
-			git(root, "status", "--porcelain") != "" || git(root, "diff", "--no-ext-diff", "HEAD") != "" {
+			git(directory, "diff", "--no-ext-diff", "HEAD") != "" {
 			t.Fatal("write Turn changed paths beyond the fixture output")
+		}
+		if directory != root && (git(root, "status", "--porcelain") != "" || git(root, "diff", "--no-ext-diff", "HEAD") != "") {
+			t.Fatal("worktree write changed the original repository")
 		}
 	}
 	t.Run("worktree_write", func(t *testing.T) {
@@ -294,6 +296,45 @@ func TestAgyRealACP(t *testing.T) {
 			}
 		}
 		t.Log("real agy via OpenSSH with generated keys, stdio MCP tunnel, native write and proxy cleanup passed")
+	})
+	const inplacePrompt = "Use the native write_file tool to create output.txt in the current Workspace with exactly one line: ACP_INTEGRATION_848. Do not use the shell or run commands. Make no other file changes. Reply only with DONE after the file is written."
+	t.Run("inplace_write", func(t *testing.T) {
+		request := request
+		request.Task = domain.Task{Isolation: "inplace"}
+		request.Filesystem = "workspace-write"
+		request.Prompt = inplacePrompt
+		t.Cleanup(func() {
+			if err := os.Remove(filepath.Join(root, "output.txt")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Error(err)
+			}
+		})
+		nativeWrite := false
+		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
+			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "write_file" && event.Data["status"] == "completed" {
+				nativeWrite = true
+			}
+		})
+		if err != nil {
+			t.Fatalf("inplace write Turn: %v", err)
+		}
+		if !nativeWrite {
+			t.Fatal("a completed native write was not observed")
+		}
+		checkWrite(t, root, result.Reply)
+	})
+	t.Run("ssh_inplace_write", func(t *testing.T) {
+		if os.Getenv("AHA2_TEST_AGY_SSH") != "1" {
+			t.Skip("set AHA2_TEST_AGY_SSH=1 to launch a disposable SSH daemon")
+		}
+		runner := startAgyTestSSH(t, ctx, t.TempDir())
+		result, err := executor.Agy.Execute(ctx, backend.Request{
+			Runner: runner, WorkDir: root, AgyInplace: true, Filesystem: "workspace-write", Approval: "never",
+			Model: request.Snapshot.WireModel, Prompt: inplacePrompt,
+		}, nil)
+		if err != nil {
+			t.Fatalf("inplace write Turn over SSH: %v", err)
+		}
+		checkWrite(t, root, result.Reply)
 	})
 }
 
