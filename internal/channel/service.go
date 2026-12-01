@@ -1886,9 +1886,11 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	// A finished Task refuses further input, so the message would fail with
 	// "task is completed" and the sender would see silence. Continue it in a
 	// fresh Task instead of dropping the message.
-	if finished, finishedErr := s.finishedChannelTarget(ctx, targetTaskID); finishedErr != nil {
+	finished, finishedErr := s.finishedChannelTarget(ctx, targetTaskID)
+	if finishedErr != nil {
 		return finishedErr
-	} else if finished.ID != "" {
+	}
+	if finished.ID != "" {
 		if feishuGroup && !envelope.MentionedBot {
 			return store.ErrChannelGroupUnbound
 		}
@@ -1902,11 +1904,9 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		}
 		targetTaskID, routeMode = continued.ID, "task_route"
 	}
-	if endpointKind == domain.ChannelEndpointAssistantDM {
-		// Private-chat system Tasks (the conversation host and its
-		// continuations) follow the Owner-chosen defaults. A Task the Owner
-		// explicitly bound to the conversation keeps its own runtime; only
-		// Tasks living in the channel host Project are system-managed.
+	if finished.ID == "" && endpointKind == domain.ChannelEndpointAssistantDM {
+		// Newly continued Tasks already have their runtime settings. Refresh
+		// existing private-chat system Tasks to the Owner-chosen defaults.
 		if targetTask, taskErr := s.store.Task(ctx, targetTaskID); taskErr == nil && targetTask.ProjectID == instance.HostProjectID {
 			s.ensurePrivateChatTaskRuntime(ctx, targetTaskID)
 		}
@@ -2916,52 +2916,11 @@ func (s *Service) finishedChannelTarget(ctx context.Context, taskID string) (dom
 // continueFinishedChannelTask carries a conversation whose Task just finished
 // into a new Task, so the next private or group message starts new work instead
 // of being silently dropped. The new Task reuses the finished Task's project,
-// workspace and runtime settings and takes over the same channel route slot, so
+// workspace and a usable runtime and takes over the same channel route slot, so
 // the triggering message is delivered to it instead of the frozen Task. It is
 // idempotent: repeating a delivery for the same finished Task reuses the
 // continuation it already created.
 func (s *Service) continueFinishedChannelTask(ctx context.Context, instance domain.ChannelInstance, conversation domain.ChannelConversation, endpointKind string, finished domain.Task, receiptID string, previousGroupRoute domain.ChannelTaskRoute) (domain.Task, error) {
-	previous, snapshotErr := s.store.RuntimeSnapshot(ctx, finished.RuntimeConfigSnapshotID)
-	if snapshotErr != nil && !errors.Is(snapshotErr, sql.ErrNoRows) {
-		return domain.Task{}, fmt.Errorf("continuation runtime is unavailable")
-	}
-	if errors.Is(snapshotErr, sql.ErrNoRows) {
-		// Keep the continuation safe when only the historical snapshot is gone.
-		previous.PermissionsJSON = `{"approval":"never","filesystem":"read-only"}`
-	}
-	model, modelErr := s.store.Model(ctx, previous.ModelID)
-	if modelErr != nil && !errors.Is(modelErr, sql.ErrNoRows) {
-		return domain.Task{}, fmt.Errorf("continuation model is unavailable")
-	}
-	if errors.Is(modelErr, sql.ErrNoRows) {
-		// Models can be deleted after the Task finished. Falling back to the
-		// instance runtime keeps the channel usable instead of dropping the
-		// message with a silent continuation failure.
-		fallback, fallbackErr := s.resolveChannelRuntimeForWorkspace(ctx, instance, finished.WorkspaceID)
-		if fallbackErr != nil {
-			return domain.Task{}, fmt.Errorf("continuation runtime is unavailable: %w", fallbackErr)
-		}
-		model = fallback.Model
-		previous.Backend = fallback.Model.Backend
-		previous.WireModel = fallback.WireModel
-		previous.CodexAccountID = fallback.CodexAccountID
-		previous.ReasoningEffort = fallback.ReasoningEffort
-		previous.ProxyEnabled = fallback.ProxyEnabled
-	}
-	modelSource := model.Source
-	if modelSource == "" {
-		modelSource = domain.ModelSourceProvider
-	}
-	effort := previous.ReasoningEffort
-	filesystem := filesystemOf(previous.PermissionsJSON)
-	approval := approvalOf(previous.PermissionsJSON)
-	if endpointKind == domain.ChannelEndpointAssistantDM && finished.ProjectID == instance.HostProjectID {
-		// A finished private-chat system Task continues on the owner's current
-		// defaults instead of inheriting the previous read-only snapshot.
-		effort = privateChatReasoningEffort
-		filesystem = privateChatFilesystem
-		approval = "never"
-	}
 	// Deriving the ID from the finished Task and the inbound receipt keeps a
 	// redelivery idempotent without ever reusing an older continuation that has
 	// already finished (the conversation keeps pointing at its original host).
@@ -2969,24 +2928,19 @@ func (s *Service) continueFinishedChannelTask(ctx context.Context, instance doma
 	task, err := s.store.Task(ctx, continuationID)
 	created := errors.Is(err, sql.ErrNoRows)
 	if created {
-		task, err = s.application.CreateTask(ctx, app.CreateTaskInput{
-			ID: continuationID, ProjectID: finished.ProjectID, WorkspaceID: finished.WorkspaceID,
-			Title: finished.Title, Request: channelContinuationRequest(finished),
-			Isolation: finished.Isolation, WorktreeDir: finished.WorktreeDir,
-			TargetBranch: finished.TargetBranch, TaskBranch: finished.TaskBranch,
-			Backend: previous.Backend, ModelSource: modelSource, ModelID: model.ID, WireModel: previous.WireModel,
-			CodexAccountID: previous.CodexAccountID, ReasoningEffort: effort,
-			StreamIdleTimeoutMS: intPointer(previous.StreamIdleTimeoutMS), StreamMaxRetries: intPointer(previous.StreamMaxRetries),
-			Filesystem: filesystem, Approval: approval,
-			ProxyEnabled: previous.ProxyEnabled, CollaborationMode: finished.CollaborationMode,
-			MaxAgents: finished.MaxAgents, KnowledgePolicy: finished.KnowledgePolicy,
-			SkillIDs: finished.SkillIDs, AllowSystemProject: true,
-		})
-		if err != nil {
-			return domain.Task{}, fmt.Errorf("continuation task: %w", err)
-		}
-	} else if err != nil {
+		task, err = s.createChannelContinuation(ctx, instance, endpointKind, finished, continuationID)
+	}
+	if err != nil {
 		return domain.Task{}, err
+	}
+	if !created {
+		route, routeErr := s.store.ActiveChannelTaskRoute(ctx, conversation.ID)
+		if routeErr == nil && route.TargetTaskID == task.ID {
+			return task, nil
+		}
+		if routeErr != nil && !errors.Is(routeErr, sql.ErrNoRows) {
+			return domain.Task{}, routeErr
+		}
 	}
 	// Feishu mentions can resume a terminal group route after cleanup released
 	// it. The store moves pending mentions together with the new binding.
@@ -3000,6 +2954,71 @@ func (s *Service) continueFinishedChannelTask(ctx context.Context, instance doma
 			s.discardUnusedChannelTask(ctx, task)
 		}
 		return domain.Task{}, err
+	}
+	return task, nil
+}
+
+func (s *Service) createChannelContinuation(ctx context.Context, instance domain.ChannelInstance, endpointKind string, finished domain.Task, continuationID string) (domain.Task, error) {
+	previous, snapshotErr := s.store.RuntimeSnapshot(ctx, finished.RuntimeConfigSnapshotID)
+	if snapshotErr != nil && !errors.Is(snapshotErr, sql.ErrNoRows) {
+		return domain.Task{}, fmt.Errorf("continuation runtime is unavailable")
+	}
+	if errors.Is(snapshotErr, sql.ErrNoRows) {
+		// Keep the continuation safe when only the historical snapshot is gone.
+		previous.PermissionsJSON = `{"approval":"never","filesystem":"read-only"}`
+	}
+	model, modelErr := s.store.Model(ctx, previous.ModelID)
+	if modelErr != nil && !errors.Is(modelErr, sql.ErrNoRows) {
+		return domain.Task{}, fmt.Errorf("continuation model is unavailable")
+	}
+	modelSource := firstNonEmpty(model.Source, domain.ModelSourceProvider)
+	inheritedNative := model.Source == domain.ModelSourceClaudeNative || previous.EnvGroupID == domain.ClaudeNativeEnvGroupID
+	var nativeAuth channelClaudeNativeAuthCache
+	if inheritedNative {
+		modelSource = domain.ModelSourceClaudeNative
+		s.cachedChannelClaudeNativeAvailable(ctx, finished.WorkspaceID, &nativeAuth)
+	}
+	if errors.Is(modelErr, sql.ErrNoRows) || (inheritedNative && !nativeAuth.available) {
+		fallback, fallbackErr := s.resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx, instance, finished.WorkspaceID, &nativeAuth)
+		if fallbackErr != nil {
+			if inheritedNative && !nativeAuth.available {
+				return domain.Task{}, fmt.Errorf("continuation runtime is unavailable: %v；回退失败：%w", channelClaudeNativeUnavailableError(nativeAuth.detail), fallbackErr)
+			}
+			return domain.Task{}, fmt.Errorf("continuation runtime is unavailable: %w", fallbackErr)
+		}
+		model = fallback.Model
+		modelSource = fallback.ModelSource
+		previous.Backend = fallback.Model.Backend
+		previous.WireModel = fallback.WireModel
+		previous.CodexAccountID = fallback.CodexAccountID
+		previous.ReasoningEffort = fallback.ReasoningEffort
+		previous.ProxyEnabled = fallback.ProxyEnabled
+	}
+	effort := previous.ReasoningEffort
+	filesystem := filesystemOf(previous.PermissionsJSON)
+	approval := approvalOf(previous.PermissionsJSON)
+	if endpointKind == domain.ChannelEndpointAssistantDM && finished.ProjectID == instance.HostProjectID && !inheritedNative {
+		// Keep the private-chat default refresh for non-native predecessors.
+		// Native continuations keep their permissions and use the chosen effort.
+		effort = privateChatReasoningEffort
+		filesystem = privateChatFilesystem
+		approval = "never"
+	}
+	task, err := s.application.CreateTask(ctx, app.CreateTaskInput{
+		ID: continuationID, ProjectID: finished.ProjectID, WorkspaceID: finished.WorkspaceID,
+		Title: finished.Title, Request: channelContinuationRequest(finished),
+		Isolation: finished.Isolation, WorktreeDir: finished.WorktreeDir,
+		TargetBranch: finished.TargetBranch, TaskBranch: finished.TaskBranch,
+		Backend: previous.Backend, ModelSource: modelSource, ModelID: model.ID, WireModel: previous.WireModel,
+		CodexAccountID: previous.CodexAccountID, ReasoningEffort: effort,
+		StreamIdleTimeoutMS: intPointer(previous.StreamIdleTimeoutMS), StreamMaxRetries: intPointer(previous.StreamMaxRetries),
+		Filesystem: filesystem, Approval: approval,
+		ProxyEnabled: previous.ProxyEnabled, CollaborationMode: finished.CollaborationMode,
+		MaxAgents: finished.MaxAgents, KnowledgePolicy: finished.KnowledgePolicy,
+		SkillIDs: finished.SkillIDs, AllowSystemProject: true,
+	})
+	if err != nil {
+		return domain.Task{}, fmt.Errorf("continuation task: %w", err)
 	}
 	return task, nil
 }
@@ -3304,6 +3323,12 @@ func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.Cha
 // own environment. Callers that create a Task somewhere other than the channel
 // host pass that Workspace explicitly.
 func (s *Service) resolveChannelRuntimeForWorkspace(ctx context.Context, instance domain.ChannelInstance, executionWorkspaceID string) (channelRuntimeChoice, error) {
+	return s.resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx, instance, executionWorkspaceID, &channelClaudeNativeAuthCache{})
+}
+
+// The shared result keeps the continuation and its fallback on the same auth
+// decision, even if the fallback considers several native candidates.
+func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Context, instance domain.ChannelInstance, executionWorkspaceID string, nativeAuth *channelClaudeNativeAuthCache) (channelRuntimeChoice, error) {
 	runtimeConfig, _ := mapField(instance.Config, "runtime_default")
 	if runtimeConfig == nil {
 		runtimeConfig = map[string]any{}
@@ -3335,8 +3360,8 @@ func (s *Service) resolveChannelRuntimeForWorkspace(ctx context.Context, instanc
 			// An explicit native choice is honored as written: never rewrite it to
 			// another source. If the login is not usable the owner gets an error
 			// that says where to fix it, instead of a Task that fails on Turn one.
-			if source == domain.ModelSourceClaudeNative {
-				if available, detail := s.channelClaudeNativeAvailable(ctx, executionWorkspaceID); !available {
+			if source == domain.ModelSourceClaudeNative || model.DefaultEnvGroupID == domain.ClaudeNativeEnvGroupID {
+				if available, detail := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, nativeAuth); !available {
 					return channelRuntimeChoice{}, channelClaudeNativeUnavailableError(detail)
 				}
 			}
@@ -3387,7 +3412,7 @@ func (s *Service) resolveChannelRuntimeForWorkspace(ctx context.Context, instanc
 				ProxyEnabled: boolFieldDefault(runtimeConfig, "proxy_enabled", account.ProxyEnabled),
 			}, nil
 		case domain.ModelSourceClaudeNative:
-			if available, detail := s.channelClaudeNativeAvailable(ctx, executionWorkspaceID); !available {
+			if available, detail := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, nativeAuth); !available {
 				return channelRuntimeChoice{}, channelClaudeNativeUnavailableError(detail)
 			}
 			model := domain.Model{
@@ -3422,8 +3447,6 @@ func (s *Service) resolveChannelRuntimeForWorkspace(ctx context.Context, instanc
 		}
 		return a.ID > b.ID
 	})
-	// The login probe can cost a subprocess, so ask at most once per resolution.
-	nativeAuth := channelClaudeNativeAuthCache{}
 	for _, task := range candidates {
 		snapshot, snapshotErr := s.store.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
 		if snapshotErr != nil {
@@ -3440,7 +3463,7 @@ func (s *Service) resolveChannelRuntimeForWorkspace(ctx context.Context, instanc
 		// Env Group identifies a native snapshot even if the model row predates
 		// the source column.
 		if model.Source == domain.ModelSourceClaudeNative || snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
-			if available, _ := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, &nativeAuth); !available {
+			if available, _ := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, nativeAuth); !available {
 				continue
 			}
 		}
@@ -3457,7 +3480,10 @@ func (s *Service) resolveChannelRuntimeForWorkspace(ctx context.Context, instanc
 	}
 	accounts, _ := s.store.ListCodexAccounts(ctx)
 	for _, model := range models {
-		if model.Source != "" && model.Source != domain.ModelSourceProvider && model.Source != domain.ModelSourceOfficial {
+		// Native catalog rows are not fallback candidates, including legacy
+		// provider rows that would still execute with the native Env Group.
+		if model.DefaultEnvGroupID == domain.ClaudeNativeEnvGroupID ||
+			(model.Source != "" && model.Source != domain.ModelSourceProvider && model.Source != domain.ModelSourceOfficial) {
 			continue
 		}
 		if model.Source == domain.ModelSourceOfficial {
