@@ -16,28 +16,36 @@ import (
 
 func TestContinueFinishedChannelTaskValidatesClaudeNative(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		authenticated bool
-		detail        string
-		sourceOnly    bool
-		envGroupOnly  bool
-		autoFallback  bool
-		noFallback    bool
-		privateHost   bool
+		name             string
+		authenticated    bool
+		detail           string
+		missingProbe     bool
+		emptyWorkspaceID bool
+		sourceOnly       bool
+		envGroupOnly     bool
+		autoFallback     bool
+		noFallback       bool
+		privateHost      bool
 	}{
 		{name: "unauthenticated uses official fallback", detail: "Claude Code 当前未登录", sourceOnly: true},
 		{name: "authenticated retains inherited runtime", authenticated: true},
 		{name: "unknown auth falls back automatically for legacy environment", envGroupOnly: true, autoFallback: true},
+		{name: "missing probe uses official fallback", missingProbe: true},
+		{name: "empty execution workspace rejects native without probing", emptyWorkspaceID: true, authenticated: true, noFallback: true},
 		{name: "no fallback leaves legacy native task completed", detail: "Claude auth status 无法回答", envGroupOnly: true, noFallback: true},
 		{name: "private chat native fallback retains permissions", detail: "Claude Code 当前未登录", privateHost: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			var probedWorkspaces []string
-			fixture := newChannelFallbackFixture(t, func(_ context.Context, workspaceID string) (bool, string) {
+			probe := func(_ context.Context, workspaceID string) (bool, string) {
 				probedWorkspaces = append(probedWorkspaces, workspaceID)
 				return tc.authenticated, tc.detail
-			})
+			}
+			if tc.missingProbe {
+				probe = nil
+			}
+			fixture := newChannelFallbackFixture(t, probe)
 			database, service := fixture.database, fixture.service
 			service.application = app.NewService(database, nil, nil)
 			t.Cleanup(func() { _ = service.application.Shutdown(ctx) })
@@ -152,14 +160,26 @@ func TestContinueFinishedChannelTaskValidatesClaudeNative(t *testing.T) {
 				}
 			}
 
+			var wantProbedWorkspaces []string
+			if !tc.missingProbe && !tc.emptyWorkspaceID {
+				wantProbedWorkspaces = []string{finished.WorkspaceID}
+			}
+			if tc.emptyWorkspaceID {
+				// Keep the stored fixture valid and pass the empty ID at the continuation boundary.
+				finished.WorkspaceID = ""
+			}
 			const receiptID = "inbound-continuation"
 			continued, err := service.continueFinishedChannelTask(ctx, instance, conversation, endpoint.Kind, finished, receiptID, previousRoute)
-			if !slices.Equal(probedWorkspaces, []string{finished.WorkspaceID}) {
-				t.Fatalf("probed workspaces=%v, want one probe of %q", probedWorkspaces, finished.WorkspaceID)
+			if !slices.Equal(probedWorkspaces, wantProbedWorkspaces) {
+				t.Fatalf("probed workspaces=%q, want %q", probedWorkspaces, wantProbedWorkspaces)
 			}
 			if tc.noFallback {
-				if err == nil || !strings.Contains(err.Error(), tc.detail) || !strings.Contains(err.Error(), "登录 Claude Code") || !strings.Contains(err.Error(), "runtime_default") {
-					t.Fatalf("expected an actionable continuation error with probe detail, got %v", err)
+				if err == nil || !strings.Contains(err.Error(), "claude_native") ||
+					!strings.Contains(err.Error(), "登录 Claude Code") || !strings.Contains(err.Error(), "runtime_default") {
+					t.Fatalf("expected an actionable native continuation error, got %v", err)
+				}
+				if tc.detail != "" && !strings.Contains(err.Error(), tc.detail) {
+					t.Fatalf("error %q does not include probe detail %q", err, tc.detail)
 				}
 				id := stableID("task", "channel-continuation", finished.ID, receiptID)
 				if _, err := database.Task(ctx, id); !errors.Is(err, sql.ErrNoRows) {
@@ -210,7 +230,8 @@ func TestContinueFinishedChannelTaskValidatesClaudeNative(t *testing.T) {
 			// would fail now, such as when the default account has been removed.
 			instance.Config["runtime_default"] = map[string]any{"model_id": "deleted-model"}
 			retried, err := service.continueFinishedChannelTask(ctx, instance, conversation, endpoint.Kind, finished, receiptID, previousRoute)
-			if err != nil || retried.ID != continued.ID || retried.RuntimeConfigSnapshotID != snapshot.ID || len(probedWorkspaces) != 1 {
+			if err != nil || retried.ID != continued.ID || retried.RuntimeConfigSnapshotID != snapshot.ID ||
+				!slices.Equal(probedWorkspaces, wantProbedWorkspaces) {
 				t.Fatalf("redelivery=%#v, err=%v, probes=%v", retried, err, probedWorkspaces)
 			}
 			retriedRoute, err := database.ActiveChannelTaskRoute(ctx, conversation.ID)
