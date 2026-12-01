@@ -640,7 +640,7 @@ export function validateAgentConfigInput(input: AgentConfigValidationInput): str
   if (source === "agy_native" && !modelID) errors.push("请选择 agy Official 模型");
   const levels = effortLevelsForBackend(backend);
   const effort = String(input.reasoningEffort || "");
-  if (!levels.includes(effort)) errors.push(`推理强度无效，可选值：${levels.join(" / ")}`);
+  if (backend !== "agy" && !levels.includes(effort)) errors.push(`推理强度无效，可选值：${levels.join(" / ")}`);
   if (input.availableSkillIDs) {
     const available = new Set(input.availableSkillIDs);
     const invalid = (input.skillIDs || []).filter(id => !available.has(id));
@@ -897,7 +897,7 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
     <h3>执行配置</h3>
     ${runtimeFieldsHTML(options.prefix, options.models, options.accounts, selection, "", {fastMode: "external"})}
     <div class="two agent-config-primary">
-      <label class="agent-effort-field">推理强度<select name="reasoning_effort" id="${options.prefix}-effort" required>${levels.map(level => `<option value="${level}" ${level === effort ? "selected" : ""}>${level}</option>`).join("")}</select></label>
+      <label class="agent-effort-field" ${backend === "agy" ? "hidden" : ""}>推理强度<select name="reasoning_effort" id="${options.prefix}-effort" ${backend === "agy" ? "disabled" : "required"}>${levels.map(level => `<option value="${level}" ${level === effort ? "selected" : ""}>${level}</option>`).join("")}</select></label>
       <label>沙箱（文件访问）<select name="filesystem"><option value="workspace-write" ${filesystem === "workspace-write" ? "selected" : ""}>工作区可写</option><option value="read-only" ${filesystem === "read-only" ? "selected" : ""}>只读</option><option value="danger-full-access" ${filesystem === "danger-full-access" ? "selected" : ""}>完全访问</option></select></label>
     </div>
     <div class="two">

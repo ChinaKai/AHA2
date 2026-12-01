@@ -500,6 +500,7 @@ func TestOfficialProvidersAreInternal(t *testing.T) {
 	for _, group := range []domain.EnvGroup{
 		{ID: "env-official", Name: "Official Codex", ProviderID: domain.OfficialCodexProviderID, Backend: "codex"},
 		{ID: "env-native", Name: "Claude Code Native Runtime", ProviderID: domain.OfficialClaudeProviderID, Backend: "claude"},
+		{ID: domain.AgyNativeEnvGroupID, Name: "Antigravity CLI Native Runtime", ProviderID: domain.AgyNativeProviderID, Backend: "agy"},
 		{ID: "env-visible", Name: "Visible / Model", ProviderID: "visible", Backend: "codex"},
 	} {
 		group.Revision = 1
@@ -514,7 +515,7 @@ func TestOfficialProvidersAreInternal(t *testing.T) {
 	if err != nil || created != 1 {
 		t.Fatalf("BackfillProviders() = %d, %v; want 1", created, err)
 	}
-	for _, id := range []string{domain.OfficialCodexProviderID, domain.OfficialClaudeProviderID} {
+	for _, id := range []string{domain.OfficialCodexProviderID, domain.OfficialClaudeProviderID, domain.AgyNativeProviderID} {
 		if err := database.UpsertProvider(ctx, domain.Provider{
 			ID: id, Name: id, CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
@@ -526,7 +527,7 @@ func TestOfficialProvidersAreInternal(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, provider := range providers {
-		if provider.ID == domain.OfficialCodexProviderID || provider.ID == domain.OfficialClaudeProviderID {
+		if provider.ID == domain.OfficialCodexProviderID || provider.ID == domain.OfficialClaudeProviderID || provider.ID == domain.AgyNativeProviderID {
 			t.Fatalf("internal provider %q leaked into list: %#v", provider.ID, providers)
 		}
 	}

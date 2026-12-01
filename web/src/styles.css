@@ -1549,6 +1549,7 @@ dialog.agent-config-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) 
 .agent-config-section > .two { margin-top: 10px; }
 .agent-config-section > :first-child { margin-top: 0; }
 .agent-config-primary { align-items: end; }
+.agent-effort-field[hidden] { display: none; }
 .agent-effort-field select { font-weight: 700; }
 .agent-config-advanced .task-form-fold { margin: 8px 0; background: var(--color-surface-muted); }
 .agent-config-advanced .task-form-fold:last-child { margin-bottom: 0; }

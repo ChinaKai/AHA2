@@ -13,7 +13,6 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
-	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 func (s *Service) petManageableProject(ctx context.Context, projectID string) (domain.Project, domain.OwnerAssistant, error) {
@@ -394,18 +393,15 @@ func (s *Service) PetDetectWorkspace(ctx context.Context, workspaceID string) (d
 	if err != nil {
 		return domain.Workspace{}, err
 	}
-	detected, detectErr := workspacepkg.Detect(ctx, workspace)
+	if workspace.SSHCredentialRef != "" && s.secrets != nil {
+		workspace.SSHPassword, _ = s.secrets.Get(workspace.SSHCredentialRef)
+	}
+	detected, _ := s.workspaceDetector(ctx, workspace)
 	if detected.ID == "" {
 		detected = workspace
 	}
-	if detected.SSHCredentialRef != "" && s.secrets != nil {
-		detected.SSHPassword, _ = s.secrets.Get(detected.SSHCredentialRef)
-	}
 	if err := s.store.UpdateWorkspaceDetection(ctx, detected); err != nil {
 		return detected, err
-	}
-	if detectErr != nil {
-		return s.store.Workspace(ctx, detected.ID)
 	}
 	return s.store.Workspace(ctx, detected.ID)
 }

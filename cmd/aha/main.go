@@ -492,6 +492,8 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		Settings: database,
 	}
 	appService := app.NewService(database, secretStore, executor)
+	detectWorkspace := (workspace.Detector{AgyBinary: options.agyBinary}).Detect
+	appService.SetWorkspaceDetector(detectWorkspace)
 	knowledgeVaultManager.StartAutoIndex(ctx, 0)
 	appService.SetLegacyKnowledgeDisabled(legacyCutoverApplied)
 	appService.SetKnowledgeVault(knowledgeVaultManager, options.knowledgeVaultRuntimeRead)
@@ -649,7 +651,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	apiServer := httpapi.New(httpapi.Config{
 		Store: database, SyncStore: syncDatabase, Auth: authService, App: appService, Web: webassets.FS(),
 		Logger: logger, SecureCookie: options.secureCookie, AllowCrossOrigin: options.allowCrossOrigin,
-		DetectWorkspace:        (workspace.Detector{AgyBinary: options.agyBinary}).Detect,
+		DetectWorkspace:        detectWorkspace,
 		Secrets:                secretStore,
 		Hardware:               hardwareManager,
 		Browser:                browserService,

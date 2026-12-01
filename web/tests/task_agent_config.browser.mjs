@@ -264,6 +264,13 @@ try {
   const runtime = ({backend, model_source, wire_model}) => ({backend, model_source, wire_model});
   const agyRuntime = wire_model => ({backend: "agy", model_source: "agy_native", wire_model});
   await openDialog();
+  assert.equal(await page.locator("#agent-config-effort").isVisible(), true);
+  await page.selectOption("#agent-config-backend", "agy");
+  assert.equal(await page.locator("#agent-config-effort").isVisible(), false);
+  assert.equal(await page.locator("#agent-config-effort").isDisabled(), true);
+  await page.selectOption("#agent-config-backend", "codex");
+  assert.equal(await page.locator("#agent-config-effort").isVisible(), true);
+  assert.equal(await page.locator("#agent-config-effort").inputValue(), "medium");
   await page.selectOption("#agent-config-backend", "agy");
   assert.equal(await page.locator("#agent-config-model-source").inputValue(), "agy_native");
   assert.equal(await page.locator("#agent-config-agy-native-model").inputValue(), "default");
@@ -282,6 +289,8 @@ try {
   await page.fill('#task-form input[name="title"]', "Create agy Task");
   await page.fill('#task-form textarea[name="request"]', "Use the current CLI model");
   await page.selectOption("#task-backend", "agy");
+  assert.equal(await page.locator("#task-effort").isVisible(), false);
+  assert.equal(await page.locator("#task-effort").isDisabled(), true);
   assert.equal(await page.locator("#task-model-source").inputValue(), "agy_native");
   assert.deepEqual(await page.locator("#task-agy-native-model option").evaluateAll(options => options.map(item => item.value)),
     ["default", "current-id", "selected-id"]);
@@ -290,6 +299,7 @@ try {
   const created = await page.evaluate(() => window.__creates[0]);
   assert.deepEqual(runtime(created), agyRuntime("default"));
   assert.equal("model_id" in created, false);
+  assert.equal("reasoning_effort" in created, false);
   assert.equal(await page.evaluate(() => window.__detectCalls), 0);
 
   await page.evaluate(() => sessionStorage.setItem("fixture.agyUnavailable", "true"));
@@ -298,6 +308,7 @@ try {
   if (await card.isVisible()) await card.click();
   await openDialog();
   assert.equal(await page.locator("#agent-config-backend").inputValue(), "agy");
+  assert.equal(await page.locator("#agent-config-effort").isVisible(), false);
   assert.equal(await page.locator("#agent-config-agy-native-model").inputValue(), "selected-id");
   assert.match(await page.locator("#agent-config-agy-native-help").textContent(), /登录已失效/);
   await page.locator("#agent-config-form button.primary").click();

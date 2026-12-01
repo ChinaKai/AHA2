@@ -384,8 +384,8 @@ func scanProvider(scanner interface{ Scan(...any) error }) (domain.Provider, err
 func (s *Store) ListProviders(ctx context.Context) ([]domain.Provider, error) {
 	// The official runtimes are addressed by sentinel ids rather than by rows, so
 	// they are not providers the operator can pick or edit.
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,base_url,anthropic_base_url,auth_style,credential_ref,credential_configured,created_at,updated_at FROM providers WHERE deleted_at='' AND id NOT IN (?,?) ORDER BY name`,
-		domain.OfficialCodexProviderID, domain.OfficialClaudeProviderID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,base_url,anthropic_base_url,auth_style,credential_ref,credential_configured,created_at,updated_at FROM providers WHERE deleted_at='' AND id NOT IN (?,?,?) ORDER BY name`,
+		domain.OfficialCodexProviderID, domain.OfficialClaudeProviderID, domain.AgyNativeProviderID)
 	if err != nil {
 		return nil, err
 	}
@@ -402,6 +402,11 @@ func (s *Store) ListProviders(ctx context.Context) ([]domain.Provider, error) {
 }
 
 func (s *Store) Provider(ctx context.Context, id string) (domain.Provider, error) {
+	// Older builds could backfill this row. Keep the runtime references intact
+	// and prevent provider administration from remapping or deleting its models.
+	if id == domain.AgyNativeProviderID {
+		return domain.Provider{}, sql.ErrNoRows
+	}
 	return scanProvider(s.db.QueryRowContext(ctx, `SELECT id,name,base_url,anthropic_base_url,auth_style,credential_ref,credential_configured,created_at,updated_at FROM providers WHERE id=? AND deleted_at=''`, id))
 }
 
@@ -852,7 +857,7 @@ func (s *Store) BackfillProviders(ctx context.Context) (int, error) {
 		// the operator's own login. Backfilling one would list a provider nobody
 		// configured, and since this runs at every start, deleting it would not
 		// stick either.
-		if id == "" || id == "stub" || id == domain.OfficialCodexProviderID || id == domain.OfficialClaudeProviderID || existing[id] || seen[id] {
+		if id == "" || id == "stub" || id == domain.OfficialCodexProviderID || id == domain.OfficialClaudeProviderID || id == domain.AgyNativeProviderID || existing[id] || seen[id] {
 			continue
 		}
 		seen[id] = true

@@ -1,11 +1,65 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
+
+func TestPetDetectWorkspaceUsesConfiguredAgyBinary(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("agy model detection uses a Linux runner")
+	}
+	fixture, _, workspace := petReviewFixture(t)
+	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, PetSettingsInput{
+		Enabled: true, ChatModelID: fixture.model.ID, Actions: []string{"walk"},
+		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
+		AllowCreateWorkspaces: boolPointer(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put agy outside PATH and leave AHA2_AGY_BIN unset to exercise the
+	// configuration used when serve is started with just --agy-bin.
+	pathDir := t.TempDir()
+	agyBinary := filepath.Join(t.TempDir(), "custom-agy")
+	t.Setenv("PATH", pathDir)
+	t.Setenv("AHA2_AGY_BIN", "")
+	for path, script := range map[string]string{
+		filepath.Join(pathDir, "uname"): "printf 'Linux\\n'\n",
+		filepath.Join(pathDir, "bwrap"): `while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"`,
+		agyBinary: `case "$1" in
+--version) printf '1.5.20\n';;
+acp)
+  read -r request || exit 1
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+  read -r request || exit 1
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high"}]}}}'
+  ;;
+*) exit 1;;
+esac`,
+	} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture.service.SetWorkspaceDetector((workspacepkg.Detector{AgyBinary: agyBinary}).Detect)
+	detected, err := fixture.service.PetDetectWorkspace(fixture.ctx, workspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, ok := detected.Capabilities["agy"].(map[string]any)
+	if !ok || probe["status"] != "ready" || probe["version"] != "1.5.20" || probe["current_model_id"] != "gemini-4-neon-high" {
+		t.Fatalf("configured agy was not detected and persisted: %#v", detected.Capabilities["agy"])
+	}
+}
 
 func TestPetProjectWorkspaceAdmin(t *testing.T) {
 	fixture := newPetTaskFixture(t)

@@ -104,6 +104,8 @@ type agyProbeSession struct {
 }
 
 func readAgyModelCatalog(ctx context.Context, runner Runner, command Command) (agyProbeSession, string) {
+	probeCtx, stop := context.WithCancel(ctx)
+	defer stop()
 	input := make(chan string, 2)
 	input <- `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n"
 	params, _ := json.Marshal(map[string]any{"cwd": command.Dir, "mcpServers": []any{}})
@@ -116,9 +118,12 @@ func readAgyModelCatalog(ctx context.Context, runner Runner, command Command) (a
 		reason = message
 		nextID = ""
 		close(input)
+		// Once the reply is complete, stop the probe even if the CLI keeps
+		// running after EOF. A shutdown error cannot invalidate that reply.
+		stop()
 	}
 	const sessionFailed = "agy ACP 会话检测失败，请检查 Workspace 主机上的 agy 版本及登录状态后刷新。"
-	result, err := runner.Run(ctx, command, func(line string) {
+	result, err := runner.Run(probeCtx, command, func(line string) {
 		if nextID == "" {
 			return
 		}
@@ -157,8 +162,8 @@ func readAgyModelCatalog(ctx context.Context, runner Runner, command Command) (a
 		}
 		finish("")
 	})
-	if reason != "" {
-		return agyProbeSession{}, reason
+	if nextID == "" {
+		return session, reason
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return agyProbeSession{}, "agy ACP 模型检测超时，请刷新 Workspace 后重试。"
@@ -166,8 +171,5 @@ func readAgyModelCatalog(ctx context.Context, runner Runner, command Command) (a
 	if nextID == "1" && (err != nil || result.ExitCode != 0) {
 		return agyProbeSession{}, "无法启动只读 agy ACP 检测，请确认 Workspace 主机上的 bubblewrap（bwrap）可用。"
 	}
-	if nextID != "" || err != nil || result.ExitCode != 0 {
-		return agyProbeSession{}, sessionFailed
-	}
-	return session, ""
+	return agyProbeSession{}, sessionFailed
 }

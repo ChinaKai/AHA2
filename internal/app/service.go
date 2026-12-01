@@ -242,12 +242,13 @@ type PetHardwareDisconnector interface {
 }
 
 type Service struct {
-	store    *store.Store
-	secrets  SecretResolver
-	executor Executor
-	preparer WorkspacePreparer
-	hub      *EventHub
-	now      func() time.Time
+	store             *store.Store
+	secrets           SecretResolver
+	executor          Executor
+	preparer          WorkspacePreparer
+	workspaceDetector func(context.Context, domain.Workspace) (domain.Workspace, error)
+	hub               *EventHub
+	now               func() time.Time
 	// mcpToolFetch and mcpToolRefreshBudget are the tool-refresh seams: tests
 	// substitute the fetch and shrink the probe budget so the timeout path
 	// runs in milliseconds. A nil fetch uses the real transports; a
@@ -423,6 +424,10 @@ func (s *Service) SetWorkspacePreparer(preparer WorkspacePreparer) {
 	s.preparer = preparer
 }
 
+func (s *Service) SetWorkspaceDetector(detect func(context.Context, domain.Workspace) (domain.Workspace, error)) {
+	s.workspaceDetector = detect
+}
+
 func (s *Service) SetCodexAccountManager(manager *codexaccount.Manager) {
 	s.codex = manager
 }
@@ -510,6 +515,7 @@ func NewService(database *store.Store, secretStore *secrets.FileStore, executor 
 		store:                database,
 		secrets:              secretResolver,
 		executor:             executor,
+		workspaceDetector:    workspacepkg.Detect,
 		hub:                  NewEventHub(),
 		now:                  time.Now,
 		mcpToolRefreshBudget: mcpToolRefreshTimeout,

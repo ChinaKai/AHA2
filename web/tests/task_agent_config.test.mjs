@@ -90,6 +90,8 @@ test("agy Official uses the Workspace catalog and preserves a saved model", () =
   assert.match(html, /<option value="agy_native" selected>agy Official<\/option>/);
   assert.match(html, /data-saved-model="saved-id" required><option value="saved-id" selected>/);
   assert.match(html, /id="task-env-model-field"[^>]* hidden/);
+  assert.match(html, /class="agent-effort-field" hidden>.*id="task-effort" disabled/);
+  assert.deepEqual(validateAgentConfigInput({backend: "agy", modelSource: "agy_native", modelID: "gemini-4-neon-high"}), []);
 
   const probe = {status: "ready", model_ids: ["current-id", "next-id"], current_model_id: "current-id"};
   const options = agyOfficialModelOptions(probe, "");

@@ -10,14 +10,15 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-type agyDetectRunner func(Command, LineHandler) (Result, error)
+type agyDetectRunner func(context.Context, Command, LineHandler) (Result, error)
 
-func (run agyDetectRunner) Run(_ context.Context, command Command, onLine LineHandler) (Result, error) {
-	return run(command, onLine)
+func (run agyDetectRunner) Run(ctx context.Context, command Command, onLine LineHandler) (Result, error) {
+	return run(ctx, command, onLine)
 }
 
 func TestDetectAgyOnSSHWorkspace(t *testing.T) {
@@ -25,6 +26,7 @@ func TestDetectAgyOnSSHWorkspace(t *testing.T) {
 		name, status, health string
 	}{
 		{"ready", probeReady, "ready"},
+		{"ready before stalled shutdown", probeReady, "ready"},
 		{"missing CLI", probeNotInstalled, "ready"},
 		{"version failure", probeExecutionFailed, "degraded"},
 		{"missing sandbox", probeExecutionFailed, "degraded"},
@@ -38,7 +40,7 @@ func TestDetectAgyOnSSHWorkspace(t *testing.T) {
 				t.Fatal("SSH detection must select the SSH runner")
 			}
 			var probes []string
-			runner := agyDetectRunner(func(command Command, onLine LineHandler) (Result, error) {
+			runner := agyDetectRunner(func(ctx context.Context, command Command, onLine LineHandler) (Result, error) {
 				switch command.Executable {
 				case "pwd":
 					return Result{Stdout: item.RootPath}, nil
@@ -89,6 +91,14 @@ func TestDetectAgyOnSSHWorkspace(t *testing.T) {
 					default:
 						t.Fatal("detection left ACP stdin open")
 					}
+					if test.name == "ready before stalled shutdown" {
+						select {
+						case <-ctx.Done():
+							return Result{}, ctx.Err()
+						case <-time.After(time.Second):
+							t.Fatal("probe did not stop the CLI after the final ACP reply")
+						}
+					}
 					return Result{}, nil
 				default:
 					return Result{}, errors.New("unexpected command")
@@ -118,6 +128,40 @@ func TestDetectAgyOnSSHWorkspace(t *testing.T) {
 				t.Fatalf("probe commands = %v, want %v", probes, wantProbes)
 			}
 		})
+	}
+}
+
+func TestProbeAgyTotalTimeout(t *testing.T) {
+	t.Parallel()
+	// A runner that honors the separate command limits would otherwise spend
+	// 4s on the version probe and another 12s waiting for the ACP response.
+	watchdog, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	started := time.Now()
+	runner := agyDetectRunner(func(ctx context.Context, command Command, _ LineHandler) (Result, error) {
+		deadline, ok := ctx.Deadline()
+		if budget := deadline.Sub(started); !ok || budget < 15*time.Second || budget > 16*time.Second {
+			t.Fatalf("%s did not inherit the 15-second total deadline: %s", command.Executable, budget)
+		}
+		ctx, cancel := context.WithTimeout(ctx, command.Timeout)
+		defer cancel()
+		if command.Executable == "agy" {
+			select {
+			case <-time.After(4 * time.Second):
+				return Result{Stdout: "1.5.20"}, nil
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			}
+		}
+		<-ctx.Done()
+		return Result{}, ctx.Err()
+	})
+	probe, failed := probeAgyBackend(watchdog, runner, domain.Workspace{Platform: "Linux"}, "agy")
+	elapsed := time.Since(started)
+	t.Logf("version and ACP probes took %s", elapsed.Round(time.Millisecond))
+	if elapsed < 15*time.Second || watchdog.Err() != nil ||
+		!failed || probe["status"] != probeExecutionFailed || !strings.Contains(probe["error"].(string), "超时") {
+		t.Fatalf("probe did not stop at the shared deadline: elapsed=%s result=%#v", elapsed, probe)
 	}
 }
 

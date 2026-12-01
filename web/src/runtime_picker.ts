@@ -329,6 +329,11 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
 
   const effort = document.querySelector<HTMLSelectElement>(`#${prefix}-effort`);
   if (!effort) return;
+  const effortField = effort.closest("label");
+  if (effortField) effortField.hidden = agy;
+  effort.disabled = agy;
+  effort.required = !agy;
+  if (agy) return;
   const previousEffort = effort.value;
   const effortLevels = backend === "claude"
     ? ["low", "medium", "high", "xhigh", "max"]
@@ -336,7 +341,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   effort.innerHTML = effortLevels.map(level => option(level, level, level === previousEffort)).join("");
   const selectedModel = official
     ? accountModels(accounts, accountSelect.value).find(model => model.wire_model === wireSelect.value)
-    : native || agy
+    : native
       ? undefined
       : models.find(model => model.id === modelSelect.value);
   // Once someone picks an effort explicitly, changing the model must not
