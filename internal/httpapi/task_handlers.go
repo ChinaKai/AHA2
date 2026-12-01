@@ -1150,6 +1150,15 @@ func (s *Server) applyTurnContextUsage(ctx context.Context, turns []domain.Turn)
 			turn.Usage = map[string]any{}
 		}
 		rawInput := usageNumber(turn.Usage, "input_tokens")
+		if turn.ContextWindow > 0 && turn.Usage["context_used_tokens"] != nil {
+			// ACP reports context occupancy independently of its per-prompt
+			// token totals.
+			turn.Usage["context_tokens"] = usageNumber(turn.Usage, "context_used_tokens")
+			if rawInput > 0 {
+				turn.Usage["total_input_tokens"] = rawInput
+			}
+			continue
+		}
 		if rawInput <= 0 {
 			if !turn.Status.Terminal() && turn.PromptChars > 0 {
 				turn.Usage["context_tokens"] = float64(turn.PromptChars) / 4

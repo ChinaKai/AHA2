@@ -108,6 +108,9 @@ func (runner *SSHRunner) runWithReverseForward(ctx context.Context, command Comm
 			// Both cases take the tunnel: it is the only candidate that can work
 			// for a remote workspace whose configured address is loopback.
 			setCommandEnv(command, command.ReverseForward.EnvName, tunnelURL)
+			if resolved := command.ReverseForward.OnResolved; resolved != nil {
+				resolved(tunnelURL)
+			}
 			return runner.execCommand(ctx, client, command, platform, onLine)
 		default:
 			cause = fmt.Sprintf("%s；隧道已建立但工作区无法通过它访问 AHA（%s）", cause, probeErr)

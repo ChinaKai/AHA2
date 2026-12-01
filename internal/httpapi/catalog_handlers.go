@@ -617,7 +617,7 @@ func (s *Server) listModels(writer http.ResponseWriter, request *http.Request) {
 	}
 	visible := make([]domain.Model, 0, len(items))
 	for _, item := range items {
-		if item.Source != domain.ModelSourceOfficial && item.Source != domain.ModelSourceClaudeNative {
+		if item.Source != domain.ModelSourceOfficial && item.Source != domain.ModelSourceClaudeNative && item.Source != domain.ModelSourceAgyNative {
 			visible = append(visible, item)
 		}
 	}

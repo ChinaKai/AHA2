@@ -21,11 +21,12 @@ type Executor struct {
 	Codex    backend.Codex
 	Claude   backend.Claude
 	DSH      backend.DSH
+	Agy      backend.Agy
 	Settings BackendSettingsProvider
 }
 
 func (executor Executor) Execute(ctx context.Context, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
-	codex, claude, dsh, err := executor.configuredAdapters(ctx)
+	codex, claude, dsh, agy, err := executor.configuredAdapters(ctx)
 	if err != nil {
 		return app.ExecutionResult{}, err
 	}
@@ -36,6 +37,8 @@ func (executor Executor) Execute(ctx context.Context, request app.ExecutionReque
 		return executor.runClaude(ctx, claude, request, emit)
 	case "dsh":
 		return executor.runDSH(ctx, dsh, request, emit)
+	case "agy":
+		return executor.runAgy(ctx, agy, request, emit)
 	default:
 		return app.ExecutionResult{}, fmt.Errorf("unsupported backend %q", request.Snapshot.Backend)
 	}
@@ -53,12 +56,14 @@ func (executor Executor) BackendBinary(name string) string {
 		return strings.TrimSpace(executor.Claude.Binary)
 	case "dsh":
 		return strings.TrimSpace(executor.DSH.Binary)
+	case "agy":
+		return strings.TrimSpace(executor.Agy.Binary)
 	default:
 		return ""
 	}
 }
 
-func (executor Executor) configuredAdapters(ctx context.Context) (backend.Codex, backend.Claude, backend.DSH, error) {
+func (executor Executor) configuredAdapters(ctx context.Context) (backend.Codex, backend.Claude, backend.DSH, backend.Agy, error) {
 	settings := domain.BackendSettings{
 		IdleTimeoutSeconds: domain.DefaultBackendIdleTimeoutSeconds,
 		TurnTimeoutSeconds: domain.DefaultBackendTurnTimeoutSeconds,
@@ -67,7 +72,7 @@ func (executor Executor) configuredAdapters(ctx context.Context) (backend.Codex,
 		var err error
 		settings, err = executor.Settings.BackendSettings(ctx)
 		if err != nil {
-			return backend.Codex{}, backend.Claude{}, backend.DSH{}, fmt.Errorf("read backend timeout settings: %w", err)
+			return backend.Codex{}, backend.Claude{}, backend.DSH{}, backend.Agy{}, fmt.Errorf("read backend timeout settings: %w", err)
 		}
 	}
 	codex := executor.Codex
@@ -79,7 +84,10 @@ func (executor Executor) configuredAdapters(ctx context.Context) (backend.Codex,
 	dsh := executor.DSH
 	dsh.IdleTimeout = time.Duration(settings.IdleTimeoutSeconds) * time.Second
 	dsh.Timeout = time.Duration(settings.TurnTimeoutSeconds) * time.Second
-	return codex, claude, dsh, nil
+	agy := executor.Agy
+	agy.IdleTimeout = time.Duration(settings.IdleTimeoutSeconds) * time.Second
+	agy.Timeout = time.Duration(settings.TurnTimeoutSeconds) * time.Second
+	return codex, claude, dsh, agy, nil
 }
 
 // newBackendRequest fills the fields every backend shares.
@@ -115,6 +123,30 @@ func modelSupportsImageInput(model domain.Model) bool {
 		return true
 	}
 	return value
+}
+
+func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+	environment := make(map[string]string, len(request.Environment)+1)
+	for name, value := range request.Environment {
+		environment[name] = value
+	}
+	if request.BackendSessionID != "" {
+		environment[backend.AgyRunSessionEnv] = request.BackendSessionID
+	}
+	backendRequest := newBackendRequest(request, request.Snapshot.WireModel, environment)
+	if request.Workspace.ReadOnly || request.Task.ReadOnly {
+		backendRequest.Filesystem = "read-only"
+	}
+	if backendRequest.Filesystem != "read-only" &&
+		(request.Task.Isolation != "worktree" || request.Task.TaskWorkspacePath == "") {
+		return app.ExecutionResult{}, fmt.Errorf("agy write Turns require a Task worktree")
+	}
+	result, err := adapter.Execute(ctx, backendRequest, func(event backend.Event) {
+		emit(app.ExecutionEvent{Type: event.Type, Data: event.Data})
+	})
+	return app.ExecutionResult{
+		Reply: result.Reply, ExitCode: result.ExitCode, ProviderSessionID: result.ProviderSessionID,
+	}, err
 }
 
 func (executor Executor) runDSH(ctx context.Context, adapter backend.DSH, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {

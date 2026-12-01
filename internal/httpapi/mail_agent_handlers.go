@@ -820,6 +820,11 @@ func (s *Server) agentMailMCP(writer http.ResponseWriter, request *http.Request)
 		})
 	}
 	switch payload.Method {
+	case "server/discover":
+		writeJSON(writer, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0", "id": payload.ID,
+			"error": map[string]any{"code": -32601, "message": "method not found"},
+		})
 	case "initialize":
 		respond(map[string]any{
 			"protocolVersion": "2025-06-18",

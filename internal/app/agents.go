@@ -501,7 +501,8 @@ func (s *Service) recordAgentConfigUpdate(
 	ctx context.Context, agent domain.TaskAgent, previous AgentRuntimeConfigSummary, now time.Time,
 ) {
 	modelName := agent.ModelName
-	if agent.ModelSource == domain.ModelSourceOfficial || agent.ModelSource == domain.ModelSourceClaudeNative || modelName == "" {
+	if agent.ModelSource == domain.ModelSourceOfficial || agent.ModelSource == domain.ModelSourceClaudeNative ||
+		agent.ModelSource == domain.ModelSourceAgyNative || modelName == "" {
 		modelName = agent.WireModel
 	}
 	accountName := ""
@@ -521,6 +522,8 @@ func (s *Service) recordAgentConfigUpdate(
 		source = "Official"
 	} else if agent.ModelSource == domain.ModelSourceClaudeNative {
 		source = "Official"
+	} else if agent.ModelSource == domain.ModelSourceAgyNative {
+		source = "Antigravity CLI"
 	}
 	summary := fmt.Sprintf("%s 配置已更新：%s · %s · %s", agent.AgentID, agent.Backend, source, modelName)
 	if agent.InheritMain {
@@ -563,7 +566,7 @@ func (s *Service) deriveModelSelection(
 	if !ok {
 		return runtimeSelectionInput{}, codedErrorf(
 			ErrCodeModelSourceInvalid, http.StatusBadRequest,
-			"model_source 必须是 provider、official 或 claude_native（也接受 env、codex_official）",
+			"model_source 必须是 provider、official、claude_native 或 agy_native（也接受 env、codex_official）",
 		)
 	}
 	baseSource := domain.RuntimeModelSource(base.EnvGroupID, base.CodexAccountID)
@@ -647,6 +650,22 @@ func (s *Service) deriveModelSelection(
 		if modelID == "" {
 			return runtimeSelectionInput{}, codedErrorf(
 				ErrCodeModelRequired, http.StatusBadRequest, "选择 provider 模型源时必须提供 model_id",
+			)
+		}
+	case domain.ModelSourceAgyNative:
+		if backend == "" {
+			backend = "agy"
+		}
+		if wireModel == "" && modelFound {
+			wireModel = selectedModel.WireModel
+		}
+		if wireModel == "" && baseSource == domain.ModelSourceAgyNative {
+			wireModel = base.WireModel
+		}
+		if modelFound && wireModel != selectedModel.WireModel {
+			return runtimeSelectionInput{}, codedErrorf(
+				ErrCodeModelSelectionInvalid, http.StatusBadRequest,
+				"wire_model=%s 与模型 %q 的 wire_model=%s 不一致", wireModel, modelID, selectedModel.WireModel,
 			)
 		}
 	case domain.ModelSourceClaudeNative:

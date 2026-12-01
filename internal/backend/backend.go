@@ -19,7 +19,7 @@ type Request struct {
 	// images reads the resolved value instead of re-guessing the default.
 	SupportsImageInput bool
 	// FastMode selects the accelerated service tier where the backend has one.
-	FastMode bool
+	FastMode            bool
 	StreamIdleTimeoutMS int
 	StreamMaxRetries    int
 	Environment         map[string]string
@@ -68,7 +68,8 @@ type LiveInbox interface {
 // token; adapters must reference the variable rather than copy its value into
 // argv or a generated file. Env and Headers are credentials for the MCP server
 // itself: adapters must render them into an owner-only file (Claude, Codex) or
-// the DSH profile patch, never into a process command line.
+// the DSH profile patch, never into a process command line. An adapter whose
+// CLI persists credentials must reject credential-bearing registrations.
 type MCPServer struct {
 	Name      string
 	Transport string

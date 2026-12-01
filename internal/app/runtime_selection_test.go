@@ -138,6 +138,37 @@ func TestOfficialCodexSelectionRejectsMissingOrUnknownAccount(t *testing.T) {
 	}
 }
 
+func TestAgyNativeRuntimeSnapshot(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	service := NewService(database, nil, nil)
+	for _, wireModel := range []string{"default", "model-discovered-by-acp"} {
+		model, group, account, err := service.resolveRuntimeSelection(ctx, runtimeSelectionInput{
+			Backend: "agy", ModelSource: domain.ModelSourceAgyNative, WireModel: wireModel,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if model.Source != domain.ModelSourceAgyNative || model.Backend != "agy" ||
+			model.WireAPI != "acp" || model.WireModel != wireModel ||
+			group.ID != domain.AgyNativeEnvGroupID || len(group.Environment)+len(group.SecretRefs) != 0 || account != "" {
+			t.Fatal("agy runtime was not resolved as a credential-free host login")
+		}
+		snapshot := domain.RuntimeConfigSnapshot{
+			Backend: model.Backend, ModelID: model.ID, WireModel: wireModel, EnvGroupID: group.ID,
+		}
+		choice, err := service.deriveModelSelection(ctx, "", "", "", "", "", snapshot)
+		if err != nil || choice.ModelSource != domain.ModelSourceAgyNative ||
+			choice.Backend != "agy" || choice.WireModel != wireModel {
+			t.Fatalf("snapshot did not preserve the agy model: %+v, %v", choice, err)
+		}
+	}
+}
+
 func TestClaudeNativeSelectionCreatesSyntheticRuntimeWithoutCredentials(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

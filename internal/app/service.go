@@ -1650,6 +1650,8 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 		if snapshot.Backend == "dsh" {
 			query.SessionFlag = "--session-id"
+		} else if snapshot.Backend == "agy" {
+			query = workspacepkg.WriterQuery{EnvName: backend.AgyRunSessionEnv, EnvValue: reusableSession.ID}
 		}
 		if err := s.stopLeftoverBackendWriter(ctx, task, workspace, query); err != nil {
 			// The old writer could not be confirmed dead; starting a second one
@@ -1848,6 +1850,11 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			if usage, ok := event.Data["usage"].(map[string]any); ok {
 				latestSessionUsage = cloneUsageMap(usage)
 				turn.Usage = turnUsage(snapshot.Backend, usage, sessionUsageBaseline)
+				if snapshot.Backend == "agy" {
+					if window := usageValue(usage["context_window"]); window > 0 {
+						turn.ContextWindow = int64(window)
+					}
+				}
 			}
 		}
 		_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)

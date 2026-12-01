@@ -32,12 +32,18 @@ func (s *Service) resolveRuntimeSelection(
 	if source == domain.ModelSourceClaudeNative {
 		return s.resolveClaudeNativeSelection(ctx, input)
 	}
+	if source == domain.ModelSourceAgyNative {
+		return s.resolveAgyNativeSelection(ctx, input)
+	}
 	if source != domain.ModelSourceProvider {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("model_source must be env, official, or claude_native")
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("model_source must be env, official, claude_native, or agy_native")
 	}
 	model, err := s.store.Model(ctx, strings.TrimSpace(input.ModelID))
 	if err != nil {
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("model: %w", err)
+	}
+	if model.Backend == "agy" {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy requires model_source=agy_native")
 	}
 	if model.Source != "" && model.Source != domain.ModelSourceProvider {
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("managed models must be selected through their runtime source")
@@ -61,6 +67,41 @@ func (s *Service) resolveRuntimeSelection(
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("env group provider does not match model provider")
 	}
 	return model, envGroup, "", nil
+}
+
+func (s *Service) resolveAgyNativeSelection(ctx context.Context, input runtimeSelectionInput) (domain.Model, domain.EnvGroup, string, error) {
+	if backend := strings.TrimSpace(input.Backend); backend != "" && backend != "agy" {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_native requires the agy backend")
+	}
+	if strings.TrimSpace(input.CodexAccountID) != "" {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_native uses the workspace host login")
+	}
+	wireModel := strings.TrimSpace(input.WireModel)
+	if wireModel == "" {
+		wireModel = "default"
+	}
+	if len(wireModel) > 160 || strings.ContainsAny(wireModel, " \t\r\n") {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("invalid agy ACP model ID")
+	}
+	now := s.now().UTC()
+	group := domain.EnvGroup{
+		ID: domain.AgyNativeEnvGroupID, Name: "Antigravity CLI Native Runtime",
+		ProviderID: domain.AgyNativeProviderID, Backend: "agy", Revision: 1,
+		Environment: map[string]string{}, SecretRefs: map[string]string{}, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.store.UpsertEnvGroup(ctx, group); err != nil {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy native env group: %w", err)
+	}
+	model := domain.Model{
+		ID: domain.AgyNativeModelID(wireModel), DisplayName: "Antigravity CLI / " + wireModel,
+		ProviderID: domain.AgyNativeProviderID, Source: domain.ModelSourceAgyNative,
+		Backend: "agy", WireModel: wireModel, WireAPI: "acp", DefaultEnvGroupID: group.ID,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.store.UpsertModel(ctx, model); err != nil {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy native runtime model: %w", err)
+	}
+	return model, group, "", nil
 }
 
 func (s *Service) resolveClaudeNativeSelection(

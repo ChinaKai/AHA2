@@ -15,6 +15,9 @@ const (
 	ModelSourceProvider      = "provider"
 	ModelSourceOfficial      = "official"
 	ModelSourceClaudeNative  = "claude_native"
+	AgyNativeProviderID      = "native-agy"
+	AgyNativeEnvGroupID      = "env_agy_native"
+	ModelSourceAgyNative     = "agy_native"
 )
 
 // OfficialCodexModelID is the stable catalog identity for one account/model
@@ -33,6 +36,13 @@ func ClaudeNativeModelID(wireModel string) string {
 	return fmt.Sprintf("model_claude_native_%x", digest[:8])
 }
 
+// AgyNativeModelID identifies an ACP model selection independent of the
+// workspace login that will make the selection.
+func AgyNativeModelID(wireModel string) string {
+	digest := sha256.Sum256([]byte(strings.TrimSpace(wireModel)))
+	return fmt.Sprintf("model_agy_native_%x", digest[:8])
+}
+
 // NormalizeModelSource maps request-facing aliases to the canonical runtime
 // source. An empty value stays empty so callers can tell "not asked" from an
 // explicit choice; ok is false for an unknown value.
@@ -46,6 +56,8 @@ func NormalizeModelSource(value string) (string, bool) {
 		return ModelSourceOfficial, true
 	case "claude_native":
 		return ModelSourceClaudeNative, true
+	case "agy_native":
+		return ModelSourceAgyNative, true
 	default:
 		return "", false
 	}
@@ -58,6 +70,8 @@ func RuntimeModelSource(envGroupID, codexAccountID string) string {
 	switch {
 	case envGroupID == ClaudeNativeEnvGroupID:
 		return ModelSourceClaudeNative
+	case envGroupID == AgyNativeEnvGroupID:
+		return ModelSourceAgyNative
 	case strings.TrimSpace(codexAccountID) != "":
 		return ModelSourceOfficial
 	default:

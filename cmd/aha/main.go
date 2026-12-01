@@ -148,6 +148,7 @@ type serveOptions struct {
 	codexBinary           string
 	claudeBinary          string
 	dshBinary             string
+	agyBinary             string
 	localOwnerIngest      bool
 	knowledgeVaultEnabled bool
 	// knowledgeVaultEnabledSet records an explicit support-only override of the
@@ -198,6 +199,7 @@ func parseServeOptions(name string, args []string) (serveOptions, error) {
 	codexBinary := flags.String("codex-bin", envOr("AHA2_CODEX_BIN", "codex"), "Codex executable")
 	claudeBinary := flags.String("claude-bin", envOr("AHA2_CLAUDE_BIN", "claude"), "Claude Code executable")
 	dshBinary := flags.String("dsh-bin", envOr("AHA2_DSH_BIN", "dsh"), "DeepSeek Harness executable")
+	agyBinary := flags.String("agy-bin", envOr("AHA2_AGY_BIN", "agy"), "Antigravity CLI executable on the Task workspace host")
 	localOwnerIngest := flags.Bool("local-owner-ingest", envBool("AHA2_LOCAL_OWNER_INGEST"), "enable the loopback-only local owner message ingest endpoint")
 	knowledgeVaultEnabled := flags.Bool("knowledge-vault-enabled", envBool("AHA2_KNOWLEDGE_VAULT_ENABLED"), "support-only startup override for the file-backed knowledge vault switch (normally leave unset so fresh installs default on and upgrades wait for verified migration)")
 	knowledgeVaultRuntimeRead := flags.Bool("knowledge-vault-runtime-read", envBoolOr("AHA2_KNOWLEDGE_VAULT_RUNTIME_READ", true), "support-only emergency read cutoff (not shown in the Web UI; unset AHA2_KNOWLEDGE_VAULT_READ_PROJECTS means all projects)")
@@ -236,7 +238,7 @@ func parseServeOptions(name string, args []string) (serveOptions, error) {
 		mailTaskBaseURL:     *mailTaskBaseURL,
 		mailDownloadBaseURL: *mailDownloadBaseURL, mailDownloadListen: *mailDownloadListen,
 		logLevel: *logLevel, codexBinary: *codexBinary,
-		claudeBinary: *claudeBinary, dshBinary: *dshBinary,
+		claudeBinary: *claudeBinary, dshBinary: *dshBinary, agyBinary: *agyBinary,
 		localOwnerIngest:           *localOwnerIngest,
 		knowledgeVaultEnabled:      *knowledgeVaultEnabled,
 		knowledgeVaultEnabledSet:   knowledgeVaultEnabledSet,
@@ -486,6 +488,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		Codex:    backend.Codex{Binary: options.codexBinary},
 		Claude:   backend.Claude{Binary: options.claudeBinary},
 		DSH:      backend.DSH{Binary: options.dshBinary},
+		Agy:      backend.Agy{Binary: options.agyBinary},
 		Settings: database,
 	}
 	appService := app.NewService(database, secretStore, executor)

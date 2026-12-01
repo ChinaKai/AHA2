@@ -433,7 +433,12 @@ func TestAgentMailMCPTools(t *testing.T) {
 			"jsonrpc": "2.0", "id": 1, "method": method, "params": params,
 		})
 	}
-	status, body := mcp("initialize", map[string]any{})
+	status, body := mcp("server/discover", map[string]any{})
+	discoverError, _ := body["error"].(map[string]any)
+	if status != http.StatusOK || discoverError["code"] != float64(-32601) {
+		t.Fatalf("server/discover status=%d payload=%#v", status, body)
+	}
+	status, body = mcp("initialize", map[string]any{})
 	if status != http.StatusOK || body["result"].(map[string]any)["serverInfo"].(map[string]any)["name"] != "aha2-mail" {
 		t.Fatalf("initialize status=%d body=%#v", status, body)
 	}

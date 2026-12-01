@@ -20,33 +20,33 @@ func (settings staticBackendSettings) BackendSettings(context.Context) (domain.B
 	return settings.value, nil
 }
 
-func TestConfiguredAdaptersUsePersistedTimeoutsForBothBackends(t *testing.T) {
+func TestConfiguredAdaptersUsePersistedTimeouts(t *testing.T) {
 	t.Parallel()
 	executor := Executor{Settings: staticBackendSettings{value: domain.BackendSettings{
 		IdleTimeoutSeconds: 17 * 60,
 		TurnTimeoutSeconds: 11 * 60 * 60,
 	}}}
-	codex, claude, dsh, err := executor.configuredAdapters(context.Background())
+	codex, claude, dsh, agy, err := executor.configuredAdapters(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if codex.IdleTimeout != 17*time.Minute || claude.IdleTimeout != 17*time.Minute || dsh.IdleTimeout != 17*time.Minute {
-		t.Fatalf("idle timeouts differ: codex=%s claude=%s dsh=%s", codex.IdleTimeout, claude.IdleTimeout, dsh.IdleTimeout)
+	if codex.IdleTimeout != 17*time.Minute || claude.IdleTimeout != 17*time.Minute || dsh.IdleTimeout != 17*time.Minute || agy.IdleTimeout != 17*time.Minute {
+		t.Fatalf("idle timeouts differ: codex=%s claude=%s dsh=%s agy=%s", codex.IdleTimeout, claude.IdleTimeout, dsh.IdleTimeout, agy.IdleTimeout)
 	}
-	if codex.Timeout != 11*time.Hour || claude.Timeout != 11*time.Hour || dsh.Timeout != 11*time.Hour {
-		t.Fatalf("turn timeouts differ: codex=%s claude=%s dsh=%s", codex.Timeout, claude.Timeout, dsh.Timeout)
+	if codex.Timeout != 11*time.Hour || claude.Timeout != 11*time.Hour || dsh.Timeout != 11*time.Hour || agy.Timeout != 11*time.Hour {
+		t.Fatalf("turn timeouts differ: codex=%s claude=%s dsh=%s agy=%s", codex.Timeout, claude.Timeout, dsh.Timeout, agy.Timeout)
 	}
 }
 
 func TestConfiguredAdaptersUseTenMinuteAndTenHourDefaults(t *testing.T) {
 	t.Parallel()
-	codex, claude, dsh, err := (Executor{}).configuredAdapters(context.Background())
+	codex, claude, dsh, agy, err := (Executor{}).configuredAdapters(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if codex.IdleTimeout != 10*time.Minute || claude.IdleTimeout != 10*time.Minute || dsh.IdleTimeout != 10*time.Minute ||
-		codex.Timeout != 10*time.Hour || claude.Timeout != 10*time.Hour || dsh.Timeout != 10*time.Hour {
-		t.Fatalf("unexpected defaults: codex=%#v claude=%#v dsh=%#v", codex, claude, dsh)
+	if codex.IdleTimeout != 10*time.Minute || claude.IdleTimeout != 10*time.Minute || dsh.IdleTimeout != 10*time.Minute || agy.IdleTimeout != 10*time.Minute ||
+		codex.Timeout != 10*time.Hour || claude.Timeout != 10*time.Hour || dsh.Timeout != 10*time.Hour || agy.Timeout != 10*time.Hour {
+		t.Fatalf("unexpected defaults: codex=%#v claude=%#v dsh=%#v agy=%#v", codex, claude, dsh, agy)
 	}
 }
 

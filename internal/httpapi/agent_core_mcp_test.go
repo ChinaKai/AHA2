@@ -215,6 +215,21 @@ func TestAgentCoreMCPRequiresCapabilityAndRunningTurn(t *testing.T) {
 	}
 	response.Body.Close()
 
+	// agy probes discovery before initialize. A standard method-not-found
+	// response lets it fall back to the established MCP handshake.
+	response = agentRequest(t, url, http.MethodPost, token, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "server/discover",
+	})
+	var discover struct {
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	decodeResponse(t, response, &discover)
+	if response.StatusCode != http.StatusOK || discover.Error.Code != -32601 {
+		t.Fatalf("server/discover status=%d code=%d", response.StatusCode, discover.Error.Code)
+	}
+
 	response = agentRequest(t, url, http.MethodPost, token, map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "initialize",
 	})
