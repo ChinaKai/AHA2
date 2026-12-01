@@ -47,7 +47,7 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string) (Channe
 // its matching route, including when the initial message came from the owner.
 func (s *Store) ChannelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding) (ownerOnly bool, err error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT source_kind, payload_json FROM agent_inbox
+		SELECT source_kind, source_agent_id, payload_json FROM agent_inbox
 		WHERE task_id=? AND target_agent_id=?
 		  AND ((batch_id=? AND batch_id<>'') OR (delivered_turn_id=? AND delivered_turn_id<>''))`,
 		turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID)
@@ -57,8 +57,8 @@ func (s *Store) ChannelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 	defer rows.Close()
 	var ownerInput, otherInput bool
 	for rows.Next() {
-		var source, raw string
-		if err := rows.Scan(&source, &raw); err != nil {
+		var source, sourceAgent, raw string
+		if err := rows.Scan(&source, &sourceAgent, &raw); err != nil {
 			return false, err
 		}
 		var payload map[string]json.RawMessage
@@ -83,12 +83,14 @@ func (s *Store) ChannelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 			}
 			continue
 		}
-		switch source {
-		case "owner_message", "pet_delegate_message":
-			ownerInput = true
-		case "channel_group_message", "channel_message":
+		if _, received := payload["channel_receipt_id"]; received || source == "channel_group_message" || source == "channel_message" {
 			return false, errors.New("channel document Turn provenance is missing")
-		default:
+		}
+		var origin string
+		_ = json.Unmarshal(payload["source"], &origin)
+		if source == "owner_message" && sourceAgent == "owner" && origin == domain.OwnerWebMessageSource {
+			ownerInput = true
+		} else {
 			otherInput = true
 		}
 	}

@@ -112,7 +112,7 @@ func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallC
 	if err != nil {
 		return channelDocumentAccess{}, false
 	}
-	return channelDocumentAccess{boundID: binding.InstanceID, crossInstance: ownerOnly || binding.InstanceID == ""}, true
+	return channelDocumentAccess{boundID: binding.InstanceID, crossInstance: ownerOnly}, true
 }
 
 func (s *Service) AgentChannelDocumentAllowed(ctx context.Context, call AgentCallContext) bool {
@@ -192,7 +192,7 @@ func (s *Service) readChannelDocument(ctx context.Context, taskID string, access
 		selectedID = access.boundID
 	} else if !access.crossInstance && selectedID != access.boundID {
 		instance.ID = access.boundID
-		return ChannelDocument{}, channelDocumentError{"channel_doc_instance_forbidden", "当前 Turn 只能读取已绑定渠道实例有权访问的文档"}
+		return ChannelDocument{}, channelDocumentError{"channel_doc_instance_forbidden", "只有 owner 的 Web Turn 可以显式选择其他渠道实例"}
 	}
 	if selectedID != "" {
 		item, lookupErr := s.store.ChannelInstance(ctx, selectedID)

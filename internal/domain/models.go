@@ -622,6 +622,8 @@ type Turn struct {
 	Error                    string         `json:"error,omitempty"`
 }
 
+const OwnerWebMessageSource = "owner_web"
+
 type Message struct {
 	ID              string    `json:"id"`
 	TaskID          string    `json:"task_id"`

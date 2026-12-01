@@ -1343,7 +1343,7 @@ func (s *Server) submitMessageForAgent(writer http.ResponseWriter, request *http
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
-	turn, err := s.app.SubmitAgentMessageWithAttachments(request.Context(), request.PathValue("id"), agentID, payload.Content, payload.AttachmentIDs)
+	turn, err := s.app.SubmitOwnerWebMessageWithAttachments(request.Context(), request.PathValue("id"), agentID, payload.Content, payload.AttachmentIDs)
 	if err != nil {
 		status := http.StatusBadRequest
 		code := "submit_message_failed"

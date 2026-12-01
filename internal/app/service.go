@@ -909,6 +909,12 @@ func (s *Service) SubmitAgentMessageWithAttachments(ctx context.Context, taskID,
 	return s.submitMessageWithSource(ctx, taskID, agentID, content, attachmentIDs, "", "", "", nil, "owner", "owner_message", false)
 }
 
+// SubmitOwnerWebMessageWithAttachments is for the authenticated Owner message
+// endpoints. The server assigns provenance independently of the request body.
+func (s *Service) SubmitOwnerWebMessageWithAttachments(ctx context.Context, taskID, agentID, content string, attachmentIDs []string) (domain.Turn, error) {
+	return s.submitMessageWithSource(ctx, taskID, agentID, content, attachmentIDs, "", "", "", nil, "owner", domain.OwnerWebMessageSource, false)
+}
+
 // SubmitPetDelegatedMessage writes a target task message that is visibly from
 // the pet, not from the owner. It uses the same Turn pipeline while keeping the
 // source distinct so the target Agent does not inherit owner identity.
@@ -1037,6 +1043,9 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 		Sender:    sender,
 		Content:   content,
 		CreatedAt: now,
+	}
+	if sourceKind == domain.OwnerWebMessageSource {
+		message.Source = domain.OwnerWebMessageSource
 	}
 	if local != nil {
 		message.Source = local.Source

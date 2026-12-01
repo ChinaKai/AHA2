@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -111,7 +113,7 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	task := createHardwareAPITask(t, h.database)
 	turn := createCoreTurn(t, h.database, task, "main", "batch-document-web")
-	seedKnowledgeMCPInbox(t, h.dbPath, task, turn, "plain")
+	seedKnowledgeMCPInbox(t, h.dbPath, task, turn, `raw:{"source":"owner_web"}`)
 	token := h.issue(task.ID, turn.AgentID, turn.ID)
 	url := h.server.URL + "/api/v1/agent/channel/mcp"
 	args := map[string]any{"url": "https://example.feishu.cn/wiki/mock-token"}
@@ -161,7 +163,7 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 	base := createHardwareAPITask(t, h.database)
 	pet := createPetDomainHTTPTask(t, h, base)
 	turn := createCoreTurn(t, h.database, pet, "main", "batch-pet-document")
-	seedKnowledgeMCPInbox(t, h.dbPath, pet, turn, "plain")
+	seedKnowledgeMCPInbox(t, h.dbPath, pet, turn, `raw:{"source":"owner_web"}`)
 	token := h.issue(pet.ID, turn.AgentID, turn.ID)
 	url := h.server.URL + "/api/v1/pet/mcp"
 	args := map[string]any{"url": "https://example.feishu.cn/wiki/mock-token"}
@@ -252,11 +254,6 @@ func alternateDocumentInstance(t *testing.T, h *coreMCPHarness, task domain.Task
 
 func seedDocumentChannelInbox(t *testing.T, h *coreMCPHarness, task domain.Task, turn domain.Turn, route domain.ChannelTaskRoute, live bool) {
 	t.Helper()
-	db, err := sql.Open("sqlite", h.dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
 	payload, err := json.Marshal(map[string]any{
 		"channel_context": map[string]any{
 			"instance_id": route.InstanceID, "conversation_id": route.ConversationID,
@@ -266,6 +263,16 @@ func seedDocumentChannelInbox(t *testing.T, h *coreMCPHarness, task domain.Task,
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedDocumentInbox(t, h, task, turn, "channel", "channel_group_message", string(payload), live)
+}
+
+func seedDocumentInbox(t *testing.T, h *coreMCPHarness, task domain.Task, turn domain.Turn, sender, source, payload string, live bool) {
+	t.Helper()
+	db, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 	batchID, deliveredTurn, status := turn.InboxBatchID, "", "claimed"
 	if live {
 		batchID, deliveredTurn, status = "", turn.ID, "delivered_in_turn"
@@ -275,9 +282,91 @@ func seedDocumentChannelInbox(t *testing.T, h *coreMCPHarness, task domain.Task,
 			id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,message_id,
 			content,payload_json,status,batch_id,created_at,claimed_at,processed_at,delivered_turn_id
 		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		domain.NewID("inbox"), task.ID, turn.RoundID, turn.AgentID, "channel", "channel_group_message", "", turn.InputMessageID,
-		"fixture", string(payload), status, batchID, time.Now().UTC().Format(time.RFC3339Nano), "", "", deliveredTurn)
+		domain.NewID("inbox"), task.ID, turn.RoundID, turn.AgentID, sender, source, "", turn.InputMessageID,
+		"fixture", payload, status, batchID, time.Now().UTC().Format(time.RFC3339Nano), "", "", deliveredTurn)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestChannelDocumentNonWebInstanceSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, sender, source string
+		pet                  bool
+	}{
+		{name: "pet delegation", sender: "pet", source: "pet_delegate_message"},
+		{name: "internal owner label", sender: "owner", source: "owner_message"},
+		{name: "unbound pet wake", sender: "aha", source: domain.PetWakeSourceKind, pet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreMCPHarness(t)
+			base := createHardwareAPITask(t, h.database)
+			seedControlChannel(t, h.database, base, domain.Turn{}, "active_route")
+			_, other := alternateDocumentInstance(t, h, base)
+			task := base
+			path := "/api/v1/agent/channel/mcp"
+			if tc.pet {
+				task = createPetDomainHTTPTask(t, h, base)
+				path = "/api/v1/pet/mcp"
+			}
+
+			turn := createCoreTurn(t, h.database, task, "main", "batch-non-web")
+			seedDocumentInbox(t, h, task, turn, tc.sender, tc.source, `{}`, false)
+			token := h.issue(task.ID, turn.AgentID, turn.ID)
+			args := map[string]any{"url": "https://example.feishu.cn/docx/mock-token", "channel_instance_id": other.InstanceID}
+			call := coreMCPCallTool(t, h.server.URL+path, token, app.ChannelDocumentToolName, args)
+			if !call.IsError || !strings.HasPrefix(call.Text, "channel_doc_instance_forbidden:") {
+				t.Fatalf("non-Web input selected another instance: %#v", call)
+			}
+			delete(args, "channel_instance_id")
+			call = coreMCPCallTool(t, h.server.URL+path, token, app.ChannelDocumentToolName, args)
+			want := "channel_doc_unsupported_provider:"
+			if tc.pet {
+				want = "channel_doc_instance_unavailable:"
+			}
+			if !call.IsError || !strings.HasPrefix(call.Text, want) {
+				t.Fatalf("default instance selection failed: %#v", call)
+			}
+		})
+	}
+}
+
+func TestChannelDocumentOwnerWebProvenance(t *testing.T) {
+	h := newCoreMCPHarness(t)
+	server := httptest.NewServer(New(Config{
+		Store: h.database, App: h.service, Auth: auth.NewService(h.database, "setup-test", time.Hour),
+	}).Handler())
+	defer server.Close()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, server.URL)
+	base := createHardwareAPITask(t, h.database)
+	for _, task := range []domain.Task{base, createPetDomainHTTPTask(t, h, base)} {
+		if task.Status == domain.TaskDraft {
+			stamp := time.Now().UTC().Format(time.RFC3339Nano)
+			if err := h.database.UpdateTaskStatus(h.ctx, task.ID, domain.TaskDraft, domain.TaskPreparing, stamp, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.database.UpdateTaskStatus(h.ctx, task.ID, domain.TaskPreparing, domain.TaskActive, stamp, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		turn := createCoreTurn(t, h.database, task, "main", "")
+		response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/tasks/"+task.ID+"/messages",
+			map[string]any{"content": "Read the mock document"}, csrf)
+		if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusAccepted {
+			t.Fatalf("owner Web message status=%d body=%s", response.StatusCode, readBody(t, response))
+		}
+		response.Body.Close()
+		if _, err := h.database.ClaimOwnerInboxForTurn(h.ctx, task.ID, turn.AgentID, turn.RoundID, turn.ID, 0, 10); err != nil {
+			t.Fatal(err)
+		}
+		ownerOnly, err := h.database.ChannelDocumentTurnScope(h.ctx, turn, store.ChannelDocumentBinding{})
+		if err != nil || !ownerOnly {
+			t.Fatalf("Owner Web message lost its provenance: ownerOnly=%v err=%v", ownerOnly, err)
+		}
 	}
 }
