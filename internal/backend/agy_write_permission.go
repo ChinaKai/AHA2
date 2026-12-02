@@ -82,8 +82,7 @@ type agyWriteScope struct {
 }
 
 func (turn *agyTurn) allowsNativeWrite(ctx context.Context, tool agyPermissionToolCall) bool {
-	return tool.Name == "write_file" && tool.Kind == "edit" &&
-		(turn.fullWrite || turn.writeScope.allows(ctx, tool.writePath()))
+	return tool.Name == "write_file" && (turn.fullAccess || turn.writeScope.allows(ctx, tool.writePath()))
 }
 
 func (scope *agyWriteScope) allows(ctx context.Context, target string) bool {

@@ -114,7 +114,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	}()
 	turn := &agyTurn{
 		rpc: rpc, emit: emit, sessionID: request.ProviderSessionID,
-		writeScope: writeScope, fullWrite: request.Filesystem == "danger-full-access",
+		writeScope: writeScope, fullAccess: request.Filesystem == "danger-full-access",
 	}
 	rpc.handle = turn.handleUpdate
 
@@ -216,7 +216,7 @@ type agyTurn struct {
 	prompting    bool
 	allowedTools map[string]bool
 	writeScope   *agyWriteScope
-	fullWrite    bool
+	fullAccess   bool
 	agentToken   string
 	reply        strings.Builder
 	textTail     string

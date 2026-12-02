@@ -18,7 +18,7 @@ import (
 )
 
 // The probe records the selected mode and permission response. It never
-// performs the requested file operation.
+// performs the requested operation.
 const agyPermissionProbe = `#!/usr/bin/env bash
 set -euo pipefail
 read_call() {
@@ -81,10 +81,10 @@ func TestAgyExecuteWritePermissions(t *testing.T) {
 	inside := filepath.Join(root, "inside.txt")
 	outside := filepath.Join(dir, "outside.txt")
 	for _, tc := range []struct {
-		name, filesystem, approval, target, kind string
-		workspaceRoot, worktree, wantErr         string
-		workspaceReadOnly, taskReadOnly          bool
-		wantPlan, wantAllow                      bool
+		name, filesystem, approval, target, toolName, kind string
+		workspaceRoot, worktree, wantErr                   string
+		workspaceReadOnly, taskReadOnly                    bool
+		wantPlan, wantAllow                                bool
 	}{
 		{name: "filesystem_read_only", filesystem: "read-only", approval: "auto", target: inside, wantPlan: true},
 		{name: "workspace_read_only", filesystem: "danger-full-access", approval: "never", target: inside, workspaceReadOnly: true, wantPlan: true},
@@ -101,21 +101,39 @@ func TestAgyExecuteWritePermissions(t *testing.T) {
 		{name: "full_on_request", filesystem: "danger-full-access", approval: "on-request", target: inside, wantPlan: true},
 		{name: "full_untrusted", filesystem: "danger-full-access", approval: "untrusted", target: inside, wantPlan: true},
 		{name: "full_missing_approval", filesystem: "danger-full-access", target: inside, wantPlan: true},
+		{name: "full_command_never", filesystem: "danger-full-access", approval: "never", toolName: "run_command", kind: "execute", wantAllow: true},
+		{name: "full_command_auto", filesystem: "danger-full-access", approval: "auto", toolName: "run_command", kind: "execute", wantAllow: true},
+		{name: "full_command_on_request", filesystem: "danger-full-access", approval: "on-request", toolName: "run_command", kind: "execute", wantPlan: true},
+		{name: "full_command_untrusted", filesystem: "danger-full-access", approval: "untrusted", toolName: "run_command", kind: "execute", wantPlan: true},
+		{name: "full_command_missing_approval", filesystem: "danger-full-access", toolName: "run_command", kind: "execute", wantPlan: true},
+		{name: "scoped_command", filesystem: "workspace-write", approval: "never", toolName: "run_command", kind: "execute"},
+		{name: "read_only_command", filesystem: "read-only", approval: "auto", toolName: "run_command", kind: "execute", wantPlan: true},
+		{name: "full_unlisted_mcp", filesystem: "danger-full-access", approval: "never", toolName: "mcp_aha2_core_unknown", kind: "other"},
+		{name: "full_mcp_as_command", filesystem: "danger-full-access", approval: "never", toolName: "mcp_aha2_core_unknown", kind: "execute"},
+		{name: "full_write_as_command", filesystem: "danger-full-access", approval: "never", toolName: "write_file", kind: "execute"},
 		{name: "invalid_workspace_root", filesystem: "workspace-write", approval: "never", workspaceRoot: alias, target: inside, wantErr: "could not resolve the Workspace root"},
 		{name: "invalid_worktree", filesystem: "workspace-write", approval: "never", worktree: root, target: inside, wantErr: "require an independent Git worktree"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			toolName := tc.toolName
+			if toolName == "" {
+				toolName = "write_file"
+			}
 			kind := tc.kind
 			if kind == "" {
 				kind = "edit"
+			}
+			input := map[string]any{"Path": tc.target}
+			if toolName == "run_command" {
+				input = map[string]any{"CommandLine": "pwd", "WaitMsBeforeAsync": 5000}
 			}
 			message, err := json.Marshal(map[string]any{
 				"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission",
 				"params": map[string]any{
 					"sessionId": "fixture",
 					"toolCall": map[string]any{
-						"name": "write_file", "kind": kind,
-						"rawInput": map[string]string{"Path": tc.target},
+						"name": toolName, "kind": kind,
+						"rawInput": input,
 					},
 					"options": []map[string]string{
 						{"optionId": "allow", "kind": "allow_once"},

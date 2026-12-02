@@ -123,8 +123,21 @@ func (turn *agyTurn) handlePermission(ctx context.Context, message agyWireMessag
 	var params agyPermissionRequest
 	valid := json.Unmarshal(message.Params, &params) == nil && turn.prompting &&
 		turn.sessionID != "" && params.SessionID == turn.sessionID
-	allow := valid && ((params.ToolCall.Kind == "other" && turn.allowedTools[params.ToolCall.Name]) ||
-		turn.allowsNativeWrite(ctx, params.ToolCall))
+	tool := params.ToolCall
+	allow := false
+	if valid {
+		switch tool.Kind {
+		case "other":
+			allow = turn.allowedTools[tool.Name]
+		case "edit":
+			allow = turn.allowsNativeWrite(ctx, tool)
+		case "execute":
+			// agy uses this kind for run_command. Keep MCP aliases and
+			// write_file subject to their own permission rules.
+			allow = turn.fullAccess && tool.Name != "write_file" &&
+				agyToolIdentifier.MatchString(tool.Name) && !strings.HasPrefix(strings.ToLower(tool.Name), "mcp_")
+		}
+	}
 	ids := make(map[string]int, len(params.Options))
 	for _, option := range params.Options {
 		ids[option.ID]++

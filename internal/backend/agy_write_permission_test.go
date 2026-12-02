@@ -69,7 +69,7 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		args            json.RawMessage
 		location        string
 		readOnly        bool
-		fullWrite       bool
+		fullAccess      bool
 		workDir         string
 		toolName        string
 		sessionID       string
@@ -108,23 +108,23 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		{name: "conflicting location", rawInput: write("new"), location: outsideFile},
 		{name: "read only", rawInput: write("new"), readOnly: true},
 		{name: "read only outside root", rawInput: write(outsideFile), readOnly: true},
-		{name: "full access outside root", rawInput: write(filepath.Join(outside, traversalFile)), fullWrite: true, allow: true},
-		{name: "full access parent traversal", rawInput: write("../workspace-sibling/" + traversalFile), fullWrite: true, allow: true},
-		{name: "full access symlink", rawInput: write("escape-file"), fullWrite: true, allow: true},
-		{name: "full access hard link", rawInput: write("shared-inode"), fullWrite: true, allow: true},
-		{name: "full access git metadata", rawInput: write(".git/config"), fullWrite: true, allow: true},
-		{name: "full access non-regular target", rawInput: write("subdir"), fullWrite: true, allow: true},
-		{name: "full access ambiguous approval option", rawInput: write(outsideFile), fullWrite: true, ambiguousOption: true},
-		{name: "full access different tool", rawInput: write(outsideFile), fullWrite: true, toolName: "run_command"},
-		{name: "full access different session", rawInput: write(outsideFile), fullWrite: true, sessionID: "other"},
+		{name: "full access outside root", rawInput: write(filepath.Join(outside, traversalFile)), fullAccess: true, allow: true},
+		{name: "full access parent traversal", rawInput: write("../workspace-sibling/" + traversalFile), fullAccess: true, allow: true},
+		{name: "full access symlink", rawInput: write("escape-file"), fullAccess: true, allow: true},
+		{name: "full access hard link", rawInput: write("shared-inode"), fullAccess: true, allow: true},
+		{name: "full access git metadata", rawInput: write(".git/config"), fullAccess: true, allow: true},
+		{name: "full access non-regular target", rawInput: write("subdir"), fullAccess: true, allow: true},
+		{name: "full access ambiguous approval option", rawInput: write(outsideFile), fullAccess: true, ambiguousOption: true},
+		{name: "full access different tool", rawInput: write(outsideFile), fullAccess: true, toolName: "run_command"},
+		{name: "full access different session", rawInput: write(outsideFile), fullAccess: true, sessionID: "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			turn := agyTurn{
 				rpc:       &agyRPC{input: make(chan string, 1), done: make(chan struct{})},
 				sessionID: "fixture", prompting: true,
-				fullWrite: tc.fullWrite,
+				fullAccess: tc.fullAccess,
 			}
-			if !tc.readOnly && !tc.fullWrite {
+			if !tc.readOnly && !tc.fullAccess {
 				scoped := *scope
 				if tc.workDir != "" {
 					scoped.workDir = tc.workDir
