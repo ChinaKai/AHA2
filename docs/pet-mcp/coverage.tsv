@@ -353,7 +353,7 @@ POST /api/v1/models/{id}/health-check	httpapi	internal/httpapi/server.go	checkMo
 POST /api/v1/onboarding/task	httpapi	internal/httpapi/server.go	createOnboardingTask	owner_session	v2:fe85878b1a6e	pending	pending	pending	pending	pending
 POST /api/v1/onboarding/workspace	httpapi	internal/httpapi/server.go	createOnboardingWorkspace	owner_session	v2:fae0118665ee	pending	pending	pending	pending	pending
 POST /api/v1/pet/approvals/{id}/resolve	httpapi	internal/httpapi/server.go	resolvePetApproval	owner_session	v2:15c2fe133905	pending	pending	pending	pending	pending
-POST /api/v1/pet/brain	httpapi	internal/httpapi/server.go	ownerPetBrain	owner_session	v2:26b5355a25b3	pending	pending	pending	pending	pending
+POST /api/v1/pet/brain	httpapi	internal/httpapi/server.go	ownerPetBrain	owner_session	v2:1f4910c88c4b	pending	pending	pending	pending	pending
 POST /api/v1/pet/control	httpapi	internal/httpapi/server.go	controlOwnerPet	owner_session	v2:53d3305941c3	pending	pending	pending	pending	pending
 POST /api/v1/pet/mcp	httpapi	internal/httpapi/server.go	petMCP	agent_turn	v2:8a921ece1f2f	none	Loopback and Pet Task capability; aha_send_task_message requires an active writable Main Turn and live message_tasks permission; aha_task_detail and aha_task_turns pagination requires view_tasks; channel_doc_read requires a live pet Main Turn with view_tasks or manage_channels	MCP JSON-RPC transport only; tools/list publishes turn_id, offset and limit for aha_task_detail, and turn_id, offset and result_limit for aha_task_turns (legacy limit still counts Turn rows)	internal/httpapi/pet_mcp_test.go:TestPetMCPPingReturnsResult; internal/httpapi/pet_mcp_test.go:TestPetMCPNotificationsAreAcceptedWithoutJSON; internal/httpapi/pet_mcp_test.go:TestPetMCPTaskResultPagination; internal/httpapi/task_attachment_transfer_test.go:TestPetTaskAttachmentTransfer; internal/httpapi/channel_mcp_test.go:TestPetChannelDocumentMCPDispatch	transport_na
 POST /api/v1/pet/navigation/claim	httpapi	internal/httpapi/server.go	claimOwnerPetNavigation	owner_session	v2:c474688185e1	pending	pending	pending	pending	pending
@@ -445,7 +445,7 @@ PUT /api/v1/mail-templates/{id}	httpapi	internal/httpapi/server.go	updateMailTem
 PUT /api/v1/models/{id}	httpapi	internal/httpapi/server.go	updateModel	owner_session	v2:2263d6117baf	pending	pending	pending	pending	pending
 PUT /api/v1/onboarding/dismiss	httpapi	internal/httpapi/server.go	dismissOnboarding	owner_session	v2:d31a0e58ce9f	pending	pending	pending	pending	pending
 PUT /api/v1/pet	httpapi	internal/httpapi/server.go	updateOwnerPetState	owner_session	v2:beaf01dec104	pending	pending	pending	pending	pending
-PUT /api/v1/pet/settings	httpapi	internal/httpapi/server.go	updateOwnerPetSettings	owner_session	v2:b3635cd83b7f	pending	pending	pending	pending	pending
+PUT /api/v1/pet/settings	httpapi	internal/httpapi/server.go	updateOwnerPetSettings	owner_session	v2:ea4f4ded449d	pending	pending	pending	pending	pending
 PUT /api/v1/pet/workbench/core/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:73271591a4cd	pending	pending	pending	pending	pending
 PUT /api/v1/pet/workbench/worklog/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:4b5b8a3691a7	pending	pending	pending	pending	pending
 PUT /api/v1/projects/{id}	httpapi	internal/httpapi/server.go	updateProject	owner_session	v2:941077222de7	pending	pending	pending	pending	pending

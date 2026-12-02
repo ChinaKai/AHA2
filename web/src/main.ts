@@ -7,7 +7,7 @@ import {handlePetStreamEvent, mountAssistant, showPetSettings, notifyPetTaskIdle
 import {MODEL_WIRE_OPTIONS, backendSelectOptionsHTML, backendsPanelHTML, modelWireEditOptionsHTML, persistedWireValue, resolveBackendOptions} from "./backends.js";
 import {createPetWorkbenchLoader, createPetWorkbenchPageKeeper, mapPetWorkbenchTab, petRecordGroupFor, petWorkbenchHash, petWorkbenchIntentTab, PET_APPROVAL_MAX_LIMIT, PET_WORKBENCH_TIMEOUT_MS, petApprovalMatches, petApprovalPage, renderPetApprovalLoadMore, renderPetWorkbenchLoadError, swapPetWorkbenchPage} from "./pet_workbench.js";
 import type {PetRecordGroup, PetWorkbenchIntent, PetWorkbenchPageBinding} from "./pet_workbench.js";
-import {conversationItemKeys, conversationRenderableItems, conversationWindow, renderConversationList} from "./conversation_ui.js";
+import {applyPetSilentInspectionUpdate, conversationItemKeys, conversationRenderableItems, conversationWindow, isPetSilentInspection, renderConversationList} from "./conversation_ui.js";
 import type {ConversationWindow, ConversationWindowOptions} from "./conversation_ui.js";
 import {chunkErrorHTML, chunkLoadingHTML, createLazyPage, retryLazyPage} from "./lazy_page.js";
 import type {LazyPage} from "./lazy_page.js";
@@ -4269,6 +4269,8 @@ async function loadTaskMail(taskID: string): Promise<void> {
 
 async function refreshTaskRuntime(taskID: string): Promise<boolean> {
   if (state.selectedTask?.task.id !== taskID) return false;
+  const version = taskOpenVersion;
+  const agentID = state.selectedTaskAgent;
   const previousStatus = state.selectedTask.task.status;
   const previousSignature = taskRuntimeSignature(state.selectedTask);
   const previousBandSignature = taskBandSignature(state.selectedTask.task);
@@ -4278,12 +4280,13 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
     || Boolean(state.taskMailOptions?.accounts?.length || state.taskMailOptions?.messages?.length);
   const [detail, page] = await Promise.all([
     api.task(taskID),
-    api.agentConversation(taskID, state.selectedTaskAgent, {
+    api.agentConversation(taskID, agentID, {
       after: state.taskConversationLatest,
       limit: 100,
       categories: selectedConversationCategories(),
     }),
   ]);
+  if (version !== taskOpenVersion || state.selectedTask?.task.id !== taskID || state.selectedTaskAgent !== agentID) return false;
   detail.agents ||= [];
   state.selectedTask = detail;
   // The band reads state.tasks, so a status/title change seen through the
@@ -4297,6 +4300,7 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
     announceStatus(tr(statusLabel(detail.task.status)), detail.task.code || detail.task.title);
   }
   let changed = taskRuntimeSignature(detail) !== previousSignature;
+  if (applyPetSilentInspectionUpdate(state.taskConversation, page.conversation.updated_silent_inspection)) changed = true;
   state.taskEventCursor = Math.max(state.taskEventCursor, detail.event_cursor || 0);
   if (page.conversation.items?.length) {
     const seen = new Set(state.taskConversation.map(item => item.sequence));
@@ -4304,7 +4308,7 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
     if (appended.length) {
       // A reader who left the bottom keeps their position; the hint tells them
       // there is new content instead of yanking the viewport.
-      if (!conversationFollowBottom) conversationUnreadMessages += appended.length;
+      if (!conversationFollowBottom) conversationUnreadMessages += appended.filter(item => !isPetSilentInspection(item)).length;
       state.taskConversation.push(...appended);
       changed = true;
       if (taskID === "task_pet") {
@@ -9529,6 +9533,10 @@ function openEvents(taskID: string, after = 0): void {
     // open already made. A stream that goes quiet is caught by the monitor
     // below, which restarts the fallback after 15s without a signal.
     noteTaskStreamSignal(taskID);
+    // The initial conversation page and the stream cursor are fetched
+    // independently. Reconcile the pet card even if the cursor already
+    // includes a check that arrived after that page was read.
+    if (taskID === "task_pet") scheduleTaskRefresh(taskID);
   });
   events.addEventListener("heartbeat", () => {
     noteTaskStreamSignal(taskID);

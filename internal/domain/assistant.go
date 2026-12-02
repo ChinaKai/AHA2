@@ -1,24 +1,52 @@
 package domain
 
-import "time"
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+type PetWakeMode string
+
+const (
+	PetWakeAuto      PetWakeMode = "auto"
+	PetWakeScheduled PetWakeMode = "scheduled"
+)
+
+func (mode PetWakeMode) Valid() bool {
+	return mode == PetWakeAuto || mode == PetWakeScheduled
+}
+
+func (mode *PetWakeMode) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if !PetWakeMode(value).Valid() {
+		return fmt.Errorf("pet_wake_mode must be auto or scheduled")
+	}
+	*mode = PetWakeMode(value)
+	return nil
+}
 
 // OwnerAssistant is the device-local assistant behind the Web pet. It is not a
 // Task: it has no workspace or shell, and only reads control-plane state in P0.
 type OwnerAssistant struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	ModelID         string   `json:"model_id"`
-	Character       string   `json:"character"`
-	PetEnabled      bool     `json:"pet_enabled"`
-	BrainModelID    string   `json:"brain_model_id"`
-	PetActions      []string `json:"pet_actions"`
-	PetIdentity     string   `json:"pet_identity"`
-	PetPrinciples   string   `json:"pet_principles"`
-	PetIdleMinutes  int      `json:"pet_idle_minutes"`
-	PetQuietEnabled bool     `json:"pet_quiet_enabled"`
-	PetQuietStart   int      `json:"pet_quiet_start"`
-	PetQuietEnd     int      `json:"pet_quiet_end"`
-	PetHourlyLimit  int      `json:"pet_hourly_limit"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	ModelID         string      `json:"model_id"`
+	Character       string      `json:"character"`
+	PetEnabled      bool        `json:"pet_enabled"`
+	BrainModelID    string      `json:"brain_model_id"`
+	PetActions      []string    `json:"pet_actions"`
+	PetIdentity     string      `json:"pet_identity"`
+	PetPrinciples   string      `json:"pet_principles"`
+	PetIdleMinutes  int         `json:"pet_idle_minutes"`
+	PetWakeMode     PetWakeMode `json:"pet_wake_mode"`
+	PetQuietEnabled bool        `json:"pet_quiet_enabled"`
+	PetQuietStart   int         `json:"pet_quiet_start"`
+	PetQuietEnd     int         `json:"pet_quiet_end"`
+	PetHourlyLimit  int         `json:"pet_hourly_limit"`
 	// PetFreeDailyTurns is how many background Turns a day the pet may spend on
 	// its own interests instead of work; 0 turns free time off. PetFreeDay and
 	// PetFreeUsed count what it has used on the current local day.

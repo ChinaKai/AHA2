@@ -343,7 +343,7 @@ func (s *Service) ensurePetTaskStarted(ctx context.Context, task domain.Task) {
 	if turns > 0 {
 		return
 	}
-	if err := s.enqueuePetWake(ctx, started.ID, petTaskIntro); err != nil {
+	if _, err := s.enqueuePetWake(ctx, started.ID, petTaskIntro); err != nil {
 		s.resetPetTaskDraft(ctx, started.ID)
 	}
 }
@@ -351,22 +351,23 @@ func (s *Service) ensurePetTaskStarted(ctx context.Context, task domain.Task) {
 // submitPetWake serializes notifications and autonomous submissions with
 // disabling the pet. Settings use the same lock as lazy Task startup.
 func (s *Service) submitPetWake(ctx context.Context, message string) error {
-	return s.submitPetWakeWithMode(ctx, message, false)
+	_, err := s.submitPetWakeWithMode(ctx, message, false)
+	return err
 }
 
-func (s *Service) submitPetWakeWithMode(ctx context.Context, message string, freeTime bool) error {
+func (s *Service) submitPetWakeWithMode(ctx context.Context, message string, freeTime bool) (bool, error) {
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	return s.submitPetWakeLocked(ctx, message, freeTime)
 }
 
-func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeTime bool) error {
+func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeTime bool) (bool, error) {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !assistant.PetEnabled {
-		return errPetDisabled
+		return false, errPetDisabled
 	}
 	// Attach the rules at enqueue time. A notification prepared during quiet
 	// hours uses the permissions in effect when it is actually sent.
@@ -376,10 +377,12 @@ func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeT
 	return s.enqueuePetWake(ctx, petTaskID, message)
 }
 
-// enqueuePetWake requires petTaskMu and an enabled assistant.
-func (s *Service) enqueuePetWake(ctx context.Context, taskID, message string) error {
-	_, err := s.submitMessageWithSource(ctx, taskID, "main", message, nil, "", "", "", nil, "aha", domain.PetWakeSourceKind, false)
-	return err
+// enqueuePetWake requires petTaskMu and an enabled assistant. It reports
+// whether the inbox write committed even when scheduling later failed.
+func (s *Service) enqueuePetWake(ctx context.Context, taskID, message string) (bool, error) {
+	result, err := s.submitMessageWithSourceResult(ctx, taskID, "main", message, nil, "", "", "", nil,
+		"aha", domain.PetWakeSourceKind, false, nil, nil)
+	return result.MessageID != "", err
 }
 
 // migratePetTaskGoal replaces the legacy self-introduction goal with the stable

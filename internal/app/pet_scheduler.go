@@ -44,6 +44,8 @@ func (s *Service) StartPetAutonomy() {
 // sub-five-minute loop from spamming repeated inspection turns.
 const petAutonomyMinimumReview = 5 * time.Minute
 
+var errPetWakeModeChanged = errors.New("宠物唤醒模式已切换")
+
 // petAutonomyInterval is the scheduler's polling cadence. It may be shorter
 // than 60/pet_hourly_limit when the owner configures a 15-minute idle trigger
 // with an hourly limit of 1. That configuration is intentional in production:
@@ -103,13 +105,12 @@ func IsPetBrainSkip(err error) bool { return petAutonomySkip(err) }
 // petAutonomySkip distinguishes the normal reasons a scheduled thought does
 // nothing from a real failure. Only the latter is written to pet activity.
 func petAutonomySkip(err error) bool {
-	if err == nil || errors.Is(err, errPetDisabled) {
+	if err == nil || errors.Is(err, errPetDisabled) || errors.Is(err, errPetWakeModeChanged) || errors.Is(err, errPetBrainBusy) {
 		return true
 	}
 	message := err.Error()
 	for _, expected := range []string{
 		"宠物刚刚动过", "宠物安静时段", "宠物这个小时已经够活跃了",
-		"宠物 Task 正在执行",
 	} {
 		if strings.Contains(message, expected) {
 			return true

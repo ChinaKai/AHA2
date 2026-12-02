@@ -87,7 +87,7 @@ func (s *Server) updateOwnerPetSettings(writer http.ResponseWriter, request *htt
 		return
 	}
 	s.audit(request, "pet.settings", "assistant", view.Assistant.ID, map[string]any{
-		"enabled": view.Assistant.PetEnabled, "character": view.Assistant.Character,
+		"enabled": view.Assistant.PetEnabled, "character": view.Assistant.Character, "pet_wake_mode": view.Assistant.PetWakeMode,
 		"brain_model_id": view.Assistant.BrainModelID, "actions": view.Assistant.PetActions,
 	})
 	writeJSON(writer, http.StatusOK, map[string]any{
@@ -147,7 +147,7 @@ func (s *Server) ownerPetBrain(writer http.ResponseWriter, request *http.Request
 		writeJSON(writer, status, map[string]any{"ok": false, "error": "pet_brain_failed", "message": err.Error()})
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "say": result.Say, "actions": result.Actions})
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "say": result.Say, "actions": result.Actions, "silent_skipped": result.SilentSkipped})
 }
 
 func (s *Server) claimOwnerPetNavigation(writer http.ResponseWriter, request *http.Request) {

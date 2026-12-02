@@ -56,9 +56,10 @@ type ConversationItem struct {
 // being rewritten. Filtering by "update" excludes these rows; "thinking"
 // selects only them.
 const (
-	ConversationCategoryUpdate   = "update"
-	ConversationCategoryThinking = "thinking"
-	ConversationKindReasoning    = "agent_reasoning_update"
+	ConversationCategoryUpdate          = "update"
+	ConversationCategoryThinking        = "thinking"
+	ConversationKindReasoning           = "agent_reasoning_update"
+	ConversationKindPetSilentInspection = "pet_silent_inspection"
 )
 
 type ConversationPage struct {
@@ -66,6 +67,8 @@ type ConversationPage struct {
 	HasMore    bool               `json:"has_more"`
 	NextBefore int64              `json:"next_before,omitempty"`
 	Latest     int64              `json:"latest_sequence,omitempty"`
+	// A previously loaded card can change without advancing the cursor.
+	UpdatedSilentInspection *ConversationItem `json:"updated_silent_inspection,omitempty"`
 }
 
 type TaskAgent struct {

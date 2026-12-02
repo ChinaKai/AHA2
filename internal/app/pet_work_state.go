@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -88,7 +90,10 @@ type PetOpenTask struct {
 	PendingApprovalID string `json:"pending_approval_id,omitempty"`
 	// OwnerQuestions counts the decisions the Task's own state card says are
 	// waiting on the Owner. aha_task_detail returns their text.
-	OwnerQuestions int `json:"owner_questions,omitempty"`
+	OwnerQuestions        int `json:"owner_questions,omitempty"`
+	lastPetMessageMinutes *int
+	approvalUnresolved    bool
+	pausedOrUnderReview   bool
 	*PetTurnResultMeta
 }
 
@@ -209,6 +214,7 @@ type PetWorkStateOptions struct {
 	// TurnResultChars truncates last_turn_result when IncludeTurnResults is
 	// true. Zero keeps the full result; a positive value is a rune limit.
 	TurnResultChars int
+	inspectionOnly  bool
 }
 
 func defaultPetWorkStateOptions() PetWorkStateOptions {
@@ -245,18 +251,13 @@ func (s *Service) PetWorkState(ctx context.Context) (PetWorkState, error) {
 
 func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkStateOptions) (PetWorkState, error) {
 	opts = normalizePetWorkStateOptions(opts)
-	// ListPetApprovals treats a non-positive limit as its own larger default,
-	// so fetch at least one row and slice to the requested count afterwards.
-	approvalFetchLimit := opts.HistoryLimit
-	if approvalFetchLimit < 1 {
-		approvalFetchLimit = 1
-	}
-	approvals, err := s.store.ListPetApprovals(ctx, approvalFetchLimit)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	if len(approvals) > opts.HistoryLimit {
-		approvals = approvals[:opts.HistoryLimit]
+	approvals := []domain.PetApproval{}
+	if opts.HistoryLimit > 0 {
+		history, err := s.store.ListPetApprovals(ctx, opts.HistoryLimit)
+		if err != nil {
+			return PetWorkState{}, err
+		}
+		approvals = history
 	}
 	pendingApprovals, err := s.store.ListPendingPetApprovals(ctx, 200)
 	if err != nil {
@@ -285,6 +286,25 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		return PetWorkState{}, err
 	}
 	openTaskTotal, attentionTasks := petOpenTaskCounts(candidates, pendingByTask)
+	inspection := s.petInspection(ctx, tasks, pendingApprovals, openTaskTotal, attentionTasks)
+	if opts.inspectionOnly {
+		notifications, err := s.KnowledgeSyncNotifications(ctx)
+		if err != nil {
+			return PetWorkState{}, err
+		}
+		corrections, err := s.readPetOpenCorrections(ctx)
+		if err != nil {
+			return PetWorkState{}, err
+		}
+		agenda, err := os.ReadFile(s.petAgendaPath(ctx))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return PetWorkState{}, err
+		}
+		return PetWorkState{
+			Inspection: inspection, OpenTasks: openTasks, StalledTasks: stalledTasks, StuckTasks: stuckTasks,
+			Notifications: notifications, Corrections: corrections, Agenda: string(agenda),
+		}, nil
+	}
 	loops := s.PetOpenLoops(ctx)
 	agenda := s.PetAgenda(ctx)
 	english := s.petUsesEnglish(ctx)
@@ -292,7 +312,7 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 	state := PetWorkState{
 		Core:      core,
 		Approvals: approvals, PendingApprovals: len(pendingApprovals),
-		OpenTasks: openTasks, StalledTasks: stalledTasks, StuckTasks: stuckTasks, Inspection: s.petInspection(ctx, tasks, pendingApprovals, openTaskTotal, attentionTasks),
+		OpenTasks: openTasks, StalledTasks: stalledTasks, StuckTasks: stuckTasks, Inspection: inspection,
 		IgnoredTasks:  make([]PetIgnoredTask, 0),
 		Notifications: make([]PetNotification, 0),
 		Work:          make([]PetWorkItem, 0),
@@ -626,7 +646,10 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 			waitingIDs = append(waitingIDs, task.ID)
 		}
 	}
-	cards, _ := s.store.TaskStateCards(ctx, cardIDs)
+	cards, err := s.store.TaskStateCards(ctx, cardIDs)
+	if err != nil && opts.inspectionOnly {
+		return nil, nil, nil, err
+	}
 	finishes, err := s.store.LatestMainTurnBriefsWithResults(ctx, cardIDs, opts.IncludeTurnResults)
 	if err != nil {
 		return nil, nil, nil, err
@@ -636,26 +659,31 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		return nil, nil, nil, err
 	}
 	approvalIDs := make([]string, 0, len(tasks))
+	messageIDs := make([]string, 0, len(tasks))
 	for _, task := range tasks {
 		approvalIDs = append(approvalIDs, task.ID)
+		if task.Status == domain.TaskWaitingUser || (opts.inspectionOnly && task.createdByPet) {
+			messageIDs = append(messageIDs, task.ID)
+		}
 	}
 	approvals, err := s.store.TaskPetApprovalStates(ctx, approvalIDs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	lastMessages, err := s.store.LatestPetDelegatedMessageTimes(ctx, waitingIDs)
+	lastMessages, err := s.store.LatestPetDelegatedMessageTimes(ctx, messageIDs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	projects, _ := s.store.ListProjects(ctx)
-	projectNames := make(map[string]string, len(projects))
-	for _, project := range projects {
-		projectNames[project.ID] = project.Name
-	}
-	workspaces, _ := s.store.ListWorkspaces(ctx, "")
-	workspaceNames := make(map[string]string, len(workspaces))
-	for _, workspace := range workspaces {
-		workspaceNames[workspace.ID] = workspace.Name
+	projectNames, workspaceNames := map[string]string{}, map[string]string{}
+	if !opts.inspectionOnly {
+		projects, _ := s.store.ListProjects(ctx)
+		for _, project := range projects {
+			projectNames[project.ID] = project.Name
+		}
+		workspaces, _ := s.store.ListWorkspaces(ctx, "")
+		for _, workspace := range workspaces {
+			workspaceNames[workspace.ID] = workspace.Name
+		}
 	}
 	now := s.now().UTC()
 	open := make([]PetOpenTask, 0, len(tasks))
@@ -669,10 +697,16 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 			item := PetStalledTask{ID: row.TaskID, Code: row.TaskCode, IdleMinutes: int(now.Sub(row.Since) / time.Minute)}
 			if canViewTasks || task.createdByPet {
 				item.Title, item.LineID, item.LineTitle, item.Detail = row.Title, row.LineID, row.LineTitle, row.Detail
+			}
+			if opts.inspectionOnly || canViewTasks || task.createdByPet {
 				item.LastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
 			}
 			stalled = append(stalled, item)
 		} else if item, ok := petStuckTask(task, card, wait, turn, goalChanges[task.ID], approval.PendingID, lastMessages[task.ID], now, canViewTasks, activeReviews[task.ID] != ""); ok {
+			if opts.inspectionOnly {
+				item.PendingApprovalID = approval.PendingID
+				item.LastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
+			}
 			stuck = append(stuck, item)
 		}
 		item := PetOpenTask{
@@ -680,6 +714,14 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 			PendingApprovalID: approval.PendingID,
 		}
 		item.NeedsAttention = task.needsAttention(item.PendingApprovalID)
+		if opts.inspectionOnly {
+			item.Status = string(task.Status)
+			item.lastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
+			item.approvalUnresolved = approval.Unresolved
+			item.pausedOrUnderReview = activeReviews[task.ID] != "" || goalChanges[task.ID] == "pause" || goalChanges[task.ID] == "complete"
+			open = append(open, item)
+			continue
+		}
 		// Keep the followed Task in the list even when its details are private.
 		if !canViewTasks && !task.createdByPet {
 			open = append(open, item)
@@ -708,7 +750,10 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		}
 		open = append(open, item)
 	}
-	return open, stalled, oldestPetStuckTasks(stuck), nil
+	if !opts.inspectionOnly {
+		stuck = oldestPetStuckTasks(stuck)
+	}
+	return open, stalled, stuck, nil
 }
 
 func petApprovalTargetTaskID(item domain.PetApproval) string {

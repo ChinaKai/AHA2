@@ -436,12 +436,12 @@ func TestPetAutonomyStatusUsesLatestFinishedMainTurn(t *testing.T) {
 
 func TestPetAutonomySkipOnlyHidesExpectedSkips(t *testing.T) {
 	t.Parallel()
-	for _, message := range []string{
-		"宠物刚刚动过，稍后再试", "现在处于宠物安静时段", "宠物这个小时已经够活跃了",
-		"宠物 Task 正在执行，跳过本次自主行为",
+	for _, err := range []error{
+		errString("宠物刚刚动过，稍后再试"), errString("现在处于宠物安静时段"), errString("宠物这个小时已经够活跃了"),
+		errPetBrainBusy, errPetWakeModeChanged,
 	} {
-		if !petAutonomySkip(errString(message)) {
-			t.Fatalf("expected skip for %q", message)
+		if !petAutonomySkip(err) {
+			t.Fatalf("expected skip for %q", err)
 		}
 	}
 	if petAutonomySkip(errString("claude returned no agent message")) {

@@ -734,7 +734,7 @@ func (s *Server) conversationForAgent(writer http.ResponseWriter, request *http.
 		writeError(writer, http.StatusNotFound, "agent_not_found")
 		return
 	}
-	page, err := s.store.ConversationPageForAgent(
+	page, err := s.store.OwnerConversationPageForAgent(
 		request.Context(),
 		taskID,
 		agentID,

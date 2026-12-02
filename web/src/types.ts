@@ -812,6 +812,7 @@ export interface ConversationPage {
   has_more: boolean;
   next_before?: number;
   latest_sequence?: number;
+  updated_silent_inspection?: ConversationItem;
 }
 
 // The Task state card: what the Owner reads here and the next Turn reads in its
@@ -1625,6 +1626,7 @@ export interface OwnerAssistant {
   pet_identity: string;
   pet_principles: string;
   pet_idle_minutes: number;
+  pet_wake_mode: "auto" | "scheduled";
   pet_quiet_enabled: boolean;
   pet_quiet_start: number;
   pet_quiet_end: number;
@@ -1749,6 +1751,8 @@ export interface PetBrainResult {
   ok: boolean;
   say: string;
   actions: PetBrainAction[];
+  silent_skipped?: boolean;
+  message?: string;
 }
 
 export interface PetState {
@@ -2193,6 +2197,7 @@ export interface PetInsights {
   wakes: {
     turns: number;
     noop: number;
+    silent_skipped: number;
     tokens: number;
     /** "window" or "cumulative" (the pet Task's whole history). */
     token_scope: string;

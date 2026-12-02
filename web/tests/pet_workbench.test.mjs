@@ -1631,7 +1631,7 @@ test("the last 7 days block renders counts, outcomes and the token scope", async
   const insights = {
     from: "2026-11-18T16:00:00Z", to: "2026-11-26T02:00:00Z", actions: 12,
     approvals: {total: 5, approved: 2, rejected: 1, cancelled: 1, pending: 1, ideas: 3},
-    corrections: 2, wakes: {turns: 40, noop: 31, tokens: 1234567, token_scope: "window"},
+    corrections: 2, wakes: {turns: 40, noop: 31, silent_skipped: 18, tokens: 1234567, token_scope: "window"},
   };
   let html = renderPetInsightsBody(insights, options);
   assert.match(html, /<h3>近 7 天<\/h3>/);
@@ -1647,7 +1647,8 @@ test("the last 7 days block renders counts, outcomes and the token scope", async
   assert.match(html, /<strong>提给你 5 件<\/strong><small>已批准 2 · 已否决 1 · 已取消 1 · 还在等 1<\/small>/);
   assert.match(html, /想法 3 条/);
   assert.match(html, /你纠正了 2 次/);
-  assert.match(html, /宠物被唤醒 40 次，其中 31 次没有要推进的事<\/strong><small>这 7 天用了 1,234,567 Token<\/small>/);
+  assert.match(html, /模型唤醒 40 次，其中 31 次回复 NOOP<\/strong><small>这 7 天用了 1,234,567 Token<\/small>/);
+  assert.match(html, /系统巡检跳过唤醒 18 次/);
   html = renderPetInsightsBody({...insights, wakes: {...insights.wakes, token_scope: "cumulative"}}, options);
   assert.doesNotMatch(html, /宠物任务累计用了|1,234,567 Token/);
   assert.doesNotMatch(html, /这 7 天用了/);
@@ -1667,9 +1668,10 @@ test("the English insights, loop waits and last reply have no Chinese interface 
   const i18n = await deskCatalog("en-US");
   try {
     const chrome = html => html.replace(/<(\w+)[^>]*data-i18n-ignore[^>]*>[\s\S]*?<\/\1>/g, "");
-    const body = renderPetInsightsBody({from: "a", to: "b", actions: 1, approvals: {total: 1, approved: 1, rejected: 0, cancelled: 0, pending: 0, ideas: 0}, corrections: 0, wakes: {turns: 2, noop: 1, tokens: 5, token_scope: "cumulative"}}, {translate: i18n.t, formatTime: v => v});
+    const body = renderPetInsightsBody({from: "a", to: "b", actions: 1, approvals: {total: 1, approved: 1, rejected: 0, cancelled: 0, pending: 0, ideas: 0}, corrections: 0, wakes: {turns: 2, noop: 1, silent_skipped: 4, tokens: 5, token_scope: "cumulative"}}, {translate: i18n.t, formatTime: v => v});
     assert.doesNotMatch(body, /[一-鿿]/);
     assert.doesNotMatch(body, /Tokens for the whole pet task/);
+    assert.match(body, /4 wake-ups skipped by system inspection/);
     const english = renderPetInsightsBody({from: "2026-11-18T16:00:00Z", to: "2026-11-26T02:00:00Z", actions: 0, approvals: {}, corrections: 0, wakes: {}}, {translate: i18n.t, formatTime: v => v});
     assert.match(english, /\d{4}-\d\d-\d\d to today<\/small>/);
     assert.doesNotMatch(renderPetInsightsBody(null, {translate: i18n.t, formatTime: v => v}), /[一-鿿]/);
@@ -2281,11 +2283,12 @@ test("the progress footer uses the same weekly counts and preserves wait and err
   assert.match(renderPetInsightsPlaceholder(i18n.t, true), /data-pet-insights="footer"[\s\S]*读取中/);
   assert.match(renderPetInsightsBody(null, options), /role="status">暂时读不到近 7 天的数据/);
   const value = {from:"2026-11-20T10:00:00Z",to:"2026-11-27T10:00:00Z",actions:283,corrections:17,
-    approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1,ideas:1},wakes:{turns:1497,noop:273,tokens:50000,token_scope:"window"}};
+    approvals:{total:61,approved:29,rejected:22,cancelled:9,pending:1,ideas:1},wakes:{turns:1497,noop:273,silent_skipped:19,tokens:50000,token_scope:"window"}};
   const html = renderPetInsightsBody(value, options);
   assert.deepEqual([...html.matchAll(/<li><strong>(\d+)<\/strong>/g)].map(match=>+match[1]), [283,61,17,1497]);
   assert.match(html.replace(/<[^>]*>/g, ""), /已批准 29 · 已否决 22 · 已取消 9 · 还在等 1/);
-  assert.match(html, /其中 273 次没有要推进的事/);
+  assert.match(html, /模型回复 NOOP 273 次/);
+  assert.match(html, /系统巡检跳过唤醒 19 次/);
   assert.match(html, /<p class="pet-week-extras">想法 1 条<\/p>/);
   assert.match(html, /<small class="pet-week-wake-tokens">用了约 5 万 token<\/small>/);
   assert.match(html, /<header>[^]*?pet-desk-insights-range[^]*?<\/header>/);

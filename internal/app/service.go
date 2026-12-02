@@ -355,6 +355,7 @@ type Service struct {
 	assistantMu         sync.Mutex
 	petTaskMu           sync.Mutex
 	petWorkbenchFilesMu sync.Mutex
+	petInspectionMu     sync.Mutex
 	petBrainMu          sync.Mutex
 	petBrainAt          map[string]time.Time
 	petAutonomyLast     time.Time

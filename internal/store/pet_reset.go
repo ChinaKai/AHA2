@@ -34,6 +34,9 @@ func (s *Store) ResetPetRecords(ctx context.Context, assistantID string, taskIDs
 	defer tx.Rollback()
 
 	counts := PetResetCounts{}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE type='pet_silent_inspection'`); err != nil {
+		return PetResetCounts{}, err
+	}
 	for _, item := range []struct {
 		table string
 		count *int

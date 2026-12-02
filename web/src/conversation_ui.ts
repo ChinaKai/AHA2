@@ -1,4 +1,5 @@
 import {icon} from "./icons.js";
+import {t} from "./i18n.js";
 import {renderMarkdown} from "./markdown.js";
 import {conversationItemsWithContent, renderConversationWithOrchestration, visibleAgentText} from "./task_agents.js";
 import {stableTextSignature} from "./ui_helpers.js";
@@ -53,6 +54,7 @@ export function readableConversationText(item: Pick<ConversationItem, "category"
 }
 
 function renderConversationItem(item: ConversationItem): string {
+  if (isPetSilentInspection(item)) return renderPetSilentInspection(item);
   const time = messageTime(item.created_at);
   const routeKind = item.route_kind || "";
   const routed = ["assignment", "agent_result", "agent_error", "main_followup", "collaboration_fallback", "collaboration_result", "channel_reply", "session_control"].includes(routeKind) || ["agent_assignment", "agent_result_routed", "agent_error_routed", "agent_main_followup", "agent_collaboration_fallback", "collaboration_result_routed", "collaboration_error_routed", "agent_channel_reply", "backend_session_compacted", "backend_session_reset"].includes(item.kind);
@@ -76,6 +78,34 @@ function renderConversationItem(item: ConversationItem): string {
   const output = String(payload.output_tail || "");
   const signature = stableTextSignature([item.kind, item.category, item.route_kind, item.summary, payload, item.created_at, sender]);
   return `<article data-message-signature="${signature}" class="message ${user ? "user" : "agent"} ${update ? "agent-update-message" : ""} ${reasoning ? "agent-reasoning-message" : ""} ${tool ? "agent-tool-message" : ""} ${routed ? "agent-routed-message" : ""} ${error ? "agent-error-message" : ""}" data-message-id="${escapeHTML(item.id)}" data-message-chars="${characterCount}" data-copy-message-source="${escapeHTML(text)}"><header><strong>${escapeHTML(sender)}</strong>${badge ? `<span>${badge}</span>` : ""}<time>${time}</time><button type="button" data-copy-message class="message-copy icon-button" title="复制">${icon("copy")}</button></header><div class="message-bubble"><div class="message-text markdown-body message-preview">${renderMarkdown(preview)}</div>${collapsible ? `<div class="message-text markdown-body message-full-text" hidden>${renderMarkdown(text)}</div><button type="button" data-toggle-message class="message-toggle">展开 · ${characterCount.toLocaleString()}字符</button>` : ""}${renderAttachments(item)}${output ? `<details class="message-output"><summary>查看输出摘要</summary><pre>${escapeHTML(output)}</pre></details>` : ""}</div></article>`;
+}
+
+export function isPetSilentInspection(item: ConversationItem): boolean {
+  return item.kind === "pet_silent_inspection";
+}
+
+export function applyPetSilentInspectionUpdate(items: ConversationItem[], update?: ConversationItem): boolean {
+  if (!update || !isPetSilentInspection(update)) return false;
+  const index = items.findIndex(item => item.id === update.id);
+  if (index < 0 || Number(items[index].payload?.skip_count) >= Number(update.payload?.skip_count)) return false;
+  items[index] = update;
+  return true;
+}
+
+function renderPetSilentInspection(item: ConversationItem): string {
+  const snapshot = item.payload || {};
+  const checked = messageTime(String(snapshot.last_checked_at || item.created_at)).slice(0, 16);
+  const started = messageTime(String(snapshot.started_at || item.created_at)).slice(0, 16);
+  const count = Number(snapshot.skip_count) || 0;
+  const tasks = Number(snapshot.tasks_total) || 0;
+  const channels = Number(snapshot.channels_total) || 0;
+  const summary = t("pet.inspection.summary", {started, count, tasks, channels});
+  const signature = stableTextSignature([checked, summary, snapshot]);
+  return `<aside class="pet-silent-inspection" data-message-id="${escapeHTML(item.id)}" data-message-signature="${signature}">
+    <strong>${escapeHTML(t("pet.inspection.healthy"))}</strong>
+    <time datetime="${escapeHTML(snapshot.last_checked_at || item.created_at)}">${escapeHTML(checked)}</time>
+    <span>${escapeHTML(summary)}</span>
+  </aside>`;
 }
 
 function toolLifecycleKey(item: ConversationItem): string {

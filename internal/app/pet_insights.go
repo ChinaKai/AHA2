@@ -43,8 +43,9 @@ type PetInsightApprovals struct {
 
 // PetInsightWakes is how often the pet was woken and what it cost.
 type PetInsightWakes struct {
-	Turns int `json:"turns"`
-	Noop  int `json:"noop"`
+	Turns         int `json:"turns"`
+	Noop          int `json:"noop"`
+	SilentSkipped int `json:"silent_skipped"`
 	// Tokens uses the Task list's token algorithm (TokenTotal). TokenScope
 	// says whether it covers the window or the Task's whole history.
 	Tokens     int64  `json:"tokens"`
@@ -150,6 +151,9 @@ func (s *Service) PetInsights(ctx context.Context, tokens PetInsightsTokenCounte
 		return PetInsights{}, err
 	}
 	result.Wakes.Turns, result.Wakes.Noop = wakes.Started, wakes.Noop
+	if result.Wakes.SilentSkipped, err = s.store.CountPetSilentInspections(ctx, petTaskID, from, to); err != nil {
+		return PetInsights{}, err
+	}
 	result.Wakes.TokenScope = PetTokenScopeCumulative
 	if tokens != nil {
 		turns, err := s.store.ListMainTurnTokenUsageInWindow(ctx, petTaskID, from, to)

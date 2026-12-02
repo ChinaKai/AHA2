@@ -7,7 +7,11 @@ import (
 )
 
 func (s *Store) AppendEvent(ctx context.Context, item domain.Event) (int64, error) {
-	result, err := s.db.ExecContext(ctx, `
+	return appendEvent(ctx, s.db, item)
+}
+
+func appendEvent(ctx context.Context, db conversationExecer, item domain.Event) (int64, error) {
+	result, err := db.ExecContext(ctx, `
 		INSERT INTO events(id,aggregate_type,aggregate_id,type,data_json,occurred_at)
 		VALUES(?,?,?,?,?,?)`,
 		item.ID, item.AggregateType, item.AggregateID, item.Type, encodeJSON(item.Data), timeString(item.OccurredAt),

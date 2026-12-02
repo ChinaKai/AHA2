@@ -29,13 +29,13 @@ func (s *Store) OwnerAssistant(ctx context.Context, id string) (domain.OwnerAssi
 		SELECT id,name,model_id,COALESCE(NULLIF(character,''),'gugugaga'),
 			pet_enabled,pet_brain_model_id,pet_actions,pet_identity,pet_principles,
 			pet_idle_minutes,pet_quiet_enabled,pet_quiet_start,pet_quiet_end,pet_hourly_limit,pet_task_id,
-			pet_free_daily_turns,pet_free_day,pet_free_used,
+			pet_free_daily_turns,pet_free_day,pet_free_used,pet_wake_mode,
 			pet_allow_view_tasks,pet_allow_create_tasks,pet_allow_create_workspaces,pet_allow_message_tasks,pet_allow_manage_models,pet_allow_manage_knowledge,pet_allow_manage_channels,pet_allow_manage_system,pet_allow_delegate_answers,
 			created_at,updated_at
 		FROM owner_assistants WHERE id=?`, id).
 		Scan(&item.ID, &item.Name, &item.ModelID, &item.Character, &enabled, &item.BrainModelID, &actions, &item.PetIdentity, &item.PetPrinciples,
 			&item.PetIdleMinutes, &quietEnabled, &item.PetQuietStart, &item.PetQuietEnd, &item.PetHourlyLimit, &item.PetTaskID,
-			&item.PetFreeDailyTurns, &item.PetFreeDay, &item.PetFreeUsed,
+			&item.PetFreeDailyTurns, &item.PetFreeDay, &item.PetFreeUsed, &item.PetWakeMode,
 			&allowViewTasks, &allowCreateTasks, &allowCreateWorkspaces, &allowMessageTasks, &allowManageModels, &allowManageKnowledge, &allowManageChannels, &allowManageSystem, &allowDelegateAnswers,
 			&created, &updated)
 	item.PetEnabled = enabled != 0
@@ -376,6 +376,12 @@ func (s *Store) UpdateOwnerPetBudget(ctx context.Context, id string, idleMinutes
 func (s *Store) UpdateOwnerPetFreeDailyTurns(ctx context.Context, id string, dailyTurns int, updatedAt time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE owner_assistants SET pet_free_daily_turns=?,updated_at=? WHERE id=?`,
 		dailyTurns, timeString(updatedAt), id)
+	return err
+}
+
+func (s *Store) UpdateOwnerPetWakeMode(ctx context.Context, id string, mode domain.PetWakeMode, updatedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE owner_assistants SET pet_wake_mode=?,updated_at=? WHERE id=?`,
+		mode, timeString(updatedAt), id)
 	return err
 }
 

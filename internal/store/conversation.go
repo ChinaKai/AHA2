@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -611,11 +612,38 @@ func (s *Store) ConversationPageForAgent(
 	limit int,
 	categories []string,
 ) (domain.ConversationPage, error) {
+	return s.conversationPageForAgent(ctx, taskID, agentID, before, after, limit, categories, false)
+}
+
+// OwnerConversationPageForAgent includes the pet's owner-only status cards
+// in the same ordering and pagination as the main conversation.
+func (s *Store) OwnerConversationPageForAgent(ctx context.Context, taskID, agentID string, before, after int64, limit int, categories []string) (domain.ConversationPage, error) {
+	includeInspection := taskID == "task_pet" && agentID == "main" && (len(categories) == 0 || slices.Contains(categories, "chat"))
+	page, err := s.conversationPageForAgent(ctx, taskID, agentID, before, after, limit, categories, includeInspection)
+	if err != nil || !includeInspection || after <= 0 {
+		return page, err
+	}
+	// Only the most recent card at or before the caller's cursor could
+	// have been merged into since that cursor was read.
+	last, err := s.ConversationPageForAgent(ctx, taskID, petInspectionStream, after+1, 0, 1, nil)
+	if err == nil && len(last.Items) == 1 {
+		page.UpdatedSilentInspection = &last.Items[0]
+	}
+	return page, err
+}
+
+func (s *Store) conversationPageForAgent(
+	ctx context.Context, taskID, agentID string, before, after int64, limit int, categories []string, includeInspection bool,
+) (domain.ConversationPage, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	args := []any{taskID, agentID}
 	where := []string{"item.task_id=?", "item.stream_agent_id=?"}
+	if includeInspection {
+		where[1] = "item.stream_agent_id IN (?,?)"
+		args = append(args, petInspectionStream)
+	}
 	if before > 0 {
 		where = append(where, "item.sequence<?")
 		args = append(args, before)

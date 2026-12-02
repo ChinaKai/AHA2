@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -16,6 +17,91 @@ import (
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+func TestOwnerPetWakeModeAPI(t *testing.T) {
+	t.Parallel()
+	_, _, server := newPetInsightsAPI(t)
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, server.URL)
+	assertMode := func(response *http.Response, want domain.PetWakeMode) {
+		t.Helper()
+		var body struct {
+			Assistant domain.OwnerAssistant `json:"assistant"`
+		}
+		decodeResponse(t, response, &body)
+		if response.StatusCode != http.StatusOK || body.Assistant.PetWakeMode != want {
+			t.Fatalf("wake mode=%q, status=%d, want %q", body.Assistant.PetWakeMode, response.StatusCode, want)
+		}
+	}
+	settingsURL := server.URL + "/api/v1/pet/settings"
+	assistantURL := server.URL + "/api/v1/assistant"
+	assertMode(requestJSON(t, client, http.MethodGet, assistantURL, nil, ""), domain.PetWakeAuto)
+	settings := map[string]any{"enabled": false, "actions": []string{"walk"}, "pet_wake_mode": "scheduled"}
+	assertMode(requestJSON(t, client, http.MethodPut, settingsURL, settings, csrf), domain.PetWakeScheduled)
+	for _, invalid := range []any{"manual", "", nil, 2} {
+		settings["pet_wake_mode"] = invalid
+		response := requestJSON(t, client, http.MethodPut, settingsURL, settings, csrf)
+		response.Body.Close()
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("wake mode %v returned %d, want 400", invalid, response.StatusCode)
+		}
+	}
+	delete(settings, "pet_wake_mode")
+	assertMode(requestJSON(t, client, http.MethodPut, settingsURL, settings, csrf), domain.PetWakeScheduled)
+	assertMode(requestJSON(t, client, http.MethodGet, assistantURL, nil, ""), domain.PetWakeScheduled)
+	settings["pet_wake_mode"] = "auto"
+	assertMode(requestJSON(t, client, http.MethodPut, settingsURL, settings, csrf), domain.PetWakeAuto)
+}
+
+func TestOwnerPetBrainSilentInspectionAPI(t *testing.T) {
+	t.Parallel()
+	db, _, server := newPetInsightsAPI(t)
+	ctx := context.Background()
+	petTokenTask(t, db, "task_pet", "codex")
+	now := time.Now().UTC()
+	assistant, err := db.EnsureOwnerAssistant(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateOwnerPetBudget(ctx, assistant.ID, 15, false, 0, 0, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateOwnerPetFreeDailyTurns(ctx, assistant.ID, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, server.URL)
+	response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/pet/brain", map[string]any{
+		"device_id": "web", "idle_seconds": 900,
+	}, csrf)
+	var decision struct {
+		OK bool `json:"ok"`
+		app.PetBrainResult
+	}
+	decodeResponse(t, response, &decision)
+	if response.StatusCode != http.StatusOK || !decision.OK || !decision.SilentSkipped || len(decision.Actions) != 0 {
+		t.Fatalf("brain result: %d %+v", response.StatusCode, decision)
+	}
+	path := server.URL + "/api/v1/tasks/task_pet/agents/main/conversation"
+	response = requestJSON(t, client, http.MethodGet, path+"?categories=chat&limit=1", nil, "")
+	var page struct {
+		Conversation domain.ConversationPage `json:"conversation"`
+	}
+	decodeResponse(t, response, &page)
+	if response.StatusCode != http.StatusOK || len(page.Conversation.Items) != 1 ||
+		page.Conversation.Items[0].Kind != domain.ConversationKindPetSilentInspection {
+		t.Fatalf("owner conversation: %d %+v", response.StatusCode, page)
+	}
+	cursor := page.Conversation.Latest
+	response = requestJSON(t, client, http.MethodGet, fmt.Sprintf("%s?categories=chat&after=%d", path, cursor), nil, "")
+	decodeResponse(t, response, &page)
+	if response.StatusCode != http.StatusOK || len(page.Conversation.Items) != 0 ||
+		page.Conversation.UpdatedSilentInspection == nil || page.Conversation.UpdatedSilentInspection.Sequence != cursor {
+		t.Fatalf("incremental owner conversation: %d %+v", response.StatusCode, page)
+	}
+}
 
 func TestOwnerPetStateAPIAndVersionConflict(t *testing.T) {
 	t.Parallel()

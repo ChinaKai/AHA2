@@ -43,6 +43,54 @@ func TestOwnerAssistantSingletonAndMessages(t *testing.T) {
 	}
 }
 
+func TestPetWakeModeMigrationDefaultsExistingAndFreshAssistantsToAuto(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, query := range []string{
+		`ALTER TABLE owner_assistants DROP COLUMN pet_wake_mode`,
+		`DROP INDEX idx_pet_silent_inspection_at`,
+		`DELETE FROM schema_migrations WHERE version=170`,
+		`INSERT INTO owner_assistants(id,name,model_id,created_at,updated_at) VALUES('legacy','Legacy','','','')`,
+	} {
+		if _, err := db.db.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.OwnerAssistant(ctx, "legacy")
+	if err != nil || legacy.PetWakeMode != domain.PetWakeAuto {
+		t.Fatalf("legacy wake mode = %q, %v", legacy.PetWakeMode, err)
+	}
+	now := time.Now().UTC()
+	fresh, err := db.EnsureOwnerAssistant(ctx, now)
+	if err != nil || fresh.PetWakeMode != domain.PetWakeAuto {
+		t.Fatalf("fresh wake mode = %q, %v", fresh.PetWakeMode, err)
+	}
+	if err := db.UpdateOwnerPetWakeMode(ctx, legacy.ID, domain.PetWakeScheduled, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateOwnerPetWakeMode(ctx, legacy.ID, "invalid", now); err == nil {
+		t.Fatal("database accepted an invalid wake mode")
+	}
+	if _, err := db.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=170`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err = db.OwnerAssistant(ctx, legacy.ID)
+	if err != nil || legacy.PetWakeMode != domain.PetWakeScheduled {
+		t.Fatalf("wake mode after repeat migration = %q, %v", legacy.PetWakeMode, err)
+	}
+}
+
 func TestAssistantHintDismissalsExpireAndFilter(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

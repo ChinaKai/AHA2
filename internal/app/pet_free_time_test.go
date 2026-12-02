@@ -106,16 +106,25 @@ func TestPetIdleWakeBecomesFreeTimeWithinTheDailyAllowance(t *testing.T) {
 	if err := fixture.service.PetUpdateCore(fixture.ctx, "agenda", "# 自主议程\n\n- waiting | 等 owner 验收 | owner 决定\n"); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("pet-owned open task takes priority", func(t *testing.T) {
+	t.Run("blocked pet-owned task takes priority", func(t *testing.T) {
 		owned := create("宠物负责的任务")
 		fixture.service.recordPetWork(fixture.ctx, "task_created", owned.ID, "")
+		for _, status := range []domain.TaskStatus{domain.TaskPreparing, domain.TaskActive, domain.TaskBlocked} {
+			if err := fixture.database.UpdateTaskStatus(fixture.ctx, owned.ID, owned.Status, status, timeString(now), ""); err != nil {
+				t.Fatal(err)
+			}
+			owned.Status = status
+		}
 		if prompt := wake("pet-owned-work"); strings.Contains(prompt, "自由时间") || !strings.Contains(prompt, "[自主行为]") {
 			t.Fatalf("an unfinished pet-owned task did not trigger a work wake:\n%s", prompt)
 		}
 		if got := used(); got != 0 {
 			t.Fatalf("a pet-owned task wake consumed the free-time allowance: used=%d", got)
 		}
-		if err := fixture.database.UpdateTaskStatus(fixture.ctx, owned.ID, owned.Status, domain.TaskCancelled, timeString(now), timeString(now)); err != nil {
+		if err := fixture.database.UpdateTaskStatus(fixture.ctx, owned.ID, owned.Status, domain.TaskFailed, timeString(now), ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.database.UpdateTaskStatus(fixture.ctx, owned.ID, domain.TaskFailed, domain.TaskCompleted, timeString(now), timeString(now)); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -137,7 +146,10 @@ func TestPetIdleWakeBecomesFreeTimeWithinTheDailyAllowance(t *testing.T) {
 	if second := wake("free-2"); !strings.Contains(second, "[自由时间 今天第 2/2 次]") {
 		t.Fatalf("the second idle wake was not free time:\n%s", second)
 	}
-	// The allowance is spent: the next idle wake is an ordinary one again.
+	// Scheduled mode keeps waking after the allowance has been spent.
+	if err := fixture.database.UpdateOwnerPetWakeMode(fixture.ctx, assistant.ID, domain.PetWakeScheduled, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	if third := wake("free-3"); strings.Contains(third, "自由时间") || !strings.Contains(third, "[自主行为]") {
 		t.Fatalf("free time continued past the daily allowance:\n%s", third)
 	}

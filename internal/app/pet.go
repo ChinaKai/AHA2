@@ -67,8 +67,9 @@ type PetBrainAction struct {
 }
 
 type PetBrainResult struct {
-	Say     string           `json:"say"`
-	Actions []PetBrainAction `json:"actions"`
+	Say           string           `json:"say"`
+	Actions       []PetBrainAction `json:"actions"`
+	SilentSkipped bool             `json:"silent_skipped,omitempty"`
 	// Navigation* describe the persisted open_task request. They are set only
 	// when an action was queued, so callers can report the queued state instead
 	// of assuming a fire-and-forget broadcast succeeded.
@@ -186,10 +187,14 @@ func (s *Service) OwnerPetPrompts(ctx context.Context) (PetPromptView, error) {
 	return PetPromptView{Chat: chat, Brain: chat}, nil
 }
 
-// AskOwnerPetBrain lets the pet decide what to do after a period of owner
-// inactivity. It is deliberately a small, read-only decision: the model may
-// speak, play an allowed motion, move to a semantic zone, or open a task.
+const petBrainCooldown = 30 * time.Second
+
+// AskOwnerPetBrain serves both the background scheduler and the Web inspection
+// button. Only a work or free-time wake needs a model or an hourly slot.
 func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (PetBrainResult, error) {
+	s.petInspectionMu.Lock()
+	defer s.petInspectionMu.Unlock()
+
 	deviceID := strings.TrimSpace(input.DeviceID)
 	if deviceID == "" {
 		deviceID = "default"
@@ -202,7 +207,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	if s.petBrainAt == nil {
 		s.petBrainAt = map[string]time.Time{}
 	}
-	if last, ok := s.petBrainAt[deviceID]; ok && now.Sub(last) < 30*time.Second {
+	if last, ok := s.petBrainAt[deviceID]; ok && now.Sub(last) < petBrainCooldown {
 		s.petBrainMu.Unlock()
 		return PetBrainResult{}, fmt.Errorf("宠物刚刚动过，稍后再试")
 	}
@@ -216,9 +221,43 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	if !assistant.PetEnabled {
 		return PetBrainResult{}, errPetDisabled
 	}
-	if petQuietNow(assistant, time.Now()) {
+	if petQuietNow(assistant, now.Local()) {
 		return PetBrainResult{}, fmt.Errorf("现在处于宠物安静时段")
 	}
+	taskID := assistant.PetTaskID
+	if taskID == "" {
+		taskID = petTaskID
+	}
+	if err := s.petBrainBusy(ctx, taskID); err != nil {
+		return PetBrainResult{}, err
+	}
+
+	var state PetWorkState
+	needsWork := true
+	if assistant.PetWakeMode != domain.PetWakeScheduled || assistant.PetFreeDailyTurns > 0 {
+		state, err = s.PetWorkStateWithOptions(ctx, PetWorkStateOptions{inspectionOnly: true})
+		needsWork = petHasPendingWork(state, err)
+	}
+	freeDay := ""
+	if !needsWork && assistant.PetFreeDailyTurns > 0 {
+		day := now.Local().Format(time.DateOnly)
+		claimed, claimErr := s.store.ClaimPetFreeTurn(ctx, assistant.ID, day)
+		if claimErr != nil {
+			return PetBrainResult{}, fmt.Errorf("预留宠物自由时间失败：%w", claimErr)
+		}
+		if claimed {
+			freeDay = day
+			defer func() {
+				if freeDay != "" {
+					_ = s.store.ReleasePetFreeTurn(context.WithoutCancel(ctx), assistant.ID, freeDay)
+				}
+			}()
+		}
+	}
+	if !needsWork && freeDay == "" && assistant.PetWakeMode != domain.PetWakeScheduled {
+		return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection)
+	}
+
 	idleMinutes := input.IdleSeconds / 60
 	if idleMinutes < 1 {
 		idleMinutes = 1
@@ -227,7 +266,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	if page == "" {
 		page = "未知页面"
 	}
-	taskID, err := s.ensureOwnerPetTask(ctx, &assistant)
+	taskID, err = s.ensureOwnerPetTask(ctx, &assistant)
 	if err != nil {
 		return PetBrainResult{}, fmt.Errorf("确保宠物 Task 可用失败：%w", err)
 	}
@@ -237,18 +276,8 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	if taskID == "" {
 		return PetBrainResult{}, fmt.Errorf("宠物没有可用的模型")
 	}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		return PetBrainResult{}, fmt.Errorf("宠物 Task 不存在")
-	}
-	if task.Status == domain.TaskDraft {
-		return PetBrainResult{}, fmt.Errorf("宠物 Task 尚未启动")
-	}
-	if task.Status != domain.TaskWaitingUser && task.Status != domain.TaskActive {
-		return PetBrainResult{}, fmt.Errorf("宠物 Task 状态为 %s，暂时无法自主行动", task.Status)
-	}
-	if _, activeErr := s.store.ActiveTurn(ctx, petTaskID); activeErr == nil {
-		return PetBrainResult{}, fmt.Errorf("宠物 Task 正在执行，跳过本次自主行为")
+	if err := s.petBrainTaskReady(ctx, taskID); err != nil {
+		return PetBrainResult{}, err
 	}
 	// Every gate above can reject a poll without doing any work. Only a run that
 	// actually reaches SubmitMessage may consume the rolling-hour budget, and the
@@ -259,59 +288,118 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	}
 	english := s.petUsesEnglish(ctx)
 	message := petAutonomousMessage(english, idleMinutes, page, input.Layout)
-	// With no work waiting, a wake may be the pet's own time instead: it is the
-	// Owner's partner with interests of its own, not only a worker, and a wake
-	// that has nothing to do otherwise just repeats the inspection.
-	freeDay := ""
-	if assistant.PetFreeDailyTurns > 0 && !s.petHasPendingWork(ctx) {
-		day := s.now().Local().Format("2006-01-02")
-		if claimed, claimErr := s.store.ClaimPetFreeTurn(ctx, assistant.ID, day); claimErr == nil && claimed {
-			freeDay = day
-			used := 1
-			if assistant.PetFreeDay == day {
-				used = assistant.PetFreeUsed + 1
-			}
-			message = petFreeTimeMessage(english, used, assistant.PetFreeDailyTurns, page, input.Layout)
-		}
+	if freeDay != "" {
+		message = petFreeTimeMessage(english, assistant.PetFreeUsed, assistant.PetFreeDailyTurns, page, input.Layout)
 	}
-	if err := s.submitPetWakeWithMode(ctx, message, freeDay != ""); err != nil {
-		// The turn was never submitted, so give the reserved slots back.
+	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "")
+	if !queued {
 		s.releasePetBrainRun(deviceID, now)
-		if freeDay != "" {
-			_ = s.store.ReleasePetFreeTurn(ctx, assistant.ID, freeDay)
-		}
 		return PetBrainResult{}, err
 	}
 	if freeDay != "" {
-		s.recordPetWork(ctx, "free_time", freeDay, "")
+		s.recordPetWork(context.WithoutCancel(ctx), "free_time", freeDay, "")
+		freeDay = ""
 	}
-	return PetBrainResult{}, nil
+	return PetBrainResult{}, err
 }
 
-// petHasPendingWork reports whether a wake has work to do: an open Task the
-// pet created or took over, an unresolved background notification, or an
-// agenda item the pet marked as its own next step. When the state cannot be
-// read the answer is "yes", so a failure never turns work time into free time.
-func (s *Service) petHasPendingWork(ctx context.Context) bool {
-	state, err := s.PetWorkState(ctx)
+func (s *Service) petBrainTaskReady(ctx context.Context, taskID string) error {
+	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
+		return fmt.Errorf("宠物 Task 不存在：%w", err)
+	}
+	if task.Status == domain.TaskDraft {
+		return fmt.Errorf("宠物 Task 尚未启动")
+	}
+	if task.Status != domain.TaskWaitingUser && task.Status != domain.TaskActive {
+		return fmt.Errorf("宠物 Task 状态为 %s，暂时无法自主行动", task.Status)
+	}
+	return s.petBrainBusy(ctx, taskID)
+}
+
+var errPetBrainBusy = errors.New("宠物 Task 正在执行，跳过本次自主行为")
+
+func (s *Service) petBrainBusy(ctx context.Context, taskID string) error {
+	if _, err := s.store.ActiveTurn(ctx, taskID); !errors.Is(err, sql.ErrNoRows) {
+		if err == nil {
+			return errPetBrainBusy
+		}
+		return err
+	}
+	pending, err := s.store.PendingInboxCount(ctx, taskID)
+	if err == nil && pending > 0 {
+		// A message may have been committed before the previous caller
+		// lost its connection. Resume that message with no new reservation.
+		if _, _, err := s.scheduleAgent(ctx, taskID, "main"); err != nil {
+			return err
+		}
+		return errPetBrainBusy
+	}
+	return err
+}
+
+func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, now time.Time, snapshot PetInspection) (PetBrainResult, error) {
+	s.petTaskMu.Lock()
+	defer s.petTaskMu.Unlock()
+	assistant, err := s.petAssistant(ctx)
+	if err != nil {
+		return PetBrainResult{}, err
+	}
+	if !assistant.PetEnabled {
+		return PetBrainResult{}, errPetDisabled
+	}
+	if assistant.PetWakeMode == domain.PetWakeScheduled {
+		return PetBrainResult{}, errPetWakeModeChanged
+	}
+	if err := s.petBrainTaskReady(ctx, taskID); err != nil {
+		return PetBrainResult{}, err
+	}
+	event, err := s.store.RecordPetSilentInspection(ctx, taskID, now, petBrainCooldown, store.PetSilentInspection{
+		Health: snapshot.Health, TasksTotal: snapshot.TasksTotal, ChannelsTotal: snapshot.ChannelsTotal,
+		DegradedChannelCount: snapshot.DegradedChannelCount, Version: snapshot.Version,
+	})
+	if errors.Is(err, store.ErrActiveTurn) {
+		return PetBrainResult{}, errPetBrainBusy
+	}
+	if err != nil {
+		return PetBrainResult{}, err
+	}
+	if event.Sequence != 0 {
+		s.hub.Publish(taskID, event)
+	}
+	return PetBrainResult{SilentSkipped: true}, nil
+}
+
+// A failed read is work: the pet should investigate rather than record a
+// healthy check or spend the turn on free time.
+func petHasPendingWork(state PetWorkState, err error) bool {
+	if err != nil || state.Inspection.Health != "ok" || state.Inspection.DegradedChannelCount > 0 ||
+		len(state.Corrections) > 0 || len(state.Notifications) > 0 {
 		return true
 	}
-	for _, task := range state.OpenTasks {
-		if task.CreatedByPet {
+	cooledDown := func(minutes *int) bool { return minutes == nil || *minutes >= petTaskMessageCooldownMinutes }
+	for _, task := range state.StuckTasks {
+		if task.PendingApprovalID == "" && cooledDown(task.LastPetMessageMinutes) {
 			return true
 		}
 	}
-	if len(state.Notifications) > 0 || len(state.StalledTasks) > 0 {
-		return true
+	for _, task := range state.StalledTasks {
+		if cooledDown(task.LastPetMessageMinutes) {
+			return true
+		}
 	}
-	for _, task := range state.StuckTasks {
-		if task.PendingApprovalID == "" && (task.LastPetMessageMinutes == nil || *task.LastPetMessageMinutes >= petTaskMessageCooldownMinutes) {
+	for _, task := range state.OpenTasks {
+		if !task.CreatedByPet || task.PendingApprovalID != "" || task.approvalUnresolved ||
+			task.pausedOrUnderReview || !cooledDown(task.lastPetMessageMinutes) {
+			continue
+		}
+		switch domain.TaskStatus(task.Status) {
+		case domain.TaskFailed, domain.TaskBlocked, domain.TaskWaitingUser:
 			return true
 		}
 	}
 	for _, line := range strings.Split(state.Agenda, "\n") {
-		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-*"))
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-* ["))
 		if strings.HasPrefix(strings.ToLower(line), "next") {
 			return true
 		}
@@ -596,19 +684,20 @@ type PetSettingsInput struct {
 	// BrainModelID is the legacy pet runtime field. New callers select a
 	// source-first runtime with the four PetModel* fields; the catalog model ID
 	// is then derived server-side and stored in BrainModelID.
-	BrainModelID      string   `json:"brain_model_id"`
-	PetModelSource    string   `json:"pet_model_source"`
-	PetModelID        string   `json:"pet_model_id"`
-	PetWireModel      string   `json:"pet_wire_model"`
-	PetCodexAccountID string   `json:"pet_codex_account_id"`
-	Actions           []string `json:"actions"`
-	Identity          string   `json:"identity"`
-	Principles        string   `json:"principles"`
-	IdleMinutes       int      `json:"idle_minutes"`
-	QuietEnabled      *bool    `json:"quiet_enabled"`
-	QuietStart        int      `json:"quiet_start"`
-	QuietEnd          int      `json:"quiet_end"`
-	HourlyLimit       int      `json:"hourly_limit"`
+	BrainModelID      string             `json:"brain_model_id"`
+	PetModelSource    string             `json:"pet_model_source"`
+	PetModelID        string             `json:"pet_model_id"`
+	PetWireModel      string             `json:"pet_wire_model"`
+	PetCodexAccountID string             `json:"pet_codex_account_id"`
+	Actions           []string           `json:"actions"`
+	Identity          string             `json:"identity"`
+	Principles        string             `json:"principles"`
+	IdleMinutes       int                `json:"idle_minutes"`
+	WakeMode          domain.PetWakeMode `json:"pet_wake_mode"`
+	QuietEnabled      *bool              `json:"quiet_enabled"`
+	QuietStart        int                `json:"quiet_start"`
+	QuietEnd          int                `json:"quiet_end"`
+	HourlyLimit       int                `json:"hourly_limit"`
 	// FreeDailyTurns is the pet's daily free-time allowance in Turns; nil keeps
 	// the stored value, 0 turns free time off.
 	FreeDailyTurns *int `json:"free_daily_turns"`
@@ -625,6 +714,9 @@ type PetSettingsInput struct {
 }
 
 func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsInput) (OwnerAssistantView, error) {
+	if input.WakeMode != "" && !input.WakeMode.Valid() {
+		return OwnerAssistantView{}, fmt.Errorf("pet_wake_mode 必须为 auto 或 scheduled")
+	}
 	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
 	if err != nil {
 		return OwnerAssistantView{}, err
@@ -776,6 +868,9 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	s.petTaskMu.Lock()
 	s.scheduleMu.Lock()
 	settingsErr := s.store.UpdateOwnerPetSettings(ctx, assistant.ID, assistant.PetEnabled, assistant.BrainModelID, assistant.PetActions, assistant.UpdatedAt)
+	if settingsErr == nil && input.WakeMode != "" {
+		settingsErr = s.store.UpdateOwnerPetWakeMode(ctx, assistant.ID, input.WakeMode, assistant.UpdatedAt)
+	}
 	s.scheduleMu.Unlock()
 	s.petTaskMu.Unlock()
 	if settingsErr != nil {

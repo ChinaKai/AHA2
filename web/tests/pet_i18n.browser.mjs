@@ -12,7 +12,7 @@ const assistant = {
   id: "assistant-1", name: "AHA", model_id: "model-1", character: "gugugaga", pet_enabled: true,
   brain_model_id: "model-1", pet_actions: ["walk","jump","happy","angry"], pet_identity: "", pet_principles: "",
   pet_idle_minutes: 10, pet_quiet_enabled: false, pet_quiet_start: 23, pet_quiet_end: 8, pet_hourly_limit: 6,
-  pet_task_id: "pet-task", pet_allow_view_tasks: true, pet_allow_create_tasks: true, pet_allow_create_workspaces: false,
+  pet_task_id: "task_pet", pet_allow_view_tasks: true, pet_allow_create_tasks: true, pet_allow_create_workspaces: false,
   pet_allow_message_tasks: true, pet_allow_manage_models: false, pet_allow_manage_knowledge: false,
   pet_allow_manage_channels: false, pet_allow_manage_system: false, created_at: now, updated_at: now,
 };
@@ -30,6 +30,18 @@ const json=(v,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{"Content
 const assistant=${JSON.stringify(assistant)};
 const approvals=${JSON.stringify(approvals)};
 const watches=${JSON.stringify(watches)};
+const now=${JSON.stringify(now)};
+const petTask={id:"task_pet",code:"task-1",title:"Pet",status:"waiting_user",project_id:"project_pet",workspace_id:"workspace_pet",
+ original_request:"Pet",current_goal:"Pet",collaboration_mode:"single",created_at:now,updated_at:now};
+const silentCard=()=>{
+ const count=Number(sessionStorage.getItem("test.silentSkips")||1);
+ return {id:"silent-1",sequence:2,task_id:petTask.id,kind:"pet_silent_inspection",category:"chat",summary:"",created_at:now,
+  payload:{health:"ok",started_at:now,last_checked_at:count===1?now:new Date(Date.parse(now)+1200000).toISOString(),skip_count:count,tasks_total:641,channels_total:1}};
+};
+window.mergePetInspection=()=>{
+ sessionStorage.setItem("test.silentSkips","2");
+ window.petTaskEvents.dispatchEvent(new MessageEvent("update",{data:JSON.stringify({sequence:3,type:"pet_silent_inspection"})}));
+};
 window.pendingCount=0;
 window.petPendingReads=0;
 const nativeSetInterval=window.setInterval.bind(window);
@@ -46,8 +58,10 @@ window.fetch=async(input,init={})=>{
    const input=JSON.parse(init.body);
    window.delegateAnswersSaved=input.allow_delegate_answers;
    assistant.pet_allow_delegate_answers=input.allow_delegate_answers;
+   assistant.pet_wake_mode=input.pet_wake_mode;
    return json({ok:true,assistant});
  }
+ if(path==="/api/v1/pet/brain")return json({ok:true,silent_skipped:true,actions:[]});
  if(path==="/api/v1/assistant/hints")return json({hints:[]});
  if(path==="/api/v1/pet")return json({state:{id:"pet",mood:"neutral",action:"idle",zone:"desk"}});
  if(path==="/api/v1/pet/activity")return json({events:[]});
@@ -64,6 +78,14 @@ window.fetch=async(input,init={})=>{
  }
  if(path==="/api/v1/pet/workbench")return json({core:[],worklog:[],approvals,watches,updated_at:new Date().toISOString(),inspection:{health:"degraded",version:"9.9.9",web_version:"web-1",uptime_minutes:125,checked_at:new Date().toISOString(),pending_approvals:3},channels:[{id:"c-1",name:"Mail",status:"degraded",pending:2,degraded:true}],channel_total:1});
  if(path==="/api/v1/tasks")return json({tasks:[],has_more:false});
+ if(path==="/api/v1/tasks/task_pet")return json({task:petTask,turns:[],agents:[{agent_id:"main",status:"idle",title:"Main",unread_count:0}],event_cursor:2});
+ if(path==="/api/v1/tasks/task_pet/agents/main/conversation"){
+   const card=silentCard();
+   const after=Number(u.searchParams.get("after")||0);
+   return json({conversation:{items:after?[]:[
+     {id:"owner-1",sequence:1,task_id:petTask.id,kind:"user_message",category:"chat",summary:"Earlier owner message",created_at:now},card],
+     latest_sequence:2,has_more:false,...(after?{updated_silent_inspection:card}:{})}});
+ }
  if(path==="/api/v1/projects")return json({projects:[],has_more:false});
  if(path==="/api/v1/workspaces")return json({workspaces:[]});
  if(path==="/api/v1/models")return json({models:[]});
@@ -74,7 +96,8 @@ window.fetch=async(input,init={})=>{
  return json({});
 };
 window.EventSource=class extends EventTarget{
- constructor(url){super();if(url==="/api/v1/events")window.petGlobalEvents=this;}
+ constructor(url){super();if(url==="/api/v1/events")window.petGlobalEvents=this;
+  if(url.startsWith("/api/v1/tasks/task_pet/events")){window.petTaskEvents=this;queueMicrotask(()=>this.dispatchEvent(new Event("open")));}}
  close(){}
 };
 window.confirm=()=>true;
@@ -236,6 +259,15 @@ try{
  await page.evaluate(()=>document.querySelector('[data-pet-workbench-tab="settings"]')?.click());await page.waitForTimeout(600);await scan("pet settings");
  const delegateAnswers = page.locator("#pet-allow-delegate-answers");
  await delegateAnswers.waitFor();
+ const wakeMode = page.locator("#pet-wake-mode");
+ await wakeMode.waitFor();
+ assert.equal(await wakeMode.inputValue(),"auto");
+ assert.match(await wakeMode.locator("..").innerText(),/Wake mode/);
+ assert.match(await page.locator("#pet-wake-mode-help").innerText(),/pending work or available free time/);
+ await page.locator("#pet-brain-trigger").click();
+ await page.waitForFunction(()=>document.querySelector("#pet-brain-status")?.textContent.includes("Model wake skipped"));
+ await wakeMode.selectOption("scheduled");
+ assert.match(await page.locator("#pet-wake-mode-help").innerText(),/every inspection interval/);
  assert.equal(await delegateAnswers.isChecked(), true);
  assert.match(await delegateAnswers.locator("..").innerText(), /Answer task questions for you/);
  await delegateAnswers.uncheck();
@@ -245,8 +277,20 @@ try{
  await page.evaluate(() => document.querySelector('[data-pet-workbench-tab="settings"]')?.click());
  await delegateAnswers.waitFor();
  assert.equal(await delegateAnswers.isChecked(), false);
+ assert.equal(await wakeMode.inputValue(),"scheduled");
 
- await page.evaluate(()=>document.querySelector("#assistant-pet")?.click());await page.waitForTimeout(300);await scan("assistant panel");
+ await page.locator("#assistant-pet").press("Enter");
+ const card=page.locator(".pet-silent-inspection");
+ await card.waitFor();
+ assert.match(await card.innerText(),/System inspection passed[\s\S]*641 tasks/);
+ assert.deepEqual(await page.locator("#conversation-list [data-message-id]").evaluateAll(rows=>rows.map(row=>row.dataset.messageId)),["owner-1","silent-1"]);
+ await page.evaluate(()=>window.mergePetInspection());
+ await page.waitForFunction(()=>document.querySelector(".pet-silent-inspection")?.textContent.includes("2 consecutive skips"));
+ assert.equal(await card.count(),1);
+ await page.reload({waitUntil:"networkidle"});
+ await page.locator("#assistant-pet").press("Enter");
+ await card.waitFor();
+ assert.match(await card.innerText(),/2 consecutive skips/);
  await page.goto(url+"/?language=zh-CN#pet-workbench",{waitUntil:"networkidle"});
  await page.waitForSelector('[data-pet-workbench-tab="overview"].active');
  await setCount(7);
@@ -254,7 +298,13 @@ try{
   assert.match(await button.getAttribute("title"),/7 条待审批/);
   assert.match(await button.getAttribute("aria-label"),/7 条待审批/);
  }
+ await page.evaluate(()=>document.querySelector('[data-pet-workbench-tab="settings"]')?.click());
+ await wakeMode.waitFor();
+ assert.match(await wakeMode.locator("..").innerText(),/唤醒模式[\s\S]*自动（推荐）/);
  assert.doesNotMatch(await page.locator("#app").innerText(), /日记|diary/i);
+ await page.locator("#assistant-pet").press("Enter");
+ await card.waitFor();
+ assert.match(await card.innerText(),/系统巡检正常[\s\S]*连续 2 次跳过唤醒/);
  assert.deepEqual(errors,[]);
 }finally{await browser?.close();await new Promise(r=>server.close(r));}
 console.log("pet i18n browser check passed");

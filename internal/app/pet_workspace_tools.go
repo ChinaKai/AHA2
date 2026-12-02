@@ -109,9 +109,14 @@ func (s *Service) recordPetCorrection(ctx context.Context, approval domain.PetAp
 // principle. They age out after a week: a correction that needed no principle
 // should not follow the pet around for ever.
 func (s *Service) petOpenCorrections(ctx context.Context) []PetCorrection {
+	result, _ := s.readPetOpenCorrections(ctx)
+	return result
+}
+
+func (s *Service) readPetOpenCorrections(ctx context.Context) ([]PetCorrection, error) {
 	events, err := s.store.ListOpenPetEventsByKind(ctx, []string{petCorrectionEventKind}, 10)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	cutoff := s.now().UTC().Add(-petCorrectionMaxAge)
 	result := make([]PetCorrection, 0, len(events))
@@ -133,7 +138,7 @@ func (s *Service) petOpenCorrections(ctx context.Context) []PetCorrection {
 			Title: payload.Title, OwnerNote: payload.OwnerNote,
 		})
 	}
-	return result
+	return result, nil
 }
 
 func normalizePetEntryDate(value string, now time.Time) (string, error) {

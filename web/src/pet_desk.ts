@@ -937,8 +937,8 @@ export const PET_DESK_COPY = {
     ledgerAge: "已等 {count} 天", ledgerResolve: "已解决", ledgerCancel: "不做了", ledgerChanged: "清单已变化，已重新读取。", ledgerCloseFailed: "没能结掉这条，请重试。",
     ledgerWaiting: "等待", ledgerOpen: "未闭环", ledgerBlocked: "卡住", ledgerNext: "待推进",
     ledgerDoing: "进行中", ledgerDone: "已完成", ledgerClosed: "已闭环", ledgerCancelled: "已取消", ledgerFailed: "失败",
-    insightActions: "宠物自己办了", insightAsked: "提给你", insightCorrections: "你纠正了", insightWakes: "被唤醒",
-    insightNoop: "其中 {count} 次没有要推进的事",
+    insightActions: "宠物自己办了", insightAsked: "提给你", insightCorrections: "你纠正了", insightWakes: "模型唤醒",
+    insightNoop: "模型回复 NOOP {count} 次",
     wakeTokens: "用了约 {count} 万 token", wakeTokensHistory: "用了约 {count} 万 token（全部历史）",
     wakeNoopSummary: "上次巡检{time}：没有要动的事", wakeSummaryTime: "（{time}）",
     ledgerWaitTotal: "承诺和议程里仍在等 {count} 条（已提待审批的不计）",
@@ -957,8 +957,8 @@ export const PET_DESK_COPY = {
     ledgerAge: "Waiting days: {count}", ledgerResolve: "Resolved", ledgerCancel: "Won’t do", ledgerChanged: "The ledger changed and was reloaded.", ledgerCloseFailed: "Could not close this entry. Try again.",
     ledgerWaiting: "Waiting", ledgerOpen: "Open", ledgerBlocked: "Blocked", ledgerNext: "Next",
     ledgerDoing: "In progress", ledgerDone: "Done", ledgerClosed: "Closed", ledgerCancelled: "Cancelled", ledgerFailed: "Failed",
-    insightActions: "Handled by the pet", insightAsked: "Put to you", insightCorrections: "Your corrections", insightWakes: "Wake-ups",
-    insightNoop: "{count} with nothing to move",
+    insightActions: "Handled by the pet", insightAsked: "Put to you", insightCorrections: "Your corrections", insightWakes: "Model wake-ups",
+    insightNoop: "{count} model NOOP replies",
     wakeTokens: "About {count}k tokens", wakeTokensHistory: "About {count}k tokens (all history)",
     wakeNoopSummary: "Last check{time}: Nothing needed attention", wakeSummaryTime: " ({time})",
     ledgerWaitTotal: "Waiting entries in open loops and agenda: {count} (excludes pending approvals)",
@@ -1146,6 +1146,7 @@ export function renderPetInsightsBody(insights: PetInsights | null | undefined, 
     translate("petWorkbench.insights.pending", {count: insightCount(approvals.pending)}),
   ];
   const outcomes = outcomeLabels.join(" · ");
+  const skipped = translate("petWorkbench.insights.silentSkipped", {count: insightCount(wakes.silent_skipped)});
   const tokens = wakes.token_scope === "window" && typeof wakes.tokens === "number" && Number.isFinite(wakes.tokens) && wakes.tokens >= 0
     ? translate("petWorkbench.insights.tokensWindow", {tokens: formatTokens(Math.trunc(wakes.tokens))})
     : "";
@@ -1156,7 +1157,7 @@ export function renderPetInsightsBody(insights: PetInsights | null | undefined, 
       [deskCopy("insightActions"), insightCount(insights.actions), ""],
       [deskCopy("insightAsked"), insightCount(approvals.total), `<small class="pet-week-outcomes">${distribution}</small>`],
       [deskCopy("insightCorrections"), insightCount(insights.corrections), ""],
-      [deskCopy("insightWakes"), insightCount(wakes.turns), `<small>${escapeHTML(deskCopy("insightNoop", {count: String(insightCount(wakes.noop))}))}</small>${petWakeTokenNote(wakes)}`],
+      [deskCopy("insightWakes"), insightCount(wakes.turns), `<small>${escapeHTML(deskCopy("insightNoop", {count: String(insightCount(wakes.noop))}))}</small><small>${escapeHTML(skipped)}</small>${petWakeTokenNote(wakes)}`],
     ] as const;
     const ideas = translate("petWorkbench.insights.ideas", {count: insightCount(approvals.ideas)});
     return `<header><h3 id="pet-desk-insights-title">${escapeHTML(title)}</h3>${range}</header>
@@ -1169,6 +1170,7 @@ export function renderPetInsightsBody(insights: PetInsights | null | undefined, 
     [translate("petWorkbench.insights.ideas", {count: insightCount(approvals.ideas)}), ""],
     [translate("petWorkbench.insights.corrections", {count: insightCount(insights.corrections)}), ""],
     [translate("petWorkbench.insights.wakes", {count: insightCount(wakes.turns), noop: insightCount(wakes.noop)}), tokens],
+    [skipped, ""],
   ];
   return `${header}${deskScroll(`${range}<ul class="pet-desk-insights-list">${rows.map(([line, detail]) => `<li><strong>${escapeHTML(line)}</strong>${detail ? `<small>${escapeHTML(detail)}</small>` : ""}</li>`).join("")}</ul>`)}`;
 }
@@ -1955,7 +1957,7 @@ export function renderPetKnowledgeHealth(health: PetKnowledgeHealth | null | und
 // pet_state and pet_action are the pet character's animation and speech and
 // do not change the desk, so they are not listed.
 const PET_DESK_EVENT_PREFIXES = ["task_", "turn_", "round_"];
-const PET_DESK_EVENT_TYPES = ["pet_approval", "pet_event"];
+const PET_DESK_EVENT_TYPES = ["pet_approval", "pet_event", "pet_silent_inspection"];
 
 export function petDeskRefreshEvent(type: string): boolean {
   return PET_DESK_EVENT_TYPES.includes(type) || PET_DESK_EVENT_PREFIXES.some(prefix => type.startsWith(prefix));

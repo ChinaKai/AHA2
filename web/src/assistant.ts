@@ -20,7 +20,6 @@ const HINTS_ENABLED = false;
 const PET_POSITION_KEY = "aha2.pet.position.v1";
 const PET_QUIET_START = 23;
 const PET_QUIET_END = 8;
-const PET_HOURLY_LIMIT = 6;
 
 // The pet's free-time allowance is counted per local day on the server; the
 // stored day tells whether the count is today's or a stale one.
@@ -31,9 +30,6 @@ export function petFreeUsedLabel(assistant: {pet_free_daily_turns?: number; pet_
   const used = assistant.pet_free_day === day ? (assistant.pet_free_used ?? 0) : 0;
   return `今天已用 ${used}/${limit} 次`;
 }
-const PET_BRAIN_RUNS_KEY = "aha2.pet.brain.runs.v1";
-const PET_BRAIN_LAST_KEY = "aha2.pet.brain.last.v1";
-
 type MotionName = "idle" | "walk" | "run" | "jump" | "crouch" | "stand" | "turn" | "happy" | "angry" | "sad" | "joy";
 
 const MOTION_LABELS: Array<[MotionName, string]> = [
@@ -108,15 +104,7 @@ let characterReady = false;
 let applyingRemote = false;
 let petSyncTimer = 0;
 let pendingPetPatch: PetStatePatch = {};
-function storedBrainLast(): number {
-  try {
-    const explicit = Number(localStorage.getItem(PET_BRAIN_LAST_KEY) || 0) || 0;
-    if (explicit > 0) return explicit;
-    const runs = brainRunsThisHour();
-    return runs.length ? Math.max(...runs) : 0;
-  } catch { return 0; }
-}
-let lastPetBrain = storedBrainLast();
+let lastPetBrain = 0;
 let petBrainInFlight = false;
 let speechTimer = 0;
 let speechTypeTimer = 0;
@@ -135,6 +123,8 @@ let settingsEnabled: HTMLInputElement;
 let thinkingEl: HTMLElement;
 let panelThinkingEl: HTMLElement;
 let settingsIdleMinutes: HTMLInputElement;
+let inspectionSettings: typeof import("./pet_inspection_settings.js");
+let settingsWakeMode: HTMLSelectElement | undefined;
 let settingsHourlyLimit: HTMLInputElement;
 let settingsFreeDailyTurns: HTMLInputElement;
 let settingsFreeUsed: HTMLElement;
@@ -244,19 +234,7 @@ export function mountAssistant(): void {
           </section>
           </div>
           <div class="pet-settings-column">
-            <section><h3>${t("pet.settings.inspect")}</h3>
-            <div class="pet-budget-grid">
-              <label class="assistant-settings-field">空闲触发（分钟，最低 5 分钟复盘）<input id="pet-idle-minutes" type="number" min="1" max="120"></label>
-              <label class="assistant-settings-field">每小时上限（次，0=不限）<input id="pet-hourly-limit" type="number" min="0" max="60"></label>
-              <label class="assistant-settings-field">每日自由活动（次，0=关闭）<input id="pet-free-daily-turns" type="number" min="0" max="48"><small id="pet-free-used"></small></label>
-              <label class="assistant-settings-switch"><input type="checkbox" id="pet-quiet-enabled"><span><b>启用安静时段</b><small>关闭后任何时间都可能自主互动</small></span></label>
-              <label class="assistant-settings-field">免打扰开始（点）<input id="pet-quiet-start" type="number" min="0" max="23"></label>
-              <label class="assistant-settings-field">免打扰结束（点）<input id="pet-quiet-end" type="number" min="0" max="23"></label>
-            </div>
-            <div class="pet-settings-inspect"><button type="button" id="pet-brain-trigger" class="assistant-settings-trigger">${t("pet.settings.inspectNow")}</button>
-            <p id="pet-brain-status" class="assistant-settings-note" role="status">正在读取…</p>
-            <div id="pet-settings-sweep" data-i18n-ignore class="assistant-settings-note pet-document-markdown markdown-body" hidden></div></div>
-            </section>
+            <section id="pet-inspection-settings"></section>
           <section class="assistant-settings-danger"><h3>恢复出厂设置</h3>
             <p class="assistant-settings-note">只清理本机宠物 Workspace、Task、工作记录/身份设定、审批与活动记录、聊天记录，并停用本机宠物。宠物项目、同步镜像和其他设备的宠物不受影响；模型、形象和权限设置会保留。</p>
             <button type="button" id="pet-reset-open" class="assistant-settings-trigger danger">恢复出厂设置…</button>
@@ -323,17 +301,9 @@ export function mountAssistant(): void {
   settingsEnabled = layer.querySelector<HTMLInputElement>("#pet-enabled")!;
   thinkingEl = layer.querySelector<HTMLElement>("#assistant-thinking")!;
   panelThinkingEl = layer.querySelector<HTMLElement>("#assistant-panel-thinking")!;
-  settingsIdleMinutes = layer.querySelector<HTMLInputElement>("#pet-idle-minutes")!;
-  settingsHourlyLimit = layer.querySelector<HTMLInputElement>("#pet-hourly-limit")!;
-  settingsFreeDailyTurns = layer.querySelector<HTMLInputElement>("#pet-free-daily-turns")!;
-  settingsFreeUsed = layer.querySelector<HTMLElement>("#pet-free-used")!;
-  settingsQuietEnabled = layer.querySelector<HTMLInputElement>("#pet-quiet-enabled")!;
-  settingsQuietStart = layer.querySelector<HTMLInputElement>("#pet-quiet-start")!;
-  settingsQuietEnd = layer.querySelector<HTMLInputElement>("#pet-quiet-end")!;
   settingsCharacters = layer.querySelector<HTMLElement>("#pet-character-options")!;
   settingsChatModel = layer.querySelector<HTMLInputElement>("#pet-chat-model")!;
   settingsPetModelHost = layer.querySelector<HTMLElement>("#pet-model-source-host")!;
-  settingsBrainStatus = layer.querySelector<HTMLElement>("#pet-brain-status")!;
   settingsError = layer.querySelector<HTMLElement>("#pet-settings-error")!;
   settingsAllowViewTasks = layer.querySelector<HTMLInputElement>("#pet-allow-view-tasks")!;
   settingsAllowCreateTasks = layer.querySelector<HTMLInputElement>("#pet-allow-create-tasks")!;
@@ -544,16 +514,6 @@ function bindEvents(): void {
   resetExecuteButton.addEventListener("click", () => { void executePetReset(); });
   resetDialog.addEventListener("cancel", event => {
     if (resetRunning) event.preventDefault();
-  });
-  settingsPanel.querySelector("#pet-brain-trigger")!.addEventListener("click", () => {
-    const button = settingsPanel.querySelector<HTMLButtonElement>("#pet-brain-trigger");
-    if (button) button.disabled = true;
-    settingsBrainStatus.textContent = "已请求一次自主行为，等待 Task 执行…";
-    void maybeRunPetBrain(true).finally(() => { if (button) button.disabled = false; });
-  });
-  settingsQuietEnabled.addEventListener("change", () => {
-    settingsQuietStart.disabled = !settingsQuietEnabled.checked;
-    settingsQuietEnd.disabled = !settingsQuietEnabled.checked;
   });
   settingsCharacters.addEventListener("click", event => {
     const option = (event.target as HTMLElement).closest<HTMLElement>("[data-pet-character]");
@@ -802,6 +762,7 @@ function renderPetSettings(): void {
     : tr("聊天和自主行为使用同一个模型；请用下面的「模型来源 / 模型账号」修改");
   settingsChatModel.classList.toggle("is-unavailable", view.pet_model_available === false);
   renderPetModelPicker();
+  if (settingsWakeMode) settingsWakeMode.value = view.assistant.pet_wake_mode === "scheduled" ? "scheduled" : "auto";
   settingsIdleMinutes.value = String(view.assistant.pet_idle_minutes || 5);
   settingsHourlyLimit.value = String(view.assistant.pet_hourly_limit ?? 6);
   settingsFreeDailyTurns.value = String(view.assistant.pet_free_daily_turns ?? 3);
@@ -820,16 +781,7 @@ function renderPetSettings(): void {
   settingsAllowManageKnowledge.checked = Boolean(view.assistant.pet_allow_manage_knowledge);
   settingsAllowManageChannels.checked = Boolean(view.assistant.pet_allow_manage_channels);
   settingsAllowManageSystem.checked = Boolean(view.assistant.pet_allow_manage_system);
-  const idleMs = Math.max(1, Number(view.assistant.pet_idle_minutes) || 5) * 60_000;
-  const serverLast = Date.parse(view.pet_last_brain_at || "");
-  const last = serverLast > 0 ? serverLast : lastPetBrain || storedBrainLast();
-  const serverNext = Date.parse(view.pet_next_brain_at || "");
-  const next = serverNext > 0 ? serverNext : last + idleMs;
-  const nextText = next > Date.now() ? new Date(next).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "等待下一次检查";
-  const budget = view.pet_brain_runs ?? brainRunsThisHour().length;
-  const limit = petHourlyLimit();
-  const hourly = limit === 0 ? `${budget} 次（不限）` : `${budget}/${limit}`;
-  settingsBrainStatus.textContent = `上次：${last ? new Date(last).toLocaleString() : "尚未运行"} · 下次预计：${nextText} · 本小时 ${hourly}${inQuietHours() ? " · 当前安静时段" : ""}`;
+  settingsBrainStatus.textContent = inspectionSettings.petInspectionStatus(view, lastPetBrain, inQuietHours());
   settingsError.hidden = true;
   savedPetSettings = readPetSettings();
   settingsPanel.querySelector("#pet-settings-saved")!.textContent = "";
@@ -844,7 +796,11 @@ export async function showPetSettings(lastSweep = ""): Promise<void> {
   if (!view) return;
   characterMenu.hidden = true;
   motionMenu.hidden = true;
-  try { await loadPetModelContext(true); } catch (error) { console.error("load pet model catalog failed", error); }
+  [inspectionSettings] = await Promise.all([
+    import("./pet_inspection_settings.js"),
+    loadPetModelContext(true).catch(error => console.error("load pet model catalog failed", error)),
+  ]);
+  mountPetInspectionSettings();
   let attempts = 0;
   const mountInline = () => {
     const host = document.querySelector<HTMLElement>("#pet-settings-host");
@@ -865,6 +821,30 @@ export async function showPetSettings(lastSweep = ""): Promise<void> {
     if (attempts++ < 30) window.requestAnimationFrame(mountInline);
   };
   mountInline();
+}
+
+function mountPetInspectionSettings(): void {
+  const host = settingsPanel.querySelector<HTMLElement>("#pet-inspection-settings")!;
+  host.innerHTML = inspectionSettings.renderPetInspectionSettings();
+  settingsWakeMode = host.querySelector<HTMLSelectElement>("#pet-wake-mode")!;
+  settingsIdleMinutes = host.querySelector<HTMLInputElement>("#pet-idle-minutes")!;
+  settingsHourlyLimit = host.querySelector<HTMLInputElement>("#pet-hourly-limit")!;
+  settingsFreeDailyTurns = host.querySelector<HTMLInputElement>("#pet-free-daily-turns")!;
+  settingsFreeUsed = host.querySelector<HTMLElement>("#pet-free-used")!;
+  settingsQuietEnabled = host.querySelector<HTMLInputElement>("#pet-quiet-enabled")!;
+  settingsQuietStart = host.querySelector<HTMLInputElement>("#pet-quiet-start")!;
+  settingsQuietEnd = host.querySelector<HTMLInputElement>("#pet-quiet-end")!;
+  settingsBrainStatus = host.querySelector<HTMLElement>("#pet-brain-status")!;
+  host.querySelector("#pet-brain-trigger")!.addEventListener("click", () => {
+    const button = host.querySelector<HTMLButtonElement>("#pet-brain-trigger");
+    if (button) button.disabled = true;
+    settingsBrainStatus.textContent = inspectionSettings.inspectionSettingsCopy().checking;
+    void maybeRunPetBrain(true).finally(() => { if (button) button.disabled = false; });
+  });
+  settingsQuietEnabled.addEventListener("change", () => {
+    settingsQuietStart.disabled = !settingsQuietEnabled.checked;
+    settingsQuietEnd.disabled = !settingsQuietEnabled.checked;
+  });
 }
 
 function openPetSettings(): void {
@@ -909,6 +889,7 @@ function readPetSettings() {
       pet_wire_model: petRuntime.wire_model, pet_codex_account_id: petRuntime.codex_account_id,
       actions: ["walk", "jump", "happy", "angry"],
       idle_minutes: Number(settingsIdleMinutes.value) || 5,
+      pet_wake_mode: settingsWakeMode?.value === "scheduled" ? "scheduled" as const : "auto" as const,
       hourly_limit: Number(settingsHourlyLimit.value) || 0,
       free_daily_turns: Math.max(0, Number(settingsFreeDailyTurns.value) || 0),
       quiet_enabled: settingsQuietEnabled.checked,
@@ -929,6 +910,10 @@ function readPetSettings() {
 let savedPetSettings: ReturnType<typeof readPetSettings> | undefined;
 let savingPetSettings = false;
 function updatePetSettingsDraft(event?: Event): void {
+  if (settingsWakeMode) {
+    const label = inspectionSettings.inspectionSettingsCopy();
+    settingsPanel.querySelector("#pet-wake-mode-help")!.textContent = settingsWakeMode.value === "scheduled" ? label.scheduledHelp : label.autoHelp;
+  }
   settingsAllowDelegateAnswers.disabled = !settingsAllowMessageTasks.checked;
   settingsPanel.querySelector<HTMLElement>("#pet-delegate-lock")!.hidden = !settingsAllowDelegateAnswers.disabled;
   if (!savedPetSettings) return;
@@ -1070,45 +1055,12 @@ function petIdleMinutes(): number {
   return view?.assistant.pet_idle_minutes || 5;
 }
 
-function petHourlyLimit(): number {
-  return view?.assistant.pet_hourly_limit ?? PET_HOURLY_LIMIT;
-}
-
-function brainRunsThisHour(): number[] {
-  try {
-    const raw = localStorage.getItem(PET_BRAIN_RUNS_KEY);
-    const values = raw ? JSON.parse(raw) as number[] : [];
-    const cutoff = Date.now() - 60 * 60_000;
-    return values.filter(value => typeof value === "number" && value >= cutoff);
-  } catch {
-    return [];
-  }
-}
-
-function rememberBrainRun(): void {
-  try {
-    const values = brainRunsThisHour();
-    values.push(Date.now());
-    localStorage.setItem(PET_BRAIN_RUNS_KEY, JSON.stringify(values.slice(-20)));
-    localStorage.setItem(PET_BRAIN_LAST_KEY, String(Date.now()));
-  } catch {
-    // Budget persistence is best-effort.
-  }
-}
-
 async function maybeRunPetBrain(force = false): Promise<void> {
-  if (!mounted || !visible || sending || petBrainInFlight) return;
+  if (!mounted || (!force && !visible) || sending || petBrainInFlight) return;
   const now = Date.now();
   if (!force && now - lastPetBrain < petIdleMinutes() * 60_000) return;
-  if (!force) {
-    if (inQuietHours()) return;
-    if (petHourlyLimit() > 0 && brainRunsThisHour().length >= petHourlyLimit()) return;
-    rememberBrainRun();
-  }
+  if (!force && inQuietHours()) return;
   petBrainInFlight = true;
-  const thinkingStarted = Date.now();
-  setPetFrozen(true);
-  setThinking(true);
   try {
     const result = await api.petBrain({
       page: location.pathname + location.hash,
@@ -1117,19 +1069,20 @@ async function maybeRunPetBrain(force = false): Promise<void> {
       layout: currentPetLayout(),
     });
     lastPetBrain = Date.now();
+    if (force && inspectionSettings) {
+      const label = inspectionSettings.inspectionSettingsCopy();
+      settingsBrainStatus.textContent = result.silent_skipped ? label.skipped
+        : result.ok ? label.submitted : tr(result.message || "");
+    }
+    if (!result.ok || result.silent_skipped) return;
     if (result.say) showPetSpeech(result.say);
     for (const action of (result.actions || []).slice(0, 2)) {
       applyPetBrainAction(action);
     }
   } catch (error) {
-    // A failed thought should be invisible; try again after the cooldown.
+    if (force && settingsBrainStatus) settingsBrainStatus.textContent = error instanceof Error ? error.message : String(error);
   } finally {
     petBrainInFlight = false;
-    const remaining = Math.max(0, 700 - (Date.now() - thinkingStarted));
-    window.setTimeout(() => {
-      setThinking(false);
-      if (bubble.hidden) setPetFrozen(false);
-    }, remaining);
   }
 }
 
