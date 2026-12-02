@@ -205,7 +205,7 @@ func TestAgyDefaultMCPNamespacesHaveNoAmbiguousPrefixes(t *testing.T) {
 		names = append(names, strings.ReplaceAll(server.Name, "-", "_"))
 	}
 	slices.Sort(names)
-	want := []string{"aha2_collab", "aha2_core", "aha2_knowledge", "aha2_workspace"}
+	want := []string{"aha2_channel", "aha2_collab", "aha2_core", "aha2_knowledge", "aha2_workspace"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("default MCP namespaces = %v, want %v", names, want)
 	}

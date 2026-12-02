@@ -80,14 +80,6 @@ func ordinaryChannelDocumentAgent(task domain.Task, agentID string) bool {
 	return agentID == "main" && task.ID != petTaskID && task.ProjectID != petProjectID
 }
 
-func (s *Service) channelDocumentRoute(ctx context.Context, task domain.Task, agentID string) bool {
-	if !ordinaryChannelDocumentAgent(task, agentID) {
-		return false
-	}
-	binding, err := s.store.ChannelDocumentRoute(ctx, task.ID)
-	return err == nil && binding.InstanceID != ""
-}
-
 type channelDocumentAccess struct {
 	boundID       string
 	crossInstance bool
@@ -105,7 +97,7 @@ func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallC
 		return channelDocumentAccess{}, false
 	}
 	binding, err := s.store.ChannelDocumentRoute(ctx, call.Task.ID)
-	if err != nil || (!pet && binding.InstanceID == "") {
+	if err != nil {
 		return channelDocumentAccess{}, false
 	}
 	ownerOnly, err := s.store.ChannelDocumentTurnScope(ctx, call.Turn, binding)

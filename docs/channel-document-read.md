@@ -2,10 +2,12 @@
 
 飞书私聊和群聊里的 wiki、docx 链接随消息原样进入对话。需要标题或正文时，由 Agent 调用工具读取。
 
-- `aha2_channel.channel_doc_read` 在普通 Task 的 Main Turn 可用，要求 Task 有生效的私聊或群聊渠道路由。渠道参与者通过消息提出请求，由 Agent 调用工具。独立的群问答宿主没有这个入口。
+- 普通 Task 的 Main Turn 可以使用 `aha2_channel.channel_doc_read`，也可以在没有渠道绑定时读取文档。渠道参与者通过消息提出请求，由 Agent 调用工具。收到渠道消息但没有匹配路由的 Turn 会被拒绝，独立的群问答宿主也没有这个入口。
 - 内置 `mcp_pet`（运行时名 `aha2-pet`）也提供 `channel_doc_read`。它要求宠物自己的活跃 Main Turn，以及 owner 开启查看任务或管理渠道权限。
 
-传入 `url`，或同时传入 `kind`（`wiki` / `docx`）和 `token`。两个入口均可传 `channel_instance_id`。工具依次使用显式实例、Task 当前绑定的实例、所属 owner 下该提供方唯一可用的 `ready` 实例。多个候选时返回实例 ID，调用方须明确选择。显式实例和绑定实例不可用时会返回错误，保留原实例选择。只有服务端确认全部输入都来自 owner 的 Web Turn，才可显式选择同一 owner 下的其他实例。宠物委派或自动唤醒的 Turn 仍可按绑定实例或唯一 ready 实例读取。收到渠道消息的 Turn 只能使用该消息对应的已绑定实例，运行中收到的消息也适用。
+MCP 设置页的「渠道（内置）」列出该工具。运行时的 `tools/list` 按当前 Turn 的权限决定是否展示，实际读取需要可用的飞书实例。
+
+传入 `url`，或同时传入 `kind`（`wiki` / `docx`）和 `token`。两个入口均可传 `channel_instance_id`。工具依次使用显式实例、Task 当前绑定的实例、所属 owner 下唯一可用的 `ready` 飞书实例。无绑定时，多个候选返回 `channel_doc_instance_ambiguous` 并列出候选 ID，零个返回 `channel_doc_instance_unavailable`。显式实例和绑定实例不可用时会返回错误，保留原实例选择。只有服务端确认全部输入都来自 owner 的 Web Turn，才可显式选择同一 owner 下的其他实例。宠物委派或自动唤醒的 Turn 可按绑定实例或唯一 ready 实例读取。收到渠道消息的 Turn 只能使用该消息对应的已绑定实例，运行中收到的消息也适用。
 
 飞书链接允许 `feishu.cn`、`larksuite.com`、`larkoffice.com` 及其子域，路径为 `/wiki/{token}` 或 `/docx/{token}`，可带查询参数。工具用所选实例的应用凭据访问固定的飞书开放平台 API。知识库链接先解析节点，再读取新版文档正文。返回 `doc_type`、`title`、`text`、`char_count` 和 `truncated`。上游读取链路共用 10 秒时限，正文上限为 30,000 个 Unicode 字符。审计记录 Task ID、渠道实例、提供方和结果码。
 

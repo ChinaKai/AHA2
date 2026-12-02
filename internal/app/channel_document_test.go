@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -11,14 +13,23 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-type missingDocumentSecrets struct {
+type documentFixtureSecrets struct {
 	SecretResolver
 	reads []string
+	value string
 }
 
-func (s *missingDocumentSecrets) Get(ref string) (string, bool) {
+func (s *documentFixtureSecrets) Get(ref string) (string, bool) {
 	s.reads = append(s.reads, ref)
-	return "", false
+	return s.value, s.value != ""
+}
+
+type documentFixtureReader struct{ document ChannelDocument }
+
+func (r documentFixtureReader) prepare(channelDocumentInput) (documentRead, error) {
+	return func(context.Context, domain.ChannelInstance, string) (ChannelDocument, error) {
+		return r.document, nil
+	}, nil
 }
 
 func TestChannelDocumentInstanceSelection(t *testing.T) {
@@ -53,10 +64,11 @@ func TestChannelDocumentInstanceSelection(t *testing.T) {
 	addInstance("other-ready", "other", owner.ID, "ready")
 	addInstance("foreign-feishu", "feishu", foreign.ID, "ready")
 	addInstance("stopped-feishu", "feishu", owner.ID, "disabled")
-	secrets := &missingDocumentSecrets{}
+	secrets := &documentFixtureSecrets{}
 	service.secrets = secrets
 
 	const link = "https://example.feishu.cn/wiki/mock-document"
+	call := AgentCallContext{Task: task, Turn: domain.Turn{TaskID: task.ID, AgentID: "main"}}
 	check := func(boundID, explicitID, wantError string, wantRefs ...string) {
 		t.Helper()
 		secrets.reads = nil
@@ -64,7 +76,11 @@ func TestChannelDocumentInstanceSelection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = service.readChannelDocument(ctx, task.ID, channelDocumentAccess{boundID: boundID, crossInstance: true}, raw)
+		if boundID == "" && explicitID == "" {
+			_, err = service.AgentReadChannelDocument(ctx, call, raw)
+		} else {
+			_, err = service.readChannelDocument(ctx, task.ID, channelDocumentAccess{boundID: boundID, crossInstance: true}, raw)
+		}
 		if err == nil || !strings.HasPrefix(err.Error(), wantError+":") || !slices.Equal(secrets.reads, wantRefs) {
 			t.Fatalf("bound=%q explicit=%q: error=%v credential refs=%v, want %s %v", boundID, explicitID, err, secrets.reads, wantError, wantRefs)
 		}
@@ -75,6 +91,20 @@ func TestChannelDocumentInstanceSelection(t *testing.T) {
 	check("", "", "channel_doc_instance_unavailable")
 	addInstance("feishu-b", "feishu", owner.ID, "ready")
 	check("", "", "channel_doc_instance_unavailable", "feishu-b-ref")
+	t.Run("unbound Main reads unique instance", func(t *testing.T) {
+		wantDoc := ChannelDocument{Type: "wiki", Title: "Fixture", Text: "模拟正文", Characters: 4}
+		reader := channelDocReaders["feishu"]
+		channelDocReaders["feishu"] = documentFixtureReader{document: wantDoc}
+		t.Cleanup(func() {
+			channelDocReaders["feishu"] = reader
+			secrets.value = ""
+		})
+		secrets.reads, secrets.value = nil, "fixture"
+		doc, err := service.AgentReadChannelDocument(ctx, call, json.RawMessage(`{"url":"`+link+`"}`))
+		if err != nil || doc != wantDoc || !slices.Equal(secrets.reads, []string{"feishu-b-ref"}) {
+			t.Fatalf("unbound Main read: doc=%#v refs=%v err=%v", doc, secrets.reads, err)
+		}
+	})
 	addInstance("feishu-a", "feishu", owner.ID, "ready")
 	check("", "", "channel_doc_instance_ambiguous")
 	check("feishu-b", "", "channel_doc_instance_unavailable", "feishu-b-ref")
@@ -89,7 +119,7 @@ func TestChannelDocumentInstanceSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(audits) != 10 || audits[0].ResourceID != task.ID || len(audits[0].Data) != 3 ||
+	if len(audits) != 11 || audits[0].ResourceID != task.ID || len(audits[0].Data) != 3 ||
 		audits[0].Data["channel_instance_id"] != "other-ready" || audits[0].Data["provider"] != "other" ||
 		audits[0].Data["result_code"] != "channel_doc_unsupported_provider" {
 		t.Fatalf("unexpected channel document audit: %#v", audits)
@@ -125,25 +155,45 @@ func TestChannelDocumentRuntimeInjection(t *testing.T) {
 				ConversationID: conversation.ID, Generation: 1, Mode: "task_route", Status: "active", StartedAt: now}); err != nil {
 				t.Fatal(err)
 			}
-			check := func(agentID string, wantServer, wantTool bool) {
+			check := func(agentID, batchID string, wantServer, wantTool bool) {
 				t.Helper()
-				servers, allowed := service.mcpRuntimeForTurn(ctx, task, agentID, "http://127.0.0.1:8766", "")
+				servers, allowed := service.mcpRuntimeForTurn(ctx, task, agentID, "http://127.0.0.1:8766", batchID)
 				tool := "mcp__" + channelMCPName + "__" + ChannelDocumentToolName
 				if hasMCPServer(servers, channelMCPName) != wantServer || slices.Contains(allowed, tool) != wantTool {
-					t.Fatalf("agent=%s channel server/tool mismatch: servers=%#v allowed=%#v", agentID, servers, allowed)
+					t.Fatalf("agent=%s batch=%q channel server/tool mismatch: servers=%#v allowed=%#v", agentID, batchID, servers, allowed)
 				}
 			}
-			check("main", false, false)
+			check("main", "", true, true)
+			check("sub-001", "", false, false)
 			route, err := db.ActivateOwnerChannelTaskRoute(ctx, instance.ID, conversation.ID, task.ID, now)
 			if err != nil {
 				t.Fatal(err)
 			}
-			check("main", true, true)
-			check("sub-001", true, false)
+			check("main", "", true, true)
+			check("sub-001", "", true, false)
+
+			const batchID = "batch-channel-document"
+			raw, err := sql.Open("sqlite", filepath.Join(db.DataDir(), "aha2.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			stamp := now.Format(time.RFC3339Nano)
+			if _, err := raw.ExecContext(ctx, `
+				INSERT INTO agent_inbox(id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,
+					message_id,content,payload_json,status,batch_id,created_at,claimed_at,processed_at)
+				VALUES(?,?,'round-channel-document','main','channel','channel_message','','','fixture',?,'claimed',?,?,?,'')`,
+				domain.NewID("inbox"), task.ID,
+				`{"channel_context":{"instance_id":"channel","conversation_id":"conversation","route":{"mode":"task_route"}}}`,
+				batchID, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			check("main", batchID, true, true)
 			if err := db.ExitOwnerChannelTaskRoute(ctx, route.ID, task.ID, now); err != nil {
 				t.Fatal(err)
 			}
-			check("main", false, false)
+			check("main", batchID, false, false)
+			check("main", "", true, true)
 		})
 	}
 }

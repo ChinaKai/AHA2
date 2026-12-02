@@ -13,8 +13,8 @@ import (
 	"github.com/ChinaKai/AHA2/internal/channel"
 )
 
-// agentChannelMCP exposes receipt-scoped tools to task routes and the topic
-// wake action to unbound Feishu group hosts.
+// agentChannelMCP exposes receipt-scoped tools to task routes, the topic wake
+// action to Feishu group hosts, and document reads to eligible Main Turns.
 //
 // The endpoint is mounted behind withAgentCapability. It therefore acts with
 // the same Task/Turn claims as the Agent API and cannot be used by another Task
@@ -63,6 +63,10 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 					tools = []mcpTool{channelTopicWakeMCPTool()}
 				case "task_route":
 					tools = append(tools, channelTopicWakeMCPTool())
+				default:
+					if routed, _ := s.store.HasActiveChannelTaskRoute(request.Context(), call.Task.ID); !routed {
+						tools = []mcpTool{}
+					}
 				}
 				if s.app.AgentChannelDocumentAllowed(request.Context(), call) {
 					tools = append(tools, channelDocumentMCPTool())

@@ -528,7 +528,11 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	}
 	agentID = strings.TrimSpace(agentID)
 	topicWake := s.feishuTopicRoute(ctx, agentID, inboxBatchID) != ""
-	docRead := s.channelDocumentRoute(ctx, task, agentID)
+	// Check the starting batch here. Discovery and calls recheck the live Turn.
+	docRead := s.AgentChannelDocumentAllowed(ctx, AgentCallContext{
+		Task: task,
+		Turn: domain.Turn{TaskID: task.ID, AgentID: agentID, InboxBatchID: inboxBatchID},
+	})
 	if (topicWake || docRead) && !slices.ContainsFunc(servers, func(server backend.MCPServer) bool { return server.Name == channelMCPName }) {
 		servers = append(servers, channelMCPServer(agentAPIURL))
 	}

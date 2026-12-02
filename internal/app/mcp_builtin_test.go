@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -36,13 +38,19 @@ func TestChannelMCPIsListedAsAutoInjectedBuiltin(t *testing.T) {
 	if !channel.Builtin || !channel.AutoInject || !channel.Enabled || channel.Health != "ok" {
 		t.Fatalf("unexpected channel MCP: %#v", channel)
 	}
-	if len(channel.Tools) != 5 {
+	if len(channel.Tools) != 6 {
 		t.Fatalf("channel MCP tools=%#v", channel.Tools)
 	}
 
 	detail, err := service.MCPServerDetail(ctx, "mcp_channel")
-	if err != nil || len(detail.Tools) != 5 {
+	if err != nil || len(detail.Tools) != 6 {
 		t.Fatalf("detail=%#v err=%v", detail, err)
+	}
+	if !slices.ContainsFunc(detail.Tools, func(tool domain.MCPTool) bool {
+		return tool.Name == ChannelDocumentToolName && strings.Contains(tool.Description, "Turn 动态注入") &&
+			strings.Contains(tool.Description, "可用的飞书实例")
+	}) {
+		t.Fatalf("channel MCP detail is missing the document tool or its requirements: %#v", detail.Tools)
 	}
 	if _, err := service.SaveMCPServer(ctx, domain.MCPServer{
 		ID: "mcp_channel", Name: "x", Transport: "http", URL: "https://example.test",

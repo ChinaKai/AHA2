@@ -178,6 +178,7 @@ func (s *Service) channelMCPDetail() domain.MCPServer {
 			{Name: "channel_request_permission", Description: "为非 Owner 群成员的敏感操作申请权限。申请会一直等待 Owner 批准或拒绝，批准后才能执行。"},
 			{Name: "channel_contacts", Description: "列出本 Task 群里可以 @ 的联系人及其 ID，供 channel_reply 的 mention_identity_link_ids 使用。"},
 			{Name: "channel_revoke_topic_wake", Description: "问题处理完后，撤销当前飞书群话题的免 @ 唤醒。再次 @ 机器人可恢复。"},
+			{Name: ChannelDocumentToolName, Description: "读取飞书 wiki 和 docx 正文。工具按 Turn 动态注入，读取需要可用的飞书实例。"},
 		},
 		CreatedAt: now, UpdatedAt: now,
 	}

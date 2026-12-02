@@ -128,7 +128,10 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 			t.Fatalf("call=%#v, want %q", call, wantError)
 		}
 	}
-	check(token, false, app.ErrAgentCallForbidden.Error())
+	check(token, true, "channel_doc_instance_unavailable:")
+	if _, names, _ := coreMCPToolsList(t, url, token); !slices.Equal(names, []string{app.ChannelDocumentToolName}) {
+		t.Fatalf("unbound Main tools=%v, want only the document tool", names)
+	}
 
 	seedControlChannel(t, h.database, task, turn, "active_route")
 	// This real route belongs to the test provider, so passing the gate must
@@ -148,11 +151,26 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 
 	// Rebinding cannot send the new instance's credentials to a Turn with
 	// provenance from the old conversation, even when both are the same owner.
-	if _, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, other.InstanceID, other.ID, task.ID, time.Now()); err != nil {
+	rebound, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, other.InstanceID, other.ID, task.ID, time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
 	check(token, false, app.ErrAgentCallForbidden.Error())
+	if err := h.database.ExitOwnerChannelTaskRoute(h.ctx, rebound.ID, task.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Once unbound, neither a live channel message nor an initial one can use
+	// the ordinary Task's unbound fallback, even alongside the owner's Web input.
+	check(token, false, app.ErrAgentCallForbidden.Error())
 	retireCoreTurn(t, h.database, turn)
+	channelTurn := createCoreTurn(t, h.database, task, "main", "batch-document-channel")
+	seedDocumentChannelInbox(t, h, task, channelTurn, route, false)
+	check(h.issue(task.ID, channelTurn.AgentID, channelTurn.ID), false, app.ErrAgentCallForbidden.Error())
+	retireCoreTurn(t, h.database, channelTurn)
+	legacyTurn := createCoreTurn(t, h.database, task, "main", "batch-document-legacy-channel")
+	seedDocumentInbox(t, h, task, legacyTurn, "owner", "owner_message", `{"channel_receipt_id":"fixture"}`, false)
+	check(h.issue(task.ID, legacyTurn.AgentID, legacyTurn.ID), false, app.ErrAgentCallForbidden.Error())
+	retireCoreTurn(t, h.database, legacyTurn)
 	sub := createCoreTurn(t, h.database, task, "sub-001", "")
 	check(h.issue(task.ID, sub.AgentID, sub.ID), false, app.ErrAgentCallForbidden.Error())
 	check(token, false, app.ErrAgentTurnInactive.Error())
