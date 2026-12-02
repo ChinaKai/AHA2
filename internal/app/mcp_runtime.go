@@ -540,7 +540,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 		allowed = append(allowed, "mcp__"+channelMCPName+"__channel_revoke_topic_wake")
 	}
 	if docRead {
-		allowed = append(allowed, "mcp__"+channelMCPName+"__"+ChannelDocumentToolName)
+		allowed = append(allowed, "mcp__"+channelMCPName+"__"+ChannelDocumentToolName, "mcp__"+channelMCPName+"__"+ChannelDocumentMediaToolName)
 	}
 	agent, agentErr := s.store.TaskAgent(ctx, task.ID, agentID)
 	write := agentErr == nil && s.agentSnapshotWritable(ctx, task, agent.RuntimeConfigSnapshotID, agentID)

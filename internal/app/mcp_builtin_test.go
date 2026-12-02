@@ -38,12 +38,12 @@ func TestChannelMCPIsListedAsAutoInjectedBuiltin(t *testing.T) {
 	if !channel.Builtin || !channel.AutoInject || !channel.Enabled || channel.Health != "ok" {
 		t.Fatalf("unexpected channel MCP: %#v", channel)
 	}
-	if len(channel.Tools) != 6 {
+	if len(channel.Tools) != 7 {
 		t.Fatalf("channel MCP tools=%#v", channel.Tools)
 	}
 
 	detail, err := service.MCPServerDetail(ctx, "mcp_channel")
-	if err != nil || len(detail.Tools) != 6 {
+	if err != nil || len(detail.Tools) != 7 {
 		t.Fatalf("detail=%#v err=%v", detail, err)
 	}
 	if !slices.ContainsFunc(detail.Tools, func(tool domain.MCPTool) bool {

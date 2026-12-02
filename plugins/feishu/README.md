@@ -46,6 +46,11 @@ reauthorization. AHA submits the application release after Feishu accepts the
 incremental scopes; administrator approval and the final release state remain
 authoritative on Feishu.
 
+Ordinary Task Main Turns can also list embedded file and image blocks with
+`channel_doc_media`. The optional `cloud_docs_media` permission requests
+`docs:document.media:download` to download selected blocks into the current
+Task's attachment store. See the [media and attachment flow](../../docs/channel-document-read.md#列举和下载文档内的附件).
+
 ## Reply and quote context (1.1.4)
 
 The receive event exposes `parent_id` and `root_id` for replies, but not the

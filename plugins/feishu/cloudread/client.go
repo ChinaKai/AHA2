@@ -21,18 +21,21 @@ func NewReader(appID, appSecret, brand string) Reader {
 }
 
 func newReader(appID, appSecret, baseURL string) Reader {
+	client := documentHTTPClient{client: &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 	config := &larkcore.Config{
-		BaseUrl:   baseURL,
-		AppId:     appID,
-		AppSecret: appSecret,
-		AppType:   larkcore.AppTypeSelfBuilt,
-		Logger:    silentLogger{},
-		HttpClient: documentHTTPClient{client: &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}},
+		BaseUrl:    baseURL,
+		AppId:      appID,
+		AppSecret:  appSecret,
+		AppType:    larkcore.AppTypeSelfBuilt,
+		Logger:     silentLogger{},
+		HttpClient: client,
 	}
 	larkcore.NewSerialization(config)
 	reader := FromServices(larkwiki.New(config), larkdocx.New(config))
+	reader.mediaClient = client
+	reader.baseURL = baseURL
 	reader.tenantToken = func(ctx context.Context) (string, error) {
 		return requestTenantToken(ctx, config, appID, appSecret)
 	}
@@ -74,6 +77,15 @@ type documentHTTPClient struct {
 }
 
 func (c documentHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = http.MaxBytesReader(nil, resp.Body, 16<<20)
+	return resp, nil
+}
+
+func (c documentHTTPClient) do(req *http.Request) (*http.Response, error) {
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -86,6 +98,5 @@ func (c documentHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		_ = json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 64<<10)).Decode(&envelope)
 		return nil, readError{code: envelope.Code, status: resp.StatusCode}
 	}
-	resp.Body = http.MaxBytesReader(nil, resp.Body, 16<<20)
 	return resp, nil
 }

@@ -155,13 +155,17 @@ func TestChannelDocumentRuntimeInjection(t *testing.T) {
 				ConversationID: conversation.ID, Generation: 1, Mode: "task_route", Status: "active", StartedAt: now}); err != nil {
 				t.Fatal(err)
 			}
+			bound := false
 			check := func(agentID, batchID string, wantServer, wantTool bool) {
 				t.Helper()
 				servers, allowed := service.mcpRuntimeForTurn(ctx, task, agentID, "http://127.0.0.1:8766", batchID)
 				tool := "mcp__" + channelMCPName + "__" + ChannelDocumentToolName
-				if hasMCPServer(servers, channelMCPName) != wantServer || slices.Contains(allowed, tool) != wantTool {
-					t.Fatalf("agent=%s batch=%q channel server/tool mismatch: servers=%#v allowed=%#v", agentID, batchID, servers, allowed)
+				mediaTool := "mcp__" + channelMCPName + "__" + ChannelDocumentMediaToolName
+				if hasMCPServer(servers, channelMCPName) != wantServer || slices.Contains(allowed, tool) != wantTool ||
+					slices.Contains(allowed, mediaTool) != wantTool {
+					t.Fatalf("agent=%s batch=%q channel server/tool mismatch: allowed=%v", agentID, batchID, allowed)
 				}
+				t.Logf("agent=%s bound=%t channel_input=%t channel_server=%t tools=%v", agentID, bound, batchID != "", wantServer, allowed)
 			}
 			check("main", "", true, true)
 			check("sub-001", "", false, false)
@@ -169,6 +173,7 @@ func TestChannelDocumentRuntimeInjection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			bound = true
 			check("main", "", true, true)
 			check("sub-001", "", true, false)
 
@@ -192,6 +197,7 @@ func TestChannelDocumentRuntimeInjection(t *testing.T) {
 			if err := db.ExitOwnerChannelTaskRoute(ctx, route.ID, task.ID, now); err != nil {
 				t.Fatal(err)
 			}
+			bound = false
 			check("main", batchID, false, false)
 			check("main", "", true, true)
 		})
