@@ -19,6 +19,7 @@ if grep -R -Eq '(^|[^[:alnum:]_])sudo([^[:alnum:]_]|$)|/usr/local|/Library/Launc
 fi
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/aha2-macos-user-test.XXXXXX")"
+work_dir="$(cd "$work_dir" && pwd -P)"
 trap 'rm -rf -- "$work_dir"' EXIT
 printf '#!/bin/sh\nexit 0\n' > "$work_dir/aha2"
 chmod 0755 "$work_dir/aha2"
