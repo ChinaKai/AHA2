@@ -2,8 +2,10 @@ package scripts
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -118,7 +120,7 @@ func TestReleaseWorkflowPublishesPackageLayout(t *testing.T) {
 		"--installer-dir",
 		"AHA2-Windows-Package-x64.zip",
 		"release-assets/*",
-		`test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 12`,
+		`test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 10`,
 		"verify-windows-package-archive.py",
 		`--commit "$GITHUB_SHA"`,
 	} {
@@ -163,6 +165,99 @@ func TestReleaseWorkflowPublishesPackageLayout(t *testing.T) {
 	}
 	if !strings.Contains(workflow, `-OutputDir (Join-Path $PWD "dist\installer")`) {
 		t.Error("Release workflow must write the Windows installer to dist\\installer")
+	}
+	for _, contract := range []string{
+		`bash scripts/build-feishu-plugin.sh "linux/${{ matrix.goarch }}"`,
+		`bash scripts/build-linux-user-package.sh`,
+		`--feishu-plugin "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/aha2-channel-feishu"`,
+		`--feishu-manifest "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/plugin.json"`,
+		`AHA2-linux-amd64.tar.gz`,
+		`AHA2-linux-arm64.tar.gz`,
+		`bash scripts/build-feishu-plugin.sh "darwin/${{ matrix.goarch }}"`,
+		`bash scripts/build-macos-user-package.sh`,
+		`--feishu-plugin "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/aha2-channel-feishu"`,
+		`--feishu-manifest "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/plugin.json"`,
+		`AHA2-macos-amd64.tar.gz`,
+		`AHA2-macos-arm64.tar.gz`,
+	} {
+		if !strings.Contains(workflow, contract) {
+			t.Errorf("Release workflow is missing cross-platform Feishu plugin contract: %s", contract)
+		}
+	}
+	for _, retired := range []string{
+		"build-linux-packages.sh",
+		"build-macos-packages.sh",
+		`aha2_${version}_amd64.deb`,
+		`aha2-${version}-1.x86_64.rpm`,
+		`AHA2-macos-amd64.pkg`,
+		`AHA2-macos-arm64.pkg`,
+	} {
+		if strings.Contains(workflow, retired) {
+			t.Errorf("Release workflow still references retired Linux/macOS system-level packaging: %s", retired)
+		}
+	}
+}
+
+func TestReleaseWorkflowRetiredPackageCheckAllowsSyncRPMs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("find-based publish-release check runs on Linux CI")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not available")
+	}
+	root := repoRoot(t)
+	workflow := readRepoFile(t, root, ".github/workflows/release.yml")
+
+	checkRe := regexp.MustCompile(`(?m)^[ \t]*(if find dist -maxdepth 1 -type f[^\n]*AHA2-macos-\*\.pkg[^\n]*\n[ \t]*echo [^\n]*\n[ \t]*exit 1\n[ \t]*fi)$`)
+	match := checkRe.FindStringSubmatch(workflow)
+	if len(match) < 2 {
+		t.Fatal("could not locate retired-package find check in .github/workflows/release.yml")
+	}
+	checkSnippet := "set -euo pipefail\n" + match[1] + "\n"
+
+	validAssets := []string{
+		"AHA2-Setup-User-x64.exe",
+		"AHA2-Windows-Package-x64.zip",
+		"AHA2-linux-amd64.tar.gz",
+		"AHA2-linux-arm64.tar.gz",
+		"AHA2-macos-amd64.tar.gz",
+		"AHA2-macos-arm64.tar.gz",
+		"aha2-sync_1.2.3_amd64.deb",
+		"aha2-sync_1.2.3_arm64.deb",
+		"aha2-sync-1.2.3-1.x86_64.rpm",
+		"aha2-sync-1.2.3-1.aarch64.rpm",
+	}
+
+	runCheck := func(extraAssets ...string) ([]byte, error) {
+		dir := t.TempDir()
+		distDir := filepath.Join(dir, "dist")
+		if err := os.MkdirAll(distDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range append(append([]string{}, validAssets...), extraAssets...) {
+			if err := os.WriteFile(filepath.Join(distDir, name), []byte("stub"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(bash, "-c", checkSnippet)
+		cmd.Dir = dir
+		return cmd.CombinedOutput()
+	}
+
+	if out, err := runCheck(); err != nil {
+		t.Fatalf("retired-package check rejected valid 10 release assets (including aha2-sync RPMs): %v\n%s", err, out)
+	}
+
+	for _, retired := range []string{
+		"aha2-1.2.3-1.x86_64.rpm",
+		"aha2-1.2.3-1.aarch64.rpm",
+		"aha2_1.2.3_amd64.deb",
+		"AHA2-macos-amd64.pkg",
+	} {
+		if out, err := runCheck(retired); err == nil {
+			t.Errorf("retired-package check must reject %s, but succeeded:\n%s", retired, out)
+		}
 	}
 }
 

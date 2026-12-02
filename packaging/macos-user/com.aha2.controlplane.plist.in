@@ -6,15 +6,15 @@
   <string>com.aha2.controlplane</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/aha2</string>
+    <string>@BIN_PATH@</string>
     <string>serve</string>
     <string>--listen</string>
-    <string>127.0.0.1:8766</string>
+    <string>@LISTEN_ADDR@</string>
     <string>--data-dir</string>
-    <string>/Library/Application Support/AHA2</string>
+    <string>@DATA_DIR@</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Library/Application Support/AHA2</string>
+  <string>@DATA_DIR@</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -22,8 +22,8 @@
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
-  <string>/Library/Application Support/AHA2/aha2.log</string>
+  <string>@DATA_DIR@/aha2.log</string>
   <key>StandardErrorPath</key>
-  <string>/Library/Application Support/AHA2/aha2-error.log</string>
+  <string>@DATA_DIR@/aha2-error.log</string>
 </dict>
 </plist>

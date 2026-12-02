@@ -6,9 +6,14 @@ Build a package with:
 
 ```bash
 ./scripts/build-feishu-plugin.sh windows/amd64
+./scripts/build-feishu-plugin.sh linux/amd64
+./scripts/build-feishu-plugin.sh linux/arm64
+./scripts/build-feishu-plugin.sh linux/armv7
+./scripts/build-feishu-plugin.sh darwin/amd64
+./scripts/build-feishu-plugin.sh darwin/arm64
 ```
 
-The build script writes the executable and a manifest containing its SHA-256 to `dist/plugins/feishu/<os>-<arch>/`. Installation copies those two files into the AHA2 data directory under `plugins/channels/feishu/`. The core remains buildable and usable when this nested Go module or its binary is absent.
+The build script writes the platform executable (`aha2-channel-feishu.exe` on Windows, `aha2-channel-feishu` on Linux/macOS) and a generated `plugin.json` manifest containing the platform executable name and SHA-256 to `dist/plugins/feishu/<os>-<arch>/`. For 32-bit targets such as `linux/armv7`, the script stages a temporary `-modfile` patch replacing `math.MaxInt64` with `math.MaxInt` in upstream `oapi-sdk-go/v3/service/drive/v1/api_ext.go` without mutating `GOMODCACHE`. Installation places those two files into the AHA2 data directory under `plugins/channels/feishu/` (`%LOCALAPPDATA%\AHA2\plugins\channels\feishu` on Windows, `${XDG_DATA_HOME:-$HOME/.local/share}/aha2/plugins/channels/feishu` on Linux, `~/Library/Application Support/AHA2/plugins/channels/feishu` on macOS). The core remains buildable and usable when this nested Go module or its binary is absent.
 
 The plugin uses `github.com/larksuite/oapi-sdk-go/v3` v3.12.2 for Device Authorization app registration, WebSocket events, message normalization, and cards. Outbound create/reply calls use the lower-level IM API so AHA2's durable delivery key is mapped to Feishu's one-hour UUID deduplication field.
 

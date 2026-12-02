@@ -55,33 +55,37 @@ copy, in both directions, and checks that the version, commit, and Web version a
 The release also provides `AHA2-Windows-Package-x64.zip`, which contains the official PackageDir layout (the `dist/` package and
 `installer/AHA2-Setup-User-x64.exe`). Windows has only this one installer name.
 
-### Debian / Ubuntu
+### Linux (user-level install)
+
+Download `AHA2-linux-amd64.tar.gz` or `AHA2-linux-arm64.tar.gz` for your architecture, extract it, and run the installer (no `sudo` required):
 
 ```bash
-sudo apt install ./aha2_<version>_amd64.deb
-# For ARM64, use aha2_<version>_arm64.deb
+tar -xzf AHA2-linux-amd64.tar.gz
+cd AHA2-linux-amd64
+./install.sh
 ```
 
-### Fedora / RHEL
+The binary installs to `${XDG_BIN_HOME:-$HOME/.local/bin}/aha2`, data and the bundled Feishu plugin live under `${XDG_DATA_HOME:-$HOME/.local/share}/aha2` (configurable via `AHA2_DATA_DIR` or `--data-dir`), runtime settings live in `${XDG_CONFIG_HOME:-$HOME/.config}/aha2/aha2.env`, and a `systemd --user` service (`aha2.service`) is registered. Re-run `./install.sh` from a newer archive to upgrade without removing data; run `${XDG_DATA_HOME:-$HOME/.local/share}/aha2/uninstall.sh` to uninstall.
+
+### macOS (user-level install)
+
+Download `AHA2-macos-amd64.tar.gz` or `AHA2-macos-arm64.tar.gz` for your architecture, extract it, and run the installer (no `sudo` required):
 
 ```bash
-sudo dnf install ./aha2-<version>-1.x86_64.rpm
-# For ARM64, use aha2-<version>-1.aarch64.rpm
+tar -xzf AHA2-macos-arm64.tar.gz
+cd AHA2-macos-arm64
+./install.sh
 ```
 
-On Linux, systemd starts AHA2 automatically after installation. The listen address and data directory can be changed in `/etc/aha2/aha2.env`.
-
-### macOS
-
-Run `AHA2-macos-amd64.pkg` or `AHA2-macos-arm64.pkg` according to your machine's architecture. Installation requires administrator rights; afterwards the launchd service is registered and started automatically.
+The binary installs to `~/.local/bin/aha2`, data and the bundled Feishu plugin live under `~/Library/Application Support/AHA2`, and a per-user LaunchAgent (`~/Library/LaunchAgents/com.aha2.controlplane.plist`) is registered. Run `"$HOME/Library/Application Support/AHA2/uninstall.sh"` to uninstall without deleting data.
 
 ### First-time setup
 
 Open `http://127.0.0.1:8766` (the default) and create the Owner using the `setup-token` in the data directory chosen during installation. The same file is also used for local recovery if you later forget the password. This is the **data directory, not the program installation directory**. If you replace or restore this file, restart AHA2 so it loads the new value:
 
 - Windows: the data directory chosen during installation, by default `%LOCALAPPDATA%\AHA2\setup-token`
-- Linux: `sudo cat /var/lib/aha2/setup-token`
-- macOS: `sudo cat "/Library/Application Support/AHA2/setup-token"`
+- Linux: `cat "${XDG_DATA_HOME:-$HOME/.local/share}/aha2/setup-token"`
+- macOS: `cat "$HOME/Library/Application Support/AHA2/setup-token"`
 
 For full installation, upgrade, and uninstall instructions, see the [deployment guide](docs/deployment.md) (Chinese).
 
@@ -135,7 +139,6 @@ The documents below are written in Chinese.
 
 - [Core design](docs/core-design.md)
 - [Deployment](docs/deployment.md)
-- [Linux packaging and configuration](docs/linux-packaging.md)
 - [Sync Center deployment](docs/sync-center.md)
 - [Agent API](docs/agent-api.md)
 - [Testing and quick verification](docs/testing.md)
