@@ -98,6 +98,8 @@ func TestAgyInplaceWorkspaceRoot(t *testing.T) {
 	for _, tc := range []struct{ name, workDir, want string }{
 		{"plain workspace", root, root},
 		{"trailing slash", root + "/", root},
+		{"empty", "", ""},
+		{"relative", ".", ""},
 		{"symlink", alias, ""},
 		{"missing", filepath.Join(root, "missing"), ""},
 		{"parent traversal", alias + "/..", ""},

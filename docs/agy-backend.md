@@ -49,8 +49,9 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 
 ## 工作区与工具权限
 
-- 只读 Turn 要求 Git 工作区根目录，启动时强制切到 `plan`。AHA 在进程启动前和退出后核对 HEAD、索引、tracked 内容变化及 Git 可见的 untracked 文件。检测到变化会使 Turn 失败，变更留在原地供检查。每次采样上限为 30 秒。非 Git 工作区、Git 列为未跟踪目录的嵌套仓库，以及采样超时的大仓库，都会因无法完成 fingerprint 而失败。
-- 写 Turn 使用 `default` 模式。worktree Task 使用经宿主核验的独立 Git worktree 作为工作目录和授权根。inplace Task 使用配置的 Workspace 根，AHA 会在 agy 所在宿主核对该路径与物理工作目录一致。
+- 只读 Turn 要求 Git 工作区根目录，启动时强制切到 `plan`。AHA 在进程启动前和退出后核对 HEAD、索引、tracked 内容变化及 Git 可见的 untracked 文件。检测到变化会使 Turn 失败，变更留在原地供检查。每次采样上限为 30 秒。非 Git Workspace 中的只读 Turn（包括 inplace Task）、Git 列为未跟踪目录的嵌套仓库，以及采样超时的大仓库，都会因无法完成 fingerprint 而失败。
+- 写 Turn 使用 `default` 模式。worktree Task 使用经宿主核验的独立 Git worktree 作为工作目录和授权根。inplace Task 使用配置的 Workspace 根，AHA 会在 agy 所在宿主核对该路径与物理工作目录一致。对 inplace Task，若已保存的 Task 工作目录非空，且路径清理后与 Workspace 根不一致，agy 会拒绝启动。
+- inplace 的写入范围是整个 Workspace 根。其他 Task 的 worktree 若位于该根内，其中满足路径检查的文件也可被写入。
 - agy 本身可以访问宿主用户可访问的文件。只读 Turn 的 Git 检查只覆盖工作区内 Git 可见的变更，范围外的路径、Git 忽略文件和在两次检查间恢复的变更无法通过该检查发现。审批时的路径检查覆盖请求当时的文件系统状态。检查和工具实际打开文件分两步，宿主需要负责阻止并发进程替换路径。
 - MCP 使用 AHA 已有的 Turn 注册和工具许可名单。HTTP 代理只转发本 Turn 注册的 MCP 端点。带认证的上游必须使用 HTTPS 或本机 loopback HTTP。普通 Turn 默认注入带 bearer 的 Core MCP，因此控制面的 Agent API `EffectiveURL` 必须满足同一要求。代理拒绝上游重定向，并保留 `Mcp-Session-Id` 等 MCP 传输头。agy 探测 `server/discover` 收到标准 `-32601` 后会继续发送 `initialize`。
 - SSH Workspace 通过现有 Agent API stdio 隧道访问远端 loopback。代理启动失败时 Turn 会报错。原生 Unix Workspace 直连本机代理。带 HTTP MCP 的 WSL Workspace 需要有可用的 loopback 隧道。

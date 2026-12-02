@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -139,6 +140,10 @@ func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, reques
 		backendRequest.Filesystem = "read-only"
 	}
 	if request.Task.Isolation == "inplace" {
+		if taskPath := request.Task.TaskWorkspacePath; taskPath != "" &&
+			path.Clean(taskPath) != path.Clean(request.Workspace.RootPath) {
+			return app.ExecutionResult{}, fmt.Errorf("agy inplace Task workspace path does not match the Workspace root")
+		}
 		backendRequest.WorkDir = request.Workspace.RootPath
 		backendRequest.AgyInplace = true
 	} else if backendRequest.Filesystem != "read-only" &&

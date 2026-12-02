@@ -73,10 +73,66 @@ func TestAgyInplaceWriteTurnReachesACP(t *testing.T) {
 		Filesystem: "workspace-write",
 		Approval:   "never",
 	}
-	_, err = executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
-	// The missing executable makes initialize fail after the workspace check.
-	if err == nil || !strings.HasPrefix(err.Error(), "agy ACP initialize:") {
-		t.Fatalf("inplace write Turn did not reach ACP initialization: %v", err)
+	for _, tc := range []struct{ name, taskPath string }{
+		{"without prepared path", ""},
+		{"matching prepared path after cleaning", root + "/."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := request
+			request.Task.TaskWorkspacePath = tc.taskPath
+			_, err := executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
+			// The missing executable makes initialize fail after the workspace check.
+			if err == nil || !strings.HasPrefix(err.Error(), "agy ACP initialize:") {
+				t.Fatalf("inplace write Turn did not reach ACP initialization: %v", err)
+			}
+		})
+	}
+}
+
+func TestAgyRejectsUnpreparedWriteTurns(t *testing.T) {
+	root := t.TempDir()
+	executor := Executor{Agy: backend.Agy{Binary: filepath.Join(root, "missing-agy")}}
+	for _, tc := range []struct{ name, isolation, taskPath string }{
+		{"empty isolation", "", root},
+		{"unknown isolation", "unknown", root},
+		{"worktree without path", "worktree", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := app.ExecutionRequest{
+				Snapshot:   domain.RuntimeConfigSnapshot{Backend: "agy"},
+				Task:       domain.Task{Isolation: tc.isolation, TaskWorkspacePath: tc.taskPath},
+				Workspace:  domain.Workspace{RootPath: root},
+				Filesystem: "workspace-write",
+				Approval:   "never",
+			}
+			_, err := executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
+			if err == nil || !strings.Contains(err.Error(), "no prepared worktree") {
+				t.Fatalf("expected an unprepared worktree error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestAgyInplaceRejectsMismatchedTaskPath(t *testing.T) {
+	root := t.TempDir()
+	executor := Executor{Agy: backend.Agy{Binary: filepath.Join(root, "missing-agy")}}
+	for _, filesystem := range []string{"workspace-write", "read-only"} {
+		t.Run(filesystem, func(t *testing.T) {
+			request := app.ExecutionRequest{
+				Snapshot: domain.RuntimeConfigSnapshot{Backend: "agy"},
+				Task: domain.Task{
+					Isolation:         "inplace",
+					TaskWorkspacePath: filepath.Join(root, "task-worktree"),
+				},
+				Workspace:  domain.Workspace{RootPath: filepath.Join(root, "checkout")},
+				Filesystem: filesystem,
+				Approval:   "never",
+			}
+			_, err := executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
+			if err == nil || !strings.Contains(err.Error(), "workspace path does not match the Workspace root") {
+				t.Fatalf("expected a mismatched workspace path error, got %v", err)
+			}
+		})
 	}
 }
 

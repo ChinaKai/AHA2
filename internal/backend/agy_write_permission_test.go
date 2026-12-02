@@ -30,7 +30,8 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		}
 	}
 	outsideFile := filepath.Join(outside, "sentinel")
-	for _, file := range []string{outsideFile, filepath.Join(root, "regular")} {
+	traversalFile := "traversal-target"
+	for _, file := range []string{outsideFile, filepath.Join(outside, traversalFile), filepath.Join(root, "regular")} {
 		if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -77,8 +78,10 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		{name: "URI", rawInput: write("file:///outside")},
 		{name: "ambiguous allow option", rawInput: write("new"), ambiguousOption: true},
 		{name: "absolute sibling", rawInput: write(outsideFile)},
-		{name: "relative traversal", rawInput: write("../workspace-sibling/sentinel")},
-		{name: "absolute traversal", rawInput: write(root + "/../workspace-sibling/sentinel")},
+		// Use a separate regular file so the hard-link guard cannot mask a
+		// regression in the traversal check.
+		{name: "relative traversal", rawInput: write("../workspace-sibling/" + traversalFile)},
+		{name: "absolute traversal", rawInput: write(root + "/../workspace-sibling/" + traversalFile)},
 		{name: "escaped symlink parent", rawInput: write("escape-dir/file")},
 		{name: "escaped symlink target", rawInput: write("escape-file")},
 		{name: "dangling symlink", rawInput: write("dangling")},
