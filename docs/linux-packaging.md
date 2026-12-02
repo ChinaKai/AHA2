@@ -7,6 +7,7 @@ AHA2 provides native package layouts for Debian/Ubuntu and Fedora/RHEL. Both for
 - dedicated system account: `aha2:aha2`
 - configuration: `/etc/aha2/aha2.env`
 - persistent data: `/var/lib/aha2`
+- bundled Feishu channel plugin: `/var/lib/aha2/plugins/channels/feishu/aha2-channel-feishu` (`0755`, `root:aha2`) and `/var/lib/aha2/plugins/channels/feishu/plugin.json` (`0644`, `root:aha2`)
 - listener: `127.0.0.1:8766`
 - restart policy: `on-failure`
 
@@ -14,26 +15,32 @@ The service starts `/usr/bin/aha2 serve`. Package installation enables and start
 
 ## Build packages
 
-Build a Linux binary for each target architecture before packaging. For example:
+Build a Linux binary and matching Feishu channel plugin for each target architecture before packaging. For example:
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/aha2-linux-amd64 ./cmd/aha
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/aha2-linux-arm64 ./cmd/aha
+bash scripts/build-feishu-plugin.sh linux/amd64
+bash scripts/build-feishu-plugin.sh linux/arm64
 ```
 
-Then invoke the package builder once per architecture:
+Then invoke the package builder once per architecture (if `--feishu-plugin` / `--feishu-manifest` are omitted during a real build, the script reads from `dist/plugins/feishu/linux-<arch>/` and fails if either file is missing or its SHA-256 does not match):
 
 ```bash
 bash scripts/build-linux-packages.sh \
   --version 0.2.1 \
   --arch amd64 \
   --input-exe dist/aha2-linux-amd64 \
+  --feishu-plugin dist/plugins/feishu/linux-amd64/aha2-channel-feishu \
+  --feishu-manifest dist/plugins/feishu/linux-amd64/plugin.json \
   --output-dir dist/linux
 
 bash scripts/build-linux-packages.sh \
   --version 0.2.1 \
   --arch arm64 \
   --input-exe dist/aha2-linux-arm64 \
+  --feishu-plugin dist/plugins/feishu/linux-arm64/aha2-channel-feishu \
+  --feishu-manifest dist/plugins/feishu/linux-arm64/plugin.json \
   --output-dir dist/linux
 ```
 

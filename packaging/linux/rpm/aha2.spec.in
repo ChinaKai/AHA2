@@ -1,3 +1,6 @@
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+
 Name:           aha2
 Version:        @VERSION@
 Release:        1
@@ -7,6 +10,8 @@ BuildArch:      @RPM_ARCH@
 Source0:        aha2
 Source1:        aha2.service
 Source2:        aha2.env
+Source3:        aha2-channel-feishu
+Source4:        plugin.json
 Requires(pre):  shadow-utils
 Requires:       systemd
 Requires(post): systemd
@@ -25,6 +30,9 @@ hardware debugging, and managed processes.
 install -D -m 0755 %{SOURCE0} %{buildroot}/usr/bin/aha2
 install -D -m 0644 %{SOURCE1} %{buildroot}/usr/lib/systemd/system/aha2.service
 install -D -m 0644 %{SOURCE2} %{buildroot}/etc/aha2/aha2.env
+install -d -m 0755 %{buildroot}/var/lib/aha2/plugins/channels/feishu
+install -D -m 0755 %{SOURCE3} %{buildroot}/var/lib/aha2/plugins/channels/feishu/aha2-channel-feishu
+install -D -m 0644 %{SOURCE4} %{buildroot}/var/lib/aha2/plugins/channels/feishu/plugin.json
 
 %pre
 getent group aha2 >/dev/null 2>&1 || groupadd --system aha2
@@ -57,7 +65,12 @@ fi
 %attr(0755,root,root) /usr/bin/aha2
 /usr/lib/systemd/system/aha2.service
 %config(noreplace) /etc/aha2/aha2.env
+%dir %attr(0755,aha2,aha2) /var/lib/aha2/plugins
+%dir %attr(0755,aha2,aha2) /var/lib/aha2/plugins/channels
+%dir %attr(0755,root,aha2) /var/lib/aha2/plugins/channels/feishu
+%attr(0755,root,aha2) /var/lib/aha2/plugins/channels/feishu/aha2-channel-feishu
+%attr(0644,root,aha2) /var/lib/aha2/plugins/channels/feishu/plugin.json
 
 %changelog
 * Thu Jan 01 1970 AHA2 maintainers - @VERSION@-1
-- Packaged AHA2 system service.
+- Packaged AHA2 system service with bundled Feishu channel plugin.

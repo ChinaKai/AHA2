@@ -127,6 +127,7 @@ jobs:
           mkdir -p dist/package-input
           CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}" go build -trimpath -ldflags="-s -w -X main.version=$version -X main.webVersion=$web_version" -o "dist/package-input/aha2-${{ matrix.goarch }}" ./cmd/aha
           CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}" go build -trimpath -ldflags="-s -w" -o "dist/package-input/aha-sync-${{ matrix.goarch }}" ./cmd/aha-sync
+          GO_BIN=go AHA2_PLUGIN_OUTPUT_DIR="dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}" bash scripts/build-feishu-plugin.sh "linux/${{ matrix.goarch }}"
 
       - name: Build DEB and RPM
         shell: bash
@@ -134,7 +135,7 @@ jobs:
           set -euo pipefail
           bash scripts/test-linux-packages.sh
           bash scripts/test-linux-sync-packages.sh
-          bash scripts/build-linux-packages.sh --version "$GITHUB_REF_NAME" --arch "${{ matrix.goarch }}" --input-exe "dist/package-input/aha2-${{ matrix.goarch }}" --output-dir dist/release
+          bash scripts/build-linux-packages.sh --version "$GITHUB_REF_NAME" --arch "${{ matrix.goarch }}" --input-exe "dist/package-input/aha2-${{ matrix.goarch }}" --feishu-plugin "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/aha2-channel-feishu" --feishu-manifest "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/plugin.json" --output-dir dist/release
           bash scripts/build-linux-sync-packages.sh --version "$GITHUB_REF_NAME" --arch "${{ matrix.goarch }}" --input-exe "dist/package-input/aha-sync-${{ matrix.goarch }}" --output-dir dist/release
 
       - name: Upload Linux packages
@@ -180,13 +181,14 @@ jobs:
           web_version="$(bash scripts/web-version.sh "$version")"
           mkdir -p dist/package-input
           CGO_ENABLED=0 GOOS=darwin GOARCH="${{ matrix.goarch }}" go build -trimpath -ldflags="-s -w -X main.version=$version -X main.webVersion=$web_version" -o "dist/package-input/aha2-${{ matrix.goarch }}" ./cmd/aha
+          GO_BIN=go AHA2_PLUGIN_OUTPUT_DIR="dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}" bash scripts/build-feishu-plugin.sh "darwin/${{ matrix.goarch }}"
 
       - name: Build macOS PKG
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/test-macos-packages.sh
-          bash scripts/build-macos-packages.sh --version "$GITHUB_REF_NAME" --arch "${{ matrix.goarch }}" --input-exe "dist/package-input/aha2-${{ matrix.goarch }}" --output-dir dist/release
+          bash scripts/build-macos-packages.sh --version "$GITHUB_REF_NAME" --arch "${{ matrix.goarch }}" --input-exe "dist/package-input/aha2-${{ matrix.goarch }}" --feishu-plugin "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/aha2-channel-feishu" --feishu-manifest "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/plugin.json" --output-dir dist/release
 
       - name: Upload macOS package
         uses: actions/upload-artifact@v4

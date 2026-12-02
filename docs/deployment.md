@@ -254,7 +254,9 @@ AHA2-macos-amd64.pkg
 AHA2-macos-arm64.pkg
 ```
 
-安装包需要管理员权限，将程序安装为 `/usr/local/bin/aha2`，并注册
+安装包需要管理员权限，将程序安装为 `/usr/local/bin/aha2`，将内置飞书渠道插件安装到
+`/Library/Application Support/AHA2/plugins/channels/feishu/`（含 `aha2-channel-feishu` 与
+`plugin.json`，归属 `root:wheel`，权限分别为 `0755` 和 `0644`），并注册
 `/Library/LaunchDaemons/com.aha2.controlplane.plist`。launchd 默认执行：
 
 ```text
@@ -279,13 +281,21 @@ sudo /usr/local/share/aha2/uninstall.sh
 ./scripts/test-macos-packages.sh
 ```
 
-在 macOS 上分别构建两个架构的包：
+在 macOS 上先构建对应架构的飞书插件，再分别构建两个架构的包：
 
 ```bash
+bash scripts/build-feishu-plugin.sh darwin/amd64
+bash scripts/build-feishu-plugin.sh darwin/arm64
 ./scripts/build-macos-packages.sh --version v0.1.0 \
-  --input-exe ./dist/aha2-darwin-amd64 --arch amd64 --output-dir ./dist
+  --input-exe ./dist/aha2-darwin-amd64 \
+  --feishu-plugin ./dist/plugins/feishu/darwin-amd64/aha2-channel-feishu \
+  --feishu-manifest ./dist/plugins/feishu/darwin-amd64/plugin.json \
+  --arch amd64 --output-dir ./dist
 ./scripts/build-macos-packages.sh --version v0.1.0 \
-  --input-exe ./dist/aha2-darwin-arm64 --arch arm64 --output-dir ./dist
+  --input-exe ./dist/aha2-darwin-arm64 \
+  --feishu-plugin ./dist/plugins/feishu/darwin-arm64/aha2-channel-feishu \
+  --feishu-manifest ./dist/plugins/feishu/darwin-arm64/plugin.json \
+  --arch arm64 --output-dir ./dist
 ```
 
 如已配置 Developer ID Installer 证书，可额外传入
@@ -301,8 +311,9 @@ sudo cat "/Library/Application Support/AHA2/setup-token"
 
 Debian/Ubuntu 提供 amd64、arm64 `.deb`，Fedora/RHEL 提供 x86_64、aarch64 `.rpm`。
 安装包注册 `aha2.service`，使用专用 `aha2` 系统账号，配置文件位于
-`/etc/aha2/aha2.env`，持久数据位于 `/var/lib/aha2`。详细安装、配置与卸载方法见
-[`docs/linux-packaging.md`](linux-packaging.md)。
+`/etc/aha2/aha2.env`，持久数据位于 `/var/lib/aha2`，并内置飞书渠道插件到
+`/var/lib/aha2/plugins/channels/feishu/`（含 `aha2-channel-feishu` 与 `plugin.json`）。
+详细安装、配置与卸载方法见 [`docs/linux-packaging.md`](linux-packaging.md)。
 
 ## 首次 Owner 初始化
 

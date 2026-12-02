@@ -164,6 +164,18 @@ func TestReleaseWorkflowPublishesPackageLayout(t *testing.T) {
 	if !strings.Contains(workflow, `-OutputDir (Join-Path $PWD "dist\installer")`) {
 		t.Error("Release workflow must write the Windows installer to dist\\installer")
 	}
+	for _, contract := range []string{
+		`bash scripts/build-feishu-plugin.sh "linux/${{ matrix.goarch }}"`,
+		`--feishu-plugin "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/aha2-channel-feishu"`,
+		`--feishu-manifest "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/plugin.json"`,
+		`bash scripts/build-feishu-plugin.sh "darwin/${{ matrix.goarch }}"`,
+		`--feishu-plugin "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/aha2-channel-feishu"`,
+		`--feishu-manifest "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/plugin.json"`,
+	} {
+		if !strings.Contains(workflow, contract) {
+			t.Errorf("Release workflow is missing cross-platform Feishu plugin contract: %s", contract)
+		}
+	}
 }
 
 func TestManifestRequiredScopeMatchesInstallerMapping(t *testing.T) {
