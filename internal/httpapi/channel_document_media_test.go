@@ -3,12 +3,15 @@ package httpapi
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +20,16 @@ import (
 	"github.com/ChinaKai/AHA2/internal/secrets"
 )
 
-func TestChannelDocumentMediaMCPAttachmentFlow(t *testing.T) {
+type documentMediaMCPFixture struct {
+	*coreMCPHarness
+	task              domain.Task
+	instance          domain.ChannelInstance
+	token, channelURL string
+	coreURL           string
+}
+
+func newDocumentMediaMCPFixture(t *testing.T) documentMediaMCPFixture {
+	t.Helper()
 	h := newCoreMCPHarness(t)
 	task := createHardwareAPITask(t, h.database)
 	turn := createCoreTurn(t, h.database, task, "main", "batch-document-media")
@@ -53,34 +65,54 @@ func TestChannelDocumentMediaMCPAttachmentFlow(t *testing.T) {
 	server := httptest.NewServer(New(Config{
 		Store: h.database, App: app.NewService(h.database, files, app.StubExecutor{}), AgentCapabilities: h.caps,
 	}).Handler())
-	defer server.Close()
-	mockDocumentMediaOrigin(t)
-	token := h.issue(task.ID, turn.AgentID, turn.ID)
-	channelURL := server.URL + "/api/v1/agent/channel/mcp"
-	coreURL := server.URL + "/api/v1/agent/core/mcp"
+	t.Cleanup(server.Close)
+	setCoreSnapshotPermissions(t, h.dbPath, task.RuntimeConfigSnapshotID, `{"filesystem":"workspace-write","approval":"never"}`)
+	return documentMediaMCPFixture{
+		coreMCPHarness: h, task: task, instance: instance, token: h.issue(task.ID, turn.AgentID, turn.ID),
+		channelURL: server.URL + "/api/v1/agent/channel/mcp",
+		coreURL:    server.URL + "/api/v1/agent/core/mcp",
+	}
+}
+
+func (f documentMediaMCPFixture) call(t *testing.T, args map[string]any) coreMCPToolCall {
+	t.Helper()
+	return coreMCPCallTool(t, f.channelURL, f.token, app.ChannelDocumentMediaToolName, args)
+}
+
+func (f documentMediaMCPFixture) read(t *testing.T, args map[string]any) app.ChannelDocumentMedia {
+	t.Helper()
+	response := f.call(t, args)
+	var out app.ChannelDocumentMedia
+	if response.IsError || json.Unmarshal([]byte(response.Text), &out) != nil || strings.Contains(response.Text, "fixture-asset") {
+		t.Fatalf("media call returned unexpected response: %#v", response)
+	}
+	return out
+}
+
+func TestChannelDocumentMediaMCPAttachmentFlow(t *testing.T) {
+	h := newDocumentMediaMCPFixture(t)
+	task := h.task
+	mockDocumentMediaOrigin(t, func(w http.ResponseWriter, req *http.Request) {
+		serveDocumentMediaFixture(t, w, req)
+	})
 	setCoreSnapshotPermissions(t, h.dbPath, task.RuntimeConfigSnapshotID, `{"filesystem":"read-only","approval":"never"}`)
 	args := map[string]any{"url": "https://team.larksuite.com/docx/fixture-doc"}
 	call := func() app.ChannelDocumentMedia {
 		t.Helper()
-		response := coreMCPCallTool(t, channelURL, token, app.ChannelDocumentMediaToolName, args)
-		var out app.ChannelDocumentMedia
-		if response.IsError || json.Unmarshal([]byte(response.Text), &out) != nil || strings.Contains(response.Text, "fixture-asset") {
-			t.Fatalf("media call returned unexpected response: %#v", response)
-		}
-		return out
+		return h.read(t, args)
 	}
 	list := call()
 	if len(list.Items) != 3 || list.Items[0].Name != "result.txt" || list.Items[1].Name != "result.txt" || list.Items[0].AttachmentID != "" {
 		t.Fatalf("list result = %#v", list)
 	}
 	args["block_ids"] = []string{"one", "missing", "denied", "two"}
-	blocked := coreMCPCallTool(t, channelURL, token, app.ChannelDocumentMediaToolName, args)
+	blocked := h.call(t, args)
 	if !blocked.IsError || blocked.Text != app.ErrAgentReadOnly.Error() {
 		t.Fatalf("read-only Task download = %#v", blocked)
 	}
 	setCoreSnapshotPermissions(t, h.dbPath, task.RuntimeConfigSnapshotID, `{"filesystem":"workspace-write","approval":"never"}`)
 	args["media_token"] = "fixture-asset-one"
-	blocked = coreMCPCallTool(t, channelURL, token, app.ChannelDocumentMediaToolName, args)
+	blocked = h.call(t, args)
 	if !blocked.IsError || !strings.HasPrefix(blocked.Text, "channel_doc_media_invalid_arguments") {
 		t.Fatalf("raw media token argument was accepted: %#v", blocked)
 	}
@@ -105,7 +137,7 @@ func TestChannelDocumentMediaMCPAttachmentFlow(t *testing.T) {
 		t.Fatalf("unbound attachments = %#v, %v", drafts, err)
 	}
 	ids := []string{first.AttachmentID, second.AttachmentID}
-	bound := coreMCPCallTool(t, coreURL, token, "attachment_bind", map[string]any{"attachment_ids": ids})
+	bound := coreMCPCallTool(t, h.coreURL, h.token, "attachment_bind", map[string]any{"attachment_ids": ids})
 	if bound.IsError {
 		t.Fatalf("existing attachment bind failed: %#v", bound)
 	}
@@ -125,46 +157,193 @@ func TestChannelDocumentMediaMCPAttachmentFlow(t *testing.T) {
 	audits, err := h.database.BrowserAuditEvents(h.ctx, app.ChannelDocumentMediaToolName, 1)
 	if err != nil || len(audits) != 1 || len(audits[0].Data) != 3 ||
 		audits[0].Data["result_code"] != "channel_doc_media_partial_failure" ||
-		audits[0].Data["channel_instance_id"] != instance.ID || audits[0].Data["provider"] != "feishu" {
+		audits[0].Data["channel_instance_id"] != h.instance.ID || audits[0].Data["provider"] != "feishu" {
 		t.Fatalf("unexpected media audit: %#v, %v", audits, err)
 	}
+}
+
+func TestChannelDocumentMediaMCPSelectionValidation(t *testing.T) {
+	h := newDocumentMediaMCPFixture(t)
+	mockDocumentMediaOrigin(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("invalid block selection reached the document or media API")
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	for _, test := range []struct {
+		name string
+		ids  []string
+	}{
+		{"duplicate", []string{"one", "one"}},
+		{"six unique blocks", []string{"one", "two", "three", "four", "five", "six"}},
+		{"invalid path", []string{"../one"}},
+		{"empty ID", []string{""}},
+		{"overlong ID", []string{strings.Repeat("a", 257)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			call := h.call(t, map[string]any{"kind": "docx", "token": "fixture-doc", "block_ids": test.ids})
+			if !call.IsError || !strings.HasPrefix(call.Text, "channel_doc_media_invalid_arguments:") {
+				t.Fatalf("invalid block selection = %#v", call)
+			}
+		})
+	}
+}
+
+func TestChannelDocumentMediaMCPBatchBudget(t *testing.T) {
+	h := newDocumentMediaMCPFixture(t)
+	const mib = 1 << 20
+	ids := []string{"largest", "large", "too-big-for-remainder", "fits-remainder", "after-budget"}
+	sizes := []int{20 * mib, 19 * mib, 2 * mib, mib, mib}
+	var afterBudgetRequests atomic.Int32
+	mockDocumentMediaOrigin(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/open-apis/docx/v1/documents/fixture-doc/blocks" {
+			writeMediaFixtureBlocks(w, ids)
+			return
+		}
+		for i, id := range ids {
+			if req.URL.Path == "/open-apis/drive/v1/medias/fixture-asset-"+id+"/download" {
+				if id == "after-budget" {
+					afterBudgetRequests.Add(1)
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(sizes[i]))
+				_, _ = io.WriteString(w, strings.Repeat("x", sizes[i]))
+				return
+			}
+		}
+		t.Errorf("unexpected mock endpoint %q", req.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	args := map[string]any{"kind": "docx", "token": "fixture-doc", "block_ids": ids}
+	items := h.read(t, args).Items
+	if len(items) != len(ids) {
+		t.Fatalf("got %d items for five valid block IDs", len(items))
+	}
+	var kept int64
+	for i, item := range items {
+		if item.BlockID != ids[i] {
+			t.Fatalf("item %d has unexpected ID %s", i, item.BlockID)
+		}
+		switch item.BlockID {
+		case "too-big-for-remainder", "after-budget":
+			if item.AttachmentID != "" || item.ErrorCode != "channel_doc_media_too_large" {
+				t.Fatalf("batch overflow = %#v", item)
+			}
+		default:
+			if item.AttachmentID == "" || item.ErrorCode != "" || item.Size != int64(sizes[i]) {
+				t.Fatalf("batch success = %#v", item)
+			}
+			kept += item.Size
+		}
+	}
+	if kept != 40*mib || afterBudgetRequests.Load() != 0 {
+		t.Fatalf("saved %d bytes, requests after exhaustion = %d", kept, afterBudgetRequests.Load())
+	}
+	drafts, err := h.database.ListTaskAttachmentsIncludingDrafts(h.ctx, h.task.ID)
+	if err != nil || len(drafts) != 3 {
+		t.Fatalf("partial batch persisted %d draft attachments, err = %v", len(drafts), err)
+	}
+	args["block_ids"] = []string{"too-big-for-remainder", "after-budget"}
+	retry := h.read(t, args).Items
+	if len(retry) != 2 || retry[0].AttachmentID == "" || retry[0].Size != 2*mib ||
+		retry[1].AttachmentID == "" || retry[1].Size != mib || afterBudgetRequests.Load() != 1 {
+		t.Fatalf("retry in a fresh batch = %#v", retry)
+	}
+}
+
+func TestChannelDocumentMediaMCPAttachmentIdentity(t *testing.T) {
+	h := newDocumentMediaMCPFixture(t)
+	alternate := h.instance
+	alternate.ID, alternate.AppID = "media-instance-alternate", "fixture-alt-app"
+	alternate.Name = "Alternate media"
+	if err := h.database.CreateChannelInstance(h.ctx, alternate, nil); err != nil {
+		t.Fatal(err)
+	}
+	mockDocumentMediaOrigin(t, func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/open-apis/wiki/v2/spaces/get_node":
+			if req.URL.Query().Get("token") != "fixture-wiki" {
+				t.Error("unexpected mock wiki node")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"code":0,"data":{"node":{"obj_type":"docx","obj_token":"fixture-doc"}}}`)
+		case "/open-apis/docx/v1/documents/fixture-doc/blocks", "/open-apis/docx/v1/documents/fixture-other-doc/blocks":
+			writeMediaFixtureBlocks(w, []string{"same"})
+		case "/open-apis/drive/v1/medias/fixture-asset-same/download":
+			fmt.Fprint(w, "same contents")
+		default:
+			t.Errorf("unexpected mock endpoint %q", req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	seen := make(map[string]bool)
+	var primaryAttachmentID string
+	for _, pair := range []struct{ instance, doc string }{
+		{h.instance.ID, "fixture-doc"},
+		{h.instance.ID, "fixture-other-doc"},
+		{alternate.ID, "fixture-doc"},
+	} {
+		args := map[string]any{"kind": "docx", "token": pair.doc, "channel_instance_id": pair.instance, "block_ids": []string{"same"}}
+		first := h.read(t, args).Items
+		if len(first) != 1 || first[0].AttachmentID == "" || seen[first[0].AttachmentID] {
+			t.Fatalf("instance %s document %s did not get its own attachment: %#v", pair.instance, pair.doc, first)
+		}
+		seen[first[0].AttachmentID] = true
+		if pair.instance == h.instance.ID && pair.doc == "fixture-doc" {
+			primaryAttachmentID = first[0].AttachmentID
+		}
+		retry := h.read(t, args).Items
+		if len(retry) != 1 || retry[0].AttachmentID != first[0].AttachmentID {
+			t.Fatalf("same source did not reuse its attachment: first=%#v retry=%#v", first, retry)
+		}
+	}
+	alias := h.read(t, map[string]any{
+		"kind": "wiki", "token": "fixture-wiki", "channel_instance_id": h.instance.ID, "block_ids": []string{"same"},
+	}).Items
+	if len(alias) != 1 || alias[0].AttachmentID != primaryAttachmentID {
+		t.Fatalf("wiki alias did not reuse the resolved docx attachment: %#v", alias)
+	}
+	drafts, err := h.database.ListTaskAttachmentsIncludingDrafts(h.ctx, h.task.ID)
+	if err != nil || len(drafts) != 3 {
+		t.Fatalf("stored %d drafts for three source identities, err = %v", len(drafts), err)
+	}
+}
+
+func writeMediaFixtureBlocks(w http.ResponseWriter, ids []string) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"code":0,"data":{"items":[`)
+	for i, id := range ids {
+		if i != 0 {
+			fmt.Fprint(w, ",")
+		}
+		fmt.Fprintf(w, `{"block_type":23,"block_id":%q,"file":{"token":%q,"name":"result.txt"}}`, id, "fixture-asset-"+id)
+	}
+	fmt.Fprint(w, `]}}`)
 }
 
 type mediaFixtureTransport func(*http.Request) (*http.Response, error)
 
 func (f mediaFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func mockDocumentMediaOrigin(t *testing.T) {
+func mockDocumentMediaOrigin(t *testing.T, serve http.HandlerFunc) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal" {
 			var body map[string]string
-			if json.NewDecoder(req.Body).Decode(&body) != nil || body["app_id"] != "fixture-app" || body["app_secret"] != "fixture-secret" {
+			err := json.NewDecoder(req.Body).Decode(&body)
+			appID := body["app_id"]
+			if err != nil || (appID != "fixture-app" && appID != "fixture-alt-app") || body["app_secret"] != "fixture-secret" {
 				t.Error("wrong instance credentials for token exchange")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"code":0,"tenant_access_token":"fixture-access","expire":7200}`)
+			fmt.Fprintf(w, `{"code":0,"tenant_access_token":%q,"expire":7200}`, appID+"-access")
 			return
 		}
-		if req.Header.Get("Authorization") != "Bearer fixture-access" {
+		if auth := req.Header.Get("Authorization"); auth != "Bearer fixture-app-access" && auth != "Bearer fixture-alt-app-access" {
 			t.Error("wrong instance identity for document media")
 		}
-		switch req.URL.Path {
-		case "/open-apis/docx/v1/documents/fixture-doc/blocks":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"code":0,"data":{"items":[
-				{"block_type":23,"block_id":"one","file":{"token":"fixture-asset-one","name":"../result.txt"}},
-				{"block_type":23,"block_id":"two","file":{"token":"fixture-asset-two","name":"result.txt"}},
-				{"block_type":23,"block_id":"denied","file":{"token":"fixture-asset-denied","name":"denied.txt"}}
-			]}}`)
-		case "/open-apis/drive/v1/medias/fixture-asset-one/download", "/open-apis/drive/v1/medias/fixture-asset-two/download":
-			fmt.Fprint(w, "contents")
-		case "/open-apis/drive/v1/medias/fixture-asset-denied/download":
-			w.WriteHeader(http.StatusForbidden)
-		default:
-			t.Errorf("unexpected mock endpoint %q", req.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
+		serve(w, req)
 	}))
 	t.Cleanup(server.Close)
 	mockURL, err := url.Parse(server.URL)
@@ -183,4 +362,23 @@ func mockDocumentMediaOrigin(t *testing.T) {
 		return transport.RoundTrip(req)
 	})
 	t.Cleanup(func() { http.DefaultTransport = transport })
+}
+
+func serveDocumentMediaFixture(t *testing.T, w http.ResponseWriter, req *http.Request) {
+	switch req.URL.Path {
+	case "/open-apis/docx/v1/documents/fixture-doc/blocks":
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"data":{"items":[
+			{"block_type":23,"block_id":"one","file":{"token":"fixture-asset-one","name":"../result.txt"}},
+			{"block_type":23,"block_id":"two","file":{"token":"fixture-asset-two","name":"result.txt"}},
+			{"block_type":23,"block_id":"denied","file":{"token":"fixture-asset-denied","name":"denied.txt"}}
+		]}}`)
+	case "/open-apis/drive/v1/medias/fixture-asset-one/download", "/open-apis/drive/v1/medias/fixture-asset-two/download":
+		fmt.Fprint(w, "contents")
+	case "/open-apis/drive/v1/medias/fixture-asset-denied/download":
+		w.WriteHeader(http.StatusForbidden)
+	default:
+		t.Errorf("unexpected mock endpoint %q", req.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}
 }
