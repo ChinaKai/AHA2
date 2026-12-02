@@ -18,7 +18,7 @@ Project → Workspace → Task → Turn → Task Memory → Knowledge → Next T
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/ChinaKai/AHA2/releases) 下载对应安装包，并使用同一 Release 中的 `SHA256SUMS` 校验文件。
+官方安装包仅在[本仓库的 GitHub Releases](https://github.com/ChinaKai/AHA2/releases) 发布。请从该页面下载对应安装包，并使用同一 Release 中的 `SHA256SUMS` 校验文件。
 
 ### Windows
 
@@ -140,3 +140,13 @@ worktree 隔离的 Task 完成后，收尾会先把任务分支合并回目标�
 - [文件知识库](docs/knowledge-vault.md)
 - [离线数据库压缩](docs/offline-database-compaction.md)
 - [AHA1 知识库迁移](docs/aha1-knowledge-import.md)
+
+## License
+
+Copyright (C) 2026 AHA2 contributors
+
+AHA2 项目代码按 GNU Affero 通用公共许可证第 3 版发布，仅适用第 3 版。SPDX 标识为 `AGPL-3.0-only`，全文见 [LICENSE](LICENSE)。随仓库提供的第三方组件适用各自的许可证。
+
+## Trademark
+
+代码许可不授予 AHA 或 AHA2 名称、图标、标志及其他品牌资产的使用权。品牌使用和第三方再分发的说明见 [TRADEMARK.md](TRADEMARK.md)。
