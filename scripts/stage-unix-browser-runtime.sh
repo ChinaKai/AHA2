@@ -46,6 +46,7 @@ for pkg in playwright playwright-core; do
   tar -xzf "$tmp/$pkg-1.49.0.tgz" -C "$dest" --strip-components=1
 done
 while IFS= read -r file; do
+  file="${file%$'\r'}"
   install -m 0644 "$repo/browser-host/$file" "$runtime/browser-host/$file"
 done < "$repo/browser-host/runtime-files.txt"
 install -m 0755 "$repo/packaging/browser-runtime.sh" "$bundle/browser-runtime.sh"

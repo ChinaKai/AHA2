@@ -287,6 +287,7 @@ stage_browser_host() {
   mkdir -p -- "$browser_host_out"
   local host_file
   while IFS= read -r host_file; do
+    host_file="${host_file%$'\r'}"
     [[ -f "$repo_dir/browser-host/$host_file" ]] || {
       printf 'Browser host source is missing: %s\n' "$repo_dir/browser-host/$host_file" >&2
       exit 1
