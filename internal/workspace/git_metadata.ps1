@@ -31,7 +31,7 @@ function Get-Attributes([string]$path) {
 function Read-PathFile([string]$path) {
     $attributes = Get-Attributes $path
     if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::Device)) { throw 'Expected a metadata file' }
-    if ((Get-Item -LiteralPath $path).Length -gt 4096) { throw 'Metadata file is too large' }
+    if ((Get-Item -LiteralPath $path -Force).Length -gt 4096) { throw 'Metadata file is too large' }
     $bytes = [IO.File]::ReadAllBytes($path)
     $text = $utf8.GetString($bytes) -creplace '\r?\n\z', ''
     if (!$text -or $text -match '[\x00\r\n]') { throw 'Invalid metadata file' }
