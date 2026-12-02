@@ -135,6 +135,17 @@ func (detector Detector) detectWithRunner(ctx context.Context, item domain.Works
 
 func probeWorkspaceAccess(ctx context.Context, item domain.Workspace, runner Runner) (Result, error) {
 	if item.Transport == "ssh" || item.Transport == "wsl" || item.Locality == "remote" {
+		if ssh, ok := runner.(*SSHRunner); ok {
+			if _, err := ssh.ResolvePlatform(ctx); err != nil {
+				return Result{}, err
+			}
+		}
+		if IsWindowsRunner(runner) || (item.Transport != "wsl" && isWindowsPlatform(item.Platform)) {
+			return runDetectionCommand(ctx, item, runner, Command{
+				Executable: "powershell.exe", Args: PowerShellScriptArgs(`[Console]::Out.Write((Get-Location).ProviderPath)`),
+				Dir: item.RootPath, Timeout: 15 * time.Second,
+			})
+		}
 		return runDetectionCommand(ctx, item, runner, Command{Executable: "pwd", Dir: item.RootPath, Timeout: 15 * time.Second})
 	}
 	root := strings.TrimSpace(item.RootPath)

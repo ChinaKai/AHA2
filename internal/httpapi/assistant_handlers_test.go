@@ -6,11 +6,13 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -96,5 +98,37 @@ func TestOwnerAssistantAPIRequiresAuthAndReturnsSingleton(t *testing.T) {
 	decodeResponse(t, response, &ask)
 	if response.StatusCode != http.StatusBadRequest || ask["error"] != "assistant_ask_failed" {
 		t.Fatalf("ask without model=%d %#v", response.StatusCode, ask)
+	}
+
+	settings := map[string]any{"pet_model_source": "agy_native", "pet_wire_model": "default", "actions": []string{"walk"}}
+	response = requestJSON(t, client, http.MethodPut, server.URL+"/api/v1/pet/settings", settings, csrf)
+	var rejected struct{ Message string }
+	decodeResponse(t, response, &rejected)
+	if response.StatusCode != http.StatusBadRequest || !strings.Contains(rejected.Message, "未检测到 agy") {
+		t.Fatalf("save without probe=%d %q", response.StatusCode, rejected.Message)
+	}
+	now := time.Now().UTC()
+	project := domain.Project{ID: "project-agy-fixture", Name: "Fixture", CreatedAt: now, UpdatedAt: now}
+	if err := database.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.CreateWorkspace(ctx, domain.Workspace{
+		ID: "workspace-agy-fixture", ProjectID: project.ID, Name: "Fixture", Locality: "local", Transport: "native", RootPath: t.TempDir(),
+		Capabilities: map[string]any{"agy": map[string]any{"status": "ready", "model_ids": []string{"fixture-agy"}}},
+		CreatedAt:    now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []struct{ method, path string }{{http.MethodPut, "/api/v1/pet/settings"}, {http.MethodGet, "/api/v1/assistant"}} {
+		var body any
+		if request.method == http.MethodPut {
+			body = settings
+		}
+		response = requestJSON(t, client, request.method, server.URL+request.path, body, csrf)
+		var view app.OwnerAssistantView
+		decodeResponse(t, response, &view)
+		if response.StatusCode != http.StatusOK || view.PetModelSource != "agy_native" || view.PetWireModel != "default" || !view.PetModelAvailable {
+			t.Fatalf("%s %s: status=%d, source=%q, wire=%q, available=%v", request.method, request.path, response.StatusCode, view.PetModelSource, view.PetWireModel, view.PetModelAvailable)
+		}
 	}
 }

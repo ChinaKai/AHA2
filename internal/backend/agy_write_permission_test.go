@@ -14,7 +14,7 @@ import (
 
 func TestAgyNativeWritePermission(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("agy write checks run on a Unix workspace")
+		t.Skip("this write-check fixture uses Unix paths and symlinks")
 	}
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("agy write checks require bash")

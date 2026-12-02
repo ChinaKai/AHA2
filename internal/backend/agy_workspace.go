@@ -46,6 +46,9 @@ fi
 `
 
 func checkAgyWorkspace(ctx context.Context, request Request, mode string) (string, error) {
+	if workspace.IsWindowsRunner(request.Runner) {
+		return checkAgyWindowsWorkspace(ctx, request, mode)
+	}
 	result, err := request.Runner.Run(ctx, workspace.Command{
 		Executable: "bash", Args: []string{"-c", agyWorkspaceCheck, "aha2-agy-workspace", mode},
 		Dir: request.WorkDir, Timeout: 30 * time.Second, OutputLimit: 8192, KillTree: true,

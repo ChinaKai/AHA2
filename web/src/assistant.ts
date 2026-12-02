@@ -7,7 +7,7 @@ import {computeSpeechBubblePlacement} from "./pet_bubble.js";
 import {isPetNoCharacter, PET_NO_CHARACTER, shouldRenderPetAvatar} from "./pet_character.js";
 import {createPetNavigationClaimer} from "./pet_navigation.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
-import type {AssistantHint, AssistantMessage, AssistantToolEvent, CodexAccount, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace} from "./types.js";
+import type {AssistantHint, AssistantMessage, AssistantToolEvent, CodexAccount, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace, WorkspaceProbe} from "./types.js";
 
 const PET_SIZE = 64;
 const PET_RESET_CONFIRM = "重置宠物";
@@ -81,7 +81,7 @@ let bubbleBody: HTMLElement;
 let panel: HTMLElement;
 let modelLabel: HTMLElement;
 let view: OwnerAssistantView | null = null;
-let petModelContext: {models: Model[]; accounts: CodexAccount[]; workspace?: Workspace} | null = null;
+let petModelContext: {models: Model[]; accounts: CodexAccount[]; workspace?: Workspace; agyProbe?: WorkspaceProbe} | null = null;
 let petModelContextLoading: Promise<void> | null = null;
 let petModelPicker: typeof import("./model_source_picker.js") | null = null;
 
@@ -758,6 +758,7 @@ async function loadPetModelContext(force = false): Promise<void> {
       models: models.models || [],
       accounts: accounts.accounts || [],
       workspace: petWorkspace || probedWorkspace,
+      agyProbe: picker.petAgyProbe(allWorkspaces, workspaceID),
     };
   })();
   try {
@@ -776,7 +777,7 @@ function renderPetModelPicker(): void {
   const selection = petModelSelection();
   const options = petModelPicker.buildModelSourceOptions(
     petModelContext.models, petModelContext.accounts,
-    petModelPicker.claudeCatalogFromWorkspace(petModelContext.workspace), selection,
+    petModelPicker.claudeCatalogFromWorkspace(petModelContext.workspace), selection, {agyProbe: petModelContext.agyProbe},
   );
   settingsPetModelHost.innerHTML = petModelPicker.modelSourceFieldsHTML("pet-model", options, selection);
   petModelPicker.bindModelSourceFields("pet-model", options);

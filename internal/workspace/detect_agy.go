@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,9 +19,6 @@ var (
 )
 
 func probeAgyBackend(ctx context.Context, runner Runner, item domain.Workspace, binary string) (map[string]any, bool) {
-	if IsWindowsRunner(runner) || isWindowsPlatform(item.Platform) {
-		return probeResult("unsupported", "agy 运行时需要 Unix Workspace，Windows 原生 Workspace 暂不支持。"), false
-	}
 	binary = strings.TrimSpace(binary)
 	if binary == "" {
 		binary = "agy"
@@ -47,25 +46,36 @@ func probeAgyBackend(ctx context.Context, runner Runner, item domain.Workspace, 
 		return probe, status == probeExecutionFailed
 	}
 
-	if !strings.HasPrefix(strings.ToLower(item.Platform), "linux") {
-		return fail("unsupported", "agy 官方模型检测需要支持只读隔离的 Linux Workspace。")
-	}
-
-	// session/new can write agy's local state even with an empty MCP list.
-	// Keep the host filesystem read-only and provide only a private /dev.
-	// The probe sends no prompt, login request, client capabilities or tools.
+	// The probe sends no prompt or login request and registers no MCP tools.
+	// session/new can still write local CLI state. Linux mounts it read-only;
+	// other hosts reuse the existing login without filesystem isolation, so
+	// the CLI may persist its session bookkeeping on those hosts.
+	windows := IsWindowsRunner(runner) || isWindowsPlatform(item.Platform)
 	command := Command{
-		Executable: "bwrap", Dir: item.RootPath, Timeout: 12 * time.Second,
-		Args: []string{
-			"--die-with-parent", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/",
-			"--dev", "/dev", "--proc", "/proc", "--remount-ro", "/proc", "--",
-			binary, "acp", "--log-file", "/dev/null", "--cli_log_file", "/dev/null",
-			"--disable-telemetry", "--include-default-customizations=false",
-		},
+		Executable: binary, Dir: item.RootPath, Timeout: 12 * time.Second,
+		Args:     append(AgyACPArgs(windows), "--disable-telemetry", "--include-default-customizations=false"),
 		Env:      map[string]string{"AHA2_AGENT_API_TOKEN": "", "AHA2_AGENT_API_URL": ""},
 		KillTree: true, OutputLimit: 1024, StdoutLineLimit: 256 * 1024,
 	}
-	session, reason := readAgyModelCatalog(ctx, runner, command)
+	platform := strings.ToLower(strings.TrimSpace(item.Platform))
+	if platform == "" {
+		switch runner := runner.(type) {
+		case WSLRunner:
+			platform = "linux"
+		case interface{ DetectedPlatform() string }:
+			platform = strings.ToLower(runner.DetectedPlatform())
+		}
+	}
+	isolated := !windows && strings.HasPrefix(platform, "linux")
+	if isolated {
+		command.Executable = "bwrap"
+		command.Args = append([]string{
+			"--die-with-parent", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/",
+			"--dev", "/dev", "--proc", "/proc", "--remount-ro", "/proc", "--",
+			binary,
+		}, command.Args...)
+	}
+	session, reason := readAgyModelCatalog(ctx, runner, command, isolated)
 	if reason != "" {
 		return fail(probeExecutionFailed, reason)
 	}
@@ -82,6 +92,49 @@ func probeAgyBackend(ctx context.Context, runner Runner, item domain.Workspace, 
 	}
 	probe["status"], probe["model_ids"], probe["current_model_id"] = probeReady, ids, session.Models.Current
 	return probe, false
+}
+
+func AgyACPArgs(windows bool) []string {
+	null := "/dev/null"
+	if windows {
+		null = "NUL"
+	}
+	return []string{"acp", "--log-file", null, "--cli_log_file", null}
+}
+
+// CheckAgyModel checks the saved host catalog used by pet and channel settings.
+func CheckAgyModel(item domain.Workspace, wireModel string) error {
+	probe, _ := item.Capabilities["agy"].(map[string]any)
+	switch probe["status"] {
+	case nil, "":
+		return fmt.Errorf("当前 Workspace 未检测到 agy，请先刷新 Workspace 状态")
+	case probeNotInstalled:
+		return fmt.Errorf("当前 Workspace 主机未安装 agy，或检测找不到该命令")
+	case probeReady:
+	default:
+		if detail, _ := probe["error"].(string); detail != "" {
+			return fmt.Errorf("agy 模型检测不可用：%s", detail)
+		}
+		return fmt.Errorf("agy 模型检测不可用，请刷新 Workspace 状态")
+	}
+	var ids []string
+	switch values := probe["model_ids"].(type) {
+	case []string:
+		ids = values
+	case []any:
+		for _, value := range values {
+			if id, ok := value.(string); ok && id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("当前 Workspace 未检测到 agy 模型列表，请刷新 Workspace 状态")
+	}
+	if wireModel != "default" && !slices.Contains(ids, wireModel) {
+		return fmt.Errorf("所选模型 %q 不在当前 Workspace 的 agy 模型列表中", wireModel)
+	}
+	return nil
 }
 
 type agyProbeResponse struct {
@@ -103,7 +156,7 @@ type agyProbeSession struct {
 	} `json:"models"`
 }
 
-func readAgyModelCatalog(ctx context.Context, runner Runner, command Command) (agyProbeSession, string) {
+func readAgyModelCatalog(ctx context.Context, runner Runner, command Command, isolated bool) (agyProbeSession, string) {
 	probeCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	input := make(chan string, 2)
@@ -168,7 +221,7 @@ func readAgyModelCatalog(ctx context.Context, runner Runner, command Command) (a
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return agyProbeSession{}, "agy ACP 模型检测超时，请刷新 Workspace 后重试。"
 	}
-	if nextID == "1" && (err != nil || result.ExitCode != 0) {
+	if isolated && nextID == "1" && (err != nil || result.ExitCode != 0) {
 		return agyProbeSession{}, "无法启动只读 agy ACP 检测，请确认 Workspace 主机上的 bubblewrap（bwrap）可用。"
 	}
 	return agyProbeSession{}, sessionFailed

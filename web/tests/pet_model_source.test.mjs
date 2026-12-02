@@ -12,6 +12,8 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "..");
 const picker = await import(pathToFileURL(resolve(root, "build", "model_source_picker.js")).href);
 const assistant = await readFile(resolve(root, "build", "assistant.js"), "utf8");
+const {petAgyProbe} = picker;
+const channels = await import(pathToFileURL(resolve(root, "build", "channels.js")).href);
 
 const providerModels = [
   {id: "model-provider", display_name: "Provider Claude", provider_name: "Local", source: "provider", backend: "claude", wire_model: "claude-provider"},
@@ -27,6 +29,7 @@ const claudeReady = {
   models: [{wire_model: "claude-sonnet", display_name: "Sonnet"}],
   message: "ready",
 };
+const agyProbe = {status: "ready", model_ids: ["fixture-agy"], current_model_id: "fixture-agy"};
 
 function settingsContract() {
   const hostID = assistant.match(/settingsPetModelHost = layer\.querySelector\("#([^"]+)"\)/)?.[1];
@@ -160,7 +163,7 @@ test("pet settings host id never collides with the picker field ids", () => {
 test("switching the source updates the model list and readback on the settings page", () => {
   const {hostID, renderPrefix} = settingsContract();
   const selection = {source: "provider", modelID: "model-provider"};
-  const options = picker.buildModelSourceOptions(providerModels, accounts, claudeReady, selection);
+  const options = picker.buildModelSourceOptions(providerModels, accounts, claudeReady, selection, {agyProbe});
   const pickerHTML = picker.modelSourceFieldsHTML(renderPrefix, options, selection);
 
   const host = new FakeHost(hostID);
@@ -200,7 +203,59 @@ test("switching the source updates the model list and readback on the settings p
     assert.deepEqual(picker.readModelSourceSelection(renderPrefix), {
       model_source: "claude_native", model_id: "", wire_model: "claude-sonnet", codex_account_id: "",
     });
+
+    sourceSelect.value = "agy_native";
+    sourceSelect.dispatch("change");
+    assert.equal(modelSelect.value, "default");
+    modelSelect.value = "fixture-agy";
+    assert.deepEqual(picker.readModelSourceSelection(renderPrefix), {
+      model_source: "agy_native", model_id: "", wire_model: "fixture-agy", codex_account_id: "",
+    });
   } finally {
     restore();
   }
+});
+
+test("pet settings take the pet probe or a local native probe on the same host", () => {
+  const absent = {status: "not_installed"};
+  const workspaces = [
+    {id: "remote", locality: "remote", transport: "ssh", capabilities: {agy: absent}},
+    {id: "wsl", locality: "local", transport: "wsl", capabilities: {agy: absent}},
+    {id: "local", locality: "local", transport: "native", capabilities: {agy: agyProbe}},
+    {id: "workspace_pet", locality: "local", transport: "native"},
+  ];
+  assert.equal(petAgyProbe(workspaces, "workspace_pet"), agyProbe);
+  workspaces.at(-1).capabilities = {agy: absent};
+  assert.equal(petAgyProbe(workspaces, "workspace_pet"), absent);
+  assert.equal(petAgyProbe(workspaces.slice(0, 2), "workspace_pet"), undefined);
+  assert.match(assistant, /agyProbe: picker\.petAgyProbe\(allWorkspaces, workspaceID\)/);
+  assert.match(assistant, /pet_model_source: petRuntime\.model_source/);
+});
+
+test("channel runtime reads and writes Antigravity CLI using its host probe", () => {
+  const config = {runtime_default: {model_source: "agy_native", wire_model: "fixture-agy"}};
+  const context = {models: providerModels, accounts, workspaces: [
+    {id: "other", capabilities: {agy: {status: "ready", model_ids: ["other-agy"]}}},
+    {id: "host", capabilities: {agy: agyProbe}},
+  ]};
+  const instance = {host_workspace_id: "host"};
+  const prefix = "channel-runtime";
+  const html = channels.channelRuntimeEditor(config, context, instance);
+  const sourceSelect = new FakeSelect(`${prefix}-source`);
+  const modelSelect = new FakeSelect(`${prefix}-model`);
+  sourceSelect.innerHTML = selectInnerHTML(html, sourceSelect.id);
+  modelSelect.innerHTML = selectInnerHTML(html, modelSelect.id);
+  assert.equal(modelSelect.value, "fixture-agy");
+  assert.doesNotMatch(modelSelect.innerHTML, /value="other-agy"/);
+  const restore = installFakeDocument([sourceSelect, modelSelect]);
+  try {
+    assert.deepEqual(picker.readModelSourceSelection(prefix), {
+      model_source: "agy_native", model_id: "", wire_model: "fixture-agy", codex_account_id: "",
+    });
+  } finally {
+    restore();
+  }
+  context.workspaces[1].capabilities.agy = {status: "not_installed"};
+  const unavailable = channels.channelRuntimeEditor(config, context, instance);
+  assert.match(unavailable, /value="agy_native"[^>]*\sdisabled[^>]*>Antigravity CLI · [^<]*未安装/);
 });

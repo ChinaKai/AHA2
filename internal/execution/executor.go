@@ -141,8 +141,12 @@ func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, reques
 		backendRequest.Filesystem = "read-only"
 	}
 	if request.Task.Isolation == "inplace" {
-		if taskPath := request.Task.TaskWorkspacePath; taskPath != "" &&
-			path.Clean(taskPath) != path.Clean(request.Workspace.RootPath) {
+		taskPath, rootPath := request.Task.TaskWorkspacePath, request.Workspace.RootPath
+		if workspace.IsWindowsRunner(backendRequest.Runner) {
+			taskPath = strings.ReplaceAll(taskPath, `\`, "/")
+			rootPath = strings.ReplaceAll(rootPath, `\`, "/")
+		}
+		if taskPath != "" && path.Clean(taskPath) != path.Clean(rootPath) {
 			return app.ExecutionResult{}, fmt.Errorf("agy inplace Task workspace path does not match the Workspace root")
 		}
 		backendRequest.WorkDir = request.Workspace.RootPath

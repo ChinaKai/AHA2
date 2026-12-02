@@ -29,9 +29,6 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	if !workspace.StreamsInput(request.Runner) {
 		return Result{}, errors.New("agy ACP requires a workspace transport with streaming stdin")
 	}
-	if workspace.IsWindowsRunner(request.Runner) {
-		return Result{}, errors.New("agy ACP requires a Unix workspace host")
-	}
 	if request.WorkDir == "" {
 		return Result{}, errors.New("agy ACP requires a task working directory")
 	}
@@ -54,6 +51,11 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if ssh, ok := request.Runner.(*workspace.SSHRunner); ok {
+		if _, err := ssh.ResolvePlatform(ctx); err != nil {
+			return Result{}, err
+		}
+	}
 
 	var writeScope *agyWriteScope
 	if mode == "plan" {
@@ -102,7 +104,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		binary = "agy"
 	}
 	command := workspace.Command{
-		Executable: binary, Args: []string{"acp", "--log-file", "/dev/null", "--cli_log_file", "/dev/null"},
+		Executable: binary, Args: workspace.AgyACPArgs(workspace.IsWindowsRunner(request.Runner)),
 		Dir: request.WorkDir, Env: agyProcessEnvironment(request, proxy != nil), KillTree: true, OutputLimit: 4096,
 	}
 
