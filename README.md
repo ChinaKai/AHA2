@@ -55,33 +55,37 @@ bash scripts/build-windows-package.sh --version 0.5.23 --output-dir dist
 Release 另提供 `AHA2-Windows-Package-x64.zip`，内含官方 PackageDir 布局（`dist/` 包与
 `installer/AHA2-Setup-User-x64.exe`）。Windows 只有这一个安装器名。
 
-### Debian / Ubuntu
+### Linux（用户级安装）
+
+下载对应架构的 `AHA2-linux-amd64.tar.gz` 或 `AHA2-linux-arm64.tar.gz`，解压后执行安装脚本（不需要 `sudo`）：
 
 ```bash
-sudo apt install ./aha2_<version>_amd64.deb
-# ARM64 使用 aha2_<version>_arm64.deb
+tar -xzf AHA2-linux-amd64.tar.gz
+cd AHA2-linux-amd64
+./install.sh
 ```
 
-### Fedora / RHEL
+程序安装到 `${XDG_BIN_HOME:-$HOME/.local/bin}/aha2`，数据与内置飞书插件位于 `${XDG_DATA_HOME:-$HOME/.local/share}/aha2`（可通过 `AHA2_DATA_DIR` 或 `--data-dir` 调整），配置文件位于 `${XDG_CONFIG_HOME:-$HOME/.config}/aha2/aha2.env`，并注册 `systemd --user` 服务 `aha2.service`。升级直接重新运行新版 `./install.sh`，不会删除数据；卸载运行 `${XDG_DATA_HOME:-$HOME/.local/share}/aha2/uninstall.sh`。
+
+### macOS（用户级安装）
+
+下载对应架构的 `AHA2-macos-amd64.tar.gz` 或 `AHA2-macos-arm64.tar.gz`，解压后执行安装脚本（不需要 `sudo`）：
 
 ```bash
-sudo dnf install ./aha2-<version>-1.x86_64.rpm
-# ARM64 使用 aha2-<version>-1.aarch64.rpm
+tar -xzf AHA2-macos-arm64.tar.gz
+cd AHA2-macos-arm64
+./install.sh
 ```
 
-Linux 安装后由 systemd 自动启动。监听地址和数据目录可在 `/etc/aha2/aha2.env` 中修改。
-
-### macOS
-
-按设备架构运行 `AHA2-macos-amd64.pkg` 或 `AHA2-macos-arm64.pkg`。安装需要管理员权限，完成后自动注册并启动 launchd 服务。
+程序安装到 `~/.local/bin/aha2`，数据与内置飞书插件位于 `~/Library/Application Support/AHA2`，并注册用户级 LaunchAgent（`~/Library/LaunchAgents/com.aha2.controlplane.plist`）。卸载运行 `"$HOME/Library/Application Support/AHA2/uninstall.sh"`，不会删除数据。
 
 ### 首次初始化
 
 默认打开 `http://127.0.0.1:8766`，使用安装时选择的数据目录中的 `setup-token` 创建 Owner；后续忘记密码时也使用该文件完成本机恢复。这里指的是**数据目录，不是程序安装目录**；如果替换或恢复了该文件，需要重启 AHA2 才会加载新值：
 
 - Windows：安装时选择的数据目录，默认为 `%LOCALAPPDATA%\AHA2\setup-token`
-- Linux：`sudo cat /var/lib/aha2/setup-token`
-- macOS：`sudo cat "/Library/Application Support/AHA2/setup-token"`
+- Linux：`cat "${XDG_DATA_HOME:-$HOME/.local/share}/aha2/setup-token"`
+- macOS：`cat "$HOME/Library/Application Support/AHA2/setup-token"`
 
 完整安装、升级和卸载说明见 [部署文档](docs/deployment.md)。
 
@@ -133,7 +137,6 @@ worktree 隔离的 Task 完成后，收尾会先把任务分支合并回目标�
 
 - [核心设计](docs/core-design.md)
 - [部署说明](docs/deployment.md)
-- [Linux 打包与配置](docs/linux-packaging.md)
 - [Sync Center 部署](docs/sync-center.md)
 - [Agent API](docs/agent-api.md)
 - [测试与快速验证](docs/testing.md)

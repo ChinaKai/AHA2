@@ -1,0 +1,21 @@
+[Unit]
+Description=AHA2 local agent control plane (user)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="AHA2_LISTEN=@LISTEN_ADDR@"
+Environment="AHA2_DATA_DIR=@DATA_DIR@"
+EnvironmentFile=-@CONFIG_DIR@/aha2.env
+ExecStart="@BIN_PATH@" serve
+WorkingDirectory=@DATA_DIR@
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

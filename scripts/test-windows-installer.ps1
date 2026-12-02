@@ -241,7 +241,7 @@ foreach ($contract in @(
     "-InputBrowserHost", "-InputNodeExe", "-InputNodeLicense", "-InputFeishuPlugin", "-InputFeishuManifest", "-InputManifest", "-ExpectedCommit",
 	"AHA2-Setup-User-x64.exe", "AHA2-Windows-Package-x64.zip", "assemble-windows-package.py",
     "verify-windows-package-archive.py",
-    "build-linux-packages.sh", "build-linux-sync-packages.sh", "aha2-sync_", "build-macos-packages.sh",
+    "build-linux-user-package.sh", "build-linux-sync-packages.sh", "aha2-sync_", "build-macos-user-package.sh",
     "ubuntu-24.04-arm", "SHA256SUMS", "merge-multiple: true", "pattern: package-*", "gh release create"
 )) {
     if (-not $workflow.Contains($contract)) {

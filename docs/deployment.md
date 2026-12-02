@@ -245,75 +245,121 @@ PowerShell Parser 解析；`scripts/ps1_encoding_test.go` 在非 Windows CI 上�
 部署过程中的阶段、结果 JSON、日志和人工恢复步骤都由本机安装器生成和保存，不在本仓库内。
 旧版本的部署结果 JSON 只作为历史记录，不再由本仓库产出。
 
-## macOS 机器级安装
+## macOS 用户级安装
 
-macOS 标准安装包按架构提供：
-
-```text
-AHA2-macos-amd64.pkg
-AHA2-macos-arm64.pkg
-```
-
-安装包需要管理员权限，将程序安装为 `/usr/local/bin/aha2`，将内置飞书渠道插件安装到
-`/Library/Application Support/AHA2/plugins/channels/feishu/`（含 `aha2-channel-feishu` 与
-`plugin.json`，归属 `root:wheel`，权限分别为 `0755` 和 `0644`），并注册
-`/Library/LaunchDaemons/com.aha2.controlplane.plist`。launchd 默认执行：
+macOS 只提供用户级归档包（按架构区分，不需要 `sudo` 或管理员权限）：
 
 ```text
-/usr/local/bin/aha2 serve --listen 127.0.0.1:8766 --data-dir "/Library/Application Support/AHA2"
+AHA2-macos-amd64.tar.gz
+AHA2-macos-arm64.tar.gz
 ```
 
-服务配置启用 `RunAtLoad` 和 `KeepAlive`。升级前安装脚本会先从 system launchd domain
-卸载旧 job，文件安装完成后再执行 `bootstrap` 与 `kickstart`。持久数据位于
-`/Library/Application Support/AHA2`，安装和卸载脚本都不会主动删除该目录。
-
-管理员卸载：
+解压后执行安装脚本：
 
 ```bash
-sudo /usr/local/share/aha2/uninstall.sh
+tar -xzf AHA2-macos-arm64.tar.gz
+cd AHA2-macos-arm64
+./install.sh
 ```
 
-卸载脚本会停止并 bootout launchd job，删除程序和 plist，并保留持久数据。
+默认安装位置：
 
-在非 macOS 环境只执行静态验证：
+- 可执行文件：`~/.local/bin/aha2`（可通过 `XDG_BIN_HOME` 或 `--bin-dir` 调整）
+- 持久数据目录：`~/Library/Application Support/AHA2`（可通过 `AHA2_DATA_DIR` 或 `--data-dir` 调整）
+- 内置飞书渠道插件：`~/Library/Application Support/AHA2/plugins/channels/feishu/`（含 `aha2-channel-feishu` 权限 `0755` 与 `plugin.json` 权限 `0644`）
+- LaunchAgent：`~/Library/LaunchAgents/com.aha2.controlplane.plist`
 
-```bash
-./scripts/test-macos-packages.sh
+LaunchAgent 默认执行：
+
+```text
+~/.local/bin/aha2 serve --listen 127.0.0.1:8766 --data-dir "$HOME/Library/Application Support/AHA2"
 ```
 
-在 macOS 上先构建对应架构的飞书插件，再分别构建两个架构的包：
+服务启用 `RunAtLoad` 和 `KeepAlive`。安装脚本会先对 `gui/$UID` domain 执行 `launchctl bootout`（如已有旧任务），再写入文件并执行 `launchctl bootstrap gui/$UID` 与 `kickstart`。升级直接重新运行新版 `./install.sh`，不会删除已有数据目录。
+
+用户级卸载（同样不需要 `sudo`，保留持久数据）：
 
 ```bash
+"$HOME/Library/Application Support/AHA2/uninstall.sh"
+```
+
+卸载脚本会 `bootout` LaunchAgent，删除 `~/.local/bin/aha2`、plist 与飞书插件文件，并保留 `~/Library/Application Support/AHA2` 中的数据库、凭据与日志。
+
+静态校验与归档构建：
+
+```bash
+bash scripts/test-macos-user-package.sh
 bash scripts/build-feishu-plugin.sh darwin/amd64
 bash scripts/build-feishu-plugin.sh darwin/arm64
-./scripts/build-macos-packages.sh --version v0.1.0 \
+bash scripts/build-macos-user-package.sh --version v0.1.0 \
   --input-exe ./dist/aha2-darwin-amd64 \
   --feishu-plugin ./dist/plugins/feishu/darwin-amd64/aha2-channel-feishu \
   --feishu-manifest ./dist/plugins/feishu/darwin-amd64/plugin.json \
   --arch amd64 --output-dir ./dist
-./scripts/build-macos-packages.sh --version v0.1.0 \
+bash scripts/build-macos-user-package.sh --version v0.1.0 \
   --input-exe ./dist/aha2-darwin-arm64 \
   --feishu-plugin ./dist/plugins/feishu/darwin-arm64/aha2-channel-feishu \
   --feishu-manifest ./dist/plugins/feishu/darwin-arm64/plugin.json \
   --arch arm64 --output-dir ./dist
 ```
 
-如已配置 Developer ID Installer 证书，可额外传入
-`--signing-identity`；未提供时正常产出未签名包。脚本不会打印签名凭据。
-
-首次安装后通过管理员终端读取 Owner Setup Token：
+首次安装后直接读取 Owner Setup Token（无需 `sudo`）：
 
 ```bash
-sudo cat "/Library/Application Support/AHA2/setup-token"
+cat "$HOME/Library/Application Support/AHA2/setup-token"
 ```
 
-## Linux 系统安装
+## Linux 用户级安装
 
-Debian/Ubuntu 提供 amd64、arm64 `.deb`，Fedora/RHEL 提供 x86_64、aarch64 `.rpm`。
-安装包注册 `aha2.service`，使用专用 `aha2` 系统账号，配置文件位于
-`/etc/aha2/aha2.env`，持久数据位于 `/var/lib/aha2`，并内置飞书渠道插件到
-`/var/lib/aha2/plugins/channels/feishu/`（含 `aha2-channel-feishu` 与 `plugin.json`）。
-详细安装、配置与卸载方法见 [`docs/linux-packaging.md`](linux-packaging.md)。
+Linux 只提供用户级归档包（不需要 `sudo` 或系统级 deb/rpm）：
+
+```text
+AHA2-linux-amd64.tar.gz
+AHA2-linux-arm64.tar.gz
+```
+
+解压后执行安装脚本：
+
+```bash
+tar -xzf AHA2-linux-amd64.tar.gz
+cd AHA2-linux-amd64
+./install.sh
+```
+
+默认安装位置（尊重 XDG 环境变量，也可通过 `--bin-dir`、`--data-dir`、`--config-dir` 覆盖）：
+
+- 可执行文件：`${XDG_BIN_HOME:-$HOME/.local/bin}/aha2`
+- 持久数据目录：`${XDG_DATA_HOME:-$HOME/.local/share}/aha2`（服务通过 `AHA2_DATA_DIR` 传入，`aha2` 原生支持 `--data-dir` 与 `AHA2_DATA_DIR`）
+- 内置飞书渠道插件：`<data>/plugins/channels/feishu/`（含 `aha2-channel-feishu` 权限 `0755` 与 `plugin.json` 权限 `0644`）
+- 用户配置：`${XDG_CONFIG_HOME:-$HOME/.config}/aha2/aha2.env`（默认 `AHA2_LISTEN=127.0.0.1:8766`，升级时保留已有配置）
+- systemd 用户单元：`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/aha2.service`
+
+安装脚本在 systemd `--user` 可用时自动执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now aha2.service`；在无 systemd 用户总线的容器或无头会话里，会完成文件与单元写入并给出手动启动命令。如需注销后保持后台运行，可按需启用 `loginctl enable-linger "$USER"`。
+
+常用检查、升级与卸载：
+
+```bash
+systemctl --user status aha2.service
+curl http://127.0.0.1:8766/healthz
+cat "${XDG_DATA_HOME:-$HOME/.local/share}/aha2/setup-token"
+
+# 升级：解压新版归档直接重跑 ./install.sh，不会删除数据目录或覆盖 aha2.env
+# 卸载（保留数据与配置）：
+"${XDG_DATA_HOME:-$HOME/.local/share}/aha2/uninstall.sh"
+```
+
+构建与校验 Linux 用户级归档：
+
+```bash
+bash scripts/test-linux-user-package.sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/aha2-linux-amd64 ./cmd/aha
+bash scripts/build-feishu-plugin.sh linux/amd64
+bash scripts/build-linux-user-package.sh --version v0.1.0 --arch amd64 \
+  --input-exe ./dist/aha2-linux-amd64 \
+  --feishu-plugin ./dist/plugins/feishu/linux-amd64/aha2-channel-feishu \
+  --feishu-manifest ./dist/plugins/feishu/linux-amd64/plugin.json \
+  --output-dir ./dist
+```
 
 ## 首次 Owner 初始化
 
@@ -400,16 +446,14 @@ Release 只包含标准安装包，不发布裸二进制。`aha2-sync` 是单独
 ```text
 AHA2-Setup-User-x64.exe
 AHA2-Windows-Package-x64.zip
-aha2_<version>_amd64.deb
-aha2_<version>_arm64.deb
-aha2-<version>-1.x86_64.rpm
-aha2-<version>-1.aarch64.rpm
+AHA2-linux-amd64.tar.gz
+AHA2-linux-arm64.tar.gz
+AHA2-macos-amd64.tar.gz
+AHA2-macos-arm64.tar.gz
 aha2-sync_<version>_amd64.deb
 aha2-sync_<version>_arm64.deb
 aha2-sync-<version>-1.x86_64.rpm
 aha2-sync-<version>-1.aarch64.rpm
-AHA2-macos-amd64.pkg
-AHA2-macos-arm64.pkg
 SHA256SUMS
 ```
 

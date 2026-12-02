@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 version="0.0.0"
 input_exe=""
 feishu_plugin="${FeishuPlugin:-${InputFeishuPlugin:-}}"
@@ -12,19 +12,20 @@ if [[ -n "$feishu_plugin" || -n "$feishu_manifest" ]]; then
 fi
 arch=""
 output_dir="$repo/dist"
-signing_identity=""
 validate_only=false
 
 usage() {
   cat <<'EOF'
-Usage: build-macos-packages.sh --version VERSION --input-exe PATH --arch amd64|arm64 [options]
+Usage: build-macos-user-package.sh --version VERSION --input-exe PATH --arch amd64|arm64 [options]
+
+Builds a user-level macOS tar.gz archive containing aha2, the bundled Feishu
+channel plugin + manifest, install.sh, uninstall.sh, and a LaunchAgent template.
 
 Options:
-  --feishu-plugin PATH              Feishu plugin binary (default: dist/plugins/feishu/darwin-<arch>/aha2-channel-feishu)
-  --feishu-manifest PATH            Feishu plugin manifest (default: dist/plugins/feishu/darwin-<arch>/plugin.json)
-  --output-dir PATH                 Output directory (default: dist)
-  --signing-identity NAME           Optional Developer ID Installer identity
-  --validate-only                   Validate contracts without running macOS package tools
+  --feishu-plugin PATH    Feishu plugin binary (default: dist/plugins/feishu/darwin-<arch>/aha2-channel-feishu)
+  --feishu-manifest PATH  Feishu plugin manifest (default: dist/plugins/feishu/darwin-<arch>/plugin.json)
+  --output-dir PATH       Output directory (default: dist)
+  --validate-only         Validate contracts without creating an archive
 EOF
 }
 
@@ -44,22 +45,20 @@ while (($#)); do
       ;;
     --arch|-Arch) arch="${2:?missing Arch}"; shift 2 ;;
     --output-dir|-OutputDir) output_dir="${2:?missing OutputDir}"; shift 2 ;;
-    --signing-identity|--developer-id-installer|-SigningIdentity|-DeveloperIDInstaller) signing_identity="${2:?missing signing identity}"; shift 2 ;;
     --validate-only|-ValidateOnly) validate_only=true; shift ;;
-    --help|-h) usage; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 case "$arch" in
-  amd64|x86_64) arch="amd64" ;;
-  arm64|aarch64) arch="arm64" ;;
-  *) echo "Arch must be amd64 or arm64." >&2; exit 2 ;;
+  amd64|arm64) ;;
+  *) echo "Unsupported macOS arch: ${arch:-<empty>} (expected amd64 or arm64)" >&2; exit 2 ;;
 esac
 
 package_version="${version#v}"
 if [[ ! "$package_version" =~ ^[0-9]+([.][0-9]+){0,3}([._-][0-9A-Za-z]+)?$ ]]; then
-  echo "Version is not valid for a macOS package: $version" >&2
+  echo "Invalid package version: $version" >&2
   exit 2
 fi
 
@@ -71,28 +70,28 @@ if [[ -z "$feishu_manifest" ]]; then
   feishu_manifest="${default_feishu_dir}/plugin.json"
 fi
 
-packaging="$repo/packaging/macos"
-plist="$packaging/com.aha2.controlplane.plist"
-preinstall="$packaging/scripts/preinstall"
-postinstall="$packaging/scripts/postinstall"
-uninstaller="$packaging/uninstall-aha2.sh"
-for required in "$plist" "$preinstall" "$postinstall" "$uninstaller"; do
-  [[ -f "$required" ]] || { echo "Missing packaging file: $required" >&2; exit 1; }
+packaging="$repo/packaging/macos-user"
+plist_tpl="$packaging/com.aha2.controlplane.plist.in"
+installer="$packaging/install.sh"
+uninstaller="$packaging/uninstall.sh"
+for required in "$plist_tpl" "$installer" "$uninstaller"; do
+  [[ -f "$required" ]] || { echo "Missing macOS user packaging file: $required" >&2; exit 1; }
 done
 
-grep -Fq '<string>/usr/local/bin/aha2</string>' "$plist"
-grep -Fq '<string>serve</string>' "$plist"
-grep -Fq '<string>127.0.0.1:8766</string>' "$plist"
-grep -Fq '<string>/Library/Application Support/AHA2</string>' "$plist"
-grep -Fq '<key>RunAtLoad</key>' "$plist"
-grep -Fq '<key>KeepAlive</key>' "$plist"
-grep -Fq '<key>StandardErrorPath</key>' "$plist"
-grep -Fq 'launchctl bootout' "$preinstall"
-grep -Fq 'launchctl bootstrap' "$postinstall"
-grep -Fq 'launchctl kickstart' "$postinstall"
-grep -Fq 'plugins/channels/feishu' "$postinstall"
-grep -Fq 'aha2-channel-feishu' "$postinstall"
-grep -Fq 'plugin.json' "$postinstall"
+bash -n "$installer" "$uninstaller"
+grep -Fq '<string>com.aha2.controlplane</string>' "$plist_tpl"
+grep -Fq '<key>RunAtLoad</key>' "$plist_tpl"
+grep -Fq '<key>KeepAlive</key>' "$plist_tpl"
+grep -Fq '<key>StandardOutPath</key>' "$plist_tpl"
+grep -Fq '<key>StandardErrorPath</key>' "$plist_tpl"
+grep -Fq 'plugins/channels/feishu' "$installer"
+grep -Fq 'Library/LaunchAgents' "$installer"
+grep -Fq 'launchctl bootstrap' "$installer"
+grep -Fq 'launchctl bootout' "$uninstaller"
+if grep -Eq '(^|[^[:alnum:]_])sudo([^[:alnum:]_]|$)|/usr/local|/Library/LaunchDaemons|"/Library/Application Support/AHA2"' "$installer" "$uninstaller" "$plist_tpl"; then
+  echo "macOS user packaging must not reference sudo, /usr/local, or system /Library paths." >&2
+  exit 1
+fi
 
 sha256_file() {
   local target="$1"
@@ -112,8 +111,8 @@ validate_macho_arch() {
   local file_description
   file_description="$(file -b "$binary_path")"
   case "$arch" in
-    amd64) [[ "$file_description" == *x86_64* || "$file_description" == *x86-64* ]] || { echo "${label} is not macOS amd64: ${file_description}" >&2; exit 1; } ;;
-    arm64) [[ "$file_description" == *arm64* || "$file_description" == *aarch64* ]] || { echo "${label} is not macOS arm64: ${file_description}" >&2; exit 1; } ;;
+    amd64) [[ "$file_description" == *Mach-O* && ( "$file_description" == *x86_64* || "$file_description" == *x86-64* ) ]] || { echo "${label} is not macOS amd64: ${file_description}" >&2; exit 1; } ;;
+    arm64) [[ "$file_description" == *Mach-O* && ( "$file_description" == *arm64* || "$file_description" == *aarch64* ) ]] || { echo "${label} is not macOS arm64: ${file_description}" >&2; exit 1; } ;;
   esac
 }
 
@@ -174,51 +173,67 @@ JS
   fi
 }
 
+bundle_name="AHA2-macos-${arch}"
+
 if $validate_only; then
   if $feishu_explicit; then
     validate_feishu_bundle "$feishu_plugin" "$feishu_manifest"
   fi
+  echo "macOS user archive output: ${output_dir}/${bundle_name}.tar.gz"
   if [[ -n "$input_exe" && -f "$input_exe" ]]; then
-    echo "macOS package contracts valid; input executable found for $arch."
+    echo "macOS user package contracts valid; input executable found for $arch."
   else
-    echo "macOS package contracts valid; input executable is not present, so pkgbuild was not run."
+    echo "macOS user package contracts valid for $arch (executable build skipped in --validate-only mode)."
   fi
   exit 0
 fi
 
-[[ "$(uname -s)" == "Darwin" ]] || { echo "pkgbuild requires macOS. Use --validate-only on other systems." >&2; exit 1; }
-[[ -n "$input_exe" && -f "$input_exe" ]] || { echo "Input executable not found: $input_exe" >&2; exit 1; }
-command -v pkgbuild >/dev/null || { echo "pkgbuild was not found." >&2; exit 1; }
-command -v plutil >/dev/null || { echo "plutil was not found." >&2; exit 1; }
+[[ -n "$input_exe" && -f "$input_exe" ]] || { echo "Input executable not found: ${input_exe:-<empty>}" >&2; exit 1; }
 command -v file >/dev/null || { echo "file was not found." >&2; exit 1; }
+command -v tar >/dev/null || { echo "tar was not found." >&2; exit 1; }
 
 validate_macho_arch "$input_exe" "Input executable"
 validate_feishu_bundle "$feishu_plugin" "$feishu_manifest"
 validate_macho_arch "$feishu_plugin" "Feishu plugin"
 
-stage="$(mktemp -d "${TMPDIR:-/tmp}/aha2-pkg.XXXXXX")"
-trap 'rm -rf -- "$stage"' EXIT
-root="$stage/root"
-package_scripts="$stage/scripts"
-feishu_stage_dir="$root/Library/Application Support/AHA2/plugins/channels/feishu"
-/bin/mkdir -p "$root/usr/local/bin" "$root/usr/local/share/aha2" \
-  "$root/Library/LaunchDaemons" "$feishu_stage_dir" "$package_scripts" "$output_dir"
-/bin/cp "$input_exe" "$root/usr/local/bin/aha2"
-/bin/cp "$plist" "$root/Library/LaunchDaemons/com.aha2.controlplane.plist"
-/bin/cp "$uninstaller" "$root/usr/local/share/aha2/uninstall.sh"
-/bin/cp "$feishu_plugin" "$feishu_stage_dir/aha2-channel-feishu"
-/bin/cp "$feishu_manifest" "$feishu_stage_dir/plugin.json"
-/bin/cp "$preinstall" "$postinstall" "$package_scripts/"
-/bin/chmod 0755 "$root/usr/local/bin/aha2" "$root/usr/local/share/aha2/uninstall.sh" \
-  "$feishu_stage_dir/aha2-channel-feishu" "$package_scripts/preinstall" "$package_scripts/postinstall"
-/bin/chmod 0644 "$root/Library/LaunchDaemons/com.aha2.controlplane.plist" "$feishu_stage_dir/plugin.json"
-plutil -lint "$root/Library/LaunchDaemons/com.aha2.controlplane.plist" >/dev/null
+mkdir -p "$output_dir"
+output_dir="$(cd "$output_dir" && pwd -P)"
+output="${output_dir}/${bundle_name}.tar.gz"
 
-output="$output_dir/AHA2-macos-${arch}.pkg"
-pkg_args=(--root "$root" --scripts "$package_scripts" --identifier com.aha2.controlplane \
-  --version "$package_version" --install-location / --ownership recommended)
-if [[ -n "$signing_identity" ]]; then
-  pkg_args+=(--sign "$signing_identity")
-fi
-pkgbuild "${pkg_args[@]}" "$output"
-echo "macOS package: $output"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/aha2-macos-user-pkg.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+
+stage_root="${stage}/${bundle_name}"
+mkdir -p \
+  "${stage_root}/bin" \
+  "${stage_root}/plugins/channels/feishu" \
+  "${stage_root}/launchd"
+chmod 0755 \
+  "${stage_root}" \
+  "${stage_root}/bin" \
+  "${stage_root}/plugins" \
+  "${stage_root}/plugins/channels" \
+  "${stage_root}/plugins/channels/feishu" \
+  "${stage_root}/launchd"
+
+printf '%s\n' "$package_version" > "${stage_root}/VERSION"
+chmod 0644 "${stage_root}/VERSION"
+cp "$installer" "${stage_root}/install.sh"
+cp "$uninstaller" "${stage_root}/uninstall.sh"
+cp "$input_exe" "${stage_root}/bin/aha2"
+cp "$feishu_plugin" "${stage_root}/plugins/channels/feishu/aha2-channel-feishu"
+cp "$feishu_manifest" "${stage_root}/plugins/channels/feishu/plugin.json"
+cp "$plist_tpl" "${stage_root}/launchd/com.aha2.controlplane.plist.in"
+
+chmod 0755 \
+  "${stage_root}/install.sh" \
+  "${stage_root}/uninstall.sh" \
+  "${stage_root}/bin/aha2" \
+  "${stage_root}/plugins/channels/feishu/aha2-channel-feishu"
+chmod 0644 \
+  "${stage_root}/plugins/channels/feishu/plugin.json" \
+  "${stage_root}/launchd/com.aha2.controlplane.plist.in"
+
+rm -f -- "$output"
+tar -C "$stage" -czf "$output" "$bundle_name"
+echo "Built $output"

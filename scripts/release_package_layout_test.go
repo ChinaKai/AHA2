@@ -118,7 +118,7 @@ func TestReleaseWorkflowPublishesPackageLayout(t *testing.T) {
 		"--installer-dir",
 		"AHA2-Windows-Package-x64.zip",
 		"release-assets/*",
-		`test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 12`,
+		`test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 10`,
 		"verify-windows-package-archive.py",
 		`--commit "$GITHUB_SHA"`,
 	} {
@@ -166,14 +166,32 @@ func TestReleaseWorkflowPublishesPackageLayout(t *testing.T) {
 	}
 	for _, contract := range []string{
 		`bash scripts/build-feishu-plugin.sh "linux/${{ matrix.goarch }}"`,
+		`bash scripts/build-linux-user-package.sh`,
 		`--feishu-plugin "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/aha2-channel-feishu"`,
 		`--feishu-manifest "dist/package-input/plugins/feishu/linux-${{ matrix.goarch }}/plugin.json"`,
+		`AHA2-linux-amd64.tar.gz`,
+		`AHA2-linux-arm64.tar.gz`,
 		`bash scripts/build-feishu-plugin.sh "darwin/${{ matrix.goarch }}"`,
+		`bash scripts/build-macos-user-package.sh`,
 		`--feishu-plugin "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/aha2-channel-feishu"`,
 		`--feishu-manifest "dist/package-input/plugins/feishu/darwin-${{ matrix.goarch }}/plugin.json"`,
+		`AHA2-macos-amd64.tar.gz`,
+		`AHA2-macos-arm64.tar.gz`,
 	} {
 		if !strings.Contains(workflow, contract) {
 			t.Errorf("Release workflow is missing cross-platform Feishu plugin contract: %s", contract)
+		}
+	}
+	for _, retired := range []string{
+		"build-linux-packages.sh",
+		"build-macos-packages.sh",
+		`aha2_${version}_amd64.deb`,
+		`aha2-${version}-1.x86_64.rpm`,
+		`AHA2-macos-amd64.pkg`,
+		`AHA2-macos-arm64.pkg`,
+	} {
+		if strings.Contains(workflow, retired) {
+			t.Errorf("Release workflow still references retired Linux/macOS system-level packaging: %s", retired)
 		}
 	}
 }
