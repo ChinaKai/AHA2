@@ -46,7 +46,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 
 `wire_model` 省略或填 `default` 时使用 CLI 当前模型。指定模型时，填写 ACP 返回的 `models.availableModels[].modelId`。AHA 每次启动或恢复会话时检查该 ID，并在需要时调用 `session/set_model`。CLI 不可用、指定模型不可用或会话无法恢复时，当前 Turn 会报告失败。`session/load` 和其他 ACP 握手请求共用 45 秒上限，长会话重放超时会导致续接失败。
 
-宠物调用 `aha_create_task` 时可传 `model_source: "agy_native"` 并省略 `model_id`。创建时省略 `wire_model` 会使用 CLI 当前模型。调用 `aha_update_task_agent` 切换模型时，可用 `wire_model: "default"` 恢复使用 CLI 当前模型。
+宠物调用 `aha_create_task` 时可传 `model_source: "agy_native"` 并省略 `model_id`。创建时省略 `wire_model` 会使用 CLI 当前模型。调用 `aha_task_config` 的 `update_agent` 动作时，可在 `input` 中传 `wire_model: "default"` 恢复使用 CLI 当前模型。
 
 ## 工作区与工具权限
 

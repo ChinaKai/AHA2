@@ -374,14 +374,14 @@ func TestPetChannelSendToolAndWakeExplainMentions(t *testing.T) {
 		if tool.Name != "aha_send_channel_message" {
 			continue
 		}
-		for _, text := range []string{"正文里写名字不会 @", "identity_link_id 放进 mention_identity_link_ids", "mention_none 只用于确实不点人的群公告"} {
+		for _, text := range []string{"Typed names do not mention people", "mention_identity_link_ids", "mention_none"} {
 			if !strings.Contains(tool.Description, text) {
 				t.Fatalf("tool description missing %q: %s", text, tool.Description)
 			}
 		}
 		props := tool.Parameters["properties"].(map[string]any)
 		none, _ := props["mention_none"].(map[string]any)
-		if none["type"] != "boolean" {
+		if none["type"] != "boolean" || !strings.Contains(none["description"].(string), "untargeted group announcements") {
 			t.Fatalf("tool schema is missing boolean mention_none: %v", none)
 		}
 		found = true

@@ -590,34 +590,26 @@ func agentHardwareMCPTools() []mcpTool {
 	}
 	return []mcpTool{
 		{
-			Name: "hardware_list",
-			Description: "List the hardware resources bound to this Task. Each row carries the hardware and " +
-				"resource ID, name, optional notes, mode, access, read-only state and per-transport health. Passwords, credential " +
-				"references, serial device paths and network configuration are never returned.",
+			Name:        "hardware_list",
+			Description: "List bound hardware, access and transport health. No credentials, device paths or network settings.",
 			InputSchema: object(map[string]any{}),
 		},
 		{
-			Name: "hardware_terminal_read",
-			Description: "Read bounded terminal output for one hardware group bound to this Task. transport " +
-				"is optional (serial or network). The response is capped at 64 KiB; truncated and next_after " +
-				"report whether more output remains. Read-only: no connect, send, login, ADB exec or config.",
+			Name:        "hardware_terminal_read",
+			Description: "Read bound terminal output only (64 KiB cap). Use next_after to continue.",
 			InputSchema: object(map[string]any{
 				"hardware_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 64,
-					"pattern":     "^[a-z0-9][a-z0-9_-]{0,63}$",
-					"description": "Hardware ID from hardware_list.",
+					"pattern": "^[a-z0-9][a-z0-9_-]{0,63}$", "description": "ID from hardware_list.",
 				},
 				"transport": map[string]any{
-					"type": "string", "enum": []string{"serial", "network"},
-					"description": "Optional transport; defaults to the group's configured transport.",
+					"type": "string", "enum": []string{"serial", "network"}, "description": "Defaults to the group's transport.",
 				},
 				"after": map[string]any{
-					"type": "integer", "minimum": 0,
-					"description": "Opaque cursor from a previous next_after; 0 reads the most recent retained output page.",
+					"type": "integer", "minimum": 0, "description": "Use next_after; zero reads latest.",
 				},
 				"limit": map[string]any{
 					"type": "integer", "minimum": 1, "maximum": agentHardwareMCPMaxLimit, "default": agentHardwareMCPDefaultLimit,
-					"description": "Maximum events to read before the 64 KiB response cap.",
 				},
 			}, "hardware_id"),
 		},

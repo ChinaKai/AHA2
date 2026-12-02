@@ -302,35 +302,28 @@ func agentWorkspaceMCPTools() []mcpTool {
 	empty := func() map[string]any { return object(map[string]any{}) }
 	return []mcpTool{
 		{
-			Name: "workspace_list",
-			Description: "Read non-sensitive metadata for the Workspace bound to this Task. Returns only the " +
-				"bound Workspace; root paths, ssh credentials, capabilities and internal addresses are never " +
-				"returned. Available to every Agent.",
+			Name:        "workspace_list",
+			Description: "Read bound Workspace metadata. No root path, SSH secrets, capabilities or internal addresses.",
 			InputSchema: empty(),
 		},
 		{
-			Name: "workspace_process_list",
-			Description: "List status summaries of managed processes started by this Task. Command line, " +
-				"environment values, working directory and output are never returned. Available to every Agent.",
+			Name:        "workspace_process_list",
+			Description: "List this Task's process status. No commands, env, cwd or output.",
 			InputSchema: empty(),
 		},
 		{
-			Name: "workspace_process_get",
-			Description: "Read one managed process status summary by name. The name must match the managed " +
-				"process grammar; a process owned by another Task is reported as not found. Available to every Agent.",
+			Name:        "workspace_process_get",
+			Description: "Read own managed process status by valid name. Foreign processes are reported missing.",
 			InputSchema: object(map[string]any{
 				"name": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 64,
-					"pattern":     "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
-					"description": "Managed process name from workspace_process_list.",
+					"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
 				},
 			}, "name"),
 		},
 		{
-			Name: "workspace_runtime_list",
-			Description: "List runtime option field names and non-secret values available to the current " +
-				"Project. Tokens, keys, environment values and internal addresses are never returned. " +
-				"Available to every Agent.",
+			Name:        "workspace_runtime_list",
+			Description: "List nonsecret Project runtime options. No credentials, env values or internal addresses.",
 			InputSchema: empty(),
 		},
 	}

@@ -485,34 +485,26 @@ func agentBrowserMCPTools() []mcpTool {
 		}
 	}
 	grantID := map[string]any{
-		"type": "string", "minLength": 1, "maxLength": 128,
-		"description": "Opaque grant ID from browser_status.",
+		"type": "string", "minLength": 1, "maxLength": 128, "description": "Grant ID from browser_status.",
 	}
 	return []mcpTool{
 		{
-			Name: "browser_status",
-			Description: "Read the shared-browser leases held by this Task. Returns only the lease status, " +
-				"opaque grant ID, capability list, tab count and expiry. Profile paths, cookies, CDP " +
-				"addresses and credentials are never returned. Available to every Agent.",
+			Name:        "browser_status",
+			Description: "Read this Task's browser grants, capabilities and expiry. No profile data, cookies, CDP or credentials.",
 			InputSchema: object(map[string]any{}),
 		},
 		{
-			Name: "browser_tabs_list",
-			Description: "List the tabs under one active grant. Each row carries an opaque tab ID, title, " +
-				"origin and a URL reduced to scheme://host[:port]/path; userinfo, query and fragment are " +
-				"removed. Page text and input values are never returned.",
+			Name:        "browser_tabs_list",
+			Description: "List tabs in one active grant. URLs omit userinfo, query and fragment. No page content or input values.",
 			InputSchema: object(map[string]any{"grant_id": grantID}, "grant_id"),
 		},
 		{
-			Name: "browser_snapshot",
-			Description: "Read one authorized tab's readable text and at most 200 structured elements " +
-				"(ref/role/name/bounds). Text is truncated to 16000 characters with an explicit flag. " +
-				"Actions, input values, HTML source, cookies and CDP handles are never returned.",
+			Name:        "browser_snapshot",
+			Description: "Read an authorized tab: 16,000 characters and 200 structured elements, with truncation flag. No input values, HTML, cookies or CDP.",
 			InputSchema: object(map[string]any{
 				"grant_id": grantID,
 				"tab_id": map[string]any{
-					"type": "string", "minLength": 1, "maxLength": 128,
-					"description": "Opaque tab ID from browser_tabs_list.",
+					"type": "string", "minLength": 1, "maxLength": 128, "description": "Tab ID from browser_tabs_list.",
 				},
 			}, "grant_id", "tab_id"),
 		},

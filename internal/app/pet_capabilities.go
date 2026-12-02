@@ -6,9 +6,10 @@ import (
 )
 
 type PetCapabilityTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Category    string `json:"category"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Category    string   `json:"category"`
+	Actions     []string `json:"actions,omitempty"`
 }
 
 type PetCapabilitiesView struct {
@@ -30,13 +31,24 @@ func (s *Service) PetCapabilities(ctx context.Context) (PetCapabilitiesView, err
 		Permissions: petPermissionsView(assistant),
 		Tools:       make([]PetCapabilityTool, 0),
 	}
-	for _, tool := range allPetMCPTools() {
-		if !petToolAllowed(assistant, tool.Name) {
+	for _, tool := range advertisedPetMCPTools() {
+		entry := PetCapabilityTool{
+			Name: tool.Name, Description: tool.Description, Category: petCapabilityCategory(tool.Name),
+		}
+		if group := petMCPGroupNamed(tool.Name); group != nil {
+			entry.Category = petCapabilityCategory(group.actions[0].tool)
+			for _, action := range group.actions {
+				if petToolAllowed(assistant, action.tool) {
+					entry.Actions = append(entry.Actions, action.action)
+				}
+			}
+			if len(entry.Actions) == 0 {
+				continue
+			}
+		} else if !petToolAllowed(assistant, tool.Name) {
 			continue
 		}
-		view.Tools = append(view.Tools, PetCapabilityTool{
-			Name: tool.Name, Description: tool.Description, Category: petCapabilityCategory(tool.Name),
-		})
+		view.Tools = append(view.Tools, entry)
 	}
 	view.ToolCount = len(view.Tools)
 	return view, nil

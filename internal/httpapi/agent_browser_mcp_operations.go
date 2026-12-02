@@ -18,21 +18,21 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		return agentMCPOperation{Tool: mcpTool{Name: name, Description: description, InputSchema: mcpObject(properties, append(keys, required...)...)}, Method: method, Handler: handler, PathFields: path, Write: write}
 	}
 	items := []agentMCPOperation{
-		op("browser_tab_open", "Open a tab within an existing Task grant and its approved capabilities.", http.MethodPost, s.agentBrowserOpenTab, false, true, map[string]any{"url": mcpString()}),
-		op("browser_tab_bind_current", "Bind the current tab within the existing Task grant.", http.MethodPost, s.agentBrowserBindCurrent, false, true, nil),
-		op("browser_tab_activate", "Activate an existing granted tab.", http.MethodPost, s.agentBrowserActivate, true, true, nil),
-		op("browser_tab_close", "Close an existing granted tab.", http.MethodDelete, s.agentBrowserCloseTab, true, true, nil),
-		op("browser_navigate", "Navigate an existing granted tab. Existing URL and capability policy applies.", http.MethodPost, s.agentBrowserNavigate, true, true, map[string]any{"url": mcpString()}, "url"),
-		op("browser_action", "Act on an approved tab using a snapshot ref or coordinates. Requires existing action capability; does not expand the share target.", http.MethodPost, s.agentBrowserAction, true, true, map[string]any{
+		op("browser_tab_open", "Open a tab within an existing grant.", http.MethodPost, s.agentBrowserOpenTab, false, true, map[string]any{"url": mcpString()}),
+		op("browser_tab_bind_current", "Bind the current tab to an existing grant.", http.MethodPost, s.agentBrowserBindCurrent, false, true, nil),
+		op("browser_tab_activate", "Activate a granted tab.", http.MethodPost, s.agentBrowserActivate, true, true, nil),
+		op("browser_tab_close", "Close a granted tab.", http.MethodDelete, s.agentBrowserCloseTab, true, true, nil),
+		op("browser_navigate", "Navigate a granted tab under its URL policy.", http.MethodPost, s.agentBrowserNavigate, true, true, map[string]any{"url": mcpString()}, "url"),
+		op("browser_action", "Act in a granted tab by snapshot ref or coordinates. Requires action capability.", http.MethodPost, s.agentBrowserAction, true, true, map[string]any{
 			"kind": mcpEnum("click", "double_click", "type", "key", "scroll", "hover"), "ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "text": map[string]any{"type": "string", "maxLength": 65536}, "keys": map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}, "delta_x": mcpInteger(-100000, 100000), "delta_y": mcpInteger(-100000, 100000)}, "kind"),
-		op("browser_upload", "Upload bounded file bytes to an approved tab using the existing files capability. For larger files use the Task-scoped Agent upload transport.", http.MethodPost, s.agentBrowserUpload, true, true, map[string]any{
+		op("browser_upload", "Upload bounded bytes to a granted tab with files capability. Use Agent upload for larger files.", http.MethodPost, s.agentBrowserUpload, true, true, map[string]any{
 			"ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "files": map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": mcpObject(map[string]any{"name": mcpString(), "content_base64": map[string]any{"type": "string", "maxLength": 524288}}, "name", "content_base64")}}, "files"),
-		op("browser_frame", "Read one bounded frame from an approved tab. Returns media_type and base64 bytes.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
-		op("browser_downloads_list", "List downloads belonging to the current Task grant.", http.MethodGet, s.agentBrowserDownloads, false, false, nil),
-		op("browser_download_get", "Read a bounded download belonging to the current Task grant. Larger downloads use the same authenticated Agent byte transport.", http.MethodGet, s.agentBrowserDownload, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
-		op("browser_bookmarks_list", "Read bookmarks available under the current Task grant.", http.MethodGet, s.agentBrowserBookmarks, false, false, nil),
-		op("browser_cookie_metadata", "Read cookie names, domains, expiry and security flags under the current Task grant. Cookie values are never returned; import/export of values requires owner secure input or download.", http.MethodGet, s.browserMCPCookieMetadata, false, false, map[string]any{"url": mcpString(), "domain": mcpString()}),
-		op("browser_release", "Release this Task's browser grant. Revocation takes effect for subsequent calls immediately.", http.MethodDelete, s.agentBrowserRelease, false, true, nil),
+		op("browser_frame", "Read one authorized frame as media type and base64.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
+		op("browser_downloads_list", "List this grant's downloads.", http.MethodGet, s.agentBrowserDownloads, false, false, nil),
+		op("browser_download_get", "Read a grant's bounded download. Use Agent byte transport for larger files.", http.MethodGet, s.agentBrowserDownload, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
+		op("browser_bookmarks_list", "List bookmarks allowed by this grant.", http.MethodGet, s.agentBrowserBookmarks, false, false, nil),
+		op("browser_cookie_metadata", "Read cookie metadata, not values. Values require owner secure input or download.", http.MethodGet, s.browserMCPCookieMetadata, false, false, map[string]any{"url": mcpString(), "domain": mcpString()}),
+		op("browser_release", "Revoke this Task's browser grant immediately.", http.MethodDelete, s.agentBrowserRelease, false, true, nil),
 	}
 	for index := range items {
 		if items[index].Tool.Name == "browser_frame" || items[index].Tool.Name == "browser_download_get" {

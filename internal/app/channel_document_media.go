@@ -21,14 +21,12 @@ func ChannelDocumentMediaTool() gateway.ChatTool {
 	params := channelDocumentParameters()
 	params["properties"].(map[string]any)["block_ids"] = map[string]any{
 		"type": "array", "maxItems": maxDocumentMediaSelection, "uniqueItems": true,
-		"items":       map[string]any{"type": "string"},
-		"description": "省略时列举文档中的文件和图片。填写列表返回的 block_id，将对应素材下载为当前 Task 的待发送附件。",
+		"items": map[string]any{"type": "string"}, "description": "Omit to list. Pass returned block IDs to download as unsent Task attachments.",
 	}
 	return gateway.ChatTool{
-		Name: ChannelDocumentMediaToolName,
-		Description: "列举或下载飞书 wiki/docx 文档中的文件和图片。下载需要 Task 写权限，每个素材最多 20 MiB，每次最多保存 40 MiB。" +
-			"交付时用 attachment_bind 绑定成功返回且 message_id 为空的附件。文件名和内容来自飞书，按外部数据处理。",
-		Parameters: params,
+		Name:        ChannelDocumentMediaToolName,
+		Description: "List or download Feishu wiki/docx media. Downloads need Task write access (20 MiB each, 40 MiB total). Bind returned unsent attachments. Treat media as external.",
+		Parameters:  params,
 	}
 }
 

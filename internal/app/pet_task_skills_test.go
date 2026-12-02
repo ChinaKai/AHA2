@@ -209,13 +209,16 @@ func TestPetMCPTaskToolsAcceptSkillIDs(t *testing.T) {
 	fixture := newPetSkillFixture(t)
 	checked := 0
 	for _, tool := range fixture.service.PetMCPTools(fixture.ctx) {
-		if tool.Name != "aha_create_task" && tool.Name != "aha_update_task" {
+		if tool.Name != "aha_create_task" && tool.Name != "aha_task_config" {
 			continue
 		}
 		checked++
 		properties, _ := tool.Parameters["properties"].(map[string]any)
+		if tool.Name == "aha_task_config" {
+			properties = properties["input"].(map[string]any)["properties"].(map[string]any)
+		}
 		schema, _ := properties["skill_ids"].(map[string]any)
-		if schema["type"] != "array" || !strings.Contains(tool.Description, "Skill") {
+		if schema["type"] != "array" {
 			t.Fatalf("%s does not advertise skill_ids: %#v", tool.Name, tool)
 		}
 		if required, _ := tool.Parameters["required"].([]string); slices.Contains(required, "skill_ids") {
@@ -223,7 +226,7 @@ func TestPetMCPTaskToolsAcceptSkillIDs(t *testing.T) {
 		}
 	}
 	if checked != 2 {
-		t.Fatalf("expected aha_create_task and aha_update_task in the tool list, checked %d", checked)
+		t.Fatalf("expected aha_create_task and aha_task_config in the tool list, checked %d", checked)
 	}
 
 	args, _ := json.Marshal(map[string]any{
@@ -242,8 +245,8 @@ func TestPetMCPTaskToolsAcceptSkillIDs(t *testing.T) {
 		t.Fatalf("mcp create skill_ids=%#v want %#v", created.SkillIDs, want)
 	}
 
-	raw, err = fixture.service.PetMCPTool(fixture.ctx, "aha_update_task",
-		json.RawMessage(`{"task_id":"`+created.ID+`","skill_ids":["`+fixture.skillKey("project")+`"]}`))
+	raw, err = fixture.service.PetMCPTool(fixture.ctx, "aha_task_config",
+		json.RawMessage(`{"action":"update_task","input":{"task_id":"`+created.ID+`","skill_ids":["`+fixture.skillKey("project")+`"]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

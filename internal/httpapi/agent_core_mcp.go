@@ -496,33 +496,29 @@ func coreMCPTools() []mcpTool {
 	}
 	return []mcpTool{
 		{
-			Name: "inbox_wait",
-			Description: "Read and claim live inbox messages for this Turn. Use after_cursor from the last " +
-				"response. Returns an empty list when the timeout expires. Available to every Agent in this Task.",
+			Name:        "inbox_wait",
+			Description: "Claim this Turn's live inbox. Reuse next_cursor as after_cursor. Timeout returns an empty list.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"after_cursor": map[string]any{
-						"type": "integer", "minimum": 0,
-						"description": "Last processed inbox cursor; defaults to 0.",
+						"type": "integer", "minimum": 0, "description": "Default 0.",
 					},
 					"timeout_seconds": map[string]any{
-						"type": "integer", "minimum": 0, "maximum": 30,
-						"description": "How long to wait, 0-30 seconds; 0 uses the 20 second default.",
+						"type": "integer", "minimum": 0, "maximum": 30, "description": "Default 20 seconds if zero.",
 					},
 				},
 				"required": []string{}, "additionalProperties": false,
 			},
 		},
 		{
-			Name: "task_get",
-			Description: "Read a bounded summary of this Task or another Task in the same Project. " +
-				"Includes the current state card when present. A Task in a different Project is refused. Available to every Agent in this Task.",
+			Name:        "task_get",
+			Description: "Read own or same-project Task metadata and state card.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"task_id": map[string]any{
-						"type": "string", "description": "Target Task ID; defaults to the current Task.",
+						"type": "string", "description": "Defaults to this Task.",
 					},
 				},
 				"required": []string{}, "additionalProperties": false,
@@ -530,13 +526,12 @@ func coreMCPTools() []mcpTool {
 		},
 		{
 			Name:        "task_list",
-			Description: "List recent Task summaries in this Task's Project. Available to every Agent in this Task.",
+			Description: "List recent same-project Task summaries.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"limit": map[string]any{
-						"type": "integer", "minimum": 1, "maximum": 50,
-						"description": "Maximum number of Tasks to return; defaults to 20.",
+						"type": "integer", "minimum": 1, "maximum": 50, "description": "Default 20.",
 					},
 				},
 				"required": []string{}, "additionalProperties": false,
@@ -544,7 +539,7 @@ func coreMCPTools() []mcpTool {
 		},
 		{
 			Name:        "capabilities",
-			Description: "Read this Turn's Agent capability map. Available to every Agent in this Task.",
+			Description: "Read this Turn's capability flags.",
 			InputSchema: map[string]any{
 				"type": "object", "properties": map[string]any{},
 				"required": []string{}, "additionalProperties": false,
@@ -572,46 +567,40 @@ func coreMCPTools() []mcpTool {
 			},
 		},
 		{
-			Name: "progress",
-			Description: "Report one progress message to the Owner. Main Agent only; use it for material " +
-				"state changes, not tool-by-tool narration.",
+			Name:        "progress",
+			Description: "Main reports a material progress update to the owner.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"message": map[string]any{
-						"type": "string", "minLength": 1, "maxLength": 4000,
-						"description": "Progress text, 1 to 4000 characters.",
+						"type": "string", "minLength": 1, "maxLength": 4000, "description": "1-4000 characters.",
 					},
 				},
 				"required": []string{"message"}, "additionalProperties": false,
 			},
 		},
 		{
-			Name: "task_message",
-			Description: "Send an internal message or attachments to another writable Task in the same Project. Main Agent only. " +
-				"The target sees the source as a peer Task. Returns message_id and any new target attachment_ids.",
+			Name:        "task_message",
+			Description: "Main sends text or attachments to another writable Task in this Project as a peer Task. Returns message_id and target attachment_ids.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"target_task_id": map[string]any{
-						"type": "string", "description": "Target Task ID in the same Project.",
+						"type": "string",
 					},
 					"content": map[string]any{
-						"type": "string", "maxLength": 8000,
-						"description": "Message text. Required when sending without attachments.",
+						"type": "string", "maxLength": 8000, "description": "Required without attachments.",
 					},
 					"attachment_ids": map[string]any{
-						"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"},
-						"description": "Attachment IDs in the sending Task, bound or unbound. The server transfers up to 8 files, each at most 200 MiB.",
+						"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"}, "description": "Sender's bound or unbound IDs. Up to 8, 200 MiB each.",
 					},
 				},
 				"required": []string{"target_task_id"}, "additionalProperties": false,
 			},
 		},
 		{
-			Name: "attachment_materialize",
-			Description: "Stream an attachment from this Task to this Agent's scratch on the execution host. " +
-				"Returns only its local path, size, SHA-256 and media type. Does not extract archives or return bytes. Default per-file limit: 64 MiB.",
+			Name:        "attachment_materialize",
+			Description: "Stream a Task attachment to Agent scratch (default cap 64 MiB). Returns path, size, SHA-256 and media type. No extraction or bytes in result.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -621,33 +610,28 @@ func coreMCPTools() []mcpTool {
 			},
 		},
 		{
-			Name: "attachment_upload",
-			Description: "Stream a non-empty regular file (up to 200 MiB) from the current Task workspace. " +
-				"Returns attachment.id and metadata for attachment_bind or channel_reply. Ordinary writable Task Main only.",
+			Name:        "attachment_upload",
+			Description: "Upload a nonempty regular file up to 200 MiB from Task Workspace. Ordinary writable Main only. Use returned ID with attachment_bind or channel_reply.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path": map[string]any{"type": "string", "minLength": 1, "maxLength": workspace.MaxAttachmentUploadPath,
-						"description": "Task workspace-relative file path using forward slashes. Links are rejected."},
+					"path": map[string]any{"type": "string", "minLength": 1, "maxLength": workspace.MaxAttachmentUploadPath, "description": "Workspace-relative, forward slashes. No links."},
 				},
 				"required": []string{"path"}, "additionalProperties": false,
 			},
 		},
 		{
-			Name: "attachment_bind",
-			Description: "Bind already uploaded, unsent attachment IDs to a new attachment message in this " +
-				"Task. Main Agent only.",
+			Name:        "attachment_bind",
+			Description: "Main binds uploaded, unsent IDs to a new message in this Task.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"attachment_ids": map[string]any{
 						"type": "array", "minItems": 1, "maxItems": 8,
-						"items":       map[string]any{"type": "string"},
-						"description": "1 to 8 attachment IDs uploaded for this Task and not yet bound.",
+						"items": map[string]any{"type": "string"}, "description": "1-8 unsent Task attachment IDs.",
 					},
 					"message": map[string]any{
 						"type": "string", "maxLength": 4000,
-						"description": "Optional message to bind with the attachments.",
 					},
 				},
 				"required": []string{"attachment_ids"}, "additionalProperties": false,

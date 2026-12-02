@@ -464,6 +464,11 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"25c0403f4de2ba3b94517cb96c254ed24d10496ac9f77593f8d9e00fd41ad547": true,
 	},
 	"identity.pet-task": {
+		// Previous pet identity builtins with the standalone permissions tool.
+		"3608f4df19c6b923ff92aa20093e061fdc970bf9417e711b247adfe6f2ac9617": true,
+		"c38924a10d8cc0872f9a2670e0d43fb153936cd6c3b7cfc44a2d81e2cd6a6bf1": true,
+		"abc22cb2ae1c44ebfe5f7b6b7e2a88759e189dd6544e7f8f404fdc70d51e5259": true,
+		"b9c760954aaad7cdf68e80eb8464f4527a3e43a29fce9000337155ba67d39eee": true,
 		"a5f90c9f238a5b97a04049c4cda2cc210aacb1a06174c845af8bc707704178bf": true,
 		"0d2e42d11759a7c1cbad9d7a802c2a4b4a00a527b194096e8dee61702ddfaa34": true,
 		"4be52f4650bb255ffb23ed5ab85da4daff075b7dced4f94867fbf27ab49b85ae": true,

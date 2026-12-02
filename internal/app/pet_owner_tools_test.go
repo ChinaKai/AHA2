@@ -24,7 +24,7 @@ func TestPetMCPPermissionsEnforcedAtCallTime(t *testing.T) {
 	for _, tool := range fixture.service.PetMCPTools(fixture.ctx) {
 		names[tool.Name] = true
 	}
-	for _, advertised := range []string{"aha_overview", "aha_task_detail", "aha_create_task", "aha_send_task_message", "aha_create_project"} {
+	for _, advertised := range []string{"aha_overview", "aha_task_detail", "aha_create_task", "aha_send_task_message", "aha_project"} {
 		if !names[advertised] {
 			t.Fatalf("tool %s is not advertised; tools=%v", advertised, names)
 		}
@@ -48,7 +48,7 @@ func TestPetMCPPermissionsEnforcedAtCallTime(t *testing.T) {
 	for _, tool := range fixture.service.PetMCPTools(fixture.ctx) {
 		names[tool.Name] = true
 	}
-	for _, required := range []string{"aha_task_detail", "aha_list_projects", "aha_create_task", "aha_start_task", "aha_create_project", "aha_create_workspace", "aha_send_task_message"} {
+	for _, required := range []string{"aha_task_detail", "aha_project", "aha_create_task", "aha_task_lifecycle", "aha_workspace", "aha_send_task_message"} {
 		if !names[required] {
 			t.Fatalf("missing enabled tool %s: %v", required, names)
 		}

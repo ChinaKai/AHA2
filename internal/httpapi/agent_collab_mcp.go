@@ -296,44 +296,37 @@ func agentCollabMCPTools() []mcpTool {
 		}
 	}
 	actionProperties := map[string]any{
-		"agent_id":   map[string]any{"type": "string", "description": "Agent id, or empty to let the server pick the next free slot."},
-		"title":      map[string]any{"type": "string", "description": "Short display title for the sub-agent."},
-		"assignment": map[string]any{"type": "string", "description": "Self-contained task assignment for the sub-agent."},
-		"required":   map[string]any{"type": "boolean", "description": "Accepted for compatibility with the batches endpoint; the server normalizes every action to required."},
+		"agent_id":   map[string]any{"type": "string", "description": "Empty selects next free slot."},
+		"title":      map[string]any{"type": "string"},
+		"assignment": map[string]any{"type": "string", "description": "Self-contained assignment."},
+		"required":   map[string]any{"type": "boolean", "description": "Legacy field. Every action is required."},
 	}
 	return []mcpTool{
 		{
-			Name: "collab_batch_submit",
-			Description: "Submit one collaboration batch to this Task's sub-agents. Main only, auto " +
-				"collaboration mode only. The existing server-side agent cap, duplicate and permission " +
-				"checks apply; this tool cannot raise them. Available only when auto mode is enabled.",
+			Name:        "collab_batch_submit",
+			Description: "Submit a sub-agent batch. Main in auto mode only. Limits, deduplication and permissions apply.",
 			InputSchema: object(map[string]any{
 				"actions": map[string]any{
 					"type": "array", "minItems": 1, "maxItems": 8,
 					"items": object(actionProperties, "agent_id", "title", "assignment"),
 				},
 				"integration_instructions": map[string]any{
-					"type": "string", "description": "How Main should integrate the sub-agent results.",
+					"type": "string",
 				},
 			}, "actions", "integration_instructions"),
 		},
 		{
-			Name: "collab_batch_wait",
-			Description: "Poll one collaboration batch owned by this Task and Round. Main only. The cursor " +
-				"is monotonic; a timeout returns complete=false instead of an error. Another Task's or " +
-				"unknown batch id is rejected without revealing whether it exists.",
+			Name:        "collab_batch_wait",
+			Description: "Main polls its Task/Round batch. Cursor is monotonic. Timeout returns complete=false. Unknown and foreign batches are refused.",
 			InputSchema: object(map[string]any{
 				"batch_id": map[string]any{
-					"type": "string", "minLength": 1,
-					"description": "Batch id returned by collab_batch_submit.",
+					"type": "string", "minLength": 1, "description": "Use ID from collab_batch_submit.",
 				},
 				"after_cursor": map[string]any{
 					"type": "integer", "minimum": 0, "default": 0,
-					"description": "Only return events after this cursor.",
 				},
 				"timeout_seconds": map[string]any{
 					"type": "integer", "minimum": 0, "maximum": 30, "default": 20,
-					"description": "Long-poll window. A timeout is a normal result.",
 				},
 			}, "batch_id"),
 		},

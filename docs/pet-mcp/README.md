@@ -1,5 +1,7 @@
 # 宠物 MCP 全覆盖实现记录
 
+宠物 Task 的 MCP 聚合入口、调用格式及全部旧名对照见 [Pet MCP tool names and actions](tool-migration.md)。旧名继续支持原参数的直接调用。
+
 完整目标是让宠物有 owner Web 业务操作对应的入口，以及普通 Task 的所有适用能力。当前只完成首批公共门禁、Turn 和硬件实现，整体仍在进行；此目录不能作为完成证明。
 
 基线 `a3ed6cb566680ff079d660685126a2b77a76bad8`，分支 `aha/task_e3d0848747ddc2018605`，工作目录为本 Task 独立 worktree。所有提交保留在此分支，不合并 main、不推送、不部署、不操作生产资源。

@@ -721,17 +721,17 @@ func mailMCPTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "mail_list_accounts",
-			Description: "List mail accounts bound to the current Task. No credential or Secret reference is returned.",
+			Description: "List Task-bound accounts without credentials or secret references.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		},
 		{
 			Name:        "mail_list_templates",
-			Description: "List active mail templates visible to the current Task (global plus its Project). Returns lightweight metadata including mode, description and version; call mail_template_detail for content.",
+			Description: "List active global and Project templates. Use mail_template_detail for content.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		},
 		{
 			Name:        "mail_template_detail",
-			Description: "Return a visible template's subject, body_text, body_html, description, mode, version and scope. In guide mode the subject/body are literal reference examples and description is the filling instruction/checklist; the caller must write the final subject/body and must not substitute {{...}}.",
+			Description: "Read a visible template. Guide mode provides sample subject/body and instructions. Write final content without variable substitution.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -743,15 +743,15 @@ func mailMCPTools() []mcpTool {
 		},
 		{
 			Name:        "mail_preview",
-			Description: "Render and validate a mail draft without creating a message. Provide template_id, or omit it and provide subject plus body_text/body_html. A guide-mode template requires caller subject/body and treats its own content as reference only; its example is never used as a fallback. Every send still requires Owner approval.",
+			Description: "Validate a draft without sending. Direct/guide needs final subject and text or HTML. Only render mode substitutes template variables.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"account_id":         map[string]any{"type": "string"},
-					"template_id":        map[string]any{"type": "string", "description": "Optional reference template. A guide-mode template requires caller subject and at least one of body_text/body_html; a render-mode template substitutes variables as before."},
-					"subject":            map[string]any{"type": "string", "description": "Final subject. Required when template_id is empty or the referenced template is guide mode; never substituted."},
-					"body_text":          map[string]any{"type": "string", "description": "Final plain-text body. Used for direct send and guide mode; render mode derives text from HTML when empty."},
-					"body_html":          map[string]any{"type": "string", "description": "Final HTML body, sanitized by the same pipeline as templates. Used for direct send and guide mode."},
+					"template_id":        map[string]any{"type": "string"},
+					"subject":            map[string]any{"type": "string"},
+					"body_text":          map[string]any{"type": "string", "description": "Render derives text from HTML if empty."},
+					"body_html":          map[string]any{"type": "string", "description": "Sanitized HTML."},
 					"to":                 map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"cc":                 map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"variables":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
@@ -764,15 +764,15 @@ func mailMCPTools() []mcpTool {
 		},
 		{
 			Name:        "mail_send",
-			Description: "Create a mail message that is always pending Owner approval. Provide template_id, or omit it and provide subject plus body_text/body_html. A guide-mode template requires caller subject/body; its example is never sent as a fallback. Reusing the idempotency key returns the original message.",
+			Description: "Queue mail for owner approval. Direct/guide needs final subject and text or HTML. Guide examples never fill missing content. Same idempotency key returns the original message.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"account_id":         map[string]any{"type": "string"},
-					"template_id":        map[string]any{"type": "string", "description": "Optional reference template recorded on the message. A guide-mode template requires caller subject and at least one of body_text/body_html; a render-mode template substitutes variables as before."},
-					"subject":            map[string]any{"type": "string", "description": "Final subject. Required when template_id is empty or the referenced template is guide mode; never substituted."},
-					"body_text":          map[string]any{"type": "string", "description": "Final plain-text body. Used for direct send and guide mode; render mode derives text from HTML when empty."},
-					"body_html":          map[string]any{"type": "string", "description": "Final HTML body, sanitized by the same pipeline as templates. Used for direct send and guide mode."},
+					"template_id":        map[string]any{"type": "string"},
+					"subject":            map[string]any{"type": "string"},
+					"body_text":          map[string]any{"type": "string", "description": "Render derives text from HTML if empty."},
+					"body_html":          map[string]any{"type": "string", "description": "Sanitized HTML."},
 					"to":                 map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"cc":                 map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"variables":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
@@ -786,7 +786,7 @@ func mailMCPTools() []mcpTool {
 		},
 		{
 			Name:        "mail_get_status",
-			Description: "Read approval and delivery status for a message created by the current Task. Raw SMTP transcripts are never returned.",
+			Description: "Read approval and delivery status of this Task's mail. No SMTP transcript.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

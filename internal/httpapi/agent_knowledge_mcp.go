@@ -411,107 +411,84 @@ func knowledgeMCPTools() []mcpTool {
 	empty := func() map[string]any { return object(map[string]any{}) }
 	return []mcpTool{
 		{
-			Name: "knowledge_list",
-			Description: "List knowledge metadata for the current Project plus the global library. " +
-				"Never returns another Project or a body; use knowledge_get for content. Available to every Agent.",
+			Name:        "knowledge_list",
+			Description: "List current Project and global knowledge metadata. Read bodies with knowledge_get.",
 			InputSchema: object(map[string]any{
 				"query": map[string]any{
-					"type": "string", "maxLength": 500,
-					"description": "Case-insensitive title/body filter.",
+					"type": "string", "maxLength": 500, "description": "Case-insensitive title/body.",
 				},
 				"type": map[string]any{
 					"type": "string", "maxLength": 100,
-					"description": "Exact knowledge type filter.",
 				},
 				"limit": map[string]any{
-					"type": "integer", "minimum": 0, "maximum": 100,
-					"description": "Page size, 1-100; defaults to 50.",
+					"type": "integer", "minimum": 0, "maximum": 100, "description": "Default 50.",
 				},
 				"offset": map[string]any{
-					"type": "integer", "minimum": 0, "maximum": 10000,
-					"description": "Page offset; defaults to 0.",
+					"type": "integer", "minimum": 0, "maximum": 10000, "description": "Default 0.",
 				},
 			}),
 		},
 		{
-			Name: "knowledge_get",
-			Description: "Read one knowledge entry from this Task's readable Project/global range and report " +
-				"whether it came from the vault or the legacy store. A cross-Project ID is reported as not found.",
+			Name:        "knowledge_get",
+			Description: "Read a Project/global entry and its source. Foreign entries are reported missing.",
 			InputSchema: object(map[string]any{
 				"id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 200,
-					"description": "Knowledge entry ID from knowledge_list.",
 				},
 			}, "id"),
 		},
 		{
-			Name: "knowledge_guide",
-			Description: "Read the static knowledge guide. The response omits internal filesystem paths " +
-				"and credentials. Available to every Agent.",
+			Name:        "knowledge_guide",
+			Description: "Read the knowledge guide without internal paths or credentials.",
 			InputSchema: empty(),
 		},
 		{
-			Name: "skill_list",
-			Description: "List metadata for Skills selected on this Task. Package files, vault keys and " +
-				"internal paths are never returned. Available to every Agent.",
+			Name:        "skill_list",
+			Description: "List selected Skill metadata. No package files, vault keys or paths.",
 			InputSchema: empty(),
 		},
 		{
-			Name: "skill_get",
-			Description: "Read one selected Skill's instructions. Read-only; package files, vault keys and " +
-				"internal paths are never returned. Available to every Agent.",
+			Name:        "skill_get",
+			Description: "Read one selected Skill's instructions. No package files, vault keys or paths.",
 			InputSchema: object(map[string]any{
 				"skill_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 300,
-					"description": "Skill ID from skill_list.",
 				},
 			}, "skill_id"),
 		},
 		{
-			Name: "knowledge_submit",
-			Description: "Create or revise a knowledge candidate in the current Project. Main Agent only. " +
-				"Create requires scope=project, type, title, summary, body and search_query or duplicate_ack. " +
-				"Revise requires entry_id and the fresh base_revision; a stale base is a conflict, never an " +
-				"overwrite. Global scope, publish, delete and review are not available. A legacy source result " +
-				"reports the real review state: proposal=true only while a proposal is pending.",
+			Name:        "knowledge_submit",
+			Description: "Main creates or revises Project knowledge. Create needs project scope, type, title, summary, body and search_query or duplicate_ack. Revise needs entry_id and fresh base_revision. proposal=true means pending review.",
 			InputSchema: object(map[string]any{
 				"mode": map[string]any{
-					"type": "string", "enum": []string{"create", "revise"},
-					"description": "Write mode; defaults to create.",
+					"type": "string", "enum": []string{"create", "revise"}, "description": "Default create.",
 				},
 				"scope": map[string]any{
-					"type": "string", "enum": []string{"project"},
-					"description": "Project scope only. Required for create.",
+					"type": "string", "enum": []string{"project"}, "description": "Required for create.",
 				},
 				"entry_id": map[string]any{
-					"type": "string", "maxLength": 200,
-					"description": "Existing entry ID for revise.",
+					"type": "string", "maxLength": 200, "description": "Required for revise.",
 				},
 				"base_revision": map[string]any{
-					"type": "integer", "minimum": 0,
-					"description": "Revision read from knowledge_get for revise.",
+					"type": "integer", "minimum": 0, "description": "Revise: use revision from knowledge_get.",
 				},
 				"type": map[string]any{
-					"type": "string", "maxLength": 100,
-					"description": "Knowledge type, e.g. practice or diagnostic.",
+					"type": "string", "maxLength": 100, "description": "E.g. practice or diagnostic.",
 				},
 				"title":   map[string]any{"type": "string", "maxLength": 300},
 				"summary": map[string]any{"type": "string", "maxLength": 600},
 				"body":    map[string]any{"type": "string", "maxLength": 20000},
 				"search_query": map[string]any{
-					"type": "string", "maxLength": 200,
-					"description": "Duplicate search performed before a create.",
+					"type": "string", "maxLength": 200, "description": "Duplicate search query.",
 				},
 				"duplicate_ack": map[string]any{
-					"type":        "boolean",
-					"description": "True when the Agent searched and found no duplicate.",
+					"type": "boolean", "description": "True after a duplicate search found none.",
 				},
 			}),
 		},
 		{
-			Name: "knowledge_feedback",
-			Description: "Record helped, stale or wrong feedback for a knowledge entry in this Task's " +
-				"readable range. Main Agent only. Feedback never rewrites the entry body.",
+			Name:        "knowledge_feedback",
+			Description: "Main records helped, stale or wrong for a readable entry. Keeps its body.",
 			InputSchema: object(map[string]any{
 				"entry_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 200,

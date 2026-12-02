@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -9,6 +10,22 @@ import (
 // tool in the reported pet session. Leave about 7% headroom in that case.
 // The effective cutoff can shift with the registered tool set.
 const agyMCPToolBudgetBytes = 1600
+
+func agyCachedMCPToolBytes(t *testing.T, tool mcpTool) int {
+	t.Helper()
+	// agy caches compact UTF-8 JSON with inputSchema renamed to parameters.
+	// Field order and Go's HTML escaping match the observed cache files.
+	cached := struct {
+		Name        string         `json:"name"`
+		Description string         `json:"description"`
+		Parameters  map[string]any `json:"parameters"`
+	}{tool.Name, tool.Description, tool.InputSchema}
+	data, err := json.Marshal(cached)
+	if err != nil {
+		t.Fatalf("%s: serialize tool: %v", tool.Name, err)
+	}
+	return len(data)
+}
 
 func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 	expected := map[string]struct {
@@ -24,9 +41,9 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_mail":      {6, []string{"mail_send"}},
 		"aha2_channel":   {7, []string{"channel_reply"}},
 		"aha2_collab":    {2, []string{"collab_batch_submit"}},
-		"aha2_pet": {119, []string{
-			"aha_capabilities", "aha_create_task", "aha_update_task_agent",
-			"aha_create_hardware_resource", "aha_update_hardware_resource",
+		"aha2_pet": {55, []string{
+			"aha_capabilities", "aha_create_task", "aha_task_config",
+			"aha_hardware_resource", "aha_request_code_review",
 			"aha_pet_work_state", "aha_takeover_remote_task",
 		}},
 	}
@@ -47,21 +64,8 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 				}
 				names[tool.Name] = true
 
-				// agy 1.5.21 caches the tools/list object as compact UTF-8
-				// JSON with inputSchema renamed to parameters. Field order
-				// and Go's HTML escaping match the observed cache files.
-				cached := struct {
-					Name        string         `json:"name"`
-					Description string         `json:"description"`
-					Parameters  map[string]any `json:"parameters"`
-				}{tool.Name, tool.Description, tool.InputSchema}
-				data, err := json.Marshal(cached)
-				if err != nil {
-					t.Errorf("%s: serialize tool: %v", tool.Name, err)
-					continue
-				}
-				if len(data) > agyMCPToolBudgetBytes {
-					t.Errorf("%s: %d UTF-8 bytes, budget %d", tool.Name, len(data), agyMCPToolBudgetBytes)
+				if size := agyCachedMCPToolBytes(t, tool); size > agyMCPToolBudgetBytes {
+					t.Errorf("%s: %d UTF-8 bytes, budget %d", tool.Name, size, agyMCPToolBudgetBytes)
 				}
 			}
 			for _, name := range want.required {
@@ -71,4 +75,56 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Budget the whole active, writable pet tool set, including the optional
+// browser and mail domains and Feishu topic revocation in the heaviest case.
+// Keep headroom against the observed 139 tools and 61,057 cache bytes, whose
+// estimated load is 100,672 B including the per-tool summary. These limits are
+// regression limits; ACP measures its own budget in tokens.
+func TestPetAgyMCPScenarioBudgets(t *testing.T) {
+	const estimatedSummaryBytes = 285
+	catalog := builtinMCPTools()
+	for _, scenario := range []struct {
+		name                       string
+		maximal                    bool
+		tools, schema, withSummary int
+	}{
+		{"five_servers", false, 84, 49_000, 72_000},
+		{"full_resources", true, 106, 58_000, 87_000},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			count, schema := 0, 0
+			for _, tools := range petAgyMCPScenario(catalog, scenario.maximal) {
+				count += len(tools)
+				for _, tool := range tools {
+					schema += agyCachedMCPToolBytes(t, tool)
+				}
+			}
+			load := schema + count*estimatedSummaryBytes
+			t.Logf("%d tools, %d B schema, %d B including estimated summaries", count, schema, load)
+			if count > scenario.tools || schema > scenario.schema || load > scenario.withSummary {
+				t.Errorf("budget exceeded; limits: %d tools, %d B schema, %d B including estimated summaries",
+					scenario.tools, scenario.schema, scenario.withSummary)
+			}
+		})
+	}
+}
+
+func petAgyMCPScenario(catalog map[string][]mcpTool, maximal bool) map[string][]mcpTool {
+	servers := map[string][]mcpTool{
+		"aha2_pet":      catalog["aha2_pet"],
+		"aha2_desktop":  catalog["aha2_desktop"],
+		"aha2_hardware": catalog["aha2_hardware"],
+		"aha2_core": slices.DeleteFunc(slices.Clone(catalog["aha2_core"]), func(tool mcpTool) bool {
+			return tool.Name == "task_message" || tool.Name == "attachment_upload"
+		}),
+		"aha2_channel": channelRoutingMCPTools(),
+	}
+	if maximal {
+		servers["aha2_channel"] = append(servers["aha2_channel"], channelTopicWakeMCPTool())
+		servers["aha2_browser"] = catalog["aha2_browser"]
+		servers["aha2_mail"] = catalog["aha2_mail"]
+	}
+	return servers
 }

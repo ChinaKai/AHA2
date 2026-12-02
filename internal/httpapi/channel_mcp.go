@@ -111,33 +111,24 @@ func channelDocumentMCPTools() []mcpTool {
 func channelRoutingMCPTools() []mcpTool {
 	return []mcpTool{
 		{
-			Name: "channel_reply",
-			Description: "Reply to a channel message delivered to this Turn. " +
-				"The message is delivered immediately: call this once at the end with the final answer, " +
-				"not for progress, planning, or tool-failure narration. " +
-				"For a live inbox message, pass its receipt. In a group the reply quotes the " +
-				"original message and @-mentions its sender for you; typing @name in the text mentions nobody.",
+			Name:        "channel_reply",
+			Description: "Reply once at completion to this Turn's routed message. Pass the receipt for live inbox messages. Group replies quote and mention the sender automatically.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"message": map[string]any{
-						"type":        "string",
-						"description": "Reply text, 1 to 4000 characters, suitable for chat rendering.",
+						"type": "string", "description": "1-4000 characters.",
 					},
 					"inbound_receipt_id": map[string]any{
-						"type":        "string",
-						"description": "Optional receipt override. Defaults to the current Turn's routed message.",
+						"type": "string", "description": "Defaults to the Turn's routed receipt.",
 					},
 					"attachment_ids": map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "string"},
-						"description": "Optional attachment IDs uploaded during this Turn.",
+						"type":  "array",
+						"items": map[string]any{"type": "string"}, "description": "IDs uploaded this Turn.",
 					},
 					"mention_identity_link_ids": map[string]any{
 						"type":  "array",
-						"items": map[string]any{"type": "string"},
-						"description": "Group only: identity_link_id values from channel_contacts for people to @ " +
-							"besides the sender. Use it only when that person must act. Do not also type @name in the message.",
+						"items": map[string]any{"type": "string"}, "description": "Group only: IDs from channel_contacts for additional people who must act. Omit typed @names.",
 					},
 				},
 				"required":             []string{"message"},
@@ -145,33 +136,26 @@ func channelRoutingMCPTools() []mcpTool {
 			},
 		},
 		{
-			Name: "channel_request_permission",
-			Description: "Create an Owner permission request before a sensitive action requested by a " +
-				"non-Owner group participant. The request stays pending until the Owner approves or rejects it. " +
-				"The confirmation card is sent to the channel Owner. Perform the action only after approval.",
+			Name:        "channel_request_permission",
+			Description: "Ask the channel owner to approve a non-owner group participant's sensitive request. Wait for approval before acting.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"inbound_receipt_id": map[string]any{
-						"type":        "string",
-						"description": "Pass the receipt of the live inbox message that requested the action.",
+						"type": "string", "description": "Receipt of the requesting message.",
 					},
 					"action": map[string]any{
-						"type":        "string",
-						"description": "Concrete action that needs Owner permission, 1 to 800 characters.",
+						"type": "string", "description": "1-800 characters.",
 					},
 					"scope": map[string]any{
-						"type":        "string",
-						"description": "Exact files, commands, branch, environment, or data the action may touch.",
+						"type": "string", "description": "Exact affected files, commands, branch, environment or data.",
 					},
 					"reason": map[string]any{
-						"type":        "string",
-						"description": "Why the group participant is asking for this action.",
+						"type": "string",
 					},
 					"risk": map[string]any{
-						"type":        "string",
-						"enum":        []string{"low", "medium", "high"},
-						"description": "Risk level; defaults to high.",
+						"type": "string",
+						"enum": []string{"low", "medium", "high"}, "description": "Default: high.",
 					},
 				},
 				"required":             []string{"action", "reason"},
@@ -179,19 +163,16 @@ func channelRoutingMCPTools() []mcpTool {
 			},
 		},
 		{
-			Name: "channel_reply_decision",
-			Description: "Close replies for this Feishu group topic in this Turn, or for the selected private-chat receipt. " +
-				"Send any needed replies first. The reason appears on the AHA Web status card.",
+			Name:        "channel_reply_decision",
+			Description: "End replies for this Turn's Feishu topic or private receipt. Reply first if needed. Reason appears on the status card.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"reason": map[string]any{
-						"type":        "string",
-						"description": "Why this message needs no reply, 1 to 300 characters.",
+						"type": "string", "description": "1-300 characters.",
 					},
 					"inbound_receipt_id": map[string]any{
-						"type":        "string",
-						"description": "Optional receipt override. Defaults to the current Turn's routed message.",
+						"type": "string", "description": "Defaults to the Turn's routed receipt.",
 					},
 				},
 				"required":             []string{"reason"},
@@ -199,9 +180,8 @@ func channelRoutingMCPTools() []mcpTool {
 			},
 		},
 		{
-			Name: "channel_contacts",
-			Description: "List the people in this Task's group who can be @-mentioned, with the " +
-				"identity_link_id to pass in channel_reply mention_identity_link_ids. Group task routes only.",
+			Name:        "channel_contacts",
+			Description: "List mentionable contacts for this Task's group route. Use their identity_link_id with channel_reply.",
 			InputSchema: map[string]any{
 				"type": "object", "properties": map[string]any{},
 				"required": []string{}, "additionalProperties": false,
@@ -212,17 +192,15 @@ func channelRoutingMCPTools() []mcpTool {
 
 func channelTopicWakeMCPTool() mcpTool {
 	return mcpTool{
-		Name: "channel_revoke_topic_wake",
-		Description: "After the issue is resolved, require a new @mention to wake this Feishu topic. " +
-			"Use the current topic's chat_id and thread_id from channel-context.json. Only receipts delivered to this Turn are accepted.",
+		Name:        "channel_revoke_topic_wake",
+		Description: "Require a new @mention for the resolved Feishu topic. Use chat_id/thread_id from channel-context.json and this Turn's receipt.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"chat_id":   map[string]any{"type": "string"},
-				"thread_id": map[string]any{"type": "string"},
-				"inbound_receipt_id": map[string]any{"type": "string",
-					"description": "Defaults to the latest receipt for this topic delivered to the current Turn. After restoration, use a newer receipt."},
-				"reason": map[string]any{"type": "string", "maxLength": 300},
+				"chat_id":            map[string]any{"type": "string"},
+				"thread_id":          map[string]any{"type": "string"},
+				"inbound_receipt_id": map[string]any{"type": "string", "description": "Defaults to latest topic receipt this Turn. After restoration, pass a newer one."},
+				"reason":             map[string]any{"type": "string", "maxLength": 300},
 			},
 			"required": []string{"chat_id", "thread_id"}, "additionalProperties": false,
 		},

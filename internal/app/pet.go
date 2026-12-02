@@ -1170,7 +1170,7 @@ func (s *Service) ControlOwnerPet(ctx context.Context, input PetControlRequest) 
 func (s *Service) PetMCPTools(ctx context.Context) []gateway.ChatTool {
 	// Tools are always advertised so a permission change takes effect without a
 	// backend-session reset; PetMCPTool enforces the switch on every call.
-	return allPetMCPTools()
+	return advertisedPetMCPTools()
 }
 
 func allPetMCPTools() []gateway.ChatTool {
@@ -1241,86 +1241,81 @@ func isAhaPetTool(name string) bool {
 func ahaPetTools() []gateway.ChatTool {
 	return []gateway.ChatTool{
 		ChannelDocumentTool(),
-		{Name: "aha_overview", Description: "只读查看 AHA2 项目、任务、渠道的汇总和需要关注的任务", Parameters: map[string]any{
+		{Name: "aha_overview", Description: "Summarize AHA projects, Tasks, channels and items needing attention.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_pet_work_state", Description: "开工前查巡检、open_tasks、审批和知识同步。ignored_tasks 仅按 owner 指示处理。" +
-			"截断时用 task_id、turn_id 和 offset=next_offset 调 aha_task_turns。", Parameters: map[string]any{
+		{Name: "aha_pet_work_state", Description: "Read pet work state, inspection, open Tasks, approvals and agenda. Call on wake.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"history_limit": map[string]any{
-					"type": "integer", "minimum": 0, "maximum": 50,
-					"description": "审批和动态各自上限，默认 8，0 不返回。",
+					"type": "integer", "minimum": 0, "maximum": 50, "description": "Per-list history limit. Default 8, zero omits it.",
 				},
 				"include_turn_results": map[string]any{
-					"type":        "boolean",
-					"description": "默认 false。true 返回 last_turn_result。",
+					"type": "boolean", "description": "Include last_turn_result.",
 				},
 				"turn_result_chars": map[string]any{
-					"type": "integer", "minimum": 0, "maximum": 20000,
-					"description": "结果预览按 Unicode 码点计，0 表示不限。",
+					"type": "integer", "minimum": 0, "maximum": 20000, "description": "Code points per result. Zero is unlimited.",
 				},
 			},
 		}},
-		{Name: "aha_ack_knowledge_sync_notification", Description: "把已看过的知识库自动同步通知标记为已处理（只改通知状态，不会恢复自动同步，也不解决 Git 分叉）；真正修复后仍需手动 pull/push/sync 或等自动同步成功", Parameters: map[string]any{
+		{Name: "aha_ack_knowledge_sync_notification", Description: "Acknowledge sync notices without repairing or resuming sync.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"ids": map[string]any{
-					"type": "array", "minItems": 1, "items": map[string]any{"type": "string"},
-					"description": "aha_pet_work_state 返回的 notifications[].id",
+					"type": "array", "minItems": 1, "items": map[string]any{"type": "string"}, "description": "IDs from aha_pet_work_state.notifications.",
 				},
 			}, "required": []string{"ids"},
 		}},
-		{Name: "aha_recover_knowledge_sync", Description: "在确认 Git 分叉或阻塞已经处理完后，清除知识库自动同步的暂停状态并唤醒下一次同步；不会开启已关闭的自动同步，不执行 Git 操作，也不会直接关闭通知（只有真正同步成功后通知才关闭）。未暂停时返回 no-op 和当前状态", Parameters: map[string]any{
+		{Name: "aha_recover_knowledge_sync", Description: "Resume paused auto-sync after repair. Does not run Git, enable sync or clear notices.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_pet_permissions", Description: "只读查看当前宠物权限开关", Parameters: map[string]any{
+		{Name: "aha_pet_permissions", Description: "Read the pet permission switches.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_capabilities", Description: "按当前权限返回可用工具目录；需要知道有哪些命令时调用，不要凭记忆猜", Parameters: map[string]any{
+		{Name: "aha_capabilities", Description: "List allowed tools, actions and live pet permissions.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_request_permission_change", Description: "提交权限变更审批；owner 批准后才生效，宠物不能自行改权限", Parameters: map[string]any{
+		{Name: "aha_request_permission_change", Description: "Request owner approval to change a pet permission. Never self-grants.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"permission": map[string]any{"type": "string", "enum": []string{
 					"view_tasks", "create_tasks", "create_workspaces", "message_tasks",
 					"manage_models", "manage_knowledge", "manage_channels", "manage_system",
 				}},
 				"enabled": map[string]any{"type": "boolean"},
-				"reason":  map[string]any{"type": "string", "description": "为什么需要这项权限；必填"},
+				"reason":  map[string]any{"type": "string"},
 			}, "required": []string{"permission", "enabled", "reason"},
 		}},
-		{Name: "aha_task_detail", Description: "只读查看 Task 状态、目标、状态卡和最近一次 Turn 的错误/结果。传 turn_id 可固定读取指定 Turn（last_turn_status、last_error、last_result 对应该 Turn）。默认保留 2000 码点的结果预览，传 offset 或 limit 读取原文片段。truncated 表示还有内容可读，total_chars、offset、next_offset 均按 Unicode 码点计算。续读传 task_id、返回的 turn_id 和 offset=next_offset；offset 大于等于 total_chars 时返回空字符串。", Parameters: map[string]any{
+		{Name: "aha_task_detail", Description: "Read a Task, state card and latest or selected Turn result. Continue by turn_id and offset=next_offset. Counts are Unicode code points.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
-				"turn_id": map[string]any{"type": "string", "description": "指定 Turn ID，缺省读取最近一次"},
-				"offset":  map[string]any{"type": "integer", "minimum": 0, "description": "原文片段起点，默认 0"},
-				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": petTaskDetailResultLimit, "description": "原文片段最大码点数，默认 2000"},
+				"turn_id": map[string]any{"type": "string", "description": "Default: latest Turn."},
+				"offset":  map[string]any{"type": "integer", "minimum": 0, "description": "Code-point offset. Default 0."},
+				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": petTaskDetailResultLimit, "description": "Code points. Default 2000."},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_list_projects", Description: "只读列出项目和 Workspace，用于选择创建 Task 的位置", Parameters: map[string]any{
+		{Name: "aha_list_projects", Description: "List projects and their Workspaces.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_list_remote_tasks", Description: "只读列出其他设备的 Task 镜像，可接管到本机", Parameters: map[string]any{
+		{Name: "aha_list_remote_tasks", Description: "List read-only remote Task mirrors.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"project_id": map[string]any{"type": "string"},
 			},
 		}},
-		{Name: "aha_list_knowledge", Description: "只读列出知识条目和待审知识候选；scope 为 project 时需要 project_id", Parameters: map[string]any{
+		{Name: "aha_list_knowledge", Description: "List project/global knowledge.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"scope":      map[string]any{"type": "string", "enum": []string{"project", "global"}},
 				"project_id": map[string]any{"type": "string"},
 				"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
 			},
 		}},
-		{Name: "aha_knowledge_detail", Description: "只读查看知识条目正文", Parameters: map[string]any{
+		{Name: "aha_knowledge_detail", Description: "Read one knowledge entry.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"knowledge_id": map[string]any{"type": "string"}}, "required": []string{"knowledge_id"},
 		}},
-		{Name: "aha_submit_knowledge", Description: "提交知识候选或修订；scope 可为 project 或 global，是否直接发布取决于知识审核设置，自动审核开启时会直接发布", Parameters: map[string]any{
+		{Name: "aha_submit_knowledge", Description: "Submit knowledge candidates for owner review.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"scope":      map[string]any{"type": "string", "enum": []string{"project", "global"}},
-				"project_id": map[string]any{"type": "string", "description": "scope=project 时必填"},
+				"project_id": map[string]any{"type": "string", "description": "Required for project scope."},
 				"candidates": map[string]any{"type": "array", "items": map[string]any{
 					"type": "object", "properties": map[string]any{
-						"entry_id":        map[string]any{"type": "string", "description": "可选；修订已有条目时提供"},
+						"entry_id":        map[string]any{"type": "string", "description": "Set to revise an entry."},
 						"base_revision":   map[string]any{"type": "integer"},
 						"parent_id":       map[string]any{"type": "string"},
 						"slug":            map[string]any{"type": "string"},
@@ -1331,36 +1326,35 @@ func ahaPetTools() []gateway.ChatTool {
 						"body":            map[string]any{"type": "string"},
 						"confidence":      map[string]any{"type": "number", "minimum": 0, "maximum": 1},
 						"product_line_id": map[string]any{"type": "string"},
-						"reason":          map[string]any{"type": "string", "description": "为什么提交或修订这条知识"},
+						"reason":          map[string]any{"type": "string"},
 					}, "required": []string{"title", "body"},
 				}},
 			}, "required": []string{"candidates"},
 		}},
-		{Name: "aha_list_skills", Description: "只读列出 Skill；不返回包内文件内容", Parameters: map[string]any{
+		{Name: "aha_list_skills", Description: "List project/global Skills.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"scope":      map[string]any{"type": "string", "enum": []string{"project", "global"}},
 				"project_id": map[string]any{"type": "string"},
 				"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
 			},
 		}},
-		{Name: "aha_skill_detail", Description: "只读查看 Skill 说明和文件名；include_files=true 时同时返回包内文本文件的内容", Parameters: map[string]any{
+		{Name: "aha_skill_detail", Description: "Read a Skill and optionally its files.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"skill_id":      map[string]any{"type": "string"},
-				"include_files": map[string]any{"type": "boolean", "description": "要修改包内文件前先读取它们"},
+				"include_files": map[string]any{"type": "boolean", "description": "Read files before editing them."},
 			}, "required": []string{"skill_id"},
 		}},
-		{Name: "aha_create_skill", Description: "创建 Skill：默认项目级（需 project_id）；scope=global 创建对所有项目生效的全局 Skill", Parameters: map[string]any{
+		{Name: "aha_create_skill", Description: "Create a project/global Skill; supplied files must include SKILL.md.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"scope":        map[string]any{"type": "string", "enum": []string{"project", "global"}},
-				"project_id":   map[string]any{"type": "string", "description": "项目级 Skill 必填"},
+				"project_id":   map[string]any{"type": "string", "description": "Required for project scope."},
 				"name":         map[string]any{"type": "string"},
 				"description":  map[string]any{"type": "string"},
 				"instructions": map[string]any{"type": "string"},
 				"status":       map[string]any{"type": "string", "enum": []string{"active", "draft", "disabled"}},
 				"enabled":      map[string]any{"type": "boolean"},
 				"files": map[string]any{
-					"type":        "array",
-					"description": "完整的包文件列表（必须包含 SKILL.md）；传了就整体替换包内文本文件，不传则只改 SKILL.md 的字段、其余文件保持不变",
+					"type": "array", "description": "Full package including SKILL.md. Omit to keep other files.",
 					"items": map[string]any{
 						"type": "object", "properties": map[string]any{
 							"path":    map[string]any{"type": "string"},
@@ -1370,7 +1364,7 @@ func ahaPetTools() []gateway.ChatTool {
 				},
 			}, "required": []string{"name", "instructions"},
 		}},
-		{Name: "aha_update_skill", Description: "修改项目级或全局 Skill；未提供的字段保持不变。归档（archive）Skill 只读", Parameters: map[string]any{
+		{Name: "aha_update_skill", Description: "Update a Skill; supplied files replace its package.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"skill_id":     map[string]any{"type": "string"},
 				"name":         map[string]any{"type": "string"},
@@ -1379,8 +1373,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"status":       map[string]any{"type": "string", "enum": []string{"active", "draft", "disabled"}},
 				"enabled":      map[string]any{"type": "boolean"},
 				"files": map[string]any{
-					"type":        "array",
-					"description": "完整的包文件列表（必须包含 SKILL.md）；传了就整体替换包内文本文件，不传则只改 SKILL.md 的字段、其余文件保持不变",
+					"type": "array", "description": "Full package including SKILL.md. Omit to keep other files.",
 					"items": map[string]any{
 						"type": "object", "properties": map[string]any{
 							"path":    map[string]any{"type": "string"},
@@ -1390,91 +1383,91 @@ func ahaPetTools() []gateway.ChatTool {
 				},
 			}, "required": []string{"skill_id"},
 		}},
-		{Name: "aha_delete_skill", Description: "提交删除项目级或全局 Skill 的审批；owner 批准后才删除", Parameters: map[string]any{
+		{Name: "aha_delete_skill", Description: "Request owner approval to delete a Skill.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"skill_id": map[string]any{"type": "string"},
-				"reason":   map[string]any{"type": "string", "description": "为什么需要删除；必填"},
+				"reason":   map[string]any{"type": "string"},
 			}, "required": []string{"skill_id", "reason"},
 		}},
-		{Name: "aha_delete_knowledge", Description: "提交删除知识条目审批（支持 project/global）；owner 批准后才删除，空 AHA1 目录会自动清理", Parameters: map[string]any{
+		{Name: "aha_delete_knowledge", Description: "Request owner approval to delete knowledge.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"knowledge_id": map[string]any{"type": "string"},
-				"reason":       map[string]any{"type": "string", "description": "为什么需要删除；必填"},
+				"reason":       map[string]any{"type": "string"},
 			}, "required": []string{"knowledge_id", "reason"},
 		}},
-		{Name: "aha_list_prompt_templates", Description: "只读列出 Prompt 模板元数据", Parameters: map[string]any{
+		{Name: "aha_list_prompt_templates", Description: "List Prompt template metadata.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_prompt_template_detail", Description: "查看 Prompt 模板内容；受保护的身份/安全/协议模板只读", Parameters: map[string]any{
+		{Name: "aha_prompt_template_detail", Description: "Read a Prompt template. Protected templates are read-only.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"template_id": map[string]any{"type": "string"}}, "required": []string{"template_id"},
 		}},
-		{Name: "aha_update_prompt_template", Description: "提交 Prompt 模板修改审批；owner 批准后才写入，身份/安全/协议模板不允许修改", Parameters: map[string]any{
+		{Name: "aha_update_prompt_template", Description: "Request owner approval to edit a non-protected Prompt template.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"template_id": map[string]any{"type": "string"},
 				"content":     map[string]any{"type": "string"},
-				"reason":      map[string]any{"type": "string", "description": "为什么需要修改；必填"},
+				"reason":      map[string]any{"type": "string"},
 			}, "required": []string{"template_id", "content", "reason"},
 		}},
-		{Name: "aha_list_channels", Description: "只读列出渠道实例和健康状态（不返回凭据）", Parameters: map[string]any{
+		{Name: "aha_list_channels", Description: "List channel instances and health without credentials.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_channel_detail", Description: "只读查看渠道实例和端点（不返回凭据）", Parameters: map[string]any{
+		{Name: "aha_channel_detail", Description: "Read a channel and its endpoints without credentials.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"instance_id": map[string]any{"type": "string"}}, "required": []string{"instance_id"},
 		}},
-		{Name: "aha_list_channel_destinations", Description: "只读列出可用渠道目的地和当前 Task 路由", Parameters: map[string]any{
+		{Name: "aha_list_channel_destinations", Description: "List channel destinations.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_channel_contacts", Description: "只读查看渠道目的地的联系人", Parameters: map[string]any{
+		{Name: "aha_channel_contacts", Description: "List a conversation's contacts and mention IDs.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"conversation_id": map[string]any{"type": "string"}}, "required": []string{"conversation_id"},
 		}},
-		{Name: "aha_send_channel_message", Description: "提交对外渠道发送审批；owner 批准后才发送到已绑定的群聊渠道。正文里写名字不会 @；要让对方收到 @，把对方的 identity_link_id 放进 mention_identity_link_ids。mention_none 只用于确实不点人的群公告。", Parameters: map[string]any{
+		{Name: "aha_send_channel_message", Description: "Request owner approval for a Task channel send. For groups use mention_identity_link_ids or explicit mention_none. Typed names do not mention people.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":                   map[string]any{"type": "string"},
 				"message":                   map[string]any{"type": "string"},
-				"reason":                    map[string]any{"type": "string", "description": "为什么需要对外发送；至少 8 个字符"},
-				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要 @ 的当前群联系人 identity_link_id；没有 mention_none: true 时至少填一个"},
-				"mention_none":              map[string]any{"type": "boolean", "description": "仅在确实不点人的群公告中传 true；不得同时填写 @ 名单"},
+				"reason":                    map[string]any{"type": "string", "description": "At least 8 characters."},
+				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Current group contact IDs. Required unless mention_none."},
+				"mention_none":              map[string]any{"type": "boolean", "description": "True only for untargeted group announcements. No contact IDs."},
 				"attachment_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"task_id", "message", "reason"},
 		}},
-		{Name: "aha_set_channel_enabled", Description: "提交启用/停用渠道审批；owner 批准后才执行", Parameters: map[string]any{
+		{Name: "aha_set_channel_enabled", Description: "Request owner approval to enable or disable a channel.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"instance_id": map[string]any{"type": "string"},
 				"enabled":     map[string]any{"type": "boolean"},
 			}, "required": []string{"instance_id", "enabled"},
 		}},
-		{Name: "aha_reset_channel_binding", Description: "提交重置渠道绑定审批；批准后清理绑定和凭据", Parameters: map[string]any{
+		{Name: "aha_reset_channel_binding", Description: "Request owner approval to reset bindings and credentials.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"instance_id": map[string]any{"type": "string"},
-				"reason":      map[string]any{"type": "string", "description": "为什么执行该渠道操作；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"instance_id", "reason"},
 		}},
-		{Name: "aha_archive_channel", Description: "提交归档渠道审批；批准后停止运行时并归档", Parameters: map[string]any{
+		{Name: "aha_archive_channel", Description: "Request owner approval to stop and archive a channel.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"instance_id": map[string]any{"type": "string"},
-				"reason":      map[string]any{"type": "string", "description": "为什么执行该渠道操作；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"instance_id", "reason"},
 		}},
-		{Name: "aha_purge_channel", Description: "提交永久清理渠道审批；只能清理已归档渠道，批准后不可恢复", Parameters: map[string]any{
+		{Name: "aha_purge_channel", Description: "Request owner approval to permanently purge an archived channel.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"instance_id": map[string]any{"type": "string"},
-				"reason":      map[string]any{"type": "string", "description": "为什么执行该渠道操作；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"instance_id", "reason"},
 		}},
-		{Name: "aha_system_settings", Description: "只读查看系统安全设置和代理设置（代理凭据会脱敏）", Parameters: map[string]any{
+		{Name: "aha_system_settings", Description: "Read redacted security and proxy settings.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_update_security_settings", Description: "提交安全设置修改审批；owner 批准后立即应用 access_scope 和 Origin 校验", Parameters: map[string]any{
+		{Name: "aha_update_security_settings", Description: "Request owner approval to change access scope and Origin validation.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"validate_origin": map[string]any{"type": "boolean"},
 				"access_scope":    map[string]any{"type": "string", "enum": []string{"local", "lan"}},
-				"reason":          map[string]any{"type": "string", "description": "为什么修改安全设置；至少 8 个字符"},
+				"reason":          map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"validate_origin", "reason"},
 		}},
-		{Name: "aha_model_catalog", Description: "只读列出模型、Provider 和 Env Group（凭据值不会返回）", Parameters: map[string]any{
+		{Name: "aha_model_catalog", Description: "List models, providers and env groups without credentials.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_create_provider", Description: "创建 LLM Provider；api_key 可选且不会在结果中返回", Parameters: map[string]any{
+		{Name: "aha_create_provider", Description: "Create a model provider. API key is never returned.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"name":               map[string]any{"type": "string"},
 				"base_url":           map[string]any{"type": "string"},
@@ -1483,7 +1476,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"api_key":            map[string]any{"type": "string"},
 			}, "required": []string{"name", "base_url"},
 		}},
-		{Name: "aha_update_provider", Description: "修改 Provider；api_key 留空则保留原凭据", Parameters: map[string]any{
+		{Name: "aha_update_provider", Description: "Update a provider. Omit API key to keep it.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"provider_id":        map[string]any{"type": "string"},
 				"name":               map[string]any{"type": "string"},
@@ -1491,19 +1484,19 @@ func ahaPetTools() []gateway.ChatTool {
 				"anthropic_base_url": map[string]any{"type": "string"},
 				"auth_style":         map[string]any{"type": "string"},
 				"api_key":            map[string]any{"type": "string"},
-				"reason":             map[string]any{"type": "string", "description": "修改 api_key 等凭据时必填；至少 8 个字符"},
+				"reason":             map[string]any{"type": "string", "description": "At least 8 characters for credential changes or deletion."},
 			}, "required": []string{"provider_id", "name", "base_url"},
 		}},
-		{Name: "aha_delete_provider", Description: "提交删除 Provider 审批；owner 批准后才删除，且不能有模型引用", Parameters: map[string]any{
+		{Name: "aha_delete_provider", Description: "Request owner approval to delete a provider with no model references.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"provider_id": map[string]any{"type": "string"},
-				"reason":      map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"provider_id", "reason"},
 		}},
-		{Name: "aha_detect_models", Description: "调用 Provider 的 /models 检测可用模型（不会返回凭据）", Parameters: map[string]any{
+		{Name: "aha_detect_models", Description: "Detect models from a provider without returning credentials.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"provider_id": map[string]any{"type": "string"}}, "required": []string{"provider_id"},
 		}},
-		{Name: "aha_create_model", Description: "创建 Provider 模型", Parameters: map[string]any{
+		{Name: "aha_create_model", Description: "Create a provider model.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"display_name":             map[string]any{"type": "string"},
 				"provider_id":              map[string]any{"type": "string"},
@@ -1517,7 +1510,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"default_env_group_id":     map[string]any{"type": "string"},
 			}, "required": []string{"display_name", "provider_id", "backend", "wire_model"},
 		}},
-		{Name: "aha_update_model", Description: "修改模型字段；未提供的字段保持不变", Parameters: map[string]any{
+		{Name: "aha_update_model", Description: "Patch a model.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"model_id":                 map[string]any{"type": "string"},
 				"display_name":             map[string]any{"type": "string"},
@@ -1532,22 +1525,21 @@ func ahaPetTools() []gateway.ChatTool {
 				"default_env_group_id":     map[string]any{"type": "string"},
 			}, "required": []string{"model_id"},
 		}},
-		{Name: "aha_delete_model", Description: "提交删除模型审批；owner 批准后才删除", Parameters: map[string]any{
+		{Name: "aha_delete_model", Description: "Request owner approval to delete one model.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"model_id": map[string]any{"type": "string"},
-				"reason":   map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":   map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"model_id", "reason"},
 		}},
-		{Name: "aha_delete_models", Description: "提交批量删除模型审批：只生成一张审批，owner 批准后在同一个事务里删除全部；任一模型已不存在时整批不删除", Parameters: map[string]any{
+		{Name: "aha_delete_models", Description: "Request one owner approval for atomic deletion. A missing model aborts the batch.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"model_ids": map[string]any{
 					"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 100,
-					"description": "要删除的模型 ID 列表",
 				},
-				"reason": map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason": map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"model_ids", "reason"},
 		}},
-		{Name: "aha_create_env_group", Description: "创建 Env Group；environment 值不会在结果中返回", Parameters: map[string]any{
+		{Name: "aha_create_env_group", Description: "Create an env group. Environment values are not returned.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"name":        map[string]any{"type": "string"},
 				"provider_id": map[string]any{"type": "string"},
@@ -1555,32 +1547,29 @@ func ahaPetTools() []gateway.ChatTool {
 				"environment": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 			}, "required": []string{"name", "provider_id", "backend"},
 		}},
-		{Name: "aha_update_env_group", Description: "修改 Env Group；environment 会整体替换，被替换的旧值保留一代，可用 aha_restore_previous_credential 恢复", Parameters: map[string]any{
+		{Name: "aha_update_env_group", Description: "Patch an env group. Supplied environment replaces the prior set and preserves one rollback generation.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"env_group_id": map[string]any{"type": "string"},
 				"name":         map[string]any{"type": "string"},
 				"provider_id":  map[string]any{"type": "string"},
 				"backend":      map[string]any{"type": "string"},
 				"environment":  map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-				"reason":       map[string]any{"type": "string", "description": "修改 environment 等环境变量时必填；至少 8 个字符"},
+				"reason":       map[string]any{"type": "string", "description": "At least 8 characters for environment changes or deletion."},
 			}, "required": []string{"env_group_id"},
 		}},
-		{Name: "aha_restore_previous_credential", Description: "撤销上一次覆盖：把 Provider 的 API Key 或 Env Group 的 environment 恢复成被覆盖前的值（只保留一代；恢复本身也可再撤销）。不返回任何凭据值", Parameters: map[string]any{
+		{Name: "aha_restore_previous_credential", Description: "Swap a Provider key or Env Group environment with its previous version. Returns no secret values.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"target": map[string]any{"type": "string", "enum": []string{"provider", "env_group"}},
-				"id":     map[string]any{"type": "string", "description": "Provider ID 或 Env Group ID"},
+				"id":     map[string]any{"type": "string", "description": "Provider or Env Group ID."},
 			}, "required": []string{"target", "id"},
 		}},
-		{Name: "aha_delete_env_group", Description: "提交删除 Env Group 审批；owner 批准后才删除", Parameters: map[string]any{
+		{Name: "aha_delete_env_group", Description: "Request owner approval to delete an env group.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"env_group_id": map[string]any{"type": "string"},
-				"reason":       map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":       map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"env_group_id", "reason"},
 		}},
-		{Name: "aha_create_task", Description: "Create a Task. Defaults: start, high, full access, never, Git worktree/non-Git inplace. " +
-			"Infer source from catalog. agy_native uses host agy, ACP wire_model or CLI default. " +
-			"Other sources default to pet model_id. official may omit account when one ready account offers the model. " +
-			"skill_ids select enabled Skills and merge project defaults. Invalid IDs fail.", Parameters: map[string]any{
+		{Name: "aha_create_task", Description: "Create a Task. Defaults: start, high, full access, never, Git worktree/non-Git inplace. Infer source from catalog. agy_native uses wire_model or CLI default; other sources default to pet model. Official can select one ready account. Merge skill_ids with defaults; invalid IDs fail.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"project_id":       map[string]any{"type": "string"},
 				"workspace_id":     map[string]any{"type": "string"},
@@ -1598,12 +1587,12 @@ func ahaPetTools() []gateway.ChatTool {
 				"skill_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"project_id", "workspace_id", "title", "request"},
 		}},
-		{Name: "aha_start_task", Description: "启动一个草稿 Task", Parameters: map[string]any{
+		{Name: "aha_start_task", Description: "Start a draft Task.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_takeover_remote_task", Description: "接管跨设备只读 Task。选同项目本机 Workspace，逐项确认硬件组。", Parameters: map[string]any{
+		{Name: "aha_takeover_remote_task", Description: "Take over a read-only Task locally in its Project. Confirm all hardware groups.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":            map[string]any{"type": "string"},
 				"workspace_id":       map[string]any{"type": "string"},
@@ -1645,7 +1634,7 @@ func ahaPetTools() []gateway.ChatTool {
 				}},
 			}, "required": []string{"task_id", "workspace_id"},
 		}},
-		{Name: "aha_create_project", Description: "创建 AHA 项目", Parameters: map[string]any{
+		{Name: "aha_create_project", Description: "Create a project.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"name":                map[string]any{"type": "string"},
 				"description":         map[string]any{"type": "string"},
@@ -1655,7 +1644,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"knowledge_policy":    map[string]any{"type": "string", "enum": []string{"enabled", "disabled"}},
 			}, "required": []string{"name"},
 		}},
-		{Name: "aha_create_workspace", Description: "创建本地 Workspace；需要项目已存在，native 路径必须已存在", Parameters: map[string]any{
+		{Name: "aha_create_workspace", Description: "Create a Workspace in an existing project. Native paths must exist.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"project_id":   map[string]any{"type": "string"},
 				"name":         map[string]any{"type": "string"},
@@ -1669,7 +1658,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"ssh_password": map[string]any{"type": "string"},
 			}, "required": []string{"project_id", "name", "root_path"},
 		}},
-		{Name: "aha_takeover_remote_workspace", Description: "把其他设备的只读 Workspace 接管为本机 Workspace；需要明确本机 root_path 和 transport", Parameters: map[string]any{
+		{Name: "aha_takeover_remote_workspace", Description: "Take over a read-only Workspace mirror with explicit local path and transport.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"workspace_id":            map[string]any{"type": "string"},
 				"name":                    map[string]any{"type": "string"},
@@ -1685,7 +1674,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reuse_remote_credential": map[string]any{"type": "boolean"},
 			}, "required": []string{"workspace_id", "transport", "root_path"},
 		}},
-		{Name: "aha_update_project", Description: "修改 AHA 项目名称、描述、类型、仓库标识或知识策略", Parameters: map[string]any{
+		{Name: "aha_update_project", Description: "Patch project metadata and policy.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"project_id":          map[string]any{"type": "string"},
 				"name":                map[string]any{"type": "string"},
@@ -1696,13 +1685,13 @@ func ahaPetTools() []gateway.ChatTool {
 				"knowledge_policy":    map[string]any{"type": "string", "enum": []string{"enabled", "disabled"}},
 			}, "required": []string{"project_id"},
 		}},
-		{Name: "aha_delete_project", Description: "提交删除项目审批；owner 批准后才会删除项目及其本地任务和 Workspace", Parameters: map[string]any{
+		{Name: "aha_delete_project", Description: "Request owner approval to delete a project and its local Tasks and Workspaces.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"project_id": map[string]any{"type": "string"},
-				"reason":     map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":     map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"project_id", "reason"},
 		}},
-		{Name: "aha_update_workspace", Description: "修改 Workspace 名称、路径、传输方式或发行版", Parameters: map[string]any{
+		{Name: "aha_update_workspace", Description: "Patch a Workspace.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"workspace_id":       map[string]any{"type": "string"},
 				"name":               map[string]any{"type": "string"},
@@ -1717,32 +1706,32 @@ func ahaPetTools() []gateway.ChatTool {
 				"clear_ssh_password": map[string]any{"type": "boolean"},
 			}, "required": []string{"workspace_id"},
 		}},
-		{Name: "aha_delete_workspace", Description: "提交删除 Workspace 审批；owner 批准后才会删除 Workspace 及其本地任务", Parameters: map[string]any{
+		{Name: "aha_delete_workspace", Description: "Request owner approval to delete a Workspace and its local Tasks.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"workspace_id": map[string]any{"type": "string"},
-				"reason":       map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":       map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"workspace_id", "reason"},
 		}},
-		{Name: "aha_detect_workspace", Description: "重新检测 Workspace 环境和健康状态", Parameters: map[string]any{
+		{Name: "aha_detect_workspace", Description: "Detect Workspace environment and health.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"workspace_id": map[string]any{"type": "string"}}, "required": []string{"workspace_id"},
 		}},
-		{Name: "aha_retire_remote_task_mirror", Description: "移除其他设备的只读 Task 镜像", Parameters: map[string]any{
+		{Name: "aha_retire_remote_task_mirror", Description: "Retire a remote read-only Task mirror.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_retire_remote_workspace_mirror", Description: "移除其他设备的只读 Workspace 镜像", Parameters: map[string]any{
+		{Name: "aha_retire_remote_workspace_mirror", Description: "Retire a remote read-only Workspace mirror.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"workspace_id": map[string]any{"type": "string"}}, "required": []string{"workspace_id"},
 		}},
-		{Name: "aha_send_task_message", Description: "需要 message_tasks 权限。给另一个 AHA Task 发内部消息，显示发送者为 pet。发送宠物 Task 的附件时，服务端转存并返回目标附件 ID。", Parameters: map[string]any{
+		{Name: "aha_send_task_message", Description: "Send as pet to another Task with message_tasks permission. Copies pet attachments and returns target IDs.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":        map[string]any{"type": "string"},
 				"content":        map[string]any{"type": "string"},
-				"attachment_ids": map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"}, "description": "宠物 Task 的已绑定或未绑定附件（含以前 Turn 的上传），或目标 Task 的未绑定附件。每条最多 8 份，转存每份最多 200 MiB。返回的 attachment_ids 在目标 Task 下使用。"},
+				"attachment_ids": map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string"}, "description": "Pet attachments or target Task's unbound attachments. Copies up to 200 MiB each. Use returned IDs at the target."},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_list_task_attachments", Description: "列出 Task 附件元数据，不返回文件内容", Parameters: map[string]any{
+		{Name: "aha_list_task_attachments", Description: "List Task attachment metadata.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_upload_task_attachment", Description: "以 base64 上传 Task 附件（存储上限 200MiB；MCP 实际受模型输出上限约束）", Parameters: map[string]any{
+		{Name: "aha_upload_task_attachment", Description: "Upload a base64 attachment. Stored file limit: 200 MiB.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":        map[string]any{"type": "string"},
 				"name":           map[string]any{"type": "string"},
@@ -1750,29 +1739,28 @@ func ahaPetTools() []gateway.ChatTool {
 				"content_base64": map[string]any{"type": "string"},
 			}, "required": []string{"task_id", "content_base64"},
 		}},
-		{Name: "aha_delete_task_attachment", Description: "删除尚未绑定到消息的 Task 附件", Parameters: map[string]any{
+		{Name: "aha_delete_task_attachment", Description: "Delete an unbound Task attachment.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":       map[string]any{"type": "string"},
 				"attachment_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id", "attachment_id"},
 		}},
-		{Name: "aha_copy_task_attachment", Description: "把同一 Task 内的一个附件克隆成新的未绑定附件（复用同一文件内容，不重新上传）；返回新附件 ID，可随后用 aha_send_task_message 发送。原附件记录及其消息绑定不受影响", Parameters: map[string]any{
+		{Name: "aha_copy_task_attachment", Description: "Copy an attachment within its Task to a new unbound ID.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":       map[string]any{"type": "string"},
 				"attachment_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id", "attachment_id"},
 		}},
-		{Name: "aha_hardware_resources", Description: "只读列出可绑定硬件资源（不返回凭据）", Parameters: map[string]any{
+		{Name: "aha_hardware_resources", Description: "List bindable hardware without credentials.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_delete_hardware_resource", Description: "提交删除硬件资源审批；owner 批准后才删除", Parameters: map[string]any{
+		{Name: "aha_delete_hardware_resource", Description: "Request owner approval to delete hardware.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"resource_id": map[string]any{"type": "string"},
-				"reason":      map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"resource_id", "reason"},
 		}},
-		{Name: "aha_create_hardware_resource", Description: "新建串口或网络资源，默认 read_write。凭据由 Owner 在 Web 配置。" +
-			"串口用 device 和正 baudrate。网络要 host，端口默认按协议。notes 对绑定 Agent 可见，最多 2000 字。", Parameters: map[string]any{
+		{Name: "aha_create_hardware_resource", Description: "Create serial or network hardware. Defaults to read_write. Owner sets credentials in Web.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"id":          map[string]any{"type": "string"},
 				"description": map[string]any{"type": "string"},
@@ -1791,7 +1779,7 @@ func ahaPetTools() []gateway.ChatTool {
 					},
 				},
 				"network": map[string]any{
-					"type": "object", "description": "ADB：wireless 由 Owner 在 Web 配对；tcp 默认 5555，需已开启网络 ADB；USB 只填宿主 USB 序列号 adb_serial。",
+					"type": "object", "description": "ADB: owner pairs wireless in Web. TCP needs network ADB (default 5555). USB uses adb_serial.",
 					"properties": map[string]any{
 						"host": map[string]any{"type": "string"},
 						"port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
@@ -1811,8 +1799,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"username": map[string]any{"type": "string"},
 			}, "required": []string{"mode"},
 		}},
-		{Name: "aha_update_hardware_resource", Description: "只更新传入字段，notes 空串清除，最多 2000 字。凭据由 Owner 在 Web 配置。" +
-			"串口用 device 和正 baudrate，网络要 host。", Parameters: map[string]any{
+		{Name: "aha_update_hardware_resource", Description: "Patch hardware. Empty notes clear them. Owner sets credentials in Web.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"resource_id": map[string]any{"type": "string"},
 				"description": map[string]any{"type": "string"},
@@ -1831,7 +1818,7 @@ func ahaPetTools() []gateway.ChatTool {
 					},
 				},
 				"network": map[string]any{
-					"type": "object", "description": "ADB：wireless 由 Owner 在 Web 配对；tcp 默认 5555，需已开启网络 ADB；USB 只填宿主 USB 序列号 adb_serial。",
+					"type": "object", "description": "ADB: owner pairs wireless in Web. TCP needs network ADB (default 5555). USB uses adb_serial.",
 					"properties": map[string]any{
 						"host": map[string]any{"type": "string"},
 						"port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
@@ -1851,23 +1838,23 @@ func ahaPetTools() []gateway.ChatTool {
 				"username": map[string]any{"type": "string"},
 			}, "required": []string{"resource_id"},
 		}},
-		{Name: "aha_task_hardware", Description: "只读查看 Task 的硬件绑定和硬件组", Parameters: map[string]any{
+		{Name: "aha_task_hardware", Description: "Read Task hardware bindings and groups.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_update_task_hardware", Description: "整体替换 Task 的硬件资源绑定", Parameters: map[string]any{
+		{Name: "aha_update_task_hardware", Description: "Replace the full Task hardware binding set.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":      map[string]any{"type": "string"},
 				"resource_ids": map[string]any{"type": "array", "maxItems": MaxTaskHardwareResources, "uniqueItems": true, "items": map[string]any{"type": "string"}},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_mail_resources", Description: "只读列出邮箱账号、模板和绑定；账号只返回非敏感字段与 password_configured，绝不返回 password、授权码或 credential_ref。可选 task_id 同时返回该 Task 的有效绑定", Parameters: map[string]any{
+		{Name: "aha_mail_resources", Description: "List mail accounts, templates and bindings without credentials or secret references.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"task_id": map[string]any{"type": "string", "description": "可选；返回该 Task 的有效邮件绑定"},
+				"task_id": map[string]any{"type": "string", "description": "Include effective Task bindings."},
 			},
 		}},
-		{Name: "aha_create_mail_account", Description: "新建邮箱账号；凭据只能由 Owner 在 Web/Secret Store 配置。本工具不接受 password、auth_code、credential_ref、clear_secret；新账号始终为未配置凭据、unverified", Parameters: map[string]any{
+		{Name: "aha_create_mail_account", Description: "Create an unverified mail account. Only the owner can set credentials.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"id":            map[string]any{"type": "string", "description": "可选；不传则由服务端生成"},
+				"id":            map[string]any{"type": "string", "description": "Generated if omitted."},
 				"name":          map[string]any{"type": "string"},
 				"from_address":  map[string]any{"type": "string"},
 				"display_name":  map[string]any{"type": "string"},
@@ -1879,7 +1866,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"aliases":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"name", "from_address"},
 		}},
-		{Name: "aha_update_mail_account", Description: "修改邮箱账号非敏感字段；只更新传入字段。凭据只能由 Owner 配置。若账号已有凭据，禁止修改 SMTP 目标、TLS 或发件地址，否则返回 mail_credential_owner_only 且不写库", Parameters: map[string]any{
+		{Name: "aha_update_mail_account", Description: "Patch mail account metadata. Owner credentials lock SMTP target, TLS and sender.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"account_id":    map[string]any{"type": "string"},
 				"name":          map[string]any{"type": "string"},
@@ -1893,23 +1880,23 @@ func ahaPetTools() []gateway.ChatTool {
 				"aliases":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"account_id"},
 		}},
-		{Name: "aha_create_mail_template", Description: "新建邮件模板（正文允许，不是凭据）；默认 guide 模式，模板内容仅作参考示例；模板版本不可变，创建即 version 1", Parameters: map[string]any{
+		{Name: "aha_create_mail_template", Description: "Create mail template version 1. Guide mode treats content as examples.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"id":                 map[string]any{"type": "string", "description": "可选；不传则由服务端生成"},
+				"id":                 map[string]any{"type": "string", "description": "Generated if omitted."},
 				"scope":              map[string]any{"type": "string", "enum": []string{string(domain.MailTemplateScopeGlobal), string(domain.MailTemplateScopeProject)}},
-				"project_id":         map[string]any{"type": "string", "description": "scope=project 时必填"},
+				"project_id":         map[string]any{"type": "string", "description": "Required for project scope."},
 				"name":               map[string]any{"type": "string"},
-				"description":        map[string]any{"type": "string", "description": "guide 模式下作为填写说明/检查清单"},
-				"mode":               map[string]any{"type": "string", "enum": []string{string(domain.MailTemplateModeGuide), string(domain.MailTemplateModeRender)}, "description": "默认 guide；render 保留旧的变量替换语义"},
+				"description":        map[string]any{"type": "string", "description": "Guide instructions or checklist."},
+				"mode":               map[string]any{"type": "string", "enum": []string{string(domain.MailTemplateModeGuide), string(domain.MailTemplateModeRender)}, "description": "Default guide. Render substitutes variables."},
 				"subject_template":   map[string]any{"type": "string"},
 				"body_text_template": map[string]any{"type": "string"},
-				"body_html_template": map[string]any{"type": "string", "description": "正文至少提供 text 或 html 之一"},
+				"body_html_template": map[string]any{"type": "string", "description": "Provide text or HTML."},
 				"default_to":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"default_cc":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"required_variables": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"name", "subject_template"},
 		}},
-		{Name: "aha_update_mail_template", Description: "修改邮件模板；模板版本不可变，更新会生成新版本。scope/project_id 不可修改；expected_version 不传时使用当前版本", Parameters: map[string]any{
+		{Name: "aha_update_mail_template", Description: "Create a new immutable template version. Scope and project are fixed.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"template_id":        map[string]any{"type": "string"},
 				"expected_version":   map[string]any{"type": "integer", "minimum": 1},
@@ -1924,7 +1911,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"required_variables": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"template_id"},
 		}},
-		{Name: "aha_create_mail_binding", Description: "创建 project/workspace/task 级邮件绑定；作用域和账号必须存在。一期只支持 approval_mode=always 且不允许自动发送", Parameters: map[string]any{
+		{Name: "aha_create_mail_binding", Description: "Create a project, Workspace or Task mail binding. Sends always need approval.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"scope_type":          map[string]any{"type": "string", "enum": []string{string(domain.MailBindingScopeProject), string(domain.MailBindingScopeWorkspace), string(domain.MailBindingScopeTask)}},
 				"scope_id":            map[string]any{"type": "string"},
@@ -1935,7 +1922,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"enabled":             map[string]any{"type": "boolean"},
 			}, "required": []string{"scope_type", "scope_id", "account_id"},
 		}},
-		{Name: "aha_update_mail_binding", Description: "修改邮件绑定；绑定变更直接执行。删除绑定请使用 aha_delete_mail_resource 并等待审批", Parameters: map[string]any{
+		{Name: "aha_update_mail_binding", Description: "Patch a mail binding. Deletion requires owner approval.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"binding_id":          map[string]any{"type": "string"},
 				"account_id":          map[string]any{"type": "string"},
@@ -1945,90 +1932,89 @@ func ahaPetTools() []gateway.ChatTool {
 				"enabled":             map[string]any{"type": "boolean"},
 			}, "required": []string{"binding_id"},
 		}},
-		{Name: "aha_delete_mail_resource", Description: "提交删除邮件账号/模板/绑定的审批；owner 批准后才执行。模板按现有规则归档，历史版本保留", Parameters: map[string]any{
+		{Name: "aha_delete_mail_resource", Description: "Request owner approval to delete a mail resource. Templates are archived with version history.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"kind":        map[string]any{"type": "string", "enum": []string{"account", "template", "binding"}},
 				"resource_id": map[string]any{"type": "string"},
-				"reason":      map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"kind", "resource_id", "reason"},
 		}},
-		{Name: "aha_task_mail", Description: "只读查看 Task 级邮件绑定及生效绑定（Task → Workspace → Project）", Parameters: map[string]any{
+		{Name: "aha_task_mail", Description: "Read explicit and effective Task mail bindings.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_update_task_mail", Description: "更新或创建 Task 级邮件绑定；不删除其他绑定。删除绑定请走审批工具", Parameters: map[string]any{
+		{Name: "aha_update_task_mail", Description: "Explicitly create or update a Task mail binding without deleting others.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":             map[string]any{"type": "string"},
-				"account_id":          map[string]any{"type": "string", "description": "创建时必填；更新已有绑定时可省略"},
-				"binding_id":          map[string]any{"type": "string", "description": "可选；指定时更新该 Task 级绑定"},
+				"account_id":          map[string]any{"type": "string", "description": "Required when creating a Task binding."},
+				"binding_id":          map[string]any{"type": "string", "description": "Select an existing Task binding."},
 				"default_template_id": map[string]any{"type": "string"},
 				"approval_mode":       map[string]any{"type": "string", "enum": []string{string(domain.MailApprovalAlways)}},
 				"allowed_recipients":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"enabled":             map[string]any{"type": "boolean"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_channel_route", Description: "只读查看 Task 当前渠道路由", Parameters: map[string]any{
+		{Name: "aha_task_channel_route", Description: "Read a Task's channel route.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_bind_task_channel", Description: "把 Task 绑定到指定渠道会话", Parameters: map[string]any{
+		{Name: "aha_bind_task_channel", Description: "Bind a Task to a channel conversation.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":         map[string]any{"type": "string"},
 				"instance_id":     map[string]any{"type": "string"},
 				"conversation_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id", "instance_id", "conversation_id"},
 		}},
-		{Name: "aha_unbind_task_channel", Description: "解除 Task 的渠道路由", Parameters: map[string]any{
+		{Name: "aha_unbind_task_channel", Description: "Remove a Task's channel route.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":  map[string]any{"type": "string"},
 				"route_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id", "route_id"},
 		}},
-		{Name: "aha_complete_task", Description: "把 Task 标记为完成；宠物自行判断是否需要评审，必须显式申报 review_decision；跳过评审必须说明理由。评审 Task 自身无需递归评审，但最新成功结果仍必须有最终 verdict", Parameters: map[string]any{
+		{Name: "aha_complete_task", Description: "Complete a Task with an explicit review decision. A review Task needs a final verdict and no recursive review.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":         map[string]any{"type": "string"},
-				"review_decision": map[string]any{"type": "string", "enum": []string{"required", "skipped"}, "description": "必填：required 需要独立评审；skipped 跳过评审并说明理由"},
-				"review_reason":   map[string]any{"type": "string", "description": "skipped 时必填且非空，建议至少 8 字符"},
-				"review_task_id":  map[string]any{"type": "string", "description": "required 时必填（评审 Task 自身豁免）：已关联源 Task、已完成且最新结果为 Verdict: APPROVE 的独立 Review Task ID（high/xhigh/max 推理、不同模型、approval=never、inplace；评审不得修改源码）"},
+				"review_decision": map[string]any{"type": "string", "enum": []string{"required", "skipped"}, "description": "Required: independent review or skip with reason."},
+				"review_reason":   map[string]any{"type": "string", "description": "Nonempty for skipped. Prefer 8+ characters."},
+				"review_task_id":  map[string]any{"type": "string", "description": "For required: linked, completed independent Review Task with Verdict: APPROVE. Different model, high+, never, inplace, no source writes."},
 			}, "required": []string{"task_id", "review_decision"},
 		}},
-		{Name: "aha_finalize_task_worktree", Description: "仅用于已完成的 worktree Task：检查提交、合并回目标分支、删除临时 worktree 和分支；有未提交改动或冲突时保留并报错。返回 merge_strategy（fast_forward/merge_commit/none）、source_head、target_head_before、target_head_after 与 commits，可直接引用目标分支的新 HEAD", Parameters: map[string]any{
+		{Name: "aha_finalize_task_worktree", Description: "Merge a completed Task worktree and clean up. Dirty worktrees and conflicts stop without cleanup. Returns merge strategy and heads.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_request_code_review", Description: "为源 Task 创建独立的不同模型 Review Task，创建时一次性应用权限/推理/Skill（运行中的 Turn 不会热更新）；默认 read-only、high、approval=never、inplace，推理至少 high；评审可运行 git diff、测试和构建但不得修改、提交、合并或部署源码；由宠物自行判断是否需要评审，完成时必须申报决定", Parameters: map[string]any{
+		{Name: "aha_request_code_review", Description: "Create an independent review Task with a different model. Defaults: read-only, high, never, inplace. Inspect and test without source writes, commits, merges or deployment.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":          map[string]any{"type": "string"},
-				"review_model_id":  map[string]any{"type": "string", "description": "评审模型，必须与源 Task 模型不同；用 aha_model_catalog 选择更强的模型"},
-				"focus":            map[string]any{"type": "string", "description": "可选：额外关注的审查重点"},
-				"filesystem":       map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}, "description": "可选；创建时生效，默认 read-only"},
-				"reasoning_effort": map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "可选；创建时生效，默认 high"},
-				"skill_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选；创建时生效。为空时自动附加项目或全局可用的 tiered-code-review Skill；找不到时 Review Task 照常创建并在 warnings 中说明"},
+				"review_model_id":  map[string]any{"type": "string", "description": "Choose a stronger, different model with aha_model action catalog."},
+				"focus":            map[string]any{"type": "string"},
+				"filesystem":       map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
+				"reasoning_effort": map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}},
+				"skill_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Empty selects tiered-code-review when available. Otherwise returns a warning."},
 			}, "required": []string{"task_id", "review_model_id"},
 		}},
-		{Name: "aha_delete_task", Description: "提交删除 Task 审批；owner 批准后才会删除", Parameters: map[string]any{
+		{Name: "aha_delete_task", Description: "Request owner approval to delete a Task.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
-				"reason":  map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":  map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"task_id", "reason"},
 		}},
-		{Name: "aha_reopen_task", Description: "重新打开已完成/失败/阻塞/取消的 Task", Parameters: map[string]any{
+		{Name: "aha_reopen_task", Description: "Reopen a terminal or blocked Task.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_interrupt_task", Description: "中断 Task 当前执行中的 Turn 或 Round", Parameters: map[string]any{
+		{Name: "aha_interrupt_task", Description: "Interrupt the active Turn or Round.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_update_task", Description: "修改 Task 标题、Current Goal、协作模式、Max Agents 或所选 Skill", Parameters: map[string]any{
+		{Name: "aha_update_task", Description: "Patch Task settings and Skill selection.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":            map[string]any{"type": "string"},
 				"title":              map[string]any{"type": "string"},
 				"current_goal":       map[string]any{"type": "string"},
 				"collaboration_mode": map[string]any{"type": "string", "enum": []string{"single", "auto"}},
 				"max_agents":         map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
-				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选；整体替换 Task 的 Skill 选择（该项目或全局可用的已启用 Skill ID），空数组表示清空；不传则保持不变；任一 ID 不可用则报错且不做任何修改"},
+				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace enabled project/global Skill IDs. Empty clears. Any invalid ID aborts."},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_update_task_agent", Description: "改主 Agent 模型和权限。provider 用 model_id，official、claude_native 用 wire_model 或目录 ID。" +
-			"agy_native 用 ACP ID，default 取 CLI 当前模型。按目录推断来源。", Parameters: map[string]any{
+		{Name: "aha_update_task_agent", Description: "Change Main Agent settings for future Turns. Provider uses model_id. Native/official uses a wire model or catalog ID.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 				"model_source": map[string]any{
@@ -2036,7 +2022,7 @@ func ahaPetTools() []gateway.ChatTool {
 				},
 				"model_id":         map[string]any{"type": "string"},
 				"wire_model":       map[string]any{"type": "string"},
-				"codex_account_id": map[string]any{"type": "string", "description": "缺省选提供该模型的已配置账号"},
+				"codex_account_id": map[string]any{"type": "string", "description": "Defaults to the account providing the model."},
 				"backend":          map[string]any{"type": "string"},
 				"reasoning_effort": map[string]any{"type": "string"},
 				"filesystem":       map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
@@ -2044,63 +2030,63 @@ func ahaPetTools() []gateway.ChatTool {
 				"fast_mode":        map[string]any{"type": "boolean"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_compact_task_session", Description: "压缩并重置 Task main Agent 的 Backend Session", Parameters: map[string]any{
+		{Name: "aha_compact_task_session", Description: "Compact and reset the Main Agent session.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_reset_task_session", Description: "重置 Task main Agent 的 Backend Session", Parameters: map[string]any{
+		{Name: "aha_reset_task_session", Description: "Reset the Main Agent session without compaction.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_conversation", Description: "只读读取 Task 的会话记录。最终回复和转发的单条 Turn 结果摘要带 turn_id、truncated、total_chars、offset。截断时用 task_id、turn_id 和 offset=next_offset 调用 aha_task_turns 续读，长度和偏移按 Unicode 码点计算。", Parameters: map[string]any{
+		{Name: "aha_task_conversation", Description: "Read Task messages and routed results. When truncated, continue via aha_task_turns with turn_id and offset=next_offset (Unicode code points).", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_turns", Description: "只读读取 Task 的 Turn 状态、结果和错误。默认列出最近 20 个 Turn，每个结果保留 3000 码点的预览。传 turn_id 时数组只含该 Turn。传 offset 或 result_limit 读取原文片段；truncated 表示还有内容可读，total_chars、offset、next_offset 均按 Unicode 码点计算。续读传 task_id、该行 id（作为 turn_id）和 offset=next_offset；offset 大于等于 total_chars 时返回空字符串。", Parameters: map[string]any{
+		{Name: "aha_task_turns", Description: "Read Turn status, errors and results. Pin turn_id and continue with offset=next_offset (Unicode code points). Past total_chars returns empty.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":      map[string]any{"type": "string"},
-				"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "列表的 Turn 数，默认 20；指定 turn_id 时只返回该 Turn"},
-				"turn_id":      map[string]any{"type": "string", "description": "指定 Turn ID，固定读取同一结果"},
-				"offset":       map[string]any{"type": "integer", "minimum": 0, "description": "原文片段起点，默认 0"},
-				"result_limit": map[string]any{"type": "integer", "minimum": 1, "maximum": petTaskTurnsResultLimit, "description": "每条原文片段最大码点数，默认 3000"},
+				"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Default 20; turn_id selects one."},
+				"turn_id":      map[string]any{"type": "string"},
+				"offset":       map[string]any{"type": "integer", "minimum": 0, "description": "Code-point offset. Default 0."},
+				"result_limit": map[string]any{"type": "integer", "minimum": 1, "maximum": petTaskTurnsResultLimit, "description": "Code points per result. Default 3000."},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_list_mcp_servers", Description: "只读列出 MCP server 的 id、name、transport、enabled、builtin、health 和工具数量；只返回 env/header 键名，绝不返回值。", Parameters: map[string]any{
+		{Name: "aha_list_mcp_servers", Description: "List MCP metadata, health and tool counts. Credential keys only.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_test_mcp_server", Description: "对指定 MCP 做只读连通与 tools/list 探测，返回 health、工具名和脱敏后的错误；不修改配置。", Parameters: map[string]any{
+		{Name: "aha_test_mcp_server", Description: "Probe MCP connection and tools/list without changing config. Errors are redacted.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"server_id": map[string]any{"type": "string"},
 			}, "required": []string{"server_id"},
 		}},
-		{Name: "aha_list_task_mcp_servers", Description: "只读查看某个 Task 绑定的 MCP server ID 与健康摘要；不返回值。", Parameters: map[string]any{
+		{Name: "aha_list_task_mcp_servers", Description: "Read configured and effective Task MCP bindings. No credential values.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_set_task_mcp_servers", Description: "设置 Task 绑定的 MCP server ID，只允许已存在且 enabled 的非自动注入 server。宠物可直接设置 task_pet；其他 Task 会创建 Owner 审批。", Parameters: map[string]any{
+		{Name: "aha_set_task_mcp_servers", Description: "Set enabled, non-auto-injected Task MCP servers. Other Tasks need owner approval.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":    map[string]any{"type": "string"},
 				"server_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"reason":     map[string]any{"type": "string", "description": "设置其他 Task 时必填；至少 8 个字符"},
+				"reason":     map[string]any{"type": "string", "description": "Required for other Tasks, 8+ characters."},
 			}, "required": []string{"task_id", "server_ids"},
 		}},
-		{Name: "aha_request_mcp_server_create", Description: "提交新增外部 MCP 的 Owner 审批；只创建审批，不保存。payload 只记录 env/header 键名，不接收 secret 值；stdio 禁止 shell 包装命令。外部 MCP 会以 AHA 服务账号权限执行，批准前务必核对来源。", Parameters: map[string]any{
+		{Name: "aha_request_mcp_server_create", Description: "Request owner approval to create an external MCP. No secret values or shell wrappers. Verify source before approval.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"name":        map[string]any{"type": "string"},
-				"server_id":   map[string]any{"type": "string", "description": "可选；缺省时自动生成"},
+				"server_id":   map[string]any{"type": "string", "description": "Generated if omitted."},
 				"description": map[string]any{"type": "string"},
 				"transport":   map[string]any{"type": "string", "enum": []string{"http", "stdio"}},
-				"command":     map[string]any{"type": "string", "description": "stdio 可执行文件；不能是 shell、cmd/.bat/.ps1 或脚本宿主"},
+				"command":     map[string]any{"type": "string", "description": "Stdio binary only. No shells or script hosts."},
 				"args":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"url":         map[string]any{"type": "string", "description": "http(s) URL；不能内嵌凭据或查询参数"},
-				"env_keys":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "只填键名；值由 owner 在 Web 或 Secret Store 填写"},
-				"header_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "只填键名；值由 owner 在 Web 或 Secret Store 填写"},
+				"url":         map[string]any{"type": "string", "description": "HTTP(S), no credentials or query string."},
+				"env_keys":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Keys only. Owner sets values separately."},
+				"header_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Keys only. Owner sets values separately."},
 				"enabled":     map[string]any{"type": "boolean"},
-				"reason":      map[string]any{"type": "string", "description": "为什么需要新增；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"name", "transport", "reason"},
 		}},
-		{Name: "aha_request_mcp_server_update", Description: "提交修改外部 MCP 的 Owner 审批；只创建审批，不改配置。secret 值不进入审批，由 owner 或 Secret Store 保留。内置 MCP 拒绝修改。", Parameters: map[string]any{
+		{Name: "aha_request_mcp_server_update", Description: "Request owner approval to patch an external MCP. Built-ins and credential values are excluded.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"server_id":   map[string]any{"type": "string"},
 				"name":        map[string]any{"type": "string"},
@@ -2112,43 +2098,43 @@ func ahaPetTools() []gateway.ChatTool {
 				"env_keys":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"header_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"enabled":     map[string]any{"type": "boolean"},
-				"reason":      map[string]any{"type": "string", "description": "为什么修改；至少 8 个字符"},
+				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"server_id", "reason"},
 		}},
-		{Name: "aha_request_mcp_server_delete", Description: "提交删除外部 MCP 的 Owner 审批；只创建审批，不改配置。内置 MCP 拒绝删除。", Parameters: map[string]any{
+		{Name: "aha_request_mcp_server_delete", Description: "Request owner approval to delete an external MCP. Built-ins are excluded.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"server_id": map[string]any{"type": "string"},
-				"reason":    map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
+				"reason":    map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"server_id", "reason"},
 		}},
-		{Name: "pet_watch_task", Description: "关注一个 Task 的状态变化；完成/失败/阻塞/等待时会主动通知", Parameters: map[string]any{
+		{Name: "pet_watch_task", Description: "Follow Task changes and receive status notifications.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "pet_unwatch_task", Description: "取消关注一个 Task 的状态变化", Parameters: map[string]any{
+		{Name: "pet_unwatch_task", Description: "Unfollow a Task. Owner holds apply.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "pet_submit_idea", Description: "提交一个想法审批；owner 同意后再实现，不自动执行或授权", Parameters: map[string]any{
+		{Name: "pet_submit_idea", Description: "Submit an idea for owner review. Approval grants neither execution nor permissions.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"title":              map[string]any{"type": "string"},
 				"summary":            map[string]any{"type": "string"},
-				"reason":             map[string]any{"type": "string", "description": "为什么提出这个想法；必填"},
+				"reason":             map[string]any{"type": "string"},
 				"plan":               map[string]any{"type": "string"},
 				"expected_outcome":   map[string]any{"type": "string"},
 				"risk":               map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
 				"permissions_needed": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"title", "summary", "reason"},
 		}},
-		{Name: "pet_request_approval", Description: "向 owner 申请一次需要授权的操作；只创建审批，不执行操作；任务相关审批在 payload 中带 task_id", Parameters: map[string]any{
+		{Name: "pet_request_approval", Description: "Request owner approval without executing. Use dedicated tools for external sends and MCP admin.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"kind":    map[string]any{"type": "string", "description": "操作类型，例如 delete_task、owner_decision；对外渠道发送使用 aha_send_channel_message"},
+				"kind":    map[string]any{"type": "string", "description": "E.g. owner_decision. External sends use aha_send_channel_message."},
 				"title":   map[string]any{"type": "string"},
 				"summary": map[string]any{"type": "string"},
-				"reason":  map[string]any{"type": "string", "description": "为什么需要这次审批；高风险审批必填"},
+				"reason":  map[string]any{"type": "string", "description": "Required for high risk."},
 				"risk":    map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
-				"payload": map[string]any{"type": "object", "description": "任务相关审批带 task_id；owner_decision 可带 task_id、line_id、options（字符串数组）、recommended（必须是 options 之一）、reason（推荐理由）"},
+				"payload": map[string]any{"type": "object", "description": "Task approvals include task_id. owner_decision can add line_id, options[], recommended (one option), reason."},
 			}, "required": []string{"kind", "title", "summary"},
 		}},
-		{Name: "pet_list_approvals", Description: "查看自己的审批记录", Parameters: map[string]any{
+		{Name: "pet_list_approvals", Description: "List pet approvals.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
 			},
@@ -2194,6 +2180,10 @@ const petChannelContactsTimeout = 3 * time.Second
 
 func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, args json.RawMessage) (_ string, err error) {
 	name = strings.TrimSpace(strings.ToLower(name))
+	name, args, err = resolvePetMCPCall(name, args)
+	if err != nil {
+		return "", err
+	}
 	if name == "aha_channel_contacts" {
 		// Include the shared permission lookup in this tool's SQLite budget.
 		var cancel context.CancelFunc
@@ -3617,28 +3607,28 @@ func petToolInfos() []PetToolInfo {
 
 func assistantPetTools() []gateway.ChatTool {
 	return []gateway.ChatTool{
-		{Name: "pet_say", Description: "在 Web 前台显示一句说话气泡；不想说话就不要调用", Parameters: map[string]any{
+		{Name: "pet_say", Description: "Show a short speech bubble in Web foreground.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"text": map[string]any{"type": "string", "description": "不超过 120 个字符"},
+				"text": map[string]any{"type": "string", "description": "Up to 120 characters."},
 			}, "required": []string{"text"},
 		}},
-		{Name: "pet_update_core", Description: "写入宠物核心文档 identity、principles、loops 或 agenda（运行时为只读，必须用此工具写；loops 记录未闭环事项，agenda 记录可自主推进事项）", Parameters: map[string]any{
+		{Name: "pet_update_core", Description: "Write a pet core document here. Keep open loops in loops and actionable work in agenda.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"document": map[string]any{"type": "string", "enum": []string{"identity", "principles", "loops", "agenda"}},
 				"content":  map[string]any{"type": "string"},
 			}, "required": []string{"document", "content"},
 		}},
-		{Name: "pet_write_worklog", Description: "写入宠物工作记录 worklog/YYYY-MM-DD.md", Parameters: map[string]any{
+		{Name: "pet_write_worklog", Description: "Write worklog/YYYY-MM-DD.md.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"date":    map[string]any{"type": "string", "description": "可选，YYYY-MM-DD"},
+				"date":    map[string]any{"type": "string", "description": "YYYY-MM-DD."},
 				"content": map[string]any{"type": "string"},
 			}, "required": []string{"content"},
 		}},
-		{Name: "pet_play", Description: "播放宠物动作", Parameters: map[string]any{
+		{Name: "pet_play", Description: "Play a Web pet animation.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string", "enum": []string{"walk", "jump", "happy", "angry"}}},
 			"required": []string{"name"},
 		}},
-		{Name: "pet_move_to", Description: "把宠物移动到页面任意位置，x/y 为 0–1 的视口比例，表示宠物中心", Parameters: map[string]any{
+		{Name: "pet_move_to", Description: "Move the pet center to viewport fractions x and y.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"x":           map[string]any{"type": "number", "minimum": 0, "maximum": 1},
 				"y":           map[string]any{"type": "number", "minimum": 0, "maximum": 1},
@@ -3646,7 +3636,7 @@ func assistantPetTools() []gateway.ChatTool {
 			},
 			"required": []string{"x", "y"},
 		}},
-		{Name: "pet_walk_path", Description: "沿一组屏幕坐标连续行走，可用来画任意路径；points 为 0–1 视口比例数组", Parameters: map[string]any{
+		{Name: "pet_walk_path", Description: "Walk through points given as viewport fractions.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"points": map[string]any{"type": "array", "minItems": 2, "maxItems": 128, "items": map[string]any{
 					"type": "object", "properties": map[string]any{
@@ -3657,18 +3647,18 @@ func assistantPetTools() []gateway.ChatTool {
 				"duration_ms": map[string]any{"type": "integer", "minimum": 1000, "maximum": 30000},
 			}, "required": []string{"points"},
 		}},
-		{Name: "pet_mood", Description: "设置宠物心情", Parameters: map[string]any{
+		{Name: "pet_mood", Description: "Set the Web pet mood.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"mood": map[string]any{"type": "string", "enum": []string{"neutral", "happy", "worried", "angry", "sad", "sleepy"}}},
 			"required": []string{"mood"},
 		}},
-		{Name: "pet_open_task", Description: "在网页中打开一个 Task（只读导航）；task 可传 Task ID 或 task-编号，后台调用会排队到前端连接后只执行一次", Parameters: map[string]any{
+		{Name: "pet_open_task", Description: "Open a Task by ID or code. Queues once if Web is offline.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task": map[string]any{"type": "string"}}, "required": []string{"task"},
 		}},
-		{Name: "pet_thinking", Description: "控制宠物头顶的思考问号（true 显示 / false 隐藏）", Parameters: map[string]any{
+		{Name: "pet_thinking", Description: "Show or hide the pet thinking indicator.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"active": map[string]any{"type": "boolean"}}, "required": []string{"active"},
 		}},
-		{Name: "pet_sleep", Description: "让宠物睡觉", Parameters: map[string]any{"type": "object", "properties": map[string]any{}}},
-		{Name: "pet_wake", Description: "唤醒宠物", Parameters: map[string]any{"type": "object", "properties": map[string]any{}}},
+		{Name: "pet_sleep", Description: "Put the Web pet to sleep.", Parameters: map[string]any{"type": "object", "properties": map[string]any{}}},
+		{Name: "pet_wake", Description: "Wake the Web pet.", Parameters: map[string]any{"type": "object", "properties": map[string]any{}}},
 	}
 }
 

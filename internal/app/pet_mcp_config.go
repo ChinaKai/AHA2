@@ -6,7 +6,9 @@ func petMCPAllowedTools(task domain.Task) []string {
 	if task.ID != petTaskID {
 		return nil
 	}
-	return []string{
+	// Claude uses this list for automatic permission approval. Keep the old
+	// names for existing sessions as well as the names discovered by new ones.
+	names := []string{
 		"mcp__aha2-pet__pet_say",
 		"mcp__aha2-pet__pet_update_core",
 		"mcp__aha2-pet__pet_write_worklog",
@@ -127,4 +129,8 @@ func petMCPAllowedTools(task domain.Task) []string {
 		"mcp__aha2-pet__pet_request_approval",
 		"mcp__aha2-pet__pet_list_approvals",
 	}
+	for _, group := range petMCPGroups {
+		names = append(names, "mcp__aha2-pet__"+group.name)
+	}
+	return names
 }

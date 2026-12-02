@@ -2,7 +2,7 @@
 
 Task Agent 的运行时模型由「模型源 + 模型」共同决定。Owner 通过 Task 详情页或
 `PATCH /api/v1/tasks/{id}/agents/{agent}` 修改，宠物（pet）通过 MCP 工具
-`aha_update_task_agent` 修改。两个入口共用同一套服务端校验、持久化和审计逻辑。
+`aha_task_config` 的 `update_agent` 动作修改。两个入口共用服务端校验、持久化和审计逻辑。
 
 模型源切换必须真实生效：请求被拒绝、被忽略或没有产生变化时，API 不会再返回
 看似成功的 200 空操作。
@@ -95,7 +95,8 @@ curl -sS -X PATCH \
 `POST /api/v1/pet/mcp` 只接受 loopback 请求，并且每个请求都必须携带宠物 Task 自己的
 Turn capability（`AHA2_AGENT_API_TOKEN`）；loopback 地址本身不是身份，匿名、其他
 Task 的 capability 以及带转发头的请求都会被拒绝。工具
-`aha_update_task_agent` 新增 `model_source`，参数与 Owner API 的模型字段一致：
+`aha_task_config` 的 `update_agent` 动作接收与 Owner API 一致的模型字段。
+旧名 `aha_update_task_agent` 仍接受原来的平铺参数。
 
 ```json
 {
@@ -103,11 +104,14 @@ Task 的 capability 以及带转发头的请求都会被拒绝。工具
   "id": 1,
   "method": "tools/call",
   "params": {
-    "name": "aha_update_task_agent",
+    "name": "aha_task_config",
     "arguments": {
-      "task_id": "task_example",
-      "model_source": "provider",
-      "model_id": "model_example"
+      "action": "update_agent",
+      "input": {
+        "task_id": "task_example",
+        "model_source": "provider",
+        "model_id": "model_example"
+      }
     }
   }
 }

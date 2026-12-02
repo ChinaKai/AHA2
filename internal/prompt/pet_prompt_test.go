@@ -20,7 +20,7 @@ func TestPetTaskIdentityOwnsWorkspacePaths(t *testing.T) {
 		"pet_update_core", "pet_write_worklog",
 		"aha_pet_work_state", "inspection", "open_tasks", "created_by_pet=true", "owner_decision",
 		"aha_capabilities", "pet_say", "pet_submit_idea",
-		"aha_request_permission_change", "aha_pet_permissions", "pet_open_task",
+		"aha_request_permission_change", "permissions", "`action`", "`input`", "pet_open_task",
 	}
 	for _, test := range cases {
 		data, err := templateFiles.ReadFile(test.path)
