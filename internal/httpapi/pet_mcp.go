@@ -23,11 +23,7 @@ type petMCPRequest struct {
 	Params  json.RawMessage `json:"params"`
 }
 
-type petMCPTool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
-}
+type petMCPTool = mcpTool
 
 // petMCP is the MCP endpoint for the pet Task backend. It is loopback-only and
 // requires every request to carry a valid Turn capability for the pet Task:

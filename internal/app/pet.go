@@ -1244,19 +1244,20 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_overview", Description: "只读查看 AHA2 项目、任务、渠道的汇总和需要关注的任务", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_pet_work_state", Description: "开始工作前查看：巡检快照、未闭环且我创建或关注的任务（open_tasks）、owner 已搁置的任务（ignored_tasks，只在 owner 明确要求时处理）、审批、未处理的知识库自动同步异常（notifications）和最近 Task 进展。默认只返回最近 8 条审批/工作动态且不含 last_turn_result（默认以 16KB 为预算，保留全部未闭环任务；history_truncated 表示压掉了历史，open_task_details_truncated 表示精简了关注任务的详情）；需要完整历史时传 history_limit（最多 50）和 include_turn_results=true。结果预览带 turn_id、truncated、total_chars、offset，截断时用对应 task_id、turn_id 和 offset=next_offset 调用 aha_task_turns 续读。长度和偏移按 Unicode 码点计算。open_tasks 里 owner_questions>0 表示该任务的状态卡写了等 owner 决定的事；stuck_tasks 列出等 owner 或等别人已超时的任务；stalled_tasks 列出自己能继续却停下的已关注任务或我创建的任务；单任务详情用 aha_task_detail/aha_task_turns", Parameters: map[string]any{
+		{Name: "aha_pet_work_state", Description: "开工前查巡检、open_tasks、审批和知识同步。ignored_tasks 仅按 owner 指示处理。" +
+			"截断时用 task_id、turn_id 和 offset=next_offset 调 aha_task_turns。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"history_limit": map[string]any{
 					"type": "integer", "minimum": 0, "maximum": 50,
-					"description": "审批与工作动态各返回的最大条数，默认 8；0 表示不返回这两个历史列表",
+					"description": "审批和动态各自上限，默认 8，0 不返回。",
 				},
 				"include_turn_results": map[string]any{
 					"type":        "boolean",
-					"description": "是否返回 last_turn_result，默认 false；true 时默认返回完整结果，可用 turn_result_chars 截断",
+					"description": "默认 false。true 返回 last_turn_result。",
 				},
 				"turn_result_chars": map[string]any{
 					"type": "integer", "minimum": 0, "maximum": 20000,
-					"description": "include_turn_results=true 时 last_turn_result 预览的最大 Unicode 码点数；0 或缺省表示无长度上限",
+					"description": "结果预览按 Unicode 码点计，0 表示不限。",
 				},
 			},
 		}},
@@ -1576,22 +1577,25 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":       map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
 			}, "required": []string{"env_group_id", "reason"},
 		}},
-		{Name: "aha_create_task", Description: "在指定项目/Workspace 创建普通 AHA Task，可选择立即启动、用 skill_ids 选择 Skill；git 项目默认独立 worktree，high 推理和完全访问", Parameters: map[string]any{
+		{Name: "aha_create_task", Description: "Create a Task. Defaults: start, high, full access, never, Git worktree/non-Git inplace. " +
+			"Infer source from catalog. agy_native uses host agy, ACP wire_model or CLI default. " +
+			"Other sources default to pet model_id. official may omit account when one ready account offers the model. " +
+			"skill_ids select enabled Skills and merge project defaults. Invalid IDs fail.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"project_id":       map[string]any{"type": "string"},
 				"workspace_id":     map[string]any{"type": "string"},
 				"title":            map[string]any{"type": "string"},
 				"request":          map[string]any{"type": "string"},
-				"model_id":         map[string]any{"type": "string", "description": "可选；agy_native 可省略，其他来源省略时使用宠物当前模型"},
-				"model_source":     map[string]any{"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native"}, "description": "可选；agy_native 使用 Workspace 宿主上的 agy Official。省略时按模型目录推断，托管模型会自动落到对应来源；显式填写与目录冲突时报错"},
-				"wire_model":       map[string]any{"type": "string", "description": "可选；agy_native 使用 ACP 模型 ID，省略时使用 CLI 当前模型。目录模型通常自带模型名"},
-				"codex_account_id": map[string]any{"type": "string", "description": "可选；official 模型使用的 Codex 账号 ID。省略时仅当恰好一个就绪账号提供该模型才自动选择"},
-				"reasoning_effort": map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "可选；默认 high"},
-				"filesystem":       map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}, "description": "可选；默认完全访问"},
-				"approval":         map[string]any{"type": "string", "enum": []string{"never", "auto"}, "description": "可选；默认 never"},
-				"isolation":        map[string]any{"type": "string", "enum": []string{"worktree", "inplace"}, "description": "可选；git 项目默认 worktree；只读或非代码任务可显式用 inplace；非 git 项目强制 inplace"},
-				"start":            map[string]any{"type": "boolean", "description": "默认 true"},
-				"skill_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选；该项目或全局可用的已启用 Skill ID（可用 aha_list_skills 查询）；项目自动挂载的 Skill 仍会合并；任一 ID 不可用则创建失败"},
+				"model_id":         map[string]any{"type": "string"},
+				"model_source":     map[string]any{"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native"}},
+				"wire_model":       map[string]any{"type": "string"},
+				"codex_account_id": map[string]any{"type": "string"},
+				"reasoning_effort": map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}},
+				"filesystem":       map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
+				"approval":         map[string]any{"type": "string", "enum": []string{"never", "auto"}},
+				"isolation":        map[string]any{"type": "string", "enum": []string{"worktree", "inplace"}},
+				"start":            map[string]any{"type": "boolean"},
+				"skill_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"project_id", "workspace_id", "title", "request"},
 		}},
 		{Name: "aha_start_task", Description: "启动一个草稿 Task", Parameters: map[string]any{
@@ -1599,7 +1603,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"task_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_takeover_remote_task", Description: "把其他设备的只读 Task 接管为本机 Task；必须选择同项目的本机 Workspace，并逐项确认硬件组", Parameters: map[string]any{
+		{Name: "aha_takeover_remote_task", Description: "接管跨设备只读 Task。选同项目本机 Workspace，逐项确认硬件组。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":            map[string]any{"type": "string"},
 				"workspace_id":       map[string]any{"type": "string"},
@@ -1767,26 +1771,27 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":      map[string]any{"type": "string", "description": "为什么删除；至少 8 个字符"},
 			}, "required": []string{"resource_id", "reason"},
 		}},
-		{Name: "aha_create_hardware_resource", Description: "新建硬件资源（mode 只支持 serial 或 network）。凭据只能由 Owner 在 Web/Secret Store 配置；本工具不接受 password、credential_ref 或 clear_secret", Parameters: map[string]any{
+		{Name: "aha_create_hardware_resource", Description: "新建串口或网络资源，默认 read_write。凭据由 Owner 在 Web 配置。" +
+			"串口用 device 和正 baudrate。网络要 host，端口默认按协议。notes 对绑定 Agent 可见，最多 2000 字。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"id":          map[string]any{"type": "string", "description": "可选；不传则由服务端生成"},
-				"description": map[string]any{"type": "string", "description": "可选；为空时使用资源 ID"},
-				"notes":       map[string]any{"type": "string", "description": "可选；绑定此资源的 Agent 可见，去掉首尾空白后最多 2000 字符"},
+				"id":          map[string]any{"type": "string"},
+				"description": map[string]any{"type": "string"},
+				"notes":       map[string]any{"type": "string"},
 				"mode": map[string]any{"type": "string", "enum": []string{
 					domain.HardwareModeSerial, domain.HardwareModeNetwork,
-				}, "description": "必填；只支持串口或网络二选一"},
+				}},
 				"access": map[string]any{"type": "string", "enum": []string{
 					domain.HardwareAccessReadOnly, domain.HardwareAccessReadWrite,
-				}, "description": "可选；默认 read_write"},
+				}},
 				"serial": map[string]any{
-					"type": "object", "description": "mode=serial 时必需 device 非空且 baudrate>0",
+					"type": "object",
 					"properties": map[string]any{
 						"device":   map[string]any{"type": "string"},
 						"baudrate": map[string]any{"type": "integer", "minimum": 1},
 					},
 				},
 				"network": map[string]any{
-					"type": "object", "description": "mode=network 时 host 必填（ADB USB 直连除外，改为 adb_serial 必填）；port 不传时按协议使用默认端口",
+					"type": "object", "description": "ADB：wireless 由 Owner 在 Web 配对；tcp 默认 5555，需已开启网络 ADB；USB 只填宿主 USB 序列号 adb_serial。",
 					"properties": map[string]any{
 						"host": map[string]any{"type": "string"},
 						"port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
@@ -1799,18 +1804,19 @@ func ahaPetTools() []gateway.ChatTool {
 						}},
 						"adb_connection": map[string]any{"type": "string", "enum": []string{
 							domain.HardwareADBConnectionWireless, domain.HardwareADBConnectionTCP, domain.HardwareADBConnectionUSB,
-						}, "description": "仅 protocol=adb：wireless=Android 无线调试（host+调试连接端口，配对码由 Owner 在 Web 资源页配对）；tcp=网络直连（显式 host+port，默认 5555，不配对、不做 mDNS 端口发现，设备需已开启网络 ADB）；usb=USB 直连（只用 adb_serial，不用 host/port/配对码）。不传时旧资源按 wireless"},
-						"adb_serial": map[string]any{"type": "string", "description": "仅 adb_connection=usb：AHA 宿主机上 USB 设备的序列号（Owner 在 Web 资源页从检测到的设备中选择）；不接受 IP:端口、mDNS 名或模拟器"},
+						}},
+						"adb_serial": map[string]any{"type": "string"},
 					},
 				},
-				"username": map[string]any{"type": "string", "description": "SSH 用户名；ADB 资源会忽略"},
+				"username": map[string]any{"type": "string"},
 			}, "required": []string{"mode"},
 		}},
-		{Name: "aha_update_hardware_resource", Description: "修改硬件资源；只更新传入字段，未提供字段保持原值。凭据只能由 Owner 在 Web/Secret Store 配置；本工具不接受 password、credential_ref 或 clear_secret", Parameters: map[string]any{
+		{Name: "aha_update_hardware_resource", Description: "只更新传入字段，notes 空串清除，最多 2000 字。凭据由 Owner 在 Web 配置。" +
+			"串口用 device 和正 baudrate，网络要 host。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"resource_id": map[string]any{"type": "string"},
 				"description": map[string]any{"type": "string"},
-				"notes":       map[string]any{"type": "string", "description": "可选；绑定此资源的 Agent 可见，去掉首尾空白后最多 2000 字符，传空字符串可清除"},
+				"notes":       map[string]any{"type": "string"},
 				"mode": map[string]any{"type": "string", "enum": []string{
 					domain.HardwareModeSerial, domain.HardwareModeNetwork,
 				}},
@@ -1818,14 +1824,14 @@ func ahaPetTools() []gateway.ChatTool {
 					domain.HardwareAccessReadOnly, domain.HardwareAccessReadWrite,
 				}},
 				"serial": map[string]any{
-					"type": "object", "description": "未提供字段保持原值；mode=serial 时 device 非空且 baudrate>0",
+					"type": "object",
 					"properties": map[string]any{
 						"device":   map[string]any{"type": "string"},
 						"baudrate": map[string]any{"type": "integer", "minimum": 1},
 					},
 				},
 				"network": map[string]any{
-					"type": "object", "description": "未提供字段保持原值；mode=network 时 host 必填（ADB USB 直连除外，改为 adb_serial 必填）",
+					"type": "object", "description": "ADB：wireless 由 Owner 在 Web 配对；tcp 默认 5555，需已开启网络 ADB；USB 只填宿主 USB 序列号 adb_serial。",
 					"properties": map[string]any{
 						"host": map[string]any{"type": "string"},
 						"port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
@@ -1838,11 +1844,11 @@ func ahaPetTools() []gateway.ChatTool {
 						}},
 						"adb_connection": map[string]any{"type": "string", "enum": []string{
 							domain.HardwareADBConnectionWireless, domain.HardwareADBConnectionTCP, domain.HardwareADBConnectionUSB,
-						}, "description": "仅 protocol=adb：wireless=Android 无线调试（host+调试连接端口，配对码由 Owner 在 Web 资源页配对）；tcp=网络直连（显式 host+port，默认 5555，不配对、不做 mDNS 端口发现，设备需已开启网络 ADB）；usb=USB 直连（只用 adb_serial，不用 host/port/配对码）。不传时旧资源按 wireless"},
-						"adb_serial": map[string]any{"type": "string", "description": "仅 adb_connection=usb：AHA 宿主机上 USB 设备的序列号（Owner 在 Web 资源页从检测到的设备中选择）；不接受 IP:端口、mDNS 名或模拟器"},
+						}},
+						"adb_serial": map[string]any{"type": "string"},
 					},
 				},
-				"username": map[string]any{"type": "string", "description": "SSH 用户名；ADB 资源会忽略"},
+				"username": map[string]any{"type": "string"},
 			}, "required": []string{"resource_id"},
 		}},
 		{Name: "aha_task_hardware", Description: "只读查看 Task 的硬件绑定和硬件组", Parameters: map[string]any{
@@ -2021,16 +2027,16 @@ func ahaPetTools() []gateway.ChatTool {
 				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选；整体替换 Task 的 Skill 选择（该项目或全局可用的已启用 Skill ID），空数组表示清空；不传则保持不变；任一 ID 不可用则报错且不做任何修改"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_update_task_agent", Description: "修改 Task main Agent 的模型源、模型、推理强度、文件权限、审批方式或 Fast 模式。model_source=provider 用 model_id 选 Env 模型；model_source=claude_native 需要 wire_model；model_source=agy_native 使用 ACP 模型 ID，填 default 可选 CLI 当前模型；model_source=official 需要 wire_model 和 codex_account_id（或目录里的 official model_id）。不传 model_source 时按 model_id 所属模型源推断；模型切换无法确定来源会返回错误，不会假装成功。调用必须携带宠物 Task 自己的 Turn capability", Parameters: map[string]any{
+		{Name: "aha_update_task_agent", Description: "改主 Agent 模型和权限。provider 用 model_id，official、claude_native 用 wire_model 或目录 ID。" +
+			"agy_native 用 ACP ID，default 取 CLI 当前模型。按目录推断来源。", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 				"model_source": map[string]any{
 					"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native", "env", "codex_official"},
-					"description": "provider/env=Env Provider 模型；official/codex_official=Codex 官方账号；claude_native=Claude Code 官方账号；agy_native=Workspace 宿主的 agy Official",
 				},
-				"model_id":         map[string]any{"type": "string", "description": "模型目录 ID；provider 必填，也可用于从目录推断 official/claude_native"},
-				"wire_model":       map[string]any{"type": "string", "description": "官方账号的实际模型名；agy_native 填 ACP 模型 ID 或 default；official 和 claude_native 必填（可用 model_id 代替）"},
-				"codex_account_id": map[string]any{"type": "string", "description": "official 模型源使用的 Codex 官方账号；省略时选择提供该模型的已配置账号"},
+				"model_id":         map[string]any{"type": "string"},
+				"wire_model":       map[string]any{"type": "string"},
+				"codex_account_id": map[string]any{"type": "string", "description": "缺省选提供该模型的已配置账号"},
 				"backend":          map[string]any{"type": "string"},
 				"reasoning_effort": map[string]any{"type": "string"},
 				"filesystem":       map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
