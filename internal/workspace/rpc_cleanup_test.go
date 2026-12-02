@@ -34,11 +34,12 @@ func TestSSHScanFailureCallsCancelBeforeClosingConnection(t *testing.T) {
 	defer client.Close()
 	calls := 0
 	var hookError error
-	_, err = runner.execOnClientWithCancel(ctx, client, "synthetic", "", make(chan string), 512, nil, func() {
+	_, err = runner.execOnClientWithCancel(ctx, client, "synthetic", "", make(chan string), 512, nil, func() bool {
 		calls++
 		// ssh.DiscardRequests replies false to this probe. A nil transport error
 		// proves the hook ran while the same authenticated connection was alive.
 		_, _, hookError = client.SendRequest("aha-scan-order-probe", true, nil)
+		return false
 	}, 1024)
 	if err == nil || !strings.Contains(err.Error(), "line exceeds 1024 byte scan limit") {
 		t.Fatalf("want scan failure, got %v", err)

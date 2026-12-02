@@ -22,14 +22,18 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 	for _, tc := range []struct {
 		name, filesystem, mode, failure string
 		checks                          []string
+		cancelDuringVerify              bool
 	}{
-		{"read-only", "read-only", "plan", "", []string{"metadata", "read", "metadata", "read"}},
-		{"read-only change", "read-only", "plan", "workspace changed", []string{"metadata", "read", "metadata", "read"}},
-		{"workspace-write", "workspace-write", "accept-edits", "", []string{"root", "metadata", "metadata"}},
-		{"invalid worktree", "workspace-write", "", "metadata does not match", []string{"root", "metadata"}},
-		{"full access", "danger-full-access", "default", "", nil},
+		{"read-only", "read-only", "plan", "", []string{"metadata", "read", "metadata", "read"}, false},
+		{"read-only change", "read-only", "plan", "workspace changed", []string{"metadata", "read", "metadata", "read"}, false},
+		{"cancel during verification", "read-only", "plan", "context canceled", []string{"metadata", "read", "metadata", "read"}, true},
+		{"workspace-write", "workspace-write", "accept-edits", "", []string{"root", "metadata", "metadata"}, false},
+		{"invalid worktree", "workspace-write", "", "metadata does not match", []string{"root", "metadata"}, false},
+		{"full access", "danger-full-access", "default", "", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			var checks []string
 			started := false
 			runner := &agyWindowsTestRunner{}
@@ -53,6 +57,9 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 					}
 					switch mode {
 					case "read":
+						if tc.cancelDuringVerify && len(checks) == 4 {
+							cancel()
+						}
 						if tc.name == "read-only change" && len(checks) == 4 {
 							return workspace.Result{Stdout: strings.Repeat("b", 64) + "\r\n"}, nil
 						}
@@ -91,9 +98,17 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 				}
 				return workspace.Result{}, nil
 			}
-			result, err := (Agy{}).Execute(context.Background(), Request{
+			var replies []Event
+			result, err := (Agy{}).Execute(ctx, Request{
 				Runner: runner, WorkDir: dir, AgyWorkspaceRoot: root, Filesystem: tc.filesystem, Approval: "never", Model: "default",
-			}, func(Event) {})
+			}, func(event Event) {
+				if event.Type == "agent_message" {
+					replies = append(replies, event)
+					if !reflect.DeepEqual(checks, tc.checks) {
+						t.Errorf("reply emitted before workspace checks completed: %v", checks)
+					}
+				}
+			})
 			if !reflect.DeepEqual(checks, tc.checks) || started != (tc.mode != "") {
 				t.Fatalf("checks = %v, started = %v", checks, started)
 			}
@@ -103,6 +118,13 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 				}
 			} else if err != nil || result.Reply != "ok" {
 				t.Fatalf("result = %#v, err = %v", result, err)
+			}
+			if tc.cancelDuringVerify && !errors.Is(err, context.Canceled) {
+				t.Fatalf("late cancellation = %v, want context.Canceled", err)
+			}
+			if started && (len(replies) != 1 || replies[0].Data["text"] != "ok" ||
+				replies[0].Data["final"] != (err == nil) || replies[0].Data["intermediate"] != (err != nil)) {
+				t.Fatalf("reply events = %+v after err = %v", replies, err)
 			}
 		})
 	}

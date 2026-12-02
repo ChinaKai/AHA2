@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -211,8 +212,9 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 	defer stopOutput()
 	start := time.Now()
 	process := exec.CommandContext(processContext, command.Executable, command.Args...)
+	var treeStopped atomic.Bool
 	if command.KillTree {
-		configureProcessTree(process)
+		configureProcessTree(process, &treeStopped)
 	}
 	process.Dir = command.Dir
 	process.Env = env
@@ -316,7 +318,10 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 	if errors.Is(processErr, exec.ErrWaitDelay) {
 		processErr = nil
 	}
-	result := Result{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start)}
+	result := Result{
+		Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start),
+		ProcessTreeStopped: treeStopped.Load(),
+	}
 	if process.ProcessState != nil {
 		result.ExitCode = process.ProcessState.ExitCode()
 	}

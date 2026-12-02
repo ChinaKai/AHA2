@@ -231,7 +231,7 @@ func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, co
 	// Tag the remote tree so an interrupt or timeout can end it; closing the
 	// connection alone leaves the remote processes running.
 	command, mark := markCommand(command)
-	onCancel := func() { runner.killMarked(client, mark) }
+	onCancel := func() bool { return runner.killMarked(client, mark) }
 	if command.Input != nil {
 		// The script carries the Turn's environment, including its capability
 		// token. It cannot travel as a "sh -c" argument (the SSH exec request and
@@ -255,25 +255,27 @@ func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, co
 // killMarked ends the remote processes of one marked run over a second session
 // on the same connection, which is still open when the run is cancelled. It is
 // bounded and best effort.
-func (runner *SSHRunner) killMarked(client *ssh.Client, mark string) {
+func (runner *SSHRunner) killMarked(client *ssh.Client, mark string) bool {
 	if mark == "" || client == nil {
-		return
+		return false
 	}
-	session, err := client.NewSession()
-	if err != nil {
-		return
-	}
-	defer session.Close()
-	done := make(chan struct{})
+	done := make(chan bool, 1)
 	go func() {
-		defer close(done)
-		_ = session.Run("sh -c " + shellQuote(killMarkedScript) + " aha-kill " + shellQuote(mark))
+		session, err := client.NewSession()
+		if err != nil {
+			done <- false
+			return
+		}
+		defer session.Close()
+		done <- session.Run("sh -c "+shellQuote(killMarkedScript)+" aha-kill "+shellQuote(mark)) == nil
 	}()
 	timer := time.NewTimer(remoteKillTimeout)
 	defer timer.Stop()
 	select {
-	case <-done:
+	case stopped := <-done:
+		return stopped
 	case <-timer.C:
+		return false
 	}
 }
 
@@ -386,7 +388,7 @@ func (runner *SSHRunner) execOnClient(ctx context.Context, client *ssh.Client, r
 
 // execOnClientWithCancel is execOnClient with a hook that runs when the context
 // ends while the command is still running, before the connection is closed.
-func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh.Client, remoteCommand, stdin string, input <-chan string, outputLimit int, onLine LineHandler, onCancel func(), stdoutLineLimit int) (Result, error) {
+func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh.Client, remoteCommand, stdin string, input <-chan string, outputLimit int, onLine LineHandler, onCancel func() bool, stdoutLineLimit int) (Result, error) {
 	readContext, stopOutput := context.WithCancel(ctx)
 	defer stopOutput()
 	start := time.Now()
@@ -433,11 +435,12 @@ func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh
 		close(feederDone)
 	}
 	var runErr error
+	var treeStopped bool
 	select {
 	case runErr = <-done:
 	case <-readContext.Done():
 		if onCancel != nil {
-			onCancel()
+			treeStopped = onCancel()
 		}
 		_ = client.Close()
 		runErr = <-done
@@ -449,7 +452,10 @@ func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh
 		<-feederDone
 	}
 	wait.Wait()
-	result := Result{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start)}
+	result := Result{
+		Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start),
+		ProcessTreeStopped: treeStopped,
+	}
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}

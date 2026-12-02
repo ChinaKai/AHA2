@@ -58,14 +58,16 @@ func markCommand(command Command) (Command, string) {
 // as $1: TERM first so an Agent can flush its session file, KILL for whatever
 // is still there three seconds later. It is POSIX sh because the remote "sh"
 // is dash on Debian and Ubuntu, and it reads /proc, so a host without /proc is
-// left as it was. A process this user may not inspect cannot carry the mark.
+// left as it was and the script reports failure. Exit status zero confirms
+// that no visible process still carries the mark.
 const killMarkedScript = `mark=$1
-[ -n "$mark" ] || exit 0
+[ -n "$mark" ] && [ -r /proc/self/environ ] || exit 1
+command -v tr >/dev/null && command -v grep >/dev/null || exit 1
 marked() {
   for pid_dir in /proc/[0-9]*; do
     pid=${pid_dir#/proc/}
     [ "$pid" = "$$" ] && continue
-    if tr '\0' '\n' < "$pid_dir/environ" 2>/dev/null | grep -qxF "` + runMarkEnv + `=$mark"; then
+    if tr '\0' '\n' 2>/dev/null < "$pid_dir/environ" | grep -qxF "` + runMarkEnv + `=$mark"; then
       printf '%s ' "$pid"
     fi
   done
@@ -81,20 +83,26 @@ while [ "$tries" -lt 10 ]; do
   tries=$((tries + 1))
 done
 kill -KILL $pids 2>/dev/null
-exit 0`
+tries=0
+while [ "$tries" -lt 10 ]; do
+  [ -n "$(marked)" ] || exit 0
+  sleep 0.1 2>/dev/null || sleep 1
+  tries=$((tries + 1))
+done
+[ -z "$(marked)" ]`
 
-// KillMarkedProcesses ends the processes of one marked run through runner. It
-// is best effort: the Turn is already being interrupted, and a failed cleanup
-// must not turn that into an error.
-func KillMarkedProcesses(runner Runner, mark string) {
+// KillMarkedProcesses ends one marked run and reports whether the remote
+// verification finished successfully.
+func KillMarkedProcesses(runner Runner, mark string) bool {
 	if mark == "" || runner == nil {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), remoteKillTimeout)
 	defer cancel()
-	_, _ = runner.Run(ctx, Command{
+	result, err := runner.Run(ctx, Command{
 		Executable: "sh",
 		Args:       []string{"-c", killMarkedScript, "aha-kill", mark},
 		Timeout:    remoteKillTimeout,
 	}, nil)
+	return err == nil && result.ExitCode == 0
 }

@@ -6,10 +6,11 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 )
 
-func configureProcessTree(command *exec.Cmd) {
+func configureProcessTree(command *exec.Cmd, stopped *atomic.Bool) {
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Cancel = func() error {
 		if command.Process == nil {
@@ -18,6 +19,9 @@ func configureProcessTree(command *exec.Cmd) {
 		err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 		if errors.Is(err, syscall.ESRCH) {
 			return os.ErrProcessDone
+		}
+		if err == nil {
+			stopped.Store(true)
 		}
 		return err
 	}

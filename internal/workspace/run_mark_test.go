@@ -94,10 +94,12 @@ func TestSSHRunnerKillsTheMarkedRemoteRunOnCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := make(chan error, 1)
+	done := make(chan struct{})
+	var result Result
+	var runErr error
 	go func() {
-		_, err := runner.Run(ctx, Command{Executable: "codex", Args: []string{"exec"}, KillTree: true, Timeout: 30 * time.Second}, nil)
-		done <- err
+		defer close(done)
+		result, runErr = runner.Run(ctx, Command{Executable: "codex", Args: []string{"exec"}, KillTree: true, Timeout: 30 * time.Second}, nil)
 	}()
 	var script string
 	select {
@@ -120,6 +122,9 @@ func TestSSHRunnerKillsTheMarkedRemoteRunOnCancel(t *testing.T) {
 	}
 	select {
 	case <-done:
+		if runErr != context.Canceled || !result.ProcessTreeStopped {
+			t.Fatalf("run error = %v, cleanup confirmed = %t", runErr, result.ProcessTreeStopped)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after the context was cancelled")
 	}

@@ -88,6 +88,55 @@ func TestAgyACPShutdown(t *testing.T) {
 	}
 }
 
+func TestAgyRPCShutdownPreservesExitAndRequiresTerminationEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cause    error
+		exit     agyProcessResult
+		want     error
+		wantText string
+	}{
+		{
+			name: "acknowledged forced termination", cause: errAgyShutdownTimeout, want: errAgyShutdownTimeout,
+			exit: agyProcessResult{err: context.Canceled, status: workspace.Result{ProcessTreeStopped: true}},
+		},
+		{
+			name: "unconfirmed termination", cause: errAgyShutdownTimeout, want: errAgyCleanupUnconfirmed,
+			exit: agyProcessResult{err: context.Canceled},
+		},
+		{
+			name: "unconfirmed termination after caller cancellation", cause: context.Canceled, want: errAgyCleanupUnconfirmed,
+			exit: agyProcessResult{err: context.Canceled},
+		},
+		{name: "graceful exit races timeout", cause: errAgyShutdownTimeout},
+		{
+			name: "abnormal exit races timeout", cause: errAgyShutdownTimeout, wantText: "agy process exited with code 7",
+			exit: agyProcessResult{status: workspace.Result{ExitCode: 7, Stderr: "fixture-private-detail"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := &agyRPC{done: make(chan struct{})}
+			rpc.stop = func() {
+				rpc.exit = tc.exit
+				close(rpc.done)
+			}
+			err := rpc.killAndWait(tc.cause)
+			switch {
+			case tc.wantText != "":
+				if err == nil || err.Error() != tc.wantText {
+					t.Fatalf("error = %v, want sanitized exit error %q", err, tc.wantText)
+				}
+			case !errors.Is(err, tc.want):
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			case tc.want == errAgyCleanupUnconfirmed:
+				if !errors.Is(err, tc.cause) || err == tc.cause {
+					t.Fatalf("error = %v, want distinct unconfirmed error preserving %v", err, tc.cause)
+				}
+			}
+		})
+	}
+}
+
 const agyShutdownFixture = `#!/bin/sh
 while IFS= read -r line; do
   case "$line" in

@@ -175,6 +175,48 @@ func TestSSHRunnerStreamingInputReturnsOnCancel(t *testing.T) {
 	}
 }
 
+func TestWindowsSSHCancelDoesNotConfirmProcessTreeTermination(t *testing.T) {
+	hostSigner, clientKey := newSSHKeyPair(t)
+	listener, _, _ := startStreamingSSHServer(t, hostSigner, func(command string, stdin io.Reader, stdout io.Writer) error {
+		if command != windowsBootstrapCommand() {
+			return errors.New("expected the Windows bootstrap")
+		}
+		if _, err := fmt.Fprintln(stdout, "ready"); err != nil {
+			return err
+		}
+		_, err := io.Copy(io.Discard, stdin)
+		return err
+	})
+	runner := &SSHRunner{
+		Host: "127.0.0.1", User: "dev", Platform: "windows",
+		Port:            listener.Addr().(*net.TCPAddr).Port,
+		KnownHostsPaths: []string{writeKnownHosts(t, listener.Addr().String(), hostSigner.PublicKey())},
+		PrivateKeyPaths: []string{writePrivateKey(t, clientKey)},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lines := make(chan string, 1)
+	done := make(chan struct{})
+	var result Result
+	var runErr error
+	go func() {
+		defer close(done)
+		result, runErr = runner.Run(ctx, Command{
+			Executable: "agy", Input: make(chan string), KillTree: true, Timeout: 30 * time.Second,
+		}, func(line string) { lines <- line })
+	}()
+	waitTestLine(t, lines, "ready")
+	cancel()
+	select {
+	case <-done:
+		if !errors.Is(runErr, context.Canceled) || result.ProcessTreeStopped {
+			t.Fatalf("run error = %v, cleanup confirmed = %t", runErr, result.ProcessTreeStopped)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+}
+
 // A reverse-forwarded command must stream stdin the same way; this exercises
 // the forwarding path with a real shell command rather than a fake session.
 func TestSSHRunnerReverseForwardStreamsInput(t *testing.T) {

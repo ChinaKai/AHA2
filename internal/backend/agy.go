@@ -60,13 +60,24 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		}
 	}
 
+	turn := &agyTurn{emit: emit, sessionID: request.ProviderSessionID, fullAccess: fullAccess}
+	// Classify the reply after shutdown, proxy teardown, and workspace
+	// verification. A rejected Turn keeps the received text as an update.
+	defer func() {
+		if turnErr == nil && ctx.Err() != nil {
+			result.ExitCode, turnErr = 1, context.Cause(ctx)
+		}
+		turn.emitMessage(result.Reply, turnErr == nil)
+	}()
+
 	if mode != "default" {
 		check, err := prepareAgyWorkspaceCheck(ctx, request, mode == "plan")
 		if err != nil {
 			return Result{}, err
 		}
 		request.WorkDir = check.metadata.Directory
-		// Run after RPC shutdown so agy cannot write during the final check.
+		// Check the workspace after the shutdown attempt. An unconfirmed
+		// termination keeps the Turn failed even if this snapshot matches.
 		defer func() {
 			if err := check.verify(ctx, request); err != nil {
 				result.ExitCode, turnErr = 1, err
@@ -94,20 +105,17 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	}
 
 	rpc := startAgyRPC(ctx, request.Runner, command)
-	turn := &agyTurn{
-		rpc: rpc, emit: emit, sessionID: request.ProviderSessionID, fullAccess: fullAccess,
-	}
+	turn.rpc = rpc
 	defer func() {
 		err := rpc.close(ctx, turnErr == nil)
-		if turnErr == nil && err != nil {
-			if err == errAgyShutdownTimeout {
-				log.Printf("agy ACP: process exceeded %s shutdown grace after end_turn and was cancelled", agyEndTurnGrace)
-			} else {
-				result.ExitCode, turnErr = 1, err
-			}
+		if err == errAgyShutdownTimeout && turnErr == nil {
+			log.Printf("agy ACP: process exceeded %s shutdown grace after end_turn; runner confirmed tree termination", agyEndTurnGrace)
 		}
-		if result.Reply != "" {
-			turn.emitMessage(result.Reply, turnErr == nil)
+		if errors.Is(err, errAgyCleanupUnconfirmed) {
+			log.Print("agy ACP: process tree termination could not be confirmed")
+		}
+		if turnErr == nil && err != nil && err != errAgyShutdownTimeout {
+			result.ExitCode, turnErr = 1, err
 		}
 	}()
 	rpc.handle = turn.handleUpdate

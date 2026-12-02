@@ -20,7 +20,10 @@ const (
 	agyShutdownKillWait = 12 * time.Second
 )
 
-var errAgyShutdownTimeout = errors.New("agy process did not exit after ACP stdin closed")
+var (
+	errAgyShutdownTimeout    = errors.New("agy process did not exit after ACP stdin closed")
+	errAgyCleanupUnconfirmed = errors.New("agy process tree termination could not be confirmed")
+)
 
 type agyRPCMessage struct {
 	Version string          `json:"jsonrpc"`
@@ -239,12 +242,14 @@ func (rpc *agyRPC) killAndWait(cause error) error {
 	select {
 	case <-rpc.done:
 		// Preserve a clean or abnormal exit that raced the grace timer.
-		// Only runner cancellation confirms that the timeout forced cleanup.
 		if cause == errAgyShutdownTimeout && !errors.Is(rpc.exit.err, context.Canceled) {
 			return rpc.shutdownExitError()
 		}
+		if errors.Is(rpc.exit.err, context.Canceled) && !rpc.exit.status.ProcessTreeStopped {
+			return fmt.Errorf("%w: %w", cause, errAgyCleanupUnconfirmed)
+		}
 		return cause
 	case <-deadline.C:
-		return fmt.Errorf("agy process cleanup did not finish: %w", cause)
+		return fmt.Errorf("%w: %w", cause, errAgyCleanupUnconfirmed)
 	}
 }

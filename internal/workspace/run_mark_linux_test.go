@@ -51,7 +51,9 @@ func TestKillMarkedProcessesEndsTheWholeMarkedTree(t *testing.T) {
 
 	waited := make(chan struct{})
 	go func() { _, _ = marked.Process.Wait(); close(waited) }()
-	KillMarkedProcesses(LocalRunner{}, mark)
+	if !KillMarkedProcesses(LocalRunner{}, mark) {
+		t.Fatal("marked process cleanup did not confirm termination")
+	}
 	select {
 	case <-waited:
 	case <-time.After(10 * time.Second):
@@ -69,7 +71,9 @@ func TestKillMarkedProcessesEndsTheWholeMarkedTree(t *testing.T) {
 		t.Fatalf("processes still carry the mark: %q err=%v", result.Stdout, err)
 	}
 	// An empty mark must never match anything.
-	KillMarkedProcesses(LocalRunner{}, "")
+	if KillMarkedProcesses(LocalRunner{}, "") {
+		t.Fatal("empty mark reported termination")
+	}
 	if !processAlive(other.Process.Pid) {
 		t.Fatal("an empty mark killed a process")
 	}

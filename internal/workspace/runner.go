@@ -38,6 +38,9 @@ type Result struct {
 	Stdout   string
 	Stderr   string
 	Duration time.Duration
+	// ProcessTreeStopped records an acknowledged tree termination after
+	// cancellation. A cancelled context alone gives no such assurance.
+	ProcessTreeStopped bool
 }
 
 type LineHandler func(string)
