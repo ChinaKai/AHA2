@@ -22,6 +22,8 @@ type Reader struct {
 	wiki        *larkwiki.V2
 	docx        *larkdocx.V1
 	tenantToken func(context.Context) (string, error)
+	mediaClient documentHTTPClient
+	baseURL     string
 }
 
 func FromServices(wiki *larkwiki.V2, docx *larkdocx.V1) Reader {
@@ -68,34 +70,9 @@ func (r Reader) ReadDocument(ctx context.Context, link Link) (Document, error) {
 }
 
 func (r Reader) read(ctx context.Context, link Link, options []larkcore.RequestOptionFunc) (Document, error) {
-	if r.wiki == nil || r.docx == nil {
-		return Document{}, errors.New("cloud_doc_client_missing")
-	}
-	id, kind, title := link.Token, link.Kind, ""
-	if kind == "wiki" {
-		response, err := r.wiki.Space.GetNode(ctx, larkwiki.NewGetNodeSpaceReqBuilder().Token(id).ObjType("wiki").Build(), options...)
-		if err != nil {
-			return Document{}, readError{cause: err}
-		}
-		if !response.Success() {
-			return Document{}, readError{code: response.Code, status: response.StatusCode}
-		}
-		if response.Data == nil || response.Data.Node == nil {
-			return Document{}, errors.New("cloud_doc_node_missing")
-		}
-		node := response.Data.Node
-		id = strings.TrimSpace(larkcore.StringValue(node.ObjToken))
-		kind = strings.ToLower(strings.TrimSpace(larkcore.StringValue(node.ObjType)))
-		title = strings.TrimSpace(larkcore.StringValue(node.Title))
-	}
-	if kind != "docx" {
-		return Document{}, errUnsupportedType
-	}
-	if id == "" {
-		return Document{}, errors.New("cloud_doc_token_missing")
-	}
-	if !validToken(id) {
-		return Document{}, errors.New("cloud_doc_token_invalid")
+	id, title, err := r.resolveDocx(ctx, link, options)
+	if err != nil {
+		return Document{}, err
 	}
 	response, err := r.docx.Document.RawContent(ctx, larkdocx.NewRawContentDocumentReqBuilder().DocumentId(id).Build(), options...)
 	if err != nil {
@@ -120,7 +97,40 @@ func (r Reader) read(ctx context.Context, link Link, options []larkcore.RequestO
 		}
 		title = larkcore.StringValue(info.Data.Document.Title)
 	}
-	return Document{Type: kind, Title: title, Text: *response.Data.Content}, nil
+	return Document{Type: "docx", Title: title, Text: *response.Data.Content}, nil
+}
+
+func (r Reader) resolveDocx(ctx context.Context, link Link, options []larkcore.RequestOptionFunc) (id, title string, err error) {
+	if r.wiki == nil || r.docx == nil {
+		return "", "", errors.New("cloud_doc_client_missing")
+	}
+	id, kind := link.Token, link.Kind
+	if kind == "wiki" {
+		response, err := r.wiki.Space.GetNode(ctx, larkwiki.NewGetNodeSpaceReqBuilder().Token(id).ObjType("wiki").Build(), options...)
+		if err != nil {
+			return "", "", readError{cause: err}
+		}
+		if !response.Success() {
+			return "", "", readError{code: response.Code, status: response.StatusCode}
+		}
+		if response.Data == nil || response.Data.Node == nil {
+			return "", "", errors.New("cloud_doc_node_missing")
+		}
+		node := response.Data.Node
+		id = strings.TrimSpace(larkcore.StringValue(node.ObjToken))
+		kind = strings.ToLower(strings.TrimSpace(larkcore.StringValue(node.ObjType)))
+		title = strings.TrimSpace(larkcore.StringValue(node.Title))
+	}
+	if kind != "docx" {
+		return "", "", errUnsupportedType
+	}
+	if id == "" {
+		return "", "", errors.New("cloud_doc_token_missing")
+	}
+	if !validToken(id) {
+		return "", "", errors.New("cloud_doc_token_invalid")
+	}
+	return id, title, nil
 }
 
 var errUnsupportedType = errors.New("cloud_doc_type_unsupported")

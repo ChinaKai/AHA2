@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	feishuPermissionCatalogVersion = 5
+	feishuPermissionCatalogVersion = 6
 )
 
 type onboardingPermissionDefinition struct {
@@ -53,8 +53,13 @@ var feishuPermissionCatalog = []onboardingPermissionDefinition{
 	},
 	{
 		ID: "cloud_docs_read", Name: "云文档只读",
-		Description: "读取消息中的飞书知识库节点和新版云文档正文。",
+		Description: "读取飞书知识库节点、新版云文档正文并列举文档内的文件和图片。",
 		Scopes:      []string{"wiki:node:read", "docx:document:readonly"},
+	},
+	{
+		ID: "cloud_docs_media", Name: "云文档图片与附件下载", Sensitive: true,
+		Description: "下载新版云文档内的图片和附件。列举和下载都需要云文档只读权限。首次开启需扫码授权。",
+		Scopes:      []string{"docs:document.media:download"},
 	},
 	{
 		ID: "cards", Name: "交互卡片与菜单", Required: true,

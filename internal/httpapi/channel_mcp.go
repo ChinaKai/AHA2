@@ -11,6 +11,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/channel"
+	"github.com/ChinaKai/AHA2/internal/gateway"
 )
 
 // agentChannelMCP exposes receipt-scoped tools to task routes, the topic wake
@@ -69,7 +70,7 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 					}
 				}
 				if s.app.AgentChannelDocumentAllowed(request.Context(), call) {
-					tools = append(tools, channelDocumentMCPTool())
+					tools = append(tools, channelDocumentMCPTools()...)
 				}
 			}
 		}
@@ -95,12 +96,16 @@ type mcpTool struct {
 }
 
 func channelMCPTools() []mcpTool {
-	return append(channelRoutingMCPTools(), channelTopicWakeMCPTool(), channelDocumentMCPTool())
+	return append(append(channelRoutingMCPTools(), channelTopicWakeMCPTool()), channelDocumentMCPTools()...)
 }
 
-func channelDocumentMCPTool() mcpTool {
-	doc := app.ChannelDocumentTool()
-	return mcpTool{Name: doc.Name, Description: doc.Description, InputSchema: doc.Parameters}
+func channelDocumentMCPTools() []mcpTool {
+	specs := []gateway.ChatTool{app.ChannelDocumentTool(), app.ChannelDocumentMediaTool()}
+	tools := make([]mcpTool, 0, len(specs))
+	for _, spec := range specs {
+		tools = append(tools, mcpTool{Name: spec.Name, Description: spec.Description, InputSchema: spec.Parameters})
+	}
+	return tools
 }
 
 func channelRoutingMCPTools() []mcpTool {
@@ -250,18 +255,23 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 	if len(call.Arguments) == 0 {
 		call.Arguments = json.RawMessage(`{}`)
 	}
-	if call.Name == app.ChannelDocumentToolName {
+	if call.Name == app.ChannelDocumentToolName || call.Name == app.ChannelDocumentMediaToolName {
 		agentCall, err := s.app.AgentCallContext(request.Context(), claims, true)
 		if err != nil {
 			toolError(err.Error())
 			return
 		}
-		doc, err := s.app.AgentReadChannelDocument(request.Context(), agentCall, call.Arguments)
+		var result any
+		if call.Name == app.ChannelDocumentToolName {
+			result, err = s.app.AgentReadChannelDocument(request.Context(), agentCall, call.Arguments)
+		} else {
+			result, err = s.app.AgentChannelDocumentMedia(request.Context(), agentCall, call.Arguments)
+		}
 		if err != nil {
 			toolError(err.Error())
 			return
 		}
-		raw, _ := json.Marshal(doc)
+		raw, _ := json.Marshal(result)
 		respond(map[string]any{
 			"content": []map[string]any{{"type": "text", "text": string(raw)}},
 		})

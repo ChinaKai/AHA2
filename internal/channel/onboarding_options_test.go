@@ -76,7 +76,7 @@ func TestFeishuSensitiveGroupScopesAreOptIn(t *testing.T) {
 	}
 	for _, definition := range feishuPermissionCatalog {
 		if definition.ID == domain.FeishuFullGroupPermission {
-			if !definition.Sensitive || definition.Required || feishuPermissionCatalogVersion != 5 {
+			if !definition.Sensitive || definition.Required || feishuPermissionCatalogVersion != 6 {
 				t.Fatalf("unexpected sensitive permission %#v", definition)
 			}
 			return
@@ -133,6 +133,31 @@ func TestResolveFeishuCloudDocumentReadScopes(t *testing.T) {
 	}
 	if got := strings.Join(selection.RequestScopes, ","); got != "wiki:node:read,docx:document:readonly" {
 		t.Fatalf("cloud document request scopes=%#v", selection.RequestScopes)
+	}
+}
+
+func TestResolveFeishuCloudDocumentMediaScopeIsOptIn(t *testing.T) {
+	t.Parallel()
+	plugin := domain.ChannelPlugin{ProviderKey: "feishu"}
+	const scope = "docs:document.media:download"
+	for _, instance := range []domain.ChannelInstance{
+		{},
+		{CredentialConfigured: true},
+		{CredentialConfigured: true, Config: map[string]any{
+			"channel_permission_ids": []string{"messages_core", "cards", "cloud_docs_read"},
+		}},
+	} {
+		selection, err := resolveOnboardingSelection(instance, plugin, nil)
+		if err != nil || slices.Contains(selection.TenantScopes, scope) || slices.Contains(selection.RequestScopes, scope) {
+			t.Fatalf("media permission was selected by default: %#v, %v", selection, err)
+		}
+	}
+	instance := domain.ChannelInstance{CredentialConfigured: true, Config: map[string]any{
+		"channel_permission_ids": []string{"messages_core", "cards", "cloud_docs_read"},
+	}}
+	selection, err := resolveOnboardingSelection(instance, plugin, []string{"messages_core", "cloud_docs_read", "cloud_docs_media"})
+	if err != nil || !slices.Equal(selection.RequestScopes, []string{scope}) {
+		t.Fatalf("incremental media selection = %#v, %v", selection, err)
 	}
 }
 

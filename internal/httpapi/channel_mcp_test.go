@@ -120,17 +120,20 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 	check := func(token string, listed bool, wantError string) {
 		t.Helper()
 		status, names, _ := coreMCPToolsList(t, url, token)
-		if status != http.StatusOK || slices.Contains(names, app.ChannelDocumentToolName) != listed {
-			t.Fatalf("status=%d tools=%v, want listed=%v", status, names, listed)
+		for _, name := range []string{app.ChannelDocumentToolName, app.ChannelDocumentMediaToolName} {
+			if status != http.StatusOK || slices.Contains(names, name) != listed {
+				t.Fatalf("status=%d tools=%v, want %s listed=%v", status, names, name, listed)
+			}
+			call := coreMCPCallTool(t, url, token, name, args)
+			if !call.IsError || !strings.HasPrefix(call.Text, wantError) {
+				t.Fatalf("%s call=%#v, want %q", name, call, wantError)
+			}
 		}
-		call := coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, args)
-		if !call.IsError || !strings.HasPrefix(call.Text, wantError) {
-			t.Fatalf("call=%#v, want %q", call, wantError)
-		}
+		t.Logf("tools/list status=%d tools=%v outcome=%s", status, names, wantError)
 	}
 	check(token, true, "channel_doc_instance_unavailable:")
-	if _, names, _ := coreMCPToolsList(t, url, token); !slices.Equal(names, []string{app.ChannelDocumentToolName}) {
-		t.Fatalf("unbound Main tools=%v, want only the document tool", names)
+	if _, names, _ := coreMCPToolsList(t, url, token); !slices.Equal(names, []string{app.ChannelDocumentToolName, app.ChannelDocumentMediaToolName}) {
+		t.Fatalf("unbound Main tools=%v, want only the document tools", names)
 	}
 
 	seedControlChannel(t, h.database, task, turn, "active_route")
@@ -187,7 +190,7 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 	args := map[string]any{"url": "https://example.feishu.cn/wiki/mock-token"}
 
 	status, names, _ := coreMCPToolsList(t, url, token)
-	if status != http.StatusOK || !slices.Contains(names, app.ChannelDocumentToolName) {
+	if status != http.StatusOK || !slices.Contains(names, app.ChannelDocumentToolName) || slices.Contains(names, app.ChannelDocumentMediaToolName) {
 		t.Fatalf("pet channel document tool missing: status=%d tools=%v", status, names)
 	}
 	call := coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, args)
