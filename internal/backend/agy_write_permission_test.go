@@ -51,7 +51,7 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := workspace.LocalRunner{}
-	writeRoot, err := checkAgyWorkspace(context.Background(), Request{Runner: runner, WorkDir: root}, "inplace")
+	writeRoot, err := checkAgyWorkspace(context.Background(), Request{Runner: runner, WorkDir: root}, "root")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +69,10 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		args            json.RawMessage
 		location        string
 		readOnly        bool
+		fullWrite       bool
+		workDir         string
+		toolName        string
+		sessionID       string
 		ambiguousOption bool
 		allow           bool
 	}{
@@ -92,6 +96,9 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		{name: "git metadata", rawInput: write(".git/config")},
 		{name: "git pointer", rawInput: write(".git")},
 		{name: "case variant of git metadata", rawInput: write(".GIT/config")},
+		{name: "relative from nested cwd", workDir: filepath.Join(root, "subdir"), rawInput: write("new"), allow: true},
+		{name: "relative from sibling cwd", workDir: outside, rawInput: write("new")},
+		{name: "absolute inside workspace from sibling cwd", workDir: outside, rawInput: write(filepath.Join(root, "new")), allow: true},
 		{name: "file as parent", rawInput: write("regular/child")},
 		{name: "missing path", rawInput: json.RawMessage(`{"Content":"fixture"}`)},
 		{name: "path not a string", rawInput: json.RawMessage(`{"Path":12}`)},
@@ -100,16 +107,35 @@ func TestAgyNativeWritePermission(t *testing.T) {
 		{name: "conflicting arguments", rawInput: write("new"), args: write(outsideFile)},
 		{name: "conflicting location", rawInput: write("new"), location: outsideFile},
 		{name: "read only", rawInput: write("new"), readOnly: true},
+		{name: "read only outside root", rawInput: write(outsideFile), readOnly: true},
+		{name: "full access outside root", rawInput: write(filepath.Join(outside, traversalFile)), fullWrite: true, allow: true},
+		{name: "full access parent traversal", rawInput: write("../workspace-sibling/" + traversalFile), fullWrite: true, allow: true},
+		{name: "full access symlink", rawInput: write("escape-file"), fullWrite: true, allow: true},
+		{name: "full access hard link", rawInput: write("shared-inode"), fullWrite: true, allow: true},
+		{name: "full access git metadata", rawInput: write(".git/config"), fullWrite: true, allow: true},
+		{name: "full access non-regular target", rawInput: write("subdir"), fullWrite: true, allow: true},
+		{name: "full access ambiguous approval option", rawInput: write(outsideFile), fullWrite: true, ambiguousOption: true},
+		{name: "full access different tool", rawInput: write(outsideFile), fullWrite: true, toolName: "run_command"},
+		{name: "full access different session", rawInput: write(outsideFile), fullWrite: true, sessionID: "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			turn := agyTurn{
 				rpc:       &agyRPC{input: make(chan string, 1), done: make(chan struct{})},
 				sessionID: "fixture", prompting: true,
+				fullWrite: tc.fullWrite,
 			}
-			if !tc.readOnly {
-				turn.writeScope = scope
+			if !tc.readOnly && !tc.fullWrite {
+				scoped := *scope
+				if tc.workDir != "" {
+					scoped.workDir = tc.workDir
+				}
+				turn.writeScope = &scoped
 			}
-			tool := map[string]any{"name": "write_file", "kind": "edit", "rawInput": tc.rawInput}
+			toolName := tc.toolName
+			if toolName == "" {
+				toolName = "write_file"
+			}
+			tool := map[string]any{"name": toolName, "kind": "edit", "rawInput": tc.rawInput}
 			if tc.args != nil {
 				tool["args"] = tc.args
 			}
@@ -123,8 +149,12 @@ func TestAgyNativeWritePermission(t *testing.T) {
 			if tc.ambiguousOption {
 				options = append(options, map[string]string{"optionId": "grant-once", "kind": "allow_always"})
 			}
+			sessionID := tc.sessionID
+			if sessionID == "" {
+				sessionID = "fixture"
+			}
 			params, err := json.Marshal(map[string]any{
-				"sessionId": "fixture", "toolCall": tool, "options": options,
+				"sessionId": sessionID, "toolCall": tool, "options": options,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -150,24 +180,5 @@ func TestAgyNativeWritePermission(t *testing.T) {
 				t.Errorf("permission = %q, want %q", response.Result.Outcome.OptionID, want)
 			}
 		})
-	}
-}
-
-func TestAgyNativeWritePolicy(t *testing.T) {
-	for _, tc := range []struct {
-		filesystem, approval string
-		allow                bool
-	}{
-		{"workspace-write", "never", true},
-		{"workspace-write", "auto", true},
-		{"danger-full-access", "auto", true},
-		{"workspace-write", "", false},
-		{"workspace-write", "unknown", false},
-		{"read-only", "auto", false},
-		{"", "never", false},
-	} {
-		if agyNativeWriteAllowed(tc.filesystem, tc.approval) != tc.allow {
-			t.Errorf("write policy (%q, %q) did not match %t", tc.filesystem, tc.approval, tc.allow)
-		}
 	}
 }

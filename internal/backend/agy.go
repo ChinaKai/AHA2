@@ -68,21 +68,22 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 				turnErr = err
 			}
 		}()
-	} else {
-		check := "write"
-		if request.AgyInplace {
-			check = "inplace"
-		}
-		root, err := checkAgyWorkspace(ctx, request, check)
+	} else if request.Filesystem == "workspace-write" {
+		rootRequest := request
+		rootRequest.WorkDir = request.AgyWorkspaceRoot
+		root, err := checkAgyWorkspace(ctx, rootRequest, "root")
 		if err != nil {
 			return Result{}, err
 		}
 		if request.AgyInplace {
 			request.WorkDir = root
+		} else {
+			request.WorkDir, err = checkAgyWorkspace(ctx, request, "write")
+			if err != nil {
+				return Result{}, err
+			}
 		}
-		if agyNativeWriteAllowed(request.Filesystem, request.Approval) {
-			writeScope = &agyWriteScope{runner: request.Runner, workDir: request.WorkDir, root: root}
-		}
+		writeScope = &agyWriteScope{runner: request.Runner, workDir: request.WorkDir, root: root}
 	}
 
 	servers, allowed, proxy, err := agyMCPRegistrations(ctx, request)
@@ -106,7 +107,10 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 			result.ExitCode, turnErr = 1, err
 		}
 	}()
-	turn := &agyTurn{rpc: rpc, emit: emit, sessionID: request.ProviderSessionID, writeScope: writeScope}
+	turn := &agyTurn{
+		rpc: rpc, emit: emit, sessionID: request.ProviderSessionID,
+		writeScope: writeScope, fullWrite: request.Filesystem == "danger-full-access",
+	}
 	rpc.handle = turn.handleUpdate
 
 	var initialize struct {
@@ -207,6 +211,7 @@ type agyTurn struct {
 	prompting    bool
 	allowedTools map[string]bool
 	writeScope   *agyWriteScope
+	fullWrite    bool
 	agentToken   string
 	reply        strings.Builder
 	textTail     string

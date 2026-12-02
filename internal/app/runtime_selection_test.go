@@ -138,6 +138,23 @@ func TestOfficialCodexSelectionRejectsMissingOrUnknownAccount(t *testing.T) {
 	}
 }
 
+func TestAgyFilesystemPolicy(t *testing.T) {
+	for _, tc := range []struct{ snapshot, want string }{
+		{`{"filesystem":"danger-full-access","approval":"never"}`, "danger-full-access"},
+		{`{"filesystem":"danger-full-access"}`, "danger-full-access"},
+		{`{"filesystem":"workspace-write","approval":"unknown"}`, "workspace-write"},
+		{`{"filesystem":"read-only","approval":"auto"}`, "read-only"},
+		{`{"approval":"auto"}`, "read-only"},
+		{`{"filesystem":"unknown","approval":"auto"}`, "read-only"},
+		{`{"filesystem":17}`, "read-only"},
+		{`{"filesystem":"danger-full-access"`, "read-only"},
+	} {
+		if got := agyFilesystemPolicy(tc.snapshot); got != tc.want {
+			t.Errorf("agy filesystem for %s = %q, want %q", tc.snapshot, got, tc.want)
+		}
+	}
+}
+
 func TestAgyNativeRuntimeSnapshot(t *testing.T) {
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))

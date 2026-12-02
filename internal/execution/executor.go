@@ -136,6 +136,7 @@ func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, reques
 	}
 	backendRequest := newBackendRequest(request, request.Snapshot.WireModel, environment)
 	backendRequest.MCPProxyExpose = request.MCPProxyExpose
+	backendRequest.AgyWorkspaceRoot = request.Workspace.RootPath
 	if request.Workspace.ReadOnly || request.Task.ReadOnly {
 		backendRequest.Filesystem = "read-only"
 	}

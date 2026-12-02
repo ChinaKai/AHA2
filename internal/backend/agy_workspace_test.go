@@ -108,7 +108,7 @@ func TestAgyInplaceWorkspaceRoot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := Request{Runner: workspace.LocalRunner{}, WorkDir: tc.workDir}
-			got, err := checkAgyWorkspace(context.Background(), request, "inplace")
+			got, err := checkAgyWorkspace(context.Background(), request, "root")
 			if got != tc.want || (err != nil) != (tc.want == "") {
 				t.Fatalf("resolved root = %q, err = %v, want %q", got, err, tc.want)
 			}

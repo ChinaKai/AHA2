@@ -50,14 +50,15 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 ## 工作区与工具权限
 
 - 只读 Turn 要求 Git 工作区根目录，启动时强制切到 `plan`。AHA 在进程启动前和退出后核对 HEAD、索引、tracked 内容变化及 Git 可见的 untracked 文件。检测到变化会使 Turn 失败，变更留在原地供检查。每次采样上限为 30 秒。非 Git Workspace 中的只读 Turn（包括 inplace Task）、Git 列为未跟踪目录的嵌套仓库，以及采样超时的大仓库，都会因无法完成 fingerprint 而失败。
-- 写 Turn 使用 `default` 模式。worktree Task 使用经宿主核验的独立 Git worktree 作为工作目录和授权根。inplace Task 使用配置的 Workspace 根，AHA 会在 agy 所在宿主核对该路径与物理工作目录一致。对 inplace Task，若已保存的 Task 工作目录非空，且路径清理后与 Workspace 根不一致，agy 会拒绝启动。
-- inplace 的写入范围是整个 Workspace 根。其他 Task 的 worktree 若位于该根内，其中满足路径检查的文件也可被写入。
+- 写 Turn 使用 `default` 模式。worktree Task 以准备好的 Task worktree 为工作目录，inplace Task 以配置的 Workspace 根为工作目录。若 inplace Task 已保存的工作目录非空，且路径清理后与 Workspace 根不一致，agy 会拒绝启动。
+- `workspace-write` 只允许通过路径检查的原生写入，授权根是配置的 Workspace 根。AHA 在 agy 宿主核验物理 Workspace 根和已准备的 worktree。相对目标以 Task 工作目录解析。如果 worktree 在 Workspace 根外，worktree 内的文件也在授权范围外。其他 Task 的 worktree 若位于 Workspace 根内，其中满足检查的文件可被写入。
+- `danger-full-access` 下，AHA 对原生 `write_file` 的授权不检查目标路径。实际写入受 agy 工具和宿主用户权限约束。
 - agy 本身可以访问宿主用户可访问的文件。只读 Turn 的 Git 检查只覆盖工作区内 Git 可见的变更，范围外的路径、Git 忽略文件和在两次检查间恢复的变更无法通过该检查发现。审批时的路径检查覆盖请求当时的文件系统状态。检查和工具实际打开文件分两步，宿主需要负责阻止并发进程替换路径。
 - MCP 使用 AHA 已有的 Turn 注册和工具许可名单。HTTP 代理只转发本 Turn 注册的 MCP 端点。带认证的上游必须使用 HTTPS 或本机 loopback HTTP。普通 Turn 默认注入带 bearer 的 Core MCP，因此控制面的 Agent API `EffectiveURL` 必须满足同一要求。代理拒绝上游重定向，并保留 `Mcp-Session-Id` 等 MCP 传输头。agy 探测 `server/discover` 收到标准 `-32601` 后会继续发送 `initialize`。
 - SSH Workspace 通过现有 Agent API stdio 隧道访问远端 loopback。代理启动失败时 Turn 会报错。原生 Unix Workspace 直连本机代理。带 HTTP MCP 的 WSL Workspace 需要有可用的 loopback 隧道。
 - 随机 URL 在本 Turn 内具备访问对应 MCP 端点的能力。内置工具仍按 Turn capability 和各自的读写策略校验。Turn 结束或取消后代理关闭，agy 会话库中的旧 URL 随即失效。恢复会话时会重新注册本 Turn 的 URL。
 - HTTP MCP 的凭据只留在 AHA 代理侧。agy 进程不带 AHA Agent API bearer，需用已注册的 MCP 工具访问 AHA。只有 Agent Control HTTP API 提供的能力在 agy 中不可用，例如附件字节上传。带 `env` 的 stdio MCP 注册会在启动 CLI 前报错。
-- AHA 可为匹配本 Turn 许可名单的 MCP 工具和通过路径检查的原生 `write_file` 返回 `allow_once`。原生写入需要有效的 AHA 写入策略。目标取自 `rawInput.Path`，请求中的其他路径字段如有提供必须一致。AHA 在 agy 所在宿主检查路径，并拒绝授权根外的目标、父级穿越、符号链接、硬链接、非普通文件和 `.git` 路径。只读 Turn、无法识别的写请求以及原生命令继续拒绝。
+- AHA 可为匹配本 Turn 许可名单的 MCP 工具和获准的原生 `write_file` 返回 `allow_once`。原生写入以有效 filesystem 为准。只读 Task、只读 Workspace 或缺失、无效的 filesystem 均不给原生写权限。仅 `workspace-write` 要求 `rawInput.Path` 与其他已提供路径字段一致，并在 agy 宿主检查路径，拒绝越界、父级穿越、符号链接、硬链接、非普通文件和 `.git` 路径。原生命令请求继续拒绝。
 - agy 会把 MCP 工具名扁平化。服务名把 `-` 归一成 `_` 后，若两个命名空间相同，或其中一个加 `_` 后是另一个的前缀，agy Turn 会在注册时失败。普通 Main Turn 默认注入的 `aha2_collab`、`aha2_core`、`aha2_knowledge`、`aha2_workspace` 互不冲突。协作方式、知识开关和工作区绑定会影响实际列表。
 - `plan` 和 `default` 都按 AHA 提供的工具许可名单放行 MCP，端点继续独立检查权限。默认绑定工作区的可写 Main Turn 可使用 `workspace_process_start` 和 `workspace_process_stop`。只读 Task、只读权限快照和只读工作区没有这两项工作区写工具。托管进程启动会检查 cwd，进程本身继承宿主权限。原生 `write_file` 的路径限制只覆盖 ACP 文件审批。已授权的 MCP 工具可在自己的服务能力范围内执行命令或产生副作用。
 - AHA 在取消或超时时先向活跃会话发送 `session/cancel`，随后关掉 stdin，需要时终止进程树。ACP 原始流和 stderr 不进入 AHA 日志。CLI 的 ACP 日志参数指向 `/dev/null`。CLI 自身仍会写运行日志和会话数据。
@@ -82,14 +83,14 @@ AHA2_TEST_AGY=1 go test ./internal/workspace -run '^TestDetectAgyReal$' -count=1
 AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^proxy_resume_cancel$' -count=1 -v
 ```
 
-同一测试的三个子用例验证 worktree 和 inplace 的原生写入，以及 worktree 外写入被拒绝。
+同一测试验证 `workspace-write` 的 Workspace 内写入、根外拒绝，以及 `danger-full-access` 的根外写入。
 
 ```bash
-AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^(worktree_write|outside_write_rejected|inplace_write)$' -count=1 -v
+AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^(worktree_workspace_root_write|outside_write_rejected|full_access_outside_workspace|inplace_write)$' -count=1 -v
 ```
 
 设置 `AHA2_TEST_AGY_SSH=1` 可在同一台宿主上用临时 OpenSSH daemon 和测试密钥验证真实 agy 经 SSH runner 在两种 Task 隔离模式下执行原生写入。worktree 用例还覆盖 Node stdio MCP 隧道。测试需要 `sshd`、`ssh-keygen`、Node 和可启动测试 daemon 的用户权限。
 
 ```bash
-AHA2_TEST_AGY=1 AHA2_TEST_AGY_SSH=1 go test ./internal/execution -run '^TestAgyRealACP$/^ssh_(worktree|inplace)_write$' -count=1 -v
+AHA2_TEST_AGY=1 AHA2_TEST_AGY_SSH=1 go test ./internal/execution -run '^TestAgyRealACP$/^ssh_(worktree_full_access|inplace_write)$' -count=1 -v
 ```

@@ -124,7 +124,7 @@ func (turn *agyTurn) handlePermission(ctx context.Context, message agyWireMessag
 	valid := json.Unmarshal(message.Params, &params) == nil && turn.prompting &&
 		turn.sessionID != "" && params.SessionID == turn.sessionID
 	allow := valid && ((params.ToolCall.Kind == "other" && turn.allowedTools[params.ToolCall.Name]) ||
-		turn.writeScope.allows(ctx, params.ToolCall.writePath()))
+		turn.allowsNativeWrite(ctx, params.ToolCall))
 	ids := make(map[string]int, len(params.Options))
 	for _, option := range params.Options {
 		ids[option.ID]++

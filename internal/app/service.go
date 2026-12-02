@@ -1825,8 +1825,8 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		return
 	}
 	filesystem, approval := parsePermissionsJSON(snapshot.PermissionsJSON)
-	if snapshot.Backend == "agy" && !strictSnapshotWritable(snapshot.PermissionsJSON) {
-		filesystem = "read-only"
+	if snapshot.Backend == "agy" {
+		filesystem = agyFilesystemPolicy(snapshot.PermissionsJSON)
 	}
 	latestSessionUsage := cloneUsageMap(sessionUsageBaseline)
 	mcpServers, allowedTools := s.mcpRuntimeForTurn(ctx, task, turn.AgentID, agentAPIURL, turn.InboxBatchID)
@@ -3280,4 +3280,19 @@ func parsePermissionsJSON(value string) (filesystem, approval string) {
 		}
 	}
 	return filesystem, approval
+}
+
+// agyFilesystemPolicy requires an explicit filesystem setting in the Turn
+// snapshot. Native ACP file writes are independent of the approval setting.
+func agyFilesystemPolicy(permissionsJSON string) string {
+	var payload struct {
+		Filesystem string `json:"filesystem"`
+	}
+	if json.Unmarshal([]byte(permissionsJSON), &payload) == nil {
+		switch payload.Filesystem {
+		case "workspace-write", "danger-full-access":
+			return payload.Filesystem
+		}
+	}
+	return "read-only"
 }

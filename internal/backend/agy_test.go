@@ -21,7 +21,7 @@ func (*agyTestRunner) StreamsInput() bool { return true }
 
 func (runner *agyTestRunner) Run(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 	if command.Executable == "bash" {
-		if command.Args[len(command.Args)-1] == "write" {
+		if mode := command.Args[len(command.Args)-1]; mode == "write" || mode == "root" {
 			return workspace.Result{Stdout: command.Dir + "\n"}, nil
 		}
 		runner.scans++
@@ -183,7 +183,7 @@ func TestAgyACPLifecycle(t *testing.T) {
 				return workspace.Result{}, nil
 			}}
 			request := Request{
-				Runner: runner, WorkDir: "/task", Filesystem: filesystem, Model: wireModel,
+				Runner: runner, WorkDir: "/task", AgyWorkspaceRoot: "/workspace", Filesystem: filesystem, Model: wireModel,
 				Environment: map[string]string{
 					"API_URL":              "http://127.0.0.1:8766",
 					"AHA2_AGENT_API_TOKEN": token,

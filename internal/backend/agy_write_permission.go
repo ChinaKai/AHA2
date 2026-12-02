@@ -23,9 +23,6 @@ type agyPermissionToolCall struct {
 }
 
 func (tool agyPermissionToolCall) writePath() string {
-	if tool.Name != "write_file" || tool.Kind != "edit" {
-		return ""
-	}
 	target := agyWritePath(tool.RawInput)
 	if target == "" || (len(tool.Args) != 0 && agyWritePath(tool.Args) != target) {
 		return ""
@@ -84,9 +81,9 @@ type agyWriteScope struct {
 	root    string
 }
 
-func agyNativeWriteAllowed(filesystem, approval string) bool {
-	return (filesystem == "workspace-write" || filesystem == "danger-full-access") &&
-		(approval == "never" || approval == "auto")
+func (turn *agyTurn) allowsNativeWrite(ctx context.Context, tool agyPermissionToolCall) bool {
+	return tool.Name == "write_file" && tool.Kind == "edit" &&
+		(turn.fullWrite || turn.writeScope.allows(ctx, tool.writePath()))
 }
 
 func (scope *agyWriteScope) allows(ctx context.Context, target string) bool {
@@ -94,15 +91,12 @@ func (scope *agyWriteScope) allows(ctx context.Context, target string) bool {
 		strings.Contains(target, "://") || strings.HasSuffix(target, "/") || strings.ContainsAny(target, "\x00\r\n\\\uFFFD") {
 		return false
 	}
-	relative := target
-	if path.IsAbs(target) {
-		var ok bool
-		relative, ok = strings.CutPrefix(target, scope.root+"/")
-		if !ok {
-			return false
-		}
+	if !path.IsAbs(target) {
+		// Preserve the raw components until traversal has been checked.
+		target = scope.workDir + "/" + target
 	}
-	if agyUnsafePathComponent(relative) {
+	relative, ok := strings.CutPrefix(target, scope.root+"/")
+	if !ok || agyUnsafePathComponent(relative) {
 		return false
 	}
 	relative = path.Clean(relative)
@@ -111,7 +105,7 @@ func (scope *agyWriteScope) allows(ctx context.Context, target string) bool {
 	}
 	result, err := scope.runner.Run(ctx, workspace.Command{
 		Executable: "bash", Args: []string{"-c", agyVerifyWritePath, "aha2-agy-write-path", scope.root, relative},
-		Dir: scope.workDir, Timeout: 10 * time.Second, OutputLimit: 1024, KillTree: true,
+		Dir: scope.root, Timeout: 10 * time.Second, OutputLimit: 1024, KillTree: true,
 	}, nil)
 	return err == nil && ctx.Err() == nil && result.ExitCode == 0
 }

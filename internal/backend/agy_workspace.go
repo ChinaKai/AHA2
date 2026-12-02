@@ -14,7 +14,7 @@ import (
 // content. It does not write objects and disables Git's optional index writes.
 const agyWorkspaceCheck = `
 set -euo pipefail
-if [ "$1" = inplace ]; then
+if [ "$1" = root ]; then
   pwd -P
   exit
 fi
@@ -53,14 +53,13 @@ func checkAgyWorkspace(ctx context.Context, request Request, mode string) (strin
 	if ctx.Err() != nil {
 		return "", context.Cause(ctx)
 	}
-	if mode == "inplace" {
+	if mode == "root" {
 		root := strings.TrimSuffix(result.Stdout, "\n")
-		// Match the configured root against the host's physical cwd before
-		// using that cwd for both ACP and write permission checks.
+		// Verify the configured boundary on the host running ACP.
 		if err != nil || result.ExitCode != 0 || root == "/" || !path.IsAbs(root) ||
 			strings.ContainsAny(root, "\x00\r\n\\\uFFFD") || agyUnsafePathComponent(root) ||
 			agyUnsafePathComponent(request.WorkDir) || root != path.Clean(request.WorkDir) {
-			return "", errors.New("agy could not resolve the inplace Workspace root")
+			return "", errors.New("agy could not resolve the Workspace root")
 		}
 		return root, nil
 	}
