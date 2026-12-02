@@ -489,9 +489,9 @@ func agentCoreMCPToolsNamed(names []string) []mcpTool {
 }
 
 func coreMCPTools() []mcpTool {
-	stringArray := func(description string) map[string]any {
+	stringArray := func() map[string]any {
 		return map[string]any{
-			"type": "array", "items": map[string]any{"type": "string"}, "description": description,
+			"type": "array", "items": map[string]any{"type": "string"},
 		}
 	}
 	return []mcpTool{
@@ -551,37 +551,22 @@ func coreMCPTools() []mcpTool {
 			},
 		},
 		{
-			Name: "memory_update",
-			Description: "Update this Task's state card: the short note the Owner reads on the Task page and the " +
-				"next Turn reads in its prompt. Main Agent only. Call it before the final answer of every Turn; " +
-				"status, next_steps and open_questions replace what was there, so send the current picture, not a log. " +
-				"When several things are moving in parallel, record them as lines so the Owner and pet can see who can move them forward. " +
-				"A goal change goes in the same call.",
+			Name:        "memory_update",
+			Description: "Main before final: replace state, merge lines by id. Include goal reason.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"status": map[string]any{
-						"type": "string", "maxLength": 600,
-						"description": "Where the work stands right now, in one short paragraph (up to 600 characters). Replaces the previous status.",
-					},
-					"next_steps":     stringArray("What comes next, up to 6 short entries. Replaces the previous list; send [] when nothing is left."),
-					"open_questions": stringArray("Decisions waiting on the Owner, up to 6 entries. Replaces the previous list; send [] once they are answered."),
-					"lines":          taskLinePatchSchema(),
-					"add_constraints": stringArray("Standing decisions or limits the Owner stated that later Turns must keep (for example \"do not change the public API\"). " +
-						"Appended; at most 12 are kept."),
-					"remove_constraints": stringArray("Exact text of constraints that no longer apply."),
-					"current_goal": map[string]any{
-						"type": "string", "maxLength": 2000,
-						"description": "The new Task goal, only when the goal really changed. Requires goal_reason.",
-					},
+					"status":             map[string]any{"type": "string", "maxLength": 600},
+					"next_steps":         stringArray(),
+					"open_questions":     stringArray(),
+					"lines":              taskLinePatchSchema(),
+					"add_constraints":    stringArray(),
+					"remove_constraints": stringArray(),
+					"current_goal":       map[string]any{"type": "string", "maxLength": 2000},
 					"goal_change_type": map[string]any{
 						"type": "string", "enum": []string{"set", "revise", "pause", "resume", "complete", "reopen"},
-						"description": "Kind of goal change; defaults to revise.",
 					},
-					"goal_reason": map[string]any{
-						"type": "string", "maxLength": 500,
-						"description": "Why the goal changed. Required with current_goal.",
-					},
+					"goal_reason": map[string]any{"type": "string", "maxLength": 500},
 				},
 				"required": []string{}, "additionalProperties": false,
 			},
@@ -673,25 +658,22 @@ func coreMCPTools() []mcpTool {
 
 // taskLinePatchSchema describes the same merge contract as the HTTP endpoint.
 func taskLinePatchSchema() map[string]any {
-	text := func(description string) map[string]any {
-		return map[string]any{"type": "string", "maxLength": domain.TaskLineMaxTextRunes, "description": description}
+	text := func() map[string]any {
+		return map[string]any{"type": "string", "maxLength": domain.TaskLineMaxTextRunes}
 	}
 	return map[string]any{
 		"type": "array",
-		"description": "Merge by id. Omitted lines and fields stay as they were. Keep at most 8 lines that are not closed. " +
-			"For a new line send id, title, owner and state. Set state to closed to close a line and open to reopen it.",
 		"items": map[string]any{
 			"type": "object", "required": []string{"id"}, "additionalProperties": false,
 			"properties": map[string]any{
-				"id":    map[string]any{"type": "string", "pattern": domain.TaskLineIDPattern, "description": "Stable ID, unique within the Task."},
-				"title": text("What the line is about."),
-				"owner": map[string]any{"type": "string", "enum": []string{domain.TaskLineOwnerSelf, domain.TaskLineOwnerOwner, domain.TaskLineOwnerOther},
-					"description": "Who can move the line forward: the Task itself, the Owner, or someone else."},
-				"who":     text("Name the responsible person or team when owner is other."),
+				"id":      map[string]any{"type": "string", "pattern": domain.TaskLineIDPattern},
+				"title":   text(),
+				"owner":   map[string]any{"type": "string", "enum": []string{domain.TaskLineOwnerSelf, domain.TaskLineOwnerOwner, domain.TaskLineOwnerOther}},
+				"who":     text(),
 				"state":   map[string]any{"type": "string", "enum": []string{domain.TaskLineOpen, domain.TaskLineWaiting, domain.TaskLineBlocked, domain.TaskLineClosed}},
-				"step":    text("Where the work stands, in one sentence."),
-				"blocker": text("What blocks the line. Send an empty string to clear it."),
-				"plan":    text("How to unblock the line and who needs to act. Send an empty string to clear it."),
+				"step":    text(),
+				"blocker": text(),
+				"plan":    text(),
 			},
 		},
 	}
