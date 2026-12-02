@@ -449,11 +449,21 @@ func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
 	return counts, mirrors.Err()
 }
 
+// TaskStatusSource describes the writer of this transition, independently of
+// who created the Task or sent the message that started a Turn.
+type TaskStatusSource string
+
+const (
+	TaskStatusSourceDefault    TaskStatusSource = ""
+	TaskStatusSourcePetControl TaskStatusSource = "pet_control"
+)
+
 type TaskStatusChange struct {
 	TaskID string
 	From   domain.TaskStatus
 	To     domain.TaskStatus
 	At     time.Time
+	Source TaskStatusSource
 }
 
 type TaskStatusListener func(context.Context, TaskStatusChange)
@@ -465,14 +475,18 @@ func (s *Store) SetTaskStatusListener(listener TaskStatusListener) {
 }
 
 func (s *Store) UpdateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string) error {
-	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, false)
+	return s.UpdateTaskStatusWithSource(ctx, id, from, to, updatedAt, completedAt, TaskStatusSourceDefault)
+}
+
+func (s *Store) UpdateTaskStatusWithSource(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, source TaskStatusSource) error {
+	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, false, source)
 }
 
 // updateTaskStatus writes the status with a compare-and-set on the current
 // value. guardNoActiveTurn additionally makes the write conditional on there
 // being no queued/active Turn in the same statement, so task completion cannot
 // race a scheduler that just created a Turn.
-func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, guardNoActiveTurn bool) error {
+func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, guardNoActiveTurn bool, source TaskStatusSource) error {
 	if err := domain.ValidateTaskTransition(from, to); err != nil {
 		return err
 	}
@@ -510,7 +524,7 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	listener := s.statusListener
 	s.statusMu.RUnlock()
 	if listener != nil {
-		listener(ctx, TaskStatusChange{TaskID: id, From: from, To: to, At: time.Now().UTC()})
+		listener(ctx, TaskStatusChange{TaskID: id, From: from, To: to, At: time.Now().UTC(), Source: source})
 	}
 	return nil
 }

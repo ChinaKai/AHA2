@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 func (s *Service) petManageableTask(ctx context.Context, taskID string) (domain.Task, domain.OwnerAssistant, error) {
@@ -98,7 +99,7 @@ func (s *Service) PetCompleteTaskWithDecision(ctx context.Context, taskID, decis
 		ReviewDecision: decision, ReviewReason: reason, ReviewTaskID: reviewTaskID,
 		ReviewDecidedAt: s.now().UTC(), ReviewDecidedBy: "pet",
 	}
-	if err := s.completeTask(ctx, task.ID, audit); err != nil {
+	if err := s.completeTask(ctx, task.ID, audit, store.TaskStatusSourcePetControl); err != nil {
 		return task, err
 	}
 	return s.store.Task(ctx, task.ID)
@@ -109,7 +110,7 @@ func (s *Service) PetReopenTask(ctx context.Context, taskID string) (domain.Task
 	if err != nil {
 		return domain.Task{}, err
 	}
-	if err := s.ReopenTask(ctx, task.ID); err != nil {
+	if err := s.reopenTask(ctx, task.ID, store.TaskStatusSourcePetControl); err != nil {
 		return task, err
 	}
 	return s.store.Task(ctx, task.ID)
@@ -130,7 +131,7 @@ func (s *Service) PetInterruptTask(ctx context.Context, taskID string) (domain.T
 		return task, activeErr
 	}
 	if round, activeErr := s.store.ActiveRound(ctx, task.ID); activeErr == nil {
-		if err := s.InterruptRound(ctx, round.ID); err != nil {
+		if err := s.interruptRound(ctx, round.ID, store.TaskStatusSourcePetControl); err != nil {
 			return task, err
 		}
 		return s.store.Task(ctx, task.ID)

@@ -1181,6 +1181,10 @@ func (s *Service) InterruptTurn(ctx context.Context, turnID string) error {
 }
 
 func (s *Service) InterruptRound(ctx context.Context, roundID string) error {
+	return s.interruptRound(ctx, roundID, store.TaskStatusSourceDefault)
+}
+
+func (s *Service) interruptRound(ctx context.Context, roundID string, source store.TaskStatusSource) error {
 	round, err := s.store.Round(ctx, roundID)
 	if err != nil {
 		return err
@@ -1239,7 +1243,7 @@ func (s *Service) InterruptRound(ctx context.Context, roundID string) error {
 	}
 	task, err := s.store.Task(ctx, round.TaskID)
 	if err == nil && !task.Status.Terminal() && task.Status != domain.TaskWaitingUser {
-		_ = s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, timeString(now), "")
+		_ = s.store.UpdateTaskStatusWithSource(ctx, task.ID, task.Status, domain.TaskWaitingUser, timeString(now), "", source)
 	}
 	if closed {
 		s.emit(ctx, round.TaskID, "round", round.ID, "round_interrupted", map[string]any{
@@ -1250,10 +1254,10 @@ func (s *Service) InterruptRound(ctx context.Context, roundID string) error {
 }
 
 func (s *Service) CompleteTask(ctx context.Context, taskID string) error {
-	return s.completeTask(ctx, taskID, nil)
+	return s.completeTask(ctx, taskID, nil, store.TaskStatusSourceDefault)
 }
 
-func (s *Service) completeTask(ctx context.Context, taskID string, decision *domain.TaskReviewDecision) error {
+func (s *Service) completeTask(ctx context.Context, taskID string, decision *domain.TaskReviewDecision, source store.TaskStatusSource) error {
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		return err
@@ -1264,7 +1268,7 @@ func (s *Service) completeTask(ctx context.Context, taskID string, decision *dom
 	// The store update is guarded by NOT EXISTS(active turn); a scheduler that
 	// wins the race makes it return ErrActiveTurn instead of completing.
 	now := s.now().UTC()
-	if err := s.store.CompleteTaskWithReviewDecision(ctx, task.ID, task.Status, timeString(now), decision); err != nil {
+	if err := s.store.CompleteTaskWithSource(ctx, task.ID, task.Status, timeString(now), decision, source); err != nil {
 		return err
 	}
 	s.recordTaskLifecycleGoalEvent(ctx, task, "complete", "Task 标记为完成（系统记录）")
@@ -1303,6 +1307,10 @@ func (s *Service) CleanupTaskScratchIn(ctx context.Context, item domain.Workspac
 }
 
 func (s *Service) ReopenTask(ctx context.Context, taskID string) error {
+	return s.reopenTask(ctx, taskID, store.TaskStatusSourceDefault)
+}
+
+func (s *Service) reopenTask(ctx context.Context, taskID string, source store.TaskStatusSource) error {
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		return err
@@ -1321,7 +1329,7 @@ func (s *Service) ReopenTask(ctx context.Context, taskID string) error {
 		return fmt.Errorf("task is %s", task.Status)
 	}
 	now := s.now().UTC()
-	if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, timeString(now), ""); err != nil {
+	if err := s.store.UpdateTaskStatusWithSource(ctx, task.ID, task.Status, domain.TaskWaitingUser, timeString(now), "", source); err != nil {
 		return err
 	}
 	s.recordTaskLifecycleGoalEvent(ctx, task, "reopen", "Task 重新打开（系统记录）")

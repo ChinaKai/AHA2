@@ -35,5 +35,10 @@ func (s *Store) migrateTaskReviewDecision(ctx context.Context) error {
 // The update is guarded by NOT EXISTS(active turn), so it cannot commit while a
 // scheduler is creating a Turn for the same Task.
 func (s *Store) CompleteTaskWithReviewDecision(ctx context.Context, id string, from domain.TaskStatus, at string, decision *domain.TaskReviewDecision) error {
-	return s.updateTaskStatus(ctx, id, from, domain.TaskCompleted, at, at, decision, true)
+	return s.CompleteTaskWithSource(ctx, id, from, at, decision, TaskStatusSourceDefault)
+}
+
+// CompleteTaskWithSource carries the source on the resulting status event.
+func (s *Store) CompleteTaskWithSource(ctx context.Context, id string, from domain.TaskStatus, at string, decision *domain.TaskReviewDecision, source TaskStatusSource) error {
+	return s.updateTaskStatus(ctx, id, from, domain.TaskCompleted, at, at, decision, true, source)
 }

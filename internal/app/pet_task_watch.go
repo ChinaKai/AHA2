@@ -61,6 +61,10 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	if s == nil || change.TaskID == "" || change.TaskID == petTaskID || !petStatusNotifies(change.To) {
 		return
 	}
+	// Keep the follow and its deduplication state for a later independent Turn.
+	if change.Source == store.TaskStatusSourcePetControl {
+		return
+	}
 	watch, err := s.store.PetTaskWatch(ctx, change.TaskID)
 	if err != nil || watch.IsIgnored() {
 		return
@@ -70,7 +74,9 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 		return
 	}
 	turn, _ := s.store.LatestTurnForAgent(ctx, task.ID, "main")
-	if watch.LastNotifiedStatus == string(change.To) && watch.LastNotifiedTurnID == turn.ID {
+	// Reopening after a silent pet completion can return to the same status
+	// and Turn that were last reported. The completed state makes this new.
+	if change.From != domain.TaskCompleted && watch.LastNotifiedStatus == string(change.To) && watch.LastNotifiedTurnID == turn.ID {
 		return
 	}
 	if err := s.store.MarkPetTaskWatchNotified(ctx, task.ID, string(change.To), turn.ID, s.now().UTC()); err != nil {
