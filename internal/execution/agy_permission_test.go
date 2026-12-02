@@ -21,6 +21,11 @@ import (
 // performs the requested operation.
 const agyPermissionProbe = `#!/usr/bin/env bash
 set -euo pipefail
+skip=false
+for arg in "$@"; do
+  if [[ $arg == --dangerously-skip-permissions ]]; then skip=true; fi
+done
+printf '%s\n' "$skip" > "$AHA2_TEST_AGY_PERMISSION_TRACE"
 read_call() {
   IFS= read -r message
   [[ $message == *"\"method\":\"$1\""* ]]
@@ -33,9 +38,9 @@ respond() {
 read_call initialize
 respond '{"protocolVersion":1}'
 read_call session/new
-respond '{"sessionId":"fixture","modes":{"availableModes":[{"id":"plan"},{"id":"default"}]}}'
+respond '{"sessionId":"fixture","modes":{"availableModes":[{"id":"plan"},{"id":"accept-edits"},{"id":"default"}]}}'
 read_call session/set_mode
-printf '%s\n' "$message" > "$AHA2_TEST_AGY_PERMISSION_TRACE"
+printf '%s\n' "$message" >> "$AHA2_TEST_AGY_PERMISSION_TRACE"
 respond '{}'
 read_call session/prompt
 printf '%s\n' "$AHA2_TEST_AGY_PERMISSION_REQUEST"
@@ -84,33 +89,37 @@ func TestAgyExecuteWritePermissions(t *testing.T) {
 		name, filesystem, approval, target, toolName, kind string
 		workspaceRoot, worktree, wantErr                   string
 		workspaceReadOnly, taskReadOnly                    bool
-		wantPlan, wantAllow                                bool
+		wantMode                                           string
+		wantAllow, duplicateAllow, crossSession            bool
 	}{
-		{name: "filesystem_read_only", filesystem: "read-only", approval: "auto", target: inside, wantPlan: true},
-		{name: "workspace_read_only", filesystem: "danger-full-access", approval: "never", target: inside, workspaceReadOnly: true, wantPlan: true},
-		{name: "task_read_only", filesystem: "danger-full-access", approval: "auto", target: inside, taskReadOnly: true, wantPlan: true},
-		{name: "scoped_workspace_root", filesystem: "workspace-write", approval: "never", target: inside, worktree: worktree, wantAllow: true},
-		{name: "scoped_outside_workspace", filesystem: "workspace-write", approval: "auto", target: outside},
-		{name: "scoped_sibling_worktree", filesystem: "workspace-write", approval: "never", target: "inside-worktree.txt", worktree: worktree},
-		{name: "scoped_wrong_kind", filesystem: "workspace-write", approval: "never", target: inside, kind: "other"},
-		{name: "full_access", filesystem: "danger-full-access", approval: "auto", target: outside, wantAllow: true},
-		{name: "full_wrong_kind", filesystem: "danger-full-access", approval: "never", target: outside, kind: "other"},
-		{name: "scoped_on_request", filesystem: "workspace-write", approval: "on-request", target: inside, wantPlan: true},
-		{name: "scoped_untrusted", filesystem: "workspace-write", approval: "untrusted", target: inside, wantPlan: true},
-		{name: "scoped_missing_approval", filesystem: "workspace-write", target: inside, wantPlan: true},
-		{name: "full_on_request", filesystem: "danger-full-access", approval: "on-request", target: inside, wantPlan: true},
-		{name: "full_untrusted", filesystem: "danger-full-access", approval: "untrusted", target: inside, wantPlan: true},
-		{name: "full_missing_approval", filesystem: "danger-full-access", target: inside, wantPlan: true},
-		{name: "full_command_never", filesystem: "danger-full-access", approval: "never", toolName: "run_command", kind: "execute", wantAllow: true},
-		{name: "full_command_auto", filesystem: "danger-full-access", approval: "auto", toolName: "run_command", kind: "execute", wantAllow: true},
-		{name: "full_command_on_request", filesystem: "danger-full-access", approval: "on-request", toolName: "run_command", kind: "execute", wantPlan: true},
-		{name: "full_command_untrusted", filesystem: "danger-full-access", approval: "untrusted", toolName: "run_command", kind: "execute", wantPlan: true},
-		{name: "full_command_missing_approval", filesystem: "danger-full-access", toolName: "run_command", kind: "execute", wantPlan: true},
-		{name: "scoped_command", filesystem: "workspace-write", approval: "never", toolName: "run_command", kind: "execute"},
-		{name: "read_only_command", filesystem: "read-only", approval: "auto", toolName: "run_command", kind: "execute", wantPlan: true},
-		{name: "full_unlisted_mcp", filesystem: "danger-full-access", approval: "never", toolName: "mcp_aha2_core_unknown", kind: "other"},
-		{name: "full_mcp_as_command", filesystem: "danger-full-access", approval: "never", toolName: "mcp_aha2_core_unknown", kind: "execute"},
-		{name: "full_write_as_command", filesystem: "danger-full-access", approval: "never", toolName: "write_file", kind: "execute"},
+		{name: "filesystem_read_only", filesystem: "read-only", approval: "auto", target: inside, wantMode: "plan"},
+		{name: "unspecified_filesystem", approval: "never", target: inside, wantMode: "plan"},
+		{name: "workspace_read_only", filesystem: "danger-full-access", approval: "never", target: inside, workspaceReadOnly: true, wantMode: "plan"},
+		{name: "task_read_only", filesystem: "danger-full-access", approval: "auto", target: inside, taskReadOnly: true, wantMode: "plan"},
+		{name: "scoped_edit_request_inside", filesystem: "workspace-write", approval: "never", target: inside, worktree: worktree, wantMode: "accept-edits"},
+		{name: "scoped_edit_request_outside", filesystem: "workspace-write", approval: "auto", target: outside, wantMode: "accept-edits"},
+		{name: "scoped_mcp", filesystem: "workspace-write", approval: "never", toolName: "mcp_aha2-pet_tool-with-hyphens", kind: "other", wantMode: "accept-edits", wantAllow: true},
+		{name: "scoped_unknown_kind", filesystem: "workspace-write", approval: "never", toolName: "future_tool", kind: "future-kind", wantMode: "accept-edits"},
+		{name: "full_edit_file", filesystem: "danger-full-access", approval: "auto", toolName: "edit_file", target: outside, wantMode: "default", wantAllow: true},
+		{name: "full_unknown_kind", filesystem: "danger-full-access", approval: "never", toolName: "future_tool", kind: "future-kind", wantMode: "default", wantAllow: true},
+		{name: "full_duplicate_allow", filesystem: "danger-full-access", approval: "never", toolName: "edit_file", target: outside, wantMode: "default", duplicateAllow: true},
+		{name: "full_cross_session", filesystem: "danger-full-access", approval: "never", kind: "other", wantMode: "default", crossSession: true},
+		{name: "scoped_on_request", filesystem: "workspace-write", approval: "on-request", target: inside, wantMode: "plan"},
+		{name: "scoped_untrusted", filesystem: "workspace-write", approval: "untrusted", target: inside, wantMode: "plan"},
+		{name: "scoped_missing_approval", filesystem: "workspace-write", target: inside, wantMode: "plan"},
+		{name: "full_on_request", filesystem: "danger-full-access", approval: "on-request", target: inside, wantMode: "plan"},
+		{name: "full_untrusted", filesystem: "danger-full-access", approval: "untrusted", target: inside, wantMode: "plan"},
+		{name: "full_missing_approval", filesystem: "danger-full-access", target: inside, wantMode: "plan"},
+		{name: "full_command_never", filesystem: "danger-full-access", approval: "never", toolName: "run_command", kind: "execute", wantMode: "default", wantAllow: true},
+		{name: "full_command_auto", filesystem: "danger-full-access", approval: "auto", toolName: "run_command", kind: "execute", wantMode: "default", wantAllow: true},
+		{name: "full_command_on_request", filesystem: "danger-full-access", approval: "on-request", toolName: "run_command", kind: "execute", wantMode: "plan"},
+		{name: "full_command_untrusted", filesystem: "danger-full-access", approval: "untrusted", toolName: "run_command", kind: "execute", wantMode: "plan"},
+		{name: "full_command_missing_approval", filesystem: "danger-full-access", toolName: "run_command", kind: "execute", wantMode: "plan"},
+		{name: "scoped_command", filesystem: "workspace-write", approval: "never", toolName: "run_command", kind: "execute", wantMode: "accept-edits"},
+		{name: "read_only_command", filesystem: "read-only", approval: "auto", toolName: "run_command", kind: "execute", wantMode: "plan"},
+		{name: "full_mcp", filesystem: "danger-full-access", approval: "never", toolName: "mcp_aha2-pet_aha_pet_work_state", kind: "other", wantMode: "default", wantAllow: true},
+		{name: "full_mcp_as_command", filesystem: "danger-full-access", approval: "never", toolName: "mcp_aha2-pet_aha_pet_work_state", kind: "execute", wantMode: "default", wantAllow: true},
+		{name: "full_write_as_command", filesystem: "danger-full-access", approval: "never", toolName: "write_file", kind: "execute", wantMode: "default", wantAllow: true},
 		{name: "invalid_workspace_root", filesystem: "workspace-write", approval: "never", workspaceRoot: alias, target: inside, wantErr: "could not resolve the Workspace root"},
 		{name: "invalid_worktree", filesystem: "workspace-write", approval: "never", worktree: root, target: inside, wantErr: "require an independent Git worktree"},
 	} {
@@ -127,18 +136,26 @@ func TestAgyExecuteWritePermissions(t *testing.T) {
 			if toolName == "run_command" {
 				input = map[string]any{"CommandLine": "pwd", "WaitMsBeforeAsync": 5000}
 			}
+			options := []map[string]string{
+				{"optionId": "allow", "kind": "allow_once"},
+				{"optionId": "reject", "kind": "reject_once"},
+			}
+			if tc.duplicateAllow {
+				options = append(options, map[string]string{"optionId": "allow", "kind": "reject_once"})
+			}
+			sessionID := "fixture"
+			if tc.crossSession {
+				sessionID = "other-session"
+			}
 			message, err := json.Marshal(map[string]any{
 				"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission",
 				"params": map[string]any{
-					"sessionId": "fixture",
+					"sessionId": sessionID,
 					"toolCall": map[string]any{
 						"name": toolName, "kind": kind,
 						"rawInput": input,
 					},
-					"options": []map[string]string{
-						{"optionId": "allow", "kind": "allow_once"},
-						{"optionId": "reject", "kind": "reject_once"},
-					},
+					"options": options,
 				},
 			})
 			if err != nil {
@@ -178,22 +195,20 @@ func TestAgyExecuteWritePermissions(t *testing.T) {
 			if err != nil || result.Reply != "fixture complete" {
 				t.Fatalf("Execute reply = %q, err = %v", result.Reply, err)
 			}
-			mode, option := readAgyPermissionTrace(t, trace)
-			wantMode, wantOption := "default", "reject"
-			if tc.wantPlan {
-				wantMode = "plan"
-			}
+			mode, option, skip := readAgyPermissionTrace(t, trace)
+			wantOption := "reject"
 			if tc.wantAllow {
 				wantOption = "allow"
 			}
-			if mode != wantMode || option != wantOption {
-				t.Errorf("ACP mode, permission = %q, %q; want %q, %q", mode, option, wantMode, wantOption)
+			wantSkip := tc.wantMode == "default"
+			if mode != tc.wantMode || option != wantOption || skip != wantSkip {
+				t.Errorf("ACP mode, permission, skip flag = %q, %q, %v; want %q, %q, %v", mode, option, skip, tc.wantMode, wantOption, wantSkip)
 			}
 		})
 	}
 }
 
-func readAgyPermissionTrace(t *testing.T, path string) (string, string) {
+func readAgyPermissionTrace(t *testing.T, path string) (string, string, bool) {
 	t.Helper()
 	file, err := os.Open(path)
 	if err != nil {
@@ -215,6 +230,10 @@ func readAgyPermissionTrace(t *testing.T, path string) (string, string) {
 		} `json:"result"`
 	}
 	decoder := json.NewDecoder(file)
+	var skip bool
+	if err := decoder.Decode(&skip); err != nil {
+		t.Fatal(err)
+	}
 	if err := decoder.Decode(&mode); err != nil {
 		t.Fatal(err)
 	}
@@ -224,5 +243,5 @@ func readAgyPermissionTrace(t *testing.T, path string) (string, string) {
 	if permission.ID != "permission" || permission.Result.Outcome.Kind != "selected" {
 		t.Fatalf("invalid ACP permission reply: %+v", permission)
 	}
-	return mode.Params.ID, permission.Result.Outcome.ID
+	return mode.Params.ID, permission.Result.Outcome.ID, skip
 }

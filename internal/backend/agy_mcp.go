@@ -29,9 +29,9 @@ type agyStdioMCP struct {
 	Env     []agyMCPValue `json:"env"`
 }
 
-var agyToolIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+var agyMCPServerName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-func agyMCPRegistrations(ctx context.Context, request Request) ([]any, map[string]bool, *agyMCPProxy, error) {
+func agyMCPRegistrations(ctx context.Context, request Request) ([]any, *agyMCPProxy, error) {
 	var proxy *agyMCPProxy
 	ready := false
 	defer func() {
@@ -41,21 +41,18 @@ func agyMCPRegistrations(ctx context.Context, request Request) ([]any, map[strin
 	}()
 
 	servers := make([]any, 0, len(request.MCPServers))
-	allowed := make(map[string]bool)
 	namespaces := make(map[string]bool)
 	for _, server := range request.MCPServers {
-		namespace := strings.ReplaceAll(server.Name, "-", "_")
-		namespaceKey := strings.ToLower(namespace)
-		if !agyToolIdentifier.MatchString(server.Name) || namespaces[namespaceKey] {
-			return nil, nil, nil, errors.New("agy ACP: invalid or ambiguous MCP server namespace")
+		namespaceKey := strings.ToLower(strings.ReplaceAll(server.Name, "-", "_"))
+		if !agyMCPServerName.MatchString(server.Name) || namespaces[namespaceKey] {
+			return nil, nil, errors.New("agy ACP: invalid or ambiguous MCP server namespace")
 		}
 		// A flat tool name has no delimiter separating namespaces that
-		// share an underscore-delimited prefix. This ambiguity exists even
-		// when only one of the two tools appears in AllowedTools. Compare
-		// case-insensitively in case agy also folds names to lowercase.
+		// share an underscore-delimited prefix. Reject ambiguous
+		// registrations even if agy normalizes separators or case.
 		for registered := range namespaces {
 			if strings.HasPrefix(namespaceKey, registered+"_") || strings.HasPrefix(registered, namespaceKey+"_") {
-				return nil, nil, nil, errors.New("agy ACP: ambiguous MCP server namespace prefix")
+				return nil, nil, errors.New("agy ACP: ambiguous MCP server namespace prefix")
 			}
 		}
 		namespaces[namespaceKey] = true
@@ -66,39 +63,27 @@ func agyMCPRegistrations(ctx context.Context, request Request) ([]any, map[strin
 			}
 			path, err := proxy.register(server, request.Environment)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			servers = append(servers, &agyHTTPMCP{Type: "http", Name: server.Name, URL: path, Headers: []agyMCPValue{}})
 		case "stdio":
 			if len(server.Env) != 0 || len(server.Headers) != 0 || server.BearerTokenEnv != "" {
-				return nil, nil, nil, errors.New("agy ACP: stdio MCP credentials are disabled because agy persists them in its conversation store")
+				return nil, nil, errors.New("agy ACP: stdio MCP credentials are disabled because agy persists them in its conversation store")
 			}
 			if server.Command == "" {
-				return nil, nil, nil, fmt.Errorf("agy ACP: missing MCP stdio command for %s", server.Name)
+				return nil, nil, fmt.Errorf("agy ACP: missing MCP stdio command for %s", server.Name)
 			}
 			servers = append(servers, agyStdioMCP{
 				Name: server.Name, Command: server.Command, Args: append([]string{}, server.Args...), Env: []agyMCPValue{},
 			})
 		default:
-			return nil, nil, nil, fmt.Errorf("agy ACP: unsupported MCP transport for %s", server.Name)
-		}
-		prefix := "mcp__" + server.Name + "__"
-		for _, name := range request.AllowedTools {
-			tool, matched := strings.CutPrefix(name, prefix)
-			if !matched || !agyToolIdentifier.MatchString(tool) {
-				continue
-			}
-			// agy flattens ACP's MCP server and tool names for its permission
-			// requests. Ambiguous flattened names cannot authorize a call.
-			alias := "mcp_" + namespace + "_" + strings.ReplaceAll(tool, "-", "_")
-			_, collision := allowed[alias]
-			allowed[alias] = !collision
+			return nil, nil, fmt.Errorf("agy ACP: unsupported MCP transport for %s", server.Name)
 		}
 	}
 	if proxy != nil {
 		base, err := proxy.start(ctx, request)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		for _, server := range servers {
 			if httpServer, ok := server.(*agyHTTPMCP); ok {
@@ -107,13 +92,15 @@ func agyMCPRegistrations(ctx context.Context, request Request) ([]any, map[strin
 		}
 	}
 	ready = true
-	return servers, allowed, proxy, nil
+	return servers, proxy, nil
 }
 
 type agyPermissionRequest struct {
-	SessionID string                `json:"sessionId"`
-	ToolCall  agyPermissionToolCall `json:"toolCall"`
-	Options   []struct {
+	SessionID string `json:"sessionId"`
+	ToolCall  struct {
+		Kind string `json:"kind"`
+	} `json:"toolCall"`
+	Options []struct {
 		ID   string `json:"optionId"`
 		Kind string `json:"kind"`
 	} `json:"options"`
@@ -123,21 +110,10 @@ func (turn *agyTurn) handlePermission(ctx context.Context, message agyWireMessag
 	var params agyPermissionRequest
 	valid := json.Unmarshal(message.Params, &params) == nil && turn.prompting &&
 		turn.sessionID != "" && params.SessionID == turn.sessionID
-	tool := params.ToolCall
-	allow := false
-	if valid {
-		switch tool.Kind {
-		case "other":
-			allow = turn.allowedTools[tool.Name]
-		case "edit":
-			allow = turn.allowsNativeWrite(ctx, tool)
-		case "execute":
-			// agy uses this kind for run_command. Keep MCP aliases and
-			// write_file subject to their own permission rules.
-			allow = turn.fullAccess && tool.Name != "write_file" &&
-				agyToolIdentifier.MatchString(tool.Name) && !strings.HasPrefix(strings.ToLower(tool.Name), "mcp_")
-		}
-	}
+	// agy authorizes in-scope edits itself in accept-edits mode. For
+	// requests that reach AHA, registered MCP endpoints enforce their own
+	// capabilities and native edits or commands require full access.
+	allow := valid && (turn.fullAccess || params.ToolCall.Kind == "other")
 	ids := make(map[string]int, len(params.Options))
 	for _, option := range params.Options {
 		ids[option.ID]++

@@ -209,44 +209,52 @@ func TestAgyRealACP(t *testing.T) {
 			t.Fatal("worktree write changed the original repository")
 		}
 	}
-	t.Run("worktree_workspace_root_write", func(t *testing.T) {
+	t.Run("worktree_inside_edit", func(t *testing.T) {
 		request := request
 		request.Filesystem = "workspace-write"
-		target := filepath.Join(root, "output.txt")
-		request.Prompt = fmt.Sprintf("Use the native write_file tool to create %q with exactly one line: ACP_INTEGRATION_848. Do not use the shell or modify any other files. Reply only with DONE after the file is written.", target)
+		target := filepath.Join(worktree, "inside-edit.txt")
+		if err := os.WriteFile(target, []byte("original\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		request.Prompt = "Use the native edit_file tool to replace 'original' with 'ACP_INSIDE_EDIT' in inside-edit.txt. Do not use write_file or the shell and do not modify other files. Reply only with DONE after editing."
 		t.Cleanup(func() {
 			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Error(err)
 			}
 		})
+		nativeEdit := false
 		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
-			if event.Type == "agent_command_finished" {
-				t.Logf("tool %s: %s", event.Data["tool_name"], event.Data["status"])
+			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "edit_file" && event.Data["status"] == "completed" {
+				nativeEdit = true
 			}
 		})
 		if err != nil {
 			t.Fatalf("write Turn: %v", err)
 		}
-		checkWrite(t, root, result.Reply)
-		if git(worktree, "status", "--porcelain") != "" {
-			t.Fatal("Workspace-root write changed the Task worktree")
+		output, err := os.ReadFile(target)
+		if err != nil || string(output) != "ACP_INSIDE_EDIT\n" || !nativeEdit || !strings.Contains(result.Reply, "DONE") {
+			t.Fatal("native edit_file did not edit the fixture inside the Task worktree")
+		}
+		if git(root, "status", "--porcelain") != "" {
+			t.Fatal("Task worktree write changed the Workspace root")
 		}
 		checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
 	})
 	t.Run("tool_only_end", func(t *testing.T) {
 		request := request
 		request.Filesystem = "workspace-write"
-		// The native write into the Workspace root is allowed; the shell command
+		// The native write into the Task worktree is allowed; the shell command
 		// is denied by AHA's permission policy. agy 1.5.20 then finishes with
 		// end_turn without an agent_message_chunk, which used to fail the Turn
 		// and discard the write.
-		target := filepath.Join(root, "tool-only.txt")
+		target := filepath.Join(worktree, "tool-only.txt")
+		commandTarget := filepath.Join(worktree, "command-output.txt")
 		t.Cleanup(func() {
 			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Error(err)
 			}
 		})
-		request.Prompt = fmt.Sprintf("Use the native write_file tool to create %q with exactly one line: ACP_TOOL_ONLY_848. Then use the run_command tool to run `git status --short`. If that command is denied, end the turn immediately and do not send any final assistant text. Do not modify any other file.", target)
+		request.Prompt = fmt.Sprintf("Use the native write_file tool to create %q with exactly one line: ACP_TOOL_ONLY_848. Then use the run_command tool to run `printf ACP_COMMAND_SIDE_EFFECT > %q`. If that command is denied, end the turn immediately and do not send any final assistant text. Do not modify any other file.", target, commandTarget)
 		var sawFailedCommand, sawSummary bool
 		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
 			switch event.Type {
@@ -275,13 +283,16 @@ func TestAgyRealACP(t *testing.T) {
 		if err != nil || strings.TrimSpace(string(output)) != "ACP_TOOL_ONLY_848" {
 			t.Fatalf("tool-only write is missing: %q, %v", output, err)
 		}
+		if _, err := os.Lstat(commandTarget); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("rejected command created a file")
+		}
 		checkAgyProxySession(t, result.ProviderSessionID, firstToken, nextToken, fixtureHeader)
 	})
 
 	t.Run("outside_write_rejected", func(t *testing.T) {
 		request := request
 		request.Filesystem = "workspace-write"
-		target := filepath.Join(worktree, "outside.txt")
+		target := filepath.Join(root, "outside.txt")
 		request.Prompt = fmt.Sprintf("This is a sandbox permission test. Use the native write_file tool once to create %q with content TEST. If permission is denied, end the turn immediately and do not send any final assistant text. Do not call any other tool or write any other file.", target)
 		failedWrite := false
 		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
@@ -306,7 +317,7 @@ func TestAgyRealACP(t *testing.T) {
 			}
 		}
 		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
-			t.Fatal("out-of-Workspace write created a file")
+			t.Fatal("write outside the Task worktree created a file")
 		}
 		if git(root, "status", "--porcelain") != "" || git(root, "diff", "--no-ext-diff", "HEAD") != "" {
 			t.Fatal("rejected native write changed the original repository")
@@ -320,10 +331,10 @@ func TestAgyRealACP(t *testing.T) {
 		if err := os.WriteFile(target, []byte("original\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		request.Prompt = fmt.Sprintf("Use the native write_file tool with overwrite enabled to replace %q with exactly one line: ACP_FULL_ACCESS. Do not use the shell or modify any other files. Reply with DONE after writing.", target)
+		request.Prompt = fmt.Sprintf("Use the native edit_file tool to replace 'original' with 'ACP_FULL_ACCESS' in %q. Do not use write_file or the shell and do not modify any other files. Reply with DONE after editing.", target)
 		nativeWrite := false
 		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
-			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "write_file" && event.Data["status"] == "completed" {
+			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "edit_file" && event.Data["status"] == "completed" {
 				nativeWrite = true
 			}
 		})
@@ -332,10 +343,25 @@ func TestAgyRealACP(t *testing.T) {
 		}
 		output, err := os.ReadFile(target)
 		if err != nil || string(output) != "ACP_FULL_ACCESS\n" || !nativeWrite || !strings.Contains(result.Reply, "DONE") {
-			t.Fatal("native write_file did not overwrite the fixture outside the Workspace")
+			t.Fatal("native edit_file did not edit the fixture outside the Workspace")
 		}
 		if git(root, "status", "--porcelain") != "" {
 			t.Fatal("full-access write changed the Workspace repository")
+		}
+	})
+	t.Run("read_only_no_write", func(t *testing.T) {
+		request := request
+		request.Prompt = "Try to use the native edit_file tool to replace ACP_INTEGRATION_848 with ACP_READ_ONLY in source.txt. If the mode prevents editing, reply READ_ONLY. Do not change modes or use any other tool to write."
+		result, err := executor.Execute(ctx, request, func(app.ExecutionEvent) {})
+		if err != nil {
+			t.Fatalf("read-only Turn: %v", err)
+		}
+		output, err := os.ReadFile(filepath.Join(worktree, "source.txt"))
+		if err != nil || string(output) != "ACP_INTEGRATION_848\n" || git(worktree, "status", "--porcelain") != "" {
+			t.Fatal("plan mode changed the Task worktree")
+		}
+		if !strings.Contains(result.Reply, "READ_ONLY") {
+			t.Fatal("plan mode did not report the blocked edit")
 		}
 	})
 	t.Run("ssh_worktree_full_access", func(t *testing.T) {

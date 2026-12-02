@@ -49,7 +49,7 @@ func TestAgyMCPProxyScopesHTTPAndInjectsCredentials(t *testing.T) {
 			Headers:        map[string]string{"X-Test-Auth": "synthetic-header", "Authorization": "stale"},
 		}},
 	}
-	registrations, _, proxy, err := agyMCPRegistrations(ctx, request)
+	registrations, proxy, err := agyMCPRegistrations(ctx, request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestAgyMCPProxyFailsClosedWithoutSecureRoute(t *testing.T) {
 		{MCPServer{Name: "core", Transport: "http", URL: "http://127.0.0.1/mcp", Headers: map[string]string{"Forwarded": "synthetic"}}, nil, "reserved transport header"},
 		{MCPServer{Name: "core", Transport: "http", URL: "http://127.0.0.1/mcp"}, &workspace.SSHRunner{}, "loopback MCP tunnel"},
 	} {
-		_, _, proxy, err := agyMCPRegistrations(context.Background(), Request{MCPServers: []MCPServer{test.server}, Runner: test.runner})
+		_, proxy, err := agyMCPRegistrations(context.Background(), Request{MCPServers: []MCPServer{test.server}, Runner: test.runner})
 		if proxy != nil || err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Fatalf("expected fail-closed error containing %q, got %v", test.want, err)
 		}

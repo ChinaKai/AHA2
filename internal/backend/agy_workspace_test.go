@@ -55,15 +55,6 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 				t.Fatalf("worktree outside the Windows Workspace root rejected in %s mode: %v", mode, err)
 			}
 		}
-		scope := agyWriteScope{runner: request.Runner, root: root, workDir: worktree}
-		for _, target := range []string{"tracked file", filepath.Join(worktree, "tracked file")} {
-			if scope.allows(ctx, target) {
-				t.Fatalf("write outside the Windows Workspace root allowed: %q", target)
-			}
-		}
-		if !scope.allows(ctx, filepath.Join(root, "tracked file")) {
-			t.Fatal("root-contained absolute write from an external worktree was rejected")
-		}
 		worktree = filepath.Join(root, "task")
 	}
 	git(root, "worktree", "add", "-q", "--detach", worktree)
@@ -103,21 +94,6 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 	git(worktree, "-c", "user.name=Agy Test", "-c", "user.email=agy-test@example.invalid", "commit", "-qm", "advance HEAD")
 	if fingerprint() == staged {
 		t.Fatal("HEAD change was missed")
-	}
-	if runtime.GOOS == "windows" {
-		scope := agyWriteScope{runner: request.Runner, root: root, workDir: worktree}
-		if !scope.allows(ctx, "tracked file") || !scope.allows(ctx, `nested\new file`) {
-			t.Fatal("ordinary writes within the Windows worktree were rejected")
-		}
-		hardlink := filepath.Join(worktree, "hardlink")
-		if err := os.Link(filepath.Join(worktree, "tracked file"), hardlink); err != nil {
-			t.Fatal(err)
-		}
-		for _, target := range []string{hardlink, `..\outside`, `.git`, `tracked file:stream`, `NUL.txt`, filepath.Join(t.TempDir(), "outside")} {
-			if scope.allows(ctx, target) {
-				t.Fatalf("unsafe Windows write was allowed: %q", target)
-			}
-		}
 	}
 }
 

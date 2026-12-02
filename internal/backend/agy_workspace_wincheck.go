@@ -20,7 +20,7 @@ func checkAgyWindowsWorkspace(ctx context.Context, request Request, mode string)
 	result, err := request.Runner.Run(ctx, workspace.Command{
 		Executable: "powershell.exe", Args: agyWindowsWorkspaceArgs, Dir: request.WorkDir,
 		Env: map[string]string{"AHA2_AGY_CHECK": mode, "AHA2_AGY_CHECK_ROOT": request.AgyWorkspaceRoot,
-			"AHA2_AGY_CHECK_DIR": request.WorkDir, "AHA2_AGY_CHECK_TARGET": ""},
+			"AHA2_AGY_CHECK_DIR": request.WorkDir},
 		Timeout: 30 * time.Second, OutputLimit: 8192, KillTree: true,
 	}, nil)
 	if ctx.Err() != nil {
@@ -44,17 +44,4 @@ func checkAgyWindowsWorkspace(ctx context.Context, request Request, mode string)
 	default:
 		return "", errors.New("agy could not fingerprint the read-only Git workspace")
 	}
-}
-
-func (scope *agyWriteScope) allowsWindows(ctx context.Context, target string) bool {
-	if strings.ContainsAny(target, "\x00\r\n\uFFFD") {
-		return false
-	}
-	result, err := scope.runner.Run(ctx, workspace.Command{
-		Executable: "powershell.exe", Args: agyWindowsWorkspaceArgs, Dir: scope.workDir,
-		Env: map[string]string{"AHA2_AGY_CHECK": "target", "AHA2_AGY_CHECK_ROOT": scope.root,
-			"AHA2_AGY_CHECK_DIR": scope.workDir, "AHA2_AGY_CHECK_TARGET": target},
-		Timeout: 10 * time.Second, OutputLimit: 1024, KillTree: true,
-	}, nil)
-	return err == nil && ctx.Err() == nil && result.ExitCode == 0 && strings.TrimSpace(result.Stdout) == "allowed"
 }

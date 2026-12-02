@@ -85,3 +85,12 @@ func checkAgyWorkspace(ctx context.Context, request Request, mode string) (strin
 	}
 	return fingerprint, nil
 }
+
+func agyUnsafePathComponent(target string) bool {
+	for _, component := range strings.Split(target, "/") {
+		if component == ".." || strings.EqualFold(component, ".git") {
+			return true
+		}
+	}
+	return false
+}

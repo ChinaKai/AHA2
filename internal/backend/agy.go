@@ -34,17 +34,19 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	}
 	mode := "default"
 	switch request.Filesystem {
-	case "read-only":
+	case "", "read-only":
 		mode = "plan"
 	case "workspace-write", "danger-full-access":
 		if request.Approval != "never" && request.Approval != "auto" {
 			request.Filesystem = "read-only"
 			mode = "plan"
+		} else if request.Filesystem == "workspace-write" {
+			mode = "accept-edits"
 		}
-	case "":
 	default:
 		return Result{}, errors.New("agy ACP: unsupported filesystem policy")
 	}
+	fullAccess := request.Filesystem == "danger-full-access"
 	timeout := adapter.Timeout
 	if timeout <= 0 {
 		timeout = defaultBackendTurnTimeout
@@ -57,7 +59,6 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		}
 	}
 
-	var writeScope *agyWriteScope
 	if mode == "plan" {
 		before, err := checkAgyWorkspace(ctx, request, "read")
 		if err != nil {
@@ -90,10 +91,9 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 				return Result{}, err
 			}
 		}
-		writeScope = &agyWriteScope{runner: request.Runner, workDir: request.WorkDir, root: root}
 	}
 
-	servers, allowed, proxy, err := agyMCPRegistrations(ctx, request)
+	servers, proxy, err := agyMCPRegistrations(ctx, request)
 	if err != nil {
 		return Result{}, err
 	}
@@ -103,8 +103,12 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	if binary == "" {
 		binary = "agy"
 	}
+	args := workspace.AgyACPArgs(workspace.IsWindowsRunner(request.Runner))
+	if fullAccess {
+		args = append(args, "--dangerously-skip-permissions")
+	}
 	command := workspace.Command{
-		Executable: binary, Args: workspace.AgyACPArgs(workspace.IsWindowsRunner(request.Runner)),
+		Executable: binary, Args: args,
 		Dir: request.WorkDir, Env: agyProcessEnvironment(request, proxy != nil), KillTree: true, OutputLimit: 4096,
 	}
 
@@ -115,8 +119,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		}
 	}()
 	turn := &agyTurn{
-		rpc: rpc, emit: emit, sessionID: request.ProviderSessionID,
-		writeScope: writeScope, fullAccess: request.Filesystem == "danger-full-access",
+		rpc: rpc, emit: emit, sessionID: request.ProviderSessionID, fullAccess: fullAccess,
 	}
 	rpc.handle = turn.handleUpdate
 
@@ -135,7 +138,6 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	if initialize.ProtocolVersion != 1 {
 		return Result{}, errors.New("agy ACP: unsupported protocol version")
 	}
-	turn.allowedTools = allowed
 	turn.agentToken = request.Environment["AHA2_AGENT_API_TOKEN"]
 
 	method := "session/new"
@@ -211,23 +213,21 @@ type agySessionState struct {
 }
 
 type agyTurn struct {
-	rpc          *agyRPC
-	emit         func(Event)
-	emitMu       sync.Mutex
-	sessionID    string
-	prompting    bool
-	allowedTools map[string]bool
-	writeScope   *agyWriteScope
-	fullAccess   bool
-	agentToken   string
-	reply        strings.Builder
-	textTail     string
-	thoughtTail  string
-	activity     chan string
-	contextUsed  int64
-	contextSize  int64
-	tools        map[string]*agyToolActivity
-	toolOrder    []string
+	rpc         *agyRPC
+	emit        func(Event)
+	emitMu      sync.Mutex
+	sessionID   string
+	prompting   bool
+	fullAccess  bool
+	agentToken  string
+	reply       strings.Builder
+	textTail    string
+	thoughtTail string
+	activity    chan string
+	contextUsed int64
+	contextSize int64
+	tools       map[string]*agyToolActivity
+	toolOrder   []string
 }
 
 func (turn *agyTurn) configure(ctx context.Context, session agySessionState, mode, model string) error {

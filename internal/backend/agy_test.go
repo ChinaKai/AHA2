@@ -25,7 +25,7 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 	}{
 		{"read-only", "read-only", "plan", "", []string{"read", "read"}},
 		{"read-only change", "read-only", "plan", "workspace changed", []string{"read", "read"}},
-		{"workspace-write", "workspace-write", "default", "", []string{"root", "write"}},
+		{"workspace-write", "workspace-write", "accept-edits", "", []string{"root", "write"}},
 		{"invalid worktree", "workspace-write", "", "independent Git worktree", []string{"root", "write"}},
 		{"full access", "danger-full-access", "default", "", nil},
 	} {
@@ -57,7 +57,11 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 					return workspace.Result{}, errors.New("unexpected safety check")
 				}
 				started = true
-				if command.Executable != "agy" || command.Dir != dir || !reflect.DeepEqual(command.Args, []string{"acp", "--log-file", "NUL", "--cli_log_file", "NUL"}) {
+				wantArgs := []string{"acp", "--log-file", "NUL", "--cli_log_file", "NUL"}
+				if tc.filesystem == "danger-full-access" {
+					wantArgs = append(wantArgs, "--dangerously-skip-permissions")
+				}
+				if command.Executable != "agy" || command.Dir != dir || !reflect.DeepEqual(command.Args, wantArgs) {
 					t.Errorf("unexpected Windows ACP command: %#v", command)
 				}
 				for line := range command.Input {
@@ -166,7 +170,7 @@ func agyTestPermissionOption(t *testing.T, data json.RawMessage) string {
 func TestAgyACPLifecycle(t *testing.T) {
 	for _, resume := range []bool{false, true} {
 		name := "new"
-		mode := "default"
+		mode := "accept-edits"
 		filesystem := "workspace-write"
 		if resume {
 			name, mode, filesystem = "load", "plan", "read-only"
@@ -233,7 +237,7 @@ func TestAgyACPLifecycle(t *testing.T) {
 						result = map[string]any{
 							"sessionId": "s1",
 							"models":    map[string]any{"availableModels": []map[string]string{{"modelId": "provider-model"}}, "currentModelId": "host-default"},
-							"modes":     map[string]any{"availableModes": []map[string]string{{"id": "plan"}, {"id": "default"}}},
+							"modes":     map[string]any{"availableModes": []map[string]string{{"id": "plan"}, {"id": "accept-edits"}}},
 						}
 					case "session/set_mode", "session/set_model":
 						var params map[string]string
@@ -245,8 +249,8 @@ func TestAgyACPLifecycle(t *testing.T) {
 						result = map[string]any{}
 					case "session/prompt":
 						promptID = message.ID
-						agyTestPermission(t, onLine, "permission-a", "s1", "mcp_aha2_core_inbox_wait")
-						agyTestPermission(t, onLine, "permission-b", "s1", "mcp_aha2_core_unknown")
+						agyTestPermission(t, onLine, "permission-a", "s1", "mcp_aha2-pet_aha_pet_work_state")
+						agyTestPermission(t, onLine, "permission-b", "s1", "mcp_aha2-pet_tool-with-hyphens")
 						agyTestPermission(t, onLine, "permission-cross-session", "other-session", "mcp_aha2_core_inbox_wait")
 						continue
 					case "":
@@ -280,10 +284,9 @@ func TestAgyACPLifecycle(t *testing.T) {
 					return "http://127.0.0.1:9191", io.NopCloser(strings.NewReader("")), nil
 				},
 				MCPServers: []MCPServer{
-					{Name: "aha2_core", Transport: "http", URLFromEnv: "API_URL", URLPath: "/mcp", BearerTokenEnv: mcpBearerEnv},
+					{Name: "aha2-pet", Transport: "http", URLFromEnv: "API_URL", URLPath: "/mcp", BearerTokenEnv: mcpBearerEnv},
 					{Name: "stdio", Transport: "stdio", Command: "mcp"},
 				},
-				AllowedTools: []string{"mcp__aha2_core__inbox_wait"},
 			}
 			if resume {
 				request.ProviderSessionID = "s1"
@@ -309,7 +312,7 @@ func TestAgyACPLifecycle(t *testing.T) {
 			if got := strings.Join(methods, " "); got != wantMethods {
 				t.Errorf("ACP methods = %s", got)
 			}
-			if got := strings.Join(permissions, " "); got != "a r r" {
+			if got := strings.Join(permissions, " "); got != "a a r" {
 				t.Errorf("permission decisions = %s", got)
 			}
 			if usage["input_tokens"] != int64(9) || usage["context_window"] != int64(1024) {
@@ -323,11 +326,18 @@ func TestAgyACPLifecycle(t *testing.T) {
 }
 
 func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
-	for _, dirty := range []bool{false, true} {
+	for _, tc := range []struct {
+		filesystem, mode string
+		dirty            bool
+	}{
+		{filesystem: "read-only", mode: "plan"},
+		{filesystem: "read-only", mode: "plan", dirty: true},
+		{filesystem: "danger-full-access", mode: "default"},
+	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		sawCancel := false
 		cancelPermission := ""
-		runner := &agyTestRunner{dirty: dirty, run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+		runner := &agyTestRunner{dirty: tc.dirty, run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 			var promptID json.RawMessage
 			for line := range command.Input {
 				var request agyWireMessage
@@ -337,7 +347,7 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 				case "initialize":
 					result = map[string]any{"protocolVersion": 1}
 				case "session/new":
-					result = map[string]any{"sessionId": "s1", "modes": map[string]any{"availableModes": []map[string]string{{"id": "plan"}}}}
+					result = map[string]any{"sessionId": "s1", "modes": map[string]any{"availableModes": []agyMode{{ID: tc.mode}}}}
 				case "session/set_mode":
 					result = map[string]any{}
 				case "session/prompt":
@@ -363,18 +373,17 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 			return workspace.Result{}, nil
 		}}
 		_, err := (Agy{}).Execute(ctx, Request{
-			Runner: runner, WorkDir: "/task", Filesystem: "read-only",
-			MCPServers:   []MCPServer{{Name: "fixture", Transport: "stdio", Command: "fixture"}},
-			AllowedTools: []string{"mcp__fixture__read"},
+			Runner: runner, WorkDir: "/task", Filesystem: tc.filesystem, Approval: "never",
+			MCPServers: []MCPServer{{Name: "fixture", Transport: "stdio", Command: "fixture"}},
 		}, nil)
 		cancel()
 		if !sawCancel {
 			t.Fatal("no ACP cancel notification was sent before shutting down")
 		}
 		if cancelPermission != "r" {
-			t.Errorf("permission during cancellation = %q, want reject_once", cancelPermission)
+			t.Errorf("permission during %s cancellation = %q, want reject_once", tc.filesystem, cancelPermission)
 		}
-		if dirty {
+		if tc.dirty {
 			if err == nil || !strings.Contains(err.Error(), "workspace changed") {
 				t.Errorf("expected workspace change failure, got %v", err)
 			}
@@ -405,7 +414,7 @@ func TestAgyACPToolOnlyEndTurn(t *testing.T) {
 				case "session/new":
 					result = map[string]any{
 						"sessionId": "s1",
-						"modes":     map[string]any{"availableModes": []map[string]string{{"id": "default"}}},
+						"modes":     map[string]any{"availableModes": []map[string]string{{"id": "accept-edits"}}},
 					}
 				case "session/set_mode":
 					result = map[string]any{}

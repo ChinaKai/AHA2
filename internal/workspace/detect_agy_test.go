@@ -105,6 +105,7 @@ func TestDetectAgyOnSSHWorkspace(t *testing.T) {
 				case "bwrap":
 					probes = append(probes, "ACP")
 					if command.Dir != item.RootPath || command.Timeout <= 0 || command.Input == nil ||
+						strings.Contains(strings.Join(command.Args, " "), "--dangerously-skip-permissions") ||
 						!strings.Contains(strings.Join(command.Args, " "), "--ro-bind / /") ||
 						!strings.Contains(strings.Join(command.Args, " "), "-- /remote/bin/agy acp") {
 						t.Fatalf("invalid remote ACP probe: %#v", command)
