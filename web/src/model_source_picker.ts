@@ -1,5 +1,5 @@
-import {tr} from "./i18n.js";
-import type {ClaudeModelOption, CodexAccount, Model, Workspace} from "./types.js";
+import {currentLocale, tr} from "./i18n.js";
+import type {ClaudeModelOption, CodexAccount, Model, Workspace, WorkspaceProbe} from "./types.js";
 
 // This module is lazy-loaded on the pet/channel surfaces. The Chinese copy
 // stays here so the first-screen catalog does not grow for two secondary pages;
@@ -7,7 +7,7 @@ import type {ClaudeModelOption, CodexAccount, Model, Workspace} from "./types.js
 // rather than a second hardcoded translation table in this module.
 const modelSourceCopy = {
   label: "模型来源", model: "模型 / 账号",
-  provider: "Provider 模型", official: "Codex 官方账号", claudeNative: "Claude native",
+  provider: "Provider 模型", official: "Codex 官方账号", claudeNative: "Claude native", agyNative: "Antigravity CLI",
   unavailable: "暂不可用", auto: "自动选择可用模型",
   noProvider: "没有可用的 Provider 模型", noAccount: "未配置 Codex 官方账号",
   noCredential: "尚未登录（未配置凭据）", accountStatus: "账号状态：{status}",
@@ -23,6 +23,19 @@ const modelSourceCopy = {
   helpClaudeNative: "使用当前 Workspace 的 Claude Code 登录，不读取也不保存凭据。",
 } as const;
 
+// agy copy is only used in these lazy-loaded settings.
+const agyCopy = {
+  notDetected: ["当前 Workspace 未检测到 agy，请先刷新 Workspace 状态", "agy has not been detected. Refresh the Workspace status."],
+  notInstalled: ["当前 Workspace 主机未安装 agy，或检测找不到该命令", "agy is not installed or could not be found on this Workspace host."],
+  noModels: ["当前 Workspace 未检测到 agy 模型列表，请刷新 Workspace 状态", "No agy model list was detected. Refresh the Workspace status."],
+  current: ["CLI 当前模型", "Current CLI model"],
+  help: ["使用当前 Workspace 主机上的 Antigravity CLI 登录。", "Uses the Antigravity CLI login on this Workspace host."],
+} as const;
+
+function agyText(key: keyof typeof agyCopy): string {
+  return agyCopy[key][currentLocale() === "en-US" ? 1 : 0];
+}
+
 type CopyKey = keyof typeof modelSourceCopy;
 
 function modelSourceText(key: CopyKey, values: Record<string, string> = {}): string {
@@ -33,7 +46,7 @@ function modelSourceText(key: CopyKey, values: Record<string, string> = {}): str
 // One source-first picker for channel settings and pet settings. Both surfaces
 // must agree on what is selectable, why an entry is disabled, and what the
 // persisted selection means, so the catalog/selection logic lives here only.
-export type ModelSource = "provider" | "official" | "claude_native";
+export type ModelSource = "provider" | "official" | "claude_native" | "agy_native";
 
 export type ClaudeOfficialAvailability = "ready" | "loading" | "not_logged_in" | "unknown" | "unavailable";
 
@@ -72,7 +85,7 @@ export type SourceModelOption = {
 export function normalizeModelSource(value: unknown): ModelSource {
   const text = String(value ?? "").trim().toLowerCase();
   if (text === "official" || text === "codex_official") return "official";
-  if (text === "claude_native") return "claude_native";
+  if (text === "claude_native" || text === "agy_native") return text;
   return "provider";
 }
 
@@ -228,7 +241,32 @@ function nativeEntries(catalog: ClaudeOfficialCatalog | undefined, saved: ModelS
   return {entries, reason: reason || modelSourceText("noModels")};
 }
 
-// buildModelSourceOptions always returns all three sources. Availability is
+function agyEntries(probe: WorkspaceProbe | undefined, saved: ModelSourceSelection): {entries: SourceModelEntry[]; reason: string} {
+  const modelIDs = probe?.status === "ready" && Array.isArray(probe.model_ids) ? probe.model_ids.filter(Boolean) : [];
+  let reason = "";
+  if (!probe?.status) reason = agyText("notDetected");
+  else if (probe.status === "not_installed") reason = agyText("notInstalled");
+  else if (modelIDs.length === 0) reason = probe.error || agyText("noModels");
+  const current = probe?.current_model_id;
+  const entries = modelIDs.length === 0 ? [] : [...new Set(["default", ...modelIDs])].map(value => ({
+    value, label: value === "default" ? [agyText("current"), current].filter(Boolean).join(" · ") : value,
+    accountID: "", disabled: false, reason: "",
+  }));
+  const savedWire = saved.source === "agy_native" ? String(saved.wireModel || "default") : "";
+  if (savedWire && !entries.some(entry => entry.value === savedWire)) {
+    entries.unshift({value: savedWire, label: savedWire === "default" ? agyText("current") : savedWire, accountID: "",
+      disabled: true, reason: reason || modelSourceText("modelNotInCatalog")});
+  }
+  return {entries, reason};
+}
+
+export function petAgyProbe(workspaces: Workspace[], petWorkspaceID: string): WorkspaceProbe | undefined {
+  const petProbe = workspaces.find(item => item.id === petWorkspaceID)?.capabilities?.agy;
+  return petProbe || workspaces.find(item => (!item.locality || item.locality === "local") &&
+    item.transport === "native" && item.capabilities?.agy)?.capabilities?.agy;
+}
+
+// buildModelSourceOptions always returns all sources. Availability is
 // data, not a filter: an unavailable saved source stays visible (and selected)
 // with a written reason instead of silently becoming Provider.
 export function buildModelSourceOptions(
@@ -236,7 +274,7 @@ export function buildModelSourceOptions(
   accounts: CodexAccount[],
   claudeCatalog: ClaudeOfficialCatalog | undefined,
   selection: ModelSourceSelection = {},
-  options: {allowAuto?: boolean} = {},
+  options: {allowAuto?: boolean; agyProbe?: WorkspaceProbe} = {},
 ): SourceModelOption[] {
   const savedSource = normalizeModelSource(selection.source);
   const providers = providerEntries(models, selection);
@@ -245,6 +283,7 @@ export function buildModelSourceOptions(
   }
   const official = officialEntries(accounts || [], selection);
   const native = nativeEntries(claudeCatalog, selection);
+  const agy = agyEntries(options.agyProbe, {...selection, source: savedSource});
   return [
     {
       source: "provider",
@@ -267,7 +306,14 @@ export function buildModelSourceOptions(
       reason: native.reason,
       entries: native.entries,
     },
-  ].map(item => item.source === savedSource ? {...item, disabled: item.entries.length === 0} : item);
+    {
+      source: "agy_native",
+      label: modelSourceText("agyNative"),
+      disabled: agy.reason !== "",
+      reason: agy.reason,
+      entries: agy.entries,
+    },
+  ];
 }
 
 function savedEntryIndex(source: SourceModelOption, selection: ModelSourceSelection, sourceChanged: boolean): number {
@@ -279,6 +325,9 @@ function savedEntryIndex(source: SourceModelOption, selection: ModelSourceSelect
   }
   if (source.source === "claude_native") {
     return source.entries.findIndex(entry => entry.value === String(selection.wireModel || ""));
+  }
+  if (source.source === "agy_native") {
+    return source.entries.findIndex(entry => entry.value === String(selection.wireModel || "default"));
   }
   return source.entries.findIndex(entry =>
     entry.value === String(selection.wireModel || "") &&
@@ -307,6 +356,7 @@ function helpText(source: SourceModelOption, selection: ModelSourceSelection, so
   if (source.disabled && source.reason) return source.reason;
   if (source.source === "provider") return modelSourceText("helpProvider");
   if (source.source === "official") return modelSourceText("helpOfficial");
+  if (source.source === "agy_native") return agyText("help");
   return modelSourceText("helpClaudeNative");
 }
 
@@ -318,7 +368,7 @@ export function modelSourceFieldsHTML(prefix: string, options: SourceModelOption
   }).join("");
   return `<div class="model-source-picker">
     <label>${escapeHTML(modelSourceText("label"))}<select id="${prefix}-source" name="model_source">${sourceOptions}</select></label>
-    <label>${escapeHTML(modelSourceText("model"))}<select id="${prefix}-model" name="model_id">${source ? modelOptionsHTML(source, selection, false) : ""}</select></label>
+    <label>${escapeHTML(modelSourceText("model"))}<select id="${prefix}-model" name="model_id"${source?.source === "agy_native" && source.disabled ? " disabled" : ""}>${source ? modelOptionsHTML(source, selection, false) : ""}</select></label>
     <small id="${prefix}-help" class="field-help">${escapeHTML(source ? helpText(source, selection, false) : "")}</small>
   </div>`;
 }
@@ -364,8 +414,8 @@ export function readModelSourceSelection(prefix: string): ModelSourcePick {
   if (source === "official") {
     return {model_source: "official", model_id: "", wire_model: value, codex_account_id: selected?.dataset.accountId || ""};
   }
-  if (source === "claude_native") {
-    return {model_source: "claude_native", model_id: "", wire_model: value, codex_account_id: ""};
+  if (source === "claude_native" || source === "agy_native") {
+    return {model_source: source, model_id: "", wire_model: value, codex_account_id: ""};
   }
   return {model_source: "provider", model_id: value, wire_model: "", codex_account_id: ""};
 }

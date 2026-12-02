@@ -21,6 +21,46 @@ func (run agyDetectRunner) Run(ctx context.Context, command Command, onLine Line
 	return run(ctx, command, onLine)
 }
 
+type agyPlatformDetectRunner struct {
+	agyDetectRunner
+	platform string
+}
+
+func (runner agyPlatformDetectRunner) DetectedPlatform() string { return runner.platform }
+
+func TestDetectAgyDirectACPOnNonLinux(t *testing.T) {
+	for _, test := range []struct{ platform, root, null string }{
+		{"windows", `C:\work space`, "NUL"},
+		{"Darwin 25.0.0 arm64", "/Users/work space", "/dev/null"},
+	} {
+		t.Run(test.platform, func(t *testing.T) {
+			var args [][]string
+			runner := agyPlatformDetectRunner{platform: test.platform, agyDetectRunner: func(_ context.Context, command Command, onLine LineHandler) (Result, error) {
+				if command.Dir != test.root || command.Executable != "agy" {
+					t.Fatalf("unexpected command: %#v", command)
+				}
+				args = append(args, command.Args)
+				if len(args) == 1 {
+					return Result{Stdout: "1.5.20\r\n"}, nil
+				}
+				expectAgyProbeRequest(t, command.Input, "initialize", "")
+				onLine(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}`)
+				expectAgyProbeRequest(t, command.Input, "session/new", test.root)
+				onLine(`{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"current-id","availableModels":[{"modelId":"current-id"}]}}}`)
+				if _, more := <-command.Input; more {
+					t.Fatal("probe sent a request after session/new")
+				}
+				return Result{}, nil
+			}}
+			probe, failed := probeAgyBackend(context.Background(), runner, domain.Workspace{RootPath: test.root, Platform: test.platform}, "agy")
+			want := [][]string{{"--version"}, {"acp", "--log-file", test.null, "--cli_log_file", test.null, "--disable-telemetry", "--include-default-customizations=false"}}
+			if failed || probe["status"] != probeReady || probe["current_model_id"] != "current-id" || !reflect.DeepEqual(args, want) {
+				t.Fatalf("probe = %#v, args = %v", probe, args)
+			}
+		})
+	}
+}
+
 func TestDetectAgyOnSSHWorkspace(t *testing.T) {
 	for _, test := range []struct {
 		name, status, health string

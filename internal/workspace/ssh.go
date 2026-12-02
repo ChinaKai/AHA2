@@ -607,6 +607,11 @@ func (runner *SSHRunner) DetectedPlatform() string {
 	return strings.TrimSpace(runner.Platform)
 }
 
+// ResolvePlatform identifies an SSH host before callers choose platform-specific commands.
+func (runner *SSHRunner) ResolvePlatform(ctx context.Context) (string, error) {
+	return runner.remotePlatform(ctx)
+}
+
 func workspaceSSHAuthMethods(password, authMode string, privateKeyPaths ...string) ([]ssh.AuthMethod, error) {
 	passwordMethods := func() []ssh.AuthMethod {
 		if password == "" {
@@ -832,6 +837,11 @@ func windowsBootstrapCommand() string {
 }
 
 func fixedPowerShellCommand(script string) string {
+	return "powershell.exe " + strings.Join(PowerShellScriptArgs(script), " ")
+}
+
+// PowerShellScriptArgs passes a script to Windows PowerShell without shell quoting.
+func PowerShellScriptArgs(script string) []string {
 	if len(script) > 1024 {
 		var compressed bytes.Buffer
 		writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
@@ -845,7 +855,7 @@ func fixedPowerShellCommand(script string) string {
 	for index, value := range encoded {
 		binary.LittleEndian.PutUint16(data[index*2:], value)
 	}
-	return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + base64.StdEncoding.EncodeToString(data)
+	return []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(data)}
 }
 
 const windowsSSHBootstrap = `$ErrorActionPreference = 'Stop'
@@ -884,6 +894,7 @@ try {
   }
   $extension = [IO.Path]::GetExtension($resolved.Source).ToLowerInvariant()
   $start = New-Object Diagnostics.ProcessStartInfo
+  $start.WorkingDirectory = (Get-Location).ProviderPath
   $start.UseShellExecute = $false
   $start.CreateNoWindow = $true
   $start.RedirectStandardInput = $false
@@ -916,7 +927,7 @@ try {
 
 func isWindowsPlatform(value string) bool {
 	value = strings.ToLower(strings.TrimSpace(value))
-	return strings.HasPrefix(value, "windows/") || strings.Contains(value, "windows_nt") || strings.Contains(value, "microsoft windows")
+	return value == "windows" || strings.HasPrefix(value, "windows/") || strings.Contains(value, "windows_nt") || strings.Contains(value, "microsoft windows")
 }
 
 func shellQuote(value string) string {

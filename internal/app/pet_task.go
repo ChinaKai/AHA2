@@ -235,6 +235,11 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 	}
 	petModelID := unifiedAssistantModelID(*assistant)
 	petRuntime, found := s.storeModelForPetRuntime(ctx, petModelID)
+	if petRuntime.Source == domain.ModelSourceAgyNative {
+		if err := s.checkPetAgyModel(ctx, petRuntime.WireModel); err != nil {
+			return "", err
+		}
+	}
 	recordPetTask := func(taskID string) {
 		if assistant.PetTaskID == taskID {
 			return

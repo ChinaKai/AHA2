@@ -1,6 +1,6 @@
 # Antigravity CLI backend
 
-`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 宿主上启动 CLI，使用该用户已有的 agy 登录态和会话存储。验证环境为 bu2 上的 agy 1.5.20。CLI 需要由宿主用户提前安装并登录。此实现依赖 Bash、Git 和 `stat`。
+`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 宿主上启动 CLI，使用该用户已有的 agy 登录态和会话存储。CLI 需要由宿主用户提前安装并登录。Git 安全检查在 Unix 使用 Bash、Git 和 `stat`，在 Windows 使用 PowerShell 和 Git for Windows。
 
 bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MCP 的 `env` 写入 agy 会话库。日志参数指向 `/dev/null` 时也会发生。AHA 在每个 Turn 建一个 loopback HTTP MCP 代理。agy 收到随机路径的本地 URL，代理在内存中把注册的 headers 和 bearer 注入上游请求。
 
@@ -14,14 +14,15 @@ bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MC
 
 Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].modelId`。表单直接使用这份结果。模型列表随 Workspace 宿主和 agy 登录用户变化，由该入口刷新。
 
+宠物设置和渠道实例设置的「模型来源」也可选择 **Antigravity CLI**。宠物优先使用自己的 Workspace 探测，其次使用同一宿主上已有探测的本地原生 Workspace。渠道使用实例宿主 Workspace 的探测。渠道默认模型用于创建会话宿主 Task，已绑定的 Task 继续使用自己的运行时设置。宠物聊天和 Pet Task 使用同一个模型设置。
+
 ### 检测状态
 
 - `ready` 表示 CLI 已响应 ACP 握手并提供模型列表。
 - `not_installed` 表示 Workspace 主机找不到配置的 agy 命令。核对该主机的 PATH 或 AHA 服务里的 agy 路径。
-- `unsupported` 表示该平台无法完成检测。Windows 原生 Workspace 不支持 agy 运行时。Linux Workspace，包括 SSH 的 Linux 主机和支持隔离的 WSL，需要主机上已有可用的 `bwrap`（bubblewrap）。其他 Unix 平台的检测暂未支持。
 - `execution_failed` 表示版本或 ACP 检测失败。Workspace 会提示检查主机登录状态、CLI 版本、只读隔离或检测超时。
 
-检测经 Workspace Runner 执行，agy 两步探测共用 15 秒上限。ACP `session/new` 会尝试写入 CLI 状态，因此用 `bwrap` 将宿主文件系统挂为只读。检测仅发 `initialize` 和 `session/new`，MCP 列表为空，CLI 复用宿主已有登录态。检测结果只保存版本、模型 ID 和固定的状态提示。
+检测经 Workspace Runner 执行，agy 两步探测共用 15 秒上限。Linux（含 WSL）用 `bwrap` 将宿主文件系统挂为只读。Windows 和其他平台直接启动 ACP，CLI 可能写入本地会话状态。检测仅发 `initialize` 和 `session/new`，MCP 列表为空，CLI 复用宿主已有登录态。Windows 上两个 ACP 日志参数都指向 `NUL`。检测结果只保存版本、模型 ID 和固定的状态提示。
 
 ### Task API 与宠物工具
 
@@ -52,10 +53,11 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 - 只读 Turn 要求 Git 工作区根目录，启动时强制切到 `plan`。AHA 在进程启动前和退出后核对 HEAD、索引、tracked 内容变化及 Git 可见的 untracked 文件。检测到变化会使 Turn 失败，变更留在原地供检查。每次采样上限为 30 秒。非 Git Workspace 中的只读 Turn（包括 inplace Task）、Git 列为未跟踪目录的嵌套仓库，以及采样超时的大仓库，都会因无法完成 fingerprint 而失败。
 - 写 Turn 使用 `default` 模式。worktree Task 以准备好的 Task worktree 为工作目录，inplace Task 以配置的 Workspace 根为工作目录。若 inplace Task 已保存的工作目录非空，且路径清理后与 Workspace 根不一致，agy 会拒绝启动。
 - `workspace-write` 只允许通过路径检查的原生写入，授权根是配置的 Workspace 根。AHA 在 agy 宿主核验物理 Workspace 根和已准备的 worktree。相对目标以 Task 工作目录解析。如果 worktree 在 Workspace 根外，worktree 内的文件也在授权范围外。其他 Task 的 worktree 若位于 Workspace 根内，其中满足检查的文件可被写入。
+- Windows 的只读及 `workspace-write` Turn 要求 Task 工作目录位于 Workspace 根内。创建 worktree Task 时，把 worktree 目录设在 Workspace 根下，例如 `C:\repo\.aha2-worktrees`。检查遇到重解析点会拒绝路径。
 - `danger-full-access` 下，AHA 对原生 `write_file` 的授权不检查目标路径，并允许 `run_command` 等 ACP `execute` 工具。实际执行受 agy 工具和宿主用户权限约束。
 - agy 本身可以访问宿主用户可访问的文件。只读 Turn 的 Git 检查只覆盖工作区内 Git 可见的变更，范围外的路径、Git 忽略文件和在两次检查间恢复的变更无法通过该检查发现。审批时的路径检查覆盖请求当时的文件系统状态。检查和工具实际打开文件分两步，宿主需要负责阻止并发进程替换路径。
 - MCP 使用 AHA 已有的 Turn 注册和工具许可名单。HTTP 代理只转发本 Turn 注册的 MCP 端点。带认证的上游必须使用 HTTPS 或本机 loopback HTTP。普通 Turn 默认注入带 bearer 的 Core MCP，因此控制面的 Agent API `EffectiveURL` 必须满足同一要求。代理拒绝上游重定向，并保留 `Mcp-Session-Id` 等 MCP 传输头。agy 探测 `server/discover` 收到标准 `-32601` 后会继续发送 `initialize`。
-- SSH Workspace 通过现有 Agent API stdio 隧道访问远端 loopback。代理启动失败时 Turn 会报错。原生 Unix Workspace 直连本机代理。带 HTTP MCP 的 WSL Workspace 需要有可用的 loopback 隧道。
+- SSH Workspace 通过现有 Agent API stdio 隧道访问远端 loopback。代理启动失败时 Turn 会报错。原生 Workspace 直连本机代理。带 HTTP MCP 的 WSL Workspace 需要有可用的 loopback 隧道。
 - 随机 URL 在本 Turn 内具备访问对应 MCP 端点的能力。内置工具仍按 Turn capability 和各自的读写策略校验。Turn 结束或取消后代理关闭，agy 会话库中的旧 URL 随即失效。恢复会话时会重新注册本 Turn 的 URL。
 - HTTP MCP 的凭据只留在 AHA 代理侧。agy 进程不带 AHA Agent API bearer，需用已注册的 MCP 工具访问 AHA。只有 Agent Control HTTP API 提供的能力在 agy 中不可用，例如附件字节上传。带 `env` 的 stdio MCP 注册会在启动 CLI 前报错。
 - AHA 可为匹配本 Turn 许可名单的 MCP 工具和获准的原生工具返回 `allow_once`。两个可写档位都要求 approval 为 `never` 或 `auto`，缺失或其他值时按只读运行。只读 Task、只读 Workspace 或缺失、无效的 filesystem 均不给原生写权限。仅 `workspace-write` 要求 `rawInput.Path` 与其他已提供路径字段一致，并在 agy 宿主检查路径，拒绝越界、父级穿越、符号链接、硬链接、非普通文件和 `.git` 路径。只有有效的 `danger-full-access` 授权原生命令。
@@ -65,6 +67,20 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 - agy 1.5.20 在工具权限被拒绝后可能以 `end_turn` 结束，却不发送任何 `agent_message_chunk`。AHA 只在“本轮至少有一个工具最终状态为 `completed`”时，才把这种无文本的 `end_turn` 判为成功，并用工具名和最终状态生成一条简短摘要作为 Turn 结果，例如 `write_file 1 次（完成 1）、run_command 1 次（失败 1）`。如果所有工具都是 `failed`、`pending` 或 `in_progress`、没有任何工具完成，Turn 仍以 ExitCode 1 失败，但同样的摘要会放进 backend result 并写进失败原因，供查看。既没有文本、也没有任何工具调用的 `end_turn` 也仍会失败；`cancelled`、`max_tokens`、`max_turn_requests`、`refusal` 等停止原因的语义不变。
 
 ## 验证
+
+### Windows 本地验收
+
+在 Windows PowerShell 中运行下面的测试。测试使用模拟 ACP 和临时 Git 仓库，无需登录 agy 或连接渠道。
+
+```powershell
+go test ./internal/backend ./internal/workspace ./internal/execution -run 'TestAgyWindowsAdapter|TestAgyWorkspaceChecks|TestAgyInplaceWriteTurnReachesACP|TestDetectAgyDirectACP|TestDetectUsesSSHRunnerTargetPlatform|TestWindowsSSHBootstrapPreservesRawStdin' -count=1 -v
+```
+
+1. 用运行 AHA 的同一个 Windows 用户执行 `Get-Command agy` 和 `agy --version`。把一个有初始提交的临时 Git 仓库加为本地原生 Workspace，刷新状态，核对 agy 版本、模型列表和 CLI 当前模型。
+2. 选 `Antigravity CLI` 启动只读 inplace Task，确认能回复。再建一个 `workspace-write` Task，把 linked worktree 放在 Workspace 根下，确认能写入普通文件。用根外的 worktree 复测，启动应被拒绝。
+3. 从宠物设置保存「CLI 当前模型」并验证回读、聊天回复与 Pet Task 的 backend。刷新渠道宿主 Workspace，在渠道设置保存一个检测到的模型并重新打开验证回读。用测试渠道或本地回放创建新会话，检查私聊和群聊 Task 的 backend 都是 `agy`，且群聊保留只读权限。
+
+### Linux 验证
 
 ```bash
 go test ./internal/backend ./internal/execution ./internal/app ./internal/httpapi ./internal/workspace

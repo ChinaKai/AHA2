@@ -2,14 +2,108 @@ package channel
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+func TestChannelAgyRuntimeUsesHostCatalogAndCreatesReadOnlyTask(t *testing.T) {
+	ctx := context.Background()
+	database, service, _, _ := newChannelRuntimeStore(t)
+	service.application = app.NewService(database, nil, app.StubExecutor{})
+	t.Cleanup(func() { _ = service.application.Shutdown(ctx) })
+	now := time.Now().UTC()
+	owner := domain.Owner{ID: "owner-agy", Username: "owner", PasswordHash: "fixture", CreatedAt: now}
+	if err := database.CreateOwner(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	plugin := domain.ChannelPlugin{
+		ID: "feishu", ProviderKey: "feishu", DisplayName: "Fixture", ManifestVersion: 1, PackageVersion: "1",
+		ProtocolMin: 1, ProtocolMax: 1, ExecutablePath: "test", ExecutableSHA256: "test",
+		InstallState: "installed", Enabled: true, Revision: 1, DiscoveredAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertChannelPlugin(ctx, plugin); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := service.CreateInstance(ctx, owner.ID, plugin.ID, "Agy", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := database.Workspace(ctx, instance.HostWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setProbe := func(status string) {
+		t.Helper()
+		host.Capabilities["agy"] = map[string]any{"status": status, "model_ids": []string{"channel-model"}}
+		if err := database.UpdateWorkspaceDetection(ctx, host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update := func(wire string) (domain.ChannelInstance, error) {
+		return service.UpdateInstance(ctx, owner.ID, instance.ID, "", map[string]any{"runtime_default": map[string]any{
+			"model_source": "agy_native", "wire_model": wire,
+		}}, instance.Revision)
+	}
+	if _, err := update("default"); err == nil || !strings.Contains(err.Error(), "未检测到") {
+		t.Fatalf("accepted agy without probe: %v", err)
+	}
+	setProbe("not_installed")
+	if _, err := update("default"); err == nil || !strings.Contains(err.Error(), "未安装") {
+		t.Fatalf("accepted agy when not installed: %v", err)
+	}
+	setProbe("ready")
+	if _, err := update("not-listed"); err == nil || !strings.Contains(err.Error(), "不在") {
+		t.Fatalf("accepted agy model outside the host catalog: %v", err)
+	}
+	instance, err = update("channel-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := database.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantID := domain.AgyNativeModelID("channel-model")
+	runtimeConfig, _ := mapField(stored.Config, "runtime_default")
+	if stringField(runtimeConfig, "model_source") != "agy_native" || stringField(runtimeConfig, "wire_model") != "channel-model" || stringField(runtimeConfig, "model_id") != wantID {
+		t.Fatalf("stored settings: %#v", runtimeConfig)
+	}
+	choice, err := service.resolveChannelRuntime(ctx, stored)
+	if err != nil || choice.Model.Backend != "agy" || choice.Model.ID != wantID || choice.WireModel != "channel-model" || choice.CodexAccountID != "" {
+		t.Fatalf("runtime choice=%#v err=%v", choice, err)
+	}
+	if _, err := exec.LookPath("git"); err == nil {
+		file := filepath.Join(host.RootPath, "untracked fixture")
+		if err := os.WriteFile(file, []byte("untracked"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		task, err := service.createChannelHostTask(ctx, stored, domain.ChannelEndpoint{Kind: domain.ChannelEndpointGroupDigitalHuman}, domain.ChannelInboundEnvelope{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := database.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
+		if err != nil || snapshot.Backend != "agy" || snapshot.WireModel != "channel-model" || filesystemOf(snapshot.PermissionsJSON) != "read-only" {
+			t.Fatalf("read-only group snapshot=%#v err=%v", snapshot, err)
+		}
+		git := exec.Command("git", "ls-tree", "-r", "HEAD")
+		git.Dir = host.RootPath
+		if out, err := git.Output(); err != nil || len(out) != 0 {
+			t.Fatalf("expected an empty Git baseline, got %q, err=%v", out, err)
+		}
+	}
+	setProbe("not_installed")
+	if _, err := service.resolveChannelRuntime(ctx, stored); err == nil || !strings.Contains(err.Error(), "未安装") {
+		t.Fatalf("explicit agy runtime silently fell back: %v", err)
+	}
+}
 
 func newChannelRuntimeStore(t *testing.T) (*store.Store, *Service, domain.Model, domain.CodexAccount) {
 	return newChannelRuntimeStoreWithProbe(t, nil)
@@ -56,7 +150,7 @@ func TestNormalizeChannelRuntimeConfigSupportsAllSources(t *testing.T) {
 	ctx := context.Background()
 	_, service, model, account := newChannelRuntimeStore(t)
 
-	providerConfig, err := service.normalizeChannelRuntimeConfig(ctx, map[string]any{
+	providerConfig, err := service.normalizeChannelRuntimeConfig(ctx, "", map[string]any{
 		"model_source": "provider", "model_id": model.ID,
 	})
 	if err != nil {
@@ -67,7 +161,7 @@ func TestNormalizeChannelRuntimeConfigSupportsAllSources(t *testing.T) {
 		t.Fatalf("provider config=%#v", providerConfig)
 	}
 
-	officialConfig, err := service.normalizeChannelRuntimeConfig(ctx, map[string]any{
+	officialConfig, err := service.normalizeChannelRuntimeConfig(ctx, "", map[string]any{
 		"model_source": "official", "wire_model": "gpt-channel-official", "codex_account_id": account.ID,
 	})
 	if err != nil {
@@ -79,7 +173,7 @@ func TestNormalizeChannelRuntimeConfigSupportsAllSources(t *testing.T) {
 		t.Fatalf("official config=%#v", officialConfig)
 	}
 
-	nativeConfig, err := service.normalizeChannelRuntimeConfig(ctx, map[string]any{
+	nativeConfig, err := service.normalizeChannelRuntimeConfig(ctx, "", map[string]any{
 		"model_source": "claude_native", "wire_model": "claude-sonnet-4-5",
 	})
 	if err != nil {
@@ -91,7 +185,7 @@ func TestNormalizeChannelRuntimeConfigSupportsAllSources(t *testing.T) {
 		t.Fatalf("native config=%#v", nativeConfig)
 	}
 
-	autoConfig, err := service.normalizeChannelRuntimeConfig(ctx, map[string]any{"model_source": "provider", "model_id": ""})
+	autoConfig, err := service.normalizeChannelRuntimeConfig(ctx, "", map[string]any{"model_source": "provider", "model_id": ""})
 	if err != nil || stringField(autoConfig, "model_id") != "" {
 		t.Fatalf("auto config=%#v err=%v", autoConfig, err)
 	}
@@ -109,7 +203,7 @@ func TestNormalizeChannelRuntimeConfigRejectsInvalidCombinations(t *testing.T) {
 		"unknown source":               {"model_source": "mystery", "model_id": model.ID},
 		"official with wrong account":  {"model_source": "official", "wire_model": "not-offered", "codex_account_id": account.ID},
 	} {
-		if _, err := service.normalizeChannelRuntimeConfig(ctx, config); err == nil {
+		if _, err := service.normalizeChannelRuntimeConfig(ctx, "", config); err == nil {
 			t.Fatalf("%s was accepted", name)
 		}
 	}

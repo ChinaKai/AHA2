@@ -137,7 +137,8 @@ export function channelRuntimeSelection(config: Record<string, unknown>, context
 export function channelRuntimeOptionsFor(config: Record<string, unknown>, context: ChannelUIContext, instance?: ChannelInstance) {
   const selection = channelRuntimeSelection(config, context);
   const workspace = (context.workspaces || []).find(item => item.id === (instance?.host_workspace_id || ""));
-  const options = buildModelSourceOptions(context.models, context.accounts, claudeCatalogFromWorkspace(workspace), selection, {allowAuto: true});
+  const options = buildModelSourceOptions(context.models, context.accounts, claudeCatalogFromWorkspace(workspace), selection,
+    {allowAuto: true, agyProbe: workspace?.capabilities?.agy});
   return {selection, options};
 }
 

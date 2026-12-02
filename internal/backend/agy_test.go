@@ -5,11 +5,98 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
+
+type agyWindowsTestRunner struct{ agyTestRunner }
+
+func (*agyWindowsTestRunner) DetectedPlatform() string { return "windows/amd64" }
+
+func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
+	const root = `C:\Windows Workspace`
+	const dir = root + `\task`
+	for _, tc := range []struct {
+		name, filesystem, mode, failure string
+		checks                          []string
+	}{
+		{"read-only", "read-only", "plan", "", []string{"read", "read"}},
+		{"read-only change", "read-only", "plan", "workspace changed", []string{"read", "read"}},
+		{"workspace-write", "workspace-write", "default", "", []string{"root", "write"}},
+		{"invalid worktree", "workspace-write", "", "independent Git worktree", []string{"root", "write"}},
+		{"full access", "danger-full-access", "default", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks []string
+			started := false
+			runner := &agyWindowsTestRunner{}
+			runner.run = func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+				if command.Executable == "powershell.exe" {
+					mode := command.Env["AHA2_AGY_CHECK"]
+					checks = append(checks, mode)
+					if !reflect.DeepEqual(command.Args, agyWindowsWorkspaceArgs) || command.Env["AHA2_AGY_CHECK_ROOT"] != root || command.Dir != command.Env["AHA2_AGY_CHECK_DIR"] {
+						t.Errorf("unexpected safety check: %#v", command)
+					}
+					switch mode {
+					case "read":
+						if tc.name == "read-only change" && len(checks) == 2 {
+							return workspace.Result{Stdout: strings.Repeat("b", 64) + "\r\n"}, nil
+						}
+						return workspace.Result{Stdout: strings.Repeat("a", 64) + "\r\n"}, nil
+					case "root":
+						return workspace.Result{Stdout: root + "\r\n"}, nil
+					case "write":
+						if tc.name == "invalid worktree" {
+							return workspace.Result{ExitCode: 1}, nil
+						}
+						return workspace.Result{Stdout: dir + "\r\n"}, nil
+					}
+					return workspace.Result{}, errors.New("unexpected safety check")
+				}
+				started = true
+				if command.Executable != "agy" || command.Dir != dir || !reflect.DeepEqual(command.Args, []string{"acp", "--log-file", "NUL", "--cli_log_file", "NUL"}) {
+					t.Errorf("unexpected Windows ACP command: %#v", command)
+				}
+				for line := range command.Input {
+					var message agyWireMessage
+					if err := json.Unmarshal([]byte(line), &message); err != nil {
+						return workspace.Result{}, err
+					}
+					var result any = map[string]any{}
+					switch message.Method {
+					case "initialize":
+						result = map[string]any{"protocolVersion": 1}
+					case "session/new":
+						result = map[string]any{"sessionId": "win", "modes": map[string]any{"availableModes": []agyMode{{ID: tc.mode}}}}
+					case "session/prompt":
+						agyTestEncode(t, onLine, agyRPCMessage{Method: "session/update", Params: map[string]any{"sessionId": "win", "update": map[string]any{
+							"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "ok"},
+						}}})
+						result = map[string]string{"stopReason": "end_turn"}
+					}
+					agyTestEncode(t, onLine, agyRPCMessage{ID: message.ID, Result: result})
+				}
+				return workspace.Result{}, nil
+			}
+			result, err := (Agy{}).Execute(context.Background(), Request{
+				Runner: runner, WorkDir: dir, AgyWorkspaceRoot: root, Filesystem: tc.filesystem, Approval: "never", Model: "default",
+			}, func(Event) {})
+			if !reflect.DeepEqual(checks, tc.checks) || started != (tc.mode != "") {
+				t.Fatalf("checks = %v, started = %v", checks, started)
+			}
+			if tc.failure != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.failure) {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err != nil || result.Reply != "ok" {
+				t.Fatalf("result = %#v, err = %v", result, err)
+			}
+		})
+	}
+}
 
 type agyTestRunner struct {
 	run   func(context.Context, workspace.Command, workspace.LineHandler) (workspace.Result, error)

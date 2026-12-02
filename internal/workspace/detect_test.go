@@ -21,11 +21,20 @@ type windowsDetectRunner struct {
 	commands []string
 }
 
-func (runner *windowsDetectRunner) Run(_ context.Context, command Command, _ LineHandler) (Result, error) {
+func (runner *windowsDetectRunner) Run(_ context.Context, command Command, onLine LineHandler) (Result, error) {
 	runner.commands = append(runner.commands, command.Executable)
 	switch command.Executable {
-	case "pwd":
+	case "powershell.exe":
 		return Result{Stdout: `C:\workspace`}, nil
+	case "agy":
+		if command.Args[0] == "--version" {
+			return Result{Stdout: "1.5.20\r\n"}, nil
+		}
+		<-command.Input
+		onLine(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}`)
+		<-command.Input
+		onLine(`{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"win-model","availableModels":[{"modelId":"win-model"}]}}}`)
+		return Result{}, nil
 	case "git":
 		return Result{ExitCode: 128, Stderr: "fatal: not a git repository"}, nil
 	case "codex":
@@ -57,11 +66,11 @@ func TestDetectUsesSSHRunnerTargetPlatformWithoutUnixProbe(t *testing.T) {
 	if detected.Platform != "windows/amd64" || detected.Health != "ready" {
 		t.Fatalf("unexpected Windows detection: %#v", detected)
 	}
-	if containsString(runner.commands, "uname") || containsString(runner.commands, "agy") {
+	if containsString(runner.commands, "uname") || containsString(runner.commands, "pwd") || containsString(runner.commands, "bwrap") {
 		t.Fatalf("Windows target ran a Unix-only probe: %#v", runner.commands)
 	}
-	if detected.Capabilities["agy"].(map[string]any)["status"] != "unsupported" {
-		t.Fatal("agy should be unsupported on Windows")
+	if probe := detected.Capabilities["agy"].(map[string]any); probe["status"] != probeReady || probe["version"] != "1.5.20" || probe["current_model_id"] != "win-model" {
+		t.Fatalf("Windows agy probe: %#v", probe)
 	}
 }
 

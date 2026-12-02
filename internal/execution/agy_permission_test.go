@@ -47,7 +47,7 @@ respond '{"stopReason":"end_turn"}'
 
 func TestAgyExecuteWritePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("agy requires a Unix workspace")
+		t.Skip("this ACP fixture uses Bash")
 	}
 	for _, executable := range []string{"bash", "git"} {
 		if _, err := exec.LookPath(executable); err != nil {

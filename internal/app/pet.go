@@ -900,6 +900,12 @@ func (s *Service) petSelectionMatchesStored(ctx context.Context, assistant domai
 			return false
 		}
 		return domain.ClaudeNativeModelID(wireModel) == currentID
+	case domain.ModelSourceAgyNative:
+		if strings.TrimSpace(input.PetCodexAccountID) != "" || (submittedID != "" && submittedID != currentID) {
+			return false
+		}
+		wireModel := inherit(strings.TrimSpace(input.PetWireModel), stored.WireModel)
+		return storedFound && stored.Source == normalized && wireModel != "" && domain.AgyNativeModelID(wireModel) == currentID
 	default:
 		return false
 	}
@@ -951,7 +957,7 @@ func codexAccountOffersWireModel(account domain.CodexAccount, wireModel string) 
 func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelID, wireModel, accountID string) (domain.Model, error) {
 	normalized, ok := domain.NormalizeModelSource(source)
 	if !ok {
-		return domain.Model{}, fmt.Errorf("model_source 必须是 provider、official 或 claude_native")
+		return domain.Model{}, fmt.Errorf("model_source 必须是 provider、official、claude_native 或 agy_native")
 	}
 	modelID = strings.TrimSpace(modelID)
 	wireModel = strings.TrimSpace(wireModel)
@@ -974,6 +980,9 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 		if wireModel == "" {
 			wireModel = model.WireModel
 		}
+		if normalized == domain.ModelSourceAgyNative && wireModel != model.WireModel {
+			return domain.Model{}, fmt.Errorf("所选 agy 模型与 wire_model 不一致")
+		}
 		if accountID == "" {
 			accountID = model.CodexAccountID
 		}
@@ -986,6 +995,17 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 	}
 	if normalized == domain.ModelSourceOfficial && wireModel == "" {
 		return domain.Model{}, fmt.Errorf("请选择 Codex 官方宠物运行时模型")
+	}
+	if normalized == domain.ModelSourceAgyNative {
+		if accountID != "" {
+			return domain.Model{}, fmt.Errorf("Antigravity CLI 使用 Workspace 主机登录，不能绑定 Codex 官方账号")
+		}
+		if wireModel == "" {
+			wireModel = "default"
+		}
+		if err := s.checkPetAgyModel(ctx, wireModel); err != nil {
+			return domain.Model{}, err
+		}
 	}
 	if normalized == domain.ModelSourceOfficial && accountID == "" && wireModel != "" {
 		resolved, err := s.petCodexAccountForWireModel(ctx, wireModel)

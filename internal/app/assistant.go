@@ -12,6 +12,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
 	"github.com/ChinaKai/AHA2/internal/proxyconfig"
+	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 const (
@@ -244,6 +245,11 @@ func assistantModelLabel(source string, model domain.Model, accountName string) 
 		return "Codex 官方账号 · " + emptyAs(account, "未知账号") + " / " + emptyAs(name, model.ID)
 	case domain.ModelSourceClaudeNative:
 		return "Claude native · " + emptyAs(name, model.WireModel)
+	case domain.ModelSourceAgyNative:
+		if model.WireModel == "default" {
+			return "Antigravity CLI · CLI 当前模型"
+		}
+		return "Antigravity CLI · " + emptyAs(model.WireModel, model.ID)
 	default:
 		provider := strings.TrimSpace(model.ProviderName)
 		return "Provider 模型 · " + emptyAs(provider, "未知 Provider") + " / " + emptyAs(name, model.ID)
@@ -279,6 +285,11 @@ func (s *Service) assistantModelAvailability(ctx context.Context, model domain.M
 		return false, "所选模型不在该 Codex 官方账号的可用模型列表中"
 	case domain.ModelSourceClaudeNative:
 		return s.claudeNativeAvailability(ctx)
+	case domain.ModelSourceAgyNative:
+		if err := s.checkPetAgyModel(ctx, model.WireModel); err != nil {
+			return false, err.Error()
+		}
+		return true, ""
 	default:
 		provider, err := s.store.Provider(ctx, model.ProviderID)
 		if err != nil {
@@ -289,6 +300,28 @@ func (s *Service) assistantModelAvailability(ctx context.Context, model domain.M
 		}
 		return true, ""
 	}
+}
+
+func (s *Service) checkPetAgyModel(ctx context.Context, wireModel string) error {
+	workspaces, err := s.store.ListWorkspaces(ctx, "")
+	if err != nil {
+		return fmt.Errorf("读取宠物 Workspace 的 agy 探测结果失败：%w", err)
+	}
+	var host domain.Workspace
+	for _, item := range workspaces {
+		if item.Capabilities["agy"] == nil {
+			continue
+		}
+		if item.ID == petWorkspaceID {
+			host = item
+			break
+		}
+		// A local native Workspace runs the CLI as the same user as the pet.
+		if host.ID == "" && claudeNativeHostWorkspace(item) {
+			host = item
+		}
+	}
+	return workspacepkg.CheckAgyModel(host, wireModel)
 }
 
 // providerAPIKey is the single credential lookup used by both chat and the
@@ -491,7 +524,7 @@ func (s *Service) AskOwnerAssistantWithLayout(ctx context.Context, content strin
 	var toolResult gateway.ChatToolResponse
 	fallbackUsed := false
 	var callErr error
-	if source == domain.ModelSourceOfficial || source == domain.ModelSourceClaudeNative {
+	if source == domain.ModelSourceOfficial || source == domain.ModelSourceClaudeNative || source == domain.ModelSourceAgyNative {
 		// The selected source has no Provider HTTP endpoint. Run the same
 		// backend the Pet Task runs, with the same catalog model and account,
 		// so chat and autonomy cannot diverge.
@@ -782,6 +815,11 @@ func (s *Service) assistantRuntime(ctx context.Context, assistant *domain.OwnerA
 		source = domain.ModelSourceProvider
 	}
 	switch source {
+	case domain.ModelSourceAgyNative:
+		if model.Backend != "agy" {
+			return domain.Model{}, domain.Provider{}, "", "", fmt.Errorf("agy_native requires the agy backend")
+		}
+		return model, domain.Provider{}, "", source, nil
 	case domain.ModelSourceOfficial, domain.ModelSourceClaudeNative:
 		if model.Backend != "codex" && model.Backend != "claude" {
 			return domain.Model{}, domain.Provider{}, "", "", fmt.Errorf("宠物模型的 Backend %q 不支持聊天", model.Backend)
@@ -812,8 +850,8 @@ func (s *Service) assistantRuntime(ctx context.Context, assistant *domain.OwnerA
 	}
 }
 
-// askAssistantThroughBackend runs the selected Claude native or Codex official
-// model through the same backend adapter the Pet Task executes. The model,
+// askAssistantBackend runs the selected CLI-backed model through the same
+// backend adapter the Pet Task executes. The model,
 // account, credentials, workspace and permission policy all come from the same
 // pet runtime resolution; nothing here downgrades chat to a different mode.
 func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, source, systemPrompt string, history []domain.AssistantMessage, content string) (string, error) {
@@ -861,8 +899,12 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 	timeout := assistantBackendTimeout
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	chatTask := domain.Task{TaskWorkspacePath: assistantWorkspace.RootPath}
+	if source == domain.ModelSourceAgyNative {
+		chatTask.Isolation = "inplace"
+	}
 	result, err := s.executor.Execute(runCtx, ExecutionRequest{
-		Task:             domain.Task{TaskWorkspacePath: assistantWorkspace.RootPath},
+		Task:             chatTask,
 		Workspace:        assistantWorkspace,
 		Snapshot:         snapshot,
 		Model:            model,

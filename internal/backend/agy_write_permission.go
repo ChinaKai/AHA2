@@ -86,8 +86,13 @@ func (turn *agyTurn) allowsNativeWrite(ctx context.Context, tool agyPermissionTo
 }
 
 func (scope *agyWriteScope) allows(ctx context.Context, target string) bool {
-	if scope == nil || target == "" || strings.TrimSpace(target) != target || strings.HasPrefix(target, "~") ||
-		strings.Contains(target, "://") || strings.HasSuffix(target, "/") || strings.ContainsAny(target, "\x00\r\n\\\uFFFD") {
+	if scope == nil || target == "" || strings.TrimSpace(target) != target || strings.HasPrefix(target, "~") {
+		return false
+	}
+	if workspace.IsWindowsRunner(scope.runner) {
+		return scope.allowsWindows(ctx, target)
+	}
+	if strings.Contains(target, "://") || strings.HasSuffix(target, "/") || strings.ContainsAny(target, "\x00\r\n\\\uFFFD") {
 		return false
 	}
 	if !path.IsAbs(target) {

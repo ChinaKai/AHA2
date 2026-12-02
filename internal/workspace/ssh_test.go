@@ -115,10 +115,12 @@ func TestWindowsSSHBootstrapPreservesRawStdin(t *testing.T) {
 		{name: "with-bom", raw: "\ufeff中文\x00without-final-newline"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
 			payload, err := windowsRemotePayload(Command{
 				Executable: "powershell.exe",
 				Args: []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-					`[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())`},
+					`[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); [Console]::WriteLine([Environment]::CurrentDirectory); [Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())`},
+				Dir:   dir,
 				Stdin: test.raw,
 			})
 			if err != nil {
@@ -131,8 +133,9 @@ func TestWindowsSSHBootstrapPreservesRawStdin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(output) != test.raw {
-				t.Fatalf("bootstrap changed raw stdin: %q", output)
+			gotDir, gotRaw, _ := strings.Cut(string(output), "\r\n")
+			if !strings.EqualFold(gotDir, dir) || gotRaw != test.raw {
+				t.Fatalf("bootstrap cwd=%q, raw stdin=%q", gotDir, gotRaw)
 			}
 		})
 	}

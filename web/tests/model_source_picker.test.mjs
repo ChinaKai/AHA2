@@ -30,14 +30,38 @@ const claudeReady = {
   message: "ready",
 };
 
-test("source picker lists Provider, Codex official account and Claude native", () => {
+test("source picker lists Provider, Codex official account, Claude native and Antigravity CLI", () => {
   const options = module.buildModelSourceOptions(providerModels, accounts, claudeReady, {source: "provider", modelID: "model-provider"});
-  assert.deepEqual(options.map(item => item.source), ["provider", "official", "claude_native"]);
+  assert.deepEqual(options.map(item => item.source), ["provider", "official", "claude_native", "agy_native"]);
   assert.equal(options[0].entries[0].value, "model-provider");
   assert.ok(options[1].entries.some(entry => entry.value === "gpt-ready" && !entry.disabled));
   assert.ok(options[1].entries.some(entry => entry.value === "gpt-expired" && entry.disabled && entry.reason.includes("expired")));
   assert.ok(options[1].entries.some(entry => entry.value === "gpt-anon" && entry.disabled && entry.reason.length > 0));
   assert.ok(options[2].entries.some(entry => entry.value === "claude-sonnet" && !entry.disabled));
+});
+
+test("Antigravity CLI has a default, uses the detected catalog, and preserves unavailable saved values", () => {
+  const probe = {status: "ready", model_ids: ["fixture-model", "fixture-model", "default"], current_model_id: "fixture-model"};
+  const selection = {source: "agy_native", wireModel: "fixture-model"};
+  const options = module.buildModelSourceOptions([], [], undefined, selection, {agyProbe: probe});
+  const agy = options.find(item => item.source === "agy_native");
+  assert.equal(agy.label, "Antigravity CLI");
+  assert.equal(agy.disabled, false);
+  assert.deepEqual(agy.entries.map(entry => entry.value), ["default", "fixture-model"]);
+  assert.match(agy.entries[0].label, /fixture-model/);
+  assert.match(module.modelSourceFieldsHTML("probe", options, selection), /value="fixture-model"[^>]*\sselected/);
+
+  const missing = module.buildModelSourceOptions([], [], undefined, selection, {agyProbe: {status: "not_installed"}});
+  const disabled = missing.find(item => item.source === "agy_native");
+  assert.equal(disabled.disabled, true);
+  assert.match(disabled.reason, /未安装/);
+  assert.match(module.modelSourceFieldsHTML("probe", missing, selection), /value="agy_native"[^>]*\sselected[^>]*\sdisabled/);
+  assert.match(module.modelSourceFieldsHTML("probe", missing, selection), /value="fixture-model"[^>]*\sselected[^>]*\sdisabled/);
+
+  const stale = {source: "agy_native", wireModel: "stale-model"};
+  const staleOptions = module.buildModelSourceOptions([], [], undefined, stale, {agyProbe: probe});
+  assert.match(module.modelSourceFieldsHTML("probe", staleOptions, stale), /value="stale-model"[^>]*\sselected[^>]*\sdisabled/);
+  assert.match(module.buildModelSourceOptions([], [], undefined).find(item => item.source === "agy_native").reason, /未检测到/);
 });
 
 test("source picker keeps an unavailable saved selection instead of falling back", () => {

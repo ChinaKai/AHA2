@@ -55,11 +55,12 @@ func TestConfiguredAdaptersUseTenMinuteAndTenHourDefaults(t *testing.T) {
 }
 
 func TestAgyInplaceWriteTurnReachesACP(t *testing.T) {
+	shell := "bash"
 	if runtime.GOOS == "windows" {
-		t.Skip("agy requires a Unix workspace")
+		shell = "powershell.exe"
 	}
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("agy workspace checks require Bash")
+	if _, err := exec.LookPath(shell); err != nil {
+		t.Skipf("agy workspace checks require %s", shell)
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

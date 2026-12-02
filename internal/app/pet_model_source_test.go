@@ -92,6 +92,81 @@ func TestPetModelSettingsSelectClaudeNative(t *testing.T) {
 	}
 }
 
+func TestPetModelSettingsAndChatUseAgy(t *testing.T) {
+	executor := &recordingExecutor{reply: "fake agy reply"}
+	f := newPetTaskFixtureWithExecutor(t, executor)
+	f.createPetDraft(t, petTaskIntro)
+	petWorkspace, err := f.database.Workspace(f.ctx, petWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := func(status string, ids ...string) map[string]any {
+		return map[string]any{"agy": map[string]any{"status": status, "model_ids": ids}}
+	}
+	local := petWorkspace
+	local.ID = "workspace-local-agy"
+	local.Capabilities = probe("ready", "fixture-model")
+	if err := f.database.CreateWorkspace(f.ctx, local); err != nil {
+		t.Fatal(err)
+	}
+	remote := local
+	remote.ID, remote.Locality, remote.Transport = "workspace-remote-agy", "remote", "ssh"
+	remote.Capabilities = probe("ready", "remote-only-model")
+	if err := f.database.CreateWorkspace(f.ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	source := domain.ModelSourceAgyNative
+	if _, err := f.service.UpdateOwnerPetSettings(f.ctx, petSettingsWithModel(source, "", "remote-only-model", "")); err == nil || !strings.Contains(err.Error(), "不在") {
+		t.Fatalf("remote-only model accepted: %v", err)
+	}
+	for _, wire := range []string{"default", "fixture-model"} {
+		view, err := f.service.UpdateOwnerPetSettings(f.ctx, petSettingsWithModel(source, "", wire, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if view.PetModelSource != source || view.PetWireModel != wire || !view.PetModelAvailable || !strings.Contains(view.PetModelLabel, "Antigravity CLI") {
+			t.Fatalf("agy readback: %#v", view)
+		}
+		snapshot := petTaskSnapshotForTest(t, f)
+		if snapshot.Backend != "agy" || snapshot.EnvGroupID != domain.AgyNativeEnvGroupID || snapshot.ModelID != domain.AgyNativeModelID(wire) || snapshot.WireModel != wire {
+			t.Fatalf("Pet Task runtime: %#v", snapshot)
+		}
+	}
+	reply, err := f.service.AskOwnerAssistant(f.ctx, "fixture question")
+	if err != nil || reply.Reply.Content != "fake agy reply" {
+		t.Fatalf("chat reply = %#v, err = %v", reply, err)
+	}
+	executor.mu.Lock()
+	var chat ExecutionRequest
+	for _, req := range executor.requests {
+		if req.BackendSessionID == "assistant_chat" {
+			chat = req
+		}
+	}
+	executor.mu.Unlock()
+	if chat.Snapshot.Backend != "agy" || chat.Snapshot.WireModel != "fixture-model" || chat.Workspace.ID != petWorkspaceID || chat.Task.Isolation != "inplace" {
+		t.Fatalf("chat was not routed to agy on the Pet Workspace: %#v", chat.Snapshot)
+	}
+	petWorkspace.Capabilities = probe("not_installed")
+	if err := f.database.UpdateWorkspaceDetection(f.ctx, petWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := f.service.OwnerAssistant(f.ctx); err != nil || view.PetModelAvailable || !strings.Contains(view.PetModelUnavailableReason, "未安装") {
+		t.Fatalf("missing CLI readback: available=%v, reason=%q, err=%v", view.PetModelAvailable, view.PetModelUnavailableReason, err)
+	}
+	if _, err := f.service.UpdateOwnerPetSettings(f.ctx, petSettingsWithModel(source, "", "default", "")); err == nil || !strings.Contains(err.Error(), "未安装") {
+		t.Fatalf("accepted change without agy: %v", err)
+	}
+	if reply, err := f.service.AskOwnerAssistant(f.ctx, "agy should be unavailable"); err != nil || !strings.Contains(reply.Reply.Content, "未安装") {
+		t.Fatalf("chat availability: reply=%q, err=%v", reply.Reply.Content, err)
+	}
+	settings := petSettingsWithModel(source, "", "fixture-model", "")
+	settings.Enabled = false
+	if _, err := f.service.UpdateOwnerPetSettings(f.ctx, settings); err != nil {
+		t.Fatalf("unchanged agy selection blocked disabling the pet: %v", err)
+	}
+}
+
 func TestPetModelSettingsProviderDoesNotRegress(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	view, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, petSettingsWithModel(

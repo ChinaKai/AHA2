@@ -12,10 +12,11 @@ import (
 )
 
 func TestAgyWorkspaceChecks(t *testing.T) {
+	shell := "bash"
 	if runtime.GOOS == "windows" {
-		t.Skip("agy workspace checks use Bash")
+		shell = "powershell.exe"
 	}
-	for _, executable := range []string{"bash", "git"} {
+	for _, executable := range []string{shell, "git"} {
 		if _, err := exec.LookPath(executable); err != nil {
 			t.Skipf("%s is unavailable", executable)
 		}
@@ -40,12 +41,22 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 	write(root, "tracked file", "HEAD")
 	git(root, "add", "tracked file")
 	git(root, "-c", "user.name=Agy Test", "-c", "user.email=agy-test@example.invalid", "commit", "-qm", "fixture")
-	request := Request{Runner: workspace.LocalRunner{}, WorkDir: root}
+	request := Request{Runner: workspace.LocalRunner{}, WorkDir: root, AgyWorkspaceRoot: root}
 	if _, err := checkAgyWorkspace(ctx, request, "write"); err == nil {
 		t.Fatal("main checkout accepted for write mode")
 	}
 
 	worktree := filepath.Join(t.TempDir(), "task")
+	if runtime.GOOS == "windows" {
+		git(root, "worktree", "add", "-q", "--detach", worktree)
+		request.WorkDir = worktree
+		for _, mode := range []string{"read", "write"} {
+			if _, err := checkAgyWorkspace(ctx, request, mode); err == nil {
+				t.Fatalf("worktree outside the Windows Workspace root accepted in %s mode", mode)
+			}
+		}
+		worktree = filepath.Join(root, "task")
+	}
 	git(root, "worktree", "add", "-q", "--detach", worktree)
 	request.WorkDir = worktree
 	if _, err := checkAgyWorkspace(ctx, request, "write"); err != nil {
@@ -73,6 +84,31 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 	write(worktree, "untracked file", "after")
 	if fingerprint() == trackedChanged {
 		t.Fatal("untracked content change with the same status was missed")
+	}
+	beforeStage := fingerprint()
+	git(worktree, "add", "tracked file")
+	staged := fingerprint()
+	if staged == beforeStage {
+		t.Fatal("staged changes were missed")
+	}
+	git(worktree, "-c", "user.name=Agy Test", "-c", "user.email=agy-test@example.invalid", "commit", "-qm", "advance HEAD")
+	if fingerprint() == staged {
+		t.Fatal("HEAD change was missed")
+	}
+	if runtime.GOOS == "windows" {
+		scope := agyWriteScope{runner: request.Runner, root: root, workDir: worktree}
+		if !scope.allows(ctx, "tracked file") || !scope.allows(ctx, `nested\new file`) {
+			t.Fatal("ordinary writes within the Windows worktree were rejected")
+		}
+		hardlink := filepath.Join(worktree, "hardlink")
+		if err := os.Link(filepath.Join(worktree, "tracked file"), hardlink); err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{hardlink, `..\outside`, `.git`, `tracked file:stream`, `NUL.txt`, filepath.Join(t.TempDir(), "outside")} {
+			if scope.allows(ctx, target) {
+				t.Fatalf("unsafe Windows write was allowed: %q", target)
+			}
+		}
 	}
 }
 
