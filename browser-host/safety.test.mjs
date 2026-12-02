@@ -73,7 +73,8 @@ async function startHost({launchFailure = false, tabGoto = null, pageClose = nul
   };
   const host = createHostServer({
     root, token: "test-token", hostID: "test-host", chromium,
-    edgeExecutable: () => "C:\\Program Files\\msedge.exe",
+    displayAvailable: () => true,
+    browserExecutable: kind => kind === "edge" ? "C:\\Program Files\\msedge.exe" : "",
     onShutdown: () => { shutdownCalls++; },
     beforeMutation,
     beforeBookmarkOpen,

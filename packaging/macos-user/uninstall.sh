@@ -124,6 +124,10 @@ if command -v launchctl >/dev/null 2>&1; then
     launchctl bootout "${domain}" "${plist_path}" >/dev/null 2>&1 || true
 fi
 
+if [[ -f "${data_dir}/browser-runtime.sh" ]]; then
+  bash "${data_dir}/browser-runtime.sh" uninstall "$bin_dir"
+  rm -f -- "${data_dir}/browser-runtime.sh"
+fi
 rm -f -- "${bin_dir}/aha2" "${plist_path}" \
   "${data_dir}/plugins/channels/feishu/aha2-channel-feishu" \
   "${data_dir}/plugins/channels/feishu/plugin.json" \

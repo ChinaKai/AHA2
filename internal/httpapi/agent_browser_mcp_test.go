@@ -76,7 +76,7 @@ func newBrowserMCPFixture(t *testing.T, pageURL, title string) *browserMCPFixtur
 	t.Helper()
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	response, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "MCP Work"})
+	response, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "MCP Work"})
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("create profile: %d %#v", response.StatusCode, payload)
 	}

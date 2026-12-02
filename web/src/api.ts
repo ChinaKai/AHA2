@@ -1014,7 +1014,7 @@ class APIClient {
     return this.request("/api/v1/browser/profiles", {signal: AbortSignal.timeout(timeoutMs)});
   }
 
-  createBrowserProfile(payload: {name: string; browser_kind?: string}): Promise<{profile: BrowserProfile}> {
+  createBrowserProfile(payload: {name: string; browser_kind: string}): Promise<{profile: BrowserProfile}> {
     return this.request("/api/v1/browser/profiles", {method: "POST", body: JSON.stringify(payload)});
   }
 
@@ -1051,8 +1051,11 @@ class APIClient {
   // viewport headers describe the CSS page size that belongs to this image, so
   // the panel never has to guess a device scale factor when mapping a click.
   async browserTabFrame(grantID: string, tabID: string, signal?: AbortSignal): Promise<BrowserFrame> {
-    const response = await fetch(
-      `/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/frame`,
+    return this.browserFrameAt(`/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/frame`, signal);
+  }
+
+  async browserFrameAt(path: string, signal?: AbortSignal): Promise<BrowserFrame> {
+    const response = await fetch(path,
       {method: "GET", credentials: "same-origin", cache: "no-store", signal},
     );
     if (!response.ok) {

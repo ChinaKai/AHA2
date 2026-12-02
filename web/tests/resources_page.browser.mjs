@@ -69,6 +69,13 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/workspaces") return json({workspaces: []});
   if (path === "/api/v1/tasks") return json({tasks: [], has_more: false, counts: {}});
   if (path === "/api/v1/hardware-resources" && method === "GET") return json({resources: [HARDWARE, PARTIAL_HARDWARE]});
+  if (path === "/api/v1/browser/host" && window.__browsers) {
+    return json({ok: true, host: {available: true, host_id: "local", edge_available: false, browsers: window.__browsers}});
+  }
+  if (path === "/api/v1/browser/profiles" && method === "POST") {
+    window.__createdBrowser = JSON.parse(init.body);
+    return json({ok: true, profile: {...PROFILE, ...window.__createdBrowser}});
+  }
   // No packaged browser host: the server reports an unavailable host, not a
   // hanging request. The page must still open and explain why without asking
   // the owner to configure a URL.
@@ -159,6 +166,22 @@ try {
   await page.click('[data-browser-profile-login="browser_profile_1"]');
   await page.waitForSelector(".banner.error");
   assert.match(await page.locator(".banner.error").innerText(), /浏览器宿主不可用/);
+
+  // A single installed browser still requires an explicit choice.
+  await page.evaluate(() => { window.__browsers = ["chromium"]; });
+  await page.click("#refresh-browser-profiles");
+  await page.waitForFunction(() => document.querySelector(".browser-host-banner")?.textContent.includes("Chromium 可用"));
+  await page.click("#add-browser-profile");
+  const createForm = page.locator("#browser-profile-form");
+  await createForm.locator("input").fill("Linux");
+  const kinds = createForm.locator("select");
+  assert.deepEqual(await kinds.locator("option").evaluateAll(options => options.map(option => option.value)), ["", "chromium"]);
+  assert.equal(await kinds.inputValue(), "");
+  assert.equal(await kinds.evaluate(select => select.validity.valueMissing), true);
+  await kinds.selectOption("chromium");
+  await createForm.locator('button[type="submit"]').click();
+  await page.waitForFunction(() => window.__createdBrowser?.browser_kind === "chromium");
+  await createForm.waitFor({state: "detached"});
 
   // Clicking a hardware resource opens its editor instead of doing nothing.
   await page.click('[data-resources-tab="hardware"]');

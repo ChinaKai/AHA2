@@ -94,6 +94,12 @@ cp "${package_dir}/uninstall.sh" "${bundle_dir}/uninstall.sh"
 cp "${package_dir}/aha2.service.in" "${bundle_dir}/systemd/aha2.service.in"
 cp "${package_dir}/aha2.env.in" "${bundle_dir}/systemd/aha2.env.in"
 
+runtime="$bundle_dir/aha2-browser-runtime"
+mkdir -p "$runtime/browser-host/node_modules/"{playwright,playwright-core}
+cp "$bundle_dir/bin/aha2" "$runtime/node"
+printf '// fixture\n' > "$runtime/browser-host/host.mjs"
+for pkg in playwright playwright-core; do printf '{}\n' > "$runtime/browser-host/node_modules/$pkg/package.json"; done
+cp "$(dirname "$0")/../packaging/browser-runtime.sh" "$bundle_dir/browser-runtime.sh"
 fake_home="${work_dir}/home"
 mkdir -p "${fake_home}"
 env -u XDG_BIN_HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \

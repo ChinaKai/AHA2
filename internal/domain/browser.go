@@ -3,7 +3,9 @@ package domain
 import "time"
 
 const (
-	BrowserKindEdge = "edge"
+	BrowserKindEdge     = "edge"
+	BrowserKindChrome   = "chrome"
+	BrowserKindChromium = "chromium"
 
 	BrowserProfileStateIdle         = "idle"
 	BrowserProfileStateStarting     = "starting"
@@ -30,6 +32,10 @@ const (
 	BrowserCapabilityFiles    = "files"
 	BrowserCapabilityCookies  = "cookies"
 )
+
+func ValidBrowserKind(kind string) bool {
+	return kind == BrowserKindEdge || kind == BrowserKindChrome || kind == BrowserKindChromium
+}
 
 // BrowserCapabilities is the closed capability set. Anything else is rejected
 // at grant creation instead of being silently ignored. Existing grants keep

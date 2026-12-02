@@ -1,3 +1,4 @@
+import {browserNames, installedBrowsers, displayLabel} from "./browser_kinds.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import type {BrowserHostView, BrowserProfile, BrowserSession} from "./types.js";
@@ -77,28 +78,31 @@ export function renderBrowserHostBanner(host: BrowserHostView | null, loading = 
     if (host.code === "browser_host_starting") {
       return `<p class="browser-host-banner" role="status" aria-busy="true">${icon("spinner", true)}浏览器宿主正在启动，请稍候…</p>`;
     }
-    return `<p class="browser-host-banner error" role="status">${icon("browser")}浏览器宿主不可用：${escapeHTML(host.error || host.code || "请查看 AHA2 启动日志")}。AHA 启动时会自动拉起随安装包分发的宿主；Profile 仍可创建，但打开登录窗口会明确失败，不会换用其他浏览器。</p>`;
+    return `<p class="browser-host-banner error" role="status">${icon("browser")}浏览器宿主不可用：${escapeHTML(host.error || host.code || "请查看 AHA2 启动日志")}。</p>`;
   }
-  if (!host.edge_available) {
-    return `<p class="browser-host-banner error" role="status">${icon("browser")}浏览器宿主在线，但未找到 Microsoft Edge。POC 只支持 Edge，不会静默换用 Chrome/Chromium。</p>`;
+  if (!installedBrowsers(host).length) {
+    return `<p class="browser-host-banner error" role="status">${icon("browser")}宿主未检测到浏览器。请安装 Edge、Chrome 或 Chromium，然后刷新状态。</p>`;
   }
-  return `<p class="browser-host-banner ready" role="status">${icon("browser")}宿主 ${escapeHTML(host.host_id)} · Edge 可用${host.version ? ` · v${escapeHTML(host.version)}` : ""}${host.platform ? ` · ${escapeHTML(host.platform)}` : ""}</p>`;
+  return `<p class="browser-host-banner ready" role="status">${icon("browser")}宿主 ${escapeHTML(host.host_id)} · ${installedBrowsers(host).map(kind => browserNames[kind]).join("、")} 可用${host.version ? ` · v${escapeHTML(host.version)}` : ""}${host.platform ? ` · ${escapeHTML(host.platform)}` : ""}</p>`;
 }
 
 export function renderBrowserResources(data: BrowserResourcesData): string {
   const rows = data.profiles.map(profile => {
     const state = effectiveState(profile);
     const active = Boolean(profile.session && profile.session.state !== "closed");
+    const webLogin = data.host?.session_modes?.[profile.id] === "headless" && !profile.lease_task_id;
     const action = active
       ? `<button type="button" class="icon-button" data-browser-profile-close="${escapeHTML(profile.id)}" title="关闭会话" aria-label="关闭会话">${icon("logout")}</button>`
-      : `<button type="button" class="icon-button" data-browser-profile-login="${escapeHTML(profile.id)}" title="打开登录窗口" aria-label="打开登录窗口">${icon("link")}</button>`;
+      : "";
+    const loginButton = !active || webLogin
+      ? `<button type="button" class="icon-button" data-browser-profile-login="${escapeHTML(profile.id)}" title="登录" aria-label="登录">${icon("link")}</button>` : "";
     const sessionNote = profile.session && active
-      ? `<span>会话 ${escapeHTML(browserSessionStateLabel(profile.session.state))}</span>`
+      ? `<span>会话 ${escapeHTML(browserSessionStateLabel(profile.session.state))} ${displayLabel(data.host, profile.id)}</span>`
       : "";
     return `<article class="hardware-resource-row browser-resource-row" data-browser-profile="${escapeHTML(profile.id)}">
-    <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("browser")}</span><div><strong>${escapeHTML(profile.name || profile.id)}</strong><small>${profile.browser_kind === "edge" ? "Microsoft Edge" : escapeHTML(profile.browser_kind)} · 宿主 ${escapeHTML(profile.host_id)}</small></div></div>
+    <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("browser")}</span><div><strong>${escapeHTML(profile.name || profile.id)}</strong><small>${escapeHTML(browserNames[profile.browser_kind])} · 宿主 ${escapeHTML(profile.host_id)}</small></div></div>
     <div class="hardware-resource-meta"><span class="browser-state ${stateClass(state)}">${escapeHTML(browserProfileStateLabel(state))}</span>${sessionNote}<span>${escapeHTML(lastUsedLabel(profile))}</span></div>
-    <div class="hardware-resource-actions">${action}<button type="button" class="icon-button" data-browser-profile-rename="${escapeHTML(profile.id)}" title="重命名" aria-label="重命名">${icon("edit")}</button><button type="button" class="icon-button danger" data-browser-profile-delete="${escapeHTML(profile.id)}" title="删除 Profile" aria-label="删除 Profile">${icon("close")}</button></div>
+    <div class="hardware-resource-actions">${loginButton}${action}<button type="button" class="icon-button" data-browser-profile-rename="${escapeHTML(profile.id)}" title="重命名" aria-label="重命名">${icon("edit")}</button><button type="button" class="icon-button danger" data-browser-profile-delete="${escapeHTML(profile.id)}" title="删除 Profile" aria-label="删除 Profile">${icon("close")}</button></div>
   </article>`;
   }).join("");
   const loading = data.loading && !data.error;
@@ -106,7 +110,7 @@ export function renderBrowserResources(data: BrowserResourcesData): string {
     ? `<div class="hardware-resource-list">${rows}</div>`
     : loading
       ? `<div class="empty-state hardware-resource-empty" role="status" aria-busy="true">${icon("spinner", true)}<strong>正在读取浏览器资源…</strong><span>等待浏览器宿主状态与 Profile 列表返回。</span></div>`
-      : `<div class="empty-state hardware-resource-empty">${icon("browser")}<strong>还没有浏览器 Profile</strong><span>创建后打开可见登录窗口，登录一次即可被 Task 复用。</span><button type="button" class="primary" data-browser-profile-add-empty>${icon("plus")}新建 Profile</button></div>`;
+      : `<div class="empty-state hardware-resource-empty">${icon("browser")}<strong>还没有浏览器 Profile</strong><span>选择宿主浏览器并完成登录后，即可在 Task 中共享。</span><button type="button" class="primary" data-browser-profile-add-empty>${icon("plus")}新建 Profile</button></div>`;
   return `<section class="hardware-resources-view browser-resources-view">
     <div class="resource-panel-toolbar"><div><strong>浏览器</strong><p>Profile 保存网站登录态，真实用户数据目录由浏览器宿主管理；AHA 和 Web 只接触逻辑标识。</p></div><div class="browser-resource-toolbar-actions"><button type="button" id="refresh-browser-profiles" class="icon-button" title="刷新状态" aria-label="刷新状态">${icon("refresh")}</button><button type="button" id="add-browser-profile" class="primary">${icon("plus")}新建 Profile</button></div></div>
     ${renderBrowserHostBanner(data.host, loading)}
@@ -115,13 +119,13 @@ export function renderBrowserResources(data: BrowserResourcesData): string {
   </section>`;
 }
 
-function profileDialog(profile?: BrowserProfile): HTMLDialogElement {
+function profileDialog(host: BrowserHostView | null, profile?: BrowserProfile): HTMLDialogElement {
   const dialog = document.createElement("dialog");
   dialog.className = "browser-profile-dialog";
   dialog.innerHTML = `<form id="browser-profile-form">
     <div class="dialog-head"><h2>${profile ? "重命名浏览器 Profile" : "新建浏览器 Profile"}</h2><button type="button" data-close class="icon-button" aria-label="关闭">${icon("close")}</button></div>
     <label>名称<input name="name" maxlength="120" required value="${escapeHTML(profile?.name || "")}" placeholder="例如：工作浏览器"></label>
-    ${profile ? "" : `<label>浏览器<select name="browser_kind"><option value="edge" selected>Microsoft Edge（POC 仅支持）</option></select></label><p class="field-help">登录窗口会使用本机已安装的 Edge。启动失败会明确报错，不会换用 Chrome/Chromium。真实 profile 目录由浏览器宿主保存，不会显示在 Web 中。</p>`}
+    ${profile ? "" : `<label>浏览器<select name="browser_kind" required><option value="" selected disabled>请选择浏览器</option>${installedBrowsers(host).map(kind => `<option value="${kind}">${browserNames[kind]}</option>`).join("")}</select></label>${installedBrowsers(host).length ? "" : '<p class="field-help">请检查宿主上的浏览器安装并刷新状态。</p>'}`}
     <div class="dialog-actions"><button type="button" data-close>取消</button><button type="submit" class="primary">${profile ? "保存名称" : "创建 Profile"}</button></div>
   </form>`;
   return dialog;
@@ -129,17 +133,19 @@ function profileDialog(profile?: BrowserProfile): HTMLDialogElement {
 
 export function bindBrowserResources(data: BrowserResourcesData, actions: BrowserResourceActions): void {
   const openDialog = (profile?: BrowserProfile): void => {
-    const dialog = profileDialog(profile);
+    const dialog = profileDialog(data.host, profile);
     document.body.appendChild(dialog);
     dialog.addEventListener("close", () => dialog.remove());
     dialog.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => dialog.close()));
     dialog.querySelector("form")?.addEventListener("submit", event => {
       event.preventDefault();
-      const name = (new FormData(dialog.querySelector("form") as HTMLFormElement).get("name") || "").toString().trim();
-      if (!name) return;
+      const form = new FormData(dialog.querySelector("form") as HTMLFormElement);
+      const name = (form.get("name") || "").toString().trim();
+      const kind = String(form.get("browser_kind") || "");
+      if (!name || (!profile && !installedBrowsers(data.host).some(value => value === kind))) return;
       const run = profile
         ? api.renameBrowserProfile(profile.id, name)
-        : api.createBrowserProfile({name, browser_kind: "edge"});
+        : api.createBrowserProfile({name, browser_kind: kind});
       void run.then(async () => {
         dialog.close();
         await actions.reload();
@@ -163,6 +169,13 @@ export function bindBrowserResources(data: BrowserResourcesData, actions: Browse
     const profile = data.profiles.find(item => item.id === button.dataset.browserProfileLogin);
     if (!profile) return;
     void api.openBrowserLoginWindow(profile.id).then(async result => {
+      if (result.session.login_id) {
+        const reportError = (error: unknown) => actions.notify("error", error instanceof Error ? error.message : String(error));
+        const {openBrowserLogin} = await import("./browser_login.js");
+        openBrowserLogin(profile.id, result.session.login_id, () => { void actions.reload().catch(reportError); }, reportError);
+        await actions.reload();
+        return;
+      }
       await actions.reload();
       actions.notify("notice", result.reused
         ? "已复用该 Profile 的可见浏览器窗口"
@@ -203,7 +216,7 @@ export function browserProfileOptions(profiles: BrowserProfile[], selectedID = "
 
 export function browserSessionStatusText(session: BrowserSession | null | undefined, host?: BrowserHostView | null): string {
   if (host && !host.available) return `浏览器宿主不可用：${host.error || host.code || "请启动 host 进程"}`;
-  if (host && !host.edge_available) return "浏览器宿主在线，但未找到 Microsoft Edge";
+  if (host && !installedBrowsers(host).length) return "宿主未检测到支持的浏览器";
   if (!session) return "尚未附加会话";
   const reachable = session.host_reachable === false ? " · 宿主不可达" : "";
   const error = session.error ? `：${session.error}` : "";

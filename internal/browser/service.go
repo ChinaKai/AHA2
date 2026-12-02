@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,13 +87,15 @@ func (s *Service) SetHoldForTest(fn func() error) { s.holdForTest = fn }
 func (s *Service) SetReleaseHoldForTest(fn func() error) { s.releaseHoldForTest = fn }
 
 type HostView struct {
-	Available bool   `json:"available"`
-	HostID    string `json:"host_id"`
-	Version   string `json:"version,omitempty"`
-	Platform  string `json:"platform,omitempty"`
-	Edge      bool   `json:"edge_available"`
-	Error     string `json:"error,omitempty"`
-	Code      string `json:"code,omitempty"`
+	Available    bool              `json:"available"`
+	HostID       string            `json:"host_id"`
+	Version      string            `json:"version,omitempty"`
+	Platform     string            `json:"platform,omitempty"`
+	SessionModes map[string]string `json:"session_modes,omitempty"`
+	Browsers     []string          `json:"browsers"`
+	Edge         bool              `json:"edge_available"`
+	Error        string            `json:"error,omitempty"`
+	Code         string            `json:"code,omitempty"`
 }
 
 func (s *Service) hostView(ctx context.Context) HostView {
@@ -116,7 +119,16 @@ func (s *Service) hostView(ctx context.Context) HostView {
 	view.Available = true
 	view.Version = health.Version
 	view.Platform = health.Platform
+	view.SessionModes = health.SessionModes
 	view.Edge = health.EdgeAvailable
+	for _, kind := range health.Browsers {
+		if domain.ValidBrowserKind(kind) {
+			view.Browsers = append(view.Browsers, kind)
+		}
+	}
+	if health.Browsers == nil && health.EdgeAvailable {
+		view.Browsers = []string{domain.BrowserKindEdge}
+	}
 	return view
 }
 
@@ -137,6 +149,8 @@ type ProfileView struct {
 }
 
 type SessionView struct {
+	DisplayMode string `json:"display_mode,omitempty"`
+	LoginID     string `json:"login_id,omitempty"`
 	domain.BrowserSession
 	HostReachable bool `json:"host_reachable"`
 }
@@ -229,12 +243,17 @@ func (s *Service) CreateProfile(ctx context.Context, actor, name, browserKind st
 		return ProfileView{}, err
 	}
 	browserKind = strings.TrimSpace(browserKind)
-	if browserKind == "" {
-		browserKind = domain.BrowserKindEdge
-	}
-	if browserKind != domain.BrowserKindEdge {
+	if !domain.ValidBrowserKind(browserKind) {
 		return ProfileView{}, badRequest("browser_profile_invalid",
-			"POC 只支持 Windows Edge（browser_kind=edge），不会静默换用其他浏览器")
+			"请选择 Edge、Chrome 或 Chromium")
+	}
+	host := s.hostView(ctx)
+	if !host.Available {
+		return ProfileView{}, newError(http.StatusServiceUnavailable, host.Code, "%s", host.Error)
+	}
+	if !slices.Contains(host.Browsers, browserKind) {
+		code := "browser_" + browserKind + "_unavailable"
+		return ProfileView{}, newError(http.StatusServiceUnavailable, code, "%s", hostErrorMessage(code))
 	}
 	now := s.now()
 	profile := domain.BrowserProfile{
@@ -328,9 +347,9 @@ func (s *Service) ensureSession(ctx context.Context, actor, profileID string) (d
 		return domain.BrowserSession{}, false, conflict("browser_profile_host_mismatch",
 			"该 Profile 绑定在浏览器宿主 %s 上，当前 AHA 只连接 %s", profile.HostID, s.hostID)
 	}
-	if profile.BrowserKind != domain.BrowserKindEdge {
+	if !domain.ValidBrowserKind(profile.BrowserKind) {
 		return domain.BrowserSession{}, false, badRequest("browser_profile_unsupported",
-			"当前 POC 只支持 Edge Profile，不会静默换用其他浏览器")
+			"该 Profile 的浏览器类型不受支持")
 	}
 
 	active, activeErr := s.store.ActiveBrowserSession(ctx, profile.ID)
@@ -775,6 +794,9 @@ func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID stri
 	if err != nil {
 		return GrantView{}, sanitizeHostError(err)
 	}
+	if _, live := activeLogin(hostSession.Fence, now); live {
+		return GrantView{}, loginInUse()
+	}
 	grantExpiry := time.Time{}
 	if ttl > 0 {
 		grantExpiry = now.Add(ttl)
@@ -918,6 +940,9 @@ func (s *Service) TransferProfileControl(ctx context.Context, actor, profileID, 
 	if err != nil {
 		return GrantView{}, sanitizeHostError(err)
 	}
+	if _, live := activeLogin(hostSession.Fence, now); live {
+		return GrantView{}, loginInUse()
+	}
 	newFence := s.fenceToken(newGrant)
 	if err := s.host.SetFence(ctx, profile.ID, session.HostSessionID, hostSession.Fence, newFence); err != nil {
 		return GrantView{}, s.fenceError(ctx, err)
@@ -1032,6 +1057,11 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 			switch {
 			case hostErr == nil:
 				hostFence = hostSession.Fence
+				if strings.HasPrefix(hostFence, "browser_login_") {
+					// The expired Task lease no longer owns this session. Revoke
+					// its database row without replacing the Owner's login fence.
+					break
+				}
 				if fenceErr := s.host.SetFence(ctx, grant.ProfileID, hostSessionID, hostFence, releaseFence); fenceErr != nil {
 					// We could not isolate in-flight host calls. Do not revoke the
 					// lease and do not report a successful release.
@@ -1065,7 +1095,7 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 			// release so a later holder cannot address an earlier Task's files by
 			// guessing an id. Best-effort: the host also expires/removes them on
 			// session close, and a failure here must not resurrect the lease.
-			if sessionErr == nil && s.host != nil {
+			if sessionErr == nil && s.host != nil && !strings.HasPrefix(hostFence, "browser_login_") {
 				_ = s.host.ClearDownloads(context.WithoutCancel(ctx), grant.ProfileID, session.HostSessionID)
 			}
 		}
@@ -1446,6 +1476,7 @@ func (s *Service) AgentBrowserState(ctx context.Context, taskID string) (TaskBro
 			tabs = append(tabs, tab)
 		}
 	}
+	view.Host.SessionModes = nil // Other profile IDs are private to the Owner.
 	view.Grants = grants
 	view.Profiles = profiles
 	view.Tabs = tabs

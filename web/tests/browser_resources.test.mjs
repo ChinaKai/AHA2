@@ -41,7 +41,7 @@ test("resource rows offer login while idle and close while a session is active",
   assert.match(active, /data-browser-profile-close="browser_profile_1"/);
   assert.doesNotMatch(active, /data-browser-profile-login=/);
   assert.match(active, /会话 可用/);
-  assert.match(active, /宿主 local · Edge 可用/);
+  assert.match(active, /宿主 local · Microsoft Edge 可用/);
   // The real profile directory is host-owned and must never appear in the UI.
   assert.doesNotMatch(active, /User Data|AppData|ProgramData|C:\\\\Users/);
 });
@@ -52,11 +52,13 @@ test("host failures are explicit and never suggest a browser fallback", () => {
     error: "浏览器宿主不可达",
   });
   assert.match(unavailable, /浏览器宿主不可用/);
-  assert.match(unavailable, /不会换用其他浏览器/);
+  assert.doesNotMatch(unavailable, /可用浏览器：/);
 
   const noEdge = browser.renderBrowserHostBanner({available: true, host_id: "local", edge_available: false});
-  assert.match(noEdge, /未找到 Microsoft Edge/);
-  assert.match(noEdge, /不会静默换用 Chrome\/Chromium/);
+  assert.match(noEdge, /未检测到浏览器/);
+  const chrome = browser.renderBrowserHostBanner({available: true, host_id: "local", edge_available: false, browsers: ["chrome"]});
+  assert.match(chrome, /Google Chrome 可用/);
+  assert.doesNotMatch(chrome, /未检测到/);
 
   const ready = browser.renderBrowserHostBanner({available: true, host_id: "local", edge_available: true, version: "0.1.0"});
   assert.match(ready, /Edge 可用/);
@@ -75,7 +77,7 @@ test("profile options and session status explain the selected profile", () => {
   assert.equal(browser.browserSessionStatusText(null), "尚未附加会话");
   assert.equal(browser.browserSessionStatusText(session({host_reachable: false})), "会话 可用 · 宿主不可达");
   assert.equal(browser.browserSessionStatusText(null, {available: true, host_id: "local", edge_available: false}),
-    "浏览器宿主在线，但未找到 Microsoft Edge");
+    "宿主未检测到支持的浏览器");
 });
 
 test("deleting from the resource sheet asks for explicit confirmation", async () => {

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // AHA2 shared-browser host CLI.
 //
-// Runs in the owner's interactive desktop session (never Windows Session 0).
-// It owns the persistent Edge user-data directories and exposes only a
+// Runs on the AHA service host, with or without an interactive desktop.
+// It owns the persistent browser user-data directories and exposes only a
 // loopback, token-authenticated control API to AHA2. It never opens a CDP
 // endpoint to AHA or the network, and it never logs the token or page content.
 //
@@ -11,10 +11,11 @@
 //   AHA2_BROWSER_PROFILE_ROOT="D:\\ProgramData\\AHA2\\browser-profiles" \
 //   node host.mjs --port 8765
 
-import {promises as fs, readFileSync, existsSync} from "node:fs";
+import {promises as fs, readFileSync} from "node:fs";
 import {join, resolve} from "node:path";
 import {createHash} from "node:crypto";
 import {createHostServer, LOOPBACK, VERSION} from "./server.mjs";
+import {browserExecutable, displayAvailable} from "./browsers.mjs";
 import {createInstanceLock} from "./lock.mjs";
 
 function parseArgs(argv) {
@@ -57,25 +58,6 @@ function readToken(options) {
   return "";
 }
 
-export function edgeExecutable() {
-  const configured = String(process.env.AHA2_EDGE_PATH || "").trim();
-  const candidates = [configured];
-  if (process.platform === "win32") {
-    const programFiles = process.env.ProgramFiles || "C:\\Program Files";
-    const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
-    const localAppData = process.env.LOCALAPPDATA || "";
-    candidates.push(
-      join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
-      join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
-    );
-  }
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  return "";
-}
-
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
@@ -114,7 +96,7 @@ async function main() {
     token,
     hostID: process.env.AHA2_BROWSER_HOST_ID || "local",
     chromium,
-    edgeExecutable,
+    browserExecutable, displayAvailable,
     onShutdown: () => void shutdown("http"),
   });
   const shutdown = async signal => {

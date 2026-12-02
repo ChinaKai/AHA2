@@ -256,6 +256,8 @@ if [[ "$enable_launchctl" == "true" ]] && command -v launchctl >/dev/null 2>&1; 
     launchctl bootout "${domain}" "${plist_path}" >/dev/null 2>&1 || true
 fi
 
+bash "$script_dir/browser-runtime.sh" install "$bin_dir" "$script_dir/aha2-browser-runtime"
+atomic_install 0755 "$script_dir/browser-runtime.sh" "${data_dir}/browser-runtime.sh"
 atomic_install 0755 "$src_bin" "$bin_path"
 atomic_install 0755 "$src_feishu_bin" "${feishu_dir}/aha2-channel-feishu"
 atomic_install 0644 "$src_feishu_manifest" "${feishu_dir}/plugin.json"

@@ -261,6 +261,8 @@ env_file="${config_dir}/aha2.env"
 service_file="${systemd_user_dir}/aha2.service"
 paths_file="${data_dir}/.install-paths"
 
+bash "$script_dir/browser-runtime.sh" install "$bin_dir" "$script_dir/aha2-browser-runtime"
+atomic_install 0755 "$script_dir/browser-runtime.sh" "${data_dir}/browser-runtime.sh"
 atomic_install 0755 "$src_bin" "$bin_path"
 atomic_install 0755 "$src_feishu_bin" "${feishu_dir}/aha2-channel-feishu"
 atomic_install 0644 "$src_feishu_manifest" "${feishu_dir}/plugin.json"

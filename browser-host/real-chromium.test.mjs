@@ -125,8 +125,8 @@ async function startRealHost({downloadOptions = null} = {}) {
   const root = await mkdtemp(join(tmpdir(), "aha2-real-chromium-"));
   const host = createHostServer({
     root, token: TOKEN, hostID: "real", chromium,
-    edgeExecutable: () => chromiumExecutable,
-    headless: true,
+    browserExecutable: kind => kind === "chromium" ? chromiumExecutable : "",
+    displayAvailable: () => false,
     downloadOptions,
   });
   await new Promise(resolve => host.server.listen(0, "127.0.0.1", resolve));
@@ -149,7 +149,7 @@ async function startRealHost({downloadOptions = null} = {}) {
 }
 
 async function openTab(host, url, fence = "") {
-  const opened = await host.call("POST", `/v1/profiles/${PROFILE}/session`, {browser_kind: "edge"});
+  const opened = await host.call("POST", `/v1/profiles/${PROFILE}/session`, {browser_kind: "chromium"});
   assert.equal(opened.status, 200);
   if (fence) {
     const fenced = await host.call("POST", `/v1/profiles/${PROFILE}/fence`,

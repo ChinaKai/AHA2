@@ -324,9 +324,15 @@ foreach ($contract in @(
 }
 # The local package build and the Release job share one staging script, so the
 # host file list and the pinned Node hashes cannot drift between them.
+$hostFiles = Get-Content -LiteralPath (Join-Path $repo "browser-host\runtime-files.txt")
+foreach ($file in @("host.mjs", "browsers.mjs", "server.mjs", "tabs.mjs", "interact.mjs", "downloads.mjs", "cookies.mjs", "lock.mjs", "package.json", "README.md")) {
+    if ($hostFiles -notcontains $file) {
+        throw "Browser host runtime file is missing: $file"
+    }
+}
 $runtimeStager = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $repo "scripts\stage-windows-runtime.sh")
 foreach ($contract in @(
-    "host.mjs", "server.mjs", "tabs.mjs", "lock.mjs", "package.json", "README.md",
+    "browser-host/runtime-files.txt",
     "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1", "playwright@1.49.0",
     "node_modules/.bin", "node_modules/.package-lock.json",
     "SHASUMS256.txt", "22.23.5", "win-x64.zip", "node.exe", "LICENSE",

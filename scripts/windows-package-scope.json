@@ -5,6 +5,7 @@
     "plugins/feishu/windows-amd64/aha2-channel-feishu.exe",
     "plugins/feishu/windows-amd64/plugin.json",
     "browser-host/host.mjs",
+    "browser-host/browsers.mjs",
     "browser-host/server.mjs",
     "browser-host/tabs.mjs",
     "browser-host/lock.mjs",

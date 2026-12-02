@@ -47,7 +47,7 @@ func TestOpaqueMCPResourceNamesCannotSkipLiveAuthorization(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	owner := &http.Client{Jar: jar}
 	csrf := registerOwner(t, owner, actual.URL)
-	response := requestJSON(t, owner, http.MethodPost, actual.URL+"/api/v1/browser/profiles", map[string]any{"name": "Opaque route fixture"}, csrf)
+	response := requestJSON(t, owner, http.MethodPost, actual.URL+"/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Opaque route fixture"}, csrf)
 	var profile struct {
 		Profile struct {
 			ID string `json:"id"`

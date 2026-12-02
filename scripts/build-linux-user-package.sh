@@ -268,6 +268,8 @@ install -d -m 0755 \
     "${stage_root}/plugins/channels/feishu" \
     "${stage_root}/systemd"
 
+bash "$repo_dir/scripts/stage-unix-browser-runtime.sh" linux "$plugin_arch" "$stage_root"
+
 printf '%s\n' "$version" > "${stage_root}/VERSION"
 chmod 0644 "${stage_root}/VERSION"
 install -m 0755 "${package_dir}/install.sh" "${stage_root}/install.sh"

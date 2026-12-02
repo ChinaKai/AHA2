@@ -216,6 +216,8 @@ chmod 0755 \
   "${stage_root}/plugins/channels/feishu" \
   "${stage_root}/launchd"
 
+bash "$repo/scripts/stage-unix-browser-runtime.sh" darwin "$arch" "$stage_root"
+
 printf '%s\n' "$package_version" > "${stage_root}/VERSION"
 chmod 0644 "${stage_root}/VERSION"
 cp "$installer" "${stage_root}/install.sh"

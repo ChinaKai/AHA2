@@ -51,18 +51,21 @@ type Host interface {
 }
 
 type Health struct {
-	HostID        string `json:"host_id"`
-	Version       string `json:"version"`
-	Platform      string `json:"platform"`
-	EdgeAvailable bool   `json:"edge_available"`
+	HostID        string            `json:"host_id"`
+	Version       string            `json:"version"`
+	Platform      string            `json:"platform"`
+	SessionModes  map[string]string `json:"session_modes,omitempty"`
+	Browsers      []string          `json:"browsers,omitempty"`
+	EdgeAvailable bool              `json:"edge_available"`
 }
 
 type HostSession struct {
-	ID        string `json:"id"`
-	ProfileID string `json:"profile_id"`
-	State     string `json:"state"`
-	Error     string `json:"error,omitempty"`
-	Reused    bool   `json:"reused,omitempty"`
+	DisplayMode string `json:"display_mode,omitempty"`
+	ID          string `json:"id"`
+	ProfileID   string `json:"profile_id"`
+	State       string `json:"state"`
+	Error       string `json:"error,omitempty"`
+	Reused      bool   `json:"reused,omitempty"`
 	// Fence is the lease token currently installed on the host session. AHA
 	// installs it with SetFence; mutating host calls must carry the same value.
 	Fence string `json:"fence,omitempty"`
@@ -283,7 +286,15 @@ func hostErrorMessage(code string) string {
 	case "browser_frame_failed":
 		return "读取页面画面失败"
 	case "browser_edge_unavailable":
-		return "未找到 Microsoft Edge；POC 不会换用 Chrome/Chromium"
+		return "宿主未找到 Microsoft Edge，请检查安装或 AHA2_EDGE_PATH"
+	case "browser_chrome_unavailable":
+		return "宿主未找到 Google Chrome，请检查安装或 AHA2_CHROME_PATH"
+	case "browser_chromium_unavailable":
+		return "宿主未找到 Chromium，请检查安装或 AHA2_CHROMIUM_PATH"
+	case "browser_kind_mismatch":
+		return "已有会话的浏览器与 Profile 不一致，请关闭后重试"
+	case "browser_sandbox_unavailable":
+		return "浏览器沙箱不可用，请检查宿主服务用户与浏览器沙箱配置"
 	case "browser_profile_locked":
 		return "该 Profile 的用户数据目录已被另一个浏览器进程占用"
 	case "browser_launch_failed":
@@ -353,7 +364,7 @@ var hostCodes = map[string]bool{
 	"browser_host_node_missing": true, "browser_host_script_missing": true,
 	"browser_host_starting": true, "browser_host_not_ready": true,
 	"browser_host_start_failed": true, "browser_frame_failed": true,
-	"browser_edge_unavailable": true, "browser_profile_locked": true,
+	"browser_sandbox_unavailable": true, "browser_chrome_unavailable": true, "browser_chromium_unavailable": true, "browser_kind_mismatch": true, "browser_edge_unavailable": true, "browser_profile_locked": true,
 	"browser_profile_unavailable": true, "browser_profile_invalid": true,
 	"browser_launch_failed": true, "browser_navigation_failed": true,
 	"browser_snapshot_failed": true, "browser_tab_list_failed": true,

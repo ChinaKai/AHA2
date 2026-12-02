@@ -94,7 +94,7 @@ func createTask(t *testing.T, database *store.Store) domain.Task {
 
 func createProfile(t *testing.T, f *fixture) browser.ProfileView {
 	t.Helper()
-	profile, err := f.service.CreateProfile(context.Background(), "owner", "Work", "")
+	profile, err := f.service.CreateProfile(context.Background(), "owner", "Work", "edge")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,8 +138,8 @@ func TestProfileLifecycleAndDeleteGuards(t *testing.T) {
 		t.Fatalf("delete after close: %v", err)
 	}
 	requireCode(t, f.service.DeleteProfile(ctx, "owner", profile.ID), "browser_profile_not_found")
-	if _, err := f.service.CreateProfile(ctx, "owner", "Other", "chrome"); browser.Code(err) != "browser_profile_invalid" {
-		t.Fatalf("non-Edge profile kind must be rejected, err=%v", err)
+	if _, err := f.service.CreateProfile(ctx, "owner", "Other", "firefox"); browser.Code(err) != "browser_profile_invalid" {
+		t.Fatalf("unsupported profile kind must be rejected, err=%v", err)
 	}
 }
 
@@ -508,11 +508,12 @@ func TestServiceWithoutHostFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	service := browser.NewService(database, nil, "local")
-	profile, err := service.CreateProfile(ctx, "owner", "Work", "")
+	service := browser.NewService(database, browsertest.New(), "local")
+	profile, err := service.CreateProfile(ctx, "owner", "Work", "edge")
 	if err != nil {
 		t.Fatal(err)
 	}
+	service = browser.NewService(database, nil, "local")
 	_, _, err = service.StartSession(ctx, "owner", profile.ID)
 	requireCode(t, err, "browser_host_unavailable")
 	var typed *browser.Error
@@ -885,7 +886,7 @@ func TestProfileExclusiveTabOperationsRejectAnotherProfileSession(t *testing.T) 
 	ctx := context.Background()
 	f := newFixture(t)
 	profileA := createProfile(t, f)
-	profileB, err := f.service.CreateProfile(ctx, "owner", "Second", "")
+	profileB, err := f.service.CreateProfile(ctx, "owner", "Second", "edge")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +918,7 @@ func TestSameTaskMustReleaseBeforeAnotherProfile(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	profileA := createProfile(t, f)
-	profileB, err := f.service.CreateProfile(ctx, "owner", "Second", "")
+	profileB, err := f.service.CreateProfile(ctx, "owner", "Second", "edge")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1297,7 +1298,7 @@ func TestTransferRejectsTargetHoldingAnotherProfile(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	profileA := createProfile(t, f)
-	profileB, err := f.service.CreateProfile(ctx, "owner", "Second", "")
+	profileB, err := f.service.CreateProfile(ctx, "owner", "Second", "edge")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1816,4 +1817,56 @@ func TestIdempotentAcquireRefreshesFenceExpiry(t *testing.T) {
 	if _, err := f.service.SyncTabs(ctx, grant.ID); err != nil {
 		t.Fatalf("fence did not follow the refreshed expiry: %v", err)
 	}
+}
+
+func TestUserSelectsInstalledBrowserAndLoginExcludesTask(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.host.EdgeAvailable = false
+	for _, kind := range []string{"", "firefox", "edge"} {
+		if _, err := f.service.CreateProfile(ctx, "owner", "Work", kind); err == nil {
+			t.Fatalf("accepted unavailable or unspecified browser %q", kind)
+		}
+	}
+	profile, err := f.service.CreateProfile(ctx, "owner", "Work", "chromium")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.host.DisplayMode = "headless"
+	start := func() browser.SessionView {
+		v, _, err := f.service.StartLogin(ctx, "owner", profile.ID)
+		if err != nil || v.LoginID == "" {
+			t.Fatalf("start owner login: %v", err)
+		}
+		return v
+	}
+	first := start()
+	tab, err := f.service.OpenLoginTab(ctx, profile.ID, first.LoginID, "https://example.com/login")
+	if err != nil || tab.ID == "" {
+		t.Fatalf("open owner page: %v", err)
+	}
+	_, err = f.service.CreateGrant(ctx, "owner", f.task.ID, profile.ID, nil, time.Hour)
+	requireCode(t, err, "browser_login_in_use")
+	_, err = f.service.TransferProfileControl(ctx, "owner", profile.ID, f.task.ID, nil, time.Hour)
+	requireCode(t, err, "browser_login_in_use")
+	view, err := f.service.AgentBrowserState(ctx, f.task.ID)
+	if err != nil || len(view.Grants) != 0 || len(view.Profiles) != 0 || len(view.Host.SessionModes) != 0 {
+		t.Fatalf("private login visible to task: %v", err)
+	}
+	next := start()
+	_, err = f.service.LoginFrame(ctx, profile.ID, first.LoginID, tab.ID)
+	requireCode(t, err, "browser_login_expired")
+	if err := f.service.EndLogin(ctx, "owner", profile.ID, next.LoginID); err != nil {
+		t.Fatal(err)
+	}
+	last := start()
+	f.service.SetNowForTest(func() time.Time { return f.now.Add(6 * time.Minute) })
+	_, err = f.service.LoginTabs(ctx, profile.ID, last.LoginID)
+	requireCode(t, err, "browser_login_expired")
+	_, err = f.service.CreateGrant(ctx, "owner", f.task.ID, profile.ID, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = f.service.StartLogin(ctx, "owner", profile.ID)
+	requireCode(t, err, "browser_profile_in_use")
 }

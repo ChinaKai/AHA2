@@ -22,6 +22,11 @@ func (s *Server) registerBrowserRoutes(mux *http.ServeMux) {
 	mux.Handle("PATCH /api/v1/browser/profiles/{id}", s.withAuth(http.HandlerFunc(s.renameBrowserProfile)))
 	mux.Handle("DELETE /api/v1/browser/profiles/{id}", s.withAuth(http.HandlerFunc(s.deleteBrowserProfile)))
 	mux.Handle("POST /api/v1/browser/profiles/{id}/login-window", s.withAuth(http.HandlerFunc(s.openBrowserLoginWindow)))
+	mux.Handle("DELETE /api/v1/browser/profiles/{id}/login/{login}", s.withAuth(http.HandlerFunc(s.browserLoginControl)))
+	mux.Handle("GET /api/v1/browser/profiles/{id}/login/{login}/tabs", s.withAuth(http.HandlerFunc(s.browserLoginControl)))
+	mux.Handle("POST /api/v1/browser/profiles/{id}/login/{login}/tabs", s.withAuth(http.HandlerFunc(s.browserLoginControl)))
+	mux.Handle("GET /api/v1/browser/profiles/{id}/login/{login}/tabs/{tab}/frame", s.withAuth(http.HandlerFunc(s.browserLoginControl)))
+	mux.Handle("POST /api/v1/browser/profiles/{id}/login/{login}/tabs/{tab}/actions", s.withAuth(http.HandlerFunc(s.browserLoginControl)))
 	mux.Handle("GET /api/v1/browser/profiles/{id}/session", s.withAuth(http.HandlerFunc(s.browserProfileSession)))
 	mux.Handle("DELETE /api/v1/browser/profiles/{id}/session", s.withAuth(http.HandlerFunc(s.closeBrowserProfileSession)))
 	mux.Handle("POST /api/v1/browser-sessions/{id}/close", s.withAuth(http.HandlerFunc(s.closeBrowserSession)))
@@ -187,12 +192,66 @@ func (s *Server) openBrowserLoginWindow(writer http.ResponseWriter, request *htt
 	if service == nil {
 		return
 	}
-	session, reused, err := service.StartSession(request.Context(), browserActor(request), request.PathValue("id"))
+	session, reused, err := service.StartLogin(request.Context(), browserActor(request), request.PathValue("id"))
 	if err != nil {
 		writeBrowserFailure(writer, err)
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "session": session, "reused": reused})
+}
+
+func (s *Server) browserLoginControl(w http.ResponseWriter, r *http.Request) {
+	svc := s.browserServiceOrError(w)
+	if svc == nil {
+		return
+	}
+	profile, login, tab := r.PathValue("id"), r.PathValue("login"), r.PathValue("tab")
+	ctx := r.Context()
+	var err error
+	switch {
+	case r.Method == http.MethodDelete:
+		err = svc.EndLogin(ctx, browserActor(r), profile, login)
+	case r.Method == http.MethodGet && tab == "":
+		var tabs []browser.HostTab
+		tabs, err = svc.LoginTabs(ctx, profile, login)
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"tabs": tabs})
+			return
+		}
+	case r.Method == http.MethodGet:
+		var frame browser.HostFrame
+		frame, err = svc.LoginFrame(ctx, profile, login, tab)
+		if err == nil {
+			writeBrowserFrame(w, frame)
+			return
+		}
+	case tab == "":
+		var data struct {
+			URL string `json:"url"`
+		}
+		if err = decodeJSON(r, &data); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json")
+			return
+		}
+		var page browser.HostTab
+		page, err = svc.OpenLoginTab(ctx, profile, login, data.URL)
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"tab": page})
+			return
+		}
+	default:
+		var data browserActionPayload
+		if err = decodeJSON(r, &data); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json")
+			return
+		}
+		err = svc.LoginAction(ctx, browserActor(r), profile, login, tab, data.action())
+	}
+	if err != nil {
+		writeBrowserFailure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) browserProfileSession(writer http.ResponseWriter, request *http.Request) {

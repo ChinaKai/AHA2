@@ -7,11 +7,11 @@
 
 | 对象 | 实现 |
 | --- | --- |
-| Profile | `browser_profiles`；只存逻辑 ID、名称、`browser_kind=edge`、`host_id`、状态、`last_used_at`。真实用户数据目录由 host 解析，AHA 不保存、不返回。 |
+| Profile | `browser_profiles`；只存逻辑 ID、名称、`browser_kind`（edge/chrome/chromium）、`host_id`、状态、`last_used_at`。真实用户数据目录由 host 解析，AHA 不保存、不返回。 |
 | Session | `browser_sessions`；属于 profile，不归 Task。`starting/ready/auth_required/busy/closed/error`。 |
 | Task 独占控制 | `browser_task_grants`；一个 Profile 同时只有一个 active lease，带 `task_id/profile_id/session_id/capabilities/expires_at/revoked_at`。 |
 | Tab | `browser_tabs`；属于 session，记录当前持有者和 `host_tab_id` 用于枚举/画面/审计；操作只校验独占 lease 与会话，不再逐 tab 校验 grant。 |
-| Host | 独立 Node 进程 `browser-host/host.mjs`，Playwright persistent context + 可见 Edge；仅 loopback + Bearer token。AHA 启动时自动发现并拉起，随机端口 + 每次启动重新生成的短期 token；崩溃自动重启，AHA 停止时先请求 host 关闭会话再清理子进程。 |
+| Host | 独立 Node 进程 `browser-host/host.mjs`，Playwright persistent context + 用户选择的宿主浏览器；仅 loopback + Bearer token。AHA 启动时自动发现并拉起，随机端口 + 每次启动重新生成的短期 token；崩溃自动重启，AHA 停止时先请求 host 关闭会话再清理子进程。 |
 
 同一 profile 单实例有三层约束：
 
@@ -31,7 +31,7 @@
 
 - `GET/POST /api/v1/browser/profiles`
 - `GET/PATCH/DELETE /api/v1/browser/profiles/{id}`
-- `POST /api/v1/browser/profiles/{id}/login-window`：启动/复用可见窗口
+- `POST /api/v1/browser/profiles/{id}/login-window`：启动/复用所选浏览器；无头时返回短时 Owner 登录控制标识
 - `GET/DELETE /api/v1/browser/profiles/{id}/session`
 - `POST /api/v1/browser-sessions/{id}/close`
 - `GET /api/v1/browser/host`：host 健康状态
@@ -96,7 +96,7 @@ Playwright 前返回 409 `browser_lease_hold_failed`；恢复 SQL 失败会记�
   `context_click`（右键）、`text`（在当前焦点连续输入，不重新点击）和 `drag`。
 - `DELETE /api/v1/browser-grants/{id}/tabs/{tab}`：关闭任意 tab（包括 Owner 手动
   打开的页面），origin 仅作展示标签。
-- `GET /api/v1/browser-grants/{id}/bookmarks`：读取该 Profile 的 Edge 收藏夹，
+- `GET /api/v1/browser-grants/{id}/bookmarks`：读取该 Profile 的浏览器收藏夹，
   只返回 title/url/folder，不返回文件路径。
 
 `GET /api/v1/browser-grants/{id}/tabs` 和 Task 视图会调用 host
@@ -257,7 +257,7 @@ AHA 面板而不是页面；触屏不支持双指缩放，单指拖动滚动、�
 
 ## 3. 失败关闭
 - host 未配置/不可达：`browser_host_unavailable`（HTTP 503）；释放时同样失败并保留 lease；
-- Edge 缺失：`browser_edge_unavailable`（503），不自动换浏览器；
+- 所选品牌缺失：`browser_edge_unavailable`、`browser_chrome_unavailable` 或 `browser_chromium_unavailable`（503）。
 - profile 目录被其他进程占用：`browser_profile_locked`（409）；
 - 授权过期/撤销：`browser_grant_expired` / `browser_grant_revoked`（403）；
 - 会话已关闭或已换代：`browser_session_closed` / `browser_session_changed`（409）；
@@ -317,7 +317,7 @@ Owner 会话 id，`source="owner"`，并额外记录 grant id，因此同一 `br
   host token、CDP 地址或 profile 目录。
 - Task 只能操作自己授权内的 profile/session 和 `task_id + grant_id + session_id`
   全部匹配的标签页。
-- 登录只在 owner 可见窗口完成；AHA 不保存网站账号密码，不实现自动登录；
+- 登录可在宿主窗口或资源页的 Owner 独占无头登录视图完成；AHA 不保存网站账号密码，不实现自动登录；
   页面输入与 2FA 通过动作端点完成，不读取 Edge 已保存密码。
 - snapshot 只返回渲染文本与脱敏元素列表，不返回 HTML、输入值、cookie 或 storage。
 - 文件上传只接受请求体字节，不接受宿主路径；下载只落到受控目录并以 ID 取回。
@@ -334,10 +334,10 @@ Owner 会话 id，`source="owner"`，并额外记录 grant id，因此同一 `br
 - AHA 与 host 若以同一操作系统用户运行，Task 仍可通过其他本地手段读取 profile
   目录；隐藏 CDP 不等价于 OS 级隔离。
 - 登录过期检测、`auth_required` 自动流程、Task 完成自动关闭标签页、远程 host
-  注册、headless、Chrome/Chromium、多平台 host 均为后续里程碑。
+  注册仍为后续里程碑。
 - profile 删除后 host 目录保留，目前没有受控清理命令。
 
 ## 7. 手工验收
 
-真实 Edge 无法在 Linux 构建机运行，因此自动化使用 fake host 覆盖契约；Windows
+各品牌按宿主的实际安装情况验证，fake host 覆盖授权和会话契约；Windows
 手工步骤见 `browser-host/README.md` 的「手工验收」。

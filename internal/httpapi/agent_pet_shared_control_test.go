@@ -87,7 +87,7 @@ func TestBrowserMCPEveryOperationForOrdinaryAndPetTasks(t *testing.T) {
 			if pet {
 				f.task = createPetTaskInStore(t, f.store, f.task)
 			}
-			response, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Shared"})
+			response, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Shared"})
 			if response.StatusCode != http.StatusCreated {
 				t.Fatalf("profile: %d %#v", response.StatusCode, payload)
 			}

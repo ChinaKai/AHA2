@@ -4,6 +4,7 @@ import {layoutPixels, layoutRect, layoutViewportHeight} from "./ui_helpers.js";
 // strip, address bar, bookmark bar and read-only preview live in the main
 // panel (`container`), so picking a target never grows the popover into a
 // second browser window.
+import {browserNames, installedBrowsers, displayLabel} from "./browser_kinds.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import type {BrowserBookmark, BrowserHostView, BrowserPageAction, BrowserProfile, BrowserSession, BrowserTab, BrowserTaskGrant, TaskBrowserState} from "./types.js";
@@ -337,12 +338,16 @@ function statusText(state: PanelState, session: BrowserSession | null): string {
     if (state.host.code === "browser_host_starting") return "浏览器宿主正在启动，请稍候…";
     return `浏览器宿主不可用：${state.host.error || state.host.code || "请查看 AHA2 启动日志"}`;
   }
-  if (state.host && !state.host.edge_available) return "浏览器宿主在线，但未找到 Microsoft Edge";
+  if (state.host && !installedBrowsers(state.host).length) return "宿主未检测到支持的浏览器";
   if (!state.profiles.length) return "还没有浏览器 Profile，请先到资源页创建";
+  const selected = state.profiles.find(profile => profile.id === state.profileID);
+  if (!state.grant && state.host?.available && selected && !installedBrowsers(state.host).includes(selected.browser_kind)) {
+    return `该 Profile 需要 ${browserNames[selected.browser_kind]}，请在宿主安装后刷新`;
+  }
   if (state.grant) {
     const reachable = session?.host_reachable === false ? " · 宿主不可达" : "";
     const error = session?.error ? `：${session.error}` : "";
-    return `浏览器共享已开启 · 会话 ${stateLabel(session?.state || "ready")}${reachable}${error}`;
+    return `浏览器共享已开启 · 会话 ${stateLabel(session?.state || "ready")}${reachable}${error}${displayLabel(state.host, state.profileID) ? " · " + displayLabel(state.host, state.profileID) : ""}`;
   }
   if (state.inUseProfileID && state.inUseProfileID === state.profileID) {
     return "该浏览器正由其他 Task 使用；请在对应 Task 关闭共享后再开启。";
@@ -353,7 +358,7 @@ function statusText(state: PanelState, session: BrowserSession | null): string {
 function statusTone(state: PanelState, session: BrowserSession | null): "ok" | "warning" | "error" | "muted" {
   if (state.error || (state.host && !state.host.available)) return "error";
   if (state.loading && !state.host) return "muted";
-  if (state.host && !state.host.edge_available) return "warning";
+  if (state.host && !installedBrowsers(state.host).length) return "warning";
   if (!state.profiles.length) return "warning";
   if (state.grant) return session?.error || session?.host_reachable === false ? "warning" : "ok";
   if (state.inUseProfileID && state.inUseProfileID === state.profileID) return "warning";
@@ -1819,7 +1824,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const beforeIDs = state.tabs.map(tab => tab.id).join("\n");
     const beforeTabs = state.tabs.map(tab => `${tab.id}|${tab.url}|${tab.title}|${tab.active ? 1 : 0}|${tab.focused ? 1 : 0}`).join("\n");
     const beforeProfile = state.profileID;
-    const beforeHost = state.host ? `${state.host.available}|${state.host.edge_available}|${state.host.code || ""}` : "";
+    const beforeHost = state.host ? `${state.host.available}|${installedBrowsers(state.host).join(",")}|${displayLabel(state.host, state.profileID)}|${state.host.code || ""}` : "";
     const beforeControl = state.controlMode;
 
     state.profiles = data.profiles || [];
@@ -1851,7 +1856,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     // A tab click in the panel is optimistic until the host confirms it; do
     // not let a sync that started earlier pull the selection back.
-    const followActive = Date.now() - lastManualSelectAt > 2500;
+    const followActive = state.host?.session_modes?.[state.profileID] !== "headless" && Date.now() - lastManualSelectAt > 2500;
     const nextSelected = browserFollowTabID(state.tabs, state.selectedTabID, followActive);
     const selectionChanged = nextSelected !== state.selectedTabID;
     if (selectionChanged) {
@@ -1882,7 +1887,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (selected && document.activeElement?.id !== "desktop-browser-url") state.urlDraft = selected.url;
     const afterIDs = state.tabs.map(tab => tab.id).join("\n");
     const afterTabs = state.tabs.map(tab => `${tab.id}|${tab.url}|${tab.title}|${tab.active ? 1 : 0}|${tab.focused ? 1 : 0}`).join("\n");
-    const afterHost = state.host ? `${state.host.available}|${state.host.edge_available}|${state.host.code || ""}` : "";
+    const afterHost = state.host ? `${state.host.available}|${installedBrowsers(state.host).join(",")}|${displayLabel(state.host, state.profileID)}|${state.host.code || ""}` : "";
     return {
       changed: beforeGrant !== (active?.id || "") || beforeTabs !== afterTabs
         || selectionChanged || beforeProfile !== state.profileID || beforeHost !== afterHost

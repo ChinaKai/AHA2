@@ -929,6 +929,8 @@ export type BrowserSessionState = "starting" | "ready" | "auth_required" | "busy
 export type BrowserGrantStatus = "active" | "expired" | "revoked";
 
 export interface BrowserSession {
+  display_mode?: "headed" | "headless";
+  login_id?: string;
   id: string;
   profile_id: string;
   host_id: string;
@@ -1029,6 +1031,8 @@ export interface BrowserHostView {
   host_id: string;
   version?: string;
   platform?: string;
+  browsers?: BrowserProfile["browser_kind"][];
+  session_modes?: Record<string, "headed" | "headless">;
   edge_available: boolean;
   error?: string;
   code?: string;

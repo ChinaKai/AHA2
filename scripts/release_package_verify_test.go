@@ -30,6 +30,7 @@ var fixturePackageFiles = map[string]string{
 	"aha2-tray-windows-amd64.exe":                          "tray-bytes",
 	"plugins/feishu/windows-amd64/aha2-channel-feishu.exe": "plugin-bytes",
 	"plugins/feishu/windows-amd64/plugin.json":             `{"plugin_id":"feishu"}` + "\n",
+	"browser-host/browsers.mjs":                            "browser discovery\n",
 	"browser-host/host.mjs":                                "host\n",
 	"browser-host/server.mjs":                              "server\n",
 	"browser-host/tabs.mjs":                                "tabs\n",

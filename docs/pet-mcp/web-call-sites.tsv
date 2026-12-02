@@ -16,7 +16,7 @@ web/src/api.ts	POST	/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs	1
 web/src/api.ts	DELETE	/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}	1
 web/src/api.ts	POST	/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/actions	1
 web/src/api.ts	POST	/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/activate	1
-web/src/api.ts	GET	/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/frame	1
+web/src/api.ts	GET/see-source	/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/frame	1
 web/src/api.ts	GET/see-source	/api/v1/browser/host	1
 web/src/api.ts	GET/see-source	/api/v1/browser/profiles	1
 web/src/api.ts	POST	/api/v1/browser/profiles	1
@@ -284,6 +284,7 @@ web/src/api.ts	DELETE	/api/v1/workspaces/${encodeURIComponent(id)}/remote-mirror
 web/src/api.ts	POST	/api/v1/workspaces/${encodeURIComponent(id)}/takeover	1
 web/src/api.ts	GET/see-source	/api/v1/workspaces/${encodeURIComponent(workspace)}	1
 web/src/api.ts	POST	/api/v1/workspaces/${id}/detect	1
+web/src/browser_login.ts	GET/see-source	/api/v1/browser/profiles/${encodeURIComponent(profile)}/login/${encodeURIComponent(login)}	1
 web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/reception	1
 web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/topic-wake	1
 web/src/channels.ts	POST	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/refresh	1

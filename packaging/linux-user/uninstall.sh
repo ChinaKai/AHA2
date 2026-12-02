@@ -127,6 +127,10 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/d
     systemctl --user disable --now aha2.service >/dev/null 2>&1 || true
 fi
 
+if [[ -f "${data_dir}/browser-runtime.sh" ]]; then
+  bash "${data_dir}/browser-runtime.sh" uninstall "$bin_dir"
+  rm -f -- "${data_dir}/browser-runtime.sh"
+fi
 rm -f -- "${service_file}" "${bin_dir}/aha2" \
     "${data_dir}/plugins/channels/feishu/aha2-channel-feishu" \
     "${data_dir}/plugins/channels/feishu/plugin.json" \

@@ -24,6 +24,7 @@ type session struct {
 type FakeHost struct {
 	mu                sync.Mutex
 	HostID            string
+	DisplayMode       string
 	EdgeAvailable     bool
 	Unavailable       bool
 	Locked            map[string]bool
@@ -170,7 +171,11 @@ func (f *FakeHost) SetFence(_ context.Context, profileID, sessionID, expectedFen
 }
 
 func (f *FakeHost) healthLocked() browser.Health {
-	return browser.Health{HostID: f.HostID, Version: "fake-1", Platform: "test", EdgeAvailable: f.EdgeAvailable}
+	kinds := []string{"chrome", "chromium"}
+	if f.EdgeAvailable {
+		kinds = append(kinds, "edge")
+	}
+	return browser.Health{Browsers: kinds, HostID: f.HostID, Version: "fake-1", Platform: "test", EdgeAvailable: f.EdgeAvailable}
 }
 
 func (f *FakeHost) Health(context.Context) (browser.Health, error) {
@@ -189,17 +194,17 @@ func (f *FakeHost) Open(_ context.Context, profileID, browserKind string) (brows
 	if f.Unavailable {
 		return browser.HostSession{}, f.unavailable()
 	}
-	if browserKind != "edge" {
+	if browserKind != "edge" && browserKind != "chrome" && browserKind != "chromium" {
 		return browser.HostSession{}, &browser.Error{Code: "browser_kind_unsupported", Message: "only edge", Status: http.StatusBadRequest}
 	}
-	if !f.EdgeAvailable {
+	if browserKind == "edge" && !f.EdgeAvailable {
 		return browser.HostSession{}, &browser.Error{Code: "browser_edge_unavailable", Message: "Edge is not installed", Status: http.StatusServiceUnavailable}
 	}
 	if f.FailOpen != nil {
 		return browser.HostSession{}, f.FailOpen
 	}
 	if value, ok := f.Sessions[profileID]; ok {
-		return browser.HostSession{ID: value.id, ProfileID: profileID, State: value.state, Fence: f.Fences[profileID], Reused: true}, nil
+		return browser.HostSession{DisplayMode: f.DisplayMode, ID: value.id, ProfileID: profileID, State: value.state, Fence: f.Fences[profileID], Reused: true}, nil
 	}
 	if f.Locked[profileID] {
 		return browser.HostSession{}, &browser.Error{Code: "browser_profile_locked", Message: "profile directory is locked", Status: http.StatusConflict}
@@ -214,7 +219,7 @@ func (f *FakeHost) Open(_ context.Context, profileID, browserKind string) (brows
 		state: state, tabs: map[string]browser.HostTab{},
 	}
 	f.Sessions[profileID] = value
-	return browser.HostSession{ID: value.id, ProfileID: profileID, State: state, Error: f.OpenError, Fence: f.Fences[profileID]}, nil
+	return browser.HostSession{DisplayMode: f.DisplayMode, ID: value.id, ProfileID: profileID, State: state, Error: f.OpenError, Fence: f.Fences[profileID]}, nil
 }
 
 const browserSessionReady = "ready"
@@ -232,7 +237,7 @@ func (f *FakeHost) Session(_ context.Context, profileID string) (browser.HostSes
 	if !ok {
 		return browser.HostSession{}, &browser.Error{Code: "browser_session_not_found", Message: "no session", Status: http.StatusNotFound}
 	}
-	return browser.HostSession{ID: value.id, ProfileID: profileID, State: value.state, Fence: f.Fences[profileID]}, nil
+	return browser.HostSession{DisplayMode: f.DisplayMode, ID: value.id, ProfileID: profileID, State: value.state, Fence: f.Fences[profileID]}, nil
 }
 
 func (f *FakeHost) Close(_ context.Context, profileID string) error {

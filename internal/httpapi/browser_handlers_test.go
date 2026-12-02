@@ -75,7 +75,7 @@ func TestBrowserProfileAPIConfirmationAndInUseGuard(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
 
-	response, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	response, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("create profile: %d %#v", response.StatusCode, payload)
 	}
@@ -138,7 +138,7 @@ func TestBrowserHostHealthReportsAvailabilityForTheUI(t *testing.T) {
 func TestBrowserTabFrameReturnsAuthorizedImageAndStopsAfterRevoke(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-sessions", map[string]any{
 		"profile_id": profileID,
@@ -192,10 +192,10 @@ func TestBrowserTabFrameReturnsAuthorizedImageAndStopsAfterRevoke(t *testing.T) 
 
 func TestBrowserHostFailuresReturnActionableStatus(t *testing.T) {
 	host := browsertest.New()
-	host.EdgeAvailable = false
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
+	host.EdgeAvailable = false
 	response, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles/"+profileID+"/login-window", map[string]any{})
 	if response.StatusCode != http.StatusServiceUnavailable || payload["error"] != "browser_edge_unavailable" {
 		t.Fatalf("edge missing: %d %#v", response.StatusCode, payload)
@@ -211,7 +211,7 @@ func TestBrowserHostFailuresReturnActionableStatus(t *testing.T) {
 func TestTaskBrowserStateAndGrantRevocationAPI(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{
 		"profile_id": profileID, "capabilities": []string{"snapshot"},
@@ -237,7 +237,7 @@ func TestTaskBrowserStateAndGrantRevocationAPI(t *testing.T) {
 func TestConcurrentBrowserGrantCreationOverHTTPKeepsOneActive(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 
 	const workers = 24
@@ -281,7 +281,7 @@ func TestConcurrentBrowserGrantCreationOverHTTPKeepsOneActive(t *testing.T) {
 func TestBrowserAPINeverReturnsHostDiagnosticPaths(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	host.FailOpen = &browser.Error{
 		Code: "browser_launch_failed", Status: http.StatusInternalServerError,
@@ -327,7 +327,7 @@ func (f *browserAPIFixture) agentDo(t *testing.T, method, path, token string, bo
 func TestBindCurrentPageWithoutAWebPageIsAnExplicitEmptyState(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{"profile_id": profileID})
 	if response.StatusCode != http.StatusCreated {
@@ -347,7 +347,7 @@ func TestBindCurrentPageWithoutAWebPageIsAnExplicitEmptyState(t *testing.T) {
 func TestAgentBrowserAPIControlsItsOwnGrantAndFailsClosed(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{
 		"profile_id": profileID, "capabilities": []string{"navigate", "open_tab", "snapshot"},
@@ -443,7 +443,7 @@ func TestAgentBrowserAPIControlsItsOwnGrantAndFailsClosed(t *testing.T) {
 func TestAgentBrowserGrantExpiryIsFailClosed(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{
 		"profile_id": profileID, "expires_in_seconds": 60,
@@ -474,7 +474,7 @@ func TestAgentBrowserGrantExpiryIsFailClosed(t *testing.T) {
 func TestProfileExclusiveLeaseConflictReleaseAndTransferOverHTTP(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{"profile_id": profileID})
 	if response.StatusCode != http.StatusCreated {
@@ -518,7 +518,7 @@ func TestProfileExclusiveLeaseConflictReleaseAndTransferOverHTTP(t *testing.T) {
 func TestReleaseOverHTTPFailsClosedWhenHostUnreachable(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{"profile_id": profileID})
 	if response.StatusCode != http.StatusCreated {
@@ -555,7 +555,7 @@ func TestReleaseOverHTTPFailsClosedWhenHostUnreachable(t *testing.T) {
 func TestLeaseHoldSQLFailureReturns409BeforeHostCall(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{
 		"profile_id": profileID, "expires_in_seconds": 60,
@@ -577,7 +577,7 @@ func TestLeaseHoldSQLFailureReturns409BeforeHostCall(t *testing.T) {
 func TestExclusiveTaskControlsOwnerOpenedTabsOverHTTP(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{"profile_id": profileID})
 	if response.StatusCode != http.StatusCreated {
@@ -626,7 +626,7 @@ func TestExclusiveTaskControlsOwnerOpenedTabsOverHTTP(t *testing.T) {
 func TestAgentBookmarksActivateAndOwnerTabCloseOverHTTP(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{"profile_id": profileID})
 	if response.StatusCode != http.StatusCreated {
@@ -684,9 +684,9 @@ func TestAgentBookmarksActivateAndOwnerTabCloseOverHTTP(t *testing.T) {
 func TestExclusiveLeaseDoesNotCrossProfiles(t *testing.T) {
 	host := browsertest.New()
 	f := newBrowserAPIFixture(t, host)
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "One"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "One"})
 	profileOne := payload["profile"].(map[string]any)["id"].(string)
-	_, payload = f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Two"})
+	_, payload = f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Two"})
 	profileTwo := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{"profile_id": profileOne})
 	if response.StatusCode != http.StatusCreated {
@@ -711,5 +711,49 @@ func TestExclusiveLeaseDoesNotCrossProfiles(t *testing.T) {
 	response, payload = f.do(t, http.MethodPost, "/api/v1/browser-grants/"+grantTwo+"/tabs", map[string]any{"url": "https://two.example/"})
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("profile two open: %d %#v", response.StatusCode, payload)
+	}
+}
+
+func TestHeadlessLoginIsOwnerOnly(t *testing.T) {
+	host := browsertest.New()
+	host.DisplayMode = "headless"
+	f := newBrowserAPIFixture(t, host)
+	_, created := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "private", "browser_kind": "chrome"})
+	root := "/api/v1/browser/profiles/" + created["profile"].(map[string]any)["id"].(string)
+	response, opened := f.do(t, http.MethodPost, root+"/login-window", map[string]any{})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("open: %d", response.StatusCode)
+	}
+	login := root + "/login/" + opened["session"].(map[string]any)["login_id"].(string)
+	agent := f.agentToken(t, f.task.ID)
+	for _, test := range []struct{ method, path string }{
+		{"GET", "/tabs"}, {"POST", "/tabs"}, {"GET", "/tabs/tab/frame"}, {"POST", "/tabs/tab/actions"}, {"DELETE", ""},
+	} {
+		req, err := http.NewRequest(test.method, f.server.URL+login+test.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+agent)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s %s: %d", test.method, test.path, r.StatusCode)
+		}
+	}
+	r := requestJSON(t, f.client, http.MethodPost, f.server.URL+login+"/tabs", map[string]any{"url": "https://example.org"}, "")
+	r.Body.Close()
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing CSRF: %d", r.StatusCode)
+	}
+	r, _ = f.do(t, http.MethodDelete, login, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("end: %d", r.StatusCode)
+	}
+	r, _ = f.do(t, http.MethodGet, login+"/tabs", nil)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("ended login: %d", r.StatusCode)
 	}
 }

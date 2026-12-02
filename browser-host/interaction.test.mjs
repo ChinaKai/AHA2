@@ -104,7 +104,8 @@ async function startHost({elements = [], cookieList = [], downloadBody = "downlo
   const chromium = {launchPersistentContext: async () => context};
   const host = createHostServer({
     root, token: "test-token", hostID: "test-host", chromium,
-    edgeExecutable: () => "C:\\Program Files\\msedge.exe",
+    displayAvailable: () => true,
+    browserExecutable: kind => kind === "edge" ? "C:\\Program Files\\msedge.exe" : "",
     downloadOptions,
   });
   await new Promise(resolve => host.server.listen(0, "127.0.0.1", resolve));

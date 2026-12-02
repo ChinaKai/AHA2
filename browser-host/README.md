@@ -1,10 +1,9 @@
-# AHA2 共享浏览器 Host（POC）
+# AHA2 共享浏览器 Host
 
-AHA2 的交互浏览器必须运行在 owner 的真实登录桌面会话里。Windows 服务默认在
-Session 0，不能可靠显示窗口；因此本目录提供的是一个**独立进程**：
+浏览器运行在 AHA 服务宿主。用户在资源页创建 Profile 时从已安装的 Edge、Chrome、Chromium 中明确选择。每次打开会话时检测当前服务进程的图形环境，可显示时打开窗口，无可用桌面时使用同一浏览器的无头模式。
 
 - AHA2 控制面只通过 `127.0.0.1` 上的 token API 操作浏览器；
-- host 自己管理 Edge 用户数据目录、单实例锁和可见窗口；
+- host 自己管理 各 Profile 的持久目录、锁和浏览器进程；
 - AHA2 数据库只保存逻辑 profile ID，不知道真实目录；
 - host 不向 AHA/Task/局域网暴露 CDP 端口；cookie 只在 AHA 已授权的 Task 请求中
   导入/导出，不写日志，profile 路径、CDP 地址和密码管理接口始终不离开 host。
@@ -14,11 +13,10 @@ Session 0，不能可靠显示窗口；因此本目录提供的是一个**独立
 
 ## 前置条件
 
-- Windows 10/11 桌面会话；
-- Microsoft Edge 已安装（POC 只支持 `browser_kind=edge`，启动失败不会换
-  Chrome/Chromium）；
-- Node.js 20+（Windows 安装包已内置 Node.js LTS 运行时，见下文“打包与运行时”）；
-  从源码手工运行时只需机器上自备 Node 20+。
+- Windows、Linux 或 macOS。安装所需品牌的完整浏览器；可用服务环境变量 `AHA2_EDGE_PATH`、`AHA2_CHROME_PATH`、`AHA2_CHROMIUM_PATH` 指向对应可执行文件的绝对路径。Windows 便携版的 Chrome 与 Chromium 都可能名为 chrome.exe，建议显式指定其所属品牌。
+- 三平台用户包提供 Node、Playwright 和宿主脚本。从源码运行需要 Node 20+ 及本目录 package.json 对应的 Playwright。
+- Linux 以普通用户运行，并使用发行版支持的浏览器沙箱和依赖。Chrome 的沙箱启动错误会直接显示在资源页。显示中文需要安装中文字体。使用 Xvfb 时向服务进程提供可连接的 DISPLAY，并安装该浏览器的 GTK、图形库和 XKB 键盘数据。失效的显示地址仅在窗口启动明确报告显示连接失败时触发无头重试。
+- 无头登录通过资源页“登录”打开，仅限 Owner，并与 Task 共享互斥。输入登录网址，点页面后输入，结束登录即可在 Task 中使用。登录控制五分钟后过期，再次打开可继续。
 
 AHA 启动时会自动发现 `<安装目录>\browser-host\host.mjs`，随机分配
 `127.0.0.1` 端口和短期 token 并拉起 host；用户不再需要配置 URL。
@@ -56,7 +54,7 @@ $env:AHA2_EDGE_PATH = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.
 
 - `dist/browser-host/`：host 源码和 `playwright@1.49.0` 的 Node 依赖，约 12 MB
   （452 个文件，主要是 `playwright-core` 的 JS）；跳过 Playwright 自带浏览器
-  下载，host 启动的是本机 Edge。
+  下载，host 启动的是用户选定的本机浏览器。
 - `dist/node/node.exe` + `dist/node/LICENSE`：官方 Node.js LTS 运行时
   （默认固定 `22.23.5`，可用 `AHA2_NODE_RUNTIME_VERSION` 改版本）。构建时从
   nodejs.org 下载官方归档，并按该版本的 `SHASUMS256.txt` 校验 SHA-256；
@@ -67,6 +65,8 @@ $env:AHA2_EDGE_PATH = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.
   该版本的 `SHASUMS256.txt` 做交叉校验，因此构建机需要能访问 nodejs.org。
   `node.exe` 约 84 MB，安装包压缩后预计增加约 25–30 MB。
 - `release-manifest.json`：覆盖 `browser-host/` 与 `node/` 下的全部文件。
+
+Linux/macOS 用户包通过 `scripts/stage-unix-browser-runtime.sh` 按目标架构校验、分发 Node 及相同版本的 Playwright。安装器将完整运行时原子切换至 AHA 可执行文件旁的 `aha2-browser-runtime`。升级与卸载仅清理安装器管理的运行时目录，保留 Profile。
 
 安装器把它们复制到 `{app}\browser-host` 和 `{app}\node`，升级时先删除这两个
 目录再整体替换，避免旧依赖残留。AHA 启动时优先使用 `{app}\node\node.exe`，
@@ -122,9 +122,9 @@ host 当前时间 + 5 分钟 + 30 秒偏差；裸 ID、NaN/Infinity、多分隔�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/v1/health` | `host_id`、`platform`、`edge_available`、活跃 profile 列表 |
+| GET | `/v1/health` | `host_id`、`platform`、`browsers`、兼容字段 `edge_available`、活跃 Profile 的 `session_modes` |
 | POST | `/v1/shutdown` | 关闭所有浏览器会话并退出（AHA 停止时调用） |
-| POST | `/v1/profiles/{id}/session` | 启动或复用持久化 Edge 窗口（`{"browser_kind":"edge"}`） |
+| POST | `/v1/profiles/{id}/session` | 启动或复用指定品牌的持久化会话（`{"browser_kind":"edge"}`） |
 | POST | `/v1/profiles/{id}/fence` | CAS 安装租约 fence（`{"session_id","expected_fence","fence"}`；切换会等待在途页面操作） |
 | GET | `/v1/profiles/{id}/session` | 当前会话状态；没有则 404 `browser_session_not_found` |
 | DELETE | `/v1/profiles/{id}/session` | 关闭窗口并释放目录锁 |
@@ -137,7 +137,7 @@ host 当前时间 + 5 分钟 + 30 秒偏差；裸 ID、NaN/Infinity、多分隔�
 | POST | `/v1/profiles/{id}/tabs/{tab}/uploads` | 把请求体中的 base64 文件交给 file input 或文件选择框；不读宿主路径 |
 | GET | `/v1/profiles/{id}/tabs/{tab}/frame?session_id=` | 返回只读 JPEG 画面；200ms 内复用上一帧 |
 | DELETE | `/v1/profiles/{id}/tabs/{tab}?session_id=` | 关闭标签页 |
-| GET | `/v1/profiles/{id}/bookmarks?session_id=` | 读取 Edge 收藏夹，只返回 title/url/folder，不含路径 |
+| GET | `/v1/profiles/{id}/bookmarks?session_id=` | 读取 Profile 收藏夹，只返回 title/url/folder，不含路径 |
 | GET | `/v1/profiles/{id}/downloads?session_id=` | 列出本会话已捕获的下载（id/filename/size/created_at） |
 | GET | `/v1/profiles/{id}/downloads/{download}?session_id=` | 以原始字节返回一个下载；文件名经响应头传递 |
 | DELETE | `/v1/profiles/{id}/downloads?session_id=` | 清空本会话下载（释放租约/关闭会话时自动调用） |
@@ -179,10 +179,11 @@ npm test
 覆盖锁并发/过期回收/token 保护、导航失败页面清理、fence 切换/过期、
 lease hold 与底层 close/navigate/open 调用窗口；真实 Edge 仍需手工验收。
 
+在可运行浏览器沙箱的 Linux 普通用户环境中，可额外执行完整 Chromium 回归。设定 `AHA2_PLAYWRIGHT_MODULE` 为 Playwright 的 `index.mjs` 绝对路径、`AHA2_CHROMIUM_EXECUTABLE` 为完整 Chromium 可执行文件，再运行 `node --test browser-host/real-chromium.test.mjs`。这组测试使用本机测试站点验证上传、下载和输入串行。
+
 ## 手工验收（Windows + Edge）
 
-本仓库的 Linux 构建机无法运行真实 Edge，因此以下步骤必须由 owner 在浏览器
-主机上手工执行，不能当作已自动验证：
+以下步骤验证 Windows 交互桌面的可见窗口、焦点和旧 Profile 登录状态。
 
 1. 在一台**没有系统 Node/npm** 的干净 Windows 机器上安装；不设置
    `AHA2_BROWSER_HOST_URL`、`AHA2_NODE_PATH`，正常启动 AHA2。确认：
@@ -222,11 +223,11 @@ lease hold 与底层 close/navigate/open 调用窗口；真实 Edge 仍需手工
 - 只读画面是授权标签页的页面 viewport（不含浏览器外壳），不是整窗桌面截屏；
   也不提供 CDP 预览通道。需要整窗画面时另走共享控制桌面链路。
 - 不检测登录过期；`auth_required` 状态与登录检测属于后续里程碑。
-- 不做远程 host 注册、不实现 headless、不支持 Chrome/Chromium。
+- Profile 和浏览器进程归 AHA 服务宿主管理，远程 Task 工作目录不参与选址。
 - 标签页快照的渲染文本与元素名称仍可能包含已授权页面上的账号数据；这是业务
   授权结果，不是 storage 导出。cookie 只经显式、受 Task 能力约束的 API 传输，
   不写审计、不写日志。
-- 页面输入与文件上传都在 Owner 可见的 Edge 窗口中发生；host 不读取 Edge 已保存
+- 页面输入与文件上传都在所选 Profile 的浏览器页面中发生；host 不读取 Edge 已保存
   密码，也不提供密码管理器接口。
 - 下载文件保存在 `<profile-root>/.downloads/` 的会话目录，TTL 30 分钟、最多
   20 个、单个 10 MiB、累计 50 MiB。Chromium 的 `downloadsPath` 指向受控目录，

@@ -2,6 +2,7 @@
 // entry point; this module is injectable so route failures can be tested with a
 // fake Playwright implementation and no real Edge install.
 
+import {browserKinds, launchBrowser} from "./browsers.mjs";
 import {createServer} from "node:http";
 import {timingSafeEqual} from "node:crypto";
 import {constants as fsConstants, promises as fs} from "node:fs";
@@ -456,7 +457,7 @@ function beginOperationHold(session, failHold) {
 // caller-provided deadline is a hint with a hard upper bound, never an
 // unlimited lease: malformed, oversized or expired values fail closed.
 function fenceStatus(session, supplied, hold = null) {
-  if (!session.fence) return "";
+  if (!session.fence) return String(supplied || "").startsWith("browser_login_") ? "browser_fence_stale" : "";
   const parsed = parseOperationFence(supplied);
   if (!parsed) return "browser_fence_invalid";
   if (parsed.identity !== fenceIdentity(session.fence)) return "browser_fence_stale";
@@ -517,6 +518,7 @@ function sessionPayload(session, reused = false) {
       state: session.state,
       error: session.error || "",
       fence: session.fence || "",
+      display_mode: session.displayMode,
       reused,
     },
   };
@@ -546,14 +548,14 @@ function sendFrame(response, buffer, cached, viewport) {
   response.end(buffer);
 }
 
-// options: root, token, hostID, chromium (Playwright namespace), edgeExecutable
+// Inject browser discovery and display detection so tests can exercise the real routes.
 export function createHostServer(options) {
-  const {root, token, hostID = "local", chromium, edgeExecutable, onShutdown, fenceWaitTimeoutMs = FENCE_WAIT_TIMEOUT_MS, beforeBookmarkOpen, beforeMutation, failLeaseHold, headless = false, downloadOptions = null} = options;
+  const {root, token, hostID = "local", chromium, browserExecutable: resolveBrowser, displayAvailable: canDisplay, onShutdown, fenceWaitTimeoutMs = FENCE_WAIT_TIMEOUT_MS, beforeBookmarkOpen, beforeMutation, failLeaseHold, downloadOptions = null} = options;
   if (!chromium || typeof chromium.launchPersistentContext !== "function") {
     throw new Error("createHostServer requires a Playwright-compatible chromium");
   }
-  if (typeof edgeExecutable !== "function") {
-    throw new Error("createHostServer requires edgeExecutable()");
+  if (typeof resolveBrowser !== "function" || typeof canDisplay !== "function") {
+    throw new Error("createHostServer requires browserExecutable and displayAvailable");
   }
   const state = new HostState(root);
   const authorized = request => {
@@ -590,12 +592,14 @@ export function createHostServer(options) {
   const route = async (request, response) => {
     if (request.url === "/v1/health" && request.method === "GET") {
       if (!authorized(request)) return json(response, 401, fail(401, "host_unauthorized", "invalid host token").body);
-      const edge = edgeExecutable();
+      const browsers = browserKinds.filter(kind => resolveBrowser(kind));
       return json(response, 200, {
         host_id: hostID,
         version: VERSION,
         platform: process.platform,
-        edge_available: Boolean(edge),
+        edge_available: browsers.includes("edge"),
+        browsers,
+        session_modes: Object.fromEntries([...state.sessions].map(([id, session]) => [id, session.displayMode])),
         active_profiles: [...state.sessions.keys()],
       });
     }
@@ -649,18 +653,18 @@ export function createHostServer(options) {
         return json(response, 200, sessionPayload(session));
       }
       if (request.method === "POST") {
+        const browserKind = body.browser_kind;
+        if (!browserKinds.includes(browserKind)) {
+          return json(response, 400, fail(400, "browser_kind_unsupported", "unsupported browser kind").body);
+        }
         const existing = state.get(profileID);
         if (existing) {
+          if (existing.browserKind !== browserKind) return json(response, 409, fail(409, "browser_kind_mismatch", "profile browser differs").body);
           return json(response, 200, sessionPayload(existing, true));
         }
-        const browserKind = String(body.browser_kind || "edge");
-        if (browserKind !== "edge") {
-          return json(response, 400, fail(400, "browser_kind_unsupported", "this host only starts Edge profiles").body);
-        }
-        const edge = edgeExecutable();
-        if (!edge) {
-          return json(response, 503, fail(503, "browser_edge_unavailable",
-            "Microsoft Edge was not found; set AHA2_EDGE_PATH. Refusing to fall back to Chrome/Chromium.").body);
+        const binary = resolveBrowser(browserKind);
+        if (!binary) {
+          return json(response, 503, fail(503, "browser_" + browserKind + "_unavailable", "selected browser not found").body);
         }
         let lock = null;
         try {
@@ -677,16 +681,12 @@ export function createHostServer(options) {
         const rawDownloads = join(root, ".downloads", profileID, sessionID, "raw");
         try {
           await fs.mkdir(rawDownloads, {recursive: true, mode: 0o700});
-          const context = await chromium.launchPersistentContext(directory, {
-            executablePath: edge,
-            // Production is always visible. The override exists only for the
-            // opt-in real-Chromium regression harness.
-            headless,
-            viewport: null,
-            downloadsPath: rawDownloads,
-            args: ["--disable-features=msEdgeSidebar"],
-          });
+          const {context, displayMode} = await launchBrowser(chromium, directory, {
+            executablePath: binary, downloadsPath: rawDownloads,
+            args: browserKind === "edge" ? ["--disable-features=msEdgeSidebar"] : [],
+          }, await canDisplay());
           const session = {
+            browserKind, displayMode,
             id: sessionID,
             profileID,
             state: "ready",
@@ -728,7 +728,10 @@ export function createHostServer(options) {
           await state.locks.release(lock);
           // Raw Playwright text can contain the user-data directory or Edge
           // executable path; keep it in the host-local log only, sanitized.
-          console.error(`browser launch failed profile=${profileID} diagnostic=${diagnostics(error, root, edge)}`);
+          console.error(`browser launch failed profile=${profileID} diagnostic=${diagnostics(error, root, binary)}`);
+          if (/No usable sandbox|running as root without --no-sandbox|failed to move to new namespace|sandbox.*operation not permitted/i.test(String(error))) {
+            return json(response, 503, fail(503, "browser_sandbox_unavailable", "browser sandbox unavailable").body);
+          }
           return json(response, 500, fail(500, "browser_launch_failed",
             "浏览器启动失败，请查看浏览器宿主本地日志").body);
         }
@@ -934,7 +937,9 @@ export function createHostServer(options) {
         });
       }
       const tab = parts[4] ? session.tabs.get(parts[4]) : null;
-      if (!tab) return json(response, 404, fail(404, "browser_tab_not_found", "tab not found").body);
+      if (!tab || (session.fence.startsWith("browser_login_") && !validateURL(tab.page.url()))) {
+        return json(response, 404, fail(404, "browser_tab_not_found", "tab not found").body);
+      }
       if (parts.length === 5 && request.method === "DELETE") {
         return runMutation(response, session, url.searchParams.get("fence") || "", beforeMutation, failLeaseHold, async () => {
           await tab.page.close().catch(() => {});

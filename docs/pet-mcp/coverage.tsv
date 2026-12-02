@@ -12,6 +12,7 @@ DELETE /api/v1/agent/browser/grants/{grant}/tabs/{tab}	httpapi	internal/httpapi/
 DELETE /api/v1/browser-grants/{id}	httpapi	internal/httpapi/browser_handlers.go	revokeBrowserGrant	owner_session	v2:0c7c509ec483	pending	pending	pending	pending	pending
 DELETE /api/v1/browser-grants/{id}/tabs/{tab}	httpapi	internal/httpapi/browser_handlers.go	closeBrowserTab	owner_session	v2:83e6c67b6a6f	pending	pending	pending	pending	pending
 DELETE /api/v1/browser/profiles/{id}	httpapi	internal/httpapi/browser_handlers.go	deleteBrowserProfile	owner_session	v2:d6f7a85f5dd3	pending	pending	pending	pending	pending
+DELETE /api/v1/browser/profiles/{id}/login/{login}	httpapi	internal/httpapi/browser_handlers.go	browserLoginControl	owner_session	v2:39cac264236a	pending	pending	pending	pending	pending
 DELETE /api/v1/browser/profiles/{id}/session	httpapi	internal/httpapi/browser_handlers.go	closeBrowserProfileSession	owner_session	v2:de0dfcd33f26	pending	pending	pending	pending	pending
 DELETE /api/v1/codex-accounts/login/{id}	httpapi	internal/httpapi/server.go	cancelCodexAccountLogin	owner_session	v2:0ad0a87a7b54	pending	pending	pending	pending	pending
 DELETE /api/v1/codex-accounts/{id}	httpapi	internal/httpapi/server.go	deleteCodexAccount	owner_session	v2:4213dd707358	pending	pending	pending	pending	pending
@@ -80,6 +81,8 @@ GET /api/v1/browser-grants/{id}/tabs/{tab}/snapshot	httpapi	internal/httpapi/bro
 GET /api/v1/browser/host	httpapi	internal/httpapi/browser_handlers.go	browserHostHealth	owner_session	v2:566aab109e09	pending	pending	pending	pending	pending
 GET /api/v1/browser/profiles	httpapi	internal/httpapi/browser_handlers.go	listBrowserProfiles	owner_session	v2:57e2b3197702	pending	pending	pending	pending	pending
 GET /api/v1/browser/profiles/{id}	httpapi	internal/httpapi/browser_handlers.go	browserProfileDetail	owner_session	v2:6ad048eb8833	pending	pending	pending	pending	pending
+GET /api/v1/browser/profiles/{id}/login/{login}/tabs	httpapi	internal/httpapi/browser_handlers.go	browserLoginControl	owner_session	v2:39cac264236a	pending	pending	pending	pending	pending
+GET /api/v1/browser/profiles/{id}/login/{login}/tabs/{tab}/frame	httpapi	internal/httpapi/browser_handlers.go	browserLoginControl	owner_session	v2:39cac264236a	pending	pending	pending	pending	pending
 GET /api/v1/browser/profiles/{id}/session	httpapi	internal/httpapi/browser_handlers.go	browserProfileSession	owner_session	v2:de9a8a262096	pending	pending	pending	pending	pending
 GET /api/v1/channel-deliveries/{id}/attempts	httpapi	internal/httpapi/server.go	channelDeliveryAttempts	owner_session	v2:a84663dee584	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances	httpapi	internal/httpapi/server.go	channelInstances	owner_session	v2:4277661e7ff3	pending	pending	pending	pending	pending
@@ -291,7 +294,9 @@ POST /api/v1/browser-grants/{id}/tabs/{tab}/activate	httpapi	internal/httpapi/br
 POST /api/v1/browser-grants/{id}/tabs/{tab}/navigate	httpapi	internal/httpapi/browser_handlers.go	navigateBrowserTab	owner_session	v2:36b066b34fec	pending	pending	pending	pending	pending
 POST /api/v1/browser-sessions/{id}/close	httpapi	internal/httpapi/browser_handlers.go	closeBrowserSession	owner_session	v2:3aae1155b84b	pending	pending	pending	pending	pending
 POST /api/v1/browser/profiles	httpapi	internal/httpapi/browser_handlers.go	createBrowserProfile	owner_session	v2:1d7d66d56156	pending	pending	pending	pending	pending
-POST /api/v1/browser/profiles/{id}/login-window	httpapi	internal/httpapi/browser_handlers.go	openBrowserLoginWindow	owner_session	v2:7e376f260ad2	pending	pending	pending	pending	pending
+POST /api/v1/browser/profiles/{id}/login-window	httpapi	internal/httpapi/browser_handlers.go	openBrowserLoginWindow	owner_session	v2:052d1ad94560	pending	pending	pending	pending	pending
+POST /api/v1/browser/profiles/{id}/login/{login}/tabs	httpapi	internal/httpapi/browser_handlers.go	browserLoginControl	owner_session	v2:39cac264236a	pending	pending	pending	pending	pending
+POST /api/v1/browser/profiles/{id}/login/{login}/tabs/{tab}/actions	httpapi	internal/httpapi/browser_handlers.go	browserLoginControl	owner_session	v2:39cac264236a	pending	pending	pending	pending	pending
 POST /api/v1/browser/profiles/{id}/transfer	httpapi	internal/httpapi/browser_handlers.go	transferBrowserProfile	owner_session	v2:57daf541a4eb	pending	pending	pending	pending	pending
 POST /api/v1/channel-deliveries/{id}/replay	httpapi	internal/httpapi/server.go	replayChannelDelivery	owner_session	v2:50f454356c3f	pending	pending	pending	pending	pending
 POST /api/v1/channel-deliveries/{id}/skip	httpapi	internal/httpapi/server.go	skipChannelDelivery	owner_session	v2:adc9a8270d08	pending	pending	pending	pending	pending

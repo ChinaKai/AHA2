@@ -16,7 +16,7 @@ import (
 
 func agentGrantFixture(t *testing.T, f *browserAPIFixture, capabilities []string) (string, string) {
 	t.Helper()
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Work"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{
 		"profile_id": profileID, "capabilities": capabilities,
@@ -227,7 +227,7 @@ func TestAgentBrowserActionFailsClosedAfterRelease(t *testing.T) {
 // source and accepted action kinds differ.
 func ownerGrantFixture(t *testing.T, f *browserAPIFixture, capabilities []string) (grantID, tabID string) {
 	t.Helper()
-	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"name": "Owner Web"})
+	_, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Owner Web"})
 	profileID := payload["profile"].(map[string]any)["id"].(string)
 	response, payload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{
 		"profile_id": profileID, "capabilities": capabilities,

@@ -571,6 +571,7 @@ func discoverNodeWith(explicit, executableDir string, common []string) (string, 
 	}
 	var candidates []string
 	if executableDir != "" {
+		candidates = append(candidates, filepath.Join(executableDir, "aha2-browser-runtime", "node"))
 		candidates = append(candidates, filepath.Join(executableDir, "node", "node.exe"))
 	}
 	if path, err := exec.LookPath("node"); err == nil {
@@ -624,7 +625,7 @@ func windowsNodeCandidates(programFiles, programFilesX86, localAppData string) [
 func discoverHostScript(explicit, executableDir, workDir string) (string, error) {
 	candidates := []string{strings.TrimSpace(explicit), strings.TrimSpace(os.Getenv("AHA2_BROWSER_HOST_SCRIPT"))}
 	if executableDir != "" {
-		candidates = append(candidates, filepath.Join(executableDir, "browser-host", "host.mjs"))
+		candidates = append(candidates, filepath.Join(executableDir, "aha2-browser-runtime", "browser-host", "host.mjs"), filepath.Join(executableDir, "browser-host", "host.mjs"))
 	}
 	if workDir != "" {
 		candidates = append(candidates, filepath.Join(workDir, "browser-host", "host.mjs"))

@@ -286,13 +286,13 @@ stage_browser_host() {
   rm -rf -- "$browser_host_out"
   mkdir -p -- "$browser_host_out"
   local host_file
-  for host_file in host.mjs server.mjs tabs.mjs interact.mjs downloads.mjs cookies.mjs lock.mjs package.json README.md; do
+  while IFS= read -r host_file; do
     [[ -f "$repo_dir/browser-host/$host_file" ]] || {
       printf 'Browser host source is missing: %s\n' "$repo_dir/browser-host/$host_file" >&2
       exit 1
     }
     cp -a -- "$repo_dir/browser-host/$host_file" "$browser_host_out/$host_file"
-  done
+  done < "$repo_dir/browser-host/runtime-files.txt"
   command -v npm >/dev/null 2>&1 || {
     printf 'npm was not found; it is needed to stage the browser host dependency.\n' >&2
     exit 1
