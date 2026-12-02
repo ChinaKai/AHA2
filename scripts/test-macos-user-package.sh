@@ -129,6 +129,54 @@ test ! -e "$fake_home/Library/LaunchAgents/com.aha2.controlplane.plist"
 test ! -e "$fake_home/Library/Application Support/AHA2/plugins/channels/feishu/aha2-channel-feishu"
 grep -Fq 'keep-db' "$fake_home/Library/Application Support/AHA2/aha2.db"
 
+# S2 + N2: custom --bin-dir / --data-dir / --listen install -> argument-less upgrade preserves plist & updates plugin -> argument-less uninstall cleans custom paths while retaining data.
+s2_home="$work_dir/s2-home"
+custom_bin="$work_dir/custom bin"
+custom_data="$work_dir/custom data"
+mkdir -p "$s2_home"
+env -u XDG_BIN_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \
+  HOME="$s2_home" bash "$bundle_dir/install.sh" --bin-dir "$custom_bin" --data-dir "$custom_data" --listen "127.0.0.1:9876" --no-launchctl >/dev/null
+printf 's2-macos-db\n' > "$custom_data/aha2.db"
+
+printf '#!/bin/sh\necho macos-v2\n' > "$bundle_dir/plugins/channels/feishu/aha2-channel-feishu"
+chmod 0755 "$bundle_dir/plugins/channels/feishu/aha2-channel-feishu"
+if command -v shasum >/dev/null 2>&1; then
+  feishu_sha_v2="$(shasum -a 256 "$bundle_dir/plugins/channels/feishu/aha2-channel-feishu" | awk '{print $1}')"
+else
+  feishu_sha_v2="$(sha256sum "$bundle_dir/plugins/channels/feishu/aha2-channel-feishu" | awk '{print $1}')"
+fi
+sed \
+  -e 's/SET_BY_PACKAGING_EXECUTABLE/aha2-channel-feishu/g' \
+  -e "s/SET_BY_PACKAGING/${feishu_sha_v2}/g" \
+  "$repo/plugins/feishu/plugin.json" > "$bundle_dir/plugins/channels/feishu/plugin.json"
+
+env -u XDG_BIN_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \
+  HOME="$s2_home" bash "$bundle_dir/install.sh" --no-launchctl >/dev/null
+
+grep -Fq 'echo macos-v2' "$custom_data/plugins/channels/feishu/aha2-channel-feishu"
+grep -Fq "${feishu_sha_v2}" "$custom_data/plugins/channels/feishu/plugin.json"
+grep -Fq 's2-macos-db' "$custom_data/aha2.db"
+test ! -e "$s2_home/Library/Application Support/AHA2/plugins/channels/feishu/aha2-channel-feishu"
+
+python3 - "$s2_home/Library/LaunchAgents/com.aha2.controlplane.plist" "$custom_bin" "$custom_data" <<'PY'
+import plistlib
+import sys
+
+plist_path, custom_bin, custom_data = sys.argv[1:4]
+with open(plist_path, "rb") as fh:
+    plist = plistlib.load(fh)
+
+assert plist["ProgramArguments"] == [f"{custom_bin}/aha2", "serve", "--listen", "127.0.0.1:9876", "--data-dir", custom_data]
+assert plist["WorkingDirectory"] == custom_data
+PY
+
+env -u XDG_BIN_HOME -u AHA2_DATA_DIR \
+  HOME="$s2_home" bash "$custom_data/uninstall.sh" >/dev/null
+test ! -e "$custom_bin/aha2"
+test ! -e "$s2_home/Library/LaunchAgents/com.aha2.controlplane.plist"
+test ! -e "$custom_data/plugins/channels/feishu/aha2-channel-feishu"
+grep -Fq 's2-macos-db' "$custom_data/aha2.db"
+
 if grep -Eq 'rm[[:space:]]+-rf?.*data_dir' "$package_dir/uninstall.sh"; then
   echo "macOS user uninstaller must not delete persistent user data." >&2
   exit 1

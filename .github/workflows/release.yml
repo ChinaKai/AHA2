@@ -252,7 +252,7 @@ jobs:
             echo "Release contains a forbidden portable binary." >&2
             exit 1
           fi
-          if find dist -maxdepth 1 -type f \( -name 'aha2_*.deb' -o -name 'aha2-*.rpm' -o -name 'AHA2-macos-*.pkg' \) | grep -q .; then
+          if find dist -maxdepth 1 -type f \( -name 'aha2_*.deb' -o \( -name 'aha2-*.rpm' ! -name 'aha2-sync-*.rpm' \) -o -name 'AHA2-macos-*.pkg' \) | grep -q .; then
             echo "Release contains a retired Linux/macOS system-level AHA2 package." >&2
             exit 1
           fi

@@ -10,6 +10,13 @@ listen_addr="${AHA2_LISTEN:-127.0.0.1:8766}"
 label="com.aha2.controlplane"
 enable_launchctl=true
 
+bin_dir_explicit=false
+data_dir_explicit=false
+listen_explicit=false
+if [[ -n "${XDG_BIN_HOME:-}" ]]; then bin_dir_explicit=true; fi
+if [[ -n "${AHA2_DATA_DIR:-}" ]]; then data_dir_explicit=true; fi
+if [[ -n "${AHA2_LISTEN:-}" ]]; then listen_explicit=true; fi
+
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [options]
@@ -30,10 +37,12 @@ while (($#)); do
   case "$1" in
     --bin-dir)
       bin_dir="${2:?missing value for --bin-dir}"
+      bin_dir_explicit=true
       shift 2
       ;;
     --data-dir)
       data_dir="${2:?missing value for --data-dir}"
+      data_dir_explicit=true
       shift 2
       ;;
     --launch-agents-dir)
@@ -42,6 +51,7 @@ while (($#)); do
       ;;
     --listen)
       listen_addr="${2:?missing value for --listen}"
+      listen_explicit=true
       shift 2
       ;;
     --no-launchctl)
@@ -96,6 +106,94 @@ if ! grep -Eiq "\"sha256\"[[:space:]]*:[[:space:]]*\"${actual_sha}\"" "$src_feis
   exit 1
 fi
 
+read_existing_plist_field() {
+  local plist="$1"
+  local field="$2"
+  [[ -f "$plist" ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$plist" "$field" <<'PY'
+import os
+import plistlib
+import sys
+
+plist_path, field = sys.argv[1], sys.argv[2]
+try:
+    with open(plist_path, "rb") as fh:
+        data = plistlib.load(fh)
+except Exception:
+    sys.exit(1)
+
+args = data.get("ProgramArguments") or []
+val = ""
+if field == "bin_dir" and args:
+    val = os.path.dirname(str(args[0]))
+elif field == "listen":
+    for idx, arg in enumerate(args):
+        if arg == "--listen" and idx + 1 < len(args):
+            val = str(args[idx + 1])
+            break
+elif field == "data_dir":
+    for idx, arg in enumerate(args):
+        if arg == "--data-dir" and idx + 1 < len(args):
+            val = str(args[idx + 1])
+            break
+    if not val:
+        val = str(data.get("WorkingDirectory") or "")
+if not val:
+    sys.exit(1)
+sys.stdout.write(val)
+PY
+    return $?
+  fi
+  if [[ -x /usr/libexec/PlistBuddy ]]; then
+    local val=""
+    case "$field" in
+      bin_dir)
+        val="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$plist" 2>/dev/null || true)"
+        [[ -n "$val" ]] && val="$(dirname "$val")"
+        ;;
+      listen)
+        local i=0 arg=""
+        while arg="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:${i}" "$plist" 2>/dev/null)"; do
+          if [[ "$arg" == "--listen" ]]; then
+            val="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$((i + 1))" "$plist" 2>/dev/null || true)"
+            break
+          fi
+          i=$((i + 1))
+        done
+        ;;
+      data_dir)
+        local i=0 arg=""
+        while arg="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:${i}" "$plist" 2>/dev/null)"; do
+          if [[ "$arg" == "--data-dir" ]]; then
+            val="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$((i + 1))" "$plist" 2>/dev/null || true)"
+            break
+          fi
+          i=$((i + 1))
+        done
+        if [[ -z "$val" ]]; then
+          val="$(/usr/libexec/PlistBuddy -c "Print :WorkingDirectory" "$plist" 2>/dev/null || true)"
+        fi
+        ;;
+    esac
+    [[ -n "$val" ]] || return 1
+    printf '%s' "$val"
+    return 0
+  fi
+  return 1
+}
+
+format_env_value() {
+  local val="$1"
+  if [[ "$val" =~ ^[A-Za-z0-9_./:@+-]+$ ]]; then
+    printf '%s' "$val"
+  else
+    local escaped="${val//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    printf '"%s"' "$escaped"
+  fi
+}
+
 escape_xml_and_sed() {
   printf '%s' "$1" | sed \
     -e 's/&/\&amp;/g' \
@@ -114,6 +212,26 @@ atomic_install() {
   mv -f "$tmp" "$dst"
 }
 
+# Preserve existing installation paths and listen address on argument-less upgrade.
+existing_plist="${launch_agents_dir}/${label}.plist"
+if [[ -f "$existing_plist" ]]; then
+  if [[ "$bin_dir_explicit" != "true" ]]; then
+    if prev_bin="$(read_existing_plist_field "$existing_plist" bin_dir)" && [[ -n "$prev_bin" ]]; then
+      bin_dir="$prev_bin"
+    fi
+  fi
+  if [[ "$data_dir_explicit" != "true" ]]; then
+    if prev_data="$(read_existing_plist_field "$existing_plist" data_dir)" && [[ -n "$prev_data" ]]; then
+      data_dir="$prev_data"
+    fi
+  fi
+  if [[ "$listen_explicit" != "true" ]]; then
+    if prev_listen="$(read_existing_plist_field "$existing_plist" listen)" && [[ -n "$prev_listen" ]]; then
+      listen_addr="$prev_listen"
+    fi
+  fi
+fi
+
 mkdir -p "$bin_dir" "$launch_agents_dir"
 if [[ ! -d "$data_dir" ]]; then
   mkdir -p "$data_dir"
@@ -128,6 +246,7 @@ launch_agents_dir="$(cd "$launch_agents_dir" && pwd -P)"
 bin_path="${bin_dir}/aha2"
 feishu_dir="${data_dir}/plugins/channels/feishu"
 plist_path="${launch_agents_dir}/${label}.plist"
+paths_file="${data_dir}/.install-paths"
 
 uid="$(id -u)"
 domain="gui/${uid}"
@@ -141,6 +260,15 @@ atomic_install 0755 "$src_bin" "$bin_path"
 atomic_install 0755 "$src_feishu_bin" "${feishu_dir}/aha2-channel-feishu"
 atomic_install 0644 "$src_feishu_manifest" "${feishu_dir}/plugin.json"
 atomic_install 0755 "$src_uninstall" "${data_dir}/uninstall.sh"
+
+paths_tmp="${paths_file}.tmp.$$"
+{
+  printf 'BIN_DIR=%s\n' "$(format_env_value "$bin_dir")"
+  printf 'DATA_DIR=%s\n' "$(format_env_value "$data_dir")"
+  printf 'LAUNCH_AGENTS_DIR=%s\n' "$(format_env_value "$launch_agents_dir")"
+} > "$paths_tmp"
+chmod 0600 "$paths_tmp"
+mv -f "$paths_tmp" "$paths_file"
 
 esc_bin="$(escape_xml_and_sed "$bin_path")"
 esc_data="$(escape_xml_and_sed "$data_dir")"

@@ -309,6 +309,26 @@ bash scripts/build-macos-user-package.sh --version v0.1.0 \
 cat "$HOME/Library/Application Support/AHA2/setup-token"
 ```
 
+### 从旧版 `.pkg` 系统级安装迁移
+
+若机器上已安装旧版 `AHA2-macos-*.pkg`（系统级 LaunchDaemon + `/Library/Application Support/AHA2`），先停服卸载旧系统包以释放 `127.0.0.1:8766`，再迁移数据并安装新版用户级包：
+
+```bash
+# 1. 停止并卸载旧系统级安装（不会删除 /Library/Application Support/AHA2）
+sudo /usr/local/share/aha2/uninstall.sh
+
+# 2. 复制旧数据到用户级数据目录并修改归属
+mkdir -p "$HOME/Library/Application Support"
+sudo cp -a "/Library/Application Support/AHA2" "$HOME/Library/Application Support/AHA2"
+sudo chown -R "$(id -un):$(id -gn)" "$HOME/Library/Application Support/AHA2"
+chmod 0700 "$HOME/Library/Application Support/AHA2"
+
+# 3. 运行新版用户级安装脚本（更新插件并注册用户级 LaunchAgent）
+./install.sh
+```
+
+确认新实例正常运行且数据完整后，再按需备份或删除旧 `/Library/Application Support/AHA2`。
+
 ## Linux 用户级安装
 
 Linux 只提供用户级归档包（不需要 `sudo` 或系统级 deb/rpm）：
@@ -347,6 +367,32 @@ cat "${XDG_DATA_HOME:-$HOME/.local/share}/aha2/setup-token"
 # 卸载（保留数据与配置）：
 "${XDG_DATA_HOME:-$HOME/.local/share}/aha2/uninstall.sh"
 ```
+
+### 从旧版 deb/rpm 系统级安装迁移
+
+若机器上已安装旧版 `aha2` deb/rpm（系统服务 + `/var/lib/aha2`），先停服卸载旧系统包以释放 `127.0.0.1:8766`，再迁移数据到用户目录并运行新版 `./install.sh`：
+
+```bash
+# 1. 停止并禁用旧系统服务
+sudo systemctl disable --now aha2.service
+
+# 2. 卸载旧系统包（不会删除 /var/lib/aha2）
+# Debian/Ubuntu：
+sudo apt remove aha2
+# Fedora/RHEL：
+# sudo dnf remove aha2
+
+# 3. 复制旧数据到用户级数据目录并修改归属
+mkdir -p "${XDG_DATA_HOME:-$HOME/.local/share}"
+sudo cp -a /var/lib/aha2 "${XDG_DATA_HOME:-$HOME/.local/share}/aha2"
+sudo chown -R "$(id -un):$(id -gn)" "${XDG_DATA_HOME:-$HOME/.local/share}/aha2"
+chmod 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/aha2"
+
+# 4. 运行新版用户级安装脚本（更新插件并注册 systemd --user 服务）
+./install.sh
+```
+
+确认新服务健康且数据完整后，再按需备份或删除旧 `/var/lib/aha2` 与 `/etc/aha2`。
 
 构建与校验 Linux 用户级归档：
 

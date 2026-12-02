@@ -32,7 +32,7 @@ if grep -R -Eq '(^|[^[:alnum:]_])sudo([^[:alnum:]_]|$)|/var/lib/aha2|/usr/local'
 fi
 
 assert_contains "${package_dir}/aha2.service.in" "WantedBy=default.target"
-assert_contains "${package_dir}/aha2.service.in" 'EnvironmentFile=-@CONFIG_DIR@/aha2.env'
+assert_contains "${package_dir}/aha2.service.in" 'EnvironmentFile=-@CONFIG_DIR_UNQUOTED@/aha2.env'
 assert_contains "${package_dir}/aha2.env.in" "AHA2_LISTEN=@LISTEN_ADDR@"
 assert_contains "${package_dir}/aha2.env.in" "AHA2_DATA_DIR=@DATA_DIR@"
 assert_contains "${package_dir}/install.sh" "systemctl --user daemon-reload"
@@ -134,5 +134,59 @@ env -u AHA2_DATA_DIR -u AHA2_LISTEN \
 test -x "${xdg_bin}/aha2"
 test -x "${xdg_data}/aha2/plugins/channels/feishu/aha2-channel-feishu"
 test -f "${xdg_cfg}/systemd/user/aha2.service"
+
+# S2 + N2: custom --data-dir / --listen / --bin-dir install -> argument-less upgrade preserves paths & updates plugin -> argument-less uninstall removes custom paths while retaining data.
+s2_home="${work_dir}/s2-home"
+custom_bin="${work_dir}/custom-bin"
+custom_data="${work_dir}/custom-data"
+mkdir -p "${s2_home}"
+env -u XDG_BIN_HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \
+    HOME="${s2_home}" bash "${bundle_dir}/install.sh" --bin-dir "${custom_bin}" --data-dir "${custom_data}" --listen "127.0.0.1:9876" --no-systemd >/dev/null
+printf 's2-db\n' > "${custom_data}/aha2.db"
+
+# Build an updated mock plugin in bundle_dir and run argument-less upgrade.
+printf '#!/bin/sh\necho v2\n' > "${bundle_dir}/plugins/channels/feishu/aha2-channel-feishu"
+chmod 0755 "${bundle_dir}/plugins/channels/feishu/aha2-channel-feishu"
+feishu_sha_v2="$(sha256sum "${bundle_dir}/plugins/channels/feishu/aha2-channel-feishu" | awk '{print $1}')"
+sed \
+    -e 's/SET_BY_PACKAGING_EXECUTABLE/aha2-channel-feishu/g' \
+    -e "s/SET_BY_PACKAGING/${feishu_sha_v2}/g" \
+    "${repo_dir}/plugins/feishu/plugin.json" > "${bundle_dir}/plugins/channels/feishu/plugin.json"
+
+env -u XDG_BIN_HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \
+    HOME="${s2_home}" bash "${bundle_dir}/install.sh" --no-systemd >/dev/null
+grep -Fq 'echo v2' "${custom_data}/plugins/channels/feishu/aha2-channel-feishu"
+grep -Fq "${feishu_sha_v2}" "${custom_data}/plugins/channels/feishu/plugin.json"
+grep -Fq 's2-db' "${custom_data}/aha2.db"
+grep -Fq "AHA2_LISTEN=127.0.0.1:9876" "${s2_home}/.config/aha2/aha2.env"
+grep -Fq "Environment=\"AHA2_DATA_DIR=${custom_data}\"" "${s2_home}/.config/systemd/user/aha2.service"
+grep -Fq "Environment=\"AHA2_LISTEN=127.0.0.1:9876\"" "${s2_home}/.config/systemd/user/aha2.service"
+test ! -e "${s2_home}/.local/share/aha2/plugins/channels/feishu/aha2-channel-feishu"
+
+env -u XDG_BIN_HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \
+    HOME="${s2_home}" bash "${custom_data}/uninstall.sh" >/dev/null
+test ! -e "${custom_bin}/aha2"
+test ! -e "${s2_home}/.config/systemd/user/aha2.service"
+test ! -e "${custom_data}/plugins/channels/feishu/aha2-channel-feishu"
+grep -Fq 's2-db' "${custom_data}/aha2.db"
+
+# S1 + N3: special characters (%, space, backslash) in paths are escaped for systemd unit & aha2.env.
+special_home="${work_dir}/home 100% pct"
+special_data="${work_dir}/data 100%\\slash"
+special_cfg="${work_dir}/cfg 100%\\slash"
+mkdir -p "${special_home}"
+env -u XDG_BIN_HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \
+    HOME="${special_home}" bash "${bundle_dir}/install.sh" --data-dir "${special_data}" --config-dir "${special_cfg}" --no-systemd >/dev/null
+unit_file="${special_home}/.config/systemd/user/aha2.service"
+grep -Fq '100%%' "${unit_file}"
+grep -Fq '100%%\\slash' "${unit_file}"
+grep -Fq 'AHA2_DATA_DIR="' "${special_cfg}/aha2.env"
+if command -v systemd-analyze >/dev/null 2>&1; then
+    systemd-analyze --user verify "${unit_file}"
+fi
+# Argument-less upgrade with quoted/escaped aha2.env must round-trip the exact special_data path.
+env -u XDG_BIN_HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u AHA2_DATA_DIR -u AHA2_LISTEN \
+    HOME="${special_home}" bash "${bundle_dir}/install.sh" --config-dir "${special_cfg}" --no-systemd >/dev/null
+test -f "${special_data}/plugins/channels/feishu/plugin.json"
 
 echo "Linux user package templates, builder arguments, and install/upgrade/uninstall contracts are valid."

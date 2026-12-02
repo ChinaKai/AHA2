@@ -5,11 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment="AHA2_LISTEN=@LISTEN_ADDR@"
-Environment="AHA2_DATA_DIR=@DATA_DIR@"
-EnvironmentFile=-@CONFIG_DIR@/aha2.env
-ExecStart="@BIN_PATH@" serve
-WorkingDirectory=@DATA_DIR@
+Environment="AHA2_LISTEN=@LISTEN_ADDR_QUOTED@"
+Environment="AHA2_DATA_DIR=@DATA_DIR_QUOTED@"
+EnvironmentFile=-@CONFIG_DIR_UNQUOTED@/aha2.env
+ExecStart="@BIN_PATH_QUOTED@" serve
+WorkingDirectory=@DATA_DIR_UNQUOTED@
 UMask=0077
 Restart=on-failure
 RestartSec=5s

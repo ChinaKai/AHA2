@@ -2,8 +2,10 @@ package scripts
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -192,6 +194,69 @@ func TestReleaseWorkflowPublishesPackageLayout(t *testing.T) {
 	} {
 		if strings.Contains(workflow, retired) {
 			t.Errorf("Release workflow still references retired Linux/macOS system-level packaging: %s", retired)
+		}
+	}
+}
+
+func TestReleaseWorkflowRetiredPackageCheckAllowsSyncRPMs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("find-based publish-release check runs on Linux CI")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not available")
+	}
+	root := repoRoot(t)
+	workflow := readRepoFile(t, root, ".github/workflows/release.yml")
+
+	checkRe := regexp.MustCompile(`(?m)^[ \t]*(if find dist -maxdepth 1 -type f[^\n]*AHA2-macos-\*\.pkg[^\n]*\n[ \t]*echo [^\n]*\n[ \t]*exit 1\n[ \t]*fi)$`)
+	match := checkRe.FindStringSubmatch(workflow)
+	if len(match) < 2 {
+		t.Fatal("could not locate retired-package find check in .github/workflows/release.yml")
+	}
+	checkSnippet := "set -euo pipefail\n" + match[1] + "\n"
+
+	validAssets := []string{
+		"AHA2-Setup-User-x64.exe",
+		"AHA2-Windows-Package-x64.zip",
+		"AHA2-linux-amd64.tar.gz",
+		"AHA2-linux-arm64.tar.gz",
+		"AHA2-macos-amd64.tar.gz",
+		"AHA2-macos-arm64.tar.gz",
+		"aha2-sync_1.2.3_amd64.deb",
+		"aha2-sync_1.2.3_arm64.deb",
+		"aha2-sync-1.2.3-1.x86_64.rpm",
+		"aha2-sync-1.2.3-1.aarch64.rpm",
+	}
+
+	runCheck := func(extraAssets ...string) ([]byte, error) {
+		dir := t.TempDir()
+		distDir := filepath.Join(dir, "dist")
+		if err := os.MkdirAll(distDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range append(append([]string{}, validAssets...), extraAssets...) {
+			if err := os.WriteFile(filepath.Join(distDir, name), []byte("stub"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(bash, "-c", checkSnippet)
+		cmd.Dir = dir
+		return cmd.CombinedOutput()
+	}
+
+	if out, err := runCheck(); err != nil {
+		t.Fatalf("retired-package check rejected valid 10 release assets (including aha2-sync RPMs): %v\n%s", err, out)
+	}
+
+	for _, retired := range []string{
+		"aha2-1.2.3-1.x86_64.rpm",
+		"aha2-1.2.3-1.aarch64.rpm",
+		"aha2_1.2.3_amd64.deb",
+		"AHA2-macos-amd64.pkg",
+	} {
+		if out, err := runCheck(retired); err == nil {
+			t.Errorf("retired-package check must reject %s, but succeeded:\n%s", retired, out)
 		}
 	}
 }
