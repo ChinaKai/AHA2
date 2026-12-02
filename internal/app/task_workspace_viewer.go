@@ -172,19 +172,32 @@ func (s *Service) ReadWorkspaceViewerTarget(ctx context.Context, taskID, workspa
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if item.SSHCredentialRef != "" && s.secrets != nil {
+		item.SSHPassword, _ = s.secrets.Get(item.SSHCredentialRef)
+	}
+	runner := workspace.RunnerFor(item)
+	var metadata workspace.GitCheckoutMetadata
+	if task.Isolation == "worktree" && root != item.RootPath {
+		metadata, err = workspace.CheckGitCheckoutMetadata(ctx, runner, item.RootPath, root)
+		if err != nil || metadata.GitDir == metadata.CommonDir {
+			return nil, ErrViewerGit
+		}
+	}
 	var source viewerFS
 	switch {
 	case item.Transport == "wsl", item.Transport == "ssh", item.Locality == "remote":
 		if workspace.IsWindowsWorkspace(item) {
 			return nil, ErrViewerTransport
 		}
-		if item.SSHCredentialRef != "" && s.secrets != nil {
-			item.SSHPassword, _ = s.secrets.Get(item.SSHCredentialRef)
-		}
 		if !path.IsAbs(root) {
 			return nil, ErrViewerUnavailable
 		}
-		source = remoteViewerFS{root: root, runner: workspace.RunnerFor(item)}
+		remote := remoteViewerFS{root: root, runner: runner}
+		if metadata.GitDir != "" {
+			remote.root = item.RootPath
+			remote.checkout = &viewerRemoteWorktree{Dir: metadata.Directory, Common: metadata.CommonDir}
+		}
+		source = remote
 	default:
 		if !filepath.IsAbs(root) {
 			return nil, ErrViewerUnavailable
@@ -198,7 +211,7 @@ func (s *Service) ReadWorkspaceViewerTarget(ctx context.Context, taskID, workspa
 			return nil, ErrViewerUnavailable
 		}
 		defer dir.Close()
-		source = nativeViewerFS{root: dir, dir: canonical}
+		source = nativeViewerFS{root: dir, dir: canonical, gitDir: metadata.GitDir}
 	}
 	// The task checkout can be named after its worktree. Use the original
 	// repository directory for the root selector even when the workspace has an alias.

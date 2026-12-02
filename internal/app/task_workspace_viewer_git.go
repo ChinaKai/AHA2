@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 const (
@@ -69,7 +70,8 @@ func (source nativeViewerFS) git(ctx context.Context, limit int, readLineEndings
 	if source.gitDir != "" {
 		gitDir = source.gitDir
 	}
-	args = append([]string{"--git-dir=" + gitDir, "-c", "core.hooksPath=" + os.DevNull}, args...)
+	prefix := append([]string{"--git-dir=" + gitDir}, workspace.GitSafetyArgs(runtime.GOOS == "windows")...)
+	args = append(prefix, args...)
 	if readLineEndings {
 		args = append(viewerGitLineEndingArgs(ctx, dir, gitDir, env), args...)
 	}
@@ -85,8 +87,9 @@ func viewerGitLineEndingArgs(ctx context.Context, dir, gitDir string, env []stri
 	// config locations for this query only. The diff still runs isolated.
 	ctx, cancel := context.WithTimeout(ctx, viewerGitConfigTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "--no-pager", "--git-dir="+gitDir, "--work-tree=.",
-		"config", "--includes", "--null", "--get-regexp", `^core\.(autocrlf|eol)$`)
+	configArgs := append([]string{"--no-pager", "--git-dir=" + gitDir, "--work-tree=."}, workspace.GitSafetyArgs(runtime.GOOS == "windows")...)
+	configArgs = append(configArgs, "config", "--includes", "--null", "--get-regexp", `^core\.(autocrlf|eol)$`)
+	cmd := exec.CommandContext(ctx, "git", configArgs...)
 	cmd.Dir = dir
 	cmd.Env = append([]string(nil), env...)
 	for _, key := range []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"} {
@@ -146,7 +149,7 @@ type viewerGit struct {
 }
 
 func (git viewerGit) run(ctx context.Context, limit int, args ...string) (viewerGitOutput, error) {
-	command := []string{"--no-pager", "--work-tree=.", "-c", "core.fsmonitor=false",
+	command := []string{"--no-pager", "--work-tree=.",
 		"-c", "core.untrackedCache=false", "-c", "core.quotePath=false", "-c", "color.ui=never",
 		// git diff can rewrite the index and invoke post-index-change even
 		// with GIT_OPTIONAL_LOCKS=0. These args also reach the remote worker.

@@ -6,8 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 // Managed group hosts start as empty directories. Give agy's read-only Git
@@ -26,8 +29,8 @@ func (s *Service) prepareAgyChannelHost(ctx context.Context, workspaceID string)
 	defer s.createMu.Unlock()
 	gitDir := filepath.Join(item.RootPath, ".git")
 	run := func(args ...string) (string, error) {
-		args = append([]string{"--git-dir=" + gitDir, "--work-tree=" + item.RootPath}, args...)
-		command := exec.CommandContext(ctx, "git", args...)
+		prefix := append([]string{"--git-dir=" + gitDir, "--work-tree=" + item.RootPath}, workspace.GitSafetyArgs(runtime.GOOS == "windows")...)
+		command := exec.CommandContext(ctx, "git", append(prefix, args...)...)
 		command.Dir = item.RootPath
 		command.Env = []string{"GIT_OPTIONAL_LOCKS=0"}
 		for _, pair := range os.Environ() {
@@ -38,7 +41,7 @@ func (s *Service) prepareAgyChannelHost(ctx context.Context, workspaceID string)
 		}
 		output, err := command.Output()
 		if err != nil {
-			return "", fmt.Errorf("准备 agy 渠道群聊的 Git 基线失败（git %s）：%w", args[2], err)
+			return "", fmt.Errorf("准备 agy 渠道群聊的 Git 基线失败（git %s）：%w", args[0], err)
 		}
 		return strings.TrimSpace(string(output)), nil
 	}

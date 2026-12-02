@@ -23,10 +23,10 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 		name, filesystem, mode, failure string
 		checks                          []string
 	}{
-		{"read-only", "read-only", "plan", "", []string{"read", "read"}},
-		{"read-only change", "read-only", "plan", "workspace changed", []string{"read", "read"}},
-		{"workspace-write", "workspace-write", "accept-edits", "", []string{"root", "write"}},
-		{"invalid worktree", "workspace-write", "", "independent Git worktree", []string{"root", "write"}},
+		{"read-only", "read-only", "plan", "", []string{"metadata", "read", "metadata", "read"}},
+		{"read-only change", "read-only", "plan", "workspace changed", []string{"metadata", "read", "metadata", "read"}},
+		{"workspace-write", "workspace-write", "accept-edits", "", []string{"root", "metadata", "metadata"}},
+		{"invalid worktree", "workspace-write", "", "metadata does not match", []string{"root", "metadata"}},
 		{"full access", "danger-full-access", "default", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -35,24 +35,30 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 			runner := &agyWindowsTestRunner{}
 			runner.run = func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 				if command.Executable == "powershell.exe" {
+					if command.Env["AHA2_GIT_METADATA_DIR"] != "" {
+						checks = append(checks, "metadata")
+						if command.Env["AHA2_GIT_METADATA_ROOT"] != root || command.Dir != dir {
+							t.Error("unexpected metadata check paths")
+						}
+						if tc.name == "invalid worktree" {
+							return workspace.Result{ExitCode: 1}, nil
+						}
+						common := root + `\.git`
+						return workspace.Result{Stdout: strings.Join([]string{dir, common + `\worktrees\task`, common, "Zml4dHVyZQ=="}, "\r\n") + "\r\n"}, nil
+					}
 					mode := command.Env["AHA2_AGY_CHECK"]
 					checks = append(checks, mode)
-					if !reflect.DeepEqual(command.Args, agyWindowsWorkspaceArgs) || command.Env["AHA2_AGY_CHECK_ROOT"] != root || command.Dir != command.Env["AHA2_AGY_CHECK_DIR"] {
+					if !reflect.DeepEqual(command.Args, agyWindowsWorkspaceArgs) || command.Dir != command.Env["AHA2_AGY_CHECK_DIR"] {
 						t.Errorf("unexpected safety check: %#v", command)
 					}
 					switch mode {
 					case "read":
-						if tc.name == "read-only change" && len(checks) == 2 {
+						if tc.name == "read-only change" && len(checks) == 4 {
 							return workspace.Result{Stdout: strings.Repeat("b", 64) + "\r\n"}, nil
 						}
 						return workspace.Result{Stdout: strings.Repeat("a", 64) + "\r\n"}, nil
 					case "root":
 						return workspace.Result{Stdout: root + "\r\n"}, nil
-					case "write":
-						if tc.name == "invalid worktree" {
-							return workspace.Result{ExitCode: 1}, nil
-						}
-						return workspace.Result{Stdout: dir + "\r\n"}, nil
 					}
 					return workspace.Result{}, errors.New("unexpected safety check")
 				}
@@ -112,7 +118,17 @@ func (*agyTestRunner) StreamsInput() bool { return true }
 
 func (runner *agyTestRunner) Run(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 	if command.Executable == "bash" {
-		if mode := command.Args[len(command.Args)-1]; mode == "write" || mode == "root" {
+		if command.Args[2] == "aha2-git-metadata" {
+			common := command.Args[3] + "/.git"
+			admin := common
+			marker := "-"
+			if command.Dir != command.Args[3] {
+				admin = common + "/worktrees/task"
+				marker = "Zml4dHVyZQ=="
+			}
+			return workspace.Result{Stdout: strings.Join([]string{command.Dir, admin, common, marker}, "\n") + "\n"}, nil
+		}
+		if command.Args[len(command.Args)-1] == "root" {
 			return workspace.Result{Stdout: command.Dir + "\n"}, nil
 		}
 		runner.scans++
@@ -444,7 +460,7 @@ func TestAgyACPToolOnlyEndTurn(t *testing.T) {
 		}}
 		var events []Event
 		result, err := (Agy{}).Execute(context.Background(), Request{
-			Runner: runner, WorkDir: "/task", AgyWorkspaceRoot: "/task",
+			Runner: runner, WorkDir: "/task", AgyWorkspaceRoot: "/workspace",
 			Filesystem: "workspace-write", Approval: "never",
 		}, func(event Event) {
 			events = append(events, event)

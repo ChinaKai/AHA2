@@ -104,6 +104,7 @@ def line_ending_args(env, git_dir):
     try:
         data, status, truncated = run_git_command(
             ["git", "--no-pager", "--git-dir=" + git_dir, "--work-tree=.",
+             "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
              "config", "--includes", "--null", "--get-regexp", r"^core\.(autocrlf|eol)$"],
             config_env, 4096, timeout=0.5,
         )
@@ -147,7 +148,8 @@ def run_git(req, git_dir):
     line_endings = line_ending_args(env, git_dir) if req.get("read_line_endings") else []
     try:
         data, status, truncated = run_git_command(
-            ["git", *line_endings, "--git-dir=" + git_dir, "-c", "core.hooksPath=" + os.devnull, *req["args"]],
+            ["git", *line_endings, "--git-dir=" + git_dir, "-c", "core.fsmonitor=false",
+             "-c", "core.hooksPath=" + os.devnull, *req["args"]],
             isolated_git_environment(env), req["limit"], timeout=timeout,
         )
         return {"data": encode(data), "exit": status, "truncated": truncated}

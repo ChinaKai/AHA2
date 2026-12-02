@@ -98,6 +98,9 @@ func TestAgyExecuteWritePermissions(t *testing.T) {
 		{name: "task_read_only", filesystem: "danger-full-access", approval: "auto", target: inside, taskReadOnly: true, wantMode: "plan"},
 		{name: "scoped_edit_request_inside", filesystem: "workspace-write", approval: "never", target: inside, worktree: worktree, wantMode: "accept-edits"},
 		{name: "scoped_edit_request_outside", filesystem: "workspace-write", approval: "auto", target: outside, wantMode: "accept-edits"},
+		{name: "plan_mcp", filesystem: "read-only", approval: "never", toolName: "mcp_aha2-pet_tool-with-hyphens", kind: "other", wantMode: "plan", wantAllow: true},
+		{name: "plan_other_native", filesystem: "read-only", approval: "never", toolName: "native_tool", kind: "other", wantMode: "plan"},
+		{name: "scoped_other_native", filesystem: "workspace-write", approval: "never", toolName: "native_tool", kind: "other", wantMode: "accept-edits"},
 		{name: "scoped_mcp", filesystem: "workspace-write", approval: "never", toolName: "mcp_aha2-pet_tool-with-hyphens", kind: "other", wantMode: "accept-edits", wantAllow: true},
 		{name: "scoped_unknown_kind", filesystem: "workspace-write", approval: "never", toolName: "future_tool", kind: "future-kind", wantMode: "accept-edits"},
 		{name: "full_edit_file", filesystem: "danger-full-access", approval: "auto", toolName: "edit_file", target: outside, wantMode: "default", wantAllow: true},
@@ -176,9 +179,12 @@ func TestAgyExecuteWritePermissions(t *testing.T) {
 			if tc.workspaceRoot != "" {
 				request.Workspace.RootPath = tc.workspaceRoot
 			}
-			if tc.worktree != "" {
+			if tc.filesystem == "workspace-write" {
 				request.Task.Isolation = "worktree"
-				request.Task.TaskWorkspacePath = tc.worktree
+				request.Task.TaskWorkspacePath = worktree
+				if tc.worktree != "" {
+					request.Task.TaskWorkspacePath = tc.worktree
+				}
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()

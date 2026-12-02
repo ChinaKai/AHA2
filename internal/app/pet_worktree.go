@@ -94,13 +94,15 @@ func (s *Service) PetFinalizeTaskWorktree(ctx context.Context, taskID string) (P
 	if sameGitPath(worktreePath, root) {
 		return PetFinalizeTaskWorktreeResult{}, fmt.Errorf("Task 没有实际创建独立 worktree（路径等于 Workspace 根目录），拒绝合并/清理")
 	}
-
 	registered, err := gitWorktreePaths(ctx, runner, root)
 	if err != nil {
 		return PetFinalizeTaskWorktreeResult{}, fmt.Errorf("读取 Workspace worktree 列表失败：%w", err)
 	}
 	if !containsGitPath(registered, worktreePath) {
 		return PetFinalizeTaskWorktreeResult{}, fmt.Errorf("worktree 未注册在 Workspace 仓库中，拒绝清理：%s", worktreePath)
+	}
+	if err := verifyTaskGitMetadata(ctx, runner, root, worktreePath); err != nil {
+		return PetFinalizeTaskWorktreeResult{}, err
 	}
 	toplevel, err := gitText(ctx, runner, worktreePath, "rev-parse", "--show-toplevel")
 	if err != nil || !sameGitPath(toplevel, worktreePath) {
@@ -261,6 +263,9 @@ func (s *Service) mergeTaskWorktree(ctx context.Context, runner workspace.Runner
 // target branch, so a worktree can never be deleted before its commits are
 // merged. Force deletion is never used.
 func verifyWorktreeSafeToRemove(ctx context.Context, runner workspace.Runner, root, worktreePath, target string) error {
+	if err := verifyTaskGitMetadata(ctx, runner, root, worktreePath); err != nil {
+		return err
+	}
 	status, err := gitWorktreeStatus(ctx, runner, worktreePath)
 	if err != nil {
 		return fmt.Errorf("删除前检查 worktree 状态失败（路径 %s）：%w", worktreePath, err)
@@ -274,6 +279,14 @@ func verifyWorktreeSafeToRemove(ctx context.Context, runner workspace.Runner, ro
 	}
 	if output, err := gitRun(ctx, runner, root, "merge-base", "--is-ancestor", head, target); err != nil {
 		return fmt.Errorf("worktree HEAD %s 尚未合入目标分支 %s，已保留：%s（%s）", head, target, worktreePath, gitErrorText(output, err))
+	}
+	return nil
+}
+
+func verifyTaskGitMetadata(ctx context.Context, runner workspace.Runner, root, worktreePath string) error {
+	metadata, err := workspace.CheckGitCheckoutMetadata(ctx, runner, root, worktreePath)
+	if err != nil || metadata.GitDir == metadata.CommonDir {
+		return fmt.Errorf("Task worktree 的 Git 元数据与 Workspace 不匹配，拒绝合并或清理")
 	}
 	return nil
 }
@@ -379,6 +392,8 @@ type longPathsGitRunner struct {
 	workspace.Runner
 }
 
+func (r longPathsGitRunner) DetectedPlatform() string { return "windows" }
+
 func (r longPathsGitRunner) Run(ctx context.Context, command workspace.Command, handler workspace.LineHandler) (workspace.Result, error) {
 	if command.Executable == "git" && len(command.Args) >= 2 && command.Args[0] == "-C" {
 		args := make([]string, 0, len(command.Args)+2)
@@ -474,7 +489,8 @@ func gitText(ctx context.Context, runner workspace.Runner, dir string, args ...s
 }
 
 func gitRun(ctx context.Context, runner workspace.Runner, dir string, args ...string) (workspace.Result, error) {
-	command := append([]string{"-C", dir}, args...)
+	command := append([]string{"-C", dir}, workspace.GitSafetyArgs(workspace.IsWindowsRunner(runner))...)
+	command = append(command, args...)
 	result, err := runner.Run(ctx, workspace.Command{
 		Executable: "git", Args: command, Timeout: 2 * time.Minute,
 	}, nil)

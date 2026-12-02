@@ -1,11 +1,13 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/ChinaKai/AHA2/internal/workspace"
@@ -42,7 +44,7 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 	git(root, "add", "tracked file")
 	git(root, "-c", "user.name=Agy Test", "-c", "user.email=agy-test@example.invalid", "commit", "-qm", "fixture")
 	request := Request{Runner: workspace.LocalRunner{}, WorkDir: root, AgyWorkspaceRoot: root}
-	if _, err := checkAgyWorkspace(ctx, request, "write"); err == nil {
+	if _, err := prepareAgyWorkspaceCheck(ctx, request, false); err == nil {
 		t.Fatal("main checkout accepted for write mode")
 	}
 
@@ -50,25 +52,25 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		git(root, "worktree", "add", "-q", "--detach", worktree)
 		request.WorkDir = worktree
-		for _, mode := range []string{"read", "write"} {
-			if _, err := checkAgyWorkspace(ctx, request, mode); err != nil {
-				t.Fatalf("worktree outside the Windows Workspace root rejected in %s mode: %v", mode, err)
+		for _, readOnly := range []bool{true, false} {
+			if _, err := prepareAgyWorkspaceCheck(ctx, request, readOnly); err != nil {
+				t.Fatalf("worktree outside the Windows Workspace root rejected, read-only=%v: %v", readOnly, err)
 			}
 		}
 		worktree = filepath.Join(root, "task")
 	}
 	git(root, "worktree", "add", "-q", "--detach", worktree)
 	request.WorkDir = worktree
-	if _, err := checkAgyWorkspace(ctx, request, "write"); err != nil {
+	if _, err := prepareAgyWorkspaceCheck(ctx, request, false); err != nil {
 		t.Fatalf("linked worktree rejected for write mode: %v", err)
 	}
 	fingerprint := func() string {
 		t.Helper()
-		value, err := checkAgyWorkspace(ctx, request, "read")
+		check, err := prepareAgyWorkspaceCheck(ctx, request, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return value
+		return check.fingerprint
 	}
 	write(worktree, "tracked file", "before")
 	write(worktree, "untracked file", "before")
@@ -95,6 +97,54 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 	if fingerprint() == staged {
 		t.Fatal("HEAD change was missed")
 	}
+
+	runner := &agyWorkspaceRecordingRunner{}
+	request.Runner = runner
+	read, err := prepareAgyWorkspaceCheck(ctx, request, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runner.gitChecks != 1 {
+		t.Fatal("the initial fingerprint did not invoke Git exactly once")
+	}
+	writable, err := prepareAgyWorkspaceCheck(ctx, request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(worktree, ".git")
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.gitChecks = 0
+	// Keep the destination valid while changing the exact marker contents.
+	write(worktree, ".git", string(bytes.TrimRight(data, "\r\n")))
+	for _, snapshot := range []agyWorkspaceSnapshot{read, writable} {
+		if err := snapshot.verify(ctx, request); err == nil || !strings.Contains(err.Error(), "Git metadata changed") {
+			t.Fatalf("changed .git marker was accepted: %v", err)
+		}
+	}
+	write(worktree, ".git", "invalid marker\n")
+	if _, err := prepareAgyWorkspaceCheck(ctx, request, true); err == nil {
+		t.Fatal("read-only Turn accepted an invalid .git marker")
+	}
+	if runner.gitChecks != 0 {
+		t.Fatal("the workspace check invoked Git after .git changed")
+	}
+}
+
+type agyWorkspaceRecordingRunner struct {
+	workspace.LocalRunner
+	gitChecks int
+}
+
+func (r *agyWorkspaceRecordingRunner) Run(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	if command.Env["AHA2_AGY_CHECK"] == "read" ||
+		(command.Executable == "bash" && len(command.Args) == 4 &&
+			command.Args[2] == "aha2-agy-workspace" && command.Args[3] == "read") {
+		r.gitChecks++
+	}
+	return r.LocalRunner.Run(ctx, command, onLine)
 }
 
 func TestAgyInplaceWorkspaceRoot(t *testing.T) {
@@ -128,8 +178,7 @@ func TestAgyInplaceWorkspaceRoot(t *testing.T) {
 		{"filesystem root", "/", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := Request{Runner: workspace.LocalRunner{}, WorkDir: tc.workDir}
-			got, err := checkAgyWorkspace(context.Background(), request, "root")
+			got, err := checkAgyWorkspaceRoot(t.Context(), workspace.LocalRunner{}, tc.workDir)
 			if got != tc.want || (err != nil) != (tc.want == "") {
 				t.Fatalf("resolved root = %q, err = %v, want %q", got, err, tc.want)
 			}

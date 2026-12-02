@@ -1,6 +1,6 @@
 # Antigravity CLI backend
 
-`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 宿主上启动 CLI，使用该用户已有的 agy 登录态和会话存储。CLI 需要由宿主用户提前安装并登录。Git 安全检查在 Unix 使用 Bash 和 Git，在 Windows 使用 PowerShell 和 Git for Windows。
+`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 宿主上启动 CLI，使用该用户已有的 agy 登录态和会话存储。CLI 需要由宿主用户提前安装并登录。Git 安全检查在 Unix 使用 Bash、Git 和 base64，在 Windows 使用 PowerShell 和 Git for Windows。
 
 bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MCP 的 `env` 写入 agy 会话库。日志参数指向 `/dev/null` 时也会发生。AHA 在每个 Turn 建一个 loopback HTTP MCP 代理。agy 收到随机路径的本地 URL，代理在内存中把注册的 headers 和 bearer 注入上游请求。
 
@@ -59,9 +59,10 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 两个可写档位都要求 approval 为 `never` 或 `auto`，缺失或其他值时回落到 `read-only`。只读 Task、只读 Workspace 和缺失 filesystem 也使用 `plan`。不支持的非空 filesystem 会报错。
 
 - 只读 Turn 要求 Git 工作区根目录。AHA 核对 HEAD、索引、tracked 内容变化及 Git 可见的 untracked 文件。检测到变化会使 Turn 失败，变更留在原地供检查。每次采样上限为 30 秒。非 Git Workspace 中的只读 Turn、Git 列为未跟踪目录的嵌套仓库，以及采样超时的大仓库，都会因无法完成指纹检查而失败。
-- `workspace-write` 启动前在 agy 宿主核验 Workspace 根及独立的 Task worktree。worktree Task 的会话目录是 Task worktree，inplace Task 的会话目录是 Workspace 根。若 inplace Task 已保存的工作目录非空，且路径清理后与 Workspace 根不一致，agy 会拒绝启动。Windows 和 Unix 都支持在 Workspace 根旁启动 linked worktree。
-- `accept-edits` 的原生编辑范围由 agy 按会话工作区判定。以根旁的 linked worktree 启动时，可以直接编辑 worktree 内的文件，返回给 AHA 的 checkout 根目录编辑请求会被拒绝。AHA 以当前 ACP 会话和请求 `kind` 作判断，路径、链接和工具内部行为依赖 agy 及宿主权限。只读 Git 指纹能发现两次检查之间留存的 Git 可见变化，覆盖范围是被检查的 Git 工作区。
-- AHA 对当前活跃会话的 `other` 请求选择单次放行，其余 `kind` 在非 full access 时拒绝。full access 进程通常跳过权限请求，收到当前活跃会话的请求时也按单次放行处理。跨会话、取消中和重复 option ID 继续受校验。
+- `workspace-write` 仅支持独立的 linked Task worktree。AHA 在 agy 宿主校验配置的 Workspace 根，工作目录设为 Task worktree。inplace 组合在启动 ACP 前拒绝，因为 `accept-edits` 可直接改写 checkout 的 `.git/config` 和 hooks。Windows 和 Unix 都支持在 Workspace 根旁启动 linked worktree。
+- agy 1.5.20 的 `accept-edits` 会自动批准会话工作区内的编辑，包括 linked worktree 根目录的 `.git` 指针。AHA 在启动前和进程退出后读取指针原始字节，核对解析结果为该 Workspace 的 `<common>/worktrees/<name>`，并核对 Git 管理目录中的反向链接。发现变更会使 Turn 失败。AHA 保留现场，后续受保护的 Git 路径会先校验指针。只读指纹在元数据校验通过后使用已核验的 Git 目录。AHA 工作区 Git 调用禁用 fsmonitor 和 hooks。
+- 这些检查覆盖 Task 根的 Git 指针及其解析结果。原生编辑的其他文件、链接解析和运行期间的操作仍由 agy 和宿主权限约束。只读 Git 指纹能发现两次检查之间留存的 Git 可见变化。
+- 非 full access 时，AHA 仅对当前活跃会话里以 `mcp_` 开头且 `kind=other` 的请求选择单次放行。full access 进程通常跳过权限请求，收到合法的当前活跃会话请求时按单次放行处理。跨会话、取消中和重复 option ID 继续受校验。
 - agy 可以调用已注册 MCP 服务器公开的工具。AHA 取消了 agy 的逐 Turn 工具硬白名单，避免 ACP 中工具扁平名称或连字符处理随版本变化时误拒。内置工具由端点校验 Turn capability 和各自的读写权限。外部 MCP 的权限粒度取决于注册范围和服务自身的授权。
 - HTTP 代理只转发本 Turn 注册的 MCP 端点。带认证的上游必须使用 HTTPS 或本机 loopback HTTP。普通 Turn 默认注入带 bearer 的 Core MCP，因此控制面的 Agent API `EffectiveURL` 必须满足同一要求。代理拒绝上游重定向，并保留 `Mcp-Session-Id` 等 MCP 传输头。agy 探测 `server/discover` 收到标准 `-32601` 后会继续发送 `initialize`。
 - SSH Workspace 通过现有 Agent API stdio 隧道访问远端 loopback。代理启动失败时 Turn 会报错。原生 Workspace 直连本机代理。带 HTTP MCP 的 WSL Workspace 需要有可用的 loopback 隧道。
@@ -79,7 +80,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 在 Windows PowerShell 中运行下面的测试。测试使用模拟 ACP 和临时 Git 仓库，无需登录 agy 或连接渠道。
 
 ```powershell
-go test ./internal/backend ./internal/workspace ./internal/execution -run 'TestAgyWindowsAdapter|TestAgyWorkspaceChecks|TestAgyInplaceWriteTurnReachesACP|TestDetectAgyDirectACP|TestDetectUsesSSHRunnerTargetPlatform|TestWindowsSSHBootstrapPreservesRawStdin' -count=1 -v
+go test ./internal/backend ./internal/workspace ./internal/execution -run 'TestAgyWindowsAdapter|TestAgyWorkspaceChecks|TestAgyInplaceWorkspaceWriteIsRejected|TestDetectAgyDirectACP|TestDetectUsesSSHRunnerTargetPlatform|TestWindowsSSHBootstrapPreservesRawStdin' -count=1 -v
 ```
 
 使用预编译的测试二进制时，在三个文件所在的目录执行：
@@ -87,7 +88,7 @@ go test ./internal/backend ./internal/workspace ./internal/execution -run 'TestA
 ```powershell
 .\backend.windows.test.exe -test.run 'TestAgyWindowsAdapter|TestAgyWorkspaceChecks' -test.count=1 -test.v
 .\workspace.windows.test.exe -test.run 'TestDetectAgyDirectACP|TestDetectUsesSSHRunnerTargetPlatform|TestWindowsSSHBootstrapPreservesRawStdin' -test.count=1 -test.v
-.\execution.windows.test.exe -test.run '^TestAgyInplaceWriteTurnReachesACP$' -test.count=1 -test.v
+.\execution.windows.test.exe -test.run '^TestAgyInplaceWorkspaceWriteIsRejected$' -test.count=1 -test.v
 ```
 
 1. 用运行 AHA 的同一个 Windows 用户执行 `Get-Command agy` 和 `agy --version`。把一个有初始提交的临时 Git 仓库加为本地原生 Workspace，刷新状态，核对 agy 版本、模型列表和 CLI 当前模型。
@@ -114,14 +115,14 @@ AHA2_TEST_AGY=1 go test ./internal/workspace -run '^TestDetectAgyReal$' -count=1
 AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^proxy_resume_cancel$' -count=1 -v
 ```
 
-同一测试验证 `workspace-write` 的 worktree 内编辑、越界写入和需审批的命令被拒、`danger-full-access` 的根外编辑，以及 `plan` 下文件保持原样。部分用例也检查静默 `end_turn` 的工具摘要及成功判定。
+同一测试验证 `workspace-write` 的 worktree 内编辑、越界写入和需审批的命令被拒、`danger-full-access` 的根外编辑，以及 `plan` 下文件保持原样。Git 元数据用例验证 worktree 指针发生变化后 Turn 失败，并确认 inplace + workspace-write 在 ACP 启动前被拒。部分用例也检查静默 `end_turn` 的工具摘要及成功判定。
 
 ```bash
-AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^(worktree_inside_edit|outside_write_rejected|full_access_outside_workspace|read_only_no_write|inplace_write|tool_only_end)$' -count=1 -v
+AHA2_TEST_AGY=1 go test ./internal/execution -run '^TestAgyRealACP$/^(worktree_inside_edit|outside_write_rejected|full_access_outside_workspace|read_only_no_write|git_marker_edit_fails_turn|inplace_git_config_blocked|tool_only_end)$' -count=1 -v
 ```
 
-设置 `AHA2_TEST_AGY_SSH=1` 可在同一台宿主上用临时 OpenSSH daemon 和测试密钥验证真实 agy 经 SSH runner 在两种 Task 隔离模式下执行原生写入。worktree 用例还覆盖 Node stdio MCP 隧道。测试需要 `sshd`、`ssh-keygen`、Node 和可启动测试 daemon 的用户权限。
+设置 `AHA2_TEST_AGY_SSH=1` 可在同一台宿主上用临时 OpenSSH daemon 和测试密钥验证真实 agy 经 SSH runner 在两个可写权限档位下执行原生写入。full access 用例还覆盖 Node stdio MCP 隧道。测试需要 `sshd`、`ssh-keygen`、Node 和可启动测试 daemon 的用户权限。
 
 ```bash
-AHA2_TEST_AGY=1 AHA2_TEST_AGY_SSH=1 go test ./internal/execution -run '^TestAgyRealACP$/^ssh_(worktree_full_access|inplace_write)$' -count=1 -v
+AHA2_TEST_AGY=1 AHA2_TEST_AGY_SSH=1 go test ./internal/execution -run '^TestAgyRealACP$/^ssh_worktree_(full_access|write)$' -count=1 -v
 ```

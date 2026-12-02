@@ -98,6 +98,7 @@ func agyMCPRegistrations(ctx context.Context, request Request) ([]any, *agyMCPPr
 type agyPermissionRequest struct {
 	SessionID string `json:"sessionId"`
 	ToolCall  struct {
+		Name string `json:"name"`
 		Kind string `json:"kind"`
 	} `json:"toolCall"`
 	Options []struct {
@@ -113,7 +114,8 @@ func (turn *agyTurn) handlePermission(ctx context.Context, message agyWireMessag
 	// agy authorizes in-scope edits itself in accept-edits mode. For
 	// requests that reach AHA, registered MCP endpoints enforce their own
 	// capabilities and native edits or commands require full access.
-	allow := valid && (turn.fullAccess || params.ToolCall.Kind == "other")
+	allow := valid && (turn.fullAccess ||
+		(params.ToolCall.Kind == "other" && strings.HasPrefix(params.ToolCall.Name, "mcp_")))
 	ids := make(map[string]int, len(params.Options))
 	for _, option := range params.Options {
 		ids[option.ID]++

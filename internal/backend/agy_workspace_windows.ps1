@@ -47,7 +47,7 @@ function Inspect-Path([string]$full) {
 function Read-Git([string]$arguments, [switch]$Digest) {
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $git
-    $info.Arguments = '-c core.fsmonitor=false ' + $arguments
+    $info.Arguments = '-c core.fsmonitor=false -c core.hooksPath=NUL -c diff.autoRefreshIndex=false ' + $arguments
     $info.WorkingDirectory = $directory
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
@@ -71,33 +71,19 @@ function Read-Git([string]$arguments, [switch]$Digest) {
 try {
     $mode = $env:AHA2_AGY_CHECK
     $directory = Normalize-Path $env:AHA2_AGY_CHECK_DIR ''
-    $root = Normalize-Path $env:AHA2_AGY_CHECK_ROOT ''
     if (!(Test-Path -LiteralPath $directory -PathType Container)) { throw 'Working directory is missing' }
-    if (!(Test-Path -LiteralPath $root -PathType Container)) { throw 'Workspace is missing' }
     $null = Inspect-Path $directory
-    $null = Inspect-Path $root
     if ($mode -eq 'root') {
-        if (![string]::Equals($directory, $root, [StringComparison]::Ordinal)) { throw 'Expected the Workspace root' }
-        [Console]::Out.WriteLine($root)
+        [Console]::Out.WriteLine($directory)
         exit 0
     }
 
-    foreach ($name in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE')) {
-        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
-    }
+    if ($mode -ne 'read') { throw 'Unknown workspace check' }
+    [Environment]::SetEnvironmentVariable('GIT_INDEX_FILE', $null, 'Process')
     $env:GIT_OPTIONAL_LOCKS = '0'
     $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
     if ($utf8.GetString((Read-Git 'rev-parse --is-inside-work-tree')).Trim() -ne 'true' -or
         $utf8.GetString((Read-Git 'rev-parse --show-prefix')).TrimEnd("`r", "`n") -ne '') { throw 'Expected a Git worktree root' }
-    if ($mode -eq 'write') {
-        $gitDir = $utf8.GetString((Read-Git 'rev-parse --absolute-git-dir')).TrimEnd("`r", "`n")
-        $commonDir = $utf8.GetString((Read-Git 'rev-parse --path-format=absolute --git-common-dir')).TrimEnd("`r", "`n")
-        if ($gitDir.Replace('/', '\') -eq $commonDir.Replace('/', '\')) { throw 'Expected a linked worktree' }
-        [Console]::Out.WriteLine($directory)
-        exit 0
-    }
-    if ($mode -ne 'read') { throw 'Unknown workspace check' }
-
     $sha = [Security.Cryptography.SHA256]::Create()
     $manifest = New-Object IO.MemoryStream
     try {

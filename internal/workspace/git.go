@@ -32,8 +32,9 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 	if taskBranch == "" {
 		taskBranch = "aha/" + taskID
 	}
+	gitArgs := append([]string{"-C", item.RootPath}, GitSafetyArgs(IsWindowsWorkspace(item) || IsWindowsRunner(runner))...)
 	gitCheck, err := runner.Run(ctx, Command{
-		Executable: "git", Args: []string{"-C", item.RootPath, "rev-parse", "--show-toplevel"},
+		Executable: "git", Args: append(gitArgs, "rev-parse", "--show-toplevel"),
 		Timeout: 20 * time.Second,
 	}, nil)
 	if err != nil || gitCheck.ExitCode != 0 || !sameWorkspaceRoot(item, strings.TrimSpace(gitCheck.Stdout)) {
@@ -41,7 +42,7 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 	}
 	baseRef := targetBranch
 	base, err := runner.Run(ctx, Command{
-		Executable: "git", Args: []string{"-C", item.RootPath, "rev-parse", baseRef},
+		Executable: "git", Args: append(gitArgs, "rev-parse", baseRef),
 		Timeout: 20 * time.Second,
 	}, nil)
 	if err != nil || base.ExitCode != 0 {
@@ -50,7 +51,7 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 			// branch is "master" while the dialog defaults to "main"). Fall
 			// back to the current checkout so the task can still be created.
 			head, headErr := runner.Run(ctx, Command{
-				Executable: "git", Args: []string{"-C", item.RootPath, "rev-parse", "HEAD"},
+				Executable: "git", Args: append(gitArgs, "rev-parse", "HEAD"),
 				Timeout: 20 * time.Second,
 			}, nil)
 			if headErr == nil && head.ExitCode == 0 {
@@ -69,7 +70,7 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 	resolvedTarget := baseRef
 	if resolvedTarget == "HEAD" {
 		if branchName, branchErr := runner.Run(ctx, Command{
-			Executable: "git", Args: []string{"-C", item.RootPath, "symbolic-ref", "--short", "HEAD"},
+			Executable: "git", Args: append(gitArgs, "symbolic-ref", "--short", "HEAD"),
 			Timeout: 20 * time.Second,
 		}, nil); branchErr == nil && branchName.ExitCode == 0 {
 			resolvedTarget = strings.TrimSpace(branchName.Stdout)
@@ -90,10 +91,10 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 		return PreparedTaskWorkspace{}, fmt.Errorf("create worktree parent: %w", err)
 	}
 	branchExists, _ := runner.Run(ctx, Command{
-		Executable: "git", Args: []string{"-C", item.RootPath, "show-ref", "--verify", "--quiet", "refs/heads/" + taskBranch},
+		Executable: "git", Args: append(gitArgs, "show-ref", "--verify", "--quiet", "refs/heads/"+taskBranch),
 		Timeout: 20 * time.Second,
 	}, nil)
-	args := []string{"-C", item.RootPath, "worktree", "add"}
+	args := append(gitArgs, "worktree", "add")
 	if branchExists.ExitCode == 0 {
 		args = append(args, worktree, taskBranch)
 	} else {

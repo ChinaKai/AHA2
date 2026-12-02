@@ -3,9 +3,6 @@ package backend
 import (
 	"context"
 	_ "embed"
-	"encoding/hex"
-	"errors"
-	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/workspace"
@@ -16,32 +13,14 @@ var agyWindowsWorkspaceScript string
 
 var agyWindowsWorkspaceArgs = workspace.PowerShellScriptArgs(agyWindowsWorkspaceScript)
 
-func checkAgyWindowsWorkspace(ctx context.Context, request Request, mode string) (string, error) {
-	result, err := request.Runner.Run(ctx, workspace.Command{
-		Executable: "powershell.exe", Args: agyWindowsWorkspaceArgs, Dir: request.WorkDir,
-		Env: map[string]string{"AHA2_AGY_CHECK": mode, "AHA2_AGY_CHECK_ROOT": request.AgyWorkspaceRoot,
-			"AHA2_AGY_CHECK_DIR": request.WorkDir},
+func runAgyWindowsWorkspaceCheck(ctx context.Context, runner workspace.Runner, dir, mode string, env map[string]string) (workspace.Result, error) {
+	if env == nil {
+		env = make(map[string]string)
+	}
+	env["AHA2_AGY_CHECK"] = mode
+	env["AHA2_AGY_CHECK_DIR"] = dir
+	return runner.Run(ctx, workspace.Command{
+		Executable: "powershell.exe", Args: agyWindowsWorkspaceArgs, Dir: dir, Env: env,
 		Timeout: 30 * time.Second, OutputLimit: 8192, KillTree: true,
 	}, nil)
-	if ctx.Err() != nil {
-		return "", context.Cause(ctx)
-	}
-	value := strings.TrimSuffix(strings.TrimSuffix(result.Stdout, "\n"), "\r")
-	if err == nil && result.ExitCode == 0 {
-		if mode == "read" {
-			if _, err := hex.DecodeString(value); err == nil && len(value) == 64 {
-				return value, nil
-			}
-		} else if value != "" && !strings.ContainsAny(value, "\x00\r\n\uFFFD") {
-			return value, nil
-		}
-	}
-	switch mode {
-	case "root":
-		return "", errors.New("agy could not resolve the Windows Workspace root")
-	case "write":
-		return "", errors.New("agy write Turns require an independent Git worktree")
-	default:
-		return "", errors.New("agy could not fingerprint the read-only Git workspace")
-	}
 }

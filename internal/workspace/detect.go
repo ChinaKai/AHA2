@@ -173,8 +173,9 @@ func probeWorkspaceAccess(ctx context.Context, item domain.Workspace, runner Run
 // probeGit returns true when Git itself failed to execute. A normal non-Git
 // folder is a valid workspace and does not degrade workspace health.
 func probeGit(ctx context.Context, runner Runner, item *domain.Workspace) bool {
+	gitArgs := append([]string{"-C", item.RootPath}, GitSafetyArgs(IsWindowsWorkspace(*item) || IsWindowsRunner(runner))...)
 	result, err := runDetectionCommand(ctx, *item, runner, Command{
-		Executable: "git", Args: []string{"-C", item.RootPath, "rev-parse", "--show-toplevel"}, Timeout: 15 * time.Second,
+		Executable: "git", Args: append(gitArgs, "rev-parse", "--show-toplevel"), Timeout: 15 * time.Second,
 	})
 	item.Repository["is_git"] = false
 	if err == nil && result.ExitCode == 0 {
@@ -188,7 +189,7 @@ func probeGit(ctx context.Context, runner Runner, item *domain.Workspace) bool {
 		item.Repository["status"] = probeReady
 		item.Repository["root"] = root
 		branchResult, branchErr := runDetectionCommand(ctx, *item, runner, Command{
-			Executable: "git", Args: []string{"-C", item.RootPath, "branch", "--show-current"}, Timeout: 15 * time.Second,
+			Executable: "git", Args: append(gitArgs, "branch", "--show-current"), Timeout: 15 * time.Second,
 		})
 		if branchErr == nil && branchResult.ExitCode == 0 {
 			item.Repository["branch"] = strings.TrimSpace(branchResult.Stdout)

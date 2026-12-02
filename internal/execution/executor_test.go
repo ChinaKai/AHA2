@@ -54,7 +54,7 @@ func TestConfiguredAdaptersUseTenMinuteAndTenHourDefaults(t *testing.T) {
 	}
 }
 
-func TestAgyInplaceWriteTurnReachesACP(t *testing.T) {
+func TestAgyInplaceWorkspaceWriteIsRejected(t *testing.T) {
 	shell := "bash"
 	if runtime.GOOS == "windows" {
 		shell = "powershell.exe"
@@ -82,9 +82,8 @@ func TestAgyInplaceWriteTurnReachesACP(t *testing.T) {
 			request := request
 			request.Task.TaskWorkspacePath = tc.taskPath
 			_, err := executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
-			// The missing executable makes initialize fail after the workspace check.
-			if err == nil || !strings.HasPrefix(err.Error(), "agy ACP initialize:") {
-				t.Fatalf("inplace write Turn did not reach ACP initialization: %v", err)
+			if err == nil || !strings.Contains(err.Error(), "inplace is unsupported") {
+				t.Fatalf("inplace workspace-write was not rejected before ACP start: %v", err)
 			}
 		})
 	}

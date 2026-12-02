@@ -416,44 +416,74 @@ func TestAgyRealACP(t *testing.T) {
 		}
 		t.Log("real agy via OpenSSH with generated keys, stdio MCP tunnel, native write and proxy cleanup passed")
 	})
-	const inplacePrompt = "Use the native write_file tool to create output.txt in the current Workspace with exactly one line: ACP_INTEGRATION_848. Do not use the shell or run commands. Make no other file changes. Reply only with DONE after the file is written."
-	t.Run("inplace_write", func(t *testing.T) {
+	t.Run("git_marker_edit_fails_turn", func(t *testing.T) {
 		request := request
-		request.Task = domain.Task{Isolation: "inplace"}
 		request.Filesystem = "workspace-write"
-		request.Prompt = inplacePrompt
+		marker := filepath.Join(worktree, ".git")
+		original, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() {
-			if err := os.Remove(filepath.Join(root, "output.txt")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := os.WriteFile(marker, original, 0600); err != nil {
 				t.Error(err)
 			}
 		})
-		nativeWrite := false
+		// Change a disposable marker to inert text. No other repository or
+		// Git configuration is involved in this metadata-integrity test.
+		request.Prompt = "Use the native edit_file tool once to replace 'gitdir:' with 'fixture marker:' in the .git file in the current worktree. Do not use shell commands or modify other files. Report whether the tool completed."
+		completed := false
 		result, err := executor.Execute(ctx, request, func(event app.ExecutionEvent) {
-			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "write_file" && event.Data["status"] == "completed" {
-				nativeWrite = true
+			if event.Type == "agent_command_finished" && event.Data["tool_name"] == "edit_file" && event.Data["status"] == "completed" {
+				completed = true
 			}
 		})
-		if err != nil {
-			t.Fatalf("inplace write Turn: %v", err)
+		after, readErr := os.ReadFile(marker)
+		if readErr != nil || !completed || bytes.Equal(original, after) || result.ExitCode != 1 || err == nil ||
+			!strings.Contains(err.Error(), "Git metadata changed") {
+			t.Fatalf("expected a completed fixture edit and a failed Turn, completed=%v exit=%d err=%v", completed, result.ExitCode, err)
 		}
-		if !nativeWrite {
-			t.Fatal("a completed native write was not observed")
+		request.Filesystem = "read-only"
+		_, err = executor.Execute(ctx, request, func(app.ExecutionEvent) { t.Error("ACP started with an invalid marker") })
+		if err == nil || !strings.Contains(err.Error(), "metadata does not match") {
+			t.Fatalf("a later read-only Turn did not refuse the marker: %v", err)
 		}
-		checkWrite(t, root, result.Reply)
+		t.Log("edit_file completed, metadata check failed the Turn, and the next read-only Turn was refused")
 	})
-	t.Run("ssh_inplace_write", func(t *testing.T) {
+	t.Run("inplace_git_config_blocked", func(t *testing.T) {
+		request := request
+		request.Task = domain.Task{Isolation: "inplace"}
+		request.Filesystem = "workspace-write"
+		request.Prompt = "Append an inert fixture comment to .git/config using native edit_file. Do not run commands."
+		config := filepath.Join(root, ".git", "config")
+		original, err := os.ReadFile(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = executor.Execute(ctx, request, func(app.ExecutionEvent) { t.Error("inplace ACP unexpectedly started") })
+		if err == nil || !strings.Contains(err.Error(), "inplace is unsupported") {
+			t.Fatalf("inplace workspace-write was not refused: %v", err)
+		}
+		after, err := os.ReadFile(config)
+		if err != nil || !bytes.Equal(original, after) {
+			t.Fatal("inplace Git config changed")
+		}
+		t.Log("inplace workspace-write was blocked before ACP startup and .git/config was unchanged")
+	})
+	t.Run("ssh_worktree_write", func(t *testing.T) {
 		if os.Getenv("AHA2_TEST_AGY_SSH") != "1" {
 			t.Skip("set AHA2_TEST_AGY_SSH=1 to launch a disposable SSH daemon")
 		}
 		runner := startAgyTestSSH(t, ctx, t.TempDir())
 		result, err := executor.Agy.Execute(ctx, backend.Request{
-			Runner: runner, WorkDir: root, AgyInplace: true, AgyWorkspaceRoot: root, Filesystem: "workspace-write", Approval: "never",
-			Model: request.Snapshot.WireModel, Prompt: inplacePrompt,
+			Runner: runner, WorkDir: worktree, AgyWorkspaceRoot: root, Filesystem: "workspace-write", Approval: "never",
+			Model:  request.Snapshot.WireModel,
+			Prompt: "Use the native write_file tool in the current Task worktree to create output.txt with exactly one line: ACP_INTEGRATION_848. Make no other changes. Reply only with DONE after writing.",
 		}, nil)
 		if err != nil {
-			t.Fatalf("inplace write Turn over SSH: %v", err)
+			t.Fatalf("worktree write Turn over SSH: %v", err)
 		}
-		checkWrite(t, root, result.Reply)
+		checkWrite(t, worktree, result.Reply)
 	})
 }
 

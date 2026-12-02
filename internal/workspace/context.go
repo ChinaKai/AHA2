@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -400,9 +401,15 @@ func isContextMaterializationRoot(root string) bool {
 }
 
 func ensureContextIgnored(ctx context.Context, item domain.Workspace, workDir string) error {
+	// Linked worktrees share the Workspace's info/exclude. Consult the
+	// configured checkout instead of discovering Git metadata in the Task.
 	if item.Transport == "native" {
+		if item.RootPath != "" {
+			workDir = item.RootPath
+		}
 		err := func() error {
-			output, err := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--git-path", "info/exclude").Output()
+			args := append([]string{"-C", workDir}, GitSafetyArgs(runtime.GOOS == "windows")...)
+			output, err := exec.CommandContext(ctx, "git", append(args, "rev-parse", "--git-path", "info/exclude")...).Output()
 			if err != nil {
 				return nil
 			}
@@ -435,11 +442,15 @@ func ensureContextIgnored(ctx context.Context, item domain.Workspace, workDir st
 
 func ensureRemoteContextIgnored(ctx context.Context, item domain.Workspace, workDir string, runner Runner) error {
 	err := func() error {
+		if item.RootPath != "" {
+			workDir = item.RootPath
+		}
 		workDir = path.Clean(strings.ReplaceAll(workDir, "\\", "/"))
+		args := append([]string{"-C", workDir}, GitSafetyArgs(IsWindowsWorkspace(item) || IsWindowsRunner(runner))...)
 		runner = retryRemoteContextRunner(item, runner)
 		gitPath, err := runner.Run(ctx, Command{
 			Executable: "git",
-			Args:       []string{"-C", workDir, "rev-parse", "--git-path", "info/exclude"},
+			Args:       append(args, "rev-parse", "--git-path", "info/exclude"),
 			Dir:        workDir,
 			Timeout:    20 * time.Second,
 		}, nil)

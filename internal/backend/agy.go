@@ -59,38 +59,18 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		}
 	}
 
-	if mode == "plan" {
-		before, err := checkAgyWorkspace(ctx, request, "read")
+	if mode != "default" {
+		check, err := prepareAgyWorkspaceCheck(ctx, request, mode == "plan")
 		if err != nil {
 			return Result{}, err
 		}
+		request.WorkDir = check.metadata.Directory
+		// Run after RPC shutdown so agy cannot write during the final check.
 		defer func() {
-			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			after, err := checkAgyWorkspace(checkCtx, request, "read")
-			if err == nil && after != before {
-				err = errors.New("agy read-only workspace changed during the Turn")
-			}
-			if err != nil {
-				result.ExitCode = 1
-				turnErr = err
+			if err := check.verify(ctx, request); err != nil {
+				result.ExitCode, turnErr = 1, err
 			}
 		}()
-	} else if request.Filesystem == "workspace-write" {
-		rootRequest := request
-		rootRequest.WorkDir = request.AgyWorkspaceRoot
-		root, err := checkAgyWorkspace(ctx, rootRequest, "root")
-		if err != nil {
-			return Result{}, err
-		}
-		if request.AgyInplace {
-			request.WorkDir = root
-		} else {
-			request.WorkDir, err = checkAgyWorkspace(ctx, request, "write")
-			if err != nil {
-				return Result{}, err
-			}
-		}
 	}
 
 	servers, proxy, err := agyMCPRegistrations(ctx, request)
