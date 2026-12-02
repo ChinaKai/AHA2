@@ -34,12 +34,12 @@ func TestPetDomainRuntimeUsesCurrentBindingsPermissionsAndMode(t *testing.T) {
 	if hasMCPServer(servers, collabMCPName) {
 		t.Fatal("single pet received collaboration tools")
 	}
-	if len(mcpDomainTools(allowed, hardwareMCPName)) != 7 || len(mcpDomainTools(allowed, coreMCPName)) != 7 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
+	if len(mcpDomainTools(allowed, hardwareMCPName)) != 7 || len(mcpDomainTools(allowed, coreMCPName)) != 8 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
 		t.Fatalf("unexpected tools: %v", allowed)
 	}
 	for _, name := range mcpDomainTools(allowed, coreMCPName) {
-		if name == "mcp__aha2_core__task_message" {
-			t.Fatal("peer tool widened pet management")
+		if name == "mcp__aha2_core__task_message" || name == "mcp__aha2_core__attachment_upload" {
+			t.Fatalf("ordinary Task tool widened pet management: %s", name)
 		}
 	}
 	set(true, false)

@@ -4,13 +4,19 @@
 
 ## 上传与绑定
 
-上传新文件前，在允许的 Task 工作区内准备好实际文件。
+先在当前 Task 工作区准备好文件。可写普通 Task 的 Main 在 Codex、Claude、agy 中使用同一个上传工具。
 
-1. 使用 `POST /api/v1/agent/turn/attachments` 以 multipart/form-data 上传文件，包含一个 `file` 字段。
+1. 调用 `aha2_core.attachment_upload`，传入工作区相对路径 `path`，例如 `{"path":"output/report.pdf"}`。路径用正斜杠。runner 在执行主机上流式读取 1 字节到 200 MiB 的普通文件，拒绝符号链接、硬链接、`.git` 和 `.aha2-worktrees`。`.aha2-context` 里可以上传当前 Agent 的 scratch 文件。
 2. 验证成功并读取返回的 `attachment.id`。
-3. 使用 `POST /api/v1/agent/turn/messages` 发布消息，把该 ID 放进 `attachment_ids`，并验证成功。
+3. 发到 Web 时，调用 `aha2_core.attachment_bind`，把 ID 放进 `attachment_ids`，可附带 `message`。确认绑定成功。
 
 仅上传不会发布消息；生成的预览、描述、Markdown 和本地路径都不是附件。
+
+支持本机 Unix 和 Windows、WSL，以及 POSIX SSH。WSL 和 POSIX SSH 的执行主机需要 Python 3。Windows SSH 暂不支持工作区流式上传，工具会返回 `attachment_workspace_unsupported`。
+
+MCP 上传的传输时限为 2 分钟。即使文件在 200 MiB 以内，链路太慢也可能超时并返回 `attachment_transfer_interrupted`。如果可以减小文件，缩小后重试。否则，如实报告上传失败。
+
+{{if .AgentAPIURL}}如果 MCP 上传不可用，已有 HTTP Agent API 访问权限的客户端可以用 `POST /api/v1/agent/turn/attachments` 上传 multipart/form-data，包含一个 `file` 字段。单文件上限同样是 200 MiB。发送消息时，把返回的附件 ID 放进 `attachment_ids`。HTTP 客户端也可继续用 `POST /api/v1/agent/turn/messages` 发消息。{{else}}当前 Turn 通过 MCP 上传。如果工作区上传不可用，如实报告上传失败。{{end}}
 
 ## 发给另一个 Task
 
@@ -29,4 +35,4 @@
 
 ## 渠道附件
 
-渠道附件随最终回复发送，而不是作为群组进度更新。附件 ID 必须来自本 Turn 的 Task 附件上传 API；文本和原生图片/文件投递按顺序执行，并共享同一个幂等请求。
+回复已绑定的渠道时，把本 Task 上传得到的 ID 放进 `aha2_channel.channel_reply` 的 `attachment_ids`，随最终回复发出。文本和渠道原生图片、文件按顺序投递，共用同一个幂等请求。

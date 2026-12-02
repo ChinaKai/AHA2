@@ -1,11 +1,14 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +100,40 @@ func countBlobFiles(t *testing.T, dataDir string) int {
 		t.Fatal(err)
 	}
 	return count
+}
+
+type interruptedAttachmentUpload struct{}
+
+func (interruptedAttachmentUpload) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestAgentAttachmentUploadFailureLeavesNoDraftOrBlob(t *testing.T) {
+	ctx := t.Context()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	taskID := attachmentTestTask(t, database)
+	for _, tc := range []struct {
+		name string
+		data io.Reader
+		err  error
+	}{
+		{"empty", strings.NewReader(""), ErrInvalidAttachmentSize},
+		{"interrupted after staging began", io.MultiReader(bytes.NewReader(bytes.Repeat([]byte("image"), 2000)), interruptedAttachmentUpload{}), io.ErrUnexpectedEOF},
+		{"complete stream after Turn ended", strings.NewReader("fixture content"), ErrAttachmentTurnInactive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := database.CreateAgentAttachmentUpload(ctx, taskID, "inactive-turn", "report.bin", tc.data, time.Now())
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("upload err=%v, want %v", err, tc.err)
+			}
+			drafts, err := database.ListTaskAttachmentsIncludingDrafts(ctx, taskID)
+			if err != nil || len(drafts) != 0 || countBlobFiles(t, database.DataDir()) != 0 {
+				t.Fatalf("failed upload left attachment data: drafts=%+v err=%v", drafts, err)
+			}
+		})
+	}
 }
 
 func TestCloneAttachmentKeepsSourceAndReusesBlob(t *testing.T) {

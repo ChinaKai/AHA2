@@ -4,8 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"regexp"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -48,21 +52,54 @@ func (s *Service) MaterializeAgentAttachment(ctx context.Context, call AgentCall
 		return AgentAttachmentMaterialization{ScratchAttachment: workspace.ScratchAttachment{Size: info.Size()}}, workspace.ErrScratchAttachmentTooLarge
 	}
 
-	boundWorkspace, err := s.store.Workspace(ctx, call.Task.WorkspaceID)
+	boundWorkspace, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
 	if err != nil {
 		return AgentAttachmentMaterialization{}, workspace.ErrScratchAttachmentDestination
+	}
+	result, err := workspace.MaterializeScratchAttachment(ctx, boundWorkspace, workDir, call.Task.ID, call.Turn.AgentID, file, item.Size, item.SHA256, limit)
+	return AgentAttachmentMaterialization{ScratchAttachment: result, MediaType: item.MediaType}, err
+}
+
+func (s *Service) UploadAgentAttachment(ctx context.Context, claims agentapi.Claims, relativePath string) (domain.Attachment, error) {
+	call, err := s.agentWriteCallContext(ctx, claims)
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	if call.Task.ID == petTaskID {
+		return domain.Attachment{}, ErrAgentCallForbidden
+	}
+	bound, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
+	if err != nil || bound.ReadOnly {
+		return domain.Attachment{}, workspace.ErrAttachmentUploadSource
+	}
+	var result domain.Attachment
+	err = workspace.StreamWorkspaceAttachment(ctx, bound, workDir, call.Task.ID, call.Turn.AgentID, relativePath, store.MaxAttachmentBytes,
+		func(ctx context.Context, name string, reader io.Reader) error {
+			var err error
+			result, err = s.store.CreateAgentAttachmentUpload(ctx, call.Task.ID, call.Turn.ID, name, reader, s.now().UTC())
+			return err
+		})
+	if errors.Is(err, store.ErrAttachmentTurnInactive) {
+		err = ErrAgentTurnInactive
+	}
+	return result, err
+}
+
+func (s *Service) agentAttachmentWorkspace(ctx context.Context, task domain.Task) (domain.Workspace, string, error) {
+	boundWorkspace, err := s.store.Workspace(ctx, task.WorkspaceID)
+	if err != nil {
+		return domain.Workspace{}, "", err
 	}
 	if boundWorkspace.SSHCredentialRef != "" && s.secrets != nil {
 		password, ok := s.secrets.Get(boundWorkspace.SSHCredentialRef)
 		if !ok {
-			return AgentAttachmentMaterialization{}, workspace.ErrScratchAttachmentDestination
+			return domain.Workspace{}, "", errors.New("workspace SSH credential unavailable")
 		}
 		boundWorkspace.SSHPassword = password
 	}
-	workDir := call.Task.TaskWorkspacePath
+	workDir := task.TaskWorkspacePath
 	if workDir == "" {
 		workDir = boundWorkspace.RootPath
 	}
-	result, err := workspace.MaterializeScratchAttachment(ctx, boundWorkspace, workDir, call.Task.ID, call.Turn.AgentID, file, item.Size, item.SHA256, limit)
-	return AgentAttachmentMaterialization{ScratchAttachment: result, MediaType: item.MediaType}, err
+	return boundWorkspace, workDir, nil
 }

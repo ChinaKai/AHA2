@@ -125,6 +125,7 @@ func (s *Service) coreMCPDetail() domain.MCPServer {
 		"progress":               "上报一条进度消息；Main 专用。",
 		"task_message":           "Main 向同 Project 的另一个可写 Task 发送消息和本 Task 的附件，返回目标附件 ID，来源标记为 peer task。",
 		"attachment_bind":        "把当前 Task 已上传且未绑定的附件 ID 绑定到一条附件消息；Main 专用。",
+		"attachment_upload":      "按相对路径流式上传 Task 工作区里的文件，返回供本 Task 使用的附件 ID；可写普通 Task 的 Main 专用。",
 		"attachment_materialize": "把本 Task 附件流式保存到当前 Agent 的 scratch，只返回路径、字节数、SHA-256 和媒体类型。",
 	}
 	tools := make([]domain.MCPTool, 0, len(coreMCPReadToolNames)+len(coreMCPWriteToolNames))

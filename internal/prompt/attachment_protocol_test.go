@@ -42,7 +42,7 @@ func TestAttachmentProtocolIsRequiredAcrossTasksAndChannels(t *testing.T) {
 		{name: "group", context: map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman}},
 	}
 	for _, taskID := range []string{"task-first", "task-new"} {
-		for _, backend := range []string{"codex", "claude"} {
+		for _, backend := range []string{"codex", "claude", "agy"} {
 			for _, channel := range channels {
 				t.Run(taskID+"/"+backend+"/"+channel.name, func(t *testing.T) {
 					input := BuildInput{
@@ -52,6 +52,9 @@ func TestAttachmentProtocolIsRequiredAcrossTasksAndChannels(t *testing.T) {
 						Snapshot:       domain.RuntimeConfigSnapshot{Backend: backend},
 						AgentAPIURL:    "http://127.0.0.1:8766",
 						ChannelContext: channel.context,
+					}
+					if backend == "agy" {
+						input.AgentAPIURL = ""
 					}
 					result, err := engine.Build(ctx, input)
 					if err != nil {
@@ -72,13 +75,19 @@ func TestAttachmentProtocolIsRequiredAcrossTasksAndChannels(t *testing.T) {
 							foundAttachment = true
 							// The resident protocol only points at the file, so the
 							// procedure must survive in the File for every Task.
-							if !strings.Contains(resource.Content, "Upload alone does not publish") {
+							if !strings.Contains(resource.Content, "Upload alone does not publish") ||
+								!strings.Contains(resource.Content, "aha2_core.attachment_upload") {
 								t.Fatal("attachment instructions missing from the attachment resource")
+							}
+							for _, endpoint := range []string{"POST /api/v1/agent/turn/attachments", "POST /api/v1/agent/turn/messages"} {
+								if strings.Contains(resource.Content, endpoint) != (backend != "agy") {
+									t.Errorf("HTTP fallback for %s does not match Agent API access", backend)
+								}
 							}
 						}
 					}
-					if !foundResource {
-						t.Fatal("Task API resource missing")
+					if foundResource != (backend != "agy") {
+						t.Fatalf("Task API resource availability = %t for %s", foundResource, backend)
 					}
 					if !foundAttachment {
 						t.Fatal("Task attachment resource missing")
@@ -106,6 +115,8 @@ func TestAttachmentProtocolIncludesPublicationAndReceiptBoundaries(t *testing.T)
 	for _, required := range []string{
 		"actual file bytes", "generated previews", "POST /api/v1/agent/turn/attachments",
 		"attachment.id", "POST /api/v1/agent/turn/messages", "attachment_ids",
+		"aha2_core.attachment_upload", "aha2_core.attachment_bind", "aha2_channel.channel_reply",
+		"200 MiB", "2-minute transfer deadline", "attachment_workspace_unsupported", "attachment_transfer_interrupted",
 		"Upload alone does not publish a message", "Never reuse or guess an attachment ID from another Task",
 		"confirmed result or Owner feedback", "Group progress updates do not send attachments",
 		"not automatically mirrored to an external channel",

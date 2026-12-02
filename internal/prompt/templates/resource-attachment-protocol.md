@@ -4,13 +4,19 @@ This is the complete procedure for attaching a file to an AHA message. Read it w
 
 ## Upload and bind
 
-For a new upload, prepare the actual file bytes inside the permitted Task workspace.
+Prepare the file inside the current Task workspace. A writable ordinary Task's Main can use the same upload tool in Codex, Claude, or agy.
 
-1. Upload the file with `POST /api/v1/agent/turn/attachments` as multipart/form-data with one `file` field.
+1. Call `aha2_core.attachment_upload` with a workspace-relative `path`, for example `{"path":"output/report.pdf"}`. Use forward slashes. The runner streams a regular file of 1 byte to 200 MiB. It rejects symlinks, hard links, `.git` and `.aha2-worktrees`. Within `.aha2-context`, use this Agent's scratch for deliverables.
 2. Verify success and read the returned `attachment.id`.
-3. Publish a message with `POST /api/v1/agent/turn/messages`, including that ID in `attachment_ids`, and verify success.
+3. For Web delivery, call `aha2_core.attachment_bind` with the ID in `attachment_ids` and optional `message`. Verify success.
 
 Upload alone does not publish a message; generated previews, descriptions, Markdown, and local paths are not attachments.
+
+Supported runners are native Unix and Windows, WSL, and POSIX SSH. WSL and POSIX SSH require Python 3 on the execution host. Windows over SSH is currently unsupported and returns `attachment_workspace_unsupported`.
+
+MCP uploads have a 2-minute transfer deadline. A slow link can time out with `attachment_transfer_interrupted` even when the file is within the 200 MiB limit. If you can reduce the file size, retry with the smaller file. Otherwise, report the upload failure.
+
+{{if .AgentAPIURL}}If MCP upload is unavailable, clients already authorized to call the HTTP Agent API can use `POST /api/v1/agent/turn/attachments` as multipart/form-data with one `file` field. The 200 MiB per-file limit also applies. Use the returned ID in `attachment_ids` when sending the message. HTTP clients can still post that message via `POST /api/v1/agent/turn/messages`.{{else}}This Turn uses MCP for uploads. If workspace upload is unavailable, report the upload failure.{{end}}
 
 ## Send to another Task
 
@@ -29,4 +35,4 @@ The server gives transferred attachments new IDs in the target Task and returns 
 
 ## Channel attachments
 
-Channel attachments are sent with the final reply, not as group progress updates. Attachment IDs must come from this Turn's Task attachment upload API; text and native image/file deliveries are ordered and share the same idempotent request.
+For a bound channel reply, include this Task's uploaded IDs in `aha2_channel.channel_reply` using `attachment_ids`. Send them with the final reply. Text and native image/file deliveries are ordered and share the same idempotent request.
