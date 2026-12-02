@@ -20,7 +20,7 @@ func coreMCPNamesForTask(task domain.Task, write bool) []string {
 	}
 	result := make([]string, 0, len(names))
 	for _, name := range names {
-		if name != "task_message" {
+		if name != "task_message" && name != "attachment_upload" {
 			result = append(result, name)
 		}
 	}

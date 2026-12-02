@@ -1,12 +1,16 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +24,11 @@ const maxAttachmentNameRunes = 180
 
 // MaxAttachmentBytes is the per-file upload and cross-Task delivery limit.
 const MaxAttachmentBytes = 200 << 20
+
+var (
+	ErrInvalidAttachmentSize  = errors.New("invalid attachment size")
+	ErrAttachmentTurnInactive = errors.New("attachment upload Turn is inactive")
+)
 
 func cleanAttachmentName(value string) string {
 	value = filepath.Base(strings.TrimSpace(value))
@@ -59,55 +68,123 @@ func (s *Store) createAttachment(ctx context.Context, id, taskID, name, mediaTyp
 	if _, err := s.Task(ctx, taskID); err != nil {
 		return domain.Attachment{}, err
 	}
-	digest := sha256.Sum256(content)
-	hash := hex.EncodeToString(digest[:])
-	directory := filepath.Join(s.dataDir, "attachments", "blobs", hash[:2])
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return domain.Attachment{}, fmt.Errorf("create attachment directory: %w", err)
+	file, err := stageAttachment(bytes.NewReader(content), filepath.Join(s.dataDir, "attachments", "blobs"))
+	if err != nil {
+		return domain.Attachment{}, err
 	}
-	target := filepath.Join(directory, hash)
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		temporary, createErr := os.CreateTemp(directory, ".upload-*")
-		if createErr != nil {
-			return domain.Attachment{}, fmt.Errorf("create attachment file: %w", createErr)
-		}
-		temporaryName := temporary.Name()
-		defer os.Remove(temporaryName)
-		if chmodErr := temporary.Chmod(0o600); chmodErr != nil {
-			temporary.Close()
-			return domain.Attachment{}, chmodErr
-		}
-		if _, writeErr := temporary.Write(content); writeErr != nil {
-			temporary.Close()
-			return domain.Attachment{}, fmt.Errorf("write attachment: %w", writeErr)
-		}
-		if closeErr := temporary.Close(); closeErr != nil {
-			return domain.Attachment{}, closeErr
-		}
-		if renameErr := os.Rename(temporaryName, target); renameErr != nil {
-			if _, statErr := os.Stat(target); statErr != nil {
-				return domain.Attachment{}, fmt.Errorf("store attachment: %w", renameErr)
-			}
-		}
+	defer os.Remove(file)
+	item := domain.Attachment{ID: id, TaskID: taskID, Name: name, MediaType: mediaType, CreatedAt: now}
+	digest := sha256.Sum256(content)
+	item.SHA256, item.Size = hex.EncodeToString(digest[:]), int64(len(content))
+	return s.publishAttachment(ctx, item, "", file)
+}
+
+// CreateAgentAttachmentUpload stages and hashes the stream before publication.
+// The upload's EOF must mean that the workspace confirmed the transfer.
+func (s *Store) CreateAgentAttachmentUpload(ctx context.Context, taskID, turnID, name string, content io.Reader, now time.Time) (domain.Attachment, error) {
+	if turnID == "" {
+		return domain.Attachment{}, ErrAttachmentTurnInactive
+	}
+	source := bufio.NewReader(content)
+	header, err := source.Peek(512)
+	if err != nil && err != io.EOF {
+		return domain.Attachment{}, err
+	}
+	if len(header) == 0 {
+		return domain.Attachment{}, ErrInvalidAttachmentSize
+	}
+	mediaType := http.DetectContentType(header)
+	hash := sha256.New()
+	bounded := &io.LimitedReader{R: io.TeeReader(source, hash), N: MaxAttachmentBytes + 1}
+	file, err := stageAttachment(bounded, filepath.Join(s.dataDir, "attachments", "blobs"))
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	defer os.Remove(file)
+	if bounded.N == 0 {
+		return domain.Attachment{}, ErrInvalidAttachmentSize
 	}
 	item := domain.Attachment{
-		ID: id, TaskID: taskID, Name: cleanAttachmentName(name),
-		MediaType: strings.TrimSpace(mediaType), Size: int64(len(content)), SHA256: hash, CreatedAt: now.UTC(),
+		ID: domain.NewID("attachment"), TaskID: taskID, Name: name, MediaType: mediaType,
+		Size: MaxAttachmentBytes + 1 - bounded.N, SHA256: hex.EncodeToString(hash.Sum(nil)), CreatedAt: now,
 	}
+	return s.publishAttachment(ctx, item, turnID, file)
+}
+
+func stageAttachment(source io.Reader, directory string) (string, error) {
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(directory, ".upload-*")
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(file, source)
+	if err := errors.Join(copyErr, file.Close()); err != nil {
+		_ = os.Remove(file.Name())
+		return "", err
+	}
+	return file.Name(), nil
+}
+
+func (s *Store) publishAttachment(ctx context.Context, item domain.Attachment, turnID, stagedFile string) (domain.Attachment, error) {
+	item.Name, item.MediaType = cleanAttachmentName(item.Name), strings.TrimSpace(item.MediaType)
+	item.CreatedAt = item.CreatedAt.UTC()
 	if item.MediaType == "" {
 		item.MediaType = "application/octet-stream"
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO attachments(id,task_id,message_id,name,media_type,size_bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	defer tx.Rollback()
+	if turnID != "" {
+		var active bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM turns u JOIN tasks t ON t.id=u.task_id
+			WHERE u.id=? AND u.task_id=? AND u.agent_id='main' AND u.status IN (?,?)
+				AND t.status NOT IN (?,?,?))`, turnID, item.TaskID,
+			domain.TurnStarting, domain.TurnRunning, domain.TaskCompleted, domain.TaskFailed, domain.TaskCancelled).Scan(&active)
+		if err != nil {
+			return domain.Attachment{}, err
+		}
+		if !active {
+			return domain.Attachment{}, ErrAttachmentTurnInactive
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO attachments(id,task_id,message_id,name,media_type,size_bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
 		item.ID, item.TaskID, "", item.Name, item.MediaType, item.Size, item.SHA256, timeString(item.CreatedAt))
 	if err != nil {
 		return domain.Attachment{}, err
 	}
-	existing, err := s.Attachment(ctx, taskID, id)
+	existing, err := taskAttachment(ctx, tx, item.TaskID, item.ID)
 	if err != nil {
 		return domain.Attachment{}, err
 	}
 	if existing.SHA256 != item.SHA256 || existing.Name != item.Name || existing.MediaType != item.MediaType {
 		return domain.Attachment{}, fmt.Errorf("attachment content conflict")
+	}
+	directory := filepath.Join(s.dataDir, "attachments", "blobs", item.SHA256[:2])
+	target := filepath.Join(directory, item.SHA256)
+	installed := false
+	if _, err := os.Stat(target); os.IsNotExist(err) {
+		if err := os.MkdirAll(directory, 0o700); err != nil {
+			return domain.Attachment{}, err
+		}
+		if err := os.Rename(stagedFile, target); err != nil {
+			return domain.Attachment{}, err
+		}
+		installed = true
+	} else if err != nil {
+		return domain.Attachment{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		if installed {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			s.removeOrphanedAttachmentBlobs(cleanup, []string{item.SHA256})
+		}
+		return domain.Attachment{}, err
 	}
 	return existing, nil
 }
@@ -193,7 +270,12 @@ func (s *Store) AttachmentContent(item domain.Attachment) ([]byte, error) {
 // lookup and the insert are both scoped to taskID, so an attachment owned by
 // another Task is rejected with sql.ErrNoRows.
 func (s *Store) CloneAttachment(ctx context.Context, taskID, sourceID string, now time.Time) (domain.Attachment, error) {
-	source, err := s.Attachment(ctx, taskID, sourceID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	defer tx.Rollback()
+	source, err := taskAttachment(ctx, tx, taskID, sourceID)
 	if err != nil {
 		return domain.Attachment{}, err
 	}
@@ -209,11 +291,11 @@ func (s *Store) CloneAttachment(ctx context.Context, taskID, sourceID string, no
 		Name: source.Name, MediaType: source.MediaType, Size: source.Size,
 		SHA256: source.SHA256, CreatedAt: now.UTC(),
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO attachments(id,task_id,message_id,name,media_type,size_bytes,sha256,created_at) VALUES(?,?,'',?,?,?,?,?)`,
+	if _, err := tx.ExecContext(ctx, `INSERT INTO attachments(id,task_id,message_id,name,media_type,size_bytes,sha256,created_at) VALUES(?,?,'',?,?,?,?,?)`,
 		item.ID, item.TaskID, item.Name, item.MediaType, item.Size, item.SHA256, timeString(item.CreatedAt)); err != nil {
 		return domain.Attachment{}, err
 	}
-	return s.Attachment(ctx, taskID, item.ID)
+	return item, tx.Commit()
 }
 
 // OpenAttachmentContent opens the controlled blob for streaming. The caller
@@ -378,10 +460,6 @@ func (s *Store) DeleteDraftAttachment(ctx context.Context, taskID, id string) er
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return sql.ErrNoRows
 	}
-	var references int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256=?`, item.SHA256).Scan(&references)
-	if references == 0 && len(item.SHA256) == 64 {
-		_ = os.Remove(filepath.Join(s.dataDir, "attachments", "blobs", item.SHA256[:2], item.SHA256))
-	}
+	s.removeOrphanedAttachmentBlobs(ctx, []string{item.SHA256})
 	return nil
 }

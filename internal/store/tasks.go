@@ -767,15 +767,24 @@ func (s *Store) purgeTaskChannelReferencesTx(ctx context.Context, tx *sql.Tx, ta
 }
 
 func (s *Store) removeOrphanedAttachmentBlobs(ctx context.Context, hashes []string) {
+	if len(hashes) == 0 {
+		return
+	}
+	// Reserve the SQLite writer until unlinking is done. Publishers and
+	// transfers of the same hash cannot insert a reference after our check.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
 	seen := make(map[string]bool, len(hashes))
 	for _, hash := range hashes {
-		if seen[hash] {
+		if seen[hash] || len(hash) != 64 || strings.ContainsAny(hash, `/\`) {
 			continue
 		}
 		seen[hash] = true
 		var references int
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256=?`, hash).Scan(&references)
-		if references == 0 && len(hash) == 64 {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256=?`, hash).Scan(&references); err == nil && references == 0 {
 			_ = os.Remove(filepath.Join(s.dataDir, "attachments", "blobs", hash[:2], hash))
 		}
 	}

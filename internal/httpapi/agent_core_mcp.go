@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,10 +14,12 @@ import (
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
+	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 // agentCoreMCPMaxRequestBytes bounds one JSON-RPC request. The core MCP only
-// carries Task metadata and short messages; attachments use the upload API.
+// carries Task metadata, short messages and attachment references.
 const agentCoreMCPMaxRequestBytes int64 = 1 << 20
 
 // agentCoreMCP is the HTTP MCP facade for the Task Agent API. Every method —
@@ -344,6 +347,41 @@ func (s *Server) callAgentCoreMCPTool(writer http.ResponseWriter, request *http.
 		}
 		respondJSON(result)
 
+	case "attachment_upload":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
+			auditResult = "invalid"
+			toolError("invalid_attachment_request")
+			return
+		}
+		item, err := s.app.UploadAgentAttachment(request.Context(), claims, args.Path)
+		if err != nil {
+			auditResult = "error"
+			switch {
+			case errors.Is(err, workspace.ErrAttachmentUploadPath):
+				toolError("invalid_attachment_path")
+			case errors.Is(err, workspace.ErrAttachmentUploadSource):
+				toolError("attachment_source_unavailable")
+			case errors.Is(err, workspace.ErrAttachmentUploadSize), errors.Is(err, store.ErrInvalidAttachmentSize):
+				toolError("invalid_attachment_size")
+			case errors.Is(err, workspace.ErrAttachmentUploadUnsupported):
+				toolError("attachment_workspace_unsupported")
+			case errors.Is(err, workspace.ErrAttachmentUploadInterrupted), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF):
+				toolError("attachment_transfer_interrupted")
+			case errors.Is(err, app.ErrAgentCallForbidden), errors.Is(err, app.ErrAgentReadOnly), errors.Is(err, app.ErrAgentTurnInactive):
+				fail(err)
+			default:
+				toolError("create_attachment_failed")
+			}
+			return
+		}
+		s.audit(request, "agent.attachment.upload", "attachment", item.ID, map[string]any{
+			"task_id": call.Task.ID, "turn_id": call.Turn.ID, "media_type": item.MediaType, "size": item.Size,
+		})
+		respondJSON(map[string]any{"ok": true, "attachment": item})
+
 	case "attachment_bind":
 		var args struct {
 			AttachmentIDs []string `json:"attachment_ids"`
@@ -598,9 +636,22 @@ func coreMCPTools() []mcpTool {
 			},
 		},
 		{
+			Name: "attachment_upload",
+			Description: "Stream a non-empty regular file (up to 200 MiB) from the current Task workspace. " +
+				"Returns attachment.id and metadata for attachment_bind or channel_reply. Ordinary writable Task Main only.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string", "minLength": 1, "maxLength": workspace.MaxAttachmentUploadPath,
+						"description": "Task workspace-relative file path using forward slashes. Links are rejected."},
+				},
+				"required": []string{"path"}, "additionalProperties": false,
+			},
+		},
+		{
 			Name: "attachment_bind",
 			Description: "Bind already uploaded, unsent attachment IDs to a new attachment message in this " +
-				"Task. Main Agent only. Upload stays on the HTTP attachment API.",
+				"Task. Main Agent only.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

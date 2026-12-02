@@ -273,6 +273,7 @@ func TestCoreMCPRuntimeInjectionScopesTools(t *testing.T) {
 					got = append(got, name)
 				}
 			}
+			t.Logf("runtime core MCP allowlist: %s", strings.Join(got, ", "))
 			if len(got) != len(want) {
 				t.Fatalf("allowed core tools=%#v want=%#v", got, want)
 			}

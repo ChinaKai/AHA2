@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -254,16 +252,7 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 	if err := tx.Commit(); err != nil {
 		return domain.ChannelInstance{}, err
 	}
-	for _, hash := range hashes {
-		if len(hash) != 64 {
-			continue
-		}
-		var references int
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256=?`, hash).Scan(&references)
-		if references == 0 {
-			_ = os.Remove(filepath.Join(s.dataDir, "attachments", "blobs", hash[:2], hash))
-		}
-	}
+	s.removeOrphanedAttachmentBlobs(ctx, hashes)
 	return instance, nil
 }
 

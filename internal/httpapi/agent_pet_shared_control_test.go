@@ -333,6 +333,13 @@ func TestPetUploadsAndBindsOwnTurnAttachment(t *testing.T) {
 		t.Fatalf("pet upload status=%d", response.StatusCode)
 	}
 	url := h.server.URL + "/api/v1/agent/core/mcp"
+	status, names, _ := coreMCPToolsList(t, url, token)
+	if status != http.StatusOK || coreMCPNameIncluded(names, "attachment_upload") {
+		t.Fatalf("ordinary Task upload exposed to pet: status=%d tools=%v", status, names)
+	}
+	if call := coreMCPCallTool(t, url, token, "attachment_upload", map[string]string{"path": "pet-note.txt"}); call.Status != http.StatusForbidden {
+		t.Fatalf("ordinary Task upload accepted a pet call: %+v", call)
+	}
 	bound := coreMCPCallTool(t, url, token, "attachment_bind", map[string]any{"attachment_ids": []string{uploaded.Attachment.ID}, "message": "pet report"})
 	if bound.Status != http.StatusOK || bound.IsError || !strings.Contains(bound.Text, uploaded.Attachment.ID) {
 		t.Fatalf("pet bind=%#v", bound)
