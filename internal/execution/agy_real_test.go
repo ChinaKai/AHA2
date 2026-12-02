@@ -258,7 +258,6 @@ func TestAgyRealACP(t *testing.T) {
 		request := request
 		request.Task = domain.Task{Isolation: "inplace"}
 		request.Filesystem = "danger-full-access"
-		request.Approval = ""
 		target := filepath.Join(dir, "full-access.txt")
 		if err := os.WriteFile(target, []byte("original\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -310,7 +309,7 @@ func TestAgyRealACP(t *testing.T) {
 		}
 		beforeCalls := firstCalls.Load()
 		result, err := executor.Agy.Execute(ctx, backend.Request{
-			Runner: runner, WorkDir: sshWorktree, AgyWorkspaceRoot: root, Filesystem: "danger-full-access",
+			Runner: runner, WorkDir: sshWorktree, AgyWorkspaceRoot: root, Filesystem: "danger-full-access", Approval: "auto",
 			Model: request.Snapshot.WireModel, Environment: request.Environment,
 			MCPServers: request.MCPServers, AllowedTools: request.AllowedTools, MCPProxyExpose: expose,
 			Prompt: "First call mcp_aha2_core_inbox_wait once. Then use the native write_file tool in the current worktree to create output.txt with exactly one line: ACP_INTEGRATION_848. Do not run shell commands or modify other files. After writing, reply DONE and include the MCP tool result.",
@@ -364,7 +363,7 @@ func TestAgyRealACP(t *testing.T) {
 		}
 		runner := startAgyTestSSH(t, ctx, t.TempDir())
 		result, err := executor.Agy.Execute(ctx, backend.Request{
-			Runner: runner, WorkDir: root, AgyInplace: true, AgyWorkspaceRoot: root, Filesystem: "workspace-write",
+			Runner: runner, WorkDir: root, AgyInplace: true, AgyWorkspaceRoot: root, Filesystem: "workspace-write", Approval: "never",
 			Model: request.Snapshot.WireModel, Prompt: inplacePrompt,
 		}, nil)
 		if err != nil {

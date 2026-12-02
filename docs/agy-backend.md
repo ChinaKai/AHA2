@@ -58,7 +58,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 - SSH Workspace 通过现有 Agent API stdio 隧道访问远端 loopback。代理启动失败时 Turn 会报错。原生 Unix Workspace 直连本机代理。带 HTTP MCP 的 WSL Workspace 需要有可用的 loopback 隧道。
 - 随机 URL 在本 Turn 内具备访问对应 MCP 端点的能力。内置工具仍按 Turn capability 和各自的读写策略校验。Turn 结束或取消后代理关闭，agy 会话库中的旧 URL 随即失效。恢复会话时会重新注册本 Turn 的 URL。
 - HTTP MCP 的凭据只留在 AHA 代理侧。agy 进程不带 AHA Agent API bearer，需用已注册的 MCP 工具访问 AHA。只有 Agent Control HTTP API 提供的能力在 agy 中不可用，例如附件字节上传。带 `env` 的 stdio MCP 注册会在启动 CLI 前报错。
-- AHA 可为匹配本 Turn 许可名单的 MCP 工具和获准的原生 `write_file` 返回 `allow_once`。原生写入以有效 filesystem 为准。只读 Task、只读 Workspace 或缺失、无效的 filesystem 均不给原生写权限。仅 `workspace-write` 要求 `rawInput.Path` 与其他已提供路径字段一致，并在 agy 宿主检查路径，拒绝越界、父级穿越、符号链接、硬链接、非普通文件和 `.git` 路径。原生命令请求继续拒绝。
+- AHA 可为匹配本 Turn 许可名单的 MCP 工具和获准的原生 `write_file` 返回 `allow_once`。两个可写档位都要求 approval 为 `never` 或 `auto`，缺失或其他值时按只读运行。只读 Task、只读 Workspace 或缺失、无效的 filesystem 均不给原生写权限。仅 `workspace-write` 要求 `rawInput.Path` 与其他已提供路径字段一致，并在 agy 宿主检查路径，拒绝越界、父级穿越、符号链接、硬链接、非普通文件和 `.git` 路径。原生命令请求继续拒绝。
 - agy 会把 MCP 工具名扁平化。服务名把 `-` 归一成 `_` 后，若两个命名空间相同，或其中一个加 `_` 后是另一个的前缀，agy Turn 会在注册时失败。普通 Main Turn 默认注入的 `aha2_collab`、`aha2_core`、`aha2_knowledge`、`aha2_workspace` 互不冲突。协作方式、知识开关和工作区绑定会影响实际列表。
 - `plan` 和 `default` 都按 AHA 提供的工具许可名单放行 MCP，端点继续独立检查权限。默认绑定工作区的可写 Main Turn 可使用 `workspace_process_start` 和 `workspace_process_stop`。只读 Task、只读权限快照和只读工作区没有这两项工作区写工具。托管进程启动会检查 cwd，进程本身继承宿主权限。原生 `write_file` 的路径限制只覆盖 ACP 文件审批。已授权的 MCP 工具可在自己的服务能力范围内执行命令或产生副作用。
 - AHA 在取消或超时时先向活跃会话发送 `session/cancel`，随后关掉 stdin，需要时终止进程树。ACP 原始流和 stderr 不进入 AHA 日志。CLI 的 ACP 日志参数指向 `/dev/null`。CLI 自身仍会写运行日志和会话数据。

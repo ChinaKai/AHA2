@@ -39,7 +39,12 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	switch request.Filesystem {
 	case "read-only":
 		mode = "plan"
-	case "", "workspace-write", "danger-full-access":
+	case "workspace-write", "danger-full-access":
+		if request.Approval != "never" && request.Approval != "auto" {
+			request.Filesystem = "read-only"
+			mode = "plan"
+		}
+	case "":
 	default:
 		return Result{}, errors.New("agy ACP: unsupported filesystem policy")
 	}

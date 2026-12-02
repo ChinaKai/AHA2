@@ -138,18 +138,27 @@ func TestOfficialCodexSelectionRejectsMissingOrUnknownAccount(t *testing.T) {
 	}
 }
 
-func TestAgyFilesystemPolicy(t *testing.T) {
+func TestAgyExecutionPermissions(t *testing.T) {
 	for _, tc := range []struct{ snapshot, want string }{
 		{`{"filesystem":"danger-full-access","approval":"never"}`, "danger-full-access"},
-		{`{"filesystem":"danger-full-access"}`, "danger-full-access"},
-		{`{"filesystem":"workspace-write","approval":"unknown"}`, "workspace-write"},
+		{`{"filesystem":"danger-full-access","approval":"auto"}`, "danger-full-access"},
+		{`{"filesystem":"workspace-write","approval":"never"}`, "workspace-write"},
+		{`{"filesystem":"workspace-write","approval":"auto"}`, "workspace-write"},
+		{`{"filesystem":"danger-full-access"}`, "read-only"},
+		{`{"filesystem":"danger-full-access","approval":"on-request"}`, "read-only"},
+		{`{"filesystem":"danger-full-access","approval":"untrusted"}`, "read-only"},
+		{`{"filesystem":"workspace-write"}`, "read-only"},
+		{`{"filesystem":"workspace-write","approval":"on-request"}`, "read-only"},
+		{`{"filesystem":"workspace-write","approval":"untrusted"}`, "read-only"},
+		{`{"filesystem":"workspace-write","approval":""}`, "read-only"},
+		{`{"filesystem":"workspace-write","approval":true}`, "read-only"},
 		{`{"filesystem":"read-only","approval":"auto"}`, "read-only"},
 		{`{"approval":"auto"}`, "read-only"},
 		{`{"filesystem":"unknown","approval":"auto"}`, "read-only"},
 		{`{"filesystem":17}`, "read-only"},
 		{`{"filesystem":"danger-full-access"`, "read-only"},
 	} {
-		if got := agyFilesystemPolicy(tc.snapshot); got != tc.want {
+		if got, _ := executionPermissions("agy", tc.snapshot); got != tc.want {
 			t.Errorf("agy filesystem for %s = %q, want %q", tc.snapshot, got, tc.want)
 		}
 	}

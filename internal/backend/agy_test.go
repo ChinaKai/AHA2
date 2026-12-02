@@ -183,7 +183,7 @@ func TestAgyACPLifecycle(t *testing.T) {
 				return workspace.Result{}, nil
 			}}
 			request := Request{
-				Runner: runner, WorkDir: "/task", AgyWorkspaceRoot: "/workspace", Filesystem: filesystem, Model: wireModel,
+				Runner: runner, WorkDir: "/task", AgyWorkspaceRoot: "/workspace", Filesystem: filesystem, Approval: "never", Model: wireModel,
 				Environment: map[string]string{
 					"API_URL":              "http://127.0.0.1:8766",
 					"AHA2_AGENT_API_TOKEN": token,
