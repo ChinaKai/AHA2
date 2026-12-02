@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"strings"
@@ -93,14 +94,22 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	}
 
 	rpc := startAgyRPC(ctx, request.Runner, command)
-	defer func() {
-		if err := rpc.close(); err != nil && turnErr == nil {
-			result.ExitCode, turnErr = 1, err
-		}
-	}()
 	turn := &agyTurn{
 		rpc: rpc, emit: emit, sessionID: request.ProviderSessionID, fullAccess: fullAccess,
 	}
+	defer func() {
+		err := rpc.close(ctx, turnErr == nil)
+		if turnErr == nil && err != nil {
+			if err == errAgyShutdownTimeout {
+				log.Printf("agy ACP: process exceeded %s shutdown grace after end_turn and was cancelled", agyEndTurnGrace)
+			} else {
+				result.ExitCode, turnErr = 1, err
+			}
+		}
+		if result.Reply != "" {
+			turn.emitMessage(result.Reply, turnErr == nil)
+		}
+	}()
 	rpc.handle = turn.handleUpdate
 
 	var initialize struct {
@@ -200,8 +209,7 @@ type agyTurn struct {
 	prompting   bool
 	fullAccess  bool
 	agentToken  string
-	reply       strings.Builder
-	textTail    string
+	message     strings.Builder
 	thoughtTail string
 	activity    chan string
 	contextUsed int64
@@ -265,8 +273,8 @@ func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time
 		}
 	}
 	turn.prompting = false
-	turn.flushText()
-	result := Result{Reply: strings.TrimSpace(turn.reply.String()), ProviderSessionID: turn.sessionID}
+	turn.emitThought(turn.thoughtTail)
+	result := Result{Reply: turn.takeMessage(), ProviderSessionID: turn.sessionID}
 	if err == nil {
 		turn.emitUsage(response.Usage)
 		// agy 1.5.20 can finish with end_turn after a tool call without ever
@@ -278,7 +286,6 @@ func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time
 		if response.StopReason == "end_turn" && result.Reply == "" {
 			if summary := turn.toolActivitySummary(); summary != "" {
 				result.Reply = summary
-				turn.sendEvent("agent_message", map[string]any{"text": summary})
 				if !turn.hasCompletedTool() {
 					// The service records the error, not Result.Reply, when a
 					// Turn fails. Keep the summary visible in both places.

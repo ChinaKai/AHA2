@@ -70,7 +70,8 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 - HTTP MCP 的凭据只留在 AHA 代理侧。agy 进程不带 AHA Agent API bearer，需用已注册的 MCP 工具访问 AHA。只有 Agent Control HTTP API 提供的能力在 agy 中不可用，例如附件字节上传。带 `env` 的 stdio MCP 注册会在启动 CLI 前报错。
 - agy 会把 MCP 工具名扁平化。服务名在注册检查中按大小写和连字符归一，归一后重名或存在下划线分隔的前缀冲突会拒绝启动。实际向 ACP 注册时保留原服务名。普通 Main Turn 默认注入的 `aha2_collab`、`aha2_core`、`aha2_knowledge`、`aha2_workspace` 互不冲突。协作方式、知识开关和工作区绑定会影响实际列表。
 - 默认绑定工作区的可写 Main Turn 可使用 `workspace_process_start` 和 `workspace_process_stop`。只读 Task、只读权限快照和只读工作区没有这两项工作区写工具。托管进程启动会检查 cwd，进程本身继承宿主权限。MCP 工具可以在各自的服务能力范围内执行命令或产生副作用。
-- AHA 在取消或超时时先向活跃会话发送 `session/cancel`，随后关掉 stdin，需要时终止进程树。ACP 原始流和 stderr 不进入 AHA 日志。CLI 的 ACP 日志参数指向 `/dev/null`。CLI 自身仍会写运行日志和会话数据。
+- AHA 在取消或超时时先向活跃会话发送 `session/cancel`，随后关掉 stdin，需要时终止进程树。正常 `end_turn` 后，关掉 stdin 会给 CLI 留 8 秒自行退出。超过宽限时，AHA 取消运行进程；runner 确认取消结束后，记录固定告警并保留已经收到的答复。独立的异常退出仍会使 Turn 失败。ACP 原始流和 stderr 不进入 AHA 日志。CLI 的 ACP 日志参数指向 `/dev/null`。CLI 自身仍会写运行日志和会话数据。
+- AHA 在下一次工具调用开始时，把此前合并好的文本写为一条 Update。`end_turn` 前的最后一段文本写为 Turn 答复。工具状态和用量通知可以穿插在同一段文本里。
 - agy 1.5.20 在工具权限被拒绝后可能以 `end_turn` 结束，却不发送任何 `agent_message_chunk`。AHA 只在“本轮至少有一个工具最终状态为 `completed`”时，才把这种无文本的 `end_turn` 判为成功，并用工具名和最终状态生成一条简短摘要作为 Turn 结果，例如 `write_file 1 次（完成 1）、run_command 1 次（失败 1）`。如果所有工具都是 `failed`、`pending` 或 `in_progress`、没有任何工具完成，Turn 仍以 ExitCode 1 失败，但同样的摘要会放进 backend result 并写进失败原因，供查看。既没有文本、也没有任何工具调用的 `end_turn` 也仍会失败；`cancelled`、`max_tokens`、`max_turn_requests`、`refusal` 等停止原因的语义不变。
 
 ## 验证

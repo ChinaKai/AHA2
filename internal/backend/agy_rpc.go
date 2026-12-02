@@ -16,7 +16,11 @@ import (
 const (
 	agyHandshakeTimeout = 45 * time.Second
 	agyShutdownGrace    = 2 * time.Second
+	agyEndTurnGrace     = 8 * time.Second
+	agyShutdownKillWait = 12 * time.Second
 )
+
+var errAgyShutdownTimeout = errors.New("agy process did not exit after ACP stdin closed")
 
 type agyRPCMessage struct {
 	Version string          `json:"jsonrpc"`
@@ -185,25 +189,62 @@ func (rpc *agyRPC) exitError() error {
 	}
 }
 
-func (rpc *agyRPC) close() error {
+func (rpc *agyRPC) close(ctx context.Context, completed bool) error {
 	defer rpc.stop()
 	close(rpc.input)
-	deadline := time.NewTimer(agyShutdownGrace)
+	grace := agyShutdownGrace
+	var cancelled <-chan struct{}
+	if completed {
+		grace = agyEndTurnGrace
+		cancelled = ctx.Done()
+	}
+	deadline := time.NewTimer(grace)
 	defer deadline.Stop()
+	output := rpc.output
 	for {
 		select {
-		case _, ok := <-rpc.output:
+		case _, ok := <-output:
 			if !ok {
-				<-rpc.done
-				if rpc.exit.err != nil || rpc.exit.status.ExitCode != 0 {
-					return rpc.exitError()
-				}
-				return nil
+				output = nil
 			}
+		case <-rpc.done:
+			return rpc.shutdownExitError()
+		case <-cancelled:
+			return rpc.killAndWait(context.Cause(ctx))
 		case <-deadline.C:
-			rpc.stop()
-			<-rpc.done
-			return errors.New("agy process did not exit after ACP stdin closed")
+			select {
+			case <-rpc.done:
+				return rpc.shutdownExitError()
+			default:
+			}
+			if completed && ctx.Err() != nil {
+				return rpc.killAndWait(context.Cause(ctx))
+			}
+			return rpc.killAndWait(errAgyShutdownTimeout)
 		}
+	}
+}
+
+func (rpc *agyRPC) shutdownExitError() error {
+	if rpc.exit.err != nil || rpc.exit.status.ExitCode != 0 {
+		return rpc.exitError()
+	}
+	return nil
+}
+
+func (rpc *agyRPC) killAndWait(cause error) error {
+	rpc.stop()
+	deadline := time.NewTimer(agyShutdownKillWait)
+	defer deadline.Stop()
+	select {
+	case <-rpc.done:
+		// Preserve a clean or abnormal exit that raced the grace timer.
+		// Only runner cancellation confirms that the timeout forced cleanup.
+		if cause == errAgyShutdownTimeout && !errors.Is(rpc.exit.err, context.Canceled) {
+			return rpc.shutdownExitError()
+		}
+		return cause
+	case <-deadline.C:
+		return fmt.Errorf("agy process cleanup did not finish: %w", cause)
 	}
 }

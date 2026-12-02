@@ -64,12 +64,21 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 			return errors.New("invalid ACP message chunk")
 		}
 		if content.Type == "text" {
-			turn.appendText(update.Type == "agent_thought_chunk", content.Text)
+			if update.Type == "agent_thought_chunk" {
+				turn.appendThought(content.Text)
+			} else {
+				turn.message.WriteString(content.Text)
+			}
 		}
 	case "usage_update":
 		turn.contextUsed, turn.contextSize = update.Used, update.Size
 		turn.emitUsage(nil)
 	case "tool_call", "tool_call_update":
+		if update.Type == "tool_call" {
+			// A started tool ends the preceding assistant message. Updates
+			// from earlier tools can arrive between chunks of the next one.
+			turn.emitMessage(turn.takeMessage(), false)
+		}
 		turn.recordTool(update)
 		eventType := "agent_command_started"
 		if update.Type == "tool_call_update" {
@@ -226,12 +235,8 @@ func (turn *agyTurn) redact(text string) string {
 	return strings.ReplaceAll(text, turn.agentToken, "[redacted]")
 }
 
-func (turn *agyTurn) appendText(reasoning bool, chunk string) {
-	tail := &turn.textTail
-	if reasoning {
-		tail = &turn.thoughtTail
-	}
-	text := turn.redact(*tail + chunk)
+func (turn *agyTurn) appendThought(chunk string) {
+	text := turn.redact(turn.thoughtTail + chunk)
 	// Hold a possible credential prefix until its next chunk arrives.
 	hold := 0
 	for size := min(len(turn.agentToken)-1, len(text)); size > 0; size-- {
@@ -240,23 +245,24 @@ func (turn *agyTurn) appendText(reasoning bool, chunk string) {
 			break
 		}
 	}
-	*tail = text[len(text)-hold:]
-	turn.emitText(reasoning, text[:len(text)-hold])
+	turn.thoughtTail = text[len(text)-hold:]
+	turn.emitThought(text[:len(text)-hold])
 }
 
-func (turn *agyTurn) flushText() {
-	turn.emitText(false, turn.textTail)
-	turn.emitText(true, turn.thoughtTail)
-}
-
-func (turn *agyTurn) emitText(reasoning bool, text string) {
-	if text == "" {
-		return
-	}
-	if reasoning {
+func (turn *agyTurn) emitThought(text string) {
+	if text != "" {
 		turn.sendEvent("agent_reasoning", map[string]any{"text": text, "reasoning": true})
-		return
 	}
-	turn.reply.WriteString(text)
-	turn.sendEvent("agent_message", map[string]any{"text": turn.reply.String()})
+}
+
+func (turn *agyTurn) takeMessage() string {
+	text := strings.TrimSpace(turn.redact(turn.message.String()))
+	turn.message.Reset()
+	return text
+}
+
+func (turn *agyTurn) emitMessage(text string, final bool) {
+	if text != "" {
+		turn.sendEvent("agent_message", map[string]any{"text": text, "final": final, "intermediate": !final})
+	}
 }

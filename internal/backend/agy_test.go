@@ -409,6 +409,74 @@ func TestAgyACPCancelAndReadOnlyChange(t *testing.T) {
 	}
 }
 
+func TestAgyACPGroupsMessageChunksAtToolStartsAndEndTurn(t *testing.T) {
+	runner := &agyTestRunner{run: func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+		update := func(kind string, fields map[string]any) {
+			fields["sessionUpdate"] = kind
+			agyTestEncode(t, onLine, agyRPCMessage{Method: "session/update", Params: map[string]any{
+				"sessionId": "fixture", "update": fields,
+			}})
+		}
+		chunk := func(text string) {
+			update("agent_message_chunk", map[string]any{"content": map[string]string{"type": "text", "text": text}})
+		}
+		for line := range command.Input {
+			var message agyWireMessage
+			if err := json.Unmarshal([]byte(line), &message); err != nil {
+				return workspace.Result{}, err
+			}
+			var result any = map[string]any{}
+			switch message.Method {
+			case "initialize":
+				result = map[string]int{"protocolVersion": 1}
+			case "session/new":
+				result = map[string]any{"sessionId": "fixture", "modes": map[string]any{"availableModes": []agyMode{{ID: "default"}}}}
+			case "session/prompt":
+				chunk("先检查")
+				update("usage_update", map[string]any{"used": 1, "size": 100})
+				chunk("第一处。")
+				update("tool_call", map[string]any{"toolCallId": "1", "status": "in_progress", "name": "read_file"})
+				chunk("再检查")
+				update("tool_call_update", map[string]any{"toolCallId": "1", "status": "completed"})
+				chunk("第二处。")
+				update("tool_call", map[string]any{"toolCallId": "2", "name": "read_file"})
+				chunk("已完成。\n\n凭据是 synthetic-")
+				chunk("test-secret。")
+				result = map[string]string{"stopReason": "end_turn"}
+			}
+			agyTestEncode(t, onLine, agyRPCMessage{ID: message.ID, Result: result})
+		}
+		return workspace.Result{}, nil
+	}}
+	var got []string
+	result, err := (Agy{}).Execute(context.Background(), Request{
+		Runner: runner, WorkDir: "/task", Filesystem: "danger-full-access", Approval: "never",
+		Environment: map[string]string{"AHA2_AGENT_API_TOKEN": "synthetic-test-secret"},
+	}, func(event Event) {
+		switch event.Type {
+		case "agent_message":
+			kind := "unclassified"
+			if event.Data["intermediate"] == true && event.Data["final"] == false {
+				kind = "update"
+			} else if event.Data["final"] == true && event.Data["intermediate"] == false {
+				kind = "final"
+			}
+			got = append(got, kind, event.Data["text"].(string))
+		case "agent_command_started", "agent_command_finished":
+			got = append(got, event.Type, event.Data["item_id"].(string))
+		}
+	})
+	const final = "已完成。\n\n凭据是 [redacted]。"
+	if err != nil || result.Reply != final {
+		t.Fatalf("result = %+v, err = %v", result, err)
+	}
+	want := []string{"update", "先检查第一处。", "agent_command_started", "1", "agent_command_finished", "1",
+		"update", "再检查第二处。", "agent_command_started", "2", "final", final}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("event order/content = %q, want %q", got, want)
+	}
+}
+
 func TestAgyACPToolOnlyEndTurn(t *testing.T) {
 	run := func(t *testing.T, scenario string) (Result, error, []Event) {
 		t.Helper()
