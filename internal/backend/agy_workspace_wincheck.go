@@ -40,9 +40,9 @@ func checkAgyWindowsWorkspace(ctx context.Context, request Request, mode string)
 	case "root":
 		return "", errors.New("agy could not resolve the Windows Workspace root")
 	case "write":
-		return "", errors.New("agy write Turns require an independent Git worktree under the Windows Workspace root")
+		return "", errors.New("agy write Turns require an independent Git worktree")
 	default:
-		return "", errors.New("agy could not fingerprint the read-only Git workspace under the Windows Workspace root")
+		return "", errors.New("agy could not fingerprint the read-only Git workspace")
 	}
 }
 

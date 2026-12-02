@@ -53,7 +53,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 - 只读 Turn 要求 Git 工作区根目录，启动时强制切到 `plan`。AHA 在进程启动前和退出后核对 HEAD、索引、tracked 内容变化及 Git 可见的 untracked 文件。检测到变化会使 Turn 失败，变更留在原地供检查。每次采样上限为 30 秒。非 Git Workspace 中的只读 Turn（包括 inplace Task）、Git 列为未跟踪目录的嵌套仓库，以及采样超时的大仓库，都会因无法完成 fingerprint 而失败。
 - 写 Turn 使用 `default` 模式。worktree Task 以准备好的 Task worktree 为工作目录，inplace Task 以配置的 Workspace 根为工作目录。若 inplace Task 已保存的工作目录非空，且路径清理后与 Workspace 根不一致，agy 会拒绝启动。
 - `workspace-write` 只允许通过路径检查的原生写入，授权根是配置的 Workspace 根。AHA 在 agy 宿主核验物理 Workspace 根和已准备的 worktree。相对目标以 Task 工作目录解析。如果 worktree 在 Workspace 根外，worktree 内的文件也在授权范围外。其他 Task 的 worktree 若位于 Workspace 根内，其中满足检查的文件可被写入。
-- Windows 的只读及 `workspace-write` Turn 要求 Task 工作目录位于 Workspace 根内。创建 worktree Task 时，把 worktree 目录设在 Workspace 根下，例如 `C:\repo\.aha2-worktrees`。检查遇到重解析点会拒绝路径。
+- Windows 的只读和 `workspace-write` Turn 都可以从默认的根旁 worktree 启动，并执行各自的 Git 检查。原生写入仍以配置的 Workspace 根为边界。写入检查要求根路径的大小写与磁盘上的实际路径一致，遇到重解析点也会拒绝。如果把 worktree 放在根内的 `.aha2-worktrees/` 下，建议将 `.aha2-worktrees/` 加到主检出的 `.git/info/exclude`，防止只读指纹将这些 worktree 当成未跟踪内容。
 - `danger-full-access` 下，AHA 对原生 `write_file` 的授权不检查目标路径，并允许 `run_command` 等 ACP `execute` 工具。实际执行受 agy 工具和宿主用户权限约束。
 - agy 本身可以访问宿主用户可访问的文件。只读 Turn 的 Git 检查只覆盖工作区内 Git 可见的变更，范围外的路径、Git 忽略文件和在两次检查间恢复的变更无法通过该检查发现。审批时的路径检查覆盖请求当时的文件系统状态。检查和工具实际打开文件分两步，宿主需要负责阻止并发进程替换路径。
 - MCP 使用 AHA 已有的 Turn 注册和工具许可名单。HTTP 代理只转发本 Turn 注册的 MCP 端点。带认证的上游必须使用 HTTPS 或本机 loopback HTTP。普通 Turn 默认注入带 bearer 的 Core MCP，因此控制面的 Agent API `EffectiveURL` 必须满足同一要求。代理拒绝上游重定向，并保留 `Mcp-Session-Id` 等 MCP 传输头。agy 探测 `server/discover` 收到标准 `-32601` 后会继续发送 `initialize`。
@@ -76,8 +76,16 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 go test ./internal/backend ./internal/workspace ./internal/execution -run 'TestAgyWindowsAdapter|TestAgyWorkspaceChecks|TestAgyInplaceWriteTurnReachesACP|TestDetectAgyDirectACP|TestDetectUsesSSHRunnerTargetPlatform|TestWindowsSSHBootstrapPreservesRawStdin' -count=1 -v
 ```
 
+使用预编译的测试二进制时，在三个文件所在的目录执行：
+
+```powershell
+.\backend.windows.test.exe -test.run 'TestAgyWindowsAdapter|TestAgyWorkspaceChecks' -test.count=1 -test.v
+.\workspace.windows.test.exe -test.run 'TestDetectAgyDirectACP|TestDetectUsesSSHRunnerTargetPlatform|TestWindowsSSHBootstrapPreservesRawStdin' -test.count=1 -test.v
+.\execution.windows.test.exe -test.run '^TestAgyInplaceWriteTurnReachesACP$' -test.count=1 -test.v
+```
+
 1. 用运行 AHA 的同一个 Windows 用户执行 `Get-Command agy` 和 `agy --version`。把一个有初始提交的临时 Git 仓库加为本地原生 Workspace，刷新状态，核对 agy 版本、模型列表和 CLI 当前模型。
-2. 选 `Antigravity CLI` 启动只读 inplace Task，确认能回复。再建一个 `workspace-write` Task，把 linked worktree 放在 Workspace 根下，确认能写入普通文件。用根外的 worktree 复测，启动应被拒绝。
+2. 选 `Antigravity CLI`，用默认的根旁 linked worktree 分别启动只读和 `workspace-write` Task，确认两者都能回复。用 `workspace-write` 验证根旁 worktree 内的相对和绝对写入都被拒绝，再用根内 worktree 验证可以写入普通文件。
 3. 从宠物设置保存「CLI 当前模型」并验证回读、聊天回复与 Pet Task 的 backend。刷新渠道宿主 Workspace，在渠道设置保存一个检测到的模型并重新打开验证回读。用测试渠道或本地回放创建新会话，检查私聊和群聊 Task 的 backend 都是 `agy`，且群聊保留只读权限。
 
 ### Linux 验证

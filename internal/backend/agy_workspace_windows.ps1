@@ -131,7 +131,6 @@ try {
     if (!(Test-Path -LiteralPath $root -PathType Container)) { throw 'Workspace is missing' }
     $null = Inspect-Path $directory $false
     $null = Inspect-Path $root $false
-    Assert-Within $directory $root
     switch ($mode) {
         'root' {
             if (![string]::Equals($directory, $root, [StringComparison]::Ordinal)) { throw 'Expected the Workspace root' }

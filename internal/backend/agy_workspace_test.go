@@ -51,9 +51,18 @@ func TestAgyWorkspaceChecks(t *testing.T) {
 		git(root, "worktree", "add", "-q", "--detach", worktree)
 		request.WorkDir = worktree
 		for _, mode := range []string{"read", "write"} {
-			if _, err := checkAgyWorkspace(ctx, request, mode); err == nil {
-				t.Fatalf("worktree outside the Windows Workspace root accepted in %s mode", mode)
+			if _, err := checkAgyWorkspace(ctx, request, mode); err != nil {
+				t.Fatalf("worktree outside the Windows Workspace root rejected in %s mode: %v", mode, err)
 			}
+		}
+		scope := agyWriteScope{runner: request.Runner, root: root, workDir: worktree}
+		for _, target := range []string{"tracked file", filepath.Join(worktree, "tracked file")} {
+			if scope.allows(ctx, target) {
+				t.Fatalf("write outside the Windows Workspace root allowed: %q", target)
+			}
+		}
+		if !scope.allows(ctx, filepath.Join(root, "tracked file")) {
+			t.Fatal("root-contained absolute write from an external worktree was rejected")
 		}
 		worktree = filepath.Join(root, "task")
 	}
