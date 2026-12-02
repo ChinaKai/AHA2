@@ -12,9 +12,11 @@
 
 仅上传不会发布消息；生成的预览、描述、Markdown 和本地路径都不是附件。
 
-支持本机 Unix 和 Windows、WSL，以及 POSIX SSH。WSL 和 POSIX SSH 的执行主机需要 Python 3。
+支持本机 Unix 和 Windows、WSL，以及 POSIX SSH。WSL 和 POSIX SSH 的执行主机需要 Python 3。Windows SSH 暂不支持工作区流式上传，工具会返回 `attachment_workspace_unsupported`。
 
-已有 Agent API 访问权限的 HTTP 客户端仍可用 `POST /api/v1/agent/turn/attachments` 上传 multipart/form-data，包含一个 `file` 字段，再用 `POST /api/v1/agent/turn/messages` 把 ID 放进 `attachment_ids`。
+MCP 上传的传输时限为 2 分钟。即使文件在 200 MiB 以内，链路太慢也可能超时并返回 `attachment_transfer_interrupted`。如果可以减小文件，缩小后重试。否则，如实报告上传失败。
+
+{{if .AgentAPIURL}}如果 MCP 上传不可用，已有 HTTP Agent API 访问权限的客户端可以用 `POST /api/v1/agent/turn/attachments` 上传 multipart/form-data，包含一个 `file` 字段。单文件上限同样是 200 MiB。发送消息时，把返回的附件 ID 放进 `attachment_ids`。HTTP 客户端也可继续用 `POST /api/v1/agent/turn/messages` 发消息。{{else}}当前 Turn 通过 MCP 上传。如果工作区上传不可用，如实报告上传失败。{{end}}
 
 ## 发给另一个 Task
 

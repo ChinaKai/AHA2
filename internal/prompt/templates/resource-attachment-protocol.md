@@ -12,9 +12,11 @@ Prepare the file inside the current Task workspace. A writable ordinary Task's M
 
 Upload alone does not publish a message; generated previews, descriptions, Markdown, and local paths are not attachments.
 
-Supported runners are native Unix and Windows, WSL, and POSIX SSH. WSL and POSIX SSH require Python 3 on the execution host.
+Supported runners are native Unix and Windows, WSL, and POSIX SSH. WSL and POSIX SSH require Python 3 on the execution host. Windows over SSH is currently unsupported and returns `attachment_workspace_unsupported`.
 
-Existing HTTP clients with Agent API access can still upload using `POST /api/v1/agent/turn/attachments` as multipart/form-data with one `file` field, then post the ID in `attachment_ids` using `POST /api/v1/agent/turn/messages`.
+MCP uploads have a 2-minute transfer deadline. A slow link can time out with `attachment_transfer_interrupted` even when the file is within the 200 MiB limit. If you can reduce the file size, retry with the smaller file. Otherwise, report the upload failure.
+
+{{if .AgentAPIURL}}If MCP upload is unavailable, clients already authorized to call the HTTP Agent API can use `POST /api/v1/agent/turn/attachments` as multipart/form-data with one `file` field. The 200 MiB per-file limit also applies. Use the returned ID in `attachment_ids` when sending the message. HTTP clients can still post that message via `POST /api/v1/agent/turn/messages`.{{else}}This Turn uses MCP for uploads. If workspace upload is unavailable, report the upload failure.{{end}}
 
 ## Send to another Task
 

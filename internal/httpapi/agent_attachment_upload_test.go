@@ -88,6 +88,33 @@ func TestAgentMCPAttachmentUploadAndBind(t *testing.T) {
 	}
 }
 
+func TestAgentMCPAttachmentUploadRejectsWindowsSSH(t *testing.T) {
+	h := newCoreMCPHarness(t)
+	task := createHardwareAPITask(t, h.database)
+	bound, err := h.database.Workspace(h.ctx, task.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound.Locality, bound.Transport, bound.RootPath = "remote", "ssh", `C:\fixture`
+	if err := h.database.UpdateWorkspaceConfig(h.ctx, bound); err != nil {
+		t.Fatal(err)
+	}
+	bound.Platform = "windows/amd64"
+	if err := h.database.UpdateWorkspaceDetection(h.ctx, bound); err != nil {
+		t.Fatal(err)
+	}
+	turn := createCoreTurn(t, h.database, task, "main", "batch-windows-ssh")
+	call := coreMCPCallTool(t, h.server.URL+"/api/v1/agent/core/mcp", h.issue(task.ID, turn.AgentID, turn.ID),
+		"attachment_upload", map[string]string{"path": "report.txt"})
+	if call.Status != http.StatusOK || !call.IsError || call.Text != "attachment_workspace_unsupported" {
+		t.Fatalf("Windows SSH refusal: %+v", call)
+	}
+	items, err := h.database.ListTaskAttachmentsIncludingDrafts(h.ctx, task.ID)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("Windows SSH upload left drafts: %v; err=%v", items, err)
+	}
+}
+
 func TestAgentMCPAttachmentUploadRejectsInvalidRequests(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	task := createHardwareAPITask(t, h.database)

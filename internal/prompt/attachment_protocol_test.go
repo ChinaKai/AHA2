@@ -79,6 +79,11 @@ func TestAttachmentProtocolIsRequiredAcrossTasksAndChannels(t *testing.T) {
 								!strings.Contains(resource.Content, "aha2_core.attachment_upload") {
 								t.Fatal("attachment instructions missing from the attachment resource")
 							}
+							for _, endpoint := range []string{"POST /api/v1/agent/turn/attachments", "POST /api/v1/agent/turn/messages"} {
+								if strings.Contains(resource.Content, endpoint) != (backend != "agy") {
+									t.Errorf("HTTP fallback for %s does not match Agent API access", backend)
+								}
+							}
 						}
 					}
 					if foundResource != (backend != "agy") {
@@ -111,6 +116,7 @@ func TestAttachmentProtocolIncludesPublicationAndReceiptBoundaries(t *testing.T)
 		"actual file bytes", "generated previews", "POST /api/v1/agent/turn/attachments",
 		"attachment.id", "POST /api/v1/agent/turn/messages", "attachment_ids",
 		"aha2_core.attachment_upload", "aha2_core.attachment_bind", "aha2_channel.channel_reply",
+		"200 MiB", "2-minute transfer deadline", "attachment_workspace_unsupported", "attachment_transfer_interrupted",
 		"Upload alone does not publish a message", "Never reuse or guess an attachment ID from another Task",
 		"confirmed result or Owner feedback", "Group progress updates do not send attachments",
 		"not automatically mirrored to an external channel",

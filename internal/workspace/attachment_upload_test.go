@@ -5,14 +5,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 func TestWorkspaceAttachmentUpload(t *testing.T) {
@@ -119,6 +122,61 @@ func TestWorkspaceAttachmentUpload(t *testing.T) {
 				t.Fatalf("early consumer return: %v", err)
 			}
 		})
+	}
+}
+
+func TestWorkspaceAttachmentUploadRejectsWindowsSSHBeforeDial(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	address := listener.Addr().(*net.TCPAddr)
+
+	// Give a regression a valid SSH preflight so an attempted dial reaches
+	// the listener instead of failing early on missing fixture credentials.
+	sshHome := t.TempDir()
+	sshDir := filepath.Join(sshHome, ".ssh")
+	if err := os.Mkdir(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	signer, _ := newSSHKeyPair(t)
+	hostKey := knownhosts.Line([]string{address.String()}, signer.PublicKey())
+	if err := os.WriteFile(filepath.Join(sshDir, "known_hosts"), []byte(hostKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", sshHome)
+	} else {
+		t.Setenv("HOME", sshHome)
+	}
+	item := agentProxyTestWorkspace(address.IP.String(), address.Port)
+	item.Platform = "windows/amd64"
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	readStarted := false
+	// A slash-absolute fixture path also passes the POSIX SSH path guard
+	// if the Windows gate is accidentally removed.
+	err = StreamWorkspaceAttachment(ctx, item, "/fixture", "task-a", "main", "report.txt", 200<<20,
+		func(_ context.Context, _ string, source io.Reader) error {
+			readStarted = true
+			_, err := io.Copy(io.Discard, source)
+			return err
+		})
+	if !errors.Is(err, ErrAttachmentUploadUnsupported) || readStarted {
+		t.Errorf("Windows SSH upload error=%v, reader started=%t", err, readStarted)
+	}
+	if err := listener.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	connection, err := listener.AcceptTCP()
+	if err == nil {
+		connection.Close()
+		t.Fatal("Windows SSH upload made a connection")
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("checking for an SSH connection: %v", err)
 	}
 }
 
