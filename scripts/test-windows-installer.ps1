@@ -282,7 +282,7 @@ foreach ($archiveContract in @("AHA2-Windows-Package-x64.zip", "AHA2-Setup-User-
 if ($assembler.Contains("AHA2-Setup-x64.exe")) {
     throw "Windows package assembly still requires the retired machine-level installer."
 }
-if ($workflow -notmatch 'test "\$\(find dist -maxdepth 1 -type f \| wc -l\)" -eq 12') {
+if ($workflow -notmatch 'test "\$\(find dist -maxdepth 1 -type f \| wc -l\)" -eq 10') {
     throw "Release workflow must expect the new Windows package archive in its release-asset count."
 }
 # A tag is verified locally before it is pushed, so the release workflow only
