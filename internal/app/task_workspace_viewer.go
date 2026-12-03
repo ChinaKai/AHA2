@@ -245,16 +245,16 @@ func readWorkspaceView(ctx context.Context, source viewerFS, task domain.Task, n
 	// The outer repository owns the worktree list. Its selected checkout
 	// determines which submodules can be opened.
 	var worktrees []viewerWorktree
-	listWorktrees := false
-	if req.Worktree != "" || req.View == "state" && !req.Availability && req.workspaceRoot != "" {
-		var err error
-		listWorktrees, err = source.gitMarker(ctx)
+	listWorktrees := req.Worktree != ""
+	if listWorktrees && req.Repo != "" || !listWorktrees && req.View == "state" && !req.Availability && req.workspaceRoot != "" {
+		marker, err := source.gitMarker(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if !listWorktrees && req.Worktree != "" {
-			return nil, ErrViewerGit
+		if !marker && listWorktrees {
+			return nil, ErrViewerRepository
 		}
+		listWorktrees = marker
 	}
 	if listWorktrees {
 		items, checkout, closeCheckout, err := selectViewerWorktree(ctx, source, req)
