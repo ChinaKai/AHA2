@@ -367,7 +367,11 @@ export function markdownSummary(value?: string): string {
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)/gm, "")
     .replace(/^[ \t]*(?:`{3,}|~{3,}).*$/gm, "")
     .replace(/!?\[([^\]]+)\](?:\([^\n]*?\)|\[[^\]]*\])/g, "$1")
-    .replace(/(\*{1,3}|_{1,3}|~~)(?=\S)([^\n]+?)(?<=\S)\1/g, "$2")
+    // Match whole delimiter runs at word boundaries. A star in a path segment
+    // or at the start of a file glob is literal.
+    .replace(/(?<![\p{L}\p{N}_\\])(_{1,3})(?![\s_])(.+?)(?<![\s_])\1(?![\p{L}\p{N}_])/gu, "$2")
+    .replace(/(?<![\p{L}\p{N}*/\\])(\*{1,3})(?![\s*/\\]|\.[\p{L}\p{N}])(.+?)(?<![\s*/\\])\1(?![\p{L}\p{N}*])/gu, "$2")
+    .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, "$1")
     .replace(/`/g, "")
     .replace(/\s+/g, " ")
     .trim();

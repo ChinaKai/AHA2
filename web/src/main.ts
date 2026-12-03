@@ -7781,6 +7781,8 @@ function bindTaskListControls(root: ParentNode = document): void {
         closeEvents();
       }
       state.tasks = state.tasks.filter(item => item.id !== id);
+      taskSearchItems = taskSearchItems.filter(item => item.id !== id);
+      if (taskSearchQuery.trim()) void refreshTaskSearch();
       setMessage("notice", "任务已删除");
       render();
     });

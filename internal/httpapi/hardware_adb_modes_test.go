@@ -207,6 +207,11 @@ func TestOwnerADBResourceFormsPairingAndUSBEnumeration(t *testing.T) {
 		}
 	}
 	probe(usb, "adb_usb", true)
+	status, unauthorizedUSB, _ := create(map[string]any{"protocol": "adb", "adb_connection": "usb", "adb_serial": "SERIAL-B"})
+	if status != http.StatusCreated {
+		t.Fatalf("unauthorized USB resource create status=%d", status)
+	}
+	probe(unauthorizedUSB, "adb_usb", false)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

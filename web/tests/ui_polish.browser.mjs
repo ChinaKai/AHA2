@@ -27,6 +27,8 @@ const channel = {id: "channel-1", name: "Fixture channel", provider_key: "feishu
   config: {channel_permission_ids: ["group_message_read"], runtime_feishu_non_mention_bot_topic_at: at}};
 const body = (response, value, status = 200) => response.writeHead(status, {"Content-Type": "application/json"}).end(JSON.stringify(value));
 const requests = [];
+let searchTaskDeleted = false;
+let allowDeletedTaskSearch = Promise.resolve();
 const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, "http://localhost");
@@ -52,7 +54,12 @@ const server = createServer(async (request, response) => {
     }
     if (path === "/api/v1/tasks") {
       const query = url.searchParams.get("q");
-      return body(response, {tasks: query ? [searchTask] : [initialTask], counts: {status: {active: 15}, project: {p1: 81, p2: 17}, device: {local: 98}}});
+      if (query && searchTaskDeleted) await allowDeletedTaskSearch;
+      return body(response, {tasks: query ? (searchTaskDeleted ? [] : [searchTask]) : [initialTask], counts: {status: {active: 15}, project: {p1: 81, p2: 17}, device: {local: 98}}});
+    }
+    if (path === "/api/v1/tasks/old" && request.method === "DELETE") {
+      searchTaskDeleted = true;
+      return body(response, {ok: true});
     }
     if (path === "/api/v1/tasks/old") return body(response, {task: {...searchTask, status: "draft"}, agents: [], rounds: [], turns: []});
     if (path === "/api/v1/models") return body(response, {models: [{id: "model", display_name: "Fixture", backend: "codex", source: "provider", wire_model: "fixture"}]});
@@ -75,6 +82,7 @@ const base = "http://127.0.0.1:" + server.address().port;
 const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
 try {
   for (const viewport of [{width: 1280, height: 900}, {width: 390, height: 640}]) {
+    searchTaskDeleted = false;
     const page = await browser.newPage({viewport, timezoneId: "America/Los_Angeles"});
     page.setDefaultTimeout(6000);
     const noOverflow = async (selector) => {
@@ -97,6 +105,19 @@ try {
     await page.locator('[data-task="old"]').waitFor({state: "detached"});
     await page.locator('[data-task-filter-option="status"][value="open"]').check();
     await page.locator('[data-task="old"]').waitFor();
+    await page.locator('[data-task-filter="status"][open] summary').click();
+    // Hold the search response after DELETE to verify the cached card is
+    // removed as soon as the deletion succeeds.
+    const {promise: allowSearch, resolve: resumeSearch} = Promise.withResolvers();
+    allowDeletedTaskSearch = allowSearch;
+    page.once("dialog", dialog => void dialog.accept());
+    try {
+      await page.locator('[data-delete-task="old"]').click();
+      await page.locator('[data-task="old"]').waitFor({state: "detached"});
+      assert.equal(await search.inputValue(), "task-70 older");
+    } finally {
+      resumeSearch();
+    }
     await search.fill("");
     await page.locator('[data-task="new"]').waitFor();
     await page.locator('[data-dialog="task"]').click();
