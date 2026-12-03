@@ -62,8 +62,19 @@ func mcpString() map[string]any {
 func mcpEnum(values ...string) map[string]any {
 	return map[string]any{"type": "string", "enum": values}
 }
-func mcpInteger(min, max int) map[string]any {
+func mcpInteger(min, max int64) map[string]any {
 	return map[string]any{"type": "integer", "minimum": min, "maximum": max}
+}
+
+func mcpIntegerBound(value any) (int64, bool) {
+	switch bound := value.(type) {
+	case int64:
+		return bound, true
+	case int:
+		return int64(bound), true
+	default:
+		return 0, false
+	}
 }
 
 // validateMCPOperation enforces the supported schema vocabulary server-side.
@@ -123,24 +134,29 @@ func validateMCPOperation(value any, schema map[string]any) error {
 				return fail
 			}
 		}
-	case "integer", "number":
+	case "integer":
 		number, ok := value.(json.Number)
 		if !ok {
 			return fail
 		}
-		var n float64
-		if schema["type"] == "integer" {
-			i, err := number.Int64()
-			if err != nil {
-				return fail
-			}
-			n = float64(i)
-		} else {
-			var err error
-			n, err = number.Float64()
-			if err != nil {
-				return fail
-			}
+		n, err := number.Int64()
+		if err != nil {
+			return fail
+		}
+		if min, ok := mcpIntegerBound(schema["minimum"]); ok && n < min {
+			return fail
+		}
+		if max, ok := mcpIntegerBound(schema["maximum"]); ok && n > max {
+			return fail
+		}
+	case "number":
+		number, ok := value.(json.Number)
+		if !ok {
+			return fail
+		}
+		n, err := number.Float64()
+		if err != nil {
+			return fail
 		}
 		if min, ok := schema["minimum"].(int); ok && n < float64(min) {
 			return fail
