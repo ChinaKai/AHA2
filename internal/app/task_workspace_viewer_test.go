@@ -429,11 +429,11 @@ type viewerBudgetSource struct {
 	check func(context.Context, string, bool) error
 }
 
-func (source viewerBudgetSource) repositories(ctx context.Context) (viewerRepositories, error) {
+func (source viewerBudgetSource) repositories(ctx context.Context, probeDirty bool) (viewerRepositories, error) {
 	if err := source.check(ctx, "repositories", false); err != nil {
 		return viewerRepositories{}, err
 	}
-	return source.viewerFS.repositories(ctx)
+	return source.viewerFS.repositories(ctx, probeDirty)
 }
 
 func (source viewerBudgetSource) git(ctx context.Context, limit int, readLineEndings bool, args ...string) (viewerGitOutput, error) {

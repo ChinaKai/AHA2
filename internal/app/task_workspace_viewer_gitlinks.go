@@ -56,19 +56,23 @@ func (git viewerGit) stagedRaw(ctx context.Context, limit int, paths ...string) 
 func (repos viewerRepositories) checkedOutHeads(repo string) map[string]string {
 	heads := map[string]string{}
 	for _, item := range repos.Items {
-		rel := item.Path
-		if repo != "" {
-			var ok bool
-			rel, ok = strings.CutPrefix(rel, repo+"/")
-			if !ok {
-				continue
-			}
-		}
+		rel := item.pathIn(repo)
 		if rel != "" && item.Readable && validViewerSHA(item.Head) {
 			heads[rel] = item.Head
 		}
 	}
 	return heads
+}
+
+func (item viewerRepository) pathIn(repo string) string {
+	if repo == "" {
+		return item.Path
+	}
+	rel, ok := strings.CutPrefix(item.Path, repo+"/")
+	if !ok {
+		return ""
+	}
+	return rel
 }
 
 func viewerWorktreeGitlink(staged *viewerGitlink, index, checkout string) *viewerGitlink {
@@ -81,7 +85,7 @@ func viewerWorktreeGitlink(staged *viewerGitlink, index, checkout string) *viewe
 	return &viewerGitlink{Old: staged.Old, Index: index, New: checkout}
 }
 
-func (state *viewerState) readUncommittedGitlinks(ctx context.Context, git viewerGit, staged viewerGitOutput, heads map[string]string) error {
+func (state *viewerState) readUncommittedGitlinks(ctx context.Context, git viewerGit, staged viewerGitOutput, repos viewerRepositories, repo string) error {
 	changes := map[string]viewerChange{}
 	for i, records := 0, staged.records(); i+1 < len(records); i += 2 {
 		header, rel := records[i], records[i+1]
@@ -93,7 +97,7 @@ func (state *viewerState) readUncommittedGitlinks(ctx context.Context, git viewe
 			changes[rel] = change
 		}
 	}
-	if len(heads) > 0 {
+	if heads := repos.checkedOutHeads(repo); len(heads) > 0 {
 		// Use the checked-out HEADs from validated discovery. Git worktree
 		// diff and status keep ignoring submodules so they cannot follow an
 		// unchecked child Git directory or read child worktree files.
@@ -107,6 +111,13 @@ func (state *viewerState) readUncommittedGitlinks(ctx context.Context, git viewe
 			if checkout := heads[rel]; oid != "" && checkout != "" && checkout != oid {
 				changes[rel] = viewerChange{Path: rel, Gitlink: viewerWorktreeGitlink(changes[rel].Gitlink, oid, checkout)}
 			}
+		}
+	}
+	for _, item := range repos.Items {
+		if rel := item.pathIn(repo); rel != "" && item.Readable && item.Dirty {
+			change := changes[rel]
+			change.Path, change.Submodule = rel, item.ID
+			changes[rel] = change
 		}
 	}
 	if len(changes) == 0 {

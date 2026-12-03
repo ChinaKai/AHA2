@@ -198,13 +198,14 @@ func (git *viewerGit) disableFilters(ctx context.Context) error {
 }
 
 type viewerChange struct {
-	Path    string         `json:"path"`
-	Status  string         `json:"status,omitempty"`
-	Added   int            `json:"added"`
-	Deleted int            `json:"deleted"`
-	Binary  bool           `json:"binary,omitempty"`
-	Masked  bool           `json:"masked,omitempty"`
-	Gitlink *viewerGitlink `json:"gitlink,omitempty"`
+	Path      string         `json:"path"`
+	Status    string         `json:"status,omitempty"`
+	Added     int            `json:"added"`
+	Deleted   int            `json:"deleted"`
+	Binary    bool           `json:"binary,omitempty"`
+	Masked    bool           `json:"masked,omitempty"`
+	Gitlink   *viewerGitlink `json:"gitlink,omitempty"`
+	Submodule string         `json:"submodule,omitempty"`
 }
 
 type viewerCommit struct {
@@ -279,7 +280,7 @@ func readViewerState(ctx context.Context, source viewerFS, task domain.Task, nam
 			state.readStatus(status.records())
 			state.CheckedOutBranch = state.Branch
 			baselineBranch = state.Branch
-			if err := state.readUncommittedGitlinks(ctx, git, staged, repos.checkedOutHeads(req.Repo)); err != nil {
+			if err := state.readUncommittedGitlinks(ctx, git, staged, repos, req.Repo); err != nil {
 				return state, err
 			}
 		}
@@ -704,7 +705,7 @@ func readViewerDiff(ctx context.Context, source viewerFS, task domain.Task, req 
 				continue
 			}
 			if len(repos.Items) == 0 {
-				repos, err = source.repositories(ctx)
+				repos, err = source.repositories(ctx, false)
 				if err != nil {
 					return viewerContent{}, err
 				}

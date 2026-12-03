@@ -61,6 +61,7 @@ const date = Date.UTC(2026, 0, 15, 12) / 1000;
 const longSubject = "Earlier commit " + "x".repeat(4080) + "…";
 const longAuthor = "界".repeat(1023) + "…";
 const childRepository = "modules/application";
+const mainOnlyRepository = "modules/cellfdk";
 const childPath = "README.md";
 const longPath = "nested/" + "long-file-name-".repeat(24) + ".md";
 const gitlinkCommit = "c".repeat(40);
@@ -73,7 +74,7 @@ const history = Array.from({length: 42}, (_, index) => ({
 }));
 const repositories = [
   {id: "", path: "", name: "AHA2", readable: true},
-  {id: childRepository, path: childRepository, name: "application", readable: true},
+  {id: childRepository, path: childRepository, name: "application", readable: true, dirty: true},
   {id: "modules/missing", path: "modules/missing", name: "missing", readable: false},
 ];
 const changes = [{path: "README.md", added: 2, deleted: 1}];
@@ -202,11 +203,13 @@ try {
       if (id === "missing") return answer({error: "workspace_viewer_unavailable"}, 404);
       const isGit = id !== "plain";
       const repo = url.searchParams.get("repo");
-      const child = repo === childRepository;
       const unavailable = repo === "modules/missing";
       const branch = url.searchParams.get("branch");
       const checkout = url.searchParams.get("worktree");
       const viewingMain = checkout === mainWorktree.id;
+      const child = repo === childRepository || repo === mainOnlyRepository;
+      const activeRepositories = repositories.filter(item => childDiscovered || item.id !== childRepository);
+      if (viewingMain) activeRepositories.push({id: mainOnlyRepository, path: mainOnlyRepository, name: "cellfdk", readable: true});
       const filter = url.searchParams.get("baseline_commits") === "1";
       const remote = branch === remoteRef;
       const orphan = branch === orphanRef;
@@ -218,18 +221,18 @@ try {
       if (view === "state" && repo === "modules/pending") {
         return answer({error: "workspace_viewer_repository_discovery_incomplete"}, 503);
       }
-      if ((child && !childDiscovered) || (view === "state" && repo && !repositories.some(item => item.id === repo))) {
+      if (repo && !activeRepositories.some(item => item.id === repo)) {
         return answer({error: "workspace_viewer_invalid_repository"}, 400);
       }
       if (remote && remoteBranchError) {
         return answer({error: remoteBranchError}, remoteBranchError === "workspace_viewer_invalid_branch" ? 400 : 503);
       }
-      if (view === "state" && url.searchParams.has("summary")) return answer({isGit, version});
+      if (view === "state" && url.searchParams.has("summary")) return answer({isGit: isGit && !unavailable, version});
       if (view === "state") return answer({
         isGit: isGit && !unavailable, name: isGit ? (worktreeFixture ? "AHA2-BUILDER-SERVER" : headerFixture ? headerTask.workspace : "Viewer fixture") : "Plain folder",
         taskTitle: headerFixture ? headerTask.title : task.title, taskCode: headerFixture ? headerTask.code : task.code,
         worktrees: worktreeFixture || headerFixture ? [mainWorktree, taskWorktree, missingWorktree] : undefined,
-        repositories: isGit ? repositories.filter(item => childDiscovered || item.id !== childRepository) : undefined,
+        repositories: isGit ? activeRepositories : undefined,
         repositoryUnavailable: unavailable, repositoriesTruncated: isGit && !child && !worktreeFixture, repositoryDeadlineReached: isGit && !child && !worktreeFixture,
         version, branch: branch ? branchName : child ? "feature" : longBranch, head: branch ? branchHead : head,
         checkedOutBranch: child ? "feature" : viewingMain ? "main" : worktreeFixture ? taskWorktree.branch : longBranch,
@@ -243,10 +246,12 @@ try {
         noCommonAncestor: orphan, baselineAvailable: !viewingMain && !child && !orphan,
         baseAtHead: child, baseFallback: child && url.searchParams.has("base"),
         ahead: child || orphan ? 0 : 1, behind: 0, branches: child ? ["feature"] : ["main", "release", longBase, longBranch], baseChanges: orphan ? [] : changes,
-        uncommitted: branch ? [] : [{...changes[0], path: child ? childPath : changes[0].path, status: ".M"}],
-        commits: unavailable ? [] : viewingMain ? [{id: localHead, short: mainWorktree.head, subject: "Main checkout commit", author, date, files: changes}]
+        uncommitted: branch ? [] : [{...changes[0], path: child ? childPath : changes[0].path, status: ".M"},
+          ...(!child && childDiscovered ? [{...gitlink, submodule: childRepository}] : [])],
+        commits: unavailable ? [] : viewingMain && !child ? [{id: localHead, short: mainWorktree.head, subject: "Main checkout commit", author, date, files: changes}]
           : branch ? [{id: branchHead, short: branchHead.slice(0, 7), subject: branchName + " commit", author, date, files: changes}]
           : child ? [{id: head, short: "aaaaaaa", subject: "Child commit", files: [{...changes[0], path: childPath}]}]
+          : worktreeFixture && filter ? []
           : [{id: head, short: "aaaaaaa", subject: "Latest commit", author, date, files: changes},
           {id: older, short: "bbbbbbb", subject: longSubject, author: longAuthor, date, files: [{path: longPath, added: 1, deleted: 0}]},
           {id: gitlinkCommit, short: "ccccccc", subject: "Update application pointer", files: [gitlink]}, ...(filter ? [] : history)],
@@ -352,6 +357,7 @@ try {
   const checkoutPage = await checkoutFixture.ctx.newPage();
   await checkoutPage.goto(origin + "/workspace-viewer?task=" + task.id);
   const worktreePicker = checkoutPage.getByRole("combobox", {name: "切换 worktree"});
+  const checkoutRepoPicker = checkoutPage.getByRole("combobox", {name: "仓库"});
   const historyGroup = checkoutPage.locator('[data-wv-action="commits"]');
   const filter = checkoutPage.getByRole("checkbox", {name: "只看基线之后"});
   const count = historyGroup.locator(".wv-count");
@@ -363,18 +369,24 @@ try {
   assert.equal(await missingOption.getAttribute("disabled"), "");
   assert.match(await missingOption.textContent(), /目录已不存在/);
   assert.equal(await historyGroup.getAttribute("aria-expanded"), "true");
-  assert.equal(await filter.isChecked(), false);
+  assert.equal(await filter.isChecked(), true);
+  assert.equal(await count.textContent(), "0");
+  await checkoutPage.getByText(/相对基线暂无新提交/).waitFor();
+  await filter.uncheck();
+  await checkoutPage.waitForFunction(() => document.querySelector('[data-wv-action="commits"] .wv-count')?.textContent === "45");
   assert.equal(await count.textContent(), "45");
   await more.click();
   assert.equal(await checkoutPage.locator(".wv-commit").count(), 40);
   await filter.check();
-  await checkoutPage.waitForFunction(() => document.querySelector('[data-wv-action="commits"] .wv-count')?.textContent === "3");
+  await checkoutPage.getByText(/相对基线暂无新提交/).waitFor();
   assert.equal(await filter.isChecked(), true);
   assert.equal(await more.count(), 0);
   if (screenshotDir) await checkoutPage.screenshot({path: resolve(screenshotDir, "workspace-viewer-after-base.png")});
   await filter.uncheck();
   await checkoutPage.waitForFunction(() => document.querySelector('[data-wv-action="commits"] .wv-count')?.textContent === "45");
   assert.equal(await checkoutPage.locator(".wv-commit").count(), 20);
+  await checkoutPage.waitForResponse(response => new URL(response.url()).searchParams.get("summary") === "1");
+  assert.equal(await filter.isChecked(), false);
 
   checkoutFixture.failMainWorktree(true);
   await worktreePicker.selectOption(mainWorktree.id);
@@ -393,15 +405,49 @@ try {
   assert.equal(switchedRequest.query.get("worktree"), mainWorktree.id);
   assert.equal(switchedRequest.query.has("base"), false);
   if (screenshotDir) await checkoutPage.screenshot({path: resolve(screenshotDir, "workspace-viewer-switched-worktree.png")});
+  assert.equal(await checkoutRepoPicker.locator(`option[value="${mainOnlyRepository}"]`).isEnabled(), true);
+  await checkoutPage.getByRole("button", {name: /子模块指针变更/}).click();
+  await checkoutPage.getByText("+Subproject commit " + head, {exact: true}).waitFor();
+  await checkoutPage.locator(`[data-wv-open-repo="${childRepository}"]`).click();
+  await checkoutPage.getByRole("button", {name: /Child commit/}).waitFor();
+  assert.equal(await checkoutPage.locator(".wv-tab").count(), 0);
+  assert.equal(await worktreePicker.inputValue(), mainWorktree.id);
+  assert.equal(await checkoutRepoPicker.inputValue(), childRepository);
+  await worktreePicker.selectOption(taskWorktree.id);
+  await checkoutPage.getByRole("button", {name: /Child commit/}).waitFor();
+  await checkoutPage.waitForFunction(id => document.querySelector("[data-wv-worktree]")?.value === id, taskWorktree.id);
+  assert.equal(await checkoutRepoPicker.inputValue(), childRepository);
+  await worktreePicker.selectOption(mainWorktree.id);
+  await checkoutPage.waitForFunction(id => document.querySelector("[data-wv-worktree]")?.value === id, mainWorktree.id);
+  await checkoutRepoPicker.selectOption(mainOnlyRepository);
+  await checkoutPage.getByRole("button", {name: /Child commit/}).waitFor();
+  await checkoutPage.locator('[data-wv-path="README.md"][data-wv-scope="uncommitted"]').click();
+  await checkoutPage.locator(".wv-code").waitFor();
+  await worktreePicker.selectOption(taskWorktree.id);
+  await checkoutPage.getByText(/所选仓库已不可用，已切回工作区根仓库/).waitFor();
+  assert.equal(await worktreePicker.inputValue(), taskWorktree.id);
+  assert.equal(await checkoutRepoPicker.inputValue(), "");
+  assert.equal(await filter.isChecked(), false);
+  assert.equal(await checkoutPage.locator(".wv-tab").count(), 0);
+  await worktreePicker.selectOption(mainWorktree.id);
+  await checkoutPage.getByRole("button", {name: /Main checkout commit/}).waitFor();
   await checkoutPage.getByRole("button", {name: "文件", exact: true}).click();
   await checkoutPage.getByRole("button", {name: /main-checkout\.txt/}).click();
   await checkoutPage.getByText("Working notes", {exact: true}).waitFor();
   assert.ok(checkoutFixture.queries.some(({view, query}) => view === "file" && query.get("worktree") === mainWorktree.id));
   assert.equal(new URL(checkoutPage.url()).searchParams.has("worktree"), false);
   await checkoutPage.reload();
-  await checkoutPage.getByRole("button", {name: /Latest commit/}).waitFor();
+  await checkoutPage.getByText(/相对基线暂无新提交/).waitFor();
   assert.equal(await worktreePicker.inputValue(), taskWorktree.id);
-  assert.equal(await filter.isChecked(), false);
+  assert.equal(await filter.isChecked(), true);
+  await checkoutPage.goto(origin + "/workspace-viewer?" + new URLSearchParams({task: task.id, repo: "modules/missing"}));
+  await checkoutPage.locator(".wv-empty").getByText(/请从顶部切换仓库或 worktree/).waitFor();
+  assert.equal(await checkoutRepoPicker.inputValue(), "modules/missing");
+  assert.equal(await checkoutRepoPicker.locator("option:checked").isDisabled(), true);
+  assert.equal(await worktreePicker.inputValue(), taskWorktree.id);
+  await worktreePicker.selectOption(mainWorktree.id);
+  await checkoutPage.getByText(/所选仓库已不可用，已切回工作区根仓库/).waitFor();
+  assert.equal(await checkoutRepoPicker.inputValue(), "");
   await checkoutFixture.ctx.close();
 
   const projects = await context(390, "en-US", true, false, true);
@@ -513,6 +559,8 @@ try {
   assert.equal(await branchSelect.locator('optgroup[label="Remote branches"]').locator(`option[value="${remoteRef}"]`).textContent(), "origin/release");
   const repositorySelect = viewer.getByRole("combobox", {name: "Repository"});
   assert.equal(await repositorySelect.locator('option[value=""]').textContent(), "AHA2");
+  assert.match(await repositorySelect.locator(`option[value="${childRepository}"]`).textContent(), /application · uncommitted changes/);
+  assert.equal(await repositorySelect.locator('option[value="modules/missing"]').isDisabled(), true);
   await viewer.getByText(/The submodule list may be incomplete/).waitFor();
   await viewer.getByText(/Reading registered submodules timed out/).waitFor();
   await checkHeader(viewer, 1280);
@@ -522,6 +570,8 @@ try {
   const commitGroup = viewer.locator('[data-wv-action="commits"]');
   const commitRows = viewer.locator(".wv-commit");
   const loadMore = viewer.getByRole("button", {name: "Load more", exact: true});
+  await viewer.getByRole("checkbox", {name: "Only commits after base"}).uncheck();
+  await loadMore.waitFor();
   assert.equal(await commitGroup.getAttribute("aria-expanded"), "true");
   assert.equal(await commitRows.count(), 20);
   await loadMore.click();
@@ -624,12 +674,12 @@ try {
   for (const width of [1280, 1024, 390]) await checkContentHead(viewer, width, true);
   await viewer.setViewportSize({width: 1024, height: 800});
   await viewer.getByRole("button", {name: /Update application pointer/}).click();
-  await viewer.getByText("Submodule update bbbbbbbb → aaaaaaaa").click();
+  await viewer.locator('[data-wv-scope="commit"]').getByText("Submodule update bbbbbbbb → aaaaaaaa").click();
   await viewer.getByText("-Subproject commit " + older, {exact: true}).waitFor();
   await viewer.getByText("+Subproject commit " + head, {exact: true}).waitFor();
   await viewer.getByRole("button", {name: "Close application"}).click();
   await viewer.getByRole("button", {name: /Close long-file-name/}).click();
-  await viewer.locator('[data-wv-scope="uncommitted"]').click();
+  await viewer.locator('[data-wv-scope="uncommitted"][data-wv-path="README.md"]').click();
   await viewer.locator(".wv-content-head .wv-badge").getByText("Uncommitted changes").waitFor();
   assert.equal(await viewer.locator(".wv-tab").count(), 1, "different scope reuses the tab for this path");
 
@@ -662,37 +712,32 @@ try {
   const beforeSwitch = desktop.queries.length;
   const rootSource = viewer.getByText("<script>literal only</script>", {exact: false});
   const childSource = viewer.getByText("Child source", {exact: true});
-  const rootTab = viewer.getByRole("button", {name: childPath + " · AHA2", exact: true});
-  const childTab = viewer.getByRole("button", {name: childPath + " · " + childRepository, exact: true});
+  const previewTab = viewer.locator(".wv-tab").getByRole("button", {name: childPath, exact: true});
   const fileRow = viewer.locator('[data-wv-scope="file"][data-wv-path="' + childPath + '"]');
   await repositorySelect.selectOption(childRepository);
   await fileRow.waitFor();
-  await rootSource.waitFor();
-  assert.equal(await viewer.locator(".wv-tab").count(), 1);
-  assert.equal(new URL(viewer.url()).searchParams.get("file"), "README.md");
-  assert.equal(new URL(viewer.url()).searchParams.get("fileRepo"), "");
+  assert.equal(await rootSource.count(), 0);
+  assert.equal(await viewer.locator(".wv-tab").count(), 0);
+  assert.equal(new URL(viewer.url()).searchParams.has("file"), false);
   assert.equal(new URL(viewer.url()).searchParams.get("repo"), childRepository);
   assert.equal(await viewer.locator("[data-wv-base]").getAttribute("title"), "Base release is unavailable in this repository. Using HEAD.");
   assert.equal(await viewer.locator(".wv-counts").count(), 0);
-  assert.ok(!desktop.queries.slice(beforeSwitch).some(({view}) => view === "file" || view === "diff"), "switching repositories leaves the open preview alone");
+  assert.ok(!desktop.queries.slice(beforeSwitch).some(({view}) => view === "file" || view === "diff"), "switching repositories does not refresh the previous preview");
   await fileRow.click();
   await childSource.waitFor();
-  assert.equal(await viewer.locator(".wv-tab").count(), 2);
-  await rootTab.click();
-  await rootSource.waitFor();
-  await childTab.click();
-  await childSource.waitFor();
+  assert.equal(await viewer.locator(".wv-tab").count(), 1);
   await repositorySelect.selectOption("");
   await fileRow.waitFor();
-  await childSource.waitFor();
-  assert.equal(new URL(viewer.url()).searchParams.get("fileRepo"), childRepository);
+  assert.equal(await childSource.count(), 0);
+  await previewTab.click();
+  await rootSource.waitFor();
   await repositorySelect.selectOption(childRepository);
   await fileRow.waitFor();
-  await rootTab.click();
-  await rootSource.waitFor();
+  await previewTab.click();
+  await childSource.waitFor();
   await viewer.reload();
-  await rootSource.waitFor();
-  assert.equal(await repositorySelect.inputValue(), childRepository, "URL restores navigation repo separately from the active file");
+  await childSource.waitFor();
+  assert.equal(await repositorySelect.inputValue(), childRepository, "URL restores the selected repo and its active file");
   assert.equal(await viewer.locator(".wv-tab").count(), 1);
   const afterReload = desktop.queries.length;
   await fileRow.click();
@@ -712,30 +757,18 @@ try {
   const fallback = viewer.locator(".wv-notice").filter({hasText: /Showing the workspace root/});
   await invalid.or(fallback).waitFor();
   assert.equal(await repositorySelect.inputValue(), childRepository, "an invalid repository on a later poll keeps the selected repository");
-  assert.equal(await viewer.locator(".wv-tab").count(), 2);
+  assert.equal(await viewer.locator(".wv-tab").count(), 1);
   assert.equal(new URL(viewer.url()).searchParams.get("repo"), childRepository);
   assert.equal(await invalid.isVisible(), true);
   await childDiff.waitFor();
-  await rootTab.click();
-  await rootSource.waitFor();
-  await childTab.click();
-  await childDiff.waitFor();
-  assert.equal(await viewer.locator(".wv-tab").count(), 2);
   desktop.restoreChild();
   await viewer.locator('[data-wv-action="refresh"]').click();
   await invalid.waitFor({state: "hidden"});
 
-  await repositorySelect.selectOption("modules/missing");
-  await viewer.getByText(/This repository has not been initialized or its Git data could not be read/).waitFor();
-  await childDiff.waitFor();
-  assert.equal(await viewer.locator(".wv-tab").count(), 2);
-  await repositorySelect.selectOption("");
-  await viewer.getByRole("button", {name: /Latest commit/}).waitFor();
-  assert.equal(new URL(viewer.url()).searchParams.has("repo"), false);
   assert.equal(await viewer.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
   const beforeInvalidLink = desktop.queries.length;
-  const staleLink = new URLSearchParams({task: task.id, repo: "modules/deleted", base: "child-base",
+  const staleLink = new URLSearchParams({task: task.id, repo: "modules/deleted", base: "child-base", branch: "refs/heads/old",
     file: childPath, scope: "commit", commit: head});
   await viewer.goto(origin + "/workspace-viewer?" + staleLink);
   const recovered = viewer.getByText("The selected repository is unavailable. Showing the workspace root.");
@@ -743,7 +776,7 @@ try {
   assert.equal(await repositorySelect.inputValue(), "");
   await viewer.getByRole("button", {name: /Latest commit/}).waitFor();
   const recoveredURL = new URL(viewer.url());
-  assert.ok(["repo", "file", "scope", "commit"].every(key => !recoveredURL.searchParams.has(key)));
+  assert.ok(["repo", "branch", "file", "scope", "commit"].every(key => !recoveredURL.searchParams.has(key)));
   assert.equal(await viewer.locator(".wv-tab").count(), 0);
   const recoveryQueries = desktop.queries.slice(beforeInvalidLink);
   assert.equal(recoveryQueries.filter(({query}) => query.get("repo") === "modules/deleted").length, 1);

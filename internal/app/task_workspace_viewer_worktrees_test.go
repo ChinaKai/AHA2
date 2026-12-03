@@ -226,10 +226,20 @@ func TestWorkspaceViewerWorktreeProbes(t *testing.T) {
 
 func TestWorkspaceViewerWorktrees(t *testing.T) {
 	testViewerGitSources(t, func(t *testing.T, dir string, source viewerFS) {
+		submodule := t.TempDir()
+		runViewerFixtureGit(t, submodule, "init", "-b", "sdk")
+		writeViewerFixture(t, submodule, "readme.txt", "submodule contents\n")
+		runViewerFixtureGit(t, submodule, "add", "readme.txt")
+		runViewerFixtureGit(t, submodule, "commit", "-m", "SDK")
+		subHead := runViewerFixtureGit(t, submodule, "rev-parse", "HEAD")
+		const sdk = "modules/sdk"
+		const mainOnly = "modules/main-only"
+
 		runViewerFixtureGit(t, dir, "init", "-b", "main")
 		writeViewerFixture(t, dir, ".git/info/exclude", "/.aha2-worktrees/\n")
 		writeViewerFixture(t, dir, "readme.txt", "initial\n")
 		runViewerFixtureGit(t, dir, "add", ".")
+		runViewerFixtureGit(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+subHead+","+sdk)
 		runViewerFixtureGit(t, dir, "commit", "-m", "initial")
 		base := runViewerFixtureGit(t, dir, "rev-parse", "HEAD")
 		taskDir := filepath.Join(t.TempDir(), "task")
@@ -239,6 +249,10 @@ func TestWorkspaceViewerWorktrees(t *testing.T) {
 		writeViewerFixture(t, topic, "readme.txt", "topic commit\n")
 		runViewerFixtureGit(t, topic, "commit", "-am", "topic commit")
 		writeViewerFixture(t, dir, "readme.txt", "main commit\n")
+		for _, rel := range []string{sdk, mainOnly} {
+			runViewerFixtureGit(t, dir, "clone", submodule, rel)
+		}
+		runViewerFixtureGit(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+subHead+","+mainOnly)
 		runViewerFixtureGit(t, dir, "commit", "-am", "main commit")
 		head := runViewerFixtureGit(t, dir, "rev-parse", "HEAD")
 		writeViewerFixture(t, dir, "readme.txt", "main edit\n")
@@ -362,6 +376,30 @@ func TestWorkspaceViewerWorktrees(t *testing.T) {
 		if main.Base != "" || main.BaselineAvailable || main.Branch != "main" || main.Head != head ||
 			main.Ahead != 0 || main.Behind != 0 || len(main.Commits) != 2 || len(main.Uncommitted) != 2 {
 			t.Fatalf("main state: %+v", main)
+		}
+		for _, rel := range []string{sdk, mainOnly} {
+			if !slices.ContainsFunc(main.Items, func(item viewerRepository) bool { return item.ID == rel && item.Readable }) {
+				t.Fatalf("main worktree did not discover its initialized repository %s: %+v", rel, main.Items)
+			}
+			value, err := view(WorkspaceViewerRequest{View: "state", Worktree: mainID, Repo: rel})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sub := value.(viewerState); sub.Head != subHead || sub.Branch != "sdk" || !slices.Equal(sub.Worktrees, main.Worktrees) {
+				t.Fatalf("explicit worktree + repo %s: %+v", rel, sub)
+			}
+		}
+		value, err := view(WorkspaceViewerRequest{View: "state", Worktree: byName["topic"].ID, Repo: sdk, Branch: "refs/heads/sdk"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unavailable := value.(viewerState); !unavailable.RepositoryUnavailable ||
+			!slices.Equal(unavailable.Worktrees, main.Worktrees) ||
+			!slices.ContainsFunc(unavailable.Items, func(item viewerRepository) bool { return item.ID == sdk && !item.Readable }) {
+			t.Fatalf("uninitialized submodule should retain both selectors: %+v", unavailable)
+		}
+		if _, err := view(WorkspaceViewerRequest{View: "state", Worktree: byName["topic"].ID, Repo: mainOnly}); !errors.Is(err, ErrViewerRepository) {
+			t.Fatalf("repo registered only on main should be unknown on topic: %v", err)
 		}
 		topicState := readState(byName["topic"].ID)
 		if topicState.Base != "main" || topicState.Branch != "topic" || topicState.Ahead != 1 || topicState.Behind != 1 {

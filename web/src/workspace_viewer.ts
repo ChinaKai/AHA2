@@ -17,6 +17,7 @@ interface Change {
   binary?: boolean;
   masked?: boolean;
   gitlink?: {old?: string; new?: string; index?: string};
+  submodule?: string;
 }
 
 interface Commit {
@@ -72,6 +73,7 @@ interface Repository {
   name: string;
   path: string;
   readable: boolean;
+  dirty?: boolean;
 }
 
 interface Worktree {
@@ -138,7 +140,10 @@ const copy: Record<string, Record<string, string>> = {
     invalidBranch: "所选分支不存在或已不可用。",
     repository: "仓库",
     repositoryUnavailableLabel: "{name}（不可用）",
-    repositoryUnavailable: "这个仓库尚未初始化，或无法读取 Git 数据。",
+    repositoryUnavailable: "这个仓库尚未初始化，或无法读取 Git 数据。请从顶部切换仓库或 worktree。",
+    dirtyRepository: "{name} · 有未提交变更",
+    dirtySubmodule: "子模块有未提交变更",
+    gitlinkDiff: "{path} · 子模块指针变更",
     invalidRepository: "找不到所选仓库，或该仓库已不在工作区仓库列表中。",
     repositoryRecovered: "所选仓库已不可用，已切回工作区根仓库。",
     repositoriesTruncated: "子模块列表可能不完整。",
@@ -170,6 +175,7 @@ const copy: Record<string, Record<string, string>> = {
     commits: "当前分支的提交",
     baselineOnly: "只看基线之后",
     baselineOnlyUnavailable: "当前没有可用基线，显示当前分支的提交。",
+    noCommitsAfterBase: "相对基线暂无新提交，取消勾选可查看完整历史。",
     commitFileCount: "{count} 个文件",
     baseChanges: "与基线的差异",
     noCommonAncestor: "该分支与基线无共同祖先，无法计算基线差异。",
@@ -226,7 +232,10 @@ const copy: Record<string, Record<string, string>> = {
     invalidBranch: "The selected branch is missing or unavailable.",
     repository: "Repository",
     repositoryUnavailableLabel: "{name} (unavailable)",
-    repositoryUnavailable: "This repository has not been initialized or its Git data could not be read.",
+    repositoryUnavailable: "This repository has not been initialized or its Git data could not be read. Choose another repository or worktree above.",
+    dirtyRepository: "{name} · uncommitted changes",
+    dirtySubmodule: "Submodule has uncommitted changes",
+    gitlinkDiff: "{path} · Submodule pointer changes",
     invalidRepository: "The selected repository is missing or is no longer in the workspace repository list.",
     repositoryRecovered: "The selected repository is unavailable. Showing the workspace root.",
     repositoriesTruncated: "The submodule list may be incomplete.",
@@ -258,6 +267,7 @@ const copy: Record<string, Record<string, string>> = {
     commits: "Current branch commits",
     baselineOnly: "Only commits after base",
     baselineOnlyUnavailable: "No usable base. Showing commits on the current branch.",
+    noCommitsAfterBase: "No commits after the base. Clear the checkbox to see the full history.",
     commitFileCount: "{count} files",
     baseChanges: "Diff against base",
     noCommonAncestor: "This branch and the base have no common ancestor. The diff against base is unavailable.",
@@ -509,11 +519,13 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
   let branch = url.searchParams.get("branch") || "";
   let worktree = "";
   let baselineOnly = false;
+  let preferBaselineOnly = true;
   const repositoryBases = new Map<string, string>();
   const repositoryBranches = new Map<string, string>();
   if (initialFileRepo !== null && initialFileBranch !== null) repositoryBranches.set(initialFileRepo, initialFileBranch);
   let branchMenu: {options: Branch[]; current: string; title: string; checkedOutRef: string; notices: string[]} | undefined;
   let repositories: Repository[] = [];
+  let worktrees: Worktree[] = [];
   let state: ViewerState | undefined;
   let wrap = false;
   let ignoreWhitespace = false;
@@ -593,10 +605,10 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       : visibleBase || (baseline ? label("automaticBase", {base: baseline}) : automatic);
     const repositoryLabel = (item: Repository) => {
       const name = item.path || item.name || state?.name || label("title");
-      return item.readable ? name : label("repositoryUnavailableLabel", {name});
+      if (!item.readable) return label("repositoryUnavailableLabel", {name});
+      return item.dirty ? label("dirtyRepository", {name}) : name;
     };
     const currentRepository = repositories.find(item => item.id === repo);
-    const worktrees = state?.worktrees || [];
     const currentWorktree = worktrees.find(item => worktree ? item.id === worktree : item.default);
     const worktreeLabel = (item: Worktree) => [
       item.name, item.branch || (item.head ? label("detached", {head: item.head}) : ""),
@@ -617,7 +629,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
             ${worktrees.map(item => `<option value="${html(item.id)}" title="${html(item.path || "")}" ${item === currentWorktree ? "selected" : ""} ${item.unavailable ? "disabled" : ""}>${html(worktreeLabel(item))}</option>`).join("")}
           </select></label>` : ""}
         ${repositories.length > 0 ? `<select data-wv-repo aria-label="${label("repository")}" title="${html(currentRepository ? repositoryLabel(currentRepository) : label("repository"))}">
-          ${repositories.map(item => `<option value="${html(item.id)}" ${item.id === repo ? "selected" : ""}>${html(repositoryLabel(item))}</option>`).join("")}
+          ${repositories.map(item => `<option value="${html(item.id)}" ${item.id === repo ? "selected" : ""} ${item.readable ? "" : "disabled"}>${html(repositoryLabel(item))}</option>`).join("")}
         </select>` : ""}
         ${branchMenu || branch ? `<span class="wv-branch">${icon("branch")}
           <select data-wv-branch aria-label="${label("branch")}" title="${html(branchTitle)}" ${branchNotices.length ? 'aria-describedby="wv-branch-notices"' : ""}>
@@ -658,11 +670,18 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
 
   function changeList(changes: Change[], scope: Scope, commit = ""): string {
     if (!changes.length) return `<p class="wv-hint">${label("noChanges")}</p>`;
-    return `<ul class="wv-list">${changes.map(change => `
-      <li><button type="button" class="wv-row" data-wv-path="${encodeURIComponent(change.path)}" data-wv-scope="${scope}" data-wv-commit="${commit}" title="${html(change.path)}">
-        <span class="wv-row-name">${icon(change.masked ? "shield" : "file")}<span>${html(change.path)}</span></span>
+    return `<ul class="wv-list">${changes.map(change => {
+      const submodule = change.submodule;
+      const openSubmodule = submodule ? `<button type="button" class="wv-row" data-wv-open-repo="${html(submodule)}" title="${html(change.path)}">
+        <span class="wv-row-name">${icon("folder")}<span>${html(change.path)}</span></span>
+        <span class="wv-stat wv-submodule-stat">${label("dirtySubmodule")}</span>
+      </button>` : "";
+      const diff = !submodule || change.gitlink ? `<button type="button" class="wv-row" data-wv-path="${encodeURIComponent(change.path)}" data-wv-scope="${scope}" data-wv-commit="${commit}" title="${html(change.path)}">
+        <span class="wv-row-name">${icon(change.masked ? "shield" : "file")}<span>${html(submodule ? label("gitlinkDiff", {path: change.path}) : change.path)}</span></span>
         <span class="wv-stat${change.gitlink ? " wv-gitlink-stat" : ""}">${changeStat(change)}</span>
-      </button></li>`).join("")}</ul>`;
+      </button>` : "";
+      return `<li>${openSubmodule}${diff}</li>`;
+    }).join("")}</ul>`;
   }
 
   function renderChanges(): string {
@@ -704,7 +723,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
         </label>
       </div>
       ${state!.baselineAvailable ? "" : `<p class="wv-hint" id="wv-baseline-filter-hint">${label("baselineOnlyUnavailable")}</p>`}
-      ${commitsOpen ? history || `<p class="wv-hint">${label("noCommits")}</p>` : ""}
+      ${commitsOpen ? history || `<p class="wv-hint">${label(baselineOnly ? "noCommitsAfterBase" : "noCommits")}</p>` : ""}
       ${commitsOpen && visibleCommitCount < commits.length ? `<button type="button" class="wv-row" data-wv-action="loadMoreCommits">${label("loadMoreCommits")}</button>` : ""}
     </section>
     ${state!.mergeBase ? `<section class="wv-group">
@@ -756,11 +775,13 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
 
   function renderTabs(): void {
     const scroll = tabBar.querySelector(".wv-tab-list")?.scrollLeft || 0;
-    tabBar.hidden = tabs.length === 0;
+    const visible = (tab: Tab) => tab.repo === repo || tab === selected;
+    tabBar.hidden = !!state?.repositoryUnavailable || !tabs.some(visible);
     tabBar.innerHTML = `<div class="wv-tab-list" aria-label="${label("tabs")}">${tabs.map((tab, index) => {
+      if (!visible(tab)) return "";
       const name = fileName(tab.path);
       const repository = tab.repo || repositories[0]?.name || state?.name;
-      const duplicate = tabs.some(other => other.repo !== tab.repo && fileName(other.path) === name);
+      const duplicate = tabs.some(other => visible(other) && other.repo !== tab.repo && fileName(other.path) === name);
       const caption = duplicate && repository ? `${name} · ${repository}` : name;
       const closeLabel = html(label("closeTab", {file: caption}));
       return `<div class="wv-tab" data-wv-tab="${index}">
@@ -790,8 +811,8 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     const focusAttr = focusedControl?.getAttributeNames().find(name => name.startsWith("data-wv-"));
     const focusValue = focusAttr ? focusedControl?.getAttribute(focusAttr) : null;
     currentHunk = -1;
-    if (!selected) {
-      content.innerHTML = state?.repositoryUnavailable ? "" : `<div class="wv-empty">${icon("file")}<p>${label("empty")}</p></div>`;
+    if (state?.repositoryUnavailable || !selected) {
+      content.innerHTML = `<div class="wv-empty">${icon("file")}<p>${label(state?.repositoryUnavailable ? "repositoryUnavailable" : "empty")}</p></div>`;
       return;
     }
     const tab = selected;
@@ -887,7 +908,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
 
   function close(index: number): void {
     const [removed] = tabs.splice(index, 1);
-    if (removed === selected) select(tabs[index] || tabs[index - 1]);
+    if (removed === selected) select(tabs.slice(index).find(tab => tab.repo === repo) || tabs.slice(0, index).reverse().find(tab => tab.repo === repo));
     else renderTabs();
     tabBar.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
   }
@@ -942,13 +963,8 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
   }
 
   function switchRepository(nextRepo: string, recoveryNotice = ""): void {
-    if (worktree) {
-      worktree = "";
-      clearTabs();
-    } else {
-      repositoryBases.set(repo, base);
-      repositoryBranches.set(repo, branch);
-    }
+    repositoryBases.set(repo, base);
+    repositoryBranches.set(repo, branch);
     repo = nextRepo;
     base = repositoryBases.get(repo) ?? (repo ? repositoryBases.get("") || "" : "");
     branch = repositoryBranches.get(repo) || "";
@@ -956,7 +972,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     initialFile = null;
     state = undefined;
     resetNavigation();
-    saveLocation();
+    select(undefined);
     renderHeader();
     renderNavigation();
     showNotice(t("common.loading"));
@@ -991,7 +1007,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     const controller = new AbortController();
     statusRequest = controller;
     const switchingWorktree = nextWorktree !== undefined;
-    let filter = nextBaselineOnly ?? baselineOnly;
+    const filter = nextBaselineOnly ?? preferBaselineOnly;
     try {
       const branchParam: Record<string, string> = branch && !switchingWorktree ? {branch} : {};
       let fetchFull = !poll || !state;
@@ -1004,32 +1020,50 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
         const params = {...branchParam};
         if (base && !switchingWorktree) params.base = base;
         if (filter) params.baseline_commits = "1";
+        let nextRepo = repo;
         let next: ViewerState;
         try {
-          next = await read<ViewerState>("state", params, controller.signal, repo, nextWorktree);
+          next = await read<ViewerState>("state", params, controller.signal, nextRepo, nextWorktree);
         } catch (reason) {
-          if (controller.signal.aborted || !params.base ||
-              (reason as {code?: string})?.code !== "workspace_viewer_invalid_revision") throw reason;
-          delete params.base;
-          delete params.baseline_commits;
-          next = await read<ViewerState>("state", params, controller.signal, repo, nextWorktree);
           if (controller.signal.aborted) return;
-          base = "";
-          filter = false;
-          resetBaseTabs();
-          recoveryNotice = label("invalidRevision");
+          const code = (reason as {code?: string})?.code;
+          if (switchingWorktree && nextRepo &&
+              (code === "workspace_viewer_invalid_repository" || code === "workspace_viewer_repository_discovery_incomplete" ||
+               code === "workspace_viewer_repository_unavailable")) {
+            nextRepo = "";
+            recoveryNotice = label("repositoryRecovered");
+            next = await read<ViewerState>("state", params, controller.signal, nextRepo, nextWorktree);
+          } else if (params.base && code === "workspace_viewer_invalid_revision") {
+            delete params.base;
+            next = await read<ViewerState>("state", params, controller.signal, nextRepo, nextWorktree);
+            if (controller.signal.aborted) return;
+            base = "";
+            resetBaseTabs();
+            recoveryNotice = label("invalidRevision");
+          } else {
+            throw reason;
+          }
+        }
+        if (!controller.signal.aborted && switchingWorktree && next.repositoryUnavailable) {
+          nextRepo = "";
+          recoveryNotice = label("repositoryRecovered");
+          next = await read<ViewerState>("state", params, controller.signal, nextRepo, nextWorktree);
         }
         if (controller.signal.aborted) return;
         if (switchingWorktree && (!next.isGit || next.repositoryUnavailable)) throw new Error(label("unavailableWorktree"));
         if (switchingWorktree) {
           worktree = nextWorktree;
+          repo = nextRepo;
           base = branch = "";
+          repositoryBases.clear();
+          repositoryBranches.clear();
           resetNavigation();
           clearTabs();
         }
         const onlyAfterBase = filter && !!next.baselineAvailable;
         if (baselineOnly !== onlyAfterBase) visibleCommitCount = commitPageSize;
         baselineOnly = onlyAfterBase;
+        preferBaselineOnly = filter;
         const first = !loaded;
         loaded = true;
         const latest = next.commits?.[0]?.id;
@@ -1048,6 +1082,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
           ].filter(Boolean),
         } : undefined;
         repositories = next.repositories || [];
+        worktrees = next.worktrees || [];
         document.title = `${next.name} · AHA2`;
         if (!next.isGit && !next.repositoryUnavailable) {
           mode = "files";
@@ -1061,7 +1096,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
         }
         renderHeader();
         renderNavigation();
-        if (first && initialFile && (!next.repositoryUnavailable || (initialFileRepo !== null && initialFileRepo !== repo))) {
+        if (first && initialFile && !next.repositoryUnavailable) {
           const fileRepo = initialFileRepo ?? repo;
           const fileIsGit = fileRepo === repo ? next.isGit : repositories.some(item => item.id === fileRepo);
           const scope = fileIsGit && (initialScope === "uncommitted" || initialScope === "commit" || initialScope === "base")
@@ -1074,6 +1109,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
           open(initialFile, scope, url.searchParams.get("commit") || "", fileRepo,
             fileRepo === repo ? undefined : initialFileBase || "", initialFileBranch ?? (fileRepo === repo ? branch : ""));
         }
+        if (next.repositoryUnavailable && selected) select(undefined);
         initialFile = null;
         renderTabs();
         if (!selected) renderContent();
@@ -1085,7 +1121,6 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
         if (state.repositoryDeadlineReached) notices.push(label("repositoryDeadlineReached"));
         if (state.repositorySizeReached) notices.push(label("repositorySizeReached"));
       }
-      if (state?.repositoryUnavailable) notices.push(label("repositoryUnavailable"));
       showNotice(notices.filter(Boolean).join(" "));
       if (state?.repositoryUnavailable) return;
       if (mode === "files") {
@@ -1103,7 +1138,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       } else if (nextBaselineOnly !== undefined) {
         renderNavigation();
         showNotice(errorText(reason));
-      } else if (!loaded && repo && !branch && (reason as {code?: string})?.code === "workspace_viewer_invalid_repository") {
+      } else if (!loaded && repo && (reason as {code?: string})?.code === "workspace_viewer_invalid_repository") {
         switchRepository("", label("repositoryRecovered"));
       } else {
         const message = errorText(reason);
@@ -1129,7 +1164,11 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
   navigation.addEventListener("click", event => {
     const button = (event.target as Element).closest<HTMLButtonElement>("button");
     if (!button || !state) return;
-    const {wvFolder, wvPath, wvScope, wvCommit, wvToggleCommit, wvCopyCommit, wvAction} = button.dataset;
+    const {wvFolder, wvPath, wvScope, wvCommit, wvToggleCommit, wvCopyCommit, wvAction, wvOpenRepo} = button.dataset;
+    if (wvOpenRepo) {
+      switchRepository(wvOpenRepo);
+      return;
+    }
     if (wvCopyCommit) {
       copyStatus.textContent = "";
       void copyText(wvCopyCommit).then(
@@ -1186,7 +1225,9 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       tabBar.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
     }
     if (wvAction === "closeAll") {
-      tabs.length = 0;
+      for (let index = tabs.length - 1; index >= 0; index--) {
+        if (tabs[index].repo === repo || tabs[index] === selected) tabs.splice(index, 1);
+      }
       select(undefined);
     }
   });
@@ -1226,6 +1267,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       loaded = false;
       mode = "changes";
       repositories = [];
+      worktrees = [];
       repositoryBases.clear();
       repositoryBranches.clear();
       clearTabs();
@@ -1234,14 +1276,14 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       return;
     }
     if (input.hasAttribute("data-wv-worktree")) {
-      const item = state?.worktrees?.find(item => item.id === input.value);
+      const item = worktrees.find(item => item.id === input.value);
       if (!item || item.unavailable) return;
       renderHeader();
       void refresh({nextWorktree: item.default ? "" : item.id});
       return;
     }
     if (input.hasAttribute("data-wv-repo")) {
-      switchRepository(input.value);
+      if (repositories.some(item => item.id === input.value && item.readable)) switchRepository(input.value);
       return;
     }
     if (input.hasAttribute("data-wv-branch")) {

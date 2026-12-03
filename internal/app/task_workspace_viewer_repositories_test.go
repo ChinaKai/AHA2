@@ -85,6 +85,10 @@ func TestWorkspaceViewerRepositories(t *testing.T) {
 		}
 		writeViewerFixture(t, childDir, "shared.txt", "working change in child\n")
 		writeViewerFixture(t, childDir, ".env", "hidden\n")
+		writeViewerFixture(t, childDir, ".gitattributes", "shared.txt filter=sideeffect\n")
+		runViewerFixtureGit(t, childDir, "add", ".gitattributes")
+		runViewerFixtureGit(t, childDir, "config", "filter.sideeffect.clean", "echo run > callback-ran")
+		runViewerFixtureGit(t, childDir, "config", "filter.sideeffect.required", "true")
 		rootIndex := filepath.Join(dir, ".git", "index")
 		childIndex := filepath.Join(dir, ".git", "modules", "application", "index")
 		indexBefore := map[string]os.FileInfo{}
@@ -124,7 +128,7 @@ func TestWorkspaceViewerRepositories(t *testing.T) {
 					t.Fatalf("root repository: %+v", item)
 				}
 			case child:
-				if item.Name != "application" || item.Path != child || !item.Initialized || !item.Readable || item.Head != childHead || item.Branch != "feature" || item.Detached {
+				if item.Name != "application" || item.Path != child || !item.Initialized || !item.Readable || item.Head != childHead || item.Branch != "feature" || item.Detached || !item.Dirty {
 					t.Fatalf("submodule: %+v", item)
 				}
 			case nested:
@@ -136,7 +140,7 @@ func TestWorkspaceViewerRepositories(t *testing.T) {
 					t.Fatalf("unavailable repository: %+v", item)
 				}
 			case "external":
-				if !item.Initialized || item.Readable || item.Head != "" {
+				if !item.Initialized || item.Readable || item.Head != "" || item.Dirty {
 					t.Fatalf("external Git metadata: %+v", item)
 				}
 			}
@@ -146,6 +150,9 @@ func TestWorkspaceViewerRepositories(t *testing.T) {
 		}
 		if got := read(WorkspaceViewerRequest{View: "state", Summary: true}).(viewerState); got.Version != state.Version {
 			t.Fatalf("root summary version %s, full %s", got.Version, state.Version)
+		}
+		if _, err := os.Stat(filepath.Join(childDir, "callback-ran")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("submodule dirt probe ran a repository-configured filter: %v", err)
 		}
 
 		state = read(WorkspaceViewerRequest{View: "state", Repo: child, Base: "main"}).(viewerState)
@@ -186,6 +193,8 @@ func TestWorkspaceViewerRepositories(t *testing.T) {
 			}
 		}
 		assertIndexUnchanged(childIndex)
+		runViewerFixtureGit(t, childDir, "config", "--unset", "filter.sideeffect.required")
+		runViewerFixtureGit(t, childDir, "config", "--unset", "filter.sideeffect.clean")
 		runViewerFixtureGit(t, childDir, "branch", "main", childHead)
 		runViewerFixtureGit(t, childDir, "add", "shared.txt")
 		runViewerFixtureGit(t, childDir, "commit", "-m", "child change")
@@ -228,6 +237,7 @@ func TestWorkspaceViewerLinkedWorktreeSubmodule(t *testing.T) {
 	testViewerGitSources(t, func(t *testing.T, worktree string, source viewerFS) {
 		isolateViewerGitConfig(t)
 		const child = "libs/sub"
+		const directoryChild = "application"
 		submodule := t.TempDir()
 		runViewerFixtureGit(t, submodule, "init", "-b", "main")
 		writeViewerFixture(t, submodule, "source.txt", "original\n")
@@ -238,9 +248,17 @@ func TestWorkspaceViewerLinkedWorktreeSubmodule(t *testing.T) {
 		main := t.TempDir()
 		runViewerFixtureGit(t, main, "init", "-b", "main")
 		runViewerFixtureGit(t, main, "-c", "protocol.file.allow=always", "submodule", "add", submodule, child)
+		runViewerFixtureGit(t, main, "-c", "protocol.file.allow=always", "submodule", "add", submodule, directoryChild)
+		writeViewerFixture(t, main, "parent.txt", "parent contents\n")
+		runViewerFixtureGit(t, main, "add", "parent.txt")
 		runViewerFixtureGit(t, main, "commit", "-m", "Add submodule")
 		runViewerFixtureGit(t, main, "worktree", "add", "--detach", worktree, "HEAD")
-		runViewerFixtureGit(t, worktree, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+		runViewerFixtureGit(t, worktree, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--", child)
+		runViewerFixtureGit(t, worktree, "clone", submodule, directoryChild)
+		directoryChildDir := filepath.Join(worktree, directoryChild)
+		runViewerFixtureGit(t, directoryChildDir, "checkout", "-b", "application-feature")
+		writeViewerFixture(t, directoryChildDir, "source.txt", "edited application source\n")
+		runViewerFixtureGit(t, directoryChildDir, "add", "source.txt")
 		childDir := filepath.Join(worktree, filepath.FromSlash(child))
 		actualGitDir := runViewerFixtureGit(t, childDir, "rev-parse", "--absolute-git-dir")
 		worktreeGitDir := runViewerFixtureGit(t, worktree, "rev-parse", "--absolute-git-dir")
@@ -249,12 +267,22 @@ func TestWorkspaceViewerLinkedWorktreeSubmodule(t *testing.T) {
 			viewerModuleTarget(filepath.Join(common, "modules"), actualGitDir) {
 			t.Fatalf("expected worktree-local submodule metadata: gitdir=%q, worktree gitdir=%q, common=%q", actualGitDir, worktreeGitDir, common)
 		}
+		switch fs := source.(type) {
+		case nativeViewerFS:
+			fs.gitDir = worktreeGitDir
+			source = fs
+		case remoteViewerFS:
+			fs.root = main
+			fs.checkout = &viewerRemoteWorktree{Dir: worktree, Common: common}
+			source = fs
+		}
 		writeViewerFixture(t, childDir, "source.txt", "modified in worktree\n")
 
 		read := func(req WorkspaceViewerRequest) any {
 			t.Helper()
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
+			req.workspaceRoot = main
 			value, err := readWorkspaceView(ctx, source, domain.Task{}, "Linked worktree", "original-repository", req)
 			if err != nil {
 				t.Fatalf("%+v: %v", req, err)
@@ -279,6 +307,27 @@ func TestWorkspaceViewerLinkedWorktreeSubmodule(t *testing.T) {
 			t.Fatalf("submodule diff: %+v", diff)
 		}
 		t.Log("read the submodule file and its uncommitted diff")
+
+		for _, sub := range []struct{ repo, branch, content string }{
+			{child, "", "modified in worktree"},
+			{directoryChild, "application-feature", "edited application source"},
+		} {
+			state := read(WorkspaceViewerRequest{View: "state", Repo: sub.repo}).(viewerState)
+			if state.Head != head || state.Branch != sub.branch ||
+				len(state.Commits) != 1 || state.Commits[0].Subject != "Submodule source" ||
+				len(state.Uncommitted) != 1 || state.Uncommitted[0].Path != "source.txt" ||
+				len(state.Worktrees) != 2 || !state.Worktrees[0].Main || !state.Worktrees[1].Default {
+				t.Fatalf("submodule %s should keep outer worktrees and use its own status and history: %+v", sub.repo, state)
+			}
+			req := WorkspaceViewerRequest{View: "diff", Repo: sub.repo, Path: "source.txt", Scope: "uncommitted"}
+			if diff := read(req).(viewerContent); !strings.Contains(diff.Text, "+"+sub.content+"\n") {
+				t.Fatalf("linked worktree diff for %s: %+v", sub.repo, diff)
+			}
+			req.Worktree = state.Worktrees[0].ID
+			if diff := read(req).(viewerContent); diff.Text != "" {
+				t.Fatalf("switching worktrees should open the clean main copy of %s: %+v", sub.repo, diff)
+			}
+		}
 
 		const ref = "refs/custom/topic"
 		runViewerFixtureGit(t, childDir, "update-ref", ref, head)
@@ -309,7 +358,7 @@ func TestWorkspaceViewerDiscoversMoreThan64Repositories(t *testing.T) {
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("Git link fixture: %v: %s", err, output)
 		}
-		repos, err := source.repositories(t.Context())
+		repos, err := source.repositories(t.Context(), false)
 		if err != nil || len(repos.Items) != linksCount+1 || repos.Truncated ||
 			repos.Items[0].ID != "" || repos.Items[0].Name != filepath.Base(dir) || repos.Items[linksCount].ID != "module-69" {
 			t.Fatalf("complete repository discovery: %+v, %v", repos, err)
@@ -380,12 +429,22 @@ func TestWorkspaceViewerGitlinkChanges(t *testing.T) {
 		writeViewerFixture(t, childDir, "code.txt", "dirty child worktree\n")
 		writeViewerFixture(t, childDir, "untracked.txt", "untracked child data\n")
 		dirty := read(WorkspaceViewerRequest{View: "state"}).(viewerState)
-		if len(dirty.Uncommitted) != 0 || dirty.Version != state.Version {
-			t.Fatalf("child worktree dirt leaked into parent state: %+v", dirty.Uncommitted)
+		if len(dirty.Uncommitted) != 1 || dirty.Uncommitted[0].Submodule != child ||
+			dirty.Uncommitted[0].Gitlink != nil || dirty.Version == state.Version {
+			t.Fatalf("parent should show dirt separately from a pointer change: %+v", dirty.Uncommitted)
+		}
+		if diff := read(WorkspaceViewerRequest{View: "diff", Scope: "uncommitted", Path: child}).(viewerContent); diff.Text != "" {
+			t.Fatalf("unchanged pointer produced a parent diff: %+v", diff)
+		}
+		if summary := read(WorkspaceViewerRequest{View: "state", Summary: true}).(viewerState); summary.Version != dirty.Version {
+			t.Fatalf("summary missed submodule dirt: %s, want %s", summary.Version, dirty.Version)
 		}
 		runViewerFixtureGit(t, childDir, "checkout", "--force", "--detach", old)
 		state = read(WorkspaceViewerRequest{View: "state"}).(viewerState)
 		assertLink(state.Uncommitted, viewerGitlink{Old: newHead, New: old})
+		if state.Uncommitted[0].Submodule != child {
+			t.Fatalf("pointer change lost untracked child dirt: %+v", state.Uncommitted)
+		}
 		assertPreview("uncommitted", newHead, old)
 		summary := read(WorkspaceViewerRequest{View: "state", Summary: true}).(viewerState)
 		if summary.Version == dirty.Version || summary.Version != state.Version {
@@ -478,7 +537,7 @@ func TestWorkspaceViewerGitlinksSurviveLargeDirectoryScan(t *testing.T) {
 		runViewerFixtureGit(t, filepath.Join(dir, "build", "a"), "init", "-b", "main")
 
 		start := time.Now()
-		repos, err := source.repositories(t.Context())
+		repos, err := source.repositories(t.Context(), false)
 		t.Logf("discovery took %s, timed out=%t, listed=%d repositories", time.Since(start).Round(time.Millisecond), repos.DeadlineReached, len(repos.Items))
 		if err != nil {
 			t.Fatal(err)

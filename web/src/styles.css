@@ -4079,8 +4079,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .wv-commit-info { display: none; grid-column: 1 / -1; padding: var(--space-2); color: var(--muted); background: var(--surface-soft); font-size: var(--font-size-12); white-space: pre-wrap; overflow-wrap: anywhere; }
 .wv-commit-heading:has(.wv-commit-title:focus-visible) .wv-commit-info { display: block; }
 .wv-stat { font-family: var(--font-mono); font-size: var(--font-size-11); }
-.wv-row:has(.wv-gitlink-stat) { flex-wrap: wrap; gap: 0; }
-.wv-gitlink-stat { flex-basis: 100%; padding-inline-start: calc(15px + var(--space-1)); }
+.wv-row:has(.wv-gitlink-stat, .wv-submodule-stat) { flex-wrap: wrap; gap: 0; }
+.wv-gitlink-stat, .wv-submodule-stat { flex-basis: 100%; padding-inline-start: calc(15px + var(--space-1)); }
 .wv-plus { color: var(--color-success-ink); }
 .wv-minus { color: var(--color-danger-ink); }
 .wv-hint, .wv-truncated { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted); font-size: var(--font-size-12); }

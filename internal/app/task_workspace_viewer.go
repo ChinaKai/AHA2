@@ -74,7 +74,7 @@ type viewerFS interface {
 	tree(context.Context, string) (viewerTree, error)
 	file(context.Context, string) (viewerContent, error)
 	git(ctx context.Context, limit int, readLineEndings bool, args ...string) (viewerGitOutput, error)
-	repositories(context.Context) (viewerRepositories, error)
+	repositories(ctx context.Context, probeDirty bool) (viewerRepositories, error)
 	openRepository(context.Context, string) (viewerFS, func(), error)
 	checkWorktreePaths(context.Context, string, []string) (viewerWorktreePaths, error)
 	openWorktree(context.Context, viewerWorktreePaths, string) (viewerFS, func(), error)
@@ -239,14 +239,41 @@ func readWorkspaceView(ctx context.Context, source viewerFS, task domain.Task, n
 		return nil, ErrViewerPath
 	}
 
-	var repos viewerRepositories
-	var selected viewerRepository
 	if req.Repo != "" && !validViewerRepositoryPath(req.Repo) {
 		return nil, ErrViewerRepository
 	}
+	// The outer repository owns the worktree list. Its selected checkout
+	// determines which submodules can be opened.
+	var worktrees []viewerWorktree
+	listWorktrees := false
+	if req.Worktree != "" || req.View == "state" && !req.Availability && req.workspaceRoot != "" {
+		var err error
+		listWorktrees, err = source.gitMarker(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !listWorktrees && req.Worktree != "" {
+			return nil, ErrViewerGit
+		}
+	}
+	if listWorktrees {
+		items, checkout, closeCheckout, err := selectViewerWorktree(ctx, source, req)
+		if err != nil {
+			return nil, err
+		}
+		worktrees = items
+		if checkout != nil {
+			defer closeCheckout()
+			source = checkout
+			task.BaseCommit, task.TargetBranch = "", ""
+		}
+	}
+
+	var repos viewerRepositories
+	var selected viewerRepository
 	if req.View == "state" || req.Repo != "" {
 		var err error
-		repos, err = source.repositories(ctx)
+		repos, err = source.repositories(ctx, req.View == "state" && !req.Availability)
 		if err != nil {
 			return nil, err
 		}
@@ -267,45 +294,15 @@ func readWorkspaceView(ctx context.Context, source viewerFS, task domain.Task, n
 			}
 			defer closeRepo()
 			source = repo
-		} else if req.View != "state" || req.Availability || req.Worktree != "" {
+		} else if req.View != "state" || req.Availability {
 			return nil, ErrViewerRepoMissing
-		}
-	}
-	var worktrees []viewerWorktree
-	switched := false
-	if req.Worktree != "" || (req.View == "state" && !req.Availability && req.workspaceRoot != "" && len(repos.Items) != 0 && (req.Repo == "" || selected.Readable)) {
-		items, checkout, closeCheckout, err := selectViewerWorktree(ctx, source, req)
-		if err != nil {
-			return nil, err
-		}
-		worktrees = items
-		if checkout != nil {
-			defer closeCheckout()
-			source = checkout
-			task.BaseCommit, task.TargetBranch = "", ""
-			switched = true
-		}
-	}
-	// Keep the repository selector anchored at the task's original checkout.
-	// Gitlink comparisons need the checkouts inside the worktree being viewed.
-	changeRepos := repos
-	if switched && (req.View == "state" && !req.Summary || req.View == "diff" && req.Scope == "uncommitted") {
-		var err error
-		changeRepos, err = source.repositories(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if req.Repo != "" {
-			for i := range changeRepos.Items {
-				changeRepos.Items[i].Path = path.Join(req.Repo, changeRepos.Items[i].Path)
-			}
 		}
 	}
 	if req.View == "state" {
 		if req.Availability {
 			return map[string]bool{"available": true}, source.available(ctx)
 		}
-		return readViewerRepositoryState(ctx, source, task, name, repositoryName, req, repos, changeRepos, selected, worktrees)
+		return readViewerRepositoryState(ctx, source, task, name, repositoryName, req, repos, selected, worktrees)
 	}
 
 	if req.View == "tree" {
@@ -343,7 +340,7 @@ func readWorkspaceView(ctx context.Context, source viewerFS, task domain.Task, n
 		}
 		return source.file(ctx, req.Path)
 	}
-	return readViewerDiff(ctx, source, task, req, changeRepos)
+	return readViewerDiff(ctx, source, task, req, repos)
 }
 
 func validViewerPath(value string, allowRoot bool) bool {
@@ -390,7 +387,7 @@ func viewerSensitivePath(value string) bool {
 type nativeViewerFS struct {
 	root   *os.Root
 	dir    string
-	gitDir string // Validated target of a submodule's .git file.
+	gitDir string // Validated target of a linked checkout's or submodule's .git file.
 }
 
 func (source nativeViewerFS) available(_ context.Context) error { return nil }

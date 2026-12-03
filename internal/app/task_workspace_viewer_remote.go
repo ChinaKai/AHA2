@@ -38,6 +38,7 @@ type viewerRemoteRequest struct {
 	Limit           int                   `json:"limit,omitempty"`
 	TimeoutMS       int64                 `json:"timeout_ms,omitempty"`
 	ReadLineEndings bool                  `json:"read_line_endings,omitempty"`
+	ProbeDirty      bool                  `json:"probe_dirty,omitempty"`
 	WorkspaceRoot   string                `json:"workspace_root,omitempty"`
 	WorktreePaths   []string              `json:"worktree_paths,omitempty"`
 	Checkout        *viewerRemoteWorktree `json:"checkout,omitempty"`
@@ -109,13 +110,14 @@ func (source remoteViewerFS) checkWorktreePaths(ctx context.Context, root string
 }
 
 func (source remoteViewerFS) openWorktree(_ context.Context, check viewerWorktreePaths, dir string) (viewerFS, func(), error) {
-	source.root, source.repo = check.Root, ""
-	source.checkout = &viewerRemoteWorktree{Dir: dir, Common: check.Common}
-	return source, func() {}, nil
+	return remoteViewerFS{
+		root: check.Root, runner: source.runner,
+		checkout: &viewerRemoteWorktree{Dir: dir, Common: check.Common},
+	}, func() {}, nil
 }
 
-func (source remoteViewerFS) repositories(ctx context.Context) (viewerRepositories, error) {
-	result, err := source.request(ctx, viewerRemoteRequest{Op: "repositories", Limit: viewerRepoMetadataLimit})
+func (source remoteViewerFS) repositories(ctx context.Context, probeDirty bool) (viewerRepositories, error) {
+	result, err := source.request(ctx, viewerRemoteRequest{Op: "repositories", Limit: viewerRepoMetadataLimit, ProbeDirty: probeDirty})
 	return result.viewerRepositories, err
 }
 

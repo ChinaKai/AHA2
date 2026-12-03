@@ -14,6 +14,8 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 REPO_TIMEOUT = 5
 REPO_METADATA_LIMIT = 8 << 20
 GITLINK_LIMIT = 8 << 20
+DIRTY_BUDGET = 0.75
+DIRTY_TIMEOUT = 0.15
 
 
 def open_path(root, relative, flags, intermediate_flags=DIRECTORY):
@@ -96,7 +98,7 @@ def run_git_command(argv, env, limit, timeout=None):
                 timer.cancel()
 
 
-def line_ending_args(env, git_dir):
+def line_ending_args(env, git_dir, timeout=0.5):
     config_env = env.copy()
     for key in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
         if key in os.environ:
@@ -106,7 +108,7 @@ def line_ending_args(env, git_dir):
             ["git", "--no-pager", "--git-dir=" + git_dir, "--work-tree=.",
              "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
              "config", "--includes", "--null", "--get-regexp", r"^core\.(autocrlf|eol)$"],
-            config_env, 4096, timeout=0.5,
+            config_env, 4096, timeout=timeout,
         )
     except OSError:
         return []
@@ -192,13 +194,13 @@ def git_marker(root):
     return True
 
 
-def repository_git(git_dir, limit, *args, deadline=None):
+def repository_git(git_dir, limit, *args, deadline=None, config=()):
     timeout = 2 if deadline is None else min(2, deadline - time.monotonic())
     if timeout <= 0:
         return b"", -1, False
     return run_git_command(
         ["git", "--no-pager", "--git-dir=" + git_dir, "--work-tree=.", "-c", "core.fsmonitor=false",
-         "-c", "core.hooksPath=" + os.devnull, *args],
+         "-c", "core.hooksPath=" + os.devnull, *config, *args],
         isolated_git_environment(git_environment()), limit, timeout=timeout,
     )
 
@@ -262,6 +264,39 @@ def registered_gitlinks(git_dir, deadline):
     return sorted(children), truncated
 
 
+def submodule_dirty(git_dir, deadline):
+    try:
+        keys, code, cut = repository_git(
+            git_dir, 128 << 10, "config", "--null", "--name-only", "--get-regexp", r"^filter\.", deadline=deadline,
+        )
+        if cut or code not in (0, 1):
+            return False
+        config = ["-c", "core.untrackedCache=false"]
+        # Match the viewer's ordinary status isolation for configured filters.
+        for key in dict.fromkeys(keys.split(b"\x00")):
+            if re.fullmatch(rb"filter\..+\.(clean|smudge|process|required)", key, re.I):
+                if b"=" in key:
+                    return False
+                value = "false" if key.lower().endswith(b".required") else ""
+                config.extend(("-c", os.fsdecode(key) + "=" + value))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        config.extend(line_ending_args(git_environment(), git_dir, timeout=remaining))
+        data, code, cut = repository_git(
+            git_dir, 1, "status", "--porcelain=v2", "-z", "--untracked-files=normal", "--no-renames",
+            "--ignore-submodules=all", deadline=deadline, config=config,
+        )
+        if not data and code == 0:
+            data, code, cut = repository_git(
+                git_dir, 1, "-c", "diff.autoRefreshIndex=false", "diff", "--cached", "--raw", "-z", "--no-renames",
+                "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short", "--", deadline=deadline,
+            )
+        return bool(data) and (code == 0 or cut)
+    except OSError:
+        return False
+
+
 def repository_details(root, relative, root_path, module_dirs, deadline, root_git_dir):
     item = {
         "id": relative, "path": relative, "name": os.path.basename(relative or root_path),
@@ -300,7 +335,29 @@ def repository_details(root, relative, root_path, module_dirs, deadline, root_gi
         os.close(handle)
 
 
-def repositories(root, git_dir=".git"):
+def probe_submodule_changes(root, items, root_path, module_dirs, deadline):
+    deadline = min(deadline, time.monotonic() + DIRTY_BUDGET)
+    for item in items:
+        if time.monotonic() >= deadline:
+            break
+        if not item["readable"]:
+            continue
+        relative = item["path"]
+        try:
+            handle = open_path(root, relative, DIRECTORY)
+            try:
+                git_dir = submodule_git_dir(root, handle, relative, root_path, module_dirs)
+                if git_dir is not None:
+                    os.fchdir(handle)
+                    if submodule_dirty(git_dir, min(deadline, time.monotonic() + DIRTY_TIMEOUT)):
+                        item["dirty"] = True
+            finally:
+                os.close(handle)
+        except OSError:
+            continue
+
+
+def repositories(root, git_dir, probe_dirty):
     if not git_marker(root):
         return {}
     root_path = os.getcwd()
@@ -328,6 +385,8 @@ def repositories(root, git_dir=".git"):
     if not items or not items[0]["readable"]:
         return {"error": "git"}
     deadline_reached = time.monotonic() >= deadline
+    if probe_dirty:
+        probe_submodule_changes(root, items[1:], root_path, module_dirs, deadline)
     return {
         "repositories": items, "repositoriesTruncated": truncated or deadline_reached or size_reached,
         "repositoryDeadlineReached": deadline_reached, "repositorySizeReached": size_reached,
@@ -479,7 +538,7 @@ def read(req):
         op = req["op"]
         if op == "repositories":
             try:
-                return repositories(root, git_dir)
+                return repositories(root, git_dir, req.get("probe_dirty", False))
             except OSError:
                 return {"error": "git"}
         relative = req.get("repo")
@@ -490,8 +549,10 @@ def read(req):
                 scoped = open_path(root, relative, DIRECTORY)
                 if not git_marker(scoped):
                     return {"error": "repo"}
-                if not stat.S_ISDIR(os.stat(".git", dir_fd=scoped, follow_symlinks=False).st_mode):
-                    git_dir = submodule_git_dir(root, scoped, relative, os.getcwd(), workspace_module_dirs())
+                if stat.S_ISDIR(os.stat(".git", dir_fd=scoped, follow_symlinks=False).st_mode):
+                    git_dir = ".git"
+                else:
+                    git_dir = submodule_git_dir(root, scoped, relative, os.getcwd(), workspace_module_dirs(git_dir=git_dir))
                     if git_dir is None:
                         return {"error": "repo"}
                 os.fchdir(scoped)

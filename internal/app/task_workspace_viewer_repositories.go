@@ -21,6 +21,8 @@ const (
 	viewerRepoTimeout       = 5 * time.Second
 	viewerRepoMetadataLimit = 8 << 20
 	viewerGitlinkLimit      = 8 << 20
+	viewerDirtyBudget       = 750 * time.Millisecond
+	viewerDirtyTimeout      = 150 * time.Millisecond
 )
 
 type viewerRepository struct {
@@ -32,6 +34,7 @@ type viewerRepository struct {
 	Detached    bool   `json:"detached"`
 	Initialized bool   `json:"initialized"`
 	Readable    bool   `json:"readable"`
+	Dirty       bool   `json:"dirty,omitempty"`
 }
 
 type viewerRepositories struct {
@@ -46,17 +49,14 @@ func validViewerRepositoryPath(rel string) bool {
 }
 
 func readViewerRepositoryState(ctx context.Context, source viewerFS, task domain.Task, name, repositoryName string,
-	req WorkspaceViewerRequest, repos, changeRepos viewerRepositories, selected viewerRepository, worktrees []viewerWorktree,
+	req WorkspaceViewerRequest, repos viewerRepositories, selected viewerRepository, worktrees []viewerWorktree,
 ) (viewerState, error) {
 	var state viewerState
 	if req.Repo != "" && !selected.Readable {
-		if req.Branch != "" {
-			return state, ErrViewerRepoMissing
-		}
 		state = viewerState{Name: name, TaskTitle: task.Title, TaskCode: task.Code, RepositoryUnavailable: true}
 	} else {
 		var err error
-		state, err = readViewerState(ctx, source, task, name, req, changeRepos)
+		state, err = readViewerState(ctx, source, task, name, req, repos)
 		if err != nil {
 			return state, err
 		}
@@ -174,7 +174,7 @@ func (source nativeViewerFS) repositoryDir(rel string) (nativeViewerFS, error) {
 	return nativeViewerFS{root: dir, dir: filepath.Join(source.dir, filepath.FromSlash(rel))}, nil
 }
 
-func (source nativeViewerFS) repositories(ctx context.Context) (viewerRepositories, error) {
+func (source nativeViewerFS) repositories(ctx context.Context, probeDirty bool) (viewerRepositories, error) {
 	marker, err := source.gitMarker(ctx)
 	if !marker || err != nil {
 		return viewerRepositories{}, err
@@ -223,6 +223,9 @@ func (source nativeViewerFS) repositories(ctx context.Context) (viewerRepositori
 	if ctx.Err() != nil || len(result.Items) == 0 || !result.Items[0].Readable {
 		return viewerRepositories{}, ErrViewerGit
 	}
+	if probeDirty {
+		source.probeSubmoduleChanges(scan, result.Items[1:])
+	}
 	return result, nil
 }
 
@@ -253,6 +256,45 @@ func (source nativeViewerFS) repositoryDetails(ctx context.Context, repo nativeV
 	item.Detached = branch.exit == 1 && head != ""
 	children, truncated := repo.registeredGitlinks(ctx)
 	return item, children, truncated
+}
+
+func (source nativeViewerFS) probeSubmoduleChanges(ctx context.Context, items []viewerRepository) {
+	scan, cancel := context.WithTimeout(ctx, viewerDirtyBudget)
+	defer cancel()
+	moduleDirs := sync.OnceValue(func() []string { return source.moduleDirs(scan) })
+	for i := range items {
+		if scan.Err() != nil {
+			break
+		}
+		item := &items[i]
+		if !item.Readable {
+			continue
+		}
+		repo, err := source.repositoryDir(item.Path)
+		if err != nil {
+			continue
+		}
+		if _, readable := source.checkRepositoryMarker(scan, &repo, item.Path, moduleDirs); readable {
+			item.Dirty = (viewerGit{source: repo}).submoduleDirty(scan, viewerDirtyTimeout)
+		}
+		repo.root.Close()
+	}
+}
+
+func (git viewerGit) submoduleDirty(ctx context.Context, timeout time.Duration) bool {
+	probe, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := git.disableFilters(probe); err != nil {
+		return false
+	}
+	// One byte is enough to detect status output. Git does not descend into
+	// nested submodules, which are probed separately after validation.
+	out, err := git.checked(probe, 1, "status", "--porcelain=v2", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all")
+	if err == nil && len(out.data) == 0 {
+		// Compare metadata only so staged gitlink changes are visible too.
+		out, err = git.stagedRaw(probe, 1, "--")
+	}
+	return err == nil && len(out.data) != 0
 }
 
 // Discovery follows the Git index at each repository boundary. Ordinary
