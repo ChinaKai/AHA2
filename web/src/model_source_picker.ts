@@ -260,10 +260,20 @@ function agyEntries(probe: WorkspaceProbe | undefined, saved: ModelSourceSelecti
   return {entries, reason};
 }
 
-export function petAgyProbe(workspaces: Workspace[], petWorkspaceID: string): WorkspaceProbe | undefined {
-  const petProbe = workspaces.find(item => item.id === petWorkspaceID)?.capabilities?.agy;
-  return petProbe || workspaces.find(item => (!item.locality || item.locality === "local") &&
-    item.transport === "native" && item.capabilities?.agy)?.capabilities?.agy;
+export function runtimeWorkspaceOptionsHTML(workspaces: Workspace[], projectID: string, selectedID: string): string {
+  const eligible = workspaces.filter(item => item.project_id === projectID && !item.read_only && !item.channel_retired);
+  if (!eligible.some(item => item.id === selectedID) && selectedID) {
+    return option(selectedID, tr("当前工作区"), true) +
+      eligible.map(item => option(item.id, `${item.name} · ${item.transport}`, false)).join("");
+  }
+  return eligible.map(item => option(item.id, `${item.name} · ${item.transport}`, item.id === selectedID)).join("");
+}
+
+function workspaceBackendReason(workspace: Workspace | undefined, backend: string): string {
+  const probe = workspace?.capabilities?.[backend] as WorkspaceProbe | undefined;
+  return ["not_installed", "execution_failed", "unavailable"].includes(probe?.status || "")
+    ? `${backend} · ${tr("当前 Workspace 的 CLI 不可用")}`
+    : "";
 }
 
 // buildModelSourceOptions always returns all sources. Availability is
@@ -274,14 +284,30 @@ export function buildModelSourceOptions(
   accounts: CodexAccount[],
   claudeCatalog: ClaudeOfficialCatalog | undefined,
   selection: ModelSourceSelection = {},
-  options: {allowAuto?: boolean; agyProbe?: WorkspaceProbe} = {},
+  options: {allowAuto?: boolean; agyProbe?: WorkspaceProbe; workspace?: Workspace} = {},
 ): SourceModelOption[] {
   const savedSource = normalizeModelSource(selection.source);
   const providers = providerEntries(models, selection);
+  for (const entry of providers) {
+    const model = models.find(item => item.id === entry.value);
+    const reason = model ? workspaceBackendReason(options.workspace, model.backend) : "";
+    if (reason) {
+      entry.disabled = true;
+      entry.reason = reason;
+    }
+  }
   if (options.allowAuto && providers.length > 0) {
     providers.unshift({value: "", label: modelSourceText("auto"), accountID: "", disabled: false, reason: ""});
   }
   const official = officialEntries(accounts || [], selection);
+  const codexReason = workspaceBackendReason(options.workspace, "codex");
+  if (codexReason) {
+    official.reason = codexReason;
+    for (const entry of official.entries) {
+      entry.disabled = true;
+      entry.reason = codexReason;
+    }
+  }
   const native = nativeEntries(claudeCatalog, selection);
   const agy = agyEntries(options.agyProbe, {...selection, source: savedSource});
   return [
@@ -295,7 +321,7 @@ export function buildModelSourceOptions(
     {
       source: "official",
       label: modelSourceText("official"),
-      disabled: official.entries.length === 0,
+      disabled: official.entries.length === 0 || Boolean(codexReason),
       reason: official.reason,
       entries: official.entries,
     },

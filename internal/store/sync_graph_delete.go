@@ -75,6 +75,24 @@ func (s *Store) DeleteWorkspaceWithSyncTombstone(ctx context.Context, id string)
 		return err
 	}
 	defer tx.Rollback()
+	builtIn, activeRuntime, err := workspaceRuntimeProtection(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if builtIn {
+		return ErrBuiltInWorkspace
+	}
+	if activeRuntime {
+		return ErrActiveRuntimeWorkspace
+	}
+	var archived bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_instances
+		WHERE host_project_id=(SELECT project_id FROM workspaces WHERE id=?) AND retired_at<>'')`, id).Scan(&archived); err != nil {
+		return err
+	}
+	if archived {
+		return ErrReadOnlySyncMirror
+	}
 	var ownerDeviceID string
 	var readOnly bool
 	if err := tx.QueryRowContext(ctx, `SELECT owner_device_id,read_only FROM workspaces WHERE id=?`, id).Scan(&ownerDeviceID, &readOnly); err != nil {
@@ -125,6 +143,14 @@ func (s *Store) DeleteWorkspaceWithSyncTombstone(ctx context.Context, id string)
 		attachmentHashes = append(attachmentHashes, hashes...)
 	}
 	if err := purgeWorkspaceDeleteResidueTx(ctx, tx, id); err != nil {
+		return err
+	}
+	// Historical pet Turns survive moving the live Task off this workspace.
+	// Re-anchor their config rows to the pet's built-in workspace when the
+	// owner removes the former host, keeping the actual model and settings.
+	if _, err := tx.ExecContext(ctx, `UPDATE runtime_config_snapshots SET workspace_id='workspace_pet'
+		WHERE workspace_id=? AND EXISTS(SELECT 1 FROM turns WHERE task_id='task_pet' AND runtime_config_snapshot_id=runtime_config_snapshots.id)
+		  AND EXISTS(SELECT 1 FROM workspaces WHERE id=? AND project_id='project_pet')`, id, id); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_config_snapshots

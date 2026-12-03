@@ -117,9 +117,10 @@ func (s *Server) updateChannelInstance(writer http.ResponseWriter, request *http
 		return
 	}
 	var payload struct {
-		Name    string         `json:"name"`
-		Config  map[string]any `json:"config"`
-		Enabled *bool          `json:"enabled"`
+		RuntimeWorkspaceID string         `json:"runtime_workspace_id"`
+		Name               string         `json:"name"`
+		Config             map[string]any `json:"config"`
+		Enabled            *bool          `json:"enabled"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
@@ -131,7 +132,7 @@ func (s *Server) updateChannelInstance(writer http.ResponseWriter, request *http
 	if payload.Enabled != nil {
 		item, err = s.channels.SetInstanceEnabled(request.Context(), session.OwnerID, request.PathValue("id"), *payload.Enabled, revision)
 	} else {
-		item, err = s.channels.UpdateInstance(request.Context(), session.OwnerID, request.PathValue("id"), payload.Name, payload.Config, revision)
+		item, err = s.channels.UpdateInstance(request.Context(), session.OwnerID, request.PathValue("id"), payload.Name, payload.Config, revision, payload.RuntimeWorkspaceID)
 	}
 	if err != nil {
 		writeChannelError(writer, err, "update_channel_instance_failed")

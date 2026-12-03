@@ -184,24 +184,6 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 	if instance.Revision != expectedRevision {
 		return domain.ChannelInstance{}, ErrChannelRevision
 	}
-	taskRows, err := tx.QueryContext(ctx, `SELECT id,runtime_config_snapshot_id FROM tasks WHERE project_id=?`, instance.HostProjectID)
-	if err != nil {
-		return domain.ChannelInstance{}, err
-	}
-	snapshotIDs := []string{}
-	for taskRows.Next() {
-		var taskID, snapshotID string
-		if err := taskRows.Scan(&taskID, &snapshotID); err != nil {
-			taskRows.Close()
-			return domain.ChannelInstance{}, err
-		}
-		if snapshotID != "" {
-			snapshotIDs = append(snapshotIDs, snapshotID)
-		}
-	}
-	if err := taskRows.Close(); err != nil {
-		return domain.ChannelInstance{}, err
-	}
 	hashRows, err := tx.QueryContext(ctx, `SELECT DISTINCT attachment.sha256 FROM attachments attachment JOIN tasks task ON task.id=attachment.task_id WHERE task.project_id=?`, instance.HostProjectID)
 	if err != nil {
 		return domain.ChannelInstance{}, err
@@ -238,12 +220,14 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE project_id=?`, instance.HostProjectID); err != nil {
 		return domain.ChannelInstance{}, err
 	}
-	for _, snapshotID := range snapshotIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_config_snapshots WHERE id=?`, snapshotID); err != nil {
-			return domain.ChannelInstance{}, err
-		}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_config_snapshots
+		WHERE workspace_id IN (SELECT id FROM workspaces WHERE project_id=?)
+		  AND NOT EXISTS(SELECT 1 FROM tasks WHERE runtime_config_snapshot_id=runtime_config_snapshots.id)
+		  AND NOT EXISTS(SELECT 1 FROM task_agents WHERE runtime_config_snapshot_id=runtime_config_snapshots.id)
+		  AND NOT EXISTS(SELECT 1 FROM turns WHERE runtime_config_snapshot_id=runtime_config_snapshots.id)`, instance.HostProjectID); err != nil {
+		return domain.ChannelInstance{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM workspaces WHERE id=?`, instance.HostWorkspaceID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM workspaces WHERE project_id=?`, instance.HostProjectID); err != nil {
 		return domain.ChannelInstance{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id=?`, instance.HostProjectID); err != nil {

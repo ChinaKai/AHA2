@@ -24,21 +24,58 @@ func MaterializeContext(
 	workDir string,
 	root string,
 	files map[string]string,
+	readOnlyFiles ...string,
 ) error {
 	if !isContextMaterializationRoot(root) {
 		return fmt.Errorf("context reset-or-write stage: refusing to reset invalid context root: %s", root)
+	}
+	for _, file := range readOnlyFiles {
+		if _, ok := files[file]; !ok {
+			return fmt.Errorf("read-only context file was not provided: %s", file)
+		}
 	}
 	if item.Transport == "native" {
 		if err := ensureContextIgnored(ctx, item, workDir); err != nil {
 			return err
 		}
-		return materializeLocalContext(root, files)
+		if err := materializeLocalContext(root, files); err != nil {
+			return err
+		}
+		for _, file := range readOnlyFiles {
+			if err := os.Chmod(file, 0o400); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	runner := retryRemoteContextRunner(item, RunnerFor(item))
 	if err := ensureRemoteContextIgnored(ctx, item, workDir, runner); err != nil {
 		return err
 	}
-	return materializeRemoteContext(ctx, item, runner, root, files)
+	if err := materializeRemoteContext(ctx, item, runner, root, files); err != nil {
+		return err
+	}
+	if len(readOnlyFiles) == 0 {
+		return nil
+	}
+	command := Command{Executable: "chmod", Args: append([]string{"400", "--"}, readOnlyFiles...), Timeout: 20 * time.Second}
+	if IsWindowsWorkspace(item) {
+		var script strings.Builder
+		script.WriteString("$ErrorActionPreference = 'Stop'\n")
+		for _, file := range readOnlyFiles {
+			fmt.Fprintf(&script, "(Get-Item -LiteralPath %s).IsReadOnly = $true\n", psQuote(file))
+		}
+		command.Executable = "powershell.exe"
+		command.Args = []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script.String()}
+	}
+	result, err := runner.Run(ctx, command, nil)
+	if err != nil {
+		return err
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("protect context files: %s", remoteCommandDetail(result))
+	}
+	return nil
 }
 
 // PruneSharedContexts removes obsolete immutable shared Context snapshots next

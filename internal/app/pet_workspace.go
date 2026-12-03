@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 const (
@@ -71,9 +72,8 @@ var (
 `
 )
 
-// petWorkspaceRoot is the directory the pet Task actually runs in. Prefer the
-// registered workspace so a relocated or custom pet workspace keeps working;
-// fall back to the default layout while the workspace is first being created.
+// petWorkspaceRoot is the control plane's authoritative memory directory.
+// The selected execution Workspace may live on a different host.
 func (s *Service) petWorkspaceRoot(ctx context.Context) string {
 	if s == nil || s.store == nil {
 		return ""
@@ -219,6 +219,15 @@ func (s *Service) petAgendaPath(ctx context.Context) string {
 }
 
 func (s *Service) petLabPath(ctx context.Context) string {
+	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
+	if err == nil {
+		if item, err := s.store.Workspace(ctx, assistant.PetWorkspaceID); err == nil {
+			if item.Transport == "native" {
+				return filepath.Join(item.RootPath, petLabDir)
+			}
+			return workspacepkg.JoinRemotePath(item, item.RootPath, petLabDir)
+		}
+	}
 	return s.petCorePath(ctx, petLabDir)
 }
 
@@ -332,4 +341,44 @@ func petCoreDocument(title, body string) string {
 		return body + "\n"
 	}
 	return "# " + title + "\n\n" + body + "\n"
+}
+
+// petTurnCore uses one read for both the digest and the remote files so the
+// prompt always describes the snapshot it was paired with.
+func (s *Service) petTurnCore(ctx context.Context, workspace domain.Workspace, workDir, agentID string, english bool) (string, map[string]string, error) {
+	root := s.petWorkspaceRoot(ctx)
+	digest, files := readPetCoreDigest(root, english)
+	if workspace.Transport == "native" && filepath.Clean(workDir) == filepath.Clean(root) {
+		return petCoreDigestPrompt(digest, english), nil, nil
+	}
+	join := func(parts ...string) string {
+		if workspace.Transport == "native" {
+			return filepath.Join(append([]string{workDir}, parts...)...)
+		}
+		return workspacepkg.JoinRemotePath(workspace, workDir, parts...)
+	}
+	labPath := join(petLabDir)
+	if workspace.Transport == "native" {
+		if err := os.MkdirAll(labPath, 0o700); err != nil {
+			return "", nil, err
+		}
+	} else if err := workspacepkg.EnsureRemoteDirectory(ctx, workspacepkg.RunnerFor(workspace), labPath); err != nil {
+		return "", nil, err
+	}
+	snapshotPath := func(relative string) string {
+		return join(".aha2-context", petTaskID, agentID, relative)
+	}
+	digest.Paths = PetCorePaths{
+		Identity: snapshotPath(petCoreIdentityPath), Principles: snapshotPath(petCorePrinciplesPath),
+		Loops: snapshotPath(petCoreLoopsPath), Agenda: snapshotPath(petCoreAgendaPath),
+	}
+	snapshot := make(map[string]string, 4)
+	for _, relative := range []string{petCoreIdentityPath, petCorePrinciplesPath, petCoreLoopsPath, petCoreAgendaPath} {
+		snapshot[snapshotPath(relative)] = files[relative]
+	}
+	note := "以下路径是本轮的只读快照。使用 pet_update_core 和 pet_write_worklog 写回 AHA2 控制面。"
+	if english {
+		note = "These paths are read-only snapshots for this Turn. Use pet_update_core and pet_write_worklog to write back to the AHA2 control plane."
+	}
+	return note + "\n" + petCoreDigestPrompt(digest, english), snapshot, nil
 }

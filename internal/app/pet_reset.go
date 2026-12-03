@@ -79,7 +79,7 @@ func (s *Service) ResetOwnerPet(ctx context.Context, confirmation string) (PetRe
 	if err != nil {
 		return PetResetResult{}, err
 	}
-	roots := make([]string, 0, len(workspaces))
+	var roots []string
 
 	result := PetResetResult{Tasks: len(taskIDs)}
 	counts, err := s.store.ResetPetRecords(ctx, assistant.ID, taskIDs, s.now().UTC())
@@ -109,10 +109,9 @@ func (s *Service) ResetOwnerPet(ctx context.Context, confirmation string) (PetRe
 	}
 
 	for _, workspace := range workspaces {
-		// Read-only Workspace rows are mirrors owned by another device and must
-		// stay untouched. Writable rows are this device's local pet workspace;
-		// delete them without a sync tombstone so no other device is changed.
-		if workspace.ReadOnly {
+		// Only the generated local workspace belongs to the pet. Custom
+		// workspace definitions and their files belong to the owner.
+		if workspace.ID != petWorkspaceID || workspace.ReadOnly {
 			continue
 		}
 		result.Workspaces++

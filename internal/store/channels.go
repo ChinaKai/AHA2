@@ -121,7 +121,7 @@ func (s *Store) UpdateChannelPluginEnabled(ctx context.Context, id string, enabl
 	return s.ChannelPlugin(ctx, id)
 }
 
-const channelInstanceColumns = `id,plugin_id,owner_id,runtime_device_id,name,status,revision,app_id,provider_tenant_id,credential_ref,credential_configured,host_project_id,host_workspace_id,config_json,last_seen_at,retired_at,created_at,updated_at`
+const channelInstanceColumns = `id,plugin_id,owner_id,runtime_device_id,name,status,revision,app_id,provider_tenant_id,credential_ref,credential_configured,host_project_id,host_workspace_id,COALESCE(runtime_workspace_id,host_workspace_id),config_json,last_seen_at,retired_at,created_at,updated_at`
 
 func scanChannelInstance(scanner interface{ Scan(...any) error }) (domain.ChannelInstance, error) {
 	var item domain.ChannelInstance
@@ -129,7 +129,7 @@ func scanChannelInstance(scanner interface{ Scan(...any) error }) (domain.Channe
 	err := scanner.Scan(
 		&item.ID, &item.PluginID, &item.OwnerID, &item.RuntimeDeviceID, &item.Name, &item.Status, &item.Revision,
 		&item.AppID, &item.ProviderTenantID, &item.CredentialRef, &item.CredentialConfigured,
-		&item.HostProjectID, &item.HostWorkspaceID, &config, &lastSeenAt, &retiredAt, &createdAt, &updatedAt,
+		&item.HostProjectID, &item.HostWorkspaceID, &item.RuntimeWorkspaceID, &config, &lastSeenAt, &retiredAt, &createdAt, &updatedAt,
 	)
 	item.Config = decodeJSON(config, map[string]any{})
 	item.LastSeenAt, item.RetiredAt, item.CreatedAt, item.UpdatedAt = parseTime(lastSeenAt), parseTime(retiredAt), parseTime(createdAt), parseTime(updatedAt)
@@ -271,17 +271,44 @@ func (s *Store) ChannelInstances(ctx context.Context, ownerID string) ([]domain.
 }
 
 func (s *Store) UpdateChannelInstance(ctx context.Context, item domain.ChannelInstance, expectedRevision int) (domain.ChannelInstance, error) {
-	result, err := s.db.ExecContext(ctx, `
-		UPDATE channel_instances SET name=?,status=?,app_id=?,provider_tenant_id=?,credential_ref=?,credential_configured=?,config_json=?,last_seen_at=?,revision=revision+1,updated_at=?
-		WHERE id=? AND owner_id=? AND revision=? AND retired_at=''`,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ChannelInstance{}, err
+	}
+	defer tx.Rollback()
+	var projectID, currentWorkspaceID string
+	if err := tx.QueryRowContext(ctx, `SELECT host_project_id,COALESCE(runtime_workspace_id,host_workspace_id)
+		FROM channel_instances WHERE id=? AND owner_id=? AND revision=? AND retired_at=''`,
+		item.ID, item.OwnerID, expectedRevision).Scan(&projectID, &currentWorkspaceID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrChannelRevision
+		}
+		return domain.ChannelInstance{}, err
+	}
+	workspaceID := item.RuntimeWorkspaceID
+	if workspaceID == "" {
+		workspaceID = currentWorkspaceID
+	}
+	if workspaceID != currentWorkspaceID {
+		if err := validateRuntimeWorkspaceTx(ctx, tx, projectID, workspaceID); err != nil {
+			return domain.ChannelInstance{}, err
+		}
+		if err := refreshChannelRuntimeSessionsTx(ctx, tx, item.ID, projectID, item.UpdatedAt); err != nil {
+			return domain.ChannelInstance{}, err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE channel_instances SET name=?,status=?,app_id=?,provider_tenant_id=?,credential_ref=?,credential_configured=?,config_json=?,last_seen_at=?,
+			runtime_workspace_id=NULLIF(?,host_workspace_id),revision=revision+1,updated_at=?
+		WHERE id=?`,
 		item.Name, item.Status, item.AppID, item.ProviderTenantID, item.CredentialRef, boolInt(item.CredentialConfigured),
-		encodeJSON(item.Config), timeString(item.LastSeenAt), timeString(item.UpdatedAt), item.ID, item.OwnerID, expectedRevision,
+		encodeJSON(item.Config), timeString(item.LastSeenAt), workspaceID, timeString(item.UpdatedAt), item.ID,
 	)
 	if err != nil {
 		return domain.ChannelInstance{}, err
 	}
-	if affected, _ := result.RowsAffected(); affected != 1 {
-		return domain.ChannelInstance{}, ErrChannelRevision
+	if err := tx.Commit(); err != nil {
+		return domain.ChannelInstance{}, err
 	}
 	return s.ChannelInstance(ctx, item.ID)
 }
@@ -352,7 +379,10 @@ func (s *Store) IsManagedChannelWorkspace(ctx context.Context, id string) bool {
 
 func (s *Store) IsManagedChannelTask(ctx context.Context, id string) bool {
 	var exists bool
-	_ = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_conversations WHERE host_task_id=?)`, id).Scan(&exists)
+	_ = s.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM channel_conversations WHERE host_task_id=?
+		UNION ALL SELECT 1 FROM channel_subscriptions WHERE source_task_id=? AND kind='conversation_host'
+	)`, id, id).Scan(&exists)
 	return exists
 }
 
@@ -361,7 +391,7 @@ func (s *Store) RetiredChannelInstanceForProject(ctx context.Context, id string)
 }
 
 func (s *Store) RetiredChannelInstanceForWorkspace(ctx context.Context, id string) (domain.ChannelInstance, error) {
-	return scanChannelInstance(s.db.QueryRowContext(ctx, `SELECT `+channelInstanceColumns+` FROM channel_instances WHERE host_workspace_id=? AND retired_at<>''`, id))
+	return scanChannelInstance(s.db.QueryRowContext(ctx, `SELECT `+channelInstanceColumns+` FROM channel_instances WHERE host_project_id=(SELECT project_id FROM workspaces WHERE id=?) AND retired_at<>''`, id))
 }
 
 func (s *Store) RetiredChannelInstanceForTask(ctx context.Context, id string) (domain.ChannelInstance, error) {
@@ -371,22 +401,16 @@ func (s *Store) RetiredChannelInstanceForTask(ctx context.Context, id string) (d
 // ChannelInstancesForHostProjects returns channel markers for all requested
 // host projects in one query, including active instances.
 func (s *Store) ChannelInstancesForHostProjects(ctx context.Context, projectIDs []string) (map[string]domain.ChannelInstance, error) {
-	return s.channelInstancesByHost(ctx, "host_project_id", projectIDs, false)
+	return s.channelInstancesByHostProjects(ctx, projectIDs, false)
 }
 
 // RetiredChannelInstancesForHostProjects returns only archived channel markers
 // keyed by host project ID.
 func (s *Store) RetiredChannelInstancesForHostProjects(ctx context.Context, projectIDs []string) (map[string]domain.ChannelInstance, error) {
-	return s.channelInstancesByHost(ctx, "host_project_id", projectIDs, true)
+	return s.channelInstancesByHostProjects(ctx, projectIDs, true)
 }
 
-// RetiredChannelInstancesForHostWorkspaces returns archived channel markers
-// keyed by host workspace ID.
-func (s *Store) RetiredChannelInstancesForHostWorkspaces(ctx context.Context, workspaceIDs []string) (map[string]domain.ChannelInstance, error) {
-	return s.channelInstancesByHost(ctx, "host_workspace_id", workspaceIDs, true)
-}
-
-func (s *Store) channelInstancesByHost(ctx context.Context, column string, ids []string, retiredOnly bool) (map[string]domain.ChannelInstance, error) {
+func (s *Store) channelInstancesByHostProjects(ctx context.Context, ids []string, retiredOnly bool) (map[string]domain.ChannelInstance, error) {
 	result := make(map[string]domain.ChannelInstance, len(ids))
 	if len(ids) == 0 {
 		return result, nil
@@ -395,7 +419,7 @@ func (s *Store) channelInstancesByHost(ctx context.Context, column string, ids [
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	query := `SELECT ` + channelInstanceColumns + ` FROM channel_instances WHERE ` + column + ` IN (` + placeholders(len(ids)) + `)`
+	query := `SELECT ` + channelInstanceColumns + ` FROM channel_instances WHERE host_project_id IN (` + placeholders(len(ids)) + `)`
 	if retiredOnly {
 		query += ` AND retired_at<>''`
 	}
@@ -410,12 +434,8 @@ func (s *Store) channelInstancesByHost(ctx context.Context, column string, ids [
 		if err != nil {
 			return nil, err
 		}
-		key := item.HostProjectID
-		if column == "host_workspace_id" {
-			key = item.HostWorkspaceID
-		}
-		if _, exists := result[key]; !exists {
-			result[key] = item
+		if _, exists := result[item.HostProjectID]; !exists {
+			result[item.HostProjectID] = item
 		}
 	}
 	return result, rows.Err()

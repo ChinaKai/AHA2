@@ -3,10 +3,6 @@ package channel
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -20,37 +16,37 @@ func (s *Service) prepareAgyChannelHost(ctx context.Context, workspaceID string)
 	if err != nil {
 		return fmt.Errorf("读取渠道宿主 Workspace 失败：%w", err)
 	}
-	if item.ReadOnly || item.Locality != "local" || item.Transport != "native" {
-		return fmt.Errorf("agy 渠道群聊需要可初始化 Git 基线的本地托管 Workspace")
+	if item.ReadOnly {
+		return fmt.Errorf("agy 渠道群聊需要可写的宿主 Workspace")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	if item.SSHCredentialRef != "" && s.secrets != nil {
+		item.SSHPassword, _ = s.secrets.Get(item.SSHCredentialRef)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
-	gitDir := filepath.Join(item.RootPath, ".git")
+	runner := workspace.RunnerFor(item)
+	gitDir := workspace.JoinRemotePath(item, item.RootPath, ".git")
 	run := func(args ...string) (string, error) {
-		prefix := append([]string{"--git-dir=" + gitDir, "--work-tree=" + item.RootPath}, workspace.GitSafetyArgs(runtime.GOOS == "windows")...)
-		command := exec.CommandContext(ctx, "git", append(prefix, args...)...)
-		command.Dir = item.RootPath
-		command.Env = []string{"GIT_OPTIONAL_LOCKS=0"}
-		for _, pair := range os.Environ() {
-			name, _, _ := strings.Cut(pair, "=")
-			if !strings.HasPrefix(strings.ToUpper(name), "GIT_") {
-				command.Env = append(command.Env, pair)
-			}
-		}
-		output, err := command.Output()
+		prefix := append([]string{"--git-dir=" + gitDir, "--work-tree=" + item.RootPath}, workspace.GitSafetyArgs(workspace.IsWindowsWorkspace(item))...)
+		result, err := runner.Run(ctx, workspace.Command{
+			Executable: "git", Args: append(prefix, args...), Dir: item.RootPath,
+			Env: map[string]string{"GIT_OPTIONAL_LOCKS": "0"},
+		}, nil)
 		if err != nil {
 			return "", fmt.Errorf("准备 agy 渠道群聊的 Git 基线失败（git %s）：%w", args[0], err)
 		}
-		return strings.TrimSpace(string(output)), nil
+		if result.ExitCode != 0 {
+			return "", fmt.Errorf("准备 agy 渠道群聊的 Git 基线失败（git %s，退出码 %d）", args[0], result.ExitCode)
+		}
+		return strings.TrimSpace(result.Stdout), nil
 	}
-	if _, err := os.Lstat(gitDir); os.IsNotExist(err) {
-		if _, err = run("init", "--quiet", "--template="); err != nil {
+	// Explicit git-dir keeps Git from initializing or using a parent checkout.
+	if _, err := run("rev-parse", "--resolve-git-dir", gitDir); err != nil {
+		if _, err := run("init", "--quiet", "--template="); err != nil {
 			return err
 		}
-	} else if err != nil {
-		return fmt.Errorf("检查渠道宿主 Git 目录失败：%w", err)
 	}
 	if _, err := run("rev-parse", "--verify", "HEAD^{commit}"); err == nil {
 		return nil

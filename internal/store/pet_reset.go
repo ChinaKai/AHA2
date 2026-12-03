@@ -144,6 +144,9 @@ func resetOwnerAssistantAfterPetReset(ctx context.Context, tx *sql.Tx, assistant
 			sets = append(sets, column+"=''")
 		}
 	}
+	if columns["pet_workspace_id"] {
+		sets = append(sets, "pet_workspace_id=NULL")
+	}
 	// Newer builds added autonomy state and default quotas. Reset the state so
 	// a later upgrade cannot resume an auto-stop or failure streak from before
 	// the factory reset.

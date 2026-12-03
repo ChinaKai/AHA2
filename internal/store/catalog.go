@@ -91,7 +91,7 @@ func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 
 func (s *Store) ListProjectsPage(ctx context.Context, cursorAt time.Time, cursorID string, limit int) ([]domain.Project, bool, error) {
 	query := `SELECT id,name,description,project_type,repository_identity,default_workspace_id,default_branch,knowledge_policy,knowledge_revision,knowledge_state,created_at,updated_at FROM projects
-		WHERE project_type NOT IN ('knowledge','system','channel')`
+		WHERE project_type<>'knowledge'`
 	args := []any{}
 	if !cursorAt.IsZero() && cursorID != "" {
 		// The cursor tracks the ORDER BY column. Comparing it against a different
@@ -462,7 +462,22 @@ func (s *Store) RemapProvider(ctx context.Context, oldID, newID string) error {
 // UpdateWorkspaceConfig updates the connection/identity fields of a workspace
 // and resets detection state so the workspace is re-detected after an edit.
 func (s *Store) UpdateWorkspaceConfig(ctx context.Context, item domain.Workspace) error {
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	previous, err := scanWorkspace(tx.QueryRowContext(ctx, `SELECT `+workspaceColumns+` FROM workspaces WHERE id=?`, item.ID))
+	if err != nil {
+		return err
+	}
+	if previous.Transport != item.Transport || previous.RootPath != item.RootPath || previous.Distro != item.Distro ||
+		previous.SSHHost != item.SSHHost || previous.SSHUser != item.SSHUser || previous.SSHPort != item.SSHPort {
+		if err := resetManagedTasksAfterWorkspaceHostEditTx(ctx, tx, previous, item.UpdatedAt); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `
 		UPDATE workspaces SET
 			name=?,locality=?,transport=?,root_path=?,ssh_host=?,ssh_user=?,ssh_port=?,ssh_auth=?,
 			ssh_credential_ref=?,ssh_password_configured=?,distro=?,agent_api_mode=?,agent_api_url=?,
@@ -475,7 +490,10 @@ func (s *Store) UpdateWorkspaceConfig(ctx context.Context, item domain.Workspace
 		normalizeWorkspaceAgentAPIMode(item.AgentAPIMode), item.AgentAPIURL, item.AgentAPIMigrationNote,
 		timeString(item.UpdatedAt), item.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func normalizeWorkspaceAgentAPIMode(value string) string {

@@ -401,6 +401,8 @@ export interface ProductLine {
 }
 
 export interface Workspace {
+  system_builtin?: boolean;
+  active_runtime?: boolean;
   id: string;
   project_id: string;
   name: string;
@@ -1441,6 +1443,7 @@ export interface ChannelInstance {
 	owner_bound: boolean;
   host_project_id: string;
   host_workspace_id: string;
+  runtime_workspace_id?: string;
   config?: Record<string, unknown>;
   last_seen_at?: string;
   retired_at?: string;

@@ -684,6 +684,7 @@ type PetSettingsInput struct {
 	// BrainModelID is the legacy pet runtime field. New callers select a
 	// source-first runtime with the four PetModel* fields; the catalog model ID
 	// is then derived server-side and stored in BrainModelID.
+	WorkspaceID       string             `json:"pet_workspace_id"`
 	BrainModelID      string             `json:"brain_model_id"`
 	PetModelSource    string             `json:"pet_model_source"`
 	PetModelID        string             `json:"pet_model_id"`
@@ -717,9 +718,27 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	if input.WakeMode != "" && !input.WakeMode.Valid() {
 		return OwnerAssistantView{}, fmt.Errorf("pet_wake_mode 必须为 auto 或 scheduled")
 	}
+	s.petTaskMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.petTaskMu.Unlock()
+		}
+	}()
+	if _, err := s.ensurePetWorkspace(ctx); err != nil {
+		return OwnerAssistantView{}, err
+	}
 	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
 	if err != nil {
 		return OwnerAssistantView{}, err
+	}
+	workspaceID := strings.TrimSpace(input.WorkspaceID)
+	if workspaceID == "" {
+		workspaceID = assistant.PetWorkspaceID
+	}
+	workspace, err := s.store.Workspace(ctx, workspaceID)
+	if err != nil || workspace.ProjectID != petProjectID || workspace.ReadOnly {
+		return OwnerAssistantView{}, store.ErrInvalidRuntimeWorkspace
 	}
 	if character := strings.TrimSpace(input.Character); character != "" {
 		if !assistantCharacterAllowed(character) {
@@ -755,7 +774,7 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 			// permissions, so keep the stored selection as-is.
 		} else {
 			model, resolveErr := s.resolvePetRuntimeSelection(ctx,
-				input.PetModelSource, input.PetModelID, input.PetWireModel, input.PetCodexAccountID)
+				input.PetModelSource, input.PetModelID, input.PetWireModel, input.PetCodexAccountID, workspaceID)
 			if resolveErr != nil {
 				return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", resolveErr)
 			}
@@ -765,7 +784,7 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		if brainModelID == strings.TrimSpace(assistant.BrainModelID) {
 			// Legacy field naming the current runtime; nothing to re-resolve.
 		} else {
-			model, resolveErr := s.resolvePetRuntimeSelection(ctx, "", brainModelID, "", "")
+			model, resolveErr := s.resolvePetRuntimeSelection(ctx, "", brainModelID, "", "", workspaceID)
 			if resolveErr != nil {
 				return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", resolveErr)
 			}
@@ -778,7 +797,7 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		if !validModel(chatModelID) {
 			return OwnerAssistantView{}, fmt.Errorf("聊天模型不可用，请选择 Provider 模型")
 		}
-		model, resolveErr := s.resolvePetRuntimeSelection(ctx, domain.ModelSourceProvider, chatModelID, "", "")
+		model, resolveErr := s.resolvePetRuntimeSelection(ctx, domain.ModelSourceProvider, chatModelID, "", "", workspaceID)
 		if resolveErr != nil {
 			return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", resolveErr)
 		}
@@ -859,22 +878,25 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	// Identity/principles are system-managed for now; user-supplied values
 	// are ignored until the write permission is explicitly enabled.
 	assistant.UpdatedAt = s.now().UTC()
-	if err := s.store.UpdateOwnerAssistant(ctx, assistant); err != nil {
-		return OwnerAssistantView{}, err
-	}
 	// The creation and notification paths take petTaskMu before scheduling.
 	// Holding scheduleMu here also makes pending-wake cancellation atomic with
 	// claiming the next Turn after a running one settles.
-	s.petTaskMu.Lock()
 	s.scheduleMu.Lock()
-	settingsErr := s.store.UpdateOwnerPetSettings(ctx, assistant.ID, assistant.PetEnabled, assistant.BrainModelID, assistant.PetActions, assistant.UpdatedAt)
+	settingsErr := s.store.UpdateOwnerPetSettings(ctx, assistant.ID, assistant.PetEnabled, assistant.BrainModelID, assistant.PetActions, assistant.UpdatedAt, strings.TrimSpace(input.WorkspaceID))
 	if settingsErr == nil && input.WakeMode != "" {
 		settingsErr = s.store.UpdateOwnerPetWakeMode(ctx, assistant.ID, input.WakeMode, assistant.UpdatedAt)
 	}
+	if settingsErr == nil && assistant.PetEnabled {
+		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID); err != nil {
+			settingsErr = fmt.Errorf("宠物 Task 模型同步失败：%w", err)
+		}
+	}
 	s.scheduleMu.Unlock()
-	s.petTaskMu.Unlock()
 	if settingsErr != nil {
 		return OwnerAssistantView{}, settingsErr
+	}
+	if err := s.store.UpdateOwnerAssistant(ctx, assistant); err != nil {
+		return OwnerAssistantView{}, err
 	}
 	if err := s.store.UpdateOwnerPetBudget(ctx, assistant.ID, assistant.PetIdleMinutes, assistant.PetQuietEnabled, assistant.PetQuietStart, assistant.PetQuietEnd, assistant.PetHourlyLimit, assistant.UpdatedAt); err != nil {
 		return OwnerAssistantView{}, err
@@ -896,17 +918,11 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	if err := s.store.UpdateOwnerPetIdentity(ctx, assistant.ID, assistant.PetIdentity, assistant.PetPrinciples, assistant.UpdatedAt); err != nil {
 		return OwnerAssistantView{}, err
 	}
-	if assistant.PetEnabled {
-		// A disabled pet has no runnable Task. Skipping the sync on disable
-		// means a stale or deleted runtime can never block turning the pet off
-		// or changing its permissions.
-		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID); err != nil {
-			return OwnerAssistantView{}, fmt.Errorf("宠物 Task 模型同步失败：%w", err)
-		}
-	}
 	if state, stateErr := s.OwnerPetState(ctx); stateErr == nil {
 		s.publishPetState(state)
 	}
+	locked = false
+	s.petTaskMu.Unlock()
 	return s.OwnerAssistant(ctx)
 }
 
@@ -1049,7 +1065,11 @@ func codexAccountOffersWireModel(account domain.CodexAccount, wireModel string) 
 // model. An empty source is inferred from model_id; an official selection
 // without an explicit account is resolved only when exactly one configured
 // account offers that wire model.
-func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelID, wireModel, accountID string) (domain.Model, error) {
+func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelID, wireModel, accountID string, executionWorkspaceID ...string) (domain.Model, error) {
+	workspaceID := petWorkspaceID
+	if len(executionWorkspaceID) > 0 {
+		workspaceID = executionWorkspaceID[0]
+	}
 	normalized, ok := domain.NormalizeModelSource(source)
 	if !ok {
 		return domain.Model{}, fmt.Errorf("model_source 必须是 provider、official、claude_native 或 agy_native")
@@ -1098,7 +1118,7 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 		if wireModel == "" {
 			wireModel = "default"
 		}
-		if err := s.checkPetAgyModel(ctx, wireModel); err != nil {
+		if err := s.checkPetAgyModel(ctx, workspaceID, wireModel); err != nil {
 			return domain.Model{}, err
 		}
 	}
@@ -1127,7 +1147,7 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 		}
 	}
 	model, _, accountID, err := s.resolveRuntimeSelection(ctx, runtimeSelectionInput{
-		WorkspaceID: petWorkspaceID, ModelSource: normalized, ModelID: modelID,
+		WorkspaceID: workspaceID, ModelSource: normalized, ModelID: modelID,
 		WireModel: wireModel, CodexAccountID: accountID,
 	})
 	if err != nil {

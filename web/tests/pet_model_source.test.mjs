@@ -12,7 +12,6 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "..");
 const picker = await import(pathToFileURL(resolve(root, "build", "model_source_picker.js")).href);
 const assistant = await readFile(resolve(root, "build", "assistant.js"), "utf8");
-const {petAgyProbe} = picker;
 const channels = await import(pathToFileURL(resolve(root, "build", "channels.js")).href);
 
 const providerModels = [
@@ -216,20 +215,30 @@ test("switching the source updates the model list and readback on the settings p
   }
 });
 
-test("pet settings take the pet probe or a local native probe on the same host", () => {
-  const absent = {status: "not_installed"};
+test("runtime workspace options only include writable choices from the host project", () => {
   const workspaces = [
-    {id: "remote", locality: "remote", transport: "ssh", capabilities: {agy: absent}},
-    {id: "wsl", locality: "local", transport: "wsl", capabilities: {agy: absent}},
-    {id: "local", locality: "local", transport: "native", capabilities: {agy: agyProbe}},
-    {id: "workspace_pet", locality: "local", transport: "native"},
+    {id: "workspace_pet", project_id: "project_pet", name: "Built in", transport: "native"},
+    {id: "remote", project_id: "project_pet", name: "Remote", transport: "ssh"},
+    {id: "mirror", project_id: "project_pet", name: "Mirror", read_only: true},
+    {id: "channel", project_id: "channel_project", name: "Other project"},
   ];
-  assert.equal(petAgyProbe(workspaces, "workspace_pet"), agyProbe);
-  workspaces.at(-1).capabilities = {agy: absent};
-  assert.equal(petAgyProbe(workspaces, "workspace_pet"), absent);
-  assert.equal(petAgyProbe(workspaces.slice(0, 2), "workspace_pet"), undefined);
-  assert.match(assistant, /agyProbe: picker\.petAgyProbe\(allWorkspaces, workspaceID\)/);
-  assert.match(assistant, /pet_model_source: petRuntime\.model_source/);
+  const options = parseOptions(picker.runtimeWorkspaceOptionsHTML(workspaces, "project_pet", "remote"));
+  assert.deepEqual(options.map(item => [item.value, item.selected]), [["workspace_pet", false], ["remote", true]]);
+  assert.match(assistant, /pet_workspace_id: petRuntimeWorkspaceSelect\(\)\.value/);
+  assert.match(assistant, /workspace,\s*agyProbe: workspace\?\.capabilities\?\.agy/);
+});
+
+test("changing a channel runtime workspace changes the CLI availability", () => {
+  const config = {runtime_default: {model_source: "official", wire_model: "gpt-ready", codex_account_id: "account-ready"}};
+  const context = {models: providerModels, accounts, workspaces: [
+    {id: "local", capabilities: {codex: {status: "not_installed"}}},
+    {id: "remote", capabilities: {codex: {status: "ready"}, agy: agyProbe}},
+  ]};
+  const instance = {host_workspace_id: "local", runtime_workspace_id: "remote"};
+  const get = (selectedID) => channels.channelRuntimeOptionsFor(config, context, instance, selectedID).options;
+  assert.equal(get("local").find(option => option.source === "official").disabled, true);
+  assert.equal(get().find(option => option.source === "official").disabled, false);
+  assert.equal(get().find(option => option.source === "agy_native").disabled, false);
 });
 
 test("channel runtime reads and writes Antigravity CLI using its host probe", () => {
@@ -258,4 +267,17 @@ test("channel runtime reads and writes Antigravity CLI using its host probe", ()
   context.workspaces[1].capabilities.agy = {status: "not_installed"};
   const unavailable = channels.channelRuntimeEditor(config, context, instance);
   assert.match(unavailable, /value="agy_native"[^>]*\sdisabled[^>]*>Antigravity CLI · [^<]*未安装/);
+});
+
+test("system Workspace controls follow built-in, active and archive protection", async () => {
+  const {renderProjectWorkspaceRows} = await import(pathToFileURL(resolve(root, "build", "project_list.js")).href);
+  const render = (extra, archived = false) => renderProjectWorkspaceRows([
+    {id: "workspace", name: "Test", root_path: "/test", transport: "ssh", ...extra},
+  ], archived, String);
+  assert.match(render({system_builtin: true}), /data-detect=/);
+  assert.doesNotMatch(render({system_builtin: true}), /data-(edit|delete)-workspace=/);
+  assert.match(render({active_runtime: true}), /data-edit-workspace=/);
+  assert.doesNotMatch(render({active_runtime: true}), /data-delete-workspace=/);
+  assert.match(render({}), /data-delete-workspace=/);
+  assert.doesNotMatch(render({}, true), /data-(detect|edit-workspace|delete-workspace)=/);
 });

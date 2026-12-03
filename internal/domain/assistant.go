@@ -32,6 +32,7 @@ func (mode *PetWakeMode) UnmarshalJSON(data []byte) error {
 // OwnerAssistant is the device-local assistant behind the Web pet. It is not a
 // Task: it has no workspace or shell, and only reads control-plane state in P0.
 type OwnerAssistant struct {
+	PetWorkspaceID  string      `json:"pet_workspace_id"`
 	ID              string      `json:"id"`
 	Name            string      `json:"name"`
 	ModelID         string      `json:"model_id"`

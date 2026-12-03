@@ -67,12 +67,20 @@ type ChannelInstance struct {
 	OwnerBound            bool           `json:"owner_bound"`
 	HostProjectID         string         `json:"host_project_id"`
 	HostWorkspaceID       string         `json:"host_workspace_id"`
+	RuntimeWorkspaceID    string         `json:"runtime_workspace_id,omitempty"`
 	Config                map[string]any `json:"config,omitempty"`
 	LastSeenAt            time.Time      `json:"last_seen_at,omitempty"`
 	RetiredAt             time.Time      `json:"retired_at,omitempty"`
 	Retired               bool           `json:"retired"`
 	CreatedAt             time.Time      `json:"created_at"`
 	UpdatedAt             time.Time      `json:"updated_at"`
+}
+
+func (item ChannelInstance) ExecutionWorkspaceID() string {
+	if item.RuntimeWorkspaceID != "" {
+		return item.RuntimeWorkspaceID
+	}
+	return item.HostWorkspaceID
 }
 
 type ChannelEndpoint struct {

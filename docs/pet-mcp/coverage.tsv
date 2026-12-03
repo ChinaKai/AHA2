@@ -36,7 +36,7 @@ DELETE /api/v1/tasks/{id}/attachments/{attachment}	httpapi	internal/httpapi/serv
 DELETE /api/v1/tasks/{id}/channel-routes/{route}	httpapi	internal/httpapi/server.go	unbindTaskChannelRoute	owner_session	v2:a0947641fe83	pending	pending	pending	pending	pending
 DELETE /api/v1/tasks/{id}/remote-mirror	httpapi	internal/httpapi/server.go	retireRemoteTaskMirror	owner_session	v2:abafebae9f29	pending	pending	pending	pending	pending
 DELETE /api/v1/tasks/{id}/workspace-terminal/{terminal}	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalDelete	owner_session	v2:95149dd08c6a	pending	pending	pending	pending	pending
-DELETE /api/v1/workspaces/{id}	httpapi	internal/httpapi/server.go	deleteWorkspace	owner_session	v2:defd607e2f22	pending	pending	pending	pending	pending
+DELETE /api/v1/workspaces/{id}	httpapi	internal/httpapi/server.go	deleteWorkspace	owner_session	v2:367598c5e161	pending	pending	pending	pending	pending
 DELETE /api/v1/workspaces/{id}/remote-mirror	httpapi	internal/httpapi/server.go	retireRemoteWorkspaceMirror	owner_session	v2:325a35f47b36	pending	pending	pending	pending	pending
 DELETE /api/v1/workspaces/{workspace}/workspace-terminal/{terminal}	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalDelete	owner_session	v2:95149dd08c6a	pending	pending	pending	pending	pending
 GET /api/channel-runtime/v1/deliveries/{id}/attachment	httpapi	internal/httpapi/server.go	channelRuntimeMediaContent	channel_runtime	v2:af0f3f4eaf3c	pending	pending	pending	pending	pending
@@ -144,7 +144,7 @@ GET /api/v1/pet/events	httpapi	internal/httpapi/server.go	ownerPetEvents	owner_s
 GET /api/v1/pet/prompts	httpapi	internal/httpapi/server.go	ownerPetPrompts	owner_session	v2:72a708b3a025	pending	pending	pending	pending	pending
 GET /api/v1/pet/workbench	httpapi	internal/httpapi/server.go	petWorkbench	owner_session	v2:4c9196df401a	pending	pending	pending	pending	pending
 GET /api/v1/pet/workbench/insights	httpapi	internal/httpapi/server.go	petInsights	owner_session	v2:d42366fccd68	pending	pending	pending	pending	pending
-GET /api/v1/projects	httpapi	internal/httpapi/server.go	listProjects	owner_session	v2:1af9b104c145	pending	pending	pending	pending	pending
+GET /api/v1/projects	httpapi	internal/httpapi/server.go	listProjects	owner_session	v2:37b2f27b3256	pending	pending	pending	pending	pending
 GET /api/v1/projects/{id}/product-lines	httpapi	internal/httpapi/server.go	listProductLines	owner_session	v2:bf2dd0b3448f	pending	pending	pending	pending	pending
 GET /api/v1/prompts/entries	httpapi	internal/httpapi/server.go	promptEntryCatalog	owner_session	v2:82b80bc7f126	pending	pending	pending	pending	pending
 GET /api/v1/prompts/entries/{entry}/anchors/{anchor}	httpapi	internal/httpapi/server.go	promptEntryAnchorPreview	owner_session	v2:8bd163f6db82	pending	pending	pending	pending	pending
@@ -203,7 +203,7 @@ GET /api/v1/tasks/{id}/workspace-targets	httpapi	internal/httpapi/server.go	work
 GET /api/v1/tasks/{id}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalState	owner_session	v2:21421b5aa2c3	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/workspace-terminal/{terminal}/ws	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalSocket	owner_session	v2:2961d61a0c8c	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/workspace/{view}	httpapi	internal/httpapi/server.go	workspaceView	owner_session	v2:4db28f759aef	pending	pending	pending	pending	pending
-GET /api/v1/workspaces	httpapi	internal/httpapi/server.go	listWorkspaces	owner_session	v2:a65e91b7db03	pending	pending	pending	pending	pending
+GET /api/v1/workspaces	httpapi	internal/httpapi/server.go	listWorkspaces	owner_session	v2:64bac3398184	pending	pending	pending	pending	pending
 GET /api/v1/workspaces/{id}/host-key	httpapi	internal/httpapi/server.go	workspaceSSHHostKey	owner_session	v2:6c0a1e3ed3f6	pending	pending	pending	pending	pending
 GET /api/v1/workspaces/{workspace}/viewer/{view}	httpapi	internal/httpapi/server.go	workspaceView	owner_session	v2:4db28f759aef	pending	pending	pending	pending	pending
 GET /api/v1/workspaces/{workspace}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalState	owner_session	v2:21421b5aa2c3	pending	pending	pending	pending	pending
@@ -214,7 +214,7 @@ GET /healthz	httpapi	internal/httpapi/server.go	health	transport_auth	v2:56d4cce
 GET /v1/sync/pull	centersync	internal/centersync/service.go	inline	device_token	v2:06c553c03669	none	device token (or one-time bootstrap code) of the separate aha-sync center service	device-to-center sync protocol served by cmd/aha-sync, not the owner Web listener; owner sync management is the httpapi settings/sync rows	internal/centersync/service_test.go:TestPushIsIdempotentAndPullIsIncremental	transport_na
 PATCH /api/v1/agent/turn/memory	httpapi	internal/httpapi/server.go	updateAgentMemory	agent_turn	v2:72015762d494	aha2_core.memory_update	Agent token of the live Turn; only its own Task and Turn; writes need Main and a writable snapshot	none: own-Turn state only	internal/httpapi/agent_pet_domains_test.go:TestPetCoreMCPCallsUseRealTurnAndKeepManagementBoundary	direct
 PATCH /api/v1/browser/profiles/{id}	httpapi	internal/httpapi/browser_handlers.go	renameBrowserProfile	owner_session	v2:bee066f5f1a0	pending	pending	pending	pending	pending
-PATCH /api/v1/channel-instances/{id}	httpapi	internal/httpapi/server.go	updateChannelInstance	owner_session	v2:16eab1ca5439	pending	pending	pending	pending	pending
+PATCH /api/v1/channel-instances/{id}	httpapi	internal/httpapi/server.go	updateChannelInstance	owner_session	v2:a47e5da4ec30	pending	pending	pending	pending	pending
 PATCH /api/v1/channel-plugins/{id}	httpapi	internal/httpapi/server.go	updateChannelPlugin	owner_session	v2:6b91729592f6	pending	pending	pending	pending	pending
 PATCH /api/v1/pet/watches/{task}	httpapi	internal/httpapi/server.go	updatePetWatch	owner_session	v2:54c4e13fcae4	pending	pending	pending	pending	pending
 PATCH /api/v1/settings/proxy/profiles/{id}	httpapi	internal/httpapi/server.go	patchProxyProfile	owner_session	v2:60b9dbb06cbc	pending	pending	pending	pending	pending
@@ -417,8 +417,8 @@ POST /api/v1/tasks/{id}/start	httpapi	internal/httpapi/server.go	startTask	owner
 POST /api/v1/tasks/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverTask	owner_session	v2:e878f3142956	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:b5f6ba324a53	pending	pending	pending	pending	pending
 POST /api/v1/turns/{id}/interrupt	httpapi	internal/httpapi/server.go	interruptTurn	owner_session	v2:b3de00331c1d	pending	pending	pending	pending	pending
-POST /api/v1/workspaces	httpapi	internal/httpapi/server.go	createWorkspace	owner_session	v2:f873a61b306a	pending	pending	pending	pending	pending
-POST /api/v1/workspaces/{id}/detect	httpapi	internal/httpapi/server.go	detectWorkspaceHandler	owner_session	v2:f97c727ba7f6	pending	pending	pending	pending	pending
+POST /api/v1/workspaces	httpapi	internal/httpapi/server.go	createWorkspace	owner_session	v2:649b79cd1a3f	pending	pending	pending	pending	pending
+POST /api/v1/workspaces/{id}/detect	httpapi	internal/httpapi/server.go	detectWorkspaceHandler	owner_session	v2:42749d08e597	pending	pending	pending	pending	pending
 POST /api/v1/workspaces/{id}/host-key/trust	httpapi	internal/httpapi/server.go	trustWorkspaceSSHHostKey	owner_session	v2:923a6e14d534	pending	pending	pending	pending	pending
 POST /api/v1/workspaces/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverWorkspace	owner_session	v2:7cf10ff15e82	pending	pending	pending	pending	pending
 POST /api/v1/workspaces/{workspace}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:b5f6ba324a53	pending	pending	pending	pending	pending
@@ -445,7 +445,7 @@ PUT /api/v1/mail-templates/{id}	httpapi	internal/httpapi/server.go	updateMailTem
 PUT /api/v1/models/{id}	httpapi	internal/httpapi/server.go	updateModel	owner_session	v2:2263d6117baf	pending	pending	pending	pending	pending
 PUT /api/v1/onboarding/dismiss	httpapi	internal/httpapi/server.go	dismissOnboarding	owner_session	v2:d31a0e58ce9f	pending	pending	pending	pending	pending
 PUT /api/v1/pet	httpapi	internal/httpapi/server.go	updateOwnerPetState	owner_session	v2:beaf01dec104	pending	pending	pending	pending	pending
-PUT /api/v1/pet/settings	httpapi	internal/httpapi/server.go	updateOwnerPetSettings	owner_session	v2:ea4f4ded449d	pending	pending	pending	pending	pending
+PUT /api/v1/pet/settings	httpapi	internal/httpapi/server.go	updateOwnerPetSettings	owner_session	v2:1bcaf676b7f7	pending	pending	pending	pending	pending
 PUT /api/v1/pet/workbench/core/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:73271591a4cd	pending	pending	pending	pending	pending
 PUT /api/v1/pet/workbench/worklog/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:4b5b8a3691a7	pending	pending	pending	pending	pending
 PUT /api/v1/projects/{id}	httpapi	internal/httpapi/server.go	updateProject	owner_session	v2:941077222de7	pending	pending	pending	pending	pending
@@ -468,4 +468,4 @@ PUT /api/v1/tasks/{id}/channel-contacts	httpapi	internal/httpapi/server.go	updat
 PUT /api/v1/tasks/{id}/hardware	httpapi	internal/httpapi/server.go	updateTaskHardware	owner_session	v2:04f5b9a78262	pending	pending	pending	pending	pending
 PUT /api/v1/tasks/{id}/hardware-bindings	httpapi	internal/httpapi/server.go	updateTaskHardwareBindings	owner_session	v2:259e4671cd8d	aha2_pet.aha_task_hardware_config (action=replace)	owner session in Web; pet: live Task-management permission	same binding service and 16-resource limit as Web; existing binding IDs and created_at kept; a rejected replacement changes nothing	internal/app/agent_pet_domains_test.go:TestPetHardwareBindingReplacementPreservesIdentityAndRejectsWithoutMutation	stale
 PUT /api/v1/tasks/{id}/mcp-servers	httpapi	internal/httpapi/server.go	setTaskMCPServers	owner_session	v2:e7c7a7bba8ee	pending	pending	pending	pending	pending
-PUT /api/v1/workspaces/{id}	httpapi	internal/httpapi/server.go	updateWorkspace	owner_session	v2:1f651b539ee2	pending	pending	pending	pending	pending
+PUT /api/v1/workspaces/{id}	httpapi	internal/httpapi/server.go	updateWorkspace	owner_session	v2:b31dee16702e	pending	pending	pending	pending	pending

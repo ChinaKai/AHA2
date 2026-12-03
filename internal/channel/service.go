@@ -44,6 +44,7 @@ type Service struct {
 	logger             *slog.Logger
 	now                func() time.Time
 	createMu           sync.Mutex
+	runtimeWorkspaceMu sync.RWMutex
 	scopeKeyMu         sync.Mutex
 	pluginRefreshMu    sync.Mutex
 	pluginsRefreshedAt time.Time
@@ -555,7 +556,9 @@ func safeChannelDisplayName(value, fallbackPrefix, instanceID, externalID string
 	return fallbackPrefix + " " + hex.EncodeToString(digest[:3])
 }
 
-func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, config map[string]any, expectedRevision int) (domain.ChannelInstance, error) {
+func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, config map[string]any, expectedRevision int, runtimeWorkspaceID ...string) (domain.ChannelInstance, error) {
+	s.runtimeWorkspaceMu.Lock()
+	defer s.runtimeWorkspaceMu.Unlock()
 	item, err := s.store.ChannelInstance(ctx, id)
 	if err != nil || item.OwnerID != ownerID {
 		if err == nil {
@@ -568,6 +571,15 @@ func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, 
 	}
 	if strings.TrimSpace(name) != "" {
 		item.Name = strings.TrimSpace(name)
+	}
+	if len(runtimeWorkspaceID) > 0 {
+		if workspaceID := strings.TrimSpace(runtimeWorkspaceID[0]); workspaceID != "" {
+			workspace, err := s.store.Workspace(ctx, workspaceID)
+			if err != nil || workspace.ProjectID != item.HostProjectID || workspace.ReadOnly {
+				return domain.ChannelInstance{}, store.ErrInvalidRuntimeWorkspace
+			}
+			item.RuntimeWorkspaceID = workspaceID
+		}
 	}
 	if config != nil {
 		merged := map[string]any{}
@@ -660,7 +672,7 @@ func (s *Service) validateChannelInstanceConfig(ctx context.Context, instance do
 			// still persist non-identity changes from this request.
 			config["runtime_default"] = mergeUnchangedChannelRuntime(runtimeConfig, existing)
 		} else {
-			normalized, err := s.normalizeChannelRuntimeConfig(ctx, instance.HostWorkspaceID, runtimeConfig)
+			normalized, err := s.normalizeChannelRuntimeConfig(ctx, instance.ExecutionWorkspaceID(), runtimeConfig)
 			if err != nil {
 				return err
 			}
@@ -763,6 +775,7 @@ func (s *Service) normalizeChannelRuntimeConfig(ctx context.Context, workspaceID
 		return map[string]any{"model_id": "", "codex_account_id": ""}, nil
 	}
 
+	executionWorkspace, _ := s.store.Workspace(ctx, workspaceID)
 	var selected domain.Model
 	modelFound := false
 	// A channel can save a native model before any Task has materialized it.
@@ -788,6 +801,9 @@ func (s *Service) normalizeChannelRuntimeConfig(ctx context.Context, workspaceID
 
 	switch requestedSource {
 	case domain.ModelSourceProvider:
+		if err := workspacepkg.CheckBackendProbe(executionWorkspace, selected.Backend); err != nil {
+			return nil, err
+		}
 		if !modelFound {
 			return nil, fmt.Errorf("provider 模型源必须提供 model_id")
 		}
@@ -806,6 +822,9 @@ func (s *Service) normalizeChannelRuntimeConfig(ctx context.Context, workspaceID
 		}, nil
 
 	case domain.ModelSourceOfficial:
+		if err := workspacepkg.CheckBackendProbe(executionWorkspace, "codex"); err != nil {
+			return nil, err
+		}
 		if modelFound && selected.Source != domain.ModelSourceOfficial {
 			return nil, fmt.Errorf("模型 %q 不是 Codex 官方模型", modelID)
 		}
@@ -847,6 +866,9 @@ func (s *Service) normalizeChannelRuntimeConfig(ctx context.Context, workspaceID
 		}, nil
 
 	case domain.ModelSourceClaudeNative:
+		if err := workspacepkg.CheckBackendProbe(executionWorkspace, "claude"); err != nil {
+			return nil, err
+		}
 		if modelFound && selected.Source != domain.ModelSourceClaudeNative {
 			return nil, fmt.Errorf("模型 %q 不是 Claude native 模型", modelID)
 		}
@@ -1041,10 +1063,34 @@ func (s *Service) PurgeInstance(ctx context.Context, ownerID, id string, expecte
 		}
 		return domain.ChannelInstance{}, store.ErrActiveTurn
 	}
+	current, err := s.store.ChannelInstance(ctx, id)
+	if err != nil {
+		return domain.ChannelInstance{}, err
+	}
+	if current.OwnerID != ownerID {
+		return domain.ChannelInstance{}, sql.ErrNoRows
+	}
+	workspaces, err := s.store.ListWorkspaces(ctx, current.HostProjectID)
+	if err != nil {
+		return domain.ChannelInstance{}, err
+	}
 	s.stopPluginProcess(id)
 	item, err := s.store.PurgeRetiredChannelInstance(ctx, id, ownerID, expectedRevision)
 	if err != nil {
 		return domain.ChannelInstance{}, err
+	}
+	if s.secrets != nil {
+		var refs []string
+		for _, workspace := range workspaces {
+			if workspace.SSHCredentialRef != "" {
+				refs = append(refs, workspace.SSHCredentialRef)
+			}
+		}
+		if len(refs) > 0 {
+			if err := s.secrets.DeleteMany(refs); err != nil {
+				s.logger.Warn("clean archived channel workspace credentials", "instance_id", item.ID, "error", err)
+			}
+		}
 	}
 	root := filepath.Clean(filepath.Join(s.instancesRoot, item.ID))
 	prefix := filepath.Clean(s.instancesRoot) + string(os.PathSeparator)
@@ -1627,6 +1673,8 @@ func normalizedInboundReplyContext(input *domain.ChannelReplyContext) (*domain.C
 }
 
 func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, envelope domain.ChannelInboundEnvelope) (domain.ChannelInboxReceipt, bool, error) {
+	s.runtimeWorkspaceMu.RLock()
+	defer s.runtimeWorkspaceMu.RUnlock()
 	if !claims.Scopes["channel.inbound.write"] {
 		return domain.ChannelInboxReceipt{}, false, fmt.Errorf("capability_scope_denied")
 	}
@@ -1754,6 +1802,8 @@ func safeOutcome(err error) string {
 }
 
 func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInboxReceipt) error {
+	s.runtimeWorkspaceMu.RLock()
+	defer s.runtimeWorkspaceMu.RUnlock()
 	raw, err := json.Marshal(receipt.NormalizedPayload)
 	if err != nil {
 		return err
@@ -1891,8 +1941,15 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	} else if endpointKind == domain.ChannelEndpointGroupDigitalHuman {
 		routeMode = "group_qa"
 	}
-	if feishuGroup && targetTaskID == "" && routeMode == "group_qa" {
-		// Upgrade conversations created by the metadata-only detection path.
+	needsDefaultHost := targetTaskID == ""
+	if !needsDefaultHost && routeMode != "task_route" {
+		// A business route can outlive a workspace switch. Recheck its
+		// default host only when the conversation returns to default routing.
+		if host, err := s.store.Task(ctx, targetTaskID); err == nil && host.ProjectID == instance.HostProjectID {
+			needsDefaultHost = host.WorkspaceID != instance.ExecutionWorkspaceID()
+		}
+	}
+	if needsDefaultHost && routeMode != "task_route" {
 		host, err := s.createChannelHostTask(ctx, instance, endpoint, envelope)
 		if err != nil {
 			return err
@@ -3039,7 +3096,7 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 		filesystem = privateChatFilesystem
 		approval = "never"
 	}
-	if modelSource == domain.ModelSourceAgyNative && filesystem == "read-only" && finished.WorkspaceID == instance.HostWorkspaceID {
+	if modelSource == domain.ModelSourceAgyNative && filesystem == "read-only" && finished.WorkspaceID == instance.ExecutionWorkspaceID() {
 		if err := s.prepareAgyChannelHost(ctx, finished.WorkspaceID); err != nil {
 			return domain.Task{}, err
 		}
@@ -3292,7 +3349,7 @@ func (s *Service) ensureConversation(ctx context.Context, instance domain.Channe
 }
 
 func (s *Service) createChannelHostTask(ctx context.Context, instance domain.ChannelInstance, endpoint domain.ChannelEndpoint, envelope domain.ChannelInboundEnvelope) (domain.Task, error) {
-	runtimeChoice, err := s.resolveChannelRuntimeForWorkspace(ctx, instance, instance.HostWorkspaceID)
+	runtimeChoice, err := s.resolveChannelRuntimeForWorkspace(ctx, instance, instance.ExecutionWorkspaceID())
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -3303,12 +3360,12 @@ func (s *Service) createChannelHostTask(ctx context.Context, instance domain.Cha
 		filesystem = privateChatFilesystem
 	}
 	if runtimeChoice.ModelSource == domain.ModelSourceAgyNative && filesystem == "read-only" {
-		if err := s.prepareAgyChannelHost(ctx, instance.HostWorkspaceID); err != nil {
+		if err := s.prepareAgyChannelHost(ctx, instance.ExecutionWorkspaceID()); err != nil {
 			return domain.Task{}, err
 		}
 	}
 	task, err := s.application.CreateTask(ctx, app.CreateTaskInput{
-		ProjectID: instance.HostProjectID, WorkspaceID: instance.HostWorkspaceID,
+		ProjectID: instance.HostProjectID, WorkspaceID: instance.ExecutionWorkspaceID(),
 		Title:   s.channelConversationTitle(ctx, instance, endpoint.Kind, envelope),
 		Request: "System-managed external channel conversation host.", Isolation: "inplace",
 		Backend: runtimeChoice.Model.Backend, ModelSource: runtimeChoice.ModelSource, ModelID: runtimeChoice.Model.ID, WireModel: runtimeChoice.WireModel,
@@ -3357,7 +3414,7 @@ type channelRuntimeChoice struct {
 }
 
 func (s *Service) resolveChannelRuntime(ctx context.Context, instance domain.ChannelInstance) (channelRuntimeChoice, error) {
-	return s.resolveChannelRuntimeForWorkspace(ctx, instance, instance.HostWorkspaceID)
+	return s.resolveChannelRuntimeForWorkspace(ctx, instance, instance.ExecutionWorkspaceID())
 }
 
 // resolveChannelRuntimeForWorkspace resolves the runtime a channel Task will
@@ -3708,6 +3765,10 @@ func firstNonEmpty(values ...string) string {
 }
 
 func (s *Service) channelRuntimeModelAvailable(ctx context.Context, workspaceID string, model domain.Model, accountID, wireModel string) bool {
+	executionWorkspace, _ := s.store.Workspace(ctx, workspaceID)
+	if workspacepkg.CheckBackendProbe(executionWorkspace, model.Backend) != nil {
+		return false
+	}
 	if model.Source == domain.ModelSourceAgyNative {
 		return model.Backend == "agy" && accountID == "" && model.WireModel == wireModel && s.checkChannelAgyModel(ctx, workspaceID, wireModel) == nil
 	}

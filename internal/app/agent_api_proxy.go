@@ -63,7 +63,9 @@ func (s *Service) prepareAgentAPIForTurn(ctx context.Context, item domain.Worksp
 		if err != nil {
 			return agentAPITurnSetup{}, err
 		}
-		setup := agentAPITurnSetup{URL: settings.EffectiveURL, Path: agentAPIPathAgyMCP}
+		// The scoped relay runs on the control plane, so its upstream uses
+		// the selected Workspace's configured base, not its tunnel address.
+		setup := agentAPITurnSetup{URL: agentAPIBaseURL(item, settings), Path: agentAPIPathAgyMCP}
 		if item.Transport == "ssh" {
 			setup.MCPProxyExpose = func(ctx context.Context, target string) (string, io.Closer, error) {
 				tunnel, err := s.startAgentAPIProxyForTurn(ctx, item, task, workDir, target, "http", s.backendBinary(backend))

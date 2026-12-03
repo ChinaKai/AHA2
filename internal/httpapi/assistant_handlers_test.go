@@ -108,17 +108,14 @@ func TestOwnerAssistantAPIRequiresAuthAndReturnsSingleton(t *testing.T) {
 		t.Fatalf("save without probe=%d %q", response.StatusCode, rejected.Message)
 	}
 	now := time.Now().UTC()
-	project := domain.Project{ID: "project-agy-fixture", Name: "Fixture", CreatedAt: now, UpdatedAt: now}
-	if err := database.CreateProject(ctx, project); err != nil {
-		t.Fatal(err)
-	}
 	if err := database.CreateWorkspace(ctx, domain.Workspace{
-		ID: "workspace-agy-fixture", ProjectID: project.ID, Name: "Fixture", Locality: "local", Transport: "native", RootPath: t.TempDir(),
+		ID: "workspace-agy-fixture", ProjectID: "project_pet", Name: "Fixture", Locality: "local", Transport: "native", RootPath: t.TempDir(),
 		Capabilities: map[string]any{"agy": map[string]any{"status": "ready", "model_ids": []string{"fixture-agy"}}},
 		CreatedAt:    now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	settings["pet_workspace_id"] = "workspace-agy-fixture"
 	for _, request := range []struct{ method, path string }{{http.MethodPut, "/api/v1/pet/settings"}, {http.MethodGet, "/api/v1/assistant"}} {
 		var body any
 		if request.method == http.MethodPut {

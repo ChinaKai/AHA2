@@ -16,7 +16,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-func TestSystemManagedResourcesAreReadOnly(t *testing.T) {
+func TestSystemManagedProjectsProtectTaskAndProjectLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
@@ -78,7 +78,7 @@ func TestSystemManagedResourcesAreReadOnly(t *testing.T) {
 	response = requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/workspaces", map[string]any{
 		"project_id": project.ID, "name": "new", "root_path": t.TempDir(),
 	}, csrf)
-	if response.StatusCode != http.StatusForbidden {
+	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("system workspace create=%d", response.StatusCode)
 	}
 	response.Body.Close()
@@ -86,13 +86,13 @@ func TestSystemManagedResourcesAreReadOnly(t *testing.T) {
 	response = requestJSON(t, client, http.MethodPut, server.URL+"/api/v1/workspaces/"+workspace.ID, map[string]any{
 		"name": "Changed", "root_path": t.TempDir(),
 	}, csrf)
-	if response.StatusCode != http.StatusForbidden {
+	if response.StatusCode != http.StatusOK {
 		t.Fatalf("system workspace update=%d", response.StatusCode)
 	}
 	response.Body.Close()
 
 	response = requestJSON(t, client, http.MethodDelete, server.URL+"/api/v1/workspaces/"+workspace.ID, nil, csrf)
-	if response.StatusCode != http.StatusForbidden {
+	if response.StatusCode != http.StatusOK {
 		t.Fatalf("system workspace delete=%d", response.StatusCode)
 	}
 	response.Body.Close()

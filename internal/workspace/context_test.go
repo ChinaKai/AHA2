@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -407,5 +408,30 @@ func TestRemoteContextIgnoreRetriesDeadlineForWSLOnly(t *testing.T) {
 				t.Fatalf("missing stage in error: %v", err)
 			}
 		})
+	}
+}
+
+func TestMaterializeSSHContextProtectsCoreSnapshot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test SSH host executes commands through the local POSIX shell")
+	}
+	host, port := startExecSSHServer(t)
+	workDir := t.TempDir()
+	root := filepath.Join(workDir, ".aha2-context", "task_pet", "main")
+	file := filepath.Join(root, "core", "identity.md")
+	item := domain.Workspace{Transport: "ssh", Locality: "remote", Platform: "linux", SSHHost: host, SSHPort: port,
+		SSHUser: "tester", SSHAuth: "password", SSHPassword: "fixture", RootPath: workDir}
+	for _, content := range []string{"first snapshot", "refreshed snapshot"} {
+		if err := MaterializeContext(context.Background(), item, workDir, root, map[string]string{file: content}, file); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(file)
+		if err != nil || info.Mode().Perm() != 0o400 {
+			t.Fatalf("remote file permissions: %v, %v", info, err)
+		}
+		got, err := os.ReadFile(file)
+		if err != nil || string(got) != content {
+			t.Fatalf("remote core file: %q, %v", got, err)
+		}
 	}
 }

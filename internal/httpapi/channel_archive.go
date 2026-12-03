@@ -53,23 +53,32 @@ func (s *Server) decorateChannelWorkspace(ctx context.Context, item *domain.Work
 }
 
 func (s *Server) decorateChannelWorkspaces(ctx context.Context, items []domain.Workspace) {
-	ids := make([]string, 0, len(items))
+	projectIDs := make([]string, 0, len(items))
 	for _, item := range items {
-		ids = append(ids, item.ID)
+		projectIDs = append(projectIDs, item.ProjectID)
 	}
-	instances, err := s.store.RetiredChannelInstancesForHostWorkspaces(ctx, ids)
-	if err != nil {
-		return
-	}
+	instances, _ := s.store.ChannelInstancesForHostProjects(ctx, projectIDs)
+	assistant, _ := s.store.OwnerAssistant(ctx, "assistant_default")
 	for index := range items {
-		instance, ok := instances[items[index].ID]
+		item := &items[index]
+		if item.ID == "workspace_pet" {
+			item.SystemBuiltIn = true
+			item.ActiveRuntime = assistant.PetWorkspaceID == "" || assistant.PetWorkspaceID == item.ID
+		} else if item.ProjectID == "project_pet" {
+			item.ActiveRuntime = assistant.PetWorkspaceID == item.ID
+		}
+		instance, ok := instances[item.ProjectID]
 		if !ok {
 			continue
 		}
-		items[index].ReadOnly = true
-		items[index].ReadOnlyReason = "channel_retired"
-		items[index].ChannelInstanceID = instance.ID
-		items[index].ChannelRetired = true
+		item.SystemBuiltIn = instance.HostWorkspaceID == item.ID
+		item.ActiveRuntime = instance.ExecutionWorkspaceID() == item.ID
+		if instance.Retired {
+			item.ReadOnly = true
+			item.ReadOnlyReason = "channel_retired"
+			item.ChannelInstanceID = instance.ID
+			item.ChannelRetired = true
+		}
 	}
 }
 

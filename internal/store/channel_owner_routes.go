@@ -349,7 +349,7 @@ func (s *Store) LatestReusableChannelTask(ctx context.Context, conversationID, e
 		JOIN channel_instances instance ON instance.id=conversation.instance_id
 		WHERE instance.retired_at=''
 		  AND task.project_id=instance.host_project_id
-		  AND task.workspace_id=instance.host_workspace_id
+		  AND task.workspace_id=COALESCE(instance.runtime_workspace_id,instance.host_workspace_id)
 		  AND task.status IN (?,?,?,?)
 		  AND task.id<>?
 		GROUP BY task.id
@@ -395,7 +395,7 @@ func (s *Store) AdoptChannelConversationHost(ctx context.Context, conversationID
 			FROM tasks task
 			JOIN channel_instances instance ON instance.id=?
 			WHERE task.id=? AND task.project_id=instance.host_project_id
-			  AND task.workspace_id=instance.host_workspace_id
+			  AND task.workspace_id=COALESCE(instance.runtime_workspace_id,instance.host_workspace_id)
 			  AND task.status IN (?,?,?,?)
 		)`, instanceID, taskID,
 		domain.TaskPreparing, domain.TaskActive, domain.TaskWaitingUser, domain.TaskFailed,
@@ -424,6 +424,13 @@ func (s *Store) AdoptChannelConversationHost(ctx context.Context, conversationID
 	mode := "assistant"
 	if endpointKind == domain.ChannelEndpointGroupDigitalHuman {
 		mode = "group_qa"
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO channel_sessions(id,conversation_id,generation,mode,status,started_at)
+		SELECT ?,?,(SELECT COALESCE(MAX(generation),0)+1 FROM channel_sessions WHERE conversation_id=?),?,'active',?
+		WHERE NOT EXISTS(SELECT 1 FROM channel_sessions WHERE conversation_id=? AND status='active')`,
+		domain.NewID("channel_session"), conversationID, conversationID, mode, timeString(at), conversationID); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_sessions SET mode=? WHERE conversation_id=? AND status='active'`,
 		mode, conversationID); err != nil {

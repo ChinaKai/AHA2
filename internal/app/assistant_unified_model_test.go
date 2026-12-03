@@ -840,12 +840,12 @@ func TestClaudeNativeAvailabilityIgnoresRemoteProbe(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "local negative with a remote positive",
+			name: "other workspaces do not affect an unprobed pet",
 			setup: func(t *testing.T, fixture *petTaskFixture) {
 				createProbeWorkspace(t, fixture, "workspace-remote", "remote", "ssh", "logged_in")
 				createProbeWorkspace(t, fixture, "workspace-local", "local", "native", "not_logged_in")
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name: "WSL is a different login",
@@ -855,7 +855,7 @@ func TestClaudeNativeAvailabilityIgnoresRemoteProbe(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "unprobed pet workspace falls back to the local native probe",
+			name: "unprobed pet workspace ignores a local positive",
 			setup: func(t *testing.T, fixture *petTaskFixture) {
 				if _, err := fixture.service.ensurePetWorkspace(fixture.ctx); err != nil {
 					t.Fatal(err)
@@ -884,7 +884,7 @@ func TestClaudeNativeAvailabilityIgnoresRemoteProbe(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "local unknown before an explicit local negative",
+			name: "other local probes before and after a missing pet probe",
 			setup: func(t *testing.T, fixture *petTaskFixture) {
 				if _, err := fixture.service.ensurePetWorkspace(fixture.ctx); err != nil {
 					t.Fatal(err)
@@ -892,10 +892,10 @@ func TestClaudeNativeAvailabilityIgnoresRemoteProbe(t *testing.T) {
 				createProbeWorkspace(t, fixture, "workspace-unknown", "local", "native", "unknown")
 				createProbeWorkspace(t, fixture, "workspace-negative", "local", "native", "not_logged_in")
 			},
-			want: false,
+			want: true,
 		},
 		{
-			name: "local negative before a local unknown",
+			name: "other local probes in the opposite order",
 			setup: func(t *testing.T, fixture *petTaskFixture) {
 				if _, err := fixture.service.ensurePetWorkspace(fixture.ctx); err != nil {
 					t.Fatal(err)
@@ -903,7 +903,7 @@ func TestClaudeNativeAvailabilityIgnoresRemoteProbe(t *testing.T) {
 				createProbeWorkspace(t, fixture, "workspace-negative", "local", "native", "not_logged_in")
 				createProbeWorkspace(t, fixture, "workspace-unknown", "local", "native", "unknown")
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name: "pet workspace unknown stays available",

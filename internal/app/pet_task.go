@@ -59,7 +59,7 @@ const (
 	// petTaskIntro is both the Task requirement and the first message. Web task
 	// creation treats "需求" as the first user message, so the pet follows the
 	// same semantics instead of keeping internal instructions in the Task.
-	petTaskIntro = "请用一两句话向主人做个自我介绍。先读 core/identity.md 和 core/principles.md；如果它们还是空模板，就用 pet_update_core 按你的想法补全名字、形象、性格、习惯和做事准则。不要写代码或运行命令。"
+	petTaskIntro = "请用一两句话向主人做个自我介绍。先读提示词里列出的 identity 和 principles 核心文档；如果它们还是空模板，就用 pet_update_core 按你的想法补全名字、形象、性格、习惯和做事准则。不要写代码或运行命令。"
 	// petTaskMissionGoal is the Pet Task's long-lived goal. The self-introduction
 	// is only the first request; the authoritative goal must describe the pet's
 	// ongoing role as the owner's electronic stand-in and project coordinator.
@@ -172,24 +172,22 @@ func (s *Service) storeModelForPetRuntime(ctx context.Context, modelID string) (
 	return model, true
 }
 
-// ensurePetWorkspace creates the system pet project and its local writable
-// workspace on first use. Chat with a Claude native or Codex official model runs
-// in this workspace through the backend CLI, so it must be available even when
-// the pet Task itself has not been created or the pet is disabled.
+// EnsurePetProject exposes the cold-start catalog entries without starting the pet.
+func (s *Service) EnsurePetProject(ctx context.Context) error {
+	s.petTaskMu.Lock()
+	defer s.petTaskMu.Unlock()
+	_, err := s.ensurePetWorkspace(ctx)
+	return err
+}
+
 func (s *Service) ensurePetWorkspace(ctx context.Context) (domain.Workspace, error) {
-	if workspace, err := s.store.Workspace(ctx, petWorkspaceID); err == nil {
-		return workspace, nil
+	if workspace, err := s.store.Workspace(ctx, petWorkspaceID); !errors.Is(err, sql.ErrNoRows) {
+		return workspace, err
 	}
 	now := s.now().UTC()
-	project, projectErr := s.store.Project(ctx, petProjectID)
-	if projectErr != nil {
-		project = domain.Project{
-			ID: petProjectID, Name: "宠物", Description: "系统管理的宠物 Task 项目",
-			ProjectType: "system", KnowledgePolicy: "none", CreatedAt: now, UpdatedAt: now,
-		}
-		if err := s.store.CreateProject(ctx, project); err != nil {
-			return domain.Workspace{}, err
-		}
+	project := domain.Project{
+		ID: petProjectID, Name: "宠物", Description: "系统管理的宠物 Task 项目",
+		ProjectType: "system", KnowledgePolicy: "none", CreatedAt: now, UpdatedAt: now,
 	}
 	root := filepath.Join(s.store.DataDir(), "pet-workspace")
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -200,10 +198,7 @@ func (s *Service) ensurePetWorkspace(ctx context.Context) (domain.Workspace, err
 		Locality: "local", Transport: "native", RootPath: root, Health: "ready",
 		AgentAPIMode: "embedded", CreatedAt: now, UpdatedAt: now,
 	}
-	if err := s.store.CreateWorkspace(ctx, workspace); err != nil {
-		return domain.Workspace{}, err
-	}
-	return workspace, nil
+	return s.store.EnsurePetWorkspace(ctx, project, workspace)
 }
 
 // ensureOwnerPetTask creates the visible system Pet Task and its dedicated
@@ -236,7 +231,7 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 	petModelID := unifiedAssistantModelID(*assistant)
 	petRuntime, found := s.storeModelForPetRuntime(ctx, petModelID)
 	if petRuntime.Source == domain.ModelSourceAgyNative {
-		if err := s.checkPetAgyModel(ctx, petRuntime.WireModel); err != nil {
+		if err := s.checkPetAgyModel(ctx, assistant.PetWorkspaceID, petRuntime.WireModel); err != nil {
 			return "", err
 		}
 	}
@@ -288,7 +283,7 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 	wireModel := petRuntime.WireModel
 	codexAccountID := petRuntime.CodexAccountID
 	task, err := s.CreateTask(ctx, CreateTaskInput{
-		ID: petTaskID, ProjectID: petProjectID, WorkspaceID: petWorkspaceID,
+		ID: petTaskID, ProjectID: petProjectID, WorkspaceID: assistant.PetWorkspaceID,
 		Title: "宠物", Request: petTaskIntro, CurrentGoal: petTaskMissionGoal,
 		ModelSource: modelSource, ModelID: petModelID, WireModel: wireModel, CodexAccountID: codexAccountID,
 		ReasoningEffort: petTaskReasoningEffort,

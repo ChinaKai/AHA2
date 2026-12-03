@@ -83,6 +83,9 @@ type OwnerAssistantReply struct {
 // and the Provider catalog. There is one model fact: the unified pet model in
 // pet_brain_model_id. model_id is a derived compatibility mirror.
 func (s *Service) OwnerAssistant(ctx context.Context) (OwnerAssistantView, error) {
+	if err := s.EnsurePetProject(ctx); err != nil {
+		return OwnerAssistantView{}, err
+	}
 	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
 	if err != nil {
 		return OwnerAssistantView{}, err
@@ -107,8 +110,7 @@ func (s *Service) OwnerAssistant(ctx context.Context) (OwnerAssistantView, error
 	}
 	view := OwnerAssistantView{Assistant: assistant, Messages: messages, Models: models}
 	s.fillAssistantModelReadback(ctx, &view)
-	// A disabled pet has no runnable Task. This also keeps a just-reset pet
-	// from recreating its project while the owner reviews the disabled settings.
+	// Only enabled pets get a runnable Task.
 	if assistant.PetEnabled {
 		if taskID, taskErr := s.ensureOwnerPetTask(ctx, &assistant); taskErr == nil && taskID != "" {
 			view.Assistant.PetTaskID = taskID
@@ -188,7 +190,7 @@ func (s *Service) normalizeAssistantUnifiedModel(ctx context.Context, assistant 
 // fillAssistantModelReadback describes the unified model exactly once, so the
 // read-only chat field and the source picker can never disagree.
 func (s *Service) fillAssistantModelReadback(ctx context.Context, view *OwnerAssistantView) {
-	view.PetWorkspaceID = petWorkspaceID
+	view.PetWorkspaceID = view.Assistant.PetWorkspaceID
 	modelID := unifiedAssistantModelID(view.Assistant)
 	view.PetModelID = modelID
 	if modelID == "" {
@@ -226,7 +228,7 @@ func (s *Service) fillAssistantModelReadback(ctx context.Context, view *OwnerAss
 		}
 	}
 	view.PetModelLabel = assistantModelLabel(source, model, view.PetAccountName)
-	view.PetModelAvailable, view.PetModelUnavailableReason = s.assistantModelAvailability(ctx, model, source)
+	view.PetModelAvailable, view.PetModelUnavailableReason = s.assistantModelAvailability(ctx, model, source, view.PetWorkspaceID)
 }
 
 // assistantModelLabel is the readable source + model/account description shown
@@ -261,7 +263,15 @@ func assistantModelLabel(source string, model domain.Model, accountName string) 
 // and Claude native use the same predicate as the chat runtime, so the settings
 // page cannot mark a model unavailable while chat would accept it (or the
 // reverse).
-func (s *Service) assistantModelAvailability(ctx context.Context, model domain.Model, source string) (bool, string) {
+func (s *Service) assistantModelAvailability(ctx context.Context, model domain.Model, source string, executionWorkspaceID ...string) (bool, string) {
+	workspaceID := petWorkspaceID
+	if len(executionWorkspaceID) > 0 {
+		workspaceID = executionWorkspaceID[0]
+	}
+	workspace, _ := s.store.Workspace(ctx, workspaceID)
+	if err := workspacepkg.CheckBackendProbe(workspace, model.Backend); err != nil {
+		return false, err.Error()
+	}
 	if strings.TrimSpace(model.ProviderID) == "" {
 		return false, "模型缺少 Provider 配置"
 	}
@@ -284,9 +294,9 @@ func (s *Service) assistantModelAvailability(ctx context.Context, model domain.M
 		}
 		return false, "所选模型不在该 Codex 官方账号的可用模型列表中"
 	case domain.ModelSourceClaudeNative:
-		return s.claudeNativeAvailability(ctx)
+		return s.claudeNativeAvailability(ctx, workspaceID)
 	case domain.ModelSourceAgyNative:
-		if err := s.checkPetAgyModel(ctx, model.WireModel); err != nil {
+		if err := s.checkPetAgyModel(ctx, workspaceID, model.WireModel); err != nil {
 			return false, err.Error()
 		}
 		return true, ""
@@ -302,26 +312,12 @@ func (s *Service) assistantModelAvailability(ctx context.Context, model domain.M
 	}
 }
 
-func (s *Service) checkPetAgyModel(ctx context.Context, wireModel string) error {
-	workspaces, err := s.store.ListWorkspaces(ctx, "")
+func (s *Service) checkPetAgyModel(ctx context.Context, workspaceID, wireModel string) error {
+	workspace, err := s.store.Workspace(ctx, workspaceID)
 	if err != nil {
 		return fmt.Errorf("读取宠物 Workspace 的 agy 探测结果失败：%w", err)
 	}
-	var host domain.Workspace
-	for _, item := range workspaces {
-		if item.Capabilities["agy"] == nil {
-			continue
-		}
-		if item.ID == petWorkspaceID {
-			host = item
-			break
-		}
-		// A local native Workspace runs the CLI as the same user as the pet.
-		if host.ID == "" && claudeNativeHostWorkspace(item) {
-			host = item
-		}
-	}
-	return workspacepkg.CheckAgyModel(host, wireModel)
+	return workspacepkg.CheckAgyModel(workspace, wireModel)
 }
 
 // providerAPIKey is the single credential lookup used by both chat and the
@@ -334,68 +330,27 @@ func (s *Service) providerAPIKey(provider domain.Provider) string {
 	return apiKey
 }
 
-// claudeNativeAvailability reads the Workspace probe the picker already uses.
-// With no probe on the execution host there is no evidence either way, so it
-// stays available and the CLI reports a real authentication error instead of
-// the settings page inventing one.
-func (s *Service) claudeNativeAvailability(ctx context.Context) (bool, string) {
-	workspaces, err := s.store.ListWorkspaces(ctx, "")
-	if err != nil {
-		return true, ""
+// claudeNativeAvailability reads the probe from the selected execution host.
+func (s *Service) claudeNativeAvailability(ctx context.Context, selected ...string) (bool, string) {
+	workspaceID := petWorkspaceID
+	if len(selected) > 0 {
+		workspaceID = selected[0]
 	}
-	// The Pet Workspace is where chat actually runs. If it has its own probe,
-	// that probe is authoritative even if it belongs to a remote host. An
-	// unknown result there stays "try the CLI", as it did before.
-	for _, workspace := range workspaces {
-		if workspace.ID != petWorkspaceID {
-			continue
-		}
-		if ok, state, reason := claudeProbeAuthState(workspace); ok {
-			if state == claudeAuthNotLoggedIn {
-				return false, reason
-			}
-			return true, ""
-		}
+	workspace, err := s.store.Workspace(ctx, workspaceID)
+	if err != nil && workspaceID != petWorkspaceID {
+		return false, "运行工作区不可用"
 	}
-	// Only local native Workspaces share the default Claude login with the
-	// local Pet Workspace. A remote Workspace's not_logged_in must never block
-	// a working local account, and list order must not decide it either.
-	// Only an explicit logged_in is positive evidence: "unknown" means "try the
-	// CLI", so it must not cancel an explicit not_logged_in.
-	loggedIn, notLoggedIn := false, false
-	for _, workspace := range workspaces {
-		if workspace.ID == petWorkspaceID || !claudeNativeHostWorkspace(workspace) {
-			continue
-		}
-		ok, state, _ := claudeProbeAuthState(workspace)
-		if !ok {
-			continue
-		}
-		switch state {
-		case claudeAuthLoggedIn:
-			loggedIn = true
-		case claudeAuthNotLoggedIn:
-			notLoggedIn = true
-		}
+	if err := workspacepkg.CheckBackendProbe(workspace, "claude"); err != nil {
+		return false, err.Error()
 	}
-	if loggedIn {
-		return true, ""
+	_, state, reason := claudeProbeAuthState(workspace)
+	if state == claudeAuthNotLoggedIn {
+		return false, reason
 	}
-	if notLoggedIn {
-		return false, "尚未登录 Claude Code，请先执行 claude auth login"
+	if state != claudeAuthLoggedIn && workspaceID != petWorkspaceID {
+		return false, "请先刷新运行工作区的 Claude Code 探测状态"
 	}
 	return true, ""
-}
-
-// claudeNativeHostWorkspace reports whether a Workspace describes the login of
-// the machine that runs the local pet chat: a local native Workspace. WSL and
-// SSH Workspaces have their own logged-in account and are not evidence about
-// this host.
-func claudeNativeHostWorkspace(workspace domain.Workspace) bool {
-	if workspace.Locality != "" && workspace.Locality != "local" {
-		return false
-	}
-	return workspace.Transport == "native"
 }
 
 const (
@@ -858,7 +813,11 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 	if s.executor == nil {
 		return "", fmt.Errorf("聊天后端不可用")
 	}
-	if ok, reason := s.assistantModelAvailability(ctx, model, source); !ok {
+	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
+	if err != nil {
+		return "", err
+	}
+	if ok, reason := s.assistantModelAvailability(ctx, model, source, assistant.PetWorkspaceID); !ok {
 		// The settings page and the chat runtime use one availability decision.
 		// An explicitly unavailable account or login fails here with the same
 		// wording instead of spawning a backend that can only fail later.
@@ -966,9 +925,19 @@ func (s *Service) petRuntimePolicy(ctx context.Context) petRuntimePolicy {
 // assistantBackendEnvironment builds the runtime environment for the one-shot
 // backend chat from the same model row, Env Group and account the Pet Task uses.
 func (s *Service) assistantBackendEnvironment(ctx context.Context, model domain.Model, source string, policy petRuntimePolicy) (domain.Workspace, domain.EnvGroup, map[string]string, string, error) {
-	assistantWorkspace, err := s.ensurePetWorkspace(ctx)
+	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
+	if err != nil {
+		return domain.Workspace{}, domain.EnvGroup{}, nil, "", err
+	}
+	if err := s.EnsurePetProject(ctx); err != nil {
+		return domain.Workspace{}, domain.EnvGroup{}, nil, "", err
+	}
+	assistantWorkspace, err := s.store.Workspace(ctx, assistant.PetWorkspaceID)
 	if err != nil {
 		return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("准备宠物 Workspace 失败：%w", err)
+	}
+	if assistantWorkspace.SSHCredentialRef != "" && s.secrets != nil {
+		assistantWorkspace.SSHPassword, _ = s.secrets.Get(assistantWorkspace.SSHCredentialRef)
 	}
 	envGroup, err := s.store.EnvGroup(ctx, model.DefaultEnvGroupID)
 	if err != nil {

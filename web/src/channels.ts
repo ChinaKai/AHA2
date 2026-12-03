@@ -1,7 +1,7 @@
 import {api} from "./api.js";
 import {icon} from "./icons.js";
-import {t} from "./i18n.js";
-import {bindModelSourceFields, buildModelSourceOptions, claudeCatalogFromWorkspace, modelSourceFieldsHTML, readModelSourceSelection} from "./model_source_picker.js";
+import {t, tr} from "./i18n.js";
+import {bindModelSourceFields, buildModelSourceOptions, claudeCatalogFromWorkspace, modelSourceFieldsHTML, readModelSourceSelection, runtimeWorkspaceOptionsHTML} from "./model_source_picker.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
 import type {ChannelConversationSummary, ChannelDelivery, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Knowledge, KnowledgeLibrary, KnowledgeVaultLibrary, Model, Project, Workspace} from "./types.js";
 
@@ -134,16 +134,17 @@ export function channelRuntimeSelection(config: Record<string, unknown>, context
   };
 }
 
-export function channelRuntimeOptionsFor(config: Record<string, unknown>, context: ChannelUIContext, instance?: ChannelInstance) {
-  const selection = channelRuntimeSelection(config, context);
-  const workspace = (context.workspaces || []).find(item => item.id === (instance?.host_workspace_id || ""));
+export function channelRuntimeOptionsFor(config: Record<string, unknown>, context: ChannelUIContext, instance?: ChannelInstance,
+  selectedID = instance?.runtime_workspace_id || instance?.host_workspace_id || "", selection = channelRuntimeSelection(config, context)) {
+  const workspace = (context.workspaces || []).find(item => item.id === selectedID);
   const options = buildModelSourceOptions(context.models, context.accounts, claudeCatalogFromWorkspace(workspace), selection,
-    {allowAuto: true, agyProbe: workspace?.capabilities?.agy});
+    {allowAuto: true, workspace, agyProbe: workspace?.capabilities?.agy});
   return {selection, options};
 }
 
-export function channelRuntimeEditor(config: Record<string, unknown>, context: ChannelUIContext, instance?: ChannelInstance): string {
-  const {selection, options} = channelRuntimeOptionsFor(config, context, instance);
+export function channelRuntimeEditor(config: Record<string, unknown>, context: ChannelUIContext, instance?: ChannelInstance,
+  workspaceID?: string, currentSelection?: ModelSourceSelection): string {
+  const {selection, options} = channelRuntimeOptionsFor(config, context, instance, workspaceID, currentSelection);
   return `<fieldset class="channel-runtime-editor"><legend>运行模型</legend>${modelSourceFieldsHTML("channel-runtime", options, selection)}<small>私聊和群聊共用。官方来源会同时确定账号和模型；不可用的账号或模型不可选。</small></fieldset>`;
 }
 
@@ -292,7 +293,10 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
   dialog.className = "channel-settings-dialog";
   dialog.innerHTML = `<div class="dialog-head"><div><h2>渠道设置</h2><p>${escapeHTML(instance.name)}</p></div><button type="button" class="icon-button" data-close aria-label="${t("common.closeDialog")}">${icon("close")}</button></div>
     <div class="dialog-body">
-      ${channelRuntimeEditor(config, context, instance)}
+      <label>${tr("运行工作区")}<select name="runtime_workspace_id">${runtimeWorkspaceOptionsHTML(
+        context.workspaces, instance.host_project_id, instance.runtime_workspace_id || instance.host_workspace_id,
+      )}</select></label>
+      <div data-channel-runtime-editor>${channelRuntimeEditor(config, context, instance)}</div>
       <fieldset><legend>消息通知</legend><label class="channel-check"><input type="checkbox" name="notify_task_status" ${config.notify_task_status === true ? "checked" : ""}>普通 Task 状态变更推送到飞书私聊助手</label><small>仅推送等待处理、完成、失败或中断等状态；不会推送普通消息、过程输出或渠道宿主 Task。</small></fieldset>
       <section class="channel-settings-knowledge"><div class="panel-head"><strong>Knowledge 访问范围</strong><span>私聊不限制；群聊可选全局知识 + 项目知识库</span></div><div data-channel-settings-knowledge><small>加载中…</small></div></section>
     </div>
@@ -301,6 +305,15 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
   dialog.showModal();
   const runtimePicker = channelRuntimeOptionsFor(config, context, instance);
   bindModelSourceFields("channel-runtime", runtimePicker.options);
+  const workspaceSelect = dialog.querySelector<HTMLSelectElement>('select[name="runtime_workspace_id"]')!;
+  const runtimeHost = dialog.querySelector<HTMLElement>("[data-channel-runtime-editor]")!;
+  workspaceSelect.addEventListener("change", () => {
+    const selected = readModelSourceSelection("channel-runtime");
+    const selection = {source: selected.model_source, modelID: selected.model_id, wireModel: selected.wire_model, accountID: selected.codex_account_id};
+    const workspaceID = workspaceSelect.value;
+    runtimeHost.innerHTML = channelRuntimeEditor(config, context, instance, workspaceID, selection);
+    bindModelSourceFields("channel-runtime", channelRuntimeOptionsFor(config, context, instance, workspaceID, selection).options);
+  });
   const close = () => { dialog.close(); dialog.remove(); };
   dialog.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", close));
   dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
@@ -351,7 +364,7 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
       };
       if (saveButton) saveButton.disabled = true;
       try {
-        await api.updateChannelInstance(instance.id, {config: configUpdate}, instance.revision);
+        await api.updateChannelInstance(instance.id, {config: configUpdate, runtime_workspace_id: workspaceSelect.value}, instance.revision);
         const policy = dialog.querySelector<HTMLElement>("[data-channel-settings-policy]");
         if (policy && context.knowledgeVaultEnabled === true) {
           const sourceByRoot = new Map(channelKnowledgeSources(context).map(source => [source.root, source]));

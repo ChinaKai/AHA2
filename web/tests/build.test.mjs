@@ -1712,7 +1712,8 @@ test("built web contains responsive application", async () => {
   assert.match(api, /workspaces\/\$\{encodeURIComponent\(id\)\}\/remote-mirror/);
   assert.match(script, /data-retire-remote-workspace/);
   assert.match(script, /retireRemoteWorkspaceMirror/);
-  assert.match(script, /移除孤立 Workspace/);
+  const projectList = await readFile(resolve(root, "build", "project_list.js"), "utf8");
+  assert.match(projectList, /移除孤立 Workspace/);
   assert.doesNotMatch(syncSettings, /value="\$\{[^}]*token/);
   assert.match(script, /heartbeat/);
   assert.doesNotMatch(css, /\.conversation-event/);

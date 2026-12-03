@@ -445,7 +445,7 @@ class APIClient {
     });
   }
 
-  updateChannelInstance(id: string, payload: {name?: string; config?: Record<string, unknown>}, revision: number): Promise<{instance: ChannelInstance}> {
+  updateChannelInstance(id: string, payload: {name?: string; config?: Record<string, unknown>; runtime_workspace_id?: string}, revision: number): Promise<{instance: ChannelInstance}> {
     return this.request(`/api/v1/channel-instances/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: {"If-Match": `"${revision}"`},
@@ -1509,7 +1509,7 @@ class APIClient {
     return this.request(`/api/v1/pet/activity?limit=${limit}`);
   }
 
-  updatePetSettings(payload: {enabled: boolean; character: string; chat_model_id?: string; brain_model_id?: string; pet_model_source?: string; pet_model_id?: string; pet_wire_model?: string; pet_codex_account_id?: string; actions: string[]; identity?: string; principles?: string; idle_minutes: number; pet_wake_mode?: OwnerAssistant["pet_wake_mode"]; quiet_start: number; quiet_end: number; hourly_limit: number; free_daily_turns?: number; allow_view_tasks?: boolean; allow_create_tasks?: boolean; allow_create_workspaces?: boolean; allow_message_tasks?: boolean; allow_delegate_answers?: boolean; allow_manage_models?: boolean; allow_manage_knowledge?: boolean; allow_manage_channels?: boolean; allow_manage_system?: boolean}): Promise<{ok: boolean; assistant: OwnerAssistant; models: AssistantModelOption[]; model_name?: string; brain_model_name?: string; pet_model_id?: string; pet_model_source?: string; pet_wire_model?: string; pet_codex_account_id?: string; pet_model_name?: string; pet_account_name?: string; pet_model_label?: string; pet_model_available?: boolean; pet_model_unavailable_reason?: string; pet_workspace_id?: string} & Pick<OwnerAssistantView, "pet_last_brain_at" | "pet_next_brain_at" | "pet_brain_runs">> {
+  updatePetSettings(payload: {enabled: boolean; character: string; chat_model_id?: string; brain_model_id?: string; pet_model_source?: string; pet_model_id?: string; pet_wire_model?: string; pet_codex_account_id?: string; pet_workspace_id?: string; actions: string[]; identity?: string; principles?: string; idle_minutes: number; pet_wake_mode?: OwnerAssistant["pet_wake_mode"]; quiet_start: number; quiet_end: number; hourly_limit: number; free_daily_turns?: number; allow_view_tasks?: boolean; allow_create_tasks?: boolean; allow_create_workspaces?: boolean; allow_message_tasks?: boolean; allow_delegate_answers?: boolean; allow_manage_models?: boolean; allow_manage_knowledge?: boolean; allow_manage_channels?: boolean; allow_manage_system?: boolean}): Promise<{ok: boolean; assistant: OwnerAssistant; models: AssistantModelOption[]; model_name?: string; brain_model_name?: string; pet_model_id?: string; pet_model_source?: string; pet_wire_model?: string; pet_codex_account_id?: string; pet_model_name?: string; pet_account_name?: string; pet_model_label?: string; pet_model_available?: boolean; pet_model_unavailable_reason?: string; pet_workspace_id?: string} & Pick<OwnerAssistantView, "pet_last_brain_at" | "pet_next_brain_at" | "pet_brain_runs">> {
     return this.request("/api/v1/pet/settings", {method: "PUT", body: JSON.stringify(payload)});
   }
 

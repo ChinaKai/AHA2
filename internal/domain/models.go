@@ -290,10 +290,7 @@ const (
 	KnowledgeBindingChannelEndpoint = "channel_endpoint"
 )
 
-// IsSystemManagedProject reports whether AHA owns the project lifecycle. The
-// pet project and channel host projects are system-managed; their Projects and
-// Workspaces are visible to the owner but must not be edited or used as the
-// target of a normal Task.
+// IsSystemManagedProject reports whether AHA owns the project lifecycle.
 func IsSystemManagedProject(project Project) bool {
 	switch project.ProjectType {
 	case "system", "channel":
@@ -301,10 +298,6 @@ func IsSystemManagedProject(project Project) bool {
 	default:
 		return false
 	}
-}
-
-func IsSystemManagedWorkspace(workspace Workspace, project Project) bool {
-	return IsSystemManagedProject(project)
 }
 
 type KnowledgeLibrary struct {
@@ -346,6 +339,8 @@ type ProductLine struct {
 }
 
 type Workspace struct {
+	SystemBuiltIn         bool           `json:"system_builtin,omitempty"`
+	ActiveRuntime         bool           `json:"active_runtime,omitempty"`
 	ID                    string         `json:"id"`
 	ProjectID             string         `json:"project_id"`
 	Name                  string         `json:"name"`

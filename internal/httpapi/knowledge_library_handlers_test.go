@@ -51,7 +51,12 @@ func TestKnowledgeLibraryAPIHidesContainersAndBindsWithoutMovingContent(t *testi
 	response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/projects", nil, "")
 	var projects map[string]any
 	decodeResponse(t, response, &projects)
-	if response.StatusCode != http.StatusOK || len(projects["projects"].([]any)) != 1 {
+	items := projects["projects"].([]any)
+	visible := map[string]bool{}
+	for _, item := range items {
+		visible[item.(map[string]any)["id"].(string)] = true
+	}
+	if response.StatusCode != http.StatusOK || len(visible) != 2 || !visible["project_pet"] || !visible[target.ID] {
 		t.Fatalf("knowledge container leaked into projects: status=%d payload=%#v", response.StatusCode, projects)
 	}
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge/libraries", nil, "")

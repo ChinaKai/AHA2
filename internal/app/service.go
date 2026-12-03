@@ -1593,17 +1593,19 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		responseLanguage = settings.Language
 	}
 	identitySupplement := ""
+	var petCoreSnapshot map[string]string
 	if task.ID == petTaskID {
-		// The assistant page normally seeds these, but a Turn can also run after a
-		// restart or a direct message. Filling missing files here keeps the prompt's
-		// core paths readable without ever replacing the pet's own content.
+		// A Turn can start after a restart or direct message, before anyone
+		// opens the pet settings page.
 		if err := s.ensurePetWorkspaceFiles(ctx, nil); err != nil {
-			log.Printf("prepare pet workspace for turn: %v", err)
+			s.failTurn(ctx, &turn, task, fmt.Errorf("prepare pet memory: %w", err))
+			return
 		}
-		// Built once per Turn so identity and principles come back after every
-		// compaction without the pet having to re-read them.
-		english := responseLanguage == domain.LanguageEnglish
-		identitySupplement = petCoreDigestPrompt(s.petCoreDigest(ctx, english), english)
+		identitySupplement, petCoreSnapshot, err = s.petTurnCore(ctx, workspace, workDir, turn.AgentID, responseLanguage == domain.LanguageEnglish)
+		if err != nil {
+			s.failTurn(ctx, &turn, task, fmt.Errorf("prepare pet execution workspace: %w", err))
+			return
+		}
 	}
 	// A Task without a memory row yet simply has an empty state card.
 	taskMemory, _ := s.store.TaskMemory(ctx, task.ID)
@@ -1625,7 +1627,12 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
-	contextFiles := make(map[string]string, len(preview.ContextManifest))
+	contextFiles := make(map[string]string, len(preview.ContextManifest)+len(petCoreSnapshot))
+	var readOnlyContextFiles []string
+	for file, content := range petCoreSnapshot {
+		contextFiles[file] = content
+		readOnlyContextFiles = append(readOnlyContextFiles, file)
+	}
 	for _, item := range preview.ContextManifest {
 		contextFiles[item.Path] = item.Content
 	}
@@ -1644,7 +1651,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		return
 	}
 	defer releaseSharedContext()
-	if err := workspacepkg.MaterializeContext(ctx, workspace, workDir, preview.ContextRoot, contextFiles); err != nil {
+	if err := workspacepkg.MaterializeContext(ctx, workspace, workDir, preview.ContextRoot, contextFiles, readOnlyContextFiles...); err != nil {
 		s.failTurn(ctx, &turn, task, fmt.Errorf("materialize prompt context: agent resources: %w", err))
 		return
 	}

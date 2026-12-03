@@ -59,6 +59,11 @@ func (s *Service) petCoreDigest(ctx context.Context, english bool) PetCoreDigest
 }
 
 func buildPetCoreDigest(root string, english bool) PetCoreDigest {
+	digest, _ := readPetCoreDigest(root, english)
+	return digest
+}
+
+func readPetCoreDigest(root string, english bool) (PetCoreDigest, map[string]string) {
 	corePath := func(relative string) string {
 		if root == "" {
 			return relative
@@ -74,6 +79,7 @@ func buildPetCoreDigest(root string, english bool) PetCoreDigest {
 	}
 	hash := sha256.New()
 	contents := map[string]string{}
+	files := map[string]string{}
 	for _, relative := range []string{petCoreIdentityPath, petCorePrinciplesPath, petCoreLoopsPath, petCoreAgendaPath} {
 		var data []byte
 		var err error
@@ -84,6 +90,9 @@ func buildPetCoreDigest(root string, english bool) PetCoreDigest {
 		}
 		// A missing or unreadable file degrades to an empty section; the digest
 		// must never fail the Turn or work_state that carries it.
+		if err == nil {
+			files[relative] = string(data)
+		}
 		if err != nil || strings.TrimSpace(string(data)) == "" {
 			digest.Missing = append(digest.Missing, relative)
 			fmt.Fprintf(hash, "%s\x01", relative)
@@ -98,7 +107,7 @@ func buildPetCoreDigest(root string, english bool) PetCoreDigest {
 	digest.Principles, digest.PrinciplesTruncated = petDigestSection(contents[petCorePrinciplesPath], petDigestPrinciplesLimit, petDigestPrinciplesLine, petCorePrinciplesPath, english)
 	digest.OpenLoops, digest.OpenLoopsTotal = petOpenLoopItems(contents[petCoreLoopsPath], petDigestLoopItems, petDigestItemLimit)
 	digest.Agenda, digest.AgendaTotal = petAgendaItems(contents[petCoreAgendaPath], petDigestAgendaItems, petDigestItemLimit)
-	return digest
+	return digest, files
 }
 
 // petDigestSection returns the document unchanged (minus its title and blank

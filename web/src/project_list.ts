@@ -1,6 +1,7 @@
 import {api} from "./api.js";
 import {currentLocale, t} from "./i18n.js";
 import {icon} from "./icons.js";
+import {renderWorkspaceDetection} from "./ui_helpers.js";
 import type {Project, Task, Workspace} from "./types.js";
 
 interface WorkspaceEntry {
@@ -131,7 +132,7 @@ export function renderProjectList({projects, workspaces, tasks, knowledgeCount, 
     const archived = project.channel_retired === true;
     const system = isSystemProject(project);
     return `<article class="list-row project-row" data-project="${escapeHTML(project.id)}">
-      <div class="item-title"><span class="square-icon">${icon("projects")}</span><div><strong>${escapeHTML(project.name)}</strong><small>${projectTypeLabel(project.project_type)}${archived ? " · 渠道归档" : system ? " · 系统托管" : ""}</small></div><span class="row-actions">${projectWorkspaceAction(project, projectWorkspaces, entry)}${archived ? `<span class="status warn">已归档</span><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button danger project-del" title="永久删除归档">${icon("close")}</button>` : system ? `<span class="status warn">系统托管</span>` : `<button type="button" data-edit-project="${escapeHTML(project.id)}" class="icon-button" title="编辑项目">${icon("edit")}</button><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button project-del" title="删除项目">${icon("close")}</button>`}</span></div>
+      <div class="item-title"><span class="square-icon">${icon("projects")}</span><div><strong>${escapeHTML(project.name)}</strong><small>${projectTypeLabel(project.project_type)}${archived ? " · 渠道归档" : ""}</small></div><span class="row-actions">${projectWorkspaceAction(project, projectWorkspaces, entry)}${system ? `<span class="status warn">系统托管</span>` : ""}${archived ? `<span class="status warn">已归档</span><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button danger project-del" title="永久删除归档">${icon("close")}</button>` : system ? "" : `<button type="button" data-edit-project="${escapeHTML(project.id)}" class="icon-button" title="编辑项目">${icon("edit")}</button><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button project-del" title="删除项目">${icon("close")}</button>`}</span></div>
       <div class="chips">${projectWorkspaces.map(item => `<span>${item.locality === "remote" ? icon("server") : icon("monitor")}${escapeHTML([item.name, projectWorkspaceStatus(item), item.health === "error" ? label("health.error") : ""].filter(Boolean).join(" · "))}</span>`).join("") || "<span>暂无 Workspace</span>"}</div>
       <div><strong>${projectTasks.length}</strong><small>任务</small></div>
       <div><strong>${projectWorkspaces.filter(item => item.health === "ready").length}/${projectWorkspaces.length}</strong><small>Workspace Ready</small></div>
@@ -148,4 +149,17 @@ export function renderProjectList({projects, workspaces, tasks, knowledgeCount, 
       <div class="dialog-body project-workspace-choices" data-project-workspace-choices></div>
     </dialog>
   </section>`;
+}
+
+
+export function renderProjectWorkspaceRows(
+  workspaces: Workspace[], archived: boolean, escapeHTML: (value: string) => string,
+): string {
+  const rows = workspaces.map(item => `<article class="list-row ws-row ${item.read_only ? "read-only" : ""}">
+    <div class="item-title">${item.locality === "remote" ? icon("server") : icon("monitor")}<div><strong>${escapeHTML(item.name)}</strong><small>${escapeHTML(item.root_path)}</small></div></div>
+    <div class="ws-meta"><small>${escapeHTML(item.transport)}${item.distro ? ` · ${escapeHTML(item.distro)}` : ""}</small><strong>${item.channel_retired ? "渠道归档只读" : item.read_only ? `只读 · ${escapeHTML(item.owner_device_id || "其他设备")}` : `本机 · ${escapeHTML(item.owner_device_id || "待首次同步绑定")}`}</strong></div>
+    ${archived ? "" : renderWorkspaceDetection(item)}
+    ${archived ? `<span class="status warn">归档只读</span>` : item.read_only ? `<span class="row-actions workspace-remote-actions"><button type="button" data-takeover-workspace="${item.id}">${icon("copy")}接管到本机</button><button type="button" data-retire-remote-workspace="${item.id}" class="icon-button danger" title="移除孤立 Workspace">${icon("close")}</button></span><span class="status warn">远端只读</span>` : `<button data-detect="${item.id}">${icon("refresh")}刷新状态</button><span class="row-actions">${item.active_runtime ? '<span class="status">运行工作区</span>' : ""}${item.system_builtin ? '<span class="status warn">系统内置</span>' : `<button type="button" data-edit-workspace="${item.id}" class="icon-button" title="编辑 Workspace">${icon("edit")}</button>${item.active_runtime ? "" : `<button type="button" data-delete-workspace="${item.id}" class="icon-button" title="删除 Workspace">${icon("close")}</button>`}`}</span>`}
+  </article>`).join("");
+  return rows;
 }

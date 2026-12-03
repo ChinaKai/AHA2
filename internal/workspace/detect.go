@@ -25,6 +25,20 @@ const (
 	probeExecutionFailed = "execution_failed"
 )
 
+// CheckBackendProbe rejects a backend known to be unavailable on this host.
+// Unprobed workspaces keep the existing try-on-run behavior.
+func CheckBackendProbe(item domain.Workspace, backend string) error {
+	probe, _ := item.Capabilities[backend].(map[string]any)
+	switch probe["status"] {
+	case probeNotInstalled:
+		return fmt.Errorf("当前 Workspace 主机未安装 %s CLI，或检测找不到该命令", backend)
+	case probeUnavailable, probeExecutionFailed:
+		return fmt.Errorf("当前 Workspace 的 %s CLI 探测失败，请先刷新 Workspace 状态", backend)
+	default:
+		return nil
+	}
+}
+
 type DetectionError struct {
 	Code    string
 	Message string

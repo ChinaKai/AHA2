@@ -7,7 +7,7 @@ import {computeSpeechBubblePlacement} from "./pet_bubble.js";
 import {isPetNoCharacter, PET_NO_CHARACTER, shouldRenderPetAvatar} from "./pet_character.js";
 import {createPetNavigationClaimer} from "./pet_navigation.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
-import type {AssistantHint, AssistantMessage, AssistantToolEvent, CodexAccount, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace, WorkspaceProbe} from "./types.js";
+import type {AssistantHint, AssistantMessage, AssistantToolEvent, CodexAccount, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace} from "./types.js";
 
 const PET_SIZE = 64;
 const PET_RESET_CONFIRM = "重置宠物";
@@ -77,7 +77,7 @@ let bubbleBody: HTMLElement;
 let panel: HTMLElement;
 let modelLabel: HTMLElement;
 let view: OwnerAssistantView | null = null;
-let petModelContext: {models: Model[]; accounts: CodexAccount[]; workspace?: Workspace; agyProbe?: WorkspaceProbe} | null = null;
+let petModelContext: {models: Model[]; accounts: CodexAccount[]; workspaces: Workspace[]} | null = null;
 let petModelContextLoading: Promise<void> | null = null;
 let petModelPicker: typeof import("./model_source_picker.js") | null = null;
 
@@ -228,6 +228,8 @@ export function mountAssistant(): void {
             <section><h3>${t("pet.settings.pet")}</h3><label class="assistant-settings-switch"><input type="checkbox" id="pet-enabled" aria-describedby="pet-enabled-details"><span><b id="pet-enabled-label"></b><small id="pet-enabled-details"></small></span></label></section>
             <section><h3>形象</h3><div id="pet-character-options" class="pet-character-options"></div></section>
           <section><h3>模型</h3>
+            <label class="assistant-settings-field">${tr("运行工作区")}<select id="pet-runtime-workspace"></select></label>
+            <p class="assistant-settings-note">${tr("切换工作区时，pet-lab/ 留在原工作区。")}</p>
             <label class="assistant-settings-field">助手聊天模型<input id="pet-chat-model" type="text" readonly aria-describedby="pet-chat-model-help"></label>
             <div id="pet-model-source-host"></div>
             <p class="assistant-settings-note" id="pet-chat-model-help">聊天和自主行为使用同一个模型；下面的「模型来源 / 模型账号」是唯一修改入口。不可用来源不会回退。</p>
@@ -236,7 +238,7 @@ export function mountAssistant(): void {
           <div class="pet-settings-column">
             <section id="pet-inspection-settings"></section>
           <section class="assistant-settings-danger"><h3>恢复出厂设置</h3>
-            <p class="assistant-settings-note">只清理本机宠物 Workspace、Task、工作记录/身份设定、审批与活动记录、聊天记录，并停用本机宠物。宠物项目、同步镜像和其他设备的宠物不受影响；模型、形象和权限设置会保留。</p>
+            <p class="assistant-settings-note">只清理内置本地宠物 Workspace、Task、工作记录/身份设定、审批与活动记录、聊天记录，并停用本机宠物。宠物项目、同步镜像和其他设备的宠物不受影响；模型、形象和权限设置会保留。</p>
             <button type="button" id="pet-reset-open" class="assistant-settings-trigger danger">恢复出厂设置…</button>
           </section>
           </div>
@@ -500,6 +502,15 @@ function bindEvents(): void {
   window.addEventListener("aha:pet-settings", () => { void openPetSettings(); });
   settingsPanel.querySelector("#assistant-settings-close")!.addEventListener("click", closePetSettings);
   settingsPanel.querySelector("#pet-settings-cancel")!.addEventListener("click", renderPetSettings);
+  settingsPanel.querySelector<HTMLSelectElement>("#pet-runtime-workspace")!.addEventListener("change", () => {
+    const selected = petModelPicker?.readModelSourceSelection("pet-model");
+    if (selected) {
+      renderPetModelPicker({
+        source: selected.model_source, modelID: selected.model_id,
+        wireModel: selected.wire_model, accountID: selected.codex_account_id,
+      });
+    }
+  });
   settingsPanel.addEventListener("input", updatePetSettingsDraft);
   settingsPanel.addEventListener("change", updatePetSettingsDraft);
   settingsPanel.querySelector("#pet-settings-back")!.addEventListener("click", () => {
@@ -702,23 +713,14 @@ async function loadPetModelContext(force = false): Promise<void> {
   if (petModelContext && !force) return;
   if (petModelContextLoading && !force) return petModelContextLoading;
   petModelContextLoading = (async () => {
-    const [picker, models, accounts, workspaces] = await Promise.all([loadPetModelPicker(), api.models(), api.codexAccounts(), api.workspaces()]);
-    const workspaceID = String(view?.pet_workspace_id || "");
+    const [picker, models, accounts, workspaces] = await Promise.all([
+      loadPetModelPicker(), api.models(), api.codexAccounts(), api.workspaces("project_pet"),
+    ]);
     petModelPicker = picker;
-    const allWorkspaces = workspaces.workspaces || [];
-    const petWorkspace = allWorkspaces.find(item => item.id === workspaceID);
-    // The Pet Task workspace is created lazily on first enable and may not have
-    // a Claude probe yet. It runs on this local host, so any local Workspace
-    // that already probed Claude Code describes the same login state.
-    const probedWorkspace = allWorkspaces.find(item => {
-      const probe = (item.capabilities || {}).claude as {status?: string} | undefined;
-      return probe?.status === "ready";
-    });
     petModelContext = {
       models: models.models || [],
       accounts: accounts.accounts || [],
-      workspace: petWorkspace || probedWorkspace,
-      agyProbe: picker.petAgyProbe(allWorkspaces, workspaceID),
+      workspaces: workspaces.workspaces || [],
     };
   })();
   try {
@@ -728,16 +730,20 @@ async function loadPetModelContext(force = false): Promise<void> {
   }
 }
 
-function renderPetModelPicker(): void {
+function petRuntimeWorkspaceSelect(): HTMLSelectElement {
+  return settingsPanel.querySelector<HTMLSelectElement>("#pet-runtime-workspace")!;
+}
+
+function renderPetModelPicker(selection = petModelSelection()): void {
   if (!settingsPetModelHost) return;
   if (!petModelContext || !petModelPicker) {
     settingsPetModelHost.innerHTML = `<small class="field-help">读取中…</small>`;
     return;
   }
-  const selection = petModelSelection();
+  const workspace = petModelContext.workspaces.find(item => item.id === petRuntimeWorkspaceSelect().value);
   const options = petModelPicker.buildModelSourceOptions(
     petModelContext.models, petModelContext.accounts,
-    petModelPicker.claudeCatalogFromWorkspace(petModelContext.workspace), selection, {agyProbe: petModelContext.agyProbe},
+    petModelPicker.claudeCatalogFromWorkspace(workspace), selection, {workspace, agyProbe: workspace?.capabilities?.agy},
   );
   settingsPetModelHost.innerHTML = petModelPicker.modelSourceFieldsHTML("pet-model", options, selection);
   petModelPicker.bindModelSourceFields("pet-model", options);
@@ -761,6 +767,9 @@ function renderPetSettings(): void {
     ? t("pet.settings.modelUnavailable", {reason: view.pet_model_unavailable_reason || t("pet.settings.reselect")})
     : tr("聊天和自主行为使用同一个模型；请用下面的「模型来源 / 模型账号」修改");
   settingsChatModel.classList.toggle("is-unavailable", view.pet_model_available === false);
+  petRuntimeWorkspaceSelect().innerHTML = petModelPicker?.runtimeWorkspaceOptionsHTML(
+    petModelContext?.workspaces || [], "project_pet", view.pet_workspace_id || "workspace_pet",
+  ) || "";
   renderPetModelPicker();
   if (settingsWakeMode) settingsWakeMode.value = view.assistant.pet_wake_mode === "scheduled" ? "scheduled" : "auto";
   settingsIdleMinutes.value = String(view.assistant.pet_idle_minutes || 5);
@@ -885,6 +894,7 @@ function readPetSettings() {
   return {
       enabled: settingsEnabled.checked,
       character: settingsCharacters.querySelector<HTMLElement>(".active")?.dataset.petCharacter || view?.assistant.character || "",
+      pet_workspace_id: petRuntimeWorkspaceSelect().value || undefined,
       pet_model_source: petRuntime.model_source, pet_model_id: petRuntime.model_id,
       pet_wire_model: petRuntime.wire_model, pet_codex_account_id: petRuntime.codex_account_id,
       actions: ["walk", "jump", "happy", "angry"],
@@ -936,7 +946,11 @@ async function savePetSettings(): Promise<void> {
   updatePetSettingsDraft();
   settingsError.hidden = true;
   try {
+    const previousWorkspaceID = view.pet_workspace_id;
     const result = await api.updatePetSettings(readPetSettings());
+    if (result.pet_workspace_id && result.pet_workspace_id !== previousWorkspaceID) {
+      window.dispatchEvent(new Event("aha:pet-runtime-workspace-changed"));
+    }
     view = {
       ...view, assistant: result.assistant, models: result.models || view.models,
       model_name: result.model_name ?? view.model_name, brain_model_name: result.brain_model_name ?? view.brain_model_name,

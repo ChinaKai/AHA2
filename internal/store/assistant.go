@@ -29,13 +29,13 @@ func (s *Store) OwnerAssistant(ctx context.Context, id string) (domain.OwnerAssi
 		SELECT id,name,model_id,COALESCE(NULLIF(character,''),'gugugaga'),
 			pet_enabled,pet_brain_model_id,pet_actions,pet_identity,pet_principles,
 			pet_idle_minutes,pet_quiet_enabled,pet_quiet_start,pet_quiet_end,pet_hourly_limit,pet_task_id,
-			pet_free_daily_turns,pet_free_day,pet_free_used,pet_wake_mode,
+			pet_free_daily_turns,pet_free_day,pet_free_used,pet_wake_mode,COALESCE(pet_workspace_id,'workspace_pet'),
 			pet_allow_view_tasks,pet_allow_create_tasks,pet_allow_create_workspaces,pet_allow_message_tasks,pet_allow_manage_models,pet_allow_manage_knowledge,pet_allow_manage_channels,pet_allow_manage_system,pet_allow_delegate_answers,
 			created_at,updated_at
 		FROM owner_assistants WHERE id=?`, id).
 		Scan(&item.ID, &item.Name, &item.ModelID, &item.Character, &enabled, &item.BrainModelID, &actions, &item.PetIdentity, &item.PetPrinciples,
 			&item.PetIdleMinutes, &quietEnabled, &item.PetQuietStart, &item.PetQuietEnd, &item.PetHourlyLimit, &item.PetTaskID,
-			&item.PetFreeDailyTurns, &item.PetFreeDay, &item.PetFreeUsed, &item.PetWakeMode,
+			&item.PetFreeDailyTurns, &item.PetFreeDay, &item.PetFreeUsed, &item.PetWakeMode, &item.PetWorkspaceID,
 			&allowViewTasks, &allowCreateTasks, &allowCreateWorkspaces, &allowMessageTasks, &allowManageModels, &allowManageKnowledge, &allowManageChannels, &allowManageSystem, &allowDelegateAnswers,
 			&created, &updated)
 	item.PetEnabled = enabled != 0
@@ -107,7 +107,7 @@ func splitPetActions(value string) []string {
 	return result
 }
 
-func (s *Store) UpdateOwnerPetSettings(ctx context.Context, id string, enabled bool, brainModelID string, actions []string, updatedAt time.Time) error {
+func (s *Store) UpdateOwnerPetSettings(ctx context.Context, id string, enabled bool, brainModelID string, actions []string, updatedAt time.Time, workspaceID ...string) error {
 	value := strings.Join(actions, ",")
 	if strings.TrimSpace(value) == "" {
 		value = ""
@@ -125,6 +125,14 @@ func (s *Store) UpdateOwnerPetSettings(ctx context.Context, id string, enabled b
 		brainModelID, brainModelID, petBoolInt(enabled), value, timeString(updatedAt), id)
 	if err != nil {
 		return err
+	}
+	if len(workspaceID) > 0 && workspaceID[0] != "" {
+		if err := movePetRuntimeWorkspaceTx(ctx, tx, workspaceID[0], updatedAt); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE owner_assistants SET pet_workspace_id=NULLIF(?,'workspace_pet') WHERE id=?`, workspaceID[0], id); err != nil {
+			return err
+		}
 	}
 	if !enabled {
 		// Keep the conversation and running Turn. Pending system wakes must

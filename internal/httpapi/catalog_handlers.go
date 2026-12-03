@@ -12,6 +12,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -20,6 +21,12 @@ func (s *Server) listProjects(writer http.ResponseWriter, request *http.Request)
 	if err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_list_options", "message": err.Error()})
 		return
+	}
+	if s.app != nil {
+		if err := s.app.EnsurePetProject(request.Context()); err != nil {
+			writeError(writer, http.StatusInternalServerError, "ensure_pet_project_failed")
+			return
+		}
 	}
 	var page listPage[domain.Project]
 	if options.Paged {
@@ -220,7 +227,14 @@ func normalizeProjectKnowledgePolicy(value string) string {
 }
 
 func (s *Server) listWorkspaces(writer http.ResponseWriter, request *http.Request) {
-	items, err := s.store.ListWorkspaces(request.Context(), request.URL.Query().Get("project_id"))
+	projectID := request.URL.Query().Get("project_id")
+	if s.app != nil && (projectID == "" || projectID == "project_pet") {
+		if err := s.app.EnsurePetProject(request.Context()); err != nil {
+			writeError(writer, http.StatusInternalServerError, "ensure_pet_project_failed")
+			return
+		}
+	}
+	items, err := s.store.ListWorkspaces(request.Context(), projectID)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "list_workspaces_failed")
 		return
@@ -250,16 +264,8 @@ func (s *Server) createWorkspace(writer http.ResponseWriter, request *http.Reque
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
-	project, err := s.store.Project(request.Context(), payload.ProjectID)
-	if err != nil {
+	if _, err := s.store.Project(request.Context(), payload.ProjectID); err != nil {
 		writeError(writer, http.StatusBadRequest, "project_not_found")
-		return
-	}
-	if domain.IsSystemManagedProject(project) {
-		writeJSON(writer, http.StatusForbidden, map[string]any{
-			"ok": false, "error": "system_project_read_only",
-			"message": "系统托管的项目不能添加 Workspace",
-		})
 		return
 	}
 	if s.rejectRetiredChannelProjectWrite(writer, request, payload.ProjectID) {
@@ -340,16 +346,13 @@ func (s *Server) updateWorkspace(writer http.ResponseWriter, request *http.Reque
 		writeJSON(writer, http.StatusForbidden, map[string]any{"ok": false, "error": "workspace_read_only", "message": "该 Workspace 属于其他设备，只能查看"})
 		return
 	}
-	project, projectErr := s.store.Project(request.Context(), existing.ProjectID)
-	if projectErr != nil {
-		writeError(writer, http.StatusNotFound, "project_not_found")
+	builtIn, _, err := s.store.WorkspaceRuntimeProtection(request.Context(), id)
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "workspace_protection_failed")
 		return
 	}
-	if domain.IsSystemManagedWorkspace(existing, project) {
-		writeJSON(writer, http.StatusForbidden, map[string]any{
-			"ok": false, "error": "system_workspace_read_only",
-			"message": "系统托管的 Workspace 只读，请在对应的宠物或渠道页面管理",
-		})
+	if builtIn {
+		writeJSON(writer, http.StatusForbidden, map[string]any{"ok": false, "error": "system_workspace_read_only", "message": store.ErrBuiltInWorkspace.Error()})
 		return
 	}
 	var payload struct {
@@ -451,6 +454,12 @@ func (s *Server) updateWorkspace(writer http.ResponseWriter, request *http.Reque
 				_ = s.secrets.DeleteMany([]string{existing.SSHCredentialRef})
 			}
 		}
+		if errors.Is(err, store.ErrWorkspaceHasActiveTurn) {
+			writeJSON(writer, http.StatusConflict, map[string]any{
+				"ok": false, "error": "active_turn_exists", "message": "Workspace 中有执行中的 Turn，请等本轮结束后再修改连接或路径",
+			})
+			return
+		}
 		writeError(writer, http.StatusInternalServerError, "update_workspace_failed")
 		return
 	}
@@ -462,6 +471,9 @@ func (s *Server) updateWorkspace(writer http.ResponseWriter, request *http.Reque
 }
 
 func (s *Server) detectWorkspaceHandler(writer http.ResponseWriter, request *http.Request) {
+	if s.rejectRetiredChannelWorkspaceWrite(writer, request, request.PathValue("id")) {
+		return
+	}
 	if s.detectWorkspace == nil {
 		writeError(writer, http.StatusNotImplemented, "workspace_detection_unavailable")
 		return
@@ -520,6 +532,9 @@ func (s *Server) detectWorkspaceHandler(writer http.ResponseWriter, request *htt
 }
 
 func (s *Server) workspaceSSHTarget(writer http.ResponseWriter, request *http.Request) (domain.Workspace, string, bool) {
+	if s.rejectRetiredChannelWorkspaceWrite(writer, request, request.PathValue("id")) {
+		return domain.Workspace{}, "", false
+	}
 	item, err := s.store.Workspace(request.Context(), request.PathValue("id"))
 	if err != nil {
 		writeError(writer, http.StatusNotFound, "workspace_not_found")

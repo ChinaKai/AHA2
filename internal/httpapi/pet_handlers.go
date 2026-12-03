@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -83,7 +84,11 @@ func (s *Server) updateOwnerPetSettings(writer http.ResponseWriter, request *htt
 	}
 	view, err := s.app.UpdateOwnerPetSettings(request.Context(), input)
 	if err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "pet_settings_update_failed", "message": err.Error()})
+		status, message := http.StatusBadRequest, err.Error()
+		if errors.Is(err, store.ErrActiveTurn) {
+			status, message = http.StatusConflict, "宠物正在执行，请等待本轮结束后再切换工作区"
+		}
+		writeJSON(writer, status, map[string]any{"ok": false, "error": "pet_settings_update_failed", "message": message})
 		return
 	}
 	s.audit(request, "pet.settings", "assistant", view.Assistant.ID, map[string]any{

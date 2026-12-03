@@ -101,8 +101,7 @@ func (s *Server) retireRemoteWorkspaceMirror(writer http.ResponseWriter, request
 
 func (s *Server) deleteWorkspace(writer http.ResponseWriter, request *http.Request) {
 	id := request.PathValue("id")
-	if s.store.IsManagedChannelWorkspace(request.Context(), id) {
-		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "managed_channel_resource", "message": "渠道宿主 Workspace 只能在渠道管理流程中删除"})
+	if s.rejectRetiredChannelWorkspaceWrite(writer, request, id) {
 		return
 	}
 	item, err := s.store.Workspace(request.Context(), id)
@@ -114,18 +113,6 @@ func (s *Server) deleteWorkspace(writer http.ResponseWriter, request *http.Reque
 		writeJSON(writer, http.StatusForbidden, map[string]any{"ok": false, "error": "workspace_read_only", "message": "该 Workspace 属于其他设备，不能在本机删除"})
 		return
 	}
-	project, projectErr := s.store.Project(request.Context(), item.ProjectID)
-	if projectErr != nil {
-		writeError(writer, http.StatusNotFound, "project_not_found")
-		return
-	}
-	if domain.IsSystemManagedWorkspace(item, project) {
-		writeJSON(writer, http.StatusForbidden, map[string]any{
-			"ok": false, "error": "system_workspace_read_only",
-			"message": "系统托管的 Workspace 只读，请在对应的宠物或渠道页面管理",
-		})
-		return
-	}
 	// Snapshot the Tasks before the transaction so hardware sessions and scratch
 	// directories can be cleaned after their rows are gone. The store deletes the
 	// Tasks, their sync tombstones and the Workspace in one transaction, so a
@@ -133,6 +120,14 @@ func (s *Server) deleteWorkspace(writer http.ResponseWriter, request *http.Reque
 	tasks, _ := s.store.ListTasks(request.Context(), "")
 	if err := s.store.DeleteWorkspaceWithSyncTombstone(request.Context(), id); err != nil {
 		switch {
+		case errors.Is(err, store.ErrBuiltInWorkspace):
+			code := "system_workspace_read_only"
+			if s.store.IsManagedChannelWorkspace(request.Context(), id) {
+				code = "managed_channel_resource"
+			}
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": code, "message": err.Error()})
+		case errors.Is(err, store.ErrActiveRuntimeWorkspace):
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "active_runtime_workspace", "message": err.Error()})
 		case errors.Is(err, store.ErrWorkspaceHasActiveTurn):
 			writeJSON(writer, http.StatusConflict, map[string]any{
 				"ok": false, "error": "active_turn_exists", "message": "Workspace 下有执行中的任务，请先中断或等待完成后再删除",
