@@ -294,8 +294,8 @@ try {
 
   assert.deepEqual(errors, []);
 
-  // Phones: the FAB steps aside while the menu is open; every button's right
-  // edge is hit-testable and a right-edge click only toggles that filter.
+  // Phones: the menu opens at the top of the timeline, clear of the FAB.
+  // A right-edge click only toggles the selected filter.
   for (const viewport of [{width: 360, height: 740}, {width: 390, height: 844}, {width: 414, height: 896}]) {
     const phone = await browser.newPage({viewport});
     phone.on("pageerror", error => errors.push(`${viewport.width}: ${error.message}`));
@@ -314,7 +314,7 @@ try {
         await phone.click(".conversation-filter-trigger");
       }
       await phone.waitForSelector(`[data-conversation-category="${category}"]`, {state: "visible", timeout: 5000});
-      assert.ok(!(await fabVisible()), `${viewport.width}: the search FAB still shows over the open menu`);
+      assert.ok(await fabVisible(), `${viewport.width}: search remains available with the filter menu open`);
       const hits = await phone.evaluate(() => [...document.querySelectorAll("[data-conversation-category]")].map(button => {
         const rect = button.getBoundingClientRect();
         // Sample the whole straight part of the right edge, 1px inside it;

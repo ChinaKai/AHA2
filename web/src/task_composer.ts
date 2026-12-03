@@ -60,27 +60,24 @@ export function renderComposerAgentOptions(detail: TaskDetail, selectedAgentID: 
   }).join("");
 }
 
-export function renderComposerTools(
-  detail: TaskDetail,
-  selectedAgentID: string,
-  categories: Record<ConversationCategory, boolean>,
-  loadedCount: number,
-): string {
-  const options = renderComposerAgentOptions(detail, selectedAgentID);
+export function renderComposerTools(detail: TaskDetail, selectedAgentID: string): string {
+  return `<div class="composer-target-wrap">
+    <select id="composer-agent" aria-label="发送目标">${renderComposerAgentOptions(detail, selectedAgentID)}</select>
+    <button type="button" data-agent-config="${escapeHTML(selectedAgentID)}" class="icon-button composer-agent-config" title="编辑 ${escapeHTML(selectedAgentID)} 配置">${icon("edit")}</button>
+  </div>`;
+}
+
+export function renderConversationFilter(categories: Record<ConversationCategory, boolean>, loadedCount: number): string {
   const labels: Record<ConversationCategory, string> = {
     chat: "对话", update: "Agent Update", thinking: "Thinking", tool: "工具调用", error: "错误",
   };
   const total = Object.keys(labels).length;
   const enabled = Object.values(categories).filter(Boolean).length;
   const filters = (Object.keys(labels) as ConversationCategory[]).map(category =>
-    `<button type="button" data-conversation-category="${category}" class="${categories[category] ? "active" : ""}"><span>${categories[category] ? "✓" : ""}</span>${labels[category]}</button>`
+    `<button type="button" data-conversation-category="${category}" class="${categories[category] ? "active" : ""}" aria-pressed="${categories[category]}"><span>${categories[category] ? "✓" : ""}</span>${labels[category]}</button>`
   ).join("");
-  return `<div class="composer-target-wrap">
-    <select id="composer-agent" aria-label="发送目标">${options}</select>
-    <button type="button" data-agent-config="${escapeHTML(selectedAgentID)}" class="icon-button composer-agent-config" title="编辑 ${escapeHTML(selectedAgentID)} 配置">${icon("edit")}</button>
-  </div>
-  <details class="conversation-filter-popover">
-    <summary class="conversation-filter-trigger" title="筛选消息">${icon("filter")}<small>${enabled}/${total}</small></summary>
+  return `<div class="conversation-toolbar"><details class="conversation-filter-popover">
+    <summary class="conversation-filter-trigger" title="筛选消息">${icon("filter")}<span>${tr("筛选消息")}</span><small>${enabled}/${total}</small></summary>
     <div class="conversation-filter-menu"><header><strong>消息筛选</strong><small id="conversation-filter-loaded">${loadedCount} 条已加载</small></header>${filters}</div>
-  </details>`;
+  </details></div>`;
 }

@@ -43,6 +43,7 @@ function fixture(language) {
     const body = init.body ? JSON.parse(init.body) : {};
     if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "test", owner: {id: "owner", username: "owner"}});
     if (path === "/api/v1/settings/general") return json({general: {language}});
+    if (path === "/api/v1/assistant") return json({assistant: {character: "none", enabled: false}, messages: []});
     if (path === "/api/v1/tasks") return json({tasks: [], counts: {status: {}, project: {}, device: {}}});
     if (path === "/api/v1/models") return json({models});
     if (path === "/api/v1/providers" && init.method === "POST") {

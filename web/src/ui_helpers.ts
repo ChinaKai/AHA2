@@ -1,3 +1,4 @@
+import {t, tr} from "./i18n.js";
 import type {DetectedModel, PetWatchState, Project, Task, Workspace, WorkspaceProbe} from "./types.js";
 
 export type PetWatchAction = "follow" | "unfollow" | "ignore" | "cancelIgnore";
@@ -747,8 +748,7 @@ export async function executeAgentSessionAction(
   agentID: string,
   action: "compact" | "reset",
 ): Promise<boolean> {
-  const label = action === "compact" ? "压缩并重置" : "重置";
-  if (!window.confirm(`${label} ${agentID} 的 Backend Session？`)) return false;
+  if (!window.confirm(t(action === "compact" ? "task.action.compactConfirm" : "task.action.resetConfirm", {agent: agentID}))) return false;
   if (action === "compact") await api.compactAgentSession(taskID, agentID);
   else await api.resetAgentSession(taskID, agentID);
   return true;
@@ -772,6 +772,37 @@ export async function copyText(value: string): Promise<void> {
   textarea.remove();
 }
 
+export function resizeGrowingTextarea(textarea: HTMLTextAreaElement): void {
+  if (!textarea.clientWidth) return;
+  const {borderTopWidth, borderBottomWidth, maxHeight} = getComputedStyle(textarea);
+  const scrollTop = textarea.scrollTop;
+  textarea.style.overflowY = "hidden";
+  textarea.style.height = "0px";
+  const height = textarea.scrollHeight + parseFloat(borderTopWidth) + parseFloat(borderBottomWidth);
+  const limit = parseFloat(maxHeight);
+  textarea.style.height = `${Math.min(height, limit)}px`;
+  if (height > limit) {
+    textarea.style.overflowY = "auto";
+    textarea.scrollTop = scrollTop;
+  }
+}
+
+export function setMessageExpanded(message: HTMLElement, expanded: boolean): void {
+  const preview = message.querySelector<HTMLElement>(".message-preview");
+  const full = message.querySelector<HTMLElement>(".message-full-text");
+  const toggle = message.querySelector<HTMLButtonElement>("[data-toggle-message]");
+  const top = message.querySelector<HTMLButtonElement>("[data-collapse-message]");
+  if (!preview || !full || !toggle || !top) return;
+  message.classList.toggle("expanded", expanded);
+  preview.hidden = expanded;
+  full.hidden = !expanded;
+  top.hidden = !expanded;
+  toggle.setAttribute("aria-expanded", String(expanded));
+  toggle.textContent = expanded ? tr("收起") : t("conversation.expandMessage", {
+    count: Number(message.dataset.messageChars || 0).toLocaleString(),
+  });
+}
+
 const boundMessageBubbleControls = new WeakSet<Element>();
 
 export function bindMessageBubbleControls(root: ParentNode = document): void {
@@ -788,14 +819,11 @@ export function bindMessageBubbleControls(root: ParentNode = document): void {
     const preview = message.querySelector<HTMLElement>(".message-preview");
     const full = message.querySelector<HTMLElement>(".message-full-text");
     const toggle = message.querySelector<HTMLButtonElement>("[data-toggle-message]");
-    if (preview && full && toggle) {
-      toggle.addEventListener("click", () => {
-        const expanded = message.classList.toggle("expanded");
-        preview.hidden = expanded;
-        full.hidden = !expanded;
-        toggle.textContent = expanded ? "收起" : `展开 · ${Number(message.dataset.messageChars || 0).toLocaleString()}字符`;
-      });
-    }
+    toggle?.addEventListener("click", () => setMessageExpanded(message, !message.classList.contains("expanded")));
+    message.querySelector("[data-collapse-message]")?.addEventListener("click", () => {
+      setMessageExpanded(message, false);
+      toggle?.focus({preventScroll: true});
+    });
     const copy = message.querySelector<HTMLButtonElement>("[data-copy-message]");
     copy?.addEventListener("click", async () => {
       const text = full || preview;

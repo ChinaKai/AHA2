@@ -1,6 +1,6 @@
+import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import {renderHardwareGroupSwitcher, renderHardwarePanel} from "./hardware_panel.js";
-import {renderDesktopHeaderControls, renderDesktopPanel} from "./desktop_panel.js";
 import {renderTaskMemory} from "./task_agents.js";
 import type {TaskDetail} from "./types.js";
 
@@ -29,7 +29,7 @@ export function normalizePinnedTaskTool(value: unknown): TaskTool | "" {
 const tools: Array<{id: TaskTool; label: string; iconName: string}> = [
   {id: "channel", label: "渠道", iconName: "channel"},
   {id: "context", label: "Context", iconName: "context"},
-  {id: "hardware", label: "硬件调试", iconName: "hardware"},
+  {id: "hardware", label: "硬件调试", iconName: "serial-port"},
   {id: "mail", label: "邮件", iconName: "mail"},
   {id: "browser", label: "共享控制", iconName: "browser"},
   {id: "memory", label: "Task Memory", iconName: "knowledge"},
@@ -47,7 +47,7 @@ export function renderTaskToolButtons(
 ): string {
   return tools.filter(tool => tool.id !== "channel" || options.includeChannel !== false).map(tool => {
     const connected = tool.id === "channel" && options.channelConnected;
-    const label = tool.id === "channel" && options.channelLabel ? options.channelLabel : tool.label;
+    const label = tool.id === "channel" && options.channelLabel ? options.channelLabel : taskToolTitle(tool.id);
     // Permission requests belong to the channel page, so its badge carries the
     // same pending count the removed permissions tool used to show.
     const pending = tool.id === "channel" || tool.id === "mail"
@@ -60,7 +60,8 @@ export function renderTaskToolButtons(
 }
 
 export function taskToolTitle(tool: TaskTool | ""): string {
-  return tools.find(item => item.id === tool)?.label || "Task 工具";
+  if (tool === "context" || tool === "memory") return t(`task.tool.${tool}`);
+  return tr(tools.find(item => item.id === tool)?.label || "Task 工具");
 }
 
 export function renderTaskToolContent(
@@ -78,8 +79,11 @@ export function renderTaskToolContent(
   if (tool === "memory") return `<div class="task-memory-tool">${renderTaskMemory(detail.memory, detail.turns || [])}</div>`;
   if (tool === "hardware") return renderHardwarePanel(detail);
   if (tool === "mail") return mailHTML;
-  if (tool === "browser") return renderDesktopPanel(detail);
   return "";
+}
+
+export function taskToolScope(tool: TaskTool | "", agentID: string): string {
+  return tool === "context" ? t("task.tool.agentScope", {agent: agentID}) : t("task.tool.taskScope");
 }
 
 export function renderTaskToolPanel(
@@ -91,22 +95,25 @@ export function renderTaskToolPanel(
   channelHTML = "",
   pinned = false,
   mailHTML = "",
+  desktopContent: string | ((detail: TaskDetail, header?: string) => string) = "",
 ): string {
-  const switchLabel = mode === "split" ? "全屏" : "小窗";
-  const switchIcon = mode === "split" ? "expand" : "panel";
+  const switchLabel = t(mode === "split" ? "task.tool.expand" : "task.tool.split");
   const hardwareSwitcher = tool === "hardware" ? renderHardwareGroupSwitcher(detail) : "";
-  const pinButton = `<button type="button" id="pin-task-tool" class="icon-button task-tool-pin ${pinned ? "active" : ""}" title="${pinned ? "取消固定" : "固定面板"}" aria-label="${pinned ? "取消固定" : "固定面板"}" aria-pressed="${pinned}">${icon("pin")}</button>`;
-  if (tool === "browser" && !detail.task.read_only) {
-    const header = `<header class="task-tool-panel-head desktop-task-header"><div class="task-tool-panel-title"><h3>共享控制</h3></div>
-      ${renderDesktopHeaderControls()}<div class="task-tool-panel-actions desktop-page-actions" role="group" aria-label="工具面板布局与关闭">
-      ${pinButton}
-      <button type="button" id="toggle-task-tool-mode" class="icon-button" title="切换为${switchLabel}" aria-label="切换为${switchLabel}">${icon(switchIcon)}</button>
-      <button type="button" id="close-task-tool" class="icon-button" title="关闭" aria-label="关闭">${icon("close")}</button></div></header>`;
-    return `<aside class="task-tool-panel open ${mode} desktop-task-panel"><div id="task-tool-resizer" class="task-tool-resizer" role="separator" aria-label="调整工具面板宽度" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="70" tabindex="0"></div>${renderDesktopPanel(detail, header)}</aside>`;
-  }
-  return `<aside class="task-tool-panel ${tool ? "open" : ""} ${mode}">
-    <div id="task-tool-resizer" class="task-tool-resizer" role="separator" aria-label="调整工具面板宽度" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="70" tabindex="0" title="拖动调整宽度，双击恢复默认"></div>
-    <header class="task-tool-panel-head"><div class="task-tool-panel-title"><div class="task-tool-panel-title-row"><h3>${escapeHTML(taskToolTitle(tool))}</h3>${hardwareSwitcher}</div><small>${escapeHTML(agentID)}</small></div><div class="task-tool-panel-actions">${pinButton}<button type="button" id="toggle-task-tool-mode" class="task-tool-mode-toggle" title="切换为${switchLabel}" aria-label="切换为${switchLabel}">${icon(switchIcon)}<span>${switchLabel}</span></button><button type="button" id="close-task-tool" class="icon-button" title="关闭">${icon("close")}</button></div></header>
-    <div id="task-tool-panel-body">${renderTaskToolContent(tool, detail, contextHTML, channelHTML, mailHTML)}</div>
+  const pinLabel = tr(pinned ? "取消固定" : "固定面板");
+  const close = tr("关闭");
+  const actions = `<div class="task-tool-panel-actions">
+    <button type="button" id="pin-task-tool" class="icon-button task-tool-pin ${pinned ? "active" : ""}" title="${pinLabel}" aria-label="${pinLabel}" aria-pressed="${pinned}">${icon("pin")}</button>
+    <button type="button" id="toggle-task-tool-mode" class="task-tool-mode-toggle" title="${switchLabel}" aria-label="${switchLabel}">${icon("panel")}<span>${switchLabel}</span></button>
+    <button type="button" id="close-task-tool" class="icon-button" title="${close}" aria-label="${close}">${icon("close")}</button>
+  </div>`;
+  const desktop = tool === "browser" && typeof desktopContent === "function" && !detail.task.read_only;
+  const header = `<header class="task-tool-panel-head${desktop ? " desktop-task-header" : ""}"><div class="task-tool-panel-title"><div class="task-tool-panel-title-row"><h3>${escapeHTML(taskToolTitle(tool))}</h3>${hardwareSwitcher}</div><small>${escapeHTML(taskToolScope(tool, agentID))}</small></div>${actions}</header>`;
+  const resizer = `<div id="task-tool-resizer" class="task-tool-resizer" role="separator" aria-label="调整工具面板宽度" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="70" tabindex="0" title="拖动调整宽度，双击恢复默认"></div>`;
+  const panel = `<aside class="task-tool-panel ${tool ? "open" : ""} ${mode}${desktop ? " desktop-task-panel" : ""}" data-task-panel="${tool}">${resizer}`;
+  if (desktop && typeof desktopContent === "function") return `${panel}${desktopContent(detail, header)}</aside>`;
+  const body = tool === "browser" ? (typeof desktopContent === "function" ? desktopContent(detail) : desktopContent)
+    : renderTaskToolContent(tool, detail, contextHTML, channelHTML, mailHTML);
+  return `${panel}${header}
+    <div id="task-tool-panel-body">${body}</div>
   </aside>`;
 }

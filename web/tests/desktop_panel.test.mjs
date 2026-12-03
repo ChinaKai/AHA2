@@ -199,7 +199,7 @@ test("browser tool keeps its persisted ID and renders shared control, not a plac
   const tools = await import(pathToFileURL(resolve(root, "build/task_tools.js")));
   assert.equal(tools.taskToolTitle("browser"), "共享控制");
   assert.match(tools.renderTaskToolButtons("browser"), /data-task-tool="browser"[^>]+title="共享控制"/);
-  const html = tools.renderTaskToolContent("browser", detail("render-test"), "");
+  const html = tools.renderTaskToolPanel("browser", detail("render-test"), "main", "", "split", "", false, "", desktop.renderDesktopPanel);
   assert.match(html, /id="desktop-tool"/);
   assert.doesNotMatch(html, /后续版本|task-tool-placeholder/);
   assert.match(desktop.renderDesktopPanel(detail('task"><script>')), /data-task-id="task&quot;&gt;&lt;script&gt;"/);
@@ -551,8 +551,8 @@ test("capture failure preserves accessible elements, while a rejected observatio
 test("shared control has no global browser handlers or clipboard/storage side effects", async () => {
   assert.doesNotMatch(source, /localStorage|sessionStorage|clipboard|dispatchEvent|console\./);
   const main = await readFile(resolve(root, "src/main.ts"), "utf8");
-  assert.match(main, /state\.taskTool === "browser"\) \{\s*refreshDesktopPanel/);
-  assert.match(main, /state\.taskTool === "browser"\) stopDesktopPanel/);
+  assert.match(main, /state\.taskTool === "browser"\) \{\s*desktopTaskPage\.loaded\(\)\?\.refreshDesktopPanel/);
+  assert.match(main, /state\.taskTool === "browser"\) desktopTaskPage\.loaded\(\)\?\.stopDesktopPanel/);
   assert.match(source, /credentials|api\.request/);
 });
 
@@ -1381,7 +1381,7 @@ const sharedTargets = {
 
 test("real task tool renderer contains one header and two persistent control rows", async () => {
   const {renderTaskToolPanel} = await import(pathToFileURL(resolve(root, "build/task_tools.js")));
-  const html = renderTaskToolPanel("browser", detail("real-header"), "main", "", "split");
+  const html = renderTaskToolPanel("browser", detail("real-header"), "main", "", "split", "", false, "", desktop.renderDesktopPanel);
   assert.equal((html.match(/class="task-tool-panel-head desktop-task-header"/g) || []).length, 1);
   assert.equal((html.match(/<h3>共享控制<\/h3>/g) || []).length, 1);
   assert.equal((html.match(/id="task-tool-panel-body"/g) || []).length, 1);
@@ -1391,7 +1391,7 @@ test("real task tool renderer contains one header and two persistent control row
   assert.equal((html.match(/class="desktop-input-bar"/g) || []).length, 1);
   assert.ok(html.indexOf('id="desktop-picture-controls"') < html.indexOf('id="task-tool-panel-body"'));
   assert.ok(html.indexOf('id="desktop-input"') > html.indexOf('id="desktop-viewport"'));
-  assert.ok(html.indexOf('id="desktop-text-input"') < html.indexOf('id="desktop-operations-popover"'));
+  assert.ok(html.indexOf('id="desktop-operations-popover"') < html.indexOf('id="desktop-input"'));
   assert.match(html, /desktop-popover" role="dialog"/);
 });
 
@@ -1583,19 +1583,20 @@ test("generic key input rejects cross-desktop chords but allows Run", async () =
   } finally { h.close(); }
 });
 
-test("shared header has focus and Stop without handoff icons", async () => {
+test("shared controls are labeled and distinct from panel layout actions", async () => {
   const {renderTaskToolPanel} = await import(pathToFileURL(resolve(root, "build/task_tools.js")));
-  const html = renderTaskToolPanel("browser", detail("left-controls"), "main", "", "split");
+  const html = renderTaskToolPanel("browser", detail("left-controls"), "main", "", "split", "", false, "", desktop.renderDesktopPanel);
   const header = html.slice(html.indexOf("<header"), html.indexOf("</header>"));
   for (const marker of ['id="desktop-stop"', 'id="desktop-focus"']) {
-    assert.ok(header.includes(marker));
+    assert.ok(html.includes(marker) && !header.includes(marker));
     assert.equal(html.split(marker).length - 1, 1);
   }
   assert.doesNotMatch(html, /data-desktop-controller/);
   assert.doesNotMatch(source, /"\/control"|data-desktop-controller/);
-  assert.match(header, /desktop-header-controls" role="group" aria-label="共享控制操作"/);
-  assert.match(header, /desktop-page-actions" role="group" aria-label="工具面板布局与关闭"/);
-  assert.match(header, /id="desktop-focus" class="icon-button" title="恢复焦点" aria-label="恢复焦点"/);
+  assert.match(html, /desktop-header-controls" role="group" aria-label="共享控制操作"/);
+  assert.match(header, /id="toggle-task-tool-mode"[^>]*aria-label="面板全屏"/);
+  assert.match(html, /id="desktop-focus" title="恢复焦点"[^>]*>.*<span>恢复焦点<\/span>/);
+  assert.match(html, /id="desktop-fullscreen"[^>]*aria-label="画面全屏"/);
   assert.doesNotMatch(header, /画质与缩放/);
   assert.doesNotMatch(html, /desktop-picture-popover/);
   assert.match(html, /id="desktop-picture-controls" class="desktop-picture-bar" role="group" aria-label="画质与缩放"/);

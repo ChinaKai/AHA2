@@ -8,19 +8,22 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "../..");
 const tools = resolve(root, ".tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
-const {default: binary} = await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
-const output = resolve(tools, "screenshots");
+const executablePath = process.env.AHA_BROWSER_EXECUTABLE;
+const {default: binary} = executablePath ? {default: null}
+  : await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
+const launchOptions = executablePath ? {executablePath, args: ["--no-sandbox"]}
+  : {executablePath: await binary.executablePath(), args: binary.args};
+const output = process.env.AHA_BROWSER_SCREENSHOT_DIR || resolve(tools, "screenshots");
 await mkdir(output, {recursive: true});
-const taskToolsSource = await readFile(resolve(root, "web/build/task_tools.js"), "utf8");
-const desktopImport = taskToolsSource.match(/from "(\.\/desktop_panel\.js[^"]*)"/)[1].replace("./", "/");
 const mainSource = await readFile(resolve(root, "web/build/app.js"), "utf8");
+const desktopImport = mainSource.match(/import\("(\.\/desktop_panel\.js[^"]*)"\)/)[1].replace("./", "/");
 const layoutHooks = mainSource.slice(mainSource.indexOf("function applyTaskToolLayout()"), mainSource.indexOf("function selectedConversationCategories()"));
 assert.ok(layoutHooks.includes("toggle.onclick"));
 const csp = (await readFile(resolve(root, "internal/httpapi/server.go"), "utf8")).match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 const bootstrap = `
 import * as desktop from "${desktopImport}";
 import {renderTaskToolPanel, normalizeTaskToolWidth, TASK_TOOL_DEFAULT_WIDTH} from "/task_tools.js";
-import {icon} from "/icons.js";
+import {t} from "/i18n.js";
 window.desktop = desktop;
 const state = {taskTool: "browser", taskToolMode: "fullscreen", taskToolWidth: 42};
 function persistTaskToolLayout() {}
@@ -33,7 +36,7 @@ function render() {
   }
   if (desktop.desktopPanelInteracting()) { desktop.refreshDesktopPanel(window.detail, () => {}); return; }
   const old = document.querySelector("#desktop-tool");
-  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;display:block;height:100vh">' + renderTaskToolPanel("browser", window.detail, "main", "", state.taskToolMode) + '</div>';
+  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;display:block;height:100vh">' + renderTaskToolPanel("browser", window.detail, "main", "", state.taskToolMode, "", false, "", desktop.renderDesktopPanel) + '</div>';
   if (old && old.dataset.taskId === window.detail.task.id) document.querySelector("#desktop-tool").replaceWith(old);
   bindTaskToolLayout();
   document.querySelector("#close-task-tool").onclick = () => { state.taskTool = ""; render(); };
@@ -65,7 +68,7 @@ const server = createServer(async (request, response) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
-  browser = await chromium.launch({executablePath: await binary.executablePath(), args: binary.args, headless: true});
+  browser = await chromium.launch({...launchOptions, headless: true});
   const page = await browser.newPage({viewport: {width: 1440, height: 900}});
   const errors = [];
   const confirmations = [];
@@ -302,24 +305,24 @@ try {
       const img = document.querySelector("#desktop-image").getBoundingClientRect();
       const title = document.querySelector(".desktop-task-header h3").getBoundingClientRect();
       const controls = document.querySelector(".desktop-header-controls").getBoundingClientRect();
-      const pages = document.querySelector(".desktop-page-actions").getBoundingClientRect();
+      const pages = document.querySelector(".desktop-task-header .task-tool-panel-actions").getBoundingClientRect();
       const buttons = [...document.querySelectorAll(".desktop-task-header button")].map(button => button.getBoundingClientRect());
       return {headerHeight: header.height, spareHeight: root.height - viewport.height,
         fits: img.left >= viewport.left - 1 && img.right <= viewport.right + 1 && img.top >= viewport.top - 1 && img.bottom <= viewport.bottom + 1,
         overflow: document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight,
-        controlsNearTitle: controls.left >= title.right && controls.left - title.right <= 12,
+        controlRowBelowHeader: controls.top >= header.bottom - 1 && controls.right <= header.right + 1,
         pageGroupRight: pages.right <= header.right && header.right - pages.right <= 10,
-        groupsSeparated: pages.left - controls.right >= 3 && getComputedStyle(document.querySelector(".desktop-page-actions")).borderLeftWidth === "1px",
+        titleAndLayoutSeparated: title.right <= pages.left,
         noOverlap: buttons.every((box, i) => box.left >= header.left && box.right <= header.right && box.top >= header.top && box.bottom <= header.bottom
           && (i === 0 || box.left >= buttons[i - 1].right))};
     });
     assert.ok(geometry.headerHeight <= 54);
-    assert.ok(geometry.spareHeight < 165, "image gets all height except the header, two compact rows and padding");
+    assert.ok(geometry.spareHeight <= 200, JSON.stringify({viewport, geometry}));
     assert.equal(geometry.fits, true);
     assert.equal(geometry.overflow, false, JSON.stringify({viewport, geometry, sizes: await page.evaluate(() => [innerWidth, innerHeight, document.documentElement.scrollWidth, document.documentElement.scrollHeight])}));
-    assert.equal(geometry.controlsNearTitle, true);
+    assert.equal(geometry.controlRowBelowHeader, true);
     assert.equal(geometry.pageGroupRight, true);
-    assert.equal(geometry.groupsSeparated, true);
+    assert.equal(geometry.titleAndLayoutSeparated, true);
     assert.equal(geometry.noOverlap, true);
     await assertControlRows();
     for (const selector of ["#desktop-stop", "#desktop-focus"]) {
@@ -365,8 +368,8 @@ try {
       const header = document.querySelector(".desktop-task-header").getBoundingClientRect();
       const title = document.querySelector(".desktop-task-header h3").getBoundingClientRect();
       const controls = document.querySelector(".desktop-header-controls").getBoundingClientRect();
-      const pages = document.querySelector(".desktop-page-actions").getBoundingClientRect();
-      return controls.left >= title.right && controls.right + 3 <= pages.left && pages.right <= header.right
+      const pages = document.querySelector(".desktop-task-header .task-tool-panel-actions").getBoundingClientRect();
+      return controls.top >= header.bottom - 1 && title.right <= pages.left && pages.right <= header.right
         && [...document.querySelectorAll(".desktop-task-header button")].every(button => {
           const box = button.getBoundingClientRect();
           return box.left >= header.left && box.right <= header.right;
@@ -433,8 +436,8 @@ try {
   await page.waitForTimeout(150);
   assert.equal(session, null);
   assert.equal(requests.filter(item => item.path.endsWith("/actions")).length, actionsBeforeSwitch);
-  if (await page.evaluate(() => Boolean(document.fullscreenElement))) await page.click("#desktop-fullscreen");
   await page.waitForFunction(() => !document.fullscreenElement);
+  assert.equal(await page.locator("#desktop-fullscreen").isVisible(), false);
   await page.keyboard.press("Escape");
   await page.locator("#desktop-viewport").click({position: {x: 8, y: 8}});
   await page.evaluate(() => { renderAgain(); renderAgain(); renderAgain(); });
@@ -442,6 +445,10 @@ try {
   assert.equal(await page.locator(".task-tool-panel").evaluate(node => node.classList.contains("split")), true);
   await page.click("#toggle-task-tool-mode");
   assert.equal(await page.locator(".task-tool-panel").evaluate(node => node.classList.contains("fullscreen")), true);
+  switchDelay = false;
+  await open("targets");
+  await page.selectOption("#desktop-window", choice("window", "opaque-window-one"));
+  await page.click("#desktop-share");
   await page.click("#desktop-fullscreen");
   await page.waitForFunction(() => Boolean(document.fullscreenElement));
   await page.click("#close-task-tool");
@@ -452,7 +459,7 @@ try {
   assert.equal(await page.locator("#desktop-tool").count(), 0);
   assert.deepEqual(errors, []);
   await page.unrouteAll({behavior: "wait"});
-  console.log("Targets browser passed: production CSP, real task header/main layout hooks, persistent quality/input rows, left control/right page groups, focus-safe hover/quality, single requests, same-DOM/read-only/remount listeners; 1440/390/320/844 landscape and narrow split panels, target switch/Stop/fullscreen cleanup. Mock target provider only.");
+  console.log("Targets browser passed: production CSP, real task header/main layout hooks, labeled controls, active quality/input rows, focus-safe hover/quality, single requests, same-DOM/read-only/remount listeners; 1440/390/320/844 landscape and narrow split panels, target switch/Stop/fullscreen cleanup. Mock target provider only.");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

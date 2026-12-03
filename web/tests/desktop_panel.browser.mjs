@@ -8,11 +8,15 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "../..");
 const tools = resolve(root, ".tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
-const {default: binary} = await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
-const output = resolve(tools, "screenshots");
+const executablePath = process.env.AHA_BROWSER_EXECUTABLE;
+const {default: binary} = executablePath ? {default: null}
+  : await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
+const launchOptions = executablePath ? {executablePath, args: ["--no-sandbox"]}
+  : {executablePath: await binary.executablePath(), args: binary.args};
+const output = process.env.AHA_BROWSER_SCREENSHOT_DIR || resolve(tools, "screenshots");
 await mkdir(output, {recursive: true});
-const toolsSource = await readFile(resolve(root, "web/build/task_tools.js"), "utf8");
-const desktopImport = toolsSource.match(/from "(\.\/desktop_panel\.js[^"]*)"/)[1].replace("./", "/");
+const mainSource = await readFile(resolve(root, "web/build/app.js"), "utf8");
+const desktopImport = mainSource.match(/import\("(\.\/desktop_panel\.js[^"]*)"\)/)[1].replace("./", "/");
 const csp = (await readFile(resolve(root, "internal/httpapi/server.go"), "utf8")).match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 const bootstrap = `
 import * as desktop from "${desktopImport}";
@@ -22,7 +26,7 @@ window.desktop = desktop;
 window.mount = (id = "test-task", remote = false) => {
   desktop.stopDesktopPanel();
   window.detail = {task: {id, read_only: remote}};
-  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", window.detail, "main", "", "fullscreen") + '</div>';
+  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", window.detail, "main", "", "fullscreen", "", false, "", desktop.renderDesktopPanel) + '</div>';
   desktop.bindDesktopPanel(window.detail, () => {});
 };
 window.mount();
@@ -51,8 +55,7 @@ const url = `http://127.0.0.1:${server.address().port}`;
 let browser;
 try {
   browser = await chromium.launch({
-    executablePath: await binary.executablePath(),
-    args: binary.args,
+    ...launchOptions,
     headless: true,
   });
   const page = await browser.newPage();

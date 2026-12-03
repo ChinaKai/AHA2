@@ -218,32 +218,32 @@ try {
   await page.click("#toggle-task-permission-history");
   await page.waitForFunction(() => document.querySelector("#task-tool-panel-body .task-permission-item")?.innerText.includes("待审批"));
 
-  // Members, approvals, sync: both DOM order and rendered order.
+  // Sync lives in the members header, before the approval section.
   const order = () => page.evaluate(() => {
     const members = document.querySelector(".task-channel-members-section");
     const approvals = document.querySelector("#task-channel-permissions");
-    const sync = document.querySelector(".task-channel-sync");
+    const sync = document.querySelector("#refresh-task-channel-members");
     const top = node => node?.getBoundingClientRect().top ?? NaN;
     const follows = (first, second) => Boolean(first && second && (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING));
     return {
-      dom: follows(members, approvals) && follows(approvals, sync),
-      visual: top(members) < top(approvals) && top(approvals) < top(sync),
+      dom: members?.querySelector("header")?.contains(sync) && follows(sync, approvals),
+      visual: top(members) <= top(sync) && top(sync) < top(approvals),
       overflow: document.documentElement.scrollWidth > window.innerWidth,
     };
   });
   const desktopOrder = await order();
-  assert.equal(desktopOrder.dom, true, "DOM order must be members, approvals, sync");
-  assert.equal(desktopOrder.visual, true, "rendered order must be members, approvals, sync");
+  assert.equal(desktopOrder.dom, true, "Sync must sit with members before approvals");
+  assert.equal(desktopOrder.visual, true, "Member actions must render above approvals");
   await page.screenshot({path: resolve(output, "task-channel-merged.png")});
 
-  // Narrow: one member column; the three blocks keep the same order.
+  // Narrow: one member column, with sync still in its header.
   await page.setViewportSize({width: 390, height: 844});
   await page.waitForTimeout(150);
   const narrowColumns = await page.locator(".task-channel-member-list").evaluate(node => getComputedStyle(node).gridTemplateColumns.split(" ").length);
   assert.equal(narrowColumns, 1, `narrow member grid has ${narrowColumns} columns`);
   const narrowOrder = await order();
-  assert.equal(narrowOrder.dom, true, "narrow DOM order must be members, approvals, sync");
-  assert.equal(narrowOrder.visual, true, "narrow rendered order must be members, approvals, sync");
+  assert.equal(narrowOrder.dom, true, "narrow Sync must sit with members before approvals");
+  assert.equal(narrowOrder.visual, true, "narrow Member actions must render above approvals");
   assert.equal(narrowOrder.overflow, false, "the channel page overflows on a phone");
   await page.screenshot({path: resolve(output, "task-channel-merged-390.png")});
 
@@ -328,7 +328,7 @@ try {
   assert.equal(await english.locator("#task-channel-member-count").innerText(), "Selected 1 / 4 total");
   assert.equal((await english.locator(".task-channel-members-section header small").innerText()).trim(), "Select to join integration · The Agent only sees the people here");
   assert.equal(await english.locator('input[name="role_alice"]').getAttribute("placeholder"), "APP / Cloud / Firmware");
-  assert.equal((await english.locator(".task-channel-sync button").innerText()).trim(), "Sync group members");
+  assert.equal((await english.locator("#refresh-task-channel-members").innerText()).trim(), "Sync group members");
   assert.equal((await english.locator("#toggle-task-permission-history").innerText()).trim(), "View history");
   assert.match(await english.locator("#task-channel-permissions").innerText(), /Pending review/);
   assert.deepEqual(englishErrors, [], "the English channel page threw");

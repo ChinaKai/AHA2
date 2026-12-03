@@ -147,23 +147,22 @@ export function renderContextMetrics(context: TaskContextDetail["context"], sess
   const contextTokens = Number(metrics.context_tokens || context.usage?.context_tokens || 0);
   const contextWindow = Number(metrics.context_window || context.context_window || 0);
   const rows = [
-    ["Total", metricNumber(Number(metrics.total_tokens || 0)), "history + current (input + output)"],
-    ["Input", metricNumber(Number(metrics.input_tokens || 0)), "agent usage"],
-    ["累计 Cache", metricNumber(Number(metrics.cached_input_tokens || 0)), "backend session history"],
-    ["Output", metricNumber(Number(metrics.output_tokens || 0)), "model output"],
-    ["Reasoning", metricNumber(Number(metrics.reasoning_output_tokens || 0)), "subset of output"],
-    ["AHA", metricNumber(Number(metrics.aha_prompt_tokens || 0)), `${metricNumber(Number(metrics.aha_prompt_chars || context.prompt_chars || 0))} chars`],
-    // Without a window there is no percentage to show. Printing "0 / 0" instead
-    // reads as a measured zero rather than a missing value, so say which part is
-    // unknown and still show the token count that was measured.
-    ["Context", percent ? `${percent.toFixed(1)}%` : "未知", contextWindow > 0
+    [t("context.total"), metricNumber(Number(metrics.total_tokens || 0)), t("context.totalDetail")],
+    [t("context.input"), metricNumber(Number(metrics.input_tokens || 0)), t("context.inputDetail")],
+    [t("context.cached"), metricNumber(Number(metrics.cached_input_tokens || 0)), t("context.cachedDetail")],
+    [t("context.output"), metricNumber(Number(metrics.output_tokens || 0)), t("context.outputDetail")],
+    [t("context.reasoning"), metricNumber(Number(metrics.reasoning_output_tokens || 0)), t("context.reasoningDetail")],
+    ["AHA", metricNumber(Number(metrics.aha_prompt_tokens || 0)), t("context.characters", {
+      count: metricNumber(Number(metrics.aha_prompt_chars || context.prompt_chars || 0)),
+    })],
+    [t("task.tool.context"), contextWindow > 0 ? `${percent.toFixed(1)}%` : t("context.unknown"), contextWindow > 0
       ? `${compactNumber(contextTokens)} / ${compactNumber(contextWindow)}`
-      : `${compactNumber(contextTokens)} tokens · 窗口未知`],
-    ["Session", metricBytes(Number(metrics.session_size_bytes || 0)), metrics.session_exists ? "backend session file" : "session file unavailable", sessionID],
+      : t("context.windowUnknown", {count: compactNumber(contextTokens)})],
+    [t("context.session"), metricBytes(Number(metrics.session_size_bytes || 0)), t(metrics.session_exists ? "context.sessionFile" : "context.sessionUnavailable"), sessionID],
   ];
   return `<section class="ctx-token-grid">${rows.map(([label, value, detail, id]) =>
-    `<div class="${id ? "session-metric" : ""}"><small>${label}</small><strong>${value}</strong><span>${detail}</span>${id ? `<code class="session-id" title="${escapeHTML(id)}">${escapeHTML(id)}</code>` : ""}</div>`
-  ).join("")}</section><div class="ctx-session-actions"><span>${escapeHTML(context.agent_id || "main")} Session</span><button type="button" data-session-action="compact" ${controlsDisabled ? "disabled" : ""}>Compact</button><button type="button" data-session-action="reset" class="danger" ${controlsDisabled ? "disabled" : ""}>Reset</button></div>`;
+    `<div><small>${label}</small><strong>${value}</strong><span>${detail}</span>${id ? `<div class="session-id-row"><code class="session-id" title="${escapeHTML(id)}">${escapeHTML(id)}</code><button type="button" class="icon-button" data-copy-session-id="${escapeHTML(id)}" title="${t("context.copySession")}" aria-label="${t("context.copySession")}">${icon("copy")}</button></div>` : ""}</div>`
+  ).join("")}</section><div class="ctx-session-actions"><span>${escapeHTML(context.agent_id || "main")} · ${t("context.session")}</span><button type="button" data-session-action="compact" ${controlsDisabled ? "disabled" : ""}>${t("task.action.compact")}</button><button type="button" data-session-action="reset" class="danger" ${controlsDisabled ? "disabled" : ""}>${t("task.action.reset")}</button></div>`;
 }
 
 export function contextPercent(turn: Turn): number {
@@ -375,7 +374,7 @@ export function renderTaskMemory(memory?: TaskMemory, turns: Turn[] = []): strin
     <section class="memory-section"><header><strong>${tr("等你决定")}</strong></header>${memoryList(memory?.open_questions || [], false)}</section>
     ${renderTaskLines(memory?.lines || [])}
   </div>
-  <details class="memory-goal-timeline"><summary><strong>${tr("目标变更")}</strong><small>${t("task.memory.history", {count: history.length})}</small></summary>${timeline ? `<ol>${timeline}</ol>` : `<p class="memory-empty">${tr("尚无目标变更记录")}</p>`}</details>`;
+  <details class="memory-goal-timeline"><summary>${icon("chevron-right")}<strong>${tr("目标变更")}</strong><small>${t("task.memory.history", {count: history.length})}</small></summary>${timeline ? `<ol>${timeline}</ol>` : `<p class="memory-empty">${tr("尚无目标变更记录")}</p>`}</details>`;
 }
 
 function renderOrchestrationCard(item: ConversationItem, detail: TaskDetail): string {
@@ -411,7 +410,7 @@ function renderChannelOutreachCard(item: ConversationItem): string {
   return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 主动路由</strong><span>阻塞协调</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(message)}</p><div>${rows || `<div><strong>${escapeHTML(destination)}</strong><span>群聊主渠道</span><b>${escapeHTML(status)}</b></div>`}</div></article>`;
 }
 
-function renderChannelReplyCard(item: ConversationItem): string {
+function renderChannelReplyCard(item: ConversationItem, repeatedReply: boolean): string {
   const payload = item.payload || {};
   const channel = payload.channel && typeof payload.channel === "object" ? payload.channel as Record<string, unknown> : {};
   const recipient = payload.recipient && typeof payload.recipient === "object" ? payload.recipient as Record<string, unknown> : {};
@@ -422,10 +421,17 @@ function renderChannelReplyCard(item: ConversationItem): string {
   const state = String(payload.delivery_state || "pending");
   const status = channelDeliveryStateLabel(state);
   const message = String(payload.message || item.summary || "");
-  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card aha-channel-reply-card"><header><strong>${icon("send")}AHA 渠道回复</strong><span>${escapeHTML(status)}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(destination)} · 回复 ${escapeHTML(recipientName)}</p>${message ? `<div class="aha-route-message">${escapeHTML(message)}</div>` : ""}<div><div><strong>${escapeHTML(recipientName)}</strong><span>${escapeHTML(sourceLabel)}</span><b>${escapeHTML(status)}</b></div></div></article>`;
+  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item, repeatedReply])}" class="aha-orchestration-card aha-channel-route-card aha-channel-reply-card"><header><strong>${icon("send")}AHA 渠道回复</strong><span>${escapeHTML(status)}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(destination)} · 回复 ${escapeHTML(recipientName)}</p>${channelReplyBody(message, "", repeatedReply)}<div><div><strong>${escapeHTML(recipientName)}</strong><span>${escapeHTML(sourceLabel)}</span><b>${escapeHTML(status)}</b></div></div></article>`;
 }
 
-function renderChannelRouteCard(item: ConversationItem): string {
+function channelReplyBody(message: string, label = "", collapsed = false): string {
+  if (!message) return "";
+  const body = `<div class="aha-route-message">${label ? `<strong>${escapeHTML(label)}：</strong>` : ""}${escapeHTML(message)}</div>`;
+  if (!collapsed && message.length <= 300) return body;
+  return `<details class="aha-channel-reply-details"><summary>${t("conversation.viewChannelReply")}</summary>${body}</details>`;
+}
+
+function renderChannelRouteCard(item: ConversationItem, repeatedReply: boolean): string {
   const payload = item.payload || {};
   const channel = payload.channel && typeof payload.channel === "object" ? payload.channel as Record<string, unknown> : {};
   const destination = String(channel.display_name || channel.instance_name || "外部渠道");
@@ -455,7 +461,7 @@ function renderChannelRouteCard(item: ConversationItem): string {
     const resultLabel = messageStatus === "replied" ? (replyAccepted ? "已回复" : "回复内容") :
       messageStatus === "not_replied" ? (reason === "reply_decision_end" ? "无需回复" : "未回复") : status;
     const result = messageStatus === "replied" ? replyMessage : detail;
-    return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card aha-channel-status-card" data-channel-status="${escapeHTML(messageStatus)}"><header><strong>${icon("send")}AHA 渠道消息</strong><span>${escapeHTML(status)}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(destination)} · ${escapeHTML(who)}</p>${result ? `<div class="aha-route-message"><strong>${escapeHTML(resultLabel)}：</strong>${escapeHTML(result)}</div>` : ""}${messageStatus !== "replied" && inboundMessage ? `<div class="aha-route-message">${escapeHTML(inboundMessage)}</div>` : ""}</article>`;
+    return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item, repeatedReply])}" class="aha-orchestration-card aha-channel-route-card aha-channel-status-card" data-channel-status="${escapeHTML(messageStatus)}"><header><strong>${icon("send")}AHA 渠道消息</strong><span>${escapeHTML(status)}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(destination)} · ${escapeHTML(who)}</p>${messageStatus === "replied" ? channelReplyBody(result, resultLabel, repeatedReply) : `<div class="aha-route-message"><strong>${escapeHTML(resultLabel)}：</strong>${escapeHTML(result)}</div>`}${messageStatus !== "replied" && inboundMessage ? `<div class="aha-route-message">${escapeHTML(inboundMessage)}</div>` : ""}</article>`;
   }
   const state = String(payload.delivery_state || "pending");
   const status = channelDeliveryStateLabel(state);
@@ -464,7 +470,7 @@ function renderChannelRouteCard(item: ConversationItem): string {
   const decision = String(payload.reply_decision || "");
   const detail = reason === "bot_dialogue_max_turns" ? "达到机器人最大连续轮数" :
     reason === "bot_dialogue_ended" ? "机器人对话已结束" : bot ? `机器人对话 · ${decision || "未设置决策"}` : "最终回复";
-  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 外部路由</strong><span>${escapeHTML(status)}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(destination)} · ${escapeHTML(detail)}</p>${payload.message ? `<div class="aha-route-message">${escapeHTML(String(payload.message))}</div>` : ""}</article>`;
+  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item, repeatedReply])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 外部路由</strong><span>${escapeHTML(status)}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(destination)} · ${escapeHTML(detail)}</p>${channelReplyBody(String(payload.message || ""), "", repeatedReply)}</article>`;
 }
 
 // "delivered"/"provider_accepted" only mean the provider accepted the message
@@ -530,8 +536,16 @@ function renderAgentConfigCard(item: ConversationItem): string {
 function renderTurnDurationCard(item: ConversationItem): string {
   const payload = item.payload || {};
   const status = String(payload.status || "completed");
-  const elapsed = Number(payload.elapsed_ms || 0);
-  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-status-card aha-duration-card"><header><strong>${icon("clock")}Turn ${escapeHTML(payload.turn_sequence || "")} 耗时</strong><span class="${statusClass(status)}">${statusLabel(status)}</span><time>${systemCardTime(item)}</time></header><div class="aha-status-grid duration"><span><small>总计</small><b>${formatDuration(elapsed)}</b></span><span><small>排队</small><b>${formatDuration(Number(payload.queue_duration_ms || 0))}</b></span><span><small>Context</small><b>${formatDuration(Number(payload.context_prepare_duration_ms || 0))}</b></span><span><small>Session</small><b>${formatDuration(Number(payload.session_wake_duration_ms || 0))}</b></span><span><small>Backend</small><b>${formatDuration(Number(payload.backend_start_duration_ms || 0))}</b></span><span><small>活跃</small><b>${formatDuration(Number(payload.active_duration_ms || 0))}</b></span><span><small>收尾</small><b>${formatDuration(Number(payload.finalize_duration_ms || 0))}</b></span></div></article>`;
+  const elapsed = formatDuration(Number(payload.elapsed_ms || 0));
+  const stages = [
+    [t("conversation.turn.queue"), payload.queue_duration_ms],
+    [t("conversation.turn.context"), payload.context_prepare_duration_ms],
+    [t("conversation.turn.session"), payload.session_wake_duration_ms],
+    [t("conversation.turn.backend"), payload.backend_start_duration_ms],
+    [t("conversation.turn.active"), payload.active_duration_ms],
+    [t("conversation.turn.finalize"), payload.finalize_duration_ms],
+  ];
+  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-status-card aha-duration-card"><details><summary>${icon("clock")}<strong>${escapeHTML(t("conversation.turn.duration", {turn: String(payload.turn_sequence || "")}))}</strong><b>${elapsed}</b><span class="${statusClass(status)}">${tr(statusLabel(status))}</span></summary><div class="aha-status-grid duration">${stages.map(([label, duration]) => `<span><small>${label}</small><b>${formatDuration(Number(duration || 0))}</b></span>`).join("")}</div></details></article>`;
 }
 
 function repliedChannelReceipts(items: ConversationItem[]): Set<string> {
@@ -553,20 +567,34 @@ export function conversationItemsWithContent(items: ConversationItem[]): Convers
   });
 }
 
+function channelReplyKey(item: ConversationItem, text: unknown): string {
+  return item.turn_id && typeof text === "string" && text.trim()
+    ? JSON.stringify([item.task_id, item.turn_id, text.trim()]) : "";
+}
+
 export function renderConversationWithOrchestration(
   items: ConversationItem[],
   detail: TaskDetail | null,
   renderItem: (item: ConversationItem) => string,
+  history: ConversationItem[] = items,
 ): string {
-  const repliedReceipts = repliedChannelReceipts(items);
+  const repliedReceipts = repliedChannelReceipts(history);
+  const mainReplies = new Set(history.filter(item =>
+    item.kind === "agent_message" && item.category === "chat" && (item.from_agent_id || item.agent_id) === "main",
+  ).map(item => channelReplyKey(item, item.summary)).filter(Boolean));
   return items.map(item => {
     if (item.kind === "agent_batch_dispatched" && detail) return renderOrchestrationCard(item, detail);
     if (item.kind === "agent_channel_outreach") return renderChannelOutreachCard(item);
     if (item.kind === "agent_channel_reply") {
-      const receiptID = String((item.payload || {}).inbound_receipt_id || "");
-      return receiptID && repliedReceipts.has(receiptID) ? "" : renderChannelReplyCard(item);
+      const payload = item.payload || {};
+      const receiptID = String(payload.inbound_receipt_id || "");
+      return receiptID && repliedReceipts.has(receiptID) ? ""
+        : renderChannelReplyCard(item, mainReplies.has(channelReplyKey(item, payload.message || item.summary)));
     }
-    if (item.kind === "agent_channel_route") return renderChannelRouteCard(item);
+    if (item.kind === "agent_channel_route") {
+      const payload = item.payload || {};
+      return renderChannelRouteCard(item, mainReplies.has(channelReplyKey(item, payload.reply_message || payload.message)));
+    }
     if (item.kind === "agent_config_updated") return renderAgentConfigCard(item);
     if (item.kind === "turn_duration") return renderTurnDurationCard(item);
     return renderItem(item);
@@ -590,8 +618,9 @@ export function defaultAgentEffort(backend: string): AgentEffortLevel {
   return levels.includes("high") ? "high" : (levels[levels.length - 1] || "");
 }
 
-export function agentConfigSummary(skillCount: number, mcpCount: number, fastMode: boolean): string {
-  return `技能 ${skillCount} · MCP ${mcpCount} · Fast ${fastMode ? "开" : "关"}`;
+export function agentConfigSummary(skillCount: number, mcpCount: number, fastMode: boolean, backend = "codex"): string {
+  const modules = t("task.config.modules", {skills: skillCount, mcp: mcpCount});
+  return backend === "codex" ? `${modules} · ${t(fastMode ? "task.config.fastOn" : "task.config.fastOff")}` : modules;
 }
 
 // Used by both dialogs to decide whether closing would lose edits. The values
@@ -885,7 +914,7 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
   const approval = String(selection.approval || "never");
   // A sub-agent whose Backend has no Fast tier has nothing to put in Advanced.
   const advanced = showTaskModules || backend === "codex" ? `<section class="agent-config-section agent-config-advanced agent-runtime-fields">
-    <h3>高级配置<small class="agent-config-summary" id="${options.prefix}-advanced-summary" data-advanced-summary>${showTaskModules ? agentConfigSummary(skillIDs.length, mcpIDs.length, fastMode) : `Fast ${fastMode ? "开" : "关"}`}</small></h3>
+    <h3>高级配置<small class="agent-config-summary" id="${options.prefix}-advanced-summary" data-advanced-summary>${showTaskModules ? agentConfigSummary(skillIDs.length, mcpIDs.length, fastMode, backend) : t(fastMode ? "task.config.fastOn" : "task.config.fastOff")}</small></h3>
     ${showTaskModules ? agentSkillsFold(options.prefix, skillsBody, skillIDs.length, {bodyID: options.skillsBodyID}) : ""}
     ${showTaskModules ? agentMCPFold(options.prefix, mcp.body, mcpIDs.length, mcp.total, {bodyID: options.mcpBodyID}) : ""}
     ${agentFastFold(options.prefix, fastMode, backend)}
@@ -898,7 +927,7 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
       <label>沙箱（文件访问）<select name="filesystem"><option value="workspace-write" ${filesystem === "workspace-write" ? "selected" : ""}>工作区可写</option><option value="read-only" ${filesystem === "read-only" ? "selected" : ""}>只读</option><option value="danger-full-access" ${filesystem === "danger-full-access" ? "selected" : ""}>完全访问</option></select></label>
     </div>
     <div class="two">
-      <label>审批<select name="approval"><option value="never" ${approval !== "auto" ? "selected" : ""}>无需确认</option><option value="auto" ${approval === "auto" ? "selected" : ""}>自动批准（跳过权限检查）</option></select></label>
+      <label>审批<select name="approval"><option value="never" ${approval !== "auto" ? "selected" : ""}>${t("task.config.approvalNever")}</option><option value="auto" ${approval === "auto" ? "selected" : ""}>${t("task.config.approvalAuto")}</option></select></label>
       <label>Backend 代理<select name="proxy_enabled">${proxyOptionsHTML(Boolean(selection.proxy_enabled))}</select></label>
     </div>
   </section>

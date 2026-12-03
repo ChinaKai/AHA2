@@ -1,7 +1,7 @@
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
-import {t} from "./i18n.js";
-import {renderMarkdown} from "./markdown.js";
+import {t, tr} from "./i18n.js";
+import {markdownSummary, renderMarkdown} from "./markdown.js";
 import {conversationItemsWithContent, renderConversationWithOrchestration, visibleAgentText} from "./task_agents.js";
 import {stableTextSignature} from "./ui_helpers.js";
 import type {ConversationItem, TaskDetail} from "./types.js";
@@ -72,10 +72,10 @@ function renderConversationItem(item: ConversationItem): string {
   const characters = Array.from(text);
   const characterCount = characters.length;
   const collapsible = characterCount > messageCollapseChars;
-  const preview = collapsible ? `${Array.from(text.replace(/\s+/g, " ")).slice(0, messagePreviewChars - 1).join("").trim()}…` : text;
+  const preview = collapsible ? `${Array.from(markdownSummary(text)).slice(0, messagePreviewChars - 1).join("").trimEnd()}…` : text;
   const output = String(payload.output_tail || "");
   const signature = stableTextSignature([item.kind, item.category, item.route_kind, item.summary, payload, item.created_at, sender]);
-  return `<article data-message-signature="${signature}" class="message ${user ? "user" : "agent"} ${update ? "agent-update-message" : ""} ${reasoning ? "agent-reasoning-message" : ""} ${tool ? "agent-tool-message" : ""} ${routed ? "agent-routed-message" : ""} ${error ? "agent-error-message" : ""}" data-message-id="${escapeHTML(item.id)}" data-message-chars="${characterCount}" data-copy-message-source="${escapeHTML(text)}"><header><strong>${escapeHTML(sender)}</strong>${badge ? `<span>${badge}</span>` : ""}<time>${time}</time><button type="button" data-copy-message class="message-copy icon-button" title="复制">${icon("copy")}</button></header><div class="message-bubble"><div class="message-text markdown-body message-preview">${renderMarkdown(preview)}</div>${collapsible ? `<div class="message-text markdown-body message-full-text" hidden>${renderMarkdown(text)}</div><button type="button" data-toggle-message class="message-toggle">展开 · ${characterCount.toLocaleString()}字符</button>` : ""}${renderAttachments(item)}${output ? `<details class="message-output"><summary>查看输出摘要</summary><pre>${escapeHTML(output)}</pre></details>` : ""}</div></article>`;
+  return `<article data-message-signature="${signature}" class="message ${user ? "user" : "agent"} ${update ? "agent-update-message" : ""} ${reasoning ? "agent-reasoning-message" : ""} ${tool ? "agent-tool-message" : ""} ${routed ? "agent-routed-message" : ""} ${error ? "agent-error-message" : ""}" data-message-id="${escapeHTML(item.id)}" data-message-chars="${characterCount}" data-copy-message-source="${escapeHTML(text)}"><header><strong>${escapeHTML(sender)}</strong>${badge ? `<span>${badge}</span>` : ""}<time>${time}</time>${collapsible ? `<button type="button" data-collapse-message class="message-toggle" hidden>${tr("收起")}</button>` : ""}<button type="button" data-copy-message class="message-copy icon-button" title="复制">${icon("copy")}</button></header><div class="message-bubble"><div class="message-text markdown-body message-preview">${collapsible ? escapeHTML(preview) : renderMarkdown(text)}</div>${collapsible ? `<div class="message-text markdown-body message-full-text" hidden>${renderMarkdown(text)}</div><button type="button" data-toggle-message class="message-toggle" aria-expanded="false">${t("conversation.expandMessage", {count: characterCount.toLocaleString()})}</button>` : ""}${renderAttachments(item)}${output ? `<details class="message-output"><summary>查看输出摘要</summary><pre>${escapeHTML(output)}</pre></details>` : ""}</div></article>`;
 }
 
 export function isPetSilentInspection(item: ConversationItem): boolean {
@@ -273,6 +273,6 @@ export function renderConversationList(
     ? conversationWindow(renderable.map(item => item.id), windowOptions)
     : null;
   const visible = window ? renderable.slice(window.start, window.end) : renderable;
-  const history = (renderConversationWithOrchestration(visible, detail, renderConversationItem) || `<div class="empty">暂无符合筛选条件的记录。</div>`) + imagePreviewDialog();
+  const history = (renderConversationWithOrchestration(visible, detail, renderConversationItem, renderable) || `<div class="empty">暂无符合筛选条件的记录。</div>`) + imagePreviewDialog();
   return `${hasMore ? `<button type="button" id="load-older-conversation" class="load-older">加载更早记录</button>` : ""}${window ? conversationSpacer("top", window.topHeight) : ""}${history}${window ? conversationSpacer("bottom", window.bottomHeight) : ""}`;
 }

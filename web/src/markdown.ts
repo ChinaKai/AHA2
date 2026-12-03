@@ -363,16 +363,34 @@ export function renderMarkdown(value: unknown): string {
 }
 
 export function markdownSummary(value?: string): string {
-  return (value || "")
+  const codeSpans: string[] = [];
+  const source = (value || "")
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)/gm, "")
     .replace(/^[ \t]*(?:`{3,}|~{3,}).*$/gm, "")
-    .replace(/!?\[([^\]]+)\](?:\([^\n]*?\)|\[[^\]]*\])/g, "$1")
+    .replace(/(?<![`\\])(`+)(?!`)([\s\S]+?)(?<!`)\1(?!`)/g, (_, _marker, code: string) => {
+      return `\u0000${codeSpans.push(code) - 1}\u0000`;
+    });
+  let labels = "";
+  let start = 0;
+  for (const match of source.matchAll(/!?\[/g)) {
+    const index = match.index;
+    if (index < start) continue;
+    const open = index + match[0].length - 1;
+    const end = closingBracket(source, open);
+    if (end < 0 || source[end + 1] !== "(") continue;
+    const target = linkTarget(source, end + 1);
+    if (!target) continue;
+    labels += source.slice(start, index) + source.slice(open + 1, end);
+    start = target.end;
+  }
+  return (labels + source.slice(start))
+    .replace(/!?\[([^\]]+)\]\[[^\]]*\]/g, "$1")
     // Match whole delimiter runs at word boundaries. A star in a path segment
     // or at the start of a file glob is literal.
     .replace(/(?<![\p{L}\p{N}_\\])(_{1,3})(?![\s_])(.+?)(?<![\s_])\1(?![\p{L}\p{N}_])/gu, "$2")
-    .replace(/(?<![\p{L}\p{N}*/\\])(\*{1,3})(?![\s*/\\]|\.[\p{L}\p{N}])(.+?)(?<![\s*/\\])\1(?![\p{L}\p{N}*])/gu, "$2")
+    .replace(/(?<!(?!\p{Script=Han})[\p{L}\p{N}]|[*/\\])(\*{1,3})(?![\s*/\\]|\.[\p{L}\p{N}])(.+?)(?<![\s*/\\])\1(?!\*|(?!\p{Script=Han})[\p{L}\p{N}])/gu, "$2")
     .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, "$1")
-    .replace(/`/g, "")
+    .replace(/\u0000(\d+)\u0000/g, (match, index) => codeSpans[Number(index)] ?? match)
     .replace(/\s+/g, " ")
     .trim();
 }

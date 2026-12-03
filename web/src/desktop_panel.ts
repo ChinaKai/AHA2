@@ -1,6 +1,7 @@
 import {formatDateTime} from "./date_time.js";
 import {layoutPixels, layoutRect, uiScale} from "./ui_helpers.js";
 import {api} from "./api.js";
+import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import type {TaskDetail} from "./types.js";
 
@@ -385,12 +386,24 @@ function inputTextError(value: string): string {
   return "";
 }
 
-export function renderDesktopHeaderControls(): string {
+export function desktopMonitorLabel(monitor: Pick<Monitor, "name" | "width" | "height" | "primary">, index = 0): string {
+  const name = monitor.name.trim().replace(/^\\\\\.\\/, "");
+  const display = /^DISPLAY(\d+)(?:\s*[-–—]\s*(.*))?$/i.exec(name);
+  const model = display ? display[2] || "" : name;
+  const generic = /^(?:generic (?:non-)?pnp monitor|default monitor|monitor|通用即插即用监视器)$/i;
+  const label = display || !model || generic.test(model)
+    ? [t("desktop.monitor", {number: display?.[1] || index + 1}), model && !generic.test(model) ? model : ""].filter(Boolean).join(" · ")
+    : model;
+  const primary = monitor.primary ? ` (${t("desktop.monitorPrimaryMarker")})` : "";
+  return `${label}${primary} · ${monitor.width} × ${monitor.height}`;
+}
+
+function renderDesktopHeaderControls(): string {
   return `<div class="desktop-header-controls" role="group" aria-label="共享控制操作">
-    <button type="button" data-desktop-popover="targets" class="icon-button" aria-label="共享目标" title="共享目标" aria-expanded="false" aria-controls="desktop-targets-popover">${icon("browser")}</button>
-    <button type="button" id="desktop-focus" class="icon-button" title="恢复焦点" aria-label="恢复焦点" disabled>${icon("monitor")}</button>
-    <button type="button" data-desktop-popover="operations" class="icon-button" aria-label="操作与状态" title="操作与状态" aria-expanded="false" aria-controls="desktop-operations-popover">${icon("menu")}</button>
-    <button type="button" id="desktop-stop" class="icon-button danger" title="停止共享" aria-label="停止共享" disabled>${icon("logout")}</button>
+    <button type="button" data-desktop-popover="targets" title="${tr("共享目标")}" aria-expanded="false" aria-controls="desktop-targets-popover">${icon("monitor")}<span>${tr("共享目标")}</span></button>
+    <button type="button" id="desktop-focus" title="${tr("恢复焦点")}" aria-label="${tr("恢复焦点")}" disabled>${icon("pointer")}<span>${tr("恢复焦点")}</span></button>
+    <button type="button" data-desktop-popover="operations" title="${tr("操作与状态")}" aria-expanded="false" aria-controls="desktop-operations-popover">${icon("menu")}<span>${tr("操作与状态")}</span></button>
+    <button type="button" id="desktop-stop" class="danger" title="${tr("停止共享")}" aria-label="${tr("停止共享")}" disabled>${icon("logout")}<span>${tr("停止共享")}</span></button>
   </div>`;
 }
 
@@ -400,8 +413,9 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
     return `<section id="desktop-tool" class="desktop-tool" data-task-id="${escapeHTML(state.taskID)}" data-read-only="true">${header}<p class="desktop-empty" role="status">此 Task 为只读，无法共享或控制本机窗口。</p></section>`;
   }
   return `<section id="desktop-tool" class="desktop-tool" data-task-id="${escapeHTML(state.taskID)}" data-read-only="false">
-    ${header || `<header class="task-tool-panel-head desktop-task-header"><h3>共享控制</h3>${renderDesktopHeaderControls()}</header>`}
-    <section id="desktop-picture-controls" class="desktop-picture-bar" role="group" aria-label="画质与缩放">
+    ${header || `<header class="task-tool-panel-head desktop-task-header"><h3>共享控制</h3></header>`}
+    ${renderDesktopHeaderControls()}
+    <section id="desktop-picture-controls" class="desktop-picture-bar" role="group" aria-label="画质与缩放" ${state.status?.session && !expired(state.status.session) && !state.browserMode ? "" : "hidden"}>
       <div class="desktop-controller" role="group" aria-label="画面质量">
         <button type="button" data-desktop-video="auto" title="自动调整画质">自动</button>
         <button type="button" data-desktop-video="quality" title="优先清晰度">清晰</button>
@@ -412,7 +426,7 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
         <button type="button" id="desktop-fit" class="icon-button" title="完整适配画面" aria-label="完整适配画面">${icon("monitor")}</button>
         <input type="range" id="desktop-zoom" min="100" max="${maxDesktopZoom * 100}" step="25" value="${state.zoom * 100}" aria-label="画面放大比例，Ctrl 加滚轮以鼠标位置缩放" title="100%-${maxDesktopZoom * 100}%；Ctrl 加滚轮以鼠标位置缩放">
         <output id="desktop-zoom-value">100%</output>
-        <button type="button" id="desktop-fullscreen" class="icon-button" title="共享画面全屏" aria-label="共享画面全屏">${icon("expand")}</button>
+        <button type="button" id="desktop-fullscreen" title="${t("desktop.pictureFullscreen")}" aria-label="${t("desktop.pictureFullscreen")}">${icon("expand")}<span>${t("desktop.pictureFullscreen")}</span></button>
       </div>
     </section>
     <div id="task-tool-panel-body" class="desktop-body">
@@ -447,6 +461,36 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
         <p id="desktop-capture-status" class="desktop-empty desktop-capture-notice" role="status">尚无窗口画面</p>
         <button type="button" id="desktop-empty-target" class="desktop-empty-target">${icon("browser")}选择共享目标</button>
       </div>
+      <section id="desktop-targets-popover" class="desktop-popover" role="dialog" aria-label="共享目标" hidden>
+        <div class="desktop-mode-row"><span id="desktop-mode-status"></span></div>
+        <label>控制方式<select id="desktop-control-mode" aria-label="控制方式"><option value="display">共享显示器或窗口</option><option value="browser">内置浏览器</option></select></label>
+        <div id="desktop-display-target">
+          <div class="desktop-toolbar">
+            <label class="desktop-window-label">共享目标<select id="desktop-window" aria-label="共享目标" disabled><option value="">正在加载目标...</option></select></label>
+            <button type="button" id="desktop-refresh" class="icon-button" title="刷新目标与画面" aria-label="刷新目标与画面">${icon("refresh")}</button>
+          </div>
+          <label>显示器<select id="desktop-monitor" aria-label="显示器" disabled><option value="">${t("desktop.monitorPrimary")}</option></select></label>
+          <p id="desktop-target-reason" class="desktop-empty" role="status"></p>
+          <div class="desktop-target-actions">
+            <button type="button" id="desktop-new-desktop">${icon("plus")}新建桌面</button>
+            <button type="button" id="desktop-share" class="primary" disabled>${icon("link")}<span>共享所选目标</span></button>
+          </div>
+        </div>
+        <div id="desktop-browser-target" class="desktop-browser-target" hidden>
+          <p class="desktop-empty" role="status">正在加载浏览器 Profile…</p>
+        </div>
+      </section>
+      <section id="desktop-operations-popover" class="desktop-popover" role="dialog" aria-label="操作与状态" hidden>
+        <div class="desktop-target"><div><strong id="desktop-title">尚未共享窗口</strong><small id="desktop-process"></small></div></div>
+        <p id="desktop-status" class="desktop-status" role="status">正在读取共享状态...</p>
+        <p id="desktop-input-status" class="desktop-empty" role="status"></p>
+      <details class="desktop-inspector">
+        <summary>窗口元素</summary>
+        <header><h4>窗口元素</h4><small id="desktop-element-count">0</small></header>
+        <div id="desktop-elements" class="desktop-elements" role="group" aria-label="窗口元素"></div>
+        <div class="desktop-selection"><strong id="desktop-selected">未选择元素</strong><small id="desktop-value"></small></div>
+      </details>
+      </section>
     </div>
     <section id="desktop-input" class="desktop-input-bar" role="group" aria-label="键盘和文字输入" hidden>
       <div class="desktop-input-toolbar" role="group" aria-label="快捷键">
@@ -462,36 +506,6 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
         <textarea id="desktop-text-input" name="text" rows="1" aria-label="输入文字" placeholder="输入文字" autocomplete="off" spellcheck="false">${escapeHTML(state.inputDraft)}</textarea>
         <button type="submit" class="icon-button" title="发送文字" aria-label="发送文字">${icon("send")}</button>
       </form>
-    </section>
-    <section id="desktop-targets-popover" class="desktop-popover" role="dialog" aria-label="共享目标" hidden>
-      <div class="desktop-mode-row"><span id="desktop-mode-status"></span></div>
-      <label>控制方式<select id="desktop-control-mode" aria-label="控制方式"><option value="display">共享显示器或窗口</option><option value="browser">内置浏览器</option></select></label>
-      <div id="desktop-display-target">
-        <div class="desktop-toolbar">
-          <label class="desktop-window-label">共享目标<select id="desktop-window" aria-label="共享目标" disabled><option value="">正在加载目标...</option></select></label>
-          <button type="button" id="desktop-refresh" class="icon-button" title="刷新目标与画面" aria-label="刷新目标与画面">${icon("refresh")}</button>
-        </div>
-        <label>显示器<select id="desktop-monitor" aria-label="显示器" disabled><option value="">主显示器</option></select></label>
-        <p id="desktop-target-reason" class="desktop-empty" role="status"></p>
-        <div class="desktop-target-actions">
-          <button type="button" id="desktop-new-desktop">${icon("plus")}新建桌面</button>
-          <button type="button" id="desktop-share" class="primary" disabled>${icon("link")}<span>共享所选目标</span></button>
-        </div>
-      </div>
-      <div id="desktop-browser-target" class="desktop-browser-target" hidden>
-        <p class="desktop-empty" role="status">正在加载浏览器 Profile…</p>
-      </div>
-    </section>
-    <section id="desktop-operations-popover" class="desktop-popover" role="dialog" aria-label="操作与状态" hidden>
-      <div class="desktop-target"><div><strong id="desktop-title">尚未共享窗口</strong><small id="desktop-process"></small></div></div>
-      <p id="desktop-status" class="desktop-status" role="status">正在读取共享状态...</p>
-      <p id="desktop-input-status" class="desktop-empty" role="status"></p>
-    <details class="desktop-inspector">
-      <summary>窗口元素</summary>
-      <header><h4>窗口元素</h4><small id="desktop-element-count">0</small></header>
-      <div id="desktop-elements" class="desktop-elements" role="group" aria-label="窗口元素"></div>
-      <div class="desktop-selection"><strong id="desktop-selected">未选择元素</strong><small id="desktop-value"></small></div>
-    </details>
     </section>
   </section>`;
 }
@@ -730,7 +744,8 @@ function updateDOM(binding: Binding): void {
       item.id === state.desktopID && (item.current || state.targets!.desktop_switch_supported))));
   text("#desktop-share span", session ? "切换到所选目标" : "共享所选目标");
   const monitor = root.querySelector<HTMLSelectElement>("#desktop-monitor")!;
-  const monitorOptions = state.targets?.monitors.map(item => `<option value="${escapeHTML(item.id)}">${escapeHTML(item.name)} · ${item.width} × ${item.height}${item.primary ? "（主）" : ""}</option>`).join("") || '<option value="">主显示器</option>';
+  const monitorOptions = state.targets?.monitors.map((item, index) => `<option value="${escapeHTML(item.id)}">${escapeHTML(desktopMonitorLabel(item, index))}</option>`).join("")
+    || `<option value="">${t("desktop.monitorPrimary")}</option>`;
   if (document.activeElement !== monitor) {
     if (monitor.dataset.options !== monitorOptions) { monitor.innerHTML = monitorOptions; monitor.dataset.options = monitorOptions; }
     if (monitor.value !== state.monitorID) monitor.value = state.monitorID;
@@ -749,8 +764,10 @@ function updateDOM(binding: Binding): void {
   stopButton.disabled = state.browserMode
     ? !browserGranted
     : !session || state.denied || state.busy === "正在停止共享...";
-  if (stopButton.title !== stopLabel) stopButton.title = stopLabel;
-  if (stopButton.getAttribute("aria-label") !== stopLabel) stopButton.setAttribute("aria-label", stopLabel);
+  const localizedStop = tr(stopLabel);
+  if (stopButton.title !== localizedStop) stopButton.title = localizedStop;
+  if (stopButton.getAttribute("aria-label") !== localizedStop) stopButton.setAttribute("aria-label", localizedStop);
+  text("#desktop-stop span", localizedStop);
   if (!state.browserMode) {
     text("#desktop-title", session?.window.title || (session ? "无标题窗口" : "尚未共享窗口"));
     text("#desktop-process", session?.window.process || "");
@@ -766,7 +783,10 @@ function updateDOM(binding: Binding): void {
     button.classList.toggle("active", pressed);
     button.setAttribute("aria-pressed", String(pressed));
   });
-  root.querySelector<HTMLElement>("#desktop-picture-controls")!.title = `画质与缩放：${{auto: "自动", quality: "清晰", bandwidth: "省流"}[state.videoMode]}`;
+  const pictureControls = root.querySelector<HTMLElement>("#desktop-picture-controls")!;
+  pictureControls.hidden = !session || expired(session) || state.browserMode;
+  if (pictureControls.hidden && document.fullscreenElement === root) void document.exitFullscreen().catch(() => {});
+  pictureControls.title = `画质与缩放：${{auto: "自动", quality: "清晰", bandwidth: "省流"}[state.videoMode]}`;
   text("#desktop-video-metrics", `${state.transport} · ${observation?.preview_width || observation?.width || 0} × ${observation?.preview_height || observation?.height || 0} · ${state.fps.toFixed(1)} FPS · 帧周期 ${Math.round(state.cycleMS)} ms`);
   root.querySelector<HTMLElement>("#desktop-error")!.hidden = !state.error;
   const image = root.querySelector<HTMLImageElement>("#desktop-image")!;
@@ -915,10 +935,12 @@ function layoutPreview(binding: Binding): void {
   root.querySelector("#desktop-fit")?.setAttribute("aria-pressed", String(state.zoom === 1));
   const fullscreen = root.querySelector<HTMLButtonElement>("#desktop-fullscreen");
   if (fullscreen) {
-    const title = document.fullscreenElement === root ? "退出全屏" : "全屏";
+    const title = t(document.fullscreenElement === root ? "desktop.pictureExitFullscreen" : "desktop.pictureFullscreen");
     fullscreen.disabled = typeof root.requestFullscreen !== "function";
-    fullscreen.setAttribute("title", fullscreen.disabled ? "此浏览器不支持全屏" : title);
+    fullscreen.setAttribute("title", fullscreen.disabled ? t("desktop.fullscreenUnavailable") : title);
     fullscreen.setAttribute("aria-label", title);
+    const label = fullscreen.querySelector("span");
+    if (label && label.textContent !== title) label.textContent = title;
     fullscreen.setAttribute("aria-pressed", String(document.fullscreenElement === root));
   }
 }
@@ -1965,7 +1987,7 @@ function shareTarget(binding: Binding, createDesktop = false): void {
     ? `\n将切换到窗口所属桌面：${windowDesktopName(state, selectedWindow)}。`
     : "";
   const effects = "会移动宿主鼠标、输入键盘、改变窗口焦点或切换桌面。不是虚拟机，也不提供输入隔离。";
-  const consent = window.confirm(`共同控制：${label || "共享目标"}${switchNotice}${monitor ? `\n显示器：${monitor.name}` : ""}\n\n授权当前任务的 Main Agent 和 Owner 共同查看并操作这个目标，无需交接控制权。\n${effects}\n\n${state.status?.session ? "更换共享目标后旧目标授权立即失效。" : ""}确认共同共享？`);
+  const consent = window.confirm(`共同控制：${label || "共享目标"}${switchNotice}${monitor ? `\n显示器：${desktopMonitorLabel(monitor, state.targets?.monitors.indexOf(monitor))}` : ""}\n\n授权当前任务的 Main Agent 和 Owner 共同查看并操作这个目标，无需交接控制权。\n${effects}\n\n${state.status?.session ? "更换共享目标后旧目标授权立即失效。" : ""}确认共同共享？`);
   if (!consent) return;
   const session = state.status?.session;
   void mutate(binding, session ? "/switch" : "/session", {

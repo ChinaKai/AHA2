@@ -8,13 +8,17 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "../..");
 const tools = resolve(root, ".tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
-const {default: binary} = await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
-const output = resolve(tools, "screenshots");
+const executablePath = process.env.AHA_BROWSER_EXECUTABLE;
+const {default: binary} = executablePath ? {default: null}
+  : await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
+const launchOptions = executablePath ? {executablePath, args: ["--no-sandbox"]}
+  : {executablePath: await binary.executablePath(), args: binary.args};
+const output = process.env.AHA_BROWSER_SCREENSHOT_DIR || resolve(tools, "screenshots");
 await mkdir(output, {recursive: true});
 const desktopSource = await readFile(resolve(root, "web/build/desktop_panel.js"), "utf8");
 const apiImport = desktopSource.match(/from "(\.\/api\.js[^"]*)"/)[1].replace("./", "/");
-const toolsSource = await readFile(resolve(root, "web/build/task_tools.js"), "utf8");
-const desktopImport = toolsSource.match(/from "(\.\/desktop_panel\.js[^"]*)"/)[1].replace("./", "/");
+const mainSource = await readFile(resolve(root, "web/build/app.js"), "utf8");
+const desktopImport = mainSource.match(/import\("(\.\/desktop_panel\.js[^"]*)"\)/)[1].replace("./", "/");
 const serverSource = await readFile(resolve(root, "internal/httpapi/server.go"), "utf8");
 const csp = serverSource.match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"></head><body class="task-view-active"><main id="fixture"></main><script type="module" src="/fixture.js"></script></body></html>`;
@@ -27,7 +31,7 @@ window.desktop = desktop;
 window.mount = (id = "stream-task") => {
   desktop.stopDesktopPanel();
   window.detail = {task: {id}};
-  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", detail, "main", "", "fullscreen") + '</div>';
+  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", detail, "main", "", "fullscreen", "", false, "", desktop.renderDesktopPanel) + '</div>';
   desktop.bindDesktopPanel(detail, () => {});
 };
 window.blobCounts = {created: 0, revoked: 0};
@@ -65,7 +69,7 @@ const waitUntil = async (predicate, label, timeout = 15000) => {
 let browser;
 const timers = new Set();
 try {
-  browser = await chromium.launch({executablePath: await binary.executablePath(), args: binary.args, headless: true});
+  browser = await chromium.launch({...launchOptions, headless: true});
   const page = await browser.newPage({viewport: {width: 1440, height: 1000}});
   const openPopover = async name => {
     if (!await page.locator(`#desktop-${name}-popover`).isVisible()) await page.click(`[data-desktop-popover="${name}"]`);
@@ -705,9 +709,8 @@ try {
   await page.waitForFunction(() => document.fullscreenElement?.id === "desktop-tool");
   await page.click("#desktop-stop");
   await page.waitForFunction(() => document.querySelector("#desktop-status").textContent.includes("已停止"));
-  assert.equal(await page.locator("#desktop-fullscreen").isVisible(), true);
-  await page.click("#desktop-fullscreen");
   await page.waitForFunction(() => !document.fullscreenElement);
+  assert.equal(await page.locator("#desktop-fullscreen").isVisible(), false);
   const connectionsAfterStop = streams.length;
   await delay(800);
   assert.equal(streams.length, connectionsAfterStop);

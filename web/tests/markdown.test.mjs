@@ -77,7 +77,7 @@ test("markdown keeps underscores inside words and still renders real emphasis", 
   assert.match(renderMarkdown("*star*"), /<p><em>star<\/em><\/p>/);
 });
 
-test("conversation preview and full message share the safe markdown renderer", async () => {
+test("conversation preview shows plain text and the full message renders safe markdown", async () => {
   const {renderConversationList} = await import(pathToFileURL(resolve(root, "build", "conversation_ui.js")));
   const summary = `# Preview\n\n[unsafe](javascript:alert(1)) ${"long ".repeat(190)}`;
   const html = renderConversationList([{
@@ -91,7 +91,9 @@ test("conversation preview and full message share the safe markdown renderer", a
     created_at: "2026-09-05T00:00:00Z",
   }], null, false);
   assert.equal((html.match(/class="message-text markdown-body/g) || []).length, 2);
-  assert.equal((html.match(/<h1>Preview/g) || []).length, 2);
+  assert.equal((html.match(/<h1>Preview/g) || []).length, 1);
+  assert.match(html, /message-preview">Preview unsafe long/);
+  assert.match(html, /data-collapse-message[^>]*hidden/);
   assert.match(html, /class="message-text markdown-body message-preview"/);
   assert.match(html, /class="message-text markdown-body message-full-text" hidden/);
   assert.match(html, /data-copy-message-source="# Preview\n\n\[unsafe\]\(javascript:alert\(1\)\)/);
@@ -104,4 +106,12 @@ test("built conversation module uses the versioned markdown module", async () =>
   const markdown = await readFile(resolve(root, "build", "markdown.js"), "utf8");
   assert.match(conversation, /\.\/markdown\.js\?v=[a-f0-9]{12}/);
   assert.match(markdown, /function renderMarkdown/);
+});
+
+test("markdown summaries preserve inline code and clean emphasis next to Chinese text", async () => {
+  const {markdownSummary} = await markdownModule();
+  assert.equal(markdownSummary("调用`__init__.py`，还有 ``a * b 与 `q` ``。"), "调用__init__.py，还有 a * b 与 `q` 。");
+  assert.equal(markdownSummary("中文**加粗**接着*斜体*正文"), "中文加粗接着斜体正文");
+  assert.equal(markdownSummary("a_b_c, x*y, prefix/*/file.go, *.ts"), "a_b_c, x*y, prefix/*/file.go, *.ts");
+  assert.equal(markdownSummary("查看[文件](file:///srv/a(b)/file.md)的内容"), "查看文件的内容");
 });

@@ -1,4 +1,5 @@
 import {api} from "./api.js";
+import {t} from "./i18n.js";
 import {icon} from "./icons.js";
 import {formatMailBytes, mailCanCancel, mailCanDecide, mailCanRetry, mailCompactRowHtml, openMailPreviewDialog} from "./mail_cards.js";
 import type {MailPreviewData} from "./mail_cards.js";
@@ -92,7 +93,7 @@ export function renderTaskMailPanel(
       : "";
     const identity = account.display_name || account.from_address;
     return `<article class="task-mail-binding" data-task-mail-binding="${escapeHTML(account.binding_id)}">
-    <div><strong title="${escapeHTML(identity)}">${escapeHTML(identity)}</strong><small title="${escapeHTML(account.from_address)}">${escapeHTML(account.from_address)} · ${escapeHTML(scopeLabel(account.binding_scope))}${templateName ? ` · 默认模板 ${escapeHTML(templateName)}` : ""}</small><small>审批模式：每封审批 · 白名单：${escapeHTML((account.allowed_recipients || []).join(", ") || "不限")}</small>${!usableAccount(account) ? `<small class="mail-binding-warning">${account.status === "disabled" ? "账号已停用" : "未配置授权码"}，不能发送</small>` : ""}</div>
+    <div><strong title="${escapeHTML(identity)}">${escapeHTML(identity)}</strong><small title="${escapeHTML(account.from_address)}">${escapeHTML(account.from_address)} · ${escapeHTML(scopeLabel(account.binding_scope))}${templateName ? ` · 默认模板 ${escapeHTML(templateName)}` : ""}</small><small>${t("mail.task.approval")} · 白名单：${escapeHTML((account.allowed_recipients || []).join(", ") || "不限")}</small>${!usableAccount(account) ? `<small class="mail-binding-warning">${account.status === "disabled" ? "账号已停用" : "未配置授权码"}，不能发送</small>` : ""}</div>
     ${account.binding_scope === "task" ? `<button type="button" class="icon-button danger" data-task-mail-unbind="${escapeHTML(account.binding_id)}" title="解除 Task 绑定" aria-label="解除 Task 绑定">${icon("close")}</button>` : ""}
   </article>`;
   }).join("");
@@ -112,14 +113,14 @@ export function renderTaskMailPanel(
   const pendingHTML = pending.map(card => mailCompactRowHtml(card));
   const recentHTML = recent.map(card => mailCompactRowHtml(card));
   return `<section class="task-mail-panel">
-    <div class="task-mail-panel-head"><div><strong>邮件绑定</strong><small>审批模式：每封审批（一期固定）</small></div><button type="button" id="task-mail-compose" class="primary" ${accounts.some(usableAccount) && !terminal ? "" : "disabled"}>${icon("mail")}发送邮件</button></div>
+    <div class="task-mail-panel-head"><div><strong>邮件绑定</strong><small>${t("mail.task.approval")}</small></div><button type="button" id="task-mail-compose" class="primary" ${accounts.some(usableAccount) && !terminal ? "" : "disabled"}>${icon("mail")}发送邮件</button></div>
     ${terminal ? `<p class="field-help">Task 已结束：不能新建邮件，但已有待审批邮件仍可由 Owner 处理，队列中的邮件继续投递。</p>` : ""}
-    ${loading ? `<div class="mail-loading">${icon("spinner", true)}正在加载邮件绑定…</div>` : error ? `<div class="empty-state"><strong>加载失败</strong><span>${escapeHTML(error)}</span></div>` : `<div class="task-mail-bindings">${accountsHTML || `<div class="empty-state compact"><strong>当前 Task 没有可用邮箱账号</strong><span>可在下方创建 Task 绑定，或到「资源 → 邮件」维护账号。</span></div>`}</div>`}
+    ${loading ? `<div class="mail-loading">${icon("spinner", true)}正在加载邮件绑定…</div>` : error ? `<div class="empty-state"><strong>加载失败</strong><span>${escapeHTML(error)}</span></div>` : `<div class="task-mail-bindings">${accountsHTML || `<div class="task-mail-empty"><strong>${t("mail.task.noAccount")}</strong><p>${t(allAccounts.length ? "mail.task.bindAccount" : "mail.task.addAccount")}</p></div>`}</div>`}
     ${allAccounts.length ? `<form id="task-mail-binding-form" class="task-mail-binding-form">
       <label>账号<select name="account_id" required>${accountOptions}</select></label>
       <label>默认模板<select name="default_template_id"><option value="">不设置</option>${templateOptions}</select></label>
       <button type="submit">${taskBinding ? "更新 Task 绑定" : "添加 Task 绑定"}</button>
-    </form>` : `<p class="field-help">还没有系统邮箱账号。请先到「资源 → 邮件 → 账号」添加账号。</p>`}
+    </form>` : ""}
     ${pending.length ? `<div class="task-mail-recent task-mail-pending"><strong>待审批（${pending.length}）</strong>${pendingHTML.join("")}</div>` : ""}
     <div class="task-mail-recent"><strong>最近邮件</strong>${recentHTML.length ? recentHTML.join("") : `<p class="field-help">${pending.length ? "没有其他最近邮件。" : "当前 Task 还没有邮件记录。"}</p>`}</div>
   </section>`;

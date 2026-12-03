@@ -3,7 +3,7 @@ import {api} from "./api.js";
 import {mountHardwareTerminal} from "./hardware_terminal.js";
 import type {HardwareTerminalBinding} from "./hardware_terminal.js";
 import {icon} from "./icons.js";
-import {copyText, layoutViewportWidth} from "./ui_helpers.js";
+import {copyText, resizeGrowingTextarea} from "./ui_helpers.js";
 import type {
   HardwareGroup,
   HardwareIOEvent,
@@ -264,13 +264,13 @@ function resourceNetworkPort(resource: HardwareResource): number {
   return 23;
 }
 
-function resourceLabel(resource: HardwareResource): string {
+function resourceEndpoints(resource: HardwareResource): string {
   const endpoints: string[] = [];
   if (resource.serial.device) endpoints.push(resource.serial.device);
   if (adbUSB(resource.network)) {
     if (resource.network.adb_serial) endpoints.push(`${networkProtocolLabel(resource)} ${resource.network.adb_serial}`);
   } else if (resource.network.host) endpoints.push(`${networkProtocolLabel(resource)} ${resource.network.host}:${resourceNetworkPort(resource)}`);
-  return `${resource.description || resource.id} · ${endpoints.join(" / ") || "未配置端点"}`;
+  return endpoints.join(" / ") || "未配置端点";
 }
 
 function resourcePicker(state: PanelState): string {
@@ -282,8 +282,8 @@ function resourcePicker(state: PanelState): string {
       ? (resource.adb_paired_at ? " · 已配对" : " · 未配对")
       : (resource.password_configured ? " · 凭据已配置" : "");
     return `<article class="hardware-resource-choice ${binding ? "enabled" : ""} ${binding?.id === state.selectedID ? "selected" : ""}">
-      <button type="button" class="hardware-resource-copy" data-hardware-resource-select="${escapeHTML(resource.id)}" ${binding ? "" : "disabled"}><span><strong>${escapeHTML(resource.description || resource.id)}</strong><small>${escapeHTML(resourceLabel(resource).split(" · ").slice(1).join(" · "))}${resourceState}</small></span><em>${resource.access === "read_write" ? "读写" : "只读"}</em></button>
-      <button type="button" class="hardware-toggle ${binding ? "active" : ""}" data-hardware-resource-toggle="${escapeHTML(resource.id)}" role="switch" aria-checked="${binding ? "true" : "false"}" title="${binding ? "关闭任务硬件" : "开启任务硬件"}">${binding ? "关闭" : "开启"}</button>
+      <button type="button" class="hardware-resource-copy" data-hardware-resource-select="${escapeHTML(resource.id)}" ${binding ? "" : "disabled"}><span><strong>${escapeHTML(resource.description || resource.id)}</strong><small>${escapeHTML(resourceEndpoints(resource))}${resourceState}</small></span><em>${binding ? (binding.access === "read_write" ? "任务读写" : "任务只读") : (resource.access === "read_write" ? "读写" : "只读")}</em></button>
+      <button type="button" class="hardware-toggle ${binding ? "active" : ""}" data-hardware-resource-toggle="${escapeHTML(resource.id)}" role="switch" aria-label="启用 ${escapeHTML(resource.description || resource.id)}" aria-checked="${Boolean(binding)}">${binding ? "已启用" : "未启用"}</button>
     </article>`;
   }).join("");
 }
@@ -300,19 +300,14 @@ export function renderHardwarePanel(detail: TaskDetail): string {
   const sendEncoding = serialSelected ? state.sendEncoding : "text";
   return `<div id="hardware-tool" class="hardware-tool ${state.configCollapsed ? "config-collapsed" : ""}" data-task-id="${escapeHTML(detail.task.id)}">
     <details class="hardware-config" ${state.configCollapsed ? "" : "open"}>
-      <summary>${icon("edit")}<span>连接配置</span></summary>
+      <summary>${icon("hardware")}<span class="hardware-config-open-label">连接配置</span><span class="hardware-config-back-label">返回终端</span></summary>
       <div class="hardware-config-body">
         <div class="hardware-group-row">
-          <select id="hardware-group-select" aria-label="已启用硬件">${groupOptions(state) || '<option value="">当前任务未启用硬件</option>'}</select>
+          <select id="hardware-group-select" aria-label="已启用硬件" ${state.groups.length === 1 && !remoteReadOnly && state.resources.some(resource => resource.id === (group?.resource_id || group?.id)) ? "hidden" : ""}>${groupOptions(state) || '<option value="">当前任务未启用硬件</option>'}</select>
           <button type="button" id="hardware-config-collapse" class="icon-button" title="收起硬件资源" aria-label="收起硬件资源">${icon("panel")}</button>
           ${remoteReadOnly ? "" : `<button type="button" id="hardware-manage-resources" class="icon-button" data-view="hardware" title="管理硬件资源" aria-label="管理硬件资源">${icon("hardware")}</button>`}
         </div>
         <div class="hardware-binding-config">
-          ${group ? `<div class="hardware-binding-summary"><div><strong>${escapeHTML(group.description || group.id)}</strong><small>${escapeHTML(resourceLabel(state.resources.find(item => item.id === (group.resource_id || group.id)) || {
-            id: group.id, description: group.description, mode: group.mode, serial: group.serial, network: group.network,
-            password_configured: group.password_configured, access: group.access, binding_count: 0,
-            created_at: group.created_at, updated_at: group.updated_at,
-          }))}</small></div><span>${group.access === "read_write" ? "任务读写" : "任务只读"}</span></div>` : ""}
           ${remoteReadOnly ? `<div class="field-help">这是其他设备的只读 Task，硬件绑定仅供查看；在本机接管后才能重新选择资源。</div>` : `<div class="hardware-resource-picker-head"><strong>系统硬件资源</strong><span>开启后仅供当前任务使用</span></div>
           <div class="hardware-resource-picker">${resourcePicker(state) || `<div class="hardware-empty"><p>系统还没有硬件资源</p><button type="button" data-view="hardware">前往硬件资源页添加</button></div>`}</div>`}
         </div>
@@ -360,16 +355,18 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice): void {
   const state = panelState(detail);
   const generation = ++pollGeneration;
   syncTitleGroupSwitcher(state);
-  if (layoutViewportWidth() <= 760) root.querySelector<HTMLDetailsElement>(".hardware-config")?.removeAttribute("open");
   const config = root.querySelector<HTMLDetailsElement>(".hardware-config");
+  const commandInput = root.querySelector<HTMLTextAreaElement>("#hardware-send-form textarea");
   config?.addEventListener("toggle", () => {
     state.configCollapsed = !config.open;
     root.classList.toggle("config-collapsed", state.configCollapsed);
+    if (commandInput) resizeGrowingTextarea(commandInput);
   });
   root.querySelector("#hardware-config-collapse")?.addEventListener("click", () => {
     state.configCollapsed = true;
     if (config) config.open = false;
     root.classList.add("config-collapsed");
+    config?.querySelector("summary")?.focus();
   });
 
   const rerender = () => {
@@ -542,7 +539,11 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice): void {
     button.setAttribute("aria-pressed", state.sendNewline ? "true" : "false");
     button.classList.toggle("active", state.sendNewline);
   });
-  sendForm?.addEventListener("input", readSendForm);
+  if (commandInput) resizeGrowingTextarea(commandInput);
+  sendForm?.addEventListener("input", () => {
+    readSendForm();
+    if (commandInput) resizeGrowingTextarea(commandInput);
+  });
   sendForm?.addEventListener("change", readSendForm);
   sendForm?.addEventListener("submit", event => {
     event.preventDefault();
@@ -551,8 +552,10 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice): void {
     if (state.sendEncoding === "text" && state.sendNewline) value += "\r\n";
     void api.sendHardware(detail.task.id, state.selectedID, state.transport, value, state.sendEncoding).then(() => {
       state.sendData = "";
-      const input = sendForm.querySelector<HTMLTextAreaElement>('textarea[name="data"]');
-      if (input) input.value = "";
+      if (commandInput) {
+        commandInput.value = "";
+        resizeGrowingTextarea(commandInput);
+      }
     }).catch(reportError);
   });
   void pollHardware(detail, state, generation);

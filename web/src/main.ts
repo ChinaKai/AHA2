@@ -18,7 +18,6 @@ import {bindHardwarePanel, refreshHardwarePanel, stopHardwarePanel} from "./hard
 import type {ResourcesTab} from "./resources.js";
 import type {MailResourcesData} from "./mail_resources.js";
 import type {BrowserResourcesData} from "./browser_resources.js";
-import {bindDesktopPanel, desktopPanelInteracting, refreshDesktopPanel, stopDesktopPanel} from "./desktop_panel.js";
 import {formatDateTime} from "./date_time.js";
 import {markdownSummary, renderMarkdown} from "./markdown.js";
 import {forgetAllModelHealth as clearAllModelHealth, forgetModelHealth as clearModelHealth, runModelHealthCheck, runModelHealthChecks} from "./model_health.js";
@@ -28,13 +27,13 @@ import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndica
 import type {DataRetentionViewState} from "./data_retention.js";
 import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setClaudeOfficialLoading, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
-import {renderComposerAgentOptions, renderComposerTools, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
+import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel} from "./task_tools.js";
 import type {TaskTool, TaskToolMode} from "./task_tools.js";
-import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, restoreInteractiveRegion, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, writePerfPanelPreference} from "./ui_helpers.js";
+import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
 import {
   compactNumber,
@@ -408,6 +407,16 @@ function bindResourcesPage(...args: Parameters<ResourcesPageModule["bindResource
   const module = resourcesPage.loaded();
   if (module) module.bindResourcesPage(...args);
   else void resourcesPage.load();
+}
+
+const desktopTaskPage = createLazyPage("desktop-task", () => import("./desktop_panel.js"), {onChange: () => render()});
+
+function desktopTaskContent(): string | typeof import("./desktop_panel.js")["renderDesktopPanel"] {
+  if (state.taskTool !== "browser") return "";
+  const module = desktopTaskPage.loaded();
+  if (module) return module.renderDesktopPanel;
+  void desktopTaskPage.load();
+  return lazyPageState(desktopTaskPage);
 }
 
 type MailTaskPageModule = typeof import("./mail_task.js");
@@ -2762,7 +2771,20 @@ document.addEventListener("keydown", event => {
     closeTaskBandOverlay();
     return;
   }
-  if (!state.selectedTask || state.taskTool || document.querySelector("dialog[open]")) return;
+  if (!state.selectedTask || document.querySelector("dialog[open]")) return;
+  const popover = document.querySelector<HTMLDetailsElement>(".conversation-filter-popover[open], .task-action-menu[open]");
+  if (popover) {
+    const focusInside = popover.contains(document.activeElement);
+    popover.open = false;
+    if (focusInside) popover.querySelector("summary")?.focus();
+  }
+  const slashOpen = document.querySelector("#slash-command-menu:not([hidden])");
+  if (slashOpen) dismissTaskSlashCommands();
+  if (popover || slashOpen) {
+    event.preventDefault();
+    return;
+  }
+  if (state.taskTool) return;
   if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
   event.preventDefault();
   closeTaskDetail();
@@ -3649,10 +3671,11 @@ function applyTaskToolLayout(): void {
   resizer?.setAttribute("aria-valuenow", String(state.taskToolWidth));
   const toggle = panel.querySelector<HTMLButtonElement>("#toggle-task-tool-mode");
   if (toggle) {
-    const label = split ? "全屏" : "小窗";
-    toggle.title = `切换为${label}`;
-    toggle.setAttribute("aria-label", `切换为${label}`);
-    toggle.innerHTML = `${icon(split ? "expand" : "panel")}${state.taskTool === "browser" ? "" : `<span>${label}</span>`}`;
+    const label = t(split ? "task.tool.expand" : "task.tool.split");
+    toggle.title = label;
+    toggle.setAttribute("aria-label", label);
+    const text = toggle.querySelector("span");
+    if (text) text.textContent = label;
   }
 }
 
@@ -3738,7 +3761,7 @@ function cancelTaskOpen(): void {
 function closeTaskDetail(): void {
   cancelTaskOpen();
   if (state.taskTool === "hardware") stopHardwarePanel();
-  if (state.taskTool === "browser") stopDesktopPanel();
+  if (state.taskTool === "browser") desktopTaskPage.loaded()?.stopDesktopPanel();
   const returnID = taskCardFocusReturnID;
   state.selectedTask = null;
   clearTaskCardFocusReturn();
@@ -3954,23 +3977,27 @@ function syncAgentConfigFields(): void {
   }
 }
 
+async function openTaskAgentConfig(agentID: string): Promise<void> {
+  await selectTaskAgent(agentID);
+  render();
+  const dialog = document.querySelector<HTMLDialogElement>("#agent-config-dialog");
+  dialog?.showModal();
+  syncAgentConfigFields();
+  const form = dialog?.querySelector<HTMLFormElement>("#agent-config-form");
+  agentConfigBaseline = form ? agentConfigFormSnapshot(form) : "";
+  syncAgentFoldCounts();
+  if (document.querySelector<HTMLSelectElement>("#agent-config-model-source")?.value === "claude_native") {
+    void refreshClaudeOfficialCatalog("agent-config", state.selectedTask?.task.workspace_id || "");
+  }
+}
+
 function bindTaskAgentControls(): void {
   document.querySelectorAll<HTMLElement>("[data-agent-select]").forEach(button => button.addEventListener("click", async () => {
     await selectTaskAgent(button.dataset.agentSelect || "main");
     render();
   }));
-  document.querySelectorAll<HTMLElement>("[data-agent-config]").forEach(button => button.addEventListener("click", async () => {
-    await selectTaskAgent(button.dataset.agentConfig || "main");
-    render();
-    const dialog = document.querySelector<HTMLDialogElement>("#agent-config-dialog");
-    dialog?.showModal();
-    syncAgentConfigFields();
-    const form = dialog?.querySelector<HTMLFormElement>("#agent-config-form");
-    agentConfigBaseline = form ? agentConfigFormSnapshot(form) : "";
-    syncAgentFoldCounts();
-    if (document.querySelector<HTMLSelectElement>("#agent-config-model-source")?.value === "claude_native") {
-      void refreshClaudeOfficialCatalog("agent-config", state.selectedTask?.task.workspace_id || "");
-    }
+  document.querySelectorAll<HTMLElement>("[data-agent-config]").forEach(button => button.addEventListener("click", () => {
+    void openTaskAgentConfig(button.dataset.agentConfig || "main");
   }));
 }
 
@@ -5603,7 +5630,7 @@ function taskBandCardHTML(task: Task): string {
   return `<button type="button" class="task-band-card${active ? " active" : ""}" data-task-band-open="${escapeHTML(task.id)}" ${active ? 'aria-current="true"' : ""} aria-label="${escapeHTML(label)}">
     <span class="task-band-card-top"><span class="status ${statusClass(task.status)}">${escapeHTML(statusLabel(task.status))}</span><span class="task-code">${escapeHTML(task.code || "")}</span></span>
     <strong class="task-band-card-title">${escapeHTML(task.title)}</strong>
-    <span class="task-band-card-meta"><span title="所属项目">${icon("projects")}${escapeHTML(project?.name || task.project_id)}</span><span title="所属 Workspace">${icon("monitor")}${escapeHTML(workspace?.name || task.workspace_id)}</span></span>
+    <span class="task-band-card-meta"><span title="所属项目">${icon("projects")}${escapeHTML(task.project_id === "project_pet" ? t("pet.settings.pet") : project?.name || t("task.projectUnknown"))}</span><span title="所属 Workspace">${icon("monitor")}${escapeHTML(workspace?.name || task.workspace_id)}</span></span>
   </button>`;
 }
 
@@ -5956,13 +5983,14 @@ function syncAdvancedSummary(scope: string, prefix: string): void {
   const skills = root.querySelectorAll<HTMLInputElement>(`#${prefix}-skills-fold input[name="skill_ids"]:checked`).length;
   const mcp = root.querySelectorAll<HTMLInputElement>(`#${prefix}-mcp-fold input[name="mcp_server_ids"]:checked`).length;
   const fast = Boolean(root.querySelector<HTMLInputElement>(`#${prefix}-fast-mode-row input[name="fast_mode"]`)?.checked);
+  const backend = root.querySelector<HTMLSelectElement>(`#${prefix}-backend`)?.value || "";
   const summary = root.querySelector<HTMLElement>(`#${prefix}-advanced-summary`);
   if (!summary) return;
   if (!root.querySelector<HTMLElement>(`#${prefix}-skills-fold`)) {
-    summary.textContent = `Fast ${fast ? "开" : "关"}`;
+    summary.textContent = backend === "codex" ? t(fast ? "task.config.fastOn" : "task.config.fastOff") : "";
     return;
   }
-  summary.textContent = agentConfigSummary(skills, mcp, fast);
+  summary.textContent = agentConfigSummary(skills, mcp, fast, backend);
 }
 
 function syncTaskFormFoldCounts(): void {
@@ -5979,6 +6007,13 @@ function syncAgentFoldCounts(): void {
   syncAdvancedSummary("agent-config-dialog", "agent-config");
 }
 let slashCommandSelection = 0;
+let slashCommandDismissed = false;
+
+function dismissTaskSlashCommands(): void {
+  slashCommandDismissed = true;
+  const menu = document.querySelector<HTMLElement>("#slash-command-menu");
+  if (menu) menu.hidden = true;
+}
 
 function availableTaskSlashCommands(): typeof TASK_SLASH_COMMANDS[number][] {
   const detail = state.selectedTask;
@@ -5988,7 +6023,7 @@ function availableTaskSlashCommands(): typeof TASK_SLASH_COMMANDS[number][] {
   return TASK_SLASH_COMMANDS.filter(command => {
     if (command.name === "/interrupt") return active;
     if (command.name === "/complete") return !active && detail.task.status !== "completed";
-    if (command.name === "/compact" || command.name === "/reset") return !selectedActive;
+    if (command.name === "/compact" || command.name === "/reset") return !selectedActive && detail.task.status !== "draft";
     if (command.name === "/reopen") return ["completed", "failed", "blocked", "cancelled"].includes(detail.task.status);
     return false;
   });
@@ -6059,10 +6094,10 @@ function taskChannelPanelHTML(): string {
     const suffix = occupied ? ` · 将从 ${occupiedBy} 接管` : "";
     return `<option value="${escapeHTML(item.conversation_id)}" ${item.conversation_id === current?.conversation_id ? "selected" : ""}>${escapeHTML(item.instance_name)} · ${kind} · ${escapeHTML(label + suffix)}</option>`;
   }).join("");
-  const switcher = `<form id="task-channel-route-form" class="task-channel-switcher">
+  const switcher = `<form id="task-channel-route-form" class="task-channel-switcher" data-current-channel="${escapeHTML(current?.conversation_id || "")}">
     <label>绑定渠道<select name="conversation_id" required>${options || '<option value="">暂无可用渠道</option>'}</select></label>
-    <button type="submit" class="primary" ${result.destinations.length ? "" : "disabled"}>${icon("link")}${current ? "切换" : "连接"}</button>
-    ${current ? `<button type="button" id="disconnect-task-channel" class="icon-button danger-quiet" title="解除主渠道" aria-label="解除主渠道">${icon("close")}</button>` : ""}
+    <button type="submit" class="primary" ${!result.destinations.length || currentDestination ? "disabled" : ""}>${icon("link")}${current ? "切换" : "连接"}</button>
+    ${current ? `<button type="button" id="disconnect-task-channel" class="danger-quiet">解除主渠道</button>` : ""}
   </form>`;
   if (!current || !currentDestination) {
     return `<div class="task-channel-tool">${switcher}<div class="task-channel-empty"><strong>未连接主渠道</strong><p>先在上方选择已登记的私聊或群聊。每个 Task 只能连接一个主渠道。</p></div>${approvals}</div>`;
@@ -6095,7 +6130,7 @@ function taskChannelPanelHTML(): string {
     <form id="task-channel-contacts-form">
       <div class="task-channel-people">
         <section class="task-channel-members-section">
-          <header><strong>群聊成员</strong><small>勾选加入联调 · Agent 只会看到这里的人</small></header>
+          <header><div><strong>群聊成员</strong><small>勾选加入联调 · Agent 只会看到这里的人</small></div><button type="button" id="refresh-task-channel-members">${icon("refresh")}同步群成员</button></header>
           <div class="task-channel-member-tools">
             <label class="task-channel-member-search"><span class="visually-hidden">按姓名搜索成员</span><input id="task-channel-member-search" type="search" placeholder="按姓名搜索" value="${escapeHTML(state.taskChannelMemberQuery)}" autocomplete="off"></label>
             <button type="button" id="task-channel-select-all" class="task-channel-member-action">全选</button>
@@ -6109,7 +6144,6 @@ function taskChannelPanelHTML(): string {
       <footer><small>群成员来自渠道同步；观察其他机器人时，请在同一条群消息里同时 @ 当前渠道机器人和目标机器人。</small><button type="submit" class="primary">${icon("save")}保存联调人</button></footer>
     </form>
     ${approvals}
-    <div class="task-channel-sync"><button type="button" id="refresh-task-channel-members">${icon("refresh")}同步群成员</button></div>
   </div>`;
 }
 
@@ -6269,7 +6303,12 @@ function bindRemoveAttachmentButtons(): void {
 function renderTaskSlashCommandMenu(textarea: HTMLTextAreaElement | null): void {
   const menu = document.querySelector<HTMLElement>("#slash-command-menu");
   if (!menu || !textarea) return;
-  const html = slashCommandMenuHtml(textarea.value);
+  const html = !slashCommandDismissed && !textarea.disabled && document.activeElement === textarea
+    ? slashCommandMenuHtml(textarea.value) : "";
+  if (html) {
+    const filter = document.querySelector<HTMLDetailsElement>(".conversation-filter-popover[open]");
+    if (filter) filter.open = false;
+  }
   menu.innerHTML = html;
   menu.hidden = !html;
 }
@@ -6280,12 +6319,14 @@ function syncTaskComposerState(textarea: HTMLTextAreaElement | null): void {
   const runtimeError = agent?.runtime_config_valid === false
     ? (agent.runtime_config_error || "模型配置不可用，请修改模型配置") : "";
   const readOnly = Boolean(state.selectedTask?.task.read_only);
-  textarea.disabled = Boolean(runtimeError) || readOnly || messageSubmitPending;
+  textarea.disabled = Boolean(runtimeError) || readOnly || messageSubmitPending ||
+    state.taskDetailLoading || state.selectedTask?.task.status === "draft";
   if (runtimeError) textarea.placeholder = runtimeError;
   else if (messageSubmitPending) textarea.placeholder = "消息发送中…";
+  resizeGrowingTextarea(textarea);
   renderTaskSlashCommandMenu(textarea);
   const send = document.querySelector<HTMLButtonElement>("#message-send");
-  if (send) send.disabled = Boolean(runtimeError) || readOnly || messageSubmitPending || (!textarea.value.trim() && currentAttachmentDrafts().length === 0);
+  if (send) send.disabled = textarea.disabled || (!textarea.value.trim() && currentAttachmentDrafts().length === 0);
 }
 
 function applyTaskSlashCommand(value: string): void {
@@ -6300,8 +6341,7 @@ function applyTaskSlashCommand(value: string): void {
     });
     scheduleTaskDraftsPersist();
   }
-  const menu = document.querySelector<HTMLElement>("#slash-command-menu");
-  if (menu) menu.hidden = true;
+  dismissTaskSlashCommands();
   syncTaskComposerState(textarea);
   textarea.focus();
 }
@@ -6493,15 +6533,7 @@ function restoreConversationMessageState(root: HTMLElement, captured: Map<string
     const key = node.dataset.messageId || "";
     const state = captured.get(key) || conversationMessageUI.get(key);
     if (!state) continue;
-    if (state.expanded && !node.classList.contains("expanded")) {
-      node.classList.add("expanded");
-      const preview = node.querySelector<HTMLElement>(".message-preview");
-      const full = node.querySelector<HTMLElement>(".message-full-text");
-      const toggle = node.querySelector<HTMLButtonElement>("[data-toggle-message]");
-      if (preview) preview.hidden = true;
-      if (full) full.hidden = false;
-      if (toggle) toggle.textContent = "收起";
-    }
+    if (state.expanded) setMessageExpanded(node, true);
     node.querySelectorAll("details").forEach((detail, index) => {
       if (state.details[index] !== undefined) detail.open = state.details[index];
     });
@@ -6740,7 +6772,7 @@ function messageComposerHtml(detail: TaskDetail, options: {activeTurn?: boolean;
   const placeholder = state.taskDetailLoading ? "正在加载任务…" : draft ? "启动任务后可发送消息" : readOnly ? "只读 Task"
     : runtimeError || (options.activeTurn ? `${state.selectedTaskAgent} 正在执行，发送后将排队`
       : detail.task.status === "failed" ? "输入消息重试，或输入 /reopen" : `发送给 ${state.selectedTaskAgent}，输入 / 查看命令`);
-  return `${warning ? `<div class="composer-runtime-warning">${escapeHTML(warning)}</div>` : ""}${renderComposerTools(detail, state.selectedTaskAgent, state.taskCategories, state.taskConversation.length)}<div id="slash-command-menu" class="slash-command-menu" ${matchingTaskSlashCommands(state.taskDraft).length ? "" : "hidden"}>${slashCommandMenuHtml(state.taskDraft)}</div>${renderAttachmentComposer(disabled)}<textarea name="content" placeholder="${escapeHTML(placeholder)}" ${disabled ? "disabled" : ""}>${escapeHTML(state.taskDraft)}</textarea><button id="message-send" class="primary" aria-label="发送" ${disabled ? "disabled" : ""}>${icon("send")}<span class="send-label">发送</span></button>`;
+  return `${warning ? `<div class="composer-runtime-warning">${escapeHTML(warning)}</div>` : ""}${renderComposerTools(detail, state.selectedTaskAgent)}<div id="slash-command-menu" class="slash-command-menu" hidden></div>${renderAttachmentComposer(disabled)}<textarea name="content" placeholder="${escapeHTML(placeholder)}" ${disabled ? "disabled" : ""}>${escapeHTML(state.taskDraft)}</textarea><button id="message-send" class="primary" aria-label="发送" ${disabled ? "disabled" : ""}>${icon("send")}<span class="send-label">发送</span></button>`;
 }
 
 // Rebuilds the composer as a whole node so the element type, event bindings and
@@ -6906,16 +6938,16 @@ function syncTaskMailIndicator(): void {
 
 function taskCtxHtml(): string {
   if (state.selectedTask?.task.status === "draft") {
-    return `<div class="task-tool-placeholder">${icon("context")}<h3>尚无 Context</h3><p>启动任务后将生成 Agent Context。</p></div>`;
+    return `<div class="task-tool-placeholder">${icon("context")}<h3>${t("context.noContext")}</h3><p>${t("context.startTask")}</p></div>`;
   }
   const value = state.taskContext;
-  if (!value) return `<div class="ctx-loading">${icon("refresh")}正在加载 Context...</div>`;
+  if (!value) return `<div class="ctx-loading">${icon("refresh")}${t("context.loading")}</div>`;
   const context = value.context || {};
-  const sessionActionDisabled = state.selectedTask?.task.status === "completed"
+  const sessionActionDisabled = !state.selectedTask || taskComposerFlags(state.selectedTask).readOnly
     || Boolean(state.selectedTask?.turns.some(turn => turn.agent_id === state.selectedTaskAgent && isActiveTurn(turn.status)));
   return `<div class="ctx-view">
     ${renderContextMetrics(context, sessionActionDisabled)}
-    <details class="prompt-snapshot" open><summary>查看本轮 Prompt Snapshot</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || "尚无 Prompt Snapshot")}</div></details>
+    <details class="prompt-snapshot" open><summary>${t("context.prompt")}</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || t("context.noPrompt"))}</div></details>
   </div>`;
 }
 
@@ -6993,6 +7025,29 @@ function bindWorkspaceEntries(root: ParentNode = document): void {
   }
 }
 
+function taskActionMenuHTML(detail: TaskDetail): string {
+  const available = new Set(availableTaskSlashCommands().map(command => command.name));
+  return `<details class="task-action-menu" ${taskComposerFlags(detail).readOnly || state.taskDetailLoading ? "hidden" : ""}>
+    <summary title="${t("task.action.menu")}" aria-label="${t("task.action.menu")}">${icon("more")}</summary>
+    <div class="task-action-menu-body">
+      <button type="button" id="task-edit-title">${icon("edit")}${t("task.action.title")}</button>
+      <button type="button" id="task-edit-settings" ${detail.agents.some(agent => agent.agent_id === "main") ? "" : "disabled"}>${icon("settings")}${t("task.action.settings")}</button>
+      <button type="button" data-task-command="/compact" ${available.has("/compact") ? "" : "disabled"}>${t("task.action.compact")}</button>
+      <button type="button" data-task-command="/reset" ${available.has("/reset") ? "" : "disabled"}>${t("task.action.reset")}</button>
+      <button type="button" data-task-command="/complete" ${available.has("/complete") ? "" : "disabled"}>${t("task.action.complete")}</button>
+    </div>
+  </details>`;
+}
+
+function taskEditTitleDialog(detail: TaskDetail): string {
+  if (taskComposerFlags(detail).readOnly) return "";
+  return `<dialog id="task-title-dialog"><form id="task-title-form">
+    <div class="dialog-head"><h2>${t("task.action.title")}</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div>
+    <label>${tr("标题")}<input name="title" maxlength="200" value="${escapeHTML(detail.task.title)}" required></label>
+    <div class="dialog-actions"><button type="button" data-close>${tr("取消")}</button><button type="submit" class="primary">${tr("保存")}</button></div>
+  </form></dialog>`;
+}
+
 function taskDetailView(detail: TaskDetail): string {
   const loadingDetail = state.taskDetailLoading;
   const {archivedReadOnly, remoteReadOnly, completed} = taskComposerFlags(detail);
@@ -7003,12 +7058,12 @@ function taskDetailView(detail: TaskDetail): string {
     ? (selectedAgent.runtime_config_error || "模型配置不可用，请修改模型配置") : "";
   const project = state.projects.find(item => item.id === detail.task.project_id);
   const workspace = state.workspaces.find(item => item.id === detail.task.workspace_id);
-  const taskMeta = `${project?.name || "-"} · ${workspace?.name || "-"} · ${detail.task.collaboration_mode || "auto"} · ${detail.task.max_agents || 3} Agents`;
+  const taskMeta = `${detail.task.project_id === "project_pet" ? t("pet.settings.pet") : project?.name || "-"} · ${workspace?.name || "-"} · ${detail.task.collaboration_mode || "auto"} · ${detail.task.max_agents || 3} Agents`;
   const chat = `<section class="conversation">
     ${archivedReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>渠道归档只读</strong><span>该渠道实例已归档</span><small>历史内容可查看和导出，不能继续执行或修改</small></div>` : remoteReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>其他设备的只读 Task</strong><span>所属设备：${escapeHTML(detail.task.owner_device_id || "未知")}</span><small>可查看同步历史，不能在本机执行或修改</small><div class="remote-readonly-actions"><button type="button" id="takeover-task">${icon("copy")}接管到本机</button><button type="button" class="danger" data-retire-remote-task="${detail.task.id}">${icon("close")}移除孤立任务</button></div></div>` : ""}
     <div id="task-failure-slot">${taskFailureBannerHtml(detail)}</div>
     ${draft ? `<div class="task-failure-banner task-draft-banner"><strong>任务尚未启动</strong><span>可以先配置 Agent、Skill 和硬件调试，准备好后再启动。</span><button type="button" id="start-task" class="primary">${icon("play")}启动任务</button></div>` : ""}
-    <div class="conversation-stream"><div class="messages" id="conversation-list">${loadingDetail ? `<div class="task-detail-loading" role="status">${icon("spinner", true)}<strong>正在打开任务</strong><small>加载最近 ${initialConversationPageSize} 条消息…</small></div>` : conversationListHtml()}</div><button type="button" id="conversation-new-messages" class="conversation-new-messages" hidden>${t("conversation.newMessagesFallback")}</button><button class="command-palette-fab task-search-fab" data-command-palette-open aria-label="${t("palette.search")}">${icon("search")}</button></div>
+    <div class="conversation-stream">${renderConversationFilter(state.taskCategories, state.taskConversation.length)}<div class="messages" id="conversation-list">${loadingDetail ? `<div class="task-detail-loading" role="status">${icon("spinner", true)}<strong>正在打开任务</strong><small>加载最近 ${initialConversationPageSize} 条消息…</small></div>` : conversationListHtml()}</div><button type="button" id="conversation-new-messages" class="conversation-new-messages" hidden>${t("conversation.newMessagesFallback")}</button><button class="command-palette-fab task-search-fab" data-command-palette-open aria-label="${t("palette.search")}">${icon("search")}</button></div>
     <div id="agent-turn-slot">${renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics)}</div>
     <div id="task-frozen-slot">${completedTaskBannerHtml(detail)}</div>
     ${messageComposerOpenTag(detail, {runtimeError})}${messageComposerHtml(detail, {activeTurn: Boolean(activeTurn), runtimeError})}</${messageComposerElement(detail)}>
@@ -7020,12 +7075,12 @@ function taskDetailView(detail: TaskDetail): string {
   const channelVisible = true;
   const viewerConfigured = !remoteReadOnly && !archivedReadOnly && (detail.task.task_workspace_path || (detail.task.isolation !== "worktree" && workspace?.root_path));
   return shell(`<section class="task-screen">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceEntryHTML("task-tool-button", {task: detail.task.id, reason: viewerConfigured ? "" : t("workspaceViewer.unavailable")})}${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount()})}</div></header>
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceEntryHTML("task-tool-button", {task: detail.task.id, reason: viewerConfigured ? "" : t("workspaceViewer.unavailable")})}${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount()})}${taskActionMenuHTML(detail)}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
-      ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail))}
+      ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
     </div>
-    ${renderAgentConfigDialog(detail, state.selectedTaskAgent, state.models, state.codexAccounts, availableTaskSkills(detail.task.project_id, detail.task.skill_ids || []), state.mcpServers)}${taskTakeoverDialog(detail)}<div id="task-screen-dialogs">${completed ? reopenTaskDialog(detail) : ""}</div>
+    ${renderAgentConfigDialog(detail, state.selectedTaskAgent, state.models, state.codexAccounts, availableTaskSkills(detail.task.project_id, detail.task.skill_ids || []), state.mcpServers)}${taskTakeoverDialog(detail)}${taskEditTitleDialog(detail)}<div id="task-screen-dialogs">${completed ? reopenTaskDialog(detail) : ""}</div>
   </section>`, {taskShell: true, taskBand: taskBandHTML()});
 }
 
@@ -7038,16 +7093,7 @@ function captureRegionUI(root: HTMLElement | null): RegionUIState | null {
 function restoreRegionUI(root: HTMLElement | null, state: RegionUIState | null, restoreRootScroll = true): void {
   restoreInteractiveRegion(root, state, restoreRootScroll);
   if (!root) return;
-  root.querySelectorAll<HTMLElement>(".message").forEach(message => {
-    if (!message.classList.contains("expanded")) return;
-    message.classList.add("expanded");
-    const preview = message.querySelector<HTMLElement>(".message-preview");
-    const full = message.querySelector<HTMLElement>(".message-full-text");
-    const toggle = message.querySelector<HTMLButtonElement>("[data-toggle-message]");
-    if (preview) preview.hidden = true;
-    if (full) full.hidden = false;
-    if (toggle) toggle.textContent = "收起";
-  });
+  root.querySelectorAll<HTMLElement>(".message.expanded").forEach(message => setMessageExpanded(message, true));
 }
 
 function replaceRegionHTML(root: HTMLElement, html: string): void {
@@ -7357,6 +7403,15 @@ function updateTaskLiveRegions(): void {
   }
   const reviewSlot = document.querySelector<HTMLElement>("#task-review-slot");
   if (reviewSlot) replaceRegionHTML(reviewSlot, renderTaskReviewDecision(detail.task, tr));
+  const actions = document.querySelector<HTMLDetailsElement>(".task-action-menu");
+  if (actions) {
+    actions.hidden = taskComposerFlags(detail).readOnly;
+    if (actions.hidden) actions.open = false;
+    const available = new Set<string>(availableTaskSlashCommands().map(command => command.name));
+    actions.querySelectorAll<HTMLButtonElement>("[data-task-command]").forEach(button => {
+      button.disabled = !available.has(button.dataset.taskCommand || "");
+    });
+  }
   const taskStatus = document.querySelector<HTMLElement>("#task-detail-status");
   if (taskStatus) {
     taskStatus.className = `status ${statusClass(detail.task.status)}`;
@@ -7366,7 +7421,7 @@ function updateTaskLiveRegions(): void {
   if (toolBody && state.taskTool === "hardware") {
     refreshHardwarePanel(detail, setMessage);
   } else if (toolBody && state.taskTool === "browser") {
-    refreshDesktopPanel(detail, setMessage);
+    desktopTaskPage.loaded()?.refreshDesktopPanel(detail, setMessage);
   } else if (toolBody && state.taskTool) {
     replaceRegionHTML(toolBody, renderTaskToolContent(state.taskTool, detail, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(detail)));
     bindSessionActions();
@@ -7419,7 +7474,7 @@ function render(): void {
     setAssistantVisible(false);
   }
   if (!state.auth?.authenticated || !state.selectedTask || state.taskTool !== "browser"
-    || document.querySelector<HTMLElement>("#desktop-tool")?.dataset.taskId !== state.selectedTask.task.id) stopDesktopPanel();
+    || document.querySelector<HTMLElement>("#desktop-tool")?.dataset.taskId !== state.selectedTask.task.id) desktopTaskPage.loaded()?.stopDesktopPanel();
   document.body.classList.toggle("task-view-active", Boolean(state.selectedTask));
   if (state.loading) {
     delete app.dataset.uiScope;
@@ -7454,7 +7509,7 @@ function render(): void {
   }
   if (state.taskTool === "browser" && state.selectedTask
     && document.querySelector<HTMLElement>("#desktop-tool")?.dataset.taskId === state.selectedTask.task.id
-    && desktopPanelInteracting()) {
+    && desktopTaskPage.loaded()?.desktopPanelInteracting()) {
     state.renderPending = true;
     updateTaskLiveRegions();
     return;
@@ -7987,7 +8042,10 @@ function bindCommon(): void {
   });
   bindRuntimeFields("task", state.models, state.codexAccounts, syncTaskGitIsolation, true);
   bindRuntimeFields("takeover-task", state.models, state.codexAccounts, syncTakeoverTaskBackend);
-  bindRuntimeFields("agent-config", state.models, state.codexAccounts, syncAgentConfigFields, true);
+  bindRuntimeFields("agent-config", state.models, state.codexAccounts, () => {
+    syncAgentConfigFields();
+    syncAgentFoldCounts();
+  }, true);
   bindClaudeOfficialDetection("task", () => String(document.querySelector<HTMLSelectElement>("#task-workspace")?.value || ""));
   bindClaudeOfficialDetection("takeover-task", () => String(document.querySelector<HTMLSelectElement>("#takeover-task-workspace")?.value || ""));
   bindClaudeOfficialDetection("agent-config", () => state.selectedTask?.task.workspace_id || "");
@@ -8543,6 +8601,32 @@ function bindCommon(): void {
     agentConfigBaseline = "";
     setMessage("notice", `${agentID} 配置已更新，下一个 Turn 生效`);
   });
+  const taskActions = document.querySelector<HTMLDetailsElement>(".task-action-menu");
+  taskActions?.querySelectorAll<HTMLButtonElement>(".task-action-menu-body button").forEach(button => {
+    button.addEventListener("click", () => { taskActions.open = false; });
+  });
+  taskActions?.querySelectorAll<HTMLButtonElement>("[data-task-command]").forEach(button => {
+    button.addEventListener("click", () => {
+      const command = availableTaskSlashCommands().find(option => option.name === button.dataset.taskCommand);
+      if (!command || !state.selectedTask || taskComposerFlags(state.selectedTask).readOnly) return;
+      if (command.name === "/complete" && !window.confirm(t("task.action.completeConfirm"))) return;
+      void executeTaskSlashCommand(command.name).catch(error => setMessage("error", error instanceof Error ? error.message : String(error)));
+    });
+  });
+  document.querySelector("#task-edit-settings")?.addEventListener("click", () => {
+    void openTaskAgentConfig("main");
+  });
+  document.querySelector("#task-edit-title")?.addEventListener("click", () => {
+    document.querySelector<HTMLDialogElement>("#task-title-dialog")?.showModal();
+  });
+  bindForm("#task-title-form", async form => {
+    const detail = state.selectedTask;
+    const title = String(form.get("title") || "").trim();
+    if (!detail || taskComposerFlags(detail).readOnly || !title || title === detail.task.title) return;
+    const {task} = await api.updateTaskTitle(detail.task.id, title);
+    syncTaskListTask(task);
+    if (state.selectedTask?.task.id === task.id) state.selectedTask.task = task;
+  }, "保存中", false);
   document.querySelector("#back-tasks")?.addEventListener("click", () => closeTaskDetail());
   bindWorkspaceEntries();
   document.querySelector<HTMLFormElement>("#task-takeover-form")?.addEventListener("submit", event => {
@@ -8788,8 +8872,7 @@ function bindMessageComposer(): void {
     }
     persistNavigationState();
     slashCommandSelection = 0;
-    textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(textarea.scrollHeight, 160)}px`;
+    slashCommandDismissed = false;
     syncTaskComposerState(textarea);
   });
   document.querySelector<HTMLTextAreaElement>("#message-form textarea")?.addEventListener("focus", () => {
@@ -8807,7 +8890,7 @@ function bindMessageComposer(): void {
   document.querySelector<HTMLTextAreaElement>("#message-form textarea")?.addEventListener("keydown", event => {
     if (event.isComposing || event.keyCode === 229) return;
     const textarea = event.currentTarget;
-    const commands = matchingTaskSlashCommands(textarea.value);
+    const commands = document.querySelector("#slash-command-menu:not([hidden])") ? matchingTaskSlashCommands(textarea.value) : [];
     if (commands.length && event.key === "ArrowDown") {
       event.preventDefault();
       slashCommandSelection = (slashCommandSelection + 1) % commands.length;
@@ -8823,11 +8906,6 @@ function bindMessageComposer(): void {
     if (commands.length && event.key === "Tab") {
       event.preventDefault();
       applyTaskSlashCommand(commands[slashCommandSelection].insert);
-      return;
-    }
-    if (commands.length && event.key === "Escape") {
-      const menu = document.querySelector<HTMLElement>("#slash-command-menu");
-      if (menu) menu.hidden = true;
       return;
     }
     const plainEnter = event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
@@ -8852,14 +8930,16 @@ function bindMessageComposer(): void {
       if (!(document.activeElement instanceof HTMLTextAreaElement && document.activeElement.closest("#message-form"))) {
         document.body.classList.remove("composer-focused");
         composerFocusWasAtBottom = false;
-        const menu = document.querySelector<HTMLElement>("#slash-command-menu");
-        if (menu) menu.hidden = true;
+        dismissTaskSlashCommands();
       }
       syncVisualViewportHeight();
       flushDeferredRender();
     }, 0);
   });
   syncTaskComposerState(document.querySelector<HTMLTextAreaElement>("#message-form textarea"));
+  document.querySelector(".conversation-filter-trigger")?.addEventListener("click", event => {
+    if (!(event.currentTarget as Element).closest("details")?.open) dismissTaskSlashCommands();
+  });
   document.querySelectorAll<HTMLElement>("[data-conversation-category]").forEach(button => button.addEventListener("click", async () => {
     const category = button.dataset.conversationCategory as ConversationCategory;
     state.taskCategories[category] = !state.taskCategories[category];
@@ -8873,7 +8953,7 @@ function bindMessageComposer(): void {
     // channel page that now hosts the approval section.
     const tool = (button.dataset.taskTool === "permissions" ? "channel" : button.dataset.taskTool) as TaskTool;
     if (state.taskTool === "hardware") stopHardwarePanel();
-    if (state.taskTool === "browser") stopDesktopPanel();
+    if (state.taskTool === "browser") desktopTaskPage.loaded()?.stopDesktopPanel();
     if (state.taskTool === tool) {
       if (state.taskToolPinned === tool) {
         state.taskToolPinned = "";
@@ -8933,7 +9013,7 @@ function bindMessageComposer(): void {
   const closeTaskTool = document.querySelector<HTMLButtonElement>("#close-task-tool");
   if (closeTaskTool) closeTaskTool.onclick = () => {
     if (state.taskTool === "hardware") stopHardwarePanel();
-    if (state.taskTool === "browser") stopDesktopPanel();
+    if (state.taskTool === "browser") desktopTaskPage.loaded()?.stopDesktopPanel();
     if (state.taskToolPinned === state.taskTool) {
       state.taskToolPinned = "";
       persistTaskToolLayout();
@@ -8958,7 +9038,7 @@ function bindTaskToolsAndPanels(): void {
   bindTaskToolLayout();
   if (state.taskTool === "mail" && state.selectedTask) bindTaskMailPanel(state.selectedTask, state.taskMailOptions, taskMailActions());
   if (state.taskTool === "hardware" && state.selectedTask) bindHardwarePanel(state.selectedTask, setMessage);
-  if (state.taskTool === "browser" && state.selectedTask) bindDesktopPanel(state.selectedTask, setMessage);
+  if (state.taskTool === "browser" && state.selectedTask) desktopTaskPage.loaded()?.bindDesktopPanel(state.selectedTask, setMessage);
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
   if (state.view === "knowledge" && !state.selectedProject && !state.selectedTask) {
     bindKnowledgeVaultPage({render, setMessage, announce: announceStatus});
@@ -8983,6 +9063,9 @@ function bindTaskToolsAndPanels(): void {
 }
 
 function bindSessionActions(): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-copy-session-id]").forEach(button => {
+    button.onclick = () => { void copyText(button.dataset.copySessionId || "").catch(error => setMessage("error", String(error))); };
+  });
   document.querySelectorAll<HTMLElement>("[data-session-action]").forEach(button => button.addEventListener("click", () => {
     if (!state.selectedTask) return;
     const action = button.dataset.sessionAction === "reset" ? "reset" : "compact";
@@ -9108,7 +9191,15 @@ function bindTaskChannelPanel(): void {
   document.querySelector("#reload-task-channel")?.addEventListener("click", () => {
     void reloadTaskChannelState().catch(error => setMessage("error", error instanceof Error ? error.message : String(error)));
   });
-  document.querySelector<HTMLFormElement>("#task-channel-route-form")?.addEventListener("submit", event => {
+  const routeForm = document.querySelector<HTMLFormElement>("#task-channel-route-form");
+  const routeSelect = routeForm?.querySelector<HTMLSelectElement>("select");
+  const routeSubmit = routeForm?.querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (routeForm && routeSelect && routeSubmit) {
+    routeSelect.onchange = () => {
+      routeSubmit.disabled = !routeSelect.value || routeSelect.value === routeForm.dataset.currentChannel;
+    };
+  }
+  routeForm?.addEventListener("submit", event => {
     event.preventDefault();
     const conversationID = String(new FormData(event.currentTarget).get("conversation_id") || "");
     const current = state.taskChannelState?.route;
@@ -9370,7 +9461,7 @@ function bindConversationLiveControls(): void {
       scheduleConversationWindowUpdate();
     };
     list.addEventListener("click", event => {
-      const target = event.target instanceof Element ? event.target.closest("[data-toggle-message], summary") : null;
+      const target = event.target instanceof Element ? event.target.closest("[data-toggle-message], [data-collapse-message], summary") : null;
       if (target) rearm();
     });
     list.addEventListener("toggle", rearm, true);
@@ -9490,6 +9581,16 @@ function flushDeferredRender(): void {
   if (state.view === "sync" && isSyncSettingsFormEditing(document.querySelector<HTMLFormElement>("#sync-settings-form"), document.activeElement)) return;
   render();
 }
+
+document.addEventListener("pointerdown", event => {
+  if (!(event.target instanceof Element)) return;
+  for (const popover of document.querySelectorAll<HTMLDetailsElement>(".conversation-filter-popover[open], .task-action-menu[open]")) {
+    if (!popover.contains(event.target)) popover.open = false;
+  }
+  if (!event.target.closest("#slash-command-menu, #message-form textarea") &&
+      document.querySelector("#slash-command-menu:not([hidden])")) dismissTaskSlashCommands();
+});
+
 
 document.addEventListener("cancel", event => {
   if (!(event.target instanceof HTMLDialogElement)) return;

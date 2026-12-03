@@ -241,7 +241,7 @@ test("forms and action groups stay aligned without narrow-window button distorti
   assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.task-draft-banner button \{[^}]*grid-column:\s*1 \/ -1/);
   assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.remote-readonly-actions \{[^}]*grid-column:\s*1 \/ -1/);
   assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.sync-domain-grid \{[^}]*grid-template-columns:\s*repeat\(2,minmax\(0,1fr\)\);[^}]*overflow:\s*visible/);
-  assert.match(styles, /@container ui-viewport \(max-width:\s*760px\)[\s\S]*?\.hardware-group-row \{[^}]*grid-template-columns:\s*minmax\(0,1fr\) 34px/);
+  assert.match(styles, /@container hardware-area \(max-width: 400px\)[\s\S]*?\.hardware-send textarea \{[^}]*grid-column: 1 \/ 3/);
   assert.match(styles, /@container ui-viewport \(max-width:\s*360px\)[\s\S]*?\.agent-turn-row code \{[^}]*display:\s*none/);
   assert.match(styles, /@container ui-viewport \(max-width:\s*360px\)[\s\S]*?\.hardware-terminal-keys \{[^}]*grid-template-columns:\s*repeat\(4,minmax\(0,1fr\)\);[^}]*overflow:\s*visible/);
 });
@@ -255,7 +255,7 @@ test("task channel selector explains and confirms occupied destination takeover"
   assert.match(main, /const takeover = Boolean\(destination\?\.target_task_id/);
   assert.match(main, /连接后会从原 Task 自动解绑并接管/);
   assert.match(main, /Task 主渠道已连接，原 Task 已自动解绑/);
-  assert.match(main, /result\.destinations\.length \? "" : "disabled"/);
+  assert.match(main, /!result\.destinations\.length \|\| currentDestination \? "disabled" : ""/);
   assert.doesNotMatch(main, /const available = result\.destinations\.filter/);
 });
 
@@ -1208,7 +1208,7 @@ test("task detail can bind one primary private or group channel", async () => {
   const api = await readFile(resolve(root, "build", "api.js"), "utf8");
   const conversation = await readFile(resolve(root, "build", "conversation_ui.js"), "utf8");
   const styles = await readFile(resolve(root, "build", "styles.css"), "utf8");
-  for (const marker of ["task-channel-route-form", "disconnect-task-channel", "task-channel-contacts-form", "群聊成员", "勾选加入联调 · Agent 只会看到这里的人", "同步群成员", "保存联调人", "task-channel-member-role", "task-channel-sync"]) {
+  for (const marker of ["task-channel-route-form", "disconnect-task-channel", "task-channel-contacts-form", "群聊成员", "勾选加入联调 · Agent 只会看到这里的人", "同步群成员", "保存联调人", "task-channel-member-role", "refresh-task-channel-members"]) {
     assert.match(script, new RegExp(marker));
   }
   assert.match(script, /同时 @ 当前渠道机器人和目标机器人/);
@@ -1222,7 +1222,7 @@ test("task detail can bind one primary private or group channel", async () => {
   assert.match(conversation, /chat_display_name/);
   assert.match(styles, /\.task-channel-people/);
   assert.match(styles, /\.task-channel-member-role/);
-  assert.match(styles, /\.task-channel-sync/);
+  assert.doesNotMatch(styles, /\.task-channel-switcher \{[^}]*position: sticky/);
 });
 
 test("task channel entry keeps a stable tool slot and exposes connected state", async () => {
@@ -1479,7 +1479,7 @@ test("built web contains responsive application", async () => {
   assert.match(taskTools, /renderTaskMemory\(detail\.memory, detail\.turns \|\| \[\]\)/);
   assert.doesNotMatch(script, /data-realtime-state class=/);
   assert.match(script, /task-head-subline/);
-  assert.match(taskTools, /iconName: "hardware"/);
+  assert.match(taskTools, /iconName: "serial-port"/);
   assert.match(taskTools, /iconName: "browser"/);
   assert.match(script, /state\.taskTool === tool/);
   assert.doesNotMatch(script, /Context Evidence|knowledge-mini|project_knowledge|global_knowledge/);
@@ -1737,7 +1737,7 @@ test("built web contains responsive application", async () => {
   assert.match(script, /replaceRegionHTML/);
   assert.match(script, /previousWindowScroll/);
   assert.match(script, /agent-turn-slot/);
-  assert.doesNotMatch(script, /task-action-menu/);
+  assert.match(script, /task-action-menu/);
   assert.match(script, /slash-command-menu/);
   assert.match(script, /executeTaskSlashCommand/);
   assert.match(script, /\/interrupt/);
@@ -1762,7 +1762,7 @@ test("built web contains responsive application", async () => {
   assert.match(agents, /Session 唤醒/);
   assert.match(agents, /Backend 启动/);
   assert.doesNotMatch(agents, /Turn Cache/);
-  assert.match(agents, /累计 Cache/);
+  assert.match(agents, /context\.cached/);
   assert.doesNotMatch(agents, /cap_workspace_read|cap_task_create|cap_clone_hardware/);
   assert.doesNotMatch(agents, /Agent 项目级授权/);
   assert.doesNotMatch(css, /\.task-agent-capabilities/);
@@ -2938,7 +2938,7 @@ test("task creation supports manual draft and explicit start", async () => {
   assert.match(main, /state\.taskContext = null/);
   assert.match(main, /detail\.task\.read_only \|\| detail\.task\.status === "draft"\) closeEvents/);
   assert.match(main, /state\.selectedTask\?\.task\.status === "draft"/);
-  assert.match(main, /尚无 Context/);
+  assert.match(main, /context\.noContext/);
   assert.match(main, /if \(state\.selectedTask\.task\.status === "draft"\) \{[\s\S]{0,160}state\.taskContext = null;[\s\S]{0,80}render\(\);[\s\S]{0,80}return;/);
   assert.doesNotMatch(main, /id="task-clone-source"/);
   assert.doesNotMatch(main, /旧任务配置/);

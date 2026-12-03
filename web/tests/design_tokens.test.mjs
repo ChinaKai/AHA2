@@ -19,7 +19,7 @@ const VIEWPORTS = [360, 375, 768, 1280, 1440];
 const DEFAULT_VIEWPORT = 1280;
 const CONTAINER_WIDTHS = [360, 900];
 const DEFAULT_CONTAINER_WIDTH = 900;
-const KNOWN_CONTAINERS = new Set(["shared-desktop"]);
+const KNOWN_CONTAINERS = new Set(["shared-desktop", "hardware-area", "task-conversation"]);
 
 /* ------------------------------------------------------------------ *
  * CSS parser
@@ -1059,8 +1059,8 @@ function assertPendingHealthy(source = css) {
 function assertComponentStatesHealthy(source = css) {
   forEachViewport(viewport => {
     assert.equal(style(source, SWATCH_HOVER, "background", viewport), "var(--swatch-color)", `swatch background at ${viewport}px`);
-    assert.equal(style(source, HARDWARE_ACTIVE, "background", viewport), "#dce8ff", `hardware background at ${viewport}px`);
-    assert.equal(style(source, HARDWARE_ACTIVE, "color", viewport), "#1d4ed8", `hardware color at ${viewport}px`);
+    assert.equal(style(source, HARDWARE_ACTIVE, "background", viewport), "#eaf7ee", `hardware background at ${viewport}px`);
+    assert.equal(style(source, HARDWARE_ACTIVE, "color", viewport), "#166744", `hardware color at ${viewport}px`);
     assert.equal(style(source, CHARACTER_HOVER, "background", viewport), "#eaf4ff", `character background at ${viewport}px`);
     assert.equal(style(source, CHARACTER_HOVER, "border-color", viewport), "#9fc4ee", `character border at ${viewport}px`);
     assert.equal(style(source, COMPOSER_BUTTON, "background", viewport), "#2563eb", `composer background at ${viewport}px`);
