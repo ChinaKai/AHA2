@@ -786,7 +786,7 @@ func TestWorkspaceViewerOverSSH(t *testing.T) {
 	}
 }
 
-func viewerSSHFixture(t *testing.T) workspace.Runner {
+func viewerSSHFixture(t *testing.T) *workspace.SSHRunner {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

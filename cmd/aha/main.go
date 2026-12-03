@@ -565,13 +565,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		// Workspace can authenticate Claude Code before it hands it a native
 		// runtime. The probe runs on that Workspace's transport, in the same
 		// non-interactive environment the executor lends a native run.
-		ClaudeNativeAuth: func(ctx context.Context, workspaceID string) (bool, string) {
-			item, err := database.Workspace(ctx, workspaceID)
-			if err != nil {
-				return false, "渠道工作区不可访问"
-			}
-			return workspace.ClaudeNativeAuthAvailable(ctx, item)
-		},
+		ClaudeNativeAuth: appService.WorkspaceClaudeNativeAuth,
 	})
 	appService.SetPetChannelSender(channelService)
 	if err := channelService.RefreshPlugins(ctx); err != nil {

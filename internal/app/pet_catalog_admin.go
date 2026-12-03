@@ -393,9 +393,7 @@ func (s *Service) PetDetectWorkspace(ctx context.Context, workspaceID string) (d
 	if err != nil {
 		return domain.Workspace{}, err
 	}
-	if workspace.SSHCredentialRef != "" && s.secrets != nil {
-		workspace.SSHPassword, _ = s.secrets.Get(workspace.SSHCredentialRef)
-	}
+	s.loadWorkspaceSSHPassword(&workspace)
 	detected, _ := s.workspaceDetector(ctx, workspace)
 	if detected.ID == "" {
 		detected = workspace

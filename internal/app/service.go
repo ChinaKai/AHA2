@@ -769,11 +769,15 @@ func (s *Service) StartTask(ctx context.Context, taskID string) (domain.Task, er
 func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.Workspace, task domain.Task, eventType string) (domain.Task, error) {
 	now := s.now().UTC()
 	if s.preparer != nil {
+		s.loadWorkspaceSSHPassword(&workspace)
 		prepared, prepareErr := s.preparer.Prepare(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.Isolation, task.WorktreeDir)
 		if prepareErr != nil {
-			_ = s.store.UpdateTaskStatus(ctx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
+			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			prepareErr = redactWorkspaceSSHError(workspace, prepareErr)
+			_ = s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
 			task.Status = domain.TaskBlocked
-			s.emit(ctx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": prepareErr.Error()})
+			s.emit(failureCtx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": prepareErr.Error()})
 			return task, fmt.Errorf("prepare task workspace: %w", prepareErr)
 		}
 		task.TaskWorkspacePath = prepared.Path
@@ -1294,9 +1298,7 @@ func (s *Service) CleanupTaskScratch(ctx context.Context, task domain.Task) erro
 // loaded Workspace. Callers that deleted the Workspace row first still need the
 // root path and transport that lived on that row.
 func (s *Service) CleanupTaskScratchIn(ctx context.Context, item domain.Workspace, task domain.Task) error {
-	if item.SSHCredentialRef != "" && s.secrets != nil {
-		item.SSHPassword, _ = s.secrets.Get(item.SSHCredentialRef)
-	}
+	s.loadWorkspaceSSHPassword(&item)
 	workDir := task.TaskWorkspacePath
 	if strings.TrimSpace(workDir) == "" {
 		workDir = item.RootPath
@@ -1391,9 +1393,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
-	if workspace.SSHCredentialRef != "" && s.secrets != nil {
-		workspace.SSHPassword, _ = s.secrets.Get(workspace.SSHCredentialRef)
-	}
+	s.loadWorkspaceSSHPassword(&workspace)
 	workDir := task.TaskWorkspacePath
 	if workDir == "" {
 		workDir = workspace.RootPath

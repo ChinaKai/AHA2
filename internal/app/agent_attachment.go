@@ -90,12 +90,8 @@ func (s *Service) agentAttachmentWorkspace(ctx context.Context, task domain.Task
 	if err != nil {
 		return domain.Workspace{}, "", err
 	}
-	if boundWorkspace.SSHCredentialRef != "" && s.secrets != nil {
-		password, ok := s.secrets.Get(boundWorkspace.SSHCredentialRef)
-		if !ok {
-			return domain.Workspace{}, "", errors.New("workspace SSH credential unavailable")
-		}
-		boundWorkspace.SSHPassword = password
+	if s.secrets != nil && !s.loadWorkspaceSSHPassword(&boundWorkspace) {
+		return domain.Workspace{}, "", errors.New("workspace SSH credential unavailable")
 	}
 	workDir := task.TaskWorkspacePath
 	if workDir == "" {

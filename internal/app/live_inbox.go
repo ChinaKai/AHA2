@@ -210,6 +210,9 @@ func (s *Service) materializeLiveInboxAttachments(
 		promptpkg.MaxInlineAttachmentBytesPerTurn,
 		func(item domain.Attachment) ([]byte, error) { return s.store.AttachmentContent(item) },
 	)
+	if len(decisions) > 0 {
+		s.loadWorkspaceSSHPassword(&workspace)
+	}
 	for index, attachment := range attachments {
 		decision := decisions[index]
 		if decision.Err != nil {

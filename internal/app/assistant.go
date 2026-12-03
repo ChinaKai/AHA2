@@ -953,9 +953,7 @@ func (s *Service) assistantBackendEnvironment(ctx context.Context, model domain.
 	if err != nil {
 		return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("准备宠物 Workspace 失败：%w", err)
 	}
-	if assistantWorkspace.SSHCredentialRef != "" && s.secrets != nil {
-		assistantWorkspace.SSHPassword, _ = s.secrets.Get(assistantWorkspace.SSHCredentialRef)
-	}
+	s.loadWorkspaceSSHPassword(&assistantWorkspace)
 	envGroup, err := s.store.EnvGroup(ctx, model.DefaultEnvGroupID)
 	if err != nil {
 		return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("宠物模型的 Env Group 不可用：%w", err)

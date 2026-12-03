@@ -62,7 +62,7 @@ type PetFinalizeTaskWorktreeResult struct {
 //   - it is not git-locked and contains no submodules with unpushed commits.
 //
 // When in doubt, keep the directory; it costs disk space, not correctness.
-func (s *Service) PetFinalizeTaskWorktree(ctx context.Context, taskID string) (PetFinalizeTaskWorktreeResult, error) {
+func (s *Service) PetFinalizeTaskWorktree(ctx context.Context, taskID string) (_ PetFinalizeTaskWorktreeResult, retErr error) {
 	task, _, err := s.petManageableTask(ctx, taskID)
 	if err != nil {
 		return PetFinalizeTaskWorktreeResult{}, err
@@ -82,6 +82,8 @@ func (s *Service) PetFinalizeTaskWorktree(ctx context.Context, taskID string) (P
 	if err != nil {
 		return PetFinalizeTaskWorktreeResult{}, fmt.Errorf("Workspace 不存在")
 	}
+	s.loadWorkspaceSSHPassword(&item)
+	defer func() { retErr = redactWorkspaceSSHError(item, retErr) }()
 	runner := workspace.RunnerFor(item)
 	if gitLongPathConfigRequired(item) {
 		// Git for Windows only descends past MAX_PATH when core.longpaths is

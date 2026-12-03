@@ -322,11 +322,11 @@ func SafeDisplayText(item domain.Workspace, value string) string {
 }
 
 func safeDisplayText(item domain.Workspace, value string) string {
-	value = strings.Join(strings.Fields(value), " ")
-	value = credentialPattern.ReplaceAllString(value, "[已隐藏]")
 	if item.SSHPassword != "" {
 		value = strings.ReplaceAll(value, item.SSHPassword, "[已隐藏]")
 	}
+	value = strings.Join(strings.Fields(value), " ")
+	value = credentialPattern.ReplaceAllString(value, "[已隐藏]")
 	runes := []rune(value)
 	if len(runes) > 240 {
 		value = string(runes[:239]) + "…"

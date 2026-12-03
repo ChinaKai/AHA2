@@ -74,15 +74,8 @@ func (target WorkspaceTerminalTarget) Scope(login domain.Session) workspacetermi
 func (s *Service) StartWorkspaceTerminal(ctx context.Context, target WorkspaceTerminalTarget, cols, rows int) (workspaceterminal.Process, error) {
 	item := target.item
 	if target.UsesSSH() {
-		if item.SSHCredentialRef != "" {
-			if s.secrets == nil {
-				return nil, errors.New("workspace SSH credential unavailable")
-			}
-			password, ok := s.secrets.Get(item.SSHCredentialRef)
-			if !ok {
-				return nil, errors.New("workspace SSH credential unavailable")
-			}
-			item.SSHPassword = password
+		if !s.loadWorkspaceSSHPassword(&item) {
+			return nil, errors.New("workspace SSH credential unavailable")
 		}
 		runner := workspace.RunnerFor(item).(*workspace.SSHRunner)
 		process, err := runner.StartTerminal(ctx, target.root, cols, rows)

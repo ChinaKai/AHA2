@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -21,11 +22,13 @@ type PreparedTaskWorkspace struct {
 }
 
 func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, targetBranch, taskBranch, isolation, worktreeDir string) (PreparedTaskWorkspace, error) {
-	runner := RunnerFor(item)
-	// Plain-folder projects (or any non-git workspace) run directly in place.
 	if isolation != "worktree" {
 		return PreparedTaskWorkspace{Path: item.RootPath}, nil
 	}
+	return prepareGitWorktree(ctx, item, RunnerFor(item), taskID, targetBranch, taskBranch, worktreeDir)
+}
+
+func prepareGitWorktree(ctx context.Context, item domain.Workspace, runner Runner, taskID, targetBranch, taskBranch, worktreeDir string) (PreparedTaskWorkspace, error) {
 	if targetBranch == "" {
 		targetBranch = "HEAD"
 	}
@@ -37,7 +40,10 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 		Executable: "git", Args: append(gitArgs, "rev-parse", "--show-toplevel"),
 		Timeout: 20 * time.Second,
 	}, nil)
-	if err != nil || gitCheck.ExitCode != 0 || !sameWorkspaceRoot(item, strings.TrimSpace(gitCheck.Stdout)) {
+	if err != nil {
+		return PreparedTaskWorkspace{}, worktreePreparationError(item, "check Git workspace root", err)
+	}
+	if gitCheck.ExitCode != 0 || !sameWorkspaceRoot(item, strings.TrimSpace(gitCheck.Stdout)) {
 		return PreparedTaskWorkspace{Path: item.RootPath}, nil
 	}
 	baseRef := targetBranch
@@ -45,34 +51,34 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 		Executable: "git", Args: append(gitArgs, "rev-parse", baseRef),
 		Timeout: 20 * time.Second,
 	}, nil)
-	if err != nil || base.ExitCode != 0 {
-		if baseRef != "HEAD" {
-			// The requested branch may not exist (e.g. a repo whose default
-			// branch is "master" while the dialog defaults to "main"). Fall
-			// back to the current checkout so the task can still be created.
-			head, headErr := runner.Run(ctx, Command{
-				Executable: "git", Args: append(gitArgs, "rev-parse", "HEAD"),
-				Timeout: 20 * time.Second,
-			}, nil)
-			if headErr == nil && head.ExitCode == 0 {
-				baseRef = "HEAD"
-				base = head
-			} else {
-				// No resolvable base (e.g. a repo with no commits yet). Run
-				// directly in the workspace root instead of blocking the task.
-				return PreparedTaskWorkspace{Path: item.RootPath}, nil
-			}
-		} else {
-			// HEAD itself is unborn (repo has no commits yet).
-			return PreparedTaskWorkspace{Path: item.RootPath}, nil
+	if err != nil {
+		return PreparedTaskWorkspace{}, worktreePreparationError(item, "resolve worktree base", err)
+	}
+	if base.ExitCode != 0 && baseRef != "HEAD" {
+		// A missing target branch can still use the current checkout.
+		baseRef = "HEAD"
+		base, err = runner.Run(ctx, Command{
+			Executable: "git", Args: append(gitArgs, "rev-parse", baseRef),
+			Timeout: 20 * time.Second,
+		}, nil)
+		if err != nil {
+			return PreparedTaskWorkspace{}, worktreePreparationError(item, "resolve worktree base from HEAD", err)
 		}
+	}
+	if base.ExitCode != 0 {
+		// HEAD has no resolvable commit yet.
+		return PreparedTaskWorkspace{Path: item.RootPath}, nil
 	}
 	resolvedTarget := baseRef
 	if resolvedTarget == "HEAD" {
-		if branchName, branchErr := runner.Run(ctx, Command{
+		branchName, err := runner.Run(ctx, Command{
 			Executable: "git", Args: append(gitArgs, "symbolic-ref", "--short", "HEAD"),
 			Timeout: 20 * time.Second,
-		}, nil); branchErr == nil && branchName.ExitCode == 0 {
+		}, nil)
+		if err != nil {
+			return PreparedTaskWorkspace{}, worktreePreparationError(item, "resolve worktree target branch", err)
+		}
+		if branchName.ExitCode == 0 {
 			resolvedTarget = strings.TrimSpace(branchName.Stdout)
 		} else {
 			resolvedTarget = ""
@@ -85,15 +91,18 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 			parent = windowsRemotePathDir(worktree)
 		}
 		if err := EnsureRemoteDirectory(ctx, runner, parent); err != nil {
-			return PreparedTaskWorkspace{}, fmt.Errorf("create remote worktree parent: %w", err)
+			return PreparedTaskWorkspace{}, worktreePreparationError(item, "create remote worktree parent", err)
 		}
 	} else if err := os.MkdirAll(filepath.Dir(worktree), 0o700); err != nil {
 		return PreparedTaskWorkspace{}, fmt.Errorf("create worktree parent: %w", err)
 	}
-	branchExists, _ := runner.Run(ctx, Command{
+	branchExists, err := runner.Run(ctx, Command{
 		Executable: "git", Args: append(gitArgs, "show-ref", "--verify", "--quiet", "refs/heads/"+taskBranch),
 		Timeout: 20 * time.Second,
 	}, nil)
+	if err != nil {
+		return PreparedTaskWorkspace{}, worktreePreparationError(item, "check task branch", err)
+	}
 	args := append(gitArgs, "worktree", "add")
 	if branchExists.ExitCode == 0 {
 		args = append(args, worktree, taskBranch)
@@ -101,13 +110,27 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 		args = append(args, "-b", taskBranch, worktree, baseRef)
 	}
 	created, err := runner.Run(ctx, Command{Executable: "git", Args: args, Timeout: 2 * time.Minute}, nil)
-	if err != nil || created.ExitCode != 0 {
-		return PreparedTaskWorkspace{}, fmt.Errorf("create task worktree: %s", strings.TrimSpace(created.Stderr))
+	if err != nil {
+		return PreparedTaskWorkspace{}, worktreePreparationError(item, "create task worktree", err)
+	}
+	if created.ExitCode != 0 {
+		return PreparedTaskWorkspace{}, fmt.Errorf("create task worktree: %s", safeDisplayText(item, remoteCommandDetail(created)))
 	}
 	return PreparedTaskWorkspace{
 		Path: worktree, BaseCommit: strings.TrimSpace(base.Stdout), Branch: taskBranch,
 		TargetBranch: resolvedTarget,
 	}, nil
+}
+
+func worktreePreparationError(item domain.Workspace, operation string, err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s: %w", operation, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s: %w", operation, context.DeadlineExceeded)
+	default:
+		return fmt.Errorf("%s: %s", operation, safeDisplayText(item, err.Error()))
+	}
 }
 
 func worktreePath(item domain.Workspace, taskID, worktreeDir string) string {
