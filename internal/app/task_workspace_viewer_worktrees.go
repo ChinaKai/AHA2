@@ -79,7 +79,7 @@ func parseViewerWorktrees(data []byte) []viewerWorktree {
 }
 
 // viewerWorktreeTaskSlug picks the task identifier out of a task worktree's
-// branch or directory name, for example "task_a4e754ce50f735a3d684".
+// branch or directory name, for example "task_009_a3f81c".
 func viewerWorktreeTaskSlug(values ...string) string {
 	for _, value := range values {
 		value = strings.TrimPrefix(value, "aha/")
@@ -88,7 +88,7 @@ func viewerWorktreeTaskSlug(values ...string) string {
 		}
 		valid := true
 		for _, char := range value[len("task_"):] {
-			if (char < '0' || char > '9') && (char < 'a' || char > 'z') {
+			if (char < '0' || char > '9') && (char < 'a' || char > 'z') && char != '_' {
 				valid = false
 				break
 			}

@@ -62,22 +62,27 @@ func TestPetOpenTaskQueuesWithoutWebClientAndConsumesOnce(t *testing.T) {
 	}
 }
 
-func TestPetOpenTaskAcceptsTaskCode(t *testing.T) {
-	fixture := newPetTaskFixture(t)
-	target := fixture.createPetDraft(t, "按编号打开")
-	if target.Code == "" {
-		t.Fatal("test Task has no code")
-	}
-	payload := openPetTaskForTest(t, fixture, target.Code)
-	if payload["task_id"] != target.ID {
-		t.Fatalf("code resolved to %v, want %s: %#v", payload["task_id"], target.ID, payload)
-	}
-	claimed, _, err := fixture.service.ClaimPetNavigation(fixture.ctx, "web-code", nil)
+func TestPetOpenTaskAcceptsTaskIDAndCode(t *testing.T) {
+	fixture, project, workspace, _ := petGitFixture(t)
+	target, err := fixture.service.CreateTask(fixture.ctx, CreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "待打开的任务", Request: "按 ID 或编号打开",
+		ModelID: fixture.model.ID, StartMode: "manual",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(claimed) != 1 || claimed[0].TaskID != target.ID {
-		t.Fatalf("claimed=%#v", claimed)
+	for _, reference := range []string{target.ID, target.Code} {
+		payload := openPetTaskForTest(t, fixture, reference)
+		if payload["task_id"] != target.ID {
+			t.Fatalf("%q resolved to %v, want %s: %#v", reference, payload["task_id"], target.ID, payload)
+		}
+		claimed, _, err := fixture.service.ClaimPetNavigation(fixture.ctx, "web-task", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(claimed) != 1 || claimed[0].TaskID != target.ID {
+			t.Fatalf("%q claimed=%#v", reference, claimed)
+		}
 	}
 }
 

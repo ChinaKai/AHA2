@@ -11,7 +11,9 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -20,10 +22,12 @@ import (
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/execution"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
 	"github.com/ChinaKai/AHA2/internal/outboundproxy"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
+	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 func TestSecurityHeadersAllowXTermStylesWithoutInlineScripts(t *testing.T) {
@@ -1039,6 +1043,15 @@ func TestHashedStaticAssetIsImmutableWithoutVersionQuery(t *testing.T) {
 
 func TestTaskHTTPManualCreateAndStart(t *testing.T) {
 	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is unavailable")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitHelper(t, root, "init", "-b", "main")
+	gitHelper(t, root, "commit", "--allow-empty", "-m", "base")
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
@@ -1050,8 +1063,8 @@ func TestTaskHTTPManualCreateAndStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	project := domain.Project{ID: "project-http-manual", Name: "Manual", CreatedAt: now, UpdatedAt: now}
-	workspace := domain.Workspace{ID: "workspace-http-manual", ProjectID: project.ID, Name: "local", Locality: "local", Transport: "native", RootPath: t.TempDir(), Health: "ready", CreatedAt: now, UpdatedAt: now}
+	project := domain.Project{ID: "project-http-manual", Name: "Manual", ProjectType: "git", CreatedAt: now, UpdatedAt: now}
+	workspace := domain.Workspace{ID: "workspace-http-manual", ProjectID: project.ID, Name: "local", Locality: "local", Transport: "native", RootPath: root, Health: "ready", CreatedAt: now, UpdatedAt: now}
 	envGroup := domain.EnvGroup{ID: "env-http-manual", Name: "stub", ProviderID: "stub", Backend: "stub", Revision: 1, Environment: map[string]string{}, SecretRefs: map[string]string{}, CreatedAt: now, UpdatedAt: now}
 	model := domain.Model{ID: "model-http-manual", DisplayName: "Stub", ProviderID: "stub", Backend: "stub", WireModel: "stub", DefaultEnvGroupID: envGroup.ID, CreatedAt: now, UpdatedAt: now}
 	for _, operation := range []func() error{
@@ -1065,6 +1078,7 @@ func TestTaskHTTPManualCreateAndStart(t *testing.T) {
 		}
 	}
 	appService := app.NewService(database, secretStore, app.StubExecutor{})
+	appService.SetWorkspacePreparer(execution.WorkspacePreparer{})
 	authService := auth.NewService(database, "setup-test", time.Hour)
 	server := httptest.NewServer(New(Config{Store: database, Auth: authService, App: appService}).Handler())
 	defer server.Close()
@@ -1072,7 +1086,7 @@ func TestTaskHTTPManualCreateAndStart(t *testing.T) {
 	csrf := registerOwner(t, client, server.URL)
 	response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/tasks", map[string]any{
 		"project_id": project.ID, "workspace_id": workspace.ID, "title": "configure first", "request": "run later",
-		"model_id": model.ID, "start_mode": "manual",
+		"model_id": model.ID, "start_mode": "manual", "isolation": "worktree",
 		"stream_idle_timeout_ms": 90000, "stream_max_retries": 4,
 	}, csrf)
 	if response.StatusCode != http.StatusCreated {
@@ -1085,6 +1099,11 @@ func TestTaskHTTPManualCreateAndStart(t *testing.T) {
 		t.Fatalf("manual create response = %#v", created)
 	}
 	taskID := taskPayload["id"].(string)
+	taskCode := taskPayload["code"].(string)
+	idParts := regexp.MustCompile(`^task_([0-9]{3,})_[0-9a-f]{6}$`).FindStringSubmatch(taskID)
+	if idParts == nil || taskCode != "task-"+idParts[1] {
+		t.Fatalf("draft ID %q does not match code %q", taskID, taskCode)
+	}
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/tasks/"+taskID, nil, "")
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("draft detail status = %d", response.StatusCode)
@@ -1126,8 +1145,21 @@ func TestTaskHTTPManualCreateAndStart(t *testing.T) {
 	}
 	var started map[string]any
 	decodeResponse(t, response, &started)
-	if started["started"] != true || started["turn"] == nil || started["task"].(map[string]any)["status"] != "active" {
+	startedTask := started["task"].(map[string]any)
+	if started["started"] != true || started["turn"] == nil || startedTask["status"] != "active" {
 		t.Fatalf("manual start response = %#v", started)
+	}
+	wantPath := filepath.Join(filepath.Dir(root), ".aha2-worktrees", taskID)
+	wantBranch := "aha/" + taskID
+	if startedTask["id"] != taskID || startedTask["task_workspace_path"] != wantPath || startedTask["task_branch"] != wantBranch {
+		t.Fatalf("started task = %#v, want ID %q, path %q and branch %q", startedTask, taskID, wantPath, wantBranch)
+	}
+	if branch := gitHelper(t, wantPath, "branch", "--show-current"); branch != wantBranch {
+		t.Fatalf("checked-out branch = %q, want %q", branch, wantBranch)
+	}
+	wantScratch := filepath.Join(wantPath, ".aha2-context", taskID, "scratch", "main")
+	if scratch, err := workspacepkg.AgentScratchDir(workspace, wantPath, taskID, "main"); err != nil || scratch != wantScratch {
+		t.Fatalf("agent scratch = %q, want %q, err = %v", scratch, wantScratch, err)
 	}
 }
 

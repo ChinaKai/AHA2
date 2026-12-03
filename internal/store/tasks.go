@@ -24,6 +24,9 @@ func (s *Store) CreateTask(ctx context.Context, item domain.Task) error {
 		return err
 	}
 	item.Code = code
+	if item.ID == "" {
+		item.ID = domain.NewTaskID(code)
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO tasks(id,code,project_id,workspace_id,title,original_request,current_goal,status,target_branch,base_commit,task_branch,isolation,worktree_dir,task_workspace_path,runtime_config_snapshot_id,collaboration_mode,max_agents,knowledge_policy,skill_ids_json,agent_capabilities_json,mcp_server_ids_json,created_at,updated_at,completed_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -71,6 +74,9 @@ func (s *Store) CreateTaskWithSnapshot(ctx context.Context, snapshot domain.Runt
 		return domain.Task{}, err
 	}
 	item.Code = code
+	if item.ID == "" {
+		item.ID = domain.NewTaskID(code)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO tasks(id,code,project_id,workspace_id,title,original_request,current_goal,status,target_branch,base_commit,task_branch,isolation,worktree_dir,task_workspace_path,runtime_config_snapshot_id,collaboration_mode,max_agents,knowledge_policy,skill_ids_json,agent_capabilities_json,mcp_server_ids_json,created_at,updated_at,completed_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,

@@ -687,7 +687,7 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		read := s.knowledgeReadDecision(scope, project.ID)
 		allowUnavailableVault = project.KnowledgeState == domain.KnowledgeStateError || !read.Vault || read.Err != nil
 	}
-	skillIDs, err := s.validateTaskSkillIDs(ctx, strings.TrimSpace(input.ID), project.ID, input.SkillIDs, allowUnavailableVault)
+	skillIDs, err := s.validateTaskSkillIDs(ctx, input.ID, project.ID, input.SkillIDs, allowUnavailableVault)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -706,7 +706,7 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		currentGoal = input.Request
 	}
 	task := domain.Task{
-		ID:                      strings.TrimSpace(input.ID),
+		ID:                      input.ID,
 		ProjectID:               project.ID,
 		WorkspaceID:             workspace.ID,
 		Title:                   input.Title,
@@ -727,9 +727,6 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		MCPServerIDs:            mcpServerIDs,
 		CreatedAt:               now,
 		UpdatedAt:               now,
-	}
-	if task.ID == "" {
-		task.ID = domain.NewID("task")
 	}
 	if task.MaxAgents < 1 {
 		task.MaxAgents = 3
@@ -819,7 +816,7 @@ func (s *Service) validateTaskSkillIDs(ctx context.Context, taskID, projectID st
 	// project's skills even though project_pet itself has no vault space. Every
 	// other Task keeps the project-scoped rule, so neither a system project nor
 	// a caller-chosen id can use this as a permission bypass.
-	petTask := strings.TrimSpace(taskID) == petTaskID && strings.TrimSpace(projectID) == petProjectID
+	petTask := taskID == petTaskID && projectID == petProjectID
 	result := make([]string, 0, len(ids))
 	seen := map[string]bool{}
 	for _, id := range ids {

@@ -86,8 +86,13 @@ func TestWorkspaceViewerWorktreePathScope(t *testing.T) {
 	if !slices.Equal(check.Status, wantStatus) || !slices.Equal(check.Outside, wantOutside) {
 		t.Fatalf("status %v, outside %v", check.Status, check.Outside)
 	}
-	if got := viewerWorktreeTaskSlug("aha/"+slug, slug); got != slug {
-		t.Fatalf("task slug: %q", got)
+	for _, id := range []string{slug, "task_009_a3f81c", "task_1000_a3f81c"} {
+		if got := viewerWorktreeTaskSlug("aha/"+id, "custom-dir"); got != id {
+			t.Errorf("task slug from branch = %q, want %q", got, id)
+		}
+		if got := viewerWorktreeTaskSlug("custom-branch", id); got != id {
+			t.Errorf("task slug from directory = %q, want %q", got, id)
+		}
 	}
 	if got := viewerWorktreeTaskSlug("main", "topic"); got != "" {
 		t.Fatalf("unexpected task slug: %q", got)
