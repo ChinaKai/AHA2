@@ -1,6 +1,7 @@
 package app
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -9,40 +10,69 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-// TestPetMCPRuntimeCarriesAgentCapability pins the injection contract the pet
-// Task depends on: its MCP registration points at the loopback endpoint and
-// reads the Turn capability from AHA2_AGENT_API_TOKEN, the same variable the
-// Agent API uses. The endpoint now rejects anonymous calls, so a missing token
-// environment would break the pet's own read-only tools too.
-func TestPetMCPRuntimeCarriesAgentCapability(t *testing.T) {
+func TestPetMCPRuntimeEndpoint(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	capabilities := agentapi.NewCapabilities()
-	fixture.service.SetAgentAPI(capabilities, "http://127.0.0.1:8766")
-
-	servers, allowed := fixture.service.mcpRuntimeForTask(fixture.ctx,
-		domain.Task{ID: petTaskID}, "http://127.0.0.1:8766")
-	var pet backend.MCPServer
-	for _, server := range servers {
-		if server.Name == "aha2-pet" {
-			pet = server
-		}
-	}
-	if pet.Name == "" {
-		t.Fatalf("pet MCP missing from runtime: %#v", servers)
-	}
-	if pet.Transport != "http" || pet.URL != "http://127.0.0.1:8766/api/v1/pet/mcp" {
-		t.Fatalf("pet MCP endpoint=%#v", pet)
-	}
-	if pet.BearerTokenEnv != "AHA2_AGENT_API_TOKEN" {
-		t.Fatalf("pet MCP bearer env=%q, want AHA2_AGENT_API_TOKEN", pet.BearerTokenEnv)
-	}
-	foundAllowed := false
-	for _, name := range allowed {
-		if strings.HasPrefix(name, "mcp__aha2-pet__") {
-			foundAllowed = true
-		}
-	}
-	if !foundAllowed {
-		t.Fatalf("pet MCP tools missing from allowlist: %#v", allowed)
+	const path = "/api/v1/pet/mcp"
+	const tokenEnv = "AHA2_AGENT_API_TOKEN"
+	for _, tc := range []struct {
+		name, agentAPIURL, override string
+		capabilities                *agentapi.Capabilities
+		want                        backend.MCPServer
+	}{
+		{
+			name: "remote tunnel", agentAPIURL: " http://127.0.0.1:49152/ ", capabilities: capabilities,
+			want: backend.MCPServer{
+				URL: "http://127.0.0.1:49152" + path, URLFromEnv: "AHA2_AGENT_API_URL",
+				URLPath: path, BearerTokenEnv: tokenEnv,
+			},
+		},
+		{
+			name: "custom local port", agentAPIURL: "http://127.0.0.1:9766", capabilities: capabilities,
+			want: backend.MCPServer{
+				URL: "http://127.0.0.1:9766" + path, URLFromEnv: "AHA2_AGENT_API_URL",
+				URLPath: path, BearerTokenEnv: tokenEnv,
+			},
+		},
+		{
+			name: "explicit override", agentAPIURL: "http://127.0.0.1:49152",
+			override: " https://pet.example.test/custom-mcp ", capabilities: capabilities,
+			want: backend.MCPServer{URL: "https://pet.example.test/custom-mcp", BearerTokenEnv: tokenEnv},
+		},
+		{
+			name: "empty agent API URL", override: " ", capabilities: capabilities,
+			want: backend.MCPServer{URL: "http://127.0.0.1:8766" + path},
+		},
+		{
+			name: "without capabilities", agentAPIURL: "http://127.0.0.1:9766",
+			want: backend.MCPServer{
+				URL: "http://127.0.0.1:9766" + path, URLFromEnv: "AHA2_AGENT_API_URL", URLPath: path,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AHA2_PET_MCP_URL", tc.override)
+			fixture.service.SetAgentAPI(tc.capabilities, "http://127.0.0.1:8766")
+			servers, allowed := fixture.service.mcpRuntimeForTurn(fixture.ctx, domain.Task{ID: petTaskID}, "main", tc.agentAPIURL, "")
+			var pet backend.MCPServer
+			for _, server := range servers {
+				if server.Name == "aha2-pet" {
+					pet = server
+					break
+				}
+			}
+			want := tc.want
+			want.Name, want.Transport = "aha2-pet", "http"
+			if !reflect.DeepEqual(pet, want) {
+				t.Fatalf("pet MCP = %#v, want %#v", pet, want)
+			}
+			t.Logf("pet MCP = %#v", pet)
+			for _, name := range allowed {
+				if strings.HasPrefix(name, "mcp__aha2-pet__") {
+					return
+				}
+			}
+			t.Fatalf("pet MCP tools missing from allowlist: %#v", allowed)
+		})
 	}
 }

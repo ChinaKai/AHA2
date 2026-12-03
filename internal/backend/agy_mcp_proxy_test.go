@@ -19,12 +19,13 @@ import (
 
 func TestAgyMCPProxyScopesHTTPAndInjectsCredentials(t *testing.T) {
 	const rawToken = "synthetic-authorization"
+	const petPath = "/api/v1/pet/mcp"
 	var called atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		called.Add(1)
-		if req.URL.Path != "/registered" || req.URL.RawQuery != "" || req.Header.Get("Authorization") != "Bearer "+rawToken ||
+		if req.URL.Path != petPath || req.URL.RawQuery != "" || req.Header.Get("Authorization") != "Bearer "+rawToken ||
 			req.Header.Get("X-Test-Auth") != "synthetic-header" || req.Header.Get("Forwarded") != "" ||
-			req.Header.Get("X-Forwarded-For") != "" || req.Header.Get("Cookie") != "" ||
+			req.Header.Get("X-Forwarded-For") != "" || req.Header.Get("X-Real-IP") != "" || req.Header.Get("Cookie") != "" ||
 			req.Header.Get("Mcp-Session-Id") != "test-session" {
 			t.Error("proxy did not preserve the registered target, credentials and MCP headers")
 		}
@@ -41,10 +42,17 @@ func TestAgyMCPProxyScopesHTTPAndInjectsCredentials(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var exposedBase string
 	request := Request{
-		Environment: map[string]string{"AHA2_AGENT_API_URL": upstream.URL, "AHA2_AGENT_API_TOKEN": rawToken},
+		Runner:      &workspace.SSHRunner{},
+		Environment: map[string]string{"AHA2_AGENT_API_URL": upstream.URL + "/", "AHA2_AGENT_API_TOKEN": rawToken},
+		MCPProxyExpose: func(_ context.Context, listener string) (string, io.Closer, error) {
+			exposedBase = "http://" + listener
+			return exposedBase, io.NopCloser(strings.NewReader("")), nil
+		},
 		MCPServers: []MCPServer{{
-			Name: "core", Transport: "http", URLFromEnv: "AHA2_AGENT_API_URL", URLPath: "/registered",
+			Name: "aha2-pet", Transport: "http", URL: "http://127.0.0.1:1" + petPath,
+			URLFromEnv: "AHA2_AGENT_API_URL", URLPath: petPath,
 			BearerTokenEnv: "AHA2_AGENT_API_TOKEN",
 			Headers:        map[string]string{"X-Test-Auth": "synthetic-header", "Authorization": "stale"},
 		}},
@@ -56,9 +64,10 @@ func TestAgyMCPProxyScopesHTTPAndInjectsCredentials(t *testing.T) {
 	defer proxy.close()
 	registration := registrations[0].(*agyHTTPMCP)
 	address, err := url.Parse(registration.URL)
-	if err != nil || address.Hostname() != "127.0.0.1" || len(registration.Headers) != 0 ||
-		address.Path == "/registered" || address.RawQuery != "" {
-		t.Fatal("ACP did not receive a credential-free loopback registration")
+	if err != nil || registration.Name != "aha2-pet" || exposedBase == "" ||
+		!strings.HasPrefix(registration.URL, exposedBase+"/mcp/") || len(registration.Headers) != 0 ||
+		address.Path == petPath || address.RawQuery != "" {
+		t.Fatal("ACP did not receive a credential-free pet MCP registration at the exposed address")
 	}
 	processEnvironment := agyProcessEnvironment(request, true)
 	if processEnvironment["AHA2_AGENT_API_TOKEN"] != "" || processEnvironment["AHA2_AGENT_API_URL"] != "" {
@@ -81,6 +90,7 @@ func TestAgyMCPProxyScopesHTTPAndInjectsCredentials(t *testing.T) {
 		req.Header.Set("Cookie", "unwanted=cookie")
 		req.Header.Set("Forwarded", "for=192.0.2.1")
 		req.Header.Set("X-Forwarded-For", "192.0.2.1")
+		req.Header.Set("X-Real-IP", "192.0.2.1")
 		req.Header.Set("Mcp-Session-Id", "test-session")
 		response, err := client.Do(req)
 		if err != nil {
@@ -92,7 +102,7 @@ func TestAgyMCPProxyScopesHTTPAndInjectsCredentials(t *testing.T) {
 		method, path, host, origin string
 		want                       int
 	}{
-		{http.MethodPost, "/registered", "", "", http.StatusNotFound},
+		{http.MethodPost, petPath, "", "", http.StatusNotFound},
 		{http.MethodPost, address.Path + "?extra=1", "", "", http.StatusNotFound},
 		{http.MethodPost, address.Path + "/suffix", "", "", http.StatusNotFound},
 		{http.MethodPost, address.Path, "unknown.example", "", http.StatusNotFound},

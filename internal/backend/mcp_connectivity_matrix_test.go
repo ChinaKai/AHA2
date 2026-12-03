@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -13,56 +14,72 @@ import (
 // the Turn starts.
 var mcpConnectionModes = []struct {
 	name    string
+	baseURL string
 	reverse *workspace.ReverseForward
 }{
-	{name: "native"},
-	{name: "ssh stdio"},
-	{name: "reverse tunnel", reverse: &workspace.ReverseForward{
+	{name: "native", baseURL: "http://127.0.0.1:9766"},
+	{name: "ssh stdio", baseURL: "http://127.0.0.1:49152"},
+	{name: "reverse tunnel", baseURL: "http://127.0.0.1:8766", reverse: &workspace.ReverseForward{
 		Target: "127.0.0.1:8766", EnvName: "AHA2_AGENT_API_URL",
 	}},
 }
 
-func mcpMatrixServers() []MCPServer {
+func mcpMatrixHTTPServers(baseURL string) []MCPServer {
 	return []MCPServer{
 		{
 			Name: "aha2_channel", Transport: "http",
-			URL:            "http://127.0.0.1:8766/api/v1/agent/channel/mcp",
+			URL:            baseURL + "/api/v1/agent/channel/mcp",
 			URLFromEnv:     "AHA2_AGENT_API_URL",
 			URLPath:        "/api/v1/agent/channel/mcp",
 			BearerTokenEnv: "AHA2_AGENT_API_TOKEN",
 		},
 		{
-			Name: "mcp_local", Transport: "stdio", Command: "node",
-			Args: []string{"server.mjs"}, Env: map[string]string{"MODE": "test"},
+			Name: "aha2-pet", Transport: "http",
+			URL:            baseURL + "/api/v1/pet/mcp",
+			URLFromEnv:     "AHA2_AGENT_API_URL",
+			URLPath:        "/api/v1/pet/mcp",
+			BearerTokenEnv: "AHA2_AGENT_API_TOKEN",
 		},
 	}
 }
 
 // TestMCPConfigMatrixAcrossBackendsAndConnectionModes pins the address rule for
-// every backend x connection-mode pair. Claude and DSH resolve the AHA address
-// inside the workspace, so they keep the env placeholder under a reverse tunnel.
+// Claude, DSH and Codex in each connection mode. Claude and DSH resolve the AHA
+// address inside the workspace and keep the env placeholder under a reverse tunnel.
 // Codex renders config.toml literally and must drop an env-resolved server
 // rather than bake in an address the tunnel never exposes.
 func TestMCPConfigMatrixAcrossBackendsAndConnectionModes(t *testing.T) {
 	t.Parallel()
-	const channelURL = "http://127.0.0.1:8766/api/v1/agent/channel/mcp"
-	const channelPath = "/api/v1/agent/channel/mcp"
 	for _, mode := range mcpConnectionModes {
-		mode := mode
 		t.Run(mode.name, func(t *testing.T) {
 			t.Parallel()
-			servers := mcpMatrixServers()
+			httpServers := mcpMatrixHTTPServers(mode.baseURL)
+			servers := append(httpServers, MCPServer{
+				Name: "mcp_local", Transport: "stdio", Command: "node",
+				Args: []string{"server.mjs"}, Env: map[string]string{"MODE": "test"},
+			})
 
 			t.Run("claude", func(t *testing.T) {
 				config := claudeMCPConfig(servers)
-				if !strings.Contains(config, `"url":"${AHA2_AGENT_API_URL}`+channelPath+`"`) {
-					t.Fatalf("Claude lost the runtime URL placeholder: %s", config)
+				var rendered struct {
+					MCPServers map[string]struct {
+						URL     string
+						Command string
+						Headers map[string]string
+					}
 				}
-				if !strings.Contains(config, `"command":"node"`) {
+				if err := json.Unmarshal([]byte(config), &rendered); err != nil {
+					t.Fatal(err)
+				}
+				if rendered.MCPServers["mcp_local"].Command != "node" {
 					t.Fatalf("Claude lost the stdio server: %s", config)
 				}
-				if strings.Contains(config, channelURL) {
-					t.Fatalf("Claude baked in the configured address: %s", config)
+				for _, server := range httpServers {
+					entry := rendered.MCPServers[server.Name]
+					if entry.URL != "${AHA2_AGENT_API_URL}"+server.URLPath ||
+						entry.Headers["Authorization"] != "Bearer ${AHA2_AGENT_API_TOKEN}" {
+						t.Fatalf("Claude did not render the runtime URL and bearer for %s: %s", server.Name, config)
+					}
 				}
 			})
 
@@ -78,14 +95,16 @@ func TestMCPConfigMatrixAcrossBackendsAndConnectionModes(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !strings.Contains(patch, "url: !!js '`${process.env.AHA2_AGENT_API_URL}"+channelPath+"`'") {
-					t.Fatalf("DSH lost the runtime URL expression:\n%s", patch)
-				}
 				if !strings.Contains(patch, `command: "node"`) {
 					t.Fatalf("DSH lost the stdio server:\n%s", patch)
 				}
-				if strings.Contains(patch, channelURL) {
-					t.Fatalf("DSH baked in the configured address:\n%s", patch)
+				for _, server := range httpServers {
+					want := "serverName: " + server.Name + "\n" +
+						"        transport: streamable-http\n" +
+						"        url: !!js '`${process.env.AHA2_AGENT_API_URL}" + server.URLPath + "`'"
+					if !strings.Contains(patch, want) || strings.Contains(patch, server.URL) {
+						t.Fatalf("DSH did not render the runtime URL for %s:\n%s", server.Name, patch)
+					}
 				}
 			})
 
@@ -101,22 +120,32 @@ func TestMCPConfigMatrixAcrossBackendsAndConnectionModes(t *testing.T) {
 					if len(skipped) != 0 {
 						t.Fatalf("Codex skipped %v without a reverse tunnel", skipped)
 					}
-					if !strings.Contains(config, `url = "`+channelURL+`"`) {
-						t.Fatalf("Codex lost the reachable URL:\n%s", config)
+					for _, server := range httpServers {
+						table := "[mcp_servers." + strings.ReplaceAll(server.Name, "-", "_") + "]"
+						want := table + "\n" + `default_tools_approval_mode = "approve"` + "\n" +
+							`url = "` + server.URL + `"` + "\n" + `bearer_token_env_var = "AHA2_AGENT_API_TOKEN"`
+						if !strings.Contains(config, want) {
+							t.Fatalf("Codex lost the reachable URL for %s:\n%s", server.Name, config)
+						}
 					}
 					return
 				}
-				if len(skipped) != 1 || !strings.Contains(skipped[0], "aha2_channel") ||
-					!strings.Contains(skipped[0], "AHA2_AGENT_API_URL") {
-					t.Fatalf("skipped=%v, want the env-resolved channel server", skipped)
+				if len(skipped) != len(httpServers) {
+					t.Fatalf("skipped=%v, want both env-resolved servers", skipped)
 				}
-				if strings.Contains(config, channelURL) || strings.Contains(config, "mcp_servers.aha2_channel") {
-					t.Fatalf("Codex wrote an unreachable MCP URL:\n%s", config)
+				for i, server := range httpServers {
+					if !strings.Contains(skipped[i], server.Name) || !strings.Contains(skipped[i], "AHA2_AGENT_API_URL") {
+						t.Fatalf("skipped=%v, want a diagnostic entry for %s", skipped, server.Name)
+					}
+					if strings.Contains(config, server.URL) ||
+						strings.Contains(config, "mcp_servers."+strings.ReplaceAll(server.Name, "-", "_")) {
+						t.Fatalf("Codex wrote an unreachable MCP registration:\n%s", config)
+					}
 				}
 				event := codexMCPDiagnosticEvent(skipped)
 				message, _ := event.Data["message"].(string)
 				if event.Type != "agent_progress" || event.Data["diagnostic"] != "codex_mcp_address_unresolved" ||
-					!strings.Contains(message, "aha2_channel") {
+					!strings.Contains(message, "aha2_channel") || !strings.Contains(message, "aha2-pet") {
 					t.Fatalf("diagnostic event=%#v", event)
 				}
 			})
@@ -125,15 +154,15 @@ func TestMCPConfigMatrixAcrossBackendsAndConnectionModes(t *testing.T) {
 }
 
 // TestCodexKeepsLiteralMCPURLsUnderReverseTunnel makes sure the filter only
-// drops servers whose address is deferred to the environment. A user server or
-// the pet endpoint already has a concrete URL the workspace can dial.
+// drops servers whose address is deferred to the environment. User servers
+// and explicit pet URL overrides retain their configured addresses.
 func TestCodexKeepsLiteralMCPURLsUnderReverseTunnel(t *testing.T) {
 	t.Parallel()
 	kept, skipped := codexMCPServersForRequest(Request{
 		ReverseForward: &workspace.ReverseForward{Target: "127.0.0.1:8766", EnvName: "AHA2_AGENT_API_URL"},
 		MCPServers: []MCPServer{
 			{Name: "user_http", Transport: "http", URL: "http://127.0.0.1:9000/mcp"},
-			{Name: "aha2-pet", Transport: "http", URL: "http://127.0.0.1:8766/api/v1/pet/mcp"},
+			{Name: "aha2-pet", Transport: "http", URL: "https://pet.example.test/custom-mcp"},
 			{Name: "aha2_mail", Transport: "http", URL: "http://127.0.0.1:8766/api/v1/agent/mail/mcp",
 				URLFromEnv: "AHA2_AGENT_API_URL", URLPath: "/api/v1/agent/mail/mcp"},
 		},

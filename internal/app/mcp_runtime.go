@@ -38,6 +38,8 @@ const (
 	mailMCPName = "aha2_mail"
 	mailMCPPath = "/api/v1/agent/mail/mcp"
 
+	petMCPPath = "/api/v1/pet/mcp"
+
 	// coreMCPName is the model-facing namespace of the core Task API MCP. It is
 	// injected into every ordinary Turn with the same Turn capability as the
 	// HTTP Agent API. Write tools are only advertised to a writable Main Turn.
@@ -392,6 +394,7 @@ func (s *Service) knowledgeMCPInjected(ctx context.Context, task domain.Task, in
 // route mode has no automatic reply mirror, and a read-only Agent otherwise has
 // no way to answer the group.
 func (s *Service) mcpRuntimeForTask(ctx context.Context, task domain.Task, agentAPIURL string) ([]backend.MCPServer, []string) {
+	agentAPIURL = strings.TrimSpace(agentAPIURL)
 	ids := append([]string{}, task.MCPServerIDs...)
 	if task.ID == petTaskID {
 		found := false
@@ -434,12 +437,19 @@ func (s *Service) mcpRuntimeForTask(ctx context.Context, task domain.Task, agent
 					continue
 				}
 				if server.Builtin && server.ID == "mcp_pet" {
-					url := strings.TrimSpace(os.Getenv("AHA2_PET_MCP_URL"))
-					if url == "" {
-						url = "http://127.0.0.1:8766/api/v1/pet/mcp"
+					petServer := backend.MCPServer{
+						Name: "aha2-pet", Transport: "http",
+						URL: strings.TrimSpace(os.Getenv("AHA2_PET_MCP_URL")),
 					}
-					petServer := backend.MCPServer{Name: "aha2-pet", Transport: "http", URL: url}
-					if s.agentAPI != nil && strings.TrimSpace(agentAPIURL) != "" {
+					if petServer.URL == "" {
+						petServer.URL = "http://127.0.0.1:8766" + petMCPPath
+						if agentAPIURL != "" {
+							petServer.URL = strings.TrimRight(agentAPIURL, "/") + petMCPPath
+							petServer.URLFromEnv = "AHA2_AGENT_API_URL"
+							petServer.URLPath = petMCPPath
+						}
+					}
+					if s.agentAPI != nil && agentAPIURL != "" {
 						// The endpoint uses the same Turn capability as the Agent
 						// API to prove a mutating call comes from the pet Task.
 						petServer.BearerTokenEnv = "AHA2_AGENT_API_TOKEN"
@@ -489,7 +499,7 @@ func (s *Service) mcpRuntimeForTask(ctx context.Context, task domain.Task, agent
 			}
 		}
 	}
-	if agentAPIURL = strings.TrimSpace(agentAPIURL); agentAPIURL != "" {
+	if agentAPIURL != "" {
 		if routed, _ := s.store.HasActiveChannelTaskRoute(ctx, task.ID); routed {
 			servers = append(servers, channelMCPServer(agentAPIURL))
 			allowed = append(allowed,
