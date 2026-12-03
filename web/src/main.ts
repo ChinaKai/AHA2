@@ -4450,7 +4450,7 @@ function modelResultsHTML(): string {
   const modelPage = buildModelPage(visibleModels, state.modelPage, MODEL_PAGE_SIZE);
   const pageAllSelected = modelSelectionState(state.modelSelected, modelPage.pageIDs) === "all";
   const groups = modelPage.groups.map(modelGroupRowsHTML).join("");
-  const modelEmpty = state.models.length === 0 ? "选择 Provider 后添加模型。" : "没有匹配的模型。";
+  const modelEmpty = state.models.length === 0 ? "在对应供应商的行内点击「添加模型」。" : "没有匹配的模型。";
   const modelTotal = (state.modelSearch.trim() || state.modelProviderFilter)
     ? `匹配 ${visibleModels.length} / 共 ${state.models.length} 个`
     : `共 ${state.models.length} 个`;
@@ -4705,7 +4705,7 @@ function modelsView(): string {
         ${renderCodexAccounts(codexPage.items, paginationHTML("codex-accounts", codexPage))}
         <section class="panel"><div class="panel-head"><strong>${t("models.providers")}</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
       </div>
-      <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><div class="panel-head-actions"><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"><button data-dialog="model">${icon("plus")}添加模型</button></div></div><div id="model-results">${modelResultsHTML()}</div></section>
+      <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"></div><div id="model-results">${modelResultsHTML()}</div></section>
     </div>
     ${providerDialog()}<div id="model-add-slot"></div>${editModelDialog()}
   </section>`);
@@ -8070,10 +8070,6 @@ function bindCommon(): void {
     }
     if (button.dataset.dialog === "provider") {
       openProviderDialog(null);
-      return;
-    }
-    if (button.dataset.dialog === "model") {
-      openModelDialog();
       return;
     }
     if (button.dataset.dialog === "project") {

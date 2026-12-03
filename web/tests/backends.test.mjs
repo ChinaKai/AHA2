@@ -209,9 +209,7 @@ test("models page mounts the supported backends panel before the Models panel", 
   const app = await readFile(resolve(root, "build", "app.js"), "utf8");
   assert.match(app, /import \{[^}]*backendsPanelHTML[^}]*\} from "\.\/backends\.js\?v=/);
 
-  // Compare positions in the rendered models page markup, not just string
-  // presence: the backends panel must come before the Models list and its
-  // "add model" button so a long model list cannot push it out of view.
+  // The backends panel sits above the provider and model lists.
   const viewStart = app.indexOf("function modelsView()");
   // End at the function's own column-0 closing brace instead of the next
   // function's name, so reordering functions in main.ts cannot break this.
@@ -223,9 +221,9 @@ test("models page mounts the supported backends panel before the Models panel", 
 
   const panelAt = page.indexOf('id="supported-backends"');
   const modelsAt = page.indexOf('class="panel model-panel"');
-  const addModelAt = page.indexOf('data-dialog="model"');
   assert.ok(panelAt >= 0, "backends panel missing from rendered models page");
   assert.ok(modelsAt >= 0 && modelsAt > panelAt, "backends panel must render before the Models panel");
-  assert.ok(addModelAt >= 0 && addModelAt > panelAt, "backends panel must render before the add-model button");
   assert.ok(panelAt < page.indexOf('class="provider-layout"'), "backends panel must render above the provider/models layout");
+  assert.doesNotMatch(view, /data-dialog="model"/);
+  assert.match(view, /data-add-provider-models=/);
 });

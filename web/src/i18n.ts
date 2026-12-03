@@ -2726,7 +2726,7 @@ const legacyEnglish: Record<string, string> = {
   "运行要求": "Requires",
   "任意平台": "Any platform",
   "先添加 Provider（API Base URL + API Key）。": "Add a provider first (API Base URL + API Key).",
-  "选择 Provider 后添加模型。": "Select a provider, then add a model.",
+  "在对应供应商的行内点击「添加模型」。": "Click “Add model” in the corresponding provider row.",
   "常用供应商": "Common providers",
   "智谱 GLM": "Zhipu GLM",
   "Ollama 本地": "Local Ollama",

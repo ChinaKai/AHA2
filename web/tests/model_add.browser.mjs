@@ -23,9 +23,9 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 
 function fixture(language) {
   const providers = [
-    {id: "alpha", name: "Alpha", base_url: "https://alpha.example/v1", credential_configured: true},
+    {id: "alpha", name: "Alpha", base_url: "https://a.test/v1", credential_configured: true},
     {id: "beta", name: "Beta", base_url: "https://beta.example/v1", credential_configured: false},
-    {id: "gamma", name: "Gamma", base_url: "https://gamma.example/v1", credential_configured: true},
+    {id: "gamma", name: "Gamma Long Provider Name", base_url: "https://gamma-long-provider.example.test/openai/compatible/v1", credential_configured: true},
   ];
   const differentID = "stored-alpha-model-with-a-long-provider-wire-id-and-a-1m-marker[1m]";
   const models = [
@@ -107,8 +107,8 @@ const executablePath = process.env.AHA_BROWSER_EXECUTABLE;
 let browser;
 try {
   browser = await chromium.launch(executablePath ? {executablePath, args: ["--no-sandbox"]} : {});
-  for (const width of [1440, 350]) {
-    const page = await browser.newPage({viewport: {width, height: 900}, locale: "zh-CN"});
+  for (const viewport of [{width: 1440, height: 900}, {width: 390, height: 720}]) {
+    const page = await browser.newPage({viewport, locale: "zh-CN"});
     page.setDefaultTimeout(6000);
     const pageErrors = [];
     page.on("pageerror", error => pageErrors.push(error.message));
@@ -134,16 +134,29 @@ try {
     await assertFits(page.locator("html"));
     await assertFits(page.locator(".model-panel .table-wrap"));
 
+    const modelHeader = page.locator(".model-panel .panel-head");
+    assert.equal(await modelHeader.locator('[data-dialog="model"]').count(), 0);
+    const search = modelHeader.locator("#model-search");
+    await search.waitFor();
+    await assertFits(modelHeader);
+
+    const shortTitle = alpha.locator(".provider-filter");
+    const longTitle = page.locator('[data-provider-row="gamma"] .provider-filter');
+    for (const child of [".icon", "strong"]) {
+      const x = locator => locator.evaluate(element => element.getBoundingClientRect().x);
+      const [shortX, longX] = await Promise.all([x(shortTitle.locator(child)), x(longTitle.locator(child))]);
+      assert.ok(Math.abs(shortX - longX) <= 1, `${child} alignment at ${viewport.width}×${viewport.height}: ${shortX} vs ${longX}`);
+    }
+
     // Provider filter combines with search and toggles off. Row actions stay independent.
-    await alpha.locator(".provider-filter").click();
-    assert.equal(await alpha.locator(".provider-filter").getAttribute("aria-pressed"), "true");
+    await shortTitle.click();
+    assert.equal(await shortTitle.getAttribute("aria-pressed"), "true");
     assert.equal(await page.locator(".model-row").count(), 1);
-    const search = page.locator("#model-search");
     await search.focus();
     await search.pressSequentially("stored beta");
     await waitText("#model-results", "没有匹配的模型");
-    await alpha.locator(".provider-filter").click();
-    assert.equal(await alpha.locator(".provider-filter").getAttribute("aria-pressed"), "false");
+    await shortTitle.click();
+    assert.equal(await shortTitle.getAttribute("aria-pressed"), "false");
     await page.locator('[data-model-card="other"]').waitFor();
     await search.focus();
     await search.press("Control+a");
@@ -153,7 +166,7 @@ try {
     await alpha.locator("[data-add-provider-models]").click();
     await row("joint").waitFor();
     assert.equal(await page.inputValue("#model-provider"), "alpha");
-    assert.equal(await alpha.locator(".provider-filter").getAttribute("aria-pressed"), "false");
+    assert.equal(await shortTitle.getAttribute("aria-pressed"), "false");
     assert.equal(await page.locator("[data-add-backend]:checked").count(), 0);
     await assertFits(modelDialog);
     await choose("joint");
@@ -318,4 +331,4 @@ try {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));
 }
-console.log("Model and Provider browser flows passed at 1440px and 350px, with English headings checked");
+console.log("Model and Provider browser flows passed at 1440×900 and 390×720, with English headings checked");
