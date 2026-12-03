@@ -311,6 +311,11 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     target.auto_attach_effective = target.auto_attach;
     return json({ok: true, skill: target});
   }
+  if (path.endsWith("/manifest")) {
+    return decodeURIComponent(path).includes("vault-skill:global:demo")
+      ? json({content: "---\\nname: Demo Skill\\n---\\n# Raw SKILL.md"})
+      : json({error: "vault_skill_not_found"}, 404);
+  }
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["p1"], skills: SKILLS.map(item => ({...item}))});
   if (path === "/api/v1/knowledge") return json({knowledge: OLD_KNOWLEDGE, proposals: [], review_settings: {auto_approve: false}, has_more: false});
   if (path === "/api/v1/knowledge/libraries") return json({libraries: []});
@@ -1068,16 +1073,22 @@ try {
   const controls = await page.locator(".knowledge-vault").innerText();
   assert.doesNotMatch(controls, /新建|编辑|删除|移动|待审提案/);
 
-  // Ctrl/Cmd+K search with filters and highlight; clicking opens the document.
+  // The global palette owns Ctrl+K. Vault search uses / outside text inputs.
   await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  assert.equal(await page.locator("#kv-search").isVisible(), false);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("/");
   await page.waitForSelector("#kv-search", {state: "visible"});
+  await page.keyboard.type("/");
+  assert.equal(await page.inputValue("#kv-search"), "/");
   await page.fill("#kv-search", "构建");
   await page.waitForSelector(".kv-search-result");
   assert.equal(await page.locator(".kv-search-result mark").count() >= 1, true);
   await axe(page, "search-open");
   await page.keyboard.press("Escape");
   await page.waitForSelector("#kv-search", {state: "hidden"});
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("/");
   await page.waitForSelector("#kv-search", {state: "visible"});
   await page.waitForSelector(".kv-search-result");
   await page.selectOption("#kv-search-type", "practice");
@@ -1163,6 +1174,16 @@ try {
     {key: "vault-skill:project:p1:long-skill", auto: true, confirm: false},
   ]);
 
+  await demoCard.locator("[data-kv-skill-view]").click();
+  const manifest = page.locator(".kv-skill-manifest");
+  await manifest.locator("pre:visible").waitFor();
+  assert.match(await manifest.locator("pre").innerText(), /name: Demo Skill[\s\S]*# Raw SKILL.md/);
+  await page.keyboard.press("Escape");
+  await projectCard.locator("[data-kv-skill-view]").click();
+  await manifest.getByText("找不到 SKILL.md。").waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".kv-skill-card").getByText(/开启后/).count(), 0);
+
   // The skill card copy button also keeps focus while its notice appears and
   // expires; its live region is the same global banner.
   const skillCopy = demoCard.locator("[data-kv-copy]");
@@ -1200,7 +1221,7 @@ try {
       overflow: document.documentElement.scrollWidth - window.innerWidth,
     };
   });
-  assert.equal(skillLayout.footerIsLast, true, "the auto-attach status closes the card below its actions");
+  assert.equal(skillLayout.footerIsLast, false, "active skill cards have no repeated auto-attach explanation");
   assert.ok(skillLayout.footerTop > skillLayout.cardTop, "skill actions sit below the file count");
   assert.ok(skillLayout.actionsTop >= skillLayout.descriptionBottom - 1, "skill actions never squeeze the long title or description");
   assert.ok(skillLayout.rightGap >= 0 && skillLayout.rightGap <= 24, "skill actions are right-aligned inside the card padding");

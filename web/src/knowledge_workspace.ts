@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {t} from "./i18n.js";
 import {icon} from "./icons.js";
@@ -134,10 +135,7 @@ function selectedProject(projects: Project[]): Project | null {
 }
 
 function formatDate(value?: string): string {
-  if (!value) return "-";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString([], {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"});
+  return formatDateTime(value, "minute");
 }
 
 function projectEntries(context: KnowledgeWorkspaceContext, projectID: string): Knowledge[] {

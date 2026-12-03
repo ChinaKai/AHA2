@@ -361,3 +361,14 @@ export function renderMarkdown(value: unknown): string {
   const source = String(value ?? "").replace(/\r\n?/g, "\n");
   return renderBlocks(source.split("\n"));
 }
+
+export function markdownSummary(value?: string): string {
+  return (value || "")
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)/gm, "")
+    .replace(/^[ \t]*(?:`{3,}|~{3,}).*$/gm, "")
+    .replace(/!?\[([^\]]+)\](?:\([^\n]*?\)|\[[^\]]*\])/g, "$1")
+    .replace(/(\*{1,3}|_{1,3}|~~)(?=\S)([^\n]+?)(?<=\S)\1/g, "$2")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}

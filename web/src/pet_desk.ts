@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 // Pet workbench page renderers that only the workbench needs: the overview
 // (the desk and the pre-desk fallback), the "last 7 days" block and the
 // records tab. They load as a route chunk when the workbench opens, so the
@@ -981,10 +982,7 @@ function deskCopy(key: PetDeskCopyKey, values: Record<string, string> = {}): str
 
 // petDeskClock is HH:MM:SS in local time, the "updated at" stamp.
 export function petDeskClock(at: number): string {
-  const date = new Date(at);
-  if (!Number.isFinite(at) || Number.isNaN(date.getTime())) return "";
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return formatDateTime(at, "clock-seconds");
 }
 
 // paintPetDeskUpdated writes the status row's freshness note: when the data
@@ -1377,6 +1375,7 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
   const watches = new Map(options.watches?.map(row => [row.task_id, petWatchState(row)]));
   const counts = desk.progress_counts;
   const progress = deskList<PetDeskProgress>(desk.progress);
+  const progressIDs = new Set(progress.map(item => item.task_id));
   const total = deskTotal(desk.progress_total, progress.length);
   const attachedApprovalIDs = new Set<string>();
   for (const item of progress) {
@@ -1428,7 +1427,7 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
         ${progress.length ? progress.map(item => renderProgressTask(item, options, now, watches.get(item.task_id) ?? petWatchState(item))).join("") + deskTruncated(total, progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
       </div>
     </section>
-    ${renderOverviewWatchLists(options.watches || [], options)}
+    ${renderOverviewWatchLists((options.watches || []).filter(item => !progressIDs.has(item.task_id)), options)}
     <details class="pet-progress-footer" id="pet-progress-footer">
       <summary id="pet-progress-toggle">
         <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> <span class="pet-progress-summary-text">${side}</span></span>
@@ -1847,7 +1846,7 @@ export function renderPetApprovalHistory(items: PetApproval[], options: PetAppro
       petApprovalResolvedTime(item.resolved_at) !== undefined && minutes !== null ? petApprovalDurationText(minutes, translate) : "";
     const decision = item.decision_reason || (item.kind === "owner_decision" && item.status === "approved" ? item.resolution : undefined);
     return `<tr role="row" data-pet-record-approval-row>
-      ${mobileTableCell(heads[0], deskText(options.formatTime?.(item.created_at) ?? item.created_at))}
+      ${mobileTableCell(heads[0], deskText(options.formatTime?.(item.created_at) ?? formatDateTime(item.created_at)))}
       <th scope="row" role="rowheader"><button type="button" data-pet-approval-open="${escapeHTML(item.id)}">${deskText(item.title)}</button></th>
       ${mobileTableCell(heads[2], escapeHTML(petApprovalKindLabel(item.kind, translate)))}
       ${mobileTableCell(heads[3], item.risk ? `<span class="pet-record-tag" data-level="${escapeHTML(item.risk)}">${escapeHTML(petApprovalRiskLabel(item.risk, translate))}</span>` : "—")}

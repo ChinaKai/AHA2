@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {t} from "./i18n.js";
 import {renderMarkdown} from "./markdown.js";
@@ -18,10 +19,7 @@ function escapeHTML(value: unknown): string {
 }
 
 function messageTime(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (part: number) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return formatDateTime(value);
 }
 
 function renderAttachments(item: ConversationItem): string {

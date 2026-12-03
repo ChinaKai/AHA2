@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import {t} from "./i18n.js";
@@ -19,9 +20,7 @@ function accountIdentity(account: CodexAccount): string {
 
 function resetLabel(timestamp?: number): string {
   if (!timestamp) return "";
-  return new Date(timestamp * 1000).toLocaleString("zh-CN", {
-    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-  });
+  return formatDateTime(timestamp * 1000, "minute");
 }
 
 function quotaWindow(account: CodexAccount): CodexUsageWindow | undefined {
@@ -65,7 +64,7 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
     const subtitle = account.label && account.label !== displayName
       ? `<small>${escapeHTML(account.label)}</small>` : "";
     const updated = account.usage_updated_at
-      ? `，额度更新于 ${new Date(account.usage_updated_at).toLocaleString("zh-CN")}` : "";
+      ? `，额度更新于 ${formatDateTime(account.usage_updated_at)}` : "";
     return `<article class="codex-account-card">
       <div class="codex-account-head">
         <div class="item-title">${icon("model")}<div><strong>${escapeHTML(displayName)}</strong>${subtitle}</div></div>

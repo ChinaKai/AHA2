@@ -48,6 +48,55 @@ func (s *Server) getHardwareResource(writer http.ResponseWriter, request *http.R
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "resource": resource})
 }
 
+func (s *Server) testHardwareResource(writer http.ResponseWriter, request *http.Request) {
+	resource, err := s.store.HardwareResource(request.Context(), request.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(writer, http.StatusNotFound, "hardware_resource_not_found")
+		return
+	}
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "hardware_resource_failed")
+		return
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), 4*time.Second)
+	defer cancel()
+	checks := make(map[string]bool, 2)
+	if resource.Supports(domain.HardwareTransportSerial) {
+		checks["serial"] = false
+		if s.hardware != nil {
+			for _, port := range s.hardware.SerialPorts() {
+				if port.Device == resource.Serial.Device {
+					checks["serial"] = true
+					break
+				}
+			}
+		}
+	}
+	if resource.Supports(domain.HardwareTransportNetwork) {
+		if resource.Network.ADBUSB() {
+			checks["adb_usb"] = false
+			if list, err := s.listADBUSBDevices(ctx); err == nil {
+				for _, device := range list.Devices {
+					if device.Serial == resource.Network.ADBSerial && device.Selectable && device.State == "device" {
+						checks["adb_usb"] = true
+						break
+					}
+				}
+			}
+		} else if resource.Network.Port > 0 && resource.Network.Port <= 65535 {
+			address := net.JoinHostPort(resource.Network.Host, fmt.Sprint(resource.Network.Port))
+			connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+			checks["tcp"] = err == nil
+			if connection != nil {
+				_ = connection.Close()
+			}
+		}
+	}
+	// The probe neither resolves stored credentials nor opens a Task terminal.
+	// Return only outcomes, since dial and ADB errors may contain local details.
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "checks": checks})
+}
+
 func resourceFromPayload(
 	id string,
 	raw hardwareGroupPayload,

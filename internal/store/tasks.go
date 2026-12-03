@@ -349,9 +349,10 @@ func (s *Store) ListTasksAttentionPage(ctx context.Context, projectID string, cu
 
 // TaskFacetCounts holds the total number of Tasks behind each list filter.
 type TaskFacetCounts struct {
-	Status  map[string]int
-	Project map[string]int
-	Device  map[string]int
+	Status        map[string]int
+	Project       map[string]int
+	ActiveProject map[string]int
+	Device        map[string]int
 }
 
 // Device filter keys. They must stay identical to the Web client's
@@ -363,7 +364,7 @@ const (
 	TaskDeviceRemoteUnknown = "remote:unknown"
 )
 
-func taskDeviceFilterKey(readOnly bool, ownerDeviceID string) string {
+func TaskDeviceFilterKey(readOnly bool, ownerDeviceID string) string {
 	if !readOnly {
 		return TaskDeviceLocalKey
 	}
@@ -416,7 +417,15 @@ func (s *Store) queryWithIndexFallback(ctx context.Context, query, fallback stri
 // loaded page reports wrong numbers as soon as the list outgrows one page;
 // these totals always cover the whole set, remote mirrors included.
 func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
-	counts := TaskFacetCounts{Status: map[string]int{}, Project: map[string]int{}, Device: map[string]int{}}
+	counts := TaskFacetCounts{Status: map[string]int{}, Project: map[string]int{}, ActiveProject: map[string]int{}, Device: map[string]int{}}
+	add := func(project, status, device string, total int) {
+		counts.Status[status] += total
+		counts.Project[project] += total
+		counts.Device[device] += total
+		if status == string(domain.TaskActive) {
+			counts.ActiveProject[project] += total
+		}
+	}
 	local, err := s.db.QueryContext(ctx, `SELECT project_id,status,COUNT(*) FROM tasks GROUP BY project_id,status`)
 	if err != nil {
 		return counts, err
@@ -428,9 +437,7 @@ func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
 		if err := local.Scan(&projectID, &status, &total); err != nil {
 			return counts, err
 		}
-		counts.Status[status] += total
-		counts.Project[projectID] += total
-		counts.Device[TaskDeviceLocalKey] += total
+		add(projectID, status, TaskDeviceLocalKey, total)
 	}
 	if err := local.Err(); err != nil {
 		return counts, err
@@ -448,9 +455,7 @@ func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
 		if err := mirrors.Scan(&owner, &projectID, &status, &total); err != nil {
 			return counts, err
 		}
-		counts.Status[status.String] += total
-		counts.Project[projectID.String] += total
-		counts.Device[taskDeviceFilterKey(true, owner.String)] += total
+		add(projectID.String, status.String, TaskDeviceFilterKey(true, owner.String), total)
 	}
 	return counts, mirrors.Err()
 }

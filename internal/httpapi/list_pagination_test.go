@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,76 @@ func TestProjectListPaginationAndSummaryAPI(t *testing.T) {
 	}
 	if legacy["projects"].([]any)[0].(map[string]any)["repository_identity"] == "" {
 		t.Fatalf("legacy detail fields missing: %#v", legacy)
+	}
+}
+
+func TestProjectCountsAndTaskSearchBeyondFirstPage(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	old := createHardwareAPITask(t, database)
+	old.Title = "Old Regression 你好"
+	old.Status = domain.TaskActive
+	if err := database.UpdateTaskTitle(ctx, old.ID, old.Title, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	current, err := database.Task(ctx, old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != domain.TaskActive {
+		if err := database.UpdateTaskStatus(ctx, old.ID, current.Status, domain.TaskActive, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 56 {
+		newer := old
+		newer.ID = domain.NewID("task")
+		newer.Code = ""
+		newer.Title = "New task " + strconv.Itoa(i)
+		newer.Status = domain.TaskDraft
+		newer.CreatedAt = old.CreatedAt.Add(time.Duration(i+1) * time.Second)
+		if err := database.CreateTask(ctx, newer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(New(Config{Store: database, Auth: auth.NewService(database, "setup-test", time.Hour)}).Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	registerOwner(t, client, server.URL)
+	response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/projects?limit=1&view=summary", nil, "")
+	var projects struct {
+		Projects        []projectSummary `json:"projects"`
+		ActiveTaskCount int              `json:"active_task_count"`
+	}
+	decodeResponse(t, response, &projects)
+	if response.StatusCode != http.StatusOK || len(projects.Projects) != 1 ||
+		projects.Projects[0].TaskCount != 57 || projects.Projects[0].ActiveTaskCount != 1 || projects.ActiveTaskCount != 1 {
+		t.Fatalf("project counts status=%d data=%+v", response.StatusCode, projects)
+	}
+	for _, query := range []string{"hardware+REGRESSION", "hardware+" + current.Code, "%E4%BD%A0%E5%A5%BD"} {
+		response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/tasks?order=attention&limit=50&q="+query, nil, "")
+		var results struct {
+			Tasks []domain.Task `json:"tasks"`
+		}
+		decodeResponse(t, response, &results)
+		if response.StatusCode != http.StatusOK || len(results.Tasks) != 1 || results.Tasks[0].ID != old.ID {
+			t.Fatalf("search %s status=%d results=%d", query, response.StatusCode, len(results.Tasks))
+		}
+	}
+	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/tasks?order=attention&limit=1&q=hardware&search_status=active&search_project="+old.ProjectID+"&search_device=local", nil, "")
+	var filteredPayload struct {
+		Tasks   []domain.Task `json:"tasks"`
+		HasMore bool          `json:"has_more"`
+	}
+	decodeResponse(t, response, &filteredPayload)
+	if response.StatusCode != http.StatusOK || len(filteredPayload.Tasks) != 1 ||
+		filteredPayload.Tasks[0].ID != old.ID || filteredPayload.HasMore {
+		t.Fatalf("filtered search status=%d tasks=%d has_more=%t", response.StatusCode, len(filteredPayload.Tasks), filteredPayload.HasMore)
 	}
 }
 
@@ -281,7 +352,7 @@ func TestTaskListOrderCursorsDoNotCrossOrders(t *testing.T) {
 
 func TestSummaryViewsOmitHeavyDetailFields(t *testing.T) {
 	t.Parallel()
-	projectsJSON, err := json.Marshal(summarizeProjects([]domain.Project{{ID: "project-a", RepositoryIdentity: "large-repository-identity"}}))
+	projectsJSON, err := json.Marshal(summarizeProjects([]domain.Project{{ID: "project-a", RepositoryIdentity: "large-repository-identity"}}, store.TaskFacetCounts{}))
 	if err != nil {
 		t.Fatal(err)
 	}

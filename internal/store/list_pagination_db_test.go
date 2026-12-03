@@ -46,7 +46,7 @@ func TestListTasksPageWithCreationOrderIsCompleteAndDuplicateFree(t *testing.T) 
 		}
 	}
 
-	const total = 25
+	const total = 57
 	expected := map[string]bool{}
 	for i := 0; i < total; i++ {
 		id := "task-page-" + time.Duration(i).String()
@@ -92,6 +92,22 @@ func TestListTasksPageWithCreationOrderIsCompleteAndDuplicateFree(t *testing.T) 
 			t.Fatalf("%s appeared %d times across pages, want exactly once", id, seen[id])
 		}
 	}
+	assertProjectCounts := func(total, active int) {
+		t.Helper()
+		counts, err := database.TaskFacetCounts(ctx)
+		if err != nil || counts.Project[project.ID] != total || counts.ActiveProject[project.ID] != active {
+			t.Fatalf("project counts = %#v, err=%v; want %d tasks, %d active", counts, err, total, active)
+		}
+	}
+	assertProjectCounts(total, total)
+	if err := database.UpdateTaskStatus(ctx, "task-page-1ns", domain.TaskActive, domain.TaskCompleted, timeString(base), timeString(base)); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectCounts(total, total-1)
+	if err := database.DeleteTask(ctx, "task-page-2ns"); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectCounts(total-1, total-2)
 }
 
 // TestListTasksAttentionPageListsUnfinishedFirstAcrossPages walks the attention

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -193,6 +194,38 @@ func TestOwnerADBResourceFormsPairingAndUSBEnumeration(t *testing.T) {
 	if status != http.StatusCreated || !usb.Network.ADBUSB() || usb.Network.Host != "" || usb.Network.Port != 0 || usb.Network.ADBSerial != "SERIAL-A" {
 		t.Fatalf("usb create status=%d resource=%#v", status, usb.Network)
 	}
+	probe := func(resource domain.HardwareResource, key string, want bool) {
+		t.Helper()
+		response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/hardware-resources/"+resource.ID+"/test", nil, csrf)
+		var result struct {
+			Checks map[string]bool `json:"checks"`
+		}
+		decodeResponse(t, response, &result)
+		got, found := result.Checks[key]
+		if response.StatusCode != http.StatusOK || !found || got != want {
+			t.Fatalf("probe status=%d checks=%v, want %s=%v", response.StatusCode, result.Checks, key, want)
+		}
+	}
+	probe(usb, "adb_usb", true)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	status, raw, _ := create(map[string]any{"host": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port, "protocol": "raw"})
+	if status != http.StatusCreated {
+		t.Fatalf("raw create status=%d", status)
+	}
+	probe(raw, "tcp", true)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	probe(raw, "tcp", false)
+	response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/hardware-resources/"+usb.ID+"/test", nil, "")
+	response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("resource probe without CSRF status=%d", response.StatusCode)
+	}
 	status, tcp, _ := create(map[string]any{"host": "192.0.2.8", "protocol": "adb", "adb_connection": "tcp"})
 	if status != http.StatusCreated || !tcp.Network.ADBTCP() || tcp.Network.Port != 5555 || tcp.Network.Host != "192.0.2.8" {
 		t.Fatalf("tcp create status=%d resource=%#v", status, tcp.Network)
@@ -255,7 +288,7 @@ func TestOwnerADBResourceFormsPairingAndUSBEnumeration(t *testing.T) {
 	}
 
 	// USB enumeration is Owner-session only and needs CSRF.
-	response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/hardware/adb/usb-devices", map[string]any{}, csrf)
+	response = requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/hardware/adb/usb-devices", map[string]any{}, csrf)
 	var listed struct {
 		Devices    []hardware.ADBUSBDevice `json:"devices"`
 		OtherCount int                     `json:"other_count"`

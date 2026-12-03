@@ -190,6 +190,28 @@ func (s *Service) ListVaultSkills(ctx context.Context) ([]domain.Skill, error) {
 	return result, nil
 }
 
+// VaultSkillManifest resolves the catalog key before reading the entry file.
+func (s *Service) VaultSkillManifest(ctx context.Context, key string) (string, error) {
+	if s == nil || s.knowledgeVault == nil {
+		return "", knowledgevault.ErrDisabled
+	}
+	var content string
+	err := s.knowledgeVault.WithReader(func(reader *knowledgevault.Reader) error {
+		catalog, err := reader.Skills(ctx)
+		if err != nil {
+			return err
+		}
+		for _, skill := range catalog.Skills {
+			if skill.Key == key {
+				content, err = reader.SkillManifest(skill.RelativePath)
+				return err
+			}
+		}
+		return ErrVaultSkillNotFound
+	})
+	return content, err
+}
+
 // vaultSkillByKey resolves one stable vault key into the API shape. Legacy
 // skills-table ids are not aliases: after the cutover they are unavailable.
 func (s *Service) vaultSkillByKey(ctx context.Context, key string) (domain.Skill, error) {

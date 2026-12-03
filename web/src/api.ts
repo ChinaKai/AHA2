@@ -561,7 +561,7 @@ class APIClient {
     return this.request(`/api/v1/settings/sync/conflicts/${encodeURIComponent(id)}/resolve`, {method: "POST", body: JSON.stringify({action})});
   }
 
-  projects(options: {limit?: number; cursor?: string; summary?: boolean} = {}): Promise<{projects: Project[]; has_more?: boolean; next_cursor?: string}> {
+  projects(options: {limit?: number; cursor?: string; summary?: boolean} = {}): Promise<{projects: Project[]; active_task_count?: number; has_more?: boolean; next_cursor?: string}> {
     const query = new URLSearchParams();
     if (options.limit) query.set("limit", String(options.limit));
     if (options.cursor) query.set("cursor", options.cursor);
@@ -733,7 +733,10 @@ class APIClient {
   // order "attention" lists every non-completed Task before the completed ones,
   // newest first within each group. A cursor only continues the order that
   // minted it; the server answers invalid_cursor otherwise.
-  tasks(projectID = "", options: {limit?: number; cursor?: string; summary?: boolean; order?: "attention"} = {}): Promise<{
+  tasks(projectID = "", options: {
+    limit?: number; cursor?: string; summary?: boolean; order?: "attention"; search?: string;
+    searchProjects?: Iterable<string>; searchStatuses?: Iterable<string>; searchDevices?: Iterable<string>;
+  } = {}): Promise<{
     tasks: Task[];
     has_more?: boolean;
     next_cursor?: string;
@@ -747,6 +750,12 @@ class APIClient {
     if (options.cursor) query.set("cursor", options.cursor);
     if (options.summary) query.set("summary", "true");
     if (options.order) query.set("order", options.order);
+    if (options.search) {
+      query.set("q", options.search);
+      for (const value of options.searchProjects || []) query.append("search_project", value);
+      for (const value of options.searchStatuses || []) query.append("search_status", value);
+      for (const value of options.searchDevices || []) query.append("search_device", value);
+    }
     return this.request(`/api/v1/tasks${query.size ? `?${query}` : ""}`);
   }
 
@@ -990,6 +999,10 @@ class APIClient {
 
   hardwareResources(): Promise<{resources: HardwareResource[]}> {
     return this.request("/api/v1/hardware-resources");
+  }
+
+  testHardwareResource(id: string): Promise<{checks: Record<string, boolean>}> {
+    return this.request(`/api/v1/hardware-resources/${encodeURIComponent(id)}/test`, {method: "POST"});
   }
 
   createHardwareResource(payload: Record<string, unknown>): Promise<{resource: HardwareResource}> {
@@ -1322,6 +1335,10 @@ class APIClient {
   knowledgeVaultSkills(projectID = ""): Promise<KnowledgeVaultSkills> {
     const query = projectID ? `?project_id=${encodeURIComponent(projectID)}` : "";
     return this.request(`/api/v1/knowledge-vault/skills${query}`);
+  }
+
+  knowledgeVaultSkillManifest(key: string): Promise<{content: string}> {
+    return this.request(`/api/v1/knowledge-vault/skills/${encodeURIComponent(key)}/manifest`);
   }
 
   // Only the auto-attach preference is written; vault files and the legacy

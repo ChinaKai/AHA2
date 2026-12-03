@@ -2,7 +2,7 @@ import {api} from "./api.js";
 import {currentLocale, t} from "./i18n.js";
 import {icon} from "./icons.js";
 import {renderWorkspaceDetection} from "./ui_helpers.js";
-import type {Project, Task, Workspace} from "./types.js";
+import type {Project, Workspace} from "./types.js";
 
 interface WorkspaceEntry {
   escapeHTML: (value: string) => string;
@@ -46,7 +46,7 @@ const copy = {
   },
 };
 
-function label(key: keyof typeof copy["en-US"], values: Record<string, number> = {}): string {
+function label(key: keyof typeof copy["en-US"], values: Record<string, number | string> = {}): string {
   return copy[currentLocale()][key].replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? ""));
 }
 
@@ -114,11 +114,11 @@ export function showProjectWorkspaces(project: Project, workspaces: Workspace[],
   });
 }
 
-export function renderProjectList({projects, workspaces, tasks, knowledgeCount, isSystemProject, projectTypeLabel, header, form, pagination, ...entry}: WorkspaceEntry & {
+export function renderProjectList({projects, workspaces, activeTaskCount, knowledgeCount, isSystemProject, projectTypeLabel, header, form, pagination, ...entry}: WorkspaceEntry & {
   projects: Project[];
   workspaces: Workspace[];
-  tasks: Task[];
-  knowledgeCount: number;
+  activeTaskCount: number | undefined;
+  knowledgeCount: number | undefined;
   isSystemProject: (project: Project) => boolean;
   projectTypeLabel: (type?: string) => string;
   header: string;
@@ -128,20 +128,19 @@ export function renderProjectList({projects, workspaces, tasks, knowledgeCount, 
   const {escapeHTML} = entry;
   const rows = projects.map(project => {
     const projectWorkspaces = workspaces.filter(item => item.project_id === project.id);
-    const projectTasks = tasks.filter(item => item.project_id === project.id);
     const archived = project.channel_retired === true;
     const system = isSystemProject(project);
     return `<article class="list-row project-row" data-project="${escapeHTML(project.id)}">
       <div class="item-title"><span class="square-icon">${icon("projects")}</span><div><strong>${escapeHTML(project.name)}</strong><small>${projectTypeLabel(project.project_type)}${archived ? " · 渠道归档" : ""}</small></div><span class="row-actions">${projectWorkspaceAction(project, projectWorkspaces, entry)}${system ? `<span class="status warn">系统托管</span>` : ""}${archived ? `<span class="status warn">已归档</span><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button danger project-del" title="永久删除归档">${icon("close")}</button>` : system ? "" : `<button type="button" data-edit-project="${escapeHTML(project.id)}" class="icon-button" title="编辑项目">${icon("edit")}</button><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button project-del" title="删除项目">${icon("close")}</button>`}</span></div>
       <div class="chips">${projectWorkspaces.map(item => `<span>${item.locality === "remote" ? icon("server") : icon("monitor")}${escapeHTML([item.name, projectWorkspaceStatus(item), item.health === "error" ? label("health.error") : ""].filter(Boolean).join(" · "))}</span>`).join("") || "<span>暂无 Workspace</span>"}</div>
-      <div><strong>${projectTasks.length}</strong><small>任务</small></div>
+      <div class="project-task-count"><strong>${project.task_count ?? "—"}</strong><small>任务 · ${label("activeTasks", {count: project.active_task_count ?? "—"})}</small></div>
       <div><strong>${projectWorkspaces.filter(item => item.health === "ready").length}/${projectWorkspaces.length}</strong><small>Workspace Ready</small></div>
     </article>`;
   }).join("");
   return `<section class="page">
     ${header}
     <div data-onboarding-host></div>
-    <div class="metrics"><div><small>项目</small><strong>${projects.length}</strong></div><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><small>活动任务</small><strong>${tasks.filter(item => item.status === "active").length}</strong></div><div><small>知识</small><strong>${knowledgeCount}</strong></div></div>
+    <div class="metrics"><div><small>项目</small><strong>${projects.length}</strong></div><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><small>活动任务</small><strong>${activeTaskCount ?? "—"}</strong></div><div title="${escapeHTML(t("projects.knowledgeCountHint"))}"><small>知识</small><strong data-project-knowledge-count>${knowledgeCount ?? "—"}</strong></div></div>
     <div class="panel"><div class="panel-head"><strong>所有项目</strong><button id="refresh">${icon("refresh")}刷新</button></div>${rows || `<div class="empty">创建第一个项目，随后点开配置 Workspace。</div>`}${pagination}</div>
     ${form}
     <dialog id="project-workspace-dialog" aria-labelledby="project-workspace-title">

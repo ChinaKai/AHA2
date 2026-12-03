@@ -196,12 +196,12 @@ export function runtimeFieldsHTML(
   return `<div class="two runtime-picker${runtimeClass}">
     <label>Backend<select name="backend" id="${prefix}-backend" required>${backends.map(item => option(item, backendLabel(item), item === backend)).join("")}</select></label>
     <label id="${prefix}-model-source-field">模型使用方式<select name="model_source" id="${prefix}-model-source" ${existingSelection && source === "claude_native" ? 'data-initial-official="true"' : ""} required>${backend === "claude"
-      ? `${option("env", "Env Provider", source === "env")}${option("claude_native", "Official", source === "claude_native")}`
+      ? `${option("env", "Provider", source === "env")}${option("claude_native", "Official", source === "claude_native")}`
       : backend === "codex"
-        ? `${option("env", "Env", source === "env")}${option("official", "Official", source === "official")}`
-        : agy ? option("agy_native", "agy Official", true) : option("env", "Env Provider", true)}</select></label>
+        ? `${option("env", "Provider", source === "env")}${option("official", "Official", source === "official")}`
+        : agy ? option("agy_native", "agy Official", true) : option("env", "Provider", true)}</select></label>
   </div>
-  <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Env 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
+  <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Provider 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
   <div id="${prefix}-official-fields" class="two runtime-picker${runtimeClass}" ${official ? "" : "hidden"}>
     <label>Codex 账号<select name="codex_account_id" id="${prefix}-codex-account" required>${accounts.map(account => option(account.id, accountName(account), account.id === accountID)).join("")}</select></label>
     <label>官方模型<select name="wire_model" id="${prefix}-wire-model" required>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
@@ -217,7 +217,7 @@ export function runtimeFieldsHTML(
   <div id="${prefix}-codex-stream-settings" class="two runtime-picker${runtimeClass}" ${backend === "codex" ? "" : "hidden"}>
     <label>SSE 无数据超时（秒）<input name="stream_idle_timeout_seconds" type="number" min="30" max="1800" step="1" value="${Math.round(streamIdleTimeoutMS / 1000)}" required></label>
     <label>流中断重试次数<input name="stream_max_retries" type="number" min="1" max="10" step="1" value="${streamMaxRetries}" required></label>
-    <div class="field-help" id="${prefix}-codex-stream-official-help" hidden>Codex 官方账号使用 CLI 默认的流超时与重试参数；两项设置仅适用于自定义 Env Provider。</div>
+    <div class="field-help" id="${prefix}-codex-stream-official-help" hidden>Codex 官方账号使用 CLI 默认的流超时与重试参数；两项设置仅适用于自定义 Provider。</div>
   </div>
   ${options.fastMode === "external" ? "" : fastModeFieldHTML(prefix, Boolean(selection.fast_mode), backend, className)}`;
 }
@@ -257,10 +257,10 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   const expectedSourceValues = supportsOfficial ? "env,official" : supportsNative ? "env,claude_native" : agy ? "agy_native" : "env";
   const currentSourceValues = [...sourceSelect.options].map(item => item.value).join(",");
   const desiredOptions = supportsOfficial
-    ? `${option("env", "Env", sourceSelect.value === "env")}${option("official", "Official", sourceSelect.value === "official")}`
+    ? `${option("env", "Provider", sourceSelect.value === "env")}${option("official", "Official", sourceSelect.value === "official")}`
     : supportsNative
-      ? `${option("env", "Env Provider", sourceSelect.value === "env")}${option("claude_native", "Official", sourceSelect.value === "claude_native")}`
-      : agy ? option("agy_native", "agy Official", true) : option("env", "Env", true);
+      ? `${option("env", "Provider", sourceSelect.value === "env")}${option("claude_native", "Official", sourceSelect.value === "claude_native")}`
+      : agy ? option("agy_native", "agy Official", true) : option("env", "Provider", true);
   if (currentSourceValues !== expectedSourceValues) {
     const current = sourceSelect.value;
     sourceSelect.innerHTML = desiredOptions;
@@ -323,7 +323,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
     const available = models.filter(model => model.source !== "official" && model.source !== "claude_native" && model.backend === backend);
     modelSelect.innerHTML = available.length
       ? envModelOptions(available, previousModel)
-      : `<option value="">${backend ? "该 Backend 下暂无 Env 模型" : "请先选择 Backend"}</option>`;
+      : `<option value="">${backend ? "该 Backend 下暂无 Provider 模型" : "请先选择 Backend"}</option>`;
     if (!available.some(model => model.id === previousModel)) modelSelect.value = available[0]?.id || "";
   }
 

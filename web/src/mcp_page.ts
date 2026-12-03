@@ -1,5 +1,6 @@
+import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
-import {formatLocaleDateTime, t} from "./i18n.js";
+import {t} from "./i18n.js";
 import {icon} from "./icons.js";
 import type {MCPServer} from "./types.js";
 
@@ -196,7 +197,7 @@ function mcpDeleteDialogHTML(): string {
 export function renderMCPDetail(server: MCPServer): string {
   const address = connectionAddress(server);
   const health = server.health || "unknown";
-  const checkedAt = server.last_checked_at ? formatLocaleDateTime(server.last_checked_at) : t("mcp.detail.neverChecked");
+  const checkedAt = server.last_checked_at ? formatDateTime(server.last_checked_at) : t("mcp.detail.neverChecked");
   const disabled = new Set(server.disabled_tools || []);
   const tools = (server.tools || []).map(tool => server.builtin
     ? `<li><div class="mcp-tool-row"><span><strong>${escapeHTML(tool.name)}</strong><small>${escapeHTML(tool.description || "")}</small></span></div></li>`

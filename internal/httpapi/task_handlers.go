@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,9 +33,26 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	projectID := request.URL.Query().Get("project_id")
+	query := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("q")))
 	mirrors, _ := s.store.RemoteTaskMirrors(request.Context(), projectID)
 	var page listPage[domain.Task]
-	if order == taskOrderAttention && options.Paged && len(mirrors) == 0 {
+	if query != "" {
+		items, searchErr := s.searchTasks(request.Context(), projectID, query, request.URL.Query(), mirrors)
+		if searchErr != nil {
+			writeError(writer, http.StatusInternalServerError, "list_tasks_failed")
+			return
+		}
+		var pageErr error
+		if order == taskOrderAttention {
+			page, pageErr = paginateTasksByAttention(items, options)
+		} else {
+			page, pageErr = paginateByUpdated(items, "tasks", options, func(item domain.Task) (time.Time, string) { return item.CreatedAt, item.ID })
+		}
+		if pageErr != nil {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_cursor", "message": pageErr.Error()})
+			return
+		}
+	} else if order == taskOrderAttention && options.Paged && len(mirrors) == 0 {
 		cursorRank, cursorAt, cursorID, cursorErr := taskAttentionCursorPosition(options)
 		if cursorErr != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_cursor", "message": cursorErr.Error()})
@@ -106,6 +125,40 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 		response["counts"] = map[string]any{"status": counts.Status, "project": counts.Project, "device": counts.Device}
 	}
 	writeJSON(writer, http.StatusOK, response)
+}
+
+func (s *Server) searchTasks(ctx context.Context, projectID, query string, filters url.Values, mirrors []store.RemoteTaskMirror) ([]domain.Task, error) {
+	tasks, err := s.store.ListTasks(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	projects, err := s.store.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(projects))
+	for _, project := range projects {
+		names[project.ID] = project.Name
+	}
+	for _, mirror := range mirrors {
+		tasks = append(tasks, mirror.Task)
+	}
+	terms := strings.Fields(query)
+	selectedProjects, statuses, devices := filters["search_project"], filters["search_status"], filters["search_device"]
+	return slices.DeleteFunc(tasks, func(task domain.Task) bool {
+		if len(selectedProjects) > 0 && !slices.Contains(selectedProjects, task.ProjectID) ||
+			len(statuses) > 0 && !slices.Contains(statuses, string(task.Status)) ||
+			len(devices) > 0 && !slices.Contains(devices, store.TaskDeviceFilterKey(task.ReadOnly, task.OwnerDeviceID)) {
+			return true
+		}
+		fields := strings.ToLower(strings.Join([]string{task.Code, task.Title, names[task.ProjectID], task.ProjectID}, " "))
+		for _, term := range terms {
+			if !strings.Contains(fields, term) {
+				return true
+			}
+		}
+		return false
+	}), nil
 }
 
 func (s *Server) listTaskCloneSources(writer http.ResponseWriter, request *http.Request) {

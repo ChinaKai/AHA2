@@ -3,6 +3,7 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -244,6 +245,20 @@ func (s *Server) knowledgeVaultSkills(writer http.ResponseWriter, request *http.
 		"runtime_read": catalog.RuntimeRead, "bound_project_ids": catalog.BoundProjectIDs,
 		"skills": catalog.Skills,
 	})
+}
+
+func (s *Server) knowledgeVaultSkillManifest(writer http.ResponseWriter, request *http.Request) {
+	content, err := s.app.VaultSkillManifest(request.Context(), request.PathValue("key"))
+	switch {
+	case errors.Is(err, knowledgevault.ErrDisabled):
+		writeKnowledgeVaultDisabled(writer)
+	case errors.Is(err, app.ErrVaultSkillNotFound), errors.Is(err, os.ErrNotExist), errors.Is(err, knowledgevault.ErrSkillPackageNotFound):
+		writeError(writer, http.StatusNotFound, "vault_skill_not_found")
+	case err != nil:
+		writeError(writer, http.StatusInternalServerError, "vault_skill_read_failed")
+	default:
+		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "content": content})
+	}
 }
 
 // updateKnowledgeVaultSkillAutoAttach persists only the owner preference. It

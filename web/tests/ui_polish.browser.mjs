@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import {readFile} from "node:fs/promises";
+import {resolve} from "node:path";
+import {pathToFileURL} from "node:url";
+
+const root = resolve(import.meta.dirname, "../..");
+const tools = process.env.AHA_WEB_VALIDATION || resolve(root, ".tools/web-validation");
+const {chromium} = await import(pathToFileURL(process.env.AHA_PLAYWRIGHT_MODULE || resolve(tools, "node_modules/playwright/index.mjs")));
+const build = resolve(root, "web/build");
+const at = "2026-12-02T01:57:52.0938287Z";
+const projects = [
+  {id: "p1", name: "First project", project_type: "folder", task_count: 81, active_task_count: 13},
+  {id: "p2", name: "Older project", project_type: "folder", task_count: 17, active_task_count: 2},
+];
+const searchTask = {id: "old", code: "task-70", title: "Hardware report", status: "active", project_id: "p2", workspace_id: "w1",
+  created_at: at, current_goal: "## Bringup\n**Ready** with `UART` and [logs](https://example.test/logs)"};
+const initialTask = {...searchTask, id: "new", code: "task-100", title: "Initial page task", project_id: "p1", workspace_id: "w0", current_goal: ""};
+const workspace = {name: "Local", root_path: "/tmp/ws", locality: "local", transport: "native", health: "ready",
+  capabilities: {codex: {status: "ready"}}};
+const hardware = [
+  {id: "kit", description: "Control board", mode: "network", access: "read_only",
+    network: {protocol: "ssh", host: "fixture.test", port: 22}, notes: "bench two"},
+  {id: "uart", description: "Serial adapter", mode: "serial", access: "read_only", serial: {device: "/dev/ttyUSB0"}},
+];
+const channel = {id: "channel-1", name: "Fixture channel", provider_key: "feishu", status: "ready", owner_bound: true,
+  config: {channel_permission_ids: ["group_message_read"], runtime_feishu_non_mention_bot_topic_at: at}};
+const body = (response, value, status = 200) => response.writeHead(status, {"Content-Type": "application/json"}).end(JSON.stringify(value));
+const requests = [];
+const server = createServer(async (request, response) => {
+  try {
+    const url = new URL(request.url, "http://localhost");
+    const path = url.pathname;
+    if (path === "/") return response.end(await readFile(resolve(build, "index.html")));
+    if (!path.startsWith("/api/v1/")) {
+      if (path.endsWith(".js")) response.setHeader("Content-Type", "text/javascript");
+      if (path.endsWith(".css")) response.setHeader("Content-Type", "text/css");
+      return response.end(await readFile(resolve(build, "." + path)));
+    }
+    if (path === "/api/v1/auth/status") return body(response, {authenticated: true, csrf_token: "fixture", owner: {username: "owner"}});
+    if (path === "/api/v1/settings/general") return body(response, {general: {language: "en-US"}});
+    if (path === "/api/v1/assistant") return body(response, {assistant: {character: "none", enabled: false}, messages: []});
+    if (path === "/api/v1/system") return body(response, {system: {web_version: "fixture", started_at: at}});
+    if (path === "/api/v1/projects") return body(response, {projects: url.searchParams.has("limit") ? projects.slice(0, 1) : projects,
+      active_task_count: 15, has_more: url.searchParams.has("limit"), next_cursor: "cursor"});
+    if (path === "/api/v1/workspaces") return body(response, {workspaces: [{...workspace, id: "w0", project_id: "p1"}, {...workspace, id: "w1", project_id: "p2"}]});
+    if (path === "/api/v1/tasks" && request.method === "POST") {
+      let data = "";
+      for await (const chunk of request) data += chunk;
+      requests.push(JSON.parse(data));
+      return body(response, {task: {...searchTask, status: "draft"}}, 201);
+    }
+    if (path === "/api/v1/tasks") {
+      const query = url.searchParams.get("q");
+      return body(response, {tasks: query ? [searchTask] : [initialTask], counts: {status: {active: 15}, project: {p1: 81, p2: 17}, device: {local: 98}}});
+    }
+    if (path === "/api/v1/tasks/old") return body(response, {task: {...searchTask, status: "draft"}, agents: [], rounds: [], turns: []});
+    if (path === "/api/v1/models") return body(response, {models: [{id: "model", display_name: "Fixture", backend: "codex", source: "provider", wire_model: "fixture"}]});
+    if (path === "/api/v1/knowledge-vault/libraries") return body(response, {enabled: true, index_ready: true, libraries: [
+      {id: "global", kind: "global", count: 7}, {id: "project:p1", kind: "project", count: 11}, {id: "archive", kind: "archive", count: 99},
+    ]});
+    if (path === "/api/v1/hardware-resources") return body(response, {resources: hardware});
+    if (path === "/api/v1/hardware-resources/kit/test") return body(response, {checks: {tcp: true}});
+    if (path === "/api/v1/hardware-resources/uart/test") return body(response, {checks: {serial: false}});
+    if (path === "/api/v1/channel-instances") return body(response, {instances: [channel]});
+    if (path === "/api/v1/channel-providers") return body(response, {plugins: []});
+    return body(response, {ok: true});
+  } catch {
+    response.writeHead(404).end();
+  }
+});
+
+await new Promise(done => server.listen(0, "127.0.0.1", done));
+const base = "http://127.0.0.1:" + server.address().port;
+const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
+try {
+  for (const viewport of [{width: 1280, height: 900}, {width: 390, height: 640}]) {
+    const page = await browser.newPage({viewport, timezoneId: "America/Los_Angeles"});
+    page.setDefaultTimeout(6000);
+    const noOverflow = async (selector) => {
+      assert.ok(await page.locator(selector).evaluate(element => element.scrollWidth <= element.clientWidth + 1), selector);
+    };
+    let navigation = 0;
+    const goto = view => page.goto(base + "/?regression=" + (++navigation) + "#" + view);
+    await goto("projects");
+    await page.waitForFunction(() => document.querySelector("[data-project-knowledge-count]")?.textContent === "18");
+    assert.match(await page.locator('[data-project="p1"]').innerText(), /81[\s\S]*13/);
+    await noOverflow(".page");
+    await goto("tasks");
+    const search = page.locator("#task-list-search");
+    await search.fill("task-70 older");
+    await page.locator('[data-task="old"]').waitFor();
+    assert.equal(await page.locator('[data-task="old"] .task-goal').innerText(), "Bringup Ready with UART and logs");
+    assert.equal(await page.locator('[data-task="new"]').count(), 0);
+    await page.locator('[data-task-filter="status"] summary').click();
+    await page.locator('[data-task-filter-option="status"][value="open"]').uncheck();
+    await page.locator('[data-task="old"]').waitFor({state: "detached"});
+    await page.locator('[data-task-filter-option="status"][value="open"]').check();
+    await page.locator('[data-task="old"]').waitFor();
+    await search.fill("");
+    await page.locator('[data-task="new"]').waitFor();
+    await page.locator('[data-dialog="task"]').click();
+    const dialog = page.locator("#task-dialog[open]");
+    await dialog.waitFor();
+    assert.equal(await page.inputValue("#task-project"), "p1");
+    assert.match(await dialog.innerText(), /Provider model/);
+    assert.doesNotMatch(await dialog.innerText(), /Env Provider|Env model/);
+    await noOverflow("#task-dialog");
+    assert.equal(await dialog.evaluate(el => getComputedStyle(el).overflowY), "hidden");
+    assert.equal(await dialog.locator(".dialog-body").evaluate(el => getComputedStyle(el).overflowY), "auto");
+    assert.ok(await dialog.locator(".dialog-actions").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+    await page.selectOption("#task-project", "p2");
+    await dialog.locator('input[name="title"]').fill("Remember this project");
+    await dialog.locator('textarea[name="request"]').fill("Verify saved project");
+    await dialog.locator('button[value="manual"]').click();
+    await page.waitForFunction(() => localStorage.getItem("aha2.recentTaskProject") === "p2");
+    assert.equal(requests.at(-1).project_id, "p2");
+    await goto("tasks");
+    await page.locator('[data-dialog="task"]').click();
+    await dialog.waitFor();
+    assert.equal(await page.inputValue("#task-project"), "p2");
+
+    await goto("channels");
+    const actions = page.locator(".channel-instance-actions");
+    await actions.waitFor();
+    assert.ok(await actions.locator("[data-channel-conversations-open]").evaluate(button => button.classList.contains("primary")));
+    assert.ok(await actions.locator("[data-channel-onboard]").evaluate(button => !button.classList.contains("primary")));
+    const hint = await page.locator(".channel-instance-hint").last().innerText();
+    assert.match(hint, /2026-12-01 17:57:52/);
+    await noOverflow(".channel-instance-card");
+
+    await goto("resources?tab=hardware");
+    await page.locator('[data-hardware-resource="kit"]').waitFor();
+    await page.fill("#hardware-resource-search", "fixture bench");
+    assert.equal(await page.locator(".hardware-resource-row:visible").count(), 1);
+    await page.selectOption("#hardware-resource-protocol", "serial");
+    await page.locator("[data-hardware-no-match]").waitFor();
+    await page.fill("#hardware-resource-search", "");
+    await page.locator('[data-hardware-resource-test="uart"]').click();
+    await page.getByText("Serial port not detected").waitFor().catch(async error => {
+      throw new Error(await page.locator('[data-hardware-resource="uart"]').innerText(), {cause: error});
+    });
+    await page.selectOption("#hardware-resource-protocol", "ssh");
+    await page.locator('[data-hardware-resource-test="kit"]').click();
+    await page.getByText("TCP port reachable (login unverified)").waitFor();
+    await noOverflow(".hardware-resource-row:visible");
+
+    await goto("advanced");
+    await page.locator("#ui-scale-setting").waitFor();
+    const alignment = await page.evaluate(() => {
+      const rect = id => document.getElementById(id).getBoundingClientRect();
+      const language = rect("language-setting");
+      const scale = rect("ui-scale-setting");
+      return [Math.abs(language.left - scale.left), Math.abs(language.width - scale.width)];
+    });
+    assert.ok(alignment.every(delta => delta <= 1), alignment.join(", "));
+    const svg = view => page.locator('.advanced-tool-card [data-view="' + view + '"]').locator("..").locator("svg").innerHTML();
+    assert.notEqual(await svg("prompts"), await svg("mcp"));
+    await noOverflow(".advanced-settings-page");
+    await page.close();
+  }
+  console.log("Web UI polish passed on desktop and narrow Chromium viewports");
+} finally {
+  await browser.close();
+  server.close();
+}

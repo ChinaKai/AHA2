@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {browserNames, installedBrowsers, displayLabel} from "./browser_kinds.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
@@ -62,9 +63,8 @@ function stateClass(state: string): string {
 function lastUsedLabel(profile: BrowserProfile): string {
   const value = profile.last_used_at || profile.session?.last_used_at;
   if (!value) return "尚未使用";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime()) || date.getFullYear() < 2000) return "尚未使用";
-  return `最近使用 ${date.toLocaleString()}`;
+  const time = formatDateTime(value);
+  return time ? `最近使用 ${time}` : "";
 }
 
 export function renderBrowserHostBanner(host: BrowserHostView | null, loading = false): string {

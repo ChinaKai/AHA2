@@ -322,15 +322,16 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .panel { overflow: hidden; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-xs); }
 .panel.spaced { margin-top: 16px; }
 .account-security-panel, .recovery-note { width: min(640px,100%); }
-.language-settings-panel { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 10px 18px; width: min(900px,100%); margin-bottom: 16px; padding: 14px 16px; }
+.language-settings-panel { display: grid; gap: 12px; width: min(900px,100%); margin-bottom: 16px; padding: 14px 16px; }
 .language-settings-copy { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .language-settings-copy > .icon { flex: 0 0 auto; color: var(--muted); }
 .language-settings-copy strong, .language-settings-copy small { display: block; }
 .language-settings-copy small { margin-top: 4px; color: var(--muted); font-size: 10px; }
-.language-settings-control { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.language-settings-field { border-top: 1px solid var(--line); padding-top: 12px; }
+.language-settings-control { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,220px); align-items: center; gap: 8px; margin: 0; }
 .language-settings-control > span { color: var(--muted); font-size: 10px; }
-.language-settings-control select { min-width: 190px; }
-.language-settings-panel > .field-help { grid-column: 1 / -1; margin: 0; }
+.language-settings-control select { width: 100%; min-width: 0; }
+.language-settings-field > .field-help { margin: 6px 0 0; }
 .advanced-tools-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; width: min(900px,100%); margin-bottom: 16px; }
 .advanced-tool-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px; }
 .advanced-tool-card > div { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -403,6 +404,9 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .task-row { grid-template-columns: minmax(0,1fr) auto 40px; }
 .task-row > .icon-button { align-self: center; }
 .task-filters { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 14px; }
+.task-search-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
+.task-search-bar input { width: min(100%, 380px); min-width: 0; }
+.task-search-status { color: var(--muted); font-size: var(--font-size-12); }
 .task-filter-popover { position: relative; width: 180px; }
 .task-filter-trigger { display: grid; grid-template-columns: 18px minmax(0,1fr); align-items: center; gap: 8px; min-height: 42px; padding: 5px 10px; border: 1px solid #cfd5dc; border-radius: 5px; background: #fff; cursor: pointer; list-style: none; }
 .task-filter-trigger::-webkit-details-marker { display: none; }
@@ -990,6 +994,11 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .hardware-empty { display: grid; place-items: center; min-height: 260px; color: var(--color-text-muted); font-size: var(--font-size-13); }
 .hardware-resources-view { display: grid; gap: 16px; }
 .hardware-resource-list { display: grid; gap: 7px; }
+.hardware-resource-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.hardware-resource-filters input { width: min(100%, 340px); min-width: 0; }
+.hardware-resource-filters select { width: min(100%, 180px); min-width: 0; }
+.hardware-resource-row[hidden], [data-hardware-no-match][hidden] { display: none; }
+.hardware-probe-status { grid-column: 1 / -1; overflow-wrap: anywhere; color: var(--muted); }
 .hardware-resource-row { display: grid; grid-template-columns: minmax(220px,1fr) auto auto; align-items: center; gap: 16px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--color-surface); border-color: var(--color-border); }
 .hardware-resource-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .hardware-resource-identity > div { display: grid; min-width: 0; gap: 3px; }
@@ -999,7 +1008,7 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .hardware-resource-meta { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 .hardware-resource-meta span { padding: 4px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 9px; white-space: nowrap; }
 .hardware-resource-meta .hardware-resource-pair-state.paired { border-color: #b9e5c8; background: #edf9f1; color: var(--green); }
-.hardware-resource-actions { display: flex; gap: 5px; }
+.hardware-resource-actions { display: flex; flex-wrap: wrap; gap: 5px; }
 .hardware-resource-empty { gap: 8px; min-height: 300px; }
 .browser-resource-toolbar-actions { display: flex; align-items: center; gap: 7px; }
 .browser-host-banner { margin: 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 6px; background: #f8fafc; color: var(--muted); font-size: var(--font-size-13); }
@@ -1393,8 +1402,10 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .channel-instance-card form { display: grid; gap: 8px; margin-top: 8px; }
 /* Scan, reset and archive are one row of equal actions: no single one of them is
    the routine step once an instance is bound, so none of them dominates. */
-.channel-instance-actions { display: grid; grid-template-columns: repeat(auto-fit,minmax(86px,1fr)); gap: 8px; margin: 12px 0; }
-.channel-instance-actions > button { min-width: 0; padding: 0 8px; }
+.channel-instance-actions, .channel-instance-maintenance { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.channel-instance-actions { margin: 12px 0; }
+.channel-instance-actions button { min-width: 0; padding-inline: 8px; overflow-wrap: anywhere; }
+.channel-instance-maintenance { flex-basis: 100%; padding-top: 6px; border-top: 1px solid var(--line); }
 .channel-instance-hint { display: block; margin: -4px 0 12px; }
 .channel-delivery-issues { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
 .channel-delivery-issues > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; }
@@ -1552,6 +1563,11 @@ dialog.agent-config-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) 
 .agent-config-dialog .dialog-head > div { min-width: 0; }
 .agent-config-dialog .dialog-head small { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
 .agent-config-dialog .dialog-body { display: grid; flex: 1 1 auto; gap: 12px; min-height: 0; overflow-y: auto; padding: 14px 18px; }
+#task-dialog { overflow: hidden; }
+#task-dialog form { max-height: calc(calc(100 * var(--layout-dvh)) - 34px); }
+#task-dialog :is(.dialog-head, .dialog-actions) { flex: 0 0 auto; }
+#task-dialog .task-skill-options { max-height: none; overflow: visible; }
+.kv-skill-manifest pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 .agent-config-section { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--color-surface); }
 .agent-config-section > h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 0 0 10px; font-size: 12px; }
 .agent-config-section > h3 > small { min-width: 0; color: var(--muted); font-size: 10px; font-weight: 600; text-align: right; overflow-wrap: anywhere; }
@@ -2317,7 +2333,8 @@ label.model-add-override { margin-block: 10px 4px; }
   .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .project-row, .list-row { grid-template-columns: minmax(0,1fr) auto; }
   .project-row .chips { grid-column: 1 / -1; }
-  .project-row > div:nth-last-child(-n+2) { display: none; }
+  .project-row .project-task-count { grid-column: 2; grid-row: 1; text-align: end; }
+  .project-row > div:last-child { display: none; }
   .ws-row { grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
   .ws-row .item-title { grid-column: 1 / -1; }
   .ws-row .ws-meta { display: none; }
@@ -2409,9 +2426,8 @@ label.model-add-override { margin-block: 10px 4px; }
   .hardware-send textarea { grid-column: 1 / 3; grid-row: 2; height: 44px; min-height: 44px; }
   .hardware-send button { grid-column: 3; grid-row: 1 / 3; width: 42px; height: 100%; padding: 0; }
   .hardware-send button .icon { width: 14px; }
-  .hardware-resource-row { grid-template-columns: minmax(0,1fr) auto; gap: 9px; }
-  .hardware-resource-meta { grid-column: 1 / 2; justify-content: flex-start; }
-  .hardware-resource-actions { grid-column: 2; grid-row: 1 / 3; }
+  .hardware-resource-row { grid-template-columns: minmax(0,1fr); gap: 9px; }
+  .hardware-resource-meta { justify-content: flex-start; }
   .task-filters { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
   .task-filter-popover { width: 100%; min-width: 0; }
   .task-filter-menu { width: min(300px,calc(calc(100 * var(--layout-vw)) - 40px)); }
@@ -3104,6 +3120,7 @@ label.model-add-override { margin-block: 10px 4px; }
    start so the title and status sit against the left edge. */
 .pet-watch-row-main { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; text-align: left; justify-content: start; justify-items: start; border: 0; background: transparent; color: var(--text); padding: 0; cursor: pointer; }
 .pet-watch-row-main strong, .pet-watch-row-main small { max-width: 100%; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.pet-watch-row-main strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
 .pet-watch-row-main small { color: var(--muted); }
 .pet-watch-row-actions { display: flex; flex-wrap: wrap; gap: 6px; flex: 0 0 auto; min-width: 0; justify-content: flex-start; }
 .pet-watch-row-actions button { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
@@ -3438,9 +3455,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .data-db-progress p { margin: 4px 0; line-height: 1.6; font-variant-numeric: tabular-nums; }
 .data-db-plan p { margin: 4px 0; line-height: 1.6; }
 @container ui-viewport (max-width: 640px) {
-  .language-settings-panel { grid-template-columns: 1fr; align-items: stretch; }
-  .language-settings-control { justify-content: space-between; }
-  .language-settings-control select { flex: 1 1 auto; min-width: 0; }
+  .language-settings-control { grid-template-columns: minmax(0,1fr); gap: 4px; }
   .data-summary { align-items: flex-start; flex-direction: column; }
   .data-management-page .panel-head { align-items: flex-start; flex-direction: column; gap: 4px; min-height: 0; padding: 12px 16px; }
   .data-management-page .panel-head > .field-help { font-size: 10px; line-height: 1.45; }
@@ -3696,6 +3711,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   .agent-config-dialog form { height: 100%; max-height: calc(100 * var(--layout-dvh)); }
   .agent-config-dialog .dialog-head { padding: max(14px,env(safe-area-inset-top)) 12px 10px; }
   .agent-config-dialog .dialog-body { gap: 10px; padding: 10px 12px; }
+  #task-dialog form { max-height: 100%; }
   .agent-config-section { padding: 12px; }
   .agent-config-section .two { grid-template-columns: minmax(0,1fr); }
   .agent-config-actions { padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); }
@@ -3904,7 +3920,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .kv-skill-title { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .kv-skill-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; overflow-wrap: anywhere; }
 .kv-skill-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: auto; }
-.kv-skill-actions { display: flex; justify-content: flex-end; }
+.kv-skill-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; max-width: 100%; margin-inline-start: auto; }
 .kv-skill-status { margin: 0; color: var(--color-text-subtle); font-size: var(--font-size-12); line-height: 1.45; }
 .kv-skill-auto { position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 2px 0; cursor: pointer; font-size: var(--font-size-13); }
 .kv-skill-auto input { position: absolute; width: 1px; height: 1px; opacity: 0; }
@@ -4244,10 +4260,11 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-progress-task[data-progress-state="running"] { --progress-tone: var(--color-success); --progress-chip: var(--color-success-soft); }
 .pet-progress-task:is([data-progress-state="blocked"], [data-progress-state="failed"], [data-progress-state="stopped"]) { --progress-tone: var(--color-danger); --progress-chip: var(--color-danger-soft); }
 .pet-progress-task[data-progress-state="idle"] { --progress-tone: var(--color-border); }
-.pet-progress-task-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
-.pet-progress-task-head h4 { margin: 0; min-width: 0; font-size: var(--font-size-16); }
+.pet-progress-task-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.pet-progress-task-head h4 { flex: 1 1 40%; margin: 0; min-width: 0; font-size: var(--font-size-16); }
 .pet-progress-task-head .pet-desk-item-main { display: block; font-weight: 700; width: 100%; min-width: 0; overflow: hidden; }
-.pet-progress-task-head .pet-desk-item-main span, .pet-progress-now, .pet-progress-note, .pet-progress-summary, .pet-progress-chip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pet-progress-task-head .pet-desk-item-main span { display: block; white-space: normal; overflow-wrap: anywhere; }
+.pet-progress-now, .pet-progress-note, .pet-progress-summary, .pet-progress-chip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pet-progress-actions { margin-inline-start: auto; align-items: center; }
 .pet-progress-actions .pet-progress-continue { color: var(--color-accent); border-color: var(--color-accent); }
 .pet-progress-chip { max-width: 30%; border: 1px solid var(--color-border); border-radius: 999px; padding: 1px var(--space-2); font-size: var(--font-size-12); color: var(--color-text-muted); }

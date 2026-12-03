@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {currentLocale, t} from "./i18n.js";
 import type {OwnerAssistantView} from "./types.js";
 
@@ -54,9 +55,9 @@ export function petInspectionStatus(view: OwnerAssistantView, lastPetBrain: numb
   const last = Math.max(serverLast || 0, lastPetBrain);
   const serverNext = Date.parse(view.pet_next_brain_at || "");
   const next = serverNext > 0 ? serverNext : last + idleMs;
-  const nextText = next > Date.now() ? new Date(next).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "等待下一次检查";
+  const nextText = next > Date.now() ? formatDateTime(next, "clock") : "等待下一次检查";
   const budget = view.pet_brain_runs ?? 0;
   const limit = view.assistant.pet_hourly_limit ?? 6;
   const hourly = limit === 0 ? `${budget} 次（不限）` : `${budget}/${limit}`;
-  return `上次：${last ? new Date(last).toLocaleString() : "尚未运行"} · 下次预计：${nextText} · 本小时 ${hourly}${quiet ? " · 当前安静时段" : ""}`;
+  return `上次：${last ? formatDateTime(last) : "尚未运行"} · 下次预计：${nextText} · 本小时 ${hourly}${quiet ? " · 当前安静时段" : ""}`;
 }

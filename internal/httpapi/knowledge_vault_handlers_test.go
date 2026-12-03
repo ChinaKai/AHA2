@@ -280,6 +280,7 @@ func TestKnowledgeVaultAPIReportsDisabledWhenTheSwitchIsOff(t *testing.T) {
 		"/api/v1/knowledge-vault/recent",
 		"/api/v1/knowledge-vault/inbox",
 		"/api/v1/knowledge-vault/skills",
+		"/api/v1/knowledge-vault/skills/vault-skill:global:flat:demo/manifest",
 	} {
 		response := requestJSON(t, client, http.MethodGet, server.URL+path, nil, "")
 		var payload map[string]any
@@ -319,6 +320,14 @@ func TestKnowledgeVaultAPIReadsLibrariesTreeDocumentSearchRecentInboxAndSkills(t
 	}
 	if len(libraries["libraries"].([]any)) == 0 {
 		t.Fatalf("libraries = %#v", libraries)
+	}
+	counts := map[string]float64{}
+	for _, item := range libraries["libraries"].([]any) {
+		library := item.(map[string]any)
+		counts[library["id"].(string)] = library["count"].(float64)
+	}
+	if counts["global"] != 5 || counts["project:project-1"] != 2 {
+		t.Fatalf("global and project library counts (without inbox): %v", counts)
 	}
 
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/tree?library=global", nil, "")
@@ -384,6 +393,17 @@ func TestKnowledgeVaultAPIReadsLibrariesTreeDocumentSearchRecentInboxAndSkills(t
 	// The task picker needs the package's version and state, not just its name.
 	if skill["version"].(float64) != 1 || skill["status"] != "active" || skill["enabled"] != true {
 		t.Fatalf("skill version/status/enabled = %#v", skill)
+	}
+	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/skills/vault-skill:global:flat:demo/manifest", nil, "")
+	var manifest map[string]any
+	decodeResponse(t, response, &manifest)
+	if response.StatusCode != http.StatusOK || manifest["content"] != "---\nname: Demo\ndescription: A demo skill\n---\n\n# Demo\n" {
+		t.Fatalf("manifest status=%d response=%v", response.StatusCode, manifest)
+	}
+	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/skills/missing/manifest", nil, "")
+	response.Body.Close()
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing manifest status=%d", response.StatusCode)
 	}
 }
 

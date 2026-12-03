@@ -1,6 +1,7 @@
+import {formatDateTime} from "./date_time.js";
 import {layoutPixels, layoutRect} from "./ui_helpers.js";
 import {api, workspaceViewerEndpoints} from "./api.js";
-import {currentLocale, formatLocaleDateTime, t} from "./i18n.js";
+import {currentLocale, t} from "./i18n.js";
 import {icon} from "./icons.js";
 import {terminalLabel, workspaceTerminals} from "./workspace_terminal.js";
 
@@ -690,7 +691,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       const opened = expandedCommits.has(commit.id);
       const subject = commit.subject || label("noSubject");
       const details = html(label("commitInfo", {
-        subject, hash: commit.id, author: commit.author, date: formatLocaleDateTime(commit.date * 1000),
+        subject, hash: commit.id, author: commit.author, date: formatDateTime(commit.date * 1000),
       }));
       return `<section class="wv-commit">
         <div class="wv-commit-heading">
@@ -746,7 +747,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
       const disabled = entry.kind !== "file" && !directory && !entry.masked;
       const name = html(fileName(entry.path));
       const tooltip = directory || disabled || entry.masked ? entry.path
-        : `${entry.path} · ${label("bytes", {size: entry.size})} · ${formatLocaleDateTime(entry.mtime)}`;
+        : `${entry.path} · ${label("bytes", {size: entry.size})} · ${formatDateTime(entry.mtime)}`;
       const action = directory ? `data-wv-folder="${encodeURIComponent(entry.path)}" aria-expanded="${opened}"`
         : `data-wv-path="${encodeURIComponent(entry.path)}" data-wv-scope="file" ${disabled ? "disabled" : ""}`;
       return `<li><button type="button" class="wv-row" ${action} title="${html(tooltip)}">

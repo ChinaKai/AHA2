@@ -1,5 +1,6 @@
 import {api} from "./api.js";
 import {icon} from "./icons.js";
+import {t} from "./i18n.js";
 import type {ADBUSBDevice, HardwareResource, SerialPort} from "./types.js";
 
 type Notice = (type: "error" | "notice", message: string) => void;
@@ -98,6 +99,21 @@ function recoverySecretPlaceholder(resource?: HardwareResource): string {
   return resource?.password_configured ? "已配置，留空保持不变" : "可选";
 }
 
+let hardwareSearch = "";
+let hardwareProtocol = "";
+const hardwareProtocols = ["serial", "ssh", "adb", "telnet", "raw"];
+
+export function matchesHardwareResource(resource: HardwareResource, search: string, protocol: string): boolean {
+  const network = networkConfig(resource);
+  const serialMode = resource.mode === "serial" || resource.mode === "both";
+  const networkMode = resource.mode === "network" || resource.mode === "both";
+  if (protocol === "serial" && !serialMode) return false;
+  if (protocol && protocol !== "serial" && (!networkMode || network.protocol !== protocol)) return false;
+  const searchable = [resource.description, resource.id, resource.notes, network.host, network.adb_serial, serialConfig(resource).device]
+    .join(" ").toLowerCase();
+  return search.trim().toLowerCase().split(/\s+/).every(term => searchable.includes(term));
+}
+
 export function renderHardwareResources(resources: HardwareResource[]): string {
   const rows = resources.map(resource => {
     const network = networkConfig(resource);
@@ -111,12 +127,13 @@ export function renderHardwareResources(resources: HardwareResource[]): string {
     return `<article class="hardware-resource-row" data-hardware-resource="${escapeHTML(resource.id)}">
     <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("hardware")}</span><div><strong>${escapeHTML(resource.description || resource.id)}</strong><small>${escapeHTML(modeLabel(resource.mode))}${resource.mode === "network" ? ` · ${escapeHTML(networkProtocolLabel(network))}` : ""} · ${escapeHTML(endpointLabel(resource))}</small>${notes}</div></div>
     <div class="hardware-resource-meta">${pairState}<span>${escapeHTML(accessLabel(resource.access))}</span><span>${resource.password_configured ? "凭据已配置" : "无保存凭据"}</span><span>${resource.binding_count} 个任务启用</span></div>
-    <div class="hardware-resource-actions">${adbPair}<button type="button" class="icon-button" data-hardware-resource-edit="${escapeHTML(resource.id)}" title="编辑硬件资源" aria-label="编辑硬件资源">${icon("edit")}</button><button type="button" class="icon-button danger" data-hardware-resource-delete="${escapeHTML(resource.id)}" title="删除硬件资源" aria-label="删除硬件资源">${icon("close")}</button></div>
+    <div class="hardware-resource-actions"><button type="button" data-hardware-resource-test="${escapeHTML(resource.id)}">${t("hardware.probe")}</button>${adbPair}<button type="button" class="icon-button" data-hardware-resource-edit="${escapeHTML(resource.id)}" title="编辑硬件资源" aria-label="编辑硬件资源">${icon("edit")}</button><button type="button" class="icon-button danger" data-hardware-resource-delete="${escapeHTML(resource.id)}" title="删除硬件资源" aria-label="删除硬件资源">${icon("close")}</button></div>
+    <small class="hardware-probe-status" role="status" hidden></small>
   </article>`;
   }).join("");
   return `<section class="hardware-resources-view">
     <div class="resource-panel-toolbar"><div><strong>硬件</strong><p>维护系统级串口、网络设备和登录凭据。任务页只选择启用，不再重复创建硬件。</p></div><button type="button" id="add-hardware-resource" class="primary">${icon("plus")}添加硬件资源</button></div>
-    ${resources.length ? `<div class="hardware-resource-list">${rows}</div>` : `<div class="empty-state hardware-resource-empty">${icon("hardware")}<strong>还没有硬件资源</strong><span>添加后可在任意任务中启用。</span><button type="button" class="primary" data-hardware-resource-add-empty>${icon("plus")}添加硬件资源</button></div>`}
+    ${resources.length ? `<div class="hardware-resource-filters"><input type="search" id="hardware-resource-search" data-allow-rerender="true" autocomplete="off" placeholder="${t("hardware.search")}" aria-label="${t("hardware.search")}" value="${escapeHTML(hardwareSearch)}"><select id="hardware-resource-protocol" aria-label="${t("hardware.protocol")}"><option value="">${t("hardware.allProtocols")}</option>${hardwareProtocols.map(protocol => `<option value="${protocol}" ${protocol === hardwareProtocol ? "selected" : ""}>${protocol === "serial" ? "Serial" : protocol === "telnet" ? "Telnet" : protocol.toUpperCase()}</option>`).join("")}</select></div><div class="hardware-resource-list">${rows}</div><p class="empty" data-hardware-no-match hidden>${t("hardware.noMatch")}</p>` : `<div class="empty-state hardware-resource-empty">${icon("hardware")}<strong>还没有硬件资源</strong><span>添加后可在任意任务中启用。</span><button type="button" class="primary" data-hardware-resource-add-empty>${icon("plus")}添加硬件资源</button></div>`}
   </section>`;
 }
 
@@ -210,6 +227,48 @@ export function bindHardwareResources(
   reload: () => Promise<void>,
   notify: Notice,
 ): void {
+  const root = document.querySelector(".hardware-resources-view");
+  const search = root?.querySelector<HTMLInputElement>("#hardware-resource-search");
+  const protocol = root?.querySelector<HTMLSelectElement>("#hardware-resource-protocol");
+  const noMatch = root?.querySelector<HTMLElement>("[data-hardware-no-match]");
+  const byID = new Map(resources.map(item => [item.id, item]));
+  const rows = root?.querySelectorAll<HTMLElement>("[data-hardware-resource]");
+  const filter = () => {
+    if (!search || !protocol || !noMatch || !rows) return;
+    hardwareSearch = search.value;
+    hardwareProtocol = protocol.value;
+    let hasMatch = false;
+    for (const row of rows) {
+      const resource = byID.get(row.dataset.hardwareResource || "");
+      row.hidden = !resource || !matchesHardwareResource(resource, hardwareSearch, hardwareProtocol);
+      hasMatch ||= !row.hidden;
+    }
+    noMatch.hidden = hasMatch;
+  };
+  if (search) search.oninput = filter;
+  if (protocol) protocol.onchange = filter;
+  filter();
+  root?.querySelectorAll<HTMLButtonElement>("[data-hardware-resource-test]").forEach(button => {
+    button.onclick = async () => {
+      const status = button.closest("article")?.querySelector<HTMLElement>(".hardware-probe-status");
+      const id = button.dataset.hardwareResourceTest;
+      if (!status || !id) return;
+      button.disabled = true;
+      status.hidden = false;
+      status.textContent = t("hardware.probeRunning");
+      try {
+        const {checks} = await api.testHardwareResource(id);
+        const messages = (["serial", "adb_usb", "tcp"] as const)
+          .filter(check => Object.hasOwn(checks, check))
+          .map(check => t(`hardware.probe.${check}.${checks[check] ? "pass" : "fail"}`));
+        status.textContent = messages.join(" · ") || t("hardware.probeNoTarget");
+      } catch {
+        status.textContent = t("hardware.probeFailed");
+      } finally {
+        button.disabled = false;
+      }
+    };
+  });
   let dialog: HTMLDialogElement | null = null;
   const closeDialog = () => {
     dialog?.close();

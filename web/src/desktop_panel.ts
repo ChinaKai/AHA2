@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {layoutPixels, layoutRect, uiScale} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
@@ -506,7 +507,7 @@ function statusText(state: PanelState): string {
   if (session && session.controller !== "shared") return "旧版独占授权：请停止后重新共享，以授权共同控制";
   if (!session) return state.sessionNote || (!state.status.foreground_supported ? "此宿主不支持前台控制" : "尚未授权共享窗口");
   if (state.busy) return state.busy;
-  return `共同控制 · ${session.claimed ? "Agent 已接入" : "Agent 可直接接入"} · 授权到期 ${new Date(session.expires_at).toLocaleTimeString()}`;
+  return `共同控制 · ${session.claimed ? "Agent 已接入" : "Agent 可直接接入"} · 授权到期 ${formatDateTime(session.expires_at, "clock")}`;
 }
 
 function positionPointerMarker(binding: Binding): void {

@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {layoutPixels, layoutViewportWidth} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {t, currentLocale, formatLocaleDateTime} from "./i18n.js";
@@ -51,6 +52,9 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.fileTooLarge": ["该文件过大，已提供下载。", "This file is too large to preview; download it instead."],
   "kv.archiveBadge": ["归档", "Archived"],
   "kv.filesSelect": ["从左侧文件目录中选择一个文件。", "Choose a file from the directory on the left."],
+  "kv.skillView": ["查看 SKILL.md", "View SKILL.md"],
+  "kv.skillManifestMissing": ["找不到 SKILL.md。", "SKILL.md is missing."],
+  "kv.skillManifestFailed": ["无法读取 SKILL.md。", "Could not read SKILL.md."],
   "kv.skillsAutoHint": ["开启后，新建任务会默认选中该技能；创建任务时仍可手动取消。", "When on, new tasks select this skill by default; you can still remove it while creating a task."],
   "kv.skillAutoAttach": ["任务自动启用", "Auto-enable for tasks"],
   "kv.skillAutoToggleAria": ["切换「{name}」任务自动启用", "Toggle auto-enable for {name}"],
@@ -59,8 +63,6 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.skillAutoEnabled": ["已开启「{name}」的任务自动启用。", "Auto-enable for “{name}” is on."],
   "kv.skillAutoDisabled": ["已关闭「{name}」的任务自动启用。", "Auto-enable for “{name}” is off."],
   "kv.skillAutoPending": ["已保存「{name}」的偏好，但知识库运行时读取未开启，暂时不会自动启用。", "The preference for “{name}” was saved, but knowledge vault runtime reads are off, so it will not take effect yet."],
-  "kv.skillGlobalHint": ["开启后，所有已绑定知识库的项目新建任务时默认选中；创建任务时仍可取消。", "When on, every project bound to the knowledge vault preselects this skill for new tasks; it can still be removed there."],
-  "kv.skillProjectHint": ["开启后，该项目新建任务时默认选中；创建任务时仍可取消。", "When on, new tasks in this project preselect this skill; it can still be removed there."],
   "kv.skillRuntimeOff": ["知识库运行时读取未开启，vault 技能不会自动启用。", "Knowledge vault runtime reads are off, so vault skills will not auto-enable."],
   "kv.skillIndexNotReady": ["知识库索引尚未就绪，vault 技能暂不可用。", "The knowledge vault index is not ready, so vault skills are unavailable."],
   "kv.skillProjectNotBound": ["当前项目未绑定知识库项目库，vault 技能不会自动启用。", "This project is not bound to a vault project library, so vault skills will not auto-enable."],
@@ -886,7 +888,7 @@ function statusLabel(status: string): string {
 
 function safeDateTime(value?: string): string {
   if (!value) return t("kv.never");
-  return formatLocaleDateTime(value, {year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+  return formatDateTime(value, "minute");
 }
 
 export function vaultEmptyState(kind: "loading" | "error" | "empty", message = "", retry = false): string {
@@ -1793,7 +1795,7 @@ function recentFeedHTML(): string {
       const changedAt = item.changed_at || item.modified_at;
       const changeNote = item.change_kind === "none" ? kt("kv.changeTimestampOnly") : item.change_kind === "unknown" ? kt("kv.changeUnknown") : "";
       return `<li><a class="kv-feed-item" href="${escapeVaultHTML(docHash({id: item.id, scope: item.scope, project_id: item.project_id}))}" data-kv-preview="${escapeVaultHTML(item.id)}" aria-haspopup="dialog">
-      <span class="kv-feed-time">${escapeVaultHTML(formatLocaleDateTime(changedAt, {hour: "2-digit", minute: "2-digit"}))}</span>
+      <span class="kv-feed-time">${escapeVaultHTML(formatDateTime(changedAt, "clock"))}</span>
       <span class="kv-feed-main"><strong>${escapeVaultHTML(item.title)}</strong><small>${escapeVaultHTML(item.library)}${item.project_id ? ` · ${escapeVaultHTML(item.project_id)}` : ""} · ${escapeVaultHTML(item.path)}</small>${changeNote ? `<span class="kv-change-note">${escapeVaultHTML(changeNote)}</span>` : ""}</span>
       ${metaBadges(item)}
     </a></li>`;
@@ -1868,7 +1870,7 @@ function skillAutoHint(skill: KnowledgeVaultSkill): string {
       return kt("kv.skillArchiveReadonly");
   }
   if (skill.auto_attach && !skill.auto_attach_effective) return kt("kv.skillPending");
-  return skill.scope === "global" ? kt("kv.skillGlobalHint") : kt("kv.skillProjectHint");
+  return "";
 }
 
 function vaultSkillProjectLabel(skill: KnowledgeVaultSkill): string {
@@ -1903,15 +1905,36 @@ function vaultSkillCard(skill: KnowledgeVaultSkill): string {
       <p>${escapeVaultHTML(skill.description || t("kv.noDescription"))}</p>
       <small>${escapeVaultHTML(skill.library)} · ${t("kv.skillFiles", {count: skill.file_count})}</small>
       <footer class="kv-skill-footer">
-        <label class="kv-skill-auto" title="${escapeVaultHTML(skillAutoHint(skill))}">
+        <label class="kv-skill-auto"${skillAutoHint(skill) ? ` title="${escapeVaultHTML(skillAutoHint(skill))}"` : ""}>
           <input type="checkbox" role="switch" data-kv-skill-auto="${escapeVaultHTML(skill.key)}" aria-label="${escapeVaultHTML(kt("kv.skillAutoToggleAria", {name: skill.name}))}" ${skill.auto_attach ? "checked" : ""} ${disabled ? "disabled" : ""}>
           <span class="kv-skill-auto-track" aria-hidden="true"></span>
           <span class="kv-skill-auto-label">${kt("kv.skillAutoAttach")}</span>
         </label>
-        <div class="kv-skill-actions">${openActions(skill.open_path, `${skill.relative_path}/SKILL.md`, "", {compact: true, context: skill.name, copyKey: "kv.copySkillPath"})}</div>
+        <div class="kv-skill-actions"><button type="button" data-kv-skill-view="${escapeVaultHTML(skill.key)}">${kt("kv.skillView")}</button>${openActions(skill.open_path, `${skill.relative_path}/SKILL.md`, "", {compact: true, context: skill.name, copyKey: "kv.copySkillPath"})}</div>
       </footer>
-      <p class="kv-skill-status">${escapeVaultHTML(skillAutoHint(skill))}</p>
+      ${skill.auto_attach && skill.can_update && !skill.auto_attach_effective ? `<p class="kv-skill-status">${escapeVaultHTML(skillAutoHint(skill))}</p>` : ""}
     </article>`;
+}
+
+async function openSkillManifest(key: string, button: HTMLElement): Promise<void> {
+  const dialog = document.createElement("dialog");
+  dialog.className = "wide kv-skill-manifest";
+  dialog.setAttribute("aria-labelledby", "kv-skill-manifest-title");
+  dialog.innerHTML = `<div class="dialog-head"><h2 id="kv-skill-manifest-title">SKILL.md</h2><button type="button" class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><p role="status">${t("kv.loading")}</p><pre hidden></pre></div>`;
+  document.body.append(dialog);
+  dialog.querySelector("button")?.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => { dialog.remove(); button.focus(); }, {once: true});
+  dialog.showModal();
+  const status = dialog.querySelector("p")!;
+  const content = dialog.querySelector("pre")!;
+  try {
+    const result = await api.knowledgeVaultSkillManifest(key);
+    content.textContent = result.content;
+    content.hidden = false;
+    status.hidden = true;
+  } catch (error) {
+    status.textContent = kt((error as {code?: string})?.code === "vault_skill_not_found" ? "kv.skillManifestMissing" : "kv.skillManifestFailed");
+  }
 }
 
 function vaultSkillGroupSection(key: string, label: string, items: KnowledgeVaultSkill[]): string {
@@ -3147,8 +3170,10 @@ function bindKeyboard(): void {
   keyboardBound = true;
   document.addEventListener("keydown", event => {
     if (!document.querySelector(".knowledge-vault")) return;
-    const modifier = event.ctrlKey || event.metaKey;
-    if (modifier && event.key.toLowerCase() === "k") {
+    if (event.defaultPrevented || document.querySelector("dialog[open]")) return;
+    const active = event.target instanceof HTMLElement ? event.target : document.activeElement;
+    const editing = active instanceof HTMLElement && (active.isContentEditable || active.matches("input, textarea, select"));
+    if (event.key === "/" && !editing && !event.isComposing && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
       event.stopPropagation();
       openSearch();
@@ -3460,6 +3485,11 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
     const rowToggle = target?.closest<HTMLElement>("[data-kv-row-toggle]");
     if (rowToggle && !target?.closest("[data-kv-doc]")) {
       toggleTreeFolder(rowToggle.dataset.kvRowToggle || "");
+      return;
+    }
+    const skillView = target?.closest<HTMLElement>("[data-kv-skill-view]");
+    if (skillView?.dataset.kvSkillView) {
+      void openSkillManifest(skillView.dataset.kvSkillView, skillView);
       return;
     }
     const copy = target?.closest<HTMLElement>("[data-kv-copy]");

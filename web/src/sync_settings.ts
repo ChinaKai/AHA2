@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import {t} from "./i18n.js";
@@ -9,8 +10,7 @@ function escapeHTML(value: unknown): string {
 
 function time(value?: string): string {
   if (!value) return "尚未同步";
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? "尚未同步" : parsed.toLocaleString();
+  return formatDateTime(value) || "尚未同步";
 }
 
 function elapsedText(startedAt?: string): string {

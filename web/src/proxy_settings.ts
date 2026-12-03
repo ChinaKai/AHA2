@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import type {ManagedProxyProfile, ManagedProxyView, ProxySettings} from "./types.js";
@@ -21,8 +22,7 @@ function protocolLabel(protocol: "hysteria2" | "vless"): string {
 
 function formatUpdatedAt(value?: string): string {
   if (!value) return "尚未更新";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "更新时间未知" : date.toLocaleString();
+  return formatDateTime(value) || "更新时间未知";
 }
 
 function formSettings(base: ProxySettings): ProxySettings {

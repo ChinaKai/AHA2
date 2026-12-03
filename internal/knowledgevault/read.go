@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path"
@@ -131,6 +132,36 @@ type SkillPackageFile struct {
 // ErrSkillPackageNotFound reports a missing SKILL.md so the caller can fall
 // back to the legacy flat skill directory.
 var ErrSkillPackageNotFound = errors.New("knowledge vault skill package not found")
+
+// SkillManifest reads only SKILL.md. The root confines file access to the vault.
+func (r *Reader) SkillManifest(relative string) (string, error) {
+	root, err := os.OpenRoot(r.config.VaultPath)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	name := filepath.Join(filepath.FromSlash(relative), "SKILL.md")
+	info, err := root.Lstat(name)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxSkillPackageFileSize {
+		return "", ErrSkillPackageNotFound
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxSkillPackageFileSize+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxSkillPackageFileSize || !utf8.Valid(data) || strings.ContainsRune(string(data), '\x00') {
+		return "", ErrSkillPackageNotFound
+	}
+	return string(data), nil
+}
 
 // SkillFiles reads a vault skill package relative to the vault root. Binary
 // and oversized files are skipped; the legacy loader applies the same limits.
@@ -1027,11 +1058,11 @@ func (r *Reader) skillPackage(relative, scope, projectID, library string) (Skill
 		return SkillPackage{}, false
 	}
 	skillPath := filepath.Join(directory, "SKILL.md")
-	raw, err := os.ReadFile(skillPath)
+	raw, err := r.SkillManifest(relative)
 	if err != nil {
 		return SkillPackage{}, false
 	}
-	document := ParseDocument(string(raw))
+	document := ParseDocument(raw)
 	name := strings.TrimSpace(document.Frontmatter.Title)
 	if value, ok := document.Frontmatter.Extra["name"].(string); ok && strings.TrimSpace(value) != "" {
 		name = strings.TrimSpace(value)

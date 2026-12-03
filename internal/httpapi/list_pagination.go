@@ -272,7 +272,22 @@ func paginateTasksByAttention(items []domain.Task, options listOptions) (listPag
 	return taskAttentionPage(items[start:end], end < len(items)), nil
 }
 
+type projectTaskCounts struct {
+	TaskCount       int `json:"task_count"`
+	ActiveTaskCount int `json:"active_task_count"`
+}
+
+type projectListItem struct {
+	domain.Project
+	projectTaskCounts
+}
+
+func countsForProject(counts store.TaskFacetCounts, id string) projectTaskCounts {
+	return projectTaskCounts{TaskCount: counts.Project[id], ActiveTaskCount: counts.ActiveProject[id]}
+}
+
 type projectSummary struct {
+	projectTaskCounts
 	ID                 string    `json:"id"`
 	Name               string    `json:"name"`
 	Description        string    `json:"description"`
@@ -286,14 +301,15 @@ type projectSummary struct {
 	UpdatedAt          time.Time `json:"updated_at"`
 }
 
-func summarizeProjects(items []domain.Project) []projectSummary {
+func summarizeProjects(items []domain.Project, counts store.TaskFacetCounts) []projectSummary {
 	result := make([]projectSummary, 0, len(items))
 	for _, item := range items {
 		result = append(result, projectSummary{
 			ID: item.ID, Name: item.Name, Description: item.Description, ProjectType: item.ProjectType,
 			DefaultWorkspaceID: item.DefaultWorkspaceID, KnowledgePolicy: item.KnowledgePolicy,
 			KnowledgeRevision: item.KnowledgeRevision, ChannelInstanceID: item.ChannelInstanceID,
-			ChannelRetired: item.ChannelRetired, ReadOnlyReason: item.ReadOnlyReason, UpdatedAt: item.UpdatedAt,
+			projectTaskCounts: countsForProject(counts, item.ID),
+			ChannelRetired:    item.ChannelRetired, ReadOnlyReason: item.ReadOnlyReason, UpdatedAt: item.UpdatedAt,
 		})
 	}
 	return result

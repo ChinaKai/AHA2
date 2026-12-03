@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {currentLocale, t} from "./i18n.js";
 import type {KnowledgeVaultImportResponse, KnowledgeVaultMigrationResponse, KnowledgeVaultReadinessCheck, KnowledgeVaultReadinessStatus, KnowledgeVaultSettings} from "./types.js";
@@ -592,7 +593,7 @@ function healthHTML(settings: KnowledgeVaultSettings, busy: string): string {
   const badge = healthBadge(settings);
   const rebuiltAt = settings.rebuilt_at ? new Date(settings.rebuilt_at) : null;
   const rebuiltLabel = rebuiltAt && !Number.isNaN(rebuiltAt.getTime())
-    ? rebuiltAt.toLocaleString(currentLocale())
+    ? formatDateTime(rebuiltAt)
     : settings.rebuilt_at || "";
   const indexBroken = readiness.checks.some(check => check.id === "index_schema" && check.status === "fail");
   // The migration and binding checks carry copy that now lives in the legacy

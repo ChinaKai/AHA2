@@ -44,6 +44,30 @@ func newVaultSkillsFixture(t *testing.T) vaultSkillsFixture {
 	return newVaultSkillsFixtureWithManager(t, buildVaultReadManager(t, true, vaultSkillFiles()))
 }
 
+func TestVaultSkillManifestReturnsRawFileWithinVault(t *testing.T) {
+	manager := buildVaultReadManager(t, true, vaultSkillFiles())
+	fixture := newVaultSkillsFixtureWithManager(t, manager)
+	const key = "vault-skill:global:demo"
+	content, err := fixture.service.VaultSkillManifest(fixture.ctx, key)
+	if err != nil || content != vaultSkillFiles()["global/skills/demo/SKILL.md"] {
+		t.Fatalf("unexpected manifest %q, err=%v", content, err)
+	}
+	outside := filepath.Join(t.TempDir(), "other.md")
+	if err := os.WriteFile(outside, []byte("outside the vault"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(manager.Config().VaultPath, "global", "skills", "demo", "SKILL.md")
+	if err := os.Remove(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, manifest); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if content, err := fixture.service.VaultSkillManifest(fixture.ctx, key); !errors.Is(err, ErrVaultSkillNotFound) || content != "" {
+		t.Fatalf("manifest symlink was readable: content=%q err=%v", content, err)
+	}
+}
+
 // buildVaultSkillManagerWithoutIndex opens a real vault with skill files but
 // no index, which is the cold-start/rebuild window the catalog must report.
 func buildVaultSkillManagerWithoutIndex(t *testing.T) *knowledgevault.Manager {

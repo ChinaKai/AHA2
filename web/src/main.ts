@@ -19,7 +19,8 @@ import type {ResourcesTab} from "./resources.js";
 import type {MailResourcesData} from "./mail_resources.js";
 import type {BrowserResourcesData} from "./browser_resources.js";
 import {bindDesktopPanel, desktopPanelInteracting, refreshDesktopPanel, stopDesktopPanel} from "./desktop_panel.js";
-import {renderMarkdown} from "./markdown.js";
+import {formatDateTime} from "./date_time.js";
+import {markdownSummary, renderMarkdown} from "./markdown.js";
 import {forgetAllModelHealth as clearAllModelHealth, forgetModelHealth as clearModelHealth, runModelHealthCheck, runModelHealthChecks} from "./model_health.js";
 import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
@@ -28,7 +29,7 @@ import type {DataRetentionViewState} from "./data_retention.js";
 import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setClaudeOfficialLoading, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
-import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskStatusGroupCounts} from "./task_filters.js";
+import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel} from "./task_tools.js";
@@ -1344,6 +1345,64 @@ const maxListPageSize = 200;
 // Set when "加载更多" brought in tasks but none of them pass the current filters,
 // so the unchanged list does not read as a broken page.
 let taskLoadMoreNoMatch = false;
+let projectActiveTaskCount: number | undefined;
+let projectKnowledgeCount: number | undefined;
+let taskSearchQuery = "";
+let taskSearchItems: Task[] = [];
+let taskSearchPage = {cursor: "", hasMore: false, loadingMore: false};
+let taskSearchError = false;
+let taskSearchVersion = 0;
+const scheduleTaskSearch = createDebouncer(180, () => void refreshTaskSearch());
+
+async function refreshTaskSearch(append = false): Promise<void> {
+  const search = taskSearchQuery.trim();
+  if (!search || (append && taskSearchPage.loadingMore)) return;
+  const version = ++taskSearchVersion;
+  taskSearchPage.loadingMore = true;
+  taskSearchError = false;
+  if (append) patchTaskList();
+  try {
+    const result = await api.tasks("", {
+      search, order: taskListOrder,
+      searchProjects: state.taskProjectFilters,
+      searchStatuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
+      searchDevices: state.taskDeviceFilters,
+      limit: append ? initialListPageSize : Math.min(Math.max(initialListPageSize, taskSearchItems.length), maxListPageSize),
+      cursor: append ? taskSearchPage.cursor : undefined,
+    });
+    if (version !== taskSearchVersion) return;
+    if (append) {
+      const before = filteredTasks().length;
+      taskSearchItems = mergeByID(taskSearchItems, result.tasks || []);
+      taskLoadMoreNoMatch = filteredTasks().length === before;
+    } else {
+      taskSearchItems = result.tasks || [];
+    }
+    taskSearchPage.cursor = result.next_cursor || "";
+    taskSearchPage.hasMore = Boolean(result.has_more);
+  } catch {
+    if (version === taskSearchVersion) taskSearchError = true;
+  } finally {
+    if (version === taskSearchVersion) {
+      taskSearchPage.loadingMore = false;
+      if (state.view === "tasks" && !state.selectedTask && !hasActiveTextEditor()) patchTaskList();
+    }
+  }
+}
+
+function taskListItems(): Task[] {
+  return taskSearchQuery.trim() ? taskSearchItems : state.tasks;
+}
+
+function updateTaskFilters(): void {
+  taskLoadMoreNoMatch = false;
+  if (taskSearchQuery.trim()) {
+    taskSearchPage.hasMore = false;
+    taskSearchPage.cursor = "";
+    void refreshTaskSearch();
+  }
+  render();
+}
 
 // The task page asks for unfinished and failed Tasks ahead of completed ones,
 // so the first page shows the work that needs the owner even when completed
@@ -1355,6 +1414,10 @@ const taskListOrder = "attention" as const;
 // pulled in with "加载更多" do not collapse back to the first page.
 function taskRefreshLimit(): number {
   return Math.min(Math.max(initialListPageSize, state.tasks.length), maxListPageSize);
+}
+
+function projectRefreshLimit(): number {
+  return Math.min(Math.max(initialListPageSize, state.projects.length), maxListPageSize);
 }
 
 function mergeByID<T extends {id: string}>(current: T[], incoming: T[]): T[] {
@@ -1448,14 +1511,6 @@ function projectTypeLabel(type?: string): string {
 
 function isSystemProject(project: Project): boolean {
   return project.project_type === "system" || project.project_type === "channel";
-}
-
-function formatDateTime(value?: string): string {
-  if (!value) return "";
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function formatTokenCount(value: number): string {
@@ -2212,12 +2267,36 @@ function switchView(nextView: View): void {
   });
 }
 
-function showTaskCreateDialog(): boolean {
+const recentTaskProjectKey = "aha2.recentTaskProject";
+
+function defaultTaskProject(projects: Project[]): string {
+  let recent: string | null | undefined;
+  try {
+    recent = commandPaletteStorage()?.getItem(recentTaskProjectKey);
+  } catch {
+    // The first available project is the fallback when storage is unavailable.
+  }
+  return projects.find(item => item.id === recent)?.id || projects[0]?.id || "";
+}
+
+function taskCreationProjects(projects: Project[]): Project[] {
+  return projects.filter(item => !item.channel_retired && !isSystemProject(item));
+}
+
+async function showTaskCreateDialog(): Promise<boolean> {
+  const projectList = listPages.projects.hasMore
+    ? (await api.projects().catch(() => ({projects: state.projects}))).projects
+    : state.projects;
   const dialog = document.querySelector<HTMLDialogElement>("#task-dialog");
-  if (!dialog) return false;
+  if (dialog?.open) return true;
+  const select = dialog?.querySelector<HTMLSelectElement>("#task-project");
+  if (!dialog || !select || state.view !== "tasks" || state.selectedTask) return false;
+  const projects = taskCreationProjects(projectList);
+  select.replaceChildren(...projects.map(item => new Option(item.name, item.id)));
+  select.value = defaultTaskProject(projects);
   taskSkillsDirty = false;
   syncTaskWorkspaces();
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
   return true;
 }
 
@@ -2555,7 +2634,7 @@ async function openTaskCreateDialogFromPalette(): Promise<void> {
   render();
   await ensureViewData("tasks");
   render();
-  showTaskCreateDialog();
+  await showTaskCreateDialog();
 }
 
 // petWorkbenchFocusTarget is the element an entry asked focus to land on:
@@ -2773,8 +2852,9 @@ async function loadCoreData(force = false): Promise<void> {
   void refreshOnboarding();
   await Promise.all([
     loadResource("projects", force, async () => {
-      const result = await api.projects({limit: initialListPageSize});
+      const result = await api.projects({limit: projectRefreshLimit()});
       state.projects = result.projects || [];
+      projectActiveTaskCount = result.active_task_count;
       listPages.projects = {cursor: result.next_cursor || "", hasMore: Boolean(result.has_more), loadingMore: false};
     }),
     loadResource("workspaces", force, async () => { state.workspaces = (await api.workspaces()).workspaces || []; }),
@@ -2824,10 +2904,17 @@ async function detectKnowledgeVault(force = false): Promise<boolean> {
     .then(result => {
       if (token !== knowledgeVaultProbeToken) return state.knowledgeVaultEnabled === true;
       state.knowledgeVaultEnabled = result?.enabled === true;
+      projectKnowledgeCount = result?.index_ready && !result.warning
+        ? (result.libraries || []).reduce((total, library) =>
+          total + (library.kind === "global" || library.kind === "project" ? library.count : 0), 0)
+        : undefined;
       return state.knowledgeVaultEnabled;
     })
     .catch(() => {
-      if (token === knowledgeVaultProbeToken) state.knowledgeVaultEnabled = false;
+      if (token === knowledgeVaultProbeToken) {
+        state.knowledgeVaultEnabled = false;
+        projectKnowledgeCount = undefined;
+      }
       return state.knowledgeVaultEnabled === true;
     })
     .finally(() => {
@@ -2840,6 +2927,7 @@ function applyKnowledgeVaultSettings(settings: KnowledgeVaultSettings): void {
   knowledgeVaultProbeToken++;
   knowledgeVaultProbe = null;
   state.knowledgeVaultEnabled = settings.enabled;
+  projectKnowledgeCount = undefined;
   state.vaultLibraries = [];
   // Libraries, tree, documents and search all cached data from before the
   // switch/rebuild; drop it so the next visit fetches the current generation.
@@ -2874,6 +2962,7 @@ async function loadChannelKnowledgeSources(force = true): Promise<void> {
 }
 
 async function loadNextPage(kind: "projects" | "tasks" | "knowledge"): Promise<void> {
+  if (kind === "tasks" && taskSearchQuery.trim()) return refreshTaskSearch(true);
   const page = listPages[kind];
   if (!page.hasMore || !page.cursor || page.loadingMore) return;
   page.loadingMore = true;
@@ -2917,7 +3006,7 @@ async function loadNextPage(kind: "projects" | "tasks" | "knowledge"): Promise<v
 }
 
 function loadMoreHTML(kind: "projects" | "tasks" | "knowledge"): string {
-  const page = listPages[kind];
+  const page = kind === "tasks" && taskSearchQuery.trim() ? taskSearchPage : listPages[kind];
   if (!page.hasMore) return "";
   return `<div class="list-load-more"><button type="button" data-load-more="${kind}" ${page.loadingMore ? "disabled" : ""}>${page.loadingMore ? `${icon("spinner", true)}加载中…` : "加载更多"}</button></div>`;
 }
@@ -2991,6 +3080,8 @@ async function ensureViewData(view: View, force = false): Promise<void> {
     jobs.push(loadChannelKnowledgeSources(force));
   }
   if (view === "knowledge") jobs.push(loadKnowledgeViewData(force));
+  if (view === "projects") jobs.push(detectKnowledgeVault(true).then(() => {}));
+  if (view === "tasks" && taskSearchQuery.trim()) jobs.push(refreshTaskSearch());
   if (view === "proxy") jobs.push(loadResource("proxy", force, async () => {
     const result = await api.proxySettings();
     if (result.proxy) state.proxySettings = result.proxy;
@@ -3350,18 +3441,13 @@ async function createTaskFromMemo(memoID: string): Promise<void> {
   render();
   await ensureViewData("tasks");
   render();
+  if (!await showTaskCreateDialog()) return;
   const form = document.querySelector<HTMLFormElement>("#task-form");
-  const dialog = document.querySelector<HTMLDialogElement>("#task-dialog");
-  if (!form || !dialog) return;
-  // Populates the workspace list for the selected project and, with it, the
-  // runtime fields and the offered skills.
-  taskSkillsDirty = false;
-  syncTaskWorkspaces();
+  if (!form) return;
   const title = form.querySelector<HTMLInputElement>('input[name="title"]');
   const request = form.querySelector<HTMLTextAreaElement>('textarea[name="request"]');
   if (title) title.value = sidebarMemoTaskTitle(text);
   if (request) request.value = text;
-  dialog.showModal();
   title?.focus();
   title?.setSelectionRange(title.value.length, title.value.length);
 }
@@ -3704,7 +3790,7 @@ async function openTask(taskID: string): Promise<void> {
   const openStartedAt = performance.now();
   const version = ++taskOpenVersion;
   openingTaskID = taskID;
-  const summary = state.tasks.find(task => task.id === taskID);
+  const summary = taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
   if (summary) showTaskLoading(summary);
   try {
     // Read-only mirrors use the same filter state as local Tasks: the control
@@ -4236,7 +4322,7 @@ function projectsView(): string {
     return shell(lazyPageState(projectListPage));
   }
   return shell(page.renderProjectList({
-    projects: state.projects, workspaces: state.workspaces, tasks: state.tasks, knowledgeCount: state.knowledge.length,
+    projects: state.projects, workspaces: state.workspaces, activeTaskCount: projectActiveTaskCount, knowledgeCount: projectKnowledgeCount,
     isSystemProject, projectTypeLabel, escapeHTML, workspaceEntryHTML,
     header: pageHead("项目", "管理逻辑 Project，点开项目配置其 Workspace。", `<button data-dialog="project">${icon("plus")}新建项目</button>`),
     form: projectDialog(), pagination: loadMoreHTML("projects"),
@@ -4245,7 +4331,7 @@ function projectsView(): string {
 
 function projectDetailView(project: Project): string {
   const workspaces = state.workspaces.filter(item => item.project_id === project.id);
-  const tasks = state.tasks.filter(item => item.project_id === project.id);
+  const counts = state.projects.find(item => item.id === project.id) || project;
   const archived = project.channel_retired === true;
   const system = isSystemProject(project);
   const page = projectListPage.loaded();
@@ -4256,7 +4342,7 @@ function projectDetailView(project: Project): string {
   const rows = page.renderProjectWorkspaceRows(workspaces, archived, escapeHTML);
   return shell(`<section class="page">
     <header class="page-head"><div><button id="back-projects" class="back-link">← 返回项目列表</button><h1>${escapeHTML(project.name)}${archived ? ` <span class="status warn">已归档</span>` : system ? ` <span class="status warn">系统托管</span>` : ""}</h1><p>${projectTypeLabel(project.project_type)}${project.repository_identity ? ` · ${escapeHTML(project.repository_identity)}` : ""}${project.default_branch ? ` · 默认分支 ${escapeHTML(project.default_branch)}` : ""}${archived ? " · 渠道宿主历史只读" : ""}</p></div><div class="actions">${archived ? `<button type="button" data-channel-project-export="${escapeHTML(project.channel_instance_id || "")}">导出归档</button><button id="delete-project" class="danger">${icon("close")}永久删除</button>` : `<button data-dialog="workspace">${icon("plus")}添加 Workspace</button>${system ? "" : `<button type="button" data-edit-project-detail="${project.id}" class="icon-button" title="编辑项目">${icon("edit")}</button><button id="delete-project" class="danger">${icon("close")}删除项目</button>`}`}</div></header>
-    <div class="metrics"><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><small>任务</small><strong>${tasks.length}</strong></div><div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div></div>
+    <div class="metrics"><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><small>任务</small><strong>${counts.task_count ?? "—"}</strong></div><div><small>活动任务</small><strong>${counts.active_task_count ?? "—"}</strong></div><div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div></div>
     <div class="panel"><div class="panel-head"><strong>Workspaces</strong><span>状态由 AHA 自动检测；Agent API 连接方式自动选择</span></div>${rows || `<div class="empty">尚无 Workspace，点击右上角添加。</div>`}</div>
     ${workspaceDialog()}${workspaceTakeoverDialog()}
   </section>`);
@@ -4606,23 +4692,23 @@ function advancedSettingsView(): string {
     <header class="page-head"><div><h1>${t("advanced.title")}</h1><p>${t("advanced.subtitle")}</p></div></header>
     <section class="panel language-settings-panel">
       <div class="language-settings-copy">${icon("settings")}<div><strong>${t("language.title")}</strong><small>${t("language.desc")}</small></div></div>
-      <label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
+      <div class="language-settings-field"><label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
         <option value="auto" ${language === "auto" ? "selected" : ""}>${t("language.auto")}</option>
         <option value="zh-CN" ${language === "zh-CN" ? "selected" : ""}>${t("language.zh")}</option>
         <option value="en-US" ${language === "en-US" ? "selected" : ""}>${t("language.en")}</option>
       </select></label>
-      <p class="field-help">${t("language.note")}</p>
-      <label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
+      <p class="field-help">${t("language.note")}</p></div>
+      <div class="language-settings-field"><label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
         ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
       </select></label>
-      <p class="field-help">${t("uiScale.note")}</p>
+      <p class="field-help">${t("uiScale.note")}</p></div>
     </section>
     <section class="advanced-tools-grid">
-      <article class="panel advanced-tool-card"><div>${icon("bot")}<span><strong>${t("advanced.prompts.title")}</strong><small>${t("advanced.prompts.desc")}</small></span></div><button type="button" data-view="prompts">${t("advanced.prompts.action")}</button></article>
+      <article class="panel advanced-tool-card"><div>${icon("file")}<span><strong>${t("advanced.prompts.title")}</strong><small>${t("advanced.prompts.desc")}</small></span></div><button type="button" data-view="prompts">${t("advanced.prompts.action")}</button></article>
       <article class="panel advanced-tool-card"><div>${icon("sync")}<span><strong>${t("advanced.sync.title")}</strong><small>${t("advanced.sync.desc")}</small></span></div><button type="button" data-view="sync">${t("advanced.sync.action")}</button></article>
       <article class="panel advanced-tool-card"><div>${icon("proxy")}<span><strong>${t("advanced.proxy.title")}</strong><small>${t("advanced.proxy.desc")}</small></span></div><button type="button" data-view="proxy">${t("advanced.proxy.action")}</button></article>
       <article class="panel advanced-tool-card"><div>${icon("server")}<span><strong>${t("advanced.data.title")}</strong><small>${t("advanced.data.desc")}</small></span></div><button type="button" data-view="data">${t("advanced.data.action")}</button></article>
-      <article class="panel advanced-tool-card"><div>${icon("bot")}<span><strong>${t("advanced.mcp.title")}</strong><small>${t("advanced.mcp.desc")}</small></span></div><button type="button" data-view="mcp">${t("advanced.mcp.action")}</button></article>
+      <article class="panel advanced-tool-card"><div>${icon("link")}<span><strong>${t("advanced.mcp.title")}</strong><small>${t("advanced.mcp.desc")}</small></span></div><button type="button" data-view="mcp">${t("advanced.mcp.action")}</button></article>
       <article class="panel advanced-tool-card"><div>${icon("shield")}<span><strong>${t("advanced.other.title")}</strong><small>${t("advanced.other.desc")}</small></span></div><button type="button" data-view="other">${t("advanced.other.action")}</button></article>
     </section>
   </section>`);
@@ -5085,7 +5171,7 @@ function bindHardwareIOPurgeForm(view: DataRetentionViewState, categoryId: strin
     const values = formValues();
     const plan = view.plan;
     if (!values || !plan || !purgeEnabled(view, values.retention_days, values.max_delete_rows)) return;
-    if (!window.confirm(t("data.db.confirmPurge", {rows: plan.run_rows, cutoff: new Date(plan.cutoff).toLocaleString(), size: formatBytes(plan.run_bytes_estimate)}))) return;
+    if (!window.confirm(t("data.db.confirmPurge", {rows: plan.run_rows, cutoff: formatDateTime(plan.cutoff), size: formatBytes(plan.run_bytes_estimate)}))) return;
     run("purge", purge, async confirmed => {
       try {
         const response = await api.purgeHardwareIO({...confirmed, confirm: true});
@@ -5180,7 +5266,7 @@ function bindConversationPurgeForm(view: DataRetentionViewState, categoryId: str
     if (!values || !plan || !conversationPurgeEnabled(view, values.retention_days, values.purge_tool, values.purge_update)) return;
     if (!window.confirm(t("data.db.conversationConfirm", {
       rows: plan.run_rows,
-      cutoff: new Date(plan.cutoff).toLocaleString(),
+      cutoff: formatDateTime(plan.cutoff),
       size: formatBytes(plan.run_bytes_estimate),
     }))) return;
     run("purge", purge, async confirmed => {
@@ -5439,17 +5525,18 @@ function taskCardHtml(task: Task): string {
   const readonlyBadge = archived || task.read_only || task.status === "completed";
   // The card body is the keyboard entry point; the edit/delete buttons are
   // siblings so they stay independently operable and never open the Task.
+  const goal = markdownSummary(task.current_goal);
   const openLabel = [task.code, task.title, tr(statusLabel(task.status))].filter(Boolean).join(" ");
   return `<article class="task-card" data-task="${task.id}" data-task-signature="${taskCardSignature(task, project, ws)}">
     <div class="task-card-main" role="button" tabindex="0" data-task-open aria-label="${escapeHTML(openLabel)}">
       <div class="task-card-title"><span class="task-code">${escapeHTML(task.code || "")}</span><h3 data-task-title="${task.id}">${escapeHTML(task.title)}</h3><span class="status task-card-title-status ${statusClass(task.status)}">${statusLabel(task.status)}</span></div>
-      ${task.current_goal && task.current_goal !== task.title ? `<p class="task-goal">${escapeHTML(task.current_goal)}</p>` : ""}
+      ${goal && goal !== task.title ? `<p class="task-goal">${escapeHTML(goal)}</p>` : ""}
       <div class="task-meta">
         <span title="所属项目">${icon("projects")}<span>${escapeHTML(project?.name || task.project_id)}</span></span>
         <span title="工作目录">${icon("monitor")}<span>${escapeHTML(ws?.root_path || "-")}</span></span>
         ${task.task_branch ? `<span title="任务分支">${icon("branch")}<span>${escapeHTML(task.task_branch)}</span></span>` : ""}
         <span title="Main 与 Sub Agent 累计 Token">${icon("model")}<span>${formatTokenCount(task.total_tokens)} tokens</span></span>
-        ${task.created_at ? `<span title="创建时间">${icon("clock")}<span>${formatDateTime(task.created_at)}</span></span>` : ""}
+        ${task.created_at ? `<span title="${escapeHTML(formatDateTime(task.created_at))}">${icon("clock")}<span>${formatDateTime(task.created_at, "minute")}</span></span>` : ""}
       </div>
     </div>
     <div class="task-card-actions${readonlyBadge ? "" : " has-status"}">
@@ -5460,7 +5547,7 @@ function taskCardHtml(task: Task): string {
 }
 
 function filteredTasks(): Task[] {
-  return state.tasks.filter(item => taskMatchesFilters(
+  return taskListItems().filter(item => taskMatchesFilters(
     item,
     state.taskProjectFilters,
     state.taskStatusFilters,
@@ -5610,21 +5697,26 @@ function tasksPageHTML(): string {
       : 0,
   ) : "";
   const totalTasks = counts ? Object.values(counts.status || {}).reduce((sum, value) => sum + value, 0) : 0;
-  const countTitle = `符合筛选 ${filtered.length} 个 / 已加载 ${state.tasks.length} 个${counts ? ` / 全部 ${totalTasks} 个` : ""}；“加载更多”只增加已加载数量，筛选保持不变`;
+  const countTitle = `符合筛选 ${filtered.length} 个 / 已加载 ${taskListItems().length} 个${counts ? ` / 全部 ${totalTasks} 个` : ""}；“加载更多”只增加已加载数量，筛选保持不变`;
+  const searchActive = Boolean(taskSearchQuery.trim());
+  const loaded = taskListItems().length;
+  const searchStatus = !searchActive ? "" : taskSearchError ? t("tasks.searchError")
+    : taskSearchPage.loadingMore ? t("tasks.searchLoading") : "";
   const noMatchHint = taskLoadMoreNoMatch
-    ? `<div class="task-filter-hint" data-task-load-more-empty>${icon("filter")}<span>新加载的任务都不符合当前筛选${listPages.tasks.hasMore ? "，可继续加载或显示全部" : "，可显示全部"}</span>${state.taskStatusFilters.size && !hiddenText ? `<button type="button" data-task-show-all>显示全部</button>` : ""}</div>`
+    ? `<div class="task-filter-hint" data-task-load-more-empty>${icon("filter")}<span>新加载的任务都不符合当前筛选${(searchActive ? taskSearchPage : listPages.tasks).hasMore ? "，可继续加载或显示全部" : "，可显示全部"}</span>${state.taskStatusFilters.size && !hiddenText ? `<button type="button" data-task-show-all>显示全部</button>` : ""}</div>`
     : "";
   return `<section class="page">
     ${pageHead("任务", "Task 是长期目标，每条用户输入创建一个独立 Turn。", `<button data-dialog="task">${icon("plus")}创建任务</button>`)}
     <div data-onboarding-host></div>
+    <div class="task-search-bar"><input id="task-list-search" type="search" autocomplete="off" data-allow-rerender="true" placeholder="${t("tasks.search")}" aria-label="${t("tasks.search")}" value="${escapeHTML(taskSearchQuery)}"><span class="task-search-status" aria-live="polite">${escapeHTML(searchStatus)}</span></div>
     <div class="task-filters">
       ${taskFilterPopover("project", "项目", "全部项目", projectOptions)}
       ${taskFilterPopover("status", "状态", "全部状态", statusOptions)}
       ${taskFilterPopover("device", "设备", "全部设备", deviceOptions)}
-      <span class="task-count" title="${escapeHTML(countTitle)}">匹配 ${filtered.length} / 已加载 ${state.tasks.length}${counts ? ` / 全部 ${totalTasks}` : ""}</span>
+      <span class="task-count" title="${escapeHTML(countTitle)}">匹配 ${filtered.length} / 已加载 ${loaded}${counts ? ` / 全部 ${totalTasks}` : ""}</span>
     </div>
     ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${escapeHTML(hiddenText)}</span><button type="button" data-task-show-all>显示全部</button></div>` : ""}
-    <div class="task-list" tabindex="-1">${rows || `<div class="empty">${state.tasks.length ? "没有符合条件的任务" : "创建第一个任务开始执行。"}</div>`}${noMatchHint}${loadMoreHTML("tasks")}</div>
+    <div class="task-list" tabindex="-1">${rows || `<div class="empty">${searchStatus ? "" : searchActive || state.tasks.length ? "没有符合条件的任务" : "创建第一个任务开始执行。"}</div>`}${noMatchHint}${loadMoreHTML("tasks")}</div>
     ${taskDialog()}
   </section>`;
 }
@@ -5774,6 +5866,8 @@ function patchTaskList(): boolean {
     count.title = nextCount.title;
   }
 
+  const searchStatus = section.querySelector(".task-search-status");
+  if (searchStatus) searchStatus.textContent = nextSection.querySelector(".task-search-status")?.textContent || "";
   patchTaskHiddenHint(section, nextSection);
   patchTaskRows(list, nextList);
   patchTaskListTail(list, nextList);
@@ -5784,7 +5878,8 @@ function patchTaskList(): boolean {
 }
 
 function taskDialog(): string {
-  const projectID = state.projects.find(project => !project.channel_retired && !isSystemProject(project))?.id || "";
+  const projects = taskCreationProjects(state.projects);
+  const projectID = defaultTaskProject(projects);
   const autoSkills = autoTaskSkillIDs(projectID);
   const mcp = renderMCPOptions(state.mcpServers, [], {excludeBuiltin: true});
   const agentConfig = renderAgentConfigForm({
@@ -5810,7 +5905,7 @@ function taskDialog(): string {
       <section class="agent-config-section">
         <h3>基本信息</h3>
         <label>标题<input name="title" required></label>
-        <div class="two"><label>项目<select name="project_id" id="task-project" required>${state.projects.filter(item => !item.channel_retired && !isSystemProject(item)).map(item => `<option value="${item.id}">${escapeHTML(item.name)}</option>`).join("")}</select></label><label>Workspace<select name="workspace_id" id="task-workspace" required></select></label></div>
+        <div class="two"><label>项目<select name="project_id" id="task-project" required>${projects.map(item => `<option value="${escapeHTML(item.id)}" ${item.id === projectID ? "selected" : ""}>${escapeHTML(item.name)}</option>`).join("")}</select></label><label>Workspace<select name="workspace_id" id="task-workspace" required></select></label></div>
         <label>目标<textarea name="request" required></textarea></label>
       </section>
       ${agentConfig}
@@ -7629,6 +7724,24 @@ function bindTaskListControls(root: ParentNode = document): void {
       setup(element);
     });
   };
+  each("#task-list-search", element => {
+    const input = element as HTMLInputElement;
+    const update = () => {
+      if (taskSearchQuery === input.value) return;
+      taskSearchQuery = input.value;
+      taskSearchVersion++;
+      taskSearchItems = [];
+      taskSearchPage = {cursor: "", hasMore: false, loadingMore: Boolean(taskSearchQuery.trim())};
+      taskSearchError = false;
+      taskLoadMoreNoMatch = false;
+      patchTaskList();
+      scheduleTaskSearch.schedule(taskSearchQuery);
+    };
+    input.addEventListener("input", event => {
+      if (!(event as InputEvent).isComposing) update();
+    });
+    input.addEventListener("compositionend", update);
+  });
   const openTaskFromCard = (taskID: string): void => {
     if (!taskID || openingTaskID) return;
     taskCardFocusReturnID = taskID;
@@ -7720,27 +7833,24 @@ function bindTaskListControls(root: ParentNode = document): void {
       if (input.checked) selected.add(input.value);
       else selected.delete(input.value);
       state.taskOpenFilter = kind;
-      taskLoadMoreNoMatch = false;
-      render();
+      updateTaskFilters();
     });
   });
   each("[data-task-filter-clear]", button => button.addEventListener("click", () => {
     const kind = button.dataset.taskFilterClear as TaskFilterKind;
     taskFilterSelection(kind).clear();
     state.taskOpenFilter = kind;
-    taskLoadMoreNoMatch = false;
-    render();
+    updateTaskFilters();
   }));
   each("[data-task-show-all]", button => button.addEventListener("click", () => {
     state.taskStatusFilters.clear();
     state.taskOpenFilter = "";
-    taskLoadMoreNoMatch = false;
-    render();
+    updateTaskFilters();
   }));
   each("[data-edit-task-title]", button => button.addEventListener("click", async event => {
     event.stopPropagation();
     const taskID = button.dataset.editTaskTitle!;
-    const task = state.tasks.find(item => item.id === taskID);
+    const task = taskListItems().find(item => item.id === taskID);
     const heading = document.querySelector<HTMLElement>(`[data-task-title="${CSS.escape(taskID)}"]`);
     if (!task || !heading) return;
     // A role="button" subtree may not contain focusable controls. While the
@@ -7850,11 +7960,12 @@ function bindCommon(): void {
     instances: state.channelInstances,
     refresh: async () => {
       const [providers, instances, projects, workspaces, tasks] = await Promise.all([
-        api.channelProviders(), api.channelInstances(), api.projects({limit: initialListPageSize}), api.workspaces(), api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder}),
+        api.channelProviders(), api.channelInstances(), api.projects({limit: projectRefreshLimit()}), api.workspaces(), api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder}),
       ]);
       state.channelProviders = providers.providers || [];
       state.channelInstances = instances.instances || [];
       state.projects = projects.projects || [];
+      projectActiveTaskCount = projects.active_task_count;
       state.workspaces = workspaces.workspaces || [];
       state.tasks = tasks.tasks || [];
       listPages.projects = {cursor: projects.next_cursor || "", hasMore: Boolean(projects.has_more), loadingMore: false};
@@ -7942,7 +8053,7 @@ function bindCommon(): void {
       return;
     }
     if (button.dataset.dialog === "task") {
-      showTaskCreateDialog();
+      void showTaskCreateDialog();
       return;
     }
     document.querySelector<HTMLDialogElement>(`#${button.dataset.dialog}-dialog`)?.showModal();
@@ -8323,6 +8434,11 @@ function bindCommon(): void {
       stream_idle_timeout_ms: Number(streamIdleTimeoutSeconds || 120) * 1000,
       stream_max_retries: Number(payload.stream_max_retries || 0),
     });
+    try {
+      commandPaletteStorage()?.setItem(recentTaskProjectKey, payload.project_id);
+    } catch {
+      // A storage quota or browser preference must not interrupt task creation.
+    }
     state.tasks = [result.task, ...state.tasks.filter(item => item.id !== result.task.id)];
     setMessage("notice", result.task.status === "draft" ? "任务草稿已创建，可先完成配置" : "任务已创建并启动");
     await openTask(result.task.id);
@@ -9422,14 +9538,16 @@ async function performListRefresh(): Promise<void> {
   perfMetrics.listRefreshRequests++;
   const startedAt = performance.now();
   try {
-    const [tasks, projects, workspaces] = await Promise.all([api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder}), api.projects({limit: initialListPageSize}), api.workspaces()]);
+    const [tasks, projects, workspaces] = await Promise.all([api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder}), api.projects({limit: projectRefreshLimit()}), api.workspaces()]);
     state.tasks = tasks.tasks || [];
     if (tasks.counts) state.taskFacetCounts = tasks.counts;
     state.projects = projects.projects || [];
+    projectActiveTaskCount = projects.active_task_count;
     state.workspaces = workspaces.workspaces || [];
     listPages.projects = {cursor: projects.next_cursor || "", hasMore: Boolean(projects.has_more), loadingMore: false};
     listPages.tasks = {cursor: tasks.next_cursor || "", hasMore: Boolean(tasks.has_more), loadingMore: false};
     rebuildOpenCommandPaletteIndex();
+    if (state.view === "tasks" && taskSearchQuery.trim()) void refreshTaskSearch();
     const listPageVisible = state.view === "projects" || state.view === "tasks" || Boolean(state.selectedProject);
     if (state.selectedTask || openingTaskID) {
       // The list itself stays parked behind the detail; only the band follows

@@ -1,4 +1,5 @@
-import {formatLocaleDateTime, formatLocaleNumber, t} from "./i18n.js";
+import {formatDateTime} from "./date_time.js";
+import {formatLocaleNumber, t} from "./i18n.js";
 import type {
   ConversationPurgePlan,
   ConversationPurgeResult,
@@ -73,7 +74,7 @@ function formatRows(value: number, exact: boolean): string {
 }
 
 function formatTime(value?: string): string {
-  return value ? formatLocaleDateTime(value) : "—";
+  return value ? formatDateTime(value) : "—";
 }
 
 // retentionFormError returns the message for an invalid form, or "" when the

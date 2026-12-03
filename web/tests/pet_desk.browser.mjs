@@ -1108,22 +1108,23 @@ async function checkWatchLists(browser) {
       await page.keyboard.press("Enter");
     };
     assert.deepEqual(await actions("#pet-overview-ignored","t-fi0").allInnerTexts(), ["Follow","Stop ignoring"]);
-    assert.deepEqual(await actions("#pet-overview-unfollowed","t-813").allInnerTexts(), ["Follow","Ignore"]);
-    assert.deepEqual(await actions("#pet-overview-follows","t-276").allInnerTexts(), ["Unfollow","Ignore"]);
+    assert.equal(await row("#pet-overview-unfollowed","t-813").count(), 0);
+    assert.deepEqual(await actions(".pet-progress-list","t-276").allInnerTexts(), ["Unfollow","Ignore"]);
     assert.match(await row("#pet-overview-ignored","t-fi0").innerText(), /Ignored at/);
-    assert.match(await row("#pet-overview-follows","t-276").innerText(), /Manual/i);
+    assert.equal(await row("#pet-overview-follows","t-276").count(), 0);
     const list = page.locator(".pet-progress-list");
     const scrollTop = await list.evaluate(el => { el.scrollTop = 10; return el.scrollTop; });
     assert.ok(scrollTop > 0, "the progress list was scrolled before the watch action");
     // Start a GET with an old snapshot before the mutation. The action must
-    // update both surfaces immediately and survive that response.
+    // update the progress row immediately and survive that response.
     await page.evaluate(() => {
       window.__holdWatchReads = true;
       window.__emit("task_status_changed");
     });
     await page.waitForFunction(() => window.__watchReadWaiters.length > 0);
     await click(actions(".pet-progress-list","t-813").first());
-    await row("#pet-overview-follows","t-813").waitFor();
+    await row(".pet-progress-list","t-813").getByText("Unfollow", {exact: true}).waitFor();
+    assert.equal(await row("#pet-overview-follows","t-813").count(), 0);
     assert.deepEqual(await actions(".pet-progress-list","t-813").allInnerTexts(), ["Unfollow","Ignore"]);
     assert.equal(await page.locator(':focus[data-pet-task-lifecycle="t-813"]').count(), 1);
     assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
@@ -1135,7 +1136,7 @@ async function checkWatchLists(browser) {
       window.__holdWatchReads = false;
       window.__watchReadWaiters.shift()();
     });
-    await actions("#pet-overview-follows","t-813").last().click();
+    await actions(".pet-progress-list","t-813").last().click();
     await row("#pet-overview-ignored","t-813").waitFor();
     assert.equal(await row(".pet-progress-list","t-813").count(), 0);
     assert.deepEqual(await actions("#pet-overview-ignored","t-813").allInnerTexts(), ["Follow","Stop ignoring"]);

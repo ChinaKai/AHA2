@@ -295,7 +295,7 @@ test("channel lifecycle renders active and retired actions with guarded purge", 
   assert.doesNotMatch(active, /data-channel-credentials/);
   assert.match(active, /<dt>App ID<\/dt>/);
   assert.match(active, /channel-instance-actions/);
-  assert.match(styles, /\.channel-instance-actions \{[^}]*grid-template-columns:\s*repeat\(auto-fit,minmax\(86px,1fr\)\)/);
+  assert.match(styles, /\.channel-instance-actions, \.channel-instance-maintenance \{[^}]*display: flex; flex-wrap: wrap/);
   assert.doesNotMatch(active, /人工整理并共享|channel-record-promote/);
 
   const combinedContext = {
@@ -418,7 +418,7 @@ test("channel lifecycle API and archived projects share the purge path", async (
   assert.match(types, /"retired"/);
   assert.match(main, /project\.channel_retired[\s\S]*?purgeArchivedChannelProject/);
   assert.match(main, /purgeArchivedChannelProject[\s\S]*?purgeRetiredChannelInstance/);
-  assert.match(main, /state\.projects\.filter\(item => !item\.channel_retired && !isSystemProject\(item\)\)/);
+  assert.match(main, /return projects\.filter\(item => !item\.channel_retired && !isSystemProject\(item\)\)/);
 });
 
 test("channel reauthorization explains menu preservation and separate creation", async () => {
@@ -1579,7 +1579,7 @@ test("built web contains responsive application", async () => {
   assert.doesNotMatch(codexAccounts, /data-codex-model|official-model-dialog|添加官方 Codex 模型/);
   assert.doesNotMatch(api, /codex-accounts\/.*\/models/);
   assert.match(runtimePicker, /模型使用方式/);
-  assert.match(runtimePicker, /option\("env", "Env"/);
+  assert.match(runtimePicker, /option\("env", "Provider"/);
   assert.match(runtimePicker, /option\("official", "Official"/);
   assert.match(runtimePicker, /Official/);
   assert.match(runtimePicker, /claude_native/);
@@ -3128,7 +3128,7 @@ test("task list filters combine multi-select project, status, and device choices
   assert.doesNotMatch(main, /statusCounts\.set\(task\.status/);
   // The count names both numbers instead of reading like a page indicator, and
   // the hidden-status line offers a one-click way back to every status.
-  assert.match(main, /匹配 \$\{filtered\.length\} \/ 已加载 \$\{state\.tasks\.length\}/);
+  assert.match(main, /匹配 \$\{filtered\.length\} \/ 已加载 \$\{loaded\}/);
   assert.match(main, /data-task-show-all/);
   assert.match(main, /state\.taskStatusFilters\.clear\(\)/);
   // "加载更多" merges the next page without touching the filters, and says so when
@@ -4095,7 +4095,8 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // Ceil to the next 256-byte boundary.
   // Workspace detection and the shared agy Official picker (task-852) take
   // the measured bundle from 298,683 to 299,404 bytes. Keep the 256-byte rule.
-  const FIRST_SCREEN_GZIP_BUDGET = 299520;
+  // Task search and localized UI updates (task-918) extend the shared shell.
+  const FIRST_SCREEN_GZIP_BUDGET = 301824;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

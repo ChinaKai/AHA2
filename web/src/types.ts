@@ -376,6 +376,8 @@ export interface SyncConflict {
 }
 
 export interface Project {
+  task_count?: number;
+  active_task_count?: number;
   id: string;
   name: string;
   description: string;

@@ -1,5 +1,6 @@
+import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
-import {currentLocale, formatLocaleDateTime, t, tr} from "./i18n.js";
+import {currentLocale, t, tr} from "./i18n.js";
 import {fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
 import type {CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskMemory, Turn} from "./types.js";
@@ -313,11 +314,7 @@ function renderTaskLines(lines: TaskLine[]): string {
 }
 
 function memoryTime(value?: string): string {
-  // The server sends a zero time for "never"; treat anything before 2000 as unset.
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime()) || date.getFullYear() < 2000) return "";
-  return formatLocaleDateTime(date, {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"});
+  return formatDateTime(value, "minute");
 }
 
 function memoryList(items: string[], ordered: boolean): string {
@@ -395,7 +392,7 @@ function renderOrchestrationCard(item: ConversationItem, detail: TaskDetail): st
     const status = String(route?.status || turn?.status || agent?.status || "queued");
     return `<div><strong>${escapeHTML(agentID)}</strong><span title="${escapeHTML(route?.assignment || "")}">${escapeHTML(route?.title || agent?.title || turn?.title || "子 Agent")}</span><b class="${statusClass(status)}">${statusLabel(status)}</b></div>`;
   }).join("");
-  const time = new Date(item.created_at).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+  const time = formatDateTime(item.created_at, "clock-seconds");
   return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item, detail.turns])}" class="aha-orchestration-card"><header><strong>${icon("bot")}AHA 系统路由</strong><time>${time}</time></header><p>${escapeHTML(item.summary || `AHA 已向 ${agentIDs.length} 个子 Agent 路由任务`)}</p><div>${rows}</div></article>`;
 }
 
@@ -508,7 +505,7 @@ function repliedDeliveryLabel(state: string, deliveryStatus: string): string {
 }
 
 function systemCardTime(item: ConversationItem): string {
-  return new Date(item.created_at).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+  return formatDateTime(item.created_at, "clock-seconds");
 }
 
 function renderAgentConfigCard(item: ConversationItem): string {

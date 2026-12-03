@@ -1,3 +1,4 @@
+import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import type {MailAttachment, MailDelivery, MailMessage, MailMessageCard} from "./types.js";
 
@@ -43,11 +44,7 @@ export function mailCanDecide(status: string): boolean {
 }
 
 export function formatMailTime(value?: string): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (part: number) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatDateTime(value, "minute") || "—";
 }
 
 export function formatMailBytes(value: number): string {

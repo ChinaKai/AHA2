@@ -28,6 +28,15 @@ export function taskStatusGroup(status: string): TaskStatusGroup {
   return TASK_STATUS_GROUPS[status] || "open";
 }
 
+export function taskSearchStatuses(
+  projectIDs: ReadonlySet<string>, statusGroups: ReadonlySet<string>, deviceIDs: ReadonlySet<string>,
+): string[] {
+  if (!statusGroups.size) return [];
+  const hideCancelled = isDefaultTaskFilterSelection(projectIDs, statusGroups, deviceIDs);
+  return Object.keys(TASK_STATUS_GROUPS).filter(status =>
+    statusGroups.has(TASK_STATUS_GROUPS[status]) && !(hideCancelled && status === "cancelled"));
+}
+
 // Selected by default so the list opens on the work that still needs attention.
 export const DEFAULT_TASK_STATUS_FILTERS: TaskStatusGroup[] = ["open", "error"];
 

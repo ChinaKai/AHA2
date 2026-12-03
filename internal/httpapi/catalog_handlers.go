@@ -55,12 +55,21 @@ func (s *Server) listProjects(writer http.ResponseWriter, request *http.Request)
 		}
 		page = listPage[domain.Project]{Items: visible}
 	}
+	counts, err := s.store.TaskFacetCounts(request.Context())
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "list_project_task_counts_failed")
+		return
+	}
 	s.decorateChannelProjects(request.Context(), page.Items)
-	response := map[string]any{"ok": true}
+	response := map[string]any{"ok": true, "active_task_count": counts.Status[string(domain.TaskActive)]}
 	if options.Summary {
-		response["projects"] = summarizeProjects(page.Items)
+		response["projects"] = summarizeProjects(page.Items, counts)
 	} else {
-		response["projects"] = page.Items
+		items := make([]projectListItem, 0, len(page.Items))
+		for _, item := range page.Items {
+			items = append(items, projectListItem{Project: item, projectTaskCounts: countsForProject(counts, item.ID)})
+		}
+		response["projects"] = items
 	}
 	if options.Paged {
 		response["has_more"] = page.HasMore
