@@ -260,16 +260,71 @@ async function testConversation(page, viewport) {
   }
 }
 
+const panelTools = ["hardware", "mail", "channel", "browser", "context", "memory"];
+
+async function assertPanelHeader(panel, tool, label) {
+  const header = panel.locator(".task-tool-panel-head");
+  await header.waitFor();
+  const scope = header.locator("small");
+  if (tool === "context") {
+    assert.equal(await scope.innerText(), "Agent · main", label);
+  } else {
+    assert.equal(await scope.count(), 0, label);
+    assert.doesNotMatch(await header.innerText(), /当前任务|Current task/, label);
+  }
+  const layout = await header.evaluate((head, tool) => {
+    const controls = ["#pin-task-tool", "#toggle-task-tool-mode", "#close-task-tool"];
+    const labels = ["h3", "#toggle-task-tool-mode span"];
+    if (tool === "hardware") {
+      controls.push(".hardware-title-group-trigger");
+      labels.push(".hardware-title-group-trigger span");
+    }
+    if (tool === "context") labels.push(".task-tool-panel-scope");
+    const box = node => node.getBoundingClientRect().toJSON();
+    const boxes = selectors => selectors.map(selector => ({selector, ...box(head.querySelector(selector))}));
+    return {
+      header: box(head),
+      controls: boxes(controls),
+      labels: boxes(labels),
+      text: labels.map(selector => {
+        const node = head.querySelector(selector);
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return {selector, lines: range.getClientRects().length, width: range.getBoundingClientRect().width};
+      }),
+      overlap: box(head.querySelector(".task-tool-panel-title-row")).right - box(head.querySelector(".task-tool-panel-actions")).left,
+    };
+  }, tool);
+  const middle = box => (box.top + box.bottom) / 2;
+  const aligned = (boxes, value, description) => {
+    const positions = boxes.map(value);
+    assert.ok(Math.max(...positions) - Math.min(...positions) <= 1, `${label} ${description}: ${positions.join(", ")}`);
+  };
+  assert.equal(layout.header.height, 52, label);
+  aligned([layout.header, ...layout.controls, ...layout.labels], middle, "vertical centers");
+  aligned(layout.controls, box => box.top, "control tops");
+  aligned(layout.controls, box => box.bottom, "control bottoms");
+  for (const box of layout.controls) assert.equal(box.height, 30, `${label} ${box.selector} height`);
+  for (const box of [...layout.controls, ...layout.labels]) {
+    assert.ok(box.width > 0 && box.left >= layout.header.left - 1 && box.right <= layout.header.right + 1,
+      `${label} ${box.selector} is clipped: ${JSON.stringify(box)}`);
+  }
+  for (const [index, text] of layout.text.entries()) {
+    assert.equal(text.lines, 1, `${label} ${text.selector} lines`);
+    assert.ok(text.width <= layout.labels[index].width + 1, `${label} ${text.selector} text is clipped`);
+  }
+  assert.ok(layout.overlap <= 1, `${label} title overlaps actions by ${layout.overlap}px`);
+}
+
 async function testPanels(page, viewport) {
   const panel = page.locator(".task-tool-panel.open");
   const body = page.locator("#task-tool-panel-body");
   const switchMode = page.locator("#toggle-task-tool-mode");
-  for (const tool of ["hardware", "mail", "channel", "browser", "context", "memory"]) {
+  for (const tool of panelTools) {
     await page.locator(`[data-task-tool="${tool}"]`).click();
     await panel.waitFor();
     for (const mode of ["split", "fullscreen"]) {
-      const scope = panel.locator(".task-tool-panel-title small");
-      assert.equal(await scope.innerText(), tool === "context" ? "Agent · main" : "当前任务");
+      await assertPanelHeader(panel, tool, `${viewport.width}x${viewport.height} ${tool} ${mode}`);
       await fitsWidth(panel);
       await fitsInside(page.locator("#close-task-tool"), panel);
       if (tool === "hardware") {
@@ -387,7 +442,14 @@ try {
     console.log(`Task detail and six panels passed at ${viewport.width} × ${viewport.height}`);
     await page.close();
   }
-  const {page, errors} = await openFixture(browser, {width: 1440, height: 720}, "en-US");
+  const {page, errors} = await openFixture(browser, {width: 360, height: 720}, "en-US");
+  const panel = page.locator(".task-tool-panel.open");
+  for (const tool of panelTools) {
+    await page.locator(`[data-task-tool="${tool}"]`).click();
+    await assertPanelHeader(panel, tool, `en-US 360x720 ${tool}`);
+    await page.locator("#close-task-tool").click();
+    await panel.waitFor({state: "detached"});
+  }
   await page.locator('[data-task-tool="context"]').click();
   const context = page.locator(".ctx-view");
   await context.waitFor();
@@ -397,7 +459,7 @@ try {
   await page.locator('[data-task-tool="mail"]').click();
   await page.getByText("Approval required for each email").waitFor();
   assert.deepEqual(errors, []);
-  console.log("Context and mail copy passed in English");
+  console.log("All six panel headers, context copy, and mail copy passed in English");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

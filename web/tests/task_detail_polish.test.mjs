@@ -5,7 +5,7 @@ import {readFile} from "node:fs/promises";
 const fromBuild = name => new URL(`../build/${name}.js`, import.meta.url);
 const agentsURL = fromBuild("task_agents");
 const {agentConfigSummary, renderAgentConfigForm, renderConversationWithOrchestration, renderContextMetrics} = await import(agentsURL);
-const {taskToolScope} = await import(fromBuild("task_tools"));
+const {renderTaskToolPanel} = await import(fromBuild("task_tools"));
 const {desktopMonitorLabel} = await import(fromBuild("desktop_panel"));
 const source = await readFile(agentsURL, "utf8");
 const {applyLocale} = await import(new URL(source.match(/from "(\.\/i18n\.js[^"]*)"/)[1], agentsURL));
@@ -18,19 +18,29 @@ test("monitor labels keep meaningful models and render a friendly Windows displa
   assert.equal(desktopMonitorLabel({...monitor, name: ""}, 2), "显示器 3 (主) · 2240 × 1400");
 });
 
-test("drawer scopes and session labels follow the active language", () => {
-  for (const tool of ["hardware", "mail", "browser", "channel", "memory"]) {
-    assert.equal(taskToolScope(tool, "worker"), "当前任务");
+test("only the context panel renders an escaped scope label alongside its heading", () => {
+  for (const locale of ["zh-CN", "en-US"]) {
+    applyLocale(locale);
+    try {
+      const header = tool => renderTaskToolPanel(tool, {task: {}}, '<worker "x">', "", "split")
+        .match(/<header\b[^>]*>[\s\S]*?<\/header>/)[0];
+      for (const tool of ["hardware", "mail", "browser", "channel", "memory"]) {
+        assert.doesNotMatch(header(tool), /<small\b|当前任务|Current task/, `${locale} ${tool}`);
+      }
+      assert.match(header("context"), /<h3>[^<]+<\/h3><small class="task-tool-panel-scope" title="Agent · &lt;worker &quot;x&quot;&gt;">Agent · &lt;worker &quot;x&quot;&gt;<\/small>/);
+    } finally {
+      applyLocale("zh-CN");
+    }
   }
-  assert.equal(taskToolScope("context", "worker"), "Agent · worker");
-  assert.match(taskToolScope("context", "<worker>"), /worker/);
+});
+
+test("session labels follow the active language", () => {
   const context = {agent_id: "worker", metrics: {session_active: true, session_id: "abc-123"}};
   const chinese = renderContextMetrics(context);
   assert.match(chinese, /累计缓存.*会话文件不可用/s);
   assert.match(chinese, /class="session-id" title="abc-123".*data-copy-session-id="abc-123"/s);
   applyLocale("en-US");
   try {
-    assert.equal(taskToolScope("memory", "worker"), "Current task");
     assert.match(renderContextMetrics(context), /Cached input.*Session file unavailable/s);
     assert.match(renderContextMetrics(context), /Compact context.*Reset session/s);
   } finally {

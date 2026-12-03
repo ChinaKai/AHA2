@@ -83,7 +83,7 @@ export function renderTaskToolContent(
 }
 
 export function taskToolScope(tool: TaskTool | "", agentID: string): string {
-  return tool === "context" ? t("task.tool.agentScope", {agent: agentID}) : t("task.tool.taskScope");
+  return tool === "context" ? t("task.tool.agentScope", {agent: agentID}) : "";
 }
 
 export function renderTaskToolPanel(
@@ -99,6 +99,8 @@ export function renderTaskToolPanel(
 ): string {
   const switchLabel = t(mode === "split" ? "task.tool.expand" : "task.tool.split");
   const hardwareSwitcher = tool === "hardware" ? renderHardwareGroupSwitcher(detail) : "";
+  const scope = escapeHTML(taskToolScope(tool, agentID));
+  const scopeLabel = scope ? `<small class="task-tool-panel-scope" title="${scope}">${scope}</small>` : "";
   const pinLabel = tr(pinned ? "取消固定" : "固定面板");
   const close = tr("关闭");
   const actions = `<div class="task-tool-panel-actions">
@@ -107,7 +109,7 @@ export function renderTaskToolPanel(
     <button type="button" id="close-task-tool" class="icon-button" title="${close}" aria-label="${close}">${icon("close")}</button>
   </div>`;
   const desktop = tool === "browser" && typeof desktopContent === "function" && !detail.task.read_only;
-  const header = `<header class="task-tool-panel-head${desktop ? " desktop-task-header" : ""}"><div class="task-tool-panel-title"><div class="task-tool-panel-title-row"><h3>${escapeHTML(taskToolTitle(tool))}</h3>${hardwareSwitcher}</div><small>${escapeHTML(taskToolScope(tool, agentID))}</small></div>${actions}</header>`;
+  const header = `<header class="task-tool-panel-head${desktop ? " desktop-task-header" : ""}"><div class="task-tool-panel-title"><div class="task-tool-panel-title-row"><h3>${escapeHTML(taskToolTitle(tool))}</h3>${scopeLabel}${hardwareSwitcher}</div></div>${actions}</header>`;
   const resizer = `<div id="task-tool-resizer" class="task-tool-resizer" role="separator" aria-label="调整工具面板宽度" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="70" tabindex="0" title="拖动调整宽度，双击恢复默认"></div>`;
   const panel = `<aside class="task-tool-panel ${tool ? "open" : ""} ${mode}${desktop ? " desktop-task-panel" : ""}" data-task-panel="${tool}">${resizer}`;
   if (desktop && typeof desktopContent === "function") return `${panel}${desktopContent(detail, header)}</aside>`;
