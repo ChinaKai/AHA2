@@ -923,6 +923,13 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	}
 	locked = false
 	s.petTaskMu.Unlock()
+	if !assistant.PetEnabled && workspaceID != assistant.PetWorkspaceID {
+		// A queued wake-only Turn may have been cancelled by the switch.
+		// Explicit owner messages still need a scheduler pass on the new host.
+		if _, _, err := s.scheduleAgent(ctx, petTaskID, "main"); err != nil {
+			return OwnerAssistantView{}, err
+		}
+	}
 	return s.OwnerAssistant(ctx)
 }
 

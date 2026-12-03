@@ -9850,7 +9850,7 @@ window.addEventListener("aha:open-advanced", () => {
   render();
   void ensureViewData("advanced").then(() => render());
 });
-window.addEventListener("aha:pet-runtime-workspace-changed", () => {
+window.addEventListener("aha:runtime-workspace-changed", () => {
   resourceStates.workspaces.loaded = false;
 });
 window.addEventListener("aha:pet-reset", event => {

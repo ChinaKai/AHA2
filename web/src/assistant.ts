@@ -714,7 +714,7 @@ async function loadPetModelContext(force = false): Promise<void> {
   if (petModelContextLoading && !force) return petModelContextLoading;
   petModelContextLoading = (async () => {
     const [picker, models, accounts, workspaces] = await Promise.all([
-      loadPetModelPicker(), api.models(), api.codexAccounts(), api.workspaces("project_pet"),
+      loadPetModelPicker(), api.models(), api.codexAccounts(), api.workspaces(),
     ]);
     petModelPicker = picker;
     petModelContext = {
@@ -741,9 +741,10 @@ function renderPetModelPicker(selection = petModelSelection()): void {
     return;
   }
   const workspace = petModelContext.workspaces.find(item => item.id === petRuntimeWorkspaceSelect().value);
+  const agyProbe = petModelPicker.petAgyProbe(petModelContext.workspaces, workspace);
   const options = petModelPicker.buildModelSourceOptions(
     petModelContext.models, petModelContext.accounts,
-    petModelPicker.claudeCatalogFromWorkspace(workspace), selection, {workspace, agyProbe: workspace?.capabilities?.agy},
+    petModelPicker.claudeCatalogFromWorkspace(workspace), selection, {workspace, agyProbe},
   );
   settingsPetModelHost.innerHTML = petModelPicker.modelSourceFieldsHTML("pet-model", options, selection);
   petModelPicker.bindModelSourceFields("pet-model", options);
@@ -949,7 +950,7 @@ async function savePetSettings(): Promise<void> {
     const previousWorkspaceID = view.pet_workspace_id;
     const result = await api.updatePetSettings(readPetSettings());
     if (result.pet_workspace_id && result.pet_workspace_id !== previousWorkspaceID) {
-      window.dispatchEvent(new Event("aha:pet-runtime-workspace-changed"));
+      window.dispatchEvent(new Event("aha:runtime-workspace-changed"));
     }
     view = {
       ...view, assistant: result.assistant, models: result.models || view.models,

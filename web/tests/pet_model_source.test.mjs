@@ -225,7 +225,17 @@ test("runtime workspace options only include writable choices from the host proj
   const options = parseOptions(picker.runtimeWorkspaceOptionsHTML(workspaces, "project_pet", "remote"));
   assert.deepEqual(options.map(item => [item.value, item.selected]), [["workspace_pet", false], ["remote", true]]);
   assert.match(assistant, /pet_workspace_id: petRuntimeWorkspaceSelect\(\)\.value/);
-  assert.match(assistant, /workspace,\s*agyProbe: workspace\?\.capabilities\?\.agy/);
+  assert.match(assistant, /petModelPicker\.petAgyProbe\(petModelContext\.workspaces, workspace\)/);
+});
+
+test("pet agy options reuse local detection only when a local host lacks its own probe", () => {
+  const pet = {id: "workspace_pet", transport: "native", locality: "local"};
+  const local = {id: "local", transport: "native", locality: "local", capabilities: {agy: agyProbe}};
+  const remote = {id: "remote", transport: "ssh", locality: "remote"};
+  const absent = {status: "not_installed"};
+  assert.equal(picker.petAgyProbe([local, remote], pet), agyProbe);
+  assert.equal(picker.petAgyProbe([local, remote], remote), undefined);
+  assert.equal(picker.petAgyProbe([local], {...pet, capabilities: {agy: absent}}), absent);
 });
 
 test("changing a channel runtime workspace changes the CLI availability", () => {

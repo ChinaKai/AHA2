@@ -174,6 +174,9 @@ func (s *Service) storeModelForPetRuntime(ctx context.Context, modelID string) (
 
 // EnsurePetProject exposes the cold-start catalog entries without starting the pet.
 func (s *Service) EnsurePetProject(ctx context.Context) error {
+	if _, err := s.store.Workspace(ctx, petWorkspaceID); !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	_, err := s.ensurePetWorkspace(ctx)

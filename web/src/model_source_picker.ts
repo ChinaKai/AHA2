@@ -260,6 +260,15 @@ function agyEntries(probe: WorkspaceProbe | undefined, saved: ModelSourceSelecti
   return {entries, reason};
 }
 
+export function petAgyProbe(workspaces: Workspace[], selected?: Workspace): WorkspaceProbe | undefined {
+  const localNative = (item: Workspace) => !item.read_only && !item.channel_retired &&
+    item.transport === "native" && (!item.locality || item.locality === "local");
+  if (!selected || !localNative(selected) || selected.capabilities?.agy) {
+    return selected?.capabilities?.agy;
+  }
+  return workspaces.find(item => localNative(item) && item.capabilities?.agy)?.capabilities?.agy;
+}
+
 export function runtimeWorkspaceOptionsHTML(workspaces: Workspace[], projectID: string, selectedID: string): string {
   const eligible = workspaces.filter(item => item.project_id === projectID && !item.read_only && !item.channel_retired);
   if (!eligible.some(item => item.id === selectedID) && selectedID) {

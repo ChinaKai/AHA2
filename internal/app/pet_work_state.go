@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -309,6 +310,26 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 	agenda := s.PetAgenda(ctx)
 	english := s.petUsesEnglish(ctx)
 	core := s.petCoreDigest(ctx, english)
+	labPath := s.petCorePath(ctx, petLabDir)
+	workspaceID, workDir := assistant.PetWorkspaceID, ""
+	for _, task := range tasks {
+		if task.ID == petTaskID {
+			workspaceID, workDir = task.WorkspaceID, task.TaskWorkspacePath
+			break
+		}
+	}
+	workspace, err := s.store.Workspace(ctx, workspaceID)
+	if err == nil {
+		if workDir == "" {
+			workDir = workspace.RootPath
+		}
+		if paths, snapshot := petCoreSnapshotPaths(s.petWorkspaceRoot(ctx), workspace, workDir, "main"); snapshot {
+			core.Paths = paths
+		}
+		labPath = petExecutionPath(workspace, workDir, petLabDir)
+	} else if workspaceID != petWorkspaceID || !errors.Is(err, sql.ErrNoRows) {
+		return PetWorkState{}, err
+	}
 	state := PetWorkState{
 		Core:      core,
 		Approvals: approvals, PendingApprovals: len(pendingApprovals),
@@ -316,9 +337,9 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		IgnoredTasks:  make([]PetIgnoredTask, 0),
 		Notifications: make([]PetNotification, 0),
 		Work:          make([]PetWorkItem, 0),
-		OpenLoops:     loops, OpenLoopsPath: s.petOpenLoopsPath(ctx), OpenLoopsNote: petLoopsNote(loops),
-		Agenda: agenda, AgendaPath: s.petAgendaPath(ctx), AgendaNote: petAgendaNote(agenda),
-		LabPath: s.petLabPath(ctx),
+		OpenLoops:     loops, OpenLoopsPath: core.Paths.Loops, OpenLoopsNote: petLoopsNote(loops),
+		Agenda: agenda, AgendaPath: core.Paths.Agenda, AgendaNote: petAgendaNote(agenda),
+		LabPath: labPath,
 	}
 	if len(stalledTasks) > 0 {
 		state.StalledTasksNote = petStalledAdvanceRule(english, assistant)

@@ -126,14 +126,6 @@ func (s *Store) UpdateOwnerPetSettings(ctx context.Context, id string, enabled b
 	if err != nil {
 		return err
 	}
-	if len(workspaceID) > 0 && workspaceID[0] != "" {
-		if err := movePetRuntimeWorkspaceTx(ctx, tx, workspaceID[0], updatedAt); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE owner_assistants SET pet_workspace_id=NULLIF(?,'workspace_pet') WHERE id=?`, workspaceID[0], id); err != nil {
-			return err
-		}
-	}
 	if !enabled {
 		// Keep the conversation and running Turn. Pending system wakes must
 		// not become follow-up Turns after the owner switches the pet off.
@@ -141,6 +133,14 @@ func (s *Store) UpdateOwnerPetSettings(ctx context.Context, id string, enabled b
 			UPDATE agent_inbox SET status='cancelled',processed_at=?
 			WHERE task_id='task_pet' AND source_kind=? AND status='pending'`,
 			timeString(updatedAt), domain.PetWakeSourceKind); err != nil {
+			return err
+		}
+	}
+	if len(workspaceID) > 0 && workspaceID[0] != "" {
+		if err := movePetRuntimeWorkspaceTx(ctx, tx, workspaceID[0], !enabled, updatedAt); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE owner_assistants SET pet_workspace_id=NULLIF(?,'workspace_pet') WHERE id=?`, workspaceID[0], id); err != nil {
 			return err
 		}
 	}

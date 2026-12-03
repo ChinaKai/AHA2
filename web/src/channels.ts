@@ -364,7 +364,10 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
       };
       if (saveButton) saveButton.disabled = true;
       try {
-        await api.updateChannelInstance(instance.id, {config: configUpdate, runtime_workspace_id: workspaceSelect.value}, instance.revision);
+        const saved = await api.updateChannelInstance(instance.id, {config: configUpdate, runtime_workspace_id: workspaceSelect.value}, instance.revision);
+        if (saved.instance.runtime_workspace_id !== instance.runtime_workspace_id) {
+          window.dispatchEvent(new Event("aha:runtime-workspace-changed"));
+        }
         const policy = dialog.querySelector<HTMLElement>("[data-channel-settings-policy]");
         if (policy && context.knowledgeVaultEnabled === true) {
           const sourceByRoot = new Map(channelKnowledgeSources(context).map(source => [source.root, source]));

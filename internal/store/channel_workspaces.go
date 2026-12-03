@@ -7,10 +7,19 @@ import (
 )
 
 // Refresh default sessions in place so group policy, receipt history, members
-// and delivery links stay attached to the same external conversation.
+// and delivery links stay attached to the same external conversation. Wait for
+// the winning Turn's round to settle so its final reply has been queued.
 func refreshChannelRuntimeSessionsTx(ctx context.Context, tx *sql.Tx, instanceID, projectID string, at time.Time) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT c.id FROM channel_conversations c
+		SELECT c.id, EXISTS (
+			SELECT 1 FROM turns t LEFT JOIN task_rounds round ON round.id=t.round_id
+			WHERE (t.status IN ('queued','preparing','starting','running','waiting')
+			    OR (t.status='succeeded' AND round.status IN ('running','waiting')))
+			AND (t.task_id=c.host_task_id OR t.task_id IN (
+				SELECT r.target_task_id FROM channel_task_routes r
+				WHERE r.conversation_id=c.id AND r.state='active'
+			))
+		) FROM channel_conversations c
 		JOIN channel_endpoints e ON e.id=c.endpoint_id
 		WHERE c.instance_id=? AND c.status='active' AND e.kind IN ('assistant_dm','group_digital_human')
 			AND NOT EXISTS (
@@ -23,9 +32,14 @@ func refreshChannelRuntimeSessionsTx(ctx context.Context, tx *sql.Tx, instanceID
 	var ids []string
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var active bool
+		if err := rows.Scan(&id, &active); err != nil {
 			rows.Close()
 			return err
+		}
+		if active {
+			rows.Close()
+			return ErrActiveTurn
 		}
 		ids = append(ids, id)
 	}

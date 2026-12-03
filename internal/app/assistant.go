@@ -317,7 +317,24 @@ func (s *Service) checkPetAgyModel(ctx context.Context, workspaceID, wireModel s
 	if err != nil {
 		return fmt.Errorf("读取宠物 Workspace 的 agy 探测结果失败：%w", err)
 	}
+	if localNativePetProbeHost(workspace) && workspace.Capabilities["agy"] == nil {
+		// Older versions kept the built-in pet workspace read-only. A probe
+		// from another writable workspace on this host sees the same CLI.
+		workspaces, err := s.store.ListWorkspaces(ctx, "")
+		if err != nil {
+			return fmt.Errorf("读取本机 Workspace 的 agy 探测结果失败：%w", err)
+		}
+		for _, candidate := range workspaces {
+			if candidate.Capabilities["agy"] != nil && localNativePetProbeHost(candidate) {
+				return workspacepkg.CheckAgyModel(candidate, wireModel)
+			}
+		}
+	}
 	return workspacepkg.CheckAgyModel(workspace, wireModel)
+}
+
+func localNativePetProbeHost(workspace domain.Workspace) bool {
+	return !workspace.ReadOnly && workspace.Transport == "native" && (workspace.Locality == "" || workspace.Locality == "local")
 }
 
 // providerAPIKey is the single credential lookup used by both chat and the

@@ -192,10 +192,6 @@ func (s *Service) PetOpenLoops(ctx context.Context) string {
 	return activePetLoops(string(data))
 }
 
-func (s *Service) petOpenLoopsPath(ctx context.Context) string {
-	return s.petCorePath(ctx, petCoreLoopsPath)
-}
-
 // PetAgenda returns the pet's own initiative queue. Unlike open loops, which
 // often wait on the owner, agenda items are things the pet can advance without
 // a new decision.
@@ -216,19 +212,6 @@ func (s *Service) PetAgenda(ctx context.Context) string {
 
 func (s *Service) petAgendaPath(ctx context.Context) string {
 	return s.petCorePath(ctx, petCoreAgendaPath)
-}
-
-func (s *Service) petLabPath(ctx context.Context) string {
-	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
-	if err == nil {
-		if item, err := s.store.Workspace(ctx, assistant.PetWorkspaceID); err == nil {
-			if item.Transport == "native" {
-				return filepath.Join(item.RootPath, petLabDir)
-			}
-			return workspacepkg.JoinRemotePath(item, item.RootPath, petLabDir)
-		}
-	}
-	return s.petCorePath(ctx, petLabDir)
 }
 
 func (s *Service) petCorePath(ctx context.Context, relative string) string {
@@ -343,21 +326,37 @@ func petCoreDocument(title, body string) string {
 	return "# " + title + "\n\n" + body + "\n"
 }
 
+func petExecutionPath(workspace domain.Workspace, workDir string, parts ...string) string {
+	if workspace.Transport == "native" {
+		return filepath.Join(append([]string{workDir}, parts...)...)
+	}
+	return workspacepkg.JoinRemotePath(workspace, workDir, parts...)
+}
+
+// petCoreSnapshotPaths is shared by the Turn prompt and work-state readback.
+func petCoreSnapshotPaths(memoryRoot string, workspace domain.Workspace, workDir, agentID string) (PetCorePaths, bool) {
+	if workspace.Transport == "native" && filepath.Clean(workDir) == filepath.Clean(memoryRoot) {
+		return PetCorePaths{}, false
+	}
+	path := func(relative string) string {
+		return petExecutionPath(workspace, workDir, ".aha2-context", petTaskID, agentID, relative)
+	}
+	return PetCorePaths{
+		Identity: path(petCoreIdentityPath), Principles: path(petCorePrinciplesPath),
+		Loops: path(petCoreLoopsPath), Agenda: path(petCoreAgendaPath),
+	}, true
+}
+
 // petTurnCore uses one read for both the digest and the remote files so the
 // prompt always describes the snapshot it was paired with.
 func (s *Service) petTurnCore(ctx context.Context, workspace domain.Workspace, workDir, agentID string, english bool) (string, map[string]string, error) {
 	root := s.petWorkspaceRoot(ctx)
 	digest, files := readPetCoreDigest(root, english)
-	if workspace.Transport == "native" && filepath.Clean(workDir) == filepath.Clean(root) {
+	paths, remote := petCoreSnapshotPaths(root, workspace, workDir, agentID)
+	if !remote {
 		return petCoreDigestPrompt(digest, english), nil, nil
 	}
-	join := func(parts ...string) string {
-		if workspace.Transport == "native" {
-			return filepath.Join(append([]string{workDir}, parts...)...)
-		}
-		return workspacepkg.JoinRemotePath(workspace, workDir, parts...)
-	}
-	labPath := join(petLabDir)
+	labPath := petExecutionPath(workspace, workDir, petLabDir)
 	if workspace.Transport == "native" {
 		if err := os.MkdirAll(labPath, 0o700); err != nil {
 			return "", nil, err
@@ -365,16 +364,10 @@ func (s *Service) petTurnCore(ctx context.Context, workspace domain.Workspace, w
 	} else if err := workspacepkg.EnsureRemoteDirectory(ctx, workspacepkg.RunnerFor(workspace), labPath); err != nil {
 		return "", nil, err
 	}
-	snapshotPath := func(relative string) string {
-		return join(".aha2-context", petTaskID, agentID, relative)
-	}
-	digest.Paths = PetCorePaths{
-		Identity: snapshotPath(petCoreIdentityPath), Principles: snapshotPath(petCorePrinciplesPath),
-		Loops: snapshotPath(petCoreLoopsPath), Agenda: snapshotPath(petCoreAgendaPath),
-	}
-	snapshot := make(map[string]string, 4)
-	for _, relative := range []string{petCoreIdentityPath, petCorePrinciplesPath, petCoreLoopsPath, petCoreAgendaPath} {
-		snapshot[snapshotPath(relative)] = files[relative]
+	digest.Paths = paths
+	snapshot := map[string]string{
+		paths.Identity: files[petCoreIdentityPath], paths.Principles: files[petCorePrinciplesPath],
+		paths.Loops: files[petCoreLoopsPath], paths.Agenda: files[petCoreAgendaPath],
 	}
 	note := "以下路径是本轮的只读快照。使用 pet_update_core 和 pet_write_worklog 写回 AHA2 控制面。"
 	if english {

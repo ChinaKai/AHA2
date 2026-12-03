@@ -101,7 +101,7 @@ func (s *Store) EnsurePetWorkspace(ctx context.Context, project domain.Project, 
 
 // movePetRuntimeWorkspaceTx must run in the settings transaction. A queued
 // Turn already owns the old execution host even before its backend starts.
-func movePetRuntimeWorkspaceTx(ctx context.Context, tx *sql.Tx, workspaceID string, at time.Time) error {
+func movePetRuntimeWorkspaceTx(ctx context.Context, tx *sql.Tx, workspaceID string, disabling bool, at time.Time) error {
 	if err := validateRuntimeWorkspaceTx(ctx, tx, "project_pet", workspaceID); err != nil {
 		return err
 	}
@@ -112,6 +112,11 @@ func movePetRuntimeWorkspaceTx(ctx context.Context, tx *sql.Tx, workspaceID stri
 	}
 	if err != nil {
 		return err
+	}
+	if disabling {
+		if err := cancelQueuedPetWakeForWorkspaceSwitchTx(ctx, tx, at); err != nil {
+			return err
+		}
 	}
 	var active bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turns WHERE task_id='task_pet'

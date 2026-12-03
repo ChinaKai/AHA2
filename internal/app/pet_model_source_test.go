@@ -103,11 +103,13 @@ func TestPetModelSettingsAndChatUseAgy(t *testing.T) {
 	probe := func(status string, ids ...string) map[string]any {
 		return map[string]any{"agy": map[string]any{"status": status, "model_ids": ids}}
 	}
-	petWorkspace.Capabilities = probe("ready", "fixture-model")
-	if err := f.database.UpdateWorkspaceDetection(f.ctx, petWorkspace); err != nil {
+	local := petWorkspace
+	local.ID = "workspace-local-agy"
+	local.Capabilities = probe("ready", "fixture-model")
+	if err := f.database.CreateWorkspace(f.ctx, local); err != nil {
 		t.Fatal(err)
 	}
-	remote := petWorkspace
+	remote := local
 	remote.ID, remote.Locality, remote.Transport = "workspace-remote-agy", "remote", "ssh"
 	remote.Capabilities = probe("ready", "remote-only-model")
 	if err := f.database.CreateWorkspace(f.ctx, remote); err != nil {

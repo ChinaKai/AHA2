@@ -1,13 +1,16 @@
 package app
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -91,6 +94,22 @@ func TestPetRuntimeWorkspaceColdStartAndSwitch(t *testing.T) {
 	setup, err := f.service.prepareAgentAPIForTurn(f.ctx, remote, got, remote.RootPath, "codex")
 	if err != nil || setup.URL != remote.AgentAPIURL {
 		t.Fatalf("Agent API setup: %#v, %v", setup, err)
+	}
+	f.service.agentAPIURL = "http://127.0.0.1:8766"
+	remoteProxy := &workspacepkg.AgentAPIProxy{URL: "http://127.0.0.1:41000"}
+	f.service.agentAPIProxyStartFn = func(_ context.Context, ws domain.Workspace, task domain.Task, dir, target, scheme, _ string) (*workspacepkg.AgentAPIProxy, error) {
+		if ws.ID != got.WorkspaceID || task.ID != petTaskID || dir != remote.RootPath || target != "127.0.0.1:43210" || scheme != "http" {
+			t.Fatalf("wrong pet SSH relay target: workspace=%s dir=%s target=%s scheme=%s", ws.ID, dir, target, scheme)
+		}
+		return remoteProxy, nil
+	}
+	agy, err := f.service.prepareAgentAPIForTurn(f.ctx, remote, got, remote.RootPath, "agy")
+	localAPI, localErr := f.service.AgentAPISettings(f.ctx)
+	if err != nil || localErr != nil || agy.URL != localAPI.EffectiveURL || agy.MCPProxyExpose == nil {
+		t.Fatalf("agy must expose a local upstream over SSH: %#v, %v, %v", agy, err, localErr)
+	}
+	if url, closer, err := agy.MCPProxyExpose(f.ctx, "127.0.0.1:43210"); err != nil || url != remoteProxy.URL || closer != remoteProxy {
+		t.Fatalf("expose agy relay: URL=%q, err=%v", url, err)
 	}
 	input.WorkspaceID = local.ID
 	view, err = f.service.UpdateOwnerPetSettings(f.ctx, input)
@@ -209,5 +228,165 @@ func TestPetRuntimeWorkspaceRejectsActiveTurn(t *testing.T) {
 	historical, err := f.database.Turn(f.ctx, turnOnCustom.ID)
 	if err != nil || historical.Status != domain.TurnSucceeded {
 		t.Fatalf("historical Turn after deleting the former workspace: %#v, %v", historical, err)
+	}
+}
+
+func TestPetRuntimeWorkspaceRemoteAgyUsesOnlyItsOwnProbe(t *testing.T) {
+	f := newPetTaskFixture(t)
+	local, err := f.service.ensurePetWorkspace(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.Capabilities = map[string]any{"agy": map[string]any{"status": "ready", "model_ids": []string{"local-model"}}}
+	if err := f.database.UpdateWorkspaceDetection(f.ctx, local); err != nil {
+		t.Fatal(err)
+	}
+	remote := domain.Workspace{ID: "pet-remote-agy", ProjectID: petProjectID, Name: "Remote", Locality: "remote",
+		Transport: "ssh", RootPath: "/srv/pet", CreatedAt: f.createdAt, UpdatedAt: f.createdAt}
+	if err := f.database.CreateWorkspace(f.ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.checkPetAgyModel(f.ctx, remote.ID, "local-model"); err == nil || !strings.Contains(err.Error(), "未检测到") {
+		t.Fatalf("unprobed SSH workspace borrowed local detection: %v", err)
+	}
+	remote.Capabilities = map[string]any{"agy": map[string]any{"status": "ready", "model_ids": []string{"remote-model"}}}
+	if err := f.database.UpdateWorkspaceDetection(f.ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	input := petSettingsWithModel(domain.ModelSourceAgyNative, "", "remote-model", "")
+	input.Enabled, input.WorkspaceID = false, remote.ID
+	view, err := f.service.UpdateOwnerPetSettings(f.ctx, input)
+	if err != nil || view.PetWorkspaceID != remote.ID || !view.PetModelAvailable || view.PetWireModel != "remote-model" {
+		t.Fatalf("remote agy selection: %#v, %v", view, err)
+	}
+}
+
+func TestPetRuntimeWorkspaceWorkStateUsesRemoteSnapshotPaths(t *testing.T) {
+	f := newPetTaskFixture(t)
+	f.createPetDraft(t, petTaskIntro)
+	remote := domain.Workspace{ID: "pet-remote-state", ProjectID: petProjectID, Name: "Remote", Locality: "remote",
+		Transport: "ssh", RootPath: "/srv/pet", CreatedAt: f.createdAt, UpdatedAt: f.createdAt}
+	if err := f.database.CreateWorkspace(f.ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.PetUpdateCore(f.ctx, "agenda", "# Agenda\n- [next] Read this agenda"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.UpdateOwnerPetSettings(f.ctx, PetSettingsInput{WorkspaceID: remote.ID, Actions: []string{"walk"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Match the workDir selection in runTurn when a Task has a prepared path.
+	workDir := "/srv/pet/prepared"
+	if err := f.database.UpdateTaskWorkspace(f.ctx, petTaskID, workDir, "", "", "", timeString(f.createdAt)); err != nil {
+		t.Fatal(err)
+	}
+	output, err := f.service.PetMCPToolForTask(f.ctx, petTaskID, "aha_pet_work_state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state PetWorkState
+	if err := json.Unmarshal([]byte(output), &state); err != nil {
+		t.Fatal(err)
+	}
+	root := workDir + "/.aha2-context/task_pet/main/core"
+	want := PetCorePaths{Identity: root + "/identity.md", Principles: root + "/principles.md", Loops: root + "/loops.md", Agenda: root + "/agenda.md"}
+	if state.Core.Paths != want || state.AgendaPath != want.Agenda || state.OpenLoopsPath != want.Loops ||
+		state.LabPath != workDir+"/pet-lab" || !strings.Contains(state.Agenda, "Read this agenda") {
+		t.Fatalf("unexpected pet work state paths: core=%+v, agenda=%q, loops=%q, lab=%q", state.Core.Paths, state.AgendaPath, state.OpenLoopsPath, state.LabPath)
+	}
+	if strings.Contains(output, f.service.petWorkspaceRoot(f.ctx)) {
+		t.Fatal("remote work state exposed the control plane's pet memory path")
+	}
+}
+
+func TestPetRuntimeWorkspaceWarmCatalogSkipsPetTaskLock(t *testing.T) {
+	f := newPetTaskFixtureWithEnabled(t, &stubExecutor{}, false)
+	if err := f.service.EnsurePetProject(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.service.petTaskMu.Lock()
+	defer f.service.petTaskMu.Unlock()
+	result := make(chan error, 1)
+	go func() { result <- f.service.EnsurePetProject(f.ctx) }()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("catalog lookup waited for the pet Task lock")
+	}
+}
+
+func TestPetRuntimeWorkspaceDisableSwitchCancelsOnlyQueuedWakes(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		name := "wake only"
+		if mixed {
+			name = "mixed with owner message"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newPetTaskFixture(t)
+			task := f.createPetDraft(t, petTaskIntro)
+			if _, err := f.service.StartTask(f.ctx, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			custom := domain.Workspace{ID: "pet-custom", ProjectID: petProjectID, Name: "Custom", RootPath: t.TempDir(),
+				Transport: "native", Locality: "local", CreatedAt: f.createdAt, UpdatedAt: f.createdAt}
+			if err := f.database.CreateWorkspace(f.ctx, custom); err != nil {
+				t.Fatal(err)
+			}
+			wake := domain.Message{ID: "test-wake", TaskID: task.ID, Role: "user", Sender: "aha", Content: "wake", CreatedAt: f.createdAt}
+			round, item, _, err := f.database.EnqueuePetWake(f.ctx, wake, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			items := []domain.AgentInboxItem{item}
+			if mixed {
+				message := domain.Message{ID: "test-owner", TaskID: task.ID, Role: "user", Sender: "owner", Content: "manual", CreatedAt: f.createdAt}
+				_, ownerItem, _, err := f.database.EnqueueOwnerMessage(f.ctx, message, "main", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				items = append(items, ownerItem)
+			}
+			// Claim without starting the worker to reproduce the queued window.
+			turn, _, err := f.database.ClaimInboxAndCreateTurn(f.ctx, domain.Turn{
+				ID: "queued-pet", TaskID: task.ID, RoundID: round.ID, InputMessageID: round.InputMessageID, AgentID: "main", Status: domain.TurnQueued,
+				RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, InboxBatchID: "pet-wake-batch", QueuedAt: f.createdAt,
+			}, items, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A pending wake must roll back as well if this save is rejected.
+			wake.ID = "pending-wake"
+			if _, _, _, err := f.database.EnqueuePetWake(f.ctx, wake, "main"); err != nil {
+				t.Fatal(err)
+			}
+			view, err := f.service.UpdateOwnerPetSettings(f.ctx, PetSettingsInput{WorkspaceID: custom.ID, Actions: []string{"walk"}})
+			if mixed {
+				if !errors.Is(err, store.ErrActiveTurn) || f.petTask(t).WorkspaceID != petWorkspaceID {
+					t.Fatalf("mixed queued Turn permitted host switch: %#v, %v", view.Assistant, err)
+				}
+				if current, err := f.database.ActiveTurn(f.ctx, task.ID); err != nil || current.ID != turn.ID || current.Status != domain.TurnQueued {
+					t.Fatalf("mixed queued Turn changed: %#v, %v", current, err)
+				}
+				if pending, err := f.database.PendingAgentInbox(f.ctx, task.ID, "main"); err != nil || len(pending) != 1 {
+					t.Fatalf("failed switch changed pending inbox: %#v, %v", pending, err)
+				}
+				return
+			}
+			if err != nil || view.Assistant.PetEnabled || f.petTask(t).WorkspaceID != custom.ID {
+				t.Fatalf("disable and switch with queued wake: %#v, %v", view.Assistant, err)
+			}
+			if current, err := f.database.Turn(f.ctx, turn.ID); err != nil || current.Status != domain.TurnInterrupted {
+				t.Fatalf("queued wake not interrupted: %#v, %v", current, err)
+			}
+			if current, err := f.database.Round(f.ctx, round.ID); err != nil || current.Status != domain.RoundInterrupted {
+				t.Fatalf("wake round not settled: %#v, %v", current, err)
+			}
+			if pending, err := f.database.PendingAgentInbox(f.ctx, task.ID, "main"); err != nil || len(pending) != 0 {
+				t.Fatalf("disable left pending wake: %#v, %v", pending, err)
+			}
+		})
 	}
 }

@@ -22,7 +22,9 @@ func TestChannelRuntimeWorkspaceRefreshesDefaultHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.secrets = secretStore
-	service.application = app.NewService(db, secretStore, app.StubExecutor{})
+	release := make(chan struct{})
+	executor := channelRuntimeSwitchExecutor{release: release}
+	service.application = app.NewService(db, secretStore, executor)
 	t.Cleanup(func() { _ = service.application.Shutdown(ctx) })
 	now := time.Now().UTC()
 	owner := domain.Owner{ID: "runtime-owner", Username: "owner", PasswordHash: "fixture", CreatedAt: now}
@@ -124,9 +126,22 @@ func TestChannelRuntimeWorkspaceRefreshesDefaultHosts(t *testing.T) {
 	if err := db.UpdateWorkspaceDetection(ctx, defaultWorkspace); err != nil {
 		t.Fatal(err)
 	}
-	instance, err = service.UpdateInstance(ctx, owner.ID, instance.ID, "", map[string]any{
-		"runtime_default": map[string]any{"model_source": "provider", "model_id": model.ID},
-	}, instance.Revision, custom.ID)
+	settings := map[string]any{"runtime_default": map[string]any{"model_source": "provider", "model_id": model.ID}}
+	if _, err := service.UpdateInstance(ctx, owner.ID, instance.ID, "", settings, instance.Revision, custom.ID); !errors.Is(err, store.ErrActiveTurn) {
+		t.Fatalf("switch while default hosts are busy: %v", err)
+	}
+	if got := lookup("dm"); got.HostTaskID != dm.HostTaskID {
+		t.Fatalf("busy switch detached the default host: %+v", got)
+	}
+	current, err := db.ChannelInstance(ctx, instance.ID)
+	if err != nil || current.ExecutionWorkspaceID() != defaultWorkspace.ID || current.Revision != instance.Revision {
+		t.Fatalf("busy switch wrote settings: %+v, %v", current, err)
+	}
+	close(release)
+	waitForChannelRuntimeSwitchRound(t, db, dm.HostTaskID)
+	waitForChannelRuntimeSwitchRound(t, db, qa.HostTaskID)
+	waitForChannelRuntimeSwitchRound(t, db, bound.HostTaskID)
+	instance, err = service.UpdateInstance(ctx, owner.ID, instance.ID, "", settings, instance.Revision, custom.ID)
 	if err != nil || instance.HostWorkspaceID != defaultWorkspace.ID || instance.ExecutionWorkspaceID() != custom.ID {
 		t.Fatalf("channel switch: %#v, %v", instance, err)
 	}
@@ -164,5 +179,39 @@ func TestChannelRuntimeWorkspaceRefreshesDefaultHosts(t *testing.T) {
 	}
 	if _, err := service.resolveChannelRuntime(ctx, instance); err == nil || !strings.Contains(err.Error(), "未安装 codex") {
 		t.Fatalf("selected host's missing CLI not reported: %v", err)
+	}
+}
+
+type channelRuntimeSwitchExecutor struct {
+	release <-chan struct{}
+}
+
+func (e channelRuntimeSwitchExecutor) Execute(ctx context.Context, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+	select {
+	case <-ctx.Done():
+		return app.ExecutionResult{}, ctx.Err()
+	case <-e.release:
+		return (app.StubExecutor{}).Execute(ctx, request, emit)
+	}
+}
+
+func waitForChannelRuntimeSwitchRound(t *testing.T, db *store.Store, taskID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if round, err := db.LatestRound(ctx, taskID); err == nil && round.Status.Terminal() {
+			if round.Status != domain.RoundCompleted {
+				t.Fatalf("host %s finished with round status %s", taskID, round.Status)
+			}
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("host %s did not settle", taskID)
+		}
 	}
 }
