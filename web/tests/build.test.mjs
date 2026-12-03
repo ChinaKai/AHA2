@@ -1479,7 +1479,7 @@ test("built web contains responsive application", async () => {
   assert.match(taskTools, /renderTaskMemory\(detail\.memory, detail\.turns \|\| \[\]\)/);
   assert.doesNotMatch(script, /data-realtime-state class=/);
   assert.match(script, /task-head-subline/);
-  assert.match(taskTools, /iconName: "serial-port"/);
+  assert.match(taskTools, /id: "hardware",[^}]*iconName: "hardware"/);
   assert.match(taskTools, /iconName: "browser"/);
   assert.match(script, /state\.taskTool === tool/);
   assert.doesNotMatch(script, /Context Evidence|knowledge-mini|project_knowledge|global_knowledge/);
@@ -1737,7 +1737,8 @@ test("built web contains responsive application", async () => {
   assert.match(script, /replaceRegionHTML/);
   assert.match(script, /previousWindowScroll/);
   assert.match(script, /agent-turn-slot/);
-  assert.match(script, /task-action-menu/);
+  assert.doesNotMatch(script, /task-action-menu|task-title-dialog/);
+  assert.doesNotMatch(css, /\.task-action-menu/);
   assert.match(script, /slash-command-menu/);
   assert.match(script, /executeTaskSlashCommand/);
   assert.match(script, /\/interrupt/);

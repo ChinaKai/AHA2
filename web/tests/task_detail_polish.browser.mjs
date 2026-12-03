@@ -26,7 +26,7 @@ await new Promise(done => server.listen(0, "127.0.0.1", done));
 const origin = "http://127.0.0.1:" + server.address().port;
 
 const at = "2026-12-02T13:00:00Z";
-const task = {id: "fixture", code: "task-039", title: "Panel fixture", status: "waiting_user",
+const task = {id: "fixture", code: "task-039", title: "Panel fixture with a long task title for narrow screens", status: "waiting_user",
   project_id: "project_pet", workspace_id: "workspace", collaboration_mode: "single",
   max_agents: 3, created_at: at, updated_at: at};
 const agent = {agent_id: "main", role: "main", status: "idle", runtime_config_valid: true, backend: "agy",
@@ -54,8 +54,7 @@ const channel = {destinations: [group, {...group, conversation_id: "other", disp
 const sessionID = "81fcc43f-a615-4b2e-874e-59bab65d6000";
 
 function apiFixture(language) {
-  const selectedTask = {...task};
-  const detail = {task: selectedTask, agents: [agent], turns: [turn],
+  const detail = {task, agents: [agent], turns: [turn],
     latest_round: {id: "round-1", sequence: 1, status: "completed", elapsed_ms: 23400},
     hardware: [board], hardware_resources: [board],
     memory: {current_goal: "测试目标", status: "测试进展", goal_history: [{
@@ -84,15 +83,11 @@ function apiFixture(language) {
         json = {workspaces: [workspace]};
         break;
       case "/api/v1/tasks":
-        json = {tasks: [selectedTask]};
+        json = {tasks: [task]};
         break;
       default:
         if (!path.startsWith("/api/v1/tasks/" + task.id)) break;
         if (pathInTask === "") json = detail;
-        if (pathInTask === "" && route.request().method() === "PATCH") {
-          selectedTask.title = route.request().postDataJSON().title;
-          json = {task: selectedTask};
-        }
         if (pathInTask.includes("/conversation")) {
           const params = new URL(route.request().url()).searchParams;
           json = {conversation: {items: params.has("after") ? [] : conversation, latest_sequence: 3}};
@@ -146,6 +141,39 @@ async function fitsInside(locator, container) {
   assert.ok(child && parent && child.x >= parent.x - 1 && child.y >= parent.y - 1
     && child.x + child.width <= parent.x + parent.width + 1 && child.y + child.height <= parent.y + parent.height + 1,
   `${locator} is clipped: ${JSON.stringify({child, parent})}`);
+}
+
+async function testHeader(page, viewport) {
+  const head = page.locator(".task-head");
+  const tools = head.locator(".task-tool-actions");
+  assert.equal(await page.locator(".task-action-menu, #task-title-dialog").count(), 0);
+  assert.equal(await tools.locator(".task-tool-button").count(), 7);
+  assert.equal(await tools.locator('[data-task-tool="hardware"] svg').innerHTML(),
+    await page.locator('.bottom-nav [data-view="resources"] svg').innerHTML());
+
+  if (viewport.width > 440) return;
+  await fitsWidth(page.locator("body"));
+  await fitsWidth(head);
+  await fitsWidth(tools);
+  const {height, bottom} = await head.evaluate(node => node.getBoundingClientRect().toJSON());
+  assert.ok(height <= 60, `Task header is ${height}px tall`);
+  const back = await head.locator("#back-tasks").boundingBox();
+  const title = await head.locator(".task-title-block").boundingBox();
+  const toolbar = await tools.boundingBox();
+  const middle = box => box.y + box.height / 2;
+  assert.ok(title.x >= back.x + back.width && toolbar.x >= title.x + title.width);
+  assert.ok(Math.abs(middle(back) - middle(title)) <= 1 && Math.abs(middle(title) - middle(toolbar)) <= 1,
+    "Back, title and tools share one row");
+  const titleText = await head.locator(".task-title-text").evaluate(node => ({
+    width: node.clientWidth, fullWidth: node.scrollWidth, ellipsis: getComputedStyle(node).textOverflow,
+  }));
+  assert.ok(titleText.width > 0 && titleText.fullWidth > titleText.width);
+  assert.equal(titleText.ellipsis, "ellipsis");
+
+  const grid = await page.locator(".task-screen .task-grid").boundingBox();
+  const screen = await page.locator(".task-screen").boundingBox();
+  assert.ok(Math.abs(grid.y - bottom) <= 1, "Conversation starts directly below the header");
+  assert.ok(Math.abs(grid.y + grid.height - (screen.y + screen.height)) <= 1, "Conversation fills the remaining height");
 }
 
 async function testConversation(page, viewport) {
@@ -213,26 +241,6 @@ async function testConversation(page, viewport) {
   assert.equal(await duration.locator(".duration > span").count(), 6);
   await duration.locator("summary").click();
 
-  await page.locator(".task-action-menu summary").click();
-  await page.getByRole("button", {name: "编辑标题", exact: true}).click();
-  const title = page.locator("#task-title-dialog");
-  await title.waitFor();
-  await title.locator('input[name="title"]').fill("Updated fixture");
-  await title.getByRole("button", {name: "保存", exact: true}).click();
-  await page.getByRole("heading", {name: /Updated fixture/}).waitFor();
-  await page.locator(".task-action-menu summary").click();
-  assert.equal(await page.getByRole("button", {name: "完成任务", exact: true}).isEnabled(), true);
-  assert.equal(await page.getByRole("button", {name: "压缩上下文", exact: true}).isEnabled(), true);
-  assert.equal(await page.getByRole("button", {name: "重置会话", exact: true}).isEnabled(), true);
-  await page.getByRole("button", {name: "协作与运行设置"}).click();
-  const config = page.locator("#agent-config-dialog");
-  await config.waitFor();
-  assert.doesNotMatch(await config.locator("[data-advanced-summary]").innerText(), /Fast/);
-  for (const name of ["#agent-config-agy-native-fields", ".agent-config-primary"]) {
-    assert.ok(await config.locator(name).evaluate(row => row.querySelector("label:not([hidden])").offsetWidth === row.clientWidth));
-  }
-  await page.keyboard.press("Escape");
-  await config.waitFor({state: "hidden"});
   if (viewport.width === 1440) {
     const owner = page.locator(".sidebar .owner-block");
     const sidebar = page.locator(".sidebar").first();
@@ -279,7 +287,7 @@ async function testPanels(page, viewport) {
         await fitsInside(hardware.locator('#hardware-send-form button[type="submit"]'), body);
         await fitsInside(hardware.locator("#hardware-disconnect"), body);
         await config.locator("summary").click();
-        assert.equal(await config.getAttribute("open"), "");
+        await page.locator("#hardware-tool:not(.config-collapsed) .hardware-config[open]").waitFor();
         await fitsWidth(config);
         assert.equal(await config.getByText(board.description, {exact: true}).filter({visible: true}).count(), 1);
         assert.equal(await config.getByRole("switch", {name: /T32P/}).getAttribute("aria-checked"), "true");
@@ -369,9 +377,10 @@ async function testPanels(page, viewport) {
 
 const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
 try {
-  for (const viewport of [{width: 1440, height: 900}, {width: 1440, height: 720}, {width: 390, height: 720}]) {
+  for (const viewport of [{width: 1440, height: 900}, {width: 1440, height: 720}, {width: 390, height: 720}, {width: 360, height: 720}]) {
     const {page, errors} = await openFixture(browser, viewport);
     await fitsWidth(page.locator("html"));
+    await testHeader(page, viewport);
     await testConversation(page, viewport);
     await testPanels(page, viewport);
     assert.deepEqual(errors, []);

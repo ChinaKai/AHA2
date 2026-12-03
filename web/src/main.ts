@@ -2772,7 +2772,7 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (!state.selectedTask || document.querySelector("dialog[open]")) return;
-  const popover = document.querySelector<HTMLDetailsElement>(".conversation-filter-popover[open], .task-action-menu[open]");
+  const popover = document.querySelector<HTMLDetailsElement>(".conversation-filter-popover[open]");
   if (popover) {
     const focusInside = popover.contains(document.activeElement);
     popover.open = false;
@@ -7025,29 +7025,6 @@ function bindWorkspaceEntries(root: ParentNode = document): void {
   }
 }
 
-function taskActionMenuHTML(detail: TaskDetail): string {
-  const available = new Set(availableTaskSlashCommands().map(command => command.name));
-  return `<details class="task-action-menu" ${taskComposerFlags(detail).readOnly || state.taskDetailLoading ? "hidden" : ""}>
-    <summary title="${t("task.action.menu")}" aria-label="${t("task.action.menu")}">${icon("more")}</summary>
-    <div class="task-action-menu-body">
-      <button type="button" id="task-edit-title">${icon("edit")}${t("task.action.title")}</button>
-      <button type="button" id="task-edit-settings" ${detail.agents.some(agent => agent.agent_id === "main") ? "" : "disabled"}>${icon("settings")}${t("task.action.settings")}</button>
-      <button type="button" data-task-command="/compact" ${available.has("/compact") ? "" : "disabled"}>${t("task.action.compact")}</button>
-      <button type="button" data-task-command="/reset" ${available.has("/reset") ? "" : "disabled"}>${t("task.action.reset")}</button>
-      <button type="button" data-task-command="/complete" ${available.has("/complete") ? "" : "disabled"}>${t("task.action.complete")}</button>
-    </div>
-  </details>`;
-}
-
-function taskEditTitleDialog(detail: TaskDetail): string {
-  if (taskComposerFlags(detail).readOnly) return "";
-  return `<dialog id="task-title-dialog"><form id="task-title-form">
-    <div class="dialog-head"><h2>${t("task.action.title")}</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div>
-    <label>${tr("标题")}<input name="title" maxlength="200" value="${escapeHTML(detail.task.title)}" required></label>
-    <div class="dialog-actions"><button type="button" data-close>${tr("取消")}</button><button type="submit" class="primary">${tr("保存")}</button></div>
-  </form></dialog>`;
-}
-
 function taskDetailView(detail: TaskDetail): string {
   const loadingDetail = state.taskDetailLoading;
   const {archivedReadOnly, remoteReadOnly, completed} = taskComposerFlags(detail);
@@ -7075,12 +7052,12 @@ function taskDetailView(detail: TaskDetail): string {
   const channelVisible = true;
   const viewerConfigured = !remoteReadOnly && !archivedReadOnly && (detail.task.task_workspace_path || (detail.task.isolation !== "worktree" && workspace?.root_path));
   return shell(`<section class="task-screen">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceEntryHTML("task-tool-button", {task: detail.task.id, reason: viewerConfigured ? "" : t("workspaceViewer.unavailable")})}${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount()})}${taskActionMenuHTML(detail)}</div></header>
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceEntryHTML("task-tool-button", {task: detail.task.id, reason: viewerConfigured ? "" : t("workspaceViewer.unavailable")})}${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount()})}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
       ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
     </div>
-    ${renderAgentConfigDialog(detail, state.selectedTaskAgent, state.models, state.codexAccounts, availableTaskSkills(detail.task.project_id, detail.task.skill_ids || []), state.mcpServers)}${taskTakeoverDialog(detail)}${taskEditTitleDialog(detail)}<div id="task-screen-dialogs">${completed ? reopenTaskDialog(detail) : ""}</div>
+    ${renderAgentConfigDialog(detail, state.selectedTaskAgent, state.models, state.codexAccounts, availableTaskSkills(detail.task.project_id, detail.task.skill_ids || []), state.mcpServers)}${taskTakeoverDialog(detail)}<div id="task-screen-dialogs">${completed ? reopenTaskDialog(detail) : ""}</div>
   </section>`, {taskShell: true, taskBand: taskBandHTML()});
 }
 
@@ -7403,15 +7380,6 @@ function updateTaskLiveRegions(): void {
   }
   const reviewSlot = document.querySelector<HTMLElement>("#task-review-slot");
   if (reviewSlot) replaceRegionHTML(reviewSlot, renderTaskReviewDecision(detail.task, tr));
-  const actions = document.querySelector<HTMLDetailsElement>(".task-action-menu");
-  if (actions) {
-    actions.hidden = taskComposerFlags(detail).readOnly;
-    if (actions.hidden) actions.open = false;
-    const available = new Set<string>(availableTaskSlashCommands().map(command => command.name));
-    actions.querySelectorAll<HTMLButtonElement>("[data-task-command]").forEach(button => {
-      button.disabled = !available.has(button.dataset.taskCommand || "");
-    });
-  }
   const taskStatus = document.querySelector<HTMLElement>("#task-detail-status");
   if (taskStatus) {
     taskStatus.className = `status ${statusClass(detail.task.status)}`;
@@ -8601,32 +8569,6 @@ function bindCommon(): void {
     agentConfigBaseline = "";
     setMessage("notice", `${agentID} 配置已更新，下一个 Turn 生效`);
   });
-  const taskActions = document.querySelector<HTMLDetailsElement>(".task-action-menu");
-  taskActions?.querySelectorAll<HTMLButtonElement>(".task-action-menu-body button").forEach(button => {
-    button.addEventListener("click", () => { taskActions.open = false; });
-  });
-  taskActions?.querySelectorAll<HTMLButtonElement>("[data-task-command]").forEach(button => {
-    button.addEventListener("click", () => {
-      const command = availableTaskSlashCommands().find(option => option.name === button.dataset.taskCommand);
-      if (!command || !state.selectedTask || taskComposerFlags(state.selectedTask).readOnly) return;
-      if (command.name === "/complete" && !window.confirm(t("task.action.completeConfirm"))) return;
-      void executeTaskSlashCommand(command.name).catch(error => setMessage("error", error instanceof Error ? error.message : String(error)));
-    });
-  });
-  document.querySelector("#task-edit-settings")?.addEventListener("click", () => {
-    void openTaskAgentConfig("main");
-  });
-  document.querySelector("#task-edit-title")?.addEventListener("click", () => {
-    document.querySelector<HTMLDialogElement>("#task-title-dialog")?.showModal();
-  });
-  bindForm("#task-title-form", async form => {
-    const detail = state.selectedTask;
-    const title = String(form.get("title") || "").trim();
-    if (!detail || taskComposerFlags(detail).readOnly || !title || title === detail.task.title) return;
-    const {task} = await api.updateTaskTitle(detail.task.id, title);
-    syncTaskListTask(task);
-    if (state.selectedTask?.task.id === task.id) state.selectedTask.task = task;
-  }, "保存中", false);
   document.querySelector("#back-tasks")?.addEventListener("click", () => closeTaskDetail());
   bindWorkspaceEntries();
   document.querySelector<HTMLFormElement>("#task-takeover-form")?.addEventListener("submit", event => {
@@ -9584,7 +9526,7 @@ function flushDeferredRender(): void {
 
 document.addEventListener("pointerdown", event => {
   if (!(event.target instanceof Element)) return;
-  for (const popover of document.querySelectorAll<HTMLDetailsElement>(".conversation-filter-popover[open], .task-action-menu[open]")) {
+  for (const popover of document.querySelectorAll<HTMLDetailsElement>(".conversation-filter-popover[open]")) {
     if (!popover.contains(event.target)) popover.open = false;
   }
   if (!event.target.closest("#slash-command-menu, #message-form textarea") &&
