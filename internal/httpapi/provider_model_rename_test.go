@@ -167,6 +167,69 @@ func TestUpdateModelHandlerRejectsBadWireModel(t *testing.T) {
 	}
 }
 
+func TestUpdateModelHandlerReasoningEffortAndProtocol(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	now := time.Now().UTC()
+	group := domain.EnvGroup{
+		ID: "env-effort", Name: "Provider / model", Backend: "claude",
+		Environment: map[string]string{"ANTHROPIC_MODEL": "model"},
+		CreatedAt:   now, UpdatedAt: now,
+	}
+	if err := database.UpsertEnvGroup(ctx, group); err != nil {
+		t.Fatal(err)
+	}
+	model := domain.Model{
+		ID: "model-effort", DisplayName: "Model", Backend: "claude", WireModel: "model",
+		WireAPI: "anthropic_messages", DefaultEffort: "xhigh", DefaultEnvGroupID: group.ID,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+
+	server := &Server{store: database}
+	for _, tc := range []struct {
+		name, body, effort string
+		status             int
+	}{
+		{"omitted", `{"display_name":"Renamed"}`, "xhigh", http.StatusOK},
+		{"claude with responses", `{"wire_api":"responses","wire_model":"bad-rename","default_reasoning_effort":""}`, "xhigh", http.StatusBadRequest},
+		{"codex with messages", `{"backend":"codex"}`, "xhigh", http.StatusBadRequest},
+		{"clear", `{"default_reasoning_effort":""}`, "", http.StatusOK},
+		{"set", `{"default_reasoning_effort":"max"}`, "max", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPut, "/api/v1/models/"+model.ID, strings.NewReader(tc.body))
+			request.SetPathValue("id", model.ID)
+			recorder := httptest.NewRecorder()
+			server.updateModel(recorder, request)
+			if recorder.Code != tc.status {
+				t.Fatalf("status = %d, want %d: %s", recorder.Code, tc.status, recorder.Body.String())
+			}
+			stored, err := database.Model(ctx, model.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.DefaultEffort != tc.effort || stored.WireModel != model.WireModel || stored.Backend != model.Backend || stored.WireAPI != model.WireAPI {
+				t.Fatalf("unexpected model state: %+v, want effort %q and original backend, protocol and wire model", stored, tc.effort)
+			}
+			storedGroup, err := database.EnvGroup(ctx, group.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := storedGroup.Environment["ANTHROPIC_MODEL"]; got != model.WireModel {
+				t.Fatalf("env group wire model = %q, want %q", got, model.WireModel)
+			}
+		})
+	}
+}
+
 // The sync writes the caller's in-memory WireModel, so its correctness depends on
 // the handler having assigned the new name before calling it. Reading the store
 // instead would silently write the old name back, leaving the env group and the

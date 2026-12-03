@@ -59,6 +59,65 @@ func TestAddModelsDefaultsMaxOutputTokensAndAutoCompact(t *testing.T) {
 	}
 }
 
+func TestAddModelsSameWireModelAcrossBackends(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	now := time.Now().UTC()
+	provider := domain.Provider{
+		ID: "multi-backend-provider", Name: "Multi-backend Provider", BaseURL: "https://example.test/v1",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertProvider(ctx, provider); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{store: database}
+	body := `{"provider_id":"multi-backend-provider","models":[
+		{"id":"model[1m]","backend":"codex","wire_api":"chat_completions"},
+		{"id":"model[1m]","backend":"claude","wire_api":"anthropic_messages"},
+		{"id":"model[1m]","backend":"dsh","wire_api":"responses"}
+	]}`
+	for attempt := range 2 {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/providers/add-models", strings.NewReader(body))
+		recorder := httptest.NewRecorder()
+		server.addModelsHandler(recorder, request)
+		if recorder.Code != http.StatusCreated {
+			t.Fatalf("add models failed: status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		var payload struct {
+			Models  []domain.Model `json:"models"`
+			Skipped int            `json:"skipped"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload.Models) != 3*(1-attempt) || payload.Skipped != 3*attempt {
+			t.Fatalf("attempt %d: models=%d skipped=%d", attempt+1, len(payload.Models), payload.Skipped)
+		}
+	}
+	models, err := database.ListModels(ctx)
+	if err != nil || len(models) != 3 {
+		t.Fatalf("stored models=%v err=%v", models, err)
+	}
+	wantWires := map[string]string{"codex": "chat", "claude": "anthropic_messages", "dsh": "responses"}
+	envIDs := map[string]bool{}
+	for _, model := range models {
+		if model.WireModel != "model[1m]" || model.WireAPI != wantWires[model.Backend] || model.ProviderID != provider.ID {
+			t.Fatalf("unexpected model: %+v", model)
+		}
+		group, err := database.EnvGroup(ctx, model.DefaultEnvGroupID)
+		if err != nil || group.Backend != model.Backend || envIDs[group.ID] {
+			t.Fatalf("model %s has an invalid or shared env group: %+v, %v", model.ID, group, err)
+		}
+		envIDs[group.ID] = true
+		delete(wantWires, model.Backend)
+	}
+}
+
 func TestUpdateModelHandlerStoresAutoCompactWindow(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

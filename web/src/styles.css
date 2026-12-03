@@ -575,7 +575,15 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .codex-auth-link textarea { margin: 0; overflow-wrap: anywhere; }
 .codex-auth-link .icon-button { width: 36px; min-height: 36px; }
 .codex-auth-link .icon-button.copied { color: var(--green); border-color: var(--green); }
-.provider-row > .icon-button { justify-self: end; }
+.provider-row { cursor: pointer; }
+.provider-row:hover { background: var(--color-surface-muted); }
+.provider-row.active, .provider-row.active:hover { background: var(--color-accent-soft); }
+.provider-filter { padding: 4px 0; border: 0; background: transparent; box-shadow: none; text-align: start; }
+.provider-filter > span { min-width: 0; }
+.provider-filter > .icon { flex: 0 0 auto; }
+.provider-row .row-actions { gap: 4px; }
+.provider-row .row-actions > button { padding-inline: 8px; }
+.provider-row .row-actions > .icon-button { padding-inline: 0; }
 .panel.spaced .list-row { grid-template-columns: minmax(0,1fr) auto; }
 .row-actions { display: flex; justify-content: flex-end; gap: 4px; }
 .actions > button, .row-actions > button, .task-card-actions > button { flex: 0 0 auto; white-space: nowrap; }
@@ -1563,6 +1571,20 @@ dialog.agent-config-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) 
 .form-error { margin-top: 12px; padding: 9px 11px; border: 1px solid var(--color-danger); border-radius: var(--radius-control); background: var(--color-danger-soft); color: var(--color-danger-ink); font-size: var(--font-size-12); line-height: 1.5; }
 .field-help { color: var(--color-text-muted); font-size: var(--font-size-11); font-weight: 400; margin-top: -8px; margin-bottom: 12px; }
 .field-error { color: var(--color-danger); font-size: var(--font-size-11); font-weight: 400; }
+#provider-dialog [hidden], #model-dialog [hidden], #model-edit-dialog [hidden] { display: none; }
+.model-add-catalog, .model-add-controls { min-inline-size: 0; margin: 0; }
+.model-add-catalog { border: 0; padding: 0; }
+.model-add-manual { margin-top: 12px; overflow-wrap: anywhere; }
+.model-add-manual summary { cursor: pointer; color: var(--color-accent-ink); }
+.model-add-manual label { margin: 8px 0 0; }
+.model-add-controls { display: grid; gap: 6px; margin-top: 12px; padding: 8px 10px; border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.model-add-controls legend { padding-inline: 4px; font-weight: 600; }
+.model-add-target { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.3fr); align-items: center; gap: 8px; }
+.model-add-target label, label.model-add-override { display: flex; align-items: center; gap: 7px; margin: 0; overflow-wrap: anywhere; }
+.model-add-target select { width: 100%; min-width: 0; }
+.model-add-target input, .model-add-override input { flex-shrink: 0; width: auto; height: auto; }
+label.model-add-override { margin-block: 10px 4px; }
+#model-dialog .detect-status, #model-dialog .form-error { overflow-wrap: anywhere; }
 .detect-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .detect-toolbar input { flex: 1; min-width: 120px; }
 .detect-toolbar button { min-height: 32px; padding: 0 10px; font-size: 11px; }
@@ -1571,7 +1593,7 @@ dialog.agent-config-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) 
 .detected-item { display: flex; align-items: center; gap: 9px; margin: 0; padding: 8px 10px; border-radius: 4px; background: #fff; font-weight: 600; cursor: pointer; }
 .detected-item.selected { outline: 1px solid #6f8cff; background: #f4f7ff; }
 .detected-item input { width: auto; height: auto; }
-.detected-item > .detected-model-body { display: grid; gap: 2px; min-width: 0; }
+.detected-item > .detected-model-body { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .detected-item small { color: var(--muted); font-weight: 400; }
 .detected-item .proto-failures { display: grid; gap: 2px; margin-top: 2px; }
 .detected-item .proto-result { font-size: 11px; font-weight: 600; }
@@ -1590,6 +1612,14 @@ dialog.agent-config-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) 
 .proto.dsh { background: #e8f7f1; color: #087f5b; }
 .proto.agy { background: var(--color-info-soft); color: var(--color-info-ink); }
 .proto.none { background: #eef1f4; color: var(--muted); }
+.proto.model-backend-badge { background: var(--color-surface-muted); color: var(--color-text-muted); white-space: nowrap; }
+.proto.model-backend-badge[data-backend="codex"] { background: #edf4ff; color: #1d4ed8; }
+.proto.model-backend-badge[data-backend="claude"] { background: #f3ecff; color: #7c3aed; }
+.proto.model-backend-badge[data-backend="dsh"] { background: #e8f7f1; color: #087f5b; }
+.model-added-backends, .model-row-meta { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
+.model-added-backends { flex-wrap: wrap; }
+.model-row-meta { margin-top: 2px; color: var(--color-text-muted); font-size: 10px; }
+.model-wire-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: inherit; }
 .capability-badge { display: inline-block; margin-left: 6px; padding: 1px 5px; border-radius: 999px; background: #e8f7f1; color: #087f5b; font-size: 9px; font-weight: 800; vertical-align: 1px; }
 .model-health-cell { min-width: 0; }
 .model-select-cell { width: 34px; padding-right: 6px; }
@@ -3448,6 +3478,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   .models-table-wrap .models-table .model-row > td.model-name-cell { flex: 1 1 auto; width: auto; min-width: 0; overflow: hidden; }
   .models-table-wrap .models-table .model-row > td.model-actions-cell { flex: 0 0 auto; width: auto; padding: 0; }
   .models-table-wrap .models-table .model-row .model-name-cell strong { font-size: 13px; }
+  .model-row-meta { flex-wrap: wrap; }
+  .model-wire-id { flex-basis: 100%; }
   .models-table-wrap .models-table input[type="checkbox"] { width: 18px; height: 18px; min-width: 18px; }
   .models-table-wrap .models-table .model-group-row { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-bottom: 1px solid var(--color-border-subtle); background: var(--color-surface-muted); }
   .models-table-wrap .models-table .model-group-row > td { padding: 0; border: 0; }

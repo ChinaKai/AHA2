@@ -2965,38 +2965,38 @@ test("system-managed resources are read-only and normal tasks exclude pet MCP", 
   assert.match(service, /!input\.AllowSystemProject/);
 });
 
-test("model detection fetches the catalog, supports multi-select and an add dialog", async () => {
+test("model detection fetches the catalog and adds models in one dialog", async () => {
   const root = resolve(import.meta.dirname, "..");
-  const main = await readFile(resolve(root, "build", "app.js"), "utf8");
+  const dialog = await readFile(resolve(root, "build", "model_add_dialog.js"), "utf8");
   const api = await readFile(resolve(root, "build", "api.js"), "utf8");
-  assert.match(main, /api\.detectModels\(\{/);
-  assert.match(main, /provider_id: providerID/);
-  assert.match(main, /new AbortController\(\)/);
-  assert.match(main, /MODEL_CATALOG_TIMEOUT_MS/);
-  assert.doesNotMatch(main, /modelDetectionEventsURL/);
-  assert.doesNotMatch(main, /new EventSource\(api\./);
-  assert.doesNotMatch(main, /stop-model-detection/);
-  assert.match(main, /data-probe-model/);
-  assert.match(main, /api\.probeModel/);
-  assert.match(main, /replaceRegionHTML\(root,/);
-  assert.match(main, /data-ui-key="model-detection-list"/);
-  assert.match(main, /applyModelDetectionFilter/);
-  assert.match(main, /匹配 /);
-  assert.match(main, /已选 /);
-  assert.match(main, /session\.selected/);
-  assert.match(main, /renderProtocolProbeStatus/);
-  assert.match(main, /mergeProbedModel/);
-  assert.match(main, /max_input_tokens: probed\.max_input_tokens \|\| catalogModel\.max_input_tokens/);
-  assert.match(main, /protocolErrors/);
-  assert.match(main, /获取模型列表/);
-  assert.match(main, /id="open-model-add"/);
-  assert.match(main, /id="model-add-dialog"/);
-  assert.match(main, /id="model-add-wire"/);
-  assert.match(main, /id="confirm-model-add"/);
-  assert.match(main, /protocol_errors/);
-  assert.doesNotMatch(main, /proto-checks/);
-  assert.doesNotMatch(main, /add-selected-models/);
-  assert.doesNotMatch(main, /添加到 Backend/);
+  assert.match(dialog, /api\.detectModels\(\{/);
+  assert.match(dialog, /provider_id: providerID/);
+  assert.match(dialog, /new AbortController\(\)/);
+  assert.match(dialog, /MODEL_CATALOG_TIMEOUT_MS/);
+  assert.doesNotMatch(dialog, /modelDetectionEventsURL/);
+  assert.doesNotMatch(dialog, /new EventSource\(api\./);
+  assert.doesNotMatch(dialog, /stop-model-detection/);
+  assert.match(dialog, /data-probe-model/);
+  assert.match(dialog, /api\.probeModel/);
+  assert.match(dialog, /replaceInteractiveRegion\(root,/);
+  assert.match(dialog, /data-ui-key="model-detection-list"/);
+  assert.match(dialog, /applyModelDetectionFilter/);
+  assert.match(dialog, /label\("catalogMatches"/);
+  assert.match(dialog, /label\("selected"/);
+  assert.match(dialog, /session\.selected/);
+  assert.match(dialog, /renderProtocolProbeStatus/);
+  assert.match(dialog, /mergeProbedModel/);
+  assert.match(dialog, /max_input_tokens: probed\.max_input_tokens \|\| catalogModel\.max_input_tokens/);
+  assert.match(dialog, /protocolErrors/);
+  assert.match(dialog, /获取模型列表/);
+  assert.doesNotMatch(dialog, /id="model-add-dialog"/);
+  assert.match(dialog, /data-add-wire/);
+  assert.match(dialog, /id="model-add-manual"/);
+  assert.match(dialog, /id="confirm-model-add"/);
+  assert.match(dialog, /protocol_errors/);
+  assert.doesNotMatch(dialog, /proto-checks/);
+  assert.doesNotMatch(dialog, /add-selected-models/);
+  assert.doesNotMatch(dialog, /添加到 Backend/);
   assert.match(api, /\/api\/v1\/providers\/detect-models/);
   assert.match(api, /model-probes/);
   assert.doesNotMatch(api, /model-detection-jobs/);
@@ -3883,7 +3883,7 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const jsNames = entries.filter(name => name.endsWith(".js"));
   assert.ok(jsNames.includes(bundleName), "entry chunk must be present");
   assert.ok(jsNames.length > 1, "route pages must be emitted as separate chunks");
-  for (const page of ["knowledge_workspace", "mcp_page", "resources", "channels", "mail_task", "codex_accounts", "prompt_admin", "proxy_settings", "sync_settings", "data_retention", "project_list", "workspace_viewer", "pet_desk"]) {
+  for (const page of ["knowledge_workspace", "mcp_page", "resources", "channels", "mail_task", "codex_accounts", "prompt_admin", "proxy_settings", "sync_settings", "data_retention", "project_list", "workspace_viewer", "pet_desk", "model_add_dialog"]) {
     assert.ok(jsNames.some(name => name.startsWith(`${page}.`)), `${page} must be a route chunk`);
   }
 
