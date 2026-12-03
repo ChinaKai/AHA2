@@ -511,7 +511,7 @@ func (s *Service) petSendTaskMessage(ctx context.Context, input PetSendTaskMessa
 		}
 	}
 	submitted, err := s.submitMessageWithSourceResult(ctx, task.ID, "main", content, input.AttachmentIDs,
-		"", "", "", nil, "pet", "pet_delegate_message", false, nil, source)
+		"", "", "", nil, "pet", "pet_delegate_message", false, nil, source, "")
 	result, err := taskMessageDelivery(submitted, err)
 	if err != nil {
 		return TaskMessageDelivery{}, err

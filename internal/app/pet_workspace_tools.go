@@ -89,6 +89,8 @@ type PetCorrection struct {
 	Kind       string `json:"kind,omitempty"`
 	Title      string `json:"title"`
 	OwnerNote  string `json:"owner_note"`
+	eventID    string
+	status     string
 }
 
 func (s *Service) recordPetCorrection(ctx context.Context, approval domain.PetApproval, note string) {
@@ -135,7 +137,7 @@ func (s *Service) readPetOpenCorrections(ctx context.Context) ([]PetCorrection, 
 		}
 		result = append(result, PetCorrection{
 			At: event.At.Format(time.RFC3339), ApprovalID: payload.ApprovalID, Kind: payload.Kind,
-			Title: payload.Title, OwnerNote: payload.OwnerNote,
+			Title: payload.Title, OwnerNote: payload.OwnerNote, eventID: event.ID, status: event.Status,
 		})
 	}
 	return result, nil

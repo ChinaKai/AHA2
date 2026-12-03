@@ -333,7 +333,7 @@ func TestPetNextWorkWakeAndFreeTimeUseSavedAnswerSetting(t *testing.T) {
 	}
 	read := func(label string, freeTime bool) string {
 		t.Helper()
-		if _, err := f.service.submitPetWakeWithMode(f.ctx, label, freeTime); err != nil {
+		if _, err := f.service.submitPetWakeWithMode(f.ctx, label, freeTime, ""); err != nil {
 			t.Fatal(err)
 		}
 		waitForTask(t, f.database, petTaskID, domain.TaskWaitingUser)

@@ -686,7 +686,8 @@ func TestPetChannelHealthSortsDegradedFirstAndCapsRendering(t *testing.T) {
 		outbox[id] = domain.ChannelOutboxHealth{InstanceID: id, DeadLetter: 1, LastErrorCode: "feishu_target_unavailable"}
 	}
 
-	health, degraded, total := buildPetChannelHealth(channels, outbox, now)
+	snapshot := petChannelSnapshotFrom(channels, outbox, now, false)
+	health, degraded, total := snapshot.Health, snapshot.Degraded, snapshot.Total
 	if total != 25 || len(health) != petChannelHealthListLimit || len(degraded) != 3 {
 		t.Fatalf("total=%d shown=%d degraded=%d", total, len(health), len(degraded))
 	}
@@ -700,8 +701,9 @@ func TestPetChannelHealthSortsDegradedFirstAndCapsRendering(t *testing.T) {
 	for _, item := range channels {
 		allDegraded[item.ID] = domain.ChannelOutboxHealth{InstanceID: item.ID, DeadLetter: 1}
 	}
-	health, degraded, total = buildPetChannelHealth(channels, allDegraded, now)
-	if total != 25 || len(health) != petChannelHealthListLimit || len(degraded) != 25 {
+	snapshot = petChannelSnapshotFrom(channels, allDegraded, now, false)
+	health, degraded, total = snapshot.Health, snapshot.Degraded, snapshot.Total
+	if total != 25 || len(health) != petChannelHealthListLimit || len(degraded) != 25 || len(snapshot.Pending) != 25 {
 		t.Fatalf("all degraded total=%d shown=%d degraded=%d", total, len(health), len(degraded))
 	}
 }

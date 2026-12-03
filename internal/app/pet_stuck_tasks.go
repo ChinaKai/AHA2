@@ -41,6 +41,7 @@ type PetStuckTask struct {
 	PendingApprovalID     string             `json:"pending_approval_id,omitempty"`
 	LastPetMessageMinutes *int               `json:"last_pet_message_minutes,omitempty"`
 	since                 time.Time
+	pendingState          petPendingTaskState
 }
 
 func petStuckTask(task petOpenTaskCandidate, card store.TaskStateCard, wait taskLineWait, turn store.MainTurnBrief,

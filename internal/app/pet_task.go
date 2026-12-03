@@ -341,7 +341,7 @@ func (s *Service) ensurePetTaskStarted(ctx context.Context, task domain.Task) {
 	if turns > 0 {
 		return
 	}
-	if _, err := s.enqueuePetWake(ctx, started.ID, petTaskIntro); err != nil {
+	if _, err := s.enqueuePetWake(ctx, started.ID, petTaskIntro, ""); err != nil {
 		s.resetPetTaskDraft(ctx, started.ID)
 	}
 }
@@ -349,17 +349,17 @@ func (s *Service) ensurePetTaskStarted(ctx context.Context, task domain.Task) {
 // submitPetWake serializes notifications and autonomous submissions with
 // disabling the pet. Settings use the same lock as lazy Task startup.
 func (s *Service) submitPetWake(ctx context.Context, message string) error {
-	_, err := s.submitPetWakeWithMode(ctx, message, false)
+	_, err := s.submitPetWakeWithMode(ctx, message, false, "")
 	return err
 }
 
-func (s *Service) submitPetWakeWithMode(ctx context.Context, message string, freeTime bool) (bool, error) {
+func (s *Service) submitPetWakeWithMode(ctx context.Context, message string, freeTime bool, workFingerprint string) (bool, error) {
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
-	return s.submitPetWakeLocked(ctx, message, freeTime)
+	return s.submitPetWakeLocked(ctx, message, freeTime, workFingerprint)
 }
 
-func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeTime bool) (bool, error) {
+func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeTime bool, workFingerprint string) (bool, error) {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
 		return false, err
@@ -372,14 +372,17 @@ func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeT
 	if !freeTime {
 		message += petWakeActionContract(s.petUsesEnglish(ctx), assistant)
 	}
-	return s.enqueuePetWake(ctx, petTaskID, message)
+	if freeTime || assistant.PetWakeMode == domain.PetWakeScheduled {
+		workFingerprint = ""
+	}
+	return s.enqueuePetWake(ctx, petTaskID, message, workFingerprint)
 }
 
 // enqueuePetWake requires petTaskMu and an enabled assistant. It reports
 // whether the inbox write committed even when scheduling later failed.
-func (s *Service) enqueuePetWake(ctx context.Context, taskID, message string) (bool, error) {
+func (s *Service) enqueuePetWake(ctx context.Context, taskID, message, workFingerprint string) (bool, error) {
 	result, err := s.submitMessageWithSourceResult(ctx, taskID, "main", message, nil, "", "", "", nil,
-		"aha", domain.PetWakeSourceKind, false, nil, nil)
+		"aha", domain.PetWakeSourceKind, false, nil, nil, workFingerprint)
 	return result.MessageID != "", err
 }
 

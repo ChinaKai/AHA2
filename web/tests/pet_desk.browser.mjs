@@ -444,7 +444,7 @@ window.__resetWrites = [];
 const phase7Approvals = records9 ? ${JSON.stringify(records9Approvals)} : ${JSON.stringify(phase7Approvals)};
 
 const layoutDesks = {workstreams: ${JSON.stringify(workstreamDesk)}, owner: ${JSON.stringify(ownerDesk)}, large: ${JSON.stringify(largeDesk)}, progress: ${JSON.stringify(progressDesk)}, progressMany: ${JSON.stringify(moreProgress)}, progressLong: ${JSON.stringify(longProgress)}, footerEmpty:${JSON.stringify(footerEmpty)}, footerFew:${JSON.stringify(footerFew)}, footerLong:${JSON.stringify(footerLong)}, footerDigest:${JSON.stringify(footerDigest)},footerFewTasks:${JSON.stringify(footerFewTasks)},footerManyTasks:${JSON.stringify(footerManyTasks)},footerNoApprovals:${JSON.stringify(footerNoApprovals)},footerApprovalOnly:${JSON.stringify(footerApprovalOnly)}};
-const watchSets = ${JSON.stringify(watchSets)};
+const watchSets = ${JSON.stringify({...watchSets, progress: [...watches, ...watch8Named]})};
 const workstreamWatches = ${JSON.stringify(workstreamWatches)};
 window.__desk = params.get("desk") === "0" ? undefined : layoutDesks[params.get("desk")] || ${JSON.stringify(desk)};
 if (params.get("desk") === "overview11") {
@@ -1108,36 +1108,50 @@ async function checkWatchLists(browser) {
       await page.keyboard.press("Enter");
     };
     assert.deepEqual(await actions("#pet-overview-ignored","t-fi0").allInnerTexts(), ["Follow","Stop ignoring"]);
-    assert.equal(await row("#pet-overview-unfollowed","t-813").count(), 0);
-    assert.deepEqual(await actions(".pet-progress-list","t-276").allInnerTexts(), ["Unfollow","Ignore"]);
-    assert.match(await row("#pet-overview-ignored","t-fi0").innerText(), /Ignored at/);
-    assert.equal(await row("#pet-overview-follows","t-276").count(), 0);
+    const groups = ["#pet-overview-follows", "#pet-overview-unfollowed", "#pet-overview-ignored"];
+    const groupTitles = () => page.locator(".pet-desk-follows h3").allInnerTexts();
+    assert.deepEqual(await groupTitles(), ["Following (4)", "Not following (7)", "Ignored (3)"]);
+    for (const [section, id, controls] of [
+      [groups[0], "t-276", ["Unfollow","Ignore"]],
+      [groups[1], "t-813", ["Follow","Ignore"]],
+    ]) {
+      assert.deepEqual(await actions(section,id).allInnerTexts(), controls);
+      assert.equal(await row(".pet-progress-list",id).count(), 1);
+    }
+    assert.equal(await page.locator(".pet-progress-list [data-pet-watch-task]").count(), 0);
+    assert.match(await row(groups[2],"t-fi0").innerText(), /Ignored at/);
     const list = page.locator(".pet-progress-list");
     const scrollTop = await list.evaluate(el => { el.scrollTop = 10; return el.scrollTop; });
     assert.ok(scrollTop > 0, "the progress list was scrolled before the watch action");
     // Start a GET with an old snapshot before the mutation. The action must
-    // update the progress row immediately and survive that response.
+    // move the task between groups immediately and survive that response.
     await page.evaluate(() => {
       window.__holdWatchReads = true;
       window.__emit("task_status_changed");
     });
     await page.waitForFunction(() => window.__watchReadWaiters.length > 0);
-    await click(actions(".pet-progress-list","t-813").first());
-    await row(".pet-progress-list","t-813").getByText("Unfollow", {exact: true}).waitFor();
-    assert.equal(await row("#pet-overview-follows","t-813").count(), 0);
-    assert.deepEqual(await actions(".pet-progress-list","t-813").allInnerTexts(), ["Unfollow","Ignore"]);
+    await click(actions(groups[1],"t-813").first());
+    await row(groups[0],"t-813").getByText("Unfollow", {exact: true}).waitFor();
+    assert.equal(await row(groups[1],"t-813").count(), 0);
+    assert.equal(await row(".pet-progress-list","t-813").count(), 1);
+    assert.deepEqual(await groupTitles(), ["Following (5)", "Not following (6)", "Ignored (3)"]);
     assert.equal(await page.locator(':focus[data-pet-task-lifecycle="t-813"]').count(), 1);
     assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
     await page.evaluate(() => window.__watchReadWaiters.shift()());
     await page.waitForFunction(() => window.__watchReadWaiters.length > 0);
-    assert.deepEqual(await actions(".pet-progress-list","t-813").allInnerTexts(), ["Unfollow","Ignore"]);
+    assert.deepEqual(await actions(groups[0],"t-813").allInnerTexts(), ["Unfollow","Ignore"]);
     assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
     await page.evaluate(() => {
       window.__holdWatchReads = false;
       window.__watchReadWaiters.shift()();
     });
-    await actions(".pet-progress-list","t-813").last().click();
-    await row("#pet-overview-ignored","t-813").waitFor();
+    await actions(groups[0],"t-813").first().click();
+    await row(groups[1],"t-813").waitFor();
+    assert.equal(await row(".pet-progress-list","t-813").count(), 1);
+    assert.deepEqual(await groupTitles(), ["Following (4)", "Not following (7)", "Ignored (3)"]);
+    await actions(groups[1],"t-813").last().click();
+    await row(groups[2],"t-813").waitFor();
+    assert.deepEqual(await groupTitles(), ["Following (4)", "Not following (6)", "Ignored (4)"]);
     assert.equal(await row(".pet-progress-list","t-813").count(), 0);
     assert.deepEqual(await actions("#pet-overview-ignored","t-813").allInnerTexts(), ["Follow","Stop ignoring"]);
     await actions("#pet-overview-ignored","t-813").last().click();
@@ -1616,7 +1630,7 @@ async function checkMobileEleven(browser) {
     assert.deepEqual(await task.locator(".pet-progress-self-pending").allTextContents(),Array(3).fill("任务自己（待做）"));
     assert.equal(await overview.locator(".pet-progress-task").nth(1).getByText("任务自己（在做）",{exact:true}).count(),1);
     assert.equal(await task.locator(".pet-progress-clamp").first().evaluate(node=>getComputedStyle(node).webkitLineClamp),"2");
-    await task.locator(".pet-progress-actions [data-pet-watch-ignore]").click({trial:true});
+    assert.equal(await task.locator("[data-pet-watch-task]").count(), 0);
     const completedApproval = overview.locator('.pet-progress-approvals [data-pet-approval-open="records9-pending-0"]');
     assert.match(await completedApproval.innerText(), /task-830/);
     await approvalClick(completedApproval);
@@ -2878,7 +2892,7 @@ try {
   assert.ok(phone[0] > 0 || phone[2] > 0, "narrow layout must scroll as one flow");
   assert.ok(phone[1] <= 1 && phone[3] <= 1, "narrow layout must not overflow horizontally");
   await progress.setViewportSize({width:1440,height:900});
-  await openOverview(progress, "?desk=progressMany");
+  await openOverview(progress, "?desk=progressMany&watches=progress");
   for (const state of ["needs_owner","stalled","blocked","failed","stopped","waiting_others","running","idle"]) {
     assert.ok(await progress.locator(`[data-progress-state="${state}"]`).count(), state);
   }
@@ -2926,8 +2940,10 @@ try {
   await progress.locator('[data-pet-desk-send="t-790"]').click();
   await progress.waitForFunction(() => window.__continueWrites.length === 1);
   await progress.locator('[data-pet-desk-stalled="t-790"]').waitFor({state:"detached"});
-  for (const [control, method] of [["follow", "POST"], ["ignore","PATCH"]]) {
-    await progress.locator(`.pet-progress-table [data-pet-watch-${control}][data-pet-watch-task="t-813"]`).click();
+  await progress.locator("#pet-progress-toggle").click();
+  assert.equal(await progress.locator(".pet-progress-table [data-pet-watch-task]").count(), 0);
+  for (const [section, control, method] of [["unfollowed", "follow", "POST"], ["follows", "ignore","PATCH"]]) {
+    await progress.locator(`#pet-overview-${section} [data-pet-watch-${control}][data-pet-watch-task="t-813"]`).click();
     await progress.waitForFunction(expected => window.__watchWrites?.some(([verb,id]) => verb === expected && id === "t-813"), method);
   }
   await progress.locator('[data-pet-workbench-tab="records"]').click();

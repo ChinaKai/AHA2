@@ -117,7 +117,7 @@ func (s *Service) SubmitLocalOwnerMessage(ctx context.Context, input LocalOwnerM
 	submitted, err := s.submitMessageWithSourceResult(
 		ctx, taskID, "main", content, nil, "", "", "", nil,
 		"owner", "owner_message", false,
-		&localOwnerMessageMeta{Source: source, ClientRequestID: clientRequestID}, nil,
+		&localOwnerMessageMeta{Source: source, ClientRequestID: clientRequestID}, nil, "",
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LocalOwnerMessageResult{}, ErrLocalIngestTaskNotFound

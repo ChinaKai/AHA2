@@ -2436,3 +2436,27 @@ test("live ledger rows sort by age and leave archive order untouched", async () 
     i18n.applyLocale("zh-CN");
   }
 });
+
+test("the overview watch groups include tasks already shown in progress", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const groups = [
+      ["followed", "follows", "Following", "unfollow"],
+      ["unfollowed", "unfollowed", "Not following", "follow"],
+      ["ignored", "ignored", "Ignored", 'ignore="false"'],
+    ];
+    const progress = groups.map(([state]) => ({task_id: "p-" + state, title: state, state: "idle"}));
+    const watches = groups.map(([state]) => ({task_id: "p-" + state, title: state, state, status: "waiting_user"}));
+    const html = renderPetOverview({...deskOptions(i18n, {...deskFixture(), progress}), watches});
+    const table = html.slice(html.indexOf('id="pet-progress-table"'), html.indexOf('class="pet-desk-follows"'));
+    assert.doesNotMatch(table, /data-pet-watch-task/);
+    for (const [state, id, title, control] of groups) {
+      assert.match(table, new RegExp(`data-pet-task-lifecycle="p-${state}"`));
+      const list = section(html, "pet-overview-" + id);
+      assert.ok(list.includes(`${title} (1)</h3>`), list);
+      assert.ok(list.includes(`data-pet-watch-${control} data-pet-watch-task="p-${state}"`), list);
+    }
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});

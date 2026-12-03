@@ -233,10 +233,19 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	}
 
 	var state PetWorkState
+	var workFingerprint, noopTurnID string
 	needsWork := true
 	if assistant.PetWakeMode != domain.PetWakeScheduled || assistant.PetFreeDailyTurns > 0 {
 		state, err = s.PetWorkStateWithOptions(ctx, PetWorkStateOptions{inspectionOnly: true})
 		needsWork = petHasPendingWork(state, err)
+		if needsWork && err == nil && assistant.PetWakeMode != domain.PetWakeScheduled {
+			workFingerprint = petPendingWorkFingerprint(state)
+			wake, lookupErr := s.store.LatestPetWorkWake(ctx, taskID)
+			if lookupErr == nil && wake.Fingerprint == workFingerprint && petReplyIsNoop(wake.Reply) {
+				needsWork = false
+				noopTurnID = wake.TurnID
+			}
+		}
 	}
 	freeDay := ""
 	if !needsWork && assistant.PetFreeDailyTurns > 0 {
@@ -255,7 +264,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 		}
 	}
 	if !needsWork && freeDay == "" && assistant.PetWakeMode != domain.PetWakeScheduled {
-		return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection)
+		return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection, noopTurnID)
 	}
 
 	idleMinutes := input.IdleSeconds / 60
@@ -291,7 +300,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	if freeDay != "" {
 		message = petFreeTimeMessage(english, assistant.PetFreeUsed, assistant.PetFreeDailyTurns, page, input.Layout)
 	}
-	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "")
+	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "", workFingerprint)
 	if !queued {
 		s.releasePetBrainRun(deviceID, now)
 		return PetBrainResult{}, err
@@ -338,7 +347,7 @@ func (s *Service) petBrainBusy(ctx context.Context, taskID string) error {
 	return err
 }
 
-func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, now time.Time, snapshot PetInspection) (PetBrainResult, error) {
+func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, now time.Time, snapshot PetInspection, noopTurnID string) (PetBrainResult, error) {
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	assistant, err := s.petAssistant(ctx)
@@ -357,7 +366,7 @@ func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, 
 	event, err := s.store.RecordPetSilentInspection(ctx, taskID, now, petBrainCooldown, store.PetSilentInspection{
 		Health: snapshot.Health, TasksTotal: snapshot.TasksTotal, ChannelsTotal: snapshot.ChannelsTotal,
 		DegradedChannelCount: snapshot.DegradedChannelCount, Version: snapshot.Version,
-	})
+	}, noopTurnID)
 	if errors.Is(err, store.ErrActiveTurn) {
 		return PetBrainResult{}, errPetBrainBusy
 	}
@@ -368,43 +377,6 @@ func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, 
 		s.hub.Publish(taskID, event)
 	}
 	return PetBrainResult{SilentSkipped: true}, nil
-}
-
-// A failed read is work: the pet should investigate rather than record a
-// healthy check or spend the turn on free time.
-func petHasPendingWork(state PetWorkState, err error) bool {
-	if err != nil || state.Inspection.Health != "ok" || state.Inspection.DegradedChannelCount > 0 ||
-		len(state.Corrections) > 0 || len(state.Notifications) > 0 {
-		return true
-	}
-	cooledDown := func(minutes *int) bool { return minutes == nil || *minutes >= petTaskMessageCooldownMinutes }
-	for _, task := range state.StuckTasks {
-		if task.PendingApprovalID == "" && cooledDown(task.LastPetMessageMinutes) {
-			return true
-		}
-	}
-	for _, task := range state.StalledTasks {
-		if cooledDown(task.LastPetMessageMinutes) {
-			return true
-		}
-	}
-	for _, task := range state.OpenTasks {
-		if !task.CreatedByPet || task.PendingApprovalID != "" || task.approvalUnresolved ||
-			task.pausedOrUnderReview || !cooledDown(task.lastPetMessageMinutes) {
-			continue
-		}
-		switch domain.TaskStatus(task.Status) {
-		case domain.TaskFailed, domain.TaskBlocked, domain.TaskWaitingUser:
-			return true
-		}
-	}
-	for _, line := range strings.Split(state.Agenda, "\n") {
-		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-* ["))
-		if strings.HasPrefix(strings.ToLower(line), "next") {
-			return true
-		}
-	}
-	return false
 }
 
 // petFreeTimeMessage is the wake the pet gets when the Turn is its own. It

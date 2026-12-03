@@ -1326,7 +1326,7 @@ function progressLineTable(lines: NonNullable<PetDeskProgress["lines"]>, running
     }).join("")}</tbody></table>`;
 }
 
-function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, now: number, watchState: PetWatchState): string {
+function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, now: number): string {
   const translate = options.translate;
   const id = escapeHTML(item.task_id);
   const state = Object.hasOwn(PROGRESS_COPY["en-US"], item.state) ? item.state : "idle";
@@ -1347,7 +1347,6 @@ function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, 
       <div class="pet-progress-actions pet-desk-item-actions">
         ${state === "stalled" ? `<button class="pet-progress-continue" type="button" data-pet-desk-continue="${id}" aria-expanded="false">${escapeHTML(deskCopy("continueTask"))}</button>` : ""}
         ${deskOpenTaskButton(item.task_id, translate)}
-        ${watchActionButtons(item.task_id, watchState, translate, item.state === "failed")}
       </div>
     </header>
     ${approval ? `<ul class="pet-desk-list pet-progress-linked">${renderDeskNeed({kind: "approval", approval_id: approval.id, approval_kind: approval.kind, mentions: approval.mentions, title: approval.title, risk: approval.risk, since: ""}, null, options, now)}</ul>` : ""}
@@ -1372,10 +1371,8 @@ export function renderPetProgressWeek(insights: PetInsights | null | undefined, 
 function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
   const translate = options.translate;
   const now = options.now ?? Date.now();
-  const watches = new Map(options.watches?.map(row => [row.task_id, petWatchState(row)]));
   const counts = desk.progress_counts;
   const progress = deskList<PetDeskProgress>(desk.progress);
-  const progressIDs = new Set(progress.map(item => item.task_id));
   const total = deskTotal(desk.progress_total, progress.length);
   const attachedApprovalIDs = new Set<string>();
   for (const item of progress) {
@@ -1424,10 +1421,10 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
     <section class="pet-desk-section pet-progress-table" id="pet-progress-table" aria-labelledby="pet-progress-title">
       <header><h3 tabindex="-1" id="pet-progress-title">${escapeHTML(progressCopy("table"))}</h3></header>
       <div class="pet-desk-scroll pet-progress-list" tabindex="0" role="region" aria-labelledby="pet-progress-title">
-        ${progress.length ? progress.map(item => renderProgressTask(item, options, now, watches.get(item.task_id) ?? petWatchState(item))).join("") + deskTruncated(total, progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
+        ${progress.length ? progress.map(item => renderProgressTask(item, options, now)).join("") + deskTruncated(total, progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
       </div>
     </section>
-    ${renderOverviewWatchLists((options.watches || []).filter(item => !progressIDs.has(item.task_id)), options)}
+    ${renderOverviewWatchLists(options.watches || [], options)}
     <details class="pet-progress-footer" id="pet-progress-footer">
       <summary id="pet-progress-toggle">
         <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> <span class="pet-progress-summary-text">${side}</span></span>

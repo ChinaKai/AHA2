@@ -331,14 +331,14 @@ func (s *Store) EnqueueOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil)
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "")
 	return round, inbox, createdRound, err
 }
 
 // EnqueuePetWake identifies server-generated messages so disabling the pet
 // can cancel queued wakes while leaving owner messages and history intact.
-func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID string) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil)
+func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID, workFingerprint string) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil, workFingerprint)
 	return round, inbox, createdRound, err
 }
 
@@ -354,7 +354,7 @@ func (s *Store) EnqueueLocalOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (round domain.TaskRound, inbox domain.AgentInboxItem, createdRound, inserted, duplicate bool, messageID string, err error) {
-	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil)
+	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "")
 }
 
 // EnqueuePetDelegatedMessage keeps a pet-sent message distinct from the
@@ -368,7 +368,7 @@ func (s *Store) EnqueuePetDelegatedMessage(
 	attachmentIDs []string,
 	attachmentSource *TaskMessageAttachmentSource,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs, attachmentSource)
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs, attachmentSource, "")
 	return round, inbox, createdRound, err
 }
 
@@ -384,7 +384,7 @@ func (s *Store) EnqueuePeerTaskMessage(
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
 	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(
 		ctx, message, targetAgentID, strings.TrimSpace(sourceTaskID),
-		"peer_task_message", "peer_task_message", attachmentIDs, attachmentSource,
+		"peer_task_message", "peer_task_message", attachmentIDs, attachmentSource, "",
 	)
 	return round, inbox, createdRound, err
 }
@@ -395,6 +395,7 @@ func (s *Store) enqueueUserMessage(
 	targetAgentID, sourceAgentID, sourceKind, routeKind string,
 	attachmentIDs []string,
 	attachmentSource *TaskMessageAttachmentSource,
+	petWorkFingerprint string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, bool, bool, string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -511,10 +512,10 @@ func (s *Store) enqueueUserMessage(
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO agent_inbox(
 			id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,message_id,
-			content,payload_json,status,batch_id,created_at,claimed_at,processed_at
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			content,payload_json,status,batch_id,created_at,claimed_at,processed_at,pet_work_fingerprint
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		inbox.ID, inbox.TaskID, inbox.RoundID, inbox.TargetAgentID, inbox.SourceAgentID, inbox.SourceKind,
-		"", inbox.MessageID, inbox.Content, encodeJSON(inbox.Payload), inbox.Status, "", timeString(inbox.CreatedAt), "", "",
+		"", inbox.MessageID, inbox.Content, encodeJSON(inbox.Payload), inbox.Status, "", timeString(inbox.CreatedAt), "", "", petWorkFingerprint,
 	)
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err

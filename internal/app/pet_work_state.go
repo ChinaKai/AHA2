@@ -46,9 +46,8 @@ const (
 	// petChannelPendingBacklog marks sustained accumulation even when the
 	// oldest row has not crossed either age threshold yet.
 	petChannelPendingBacklog = 20
-	// petChannelHealthListLimit bounds only the rendered channel rows. Every
-	// channel is inspected; degraded rows sort first so this cap never hides a
-	// degraded channel (the full degraded list is kept separately).
+	// petChannelHealthListLimit bounds the rendered channel rows. The list
+	// of degraded channel identities used for preflight is uncapped.
 	petChannelHealthListLimit = 20
 )
 
@@ -95,6 +94,7 @@ type PetOpenTask struct {
 	lastPetMessageMinutes *int
 	approvalUnresolved    bool
 	pausedOrUnderReview   bool
+	pendingState          *petPendingTaskState
 	*PetTurnResultMeta
 }
 
@@ -127,6 +127,7 @@ type PetChannelHealth struct {
 	LastErrorCode            string `json:"last_error_code,omitempty"`
 	Degraded                 bool   `json:"degraded"`
 	Note                     string `json:"note,omitempty"`
+	thresholds               [3]bool
 }
 
 // PetInspection is the compact, server-derived snapshot the pet quotes at the
@@ -152,6 +153,7 @@ type PetInspection struct {
 	OpenTasks            int                `json:"open_tasks"`
 	AttentionTasks       int                `json:"attention_tasks"`
 	Note                 string             `json:"note,omitempty"`
+	pendingChannels      []petPendingChannel
 }
 
 type PetStalledTask struct {
@@ -163,6 +165,7 @@ type PetStalledTask struct {
 	Detail                string `json:"detail,omitempty"`
 	IdleMinutes           int    `json:"idle_minutes"`
 	LastPetMessageMinutes *int   `json:"last_pet_message_minutes,omitempty"`
+	pendingState          petPendingTaskState
 }
 
 type PetWorkState struct {
@@ -287,8 +290,13 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		return PetWorkState{}, err
 	}
 	openTaskTotal, attentionTasks := petOpenTaskCounts(candidates, pendingByTask)
-	inspection := s.petInspection(ctx, tasks, pendingApprovals, openTaskTotal, attentionTasks)
+	now := s.now().UTC()
+	channels := s.petChannelSnapshotValues(ctx, now)
+	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, openTaskTotal, attentionTasks, channels)
 	if opts.inspectionOnly {
+		if channels.Err != nil {
+			return PetWorkState{}, channels.Err
+		}
 		notifications, err := s.KnowledgeSyncNotifications(ctx)
 		if err != nil {
 			return PetWorkState{}, err
@@ -651,20 +659,20 @@ func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string
 }
 
 func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, opts PetWorkStateOptions, canViewTasks bool) ([]PetOpenTask, []PetStalledTask, []PetStuckTask, error) {
-	activeReviews, err := s.petActiveReviewLabels(ctx, tasks)
+	activeReviews, err := s.petActiveReviewLabels(ctx, tasks, opts.inspectionOnly)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	// Private watched Tasks may be classified, but the response only includes
 	// their identifiers and age. A missing card never qualifies as stalled.
-	cardIDs, waitingIDs := make([]string, 0, len(tasks)), make([]string, 0, len(tasks))
+	cardIDs, goalIDs := make([]string, 0, len(tasks)), make([]string, 0, len(tasks))
 	for _, task := range tasks {
 		waiting := task.Status == domain.TaskWaitingUser
 		if canViewTasks || task.createdByPet || waiting {
 			cardIDs = append(cardIDs, task.ID)
 		}
-		if waiting {
-			waitingIDs = append(waitingIDs, task.ID)
+		if waiting || (opts.inspectionOnly && task.needsAttention("")) {
+			goalIDs = append(goalIDs, task.ID)
 		}
 	}
 	cards, err := s.store.TaskStateCards(ctx, cardIDs)
@@ -675,7 +683,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, waitingIDs)
+	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, goalIDs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -713,6 +721,10 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	for _, task := range tasks {
 		card := cards[task.ID]
 		wait, turn, approval := taskStuckOn(card.Lines), finishes[task.ID], approvals[task.ID]
+		var pendingState petPendingTaskState
+		if opts.inspectionOnly {
+			pendingState = newPetPendingTaskState(task.Task, card, turn)
+		}
 		if row, ok := taskStall(task.Task, card, wait, turn,
 			goalChanges[task.ID], now, false, approval.Unresolved, activeReviews[task.ID] != ""); ok {
 			item := PetStalledTask{ID: row.TaskID, Code: row.TaskCode, IdleMinutes: int(now.Sub(row.Since) / time.Minute)}
@@ -722,9 +734,12 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 			if opts.inspectionOnly || canViewTasks || task.createdByPet {
 				item.LastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
 			}
+			item.pendingState = pendingState
 			stalled = append(stalled, item)
 		} else if item, ok := petStuckTask(task, card, wait, turn, goalChanges[task.ID], approval.PendingID, lastMessages[task.ID], now, canViewTasks, activeReviews[task.ID] != ""); ok {
 			if opts.inspectionOnly {
+				item.pendingState = pendingState
+				item.Who = wait.who
 				item.PendingApprovalID = approval.PendingID
 				item.LastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
 			}
@@ -736,6 +751,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		}
 		item.NeedsAttention = task.needsAttention(item.PendingApprovalID)
 		if opts.inspectionOnly {
+			item.pendingState = &pendingState
 			item.Status = string(task.Status)
 			item.lastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
 			item.approvalUnresolved = approval.Unresolved
@@ -799,7 +815,7 @@ func petPendingApprovalTaskMap(pendingApprovals []domain.PetApproval) map[string
 	return pendingByTask
 }
 
-// petActiveReviewLabels returns, for each waiting source Task, the newest
+// petActiveReviewLabels returns, for each relevant source Task, the newest
 // linked Review Task that is still in flight. One store read serves every
 // source, so the query count does not grow with the number of waiting Tasks;
 // the newest preparing/active review is selected in memory. The link comes
@@ -807,17 +823,17 @@ func petPendingApprovalTaskMap(pendingApprovals []domain.PetApproval) map[string
 // flow, never from titles or prompts. A review that already stopped running is
 // not progress: only preparing/active reviews describe an implementation Task
 // as under review.
-func (s *Service) petActiveReviewLabels(ctx context.Context, tasks []petOpenTaskCandidate) (map[string]string, error) {
-	waitingIDs := make([]string, 0, len(tasks))
+func (s *Service) petActiveReviewLabels(ctx context.Context, tasks []petOpenTaskCandidate, inspectionOnly bool) (map[string]string, error) {
+	sourceIDs := make([]string, 0, len(tasks))
 	for _, task := range tasks {
-		if task.Status == domain.TaskWaitingUser {
-			waitingIDs = append(waitingIDs, task.ID)
+		if task.Status == domain.TaskWaitingUser || (inspectionOnly && task.needsAttention("")) {
+			sourceIDs = append(sourceIDs, task.ID)
 		}
 	}
-	if len(waitingIDs) == 0 {
+	if len(sourceIDs) == 0 {
 		return nil, nil
 	}
-	linked, err := s.store.PetCodeReviewLinksBySource(ctx, waitingIDs)
+	linked, err := s.store.PetCodeReviewLinksBySource(ctx, sourceIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -871,11 +887,6 @@ func petOpenTaskCounts(tasks []petOpenTaskCandidate, pendingByTask map[string]st
 		}
 	}
 	return len(tasks), attention
-}
-
-func (s *Service) petInspection(ctx context.Context, tasks []domain.Task, pendingApprovals []domain.PetApproval, openTasks int, attentionTasks int) PetInspection {
-	now := s.now().UTC()
-	return s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, openTasks, attentionTasks, s.petChannelSnapshotValues(ctx, now))
 }
 
 // petInspectionWithChannelSnapshot builds the compact snapshot from an already
@@ -943,6 +954,7 @@ func applyPetChannelHealthSnapshot(inspection *PetInspection, values petChannelS
 		return
 	}
 	inspection.Channels = values.Health
+	inspection.pendingChannels = values.Pending
 	inspection.ChannelsTotal = values.Total
 	if values.OutboxFailed {
 		inspection.Health = "degraded"
@@ -966,32 +978,50 @@ func petChannelAppendNote(note string, degraded []string) string {
 }
 
 // petChannelSnapshotValues is the read-only channel summary shared by the pet
-// workbench and inspection. It never fails the page: a channel read error is
-// reported as text instead.
+// workbench and inspection. The workbench can display a degraded snapshot on
+// read errors while preflight has the original error and can fail open.
 type petChannelSnapshotValues struct {
+	Pending      []petPendingChannel
 	Health       []PetChannelHealth
 	Degraded     []string
 	Total        int
 	Note         string
 	ReadFailed   bool
 	OutboxFailed bool
+	Err          error
 }
 
 func (s *Service) petChannelSnapshotValues(ctx context.Context, now time.Time) petChannelSnapshotValues {
 	channels, err := s.store.ChannelInstances(ctx, "")
 	if err != nil {
-		return petChannelSnapshotValues{ReadFailed: true, Note: "渠道状态读取失败。"}
+		return petChannelSnapshotValues{ReadFailed: true, Note: "渠道状态读取失败。", Err: err}
 	}
 	outbox, outboxErr := s.store.ChannelOutboxHealth(ctx, now)
 	if outboxErr != nil {
 		outbox = map[string]domain.ChannelOutboxHealth{}
 	}
-	return petChannelSnapshotFrom(channels, outbox, now, outboxErr != nil)
+	values := petChannelSnapshotFrom(channels, outbox, now, outboxErr != nil)
+	values.Err = outboxErr
+	return values
 }
 
 func petChannelSnapshotFrom(channels []domain.ChannelInstance, outbox map[string]domain.ChannelOutboxHealth, now time.Time, outboxFailed bool) petChannelSnapshotValues {
 	health, degraded, total := buildPetChannelHealth(channels, outbox, now)
-	values := petChannelSnapshotValues{Health: health, Degraded: degraded, Total: total, OutboxFailed: outboxFailed}
+	values := petChannelSnapshotValues{
+		Health:   health[:min(len(health), petChannelHealthListLimit)],
+		Degraded: degraded, Total: total, OutboxFailed: outboxFailed,
+	}
+	for _, channel := range health {
+		if !channel.Degraded {
+			break // Degraded channels sort first, including those beyond the display cap.
+		}
+		values.Pending = append(values.Pending, petPendingChannel{
+			ID: channel.ID, Status: channel.Status, EffectiveAvailability: channel.EffectiveAvailability,
+			LastErrorCode: channel.LastErrorCode, Pending: channel.Pending, Stuck: channel.StuckPending,
+			Queued: channel.QueuedPending, Attempted: channel.AttemptedPending, ExpiredLeases: channel.ExpiredLeases,
+			DeadLetter: channel.DeadLetter, Thresholds: channel.thresholds,
+		})
+	}
 	switch {
 	case outboxFailed:
 		values.Note = "出站队列状态读取失败。"
@@ -1075,6 +1105,7 @@ func buildPetChannelHealth(channels []domain.ChannelInstance, outbox map[string]
 			}
 			details = append(details, detail)
 			if !row.OldestUnattemptedPendingAt.IsZero() && now.Sub(row.OldestUnattemptedPendingAt) >= petChannelStuckPendingThreshold {
+				item.thresholds[0] = true
 				degradedReasons = append(degradedReasons, detail)
 			}
 		}
@@ -1085,6 +1116,7 @@ func buildPetChannelHealth(channels []domain.ChannelInstance, outbox map[string]
 			}
 			details = append(details, detail)
 			if !row.OldestQueuedPendingAt.IsZero() && now.Sub(row.OldestQueuedPendingAt) >= petChannelAttemptedPendingThreshold {
+				item.thresholds[1] = true
 				degradedReasons = append(degradedReasons, detail)
 			}
 		}
@@ -1095,6 +1127,7 @@ func buildPetChannelHealth(channels []domain.ChannelInstance, outbox map[string]
 			}
 			details = append(details, detail)
 			if !row.OldestAttemptedPendingAt.IsZero() && now.Sub(row.OldestAttemptedPendingAt) >= petChannelAttemptedPendingThreshold {
+				item.thresholds[2] = true
 				degradedReasons = append(degradedReasons, detail)
 			}
 		}
@@ -1148,9 +1181,6 @@ func buildPetChannelHealth(channels []domain.ChannelInstance, outbox map[string]
 		}
 		return health[i].Name < health[j].Name
 	})
-	if len(health) > petChannelHealthListLimit {
-		health = health[:petChannelHealthListLimit]
-	}
 	return health, degraded, total
 }
 

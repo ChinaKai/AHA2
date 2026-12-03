@@ -23,12 +23,17 @@ type petDeskFixture struct {
 
 func newPetDeskFixture(t *testing.T) *petDeskFixture {
 	t.Helper()
-	base := newPetTaskFixture(t)
+	return newPetDeskFixtureWithExecutor(t, &stubExecutor{})
+}
+
+func newPetDeskFixtureWithExecutor(t *testing.T, executor Executor) *petDeskFixture {
+	t.Helper()
+	base := newPetTaskFixtureWithExecutor(t, executor)
+	now := base.createdAt
+	base.service.now = func() time.Time { return now }
 	if _, err := base.service.OwnerAssistant(base.ctx); err != nil {
 		t.Fatal(err)
 	}
-	now := base.createdAt
-	base.service.now = func() time.Time { return now }
 	fixture := &petDeskFixture{petTaskFixture: base, t: t, now: now}
 	fixture.project = domain.Project{ID: "project-desk", Name: "Desk", CreatedAt: now, UpdatedAt: now}
 	fixture.workspace = domain.Workspace{
