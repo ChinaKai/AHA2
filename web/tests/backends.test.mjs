@@ -139,9 +139,11 @@ test("runtime wire matrix and backend dropdowns derive from the catalog", async 
     providerBackends.map(backend => [backend.id, backend.name]));
 
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
-  assert.match(main, /import \{[^}]*MODEL_WIRE_OPTIONS[^}]*backendSelectOptionsHTML[^}]*backendsPanelHTML[^}]*\} from "\.\/backends\.js"/);
+  assert.match(main, /import \{[^}]*backendSelectOptionsHTML[^}]*backendsPanelHTML[^}]*modelWireOptions[^}]*\} from "\.\/backends\.js"/);
   assert.doesNotMatch(main, /const MODEL_WIRE_OPTIONS/);
-  assert.equal((main.match(/\$\{backendSelectOptionsHTML\(\)\}/g) || []).length, 2);
+  assert.match(main, /\$\{backendSelectOptionsHTML\(\)\}/);
+  const addDialog = await readFile(resolve(root, "src", "model_add_dialog.ts"), "utf8");
+  assert.match(addDialog, /SUPPORTED_BACKENDS\.filter\(backend => backend\.protocols\.length > 0\)/);
   assert.doesNotMatch(main, /<option value="dsh">/);
   assert.doesNotMatch(main, /<option value="codex">/);
 
@@ -189,35 +191,23 @@ test("workspace backend options derive from catalog membership", async () => {
   assert.doesNotMatch(main, /\["codex", "claude", "dsh"\]/);
 });
 
-test("edit protocol dropdown derives from catalog and maps chat to persisted values", async () => {
-  const {MODEL_WIRE_EDIT_OPTIONS, MODEL_WIRE_OPTIONS, modelWireEditOptionsHTML, persistedWireValue, runtimeWireValue} = backends;
-  assert.deepEqual(
-    MODEL_WIRE_EDIT_OPTIONS.map(option => [option.value, option.label, option.runtime]),
-    MODEL_WIRE_OPTIONS.map(option => [persistedWireValue(option.value), option.label, option.value]),
-  );
-  assert.ok(!MODEL_WIRE_EDIT_OPTIONS.some(option => option.value === "chat_completions"), "edit form must persist chat, not chat_completions");
-
-  assert.equal(persistedWireValue("chat_completions"), "chat");
-  assert.equal(persistedWireValue("chat"), "chat");
+test("edit protocol dropdown uses backend-specific options and persists chat", async () => {
+  const {persistedWireValue, runtimeWireValue, modelWireOptions} = backends;
+  const wires = backend => modelWireOptions(backend).map(option => persistedWireValue(option.value));
+  assert.deepEqual(wires("claude"), ["anthropic_messages"]);
+  assert.deepEqual(wires("codex"), ["responses", "chat"]);
+  assert.deepEqual(wires("dsh"), ["responses", "chat", "anthropic_messages"]);
+  assert.deepEqual(wires("agy"), []);
   assert.equal(runtimeWireValue("chat"), "chat_completions");
-  for (const option of MODEL_WIRE_EDIT_OPTIONS) {
-    assert.equal(persistedWireValue(runtimeWireValue(option.value)), option.value);
-  }
-
-  const html = modelWireEditOptionsHTML();
-  assert.deepEqual([...html.matchAll(/<option value="([a-z_]+)">([^<]+)<\/option>/g)].map(match => [match[1], match[2]]),
-    MODEL_WIRE_EDIT_OPTIONS.map(option => [option.value, option.label]));
 
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
-  assert.match(main, /\$\{modelWireEditOptionsHTML\(\)\}/);
-  assert.doesNotMatch(main, /<option value="chat">/);
-  assert.doesNotMatch(main, /<option value="anthropic_messages">/);
-  assert.ok((main.match(/persistedWireValue\(/g) || []).length >= 2, "edit open and save must both normalize the wire value");
+  assert.match(main, /const options = modelWireOptions\(backend\)/);
+  assert.match(main, /#model-edit-backend"\)\?\.addEventListener\("change", \(\) => syncModelEditWireOptions\(\)\)/);
 });
 
 test("models page mounts the supported backends panel before the Models panel", async () => {
   const app = await readFile(resolve(root, "build", "app.js"), "utf8");
-  assert.match(app, /import \{[^}]*MODEL_WIRE_OPTIONS[^}]*backendsPanelHTML[^}]*\} from "\.\/backends\.js\?v=/);
+  assert.match(app, /import \{[^}]*backendsPanelHTML[^}]*\} from "\.\/backends\.js\?v=/);
 
   // Compare positions in the rendered models page markup, not just string
   // presence: the backends panel must come before the Models list and its
@@ -232,8 +222,8 @@ test("models page mounts the supported backends panel before the Models panel", 
   const page = view.replace("${backendsPanelHTML()}", backends.backendsPanelHTML());
 
   const panelAt = page.indexOf('id="supported-backends"');
-  const modelsAt = page.indexOf("<strong>Models</strong>");
-  const addModelAt = page.indexOf("添加模型</button>");
+  const modelsAt = page.indexOf('class="panel model-panel"');
+  const addModelAt = page.indexOf('data-dialog="model"');
   assert.ok(panelAt >= 0, "backends panel missing from rendered models page");
   assert.ok(modelsAt >= 0 && modelsAt > panelAt, "backends panel must render before the Models panel");
   assert.ok(addModelAt >= 0 && addModelAt > panelAt, "backends panel must render before the add-model button");

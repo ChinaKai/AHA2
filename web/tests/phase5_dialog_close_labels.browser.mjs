@@ -2,7 +2,7 @@
 // name, and dialogs put initial focus on a meaningful control instead of the
 // close button.
 //
-// Covers the 20 close buttons in four variants (data-close,
+// Covers the 19 close buttons in four variants (data-close,
 // data-setup-close, data-onboarding-close, data-mcp-close) against the real
 // built Web bundle. Each dialog is opened, checked with
 // axe-core's button-name rule, checked for entry focus, and closed. Dialogs
@@ -139,6 +139,7 @@ async function openView(path, ready) {
 }
 
 async function openStatic(page, id) {
+  await page.locator("#" + id).waitFor({state: "attached"});
   await page.evaluate(dialogID => {
     const dialog = document.getElementById(dialogID);
     if (!(dialog instanceof HTMLDialogElement)) throw new Error(`missing dialog ${dialogID}`);
@@ -267,9 +268,9 @@ try {
   }
   await projects.close();
 
-  // 4. Models: provider, model picker, model add, model edit, Codex account.
+  // 4. Models: provider, model add, model edit, Codex account.
   const models = await openView("?view=models", "#provider-dialog");
-  for (const id of ["provider-dialog", "model-dialog", "model-add-dialog", "model-edit-dialog", "codex-account-dialog"]) {
+  for (const id of ["provider-dialog", "model-dialog", "model-edit-dialog", "codex-account-dialog"]) {
     await openStatic(models, id);
     await assertEntryFocus(models, id);
     await assertCloseButton(models, id, "关闭对话框", "data-close");
@@ -347,17 +348,17 @@ try {
   }
   await english.close();
 
-  assert.equal(checked.length, 20, `expected 20 close buttons, checked ${checked.length}`);
+  assert.equal(checked.length, 19, `expected 19 close buttons, checked ${checked.length}`);
   const variants = new Map();
   for (const item of checked) variants.set(item.variant, (variants.get(item.variant) || 0) + 1);
   assert.deepEqual(Object.fromEntries([...variants].sort()), {
-    "data-close": 15,
+    "data-close": 14,
     "data-mcp-close": 3,
     "data-onboarding-close": 1,
     "data-setup-close": 1,
   }, "close button variant coverage is incomplete");
   assert.deepEqual(errors, [], "the dialog pages reported page errors");
-  console.log("dialog close labels: 20/20 axe button-name clean, 4 variants, entry focus and Escape/focus return verified");
+  console.log("dialog close labels: 19/19 axe button-name clean, 4 variants, entry focus and Escape/focus return verified");
 } finally {
   await browser?.close();
   server.close();

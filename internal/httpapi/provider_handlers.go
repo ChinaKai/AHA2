@@ -306,7 +306,7 @@ func (s *Server) detectModelsHandler(writer http.ResponseWriter, request *http.R
 	if provider.CredentialRef != "" && s.secrets != nil {
 		apiKey, _ = s.secrets.Get(provider.CredentialRef)
 	}
-	result, err := gateway.DetectModels(provider.BaseURL, apiKey, provider.AuthStyle, 15*time.Second)
+	result, err := gateway.DetectModelsContext(request.Context(), provider.BaseURL, apiKey, provider.AuthStyle, 15*time.Second)
 	if err != nil {
 		writeJSON(writer, http.StatusBadGateway, map[string]any{"ok": false, "error": "detect_models_failed", "message": err.Error()})
 		return
@@ -572,8 +572,8 @@ func (s *Server) updateModel(writer http.ResponseWriter, request *http.Request) 
 		// AutoCompactWindow is a pointer so an update that only renames the
 		// model keeps the stored threshold; an explicit 0 means "leave it to
 		// the CLI" and must not be replaced by a computed default here.
-		AutoCompactWindow *int64 `json:"auto_compact_window"`
-		DefaultEffort     string `json:"default_reasoning_effort"`
+		AutoCompactWindow *int64  `json:"auto_compact_window"`
+		DefaultEffort     *string `json:"default_reasoning_effort"`
 		// SupportsImageInput is a pointer so an update that only renames the
 		// model keeps the stored capability. Unset means enabled by default;
 		// an explicit false is what turns image input off.
@@ -585,7 +585,8 @@ func (s *Server) updateModel(writer http.ResponseWriter, request *http.Request) 
 	}
 	now := time.Now().UTC()
 	wireModel := strings.TrimSpace(payload.WireModel)
-	if wireModel != "" && wireModel != model.WireModel {
+	renamed := wireModel != "" && wireModel != model.WireModel
+	if renamed {
 		if len(wireModel) > 160 || strings.ContainsAny(wireModel, " \t\r\n") {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{
 				"ok": false, "error": "invalid_wire_model",
@@ -594,16 +595,12 @@ func (s *Server) updateModel(writer http.ResponseWriter, request *http.Request) 
 			return
 		}
 		model.WireModel = wireModel
-		// The env group carries the same name for backends that read it from the
-		// environment. Keep it in step, or a rename would leave the two
-		// disagreeing about which model to call.
-		s.syncEnvGroupModel(request.Context(), model)
 	}
 	if strings.TrimSpace(payload.DisplayName) != "" {
 		model.DisplayName = strings.TrimSpace(payload.DisplayName)
 	}
-	if strings.TrimSpace(payload.DefaultEffort) != "" {
-		model.DefaultEffort = strings.TrimSpace(payload.DefaultEffort)
+	if payload.DefaultEffort != nil {
+		model.DefaultEffort = strings.TrimSpace(*payload.DefaultEffort)
 	}
 	model.ContextWindow = payload.ContextWindow
 	model.MaxOutputTokens = domain.DefaultMaxOutputTokens(payload.ContextWindow, payload.MaxOutputTokens)
@@ -670,6 +667,9 @@ func (s *Server) updateModel(writer http.ResponseWriter, request *http.Request) 
 		model.DefaultEnvGroupID = envGroup.ID
 		model.Backend = newBackend
 		model.WireAPI = nextWire
+	} else if renamed {
+		// Validate the backend and protocol before mutating the env group.
+		s.syncEnvGroupModel(request.Context(), model)
 	}
 	model.UpdatedAt = now
 	if err := s.store.UpsertModel(request.Context(), model); err != nil {

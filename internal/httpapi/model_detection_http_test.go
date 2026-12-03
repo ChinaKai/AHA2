@@ -19,6 +19,62 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
+func TestDetectModelsHandlerCancelsProviderRequest(t *testing.T) {
+	t.Parallel()
+	database, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(cancelled)
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+	now := time.Now().UTC()
+	if err := database.UpsertProvider(t.Context(), domain.Provider{
+		ID: "cancel-catalog", Name: "Cancel Catalog", BaseURL: upstream.URL + "/v1", AuthStyle: "none",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/providers/detect-models",
+		strings.NewReader(`{"provider_id":"cancel-catalog"}`))
+	server := &Server{store: database}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.detectModelsHandler(httptest.NewRecorder(), request)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the provider never received /v1/models")
+	}
+	cancel()
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the provider request continued after cancellation")
+	}
+	<-done
+}
+
 func newModelDetectionHTTPTest(t *testing.T, jobs *modelDetectionJobs) (*httptest.Server, *http.Client, string, domain.Provider) {
 	t.Helper()
 	database, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))

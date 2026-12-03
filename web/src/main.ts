@@ -4,7 +4,7 @@ import {COMMAND_PALETTE_COMPOSITION_GUARD_MS, COMMAND_PALETTE_DEBOUNCE_MS, build
 import type {CommandItem, CommandSection, CommandSectionID} from "./command_palette.js";
 import type {OnboardingChecklist} from "./onboarding.js";
 import {handlePetStreamEvent, mountAssistant, showPetSettings, notifyPetTaskIdle, notifyPetTaskReply, notifyPetTaskThinking, resumePetNavigation, setAssistantVisible} from "./assistant.js";
-import {MODEL_WIRE_OPTIONS, backendSelectOptionsHTML, backendsPanelHTML, modelWireEditOptionsHTML, persistedWireValue, resolveBackendOptions} from "./backends.js";
+import {backendSelectOptionsHTML, backendsPanelHTML, modelBackendBadge, modelWireOptions, persistedWireValue, resolveBackendOptions} from "./backends.js";
 import {createPetWorkbenchLoader, createPetWorkbenchPageKeeper, mapPetWorkbenchTab, petRecordGroupFor, petWorkbenchHash, petWorkbenchIntentTab, PET_APPROVAL_MAX_LIMIT, PET_WORKBENCH_TIMEOUT_MS, petApprovalMatches, petApprovalPage, renderPetApprovalLoadMore, renderPetWorkbenchLoadError, swapPetWorkbenchPage} from "./pet_workbench.js";
 import type {PetRecordGroup, PetWorkbenchIntent, PetWorkbenchPageBinding} from "./pet_workbench.js";
 import {applyPetSilentInspectionUpdate, conversationItemKeys, conversationRenderableItems, conversationWindow, isPetSilentInspection, renderConversationList} from "./conversation_ui.js";
@@ -21,6 +21,7 @@ import type {BrowserResourcesData} from "./browser_resources.js";
 import {bindDesktopPanel, desktopPanelInteracting, refreshDesktopPanel, stopDesktopPanel} from "./desktop_panel.js";
 import {renderMarkdown} from "./markdown.js";
 import {forgetAllModelHealth as clearAllModelHealth, forgetModelHealth as clearModelHealth, runModelHealthCheck, runModelHealthChecks} from "./model_health.js";
+import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
@@ -32,7 +33,7 @@ import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel} from "./task_tools.js";
 import type {TaskTool, TaskToolMode} from "./task_tools.js";
-import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, protoBadges, readPerfPanelPreference, renderModelHealthCell, renderProtocolProbeStatus, replaceInteractiveRegion, restoreInteractiveRegion, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, writePerfPanelPreference} from "./ui_helpers.js";
+import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, restoreInteractiveRegion, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
 import {
   compactNumber,
@@ -74,7 +75,6 @@ import type {
   DataInventory,
   DatabaseCategory,
   DatabasePurgeProgress,
-  DetectedModel,
   EnvGroup,
   GeneralSettings,
   HardwareResource,
@@ -174,6 +174,7 @@ interface State extends ModelHealthState {
   models: Model[];
   modelPage: number;
   modelSearch: string;
+  modelProviderFilter: string;
   modelSelected: Set<string>;
   providerPage: number;
   codexAccountPage: number;
@@ -275,6 +276,7 @@ function lazyPageState<T>(page: LazyPage<T>): string {
     : chunkLoadingHTML(t("chunk.loading"));
 }
 
+const modelAddPage = createLazyPage("model-add", () => import("./model_add_dialog.js"));
 const projectListPage = createLazyPage("project-list", () => import("./project_list.js"), {onChange: () => render()});
 // The workbench overview (desk, last 7 days) and records renderers load with
 // the workbench. The mounted page survives same-view renders, so a plain
@@ -728,6 +730,7 @@ const state: State = {
   models: [],
   modelPage: 1,
   modelSearch: "",
+  modelProviderFilter: "",
   modelSelected: new Set<string>(),
   modelHealth: {} as Record<string, ModelHealthView>,
   modelHealthSeq: {} as Record<string, number>,
@@ -1541,12 +1544,9 @@ function openWorkspaceDialog(ws: Workspace | null): void {
   dialog.showModal();
 }
 
-// Provider fields live in a button-driven dialog, so the browser's native
-// `required` validation never runs. The error text sits next to the input and
-// doubles as its accessible description.
-function setProviderFieldError(input: HTMLInputElement | null, message: string): void {
+function setModelFormFieldError(input: HTMLInputElement | null, message: string): void {
   if (!input) return;
-  const error = input.nextElementSibling as HTMLElement | null;
+  const error = document.getElementById(`${input.id}-error`);
   if (message) input.setAttribute("aria-invalid", "true");
   else input.removeAttribute("aria-invalid");
   if (error) {
@@ -1565,23 +1565,76 @@ function openProviderDialog(provider: Provider | null): void {
   const anthropicInput = dialog.querySelector<HTMLInputElement>("#provider-anthropic-url");
   const keyInput = dialog.querySelector<HTMLInputElement>("#provider-api-key");
   if (editId) editId.value = provider ? provider.id : "";
+  if (preset?.parentElement) preset.parentElement.hidden = Boolean(provider);
+  if (preset) preset.disabled = Boolean(provider);
+  const saveAndAdd = dialog.querySelector<HTMLButtonElement>("#save-provider-and-add");
+  if (saveAndAdd) saveAndAdd.hidden = Boolean(provider);
+  dialog.querySelector("#save-provider")?.classList.toggle("primary", Boolean(provider));
+  if (keyInput) {
+    keyInput.value = "";
+    keyInput.placeholder = tr(provider ? "留空则保持不变" : "输入 API Key");
+  }
+  modelDialogMessage("provider-form-error", "");
   if (!provider) {
     // create: start from the first preset for convenience
     if (preset) preset.selectedIndex = 0;
     applyProviderPreset();
-    if (keyInput) keyInput.value = "";
   } else {
     if (preset) preset.value = "custom";
     if (nameInput) nameInput.value = provider.name;
     if (baseInput) baseInput.value = provider.base_url;
     if (anthropicInput) anthropicInput.value = provider.anthropic_base_url || "";
-    if (keyInput) keyInput.value = "";
   }
-  setProviderFieldError(nameInput, "");
-  setProviderFieldError(baseInput, "");
+  setModelFormFieldError(nameInput, "");
+  setModelFormFieldError(baseInput, "");
   const title = dialog.querySelector(".dialog-head h2");
   if (title) title.textContent = provider ? "编辑 Provider" : "添加 Provider";
   dialog.showModal();
+}
+
+function saveProviderFromDialog(button: HTMLButtonElement): void {
+  const dialog = button.closest("dialog");
+  if (!dialog || dialog.dataset.modelSaving) return;
+  const editID = dialog.querySelector<HTMLInputElement>("#provider-edit-id")!.value;
+  const nameInput = dialog.querySelector<HTMLInputElement>("#provider-name")!;
+  const baseURLInput = dialog.querySelector<HTMLInputElement>("#provider-base-url")!;
+  const name = nameInput.value.trim();
+  const baseURL = baseURLInput.value.trim();
+  const add = button.id === "save-provider-and-add";
+  modelDialogMessage("provider-form-error", "");
+  setModelFormFieldError(nameInput, name ? "" : tr("请填写 Provider 名称"));
+  setModelFormFieldError(baseURLInput, baseURL ? "" : tr("请填写 API Base URL"));
+  if (!name || !baseURL) {
+    (name ? baseURLInput : nameInput).focus();
+    return;
+  }
+  const body = {
+    name, base_url: baseURL, auth_style: "auto",
+    anthropic_base_url: dialog.querySelector<HTMLInputElement>("#provider-anthropic-url")!.value.trim(),
+    api_key: dialog.querySelector<HTMLInputElement>("#provider-api-key")!.value.trim(),
+  };
+  const other = dialog.querySelector<HTMLButtonElement>(add ? "#save-provider" : "#save-provider-and-add");
+  void runWithFeedback(button, tr("保存中"), async () => {
+    dialog.dataset.modelSaving = "true";
+    if (other) other.disabled = true;
+    try {
+      const {provider} = editID ? await api.updateProvider(editID, body) : await api.createProvider(body);
+      if (editID && state.modelProviderFilter === editID) state.modelProviderFilter = provider.id;
+      const replaced = state.providers.some(item => item.id === (editID || provider.id));
+      state.providers = replaced
+        ? state.providers.map(item => item.id === (editID || provider.id) ? provider : item)
+        : [provider, ...state.providers];
+      if (replaced) forgetAllModelHealth();
+      dialog.querySelector<HTMLInputElement>("#provider-api-key")!.value = "";
+      dialog.close();
+      setMessage("notice", "Provider 已保存");
+      if (add) openModelDialog(provider.id);
+      if (editID) await ensureViewData("models", true);
+    } finally {
+      delete dialog.dataset.modelSaving;
+      if (other) other.disabled = false;
+    }
+  }, message => modelDialogMessage("provider-form-error", message));
 }
 
 // backendOptionsForWorkspace derives the task's allowed backends from the
@@ -2025,8 +2078,8 @@ function applyProviderPreset(): void {
   if (anthropicInput) anthropicInput.value = preset.anthropic_base_url || "";
   // Selecting a preset is an edit too: do not leave a stale "required" error
   // next to a field the preset just filled.
-  setProviderFieldError(nameInput, "");
-  setProviderFieldError(baseInput, "");
+  setModelFormFieldError(nameInput, "");
+  setModelFormFieldError(baseInput, "");
 }
 
 function setMessage(type: "error" | "notice", value: string): void {
@@ -2137,6 +2190,7 @@ function switchView(nextView: View): void {
   state.view = nextView;
   if (nextView === "models") {
     state.modelSearch = "";
+    state.modelProviderFilter = "";
     state.modelPage = 1;
     state.modelSelected.clear();
     state.providerPage = 1;
@@ -2693,352 +2747,6 @@ async function loadAll(): Promise<void> {
   await Promise.all([loadCoreData(true), ensureViewData(state.view, true)]);
 }
 
-interface ModelDetectionSession {
-  providerID: string;
-  authStyle: string;
-  catalog: DetectedModel[];
-  results: Map<string, DetectedModel>;
-  detecting: Set<string>;
-  probeErrors: Map<string, string>;
-  protocolErrors: Map<string, Record<string, string>>;
-  selected: Set<string>;
-  anthropicBaseURL: string;
-  loading: boolean;
-  error: string;
-  abort?: AbortController;
-  listeners?: AbortController;
-  button: HTMLElement;
-  originalButtonHTML: string;
-}
-
-const MODEL_CATALOG_TIMEOUT_MS = 20_000;
-const MODEL_PROBE_CONCURRENCY = 4;
-
-let activeModelDetection: ModelDetectionSession | null = null;
-let modelAddRunning = false;
-let modelAddCancelled = false;
-
-function modelWireLabel(wire: string): string {
-  return MODEL_WIRE_OPTIONS.find(option => option.value === wire)?.label || wire;
-}
-
-function modelWireSupported(model: DetectedModel | undefined, wire: string): boolean {
-  const status = model?.capabilities?.[wire];
-  return status === "supported" || status === "rate_limited";
-}
-
-// Probes only report protocol capabilities. Keep the catalog's token limits so
-// a probed row and the added model still carry the context window.
-function mergeProbedModel(catalogModel: DetectedModel | undefined, probed: DetectedModel): DetectedModel {
-  if (!catalogModel) return probed;
-  return {
-    ...catalogModel,
-    ...probed,
-    max_input_tokens: probed.max_input_tokens || catalogModel.max_input_tokens || 0,
-    max_output_tokens: probed.max_output_tokens || catalogModel.max_output_tokens || 0,
-  };
-}
-
-function detectedModelRow(session: ModelDetectionSession, item: DetectedModel, ready: boolean): string {
-  const detecting = session.detecting.has(item.id);
-  const probeError = session.probeErrors.get(item.id) || "";
-  const protocolErrors = session.protocolErrors.get(item.id) || {};
-  const selected = session.selected.has(item.id);
-  return `<div class="detected-item${ready ? "" : " pending"}${selected ? " selected" : ""}" data-model="${escapeHTML(item.id)}"><input type="checkbox" class="detected-model" value="${escapeHTML(item.id)}" ${selected ? "checked" : ""}><div class="detected-model-body"><strong>${escapeHTML(item.id)}</strong>${item.max_input_tokens ? `<small>context ${Math.round(item.max_input_tokens / 1000)}K</small>` : ""}${ready ? `<span class="proto-badges">${protoBadges(item)}</span>${renderProtocolProbeStatus(item.capabilities, protocolErrors)}` : `<span class="proto pending">未检测</span>`}${probeError ? `<small class="bad">${escapeHTML(probeError)}</small>` : ""}</div><button type="button" data-probe-model="${escapeHTML(item.id)}" ${detecting ? "disabled" : ""}>${detecting ? "检测中…" : ready ? "重新检测" : "检测"}</button></div>`;
-}
-
-function applyModelDetectionFilter(root: HTMLElement, query: string): void {
-  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  let visible = 0;
-  let total = 0;
-  root.querySelectorAll<HTMLElement>(".detected-item").forEach(row => {
-    total++;
-    const haystack = String(row.dataset.model || "").toLowerCase();
-    const match = tokens.every(token => haystack.includes(token));
-    row.style.display = match ? "" : "none";
-    if (match) visible++;
-  });
-  const count = root.querySelector<HTMLElement>("#detect-match-count");
-  if (count) count.textContent = `匹配 ${visible}/${total}`;
-}
-
-function modelDetectionStatusText(session: ModelDetectionSession): string {
-  if (session.loading) return "正在获取模型列表";
-  if (session.error) return `获取模型列表失败：${session.error}`;
-  const inspected = session.results.size;
-  return `模型列表已获取 · ${inspected}/${session.catalog.length} 已检测${session.authStyle ? `（认证：${session.authStyle}）` : ""}`;
-}
-
-function updateModelDetectionProgress(session: ModelDetectionSession): void {
-  const root = document.querySelector<HTMLElement>("#model-detect-results");
-  if (!root) return;
-  const status = root.querySelector<HTMLElement>("#model-detect-progress");
-  if (status) status.textContent = modelDetectionStatusText(session);
-  const note = root.querySelector<HTMLElement>("#model-detect-anthropic");
-  if (note) {
-    note.hidden = !session.anthropicBaseURL;
-    const value = note.querySelector<HTMLElement>("code");
-    if (value) value.textContent = session.anthropicBaseURL;
-  }
-  const selected = root.querySelector<HTMLElement>("#detect-selected-count");
-  if (selected) selected.textContent = `已选 ${session.selected.size}`;
-  const add = document.querySelector<HTMLButtonElement>("#open-model-add");
-  if (add) {
-    add.disabled = session.selected.size === 0 || modelAddRunning;
-    add.textContent = `添加 (${session.selected.size})`;
-  }
-}
-
-function updateDetectedModelRow(session: ModelDetectionSession, modelID: string): void {
-  const root = document.querySelector<HTMLElement>("#model-detect-results");
-  const model = session.results.get(modelID) || session.catalog.find(item => item.id === modelID);
-  if (!root || !model) return;
-  const row = [...root.querySelectorAll<HTMLElement>(".detected-item")].find(item => item.dataset.model === modelID);
-  if (!row) {
-    renderModelDetection(session);
-    return;
-  }
-  row.outerHTML = detectedModelRow(session, model, session.results.has(modelID));
-  applyModelDetectionFilter(root, root.querySelector<HTMLInputElement>("#detect-search")?.value || "");
-  updateModelDetectionProgress(session);
-}
-
-function renderModelDetection(session: ModelDetectionSession): void {
-  const root = document.querySelector<HTMLElement>("#model-detect-results");
-  if (!root) return;
-  const rows = session.catalog.map(item => detectedModelRow(session, session.results.get(item.id) || item, session.results.has(item.id))).join("");
-  const empty = session.loading ? "正在获取模型列表…" : session.error ? "获取模型列表失败" : "没有检测到模型";
-  replaceRegionHTML(root, `<div class="detect-status" id="model-detect-progress">${escapeHTML(modelDetectionStatusText(session))}</div><div class="detect-status" id="model-detect-anthropic" ${session.anthropicBaseURL ? "" : "hidden"}>检测到 Anthropic 端点：<code>${escapeHTML(session.anthropicBaseURL)}</code></div><div class="detect-toolbar"><input type="search" id="detect-search" placeholder="搜索模型名称（支持空格分词）..."><button type="button" id="detect-select-all">全选</button><button type="button" id="detect-select-none">全不选</button><span class="detect-count" id="detect-match-count"></span><span class="detect-count" id="detect-selected-count">已选 ${session.selected.size}</span></div><div class="detected-list" data-ui-key="model-detection-list">${rows || `<div class="empty">${empty}</div>`}</div>`);
-  applyModelDetectionFilter(root, root.querySelector<HTMLInputElement>("#detect-search")?.value || "");
-}
-
-function syncModelAddWireOptions(): void {
-  const backend = String(document.querySelector<HTMLSelectElement>("#model-add-backend")?.value || "dsh");
-  const select = document.querySelector<HTMLSelectElement>("#model-add-wire");
-  if (!select) return;
-  const current = select.value;
-  const options = MODEL_WIRE_OPTIONS.filter(option => option.backends.includes(backend));
-  select.innerHTML = options.map(option => `<option value="${option.value}">${option.label}</option>`).join("");
-  if (options.some(option => option.value === current)) select.value = current;
-}
-
-function openModelAddDialog(): void {
-  const session = activeModelDetection;
-  const dialog = document.querySelector<HTMLDialogElement>("#model-add-dialog");
-  if (!session || !dialog || !session.selected.size) return;
-  modelAddCancelled = false;
-  const backend = document.querySelector<HTMLSelectElement>("#model-add-backend");
-  if (backend) backend.value = "dsh";
-  syncModelAddWireOptions();
-  const summary = document.querySelector<HTMLElement>("#model-add-summary");
-  if (summary) summary.textContent = `已选 ${session.selected.size} 个模型`;
-  const confirm = document.querySelector<HTMLButtonElement>("#confirm-model-add");
-  if (confirm) {
-    confirm.disabled = false;
-    confirm.textContent = "添加";
-  }
-  if (!dialog.open) dialog.showModal();
-  updateModelDetectionProgress(session);
-}
-
-async function probeSelectedModels(session: ModelDetectionSession, ids: string[], onProgress: (done: number, total: number) => void): Promise<void> {
-  const pending = ids.filter(id => !session.results.has(id));
-  if (!pending.length) return;
-  let next = 0;
-  let finished = 0;
-  const worker = async () => {
-    while (true) {
-      const index = next++;
-      if (index >= pending.length) return;
-      const modelID = pending[index];
-      session.detecting.add(modelID);
-      session.probeErrors.delete(modelID);
-      session.protocolErrors.delete(modelID);
-      updateDetectedModelRow(session, modelID);
-      try {
-        const response = await api.probeModel(session.providerID, modelID, session.authStyle);
-        session.results.set(modelID, mergeProbedModel(session.catalog.find(item => item.id === modelID), response.model));
-        if (response.anthropic_base_url) session.anthropicBaseURL = response.anthropic_base_url;
-        const errors = response.protocol_errors || {};
-        if (Object.keys(errors).length) session.protocolErrors.set(modelID, errors);
-        else session.protocolErrors.delete(modelID);
-      } catch (error) {
-        session.probeErrors.set(modelID, error instanceof Error ? error.message : String(error));
-      } finally {
-        session.detecting.delete(modelID);
-      }
-      finished++;
-      onProgress(finished, pending.length);
-      updateDetectedModelRow(session, modelID);
-    }
-  };
-  await Promise.all(Array.from({length: Math.min(MODEL_PROBE_CONCURRENCY, pending.length)}, () => worker()));
-}
-
-async function confirmModelAdd(): Promise<void> {
-  const session = activeModelDetection;
-  const dialog = document.querySelector<HTMLDialogElement>("#model-add-dialog");
-  if (!session || !dialog?.open || modelAddRunning) return;
-  const backend = String(document.querySelector<HTMLSelectElement>("#model-add-backend")?.value || "dsh");
-  const wire = String(document.querySelector<HTMLSelectElement>("#model-add-wire")?.value || "responses");
-  const confirm = document.querySelector<HTMLButtonElement>("#confirm-model-add");
-  const summary = document.querySelector<HTMLElement>("#model-add-summary");
-  const ids = [...session.selected];
-  if (!ids.length) return;
-  modelAddRunning = true;
-  modelAddCancelled = false;
-  if (confirm) {
-    confirm.disabled = true;
-    confirm.textContent = "检测中…";
-  }
-  updateModelDetectionProgress(session);
-  try {
-    const needProbe = ids.filter(id => !session.results.has(id));
-    if (needProbe.length) {
-      if (summary) summary.textContent = `正在检测所选模型 0/${needProbe.length}…`;
-      await probeSelectedModels(session, ids, (done, total) => {
-        if (summary) summary.textContent = `正在检测所选模型 ${done}/${total}…`;
-      });
-    }
-    if (modelAddCancelled || activeModelDetection !== session) return;
-    const supported = ids.filter(id => modelWireSupported(session.results.get(id), wire));
-    const skipped = ids.length - supported.length;
-    if (!supported.length) {
-      if (summary) summary.textContent = `所选模型都不支持 ${modelWireLabel(wire)}，未添加`;
-      return;
-    }
-    if (confirm) confirm.textContent = "添加中…";
-    if (summary) summary.textContent = `将添加 ${supported.length} 个模型${skipped ? `，跳过 ${skipped} 个不支持该协议` : ""}`;
-    const models = supported.map(id => {
-      const model = session.results.get(id) || session.catalog.find(item => item.id === id);
-      return {id, wire_apis: [wire], max_input_tokens: model?.max_input_tokens || 0, max_output_tokens: model?.max_output_tokens || 0};
-    });
-    const result = await api.addModels({provider_id: session.providerID, backend, models, anthropic_base_url: session.anthropicBaseURL});
-    dialog.close();
-    document.querySelector<HTMLDialogElement>("#model-dialog")?.close();
-    setMessage("notice", `已添加 ${(result.models || []).length} 个模型${skipped ? `，跳过 ${skipped} 个不支持该协议` : ""}${result.skipped ? `，${result.skipped} 个已存在` : ""}`);
-    await ensureViewData("models", true);
-    render();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (summary) summary.textContent = `添加失败：${message}`;
-    setMessage("error", `添加模型失败：${message}`);
-  } finally {
-    modelAddRunning = false;
-    if (confirm) {
-      confirm.disabled = false;
-      confirm.textContent = "添加";
-    }
-    if (activeModelDetection === session) updateModelDetectionProgress(session);
-  }
-}
-
-async function startModelDetection(providerID: string, button: HTMLElement, results: HTMLElement): Promise<void> {
-  const previous = activeModelDetection;
-  if (previous) {
-    if (previous.loading) return;
-    previous.abort?.abort();
-    previous.listeners?.abort();
-  }
-  const originalButtonHTML = button.innerHTML;
-  button.disabled = true;
-  button.innerHTML = `${icon("spinner", true)}<span>获取中</span>`;
-  results.innerHTML = `<div class="detect-status">正在获取模型列表…</div>`;
-  const abort = new AbortController();
-  const listeners = new AbortController();
-  const session: ModelDetectionSession = {
-    providerID, authStyle: "", catalog: [], results: new Map(), detecting: new Set(),
-    probeErrors: new Map(), protocolErrors: new Map(), selected: new Set(),
-    anthropicBaseURL: "", loading: true, error: "", abort, listeners, button, originalButtonHTML,
-  };
-  activeModelDetection = session;
-  renderModelDetection(session);
-  results.addEventListener("input", event => {
-    if (!(event.target instanceof HTMLInputElement) || event.target.id !== "detect-search") return;
-    applyModelDetectionFilter(results, event.target.value);
-  }, {signal: listeners.signal});
-  results.addEventListener("change", event => {
-    if (!(event.target instanceof HTMLInputElement) || !event.target.classList.contains("detected-model")) return;
-    const box = event.target;
-    if (box.checked) session.selected.add(box.value);
-    else session.selected.delete(box.value);
-    box.closest(".detected-item")?.classList.toggle("selected", box.checked);
-    updateModelDetectionProgress(session);
-  }, {signal: listeners.signal});
-  results.addEventListener("click", event => {
-    const target = event.target as HTMLElement;
-    const probeButton = target.closest<HTMLElement>("[data-probe-model]");
-    if (probeButton) {
-      const modelID = probeButton.dataset.probeModel || "";
-      if (!modelID || session.detecting.has(modelID)) return;
-      session.detecting.add(modelID);
-      session.probeErrors.delete(modelID);
-      session.protocolErrors.delete(modelID);
-      updateDetectedModelRow(session, modelID);
-      void api.probeModel(session.providerID, modelID, session.authStyle).then(response => {
-        session.results.set(modelID, mergeProbedModel(session.catalog.find(item => item.id === modelID), response.model));
-        if (response.anthropic_base_url) session.anthropicBaseURL = response.anthropic_base_url;
-        const errors = response.protocol_errors || {};
-        if (Object.keys(errors).length) session.protocolErrors.set(modelID, errors);
-        else session.protocolErrors.delete(modelID);
-      }).catch(error => {
-        session.probeErrors.set(modelID, error instanceof Error ? error.message : String(error));
-      }).finally(() => {
-        session.detecting.delete(modelID);
-        updateDetectedModelRow(session, modelID);
-      });
-      return;
-    }
-    if (target.closest("#detect-select-all")) {
-      [...results.querySelectorAll<HTMLElement>(".detected-item")].filter(row => row.style.display !== "none").forEach(row => {
-        const box = row.querySelector<HTMLInputElement>(".detected-model");
-        if (!box) return;
-        box.checked = true;
-        row.classList.add("selected");
-        session.selected.add(box.value);
-      });
-      updateModelDetectionProgress(session);
-      return;
-    }
-    if (target.closest("#detect-select-none")) {
-      results.querySelectorAll<HTMLInputElement>(".detected-model").forEach(box => {
-        box.checked = false;
-        box.closest(".detected-item")?.classList.remove("selected");
-        session.selected.delete(box.value);
-      });
-      updateModelDetectionProgress(session);
-      return;
-    }
-    if (target instanceof HTMLInputElement) return;
-    const row = target.closest<HTMLElement>(".detected-item");
-    if (!row) return;
-    const box = row.querySelector<HTMLInputElement>(".detected-model");
-    if (!box) return;
-    box.checked = !box.checked;
-    box.dispatchEvent(new Event("change", {bubbles: true}));
-  }, {signal: listeners.signal});
-  const timeout = window.setTimeout(() => abort.abort(), MODEL_CATALOG_TIMEOUT_MS);
-  try {
-    const response = await api.detectModels({provider_id: providerID}, {signal: abort.signal});
-    session.catalog = response.models || [];
-    session.authStyle = response.auth_style || "";
-    session.anthropicBaseURL = response.anthropic_base_url || "";
-    if (!session.catalog.length) throw new Error("Provider 没有返回任何模型");
-  } catch (error) {
-    session.error = abort.signal.aborted
-      ? `请求 ${MODEL_CATALOG_TIMEOUT_MS / 1000} 秒内没有完成，请检查是否有太多 AHA 页面占用了浏览器连接`
-      : error instanceof Error ? error.message : String(error);
-    if (activeModelDetection === session) setMessage("error", `获取模型列表失败：${session.error}`);
-  } finally {
-    window.clearTimeout(timeout);
-    session.loading = false;
-    session.abort = undefined;
-    button.disabled = false;
-    button.innerHTML = originalButtonHTML;
-  }
-  if (activeModelDetection === session) renderModelDetection(session);
-}
-
 function forgetProject(projectID: string): void {
   if (state.selectedProject?.id === projectID) state.selectedProject = null;
   state.projects = state.projects.filter(item => item.id !== projectID);
@@ -3218,7 +2926,13 @@ async function ensureViewData(view: View, force = false): Promise<void> {
   const jobs: Promise<void>[] = [];
   if (["projects", "tasks", "channels", "knowledge"].includes(view)) jobs.push(loadCoreData(force));
   if (["models", "tasks", "channels"].includes(view)) {
-    jobs.push(loadResource("providers", force, async () => { state.providers = (await api.providers()).providers || []; }));
+    jobs.push(loadResource("providers", force, async () => {
+      state.providers = (await api.providers()).providers || [];
+      if (state.modelProviderFilter && !state.providers.some(provider => provider.id === state.modelProviderFilter)) {
+        state.modelProviderFilter = "";
+        state.modelPage = 1;
+      }
+    }));
     jobs.push(loadResource("models", force, async () => {
       if (force) forgetAllModelHealth();
       state.models = (await api.models()).models || [];
@@ -4572,7 +4286,7 @@ const CODEX_ACCOUNT_PAGE_SIZE = 3;
 let modelSearchRenderTimer: number | null = null;
 
 function filteredModels(): Model[] {
-  return state.models.filter(item => textMatchesQuery([
+  return state.models.filter(item => (!state.modelProviderFilter || item.provider_id === state.modelProviderFilter) && textMatchesQuery([
     item.display_name,
     item.wire_model,
     item.provider_name,
@@ -4601,11 +4315,12 @@ function currentModelPage(): ReturnType<typeof buildModelPage> {
 
 function modelRowHTML(item: Model): string {
   const selected = state.modelSelected.has(item.id);
-  // The row is one compact line at every width. Provider, Backend, Context and
-  // the wire_model small print are gone; the full name and wire_model survive
-  // in the title so a truncated name can still be identified on hover.
   const title = item.wire_model ? `${item.display_name} · ${item.wire_model}` : item.display_name;
-  return `<tr class="model-row" data-model-card="${escapeHTML(item.id)}"><td class="model-select-cell"><input type="checkbox" data-select-model="${escapeHTML(item.id)}" ${selected ? "checked" : ""} aria-label="选择 ${escapeHTML(item.display_name)}"></td><td class="model-name-cell"><strong title="${escapeHTML(title)}"><span class="model-name-text">${escapeHTML(item.display_name)}</span>${modelSupportsImage(item) ? '<span class="capability-badge">图片</span>' : ''}</strong></td><td class="model-actions-cell"><div class="model-row-actions"><div class="model-health-cell">${renderModelHealthCell(item.id, state.modelHealth[item.id])}</div><div class="row-actions"><button type="button" data-edit-model="${item.id}" class="icon-button" title="编辑模型">${icon("edit")}</button><button type="button" data-delete-model="${item.id}" class="icon-button" title="删除模型">${icon("close")}</button></div></div></td></tr>`;
+  const protocol = backendProtocolLabel(item).split(".").at(-1);
+  const shortProtocol = protocol === "messages" ? "Messages" : protocol === "chat" ? "Chat" : "Responses";
+  const wire = item.wire_model && item.wire_model !== item.display_name
+    ? `<small class="model-wire-id" title="${escapeHTML(item.wire_model)}">${escapeHTML(item.wire_model)}</small>` : "";
+  return `<tr class="model-row" data-model-card="${escapeHTML(item.id)}"><td class="model-select-cell"><input type="checkbox" data-select-model="${escapeHTML(item.id)}" ${selected ? "checked" : ""} aria-label="选择 ${escapeHTML(item.display_name)}"></td><td class="model-name-cell"><strong title="${escapeHTML(title)}"><span class="model-name-text">${escapeHTML(item.display_name)}</span>${modelSupportsImage(item) ? '<span class="capability-badge">图片</span>' : ''}</strong><div class="model-row-meta">${modelBackendBadge(item.backend)}<span>${shortProtocol}</span>${wire}</div></td><td class="model-actions-cell"><div class="model-row-actions"><div class="model-health-cell">${renderModelHealthCell(item.id, state.modelHealth[item.id])}</div><div class="row-actions"><button type="button" data-edit-model="${item.id}" class="icon-button" title="编辑模型">${icon("edit")}</button><button type="button" data-delete-model="${item.id}" class="icon-button" title="删除模型">${icon("close")}</button></div></div></td></tr>`;
 }
 
 function modelGroupRowsHTML(group: ReturnType<typeof buildModelPage>["groups"][number]): string {
@@ -4623,7 +4338,7 @@ function modelResultsHTML(): string {
   const pageAllSelected = modelSelectionState(state.modelSelected, modelPage.pageIDs) === "all";
   const groups = modelPage.groups.map(modelGroupRowsHTML).join("");
   const modelEmpty = state.models.length === 0 ? "选择 Provider 后添加模型。" : "没有匹配的模型。";
-  const modelTotal = state.modelSearch.trim()
+  const modelTotal = (state.modelSearch.trim() || state.modelProviderFilter)
     ? `匹配 ${visibleModels.length} / 共 ${state.models.length} 个`
     : `共 ${state.models.length} 个`;
   return `${modelBatchBarHTML(selectedModelIDs().length)}<div class="table-wrap models-table-wrap"><table class="models-table"><thead><tr><th class="model-select-cell"><input type="checkbox" data-select-models-page ${pageAllSelected ? "checked" : ""} aria-label="全选本页模型"><span class="model-page-select-label">全选本页</span></th><th>模型</th><th class="model-actions-head">操作</th></tr></thead><tbody>${groups || `<tr><td colspan="3">${modelEmpty}</td></tr>`}</tbody></table></div>${paginationHTML("models", modelPage.slice, modelTotal)}`;
@@ -4683,11 +4398,64 @@ function syncModelSelectionIndicators(container: HTMLElement): void {
   });
 }
 
+const MODEL_EDIT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+function syncModelEditWireOptions(current?: string): void {
+  const backend = document.querySelector<HTMLSelectElement>("#model-edit-backend")?.value || "";
+  const select = document.querySelector<HTMLSelectElement>("#model-edit-wire");
+  if (!select) return;
+  const preferred = persistedWireValue(current ?? select.value);
+  const options = modelWireOptions(backend);
+  select.innerHTML = options.map(option => `<option value="${persistedWireValue(option.value)}">${option.label}</option>`).join("");
+  if (options.some(option => persistedWireValue(option.value) === preferred)) select.value = preferred;
+  select.disabled = options.length === 1;
+}
+
+function saveModelFromDialog(button: HTMLButtonElement): void {
+  const dialog = button.closest("dialog");
+  const id = button.dataset.modelId;
+  if (!dialog || !id || dialog.dataset.modelSaving) return;
+  const nameInput = dialog.querySelector<HTMLInputElement>("#model-edit-name")!;
+  const wireModelInput = dialog.querySelector<HTMLInputElement>("#model-edit-wire-model")!;
+  const displayName = nameInput.value.trim();
+  const wireModel = wireModelInput.value.trim();
+  modelDialogMessage("model-edit-error", "");
+  setModelFormFieldError(nameInput, displayName ? "" : tr("请填写显示名称"));
+  setModelFormFieldError(wireModelInput, wireModel ? "" : tr("请填写模型 ID"));
+  if (!displayName || !wireModel) {
+    (displayName ? wireModelInput : nameInput).focus();
+    return;
+  }
+  const payload = {
+    display_name: displayName,
+    wire_model: wireModel,
+    wire_api: dialog.querySelector<HTMLSelectElement>("#model-edit-wire")!.value,
+    backend: dialog.querySelector<HTMLSelectElement>("#model-edit-backend")!.value,
+    context_window: Number(dialog.querySelector<HTMLInputElement>("#model-edit-context")!.value),
+    max_output_tokens: Number(dialog.querySelector<HTMLInputElement>("#model-edit-maxout")!.value),
+    auto_compact_window: Number(dialog.querySelector<HTMLInputElement>("#model-edit-compact")!.value),
+    default_reasoning_effort: dialog.querySelector<HTMLSelectElement>("#model-edit-effort")!.value,
+    supports_image_input: dialog.querySelector<HTMLInputElement>("#model-edit-image")!.checked,
+  };
+  void runWithFeedback(button, tr("保存中"), async () => {
+    dialog.dataset.modelSaving = "true";
+    try {
+      const {model} = await api.updateModel(id, payload);
+      state.models = state.models.map(item => item.id === id ? {...item, ...model} : item);
+      forgetModelHealth(id);
+      dialog.close();
+      setMessage("notice", "模型已更新");
+      void loadResource("env", true, async () => { state.envGroups = (await api.envGroups()).env_groups || []; });
+    } finally {
+      delete dialog.dataset.modelSaving;
+    }
+  }, message => modelDialogMessage("model-edit-error", message));
+}
+
 function openEditModelDialog(id: string): void {
   const model = state.models.find(item => item.id === id);
   if (!model) return;
   const nameInput = document.querySelector<HTMLInputElement>("#model-edit-name");
-  const wireInput = document.querySelector<HTMLSelectElement>("#model-edit-wire");
   const backendInput = document.querySelector<HTMLSelectElement>("#model-edit-backend");
   const effortInput = document.querySelector<HTMLSelectElement>("#model-edit-effort");
   const contextInput = document.querySelector<HTMLInputElement>("#model-edit-context");
@@ -4697,12 +4465,17 @@ function openEditModelDialog(id: string): void {
   if (nameInput) nameInput.value = model.display_name;
   const wireModelInput = document.querySelector<HTMLInputElement>("#model-edit-wire-model");
   if (wireModelInput) wireModelInput.value = model.wire_model || "";
-  if (wireInput) {
-    wireInput.value = persistedWireValue(model.wire_api || (model.backend === "claude" ? "anthropic_messages" : "responses"));
-    wireInput.disabled = false;
-  }
   if (backendInput) backendInput.value = model.backend;
-  if (effortInput) effortInput.value = model.default_reasoning_effort || "";
+  syncModelEditWireOptions(model.wire_api);
+  if (effortInput) {
+    const effort = model.default_reasoning_effort || "";
+    const efforts = effort && !MODEL_EDIT_EFFORTS.includes(effort) ? [...MODEL_EDIT_EFFORTS, effort] : MODEL_EDIT_EFFORTS;
+    effortInput.replaceChildren(new Option(tr("继承默认"), ""), ...efforts.map(value => new Option(value, value)));
+    effortInput.value = effort;
+  }
+  setModelFormFieldError(nameInput, "");
+  setModelFormFieldError(wireModelInput, "");
+  modelDialogMessage("model-edit-error", "");
   if (contextInput) contextInput.value = String(model.context_window || 0);
   if (maxoutInput) maxoutInput.value = String(model.max_output_tokens || 0);
   if (compactInput) compactInput.value = String(model.auto_compact_window || 0);
@@ -4744,25 +4517,84 @@ function deleteModelByID(id: string, button: HTMLElement | null): void {
   });
 }
 
+const mountedModelDialogs = new WeakMap<HTMLElement, ModelAddDialog>();
+
+async function prepareModelAddDialog(retry = false): Promise<ModelAddDialog | null> {
+  const module = await (retry ? modelAddPage.retry() : modelAddPage.load());
+  const slot = document.querySelector<HTMLElement>("#model-add-slot");
+  if (!slot || !module) return null;
+  const mounted = mountedModelDialogs.get(slot);
+  if (mounted) return mounted;
+  const dialog = module.mountModelAddDialog(slot, {
+    providers: () => state.providers,
+    models: () => state.models,
+    escapeHTML,
+    onCreated: (created, health, providerID, anthropicBaseURL) => {
+      const createdIDs = new Set(created.map(model => model.id));
+      const providerName = state.providers.find(provider => provider.id === providerID)?.name;
+      state.models = [...state.models.filter(model => !createdIDs.has(model.id)),
+        ...created.map(model => ({...model, provider_name: providerName}))];
+      Object.assign(state.modelHealth, health);
+      if (anthropicBaseURL) {
+        state.providers = state.providers.map(provider => provider.id === providerID
+          ? {...provider, anthropic_base_url: anthropicBaseURL} : provider);
+      }
+      refreshModelResults();
+      void loadResource("env", true, async () => { state.envGroups = (await api.envGroups()).env_groups || []; });
+    },
+    onReload: models => {
+      state.models = models;
+      refreshModelResults();
+    },
+  });
+  mountedModelDialogs.set(slot, dialog);
+  return dialog;
+}
+
+function openModelDialog(providerID?: string): void {
+  const slot = document.querySelector<HTMLElement>("#model-add-slot");
+  if (!slot) return;
+  const mounted = mountedModelDialogs.get(slot);
+  if (mounted) {
+    mounted.open(providerID);
+    return;
+  }
+  void prepareModelAddDialog(true).then(dialog => {
+    if (dialog) dialog.open(providerID);
+    else if (slot.isConnected) setMessage("error", modelAddPage.error() || t("chunk.error"));
+  });
+}
+
+function modelDialogMessage(id: string, message: string): void {
+  const element = document.getElementById(id);
+  if (!element) return;
+  element.textContent = message;
+  element.hidden = !message;
+}
+
 function modelsView(): string {
   const providerPage = paginateItems(state.providers, state.providerPage, PROVIDER_PAGE_SIZE);
-  const providers = providerPage.items.map(item => `<article class="list-row provider-row">
-    <div class="item-title">${icon("server")}<div><strong>${escapeHTML(item.name)}</strong><small>${escapeHTML(item.base_url || item.id)}</small></div></div>
-    <span class="status ${item.credential_configured ? "good" : "warn"}">${item.credential_configured ? "Key Ready" : "No Key"}</span>
-    <span class="row-actions"><button type="button" data-edit-provider="${item.id}" class="icon-button" title="编辑 Provider">${icon("edit")}</button><button type="button" data-delete-provider="${item.id}" class="icon-button" title="删除 Provider">${icon("close")}</button></span>
-  </article>`).join("");
+  const providers = providerPage.items.map(item => {
+    const id = escapeHTML(item.id);
+    const active = state.modelProviderFilter === item.id;
+    return `<article class="list-row provider-row${active ? " active" : ""}" data-provider-row="${id}">
+      <button type="button" class="item-title provider-filter" data-filter-provider="${id}" aria-pressed="${active}" title="${escapeHTML(t("models.filterProvider"))}">${icon("server")}<span><strong>${escapeHTML(item.name)}</strong><small>${escapeHTML(item.base_url || item.id)}</small></span></button>
+      <span class="status ${item.credential_configured ? "good" : "warn"}">${t(item.credential_configured ? "models.keyReady" : "models.keyMissing")}</span>
+      <span class="row-actions"><button type="button" data-add-provider-models="${id}">${icon("plus")}添加模型</button><button type="button" data-edit-provider="${id}" class="icon-button" title="编辑 Provider" aria-label="编辑 Provider">${icon("edit")}</button><button type="button" data-delete-provider="${id}" class="icon-button" title="删除 Provider" aria-label="删除 Provider">${icon("close")}</button></span>
+    </article>`;
+  }).join("");
   const codexPage = paginateItems(state.codexAccounts, state.codexAccountPage, CODEX_ACCOUNT_PAGE_SIZE);
   return shell(`<section class="page models-page">
-    ${pageHead("模型", "管理 Provider 和 Env 模型。创建或编辑 Task 时可以选择官方模型。", onboarding?.showModelReturn ? `<button type="button" data-onboarding-return>${t("onboarding.return")}</button>` : "")}
+    ${pageHead(t("nav.models"), t("models.subtitle"), onboarding?.showModelReturn ? `<button type="button" data-onboarding-return>${t("onboarding.return")}</button>` : "")}
     ${backendsPanelHTML()}
     <div class="provider-layout">
       <div class="provider-sidebar">
         ${renderCodexAccounts(codexPage.items, paginationHTML("codex-accounts", codexPage))}
-        <section class="panel"><div class="panel-head"><strong>Providers</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
+        <section class="panel"><div class="panel-head"><strong>${t("models.providers")}</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
       </div>
-      <section class="panel model-panel"><div class="panel-head"><strong>Models</strong><div class="panel-head-actions"><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"><button data-dialog="model">${icon("plus")}添加模型</button></div></div><div id="model-results">${modelResultsHTML()}</div></section>
+      <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><div class="panel-head-actions"><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"><button data-dialog="model">${icon("plus")}添加模型</button></div></div><div id="model-results">${modelResultsHTML()}</div></section>
     </div>
-    ${providerDialog()}${modelDialog()}${editModelDialog()}
+    ${providerDialog()}<div id="model-add-slot"></div>${editModelDialog()}
   </section>`);
 }
 
@@ -5540,16 +5372,11 @@ function providerDialog(): string {
     .filter(([key]) => key !== "custom")
     .map(([key, preset]) => `<option value="${key}">${escapeHTML(preset.name)}</option>`)
     .join("");
-  return `<dialog id="provider-dialog"><div class="dialog-head"><h2>添加 Provider</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><input type="hidden" id="provider-edit-id" name="provider_edit_id" value=""><label>常用供应商<select id="provider-preset">${presets}<option value="custom">自定义</option></select></label><label>名称<input id="provider-name" placeholder="网关名称" aria-describedby="provider-name-error"><span id="provider-name-error" class="field-error" hidden></span></label><label>API Base URL（OpenAI 风格）<input id="provider-base-url" placeholder="https://api.example.com/v1" aria-describedby="provider-base-url-error"><span id="provider-base-url-error" class="field-error" hidden></span></label><label>Anthropic Base URL（可选，仅当与上方不同）<input id="provider-anthropic-url" placeholder="https://api.example.com/anthropic"></label><label>API Key<input id="provider-api-key" type="password" placeholder="留空则保持不变"></label><div class="dialog-actions"><button type="button" id="save-provider" class="primary">保存 Provider</button></div></div></dialog>`;
-}
-
-function modelDialog(): string {
-  const options = state.providers.map(item => `<option value="${item.id}">${escapeHTML(item.name)}</option>`).join("");
-  return `<dialog id="model-dialog" class="wide"><div class="dialog-head"><h2>添加模型</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><label>Provider<select id="model-provider">${options || `<option value="">先添加 Provider</option>`}</select></label><div class="dialog-actions"><button type="button" id="detect-models" class="primary">${icon("refresh")}获取模型列表</button><button type="button" id="open-model-add" disabled>添加 (0)</button></div><div id="model-detect-results"></div></div></dialog><dialog id="model-add-dialog"><div class="dialog-head"><h2>添加所选模型</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><div class="two"><label>Backend<select id="model-add-backend">${backendSelectOptionsHTML()}</select></label><label>协议<select id="model-add-wire"></select></label></div><div class="field-help" id="model-add-summary">已选 0 个模型</div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="confirm-model-add" class="primary">添加</button></div></div></dialog>`;
+  return `<dialog id="provider-dialog"><div class="dialog-head"><h2>添加 Provider</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><input type="hidden" id="provider-edit-id" name="provider_edit_id" value=""><label>常用供应商<select id="provider-preset">${presets}<option value="custom">自定义</option></select></label><label>名称<input id="provider-name" placeholder="网关名称" aria-describedby="provider-name-error"><span id="provider-name-error" class="field-error" hidden></span></label><label>API Base URL（OpenAI 风格）<input id="provider-base-url" placeholder="https://api.example.com/v1" aria-describedby="provider-base-url-error"><span id="provider-base-url-error" class="field-error" hidden></span></label><label>Anthropic Base URL（可选，仅当与上方不同）<input id="provider-anthropic-url" placeholder="https://api.example.com/anthropic"></label><label>API Key<input id="provider-api-key" type="password" placeholder="输入 API Key"></label><div id="provider-form-error" class="form-error" role="alert" hidden></div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="save-provider">保存 Provider</button><button type="button" id="save-provider-and-add" class="primary">保存并添加模型</button></div></div></dialog>`;
 }
 
 function editModelDialog(): string {
-  return `<dialog id="model-edit-dialog"><div class="dialog-head"><h2>编辑模型</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><label>显示名称<input id="model-edit-name"></label><label>模型 ID（发送给后端）<input id="model-edit-wire-model" spellcheck="false"><span class="field-help">决定实际调用的模型；Claude 走网关且需要 1M 上下文时，在此追加 [1m]。</span></label><div class="two"><label>模型协议<select id="model-edit-wire">${modelWireEditOptionsHTML()}</select></label><label>Agent Backend<select id="model-edit-backend">${backendSelectOptionsHTML()}</select></label></div><div class="two"><label>默认推理强度<select id="model-edit-effort"><option value="">继承默认</option><option>high</option><option>medium</option><option>low</option></select></label><label>Context Window<input id="model-edit-context" type="number" value="0"></label></div><label>Max Output Tokens<input id="model-edit-maxout" type="number" value="0"></label><label>自动压缩窗口（tokens）<input id="model-edit-compact" type="number" min="0" step="1000" value="0"><span class="field-help">按上下文窗口的 80% 计算，并预留最大输出与 16K 余量；0 表示交给 Agent CLI 自己决定。Claude Code 和 Codex 会读取该值。</span></label><label class="security-setting-toggle"><input id="model-edit-image" type="checkbox"><span><strong>支持图片输入</strong><small>默认开启；仅当该模型确实不能接收图片时关闭。DSH 会据此在 profile 里声明 input 模态。</small></span></label><div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="save-model-edit" class="primary">保存</button></div></div></dialog>`;
+  return `<dialog id="model-edit-dialog"><div class="dialog-head"><h2>编辑模型</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><label>显示名称<input id="model-edit-name" aria-describedby="model-edit-name-error"><span id="model-edit-name-error" class="field-error" hidden></span></label><label>模型 ID（发送给后端）<input id="model-edit-wire-model" spellcheck="false" aria-describedby="model-edit-wire-model-error"><span id="model-edit-wire-model-error" class="field-error" hidden></span><span class="field-help">决定实际调用的模型；Claude 走网关且需要 1M 上下文时，在此追加 [1m]。</span></label><div class="two"><label>模型协议<select id="model-edit-wire"></select></label><label>Agent Backend<select id="model-edit-backend">${backendSelectOptionsHTML()}</select></label></div><div class="two"><label>默认推理强度<select id="model-edit-effort"></select></label><label>Context Window<input id="model-edit-context" type="number" value="0"></label></div><label>Max Output Tokens<input id="model-edit-maxout" type="number" value="0"></label><label>自动压缩窗口（tokens）<input id="model-edit-compact" type="number" min="0" step="1000" value="0"><span class="field-help">按上下文窗口的 80% 计算，并预留最大输出与 16K 余量；0 表示交给 Agent CLI 自己决定。Claude Code 和 Codex 会读取该值。</span></label><label class="security-setting-toggle"><input id="model-edit-image" type="checkbox"><span><strong>支持图片输入</strong><small>默认开启；仅当该模型确实不能接收图片时关闭。DSH 会据此在 profile 里声明 input 模态。</small></span></label><div id="model-edit-error" class="form-error" role="alert" hidden></div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="save-model-edit" class="primary">保存</button></div></div></dialog>`;
 }
 
 function workspaceTakeoverDialog(): string {
@@ -7985,6 +7812,7 @@ function bindCommon(): void {
   bindSidebarControls();
   bindTaskListControls();
   bindTaskBand();
+  if (state.view === "models") void prepareModelAddDialog();
   if (state.view === "models") bindCodexAccounts({
     accounts: state.codexAccounts,
     onChanged: async () => { await loadAll(); render(); },
@@ -8105,6 +7933,10 @@ function bindCommon(): void {
       openProviderDialog(null);
       return;
     }
+    if (button.dataset.dialog === "model") {
+      openModelDialog();
+      return;
+    }
     if (button.dataset.dialog === "project") {
       openProjectDialog(null);
       return;
@@ -8157,6 +7989,21 @@ function bindCommon(): void {
   document.querySelectorAll<HTMLElement>("[data-edit-provider]").forEach(button => button.addEventListener("click", () => {
     const provider = state.providers.find(item => item.id === button.dataset.editProvider!);
     if (provider) openProviderDialog(provider);
+  }));
+  document.querySelectorAll<HTMLElement>("[data-add-provider-models]").forEach(button => {
+    button.addEventListener("click", () => openModelDialog(button.dataset.addProviderModels));
+  });
+  document.querySelectorAll<HTMLElement>("[data-provider-row]").forEach(row => row.addEventListener("click", event => {
+    if (event.target instanceof Element && event.target.closest(".row-actions")) return;
+    const id = row.dataset.providerRow!;
+    state.modelProviderFilter = state.modelProviderFilter === id ? "" : id;
+    state.modelPage = 1;
+    document.querySelectorAll<HTMLElement>("[data-provider-row]").forEach(item => {
+      const active = item.dataset.providerRow === state.modelProviderFilter;
+      item.classList.toggle("active", active);
+      item.querySelector("[data-filter-provider]")?.setAttribute("aria-pressed", String(active));
+    });
+    refreshModelResults();
   }));
   const modelSearch = document.querySelector<HTMLInputElement>("#model-search");
   if (modelSearch) {
@@ -8277,11 +8124,12 @@ function bindCommon(): void {
   document.querySelector<HTMLSelectElement>('#workspace-takeover-dialog [name="transport"]')?.addEventListener("change", syncWorkspaceTakeoverFields);
   document.querySelector<HTMLInputElement>('[name="clear_ssh_password"]')?.addEventListener("change", syncWorkspaceFields);
   document.querySelector("#provider-preset")?.addEventListener("change", applyProviderPreset);
-  document.querySelectorAll<HTMLInputElement>("#provider-name, #provider-base-url").forEach(input => {
-    input.addEventListener("input", () => setProviderFieldError(input, ""));
+  document.querySelectorAll<HTMLInputElement>("#provider-name, #provider-base-url, #model-edit-name, #model-edit-wire-model").forEach(input => {
+    input.addEventListener("input", () => setModelFormFieldError(input, ""));
   });
   document.querySelectorAll<HTMLElement>("[data-close]").forEach(button => button.addEventListener("click", () => {
     const dialog = button.closest("dialog") as HTMLDialogElement | null;
+    if (dialog?.dataset.modelSaving) return;
     if (dialog?.id === "agent-config-dialog" && !confirmAgentConfigClose(dialog)) return;
     dialog?.close();
   }));
@@ -8340,55 +8188,19 @@ function bindCommon(): void {
       : [result.workspace, ...state.workspaces.filter(item => item.id !== result.workspace.id)];
     setMessage("notice", editId ? "Workspace 已更新" : "Workspace 已创建");
   }, "保存中", false);
-  document.querySelector("#save-provider")?.addEventListener("click", () => {
-    const button = document.querySelector<HTMLElement>("#save-provider");
-    const editId = String((document.querySelector("#provider-edit-id") as HTMLInputElement)?.value || "");
-    const nameInput = document.querySelector<HTMLInputElement>("#provider-name");
-    const baseURLInput = document.querySelector<HTMLInputElement>("#provider-base-url");
-    const name = String(nameInput?.value || "").trim();
-    const baseURL = String(baseURLInput?.value || "").trim();
-    const anthropicURL = String((document.querySelector("#provider-anthropic-url") as HTMLInputElement)?.value || "").trim();
-    const apiKey = String((document.querySelector("#provider-api-key") as HTMLInputElement)?.value || "").trim();
-    setProviderFieldError(nameInput, name ? "" : "请填写 Provider 名称");
-    setProviderFieldError(baseURLInput, baseURL ? "" : "请填写 API Base URL");
-    const firstInvalid = name ? (baseURL ? null : baseURLInput) : nameInput;
-    if (firstInvalid) {
-      firstInvalid.focus();
-      return;
-    }
-    void runWithFeedback(button, "保存中", async () => {
-      const body = {name, base_url: baseURL, anthropic_base_url: anthropicURL, api_key: apiKey, auth_style: "auto"};
-      if (editId) await api.updateProvider(editId, body);
-      else await api.createProvider(body);
-      // A Provider edit can change the credential, base URL, or Anthropic
-      // entry for every model it backs; old health badges are no longer true.
-      forgetAllModelHealth();
-      document.querySelector<HTMLDialogElement>("#provider-dialog")?.close();
-      setMessage("notice", "Provider 已保存");
-      await loadAll();
-      render();
-    });
+  document.querySelectorAll<HTMLButtonElement>("#save-provider, #save-provider-and-add").forEach(button => {
+    button.addEventListener("click", () => saveProviderFromDialog(button));
   });
-  document.querySelector("#detect-models")?.addEventListener("click", () => {
-    const button = document.querySelector<HTMLElement>("#detect-models");
-    const providerID = String((document.querySelector("#model-provider") as HTMLSelectElement)?.value || "");
-    if (!providerID) {
-      setMessage("error", "请先添加并选择 Provider");
-      return;
-    }
-    const results = document.querySelector<HTMLElement>("#model-detect-results");
-    if (!results || !button) return;
-    void startModelDetection(providerID, button, results);
-  });
-  document.querySelector("#open-model-add")?.addEventListener("click", openModelAddDialog);
-  document.querySelector("#model-add-backend")?.addEventListener("change", syncModelAddWireOptions);
-  document.querySelector("#confirm-model-add")?.addEventListener("click", () => void confirmModelAdd());
   document.querySelectorAll<HTMLElement>("[data-delete-provider]").forEach(button => button.addEventListener("click", async event => {
     event.stopPropagation();
     const id = button.dataset.deleteProvider!;
     if (!window.confirm("删除该 Provider 及其模型和凭据？使用这些模型的任务会暂停输入，进入任务后可重新选择模型。")) return;
     void runWithFeedback(button, "删除中", async () => {
       const result = await api.deleteProvider(id);
+      if (state.modelProviderFilter === id) {
+        state.modelProviderFilter = "";
+        state.modelPage = 1;
+      }
       forgetAllModelHealth();
       setMessage("notice", result.warning || "Provider 已删除");
       await loadAll();
@@ -8446,32 +8258,9 @@ function bindCommon(): void {
   });
   // Model row actions are handled by the delegated #model-results listener so
   // the same handlers survive search-result refreshes.
-  document.querySelector("#save-model-edit")?.addEventListener("click", () => {
-    const button = document.querySelector<HTMLElement>("#save-model-edit");
-    const id = button?.getAttribute("data-model-id");
-    if (!id) return;
-    void runWithFeedback(button, "保存中", async () => {
-      const wireModelValue = String((document.querySelector<HTMLInputElement>("#model-edit-wire-model"))?.value || "").trim();
-      await api.updateModel(id, {
-        display_name: String((document.querySelector<HTMLInputElement>("#model-edit-name"))?.value || "").trim(),
-        // Only send when actually changed: the server treats an empty value as
-        // "leave it alone", so sending the current value is harmless but
-        // sending "" would silently keep the old name.
-        ...(wireModelValue ? {wire_model: wireModelValue} : {}),
-        wire_api: persistedWireValue(String((document.querySelector<HTMLSelectElement>("#model-edit-wire"))?.value || "responses")),
-        backend: String((document.querySelector<HTMLSelectElement>("#model-edit-backend"))?.value || ""),
-        context_window: Number((document.querySelector<HTMLInputElement>("#model-edit-context"))?.value || 0),
-        max_output_tokens: Number((document.querySelector<HTMLInputElement>("#model-edit-maxout"))?.value || 0),
-        auto_compact_window: Number((document.querySelector<HTMLInputElement>("#model-edit-compact"))?.value || 0),
-        default_reasoning_effort: String((document.querySelector<HTMLSelectElement>("#model-edit-effort"))?.value || ""),
-        supports_image_input: Boolean((document.querySelector<HTMLInputElement>("#model-edit-image"))?.checked),
-      });
-      forgetModelHealth(id);
-      document.querySelector<HTMLDialogElement>("#model-edit-dialog")?.close();
-      setMessage("notice", "模型已更新");
-      await loadAll();
-      render();
-    });
+  document.querySelector("#model-edit-backend")?.addEventListener("change", () => syncModelEditWireOptions());
+  document.querySelector<HTMLButtonElement>("#save-model-edit")?.addEventListener("click", event => {
+    saveModelFromDialog(event.currentTarget as HTMLButtonElement);
   });
   document.querySelector("#task-project")?.addEventListener("change", syncTaskWorkspaces);
   // Both Agent dialogs render the skill picker. The search input filters the
@@ -9584,19 +9373,15 @@ function flushDeferredRender(): void {
   render();
 }
 
+document.addEventListener("cancel", event => {
+  if (!(event.target instanceof HTMLDialogElement)) return;
+  if (event.target.dataset.modelSaving) {
+    event.preventDefault();
+  }
+}, true);
 document.addEventListener("close", event => {
-  if (event.target instanceof HTMLDialogElement && event.target.id === "model-add-dialog" && modelAddRunning) {
-    modelAddCancelled = true;
-  }
-  if (event.target instanceof HTMLDialogElement && event.target.id === "model-dialog" && activeModelDetection) {
-    const session = activeModelDetection;
-    activeModelDetection = null;
-    session.abort?.abort();
-    session.listeners?.abort();
-    const addDialog = document.querySelector<HTMLDialogElement>("#model-add-dialog");
-    if (addDialog?.open) addDialog.close();
-  }
-  if (event.target instanceof HTMLDialogElement) flushDeferredRender();
+  if (!(event.target instanceof HTMLDialogElement) || event.target.open) return;
+  flushDeferredRender();
 }, true);
 document.addEventListener("focusout", () => window.setTimeout(flushDeferredRender, 0), true);
 

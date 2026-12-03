@@ -930,6 +930,7 @@ export type ModelHealthTone = "good" | "warn" | "bad" | "muted";
 
 export interface ModelHealthView {
   status: string;
+  source?: "protocol_probe";
   http_status?: number;
   endpoint?: string;
   retry_after_seconds?: number;
@@ -949,9 +950,11 @@ export function modelHealthDisplay(health?: ModelHealthView): ModelHealthDisplay
     case "checking":
       return {label: "检测中…", tone: "muted", hint: "正在向模型端点发送一次最小请求。"};
     case "ok":
-      return {label: "可用", tone: "good", hint: "当前账号可以正常调用该模型。"};
+      return {label: "可用", tone: "good", hint: health.source === "protocol_probe"
+        ? "添加前的协议探测已通过。点击检测可验证当前后端配置。" : "当前账号可以正常调用该模型。"};
     case "rate_limited":
-      return {label: retry > 0 ? `限流 · ${retry} 秒后重试` : "限流", tone: "warn", hint: "账号被限流，稍后重试；这不是模型或协议不可用。"};
+      return {label: retry > 0 ? `限流 · ${retry} 秒后重试` : "限流", tone: "warn", hint: health.source === "protocol_probe"
+        ? "添加前的协议探测遇到限流。可以稍后再次检测。" : "账号被限流，稍后重试；这不是模型或协议不可用。"};
     case "unauthorized":
       return {label: "鉴权失败", tone: "bad", hint: "API Key 无效、已过期，或没有该模型的权限。"};
     case "quota_exhausted":

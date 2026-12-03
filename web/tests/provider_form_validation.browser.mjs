@@ -155,7 +155,18 @@ try {
   assert.equal((await fieldState("#provider-base-url")).error, "请填写 API Base URL", "the edit form has no base URL inline error");
   assert.equal(await activeID(), "provider-base-url", "focus did not move to the invalid base URL field");
 
-  // Picking a preset fills both fields, so the stale required error must go too.
+  assert.equal(await page.locator("#provider-preset").isVisible(), false, "editing exposed a preset that could overwrite saved fields");
+  assert.equal(await page.locator("#provider-preset").isDisabled(), true);
+  assert.equal(await page.locator("#provider-api-key").getAttribute("placeholder"), "留空则保持不变");
+  assert.equal(await page.locator("#save-provider-and-add").isVisible(), false);
+
+  // The same preset remains usable when creating a Provider.
+  await page.locator("#provider-dialog .dialog-actions [data-close]").click();
+  await page.locator('[data-dialog="provider"]').click();
+  assert.equal(await page.locator("#provider-api-key").getAttribute("placeholder"), "输入 API Key");
+  await page.selectOption("#provider-preset", "custom");
+  await page.click("#save-provider");
+  assert.equal((await fieldState("#provider-base-url")).error, "请填写 API Base URL");
   await page.selectOption("#provider-preset", "openai");
   assert.equal((await fieldState("#provider-base-url")).error, "", "a preset left the stale base URL error behind");
   assert.equal((await fieldState("#provider-base-url")).value, "https://api.openai.com/v1");

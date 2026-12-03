@@ -1,4 +1,4 @@
-// Static contract for the compact single-line model list. Every width shares
+// Static contract for the compact model list. Every width shares
 // one row shape - checkbox, name, then health badge + check + edit + delete in
 // a single actions cell - so these checks pin the three-column table, the
 // ellipsis hooks, the 48px row, and the absence of the old Provider/Backend/
@@ -74,9 +74,11 @@ test("each model row has exactly three cells: select, name, actions", async () =
   // row removes them and the phone data-label fallbacks with them.
   assert.doesNotMatch(markup, /data-label=/);
   assert.doesNotMatch(markup, /Provider|Backend\/协议|Context|auto_compact_window|max_output_tokens|context_window/);
-  assert.doesNotMatch(markup, /provider_name|provider_id|backendProtocolLabel/);
-  // wire_model is no longer a second small line; it rides in the title.
-  assert.doesNotMatch(row, /<small/);
+  assert.doesNotMatch(markup, /provider_name|provider_id/);
+  assert.match(row, /item\.wire_model !== item\.display_name/);
+  assert.match(row, /<small class="model-wire-id"/);
+  assert.match(row, /class="model-row-meta"/);
+  assert.match(row, /modelBackendBadge\(item\.backend\)/);
   assert.match(row, /const title = item\.wire_model \? `\$\{item\.display_name\} · \$\{item\.wire_model\}` : item\.display_name;/);
   assert.match(row, /<strong title="\$\{escapeHTML\(title\)\}">/);
   assert.match(row, /class="model-name-text"/);

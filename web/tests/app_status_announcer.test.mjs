@@ -60,6 +60,10 @@ test("errors and notices still reach the live region", async () => {
   assert.match(hook, /announceStatus\(String\(value\)\)/, "setMessage must announce from the persistent region");
   assert.match(main, /if \(taskStatusNeedsAnnouncement\(previousStatus, detail\.task\.status\)\)[\s\S]{0,180}announceStatus\(/);
   assert.match(main, /seenPendingApprovals[\s\S]{0,220}announceStatus\(t\("a11y\.newApprovals"/);
-  // Login and recovery errors are not path of setMessage; keep them assertive.
-  assert.equal((main.match(/class="form-error" role="alert"/g) || []).length, 2);
+  // Login and recovery errors announce directly from their forms.
+  for (const form of ["auth-form", "password-recovery-form"]) {
+    const start = main.indexOf(`<form id="${form}"`);
+    assert.ok(start >= 0);
+    assert.match(main.slice(start, main.indexOf("</form>", start)), /class="form-error" role="alert"/);
+  }
 });

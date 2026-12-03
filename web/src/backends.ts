@@ -26,12 +26,6 @@ export interface ModelWireOption {
   backends: string[];
 }
 
-export interface ModelWireEditOption {
-  value: string;
-  label: string;
-  runtime: ModelWire;
-}
-
 export interface BackendOptionInput {
   capabilities?: Record<string, {status?: string}>;
   detected: boolean;
@@ -92,6 +86,14 @@ export const MODEL_WIRE_OPTIONS: ModelWireOption[] = WIRE_LABELS.map(item => ({
   backends: SUPPORTED_BACKENDS.filter(backend => backend.protocols.some(protocol => protocol.wire === item.wire)).map(backend => backend.id),
 }));
 
+export function modelWireOptions(backend: string) {
+  return MODEL_WIRE_OPTIONS.filter(option => option.backends.includes(backend));
+}
+
+export function modelBackendBadge(backend: string): string {
+  return `<span class="proto model-backend-badge" data-backend="${escapeHTML(backend)}">${escapeHTML(backend)}</span>`;
+}
+
 // Runtime pickers historically list Codex first; keep that order while making
 // the catalog the membership source. Backends added to the catalog later append
 // here automatically.
@@ -124,16 +126,6 @@ export function persistedWireValue(wire: string): string {
 
 export function runtimeWireValue(wire: string): ModelWire {
   return (wire === "chat" ? "chat_completions" : wire) as ModelWire;
-}
-
-export const MODEL_WIRE_EDIT_OPTIONS: ModelWireEditOption[] = MODEL_WIRE_OPTIONS.map(option => ({
-  value: persistedWireValue(option.value),
-  label: option.label,
-  runtime: option.value,
-}));
-
-export function modelWireEditOptionsHTML(): string {
-  return MODEL_WIRE_EDIT_OPTIONS.map(option => `<option value="${escapeHTML(option.value)}">${escapeHTML(option.label)}</option>`).join("");
 }
 
 export function supportedBackendName(id: string): string {
