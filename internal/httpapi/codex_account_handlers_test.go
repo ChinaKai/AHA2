@@ -32,6 +32,11 @@ func TestImportCodexAccountsJSONRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := codexaccount.New(ctx, database, secretStore, "", "test-codex-binary-unavailable")
+	validationServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(writer).Encode(map[string]any{})
+	}))
+	defer validationServer.Close()
+	manager.SetHTTPEndpoints(validationServer.URL+"/oauth/token", validationServer.URL+"/usage", validationServer.URL+"/models")
 	server := httptest.NewServer(New(Config{
 		Store: database, Auth: auth.NewService(database, "setup-test", time.Hour), CodexAccounts: manager,
 	}).Handler())

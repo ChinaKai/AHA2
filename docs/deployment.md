@@ -444,6 +444,8 @@ Secret 值不会通过 API、Web、Event 或日志返回。
 
 启动时，AHA2 会尝试加密旧版保存的明文 Codex 凭据。解不开的凭据会在模型页显示为未配置，原密文会保留。恢复原密钥后，重启即可重新读取完整的密文。
 
+模型页的 Codex 账号导入会先用导入的凭据做一次有界可用性验证。Codex 的 `refresh_token` 是单次会话快照，导出后一旦来源端再次刷新就会失效，因此导入结果中部分条目失败（例如 `invalid_refresh_token`）属于正常结果，不代表 AHA 故障。匹配到已有账号时，只有新凭据被验证可用才会覆盖原凭据；验证失败或无法验证时原凭据保持不变。
+
 ## Reverse proxy and embedded WebView compatibility
 
 Origin host validation is enabled by default. Reverse proxies should preserve the browser-facing

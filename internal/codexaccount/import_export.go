@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,15 +42,28 @@ type exportedAccount struct {
 	Expired      json.RawMessage `json:"expired"`
 }
 
+// importCandidate is a parsed entry that has not been written yet. Validation
+// runs over all candidates first, then each one is applied under the import lock.
+type importCandidate struct {
+	entry    ImportExportEntry
+	metadata *parsedAuth
+	legacy   []byte
+}
+
 func (m *Manager) ImportExport(ctx context.Context, data []byte, label string) (ImportExportResult, error) {
 	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
 		metadata, err := parseAuth(data)
 		if err != nil {
 			return ImportExportResult{}, errInvalidCodexExport
 		}
-		entry := m.saveJSONImport(ctx, ImportExportEntry{Index: 1, Email: exportEmail(metadata.Email)}, metadata, data, label)
+		candidate := importCandidate{
+			entry:    ImportExportEntry{Index: 1, Status: "failed", Email: exportEmail(metadata.Email)},
+			metadata: &metadata,
+			legacy:   data,
+		}
+		validations := m.validateImportCandidates(ctx, []importCandidate{candidate})
 		var result ImportExportResult
-		result.add(entry)
+		result.add(m.applyImportCandidate(ctx, candidate, validations[0], label))
 		return result, nil
 	}
 	var rows []json.RawMessage
@@ -59,9 +73,14 @@ func (m *Manager) ImportExport(ctx context.Context, data []byte, label string) (
 	if len(rows) > MaxImportAccounts {
 		return ImportExportResult{}, errors.New("too_many_codex_accounts")
 	}
-	result := ImportExportResult{Results: make([]ImportExportEntry, 0, len(rows))}
+	candidates := make([]importCandidate, len(rows))
 	for i, raw := range rows {
-		result.add(m.importExportEntry(ctx, i+1, raw, label))
+		candidates[i] = parseImportCandidate(i+1, raw)
+	}
+	validations := m.validateImportCandidates(ctx, candidates)
+	result := ImportExportResult{Results: make([]ImportExportEntry, 0, len(rows))}
+	for i := range candidates {
+		result.add(m.applyImportCandidate(ctx, candidates[i], validations[i], label))
 	}
 	return result, nil
 }
@@ -78,12 +97,55 @@ func (r *ImportExportResult) add(entry ImportExportEntry) {
 	r.Results = append(r.Results, entry)
 }
 
-func (m *Manager) importExportEntry(ctx context.Context, index int, raw json.RawMessage, label string) ImportExportEntry {
+// validateImportCandidates probes every parsed entry with bounded concurrency
+// and a fixed overall budget. Entries that never got a turn because the import
+// budget ran out are reported as unverified rather than silently succeeding.
+func (m *Manager) validateImportCandidates(ctx context.Context, candidates []importCandidate) []*credentialValidation {
+	results := make([]*credentialValidation, len(candidates))
+	ctx, cancel := context.WithTimeout(ctx, importValidationTotalTimeout)
+	defer cancel()
+	var wait sync.WaitGroup
+	semaphore := make(chan struct{}, importValidationConcurrency)
+	for i := range candidates {
+		if candidates[i].metadata == nil {
+			continue
+		}
+		credentials, err := parseAccountCredentials(mustJSON(candidates[i].metadata.Raw))
+		if err != nil {
+			results[i] = &credentialValidation{Outcome: validationUnverified, Reason: "unverified"}
+			continue
+		}
+		wait.Add(1)
+		go func(index int, credentials accountCredentials) {
+			defer wait.Done()
+			select {
+			case semaphore <- struct{}{}:
+				defer func() { <-semaphore }()
+			case <-ctx.Done():
+				results[index] = &credentialValidation{Outcome: validationUnverified, Reason: "unverified"}
+				return
+			}
+			itemCtx, itemCancel := context.WithTimeout(ctx, importValidationTimeout)
+			defer itemCancel()
+			validation := m.validateImportedCredentials(itemCtx, credentials)
+			results[index] = &validation
+		}(i, credentials)
+	}
+	wait.Wait()
+	for i := range results {
+		if results[i] == nil {
+			results[i] = &credentialValidation{Outcome: validationUnverified, Reason: "unverified"}
+		}
+	}
+	return results
+}
+
+func parseImportCandidate(index int, raw json.RawMessage) importCandidate {
 	entry := ImportExportEntry{Index: index, Status: "failed"}
 	var exported *exportedAccount
 	if err := json.Unmarshal(raw, &exported); err != nil || exported == nil {
 		entry.Reason = "invalid_entry"
-		return entry
+		return importCandidate{entry: entry}
 	}
 	entry.Email = exportEmail(exported.Email)
 	switch {
@@ -99,7 +161,7 @@ func (m *Manager) importExportEntry(ctx context.Context, index int, raw json.Raw
 		entry.Reason = "missing_account_id"
 	}
 	if entry.Reason != "" {
-		return entry
+		return importCandidate{entry: entry}
 	}
 	auth := map[string]any{
 		"auth_mode": "chatgpt", "OPENAI_API_KEY": nil,
@@ -114,7 +176,7 @@ func (m *Manager) importExportEntry(ctx context.Context, index int, raw json.Raw
 	metadata, err := parseAuthObject(auth)
 	if err != nil {
 		entry.Reason = "invalid_entry"
-		return entry
+		return importCandidate{entry: entry}
 	}
 	if email := exportEmail(metadata.Email); email != "" {
 		entry.Email = email
@@ -128,19 +190,35 @@ func (m *Manager) importExportEntry(ctx context.Context, index int, raw json.Raw
 			entry.Warning = "invalid_expired"
 		}
 	}
-	return m.saveJSONImport(ctx, entry, metadata, nil, label)
+	return importCandidate{entry: entry, metadata: &metadata}
 }
 
-func (m *Manager) saveJSONImport(ctx context.Context, entry ImportExportEntry, metadata parsedAuth, legacyData []byte, label string) ImportExportEntry {
-	account, updated, err := m.saveImportedAccount(ctx, metadata, legacyData, label, nil)
+func (m *Manager) applyImportCandidate(ctx context.Context, candidate importCandidate, validation *credentialValidation, label string) ImportExportEntry {
+	entry := candidate.entry
+	if candidate.metadata == nil {
+		return entry
+	}
+	if validation == nil {
+		validation = &credentialValidation{Outcome: validationUnverified, Reason: "unverified"}
+	}
+	if validation.Outcome == validationFailed {
+		entry.Status, entry.Reason, entry.Warning = "failed", validation.Reason, ""
+		return entry
+	}
+	var rawOverride map[string]any
+	if validation.Outcome == validationValid && validation.Raw != nil {
+		rawOverride = validation.Raw
+	}
+	outcome, err := m.saveImportedAccount(ctx, *candidate.metadata, rawOverride, candidate.legacy, label, nil, validation)
 	if err != nil {
 		entry.Status, entry.Reason, entry.Warning = "failed", "save_failed", ""
 		return entry
 	}
-	entry.ID = account.ID
-	entry.Status = "imported"
-	if updated {
-		entry.Status = "updated"
+	entry.ID = outcome.Account.ID
+	entry.Status = outcome.Status
+	entry.Reason = outcome.Reason
+	if outcome.Warning != "" {
+		entry.Warning = outcome.Warning
 	}
 	return entry
 }

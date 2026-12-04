@@ -37,6 +37,31 @@ test("Codex JSON import displays bilingual counts and known row reasons only", (
   }
 });
 
+test("Codex import summary surfaces validation failures and unverified warnings", () => {
+  const result = {
+    imported: 1,
+    updated: 0,
+    failed: 2,
+    results: [
+      {index: 1, status: "failed", reason: "invalid_refresh_token"},
+      {index: 2, status: "failed", reason: "refresh_failed"},
+      {index: 3, status: "imported", warning: "unverified"},
+    ],
+  };
+  try {
+    applyLocale("zh-CN");
+    assert.equal(formatCodexImportSummary(result),
+      "新增 1 个，更新 0 个，失败 2 个。 第 1 项：账号的 refresh_token 已被来源端刷新或失效，未导入。 第 2 项：凭据刷新失败，未导入。 第 3 项：未能验证凭据可用性（网络超时或服务端错误）。");
+    assert.match(renderCodexAccounts([]), /单次会话快照/);
+    applyLocale("en-US");
+    assert.equal(formatCodexImportSummary(result),
+      "1 added, 0 updated, 2 failed. Entry 1: The refresh_token was already rotated or rejected by its source; nothing was imported. Entry 2: Credentials could not be refreshed; nothing was imported. Entry 3: Credential usability could not be verified (network timeout or server error).");
+    assert.match(renderCodexAccounts([]), /single-session snapshots/);
+  } finally {
+    applyLocale("zh-CN");
+  }
+});
+
 test("A missing Codex credential is shown even with a cached plan and cannot refresh", () => {
   const accounts = [
     {id: "broken", label: "Broken", credential_configured: false, plan_type: "plus"},

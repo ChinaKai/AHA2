@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,6 +77,21 @@ func (m *Manager) SetProxyRuntime(runtime ProxyRuntime) {
 	m.proxyRuntime = runtime
 }
 
+// SetHTTPEndpoints overrides the OAuth token, usage, and model catalog
+// endpoints. Empty strings keep the current value. Production uses the defaults
+// from New; tests and compatible gateways can point these at a local server.
+func (m *Manager) SetHTTPEndpoints(tokenURL, usageURL, modelsURL string) {
+	if tokenURL != "" {
+		m.tokenURL = tokenURL
+	}
+	if usageURL != "" {
+		m.usageURL = usageURL
+	}
+	if modelsURL != "" {
+		m.modelsURL = modelsURL
+	}
+}
+
 const (
 	oauthClientID    = "app_EMoamEEZ73f0CkXaXp7hrann"
 	oauthRedirectURI = "http://localhost:1455/auth/callback"
@@ -112,24 +128,61 @@ func (m *Manager) ImportLocal(ctx context.Context) (domain.CodexAccount, error) 
 }
 
 func (m *Manager) Import(ctx context.Context, data []byte, label string) (domain.CodexAccount, error) {
-	return m.importWithProxy(ctx, data, label, nil)
+	return m.importWithProxy(ctx, data, label, nil, true)
 }
 
-func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string, proxyEnabled *bool) (domain.CodexAccount, error) {
+func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string, proxyEnabled *bool, validate bool) (domain.CodexAccount, error) {
 	metadata, err := parseAuth(data)
 	if err != nil {
 		return domain.CodexAccount{}, err
 	}
-	account, _, err := m.saveImportedAccount(ctx, metadata, data, label, proxyEnabled)
-	return account, err
+	var rawOverride map[string]any
+	var validation *credentialValidation
+	if validate {
+		credentials, err := parseAccountCredentials(mustJSON(metadata.Raw))
+		if err != nil {
+			return domain.CodexAccount{}, fmt.Errorf("导入的 Codex 凭据无法验证: %w", err)
+		}
+		result := m.validateImportedCredentials(ctx, credentials)
+		switch result.Outcome {
+		case validationFailed:
+			return domain.CodexAccount{}, fmt.Errorf("导入的 Codex 凭据验证失败: %s", result.Reason)
+		case validationUnverified:
+			return domain.CodexAccount{}, errors.New("暂时无法验证导入的 Codex 凭据，请检查网络后重试")
+		}
+		validation = &result
+		if result.Raw != nil {
+			rawOverride = result.Raw
+		}
+	}
+	outcome, err := m.saveImportedAccount(ctx, metadata, rawOverride, data, label, proxyEnabled, validation)
+	if err != nil {
+		return domain.CodexAccount{}, err
+	}
+	return outcome.Account, nil
 }
 
-func (m *Manager) saveImportedAccount(ctx context.Context, metadata parsedAuth, legacyData []byte, label string, proxyEnabled *bool) (domain.CodexAccount, bool, error) {
+type importSaveOutcome struct {
+	Account domain.CodexAccount
+	Status  string
+	Reason  string
+	Warning string
+}
+
+func (m *Manager) saveImportedAccount(
+	ctx context.Context,
+	metadata parsedAuth,
+	rawOverride map[string]any,
+	legacyData []byte,
+	label string,
+	proxyEnabled *bool,
+	validation *credentialValidation,
+) (importSaveOutcome, error) {
 	m.importMu.Lock()
 	defer m.importMu.Unlock()
 	items, err := m.store.ListCodexAccounts(ctx)
 	if err != nil {
-		return domain.CodexAccount{}, false, err
+		return importSaveOutcome{}, err
 	}
 	id := ""
 	var existing *domain.CodexAccount
@@ -141,6 +194,17 @@ func (m *Manager) saveImportedAccount(ctx context.Context, metadata parsedAuth, 
 		}
 		if existing == nil && item.AccountID == "" && metadata.Email != "" && strings.EqualFold(item.Email, metadata.Email) {
 			existing = item
+		}
+	}
+	if validation != nil {
+		switch validation.Outcome {
+		case validationFailed:
+			return importSaveOutcome{Status: "failed", Reason: validation.Reason}, nil
+		case validationUnverified:
+			// Never replace a working credential with one we could not verify.
+			if existing != nil {
+				return importSaveOutcome{Status: "failed", Reason: "unverified"}, nil
+			}
 		}
 	}
 	if existing != nil {
@@ -156,9 +220,27 @@ func (m *Manager) saveImportedAccount(ctx context.Context, metadata parsedAuth, 
 	unlock := m.LockAccount(id)
 	defer unlock()
 	now := time.Now().UTC()
+	email, accountID, planType := metadata.Email, metadata.AccountID, metadata.PlanType
+	storedRaw := metadata.Raw
+	if rawOverride != nil {
+		// A successful refresh rotates tokens and may return a fresh id_token with
+		// authoritative identity claims; persist and display those.
+		if refreshed, parseErr := parseAuthObject(rawOverride); parseErr == nil {
+			if refreshed.Email != "" {
+				email = refreshed.Email
+			}
+			if refreshed.AccountID != "" {
+				accountID = refreshed.AccountID
+			}
+			if refreshed.PlanType != "" {
+				planType = refreshed.PlanType
+			}
+		}
+		storedRaw = rawOverride
+	}
 	account := domain.CodexAccount{
-		ID: id, Label: strings.TrimSpace(label), Email: metadata.Email, AccountID: metadata.AccountID,
-		PlanType: metadata.PlanType, Status: "ready", CredentialRef: credentialRef(id),
+		ID: id, Label: strings.TrimSpace(label), Email: email, AccountID: accountID,
+		PlanType: planType, Status: "ready", CredentialRef: credentialRef(id),
 		CredentialConfigured: true, UpdatedAt: now, LastUsedAt: now,
 	}
 	if existing != nil {
@@ -187,10 +269,10 @@ func (m *Manager) saveImportedAccount(ctx context.Context, metadata parsedAuth, 
 	if account.CreatedAt.IsZero() {
 		account.CreatedAt = now
 	}
-	normalized, _ := json.Marshal(metadata.Raw)
+	normalized, _ := json.Marshal(storedRaw)
 	previous, hadCredential := m.secrets.Get(account.CredentialRef)
 	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {
-		return domain.CodexAccount{}, false, fmt.Errorf("保存 Codex 凭据失败: %w", err)
+		return importSaveOutcome{}, fmt.Errorf("保存 Codex 凭据失败: %w", err)
 	}
 	if err := m.store.UpsertCodexAccount(ctx, account); err != nil {
 		if hadCredential {
@@ -198,9 +280,16 @@ func (m *Manager) saveImportedAccount(ctx context.Context, metadata parsedAuth, 
 		} else {
 			_ = m.secrets.DeleteMany([]string{account.CredentialRef})
 		}
-		return domain.CodexAccount{}, false, err
+		return importSaveOutcome{}, err
 	}
-	return account, existing != nil, nil
+	outcome := importSaveOutcome{Account: account, Status: "imported"}
+	if existing != nil {
+		outcome.Status = "updated"
+	}
+	if validation != nil && validation.Outcome == validationUnverified {
+		outcome.Warning = "unverified"
+	}
+	return outcome, nil
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {
@@ -308,7 +397,7 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, callbackURL, label str
 		})
 		return Login{}, err
 	}
-	account, err := m.importWithProxy(ctx, authJSON, label, &proxyEnabled)
+	account, err := m.importWithProxy(ctx, authJSON, label, &proxyEnabled, false)
 	if err != nil {
 		m.updateLogin(id, func(item *Login) {
 			item.Status = "failed"
@@ -421,6 +510,39 @@ func (m *Manager) exchangeCode(ctx context.Context, code, verifier string, usePr
 		"last_refresh": time.Now().UTC().Format(time.RFC3339),
 	}
 	return json.Marshal(auth)
+}
+
+// refreshErrorMessage keeps the OAuth error code in the message even when the
+// response also carries an error_description. Import classification keys off the
+// code (for example invalid_refresh_token), while the description is what users
+// read.
+func refreshErrorMessage(body []byte) string {
+	message := oauthErrorMessage(bytes.NewReader(body))
+	code := oauthErrorCode(body)
+	if code == "" || strings.Contains(strings.ToLower(message), strings.ToLower(code)) {
+		return message
+	}
+	if message == "" {
+		return code
+	}
+	return code + ": " + message
+}
+
+func oauthErrorCode(body []byte) string {
+	var payload struct {
+		Error any `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return ""
+	}
+	switch value := payload.Error.(type) {
+	case string:
+		return strings.TrimSpace(value)
+	case map[string]any:
+		return stringClaim(value, "code", "type")
+	default:
+		return ""
+	}
 }
 
 func oauthErrorMessage(reader io.Reader) string {

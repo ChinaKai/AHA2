@@ -344,7 +344,7 @@ func TestImportedExpiredCodexAccountRefreshesAfter401(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if refreshes.Load() != 1 || usageRequests.Load() != 2 || len(result.Warnings) != 0 {
+	if refreshes.Load() != 1 || usageRequests.Load() != 1 || len(result.Warnings) != 0 {
 		t.Fatalf("unexpected refresh result: refreshes=%d usage requests=%d warnings=%d",
 			refreshes.Load(), usageRequests.Load(), len(result.Warnings))
 	}
@@ -375,6 +375,7 @@ func TestPrepareLocalProfileUsesIsolatedCodexHome(t *testing.T) {
 	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
 	secrets := &fakeSecretStore{items: map[string]string{}}
 	manager := New(context.Background(), store, secrets, "", "")
+	configureImportValidation(t, manager)
 	auth := `{"auth_mode":"chatgpt","tokens":{"access_token":"access","refresh_token":"refresh","account_id":"account-1"}}`
 	account, err := manager.Import(context.Background(), []byte(auth), "Local")
 	if err != nil {

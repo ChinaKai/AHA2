@@ -8,17 +8,21 @@ const maxImportFileBytes = 2 * 1024 * 1024;
 const importReasons = new Set([
   "invalid_entry", "invalid_type", "missing_id_token", "missing_access_token",
   "missing_refresh_token", "missing_account_id", "save_failed",
+  "invalid_refresh_token", "refresh_failed", "unverified",
 ]);
+const importWarnings = new Set(["invalid_expired", "unverified"]);
 
 export function formatCodexImportSummary(result: CodexImportResult): string {
   const failures = result.results.filter(entry => entry.status === "failed").slice(0, 3);
-  const warnings = result.results.filter(entry => entry.warning === "invalid_expired").slice(0, 3);
+  const warnings = result.results.filter(entry => entry.warning).slice(0, 3);
   return [
     t("codexImport.summary", {imported: result.imported, updated: result.updated, failed: result.failed}),
     ...failures.map(({index, reason}) => t("codexImport.row", {
       index, reason: t(importReasons.has(reason ?? "") ? `codexImport.${reason}` : "codexImport.failed"),
     })),
-    ...warnings.map(({index}) => t("codexImport.row", {index, reason: t("codexImport.invalid_expired")})),
+    ...warnings.map(({index, warning}) => t("codexImport.row", {
+      index, reason: t(importWarnings.has(warning ?? "") ? `codexImport.${warning}` : "codexImport.failed"),
+    })),
   ].join(" ");
 }
 
@@ -121,6 +125,7 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
     <div id="codex-login-status" class="detect-status"></div>
     <div id="codex-import-status" class="detect-status" role="status"></div>
     <input type="file" id="codex-account-json" accept=".json,application/json" hidden>
+    <div class="field-help">${t("codexImport.snapshotNote")}</div>
     <div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="import-local-codex-account">导入本机登录</button><button type="button" id="import-codex-json">${t("codexImport.chooseFile")}</button><button type="button" id="submit-codex-callback" class="primary">添加账号</button></div>
   </div></dialog>`;
 }

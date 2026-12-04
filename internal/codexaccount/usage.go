@@ -294,6 +294,24 @@ func (m *Manager) refreshCredentials(
 	account domain.CodexAccount,
 	credentials accountCredentials,
 ) (accountCredentials, error) {
+	refreshed, err := m.requestRefresh(ctx, client, credentials)
+	if err != nil {
+		return accountCredentials{}, err
+	}
+	normalized := mustJSON(refreshed.Raw)
+	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {
+		return accountCredentials{}, fmt.Errorf("保存刷新后的 Token 失败: %w", err)
+	}
+	return refreshed, nil
+}
+
+// requestRefresh exchanges a refresh token without persisting the result. Import
+// validation uses it to prove credentials are usable before overwriting anything.
+func (m *Manager) requestRefresh(
+	ctx context.Context,
+	client *http.Client,
+	credentials accountCredentials,
+) (accountCredentials, error) {
 	payload := map[string]string{
 		"client_id": oauthClientID, "grant_type": "refresh_token", "refresh_token": credentials.RefreshToken,
 	}
@@ -315,7 +333,11 @@ func (m *Manager) refreshCredentials(
 		return accountCredentials{}, readErr
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return accountCredentials{}, &accountHTTPError{status: response.StatusCode, message: remoteErrorMessage(responseBody)}
+		// Only OAuth error fields are read, so a failure body can never echo
+		// token material into logs or API results.
+		return accountCredentials{}, &accountHTTPError{
+			status: response.StatusCode, message: refreshErrorMessage(responseBody),
+		}
 	}
 	var refreshed struct {
 		AccessToken  string `json:"access_token"`
@@ -346,11 +368,7 @@ func (m *Manager) refreshCredentials(
 		tokens["account_id"] = accountID
 	}
 	credentials.Raw["last_refresh"] = time.Now().UTC().Format(time.RFC3339)
-	normalized := mustJSON(credentials.Raw)
-	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {
-		return accountCredentials{}, fmt.Errorf("保存刷新后的 Token 失败: %w", err)
-	}
-	return parseAccountCredentials(normalized)
+	return parseAccountCredentials(mustJSON(credentials.Raw))
 }
 
 func parseAccountCredentials(data []byte) (accountCredentials, error) {

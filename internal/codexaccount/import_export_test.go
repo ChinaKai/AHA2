@@ -5,11 +5,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
+
+// configureImportValidation points the manager at a local fake that accepts the
+// unexpired test access tokens without ever touching the real OpenAI service.
+func configureImportValidation(t *testing.T, manager *Manager) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/usage":
+			_ = json.NewEncoder(writer).Encode(map[string]any{})
+		case "/models":
+			_ = json.NewEncoder(writer).Encode(map[string]any{"models": []any{}})
+		case "/oauth/token":
+			_ = json.NewEncoder(writer).Encode(map[string]string{
+				"access_token": "validation-access", "refresh_token": "validation-refresh",
+			})
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	manager.SetHTTPEndpoints(server.URL+"/oauth/token", server.URL+"/usage", server.URL+"/models")
+}
 
 func fakeExportRow(t *testing.T, number int) map[string]string {
 	t.Helper()
@@ -18,7 +43,7 @@ func fakeExportRow(t *testing.T, number int) map[string]string {
 		"account_id":    fmt.Sprintf("00000000-0000-4000-8000-%012d", number),
 		"email":         fmt.Sprintf("codex-%d@example.test", number),
 		"id_token":      unsignedJWT(t, map[string]any{"sub": "fake-user"}),
-		"access_token":  unsignedJWT(t, map[string]any{"exp": 1}),
+		"access_token":  unsignedJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix()}),
 		"refresh_token": "test-only-refresh-marker",
 		"expired":       "2020-01-01T00:00:00.000Z",
 		"last_refresh":  "2019-12-31T23:00:00.000Z",
@@ -30,6 +55,7 @@ func TestImportCodexExportAddsThenUpdatesFive(t *testing.T) {
 	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
 	secrets := &fakeSecretStore{items: map[string]string{}}
 	manager := New(ctx, store, secrets, "", "test-codex-binary-unavailable")
+	configureImportValidation(t, manager)
 	var rows []map[string]string
 	for i := 1; i <= 5; i++ {
 		rows = append(rows, fakeExportRow(t, i))
@@ -67,6 +93,7 @@ func TestImportCodexExportReportsSafePartialResults(t *testing.T) {
 	ctx := context.Background()
 	manager := New(ctx, &fakeAccountStore{items: map[string]domain.CodexAccount{}},
 		&fakeSecretStore{items: map[string]string{}}, "", "test-codex-binary-unavailable")
+	configureImportValidation(t, manager)
 	var rows []any
 	var reasons []string
 	for i, field := range []string{"id_token", "access_token", "refresh_token", "account_id", "type"} {
@@ -127,6 +154,7 @@ func TestImportCodexExportPrefersAccountIDAndRetainsCredentialsOnSaveFailure(t *
 	key := credentialRef("matched-id")
 	secrets := &fakeSecretStore{items: map[string]string{key: "test-old-credential"}}
 	manager := New(ctx, rejectImportUpdates{store}, secrets, "", "test-codex-binary-unavailable")
+	configureImportValidation(t, manager)
 	result, err := manager.ImportExport(ctx, mustJSON([]any{row}), "")
 	if err != nil || result.Failed != 1 || result.Results[0].Reason != "save_failed" {
 		t.Fatalf("failed update returned %+v, %v", result, err)
@@ -146,6 +174,7 @@ func TestImportCodexExportKeepsDistinctIDsWithSameEmail(t *testing.T) {
 	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
 	secrets := &fakeSecretStore{items: map[string]string{}}
 	manager := New(ctx, store, secrets, "", "test-codex-binary-unavailable")
+	configureImportValidation(t, manager)
 	first, second := fakeExportRow(t, 1), fakeExportRow(t, 2)
 	second["email"] = first["email"]
 	first["refresh_token"], second["refresh_token"] = "test-refresh-one", "test-refresh-two"
