@@ -91,7 +91,7 @@ func scanSessionUsage(scanner interface{ Scan(...any) error }) (SessionUsage, er
 
 func (u SessionUsage) valid() bool {
 	return !parseTime(u.updatedAt).IsZero() && u.Total == u.Counters.Total(u.Backend) &&
-		u.SourceTurnSequence >= 0 && (!u.cursor.Valid || u.Backend == "claude" && u.cursor.Int64 == u.SourceTurnSequence)
+		u.SourceTurnSequence >= 0 && (!u.cursor.Valid || u.Backend == "claude" && u.cursor.Int64 >= u.SourceTurnSequence)
 }
 
 func (u SessionUsage) ready() bool {
@@ -146,7 +146,7 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 		return true, saveSessionUsage(ctx, tx, u)
 	}
 	rows, err := tx.QueryContext(ctx, selectSessionUsageTurns+` AND sequence>? ORDER BY sequence LIMIT ?`,
-		u.TaskID, u.AgentID, u.ID, u.SourceTurnSequence, backendSessionUsageBatch)
+		u.TaskID, u.AgentID, u.ID, u.cursor.Int64, backendSessionUsageBatch)
 	if err != nil {
 		return false, err
 	}
@@ -157,7 +157,7 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 		if err := rows.Scan(&u.SourceTurnSequence, &raw); err != nil {
 			return false, err
 		}
-		u.addClaudeTurn(decodeJSON(raw, map[string]any{}))
+		u.Counters.Add(claudeTurnCounters(decodeJSON(raw, map[string]any{})))
 		count++
 	}
 	if err := rows.Err(); err != nil {
@@ -165,17 +165,69 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 	}
 	u.HasUsage = u.Counters.Fields > 0
 	u.cursor = sql.NullInt64{Int64: u.SourceTurnSequence, Valid: count == backendSessionUsageBatch}
-	if u.SourceTurnSequence == 0 {
+	if u.SourceTurnSequence == 0 && !u.cursor.Valid {
 		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
 		u.Counters, u.HasUsage = domain.ReadTokenUsage(snapshot), len(snapshot) > 0
 	}
 	return !u.cursor.Valid, saveSessionUsage(ctx, tx, u)
 }
 
-func (u *SessionUsage) addClaudeTurn(raw map[string]any) {
+func claudeTurnCounters(raw map[string]any) domain.TokenUsage {
 	counters := domain.ReadTokenUsage(raw)
 	counters.ReportedTotal = 0 // Claude's total is derived from its summed counters.
-	u.Counters.Add(counters)
+	return counters
+}
+
+// updateSessionUsage records a change to a terminal turn in the same write
+// transaction. Non-Claude sessions have an indexed latest-usage lookup.
+// Claude applies both sides of a correction, including writes to old turns.
+func updateSessionUsage(ctx context.Context, tx *sql.Tx, taskID, agentID, sessionID string, sequence int,
+	previous, current map[string]any,
+) error {
+	if sessionID == "" {
+		return nil
+	}
+	u, err := scanSessionUsage(tx.QueryRowContext(ctx, sessionUsageSelect+` WHERE b.task_id=? AND b.agent_id=? AND b.id=?`,
+		taskID, agentID, sessionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		// A provider session might never have been registered (for example
+		// execution failed on its first attempt). Leave its raw usage on the turn.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !u.valid() || u.Backend != "claude" || u.cursor.Valid && int64(sequence) > u.cursor.Int64 {
+		_, err := rebuildSessionUsagePage(ctx, tx, u)
+		return err
+	}
+	if u.SourceTurnSequence == 0 {
+		// There is no sum yet. The row may be displaying a legacy snapshot.
+		u.Counters = domain.TokenUsage{}
+	}
+	u.Counters.Subtract(claudeTurnCounters(previous))
+	u.Counters.Add(claudeTurnCounters(current))
+	switch {
+	case len(current) > 0:
+		u.SourceTurnSequence = max(u.SourceTurnSequence, int64(sequence))
+	case len(previous) > 0 && u.SourceTurnSequence == int64(sequence):
+		limit := u.SourceTurnSequence
+		if u.cursor.Valid {
+			limit = u.cursor.Int64
+		}
+		u.SourceTurnSequence = 0
+		err := tx.QueryRowContext(ctx, selectSessionUsageTurns+` AND sequence<=? ORDER BY sequence DESC LIMIT 1`,
+			u.TaskID, u.AgentID, u.ID, limit).Scan(&u.SourceTurnSequence, new(string))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	u.HasUsage = u.Counters.Fields > 0
+	if u.SourceTurnSequence == 0 && !u.cursor.Valid {
+		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
+		u.Counters, u.HasUsage = domain.ReadTokenUsage(snapshot), len(snapshot) > 0
+	}
+	return saveSessionUsage(ctx, tx, u)
 }
 
 func (s *Store) repairSessionUsage(ctx context.Context, taskID, agentID, sessionID string) error {

@@ -1932,10 +1932,6 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	if !session.CreatedAt.IsZero() {
 		backendSession.CreatedAt = session.CreatedAt
 	}
-	if errors.Is(reusableSessionErr, sql.ErrNoRows) {
-		_ = s.store.CloseBackendSessionsForAgent(context.Background(), task.ID, turn.AgentID)
-	}
-	_ = s.store.UpsertBackendSession(context.Background(), backendSession)
 	turn.BackendSessionID = sessionID
 	turn.Result = strings.TrimSpace(result.Reply)
 	turn.ExitCode = &result.ExitCode
@@ -1949,7 +1945,8 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			turn.Error = fmt.Sprintf("backend exited with code %d without a reply", result.ExitCode)
 		}
 	}
-	if err := s.store.UpdateTurn(context.Background(), turn, previous); err != nil {
+	if err := s.store.FinishTurn(context.Background(), turn, previous, backendSession, errors.Is(reusableSessionErr, sql.ErrNoRows)); err != nil {
+		log.Printf("finish turn %s: %v", turn.ID, err)
 		return
 	}
 	s.updateOrchestrationRouteStatus(context.Background(), turn)

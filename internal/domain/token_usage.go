@@ -27,14 +27,23 @@ func ReadTokenUsage(usage map[string]any) TokenUsage {
 }
 
 func (u *TokenUsage) Add(other TokenUsage) {
-	u.Input += other.Input
-	u.CachedInput += other.CachedInput
-	u.CacheRead += other.CacheRead
-	u.CacheWrite += other.CacheWrite
-	u.Output += other.Output
-	u.Reasoning += other.Reasoning
-	u.ReportedTotal += other.ReportedTotal
-	u.Fields += other.Fields
+	u.adjust(other, 1)
+}
+
+func (u *TokenUsage) Subtract(other TokenUsage) {
+	u.adjust(other, -1)
+}
+
+func (u *TokenUsage) adjust(other TokenUsage, direction int64) {
+	scale := float64(direction)
+	u.Input += other.Input * scale
+	u.CachedInput += other.CachedInput * scale
+	u.CacheRead += other.CacheRead * scale
+	u.CacheWrite += other.CacheWrite * scale
+	u.Output += other.Output * scale
+	u.Reasoning += other.Reasoning * scale
+	u.ReportedTotal += other.ReportedTotal * scale
+	u.Fields += other.Fields * direction
 }
 
 func (u TokenUsage) CacheReadTokens() float64 {

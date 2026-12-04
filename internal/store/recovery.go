@@ -27,14 +27,46 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	}
 	defer tx.Rollback()
 	finishedAt := timeString(now)
-	turnResult, err := tx.ExecContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		UPDATE turns SET status=?,finished_at=?,exit_code=130,error='AHA service restarted during this turn'
-		WHERE status IN (?,?,?,?,?)`,
+		WHERE status IN (?,?,?,?,?)
+		RETURNING task_id,agent_id,backend_session_id,sequence,usage_json`,
 		domain.TurnInterrupted, finishedAt,
 		domain.TurnQueued, domain.TurnPreparing, domain.TurnStarting, domain.TurnRunning, domain.TurnWaiting,
 	)
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover turns: %w", err)
+	}
+	type recoveredUsage struct {
+		taskID, agentID, sessionID string
+		sequence                   int
+		usage                      map[string]any
+	}
+	var turns int
+	var usages []recoveredUsage
+	for rows.Next() {
+		var item recoveredUsage
+		var raw string
+		if err := rows.Scan(&item.taskID, &item.agentID, &item.sessionID, &item.sequence, &raw); err != nil {
+			rows.Close()
+			return RecoveryResult{}, err
+		}
+		turns++
+		if item.sessionID != "" {
+			item.usage = decodeJSON(raw, map[string]any{})
+			if len(item.usage) > 0 {
+				usages = append(usages, item)
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover turns: %w", err)
+	}
+	for _, item := range usages {
+		if err := updateSessionUsage(ctx, tx, item.taskID, item.agentID, item.sessionID, item.sequence, nil, item.usage); err != nil {
+			return RecoveryResult{}, fmt.Errorf("recover turn usage: %w", err)
+		}
 	}
 	requeueResult, err := tx.ExecContext(ctx, `
 		UPDATE agent_inbox
@@ -111,13 +143,12 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err := tx.Commit(); err != nil {
 		return RecoveryResult{}, err
 	}
-	turns, _ := turnResult.RowsAffected()
 	tasks, _ := taskResult.RowsAffected()
 	requeued, _ := requeueResult.RowsAffected()
 	liveRequeued, _ := liveRequeueResult.RowsAffected()
 	approvals, _ := approvalResult.RowsAffected()
 	return RecoveryResult{
-		Turns: int(turns), Tasks: int(tasks),
+		Turns: turns, Tasks: int(tasks),
 		RequeuedInboxItems: int(requeued + liveRequeued),
 		PetApprovals:       int(approvals),
 	}, nil

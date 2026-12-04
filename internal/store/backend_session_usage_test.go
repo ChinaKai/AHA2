@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -46,7 +47,7 @@ func TestBackendSessionUsageMigrationResumesAndRepairs(t *testing.T) {
 		{ID: "no-snapshot", Backend: "codex", Status: "reset", ContextUsageJSON: `{"malformed"`},
 	} {
 		session.TaskID, session.AgentID, session.WorkspaceID, session.ModelID = task.ID, "main", task.WorkspaceID, snapshot.ModelID
-		if err := db.UpsertBackendSession(ctx, session); err != nil {
+		if err := upsertBackendSession(ctx, db.db, session, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -137,5 +138,169 @@ func TestBackendSessionUsageMigrationResumesAndRepairs(t *testing.T) {
 	if repaired["claude"].updatedAt == first["claude"].updatedAt || repaired["codex"].updatedAt == first["codex"].updatedAt ||
 		!reflect.DeepEqual(read(), repaired) {
 		t.Fatal("missing/corrupt summaries were not repaired once and persisted")
+	}
+}
+
+func TestBackendSessionUsageTerminalWrites(t *testing.T) {
+	for _, tc := range []struct {
+		backend               string
+		first, next           string
+		firstRaw, nextRaw     string
+		firstTotal, nextTotal float64
+	}{
+		{"claude", `{"input_tokens":10,"cache_read_input_tokens":8,"output_tokens":3}`,
+			`{"input_tokens":20,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":4}`,
+			`{"input_tokens":10,"cache_read_input_tokens":8,"output_tokens":3}`,
+			`{"input_tokens":20,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":4}`, 21, 54},
+		{"codex", `{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}`,
+			`{"input_tokens":130,"cached_input_tokens":100,"output_tokens":15}`,
+			`{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}`,
+			`{"input_tokens":30,"cached_input_tokens":20,"output_tokens":5}`, 110, 145},
+		{"dsh", `{"input_tokens":10,"output_tokens":2,"total_tokens":50}`,
+			`{"input_tokens":20,"output_tokens":3,"total_tokens":73}`,
+			`{"input_tokens":10,"output_tokens":2,"total_tokens":50}`,
+			`{"input_tokens":20,"output_tokens":3,"total_tokens":73}`, 50, 73},
+	} {
+		t.Run(tc.backend, func(t *testing.T) {
+			db, task, first, snapshot := sessionUsageTestFixture(t)
+			ctx := t.Context()
+			session := domain.BackendSession{ID: "session", TaskID: task.ID, AgentID: first.AgentID,
+				WorkspaceID: task.WorkspaceID, Backend: tc.backend, ModelID: snapshot.ModelID, Status: "active",
+				ContextUsageJSON: tc.first}
+			first.BackendSessionID, first.Status = session.ID, domain.TurnSucceeded
+			first.Usage = decodeJSON(tc.firstRaw, map[string]any{})
+			if err := db.FinishTurn(ctx, first, domain.TurnRunning, session, true); err != nil {
+				t.Fatal(err)
+			}
+			assertUsage := func(id, status string, total float64, sequence int) {
+				t.Helper()
+				rows, err := db.ListSessionUsageForAgent(ctx, task.ID, first.AgentID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, u := range rows {
+					if u.ID == id {
+						if u.Total != total || u.Status != status || u.SourceTurnSequence != int64(sequence) {
+							t.Fatalf("summary=%+v, want %s %v at %d", u, status, total, sequence)
+						}
+						return
+					}
+				}
+				t.Fatalf("missing %s in %+v", id, rows)
+			}
+			assertUsage(session.ID, "active", tc.firstTotal, first.Sequence)
+			second := first
+			second.ID, second.Sequence, second.Status = "second", first.Sequence+1, domain.TurnRunning
+			second.Usage = decodeJSON(tc.nextRaw, map[string]any{})
+			if err := db.CreateTurn(ctx, second); err != nil {
+				t.Fatal(err)
+			}
+			assertUsage(session.ID, "active", tc.firstTotal, first.Sequence)
+			session.ContextUsageJSON = tc.next
+			second.Status = domain.TurnSucceeded
+
+			// A failing summary write rolls back the turn and the provider baseline.
+			_, err := db.db.ExecContext(ctx, `CREATE TRIGGER fail_session_usage BEFORE UPDATE ON backend_session_usage
+				BEGIN SELECT RAISE(ABORT,'fixture summary failure'); END`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.FinishTurn(ctx, second, domain.TurnRunning, session, false); err == nil {
+				t.Fatal("terminal write unexpectedly committed")
+			}
+			storedTurn, err := db.Turn(ctx, second.ID)
+			if err != nil || storedTurn.Status != domain.TurnRunning {
+				t.Fatalf("turn after rollback = %+v, err=%v", storedTurn, err)
+			}
+			rows, err := db.ListBackendSessionsForAgent(ctx, task.ID, first.AgentID)
+			if err != nil || len(rows) != 1 || rows[0].ContextUsageJSON != tc.first {
+				t.Fatalf("baseline after rollback = %+v, err=%v", rows, err)
+			}
+			if _, err := db.db.ExecContext(ctx, `DROP TRIGGER fail_session_usage`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.FinishTurn(ctx, second, domain.TurnRunning, session, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.FinishTurn(ctx, second, domain.TurnRunning, session, false); err == nil {
+				t.Fatal("a second terminal transition should lose the status comparison")
+			}
+			if err := db.UpdateTurn(ctx, second, domain.TurnSucceeded); err != nil {
+				t.Fatal(err)
+			}
+			assertUsage(session.ID, "active", tc.nextTotal, second.Sequence)
+
+			if tc.backend == "claude" {
+				first.Usage["input_tokens"] = float64(15)
+				if err := db.UpdateTurn(ctx, first, domain.TurnSucceeded); err != nil {
+					t.Fatal(err)
+				}
+				assertUsage(session.ID, "active", tc.nextTotal+5, second.Sequence)
+				second.Usage = nil
+				if err := db.UpdateTurn(ctx, second, domain.TurnSucceeded); err != nil {
+					t.Fatal(err)
+				}
+				assertUsage(session.ID, "active", tc.firstTotal+5, first.Sequence)
+			}
+		})
+	}
+}
+
+func TestBackendSessionUsageResetSupersedeAndRecovery(t *testing.T) {
+	db, task, turn, snapshot := sessionUsageTestFixture(t)
+	ctx := t.Context()
+	finish := func(id, raw string) {
+		t.Helper()
+		session := domain.BackendSession{ID: id, TaskID: task.ID, AgentID: turn.AgentID, WorkspaceID: task.WorkspaceID,
+			Backend: "claude", ModelID: snapshot.ModelID, Status: "active", ContextUsageJSON: raw}
+		turn.BackendSessionID, turn.Status = id, domain.TurnSucceeded
+		turn.Usage = decodeJSON(raw, map[string]any{})
+		if err := db.FinishTurn(ctx, turn, domain.TurnRunning, session, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := func(id string) {
+		t.Helper()
+		turn.ID, turn.Sequence, turn.Status = id, turn.Sequence+1, domain.TurnRunning
+		turn.Usage = nil
+		if err := db.CreateTurn(ctx, turn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish("old", `{"input_tokens":30}`)
+	if _, err := db.RotateAgentBackendSession(ctx, task.ID, turn.AgentID, "reset", nil); err != nil {
+		t.Fatal(err)
+	}
+	next("turn-two")
+	finish("middle", `{"input_tokens":10}`)
+	next("turn-three")
+	finish("new", `{}`)
+	next("recovered")
+	turn.Usage = map[string]any{"input_tokens": 7}
+	if err := db.UpdateTurn(ctx, turn, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	totals := func() map[string]float64 {
+		t.Helper()
+		sessions, err := db.ListSessionUsageForAgent(ctx, task.ID, turn.AgentID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := make(map[string]float64)
+		for _, u := range sessions {
+			result[u.ID+"/"+u.Status] = u.Total
+		}
+		return result
+	}
+	want := map[string]float64{"old/reset": 30, "middle/superseded": 10, "new/active": 0}
+	if got := totals(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("before recovery got %v, want %v", got, want)
+	}
+	if _, err := db.RecoverInterrupted(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	want["new/active"] = 7
+	if got := totals(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after recovery got %v, want %v", got, want)
 	}
 }

@@ -86,7 +86,11 @@ func insertTurnTx(ctx context.Context, tx *sql.Tx, item domain.Turn) error {
 		item.RoundID, item.ParentTurnID, item.Attempt, item.Generation, item.Required, item.Title, item.Instruction,
 		item.ContextWindow, item.PromptChars, item.PromptSnapshot, item.InboxBatchID, encodeJSON(item.Usage), item.ChannelReplyDecision,
 	)
-	return err
+	if err != nil || !item.Status.Terminal() || len(item.Usage) == 0 {
+		return err
+	}
+	return updateSessionUsage(ctx, tx, item.TaskID, item.AgentID, item.BackendSessionID, item.Sequence, nil,
+		decodeJSON(encodeJSON(item.Usage), map[string]any{}))
 }
 
 func (s *Store) CreateAgentTurn(ctx context.Context, item domain.Turn) (domain.Turn, error) {

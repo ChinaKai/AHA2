@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1065,10 +1066,80 @@ func (s *Store) PreviousTurnForSession(ctx context.Context, turn domain.Turn) (d
 }
 
 func (s *Store) UpdateTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus) error {
+	if item.Status.Terminal() {
+		return s.finishTurn(ctx, item, from, nil, false)
+	}
+	return writeTurn(ctx, s.db, item, from)
+}
+
+// FinishTurn commits the provider session snapshot and the terminal turn
+// together. A losing terminal transition cannot publish a new baseline.
+func (s *Store) FinishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session domain.BackendSession, supersede bool) error {
+	if !item.Status.Terminal() {
+		return fmt.Errorf("finish turn requires a terminal status")
+	}
+	return s.finishTurn(ctx, item, from, &session, supersede)
+}
+
+func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session *domain.BackendSession, supersede bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var taskID, agentID, oldSessionID, oldRaw string
+	var sequence int
+	err = tx.QueryRowContext(ctx, `SELECT task_id,agent_id,sequence,backend_session_id,usage_json FROM turns WHERE id=? AND status=?`,
+		item.ID, from).Scan(&taskID, &agentID, &sequence, &oldSessionID, &oldRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("turn status changed concurrently")
+	}
+	if err != nil {
+		return err
+	}
+	if session != nil {
+		if session.TaskID != taskID || session.AgentID != agentID || session.ID == "" || session.ID != item.BackendSessionID {
+			return fmt.Errorf("backend session does not belong to the turn")
+		}
+		if supersede {
+			if _, err := tx.ExecContext(ctx, `UPDATE backend_sessions SET status='superseded'
+				WHERE task_id=? AND agent_id=? AND status='active' AND id<>?`, taskID, agentID, session.ID); err != nil {
+				return err
+			}
+		}
+		if err := upsertBackendSession(ctx, tx, *session, true); err != nil {
+			return err
+		}
+	}
+	if err := writeTurn(ctx, tx, item, from); err != nil {
+		return err
+	}
+	var previous map[string]any
+	if from.Terminal() {
+		previous = decodeJSON(oldRaw, map[string]any{})
+	}
+	currentRaw := encodeJSON(item.Usage)
+	current := decodeJSON(currentRaw, map[string]any{})
+	switch {
+	case oldSessionID != item.BackendSessionID && len(previous) > 0:
+		if err := updateSessionUsage(ctx, tx, taskID, agentID, oldSessionID, sequence, previous, nil); err != nil {
+			return err
+		}
+		previous = nil
+	case from.Terminal() && oldSessionID == item.BackendSessionID && oldRaw == currentRaw && session == nil:
+		return tx.Commit()
+	}
+	if err := updateSessionUsage(ctx, tx, taskID, agentID, item.BackendSessionID, sequence, previous, current); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func writeTurn(ctx context.Context, exec sqlExecer, item domain.Turn, from domain.TurnStatus) error {
 	if err := domain.ValidateTurnTransition(from, item.Status); err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := exec.ExecContext(ctx, `
 		UPDATE turns SET status=?,waiting_reason=?,backend_session_id=?,prepared_at=?,started_at=?,finished_at=?,exit_code=?,result=?,error=?,context_window=?,prompt_chars=?,prompt_snapshot=?,usage_json=?,
 			channel_reply_decision=CASE WHEN ?='' THEN channel_reply_decision ELSE ? END,
 			context_ready_at=?,session_ready_at=?,first_event_at=?,last_activity_at=?,stalled_at=?,backend_finished_at=?
@@ -1104,15 +1175,31 @@ func (s *Store) SetTurnChannelReplyDecision(ctx context.Context, turnID, taskID,
 }
 
 func (s *Store) UpsertBackendSession(ctx context.Context, item domain.BackendSession) error {
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := upsertBackendSession(ctx, tx, item, false); err != nil {
+		return err
+	}
+	if err := updateSessionUsage(ctx, tx, item.TaskID, item.AgentID, item.ID, 0, nil, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertBackendSession(ctx context.Context, exec sqlExecer, item domain.BackendSession, preserveClosed bool) error {
+	_, err := exec.ExecContext(ctx, `
 		INSERT INTO backend_sessions(id,task_id,agent_id,workspace_id,backend,model_id,env_group_revision,codex_account_id,identity_context,provider_session_id,status,context_usage_json,created_at,last_used_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET model_id=excluded.model_id,env_group_revision=excluded.env_group_revision,
 			codex_account_id=excluded.codex_account_id,identity_context=excluded.identity_context,
-			provider_session_id=excluded.provider_session_id,status=excluded.status,
+			provider_session_id=excluded.provider_session_id,
+			status=CASE WHEN ? AND backend_sessions.status<>'active' THEN backend_sessions.status ELSE excluded.status END,
 			context_usage_json=excluded.context_usage_json,last_used_at=excluded.last_used_at`,
 		item.ID, item.TaskID, item.AgentID, item.WorkspaceID, item.Backend, item.ModelID, item.EnvGroupRevision,
-		item.CodexAccountID, item.IdentityContext, item.ProviderSession, item.Status, item.ContextUsageJSON, timeString(item.CreatedAt), timeString(item.LastUsedAt),
+		item.CodexAccountID, item.IdentityContext, item.ProviderSession, item.Status, item.ContextUsageJSON, timeString(item.CreatedAt), timeString(item.LastUsedAt), preserveClosed,
 	)
 	return err
 }
