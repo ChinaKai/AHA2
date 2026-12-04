@@ -23,7 +23,8 @@ func TestInboundGetReaction(t *testing.T) {
 	}{
 		{name: "group mention", chatType: "group", sender: "user", mentioned: true, reaction: true, response: `{"code":0}`},
 		{name: "direct message", chatType: "p2p", sender: "user", reaction: true, response: `{"code":0}`},
-		{name: "topic wake", chatType: "group", sender: "user", thread: "omt_fixture", reaction: true, response: `{"code":0}`},
+		{name: "topic mention", chatType: "group", sender: "user", thread: "omt_fixture", mentioned: true, reaction: true, response: `{"code":0}`},
+		{name: "topic no mention", chatType: "group", sender: "user", thread: "omt_fixture"},
 		{name: "listen only", chatType: "group", sender: "user"},
 		{name: "bot mention", chatType: "group", sender: "bot", mentioned: true},
 		{name: "provider failure", chatType: "group", sender: "user", mentioned: true, reaction: true, response: `{"code":231002}`},

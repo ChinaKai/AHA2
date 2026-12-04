@@ -38,7 +38,7 @@ var feishuPermissionCatalog = []onboardingPermissionDefinition{
 	},
 	{
 		ID: "message_reactions", Name: "消息表情回执",
-		Description: "收到会唤醒机器人的消息时，在原消息上添加 GET 表情。",
+		Description: "用户私聊机器人或在群里 @ 机器人时，在原消息上添加 GET 表情。",
 		Scopes:      []string{"im:message.reactions:write_only"},
 	},
 	{

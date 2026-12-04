@@ -60,6 +60,7 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 		if s.app != nil {
 			if call, err := s.app.AgentCallContext(request.Context(), claims, true); err == nil {
 				ctx := request.Context()
+				outreachAllowed := s.channels != nil && s.channels.AgentOwnerChannelOutreachAllowed(ctx, call)
 				switch s.app.AgentFeishuTopicRoute(ctx, call) {
 				case "group_qa":
 					tools = []mcpTool{channelTopicWakeMCPTool()}
@@ -67,7 +68,7 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 					tools = append(channelRoutingMCPTools(), channelTopicWakeMCPTool())
 				default:
 					if routed, _ := s.store.HasActiveChannelTaskRoute(ctx, call.Task.ID); routed {
-						if channelInput, _ := s.store.InboxBatchHasChannelContext(ctx, call.Turn.InboxBatchID); channelInput {
+						if channelInput, _ := s.store.TurnHasChannelContext(ctx, call.Turn); outreachAllowed || channelInput {
 							tools = channelRoutingMCPTools()
 						} else if s.channels != nil {
 							if _, _, err := s.channels.AgentTaskChannelContacts(ctx, claims); err == nil {
@@ -76,7 +77,7 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 						}
 					}
 				}
-				if s.channels != nil && s.channels.AgentOwnerChannelOutreachAllowed(ctx, call) {
+				if outreachAllowed {
 					tools = append(tools, channelOutreachMCPTool())
 				}
 				if s.app.AgentChannelDocumentAllowed(ctx, call) {
@@ -121,8 +122,9 @@ func channelDocumentMCPTools() []mcpTool {
 func channelRoutingMCPTools() []mcpTool {
 	return []mcpTool{
 		{
-			Name:        "channel_reply",
-			Description: "Reply once at completion to this Turn's routed message. Pass the receipt for live inbox messages. Group replies quote and mention the sender automatically.",
+			Name: "channel_reply",
+			Description: "Reply to a channel message routed to this Turn. Pass inbound_receipt_id for live inbox messages. Group replies quote and mention the sender automatically. " +
+				"For a post requested by the Owner in Web without a channel receipt, use channel_outreach when available.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -208,7 +210,8 @@ func channelOutreachMCPTool() mcpTool {
 	return mcpTool{
 		Name: "channel_outreach",
 		Description: "Use only when the Owner explicitly asks in this Web Turn to post a message or files to this Task's current primary group channel. " +
-			"For channel-origin Turns, use receipt-bound channel_reply.",
+			"For channel-origin Turns, use receipt-bound channel_reply. Reuse request_id only to retry the same send. " +
+			"The same request_id in this Turn returns the first delivery even if the text changes.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -328,7 +331,13 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 		}
 		receiptID, err := s.channelMCPReceiptID(request, claims, input.InboundReceiptID)
 		if err != nil {
-			toolError("this Turn has no routed channel message to reply to")
+			ctx := request.Context()
+			if agentCall, callErr := s.app.AgentCallContext(ctx, claims, true); callErr == nil &&
+				s.channels.AgentOwnerChannelOutreachAllowed(ctx, agentCall) {
+				toolError("this Turn has no routed channel message to reply to. Use channel_outreach if the Owner asked in Web to post to the primary group channel.")
+				return
+			}
+			toolError("this Turn has no default routed channel message to reply to. For live inbox messages, pass inbound_receipt_id.")
 			return
 		}
 		_, err = s.channels.SendAgentChannelReply(request.Context(), claims, channel.AgentChannelReplyInput{

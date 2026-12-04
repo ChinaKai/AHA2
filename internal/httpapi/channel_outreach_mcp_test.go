@@ -43,6 +43,13 @@ func TestOwnerWebChannelOutreachMCP(t *testing.T) {
 			slices.Contains(names, "channel_reply") != hasReply {
 			t.Fatalf("unexpected tools %v, HTTP %d", names, status)
 		}
+		if hasReply {
+			for _, name := range []string{"channel_request_permission", "channel_reply_decision", "channel_contacts"} {
+				if !slices.Contains(names, name) {
+					t.Fatalf("missing routing tool %s in %v", name, names)
+				}
+			}
+		}
 		if !canSend {
 			if call := coreMCPCallTool(t, url, token, "channel_outreach", args); !call.IsError || call.Text != app.ErrAgentCallForbidden.Error() {
 				t.Fatalf("ineligible Turn could send: %+v", call)
@@ -86,10 +93,10 @@ func TestOwnerWebChannelOutreachMCP(t *testing.T) {
 	}
 	turn, token := newTurn("main", "outreach-web")
 	seedWeb(turn)
-	check(token, true, false)
-	_, names, _ := coreMCPToolsList(t, url, token)
-	if !slices.Contains(names, "channel_contacts") || slices.Contains(names, "channel_reply_decision") {
-		t.Fatalf("unexpected Web tools %v", names)
+	check(token, true, true)
+	if reply := coreMCPCallTool(t, url, token, "channel_reply", map[string]any{"message": "缺少渠道回执"}); !reply.IsError ||
+		!strings.Contains(reply.Text, "channel_outreach") {
+		t.Fatalf("Web reply without a receipt should point to channel_outreach: %+v", reply)
 	}
 	for _, invalid := range []map[string]any{
 		{"message": args["message"], "request_id": " with-space"},
@@ -116,6 +123,11 @@ func TestOwnerWebChannelOutreachMCP(t *testing.T) {
 	}
 	if retry := coreMCPCallTool(t, url, token, "channel_outreach", args); retry.IsError || retry.Text != first.Text {
 		t.Fatalf("retry changed delivery: %+v", retry)
+	}
+	if retry := coreMCPCallTool(t, url, token, "channel_outreach", map[string]any{
+		"request_id": args["request_id"], "message": "重试正文改动",
+	}); retry.IsError || retry.Text != first.Text {
+		t.Fatalf("the original request should win when retry text differs: %+v", retry)
 	}
 	deliveries, err := h.database.ChannelDeliveries(h.ctx, route.InstanceID, 10)
 	if err != nil || len(deliveries) != 2 {
@@ -159,16 +171,68 @@ func TestOwnerWebChannelOutreachMCP(t *testing.T) {
 		t.Fatalf("HTTP blocker must enqueue independently using the same token: %v, %v", afterBlocker, err)
 	}
 
-	seedDocumentChannelInbox(t, h, task, turn, route, true)
+	const externalMessageID = "outreach-live-provider-message"
+	receipt, duplicate, err := h.database.ReceiveChannelInbox(h.ctx, domain.ChannelInboxReceipt{
+		ID: "outreach-live-receipt", InstanceID: route.InstanceID, ExternalEventID: "outreach-live-event",
+		EventType: "message", PayloadDigest: "outreach-live-digest", State: "processing", LeaseID: "fixture-lease",
+		ConversationID: route.ConversationID, OccurredAt: now, ReceivedAt: now,
+		NormalizedPayload: map[string]any{"external_message_id": externalMessageID, "mentioned_bot": true},
+	})
+	if err != nil || duplicate {
+		t.Fatalf("seed live receipt: duplicate=%v, err=%v", duplicate, err)
+	}
+	provenance := map[string]any{
+		"instance_id": route.InstanceID, "conversation_id": route.ConversationID,
+		"endpoint": domain.ChannelEndpointGroupDigitalHuman, "inbound_receipt_id": receipt.ID,
+		"route": map[string]any{"mode": "task_route", "target_task_id": task.ID},
+		"actor": map[string]any{"identity_link_id": contact.ID, "display_name": contact.DisplayName, "role": contact.Role},
+	}
+	_, live, _, _, err := h.database.EnqueueChannelOwnerMessage(h.ctx, receipt.ID, receipt.LeaseID, route.ConversationID,
+		domain.Message{ID: domain.NewID("message"), TaskID: task.ID, Role: "user", Sender: contact.DisplayName,
+			Content: "请回复本条群消息", CreatedAt: now}, "main", provenance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := h.database.ClaimOwnerInboxForTurn(h.ctx, task.ID, turn.AgentID, turn.RoundID, turn.ID, 0, 10)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != live.ID {
+		t.Fatalf("deliver live channel message: %v, %v", claimed, err)
+	}
 	delete(args, "attachment_ids")
 	delete(args, "mention_identity_link_ids")
 	args["request_id"] = "denied"
-	check(token, false, false)
+	check(token, false, true)
+	if reply := coreMCPCallTool(t, url, token, "channel_reply", map[string]any{
+		"message": "已在原渠道回复", "inbound_receipt_id": receipt.ID,
+	}); reply.IsError || !strings.Contains(reply.Text, "Reply queued") {
+		t.Fatalf("reply to live receipt failed: %+v", reply)
+	}
+	withReply, err := h.database.ChannelDeliveries(h.ctx, route.InstanceID, 10)
+	if err != nil || len(withReply) != 4 {
+		t.Fatalf("expected one additional reply delivery: %v, %v", withReply, err)
+	}
+	replyIndex := slices.IndexFunc(withReply, func(item domain.ChannelDelivery) bool {
+		return item.SemanticPayload["reply_to_receipt_id"] == receipt.ID
+	})
+	if replyIndex < 0 {
+		t.Fatalf("reply did not retain the live receipt: %v", withReply)
+	}
+	replyTarget, err := h.database.ChannelDeliveryTarget(h.ctx, route.ConversationID, withReply[replyIndex].SourceEventSequence)
+	if err != nil || replyTarget["reply_message_id"] != externalMessageID {
+		t.Fatalf("reply target=%v, err=%v", replyTarget, err)
+	}
+	if delivery, _, created, enqueueErr := h.database.EnqueueTaskChannelOutreach(h.ctx, task.ID, turn.ID, "store-mixed-denied",
+		domain.ChannelOutreachOwnerRequest, "不应发送", nil, nil, now); enqueueErr == nil || created || delivery.ID != "" {
+		t.Fatalf("store accepted outreach from a mixed Turn: delivery=%q created=%v err=%v", delivery.ID, created, enqueueErr)
+	}
 	retireCoreTurn(t, h.database, turn)
 
 	routed, routedToken := newTurn("main", "outreach-channel")
 	seedDocumentChannelInbox(t, h, task, routed, route, false)
 	check(routedToken, false, true)
+	if delivery, _, created, enqueueErr := h.database.EnqueueTaskChannelOutreach(h.ctx, task.ID, routed.ID, "store-channel-denied",
+		domain.ChannelOutreachOwnerRequest, "不应发送", nil, nil, now); enqueueErr == nil || created || delivery.ID != "" {
+		t.Fatalf("store accepted outreach from a channel-origin Turn: delivery=%q created=%v err=%v", delivery.ID, created, enqueueErr)
+	}
 	retireCoreTurn(t, h.database, routed)
 
 	sub, subToken := newTurn("sub-001", "outreach-sub")

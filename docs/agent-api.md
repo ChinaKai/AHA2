@@ -131,12 +131,14 @@ Task Agent 运行时的模型源切换（Owner `PATCH /api/v1/tasks/{id}/agents/
 
 Owner 在 AHA Web 发起本轮，并明确要求将消息或附件发到当前 Task 的群聊主渠道时，Main 使用
 `aha2_channel.channel_outreach`。群聊主渠道必须处于活动状态，宠物 Task 和渠道来源的 Turn
-没有该工具。渠道来源的 Turn 用 `channel_reply` 和原消息的 receipt 回复。
+没有该工具。Web Turn 中途收到渠道消息后，主动外发工具也会收起，仍可用 `channel_reply`
+和收到的 `inbound_receipt_id` 回复原消息。
 
 `channel_outreach` 接收 1–1000 字的 `message`、同一发送重试时复用的 `request_id`（最长
 120 字符，不含空白、斜杠或反斜杠），以及可选的 `attachment_ids` 和 `mention_identity_link_ids`。
 附件限本轮 Main 上传的草稿 ID，最多 8 个。只有确实需要 @ 某人时才用 `channel_contacts` 查 ID。
 工具返回投递 ID，表示消息已经入队。服务端记录 `purpose=owner_request`，调用者无需传入该字段。
+同一轮重用同一个 `request_id` 会返回第一次投递的 ID，即使正文已经改过。新消息应使用新的重试键。
 `channel_outreach_mcp` 能力标志表示该 MCP 当前可用，`channel_outreach` 能力标志仍对应下面的 HTTP 接口。
 
 普通 Task 已连接群聊主渠道后，活动 Main Turn 可读取 Owner 在 Task 渠道右栏选定的联调人，

@@ -597,7 +597,8 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 		threadID, rootID := inboundTopic(message)
 		listenOnly := message.ChatType == "group" && !message.MentionedBot && threadID == ""
 		senderIsBot := inboundSenderIsBot(message)
-		if !listenOnly && !senderIsBot && reactions.claim(message.MessageID, time.Now()) {
+		acknowledge := message.ChatType == "p2p" || (message.ChatType == "group" && message.MentionedBot)
+		if acknowledge && !senderIsBot && reactions.claim(message.MessageID, time.Now()) {
 			go sendReceiptReaction(context.WithoutCancel(eventCtx), client, message.MessageID)
 		}
 		replyContextResult := make(chan map[string]any, 1)
