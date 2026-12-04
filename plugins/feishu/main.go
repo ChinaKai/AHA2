@@ -239,6 +239,10 @@ func (c *runtimeClient) request(ctx context.Context, method, path string, body, 
 	if err != nil {
 		return err
 	}
+	return c.requestJSON(ctx, method, path, raw, output)
+}
+
+func (c *runtimeClient) requestJSON(ctx context.Context, method, path string, raw []byte, output any) error {
 	request, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(raw))
 	if err != nil {
 		return err
@@ -252,7 +256,11 @@ func (c *runtimeClient) request(ctx context.Context, method, path string, body, 
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return runtimeStatusError(response.StatusCode)
+		status := runtimeStatusError(response.StatusCode)
+		if retryAfter := runtimeRetryAfter(response.Header.Get("Retry-After"), time.Now()); retryAfter > 0 {
+			return runtimeRetryHint{status: status, delay: retryAfter}
+		}
+		return status
 	}
 	if output != nil {
 		return json.NewDecoder(response.Body).Decode(output)
@@ -882,7 +890,23 @@ func (c *runtimeClient) inbound(ctx context.Context, payload map[string]any) err
 		delete(payload, "root_id")
 		delete(payload, "sender_type")
 	}
-	return c.request(ctx, http.MethodPost, "/api/channel-runtime/v1/instances/"+c.instanceID+"/inbound-events", payload, &map[string]any{})
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	path := "/api/channel-runtime/v1/instances/" + c.instanceID + "/inbound-events"
+	err = retryRuntimeInbound(ctx, func(attemptCtx context.Context) error {
+		return c.requestJSON(attemptCtx, http.MethodPost, path, raw, nil)
+	}, waitRuntime)
+	if err != nil {
+		var status runtimeStatusError
+		if errors.As(err, &status) {
+			fmt.Fprintln(os.Stderr, "feishu inbound event rejected:", status)
+		} else {
+			fmt.Fprintln(os.Stderr, "feishu inbound event delivery failed")
+		}
+	}
+	return err
 }
 
 func (c *runtimeClient) commandLoop(ctx context.Context, client *lark.Client, boot bootstrap) {

@@ -592,6 +592,18 @@ func TestInboundOwnerAndGroupScopesAreServerEnforcedAndIdempotent(t *testing.T) 
 	if err := service.processInboundBatch(ctx); err != nil {
 		t.Fatal(err)
 	}
+	retried, duplicate, err := service.ReceiveInbound(ctx, claims, dm)
+	if err != nil || !duplicate || retried.ID != receipt.ID || retried.State != "processed" {
+		t.Fatalf("retry after commit: receipt=%#v duplicate=%v err=%v", retried, duplicate, err)
+	}
+	if pending, err := database.ClaimChannelInbox(ctx, 10, time.Now().UTC(), time.Minute); err != nil || len(pending) != 0 {
+		t.Fatalf("retry added more work: pending=%#v err=%v", pending, err)
+	}
+	modified := dm
+	modified.Content = "different content"
+	if _, _, err := service.ReceiveInbound(ctx, claims, modified); !errors.Is(err, store.ErrChannelInboxDigest) {
+		t.Fatalf("external event id reused with a new payload: err=%v", err)
+	}
 	tasks, err := database.ListTasks(ctx, instance.HostProjectID)
 	if err != nil || len(tasks) != 1 {
 		t.Fatalf("tasks=%#v err=%v", tasks, err)
