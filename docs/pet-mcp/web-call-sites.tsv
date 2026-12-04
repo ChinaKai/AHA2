@@ -55,6 +55,7 @@ web/src/api.ts	GET/see-source	/api/v1/channel-providers	1
 web/src/api.ts	GET/see-source	/api/v1/codex-accounts	1
 web/src/api.ts	DELETE	/api/v1/codex-accounts/${encodeURIComponent(id)}	1
 web/src/api.ts	POST	/api/v1/codex-accounts/${encodeURIComponent(id)}/refresh	1
+web/src/api.ts	POST	/api/v1/codex-accounts/import-json	1
 web/src/api.ts	POST	/api/v1/codex-accounts/import-local	1
 web/src/api.ts	POST	/api/v1/codex-accounts/login	1
 web/src/api.ts	POST	/api/v1/codex-accounts/login/${encodeURIComponent(id)}/callback	1

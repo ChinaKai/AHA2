@@ -568,6 +568,20 @@ export interface CodexModelOption {
   reasoning_efforts?: string[];
 }
 
+export interface CodexImportResult {
+  imported: number;
+  updated: number;
+  failed: number;
+  results: {
+    index: number;
+    email?: string;
+    account_id?: string;
+    status: "imported" | "updated" | "failed";
+    reason?: string;
+    warning?: string;
+  }[];
+}
+
 export interface CodexLogin {
   id: string;
   status: string;

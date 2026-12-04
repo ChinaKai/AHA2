@@ -1,17 +1,20 @@
 package secrets
 
 import (
+	"crypto/cipher"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
 )
 
 type FileStore struct {
-	mu     sync.RWMutex
-	path   string
-	values map[string]string
+	mu          sync.RWMutex
+	path        string
+	values      map[string]string
+	codexCipher cipher.AEAD
 }
 
 func Open(path string) (*FileStore, error) {
@@ -24,6 +27,9 @@ func Open(path string) (*FileStore, error) {
 		if err := json.Unmarshal(data, &store.values); err != nil {
 			return nil, fmt.Errorf("decode secret store: %w", err)
 		}
+		if err := store.decryptCodexCredentials(); err != nil {
+			return nil, err
+		}
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read secret store: %w", err)
 	}
@@ -33,13 +39,14 @@ func Open(path string) (*FileStore, error) {
 func (s *FileStore) PutMany(values map[string]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	next := maps.Clone(s.values)
 	for key, value := range values {
 		if key == "" || value == "" {
 			continue
 		}
-		s.values[key] = value
+		next[key] = value
 	}
-	return s.persistLocked()
+	return s.persistLocked(next)
 }
 
 func (s *FileStore) Get(key string) (string, bool) {
@@ -52,20 +59,21 @@ func (s *FileStore) Get(key string) (string, bool) {
 func (s *FileStore) DeleteMany(keys []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	next := maps.Clone(s.values)
 	changed := false
 	for _, key := range keys {
 		if key == "" {
 			continue
 		}
-		if _, ok := s.values[key]; ok {
-			delete(s.values, key)
+		if _, ok := next[key]; ok {
+			delete(next, key)
 			changed = true
 		}
 	}
 	if !changed {
 		return nil
 	}
-	return s.persistLocked()
+	return s.persistLocked(next)
 }
 
 func (s *FileStore) Resolve(names []string) map[string]string {
@@ -80,11 +88,15 @@ func (s *FileStore) Resolve(names []string) map[string]string {
 	return result
 }
 
-func (s *FileStore) persistLocked() error {
+func (s *FileStore) persistLocked(next map[string]string) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return fmt.Errorf("create secret directory: %w", err)
 	}
-	data, err := json.MarshalIndent(s.values, "", "  ")
+	disk := maps.Clone(next)
+	if err := s.encryptCodexCredentials(disk); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode secret store: %w", err)
 	}
@@ -98,5 +110,6 @@ func (s *FileStore) persistLocked() error {
 	if err := os.Rename(temp, s.path); err != nil {
 		return fmt.Errorf("replace secret store: %w", err)
 	}
-	return os.Chmod(s.path, 0o600)
+	s.values = next
+	return nil
 }

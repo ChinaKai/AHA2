@@ -67,6 +67,7 @@ type Manager struct {
 	proxyRuntime  ProxyRuntime
 
 	mu       sync.Mutex
+	importMu sync.Mutex
 	logins   map[string]*Login
 	accounts map[string]*sync.Mutex
 }
@@ -119,28 +120,41 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 	if err != nil {
 		return domain.CodexAccount{}, err
 	}
+	account, _, err := m.saveImportedAccount(ctx, metadata, data, label, proxyEnabled)
+	return account, err
+}
+
+func (m *Manager) saveImportedAccount(ctx context.Context, metadata parsedAuth, legacyData []byte, label string, proxyEnabled *bool) (domain.CodexAccount, bool, error) {
+	m.importMu.Lock()
+	defer m.importMu.Unlock()
 	items, err := m.store.ListCodexAccounts(ctx)
 	if err != nil {
-		return domain.CodexAccount{}, err
+		return domain.CodexAccount{}, false, err
 	}
 	id := ""
 	var existing *domain.CodexAccount
-	for _, item := range items {
+	for i := range items {
+		item := &items[i]
 		if metadata.AccountID != "" && item.AccountID == metadata.AccountID {
-			id = item.ID
-			existing = &item
+			existing = item
 			break
 		}
-		if metadata.Email != "" && strings.EqualFold(item.Email, metadata.Email) {
-			id = item.ID
-			existing = &item
-			break
+		if existing == nil && metadata.Email != "" && strings.EqualFold(item.Email, metadata.Email) {
+			existing = item
 		}
 	}
-	if id == "" {
-		sum := sha256.Sum256([]byte(metadata.Email + "\x00" + metadata.AccountID + "\x00" + string(data)))
+	if existing != nil {
+		id = existing.ID
+	} else {
+		seed := "codex-export\x00" + metadata.AccountID
+		if legacyData != nil {
+			seed = metadata.Email + "\x00" + metadata.AccountID + "\x00" + string(legacyData)
+		}
+		sum := sha256.Sum256([]byte(seed))
 		id = fmt.Sprintf("codex_account_%x", sum[:10])
 	}
+	unlock := m.LockAccount(id)
+	defer unlock()
 	now := time.Now().UTC()
 	account := domain.CodexAccount{
 		ID: id, Label: strings.TrimSpace(label), Email: metadata.Email, AccountID: metadata.AccountID,
@@ -159,27 +173,41 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 	if account.Label == "" {
 		account.Label = "Codex " + id[len(id)-8:]
 	}
-	for _, item := range items {
-		if item.ID == id {
-			account.CreatedAt = item.CreatedAt
-			break
+	if existing == nil {
+		for i := range items {
+			if items[i].ID == id {
+				existing = &items[i]
+				break
+			}
 		}
+	}
+	if existing != nil {
+		account.CreatedAt = existing.CreatedAt
 	}
 	if account.CreatedAt.IsZero() {
 		account.CreatedAt = now
 	}
 	normalized, _ := json.Marshal(metadata.Raw)
+	previous, hadCredential := m.secrets.Get(account.CredentialRef)
 	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {
-		return domain.CodexAccount{}, fmt.Errorf("保存 Codex 凭据失败: %w", err)
+		return domain.CodexAccount{}, false, fmt.Errorf("保存 Codex 凭据失败: %w", err)
 	}
 	if err := m.store.UpsertCodexAccount(ctx, account); err != nil {
-		_ = m.secrets.DeleteMany([]string{account.CredentialRef})
-		return domain.CodexAccount{}, err
+		if hadCredential {
+			_ = m.secrets.PutMany(map[string]string{account.CredentialRef: previous})
+		} else {
+			_ = m.secrets.DeleteMany([]string{account.CredentialRef})
+		}
+		return domain.CodexAccount{}, false, err
 	}
-	return account, nil
+	return account, existing != nil, nil
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {
+	m.importMu.Lock()
+	defer m.importMu.Unlock()
+	unlock := m.LockAccount(id)
+	defer unlock()
 	account, err := m.store.CodexAccount(ctx, id)
 	if err != nil {
 		return err
@@ -532,6 +560,10 @@ func parseAuth(data []byte) (parsedAuth, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return parsedAuth{}, fmt.Errorf("解析 Codex auth.json 失败: %w", err)
 	}
+	return parseAuthObject(raw)
+}
+
+func parseAuthObject(raw map[string]any) (parsedAuth, error) {
 	tokens, _ := raw["tokens"].(map[string]any)
 	accessToken, _ := tokens["access_token"].(string)
 	idToken, _ := tokens["id_token"].(string)

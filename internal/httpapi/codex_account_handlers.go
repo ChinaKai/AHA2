@@ -1,7 +1,12 @@
 package httpapi
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+
+	"github.com/ChinaKai/AHA2/internal/codexaccount"
 )
 
 func (s *Server) listCodexAccounts(writer http.ResponseWriter, request *http.Request) {
@@ -51,6 +56,51 @@ func (s *Server) importCodexAccount(writer http.ResponseWriter, request *http.Re
 	}
 	s.audit(request, "codex_account.import", "codex_account", account.ID, nil)
 	writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "account": account})
+}
+
+func (s *Server) importCodexAccountsJSON(writer http.ResponseWriter, request *http.Request) {
+	if s.codexAccounts == nil {
+		writeError(writer, http.StatusServiceUnavailable, "codex_account_runtime_unavailable")
+		return
+	}
+	body := http.MaxBytesReader(writer, request.Body, 2<<20)
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(writer, http.StatusRequestEntityTooLarge, "codex_import_body_too_large")
+			return
+		}
+		writeError(writer, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	var payload struct {
+		JSON  string `json:"json"`
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		writeError(writer, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	result, err := s.codexAccounts.ImportExport(request.Context(), []byte(payload.JSON), payload.Label)
+	if err != nil {
+		writeError(writer, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := make([]string, 0, result.Imported+result.Updated)
+	for _, entry := range result.Results {
+		if entry.AccountID != "" {
+			ids = append(ids, entry.AccountID)
+		}
+	}
+	s.audit(request, "codex_account.import_json", "codex_account", "", map[string]any{
+		"imported": result.Imported, "updated": result.Updated, "failed": result.Failed, "account_ids": ids,
+	})
+	writeJSON(writer, http.StatusOK, struct {
+		OK bool `json:"ok"`
+		codexaccount.ImportExportResult
+	}{OK: true, ImportExportResult: result})
 }
 
 func (s *Server) startCodexAccountLogin(writer http.ResponseWriter, request *http.Request) {

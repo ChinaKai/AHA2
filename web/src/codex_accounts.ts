@@ -2,8 +2,36 @@ import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import {t} from "./i18n.js";
-import type {CodexAccount, CodexUsageWindow} from "./types.js";
+import type {CodexAccount, CodexImportResult, CodexUsageWindow} from "./types.js";
 const refreshingAccounts = new Set<string>();
+const maxImportFileBytes = 2 * 1024 * 1024;
+const importReasons = new Set([
+  "invalid_entry", "invalid_type", "missing_id_token", "missing_access_token",
+  "missing_refresh_token", "missing_account_id", "save_failed",
+]);
+
+export function formatCodexImportSummary(result: CodexImportResult): string {
+  const failures = result.results.filter(entry => entry.status === "failed").slice(0, 3);
+  const warnings = result.results.filter(entry => entry.warning === "invalid_expired").slice(0, 3);
+  return [
+    t("codexImport.summary", {imported: result.imported, updated: result.updated, failed: result.failed}),
+    ...failures.map(({index, reason}) => t("codexImport.row", {
+      index, reason: t(importReasons.has(reason ?? "") ? `codexImport.${reason}` : "codexImport.failed"),
+    })),
+    ...warnings.map(({index}) => t("codexImport.row", {index, reason: t("codexImport.invalid_expired")})),
+  ].join(" ");
+}
+
+function codexImportError(error: unknown): string {
+  const code = (error as {code?: string} | null)?.code;
+  switch (code) {
+    case "invalid_json":
+    case "invalid_codex_export": return t("codexImport.invalidFile");
+    case "too_many_codex_accounts": return t("codexImport.tooMany");
+    case "codex_import_body_too_large": return t("codexImport.tooLarge");
+    default: return t("codexImport.failed");
+  }
+}
 
 function escapeHTML(value: unknown): string {
   return String(value ?? "")
@@ -89,7 +117,9 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
     <div class="field-help">复制链接到浏览器完成登录。跳转失败页面出现后，复制浏览器地址栏中的完整 Callback URL。</div>
     <label>Callback URL<textarea id="codex-callback-url" rows="4" placeholder="http://localhost:1455/auth/callback?code=...&state=..."></textarea></label>
     <div id="codex-login-status" class="detect-status"></div>
-    <div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="import-local-codex-account">导入本机登录</button><button type="button" id="submit-codex-callback" class="primary">添加账号</button></div>
+    <div id="codex-import-status" class="detect-status" role="status"></div>
+    <input type="file" id="codex-account-json" accept=".json,application/json" hidden>
+    <div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="import-local-codex-account">导入本机登录</button><button type="button" id="import-codex-json">${t("codexImport.chooseFile")}</button><button type="button" id="submit-codex-callback" class="primary">添加账号</button></div>
   </div></dialog>`;
 }
 
@@ -182,6 +212,45 @@ export function bindCodexAccounts(options: {
       if (button) button.classList.add("copied");
       status("授权链接已复制");
     }).catch(() => status("复制失败，请手动选择链接复制", true));
+  });
+  const importButton = document.querySelector<HTMLButtonElement>("#import-codex-json");
+  const importFile = document.querySelector<HTMLInputElement>("#codex-account-json");
+  const importStatus = document.querySelector<HTMLElement>("#codex-import-status");
+  const importDialog = document.querySelector<HTMLDialogElement>("#codex-account-dialog");
+  importButton?.addEventListener("click", () => importFile?.click());
+  importDialog?.addEventListener("close", () => {
+    if (importStatus) importStatus.textContent = "";
+  });
+  importFile?.addEventListener("change", async () => {
+    const file = importFile.files?.[0];
+    importFile.value = "";
+    if (!file || !importButton || !importStatus || importButton.disabled) return;
+    if (file.size > maxImportFileBytes) {
+      importStatus.textContent = t("codexImport.tooLarge");
+      return;
+    }
+    const label = document.querySelector<HTMLInputElement>("#codex-account-label")?.value.trim() || "";
+    importButton.disabled = true;
+    importStatus.textContent = t("codexImport.inProgress");
+    try {
+      const result = await api.importCodexAccountsJSON(await file.text(), label);
+      const summary = formatCodexImportSummary(result);
+      if (result.imported + result.updated === 0) {
+        importStatus.textContent = summary;
+        return;
+      }
+      importDialog?.close();
+      try {
+        await options.onChanged();
+        options.setMessage(result.failed ? "error" : "notice", summary);
+      } catch {
+        options.setMessage("error", `${summary} ${t("codexImport.refreshFailed")}`);
+      }
+    } catch (error) {
+      importStatus.textContent = codexImportError(error);
+    } finally {
+      importButton.disabled = false;
+    }
   });
   document.querySelector<HTMLElement>("#import-local-codex-account")?.addEventListener("click", () => {
     const button = document.querySelector<HTMLElement>("#import-local-codex-account");

@@ -5,6 +5,7 @@ import type {
   AssistantToolEvent,
   AuthStatus,
   CodexAccount,
+  CodexImportResult,
   CodexLogin,
   ChannelContact,
   ChannelConversationSummary,
@@ -706,6 +707,10 @@ class APIClient {
 
   importLocalCodexAccount(): Promise<{account: CodexAccount}> {
     return this.request("/api/v1/codex-accounts/import-local", {method: "POST", body: "{}"});
+  }
+
+  importCodexAccountsJSON(json: string, label: string): Promise<CodexImportResult> {
+    return this.request("/api/v1/codex-accounts/import-json", {method: "POST", body: JSON.stringify({json, label})});
   }
 
   startCodexLogin(proxyEnabled: boolean): Promise<{login: CodexLogin}> {

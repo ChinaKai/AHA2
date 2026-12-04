@@ -437,6 +437,7 @@ Owner 创建后公开注册自动关闭；Setup Token 只保留用于登录页�
 
 - `aha2.db`
 - `secrets.json`
+- `secrets.json.key`（保存 Codex 账号后生成，用来解密 `secrets.json` 中的 Codex 凭据。备份或迁移数据目录时需保留这两个文件。）
 - `setup-token`
 
 Secret 值不会通过 API、Web、Event 或日志返回。

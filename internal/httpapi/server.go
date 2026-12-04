@@ -487,6 +487,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/codex-accounts", s.withAuth(http.HandlerFunc(s.listCodexAccounts)))
 	mux.Handle("POST /api/v1/codex-accounts/import-local", s.withAuth(http.HandlerFunc(s.importLocalCodexAccount)))
 	mux.Handle("POST /api/v1/codex-accounts/import", s.withAuth(http.HandlerFunc(s.importCodexAccount)))
+	mux.Handle("POST /api/v1/codex-accounts/import-json", s.withAuth(http.HandlerFunc(s.importCodexAccountsJSON)))
 	mux.Handle("POST /api/v1/codex-accounts/login", s.withAuth(http.HandlerFunc(s.startCodexAccountLogin)))
 	mux.Handle("GET /api/v1/codex-accounts/login/{id}", s.withAuth(http.HandlerFunc(s.codexAccountLoginStatus)))
 	mux.Handle("POST /api/v1/codex-accounts/login/{id}/callback", s.withAuth(http.HandlerFunc(s.submitCodexAccountCallback)))
