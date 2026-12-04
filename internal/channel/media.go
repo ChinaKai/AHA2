@@ -86,37 +86,37 @@ func (s *Service) inboundAttachments(ctx context.Context, receipt domain.Channel
 
 func (s *Service) MediaCommand(ctx context.Context, claims RuntimeClaims, id, leaseID string) (domain.ChannelPluginCommand, error) {
 	if !claims.Scopes["channel.media.upload"] {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelPluginCommand{}, ErrCapabilityScope
 	}
 	command, err := s.store.ChannelCommand(ctx, claims.InstanceID, id)
 	if err != nil || command.Kind != "download_resource" {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelPluginCommand{}, ErrCapabilityScope
 	}
 	instance, err := s.store.ChannelInstance(ctx, claims.InstanceID)
 	if err != nil || (instance.Status != "ready" && instance.Status != "degraded") {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelPluginCommand{}, ErrCapabilityScope
 	}
 	receipt, err := s.store.ChannelInboxReceipt(ctx, claims.InstanceID, stringField(command.Payload, "receipt_id"))
 	if err != nil || (receipt.State != "processing" && receipt.State != "received" && command.State != "completed") {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelPluginCommand{}, ErrCapabilityScope
 	}
 	if command.State != "completed" && (command.State != "leased" || command.LeaseID != leaseID || !command.LeaseUntil.After(s.now().UTC())) {
 		return domain.ChannelPluginCommand{}, store.ErrChannelRevision
 	}
 	conversation, err := s.store.ChannelConversation(ctx, stringField(command.Payload, "conversation_id"))
 	if err != nil || conversation.InstanceID != claims.InstanceID {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelPluginCommand{}, ErrCapabilityScope
 	}
 	targetID := conversation.HostTaskID
 	if route, routeErr := s.store.ActiveChannelTaskRoute(ctx, conversation.ID); routeErr == nil {
 		targetID = route.TargetTaskID
 	}
 	if targetID != stringField(command.Payload, "task_id") {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelPluginCommand{}, ErrCapabilityScope
 	}
 	task, err := s.store.Task(ctx, targetID)
 	if err != nil || task.ReadOnly {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelPluginCommand{}, ErrCapabilityScope
 	}
 	return command, nil
 }
@@ -156,19 +156,19 @@ func (s *Service) ReceiveMediaAttachment(ctx context.Context, claims RuntimeClai
 
 func (s *Service) MediaDelivery(ctx context.Context, claims RuntimeClaims, id, leaseID string) (domain.ChannelDelivery, error) {
 	if !claims.Scopes["channel.media.read"] {
-		return domain.ChannelDelivery{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelDelivery{}, ErrCapabilityScope
 	}
 	item, err := s.store.ChannelDelivery(ctx, id)
 	if err != nil || item.InstanceID != claims.InstanceID {
-		return domain.ChannelDelivery{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelDelivery{}, ErrCapabilityScope
 	}
 	kind := stringField(item.SemanticPayload, "kind")
 	if kind != "attachment" && (kind != "agent_outreach" || len(deliveryImageAttachments(item.SemanticPayload)) == 0) {
-		return domain.ChannelDelivery{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelDelivery{}, ErrCapabilityScope
 	}
 	instance, err := s.store.ChannelInstance(ctx, claims.InstanceID)
 	if err != nil || (instance.Status != "ready" && instance.Status != "degraded") {
-		return domain.ChannelDelivery{}, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelDelivery{}, ErrCapabilityScope
 	}
 	if item.State != "leased" || item.LeaseID != leaseID || !item.LeaseUntil.After(s.now().UTC()) {
 		return domain.ChannelDelivery{}, store.ErrChannelRevision
@@ -211,11 +211,11 @@ func (s *Service) DeliveryAttachment(ctx context.Context, claims RuntimeClaims, 
 	if kind == "attachment" {
 		attachmentID = stringField(delivery.SemanticPayload, "attachment_id")
 	} else if _, ok := deliveryImageAttachment(delivery.SemanticPayload, attachmentID); !ok {
-		return domain.Attachment{}, nil, fmt.Errorf("capability_scope_denied")
+		return domain.Attachment{}, nil, ErrCapabilityScope
 	}
 	item, err := s.store.Attachment(ctx, stringField(delivery.SemanticPayload, "task_id"), attachmentID)
 	if err != nil || item.MessageID == "" {
-		return domain.Attachment{}, nil, fmt.Errorf("capability_scope_denied")
+		return domain.Attachment{}, nil, ErrCapabilityScope
 	}
 	if item.Size > MaxMediaFileBytes {
 		return domain.Attachment{}, nil, fmt.Errorf("resource_size_invalid")
@@ -234,10 +234,10 @@ func (s *Service) RecordMediaUpload(ctx context.Context, claims RuntimeClaims, i
 	}
 	if stringField(delivery.SemanticPayload, "kind") == "agent_outreach" {
 		if _, ok := deliveryImageAttachment(delivery.SemanticPayload, attachmentID); !ok || (kind != "" && kind != "image") {
-			return fmt.Errorf("capability_scope_denied")
+			return ErrCapabilityScope
 		}
 	} else if attachmentID != "" {
-		return fmt.Errorf("capability_scope_denied")
+		return ErrCapabilityScope
 	}
 	return s.store.SaveChannelMediaUpload(ctx, claims.InstanceID, id, leaseID, attachmentID, kind, key, s.now().UTC())
 }

@@ -46,6 +46,8 @@ type Service struct {
 	logger             *slog.Logger
 	now                func() time.Time
 	createMu           sync.Mutex
+	capabilityTouchMu  sync.Mutex
+	capabilityTouches  map[string]time.Time
 	runtimeWorkspaceMu sync.RWMutex
 	scopeKeyMu         sync.Mutex
 	pluginRefreshMu    sync.Mutex
@@ -59,6 +61,16 @@ type Service struct {
 	runCtx             context.Context
 	claudeNativeAuth   func(ctx context.Context, workspaceID string) (available bool, detail string)
 }
+
+var (
+	ErrCapabilityInvalid = errors.New("capability_invalid")
+	ErrCapabilityScope   = errors.New("capability_scope_denied")
+)
+
+const (
+	capabilityTouchInterval = 2 * time.Minute
+	maxCapabilityTouches    = 4096
+)
 
 type RuntimeClaims struct {
 	CapabilityID string
@@ -1411,35 +1423,69 @@ func uniqueScopes(scopes []string) []string {
 
 func (s *Service) AuthenticateCapability(ctx context.Context, raw, requiredScope string) (RuntimeClaims, error) {
 	if raw == "" {
-		return RuntimeClaims{}, fmt.Errorf("capability_invalid")
+		return RuntimeClaims{}, ErrCapabilityInvalid
 	}
 	digest := sha256.Sum256([]byte(raw))
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	item, err := s.store.ChannelCapabilityByHash(lookupCtx, hex.EncodeToString(digest[:]))
+	cancel()
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RuntimeClaims{}, err
+	}
 	now := s.now().UTC()
-	item, err := s.store.ChannelCapabilityByHash(ctx, hex.EncodeToString(digest[:]))
-	if err != nil || item.Status != "active" || !item.ExpiresAt.After(now) {
-		return RuntimeClaims{}, fmt.Errorf("capability_invalid")
+	if errors.Is(err, sql.ErrNoRows) || item.Status != "active" || !item.ExpiresAt.After(now) {
+		return RuntimeClaims{}, ErrCapabilityInvalid
 	}
 	scopes := map[string]bool{}
 	for _, scope := range item.Scopes {
 		scopes[scope] = true
 	}
 	if requiredScope != "" && !scopes[requiredScope] {
-		return RuntimeClaims{}, fmt.Errorf("capability_scope_denied")
+		return RuntimeClaims{}, ErrCapabilityScope
 	}
-	// Slide the expiry from every authenticated use. The plugin polls the
-	// runtime continuously, so a live channel never loses its capability at the
-	// original 24h boundary; an idle one still expires. Legacy rows carry no
-	// TTL and fall back to their original issued/expires span.
+	expiresAt := item.ExpiresAt
+	// Use a fraction of the original lifetime for short-lived capabilities.
 	ttl := time.Duration(item.TTLSeconds) * time.Second
 	if ttl <= 0 {
 		ttl = item.ExpiresAt.Sub(item.IssuedAt)
 	}
-	expiresAt := now.Add(ttl)
-	if expiresAt.Before(item.ExpiresAt) {
-		expiresAt = item.ExpiresAt
+	interval := min(capabilityTouchInterval, ttl/4)
+	if interval > 0 && !now.Before(item.LastUsedAt.Add(interval)) && s.reserveCapabilityTouch(item.ID, now, interval) {
+		touchCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		renewed := now.Add(ttl)
+		if renewed.Before(expiresAt) {
+			renewed = expiresAt
+		}
+		if err := s.store.TouchChannelCapability(touchCtx, item.ID, now, renewed); err == nil {
+			expiresAt = renewed
+		}
 	}
-	_ = s.store.TouchChannelCapability(ctx, item.ID, now, expiresAt)
 	return RuntimeClaims{CapabilityID: item.ID, PluginID: item.PluginID, InstanceID: item.InstanceID, Scopes: scopes, ExpiresAt: expiresAt}, nil
+}
+
+// Reserve an attempt before writing, including when the previous write failed.
+func (s *Service) reserveCapabilityTouch(id string, now time.Time, interval time.Duration) bool {
+	s.capabilityTouchMu.Lock()
+	defer s.capabilityTouchMu.Unlock()
+	if now.Before(s.capabilityTouches[id]) {
+		return false
+	}
+	if len(s.capabilityTouches) >= maxCapabilityTouches {
+		for id, next := range s.capabilityTouches {
+			if !now.Before(next) {
+				delete(s.capabilityTouches, id)
+			}
+		}
+		if len(s.capabilityTouches) >= maxCapabilityTouches {
+			return false
+		}
+	}
+	if s.capabilityTouches == nil {
+		s.capabilityTouches = make(map[string]time.Time)
+	}
+	s.capabilityTouches[id] = now.Add(interval)
+	return true
 }
 
 func (s *Service) RevokeCapabilities(ctx context.Context, instanceID string) error {
@@ -1466,14 +1512,14 @@ func (s *Service) EnqueueCommand(ctx context.Context, instanceID, kind, key stri
 
 func (s *Service) ClaimCommands(ctx context.Context, claims RuntimeClaims, limit int) ([]domain.ChannelPluginCommand, error) {
 	if !claims.Scopes["channel.command.claim"] {
-		return nil, fmt.Errorf("capability_scope_denied")
+		return nil, ErrCapabilityScope
 	}
 	return s.store.ClaimChannelCommands(ctx, claims.InstanceID, limit, s.now().UTC(), 30*time.Second)
 }
 
 func (s *Service) CommandProgress(ctx context.Context, claims RuntimeClaims, id, leaseID string, progress map[string]any) error {
 	if !claims.Scopes["channel.command.progress"] {
-		return fmt.Errorf("capability_scope_denied")
+		return ErrCapabilityScope
 	}
 	if containsSensitiveField(progress) {
 		return fmt.Errorf("invalid_envelope")
@@ -1483,7 +1529,7 @@ func (s *Service) CommandProgress(ctx context.Context, claims RuntimeClaims, id,
 
 func (s *Service) CompleteCommand(ctx context.Context, claims RuntimeClaims, id, leaseID string, success bool, result map[string]any, errorCode string) error {
 	if !claims.Scopes["channel.command.complete"] {
-		return fmt.Errorf("capability_scope_denied")
+		return ErrCapabilityScope
 	}
 	if containsSensitiveField(result) {
 		return fmt.Errorf("invalid_envelope")
@@ -1571,21 +1617,21 @@ func (s *Service) applyChannelMemberSync(ctx context.Context, command domain.Cha
 
 func (s *Service) ClaimDeliveries(ctx context.Context, claims RuntimeClaims, limit int) ([]domain.ChannelDelivery, error) {
 	if !claims.Scopes["channel.delivery.claim"] {
-		return nil, fmt.Errorf("capability_scope_denied")
+		return nil, ErrCapabilityScope
 	}
 	return s.store.ClaimChannelDeliveries(ctx, claims.InstanceID, limit, s.now().UTC(), 30*time.Second)
 }
 
 func (s *Service) AckDelivery(ctx context.Context, claims RuntimeClaims, id, leaseID, providerMessageID, providerRequestID string, providerThreadID *string) error {
 	if !claims.Scopes["channel.delivery.ack"] {
-		return fmt.Errorf("capability_scope_denied")
+		return ErrCapabilityScope
 	}
 	return s.store.AckChannelDelivery(ctx, claims.InstanceID, id, leaseID, providerMessageID, providerRequestID, providerThreadID, s.now().UTC())
 }
 
 func (s *Service) NackDelivery(ctx context.Context, claims RuntimeClaims, id, leaseID, errorCode, certainty string, retryAfter time.Duration, permanent bool, providerRequestID string) error {
 	if !claims.Scopes["channel.delivery.ack"] {
-		return fmt.Errorf("capability_scope_denied")
+		return ErrCapabilityScope
 	}
 	if certainty != "confirmed_failure" && certainty != "unknown" {
 		return fmt.Errorf("invalid_envelope")
@@ -1595,7 +1641,7 @@ func (s *Service) NackDelivery(ctx context.Context, claims RuntimeClaims, id, le
 
 func (s *Service) UpdateHealth(ctx context.Context, claims RuntimeClaims, status, errorCode string, metadata ...map[string]string) error {
 	if !claims.Scopes["channel.health.write"] {
-		return fmt.Errorf("capability_scope_denied")
+		return ErrCapabilityScope
 	}
 	switch status {
 	case "ready", "degraded", "error":
@@ -1685,7 +1731,7 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 	s.runtimeWorkspaceMu.RLock()
 	defer s.runtimeWorkspaceMu.RUnlock()
 	if !claims.Scopes["channel.inbound.write"] {
-		return domain.ChannelInboxReceipt{}, false, fmt.Errorf("capability_scope_denied")
+		return domain.ChannelInboxReceipt{}, false, ErrCapabilityScope
 	}
 	replyContext, err := normalizedInboundReplyContext(envelope.ReplyContext)
 	if err != nil {

@@ -28,10 +28,13 @@ func (s *Server) withChannelCapability(scope string, next http.Handler) http.Han
 		}
 		claims, err := s.channels.AuthenticateCapability(request.Context(), strings.TrimSpace(token), scope)
 		if err != nil {
-			if strings.Contains(err.Error(), "scope_denied") {
-				writeError(writer, http.StatusForbidden, "capability_scope_denied")
-			} else {
+			switch {
+			case errors.Is(err, channel.ErrCapabilityInvalid):
 				writeError(writer, http.StatusUnauthorized, "capability_invalid")
+			case errors.Is(err, channel.ErrCapabilityScope):
+				writeError(writer, http.StatusForbidden, "capability_scope_denied")
+			default:
+				writeChannelUnavailable(writer)
 			}
 			return
 		}
@@ -244,8 +247,10 @@ func (s *Server) channelRuntimeDeliveryNack(writer http.ResponseWriter, request 
 
 func writeChannelRuntimeError(writer http.ResponseWriter, err error) {
 	switch {
-	case strings.Contains(err.Error(), "scope_denied"):
+	case errors.Is(err, channel.ErrCapabilityScope):
 		writeError(writer, http.StatusForbidden, "capability_scope_denied")
+	case store.IsDatabaseUnavailable(err):
+		writeChannelUnavailable(writer)
 	case strings.Contains(err.Error(), "invalid_envelope"), strings.Contains(err.Error(), "sensitive"):
 		writeError(writer, http.StatusUnprocessableEntity, "invalid_envelope")
 	case errors.Is(err, store.ErrChannelGroupUnbound), errors.Is(err, store.ErrChannelGroupNotAllowed), errors.Is(err, store.ErrChannelGroupSelf):
@@ -255,4 +260,9 @@ func writeChannelRuntimeError(writer http.ResponseWriter, err error) {
 	default:
 		writeError(writer, http.StatusInternalServerError, "channel_runtime_failed")
 	}
+}
+
+func writeChannelUnavailable(writer http.ResponseWriter) {
+	writer.Header().Set("Retry-After", "1")
+	writeError(writer, http.StatusServiceUnavailable, "channel_runtime_unavailable")
 }

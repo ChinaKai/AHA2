@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -233,6 +234,25 @@ func (s *Store) PoolStats() sql.DBStats {
 		return sql.DBStats{}
 	}
 	return s.db.Stats()
+}
+
+// ErrDatabaseUnavailable identifies a failed database operation whose cause
+// must not be interpreted as absent data or rejected credentials.
+var ErrDatabaseUnavailable = errors.New("database unavailable")
+
+func IsDatabaseUnavailable(err error) bool {
+	if errors.Is(err, ErrDatabaseUnavailable) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) {
+		return true
+	}
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case 5, 6, 10, 13, 14, 15: // BUSY, LOCKED, IOERR, FULL, CANTOPEN, PROTOCOL
+			return true
+		}
+	}
+	return false
 }
 
 // IsSQLiteBusy reports whether err is a SQLite busy/locked result, including

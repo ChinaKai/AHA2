@@ -45,7 +45,11 @@ func nullableString(value string) any {
 }
 
 func (s *Store) ChannelCapabilityByHash(ctx context.Context, tokenHash string) (domain.ChannelServiceCapability, error) {
-	return scanChannelCapability(s.db.QueryRowContext(ctx, `SELECT id,plugin_id,instance_id,token_hash,token_secret_ref,scopes_json,status,issued_at,expires_at,ttl_seconds,last_used_at,revoked_at,rotated_from_id FROM channel_service_capabilities WHERE token_hash=?`, tokenHash))
+	item, err := scanChannelCapability(s.db.QueryRowContext(ctx, `SELECT id,plugin_id,instance_id,token_hash,token_secret_ref,scopes_json,status,issued_at,expires_at,ttl_seconds,last_used_at,revoked_at,rotated_from_id FROM channel_service_capabilities WHERE token_hash=?`, tokenHash))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return item, fmt.Errorf("%w: lookup channel capability: %w", ErrDatabaseUnavailable, err)
+	}
+	return item, err
 }
 
 // TouchChannelCapability records use and slides the expiry forward. A live

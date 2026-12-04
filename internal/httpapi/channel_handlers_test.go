@@ -231,3 +231,100 @@ func channelJSON(t *testing.T, client *http.Client, method, url string, payload 
 	}
 	return response
 }
+
+func TestChannelRuntimeCapabilityErrorClassification(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	path := filepath.Join(dataDir, "capability.db")
+	database, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	secretStore, err := secrets.Open(filepath.Join(dataDir, "secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := database.CreateOwner(ctx, domain.Owner{ID: "owner", Username: "owner", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertChannelPlugin(ctx, domain.ChannelPlugin{ID: "feishu", ProviderKey: "feishu", ManifestVersion: 1, ProtocolMin: 1, ProtocolMax: 1, InstallState: "installed", Enabled: true, Revision: 1}); err != nil {
+		t.Fatal(err)
+	}
+	channels := channel.New(channel.Config{Store: database, Secrets: secretStore, DataDir: dataDir})
+	instance, err := channels.CreateInstance(ctx, "owner", "feishu", "Feishu", "create-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, capability, err := channels.IssueCapability(ctx, instance.ID, []string{"channel.command.claim"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{channels: channels}
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	check := func(ctx context.Context, handler http.Handler, token string, status int, code string) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(`{"schema_version":1}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("status=%d want=%d body=%q", rec.Code, status, rec.Body.String())
+		}
+		if code != "" {
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] != code || strings.Contains(rec.Body.String(), "sqlite") || strings.Contains(rec.Body.String(), path) {
+				t.Fatalf("unexpected error response %q", rec.Body.String())
+			}
+		}
+		if status == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") == "" {
+			t.Fatal("missing Retry-After")
+		}
+	}
+	claim := server.withChannelCapability("channel.command.claim", http.HandlerFunc(server.channelRuntimeClaimCommands))
+	check(ctx, claim, "missing", http.StatusUnauthorized, "capability_invalid")
+	check(ctx, server.withChannelCapability("channel.delivery.claim", next), raw, http.StatusForbidden, "capability_scope_denied")
+	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	check(expired, claim, raw, http.StatusServiceUnavailable, "channel_runtime_unavailable")
+
+	// Holding the WAL writer leaves the auth SELECT available. Neither the
+	// failed last-used write nor its throttling may change the auth verdict.
+	writer, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	conn, err := writer.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(ctx, "ROLLBACK")
+	check(ctx, server.withChannelCapability("channel.command.claim", next), raw, http.StatusNoContent, "")
+	saved, err := database.ChannelCapabilityByHash(ctx, capability.TokenHash)
+	if err != nil || !saved.LastUsedAt.IsZero() {
+		t.Fatalf("touch under writer lock persisted=%t err=%v", !saved.LastUsedAt.IsZero(), err)
+	}
+	check(ctx, claim, raw, http.StatusServiceUnavailable, "channel_runtime_unavailable")
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, claim, raw, http.StatusOK, "")
+	saved, err = database.ChannelCapabilityByHash(ctx, capability.TokenHash)
+	if err != nil || !saved.LastUsedAt.IsZero() {
+		t.Fatalf("failed touch retried within throttle window: persisted=%t err=%v", !saved.LastUsedAt.IsZero(), err)
+	}
+	if err := channels.RevokeCapabilities(ctx, instance.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, claim, raw, http.StatusUnauthorized, "capability_invalid")
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, claim, raw, http.StatusServiceUnavailable, "channel_runtime_unavailable")
+}
