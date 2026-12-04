@@ -118,7 +118,7 @@ func TestBackendSessionUsageMigrationResumesAndRepairs(t *testing.T) {
 	first := read()
 	claude := first["claude"]
 	if claude.Counters.CacheRead != 8*claudeTurns || claude.Counters.CacheWrite != 2*claudeTurns ||
-		claude.Counters.Reasoning != claudeTurns || claude.SourceTurnSequence != int64(turn.Sequence+claudeTurns) {
+		claude.Counters.Reasoning != claudeTurns || !claude.SourceTurnSequence.Valid || claude.SourceTurnSequence.Int64 != int64(turn.Sequence+claudeTurns) {
 		t.Fatalf("Claude summary=%+v", claude)
 	}
 	if version := migrationVersionCount(t, reopened, backendSessionUsageVersion); version != 1 {
@@ -180,13 +180,19 @@ func TestBackendSessionUsageTerminalWrites(t *testing.T) {
 				}
 				for _, u := range rows {
 					if u.ID == id {
-						if u.Total != total || u.Status != status || u.SourceTurnSequence != int64(sequence) {
+						if u.Total != total || u.Status != status || u.SourceTurnSequence.Int64 != int64(sequence) {
 							t.Fatalf("summary=%+v, want %s %v at %d", u, status, total, sequence)
 						}
 						return
 					}
 				}
 				t.Fatalf("missing %s in %+v", id, rows)
+			}
+			if err := db.FinishTurn(ctx, first, domain.TurnRunning, session, true); err == nil {
+				t.Fatal("a duplicate settlement unexpectedly won the status transition")
+			}
+			if err := db.FinishTurn(ctx, first, domain.TurnSucceeded, session, true); err == nil {
+				t.Fatal("a terminal turn unexpectedly replaced the provider session")
 			}
 			assertUsage(session.ID, "active", tc.firstTotal, first.Sequence)
 			second := first

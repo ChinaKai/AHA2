@@ -1331,7 +1331,11 @@ func TestContextMetricsAggregateSessionHistory(t *testing.T) {
 			CreatedAt:        now, LastUsedAt: now,
 		},
 	}
-	metrics := contextMetrics(turn, sessions, domain.Workspace{Transport: "ssh"}, []domain.Turn{turn})
+	summaries := []store.SessionUsage{
+		{BackendSession: sessions[0], Counters: domain.TokenUsage{Input: 100, CachedInput: 80, Output: 10}, Total: 110},
+		{BackendSession: sessions[1], Counters: domain.TokenUsage{Input: 150, CachedInput: 120, Output: 20, Reasoning: 5}, Total: 170},
+	}
+	metrics := contextMetrics(turn, summaries, activeContextSession(summaries))
 	for key, want := range map[string]float64{
 		"total_tokens": 280, "history_tokens": 110, "current_total_tokens": 170,
 		"input_tokens": 250, "cached_input_tokens": 200, "output_tokens": 30,
@@ -1360,29 +1364,13 @@ func TestContextMetricsAggregateSessionHistory(t *testing.T) {
 		t.Fatalf("claude cached = %v", got)
 	}
 	turn.Status = domain.TurnSucceeded
-	sessions[1].Status = "reset"
-	metrics = contextMetrics(turn, sessions, domain.Workspace{Transport: "ssh"}, []domain.Turn{turn})
+	summaries[1].Status = "reset"
+	metrics = contextMetrics(turn, summaries, activeContextSession(summaries))
 	if got := usageNumber(metrics, "context_tokens"); got != 0 || metrics["session_active"] != false {
 		t.Fatalf("reset session retained active context: %#v", metrics)
 	}
 	if got := usageNumber(metrics, "total_tokens"); got != 280 {
 		t.Fatalf("reset history total = %v, want 280; metrics=%#v", got, metrics)
-	}
-}
-
-func TestLatestTurnForAgentUsesTaskHistory(t *testing.T) {
-	t.Parallel()
-	turns := []domain.Turn{
-		{ID: "sub-old", AgentID: "sub-001", Sequence: 2},
-		{ID: "main-new", AgentID: "main", Sequence: 3},
-		{ID: "sub-latest", AgentID: "sub-001", Sequence: 4},
-		{ID: "main-latest", AgentID: "main", Sequence: 5},
-	}
-	if got := latestTurnForAgent(turns, "sub-001"); got.ID != "sub-latest" {
-		t.Fatalf("latest sub-agent turn = %#v", got)
-	}
-	if got := latestTurnForAgent(turns, "main"); got.ID != "main-latest" {
-		t.Fatalf("latest main turn = %#v", got)
 	}
 }
 

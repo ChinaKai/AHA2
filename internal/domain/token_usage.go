@@ -7,23 +7,15 @@ import "encoding/json"
 // positive value, as in the original context metrics.
 type TokenUsage struct {
 	Input, CachedInput, CacheRead, CacheWrite, Output, Reasoning, ReportedTotal float64
-	Fields                                                                      int64
 }
 
 func ReadTokenUsage(usage map[string]any) TokenUsage {
-	var result TokenUsage
-	for key, counter := range map[string]*float64{
-		"input_tokens": &result.Input, "cached_input_tokens": &result.CachedInput,
-		"cache_read_input_tokens": &result.CacheRead, "cache_creation_input_tokens": &result.CacheWrite,
-		"output_tokens": &result.Output, "reasoning_output_tokens": &result.Reasoning,
-	} {
-		if _, ok := usage[key]; ok {
-			result.Fields++
-			*counter = UsageNumber(usage, key)
-		}
+	return TokenUsage{
+		Input: UsageNumber(usage, "input_tokens"), CachedInput: UsageNumber(usage, "cached_input_tokens"),
+		CacheRead: UsageNumber(usage, "cache_read_input_tokens"), CacheWrite: UsageNumber(usage, "cache_creation_input_tokens"),
+		Output: UsageNumber(usage, "output_tokens"), Reasoning: UsageNumber(usage, "reasoning_output_tokens"),
+		ReportedTotal: UsageNumber(usage, "total_tokens"),
 	}
-	result.ReportedTotal = UsageNumber(usage, "total_tokens")
-	return result
 }
 
 func (u *TokenUsage) Add(other TokenUsage) {
@@ -43,7 +35,6 @@ func (u *TokenUsage) adjust(other TokenUsage, direction int64) {
 	u.Output += other.Output * scale
 	u.Reasoning += other.Reasoning * scale
 	u.ReportedTotal += other.ReportedTotal * scale
-	u.Fields += other.Fields * direction
 }
 
 func (u TokenUsage) CacheReadTokens() float64 {

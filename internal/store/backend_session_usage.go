@@ -31,9 +31,7 @@ CREATE TABLE IF NOT EXISTS backend_session_usage (
 	reasoning_tokens REAL NOT NULL,
 	reported_total_tokens REAL NOT NULL,
 	total_tokens REAL NOT NULL,
-	token_fields INTEGER NOT NULL CHECK(token_fields>=0),
-	has_usage INTEGER NOT NULL CHECK(has_usage IN (0,1)),
-	source_turn_sequence INTEGER NOT NULL,
+	source_turn_sequence INTEGER,
 	updated_at TEXT NOT NULL CHECK(updated_at<>''),
 	backfill_cursor INTEGER,
 	PRIMARY KEY(task_id,agent_id,backend_session_id)
@@ -46,15 +44,14 @@ type SessionUsage struct {
 	domain.BackendSession
 	Counters           domain.TokenUsage
 	Total              float64
-	HasUsage           bool
-	SourceTurnSequence int64
+	SourceTurnSequence sql.NullInt64
 
 	updatedAt string
 	cursor    sql.NullInt64
 }
 
 const sessionUsageColumns = `u.input_tokens,u.cached_input_tokens,u.cache_read_input_tokens,u.cache_write_tokens,
-	u.output_tokens,u.reasoning_tokens,u.reported_total_tokens,u.total_tokens,u.token_fields,u.has_usage,
+	u.output_tokens,u.reasoning_tokens,u.reported_total_tokens,u.total_tokens,
 	u.source_turn_sequence,u.updated_at,u.backfill_cursor`
 
 const sessionUsageJoin = ` FROM backend_sessions b LEFT JOIN backend_session_usage u
@@ -71,27 +68,24 @@ func scanSessionUsage(scanner interface{ Scan(...any) error }) (SessionUsage, er
 	var createdAt, lastUsedAt string
 	var updatedAt sql.NullString
 	var input, cached, read, write, output, reasoning, reported, total sql.NullFloat64
-	var fields, source sql.NullInt64
-	var present sql.NullBool
 	err := scanner.Scan(
 		&result.ID, &result.TaskID, &result.AgentID, &result.WorkspaceID, &result.Backend, &result.ModelID,
 		&result.EnvGroupRevision, &result.CodexAccountID, &result.IdentityContext, &result.ProviderSession,
 		&result.Status, &result.ContextUsageJSON, &createdAt, &lastUsedAt,
-		&input, &cached, &read, &write, &output, &reasoning, &reported, &total, &fields, &present, &source, &updatedAt, &result.cursor,
+		&input, &cached, &read, &write, &output, &reasoning, &reported, &total, &result.SourceTurnSequence, &updatedAt, &result.cursor,
 	)
 	result.CreatedAt, result.LastUsedAt = parseTime(createdAt), parseTime(lastUsedAt)
 	result.Counters = domain.TokenUsage{
 		Input: input.Float64, CachedInput: cached.Float64, CacheRead: read.Float64, CacheWrite: write.Float64,
-		Output: output.Float64, Reasoning: reasoning.Float64, ReportedTotal: reported.Float64, Fields: fields.Int64,
+		Output: output.Float64, Reasoning: reasoning.Float64, ReportedTotal: reported.Float64,
 	}
-	result.Total, result.HasUsage = total.Float64, present.Bool
-	result.SourceTurnSequence, result.updatedAt = source.Int64, updatedAt.String
+	result.Total, result.updatedAt = total.Float64, updatedAt.String
 	return result, err
 }
 
 func (u SessionUsage) valid() bool {
 	return !parseTime(u.updatedAt).IsZero() && u.Total == u.Counters.Total(u.Backend) &&
-		u.SourceTurnSequence >= 0 && (!u.cursor.Valid || u.Backend == "claude" && u.cursor.Int64 >= u.SourceTurnSequence)
+		(!u.cursor.Valid || u.Backend == "claude" && (!u.SourceTurnSequence.Valid || u.cursor.Int64 >= u.SourceTurnSequence.Int64))
 }
 
 func (u SessionUsage) ready() bool {
@@ -102,19 +96,18 @@ func saveSessionUsage(ctx context.Context, tx *sql.Tx, u SessionUsage) error {
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO backend_session_usage(task_id,agent_id,backend_session_id,input_tokens,cached_input_tokens,
 			cache_read_input_tokens,cache_write_tokens,output_tokens,reasoning_tokens,reported_total_tokens,
-			total_tokens,token_fields,has_usage,source_turn_sequence,updated_at,backfill_cursor)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			total_tokens,source_turn_sequence,updated_at,backfill_cursor)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(task_id,agent_id,backend_session_id) DO UPDATE SET
 			input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,
 			cache_read_input_tokens=excluded.cache_read_input_tokens,cache_write_tokens=excluded.cache_write_tokens,
 			output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,
 			reported_total_tokens=excluded.reported_total_tokens,total_tokens=excluded.total_tokens,
-			token_fields=excluded.token_fields,has_usage=excluded.has_usage,
 			source_turn_sequence=excluded.source_turn_sequence,updated_at=excluded.updated_at,
 			backfill_cursor=excluded.backfill_cursor`,
 		u.TaskID, u.AgentID, u.ID, u.Counters.Input, u.Counters.CachedInput, u.Counters.CacheRead, u.Counters.CacheWrite,
-		u.Counters.Output, u.Counters.Reasoning, u.Counters.ReportedTotal, u.Counters.Total(u.Backend), u.Counters.Fields,
-		u.HasUsage, u.SourceTurnSequence, timeString(time.Now()), u.cursor)
+		u.Counters.Output, u.Counters.Reasoning, u.Counters.ReportedTotal, u.Counters.Total(u.Backend),
+		u.SourceTurnSequence, timeString(time.Now()), u.cursor)
 	return err
 }
 
@@ -125,7 +118,7 @@ const selectSessionUsageTurns = `SELECT sequence,usage_json FROM turns INDEXED B
 // transaction. The accumulator and its cursor commit together.
 func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (bool, error) {
 	if !u.valid() || !u.cursor.Valid {
-		u.SourceTurnSequence, u.Counters = 0, domain.TokenUsage{}
+		u.SourceTurnSequence, u.Counters = sql.NullInt64{}, domain.TokenUsage{}
 		u.cursor = sql.NullInt64{}
 	}
 	if u.Backend != "claude" {
@@ -142,11 +135,16 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 		if len(snapshot) == 0 {
 			snapshot = decodeJSON(raw, map[string]any{})
 		}
-		u.Counters, u.HasUsage = domain.ReadTokenUsage(snapshot), len(snapshot) > 0
+		u.Counters = domain.ReadTokenUsage(snapshot)
 		return true, saveSessionUsage(ctx, tx, u)
 	}
-	rows, err := tx.QueryContext(ctx, selectSessionUsageTurns+` AND sequence>? ORDER BY sequence LIMIT ?`,
-		u.TaskID, u.AgentID, u.ID, u.cursor.Int64, backendSessionUsageBatch)
+	query := selectSessionUsageTurns
+	args := []any{u.TaskID, u.AgentID, u.ID}
+	if u.cursor.Valid {
+		query += ` AND sequence>?`
+		args = append(args, u.cursor.Int64)
+	}
+	rows, err := tx.QueryContext(ctx, query+` ORDER BY sequence LIMIT ?`, append(args, backendSessionUsageBatch)...)
 	if err != nil {
 		return false, err
 	}
@@ -163,11 +161,10 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	u.HasUsage = u.Counters.Fields > 0
-	u.cursor = sql.NullInt64{Int64: u.SourceTurnSequence, Valid: count == backendSessionUsageBatch}
-	if u.SourceTurnSequence == 0 && !u.cursor.Valid {
+	u.cursor = sql.NullInt64{Int64: u.SourceTurnSequence.Int64, Valid: count == backendSessionUsageBatch}
+	if !u.SourceTurnSequence.Valid && !u.cursor.Valid {
 		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
-		u.Counters, u.HasUsage = domain.ReadTokenUsage(snapshot), len(snapshot) > 0
+		u.Counters = domain.ReadTokenUsage(snapshot)
 	}
 	return !u.cursor.Valid, saveSessionUsage(ctx, tx, u)
 }
@@ -201,7 +198,7 @@ func updateSessionUsage(ctx context.Context, tx *sql.Tx, taskID, agentID, sessio
 		_, err := rebuildSessionUsagePage(ctx, tx, u)
 		return err
 	}
-	if u.SourceTurnSequence == 0 {
+	if !u.SourceTurnSequence.Valid {
 		// There is no sum yet. The row may be displaying a legacy snapshot.
 		u.Counters = domain.TokenUsage{}
 	}
@@ -209,23 +206,24 @@ func updateSessionUsage(ctx context.Context, tx *sql.Tx, taskID, agentID, sessio
 	u.Counters.Add(claudeTurnCounters(current))
 	switch {
 	case len(current) > 0:
-		u.SourceTurnSequence = max(u.SourceTurnSequence, int64(sequence))
-	case len(previous) > 0 && u.SourceTurnSequence == int64(sequence):
-		limit := u.SourceTurnSequence
+		if !u.SourceTurnSequence.Valid || int64(sequence) > u.SourceTurnSequence.Int64 {
+			u.SourceTurnSequence = sql.NullInt64{Int64: int64(sequence), Valid: true}
+		}
+	case len(previous) > 0 && u.SourceTurnSequence.Valid && u.SourceTurnSequence.Int64 == int64(sequence):
+		limit := u.SourceTurnSequence.Int64
 		if u.cursor.Valid {
 			limit = u.cursor.Int64
 		}
-		u.SourceTurnSequence = 0
+		u.SourceTurnSequence = sql.NullInt64{}
 		err := tx.QueryRowContext(ctx, selectSessionUsageTurns+` AND sequence<=? ORDER BY sequence DESC LIMIT 1`,
 			u.TaskID, u.AgentID, u.ID, limit).Scan(&u.SourceTurnSequence, new(string))
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 	}
-	u.HasUsage = u.Counters.Fields > 0
-	if u.SourceTurnSequence == 0 && !u.cursor.Valid {
+	if !u.SourceTurnSequence.Valid && !u.cursor.Valid {
 		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
-		u.Counters, u.HasUsage = domain.ReadTokenUsage(snapshot), len(snapshot) > 0
+		u.Counters = domain.ReadTokenUsage(snapshot)
 	}
 	return saveSessionUsage(ctx, tx, u)
 }
@@ -263,24 +261,25 @@ func (s *Store) repairSessionUsagePage(ctx context.Context, taskID, agentID, ses
 }
 
 func (s *Store) ListSessionUsageForAgent(ctx context.Context, taskID, agentID string) ([]SessionUsage, error) {
-	result, err := s.listSessionUsageForAgent(ctx, taskID, agentID)
-	if err != nil {
-		return nil, err
-	}
-	repaired := false
-	for _, u := range result {
-		if u.ready() {
-			continue
-		}
-		if err := s.repairSessionUsage(ctx, taskID, agentID, u.ID); err != nil {
+	for {
+		result, err := s.listSessionUsageForAgent(ctx, taskID, agentID)
+		if err != nil {
 			return nil, err
 		}
-		repaired = true
+		repaired := false
+		for _, u := range result {
+			if u.ready() {
+				continue
+			}
+			if err := s.repairSessionUsage(ctx, taskID, agentID, u.ID); err != nil {
+				return nil, err
+			}
+			repaired = true
+		}
+		if !repaired {
+			return result, nil
+		}
 	}
-	if repaired {
-		return s.listSessionUsageForAgent(ctx, taskID, agentID)
-	}
-	return result, nil
 }
 
 func (s *Store) listSessionUsageForAgent(ctx context.Context, taskID, agentID string) ([]SessionUsage, error) {

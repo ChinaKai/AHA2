@@ -865,13 +865,16 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 	applyRoundTiming(&round, now)
 	applyTurnTimings(turns, now)
 	s.applyTurnContextUsage(ctx, turns)
-	agentTurns, err := s.store.ListTurns(ctx, taskID)
-	if err != nil {
+	latest, err := s.store.LatestTurnForAgent(ctx, taskID, agentID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	s.applyTurnContextUsage(ctx, agentTurns)
-	latest := latestTurnForAgent(agentTurns, agentID)
-	sessions, err := s.store.ListBackendSessionsForAgent(ctx, taskID, agentID)
+	if latest.ID != "" {
+		latestTurns := []domain.Turn{latest}
+		s.applyTurnContextUsage(ctx, latestTurns)
+		latest = latestTurns[0]
+	}
+	sessions, err := s.store.ListSessionUsageForAgent(ctx, taskID, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -890,10 +893,11 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 	if latest.ContextWindow <= 0 {
 		latest.ContextWindow = s.displayContextWindow(ctx, latest, workspace)
 	}
-	metrics := contextMetrics(latest, sessions, workspace, agentTurns)
-	if active, ok := activeBackendSession(sessions); ok {
+	active := activeContextSession(sessions)
+	metrics := contextMetrics(latest, sessions, active)
+	if active.ID != "" {
 		size, exists := backendSessionArtifactSize(
-			ctx, active, workspace, taskRuntimeWorkDir(task, workspace),
+			ctx, active.BackendSession, workspace, taskRuntimeWorkDir(task, workspace),
 		)
 		metrics["session_size_bytes"] = size
 		metrics["session_exists"] = exists
@@ -1030,70 +1034,60 @@ func claudeEndpointFrom(environment map[string]string) string {
 	return endpoint
 }
 
-func latestTurnForAgent(turns []domain.Turn, agentID string) domain.Turn {
-	var latest domain.Turn
-	for _, turn := range turns {
-		if turn.AgentID == agentID && (latest.ID == "" || turn.Sequence > latest.Sequence) {
-			latest = turn
+func activeContextSession(sessions []store.SessionUsage) store.SessionUsage {
+	for i := len(sessions) - 1; i >= 0; i-- {
+		if sessions[i].Status == "active" {
+			return sessions[i]
 		}
 	}
-	return latest
+	return store.SessionUsage{}
 }
 
-func contextMetrics(
-	turn domain.Turn,
-	sessions []domain.BackendSession,
-	workspace domain.Workspace,
-	turns []domain.Turn,
-) map[string]any {
-	backend := ""
-	var active domain.BackendSession
-	var latestSession domain.BackendSession
+func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active store.SessionUsage) map[string]any {
+	var inputTokens, cachedTokens, outputTokens, reasoningTokens, currentTotal, historyTotal float64
+	turnSessionFound := false
 	for _, session := range sessions {
-		latestSession = session
-		if session.Status == "active" {
-			active = session
-			backend = session.Backend
-		}
-	}
-	inputTokens := float64(0)
-	cachedTokens := float64(0)
-	outputTokens := float64(0)
-	reasoningTokens := float64(0)
-	currentTotal := float64(0)
-	historyTotal := float64(0)
-	currentIncluded := false
-	for _, session := range sessions {
-		var usage map[string]any
-		_ = json.Unmarshal([]byte(session.ContextUsageJSON), &usage)
-		sessionTurns := make([]domain.Turn, 0)
-		for _, candidate := range turns {
-			if candidate.BackendSessionID == session.ID && len(candidate.Usage) > 0 {
-				sessionTurns = append(sessionTurns, candidate)
+		counters, total := session.Counters, session.Total
+		isTurnSession := session.ID == turn.BackendSessionID
+		turnSessionFound = turnSessionFound || isTurnSession
+		if isTurnSession && !turn.Status.Terminal() && (!session.SourceTurnSequence.Valid || int64(turn.Sequence) > session.SourceTurnSequence.Int64) && len(turn.Usage) > 0 {
+			// The latest running turn has provisional usage. Overlay it in
+			// the response only, and keep the committed summary authoritative
+			// if this turn settled between the two reads.
+			live := domain.ReadTokenUsage(turn.Usage)
+			if session.Backend == "claude" {
+				if !session.SourceTurnSequence.Valid {
+					counters = domain.TokenUsage{}
+				}
+				counters.Add(live)
+				total = counters.Total(session.Backend)
+			} else {
+				var snapshot map[string]any
+				_ = json.Unmarshal([]byte(session.ContextUsageJSON), &snapshot)
+				if len(snapshot) == 0 {
+					counters, total = live, live.Total(session.Backend)
+				}
 			}
 		}
-		usage = backendSessionUsage(session.Backend, sessionTurns, usage)
-		isCurrent := active.ID != "" && session.ID == active.ID
-		if isCurrent && session.ID == turn.BackendSessionID && len(usage) > 0 {
-			currentIncluded = true
-		}
-		total := usageTotalTokens(usage, session.Backend)
-		if isCurrent {
+		if session.ID == active.ID {
 			currentTotal = total
 		} else {
 			historyTotal += total
 		}
-		inputTokens += usageNumber(usage, "input_tokens")
-		cachedTokens += usageCachedTokens(usage)
-		outputTokens += usageNumber(usage, "output_tokens")
-		reasoningTokens += usageNumber(usage, "reasoning_output_tokens")
+		inputTokens += counters.Input
+		cachedTokens += counters.CacheReadTokens() + counters.CacheWrite
+		outputTokens += counters.Output
+		reasoningTokens += counters.Reasoning
 	}
-	if !currentIncluded && len(turn.Usage) > 0 && (active.ID != "" || len(sessions) == 0) {
-		currentTotal = usageTotalTokens(turn.Usage, backend)
-		inputTokens += usageNumber(turn.Usage, "input_tokens")
-		cachedTokens += usageCachedTokens(turn.Usage)
-		outputTokens += usageNumber(turn.Usage, "output_tokens")
-		reasoningTokens += usageNumber(turn.Usage, "reasoning_output_tokens")
+	// The most recent turn can report usage before a provider session exists.
+	// Keep the existing last-turn display in this case.
+	if !turnSessionFound && len(turn.Usage) > 0 && (active.ID != "" || len(sessions) == 0) {
+		counters := domain.ReadTokenUsage(turn.Usage)
+		currentTotal += counters.Total(active.Backend)
+		inputTokens += counters.Input
+		cachedTokens += counters.CacheReadTokens() + counters.CacheWrite
+		outputTokens += counters.Output
+		reasoningTokens += counters.Reasoning
 	}
 	contextTokens := usageNumber(turn.Usage, "context_tokens")
 	contextPercent := turnContextPercent(turn)
@@ -1102,8 +1096,8 @@ func contextMetrics(
 		contextPercent = 0
 	}
 	sessionStatus := active.Status
-	if sessionStatus == "" {
-		sessionStatus = latestSession.Status
+	if sessionStatus == "" && len(sessions) > 0 {
+		sessionStatus = sessions[len(sessions)-1].Status
 	}
 	return map[string]any{
 		"total_tokens":            historyTotal + currentTotal,
@@ -1125,15 +1119,6 @@ func contextMetrics(
 		"session_status":          sessionStatus,
 		"session_count":           len(sessions),
 	}
-}
-
-func activeBackendSession(sessions []domain.BackendSession) (domain.BackendSession, bool) {
-	for _, session := range sessions {
-		if session.Status == "active" {
-			return session, true
-		}
-	}
-	return domain.BackendSession{}, false
 }
 
 func cloneUsage(usage map[string]any) map[string]any {
@@ -1159,14 +1144,6 @@ func usageTotalTokens(usage map[string]any, backend string) float64 {
 		total += cacheRead
 	}
 	return total
-}
-
-func usageCachedTokens(usage map[string]any) float64 {
-	cacheRead := usageNumber(usage, "cached_input_tokens")
-	if cacheRead <= 0 {
-		cacheRead = usageNumber(usage, "cache_read_input_tokens")
-	}
-	return cacheRead + usageNumber(usage, "cache_creation_input_tokens")
 }
 
 func applyRoundTiming(round *domain.TaskRound, now time.Time) {
@@ -1413,19 +1390,7 @@ func contextTokensForUsage(backend string, current map[string]any) float64 {
 }
 
 func usageNumber(usage map[string]any, key string) float64 {
-	switch value := usage[key].(type) {
-	case float64:
-		return value
-	case int:
-		return float64(value)
-	case int64:
-		return float64(value)
-	case json.Number:
-		result, _ := value.Float64()
-		return result
-	default:
-		return 0
-	}
+	return domain.UsageNumber(usage, key)
 }
 
 func (s *Server) submitMessage(writer http.ResponseWriter, request *http.Request) {

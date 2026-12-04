@@ -1078,6 +1078,9 @@ func (s *Store) FinishTurn(ctx context.Context, item domain.Turn, from domain.Tu
 	if !item.Status.Terminal() {
 		return fmt.Errorf("finish turn requires a terminal status")
 	}
+	if from.Terminal() {
+		return fmt.Errorf("turn is already terminal")
+	}
 	return s.finishTurn(ctx, item, from, &session, supersede)
 }
 
