@@ -4422,7 +4422,13 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetWorkFingerprint(ctx); err != nil {
 		return err
 	}
-	return s.migrateSyncHistoryChanges(ctx)
+	if err := s.migrateSyncHistoryChanges(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateBackendSessionUsage(ctx); err != nil {
+		return fmt.Errorf("apply schema v174 backend session usage: %w", err)
+	}
+	return nil
 }
 
 // migrateLegacyPetOptIn runs even when v159 is already recorded. Older

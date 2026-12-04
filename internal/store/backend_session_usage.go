@@ -1,0 +1,302 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+)
+
+const backendSessionUsageVersion = 174
+const backendSessionUsageBatch = 256
+
+// Only terminal rows with an actual usage object belong in the summary. Keep
+// the same predicate in the partial index and the projected usage queries.
+const sessionUsageTurn = `backend_session_id<>'' AND status IN ('succeeded','failed','interrupted','blocked')
+	AND CASE WHEN json_valid(usage_json) THEN json_type(usage_json)='object' AND json(usage_json)<>'{}' ELSE 0 END`
+
+const backendSessionUsageSchema = `
+CREATE TABLE IF NOT EXISTS backend_session_usage (
+	task_id TEXT NOT NULL,
+	agent_id TEXT NOT NULL,
+	backend_session_id TEXT NOT NULL REFERENCES backend_sessions(id) ON DELETE CASCADE,
+	input_tokens REAL NOT NULL,
+	cached_input_tokens REAL NOT NULL,
+	cache_read_input_tokens REAL NOT NULL,
+	cache_write_tokens REAL NOT NULL,
+	output_tokens REAL NOT NULL,
+	reasoning_tokens REAL NOT NULL,
+	reported_total_tokens REAL NOT NULL,
+	total_tokens REAL NOT NULL,
+	token_fields INTEGER NOT NULL CHECK(token_fields>=0),
+	has_usage INTEGER NOT NULL CHECK(has_usage IN (0,1)),
+	source_turn_sequence INTEGER NOT NULL,
+	updated_at TEXT NOT NULL CHECK(updated_at<>''),
+	backfill_cursor INTEGER,
+	PRIMARY KEY(task_id,agent_id,backend_session_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_backend_session_usage_session ON backend_session_usage(backend_session_id);
+CREATE INDEX IF NOT EXISTS idx_turns_session_usage ON turns(task_id,agent_id,backend_session_id,sequence,usage_json)
+	WHERE ` + sessionUsageTurn
+
+type SessionUsage struct {
+	domain.BackendSession
+	Counters           domain.TokenUsage
+	Total              float64
+	HasUsage           bool
+	SourceTurnSequence int64
+
+	updatedAt string
+	cursor    sql.NullInt64
+}
+
+const sessionUsageColumns = `u.input_tokens,u.cached_input_tokens,u.cache_read_input_tokens,u.cache_write_tokens,
+	u.output_tokens,u.reasoning_tokens,u.reported_total_tokens,u.total_tokens,u.token_fields,u.has_usage,
+	u.source_turn_sequence,u.updated_at,u.backfill_cursor`
+
+const sessionUsageJoin = ` FROM backend_sessions b LEFT JOIN backend_session_usage u
+	ON u.task_id=b.task_id AND u.agent_id=b.agent_id AND u.backend_session_id=b.id`
+
+// Keep the parent metadata and summary in a single SQLite snapshot. Session
+// status lives only on backend_sessions, so resets never copy or erase totals.
+const sessionUsageSelect = `SELECT b.id,b.task_id,b.agent_id,b.workspace_id,b.backend,b.model_id,b.env_group_revision,
+	b.codex_account_id,b.identity_context,b.provider_session_id,b.status,b.context_usage_json,b.created_at,b.last_used_at,
+	` + sessionUsageColumns + sessionUsageJoin
+
+func scanSessionUsage(scanner interface{ Scan(...any) error }) (SessionUsage, error) {
+	var result SessionUsage
+	var createdAt, lastUsedAt string
+	var updatedAt sql.NullString
+	var input, cached, read, write, output, reasoning, reported, total sql.NullFloat64
+	var fields, source sql.NullInt64
+	var present sql.NullBool
+	err := scanner.Scan(
+		&result.ID, &result.TaskID, &result.AgentID, &result.WorkspaceID, &result.Backend, &result.ModelID,
+		&result.EnvGroupRevision, &result.CodexAccountID, &result.IdentityContext, &result.ProviderSession,
+		&result.Status, &result.ContextUsageJSON, &createdAt, &lastUsedAt,
+		&input, &cached, &read, &write, &output, &reasoning, &reported, &total, &fields, &present, &source, &updatedAt, &result.cursor,
+	)
+	result.CreatedAt, result.LastUsedAt = parseTime(createdAt), parseTime(lastUsedAt)
+	result.Counters = domain.TokenUsage{
+		Input: input.Float64, CachedInput: cached.Float64, CacheRead: read.Float64, CacheWrite: write.Float64,
+		Output: output.Float64, Reasoning: reasoning.Float64, ReportedTotal: reported.Float64, Fields: fields.Int64,
+	}
+	result.Total, result.HasUsage = total.Float64, present.Bool
+	result.SourceTurnSequence, result.updatedAt = source.Int64, updatedAt.String
+	return result, err
+}
+
+func (u SessionUsage) valid() bool {
+	return !parseTime(u.updatedAt).IsZero() && u.Total == u.Counters.Total(u.Backend) &&
+		u.SourceTurnSequence >= 0 && (!u.cursor.Valid || u.Backend == "claude" && u.cursor.Int64 == u.SourceTurnSequence)
+}
+
+func (u SessionUsage) ready() bool {
+	return u.valid() && !u.cursor.Valid
+}
+
+func saveSessionUsage(ctx context.Context, tx *sql.Tx, u SessionUsage) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO backend_session_usage(task_id,agent_id,backend_session_id,input_tokens,cached_input_tokens,
+			cache_read_input_tokens,cache_write_tokens,output_tokens,reasoning_tokens,reported_total_tokens,
+			total_tokens,token_fields,has_usage,source_turn_sequence,updated_at,backfill_cursor)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(task_id,agent_id,backend_session_id) DO UPDATE SET
+			input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,
+			cache_read_input_tokens=excluded.cache_read_input_tokens,cache_write_tokens=excluded.cache_write_tokens,
+			output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,
+			reported_total_tokens=excluded.reported_total_tokens,total_tokens=excluded.total_tokens,
+			token_fields=excluded.token_fields,has_usage=excluded.has_usage,
+			source_turn_sequence=excluded.source_turn_sequence,updated_at=excluded.updated_at,
+			backfill_cursor=excluded.backfill_cursor`,
+		u.TaskID, u.AgentID, u.ID, u.Counters.Input, u.Counters.CachedInput, u.Counters.CacheRead, u.Counters.CacheWrite,
+		u.Counters.Output, u.Counters.Reasoning, u.Counters.ReportedTotal, u.Counters.Total(u.Backend), u.Counters.Fields,
+		u.HasUsage, u.SourceTurnSequence, timeString(time.Now()), u.cursor)
+	return err
+}
+
+const selectSessionUsageTurns = `SELECT sequence,usage_json FROM turns INDEXED BY idx_turns_session_usage
+	WHERE task_id=? AND agent_id=? AND backend_session_id=? AND ` + sessionUsageTurn
+
+// rebuildSessionUsagePage processes one indexed page in the caller's write
+// transaction. The accumulator and its cursor commit together.
+func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (bool, error) {
+	if !u.valid() || !u.cursor.Valid {
+		u.SourceTurnSequence, u.Counters = 0, domain.TokenUsage{}
+		u.cursor = sql.NullInt64{}
+	}
+	if u.Backend != "claude" {
+		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
+		// Codex turn usage may be a baseline-relative delta. The provider's
+		// session snapshot is absolute. DSH context likewise uses the last
+		// reported total, including its explicit total_tokens when available.
+		var raw string
+		err := tx.QueryRowContext(ctx, selectSessionUsageTurns+` ORDER BY sequence DESC LIMIT 1`,
+			u.TaskID, u.AgentID, u.ID).Scan(&u.SourceTurnSequence, &raw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		if len(snapshot) == 0 {
+			snapshot = decodeJSON(raw, map[string]any{})
+		}
+		u.Counters, u.HasUsage = domain.ReadTokenUsage(snapshot), len(snapshot) > 0
+		return true, saveSessionUsage(ctx, tx, u)
+	}
+	rows, err := tx.QueryContext(ctx, selectSessionUsageTurns+` AND sequence>? ORDER BY sequence LIMIT ?`,
+		u.TaskID, u.AgentID, u.ID, u.SourceTurnSequence, backendSessionUsageBatch)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&u.SourceTurnSequence, &raw); err != nil {
+			return false, err
+		}
+		u.addClaudeTurn(decodeJSON(raw, map[string]any{}))
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	u.HasUsage = u.Counters.Fields > 0
+	u.cursor = sql.NullInt64{Int64: u.SourceTurnSequence, Valid: count == backendSessionUsageBatch}
+	if u.SourceTurnSequence == 0 {
+		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
+		u.Counters, u.HasUsage = domain.ReadTokenUsage(snapshot), len(snapshot) > 0
+	}
+	return !u.cursor.Valid, saveSessionUsage(ctx, tx, u)
+}
+
+func (u *SessionUsage) addClaudeTurn(raw map[string]any) {
+	counters := domain.ReadTokenUsage(raw)
+	counters.ReportedTotal = 0 // Claude's total is derived from its summed counters.
+	u.Counters.Add(counters)
+}
+
+func (s *Store) repairSessionUsage(ctx context.Context, taskID, agentID, sessionID string) error {
+	for {
+		ready, err := s.repairSessionUsagePage(ctx, taskID, agentID, sessionID)
+		if err != nil || ready {
+			return err
+		}
+	}
+}
+
+func (s *Store) repairSessionUsagePage(ctx context.Context, taskID, agentID, sessionID string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	u, err := scanSessionUsage(tx.QueryRowContext(ctx, sessionUsageSelect+` WHERE b.task_id=? AND b.agent_id=? AND b.id=?`,
+		taskID, agentID, sessionID))
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return true, nil
+	case err != nil:
+		return false, err
+	case u.ready():
+		return true, nil
+	}
+	ready, err := rebuildSessionUsagePage(ctx, tx, u)
+	if err != nil {
+		return false, err
+	}
+	return ready, tx.Commit()
+}
+
+func (s *Store) ListSessionUsageForAgent(ctx context.Context, taskID, agentID string) ([]SessionUsage, error) {
+	result, err := s.listSessionUsageForAgent(ctx, taskID, agentID)
+	if err != nil {
+		return nil, err
+	}
+	repaired := false
+	for _, u := range result {
+		if u.ready() {
+			continue
+		}
+		if err := s.repairSessionUsage(ctx, taskID, agentID, u.ID); err != nil {
+			return nil, err
+		}
+		repaired = true
+	}
+	if repaired {
+		return s.listSessionUsageForAgent(ctx, taskID, agentID)
+	}
+	return result, nil
+}
+
+func (s *Store) listSessionUsageForAgent(ctx context.Context, taskID, agentID string) ([]SessionUsage, error) {
+	rows, err := s.db.QueryContext(ctx, sessionUsageSelect+` WHERE b.task_id=? AND b.agent_id=? ORDER BY b.created_at`, taskID, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []SessionUsage
+	for rows.Next() {
+		u, err := scanSessionUsage(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, u)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) migrateBackendSessionUsage(ctx context.Context) error {
+	var applied bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?)`,
+		backendSessionUsageVersion).Scan(&applied); err != nil || applied {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, backendSessionUsageSchema); err != nil {
+		return fmt.Errorf("create session usage schema: %w", err)
+	}
+	// Startup backfill only visits session metadata here. A restart skips
+	// completed sessions and resumes partially processed Claude sessions.
+	type sessionKey struct {
+		rowID               int64
+		taskID, agentID, id string
+	}
+	var after int64
+	for {
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT b.rowid,b.task_id,b.agent_id,b.id `+sessionUsageJoin+`
+			WHERE b.rowid>? AND (u.updated_at IS NULL OR u.backfill_cursor IS NOT NULL)
+			ORDER BY b.rowid LIMIT ?`,
+			after, backendSessionUsageBatch)
+		if err != nil {
+			return err
+		}
+		var page []sessionKey
+		for rows.Next() {
+			var key sessionKey
+			if err := rows.Scan(&key.rowID, &key.taskID, &key.agentID, &key.id); err != nil {
+				rows.Close()
+				return err
+			}
+			page = append(page, key)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, key := range page {
+			if err := s.repairSessionUsage(ctx, key.taskID, key.agentID, key.id); err != nil {
+				return err
+			}
+			after = key.rowID
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(?,?)`,
+		backendSessionUsageVersion, timeString(time.Now()))
+	return err
+}
