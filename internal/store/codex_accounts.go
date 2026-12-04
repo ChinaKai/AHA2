@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -81,6 +82,28 @@ func (s *Store) ListCodexAccounts(ctx context.Context) ([]domain.CodexAccount, e
 		result = append(result, item)
 	}
 	return result, rows.Err()
+}
+
+// ReconcileCodexCredentialAvailability updates the local availability flag after
+// opening the secret store, without changing timestamps or sync tombstones.
+func (s *Store) ReconcileCodexCredentialAvailability(ctx context.Context, lookup func(string) (string, bool)) error {
+	accounts, err := s.ListCodexAccounts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, account := range accounts {
+		value, ok := lookup(account.CredentialRef)
+		configured := ok && strings.TrimSpace(value) != ""
+		if configured == account.CredentialConfigured {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE codex_accounts SET credential_configured=? WHERE id=? AND credential_ref=?`,
+			boolInt(configured), account.ID, account.CredentialRef); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) DeleteCodexAccount(ctx context.Context, id string) error {

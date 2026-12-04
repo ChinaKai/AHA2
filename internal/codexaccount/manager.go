@@ -139,7 +139,7 @@ func (m *Manager) saveImportedAccount(ctx context.Context, metadata parsedAuth, 
 			existing = item
 			break
 		}
-		if existing == nil && metadata.Email != "" && strings.EqualFold(item.Email, metadata.Email) {
+		if existing == nil && item.AccountID == "" && metadata.Email != "" && strings.EqualFold(item.Email, metadata.Email) {
 			existing = item
 		}
 	}

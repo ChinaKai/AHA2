@@ -11,11 +11,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/secrets"
 )
 
 type fakeAccountStore struct {
@@ -39,6 +42,9 @@ func (f *fakeAccountStore) ListCodexAccounts(context.Context) ([]domain.CodexAcc
 	for _, item := range f.items {
 		result = append(result, item)
 	}
+	slices.SortFunc(result, func(a, b domain.CodexAccount) int {
+		return strings.Compare(a.ID, b.ID)
+	})
 	return result, nil
 }
 func (f *fakeAccountStore) DeleteCodexAccount(_ context.Context, id string) error {
@@ -244,18 +250,21 @@ func TestOAuthTokenErrorReturnsOnlySafeFields(t *testing.T) {
 	}
 }
 
-func TestRefreshAccountFetchesQuotaModelsAndRefreshesExpiredToken(t *testing.T) {
+func TestImportedExpiredCodexAccountRefreshesAfter401(t *testing.T) {
+	ctx := context.Background()
+	expiredAccess := unsignedJWT(t, map[string]any{"exp": 1})
 	claims := map[string]any{
 		"email": "updated@example.com",
 		"https://api.openai.com/auth": map[string]any{
 			"chatgpt_account_id": "account-updated", "chatgpt_plan_type": "pro",
 		},
 	}
-	refreshes := 0
+	var refreshes, usageRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/usage":
-			if request.Header.Get("Authorization") == "Bearer expired-access" {
+			usageRequests.Add(1)
+			if request.Header.Get("Authorization") == "Bearer "+expiredAccess {
 				writer.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(writer).Encode(map[string]any{"error": map[string]string{"code": "token_expired"}})
 				return
@@ -282,8 +291,8 @@ func TestRefreshAccountFetchesQuotaModelsAndRefreshesExpiredToken(t *testing.T) 
 				"credits": map[string]any{"has_credits": true, "balance": "12.5"},
 			})
 		case "/models":
-			if request.URL.Query().Get("client_version") == "" {
-				t.Error("client_version was not sent")
+			if request.URL.Query().Get("client_version") == "" || request.Header.Get("Authorization") != "Bearer fresh-access" {
+				t.Error("model fetch did not use the refreshed credentials")
 			}
 			_ = json.NewEncoder(writer).Encode(map[string]any{"models": []map[string]any{
 				{"slug": "hidden", "display_name": "Hidden", "visibility": "hide"},
@@ -295,13 +304,13 @@ func TestRefreshAccountFetchesQuotaModelsAndRefreshesExpiredToken(t *testing.T) 
 				},
 			}})
 		case "/oauth/token":
-			refreshes++
+			refreshes.Add(1)
 			var payload map[string]string
 			if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
 				t.Error(err)
 			}
 			if payload["grant_type"] != "refresh_token" || payload["refresh_token"] != "refresh-secret" {
-				t.Errorf("unexpected refresh payload: %v", payload)
+				t.Error("unexpected refresh payload")
 			}
 			_ = json.NewEncoder(writer).Encode(map[string]string{
 				"access_token": "fresh-access", "refresh_token": "fresh-refresh",
@@ -313,26 +322,31 @@ func TestRefreshAccountFetchesQuotaModelsAndRefreshesExpiredToken(t *testing.T) 
 	}))
 	defer server.Close()
 
-	account := domain.CodexAccount{
-		ID: "codex-account-refresh", Label: "Work", AccountID: "account-old", PlanType: "plus",
-		Status: "ready", CredentialRef: "codex-account/codex-account-refresh/auth",
-		CredentialConfigured: true, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	secretStore, err := secrets.Open(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	store := &fakeAccountStore{items: map[string]domain.CodexAccount{account.ID: account}}
-	secrets := &fakeSecretStore{items: map[string]string{
-		account.CredentialRef: `{"auth_mode":"chatgpt","tokens":{"access_token":"expired-access","refresh_token":"refresh-secret","account_id":"account-old"}}`,
-	}}
-	manager := New(context.Background(), store, secrets, "", "")
+	manager := New(ctx, store, secretStore, "", "test-codex-binary-unavailable")
 	manager.usageURL = server.URL + "/usage"
 	manager.modelsURL = server.URL + "/models"
 	manager.tokenURL = server.URL + "/oauth/token"
 
-	result, err := manager.RefreshAccount(context.Background(), account.ID)
+	entry := fakeExportRow(t, 1)
+	entry["access_token"], entry["refresh_token"] = expiredAccess, "refresh-secret"
+	imported, err := manager.ImportExport(ctx, mustJSON([]any{entry}), "Work")
+	if err != nil || imported.Imported != 1 {
+		t.Fatalf("expired account import failed: %v", err)
+	}
+	id := imported.Results[0].ID
+	result, err := manager.RefreshAccount(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if refreshes != 1 || len(result.Warnings) != 0 {
-		t.Fatalf("unexpected refresh result: refreshes=%d result=%+v", refreshes, result)
+	if refreshes.Load() != 1 || usageRequests.Load() != 2 || len(result.Warnings) != 0 {
+		t.Fatalf("unexpected refresh result: refreshes=%d usage requests=%d warnings=%d",
+			refreshes.Load(), usageRequests.Load(), len(result.Warnings))
 	}
 	got := result.Account
 	if got.PlanType != "pro" || got.AccountID != "account-updated" || got.Email != "updated@example.com" {
@@ -346,8 +360,13 @@ func TestRefreshAccountFetchesQuotaModelsAndRefreshesExpiredToken(t *testing.T) 
 		got.AvailableModels[0].MaxContextWindow != 872000 {
 		t.Fatalf("model catalog was not normalized: %+v", got.AvailableModels)
 	}
-	if !strings.Contains(secrets.items[account.CredentialRef], "fresh-refresh") ||
-		strings.Contains(secrets.items[account.CredentialRef], "expired-access") {
+	reopened, err := secrets.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, _ := reopened.Get(got.CredentialRef)
+	stored, err := parseAccountCredentials([]byte(auth))
+	if err != nil || stored.RefreshToken != "fresh-refresh" || stored.AccessToken != "fresh-access" {
 		t.Fatal("refreshed credentials were not persisted")
 	}
 }

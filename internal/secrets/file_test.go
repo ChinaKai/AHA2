@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -42,10 +43,14 @@ func TestFileStoreEncryptsCodexCredentialsAndReadsLegacyValues(t *testing.T) {
 	if value, ok := store.Get(ref); !ok || value != credential {
 		t.Fatal("legacy Codex credential is unreadable")
 	}
+	disk, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(disk, []byte(credential)) || !bytes.Contains(disk, []byte(codexEncryptedPrefix)) {
+		t.Fatal("opening the secret store did not migrate the legacy credential")
+	}
 	if err := store.PutMany(map[string]string{"codex-account/new/auth": "test-only-new-codex-value"}); err != nil {
 		t.Fatal(err)
 	}
-	disk, err := os.ReadFile(path)
+	disk, err = os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,10 +65,107 @@ func TestFileStoreEncryptsCodexCredentialsAndReadsLegacyValues(t *testing.T) {
 	if value, ok := reopened.Get("codex-account/new/auth"); !ok || value != "test-only-new-codex-value" {
 		t.Fatal("encrypted Codex credential is unreadable after restart")
 	}
-	if err := os.Remove(path + ".key"); err != nil {
+}
+
+func TestFileStoreIsolatesUnreadableCodexCredentials(t *testing.T) {
+	for _, fault := range []string{"missing key", "damaged key", "damaged entry"} {
+		t.Run(fault, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "secrets.json")
+			const affected = "codex-account/affected/auth"
+			const healthy = "codex-account/healthy/auth"
+			const other = "env/test/API_KEY"
+			store, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.PutMany(map[string]string{affected: "fake-affected", healthy: "fake-healthy", other: "fake-other"}); err != nil {
+				t.Fatal(err)
+			}
+			var expected string
+			var originalKey []byte
+			switch fault {
+			case "missing key", "damaged key":
+				originalKey, err = os.ReadFile(path + ".key")
+				if err != nil {
+					t.Fatal(err)
+				}
+				expected = store.diskValues[affected]
+				if fault == "missing key" {
+					err = os.Remove(path + ".key")
+				} else {
+					err = os.WriteFile(path+".key", []byte("invalid-key-fixture"), 0o600)
+				}
+			case "damaged entry":
+				expected = store.diskValues[healthy]
+				store.diskValues[affected] = expected
+				data, encodeErr := json.Marshal(store.diskValues)
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+				err = os.WriteFile(path, data, 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := reopened.Get(affected); ok {
+				t.Fatal("unreadable credential was returned")
+			}
+			if value, ok := reopened.Get(healthy); (fault == "damaged entry") != ok || (ok && value != "fake-healthy") {
+				t.Fatal("unexpected availability of the second Codex credential")
+			}
+			if value, ok := reopened.Get(other); !ok || value != "fake-other" {
+				t.Fatal("unrelated credential was lost")
+			}
+			if err := reopened.PutMany(map[string]string{other: "fake-new-other"}); err != nil {
+				t.Fatal(err)
+			}
+			if reopened.diskValues[affected] != expected {
+				t.Fatal("unrelated write replaced the unreadable ciphertext")
+			}
+			if fault == "missing key" {
+				const newRef = "codex-account/new/auth"
+				if err := reopened.PutMany(map[string]string{newRef: "fake-new-account"}); err == nil {
+					t.Fatal("a fresh key replaced the missing key while recoverable ciphertext remained")
+				}
+			}
+			if originalKey != nil {
+				if err := os.WriteFile(path+".key", originalKey, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err = Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if value, ok := reopened.Get(affected); !ok || value != "fake-affected" {
+					t.Fatal("restoring the original key did not recover the credential")
+				}
+			}
+		})
+	}
+}
+
+func TestFileStoreKeepsLegacyCredentialReadableIfMigrationFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	const legacy = "codex-account/legacy/auth"
+	original := []byte(`{"` + legacy + `":"fake-legacy","env/test/API_KEY":"fake-other"}`)
+	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path); err == nil {
-		t.Fatal("encrypted Codex values opened without their key")
+	if err := os.WriteFile(path+".key", []byte("invalid-key-fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value, ok := reopened.Get(legacy); !ok || value != "fake-legacy" {
+		t.Fatal("failed migration made the legacy credential unreadable")
+	}
+	if disk, err := os.ReadFile(path); err != nil || !bytes.Equal(disk, original) {
+		t.Fatal("failed migration changed the original file")
 	}
 }

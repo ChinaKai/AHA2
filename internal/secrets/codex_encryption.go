@@ -20,42 +20,26 @@ func isCodexCredential(ref string) bool {
 	return ok && auth && id != "" && !strings.Contains(id, "/")
 }
 
-func (s *FileStore) decryptCodexCredentials() error {
-	for ref, value := range s.values {
-		encoded, encrypted := strings.CutPrefix(value, codexEncryptedPrefix)
-		if !isCodexCredential(ref) || !encrypted {
-			continue
-		}
-		aead, err := s.codexAEAD(false)
-		if err != nil {
-			return err
-		}
-		sealed, err := base64.RawStdEncoding.DecodeString(encoded)
-		if err != nil {
-			return errors.New("invalid encrypted Codex credential")
-		}
-		plain, err := aead.Open(nil, nil, sealed, []byte(ref))
-		if err != nil {
-			return errors.New("unable to decrypt Codex credential")
-		}
-		s.values[ref] = string(plain)
+func (s *FileStore) decryptCodexCredential(ref, encoded string) (string, error) {
+	aead, err := s.codexAEAD(false)
+	if err != nil {
+		return "", err
 	}
-	return nil
+	sealed, err := base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	plain, err := aead.Open(nil, nil, sealed, []byte(ref))
+	return string(plain), err
 }
 
-func (s *FileStore) encryptCodexCredentials(disk map[string]string) error {
-	for ref, value := range disk {
-		if !isCodexCredential(ref) {
-			continue
-		}
-		aead, err := s.codexAEAD(true)
-		if err != nil {
-			return err
-		}
-		sealed := aead.Seal(nil, nil, []byte(value), []byte(ref))
-		disk[ref] = codexEncryptedPrefix + base64.RawStdEncoding.EncodeToString(sealed)
+func (s *FileStore) encryptCodexCredential(ref, value string, createKey bool) (string, error) {
+	aead, err := s.codexAEAD(createKey)
+	if err != nil {
+		return "", err
 	}
-	return nil
+	sealed := aead.Seal(nil, nil, []byte(value), []byte(ref))
+	return codexEncryptedPrefix + base64.RawStdEncoding.EncodeToString(sealed), nil
 }
 
 func (s *FileStore) codexAEAD(create bool) (cipher.AEAD, error) {

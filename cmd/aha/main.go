@@ -467,6 +467,9 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	if err != nil {
 		return err
 	}
+	if err := database.ReconcileCodexCredentialAvailability(ctx, secretStore.Get); err != nil {
+		logger.Warn("could not reconcile Codex credential availability", "error", err)
+	}
 	proxyRuntime := outboundproxy.New(database, secretStore)
 	proxyRuntime.Start(ctx)
 	defer proxyRuntime.Close()

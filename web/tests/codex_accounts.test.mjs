@@ -36,3 +36,20 @@ test("Codex JSON import displays bilingual counts and known row reasons only", (
     applyLocale("zh-CN");
   }
 });
+
+test("A missing Codex credential is shown even with a cached plan and cannot refresh", () => {
+  const accounts = [
+    {id: "broken", label: "Broken", credential_configured: false, plan_type: "plus"},
+    {id: "healthy", label: "Healthy", credential_configured: true, plan_type: "pro"},
+  ];
+  try {
+    applyLocale("en-US");
+    const html = renderCodexAccounts(accounts);
+    assert.match(html, /class="status warn">Credential missing</);
+    assert.match(html, /data-refresh-codex-account="broken"[^>]* disabled>/);
+    assert.match(html, /class="status good">pro</);
+    assert.doesNotMatch(html, /data-refresh-codex-account="healthy"[^>]* disabled>/);
+  } finally {
+    applyLocale("zh-CN");
+  }
+});

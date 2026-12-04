@@ -89,14 +89,36 @@ func TestImportCodexAccountsJSONRoute(t *testing.T) {
 				var result codexaccount.ImportExportResult
 				err := json.Unmarshal(data, &result)
 				if err != nil || result.Imported != 1 || result.Updated != 0 || result.Failed != 1 ||
-					len(result.Results) != 2 || result.Results[0].AccountID == "" || result.Results[1].Reason != "missing_id_token" {
+					len(result.Results) != 2 || result.Results[0].ID == "" || result.Results[1].Reason != "missing_id_token" ||
+					strings.Contains(string(data), `"account_id"`) {
 					t.Fatalf("unexpected import response: %+v, %v", result, err)
 				}
 			}
 		})
 	}
+	t.Run("imports and updates single auth.json", func(t *testing.T) {
+		payload := map[string]string{
+			"json":  `{"auth_mode":"chatgpt","tokens":{"access_token":"fake-legacy-access","account_id":"legacy-account"}}`,
+			"label": "Legacy",
+		}
+		var firstID string
+		for attempt := 0; attempt < 2; attempt++ {
+			res := requestJSON(t, client, http.MethodPost, url, payload, csrf)
+			var result codexaccount.ImportExportResult
+			decodeResponse(t, res, &result)
+			if res.StatusCode != http.StatusOK || result.Failed != 0 || len(result.Results) != 1 ||
+				result.Imported != 1-attempt || result.Updated != attempt || result.Results[0].ID == "" {
+				t.Fatalf("unexpected single-account result: status=%d result=%+v", res.StatusCode, result)
+			}
+			if attempt == 0 {
+				firstID = result.Results[0].ID
+			} else if result.Results[0].ID != firstID {
+				t.Fatal("single-account reimport assigned a different ID")
+			}
+		}
+	})
 	accounts, err := manager.List(ctx)
-	if err != nil || len(accounts) != 1 || accounts[0].Label != "Batch" {
-		t.Fatalf("expected one saved account with the supplied label: %v", err)
+	if err != nil || len(accounts) != 2 || accounts[0].Label != "Legacy" || accounts[1].Label != "Batch" {
+		t.Fatalf("expected both saved accounts with the supplied labels: %v", err)
 	}
 }

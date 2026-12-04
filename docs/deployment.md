@@ -437,10 +437,12 @@ Owner 创建后公开注册自动关闭；Setup Token 只保留用于登录页�
 
 - `aha2.db`
 - `secrets.json`
-- `secrets.json.key`（保存 Codex 账号后生成，用来解密 `secrets.json` 中的 Codex 凭据。备份或迁移数据目录时需保留这两个文件。）
+- `secrets.json.key`（首次保存或迁移 Codex 凭据时生成。备份或迁移数据目录时需同时保留这个文件和 `secrets.json`。）
 - `setup-token`
 
 Secret 值不会通过 API、Web、Event 或日志返回。
+
+启动时，AHA2 会尝试加密旧版保存的明文 Codex 凭据。解不开的凭据会在模型页显示为未配置，原密文会保留。恢复原密钥后，重启即可重新读取完整的密文。
 
 ## Reverse proxy and embedded WebView compatibility
 

@@ -20,13 +20,15 @@ type ImportExportResult struct {
 }
 
 type ImportExportEntry struct {
-	Index     int    `json:"index"`
-	Email     string `json:"email,omitempty"`
-	AccountID string `json:"account_id,omitempty"`
-	Status    string `json:"status"`
-	Reason    string `json:"reason,omitempty"`
-	Warning   string `json:"warning,omitempty"`
+	Index   int    `json:"index"`
+	Email   string `json:"email,omitempty"`
+	ID      string `json:"id,omitempty"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+	Warning string `json:"warning,omitempty"`
 }
+
+var errInvalidCodexExport = errors.New("invalid_codex_export")
 
 type exportedAccount struct {
 	Type         string          `json:"type"`
@@ -40,27 +42,40 @@ type exportedAccount struct {
 }
 
 func (m *Manager) ImportExport(ctx context.Context, data []byte, label string) (ImportExportResult, error) {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+		metadata, err := parseAuth(data)
+		if err != nil {
+			return ImportExportResult{}, errInvalidCodexExport
+		}
+		entry := m.saveJSONImport(ctx, ImportExportEntry{Index: 1, Email: exportEmail(metadata.Email)}, metadata, data, label)
+		var result ImportExportResult
+		result.add(entry)
+		return result, nil
+	}
 	var rows []json.RawMessage
 	if err := json.Unmarshal(data, &rows); err != nil || len(rows) == 0 {
-		return ImportExportResult{}, errors.New("invalid_codex_export")
+		return ImportExportResult{}, errInvalidCodexExport
 	}
 	if len(rows) > MaxImportAccounts {
 		return ImportExportResult{}, errors.New("too_many_codex_accounts")
 	}
 	result := ImportExportResult{Results: make([]ImportExportEntry, 0, len(rows))}
 	for i, raw := range rows {
-		entry := m.importExportEntry(ctx, i+1, raw, label)
-		switch entry.Status {
-		case "imported":
-			result.Imported++
-		case "updated":
-			result.Updated++
-		case "failed":
-			result.Failed++
-		}
-		result.Results = append(result.Results, entry)
+		result.add(m.importExportEntry(ctx, i+1, raw, label))
 	}
 	return result, nil
+}
+
+func (r *ImportExportResult) add(entry ImportExportEntry) {
+	switch entry.Status {
+	case "imported":
+		r.Imported++
+	case "updated":
+		r.Updated++
+	case "failed":
+		r.Failed++
+	}
+	r.Results = append(r.Results, entry)
 }
 
 func (m *Manager) importExportEntry(ctx context.Context, index int, raw json.RawMessage, label string) ImportExportEntry {
@@ -105,22 +120,27 @@ func (m *Manager) importExportEntry(ctx context.Context, index int, raw json.Raw
 		entry.Email = email
 	}
 	metadata.Email = entry.Email
-	account, updated, err := m.saveImportedAccount(ctx, metadata, nil, label, nil)
-	if err != nil {
-		entry.Reason = "save_failed"
-		return entry
-	}
-	entry.AccountID = account.ID
-	entry.Status = "imported"
-	if updated {
-		entry.Status = "updated"
-	}
+	metadata.AccountID = strings.TrimSpace(exported.AccountID)
 	if len(exported.Expired) > 0 && !bytes.Equal(exported.Expired, []byte("null")) {
 		var value string
 		err := json.Unmarshal(exported.Expired, &value)
 		if _, parseErr := time.Parse(time.RFC3339, value); err != nil || parseErr != nil {
 			entry.Warning = "invalid_expired"
 		}
+	}
+	return m.saveJSONImport(ctx, entry, metadata, nil, label)
+}
+
+func (m *Manager) saveJSONImport(ctx context.Context, entry ImportExportEntry, metadata parsedAuth, legacyData []byte, label string) ImportExportEntry {
+	account, updated, err := m.saveImportedAccount(ctx, metadata, legacyData, label, nil)
+	if err != nil {
+		entry.Status, entry.Reason, entry.Warning = "failed", "save_failed", ""
+		return entry
+	}
+	entry.ID = account.ID
+	entry.Status = "imported"
+	if updated {
+		entry.Status = "updated"
 	}
 	return entry
 }

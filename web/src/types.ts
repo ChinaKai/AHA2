@@ -575,7 +575,7 @@ export interface CodexImportResult {
   results: {
     index: number;
     email?: string;
-    account_id?: string;
+    id?: string;
     status: "imported" | "updated" | "failed";
     reason?: string;
     warning?: string;

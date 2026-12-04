@@ -90,8 +90,8 @@ func (s *Server) importCodexAccountsJSON(writer http.ResponseWriter, request *ht
 	}
 	ids := make([]string, 0, result.Imported+result.Updated)
 	for _, entry := range result.Results {
-		if entry.AccountID != "" {
-			ids = append(ids, entry.AccountID)
+		if entry.ID != "" {
+			ids = append(ids, entry.ID)
 		}
 	}
 	s.audit(request, "codex_account.import_json", "codex_account", "", map[string]any{

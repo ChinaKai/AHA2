@@ -93,13 +93,15 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
       ? `<small>${escapeHTML(account.label)}</small>` : "";
     const updated = account.usage_updated_at
       ? `，额度更新于 ${formatDateTime(account.usage_updated_at)}` : "";
+    const credentialStatus = account.credential_configured
+      ? account.plan_type || "Ready" : t("codexImport.credentialMissing");
     return `<article class="codex-account-card">
       <div class="codex-account-head">
         <div class="item-title">${icon("model")}<div><strong>${escapeHTML(displayName)}</strong>${subtitle}</div></div>
         <div class="codex-account-meta">
-          <span class="status ${account.credential_configured ? "good" : "warn"}">${escapeHTML(account.plan_type || (account.credential_configured ? "Ready" : "No Token"))}</span>
+          <span class="status ${account.credential_configured ? "good" : "warn"}">${escapeHTML(credentialStatus)}</span>
           ${resetCredits > 0 ? `<span class="codex-reset-credit">重置券 ${resetCredits}</span>` : ""}
-          <span class="row-actions"><button type="button" data-refresh-codex-account="${account.id}" class="icon-button" title="刷新额度和模型${escapeHTML(updated)}">${icon("refresh")}</button><button type="button" data-delete-codex-account="${account.id}" class="icon-button" title="删除账号">${icon("close")}</button></span>
+          <span class="row-actions"><button type="button" data-refresh-codex-account="${account.id}" class="icon-button" title="刷新额度和模型${escapeHTML(updated)}"${account.credential_configured ? "" : " disabled"}>${icon("refresh")}</button><button type="button" data-delete-codex-account="${account.id}" class="icon-button" title="删除账号">${icon("close")}</button></span>
         </div>
       </div>
       ${usageHTML(account)}
@@ -303,6 +305,7 @@ export function bindCodexAccounts(options: {
     }, undefined, true);
   }));
   const stale = options.accounts.filter(account => {
+    if (!account.credential_configured) return false;
     const checked = [account.usage_updated_at, account.models_updated_at]
       .map(value => Date.parse(value || ""));
     return checked.some(value => !Number.isFinite(value) || Date.now() - value > 5 * 60 * 1000);

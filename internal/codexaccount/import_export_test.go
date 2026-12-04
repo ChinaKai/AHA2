@@ -39,7 +39,7 @@ func TestImportCodexExportAddsThenUpdatesFive(t *testing.T) {
 		t.Fatalf("first import = %+v, %v", first, err)
 	}
 	for i, entry := range first.Results {
-		account := store.items[entry.AccountID]
+		account := store.items[entry.ID]
 		metadata, err := parseAuth([]byte(secrets.items[account.CredentialRef]))
 		if err != nil {
 			t.Fatal(err)
@@ -57,7 +57,7 @@ func TestImportCodexExportAddsThenUpdatesFive(t *testing.T) {
 		t.Fatalf("second import = %+v, %v", second, err)
 	}
 	for i, entry := range second.Results {
-		if entry.Status != "updated" || entry.AccountID != first.Results[i].AccountID {
+		if entry.Status != "updated" || entry.ID != first.Results[i].ID {
 			t.Fatalf("account %d changed its ID", i+1)
 		}
 	}
@@ -122,7 +122,7 @@ func TestImportCodexExportPrefersAccountIDAndRetainsCredentialsOnSaveFailure(t *
 	row := fakeExportRow(t, 1)
 	store := &fakeAccountStore{items: map[string]domain.CodexAccount{
 		"matched-id":    {ID: "matched-id", AccountID: row["account_id"], Email: "old@example.test"},
-		"matched-email": {ID: "matched-email", AccountID: "some-other-account", Email: row["email"]},
+		"matched-email": {ID: "matched-email", Email: row["email"]},
 	}}
 	key := credentialRef("matched-id")
 	secrets := &fakeSecretStore{items: map[string]string{key: "test-old-credential"}}
@@ -136,7 +136,37 @@ func TestImportCodexExportPrefersAccountIDAndRetainsCredentialsOnSaveFailure(t *
 	}
 	manager.store = store
 	result, err = manager.ImportExport(ctx, mustJSON([]any{row}), "")
-	if err != nil || result.Updated != 1 || result.Results[0].AccountID != "matched-id" {
+	if err != nil || result.Updated != 1 || result.Results[0].ID != "matched-id" {
 		t.Fatalf("exact account ID did not win: %+v, %v", result, err)
+	}
+}
+
+func TestImportCodexExportKeepsDistinctIDsWithSameEmail(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
+	secrets := &fakeSecretStore{items: map[string]string{}}
+	manager := New(ctx, store, secrets, "", "test-codex-binary-unavailable")
+	first, second := fakeExportRow(t, 1), fakeExportRow(t, 2)
+	second["email"] = first["email"]
+	first["refresh_token"], second["refresh_token"] = "test-refresh-one", "test-refresh-two"
+	rows := []map[string]string{first, second}
+	result, err := manager.ImportExport(ctx, mustJSON(rows), "")
+	if err != nil || result.Imported != 2 || len(store.items) != 2 {
+		t.Fatalf("same email import did not retain both accounts: %+v, %v", result, err)
+	}
+	for i, entry := range result.Results {
+		account := store.items[entry.ID]
+		stored, err := parseAccountCredentials([]byte(secrets.items[account.CredentialRef]))
+		if err != nil || account.AccountID != rows[i]["account_id"] || stored.RefreshToken != rows[i]["refresh_token"] {
+			t.Fatalf("account %d did not retain its own credentials", i+1)
+		}
+	}
+	// The legacy record with an empty account ID can still be reused by email.
+	legacy := fakeExportRow(t, 3)
+	store.items["legacy-email-id"] = domain.CodexAccount{ID: "legacy-email-id", Email: legacy["email"]}
+	result, err = manager.ImportExport(ctx, mustJSON([]any{legacy}), "")
+	if err != nil || result.Updated != 1 || result.Results[0].ID != "legacy-email-id" ||
+		store.items["legacy-email-id"].AccountID != legacy["account_id"] {
+		t.Fatalf("email fallback did not update the legacy record: %+v, %v", result, err)
 	}
 }

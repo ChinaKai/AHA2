@@ -310,7 +310,7 @@ POST /api/v1/channel-instances/{id}/reset-binding	httpapi	internal/httpapi/serve
 POST /api/v1/channel-instances/{id}/runtime-menus/reset	httpapi	internal/httpapi/server.go	resetChannelRuntimeMenus	owner_session	v2:85f1082b0b73	pending	pending	pending	pending	pending
 POST /api/v1/channel-onboarding-sessions/{id}/cancel	httpapi	internal/httpapi/server.go	cancelChannelOnboarding	owner_session	v2:8fdb863c7294	pending	pending	pending	pending	pending
 POST /api/v1/codex-accounts/import	httpapi	internal/httpapi/server.go	importCodexAccount	owner_session	v2:adf4276be6c4	pending	pending	pending	pending	pending
-POST /api/v1/codex-accounts/import-json	httpapi	internal/httpapi/server.go	importCodexAccountsJSON	owner_session	v2:19354e419f99	pending	pending	pending	pending	pending
+POST /api/v1/codex-accounts/import-json	httpapi	internal/httpapi/server.go	importCodexAccountsJSON	owner_session	v2:dd2299a61094	pending	pending	pending	pending	pending
 POST /api/v1/codex-accounts/import-local	httpapi	internal/httpapi/server.go	importLocalCodexAccount	owner_session	v2:d96510c72481	pending	pending	pending	pending	pending
 POST /api/v1/codex-accounts/login	httpapi	internal/httpapi/server.go	startCodexAccountLogin	owner_session	v2:a8bbac3d7c85	pending	pending	pending	pending	pending
 POST /api/v1/codex-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go	submitCodexAccountCallback	owner_session	v2:5a2b1e82a33e	pending	pending	pending	pending	pending
