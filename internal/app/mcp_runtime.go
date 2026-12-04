@@ -543,7 +543,8 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 		Task: task,
 		Turn: domain.Turn{TaskID: task.ID, AgentID: agentID, InboxBatchID: inboxBatchID},
 	})
-	if (topicWake || docRead) && !slices.ContainsFunc(servers, func(server backend.MCPServer) bool { return server.Name == channelMCPName }) {
+	channelRouted := slices.ContainsFunc(servers, func(server backend.MCPServer) bool { return server.Name == channelMCPName })
+	if (topicWake || docRead) && !channelRouted {
 		servers = append(servers, channelMCPServer(agentAPIURL))
 	}
 	if topicWake {
@@ -551,6 +552,12 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	}
 	if docRead {
 		allowed = append(allowed, "mcp__"+channelMCPName+"__"+ChannelDocumentToolName, "mcp__"+channelMCPName+"__"+ChannelDocumentMediaToolName)
+	}
+	if channelRouted && s.AgentOwnerChannelOutreachAllowed(ctx, AgentCallContext{
+		Task: task,
+		Turn: domain.Turn{TaskID: task.ID, AgentID: agentID, InboxBatchID: inboxBatchID},
+	}) {
+		allowed = append(allowed, "mcp__"+channelMCPName+"__channel_outreach")
 	}
 	agent, agentErr := s.store.TaskAgent(ctx, task.ID, agentID)
 	write := agentErr == nil && s.agentSnapshotWritable(ctx, task, agent.RuntimeConfigSnapshotID, agentID)

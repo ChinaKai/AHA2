@@ -14,7 +14,7 @@ AHA exposes one Task-scoped control plane two ways, behind the same server-side 
 | `aha2_core` | `inbox_wait`, `progress`, `memory_update`, `attachment_upload`, `attachment_bind`, `task_get`, `task_list`, `task_message`, `capabilities` | Turn state |
 | `aha2_knowledge` | `knowledge_list`, `knowledge_get`, `knowledge_guide`, `knowledge_submit`, `knowledge_feedback`, `skill_list`, `skill_get` | Knowledge and Skills |
 | `aha2_collab` | `collab_batch_submit`, `collab_batch_wait` | Turn state (collaboration batches) |
-| `aha2_channel` | `channel_reply`, `channel_reply_decision`, `channel_request_permission`, `channel_contacts`, `channel_revoke_topic_wake` | Channel Task routes and topic wake control for Feishu group hosts |
+| `aha2_channel` | `channel_reply`, `channel_reply_decision`, `channel_request_permission`, `channel_contacts`, `channel_outreach`, `channel_revoke_topic_wake` | Receipt-bound replies, Owner Web outreach, and topic wake control |
 
 Which servers a Turn receives depends on the Task; a Sub Agent or a read-only Turn sees only the read tools. Use `attachment_upload` for a file already in the Task workspace. Direct multipart uploads, creating Tasks, creating or updating Skills, and channel contact messages outside a reply use HTTP.
 
@@ -147,7 +147,9 @@ To read a file already attached to this Task, use `aha2_core.attachment_material
 
 Channel context endpoints are available only with a server-verified ChannelContext. Private Owner assistants may read channel context/catalog and preview takeover, exit, task creation, status, or handoff decisions. Preview creates confirmation only. Group digital-human Turns may submit handoffs but cannot use catalog or control actions.
 
-For an ordinary Task with an active group primary channel, Main may read selected contacts and send one durable blocker coordination message. Use stable request IDs for retries and set `purpose` to `blocker`. Mentions are optional: when the Owner asks you to post a message or attachment to the group itself, send it with no `mention_identity_link_ids` so nobody is pinged. Mention contacts returned by the current Task channel only when a specific person must act, and never pick someone at random just to satisfy the field.
+Use `channel_outreach` only when the Owner explicitly asks this Web Turn to post a message or files to the current Task's active primary group channel. The tool is available to Main on ordinary Tasks. Channel-origin Turns use receipt-bound `channel_reply`. Provide `message` (1–1000 characters), a stable `request_id` (up to 120 characters, with no whitespace, slash or backslash), and optional `attachment_ids` and `mention_identity_link_ids`. Attach up to eight draft IDs uploaded by Main this Turn. Use `channel_contacts` for mention IDs and omit them for a plain post. Reuse the same token when retrying the same send. A successful call returns a delivery ID for the queued message. The server records purpose `owner_request`. The capabilities flag `channel_outreach_mcp` reports tool availability.
+
+For blocker coordination, Main can use the existing HTTP outreach endpoint with `purpose: "blocker"` and a stable request ID. Its capability flag is `channel_outreach`.
 
 - `GET /api/v1/agent/channel/context`
 - `GET /api/v1/agent/channel/catalog`
@@ -157,7 +159,7 @@ For an ordinary Task with an active group primary channel, Main may read selecte
 - `POST /api/v1/agent/channel/reply-decision`
 - `POST /api/v1/agent/channel/handoffs`
 
-Action previews use `{"operation":"takeover|exit|create_task|status_change|handoff_decision","target_id":"optional","intent":{...}}`. Contact messages use `{"request_id":"stable-retry-key","purpose":"blocker","message":"...","mention_identity_link_ids":[],"attachment_ids":["attachment_..."]}`; leave the mention list empty for a plain group post and fill it only when those people need to act. Attachment IDs must come from this Turn's Task attachment upload API; text and native image/file deliveries are ordered and share the same idempotent request.
+Action previews use `{"operation":"takeover|exit|create_task|status_change|handoff_decision","target_id":"optional","intent":{...}}`. Contact messages use `{"request_id":"stable-retry-key","purpose":"blocker","message":"...","mention_identity_link_ids":[],"attachment_ids":["attachment_..."]}`. Leave the mention list empty for a plain group post and fill it only when those people need to act. This HTTP endpoint accepts up to eight draft attachments from the current Task. Text and native image/file deliveries are ordered and share the same idempotent request.
 
 **Mentions.** Typing `@name` in message text is plain text: it notifies nobody. A receipt-bound reply in a group already quotes the original message and @-mentions its sender, so do not repeat `@name` in the text. To notify anyone else in a reply, add `mention_identity_link_ids` to the reply (IDs from `GET /api/v1/agent/channel/contacts` or the `channel_contacts` tool; only contacts the Owner selected for this Task are accepted). A contact message takes the same field. AHA puts the mentions in front of the message, so leave `@name` out of the text there too.
 

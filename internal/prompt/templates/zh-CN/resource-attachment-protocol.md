@@ -36,3 +36,5 @@ MCP 上传的传输时限为 2 分钟。即使文件在 200 MiB 以内，链路�
 ## 渠道附件
 
 回复已绑定的渠道时，把本 Task 上传得到的 ID 放进 `aha2_channel.channel_reply` 的 `attachment_ids`，随最终回复发出。文本和渠道原生图片、文件按顺序投递，共用同一个幂等请求。
+
+Owner 在本轮 Web 对话里明确要求把文件发到 Task 当前的群聊主渠道时，将本轮上传的 ID 放进 `aha2_channel.channel_outreach` 的 `attachment_ids`。重试同一条发送请求时复用 `request_id`。

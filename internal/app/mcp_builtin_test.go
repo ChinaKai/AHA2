@@ -38,12 +38,12 @@ func TestChannelMCPIsListedAsAutoInjectedBuiltin(t *testing.T) {
 	if !channel.Builtin || !channel.AutoInject || !channel.Enabled || channel.Health != "ok" {
 		t.Fatalf("unexpected channel MCP: %#v", channel)
 	}
-	if len(channel.Tools) != 7 {
+	if len(channel.Tools) != 8 {
 		t.Fatalf("channel MCP tools=%#v", channel.Tools)
 	}
 
 	detail, err := service.MCPServerDetail(ctx, "mcp_channel")
-	if err != nil || len(detail.Tools) != 7 {
+	if err != nil || len(detail.Tools) != 8 {
 		t.Fatalf("detail=%#v err=%v", detail, err)
 	}
 	if !slices.ContainsFunc(detail.Tools, func(tool domain.MCPTool) bool {
@@ -51,6 +51,11 @@ func TestChannelMCPIsListedAsAutoInjectedBuiltin(t *testing.T) {
 			strings.Contains(tool.Description, "可用的飞书实例")
 	}) {
 		t.Fatalf("channel MCP detail is missing the document tool or its requirements: %#v", detail.Tools)
+	}
+	if !slices.ContainsFunc(detail.Tools, func(tool domain.MCPTool) bool {
+		return tool.Name == "channel_outreach" && strings.Contains(tool.Description, "本轮 Web")
+	}) {
+		t.Fatalf("channel MCP detail is missing Web outreach: %#v", detail.Tools)
 	}
 	if _, err := service.SaveMCPServer(ctx, domain.MCPServer{
 		ID: "mcp_channel", Name: "x", Transport: "http", URL: "https://example.test",

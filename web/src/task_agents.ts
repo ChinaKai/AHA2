@@ -401,13 +401,14 @@ function renderChannelOutreachCard(item: ConversationItem): string {
   const channel = payload.channel && typeof payload.channel === "object" ? payload.channel as Record<string, unknown> : {};
   const destination = String(channel.display_name || channel.instance_name || "群聊主渠道");
   const message = String(payload.message || item.summary || "");
+  const purposeLabel = payload.purpose === "owner_request" ? "按 Owner 要求发送" : "阻塞协调";
   const status = channelDeliveryStateLabel(String(payload.delivery_state || "pending"));
   const rows = recipients.map(recipient => {
     const name = String(recipient.display_name || "联调人");
     const role = String(recipient.collaboration_role || (recipient.is_bot ? "机器人" : "群成员"));
     return `<div><strong>${escapeHTML(name)}</strong><span>${escapeHTML(role)}</span><b>${escapeHTML(status)}</b></div>`;
   }).join("");
-  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 主动路由</strong><span>阻塞协调</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(message)}</p><div>${rows || `<div><strong>${escapeHTML(destination)}</strong><span>群聊主渠道</span><b>${escapeHTML(status)}</b></div>`}</div></article>`;
+  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 主动路由</strong><span>${purposeLabel}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(message)}</p><div>${rows || `<div><strong>${escapeHTML(destination)}</strong><span>群聊主渠道</span><b>${escapeHTML(status)}</b></div>`}</div></article>`;
 }
 
 function renderChannelReplyCard(item: ConversationItem, repeatedReply: boolean): string {

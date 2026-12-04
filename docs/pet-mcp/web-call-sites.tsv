@@ -65,6 +65,7 @@ web/src/api.ts	POST	/api/v1/hardware-resources	1
 web/src/api.ts	DELETE	/api/v1/hardware-resources/${encodeURIComponent(id)}	1
 web/src/api.ts	PUT	/api/v1/hardware-resources/${encodeURIComponent(id)}	1
 web/src/api.ts	POST	/api/v1/hardware-resources/${encodeURIComponent(id)}/adb/pair	1
+web/src/api.ts	POST	/api/v1/hardware-resources/${encodeURIComponent(id)}/test	1
 web/src/api.ts	POST	/api/v1/hardware/adb/usb-devices	1
 web/src/api.ts	GET/see-source	/api/v1/hardware/serial-ports	1
 web/src/api.ts	POST	/api/v1/knowledge	1
@@ -80,6 +81,7 @@ web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/recent?${query}	1
 web/src/api.ts	POST	/api/v1/knowledge-vault/reveal?path=${encodeURIComponent(path)}	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/search?${query}	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/skills${query}	1
+web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/skills/${encodeURIComponent(key)}/manifest	1
 web/src/api.ts	PUT	/api/v1/knowledge-vault/skills/auto-attach	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/tree?${query}	1
 web/src/api.ts	DELETE	/api/v1/knowledge/${encodeURIComponent(id)}	1

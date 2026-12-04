@@ -378,6 +378,8 @@ type FeishuGroup struct {
 	UpdatedBy          string `json:"updated_by,omitempty"`
 }
 
+const ChannelOutreachOwnerRequest = "owner_request"
+
 type ChannelDelivery struct {
 	ID                  string            `json:"id"`
 	InstanceID          string            `json:"instance_id"`

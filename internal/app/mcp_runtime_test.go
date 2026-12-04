@@ -193,6 +193,30 @@ func TestTaskRouteAddsNarrowChannelMCP(t *testing.T) {
 					t.Fatalf("routed turn gained knowledge tool: %q", name)
 				}
 			}
+
+			message := domain.Message{
+				ID: domain.NewID("message"), TaskID: task.ID, Role: "user", Sender: "owner",
+				Source: domain.OwnerWebMessageSource, Content: "Send the report to this group", CreatedAt: now,
+			}
+			round, inbox, _, err := fixture.database.EnqueueOwnerMessage(ctx, message, "main", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			turn := domain.Turn{
+				ID: domain.NewID("turn"), TaskID: task.ID, RoundID: round.ID, AgentID: "main",
+				InputMessageID: message.ID, RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID,
+				Status: domain.TurnRunning, InboxBatchID: domain.NewID("inbox_batch"), QueuedAt: now,
+			}
+			if _, _, err := fixture.database.ClaimInboxAndCreateTurn(ctx, turn, []domain.AgentInboxItem{inbox},
+				func([]domain.AgentInboxItem) (domain.Turn, error) { return turn, nil }); err != nil {
+				t.Fatal(err)
+			}
+			_, ownerAllowed := fixture.service.mcpRuntimeForTurn(ctx, task, "main", "http://127.0.0.1:8766/", turn.InboxBatchID)
+			const outreach = "mcp__aha2_channel__channel_outreach"
+			if slices.Contains(turnAllowed, outreach) ||
+				slices.Contains(ownerAllowed, outreach) != (scenario.endpoint == domain.ChannelEndpointGroupDigitalHuman) {
+				t.Fatalf("unexpected outreach allowlist for %s route: %v", scenario.endpoint, ownerAllowed)
+			}
 		})
 	}
 }

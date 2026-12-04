@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,10 @@ func TestReauthorizationOnlyAddsScopes(t *testing.T) {
 	initial := registrationOptions(command{Payload: map[string]any{"create_only": true, "app_name": "new-app"}})
 	if !initial.CreateOnly || initial.AppPreset == nil || initial.Addons.Preset == nil || *initial.Addons.Preset || len(initial.Addons.Events.Items.Tenant) != 2 || len(initial.Addons.Callbacks.Items) != 1 {
 		t.Fatal("new app registration lost its initial configuration")
+	}
+	const reactionScope = "im:message.reactions:write_only"
+	if !slices.Contains(initial.Addons.Scopes.Tenant, reactionScope) || !slices.Contains(options.Addons.Scopes.Tenant, reactionScope) {
+		t.Fatal("registration or reauthorization lost the reaction scope")
 	}
 	noChanges := registrationOptions(command{Payload: map[string]any{
 		"create_only": false, "app_id": "existing-app", "tenant_scopes": []any{},

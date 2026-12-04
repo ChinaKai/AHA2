@@ -424,6 +424,18 @@ func (s *Service) AddAgentProgress(ctx context.Context, claims agentapi.Claims, 
 	return err
 }
 
+func (s *Service) AgentOwnerChannelOutreachAllowed(ctx context.Context, call AgentCallContext) bool {
+	if call.Turn.AgentID != "main" || call.Task.ReadOnly || call.Task.Status.Terminal() {
+		return false
+	}
+	routed, err := s.store.HasActiveTaskGroupRoute(ctx, call.Task.ID)
+	if err != nil || !routed {
+		return false
+	}
+	ownerWeb, err := s.store.OwnerWebTurnOnly(ctx, call.Turn)
+	return err == nil && ownerWeb && !s.isPetKnowledgeTask(ctx, call.Task)
+}
+
 func (s *Service) PublishAgentChannelOutreach(ctx context.Context, taskID, turnID, conversationItemID string, recipientCount int) {
 	s.emit(ctx, taskID, "conversation", conversationItemID, "agent_channel_outreach", map[string]any{
 		"turn_id": turnID, "recipient_count": recipientCount,
