@@ -12,6 +12,7 @@ type agentContextKey struct {
 }
 
 type agentContextRead struct {
+	ctx     context.Context
 	done    chan struct{}
 	cancel  context.CancelFunc
 	waiters int
@@ -32,21 +33,21 @@ func (g *agentContextReads) read(ctx context.Context, key agentContextKey, timeo
 	}
 	g.mu.Lock()
 	call := g.calls[key]
-	if call == nil {
+	if call == nil || call.ctx.Err() != nil {
 		if g.calls == nil {
 			g.calls = make(map[agentContextKey]*agentContextRead)
 		}
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		call = &agentContextRead{done: make(chan struct{}), cancel: cancel}
+		call = &agentContextRead{ctx: readCtx, done: make(chan struct{}), cancel: cancel}
 		g.calls[key] = call
 		go func(call *agentContextRead) {
+			defer call.cancel()
 			defer func() {
-				call.cancel()
 				if recover() != nil {
 					call.err = fmt.Errorf("agent context read panicked")
 				}
 				g.mu.Lock()
-				delete(g.calls, key)
+				g.remove(key, call)
 				close(call.done)
 				g.mu.Unlock()
 			}()
@@ -63,6 +64,7 @@ func (g *agentContextReads) read(ctx context.Context, key agentContextKey, timeo
 		defer g.mu.Unlock()
 		call.waiters--
 		if call.waiters == 0 {
+			g.remove(key, call)
 			call.cancel()
 		}
 	}()
@@ -70,10 +72,25 @@ func (g *agentContextReads) read(ctx context.Context, key agentContextKey, timeo
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-call.done:
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	case <-call.ctx.Done():
+		// A normal completion also cancels the load context after publishing
+		// the result. Prefer the result if it has already been published.
+		select {
+		case <-call.done:
+		default:
+			return nil, call.ctx.Err()
 		}
-		return call.data, call.err
+	case <-call.done:
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return call.data, call.err
+}
+
+// Called with g.mu held. An obsolete load may finish after a replacement.
+func (g *agentContextReads) remove(key agentContextKey, call *agentContextRead) {
+	if g.calls[key] == call {
+		delete(g.calls, key)
 	}
 }

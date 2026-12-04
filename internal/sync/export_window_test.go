@@ -87,6 +87,183 @@ func TestSyncLocalExportWindowsResumeAndLimitEnqueue(t *testing.T) {
 	}
 }
 
+func TestSyncLocalExportPrioritizesChangesDuringHistorySweep(t *testing.T) {
+	ctx := t.Context()
+	database := businessStore(t)
+	task := seedSyncExportTask(t, database)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	createTurn := func(prefix string, at time.Time) (domain.TaskRound, domain.Turn) {
+		t.Helper()
+		message := domain.Message{ID: prefix + "-user", TaskID: task.ID, Sender: "owner", Role: "user", Content: prefix, CreatedAt: at}
+		round := domain.TaskRound{ID: prefix + "-round", TaskID: task.ID, InputMessageID: message.ID, Status: domain.RoundRunning, CreatedAt: at}
+		turn := domain.Turn{ID: prefix + "-turn", TaskID: task.ID, AgentID: "main", InputMessageID: message.ID,
+			RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, Status: domain.TurnRunning, QueuedAt: at}
+		round, turn, err := database.CreateMessageRoundAndTurn(ctx, message, round, turn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return round, turn
+	}
+	round, turn := createTurn("old", now)
+	finalizeReply := func(id string, at time.Time) domain.ConversationItem {
+		t.Helper()
+		item, err := database.FinalizeTurnReply(ctx, domain.Message{
+			ID: id + "-message", TaskID: task.ID, TurnID: turn.ID, Role: "assistant", Sender: "main", CreatedAt: at,
+		}, domain.ConversationItem{
+			ID: id, TaskID: task.ID, TurnID: turn.ID, RoundID: round.ID,
+			AgentID: "main", Category: "chat", Kind: "agent_message", Summary: id, CreatedAt: at,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	oldReply := finalizeReply("old-reply", now)
+	addConversation := func(id string, at time.Time) {
+		t.Helper()
+		if _, err := database.AddConversationItem(ctx, domain.ConversationItem{
+			ID: id, TaskID: task.ID, Category: "chat", Kind: "user_message", Summary: id, CreatedAt: at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Rows predating sync configuration belong to the ordinary history sweep.
+	for i := range 31 {
+		addConversation(fmt.Sprintf("history-%02d", i), now)
+	}
+	if err := database.PutSyncSettings(ctx, domain.SyncSettings{Scope: "default", DeviceID: "device", Enabled: true, IntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := Runner{Store: database, ExportCursor: &ExportCursor{}}
+	run := func(save bool) Preview {
+		t.Helper()
+		result, err := runner.prepareLocalExport(ctx, "device", save, 100, 16, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	finished := false
+	for range 8 {
+		if !run(true).LocalTruncated {
+			finished = true
+			break
+		}
+	}
+	if !finished {
+		t.Fatal("initial history sweep did not finish")
+	}
+	// Begin the next sweep and move the cursor past the old reply and both
+	// round/turn stages, while still leaving many history rows to inspect.
+	if got := run(true); !got.LocalTruncated || got.Upserts != 0 || runner.ExportCursor.sequence <= oldReply.Sequence {
+		t.Fatalf("cursor did not pass the old versions: %+v cursor=%+v", got, runner.ExportCursor)
+	}
+	previousSequence := runner.ExportCursor.sequence
+	updated := now.Add(time.Minute)
+	turn.Status, turn.FinishedAt = domain.TurnSucceeded, updated
+	if err := database.UpdateTurn(ctx, turn, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	round.Status, round.FinishedAt = domain.RoundCompleted, updated
+	if err := database.UpdateRound(ctx, round, domain.RoundRunning); err != nil {
+		t.Fatal(err)
+	}
+	reply := finalizeReply("updated-reply", updated)
+	if reply.ID != oldReply.ID || reply.Sequence != oldReply.Sequence {
+		t.Fatal("fixture must update the original conversation row")
+	}
+	newRound, newTurn := createTurn("new", updated)
+	addConversation("new-conversation", updated)
+
+	// The new Round, Turn and both conversation rows plus the three
+	// version changes must all count once, even if preview overlaps history.
+	const changed = 7
+	if got := run(false); got.Upserts != changed {
+		t.Fatalf("preview upserts=%d, want %d", got.Upserts, changed)
+	}
+	if got := run(true); got.Upserts != changed || !got.LocalTruncated || runner.ExportCursor.sequence <= previousSequence {
+		t.Fatalf("changes or backlog did not progress in the next run: %+v cursor=%+v", got, runner.ExportCursor)
+	}
+	want := []string{
+		TypeRound + ":device:" + round.ID + ":" + timeVersion(updated),
+		TypeTurn + ":device:" + turn.ID + ":" + timeVersion(updated),
+		conversationObjectKey("device", reply),
+		TypeRound + ":device:" + newRound.ID + ":",
+		TypeTurn + ":device:" + newTurn.ID + ":",
+		conversationObjectKey("device", domain.ConversationItem{ID: "new-conversation", CreatedAt: updated}),
+	}
+	known, err := database.SyncAppliedOrQueuedKeys(ctx, want)
+	if err != nil || len(known) != len(want) {
+		t.Fatalf("missing expected versions: got=%v want=%v err=%v", known, want, err)
+	}
+	if got := run(true); got.Upserts != 0 || got.Deletes != 0 {
+		t.Fatalf("queued versions were counted twice: %+v", got)
+	}
+}
+
+func TestSyncLocalExportAcknowledgesReadOnlyChangesWithoutExporting(t *testing.T) {
+	ctx := t.Context()
+	database := businessStore(t)
+	local := seedSyncExportTask(t, database)
+	now := time.Now().UTC()
+	workspace := domain.Workspace{
+		ID: "readonly-workspace", ProjectID: local.ProjectID, Name: "Remote",
+		Locality: "remote", Transport: "ssh", ReadOnly: true, OwnerDeviceID: "remote-device",
+	}
+	if err := database.CreateWorkspace(ctx, workspace); err != nil {
+		t.Fatal(err)
+	}
+	// Model a retained local row associated with a read-only workspace.
+	// Incoming task mirrors live separately and do not create local history.
+	readonly := local
+	readonly.ID, readonly.Title, readonly.WorkspaceID = "readonly-task", "Read only", workspace.ID
+	snapshot, err := database.RuntimeSnapshot(ctx, local.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.ID, snapshot.WorkspaceID = "readonly-snapshot", workspace.ID
+	readonly.RuntimeConfigSnapshotID = snapshot.ID
+	if _, err := database.CreateTaskWithSnapshot(ctx, snapshot, readonly); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.PutSyncSettings(ctx, domain.SyncSettings{Scope: "default", DeviceID: "device", Enabled: true, IntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+	runner := Runner{Store: database, ExportCursor: &ExportCursor{}}
+	run := func() Preview {
+		t.Helper()
+		preview, err := runner.prepareLocalExport(ctx, "device", true, 100, 20, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return preview
+	}
+	run() // Queue ordinary metadata before measuring this change page.
+	readOnlyItem := domain.ConversationItem{ID: "readonly-reply", TaskID: readonly.ID, Category: "chat", Kind: "agent_message", CreatedAt: now}
+	localItem := domain.ConversationItem{ID: "local-reply", TaskID: local.ID, Category: "chat", Kind: "agent_message", CreatedAt: now}
+	for _, item := range []domain.ConversationItem{readOnlyItem, localItem} {
+		if _, err := database.AddConversationItem(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := database.SyncHistoryChanges(ctx, 10)
+	if err != nil || len(page) != 2 || !page[0].ReadOnly || page[1].ReadOnly {
+		t.Fatalf("expected a mixed change page: %+v err=%v", page, err)
+	}
+	if got := run(); got.Upserts != 1 || got.Deletes != 0 {
+		t.Fatalf("expected only the writable change to be exported: %+v", got)
+	}
+	localKey, readOnlyKey := conversationObjectKey("device", localItem), conversationObjectKey("device", readOnlyItem)
+	queued, err := database.SyncAppliedOrQueuedKeys(ctx, []string{localKey, readOnlyKey})
+	if _, ok := queued[localKey]; err != nil || !ok || len(queued) != 1 {
+		t.Fatalf("expected one queued local version: %v err=%v", queued, err)
+	}
+	if remaining, err := database.SyncHistoryChanges(ctx, 10); err != nil || len(remaining) != 0 {
+		t.Fatalf("expected both changes to be acknowledged: %+v err=%v", remaining, err)
+	}
+}
+
 func TestEnqueueSyncBatchRollsBackOnInvalidItem(t *testing.T) {
 	ctx := t.Context()
 	database := businessStore(t)

@@ -430,6 +430,9 @@ func walkBusinessObjects(ctx context.Context, database *store.Store, ownerDevice
 		if err := window.flush(); err != nil {
 			return err
 		}
+		if err := window.walkChanges(ctx, database, ownerDeviceID, excludedProjects, emit); err != nil {
+			return err
+		}
 		return walkTaskGraph(ctx, database, ownerDeviceID, allProjects, excludedProjects, nil, true, false, window, emit)
 	}
 	return nil
@@ -452,7 +455,7 @@ func exportableTaskIDs(ctx context.Context, database *store.Store) ([]string, er
 		if excludedProjects[project.ID] || domain.IsSystemManagedProject(project) {
 			continue
 		}
-		tasks, err := database.ListTasks(ctx, project.ID)
+		tasks, err := database.ListSyncGraphTasks(ctx, project.ID)
 		if err != nil {
 			return nil, err
 		}

@@ -209,8 +209,18 @@ func (s *Store) ListTasks(ctx context.Context, projectID string) ([]domain.Task,
 		query += ` WHERE project_id=?`
 		args = append(args, projectID)
 	}
-	query += ` ORDER BY created_at DESC,id DESC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return s.listTasks(ctx, query, args...)
+}
+
+// ListSyncGraphTasks skips Tasks attached to read-only workspace mirrors,
+// matching the eligibility check for the Sync history change queue.
+func (s *Store) ListSyncGraphTasks(ctx context.Context, projectID string) ([]domain.Task, error) {
+	return s.listTasks(ctx, `SELECT `+taskColumns+` FROM tasks WHERE project_id=?
+		AND EXISTS(SELECT 1 FROM workspaces w WHERE w.id=tasks.workspace_id AND w.read_only=0)`, projectID)
+}
+
+func (s *Store) listTasks(ctx context.Context, query string, args ...any) ([]domain.Task, error) {
+	rows, err := s.db.QueryContext(ctx, query+` ORDER BY created_at DESC,id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}

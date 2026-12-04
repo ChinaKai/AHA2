@@ -2,7 +2,9 @@ package sync
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -29,20 +31,76 @@ type ExportCursor struct {
 }
 
 type graphExportWindow struct {
-	cursor    *ExportCursor
-	remaining int
-	flush     func() error
+	cursor      *ExportCursor
+	remaining   int
+	changeLimit int
+	moreChanges bool
+	save        bool
+	flush       func() error
 }
 
-func (w *graphExportWindow) walkHistory(ctx context.Context, database *store.Store, device, project, task string, emitRound func(domain.TaskRound) error, emitTurn func(domain.Turn) error, emitConversation func(domain.ConversationItem) error) error {
+func (w *graphExportWindow) walkChanges(ctx context.Context, database *store.Store, device string, excludedProjects map[string]bool, emit func(domain.SyncObject) error) error {
+	page, err := database.SyncHistoryChanges(ctx, w.changeLimit)
+	if err != nil || len(page) == 0 {
+		return err
+	}
+	w.remaining -= len(page)
+	w.moreChanges = len(page) == w.changeLimit
+	for _, change := range page {
+		if change.ReadOnly || change.ProjectID == "" || excludedProjects[change.ProjectID] {
+			continue
+		}
+		history := taskHistoryExporter{device: device, project: change.ProjectID, task: change.TaskID, emit: emit}
+		if err := history.changed(ctx, database, change); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	if err := w.flush(); err != nil {
+		return err
+	}
+	if w.save {
+		// Commit the outbox first. Retries after a failed acknowledgement
+		// reuse the same idempotency keys.
+		return database.AckSyncHistoryChanges(ctx, page)
+	}
+	return nil
+}
+
+func (e taskHistoryExporter) changed(ctx context.Context, database *store.Store, change store.SyncHistoryChange) error {
+	switch change.Kind {
+	case TypeRound:
+		item, err := database.SyncRoundByID(ctx, change.ObjectID)
+		if err != nil || item.TaskID != e.task {
+			return err
+		}
+		return e.round(item)
+	case TypeTurn:
+		item, err := database.SyncTurnByID(ctx, change.ObjectID)
+		if err != nil || item.TaskID != e.task {
+			return err
+		}
+		return e.turn(item)
+	case TypeConversation:
+		items, err := database.ConversationItemsByID(ctx, []string{change.ObjectID})
+		if err != nil || len(items) == 0 || items[0].TaskID != e.task {
+			return err
+		}
+		return e.conversation(items[0])
+	default:
+		return fmt.Errorf("unknown sync history change kind %q", change.Kind)
+	}
+}
+
+func (w *graphExportWindow) walkHistory(ctx context.Context, database *store.Store, history taskHistoryExporter) error {
+	device, project, task := history.device, history.project, history.task
 	if err := walkHistoryPages(ctx, w, project, task, 0, func(after int64, limit int) ([]domain.TaskRound, error) {
 		return database.SyncRoundsPage(ctx, task, after, limit)
-	}, func(round domain.TaskRound) int64 { return int64(round.Sequence) }, emitHistoryPage(emitRound)); err != nil {
+	}, func(round domain.TaskRound) int64 { return int64(round.Sequence) }, emitHistoryPage(history.round)); err != nil {
 		return err
 	}
 	if err := walkHistoryPages(ctx, w, project, task, 1, func(after int64, limit int) ([]domain.Turn, error) {
 		return database.SyncTurnsPage(ctx, task, after, limit)
-	}, func(turn domain.Turn) int64 { return int64(turn.Sequence) }, emitHistoryPage(emitTurn)); err != nil {
+	}, func(turn domain.Turn) int64 { return int64(turn.Sequence) }, emitHistoryPage(history.turn)); err != nil {
 		return err
 	}
 	// The cursor follows the identity page, even when every identity was
@@ -69,7 +127,7 @@ func (w *graphExportWindow) walkHistory(ctx context.Context, database *store.Sto
 			return err
 		}
 		for _, item := range items {
-			if err := emitConversation(item); err != nil {
+			if err := history.conversation(item); err != nil {
 				return err
 			}
 		}
@@ -136,6 +194,9 @@ func (r Runner) prepareLocalExport(parent context.Context, device string, save b
 		*cursor = ExportCursor{device: device, scope: r.scope()}
 	}
 	var objects []domain.SyncObject
+	// Preview can see the same version in both the change page and the
+	// history sweep. It has no outbox writes for the normal dedupe check.
+	previewKeys := make(map[string]struct{})
 	flush := func() error {
 		if len(objects) == 0 {
 			return nil
@@ -155,11 +216,17 @@ func (r Runner) prepareLocalExport(parent context.Context, device string, save b
 			if _, ok := known[object.IdempotencyKey]; ok {
 				continue
 			}
+			if _, ok := previewKeys[object.IdempotencyKey]; ok {
+				continue
+			}
 			if preview.Upserts+preview.Deletes+len(pending) >= objectLimit {
 				truncated = true
 				break
 			}
 			known[object.IdempotencyKey] = struct{}{}
+			if !save {
+				previewKeys[object.IdempotencyKey] = struct{}{}
+			}
 			pending = append(pending, domain.SyncOutboxItem{Scope: r.scope(), Object: object})
 			if object.Operation == "delete" {
 				deletes++
@@ -193,7 +260,12 @@ func (r Runner) prepareLocalExport(parent context.Context, device string, save b
 			return nil
 		}
 	}
-	window := &graphExportWindow{cursor: cursor, remaining: historyLimit, flush: yield}
+	// Give changes priority over the history cursor and leave part of both
+	// budgets available to the backlog even when there is a steady stream.
+	window := &graphExportWindow{
+		cursor: cursor, remaining: historyLimit, save: save, flush: yield,
+		changeLimit: min(exportBatchSize, historyLimit, max(1, historyLimit/2), max(1, objectLimit/2)),
+	}
 	err := walkBusinessObjects(ctx, r.Store, device, true, nil, window, func(object domain.SyncObject) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -216,6 +288,7 @@ func (r Runner) prepareLocalExport(parent context.Context, device string, save b
 	}
 	if err == nil {
 		*cursor = ExportCursor{device: device, scope: r.scope()}
+		preview.LocalTruncated = window.moreChanges
 	}
 	return preview, err
 }

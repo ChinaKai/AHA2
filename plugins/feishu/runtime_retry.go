@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -17,6 +16,7 @@ const (
 	runtimeInboundAttempts = 4
 	runtimeInboundBudget   = 25 * time.Second
 	runtimeInboundAttempt  = 8 * time.Second
+	runtimeRetryAfterLimit = 5 * time.Minute
 )
 
 type runtimeRetryHint struct {
@@ -30,12 +30,12 @@ func (e runtimeRetryHint) Unwrap() error { return e.status }
 func runtimeRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
-		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second
+		return time.Duration(min(seconds, uint64(runtimeRetryAfterLimit/time.Second))) * time.Second
 	} else if errors.Is(err, strconv.ErrRange) {
-		return time.Duration(math.MaxInt64)
+		return runtimeRetryAfterLimit
 	}
 	if at, err := http.ParseTime(value); err == nil {
-		return max(0, at.Sub(now))
+		return min(runtimeRetryAfterLimit, max(0, at.Sub(now)))
 	}
 	return 0
 }

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,6 +15,84 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+func TestAgentContextReplacesCancelledLoadBeforeItReturns(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	firstCtx, cancelFirst := context.WithCancel(ctx)
+	defer cancelFirst()
+	var reads agentContextReads
+	key := agentContextKey{task: "task", agent: "main"}
+	firstStarted, secondStarted := make(chan struct{}), make(chan struct{})
+	releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+	var onceFirst, onceSecond sync.Once
+	finishFirst := func() { onceFirst.Do(func() { close(releaseFirst) }) }
+	finishSecond := func() { onceSecond.Do(func() { close(releaseSecond) }) }
+	defer finishFirst()
+	defer finishSecond()
+	var loads atomic.Int32
+	load := func(context.Context, agentContextKey) (map[string]any, error) {
+		if loads.Add(1) == 1 {
+			close(firstStarted)
+			<-releaseFirst // The loader has not observed the cancellation yet.
+			return nil, nil
+		}
+		close(secondStarted)
+		<-releaseSecond
+		return map[string]any{"ok": true}, nil
+	}
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatal("load did not reach the expected state")
+		}
+	}
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := reads.read(firstCtx, key, time.Minute, load)
+		firstResult <- err
+	}()
+	wait(firstStarted)
+	reads.mu.Lock()
+	old := reads.calls[key]
+	reads.mu.Unlock()
+	cancelFirst()
+	if err := <-firstResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first request error = %v", err)
+	}
+	reads.mu.Lock()
+	stale := reads.calls[key] != nil
+	reads.mu.Unlock()
+	if stale {
+		t.Fatal("cancelled load remained registered after its last caller returned")
+	}
+
+	type result struct {
+		data map[string]any
+		err  error
+	}
+	secondResult := make(chan result, 1)
+	go func() {
+		data, err := reads.read(ctx, key, time.Minute, load)
+		secondResult <- result{data, err}
+	}()
+	wait(secondStarted)
+	finishFirst()
+	wait(old.done)
+	reads.mu.Lock()
+	replaced := reads.calls[key] != nil && reads.calls[key] != old
+	reads.mu.Unlock()
+	if !replaced {
+		t.Fatal("obsolete load removed its replacement")
+	}
+	finishSecond()
+	got := <-secondResult
+	if got.err != nil || got.data["ok"] != true || loads.Load() != 2 {
+		t.Fatalf("second request data=%v error=%v loads=%d", got.data, got.err, loads.Load())
+	}
+}
 
 func TestAgentContextSharesInFlightDatabaseRead(t *testing.T) {
 	var reads atomic.Int32

@@ -43,17 +43,49 @@ func conversationObjectKey(deviceID string, item domain.ConversationItem) string
 	return TypeConversation + ":" + deviceID + ":" + item.ID + ":" + timeVersion(item.CreatedAt)
 }
 
+func emitGraphObject(emit func(domain.SyncObject) error, deviceID, kind, id, projectID, taskID string, value any, version string) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	envelopeRaw, err := json.Marshal(graphEnvelope{OwnerDeviceID: deviceID, ProjectID: projectID, TaskID: taskID, Value: raw})
+	if err != nil {
+		return err
+	}
+	return emit(domain.SyncObject{Type: kind, ID: id, Operation: "upsert", Payload: envelopeRaw, RemoteVersion: version, IdempotencyKey: kind + ":" + id + ":" + version})
+}
+
+type taskHistoryExporter struct {
+	device, project, task string
+	emit                  func(domain.SyncObject) error
+}
+
+func (e taskHistoryExporter) add(kind, id string, item any, version time.Time) error {
+	return emitGraphObject(e.emit, e.device, kind, e.device+":"+id, e.project, e.task, item, timeVersion(version))
+}
+
+func (e taskHistoryExporter) round(item domain.TaskRound) error {
+	return e.add(TypeRound, item.ID, item, item.FinishedAt)
+}
+
+func (e taskHistoryExporter) turn(item domain.Turn) error {
+	item.BackendSessionID = ""
+	item.RuntimeConfigSnapshotID = ""
+	item.Instruction = ""
+	item.PromptSnapshot = ""
+	item.InboxBatchID = ""
+	return e.add(TypeTurn, item.ID, item, item.FinishedAt)
+}
+
+func (e taskHistoryExporter) conversation(item domain.ConversationItem) error {
+	item.Sequence = 0
+	item.Payload = nil
+	return e.add(TypeConversation, item.ID, item, item.CreatedAt)
+}
+
 func walkTaskGraph(ctx context.Context, database *store.Store, deviceID string, projects []domain.Project, excludedProjects map[string]bool, pendingConversations map[string][]domain.ConversationItem, pendingOnly, metadataOnly bool, window *graphExportWindow, emit func(domain.SyncObject) error) error {
 	add := func(kind, id, projectID, taskID string, value any, version string) error {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return err
-		}
-		envelopeRaw, err := json.Marshal(graphEnvelope{OwnerDeviceID: deviceID, ProjectID: projectID, TaskID: taskID, Value: raw})
-		if err != nil {
-			return err
-		}
-		return emit(domain.SyncObject{Type: kind, ID: id, Operation: "upsert", Payload: envelopeRaw, RemoteVersion: version, IdempotencyKey: kind + ":" + id + ":" + version})
+		return emitGraphObject(emit, deviceID, kind, id, projectID, taskID, value, version)
 	}
 	if window != nil {
 		projects = slices.Clone(projects)
@@ -88,7 +120,7 @@ func walkTaskGraph(ctx context.Context, database *store.Store, deviceID string, 
 				}
 			}
 		}
-		tasks, err := database.ListTasks(ctx, project.ID)
+		tasks, err := database.ListSyncGraphTasks(ctx, project.ID)
 		if err != nil {
 			return err
 		}
@@ -135,24 +167,9 @@ func walkTaskGraph(ctx context.Context, database *store.Store, deviceID string, 
 					}
 				}
 			}
-			emitRound := func(round domain.TaskRound) error {
-				return add(TypeRound, prefix+round.ID, project.ID, task.ID, round, timeVersion(round.FinishedAt))
-			}
-			emitTurn := func(turn domain.Turn) error {
-				turn.BackendSessionID = ""
-				turn.RuntimeConfigSnapshotID = ""
-				turn.Instruction = ""
-				turn.PromptSnapshot = ""
-				turn.InboxBatchID = ""
-				return add(TypeTurn, prefix+turn.ID, project.ID, task.ID, turn, timeVersion(turn.FinishedAt))
-			}
-			emitConversation := func(item domain.ConversationItem) error {
-				item.Sequence = 0
-				item.Payload = nil
-				return add(TypeConversation, prefix+item.ID, project.ID, task.ID, item, timeVersion(item.CreatedAt))
-			}
+			history := taskHistoryExporter{device: deviceID, project: project.ID, task: task.ID, emit: emit}
 			if window != nil {
-				if err := window.walkHistory(ctx, database, deviceID, project.ID, task.ID, emitRound, emitTurn, emitConversation); err != nil {
+				if err := window.walkHistory(ctx, database, history); err != nil {
 					return err
 				}
 				continue
@@ -163,7 +180,7 @@ func walkTaskGraph(ctx context.Context, database *store.Store, deviceID string, 
 					return err
 				}
 				for _, round := range rounds {
-					if err := emitRound(round); err != nil {
+					if err := history.round(round); err != nil {
 						return err
 					}
 				}
@@ -172,7 +189,7 @@ func walkTaskGraph(ctx context.Context, database *store.Store, deviceID string, 
 					return err
 				}
 				for _, turn := range turns {
-					if err := emitTurn(turn); err != nil {
+					if err := history.turn(turn); err != nil {
 						return err
 					}
 				}
@@ -184,7 +201,7 @@ func walkTaskGraph(ctx context.Context, database *store.Store, deviceID string, 
 					}
 				}
 				for _, item := range conversation {
-					if err := emitConversation(item); err != nil {
+					if err := history.conversation(item); err != nil {
 						return err
 					}
 				}

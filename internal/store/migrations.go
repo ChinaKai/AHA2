@@ -4419,7 +4419,10 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateSystemRuntimeWorkspaces(ctx); err != nil {
 		return fmt.Errorf("apply schema v171 system runtime workspaces: %w", err)
 	}
-	return s.migratePetWorkFingerprint(ctx)
+	if err := s.migratePetWorkFingerprint(ctx); err != nil {
+		return err
+	}
+	return s.migrateSyncHistoryChanges(ctx)
 }
 
 // migrateLegacyPetOptIn runs even when v159 is already recorded. Older

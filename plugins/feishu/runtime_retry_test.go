@@ -88,7 +88,14 @@ func TestRuntimeInboundRetryPolicy(t *testing.T) {
 
 func TestRuntimeRetryAfter(t *testing.T) {
 	now := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
-	for value, want := range map[string]time.Duration{"12": 12 * time.Second, now.Add(4 * time.Second).Format(http.TimeFormat): 4 * time.Second, "garbage": 0, "-1": 0, now.Format(http.TimeFormat): 0} {
+	for value, want := range map[string]time.Duration{
+		"1": time.Second, "60": time.Minute, "300": 5 * time.Minute, "301": 5 * time.Minute,
+		"999999999999999999999999":                    5 * time.Minute,
+		now.Add(time.Minute).Format(http.TimeFormat):  time.Minute,
+		now.Add(time.Hour).Format(http.TimeFormat):    5 * time.Minute,
+		now.Add(-time.Minute).Format(http.TimeFormat): 0,
+		"garbage": 0, "-1": 0, now.Format(http.TimeFormat): 0,
+	} {
 		if got := runtimeRetryAfter(value, now); got != want {
 			t.Errorf("Retry-After %q = %v, want %v", value, got, want)
 		}
