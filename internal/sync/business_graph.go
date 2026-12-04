@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,8 +43,7 @@ func conversationObjectKey(deviceID string, item domain.ConversationItem) string
 	return TypeConversation + ":" + deviceID + ":" + item.ID + ":" + timeVersion(item.CreatedAt)
 }
 
-func exportTaskGraph(ctx context.Context, database *store.Store, deviceID string, applied appliedLookup, pendingConversations map[string][]domain.ConversationItem) ([]domain.SyncObject, error) {
-	var result []domain.SyncObject
+func walkTaskGraph(ctx context.Context, database *store.Store, deviceID string, projects []domain.Project, excludedProjects map[string]bool, pendingConversations map[string][]domain.ConversationItem, pendingOnly, metadataOnly bool, window *graphExportWindow, emit func(domain.SyncObject) error) error {
 	add := func(kind, id, projectID, taskID string, value any, version string) error {
 		raw, err := json.Marshal(value)
 		if err != nil {
@@ -53,145 +53,166 @@ func exportTaskGraph(ctx context.Context, database *store.Store, deviceID string
 		if err != nil {
 			return err
 		}
-		result = append(result, domain.SyncObject{Type: kind, ID: id, Operation: "upsert", Payload: envelopeRaw, RemoteVersion: version, IdempotencyKey: kind + ":" + id + ":" + version})
-		return nil
+		return emit(domain.SyncObject{Type: kind, ID: id, Operation: "upsert", Payload: envelopeRaw, RemoteVersion: version, IdempotencyKey: kind + ":" + id + ":" + version})
 	}
-	projects, err := database.ListProjects(ctx)
-	if err != nil {
-		return nil, err
+	if window != nil {
+		projects = slices.Clone(projects)
+		slices.SortFunc(projects, func(a, b domain.Project) int { return strings.Compare(a.ID, b.ID) })
 	}
 	for _, project := range projects {
-		if database.IsManagedChannelProject(ctx, project.ID) || domain.IsSystemManagedProject(project) {
+		if excludedProjects[project.ID] || (window != nil && project.ID < window.cursor.project) {
 			continue
 		}
-		project.DefaultWorkspaceID = ""
-		project.KnowledgeRevision = 0
-		if err := add(TypeProject, project.ID, project.ID, "", project, timeVersion(project.UpdatedAt)); err != nil {
-			return nil, err
-		}
-		workspaces, err := database.ListWorkspaces(ctx, project.ID)
-		if err != nil {
-			return nil, err
-		}
-		for _, workspace := range workspaces {
-			if workspace.ReadOnly || (workspace.OwnerDeviceID != "" && workspace.OwnerDeviceID != deviceID) {
-				continue
+		if window == nil {
+			project.DefaultWorkspaceID = ""
+			project.KnowledgeRevision = 0
+			if err := add(TypeProject, project.ID, project.ID, "", project, timeVersion(project.UpdatedAt)); err != nil {
+				return err
 			}
-			meta := workspaceMetadata{
-				ID: workspace.ID, ProjectID: workspace.ProjectID, Name: workspace.Name, Transport: workspace.Transport,
-				SSHHost: workspace.SSHHost, SSHUser: workspace.SSHUser, SSHPort: workspace.SSHPort,
-				SSHAuth: workspace.SSHAuth, SSHConfigured: workspace.SSHPasswordConfigured, Distro: workspace.Distro,
-				OwnerDeviceID: deviceID, ReadOnly: true, CreatedAt: workspace.CreatedAt, UpdatedAt: workspace.UpdatedAt,
+			workspaces, err := database.ListWorkspaces(ctx, project.ID)
+			if err != nil {
+				return err
 			}
-			if err := add(TypeWorkspace, deviceID+":"+workspace.ID, project.ID, "", meta, timeVersion(workspace.UpdatedAt)); err != nil {
-				return nil, err
+			for _, workspace := range workspaces {
+				if workspace.ReadOnly || (workspace.OwnerDeviceID != "" && workspace.OwnerDeviceID != deviceID) {
+					continue
+				}
+				meta := workspaceMetadata{
+					ID: workspace.ID, ProjectID: workspace.ProjectID, Name: workspace.Name, Transport: workspace.Transport,
+					SSHHost: workspace.SSHHost, SSHUser: workspace.SSHUser, SSHPort: workspace.SSHPort,
+					SSHAuth: workspace.SSHAuth, SSHConfigured: workspace.SSHPasswordConfigured, Distro: workspace.Distro,
+					OwnerDeviceID: deviceID, ReadOnly: true, CreatedAt: workspace.CreatedAt, UpdatedAt: workspace.UpdatedAt,
+				}
+				if err := add(TypeWorkspace, deviceID+":"+workspace.ID, project.ID, "", meta, timeVersion(workspace.UpdatedAt)); err != nil {
+					return err
+				}
 			}
 		}
 		tasks, err := database.ListTasks(ctx, project.ID)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if window != nil {
+			slices.SortFunc(tasks, func(a, b domain.Task) int { return strings.Compare(a.ID, b.ID) })
 		}
 		for _, task := range tasks {
-			if task.ReadOnly {
+			if task.ReadOnly || (window != nil && project.ID == window.cursor.project && task.ID < window.cursor.task) {
 				continue
 			}
-			task.Code = ""
-			task.RuntimeConfigSnapshotID = ""
-			task.WorktreeDir = ""
-			task.TaskWorkspacePath = ""
-			task.OwnerDeviceID = deviceID
-			task.ReadOnly = true
 			prefix := deviceID + ":"
-			if err := add(TypeTask, prefix+task.ID, project.ID, task.ID, task, timeVersion(task.UpdatedAt)); err != nil {
-				return nil, err
-			}
-			agents, err := database.ListTaskAgents(ctx, task.ID)
-			if err != nil {
-				return nil, err
-			}
-			for _, agent := range agents {
-				agent.RuntimeConfigSnapshotID = ""
-				agent.Backend = ""
-				agent.ModelSource = ""
-				agent.ModelID = ""
-				agent.ModelName = ""
-				agent.WireModel = ""
-				agent.CodexAccountID = ""
-				agent.ReasoningEffort = ""
-				agent.StreamIdleTimeoutMS = 0
-				agent.StreamMaxRetries = 0
-				agent.Filesystem = ""
-				agent.Approval = ""
-				agent.RuntimeConfigValid = false
-				agent.RuntimeConfigError = ""
-				agent.UnreadCount = 0
-				if err := add(TypeTaskAgent, prefix+task.ID+":"+agent.AgentID, project.ID, task.ID, agent, timeVersion(agent.UpdatedAt)); err != nil {
-					return nil, err
+			if window == nil {
+				task.Code = ""
+				task.RuntimeConfigSnapshotID = ""
+				task.WorktreeDir = ""
+				task.TaskWorkspacePath = ""
+				task.OwnerDeviceID = deviceID
+				task.ReadOnly = true
+				if err := add(TypeTask, prefix+task.ID, project.ID, task.ID, task, timeVersion(task.UpdatedAt)); err != nil {
+					return err
+				}
+				agents, err := database.ListTaskAgents(ctx, task.ID)
+				if err != nil {
+					return err
+				}
+				for _, agent := range agents {
+					agent.RuntimeConfigSnapshotID = ""
+					agent.Backend = ""
+					agent.ModelSource = ""
+					agent.ModelID = ""
+					agent.ModelName = ""
+					agent.WireModel = ""
+					agent.CodexAccountID = ""
+					agent.ReasoningEffort = ""
+					agent.StreamIdleTimeoutMS = 0
+					agent.StreamMaxRetries = 0
+					agent.Filesystem = ""
+					agent.Approval = ""
+					agent.RuntimeConfigValid = false
+					agent.RuntimeConfigError = ""
+					agent.UnreadCount = 0
+					if err := add(TypeTaskAgent, prefix+task.ID+":"+agent.AgentID, project.ID, task.ID, agent, timeVersion(agent.UpdatedAt)); err != nil {
+						return err
+					}
 				}
 			}
-			rounds, err := database.SyncRounds(ctx, task.ID)
-			if err != nil {
-				return nil, err
+			emitRound := func(round domain.TaskRound) error {
+				return add(TypeRound, prefix+round.ID, project.ID, task.ID, round, timeVersion(round.FinishedAt))
 			}
-			for _, round := range rounds {
-				if err := add(TypeRound, prefix+round.ID, project.ID, task.ID, round, timeVersion(round.FinishedAt)); err != nil {
-					return nil, err
-				}
-			}
-			turns, err := database.SyncTurns(ctx, task.ID)
-			if err != nil {
-				return nil, err
-			}
-			for _, turn := range turns {
+			emitTurn := func(turn domain.Turn) error {
 				turn.BackendSessionID = ""
 				turn.RuntimeConfigSnapshotID = ""
 				turn.Instruction = ""
 				turn.PromptSnapshot = ""
 				turn.InboxBatchID = ""
-				if err := add(TypeTurn, prefix+turn.ID, project.ID, task.ID, turn, timeVersion(turn.FinishedAt)); err != nil {
-					return nil, err
-				}
+				return add(TypeTurn, prefix+turn.ID, project.ID, task.ID, turn, timeVersion(turn.FinishedAt))
 			}
-			var conversation []domain.ConversationItem
-			if applied == nil {
-				conversation, err = database.SyncConversation(ctx, task.ID)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				conversation = pendingConversations[task.ID]
-			}
-			for _, item := range conversation {
+			emitConversation := func(item domain.ConversationItem) error {
 				item.Sequence = 0
 				item.Payload = nil
-				if err := add(TypeConversation, prefix+item.ID, project.ID, task.ID, item, timeVersion(item.CreatedAt)); err != nil {
-					return nil, err
+				return add(TypeConversation, prefix+item.ID, project.ID, task.ID, item, timeVersion(item.CreatedAt))
+			}
+			if window != nil {
+				if err := window.walkHistory(ctx, database, deviceID, project.ID, task.ID, emitRound, emitTurn, emitConversation); err != nil {
+					return err
+				}
+				continue
+			}
+			if !metadataOnly {
+				rounds, err := database.SyncRounds(ctx, task.ID)
+				if err != nil {
+					return err
+				}
+				for _, round := range rounds {
+					if err := emitRound(round); err != nil {
+						return err
+					}
+				}
+				turns, err := database.SyncTurns(ctx, task.ID)
+				if err != nil {
+					return err
+				}
+				for _, turn := range turns {
+					if err := emitTurn(turn); err != nil {
+						return err
+					}
+				}
+				conversation := pendingConversations[task.ID]
+				if !pendingOnly {
+					conversation, err = database.SyncConversation(ctx, task.ID)
+					if err != nil {
+						return err
+					}
+				}
+				for _, item := range conversation {
+					if err := emitConversation(item); err != nil {
+						return err
+					}
 				}
 			}
 			memory, err := database.TaskMemory(ctx, task.ID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
+				return err
 			}
 			if err == nil {
 				memory.Extra = nil
 				if err := add(TypeTaskMemory, prefix+task.ID, project.ID, task.ID, memory, timeVersion(memory.UpdatedAt)); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			hardwareGroups, err := database.HardwareGroups(ctx, task.ID)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			for _, group := range hardwareGroups {
 				group.CredentialRef = ""
 				group.Access = domain.HardwareAccessReadOnly
 				if err := add(TypeHardware, prefix+task.ID+":"+group.ID, project.ID, task.ID, group, timeVersion(group.UpdatedAt)); err != nil {
-					return nil, err
+					return err
 				}
 			}
 		}
 	}
-	return result, nil
+	return nil
 }
 
 // conversationFullScanThreshold bounds the random row lookups used to load a

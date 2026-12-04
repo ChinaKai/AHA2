@@ -210,7 +210,7 @@ func (s *Server) executeSyncRun(appCtx context.Context, ownerID string) {
 		fail(errors.New("sync token is not configured"))
 		return
 	}
-	runner := syncer.Runner{Store: database, Secrets: s.secrets, Scope: localSyncScope, TokenRef: localSyncTokenRef}
+	runner := syncer.Runner{Store: database, Secrets: s.secrets, Scope: localSyncScope, TokenRef: localSyncTokenRef, ExportCursor: &s.syncExportCursor}
 	retrySyncBusy := func(step string) func(int, error) {
 		return func(attempt int, err error) {
 			s.logger.Warn("sync run retrying after sqlite busy", "step", step, "attempt", attempt, "error", err)
@@ -230,7 +230,7 @@ func (s *Server) executeSyncRun(appCtx context.Context, ownerID string) {
 		s.setSyncRunTotal(preview)
 		// A truncated remote scan leaves pages unexamined, so it is not a
 		// reliable "no changes" signal even when the visible counts are zero.
-		if preview.Upserts == 0 && preview.Deletes == 0 && preview.RemoteUpserts == 0 && preview.RemoteDeletes == 0 && !preview.RemoteTruncated {
+		if preview.Upserts == 0 && preview.Deletes == 0 && preview.RemoteUpserts == 0 && preview.RemoteDeletes == 0 && !preview.RemoteTruncated && !preview.LocalTruncated {
 			s.logger.Info("sync run found no new changes", "pending", preview.Pending, "conflicts", preview.Conflicts)
 		}
 	}

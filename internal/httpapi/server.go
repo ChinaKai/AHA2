@@ -25,6 +25,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/managedprocess"
 	"github.com/ChinaKai/AHA2/internal/outboundproxy"
 	"github.com/ChinaKai/AHA2/internal/store"
+	syncer "github.com/ChinaKai/AHA2/internal/sync"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 	"github.com/ChinaKai/AHA2/internal/workspaceterminal"
 )
@@ -91,7 +92,9 @@ type Config struct {
 	// Zero keeps the production default; tests use a very short value to
 	// exercise the 504 response without waiting ten seconds.
 	BackupPreviewTimeout time.Duration
-	StartedAt            time.Time
+	// AgentContextTimeout overrides the ten-second default for Task context reads.
+	AgentContextTimeout time.Duration
+	StartedAt           time.Time
 }
 
 type Server struct {
@@ -131,6 +134,8 @@ type Server struct {
 	trustSSHHostKey          func(context.Context, string, string) (hardware.SSHHostKeyInfo, error)
 	pairADB                  func(context.Context, string, string) (string, error)
 	backupPreviewTimeout     time.Duration
+	agentContextTimeout      time.Duration
+	agentContextReads        agentContextReads
 	executeADB               func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	executeADBUSB            func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	executeADBTCP            func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
@@ -143,6 +148,7 @@ type Server struct {
 	localOwnerIngest         bool
 	localOwnerMessageLimiter *localOwnerMessageLimiter
 	syncRunMu                sync.RWMutex
+	syncExportCursor         syncer.ExportCursor
 	syncRun                  syncRunProgress
 	syncNextRunAt            time.Time
 	syncLoopStarted          bool
@@ -281,6 +287,7 @@ func New(config Config) *Server {
 		knowledgeVault:           config.KnowledgeVault,
 		knowledgeVaultSync:       config.KnowledgeVaultSync,
 		backupPreviewTimeout:     config.BackupPreviewTimeout,
+		agentContextTimeout:      config.AgentContextTimeout,
 	}
 	if server.app != nil && server.hardware != nil {
 		server.app.SetPetHardwareDisconnector(server.hardware)

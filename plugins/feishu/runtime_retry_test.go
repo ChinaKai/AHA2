@@ -94,3 +94,25 @@ func TestRuntimeRetryAfter(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeClaimBackoffResetsAfterSuccess(t *testing.T) {
+	var backoff runtimePollBackoff
+	for _, window := range []time.Duration{2, 4, 8, 16, 30, 30} {
+		window *= time.Second
+		if delay := backoff.next(runtimeStatusError(503), time.Second); delay < window/2 || delay >= window {
+			t.Fatalf("delay=%v, window=%v", delay, window)
+		}
+	}
+	if delay := backoff.next(runtimeRetryHint{status: 429, delay: time.Minute}, time.Second); delay != time.Minute {
+		t.Fatalf("Retry-After delay=%v", delay)
+	}
+	if delay := backoff.next(nil, 500*time.Millisecond); delay != 500*time.Millisecond {
+		t.Fatalf("healthy delay=%v", delay)
+	}
+	if delay := backoff.next(context.DeadlineExceeded, time.Second); delay < time.Second || delay >= 2*time.Second {
+		t.Fatalf("reset delay=%v", delay)
+	}
+	if delay := backoff.next(runtimeStatusError(401), time.Second); delay != time.Second {
+		t.Fatalf("401 delay=%v", delay)
+	}
+}

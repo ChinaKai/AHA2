@@ -141,6 +141,7 @@ type serveOptions struct {
 	allowCrossOrigin      bool
 	agentAPIURL           string
 	attachmentMaxBytes    int64
+	agentContextTimeout   time.Duration
 	mailTaskBaseURL       string
 	mailDownloadBaseURL   string
 	mailDownloadListen    string
@@ -188,6 +189,7 @@ func parseServeOptions(name string, args []string) (serveOptions, error) {
 	secureCookie := flags.Bool("secure-cookie", envBool("AHA2_SECURE_COOKIE"), "mark session cookie Secure")
 	allowCrossOrigin := flags.Bool("allow-cross-origin", envBool("AHA2_ALLOW_CROSS_ORIGIN"), "disable Origin host validation for reverse proxies and embedded WebViews")
 	agentAPIURL := flags.String("agent-api-url", os.Getenv("AHA2_AGENT_API_URL"), "Agent-reachable AHA2 base URL (https or loopback; optional)")
+	agentContextTimeout := flags.Duration("agent-context-timeout", 10*time.Second, "deadline for reading a Task agent context")
 	attachmentMaxMiB := flags.Int64("attachment-materialize-max-mib", workspace.DefaultScratchAttachmentBytes>>20, "maximum size in MiB for one Task attachment copied to Agent scratch (1-200)")
 	// Removed switch. Kept as a parse-only no-op so service definitions written
 	// by an older installer still start; it cannot re-enable plaintext HTTP.
@@ -220,6 +222,9 @@ func parseServeOptions(name string, args []string) (serveOptions, error) {
 	if *attachmentMaxMiB < 1 || *attachmentMaxMiB > workspace.MaxScratchAttachmentBytes>>20 {
 		return serveOptions{}, fmt.Errorf("attachment-materialize-max-mib must be between 1 and %d", workspace.MaxScratchAttachmentBytes>>20)
 	}
+	if *agentContextTimeout <= 0 {
+		return serveOptions{}, fmt.Errorf("agent-context-timeout must be positive")
+	}
 	deprecatedLiveInput := deprecatedLiveInputSettings(flags)
 	deprecatedAgentAPIInsecure := deprecatedAgentAPIInsecureSettings(flags)
 	knowledgeVaultEnabledSet := false
@@ -235,6 +240,7 @@ func parseServeOptions(name string, args []string) (serveOptions, error) {
 		listen: *listen, dataDir: *dataDir, setupToken: *setupToken, setupTokenFile: *setupTokenFile,
 		secureCookie: *secureCookie, allowCrossOrigin: *allowCrossOrigin, agentAPIURL: *agentAPIURL,
 		attachmentMaxBytes:  *attachmentMaxMiB << 20,
+		agentContextTimeout: *agentContextTimeout,
 		mailTaskBaseURL:     *mailTaskBaseURL,
 		mailDownloadBaseURL: *mailDownloadBaseURL, mailDownloadListen: *mailDownloadListen,
 		logLevel: *logLevel, codexBinary: *codexBinary,
@@ -651,6 +657,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		Browser:                browserService,
 		CodexAccounts:          codexAccounts,
 		AgentCapabilities:      agentCapabilities,
+		AgentContextTimeout:    options.agentContextTimeout,
 		ScratchAttachmentLimit: options.attachmentMaxBytes,
 		ManagedProcesses:       managedProcesses,
 		OutboundProxy:          proxyRuntime,

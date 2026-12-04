@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -813,29 +814,71 @@ func (s *Server) agentContext(writer http.ResponseWriter, request *http.Request)
 }
 
 func (s *Server) contextForAgent(writer http.ResponseWriter, request *http.Request, agentID string) {
-	taskID := request.PathValue("id")
-	task, err := s.store.Task(request.Context(), taskID)
-	if err != nil {
-		mirror, mirrorErr := s.store.RemoteTaskDetailMirror(request.Context(), taskID)
-		if mirrorErr != nil {
-			writeError(writer, http.StatusNotFound, "task_not_found")
-			return
-		}
-		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "task": mirror.Task, "turns": mirror.Turns, "memory": compactTaskMemory(mirror.Memory), "context": map[string]any{"agent_id": agentID, "usage": map[string]any{}, "metrics": map[string]any{}}})
-		return
+	timeout := s.agentContextTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
-	memory, _ := s.store.TaskMemory(request.Context(), taskID)
-	round, _ := s.store.LatestRound(request.Context(), taskID)
-	turns, _ := s.store.TurnsForRound(request.Context(), round.ID)
+	ctx, cancel := context.WithTimeout(request.Context(), timeout)
+	defer cancel()
+	key := agentContextKey{task: request.PathValue("id"), agent: agentID}
+	data, err := s.agentContextReads.read(ctx, key, timeout, s.loadAgentContext)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		writeError(writer, http.StatusGatewayTimeout, "context_timeout")
+	case store.IsDatabaseUnavailable(err):
+		writeError(writer, http.StatusServiceUnavailable, "context_unavailable")
+	case errors.Is(err, sql.ErrNoRows):
+		writeError(writer, http.StatusNotFound, "task_not_found")
+	case err != nil:
+		writeError(writer, http.StatusInternalServerError, "context_failed")
+	default:
+		writeJSON(writer, http.StatusOK, data)
+	}
+}
+
+func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map[string]any, error) {
+	taskID, agentID := key.task, key.agent
+	task, err := s.store.Task(ctx, taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		mirror, mirrorErr := s.store.RemoteTaskDetailMirror(ctx, taskID)
+		if mirrorErr != nil {
+			return nil, mirrorErr
+		}
+		return map[string]any{"ok": true, "task": mirror.Task, "turns": mirror.Turns, "memory": compactTaskMemory(mirror.Memory), "context": map[string]any{"agent_id": agentID, "usage": map[string]any{}, "metrics": map[string]any{}}}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	memory, err := s.store.TaskMemory(ctx, taskID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	round, err := s.store.LatestRound(ctx, taskID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	turns, err := s.store.TurnsForRound(ctx, round.ID)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	applyRoundTiming(&round, now)
 	applyTurnTimings(turns, now)
-	s.applyTurnContextUsage(request.Context(), turns)
-	agentTurns, _ := s.store.ListTurns(request.Context(), taskID)
-	s.applyTurnContextUsage(request.Context(), agentTurns)
+	s.applyTurnContextUsage(ctx, turns)
+	agentTurns, err := s.store.ListTurns(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	s.applyTurnContextUsage(ctx, agentTurns)
 	latest := latestTurnForAgent(agentTurns, agentID)
-	sessions, _ := s.store.ListBackendSessionsForAgent(request.Context(), taskID, agentID)
-	workspace, _ := s.runtimeWorkspace(request.Context(), task.WorkspaceID)
+	sessions, err := s.store.ListBackendSessionsForAgent(ctx, taskID, agentID)
+	if err != nil {
+		return nil, err
+	}
+	workspace, err := s.runtimeWorkspace(ctx, task.WorkspaceID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
 	// The recorded window is authoritative. Claude's official models record none,
 	// because the CLI reports none, so fall back to a known value for display
 	// only -- it is never written back to the turn, and therefore never reaches
@@ -845,12 +888,12 @@ func (s *Server) contextForAgent(writer http.ResponseWriter, request *http.Reque
 	// it: resolving afterwards left the page showing a window with no share of it
 	// used, which reads as "unknown" for a Task that has a perfectly good window.
 	if latest.ContextWindow <= 0 {
-		latest.ContextWindow = s.displayContextWindow(request.Context(), latest, workspace)
+		latest.ContextWindow = s.displayContextWindow(ctx, latest, workspace)
 	}
 	metrics := contextMetrics(latest, sessions, workspace, agentTurns)
 	if active, ok := activeBackendSession(sessions); ok {
 		size, exists := backendSessionArtifactSize(
-			request.Context(), active, workspace, taskRuntimeWorkDir(task, workspace),
+			ctx, active, workspace, taskRuntimeWorkDir(task, workspace),
 		)
 		metrics["session_size_bytes"] = size
 		metrics["session_exists"] = exists
@@ -867,10 +910,10 @@ func (s *Server) contextForAgent(writer http.ResponseWriter, request *http.Reque
 		"prompt_chars": latest.PromptChars, "context_window": latest.ContextWindow,
 		"usage": contextUsage, "context_percent": contextPercent, "metrics": metrics,
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{
+	return map[string]any{
 		"ok": true, "task": task, "latest_round": round, "turns": turns,
 		"memory": compactTaskMemory(memory), "context": contextData,
-	})
+	}, nil
 }
 
 // displayContextWindow resolves the context window a Claude turn actually ran

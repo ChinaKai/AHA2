@@ -91,3 +91,18 @@ func retryRuntimeInbound(parent context.Context, send func(context.Context) erro
 		}
 	}
 }
+
+type runtimePollBackoff struct {
+	window time.Duration
+}
+
+func (b *runtimePollBackoff) next(err error, normal time.Duration) time.Duration {
+	if err == nil {
+		b.window = 0
+	}
+	if !retryableRuntimeError(err) {
+		return normal
+	}
+	b.window = min(30*time.Second, max(2*time.Second, 2*b.window))
+	return runtimeDelay(err, b.window)
+}

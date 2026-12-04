@@ -294,10 +294,12 @@ func (c *runtimeClient) complete(ctx context.Context, command command, success b
 }
 
 func registrationLoop(ctx context.Context, client *runtimeClient) error {
-	for {
+	var backoff runtimePollBackoff
+	for ctx.Err() == nil {
 		commands, err := client.claimCommands(ctx)
+		delay := backoff.next(err, time.Second)
 		if err != nil {
-			time.Sleep(time.Second)
+			waitRuntime(ctx, delay)
 			continue
 		}
 		for _, item := range commands {
@@ -307,8 +309,9 @@ func registrationLoop(ctx context.Context, client *runtimeClient) error {
 			}
 			return registerApp(ctx, client, item)
 		}
-		time.Sleep(time.Second)
+		waitRuntime(ctx, delay)
 	}
+	return ctx.Err()
 }
 
 func registerApp(ctx context.Context, client *runtimeClient, item command) error {
@@ -508,22 +511,29 @@ func (r *channelHealthReporter) notify() {
 // interval, so the control plane can distinguish a live plugin from a stale
 // "ready" row left behind by a dead process or an expired capability.
 func (r *channelHealthReporter) run(ctx context.Context) {
-	ticker := time.NewTicker(channelHeartbeatInterval)
-	defer ticker.Stop()
-	for {
+	var backoff runtimePollBackoff
+	for ctx.Err() == nil {
 		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
 		case <-r.wake:
+		default:
 		}
 		status, errorCode, metadata := r.state.snapshot()
-		if status == "" {
+		reportCtx, cancel := context.WithTimeout(ctx, channelHealthTimeout)
+		err := r.report(reportCtx, status, errorCode, metadata)
+		cancel()
+		delay := backoff.next(err, channelHeartbeatInterval)
+		if retryableRuntimeError(err) {
+			// Coalesce lifecycle notifications while the server is unavailable.
+			waitRuntime(ctx, delay)
 			continue
 		}
-		reportCtx, cancel := context.WithTimeout(context.Background(), channelHealthTimeout)
-		_ = r.report(reportCtx, status, errorCode, metadata)
-		cancel()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		case <-r.wake:
+		}
+		timer.Stop()
 	}
 }
 
@@ -910,10 +920,12 @@ func (c *runtimeClient) inbound(ctx context.Context, payload map[string]any) err
 }
 
 func (c *runtimeClient) commandLoop(ctx context.Context, client *lark.Client, boot bootstrap) {
+	var backoff runtimePollBackoff
 	for ctx.Err() == nil {
 		commands, err := c.claimCommands(ctx)
+		delay := backoff.next(err, time.Second)
 		if err != nil {
-			time.Sleep(time.Second)
+			waitRuntime(ctx, delay)
 			continue
 		}
 		for _, item := range commands {
@@ -960,7 +972,7 @@ func (c *runtimeClient) commandLoop(ctx context.Context, client *lark.Client, bo
 				_ = c.complete(ctx, item, false, map[string]any{}, "unsupported_command")
 			}
 		}
-		time.Sleep(time.Second)
+		waitRuntime(ctx, time.Second)
 	}
 }
 
@@ -1210,14 +1222,16 @@ func defaultFeishuMenuKeys() []string {
 }
 
 func (c *runtimeClient) deliveryLoop(ctx context.Context, client *lark.Client) {
+	var backoff runtimePollBackoff
 	for ctx.Err() == nil {
 		var result struct {
 			Deliveries        []delivery `json:"deliveries"`
 			ProviderThreadAck bool       `json:"provider_thread_ack"`
 		}
 		err := c.request(ctx, http.MethodPost, "/api/channel-runtime/v1/instances/"+c.instanceID+"/deliveries:claim", map[string]any{"schema_version": 1, "limit": 20}, &result)
+		delay := backoff.next(err, time.Second)
 		if err != nil {
-			time.Sleep(time.Second)
+			waitRuntime(ctx, delay)
 			continue
 		}
 		for _, item := range result.Deliveries {
@@ -1225,7 +1239,7 @@ func (c *runtimeClient) deliveryLoop(ctx context.Context, client *lark.Client) {
 			c.deliver(ctx, client, item)
 		}
 		if len(result.Deliveries) == 0 {
-			time.Sleep(500 * time.Millisecond)
+			waitRuntime(ctx, 500*time.Millisecond)
 		}
 	}
 }

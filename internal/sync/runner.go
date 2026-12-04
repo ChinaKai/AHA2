@@ -26,6 +26,7 @@ type Runner struct {
 	TokenRef        string
 	PassphraseRef   string
 	SecretSelection *SecretSelection
+	ExportCursor    *ExportCursor
 	Progress        func(phase, detail string, completed int)
 	// OnPreview is called by RunOnce after it has computed the same summary
 	// Preview would report. Scheduled runs set it so the authoritative export
@@ -38,6 +39,7 @@ type Preview struct {
 	Deletes         int  `json:"deletes"`
 	RemoteUpserts   int  `json:"remote_upserts"`
 	RemoteDeletes   int  `json:"remote_deletes"`
+	LocalTruncated  bool `json:"local_truncated,omitempty"`
 	RemoteTruncated bool `json:"remote_truncated,omitempty"`
 	Pending         int  `json:"pending"`
 	Conflicts       int  `json:"conflicts"`
@@ -48,17 +50,9 @@ func (r Runner) Preview(ctx context.Context) (Preview, error) {
 	if err != nil {
 		return Preview{}, err
 	}
-	objects, err := ExportPendingBusinessObjectsForDevice(ctx, r.Store, settings.DeviceID)
+	result, err := r.prepareLocalExport(ctx, settings.DeviceID, false, exportObjectLimit, exportHistoryLimit, exportTimeLimit)
 	if err != nil {
 		return Preview{}, err
-	}
-	result := Preview{}
-	for _, object := range objects {
-		if object.Operation == "delete" {
-			result.Deletes++
-		} else {
-			result.Upserts++
-		}
 	}
 	result.Pending, err = r.Store.SyncOutboxCount(ctx, r.scope())
 	if err != nil {
@@ -198,37 +192,24 @@ func (r Runner) RunOnce(ctx context.Context) error {
 	// The remote preview scan (when scheduled) is the only work left in the
 	// preview phase; the authoritative export belongs to preparing.
 	r.report("preparing", "分析差异", 0)
-	// The export already excludes identities recorded as applied. EnqueueSync
-	// still deduplicates by idempotency key, so an object applied by a
-	// concurrent writer between the export and this loop is harmless.
-	objects, err := ExportPendingBusinessObjectsForDevice(ctx, r.Store, settings.DeviceID)
-	if err != nil {
-		return err
-	}
 	if r.OnPreview != nil {
-		for _, object := range objects {
-			if object.Operation == "delete" {
-				preview.Deletes++
-			} else {
-				preview.Upserts++
-			}
-		}
 		preview.Pending, err = r.Store.SyncOutboxCount(ctx, r.scope())
 		if err != nil {
 			return err
 		}
+	}
+	local, err := r.prepareLocalExport(ctx, settings.DeviceID, true, exportObjectLimit, exportHistoryLimit, exportTimeLimit)
+	if err != nil {
+		return err
+	}
+	if r.OnPreview != nil {
+		preview.Upserts, preview.Deletes, preview.LocalTruncated = local.Upserts, local.Deletes, local.LocalTruncated
 		conflicts, conflictErr := r.Store.SyncConflicts(ctx, r.scope())
 		if conflictErr != nil {
 			return conflictErr
 		}
 		preview.Conflicts = len(conflicts)
 		r.OnPreview(preview)
-		r.report("preparing", "写入待上传变更", 0)
-	}
-	for _, object := range objects {
-		if err := r.Store.EnqueueSync(ctx, domain.SyncOutboxItem{Scope: r.scope(), Object: object}); err != nil {
-			return err
-		}
 	}
 	selection := r.SecretSelection
 	if selection == nil && passphraseConfigured && passphrase != "" {
@@ -263,7 +244,11 @@ func (r Runner) RunOnce(ctx context.Context) error {
 		return err
 	}
 	r.report("finalizing", "确认最终状态", 0)
-	r.report("complete", "同步完成", 0)
+	detail := "同步完成"
+	if local.LocalTruncated {
+		detail = "本轮同步完成，下轮继续扫描本地变更"
+	}
+	r.report("complete", detail, 0)
 	return nil
 }
 

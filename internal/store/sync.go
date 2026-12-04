@@ -84,6 +84,39 @@ func (s *Store) CompleteSyncReplay(ctx context.Context, scope string) error {
 }
 
 func (s *Store) EnqueueSync(ctx context.Context, item domain.SyncOutboxItem) error {
+	return enqueueSync(item, func(args ...any) (sql.Result, error) {
+		return s.db.ExecContext(ctx, enqueueSyncSQL, args...)
+	})
+}
+
+// EnqueueSyncBatch commits one bounded window of outbox objects atomically.
+func (s *Store) EnqueueSyncBatch(ctx context.Context, items []domain.SyncOutboxItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	statement, err := tx.PrepareContext(ctx, enqueueSyncSQL)
+	if err != nil {
+		return err
+	}
+	defer statement.Close()
+	for _, item := range items {
+		if err := enqueueSync(item, func(args ...any) (sql.Result, error) {
+			return statement.ExecContext(ctx, args...)
+		}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+const enqueueSyncSQL = `INSERT OR IGNORE INTO sync_outbox(id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+
+func enqueueSync(item domain.SyncOutboxItem, insert func(...any) (sql.Result, error)) error {
 	if item.ID == "" {
 		item.ID = domain.NewID("sync")
 	}
@@ -108,7 +141,7 @@ func (s *Store) EnqueueSync(ctx context.Context, item domain.SyncOutboxItem) err
 	if sourceVersion == "" {
 		sourceVersion = item.Object.RemoteVersion
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO sync_outbox(id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := insert(
 		item.ID, item.Scope, item.Object.Type, item.Object.ID, item.Object.Operation, string(payload), item.Object.BaseVersion, sourceVersion, item.Object.IdempotencyKey, "pending", 0, "", "", timeString(item.CreatedAt), timeString(item.UpdatedAt))
 	return err
 }
@@ -186,6 +219,14 @@ const syncAppliedLookupBatch = 500
 // the same primary-key lookups, and duplicate keys in the input are queried
 // once.
 func (s *Store) SyncAppliedKeys(ctx context.Context, keys []string) (map[string]struct{}, error) {
+	return s.syncKnownKeys(ctx, keys, "sync_applied")
+}
+
+func (s *Store) SyncAppliedOrQueuedKeys(ctx context.Context, keys []string) (map[string]struct{}, error) {
+	return s.syncKnownKeys(ctx, keys, "(SELECT idempotency_key FROM sync_applied UNION ALL SELECT idempotency_key FROM sync_outbox)")
+}
+
+func (s *Store) syncKnownKeys(ctx context.Context, keys []string, source string) (map[string]struct{}, error) {
 	result := map[string]struct{}{}
 	if len(keys) == 0 {
 		return result, nil
@@ -220,7 +261,7 @@ func (s *Store) SyncAppliedKeys(ctx context.Context, keys []string) (map[string]
 			placeholders = append(placeholders, '?')
 			args[index] = key
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT idempotency_key FROM sync_applied WHERE idempotency_key IN (`+string(placeholders)+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT idempotency_key FROM `+source+` WHERE idempotency_key IN (`+string(placeholders)+`)`, args...)
 		if err != nil {
 			return nil, err
 		}

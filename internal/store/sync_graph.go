@@ -135,7 +135,7 @@ func (s *Store) remoteTaskMirror(ctx context.Context, publicID string, includeCo
 		}
 		return mirror, nil
 	}
-	return RemoteTaskMirror{}, fmt.Errorf("remote task not found")
+	return RemoteTaskMirror{}, fmt.Errorf("remote task not found: %w", sql.ErrNoRows)
 }
 
 func (s *Store) RemoteConversationPageForAgent(
@@ -368,7 +368,15 @@ func (s *Store) remoteTaskObjects(ctx context.Context, ownerDeviceID, taskID str
 }
 
 func (s *Store) SyncRounds(ctx context.Context, taskID string) ([]domain.TaskRound, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+roundColumns+` FROM task_rounds WHERE task_id=? ORDER BY sequence`, taskID)
+	return s.syncRounds(ctx, `WHERE task_id=? ORDER BY sequence`, taskID)
+}
+
+func (s *Store) SyncRoundsPage(ctx context.Context, taskID string, after int64, limit int) ([]domain.TaskRound, error) {
+	return s.syncRounds(ctx, `WHERE task_id=? AND sequence>? ORDER BY sequence LIMIT ?`, taskID, after, limit)
+}
+
+func (s *Store) syncRounds(ctx context.Context, selection string, args ...any) ([]domain.TaskRound, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+roundColumns+` FROM task_rounds `+selection, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -427,7 +435,15 @@ func scanSyncTurn(scanner interface{ Scan(...any) error }) (domain.Turn, error) 
 }
 
 func (s *Store) SyncTurns(ctx context.Context, taskID string) ([]domain.Turn, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+syncTurnColumns+` FROM turns WHERE task_id=? ORDER BY sequence`, taskID)
+	return s.syncTurns(ctx, `WHERE task_id=? ORDER BY sequence`, taskID)
+}
+
+func (s *Store) SyncTurnsPage(ctx context.Context, taskID string, after int64, limit int) ([]domain.Turn, error) {
+	return s.syncTurns(ctx, `WHERE task_id=? AND sequence>? ORDER BY sequence LIMIT ?`, taskID, after, limit)
+}
+
+func (s *Store) syncTurns(ctx context.Context, selection string, args ...any) ([]domain.Turn, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+syncTurnColumns+` FROM turns `+selection, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +474,27 @@ func (s *Store) SyncConversation(ctx context.Context, taskID string) ([]domain.C
 		var item domain.ConversationItem
 		var created string
 		if err := rows.Scan(&item.Sequence, &item.ID, &item.TaskID, &item.RoundID, &item.TurnID, &item.AgentID, &item.StreamAgentID, &item.FromAgentID, &item.ToAgentID, &item.RouteKind, &item.Category, &item.Kind, &item.Summary, &created); err != nil {
+			return nil, err
+		}
+		item.CreatedAt = parseTime(created)
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+// SyncConversationIdentityPage reads a finite ordered window without loading
+// summaries or payloads. Callers fetch details only for unscheduled identities.
+func (s *Store) SyncConversationIdentityPage(ctx context.Context, taskID string, after int64, limit int) ([]domain.ConversationItem, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT sequence,id,created_at FROM conversation_items WHERE task_id=? AND sequence>? ORDER BY sequence LIMIT ?`, taskID, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []domain.ConversationItem
+	for rows.Next() {
+		var item domain.ConversationItem
+		var created string
+		if err := rows.Scan(&item.Sequence, &item.ID, &created); err != nil {
 			return nil, err
 		}
 		item.CreatedAt = parseTime(created)

@@ -213,193 +213,11 @@ func exportBusinessObjectsForDevice(ctx context.Context, database *store.Store, 
 		pendingConversations = pending
 	}
 	var result []domain.SyncObject
-	excludedProjects, err := database.ManagedChannelProjectIDs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	allProjects, err := database.ListProjects(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, project := range allProjects {
-		if domain.IsSystemManagedProject(project) {
-			excludedProjects[project.ID] = true
-		}
-	}
-	add := func(kind, id, version string, value any) error {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return err
-		}
-		result = append(result, domain.SyncObject{Type: kind, ID: id, Operation: "upsert", Payload: raw, RemoteVersion: version, IdempotencyKey: kind + ":" + id + ":" + version})
+	if err := walkBusinessObjects(ctx, database, ownerDeviceID, applied != nil, pendingConversations, nil, func(object domain.SyncObject) error {
+		result = append(result, object)
 		return nil
-	}
-	if ownerDeviceID != "" {
-		graph, err := exportTaskGraph(ctx, database, ownerDeviceID, applied, pendingConversations)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, graph...)
-		projects, err := database.ListProjects(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, project := range projects {
-			if excludedProjects[project.ID] {
-				continue
-			}
-			lines, err := database.ListProductLines(ctx, project.ID)
-			if err != nil {
-				return nil, err
-			}
-			for _, line := range lines {
-				if err := add(TypeProductLine, line.ID, timeVersion(line.UpdatedAt), line); err != nil {
-					return nil, err
-				}
-				item := &result[len(result)-1]
-				item.IdempotencyKey = payloadIdempotencyKey(TypeProductLine, line.ID, "v1", item.Payload)
-			}
-		}
-	}
-	tombstones, err := database.ListSyncTombstones(ctx)
-	if err != nil {
+	}); err != nil {
 		return nil, err
-	}
-	for _, tombstone := range tombstones {
-		result = append(result, domain.SyncObject{
-			Type: tombstone.ObjectType, ID: tombstone.ObjectID, Operation: "delete",
-			RemoteVersion: tombstone.Version, IdempotencyKey: tombstone.SyncKey,
-		})
-	}
-	bindings, err := database.ListKnowledgeLibraryBindings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, binding := range bindings {
-		if excludedProjects[binding.ProjectID] {
-			continue
-		}
-		if err := add(TypeKnowledgeBinding, binding.LibraryID, timeVersion(binding.UpdatedAt), binding); err != nil {
-			return nil, err
-		}
-	}
-	proposals, err := database.ListKnowledgeProposals(ctx, "", "")
-	if err != nil {
-		return nil, err
-	}
-	addProposal := func(v domain.KnowledgeProposal) error {
-		if excludedProjects[v.Proposed.ProjectID] {
-			return nil
-		}
-		v.SourceTaskID, v.SourceTurnID = "", ""
-		v.Proposed.SourceTaskID, v.Proposed.SourceTurnID = "", ""
-		if v.BaseEntry != nil {
-			base := *v.BaseEntry
-			base.SourceTaskID, base.SourceTurnID = "", ""
-			v.BaseEntry = &base
-		}
-		version := timeVersion(v.UpdatedAt)
-		if version == "" {
-			version = timeVersion(v.CreatedAt)
-		}
-		if err := add(TypeKnowledgeProposal, v.ID, version, v); err != nil {
-			return err
-		}
-		item := &result[len(result)-1]
-		item.IdempotencyKey = payloadIdempotencyKey(TypeKnowledgeProposal, v.ID, "v1", item.Payload)
-		return nil
-	}
-	for _, v := range proposals {
-		if v.Status != domain.KnowledgeProposalPending {
-			if err := addProposal(v); err != nil {
-				return nil, err
-			}
-		}
-	}
-	knowledge, err := database.ListKnowledge(ctx, "", "", nil)
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range sortKnowledgeEntriesForSync(knowledge) {
-		if excludedProjects[v.ProjectID] {
-			continue
-		}
-		v.SourceTaskID = ""
-		v.SourceTurnID = ""
-		if err := add(TypeKnowledge, v.ID, strconv.Itoa(v.Revision), v); err != nil {
-			return nil, err
-		}
-		result[len(result)-1].IdempotencyKey = knowledgeIdempotencyKey(v)
-	}
-	for _, v := range proposals {
-		if v.Status == domain.KnowledgeProposalPending {
-			if err := addProposal(v); err != nil {
-				return nil, err
-			}
-		}
-	}
-	skills, err := database.ListSkills(ctx, "", "", false)
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range skills {
-		if excludedProjects[v.ProjectID] {
-			continue
-		}
-		if v.ProjectID != "" {
-			if _, projectErr := database.Project(ctx, v.ProjectID); projectErr != nil {
-				v.Scope = "global"
-				v.ProjectID = ""
-			}
-		}
-		v.SourcePath = ""
-		v.Files = nil
-		if err := add(TypeSkill, v.ID, strconv.Itoa(v.Version), skillPayload{Skill: v, Files: v.PackageFiles}); err != nil {
-			return nil, err
-		}
-	}
-	providers, err := database.ListProviders(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range providers {
-		v.CredentialRef = ""
-		v.CredentialConfigured = false
-		if err := add(TypeProvider, v.ID, timeVersion(v.UpdatedAt), v); err != nil {
-			return nil, err
-		}
-	}
-	models, err := database.ListModels(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range models {
-		v.CodexAccountID = ""
-		v.ProviderName = ""
-		if err := add(TypeModel, v.ID, timeVersion(v.UpdatedAt), portableModel(v)); err != nil {
-			return nil, err
-		}
-	}
-	groups, err := database.ListEnvGroups(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range groups {
-		v.SecretNames = nil
-		v.SecretRefs = nil
-		v.SecretConfigured = false
-		if err := add(TypeEnvGroup, v.ID, strconv.Itoa(v.Revision), v); err != nil {
-			return nil, err
-		}
-	}
-	prompts, err := database.PromptTemplateOverrides(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range prompts {
-		if err := add(TypePromptOverride, v.ID, strconv.Itoa(v.Version), v); err != nil {
-			return nil, err
-		}
 	}
 	if applied == nil || len(result) == 0 {
 		return result, nil
@@ -420,6 +238,201 @@ func exportBusinessObjectsForDevice(ctx context.Context, database *store.Store, 
 		pending = append(pending, object)
 	}
 	return pending, nil
+}
+
+func walkBusinessObjects(ctx context.Context, database *store.Store, ownerDeviceID string, pendingOnly bool, pendingConversations map[string][]domain.ConversationItem, window *graphExportWindow, emit func(domain.SyncObject) error) error {
+	excludedProjects, err := database.ManagedChannelProjectIDs(ctx)
+	if err != nil {
+		return err
+	}
+	allProjects, err := database.ListProjects(ctx)
+	if err != nil {
+		return err
+	}
+	for _, project := range allProjects {
+		if domain.IsSystemManagedProject(project) {
+			excludedProjects[project.ID] = true
+		}
+	}
+	add := func(kind, id, version string, value any, key func(json.RawMessage) string) error {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		object := domain.SyncObject{Type: kind, ID: id, Operation: "upsert", Payload: raw, RemoteVersion: version, IdempotencyKey: kind + ":" + id + ":" + version}
+		if key != nil {
+			object.IdempotencyKey = key(raw)
+		}
+		return emit(object)
+	}
+	if ownerDeviceID != "" {
+		if err := walkTaskGraph(ctx, database, ownerDeviceID, allProjects, excludedProjects, pendingConversations, pendingOnly, window != nil, nil, emit); err != nil {
+			return err
+		}
+		for _, project := range allProjects {
+			if excludedProjects[project.ID] {
+				continue
+			}
+			lines, err := database.ListProductLines(ctx, project.ID)
+			if err != nil {
+				return err
+			}
+			for _, line := range lines {
+				if err := add(TypeProductLine, line.ID, timeVersion(line.UpdatedAt), line, func(raw json.RawMessage) string {
+					return payloadIdempotencyKey(TypeProductLine, line.ID, "v1", raw)
+				}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	tombstones, err := database.ListSyncTombstones(ctx)
+	if err != nil {
+		return err
+	}
+	for _, tombstone := range tombstones {
+		if err := emit(domain.SyncObject{
+			Type: tombstone.ObjectType, ID: tombstone.ObjectID, Operation: "delete",
+			RemoteVersion: tombstone.Version, IdempotencyKey: tombstone.SyncKey,
+		}); err != nil {
+			return err
+		}
+	}
+	bindings, err := database.ListKnowledgeLibraryBindings(ctx)
+	if err != nil {
+		return err
+	}
+	for _, binding := range bindings {
+		if excludedProjects[binding.ProjectID] {
+			continue
+		}
+		if err := add(TypeKnowledgeBinding, binding.LibraryID, timeVersion(binding.UpdatedAt), binding, nil); err != nil {
+			return err
+		}
+	}
+	proposals, err := database.ListKnowledgeProposals(ctx, "", "")
+	if err != nil {
+		return err
+	}
+	addProposal := func(v domain.KnowledgeProposal) error {
+		if excludedProjects[v.Proposed.ProjectID] {
+			return nil
+		}
+		v.SourceTaskID, v.SourceTurnID = "", ""
+		v.Proposed.SourceTaskID, v.Proposed.SourceTurnID = "", ""
+		if v.BaseEntry != nil {
+			base := *v.BaseEntry
+			base.SourceTaskID, base.SourceTurnID = "", ""
+			v.BaseEntry = &base
+		}
+		version := timeVersion(v.UpdatedAt)
+		if version == "" {
+			version = timeVersion(v.CreatedAt)
+		}
+		return add(TypeKnowledgeProposal, v.ID, version, v, func(raw json.RawMessage) string {
+			return payloadIdempotencyKey(TypeKnowledgeProposal, v.ID, "v1", raw)
+		})
+	}
+	for _, v := range proposals {
+		if v.Status != domain.KnowledgeProposalPending {
+			if err := addProposal(v); err != nil {
+				return err
+			}
+		}
+	}
+	knowledge, err := database.ListKnowledge(ctx, "", "", nil)
+	if err != nil {
+		return err
+	}
+	for _, v := range sortKnowledgeEntriesForSync(knowledge) {
+		if excludedProjects[v.ProjectID] {
+			continue
+		}
+		v.SourceTaskID = ""
+		v.SourceTurnID = ""
+		if err := add(TypeKnowledge, v.ID, strconv.Itoa(v.Revision), v, func(json.RawMessage) string { return knowledgeIdempotencyKey(v) }); err != nil {
+			return err
+		}
+	}
+	for _, v := range proposals {
+		if v.Status == domain.KnowledgeProposalPending {
+			if err := addProposal(v); err != nil {
+				return err
+			}
+		}
+	}
+	skills, err := database.ListSkills(ctx, "", "", false)
+	if err != nil {
+		return err
+	}
+	for _, v := range skills {
+		if excludedProjects[v.ProjectID] {
+			continue
+		}
+		if v.ProjectID != "" {
+			if _, projectErr := database.Project(ctx, v.ProjectID); projectErr != nil {
+				v.Scope = "global"
+				v.ProjectID = ""
+			}
+		}
+		v.SourcePath = ""
+		v.Files = nil
+		if err := add(TypeSkill, v.ID, strconv.Itoa(v.Version), skillPayload{Skill: v, Files: v.PackageFiles}, nil); err != nil {
+			return err
+		}
+	}
+	providers, err := database.ListProviders(ctx)
+	if err != nil {
+		return err
+	}
+	for _, v := range providers {
+		v.CredentialRef = ""
+		v.CredentialConfigured = false
+		if err := add(TypeProvider, v.ID, timeVersion(v.UpdatedAt), v, nil); err != nil {
+			return err
+		}
+	}
+	models, err := database.ListModels(ctx)
+	if err != nil {
+		return err
+	}
+	for _, v := range models {
+		v.CodexAccountID = ""
+		v.ProviderName = ""
+		if err := add(TypeModel, v.ID, timeVersion(v.UpdatedAt), portableModel(v), nil); err != nil {
+			return err
+		}
+	}
+	groups, err := database.ListEnvGroups(ctx)
+	if err != nil {
+		return err
+	}
+	for _, v := range groups {
+		v.SecretNames = nil
+		v.SecretRefs = nil
+		v.SecretConfigured = false
+		if err := add(TypeEnvGroup, v.ID, strconv.Itoa(v.Revision), v, nil); err != nil {
+			return err
+		}
+	}
+	prompts, err := database.PromptTemplateOverrides(ctx)
+	if err != nil {
+		return err
+	}
+	for _, v := range prompts {
+		if err := add(TypePromptOverride, v.ID, strconv.Itoa(v.Version), v, nil); err != nil {
+			return err
+		}
+	}
+	// Keep current configuration and task metadata ahead of a potentially
+	// multi-run history backlog. Parent objects are enqueued before history.
+	if window != nil && ownerDeviceID != "" {
+		if err := window.flush(); err != nil {
+			return err
+		}
+		return walkTaskGraph(ctx, database, ownerDeviceID, allProjects, excludedProjects, nil, true, false, window, emit)
+	}
+	return nil
 }
 
 // exportableTaskIDs mirrors the task filter used by exportTaskGraph. It is
