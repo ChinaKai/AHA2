@@ -33,6 +33,11 @@ type ImportExportEntry struct {
 
 var errInvalidCodexExport = errors.New("invalid_codex_export")
 
+// errImportAccountChanged means the account match observed during validation is
+// no longer the match seen under the save lock (an account appeared, vanished, or
+// was replaced). The save must not proceed on stale assumptions.
+var errImportAccountChanged = errors.New("导入期间该账号已发生变化，请重试")
+
 type exportedAccount struct {
 	Type         string          `json:"type"`
 	IDToken      string          `json:"id_token"`
@@ -53,6 +58,22 @@ type importCandidate struct {
 	legacy    []byte
 	existing  *domain.CodexAccount
 	duplicate bool
+}
+
+// expectedExistingID pins the account match validation actually probed for the
+// save phase. A nil pointer disables the check (OAuth logins are authoritative
+// by construction); the empty string pins "a new account is expected".
+func (c importCandidate) expectedExistingID() *string {
+	id := ""
+	if c.existing != nil {
+		id = c.existing.ID
+	}
+	return &id
+}
+
+// pinnedExistingID builds the match expectation passed to saveImportedAccount.
+func pinnedExistingID(id string) *string {
+	return &id
 }
 
 func (m *Manager) ImportExport(ctx context.Context, data []byte, label string) (ImportExportResult, error) {
@@ -280,13 +301,6 @@ func (m *Manager) applyImportCandidate(ctx context.Context, candidate importCand
 			entry.Status, entry.Reason, entry.Warning = "failed", "unverified", ""
 			return entry
 		}
-		if decision.localRotated != nil {
-			normalized, _ := json.Marshal(decision.localRotated.Raw)
-			if err := m.secrets.PutMany(map[string]string{candidate.existing.CredentialRef: string(normalized)}); err != nil {
-				entry.Status, entry.Reason, entry.Warning = "failed", "save_failed", ""
-				return entry
-			}
-		}
 		entry.ID = candidate.existing.ID
 		entry.Status, entry.Reason, entry.Warning = "failed", "already_present", ""
 		return entry
@@ -309,8 +323,15 @@ func (m *Manager) saveImportedCandidate(ctx context.Context, candidate importCan
 	// A successful validation may already have rotated the refresh token. The
 	// save must finish even if the caller's request was cancelled, otherwise the
 	// rotated token is lost and so is the account.
-	account, updated, err := m.saveImportedAccount(context.WithoutCancel(ctx), *candidate.metadata, rawOverride, candidate.legacy, label, nil)
+	account, updated, err := m.saveImportedAccount(
+		context.WithoutCancel(ctx), *candidate.metadata, rawOverride, candidate.legacy, label, nil,
+		candidate.expectedExistingID(),
+	)
 	if err != nil {
+		if errors.Is(err, errImportAccountChanged) {
+			entry.Status, entry.Reason, entry.Warning = "failed", "unverified", ""
+			return entry
+		}
 		entry.Status, entry.Reason, entry.Warning = "failed", "save_failed", ""
 		return entry
 	}

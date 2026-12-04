@@ -629,6 +629,181 @@ func TestImportSingleAccountUnreachableDoesNotWrite(t *testing.T) {
 	}
 }
 
+// S3: an inconclusive local usage check must leave the stored credential
+// byte-for-byte untouched and must not probe the imported token.
+func TestImportExportUnverifiedLocalUsageKeepsCredentialBytes(t *testing.T) {
+	ctx := context.Background()
+	oldCredential := credentialText(t, fakeExistingCredential(t, "acct-1"))
+	store, secrets, ref := existingAccountStore(t, oldCredential)
+	var tokenCalls atomic.Int32
+	manager := newValidationManager(t, store, secrets, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/usage":
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(writer).Encode(map[string]any{"error": "unavailable"})
+		case "/oauth/token":
+			tokenCalls.Add(1)
+			writer.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(writer, request)
+		}
+	})
+	row := fakeExportRow(t, 30)
+	row["account_id"] = "acct-1"
+	row["access_token"] = expiredAccessToken(t)
+	row["refresh_token"] = "imported-refresh-secret"
+	result, err := manager.ImportExport(ctx, mustJSON([]any{row}), "")
+	if err != nil || result.Failed != 1 || result.Results[0].Status != "failed" || result.Results[0].Reason != "unverified" {
+		t.Fatalf("inconclusive local usage was not reported as unverified: %+v, %v", result, err)
+	}
+	if secrets.items[ref] != oldCredential {
+		t.Fatal("inconclusive local usage changed the existing credential bytes")
+	}
+	if tokenCalls.Load() != 0 {
+		t.Fatal("imported refresh token was probed after an inconclusive local check")
+	}
+}
+
+// S3: a dead local access token plus an inconclusive local refresh must also
+// degrade to unverified without rewriting the stored bytes.
+func TestImportExportUnverifiedLocalRefreshKeepsCredentialBytes(t *testing.T) {
+	ctx := context.Background()
+	oldCredential := credentialText(t, fakeExistingCredential(t, "acct-1"))
+	store, secrets, ref := existingAccountStore(t, oldCredential)
+	var tokenCalls atomic.Int32
+	manager := newValidationManager(t, store, secrets, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/usage":
+			writer.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(writer).Encode(map[string]any{"error": map[string]string{"code": "token_expired"}})
+		case "/oauth/token":
+			tokenCalls.Add(1)
+			if token := refreshTokenFromRequest(request); token != "existing-refresh-secret" {
+				t.Errorf("unexpected refresh token %q", token)
+			}
+			writer.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(writer, request)
+		}
+	})
+	row := fakeExportRow(t, 31)
+	row["account_id"] = "acct-1"
+	row["access_token"] = expiredAccessToken(t)
+	row["refresh_token"] = "imported-refresh-secret"
+	result, err := manager.ImportExport(ctx, mustJSON([]any{row}), "")
+	if err != nil || result.Failed != 1 || result.Results[0].Status != "failed" || result.Results[0].Reason != "unverified" {
+		t.Fatalf("inconclusive local refresh was not reported as unverified: %+v, %v", result, err)
+	}
+	if secrets.items[ref] != oldCredential {
+		t.Fatal("inconclusive local refresh changed the existing credential bytes")
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("expected one local refresh attempt, got %d", tokenCalls.Load())
+	}
+}
+
+// S1: an account created by an OAuth login (or another import) while the probe
+// runs must not be overwritten by the probe's "new account" conclusion.
+func TestImportExportRejectsAccountCreatedDuringValidation(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
+	secrets := &fakeSecretStore{items: map[string]string{}}
+	inserted := make(chan struct{})
+	release := make(chan struct{})
+	manager := newValidationManager(t, store, secrets, func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/oauth/token" {
+			http.NotFound(writer, request)
+			return
+		}
+		close(inserted)
+		<-release
+		_ = json.NewEncoder(writer).Encode(map[string]string{
+			"access_token": "imported-rotated-access", "refresh_token": "imported-rotated-refresh",
+		})
+	})
+	row := fakeExportRow(t, 32)
+	row["account_id"] = "acct-race"
+	row["access_token"] = expiredAccessToken(t)
+	row["refresh_token"] = "race-import-refresh"
+	type outcome struct {
+		result ImportExportResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := manager.ImportExport(ctx, mustJSON([]any{row}), "")
+		done <- outcome{result: result, err: err}
+	}()
+	<-inserted
+	// Simulate an OAuth login landing the same account mid-validation.
+	oauthCredential := fakeExistingCredential(t, "acct-race")
+	oauthText := credentialText(t, oauthCredential)
+	oauthRef := credentialRef("oauth-fresh")
+	if err := store.UpsertCodexAccount(ctx, domain.CodexAccount{
+		ID: "oauth-fresh", AccountID: "acct-race", Email: "fresh@example.test",
+		Status: "ready", CredentialRef: oauthRef, CredentialConfigured: true,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.PutMany(map[string]string{oauthRef: oauthText}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("race import returned an error: %v", got.err)
+	}
+	if len(got.result.Results) != 1 {
+		t.Fatalf("race import returned %d results", len(got.result.Results))
+	}
+	entry := got.result.Results[0]
+	if entry.Status == "imported" || entry.Status == "updated" {
+		t.Fatalf("race import overwrote the account created during validation: %+v", entry)
+	}
+	if entry.Status != "failed" || entry.Reason != "unverified" {
+		t.Fatalf("race import did not fail safely: %+v", entry)
+	}
+	if secrets.items[oauthRef] != oauthText {
+		t.Fatal("race import overwrote credentials created during validation")
+	}
+	if len(store.items) != 1 {
+		t.Fatalf("race import wrote an extra account record: %d", len(store.items))
+	}
+}
+
+// N1: a new-account row whose refresh resolves to a different identity must not
+// create a duplicate record under the declared identity.
+func TestImportExportRejectsNewAccountIdentityDrift(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
+	secrets := &fakeSecretStore{items: map[string]string{}}
+	claims := map[string]any{
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "acct-other"},
+	}
+	manager := newValidationManager(t, store, secrets, func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/oauth/token" {
+			http.NotFound(writer, request)
+			return
+		}
+		_ = json.NewEncoder(writer).Encode(map[string]string{
+			"access_token": "drifted-access", "refresh_token": "drifted-refresh",
+			"id_token": unsignedJWT(t, claims),
+		})
+	})
+	row := fakeExportRow(t, 33)
+	row["account_id"] = "acct-declared"
+	row["access_token"] = expiredAccessToken(t)
+	row["refresh_token"] = "declared-refresh"
+	result, err := manager.ImportExport(ctx, mustJSON([]any{row}), "")
+	if err != nil || result.Failed != 1 || result.Results[0].Status != "failed" || result.Results[0].Reason != "identity_mismatch" {
+		t.Fatalf("new-account identity drift was not rejected: %+v, %v", result, err)
+	}
+	if len(store.items) != 0 || len(secrets.items) != 0 {
+		t.Fatalf("identity drift wrote data: store=%d secrets=%d", len(store.items), len(secrets.items))
+	}
+}
+
 type contextCheckingStore struct {
 	*fakeAccountStore
 	upserts atomic.Int32

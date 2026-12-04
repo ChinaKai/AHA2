@@ -144,7 +144,7 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 		return domain.CodexAccount{}, err
 	}
 	if !validate {
-		account, _, err := m.saveImportedAccount(ctx, metadata, nil, data, label, proxyEnabled)
+		account, _, err := m.saveImportedAccount(ctx, metadata, nil, data, label, proxyEnabled, nil)
 		return account, err
 	}
 	credentials, err := parseAccountCredentials(mustJSON(metadata.Raw))
@@ -159,15 +159,12 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 		decision := m.evaluateExistingImport(ctx, *existing, metadata, credentials)
 		switch decision.kind {
 		case importDecisionAlreadyPresent:
-			if decision.localRotated != nil {
-				normalized, _ := json.Marshal(decision.localRotated.Raw)
-				if err := m.secrets.PutMany(map[string]string{existing.CredentialRef: string(normalized)}); err != nil {
-					return domain.CodexAccount{}, fmt.Errorf("保存刷新后的 Token 失败: %w", err)
-				}
-			}
 			return *existing, nil
 		case importDecisionValid:
-			account, _, err := m.saveImportedAccount(context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled)
+			account, _, err := m.saveImportedAccount(
+				context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled,
+				pinnedExistingID(existing.ID),
+			)
 			return account, err
 		case importDecisionUnverified:
 			return domain.CodexAccount{}, errors.New("暂时无法验证导入的 Codex 凭据，请检查网络后重试")
@@ -178,7 +175,10 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 	decision := m.evaluateNewImport(ctx, credentials)
 	switch decision.kind {
 	case importDecisionValid:
-		account, _, err := m.saveImportedAccount(context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled)
+		account, _, err := m.saveImportedAccount(
+			context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled,
+			pinnedExistingID(""),
+		)
 		return account, err
 	case importDecisionUnverified:
 		return domain.CodexAccount{}, errors.New("暂时无法验证导入的 Codex 凭据，请检查网络后重试")
@@ -194,6 +194,7 @@ func (m *Manager) saveImportedAccount(
 	legacyData []byte,
 	label string,
 	proxyEnabled *bool,
+	expectedExistingID *string,
 ) (domain.CodexAccount, bool, error) {
 	m.importMu.Lock()
 	defer m.importMu.Unlock()
@@ -267,6 +268,19 @@ func (m *Manager) saveImportedAccount(
 				existing = &items[i]
 				break
 			}
+		}
+	}
+	// Validation pinned the account match it probed. If the store changed while
+	// the probe ran (an OAuth login or another import created the same account),
+	// applying the probe's conclusion would overwrite credentials that were never
+	// validated, so refuse instead.
+	if expectedExistingID != nil {
+		matchedID := ""
+		if existing != nil {
+			matchedID = existing.ID
+		}
+		if matchedID != *expectedExistingID {
+			return domain.CodexAccount{}, false, errImportAccountChanged
 		}
 	}
 	if existing != nil {

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,15 +23,20 @@ import (
 )
 
 type fakeAccountStore struct {
+	mu    sync.Mutex
 	items map[string]domain.CodexAccount
 	proxy domain.ProxySettings
 }
 
 func (f *fakeAccountStore) UpsertCodexAccount(_ context.Context, item domain.CodexAccount) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.items[item.ID] = item
 	return nil
 }
 func (f *fakeAccountStore) CodexAccount(_ context.Context, id string) (domain.CodexAccount, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	item, ok := f.items[id]
 	if !ok {
 		return domain.CodexAccount{}, sql.ErrNoRows
@@ -38,6 +44,8 @@ func (f *fakeAccountStore) CodexAccount(_ context.Context, id string) (domain.Co
 	return item, nil
 }
 func (f *fakeAccountStore) ListCodexAccounts(context.Context) ([]domain.CodexAccount, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	result := make([]domain.CodexAccount, 0, len(f.items))
 	for _, item := range f.items {
 		result = append(result, item)
@@ -48,10 +56,14 @@ func (f *fakeAccountStore) ListCodexAccounts(context.Context) ([]domain.CodexAcc
 	return result, nil
 }
 func (f *fakeAccountStore) DeleteCodexAccount(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	delete(f.items, id)
 	return nil
 }
 func (f *fakeAccountStore) ProxySettings(context.Context) (domain.ProxySettings, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.proxy.HTTPProxy != "" || f.proxy.HTTPSProxy != "" {
 		return f.proxy, nil
 	}
@@ -334,6 +346,7 @@ func TestImportedExpiredCodexAccountRefreshesAfter401(t *testing.T) {
 	manager.tokenURL = server.URL + "/oauth/token"
 
 	entry := fakeExportRow(t, 1)
+	entry["account_id"] = "account-updated"
 	entry["access_token"], entry["refresh_token"] = expiredAccess, "refresh-secret"
 	imported, err := manager.ImportExport(ctx, mustJSON([]any{entry}), "Work")
 	if err != nil || imported.Imported != 1 {

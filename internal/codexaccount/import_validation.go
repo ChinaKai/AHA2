@@ -2,6 +2,7 @@ package codexaccount
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -37,11 +38,10 @@ const (
 )
 
 type importDecision struct {
-	kind         importDecisionKind
-	reason       string
-	rawOverride  map[string]any
-	accountID    string
-	localRotated *accountCredentials
+	kind        importDecisionKind
+	reason      string
+	rawOverride map[string]any
+	accountID   string
 }
 
 // evaluateNewImport keeps the existing new-account behavior: an unexpired
@@ -57,7 +57,18 @@ func (m *Manager) evaluateNewImport(ctx context.Context, credentials accountCred
 			return importDecision{kind: importDecisionUnverified, reason: "unverified"}
 		}
 	}
-	return m.decisionFromRefresh(ctx, m.httpClient, credentials)
+	decision := m.decisionFromRefresh(ctx, m.httpClient, credentials)
+	if decision.kind != importDecisionValid {
+		return decision
+	}
+	// The refresh response is authoritative. If it names a different account
+	// than the file declared, this row is not the new account it claims to be;
+	// creating it would duplicate (and later shadow) the real account. Refuse
+	// instead of writing under a stale identity.
+	if declared := strings.TrimSpace(credentials.AccountID); declared != "" && decision.accountID != "" && decision.accountID != declared {
+		return importDecision{kind: importDecisionFailed, reason: "identity_mismatch"}
+	}
+	return decision
 }
 
 // evaluateExistingImport refuses to touch a working account. It first checks the
@@ -71,31 +82,18 @@ func (m *Manager) evaluateExistingImport(
 	metadata parsedAuth,
 	imported accountCredentials,
 ) importDecision {
-	client, err := m.clientForAccount(ctx, existing)
-	if err != nil {
-		return importDecision{kind: importDecisionUnverified, reason: "unverified"}
-	}
-	if local, ok := m.localCredentials(existing); ok {
-		switch _, _, usageErr := m.fetchUsage(ctx, client, local); {
-		case usageErr == nil:
-			return importDecision{kind: importDecisionAlreadyPresent}
-		case statusCode(usageErr) == http.StatusUnauthorized:
-			rotated, refreshErr := m.requestRefresh(ctx, client, local)
-			if refreshErr == nil {
-				return importDecision{kind: importDecisionAlreadyPresent, localRotated: &rotated}
-			}
-			if !isDefinitiveRefreshFailure(refreshErr) {
-				return importDecision{kind: importDecisionUnverified, reason: "unverified"}
-			}
-			// The local refresh token is definitively dead; the account is broken.
-		default:
-			return importDecision{kind: importDecisionUnverified, reason: "unverified"}
-		}
+	// The local probe may rotate the stored refresh token, so it must own the
+	// same per-account lock the background usage poller uses. Otherwise both
+	// sides can present the same refresh token upstream and invalidate the
+	// whole token family.
+	client, decision, localDead := m.evaluateLocalCredential(ctx, existing)
+	if !localDead {
+		return decision
 	}
 	if strings.TrimSpace(imported.RefreshToken) == "" {
 		return importDecision{kind: importDecisionFailed, reason: "refresh_failed"}
 	}
-	decision := m.decisionFromRefresh(ctx, client, imported)
+	decision = m.decisionFromRefresh(ctx, client, imported)
 	if decision.kind != importDecisionValid {
 		return decision
 	}
@@ -105,6 +103,47 @@ func (m *Manager) evaluateExistingImport(
 		return importDecision{kind: importDecisionFailed, reason: "identity_mismatch"}
 	}
 	return decision
+}
+
+// evaluateLocalCredential holds the account lock for the whole local check,
+// refresh and persist cycle. The returned client stays usable after the lock is
+// released. localDead reports that the stored credential is definitively dead,
+// so the caller may probe the imported credential instead.
+func (m *Manager) evaluateLocalCredential(
+	ctx context.Context,
+	existing domain.CodexAccount,
+) (client *http.Client, decision importDecision, localDead bool) {
+	unlock := m.LockAccount(existing.ID)
+	defer unlock()
+
+	client, err := m.clientForAccount(ctx, existing)
+	if err != nil {
+		return nil, importDecision{kind: importDecisionUnverified, reason: "unverified"}, false
+	}
+	local, ok := m.localCredentials(existing)
+	if !ok {
+		return client, importDecision{}, true
+	}
+	switch _, _, usageErr := m.fetchUsage(ctx, client, local); {
+	case usageErr == nil:
+		return client, importDecision{kind: importDecisionAlreadyPresent}, false
+	case statusCode(usageErr) == http.StatusUnauthorized:
+		rotated, refreshErr := m.requestRefresh(ctx, client, local)
+		if refreshErr == nil {
+			normalized, _ := json.Marshal(rotated.Raw)
+			if err := m.secrets.PutMany(map[string]string{existing.CredentialRef: string(normalized)}); err != nil {
+				return client, importDecision{kind: importDecisionFailed, reason: "save_failed"}, false
+			}
+			return client, importDecision{kind: importDecisionAlreadyPresent}, false
+		}
+		if !isDefinitiveRefreshFailure(refreshErr) {
+			return client, importDecision{kind: importDecisionUnverified, reason: "unverified"}, false
+		}
+		// The local refresh token is definitively dead; the account is broken.
+		return client, importDecision{}, true
+	default:
+		return client, importDecision{kind: importDecisionUnverified, reason: "unverified"}, false
+	}
 }
 
 func (m *Manager) decisionFromRefresh(ctx context.Context, client *http.Client, credentials accountCredentials) importDecision {
