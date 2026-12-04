@@ -33,37 +33,60 @@ type ExportCursor struct {
 type graphExportWindow struct {
 	cursor      *ExportCursor
 	remaining   int
-	changeLimit int
+	objectLimit int
+	objectsUsed func() int
 	moreChanges bool
 	save        bool
 	flush       func() error
 }
 
 func (w *graphExportWindow) walkChanges(ctx context.Context, database *store.Store, device string, excludedProjects map[string]bool, emit func(domain.SyncObject) error) error {
-	page, err := database.SyncHistoryChanges(ctx, w.changeLimit)
-	if err != nil || len(page) == 0 {
-		return err
-	}
-	w.remaining -= len(page)
-	w.moreChanges = len(page) == w.changeLimit
-	for _, change := range page {
-		if change.ReadOnly || change.ProjectID == "" || excludedProjects[change.ProjectID] {
-			continue
+	// Reserve part of each budget for the historical scan. Only newly queued
+	// objects use the object budget; skipped and known changes still use rows.
+	rowsLeft := min(w.remaining, max(1, w.remaining/2))
+	objectCeiling := min(w.objectLimit, w.objectsUsed()+max(1, w.objectLimit/2))
+	for {
+		limit := min(exportBatchSize, rowsLeft, objectCeiling-w.objectsUsed())
+		if limit <= 0 {
+			w.moreChanges = true
+			return nil
 		}
-		history := taskHistoryExporter{device: device, project: change.ProjectID, task: change.TaskID, emit: emit}
-		if err := history.changed(ctx, database, change); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		page, err := database.SyncHistoryChanges(ctx, limit)
+		if err != nil {
 			return err
 		}
-	}
-	if err := w.flush(); err != nil {
-		return err
-	}
-	if w.save {
+		w.moreChanges = len(page) == limit
+		if len(page) == 0 {
+			return nil
+		}
+		rowsLeft -= len(page)
+		w.remaining -= len(page)
+		for _, change := range page {
+			if change.ReadOnly || change.ProjectID == "" || excludedProjects[change.ProjectID] {
+				continue
+			}
+			history := taskHistoryExporter{device: device, project: change.ProjectID, task: change.TaskID, emit: emit}
+			if err := history.changed(ctx, database, change); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		if err := w.flush(); err != nil {
+			return err
+		}
+		// Preview must stop here: without acknowledgements the next query
+		// would read the same page.
+		if !w.save {
+			return nil
+		}
 		// Commit the outbox first. Retries after a failed acknowledgement
 		// reuse the same idempotency keys.
-		return database.AckSyncHistoryChanges(ctx, page)
+		if err := database.AckSyncHistoryChanges(ctx, page); err != nil {
+			return err
+		}
+		if !w.moreChanges {
+			return nil
+		}
 	}
-	return nil
 }
 
 func (e taskHistoryExporter) changed(ctx context.Context, database *store.Store, change store.SyncHistoryChange) error {
@@ -260,11 +283,10 @@ func (r Runner) prepareLocalExport(parent context.Context, device string, save b
 			return nil
 		}
 	}
-	// Give changes priority over the history cursor and leave part of both
-	// budgets available to the backlog even when there is a steady stream.
 	window := &graphExportWindow{
 		cursor: cursor, remaining: historyLimit, save: save, flush: yield,
-		changeLimit: min(exportBatchSize, historyLimit, max(1, historyLimit/2), max(1, objectLimit/2)),
+		objectLimit: objectLimit,
+		objectsUsed: func() int { return preview.Upserts + preview.Deletes },
 	}
 	err := walkBusinessObjects(ctx, r.Store, device, true, nil, window, func(object domain.SyncObject) error {
 		if err := ctx.Err(); err != nil {

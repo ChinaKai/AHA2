@@ -1,8 +1,10 @@
 package sync
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,88 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+func TestSyncHistoryChangesDrainPagesWithinSharedBudgets(t *testing.T) {
+	const backlog = 350
+	for _, tc := range []struct {
+		name                      string
+		objectLimit, historyLimit int
+		save                      bool
+		wantPages                 [][]int
+	}{
+		{"clears backlog across pages", 800, 4000, true, [][]int{{100, 100, 100, 50}}},
+		{"reserves half the object budget", 500, 4000, true, [][]int{{100, 100, 50}, {100}}},
+		{"reserves half the history budget", 500, 360, true, [][]int{{100, 80}, {100, 70}}},
+		{"preview reads one page", 500, 4000, false, [][]int{{100}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			database := businessStore(t)
+			task := seedSyncExportTask(t, database)
+			settings := domain.SyncSettings{Scope: "default", DeviceID: "device", Enabled: true, IntervalSeconds: 300}
+			if err := database.PutSyncSettings(ctx, settings); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			for i := range backlog {
+				if _, err := database.AddConversationItem(ctx, domain.ConversationItem{
+					ID: fmt.Sprintf("change-%03d", i), TaskID: task.ID, Category: "chat", Kind: "user_message", CreatedAt: now,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remaining, outboxSize := backlog, 0
+			seen := make(map[string]bool)
+			for round, want := range tc.wantPages {
+				var consumed int
+				var pages []int
+				var pending []domain.SyncOutboxItem
+				window := graphExportWindow{
+					save: tc.save, remaining: tc.historyLimit, objectLimit: tc.objectLimit,
+					objectsUsed: func() int { return consumed },
+					flush: func() error {
+						pages = append(pages, len(pending))
+						consumed += len(pending)
+						if tc.save {
+							if err := database.EnqueueSyncBatch(ctx, pending); err != nil {
+								return err
+							}
+						}
+						pending = nil
+						return nil
+					},
+				}
+				runCtx, cancel := context.WithTimeout(ctx, exportTimeLimit)
+				err := window.walkChanges(runCtx, database, settings.DeviceID, nil, func(object domain.SyncObject) error {
+					if seen[object.IdempotencyKey] {
+						t.Fatalf("duplicate change %s in round %d", object.IdempotencyKey, round+1)
+					}
+					seen[object.IdempotencyKey] = true
+					pending = append(pending, domain.SyncOutboxItem{Scope: settings.Scope, Object: object})
+					return nil
+				})
+				cancel()
+				if err != nil || !slices.Equal(pages, want) {
+					t.Fatalf("round %d flushed pages %v, want %v, err=%v", round+1, pages, want, err)
+				}
+				if window.remaining != tc.historyLimit-consumed {
+					t.Fatalf("round %d remaining history budget=%d, want %d", round+1, window.remaining, tc.historyLimit-consumed)
+				}
+				if tc.save {
+					remaining -= consumed
+					outboxSize += consumed
+				}
+				changes, err := database.SyncHistoryChanges(ctx, backlog+1)
+				if err != nil || len(changes) != remaining || window.moreChanges != (remaining > 0) {
+					t.Fatalf("round %d pending=%d want=%d moreChanges=%t err=%v", round+1, len(changes), remaining, window.moreChanges, err)
+				}
+				if count, err := database.SyncOutboxCount(ctx, settings.Scope); err != nil || count != outboxSize {
+					t.Fatalf("round %d outbox size=%d want=%d err=%v", round+1, count, outboxSize, err)
+				}
+			}
+		})
+	}
+}
 
 func TestSyncLocalExportWindowsResumeAndLimitEnqueue(t *testing.T) {
 	ctx := t.Context()

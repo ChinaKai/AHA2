@@ -37,7 +37,7 @@ var databaseCatalog = []databaseCategoryDef{
 	}},
 	{"D", "sync", domain.DatabaseSafetyRetire, "", []string{
 		"sync_remote_task_objects", "sync_applied", "sync_tombstones", "sync_conflicts",
-		"sync_outbox", "sync_settings", "sync_state", "retired_workspace_mirrors",
+		"sync_outbox", "sync_history_changes", "sync_settings", "sync_state", "retired_workspace_mirrors",
 	}},
 	{"E", "channels", domain.DatabaseSafetyReadOnly, "", []string{
 		"channel_instances", "channel_conversations", "channel_conversation_members", "channel_endpoints",
