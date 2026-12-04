@@ -611,24 +611,6 @@ FROM agent_inbox WHERE batch_id=?`, batchID).Scan(&invalid, &channel)
 	return channel > 0, nil
 }
 
-// TurnHasChannelContext includes messages delivered after the starting batch.
-// It is used for tool discovery. Reply authorization still checks the receipt.
-func (s *Store) TurnHasChannelContext(ctx context.Context, turn domain.Turn) (bool, error) {
-	var found bool
-	err := s.db.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM agent_inbox
-			WHERE task_id=? AND target_agent_id=?
-			  AND ((batch_id=? AND batch_id<>'') OR (delivered_turn_id=? AND delivered_turn_id<>''))
-			  AND CASE WHEN json_valid(payload_json) THEN
-				json_type(payload_json,'$.channel_context')='object'
-				AND EXISTS (SELECT 1 FROM json_each(payload_json,'$.channel_context'))
-			      ELSE 0 END
-		)
-	`, turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID).Scan(&found)
-	return found, err
-}
-
 // OwnerWebTurnOnly requires an authenticated Owner Web message in the starting
 // batch and excludes Turns that also received messages from other sources.
 func (s *Store) OwnerWebTurnOnly(ctx context.Context, turn domain.Turn) (bool, error) {

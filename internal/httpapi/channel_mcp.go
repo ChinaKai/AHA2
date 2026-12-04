@@ -67,13 +67,12 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 				case "task_route":
 					tools = append(channelRoutingMCPTools(), channelTopicWakeMCPTool())
 				default:
+					// The Main Turn may receive a replyable receipt after discovery.
 					if routed, _ := s.store.HasActiveChannelTaskRoute(ctx, call.Task.ID); routed {
-						if channelInput, _ := s.store.TurnHasChannelContext(ctx, call.Turn); outreachAllowed || channelInput {
-							tools = channelRoutingMCPTools()
-						} else if s.channels != nil {
-							if _, _, err := s.channels.AgentTaskChannelContacts(ctx, claims); err == nil {
-								tools = append(tools, channelContactsMCPTool())
-							}
+						tools = channelRoutingMCPTools()
+					} else if s.channels != nil {
+						if _, _, err := s.channels.AgentTaskChannelContacts(ctx, claims); err == nil {
+							tools = append(tools, channelContactsMCPTool())
 						}
 					}
 				}
@@ -337,7 +336,7 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 				toolError("this Turn has no routed channel message to reply to. Use channel_outreach if the Owner asked in Web to post to the primary group channel.")
 				return
 			}
-			toolError("this Turn has no default routed channel message to reply to. For live inbox messages, pass inbound_receipt_id.")
+			toolError("this Turn has no routed channel message to reply to. For live inbox messages, pass inbound_receipt_id.")
 			return
 		}
 		_, err = s.channels.SendAgentChannelReply(request.Context(), claims, channel.AgentChannelReplyInput{
