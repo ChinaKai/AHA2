@@ -9,8 +9,17 @@ const importReasons = new Set([
   "invalid_entry", "invalid_type", "missing_id_token", "missing_access_token",
   "missing_refresh_token", "missing_account_id", "save_failed",
   "invalid_refresh_token", "refresh_failed", "unverified",
+  "already_present", "identity_mismatch", "duplicate",
 ]);
-const importWarnings = new Set(["invalid_expired", "unverified"]);
+const importWarningKeys: Record<string, string> = {
+  invalid_expired: "codexImport.invalid_expired",
+  unverified: "codexImport.unverifiedWarning",
+};
+
+function importWarningText(warning: string | undefined): string {
+  const key = warning ? importWarningKeys[warning] : undefined;
+  return t(key ?? "codexImport.warningGeneric");
+}
 
 export function formatCodexImportSummary(result: CodexImportResult): string {
   const failures = result.results.filter(entry => entry.status === "failed").slice(0, 3);
@@ -21,7 +30,7 @@ export function formatCodexImportSummary(result: CodexImportResult): string {
       index, reason: t(importReasons.has(reason ?? "") ? `codexImport.${reason}` : "codexImport.failed"),
     })),
     ...warnings.map(({index, warning}) => t("codexImport.row", {
-      index, reason: t(importWarnings.has(warning ?? "") ? `codexImport.${warning}` : "codexImport.failed"),
+      index, reason: importWarningText(warning),
     })),
   ].join(" ");
 }

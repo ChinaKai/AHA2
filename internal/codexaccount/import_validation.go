@@ -2,76 +2,141 @@ package codexaccount
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 // Import validation is deliberately bounded: a bulk import must never pin an
-// HTTP handler while it probes every entry against the upstream service.
+// HTTP handler while it probes every entry against the upstream service. The
+// defaults are fixed; tests can inject smaller values through the Manager.
 const (
-	importValidationConcurrency  = 6
-	importValidationTimeout      = 10 * time.Second
-	importValidationTotalTimeout = 75 * time.Second
+	defaultImportValidationConcurrency  = 6
+	defaultImportValidationTimeout      = 10 * time.Second
+	defaultImportValidationTotalTimeout = 75 * time.Second
 )
 
-type validationOutcome int
+type importDecisionKind int
 
 const (
-	// validationValid means the credentials answered the usage endpoint or a
-	// refresh succeeded, so overwriting an existing account is safe.
-	validationValid validationOutcome = iota
-	// validationUnverified means we could not reach the service. The credentials
-	// may or may not work; callers must not silently treat this as success.
-	validationUnverified
-	// validationFailed means the service definitively rejected the credentials.
-	validationFailed
+	// importDecisionValid means the credentials are proven usable and may be
+	// written (a new account, or a verified overwrite of a broken account).
+	importDecisionValid importDecisionKind = iota
+	// importDecisionUnverified means the service could not be reached. The
+	// credentials may or may not work; callers must not silently treat this as
+	// success or overwrite an existing account.
+	importDecisionUnverified
+	// importDecisionFailed means the service definitively rejected the
+	// credentials. Nothing is written.
+	importDecisionFailed
+	// importDecisionAlreadyPresent means the matched existing account still has
+	// working local credentials, so the import must not overwrite it.
+	importDecisionAlreadyPresent
 )
 
-type credentialValidation struct {
-	Outcome validationOutcome
-	Reason  string
-	// Credentials holds the credentials that should be persisted. A refresh
-	// rotates the refresh token, so the rotated copy must be used, not the
-	// snapshot from the import file.
-	Credentials accountCredentials
-	Raw         map[string]any
+type importDecision struct {
+	kind         importDecisionKind
+	reason       string
+	rawOverride  map[string]any
+	accountID    string
+	localRotated *accountCredentials
 }
 
-// validateImportedCredentials makes a bounded attempt to prove that the
-// imported credentials are usable. It never writes to the secret store.
-func (m *Manager) validateImportedCredentials(ctx context.Context, credentials accountCredentials) credentialValidation {
+// evaluateNewImport keeps the existing new-account behavior: an unexpired
+// access token that answers usage is enough; otherwise a refresh must succeed.
+func (m *Manager) evaluateNewImport(ctx context.Context, credentials accountCredentials) importDecision {
 	if strings.TrimSpace(credentials.AccessToken) == "" {
-		return credentialValidation{Outcome: validationUnverified, Reason: "unverified"}
+		return importDecision{kind: importDecisionUnverified, reason: "unverified"}
 	}
-	if accessTokenExpired(credentials.AccessToken, time.Now()) {
-		return m.validateByRefresh(ctx, credentials)
+	if !accessTokenExpired(credentials.AccessToken, time.Now()) {
+		if _, _, err := m.fetchUsage(ctx, m.httpClient, credentials); err == nil {
+			return importDecision{kind: importDecisionValid, rawOverride: credentials.Raw, accountID: credentials.AccountID}
+		} else if statusCode(err) != http.StatusUnauthorized {
+			return importDecision{kind: importDecisionUnverified, reason: "unverified"}
+		}
 	}
-	if _, _, err := m.fetchUsage(ctx, m.httpClient, credentials); err == nil {
-		return credentialValidation{Outcome: validationValid, Credentials: credentials, Raw: credentials.Raw}
-	} else if statusCode(err) == http.StatusUnauthorized {
-		// The access token is stale; the refresh token is the deciding factor.
-		return m.validateByRefresh(ctx, credentials)
-	}
-	return credentialValidation{Outcome: validationUnverified, Reason: "unverified"}
+	return m.decisionFromRefresh(ctx, m.httpClient, credentials)
 }
 
-func (m *Manager) validateByRefresh(ctx context.Context, credentials accountCredentials) credentialValidation {
-	refreshed, err := m.requestRefresh(ctx, m.httpClient, credentials)
-	if err == nil {
-		return credentialValidation{Outcome: validationValid, Credentials: refreshed, Raw: refreshed.Raw}
+// evaluateExistingImport refuses to touch a working account. It first checks the
+// account's own stored credentials through the account's configured client
+// (proxy included). Only when those are missing, unreadable or definitively dead
+// may the imported credential replace them, and then only after a successful
+// refresh proves it usable.
+func (m *Manager) evaluateExistingImport(
+	ctx context.Context,
+	existing domain.CodexAccount,
+	metadata parsedAuth,
+	imported accountCredentials,
+) importDecision {
+	client, err := m.clientForAccount(ctx, existing)
+	if err != nil {
+		return importDecision{kind: importDecisionUnverified, reason: "unverified"}
 	}
-	switch statusCode(err) {
-	case http.StatusUnauthorized, http.StatusBadRequest:
-		reason := "refresh_failed"
-		if isInvalidRefreshTokenError(err) {
-			reason = "invalid_refresh_token"
+	if local, ok := m.localCredentials(existing); ok {
+		switch _, _, usageErr := m.fetchUsage(ctx, client, local); {
+		case usageErr == nil:
+			return importDecision{kind: importDecisionAlreadyPresent}
+		case statusCode(usageErr) == http.StatusUnauthorized:
+			rotated, refreshErr := m.requestRefresh(ctx, client, local)
+			if refreshErr == nil {
+				return importDecision{kind: importDecisionAlreadyPresent, localRotated: &rotated}
+			}
+			if !isDefinitiveRefreshFailure(refreshErr) {
+				return importDecision{kind: importDecisionUnverified, reason: "unverified"}
+			}
+			// The local refresh token is definitively dead; the account is broken.
+		default:
+			return importDecision{kind: importDecisionUnverified, reason: "unverified"}
 		}
-		return credentialValidation{Outcome: validationFailed, Reason: reason}
-	default:
-		return credentialValidation{Outcome: validationUnverified, Reason: "unverified"}
 	}
+	if strings.TrimSpace(imported.RefreshToken) == "" {
+		return importDecision{kind: importDecisionFailed, reason: "refresh_failed"}
+	}
+	decision := m.decisionFromRefresh(ctx, client, imported)
+	if decision.kind != importDecisionValid {
+		return decision
+	}
+	// A refresh returns the authoritative identity. Refuse to rewrite account A
+	// into account B; an empty file account_id is a legacy record we may fill in.
+	if metadata.AccountID != "" && decision.accountID != "" && decision.accountID != metadata.AccountID {
+		return importDecision{kind: importDecisionFailed, reason: "identity_mismatch"}
+	}
+	return decision
+}
+
+func (m *Manager) decisionFromRefresh(ctx context.Context, client *http.Client, credentials accountCredentials) importDecision {
+	rotated, err := m.requestRefresh(ctx, client, credentials)
+	if err == nil {
+		return importDecision{kind: importDecisionValid, rawOverride: rotated.Raw, accountID: rotated.AccountID}
+	}
+	switch {
+	case isInvalidRefreshTokenError(err):
+		return importDecision{kind: importDecisionFailed, reason: "invalid_refresh_token"}
+	case isDefinitiveRefreshFailure(err):
+		return importDecision{kind: importDecisionFailed, reason: "refresh_failed"}
+	default:
+		return importDecision{kind: importDecisionUnverified, reason: "unverified"}
+	}
+}
+
+func (m *Manager) localCredentials(account domain.CodexAccount) (accountCredentials, bool) {
+	value, ok := m.secrets.Get(account.CredentialRef)
+	if !ok || strings.TrimSpace(value) == "" {
+		return accountCredentials{}, false
+	}
+	credentials, err := parseAccountCredentials([]byte(value))
+	if err != nil {
+		return accountCredentials{}, false
+	}
+	return credentials, true
+}
+
+func isDefinitiveRefreshFailure(err error) bool {
+	code := statusCode(err)
+	return code == http.StatusUnauthorized || code == http.StatusBadRequest
 }
 
 func accessTokenExpired(token string, now time.Time) bool {
@@ -87,8 +152,8 @@ func accessTokenExpired(token string, now time.Time) bool {
 }
 
 func isInvalidRefreshTokenError(err error) bool {
-	var httpErr *accountHTTPError
-	if !errors.As(err, &httpErr) {
+	httpErr, ok := err.(*accountHTTPError)
+	if !ok {
 		return false
 	}
 	message := strings.ToLower(httpErr.message)

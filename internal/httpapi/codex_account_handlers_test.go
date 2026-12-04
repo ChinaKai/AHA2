@@ -111,14 +111,22 @@ func TestImportCodexAccountsJSONRoute(t *testing.T) {
 			res := requestJSON(t, client, http.MethodPost, url, payload, csrf)
 			var result codexaccount.ImportExportResult
 			decodeResponse(t, res, &result)
-			if res.StatusCode != http.StatusOK || result.Failed != 0 || len(result.Results) != 1 ||
-				result.Imported != 1-attempt || result.Updated != attempt || result.Results[0].ID == "" {
+			if res.StatusCode != http.StatusOK || len(result.Results) != 1 || result.Results[0].ID == "" {
 				t.Fatalf("unexpected single-account result: status=%d result=%+v", res.StatusCode, result)
 			}
 			if attempt == 0 {
+				if result.Imported != 1 || result.Updated != 0 || result.Failed != 0 {
+					t.Fatalf("unexpected first import: %+v", result)
+				}
 				firstID = result.Results[0].ID
-			} else if result.Results[0].ID != firstID {
-				t.Fatal("single-account reimport assigned a different ID")
+				continue
+			}
+			// The stored credential still answers usage, so the second import must
+			// report already_present instead of overwriting it.
+			if result.Imported != 0 || result.Updated != 0 || result.Failed != 1 ||
+				result.Results[0].Status != "failed" || result.Results[0].Reason != "already_present" ||
+				result.Results[0].ID != firstID {
+				t.Fatalf("second import did not report already_present: %+v", result)
 			}
 		}
 	})

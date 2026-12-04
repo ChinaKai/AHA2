@@ -67,6 +67,10 @@ type Manager struct {
 	clientVersion string
 	proxyRuntime  ProxyRuntime
 
+	importValidationConcurrency  int
+	importValidationTimeout      time.Duration
+	importValidationTotalTimeout time.Duration
+
 	mu       sync.Mutex
 	importMu sync.Mutex
 	logins   map[string]*Login
@@ -101,13 +105,16 @@ const (
 func New(ctx context.Context, store AccountStore, secrets SecretStore, _ string, codexBinary string) *Manager {
 	return &Manager{
 		ctx: ctx, store: store, secrets: secrets,
-		httpClient:    &http.Client{Timeout: 30 * time.Second},
-		authURL:       "https://auth.openai.com/oauth/authorize",
-		tokenURL:      "https://auth.openai.com/oauth/token",
-		usageURL:      "https://chatgpt.com/backend-api/wham/usage",
-		modelsURL:     "https://chatgpt.com/backend-api/codex/models",
-		clientVersion: detectCodexClientVersion(codexBinary),
-		logins:        map[string]*Login{}, accounts: map[string]*sync.Mutex{},
+		httpClient:                   &http.Client{Timeout: 30 * time.Second},
+		authURL:                      "https://auth.openai.com/oauth/authorize",
+		tokenURL:                     "https://auth.openai.com/oauth/token",
+		usageURL:                     "https://chatgpt.com/backend-api/wham/usage",
+		modelsURL:                    "https://chatgpt.com/backend-api/codex/models",
+		clientVersion:                detectCodexClientVersion(codexBinary),
+		importValidationConcurrency:  defaultImportValidationConcurrency,
+		importValidationTimeout:      defaultImportValidationTimeout,
+		importValidationTotalTimeout: defaultImportValidationTotalTimeout,
+		logins:                       map[string]*Login{}, accounts: map[string]*sync.Mutex{},
 	}
 }
 
@@ -136,37 +143,48 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 	if err != nil {
 		return domain.CodexAccount{}, err
 	}
-	var rawOverride map[string]any
-	var validation *credentialValidation
-	if validate {
-		credentials, err := parseAccountCredentials(mustJSON(metadata.Raw))
-		if err != nil {
-			return domain.CodexAccount{}, fmt.Errorf("导入的 Codex 凭据无法验证: %w", err)
-		}
-		result := m.validateImportedCredentials(ctx, credentials)
-		switch result.Outcome {
-		case validationFailed:
-			return domain.CodexAccount{}, fmt.Errorf("导入的 Codex 凭据验证失败: %s", result.Reason)
-		case validationUnverified:
-			return domain.CodexAccount{}, errors.New("暂时无法验证导入的 Codex 凭据，请检查网络后重试")
-		}
-		validation = &result
-		if result.Raw != nil {
-			rawOverride = result.Raw
-		}
+	if !validate {
+		account, _, err := m.saveImportedAccount(ctx, metadata, nil, data, label, proxyEnabled)
+		return account, err
 	}
-	outcome, err := m.saveImportedAccount(ctx, metadata, rawOverride, data, label, proxyEnabled, validation)
+	credentials, err := parseAccountCredentials(mustJSON(metadata.Raw))
+	if err != nil {
+		return domain.CodexAccount{}, fmt.Errorf("导入的 Codex 凭据无法验证: %w", err)
+	}
+	items, err := m.store.ListCodexAccounts(ctx)
 	if err != nil {
 		return domain.CodexAccount{}, err
 	}
-	return outcome.Account, nil
-}
-
-type importSaveOutcome struct {
-	Account domain.CodexAccount
-	Status  string
-	Reason  string
-	Warning string
+	if existing := matchExistingAccount(items, metadata); existing != nil {
+		decision := m.evaluateExistingImport(ctx, *existing, metadata, credentials)
+		switch decision.kind {
+		case importDecisionAlreadyPresent:
+			if decision.localRotated != nil {
+				normalized, _ := json.Marshal(decision.localRotated.Raw)
+				if err := m.secrets.PutMany(map[string]string{existing.CredentialRef: string(normalized)}); err != nil {
+					return domain.CodexAccount{}, fmt.Errorf("保存刷新后的 Token 失败: %w", err)
+				}
+			}
+			return *existing, nil
+		case importDecisionValid:
+			account, _, err := m.saveImportedAccount(context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled)
+			return account, err
+		case importDecisionUnverified:
+			return domain.CodexAccount{}, errors.New("暂时无法验证导入的 Codex 凭据，请检查网络后重试")
+		default:
+			return domain.CodexAccount{}, fmt.Errorf("导入的 Codex 凭据验证失败: %s", decision.reason)
+		}
+	}
+	decision := m.evaluateNewImport(ctx, credentials)
+	switch decision.kind {
+	case importDecisionValid:
+		account, _, err := m.saveImportedAccount(context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled)
+		return account, err
+	case importDecisionUnverified:
+		return domain.CodexAccount{}, errors.New("暂时无法验证导入的 Codex 凭据，请检查网络后重试")
+	default:
+		return domain.CodexAccount{}, fmt.Errorf("导入的 Codex 凭据验证失败: %s", decision.reason)
+	}
 }
 
 func (m *Manager) saveImportedAccount(
@@ -176,13 +194,12 @@ func (m *Manager) saveImportedAccount(
 	legacyData []byte,
 	label string,
 	proxyEnabled *bool,
-	validation *credentialValidation,
-) (importSaveOutcome, error) {
+) (domain.CodexAccount, bool, error) {
 	m.importMu.Lock()
 	defer m.importMu.Unlock()
 	items, err := m.store.ListCodexAccounts(ctx)
 	if err != nil {
-		return importSaveOutcome{}, err
+		return domain.CodexAccount{}, false, err
 	}
 	id := ""
 	var existing *domain.CodexAccount
@@ -194,17 +211,6 @@ func (m *Manager) saveImportedAccount(
 		}
 		if existing == nil && item.AccountID == "" && metadata.Email != "" && strings.EqualFold(item.Email, metadata.Email) {
 			existing = item
-		}
-	}
-	if validation != nil {
-		switch validation.Outcome {
-		case validationFailed:
-			return importSaveOutcome{Status: "failed", Reason: validation.Reason}, nil
-		case validationUnverified:
-			// Never replace a working credential with one we could not verify.
-			if existing != nil {
-				return importSaveOutcome{Status: "failed", Reason: "unverified"}, nil
-			}
 		}
 	}
 	if existing != nil {
@@ -272,7 +278,7 @@ func (m *Manager) saveImportedAccount(
 	normalized, _ := json.Marshal(storedRaw)
 	previous, hadCredential := m.secrets.Get(account.CredentialRef)
 	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {
-		return importSaveOutcome{}, fmt.Errorf("保存 Codex 凭据失败: %w", err)
+		return domain.CodexAccount{}, false, fmt.Errorf("保存 Codex 凭据失败: %w", err)
 	}
 	if err := m.store.UpsertCodexAccount(ctx, account); err != nil {
 		if hadCredential {
@@ -280,16 +286,9 @@ func (m *Manager) saveImportedAccount(
 		} else {
 			_ = m.secrets.DeleteMany([]string{account.CredentialRef})
 		}
-		return importSaveOutcome{}, err
+		return domain.CodexAccount{}, false, err
 	}
-	outcome := importSaveOutcome{Account: account, Status: "imported"}
-	if existing != nil {
-		outcome.Status = "updated"
-	}
-	if validation != nil && validation.Outcome == validationUnverified {
-		outcome.Warning = "unverified"
-	}
-	return outcome, nil
+	return account, existing != nil, nil
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {

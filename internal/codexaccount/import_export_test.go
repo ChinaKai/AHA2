@@ -44,7 +44,7 @@ func fakeExportRow(t *testing.T, number int) map[string]string {
 		"email":         fmt.Sprintf("codex-%d@example.test", number),
 		"id_token":      unsignedJWT(t, map[string]any{"sub": "fake-user"}),
 		"access_token":  unsignedJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix()}),
-		"refresh_token": "test-only-refresh-marker",
+		"refresh_token": fmt.Sprintf("test-only-refresh-%d", number),
 		"expired":       "2020-01-01T00:00:00.000Z",
 		"last_refresh":  "2019-12-31T23:00:00.000Z",
 	}
@@ -78,13 +78,22 @@ func TestImportCodexExportAddsThenUpdatesFive(t *testing.T) {
 			t.Fatalf("account %d was not normalized", i+1)
 		}
 	}
+	before := make(map[string]string, len(secrets.items))
+	for key, value := range secrets.items {
+		before[key] = value
+	}
 	second, err := manager.ImportExport(ctx, mustJSON(rows), "")
-	if err != nil || second.Imported != 0 || second.Updated != 5 || second.Failed != 0 || len(store.items) != 5 {
+	if err != nil || second.Imported != 0 || second.Updated != 0 || second.Failed != 5 || len(store.items) != 5 {
 		t.Fatalf("second import = %+v, %v", second, err)
 	}
 	for i, entry := range second.Results {
-		if entry.Status != "updated" || entry.ID != first.Results[i].ID {
-			t.Fatalf("account %d changed its ID", i+1)
+		if entry.Status != "failed" || entry.Reason != "already_present" || entry.ID != first.Results[i].ID {
+			t.Fatalf("account %d was not reported as already present: %+v", i+1, entry)
+		}
+	}
+	for key, value := range before {
+		if secrets.items[key] != value {
+			t.Fatalf("already-present import changed credential %s", key)
 		}
 	}
 }
