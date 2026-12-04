@@ -310,3 +310,41 @@ func TestBackendSessionUsageResetSupersedeAndRecovery(t *testing.T) {
 		t.Fatalf("after recovery got %v, want %v", got, want)
 	}
 }
+
+func TestRecoverInterruptedRebuildsMissingSessionUsageOnce(t *testing.T) {
+	db, task, first, snapshot := sessionUsageTestFixture(t)
+	ctx := t.Context()
+	session := domain.BackendSession{
+		ID: "claude", TaskID: task.ID, AgentID: first.AgentID, WorkspaceID: task.WorkspaceID,
+		Backend: "claude", ModelID: snapshot.ModelID, Status: "active",
+	}
+	if err := db.UpsertBackendSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	first.BackendSessionID = session.ID
+	first.Usage = map[string]any{"input_tokens": 7}
+	if err := db.UpdateTurn(ctx, first, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.ID, second.Sequence = "second-interrupted", first.Sequence+1
+	second.RoundID = insertLiveInboxTestRound(t, db, task).ID
+	second.Usage = map[string]any{"input_tokens": 5}
+	if err := db.CreateTurn(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, `DELETE FROM backend_session_usage WHERE backend_session_id=?`, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, wantTurns := range []int{2, 0} {
+		got, err := db.RecoverInterrupted(ctx, time.Now())
+		if err != nil || got.Turns != wantTurns {
+			t.Fatalf("recovered %+v, err=%v, want %d turns", got, err, wantTurns)
+		}
+		usages, err := db.ListSessionUsageForAgent(ctx, task.ID, first.AgentID)
+		if err != nil || len(usages) != 1 || usages[0].Total != 12 ||
+			usages[0].SourceTurnSequence.Int64 != int64(second.Sequence) {
+			t.Fatalf("session usage=%+v, err=%v, want 12 tokens at sequence %d", usages, err, second.Sequence)
+		}
+	}
+}

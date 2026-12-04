@@ -281,3 +281,40 @@ func TestContextMetricsCountsRunningAndHistoricalUsageOnce(t *testing.T) {
 	turn.Usage["input_tokens"] = 10
 	check(45)
 }
+
+func TestContextMetricsSessionAccountingBoundaries(t *testing.T) {
+	const baseline = `{"input_tokens":100}`
+	active := store.SessionUsage{
+		BackendSession: domain.BackendSession{ID: "current", Status: "active", Backend: "claude", ContextUsageJSON: baseline},
+		Counters:       domain.TokenUsage{Input: 100}, Total: 100,
+	}
+	historical := store.SessionUsage{
+		BackendSession: domain.BackendSession{ID: "history", Status: "reset", Backend: "claude", ContextUsageJSON: `{"input_tokens":30}`},
+		Counters:       domain.TokenUsage{Input: 30}, Total: 30, SourceTurnSequence: sql.NullInt64{Int64: 1, Valid: true},
+	}
+	for _, tc := range []struct {
+		name, sessionID string
+		usage           map[string]any
+		current, total  float64
+		legacyTotal     float64
+	}{
+		{"latest turn with no session", "", map[string]any{"input_tokens": 20}, 120, 150, 50},
+		{"latest turn with unknown session", "not-registered", map[string]any{"input_tokens": 20}, 120, 150, 50},
+		{"latest turn belongs to history", "history", map[string]any{"input_tokens": 30}, 100, 130, 60},
+		{"latest turn has a derived gauge only", "current", map[string]any{"context_tokens": 20}, 100, 130, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := domain.Turn{Sequence: 2, BackendSessionID: tc.sessionID, Status: domain.TurnSucceeded, Usage: tc.usage}
+			summaries := []store.SessionUsage{historical, active}
+			metrics := contextMetrics(turn, summaries, activeContextSession(summaries))
+			if metrics["history_tokens"] != float64(30) || metrics["current_total_tokens"] != tc.current ||
+				metrics["total_tokens"] != tc.total || metrics["input_tokens"] != tc.total {
+				t.Fatalf("metrics=%v, want history=30, current=%v, total and input=%v", metrics, tc.current, tc.total)
+			}
+			legacy := legacyContextMetrics(turn, []domain.BackendSession{historical.BackendSession, active.BackendSession}, []domain.Turn{turn})
+			if legacy["total_tokens"] != tc.legacyTotal {
+				t.Fatalf("legacy total=%v, want %v", legacy["total_tokens"], tc.legacyTotal)
+			}
+		})
+	}
+}

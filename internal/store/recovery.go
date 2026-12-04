@@ -37,25 +37,24 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover turns: %w", err)
 	}
-	type recoveredUsage struct {
+	type sessionKey struct {
 		taskID, agentID, sessionID string
-		sequence                   int
-		usage                      map[string]any
 	}
 	var turns int
-	var usages []recoveredUsage
+	usages := make(map[sessionKey][]sessionUsageChange)
 	for rows.Next() {
-		var item recoveredUsage
+		var key sessionKey
+		var sequence int
 		var raw string
-		if err := rows.Scan(&item.taskID, &item.agentID, &item.sessionID, &item.sequence, &raw); err != nil {
+		if err := rows.Scan(&key.taskID, &key.agentID, &key.sessionID, &sequence, &raw); err != nil {
 			rows.Close()
 			return RecoveryResult{}, err
 		}
 		turns++
-		if item.sessionID != "" {
-			item.usage = decodeJSON(raw, map[string]any{})
-			if len(item.usage) > 0 {
-				usages = append(usages, item)
+		if key.sessionID != "" {
+			usage := decodeJSON(raw, map[string]any{})
+			if len(usage) > 0 {
+				usages[key] = append(usages[key], sessionUsageChange{sequence: sequence, current: usage})
 			}
 		}
 	}
@@ -63,8 +62,8 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err := rows.Err(); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover turns: %w", err)
 	}
-	for _, item := range usages {
-		if err := updateSessionUsage(ctx, tx, item.taskID, item.agentID, item.sessionID, item.sequence, nil, item.usage); err != nil {
+	for key, changes := range usages {
+		if err := updateSessionUsageBatch(ctx, tx, key.taskID, key.agentID, key.sessionID, changes); err != nil {
 			return RecoveryResult{}, fmt.Errorf("recover turn usage: %w", err)
 		}
 	}

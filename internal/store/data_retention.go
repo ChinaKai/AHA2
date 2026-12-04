@@ -27,7 +27,7 @@ var databaseCatalog = []databaseCategoryDef{
 	{"A", "tasks", domain.DatabaseSafetyKeep, "", []string{
 		"tasks", "task_agents", "task_rounds", "turns", "task_goal_events", "task_line_events", "task_memory",
 		"task_permission_requests", "collaboration_batches", "collaboration_events",
-		"collaboration_members", "agent_session_handoffs", "runtime_config_snapshots", "backend_sessions",
+		"collaboration_members", "agent_session_handoffs", "runtime_config_snapshots", "backend_sessions", "backend_session_usage",
 	}},
 	{"B", "conversation", domain.DatabaseSafetyPreviewPurge, domain.DatabaseCleanupConversation, []string{
 		"conversation_items", "messages", "events", "audit_events", "agent_inbox",
