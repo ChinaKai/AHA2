@@ -2557,6 +2557,8 @@ test("channel route cards map provider acceptance without claiming read receipts
 
   // Non-status route and outreach cards use the same delivery labels.
   assert.match(render("agent_channel_outreach", {delivery_state: "leased", message: "协调"}), /发送中/);
+  assert.match(render("agent_channel_outreach", {purpose: "owner_request", message: "发报告"}), /按 Owner 要求发送/);
+  assert.match(render("agent_channel_outreach", {purpose: "blocker", message: "协调"}), /阻塞协调/);
   assert.match(render("agent_channel_route", {delivery_state: "provider_accepted"}), /飞书已接受/);
   assert.match(render("agent_channel_route", {delivery_state: "replayed"}), /已重新排队/);
   assert.doesNotMatch(render("agent_channel_route", {delivery_state: "provider_accepted"}), /已读|已接收/);

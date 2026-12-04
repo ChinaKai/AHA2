@@ -55,6 +55,24 @@ func TestResolveFeishuOnboardingSelectionRejectsUnknownOptions(t *testing.T) {
 	}
 }
 
+func TestFeishuReactionScopeForRegistrationAndReauthorization(t *testing.T) {
+	plugin := domain.ChannelPlugin{ProviderKey: "feishu"}
+	const scope = "im:message.reactions:write_only"
+	fresh, err := resolveOnboardingSelection(domain.ChannelInstance{}, plugin, nil)
+	if err != nil || !slices.Contains(fresh.RequestScopes, scope) {
+		t.Fatalf("new app reaction scope: %#v, %v", fresh, err)
+	}
+	existing := domain.ChannelInstance{CredentialConfigured: true}
+	current, err := resolveOnboardingSelection(existing, plugin, nil)
+	if err != nil || slices.Contains(current.TenantScopes, scope) {
+		t.Fatalf("legacy app inferred a reaction grant: %#v, %v", current, err)
+	}
+	selected, err := resolveOnboardingSelection(existing, plugin, append(current.PermissionIDs, "message_reactions"))
+	if err != nil || !slices.Equal(selected.RequestScopes, []string{scope}) {
+		t.Fatalf("incremental reaction scope: %#v, %v", selected, err)
+	}
+}
+
 func TestFeishuSensitiveGroupScopesAreOptIn(t *testing.T) {
 	t.Parallel()
 	plugin := domain.ChannelPlugin{ProviderKey: "feishu"}
@@ -76,7 +94,7 @@ func TestFeishuSensitiveGroupScopesAreOptIn(t *testing.T) {
 	}
 	for _, definition := range feishuPermissionCatalog {
 		if definition.ID == domain.FeishuFullGroupPermission {
-			if !definition.Sensitive || definition.Required || feishuPermissionCatalogVersion != 6 {
+			if !definition.Sensitive || definition.Required || feishuPermissionCatalogVersion != 7 {
 				t.Fatalf("unexpected sensitive permission %#v", definition)
 			}
 			return

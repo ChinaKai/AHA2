@@ -129,6 +129,18 @@ Task Agent 运行时的模型源切换（Owner `PATCH /api/v1/tasks/{id}/agents/
 
 ## Task 主渠道主动联系
 
+Owner 在 AHA Web 发起本轮，并明确要求将消息或附件发到当前 Task 的群聊主渠道时，Main 使用
+`aha2_channel.channel_outreach`。群聊主渠道必须处于活动状态，宠物 Task 和渠道来源的 Turn
+没有该工具。Web Turn 中途收到渠道消息后，主动外发工具也会收起，仍可用 `channel_reply`
+和收到的 `inbound_receipt_id` 回复原消息。
+
+`channel_outreach` 接收 1–1000 字的 `message`、同一发送重试时复用的 `request_id`（最长
+120 字符，不含空白、斜杠或反斜杠），以及可选的 `attachment_ids` 和 `mention_identity_link_ids`。
+附件限本轮 Main 上传的草稿 ID，最多 8 个。只有确实需要 @ 某人时才用 `channel_contacts` 查 ID。
+工具返回投递 ID，表示消息已经入队。服务端记录 `purpose=owner_request`，调用者无需传入该字段。
+同一轮重用同一个 `request_id` 会返回第一次投递的 ID，即使正文已经改过。新消息应使用新的重试键。
+`channel_outreach_mcp` 能力标志表示该 MCP 当前可用，`channel_outreach` 能力标志仍对应下面的 HTTP 接口。
+
 普通 Task 已连接群聊主渠道后，活动 Main Turn 可读取 Owner 在 Task 渠道右栏选定的联调人，
 包括显示名、联调身份和是否机器人，并发送一条持久化的主动协调消息：
 
@@ -138,7 +150,7 @@ POST /api/v1/agent/channel/messages
 POST /api/v1/agent/channel/reply-decision
 ```
 
-发送体包含稳定的重试键、正文、1–5 个内部联系人 ID，以及可选的当前 Task 草稿附件 ID：
+发送体包含稳定的重试键、正文，以及可选的内部联系人 ID 和当前 Task 草稿附件 ID。
 
 ```json
 {
@@ -152,7 +164,7 @@ POST /api/v1/agent/channel/reply-decision
 
 联系人必须来自当前 Task 的活动群聊主渠道，并且已经被 Owner 在渠道界面明确绑定；不要求
 联系人此前发言。服务端只向 Agent 暴露内部 identity link 和显示名，飞书原始用户 ID 仅在
-渠道投递边界内解析。附件必须先通过当前 Turn 的 Task 附件接口上传，最多 8 个；正文和原生
+渠道投递边界内解析。HTTP 端点最多接收 8 个当前 Task 的草稿附件；正文和原生
 图片/文件按顺序投递。`purpose` 只接受 `blocker`；相同 Turn 使用相同 `request_id` 重试不会
 重复创建消息、附件投递或 Web 路由卡片。
 该接口仅用于阻塞性联调协调，不替代 `POST /api/v1/agent/turn/messages` 的常规 Web 进度更新。

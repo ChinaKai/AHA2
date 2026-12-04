@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
@@ -78,6 +80,13 @@ type AgentOutreachInput struct {
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
 	AttachmentIDs          []string `json:"attachment_ids,omitempty"`
+}
+
+type OwnerChannelOutreachInput struct {
+	RequestID              string   `json:"request_id"`
+	Message                string   `json:"message"`
+	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
+	AttachmentIDs          []string `json:"attachment_ids"`
 }
 
 type AgentChannelReplyInput struct {
@@ -2395,7 +2404,39 @@ func (s *Service) SendAgentTaskChannelMessage(ctx context.Context, claims agenta
 	if err != nil {
 		return domain.ChannelDelivery{}, err
 	}
+	if strings.TrimSpace(input.Purpose) != "blocker" {
+		return domain.ChannelDelivery{}, fmt.Errorf("purpose must be blocker")
+	}
 	return s.sendTaskChannelOutreach(ctx, call.Task.ID, call.Turn.ID, contacts, input, s.now().UTC())
+}
+
+func (s *Service) AgentOwnerChannelOutreachAllowed(ctx context.Context, call app.AgentCallContext) bool {
+	if !s.application.AgentOwnerChannelOutreachAllowed(ctx, call) {
+		return false
+	}
+	_, _, err := s.taskChannelContacts(ctx, call.Task.ID)
+	return err == nil
+}
+
+func (s *Service) SendOwnerRequestedChannelMessage(ctx context.Context, claims agentapi.Claims, input OwnerChannelOutreachInput) (domain.ChannelDelivery, error) {
+	call, err := s.application.AgentCallContext(ctx, claims, true)
+	if err != nil {
+		return domain.ChannelDelivery{}, err
+	}
+	if !s.application.AgentOwnerChannelOutreachAllowed(ctx, call) {
+		return domain.ChannelDelivery{}, app.ErrAgentCallForbidden
+	}
+	if strings.IndexFunc(input.RequestID, unicode.IsSpace) >= 0 {
+		return domain.ChannelDelivery{}, fmt.Errorf("request_id must be a stable token up to 120 characters")
+	}
+	_, contacts, err := s.taskChannelContacts(ctx, call.Task.ID)
+	if err != nil {
+		return domain.ChannelDelivery{}, err
+	}
+	return s.sendTaskChannelOutreach(ctx, call.Task.ID, call.Turn.ID, contacts, AgentOutreachInput{
+		RequestID: input.RequestID, Purpose: domain.ChannelOutreachOwnerRequest, Message: input.Message,
+		MentionIdentityLinkIDs: input.MentionIdentityLinkIDs, AttachmentIDs: input.AttachmentIDs,
+	}, s.now().UTC())
 }
 
 // SendPetTaskChannelMessage is the owner-approved path for the pet. It still
@@ -2417,6 +2458,9 @@ func (s *Service) SendPetTaskChannelMessage(ctx context.Context, taskID, turnID,
 	if at.IsZero() {
 		at = s.now().UTC()
 	}
+	if strings.TrimSpace(purpose) != "blocker" {
+		return domain.ChannelDelivery{}, fmt.Errorf("purpose must be blocker")
+	}
 	return s.sendTaskChannelOutreach(ctx, task.ID, turnID, contacts, AgentOutreachInput{
 		RequestID: requestID, Purpose: purpose, Message: message,
 		MentionIdentityLinkIDs: mentionIDs, AttachmentIDs: attachmentIDs,
@@ -2427,11 +2471,12 @@ func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID st
 	requestID := strings.TrimSpace(input.RequestID)
 	purpose := strings.TrimSpace(input.Purpose)
 	message := strings.TrimSpace(input.Message)
-	if requestID == "" || len(requestID) > 120 || strings.ContainsAny(requestID, " \t\r\n/\\") {
-		return domain.ChannelDelivery{}, fmt.Errorf("request_id must be a stable token up to 120 characters")
+	tokenLength := len(requestID)
+	if purpose == domain.ChannelOutreachOwnerRequest {
+		tokenLength = utf8.RuneCountInString(requestID)
 	}
-	if purpose != "blocker" {
-		return domain.ChannelDelivery{}, fmt.Errorf("purpose must be blocker")
+	if requestID == "" || tokenLength > 120 || strings.ContainsAny(requestID, " \t\r\n/\\") {
+		return domain.ChannelDelivery{}, fmt.Errorf("request_id must be a stable token up to 120 characters")
 	}
 	if message == "" || len([]rune(message)) > 1000 {
 		return domain.ChannelDelivery{}, fmt.Errorf("message must contain 1 to 1000 characters")

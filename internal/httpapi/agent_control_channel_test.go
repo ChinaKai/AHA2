@@ -20,7 +20,7 @@ var controlChannelScenarios = []string{"active_route", "channel_batch", "plain_w
 func seedControlChannel(t *testing.T, database *store.Store, task domain.Task, turn domain.Turn, scenario string) {
 	t.Helper()
 	ctx := context.Background()
-	if scenario == "active_route" || scenario == "plain_with_route" {
+	if scenario == "active_route" || scenario == "plain_with_route" || scenario == "active_assistant_dm" {
 		now := time.Now().UTC()
 		id := domain.NewID("control_channel")
 		owner := domain.Owner{ID: id, Username: id, CreatedAt: now}
@@ -32,7 +32,11 @@ func seedControlChannel(t *testing.T, database *store.Store, task domain.Task, t
 			t.Fatal(err)
 		}
 		instance := domain.ChannelInstance{ID: id, PluginID: id, OwnerID: owner.ID, RuntimeDeviceID: "fixture", Name: "Fixture", Status: "ready", Revision: 1, HostProjectID: task.ProjectID, HostWorkspaceID: task.WorkspaceID, OwnerBound: true, CreatedAt: now, UpdatedAt: now}
-		endpoint := domain.ChannelEndpoint{ID: id, InstanceID: id, Kind: domain.ChannelEndpointGroupDigitalHuman, Enabled: true, CreatedAt: now, UpdatedAt: now}
+		endpointKind := domain.ChannelEndpointGroupDigitalHuman
+		if scenario == "active_assistant_dm" {
+			endpointKind = domain.ChannelEndpointAssistantDM
+		}
+		endpoint := domain.ChannelEndpoint{ID: id, InstanceID: id, Kind: endpointKind, Enabled: true, CreatedAt: now, UpdatedAt: now}
 		if err := database.CreateChannelInstance(ctx, instance, []domain.ChannelEndpoint{endpoint}); err != nil {
 			t.Fatal(err)
 		}

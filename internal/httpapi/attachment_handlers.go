@@ -82,7 +82,11 @@ func (s *Server) createTaskAttachment(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "create_attachment_failed", "message": err.Error()})
 		return
 	}
-	s.audit(request, auditAction, "attachment", item.ID, map[string]any{"task_id": taskID, "media_type": item.MediaType, "size": item.Size})
+	auditData := map[string]any{"task_id": taskID, "media_type": item.MediaType, "size": item.Size}
+	if claims, ok := agentClaimsFromContext(request.Context()); ok {
+		auditData["turn_id"] = claims.TurnID
+	}
+	s.audit(request, auditAction, "attachment", item.ID, auditData)
 	writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "attachment": item})
 }
 

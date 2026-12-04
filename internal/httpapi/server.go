@@ -657,8 +657,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/agent/channel/contacts", s.withAgentCapability(http.HandlerFunc(s.agentTaskChannelContacts)))
 	mux.Handle("POST /api/v1/agent/channel/messages", s.withAgentCapability(http.HandlerFunc(s.sendAgentTaskChannelMessage)))
 	mux.Handle("POST /api/v1/agent/channel/replies", s.withAgentCapability(http.HandlerFunc(s.sendAgentChannelReply)))
-	// Narrow MCP for group task_route Turns. It uses the same turn capability
-	// as the Agent API and exposes only channel_reply / channel_reply_decision.
+	// Channel MCP uses the same Turn capability as the Agent API.
 	mux.Handle("POST /api/v1/agent/channel/mcp", s.withAgentCapability(http.HandlerFunc(s.agentChannelMCP)))
 	// Core Task API MCP. Every method uses the same Turn capability as the
 	// HTTP Agent API; write tools are additionally restricted to a writable

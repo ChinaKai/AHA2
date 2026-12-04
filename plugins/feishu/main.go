@@ -375,7 +375,7 @@ func registrationOptions(item command) *registration.Options {
 func registrationTenantScopes() []string {
 	return []string{
 		"im:message.p2p_msg:readonly", "im:message.group_at_msg:readonly", "im:message.group_at_msg.include_bot:readonly", "im:message:send_as_bot",
-		"application:bot.basic_info:read",
+		"application:bot.basic_info:read", "im:message.reactions:write_only",
 		"im:chat:readonly", "contact:user.base:readonly", "cardkit:card:write", "application:application:patch", "im:resource", "im:message:readonly",
 		"wiki:node:read", "docx:document:readonly",
 	}
@@ -588,6 +588,7 @@ func runChannel(ctx context.Context, runtime *runtimeClient, boot bootstrap) err
 }
 
 func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowlist []string, selfBotOpenID string, reporter *channelHealthReporter) func(context.Context, *channeltypes.NormalizedMessage) error {
+	var reactions receiptReactions
 	return func(eventCtx context.Context, message *channeltypes.NormalizedMessage) error {
 		if !allowInboundMessage(message, allowlist) {
 			return nil
@@ -595,6 +596,11 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 		reporter.state.inbound()
 		threadID, rootID := inboundTopic(message)
 		listenOnly := message.ChatType == "group" && !message.MentionedBot && threadID == ""
+		senderIsBot := inboundSenderIsBot(message)
+		acknowledge := message.ChatType == "p2p" || (message.ChatType == "group" && message.MentionedBot)
+		if acknowledge && !senderIsBot && reactions.claim(message.MessageID, time.Now()) {
+			go sendReceiptReaction(context.WithoutCancel(eventCtx), client, message.MessageID)
+		}
 		replyContextResult := make(chan map[string]any, 1)
 		go func() {
 			if listenOnly {
@@ -609,17 +615,17 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 		if listenOnly {
 			resources = nil
 		}
-		if senderName == "" && inboundSenderIsBot(message) {
+		if senderName == "" && senderIsBot {
 			senderName = "其他机器人"
 		}
-		payload := map[string]any{"schema_version": 1, "request_id": message.EventID, "instance_id": runtime.instanceID, "external_event_id": message.EventID, "event_type": "message", "occurred_at": time.UnixMilli(message.CreateTimeMs).UTC(), "chat_type": message.ChatType, "external_chat_id": message.ChatID, "external_sender_id": message.UserID, "external_message_id": message.MessageID, "content": content, "chat_display_name": chatName, "sender_display_name": senderName, "sender_is_bot": inboundSenderIsBot(message), "sender_type": inboundSenderType(message), "thread_id": threadID, "root_id": rootID, "mentions": normalizedInboundMentions(message, selfBotOpenID), "mentioned_bot": message.MentionedBot, "resources": resources}
+		payload := map[string]any{"schema_version": 1, "request_id": message.EventID, "instance_id": runtime.instanceID, "external_event_id": message.EventID, "event_type": "message", "occurred_at": time.UnixMilli(message.CreateTimeMs).UTC(), "chat_type": message.ChatType, "external_chat_id": message.ChatID, "external_sender_id": message.UserID, "external_message_id": message.MessageID, "content": content, "chat_display_name": chatName, "sender_display_name": senderName, "sender_is_bot": senderIsBot, "sender_type": inboundSenderType(message), "thread_id": threadID, "root_id": rootID, "mentions": normalizedInboundMentions(message, selfBotOpenID), "mentioned_bot": message.MentionedBot, "resources": resources}
 		if replyContext := <-replyContextResult; replyContext != nil {
 			payload["reply_context"] = replyContext
 		}
 		if err := runtime.inbound(eventCtx, payload); err != nil {
 			return err
 		}
-		if runtime.groupTopics && message.ChatType == "group" && threadID != "" && !message.MentionedBot && inboundSenderIsBot(message) {
+		if runtime.groupTopics && message.ChatType == "group" && threadID != "" && !message.MentionedBot && senderIsBot {
 			reporter.state.observeNonMentionBotTopic()
 			reporter.notify()
 		}

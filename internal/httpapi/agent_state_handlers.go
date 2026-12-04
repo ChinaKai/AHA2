@@ -31,12 +31,14 @@ func (s *Server) agentCapabilityMap(ctx context.Context, claims agentapi.Claims,
 	knowledgePublish := s.app.AgentKnowledgePublishAllowed(ctx, call)
 	boundKnowledgeContribute, _ := s.store.HasContributingKnowledgeBinding(ctx, call.Project.ID)
 	channelOutreach := false
+	channelOutreachMCP := false
 	channelReply := false
 	channelReplyDecision := false
 	if main && s.channels != nil {
 		channelReply = true
 		_, _, channelErr := s.channels.AgentTaskChannelContacts(ctx, claims)
 		channelOutreach = channelErr == nil
+		channelOutreachMCP = channelOutreach && s.app.AgentOwnerChannelOutreachAllowed(ctx, call)
 	}
 	if s.store != nil {
 		channelReplyDecision, _ = s.store.HasActiveChannelTaskRoute(ctx, call.Task.ID)
@@ -62,6 +64,7 @@ func (s *Server) agentCapabilityMap(ctx context.Context, claims agentapi.Claims,
 		"workspace_read": main, "task_create": main, "clone_hardware": main,
 		"collaboration":    main && call.Task.CollaborationMode == "auto",
 		"channel_outreach": channelOutreach, "channel_reply": channelReply, "channel_reply_decision": channelReplyDecision,
+		"channel_outreach_mcp":      channelOutreachMCP,
 		"channel_revoke_topic_wake": s.app.AgentFeishuTopicRoute(ctx, call) != "",
 		"hardware":                  true, "managed_process": true,
 		"browser": s.browser != nil,

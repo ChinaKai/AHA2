@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	feishuPermissionCatalogVersion = 6
+	feishuPermissionCatalogVersion = 7
 )
 
 type onboardingPermissionDefinition struct {
@@ -35,6 +35,11 @@ var feishuPermissionCatalog = []onboardingPermissionDefinition{
 		ID: "group_messages", Name: "群聊消息",
 		Description: "接收群聊中 @机器人 的消息以及机器人之间的消息。",
 		Scopes:      []string{"im:message.group_at_msg:readonly", "im:message.group_at_msg.include_bot:readonly"},
+	},
+	{
+		ID: "message_reactions", Name: "消息表情回执",
+		Description: "用户私聊机器人或在群里 @ 机器人时，在原消息上添加 GET 表情。",
+		Scopes:      []string{"im:message.reactions:write_only"},
 	},
 	{
 		ID: domain.FeishuFullGroupPermission, Name: "群消息全量接收", Sensitive: true,

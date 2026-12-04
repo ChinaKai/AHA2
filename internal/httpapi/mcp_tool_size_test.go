@@ -39,7 +39,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_desktop":   {5, []string{"desktop_status"}},
 		"aha2_hardware":  {7, []string{"hardware_adb_exec"}},
 		"aha2_mail":      {6, []string{"mail_send"}},
-		"aha2_channel":   {7, []string{"channel_reply"}},
+		"aha2_channel":   {8, []string{"channel_reply", "channel_outreach"}},
 		"aha2_collab":    {2, []string{"collab_batch_submit"}},
 		"aha2_pet": {55, []string{
 			"aha_capabilities", "aha_create_task", "aha_task_config",

@@ -746,6 +746,21 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 		return domain.ChannelDelivery{}, "", false, err
 	}
 	defer tx.Rollback()
+	if purpose == domain.ChannelOutreachOwnerRequest {
+		turn := domain.Turn{ID: turnID, TaskID: taskID, AgentID: "main"}
+		if err := tx.QueryRowContext(ctx, `
+			SELECT turns.inbox_batch_id FROM turns JOIN tasks ON tasks.id=turns.task_id
+			WHERE turns.id=? AND turns.task_id=? AND turns.agent_id='main'
+			  AND turns.status IN ('starting','running')
+			  AND tasks.status NOT IN ('completed','failed','cancelled')
+		`, turnID, taskID).Scan(&turn.InboxBatchID); err != nil {
+			return domain.ChannelDelivery{}, "", false, err
+		}
+		ok, err := ownerWebTurnOnly(ctx, tx, turn)
+		if err != nil || !ok {
+			return domain.ChannelDelivery{}, "", false, errors.New("channel outreach requires an Owner Web Turn")
+		}
+	}
 	route, err := scanChannelTaskRoute(tx.QueryRowContext(ctx, `
 		SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason
 		FROM channel_task_routes WHERE target_task_id=? AND state='active'`, taskID))
@@ -758,7 +773,9 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 		FROM channel_conversations conversation
 		JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
 		JOIN channel_instances instance ON instance.id=conversation.instance_id
-		WHERE conversation.id=? AND conversation.instance_id=?`, route.ConversationID, route.InstanceID).
+		WHERE conversation.id=? AND conversation.instance_id=?
+		  AND (?<>? OR (endpoint.enabled=1 AND endpoint.instance_id=conversation.instance_id))
+		`, route.ConversationID, route.InstanceID, purpose, domain.ChannelOutreachOwnerRequest).
 		Scan(&endpointKind, &conversationStatus, &conversationName, &instanceStatus, &instanceName); err != nil {
 		return domain.ChannelDelivery{}, "", false, err
 	}
@@ -793,8 +810,13 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 			"collaboration_role": collaborationRole, "is_bot": isBot,
 		})
 	}
-	sourceKey := "agent-channel-outreach:" + taskID + ":" + turnID + ":" + requestID
-	conversationItemID := stableStoreID("conversation_channel_outreach", taskID, turnID, requestID)
+	sourceKind, cardKind := "agent-channel-outreach", "conversation_channel_outreach"
+	if purpose == domain.ChannelOutreachOwnerRequest {
+		// Independent keys keep the HTTP blocker endpoint from replaying a Web send.
+		sourceKind, cardKind = "owner-channel-outreach", "conversation_owner_channel_outreach"
+	}
+	sourceKey := sourceKind + ":" + taskID + ":" + turnID + ":" + requestID
+	conversationItemID := stableStoreID(cardKind, taskID, turnID, requestID)
 	idempotencyKey := "channel-outreach:" + sourceKey
 	if item, lookupErr := scanChannelDelivery(tx.QueryRowContext(ctx, `SELECT `+channelDeliveryColumns+` FROM channel_delivery_outbox WHERE idempotency_key=?`, idempotencyKey)); lookupErr == nil {
 		return item, conversationItemID, false, tx.Commit()
@@ -808,6 +830,23 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 	attachments, err := s.bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
+	}
+	if purpose == domain.ChannelOutreachOwnerRequest {
+		for _, attachment := range attachments {
+			var uploaded bool
+			err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(SELECT 1 FROM audit_events
+				WHERE action='agent.attachment.upload' AND owner_id='agent:main'
+				  AND resource_type='attachment' AND resource_id=?
+				  AND json_extract(data_json,'$.task_id')=? AND json_extract(data_json,'$.turn_id')=?)
+			`, attachment.ID, taskID, turnID).Scan(&uploaded)
+			if err != nil {
+				return domain.ChannelDelivery{}, "", false, err
+			}
+			if !uploaded {
+				return domain.ChannelDelivery{}, "", false, errors.New("attachments must be uploaded by Main in this Turn")
+			}
+		}
 	}
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments
@@ -859,11 +898,21 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 	if err := tx.QueryRowContext(ctx, `SELECT round_id FROM turns WHERE id=? AND task_id=?`, turnID, taskID).Scan(&roundID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return domain.ChannelDelivery{}, "", false, err
 	}
+	summary := fmt.Sprintf("AHA 已向 %d 位联调人主动路由阻塞协调消息", len(recipients))
+	if purpose == domain.ChannelOutreachOwnerRequest {
+		summary = "AHA 已按 Owner 要求将消息加入群聊发送队列"
+		if err := appendAudit(ctx, tx, "agent:main", "agent.channel.outreach", "task", taskID, map[string]any{
+			"turn_id": turnID, "purpose": purpose, "delivery_id": deliveryID,
+			"mentions": len(identityIDs), "attachments": len(attachmentIDs),
+		}, timeString(at)); err != nil {
+			return domain.ChannelDelivery{}, "", false, err
+		}
+	}
 	card := normalizeConversationItem(domain.ConversationItem{
 		ID: conversationItemID, TaskID: taskID, RoundID: roundID, TurnID: turnID,
 		AgentID: "aha", StreamAgentID: "main", FromAgentID: "aha", ToAgentID: "main",
 		RouteKind: "channel_outreach", Category: "update", Kind: "agent_channel_outreach",
-		Summary: fmt.Sprintf("AHA 已向 %d 位联调人主动路由阻塞协调消息", len(recipients)),
+		Summary: summary,
 		Payload: map[string]any{
 			"purpose": purpose, "message": message, "delivery_id": deliveryID, "delivery_state": "pending",
 			"channel": map[string]any{
