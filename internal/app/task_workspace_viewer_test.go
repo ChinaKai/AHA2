@@ -61,6 +61,7 @@ func TestWorkspaceViewerFiles(t *testing.T) {
 	writeViewerFixture(t, outside, "outside.txt", "outside")
 	writeViewerFixture(t, dir, "readme.txt", "hello\n")
 	writeViewerFixture(t, dir, ".env.local", "hidden")
+	writeViewerFixture(t, dir, "antigravity-oauth-token", "synthetic-credential")
 	writeViewerFixture(t, dir, "binary.dat", "\x00abc")
 	writeViewerFixture(t, dir, "large.txt", strings.Repeat("x", viewerFileLimit+1))
 	if err := os.Symlink(outside, filepath.Join(dir, "outside")); err != nil && runtime.GOOS != "windows" {
@@ -101,7 +102,8 @@ func TestWorkspaceViewerFiles(t *testing.T) {
 			}
 			for path, expected := range map[string]viewerContent{
 				"readme.txt": {Text: "hello\n"}, ".env.local": {Placeholder: "masked"},
-				"large.txt": {Placeholder: "too_large"}, "binary.dat": {Placeholder: "binary"},
+				"antigravity-oauth-token": {Placeholder: "masked"},
+				"large.txt":               {Placeholder: "too_large"}, "binary.dat": {Placeholder: "binary"},
 			} {
 				result, err := read("file", path)
 				if err != nil || result != expected {

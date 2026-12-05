@@ -214,14 +214,18 @@ try {
   $inputStream = [Console]::OpenStandardInput()
   $outputStream = [IO.File]::Open($tmp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
   try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
-  Move-Item -LiteralPath $tmp -Destination $Target -Force
+  __AHA2_ATOMIC_REPLACE__
 } catch {
   Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
   throw
 }`
 
 func windowsWriteFileAtomicScript(target string) string {
-	return windowsScript(windowsWriteFileAtomicTemplate, target)
+	return windowsAtomicFileScript(target, "Move-Item -LiteralPath $tmp -Destination $Target -Force")
+}
+
+func windowsAtomicFileScript(target, replace string) string {
+	return windowsScript(strings.ReplaceAll(windowsWriteFileAtomicTemplate, "__AHA2_ATOMIC_REPLACE__", replace), target)
 }
 
 const posixReadFileIfExistsScript = `if [ ! -e "$1" ]; then
@@ -284,20 +288,46 @@ func ReadRemoteTextFileIfExists(ctx context.Context, runner Runner, target strin
 // POSIX uses umask 077 and an explicit chmod 600; Windows keeps the target
 // ACL of the owning user.
 func WriteRemoteTextFileAtomic(ctx context.Context, runner Runner, target, content string) error {
+	return writeRemoteTextFileAtomic(ctx, runner, target, content, false)
+}
+
+// Pass credential bytes on the input stream. The command and environment
+// contain only the destination, including when the runner wraps a remote shell.
+func writeRemoteTextFileAtomic(ctx context.Context, runner Runner, target, content string, private bool) error {
 	var command Command
 	if IsWindowsRunner(runner) {
+		script := windowsWriteFileAtomicScript(target)
+		if private {
+			script = windowsAtomicFileScript(target, `
+    if ([IO.File]::Exists($Target)) {
+        if ([IO.File]::GetAttributes($Target) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }
+        [IO.File]::Replace($tmp, $Target, [NullString]::Value)
+    } else { [IO.File]::Move($tmp, $Target) }`)
+		}
 		command = Command{
 			Executable: "powershell.exe",
-			Args: []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-				windowsWriteFileAtomicScript(target)},
-			Stdin: content, Timeout: 20 * time.Second,
-		}
-	} else {
-		command = Command{
-			Executable: "sh",
-			Args:       []string{"-c", posixWriteFileAtomicScript, "aha-write-atomic", target},
+			Args:       []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script},
 			Stdin:      content, Timeout: 20 * time.Second,
 		}
+	} else {
+		script := posixWriteFileAtomicScript
+		if private {
+			script = `[ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; } || exit 1
+` + script
+		}
+		command = Command{
+			Executable: "sh",
+			Args:       []string{"-c", script, "aha-write-atomic", target},
+			Stdin:      content, Timeout: 20 * time.Second,
+		}
+	}
+	if private {
+		if !StreamsInput(runner) {
+			return errInputNotStreamed
+		}
+		done := make(chan string)
+		close(done)
+		command.Input = done
 	}
 	result, err := runner.Run(ctx, command, nil)
 	if err != nil {

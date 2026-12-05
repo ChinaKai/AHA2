@@ -123,6 +123,7 @@ type PetTakeoverTaskInput struct {
 	ModelID             string                        `json:"model_id"`
 	WireModel           string                        `json:"wire_model"`
 	CodexAccountID      string                        `json:"codex_account_id"`
+	AgyAccountID        string                        `json:"agy_account_id"`
 	ReasoningEffort     string                        `json:"reasoning_effort"`
 	StreamIdleTimeoutMS *int                          `json:"stream_idle_timeout_ms"`
 	StreamMaxRetries    *int                          `json:"stream_max_retries"`
@@ -207,7 +208,7 @@ func (s *Service) PetTakeoverRemoteTask(ctx context.Context, input PetTakeoverTa
 	created, err := s.CreateTask(ctx, CreateTaskInput{
 		ProjectID: source.Task.ProjectID, WorkspaceID: workspace.ID, Title: title, Request: goal,
 		Isolation: "inplace", Backend: input.Backend, ModelSource: input.ModelSource,
-		ModelID: input.ModelID, WireModel: input.WireModel, CodexAccountID: input.CodexAccountID,
+		ModelID: input.ModelID, WireModel: input.WireModel, CodexAccountID: input.CodexAccountID, AgyAccountID: input.AgyAccountID,
 		ReasoningEffort:     input.ReasoningEffort,
 		StreamIdleTimeoutMS: input.StreamIdleTimeoutMS, StreamMaxRetries: input.StreamMaxRetries,
 		Filesystem: filesystem, Approval: approval,

@@ -36,16 +36,17 @@ type AgentCallContext struct {
 }
 
 type AgentTaskCreateInput struct {
-	WorkspaceID     string `json:"workspace_id"`
-	Title           string `json:"title"`
-	Request         string `json:"request"`
-	CloneHardware   bool   `json:"clone_hardware"`
-	Backend         string `json:"backend,omitempty"`
-	ModelSource     string `json:"model_source,omitempty"`
-	ModelID         string `json:"model_id,omitempty"`
-	WireModel       string `json:"wire_model,omitempty"`
-	CodexAccountID  string `json:"codex_account_id,omitempty"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	WorkspaceID     string  `json:"workspace_id"`
+	Title           string  `json:"title"`
+	Request         string  `json:"request"`
+	CloneHardware   bool    `json:"clone_hardware"`
+	Backend         string  `json:"backend,omitempty"`
+	ModelSource     string  `json:"model_source,omitempty"`
+	ModelID         string  `json:"model_id,omitempty"`
+	WireModel       string  `json:"wire_model,omitempty"`
+	CodexAccountID  string  `json:"codex_account_id,omitempty"`
+	AgyAccountID    *string `json:"agy_account_id,omitempty"`
+	ReasoningEffort string  `json:"reasoning_effort,omitempty"`
 }
 
 type AgentSkillCreateInput struct {
@@ -783,12 +784,7 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 	if err != nil {
 		return domain.Task{}, domain.Turn{}, err
 	}
-	modelSource := domain.ModelSourceProvider
-	if snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
-		modelSource = domain.ModelSourceClaudeNative
-	} else if snapshot.CodexAccountID != "" {
-		modelSource = domain.ModelSourceOfficial
-	}
+	modelSource := domain.RuntimeModelSource(snapshot.EnvGroupID, snapshot.CodexAccountID)
 	backend, modelID, wireModel := snapshot.Backend, snapshot.ModelID, snapshot.WireModel
 	codexAccountID, reasoningEffort := snapshot.CodexAccountID, snapshot.ReasoningEffort
 	if strings.TrimSpace(input.Backend) != "" || strings.TrimSpace(input.ModelID) != "" || strings.TrimSpace(input.WireModel) != "" || strings.TrimSpace(input.CodexAccountID) != "" {
@@ -798,6 +794,13 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 			modelSource = domain.ModelSourceProvider
 		}
 	}
+	agyAccountID := ""
+	if modelSource == domain.ModelSourceAgyNative {
+		agyAccountID = snapshot.AgyAccountID
+	}
+	if input.AgyAccountID != nil {
+		agyAccountID = strings.TrimSpace(*input.AgyAccountID)
+	}
 	if strings.TrimSpace(input.ReasoningEffort) != "" {
 		reasoningEffort = strings.TrimSpace(input.ReasoningEffort)
 	}
@@ -806,7 +809,7 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 		ProjectID: call.Project.ID, WorkspaceID: workspace.ID, Title: input.Title, Request: input.Request,
 		Isolation: "inplace", Backend: backend, ModelSource: modelSource,
 		ModelID: modelID, WireModel: wireModel,
-		CodexAccountID: codexAccountID, ReasoningEffort: reasoningEffort,
+		CodexAccountID: codexAccountID, AgyAccountID: agyAccountID, ReasoningEffort: reasoningEffort,
 		StreamIdleTimeoutMS: intPointer(snapshot.StreamIdleTimeoutMS),
 		StreamMaxRetries:    intPointer(snapshot.StreamMaxRetries),
 		Filesystem:          filesystem, Approval: approval, ProxyEnabled: snapshot.ProxyEnabled,

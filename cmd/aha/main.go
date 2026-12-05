@@ -557,6 +557,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	}()
 	appService.SetWorkspacePreparer(execution.WorkspacePreparer{})
 	appService.SetCodexAccountManager(codexAccounts)
+	appService.SetAgyAccountManager(agyAccounts)
 	agentCapabilities := agentapi.NewCapabilities()
 	managedProcesses := managedprocess.NewManager()
 	appService.SetManagedProcesses(managedProcesses)

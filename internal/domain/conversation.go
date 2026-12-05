@@ -85,6 +85,7 @@ type TaskAgent struct {
 	ModelName               string    `json:"model_name,omitempty"`
 	WireModel               string    `json:"wire_model,omitempty"`
 	CodexAccountID          string    `json:"codex_account_id,omitempty"`
+	AgyAccountID            string    `json:"agy_account_id,omitempty"`
 	ReasoningEffort         string    `json:"reasoning_effort,omitempty"`
 	StreamIdleTimeoutMS     int       `json:"stream_idle_timeout_ms,omitempty"`
 	StreamMaxRetries        int       `json:"stream_max_retries,omitempty"`

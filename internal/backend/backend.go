@@ -46,6 +46,7 @@ type Request struct {
 	// AgyWorkspaceRoot is the configured write boundary for workspace-write,
 	// which can differ from the Task worktree used as WorkDir.
 	AgyWorkspaceRoot string
+	AgyProfileDir    string
 	// MCPProxyExpose opens a workspace-side endpoint for agy's Turn-scoped MCP proxy.
 	MCPProxyExpose MCPProxyExpose
 	// LiveInbox lets a backend that can take input while a Turn is running
@@ -100,9 +101,10 @@ type Event struct {
 }
 
 type Result struct {
-	Reply             string
-	ExitCode          int
-	ProviderSessionID string
+	Reply                  string
+	ExitCode               int
+	ProviderSessionID      string
+	AgyShutdownUnconfirmed bool
 }
 
 type Adapter interface {

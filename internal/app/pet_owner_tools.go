@@ -86,6 +86,7 @@ type PetCreateTaskInput struct {
 	ModelSource     string `json:"model_source"`
 	WireModel       string `json:"wire_model"`
 	CodexAccountID  string `json:"codex_account_id"`
+	AgyAccountID    string `json:"agy_account_id"`
 	ReasoningEffort string `json:"reasoning_effort"`
 	Filesystem      string `json:"filesystem"`
 	Approval        string `json:"approval"`
@@ -188,7 +189,7 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 	task, err := s.CreateTask(ctx, CreateTaskInput{
 		ProjectID: projectID, WorkspaceID: workspaceID, Title: title, Request: request,
 		Backend: selection.Backend, ModelSource: selection.ModelSource, ModelID: selection.ModelID,
-		WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID,
+		WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID, AgyAccountID: input.AgyAccountID,
 		ReasoningEffort: reasoningEffort, Filesystem: filesystem, Approval: approval,
 		Isolation: isolation, CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled",
 		StartMode: "manual", SkillIDs: input.SkillIDs,

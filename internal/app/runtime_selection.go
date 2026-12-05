@@ -16,6 +16,7 @@ type runtimeSelectionInput struct {
 	ModelID        string
 	WireModel      string
 	CodexAccountID string
+	AgyAccountID   string
 }
 
 func (s *Service) resolveRuntimeSelection(
@@ -25,6 +26,9 @@ func (s *Service) resolveRuntimeSelection(
 	source := strings.ToLower(strings.TrimSpace(input.ModelSource))
 	if source == "" || source == "env" {
 		source = domain.ModelSourceProvider
+	}
+	if input.AgyAccountID != "" && source != domain.ModelSourceAgyNative {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_account_id requires model_source=agy_native")
 	}
 	if source == domain.ModelSourceOfficial {
 		return s.resolveOfficialCodexSelection(ctx, input)
@@ -74,7 +78,12 @@ func (s *Service) resolveAgyNativeSelection(ctx context.Context, input runtimeSe
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_native requires the agy backend")
 	}
 	if strings.TrimSpace(input.CodexAccountID) != "" {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_native uses the workspace host login")
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_native does not support codex_account_id")
+	}
+	if input.AgyAccountID != "" {
+		if err := s.agyAccountAvailable(ctx, input.AgyAccountID); err != nil {
+			return domain.Model{}, domain.EnvGroup{}, "", err
+		}
 	}
 	wireModel := strings.TrimSpace(input.WireModel)
 	if wireModel == "" {

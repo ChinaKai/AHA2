@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
+	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/backend"
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -44,6 +45,7 @@ type ExecutionRequest struct {
 	// BackendSessionID is AHA's own session id, used to derive the per-session
 	// home that keeps this run out of the operator's own backend state.
 	BackendSessionID string
+	AgyProfileDir    string
 	// AgentAPIForward asks the runner to carry an AHA-side address into a workspace
 	// that cannot dial AHA directly. Empty when no forward is needed.
 	AgentAPIForward *workspacepkg.ReverseForward
@@ -181,9 +183,10 @@ func withinBatchAssignmentRejection(agentID string) CollaborationAssignmentRejec
 }
 
 type ExecutionResult struct {
-	Reply             string
-	ExitCode          int
-	ProviderSessionID string
+	Reply                  string
+	ExitCode               int
+	ProviderSessionID      string
+	AgyShutdownUnconfirmed bool
 }
 
 type Executor interface {
@@ -256,6 +259,7 @@ type Service struct {
 	mcpToolFetch         func(context.Context, domain.MCPServer) ([]domain.MCPTool, error)
 	mcpToolRefreshBudget time.Duration
 	prompts              *prompt.Engine
+	agyAccounts          *agyaccount.Manager
 	codex                *codexaccount.Manager
 	proxyRuntime         ProxyRuntime
 	petChannels          PetChannelSender
@@ -429,6 +433,17 @@ func (s *Service) SetWorkspaceDetector(detect func(context.Context, domain.Works
 	s.workspaceDetector = detect
 }
 
+func (s *Service) SetAgyAccountManager(manager *agyaccount.Manager) {
+	s.agyAccounts = manager
+}
+
+func (s *Service) agyAccountAvailable(ctx context.Context, id string) error {
+	if s.agyAccounts == nil {
+		return agyaccount.ErrAccountUnavailable
+	}
+	return s.agyAccounts.Select(ctx, id)
+}
+
 func (s *Service) SetCodexAccountManager(manager *codexaccount.Manager) {
 	s.codex = manager
 }
@@ -481,6 +496,7 @@ type CreateTaskInput struct {
 	ModelID             string
 	WireModel           string
 	CodexAccountID      string
+	AgyAccountID        string
 	ReasoningEffort     string
 	FastMode            bool
 	StreamIdleTimeoutMS *int
@@ -634,7 +650,7 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 	}
 	model, envGroup, accountID, err := s.resolveRuntimeSelection(ctx, runtimeSelectionInput{
 		WorkspaceID: workspace.ID, Backend: input.Backend, ModelSource: input.ModelSource, ModelID: input.ModelID,
-		WireModel: input.WireModel, CodexAccountID: input.CodexAccountID,
+		WireModel: input.WireModel, CodexAccountID: input.CodexAccountID, AgyAccountID: strings.TrimSpace(input.AgyAccountID),
 	})
 	if err != nil {
 		return domain.Task{}, err
@@ -660,6 +676,7 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		EnvGroupID:          envGroup.ID,
 		EnvGroupRevision:    envGroup.Revision,
 		CodexAccountID:      accountID,
+		AgyAccountID:        strings.TrimSpace(input.AgyAccountID),
 		ProxyEnabled:        input.ProxyEnabled,
 		ReasoningEffort:     input.ReasoningEffort,
 		FastMode:            input.FastMode,
@@ -1403,6 +1420,17 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
+	if snapshot.AgyAccountID != "" {
+		if snapshot.Backend != "agy" || s.agyAccounts == nil {
+			s.failTurn(ctx, &turn, task, agyaccount.ErrAccountUnavailable)
+			return
+		}
+		unlock, err := s.agyAccounts.LockAccount(ctx, snapshot.AgyAccountID)
+		if err != nil {
+			return // cancellation is settled by the Turn's outer defer
+		}
+		defer unlock()
+	}
 	// The backend command is read before the Agent API setup: when it is a Node
 	// script, its shebang is the proof that the workspace has a node runtime for
 	// the embedded stdio helper.
@@ -1507,14 +1535,22 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			reusableSessionErr = sql.ErrNoRows
 		}
 	} else {
-		reusableSession, reusableSessionErr = s.store.ReusableBackendSession(
+		reusableSession, reusableSessionErr = s.store.ReusableBackendSessionForAccounts(
 			ctx, task.ID, turn.AgentID, workspace.ID, snapshot.Backend, model.ID,
-			snapshot.EnvGroupRevision, snapshot.CodexAccountID, identityContext,
+			snapshot.EnvGroupRevision, snapshot.CodexAccountID, snapshot.AgyAccountID, identityContext,
 		)
 	}
 	if reusableSessionErr != nil && !errors.Is(reusableSessionErr, sql.ErrNoRows) {
 		s.failTurn(ctx, &turn, task, fmt.Errorf("load reusable backend session: %w", reusableSessionErr))
 		return
+	}
+	if snapshot.AgyAccountID != "" && reusableSessionErr == nil {
+		// An interrupted transport may leave a remote agy process behind.
+		// A new profile keeps it from writing into the next session's files.
+		prior := previousTurnForAgent(turn, allTurns)
+		if prior.ID != "" && !prior.Status.EndedCleanly() {
+			reusableSession, reusableSessionErr = domain.BackendSession{}, sql.ErrNoRows
+		}
 	}
 	releaseLeftoverWriter := reusableSessionErr == nil &&
 		workspacepkg.SupportsSessionHome(snapshot.Backend) &&
@@ -1829,6 +1865,24 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 		environment[home.EnvName] = home.Dir
 	}
+	var agyProfile workspacepkg.AgyProfile
+	var agyProfileHandled bool
+	if snapshot.AgyAccountID != "" {
+		agyProfile, err = s.agyAccounts.PrepareProfile(ctx, snapshot.AgyAccountID, workspacepkg.RunnerFor(workspace), sessionID)
+		defer func() {
+			if !agyProfileHandled {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+				defer cancel()
+				if err := agyProfile.RemoveToken(cleanupCtx); err != nil {
+					log.Printf("turn %s: %v", turn.ID, err)
+				}
+			}
+		}()
+		if err != nil {
+			s.failTurn(ctx, &turn, task, err)
+			return
+		}
+	}
 	turn.SessionReadyAt = s.now().UTC()
 	if err := s.store.UpdateTurn(ctx, turn, turn.Status); err != nil {
 		s.failTurn(ctx, &turn, task, err)
@@ -1850,7 +1904,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	result, executeErr := s.executor.Execute(ctx, ExecutionRequest{
 		Turn: turn, Task: task, Project: project, Workspace: workspace, Snapshot: snapshot,
 		Model: model, EnvGroup: envGroup, Environment: environment, Prompt: packedPrompt,
-		ProviderSessionID: providerSession, BackendSessionID: sessionID,
+		ProviderSessionID: providerSession, BackendSessionID: sessionID, AgyProfileDir: agyProfile.Dir,
 		AgentAPIForward: agentAPIForward,
 		Filesystem:      filesystem, Approval: approval,
 		MCPServers: mcpServers, AllowedTools: allowedTools, MCPProxyExpose: agentAPISetup.MCPProxyExpose,
@@ -1886,6 +1940,23 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)
 		s.recordExecutionEvent(context.Background(), turn, event)
 	})
+	if agyProfile.Dir != "" {
+		agyProfileHandled = true
+		var syncErr error
+		if result.AgyShutdownUnconfirmed {
+			syncErr = errors.New("agy process shutdown was unconfirmed; account credential synchronization was skipped")
+		} else {
+			syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			syncErr = s.agyAccounts.SyncProfile(syncCtx, snapshot.AgyAccountID, agyProfile)
+			cancel()
+		}
+		if syncErr != nil {
+			log.Printf("turn %s: %v", turn.ID, syncErr)
+			if executeErr == nil {
+				executeErr = syncErr
+			}
+		}
+	}
 	turn.BackendFinishedAt = s.now().UTC()
 	_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)
 	if executeErr != nil {
@@ -1922,7 +1993,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	backendSession := domain.BackendSession{
 		ID: sessionID, TaskID: task.ID, AgentID: turn.AgentID, WorkspaceID: workspace.ID,
 		Backend: snapshot.Backend, ModelID: model.ID, EnvGroupRevision: snapshot.EnvGroupRevision,
-		CodexAccountID: snapshot.CodexAccountID, IdentityContext: identityContext,
+		CodexAccountID: snapshot.CodexAccountID, AgyAccountID: snapshot.AgyAccountID, IdentityContext: identityContext,
 		ProviderSession: result.ProviderSessionID, Status: "active", CreatedAt: now, LastUsedAt: now,
 	}
 	if len(latestSessionUsage) > 0 {

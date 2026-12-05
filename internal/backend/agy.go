@@ -14,8 +14,8 @@ import (
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
-// Agy runs Google Antigravity CLI over ACP. The process uses the workspace
-// user's existing login and session store.
+// Agy runs Google Antigravity CLI over ACP using the selected profile or the
+// workspace user's default login and session store.
 type Agy struct {
 	Binary      string
 	Timeout     time.Duration
@@ -95,13 +95,26 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	if binary == "" {
 		binary = "agy"
 	}
-	args := workspace.AgyACPArgs(workspace.IsWindowsRunner(request.Runner))
+	windows := workspace.IsWindowsRunner(request.Runner)
+	args := workspace.AgyACPArgs(windows)
+	environment := agyProcessEnvironment(request, proxy != nil)
+	if request.AgyProfileDir != "" {
+		args = append(args, "--gemini-dir", request.AgyProfileDir)
+		if windows {
+			for name := range environment {
+				if strings.EqualFold(name, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") {
+					delete(environment, name)
+				}
+			}
+			environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+		}
+	}
 	if fullAccess {
 		args = append(args, "--dangerously-skip-permissions")
 	}
 	command := workspace.Command{
 		Executable: binary, Args: args,
-		Dir: request.WorkDir, Env: agyProcessEnvironment(request, proxy != nil), KillTree: true, OutputLimit: 4096,
+		Dir: request.WorkDir, Env: environment, KillTree: true, OutputLimit: 4096,
 	}
 
 	rpc := startAgyRPC(ctx, request.Runner, command)
@@ -112,6 +125,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 			log.Printf("agy ACP: process exceeded %s shutdown grace after end_turn; runner confirmed tree termination", agyEndTurnGrace)
 		}
 		if errors.Is(err, errAgyCleanupUnconfirmed) {
+			result.AgyShutdownUnconfirmed = true
 			log.Print("agy ACP: process tree termination could not be confirmed")
 		}
 		if turnErr == nil && err != nil && err != errAgyShutdownTimeout {

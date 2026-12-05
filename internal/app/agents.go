@@ -25,6 +25,7 @@ type UpdateAgentConfigInput struct {
 	ModelID             string
 	WireModel           string
 	CodexAccountID      string
+	AgyAccountID        *string
 	ReasoningEffort     string
 	StreamIdleTimeoutMS *int
 	StreamMaxRetries    *int
@@ -43,6 +44,7 @@ type AgentRuntimeConfigSummary struct {
 	ModelID        string `json:"model_id,omitempty"`
 	WireModel      string `json:"wire_model,omitempty"`
 	CodexAccountID string `json:"codex_account_id,omitempty"`
+	AgyAccountID   string `json:"agy_account_id,omitempty"`
 }
 
 // AgentConfigUpdateResult tells callers whether the request actually persisted
@@ -63,6 +65,7 @@ func summarizeRuntimeSnapshot(snapshot domain.RuntimeConfigSnapshot) AgentRuntim
 		ModelID:        snapshot.ModelID,
 		WireModel:      snapshot.WireModel,
 		CodexAccountID: snapshot.CodexAccountID,
+		AgyAccountID:   snapshot.AgyAccountID,
 	}
 }
 
@@ -194,6 +197,7 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 		agents[index].ModelID = snapshot.ModelID
 		agents[index].WireModel = snapshot.WireModel
 		agents[index].CodexAccountID = snapshot.CodexAccountID
+		agents[index].AgyAccountID = snapshot.AgyAccountID
 		agents[index].ReasoningEffort = snapshot.ReasoningEffort
 		agents[index].StreamIdleTimeoutMS = snapshot.StreamIdleTimeoutMS
 		agents[index].StreamMaxRetries = snapshot.StreamMaxRetries
@@ -248,6 +252,9 @@ func (s *Service) cachedRuntimeSnapshotAvailability(
 		}
 		codexAccounts[snapshot.CodexAccountID] = ""
 	}
+	if snapshot.AgyAccountID != "" && s.agyAccountAvailable(ctx, snapshot.AgyAccountID) != nil {
+		return domain.Model{}, "agy 账号凭据不可用"
+	}
 	return model, ""
 }
 
@@ -264,6 +271,9 @@ func (s *Service) runtimeSnapshotAvailability(ctx context.Context, snapshot doma
 		if _, err := s.store.CodexAccount(ctx, snapshot.CodexAccountID); err != nil {
 			return domain.Model{}, "Codex 账号已删除"
 		}
+	}
+	if snapshot.AgyAccountID != "" && s.agyAccountAvailable(ctx, snapshot.AgyAccountID) != nil {
+		return domain.Model{}, "agy 账号凭据不可用"
 	}
 	return model, ""
 }
@@ -469,6 +479,7 @@ func runtimeConfigEquivalent(previous, next domain.RuntimeConfigSnapshot) bool {
 		previous.EnvGroupID == next.EnvGroupID &&
 		previous.EnvGroupRevision == next.EnvGroupRevision &&
 		previous.CodexAccountID == next.CodexAccountID &&
+		previous.AgyAccountID == next.AgyAccountID &&
 		previous.ReasoningEffort == next.ReasoningEffort &&
 		previous.StreamIdleTimeoutMS == next.StreamIdleTimeoutMS &&
 		previous.StreamMaxRetries == next.StreamMaxRetries &&
@@ -484,7 +495,8 @@ func backendSessionIdentityChanged(previous, next domain.RuntimeConfigSnapshot) 
 		previous.WireModel != next.WireModel ||
 		previous.EnvGroupID != next.EnvGroupID ||
 		previous.EnvGroupRevision != next.EnvGroupRevision ||
-		previous.CodexAccountID != next.CodexAccountID
+		previous.CodexAccountID != next.CodexAccountID ||
+		previous.AgyAccountID != next.AgyAccountID
 }
 
 func (s *Service) backendSessionShouldRotate(ctx context.Context, previous, next domain.RuntimeConfigSnapshot) bool {
@@ -536,12 +548,12 @@ func (s *Service) recordAgentConfigUpdate(
 		Payload: map[string]any{
 			"task_id": agent.TaskID, "agent_id": agent.AgentID, "backend": agent.Backend,
 			"model_source": agent.ModelSource, "model_id": agent.ModelID, "model_name": modelName,
-			"wire_model": agent.WireModel, "codex_account_id": agent.CodexAccountID,
+			"wire_model": agent.WireModel, "codex_account_id": agent.CodexAccountID, "agy_account_id": agent.AgyAccountID,
 			"codex_account_name": accountName,
 			"previous_backend":   previous.Backend, "previous_model_source": previous.ModelSource,
 			"previous_model_id": previous.ModelID, "previous_wire_model": previous.WireModel,
-			"previous_codex_account_id": previous.CodexAccountID,
-			"reasoning_effort":          agent.ReasoningEffort, "filesystem": agent.Filesystem,
+			"previous_codex_account_id": previous.CodexAccountID, "previous_agy_account_id": previous.AgyAccountID,
+			"reasoning_effort": agent.ReasoningEffort, "filesystem": agent.Filesystem,
 			"stream_idle_timeout_ms": agent.StreamIdleTimeoutMS, "stream_max_retries": agent.StreamMaxRetries,
 			"approval": agent.Approval, "proxy_enabled": agent.ProxyEnabled, "inherit_main": agent.InheritMain,
 			"fast_mode": agent.FastMode,
@@ -756,6 +768,12 @@ func (s *Service) deriveRuntimeSnapshot(
 		return domain.RuntimeConfigSnapshot{}, err
 	}
 	selection.WorkspaceID = task.WorkspaceID
+	if selection.ModelSource == domain.ModelSourceAgyNative {
+		selection.AgyAccountID = base.AgyAccountID
+	}
+	if input.AgyAccountID != nil {
+		selection.AgyAccountID = strings.TrimSpace(*input.AgyAccountID)
+	}
 	model, envGroup, accountID, err := s.resolveRuntimeSelection(ctx, selection)
 	if err != nil {
 		return domain.RuntimeConfigSnapshot{}, wrapModelSelectionError(err)
@@ -805,7 +823,7 @@ func (s *Service) deriveRuntimeSnapshot(
 	return domain.RuntimeConfigSnapshot{
 		ID: domain.NewID("runtime"), WorkspaceID: task.WorkspaceID, Backend: selection.Backend,
 		ModelID: model.ID, WireModel: model.WireModel, EnvGroupID: envGroup.ID,
-		EnvGroupRevision: envGroup.Revision, CodexAccountID: accountID, ReasoningEffort: effort,
+		EnvGroupRevision: envGroup.Revision, CodexAccountID: accountID, AgyAccountID: selection.AgyAccountID, ReasoningEffort: effort,
 		StreamIdleTimeoutMS: streamIdleTimeoutMS, StreamMaxRetries: streamMaxRetries,
 		ProxyEnabled:    proxyEnabled,
 		FastMode:        fastMode,

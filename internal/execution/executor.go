@@ -137,6 +137,7 @@ func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, reques
 	backendRequest := newBackendRequest(request, request.Snapshot.WireModel, environment)
 	backendRequest.MCPProxyExpose = request.MCPProxyExpose
 	backendRequest.AgyWorkspaceRoot = request.Workspace.RootPath
+	backendRequest.AgyProfileDir = request.AgyProfileDir
 	if request.Workspace.ReadOnly || request.Task.ReadOnly {
 		backendRequest.Filesystem = "read-only"
 	}
@@ -160,6 +161,7 @@ func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, reques
 	})
 	return app.ExecutionResult{
 		Reply: result.Reply, ExitCode: result.ExitCode, ProviderSessionID: result.ProviderSessionID,
+		AgyShutdownUnconfirmed: result.AgyShutdownUnconfirmed,
 	}, err
 }
 

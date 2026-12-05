@@ -368,7 +368,7 @@ func viewerSensitivePath(value string) bool {
 	for component := range strings.SplitSeq(strings.ToLower(value), "/") {
 		switch component {
 		case ".env", ".envrc", ".ssh", ".gnupg", ".aws", ".kube", ".npmrc", ".netrc", ".pypirc", ".git-credentials",
-			".docker", "credentials", "credentials.json", "secrets", "secrets.json", "token", "tokens", "auth.json", "id_rsa", "id_ed25519", "id_ecdsa":
+			".docker", "credentials", "credentials.json", "secrets", "secrets.json", "token", "tokens", "auth.json", ".aha2-agy-profiles", "antigravity-oauth-token", "antigravity-oauth-token.tmp", "id_rsa", "id_ed25519", "id_ecdsa":
 			return true
 		}
 		for _, prefix := range []string{".env.", "credential.", "credentials.", "secret.", "secrets.", "token.", "tokens."} {

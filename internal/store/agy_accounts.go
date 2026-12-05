@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -40,6 +41,25 @@ func (s *Store) migrateAgyAccounts(ctx context.Context) error {
 	}
 	if _, err := tx.ExecContext(ctx, schemaV175); err != nil {
 		return err
+	}
+	for _, table := range []string{"tasks", "task_agents", "turns"} {
+		for _, event := range []struct{ name, clause string }{
+			{"insert", "INSERT"}, {"update", "UPDATE OF runtime_config_snapshot_id"},
+		} {
+			statement := fmt.Sprintf(`
+				CREATE TRIGGER guard_agy_account_%s_%s BEFORE %s ON %s
+				WHEN EXISTS (
+					SELECT 1 FROM runtime_config_snapshots snapshot
+					WHERE snapshot.id=NEW.runtime_config_snapshot_id AND snapshot.agy_account_id<>''
+					  AND NOT EXISTS(SELECT 1 FROM agy_accounts
+							WHERE id=snapshot.agy_account_id AND deletion_pending=0)
+				)
+				BEGIN SELECT RAISE(ABORT, 'selected agy account is unavailable'); END`,
+				table, event.name, event.clause, table)
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }

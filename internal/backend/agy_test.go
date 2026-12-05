@@ -19,6 +19,7 @@ func (*agyWindowsTestRunner) DetectedPlatform() string { return "windows/amd64" 
 func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 	const root = `C:\Windows Workspace`
 	const dir = root + `\task`
+	const managedProfile = `C:\Users\Ag y\.aha2-agy-profiles\session-fixture`
 	for _, tc := range []struct {
 		name, filesystem, mode, failure string
 		checks                          []string
@@ -35,6 +36,10 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var checks []string
+			profile := ""
+			if tc.name == "workspace-write" {
+				profile = managedProfile
+			}
 			started := false
 			runner := &agyWindowsTestRunner{}
 			runner.run = func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
@@ -71,6 +76,14 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 				}
 				started = true
 				wantArgs := []string{"acp", "--log-file", "NUL", "--cli_log_file", "NUL"}
+				expectedFileStorage := ""
+				if profile != "" {
+					wantArgs = append(wantArgs, "--gemini-dir", profile)
+					expectedFileStorage = "1"
+				}
+				if command.Env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] != expectedFileStorage {
+					t.Fatal("unexpected agy file token storage override")
+				}
 				if tc.filesystem == "danger-full-access" {
 					wantArgs = append(wantArgs, "--dangerously-skip-permissions")
 				}
@@ -100,7 +113,7 @@ func TestAgyWindowsAdapterUsesPowerShellSafetyChecks(t *testing.T) {
 			}
 			var replies []Event
 			result, err := (Agy{}).Execute(ctx, Request{
-				Runner: runner, WorkDir: dir, AgyWorkspaceRoot: root, Filesystem: tc.filesystem, Approval: "never", Model: "default",
+				Runner: runner, WorkDir: dir, AgyWorkspaceRoot: root, Filesystem: tc.filesystem, Approval: "never", Model: "default", AgyProfileDir: profile,
 			}, func(event Event) {
 				if event.Type == "agent_message" {
 					replies = append(replies, event)

@@ -60,7 +60,7 @@ const sessionUsageJoin = ` FROM backend_sessions b LEFT JOIN backend_session_usa
 // Keep the parent metadata and summary in a single SQLite snapshot. Session
 // status lives only on backend_sessions, so resets never copy or erase totals.
 const sessionUsageSelect = `SELECT b.id,b.task_id,b.agent_id,b.workspace_id,b.backend,b.model_id,b.env_group_revision,
-	b.codex_account_id,b.identity_context,b.provider_session_id,b.status,b.context_usage_json,b.created_at,b.last_used_at,
+	b.codex_account_id,b.agy_account_id,b.identity_context,b.provider_session_id,b.status,b.context_usage_json,b.created_at,b.last_used_at,
 	` + sessionUsageColumns + sessionUsageJoin
 
 func scanSessionUsage(scanner interface{ Scan(...any) error }) (SessionUsage, error) {
@@ -70,7 +70,7 @@ func scanSessionUsage(scanner interface{ Scan(...any) error }) (SessionUsage, er
 	var input, cached, read, write, output, reasoning, reported, total sql.NullFloat64
 	err := scanner.Scan(
 		&result.ID, &result.TaskID, &result.AgentID, &result.WorkspaceID, &result.Backend, &result.ModelID,
-		&result.EnvGroupRevision, &result.CodexAccountID, &result.IdentityContext, &result.ProviderSession,
+		&result.EnvGroupRevision, &result.CodexAccountID, &result.AgyAccountID, &result.IdentityContext, &result.ProviderSession,
 		&result.Status, &result.ContextUsageJSON, &createdAt, &lastUsedAt,
 		&input, &cached, &read, &write, &output, &reasoning, &reported, &total, &result.SourceTurnSequence, &updatedAt, &result.cursor,
 	)

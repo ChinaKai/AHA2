@@ -273,16 +273,17 @@ func (s *Service) deleteTaskNow(ctx context.Context, taskID string) error {
 }
 
 type PetUpdateTaskAgentInput struct {
-	TaskID          string `json:"task_id"`
-	Backend         string `json:"backend"`
-	ModelSource     string `json:"model_source"`
-	ModelID         string `json:"model_id"`
-	WireModel       string `json:"wire_model"`
-	CodexAccountID  string `json:"codex_account_id"`
-	ReasoningEffort string `json:"reasoning_effort"`
-	Filesystem      string `json:"filesystem"`
-	Approval        string `json:"approval"`
-	FastMode        *bool  `json:"fast_mode"`
+	TaskID          string  `json:"task_id"`
+	Backend         string  `json:"backend"`
+	ModelSource     string  `json:"model_source"`
+	ModelID         string  `json:"model_id"`
+	WireModel       string  `json:"wire_model"`
+	CodexAccountID  string  `json:"codex_account_id"`
+	AgyAccountID    *string `json:"agy_account_id"`
+	ReasoningEffort string  `json:"reasoning_effort"`
+	Filesystem      string  `json:"filesystem"`
+	Approval        string  `json:"approval"`
+	FastMode        *bool   `json:"fast_mode"`
 }
 
 // PetApplyTaskAgent applies a model source / model change and reports whether it
@@ -310,6 +311,7 @@ func (s *Service) PetApplyTaskAgent(ctx context.Context, callerTaskID string, in
 		Backend: strings.TrimSpace(input.Backend), ModelSource: strings.TrimSpace(input.ModelSource),
 		ModelID: strings.TrimSpace(input.ModelID), WireModel: strings.TrimSpace(input.WireModel),
 		CodexAccountID:  strings.TrimSpace(input.CodexAccountID),
+		AgyAccountID:    input.AgyAccountID,
 		ReasoningEffort: strings.TrimSpace(input.ReasoningEffort),
 		Filesystem:      strings.TrimSpace(input.Filesystem), Approval: strings.TrimSpace(input.Approval),
 		FastMode: input.FastMode,

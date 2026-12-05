@@ -172,7 +172,7 @@ def valid_repository_path(relative):
     blocked = {
         ".git", ".aha2-context", ".env", ".envrc", ".ssh", ".gnupg", ".aws", ".kube",
         ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".docker", "credentials",
-        "credentials.json", "secrets", "secrets.json", "token", "tokens", "auth.json",
+        "credentials.json", "secrets", "secrets.json", "token", "tokens", "auth.json", ".aha2-agy-profiles", "antigravity-oauth-token", "antigravity-oauth-token.tmp",
         "id_rsa", "id_ed25519", "id_ecdsa",
     }
     prefixes = (".env.", "credential.", "credentials.", "secret.", "secrets.", "token.", "tokens.")
