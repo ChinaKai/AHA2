@@ -712,8 +712,10 @@ func TestProviderAvailabilityMatchesChatRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The fixture's provider says a credential is configured but the secret
-	// store is empty.
+	// Remove the fixture key while leaving the provider marked as configured.
+	if err := fixture.service.secrets.DeleteMany([]string{provider.CredentialRef}); err != nil {
+		t.Fatal(err)
+	}
 	if ok, reason := fixture.service.assistantModelAvailability(fixture.ctx, model, domain.ModelSourceProvider); ok || !strings.Contains(reason, "凭据") {
 		t.Fatalf("missing configured credential availability=%t reason=%q", ok, reason)
 	}

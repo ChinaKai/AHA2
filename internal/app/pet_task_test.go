@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -738,12 +739,18 @@ func TestPetTaskPromptUsesCorePathsInsteadOfPersona(t *testing.T) {
 func TestOwnerAssistantRollsFailedPetStartBackToDraft(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	fixture.createPetDraft(t, "旧的宠物需求")
-	if err := fixture.database.DeleteProvider(fixture.ctx, fixture.provider.ID); err != nil {
-		t.Fatal(err)
-	}
+	// Keep the model available so startup reaches workspace preparation.
+	preparationAttempts := 0
+	fixture.service.SetWorkspacePreparer(workspacePreparerFunc(func(_ context.Context, _ domain.Workspace, _, _, _, _, _ string) (PreparedWorkspace, error) {
+		preparationAttempts++
+		return PreparedWorkspace{}, errors.New("fixture workspace preparation failed")
+	}))
 
 	if _, err := fixture.service.OwnerAssistant(fixture.ctx); err != nil {
 		t.Fatal(err)
+	}
+	if preparationAttempts != 1 {
+		t.Fatalf("workspace preparation attempts=%d, want 1", preparationAttempts)
 	}
 	task := fixture.petTask(t)
 	if task.Status != domain.TaskDraft {
