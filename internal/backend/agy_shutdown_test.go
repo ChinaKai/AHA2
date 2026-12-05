@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,6 +14,58 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
+
+func TestAgyACPReportsUnconfirmedProcessShutdown(t *testing.T) {
+	for _, processTreeStopped := range []bool{false, true} {
+		name := "unconfirmed"
+		if processTreeStopped {
+			name = "confirmed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runner := &agyTestRunner{run: func(processCtx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+				for line := range command.Input {
+					var message agyRPCMessage
+					if err := json.Unmarshal([]byte(line), &message); err != nil {
+						return workspace.Result{}, err
+					}
+					var value any = map[string]any{}
+					switch message.Method {
+					case "initialize":
+						value = map[string]any{"protocolVersion": 1}
+					case "session/new":
+						value = map[string]any{"sessionId": "fixture", "modes": map[string]any{"availableModes": []map[string]string{{"id": "default"}}}}
+					case "session/prompt":
+						agyTestEncode(t, onLine, agyRPCMessage{Method: "session/update", Params: map[string]any{
+							"sessionId": "fixture", "update": map[string]any{
+								"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "answer"},
+							},
+						}})
+						value = map[string]string{"stopReason": "end_turn"}
+					}
+					agyTestEncode(t, onLine, agyRPCMessage{ID: message.ID, Result: value})
+				}
+				// EOF arrives after the adapter has consumed end_turn. Cancel
+				// now to force cleanup without relying on a timer.
+				cancel()
+				<-processCtx.Done()
+				return workspace.Result{ProcessTreeStopped: processTreeStopped}, processCtx.Err()
+			}}
+			result, err := (Agy{Timeout: 10 * time.Second}).Execute(ctx, Request{
+				Runner: runner, WorkDir: t.TempDir(), Filesystem: "danger-full-access", Approval: "never",
+			}, nil)
+			wantUnconfirmed := !processTreeStopped
+			if result.AgyShutdownUnconfirmed != wantUnconfirmed {
+				t.Fatalf("AgyShutdownUnconfirmed = %t, want %t", result.AgyShutdownUnconfirmed, wantUnconfirmed)
+			}
+			if !errors.Is(err, context.Canceled) || errors.Is(err, errAgyCleanupUnconfirmed) != wantUnconfirmed ||
+				result.ExitCode != 1 || result.Reply != "answer" {
+				t.Fatalf("result = %+v, err = %v, want cancelled shutdown with the received answer", result, err)
+			}
+		})
+	}
+}
 
 func TestAgyACPShutdown(t *testing.T) {
 	if runtime.GOOS == "windows" {

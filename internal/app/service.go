@@ -1945,6 +1945,9 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		var syncErr error
 		if result.AgyShutdownUnconfirmed {
 			syncErr = errors.New("agy process shutdown was unconfirmed; account credential synchronization was skipped")
+			if !errors.Is(executeErr, context.Canceled) {
+				executeErr = syncErr
+			}
 		} else {
 			syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 			syncErr = s.agyAccounts.SyncProfile(syncCtx, snapshot.AgyAccountID, agyProfile)

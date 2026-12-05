@@ -36,7 +36,7 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), AgyAccounts: manager}).Handler())
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
+	client := &http.Client{Jar: jar, Timeout: 3 * time.Second}
 	const prefix = "/api/v1/agy-accounts"
 	const token = `{"token":{"access_token":"fixture-access-marker","refresh_token":"fixture-refresh-marker","token_type":"Bearer","expiry":"2026-12-04T10:00:00Z"},"auth_method":"oauth-personal","id_token_email":"test@example.test"}`
 
@@ -94,6 +94,23 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	if !strings.Contains(string(result), imported.Account.ID) {
 		t.Fatal("imported account missing")
 	}
+	func() {
+		// Hold the same lock a Turn holds. The request deadline makes a
+		// regression fail while the lock is still owned by this fixture.
+		unlock, err := manager.LockAccount(t.Context(), imported.Account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		result := call(http.MethodDelete, "/"+imported.Account.ID, csrf, "", http.StatusConflict)
+		var conflict struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(result, &conflict); err != nil || conflict.OK || conflict.Error != "agy_account_in_use" {
+			t.Fatalf("delete while account is locked returned unexpected conflict: %s", result)
+		}
+	}()
 	call(http.MethodDelete, "/"+imported.Account.ID, csrf, "", http.StatusOK)
 	call(http.MethodDelete, "/"+imported.Account.ID, csrf, "", http.StatusNotFound)
 

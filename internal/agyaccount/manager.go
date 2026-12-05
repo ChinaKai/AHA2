@@ -45,6 +45,10 @@ func New(database *store.Store, secrets *secrets.FileStore) *Manager {
 // LockAccount holds exclusive access through profile preparation, execution and
 // synchronization. Waiting for another Turn is interruptible.
 func (m *Manager) LockAccount(ctx context.Context, id string) (func(), error) {
+	return m.lockAccount(ctx, id, true)
+}
+
+func (m *Manager) lockAccount(ctx context.Context, id string, wait bool) (func(), error) {
 	m.lockMu.Lock()
 	lock := m.locks[id]
 	if lock == nil {
@@ -63,19 +67,27 @@ func (m *Manager) LockAccount(ctx context.Context, id string) (func(), error) {
 	}
 	select {
 	case lock.slot <- struct{}{}:
-		unlock := func() {
-			<-lock.slot
+	default:
+		if !wait {
 			releaseRef()
+			return nil, store.ErrAgyAccountInUse
 		}
-		if err := ctx.Err(); err != nil {
-			unlock()
-			return nil, err
+		select {
+		case lock.slot <- struct{}{}:
+		case <-ctx.Done():
+			releaseRef()
+			return nil, ctx.Err()
 		}
-		return unlock, nil
-	case <-ctx.Done():
-		releaseRef()
-		return nil, ctx.Err()
 	}
+	unlock := func() {
+		<-lock.slot
+		releaseRef()
+	}
+	if err := ctx.Err(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
 }
 
 func (m *Manager) List(ctx context.Context) ([]domain.AgyAccount, error) {
@@ -198,7 +210,9 @@ func (m *Manager) Import(ctx context.Context, data []byte, label string) (domain
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {
-	unlock, err := m.LockAccount(ctx, id)
+	// A running Turn owns the lock until synchronization finishes. Return a
+	// conflict right away, then use the store's reference check when idle.
+	unlock, err := m.lockAccount(ctx, id, false)
 	if err != nil {
 		return err
 	}
