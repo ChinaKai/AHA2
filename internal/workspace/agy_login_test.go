@@ -63,6 +63,31 @@ func writeFakeAgy(t *testing.T, body string) string {
 	return path
 }
 
+func TestStartAgyLoginPassesLoginArgs(t *testing.T) {
+	t.Parallel()
+	binary := writeFakeAgy(t, `#!/bin/sh
+[ "$#" -eq 8 ] || exit 2
+[ "$1" = acp ] && [ "$2" = --login ] || exit 2
+[ "$3" = --log-file ] && [ "$4" = /dev/null ] || exit 2
+[ "$5" = --cli_log_file ] && [ "$6" = /dev/null ] || exit 2
+[ "$7" = --gemini-dir ] && [ "$8" -ef ./profile ] || exit 2
+printf 'Open this URL: %s\n' '`+fakeAuthURL+`'
+IFS= read -r line
+`)
+	process, err := StartAgyLogin(binary, time.Minute)
+	if err != nil {
+		t.Fatalf("StartAgyLogin with a CLI that requires login args: %v", err)
+	}
+	t.Cleanup(func() {
+		process.Stop()
+		_, _ = process.Wait()
+		process.Cleanup()
+	})
+	if got := process.AuthURL(); got != fakeAuthURL {
+		t.Fatalf("AuthURL() = %q, want %q", got, fakeAuthURL)
+	}
+}
+
 func TestAgyLoginProcessPrintsURLReadsCodeAndCleansProfile(t *testing.T) {
 	t.Parallel()
 	process, err := StartAgyLogin(writeFakeAgy(t, fakeAgyLoginScript), time.Minute)

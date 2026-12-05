@@ -103,7 +103,7 @@ func StartAgyLogin(binary string, ttl time.Duration) (*AgyLoginProcess, error) {
 	args = append(args, AgyACPArgs(IsWindowsRunner(LocalRunner{}))[1:]...)
 	args = append(args, "--gemini-dir", profileDir)
 	command := Command{
-		Executable: resolved, Dir: dir, Input: process.input, KillTree: true,
+		Executable: resolved, Args: args, Dir: dir, Input: process.input, KillTree: true,
 		OutputLimit: agyLoginStdoutLimit, StdoutLineLimit: agyLoginStdoutLimit,
 	}
 	go func() {
