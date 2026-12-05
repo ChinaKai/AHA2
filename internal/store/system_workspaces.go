@@ -161,9 +161,9 @@ func movePetRuntimeWorkspaceTx(ctx context.Context, tx *sql.Tx, workspaceID stri
 
 func copyRuntimeWorkspaceSnapshot(ctx context.Context, tx *sql.Tx, sourceID, id, workspaceID string, at time.Time) error {
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO runtime_config_snapshots(id,workspace_id,backend,backend_version,model_id,wire_model,env_group_id,env_group_revision,codex_account_id,
+		INSERT INTO runtime_config_snapshots(id,workspace_id,backend,backend_version,model_id,wire_model,env_group_id,env_group_revision,codex_account_id,agy_account_id,account_mode,
 			proxy_enabled,reasoning_effort,fast_mode,stream_input,stream_idle_timeout_ms,stream_max_retries,permissions_json,created_at)
-		SELECT ?,?,backend,'',model_id,wire_model,env_group_id,env_group_revision,codex_account_id,
+		SELECT ?,?,backend,'',model_id,wire_model,env_group_id,env_group_revision,codex_account_id,agy_account_id,account_mode,
 			proxy_enabled,reasoning_effort,fast_mode,stream_input,stream_idle_timeout_ms,stream_max_retries,permissions_json,?
 		FROM runtime_config_snapshots WHERE id=?`, id, workspaceID, timeString(at), sourceID)
 	return err

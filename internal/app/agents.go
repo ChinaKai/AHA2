@@ -26,6 +26,7 @@ type UpdateAgentConfigInput struct {
 	WireModel           string
 	CodexAccountID      string
 	AgyAccountID        *string
+	AccountMode         string
 	ReasoningEffort     string
 	StreamIdleTimeoutMS *int
 	StreamMaxRetries    *int
@@ -45,6 +46,7 @@ type AgentRuntimeConfigSummary struct {
 	WireModel      string `json:"wire_model,omitempty"`
 	CodexAccountID string `json:"codex_account_id,omitempty"`
 	AgyAccountID   string `json:"agy_account_id,omitempty"`
+	AccountMode    string `json:"account_mode,omitempty"`
 }
 
 // AgentConfigUpdateResult tells callers whether the request actually persisted
@@ -61,11 +63,12 @@ type AgentConfigUpdateResult struct {
 func summarizeRuntimeSnapshot(snapshot domain.RuntimeConfigSnapshot) AgentRuntimeConfigSummary {
 	return AgentRuntimeConfigSummary{
 		Backend:        snapshot.Backend,
-		ModelSource:    domain.RuntimeModelSource(snapshot.EnvGroupID, snapshot.CodexAccountID),
+		ModelSource:    snapshot.ModelSource(),
 		ModelID:        snapshot.ModelID,
 		WireModel:      snapshot.WireModel,
 		CodexAccountID: snapshot.CodexAccountID,
 		AgyAccountID:   snapshot.AgyAccountID,
+		AccountMode:    snapshot.AccountMode,
 	}
 }
 
@@ -193,11 +196,12 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 			continue
 		}
 		agents[index].Backend = snapshot.Backend
-		agents[index].ModelSource = domain.RuntimeModelSource(snapshot.EnvGroupID, snapshot.CodexAccountID)
+		agents[index].ModelSource = snapshot.ModelSource()
 		agents[index].ModelID = snapshot.ModelID
 		agents[index].WireModel = snapshot.WireModel
 		agents[index].CodexAccountID = snapshot.CodexAccountID
 		agents[index].AgyAccountID = snapshot.AgyAccountID
+		agents[index].AccountMode = snapshot.AccountMode
 		agents[index].ReasoningEffort = snapshot.ReasoningEffort
 		agents[index].StreamIdleTimeoutMS = snapshot.StreamIdleTimeoutMS
 		agents[index].StreamMaxRetries = snapshot.StreamMaxRetries
@@ -367,6 +371,9 @@ func (s *Service) ApplyAgentConfig(
 	}
 	unchanged := false
 	if agentID != "main" && input.InheritMain != nil && *input.InheritMain {
+		if input.AccountMode != "" || input.CodexAccountID != "" || input.AgyAccountID != nil {
+			return AgentConfigUpdateResult{}, wrapModelSelectionError(fmt.Errorf("inherit_main cannot specify an account selection"))
+		}
 		previousSnapshot, err = s.store.RuntimeSnapshot(ctx, agent.RuntimeConfigSnapshotID)
 		if err != nil {
 			return AgentConfigUpdateResult{}, err
@@ -389,8 +396,6 @@ func (s *Service) ApplyAgentConfig(
 			configUnchanged := runtimeConfigEquivalent(base, snapshot)
 			if configUnchanged {
 				snapshot = base
-			} else {
-				err = s.store.CreateRuntimeSnapshot(ctx, snapshot)
 			}
 			// The snapshot identity and the inheritance edge are separate
 			// state. A child Agent detaching from Main (inherit_main=false) with
@@ -411,28 +416,21 @@ func (s *Service) ApplyAgentConfig(
 		result.Status, result.Changed = "unchanged", false
 		return s.finishAgentConfigResult(ctx, taskID, agentID, result, now)
 	}
-	if err := s.store.UpdateTaskAgentSnapshot(ctx, taskID, agentID, snapshot.ID, inheritMain, now); err != nil {
-		return AgentConfigUpdateResult{}, err
-	}
+	var rotateAgents []string
 	if s.backendSessionShouldRotate(ctx, previousSnapshot, snapshot) {
-		_ = s.store.CloseBackendSessionsForAgent(ctx, taskID, agentID)
+		rotateAgents = append(rotateAgents, agentID)
 	}
-	if agentID == "main" {
-		if err := s.store.UpdateTaskRuntimeSnapshot(ctx, taskID, snapshot.ID, timeString(now)); err != nil {
-			return AgentConfigUpdateResult{}, err
+	for id, childSnapshot := range inheritedSnapshots {
+		if s.backendSessionShouldRotate(ctx, childSnapshot, snapshot) {
+			rotateAgents = append(rotateAgents, id)
 		}
-		if err := s.store.UpdateInheritedTaskAgentSnapshots(ctx, taskID, snapshot.ID, now); err != nil {
-			return AgentConfigUpdateResult{}, err
+	}
+	insert := !inheritMain && snapshot.ID != previousSnapshot.ID
+	if err := s.store.ApplyTaskAgentSnapshot(ctx, taskID, agentID, previousSnapshot.ID, snapshot, insert, inheritMain, rotateAgents, now); err != nil {
+		if errors.Is(err, store.ErrRuntimeConfigChanged) {
+			err = codedErrorf("runtime_config_changed", http.StatusConflict, "运行配置已更新，请刷新后重试")
 		}
-		agents, _ := s.store.ListTaskAgents(ctx, taskID)
-		for _, child := range agents {
-			if child.AgentID != "main" && child.InheritMain {
-				childSnapshot, captured := inheritedSnapshots[child.AgentID]
-				if captured && s.backendSessionShouldRotate(ctx, childSnapshot, snapshot) {
-					_ = s.store.CloseBackendSessionsForAgent(ctx, taskID, child.AgentID)
-				}
-			}
-		}
+		return AgentConfigUpdateResult{}, err
 	}
 	agents, err := s.TaskAgents(ctx, taskID)
 	if err != nil {
@@ -480,6 +478,7 @@ func runtimeConfigEquivalent(previous, next domain.RuntimeConfigSnapshot) bool {
 		previous.EnvGroupRevision == next.EnvGroupRevision &&
 		previous.CodexAccountID == next.CodexAccountID &&
 		previous.AgyAccountID == next.AgyAccountID &&
+		previous.AccountMode == next.AccountMode &&
 		previous.ReasoningEffort == next.ReasoningEffort &&
 		previous.StreamIdleTimeoutMS == next.StreamIdleTimeoutMS &&
 		previous.StreamMaxRetries == next.StreamMaxRetries &&
@@ -496,7 +495,8 @@ func backendSessionIdentityChanged(previous, next domain.RuntimeConfigSnapshot) 
 		previous.EnvGroupID != next.EnvGroupID ||
 		previous.EnvGroupRevision != next.EnvGroupRevision ||
 		previous.CodexAccountID != next.CodexAccountID ||
-		previous.AgyAccountID != next.AgyAccountID
+		previous.AgyAccountID != next.AgyAccountID ||
+		previous.AccountMode != next.AccountMode
 }
 
 func (s *Service) backendSessionShouldRotate(ctx context.Context, previous, next domain.RuntimeConfigSnapshot) bool {
@@ -571,7 +571,7 @@ func (s *Service) recordAgentConfigUpdate(
 // edits and the pet code-review creator so both resolve sources the same way.
 func (s *Service) deriveModelSelection(
 	ctx context.Context,
-	requestedSource, modelID, backend, wireModel, accountID string,
+	requestedSource, modelID, backend, wireModel, accountID, accountMode string,
 	base domain.RuntimeConfigSnapshot,
 ) (runtimeSelectionInput, error) {
 	requestedSource, ok := domain.NormalizeModelSource(requestedSource)
@@ -581,7 +581,7 @@ func (s *Service) deriveModelSelection(
 			"model_source 必须是 provider、official、claude_native 或 agy_native（也接受 env、codex_official）",
 		)
 	}
-	baseSource := domain.RuntimeModelSource(base.EnvGroupID, base.CodexAccountID)
+	baseSource := base.ModelSource()
 
 	modelID = strings.TrimSpace(modelID)
 	var selectedModel domain.Model
@@ -708,8 +708,6 @@ func (s *Service) deriveModelSelection(
 				"wire_model=%s 与模型 %q 的 wire_model=%s 不一致", wireModel, modelID, selectedModel.WireModel,
 			)
 		}
-		// Native runtime never carries a Codex account association.
-		accountID = ""
 	case domain.ModelSourceOfficial:
 		if backend == "" {
 			backend = "codex"
@@ -720,8 +718,17 @@ func (s *Service) deriveModelSelection(
 				"official 模型源只能使用 codex backend，不能使用 %s", backend,
 			)
 		}
+		// Mode-less edits to a workspace login retain it. The legacy automatic
+		// account lookup only applies when neither side selected workspace login.
+		if accountMode == "" && accountID == "" && baseSource == modelSource && base.AccountMode == domain.AccountModeWorkspace &&
+			(!modelFound || selectedModel.CodexAccountID == "") {
+			accountMode = base.AccountMode
+		}
 		if wireModel == "" && modelFound {
 			wireModel = selectedModel.WireModel
+		}
+		if wireModel == "" && accountMode == domain.AccountModeWorkspace && base.AccountMode != accountMode {
+			wireModel = domain.CodexDefaultWireModel
 		}
 		if wireModel == "" && baseSource == domain.ModelSourceOfficial {
 			wireModel = base.WireModel
@@ -738,10 +745,10 @@ func (s *Service) deriveModelSelection(
 				"wire_model=%s 与模型 %q 的 wire_model=%s 不一致", wireModel, modelID, selectedModel.WireModel,
 			)
 		}
-		if accountID == "" && baseSource == domain.ModelSourceOfficial {
+		if accountMode == "" && accountID == "" && baseSource == domain.ModelSourceOfficial {
 			accountID = base.CodexAccountID
 		}
-		if accountID == "" {
+		if accountMode == "" && accountID == "" {
 			resolved, err := s.codexAccountForWireModel(ctx, wireModel)
 			if err != nil {
 				return runtimeSelectionInput{}, err
@@ -751,7 +758,7 @@ func (s *Service) deriveModelSelection(
 	}
 	return runtimeSelectionInput{
 		Backend: backend, ModelSource: modelSource, ModelID: modelID,
-		WireModel: wireModel, CodexAccountID: accountID,
+		WireModel: wireModel, CodexAccountID: accountID, AccountMode: accountMode,
 	}, nil
 }
 
@@ -762,13 +769,13 @@ func (s *Service) deriveRuntimeSnapshot(
 	input UpdateAgentConfigInput,
 ) (domain.RuntimeConfigSnapshot, error) {
 	selection, err := s.deriveModelSelection(
-		ctx, input.ModelSource, input.ModelID, input.Backend, input.WireModel, input.CodexAccountID, base,
+		ctx, input.ModelSource, input.ModelID, input.Backend, input.WireModel, input.CodexAccountID, strings.TrimSpace(input.AccountMode), base,
 	)
 	if err != nil {
 		return domain.RuntimeConfigSnapshot{}, err
 	}
 	selection.WorkspaceID = task.WorkspaceID
-	if selection.ModelSource == domain.ModelSourceAgyNative {
+	if selection.ModelSource == domain.ModelSourceAgyNative && selection.AccountMode == "" {
 		selection.AgyAccountID = base.AgyAccountID
 	}
 	if input.AgyAccountID != nil {
@@ -823,7 +830,8 @@ func (s *Service) deriveRuntimeSnapshot(
 	return domain.RuntimeConfigSnapshot{
 		ID: domain.NewID("runtime"), WorkspaceID: task.WorkspaceID, Backend: selection.Backend,
 		ModelID: model.ID, WireModel: model.WireModel, EnvGroupID: envGroup.ID,
-		EnvGroupRevision: envGroup.Revision, CodexAccountID: accountID, AgyAccountID: selection.AgyAccountID, ReasoningEffort: effort,
+		EnvGroupRevision: envGroup.Revision, CodexAccountID: accountID, AgyAccountID: selection.AgyAccountID,
+		AccountMode: selection.snapshotAccountMode(envGroup.ID, accountID), ReasoningEffort: effort,
 		StreamIdleTimeoutMS: streamIdleTimeoutMS, StreamMaxRetries: streamMaxRetries,
 		ProxyEnabled:    proxyEnabled,
 		FastMode:        fastMode,

@@ -126,6 +126,9 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 		{"source mismatch", map[string]any{"model_source": "provider", "model_id": officialModelID}, http.StatusBadRequest, app.ErrCodeModelSourceMismatch},
 		{"missing provider model", map[string]any{"model_source": "provider"}, http.StatusBadRequest, app.ErrCodeModelRequired},
 		{"unavailable official model", map[string]any{"model_source": "official", "wire_model": "gpt-missing", "codex_account_id": account.ID}, http.StatusBadRequest, app.ErrCodeModelSelectionInvalid},
+		{"managed mode requires a supplied account", map[string]any{"model_source": "official", "wire_model": "gpt-official", "account_mode": "managed"}, http.StatusBadRequest, app.ErrCodeModelSelectionInvalid},
+		{"workspace mode rejects a managed account", map[string]any{"model_source": "official", "account_mode": "workspace", "codex_account_id": account.ID}, http.StatusBadRequest, app.ErrCodeModelSelectionInvalid},
+		{"provider rejects workspace mode", map[string]any{"model_source": "provider", "model_id": model.ID, "account_mode": "workspace"}, http.StatusBadRequest, app.ErrCodeModelSelectionInvalid},
 	}
 	for _, item := range cases {
 		t.Run(item.name, func(t *testing.T) {
@@ -143,4 +146,60 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 	if status != http.StatusNotFound || response.Error != app.ErrCodeAgentNotFound {
 		t.Fatalf("missing agent status=%d response=%#v", status, response)
 	}
+
+	t.Run("create and persist explicit login modes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, backend, source, mode, codexID, agyID string
+			want                                        int
+		}{
+			{name: "Codex workspace", backend: "codex", source: "official", mode: "workspace", want: http.StatusCreated},
+			{name: "Codex managed", backend: "codex", source: "official", mode: "managed", codexID: account.ID, want: http.StatusCreated},
+			{name: "Codex missing account", backend: "codex", source: "official", mode: "managed", want: http.StatusBadRequest},
+			{name: "Codex unknown account", backend: "codex", source: "official", mode: "managed", codexID: "missing", want: http.StatusBadRequest},
+			{name: "Codex wrong backend", backend: "claude", source: "official", mode: "workspace", want: http.StatusBadRequest},
+			{name: "Codex invalid mode", backend: "codex", source: "official", mode: "unknown", want: http.StatusBadRequest},
+			{name: "agy workspace", backend: "agy", source: "agy_native", mode: "workspace", want: http.StatusCreated},
+			{name: "agy missing account", backend: "agy", source: "agy_native", mode: "managed", want: http.StatusBadRequest},
+			{name: "agy unavailable account", backend: "agy", source: "agy_native", mode: "managed", agyID: "missing", want: http.StatusBadRequest},
+			{name: "Claude workspace", backend: "claude", source: "claude_native", mode: "workspace", want: http.StatusCreated},
+			{name: "Claude managed", backend: "claude", source: "claude_native", mode: "managed", want: http.StatusBadRequest},
+			{name: "Provider with account mode", backend: "codex", source: "provider", mode: "workspace", want: http.StatusBadRequest},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := map[string]string{
+					"project_id": project.ID, "workspace_id": workspace.ID, "title": tc.name,
+					"request": "Test", "start_mode": "manual", "backend": tc.backend,
+					"model_source": tc.source, "account_mode": tc.mode,
+					"codex_account_id": tc.codexID, "agy_account_id": tc.agyID,
+				}
+				if tc.codexID != "" {
+					payload["wire_model"] = "gpt-official"
+				}
+				if tc.source == "provider" {
+					payload["model_id"] = model.ID
+				}
+				body, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(string(body)))
+				recorder := httptest.NewRecorder()
+				server.createTask(recorder, request)
+				if recorder.Code != tc.want {
+					t.Fatalf("create returned %d, want %d: %s", recorder.Code, tc.want, recorder.Body.String())
+				}
+				if tc.want != http.StatusCreated {
+					return
+				}
+				var response struct{ Task domain.Task }
+				if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+					t.Fatal(err)
+				}
+				snapshot, err := database.RuntimeSnapshot(ctx, response.Task.RuntimeConfigSnapshotID)
+				if err != nil || snapshot.AccountMode != tc.mode || snapshot.CodexAccountID != tc.codexID || snapshot.AgyAccountID != tc.agyID {
+					t.Fatalf("runtime mode or account did not round trip: %#v, %v", snapshot, err)
+				}
+			})
+		}
+	})
 }

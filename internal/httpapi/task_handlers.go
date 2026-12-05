@@ -318,6 +318,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		WireModel       string `json:"wire_model"`
 		CodexAccountID  string `json:"codex_account_id"`
 		AgyAccountID    string `json:"agy_account_id"`
+		AccountMode     string `json:"account_mode"`
 		ReasoningEffort string `json:"reasoning_effort"`
 		FastMode        bool   `json:"fast_mode"`
 		// StreamInput is accepted from older clients but ignored: live inbox
@@ -421,7 +422,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		TargetBranch: payload.TargetBranch, BaseCommit: payload.BaseCommit, TaskBranch: payload.TaskBranch,
 		Isolation: payload.Isolation, WorktreeDir: payload.WorktreeDir, Backend: payload.Backend,
 		ModelSource: payload.ModelSource, ModelID: payload.ModelID, WireModel: payload.WireModel,
-		CodexAccountID: payload.CodexAccountID, AgyAccountID: payload.AgyAccountID, ReasoningEffort: payload.ReasoningEffort,
+		CodexAccountID: payload.CodexAccountID, AgyAccountID: payload.AgyAccountID, AccountMode: payload.AccountMode, ReasoningEffort: payload.ReasoningEffort,
 		FastMode:            payload.FastMode,
 		StreamIdleTimeoutMS: payload.StreamIdleTimeoutMS, StreamMaxRetries: payload.StreamMaxRetries,
 		Filesystem: filesystem, Approval: approval, CollaborationMode: payload.CollaborationMode,
@@ -1493,6 +1494,7 @@ func (s *Server) updateAgentConfig(writer http.ResponseWriter, request *http.Req
 		WireModel           string  `json:"wire_model"`
 		CodexAccountID      string  `json:"codex_account_id"`
 		AgyAccountID        *string `json:"agy_account_id"`
+		AccountMode         string  `json:"account_mode"`
 		ReasoningEffort     string  `json:"reasoning_effort"`
 		StreamIdleTimeoutMS *int    `json:"stream_idle_timeout_ms"`
 		StreamMaxRetries    *int    `json:"stream_max_retries"`
@@ -1514,7 +1516,7 @@ func (s *Server) updateAgentConfig(writer http.ResponseWriter, request *http.Req
 		request.Context(), request.PathValue("id"), request.PathValue("agent"),
 		app.UpdateAgentConfigInput{
 			Backend: payload.Backend, ModelSource: payload.ModelSource, ModelID: payload.ModelID,
-			WireModel: payload.WireModel, CodexAccountID: payload.CodexAccountID, AgyAccountID: payload.AgyAccountID, ReasoningEffort: payload.ReasoningEffort,
+			WireModel: payload.WireModel, CodexAccountID: payload.CodexAccountID, AgyAccountID: payload.AgyAccountID, AccountMode: payload.AccountMode, ReasoningEffort: payload.ReasoningEffort,
 			StreamIdleTimeoutMS: payload.StreamIdleTimeoutMS, StreamMaxRetries: payload.StreamMaxRetries,
 			Filesystem: payload.Filesystem, Approval: payload.Approval, ProxyEnabled: payload.ProxyEnabled,
 			FastMode: payload.FastMode, InheritMain: payload.InheritMain,
@@ -1535,9 +1537,11 @@ func (s *Server) updateAgentConfig(writer http.ResponseWriter, request *http.Req
 		"task_id": result.Agent.TaskID, "agent_id": result.Agent.AgentID,
 		"changed": result.Changed, "status": result.Status,
 		"previous_model_source": result.Previous.ModelSource, "previous_model_id": result.Previous.ModelID,
-		"previous_wire_model": result.Previous.WireModel, "previous_codex_account_id": result.Previous.CodexAccountID, "previous_agy_account_id": result.Previous.AgyAccountID,
+		"previous_account_mode": result.Previous.AccountMode,
+		"previous_wire_model":   result.Previous.WireModel, "previous_codex_account_id": result.Previous.CodexAccountID, "previous_agy_account_id": result.Previous.AgyAccountID,
 		"model_source": result.Current.ModelSource, "model_id": result.Current.ModelID,
-		"wire_model": result.Current.WireModel, "codex_account_id": result.Current.CodexAccountID, "agy_account_id": result.Current.AgyAccountID,
+		"account_mode": result.Current.AccountMode,
+		"wire_model":   result.Current.WireModel, "codex_account_id": result.Current.CodexAccountID, "agy_account_id": result.Current.AgyAccountID,
 	}
 	s.audit(request, "agent.update_config", "task_agent", result.Agent.TaskID+":"+result.Agent.AgentID, auditData)
 	writeJSON(writer, http.StatusOK, map[string]any{

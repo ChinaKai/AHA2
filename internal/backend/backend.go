@@ -25,6 +25,9 @@ type Request struct {
 	Environment         map[string]string
 	Prompt              string
 	ProviderSessionID   string
+	CodexWorkspaceLogin bool
+	codexMCPOverrides   []string
+	codexMCPEnvironment map[string]string
 	// ClaudeConfigDir is the exact CLAUDE_CONFIG_DIR chosen for this run. It is
 	// used to locate the transcript when the CLI exits before emitting a session
 	// id (for example an upstream 403).

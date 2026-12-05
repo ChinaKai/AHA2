@@ -18,6 +18,9 @@ const (
 	AgyNativeProviderID      = "native-agy"
 	AgyNativeEnvGroupID      = "env_agy_native"
 	ModelSourceAgyNative     = "agy_native"
+	AccountModeWorkspace     = "workspace"
+	AccountModeManaged       = "managed"
+	CodexDefaultWireModel    = "default"
 )
 
 // OfficialCodexModelID is the stable catalog identity for one account/model
@@ -77,6 +80,18 @@ func RuntimeModelSource(envGroupID, codexAccountID string) string {
 	default:
 		return ModelSourceProvider
 	}
+}
+
+// LegacyRuntimeAccountMode interprets snapshots written before account mode
+// was stored. An empty Codex account never implied a host login.
+func LegacyRuntimeAccountMode(envGroupID, codexAccountID, agyAccountID string) string {
+	if codexAccountID != "" || (envGroupID == AgyNativeEnvGroupID && agyAccountID != "") {
+		return AccountModeManaged
+	}
+	if envGroupID == ClaudeNativeEnvGroupID || envGroupID == AgyNativeEnvGroupID {
+		return AccountModeWorkspace
+	}
+	return ""
 }
 
 type Owner struct {
@@ -551,6 +566,7 @@ type RuntimeConfigSnapshot struct {
 	EnvGroupRevision int    `json:"env_group_revision"`
 	CodexAccountID   string `json:"codex_account_id,omitempty"`
 	AgyAccountID     string `json:"agy_account_id,omitempty"`
+	AccountMode      string `json:"account_mode,omitempty"`
 	ProxyEnabled     bool   `json:"proxy_enabled"`
 	ReasoningEffort  string `json:"reasoning_effort"`
 	// FastMode requests the provider's accelerated service tier. Codex calls it
@@ -565,6 +581,18 @@ type RuntimeConfigSnapshot struct {
 	StreamMaxRetries    int       `json:"stream_max_retries"`
 	PermissionsJSON     string    `json:"-"`
 	CreatedAt           time.Time `json:"created_at"`
+}
+
+func (snapshot RuntimeConfigSnapshot) UsesWorkspaceCodexLogin() bool {
+	return snapshot.Backend == "codex" && snapshot.EnvGroupID == OfficialCodexEnvGroupID &&
+		snapshot.AccountMode == AccountModeWorkspace
+}
+
+func (snapshot RuntimeConfigSnapshot) ModelSource() string {
+	if snapshot.UsesWorkspaceCodexLogin() {
+		return ModelSourceOfficial
+	}
+	return RuntimeModelSource(snapshot.EnvGroupID, snapshot.CodexAccountID)
 }
 
 type TaskReviewDecision struct {

@@ -98,7 +98,7 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	// official or claude_native) plus wire_model/backend/account, so a managed
 	// review model must not fall back to the provider source in CreateTask.
 	selection, err := s.deriveModelSelection(
-		ctx, "", reviewModel.ID, "", "", reviewAccountID, domain.RuntimeConfigSnapshot{},
+		ctx, "", reviewModel.ID, "", "", reviewAccountID, "", domain.RuntimeConfigSnapshot{},
 	)
 	if err != nil {
 		return PetCodeReviewResult{}, err

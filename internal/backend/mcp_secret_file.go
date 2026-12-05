@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -458,6 +459,67 @@ func codexMCPDiagnosticEvent(skipped []string) Event {
 		"diagnostic":  "codex_mcp_address_unresolved",
 		"skipped_mcp": skipped,
 	}}
+}
+
+// Workspace login shares the user's Codex home. Configure the process with
+// CLI overrides so concurrent Turns never edit the host's config.toml.
+// Header values travel in the process environment and stay out of argv.
+func codexWorkspaceMCPOverrides(servers []MCPServer) (args []string, environment map[string]string, skipped []string) {
+	environment = map[string]string{}
+	seen := map[string]bool{}
+	for _, server := range servers {
+		name := codexMCPKey(server.Name)
+		if name == "" || seen[strings.ToLower(name)] {
+			continue
+		}
+		fields := []string{`default_tools_approval_mode="approve"`}
+		switch strings.ToLower(strings.TrimSpace(server.Transport)) {
+		case "stdio":
+			// Arbitrary arguments and per-server env values are normally
+			// supplied through an owner-only file in the isolated Codex home.
+			if server.Command == "" || len(server.Args) > 0 || len(server.Env) > 0 {
+				skipped = append(skipped, name)
+				continue
+			}
+			fields = append(fields, "command="+tomlString(server.Command))
+		case "http":
+			endpoint, err := url.Parse(server.URL)
+			if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
+				endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+				skipped = append(skipped, name)
+				continue
+			}
+			fields = append(fields, "url="+tomlString(server.URL))
+			headers := server.Headers
+			if server.BearerTokenEnv != "" {
+				fields = append(fields, "bearer_token_env_var="+tomlString(server.BearerTokenEnv))
+				headers = headersWithoutAuthorization(headers)
+			}
+			references := make([]string, 0, len(headers))
+			for _, key := range sortedHeaderKeys(headers) {
+				envName := fmt.Sprintf("AHA2_CODEX_MCP_HEADER_%d", len(environment))
+				environment[envName] = headers[key]
+				references = append(references, tomlString(key)+"="+tomlString(envName))
+			}
+			if len(references) > 0 {
+				fields = append(fields, "env_http_headers={"+strings.Join(references, ",")+"}")
+			}
+		default:
+			continue
+		}
+		seen[strings.ToLower(name)] = true
+		args = append(args, "-c", "mcp_servers."+name+"={"+strings.Join(fields, ",")+"}")
+	}
+	return args, environment, skipped
+}
+
+func sortedHeaderKeys(headers map[string]string) []string {
+	keys := make([]string, 0, len(headers))
+	for key := range headers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // codexMCPConfigTOML renders all neutral MCP registrations as Codex config

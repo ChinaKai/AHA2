@@ -860,6 +860,7 @@ export interface TaskAgent {
   wire_model?: string;
   codex_account_id?: string;
   agy_account_id?: string;
+  account_mode?: "workspace" | "managed";
   reasoning_effort?: string;
   stream_idle_timeout_ms?: number;
   stream_max_retries?: number;

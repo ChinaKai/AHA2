@@ -5,7 +5,7 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
-const {agyOfficialModelOptions, runtimeBackendChoices} = await import(pathToFileURL(resolve(root, "build", "runtime_picker.js")).href);
+const {agyOfficialModelOptions, runtimeAccountPayload, runtimeBackendChoices} = await import(pathToFileURL(resolve(root, "build", "runtime_picker.js")).href);
 const {
   agentConfigChanged,
   agentConfigSnapshot,
@@ -100,6 +100,34 @@ test("agy Official uses the Workspace catalog and preserves a saved model", () =
   assert.match(agyOfficialModelOptions(probe, "saved-id", "saved-id"), /value="saved-id" selected>saved-id（当前未检测到）/);
   assert.equal(agyOfficialModelOptions({status: "execution_failed"}, "saved-id", "next-id"),
     '<option value="saved-id" selected>saved-id</option>');
+});
+
+test("Official account modes use the same field and form payload", () => {
+  const codex = {id: "codex-1", label: "Managed Codex", status: "ready", credential_configured: true};
+  const agy = {id: "agy-1", label: "Managed agy", email: "user@example.test", credential_configured: true};
+  for (const [backend, source, choices] of [
+    ["codex", "official", ["workspace", "managed:codex-1"]],
+    ["agy", "agy_native", ["workspace", "managed:agy-1"]],
+    ["claude", "claude_native", ["workspace"]],
+  ]) {
+    const selection = {...agent, backend, model_source: source};
+    const create = createForm({selection, accounts: [codex], agyAccounts: [agy]});
+    const detail = renderAgentConfigDialog({task, agents: [selection], turns: []}, "main", [model], [codex], [], [], [agy]);
+    for (const html of [create, detail]) {
+      const select = html.match(/<select name="account_choice"[^>]*>([\s\S]*?)<\/select>/)?.[1];
+      assert.ok(select);
+      assert.deepEqual([...select.matchAll(/<option value="([^"]+)/g)].map(match => match[1]), choices);
+      assert.match(html, /使用该 Workspace 主机的 CLI 登录，不隔离/);
+      assert.doesNotMatch(html, /管理账号/);
+    }
+    assert.deepEqual(runtimeAccountPayload(source, "workspace"), {account_mode: "workspace"});
+  }
+  assert.match(createForm(), /id="task-account-field"[^>]* hidden/);
+  assert.deepEqual(runtimeAccountPayload("env", null), {});
+  assert.deepEqual(runtimeAccountPayload("official", "managed:codex-1"), {account_mode: "managed", codex_account_id: "codex-1"});
+  assert.deepEqual(runtimeAccountPayload("agy_native", "managed:agy-1"), {account_mode: "managed", agy_account_id: "agy-1"});
+  assert.throws(() => runtimeAccountPayload("claude_native", "managed:codex-1"));
+  assert.throws(() => runtimeAccountPayload("official", ""));
 });
 
 test("model and reasoning are visible, advanced folds start collapsed, and effort defaults to high", () => {

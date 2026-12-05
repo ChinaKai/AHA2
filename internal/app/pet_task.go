@@ -125,7 +125,7 @@ func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID string) error 
 	needsModel := false
 	if modelID != "" {
 		if modelFound {
-			currentSource := domain.RuntimeModelSource(snapshot.EnvGroupID, snapshot.CodexAccountID)
+			currentSource := snapshot.ModelSource()
 			modelSource := runtimeModel.Source
 			if modelSource == "" {
 				modelSource = domain.ModelSourceProvider

@@ -268,7 +268,7 @@ func (s *Service) petCreateTaskModelSelection(
 		}
 	}
 	return s.deriveModelSelection(
-		ctx, requestedSource, modelID, "", wireModel, accountID, domain.RuntimeConfigSnapshot{},
+		ctx, requestedSource, modelID, "", wireModel, accountID, "", domain.RuntimeConfigSnapshot{},
 	)
 }
 

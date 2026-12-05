@@ -15,6 +15,30 @@ import (
 // session and retry once with a fresh context.
 var ErrContextWindowExceeded = errors.New("context window exceeded")
 
+var ErrWorkspaceLoginUnavailable = errors.New("authentication required on the workspace host")
+
+// IsWorkspaceAuthenticationError also covers login expiry detected by the
+// upstream service after a CLI has accepted its local credentials.
+func IsWorkspaceAuthenticationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrWorkspaceLoginUnavailable) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"not logged in", "please run /login", "please run codex login", "authentication required",
+		"authentication_error", "invalid_api_key", "token has expired", "invalid oauth token",
+		"401 unauthorized", "status code 401", "status: 401",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // providerDetailLimit bounds the provider error text carried by an
 // agent_error event and the Turn error. Provider payloads can embed whole
 // response bodies; the actionable text is at the head, and an unbounded copy

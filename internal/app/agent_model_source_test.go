@@ -3,12 +3,164 @@ package app
 import (
 	"context"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/backend"
+	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+type workspaceLoginTestExecutor func(context.Context, ExecutionRequest) (ExecutionResult, error)
+
+func (execute workspaceLoginTestExecutor) Execute(ctx context.Context, request ExecutionRequest, _ func(ExecutionEvent)) (ExecutionResult, error) {
+	return execute(ctx, request)
+}
+
+func awaitAccountExecution(t *testing.T, captured <-chan ExecutionRequest) ExecutionRequest {
+	t.Helper()
+	select {
+	case request := <-captured:
+		return request
+	case <-time.After(15 * time.Second):
+		t.Fatal("Turn never reached the executor")
+		return ExecutionRequest{}
+	}
+}
+
+func TestWorkspaceAccountTurnDoesNotFallBack(t *testing.T) {
+	fixture := newAgentSourceFixture(t)
+	ctx := fixture.ctx
+	captured := make(chan ExecutionRequest, 2)
+	fixture.service.executor = workspaceLoginTestExecutor(func(_ context.Context, request ExecutionRequest) (ExecutionResult, error) {
+		captured <- request
+		return ExecutionResult{}, backend.ErrWorkspaceLoginUnavailable
+	})
+	workspaceLogin, err := fixture.service.ApplyAgentConfig(ctx, fixture.task.ID, "main", UpdateAgentConfigInput{
+		ModelSource: domain.ModelSourceOfficial, AccountMode: domain.AccountModeWorkspace,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workspaceLogin.Agent.AccountMode != domain.AccountModeWorkspace || workspaceLogin.Agent.CodexAccountID != "" ||
+		workspaceLogin.Agent.ModelSource != domain.ModelSourceOfficial || workspaceLogin.Agent.WireModel != domain.CodexDefaultWireModel {
+		t.Fatalf("unexpected Workspace login configuration: %+v", workspaceLogin.Current)
+	}
+	turn, err := fixture.service.SubmitMessage(ctx, fixture.task.ID, "use the CLI login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := awaitAccountExecution(t, captured)
+	if request.Snapshot.ID != workspaceLogin.Agent.RuntimeConfigSnapshotID || !request.Snapshot.UsesWorkspaceCodexLogin() {
+		t.Fatal("Turn did not use the saved Workspace login snapshot")
+	}
+	for _, name := range []string{"CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL"} {
+		if _, injected := request.Environment[name]; injected {
+			t.Errorf("Workspace login received an override for %s", name)
+		}
+	}
+	waitForTurn(t, fixture.store, turn.ID, domain.TurnFailed)
+	failed, err := fixture.store.Turn(ctx, turn.ID)
+	if err != nil || !strings.Contains(failed.Error, "workspace-source") || !strings.Contains(failed.Error, "默认登录不可用") {
+		t.Fatalf("Turn failure did not identify the Workspace login: %q, %v", failed.Error, err)
+	}
+	select {
+	case <-captured:
+		t.Fatal("the failed Workspace login retried with another account")
+	default:
+	}
+}
+
+func TestWorkspaceAccountChangeWhileRunningUsesNextTurn(t *testing.T) {
+	fixture := newAgentSourceFixture(t)
+	ctx := fixture.ctx
+	secretStore, err := secrets.Open(filepath.Join(t.TempDir(), "codex-secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secretStore.PutMany(map[string]string{"codex/source": `{"tokens":{"access_token":"synthetic"}}`}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.service.SetCodexAccountManager(codexaccount.New(ctx, fixture.store, secretStore, "", "codex"))
+	managed, err := fixture.service.ApplyAgentConfig(ctx, fixture.task.ID, "main", UpdateAgentConfigInput{
+		ModelSource: domain.ModelSourceOfficial, AccountMode: domain.AccountModeManaged,
+		WireModel: fixture.official, CodexAccountID: fixture.account,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := make(chan ExecutionRequest, 3)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	fixture.service.executor = workspaceLoginTestExecutor(func(ctx context.Context, request ExecutionRequest) (ExecutionResult, error) {
+		captured <- request
+		if request.ProviderSessionID == "managed-thread" {
+			select {
+			case <-ctx.Done():
+				return ExecutionResult{}, ctx.Err()
+			case <-release:
+			}
+		}
+		if request.Snapshot.UsesWorkspaceCodexLogin() {
+			return ExecutionResult{Reply: "new login ran", ProviderSessionID: "workspace-thread"}, nil
+		}
+		return ExecutionResult{Reply: "old login ran", ProviderSessionID: "managed-thread"}, nil
+	})
+	submit := func(text string) domain.Turn {
+		t.Helper()
+		turn, err := fixture.service.SubmitMessage(ctx, fixture.task.ID, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return turn
+	}
+	first := submit("establish the managed session")
+	firstRequest := awaitAccountExecution(t, captured)
+	waitForTurn(t, fixture.store, first.ID, domain.TurnSucceeded)
+	waitForTask(t, fixture.store, fixture.task.ID, domain.TaskWaitingUser)
+	running := submit("reuse the managed session")
+	runningRequest := awaitAccountExecution(t, captured)
+	if runningRequest.ProviderSessionID != "managed-thread" || runningRequest.BackendSessionID != firstRequest.BackendSessionID ||
+		runningRequest.Snapshot.ID != managed.Agent.RuntimeConfigSnapshotID || runningRequest.Environment["CODEX_HOME"] == "" {
+		t.Fatal("running Turn did not resume its managed account session")
+	}
+
+	workspaceLogin, err := fixture.service.ApplyAgentConfig(ctx, fixture.task.ID, "main", UpdateAgentConfigInput{
+		ModelSource: domain.ModelSourceOfficial, AccountMode: domain.AccountModeWorkspace,
+	})
+	if err != nil || !workspaceLogin.Changed {
+		t.Fatalf("could not save a new login during the Turn: %v", err)
+	}
+	sessions, err := fixture.store.ListBackendSessionsForTask(ctx, fixture.task.ID)
+	if err != nil || len(sessions) != 1 || sessions[0].Status != "active" {
+		t.Fatalf("saving the account changed the running session: %+v, %v", sessions, err)
+	}
+	releaseOnce.Do(func() { close(release) })
+	waitForTurn(t, fixture.store, running.ID, domain.TurnSucceeded)
+	waitForTask(t, fixture.store, fixture.task.ID, domain.TaskWaitingUser)
+	finished, err := fixture.store.Turn(ctx, running.ID)
+	if err != nil || finished.RuntimeConfigSnapshotID != managed.Agent.RuntimeConfigSnapshotID ||
+		finished.BackendSessionID != runningRequest.BackendSessionID {
+		t.Fatalf("completed Turn changed snapshot or session: %v", err)
+	}
+	sessions, err = fixture.store.ListBackendSessionsForTask(ctx, fixture.task.ID)
+	if err != nil || len(sessions) != 1 || sessions[0].Status != "superseded" {
+		t.Fatalf("old session remained reusable after completion: %+v, %v", sessions, err)
+	}
+	next := submit("use the saved workspace login")
+	nextRequest := awaitAccountExecution(t, captured)
+	if nextRequest.Snapshot.ID != workspaceLogin.Agent.RuntimeConfigSnapshotID ||
+		!nextRequest.Snapshot.UsesWorkspaceCodexLogin() || nextRequest.Environment["CODEX_HOME"] != "" ||
+		nextRequest.BackendSessionID == runningRequest.BackendSessionID || nextRequest.ProviderSessionID != "" {
+		t.Fatal("next Turn did not start a fresh session with the Workspace login")
+	}
+	waitForTurn(t, fixture.store, next.ID, domain.TurnSucceeded)
+}
 
 type agentSourceFixture struct {
 	ctx      context.Context

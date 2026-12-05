@@ -46,6 +46,7 @@ type AgentTaskCreateInput struct {
 	WireModel       string  `json:"wire_model,omitempty"`
 	CodexAccountID  string  `json:"codex_account_id,omitempty"`
 	AgyAccountID    *string `json:"agy_account_id,omitempty"`
+	AccountMode     string  `json:"account_mode,omitempty"`
 	ReasoningEffort string  `json:"reasoning_effort,omitempty"`
 }
 
@@ -784,12 +785,16 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 	if err != nil {
 		return domain.Task{}, domain.Turn{}, err
 	}
-	modelSource := domain.RuntimeModelSource(snapshot.EnvGroupID, snapshot.CodexAccountID)
+	modelSource := snapshot.ModelSource()
 	backend, modelID, wireModel := snapshot.Backend, snapshot.ModelID, snapshot.WireModel
 	codexAccountID, reasoningEffort := snapshot.CodexAccountID, snapshot.ReasoningEffort
-	if strings.TrimSpace(input.Backend) != "" || strings.TrimSpace(input.ModelID) != "" || strings.TrimSpace(input.WireModel) != "" || strings.TrimSpace(input.CodexAccountID) != "" {
+	accountMode := snapshot.AccountMode
+	if strings.TrimSpace(input.Backend) != "" || strings.TrimSpace(input.ModelSource) != "" || strings.TrimSpace(input.ModelID) != "" ||
+		strings.TrimSpace(input.WireModel) != "" || strings.TrimSpace(input.CodexAccountID) != "" ||
+		strings.TrimSpace(input.AccountMode) != "" {
 		backend, modelSource, modelID = strings.TrimSpace(input.Backend), strings.TrimSpace(input.ModelSource), strings.TrimSpace(input.ModelID)
 		wireModel, codexAccountID = strings.TrimSpace(input.WireModel), strings.TrimSpace(input.CodexAccountID)
+		accountMode = strings.TrimSpace(input.AccountMode)
 		if modelSource == "" {
 			modelSource = domain.ModelSourceProvider
 		}
@@ -800,6 +805,9 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 	}
 	if input.AgyAccountID != nil {
 		agyAccountID = strings.TrimSpace(*input.AgyAccountID)
+		if modelSource == domain.ModelSourceAgyNative && input.AccountMode == "" {
+			accountMode = ""
+		}
 	}
 	if strings.TrimSpace(input.ReasoningEffort) != "" {
 		reasoningEffort = strings.TrimSpace(input.ReasoningEffort)
@@ -809,7 +817,7 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 		ProjectID: call.Project.ID, WorkspaceID: workspace.ID, Title: input.Title, Request: input.Request,
 		Isolation: "inplace", Backend: backend, ModelSource: modelSource,
 		ModelID: modelID, WireModel: wireModel,
-		CodexAccountID: codexAccountID, AgyAccountID: agyAccountID, ReasoningEffort: reasoningEffort,
+		CodexAccountID: codexAccountID, AgyAccountID: agyAccountID, AccountMode: accountMode, ReasoningEffort: reasoningEffort,
 		StreamIdleTimeoutMS: intPointer(snapshot.StreamIdleTimeoutMS),
 		StreamMaxRetries:    intPointer(snapshot.StreamMaxRetries),
 		Filesystem:          filesystem, Approval: approval, ProxyEnabled: snapshot.ProxyEnabled,

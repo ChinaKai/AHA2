@@ -171,7 +171,7 @@ func mapAgyRPCError(rpcErr *agyRPCError) error {
 		return fmt.Errorf("%w (ACP error %d)", ErrContextWindowExceeded, rpcErr.Code)
 	case rpcErr.Code == -32000, strings.Contains(message, "not logged in"),
 		strings.Contains(message, "authentication required"):
-		return fmt.Errorf("authentication required on the workspace host (ACP error %d)", rpcErr.Code)
+		return fmt.Errorf("%w (ACP error %d)", ErrWorkspaceLoginUnavailable, rpcErr.Code)
 	default:
 		return fmt.Errorf("JSON-RPC error %d", rpcErr.Code)
 	}

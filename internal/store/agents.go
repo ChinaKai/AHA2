@@ -203,6 +203,79 @@ func (s *Store) UpdateInheritedTaskAgentSnapshots(ctx context.Context, taskID, s
 	return err
 }
 
+// ApplyTaskAgentSnapshot updates the Task and its inheriting agents together.
+// Turn claims read the selected snapshot under the same database write lock.
+// A claimed Turn keeps its own reference when this updates the agents.
+func (s *Store) ApplyTaskAgentSnapshot(
+	ctx context.Context, taskID, agentID, previousSnapshotID string, snapshot domain.RuntimeConfigSnapshot,
+	insert, inheritMain bool, rotateAgents []string, updatedAt time.Time,
+) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var currentID string
+	if err := tx.QueryRowContext(ctx, `SELECT runtime_config_snapshot_id FROM task_agents WHERE task_id=? AND agent_id=?`,
+		taskID, agentID).Scan(&currentID); err != nil {
+		return err
+	}
+	if currentID != previousSnapshotID {
+		return ErrRuntimeConfigChanged
+	}
+	if inheritMain {
+		if err := tx.QueryRowContext(ctx, `SELECT runtime_config_snapshot_id FROM task_agents WHERE task_id=? AND agent_id='main'`,
+			taskID).Scan(&currentID); err != nil {
+			return err
+		}
+		if currentID != snapshot.ID {
+			return ErrRuntimeConfigChanged
+		}
+	}
+	if insert {
+		if err := insertRuntimeSnapshot(ctx, tx, snapshot); err != nil {
+			return err
+		}
+	}
+	at := timeString(updatedAt)
+	if _, err := tx.ExecContext(ctx, `UPDATE task_agents SET runtime_config_snapshot_id=?,inherit_main=?,updated_at=?
+		WHERE task_id=? AND agent_id=?`, snapshot.ID, boolInt(inheritMain), at, taskID, agentID); err != nil {
+		return err
+	}
+	if agentID == "main" {
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET runtime_config_snapshot_id=?,updated_at=? WHERE id=?`,
+			snapshot.ID, at, taskID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE task_agents SET runtime_config_snapshot_id=?,updated_at=?
+			WHERE task_id=? AND agent_id<>'main' AND inherit_main=1`, snapshot.ID, at, taskID); err != nil {
+			return err
+		}
+	}
+	for _, id := range rotateAgents {
+		// A Turn may still be preparing to resume its previous session. Leave
+		// that session available to it until finishTurn settles the old login.
+		if _, err := tx.ExecContext(ctx, `UPDATE backend_sessions AS session SET status='superseded'
+			WHERE task_id=? AND agent_id=? AND status='active'
+			AND (?<>'main' OR agent_id='main' OR EXISTS (
+				SELECT 1 FROM task_agents a WHERE a.task_id=session.task_id AND a.agent_id=session.agent_id AND a.inherit_main=1
+			))
+			AND NOT EXISTS (
+				SELECT 1 FROM turns t
+				JOIN runtime_config_snapshots frozen ON frozen.id=t.runtime_config_snapshot_id
+				JOIN task_agents a ON a.task_id=t.task_id AND a.agent_id=t.agent_id
+				JOIN runtime_config_snapshots configured ON configured.id=a.runtime_config_snapshot_id
+				WHERE t.task_id=session.task_id AND t.agent_id=session.agent_id
+				  AND t.status IN ('queued','preparing','starting','running','waiting')
+				  AND (t.backend_session_id='' OR t.backend_session_id=session.id)
+				  AND `+runtimeAccountIdentityChangedSQL+`
+			)`, taskID, id, agentID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) MarkAgentConversationRead(ctx context.Context, taskID, agentID string) error {
 	// Viewing the same conversation page again must not write: every open and
 	// every incremental refresh used to commit an UPDATE of the same value.
@@ -1101,6 +1174,13 @@ func (s *Store) ClaimInboxAndCreateTurn(
 		if err != nil {
 			return domain.Turn{}, nil, err
 		}
+	}
+	// An edit may have committed after the scheduler loaded the agent but
+	// before this transaction claimed its next Turn.
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(
+		(SELECT runtime_config_snapshot_id FROM task_agents WHERE task_id=? AND agent_id=?), ?)`,
+		turn.TaskID, turn.AgentID, turn.RuntimeConfigSnapshotID).Scan(&turn.RuntimeConfigSnapshotID); err != nil {
+		return domain.Turn{}, nil, err
 	}
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(MAX(sequence),0)+1 FROM turns WHERE task_id=?`,

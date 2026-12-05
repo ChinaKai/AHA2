@@ -8,6 +8,7 @@ export type RuntimeSelection = {
   model_id?: string;
   codex_account_id?: string;
   agy_account_id?: string;
+  account_mode?: string;
   wire_model?: string;
   stream_idle_timeout_ms?: number;
   stream_max_retries?: number;
@@ -59,23 +60,71 @@ function accountName(account: CodexAccount): string {
   return weekly ? `${name} · 周额度已用 ${Number(weekly.used_percent || 0)}%` : name;
 }
 
-function agyAccountOptions(accounts: AgyAccount[], selected: string): string {
-  const configured = accounts.filter(account => account.credential_configured);
-  const options = configured.map(account => option(
-    account.id, account.label === account.email ? account.email : `${account.label} · ${account.email}`, account.id === selected,
-  ));
-  if (selected && !configured.some(account => account.id === selected)) {
-    options.push(option(selected, t("agyAccounts.unavailable"), true));
-  }
-  return option("", t("agyAccounts.hostDefault"), !selected) + options.join("");
+const accountSources = ["official", "claude_native", "agy_native"];
+const workspaceAccount = "workspace";
+const managedAccountPrefix = "managed:";
+
+function savedAccountChoice(source: string, selection: RuntimeSelection): string {
+  const accountID = source === "official" ? selection.codex_account_id : source === "agy_native" ? selection.agy_account_id : "";
+  return accountID && selection.account_mode !== workspaceAccount ? managedAccountPrefix + accountID : workspaceAccount;
 }
 
-function accountModels(accounts: CodexAccount[], accountID: string): CodexModelOption[] {
+function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], selection: RuntimeSelection): string {
+  const selected = savedAccountChoice(source, selection);
+  const choices = source === "official" ? accounts
+    .map(account => ({
+      id: account.id,
+      label: accountName(account),
+      available: Boolean(account.credential_configured && (!account.status || account.status === "ready")),
+    }))
+    : source === "agy_native" ? agyAccounts
+      .filter(account => account.credential_configured)
+      .map(account => ({id: account.id, label: account.label === account.email ? account.email : `${account.label} · ${account.email}`, available: true}))
+      : [];
+  const options = choices.map(({id, label, available}) =>
+    option(managedAccountPrefix + id, available ? label : `${label} · ${t("agyAccounts.unavailable")}`, selected === managedAccountPrefix + id, !available),
+  );
+  if (selected !== workspaceAccount && !choices.some(({id}) => selected === managedAccountPrefix + id)) {
+    options.push(option(selected, t("agyAccounts.unavailable"), true));
+  }
+  return option(workspaceAccount, t("task.account.workspace"), selected === workspaceAccount) + options.join("");
+}
+
+export function runtimeAccountPayload(source: string, choice: unknown): {account_mode?: string; codex_account_id?: string; agy_account_id?: string} {
+  if (!accountSources.includes(source)) return {};
+  if (choice === workspaceAccount) return {account_mode: workspaceAccount};
+  const value = typeof choice === "string" && choice.startsWith(managedAccountPrefix) ? choice.slice(managedAccountPrefix.length) : "";
+  if (value && source === "official") return {account_mode: "managed", codex_account_id: value};
+  if (value && source === "agy_native") return {account_mode: "managed", agy_account_id: value};
+  throw new Error(t("task.account.required"));
+}
+
+function runtimeAccountHTML(prefix: string, source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], selection: RuntimeSelection): string {
+  const visible = accountSources.includes(source);
+  const catalogs = accountSources.map(key =>
+    `<template id="${prefix}-account-options-${key}">${runtimeAccountOptions(key, accounts, agyAccounts, selection)}</template>`,
+  ).join("");
+  return `<div id="${prefix}-account-field" class="runtime-picker" ${visible ? "" : "hidden"}>
+    <label>${t("task.account.label")}<select name="account_choice" id="${prefix}-account" data-source="${visible ? source : ""}" ${visible ? "required" : "disabled"} aria-describedby="${prefix}-account-help">${visible ? runtimeAccountOptions(source, accounts, agyAccounts, selection) : ""}</select></label>
+    <div class="field-help" id="${prefix}-account-help">${t("task.account.help")}</div>
+    ${catalogs}
+  </div>`;
+}
+
+function codexModelOptions(accounts: CodexAccount[], choice: string, savedWorkspaceModel: string): CodexModelOption[] {
+  if (choice === workspaceAccount) {
+    const models = [{wire_model: "default", display_name: t("task.account.codexModel")}];
+    if (savedWorkspaceModel && savedWorkspaceModel !== "default") {
+      models.push({wire_model: savedWorkspaceModel, display_name: savedWorkspaceModel});
+    }
+    return models;
+  }
+  const accountID = choice.slice(managedAccountPrefix.length);
   return accounts.find(account => account.id === accountID)?.available_models || [];
 }
 
-function option(value: string, label: string, selected: boolean): string {
-  return `<option value="${escapeHTML(value)}" ${selected ? "selected" : ""}>${escapeHTML(label)}</option>`;
+function option(value: string, label: string, selected: boolean, disabled = false): string {
+  return `<option value="${escapeHTML(value)}" ${selected ? "selected" : ""}${disabled ? " disabled" : ""}>${escapeHTML(label)}</option>`;
 }
 
 // Backend proxy is a two-value setting, so it renders as an ordinary select like
@@ -191,14 +240,16 @@ export function runtimeFieldsHTML(
     : selection.model_source === "claude_native" ? "claude_native" : "env";
   const backends = runtimeBackendChoices(models, accounts, selection);
   const backend = selection.backend || backends[0] || "";
-  const accountID = selection.codex_account_id || accounts[0]?.id || "";
-  const wireModels = accountModels(accounts, accountID);
   const claudeCatalog = claudeOfficialCatalogs.get(prefix);
   const runtimeClass = className ? ` ${className}` : "";
   const envModels = models.filter(model => model.source !== "official" && model.source !== "claude_native" && model.backend === backend);
   const official = backend === "codex" && source === "official";
   const native = backend === "claude" && source === "claude_native";
   const agy = backend === "agy";
+  const accountSource = agy ? "agy_native" : official || native ? source : "";
+  const codexChoice = savedAccountChoice("official", selection);
+  const savedCodexModel = official && codexChoice === workspaceAccount ? selection.wire_model || "" : "";
+  const wireModels = codexModelOptions(accounts, codexChoice, savedCodexModel);
   const savedAgyModel = selection.backend === "agy" ? selection.wire_model || "default" : "";
   const existingSelection = Object.keys(selection).length > 0;
   const streamIdleTimeoutMS = Number(selection.stream_idle_timeout_ms || 0) ||
@@ -215,17 +266,16 @@ export function runtimeFieldsHTML(
         ? `${option("env", "Provider", source === "env")}${option("official", "Official", source === "official")}`
         : agy ? option("agy_native", "agy Official", true) : option("env", "Provider", true)}</select></label>
   </div>
+  ${runtimeAccountHTML(prefix, accountSource, accounts, options.agyAccounts || [], selection)}
   <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Provider 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
   <div id="${prefix}-official-fields" class="two runtime-picker${runtimeClass}" ${official ? "" : "hidden"}>
-    <label>Codex 账号<select name="codex_account_id" id="${prefix}-codex-account" required>${accounts.map(account => option(account.id, accountName(account), account.id === accountID)).join("")}</select></label>
-    <label>官方模型<select name="wire_model" id="${prefix}-wire-model" required>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
+    <label>官方模型<select name="wire_model" id="${prefix}-wire-model" data-workspace-model="${escapeHTML(savedCodexModel)}" ${official ? "required" : "disabled"}>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
   </div>
   <div id="${prefix}-claude-native-fields" class="two runtime-picker${runtimeClass}" ${native ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-claude-native-model" ${native && claudeCatalog?.availability === "ready" ? "required" : "disabled"}>${officialModelOptions(claudeCatalog, selection.wire_model || "default")}</select></label>
     <div class="field-help" id="${prefix}-claude-native-help">${escapeHTML(claudeCatalog?.message || "选择 Official 后检测当前 Workspace 的 Claude Code 登录状态和模型。")}</div>
   </div>
   <div id="${prefix}-agy-native-fields" class="two runtime-picker${runtimeClass}" ${agy ? "" : "hidden"}>
-    ${options.agyAccounts ? `<label>${t("agyAccounts.select")}<select name="agy_account_id" id="${prefix}-agy-account" ${agy ? "" : "disabled"}>${agyAccountOptions(options.agyAccounts, selection.agy_account_id || "")}</select></label>` : ""}
     <label>官方模型<select name="wire_model" id="${prefix}-agy-native-model" data-saved-model="${escapeHTML(savedAgyModel)}" ${savedAgyModel ? "required" : "disabled"}>${agyOfficialModelOptions(undefined, savedAgyModel)}</select></label>
     <div class="field-help" id="${prefix}-agy-native-help"></div>
   </div>
@@ -254,7 +304,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   const envField = document.querySelector<HTMLElement>(`#${prefix}-env-model-field`);
   const modelSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-model`);
   const officialFields = document.querySelector<HTMLElement>(`#${prefix}-official-fields`);
-  const accountSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-codex-account`);
+  const accountSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-account`);
   const wireSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-wire-model`);
   const nativeFields = document.querySelector<HTMLElement>(`#${prefix}-claude-native-fields`);
   const nativeSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-claude-native-model`);
@@ -307,7 +357,19 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   modelSelect.disabled = envField.hidden;
   modelSelect.required = !envField.hidden;
   officialFields.hidden = !official;
-  accountSelect.disabled = !official;
+  const accountSource = agy ? "agy_native" : official || native ? sourceSelect.value : "";
+  const accountField = document.querySelector<HTMLElement>(`#${prefix}-account-field`)!;
+  if (accountSelect.dataset.source !== accountSource) {
+    const previous = document.querySelector<HTMLTemplateElement>(`#${prefix}-account-options-${accountSelect.dataset.source}`);
+    if (previous) previous.dataset.choice = accountSelect.value;
+    const catalog = document.querySelector<HTMLTemplateElement>(`#${prefix}-account-options-${accountSource}`);
+    accountSelect.innerHTML = catalog?.innerHTML || "";
+    if (catalog?.dataset.choice) accountSelect.value = catalog.dataset.choice;
+    accountSelect.dataset.source = accountSource;
+  }
+  accountField.hidden = !accountSource;
+  accountSelect.disabled = !accountSource;
+  accountSelect.required = !accountSelect.disabled;
   wireSelect.disabled = !official;
   nativeFields.hidden = !native;
   const claudeCatalog = claudeOfficialCatalogs.get(prefix);
@@ -317,10 +379,8 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   nativeSelect.dataset.ready = claudeCatalog?.availability === "ready" ? "true" : "false";
   if (agyFields && agySelect) {
     agyFields.hidden = !agy;
-    const account = document.querySelector<HTMLSelectElement>(`#${prefix}-agy-account`);
     const help = document.querySelector<HTMLElement>(`#${prefix}-agy-native-help`);
-    if (account) account.disabled = !agy;
-    const managed = Boolean(account?.value);
+    const managed = accountSelect.value.startsWith(managedAccountPrefix);
     const ready = agySelect.dataset.ready === "true";
     const saved = agySelect.dataset.savedModel || "";
     if (!ready && managed) {
@@ -336,10 +396,8 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   }
 
   if (official) {
-    const accountID = accountSelect.value || accounts[0]?.id || "";
-    if (accountID) accountSelect.value = accountID;
     const previousWire = wireSelect.value;
-    const available = accountModels(accounts, accountID);
+    const available = codexModelOptions(accounts, accountSelect.value, wireSelect.dataset.workspaceModel || "");
     wireSelect.innerHTML = available.length
       ? available.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === previousWire)).join("")
       : '<option value="">该账号暂无可用模型，请先刷新账号</option>';
@@ -369,7 +427,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
     : ["low", "medium", "high", "xhigh"];
   effort.innerHTML = effortLevels.map(level => option(level, level, level === previousEffort)).join("");
   const selectedModel = official
-    ? accountModels(accounts, accountSelect.value).find(model => model.wire_model === wireSelect.value)
+    ? codexModelOptions(accounts, accountSelect.value, wireSelect.dataset.workspaceModel || "").find(model => model.wire_model === wireSelect.value)
     : native
       ? undefined
       : models.find(model => model.id === modelSelect.value);
@@ -442,7 +500,7 @@ export function bindRuntimeFields(
     syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
     onBackendChange?.();
   });
-  for (const suffix of ["model-source", "model", "codex-account", "agy-account", "wire-model"]) {
+  for (const suffix of ["model-source", "model", "account", "wire-model"]) {
     document.querySelector(`#${prefix}-${suffix}`)?.addEventListener("change", () => syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange));
   }
   document.querySelector(`#${prefix}-effort`)?.addEventListener("change", event => {

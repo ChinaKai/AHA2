@@ -17,18 +17,57 @@ type runtimeSelectionInput struct {
 	WireModel      string
 	CodexAccountID string
 	AgyAccountID   string
+	AccountMode    string
+}
+
+func (input runtimeSelectionInput) snapshotAccountMode(envGroupID, codexAccountID string) string {
+	if input.AccountMode != "" {
+		return input.AccountMode
+	}
+	return domain.LegacyRuntimeAccountMode(envGroupID, codexAccountID, input.AgyAccountID)
+}
+
+func validateRuntimeAccountSelection(source, mode, codexID, agyID string) error {
+	if codexID != "" && source != domain.ModelSourceOfficial {
+		return fmt.Errorf("codex_account_id requires model_source=official")
+	}
+	if agyID != "" && source != domain.ModelSourceAgyNative {
+		return fmt.Errorf("agy_account_id requires model_source=agy_native")
+	}
+	switch mode {
+	case "":
+		return nil // Legacy callers infer the mode from source and account ID.
+	case domain.AccountModeWorkspace:
+		if source == domain.ModelSourceProvider || codexID != "" || agyID != "" {
+			return fmt.Errorf("workspace account_mode requires an Official source without an account ID")
+		}
+	case domain.AccountModeManaged:
+		if !((source == domain.ModelSourceOfficial && codexID != "") ||
+			(source == domain.ModelSourceAgyNative && agyID != "")) {
+			return fmt.Errorf("managed account_mode requires a Codex or agy Official account ID")
+		}
+	default:
+		return fmt.Errorf("account_mode must be workspace or managed")
+	}
+	return nil
 }
 
 func (s *Service) resolveRuntimeSelection(
 	ctx context.Context,
 	input runtimeSelectionInput,
 ) (domain.Model, domain.EnvGroup, string, error) {
-	source := strings.ToLower(strings.TrimSpace(input.ModelSource))
-	if source == "" || source == "env" {
+	source, ok := domain.NormalizeModelSource(input.ModelSource)
+	if !ok {
+		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("model_source must be env, official, claude_native, or agy_native")
+	}
+	if source == "" {
 		source = domain.ModelSourceProvider
 	}
-	if input.AgyAccountID != "" && source != domain.ModelSourceAgyNative {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_account_id requires model_source=agy_native")
+	input.CodexAccountID = strings.TrimSpace(input.CodexAccountID)
+	input.AgyAccountID = strings.TrimSpace(input.AgyAccountID)
+	input.AccountMode = strings.TrimSpace(input.AccountMode)
+	if err := validateRuntimeAccountSelection(source, input.AccountMode, input.CodexAccountID, input.AgyAccountID); err != nil {
+		return domain.Model{}, domain.EnvGroup{}, "", err
 	}
 	if source == domain.ModelSourceOfficial {
 		return s.resolveOfficialCodexSelection(ctx, input)
@@ -38,9 +77,6 @@ func (s *Service) resolveRuntimeSelection(
 	}
 	if source == domain.ModelSourceAgyNative {
 		return s.resolveAgyNativeSelection(ctx, input)
-	}
-	if source != domain.ModelSourceProvider {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("model_source must be env, official, claude_native, or agy_native")
 	}
 	model, err := s.store.Model(ctx, strings.TrimSpace(input.ModelID))
 	if err != nil {
@@ -76,9 +112,6 @@ func (s *Service) resolveRuntimeSelection(
 func (s *Service) resolveAgyNativeSelection(ctx context.Context, input runtimeSelectionInput) (domain.Model, domain.EnvGroup, string, error) {
 	if backend := strings.TrimSpace(input.Backend); backend != "" && backend != "agy" {
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_native requires the agy backend")
-	}
-	if strings.TrimSpace(input.CodexAccountID) != "" {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("agy_native does not support codex_account_id")
 	}
 	if input.AgyAccountID != "" {
 		if err := s.agyAccountAvailable(ctx, input.AgyAccountID); err != nil {
@@ -346,27 +379,40 @@ func (s *Service) resolveOfficialCodexSelection(
 	if backend := strings.TrimSpace(input.Backend); backend != "" && backend != "codex" {
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("official model usage requires the codex backend")
 	}
-	accountID := strings.TrimSpace(input.CodexAccountID)
-	account, err := s.store.CodexAccount(ctx, accountID)
-	if err != nil {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex account: %w", err)
-	}
-	if !account.CredentialConfigured {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex account credentials are not configured")
-	}
-	if status := strings.TrimSpace(account.Status); status != "" && status != "ready" {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex account %q is unavailable: %s", account.Label, status)
-	}
+	accountID := input.CodexAccountID
 	wireModel := strings.TrimSpace(input.WireModel)
 	var option domain.CodexModelOption
-	for _, candidate := range account.AvailableModels {
-		if candidate.WireModel == wireModel {
-			option = candidate
-			break
+	if input.AccountMode == domain.AccountModeWorkspace {
+		if wireModel == "" {
+			wireModel = domain.CodexDefaultWireModel
 		}
-	}
-	if option.WireModel == "" {
-		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("selected model is not available for this Codex account")
+		if len(wireModel) > 160 || strings.ContainsAny(wireModel, " \t\r\n") {
+			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("invalid Codex model ID")
+		}
+		option.WireModel = wireModel
+		if wireModel == domain.CodexDefaultWireModel {
+			option.DisplayName = "Codex CLI 默认模型"
+		}
+	} else {
+		account, err := s.store.CodexAccount(ctx, accountID)
+		if err != nil {
+			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex account: %w", err)
+		}
+		if !account.CredentialConfigured {
+			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex account credentials are not configured")
+		}
+		if status := strings.TrimSpace(account.Status); status != "" && status != "ready" {
+			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex account %q is unavailable: %s", account.Label, status)
+		}
+		for _, candidate := range account.AvailableModels {
+			if candidate.WireModel == wireModel {
+				option = candidate
+				break
+			}
+		}
+		if option.WireModel == "" {
+			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("selected model is not available for this Codex account")
+		}
 	}
 	now := s.now().UTC()
 	envGroup := domain.EnvGroup{
@@ -382,9 +428,9 @@ func (s *Service) resolveOfficialCodexSelection(
 		contextWindow = option.ContextWindow
 	}
 	model := domain.Model{
-		ID: domain.OfficialCodexModelID(account.ID, option.WireModel), DisplayName: option.DisplayName,
+		ID: domain.OfficialCodexModelID(accountID, option.WireModel), DisplayName: option.DisplayName,
 		ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
-		CodexAccountID: account.ID,
+		CodexAccountID: accountID,
 		Backend:        "codex", WireModel: option.WireModel, WireAPI: "responses",
 		ContextWindow: contextWindow, DefaultEffort: option.DefaultEffort,
 		Capabilities:      map[string]any{"reasoning_efforts": option.ReasoningEfforts},
@@ -396,5 +442,5 @@ func (s *Service) resolveOfficialCodexSelection(
 	if err := s.store.UpsertModel(ctx, model); err != nil {
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("official Codex runtime model: %w", err)
 	}
-	return model, envGroup, account.ID, nil
+	return model, envGroup, accountID, nil
 }

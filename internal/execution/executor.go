@@ -176,6 +176,10 @@ func (executor Executor) runDSH(ctx context.Context, adapter backend.DSH, reques
 
 func (executor Executor) runCodex(ctx context.Context, adapter backend.Codex, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
 	backendRequest := newBackendRequest(request, request.Model.WireModel, request.Environment)
+	backendRequest.CodexWorkspaceLogin = request.Snapshot.UsesWorkspaceCodexLogin()
+	if backendRequest.CodexWorkspaceLogin && backendRequest.Model == domain.CodexDefaultWireModel {
+		backendRequest.Model = ""
+	}
 	backendRequest.StreamIdleTimeoutMS = request.Snapshot.StreamIdleTimeoutMS
 	backendRequest.StreamMaxRetries = request.Snapshot.StreamMaxRetries
 	result, err := adapter.Execute(ctx, backendRequest, func(event backend.Event) {

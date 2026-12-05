@@ -187,7 +187,7 @@ func TestAgyNativeRuntimeSnapshot(t *testing.T) {
 		snapshot := domain.RuntimeConfigSnapshot{
 			Backend: model.Backend, ModelID: model.ID, WireModel: wireModel, EnvGroupID: group.ID,
 		}
-		choice, err := service.deriveModelSelection(ctx, "", "", "", "", "", snapshot)
+		choice, err := service.deriveModelSelection(ctx, "", "", "", "", "", "", snapshot)
 		if err != nil || choice.ModelSource != domain.ModelSourceAgyNative ||
 			choice.Backend != "agy" || choice.WireModel != wireModel {
 			t.Fatalf("snapshot did not preserve the agy model: %+v, %v", choice, err)

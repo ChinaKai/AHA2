@@ -30,6 +30,9 @@ type Codex struct {
 	LivePoll time.Duration
 }
 
+// CodexRunSessionEnv identifies an AHA session without overriding CODEX_HOME.
+const CodexRunSessionEnv = "AHA2_CODEX_RUN_SESSION_ID"
+
 // codexAppServerRecoveryPrompt continues a thread whose app-server process
 // exited mid-turn. It must not restate the original task: the thread history
 // already holds it, and a resumed turn only needs the interruption context.
@@ -44,6 +47,20 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	if timeout == 0 {
 		timeout = defaultBackendTurnTimeout
 	}
+	if request.CodexWorkspaceLogin {
+		// Use the execution host's CLI environment for both the probe and the
+		// Turn. Never surface login status output (it can include account data).
+		status, err := request.Runner.Run(ctx, workspace.Command{
+			Executable: binary, Args: []string{"login", "status"}, Dir: request.WorkDir,
+			Env: codexProcessEnvironment(request), Timeout: 20 * time.Second, OutputLimit: 4096,
+		}, nil)
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
+		if err != nil || status.ExitCode != 0 {
+			return Result{}, ErrWorkspaceLoginUnavailable
+		}
+	}
 	// Codex reads MCP servers from $CODEX_HOME/config.toml. Rendering them there
 	// keeps server env and headers out of the -c argv overrides, which the OS
 	// exposes to every local process. The file is restored when the run ends.
@@ -53,7 +70,15 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		// comes up. Say which tools are missing for this Turn instead.
 		emit(codexMCPDiagnosticEvent(skippedMCP))
 	}
-	if content := codexMCPConfigTOML(mcpServers); content != "" {
+	if request.CodexWorkspaceLogin {
+		var skipped []string
+		request.codexMCPOverrides, request.codexMCPEnvironment, skipped = codexWorkspaceMCPOverrides(mcpServers)
+		if len(skipped) > 0 && emit != nil {
+			emit(Event{Type: "agent_progress", Data: map[string]any{
+				"message": "工作区默认登录无法安全传递这些 MCP 配置，本轮未注入：" + strings.Join(skipped, "、"),
+			}})
+		}
+	} else if content := codexMCPConfigTOML(mcpServers); content != "" {
 		config, err := prepareCodexMCPConfig(ctx, request, content)
 		if err != nil {
 			return Result{}, err
@@ -141,10 +166,10 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	idleWarning, idleTimeout, heartbeat := backendWatchdogDurations(adapter.IdleWarning, adapter.IdleTimeout, adapter.Heartbeat)
 	catalogPath := adapter.ensureModelCatalog(ctx, request)
 	args := codexArguments(request, catalogPath)
-	environment := filterEnvironment(request.Environment)
+	environment := codexProcessEnvironment(request)
 	var reply, sessionID, providerError string
 	rollout := &codexRollout{
-		home:   strings.TrimSpace(request.Environment["CODEX_HOME"]),
+		home:   strings.TrimSpace(environment["CODEX_HOME"]),
 		thread: strings.TrimSpace(request.ProviderSessionID),
 		runner: request.Runner,
 	}
@@ -284,8 +309,15 @@ func codexAppServerArguments(request Request, catalogPath string) []string {
 // effort, catalog, stream recovery, and MCP registrations.
 func codexConfigArguments(request Request, catalogPath string) []string {
 	args := []string{}
+	if request.CodexWorkspaceLogin {
+		args = append(args, "-c", `model_provider="openai"`)
+		args = append(args, request.codexMCPOverrides...)
+	}
 	providerID := codexProviderID(request)
 	baseURL := request.Environment["OPENAI_BASE_URL"]
+	if request.CodexWorkspaceLogin {
+		baseURL = ""
+	}
 	wireAPI := request.Environment["CODEX_WIRE_API"]
 	envKey := request.Environment["CODEX_ENV_KEY"]
 	if wireAPI == "" {
@@ -330,6 +362,9 @@ func codexConfigArguments(request Request, catalogPath string) []string {
 // surfaces must use. New Codex versions reserve built-in ids such as openai,
 // so a legacy AHA import carrying that id is renamed deterministically.
 func codexProviderID(request Request) string {
+	if request.CodexWorkspaceLogin {
+		return "openai"
+	}
 	providerID := request.Environment["AHA_PROVIDER_ID"]
 	baseURL := request.Environment["OPENAI_BASE_URL"]
 	if providerID == "" {
@@ -343,6 +378,23 @@ func codexProviderID(request Request) string {
 		providerID = "openai-custom"
 	}
 	return providerID
+}
+
+func codexProcessEnvironment(request Request) map[string]string {
+	environment := filterEnvironment(request.Environment)
+	if request.CodexWorkspaceLogin {
+		for key := range environment {
+			switch strings.ToUpper(key) {
+			case "AHA2_AGENT_API_URL", "AHA2_AGENT_API_TOKEN", "AHA2_SCRATCH_DIR", CodexRunSessionEnv, "GOTMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY":
+			default:
+				delete(environment, key)
+			}
+		}
+		for key, value := range request.codexMCPEnvironment {
+			environment[key] = value
+		}
+	}
+	return environment
 }
 
 // codexMCPKey accepts only TOML bare-key characters and normalizes hyphens to
@@ -607,6 +659,7 @@ func filterEnvironment(values map[string]string) map[string]string {
 		"OPENAI_API_KEY": true, "OPENAI_BASE_URL": true, "OPENAI_MODEL": true,
 		"CODEX_WIRE_API": true, "CODEX_ENV_KEY": true, "AHA_PROVIDER_ID": true,
 		"CODEX_HOME":         true,
+		CodexRunSessionEnv:   true,
 		"AHA2_AGENT_API_URL": true, "AHA2_AGENT_API_TOKEN": true,
 		"AHA2_SCRATCH_DIR": true, "GOTMPDIR": true,
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,

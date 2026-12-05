@@ -216,6 +216,9 @@ func (session *codexAppServerSession) run() error {
 		"modelProvider":  codexProviderID(session.request),
 		"approvalPolicy": "never", "sandbox": codexSandbox(session.request.Filesystem),
 	}
+	if session.request.CodexWorkspaceLogin && session.request.Model == "" {
+		delete(threadParams, "model")
+	}
 	threadMethod := "thread/start"
 	if session.request.ProviderSessionID != "" {
 		threadMethod = "thread/resume"
@@ -672,10 +675,10 @@ func (adapter Codex) executeLiveInbox(
 ) (result Result, err error, started bool) {
 	idleWarning, idleTimeout, heartbeat := backendWatchdogDurations(adapter.IdleWarning, adapter.IdleTimeout, adapter.Heartbeat)
 	catalogPath := adapter.ensureModelCatalog(ctx, request)
-	environment := filterEnvironment(request.Environment)
+	environment := codexProcessEnvironment(request)
 	runContext, cancelRun := context.WithCancelCause(ctx)
 	rollout := &codexRollout{
-		home:   strings.TrimSpace(request.Environment["CODEX_HOME"]),
+		home:   strings.TrimSpace(environment["CODEX_HOME"]),
 		thread: strings.TrimSpace(request.ProviderSessionID),
 		runner: request.Runner,
 	}

@@ -120,7 +120,8 @@ Secret，Secret 使用新 Task 专属引用且不会进入响应。新 Task 固�
 `GET /api/v1/agent/project/runtimes` 只返回已配置 Runtime 的非敏感选择字段，不返回环境变量或凭据。
 `POST /api/v1/agent/tasks` 省略 Runtime 字段时继承当前 Main；需要覆盖时，先读取 Runtime 列表，
 再原样提交 `backend`、`model_source`、`model_id`、`wire_model`、`codex_account_id` 和可选的
-`reasoning_effort`。服务端重新校验模型与账号，并始终继承当前 Main 的文件系统和审批权限。
+`reasoning_effort`。也可以显式提交 Official 的 `model_source` 和 `account_mode`。托管模式需要
+对应的 `codex_account_id` 或 `agy_account_id`。服务端校验模型和账号，并继承当前 Main 的文件系统和审批权限。
 
 Task Agent 运行时的模型源切换（Owner `PATCH /api/v1/tasks/{id}/agents/{agent}` 与宠物 MCP
 `aha_task_config` 的 `update_agent` 动作）的字段、校验规则、稳定错误码和审计格式见

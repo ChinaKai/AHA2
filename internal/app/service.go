@@ -497,6 +497,7 @@ type CreateTaskInput struct {
 	WireModel           string
 	CodexAccountID      string
 	AgyAccountID        string
+	AccountMode         string
 	ReasoningEffort     string
 	FastMode            bool
 	StreamIdleTimeoutMS *int
@@ -648,10 +649,11 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 	} else if worktreeDir == "" {
 		worktreeDir = workspacepkg.DefaultWorktreeDir(workspace)
 	}
-	model, envGroup, accountID, err := s.resolveRuntimeSelection(ctx, runtimeSelectionInput{
+	selection := runtimeSelectionInput{
 		WorkspaceID: workspace.ID, Backend: input.Backend, ModelSource: input.ModelSource, ModelID: input.ModelID,
-		WireModel: input.WireModel, CodexAccountID: input.CodexAccountID, AgyAccountID: strings.TrimSpace(input.AgyAccountID),
-	})
+		WireModel: input.WireModel, CodexAccountID: input.CodexAccountID, AgyAccountID: strings.TrimSpace(input.AgyAccountID), AccountMode: strings.TrimSpace(input.AccountMode),
+	}
+	model, envGroup, accountID, err := s.resolveRuntimeSelection(ctx, selection)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -676,7 +678,8 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		EnvGroupID:          envGroup.ID,
 		EnvGroupRevision:    envGroup.Revision,
 		CodexAccountID:      accountID,
-		AgyAccountID:        strings.TrimSpace(input.AgyAccountID),
+		AgyAccountID:        selection.AgyAccountID,
+		AccountMode:         selection.snapshotAccountMode(envGroup.ID, accountID),
 		ProxyEnabled:        input.ProxyEnabled,
 		ReasoningEffort:     input.ReasoningEffort,
 		FastMode:            input.FastMode,
@@ -1420,6 +1423,13 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
+	if snapshot.AccountMode != "" {
+		source := snapshot.ModelSource()
+		if err := validateRuntimeAccountSelection(source, snapshot.AccountMode, snapshot.CodexAccountID, snapshot.AgyAccountID); err != nil {
+			s.failTurn(ctx, &turn, task, err)
+			return
+		}
+	}
 	if snapshot.AgyAccountID != "" {
 		if snapshot.Backend != "agy" || s.agyAccounts == nil {
 			s.failTurn(ctx, &turn, task, agyaccount.ErrAccountUnavailable)
@@ -1698,7 +1708,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		home, _ := workspacepkg.SessionHomeFor(workspacepkg.SessionHomeInput{
 			Backend: snapshot.Backend, Workspace: workspace, WorkDir: workDir,
 			SessionID: reusableSession.ID, CodexAccountID: reusableSession.CodexAccountID,
-			EnvGroupID: snapshot.EnvGroupID,
+			EnvGroupID: snapshot.EnvGroupID, AccountMode: snapshot.AccountMode,
 		})
 		// The two identifiers are alternatives, not a primary and a fallback: the
 		// query matches a process by either one. The session home identifies an
@@ -1714,6 +1724,8 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			query.SessionFlag = "--session-id"
 		} else if snapshot.Backend == "agy" {
 			query = workspacepkg.WriterQuery{EnvName: backend.AgyRunSessionEnv, EnvValue: reusableSession.ID}
+		} else if snapshot.UsesWorkspaceCodexLogin() {
+			query.EnvName, query.EnvValue = backend.CodexRunSessionEnv, reusableSession.ID
 		}
 		if err := s.stopLeftoverBackendWriter(ctx, task, workspace, query); err != nil {
 			// The old writer could not be confirmed dead; starting a second one
@@ -1751,13 +1763,17 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		_ = s.store.UpdateTurn(ctx, turn, turn.Status)
 	}
 	environment := make(map[string]string, len(envGroup.Environment)+len(envGroup.SecretNames))
-	for key, value := range envGroup.Environment {
-		environment[key] = value
-	}
-	for environmentName, secretRef := range envGroup.SecretRefs {
-		if value, ok := s.secrets.Get(secretRef); ok {
-			environment[environmentName] = value
+	if !snapshot.UsesWorkspaceCodexLogin() {
+		for key, value := range envGroup.Environment {
+			environment[key] = value
 		}
+		for environmentName, secretRef := range envGroup.SecretRefs {
+			if value, ok := s.secrets.Get(secretRef); ok {
+				environment[environmentName] = value
+			}
+		}
+	} else {
+		environment[backend.CodexRunSessionEnv] = sessionID
 	}
 	// The scratch path is per Agent and per Turn, so it wins over any static
 	// env-group value with the same name.
@@ -1830,7 +1846,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			defer unlock()
 			s.codex.SyncProfile(context.Background(), snapshot.CodexAccountID, workspace, profileDir)
 		}()
-	} else if snapshot.Backend == "codex" {
+	} else if snapshot.Backend == "codex" && !snapshot.UsesWorkspaceCodexLogin() {
 		// Env-provider runs must use their own Codex home. Reusing the operator's
 		// ~/.codex would inherit their global config (including mcp_servers) and
 		// let an AHA turn share rollout files with the operator's own Codex.
@@ -1973,6 +1989,15 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			return
 		}
 		switch {
+		case snapshot.AccountMode == domain.AccountModeWorkspace && backend.IsWorkspaceAuthenticationError(executeErr):
+			host := "本机"
+			if workspace.Transport == "ssh" {
+				host = workspace.SSHHost
+			} else if workspace.Transport == "wsl" {
+				host = "WSL " + workspace.Distro
+			}
+			executeErr = fmt.Errorf("Workspace %q（%s，主机 %s）的 %s 默认登录不可用，请在该主机上检查 CLI 登录",
+				workspace.Name, workspace.ID, host, snapshot.Backend)
 		case errors.Is(executeErr, backend.ErrBackendIdleTimeout):
 			turn.WaitingReason = waitingReasonBackendIdleTimeout
 		case errors.Is(executeErr, backend.ErrContextWindowExceeded):

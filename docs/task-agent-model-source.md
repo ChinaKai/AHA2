@@ -12,8 +12,9 @@ Task Agent 的运行时模型由「模型源 + 模型」共同决定。Owner 通
 | `model_source` | 含义 | 选择方式 |
 | --- | --- | --- |
 | `provider`（别名 `env`） | Env Provider 模型，使用 Provider 的凭据与 Env Group | 必须提供 `model_id` |
-| `official`（别名 `codex_official`） | Codex 官方账号托管模型 | 提供 `codex_account_id` + `wire_model`，或用目录中的 official 模型 `model_id` |
-| `claude_native` | Claude Code 官方账号 | 提供 `wire_model`，或用目录中的 claude_native 模型 `model_id` |
+| `official`（别名 `codex_official`） | Codex Official | 工作区登录可使用 CLI 默认模型。托管模式提供 `codex_account_id` + `wire_model` |
+| `claude_native` | Claude Official | 使用工作区登录，可提供 `wire_model` 或目录中的 Claude 官方模型 `model_id` |
+| `agy_native` | agy Official | 工作区登录可使用 CLI 当前模型。托管模式提供 `agy_account_id` |
 
 `model_source` 省略时按以下顺序推断：
 
@@ -24,9 +25,12 @@ Task Agent 的运行时模型由「模型源 + 模型」共同决定。Owner 通
 provider。反过来，`model_source=provider` 搭配 official/claude_native 目录模型会返回
 `model_source_mismatch`，不会静默忽略 `model_id`。
 
-official 和 claude_native 只能选择当前运行时确实存在的源：Codex 账号必须已配置且在
-`available_models` 中提供该 `wire_model`，Claude Native 必须存在对应的 native 模型。
-官方账号不可用时返回明确错误，不会降级到 Provider。
+新建 Task 和 Owner 的运行时编辑均接受 `account_mode`。
+
+- `workspace` 使用该 Workspace 主机的 CLI 登录。多个 Task 和手动 CLI 共用登录、额度和会话。AHA 不展示这份额度。工作区登录不可用时，本轮失败并标明 Workspace，账号选择保持原样。
+- `managed` 需要对应的托管账号 ID。Codex 所选模型必须在该账号的 `available_models` 里。Claude 当前只支持工作区登录，Provider 沿用 Env Group。
+
+旧请求可以省略 `account_mode`。升级时，已有 Codex 和 agy 托管快照保留账号 ID，agy 默认登录和 Claude 原生登录回填为 `workspace`。Provider 快照保留 Env Group。
 
 ## Owner HTTP API
 
@@ -34,12 +38,12 @@ official 和 claude_native 只能选择当前运行时确实存在的源：Codex
 PATCH /api/v1/tasks/{task}/agents/{agent}
 ```
 
-请求体（除 `inherit_main` 外均可选）：
+托管 Codex 的请求体示例：
 
 ```json
 {
-  "model_source": "provider",
-  "model_id": "model_example",
+  "model_source": "official",
+  "account_mode": "managed",
   "wire_model": "gpt-5.1-codex",
   "codex_account_id": "account_example",
   "backend": "codex",
@@ -61,7 +65,7 @@ PATCH /api/v1/tasks/{task}/agents/{agent}
 }
 ```
 
-- `status=updated`、`changed=true`：新运行时已写入 Agent 和 Task，下一个 Turn 使用。
+- `status=updated`、`changed=true` 表示新配置已保存，下一个 Turn 使用。运行期间也可以保存。当前 Turn 继续用启动时的快照和会话，切换账号后的下一轮会新建 Backend Session。
 - `status=unchanged`、`changed=false`：请求与当前运行时完全一致，没有写库，也不会
   生成重复的运行时快照。调用方应把这种情况视为“已经是目标状态”，而不是切换失败。
   子 Agent 提交 `inherit_main=false` 属于关联状态变化：即使快照内容相同也会返回
@@ -151,12 +155,13 @@ MCP `isError: true`，并在文本中给出稳定错误码，不会返回成功�
 
 | `error` | HTTP | 含义 |
 | --- | --- | --- |
-| `model_source_invalid` | 400 | `model_source` 不是 `provider`/`official`/`claude_native`（或别名） |
+| `model_source_invalid` | 400 | `model_source` 超出上表的取值范围 |
 | `model_source_mismatch` | 400 | 显式模型源与 `model_id` 所属模型源冲突 |
 | `model_not_found` | 400 | `model_id` 不存在或已删除 |
 | `model_required` | 400 | provider 模型源没有 `model_id`，且无法沿用当前 provider 模型 |
 | `wire_model_required` | 400 | official/claude_native 缺少 `wire_model` 和可用目录模型 |
-| `model_selection_invalid` | 400 | backend 与模型源冲突、wire_model 与目录模型不一致等 |
+| `model_selection_invalid` | 400 | Backend、模型源、模型或账号选择不匹配 |
+| `runtime_config_changed` | 409 | 有另一次运行时编辑先保存成功，刷新后可重试 |
 | `codex_account_unavailable` | 409 | 没有已配置的 Codex 账号提供该 official 模型 |
 | `agent_not_found` | 404 | Task 下不存在该 Agent |
 | `task_not_found` | 404 | Task 不存在 |
@@ -176,5 +181,5 @@ MCP `isError: true`，并在文本中给出稳定错误码，不会返回成功�
 - 服务端审计日志 `agent.update_config`。
 
 记录字段包括 `task_id`、`agent_id`、`status`、`changed`，以及变更前后的
-`model_source`、`model_id`、`wire_model`、`codex_account_id`。审计只记录模型身份，
+`model_source`、`model_id`、`wire_model`、`codex_account_id`。Owner 的 HTTP 审计同时记录 `account_mode` 和 `agy_account_id`。审计只记录模型身份，
 不记录任何凭据、token、环境变量值或 Secret 引用内容。

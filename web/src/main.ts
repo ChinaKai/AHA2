@@ -26,7 +26,7 @@ import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
-import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setClaudeOfficialLoading, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
+import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setClaudeOfficialLoading, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
@@ -3988,7 +3988,8 @@ function syncAgentConfigFields(): void {
     const workspace = state.workspaces.find(item => item.id === state.selectedTask?.task.workspace_id);
     const agent = state.selectedTask?.agents.find(item => item.agent_id === state.selectedTaskAgent);
     const agy = workspace?.capabilities?.agy;
-    setRuntimeBackends("agent-config", runtimeBackendChoices(state.models, state.codexAccounts, agent, agy?.status === "ready" || hasManagedAgyForWorkspace(workspace)));
+    const backends = runtimeBackendChoices(state.models, state.codexAccounts, agent, agy?.status === "ready" || hasManagedAgyForWorkspace(workspace));
+    setRuntimeBackends("agent-config", [...new Set([...backends, ...backendOptionsForWorkspace(workspace)])]);
     setAgyOfficialCatalog("agent-config", agy);
     setClaudeOfficialCatalog("agent-config", claudeOfficialCatalog(workspace));
     syncRuntimeFields("agent-config", state.models, state.codexAccounts, false);
@@ -8465,8 +8466,9 @@ function bindCommon(): void {
   bindForm("#task-form", async form => {
     assertClaudeOfficialReady("task");
     const payload = Object.fromEntries(form.entries()) as Record<string, string>;
-    const {stream_idle_timeout_seconds: streamIdleTimeoutSeconds, ...taskPayload} = payload;
+    const {stream_idle_timeout_seconds: streamIdleTimeoutSeconds, account_choice: accountChoice, ...taskPayload} = payload;
     const modelSource = String(form.get("model_source") || "env");
+    const account = runtimeAccountPayload(modelSource, accountChoice);
     const modelID = modelSource === "env" ? String(form.get("model_id") || "") : String(form.get("wire_model") || "");
     const configErrors = validateAgentConfigInput({
       backend: String(form.get("backend") || ""),
@@ -8481,6 +8483,7 @@ function bindCommon(): void {
     if (configErrors.length) throw new Error(configErrors[0]);
     const result = await api.createTask({
       ...taskPayload,
+      ...account,
       skill_ids: form.getAll("skill_ids").map(String),
       apply_auto_skills: false,
       mcp_server_ids: form.getAll("mcp_server_ids").map(String),
@@ -8548,11 +8551,13 @@ function bindCommon(): void {
     assertClaudeOfficialReady("agent-config");
     const agentID = String(form.get("agent_id") || state.selectedTaskAgent);
     const inheritMain = agentID !== "main" && form.get("inherit_main") === "on";
+    const backend = String(form.get("backend") || "");
+    const modelSource = String(form.get("model_source") || "env");
+    const account = inheritMain ? {} : runtimeAccountPayload(modelSource, form.get("account_choice"));
     if (!inheritMain) {
-      const modelSource = String(form.get("model_source") || "env");
       const modelID = modelSource === "env" ? String(form.get("model_id") || "") : String(form.get("wire_model") || "");
       const errors = validateAgentConfigInput({
-        backend: String(form.get("backend") || ""),
+        backend,
         modelSource,
         modelID,
         reasoningEffort: String(form.get("reasoning_effort") || ""),
@@ -8580,12 +8585,11 @@ function bindCommon(): void {
       inherit_main: true,
     } : {
       inherit_main: false,
-      backend: String(form.get("backend") || ""),
-      model_source: String(form.get("model_source") || "env"),
+      backend,
+      model_source: modelSource,
       model_id: String(form.get("model_id") || ""),
       wire_model: String(form.get("wire_model") || ""),
-      codex_account_id: String(form.get("codex_account_id") || ""),
-      agy_account_id: String(form.get("agy_account_id") || ""),
+      ...account,
       reasoning_effort: String(form.get("reasoning_effort") || ""),
       stream_idle_timeout_ms: Number(form.get("stream_idle_timeout_seconds") || 300) * 1000,
       stream_max_retries: Number(form.get("stream_max_retries") || 0),
@@ -8627,8 +8631,9 @@ function bindCommon(): void {
       const result = await api.takeoverTask(taskID, {
         workspace_id: String(form.get("workspace_id") || ""), title: String(form.get("title") || ""), request: String(form.get("request") || ""),
         backend: String(form.get("backend") || ""), model_source: String(form.get("model_source") || "env"), model_id: String(form.get("model_id") || ""),
-        wire_model: String(form.get("wire_model") || ""), codex_account_id: String(form.get("codex_account_id") || ""),
-        agy_account_id: String(form.get("agy_account_id") || ""), reasoning_effort: String(form.get("reasoning_effort") || "medium"),
+        wire_model: String(form.get("wire_model") || ""),
+        ...runtimeAccountPayload(String(form.get("model_source") || "env"), form.get("account_choice")),
+        reasoning_effort: String(form.get("reasoning_effort") || "medium"),
         stream_idle_timeout_ms: Number(form.get("stream_idle_timeout_seconds") || 120) * 1000,
         stream_max_retries: Number(form.get("stream_max_retries") || 0),
         filesystem: String(form.get("filesystem") || "workspace-write"), approval: String(form.get("approval") || "never"), collaboration_mode: String(form.get("collaboration_mode") || "auto"),

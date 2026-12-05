@@ -1084,6 +1084,11 @@ func (s *Store) FinishTurn(ctx context.Context, item domain.Turn, from domain.Tu
 	return s.finishTurn(ctx, item, from, &session, supersede)
 }
 
+const runtimeAccountIdentityChangedSQL = `(frozen.account_mode<>configured.account_mode
+	OR frozen.codex_account_id<>configured.codex_account_id
+	OR frozen.agy_account_id<>configured.agy_account_id
+	OR (frozen.account_mode<>'' AND frozen.backend<>configured.backend))`
+
 func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session *domain.BackendSession, supersede bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1100,15 +1105,33 @@ func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.Tu
 	if err != nil {
 		return err
 	}
+	var accountChanged bool
+	if !from.Terminal() {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM turns t
+			JOIN runtime_config_snapshots frozen ON frozen.id=t.runtime_config_snapshot_id
+			JOIN task_agents a ON a.task_id=t.task_id AND a.agent_id=t.agent_id
+			JOIN runtime_config_snapshots configured ON configured.id=a.runtime_config_snapshot_id
+			WHERE t.id=? AND `+runtimeAccountIdentityChangedSQL+`)`, item.ID).Scan(&accountChanged); err != nil {
+			return err
+		}
+	}
+	if accountChanged || (session != nil && supersede) {
+		keepSessionID := ""
+		if !accountChanged && session != nil {
+			keepSessionID = session.ID
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE backend_sessions SET status='superseded'
+			WHERE task_id=? AND agent_id=? AND status='active' AND id<>?`, taskID, agentID, keepSessionID); err != nil {
+			return err
+		}
+	}
 	if session != nil {
 		if session.TaskID != taskID || session.AgentID != agentID || session.ID == "" || session.ID != item.BackendSessionID {
 			return fmt.Errorf("backend session does not belong to the turn")
 		}
-		if supersede {
-			if _, err := tx.ExecContext(ctx, `UPDATE backend_sessions SET status='superseded'
-				WHERE task_id=? AND agent_id=? AND status='active' AND id<>?`, taskID, agentID, session.ID); err != nil {
-				return err
-			}
+		if accountChanged {
+			session.Status = "superseded"
 		}
 		if err := upsertBackendSession(ctx, tx, *session, true); err != nil {
 			return err

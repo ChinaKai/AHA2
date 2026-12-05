@@ -50,6 +50,7 @@ type SessionHomeInput struct {
 	SessionID      string
 	CodexAccountID string
 	EnvGroupID     string
+	AccountMode    string
 }
 
 // SessionHomeFor resolves the session home for a backend.
@@ -58,6 +59,9 @@ type SessionHomeInput struct {
 func SessionHomeFor(input SessionHomeInput) (SessionHome, bool) {
 	switch input.Backend {
 	case "codex":
+		if input.EnvGroupID == domain.OfficialCodexEnvGroupID && input.AccountMode == domain.AccountModeWorkspace {
+			return SessionHome{}, false
+		}
 		return SessionHome{
 			Dir:     CodexSessionHomeDir(input.Workspace, input.WorkDir, input.SessionID, input.CodexAccountID),
 			EnvName: "CODEX_HOME",

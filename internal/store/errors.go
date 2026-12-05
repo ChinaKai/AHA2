@@ -3,6 +3,7 @@ package store
 import "errors"
 
 var ErrActiveTurn = errors.New("task already has an active turn")
+var ErrRuntimeConfigChanged = errors.New("agent runtime config changed concurrently")
 
 // ErrTaskNotRunnable rejects scheduling against a Task that was completed,
 // cancelled, or blocked concurrently with the claim. It is checked inside the

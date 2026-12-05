@@ -95,12 +95,15 @@ const AGENT = {...${JSON.stringify(AGENT)}, ...JSON.parse(sessionStorage.getItem
 const agy = sessionStorage.getItem("fixture.agyUnavailable")
   ? {status: "execution_failed", error: "Workspace 主机上的 agy 登录已失效，请刷新。"}
   : {status: "ready", version: "1.5.20", current_model_id: "current-id", model_ids: ["current-id", "selected-id"]};
+const claude = {status: "ready", auth_status: "logged_in", models: [{wire_model: "default", display_name: "Claude default"}]};
+const WORKSPACE = {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}, agy, claude}};
 const SKILLS = ${JSON.stringify(SKILLS)};
 const VAULT_SKILLS = ${JSON.stringify(VAULT_SKILLS)};
 const MCP = ${JSON.stringify(MCP)};
 const detail = () => ({
   task: {...TASK},
-  turns: [],
+  turns: sessionStorage.getItem("fixture.running")
+    ? [{id: "turn-running", task_id: TASK.id, agent_id: "main", sequence: 1, status: "running"}] : [],
   agents: [{...AGENT}],
   latest_round: null,
   hardware: [],
@@ -119,10 +122,10 @@ window.fetch = async (input, init = {}) => {
     return json({task: {...TASK, status: "draft"}});
   }
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project One", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"}], has_more: false});
-  if (path === "/api/v1/workspaces") return json({workspaces: [{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}, agy}}]});
+  if (path === "/api/v1/workspaces") return json({workspaces: [WORKSPACE]});
   if (path.endsWith("/detect")) {
     window.__detectCalls++;
-    return json({}, 500);
+    return json({workspace: WORKSPACE});
   }
   if (path === "/api/v1/skills") return json({skills: SKILLS});
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills: VAULT_SKILLS});
@@ -130,7 +133,8 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/models") return json({models: [{id: "model-1", display_name: "Stub model", provider_id: "provider-1", source: "provider", backend: "codex", wire_model: "stub", default_env_group_id: "env-1", created_at: new Date().toISOString(), updated_at: new Date().toISOString()}]});
   if (path === "/api/v1/providers") return json({providers: [{id: "provider-1", name: "Provider", auth_style: "none"}]});
   if (path === "/api/v1/env-groups") return json({env_groups: [{id: "env-1", name: "Env", provider_id: "provider-1", backend: "stub", revision: 1, environment: {}, secret_refs: {}}]});
-  if (path === "/api/v1/codex/accounts") return json({accounts: []});
+  if (path === "/api/v1/codex-accounts") return json({accounts: [{id: "codex-1", label: "Managed Codex", status: "ready", credential_configured: true, available_models: [{wire_model: "managed-model", display_name: "Managed model"}]}]});
+  if (path === "/api/v1/agy-accounts") return json({accounts: [{id: "agy-1", label: "Managed agy", email: "user@example.test", credential_configured: true}]});
   if (path.includes("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   if (path === "/api/v1/tasks/t-active" && method === "GET") return json(detail());
   if (path === "/api/v1/tasks/t-active/channel-routes" && method === "GET") return json({destinations: [], route: null, contacts: [], members: []});
@@ -288,7 +292,21 @@ try {
   await page.locator('[data-dialog="task"]').click();
   await page.fill('#task-form input[name="title"]', "Create agy Task");
   await page.fill('#task-form textarea[name="request"]', "Use the current CLI model");
+  const accountOptions = prefix => page.locator(`#${prefix}-account option`).evaluateAll(options => options.map(item => item.value));
+  assert.equal(await page.locator("#task-account").isVisible(), false);
+  await page.selectOption("#task-model-source", "official");
+  assert.deepEqual(await accountOptions("task"), ["workspace", "managed:codex-1"]);
+  assert.equal(await page.locator("#task-account").inputValue(), "workspace");
+  assert.equal(await page.locator("#task-wire-model").inputValue(), "default");
+  await page.selectOption("#task-account", "managed:codex-1");
+  assert.equal(await page.locator("#task-wire-model").inputValue(), "managed-model");
+  await page.selectOption("#task-backend", "claude");
+  await page.selectOption("#task-model-source", "claude_native");
+  await page.waitForFunction(() => document.querySelector("#task-claude-native-model")?.dataset.ready === "true");
+  assert.deepEqual(await accountOptions("task"), ["workspace"]);
+  assert.equal(await page.locator("#task-account-field a").count(), 0);
   await page.selectOption("#task-backend", "agy");
+  assert.deepEqual(await accountOptions("task"), ["workspace", "managed:agy-1"]);
   assert.equal(await page.locator("#task-effort").isVisible(), false);
   assert.equal(await page.locator("#task-effort").isDisabled(), true);
   assert.equal(await page.locator("#task-model-source").inputValue(), "agy_native");
@@ -300,7 +318,9 @@ try {
   assert.deepEqual(runtime(created), agyRuntime("default"));
   assert.equal("model_id" in created, false);
   assert.equal("reasoning_effort" in created, false);
-  assert.equal(await page.evaluate(() => window.__detectCalls), 0);
+  assert.equal(created.account_mode, "workspace");
+  assert.equal("agy_account_id" in created, false);
+  assert.equal(await page.evaluate(() => window.__detectCalls), 1);
 
   await page.evaluate(() => sessionStorage.setItem("fixture.agyUnavailable", "true"));
   await page.reload({waitUntil: "networkidle"});
@@ -315,8 +335,24 @@ try {
   await page.waitForFunction(() => window.__patches.length === 2);
   assert.deepEqual(runtime((await patches()).at(-1).body), agyRuntime("selected-id"));
   assert.equal(await page.evaluate(() => window.__detectCalls), 0);
+
+  await page.evaluate(() => sessionStorage.setItem("fixture.running", "true"));
+  await page.reload({waitUntil: "networkidle"});
+  if (await card.isVisible()) await card.click();
+  await openDialog();
+  assert.equal(await page.locator("#agent-config-account").isEnabled(), true);
+  await page.selectOption("#agent-config-backend", "codex");
+  await page.selectOption("#agent-config-model-source", "official");
+  await page.selectOption("#agent-config-account", "managed:codex-1");
+  await page.locator("#agent-config-form button.primary").click();
+  await page.waitForFunction(() => window.__patches.length === 2);
+  assert.equal((await patches()).at(-1).body.account_mode, "managed");
+  assert.equal((await patches()).at(-1).body.codex_account_id, "codex-1");
+  await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open);
+  await openDialog();
+  assert.equal(await page.locator("#agent-config-account").inputValue(), "managed:codex-1");
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");
-  console.log("task Agent config and agy Official create/edit/retention verified in the built Web bundle");
+  console.log("Task account choices, agy model retention and an active Turn account edit verified in Chromium");
 } finally {
   await browser?.close();
   server.close();

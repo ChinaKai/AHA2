@@ -30,6 +30,61 @@ func (runner *codexCommandRunner) Run(_ context.Context, command workspace.Comma
 	return workspace.Result{ExitCode: 0}, nil
 }
 
+type workspaceLoginCodexRunner struct {
+	codexCommandRunner
+	login workspace.Command
+	code  int
+}
+
+func (runner *workspaceLoginCodexRunner) Run(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	if len(command.Args) == 2 && command.Args[0] == "login" && command.Args[1] == "status" {
+		runner.login = command
+		return workspace.Result{ExitCode: runner.code, Stderr: "synthetic internal login detail"}, nil
+	}
+	return runner.codexCommandRunner.Run(ctx, command, onLine)
+}
+
+func TestCodexWorkspaceLoginUsesHostEnvironmentAndChecksAuth(t *testing.T) {
+	t.Parallel()
+	for _, exitCode := range []int{0, 1} {
+		t.Run(strconv.Itoa(exitCode), func(t *testing.T) {
+			runner := &workspaceLoginCodexRunner{code: exitCode}
+			request := Request{
+				Runner: runner, WorkDir: t.TempDir(), CodexWorkspaceLogin: true,
+				Environment: map[string]string{"CODEX_HOME": "managed-profile", "OPENAI_API_KEY": "synthetic", "OPENAI_BASE_URL": "https://provider.test"},
+				MCPServers: []MCPServer{
+					{Name: "aha2", Transport: "http", URL: "https://mcp.test/tools", Headers: map[string]string{"X-Auth": "synthetic-header"}},
+				},
+			}
+			result, err := (Codex{Binary: "codex-workspace"}).Execute(t.Context(), request, nil)
+			if runner.login.Executable != "codex-workspace" || runner.login.Dir != request.WorkDir {
+				t.Fatal("login probe did not use the Turn executable and working directory")
+			}
+			if exitCode != 0 {
+				if err != ErrWorkspaceLoginUnavailable || runner.command.Executable != "" {
+					t.Fatal("failed login exposed probe details or tried to start the Turn")
+				}
+				return
+			}
+			if err != nil || result.Reply != "done" {
+				t.Fatalf("CLI run did not succeed after login: %v", err)
+			}
+			for _, command := range []workspace.Command{runner.login, runner.command} {
+				for _, name := range []string{"CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL"} {
+					if _, exists := command.Env[name]; exists {
+						t.Errorf("workspace login passed an override for %s", name)
+					}
+				}
+			}
+			args := strings.Join(runner.command.Args, " ")
+			if !strings.Contains(args, "mcp_servers.aha2=") || !strings.Contains(args, "env_http_headers") ||
+				strings.Contains(args, "synthetic-header") || strings.Contains(args, " -m ") {
+				t.Fatal("workspace arguments exposed credentials or overrode the default model")
+			}
+		})
+	}
+}
+
 type codexUnphasedMessageRunner struct{}
 
 func (codexUnphasedMessageRunner) Run(_ context.Context, _ workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {

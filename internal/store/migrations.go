@@ -4434,7 +4434,34 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateAgyLocalUsage(ctx); err != nil {
 		return fmt.Errorf("apply schema v176 local agy quota: %w", err)
 	}
+	if err := s.migrateRuntimeAccountMode(ctx); err != nil {
+		return fmt.Errorf("apply schema v177 runtime account mode: %w", err)
+	}
 	return nil
+}
+
+func (s *Store) migrateRuntimeAccountMode(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=177)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		ALTER TABLE runtime_config_snapshots ADD COLUMN account_mode TEXT NOT NULL DEFAULT ''
+			CHECK(account_mode IN ('','workspace','managed'));
+		UPDATE runtime_config_snapshots SET account_mode=CASE
+			WHEN codex_account_id<>'' OR (env_group_id='env_agy_native' AND agy_account_id<>'') THEN 'managed'
+			WHEN env_group_id IN ('env_claude_native','env_agy_native') THEN 'workspace'
+			ELSE '' END;
+		INSERT INTO schema_migrations(version, applied_at) VALUES(177, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+	`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // migrateLegacyPetOptIn runs even when v159 is already recorded. Older
