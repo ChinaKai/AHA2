@@ -2,12 +2,31 @@ import {api} from "./api.js";
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {t} from "./i18n.js";
-import type {AgyAccount, AgyLocalLogin, AgyLogin, AgyUsage, AgyUsageWindow} from "./types.js";
+import type {AgyAccount, AgyLocalLogin, AgyLocalUsage, AgyLogin, AgyUsage, AgyUsageWindow} from "./types.js";
 
 const maxTokenBytes = 256 * 1024;
 
 type AgyUsageCheck = {email: string; pending: boolean; usage?: AgyUsage; error?: string};
 let usageCheck: AgyUsageCheck | undefined;
+
+export async function loadAgyAccounts(): Promise<{accounts: AgyAccount[]; local_login: AgyLocalLogin | null; local_usage: AgyLocalUsage | null}> {
+  const previousUsage = usageCheck?.usage;
+  const response = await api.agyAccounts();
+  const local = response.local_login;
+  const result = response.local_usage;
+  if (usageCheck && usageCheck.email !== local?.email) usageCheck = undefined;
+  if (local && result?.email === local.email) {
+    const usage = result.usage;
+    usageCheck ??= {email: local.email, pending: false};
+    if (!usageCheck.usage || Date.parse(usage.checked_at) >= Date.parse(usageCheck.usage.checked_at)) {
+      usageCheck.usage = usage;
+    }
+  } else if (usageCheck?.usage && usageCheck.usage === previousUsage) {
+    // An empty read started before a successful check may arrive after it.
+    usageCheck.usage = undefined;
+  }
+  return response;
+}
 
 function escapeHTML(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
@@ -41,27 +60,35 @@ function errorMessage(code: string): string {
   }
 }
 
-function renderUsageWindow(label: string, window: AgyUsageWindow | undefined): string {
-  let remaining = t("agyAccounts.usageUnknown");
-  if (window?.disabled) {
-    remaining = t("agyAccounts.usageDisabled");
-  } else if (window?.remaining_fraction != null) {
-    const percent = new Intl.NumberFormat(undefined, {style: "percent", maximumFractionDigits: 1}).format(window.remaining_fraction);
-    remaining = t("agyAccounts.usageRemaining", {percent});
-  }
+function renderUsageWindow(group: string, label: string, window: AgyUsageWindow | undefined): string {
+  const fraction = window?.remaining_fraction;
+  const value = typeof fraction === "number" && Number.isFinite(fraction)
+    ? Math.max(0, Math.min(100, fraction * 100)) : undefined;
+  const tone = window?.disabled || value === undefined ? "muted" : value <= 10 ? "bad" : value <= 30 ? "warn" : "good";
+  const status = window?.disabled ? t("agyAccounts.usageDisabled") : "";
+  const percent = value === undefined ? "" : new Intl.NumberFormat(undefined, {style: "percent", maximumFractionDigits: 1}).format(value / 100);
+  const remaining = percent ? t("agyAccounts.usageRemaining", {percent}) : "";
+  const description = [remaining, status].filter(Boolean).join(" · ") || t("agyAccounts.usageUnknown");
+  const accessibleLabel = value === undefined ? 'aria-hidden="true"' : `aria-label="${escapeHTML(`${group} ${label} · ${description}`)}"`;
   const reset = formatDateTime(window?.reset_time, "minute");
-  return `<div>${label} · ${escapeHTML(remaining)}${reset ? ` · ${escapeHTML(t("agyAccounts.usageReset", {time: reset}))}` : ""}</div>`;
+  return `<div class="codex-limit-row agy-usage-window ${tone}">
+    <span>${escapeHTML(label)}</span><progress max="100" value="${value ?? 0}" ${accessibleLabel}></progress>
+    <strong>${escapeHTML(description)}</strong>${reset ? `<small>${escapeHTML(t("agyAccounts.usageReset", {time: reset}))}</small>` : ""}
+  </div>`;
 }
 
 function renderUsageResult(check: AgyUsageCheck | undefined): string {
   const usage = check?.usage;
   const error = check?.error ? `<div class="detect-status bad">${escapeHTML(t(check.error))}</div>` : "";
   if (!usage) return error;
-  const groups = usage.groups.map(group => `<div>
-    <strong>${escapeHTML(group.name)}</strong>
-    ${renderUsageWindow(t("agyAccounts.usageWeekly"), group.weekly)}
-    ${renderUsageWindow(t("agyAccounts.usageFiveHours"), group["5h"])}
-  </div>`).join("");
+  const groups = ["Gemini Models", "Claude and GPT models"].map(name => {
+    const group = usage.groups.find(group => group.name === name);
+    return `<div>
+      <strong>${name}</strong>
+      ${renderUsageWindow(name, t("agyAccounts.usageWeekly"), group?.weekly)}
+      ${renderUsageWindow(name, t("agyAccounts.usageFiveHours"), group?.["5h"])}
+    </div>`;
+  }).join("");
   return `${error}<div class="agy-usage-groups">${groups}</div>
     <small>${escapeHTML(t("agyAccounts.usageChecked", {time: formatDateTime(usage.checked_at)}))}</small>`;
 }
@@ -76,6 +103,7 @@ function usageErrorKey(code: string): string {
     case "agy_usage_timeout": return "agyAccounts.usageTimeout";
     case "agy_usage_cancelled": return "agyAccounts.usageCancelled";
     case "agy_usage_invalid_output": return "agyAccounts.usageInvalidOutput";
+    case "agy_usage_store_failed": return "agyAccounts.usageStoreFailed";
     default: return "agyAccounts.usageFailed";
   }
 }

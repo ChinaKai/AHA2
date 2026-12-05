@@ -4431,6 +4431,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateAgyAccounts(ctx); err != nil {
 		return fmt.Errorf("apply schema v175 agy accounts: %w", err)
 	}
+	if err := s.migrateAgyLocalUsage(ctx); err != nil {
+		return fmt.Errorf("apply schema v176 local agy quota: %w", err)
+	}
 	return nil
 }
 

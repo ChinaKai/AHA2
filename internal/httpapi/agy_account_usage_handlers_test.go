@@ -7,12 +7,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agyaccount"
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const fakeLocalAgyToken = `{"token":{"access_token":"fixture-secret","refresh_token":"fixture-secret","token_type":"Bearer","expiry":"2099-01-01T10:00:00Z"},"auth_method":"consumer","id_token_email":"local@example.test"}`
@@ -37,10 +40,20 @@ fi
 	if err := os.WriteFile(binary, []byte(prefix+script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	manager := agyaccount.New(nil, nil, nil)
+	return openLocalAgyUsageHandler(t, binary), binary
+}
+
+func openLocalAgyUsageHandler(t *testing.T, binary string) *Server {
+	t.Helper()
+	db, err := store.Open(t.Context(), filepath.Join(filepath.Dir(binary), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	manager := agyaccount.New(db, nil, nil)
 	manager.SetAgyBinary(binary)
 	manager.SetLocalTokenReader(func() ([]byte, error) { return []byte(fakeLocalAgyToken), nil })
-	return &Server{agyAccounts: manager}, binary
+	return &Server{agyAccounts: manager, store: db}
 }
 
 func callLocalAgyUsage(ctx context.Context, server *Server, email string) *httptest.ResponseRecorder {
@@ -80,7 +93,7 @@ func TestAgyLocalUsageHandlerSuccessAndRateLimit(t *testing.T) {
 	assertLocalAgyUsageResponse(t, stale, http.StatusConflict, "agy_local_login_changed")
 	response := callLocalAgyUsage(t.Context(), server, "local@example.test")
 	assertLocalAgyUsageResponse(t, response, http.StatusOK, "")
-	var payload struct{ Usage agyaccount.Usage }
+	var payload struct{ Usage domain.AgyUsage }
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +110,63 @@ func TestAgyLocalUsageHandlerSuccessAndRateLimit(t *testing.T) {
 	assertLocalAgyUsageResponse(t, limited, http.StatusTooManyRequests, "agy_usage_busy")
 	if runs, err := os.ReadFile(binary + ".runs"); err != nil || string(runs) != "run\n" {
 		t.Fatal("expected exactly one CLI call")
+	}
+}
+
+func readLocalAgyUsage(t *testing.T, server *Server) *domain.AgyLocalUsage {
+	t.Helper()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/agy-accounts", nil)
+	response := httptest.NewRecorder()
+	server.listAgyAccounts(response, request)
+	assertLocalAgyUsageResponse(t, response, http.StatusOK, "")
+	var body struct {
+		LocalUsage *domain.AgyLocalUsage `json:"local_usage"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	return body.LocalUsage
+}
+
+func TestAgyLocalUsagePersistsAcrossRestartAndFailures(t *testing.T) {
+	server, binary := fakeLocalAgyUsageHandler(t, "printf 'run\\n' >> \"$0.runs\"\n"+fakeAgyUsageOutput)
+	if got := readLocalAgyUsage(t, server); got != nil {
+		t.Fatal("initial GET returned quota without a successful check")
+	}
+	response := callLocalAgyUsage(t.Context(), server, "LOCAL@example.test")
+	assertLocalAgyUsageResponse(t, response, http.StatusOK, "")
+	want := &domain.AgyLocalUsage{Email: "local@example.test"}
+	var body struct{ Usage domain.AgyUsage }
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	want.Usage = body.Usage
+	if err := server.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server = openLocalAgyUsageHandler(t, binary)
+	if got := readLocalAgyUsage(t, server); !reflect.DeepEqual(got, want) {
+		t.Fatal("reopened GET did not return the last successful quota result")
+	}
+	otherToken := strings.Replace(fakeLocalAgyToken, want.Email, "other@example.test", 1)
+	server.agyAccounts.SetLocalTokenReader(func() ([]byte, error) { return []byte(otherToken), nil })
+	if got := readLocalAgyUsage(t, server); got != nil {
+		t.Fatal("GET returned quota for another email")
+	}
+	server.agyAccounts.SetLocalTokenReader(func() ([]byte, error) { return nil, agyaccount.ErrLocalUnavailable })
+	if got := readLocalAgyUsage(t, server); got != nil {
+		t.Fatal("GET returned quota without a local login")
+	}
+	if runs, err := os.ReadFile(binary + ".runs"); err != nil || string(runs) != "run\n" {
+		t.Fatal("GET ran the CLI")
+	}
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf 'fixture-secret' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	server.agyAccounts.SetLocalTokenReader(func() ([]byte, error) { return []byte(fakeLocalAgyToken), nil })
+	assertLocalAgyUsageResponse(t, callLocalAgyUsage(t.Context(), server, want.Email), http.StatusBadGateway, "agy_usage_failed")
+	if got := readLocalAgyUsage(t, server); !reflect.DeepEqual(got, want) {
+		t.Fatal("failed check replaced the last successful quota result")
 	}
 }
 

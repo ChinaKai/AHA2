@@ -538,6 +538,11 @@ export interface AgyUsage {
   checked_at: string;
 }
 
+export interface AgyLocalUsage {
+  email: string;
+  usage: AgyUsage;
+}
+
 export interface AgyImportResult {
   created: AgyAccount[];
   updated: AgyAccount[];

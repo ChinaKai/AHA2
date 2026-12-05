@@ -409,6 +409,28 @@ type AgyAccount struct {
 	LastUsedAt           time.Time `json:"last_used_at,omitzero"`
 }
 
+type AgyLocalUsage struct {
+	Email string   `json:"email"`
+	Usage AgyUsage `json:"usage"`
+}
+
+type AgyUsage struct {
+	Groups    []AgyUsageGroup `json:"groups"`
+	CheckedAt time.Time       `json:"checked_at"`
+}
+
+type AgyUsageGroup struct {
+	Name   string          `json:"name"`
+	Weekly *AgyUsageWindow `json:"weekly,omitempty"`
+	FiveH  *AgyUsageWindow `json:"5h,omitempty"`
+}
+
+type AgyUsageWindow struct {
+	RemainingFraction *float64   `json:"remaining_fraction,omitempty"`
+	ResetTime         *time.Time `json:"reset_time,omitempty"`
+	Disabled          bool       `json:"disabled"`
+}
+
 type CodexAccount struct {
 	ID                   string             `json:"id"`
 	Label                string             `json:"label"`

@@ -21,8 +21,14 @@ func (s *Server) listAgyAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "list_agy_accounts_failed")
 		return
 	}
+	login := s.agyAccounts.LocalLogin(items)
+	usage, err := s.agyAccounts.LocalUsage(r.Context(), login)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "agy_usage_store_failed")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "accounts": items, "local_login": s.agyAccounts.LocalLogin(items),
+		"ok": true, "accounts": items, "local_login": login, "local_usage": usage,
 	})
 }
 
@@ -58,6 +64,8 @@ func (s *Server) checkLocalAgyUsage(w http.ResponseWriter, r *http.Request) {
 		writeErrorDetail(w, http.StatusRequestTimeout, "agy_usage_cancelled", "The agy quota check was cancelled.")
 	case errors.Is(err, agyaccount.ErrUsageOutput):
 		writeErrorDetail(w, http.StatusBadGateway, "agy_usage_invalid_output", agyaccount.ErrUsageOutput.Error())
+	case errors.Is(err, agyaccount.ErrAccountStore):
+		writeErrorDetail(w, http.StatusInternalServerError, "agy_usage_store_failed", "The agy quota result could not be saved.")
 	default:
 		writeErrorDetail(w, http.StatusBadGateway, "agy_usage_failed", agyaccount.ErrUsageFailed.Error())
 	}

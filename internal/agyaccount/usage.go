@@ -2,6 +2,7 @@ package agyaccount
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -56,41 +57,38 @@ func (m *Manager) localEmail() (string, error) {
 	return identity.email, err
 }
 
-type Usage struct {
-	Groups    []UsageGroup `json:"groups"`
-	CheckedAt time.Time    `json:"checked_at"`
+func (m *Manager) LocalUsage(ctx context.Context, login *LocalLogin) (*domain.AgyLocalUsage, error) {
+	if login == nil {
+		return nil, nil
+	}
+	result, err := m.store.AgyLocalUsage(ctx, login.Email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, ErrAccountStore
+	}
+	return &result, nil
 }
 
-type UsageGroup struct {
-	Name   string       `json:"name"`
-	Weekly *UsageWindow `json:"weekly,omitempty"`
-	FiveH  *UsageWindow `json:"5h,omitempty"`
-}
-
-type UsageWindow struct {
-	RemainingFraction *float64   `json:"remaining_fraction,omitempty"`
-	ResetTime         *time.Time `json:"reset_time,omitempty"`
-	Disabled          bool       `json:"disabled"`
-}
-
-func (m *Manager) CheckLocalUsage(ctx context.Context, expectedEmail string) (Usage, error) {
+func (m *Manager) CheckLocalUsage(ctx context.Context, expectedEmail string) (domain.AgyUsage, error) {
 	if !m.usageMu.TryLock() {
-		return Usage{}, ErrUsageBusy
+		return domain.AgyUsage{}, ErrUsageBusy
 	}
 	defer m.usageMu.Unlock()
 	if time.Since(m.lastUsageStarted) < usageInterval {
-		return Usage{}, ErrUsageBusy
+		return domain.AgyUsage{}, ErrUsageBusy
 	}
 
 	email, err := m.localEmail()
 	if err != nil {
-		return Usage{}, err
+		return domain.AgyUsage{}, err
 	}
 	if normalizeEmail(expectedEmail) != email {
-		return Usage{}, ErrLocalLoginChanged
+		return domain.AgyUsage{}, ErrLocalLoginChanged
 	}
 	if err := ctx.Err(); err != nil {
-		return Usage{}, err
+		return domain.AgyUsage{}, err
 	}
 
 	binary := strings.TrimSpace(m.agyBinary)
@@ -107,27 +105,34 @@ func (m *Manager) CheckLocalUsage(ctx context.Context, expectedEmail string) (Us
 	}, nil)
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return Usage{}, err
+		return domain.AgyUsage{}, err
 	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
-		return Usage{}, ErrUsageUnavailable
+		return domain.AgyUsage{}, ErrUsageUnavailable
 	case err != nil, result.ExitCode != 0:
-		return Usage{}, ErrUsageFailed
+		return domain.AgyUsage{}, ErrUsageFailed
 	case len(result.Stdout) >= usageOutputLimit:
-		return Usage{}, ErrUsageOutput
+		return domain.AgyUsage{}, ErrUsageOutput
 	}
 	groups, err := parseUsage(result.Stdout)
 	if err != nil {
-		return Usage{}, err
+		return domain.AgyUsage{}, err
 	}
 	// A login can be replaced while the CLI is running. Never show its result
 	// on a card whose email differs from the server's current login.
 	if current, err := m.localEmail(); err != nil || current != email {
-		return Usage{}, ErrLocalLoginChanged
+		return domain.AgyUsage{}, ErrLocalLoginChanged
 	}
-	return Usage{Groups: groups, CheckedAt: time.Now().UTC()}, nil
+	usage := domain.AgyUsage{Groups: groups, CheckedAt: time.Now().UTC()}
+	if err := m.store.SaveAgyLocalUsage(ctx, domain.AgyLocalUsage{Email: email, Usage: usage}); err != nil {
+		if ctx.Err() != nil {
+			return domain.AgyUsage{}, ctx.Err()
+		}
+		return domain.AgyUsage{}, ErrAccountStore
+	}
+	return usage, nil
 }
 
-func parseUsage(stdout string) ([]UsageGroup, error) {
+func parseUsage(stdout string) ([]domain.AgyUsageGroup, error) {
 	var envelope struct {
 		Status  string `json:"status"`
 		Command struct {
@@ -136,7 +141,7 @@ func parseUsage(stdout string) ([]UsageGroup, error) {
 				Groups []struct {
 					Buckets []struct {
 						ID string `json:"id"`
-						UsageWindow
+						domain.AgyUsageWindow
 					} `json:"buckets"`
 				} `json:"groups"`
 			} `json:"data"`
@@ -149,11 +154,11 @@ func parseUsage(stdout string) ([]UsageGroup, error) {
 
 	// Only these quota bucket IDs and typed values reach the API. CLI summary
 	// text, group labels, errors and all other fields are untrusted output.
-	gemini := UsageGroup{Name: "Gemini Models"}
-	thirdParty := UsageGroup{Name: "Claude and GPT models"}
+	gemini := domain.AgyUsageGroup{Name: "Gemini Models"}
+	thirdParty := domain.AgyUsageGroup{Name: "Claude and GPT models"}
 	for _, group := range envelope.Command.Data.Groups {
 		for _, bucket := range group.Buckets {
-			var window **UsageWindow
+			var window **domain.AgyUsageWindow
 			switch bucket.ID {
 			case "gemini-weekly":
 				window = &gemini.Weekly
@@ -166,7 +171,7 @@ func parseUsage(stdout string) ([]UsageGroup, error) {
 			default:
 				continue
 			}
-			value := bucket.UsageWindow
+			value := bucket.AgyUsageWindow
 			if fraction := value.RemainingFraction; *window != nil || (fraction != nil && (*fraction < 0 || *fraction > 1)) {
 				return nil, ErrUsageOutput
 			}
@@ -176,8 +181,8 @@ func parseUsage(stdout string) ([]UsageGroup, error) {
 			*window = &value
 		}
 	}
-	var groups []UsageGroup
-	for _, group := range []UsageGroup{gemini, thirdParty} {
+	var groups []domain.AgyUsageGroup
+	for _, group := range []domain.AgyUsageGroup{gemini, thirdParty} {
 		if group.Weekly != nil || group.FiveH != nil {
 			groups = append(groups, group)
 		}

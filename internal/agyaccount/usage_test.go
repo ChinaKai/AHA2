@@ -31,9 +31,9 @@ func TestParseAgyUsage(t *testing.T) {
 	}
 	reset := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	empty, full := 0.0, 1.0
-	want := []UsageGroup{
-		{Name: "Gemini Models", Weekly: &UsageWindow{ResetTime: &reset}, FiveH: &UsageWindow{RemainingFraction: &full}},
-		{Name: "Claude and GPT models", Weekly: &UsageWindow{RemainingFraction: &empty, ResetTime: &reset}, FiveH: &UsageWindow{Disabled: true}},
+	want := []domain.AgyUsageGroup{
+		{Name: "Gemini Models", Weekly: &domain.AgyUsageWindow{ResetTime: &reset}, FiveH: &domain.AgyUsageWindow{RemainingFraction: &full}},
+		{Name: "Claude and GPT models", Weekly: &domain.AgyUsageWindow{RemainingFraction: &empty, ResetTime: &reset}, FiveH: &domain.AgyUsageWindow{Disabled: true}},
 	}
 	if !reflect.DeepEqual(groups, want) {
 		t.Fatalf("parsed quota = %#v, want %#v", groups, want)

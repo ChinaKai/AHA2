@@ -1,4 +1,4 @@
-import {bindAgyAccounts, renderAgyAccounts} from "./agy_accounts.js";
+import {bindAgyAccounts, loadAgyAccounts, renderAgyAccounts} from "./agy_accounts.js";
 import {api, setAPIRequestObserver, workspaceViewerEndpoints} from "./api.js";
 import type {APIRequestSample} from "./api.js";
 import {COMMAND_PALETTE_COMPOSITION_GUARD_MS, COMMAND_PALETTE_DEBOUNCE_MS, buildCommandSections, createDebouncer, flattenCommandSections, isPaletteShortcut, isPetWorkbenchShortcut, paletteKeyAction, petWorkbenchShortcutLabel, readRecentTaskIDs, rememberRecentTaskID, runPaletteSelection} from "./command_palette.js";
@@ -3071,7 +3071,7 @@ async function ensureViewData(view: View, force = false): Promise<void> {
     jobs.push(loadResource("accounts", force, async () => { state.codexAccounts = (await api.codexAccounts()).accounts || []; }));
   }
   if (view === "models" || view === "tasks") jobs.push(loadResource("agy-accounts", force, async () => {
-    const result = await api.agyAccounts();
+    const result = await loadAgyAccounts();
     state.agyAccounts = result.accounts;
     state.agyLocalLogin = result.local_login ?? null;
   }));

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
-import {bindAgyAccounts, renderAgyAccounts} from "../build/agy_accounts.js";
+import {bindAgyAccounts, loadAgyAccounts, renderAgyAccounts} from "../build/agy_accounts.js";
 
 const moduleURL = new URL("../build/agy_accounts.js", import.meta.url);
 const source = await readFile(moduleURL, "utf8");
@@ -57,6 +57,32 @@ test("the local login comes first and an unimported login stays out of the catal
   assert.doesNotMatch(renderAgyAccounts([other]), /id="check-local-agy-usage"/);
 });
 
+test("the initial quota from GET renders four progress bars only for the current login", async t => {
+  applyLocale("zh-CN");
+  t.after(() => renderAgyAccounts([]));
+  const local = {email: account.email, account_id: account.id};
+  const saved = {email: local.email, usage: {
+    checked_at: "2026-12-06T12:30:00Z",
+    groups: [{name: "Gemini Models", weekly: {remaining_fraction: 0.25, reset_time: "2026-12-07T00:00:00Z"}, "5h": {disabled: true}}],
+  }};
+  const calls = [];
+  let login = local;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push([path, options?.method || "GET"]);
+    return Response.json({accounts: [account], local_login: login, local_usage: saved});
+  });
+  const result = await loadAgyAccounts();
+  const html = renderAgyAccounts(result.accounts, result.local_login);
+  assert.deepEqual(calls, [["/api/v1/agy-accounts", "GET"]]);
+  assert.equal(html.match(/<progress /g)?.length, 4);
+  assert.match(html, /Gemini Models[\s\S]*agy-usage-window warn[\s\S]*value="25"[\s\S]*剩余 25%[\s\S]*重置[\s\S]*未启用/);
+  assert.match(html, /Claude and GPT models[\s\S]*无额度数据[\s\S]*上次检测/);
+
+  login = {email: "different@example.test"};
+  const other = await loadAgyAccounts();
+  assert.doesNotMatch(renderAgyAccounts(other.accounts, other.local_login), /<progress |上次检测/);
+});
+
 test("quota runs only on click and shows the last result and a retry error", async t => {
   applyLocale("zh-CN");
   const button = element({dataset: {email: account.email}});
@@ -65,7 +91,9 @@ test("quota runs only on click and shows the last result and a retry error", asy
   t.after(() => { dom.restore(); renderAgyAccounts([]); });
   let calls = 0;
   let respond;
+  let respondToRead;
   t.mock.method(globalThis, "fetch", (path, options) => {
+    if (path === "/api/v1/agy-accounts") return new Promise(resolve => { respondToRead = resolve; });
     assert.equal(path, "/api/v1/agy-accounts/local-usage");
     assert.equal(options.method, "POST");
     assert.deepEqual(JSON.parse(options.body), {email: account.email});
@@ -77,6 +105,7 @@ test("quota runs only on click and shows the last result and a retry error", asy
   renderAgyAccounts([account], local);
   bindAgyAccounts({changed: async () => assert.fail("quota check must not refresh the models page"), setMessage: () => assert.fail("quota status stays on the card")});
   assert.equal(calls, 0);
+  const earlierRead = loadAgyAccounts();
   const first = button.click();
   assert.equal(button.disabled, true);
   await button.click();
@@ -93,6 +122,8 @@ test("quota runs only on click and shows the last result and a retry error", asy
   assert.match(result.innerHTML, /Gemini Models[\s\S]*剩余 75%[\s\S]*重置[\s\S]*未启用/);
   assert.match(result.innerHTML, /Claude and GPT models[\s\S]*剩余 0%[\s\S]*无额度数据/);
   assert.match(result.innerHTML, /上次检测/);
+  respondToRead(Response.json({accounts: [account], local_login: local, local_usage: null}));
+  await earlierRead;
   assert.match(renderAgyAccounts([account], local), /上次检测/);
 
   const retry = button.click();

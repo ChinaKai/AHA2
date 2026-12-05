@@ -86,6 +86,7 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	call(http.MethodPost, "/import-local", csrf, "", http.StatusConflict)
 	call(http.MethodPost, "/local-usage", "", `{"email":"test@example.test"}`, http.StatusForbidden)
 	call(http.MethodPost, "/local-usage", csrf, `{"email":"test@example.test"}`, http.StatusConflict)
+	call(http.MethodPost, "/local-usage", csrf, strings.Repeat(" ", 4096)+`{"email":"test@example.test"}`, http.StatusBadRequest)
 	call(http.MethodPost, "/import-json", csrf, token, http.StatusBadRequest)
 	call(http.MethodPost, "/import-json", csrf, "[{", http.StatusBadRequest)
 	call(http.MethodPost, "/import-json", csrf, body+strings.Repeat(" ", agyaccount.MaxCockpitBytes), http.StatusRequestEntityTooLarge)

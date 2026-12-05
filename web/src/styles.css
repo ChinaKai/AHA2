@@ -477,7 +477,7 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .agy-account-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .agy-usage-result { grid-column: 1 / -1; font-size: 12px; }
 .agy-usage-result:empty { display: none; }
-.agy-usage-groups { display: flex; gap: 8px 18px; flex-wrap: wrap; margin-bottom: 6px; }
+.agy-usage-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px 18px; margin-bottom: 6px; }
 .agy-usage-result small { color: var(--muted); }
 .agy-account-help { margin: 10px 14px; }
 .codex-account-panel { min-width: 0; }
@@ -493,6 +493,10 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .codex-limit-row strong { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .codex-limit-row small { grid-column: 2 / -1; justify-self: end; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .codex-limit-row.empty { grid-template-columns: auto 1fr; color: var(--muted); }
+.codex-limit-row.agy-usage-window { grid-template-columns: auto minmax(20px, 1fr) minmax(0, auto); margin-left: 0; }
+.agy-usage-window strong, .agy-usage-window small { white-space: normal; overflow-wrap: anywhere; }
+.agy-usage-window small { grid-column: 1 / -1; }
+.agy-usage-window.muted progress { accent-color: var(--muted); }
 .codex-account-error { margin: 7px 0 0 32px; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
 .codex-auth-link { display: grid; grid-template-columns: minmax(0,1fr) 36px; align-items: start; gap: 8px; }
 .proxy-toggle { display: flex; align-items: center; gap: 8px; }
