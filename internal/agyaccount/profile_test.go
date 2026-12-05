@@ -18,10 +18,7 @@ func TestAgyProfileRefreshAndIdentity(t *testing.T) {
 	manager, _ := testManager(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	account, err := manager.Import(t.Context(), []byte(syntheticToken), "test")
-	if err != nil {
-		t.Fatal(err)
-	}
+	account := seedAccount(t, manager)
 	unlock, err := manager.LockAccount(t.Context(), account.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +38,7 @@ func TestAgyProfileRefreshAndIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			target := filepath.Join(profile.Dir, tokenDirectory, tokenFilename)
+			target := filepath.Join(profile.Dir, "antigravity-cli", "antigravity-oauth-token")
 			if !strings.HasPrefix(profile.Dir, home+string(os.PathSeparator)) {
 				t.Fatal("profile escaped the host fixture")
 			}

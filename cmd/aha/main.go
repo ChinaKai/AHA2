@@ -492,7 +492,9 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		logger.Warn("owner registration is open", "setup_token_file", options.setupTokenFile)
 	}
 	authService := auth.NewService(database, options.setupToken, 14*24*time.Hour)
-	agyAccounts := agyaccount.New(database, secretStore)
+	agyAccounts := agyaccount.New(database, secretStore, func(ctx context.Context, seed string) (string, error) {
+		return workspace.BootstrapAgyCredential(ctx, options.agyBinary, seed, agyaccount.MaxTokenBytes)
+	})
 	if err := agyAccounts.Reconcile(ctx); err != nil {
 		logger.Warn("could not finish agy account storage reconciliation")
 	}

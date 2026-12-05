@@ -4,13 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"io"
-	"os"
-	"path/filepath"
-	"runtime"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
@@ -20,14 +14,13 @@ import (
 var (
 	ErrAccountUnavailable = errors.New("agy account is missing or its credential is unavailable")
 	ErrAccountStore       = errors.New("agy account storage operation failed")
-	ErrLocalUnsupported   = errors.New("local agy login import requires an AHA server on Linux or macOS")
-	ErrLocalRead          = errors.New("could not read the AHA server's local agy token file")
 )
 
 type Manager struct {
-	store   *store.Store
-	secrets *secrets.FileStore
-	mu      sync.Mutex // serializes changes to the catalog and their associated secret writes
+	store     *store.Store
+	secrets   *secrets.FileStore
+	bootstrap func(context.Context, string) (string, error)
+	mu        sync.Mutex // serializes changes to the catalog and their associated secret writes
 
 	lockMu sync.Mutex
 	locks  map[string]*accountLock
@@ -38,8 +31,8 @@ type accountLock struct {
 	refs int
 }
 
-func New(database *store.Store, secrets *secrets.FileStore) *Manager {
-	return &Manager{store: database, secrets: secrets, locks: make(map[string]*accountLock)}
+func New(database *store.Store, secrets *secrets.FileStore, bootstrap func(context.Context, string) (string, error)) *Manager {
+	return &Manager{store: database, secrets: secrets, bootstrap: bootstrap, locks: make(map[string]*accountLock)}
 }
 
 // LockAccount holds exclusive access through profile preparation, execution and
@@ -108,6 +101,8 @@ func (m *Manager) List(ctx context.Context) ([]domain.AgyAccount, error) {
 }
 
 func (m *Manager) Select(ctx context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	_, _, err := m.accountCredential(ctx, id)
 	return err
 }
@@ -125,88 +120,6 @@ func (m *Manager) accountCredential(ctx context.Context, id string) (domain.AgyA
 		return domain.AgyAccount{}, "", ErrAccountUnavailable
 	}
 	return item, credential, nil
-}
-
-func LocalImportSupported() bool {
-	return runtime.GOOS == "linux" || runtime.GOOS == "darwin"
-}
-
-func (m *Manager) ImportLocal(ctx context.Context) (domain.AgyAccount, error) {
-	if !LocalImportSupported() {
-		return domain.AgyAccount{}, ErrLocalUnsupported
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return domain.AgyAccount{}, ErrLocalRead
-	}
-	data, err := readTokenFile(filepath.Join(home, ".gemini", tokenDirectory, tokenFilename))
-	if err != nil {
-		return domain.AgyAccount{}, err
-	}
-	return m.Import(ctx, data, "")
-}
-
-func readTokenFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, ErrLocalRead
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, ErrLocalRead
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, MaxTokenBytes+1))
-	if err != nil {
-		return nil, ErrLocalRead
-	}
-	return data, nil
-}
-
-func (m *Manager) Import(ctx context.Context, data []byte, label string) (domain.AgyAccount, error) {
-	identity, err := parseToken(data)
-	if err != nil {
-		return domain.AgyAccount{}, err
-	}
-	label = strings.TrimSpace(label)
-	if label == "" {
-		label = identity.email
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	items, err := m.store.ListAgyAccounts(ctx)
-	if err != nil {
-		return domain.AgyAccount{}, ErrAccountStore
-	}
-	for _, item := range items {
-		if item.Email != identity.email || item.DeletionPending {
-			continue
-		}
-		value, ok := m.secrets.AgyCredential(item.CredentialRef)
-		if !ok {
-			continue
-		}
-		if existing, err := parseToken([]byte(value)); err == nil && existing == identity {
-			// Re-importing an older export must preserve the working credential.
-			item.CredentialConfigured = true
-			return item, nil
-		}
-	}
-	now := time.Now().UTC()
-	item := domain.AgyAccount{
-		ID: domain.NewID("agy-account"), Label: label, Email: identity.email,
-		CredentialConfigured: true, CreatedAt: now, UpdatedAt: now,
-	}
-	item.CredentialRef = "agy-account/" + item.ID + "/token"
-	if err := m.secrets.PutAgyCredential(item.CredentialRef, string(data)); err != nil {
-		return domain.AgyAccount{}, ErrAccountStore
-	}
-	if err := m.store.InsertAgyAccount(context.WithoutCancel(ctx), item); err != nil {
-		// Reconcile also removes orphaned secrets if the process was interrupted.
-		_ = m.secrets.DeleteAgyCredential(item.CredentialRef)
-		return domain.AgyAccount{}, ErrAccountStore
-	}
-	return item, nil
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {

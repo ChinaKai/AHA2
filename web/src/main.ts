@@ -1,4 +1,4 @@
-import {bindAgyAccounts, renderAgyAccounts} from "./agy_accounts.js";
+import {bindAgyAccounts, renderAgyAccounts, type AgyImportFeedback} from "./agy_accounts.js";
 import {api, setAPIRequestObserver, workspaceViewerEndpoints} from "./api.js";
 import type {APIRequestSample} from "./api.js";
 import {COMMAND_PALETTE_COMPOSITION_GUARD_MS, COMMAND_PALETTE_DEBOUNCE_MS, buildCommandSections, createDebouncer, flattenCommandSections, isPaletteShortcut, isPetWorkbenchShortcut, paletteKeyAction, petWorkbenchShortcutLabel, readRecentTaskIDs, rememberRecentTaskID, runPaletteSelection} from "./command_palette.js";
@@ -174,7 +174,7 @@ interface State extends ModelHealthState {
   envGroups: EnvGroup[];
   codexAccounts: CodexAccount[];
   agyAccounts: AgyAccount[];
-  agyLocalImport: boolean | null;
+  agyImportFeedback: AgyImportFeedback | null;
   models: Model[];
   modelPage: number;
   modelSearch: string;
@@ -742,7 +742,7 @@ const state: State = {
   envGroups: [],
   codexAccounts: [],
   agyAccounts: [],
-  agyLocalImport: null,
+  agyImportFeedback: null,
   models: [],
   modelPage: 1,
   modelSearch: "",
@@ -3072,7 +3072,6 @@ async function ensureViewData(view: View, force = false): Promise<void> {
   if (view === "models" || view === "tasks") jobs.push(loadResource("agy-accounts", force, async () => {
     const result = await api.agyAccounts();
     state.agyAccounts = result.accounts;
-    state.agyLocalImport = result.local_import_supported;
   }));
   if (view === "models") jobs.push(loadResource("env", force, async () => { state.envGroups = (await api.envGroups()).env_groups || []; }));
   if (view === "resources") {
@@ -4720,7 +4719,7 @@ function modelsView(): string {
     <div class="provider-layout">
       <div class="provider-sidebar">
         ${renderCodexAccounts(codexPage.items, paginationHTML("codex-accounts", codexPage))}
-        ${renderAgyAccounts(state.agyAccounts, state.agyLocalImport)}
+        ${renderAgyAccounts(state.agyAccounts, state.agyImportFeedback)}
         <section class="panel"><div class="panel-head"><strong>${t("models.providers")}</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
       </div>
       <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"></div><div id="model-results">${modelResultsHTML()}</div></section>
@@ -7969,6 +7968,10 @@ function bindCommon(): void {
   if (state.view === "models") void prepareModelAddDialog();
   if (state.view === "models") bindAgyAccounts({
     changed: async () => { await ensureViewData("models", true); render(); },
+    setImportFeedback: feedback => {
+      state.agyImportFeedback = feedback;
+      if (state.view === "models") render();
+    },
     setMessage,
   });
   if (state.view === "models") bindCodexAccounts({

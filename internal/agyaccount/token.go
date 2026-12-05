@@ -1,24 +1,23 @@
 package agyaccount
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/mail"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const MaxTokenBytes = 128 << 10
-const tokenDirectory = "antigravity-cli"
-const tokenFilename = "antigravity-oauth-token"
 
 var ErrInvalidToken = errors.New("invalid agy token JSON")
+var errTokenIdentity = fmt.Errorf("%w: id_token_email must be an email address", ErrInvalidToken)
 
 type tokenIdentity struct {
-	email   string
-	refresh [sha256.Size]byte
+	email  string
+	expiry time.Time
 }
 
 func parseToken(data []byte) (tokenIdentity, error) {
@@ -38,28 +37,34 @@ func parseToken(data []byte) (tokenIdentity, error) {
 		if err != nil {
 			return identity, err
 		}
-		switch field {
-		case "refresh_token":
-			identity.refresh = sha256.Sum256([]byte(value))
-		case "expiry":
-			if _, err := time.Parse(time.RFC3339Nano, value); err != nil {
+		if field == "expiry" {
+			expiry, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
 				return identity, fmt.Errorf("%w: token.expiry must be an RFC 3339 timestamp", ErrInvalidToken)
 			}
+			identity.expiry = expiry
 		}
 	}
 	if _, err := requiredString(root, "auth_method", "auth_method"); err != nil {
 		return identity, err
 	}
-	email, err := requiredString(root, "id_token_email", "id_token_email")
-	if err != nil {
-		return identity, err
+	email, _ := requiredString(root, "id_token_email", "id_token_email")
+	identity.email = normalizeEmail(email)
+	if identity.email == "" {
+		return identity, errTokenIdentity
+	}
+	return identity, nil
+}
+
+func normalizeEmail(email string) string {
+	if len(email) > 254 || strings.IndexFunc(email, unicode.IsControl) >= 0 {
+		return ""
 	}
 	address, err := mail.ParseAddress(email)
-	if err != nil || address.Address != email || len(email) > 254 {
-		return identity, fmt.Errorf("%w: id_token_email must be an email address", ErrInvalidToken)
+	if err != nil || address.Address != email {
+		return ""
 	}
-	identity.email = strings.ToLower(email)
-	return identity, nil
+	return strings.ToLower(email)
 }
 
 func requiredString(object map[string]json.RawMessage, key, path string) (string, error) {

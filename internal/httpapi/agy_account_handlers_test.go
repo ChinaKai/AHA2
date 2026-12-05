@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/auth"
-	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -32,13 +32,13 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager := agyaccount.New(db, secretStore)
+	const token = `{"token":{"access_token":"fixture-access-marker","refresh_token":"fixture-refresh-marker","token_type":"Bearer","expiry":"2099-01-01T10:00:00Z"},"auth_method":"consumer","id_token_email":"test@example.test"}`
+	manager := agyaccount.New(db, secretStore, func(context.Context, string) (string, error) { return token, nil })
 	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), AgyAccounts: manager}).Handler())
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, Timeout: 3 * time.Second}
 	const prefix = "/api/v1/agy-accounts"
-	const token = `{"token":{"access_token":"fixture-access-marker","refresh_token":"fixture-refresh-marker","token_type":"Bearer","expiry":"2026-12-04T10:00:00Z"},"auth_method":"oauth-personal","id_token_email":"test@example.test"}`
 
 	call := func(method, endpoint, csrf, body string, status int) []byte {
 		t.Helper()
@@ -68,41 +68,41 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 		}
 		return data
 	}
-	body, err := json.Marshal(map[string]string{"json": token, "label": "Synthetic"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	const body = `[{"email":"TEST@example.test","refresh_token":"fixture-refresh-marker"},{"email":"bad","refresh_token":"fixture-refresh-marker"}]`
 	call(http.MethodGet, "", "", "", http.StatusUnauthorized)
 	csrf := registerOwner(t, client, server.URL)
-	call(http.MethodPost, "/import-json", "", string(body), http.StatusForbidden)
-	malformed, err := json.Marshal(map[string]string{"json": strings.ReplaceAll(token, `"Bearer"`, `{}`)})
-	if err != nil {
-		t.Fatal(err)
+	call(http.MethodPost, "/import-json", "", body, http.StatusForbidden)
+	call(http.MethodPost, "/import-local", csrf, "", http.StatusNotFound)
+	call(http.MethodPost, "/import-json", csrf, token, http.StatusBadRequest)
+	call(http.MethodPost, "/import-json", csrf, "[{", http.StatusBadRequest)
+	call(http.MethodPost, "/import-json", csrf, body+strings.Repeat(" ", agyaccount.MaxCockpitBytes), http.StatusRequestEntityTooLarge)
+
+	result := call(http.MethodPost, "/import-json", csrf, body, http.StatusOK)
+	var imported agyaccount.ImportResult
+	if err := json.Unmarshal(result, &imported); err != nil || len(imported.Created) != 1 ||
+		imported.Created[0].Email != "test@example.test" || len(imported.Failed) != 1 ||
+		imported.Failed[0].Reason != "invalid" {
+		t.Fatal("import did not return partial success and safe metadata")
 	}
-	result := call(http.MethodPost, "/import-json", csrf, string(malformed), http.StatusBadRequest)
-	if !strings.Contains(string(result), "token.token_type must be a non-empty string") {
-		t.Fatal("invalid-field response lost its safe diagnostic")
-	}
-	result = call(http.MethodPost, "/import-json", csrf, string(body), http.StatusCreated)
-	var imported struct {
-		Account domain.AgyAccount `json:"account"`
-	}
-	if err := json.Unmarshal(result, &imported); err != nil || imported.Account.ID == "" || imported.Account.Label != "Synthetic" {
-		t.Fatal("import did not return account metadata")
+	account := imported.Created[0]
+	result = call(http.MethodPost, "/import-json", csrf, body, http.StatusOK)
+	if err := json.Unmarshal(result, &imported); err != nil || len(imported.Updated) != 1 ||
+		imported.Updated[0].ID != account.ID || len(imported.Created) != 0 {
+		t.Fatal("re-import did not update the same account")
 	}
 	result = call(http.MethodGet, "", csrf, "", http.StatusOK)
-	if !strings.Contains(string(result), imported.Account.ID) {
-		t.Fatal("imported account missing")
+	if !strings.Contains(string(result), account.ID) || strings.Contains(string(result), "local_import_supported") {
+		t.Fatal("incorrect account list")
 	}
 	func() {
 		// Hold the same lock a Turn holds. The request deadline makes a
 		// regression fail while the lock is still owned by this fixture.
-		unlock, err := manager.LockAccount(t.Context(), imported.Account.ID)
+		unlock, err := manager.LockAccount(t.Context(), account.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer unlock()
-		result := call(http.MethodDelete, "/"+imported.Account.ID, csrf, "", http.StatusConflict)
+		result := call(http.MethodDelete, "/"+account.ID, csrf, "", http.StatusConflict)
 		var conflict struct {
 			OK    bool   `json:"ok"`
 			Error string `json:"error"`
@@ -111,8 +111,8 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 			t.Fatalf("delete while account is locked returned unexpected conflict: %s", result)
 		}
 	}()
-	call(http.MethodDelete, "/"+imported.Account.ID, csrf, "", http.StatusOK)
-	call(http.MethodDelete, "/"+imported.Account.ID, csrf, "", http.StatusNotFound)
+	call(http.MethodDelete, "/"+account.ID, csrf, "", http.StatusOK)
+	call(http.MethodDelete, "/"+account.ID, csrf, "", http.StatusNotFound)
 
 	readonly, err := sql.Open("sqlite", dbPath+"?mode=ro")
 	if err != nil {
@@ -123,7 +123,7 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	if err := readonly.QueryRow(`SELECT group_concat(data_json) FROM audit_events WHERE resource_type='agy_account'`).Scan(&audit); err != nil {
 		t.Fatal(err)
 	}
-	if audit != "{},{}" && audit != "null,null" {
+	if audit != "{},{},{}" && audit != "null,null,null" {
 		t.Fatal("agy account audit records contained unexpected data")
 	}
 }

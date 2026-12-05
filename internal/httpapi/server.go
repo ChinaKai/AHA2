@@ -490,7 +490,6 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/providers/add-models", s.withAuth(http.HandlerFunc(s.addModelsHandler)))
 	mux.Handle("GET /api/v1/agy-accounts", s.withAuth(http.HandlerFunc(s.listAgyAccounts)))
 	mux.Handle("POST /api/v1/agy-accounts/import-json", s.withAuth(http.HandlerFunc(s.importAgyAccount)))
-	mux.Handle("POST /api/v1/agy-accounts/import-local", s.withAuth(http.HandlerFunc(s.importLocalAgyAccount)))
 	mux.Handle("DELETE /api/v1/agy-accounts/{id}", s.withAuth(http.HandlerFunc(s.deleteAgyAccount)))
 	mux.Handle("GET /api/v1/codex-accounts", s.withAuth(http.HandlerFunc(s.listCodexAccounts)))
 	mux.Handle("POST /api/v1/codex-accounts/import-local", s.withAuth(http.HandlerFunc(s.importLocalCodexAccount)))

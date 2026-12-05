@@ -2,13 +2,11 @@ package httpapi
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 
 	"github.com/ChinaKai/AHA2/internal/agyaccount"
-	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -22,9 +20,7 @@ func (s *Server) listAgyAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "list_agy_accounts_failed")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "accounts": items, "local_import_supported": agyaccount.LocalImportSupported(),
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items})
 }
 
 func (s *Server) importAgyAccount(w http.ResponseWriter, r *http.Request) {
@@ -32,9 +28,7 @@ func (s *Server) importAgyAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
 		return
 	}
-	// The credential is a JSON string within the request. Allow for escaping
-	// by the caller, then enforce the smaller limit on the decoded token.
-	r.Body = http.MaxBytesReader(w, r.Body, 6*agyaccount.MaxTokenBytes+4096)
+	r.Body = http.MaxBytesReader(w, r.Body, agyaccount.MaxCockpitBytes)
 	defer r.Body.Close()
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -42,43 +36,22 @@ func (s *Server) importAgyAccount(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &tooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "agy_import_body_too_large")
 		} else {
-			writeError(w, http.StatusBadRequest, "invalid_json")
+			writeError(w, http.StatusBadRequest, "agy_import_invalid")
 		}
 		return
 	}
-	var payload struct {
-		JSON  string `json:"json"`
-		Label string `json:"label"`
-	}
-	if json.Unmarshal(body, &payload) != nil || len(payload.Label) > 256 {
-		writeError(w, http.StatusBadRequest, "invalid_json")
-		return
-	}
-	item, err := s.agyAccounts.Import(r.Context(), []byte(payload.JSON), payload.Label)
-	s.finishAgyImport(w, r, item, err, "agy_account.import_json")
-}
-
-func (s *Server) importLocalAgyAccount(w http.ResponseWriter, r *http.Request) {
-	if s.agyAccounts == nil {
-		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
-		return
-	}
-	item, err := s.agyAccounts.ImportLocal(r.Context())
-	s.finishAgyImport(w, r, item, err, "agy_account.import_local")
-}
-
-func (s *Server) finishAgyImport(w http.ResponseWriter, r *http.Request, item domain.AgyAccount, err error, action string) {
+	result, err := s.agyAccounts.Import(r.Context(), body)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, agyaccount.ErrAccountStore) {
-			status = http.StatusInternalServerError
-		}
-		// Manager errors contain field names or fixed descriptions only.
-		writeJSON(w, status, map[string]any{"ok": false, "error": "agy_import_failed", "message": err.Error()})
+		writeError(w, http.StatusBadRequest, "agy_import_invalid")
 		return
 	}
-	s.audit(r, action, "agy_account", item.ID, nil)
-	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "account": item})
+	for _, item := range result.Created {
+		s.audit(r, "agy_account.import_json", "agy_account", item.ID, nil)
+	}
+	for _, item := range result.Updated {
+		s.audit(r, "agy_account.update_credential", "agy_account", item.ID, nil)
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) deleteAgyAccount(w http.ResponseWriter, r *http.Request) {

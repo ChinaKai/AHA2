@@ -41,7 +41,6 @@ func (executor agyTurnExecutor) Execute(ctx context.Context, req ExecutionReques
 type agyTurnFixture struct {
 	service  *Service
 	database *store.Store
-	accounts *agyaccount.Manager
 	secrets  *secrets.FileStore
 }
 
@@ -72,7 +71,7 @@ func newAgyTurnFixture(t *testing.T, executor agyTurnExecutor) agyTurnFixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	accounts := agyaccount.New(db, secretStore)
+	accounts := agyaccount.New(db, secretStore, nil)
 	service := NewService(db, secretStore, executor)
 	service.SetAgyAccountManager(accounts)
 	t.Cleanup(func() {
@@ -80,7 +79,22 @@ func newAgyTurnFixture(t *testing.T, executor agyTurnExecutor) agyTurnFixture {
 		defer cancel()
 		_ = service.Shutdown(shutdownCtx)
 	})
-	return agyTurnFixture{service: service, database: db, accounts: accounts, secrets: secretStore}
+	return agyTurnFixture{service: service, database: db, secrets: secretStore}
+}
+
+func (fixture agyTurnFixture) seedAccount(t *testing.T, email, label, token string) domain.AgyAccount {
+	t.Helper()
+	now := time.Now().UTC()
+	item := domain.AgyAccount{ID: domain.NewID("agy-account"), Email: email, Label: label,
+		CredentialConfigured: true, CreatedAt: now, UpdatedAt: now}
+	item.CredentialRef = "agy-account/" + item.ID + "/token"
+	if err := fixture.secrets.PutAgyCredential(item.CredentialRef, token); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.InsertAgyAccount(t.Context(), item); err != nil {
+		t.Fatal(err)
+	}
+	return item
 }
 
 func (fixture agyTurnFixture) createTask(t *testing.T, title, accountID string) domain.Task {
@@ -125,14 +139,8 @@ func TestAgyTurnAccountIsolationAndRefresh(t *testing.T) {
 		"first": make(chan struct{}), "same": make(chan struct{}), "other": make(chan struct{}), "default": make(chan struct{}),
 	}}
 	fixture := newAgyTurnFixture(t, executor)
-	a, err := fixture.accounts.Import(ctx, []byte(agyTurnToken), "A")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := fixture.accounts.Import(ctx, []byte(strings.ReplaceAll(agyTurnToken, "owner@example.test", "other@example.test")), "B")
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := fixture.seedAccount(t, "owner@example.test", "A", agyTurnToken)
+	b := fixture.seedAccount(t, "other@example.test", "B", strings.ReplaceAll(agyTurnToken, "owner@example.test", "other@example.test"))
 	first := fixture.createTask(t, "first", a.ID)
 	same := fixture.createTask(t, "same", a.ID)
 	other := fixture.createTask(t, "other", b.ID)
@@ -202,10 +210,7 @@ func TestAgyTurnUnconfirmedShutdownPreservesProfileToken(t *testing.T) {
 	}
 	fixture := newAgyTurnFixture(t, executor)
 	ctx := t.Context()
-	account, err := fixture.accounts.Import(ctx, []byte(agyTurnToken), "A")
-	if err != nil {
-		t.Fatal(err)
-	}
+	account := fixture.seedAccount(t, "owner@example.test", "A", agyTurnToken)
 	task := fixture.createTask(t, "unconfirmed", account.ID)
 	turn := fixture.submit(t, task)
 	req := executor.awaitStart(t, "unconfirmed")

@@ -521,6 +521,12 @@ export interface AgyAccount {
   updated_at: string;
 }
 
+export interface AgyImportResult {
+  created: AgyAccount[];
+  updated: AgyAccount[];
+  failed: {index: number; email?: string; reason: string; detail?: string}[];
+}
+
 export interface CodexAccount {
   id: string;
   label: string;

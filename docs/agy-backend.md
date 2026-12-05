@@ -18,7 +18,11 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 
 ### 官方账号
 
-在「模型 → agy 官方账号」导入 agy 写出的 token 文件，或在 Linux/macOS 上选择「导入本机登录」。本机导入读取 **AHA 服务进程的用户目录**中的 `~/.gemini/antigravity-cli/antigravity-oauth-token`。SSH 或 WSL Workspace 的登录文件需要在其主机上取得，再作为文件导入。导入检查 JSON 和账号邮箱，首次运行 Turn 才会向 agy 的服务验证登录。相同邮箱和 refresh token 的重复导入会保留已保存的凭据。
+在 Cockpit Tools 的 Antigravity 账号页导出 JSON，再到「模型 → agy 官方账号」上传。文件为 1–25 条账号的 JSON 数组，最大 256 KiB。每条需要 `email` 和 `refresh_token`，可附带 `project_id`、`tags` 和 `notes`，AHA 忽略这三个字段。邮箱按小写匹配，refresh token 不得带空白或控制字符，最大 8 KiB。
+
+导入时，AHA 在服务主机上用配置的 `agy` 可执行文件启动一次隔离的 ACP 会话，让 CLI 自行刷新并回写凭据。服务主机需要能运行该 CLI 并访问 Antigravity 服务。AHA 核对回写的邮箱，只保存匹配的凭据。重新导入同一邮箱会更新已有账号，失败会保留原凭据。页面显示新增、更新和每条失败的原因。
+
+`POST /api/v1/agy-accounts/import-json` 的请求体是导出的 JSON 数组。文件格式或总量不合规时整个请求失败。合法数组返回 `created`、`updated`、`failed`，其中 `failed` 包含从 1 开始的行号、可用的邮箱和错误代码。
 
 在创建 Task 或编辑 agy Agent 时，选择「agy 账号」。默认选项使用 Workspace 主机的既有登录。检测报告显示已安装 agy 但暂未取得主机模型列表时，可选择已导入账号和「CLI 当前模型」。指定其他模型时，运行中的 CLI 会验证它是否对所选账号可用。
 
@@ -26,22 +30,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 
 AHA 在同一服务进程内串行使用同一个账号，其他账号可以同时运行。CLI 的 profile 按后端会话保存在 Workspace 用户目录下的 `.aha2-agy-profiles`，与 Git checkout 分开。切换账号会开启新会话。AHA 在 Turn 内写入 `antigravity-cli/antigravity-oauth-token`，进程退出后核对邮箱和文件格式，再把刷新后的凭据写回加密存储，并清理运行时的 token 文件。POSIX profile 和 token 权限分别为 `0700` 和 `0600`，Windows 通过用户 ACL 限制访问。使用相同操作系统账户的进程仍能读取运行中的 profile。AHA 进程崩溃、无法确认远程进程退出或无法写回加密存储时，执行主机上可能保留 token 文件。恢复前确认旧进程已经退出，再按需从该 profile 安全回收或删除凭据文件。
 
-#### Windows 手工导入
-
-在 Windows 上用 PowerShell 启动一次交互登录。临时目录与系统默认的 agy 登录分开。
-
-```powershell
-$profileDir = Join-Path ([IO.Path]::GetTempPath()) ("agy-import-" + [guid]::NewGuid())
-$previousStorage = $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE
-try {
-    $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"
-    agy acp --gemini-dir "$profileDir" --login
-} finally {
-    $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = $previousStorage
-}
-```
-
-按 CLI 提示完成浏览器授权。登录成功后，在模型页选择「导入凭据文件」，上传 `$profileDir\antigravity-cli\antigravity-oauth-token`。确认账号出现后，删除临时 profile 目录。AHA 在 Windows 启动受管账号时也会设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。Windows Credential Manager 中的登录可继续通过主机默认选项使用。
+Windows 也使用 Cockpit Tools 导出的 JSON。AHA 启动导入验证和受管账号时会设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。Windows Credential Manager 中的登录可继续通过主机默认选项使用。
 
 ### 检测状态
 

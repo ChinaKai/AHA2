@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ChinaKai/AHA2/internal/domain"
+
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -29,10 +31,10 @@ func testManager(t *testing.T) (*Manager, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(database, secretStore), path
+	return New(database, secretStore, nil), path
 }
 
-func TestImportValidationAndEncryptedDeduplication(t *testing.T) {
+func TestNativeTokenValidationAndEncryptedStorage(t *testing.T) {
 	manager, path := testManager(t)
 	for _, test := range []struct{ raw, field string }{
 		{`["synthetic-refresh"]`, "object"},
@@ -44,7 +46,7 @@ func TestImportValidationAndEncryptedDeduplication(t *testing.T) {
 		{strings.Replace(syntheticToken, `"oauth-personal"`, `{}`, 1), "auth_method"},
 		{strings.Replace(syntheticToken, "owner@example.test", "synthetic-invalid-email", 1), "id_token_email"},
 	} {
-		_, err := manager.Import(t.Context(), []byte(test.raw), "")
+		_, err := parseToken([]byte(test.raw))
 		if !errors.Is(err, ErrInvalidToken) || !strings.Contains(err.Error(), test.field) || strings.Contains(err.Error(), "synthetic-") {
 			t.Fatalf("unexpected validation result for %s", test.field)
 		}
@@ -56,15 +58,7 @@ func TestImportValidationAndEncryptedDeduplication(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("malformed imports created a secret file")
 	}
-	first, err := manager.Import(t.Context(), []byte(syntheticToken), "Test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	changed := strings.ReplaceAll(strings.ReplaceAll(syntheticToken, "synthetic-access", "other-access"), "owner@example.test", "Owner@example.test")
-	second, err := manager.Import(t.Context(), []byte(changed), "Duplicate")
-	if err != nil || second.ID != first.ID || second.Label != first.Label {
-		t.Fatal("duplicate import created or replaced an account")
-	}
+	first := seedAccount(t, manager)
 	data, err := os.ReadFile(path)
 	if err != nil || strings.Contains(string(data), "synthetic-") || !strings.Contains(string(data), "agy-aes-gcm-v1:") {
 		t.Fatal("expected only encrypted credential bytes on disk")
@@ -98,32 +92,18 @@ func TestImportValidationAndEncryptedDeduplication(t *testing.T) {
 	}
 }
 
-func TestImportLocalUsesAhaHostHome(t *testing.T) {
-	if !LocalImportSupported() {
-		t.Skip("the server's local file import is POSIX only")
-	}
-	manager, _ := testManager(t)
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	path := filepath.Join(home, ".gemini", tokenDirectory, tokenFilename)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+func seedAccount(t *testing.T, manager *Manager) domain.AgyAccount {
+	t.Helper()
+	item, err := manager.saveImportedCredential(t.Context(), domain.AgyAccount{}, "owner@example.test", syntheticToken)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(syntheticToken), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	item, err := manager.ImportLocal(t.Context())
-	if err != nil || item.Email != "owner@example.test" {
-		t.Fatalf("could not import the synthetic host file: %v", err)
-	}
+	return item
 }
 
 func TestReconcileInterruptedAccountChanges(t *testing.T) {
 	manager, _ := testManager(t)
-	item, err := manager.Import(t.Context(), []byte(syntheticToken), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	item := seedAccount(t, manager)
 	if _, err := manager.store.MarkAgyAccountForDeletion(t.Context(), item.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +119,7 @@ func TestReconcileInterruptedAccountChanges(t *testing.T) {
 }
 
 func TestAccountLockCancellationAndIsolation(t *testing.T) {
-	manager := New(nil, nil)
+	manager := New(nil, nil, nil)
 	release, err := manager.LockAccount(t.Context(), "shared")
 	if err != nil {
 		t.Fatal(err)

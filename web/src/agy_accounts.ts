@@ -4,13 +4,19 @@ import {icon} from "./icons.js";
 import {t} from "./i18n.js";
 import type {AgyAccount} from "./types.js";
 
-const maxTokenBytes = 128 * 1024;
+const maxTokenBytes = 256 * 1024;
 
 function escapeHTML(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
 }
 
-export function renderAgyAccounts(accounts: AgyAccount[], localImport: boolean | null): string {
+export type AgyImportFeedback = {
+  kind: "pending" | "error" | "success";
+  message: string;
+  details?: string[];
+};
+
+export function renderAgyAccounts(accounts: AgyAccount[], feedback: AgyImportFeedback | null): string {
   const rows = accounts.map(account => {
     const id = escapeHTML(account.id);
     const label = escapeHTML(account.label || account.email);
@@ -22,63 +28,96 @@ export function renderAgyAccounts(accounts: AgyAccount[], localImport: boolean |
       <button type="button" class="icon-button" data-delete-agy-account="${id}" title="${t("agyAccounts.delete")}" aria-label="${t("agyAccounts.delete")}">${icon("close")}</button>
     </article>`;
   }).join("");
+  const disabled = feedback?.kind === "pending" ? "disabled" : "";
+  const result = feedback ? `<div class="banner ${feedback.kind === "pending" ? "" : feedback.kind}" role="${feedback.kind === "error" ? "alert" : "status"}">
+    ${escapeHTML(feedback.message)}
+    ${feedback.details?.length ? `<ul>${feedback.details.map(detail => `<li>${escapeHTML(detail)}</li>`).join("")}</ul>` : ""}
+  </div>` : "";
   return `<section class="panel agy-account-panel">
     <div class="panel-head"><strong>${t("agyAccounts.title")}</strong><div class="row-actions agy-account-actions">
-      ${localImport ? `<button type="button" id="import-local-agy-account">${t("agyAccounts.importLocal")}</button>` : ""}
-      <button type="button" id="import-agy-file">${icon("plus")}${t("agyAccounts.importFile")}</button>
-      <input type="file" id="agy-account-file" hidden>
+      <button type="button" id="import-agy-file" ${disabled}>${icon("plus")}${t("agyAccounts.importFile")}</button>
+      <input type="file" id="agy-account-file" accept=".json,application/json" hidden ${disabled}>
     </div></div>
     ${rows || `<div class="empty">${t("agyAccounts.empty")}</div>`}
-    ${localImport === false ? `<p class="agy-account-help field-help">${t("agyAccounts.windows")}</p>` : ""}
+    <p class="agy-account-help field-help">${t("agyAccounts.cockpitHelp")}</p>
+    ${result}
   </section>`;
 }
 
 export function bindAgyAccounts(options: {
   changed: () => Promise<void>;
   setMessage: (kind: "notice" | "error", message: string) => void;
+  setImportFeedback: (feedback: AgyImportFeedback) => void;
 }): void {
   const fileInput = document.querySelector<HTMLInputElement>("#agy-account-file");
   const fileButton = document.querySelector<HTMLButtonElement>("#import-agy-file");
-  const localButton = document.querySelector<HTMLButtonElement>("#import-local-agy-account");
-  const buttons = [...document.querySelectorAll<HTMLButtonElement>(".agy-account-panel button")];
-  async function perform(action: () => Promise<unknown>, success: string): Promise<void> {
-    buttons.forEach(button => { button.disabled = true; });
-    try {
-      await action();
-      options.setMessage("notice", t(success));
-      await options.changed();
-    } catch (error) {
-      const code = (error as {code?: string} | null)?.code;
-      const message = error instanceof Error ? error.message : "";
-      const key = code === "agy_account_in_use" ? "agyAccounts.inUse" :
-        code === "agy_import_body_too_large" ? "agyAccounts.tooLarge" :
-        code === "agy_import_failed" && message.startsWith("invalid agy token JSON") ? "agyAccounts.invalidToken" :
-        code === "agy_import_failed" && message.includes("local agy token file") ? "agyAccounts.localRead" :
-        "agyAccounts.failed";
-      options.setMessage("error", t(key, {detail: message}));
-    } finally {
-      buttons.forEach(button => { button.disabled = false; });
-    }
-  }
   fileButton?.addEventListener("click", () => fileInput?.click());
-  fileInput?.addEventListener("change", () => {
+  fileInput?.addEventListener("change", async () => {
     const file = fileInput.files?.[0];
     fileInput.value = "";
     if (!file) return;
     if (file.size > maxTokenBytes) {
-      options.setMessage("error", t("agyAccounts.tooLarge"));
+      options.setImportFeedback({kind: "error", message: t("agyAccounts.tooLarge")});
       return;
     }
-    void perform(async () => api.importAgyAccount(await file.text()), "agyAccounts.imported");
+
+    options.setImportFeedback({kind: "pending", message: t("agyAccounts.importing")});
+    try {
+      const result = await api.importAgyAccount(await file.text());
+      const counts = {created: result.created.length, updated: result.updated.length, failed: result.failed.length};
+      options.setImportFeedback({
+        kind: counts.failed ? "error" : "success",
+        message: t("agyAccounts.importSummary", counts),
+        details: result.failed.map(failure => t("agyAccounts.importRow", {
+          index: failure.index,
+          account: failure.email || t("agyAccounts.unknownEmail"),
+          reason: importFailureMessage(failure.reason, failure.detail),
+        })),
+      });
+      if (counts.created || counts.updated) await options.changed();
+    } catch (error) {
+      const code = (error as {code?: string} | null)?.code;
+      const key = code === "agy_import_body_too_large" ? "agyAccounts.tooLarge" :
+        code === "agy_import_invalid" ? "agyAccounts.invalidCockpit" : "agyAccounts.failed";
+      options.setImportFeedback({kind: "error", message: t(key)});
+    }
   });
-  localButton?.addEventListener("click", () => void perform(() => api.importLocalAgyAccount(), "agyAccounts.imported"));
-  for (const button of buttons) {
+
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-delete-agy-account]")) {
     const id = button.dataset.deleteAgyAccount;
     if (!id) continue;
-    button.addEventListener("click", () => {
-      if (window.confirm(t("agyAccounts.confirmDelete"))) {
-        void perform(() => api.deleteAgyAccount(id), "agyAccounts.deleted");
+    button.addEventListener("click", async () => {
+      if (!window.confirm(t("agyAccounts.confirmDelete"))) return;
+      button.disabled = true;
+      try {
+        await api.deleteAgyAccount(id);
+        options.setMessage("notice", t("agyAccounts.deleted"));
+        await options.changed();
+      } catch (error) {
+        const code = (error as {code?: string} | null)?.code;
+        options.setMessage("error", t(code === "agy_account_in_use" ? "agyAccounts.inUse" : "agyAccounts.failed"));
+      } finally {
+        button.disabled = false;
       }
     });
+  }
+}
+
+function importFailureMessage(reason: string, detail?: string): string {
+  switch (reason) {
+    case "invalid":
+      switch (detail) {
+        case "duplicate_email": return t("agyAccounts.duplicateEmail");
+        case "invalid_email": return t("agyAccounts.invalidEmail");
+        case "invalid_refresh_token": return t("agyAccounts.invalidRefreshToken");
+        default: return t("agyAccounts.invalidRow");
+      }
+    case "identity_mismatch": return t("agyAccounts.identityMismatch");
+    case "identity_unverified": return t("agyAccounts.identityUnverified");
+    case "agy_unavailable": return t("agyAccounts.agyUnavailable");
+    case "refresh_failed": return t("agyAccounts.refreshFailed");
+    case "account_busy": return t("agyAccounts.accountBusy");
+    case "import_cancelled": return t("agyAccounts.importCancelled");
+    default: return t("agyAccounts.failed");
   }
 }
