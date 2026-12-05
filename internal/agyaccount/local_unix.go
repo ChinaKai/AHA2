@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+const localCredentialWriteSupported = false
+
+func writeLocalToken([]byte) error { return ErrLocalSwitchUnsupported }
+
 // readLocalToken reads the login agy stores for the AHA server user on
 // Linux and macOS. Windows uses Credential Manager instead.
 func readLocalToken() ([]byte, error) {

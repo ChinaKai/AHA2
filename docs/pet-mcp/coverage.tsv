@@ -290,6 +290,7 @@ POST /api/v1/agy-accounts/import-local	httpapi	internal/httpapi/server.go	import
 POST /api/v1/agy-accounts/local-usage	httpapi	internal/httpapi/server.go	checkLocalAgyUsage	owner_session	v2:44f560fce901	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login	httpapi	internal/httpapi/server.go	startAgyAccountLogin	owner_session	v2:93821e817a05	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go	submitAgyAccountCallback	owner_session	v2:06e7cdb2bfce	pending	pending	pending	pending	pending
+POST /api/v1/agy-accounts/{id}/switch-local	httpapi	internal/httpapi/server.go	switchLocalAgyAccount	owner_session	v2:fb41dc4b12aa	pending	pending	pending	pending	pending
 POST /api/v1/assistant/hints/dismiss	httpapi	internal/httpapi/server.go	dismissOwnerAssistantHint	owner_session	v2:cc6212cacdf3	pending	pending	pending	pending	pending
 POST /api/v1/assistant/messages	httpapi	internal/httpapi/server.go	askOwnerAssistant	owner_session	v2:3b239697ad5e	pending	pending	pending	pending	pending
 POST /api/v1/auth/login	httpapi	internal/httpapi/server.go	authLogin	transport_auth	v2:3e087d36b5d9	pending	pending	pending	pending	pending

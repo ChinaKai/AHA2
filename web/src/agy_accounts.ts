@@ -60,6 +60,24 @@ function errorMessage(code: string): string {
   }
 }
 
+function switchErrorMessage(code: string): string {
+  switch (code) {
+    case "local_login_unavailable": return t("agyAccounts.switchNoLogin");
+    case "agy_account_in_use": return t("agyAccounts.switchSourceBusy");
+    case "agy_local_switch_unsupported": return t("agyAccounts.switchUnsupported");
+    case "agy_local_switch_busy": return t("agyAccounts.switchBusy");
+    case "agy_local_switch_target_unavailable": return t("agyAccounts.switchTargetUnavailable");
+    case "agy_local_switch_source_invalid": return t("agyAccounts.switchSourceInvalid");
+    case "agy_local_switch_diverged": return t("agyAccounts.switchDiverged");
+    case "agy_local_switch_ambiguous": return t("agyAccounts.switchAmbiguous");
+    case "agy_local_switch_write_failed": return t("agyAccounts.switchWriteFailed");
+    case "agy_local_switch_verify_failed": return t("agyAccounts.switchVerifyFailed");
+    case "agy_local_switch_rollback_failed": return t("agyAccounts.switchRollbackFailed");
+    case "agy_local_switch_cancelled": return t("agyAccounts.switchCancelled");
+    default: return errorMessage(code);
+  }
+}
+
 function renderUsageWindow(group: string, label: string, window: AgyUsageWindow | undefined): string {
   const fraction = window?.remaining_fraction;
   const value = typeof fraction === "number" && Number.isFinite(fraction)
@@ -108,6 +126,8 @@ function usageErrorKey(code: string): string {
   }
 }
 
+let switchingAccountID: string | undefined;
+
 function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLogin): string {
   const label = escapeHTML(account?.label || account?.email || local?.email || "");
   const email = account?.label && account.label !== account.email ? escapeHTML(account.email) : "";
@@ -117,9 +137,13 @@ function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLo
   const badge = local ? `<span class="status ${account ? "good" : "warn"}">${t(account ? "agyAccounts.localLogin" : "agyAccounts.localUnimported")}</span>` : "";
   const hint = local?.import_hint === "import_local_login" ? `<small>${t("agyAccounts.localImportHint")}</small>` : "";
   const button = local ? `<button type="button" id="check-local-agy-usage" data-email="${escapeHTML(local.email)}"${usageCheck?.pending ? " disabled" : ""}>${t(usageCheck?.pending ? "agyAccounts.usageChecking" : "agyAccounts.usageCheck")}</button>` : "";
+  const switchButton = account && !local
+    ? `<button type="button" data-switch-local-agy-account="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}"${switchingAccountID || !account.credential_configured ? " disabled" : ""}${!account.credential_configured ? ' data-unavailable' : ""}>${t(switchingAccountID === account.id ? "agyAccounts.switching" : "agyAccounts.switchLocal")}</button>`
+    : "";
   return `<article class="agy-account-row">
     <div class="agy-account-detail"><div class="agy-account-name"><strong>${label}</strong>${badge}</div>${email ? `<small>${email}</small>` : ""}${used ? `<small>${escapeHTML(used)}</small>` : ""}${hint}</div>
-    ${local ? `<div class="agy-account-actions">${catalogStatus}${button}${remove}</div><div class="agy-usage-result" id="local-agy-usage-result" role="status">${renderUsageResult(usageCheck)}</div>` : catalogStatus + remove}
+    <div class="agy-account-actions">${catalogStatus}${button}${switchButton}${remove}</div>
+    ${local ? `<div class="agy-usage-result" id="local-agy-usage-result" role="status">${renderUsageResult(usageCheck)}</div>` : ""}
   </article>`;
 }
 
@@ -145,9 +169,42 @@ export function renderAgyAccounts(accounts: AgyAccount[], local?: AgyLocalLogin 
 }
 
 export function bindAgyAccounts(options: {
-  changed: () => Promise<void>;
+  changed: (operation?: "switch-local") => Promise<void>;
   setMessage: (kind: "notice" | "error", message: string) => void;
 }): void {
+  const switchSelector = "[data-switch-local-agy-account]";
+  const updateSwitchButtons = (): void => {
+    for (const button of document.querySelectorAll<HTMLButtonElement>(switchSelector)) {
+      button.disabled = Boolean(switchingAccountID) || button.dataset.unavailable !== undefined;
+      button.textContent = t(switchingAccountID === button.dataset.switchLocalAgyAccount ? "agyAccounts.switching" : "agyAccounts.switchLocal");
+    }
+  };
+  for (const button of document.querySelectorAll<HTMLButtonElement>(switchSelector)) {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.switchLocalAgyAccount;
+      const email = button.dataset.email;
+      if (!id || !email || button.disabled || switchingAccountID) return;
+      if (!window.confirm(t("agyAccounts.confirmSwitch", {email}))) return;
+      switchingAccountID = id;
+      updateSwitchButtons();
+      try {
+        const result = await api.switchLocalAgyAccount(id);
+        try {
+          await options.changed("switch-local");
+        } catch {
+          options.setMessage("error", t("agyAccounts.switchRefreshFailed"));
+          return;
+        }
+        options.setMessage("notice", t(result.switched_at ? "agyAccounts.switched" : "agyAccounts.switchAlreadyLocal", {email: result.local_login.email}));
+      } catch (error) {
+        options.setMessage("error", switchErrorMessage(errorCode(error)));
+      } finally {
+        switchingAccountID = undefined;
+        updateSwitchButtons();
+      }
+    });
+  }
+
   const checkButton = document.querySelector<HTMLButtonElement>("#check-local-agy-usage");
   checkButton?.addEventListener("click", async () => {
     const email = checkButton.dataset.email;

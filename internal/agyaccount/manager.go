@@ -33,8 +33,10 @@ type Manager struct {
 	maxActiveLogins int
 	loginRetention  time.Duration
 	localReader     func() ([]byte, error)
+	localWriter     func([]byte) error
+	now             func() time.Time
 
-	usageMu          sync.Mutex // one host-wide CLI check at a time
+	usageMu          sync.Mutex // serializes host credential switches and quota checks
 	lastUsageStarted time.Time
 }
 
@@ -48,7 +50,7 @@ func New(database *store.Store, secrets *secrets.FileStore, bootstrap func(conte
 		store: database, secrets: secrets, bootstrap: bootstrap, locks: make(map[string]*accountLock),
 		logins: make(map[string]*loginSession), agyBinary: "agy", loginTTL: DefaultLoginTTL,
 		maxActiveLogins: defaultActiveLogins, loginRetention: defaultLoginRetention,
-		localReader: readLocalToken,
+		localReader: readLocalToken, now: time.Now,
 	}
 }
 
@@ -83,6 +85,11 @@ func (m *Manager) SetLocalTokenReader(reader func() ([]byte, error)) {
 	if reader != nil {
 		m.localReader = reader
 	}
+}
+
+// SetLocalTokenWriter replaces the platform credential writer in tests.
+func (m *Manager) SetLocalTokenWriter(writer func([]byte) error) {
+	m.localWriter = writer
 }
 
 // LockAccount holds exclusive access through profile preparation, execution and
@@ -158,14 +165,18 @@ func (m *Manager) Select(ctx context.Context, id string) error {
 }
 
 func (m *Manager) accountCredential(ctx context.Context, id string) (domain.AgyAccount, string, error) {
-	item, err := m.store.AgyAccount(ctx, id)
+	return readAccountCredential(ctx, id, m.store, m.secrets)
+}
+
+func readAccountCredential(ctx context.Context, id string, accounts agyAccountReader, credentials agyCredentialReader) (domain.AgyAccount, string, error) {
+	item, err := accounts.AgyAccount(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) || item.DeletionPending {
 		return domain.AgyAccount{}, "", ErrAccountUnavailable
 	}
 	if err != nil {
 		return domain.AgyAccount{}, "", ErrAccountStore
 	}
-	credential, ok := m.secrets.AgyCredential(item.CredentialRef)
+	credential, ok := credentials.AgyCredential(item.CredentialRef)
 	if !ok {
 		return domain.AgyAccount{}, "", ErrAccountUnavailable
 	}

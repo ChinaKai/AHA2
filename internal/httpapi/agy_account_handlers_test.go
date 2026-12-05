@@ -37,11 +37,22 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	manager := agyaccount.New(db, secretStore, func(context.Context, string) (string, error) { return token, nil })
 	// Tests must never read the real login of the user running them.
 	var available atomic.Bool
+	var hostToken atomic.Value
+	hostToken.Store(token)
+	var corruptWrites atomic.Bool
 	manager.SetLocalTokenReader(func() ([]byte, error) {
 		if available.Load() {
-			return []byte(token), nil
+			return []byte(hostToken.Load().(string)), nil
 		}
 		return nil, agyaccount.ErrLocalUnavailable
+	})
+	manager.SetLocalTokenWriter(func(data []byte) error {
+		if corruptWrites.Load() {
+			hostToken.Store("fixture-private-detail")
+		} else {
+			hostToken.Store(string(data))
+		}
+		return nil
 	})
 	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), AgyAccounts: manager}).Handler())
 	defer server.Close()
@@ -69,7 +80,9 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 		if strings.Contains(string(data), "fixture-access-marker") || strings.Contains(string(data), "fixture-refresh-marker") ||
-			strings.Contains(string(data), "credential_ref") || strings.Contains(string(data), "agy-account/") {
+			strings.Contains(string(data), "fixture-private-detail") || strings.Contains(string(data), "credential_ref") ||
+			strings.Contains(string(data), "access_token") || strings.Contains(string(data), "refresh_token") ||
+			strings.Contains(string(data), "agy-account/") {
 			t.Fatal("HTTP response exposed agy credential material")
 		}
 		if res.StatusCode != status {
@@ -80,6 +93,7 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	const body = `[{"email":"TEST@example.test","refresh_token":"fixture-refresh-marker"},{"email":"bad","refresh_token":"fixture-refresh-marker"}]`
 	call(http.MethodGet, "", "", "", http.StatusUnauthorized)
 	call(http.MethodPost, "/local-usage", "", "", http.StatusUnauthorized)
+	call(http.MethodPost, "/placeholder/switch-local", "", "", http.StatusUnauthorized)
 	csrf := registerOwner(t, client, server.URL)
 	call(http.MethodPost, "/import-json", "", body, http.StatusForbidden)
 	call(http.MethodPost, "/import-local", "", "", http.StatusForbidden)
@@ -158,5 +172,50 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	}
 	if audit != "{},{},{}" && audit != "null,null,null" {
 		t.Fatal("agy account audit records contained unexpected data")
+	}
+
+	targetToken := strings.Replace(token, account.Email, "target@example.test", 1)
+	target, _, err := manager.ImportNative(t.Context(), []byte(targetToken), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	switchEndpoint := "/" + target.ID + "/switch-local"
+	call(http.MethodPost, switchEndpoint, "", "", http.StatusForbidden)
+	if hostToken.Load() != token {
+		t.Fatal("the rejected request changed the local login")
+	}
+	for _, changed := range []bool{true, false} {
+		data := call(http.MethodPost, switchEndpoint, csrf, "", http.StatusOK)
+		var switched struct {
+			OK bool `json:"ok"`
+			agyaccount.LocalSwitch
+		}
+		if err := json.Unmarshal(data, &switched); err != nil || !switched.OK ||
+			switched.LocalLogin.AccountID != target.ID || switched.LocalLogin.Email != target.Email ||
+			(switched.SwitchedAt != nil) != changed {
+			t.Fatal("switch response is missing safe login metadata or the correct timestamp")
+		}
+	}
+	if local := list(); local.AccountID != target.ID || local.Email != target.Email {
+		t.Fatal("the account list did not reflect the new local login")
+	}
+
+	original, _, err := manager.ImportNative(t.Context(), []byte(token), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptWrites.Store(true)
+	failure := call(http.MethodPost, "/"+original.ID+"/switch-local", csrf, "", http.StatusInternalServerError)
+	var detail struct{ Error, Message string }
+	if err := json.Unmarshal(failure, &detail); err != nil || detail.Error != "agy_local_switch_rollback_failed" ||
+		!strings.Contains(detail.Message, "sign in again") {
+		t.Fatal("rollback failure did not return recovery instructions")
+	}
+	var count int
+	err = readonly.QueryRow(`SELECT count(*) FROM audit_events
+		WHERE action IN ('agy_account.switch_local', 'agy_account.switch_local_rollback_failed')
+		  AND resource_id IN (?, ?) AND data_json IN ('{}', 'null')`, target.ID, original.ID).Scan(&count)
+	if err != nil || count != 2 {
+		t.Fatal("switch and rollback failure audit records should contain only safe metadata")
 	}
 }

@@ -7969,7 +7969,15 @@ function bindCommon(): void {
   bindTaskBand();
   if (state.view === "models") void prepareModelAddDialog();
   if (state.view === "models") bindAgyAccounts({
-    changed: async () => { await ensureViewData("models", true); render(); },
+    changed: async operation => {
+      // A pre-switch read can still be in flight when the POST succeeds.
+      if (operation === "switch-local") await resourceRequests.get("agy-accounts");
+      await ensureViewData("models", true);
+      if (operation === "switch-local" && resourceStates["agy-accounts"].error) {
+        throw new Error(resourceStates["agy-accounts"].error);
+      }
+      render();
+    },
     setMessage,
   });
   if (state.view === "models") bindCodexAccounts({

@@ -4,14 +4,18 @@ package agyaccount
 
 import (
 	"errors"
+	"runtime"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 const (
-	credentialTypeGeneric = 1
-	agyCredentialTarget   = "gemini:antigravity"
+	credentialTypeGeneric         = 1
+	credentialPersistLocalMachine = 2
+	agyCredentialTarget           = "gemini:antigravity"
+	localCredentialWriteSupported = true
 )
 
 // credentialW mirrors the Windows CREDENTIAL structure.
@@ -20,20 +24,21 @@ type credentialW struct {
 	Type               uint32
 	TargetName         *uint16
 	Comment            *uint16
-	LastWritten        uint64
+	LastWritten        windows.Filetime
 	CredentialBlobSize uint32
 	CredentialBlob     *byte
 	Persist            uint32
 	AttributeCount     uint32
-	Attributes         uintptr
+	Attributes         unsafe.Pointer
 	TargetAlias        *uint16
 	UserName           *uint16
 }
 
 var (
-	advapi32      = windows.NewLazySystemDLL("advapi32.dll")
-	procCredReadW = advapi32.NewProc("CredReadW")
-	procCredFree  = advapi32.NewProc("CredFree")
+	advapi32       = windows.NewLazySystemDLL("advapi32.dll")
+	procCredReadW  = advapi32.NewProc("CredReadW")
+	procCredWriteW = advapi32.NewProc("CredWriteW")
+	procCredFree   = advapi32.NewProc("CredFree")
 )
 
 // readLocalToken reads the Generic credential agy keeps in the AHA server
@@ -44,8 +49,11 @@ func readLocalToken() ([]byte, error) {
 	if err != nil {
 		return nil, ErrLocalUnavailable
 	}
+	if err := procCredReadW.Find(); err != nil {
+		return nil, ErrLocalRead
+	}
 	var credential *credentialW
-	ok, _, callErr := procCredReadW.Call(
+	ok, _, callErr := syscall.SyscallN(procCredReadW.Addr(),
 		uintptr(unsafe.Pointer(target)), credentialTypeGeneric, 0,
 		uintptr(unsafe.Pointer(&credential)),
 	)
@@ -56,7 +64,7 @@ func readLocalToken() ([]byte, error) {
 		return nil, ErrLocalRead
 	}
 	defer procCredFree.Call(uintptr(unsafe.Pointer(credential)))
-	if credential == nil || credential.CredentialBlobSize == 0 {
+	if credential == nil || credential.CredentialBlob == nil || credential.CredentialBlobSize == 0 {
 		return nil, ErrLocalRead
 	}
 	if credential.CredentialBlobSize > MaxTokenBytes {
@@ -70,4 +78,26 @@ func readLocalToken() ([]byte, error) {
 	data := make([]byte, len(blob))
 	copy(data, blob)
 	return parseLocalCredential(user, data)
+}
+
+func writeLocalToken(blob []byte) error {
+	if len(blob) == 0 || len(blob) > maxLocalCredentialBytes {
+		return ErrLocalWrite
+	}
+	target, _ := windows.UTF16PtrFromString(agyCredentialTarget)
+	user, _ := windows.UTF16PtrFromString(localCredentialUser)
+	credential := credentialW{
+		Type: credentialTypeGeneric, TargetName: target, UserName: user,
+		CredentialBlobSize: uint32(len(blob)), CredentialBlob: &blob[0],
+		Persist: credentialPersistLocalMachine,
+	}
+	if err := procCredWriteW.Find(); err != nil {
+		return ErrLocalWrite
+	}
+	ok, _, _ := syscall.SyscallN(procCredWriteW.Addr(), uintptr(unsafe.Pointer(&credential)), 0)
+	runtime.KeepAlive(credential)
+	if ok == 0 {
+		return ErrLocalWrite
+	}
+	return nil
 }

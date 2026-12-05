@@ -35,7 +35,7 @@ function installDocument(entries) {
   const old = globalThis.document;
   globalThis.document = {
     querySelector: selector => elements.get(selector) || null,
-    querySelectorAll: () => [],
+    querySelectorAll: selector => elements.get(selector) || [],
   };
   return {elements, restore: () => { globalThis.document = old; }};
 }
@@ -478,4 +478,90 @@ test("JSON import reports created, updated and per-row failures inside the dialo
   assert.equal(changed, 1);
   assert.deepEqual(messages.map(entry => entry.kind), ["error"]);
   assert.match(messages[0].message, /第 2 条（dup@example\.test） · 邮箱在文件内重复/);
+});
+
+test("switch local login confirms the target, prevents duplicates and refreshes the local card", async t => {
+  applyLocale("zh-CN");
+  const other = {...account, id: "agy/2", label: "target@example.test", email: "target@example.test"};
+  const button = element({dataset: {switchLocalAgyAccount: other.id, email: other.email}});
+  const another = element({dataset: {switchLocalAgyAccount: "agy-3", email: "another@example.test"}});
+  const unavailable = element({disabled: true, dataset: {switchLocalAgyAccount: "agy-4", email: "missing@example.test", unavailable: ""}});
+  const dom = installDocument({"[data-switch-local-agy-account]": [button, another, unavailable]});
+  const matched = renderAgyAccounts([other, account], {email: account.email, account_id: account.id});
+  assert.match(matched, /data-switch-local-agy-account="agy\/2"[^>]*>切到本机/);
+  assert.doesNotMatch(matched, /data-switch-local-agy-account="agy-1"/);
+  assert.match(renderAgyAccounts([{...other, credential_configured: false}]), /data-switch-local-agy-account="agy\/2"[^>]* disabled/);
+  const oldWindow = globalThis.window;
+  t.after(() => { dom.restore(); globalThis.window = oldWindow; });
+  const confirms = [];
+  let confirmed = false;
+  globalThis.window = {confirm: message => { confirms.push(message); return confirmed; }};
+  const messages = [];
+  let calls = 0;
+  let respond;
+  let page = "";
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    assert.equal(path, "/api/v1/agy-accounts/agy%2F2/switch-local");
+    assert.equal(options.method, "POST");
+    calls++;
+    return new Promise(resolve => { respond = resolve; });
+  });
+
+  bindAgyAccounts({
+    changed: async operation => {
+      assert.equal(operation, "switch-local");
+      assert.equal(button.disabled, true);
+      page = renderAgyAccounts([account, other], {email: other.email, account_id: other.id});
+    },
+    setMessage: (kind, message) => messages.push({kind, message}),
+  });
+  await unavailable.click();
+  assert.equal(confirms.length, 0);
+  await button.click();
+  assert.equal(calls, 0);
+  assert.match(confirms[0], /默认登录切换为 target@example\.test[\s\S]*先关闭[\s\S]*同步回 AHA[\s\S]*Task 仍使用各自的账号[\s\S]*仍跟随主机/);
+
+  confirmed = true;
+  const first = button.click();
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, "正在切换…");
+  assert.equal(another.disabled, true);
+  assert.match(renderAgyAccounts([other]), /data-switch-local-agy-account="agy\/2"[^>]* disabled/);
+  await button.click();
+  await another.click();
+  assert.equal(calls, 1);
+  respond(new Response(JSON.stringify({
+    ok: true, local_login: {email: other.email, account_id: other.id}, switched_at: "2026-12-06T04:00:00Z",
+  }), {status: 200}));
+  await first;
+  assert.match(page, /target@example\.test[\s\S]*本机登录[\s\S]*owner@example\.test/);
+  assert.doesNotMatch(page, /data-switch-local-agy-account="agy\/2"/);
+  assert.equal(button.disabled, false);
+  assert.equal(another.disabled, false);
+  assert.equal(unavailable.disabled, true);
+  assert.deepEqual(messages, [{kind: "notice", message: "本机 agy 已切换为 target@example.test。"}]);
+});
+
+test("switch local login failures use readable feedback and allow a retry", async t => {
+  applyLocale("zh-CN");
+  const button = element({dataset: {switchLocalAgyAccount: account.id, email: account.email}});
+  const dom = installDocument({"[data-switch-local-agy-account]": [button]});
+  const oldWindow = globalThis.window;
+  globalThis.window = {confirm: () => true};
+  t.after(() => { dom.restore(); globalThis.window = oldWindow; });
+  const messages = [];
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({
+    error: "agy_local_switch_rollback_failed", message: "fixture-private-detail",
+  }), {status: 500}));
+  bindAgyAccounts({
+    changed: async () => assert.fail("failed switches must not reload"),
+    setMessage: (kind, message) => messages.push({kind, message}),
+  });
+
+  await button.click();
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "切到本机");
+  assert.equal(messages[0].kind, "error");
+  assert.match(messages[0].message, /严重错误[\s\S]*重新登录原账号/);
+  assert.doesNotMatch(messages[0].message, /fixture-private-detail/);
 });

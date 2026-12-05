@@ -715,6 +715,10 @@ class APIClient {
     return this.request("/api/v1/agy-accounts/local-usage", {method: "POST", body: JSON.stringify({email})});
   }
 
+  switchLocalAgyAccount(id: string): Promise<{ok: boolean; local_login: AgyLocalLogin; switched_at: string | null}> {
+    return this.request(`/api/v1/agy-accounts/${encodeURIComponent(id)}/switch-local`, {method: "POST"});
+  }
+
   importAgyAccount(json: string): Promise<AgyImportResult> {
     return this.request("/api/v1/agy-accounts/import-json", {method: "POST", body: json});
   }

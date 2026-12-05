@@ -113,9 +113,13 @@ func (m *Manager) importCockpitEntry(ctx context.Context, entry cockpitEntry) (d
 }
 
 func (m *Manager) accountForImport(ctx context.Context, email string) (domain.AgyAccount, func(), error) {
+	return m.lockAccountByEmail(ctx, email, m.store)
+}
+
+func (m *Manager) lockAccountByEmail(ctx context.Context, email string, accounts agyAccountReader) (domain.AgyAccount, func(), error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	items, err := m.store.ListAgyAccounts(ctx)
+	items, err := accounts.ListAgyAccounts(ctx)
 	if err != nil {
 		return domain.AgyAccount{}, nil, ErrAccountStore
 	}

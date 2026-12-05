@@ -5,6 +5,9 @@ import "strings"
 // localCredentialUser is the Windows Credential Manager user agy writes.
 const localCredentialUser = "antigravity"
 
+// CRED_MAX_CREDENTIAL_BLOB_SIZE in wincred.h.
+const maxLocalCredentialBytes = 5 * 512
+
 // parseLocalCredential validates the user and size of a credential blob before
 // it is parsed as a native token. It is shared by the Windows reader and by
 // tests that cannot call CredRead.
