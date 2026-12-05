@@ -397,6 +397,18 @@ type Model struct {
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
+type AgyAccount struct {
+	ID                   string    `json:"id"`
+	Label                string    `json:"label"`
+	Email                string    `json:"email"`
+	CredentialRef        string    `json:"-"`
+	CredentialConfigured bool      `json:"credential_configured"`
+	DeletionPending      bool      `json:"-"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+	LastUsedAt           time.Time `json:"last_used_at,omitzero"`
+}
+
 type CodexAccount struct {
 	ID                   string             `json:"id"`
 	Label                string             `json:"label"`

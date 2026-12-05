@@ -20,8 +20,19 @@ func isCodexCredential(ref string) bool {
 	return ok && auth && id != "" && !strings.Contains(id, "/")
 }
 
-func (s *FileStore) decryptCodexCredential(ref, encoded string) (string, error) {
-	aead, err := s.codexAEAD(false)
+func isAgyCredential(ref string) bool {
+	return strings.HasPrefix(ref, "agy-account/")
+}
+
+func accountEncryptedPrefix(ref string) string {
+	if isAgyCredential(ref) {
+		return "agy-aes-gcm-v1:"
+	}
+	return codexEncryptedPrefix
+}
+
+func (s *FileStore) decryptAccountCredential(ref, encoded string) (string, error) {
+	aead, err := s.accountAEAD(false)
 	if err != nil {
 		return "", err
 	}
@@ -33,39 +44,39 @@ func (s *FileStore) decryptCodexCredential(ref, encoded string) (string, error) 
 	return string(plain), err
 }
 
-func (s *FileStore) encryptCodexCredential(ref, value string, createKey bool) (string, error) {
-	aead, err := s.codexAEAD(createKey)
+func (s *FileStore) encryptAccountCredential(ref, value string, createKey bool) (string, error) {
+	aead, err := s.accountAEAD(createKey)
 	if err != nil {
 		return "", err
 	}
 	sealed := aead.Seal(nil, nil, []byte(value), []byte(ref))
-	return codexEncryptedPrefix + base64.RawStdEncoding.EncodeToString(sealed), nil
+	return accountEncryptedPrefix(ref) + base64.RawStdEncoding.EncodeToString(sealed), nil
 }
 
-func (s *FileStore) codexAEAD(create bool) (cipher.AEAD, error) {
-	if s.codexCipher != nil {
-		return s.codexCipher, nil
+func (s *FileStore) accountAEAD(create bool) (cipher.AEAD, error) {
+	if s.accountCipher != nil {
+		return s.accountCipher, nil
 	}
 	path := s.path + ".key"
 	key, err := os.ReadFile(path)
 	if create && errors.Is(err, os.ErrNotExist) {
-		key, err = createCodexKey(path)
+		key, err = createAccountKey(path)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("load Codex credential key: %w", err)
+		return nil, fmt.Errorf("load account credential key: %w", err)
 	}
 	if len(key) != 32 {
-		return nil, errors.New("invalid Codex credential key")
+		return nil, errors.New("invalid account credential key")
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	s.codexCipher, err = cipher.NewGCMWithRandomNonce(block)
-	return s.codexCipher, err
+	s.accountCipher, err = cipher.NewGCMWithRandomNonce(block)
+	return s.accountCipher, err
 }
 
-func createCodexKey(path string) ([]byte, error) {
+func createAccountKey(path string) ([]byte, error) {
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	temp, err := os.CreateTemp(filepath.Dir(path), "secrets-*.key")

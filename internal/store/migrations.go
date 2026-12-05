@@ -4428,6 +4428,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateBackendSessionUsage(ctx); err != nil {
 		return fmt.Errorf("apply schema v174 backend session usage: %w", err)
 	}
+	if err := s.migrateAgyAccounts(ctx); err != nil {
+		return fmt.Errorf("apply schema v175 agy accounts: %w", err)
+	}
 	return nil
 }
 

@@ -14,11 +14,11 @@ import (
 )
 
 type FileStore struct {
-	mu          sync.RWMutex
-	path        string
-	values      map[string]string
-	diskValues  map[string]string
-	codexCipher cipher.AEAD
+	mu            sync.RWMutex
+	path          string
+	values        map[string]string
+	diskValues    map[string]string
+	accountCipher cipher.AEAD
 }
 
 func Open(path string) (*FileStore, error) {
@@ -37,19 +37,27 @@ func Open(path string) (*FileStore, error) {
 	if store.diskValues == nil {
 		store.diskValues = map[string]string{}
 	}
-	store.loadCodexCredentials()
+	store.loadAccountCredentials()
 	return store, nil
 }
 
 func (s *FileStore) PutMany(values map[string]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for ref := range values {
+		if isAgyCredential(ref) {
+			return errors.New("agy credentials require the account store")
+		}
+	}
 	return s.putLocked(values)
 }
 
 func (s *FileStore) Get(key string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if isAgyCredential(key) {
+		return "", false
+	}
 	value, ok := s.values[key]
 	return value, ok
 }
@@ -57,6 +65,15 @@ func (s *FileStore) Get(key string) (string, bool) {
 func (s *FileStore) DeleteMany(keys []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, key := range keys {
+		if isAgyCredential(key) {
+			return errors.New("agy credentials require the account store")
+		}
+	}
+	return s.deleteLocked(keys)
+}
+
+func (s *FileStore) deleteLocked(keys []string) error {
 	next := maps.Clone(s.values)
 	disk := maps.Clone(s.diskValues)
 	changed := false
@@ -81,7 +98,7 @@ func (s *FileStore) Resolve(names []string) map[string]string {
 	defer s.mu.RUnlock()
 	result := make(map[string]string, len(names))
 	for _, name := range names {
-		if value := s.values[name]; value != "" {
+		if value := s.values[name]; value != "" && !isAgyCredential(name) {
 			result[name] = value
 		}
 	}
@@ -108,8 +125,8 @@ func (s *FileStore) putLocked(values map[string]string) error {
 			continue
 		}
 		next[ref], disk[ref] = value, value
-		if isCodexCredential(ref) {
-			sealed, err := s.encryptCodexCredential(ref, value, createKey)
+		if isCodexCredential(ref) || isAgyCredential(ref) {
+			sealed, err := s.encryptAccountCredential(ref, value, createKey)
 			if err != nil {
 				return err
 			}
@@ -141,22 +158,27 @@ func (s *FileStore) persistLocked(next, disk map[string]string) error {
 	return nil
 }
 
-func (s *FileStore) loadCodexCredentials() {
+func (s *FileStore) loadAccountCredentials() {
 	s.values = maps.Clone(s.diskValues)
 	legacy := map[string]string{}
 	unavailable := 0
 	for ref, value := range s.diskValues {
-		if !isCodexCredential(ref) {
+		if !isCodexCredential(ref) && !isAgyCredential(ref) {
 			continue
 		}
-		encoded, encrypted := strings.CutPrefix(value, codexEncryptedPrefix)
+		encoded, encrypted := strings.CutPrefix(value, accountEncryptedPrefix(ref))
 		if !encrypted {
+			if isAgyCredential(ref) {
+				delete(s.values, ref)
+				unavailable++
+				continue
+			}
 			if value != "" {
 				legacy[ref] = value
 			}
 			continue
 		}
-		decoded, err := s.decryptCodexCredential(ref, encoded)
+		decoded, err := s.decryptAccountCredential(ref, encoded)
 		if err != nil {
 			delete(s.values, ref)
 			unavailable++
@@ -165,7 +187,7 @@ func (s *FileStore) loadCodexCredentials() {
 		s.values[ref] = decoded
 	}
 	if unavailable != 0 {
-		slog.Warn("Some Codex credentials could not be decrypted", "accounts", unavailable)
+		slog.Warn("Some account credentials could not be decrypted", "accounts", unavailable)
 	}
 	if len(legacy) != 0 {
 		if err := s.putLocked(legacy); err != nil {

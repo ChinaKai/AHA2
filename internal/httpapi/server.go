@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
+	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/browser"
@@ -49,6 +50,7 @@ type Config struct {
 	Hardware          *hardware.Manager
 	Browser           *browser.Service
 	Desktop           *desktop.Manager
+	AgyAccounts       *agyaccount.Manager
 	CodexAccounts     *codexaccount.Manager
 	AgentCapabilities *agentapi.Capabilities
 
@@ -116,6 +118,7 @@ type Server struct {
 	hardware                 *hardware.Manager
 	browser                  *browser.Service
 	desktop                  *desktop.Manager
+	agyAccounts              *agyaccount.Manager
 	codexAccounts            *codexaccount.Manager
 	agentCapabilities        *agentapi.Capabilities
 	attachmentLimit          int64
@@ -256,6 +259,7 @@ func New(config Config) *Server {
 		hardware:                 config.Hardware,
 		browser:                  config.Browser,
 		desktop:                  config.Desktop,
+		agyAccounts:              config.AgyAccounts,
 		codexAccounts:            config.CodexAccounts,
 		agentCapabilities:        config.AgentCapabilities,
 		attachmentLimit:          attachmentLimit,
@@ -484,6 +488,10 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/providers/{id}/model-detection-jobs/{job}/cancel", s.withAuth(http.HandlerFunc(s.cancelModelDetectionJob)))
 	mux.Handle("POST /api/v1/providers/{id}/model-probes", s.withAuth(http.HandlerFunc(s.probeProviderModel)))
 	mux.Handle("POST /api/v1/providers/add-models", s.withAuth(http.HandlerFunc(s.addModelsHandler)))
+	mux.Handle("GET /api/v1/agy-accounts", s.withAuth(http.HandlerFunc(s.listAgyAccounts)))
+	mux.Handle("POST /api/v1/agy-accounts/import-json", s.withAuth(http.HandlerFunc(s.importAgyAccount)))
+	mux.Handle("POST /api/v1/agy-accounts/import-local", s.withAuth(http.HandlerFunc(s.importLocalAgyAccount)))
+	mux.Handle("DELETE /api/v1/agy-accounts/{id}", s.withAuth(http.HandlerFunc(s.deleteAgyAccount)))
 	mux.Handle("GET /api/v1/codex-accounts", s.withAuth(http.HandlerFunc(s.listCodexAccounts)))
 	mux.Handle("POST /api/v1/codex-accounts/import-local", s.withAuth(http.HandlerFunc(s.importLocalCodexAccount)))
 	mux.Handle("POST /api/v1/codex-accounts/import", s.withAuth(http.HandlerFunc(s.importCodexAccount)))

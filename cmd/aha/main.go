@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
+	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/backend"
@@ -491,6 +492,10 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		logger.Warn("owner registration is open", "setup_token_file", options.setupTokenFile)
 	}
 	authService := auth.NewService(database, options.setupToken, 14*24*time.Hour)
+	agyAccounts := agyaccount.New(database, secretStore)
+	if err := agyAccounts.Reconcile(ctx); err != nil {
+		logger.Warn("could not finish agy account storage reconciliation")
+	}
 	codexAccounts := codexaccount.New(ctx, database, secretStore, absoluteDataDir, options.codexBinary)
 	codexAccounts.SetProxyRuntime(proxyRuntime)
 	executor := execution.Executor{
@@ -658,6 +663,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		Secrets:                secretStore,
 		Hardware:               hardwareManager,
 		Browser:                browserService,
+		AgyAccounts:            agyAccounts,
 		CodexAccounts:          codexAccounts,
 		AgentCapabilities:      agentCapabilities,
 		AgentContextTimeout:    options.agentContextTimeout,
