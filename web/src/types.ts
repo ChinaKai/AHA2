@@ -527,6 +527,16 @@ export interface AgyImportResult {
   failed: {index: number; email?: string; reason: string; detail?: string}[];
 }
 
+export interface AgyLogin {
+  id: string;
+  status: "awaiting_input" | "submitting" | "succeeded" | "failed" | "expired" | "cancelled";
+  auth_url?: string;
+  account?: AgyAccount;
+  error?: string;
+  started_at: string;
+  updated_at: string;
+}
+
 export interface CodexAccount {
   id: string;
   label: string;

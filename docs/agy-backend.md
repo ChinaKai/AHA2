@@ -18,11 +18,30 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 
 ### 官方账号
 
-在 Cockpit Tools 的 Antigravity 账号页导出 JSON，再到「模型 → agy 官方账号」上传。文件为 1–25 条账号的 JSON 数组，最大 256 KiB。每条需要 `email` 和 `refresh_token`，可附带 `project_id`、`tags` 和 `notes`，AHA 忽略这三个字段。邮箱按小写匹配，refresh token 不得带空白或控制字符，最大 8 KiB。
+「模型 → agy 官方账号」右上角是「添加账号」，结构与 Codex 官方账号一致。对话框里可以用浏览器 OAuth 登录、导入 Cockpit Tools 导出的 JSON，或直接导入 AHA 服务主机的本机 agy 登录。账号卡片只显示备注、邮箱和凭据状态；列表、删除和按账号选择的行为不变。
 
-导入时，AHA 在服务主机上用配置的 `agy` 可执行文件启动一次隔离的 ACP 会话，让 CLI 自行刷新并回写凭据。服务主机需要能运行该 CLI 并访问 Antigravity 服务。AHA 核对回写的邮箱，只保存匹配的凭据。重新导入同一邮箱会更新已有账号，失败会保留原凭据。页面显示新增、更新和每条失败的原因。
+**OAuth 登录。** 打开对话框时，AHA 在服务主机上用配置的 `agy` 可执行文件启动一次隔离的 `agy acp --login --gemini-dir <临时 profile>`（设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`），把 CLI 自己打印的授权链接显示出来。授权成功后，把浏览器地址栏中的完整 Callback URL 或授权码粘贴回对话框；AHA 只把它写入 CLI 的 stdin 并回车，不自行拼接 Google OAuth URL，也不做 token exchange。CLI 退出后，AHA 读取临时 profile 里的 token 文件、核对邮箱，再写入现有的加密凭据和账号目录。登录 10 分钟过期，同一次登录只接受一次提交；失败、超时或取消会终止进程树并清理临时目录和 token。API 不返回 token 或 CLI 原始输出，日志和审计只记录登录 id、状态和错误代码。临时 profile 位于服务主机的系统临时目录，权限受限；使用相同操作系统账户的进程仍可能读取运行中的 token。
+
+```
+POST   /api/v1/agy-accounts/login
+GET    /api/v1/agy-accounts/login/{id}
+POST   /api/v1/agy-accounts/login/{id}/callback
+DELETE /api/v1/agy-accounts/login/{id}
+```
+
+**Cockpit JSON。** 在 Cockpit Tools 的 Antigravity 账号页导出 JSON，在「选择 JSON 文件」中上传。文件为 1–25 条账号的 JSON 数组，最大 256 KiB。每条需要 `email` 和 `refresh_token`，可附带 `project_id`、`tags` 和 `notes`，AHA 忽略这三个字段。邮箱按小写匹配，refresh token 不得带空白或控制字符，最大 8 KiB。
+
+导入时，AHA 在服务主机上用配置的 `agy` 可执行文件启动一次隔离的 ACP 会话，让 CLI 自行刷新并回写凭据。AHA 核对回写的邮箱，只保存匹配的凭据。重新导入同一邮箱会更新已有账号，失败会保留原凭据。对话框显示新增、更新和每条失败的原因。
 
 `POST /api/v1/agy-accounts/import-json` 的请求体是导出的 JSON 数组。文件格式或总量不合规时整个请求失败。合法数组返回 `created`、`updated`、`failed`，其中 `failed` 包含从 1 开始的行号、可用的邮箱和错误代码。
+
+**本机登录。** 对话框的「导入本机登录」读取 AHA 服务进程所在用户的本机 agy 登录，不读取 SSH 或 WSL Workspace 用户的登录。Linux/macOS 读取 `~/.gemini/antigravity-cli/antigravity-oauth-token`，只接受常规文件并限制尺寸。Windows 通过 Credential Manager 读取 Generic 凭据 `gemini:antigravity`（user `antigravity`），blob 即原生 token JSON。凭据不存在时返回 `local_login_unavailable`，读取失败返回 `local_read_failed`，格式无效返回 `invalid_native_token`。
+
+```
+POST /api/v1/agy-accounts/import-local
+```
+
+OAuth 与本机导入共用同一条原生 token 路径：解析并核对邮箱后新增账号，或更新同邮箱的已有账号；保存失败保留原凭据。
 
 在创建 Task 或编辑 agy Agent 时，选择「agy 账号」。默认选项使用 Workspace 主机的既有登录。检测报告显示已安装 agy 但暂未取得主机模型列表时，可选择已导入账号和「CLI 当前模型」。指定其他模型时，运行中的 CLI 会验证它是否对所选账号可用。
 
@@ -30,7 +49,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 
 AHA 在同一服务进程内串行使用同一个账号，其他账号可以同时运行。CLI 的 profile 按后端会话保存在 Workspace 用户目录下的 `.aha2-agy-profiles`，与 Git checkout 分开。切换账号会开启新会话。AHA 在 Turn 内写入 `antigravity-cli/antigravity-oauth-token`，进程退出后核对邮箱和文件格式，再把刷新后的凭据写回加密存储，并清理运行时的 token 文件。POSIX profile 和 token 权限分别为 `0700` 和 `0600`，Windows 通过用户 ACL 限制访问。使用相同操作系统账户的进程仍能读取运行中的 profile。AHA 进程崩溃、无法确认远程进程退出或无法写回加密存储时，执行主机上可能保留 token 文件。恢复前确认旧进程已经退出，再按需从该 profile 安全回收或删除凭据文件。
 
-Windows 也使用 Cockpit Tools 导出的 JSON。AHA 启动导入验证和受管账号时会设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。Windows Credential Manager 中的登录可继续通过主机默认选项使用。
+Windows 使用 Cockpit Tools 导出的 JSON、Credential Manager 本机登录或浏览器 OAuth。AHA 启动导入验证、OAuth 登录和受管账号时会设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。
 
 ### 检测状态
 

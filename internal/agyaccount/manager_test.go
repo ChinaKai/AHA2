@@ -94,7 +94,7 @@ func TestNativeTokenValidationAndEncryptedStorage(t *testing.T) {
 
 func seedAccount(t *testing.T, manager *Manager) domain.AgyAccount {
 	t.Helper()
-	item, err := manager.saveImportedCredential(t.Context(), domain.AgyAccount{}, "owner@example.test", syntheticToken)
+	item, err := manager.saveImportedCredential(t.Context(), domain.AgyAccount{}, "owner@example.test", syntheticToken, "")
 	if err != nil {
 		t.Fatal(err)
 	}

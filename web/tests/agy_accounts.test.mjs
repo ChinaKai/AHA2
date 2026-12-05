@@ -7,52 +7,190 @@ const moduleURL = new URL("../build/agy_accounts.js", import.meta.url);
 const source = await readFile(moduleURL, "utf8");
 const {applyLocale} = await import(new URL(source.match(/from "(\.\/i18n\.js[^"]*)"/)[1], moduleURL));
 
-test("agy importer only offers Cockpit JSON and shows file errors in red", async t => {
-  applyLocale("en-US");
-  const body = "[{";
-  const changeHandlers = new Map();
-  const fileInput = {
-    value: "fixture.json",
-    files: [{size: body.length, text: async () => body}],
-    addEventListener: (event, callback) => changeHandlers.set(event, callback),
+function element(extra = {}) {
+  const listeners = new Map();
+  const classes = new Set();
+  return {
+    value: "", textContent: "", innerHTML: "", files: null, disabled: false, hidden: false, opened: false,
+    classList: {
+      toggle: (name, on) => { if (on) classes.add(name); else classes.delete(name); },
+      add: name => classes.add(name),
+      delete: name => classes.delete(name),
+      contains: name => classes.has(name),
+    },
+    addEventListener: (event, callback) => listeners.set(event, callback),
+    dispatch: async event => listeners.get(event)?.(),
+    setAttribute(name, value) { this.attributes = {...(this.attributes || {}), [name]: String(value)}; },
+    removeAttribute(name) { if (this.attributes) delete this.attributes[name]; },
+    getAttribute(name) { return this.attributes?.[name] ?? null; },
+    showModal() { this.opened = true; },
+    close() { this.opened = false; listeners.get("close")?.(); },
+    click() { return listeners.get("click")?.(); },
+    ...extra,
   };
-  t.mock.method(globalThis, "fetch", async (path, options) => {
-    assert.equal(path, "/api/v1/agy-accounts/import-json");
-    assert.equal(options.body, body);
-    return new Response(JSON.stringify({error: "agy_import_invalid"}), {status: 400});
-  });
-  const oldDocument = globalThis.document;
+}
+
+function installDocument(entries) {
+  const elements = new Map(Object.entries(entries));
+  const old = globalThis.document;
   globalThis.document = {
-    querySelector: selector => selector === "#agy-account-file" ? fileInput : null,
+    querySelector: selector => elements.get(selector) || null,
     querySelectorAll: () => [],
   };
-  t.after(() => {
-    globalThis.document = oldDocument;
-    applyLocale("zh-CN");
-  });
+  return {elements, restore: () => { globalThis.document = old; }};
+}
 
-  const page = renderAgyAccounts([]);
-  assert.match(page, /accept="\.json,application\/json"/);
-  assert.match(page, /Export JSON from the Antigravity accounts page in Cockpit Tools/);
-  assert.doesNotMatch(page, /import-local|Import local login|generated token file/);
-  const feedback = [];
-  bindAgyAccounts({
-    changed: () => assert.fail("failed JSON must not reload the account list"),
-    setImportFeedback: result => feedback.push(result),
-    setMessage: () => assert.fail("expected importer feedback"),
-  });
-  await changeHandlers.get("change")();
-  assert.deepEqual(feedback.map(entry => entry.kind), ["pending", "error"]);
-  assert.match(renderAgyAccounts([], feedback[1]), /class="banner error" role="alert">\s*Could not read the Cockpit Tools export/);
+const authURL = "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&scope=openid";
+const account = {id: "agy-1", label: "owner@example.test", email: "owner@example.test", credential_configured: true};
+
+test("agy accounts card offers add-account dialog and no Cockpit Tools instructions", () => {
+  applyLocale("zh-CN");
+  try {
+    const page = renderAgyAccounts([]);
+    assert.match(page, /id="add-agy-account"[\s\S]*?添加账号/);
+    assert.doesNotMatch(page, /Cockpit Tools/);
+    assert.match(page, /id="agy-account-dialog"/);
+    assert.match(page, /复制浏览器地址栏中的完整 Callback URL 或授权码/);
+    assert.match(page, /id="import-local-agy-account">导入本机登录/);
+    assert.match(page, /id="import-agy-json">选择 JSON 文件/);
+    assert.match(page, /id="submit-agy-callback" class="primary">添加账号/);
+    assert.match(page, /id="agy-account-json" accept="\.json,application\/json" hidden/);
+    assert.match(page, /添加账号后，即可在 Task 的执行配置中选择/);
+    applyLocale("en-US");
+    const english = renderAgyAccounts([]);
+    assert.match(english, /id="add-agy-account"[\s\S]*?Add account/);
+    assert.doesNotMatch(english, /Cockpit Tools/);
+    assert.match(english, /Import local login/);
+    assert.match(english, /Choose JSON file/);
+  } finally {
+    applyLocale("zh-CN");
+  }
 });
 
-test("agy importer renders the full partial result and escapes account details", () => {
-  const html = renderAgyAccounts([], {
-    kind: "error",
-    message: "Created 1, updated 0, failed 1.",
-    details: ["Row 2 (<fixture@example.test>) · Invalid record."],
+test("starting a login shows the CLI authorization URL and submitting the code adds the account", async t => {
+  applyLocale("zh-CN");
+  const dialog = element();
+  const auth = element();
+  const callback = element();
+  const label = element();
+  const loginStatus = element();
+  const importStatus = element();
+  const add = element();
+  const copy = element();
+  const local = element();
+  const choose = element();
+  const submit = element();
+  const file = element();
+  const dom = installDocument({
+    "#agy-account-dialog": dialog, "#agy-auth-url": auth, "#agy-callback-url": callback,
+    "#agy-account-label": label, "#agy-login-status": loginStatus, "#agy-import-status": importStatus,
+    "#add-agy-account": add, "#copy-agy-auth-url": copy, "#import-local-agy-account": local,
+    "#import-agy-json": choose, "#submit-agy-callback": submit, "#agy-account-json": file,
   });
-  assert.match(html, /class="banner error" role="alert"/);
-  assert.match(html, /Created 1, updated 0, failed 1/);
-  assert.match(html, /Row 2 \(&lt;fixture@example\.test&gt;\)/);
+  const calls = [];
+  const messages = [];
+  let changed = 0;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push({path: String(path), method: options?.method || "GET", body: options?.body});
+    if (path === "/api/v1/agy-accounts/login") {
+      return new Response(JSON.stringify({ok: true, login: {id: "login-1", status: "awaiting_input", auth_url: authURL}}), {status: 202});
+    }
+    if (path === "/api/v1/agy-accounts/login/login-1/callback") {
+      return new Response(JSON.stringify({ok: true, login: {id: "login-1", status: "succeeded"}, account}), {status: 201});
+    }
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+
+  bindAgyAccounts({changed: async () => { changed++; }, setMessage: (kind, message) => messages.push({kind, message})});
+  await add.dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(dialog.opened, true);
+  assert.equal(auth.value, authURL);
+  assert.match(loginStatus.textContent, /授权链接已生成/);
+
+  callback.value = "https://antigravity.google/oauth-callback?code=fixture-code";
+  label.value = "工作账号";
+  await submit.dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  const callbackCall = calls.find(call => call.path.endsWith("/callback"));
+  assert.equal(callbackCall.method, "POST");
+  assert.deepEqual(JSON.parse(callbackCall.body), {
+    callback_url: "https://antigravity.google/oauth-callback?code=fixture-code", label: "工作账号",
+  });
+  assert.equal(changed, 1);
+  assert.deepEqual(messages, [{kind: "notice", message: "agy 账号已添加。"}]);
+  assert.equal(dialog.opened, false);
+});
+
+test("a failed OAuth start and failed local import stay readable and red", async t => {
+  applyLocale("zh-CN");
+  const loginStatus = element();
+  const add = element();
+  const local = element();
+  const dialog = element();
+  const dom = installDocument({
+    "#agy-account-dialog": dialog, "#agy-auth-url": element(), "#agy-callback-url": element(),
+    "#agy-account-label": element(), "#agy-login-status": loginStatus, "#agy-import-status": element(),
+    "#add-agy-account": add, "#copy-agy-auth-url": element(), "#import-local-agy-account": local,
+    "#import-agy-json": element(), "#submit-agy-callback": element(), "#agy-account-json": element(),
+  });
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/v1/agy-accounts/login") {
+      return new Response(JSON.stringify({error: "agy_login_start_failed"}), {status: 503});
+    }
+    if (path === "/api/v1/agy-accounts/import-local") {
+      return new Response(JSON.stringify({error: "local_login_unavailable"}), {status: 409});
+    }
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+
+  bindAgyAccounts({changed: async () => assert.fail("failed operations must not reload"), setMessage: () => assert.fail("errors stay in the dialog")});
+  await add.dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(loginStatus.textContent, /无法在 AHA 服务主机上启动 agy 登录/);
+  assert.equal(loginStatus.classList.contains("bad"), true);
+
+  await local.dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(loginStatus.textContent, /找不到可导入的 agy 登录/);
+  assert.equal(loginStatus.classList.contains("bad"), true);
+});
+
+test("JSON import reports created, updated and per-row failures inside the dialog", async t => {
+  applyLocale("zh-CN");
+  const importStatus = element();
+  const choose = element();
+  const fileInput = element({files: [{size: 10, text: async () => "[]"}]});
+  const dom = installDocument({
+    "#agy-account-dialog": element(), "#agy-auth-url": element(), "#agy-callback-url": element(),
+    "#agy-account-label": element(), "#agy-login-status": element(), "#agy-import-status": importStatus,
+    "#add-agy-account": element(), "#copy-agy-auth-url": element(), "#import-local-agy-account": element(),
+    "#import-agy-json": choose, "#submit-agy-callback": element(), "#agy-account-json": fileInput,
+  });
+  let changed = 0;
+  const messages = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    assert.equal(path, "/api/v1/agy-accounts/import-json");
+    return new Response(JSON.stringify({
+      created: [account], updated: [],
+      failed: [{index: 2, email: "dup@example.test", reason: "invalid", detail: "duplicate_email"}],
+    }), {status: 200});
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+
+  bindAgyAccounts({
+    changed: async () => { changed++; },
+    setMessage: (kind, message) => messages.push({kind, message}),
+  });
+  await fileInput.dispatch("change");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(importStatus.textContent, /新增 1 个，更新 0 个，失败 1 个/);
+  assert.match(importStatus.textContent, /第 2 条（dup@example\.test） · 邮箱在文件内重复/);
+  assert.equal(importStatus.classList.contains("bad"), true);
+  assert.equal(changed, 1);
+  assert.deepEqual(messages.map(entry => entry.kind), ["error"]);
+  assert.match(messages[0].message, /第 2 条（dup@example\.test） · 邮箱在文件内重复/);
 });

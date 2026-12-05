@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
@@ -24,6 +25,12 @@ type Manager struct {
 
 	lockMu sync.Mutex
 	locks  map[string]*accountLock
+
+	loginMu     sync.Mutex
+	logins      map[string]*loginSession
+	loginBinary string
+	loginTTL    time.Duration
+	localReader func() ([]byte, error)
 }
 
 type accountLock struct {
@@ -32,7 +39,28 @@ type accountLock struct {
 }
 
 func New(database *store.Store, secrets *secrets.FileStore, bootstrap func(context.Context, string) (string, error)) *Manager {
-	return &Manager{store: database, secrets: secrets, bootstrap: bootstrap, locks: make(map[string]*accountLock)}
+	return &Manager{
+		store: database, secrets: secrets, bootstrap: bootstrap, locks: make(map[string]*accountLock),
+		logins: make(map[string]*loginSession), loginBinary: "agy", loginTTL: DefaultLoginTTL,
+		localReader: readLocalToken,
+	}
+}
+
+// SetAgyBinary configures the CLI used for OAuth login on the AHA server host.
+func (m *Manager) SetAgyBinary(binary string) { m.loginBinary = binary }
+
+// SetLoginTTL shortens the login lifetime; production keeps the default.
+func (m *Manager) SetLoginTTL(ttl time.Duration) {
+	if ttl > 0 {
+		m.loginTTL = ttl
+	}
+}
+
+// SetLocalTokenReader replaces the platform credential reader in tests.
+func (m *Manager) SetLocalTokenReader(reader func() ([]byte, error)) {
+	if reader != nil {
+		m.localReader = reader
+	}
 }
 
 // LockAccount holds exclusive access through profile preparation, execution and

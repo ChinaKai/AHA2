@@ -7,6 +7,7 @@ import type {
   CodexAccount,
   AgyAccount,
   AgyImportResult,
+  AgyLogin,
   CodexImportResult,
   CodexLogin,
   ChannelContact,
@@ -713,6 +714,28 @@ class APIClient {
 
   deleteAgyAccount(id: string): Promise<{ok: boolean}> {
     return this.request(`/api/v1/agy-accounts/${encodeURIComponent(id)}`, {method: "DELETE"});
+  }
+
+  importLocalAgyAccount(): Promise<{account: AgyAccount}> {
+    return this.request("/api/v1/agy-accounts/import-local", {method: "POST", body: "{}"});
+  }
+
+  startAgyLogin(): Promise<{login: AgyLogin}> {
+    return this.request("/api/v1/agy-accounts/login", {method: "POST", body: "{}"});
+  }
+
+  agyLoginStatus(id: string): Promise<{login: AgyLogin}> {
+    return this.request(`/api/v1/agy-accounts/login/${encodeURIComponent(id)}`);
+  }
+
+  submitAgyCallback(id: string, callbackURL: string, label: string): Promise<{login: AgyLogin; account: AgyAccount}> {
+    return this.request(`/api/v1/agy-accounts/login/${encodeURIComponent(id)}/callback`, {
+      method: "POST", body: JSON.stringify({callback_url: callbackURL, label}),
+    });
+  }
+
+  cancelAgyLogin(id: string): Promise<{ok: boolean; login: AgyLogin}> {
+    return this.request(`/api/v1/agy-accounts/login/${encodeURIComponent(id)}`, {method: "DELETE"});
   }
 
   codexAccounts(): Promise<{accounts: CodexAccount[]}> {

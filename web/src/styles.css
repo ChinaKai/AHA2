@@ -1737,6 +1737,7 @@ label.model-add-override { margin-block: 10px 4px; }
 .model-row-actions .icon-button { width: 36px; min-width: 36px; min-height: 36px; padding: 0; }
 .model-row-actions .health-check-button { min-height: 36px; padding: 0 10px; font-size: 11px; white-space: nowrap; }
 .detect-status { margin-top: 10px; color: var(--muted); font-size: 11px; }
+.detect-status.bad { color: var(--red); }
 .two { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
 .hardware-resource-dialog [hidden] { display: none !important; }
 .hardware-adb-usb-row { display: flex; gap: 8px; align-items: flex-end; }

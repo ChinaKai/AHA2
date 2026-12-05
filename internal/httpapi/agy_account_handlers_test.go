@@ -34,6 +34,8 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	}
 	const token = `{"token":{"access_token":"fixture-access-marker","refresh_token":"fixture-refresh-marker","token_type":"Bearer","expiry":"2099-01-01T10:00:00Z"},"auth_method":"consumer","id_token_email":"test@example.test"}`
 	manager := agyaccount.New(db, secretStore, func(context.Context, string) (string, error) { return token, nil })
+	// Tests must never read the real login of the user running them.
+	manager.SetLocalTokenReader(func() ([]byte, error) { return nil, agyaccount.ErrLocalUnavailable })
 	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), AgyAccounts: manager}).Handler())
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)
@@ -72,7 +74,8 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	call(http.MethodGet, "", "", "", http.StatusUnauthorized)
 	csrf := registerOwner(t, client, server.URL)
 	call(http.MethodPost, "/import-json", "", body, http.StatusForbidden)
-	call(http.MethodPost, "/import-local", csrf, "", http.StatusNotFound)
+	call(http.MethodPost, "/import-local", "", "", http.StatusForbidden)
+	call(http.MethodPost, "/import-local", csrf, "", http.StatusConflict)
 	call(http.MethodPost, "/import-json", csrf, token, http.StatusBadRequest)
 	call(http.MethodPost, "/import-json", csrf, "[{", http.StatusBadRequest)
 	call(http.MethodPost, "/import-json", csrf, body+strings.Repeat(" ", agyaccount.MaxCockpitBytes), http.StatusRequestEntityTooLarge)

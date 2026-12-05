@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"io"
@@ -52,6 +53,136 @@ func (s *Server) importAgyAccount(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "agy_account.update_credential", "agy_account", item.ID, nil)
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) importLocalAgyAccount(w http.ResponseWriter, r *http.Request) {
+	if s.agyAccounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
+		return
+	}
+	account, _, err := s.agyAccounts.ImportLocal(r.Context())
+	if err != nil {
+		status, code := agyLocalImportError(err)
+		writeError(w, status, code)
+		return
+	}
+	s.audit(r, "agy_account.import_local", "agy_account", account.ID, nil)
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "account": account})
+}
+
+func agyLocalImportError(err error) (int, string) {
+	switch {
+	case errors.Is(err, agyaccount.ErrLocalUnavailable):
+		return http.StatusConflict, "local_login_unavailable"
+	case errors.Is(err, agyaccount.ErrLocalRead):
+		return http.StatusBadRequest, "local_read_failed"
+	case errors.Is(err, agyaccount.ErrInvalidToken):
+		return http.StatusBadRequest, "invalid_native_token"
+	case errors.Is(err, store.ErrAgyAccountInUse):
+		return http.StatusConflict, "agy_account_in_use"
+	case errors.Is(err, agyaccount.ErrAccountStore):
+		return http.StatusInternalServerError, "agy_account_store_failed"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusRequestTimeout, "import_cancelled"
+	default:
+		return http.StatusBadRequest, "import_failed"
+	}
+}
+
+func (s *Server) startAgyAccountLogin(w http.ResponseWriter, r *http.Request) {
+	if s.agyAccounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
+		return
+	}
+	login, err := s.agyAccounts.StartLogin()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "agy_login_start_failed")
+		return
+	}
+	s.audit(r, "agy_account.login_start", "agy_login", login.ID, nil)
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "login": login})
+}
+
+func (s *Server) agyAccountLoginStatus(w http.ResponseWriter, r *http.Request) {
+	if s.agyAccounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
+		return
+	}
+	login, err := s.agyAccounts.Login(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "agy_login_not_found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "login": login})
+}
+
+func (s *Server) submitAgyAccountCallback(w http.ResponseWriter, r *http.Request) {
+	if s.agyAccounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
+		return
+	}
+	var payload struct {
+		CallbackURL string `json:"callback_url"`
+		Label       string `json:"label"`
+	}
+	if err := decodeJSON(r, &payload); err != nil || len(payload.Label) > 256 {
+		writeError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	login, err := s.agyAccounts.SubmitCallback(r.Context(), r.PathValue("id"), payload.CallbackURL, payload.Label)
+	if err != nil {
+		status, code := agyLoginError(err, login)
+		body := map[string]any{"ok": false, "error": code}
+		if login.ID != "" {
+			body["login"] = login
+		}
+		writeJSON(w, status, body)
+		data := map[string]any{"status": login.Status}
+		if login.Error != "" {
+			data["code"] = login.Error
+		}
+		s.audit(r, "agy_account.login_failed", "agy_login", r.PathValue("id"), data)
+		return
+	}
+	accountID := ""
+	if login.Account != nil {
+		accountID = login.Account.ID
+	}
+	s.audit(r, "agy_account.login_complete", "agy_account", accountID, map[string]any{"login_id": login.ID})
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "login": login, "account": login.Account})
+}
+
+func agyLoginError(err error, login agyaccount.Login) (int, string) {
+	switch {
+	case errors.Is(err, agyaccount.ErrLoginNotFound):
+		return http.StatusNotFound, "agy_login_not_found"
+	case errors.Is(err, agyaccount.ErrLoginNotSubmittable):
+		return http.StatusConflict, "agy_login_not_ready"
+	case errors.Is(err, agyaccount.ErrLoginExpired), login.Status == agyaccount.LoginExpired:
+		return http.StatusGone, "agy_login_expired"
+	case errors.Is(err, agyaccount.ErrLoginInvalidInput):
+		return http.StatusBadRequest, "agy_login_invalid_input"
+	case errors.Is(err, context.Canceled):
+		return http.StatusRequestTimeout, "agy_login_cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "agy_login_timeout"
+	default:
+		return http.StatusBadRequest, "agy_login_failed"
+	}
+}
+
+func (s *Server) cancelAgyAccountLogin(w http.ResponseWriter, r *http.Request) {
+	if s.agyAccounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
+		return
+	}
+	login, err := s.agyAccounts.CancelLogin(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "agy_login_not_found")
+		return
+	}
+	s.audit(r, "agy_account.login_cancel", "agy_login", login.ID, map[string]any{"status": login.Status})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "login": login})
 }
 
 func (s *Server) deleteAgyAccount(w http.ResponseWriter, r *http.Request) {

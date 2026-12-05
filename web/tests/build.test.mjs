@@ -2297,10 +2297,11 @@ test("agy runtime picker preserves account choice and defaults to the host login
   assert.match(render({backend: "agy"}), /id="task-agy-account" ><option value="" selected>/);
   assert.match(render({backend: "codex"}), /id="task-agy-native-fields"[^>]*hidden/);
   assert.match(render({backend: "codex"}), /id="task-agy-account" disabled/);
-  const panel = renderAgyAccounts(agyAccounts, null);
+  const panel = renderAgyAccounts(agyAccounts);
   assert.match(panel, /data-delete-agy-account="agy-ready"/);
-  assert.match(panel, /id="import-agy-file"/);
-  assert.doesNotMatch(panel, /id="import-local-agy-account"/);
+  assert.match(panel, /id="add-agy-account"/);
+  assert.match(panel, /id="agy-account-dialog"/);
+  assert.match(panel, /id="import-local-agy-account"/);
 });
 
 test("runtime picker separates Env and Official Codex models", async () => {

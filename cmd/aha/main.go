@@ -495,6 +495,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	agyAccounts := agyaccount.New(database, secretStore, func(ctx context.Context, seed string) (string, error) {
 		return workspace.BootstrapAgyCredential(ctx, options.agyBinary, seed, agyaccount.MaxTokenBytes)
 	})
+	agyAccounts.SetAgyBinary(options.agyBinary)
 	if err := agyAccounts.Reconcile(ctx); err != nil {
 		logger.Warn("could not finish agy account storage reconciliation")
 	}

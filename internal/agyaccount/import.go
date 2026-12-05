@@ -105,7 +105,7 @@ func (m *Manager) importCockpitEntry(ctx context.Context, entry cockpitEntry) (d
 		return domain.AgyAccount{}, false, "identity_mismatch"
 	}
 	updated := item.ID != ""
-	item, err = m.saveImportedCredential(ctx, item, entry.email, credential)
+	item, err = m.saveImportedCredential(ctx, item, entry.email, credential, "")
 	if err != nil {
 		return domain.AgyAccount{}, false, "storage_failed"
 	}
@@ -129,7 +129,7 @@ func (m *Manager) accountForImport(ctx context.Context, email string) (domain.Ag
 	return domain.AgyAccount{}, func() {}, nil
 }
 
-func (m *Manager) saveImportedCredential(ctx context.Context, item domain.AgyAccount, email, credential string) (domain.AgyAccount, error) {
+func (m *Manager) saveImportedCredential(ctx context.Context, item domain.AgyAccount, email, credential, label string) (domain.AgyAccount, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -139,7 +139,10 @@ func (m *Manager) saveImportedCredential(ctx context.Context, item domain.AgyAcc
 	previous := item.CredentialRef
 	now := time.Now().UTC()
 	if item.ID == "" {
-		item = domain.AgyAccount{ID: domain.NewID("agy-account"), Label: email, Email: email, CreatedAt: now}
+		if label == "" {
+			label = email
+		}
+		item = domain.AgyAccount{ID: domain.NewID("agy-account"), Label: label, Email: email, CreatedAt: now}
 	}
 	item.UpdatedAt = now
 	item.CredentialConfigured = true
