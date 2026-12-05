@@ -72,7 +72,7 @@ GET /api/v1/agent/project/workspaces	httpapi	internal/httpapi/server.go	agentPro
 GET /api/v1/agent/skills	httpapi	internal/httpapi/server.go	agentSkills	agent_turn	v2:05d4cfa16434	pending	pending	pending	pending	pending
 GET /api/v1/agent/skills/{skill}	httpapi	internal/httpapi/server.go	agentSkill	agent_turn	v2:2b0a76972c08	pending	pending	pending	pending	pending
 GET /api/v1/agent/tasks/{task}	httpapi	internal/httpapi/server.go	agentTaskStatus	agent_turn	v2:ce22bcdaf370	pending	pending	pending	pending	pending
-GET /api/v1/agy-accounts	httpapi	internal/httpapi/server.go	listAgyAccounts	owner_session	v2:3c06b2fc5741	pending	pending	pending	pending	pending
+GET /api/v1/agy-accounts	httpapi	internal/httpapi/server.go	listAgyAccounts	owner_session	v2:0f87245137de	pending	pending	pending	pending	pending
 GET /api/v1/agy-accounts/login/{id}	httpapi	internal/httpapi/server.go	agyAccountLoginStatus	owner_session	v2:819f03c3c0fc	pending	pending	pending	pending	pending
 GET /api/v1/assistant	httpapi	internal/httpapi/server.go	ownerAssistant	owner_session	v2:3fae3fa6668c	pending	pending	pending	pending	pending
 GET /api/v1/assistant/hints	httpapi	internal/httpapi/server.go	ownerAssistantHints	owner_session	v2:ec7c76aa2ec9	pending	pending	pending	pending	pending
@@ -287,6 +287,7 @@ POST /api/v1/agent/turn/messages	httpapi	internal/httpapi/server.go	addAgentProg
 POST /api/v1/agent/workspace/mcp	httpapi	internal/httpapi/server.go	agentWorkspaceMCP	agent_turn	v2:e6d2bd93392a	none	Agent token; Turn capability and per-domain gate in the handler	MCP JSON-RPC transport only; every tool it serves is a row of task-mcp-tools.tsv or the pet tool catalog	internal/httpapi/agent_workspace_mcp_test.go:TestAgentWorkspaceMCPRequiresCapabilityAndDomainGate	transport_na
 POST /api/v1/agy-accounts/import-json	httpapi	internal/httpapi/server.go	importAgyAccount	owner_session	v2:e0602629c474	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/import-local	httpapi	internal/httpapi/server.go	importLocalAgyAccount	owner_session	v2:0f7db831a09f	pending	pending	pending	pending	pending
+POST /api/v1/agy-accounts/local-usage	httpapi	internal/httpapi/server.go	checkLocalAgyUsage	owner_session	v2:134e50dc7604	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login	httpapi	internal/httpapi/server.go	startAgyAccountLogin	owner_session	v2:93821e817a05	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go	submitAgyAccountCallback	owner_session	v2:06e7cdb2bfce	pending	pending	pending	pending	pending
 POST /api/v1/assistant/hints/dismiss	httpapi	internal/httpapi/server.go	dismissOwnerAssistantHint	owner_session	v2:cc6212cacdf3	pending	pending	pending	pending	pending
