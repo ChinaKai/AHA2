@@ -91,3 +91,28 @@ func TestAgySessionReuseRequiresSameAccount(t *testing.T) {
 		t.Fatalf("default login took over a managed agy session: %v", err)
 	}
 }
+
+func TestAgyAccountMigrationCanReplay(t *testing.T) {
+	t.Parallel()
+	database := openDataRetentionTestStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	item := domain.AgyAccount{
+		ID: "account-replay", Email: "synthetic@example.test", Label: "replay",
+		CredentialRef: "agy-account/account-replay/token", CredentialConfigured: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.InsertAgyAccount(ctx, item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=175`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.migrateAgyAccounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := database.AgyAccount(ctx, item.ID)
+	if err != nil || got.CredentialRef != item.CredentialRef || !got.CredentialConfigured {
+		t.Fatalf("migration replay lost account metadata: %v", err)
+	}
+}

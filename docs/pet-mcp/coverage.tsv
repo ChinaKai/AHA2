@@ -9,6 +9,7 @@ ANY /api/v1/tasks/{id}/workspace/{view}	httpapi	internal/httpapi/server.go	works
 ANY /api/v1/workspaces/{workspace}/viewer/{view}	httpapi	internal/httpapi/server.go	workspaceViewerMethodNotAllowed	transport_auth	v2:dd46ddc5bb85	pending	pending	pending	pending	pending
 DELETE /api/v1/agent/browser/grants/{grant}	httpapi	internal/httpapi/server.go	agentBrowserRelease	agent_turn	v2:805d2b75bc9a	aha2_browser.browser_release	Agent token of a live Turn; the current Task's owner browser grant and its capabilities; writes need Main and a writable snapshot; pet: live view permission for reads, Task-management permission for writes	owner creates, scopes and revokes the grant in Web (profile, capabilities and login stay owner-side); the tool cannot choose a profile or widen capabilities; cookie values are never returned	internal/httpapi/agent_pet_shared_control_test.go:TestBrowserMCPEveryOperationForOrdinaryAndPetTasks; internal/httpapi/agent_browser_workspace_operations_test.go:TestBrowserMCPOperationsUseExistingGrantAndKeepSecretValuesOut	direct
 DELETE /api/v1/agent/browser/grants/{grant}/tabs/{tab}	httpapi	internal/httpapi/server.go	agentBrowserCloseTab	agent_turn	v2:6ce093d2ab2e	aha2_browser.browser_tab_close	Agent token of a live Turn; the current Task's owner browser grant and its capabilities; writes need Main and a writable snapshot; pet: live view permission for reads, Task-management permission for writes	owner creates, scopes and revokes the grant in Web (profile, capabilities and login stay owner-side); the tool cannot choose a profile or widen capabilities; cookie values are never returned	internal/httpapi/agent_pet_shared_control_test.go:TestBrowserMCPEveryOperationForOrdinaryAndPetTasks; internal/httpapi/agent_browser_workspace_operations_test.go:TestBrowserMCPOperationsUseExistingGrantAndKeepSecretValuesOut	direct
+DELETE /api/v1/agy-accounts/{id}	httpapi	internal/httpapi/server.go	deleteAgyAccount	owner_session	v2:6b2a681ec200	pending	pending	pending	pending	pending
 DELETE /api/v1/browser-grants/{id}	httpapi	internal/httpapi/browser_handlers.go	revokeBrowserGrant	owner_session	v2:0c7c509ec483	pending	pending	pending	pending	pending
 DELETE /api/v1/browser-grants/{id}/tabs/{tab}	httpapi	internal/httpapi/browser_handlers.go	closeBrowserTab	owner_session	v2:83e6c67b6a6f	pending	pending	pending	pending	pending
 DELETE /api/v1/browser/profiles/{id}	httpapi	internal/httpapi/browser_handlers.go	deleteBrowserProfile	owner_session	v2:d6f7a85f5dd3	pending	pending	pending	pending	pending
@@ -70,6 +71,7 @@ GET /api/v1/agent/project/workspaces	httpapi	internal/httpapi/server.go	agentPro
 GET /api/v1/agent/skills	httpapi	internal/httpapi/server.go	agentSkills	agent_turn	v2:05d4cfa16434	pending	pending	pending	pending	pending
 GET /api/v1/agent/skills/{skill}	httpapi	internal/httpapi/server.go	agentSkill	agent_turn	v2:2b0a76972c08	pending	pending	pending	pending	pending
 GET /api/v1/agent/tasks/{task}	httpapi	internal/httpapi/server.go	agentTaskStatus	agent_turn	v2:ce22bcdaf370	pending	pending	pending	pending	pending
+GET /api/v1/agy-accounts	httpapi	internal/httpapi/server.go	listAgyAccounts	owner_session	v2:5a4da200e8b2	pending	pending	pending	pending	pending
 GET /api/v1/assistant	httpapi	internal/httpapi/server.go	ownerAssistant	owner_session	v2:3fae3fa6668c	pending	pending	pending	pending	pending
 GET /api/v1/assistant/hints	httpapi	internal/httpapi/server.go	ownerAssistantHints	owner_session	v2:ec7c76aa2ec9	pending	pending	pending	pending	pending
 GET /api/v1/auth/status	httpapi	internal/httpapi/server.go	authStatus	transport_auth	v2:d34e4b7b5fa0	pending	pending	pending	pending	pending
@@ -220,7 +222,7 @@ PATCH /api/v1/channel-plugins/{id}	httpapi	internal/httpapi/server.go	updateChan
 PATCH /api/v1/pet/watches/{task}	httpapi	internal/httpapi/server.go	updatePetWatch	owner_session	v2:54c4e13fcae4	pending	pending	pending	pending	pending
 PATCH /api/v1/settings/proxy/profiles/{id}	httpapi	internal/httpapi/server.go	patchProxyProfile	owner_session	v2:60b9dbb06cbc	pending	pending	pending	pending	pending
 PATCH /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	updateTaskTitle	owner_session	v2:ffd385a2b1fa	pending	pending	pending	pending	pending
-PATCH /api/v1/tasks/{id}/agents/{agent}	httpapi	internal/httpapi/server.go	updateAgentConfig	owner_session	v2:db840ad5d105	pending	pending	pending	pending	pending
+PATCH /api/v1/tasks/{id}/agents/{agent}	httpapi	internal/httpapi/server.go	updateAgentConfig	owner_session	v2:3ecadc63c305	pending	pending	pending	pending	pending
 PATCH /api/v1/tasks/{id}/collaboration	httpapi	internal/httpapi/server.go	updateTaskCollaboration	owner_session	v2:bd2899e8802d	pending	pending	pending	pending	pending
 PATCH /v1/devices/self	centersync	internal/centersync/service.go	inline	device_token	v2:1ccff53acfe8	none	device token (or one-time bootstrap code) of the separate aha-sync center service	device-to-center sync protocol served by cmd/aha-sync, not the owner Web listener; owner sync management is the httpapi settings/sync rows	internal/centersync/service_test.go:TestDeviceRenameKeepsCenterGeneratedID	transport_na
 POST /api/channel-runtime/v1/commands/{id}/attachment	httpapi	internal/httpapi/server.go	channelRuntimeUploadMedia	channel_runtime	v2:2e08ab27837f	pending	pending	pending	pending	pending
@@ -281,6 +283,8 @@ POST /api/v1/agent/turn/inbox/claim	httpapi	internal/httpapi/server.go	claimAgen
 POST /api/v1/agent/turn/inbox/wait	httpapi	internal/httpapi/server.go	waitAgentInbox	agent_turn	v2:f0457023acda	aha2_core.inbox_wait	Agent token of the live Turn; only its own Task and Turn; writes need Main and a writable snapshot	none: own-Turn state only	internal/httpapi/agent_core_pet_scope_test.go:TestPetCoreKeepsOwnTurnAccessWithoutReadingOtherInternalTasks; internal/httpapi/live_inbox_test.go:TestAgentLiveInboxClaimAckHTTP	direct
 POST /api/v1/agent/turn/messages	httpapi	internal/httpapi/server.go	addAgentProgressMessage	agent_turn	v2:294f893d5460	aha2_core.progress; aha2_core.attachment_bind	Agent token of the live Turn; only its own Task and Turn; writes need Main and a writable snapshot	none: own-Turn state only	internal/httpapi/agent_pet_domains_test.go:TestPetCoreMCPCallsUseRealTurnAndKeepManagementBoundary; internal/httpapi/agent_pet_shared_control_test.go:TestPetUploadsAndBindsOwnTurnAttachment	direct
 POST /api/v1/agent/workspace/mcp	httpapi	internal/httpapi/server.go	agentWorkspaceMCP	agent_turn	v2:e6d2bd93392a	none	Agent token; Turn capability and per-domain gate in the handler	MCP JSON-RPC transport only; every tool it serves is a row of task-mcp-tools.tsv or the pet tool catalog	internal/httpapi/agent_workspace_mcp_test.go:TestAgentWorkspaceMCPRequiresCapabilityAndDomainGate	transport_na
+POST /api/v1/agy-accounts/import-json	httpapi	internal/httpapi/server.go	importAgyAccount	owner_session	v2:f9030a893323	pending	pending	pending	pending	pending
+POST /api/v1/agy-accounts/import-local	httpapi	internal/httpapi/server.go	importLocalAgyAccount	owner_session	v2:2f90168182ba	pending	pending	pending	pending	pending
 POST /api/v1/assistant/hints/dismiss	httpapi	internal/httpapi/server.go	dismissOwnerAssistantHint	owner_session	v2:cc6212cacdf3	pending	pending	pending	pending	pending
 POST /api/v1/assistant/messages	httpapi	internal/httpapi/server.go	askOwnerAssistant	owner_session	v2:3b239697ad5e	pending	pending	pending	pending	pending
 POST /api/v1/auth/login	httpapi	internal/httpapi/server.go	authLogin	transport_auth	v2:3e087d36b5d9	pending	pending	pending	pending	pending
@@ -394,7 +398,7 @@ POST /api/v1/system/data/conversation/preview	httpapi	internal/httpapi/server.go
 POST /api/v1/system/data/conversation/purge	httpapi	internal/httpapi/server.go	purgeConversation	owner_session	v2:ff9d3556bf96	pending	pending	pending	pending	pending
 POST /api/v1/system/data/hardware-io/preview	httpapi	internal/httpapi/server.go	previewHardwareIOPurge	owner_session	v2:e76596d17ca3	pending	pending	pending	pending	pending
 POST /api/v1/system/data/hardware-io/purge	httpapi	internal/httpapi/server.go	purgeHardwareIO	owner_session	v2:fa759d454ce1	pending	pending	pending	pending	pending
-POST /api/v1/tasks	httpapi	internal/httpapi/server.go	createTask	owner_session	v2:71697e884c58	pending	pending	pending	pending	pending
+POST /api/v1/tasks	httpapi	internal/httpapi/server.go	createTask	owner_session	v2:d42d01c1b40b	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/messages	httpapi	internal/httpapi/server.go	submitAgentMessage	owner_session	v2:d063035c2f26	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/compact	httpapi	internal/httpapi/server.go	compactAgentSession	owner_session	v2:bcd9debb54db	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/reset	httpapi	internal/httpapi/server.go	resetAgentSession	owner_session	v2:f71c034cdbd0	pending	pending	pending	pending	pending
@@ -417,7 +421,7 @@ POST /api/v1/tasks/{id}/messages	httpapi	internal/httpapi/server.go	submitMessag
 POST /api/v1/tasks/{id}/permission-requests/{request}/resolve	httpapi	internal/httpapi/server.go	resolveTaskPermissionRequest	owner_session	v2:0e45ed7270fd	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/reopen	httpapi	internal/httpapi/server.go	reopenTask	owner_session	v2:8f44b90a6867	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/start	httpapi	internal/httpapi/server.go	startTask	owner_session	v2:5026758a13b6	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverTask	owner_session	v2:e878f3142956	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverTask	owner_session	v2:501cfb8cacf9	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:b5f6ba324a53	pending	pending	pending	pending	pending
 POST /api/v1/turns/{id}/interrupt	httpapi	internal/httpapi/server.go	interruptTurn	owner_session	v2:b3de00331c1d	pending	pending	pending	pending	pending
 POST /api/v1/workspaces	httpapi	internal/httpapi/server.go	createWorkspace	owner_session	v2:649b79cd1a3f	pending	pending	pending	pending	pending

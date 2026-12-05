@@ -10,8 +10,8 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-const schemaV175 = `
-CREATE TABLE agy_accounts (
+const schemaAgyAccounts = `
+CREATE TABLE IF NOT EXISTS agy_accounts (
 	id TEXT PRIMARY KEY,
 	label TEXT NOT NULL,
 	email TEXT NOT NULL,
@@ -22,11 +22,6 @@ CREATE TABLE agy_accounts (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
-ALTER TABLE runtime_config_snapshots ADD COLUMN agy_account_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE backend_sessions ADD COLUMN agy_account_id TEXT NOT NULL DEFAULT '';
-CREATE INDEX idx_runtime_snapshots_agy_account ON runtime_config_snapshots(agy_account_id) WHERE agy_account_id<>'';
-CREATE INDEX idx_backend_sessions_agy_account ON backend_sessions(agy_account_id) WHERE agy_account_id<>'';
-INSERT INTO schema_migrations(version, applied_at) VALUES(175, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 `
 
 func (s *Store) migrateAgyAccounts(ctx context.Context) error {
@@ -36,18 +31,39 @@ func (s *Store) migrateAgyAccounts(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	var applied bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=175)`).Scan(&applied); err != nil || applied {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=175)`).Scan(&applied); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, schemaV175); err != nil {
-		return err
+	if !applied {
+		if _, err := tx.ExecContext(ctx, schemaAgyAccounts); err != nil {
+			return err
+		}
+		for _, table := range []string{"runtime_config_snapshots", "backend_sessions"} {
+			var present bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='agy_account_id')`, table).Scan(&present); err != nil {
+				return err
+			}
+			if present {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN agy_account_id TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			CREATE INDEX IF NOT EXISTS idx_runtime_snapshots_agy_account ON runtime_config_snapshots(agy_account_id) WHERE agy_account_id<>'';
+			CREATE INDEX IF NOT EXISTS idx_backend_sessions_agy_account ON backend_sessions(agy_account_id) WHERE agy_account_id<>'';
+			INSERT INTO schema_migrations(version, applied_at) VALUES(175, strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
+			return err
+		}
 	}
 	for _, table := range []string{"tasks", "task_agents", "turns"} {
 		for _, event := range []struct{ name, clause string }{
 			{"insert", "INSERT"}, {"update", "UPDATE OF runtime_config_snapshot_id"},
 		} {
 			statement := fmt.Sprintf(`
-				CREATE TRIGGER guard_agy_account_%s_%s BEFORE %s ON %s
+				CREATE TRIGGER IF NOT EXISTS guard_agy_account_%s_%s BEFORE %s ON %s
 				WHEN EXISTS (
 					SELECT 1 FROM runtime_config_snapshots snapshot
 					WHERE snapshot.id=NEW.runtime_config_snapshot_id AND snapshot.agy_account_id<>''
