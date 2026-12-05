@@ -7,7 +7,9 @@ import type {
   CodexAccount,
   AgyAccount,
   AgyImportResult,
+  AgyLocalLogin,
   AgyLogin,
+  AgyUsage,
   CodexImportResult,
   CodexLogin,
   ChannelContact,
@@ -704,8 +706,12 @@ class APIClient {
     return this.request("/api/v1/onboarding/task", {method: "POST", body: JSON.stringify(payload)});
   }
 
-  agyAccounts(): Promise<{accounts: AgyAccount[]}> {
+  agyAccounts(): Promise<{accounts: AgyAccount[]; local_login: AgyLocalLogin | null}> {
     return this.request("/api/v1/agy-accounts");
+  }
+
+  checkLocalAgyUsage(email: string): Promise<{usage: AgyUsage}> {
+    return this.request("/api/v1/agy-accounts/local-usage", {method: "POST", body: JSON.stringify({email})});
   }
 
   importAgyAccount(json: string): Promise<AgyImportResult> {

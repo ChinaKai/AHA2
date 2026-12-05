@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +36,13 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	const token = `{"token":{"access_token":"fixture-access-marker","refresh_token":"fixture-refresh-marker","token_type":"Bearer","expiry":"2099-01-01T10:00:00Z"},"auth_method":"consumer","id_token_email":"test@example.test"}`
 	manager := agyaccount.New(db, secretStore, func(context.Context, string) (string, error) { return token, nil })
 	// Tests must never read the real login of the user running them.
-	manager.SetLocalTokenReader(func() ([]byte, error) { return nil, agyaccount.ErrLocalUnavailable })
+	var available atomic.Bool
+	manager.SetLocalTokenReader(func() ([]byte, error) {
+		if available.Load() {
+			return []byte(token), nil
+		}
+		return nil, agyaccount.ErrLocalUnavailable
+	})
 	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), AgyAccounts: manager}).Handler())
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)
@@ -72,13 +79,32 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	}
 	const body = `[{"email":"TEST@example.test","refresh_token":"fixture-refresh-marker"},{"email":"bad","refresh_token":"fixture-refresh-marker"}]`
 	call(http.MethodGet, "", "", "", http.StatusUnauthorized)
+	call(http.MethodPost, "/local-usage", "", "", http.StatusUnauthorized)
 	csrf := registerOwner(t, client, server.URL)
 	call(http.MethodPost, "/import-json", "", body, http.StatusForbidden)
 	call(http.MethodPost, "/import-local", "", "", http.StatusForbidden)
 	call(http.MethodPost, "/import-local", csrf, "", http.StatusConflict)
+	call(http.MethodPost, "/local-usage", "", `{"email":"test@example.test"}`, http.StatusForbidden)
+	call(http.MethodPost, "/local-usage", csrf, `{"email":"test@example.test"}`, http.StatusConflict)
 	call(http.MethodPost, "/import-json", csrf, token, http.StatusBadRequest)
 	call(http.MethodPost, "/import-json", csrf, "[{", http.StatusBadRequest)
 	call(http.MethodPost, "/import-json", csrf, body+strings.Repeat(" ", agyaccount.MaxCockpitBytes), http.StatusRequestEntityTooLarge)
+
+	available.Store(true)
+	list := func() agyaccount.LocalLogin {
+		t.Helper()
+		result := call(http.MethodGet, "", csrf, "", http.StatusOK)
+		var catalog struct {
+			Local *agyaccount.LocalLogin `json:"local_login"`
+		}
+		if err := json.Unmarshal(result, &catalog); err != nil || catalog.Local == nil {
+			t.Fatal("account list is missing the local login")
+		}
+		return *catalog.Local
+	}
+	if local := list(); local.Email != "test@example.test" || local.AccountID != "" || local.ImportHint != "import_local_login" {
+		t.Fatal("local login should be listed as unimported")
+	}
 
 	result := call(http.MethodPost, "/import-json", csrf, body, http.StatusOK)
 	var imported agyaccount.ImportResult
@@ -96,6 +122,9 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	result = call(http.MethodGet, "", csrf, "", http.StatusOK)
 	if !strings.Contains(string(result), account.ID) || strings.Contains(string(result), "local_import_supported") {
 		t.Fatal("incorrect account list")
+	}
+	if local := list(); local.Email != account.Email || local.AccountID != account.ID || local.ImportHint != "" {
+		t.Fatal("local login did not match the imported catalog account")
 	}
 	func() {
 		// Hold the same lock a Turn holds. The request deadline makes a

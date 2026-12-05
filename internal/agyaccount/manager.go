@@ -28,11 +28,14 @@ type Manager struct {
 
 	loginMu         sync.Mutex
 	logins          map[string]*loginSession
-	loginBinary     string
+	agyBinary       string
 	loginTTL        time.Duration
 	maxActiveLogins int
 	loginRetention  time.Duration
 	localReader     func() ([]byte, error)
+
+	usageMu          sync.Mutex // one host-wide CLI check at a time
+	lastUsageStarted time.Time
 }
 
 type accountLock struct {
@@ -43,14 +46,14 @@ type accountLock struct {
 func New(database *store.Store, secrets *secrets.FileStore, bootstrap func(context.Context, string) (string, error)) *Manager {
 	return &Manager{
 		store: database, secrets: secrets, bootstrap: bootstrap, locks: make(map[string]*accountLock),
-		logins: make(map[string]*loginSession), loginBinary: "agy", loginTTL: DefaultLoginTTL,
+		logins: make(map[string]*loginSession), agyBinary: "agy", loginTTL: DefaultLoginTTL,
 		maxActiveLogins: defaultActiveLogins, loginRetention: defaultLoginRetention,
 		localReader: readLocalToken,
 	}
 }
 
-// SetAgyBinary configures the CLI used for OAuth login on the AHA server host.
-func (m *Manager) SetAgyBinary(binary string) { m.loginBinary = binary }
+// SetAgyBinary configures the CLI used for login and quota checks on the AHA server host.
+func (m *Manager) SetAgyBinary(binary string) { m.agyBinary = binary }
 
 // SetLoginTTL shortens the login lifetime; production keeps the default.
 func (m *Manager) SetLoginTTL(ttl time.Duration) {

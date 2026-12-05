@@ -1,0 +1,165 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/agyaccount"
+)
+
+const fakeLocalAgyToken = `{"token":{"access_token":"fixture-secret","refresh_token":"fixture-secret","token_type":"Bearer","expiry":"2099-01-01T10:00:00Z"},"auth_method":"consumer","id_token_email":"local@example.test"}`
+
+const fakeAgyUsageOutput = `cat <<'JSON'
+{"status":"SUCCESS","response":"fixture-secret","command":{"name":"usage","data":{"groups":[{"name":"fixture-secret","buckets":[{"id":"gemini-weekly","remaining_fraction":0.25,"reset_time":"2099-01-01T09:00:00Z"},{"id":"gemini-5h","disabled":true}]},{"buckets":[{"id":"3p-weekly","remaining_fraction":0.75}]}],"refresh_token":"fixture-secret"}}}
+JSON
+`
+
+func fakeLocalAgyUsageHandler(t *testing.T, script string) (*Server, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake agy uses a POSIX shell script")
+	}
+	binary := filepath.Join(t.TempDir(), "fake-agy")
+	prefix := `#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = usage ] && [ "$2" = --json ] && [ "$3" = --log-file ] && [ "$4" = /dev/null ] || exit 2
+[ -z "$AHA2_AGENT_API_TOKEN" ] && [ -z "$AHA2_AGENT_API_URL" ] || exit 3
+`
+	if err := os.WriteFile(binary, []byte(prefix+script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	manager := agyaccount.New(nil, nil, nil)
+	manager.SetAgyBinary(binary)
+	manager.SetLocalTokenReader(func() ([]byte, error) { return []byte(fakeLocalAgyToken), nil })
+	return &Server{agyAccounts: manager}, binary
+}
+
+func callLocalAgyUsage(ctx context.Context, server *Server, email string) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(map[string]string{"email": email})
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/agy-accounts/local-usage", strings.NewReader(string(body)))
+	response := httptest.NewRecorder()
+	server.checkLocalAgyUsage(response, request)
+	return response
+}
+
+func assertLocalAgyUsageResponse(t *testing.T, response *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	for _, secret := range []string{"fixture-secret", "access_token", "refresh_token", "credential_ref"} {
+		if strings.Contains(response.Body.String(), secret) {
+			t.Fatal("quota response contains credential material")
+		}
+	}
+	if response.Code != status {
+		t.Fatalf("HTTP status = %d, want %d", response.Code, status)
+	}
+	if code != "" {
+		var body struct {
+			Error   string
+			Message string
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body.Error != code || body.Message == "" {
+			t.Fatalf("expected quota error %q with a readable message", code)
+		}
+	}
+}
+
+func TestAgyLocalUsageHandlerSuccessAndRateLimit(t *testing.T) {
+	t.Setenv("AHA2_AGENT_API_TOKEN", "fixture-secret")
+	t.Setenv("AHA2_AGENT_API_URL", "http://fixture.example.test")
+	server, binary := fakeLocalAgyUsageHandler(t, "printf 'run\\n' >> \"$0.runs\"\n"+fakeAgyUsageOutput)
+	stale := callLocalAgyUsage(t.Context(), server, "other@example.test")
+	assertLocalAgyUsageResponse(t, stale, http.StatusConflict, "agy_local_login_changed")
+	response := callLocalAgyUsage(t.Context(), server, "local@example.test")
+	assertLocalAgyUsageResponse(t, response, http.StatusOK, "")
+	var payload struct{ Usage agyaccount.Usage }
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	usage := payload.Usage
+	if usage.CheckedAt.IsZero() || len(usage.Groups) != 2 ||
+		usage.Groups[0].Name != "Gemini Models" ||
+		usage.Groups[0].Weekly == nil || usage.Groups[0].Weekly.ResetTime == nil ||
+		usage.Groups[0].Weekly.RemainingFraction == nil || *usage.Groups[0].Weekly.RemainingFraction != 0.25 ||
+		usage.Groups[0].FiveH == nil || !usage.Groups[0].FiveH.Disabled ||
+		usage.Groups[1].Name != "Claude and GPT models" {
+		t.Fatal("quota response is missing the expected groups or checked time")
+	}
+	limited := callLocalAgyUsage(t.Context(), server, "local@example.test")
+	assertLocalAgyUsageResponse(t, limited, http.StatusTooManyRequests, "agy_usage_busy")
+	if runs, err := os.ReadFile(binary + ".runs"); err != nil || string(runs) != "run\n" {
+		t.Fatal("expected exactly one CLI call")
+	}
+}
+
+func TestAgyLocalUsageHandlerFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, code string
+		status             int
+		timeout            time.Duration
+	}{
+		{"exit failure", "printf 'fixture-secret' >&2\nexit 1\n", "agy_usage_failed", http.StatusBadGateway, 0},
+		{"invalid JSON", "printf 'fixture-secret'\n", "agy_usage_invalid_output", http.StatusBadGateway, 0},
+		{"timeout", "exec sleep 30\n", "agy_usage_timeout", http.StatusGatewayTimeout, 200 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := fakeLocalAgyUsageHandler(t, tc.script)
+			ctx := t.Context()
+			if tc.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+				defer cancel()
+			}
+			response := callLocalAgyUsage(ctx, server, "local@example.test")
+			assertLocalAgyUsageResponse(t, response, tc.status, tc.code)
+		})
+	}
+}
+
+func TestAgyLocalUsageHandlerRejectsConcurrentCheck(t *testing.T) {
+	server, binary := fakeLocalAgyUsageHandler(t, `: > "$0.started"
+while [ ! -f "$0.release" ]; do sleep 0.02; done
+`+fakeAgyUsageOutput)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- callLocalAgyUsage(ctx, server, "local@example.test") }()
+	for {
+		if _, err := os.Stat(binary + ".started"); err == nil {
+			break
+		}
+		select {
+		case response := <-done:
+			t.Fatalf("fake agy ended before it started: HTTP %d", response.Code)
+		case <-ctx.Done():
+			t.Fatal("fake agy did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	concurrent := callLocalAgyUsage(ctx, server, "local@example.test")
+	assertLocalAgyUsageResponse(t, concurrent, http.StatusTooManyRequests, "agy_usage_busy")
+	if err := os.WriteFile(binary+".release", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertLocalAgyUsageResponse(t, <-done, http.StatusOK, "")
+}
+
+func TestAgyLocalUsageHandlerDiscardsResultAfterLoginChange(t *testing.T) {
+	server, _ := fakeLocalAgyUsageHandler(t, fakeAgyUsageOutput)
+	first := true
+	server.agyAccounts.SetLocalTokenReader(func() ([]byte, error) {
+		if first {
+			first = false
+			return []byte(fakeLocalAgyToken), nil
+		}
+		return []byte(strings.Replace(fakeLocalAgyToken, "local@example.test", "other@example.test", 1)), nil
+	})
+	response := callLocalAgyUsage(t.Context(), server, "local@example.test")
+	assertLocalAgyUsageResponse(t, response, http.StatusConflict, "agy_local_login_changed")
+}

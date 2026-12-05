@@ -21,7 +21,46 @@ func (s *Server) listAgyAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "list_agy_accounts_failed")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "accounts": items, "local_login": s.agyAccounts.LocalLogin(items),
+	})
+}
+
+func (s *Server) checkLocalAgyUsage(w http.ResponseWriter, r *http.Request) {
+	if s.agyAccounts == nil {
+		writeErrorDetail(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable", "The agy account service is unavailable.")
+		return
+	}
+	var payload struct {
+		Email string `json:"email"`
+	}
+	if err := decodeJSONLimit(r, &payload, 4096); err != nil || payload.Email == "" || len(payload.Email) > 254 {
+		writeErrorDetail(w, http.StatusBadRequest, "invalid_json", "Provide the local login email shown on the models page.")
+		return
+	}
+	usage, err := s.agyAccounts.CheckLocalUsage(r.Context(), payload.Email)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "usage": usage})
+	case errors.Is(err, agyaccount.ErrLocalUnavailable):
+		writeErrorDetail(w, http.StatusConflict, "local_login_unavailable", "The AHA server user has no local agy login.")
+	case errors.Is(err, agyaccount.ErrLocalRead), errors.Is(err, agyaccount.ErrInvalidToken):
+		writeErrorDetail(w, http.StatusConflict, "local_read_failed", "The AHA server's local agy login could not be read.")
+	case errors.Is(err, agyaccount.ErrLocalLoginChanged):
+		writeErrorDetail(w, http.StatusConflict, "agy_local_login_changed", agyaccount.ErrLocalLoginChanged.Error())
+	case errors.Is(err, agyaccount.ErrUsageBusy):
+		writeErrorDetail(w, http.StatusTooManyRequests, "agy_usage_busy", agyaccount.ErrUsageBusy.Error())
+	case errors.Is(err, agyaccount.ErrUsageUnavailable):
+		writeErrorDetail(w, http.StatusServiceUnavailable, "agy_usage_unavailable", agyaccount.ErrUsageUnavailable.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeErrorDetail(w, http.StatusGatewayTimeout, "agy_usage_timeout", "The agy quota check timed out.")
+	case errors.Is(err, context.Canceled):
+		writeErrorDetail(w, http.StatusRequestTimeout, "agy_usage_cancelled", "The agy quota check was cancelled.")
+	case errors.Is(err, agyaccount.ErrUsageOutput):
+		writeErrorDetail(w, http.StatusBadGateway, "agy_usage_invalid_output", agyaccount.ErrUsageOutput.Error())
+	default:
+		writeErrorDetail(w, http.StatusBadGateway, "agy_usage_failed", agyaccount.ErrUsageFailed.Error())
+	}
 }
 
 func (s *Server) importAgyAccount(w http.ResponseWriter, r *http.Request) {

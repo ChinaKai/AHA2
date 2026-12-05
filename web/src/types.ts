@@ -521,6 +521,23 @@ export interface AgyAccount {
   updated_at: string;
 }
 
+export interface AgyLocalLogin {
+  email: string;
+  account_id?: string;
+  import_hint?: "import_local_login";
+}
+
+export interface AgyUsageWindow {
+  remaining_fraction?: number;
+  reset_time?: string;
+  disabled: boolean;
+}
+
+export interface AgyUsage {
+  groups: {name: string; weekly?: AgyUsageWindow; "5h"?: AgyUsageWindow}[];
+  checked_at: string;
+}
+
 export interface AgyImportResult {
   created: AgyAccount[];
   updated: AgyAccount[];

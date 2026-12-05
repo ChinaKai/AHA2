@@ -43,6 +43,68 @@ function installDocument(entries) {
 const authURL = "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&scope=openid";
 const account = {id: "agy-1", label: "owner@example.test", email: "owner@example.test", credential_configured: true};
 
+test("the local login comes first and an unimported login stays out of the catalog", () => {
+  applyLocale("zh-CN");
+  const other = {...account, id: "agy-2", label: "other@example.test", email: "other@example.test"};
+  const matched = renderAgyAccounts([other, account], {email: account.email, account_id: account.id});
+  assert.match(matched, /owner@example\.test[\s\S]*本机登录[\s\S]*检测额度[\s\S]*other@example\.test/);
+  assert.equal(matched.match(/id="check-local-agy-usage"/g)?.length, 1);
+  assert.equal(matched.match(/data-delete-agy-account=/g)?.length, 2);
+
+  const unimported = renderAgyAccounts([other], {email: account.email, import_hint: "import_local_login"});
+  assert.match(unimported, /owner@example\.test[\s\S]*本机登录未导入[\s\S]*导入本机登录[\s\S]*检测额度[\s\S]*other@example\.test/);
+  assert.equal(unimported.match(/data-delete-agy-account=/g)?.length, 1);
+  assert.doesNotMatch(renderAgyAccounts([other]), /id="check-local-agy-usage"/);
+});
+
+test("quota runs only on click and shows the last result and a retry error", async t => {
+  applyLocale("zh-CN");
+  const button = element({dataset: {email: account.email}});
+  const result = element();
+  const dom = installDocument({"#check-local-agy-usage": button, "#local-agy-usage-result": result});
+  t.after(() => { dom.restore(); renderAgyAccounts([]); });
+  let calls = 0;
+  let respond;
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    assert.equal(path, "/api/v1/agy-accounts/local-usage");
+    assert.equal(options.method, "POST");
+    assert.deepEqual(JSON.parse(options.body), {email: account.email});
+    calls++;
+    return new Promise(resolve => { respond = resolve; });
+  });
+
+  const local = {email: account.email, account_id: account.id};
+  renderAgyAccounts([account], local);
+  bindAgyAccounts({changed: async () => assert.fail("quota check must not refresh the models page"), setMessage: () => assert.fail("quota status stays on the card")});
+  assert.equal(calls, 0);
+  const first = button.click();
+  assert.equal(button.disabled, true);
+  await button.click();
+  assert.equal(calls, 1);
+  respond(new Response(JSON.stringify({usage: {
+    checked_at: "2026-12-05T00:00:00Z",
+    groups: [
+      {name: "Gemini Models", weekly: {remaining_fraction: 0.75, reset_time: "2026-12-07T00:00:00Z"}, "5h": {disabled: true}},
+      {name: "Claude and GPT models", weekly: {remaining_fraction: 0}},
+    ],
+  }}), {status: 200}));
+  await first;
+  assert.equal(button.disabled, false);
+  assert.match(result.innerHTML, /Gemini Models[\s\S]*剩余 75%[\s\S]*重置[\s\S]*未启用/);
+  assert.match(result.innerHTML, /Claude and GPT models[\s\S]*剩余 0%[\s\S]*无额度数据/);
+  assert.match(result.innerHTML, /上次检测/);
+  assert.match(renderAgyAccounts([account], local), /上次检测/);
+
+  const retry = button.click();
+  respond(new Response(JSON.stringify({error: "agy_usage_timeout", message: "raw error"}), {status: 504}));
+  await retry;
+  assert.equal(calls, 2);
+  assert.match(result.innerHTML, /额度检测超时/);
+  assert.match(result.innerHTML, /上次检测/);
+  assert.doesNotMatch(result.innerHTML, /raw error/);
+  assert.doesNotMatch(renderAgyAccounts([account], {email: "different@example.test"}), /上次检测|额度检测超时/);
+});
+
 test("agy accounts card offers add-account dialog and no Cockpit Tools instructions", () => {
   applyLocale("zh-CN");
   try {

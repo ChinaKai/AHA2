@@ -2,9 +2,12 @@ import {api} from "./api.js";
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {t} from "./i18n.js";
-import type {AgyAccount, AgyLogin} from "./types.js";
+import type {AgyAccount, AgyLocalLogin, AgyLogin, AgyUsage, AgyUsageWindow} from "./types.js";
 
 const maxTokenBytes = 256 * 1024;
+
+type AgyUsageCheck = {email: string; pending: boolean; usage?: AgyUsage; error?: string};
+let usageCheck: AgyUsageCheck | undefined;
 
 function escapeHTML(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
@@ -38,18 +41,65 @@ function errorMessage(code: string): string {
   }
 }
 
-export function renderAgyAccounts(accounts: AgyAccount[]): string {
-  const rows = accounts.map(account => {
-    const id = escapeHTML(account.id);
-    const label = escapeHTML(account.label || account.email);
-    const email = account.label && account.label !== account.email ? escapeHTML(account.email) : "";
-    const used = account.last_used_at ? t("agyAccounts.lastUsed", {time: formatDateTime(account.last_used_at)}) : "";
-    return `<article class="agy-account-row">
-      <div class="agy-account-detail"><strong>${label}</strong>${email ? `<small>${email}</small>` : ""}${used ? `<small>${escapeHTML(used)}</small>` : ""}</div>
-      <span class="status ${account.credential_configured ? "good" : "warn"}">${t(account.credential_configured ? "agyAccounts.ready" : "agyAccounts.missing")}</span>
-      <button type="button" class="icon-button" data-delete-agy-account="${id}" title="${t("agyAccounts.delete")}" aria-label="${t("agyAccounts.delete")}">${icon("close")}</button>
-    </article>`;
-  }).join("");
+function renderUsageWindow(label: string, window: AgyUsageWindow | undefined): string {
+  let remaining = t("agyAccounts.usageUnknown");
+  if (window?.disabled) {
+    remaining = t("agyAccounts.usageDisabled");
+  } else if (window?.remaining_fraction != null) {
+    const percent = new Intl.NumberFormat(undefined, {style: "percent", maximumFractionDigits: 1}).format(window.remaining_fraction);
+    remaining = t("agyAccounts.usageRemaining", {percent});
+  }
+  const reset = formatDateTime(window?.reset_time, "minute");
+  return `<div>${label} · ${escapeHTML(remaining)}${reset ? ` · ${escapeHTML(t("agyAccounts.usageReset", {time: reset}))}` : ""}</div>`;
+}
+
+function renderUsageResult(check: AgyUsageCheck | undefined): string {
+  const usage = check?.usage;
+  const error = check?.error ? `<div class="detect-status bad">${escapeHTML(t(check.error))}</div>` : "";
+  if (!usage) return error;
+  const groups = usage.groups.map(group => `<div>
+    <strong>${escapeHTML(group.name)}</strong>
+    ${renderUsageWindow(t("agyAccounts.usageWeekly"), group.weekly)}
+    ${renderUsageWindow(t("agyAccounts.usageFiveHours"), group["5h"])}
+  </div>`).join("");
+  return `${error}<div class="agy-usage-groups">${groups}</div>
+    <small>${escapeHTML(t("agyAccounts.usageChecked", {time: formatDateTime(usage.checked_at)}))}</small>`;
+}
+
+function usageErrorKey(code: string): string {
+  switch (code) {
+    case "local_login_unavailable": return "agyAccounts.usageNoLogin";
+    case "local_read_failed": return "agyAccounts.localReadFailed";
+    case "agy_local_login_changed": return "agyAccounts.usageLoginChanged";
+    case "agy_usage_busy": return "agyAccounts.usageBusy";
+    case "agy_usage_unavailable": return "agyAccounts.usageUnavailable";
+    case "agy_usage_timeout": return "agyAccounts.usageTimeout";
+    case "agy_usage_cancelled": return "agyAccounts.usageCancelled";
+    case "agy_usage_invalid_output": return "agyAccounts.usageInvalidOutput";
+    default: return "agyAccounts.usageFailed";
+  }
+}
+
+function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLogin): string {
+  const label = escapeHTML(account?.label || account?.email || local?.email || "");
+  const email = account?.label && account.label !== account.email ? escapeHTML(account.email) : "";
+  const used = account?.last_used_at ? t("agyAccounts.lastUsed", {time: formatDateTime(account.last_used_at)}) : "";
+  const catalogStatus = account ? `<span class="status ${account.credential_configured ? "good" : "warn"}">${t(account.credential_configured ? "agyAccounts.ready" : "agyAccounts.missing")}</span>` : "";
+  const remove = account ? `<button type="button" class="icon-button" data-delete-agy-account="${escapeHTML(account.id)}" title="${t("agyAccounts.delete")}" aria-label="${t("agyAccounts.delete")}">${icon("close")}</button>` : "";
+  const badge = local ? `<span class="status ${account ? "good" : "warn"}">${t(account ? "agyAccounts.localLogin" : "agyAccounts.localUnimported")}</span>` : "";
+  const hint = local?.import_hint === "import_local_login" ? `<small>${t("agyAccounts.localImportHint")}</small>` : "";
+  const button = local ? `<button type="button" id="check-local-agy-usage" data-email="${escapeHTML(local.email)}"${usageCheck?.pending ? " disabled" : ""}>${t(usageCheck?.pending ? "agyAccounts.usageChecking" : "agyAccounts.usageCheck")}</button>` : "";
+  return `<article class="agy-account-row">
+    <div class="agy-account-detail"><div class="agy-account-name"><strong>${label}</strong>${badge}</div>${email ? `<small>${email}</small>` : ""}${used ? `<small>${escapeHTML(used)}</small>` : ""}${hint}</div>
+    ${local ? `<div class="agy-account-actions">${catalogStatus}${button}${remove}</div><div class="agy-usage-result" id="local-agy-usage-result" role="status">${renderUsageResult(usageCheck)}</div>` : catalogStatus + remove}
+  </article>`;
+}
+
+export function renderAgyAccounts(accounts: AgyAccount[], local?: AgyLocalLogin | null): string {
+  if (usageCheck && usageCheck.email !== local?.email) usageCheck = undefined;
+  const matched = local?.account_id ? accounts.find(account => account.id === local.account_id) : undefined;
+  const localRow = local ? renderAgyAccountRow(matched, local) : "";
+  const rows = localRow + accounts.filter(account => account !== matched).map(account => renderAgyAccountRow(account)).join("");
   return `<section class="panel agy-account-panel">
     <div class="panel-head"><strong>${t("agyAccounts.title")}</strong><button type="button" id="add-agy-account">${icon("plus")}${t("agyAccounts.add")}</button></div>
     ${rows || `<div class="empty">${t("agyAccounts.empty")}</div>`}
@@ -70,6 +120,33 @@ export function bindAgyAccounts(options: {
   changed: () => Promise<void>;
   setMessage: (kind: "notice" | "error", message: string) => void;
 }): void {
+  const checkButton = document.querySelector<HTMLButtonElement>("#check-local-agy-usage");
+  checkButton?.addEventListener("click", async () => {
+    const email = checkButton.dataset.email;
+    if (!email || usageCheck?.pending) return;
+    const check: AgyUsageCheck = {email, pending: true, usage: usageCheck?.email === email ? usageCheck.usage : undefined};
+    usageCheck = check;
+    const update = (): void => {
+      const button = document.querySelector<HTMLButtonElement>("#check-local-agy-usage");
+      const result = document.querySelector<HTMLElement>("#local-agy-usage-result");
+      if (usageCheck !== check || button?.dataset.email !== email || !result) return;
+      button.disabled = check.pending;
+      button.textContent = t(check.pending ? "agyAccounts.usageChecking" : "agyAccounts.usageCheck");
+      result.innerHTML = renderUsageResult(check);
+    };
+    update();
+    try {
+      check.usage = (await api.checkLocalAgyUsage(email)).usage;
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "agy_local_login_changed" || code === "local_login_unavailable") check.usage = undefined;
+      check.error = usageErrorKey(code);
+    } finally {
+      check.pending = false;
+      update();
+    }
+  });
+
   let loginID = "";
   let loginTerminal = false;
   let loginGeneration = 0;

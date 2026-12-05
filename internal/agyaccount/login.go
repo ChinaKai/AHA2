@@ -113,7 +113,7 @@ func (m *Manager) StartLogin() (Login, error) {
 	m.logins[session.login.ID] = session
 	m.loginMu.Unlock()
 
-	process, err := workspace.StartAgyLogin(m.loginBinary, ttl)
+	process, err := workspace.StartAgyLogin(m.agyBinary, ttl)
 	if err != nil {
 		m.loginMu.Lock()
 		delete(m.logins, session.login.ID)

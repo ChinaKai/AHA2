@@ -20,15 +20,19 @@ var (
 // it to the encrypted catalog. It never reads the token of the user that
 // starts a Turn on a remote Workspace.
 func (m *Manager) ImportLocal(ctx context.Context) (domain.AgyAccount, bool, error) {
-	reader := m.localReader
-	if reader == nil {
-		reader = readLocalToken
-	}
-	data, err := reader()
+	data, err := m.localToken()
 	if err != nil {
 		return domain.AgyAccount{}, false, err
 	}
 	return m.ImportNative(ctx, data, "")
+}
+
+func (m *Manager) localToken() ([]byte, error) {
+	reader := m.localReader
+	if reader == nil {
+		reader = readLocalToken
+	}
+	return reader()
 }
 
 // ImportNative saves a native agy token that was produced either by OAuth
