@@ -2280,6 +2280,29 @@ test("codex accounts render compact weekly quota", async () => {
   assert.doesNotMatch(monthly, /暂不可用/);
 });
 
+test("agy runtime picker preserves account choice and defaults to the host login", async () => {
+  const root = resolve(import.meta.dirname, "..");
+  const {runtimeFieldsHTML} = await import(pathToFileURL(resolve(root, "build", "runtime_picker.js")));
+  const {renderAgyAccounts} = await import(pathToFileURL(resolve(root, "build", "agy_accounts.js")));
+  const agyAccounts = [{
+    id: "agy-ready", label: "<Work>", email: "owner@example.test", credential_configured: true,
+  }, {
+    id: "agy-missing", label: "Unavailable", email: "missing@example.test", credential_configured: false,
+  }];
+  const render = (selection) => runtimeFieldsHTML("task", [], [], selection, "", {agyAccounts});
+  const managed = render({backend: "agy", agy_account_id: "agy-ready", wire_model: "default"});
+  assert.match(managed, /name="agy_account_id" id="task-agy-account" >/);
+  assert.match(managed, /value="agy-ready" selected>&lt;Work&gt; · owner@example\.test/);
+  assert.doesNotMatch(managed, /value="agy-missing"/);
+  assert.match(render({backend: "agy"}), /id="task-agy-account" ><option value="" selected>/);
+  assert.match(render({backend: "codex"}), /id="task-agy-native-fields"[^>]*hidden/);
+  assert.match(render({backend: "codex"}), /id="task-agy-account" disabled/);
+  const panel = renderAgyAccounts(agyAccounts, true);
+  assert.match(panel, /data-delete-agy-account="agy-ready"/);
+  assert.match(panel, /id="import-local-agy-account"/);
+  assert.doesNotMatch(renderAgyAccounts(agyAccounts, false), /id="import-local-agy-account"/);
+});
+
 test("runtime picker separates Env and Official Codex models", async () => {
   const root = resolve(import.meta.dirname, "..");
   const {resolveReasoningEffort, runtimeFieldsHTML} = await import(pathToFileURL(resolve(root, "build", "runtime_picker.js")));

@@ -1,6 +1,6 @@
 # Antigravity CLI backend
 
-`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 宿主上启动 CLI，使用该用户已有的 agy 登录态和会话存储。CLI 需要由宿主用户提前安装并登录。Git 安全检查在 Unix 使用 Bash、Git 和 base64，在 Windows 使用 PowerShell 和 Git for Windows。
+`agy` 通过 `agy acp` 的 stdio JSON-RPC 运行。AHA 在 Task Workspace 主机上启动 CLI。由宿主用户安装 agy 后，Task 可以使用该用户的默认登录，也可以选择 AHA 中导入的官方账号。Git 安全检查在 Unix 使用 Bash、Git 和 base64，在 Windows 使用 PowerShell 和 Git for Windows。
 
 bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MCP 的 `env` 写入 agy 会话库。日志参数指向 `/dev/null` 时也会发生。AHA 在每个 Turn 建一个 loopback HTTP MCP 代理。agy 收到随机路径的本地 URL，代理在内存中把注册的 headers 和 bearer 注入上游请求。
 
@@ -15,6 +15,33 @@ bu2 上实测，agy 1.5.20 会把 ACP HTTP MCP 的 Authorization 值和 stdio MC
 Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].modelId`。表单直接使用这份结果。模型列表随 Workspace 宿主和 agy 登录用户变化，由该入口刷新。
 
 宠物设置和渠道实例设置的「模型来源」也可选择 **Antigravity CLI**。宠物优先使用自己的 Workspace 探测，其次使用同一宿主上已有探测的本地原生 Workspace。渠道使用实例宿主 Workspace 的探测。渠道默认模型用于创建会话宿主 Task，已绑定的 Task 继续使用自己的运行时设置。宠物聊天和 Pet Task 使用同一个模型设置。
+
+### 官方账号
+
+在「模型 → agy 官方账号」导入 agy 写出的 token 文件，或在 Linux/macOS 上选择「导入本机登录」。本机导入读取 **AHA 服务进程的用户目录**中的 `~/.gemini/antigravity-cli/antigravity-oauth-token`。SSH 或 WSL Workspace 的登录文件需要在其主机上取得，再作为文件导入。导入检查 JSON 和账号邮箱，首次运行 Turn 才会向 agy 的服务验证登录。相同邮箱和 refresh token 的重复导入会保留已保存的凭据。
+
+在创建 Task 或编辑 agy Agent 时，选择「agy 账号」。默认选项使用 Workspace 主机的既有登录。检测报告显示已安装 agy 但暂未取得主机模型列表时，可选择已导入账号和「CLI 当前模型」。指定其他模型时，运行中的 CLI 会验证它是否对所选账号可用。
+
+`POST /api/v1/tasks` 接受可选的 `agy_account_id`，配合 `backend: "agy"` 和 `model_source: "agy_native"`。对 `PATCH /api/v1/tasks/{id}/agents/{agent}`，省略此字段会保留已有 agy 账号，传空字符串恢复主机默认登录。账号仍被 Task、Agent、Turn 或后端会话引用时，删除返回冲突，历史引用也计入。
+
+AHA 在同一服务进程内串行使用同一个账号，其他账号可以同时运行。CLI 的 profile 按后端会话保存在 Workspace 用户目录下的 `.aha2-agy-profiles`，与 Git checkout 分开。切换账号会开启新会话。AHA 在 Turn 内写入 `antigravity-cli/antigravity-oauth-token`，进程退出后核对邮箱和文件格式，再把刷新后的凭据写回加密存储，并清理运行时的 token 文件。POSIX profile 和 token 权限分别为 `0700` 和 `0600`，Windows 通过用户 ACL 限制访问。使用相同操作系统账户的进程仍能读取运行中的 profile。AHA 进程崩溃、无法确认远程进程退出或无法写回加密存储时，执行主机上可能保留 token 文件。恢复前确认旧进程已经退出，再按需从该 profile 安全回收或删除凭据文件。
+
+#### Windows 手工导入
+
+在 Windows 上用 PowerShell 启动一次交互登录。临时目录与系统默认的 agy 登录分开。
+
+```powershell
+$profileDir = Join-Path ([IO.Path]::GetTempPath()) ("agy-import-" + [guid]::NewGuid())
+$previousStorage = $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+try {
+    $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"
+    agy acp --gemini-dir "$profileDir" --login
+} finally {
+    $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = $previousStorage
+}
+```
+
+按 CLI 提示完成浏览器授权。登录成功后，在模型页选择「导入凭据文件」，上传 `$profileDir\antigravity-cli\antigravity-oauth-token`。确认账号出现后，删除临时 profile 目录。AHA 在 Windows 启动受管账号时也会设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。Windows Credential Manager 中的登录可继续通过主机默认选项使用。
 
 ### 检测状态
 

@@ -5,6 +5,7 @@ import type {
   AssistantToolEvent,
   AuthStatus,
   CodexAccount,
+  AgyAccount,
   CodexImportResult,
   CodexLogin,
   ChannelContact,
@@ -699,6 +700,22 @@ class APIClient {
 
   createOnboardingTask(payload: {workspace_id: string; model_id: string; title: string; request: string}): Promise<{task: Task}> {
     return this.request("/api/v1/onboarding/task", {method: "POST", body: JSON.stringify(payload)});
+  }
+
+  agyAccounts(): Promise<{accounts: AgyAccount[]; local_import_supported: boolean}> {
+    return this.request("/api/v1/agy-accounts");
+  }
+
+  importLocalAgyAccount(): Promise<{account: AgyAccount}> {
+    return this.request("/api/v1/agy-accounts/import-local", {method: "POST"});
+  }
+
+  importAgyAccount(json: string): Promise<{account: AgyAccount}> {
+    return this.request("/api/v1/agy-accounts/import-json", {method: "POST", body: JSON.stringify({json})});
+  }
+
+  deleteAgyAccount(id: string): Promise<{ok: boolean}> {
+    return this.request(`/api/v1/agy-accounts/${encodeURIComponent(id)}`, {method: "DELETE"});
   }
 
   codexAccounts(): Promise<{accounts: CodexAccount[]}> {

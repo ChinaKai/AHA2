@@ -1,4 +1,5 @@
-import type {ClaudeModelOption, CodexAccount, CodexModelOption, Model, WorkspaceProbe} from "./types.js";
+import type {AgyAccount, ClaudeModelOption, CodexAccount, CodexModelOption, Model, WorkspaceProbe} from "./types.js";
+import {t} from "./i18n.js";
 import {supportedBackendName} from "./backends.js";
 
 export type RuntimeSelection = {
@@ -6,6 +7,7 @@ export type RuntimeSelection = {
   model_source?: string;
   model_id?: string;
   codex_account_id?: string;
+  agy_account_id?: string;
   wire_model?: string;
   stream_idle_timeout_ms?: number;
   stream_max_retries?: number;
@@ -55,6 +57,17 @@ function accountName(account: CodexAccount): string {
     return days >= 6 && days <= 8;
   });
   return weekly ? `${name} · 周额度已用 ${Number(weekly.used_percent || 0)}%` : name;
+}
+
+function agyAccountOptions(accounts: AgyAccount[], selected: string): string {
+  const configured = accounts.filter(account => account.credential_configured);
+  const options = configured.map(account => option(
+    account.id, account.label === account.email ? account.email : `${account.label} · ${account.email}`, account.id === selected,
+  ));
+  if (selected && !configured.some(account => account.id === selected)) {
+    options.push(option(selected, t("agyAccounts.unavailable"), true));
+  }
+  return option("", t("agyAccounts.hostDefault"), !selected) + options.join("");
 }
 
 function accountModels(accounts: CodexAccount[], accountID: string): CodexModelOption[] {
@@ -115,14 +128,14 @@ function officialModelOptions(catalog: ClaudeOfficialCatalog | undefined, select
 
 export function agyOfficialModelOptions(probe: WorkspaceProbe | undefined, saved: string, selected = ""): string {
   const ready = probe?.status === "ready";
-  if (!ready) return saved ? option(saved, saved === "default" ? "CLI 当前模型" : saved, true) : "";
+  if (!ready) return saved ? option(saved, saved === "default" ? t("agyAccounts.cliModel") : saved, true) : "";
   const ids = (probe.model_ids || []).filter(id => id !== "default");
   const current = probe.current_model_id ? ` · ${probe.current_model_id}` : "";
   const available = ["default", ...ids];
   if (saved && !available.includes(saved)) available.push(saved);
   const value = available.includes(selected) ? selected : "default";
   return available.map(id => option(id,
-    id === "default" ? `CLI 当前模型${current}` : ids.includes(id) ? id : `${id}（当前未检测到）`,
+    id === "default" ? `${t("agyAccounts.cliModel")}${current}` : ids.includes(id) ? id : `${id}（当前未检测到）`,
     value === id,
   )).join("");
 }
@@ -134,9 +147,10 @@ export function setAgyOfficialCatalog(prefix: string, probe?: WorkspaceProbe): v
   const saved = select.dataset.savedModel || "";
   select.innerHTML = agyOfficialModelOptions(probe, saved, select.value);
   select.dataset.ready = String(probe?.status === "ready");
-  help.textContent = probe?.status === "ready"
+  help.dataset.hostMessage = probe?.status === "ready"
     ? `已检测到 ${probe.model_ids?.length || 0} 个模型。可在项目的 Workspace 刷新状态。`
     : probe?.error || "请先在项目的 Workspace 刷新状态，检测 agy Official 模型。";
+  help.textContent = help.dataset.hostMessage;
 }
 
 // The Backend list is derived from the stored selection first, then every
@@ -170,7 +184,7 @@ export function runtimeFieldsHTML(
   accounts: CodexAccount[],
   selection: RuntimeSelection = {},
   className = "",
-  options: {fastMode?: "inline" | "external"} = {},
+  options: {fastMode?: "inline" | "external"; agyAccounts?: AgyAccount[]} = {},
 ): string {
   const source = selection.model_source === "official"
     ? "official"
@@ -211,6 +225,7 @@ export function runtimeFieldsHTML(
     <div class="field-help" id="${prefix}-claude-native-help">${escapeHTML(claudeCatalog?.message || "选择 Official 后检测当前 Workspace 的 Claude Code 登录状态和模型。")}</div>
   </div>
   <div id="${prefix}-agy-native-fields" class="two runtime-picker${runtimeClass}" ${agy ? "" : "hidden"}>
+    ${options.agyAccounts ? `<label>${t("agyAccounts.select")}<select name="agy_account_id" id="${prefix}-agy-account" ${agy ? "" : "disabled"}>${agyAccountOptions(options.agyAccounts, selection.agy_account_id || "")}</select></label>` : ""}
     <label>官方模型<select name="wire_model" id="${prefix}-agy-native-model" data-saved-model="${escapeHTML(savedAgyModel)}" ${savedAgyModel ? "required" : "disabled"}>${agyOfficialModelOptions(undefined, savedAgyModel)}</select></label>
     <div class="field-help" id="${prefix}-agy-native-help"></div>
   </div>
@@ -302,7 +317,21 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   nativeSelect.dataset.ready = claudeCatalog?.availability === "ready" ? "true" : "false";
   if (agyFields && agySelect) {
     agyFields.hidden = !agy;
-    agySelect.disabled = !agy || !(agySelect.dataset.ready === "true" || agySelect.dataset.savedModel);
+    const account = document.querySelector<HTMLSelectElement>(`#${prefix}-agy-account`);
+    const help = document.querySelector<HTMLElement>(`#${prefix}-agy-native-help`);
+    if (account) account.disabled = !agy;
+    const managed = Boolean(account?.value);
+    const ready = agySelect.dataset.ready === "true";
+    const saved = agySelect.dataset.savedModel || "";
+    if (!ready && managed) {
+      const selected = agySelect.value || saved || "default";
+      agySelect.innerHTML = option("default", t("agyAccounts.cliModel"), selected === "default") +
+        (saved && saved !== "default" ? option(saved, saved, selected === saved) : "");
+    } else if (!ready) {
+      agySelect.innerHTML = agyOfficialModelOptions(undefined, saved);
+    }
+    if (help && !ready) help.textContent = managed ? t("agyAccounts.managedModel") : help.dataset.hostMessage || "";
+    agySelect.disabled = !agy || !(ready || agySelect.dataset.savedModel || managed);
     agySelect.required = !agySelect.disabled;
   }
 
@@ -413,7 +442,7 @@ export function bindRuntimeFields(
     syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
     onBackendChange?.();
   });
-  for (const suffix of ["model-source", "model", "codex-account", "wire-model"]) {
+  for (const suffix of ["model-source", "model", "codex-account", "agy-account", "wire-model"]) {
     document.querySelector(`#${prefix}-${suffix}`)?.addEventListener("change", () => syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange));
   }
   document.querySelector(`#${prefix}-effort`)?.addEventListener("change", event => {

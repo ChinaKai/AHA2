@@ -511,6 +511,16 @@ export interface ClaudeModelOption {
   supports_auto_mode?: boolean;
 }
 
+export interface AgyAccount {
+  id: string;
+  label: string;
+  email: string;
+  credential_configured: boolean;
+  last_used_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface CodexAccount {
   id: string;
   label: string;
@@ -811,6 +821,7 @@ export interface TaskAgent {
   model_name?: string;
   wire_model?: string;
   codex_account_id?: string;
+  agy_account_id?: string;
   reasoning_effort?: string;
   stream_idle_timeout_ms?: number;
   stream_max_retries?: number;

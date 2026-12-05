@@ -3,7 +3,7 @@ import {icon} from "./icons.js";
 import {currentLocale, t, tr} from "./i18n.js";
 import {fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
-import type {CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskMemory, Turn} from "./types.js";
+import type {AgyAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskMemory, Turn} from "./types.js";
 import {stableTextSignature} from "./ui_helpers.js";
 
 export type TaskRealtimeState = "connecting" | "live" | "fallback";
@@ -873,6 +873,7 @@ export type AgentConfigFormOptions = {
   prefix: string;
   models: Model[];
   accounts: CodexAccount[];
+  agyAccounts?: AgyAccount[];
   skills: Skill[];
   mcpServers: MCPServer[];
   projectID: string;
@@ -922,7 +923,7 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
   </section>` : "";
   return `<section class="agent-config-section agent-config-execution agent-runtime-fields">
     <h3>执行配置</h3>
-    ${runtimeFieldsHTML(options.prefix, options.models, options.accounts, selection, "", {fastMode: "external"})}
+    ${runtimeFieldsHTML(options.prefix, options.models, options.accounts, selection, "", {fastMode: "external", agyAccounts: options.agyAccounts})}
     <div class="two agent-config-primary">
       <label class="agent-effort-field" ${backend === "agy" ? "hidden" : ""}>推理强度<select name="reasoning_effort" id="${options.prefix}-effort" ${backend === "agy" ? "disabled" : "required"}>${levels.map(level => `<option value="${level}" ${level === effort ? "selected" : ""}>${level}</option>`).join("")}</select></label>
       <label>沙箱（文件访问）<select name="filesystem"><option value="workspace-write" ${filesystem === "workspace-write" ? "selected" : ""}>工作区可写</option><option value="read-only" ${filesystem === "read-only" ? "selected" : ""}>只读</option><option value="danger-full-access" ${filesystem === "danger-full-access" ? "selected" : ""}>完全访问</option></select></label>
@@ -946,7 +947,7 @@ function renderTaskPolicySection(detail: TaskDetail): string {
   </section>`;
 }
 
-export function renderAgentConfigDialog(detail: TaskDetail, agentID: string, models: Model[], accounts: CodexAccount[], skills: Skill[], mcpServers: MCPServer[] = []): string {
+export function renderAgentConfigDialog(detail: TaskDetail, agentID: string, models: Model[], accounts: CodexAccount[], skills: Skill[], mcpServers: MCPServer[] = [], agyAccounts?: AgyAccount[]): string {
   const agent = (detail.agents || []).find(item => item.agent_id === agentID);
   if (!agent) return "";
   const isMain = agent.agent_id === "main";
@@ -955,6 +956,7 @@ export function renderAgentConfigDialog(detail: TaskDetail, agentID: string, mod
     prefix: "agent-config",
     models,
     accounts,
+    agyAccounts,
     skills,
     mcpServers,
     projectID: detail.task.project_id,

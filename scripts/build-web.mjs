@@ -32,7 +32,7 @@ try {
   throw new Error("esbuild is not installed; run `npm ci` in web/ before building");
 }
 
-const moduleNames = ["api", "i18n", "icons", "types", "date_time", "lazy_page", "pet_bubble", "pet_character", "pet_navigation", "pet_inspection_settings", "pet_approvals", "pet_workbench", "pet_desk", "pet_lifecycle", "runtime_picker", "task_agents", "task_composer", "task_drafts", "task_filters", "hardware_terminal", "hardware_panel", "hardware_resources", "browser_kinds", "browser_login", "browser_resources", "browser_task_panel", "mail_cards", "mail_editor", "mail_resources", "mail_task", "resources", "desktop_panel", "task_tools", "mcp_page", "markdown", "conversation_ui", "ui_helpers", "model_health", "model_add", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "sync_settings", "codex_accounts", "skill_groups", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "model_source_picker", "channels", "assistant", "backends", "onboarding", "project_list", "workspace_viewer", "workspace_terminal", "terminal_assets", "command_palette", "main"];
+const moduleNames = ["api", "i18n", "icons", "types", "date_time", "lazy_page", "pet_bubble", "pet_character", "pet_navigation", "pet_inspection_settings", "pet_approvals", "pet_workbench", "pet_desk", "pet_lifecycle", "runtime_picker", "task_agents", "task_composer", "task_drafts", "task_filters", "hardware_terminal", "hardware_panel", "hardware_resources", "browser_kinds", "browser_login", "browser_resources", "browser_task_panel", "mail_cards", "mail_editor", "mail_resources", "mail_task", "resources", "desktop_panel", "task_tools", "mcp_page", "markdown", "conversation_ui", "ui_helpers", "model_health", "model_add", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "sync_settings", "codex_accounts", "agy_accounts", "skill_groups", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "model_source_picker", "channels", "assistant", "backends", "onboarding", "project_list", "workspace_viewer", "workspace_terminal", "terminal_assets", "command_palette", "main"];
 
 async function writeAssets(target) {
   await mkdir(resolve(target, "vendor"), {recursive: true});
@@ -80,7 +80,7 @@ async function buildModules() {
   // that hold shared state. Missing a rewrite here duplicates a singleton at
   // runtime, so the list stays explicit per file.
   const importers = {
-    "app.js": ["api", "i18n", "icons", "lazy_page", "pet_approvals", "pet_workbench", "pet_desk", "runtime_picker", "task_agents", "task_composer", "task_drafts", "task_filters", "hardware_panel", "desktop_panel", "hardware_terminal", "task_tools", "markdown", "conversation_ui", "assistant", "backends", "ui_helpers", "model_health", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "sync_settings", "codex_accounts", "hardware_resources", "browser_resources", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "channels", "resources", "mail_task", "mail_cards", "mail_resources", "command_palette", "onboarding", "mcp_page", "project_list", "workspace_viewer", "workspace_terminal"],
+    "app.js": ["api", "i18n", "icons", "lazy_page", "pet_approvals", "pet_workbench", "pet_desk", "runtime_picker", "task_agents", "task_composer", "task_drafts", "task_filters", "hardware_panel", "desktop_panel", "hardware_terminal", "task_tools", "markdown", "conversation_ui", "assistant", "backends", "ui_helpers", "model_health", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "sync_settings", "codex_accounts", "agy_accounts", "hardware_resources", "browser_resources", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "channels", "resources", "mail_task", "mail_cards", "mail_resources", "command_palette", "onboarding", "mcp_page", "project_list", "workspace_viewer", "workspace_terminal"],
     "project_list.js": ["api", "i18n", "icons"],
     "workspace_viewer.js": ["api", "i18n", "icons", "workspace_terminal"],
     "workspace_terminal.js": ["api", "i18n", "icons", "terminal_assets"],
@@ -89,7 +89,7 @@ async function buildModules() {
     "model_selection.js": ["ui_helpers"],
     "ui_helpers.js": ["i18n"],
     "onboarding.js": ["api", "i18n", "model_health"],
-    "runtime_picker.js": ["backends"],
+    "runtime_picker.js": ["i18n", "backends"],
     "task_agents.js": ["i18n", "icons", "runtime_picker", "ui_helpers"],
     "conversation_ui.js": ["i18n", "icons", "mail_cards", "markdown", "task_agents", "ui_helpers"],
     "task_composer.js": ["icons", "i18n"],
@@ -110,6 +110,7 @@ async function buildModules() {
     "data_retention.js": ["i18n"],
     "sync_settings.js": ["api", "icons"],
     "codex_accounts.js": ["api", "icons"],
+    "agy_accounts.js": ["api", "i18n", "icons"],
     "knowledge_workspace.js": ["api", "icons", "i18n", "markdown", "skill_groups"],
     "knowledge_vault.js": ["api", "icons", "i18n", "markdown", "skill_groups"],
     "knowledge_vault_settings.js": ["api", "i18n"],
