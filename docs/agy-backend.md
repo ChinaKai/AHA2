@@ -20,7 +20,7 @@ Workspace 会保存检测到的版本、`currentModelId` 和 `availableModels[].
 
 「模型 → agy 官方账号」右上角是「添加账号」，结构与 Codex 官方账号一致。对话框里可以用浏览器 OAuth 登录、导入 Cockpit Tools 导出的 JSON，或直接导入 AHA 服务主机的本机 agy 登录。账号卡片只显示备注、邮箱和凭据状态；列表、删除和按账号选择的行为不变。
 
-**OAuth 登录。** 打开对话框时，AHA 在服务主机上用配置的 `agy` 可执行文件启动一次隔离的 `agy acp --login --gemini-dir <临时 profile>`（设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`），把 CLI 自己打印的授权链接显示出来。授权成功后，把浏览器地址栏中的完整 Callback URL 或授权码粘贴回对话框；AHA 只把它写入 CLI 的 stdin 并回车，不自行拼接 Google OAuth URL，也不做 token exchange。CLI 退出后，AHA 读取临时 profile 里的 token 文件、核对邮箱，再写入现有的加密凭据和账号目录。登录 10 分钟过期，同一次登录只接受一次提交；失败、超时或取消会终止进程树并清理临时目录和 token。API 不返回 token 或 CLI 原始输出，日志和审计只记录登录 id、状态和错误代码。临时 profile 位于服务主机的系统临时目录，权限受限；使用相同操作系统账户的进程仍可能读取运行中的 token。
+**OAuth 登录。** 打开对话框时，AHA 在服务主机上用配置的 `agy` 可执行文件启动一次隔离的 `agy acp --login --gemini-dir <临时 profile>`（设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`），把 CLI 自己打印的授权链接显示出来。授权成功后，把浏览器地址栏中的完整 Callback URL 或授权码粘贴回对话框；AHA 只把它写入 CLI 的 stdin 并回车，不自行拼接 Google OAuth URL，也不做 token exchange。CLI 退出后，AHA 读取临时 profile 里的 token 文件、核对邮箱，再写入现有的加密凭据和账号目录。登录 10 分钟过期，同一次登录只接受一次提交；取消或过期会取消尚未提交的保存并回滚已开始的提交，不会留下“已取消但多出账号”的状态。同时进行的登录数量有上限，结束的登录记录保留一段时间后清理。失败、超时或取消会终止进程树并清理临时目录和 token。API 不返回 token 或 CLI 原始输出，日志和审计只记录登录 id、状态和错误代码。临时 profile 位于服务主机的系统临时目录，权限受限；使用相同操作系统账户的进程仍可能读取运行中的 token。
 
 ```
 POST   /api/v1/agy-accounts/login

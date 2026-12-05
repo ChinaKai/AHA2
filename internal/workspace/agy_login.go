@@ -177,27 +177,41 @@ func (p *AgyLoginProcess) Cleanup() {
 }
 
 // extractAgyAuthURL finds the authorization URL in one line of CLI output. It
-// tolerates ANSI sequences and surrounding prompt text. Only an OAuth-looking
-// HTTP URL printed by the CLI is accepted; AHA never builds this URL itself.
+// tolerates ANSI sequences and surrounding prompt text. Only an HTTPS OAuth
+// authorize URL on accounts.google.com (or a Google subdomain) is accepted;
+// AHA never builds this URL itself. A broad substring match would let a
+// crafted line such as "https://evil.example/authorize?client_id=..." through.
 func extractAgyAuthURL(line string) (string, bool) {
 	cleaned := ansiEscapePattern.ReplaceAllString(line, "")
 	for _, candidate := range httpURLPattern.FindAllString(cleaned, -1) {
 		candidate = strings.TrimRight(candidate, ".,;:!?)]}\"'")
 		parsed, err := url.Parse(candidate)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			continue
-		}
-		if parsed.RawQuery == "" {
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
 			continue
 		}
 		host := strings.ToLower(parsed.Hostname())
-		path := strings.ToLower(parsed.Path)
-		query := strings.ToLower(parsed.RawQuery)
-		if host == "accounts.google.com" || strings.Contains(host, ".google.com") ||
-			strings.Contains(path, "oauth") || strings.Contains(path, "authorize") ||
-			strings.Contains(query, "oauth") || strings.Contains(query, "client_id") {
-			return candidate, true
+		if host != "accounts.google.com" && !strings.HasSuffix(host, ".google.com") {
+			continue
 		}
+		if parsed.RawQuery == "" || !oauthAuthorizePath(parsed.Path) {
+			continue
+		}
+		query := parsed.Query()
+		if query.Get("client_id") == "" {
+			continue
+		}
+		if query.Get("redirect_uri") == "" && query.Get("response_type") == "" && query.Get("code_challenge") == "" {
+			continue
+		}
+		return candidate, true
 	}
 	return "", false
+}
+
+func oauthAuthorizePath(path string) bool {
+	path = strings.ToLower(strings.TrimSuffix(path, "/"))
+	if !strings.HasSuffix(path, "/auth") {
+		return false
+	}
+	return strings.Contains(path, "/o/oauth2/") || strings.Contains(path, "/oauth2/")
 }

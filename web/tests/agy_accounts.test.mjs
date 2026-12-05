@@ -159,6 +159,198 @@ test("a failed OAuth start and failed local import stay readable and red", async
   assert.equal(loginStatus.classList.contains("bad"), true);
 });
 
+test("closing the dialog cancels an active login and a late start response", async t => {
+  applyLocale("zh-CN");
+  const dialog = element();
+  const auth = element();
+  const add = element();
+  const dom = installDocument({
+    "#agy-account-dialog": dialog, "#agy-auth-url": auth, "#agy-callback-url": element(),
+    "#agy-account-label": element(), "#agy-login-status": element(), "#agy-import-status": element(),
+    "#add-agy-account": add, "#copy-agy-auth-url": element(), "#import-local-agy-account": element(),
+    "#import-agy-json": element(), "#submit-agy-callback": element(), "#agy-account-json": element(),
+  });
+  const calls = [];
+  let resolveStart;
+  let deferNextStart = false;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push({path: String(path), method: options?.method || "GET"});
+    if (path === "/api/v1/agy-accounts/login") {
+      if (deferNextStart) {
+        deferNextStart = false;
+        return new Promise(resolve => { resolveStart = resolve; });
+      }
+      return new Response(JSON.stringify({ok: true, login: {id: "login-open", status: "awaiting_input", auth_url: authURL}}), {status: 202});
+    }
+    if (String(path).startsWith("/api/v1/agy-accounts/login/")) {
+      return new Response(JSON.stringify({ok: true, login: {id: "closed", status: "cancelled"}}), {status: 200});
+    }
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+  bindAgyAccounts({changed: async () => undefined, setMessage: () => undefined});
+
+  await add.dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(auth.value, authURL);
+  dialog.close();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(calls.some(call => call.method === "DELETE" && call.path === "/api/v1/agy-accounts/login/login-open"));
+
+  // A start response that arrives after the window closed must cancel itself.
+  const cancelBefore = calls.filter(call => call.method === "DELETE").length;
+  deferNextStart = true;
+  await add.dispatch("click");
+  dialog.close();
+  resolveStart?.(new Response(JSON.stringify({ok: true, login: {id: "login-late", status: "awaiting_input", auth_url: authURL}}), {status: 202}));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(calls.some(call => call.method === "DELETE" && call.path === "/api/v1/agy-accounts/login/login-late"));
+  assert.equal(calls.filter(call => call.method === "DELETE").length, cancelBefore + 1);
+});
+
+test("a failed JSON import leaves the running OAuth login alone", async t => {
+  applyLocale("zh-CN");
+  const dialog = element();
+  const add = element();
+  const fileInput = element({files: [{size: 10, text: async () => "[]"}]});
+  const dom = installDocument({
+    "#agy-account-dialog": dialog, "#agy-auth-url": element(), "#agy-callback-url": element(),
+    "#agy-account-label": element(), "#agy-login-status": element(), "#agy-import-status": element(),
+    "#add-agy-account": add, "#copy-agy-auth-url": element(), "#import-local-agy-account": element(),
+    "#import-agy-json": element(), "#submit-agy-callback": element(), "#agy-account-json": fileInput,
+  });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push({path: String(path), method: options?.method || "GET"});
+    if (path === "/api/v1/agy-accounts/login") {
+      return new Response(JSON.stringify({ok: true, login: {id: "login-keep", status: "awaiting_input", auth_url: authURL}}), {status: 202});
+    }
+    if (path === "/api/v1/agy-accounts/import-json") {
+      return new Response(JSON.stringify({error: "agy_import_invalid"}), {status: 400});
+    }
+    if (String(path).startsWith("/api/v1/agy-accounts/login/")) {
+      return new Response(JSON.stringify({ok: true}), {status: 200});
+    }
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+  bindAgyAccounts({changed: async () => assert.fail("failed import must not reload"), setMessage: () => assert.fail("failure stays in the dialog")});
+
+  await add.dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await fileInput.dispatch("change");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(calls.some(call => call.method === "DELETE"), false);
+
+  dialog.close();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(calls.some(call => call.method === "DELETE" && call.path === "/api/v1/agy-accounts/login/login-keep"));
+});
+
+test("OAuth account-busy and invalid-token failures use readable messages", async t => {
+  applyLocale("zh-CN");
+  const loginStatus = element();
+  const dom = installDocument({
+    "#agy-account-dialog": element(), "#agy-auth-url": element(), "#agy-callback-url": element(),
+    "#agy-account-label": element(), "#agy-login-status": loginStatus, "#agy-import-status": element(),
+    "#add-agy-account": element(), "#copy-agy-auth-url": element(), "#import-local-agy-account": element(),
+    "#import-agy-json": element(), "#submit-agy-callback": element(), "#agy-account-json": element(),
+  });
+  let error = {error: "account_busy"};
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/v1/agy-accounts/login") {
+      return new Response(JSON.stringify({ok: true, login: {id: "login-1", status: "awaiting_input", auth_url: authURL}}), {status: 202});
+    }
+    if (path === "/api/v1/agy-accounts/import-local") {
+      return new Response(JSON.stringify(error), {status: 400});
+    }
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+  bindAgyAccounts({changed: async () => assert.fail("failed imports must not reload"), setMessage: () => assert.fail("failure stays in the dialog")});
+  await dom.elements.get("#add-agy-account").dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await dom.elements.get("#import-local-agy-account").dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(loginStatus.textContent, /账号正在运行 Turn/);
+
+  error = {error: "invalid_token"};
+  await dom.elements.get("#import-local-agy-account").dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(loginStatus.textContent, /凭据格式无效/);
+});
+
+test("an all-failed JSON result keeps the dialog and OAuth login alive", async t => {
+  applyLocale("zh-CN");
+  const dialog = element();
+  const add = element();
+  const importStatus = element();
+  const fileInput = element({files: [{size: 10, text: async () => "[]"}]});
+  const dom = installDocument({
+    "#agy-account-dialog": dialog, "#agy-auth-url": element(), "#agy-callback-url": element(),
+    "#agy-account-label": element(), "#agy-login-status": element(), "#agy-import-status": importStatus,
+    "#add-agy-account": add, "#copy-agy-auth-url": element(), "#import-local-agy-account": element(),
+    "#import-agy-json": element(), "#submit-agy-callback": element(), "#agy-account-json": fileInput,
+  });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push({path: String(path), method: options?.method || "GET"});
+    if (path === "/api/v1/agy-accounts/login") {
+      return new Response(JSON.stringify({ok: true, login: {id: "login-keep", status: "awaiting_input", auth_url: authURL}}), {status: 202});
+    }
+    if (path === "/api/v1/agy-accounts/import-json") {
+      return new Response(JSON.stringify({
+        created: [], updated: [],
+        failed: [{index: 1, email: "bad@example.test", reason: "invalid", detail: "invalid_email"}],
+      }), {status: 200});
+    }
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+  bindAgyAccounts({changed: async () => assert.fail("an all-failed import must not reload"), setMessage: () => assert.fail("all-failed stays in the dialog")});
+
+  await add.dispatch("click");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await fileInput.dispatch("change");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(importStatus.textContent, /失败 1 个/);
+  assert.equal(calls.some(call => call.method === "DELETE"), false);
+  assert.equal(dialog.opened, true);
+});
+
+test("a start response arriving after a page re-render cancels itself", async t => {
+  applyLocale("zh-CN");
+  const dialog = element();
+  const add = element();
+  const dom = installDocument({
+    "#agy-account-dialog": dialog, "#agy-auth-url": element(), "#agy-callback-url": element(),
+    "#agy-account-label": element(), "#agy-login-status": element(), "#agy-import-status": element(),
+    "#add-agy-account": add, "#copy-agy-auth-url": element(), "#import-local-agy-account": element(),
+    "#import-agy-json": element(), "#submit-agy-callback": element(), "#agy-account-json": element(),
+  });
+  const calls = [];
+  let resolveStart;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push({path: String(path), method: options?.method || "GET"});
+    if (path === "/api/v1/agy-accounts/login") {
+      return new Promise(resolve => { resolveStart = resolve; });
+    }
+    if (String(path).startsWith("/api/v1/agy-accounts/login/")) {
+      return new Response(JSON.stringify({ok: true}), {status: 200});
+    }
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  t.after(() => { dom.restore(); applyLocale("zh-CN"); });
+  bindAgyAccounts({changed: async () => undefined, setMessage: () => undefined});
+
+  await add.dispatch("click");
+  // The next render replaces the dialog element without firing a close event.
+  dom.elements.set("#agy-account-dialog", element());
+  resolveStart?.(new Response(JSON.stringify({ok: true, login: {id: "login-rerender", status: "awaiting_input", auth_url: authURL}}), {status: 202}));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(calls.some(call => call.method === "DELETE" && call.path === "/api/v1/agy-accounts/login/login-rerender"));
+});
+
 test("JSON import reports created, updated and per-row failures inside the dialog", async t => {
   applyLocale("zh-CN");
   const importStatus = element();

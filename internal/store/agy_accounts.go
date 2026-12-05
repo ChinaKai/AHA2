@@ -132,6 +132,21 @@ func (s *Store) ReplaceAgyAccountCredential(ctx context.Context, item domain.Agy
 	return nil
 }
 
+// ResetAgyAccountCredential restores an account whose credential was missing
+// before an interrupted or cancelled import. The new reference has no secret.
+func (s *Store) ResetAgyAccountCredential(ctx context.Context, id, credentialRef string) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE agy_accounts SET credential_ref=?,credential_configured=0,updated_at=? WHERE id=? AND deletion_pending=0`,
+		credentialRef, timeString(time.Now().UTC()), id)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return errors.Join(sql.ErrNoRows, err)
+	}
+	return nil
+}
+
 func (s *Store) TouchAgyAccount(ctx context.Context, id string, used time.Time) error {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE agy_accounts SET last_used_at=?,updated_at=? WHERE id=? AND deletion_pending=0`,

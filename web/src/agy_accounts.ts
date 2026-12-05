@@ -28,7 +28,10 @@ function errorMessage(code: string): string {
     case "agy_login_invalid_input": return t("agyAccounts.loginInvalidInput");
     case "agy_login_not_ready": return t("agyAccounts.loginNotReady");
     case "agy_login_start_failed": return t("agyAccounts.loginStartFailed");
-    case "agy_account_in_use": return t("agyAccounts.inUse");
+    case "agy_login_busy": return t("agyAccounts.loginBusy");
+    case "account_busy":
+    case "agy_account_in_use": return t("agyAccounts.accountBusy");
+    case "invalid_token": return t("agyAccounts.invalidNativeToken");
     case "storage_failed":
     case "agy_account_store_failed": return t("agyAccounts.storageFailed");
     default: return t("agyAccounts.failed");
@@ -148,7 +151,6 @@ export function bindAgyAccounts(options: {
       importStatusText(t("agyAccounts.tooLarge"), true);
       return;
     }
-    cancelPendingLogin();
     importButton.disabled = true;
     importStatusText(t("agyAccounts.importing"));
     try {
@@ -162,15 +164,23 @@ export function bindAgyAccounts(options: {
       }));
       const message = [summary, ...details].join(" ");
       importStatusText(message, counts.failed > 0);
-      if (counts.created || counts.updated) await options.changed();
+      const wrote = counts.created + counts.updated > 0;
+      if (wrote) {
+        // The list refresh replaces the dialog, so stop the OAuth login only
+        // after the JSON import actually wrote accounts. A failed import
+        // leaves an in-progress login usable.
+        cancelPendingLogin();
+        await options.changed();
+      }
       if (!counts.failed) {
         cancelPendingLogin();
         loginTerminal = true;
         dialog?.close();
         options.setMessage("notice", summary);
-      } else {
+      } else if (wrote) {
         // The list refresh re-renders the page and closes the dialog, so the
-        // per-row reasons also go to the persistent banner.
+        // per-row reasons also go to the persistent banner. An import that
+        // wrote nothing stays in the dialog and keeps the OAuth login alive.
         options.setMessage("error", message);
       }
     } catch (error) {

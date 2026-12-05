@@ -10,27 +10,41 @@ import (
 	"time"
 )
 
+const fakeAuthURL = "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&client_id=fixture&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=s"
+
 func TestExtractAgyAuthURLToleratesANSIAndPromptText(t *testing.T) {
 	for _, test := range []struct {
+		name string
 		line string
 		want string
 		ok   bool
 	}{
-		{"\x1b[32mOpen this URL:\x1b[0m https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&state=s", "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&state=s", true},
-		{"Visit https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture).", "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture", true},
-		{"docs: https://antigravity.google/docs", "", false},
-		{"redirect_uri=https://antigravity.google/oauth-callback", "", false},
-		{"paste the code: ", "", false},
+		{"ansi and prompt", "\x1b[32mOpen this URL:\x1b[0m " + fakeAuthURL, fakeAuthURL, true},
+		{"real google path", "visit https://accounts.google.com/o/oauth2/auth?client_id=fixture&response_type=code", "https://accounts.google.com/o/oauth2/auth?client_id=fixture&response_type=code", true},
+		{"trailing punctuation", "Visit https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&redirect_uri=x).", "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&redirect_uri=x", true},
+		{"google docs link", "docs: https://docs.google.com/document/d/1?utm=oauth", "", false},
+		{"attacker host with google suffix text", "https://notgoogle.com/?next=https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture", "", false},
+		{"attacker subdomain", "https://accounts.google.com.evil.example/o/oauth2/v2/auth?client_id=fixture&response_type=code", "", false},
+		{"userinfo spoof", "https://accounts.google.com@evil.example/o/oauth2/v2/auth?client_id=fixture&response_type=code", "", false},
+		{"attacker path", "https://evil.example/o/oauth2/v2/auth?client_id=fixture&response_type=code", "", false},
+		{"attacker authorize", "https://evil.example/authorize?client_id=fixture", "", false},
+		{"missing oauth path", "https://accounts.google.com/anything?client_id=fixture&response_type=code", "", false},
+		{"missing oauth query", "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture", "", false},
+		{"plain http", "http://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&response_type=code", "", false},
+		{"callback without code", "redirect_uri=https://antigravity.google/oauth-callback", "", false},
+		{"prompt only", "paste the code: ", "", false},
 	} {
-		got, ok := extractAgyAuthURL(test.line)
-		if ok != test.ok || (test.ok && got != test.want) {
-			t.Fatalf("extractAgyAuthURL(%q) = %q, %v; want %q, %v", test.line, got, ok, test.want, test.ok)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			got, ok := extractAgyAuthURL(test.line)
+			if ok != test.ok || (test.ok && got != test.want) {
+				t.Fatalf("extractAgyAuthURL(%q) = %q, %v; want %q, %v", test.line, got, ok, test.want, test.ok)
+			}
+		})
 	}
 }
 
 const fakeAgyLoginScript = `#!/bin/sh
-printf '\033[32mOpen this URL:\033[0m https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&state=s\n'
+printf '\033[32mOpen this URL:\033[0m %s\n' '` + fakeAuthURL + `'
 IFS= read -r code
 [ "$code" = "fixture-code" ] || exit 3
 printf '%s' '{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","token_type":"Bearer","expiry":"2099-01-01T10:00:00Z"},"auth_method":"consumer","id_token_email":"owner@example.test"}' > "$PWD/profile/antigravity-cli/antigravity-oauth-token"
@@ -56,7 +70,7 @@ func TestAgyLoginProcessPrintsURLReadsCodeAndCleansProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokenPath := process.TokenPath()
-	if process.AuthURL() != "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&state=s" {
+	if process.AuthURL() != fakeAuthURL {
 		t.Fatalf("auth URL = %q", process.AuthURL())
 	}
 	if err := process.Submit("fixture-code"); err != nil {
@@ -78,7 +92,7 @@ func TestAgyLoginProcessPrintsURLReadsCodeAndCleansProfile(t *testing.T) {
 
 func TestAgyLoginProcessCancelStopsChildAndRejectsLateInput(t *testing.T) {
 	t.Parallel()
-	process, err := StartAgyLogin(writeFakeAgy(t, "#!/bin/sh\nprintf 'open https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture\\n'\nsleep 60\n"), time.Minute)
+	process, err := StartAgyLogin(writeFakeAgy(t, "#!/bin/sh\nprintf 'open %s\\n' '"+fakeAuthURL+"'\nsleep 60\n"), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

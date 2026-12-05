@@ -287,7 +287,7 @@ POST /api/v1/agent/turn/messages	httpapi	internal/httpapi/server.go	addAgentProg
 POST /api/v1/agent/workspace/mcp	httpapi	internal/httpapi/server.go	agentWorkspaceMCP	agent_turn	v2:e6d2bd93392a	none	Agent token; Turn capability and per-domain gate in the handler	MCP JSON-RPC transport only; every tool it serves is a row of task-mcp-tools.tsv or the pet tool catalog	internal/httpapi/agent_workspace_mcp_test.go:TestAgentWorkspaceMCPRequiresCapabilityAndDomainGate	transport_na
 POST /api/v1/agy-accounts/import-json	httpapi	internal/httpapi/server.go	importAgyAccount	owner_session	v2:e0602629c474	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/import-local	httpapi	internal/httpapi/server.go	importLocalAgyAccount	owner_session	v2:0f7db831a09f	pending	pending	pending	pending	pending
-POST /api/v1/agy-accounts/login	httpapi	internal/httpapi/server.go	startAgyAccountLogin	owner_session	v2:9650fdacc385	pending	pending	pending	pending	pending
+POST /api/v1/agy-accounts/login	httpapi	internal/httpapi/server.go	startAgyAccountLogin	owner_session	v2:93821e817a05	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go	submitAgyAccountCallback	owner_session	v2:06e7cdb2bfce	pending	pending	pending	pending	pending
 POST /api/v1/assistant/hints/dismiss	httpapi	internal/httpapi/server.go	dismissOwnerAssistantHint	owner_session	v2:cc6212cacdf3	pending	pending	pending	pending	pending
 POST /api/v1/assistant/messages	httpapi	internal/httpapi/server.go	askOwnerAssistant	owner_session	v2:3b239697ad5e	pending	pending	pending	pending	pending

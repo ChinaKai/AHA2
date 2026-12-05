@@ -26,11 +26,13 @@ type Manager struct {
 	lockMu sync.Mutex
 	locks  map[string]*accountLock
 
-	loginMu     sync.Mutex
-	logins      map[string]*loginSession
-	loginBinary string
-	loginTTL    time.Duration
-	localReader func() ([]byte, error)
+	loginMu         sync.Mutex
+	logins          map[string]*loginSession
+	loginBinary     string
+	loginTTL        time.Duration
+	maxActiveLogins int
+	loginRetention  time.Duration
+	localReader     func() ([]byte, error)
 }
 
 type accountLock struct {
@@ -42,6 +44,7 @@ func New(database *store.Store, secrets *secrets.FileStore, bootstrap func(conte
 	return &Manager{
 		store: database, secrets: secrets, bootstrap: bootstrap, locks: make(map[string]*accountLock),
 		logins: make(map[string]*loginSession), loginBinary: "agy", loginTTL: DefaultLoginTTL,
+		maxActiveLogins: defaultActiveLogins, loginRetention: defaultLoginRetention,
 		localReader: readLocalToken,
 	}
 }
@@ -53,6 +56,22 @@ func (m *Manager) SetAgyBinary(binary string) { m.loginBinary = binary }
 func (m *Manager) SetLoginTTL(ttl time.Duration) {
 	if ttl > 0 {
 		m.loginTTL = ttl
+	}
+}
+
+// SetMaxActiveLogins bounds simultaneous interactive logins; tests use it to
+// exercise the cap without starting the production number of CLI processes.
+func (m *Manager) SetMaxActiveLogins(limit int) {
+	if limit > 0 {
+		m.maxActiveLogins = limit
+	}
+}
+
+// SetLoginRetention controls how long terminal login records stay readable
+// before a new start prunes them.
+func (m *Manager) SetLoginRetention(retention time.Duration) {
+	if retention >= 0 {
+		m.loginRetention = retention
 	}
 }
 

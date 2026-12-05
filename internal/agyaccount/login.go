@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -15,6 +17,13 @@ const DefaultLoginTTL = 10 * time.Minute
 // loginSubmitTimeout bounds one submission if the CLI re-prompts instead of
 // exiting. The HTTP request does not stay open for the whole login lifetime.
 const loginSubmitTimeout = 2 * time.Minute
+
+const (
+	defaultLoginRetention = 10 * time.Minute
+	defaultActiveLogins   = 8
+	maxLoginSessions      = 256
+	loginStarting         = "starting"
+)
 
 const (
 	LoginAwaitingInput = "awaiting_input"
@@ -31,6 +40,7 @@ var (
 	ErrLoginFailed         = errors.New("agy login failed")
 	ErrLoginExpired        = errors.New("agy login expired")
 	ErrLoginInvalidInput   = errors.New("agy login input is invalid")
+	ErrLoginBusy           = errors.New("too many agy logins are in progress")
 )
 
 // Login is the public state of one interactive agy login. It never carries
@@ -51,6 +61,14 @@ type loginSession struct {
 	label     string
 	process   *workspace.AgyLoginProcess
 	done      chan struct{}
+	timer     *time.Timer
+
+	// commitMu serializes the final commit (or rollback) with cancellation and
+	// timeout. saveCtx is cancelled by either path so a save waiting on the
+	// account or import lock never writes a credential for a dead login.
+	commitMu   sync.Mutex
+	saveCtx    context.Context
+	saveCancel context.CancelFunc
 }
 
 func (s *loginSession) snapshot() Login {
@@ -65,24 +83,64 @@ func (s *loginSession) snapshot() Login {
 // StartLogin launches `agy acp --login` in a private profile and returns as
 // soon as the CLI prints its authorization URL.
 func (m *Manager) StartLogin() (Login, error) {
-	process, err := workspace.StartAgyLogin(m.loginBinary, m.loginTTL)
-	if err != nil {
-		return Login{}, err
+	ttl := m.loginTTL
+	if ttl <= 0 {
+		ttl = DefaultLoginTTL
 	}
 	now := time.Now().UTC()
+	saveCtx, saveCancel := context.WithCancel(context.Background())
 	session := &loginSession{
-		login: Login{
-			ID: domain.NewID("agy-login"), Status: LoginAwaitingInput, AuthURL: process.AuthURL(),
-			StartedAt: now, UpdatedAt: now,
-		},
-		expiresAt: now.Add(m.loginTTL),
-		process:   process,
-		done:      make(chan struct{}),
+		login:      Login{ID: domain.NewID("agy-login"), Status: loginStarting, StartedAt: now, UpdatedAt: now},
+		expiresAt:  now.Add(ttl),
+		done:       make(chan struct{}),
+		saveCtx:    saveCtx,
+		saveCancel: saveCancel,
+	}
+
+	m.loginMu.Lock()
+	m.pruneLoginsLocked(now)
+	maxActive := m.maxActiveLogins
+	if maxActive <= 0 {
+		maxActive = defaultActiveLogins
+	}
+	if m.activeLoginCountLocked() >= maxActive || len(m.logins) >= maxLoginSessions {
+		m.loginMu.Unlock()
+		saveCancel()
+		return Login{}, ErrLoginBusy
+	}
+	// Reserve the slot before starting the CLI so concurrent starts cannot
+	// exceed the active-login limit.
+	m.logins[session.login.ID] = session
+	m.loginMu.Unlock()
+
+	process, err := workspace.StartAgyLogin(m.loginBinary, ttl)
+	if err != nil {
+		m.loginMu.Lock()
+		delete(m.logins, session.login.ID)
+		m.loginMu.Unlock()
+		saveCancel()
+		return Login{}, err
 	}
 	m.loginMu.Lock()
-	m.logins[session.login.ID] = session
+	session.process = process
+	terminal := terminalLoginStatus(session.login.Status)
+	if !terminal {
+		session.login.Status = LoginAwaitingInput
+		session.login.AuthURL = process.AuthURL()
+		session.login.UpdatedAt = time.Now().UTC()
+	}
+	delay := time.Until(session.expiresAt)
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	session.timer = time.AfterFunc(delay, func() {
+		m.stopLogin(session, LoginExpired, "login_expired")
+	})
 	login := session.snapshot()
 	m.loginMu.Unlock()
+	if terminal {
+		process.Stop()
+	}
 	go m.finishLogin(session)
 	return login, nil
 }
@@ -106,13 +164,12 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, value, label string) (
 		m.loginMu.Unlock()
 		return login, ErrLoginNotSubmittable
 	case time.Now().After(session.expiresAt):
-		session.login.Status = LoginExpired
-		session.login.Error = "login_expired"
-		session.login.UpdatedAt = time.Now().UTC()
-		login := session.snapshot()
-		process := session.process
 		m.loginMu.Unlock()
-		process.Stop()
+		m.stopLogin(session, LoginExpired, "login_expired")
+		login := m.loginSnapshot(id)
+		if login.Status == LoginSucceeded {
+			return login, nil
+		}
 		return login, ErrLoginExpired
 	}
 	session.login.Status = LoginSubmitting
@@ -122,18 +179,20 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, value, label string) (
 	m.loginMu.Unlock()
 
 	if err := process.Submit(value); err != nil {
-		m.failLogin(session, "login_failed")
-		login := m.loginSnapshot(id)
-		return login, ErrLoginFailed
+		m.stopLogin(session, LoginFailed, "login_failed")
+		return m.loginSnapshot(id), ErrLoginFailed
 	}
 	select {
 	case <-done:
 	case <-ctx.Done():
 		return m.loginSnapshot(id), ctx.Err()
 	case <-time.After(loginSubmitTimeout):
-		m.endLogin(session, LoginFailed, "login_timeout")
-		process.Stop()
-		return m.loginSnapshot(id), ErrLoginFailed
+		m.stopLogin(session, LoginFailed, "login_timeout")
+		login := m.loginSnapshot(id)
+		if login.Status == LoginSucceeded {
+			return login, nil
+		}
+		return login, ErrLoginFailed
 	}
 	login := m.loginSnapshot(id)
 	if login.Status != LoginSucceeded {
@@ -160,36 +219,55 @@ func (m *Manager) loginSnapshot(id string) Login {
 	return session.snapshot()
 }
 
-// CancelLogin stops the CLI process tree and removes its private profile.
+// CancelLogin stops the CLI process tree, cancels any credential save that has
+// not committed yet, and removes the private profile.
 func (m *Manager) CancelLogin(id string) (Login, error) {
 	m.loginMu.Lock()
 	session := m.logins[id]
+	m.loginMu.Unlock()
 	if session == nil {
-		m.loginMu.Unlock()
 		return Login{}, ErrLoginNotFound
 	}
-	if terminalLoginStatus(session.login.Status) {
-		login := session.snapshot()
-		m.loginMu.Unlock()
-		return login, nil
-	}
-	session.login.Status = LoginCancelled
-	session.login.Error = "login_cancelled"
-	session.login.UpdatedAt = time.Now().UTC()
-	login, process, done := session.snapshot(), session.process, session.done
-	m.loginMu.Unlock()
-
-	process.Stop()
+	m.stopLogin(session, LoginCancelled, "login_cancelled")
 	select {
-	case <-done:
+	case <-session.done:
 	case <-time.After(5 * time.Second):
 	}
-	return login, nil
+	return m.loginSnapshot(id), nil
+}
+
+// stopLogin marks the login terminal first, then cancels the save and stops the
+// CLI. A save that already holds commitMu wins the race and leaves the login
+// succeeded; a save that is still waiting sees the cancelled context and exits
+// without writing.
+func (m *Manager) stopLogin(session *loginSession, status, code string) {
+	session.commitMu.Lock()
+	m.loginMu.Lock()
+	if terminalLoginStatus(session.login.Status) {
+		m.loginMu.Unlock()
+		session.commitMu.Unlock()
+		return
+	}
+	session.login.Status = status
+	session.login.Error = code
+	session.login.UpdatedAt = time.Now().UTC()
+	m.loginMu.Unlock()
+	session.saveCancel()
+	session.commitMu.Unlock()
+	if session.process != nil {
+		session.process.Stop()
+	}
 }
 
 func (m *Manager) finishLogin(session *loginSession) {
 	defer close(session.done)
 	defer session.process.Cleanup()
+	defer session.saveCancel()
+	defer func() {
+		if session.timer != nil {
+			session.timer.Stop()
+		}
+	}()
 	result, runErr := session.process.Wait()
 
 	m.loginMu.Lock()
@@ -224,26 +302,44 @@ func (m *Manager) finishLogin(session *loginSession) {
 	if m.loginSnapshot(session.login.ID).Status != LoginSubmitting {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	account, _, err := m.ImportNative(ctx, data, label)
+
+	saved, err := m.importNative(session.saveCtx, data, label)
+
+	// The commit and the status decision share commitMu with stopLogin, so a
+	// cancel or timeout either prevents the save or rolls it back. There is no
+	// state where a cancelled login keeps a newly written credential.
+	session.commitMu.Lock()
+	defer session.commitMu.Unlock()
+	m.loginMu.Lock()
+	current := session.login.Status
+	m.loginMu.Unlock()
 	if err != nil {
-		code := "login_failed"
-		switch {
-		case errors.Is(err, ErrAccountStore):
-			code = "storage_failed"
-		case errors.Is(err, ErrInvalidToken):
-			code = "invalid_token"
-		case errors.Is(err, context.DeadlineExceeded):
-			code = "login_timeout"
+		if current == LoginSubmitting {
+			code := "login_failed"
+			switch {
+			case errors.Is(err, ErrAccountStore):
+				code = "storage_failed"
+			case errors.Is(err, ErrInvalidToken):
+				code = "invalid_token"
+			case errors.Is(err, store.ErrAgyAccountInUse):
+				code = "account_busy"
+			case errors.Is(err, context.DeadlineExceeded):
+				code = "login_timeout"
+			}
+			m.endLogin(session, LoginFailed, code)
 		}
-		m.failLogin(session, code)
+		return
+	}
+	if current != LoginSubmitting {
+		if saved.undo != nil {
+			saved.undo()
+		}
 		return
 	}
 	m.loginMu.Lock()
 	if session.login.Status == LoginSubmitting {
 		session.login.Status = LoginSucceeded
-		session.login.Account = &account
+		session.login.Account = &saved.account
 		session.login.Error = ""
 		session.login.UpdatedAt = time.Now().UTC()
 	}
@@ -262,6 +358,28 @@ func (m *Manager) endLogin(session *loginSession, status, code string) {
 		session.login.Error = code
 		session.login.UpdatedAt = time.Now().UTC()
 	}
+}
+
+func (m *Manager) pruneLoginsLocked(now time.Time) {
+	retention := m.loginRetention
+	if retention <= 0 {
+		retention = defaultLoginRetention
+	}
+	for id, session := range m.logins {
+		if terminalLoginStatus(session.login.Status) && now.Sub(session.login.UpdatedAt) >= retention {
+			delete(m.logins, id)
+		}
+	}
+}
+
+func (m *Manager) activeLoginCountLocked() int {
+	count := 0
+	for _, session := range m.logins {
+		if !terminalLoginStatus(session.login.Status) {
+			count++
+		}
+	}
+	return count
 }
 
 func terminalLoginStatus(status string) bool {

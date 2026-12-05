@@ -96,6 +96,10 @@ func (s *Server) startAgyAccountLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	login, err := s.agyAccounts.StartLogin()
 	if err != nil {
+		if errors.Is(err, agyaccount.ErrLoginBusy) {
+			writeError(w, http.StatusTooManyRequests, "agy_login_busy")
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, "agy_login_start_failed")
 		return
 	}
@@ -162,6 +166,8 @@ func agyLoginError(err error, login agyaccount.Login) (int, string) {
 		return http.StatusGone, "agy_login_expired"
 	case errors.Is(err, agyaccount.ErrLoginInvalidInput):
 		return http.StatusBadRequest, "agy_login_invalid_input"
+	case login.Error == "account_busy":
+		return http.StatusConflict, "agy_account_in_use"
 	case errors.Is(err, context.Canceled):
 		return http.StatusRequestTimeout, "agy_login_cancelled"
 	case errors.Is(err, context.DeadlineExceeded):

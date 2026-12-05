@@ -36,8 +36,9 @@ func TestAgyLoginAndLocalImportAPIs(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := filepath.Join(dir, "agy")
+	authURL := "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=s"
 	body := "#!/bin/sh\n" +
-		"printf 'Open this URL: https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&state=s\\n'\n" +
+		"printf 'Open this URL: %s\\n' '" + authURL + "'\n" +
 		"IFS= read -r code\n" +
 		"[ \"$code\" = \"fixture-code\" ] || exit 3\n" +
 		"printf '%s' '" + syntheticLoginToken + "' > \"$PWD/profile/antigravity-cli/antigravity-oauth-token\"\n" +
