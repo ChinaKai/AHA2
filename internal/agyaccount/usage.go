@@ -100,7 +100,7 @@ func (m *Manager) CheckLocalUsage(ctx context.Context, expectedEmail string) (Us
 	m.lastUsageStarted = time.Now()
 	result, err := (workspace.LocalRunner{}).Run(ctx, workspace.Command{
 		Executable: binary,
-		Args:       []string{"usage", "--json", "--log-file", os.DevNull},
+		Args:       []string{"usage", "--json"},
 		Env:        map[string]string{"AHA2_AGENT_API_TOKEN": "", "AHA2_AGENT_API_URL": ""},
 		Timeout:    usageTimeout, KillTree: true,
 		OutputLimit: usageOutputLimit, StdoutLineLimit: usageOutputLimit,

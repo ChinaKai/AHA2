@@ -29,7 +29,9 @@ func fakeLocalAgyUsageHandler(t *testing.T, script string) (*Server, string) {
 	}
 	binary := filepath.Join(t.TempDir(), "fake-agy")
 	prefix := `#!/bin/sh
-[ "$#" = 4 ] && [ "$1" = usage ] && [ "$2" = --json ] && [ "$3" = --log-file ] && [ "$4" = /dev/null ] || exit 2
+if [ "$#" -ne 2 ] || [ "$1" != usage ] || [ "$2" != --json ]; then
+    exit 2
+fi
 [ -z "$AHA2_AGENT_API_TOKEN" ] && [ -z "$AHA2_AGENT_API_URL" ] || exit 3
 `
 	if err := os.WriteFile(binary, []byte(prefix+script), 0700); err != nil {
