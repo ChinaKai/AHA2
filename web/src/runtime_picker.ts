@@ -63,13 +63,15 @@ function accountName(account: CodexAccount): string {
 const accountSources = ["official", "claude_native", "agy_native"];
 const workspaceAccount = "workspace";
 const managedAccountPrefix = "managed:";
+// The saved unavailable option stays enabled so FormData carries this value.
+const unavailableAccount = "unavailable";
 
 function savedAccountChoice(source: string, selection: RuntimeSelection): string {
   const accountID = source === "official" ? selection.codex_account_id : source === "agy_native" ? selection.agy_account_id : "";
   return accountID && selection.account_mode !== workspaceAccount ? managedAccountPrefix + accountID : workspaceAccount;
 }
 
-function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], selection: RuntimeSelection): string {
+function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], selection: RuntimeSelection): {html: string; unavailable: boolean} {
   const selected = savedAccountChoice(source, selection);
   const choices = source === "official" ? accounts
     .map(account => ({
@@ -77,21 +79,33 @@ function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAcco
       label: accountName(account),
       available: Boolean(account.credential_configured && (!account.status || account.status === "ready")),
     }))
-    : source === "agy_native" ? agyAccounts
-      .filter(account => account.credential_configured)
-      .map(account => ({id: account.id, label: account.label === account.email ? account.email : `${account.label} · ${account.email}`, available: true}))
+    : source === "agy_native" ? agyAccounts.map(account => ({
+      id: account.id,
+      label: account.label === account.email ? account.email : `${account.label} · ${account.email}`,
+      available: account.credential_configured,
+    }))
       : [];
-  const options = choices.map(({id, label, available}) =>
-    option(managedAccountPrefix + id, available ? label : `${label} · ${t("agyAccounts.unavailable")}`, selected === managedAccountPrefix + id, !available),
-  );
-  if (selected !== workspaceAccount && !choices.some(({id}) => selected === managedAccountPrefix + id)) {
-    options.push(option(selected, t("agyAccounts.unavailable"), true));
+  const saved = choices.find(({id}) => selected === managedAccountPrefix + id);
+  const unavailable = selected !== workspaceAccount && !saved?.available;
+  const options = choices.map(({id, label, available}) => {
+    const value = managedAccountPrefix + id;
+    const isSelected = selected === value;
+    if (available) return option(value, label, isSelected);
+    return option(isSelected ? unavailableAccount : value, `${label} · ${t("task.account.unavailableOption")}`, isSelected, !isSelected);
+  });
+  if (unavailable && !saved) {
+    options.push(option(unavailableAccount, t("task.account.unavailableOption"), true));
   }
-  return option(workspaceAccount, t("task.account.workspace"), selected === workspaceAccount) + options.join("");
+  return {html: option(workspaceAccount, t("task.account.workspace"), selected === workspaceAccount) + options.join(""), unavailable};
+}
+
+function runtimeAccountHelp(unavailable: boolean): string {
+  return t(unavailable ? "task.account.unavailable" : "task.account.help");
 }
 
 export function runtimeAccountPayload(source: string, choice: unknown): {account_mode?: string; codex_account_id?: string; agy_account_id?: string} {
   if (!accountSources.includes(source)) return {};
+  if (choice === unavailableAccount) throw new Error(runtimeAccountHelp(true));
   if (choice === workspaceAccount) return {account_mode: workspaceAccount};
   const value = typeof choice === "string" && choice.startsWith(managedAccountPrefix) ? choice.slice(managedAccountPrefix.length) : "";
   if (value && source === "official") return {account_mode: "managed", codex_account_id: value};
@@ -100,14 +114,13 @@ export function runtimeAccountPayload(source: string, choice: unknown): {account
 }
 
 function runtimeAccountHTML(prefix: string, source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], selection: RuntimeSelection): string {
-  const visible = accountSources.includes(source);
-  const catalogs = accountSources.map(key =>
-    `<template id="${prefix}-account-options-${key}">${runtimeAccountOptions(key, accounts, agyAccounts, selection)}</template>`,
-  ).join("");
-  return `<div id="${prefix}-account-field" class="runtime-picker" ${visible ? "" : "hidden"}>
-    <label>${t("task.account.label")}<select name="account_choice" id="${prefix}-account" data-source="${visible ? source : ""}" ${visible ? "required" : "disabled"} aria-describedby="${prefix}-account-help">${visible ? runtimeAccountOptions(source, accounts, agyAccounts, selection) : ""}</select></label>
-    <div class="field-help" id="${prefix}-account-help">${t("task.account.help")}</div>
-    ${catalogs}
+  const catalogs = accountSources.map(key => ({key, ...runtimeAccountOptions(key, accounts, agyAccounts, selection)}));
+  const current = catalogs.find(({key}) => key === source);
+  const options = catalogs.map(({key, html}) => `<template id="${prefix}-account-options-${key}">${html}</template>`).join("");
+  return `<div id="${prefix}-account-field" class="runtime-picker" ${current ? "" : "hidden"}>
+    <label>${t("task.account.label")}<select name="account_choice" id="${prefix}-account" data-source="${current?.key || ""}" ${current ? "required" : "disabled"} aria-describedby="${prefix}-account-help">${current?.html || ""}</select></label>
+    <div class="field-help" id="${prefix}-account-help">${runtimeAccountHelp(Boolean(current?.unavailable))}</div>
+    ${options}
   </div>`;
 }
 
@@ -119,6 +132,7 @@ function codexModelOptions(accounts: CodexAccount[], choice: string, savedWorksp
     }
     return models;
   }
+  if (!choice.startsWith(managedAccountPrefix)) return [];
   const accountID = choice.slice(managedAccountPrefix.length);
   return accounts.find(account => account.id === accountID)?.available_models || [];
 }
@@ -356,7 +370,6 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   envField.hidden = official || native || agy;
   modelSelect.disabled = envField.hidden;
   modelSelect.required = !envField.hidden;
-  officialFields.hidden = !official;
   const accountSource = agy ? "agy_native" : official || native ? sourceSelect.value : "";
   const accountField = document.querySelector<HTMLElement>(`#${prefix}-account-field`)!;
   if (accountSelect.dataset.source !== accountSource) {
@@ -370,7 +383,11 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   accountField.hidden = !accountSource;
   accountSelect.disabled = !accountSource;
   accountSelect.required = !accountSelect.disabled;
-  wireSelect.disabled = !official;
+  const accountUnavailable = accountSelect.value === unavailableAccount;
+  const accountHelp = document.querySelector<HTMLElement>(`#${prefix}-account-help`);
+  if (accountHelp) accountHelp.textContent = runtimeAccountHelp(accountUnavailable);
+  officialFields.hidden = !official || accountUnavailable;
+  wireSelect.disabled = officialFields.hidden;
   nativeFields.hidden = !native;
   const claudeCatalog = claudeOfficialCatalogs.get(prefix);
   const preserveUnavailable = sourceSelect.dataset.initialOfficial === "true" && claudeCatalog?.availability !== "ready";
@@ -378,7 +395,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   nativeSelect.required = native && claudeCatalog?.availability === "ready";
   nativeSelect.dataset.ready = claudeCatalog?.availability === "ready" ? "true" : "false";
   if (agyFields && agySelect) {
-    agyFields.hidden = !agy;
+    agyFields.hidden = !agy || accountUnavailable;
     const help = document.querySelector<HTMLElement>(`#${prefix}-agy-native-help`);
     const managed = accountSelect.value.startsWith(managedAccountPrefix);
     const ready = agySelect.dataset.ready === "true";
@@ -391,11 +408,11 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
       agySelect.innerHTML = agyOfficialModelOptions(undefined, saved);
     }
     if (help && !ready) help.textContent = managed ? t("agyAccounts.managedModel") : help.dataset.hostMessage || "";
-    agySelect.disabled = !agy || !(ready || agySelect.dataset.savedModel || managed);
+    agySelect.disabled = agyFields.hidden || !(ready || agySelect.dataset.savedModel || managed);
     agySelect.required = !agySelect.disabled;
   }
 
-  if (official) {
+  if (official && !accountUnavailable) {
     const previousWire = wireSelect.value;
     const available = codexModelOptions(accounts, accountSelect.value, wireSelect.dataset.workspaceModel || "");
     wireSelect.innerHTML = available.length
@@ -405,7 +422,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   } else if (native) {
     const previousNative = nativeSelect.value || "default";
     nativeSelect.innerHTML = officialModelOptions(claudeCatalog, previousNative);
-  } else if (!agy) {
+  } else if (!official && !agy) {
     const previousModel = modelSelect.value;
     const available = models.filter(model => model.source !== "official" && model.source !== "claude_native" && model.backend === backend);
     modelSelect.innerHTML = available.length

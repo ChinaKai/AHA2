@@ -92,6 +92,7 @@ window.confirm = message => {
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASK = ${JSON.stringify(TASK)};
 const AGENT = {...${JSON.stringify(AGENT)}, ...JSON.parse(sessionStorage.getItem("fixture.agent") || "{}")};
+const accountsUnavailable = sessionStorage.getItem("fixture.managedAccountsUnavailable") === "true";
 const agy = sessionStorage.getItem("fixture.agyUnavailable")
   ? {status: "execution_failed", error: "Workspace 主机上的 agy 登录已失效，请刷新。"}
   : {status: "ready", version: "1.5.20", current_model_id: "current-id", model_ids: ["current-id", "selected-id"]};
@@ -133,8 +134,8 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/models") return json({models: [{id: "model-1", display_name: "Stub model", provider_id: "provider-1", source: "provider", backend: "codex", wire_model: "stub", default_env_group_id: "env-1", created_at: new Date().toISOString(), updated_at: new Date().toISOString()}]});
   if (path === "/api/v1/providers") return json({providers: [{id: "provider-1", name: "Provider", auth_style: "none"}]});
   if (path === "/api/v1/env-groups") return json({env_groups: [{id: "env-1", name: "Env", provider_id: "provider-1", backend: "stub", revision: 1, environment: {}, secret_refs: {}}]});
-  if (path === "/api/v1/codex-accounts") return json({accounts: [{id: "codex-1", label: "Managed Codex", status: "ready", credential_configured: true, available_models: [{wire_model: "managed-model", display_name: "Managed model"}]}]});
-  if (path === "/api/v1/agy-accounts") return json({accounts: [{id: "agy-1", label: "Managed agy", email: "user@example.test", credential_configured: true}]});
+  if (path === "/api/v1/codex-accounts") return json({accounts: [{id: "codex-1", label: "Managed Codex", status: accountsUnavailable ? "disabled" : "ready", credential_configured: true, available_models: [{wire_model: "managed-model", display_name: "Managed model"}]}]});
+  if (path === "/api/v1/agy-accounts") return json({accounts: [{id: "agy-1", label: "Managed agy", email: "user@example.test", credential_configured: !accountsUnavailable}]});
   if (path.includes("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   if (path === "/api/v1/tasks/t-active" && method === "GET") return json(detail());
   if (path === "/api/v1/tasks/t-active/channel-routes" && method === "GET") return json({destinations: [], route: null, contacts: [], members: []});
@@ -351,8 +352,46 @@ try {
   await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open);
   await openDialog();
   assert.equal(await page.locator("#agent-config-account").inputValue(), "managed:codex-1");
+
+  const unavailableMessage = "当前账号不可用，请改选其他账号或使用工作区默认登录。";
+  for (const selection of [
+    {backend: "codex", model_source: "official", wire_model: "managed-model", codex_account_id: "codex-1"},
+    {...agyRuntime("selected-id"), agy_account_id: "agy-1"},
+  ]) {
+    await page.evaluate(selection => {
+      sessionStorage.setItem("fixture.managedAccountsUnavailable", "true");
+      sessionStorage.setItem("fixture.agent", JSON.stringify({...selection, account_mode: "managed"}));
+    }, selection);
+    await page.reload({waitUntil: "networkidle"});
+    if (await card.isVisible()) await card.click();
+    await openDialog();
+
+    const account = page.locator("#agent-config-account");
+    const help = page.locator("#agent-config-account-help");
+    const save = page.locator("#agent-config-form button.primary");
+    assert.match(await account.locator("option:checked").textContent(), /账号不可用/);
+    assert.equal(await help.textContent(), unavailableMessage);
+    assert.equal(await help.isVisible(), true);
+    if (selection.backend === "codex") await page.selectOption("#agent-config-effort", "low");
+    await save.click();
+    const error = page.locator("#agent-config-form [data-form-error]");
+    await error.waitFor();
+    assert.equal(await error.textContent(), unavailableMessage);
+    assert.deepEqual(await patches(), [], "an unavailable account must not send any PATCH requests");
+
+    await account.selectOption("workspace");
+    assert.match(await help.textContent(), /工作区默认登录使用/);
+    await save.click();
+    await page.waitForFunction(() => window.__patches.length === 2);
+    const {body} = (await patches()).at(-1);
+    assert.equal(body.account_mode, "workspace");
+    assert.ok(!body.codex_account_id && !body.agy_account_id);
+    if (selection.backend === "codex") assert.equal(body.reasoning_effort, "low");
+    await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open);
+  }
+
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");
-  console.log("Task account choices, agy model retention and an active Turn account edit verified in Chromium");
+  console.log("Task account choices, unavailable account recovery, agy model retention and an active Turn account edit verified in Chromium");
 } finally {
   await browser?.close();
   server.close();

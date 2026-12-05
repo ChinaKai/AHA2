@@ -130,6 +130,23 @@ test("Official account modes use the same field and form payload", () => {
   assert.throws(() => runtimeAccountPayload("official", ""));
 });
 
+test("detail keeps a deleted Official account visible and asks for a replacement", () => {
+  for (const [backend, source, account] of [
+    ["codex", "official", {codex_account_id: "deleted-codex"}],
+    ["agy", "agy_native", {agy_account_id: "deleted-agy"}],
+  ]) {
+    const saved = {...agent, backend, model_source: source, account_mode: "managed", ...account};
+    const html = renderAgentConfigDialog({task, agents: [saved], turns: []}, "main", [model], [], [], []);
+    const select = html.match(/<select name="account_choice"[^>]*>([\s\S]*?)<\/select>/)?.[1];
+    assert.ok(select);
+    const selected = select.match(/<option value="([^"]+)" selected>账号不可用<\/option>/)?.[1];
+    assert.ok(selected, "the unavailable account is selected and can be submitted");
+    const message = "当前账号不可用，请改选其他账号或使用工作区默认登录。";
+    assert.ok(html.includes(message));
+    assert.throws(() => runtimeAccountPayload(source, selected), {message});
+  }
+});
+
 test("model and reasoning are visible, advanced folds start collapsed, and effort defaults to high", () => {
   const html = createForm();
   assert.match(html, /<option value="high" selected>/);

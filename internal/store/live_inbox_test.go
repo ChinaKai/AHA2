@@ -306,6 +306,90 @@ func finishLiveInboxTurnRow(t *testing.T, database *Store, turnID string) {
 	}
 }
 
+func TestClaimInboxAndCreateTurnUsesUpdatedAgentSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	database := openDataRetentionTestStore(t)
+	task, round, _ := liveInboxTestTurn(t, database)
+	const agentID = "reviewer"
+	if _, err := database.UpsertTaskAgent(ctx, domain.TaskAgent{
+		TaskID: task.ID, AgentID: agentID, Role: "sub", Status: "idle",
+		RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	itemID := insertLiveInboxItemForTargetAgent(t, database, task, round.ID, agentID, "main", "assignment", "pending", "review")
+	items, err := database.PendingAgentInbox(ctx, task.ID, agentID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("pending inbox = %v, err = %v", items, err)
+	}
+	updated, err := database.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated.ID = domain.NewID("runtime")
+	updated.ReasoningEffort = "high"
+	updated.CreatedAt = time.Now().UTC()
+
+	type claimResult struct {
+		turn  domain.Turn
+		items []domain.AgentInboxItem
+		err   error
+	}
+	snapshotRead := make(chan string)
+	editCommitted := make(chan struct{})
+	result := make(chan claimResult, 1)
+	go func() {
+		agent, err := database.TaskAgent(ctx, task.ID, agentID)
+		if err != nil {
+			result <- claimResult{err: err}
+			return
+		}
+		candidate := domain.Turn{
+			ID: domain.NewID("turn"), TaskID: task.ID, RoundID: round.ID, AgentID: agentID,
+			InputMessageID: round.InputMessageID, Status: domain.TurnQueued,
+			RuntimeConfigSnapshotID: agent.RuntimeConfigSnapshotID,
+			InboxBatchID:            domain.NewID("inbox_batch"), Attempt: 1, Required: true, QueuedAt: time.Now().UTC(),
+		}
+		snapshotRead <- candidate.RuntimeConfigSnapshotID
+		select {
+		case <-editCommitted:
+		case <-ctx.Done():
+			return
+		}
+		turn, claimed, err := database.ClaimInboxAndCreateTurn(ctx, candidate, items, func([]domain.AgentInboxItem) (domain.Turn, error) {
+			return candidate, nil
+		})
+		result <- claimResult{turn, claimed, err}
+	}()
+
+	// Pause the scheduler between loading the Agent and entering the claim transaction.
+	select {
+	case id := <-snapshotRead:
+		if id != task.RuntimeConfigSnapshotID {
+			t.Fatalf("scheduler loaded snapshot %q, want original %q", id, task.RuntimeConfigSnapshotID)
+		}
+	case failed := <-result:
+		t.Fatalf("scheduler could not load the Agent: %v", failed.err)
+	}
+	if err := database.ApplyTaskAgentSnapshot(ctx, task.ID, agentID, task.RuntimeConfigSnapshotID, updated, true, false, nil, updated.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	close(editCommitted)
+	claimed := <-result
+	if claimed.err != nil || len(claimed.items) != 1 || claimed.items[0].ID != itemID {
+		t.Fatalf("claimed inbox = %v, err = %v", claimed.items, claimed.err)
+	}
+	if claimed.turn.RuntimeConfigSnapshotID != updated.ID {
+		t.Fatalf("claimed Turn uses snapshot %q, want Agent's updated snapshot %q", claimed.turn.RuntimeConfigSnapshotID, updated.ID)
+	}
+	stored, err := database.Turn(ctx, claimed.turn.ID)
+	if err != nil || stored.RuntimeConfigSnapshotID != updated.ID {
+		t.Fatalf("stored Turn uses snapshot %q, want %q, err = %v", stored.RuntimeConfigSnapshotID, updated.ID, err)
+	}
+}
+
 // TestClaimInboxAndCreateTurnSkipsLiveDeliveredSnapshot covers the product-side
 // Submit/Claim TOCTOU: the caller holds a PendingAgentInbox snapshot, the
 // running Turn's live inbox delivers and processes one of those items, and the
