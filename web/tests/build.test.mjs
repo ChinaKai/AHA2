@@ -541,7 +541,7 @@ test("Agent API is automatic and read-only in the normal Workspace UI", async ()
   assert.doesNotMatch(script, /allow_insecure/);
   assert.doesNotMatch(script, /agent-api-security-form/);
 
-  // Automatic detection still exists; it is what produces the read-only status.
+  // The manual Workspace refresh can prompt for host trust.
   assert.match(script, /detectWorkspaceWithHostKeyTrust/);
   assert.match(script, /首次连接 SSH Workspace/);
   assert.match(api, /workspaces\/.*\/host-key\/trust/);
@@ -1584,7 +1584,7 @@ test("built web contains responsive application", async () => {
   assert.match(runtimePicker, /Official/);
   assert.match(runtimePicker, /claude_native/);
   assert.match(runtimePicker, /官方模型/);
-  assert.match(script, /refreshClaudeOfficialCatalog/);
+  assert.match(script, /setClaudeOfficialCatalog\("task", claudeOfficialCatalog\(ws\)\)/);
   assert.match(script, /selectedOptionExists/);
   assert.doesNotMatch(script, /Claude Code 原生账号/);
   assert.doesNotMatch(script, /重新检测 Claude Code 登录状态/);

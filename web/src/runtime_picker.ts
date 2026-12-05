@@ -23,7 +23,7 @@ export function backendLabel(backend: string): string {
   return supportedBackendName(backend);
 }
 
-export type ClaudeOfficialAvailability = "ready" | "loading" | "not_logged_in" | "unknown" | "unavailable";
+export type ClaudeOfficialAvailability = "ready" | "not_logged_in" | "unknown" | "unavailable";
 
 export type ClaudeOfficialCatalog = {
   availability: ClaudeOfficialAvailability;
@@ -33,7 +33,6 @@ export type ClaudeOfficialCatalog = {
 
 const CLAUDE_OFFICIAL_LABELS: Record<ClaudeOfficialAvailability, string> = {
   ready: "Official",
-  loading: "Official（检测中）",
   not_logged_in: "Official（暂不可用）",
   unknown: "Official（待检测）",
   unavailable: "Official（暂不可用）",
@@ -287,7 +286,7 @@ export function runtimeFieldsHTML(
   </div>
   <div id="${prefix}-claude-native-fields" class="two runtime-picker${runtimeClass}" ${native ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-claude-native-model" ${native && claudeCatalog?.availability === "ready" ? "required" : "disabled"}>${officialModelOptions(claudeCatalog, selection.wire_model || "default")}</select></label>
-    <div class="field-help" id="${prefix}-claude-native-help">${escapeHTML(claudeCatalog?.message || "选择 Official 后检测当前 Workspace 的 Claude Code 登录状态和模型。")}</div>
+    <div class="field-help" id="${prefix}-claude-native-help"><span id="${prefix}-claude-native-status">${escapeHTML(claudeCatalog?.message || "")}</span> <span>使用当前 Workspace 最近一次检测结果。如需更新，请先在 Workspace 页点击「刷新状态」。</span></div>
   </div>
   <div id="${prefix}-agy-native-fields" class="two runtime-picker${runtimeClass}" ${agy ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-agy-native-model" data-saved-model="${escapeHTML(savedAgyModel)}" ${savedAgyModel ? "required" : "disabled"}>${agyOfficialModelOptions(undefined, savedAgyModel)}</select></label>
@@ -476,21 +475,17 @@ export function setClaudeOfficialCatalog(prefix: string, catalog: ClaudeOfficial
   syncClaudeOfficialFields(prefix);
 }
 
-export function setClaudeOfficialLoading(prefix: string): void {
-  setClaudeOfficialCatalog(prefix, {availability: "loading", models: [], message: "正在检测当前 Workspace 的 Claude Code 官方账号..."});
-}
-
 function syncClaudeOfficialFields(prefix: string): void {
   const sourceSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-model-source`);
   const catalog = claudeOfficialCatalogs.get(prefix);
   if (!sourceSelect || !catalog) return;
   const officialOption = sourceSelect.querySelector<HTMLOptionElement>('option[value="claude_native"]');
-  const help = document.querySelector<HTMLElement>(`#${prefix}-claude-native-help`);
+  const status = document.querySelector<HTMLElement>(`#${prefix}-claude-native-status`);
   const modelSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-claude-native-model`);
   if (officialOption) {
     officialOption.textContent = CLAUDE_OFFICIAL_LABELS[catalog.availability];
   }
-  if (help) help.textContent = catalog.message || (catalog.availability === "ready"
+  if (status) status.textContent = catalog.message || (catalog.availability === "ready"
     ? `已检测到 ${catalog.models.length} 个可用模型。`
     : "Official 暂不可用。");
   if (modelSelect) {
@@ -517,7 +512,12 @@ export function bindRuntimeFields(
     syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
     onBackendChange?.();
   });
-  for (const suffix of ["model-source", "model", "account", "wire-model"]) {
+  const source = document.querySelector<HTMLSelectElement>(`#${prefix}-model-source`);
+  source?.addEventListener("change", () => {
+    delete source.dataset.initialOfficial;
+    syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
+  });
+  for (const suffix of ["model", "account", "wire-model"]) {
     document.querySelector(`#${prefix}-${suffix}`)?.addEventListener("change", () => syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange));
   }
   document.querySelector(`#${prefix}-effort`)?.addEventListener("change", event => {

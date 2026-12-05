@@ -26,7 +26,7 @@ import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
-import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setClaudeOfficialLoading, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
+import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
@@ -1734,14 +1734,14 @@ function claudeOfficialCatalog(workspace?: Workspace): ClaudeOfficialCatalog {
     models_error?: string;
     auth_error?: string;
   } | undefined;
-  if (!probe || probe.status !== "ready") {
+  if (probe && probe.status !== "ready") {
     return {availability: "unavailable", models: [], message: "暂不可用：当前 Workspace 未检测到 Claude Code CLI。"};
   }
-  if (probe.auth_status === "not_logged_in") {
+  if (probe?.auth_status === "not_logged_in") {
     return {availability: "not_logged_in", models: [], message: "暂不可用：当前 Workspace 尚未登录 Claude Code，请先执行 claude auth login。"};
   }
-  if (probe.auth_status !== "logged_in") {
-    const reason = typeof probe.auth_error === "string" ? probe.auth_error.trim() : "";
+  if (probe?.auth_status !== "logged_in") {
+    const reason = typeof probe?.auth_error === "string" ? probe.auth_error.trim() : "";
     return {
       availability: "unknown",
       models: [],
@@ -1780,52 +1780,6 @@ function syncTakeoverTaskBackend(): void {
   setClaudeOfficialCatalog("takeover-task", claudeOfficialCatalog(workspace));
   setAgyOfficialCatalog("takeover-task", workspace?.capabilities?.agy);
   syncRuntimeFields("takeover-task", state.models, state.codexAccounts);
-}
-
-const claudeOfficialDetectionInFlight = new Map<string, Promise<void>>();
-
-async function refreshClaudeOfficialCatalog(prefix: string, workspaceID: string): Promise<void> {
-  const workspace = state.workspaces.find(item => item.id === workspaceID);
-  if (!workspace) {
-    setClaudeOfficialCatalog(prefix, {availability: "unavailable", models: [], message: "暂不可用：未选择 Workspace。"});
-    syncRuntimeFields(prefix, state.models, state.codexAccounts);
-    return;
-  }
-  const key = `${prefix}:${workspaceID}`;
-  const running = claudeOfficialDetectionInFlight.get(key);
-  if (running) return running;
-  const detection = (async () => {
-    setClaudeOfficialLoading(prefix);
-    syncRuntimeFields(prefix, state.models, state.codexAccounts, false);
-    try {
-      const result = await detectWorkspaceWithHostKeyTrust(workspaceID);
-      if (!result) {
-        setClaudeOfficialCatalog(prefix, {availability: "unknown", models: [], message: "检测已取消。"});
-        return;
-      }
-      state.workspaces = state.workspaces.map(item => item.id === result.workspace.id ? result.workspace : item);
-      setClaudeOfficialCatalog(prefix, claudeOfficialCatalog(result.workspace));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setClaudeOfficialCatalog(prefix, {availability: "unavailable", models: [], message: `暂不可用：${message}`});
-    } finally {
-      syncRuntimeFields(prefix, state.models, state.codexAccounts, false);
-    }
-  })();
-  claudeOfficialDetectionInFlight.set(key, detection);
-  try {
-    await detection;
-  } finally {
-    if (claudeOfficialDetectionInFlight.get(key) === detection) claudeOfficialDetectionInFlight.delete(key);
-  }
-}
-
-function bindClaudeOfficialDetection(prefix: string, workspaceID: () => string): void {
-  document.querySelector<HTMLSelectElement>(`#${prefix}-model-source`)?.addEventListener("change", event => {
-    const source = event.currentTarget as HTMLSelectElement;
-    delete source.dataset.initialOfficial;
-    if (source.value === "claude_native") void refreshClaudeOfficialCatalog(prefix, workspaceID());
-  });
 }
 
 function assertClaudeOfficialReady(prefix: string): void {
@@ -4005,9 +3959,6 @@ async function openTaskAgentConfig(agentID: string): Promise<void> {
   const form = dialog?.querySelector<HTMLFormElement>("#agent-config-form");
   agentConfigBaseline = form ? agentConfigFormSnapshot(form) : "";
   syncAgentFoldCounts();
-  if (document.querySelector<HTMLSelectElement>("#agent-config-model-source")?.value === "claude_native") {
-    void refreshClaudeOfficialCatalog("agent-config", state.selectedTask?.task.workspace_id || "");
-  }
 }
 
 function bindTaskAgentControls(): void {
@@ -8047,9 +7998,6 @@ function bindCommon(): void {
     syncAgentConfigFields();
     syncAgentFoldCounts();
   }, true);
-  bindClaudeOfficialDetection("task", () => String(document.querySelector<HTMLSelectElement>("#task-workspace")?.value || ""));
-  bindClaudeOfficialDetection("takeover-task", () => String(document.querySelector<HTMLSelectElement>("#takeover-task-workspace")?.value || ""));
-  bindClaudeOfficialDetection("agent-config", () => state.selectedTask?.task.workspace_id || "");
   document.querySelectorAll<HTMLElement>("[data-pet-settings]").forEach(button => button.addEventListener("click", () => {
     window.dispatchEvent(new CustomEvent("aha:pet-settings"));
   }));
@@ -8448,16 +8396,8 @@ function bindCommon(): void {
     const worktreeDir = document.querySelector<HTMLInputElement>("#task-worktree-dir");
     if (worktreeDir) worktreeDir.value = "";
     syncTaskBackend();
-    if (document.querySelector<HTMLSelectElement>("#task-model-source")?.value === "claude_native") {
-      void refreshClaudeOfficialCatalog("task", String(document.querySelector<HTMLSelectElement>("#task-workspace")?.value || ""));
-    }
   });
-  document.querySelector("#takeover-task-workspace")?.addEventListener("change", () => {
-    syncTakeoverTaskBackend();
-    if (document.querySelector<HTMLSelectElement>("#takeover-task-model-source")?.value === "claude_native") {
-      void refreshClaudeOfficialCatalog("takeover-task", String(document.querySelector<HTMLSelectElement>("#takeover-task-workspace")?.value || ""));
-    }
-  });
+  document.querySelector("#takeover-task-workspace")?.addEventListener("change", syncTakeoverTaskBackend);
   document.querySelector("#takeover-task")?.addEventListener("click", () => {
     syncTakeoverTaskBackend();
     document.querySelector<HTMLDialogElement>("#task-takeover-dialog")?.showModal();

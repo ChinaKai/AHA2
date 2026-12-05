@@ -91,6 +91,9 @@ window.confirm = message => {
 };
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASK = ${JSON.stringify(TASK)};
+if (sessionStorage.getItem("fixture.readOnly") === "true") {
+  Object.assign(TASK, {read_only: true, read_only_reason: "remote_device", owner_device_id: "device-remote"});
+}
 const AGENT = {...${JSON.stringify(AGENT)}, ...JSON.parse(sessionStorage.getItem("fixture.agent") || "{}")};
 const accountsUnavailable = sessionStorage.getItem("fixture.managedAccountsUnavailable") === "true";
 const agy = sessionStorage.getItem("fixture.agyUnavailable")
@@ -98,6 +101,8 @@ const agy = sessionStorage.getItem("fixture.agyUnavailable")
   : {status: "ready", version: "1.5.20", current_model_id: "current-id", model_ids: ["current-id", "selected-id"]};
 const claude = {status: "ready", auth_status: "logged_in", models: [{wire_model: "default", display_name: "Claude default"}]};
 const WORKSPACE = {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}, agy, claude}};
+const SECOND_WORKSPACE = {...WORKSPACE, id: "workspace-2", name: "WS Two", root_path: "/tmp/ws-two",
+  capabilities: {...WORKSPACE.capabilities, claude: {status: "ready"}}};
 const SKILLS = ${JSON.stringify(SKILLS)};
 const VAULT_SKILLS = ${JSON.stringify(VAULT_SKILLS)};
 const MCP = ${JSON.stringify(MCP)};
@@ -123,10 +128,12 @@ window.fetch = async (input, init = {}) => {
     return json({task: {...TASK, status: "draft"}});
   }
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project One", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"}], has_more: false});
-  if (path === "/api/v1/workspaces") return json({workspaces: [WORKSPACE]});
-  if (path.endsWith("/detect")) {
+  if (path === "/api/v1/workspaces") return json({workspaces: [WORKSPACE, SECOND_WORKSPACE]});
+  if (method === "POST" && path.startsWith("/api/v1/workspaces/") && path.endsWith("/detect")) {
     window.__detectCalls++;
-    return json({workspace: WORKSPACE});
+    const workspace = path.includes("/workspace-2/") ? SECOND_WORKSPACE : WORKSPACE;
+    workspace.capabilities.claude = claude;
+    return json({workspace});
   }
   if (path === "/api/v1/skills") return json({skills: SKILLS});
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills: VAULT_SKILLS});
@@ -155,7 +162,9 @@ window.fetch = async (input, init = {}) => {
   return json({});
 };
 window.EventSource = class { constructor() {} close() {} addEventListener() {} };
-sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "tasks"}));
+sessionStorage.setItem("aha2.navigation", JSON.stringify(TASK.read_only
+  ? {view: "tasks", taskID: TASK.id, task: TASK, agentID: "main"}
+  : {view: "tasks"}));
 `;
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"></head><body><main id="app"></main><script type="module" src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
@@ -200,6 +209,15 @@ try {
   const patches = () => page.evaluate(() => window.__patches);
   const confirms = () => page.evaluate(() => window.__confirms);
   const isOpen = () => page.locator("#agent-config-dialog").evaluate(dialog => dialog.open);
+  const detectCalls = () => page.evaluate(() => window.__detectCalls);
+  const assertCachedClaude = async prefix => {
+    assert.equal(await detectCalls(), 0, `${prefix} automatically detected the Workspace`);
+    const model = page.locator(`#${prefix}-claude-native-model`);
+    assert.equal(await model.isEnabled(), true, `${prefix} did not enable the cached Claude model`);
+    assert.equal(await model.inputValue(), "default");
+    assert.equal(await model.locator("option:checked").textContent(), "Claude default");
+    assert.match(await page.locator(`#${prefix}-claude-native-help`).textContent(), /最近一次检测结果.*刷新状态/);
+  };
 
   // 1. An edit followed by Esc asks first. Dismissing keeps the dialog and its
   //    edit in place and still writes nothing.
@@ -287,7 +305,7 @@ try {
   await openDialog();
   assert.equal(await page.locator("#agent-config-agy-native-model").inputValue(), "selected-id");
   await page.locator("#agent-config-dialog .agent-config-actions [data-close]").click();
-  assert.equal(await page.evaluate(() => window.__detectCalls), 0);
+  assert.equal(await detectCalls(), 0);
 
   await page.locator("#back-tasks").click();
   await page.locator('[data-dialog="task"]').click();
@@ -303,11 +321,26 @@ try {
   assert.equal(await page.locator("#task-wire-model").inputValue(), "managed-model");
   await page.selectOption("#task-backend", "claude");
   await page.selectOption("#task-model-source", "claude_native");
-  await page.waitForFunction(() => document.querySelector("#task-claude-native-model")?.dataset.ready === "true");
+  await assertCachedClaude("task");
   assert.deepEqual(await accountOptions("task"), ["workspace"]);
   assert.equal(await page.locator("#task-account-field a").count(), 0);
+
+  // A CLI can be available before its sign-in and model list have been cached.
+  await page.selectOption("#task-workspace", "workspace-2");
+  assert.equal(await page.locator("#task-claude-native-model").isDisabled(), true);
+  await page.locator("#task-form button.primary").click();
+  const claudeError = page.locator("#task-form [data-form-error]");
+  await claudeError.waitFor();
+  assert.match(await claudeError.textContent(), /尚未完成 Claude Code 登录状态检测。.*刷新状态/);
+  assert.deepEqual(await page.evaluate(() => window.__creates), []);
+  assert.equal(await detectCalls(), 0);
+  await page.selectOption("#task-workspace", "workspace-1");
+  await assertCachedClaude("task");
+
   await page.selectOption("#task-backend", "agy");
   assert.deepEqual(await accountOptions("task"), ["workspace", "managed:agy-1"]);
+  await page.selectOption("#task-account", "managed:agy-1");
+  await page.selectOption("#task-account", "workspace");
   assert.equal(await page.locator("#task-effort").isVisible(), false);
   assert.equal(await page.locator("#task-effort").isDisabled(), true);
   assert.equal(await page.locator("#task-model-source").inputValue(), "agy_native");
@@ -321,7 +354,7 @@ try {
   assert.equal("reasoning_effort" in created, false);
   assert.equal(created.account_mode, "workspace");
   assert.equal("agy_account_id" in created, false);
-  assert.equal(await page.evaluate(() => window.__detectCalls), 1);
+  assert.equal(await detectCalls(), 0);
 
   await page.evaluate(() => sessionStorage.setItem("fixture.agyUnavailable", "true"));
   await page.reload({waitUntil: "networkidle"});
@@ -335,7 +368,7 @@ try {
   await page.locator("#agent-config-form button.primary").click();
   await page.waitForFunction(() => window.__patches.length === 2);
   assert.deepEqual(runtime((await patches()).at(-1).body), agyRuntime("selected-id"));
-  assert.equal(await page.evaluate(() => window.__detectCalls), 0);
+  assert.equal(await detectCalls(), 0);
 
   await page.evaluate(() => sessionStorage.setItem("fixture.running", "true"));
   await page.reload({waitUntil: "networkidle"});
@@ -388,10 +421,39 @@ try {
     assert.ok(!body.codex_account_id && !body.agy_account_id);
     if (selection.backend === "codex") assert.equal(body.reasoning_effort, "low");
     await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open);
+    assert.equal(await detectCalls(), 0);
   }
 
+  await page.evaluate(() => sessionStorage.setItem("fixture.agent", JSON.stringify({
+    backend: "claude", model_source: "claude_native", account_mode: "workspace", wire_model: "default",
+  })));
+  await page.reload({waitUntil: "networkidle"});
+  if (await card.isVisible()) await card.click();
+  await openDialog();
+  await assertCachedClaude("agent-config");
+  await page.locator("#agent-config-dialog .agent-config-actions [data-close]").click();
+
+  await page.evaluate(() => sessionStorage.setItem("fixture.readOnly", "true"));
+  await page.reload({waitUntil: "networkidle"});
+  await page.locator("#takeover-task").click();
+  await page.selectOption("#takeover-task-backend", "claude");
+  await page.selectOption("#takeover-task-model-source", "claude_native");
+  await assertCachedClaude("takeover-task");
+  await page.selectOption("#takeover-task-workspace", "workspace-2");
+  assert.equal(await page.locator("#takeover-task-claude-native-model").isDisabled(), true);
+  await page.selectOption("#takeover-task-workspace", "workspace-1");
+  await assertCachedClaude("takeover-task");
+  await page.locator("#task-takeover-dialog .dialog-actions [data-close]").click();
+
+  await page.getByRole("button", {name: "项目", exact: true}).click();
+  await page.locator('.project-row[data-project="project-1"]').click();
+  const refreshWorkspace = page.locator('[data-detect="workspace-2"]');
+  await refreshWorkspace.click();
+  await page.getByText(/状态已刷新/).first().waitFor();
+  assert.equal(await detectCalls(), 1, "the manual Workspace refresh must detect exactly once");
+
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");
-  console.log("Task account choices, unavailable account recovery, agy model retention and an active Turn account edit verified in Chromium");
+  console.log("Task account choices, cached Claude and agy models, takeover, and manual Workspace refresh verified in Chromium");
 } finally {
   await browser?.close();
   server.close();
