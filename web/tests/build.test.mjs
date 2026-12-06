@@ -2329,6 +2329,8 @@ test("runtime picker separates Env and Official Codex models", async () => {
   }], {
     backend: "codex", model_source: "official", codex_account_id: "account-1", wire_model: "gpt-5.6-sol",
   });
+  assert.match(html, /id="task-backend" required aria-describedby="task-backend-error"/);
+  assert.match(html, /id="task-backend-error" role="alert" hidden><\/div>/);
   assert.match(html, /name="model_source"/);
   assert.match(html, /value="env"/);
   assert.match(html, /value="official" selected/);

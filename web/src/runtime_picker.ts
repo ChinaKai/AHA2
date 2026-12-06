@@ -217,7 +217,7 @@ export function setAgyOfficialCatalog(prefix: string, probe?: WorkspaceProbe): v
   select.dataset.ready = String(probe?.status === "ready");
   status.dataset.hostMessage = probe?.status === "ready"
     ? t("task.workspaceDetection.agyModels", {count: probe.model_ids?.length || 0})
-    : probe?.error || t("task.workspaceDetection.agyUnknown");
+    : probe?.error || t(probe?.status === "not_installed" ? "task.workspaceDetection.agyMissing" : "task.workspaceDetection.agyUnknown");
 }
 
 export function setCodexWorkspaceStatus(prefix: string, probe?: WorkspaceProbe): void {
@@ -304,13 +304,14 @@ export function runtimeFieldsHTML(
     ? configuredStreamMaxRetries
     : (existingSelection ? 5 : 2);
   return `<div class="two runtime-picker${runtimeClass}">
-    <label>Backend<select name="backend" id="${prefix}-backend" required>${backends.map(item => option(item, backendLabel(item), item === backend)).join("")}</select></label>
+    <label>Backend<select name="backend" id="${prefix}-backend" required aria-describedby="${prefix}-backend-error">${backends.map(item => option(item, backendLabel(item), item === backend)).join("")}</select></label>
     <label id="${prefix}-model-source-field">模型使用方式<select name="model_source" id="${prefix}-model-source" ${existingSelection && source === "claude_native" ? 'data-initial-official="true"' : ""} required>${backend === "claude"
       ? `${option("env", "Provider", source === "env")}${option("claude_native", "Official", source === "claude_native")}`
       : backend === "codex"
         ? `${option("env", "Provider", source === "env")}${option("official", "Official", source === "official")}`
         : agy ? option("agy_native", "agy Official", true) : option("env", "Provider", true)}</select></label>
   </div>
+  <div class="field-help field-error" id="${prefix}-backend-error" role="alert" hidden></div>
   ${runtimeAccountHTML(prefix, accountSource, accounts, options.agyAccounts || [], selection)}
   <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Provider 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
   <div id="${prefix}-official-fields" class="two runtime-picker${runtimeClass}" ${official ? "" : "hidden"}>
@@ -337,11 +338,29 @@ export function setRuntimeBackends(prefix: string, backends: string[], preserveS
   const select = document.querySelector<HTMLSelectElement>(`#${prefix}-backend`);
   if (!select) return;
   const previous = select.value;
-  if (preserveSelection && previous && !backends.includes(previous)) backends = [...backends, previous];
+  const unavailable = preserveSelection && previous && !backends.includes(previous);
+  if (unavailable) backends = [...backends, previous];
+  select.dataset.unavailableBackend = unavailable ? previous : "";
   select.innerHTML = backends.length
     ? backends.map(item => option(item, backendLabel(item), item === previous)).join("")
     : '<option value="">该 Workspace 无可用的 Backend（请先检测）</option>';
   select.value = backends.includes(previous) ? previous : (backends[0] || "");
+  syncRuntimeBackendError(select);
+}
+
+function syncRuntimeBackendError(select: HTMLSelectElement): void {
+  const unavailable = select.value && select.value === select.dataset.unavailableBackend;
+  const message = unavailable
+    ? t(select.options.length === 1 ? "task.backend.noAlternative" : "task.backend.unavailable")
+    : "";
+  select.setCustomValidity(message);
+  if (message) select.setAttribute("aria-invalid", "true");
+  else select.removeAttribute("aria-invalid");
+  const error = document.getElementById(`${select.id}-error`);
+  if (error) {
+    error.textContent = message;
+    error.hidden = !message;
+  }
 }
 
 export function syncRuntimeFields(prefix: string, models: Model[], accounts: CodexAccount[], preferModelDefault = true): void {
@@ -546,7 +565,9 @@ export function bindRuntimeFields(
   // A dialog that owns its effort value (Create Task starts at high, an Agent
   // starts from its stored tier) must not let a new model default replace it.
   const preferModelDefaultOnChange = !preserveInitialEffort;
-  document.querySelector(`#${prefix}-backend`)?.addEventListener("change", () => {
+  const backend = document.querySelector<HTMLSelectElement>(`#${prefix}-backend`);
+  backend?.addEventListener("change", () => {
+    syncRuntimeBackendError(backend);
     syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
     onBackendChange?.();
   });

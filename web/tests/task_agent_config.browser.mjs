@@ -241,7 +241,8 @@ try {
     const release = await planDetection(plan);
     await change();
     await detectionStatus(prefix).waitFor();
-    assert.equal(await detectionStatus(prefix).textContent(), "正在检测 Workspace…");
+    const language = await page.locator("html").getAttribute("lang");
+    assert.equal(await detectionStatus(prefix).textContent(), language === "en-US" ? "Detecting Workspace…" : "正在检测 Workspace…");
     assert.deepEqual(await detectCalls(), [...before, workspace]);
     await release();
     if (!plan?.error) await detectionStatus(prefix).waitFor({state: "hidden"});
@@ -602,6 +603,62 @@ try {
   assert.match(await page.locator("#takeover-task-claude-native-help").textContent(), /automatically runs detection.*Refresh Status/);
   await page.selectOption("#takeover-task-backend", "agy");
   assert.match(await page.locator("#takeover-task-agy-native-help").textContent(), /automatically runs detection.*Refresh Status/);
+
+  for (const [language, backendMessage, noAlternativeMessage, agyMessage] of [
+    ["zh-CN", "当前 Backend 在此 Workspace 不可用，请重新选择。", "当前 Backend 在此 Workspace 不可用，且没有其他可选 Backend。", "未安装 agy"],
+    ["en-US", "The selected Backend is unavailable in this Workspace. Choose another Backend.",
+      "The selected Backend is unavailable in this Workspace. No other Backends are available.", "agy is not installed"],
+  ]) {
+    await page.evaluate(language => {
+      sessionStorage.setItem("fixture.language", language);
+      sessionStorage.removeItem("fixture.readOnly");
+    }, language);
+    await page.reload({waitUntil: "networkidle"});
+    await page.locator('[data-dialog="task"]').click();
+    const backend = page.locator("#task-backend");
+    const backendError = page.locator("#task-backend-error");
+    const agyStatus = page.locator("#task-agy-native-status");
+    const submit = page.locator("#task-form button.primary");
+    await page.fill('#task-form input[name="title"]', "Keep this title");
+    await page.fill('#task-form textarea[name="request"]', "Keep this request");
+    await changeAndDetect("task", () => backend.selectOption("agy"));
+    await changeAndDetect("task", () => page.selectOption("#task-workspace", "workspace-2"), {
+      capabilities: {agy: {status: "not_installed"}},
+    }, "workspace-2");
+
+    assert.equal(await backend.inputValue(), "agy");
+    assert.equal(await agyStatus.isVisible(), true);
+    assert.equal(await agyStatus.textContent(), agyMessage);
+    assert.equal(await backendError.isVisible(), true);
+    assert.equal(await backendError.textContent(), backendMessage);
+    assert.equal(await backend.getAttribute("aria-invalid"), "true");
+    assert.equal(await backend.evaluate(select => select.validationMessage), backendMessage);
+    await submit.click();
+    assert.deepEqual(await page.evaluate(() => window.__creates), []);
+    assert.equal(await page.locator("#task-dialog[open]").count(), 1);
+
+    const missing = {status: "not_installed"};
+    await changeAndDetect("task", () => page.selectOption("#task-workspace", "workspace-1"), {
+      capabilities: {agy: missing, claude: missing, codex: missing},
+    });
+    assert.equal(await backend.inputValue(), "agy");
+    assert.equal(await backendError.textContent(), noAlternativeMessage);
+    await changeAndDetect("task", () => page.selectOption("#task-workspace", "workspace-2"), {
+      capabilities: {agy: missing},
+    }, "workspace-2");
+
+    await backend.selectOption("codex");
+    assert.equal(await backendError.isVisible(), false);
+    assert.equal(await backend.getAttribute("aria-invalid"), null);
+    assert.equal(await backend.evaluate(select => select.validity.valid), true);
+    await submit.click();
+    await page.waitForFunction(() => window.__creates.length === 1);
+    const recovered = await page.evaluate(() => window.__creates[0]);
+    assert.equal(recovered.backend, "codex");
+    assert.equal(recovered.workspace_id, "workspace-2");
+    assert.equal(recovered.title, "Keep this title");
+    assert.equal(recovered.request, "Keep this request");
+  }
 
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");
   console.log("Verified runtime Workspace detection, model refresh, stale responses, SSH trust, and manual refresh in Chromium");
