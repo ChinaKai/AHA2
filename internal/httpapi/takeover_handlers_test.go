@@ -185,7 +185,8 @@ func TestRemoteConfigurationIsReadOnlyUntilExplicitTakeover(t *testing.T) {
 	response.Body.Close()
 	const wireModel = "gpt-local-workspace"
 	localWorkspace.Capabilities = map[string]any{"codex": map[string]any{
-		"status": "ready", "models": []domain.CodexModelOption{{WireModel: wireModel, DisplayName: "Local Codex"}},
+		"status": "ready", "auth_status": "logged_in",
+		"models": []domain.CodexModelOption{{WireModel: wireModel, DisplayName: "Local Codex"}},
 	}}
 	if err := database.UpdateWorkspaceDetection(ctx, localWorkspace); err != nil {
 		t.Fatal(err)

@@ -242,7 +242,7 @@ func probeBackend(ctx context.Context, runner Runner, item domain.Workspace, exe
 		}
 		probe := map[string]any{"status": probeReady, "version": safeDisplayText(item, version)}
 		if executable == "codex" {
-			populateCodexModels(ctx, runner, item, probe)
+			populateCodexCapabilities(ctx, runner, item, probe)
 		}
 		return probe, false
 	}

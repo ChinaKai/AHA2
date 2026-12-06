@@ -1785,6 +1785,18 @@ function assertClaudeOfficialReady(prefix: string): void {
   throw new Error(help);
 }
 
+function assertCodexWorkspaceReady(prefix: string): void {
+  const backend = document.querySelector<HTMLSelectElement>(`#${prefix}-backend`);
+  const source = document.querySelector<HTMLSelectElement>(`#${prefix}-model-source`);
+  const account = document.querySelector<HTMLSelectElement>(`#${prefix}-account`);
+  const wireModel = document.querySelector<HTMLSelectElement>(`#${prefix}-wire-model`);
+  if (backend?.disabled || source?.disabled || account?.disabled) return;
+  if (backend?.value !== "codex" || source?.value !== "official" || account?.value !== "workspace") return;
+  if (wireModel?.dataset.workspaceReady === "true") return;
+  const status = document.querySelector<HTMLElement>(`#${prefix}-codex-workspace-status`)?.textContent?.trim();
+  throw new Error(status || t("task.workspaceDetection.codexUnknown"));
+}
+
 async function detectWorkspaceWithHostKeyTrust(id: string, isCurrent = () => true): Promise<{workspace: Workspace} | null> {
   try {
     return await api.detectWorkspace(id);
@@ -8464,6 +8476,7 @@ function bindCommon(): void {
   document.querySelector("#task-isolation")?.addEventListener("change", syncTaskGitIsolation);
   bindForm("#task-form", async form => {
     assertClaudeOfficialReady("task");
+    assertCodexWorkspaceReady("task");
     const payload = Object.fromEntries(form.entries()) as Record<string, string>;
     const {stream_idle_timeout_seconds: streamIdleTimeoutSeconds, account_choice: accountChoice, ...taskPayload} = payload;
     const modelSource = String(form.get("model_source") || "env");
@@ -8548,6 +8561,7 @@ function bindCommon(): void {
   bindForm("#agent-config-form", async form => {
     if (!state.selectedTask) return;
     assertClaudeOfficialReady("agent-config");
+    assertCodexWorkspaceReady("agent-config");
     const agentID = String(form.get("agent_id") || state.selectedTaskAgent);
     const inheritMain = agentID !== "main" && form.get("inherit_main") === "on";
     const backend = String(form.get("backend") || "");
@@ -8608,6 +8622,7 @@ function bindCommon(): void {
     if (!state.selectedTask?.task.read_only) return;
     try {
       assertClaudeOfficialReady("takeover-task");
+      assertCodexWorkspaceReady("takeover-task");
     } catch (error) {
       setMessage("error", error instanceof Error ? error.message : String(error));
       return;

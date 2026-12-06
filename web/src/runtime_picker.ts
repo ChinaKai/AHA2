@@ -38,8 +38,13 @@ const CLAUDE_OFFICIAL_LABELS: Record<ClaudeOfficialAvailability, string> = {
   unavailable: "Official（暂不可用）",
 };
 
+type CodexWorkspaceCatalog = {
+  ready: boolean;
+  models: CodexModelOption[];
+};
+
 const claudeOfficialCatalogs = new Map<string, ClaudeOfficialCatalog>();
-const codexWorkspaceCatalogs = new WeakMap<HTMLSelectElement, CodexModelOption[]>();
+const codexWorkspaceCatalogs = new WeakMap<HTMLSelectElement, CodexWorkspaceCatalog>();
 
 function escapeHTML(value: unknown): string {
   return String(value ?? "")
@@ -131,10 +136,11 @@ function runtimeAccountHTML(prefix: string, source: string, accounts: CodexAccou
 }
 
 function codexModelOptions(
-  accounts: CodexAccount[], choice: string, savedWorkspaceModel: string, detected: CodexModelOption[] = [],
+  accounts: CodexAccount[], choice: string, savedWorkspaceModel: string, catalog?: CodexWorkspaceCatalog,
 ): CodexModelOption[] {
   if (choice === workspaceAccount) {
-    const models = [{wire_model: "default", display_name: t("task.account.codexModel")}, ...detected];
+    if (!catalog?.ready) return [];
+    const models = [{wire_model: "default", display_name: t("task.account.codexModel")}, ...catalog.models];
     if (savedWorkspaceModel && !models.some(model => model.wire_model === savedWorkspaceModel)) {
       models.push({wire_model: savedWorkspaceModel, display_name: t("task.workspaceDetection.codexSavedModel", {model: savedWorkspaceModel})});
     }
@@ -225,27 +231,37 @@ export function setAgyOfficialCatalog(prefix: string, probe?: WorkspaceProbe): v
 
 export function setCodexWorkspaceCatalog(prefix: string, probe?: WorkspaceProbe<CodexModelOption>): void {
   const select = document.querySelector<HTMLSelectElement>(`#${prefix}-wire-model`);
+  const ready = probe?.status === "ready" && probe.auth_status === "logged_in";
   if (select) {
-    codexWorkspaceCatalogs.set(select, probe?.status === "ready" && Array.isArray(probe.models)
-      ? probe.models.filter(model => model.wire_model && model.wire_model !== "default")
-      : []);
+    codexWorkspaceCatalogs.set(select, {
+      ready,
+      models: ready && Array.isArray(probe.models)
+        ? probe.models.filter(model => model.wire_model && model.wire_model !== "default")
+        : [],
+    });
+    select.dataset.workspaceReady = String(ready);
   }
   const status = document.querySelector<HTMLElement>(`#${prefix}-codex-workspace-status`);
   if (!status) return;
-  if (probe?.status === "ready") {
+  if (ready) {
     const version = (probe.version || "").trim().replace(/^codex-cli\s+/i, "");
-    const ready = t("task.workspaceDetection.codexReady", {version}).trim();
+    const readyText = t("task.workspaceDetection.codexReady", {version}).trim();
     status.textContent = probe.models_error
-      ? `${ready} · ${t("task.workspaceDetection.codexModelsError", {reason: probe.models_error})}`
-      : ready;
+      ? `${readyText} · ${t("task.workspaceDetection.codexModelsError", {reason: probe.models_error})}`
+      : readyText;
   } else if (probe?.status === "not_installed") {
     status.textContent = t("task.workspaceDetection.codexMissing");
   } else if (probe?.error || probe?.status === "execution_failed" || probe?.status === "unavailable") {
     status.textContent = probe.error
       ? t("task.workspaceDetection.failedReason", {reason: probe.error})
       : t("task.workspaceDetection.failed");
+  } else if (probe?.auth_status === "not_logged_in") {
+    status.textContent = t("task.workspaceDetection.codexNotLoggedIn");
   } else {
-    status.textContent = t("task.workspaceDetection.codexUnknown");
+    const reason = typeof probe?.auth_error === "string" ? probe.auth_error.trim() : "";
+    status.textContent = reason
+      ? t("task.workspaceDetection.codexAuthUnknownReason", {reason})
+      : t("task.workspaceDetection.codexUnknown");
   }
 }
 
@@ -327,7 +343,7 @@ export function runtimeFieldsHTML(
   ${runtimeAccountHTML(prefix, accountSource, accounts, options.agyAccounts || [], selection)}
   <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Provider 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
   <div id="${prefix}-official-fields" class="two runtime-picker${runtimeClass}" ${official ? "" : "hidden"}>
-    <label>官方模型<select name="wire_model" id="${prefix}-wire-model" data-workspace-model="${escapeHTML(savedCodexModel)}" ${official ? "required" : "disabled"}>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
+    <label>官方模型<select name="wire_model" id="${prefix}-wire-model" data-workspace-model="${escapeHTML(savedCodexModel)}" data-workspace-ready="false" ${official && codexChoice !== workspaceAccount ? "required" : "disabled"}>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
     <div class="field-help" id="${prefix}-codex-workspace-help" ${codexChoice === workspaceAccount ? "" : "hidden"}><span id="${prefix}-codex-workspace-status" data-workspace-detection-result>${t("task.workspaceDetection.codexUnknown")}</span></div>
   </div>
   <div id="${prefix}-claude-native-fields" class="two runtime-picker${runtimeClass}" ${native ? "" : "hidden"}>
@@ -450,8 +466,12 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   const accountUnavailable = accountSelect.value === unavailableAccount;
   const accountHelp = document.querySelector<HTMLElement>(`#${prefix}-account-help`);
   if (accountHelp) accountHelp.textContent = runtimeAccountHelp(accountUnavailable);
+  const codexCatalog = codexWorkspaceCatalogs.get(wireSelect);
+  const codexWorkspaceUnready = official && !accountUnavailable && accountSelect.value === workspaceAccount && !codexCatalog?.ready;
   officialFields.hidden = !official || accountUnavailable;
-  wireSelect.disabled = officialFields.hidden;
+  wireSelect.disabled = officialFields.hidden || codexWorkspaceUnready;
+  wireSelect.required = !wireSelect.disabled;
+  wireSelect.dataset.workspaceReady = String(Boolean(codexCatalog?.ready));
   const codexWorkspaceHelp = document.querySelector<HTMLElement>(`#${prefix}-codex-workspace-help`);
   if (codexWorkspaceHelp) codexWorkspaceHelp.hidden = accountSelect.value !== workspaceAccount;
   nativeFields.hidden = !native;
@@ -482,11 +502,14 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
 
   let selectedCodexModel: CodexModelOption | undefined;
   if (official && !accountUnavailable) {
-    const previousWire = wireSelect.value;
-    const available = codexModelOptions(accounts, accountSelect.value, wireSelect.dataset.workspaceModel || "", codexWorkspaceCatalogs.get(wireSelect));
+    const savedWorkspaceModel = wireSelect.dataset.workspaceModel || "";
+    const previousWire = wireSelect.value || (accountSelect.value === workspaceAccount ? savedWorkspaceModel : "");
+    const available = codexModelOptions(accounts, accountSelect.value, savedWorkspaceModel, codexCatalog);
     wireSelect.innerHTML = available.length
       ? available.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === previousWire)).join("")
-      : '<option value="">该账号暂无可用模型，请先刷新账号</option>';
+      : accountSelect.value === workspaceAccount
+        ? ""
+        : '<option value="">该账号暂无可用模型，请先刷新账号</option>';
     if (!available.some(model => model.wire_model === previousWire)) wireSelect.value = available[0]?.wire_model || "";
     selectedCodexModel = available.find(model => model.wire_model === wireSelect.value);
   } else if (native) {

@@ -1588,6 +1588,7 @@ test("built web contains responsive application", async () => {
   assert.match(script, /setCodexWorkspaceCatalog\(prefix, workspace\?\.capabilities\?\.codex\)/);
   for (const prefix of ["task", "takeover-task", "agent-config"]) {
     assert.ok(script.includes(`bindRuntimeWorkspaceDetection("${prefix}",`));
+    assert.ok(script.includes(`assertCodexWorkspaceReady("${prefix}")`));
   }
   assert.match(script, /selectedOptionExists/);
   assert.doesNotMatch(script, /Claude Code 原生账号/);

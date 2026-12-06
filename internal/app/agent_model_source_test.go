@@ -184,7 +184,9 @@ func newAgentSourceFixture(t *testing.T) *agentSourceFixture {
 	project := domain.Project{ID: "project-source", Name: "Source", ProjectType: "folder", CreatedAt: now, UpdatedAt: now}
 	workspace := domain.Workspace{
 		ID: "workspace-source", ProjectID: project.ID, Name: "Source", Locality: "local",
-		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready", CreatedAt: now, UpdatedAt: now,
+		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready",
+		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in"}},
+		CreatedAt:    now, UpdatedAt: now,
 	}
 	provider := domain.Provider{
 		ID: "provider-source", Name: "Gateway", BaseURL: "https://gateway.test/v1",

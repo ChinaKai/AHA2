@@ -82,6 +82,7 @@ const MCP = {
 const bootstrap = `
 window.__patches = [];
 window.__creates = [];
+window.__takeovers = [];
 window.__detectCalls = [];
 window.__detectPlans = [];
 window.__hostKeyCalls = [];
@@ -102,7 +103,8 @@ const agy = sessionStorage.getItem("fixture.agyUnavailable")
   ? {status: "execution_failed", error: "Workspace 主机上的 agy 登录已失效，请刷新。"}
   : {status: "ready", version: "1.5.20", current_model_id: "current-id", model_ids: ["current-id", "selected-id"]};
 const claude = {status: "ready", auth_status: "logged_in", models: [{wire_model: "default", display_name: "Claude default"}]};
-const WORKSPACE = {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}, agy, claude}};
+const codex = {status: "ready", auth_status: "logged_in"};
+const WORKSPACE = {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex, agy, claude}};
 const SECOND_WORKSPACE = {...WORKSPACE, id: "workspace-2", name: "WS Two", root_path: "/tmp/ws-two",
   capabilities: {...WORKSPACE.capabilities, claude: {status: "ready"}}};
 const SKILLS = ${JSON.stringify(SKILLS)};
@@ -159,6 +161,11 @@ window.fetch = async (input, init = {}) => {
   if (path.includes("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   if (path === "/api/v1/tasks/t-active" && method === "GET") return json(detail());
   if (path === "/api/v1/tasks/t-active/channel-routes" && method === "GET") return json({destinations: [], route: null, contacts: [], members: []});
+  if (path === "/api/v1/tasks/t-active/takeover" && method === "POST") {
+    const body = JSON.parse(init.body || "{}");
+    window.__takeovers.push(body);
+    return json({task: {...TASK, id: "t-taken", read_only: false}});
+  }
   if (path === "/api/v1/tasks/t-active" && method === "PATCH") {
     const body = JSON.parse(init.body || "{}");
     window.__patches.push({method, path, body});
@@ -355,13 +362,13 @@ try {
   assert.equal(await page.locator("#task-account").isVisible(), false);
   const codexStatus = page.locator("#task-codex-workspace-status");
   const codexOptions = prefix => page.locator(`#${prefix}-wire-model option`).evaluateAll(options => options.map(item => item.value));
-  const firstCodexCatalog = {status: "ready", version: "codex-cli 1.2.3", models: [
+  const firstCodexCatalog = {status: "ready", auth_status: "logged_in", version: "codex-cli 1.2.3", models: [
     {wire_model: "first-codex", display_name: "First Codex", default_reasoning_effort: "medium", reasoning_efforts: ["low", "medium", "high"]},
   ]};
-  const secondCodexCatalog = {status: "ready", version: "codex-cli 1.4.0", models: [
+  const secondCodexCatalog = {status: "ready", auth_status: "logged_in", version: "codex-cli 1.4.0", models: [
     {wire_model: "second-codex", display_name: "Second Codex"},
   ]};
-  const failedCodexCatalog = {status: "ready", version: "codex-cli 1.2.3", models_error: "codex debug models exited with code 2"};
+  const failedCodexCatalog = {status: "ready", auth_status: "logged_in", version: "codex-cli 1.2.3", models_error: "codex debug models exited with code 2"};
   await changeAndDetect("task", () => page.selectOption("#task-model-source", "official"), {
     capabilities: {codex: firstCodexCatalog},
   });
@@ -405,7 +412,9 @@ try {
   await changeAndDetect("task", () => page.selectOption("#task-workspace", "workspace-2"), {
     capabilities: {codex: {}, claude: detectedClaude},
   }, "workspace-2");
-  assert.equal(await codexStatus.textContent(), "尚未检测");
+  assert.equal(await codexStatus.textContent(), "Codex 登录状态未检测/未知，请刷新 Workspace 状态");
+  assert.deepEqual(await codexOptions("task"), []);
+  assert.equal(await page.locator("#task-wire-model").isDisabled(), true);
   await changeAndDetect("task", () => page.selectOption("#task-workspace", "workspace-1"));
 
   await page.selectOption("#task-backend", "claude");
@@ -705,7 +714,11 @@ try {
     await page.selectOption("#task-model-source", "env");
     await changeAndDetect("task", () => page.selectOption("#task-model-source", "official"), {capabilities: {codex: probe}});
     assert.deepEqual(await codexOptions("task"), ["default", ...(probe.models || []).map(model => model.wire_model)]);
-    if (probe.models_error) assert.match(await codexStatus.textContent(), /模型列表读取失败.*exited with code 2/);
+    if (probe.models_error) {
+      const text = await codexStatus.textContent();
+      assert.match(text, /模型列表读取失败.*exited with code 2/);
+      assert.doesNotMatch(text, /未登录/);
+    }
     await page.selectOption("#task-wire-model", wireModel);
     const count = await page.evaluate(() => window.__creates.length);
     await page.locator("#task-form button.primary").click();
@@ -717,6 +730,109 @@ try {
     assert.equal("codex_account_id" in payload, false);
     await page.waitForSelector('[data-agent-config="main"]');
   }
+
+  // Codex Workspace auth guards: not_logged_in, unknown + auth_error, and legacy
+  // capabilities missing auth_status must clear the catalog and block submit,
+  // while managed Codex accounts remain usable across Create, Agent Config, and Takeover.
+  const codexNotLoggedInMessage = "Codex CLI 未登录：请先在 Workspace 主机执行 codex login；未登录时不能用工作区默认登录创建或修改 Task。托管 Codex 账号不受影响。";
+  const codexNotLoggedInProbe = {
+    status: "ready", auth_status: "not_logged_in", version: "codex-cli 0.168.0",
+    models: [{wire_model: "stale-codex", display_name: "Stale Codex"}],
+  };
+  const codexUnknownProbe = {
+    status: "ready", auth_status: "unknown", version: "codex-cli 0.168.0",
+    auth_error: "检测 Codex CLI 登录状态超时",
+  };
+  const codexLegacyProbe = {
+    status: "ready", version: "codex-cli 0.168.0",
+    models: [{wire_model: "legacy-codex", display_name: "Legacy Codex"}],
+  };
+
+  await page.evaluate(() => {
+    sessionStorage.setItem("fixture.language", "zh-CN");
+    sessionStorage.removeItem("fixture.managedAccountsUnavailable");
+    sessionStorage.removeItem("fixture.readOnly");
+  });
+  await page.reload({waitUntil: "networkidle"});
+  await page.locator('[data-dialog="task"]').click();
+  await page.fill('#task-form input[name="title"]', "Blocked Codex Task");
+  await page.fill('#task-form textarea[name="request"]', "Should require login");
+  for (const [probe, expectedStatus] of [
+    [codexNotLoggedInProbe, codexNotLoggedInMessage],
+    [codexUnknownProbe, "Codex 登录状态未检测/未知（检测 Codex CLI 登录状态超时），请刷新 Workspace 状态"],
+    [codexLegacyProbe, "Codex 登录状态未检测/未知，请刷新 Workspace 状态"],
+  ]) {
+    await page.selectOption("#task-model-source", "env");
+    await changeAndDetect("task", () => page.selectOption("#task-model-source", "official"), {capabilities: {codex: probe}});
+    assert.equal(await codexStatus.textContent(), expectedStatus);
+    assert.deepEqual(await codexOptions("task"), []);
+    assert.equal(await page.locator("#task-wire-model").isDisabled(), true);
+    const beforeCreates = await page.evaluate(() => window.__creates.length);
+    await page.locator("#task-form button.primary").click();
+    const formError = page.locator("#task-form [data-form-error]");
+    await formError.waitFor();
+    assert.equal(await formError.textContent(), expectedStatus);
+    assert.equal(await page.evaluate(() => window.__creates.length), beforeCreates);
+  }
+
+  await page.selectOption("#task-model-source", "env");
+  await changeAndDetect("task", () => page.selectOption("#task-model-source", "official"), {capabilities: {codex: codexNotLoggedInProbe}});
+  await page.selectOption("#task-account", "managed:codex-1");
+  assert.equal(await page.locator("#task-wire-model").isEnabled(), true);
+  assert.deepEqual(await codexOptions("task"), ["managed-model"]);
+  const createsBeforeManaged = await page.evaluate(() => window.__creates.length);
+  await page.locator("#task-form button.primary").click();
+  await page.waitForFunction(count => window.__creates.length === count + 1, createsBeforeManaged);
+  const managedCreate = await page.evaluate(() => window.__creates.at(-1));
+  assert.equal(managedCreate.account_mode, "managed");
+  assert.equal(managedCreate.codex_account_id, "codex-1");
+  assert.equal(managedCreate.wire_model, "managed-model");
+  await page.waitForSelector('[data-agent-config="main"]');
+
+  await openDialog();
+  await page.selectOption("#agent-config-model-source", "env");
+  await changeAndDetect("agent-config", () => page.selectOption("#agent-config-model-source", "official"), {capabilities: {codex: codexNotLoggedInProbe}});
+  assert.equal(await page.locator("#agent-config-codex-workspace-status").textContent(), codexNotLoggedInMessage);
+  assert.deepEqual(await codexOptions("agent-config"), []);
+  assert.equal(await page.locator("#agent-config-wire-model").isDisabled(), true);
+  const patchesBeforeBlocked = (await patches()).length;
+  await page.locator("#agent-config-form button.primary").click();
+  const agentError = page.locator("#agent-config-form [data-form-error]");
+  await agentError.waitFor();
+  assert.equal(await agentError.textContent(), codexNotLoggedInMessage);
+  assert.equal((await patches()).length, patchesBeforeBlocked);
+  await page.selectOption("#agent-config-account", "managed:codex-1");
+  assert.equal(await page.locator("#agent-config-wire-model").isEnabled(), true);
+  assert.deepEqual(await codexOptions("agent-config"), ["managed-model"]);
+  await page.locator("#agent-config-form button.primary").click();
+  await page.waitForFunction(count => window.__patches.length === count + 2, patchesBeforeBlocked);
+  assert.equal((await patches()).at(-1).body.account_mode, "managed");
+  assert.equal((await patches()).at(-1).body.codex_account_id, "codex-1");
+  assert.equal((await patches()).at(-1).body.wire_model, "managed-model");
+
+  await page.evaluate(() => {
+    sessionStorage.setItem("fixture.language", "zh-CN");
+    sessionStorage.setItem("fixture.readOnly", "true");
+  });
+  await page.reload({waitUntil: "networkidle"});
+  await page.locator("#takeover-task").click();
+  await page.selectOption("#takeover-task-backend", "codex");
+  await changeAndDetect("takeover-task", () => page.selectOption("#takeover-task-model-source", "official"), {capabilities: {codex: codexNotLoggedInProbe}});
+  assert.equal(await page.locator("#takeover-task-codex-workspace-status").textContent(), codexNotLoggedInMessage);
+  assert.deepEqual(await codexOptions("takeover-task"), []);
+  assert.equal(await page.locator("#takeover-task-wire-model").isDisabled(), true);
+  await page.locator('#task-takeover-form button[type="submit"]').click();
+  await page.waitForFunction(expected => document.body.textContent?.includes(expected), codexNotLoggedInMessage);
+  assert.deepEqual(await page.evaluate(() => window.__takeovers), []);
+  await page.selectOption("#takeover-task-account", "managed:codex-1");
+  assert.equal(await page.locator("#takeover-task-wire-model").isEnabled(), true);
+  assert.deepEqual(await codexOptions("takeover-task"), ["managed-model"]);
+  await page.locator('#task-takeover-form button[type="submit"]').click();
+  await page.waitForFunction(() => window.__takeovers.length === 1);
+  const managedTakeover = await page.evaluate(() => window.__takeovers[0]);
+  assert.equal(managedTakeover.account_mode, "managed");
+  assert.equal(managedTakeover.codex_account_id, "codex-1");
+  assert.equal(managedTakeover.wire_model, "managed-model");
 
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");
   console.log("Verified runtime Workspace detection, model refresh, stale responses, SSH trust, and manual refresh in Chromium");

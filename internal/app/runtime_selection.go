@@ -390,13 +390,16 @@ func (s *Service) resolveOfficialCodexSelection(
 		if len(wireModel) > 160 || strings.ContainsAny(wireModel, " \t\r\n") {
 			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("invalid Codex model ID")
 		}
+		workspace, err := s.store.Workspace(ctx, strings.TrimSpace(input.WorkspaceID))
+		if err != nil {
+			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex workspace: %w", err)
+		}
+		if err := validateWorkspaceCodexLogin(workspace); err != nil {
+			return domain.Model{}, domain.EnvGroup{}, "", err
+		}
 		if wireModel == domain.CodexDefaultWireModel {
 			option = domain.CodexModelOption{WireModel: wireModel, DisplayName: "Codex CLI 默认模型"}
 		} else {
-			workspace, err := s.store.Workspace(ctx, strings.TrimSpace(input.WorkspaceID))
-			if err != nil {
-				return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex workspace: %w", err)
-			}
 			for _, candidate := range workspacepkg.CodexModelsFromCapabilities(workspace.Capabilities) {
 				if candidate.WireModel == wireModel {
 					option = candidate
@@ -461,4 +464,22 @@ func (s *Service) resolveOfficialCodexSelection(
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("official Codex runtime model: %w", err)
 	}
 	return model, envGroup, accountID, nil
+}
+
+func validateWorkspaceCodexLogin(workspace domain.Workspace) error {
+	if err := workspacepkg.CheckBackendProbe(workspace, "codex"); err != nil {
+		return err
+	}
+	authStatus, authError := workspacepkg.CodexAuthStatusFromCapabilities(workspace.Capabilities)
+	switch authStatus {
+	case workspacepkg.CodexAuthStatusLoggedIn:
+		return nil
+	case workspacepkg.CodexAuthStatusNotLoggedIn:
+		return fmt.Errorf("Codex 工作区未登录，请先在 Workspace 主机执行 codex login 后刷新状态")
+	default:
+		if authError != "" {
+			return fmt.Errorf("Codex 工作区登录状态未检测或未知（%s），请刷新 Workspace 状态", authError)
+		}
+		return fmt.Errorf("Codex 工作区登录状态未检测或未知，请刷新 Workspace 状态")
+	}
 }

@@ -153,9 +153,9 @@ func TestCreateTaskSelectsOfficialCodexModelFromWorkspace(t *testing.T) {
 	option := domain.CodexModelOption{WireModel: "gpt-detected", DisplayName: "Detected GPT",
 		ContextWindow: 300000, MaxContextWindow: 500000, DefaultEffort: "medium", ReasoningEfforts: []string{"low", "medium", "max"}}
 	workspace := domain.Workspace{ID: "with-catalog", ProjectID: "project", Name: "Detected Workspace", RootPath: t.TempDir(),
-		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "models": []domain.CodexModelOption{option}}}}
+		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in", "models": []domain.CodexModelOption{option}}}}
 	fallback := domain.Workspace{ID: "without-catalog", ProjectID: "project", Name: "Fallback Workspace", RootPath: t.TempDir(),
-		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "models_error": "unsupported"}}}
+		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in", "models_error": "unsupported"}}}
 	for _, item := range []domain.Workspace{workspace, fallback} {
 		if err := database.CreateWorkspace(ctx, item); err != nil {
 			t.Fatal(err)
@@ -202,7 +202,7 @@ func TestCreateTaskSelectsOfficialCodexModelFromWorkspace(t *testing.T) {
 
 	otherOption := option
 	otherOption.DisplayName = "Other Workspace GPT"
-	fallback.Capabilities = map[string]any{"codex": map[string]any{"status": "ready", "models": []domain.CodexModelOption{otherOption}}}
+	fallback.Capabilities = map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in", "models": []domain.CodexModelOption{otherOption}}}
 	if err := database.UpdateWorkspaceDetection(ctx, fallback); err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +211,81 @@ func TestCreateTaskSelectsOfficialCodexModelFromWorkspace(t *testing.T) {
 	})
 	if err != nil || otherModel.ID == model.ID || otherModel.DisplayName != otherOption.DisplayName {
 		t.Fatalf("same wire model on a different Workspace = %#v, err = %v", otherModel, err)
+	}
+}
+
+func TestOfficialCodexWorkspaceSelectionFailsClosedUnlessLoggedIn(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.CreateProject(ctx, domain.Project{ID: "project", Name: "Project", ProjectType: "folder"}); err != nil {
+		t.Fatal(err)
+	}
+	option := domain.CodexModelOption{WireModel: "gpt-detected", DisplayName: "Detected GPT"}
+	managedAccount := domain.CodexAccount{
+		ID: "account-managed", Label: "Managed Codex", Status: "ready", CredentialConfigured: true,
+		AvailableModels: []domain.CodexModelOption{{WireModel: "gpt-managed", DisplayName: "Managed GPT"}},
+	}
+	if err := database.UpsertCodexAccount(ctx, managedAccount); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		id           string
+		capabilities map[string]any
+		wantErr      string
+	}{
+		{
+			id:           "ws-not-logged-in",
+			capabilities: map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "not_logged_in", "models": []domain.CodexModelOption{option}}},
+			wantErr:      "Codex 工作区未登录",
+		},
+		{
+			id:           "ws-unknown-error",
+			capabilities: map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "unknown", "auth_error": "检测 Codex CLI 登录状态超时"}},
+			wantErr:      "检测 Codex CLI 登录状态超时",
+		},
+		{
+			id:           "ws-missing-auth-status",
+			capabilities: map[string]any{"codex": map[string]any{"status": "ready", "models": []domain.CodexModelOption{option}}},
+			wantErr:      "请刷新 Workspace 状态",
+		},
+		{
+			id:           "ws-undetected",
+			capabilities: map[string]any{},
+			wantErr:      "请刷新 Workspace 状态",
+		},
+	}
+	service := NewService(database, nil, nil)
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			ws := domain.Workspace{
+				ID: tc.id, ProjectID: "project", Name: tc.id, RootPath: t.TempDir(),
+				Capabilities: tc.capabilities,
+			}
+			if err := database.CreateWorkspace(ctx, ws); err != nil {
+				t.Fatal(err)
+			}
+			for _, wireModel := range []string{"", domain.CodexDefaultWireModel, option.WireModel} {
+				_, _, _, err := service.resolveRuntimeSelection(ctx, runtimeSelectionInput{
+					WorkspaceID: ws.ID, Backend: "codex", ModelSource: domain.ModelSourceOfficial,
+					AccountMode: domain.AccountModeWorkspace, WireModel: wireModel,
+				})
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("wireModel=%q: err = %v, want substring %q", wireModel, err, tc.wantErr)
+				}
+			}
+			model, _, accountID, err := service.resolveRuntimeSelection(ctx, runtimeSelectionInput{
+				WorkspaceID: ws.ID, Backend: "codex", ModelSource: domain.ModelSourceOfficial,
+				AccountMode: domain.AccountModeManaged, CodexAccountID: managedAccount.ID, WireModel: "gpt-managed",
+			})
+			if err != nil || accountID != managedAccount.ID || model.WireModel != "gpt-managed" {
+				t.Fatalf("managed Codex account must still work on unauthenticated workspace: model=%#v account=%q err=%v", model, accountID, err)
+			}
+		})
 	}
 }
 
