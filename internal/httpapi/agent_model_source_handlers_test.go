@@ -52,7 +52,9 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 	project := domain.Project{ID: "project-http-source", Name: "HTTP source", ProjectType: "folder", CreatedAt: now, UpdatedAt: now}
 	workspace := domain.Workspace{
 		ID: "workspace-http-source", ProjectID: project.ID, Name: "HTTP source", Locality: "local",
-		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready", CreatedAt: now, UpdatedAt: now,
+		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready",
+		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in"}},
+		CreatedAt:    now, UpdatedAt: now,
 	}
 	provider := domain.Provider{
 		ID: "provider-http-source", Name: "Gateway", BaseURL: "https://gateway.test/v1",
