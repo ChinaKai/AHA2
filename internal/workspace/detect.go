@@ -240,7 +240,11 @@ func probeBackend(ctx context.Context, runner Runner, item domain.Workspace, exe
 		if version == "" {
 			version = strings.TrimSpace(result.Stderr)
 		}
-		return map[string]any{"status": probeReady, "version": safeDisplayText(item, version)}, false
+		probe := map[string]any{"status": probeReady, "version": safeDisplayText(item, version)}
+		if executable == "codex" {
+			populateCodexModels(ctx, runner, item, probe)
+		}
+		return probe, false
 	}
 	if commandUnavailable(result, err) {
 		return probeResult(probeNotInstalled, ""), false

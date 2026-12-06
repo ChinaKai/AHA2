@@ -1585,7 +1585,7 @@ test("built web contains responsive application", async () => {
   assert.match(runtimePicker, /claude_native/);
   assert.match(runtimePicker, /官方模型/);
   assert.match(script, /setClaudeOfficialCatalog\(prefix, claudeOfficialCatalog\(workspace\)\)/);
-  assert.match(script, /setCodexWorkspaceStatus\(prefix, workspace\?\.capabilities\?\.codex\)/);
+  assert.match(script, /setCodexWorkspaceCatalog\(prefix, workspace\?\.capabilities\?\.codex\)/);
   for (const prefix of ["task", "takeover-task", "agent-config"]) {
     assert.ok(script.includes(`bindRuntimeWorkspaceDetection("${prefix}",`));
   }

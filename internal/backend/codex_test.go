@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,11 +47,19 @@ func (runner *workspaceLoginCodexRunner) Run(ctx context.Context, command worksp
 
 func TestCodexWorkspaceLoginUsesHostEnvironmentAndChecksAuth(t *testing.T) {
 	t.Parallel()
-	for _, exitCode := range []int{0, 1} {
-		t.Run(strconv.Itoa(exitCode), func(t *testing.T) {
-			runner := &workspaceLoginCodexRunner{code: exitCode}
+	for _, tc := range []struct {
+		name     string
+		model    string
+		exitCode int
+	}{
+		{name: "default"},
+		{name: "detected model", model: "gpt-workspace"},
+		{name: "login unavailable", exitCode: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &workspaceLoginCodexRunner{code: tc.exitCode}
 			request := Request{
-				Runner: runner, WorkDir: t.TempDir(), CodexWorkspaceLogin: true,
+				Runner: runner, WorkDir: t.TempDir(), CodexWorkspaceLogin: true, Model: tc.model,
 				Environment: map[string]string{"CODEX_HOME": "managed-profile", "OPENAI_API_KEY": "synthetic", "OPENAI_BASE_URL": "https://provider.test"},
 				MCPServers: []MCPServer{
 					{Name: "aha2", Transport: "http", URL: "https://mcp.test/tools", Headers: map[string]string{"X-Auth": "synthetic-header"}},
@@ -60,7 +69,7 @@ func TestCodexWorkspaceLoginUsesHostEnvironmentAndChecksAuth(t *testing.T) {
 			if runner.login.Executable != "codex-workspace" || runner.login.Dir != request.WorkDir {
 				t.Fatal("login probe did not use the Turn executable and working directory")
 			}
-			if exitCode != 0 {
+			if tc.exitCode != 0 {
 				if err != ErrWorkspaceLoginUnavailable || runner.command.Executable != "" {
 					t.Fatal("failed login exposed probe details or tried to start the Turn")
 				}
@@ -78,8 +87,15 @@ func TestCodexWorkspaceLoginUsesHostEnvironmentAndChecksAuth(t *testing.T) {
 			}
 			args := strings.Join(runner.command.Args, " ")
 			if !strings.Contains(args, "mcp_servers.aha2=") || !strings.Contains(args, "env_http_headers") ||
-				strings.Contains(args, "synthetic-header") || strings.Contains(args, " -m ") {
-				t.Fatal("workspace arguments exposed credentials or overrode the default model")
+				strings.Contains(args, "synthetic-header") {
+				t.Fatal("unexpected Workspace login arguments")
+			}
+			modelArg := slices.Index(runner.command.Args, "-m")
+			if tc.model == "" && modelArg != -1 {
+				t.Fatal("Workspace login overrode the default model")
+			}
+			if tc.model != "" && (modelArg < 0 || modelArg+1 >= len(runner.command.Args) || runner.command.Args[modelArg+1] != tc.model) {
+				t.Fatal("Workspace login did not pass the selected model")
 			}
 		})
 	}

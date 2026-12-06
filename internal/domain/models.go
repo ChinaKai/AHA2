@@ -31,6 +31,12 @@ func OfficialCodexModelID(accountID, wireModel string) string {
 	return fmt.Sprintf("model_codex_official_%x", digest[:8])
 }
 
+// WorkspaceCodexModelID keeps a detected model's metadata scoped to its host.
+func WorkspaceCodexModelID(workspaceID, wireModel string) string {
+	digest := sha256.Sum256([]byte(workspaceID + "\x00" + wireModel))
+	return fmt.Sprintf("model_codex_workspace_%x", digest[:8])
+}
+
 // ClaudeNativeModelID is the stable catalog identity for one Claude native
 // wire model. Native models have no account association: the login belongs to
 // the Workspace host.

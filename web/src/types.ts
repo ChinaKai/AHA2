@@ -422,8 +422,8 @@ export interface Workspace {
   capabilities?: Record<string, unknown> & {
     workspace?: WorkspaceProbe;
     platform?: WorkspaceProbe;
-    codex?: WorkspaceProbe;
-    claude?: WorkspaceProbe;
+    codex?: WorkspaceProbe<CodexModelOption>;
+    claude?: WorkspaceProbe<ClaudeModelOption>;
     dsh?: WorkspaceProbe;
     agy?: WorkspaceProbe;
     agent_api?: WorkspaceProbe & {url?: string};
@@ -485,14 +485,15 @@ export interface ModelHealth {
   checked_at?: string;
 }
 
-export interface WorkspaceProbe {
+export interface WorkspaceProbe<ModelOption = unknown> {
   status?: "ready" | "unavailable" | "not_installed" | "execution_failed" | string;
   version?: string;
   error?: string;
   auth_status?: "logged_in" | "not_logged_in" | "unknown" | string;
+  auth_error?: string;
   auth_method?: string;
   api_provider?: string;
-  models?: ClaudeModelOption[];
+  models?: ModelOption[];
   models_error?: string;
   models_updated_at?: string;
   model_ids?: string[];

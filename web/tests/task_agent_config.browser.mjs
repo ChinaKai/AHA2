@@ -354,22 +354,42 @@ try {
   const accountOptions = prefix => page.locator(`#${prefix}-account option`).evaluateAll(options => options.map(item => item.value));
   assert.equal(await page.locator("#task-account").isVisible(), false);
   const codexStatus = page.locator("#task-codex-workspace-status");
+  const codexOptions = prefix => page.locator(`#${prefix}-wire-model option`).evaluateAll(options => options.map(item => item.value));
+  const firstCodexCatalog = {status: "ready", version: "codex-cli 1.2.3", models: [
+    {wire_model: "first-codex", display_name: "First Codex", default_reasoning_effort: "medium", reasoning_efforts: ["low", "medium", "high"]},
+  ]};
+  const secondCodexCatalog = {status: "ready", version: "codex-cli 1.4.0", models: [
+    {wire_model: "second-codex", display_name: "Second Codex"},
+  ]};
+  const failedCodexCatalog = {status: "ready", version: "codex-cli 1.2.3", models_error: "codex debug models exited with code 2"};
   await changeAndDetect("task", () => page.selectOption("#task-model-source", "official"), {
-    capabilities: {codex: {status: "ready", version: "codex-cli 1.2.3"}},
+    capabilities: {codex: firstCodexCatalog},
   });
   assert.equal(await codexStatus.textContent(), "已检测到 Codex CLI 1.2.3");
   assert.equal(await codexStatus.isVisible(), true);
   assert.deepEqual(await accountOptions("task"), ["workspace", "managed:codex-1"]);
   assert.equal(await page.locator("#task-account").inputValue(), "workspace");
   assert.equal(await page.locator("#task-wire-model").inputValue(), "default");
+  assert.deepEqual(await codexOptions("task"), ["default", "first-codex"]);
+  assert.equal(await page.locator('#task-wire-model option[value="first-codex"]').textContent(), "First Codex");
   await page.selectOption("#task-account", "managed:codex-1");
   assert.equal(await codexStatus.isVisible(), false);
   assert.equal(await page.locator("#task-wire-model").inputValue(), "managed-model");
+  assert.deepEqual(await codexOptions("task"), ["managed-model"]);
   assert.equal((await detectCalls()).length, beforeCreate.length + 1);
   await changeAndDetect("task", () => page.selectOption("#task-account", "workspace"), {error: "SSH connection timed out"});
   await page.waitForFunction(() => document.querySelector("#task-workspace-detection")?.textContent.includes("SSH connection timed out"));
   assert.equal(await detectionStatus("task").textContent(), "检测失败：SSH connection timed out");
   assert.equal(await codexStatus.isVisible(), false, "a failed request must hide the old success message");
+
+  await page.selectOption("#task-wire-model", "first-codex");
+  await changeAndDetect("task", () => page.selectOption("#task-workspace", "workspace-2"), {
+    capabilities: {codex: secondCodexCatalog},
+  }, "workspace-2");
+  assert.deepEqual(await codexOptions("task"), ["default", "second-codex"]);
+  assert.equal(await page.locator("#task-wire-model").inputValue(), "default");
+  await changeAndDetect("task", () => page.selectOption("#task-workspace", "workspace-1"));
+  assert.deepEqual(await codexOptions("task"), ["default", "first-codex"]);
 
   const detectedClaude = {status: "ready", auth_status: "logged_in", models: [
     {wire_model: "default", display_name: "Claude default"},
@@ -658,6 +678,44 @@ try {
     assert.equal(recovered.workspace_id, "workspace-2");
     assert.equal(recovered.title, "Keep this title");
     assert.equal(recovered.request, "Keep this request");
+  }
+
+  await page.evaluate(() => {
+    sessionStorage.setItem("fixture.language", "zh-CN");
+    sessionStorage.setItem("fixture.agent", JSON.stringify({
+      backend: "codex", model_source: "official", wire_model: "old-codex",
+      account_mode: "workspace", codex_account_id: "",
+    }));
+  });
+  await page.reload({waitUntil: "networkidle"});
+  await card.click();
+  await openDialog();
+  const savedCodex = page.locator("#agent-config-wire-model");
+  assert.equal(await savedCodex.inputValue(), "old-codex");
+  assert.equal(await savedCodex.locator("option:checked").textContent(), "old-codex（当前工作区未检测到）");
+  assert.deepEqual(await codexOptions("agent-config"), ["default", "old-codex"]);
+  assert.deepEqual(await detectCalls(), []);
+  await page.locator("#agent-config-dialog .agent-config-actions [data-close]").click();
+
+  for (const [probe, wireModel] of [[failedCodexCatalog, "default"], [firstCodexCatalog, "first-codex"]]) {
+    await page.locator("#back-tasks").click();
+    await page.locator('[data-dialog="task"]').click();
+    await page.fill('#task-form input[name="title"]', "Create Codex Task");
+    await page.fill('#task-form textarea[name="request"]', "Use the Workspace login");
+    await page.selectOption("#task-model-source", "env");
+    await changeAndDetect("task", () => page.selectOption("#task-model-source", "official"), {capabilities: {codex: probe}});
+    assert.deepEqual(await codexOptions("task"), ["default", ...(probe.models || []).map(model => model.wire_model)]);
+    if (probe.models_error) assert.match(await codexStatus.textContent(), /模型列表读取失败.*exited with code 2/);
+    await page.selectOption("#task-wire-model", wireModel);
+    const count = await page.evaluate(() => window.__creates.length);
+    await page.locator("#task-form button.primary").click();
+    await page.waitForFunction(count => window.__creates.length === count + 1, count);
+    const payload = await page.evaluate(() => window.__creates.at(-1));
+    assert.equal(payload.model_source, "official");
+    assert.equal(payload.wire_model, wireModel);
+    assert.equal(payload.account_mode, "workspace");
+    assert.equal("codex_account_id" in payload, false);
+    await page.waitForSelector('[data-agent-config="main"]');
   }
 
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");

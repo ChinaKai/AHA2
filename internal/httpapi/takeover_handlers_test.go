@@ -183,8 +183,16 @@ func TestRemoteConfigurationIsReadOnlyUntilExplicitTakeover(t *testing.T) {
 		t.Fatalf("missing local serial confirmation status=%d", response.StatusCode)
 	}
 	response.Body.Close()
+	const wireModel = "gpt-local-workspace"
+	localWorkspace.Capabilities = map[string]any{"codex": map[string]any{
+		"status": "ready", "models": []domain.CodexModelOption{{WireModel: wireModel, DisplayName: "Local Codex"}},
+	}}
+	if err := database.UpdateWorkspaceDetection(ctx, localWorkspace); err != nil {
+		t.Fatal(err)
+	}
 	response = requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/tasks/"+publicTaskID+"/takeover", map[string]any{
-		"workspace_id": localWorkspace.ID, "model_id": model.ID, "collaboration_mode": "single",
+		"workspace_id": localWorkspace.ID, "backend": "codex", "model_source": "official",
+		"account_mode": "workspace", "wire_model": wireModel, "collaboration_mode": "single",
 		"groups": []map[string]any{{"id": "board", "mode": "both", "serial": map[string]any{"device": "COM9", "baudrate": 115200}, "network": map[string]any{"host": "192.0.2.9", "port": 22, "protocol": "ssh", "ssh_auth": "password"}, "username": "local-root", "reuse_remote_credential": true}},
 	}, csrf)
 	var taskResponse struct {
@@ -194,6 +202,10 @@ func TestRemoteConfigurationIsReadOnlyUntilExplicitTakeover(t *testing.T) {
 	decodeResponse(t, response, &taskResponse)
 	if response.StatusCode != http.StatusCreated || taskResponse.Task.ID == publicTaskID || taskResponse.Task.ReadOnly || taskResponse.Task.WorkspaceID != localWorkspace.ID || len(taskResponse.Hardware) != 2 {
 		t.Fatalf("task takeover status=%d payload=%#v", response.StatusCode, taskResponse)
+	}
+	snapshot, err := database.RuntimeSnapshot(ctx, taskResponse.Task.RuntimeConfigSnapshotID)
+	if err != nil || snapshot.WireModel != wireModel || !snapshot.UsesWorkspaceCodexLogin() || snapshot.CodexAccountID != "" {
+		t.Fatalf("task takeover runtime = %#v, err = %v", snapshot, err)
 	}
 	localHardware, err := database.HardwareGroups(ctx, taskResponse.Task.ID)
 	if err != nil || len(localHardware) != 2 {

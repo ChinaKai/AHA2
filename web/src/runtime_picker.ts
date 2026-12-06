@@ -39,6 +39,7 @@ const CLAUDE_OFFICIAL_LABELS: Record<ClaudeOfficialAvailability, string> = {
 };
 
 const claudeOfficialCatalogs = new Map<string, ClaudeOfficialCatalog>();
+const codexWorkspaceCatalogs = new WeakMap<HTMLSelectElement, CodexModelOption[]>();
 
 function escapeHTML(value: unknown): string {
   return String(value ?? "")
@@ -129,11 +130,13 @@ function runtimeAccountHTML(prefix: string, source: string, accounts: CodexAccou
   </div>`;
 }
 
-function codexModelOptions(accounts: CodexAccount[], choice: string, savedWorkspaceModel: string): CodexModelOption[] {
+function codexModelOptions(
+  accounts: CodexAccount[], choice: string, savedWorkspaceModel: string, detected: CodexModelOption[] = [],
+): CodexModelOption[] {
   if (choice === workspaceAccount) {
-    const models = [{wire_model: "default", display_name: t("task.account.codexModel")}];
-    if (savedWorkspaceModel && savedWorkspaceModel !== "default") {
-      models.push({wire_model: savedWorkspaceModel, display_name: savedWorkspaceModel});
+    const models = [{wire_model: "default", display_name: t("task.account.codexModel")}, ...detected];
+    if (savedWorkspaceModel && !models.some(model => model.wire_model === savedWorkspaceModel)) {
+      models.push({wire_model: savedWorkspaceModel, display_name: t("task.workspaceDetection.codexSavedModel", {model: savedWorkspaceModel})});
     }
     return models;
   }
@@ -220,12 +223,21 @@ export function setAgyOfficialCatalog(prefix: string, probe?: WorkspaceProbe): v
     : probe?.error || t(probe?.status === "not_installed" ? "task.workspaceDetection.agyMissing" : "task.workspaceDetection.agyUnknown");
 }
 
-export function setCodexWorkspaceStatus(prefix: string, probe?: WorkspaceProbe): void {
+export function setCodexWorkspaceCatalog(prefix: string, probe?: WorkspaceProbe<CodexModelOption>): void {
+  const select = document.querySelector<HTMLSelectElement>(`#${prefix}-wire-model`);
+  if (select) {
+    codexWorkspaceCatalogs.set(select, probe?.status === "ready" && Array.isArray(probe.models)
+      ? probe.models.filter(model => model.wire_model && model.wire_model !== "default")
+      : []);
+  }
   const status = document.querySelector<HTMLElement>(`#${prefix}-codex-workspace-status`);
   if (!status) return;
   if (probe?.status === "ready") {
     const version = (probe.version || "").trim().replace(/^codex-cli\s+/i, "");
-    status.textContent = t("task.workspaceDetection.codexReady", {version}).trim();
+    const ready = t("task.workspaceDetection.codexReady", {version}).trim();
+    status.textContent = probe.models_error
+      ? `${ready} · ${t("task.workspaceDetection.codexModelsError", {reason: probe.models_error})}`
+      : ready;
   } else if (probe?.status === "not_installed") {
     status.textContent = t("task.workspaceDetection.codexMissing");
   } else if (probe?.error || probe?.status === "execution_failed" || probe?.status === "unavailable") {
@@ -468,13 +480,15 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
     agySelect.required = !agySelect.disabled;
   }
 
+  let selectedCodexModel: CodexModelOption | undefined;
   if (official && !accountUnavailable) {
     const previousWire = wireSelect.value;
-    const available = codexModelOptions(accounts, accountSelect.value, wireSelect.dataset.workspaceModel || "");
+    const available = codexModelOptions(accounts, accountSelect.value, wireSelect.dataset.workspaceModel || "", codexWorkspaceCatalogs.get(wireSelect));
     wireSelect.innerHTML = available.length
       ? available.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === previousWire)).join("")
       : '<option value="">该账号暂无可用模型，请先刷新账号</option>';
     if (!available.some(model => model.wire_model === previousWire)) wireSelect.value = available[0]?.wire_model || "";
+    selectedCodexModel = available.find(model => model.wire_model === wireSelect.value);
   } else if (native) {
     const previousNative = nativeSelect.value || "default";
     nativeSelect.innerHTML = officialModelOptions(claudeCatalog, previousNative);
@@ -500,7 +514,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
     : ["low", "medium", "high", "xhigh"];
   effort.innerHTML = effortLevels.map(level => option(level, level, level === previousEffort)).join("");
   const selectedModel = official
-    ? codexModelOptions(accounts, accountSelect.value, wireSelect.dataset.workspaceModel || "").find(model => model.wire_model === wireSelect.value)
+    ? selectedCodexModel
     : native
       ? undefined
       : models.find(model => model.id === modelSelect.value);

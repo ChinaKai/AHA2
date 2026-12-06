@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +136,81 @@ func TestOfficialCodexSelectionRejectsMissingOrUnknownAccount(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("account %q: expected missing account to be rejected", accountID)
 		}
+	}
+}
+
+func TestCreateTaskSelectsOfficialCodexModelFromWorkspace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.CreateProject(ctx, domain.Project{ID: "project", Name: "Project", ProjectType: "folder"}); err != nil {
+		t.Fatal(err)
+	}
+	option := domain.CodexModelOption{WireModel: "gpt-detected", DisplayName: "Detected GPT",
+		ContextWindow: 300000, MaxContextWindow: 500000, DefaultEffort: "medium", ReasoningEfforts: []string{"low", "medium", "max"}}
+	workspace := domain.Workspace{ID: "with-catalog", ProjectID: "project", Name: "Detected Workspace", RootPath: t.TempDir(),
+		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "models": []domain.CodexModelOption{option}}}}
+	fallback := domain.Workspace{ID: "without-catalog", ProjectID: "project", Name: "Fallback Workspace", RootPath: t.TempDir(),
+		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "models_error": "unsupported"}}}
+	for _, item := range []domain.Workspace{workspace, fallback} {
+		if err := database.CreateWorkspace(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := NewService(database, nil, nil)
+	input := CreateTaskInput{ProjectID: "project", WorkspaceID: workspace.ID, Title: "Task", Request: "Request",
+		StartMode: "manual", Backend: "codex", ModelSource: domain.ModelSourceOfficial, AccountMode: domain.AccountModeWorkspace,
+		Filesystem: "read-only", Approval: "never", WireModel: option.WireModel}
+	task, err := service.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := database.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapshot.UsesWorkspaceCodexLogin() || snapshot.CodexAccountID != "" ||
+		snapshot.WireModel != option.WireModel || snapshot.ReasoningEffort != option.DefaultEffort {
+		t.Fatalf("unexpected Workspace snapshot: %#v", snapshot)
+	}
+	model, err := database.Model(ctx, snapshot.ModelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model.DisplayName != option.DisplayName || model.ContextWindow != option.MaxContextWindow ||
+		!reflect.DeepEqual(model.Capabilities["reasoning_efforts"], []any{"low", "medium", "max"}) {
+		t.Fatalf("unexpected Workspace model: %#v", model)
+	}
+	input.WorkspaceID = fallback.ID
+	if _, err := service.CreateTask(ctx, input); err == nil || !strings.Contains(err.Error(), "当前 Workspace 未检测到 Codex 模型") {
+		t.Fatalf("model from another Workspace was not rejected: %v", err)
+	}
+	input.WireModel = domain.CodexDefaultWireModel
+	task, err = service.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = database.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
+	if err != nil || !snapshot.UsesWorkspaceCodexLogin() || snapshot.WireModel != domain.CodexDefaultWireModel ||
+		snapshot.ModelID != domain.OfficialCodexModelID("", domain.CodexDefaultWireModel) {
+		t.Fatalf("default Workspace snapshot = %#v, err = %v", snapshot, err)
+	}
+
+	otherOption := option
+	otherOption.DisplayName = "Other Workspace GPT"
+	fallback.Capabilities = map[string]any{"codex": map[string]any{"status": "ready", "models": []domain.CodexModelOption{otherOption}}}
+	if err := database.UpdateWorkspaceDetection(ctx, fallback); err != nil {
+		t.Fatal(err)
+	}
+	otherModel, _, _, err := service.resolveRuntimeSelection(ctx, runtimeSelectionInput{
+		WorkspaceID: fallback.ID, ModelSource: domain.ModelSourceOfficial, AccountMode: domain.AccountModeWorkspace, WireModel: option.WireModel,
+	})
+	if err != nil || otherModel.ID == model.ID || otherModel.DisplayName != otherOption.DisplayName {
+		t.Fatalf("same wire model on a different Workspace = %#v, err = %v", otherModel, err)
 	}
 }
 

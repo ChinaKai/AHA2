@@ -26,7 +26,7 @@ import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
-import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceStatus, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
+import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceCatalog, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
@@ -61,7 +61,6 @@ import type {
 	BackendSettings,
   Attachment,
   AuthStatus,
-  ClaudeModelOption,
   CodexAccount,
   AgyAccount,
   AgyLocalLogin,
@@ -1727,13 +1726,7 @@ function backendOptionsForWorkspace(ws?: Workspace): string[] {
 }
 
 function claudeOfficialCatalog(workspace?: Workspace): ClaudeOfficialCatalog {
-  const probe = (workspace?.capabilities || {}).claude as {
-    status?: string;
-    auth_status?: string;
-    models?: ClaudeModelOption[];
-    models_error?: string;
-    auth_error?: string;
-  } | undefined;
+  const probe = workspace?.capabilities?.claude;
   if (probe && probe.status !== "ready") {
     return {availability: "unavailable", models: [], message: "暂不可用：当前 Workspace 未检测到 Claude Code CLI。"};
   }
@@ -1764,7 +1757,7 @@ function claudeOfficialCatalog(workspace?: Workspace): ClaudeOfficialCatalog {
 function syncRuntimeWorkspaceCatalogs(prefix: string, workspace?: Workspace): void {
   setClaudeOfficialCatalog(prefix, claudeOfficialCatalog(workspace));
   setAgyOfficialCatalog(prefix, workspace?.capabilities?.agy);
-  setCodexWorkspaceStatus(prefix, workspace?.capabilities?.codex);
+  setCodexWorkspaceCatalog(prefix, workspace?.capabilities?.codex);
 }
 
 function syncTaskBackend(preserveSelection = false): void {

@@ -382,6 +382,7 @@ func (s *Service) resolveOfficialCodexSelection(
 	accountID := input.CodexAccountID
 	wireModel := strings.TrimSpace(input.WireModel)
 	var option domain.CodexModelOption
+	var modelID string
 	if input.AccountMode == domain.AccountModeWorkspace {
 		if wireModel == "" {
 			wireModel = domain.CodexDefaultWireModel
@@ -389,9 +390,23 @@ func (s *Service) resolveOfficialCodexSelection(
 		if len(wireModel) > 160 || strings.ContainsAny(wireModel, " \t\r\n") {
 			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("invalid Codex model ID")
 		}
-		option.WireModel = wireModel
 		if wireModel == domain.CodexDefaultWireModel {
-			option.DisplayName = "Codex CLI 默认模型"
+			option = domain.CodexModelOption{WireModel: wireModel, DisplayName: "Codex CLI 默认模型"}
+		} else {
+			workspace, err := s.store.Workspace(ctx, strings.TrimSpace(input.WorkspaceID))
+			if err != nil {
+				return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Codex workspace: %w", err)
+			}
+			for _, candidate := range workspacepkg.CodexModelsFromCapabilities(workspace.Capabilities) {
+				if candidate.WireModel == wireModel {
+					option = candidate
+					break
+				}
+			}
+			if option.WireModel == "" {
+				return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("当前 Workspace 未检测到 Codex 模型 %q，请刷新 Workspace 状态或选择 Codex CLI 默认模型", wireModel)
+			}
+			modelID = domain.WorkspaceCodexModelID(workspace.ID, wireModel)
 		}
 	} else {
 		account, err := s.store.CodexAccount(ctx, accountID)
@@ -414,6 +429,9 @@ func (s *Service) resolveOfficialCodexSelection(
 			return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("selected model is not available for this Codex account")
 		}
 	}
+	if modelID == "" {
+		modelID = domain.OfficialCodexModelID(accountID, option.WireModel)
+	}
 	now := s.now().UTC()
 	envGroup := domain.EnvGroup{
 		ID: domain.OfficialCodexEnvGroupID, Name: "Official Codex Runtime",
@@ -428,7 +446,7 @@ func (s *Service) resolveOfficialCodexSelection(
 		contextWindow = option.ContextWindow
 	}
 	model := domain.Model{
-		ID: domain.OfficialCodexModelID(accountID, option.WireModel), DisplayName: option.DisplayName,
+		ID: modelID, DisplayName: option.DisplayName,
 		ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
 		CodexAccountID: accountID,
 		Backend:        "codex", WireModel: option.WireModel, WireAPI: "responses",
