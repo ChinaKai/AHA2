@@ -1584,15 +1584,20 @@ test("built web contains responsive application", async () => {
   assert.match(runtimePicker, /Official/);
   assert.match(runtimePicker, /claude_native/);
   assert.match(runtimePicker, /官方模型/);
-  assert.match(script, /setClaudeOfficialCatalog\("task", claudeOfficialCatalog\(ws\)\)/);
+  assert.match(script, /setClaudeOfficialCatalog\(prefix, claudeOfficialCatalog\(workspace\)\)/);
+  assert.match(script, /setCodexWorkspaceStatus\(prefix, workspace\?\.capabilities\?\.codex\)/);
+  for (const prefix of ["task", "takeover-task", "agent-config"]) {
+    assert.ok(script.includes(`bindRuntimeWorkspaceDetection("${prefix}",`));
+  }
   assert.match(script, /selectedOptionExists/);
   assert.doesNotMatch(script, /Claude Code 原生账号/);
   assert.doesNotMatch(script, /重新检测 Claude Code 登录状态/);
   assert.match(css, /select \{[^}]*appearance: none;[^}]*padding: 0 32px 0 4px;[^}]*background-position: right 10px center;/s);
-  assert.match(runtimePicker, /Codex 账号/);
+  assert.match(runtimePicker, /name="account_choice"/);
+  assert.match(runtimePicker, /codex-workspace-status/);
   assert.match(runtimePicker, /available_models/);
   assert.match(script, /model_source/);
-  assert.match(script, /codex_account_id/);
+  assert.match(runtimePicker, /codex_account_id: value/);
   assert.match(script, /wire_model/);
   assert.match(api, /codex-accounts\/.*\/refresh/);
   assert.match(api, /codex-accounts\/import-local/);
@@ -2291,12 +2296,13 @@ test("agy runtime picker preserves account choice and defaults to the host login
   }];
   const render = (selection) => runtimeFieldsHTML("task", [], [], selection, "", {agyAccounts});
   const managed = render({backend: "agy", agy_account_id: "agy-ready", wire_model: "default"});
-  assert.match(managed, /name="agy_account_id" id="task-agy-account" >/);
-  assert.match(managed, /value="agy-ready" selected>&lt;Work&gt; · owner@example\.test/);
-  assert.doesNotMatch(managed, /value="agy-missing"/);
-  assert.match(render({backend: "agy"}), /id="task-agy-account" ><option value="" selected>/);
+  assert.match(managed, /name="account_choice" id="task-account" data-source="agy_native" required/);
+  assert.match(managed, /value="managed:agy-ready" selected>&lt;Work&gt; · owner@example\.test/);
+  assert.match(managed, /value="managed:agy-missing"\s+disabled/);
+  assert.match(render({backend: "agy"}), /id="task-account"[^>]*><option value="workspace" selected>/);
+  assert.match(managed, /选择工作区默认登录时会自动检测/);
   assert.match(render({backend: "codex"}), /id="task-agy-native-fields"[^>]*hidden/);
-  assert.match(render({backend: "codex"}), /id="task-agy-account" disabled/);
+  assert.match(render({backend: "codex"}), /id="task-account" data-source="" disabled/);
   const panel = renderAgyAccounts(agyAccounts);
   assert.match(panel, /data-delete-agy-account="agy-ready"/);
   assert.match(panel, /id="add-agy-account"/);
@@ -2326,8 +2332,9 @@ test("runtime picker separates Env and Official Codex models", async () => {
   assert.match(html, /name="model_source"/);
   assert.match(html, /value="env"/);
   assert.match(html, /value="official" selected/);
-  assert.match(html, /name="codex_account_id"/);
-  assert.match(html, /value="account-1" selected/);
+  assert.match(html, /name="account_choice" id="task-account" data-source="official" required/);
+  assert.match(html, /value="managed:account-1" selected/);
+  assert.match(html, /id="task-codex-workspace-help" hidden/);
   assert.match(html, /name="wire_model"/);
   assert.match(html, /value="gpt-5\.6-sol" selected/);
   assert.match(html, /Env Model/);
@@ -2350,6 +2357,7 @@ test("runtime picker separates Env and Official Codex models", async () => {
   assert.match(nativeHTML, /value="claude_native" selected/);
   assert.match(nativeHTML, /id="native-claude-native-model"/);
   assert.match(nativeHTML, /value="sonnet" selected/);
+  assert.match(nativeHTML, /选择工作区默认登录时会自动检测/);
   assert.match(nativeHTML, /claude_native/);
   const dshHTML = runtimeFieldsHTML("dsh", [{
     id: "model-dsh", display_name: "DSH Model", provider_id: "gateway", provider_name: "Gateway A",

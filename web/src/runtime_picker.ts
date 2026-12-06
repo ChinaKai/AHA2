@@ -102,6 +102,11 @@ function runtimeAccountHelp(unavailable: boolean): string {
   return t(unavailable ? "task.account.unavailable" : "task.account.help");
 }
 
+export function runtimeWorkspaceLoginSource(prefix: string): string | undefined {
+  const account = document.querySelector<HTMLSelectElement>(`#${prefix}-account`);
+  if (account && !account.disabled && account.value === workspaceAccount) return account.dataset.source;
+}
+
 export function runtimeAccountPayload(source: string, choice: unknown): {account_mode?: string; codex_account_id?: string; agy_account_id?: string} {
   if (!accountSources.includes(source)) return {};
   if (choice === unavailableAccount) throw new Error(runtimeAccountHelp(true));
@@ -119,6 +124,7 @@ function runtimeAccountHTML(prefix: string, source: string, accounts: CodexAccou
   return `<div id="${prefix}-account-field" class="runtime-picker" ${current ? "" : "hidden"}>
     <label>${t("task.account.label")}<select name="account_choice" id="${prefix}-account" data-source="${current?.key || ""}" ${current ? "required" : "disabled"} aria-describedby="${prefix}-account-help">${current?.html || ""}</select></label>
     <div class="field-help" id="${prefix}-account-help">${runtimeAccountHelp(Boolean(current?.unavailable))}</div>
+    <div class="field-help" id="${prefix}-workspace-detection" role="status" hidden></div>
     ${options}
   </div>`;
 }
@@ -204,15 +210,41 @@ export function agyOfficialModelOptions(probe: WorkspaceProbe | undefined, saved
 
 export function setAgyOfficialCatalog(prefix: string, probe?: WorkspaceProbe): void {
   const select = document.querySelector<HTMLSelectElement>(`#${prefix}-agy-native-model`);
-  const help = document.querySelector<HTMLElement>(`#${prefix}-agy-native-help`);
-  if (!select || !help) return;
+  const status = document.querySelector<HTMLElement>(`#${prefix}-agy-native-status`);
+  if (!select || !status) return;
   const saved = select.dataset.savedModel || "";
   select.innerHTML = agyOfficialModelOptions(probe, saved, select.value);
   select.dataset.ready = String(probe?.status === "ready");
-  help.dataset.hostMessage = probe?.status === "ready"
-    ? `已检测到 ${probe.model_ids?.length || 0} 个模型。可在项目的 Workspace 刷新状态。`
-    : probe?.error || "请先在项目的 Workspace 刷新状态，检测 agy Official 模型。";
-  help.textContent = help.dataset.hostMessage;
+  status.dataset.hostMessage = probe?.status === "ready"
+    ? t("task.workspaceDetection.agyModels", {count: probe.model_ids?.length || 0})
+    : probe?.error || t("task.workspaceDetection.agyUnknown");
+}
+
+export function setCodexWorkspaceStatus(prefix: string, probe?: WorkspaceProbe): void {
+  const status = document.querySelector<HTMLElement>(`#${prefix}-codex-workspace-status`);
+  if (!status) return;
+  if (probe?.status === "ready") {
+    const version = (probe.version || "").trim().replace(/^codex-cli\s+/i, "");
+    status.textContent = t("task.workspaceDetection.codexReady", {version}).trim();
+  } else if (probe?.status === "not_installed") {
+    status.textContent = t("task.workspaceDetection.codexMissing");
+  } else if (probe?.error || probe?.status === "execution_failed" || probe?.status === "unavailable") {
+    status.textContent = probe.error
+      ? t("task.workspaceDetection.failedReason", {reason: probe.error})
+      : t("task.workspaceDetection.failed");
+  } else {
+    status.textContent = t("task.workspaceDetection.codexUnknown");
+  }
+}
+
+export function setRuntimeWorkspaceDetection(prefix: string, message: string): void {
+  const status = document.querySelector<HTMLElement>(`#${prefix}-workspace-detection`);
+  if (!status) return;
+  status.textContent = message;
+  status.hidden = !message;
+  status.closest("form")?.querySelectorAll<HTMLElement>("[data-workspace-detection-result]").forEach(result => {
+    result.hidden = Boolean(message);
+  });
 }
 
 // The Backend list is derived from the stored selection first, then every
@@ -283,14 +315,15 @@ export function runtimeFieldsHTML(
   <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Provider 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
   <div id="${prefix}-official-fields" class="two runtime-picker${runtimeClass}" ${official ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-wire-model" data-workspace-model="${escapeHTML(savedCodexModel)}" ${official ? "required" : "disabled"}>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
+    <div class="field-help" id="${prefix}-codex-workspace-help" ${codexChoice === workspaceAccount ? "" : "hidden"}><span id="${prefix}-codex-workspace-status" data-workspace-detection-result>${t("task.workspaceDetection.codexUnknown")}</span></div>
   </div>
   <div id="${prefix}-claude-native-fields" class="two runtime-picker${runtimeClass}" ${native ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-claude-native-model" ${native && claudeCatalog?.availability === "ready" ? "required" : "disabled"}>${officialModelOptions(claudeCatalog, selection.wire_model || "default")}</select></label>
-    <div class="field-help" id="${prefix}-claude-native-help"><span id="${prefix}-claude-native-status">${escapeHTML(claudeCatalog?.message || "")}</span> <span>使用当前 Workspace 最近一次检测结果。如需更新，请先在 Workspace 页点击「刷新状态」。</span></div>
+    <div class="field-help" id="${prefix}-claude-native-help"><span id="${prefix}-claude-native-status" data-workspace-detection-result>${escapeHTML(claudeCatalog?.message || "")}</span> <span>${t("task.workspaceDetection.help")}</span></div>
   </div>
   <div id="${prefix}-agy-native-fields" class="two runtime-picker${runtimeClass}" ${agy ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-agy-native-model" data-saved-model="${escapeHTML(savedAgyModel)}" ${savedAgyModel ? "required" : "disabled"}>${agyOfficialModelOptions(undefined, savedAgyModel)}</select></label>
-    <div class="field-help" id="${prefix}-agy-native-help"></div>
+    <div class="field-help" id="${prefix}-agy-native-help"><span id="${prefix}-agy-native-status" data-workspace-detection-result></span> <span id="${prefix}-agy-native-hint">${t("task.workspaceDetection.help")}</span></div>
   </div>
   <div id="${prefix}-codex-stream-settings" class="two runtime-picker${runtimeClass}" ${backend === "codex" ? "" : "hidden"}>
     <label>SSE 无数据超时（秒）<input name="stream_idle_timeout_seconds" type="number" min="30" max="1800" step="1" value="${Math.round(streamIdleTimeoutMS / 1000)}" required></label>
@@ -300,10 +333,11 @@ export function runtimeFieldsHTML(
   ${options.fastMode === "external" ? "" : fastModeFieldHTML(prefix, Boolean(selection.fast_mode), backend, className)}`;
 }
 
-export function setRuntimeBackends(prefix: string, backends: string[]): void {
+export function setRuntimeBackends(prefix: string, backends: string[], preserveSelection = false): void {
   const select = document.querySelector<HTMLSelectElement>(`#${prefix}-backend`);
   if (!select) return;
   const previous = select.value;
+  if (preserveSelection && previous && !backends.includes(previous)) backends = [...backends, previous];
   select.innerHTML = backends.length
     ? backends.map(item => option(item, backendLabel(item), item === previous)).join("")
     : '<option value="">该 Workspace 无可用的 Backend（请先检测）</option>';
@@ -387,6 +421,8 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   if (accountHelp) accountHelp.textContent = runtimeAccountHelp(accountUnavailable);
   officialFields.hidden = !official || accountUnavailable;
   wireSelect.disabled = officialFields.hidden;
+  const codexWorkspaceHelp = document.querySelector<HTMLElement>(`#${prefix}-codex-workspace-help`);
+  if (codexWorkspaceHelp) codexWorkspaceHelp.hidden = accountSelect.value !== workspaceAccount;
   nativeFields.hidden = !native;
   const claudeCatalog = claudeOfficialCatalogs.get(prefix);
   const preserveUnavailable = sourceSelect.dataset.initialOfficial === "true" && claudeCatalog?.availability !== "ready";
@@ -395,7 +431,8 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   nativeSelect.dataset.ready = claudeCatalog?.availability === "ready" ? "true" : "false";
   if (agyFields && agySelect) {
     agyFields.hidden = !agy || accountUnavailable;
-    const help = document.querySelector<HTMLElement>(`#${prefix}-agy-native-help`);
+    const status = document.querySelector<HTMLElement>(`#${prefix}-agy-native-status`);
+    const hint = document.querySelector<HTMLElement>(`#${prefix}-agy-native-hint`);
     const managed = accountSelect.value.startsWith(managedAccountPrefix);
     const ready = agySelect.dataset.ready === "true";
     const saved = agySelect.dataset.savedModel || "";
@@ -406,7 +443,8 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
     } else if (!ready) {
       agySelect.innerHTML = agyOfficialModelOptions(undefined, saved);
     }
-    if (help && !ready) help.textContent = managed ? t("agyAccounts.managedModel") : help.dataset.hostMessage || "";
+    if (status) status.textContent = !ready && managed ? t("agyAccounts.managedModel") : status.dataset.hostMessage || "";
+    if (hint) hint.hidden = managed;
     agySelect.disabled = agyFields.hidden || !(ready || agySelect.dataset.savedModel || managed);
     agySelect.required = !agySelect.disabled;
   }

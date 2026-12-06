@@ -26,7 +26,7 @@ import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
-import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, setAgyOfficialCatalog, setClaudeOfficialCatalog, setRuntimeBackends, syncRuntimeFields} from "./runtime_picker.js";
+import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceStatus, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
@@ -1761,25 +1761,27 @@ function claudeOfficialCatalog(workspace?: Workspace): ClaudeOfficialCatalog {
   };
 }
 
-function syncTaskBackend(): void {
-  const wsID = String((document.querySelector<HTMLSelectElement>("#task-workspace"))?.value || "");
-  const ws = state.workspaces.find(item => item.id === wsID);
-  const options = backendOptionsForWorkspace(ws);
-  setRuntimeBackends("task", options);
-  setClaudeOfficialCatalog("task", claudeOfficialCatalog(ws));
-  setAgyOfficialCatalog("task", ws?.capabilities?.agy);
-  // Create Task always starts at high; a model default must not replace it.
-  syncRuntimeFields("task", state.models, state.codexAccounts, false);
-  syncTaskGitIsolation();
+function syncRuntimeWorkspaceCatalogs(prefix: string, workspace?: Workspace): void {
+  setClaudeOfficialCatalog(prefix, claudeOfficialCatalog(workspace));
+  setAgyOfficialCatalog(prefix, workspace?.capabilities?.agy);
+  setCodexWorkspaceStatus(prefix, workspace?.capabilities?.codex);
 }
 
-function syncTakeoverTaskBackend(): void {
+function syncTaskBackend(preserveSelection = false): void {
+  const wsID = String((document.querySelector<HTMLSelectElement>("#task-workspace"))?.value || "");
+  const ws = state.workspaces.find(item => item.id === wsID);
+  setRuntimeBackends("task", backendOptionsForWorkspace(ws), preserveSelection);
+  syncRuntimeWorkspaceCatalogs("task", ws);
+  // Create Task always starts at high; a model default must not replace it.
+  syncRuntimeFields("task", state.models, state.codexAccounts, false);
+}
+
+function syncTakeoverTaskBackend(preserveSelection = false): void {
   const wsID = String(document.querySelector<HTMLSelectElement>("#takeover-task-workspace")?.value || "");
   const workspace = state.workspaces.find(item => item.id === wsID);
-  setRuntimeBackends("takeover-task", backendOptionsForWorkspace(workspace));
-  setClaudeOfficialCatalog("takeover-task", claudeOfficialCatalog(workspace));
-  setAgyOfficialCatalog("takeover-task", workspace?.capabilities?.agy);
-  syncRuntimeFields("takeover-task", state.models, state.codexAccounts);
+  setRuntimeBackends("takeover-task", backendOptionsForWorkspace(workspace), preserveSelection);
+  syncRuntimeWorkspaceCatalogs("takeover-task", workspace);
+  syncRuntimeFields("takeover-task", state.models, state.codexAccounts, !preserveSelection);
 }
 
 function assertClaudeOfficialReady(prefix: string): void {
@@ -1790,18 +1792,74 @@ function assertClaudeOfficialReady(prefix: string): void {
   throw new Error(help);
 }
 
-async function detectWorkspaceWithHostKeyTrust(id: string): Promise<{workspace: Workspace} | null> {
+async function detectWorkspaceWithHostKeyTrust(id: string, isCurrent = () => true): Promise<{workspace: Workspace} | null> {
   try {
     return await api.detectWorkspace(id);
   } catch (error) {
     const apiError = error as Error & {code?: string};
     if (apiError.code !== "ssh_host_key_unknown") throw error;
+    if (!isCurrent()) return null;
     const {host_key: hostKey} = await api.workspaceHostKey(id);
+    if (!isCurrent()) return null;
     const confirmed = window.confirm(`首次连接 SSH Workspace：${hostKey.endpoint}\n算法：${hostKey.algorithm}\nSHA256 指纹：${hostKey.fingerprint}\n\n请与目标机器或可信渠道提供的指纹核对。确认信任并重新检测？`);
     if (!confirmed) return null;
     await api.trustWorkspaceHostKey(id, hostKey.fingerprint);
     return api.detectWorkspace(id);
   }
+}
+
+function bindRuntimeWorkspaceDetection(
+  prefix: string,
+  refresh: (preserveSelection: boolean) => void,
+  fixedWorkspaceID?: () => string | undefined,
+): void {
+  const account = document.querySelector<HTMLSelectElement>(`#${prefix}-account`);
+  const dialog = account?.closest("dialog");
+  const workspace = document.querySelector<HTMLSelectElement>(`#${prefix}-workspace`);
+  if (!account || !dialog) return;
+  const workspaceID = () => fixedWorkspaceID ? fixedWorkspaceID() : workspace?.value;
+  const triggers = new Set([`${prefix}-backend`, `${prefix}-model-source`, account.id, workspace?.id, "task-project"]);
+  let version = 0;
+  dialog.addEventListener("close", () => {
+    version++;
+    if (dialog.isConnected) setRuntimeWorkspaceDetection(prefix, "");
+  });
+  // The dialog sees the change after the field handlers have synchronized the
+  // effective account and model source.
+  dialog.addEventListener("change", async event => {
+    const field = event.target;
+    if (field instanceof HTMLInputElement && field.name === "inherit_main") {
+      version++;
+      setRuntimeWorkspaceDetection(prefix, "");
+      return;
+    }
+    if (!(field instanceof HTMLSelectElement) || !triggers.has(field.id) || !dialog.open) return;
+    const requestVersion = ++version;
+    const id = workspaceID();
+    const source = runtimeWorkspaceLoginSource(prefix);
+    if (!id || !source) {
+      setRuntimeWorkspaceDetection(prefix, "");
+      return;
+    }
+    const isCurrent = () => requestVersion === version && dialog.isConnected && dialog.open &&
+      workspaceID() === id && runtimeWorkspaceLoginSource(prefix) === source;
+    setRuntimeWorkspaceDetection(prefix, t("task.workspaceDetection.pending"));
+    try {
+      const result = await detectWorkspaceWithHostKeyTrust(id, isCurrent);
+      if (!isCurrent()) return;
+      if (result) {
+        state.workspaces = state.workspaces.map(item => item.id === id ? result.workspace : item);
+        // Keep the active picker visible even if its CLI probe is unavailable.
+        refresh(true);
+      }
+      setRuntimeWorkspaceDetection(prefix, "");
+    } catch (error) {
+      if (!isCurrent()) return;
+      setRuntimeWorkspaceDetection(prefix, error instanceof Error && error.message
+        ? t("task.workspaceDetection.failedReason", {reason: error.message})
+        : t("task.workspaceDetection.failed"));
+    }
+  });
 }
 
 function syncWorkspaceTakeoverFields(): void {
@@ -1872,7 +1930,7 @@ function syncTaskGitIsolation(): void {
   if (!useWorktree) worktreeDir.value = "";
 }
 
-function syncTaskWorkspaces(): void {
+function syncTaskWorkspaces(preserveSelection = false): void {
   const projectID = String((document.querySelector("#task-project") as HTMLSelectElement)?.value || "");
   const wsSelect = document.querySelector<HTMLSelectElement>("#task-workspace");
   if (!wsSelect) return;
@@ -1889,7 +1947,8 @@ function syncTaskWorkspaces(): void {
   const worktreeDir = document.querySelector<HTMLInputElement>("#task-worktree-dir");
   if (worktreeDir) worktreeDir.value = "";
   syncTaskSkills();
-  syncTaskBackend();
+  syncTaskBackend(preserveSelection && Boolean(wsSelect.value));
+  syncTaskGitIsolation();
 }
 
 let taskSkillsDirty = false;
@@ -3930,7 +3989,7 @@ async function selectTaskAgent(agentID: string): Promise<void> {
   requestConversationBottom();
 }
 
-function syncAgentConfigFields(): void {
+function syncAgentConfigFields(preserveSelection = false): void {
   const inherited = Boolean(document.querySelector<HTMLInputElement>('[name="inherit_main"]')?.checked);
   document.querySelectorAll<HTMLElement>(".agent-runtime-fields").forEach(element => {
     element.classList.toggle("disabled", inherited);
@@ -3943,9 +4002,8 @@ function syncAgentConfigFields(): void {
     const agent = state.selectedTask?.agents.find(item => item.agent_id === state.selectedTaskAgent);
     const agy = workspace?.capabilities?.agy;
     const backends = runtimeBackendChoices(state.models, state.codexAccounts, agent, agy?.status === "ready" || hasManagedAgyForWorkspace(workspace));
-    setRuntimeBackends("agent-config", [...new Set([...backends, ...backendOptionsForWorkspace(workspace)])]);
-    setAgyOfficialCatalog("agent-config", agy);
-    setClaudeOfficialCatalog("agent-config", claudeOfficialCatalog(workspace));
+    setRuntimeBackends("agent-config", [...new Set([...backends, ...backendOptionsForWorkspace(workspace)])], preserveSelection);
+    syncRuntimeWorkspaceCatalogs("agent-config", workspace);
     syncRuntimeFields("agent-config", state.models, state.codexAccounts, false);
   }
 }
@@ -7993,11 +8051,14 @@ function bindCommon(): void {
 		},
   });
   bindRuntimeFields("task", state.models, state.codexAccounts, syncTaskGitIsolation, true);
-  bindRuntimeFields("takeover-task", state.models, state.codexAccounts, syncTakeoverTaskBackend);
+  bindRuntimeFields("takeover-task", state.models, state.codexAccounts, () => syncTakeoverTaskBackend());
   bindRuntimeFields("agent-config", state.models, state.codexAccounts, () => {
     syncAgentConfigFields();
     syncAgentFoldCounts();
   }, true);
+  bindRuntimeWorkspaceDetection("task", syncTaskBackend);
+  bindRuntimeWorkspaceDetection("takeover-task", syncTakeoverTaskBackend);
+  bindRuntimeWorkspaceDetection("agent-config", syncAgentConfigFields, () => state.selectedTask?.task.workspace_id);
   document.querySelectorAll<HTMLElement>("[data-pet-settings]").forEach(button => button.addEventListener("click", () => {
     window.dispatchEvent(new CustomEvent("aha:pet-settings"));
   }));
@@ -8378,7 +8439,9 @@ function bindCommon(): void {
   document.querySelector<HTMLButtonElement>("#save-model-edit")?.addEventListener("click", event => {
     saveModelFromDialog(event.currentTarget as HTMLButtonElement);
   });
-  document.querySelector("#task-project")?.addEventListener("change", syncTaskWorkspaces);
+  document.querySelector("#task-project")?.addEventListener("change", () => {
+    syncTaskWorkspaces(Boolean(runtimeWorkspaceLoginSource("task")));
+  });
   // Both Agent dialogs render the skill picker. The search input filters the
   // already-rendered options in place so a search never drops checkbox state.
   bindTaskSkillSearch(document.querySelector<HTMLElement>("#task-dialog"));
@@ -8395,9 +8458,12 @@ function bindCommon(): void {
   document.querySelector("#task-workspace")?.addEventListener("change", () => {
     const worktreeDir = document.querySelector<HTMLInputElement>("#task-worktree-dir");
     if (worktreeDir) worktreeDir.value = "";
-    syncTaskBackend();
+    syncTaskBackend(Boolean(runtimeWorkspaceLoginSource("task")));
+    syncTaskGitIsolation();
   });
-  document.querySelector("#takeover-task-workspace")?.addEventListener("change", syncTakeoverTaskBackend);
+  document.querySelector("#takeover-task-workspace")?.addEventListener("change", () => {
+    syncTakeoverTaskBackend(Boolean(runtimeWorkspaceLoginSource("takeover-task")));
+  });
   document.querySelector("#takeover-task")?.addEventListener("click", () => {
     syncTakeoverTaskBackend();
     document.querySelector<HTMLDialogElement>("#task-takeover-dialog")?.showModal();
@@ -8474,7 +8540,7 @@ function bindCommon(): void {
     await selectTaskAgent(event.currentTarget.value);
     render();
   });
-  document.querySelector<HTMLInputElement>('[name="inherit_main"]')?.addEventListener("change", syncAgentConfigFields);
+  document.querySelector<HTMLInputElement>('[name="inherit_main"]')?.addEventListener("change", () => syncAgentConfigFields());
   // Esc closes a native dialog without going through [data-close]; it must ask
   // the same question when there are unsaved edits.
   document.querySelector<HTMLDialogElement>("#agent-config-dialog")?.addEventListener("cancel", event => {
