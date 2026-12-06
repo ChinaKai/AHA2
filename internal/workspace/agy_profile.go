@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"path"
 	"strconv"
 	"strings"
@@ -75,6 +76,13 @@ func PrepareAgyProfile(ctx context.Context, runner Runner, sessionID string, cre
 		command.Env = map[string]string{"AHA2_AGY_PROFILE_PARENT": parent, "AHA2_AGY_PROFILE_DIR": dir, "AHA2_AGY_PROFILE_DATA": dataDir}
 	}
 	if result, err := runner.Run(ctx, command, nil); err != nil || result.ExitCode != 0 {
+		if windows {
+			// This command runs before the credential is passed to the file writer.
+			if err != nil {
+				return AgyProfile{}, fmt.Errorf("%w: set up Windows directories: %w", ErrAgyProfilePrepare, err)
+			}
+			return AgyProfile{}, fmt.Errorf("%w: set up Windows directories: %s", ErrAgyProfilePrepare, remoteCommandDetail(result))
+		}
 		return AgyProfile{}, ErrAgyProfilePrepare
 	}
 	if err := writeRemoteTextFileAtomic(ctx, runner, profile.token, credential, true); err != nil {
@@ -96,15 +104,17 @@ done`
 const agyProfileEnsureWindows = `
 $ErrorActionPreference = 'Stop'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = New-Object Security.AccessControl.DirectorySecurity
-$acl.SetAccessRuleProtection($true, $false)
 $rule = [Security.AccessControl.FileSystemAccessRule]::new(
     $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-$acl.SetAccessRule($rule)
 foreach ($dir in @($env:AHA2_AGY_PROFILE_PARENT, $env:AHA2_AGY_PROFILE_DIR, $env:AHA2_AGY_PROFILE_DATA)) {
     [IO.Directory]::CreateDirectory($dir) | Out-Null
     if ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }
-    Set-Acl -LiteralPath $dir -AclObject $acl
+    # Directory.SetAccessControl persists only modified sections. Build a fresh
+    # descriptor for each path and change only the DACL to avoid SeSecurityPrivilege.
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetAccessRule($rule)
+    [IO.Directory]::SetAccessControl($dir, $acl)
 }`
 
 func agyProfilePOSIXCommand(script string, args ...string) Command {
