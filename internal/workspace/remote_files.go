@@ -124,8 +124,28 @@ func WriteRemoteTextFile(ctx context.Context, runner Runner, target, content str
 	return nil
 }
 
+// Only a definite FileNotFoundException or DirectoryNotFoundException is
+// treated as "already absent" (exit 0). Real deletion failures (such as a
+// sharing violation, permission error, directory target, or invalid reparse
+// point) exit 1 with the exception message on stderr so callers never mistake
+// a failed cleanup for success.
 const windowsRemoveFileScript = `$Target = __AHA2_TARGET__
-Remove-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue`
+try {
+  $attributes = [IO.File]::GetAttributes($Target)
+  if (($attributes -band [IO.FileAttributes]::ReadOnly) -and -not ($attributes -band [IO.FileAttributes]::Directory) -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    $next = [int]($attributes) -band (-bnot [int]([IO.FileAttributes]::ReadOnly))
+    if ($next -eq 0) { $next = [int]([IO.FileAttributes]::Normal) }
+    [IO.File]::SetAttributes($Target, [IO.FileAttributes]$next)
+  }
+  [IO.File]::Delete($Target)
+} catch [System.IO.FileNotFoundException] {
+  exit 0
+} catch [System.IO.DirectoryNotFoundException] {
+  exit 0
+} catch {
+  [Console]::Error.Write($_.Exception.Message)
+  exit 1
+}`
 
 // RemoveRemoteFile deletes one file on the execution host. It is used for
 // short-lived generated configuration that may carry credentials, so removal

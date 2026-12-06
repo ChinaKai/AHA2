@@ -114,3 +114,82 @@ func TestWindowsAtomicWriteScriptRemovesStaleTemp(t *testing.T) {
 		t.Fatalf("stale temp file still exists: %v", err)
 	}
 }
+
+func TestWindowsRemoveFileScriptSemantics(t *testing.T) {
+	dir := t.TempDir()
+
+	existing := filepath.Join(dir, "antigravity-oauth-token")
+	if err := os.WriteFile(existing, []byte("token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runPowerShellScript(t, windowsScript(windowsRemoveFileScript, existing), ""); code != 0 {
+		t.Fatalf("existing file: code=%d stderr=%q, want 0", code, stderr)
+	}
+	if _, err := os.Stat(existing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("existing file still present: %v", err)
+	}
+
+	readOnly := filepath.Join(dir, "readonly.txt")
+	if err := os.WriteFile(readOnly, []byte("readonly"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readOnly, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o600) })
+	if code, _, stderr := runPowerShellScript(t, windowsScript(windowsRemoveFileScript, readOnly), ""); code != 0 {
+		t.Fatalf("read-only file: code=%d stderr=%q, want 0", code, stderr)
+	}
+	if _, err := os.Stat(readOnly); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only file still present: %v", err)
+	}
+
+	missing := filepath.Join(dir, "antigravity-oauth-token.tmp")
+	if code, _, stderr := runPowerShellScript(t, windowsScript(windowsRemoveFileScript, missing), ""); code != 0 {
+		t.Fatalf("missing file: code=%d stderr=%q, want 0", code, stderr)
+	}
+
+	missingParent := filepath.Join(dir, "missing-dir", "antigravity-oauth-token")
+	if code, _, stderr := runPowerShellScript(t, windowsScript(windowsRemoveFileScript, missingParent), ""); code != 0 {
+		t.Fatalf("missing parent: code=%d stderr=%q, want 0", code, stderr)
+	}
+
+	directory := filepath.Join(dir, "a-directory")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runPowerShellScript(t, windowsScript(windowsRemoveFileScript, directory), ""); code == 0 || strings.TrimSpace(stderr) == "" {
+		t.Fatalf("directory remove: code=%d stderr=%q, want non-zero with an error message", code, stderr)
+	}
+	if _, err := os.Stat(directory); err != nil {
+		t.Fatalf("directory was removed unexpectedly: %v", err)
+	}
+
+	locked := filepath.Join(dir, "locked.txt")
+	if err := os.WriteFile(locked, []byte("locked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pathPtr, err := syscall.UTF16PtrFromString(locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(
+		pathPtr,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0, // share mode 0: reject every other opener including delete
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	if code, _, stderr := runPowerShellScript(t, windowsScript(windowsRemoveFileScript, locked), ""); code == 0 || strings.TrimSpace(stderr) == "" {
+		t.Fatalf("locked file: code=%d stderr=%q, want non-zero with an error message", code, stderr)
+	}
+	if _, err := os.Stat(locked); err != nil {
+		t.Fatalf("locked file stat failed: %v", err)
+	}
+}
