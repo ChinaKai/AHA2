@@ -4443,6 +4443,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateVaultHelped(ctx); err != nil {
 		return fmt.Errorf("apply schema v179 vault helped counts: %w", err)
 	}
+	if err := s.migrateClaudeAccounts(ctx); err != nil {
+		return fmt.Errorf("apply schema v180 Claude accounts: %w", err)
+	}
 	return nil
 }
 

@@ -117,6 +117,7 @@ type taskTakeoverPayload struct {
 	WireModel           string `json:"wire_model"`
 	CodexAccountID      string `json:"codex_account_id"`
 	AgyAccountID        string `json:"agy_account_id"`
+	ClaudeAccountID     string `json:"claude_account_id"`
 	AccountMode         string `json:"account_mode"`
 	ReasoningEffort     string `json:"reasoning_effort"`
 	StreamIdleTimeoutMS *int   `json:"stream_idle_timeout_ms"`
@@ -208,7 +209,7 @@ func (s *Server) takeoverTask(writer http.ResponseWriter, request *http.Request)
 	created, err := s.app.CreateTask(request.Context(), app.CreateTaskInput{
 		ProjectID: source.Task.ProjectID, WorkspaceID: workspace.ID, Title: title, Request: goal,
 		Isolation: "inplace", Backend: payload.Backend, ModelSource: payload.ModelSource,
-		ModelID: payload.ModelID, WireModel: payload.WireModel, CodexAccountID: payload.CodexAccountID, AgyAccountID: payload.AgyAccountID, AccountMode: payload.AccountMode,
+		ModelID: payload.ModelID, WireModel: payload.WireModel, CodexAccountID: payload.CodexAccountID, AgyAccountID: payload.AgyAccountID, ClaudeAccountID: payload.ClaudeAccountID, AccountMode: payload.AccountMode,
 		ReasoningEffort:     payload.ReasoningEffort,
 		StreamIdleTimeoutMS: payload.StreamIdleTimeoutMS, StreamMaxRetries: payload.StreamMaxRetries,
 		Filesystem: filesystem, Approval: approval,

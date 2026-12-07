@@ -1087,6 +1087,7 @@ func (s *Store) FinishTurn(ctx context.Context, item domain.Turn, from domain.Tu
 const runtimeAccountIdentityChangedSQL = `(frozen.account_mode<>configured.account_mode
 	OR frozen.codex_account_id<>configured.codex_account_id
 	OR frozen.agy_account_id<>configured.agy_account_id
+ OR frozen.claude_account_id<>configured.claude_account_id
 	OR (frozen.account_mode<>'' AND frozen.backend<>configured.backend))`
 
 func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session *domain.BackendSession, supersede bool) error {
@@ -1217,15 +1218,15 @@ func (s *Store) UpsertBackendSession(ctx context.Context, item domain.BackendSes
 
 func upsertBackendSession(ctx context.Context, exec sqlExecer, item domain.BackendSession, preserveClosed bool) error {
 	_, err := exec.ExecContext(ctx, `
-		INSERT INTO backend_sessions(id,task_id,agent_id,workspace_id,backend,model_id,env_group_revision,codex_account_id,agy_account_id,identity_context,provider_session_id,status,context_usage_json,created_at,last_used_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO backend_sessions(id,task_id,agent_id,workspace_id,backend,model_id,env_group_revision,codex_account_id,agy_account_id,claude_account_id,identity_context,provider_session_id,status,context_usage_json,created_at,last_used_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET model_id=excluded.model_id,env_group_revision=excluded.env_group_revision,
-			codex_account_id=excluded.codex_account_id,agy_account_id=excluded.agy_account_id,identity_context=excluded.identity_context,
+			codex_account_id=excluded.codex_account_id,agy_account_id=excluded.agy_account_id,claude_account_id=excluded.claude_account_id,identity_context=excluded.identity_context,
 			provider_session_id=excluded.provider_session_id,
 			status=CASE WHEN ? AND backend_sessions.status<>'active' THEN backend_sessions.status ELSE excluded.status END,
 			context_usage_json=excluded.context_usage_json,last_used_at=excluded.last_used_at`,
 		item.ID, item.TaskID, item.AgentID, item.WorkspaceID, item.Backend, item.ModelID, item.EnvGroupRevision,
-		item.CodexAccountID, item.AgyAccountID, item.IdentityContext, item.ProviderSession, item.Status, item.ContextUsageJSON, timeString(item.CreatedAt), timeString(item.LastUsedAt), preserveClosed,
+		item.CodexAccountID, item.AgyAccountID, item.ClaudeAccountID, item.IdentityContext, item.ProviderSession, item.Status, item.ContextUsageJSON, timeString(item.CreatedAt), timeString(item.LastUsedAt), preserveClosed,
 	)
 	return err
 }
@@ -1244,14 +1245,14 @@ func (s *Store) ReusableDSHBackendSession(ctx context.Context, taskID, agentID, 
 	))
 }
 
-const backendSessionColumns = `id,task_id,agent_id,workspace_id,backend,model_id,env_group_revision,codex_account_id,agy_account_id,identity_context,provider_session_id,status,context_usage_json,created_at,last_used_at`
+const backendSessionColumns = `id,task_id,agent_id,workspace_id,backend,model_id,env_group_revision,codex_account_id,agy_account_id,claude_account_id,identity_context,provider_session_id,status,context_usage_json,created_at,last_used_at`
 
 func scanBackendSession(scanner interface{ Scan(...any) error }) (domain.BackendSession, error) {
 	var item domain.BackendSession
 	var createdAt, lastUsedAt string
 	err := scanner.Scan(
 		&item.ID, &item.TaskID, &item.AgentID, &item.WorkspaceID, &item.Backend, &item.ModelID,
-		&item.EnvGroupRevision, &item.CodexAccountID, &item.AgyAccountID, &item.IdentityContext, &item.ProviderSession, &item.Status, &item.ContextUsageJSON,
+		&item.EnvGroupRevision, &item.CodexAccountID, &item.AgyAccountID, &item.ClaudeAccountID, &item.IdentityContext, &item.ProviderSession, &item.Status, &item.ContextUsageJSON,
 		&createdAt, &lastUsedAt,
 	)
 	item.CreatedAt, item.LastUsedAt = parseTime(createdAt), parseTime(lastUsedAt)
@@ -1259,17 +1260,17 @@ func scanBackendSession(scanner interface{ Scan(...any) error }) (domain.Backend
 }
 
 func (s *Store) ReusableBackendSession(ctx context.Context, taskID, agentID, workspaceID, backend, modelID string, envRevision int, codexAccountID, identityContext string) (domain.BackendSession, error) {
-	return s.ReusableBackendSessionForAccounts(ctx, taskID, agentID, workspaceID, backend, modelID, envRevision, codexAccountID, "", identityContext)
+	return s.ReusableBackendSessionForAccounts(ctx, taskID, agentID, workspaceID, backend, modelID, envRevision, codexAccountID, "", "", identityContext)
 }
 
-func (s *Store) ReusableBackendSessionForAccounts(ctx context.Context, taskID, agentID, workspaceID, backend, modelID string, envRevision int, codexAccountID, agyAccountID, identityContext string) (domain.BackendSession, error) {
+func (s *Store) ReusableBackendSessionForAccounts(ctx context.Context, taskID, agentID, workspaceID, backend, modelID string, envRevision int, codexAccountID, agyAccountID, claudeAccountID, identityContext string) (domain.BackendSession, error) {
 	return scanBackendSession(s.db.QueryRowContext(ctx, `
 		SELECT `+backendSessionColumns+`
 		FROM backend_sessions
-		WHERE task_id=? AND agent_id=? AND workspace_id=? AND backend=? AND model_id=? AND env_group_revision=? AND codex_account_id=? AND agy_account_id=? AND identity_context=?
+		WHERE task_id=? AND agent_id=? AND workspace_id=? AND backend=? AND model_id=? AND env_group_revision=? AND codex_account_id=? AND agy_account_id=? AND claude_account_id=? AND identity_context=?
 		  AND status='active'
 		ORDER BY last_used_at DESC LIMIT 1`,
-		taskID, agentID, workspaceID, backend, modelID, envRevision, codexAccountID, agyAccountID, identityContext,
+		taskID, agentID, workspaceID, backend, modelID, envRevision, codexAccountID, agyAccountID, claudeAccountID, identityContext,
 	))
 }
 

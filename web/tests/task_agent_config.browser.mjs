@@ -102,7 +102,9 @@ const accountsUnavailable = sessionStorage.getItem("fixture.managedAccountsUnava
 const agy = sessionStorage.getItem("fixture.agyUnavailable")
   ? {status: "execution_failed", error: "Workspace 主机上的 agy 登录已失效，请刷新。"}
   : {status: "ready", version: "1.5.20", current_model_id: "current-id", model_ids: ["current-id", "selected-id"]};
-const claude = {status: "ready", auth_status: "logged_in", models: [{wire_model: "default", display_name: "Claude default"}]};
+const claude = sessionStorage.getItem("fixture.claudeHostLoggedOut")
+  ? {status: "ready", version: "2.1.337", auth_status: "not_logged_in"}
+  : {status: "ready", auth_status: "logged_in", models: [{wire_model: "default", display_name: "Claude default"}]};
 const codex = {status: "ready", auth_status: "logged_in"};
 const WORKSPACE = {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex, agy, claude}};
 const SECOND_WORKSPACE = {...WORKSPACE, id: "workspace-2", name: "WS Two", root_path: "/tmp/ws-two",
@@ -157,6 +159,9 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/providers") return json({providers: [{id: "provider-1", name: "Provider", auth_style: "none"}]});
   if (path === "/api/v1/env-groups") return json({env_groups: [{id: "env-1", name: "Env", provider_id: "provider-1", backend: "stub", revision: 1, environment: {}, secret_refs: {}}]});
   if (path === "/api/v1/codex-accounts") return json({accounts: [{id: "codex-1", label: "Managed Codex", status: accountsUnavailable ? "disabled" : "ready", credential_configured: true, available_models: [{wire_model: "managed-model", display_name: "Managed model"}]}]});
+  if (path === "/api/v1/claude-accounts") return json({accounts: [{
+    id: "claude-1", label: "Managed Claude", status: "ready", credential_configured: true,
+  }]});
   if (path === "/api/v1/agy-accounts") return json({accounts: sessionStorage.getItem("fixture.noAgyAccounts") ? [] : [{id: "agy-1", label: "Managed agy", email: "user@example.test", credential_configured: !accountsUnavailable}]});
   if (path.includes("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   if (path === "/api/v1/tasks/t-active" && method === "GET") return json(detail());
@@ -424,7 +429,7 @@ try {
   });
   await assertCachedClaude("task");
   assert.equal(await claudeModel.locator('option[value="sonnet-detected"]').textContent(), "Detected Sonnet");
-  assert.deepEqual(await accountOptions("task"), ["workspace"]);
+  assert.deepEqual(await accountOptions("task"), ["workspace", "managed:claude-1"]);
   assert.equal(await page.locator("#task-account-field a").count(), 0);
 
   // A deferred response exercises a rapid switch away from a Workspace and back.
@@ -833,6 +838,27 @@ try {
   assert.equal(managedTakeover.account_mode, "managed");
   assert.equal(managedTakeover.codex_account_id, "codex-1");
   assert.equal(managedTakeover.wire_model, "managed-model");
+
+  await page.evaluate(() => {
+    sessionStorage.removeItem("fixture.readOnly");
+    sessionStorage.setItem("fixture.claudeHostLoggedOut", "true");
+    sessionStorage.setItem("fixture.agent", JSON.stringify({
+      backend: "claude", model_source: "claude_native", account_mode: "managed",
+      claude_account_id: "claude-1", wire_model: "sonnet",
+    }));
+  });
+  await page.reload({waitUntil: "networkidle"});
+  if (await card.isVisible()) await card.click();
+  await openDialog();
+  const managedClaudeSelect = page.locator("#agent-config-account");
+  assert.equal(await managedClaudeSelect.inputValue(), "managed:claude-1");
+  assert.match(await managedClaudeSelect.locator("option:checked").textContent(), /Managed Claude/);
+  assert.equal(await page.locator("#agent-config-claude-native-model").isEnabled(), true);
+  await page.locator("#agent-config-form button.primary").click();
+  await page.waitForFunction(() => window.__patches.length === 2);
+  assert.equal((await patches()).at(-1).body.claude_account_id, "claude-1");
+  assert.equal((await patches()).at(-1).body.account_mode, "managed");
+  assert.equal((await patches()).at(-1).body.wire_model, "sonnet");
 
   assert.deepEqual(errors, [], "the Agent config dialog threw while being driven");
   console.log("Verified runtime Workspace detection, model refresh, stale responses, SSH trust, and manual refresh in Chromium");

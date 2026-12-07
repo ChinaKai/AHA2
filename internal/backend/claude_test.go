@@ -745,3 +745,43 @@ func TestClaudeMCPConfigKeepsBearerTokenInEnvironment(t *testing.T) {
 		t.Fatalf("empty MCP list produced %q", got)
 	}
 }
+
+func TestManagedClaudeUsesNativeBinaryAndRedactsOAuthOutput(t *testing.T) {
+	runner := &managedClaudeTestRunner{}
+	request := Request{
+		Runner: runner, ProviderSessionID: "previous", ClaudeConfigDir: "/isolated/session",
+		ClaudeManagedAccount: true, Environment: map[string]string{
+			"CLAUDE_CONFIG_DIR": "/isolated/session", "CLAUDE_CODE_OAUTH_TOKEN": "fixture-conflict",
+			"ANTHROPIC_API_KEY": "fixture-conflict", "ANTHROPIC_BASE_URL": "https://fixture.invalid",
+		},
+	}
+	var events []Event
+	result, err := (Claude{Binary: "configured-claude"}).Execute(t.Context(), request, func(event Event) {
+		events = append(events, event)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runner.command.Executable != "/usr/bin/claude" || !strings.Contains(strings.Join(runner.command.Args, " "), "--resume previous") {
+		t.Fatal("the managed Turn did not resume using the resolved native binary")
+	}
+	if runner.command.Env["CLAUDE_CONFIG_DIR"] != "/isolated/session" || runner.command.Env["CLAUDE_CODE_OAUTH_TOKEN"] != "" ||
+		runner.command.Env["ANTHROPIC_API_KEY"] != "" || runner.command.Env["ANTHROPIC_BASE_URL"] != "" {
+		t.Fatal("the adapter did not use the isolated credential source")
+	}
+	if strings.Contains(result.Reply, "fixture-private") || strings.Contains(fmt.Sprint(events), "fixture-private") ||
+		!strings.Contains(result.Reply, "[redacted]") {
+		t.Fatal("managed OAuth output was not redacted")
+	}
+}
+
+type managedClaudeTestRunner struct{ command workspace.Command }
+
+func (r *managedClaudeTestRunner) Run(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	if onLine == nil {
+		return workspace.Result{Stdout: "/usr/bin/claude\n"}, nil
+	}
+	r.command = command
+	onLine(`{"type":"result","subtype":"success","result":"{\"accessToken\":\"fixture-private-access\",\"refreshToken\":\"fixture-private-refresh\"}","session_id":"previous"}`)
+	return workspace.Result{}, nil
+}

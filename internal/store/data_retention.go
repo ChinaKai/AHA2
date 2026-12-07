@@ -59,7 +59,7 @@ var databaseCatalog = []databaseCategoryDef{
 		"project_knowledge_bindings", "knowledge_bindings", "knowledge_global_bindings", "skills", "prompt_template_overrides",
 	}},
 	{"H", "settings", domain.DatabaseSafetyKeep, "", []string{
-		"models", "providers", "env_groups", "codex_accounts", "agy_accounts", "agy_local_usage", "backend_settings", "agent_api_settings",
+		"models", "providers", "env_groups", "codex_accounts", "agy_accounts", "claude_accounts", "agy_local_usage", "backend_settings", "agent_api_settings",
 		"general_settings", "security_settings", "network_settings", "proxy_settings", "mcp_servers",
 		"data_retention_settings", "knowledge_vault_settings", "vault_skill_preferences",
 	}},

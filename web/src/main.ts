@@ -63,6 +63,7 @@ import type {
   AuthStatus,
   CodexAccount,
   AgyAccount,
+  ClaudeAccount,
   AgyLocalLogin,
   ChannelContact,
   ChannelDestination,
@@ -122,7 +123,7 @@ type View = "projects" | "channels" | "models" | "resources" | "tasks" | "knowle
 // and ResourceKey is derived from it, so a new key can never exist in one place
 // and be missing from the state map (which used to crash the Resources render).
 const RESOURCE_KEYS = [
-  "projects", "workspaces", "tasks", "system", "providers", "models", "env", "accounts", "agy-accounts", "skills",
+  "projects", "workspaces", "tasks", "system", "providers", "models", "env", "accounts", "agy-accounts", "claude-accounts", "skills",
   "channels", "hardware", "browser", "mail-accounts", "mail-templates", "mail-messages",
   "knowledge", "proxy", "advanced", "sync", "prompts", "mcp", "data",
 ] as const;
@@ -174,6 +175,7 @@ interface State extends ModelHealthState {
   envGroups: EnvGroup[];
   codexAccounts: CodexAccount[];
   agyAccounts: AgyAccount[];
+  claudeAccounts: ClaudeAccount[];
   agyLocalLogin: AgyLocalLogin | null;
   models: Model[];
   modelPage: number;
@@ -280,6 +282,7 @@ function lazyPageState<T>(page: LazyPage<T>): string {
     : chunkLoadingHTML(t("chunk.loading"));
 }
 
+const claudeAccountsPage = createLazyPage("claude-accounts", () => import("./claude_accounts.js"), {onChange: () => render()});
 const modelAddPage = createLazyPage("model-add", () => import("./model_add_dialog.js"));
 const projectListPage = createLazyPage("project-list", () => import("./project_list.js"), {onChange: () => render()});
 // The workbench overview (desk, last 7 days) and records renderers load with
@@ -742,6 +745,7 @@ const state: State = {
   envGroups: [],
   codexAccounts: [],
   agyAccounts: [],
+  claudeAccounts: [],
   agyLocalLogin: null,
   models: [],
   modelPage: 1,
@@ -1444,9 +1448,9 @@ function mergeByID<T extends {id: string}>(current: T[], incoming: T[]): T[] {
 function resourcesForView(view: View): ResourceKey[] {
   switch (view) {
     case "projects": return ["projects", "workspaces", "tasks"];
-    case "tasks": return ["projects", "workspaces", "tasks", "models", "accounts", "agy-accounts", "skills"];
+    case "tasks": return ["projects", "workspaces", "tasks", "models", "accounts", "agy-accounts", "claude-accounts", "skills"];
     case "channels": return ["channels", "projects", "workspaces", "models", "accounts", "knowledge"];
-    case "models": return ["providers", "models", "env", "accounts", "agy-accounts"];
+    case "models": return ["providers", "models", "env", "accounts", "agy-accounts", "claude-accounts"];
     case "resources": return ["hardware", "browser", "mail-accounts", "mail-templates", "mail-messages"];
     case "knowledge": return ["projects", "workspaces", "knowledge"];
     case "prompts": return ["prompts"];
@@ -1722,6 +1726,9 @@ function backendOptionsForWorkspace(ws?: Workspace): string[] {
     hasCodexAccount: state.codexAccounts.length > 0,
   });
   if (hasManagedAgyForWorkspace(ws) && !options.includes("agy")) options.push("agy");
+  if (ws && ws.capabilities?.claude?.status !== "not_installed" &&
+      state.claudeAccounts.some(account => account.credential_configured && account.status === "ready") &&
+      !options.includes("claude")) options.push("claude");
   return options;
 }
 
@@ -3110,6 +3117,9 @@ async function ensureViewData(view: View, force = false): Promise<void> {
     }));
     jobs.push(loadResource("accounts", force, async () => { state.codexAccounts = (await api.codexAccounts()).accounts || []; }));
   }
+  if (view === "models" || view === "tasks") jobs.push(loadResource("claude-accounts", force, async () => {
+    state.claudeAccounts = (await api.claudeAccounts()).accounts || [];
+  }));
   if (view === "models" || view === "tasks") jobs.push(loadResource("agy-accounts", force, async () => {
     const result = await loadAgyAccounts();
     state.agyAccounts = result.accounts;
@@ -4741,6 +4751,7 @@ function modelsView(): string {
       <div class="provider-sidebar">
         ${renderCodexAccounts(codexPage.items, paginationHTML("codex-accounts", codexPage))}
         ${renderAgyAccounts(state.agyAccounts, state.agyLocalLogin)}
+        ${claudeAccountsPage.loaded()?.renderClaudeAccounts(state.claudeAccounts) ?? lazyPageState(claudeAccountsPage)}
         <section class="panel"><div class="panel-head"><strong>${t("models.providers")}</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
       </div>
       <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"></div><div id="model-results">${modelResultsHTML()}</div></section>
@@ -5952,6 +5963,7 @@ function taskDialog(): string {
     models: state.models,
     accounts: state.codexAccounts,
     agyAccounts: state.agyAccounts,
+    claudeAccounts: state.claudeAccounts,
     skills: state.skills,
     mcpServers: state.mcpServers,
     projectID,
@@ -6087,7 +6099,7 @@ function taskTakeoverDialog(detail: TaskDetail): string {
   const workspaces = state.workspaces.filter(item => item.project_id === detail.task.project_id && !item.read_only && Boolean(item.root_path));
   const hardware = detail.hardware || [];
   const groups = hardware.map(group => `<fieldset class="takeover-hardware" data-hardware-id="${escapeHTML(group.id)}"><legend>${escapeHTML(group.description || group.id)}</legend><input type="hidden" data-field="id" value="${escapeHTML(group.id)}"><input type="hidden" data-field="description" value="${escapeHTML(group.description || "")}"><input type="hidden" data-field="mode" value="${escapeHTML(group.mode)}"><div class="two"><label>本机串口<input data-field="serial-device" placeholder="${escapeHTML(group.serial?.device || "无需串口")}" ${group.serial?.device ? "required" : ""}></label><label>Baudrate<input data-field="serial-baudrate" type="number" value="${Number(group.serial?.baudrate || 115200)}"></label></div>${group.network?.protocol === "adb" && group.network?.adb_connection === "usb" ? `<label>本机 USB 设备序列号<input data-field="network-adb-serial" placeholder="${escapeHTML(group.network?.adb_serial || "")}" required></label><input type="hidden" data-field="network-adb-connection" value="usb">` : `<div class="two"><label>本机网络地址<input data-field="network-host" placeholder="${escapeHTML(group.network?.host || "无需网络")}" ${group.network?.host ? "required" : ""}></label><label>端口<input data-field="network-port" type="number" value="${Number(group.network?.port || 22)}"></label></div><input type="hidden" data-field="network-adb-connection" value="${group.network?.protocol === "adb" ? (group.network?.adb_connection === "tcp" ? "tcp" : "wireless") : ""}">`}<input type="hidden" data-field="network-protocol" value="${escapeHTML(group.network?.protocol || "raw")}"><input type="hidden" data-field="network-ssh-auth" value="${escapeHTML(group.network?.ssh_auth || "auto")}"><label>用户名<input data-field="username" value="${escapeHTML(group.username || "")}"></label>${group.password_configured ? `<label class="reuse-remote-secret"><input data-field="reuse-remote-credential" type="checkbox" checked>复用已同步的端到端加密凭据</label>` : ""}<label>${group.password_configured ? "或输入新密码" : "密码（可选）"}<input data-field="password" type="password" autocomplete="new-password"></label></fieldset>`).join("");
-  return `<dialog id="task-takeover-dialog" class="wide"><form id="task-takeover-form"><div class="dialog-head"><h2>接管只读 Task</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><p class="field-help">接管会创建新的本机 Task。请重新选择本机 Workspace，并确认所有设备专属路径和端点。</p><label>标题<input name="title" required value="${escapeHTML(detail.task.title)} (本机)"></label><label>需求<textarea name="request" required>${escapeHTML(detail.task.original_request || detail.task.current_goal || detail.task.title)}</textarea></label><label>本机 Workspace<select name="workspace_id" id="takeover-task-workspace" required>${workspaces.map(item => `<option value="${item.id}">${escapeHTML(item.name)} · ${escapeHTML(item.root_path)}</option>`).join("") || '<option value="">请先为此项目创建本机 Workspace</option>'}</select></label>${runtimeFieldsHTML("takeover-task", state.models, state.codexAccounts, {}, "", {agyAccounts: state.agyAccounts})}<div class="two"><label>推理强度<select name="reasoning_effort" id="takeover-task-effort"></select></label><label>文件访问<select name="filesystem"><option value="workspace-write">工作区可写</option><option value="read-only">只读</option><option value="danger-full-access">完全访问</option></select></label></div><div class="two"><label>协作模式<select name="collaboration_mode"><option value="auto" ${detail.task.collaboration_mode === "auto" ? "selected" : ""}>Auto</option><option value="single" ${detail.task.collaboration_mode === "single" ? "selected" : ""}>Single</option></select></label><label>最大 Agent 数<input name="max_agents" type="number" min="1" value="${Number(detail.task.max_agents || 3)}"></label></div><label>审批<select name="approval"><option value="never">无需确认</option><option value="auto">自动批准</option></select></label>${groups ? `<section><h3>本机硬件重绑定</h3>${groups}</section>` : ""}<div class="dialog-actions"><button type="button" data-close>取消</button><button class="primary" type="submit" ${workspaces.length ? "" : "disabled"}>创建本机 Task</button></div></form></dialog>`;
+  return `<dialog id="task-takeover-dialog" class="wide"><form id="task-takeover-form"><div class="dialog-head"><h2>接管只读 Task</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><p class="field-help">接管会创建新的本机 Task。请重新选择本机 Workspace，并确认所有设备专属路径和端点。</p><label>标题<input name="title" required value="${escapeHTML(detail.task.title)} (本机)"></label><label>需求<textarea name="request" required>${escapeHTML(detail.task.original_request || detail.task.current_goal || detail.task.title)}</textarea></label><label>本机 Workspace<select name="workspace_id" id="takeover-task-workspace" required>${workspaces.map(item => `<option value="${item.id}">${escapeHTML(item.name)} · ${escapeHTML(item.root_path)}</option>`).join("") || '<option value="">请先为此项目创建本机 Workspace</option>'}</select></label>${runtimeFieldsHTML("takeover-task", state.models, state.codexAccounts, {}, "", {agyAccounts: state.agyAccounts, claudeAccounts: state.claudeAccounts})}<div class="two"><label>推理强度<select name="reasoning_effort" id="takeover-task-effort"></select></label><label>文件访问<select name="filesystem"><option value="workspace-write">工作区可写</option><option value="read-only">只读</option><option value="danger-full-access">完全访问</option></select></label></div><div class="two"><label>协作模式<select name="collaboration_mode"><option value="auto" ${detail.task.collaboration_mode === "auto" ? "selected" : ""}>Auto</option><option value="single" ${detail.task.collaboration_mode === "single" ? "selected" : ""}>Single</option></select></label><label>最大 Agent 数<input name="max_agents" type="number" min="1" value="${Number(detail.task.max_agents || 3)}"></label></div><label>审批<select name="approval"><option value="never">无需确认</option><option value="auto">自动批准</option></select></label>${groups ? `<section><h3>本机硬件重绑定</h3>${groups}</section>` : ""}<div class="dialog-actions"><button type="button" data-close>取消</button><button class="primary" type="submit" ${workspaces.length ? "" : "disabled"}>创建本机 Task</button></div></form></dialog>`;
 }
 
 // Binding a route needs a local, editable Task; channel-hosted and read-only
@@ -7096,7 +7108,7 @@ function taskDetailView(detail: TaskDetail): string {
       ${chat}
       ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
     </div>
-    ${renderAgentConfigDialog(detail, state.selectedTaskAgent, state.models, state.codexAccounts, availableTaskSkills(detail.task.project_id, detail.task.skill_ids || []), state.mcpServers, state.agyAccounts)}${taskTakeoverDialog(detail)}<div id="task-screen-dialogs">${completed ? reopenTaskDialog(detail) : ""}</div>
+    ${renderAgentConfigDialog(detail, state.selectedTaskAgent, state.models, state.codexAccounts, availableTaskSkills(detail.task.project_id, detail.task.skill_ids || []), state.mcpServers, state.agyAccounts, state.claudeAccounts)}${taskTakeoverDialog(detail)}<div id="task-screen-dialogs">${completed ? reopenTaskDialog(detail) : ""}</div>
   </section>`, {taskShell: true, taskBand: taskBandHTML()});
 }
 
@@ -7986,7 +7998,17 @@ function bindCommon(): void {
   bindSidebarControls();
   bindTaskListControls();
   bindTaskBand();
-  if (state.view === "models") void prepareModelAddDialog();
+  if (state.view === "models") {
+    void prepareModelAddDialog();
+    const claudePanel = claudeAccountsPage.loaded();
+    if (claudePanel) claudePanel.bindClaudeAccounts(async () => {
+      await loadResource("claude-accounts", true, async () => {
+        state.claudeAccounts = (await api.claudeAccounts()).accounts || [];
+      });
+      render();
+    });
+    else if (!claudeAccountsPage.error()) void claudeAccountsPage.load();
+  }
   if (state.view === "models") bindAgyAccounts({
     changed: async operation => {
       // A pre-switch read can still be in flight when the POST succeeds.

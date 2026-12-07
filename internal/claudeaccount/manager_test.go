@@ -1,0 +1,300 @@
+package claudeaccount
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/secrets"
+	"github.com/ChinaKai/AHA2/internal/store"
+	"github.com/ChinaKai/AHA2/internal/workspace"
+)
+
+const fixtureCredential = `{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh","expiresAt":4102444800000,"scopes":["user:inference"],"subscriptionType":"pro"}}`
+
+func fixtureManager(t *testing.T) (*Manager, string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell CLI fixture")
+	}
+	dir, tmp := t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "foreign-token")
+	t.Setenv("ANTHROPIC_API_KEY", "foreign-key")
+	binary := filepath.Join(dir, "fixture-claude")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo '2.1.337 (Claude Code)'; exit; fi
+[ -z "$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_API_KEY" ]
+[ "$PWD" = "$CLAUDE_CONFIG_DIR" ]
+if [ "$*" = 'auth status --json' ]; then
+ if grep -q rejected .credentials.json; then
+  echo fixture-access-rejected >&2
+  exit 1
+ fi
+ printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.test","orgName":"Example","subscriptionType":"pro"}'
+ exit
+fi
+[ "$*" = 'auth login --claudeai' ]
+printf '\033[32m%s\033[0m\n' 'https://claude.ai/oauth/authorize?state=fixture-state'
+if [ "${CLAUDE_FIXTURE_AUTO:-0}" != 1 ]; then
+ IFS= read -r code
+ [ "$code" = 'fixture-code#fixture-state' ]
+fi
+printf '%s' '` + fixtureCredential + `' > .credentials.json
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(t.Context(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	secretPath := filepath.Join(dir, "secrets.json")
+	secretStore, err := secrets.Open(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(t.Context(), database, secretStore, binary, nil), tmp, secretPath
+}
+
+func awaitLogin(t *testing.T, m *Manager, id, status string) Login {
+	t.Helper()
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); {
+		login, err := m.Login(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if login.Status == status {
+			return login
+		}
+		if login.Status == "failed" {
+			t.Fatalf("login failed: %s", login.Error)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("login did not reach %s", status)
+	return Login{}
+}
+
+func requireCleanProfiles(t *testing.T, root string) {
+	t.Helper()
+	dirs, err := filepath.Glob(filepath.Join(root, "aha-claude-login-*"))
+	if err != nil || len(dirs) != 0 {
+		t.Fatalf("temporary profiles remaining: %d (%v)", len(dirs), err)
+	}
+}
+
+func TestClaudeLoginCompletesAutomaticallyAndWithPastedCallback(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		name := "callback"
+		if auto {
+			name = "automatic"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, tmp, _ := fixtureManager(t)
+			if auto {
+				t.Setenv("CLAUDE_FIXTURE_AUTO", "1")
+			}
+			login, err := m.StartLogin("Private account", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !auto {
+				waiting := awaitLogin(t, m, login.ID, "awaiting_callback")
+				if waiting.AuthorizationURL != "https://claude.ai/oauth/authorize?state=fixture-state" {
+					t.Fatal("missing authorization URL")
+				}
+				if _, err := m.SubmitCallback(login.ID, "https://invalid.example/?access_token=ignored"); !errors.Is(err, ErrCallback) {
+					t.Fatal("invalid callback accepted")
+				}
+				if _, err := m.SubmitCallback(login.ID, "http://localhost:1234/callback?code=fixture-code&state=fixture-state"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.SubmitCallback(login.ID, "fixture-code#fixture-state"); !errors.Is(err, ErrLoginState) {
+					t.Fatal("duplicate callback accepted")
+				}
+			}
+			finished := awaitLogin(t, m, login.ID, "succeeded")
+			if finished.Account == nil || finished.Account.Label != "Private account" || finished.AuthorizationURL != "" {
+				t.Fatal("login did not return safe account information")
+			}
+			requireCleanProfiles(t, tmp)
+		})
+	}
+}
+
+func TestClaudeLoginCancellationTimeoutAndLimit(t *testing.T) {
+	m, tmp, _ := fixtureManager(t)
+	m.loginTTL = 500 * time.Millisecond
+	ids := make([]string, maxActiveLogins)
+	for i := range ids {
+		login, err := m.StartLogin("", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = login.ID
+	}
+	if _, err := m.StartLogin("", false); !errors.Is(err, ErrLoginLimit) {
+		t.Fatal("concurrency limit not enforced")
+	}
+	login, err := m.CancelLogin(t.Context(), ids[0])
+	if err != nil || login.Status != "cancelled" {
+		t.Fatalf("cancel: %s %v", login.Status, err)
+	}
+	if _, err := m.SubmitCallback(ids[0], "fixture-code"); !errors.Is(err, ErrLoginState) {
+		t.Fatal("cancelled login accepted callback")
+	}
+	for _, id := range ids[1:] {
+		awaitLogin(t, m, id, "expired")
+	}
+	requireCleanProfiles(t, tmp)
+	if items, err := m.List(t.Context()); err != nil || len(items) != 0 {
+		t.Fatal("cancelled or expired login saved an account")
+	}
+}
+
+func TestClaudeImportPreservesHostAndExistingCredential(t *testing.T) {
+	m, tmp, secretPath := fixtureManager(t)
+	home := t.TempDir()
+	m.home = func() (string, error) { return home, nil }
+	defaultDir := filepath.Join(home, ".claude")
+	if err := os.Mkdir(defaultDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(defaultDir, credentialName)
+	if err := os.WriteFile(file, []byte(fixtureCredential), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := m.ImportLocal(t.Context())
+	if err != nil || first.Email != "fixture@example.test" || first.SubscriptionType != "pro" {
+		t.Fatalf("local import failed: %v", err)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != fixtureCredential {
+		t.Fatal("host login changed")
+	}
+	rejected := strings.ReplaceAll(fixtureCredential, "fixture-access", "fixture-access-rejected")
+	if _, err := m.ImportJSON(t.Context(), rejected, ""); !errors.Is(err, ErrInvalidCredential) {
+		t.Fatalf("rejected import: %v", err)
+	}
+	_, raw, err := m.credential(t.Context(), first.ID)
+	if err != nil || raw != fixtureCredential {
+		t.Fatal("rejected import changed stored credentials")
+	}
+	rotated := strings.ReplaceAll(fixtureCredential, "fixture-refresh", "fixture-rotated")
+	updated, err := m.ImportJSON(t.Context(), rotated, "new name")
+	if err != nil || updated.ID != first.ID || updated.Label != first.Label {
+		t.Fatalf("reimport did not preserve the account: %v", err)
+	}
+	if _, ok := m.secrets.ClaudeCredential(first.CredentialRef); ok {
+		t.Fatal("superseded secret survived")
+	}
+	stored, err := os.ReadFile(secretPath)
+	if err != nil || !strings.Contains(string(stored), "claude-aes-gcm-v1:") ||
+		strings.Contains(string(stored), "fixture-access") || strings.Contains(string(stored), "fixture-rotated") {
+		t.Fatal("Claude secret was not encrypted")
+	}
+	reopened, err := secrets.Open(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, ok := reopened.ClaudeCredential(updated.CredentialRef); !ok || raw != rotated {
+		t.Fatal("encrypted credential did not reopen")
+	}
+	if _, ok := reopened.Get(updated.CredentialRef); ok {
+		t.Fatal("generic secret lookup disclosed a Claude credential")
+	}
+	requireCleanProfiles(t, tmp)
+}
+
+func TestClaudeProfileRefreshCleanupAndAccountLock(t *testing.T) {
+	m, _, _ := fixtureManager(t)
+	ctx := t.Context()
+	account, err := m.ImportJSON(ctx, fixtureCredential, "Profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := m.LockAccount(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	waiting, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if _, err := m.LockAccount(waiting, account.ID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lock did not serialize: %v", err)
+	}
+	if err := m.Delete(ctx, account.ID); !errors.Is(err, store.ErrClaudeAccountInUse) {
+		t.Fatalf("in-flight account deletion: %v", err)
+	}
+	dir := filepath.Join(t.TempDir(), "config")
+	runner := workspace.LocalRunner{}
+	item := domain.Workspace{Transport: "native"}
+	profile, err := m.PrepareProfile(ctx, account.ID, item, runner, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, credentialName)
+	info, err := os.Stat(file)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("profile credential permissions: %v", err)
+	}
+	refresh := strings.ReplaceAll(fixtureCredential, "fixture-refresh", "fixture-refresh-rotated")
+	if err := os.WriteFile(file, []byte(refresh), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SyncProfile(ctx, account.ID, profile); err != nil {
+		t.Fatal(err)
+	}
+	_, raw, err := m.credential(ctx, account.ID)
+	if err != nil || raw != refresh {
+		t.Fatal("refresh did not reach encrypted storage")
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("profile credential remained")
+	}
+	profile, err = m.PrepareProfile(ctx, account.ID, item, runner, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SyncProfile(ctx, account.ID, profile); !errors.Is(err, ErrInvalidCredential) {
+		t.Fatalf("malformed update: %v", err)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("failed sync left plaintext")
+	}
+	_, raw, err = m.credential(ctx, account.ID)
+	if err != nil || raw != refresh {
+		t.Fatal("failed sync overwrote stored credential")
+	}
+}
+
+type loginTestProxy struct{}
+
+func (loginTestProxy) ApplyEnvironment(_ context.Context, env map[string]string) error {
+	env["HTTPS_PROXY"] = "http://example.test:8080"
+	return nil
+}
+
+func TestClaudeLoginProxyIsOptIn(t *testing.T) {
+	manager := &Manager{proxy: loginTestProxy{}}
+	for _, enabled := range []bool{true, false} {
+		env, err := manager.authEnvironment(t.Context(), "/isolated", enabled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env["HTTPS_PROXY"] != env["https_proxy"] || (env["HTTPS_PROXY"] != "") != enabled {
+			t.Fatal("login proxy did not follow the owner’s choice")
+		}
+	}
+}

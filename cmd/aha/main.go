@@ -25,6 +25,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/backend"
 	"github.com/ChinaKai/AHA2/internal/browser"
 	"github.com/ChinaKai/AHA2/internal/channel"
+	"github.com/ChinaKai/AHA2/internal/claudeaccount"
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/execution"
@@ -499,6 +500,10 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	if err := agyAccounts.Reconcile(ctx); err != nil {
 		logger.Warn("could not finish agy account storage reconciliation")
 	}
+	claudeAccounts := claudeaccount.New(ctx, database, secretStore, options.claudeBinary, proxyRuntime)
+	if err := claudeAccounts.Reconcile(ctx); err != nil {
+		logger.Warn("could not finish Claude account storage reconciliation")
+	}
 	codexAccounts := codexaccount.New(ctx, database, secretStore, absoluteDataDir, options.codexBinary)
 	codexAccounts.SetProxyRuntime(proxyRuntime)
 	executor := execution.Executor{
@@ -561,6 +566,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	appService.SetWorkspacePreparer(execution.WorkspacePreparer{})
 	appService.SetCodexAccountManager(codexAccounts)
 	appService.SetAgyAccountManager(agyAccounts)
+	appService.SetClaudeAccountManager(claudeAccounts)
 	agentCapabilities := agentapi.NewCapabilities()
 	managedProcesses := managedprocess.NewManager()
 	appService.SetManagedProcesses(managedProcesses)
@@ -668,6 +674,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		Hardware:               hardwareManager,
 		Browser:                browserService,
 		AgyAccounts:            agyAccounts,
+		ClaudeAccounts:         claudeAccounts,
 		CodexAccounts:          codexAccounts,
 		AgentCapabilities:      agentCapabilities,
 		AgentContextTimeout:    options.agentContextTimeout,

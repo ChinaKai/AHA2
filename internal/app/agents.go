@@ -26,6 +26,7 @@ type UpdateAgentConfigInput struct {
 	WireModel           string
 	CodexAccountID      string
 	AgyAccountID        *string
+	ClaudeAccountID     *string
 	AccountMode         string
 	ReasoningEffort     string
 	StreamIdleTimeoutMS *int
@@ -40,13 +41,14 @@ type UpdateAgentConfigInput struct {
 // AgentRuntimeConfigSummary is the non-secret runtime identity used in audit
 // records. It deliberately contains no environment values or credential refs.
 type AgentRuntimeConfigSummary struct {
-	Backend        string `json:"backend,omitempty"`
-	ModelSource    string `json:"model_source,omitempty"`
-	ModelID        string `json:"model_id,omitempty"`
-	WireModel      string `json:"wire_model,omitempty"`
-	CodexAccountID string `json:"codex_account_id,omitempty"`
-	AgyAccountID   string `json:"agy_account_id,omitempty"`
-	AccountMode    string `json:"account_mode,omitempty"`
+	Backend         string `json:"backend,omitempty"`
+	ModelSource     string `json:"model_source,omitempty"`
+	ModelID         string `json:"model_id,omitempty"`
+	WireModel       string `json:"wire_model,omitempty"`
+	CodexAccountID  string `json:"codex_account_id,omitempty"`
+	AgyAccountID    string `json:"agy_account_id,omitempty"`
+	ClaudeAccountID string `json:"claude_account_id,omitempty"`
+	AccountMode     string `json:"account_mode,omitempty"`
 }
 
 // AgentConfigUpdateResult tells callers whether the request actually persisted
@@ -67,8 +69,8 @@ func summarizeRuntimeSnapshot(snapshot domain.RuntimeConfigSnapshot) AgentRuntim
 		ModelID:        snapshot.ModelID,
 		WireModel:      snapshot.WireModel,
 		CodexAccountID: snapshot.CodexAccountID,
-		AgyAccountID:   snapshot.AgyAccountID,
-		AccountMode:    snapshot.AccountMode,
+		AgyAccountID:   snapshot.AgyAccountID, ClaudeAccountID: snapshot.ClaudeAccountID,
+		AccountMode: snapshot.AccountMode,
 	}
 }
 
@@ -201,6 +203,7 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 		agents[index].WireModel = snapshot.WireModel
 		agents[index].CodexAccountID = snapshot.CodexAccountID
 		agents[index].AgyAccountID = snapshot.AgyAccountID
+		agents[index].ClaudeAccountID = snapshot.ClaudeAccountID
 		agents[index].AccountMode = snapshot.AccountMode
 		agents[index].ReasoningEffort = snapshot.ReasoningEffort
 		agents[index].StreamIdleTimeoutMS = snapshot.StreamIdleTimeoutMS
@@ -259,6 +262,9 @@ func (s *Service) cachedRuntimeSnapshotAvailability(
 	if snapshot.AgyAccountID != "" && s.agyAccountAvailable(ctx, snapshot.AgyAccountID) != nil {
 		return domain.Model{}, "agy 账号凭据不可用"
 	}
+	if snapshot.ClaudeAccountID != "" && s.claudeAccountAvailable(ctx, snapshot.ClaudeAccountID) != nil {
+		return domain.Model{}, "Claude 账号凭据不可用"
+	}
 	return model, ""
 }
 
@@ -278,6 +284,9 @@ func (s *Service) runtimeSnapshotAvailability(ctx context.Context, snapshot doma
 	}
 	if snapshot.AgyAccountID != "" && s.agyAccountAvailable(ctx, snapshot.AgyAccountID) != nil {
 		return domain.Model{}, "agy 账号凭据不可用"
+	}
+	if snapshot.ClaudeAccountID != "" && s.claudeAccountAvailable(ctx, snapshot.ClaudeAccountID) != nil {
+		return domain.Model{}, "Claude 账号凭据不可用"
 	}
 	return model, ""
 }
@@ -371,7 +380,7 @@ func (s *Service) ApplyAgentConfig(
 	}
 	unchanged := false
 	if agentID != "main" && input.InheritMain != nil && *input.InheritMain {
-		if input.AccountMode != "" || input.CodexAccountID != "" || input.AgyAccountID != nil {
+		if input.AccountMode != "" || input.CodexAccountID != "" || input.AgyAccountID != nil || input.ClaudeAccountID != nil {
 			return AgentConfigUpdateResult{}, wrapModelSelectionError(fmt.Errorf("inherit_main cannot specify an account selection"))
 		}
 		previousSnapshot, err = s.store.RuntimeSnapshot(ctx, agent.RuntimeConfigSnapshotID)
@@ -478,6 +487,7 @@ func runtimeConfigEquivalent(previous, next domain.RuntimeConfigSnapshot) bool {
 		previous.EnvGroupRevision == next.EnvGroupRevision &&
 		previous.CodexAccountID == next.CodexAccountID &&
 		previous.AgyAccountID == next.AgyAccountID &&
+		previous.ClaudeAccountID == next.ClaudeAccountID &&
 		previous.AccountMode == next.AccountMode &&
 		previous.ReasoningEffort == next.ReasoningEffort &&
 		previous.StreamIdleTimeoutMS == next.StreamIdleTimeoutMS &&
@@ -496,6 +506,7 @@ func backendSessionIdentityChanged(previous, next domain.RuntimeConfigSnapshot) 
 		previous.EnvGroupRevision != next.EnvGroupRevision ||
 		previous.CodexAccountID != next.CodexAccountID ||
 		previous.AgyAccountID != next.AgyAccountID ||
+		previous.ClaudeAccountID != next.ClaudeAccountID ||
 		previous.AccountMode != next.AccountMode
 }
 
@@ -529,6 +540,12 @@ func (s *Service) recordAgentConfigUpdate(
 			}
 		}
 	}
+	claudeAccountName := ""
+	if agent.ClaudeAccountID != "" {
+		if account, err := s.store.ClaudeAccount(ctx, agent.ClaudeAccountID); err == nil {
+			claudeAccountName = account.Label
+		}
+	}
 	source := "Env"
 	if agent.ModelSource == domain.ModelSourceOfficial {
 		source = "Official"
@@ -548,11 +565,11 @@ func (s *Service) recordAgentConfigUpdate(
 		Payload: map[string]any{
 			"task_id": agent.TaskID, "agent_id": agent.AgentID, "backend": agent.Backend,
 			"model_source": agent.ModelSource, "model_id": agent.ModelID, "model_name": modelName,
-			"wire_model": agent.WireModel, "codex_account_id": agent.CodexAccountID, "agy_account_id": agent.AgyAccountID,
-			"codex_account_name": accountName,
-			"previous_backend":   previous.Backend, "previous_model_source": previous.ModelSource,
+			"wire_model": agent.WireModel, "codex_account_id": agent.CodexAccountID, "agy_account_id": agent.AgyAccountID, "claude_account_id": agent.ClaudeAccountID,
+			"codex_account_name": accountName, "claude_account_name": claudeAccountName,
+			"previous_backend": previous.Backend, "previous_model_source": previous.ModelSource,
 			"previous_model_id": previous.ModelID, "previous_wire_model": previous.WireModel,
-			"previous_codex_account_id": previous.CodexAccountID, "previous_agy_account_id": previous.AgyAccountID,
+			"previous_codex_account_id": previous.CodexAccountID, "previous_agy_account_id": previous.AgyAccountID, "previous_claude_account_id": previous.ClaudeAccountID,
 			"reasoning_effort": agent.ReasoningEffort, "filesystem": agent.Filesystem,
 			"stream_idle_timeout_ms": agent.StreamIdleTimeoutMS, "stream_max_retries": agent.StreamMaxRetries,
 			"approval": agent.Approval, "proxy_enabled": agent.ProxyEnabled, "inherit_main": agent.InheritMain,
@@ -781,6 +798,12 @@ func (s *Service) deriveRuntimeSnapshot(
 	if input.AgyAccountID != nil {
 		selection.AgyAccountID = strings.TrimSpace(*input.AgyAccountID)
 	}
+	if selection.ModelSource == domain.ModelSourceClaudeNative && selection.AccountMode == "" {
+		selection.ClaudeAccountID = base.ClaudeAccountID
+	}
+	if input.ClaudeAccountID != nil {
+		selection.ClaudeAccountID = strings.TrimSpace(*input.ClaudeAccountID)
+	}
 	model, envGroup, accountID, err := s.resolveRuntimeSelection(ctx, selection)
 	if err != nil {
 		return domain.RuntimeConfigSnapshot{}, wrapModelSelectionError(err)
@@ -830,7 +853,7 @@ func (s *Service) deriveRuntimeSnapshot(
 	return domain.RuntimeConfigSnapshot{
 		ID: domain.NewID("runtime"), WorkspaceID: task.WorkspaceID, Backend: selection.Backend,
 		ModelID: model.ID, WireModel: model.WireModel, EnvGroupID: envGroup.ID,
-		EnvGroupRevision: envGroup.Revision, CodexAccountID: accountID, AgyAccountID: selection.AgyAccountID,
+		EnvGroupRevision: envGroup.Revision, CodexAccountID: accountID, AgyAccountID: selection.AgyAccountID, ClaudeAccountID: selection.ClaudeAccountID,
 		AccountMode: selection.snapshotAccountMode(envGroup.ID, accountID), ReasoningEffort: effort,
 		StreamIdleTimeoutMS: streamIdleTimeoutMS, StreamMaxRetries: streamMaxRetries,
 		ProxyEnabled:    proxyEnabled,

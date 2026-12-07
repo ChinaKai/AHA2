@@ -90,8 +90,9 @@ func RuntimeModelSource(envGroupID, codexAccountID string) string {
 
 // LegacyRuntimeAccountMode interprets snapshots written before account mode
 // was stored. An empty Codex account never implied a host login.
-func LegacyRuntimeAccountMode(envGroupID, codexAccountID, agyAccountID string) string {
-	if codexAccountID != "" || (envGroupID == AgyNativeEnvGroupID && agyAccountID != "") {
+func LegacyRuntimeAccountMode(envGroupID, codexAccountID, agyAccountID, claudeAccountID string) string {
+	if codexAccountID != "" || (envGroupID == AgyNativeEnvGroupID && agyAccountID != "") ||
+		(envGroupID == ClaudeNativeEnvGroupID && claudeAccountID != "") {
 		return AccountModeManaged
 	}
 	if envGroupID == ClaudeNativeEnvGroupID || envGroupID == AgyNativeEnvGroupID {
@@ -430,6 +431,21 @@ type AgyAccount struct {
 	LastUsedAt           time.Time `json:"last_used_at,omitzero"`
 }
 
+type ClaudeAccount struct {
+	ID                   string    `json:"id"`
+	Label                string    `json:"label"`
+	Email                string    `json:"email"`
+	OrgName              string    `json:"org_name,omitempty"`
+	SubscriptionType     string    `json:"subscription_type,omitempty"`
+	Status               string    `json:"status"`
+	CredentialRef        string    `json:"-"`
+	CredentialConfigured bool      `json:"credential_configured"`
+	DeletionPending      bool      `json:"-"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+	LastUsedAt           time.Time `json:"last_used_at,omitzero"`
+}
+
 type AgyLocalUsage struct {
 	Email string   `json:"email"`
 	Usage AgyUsage `json:"usage"`
@@ -572,6 +588,7 @@ type RuntimeConfigSnapshot struct {
 	EnvGroupRevision int    `json:"env_group_revision"`
 	CodexAccountID   string `json:"codex_account_id,omitempty"`
 	AgyAccountID     string `json:"agy_account_id,omitempty"`
+	ClaudeAccountID  string `json:"claude_account_id,omitempty"`
 	AccountMode      string `json:"account_mode,omitempty"`
 	ProxyEnabled     bool   `json:"proxy_enabled"`
 	ReasoningEffort  string `json:"reasoning_effort"`
@@ -735,6 +752,7 @@ type BackendSession struct {
 	EnvGroupRevision int       `json:"env_group_revision"`
 	CodexAccountID   string    `json:"codex_account_id,omitempty"`
 	AgyAccountID     string    `json:"agy_account_id,omitempty"`
+	ClaudeAccountID  string    `json:"claude_account_id,omitempty"`
 	IdentityContext  string    `json:"identity_context"`
 	ProviderSession  string    `json:"provider_session_id,omitempty"`
 	Status           string    `json:"status"`

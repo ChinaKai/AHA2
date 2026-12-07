@@ -62,7 +62,7 @@ var petMCPGroups = []petMCPGroup{
 		{"create", "aha_create_provider"}, {"update", "aha_update_provider"},
 		{"request_delete", "aha_delete_provider"}, {"detect_models", "aha_detect_models"},
 	}},
-	{"aha_model", "Read or manage models. Deletion requires owner approval. Batch deletion is atomic (1-100 IDs). No credential values.", []petMCPAction{
+	{"aha_model", "Read or manage models. Deletion requires owner approval. Batch deletion is atomic (1-100 IDs). Catalog includes managed Claude account IDs. No credentials.", []petMCPAction{
 		{"catalog", "aha_model_catalog"}, {"create", "aha_create_model"},
 		{"update", "aha_update_model"}, {"request_delete", "aha_delete_models"},
 		{"request_delete_one", "aha_delete_model"},
@@ -92,7 +92,7 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_task_session", "Compact and reset, or reset without compaction, the Main Agent session.", []petMCPAction{
 		{"compact", "aha_compact_task_session"}, {"reset", "aha_reset_task_session"},
 	}},
-	{"aha_task_config", "Update Task settings and Skills, or Main runtime for future Turns. Provider uses model_id. Official/Claude native use wire_model or catalog ID. agy_native uses an ACP model ID or default.", []petMCPAction{
+	{"aha_task_config", "Update Task, Skills or future Main runtime. Provider uses model_id. Official uses wire_model or catalog ID. agy_native accepts default.", []petMCPAction{
 		{"update_task", "aha_update_task"}, {"update_agent", "aha_update_task_agent"},
 	}},
 	{"aha_task_attachment", "List metadata, upload base64, delete an unbound attachment, or copy one to a new unbound ID.", []petMCPAction{

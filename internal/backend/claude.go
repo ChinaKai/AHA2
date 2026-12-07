@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,13 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	binary := adapter.Binary
 	if binary == "" {
 		binary = "claude"
+	}
+	if request.ClaudeManagedAccount {
+		var err error
+		binary, err = workspace.ResolveNativeClaude(ctx, request.Runner, binary, request.WorkDir)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	timeout := adapter.Timeout
 	if timeout == 0 {
@@ -106,6 +114,9 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		KillTree:       true,
 		ReverseForward: request.ReverseForward,
 	}
+	if request.ClaudeManagedAccount {
+		workspace.ManagedClaudeEnvironment(command.Env)
+	}
 	if live != nil {
 		command.Input = live.input
 		go live.run(runContext)
@@ -113,6 +124,9 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	result, err := request.Runner.Run(runContext, command, func(line string) {
 		if live != nil {
 			live.observe(runContext, line)
+		}
+		if request.ClaudeManagedAccount {
+			line = redactClaudeOAuth(line)
 		}
 		events, parsedReply, parsedSession := parseClaudeLine(line)
 		if parsedReply != "" {
@@ -180,6 +194,10 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	if result.ExitCode != 0 || strings.TrimSpace(reply) == "" {
 		configDir = claudeTranscriptDir(ctx, request)
 		transcriptError = workspace.ClaudeTranscriptLastErrorText(ctx, request.Runner, configDir, request.WorkDir, sessionID, since)
+		if request.ClaudeManagedAccount {
+			transcriptError = redactClaudeOAuth(transcriptError)
+			result.Stderr = redactClaudeOAuth(result.Stderr)
+		}
 	}
 	if result.ExitCode != 0 {
 		message := providerErrorText(result.Stderr)
@@ -239,7 +257,18 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	if strings.TrimSpace(reply) == "" {
 		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("claude returned no agent message")
 	}
+	if request.ClaudeManagedAccount {
+		reply = redactClaudeOAuth(reply)
+	}
 	return Result{Reply: strings.TrimSpace(reply), ExitCode: result.ExitCode, ProviderSessionID: sessionID}, nil
+}
+
+var claudeOAuthToken = regexp.MustCompile(`\bsk-ant-[A-Za-z0-9._-]{8,}`)
+var claudeOAuthField = regexp.MustCompile(`(?i)((?:\\?")(?:accessToken|refreshToken)(?:\\?")\s*:\s*(?:\\?"))[^"\\\r\n]+`)
+
+func redactClaudeOAuth(value string) string {
+	value = claudeOAuthField.ReplaceAllString(value, `${1}[redacted]`)
+	return claudeOAuthToken.ReplaceAllString(value, "[redacted]")
 }
 
 // claudeMCPConfig renders the neutral MCP registrations as Claude Code's

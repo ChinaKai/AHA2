@@ -45,8 +45,8 @@ func (s *FileStore) PutMany(values map[string]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for ref := range values {
-		if isAgyCredential(ref) {
-			return errors.New("agy credentials require the account store")
+		if isPrivateAccountCredential(ref) {
+			return errors.New("managed account credentials require the account store")
 		}
 	}
 	return s.putLocked(values)
@@ -55,7 +55,7 @@ func (s *FileStore) PutMany(values map[string]string) error {
 func (s *FileStore) Get(key string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if isAgyCredential(key) {
+	if isPrivateAccountCredential(key) {
 		return "", false
 	}
 	value, ok := s.values[key]
@@ -66,8 +66,8 @@ func (s *FileStore) DeleteMany(keys []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, key := range keys {
-		if isAgyCredential(key) {
-			return errors.New("agy credentials require the account store")
+		if isPrivateAccountCredential(key) {
+			return errors.New("managed account credentials require the account store")
 		}
 	}
 	return s.deleteLocked(keys)
@@ -98,7 +98,7 @@ func (s *FileStore) Resolve(names []string) map[string]string {
 	defer s.mu.RUnlock()
 	result := make(map[string]string, len(names))
 	for _, name := range names {
-		if value := s.values[name]; value != "" && !isAgyCredential(name) {
+		if value := s.values[name]; value != "" && !isPrivateAccountCredential(name) {
 			result[name] = value
 		}
 	}
@@ -125,7 +125,7 @@ func (s *FileStore) putLocked(values map[string]string) error {
 			continue
 		}
 		next[ref], disk[ref] = value, value
-		if isCodexCredential(ref) || isAgyCredential(ref) {
+		if isCodexCredential(ref) || isPrivateAccountCredential(ref) {
 			sealed, err := s.encryptAccountCredential(ref, value, createKey)
 			if err != nil {
 				return err
@@ -163,12 +163,12 @@ func (s *FileStore) loadAccountCredentials() {
 	legacy := map[string]string{}
 	unavailable := 0
 	for ref, value := range s.diskValues {
-		if !isCodexCredential(ref) && !isAgyCredential(ref) {
+		if !isCodexCredential(ref) && !isPrivateAccountCredential(ref) {
 			continue
 		}
 		encoded, encrypted := strings.CutPrefix(value, accountEncryptedPrefix(ref))
 		if !encrypted {
-			if isAgyCredential(ref) {
+			if isPrivateAccountCredential(ref) {
 				delete(s.values, ref)
 				unavailable++
 				continue

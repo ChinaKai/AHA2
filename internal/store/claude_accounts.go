@@ -1,0 +1,197 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+)
+
+const schemaClaudeAccounts = `
+CREATE TABLE IF NOT EXISTS claude_accounts (
+	id TEXT PRIMARY KEY,
+	label TEXT NOT NULL,
+	email TEXT NOT NULL COLLATE NOCASE,
+ org_name TEXT NOT NULL,
+ subscription_type TEXT NOT NULL,
+ status TEXT NOT NULL,
+	credential_ref TEXT NOT NULL UNIQUE,
+	credential_configured INTEGER NOT NULL,
+	deletion_pending INTEGER NOT NULL DEFAULT 0,
+	last_used_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+`
+
+func (s *Store) migrateClaudeAccounts(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=180)`).Scan(&applied); err != nil {
+		return err
+	}
+	if !applied {
+		if _, err := tx.ExecContext(ctx, schemaClaudeAccounts); err != nil {
+			return err
+		}
+		for _, table := range []string{"runtime_config_snapshots", "backend_sessions"} {
+			var present bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='claude_account_id')`, table).Scan(&present); err != nil {
+				return err
+			}
+			if present {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN claude_account_id TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_claude_accounts_email ON claude_accounts(email) WHERE email<>'';
+   CREATE INDEX IF NOT EXISTS idx_runtime_snapshots_claude_account ON runtime_config_snapshots(claude_account_id) WHERE claude_account_id<>'';
+			CREATE INDEX IF NOT EXISTS idx_backend_sessions_claude_account ON backend_sessions(claude_account_id) WHERE claude_account_id<>'';
+			INSERT INTO schema_migrations(version, applied_at) VALUES(180, strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"tasks", "task_agents", "turns"} {
+		for _, event := range []struct{ name, clause string }{
+			{"insert", "INSERT"}, {"update", "UPDATE OF runtime_config_snapshot_id"},
+		} {
+			statement := fmt.Sprintf(`
+				CREATE TRIGGER IF NOT EXISTS guard_claude_account_%s_%s BEFORE %s ON %s
+				WHEN EXISTS (
+					SELECT 1 FROM runtime_config_snapshots snapshot
+					WHERE snapshot.id=NEW.runtime_config_snapshot_id AND snapshot.claude_account_id<>''
+					  AND NOT EXISTS(SELECT 1 FROM claude_accounts
+							WHERE id=snapshot.claude_account_id AND deletion_pending=0 AND credential_configured=1)
+				)
+				BEGIN SELECT RAISE(ABORT, 'selected claude account is unavailable'); END`,
+				table, event.name, event.clause, table)
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+const claudeAccountColumns = `id,label,email,org_name,subscription_type,status,credential_ref,credential_configured,deletion_pending,last_used_at,created_at,updated_at`
+
+func scanClaudeAccount(scanner interface{ Scan(...any) error }) (domain.ClaudeAccount, error) {
+	var item domain.ClaudeAccount
+	var used, created, updated string
+	err := scanner.Scan(&item.ID, &item.Label, &item.Email, &item.OrgName, &item.SubscriptionType, &item.Status, &item.CredentialRef, &item.CredentialConfigured,
+		&item.DeletionPending, &used, &created, &updated)
+	item.LastUsedAt, item.CreatedAt, item.UpdatedAt = parseTime(used), parseTime(created), parseTime(updated)
+	return item, err
+}
+
+func (s *Store) ClaudeAccount(ctx context.Context, id string) (domain.ClaudeAccount, error) {
+	return scanClaudeAccount(s.db.QueryRowContext(ctx, `SELECT `+claudeAccountColumns+` FROM claude_accounts WHERE id=?`, id))
+}
+
+func (s *Store) ClaudeAccountByEmail(ctx context.Context, email string) (domain.ClaudeAccount, error) {
+	return scanClaudeAccount(s.db.QueryRowContext(ctx, `SELECT `+claudeAccountColumns+` FROM claude_accounts WHERE email=?`, email))
+}
+
+func (s *Store) ListClaudeAccounts(ctx context.Context) ([]domain.ClaudeAccount, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+claudeAccountColumns+` FROM claude_accounts ORDER BY last_used_at DESC,label,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []domain.ClaudeAccount
+	for rows.Next() {
+		item, err := scanClaudeAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) InsertClaudeAccount(ctx context.Context, item domain.ClaudeAccount) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO claude_accounts (`+claudeAccountColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		item.ID, item.Label, item.Email, item.OrgName, item.SubscriptionType, item.Status, item.CredentialRef, item.CredentialConfigured, item.DeletionPending,
+		timeString(item.LastUsedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt))
+	return err
+}
+
+func (s *Store) ReplaceClaudeAccountCredential(ctx context.Context, item domain.ClaudeAccount) error {
+	result, err := s.db.ExecContext(ctx, `
+  UPDATE claude_accounts SET credential_ref=?,credential_configured=1,org_name=?,subscription_type=?,status=?,updated_at=?
+  WHERE id=? AND deletion_pending=0`, item.CredentialRef, item.OrgName, item.SubscriptionType, item.Status, timeString(item.UpdatedAt), item.ID)
+	return requireClaudeAccountUpdate(result, err)
+}
+
+func (s *Store) UpdateClaudeAccountStatus(ctx context.Context, id, status string, now time.Time) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET status=?,updated_at=? WHERE id=? AND deletion_pending=0`, status, timeString(now), id)
+	return requireClaudeAccountUpdate(result, err)
+}
+
+func (s *Store) RenameClaudeAccount(ctx context.Context, id, label string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET label=?,updated_at=? WHERE id=? AND deletion_pending=0`, label, timeString(time.Now().UTC()), id)
+	return requireClaudeAccountUpdate(result, err)
+}
+
+func requireClaudeAccountUpdate(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count != 1 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+func (s *Store) TouchClaudeAccount(ctx context.Context, id string, used time.Time) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE claude_accounts SET last_used_at=?,updated_at=? WHERE id=? AND deletion_pending=0`,
+		timeString(used), timeString(used), id)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil || count == 0 {
+		return errors.Join(sql.ErrNoRows, err)
+	}
+	return nil
+}
+
+var ErrClaudeAccountInUse = errors.New("claude account is referenced by a Task, agent, Turn, or session")
+
+// Guard the same references tracked by CodexAccountInUse. Mark the row before
+// touching the secret so a failed or interrupted deletion can be retried.
+func (s *Store) MarkClaudeAccountForDeletion(ctx context.Context, id string) (domain.ClaudeAccount, error) {
+	item, err := scanClaudeAccount(s.db.QueryRowContext(ctx, `
+		UPDATE claude_accounts SET deletion_pending=1 WHERE id=? AND NOT EXISTS(
+			SELECT 1 FROM runtime_config_snapshots snapshot
+			WHERE snapshot.claude_account_id=claude_accounts.id AND (
+				EXISTS(SELECT 1 FROM tasks WHERE runtime_config_snapshot_id=snapshot.id) OR
+				EXISTS(SELECT 1 FROM task_agents WHERE runtime_config_snapshot_id=snapshot.id) OR
+				EXISTS(SELECT 1 FROM turns WHERE runtime_config_snapshot_id=snapshot.id)
+			)
+		) AND NOT EXISTS(SELECT 1 FROM backend_sessions WHERE claude_account_id=claude_accounts.id)
+		RETURNING `+claudeAccountColumns, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, lookupErr := s.ClaudeAccount(ctx, id); lookupErr == nil {
+			return item, ErrClaudeAccountInUse
+		}
+	}
+	return item, err
+}
+
+func (s *Store) FinishClaudeAccountDeletion(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM claude_accounts WHERE id=? AND deletion_pending=1`, id)
+	return err
+}

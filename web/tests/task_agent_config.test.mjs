@@ -105,14 +105,15 @@ test("agy Official uses the Workspace catalog and preserves a saved model", () =
 test("Official account modes use the same field and form payload", () => {
   const codex = {id: "codex-1", label: "Managed Codex", status: "ready", credential_configured: true};
   const agy = {id: "agy-1", label: "Managed agy", email: "user@example.test", credential_configured: true};
+  const claude = {id: "claude-1", label: "Managed Claude", email: "user@example.test", status: "ready", credential_configured: true};
   for (const [backend, source, choices] of [
     ["codex", "official", ["workspace", "managed:codex-1"]],
     ["agy", "agy_native", ["workspace", "managed:agy-1"]],
-    ["claude", "claude_native", ["workspace"]],
+    ["claude", "claude_native", ["workspace", "managed:claude-1"]],
   ]) {
     const selection = {...agent, backend, model_source: source};
-    const create = createForm({selection, accounts: [codex], agyAccounts: [agy]});
-    const detail = renderAgentConfigDialog({task, agents: [selection], turns: []}, "main", [model], [codex], [], [], [agy]);
+    const create = createForm({selection, accounts: [codex], agyAccounts: [agy], claudeAccounts: [claude]});
+    const detail = renderAgentConfigDialog({task, agents: [selection], turns: []}, "main", [model], [codex], [], [], [agy], [claude]);
     for (const html of [create, detail]) {
       const select = html.match(/<select name="account_choice"[^>]*>([\s\S]*?)<\/select>/)?.[1];
       assert.ok(select);
@@ -126,7 +127,7 @@ test("Official account modes use the same field and form payload", () => {
   assert.deepEqual(runtimeAccountPayload("env", null), {});
   assert.deepEqual(runtimeAccountPayload("official", "managed:codex-1"), {account_mode: "managed", codex_account_id: "codex-1"});
   assert.deepEqual(runtimeAccountPayload("agy_native", "managed:agy-1"), {account_mode: "managed", agy_account_id: "agy-1"});
-  assert.throws(() => runtimeAccountPayload("claude_native", "managed:codex-1"));
+  assert.deepEqual(runtimeAccountPayload("claude_native", "managed:claude-1"), {account_mode: "managed", claude_account_id: "claude-1"});
   assert.throws(() => runtimeAccountPayload("official", ""));
 });
 
@@ -134,6 +135,7 @@ test("detail keeps a deleted Official account visible and asks for a replacement
   for (const [backend, source, account] of [
     ["codex", "official", {codex_account_id: "deleted-codex"}],
     ["agy", "agy_native", {agy_account_id: "deleted-agy"}],
+    ["claude", "claude_native", {claude_account_id: "deleted-claude"}],
   ]) {
     const saved = {...agent, backend, model_source: source, account_mode: "managed", ...account};
     const html = renderAgentConfigDialog({task, agents: [saved], turns: []}, "main", [model], [], [], []);

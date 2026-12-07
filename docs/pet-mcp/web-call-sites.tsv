@@ -62,6 +62,7 @@ web/src/api.ts	GET/see-source	/api/v1/channel-onboarding-sessions/${encodeURICom
 web/src/api.ts	POST	/api/v1/channel-onboarding-sessions/${encodeURIComponent(id)}/cancel	1
 web/src/api.ts	PATCH	/api/v1/channel-plugins/${encodeURIComponent(id)}	1
 web/src/api.ts	GET/see-source	/api/v1/channel-providers	1
+web/src/api.ts	GET/see-source	/api/v1/claude-accounts	1
 web/src/api.ts	GET/see-source	/api/v1/codex-accounts	1
 web/src/api.ts	DELETE	/api/v1/codex-accounts/${encodeURIComponent(id)}	1
 web/src/api.ts	POST	/api/v1/codex-accounts/${encodeURIComponent(id)}/refresh	1
@@ -303,6 +304,7 @@ web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.
 web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/topic-wake	1
 web/src/channels.ts	POST	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/refresh	1
 web/src/channels.ts	GET/see-source	/api/v1/channel-onboarding-sessions/${encodeURIComponent(item.id)}/qr	1
+web/src/claude_accounts.ts	GET/see-source	/api/v1/claude-accounts	1
 web/src/conversation_ui.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(item.task_id)}/attachments/${encodeURIComponent(id)}	1
 web/src/desktop_panel.ts	POST	/api/v1/tasks/${encodeURIComponent(binding.state.taskID)}/desktop${suffix}	1
 web/src/desktop_panel.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(state.taskID)}/desktop/stream	1

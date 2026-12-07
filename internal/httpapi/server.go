@@ -17,6 +17,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/browser"
 	"github.com/ChinaKai/AHA2/internal/channel"
+	"github.com/ChinaKai/AHA2/internal/claudeaccount"
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/desktop"
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -51,6 +52,7 @@ type Config struct {
 	Browser           *browser.Service
 	Desktop           *desktop.Manager
 	AgyAccounts       *agyaccount.Manager
+	ClaudeAccounts    *claudeaccount.Manager
 	CodexAccounts     *codexaccount.Manager
 	AgentCapabilities *agentapi.Capabilities
 
@@ -119,6 +121,7 @@ type Server struct {
 	browser                  *browser.Service
 	desktop                  *desktop.Manager
 	agyAccounts              *agyaccount.Manager
+	claudeAccounts           *claudeaccount.Manager
 	codexAccounts            *codexaccount.Manager
 	agentCapabilities        *agentapi.Capabilities
 	attachmentLimit          int64
@@ -260,6 +263,7 @@ func New(config Config) *Server {
 		browser:                  config.Browser,
 		desktop:                  config.Desktop,
 		agyAccounts:              config.AgyAccounts,
+		claudeAccounts:           config.ClaudeAccounts,
 		codexAccounts:            config.CodexAccounts,
 		agentCapabilities:        config.AgentCapabilities,
 		attachmentLimit:          attachmentLimit,
@@ -488,6 +492,16 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/providers/{id}/model-detection-jobs/{job}/cancel", s.withAuth(http.HandlerFunc(s.cancelModelDetectionJob)))
 	mux.Handle("POST /api/v1/providers/{id}/model-probes", s.withAuth(http.HandlerFunc(s.probeProviderModel)))
 	mux.Handle("POST /api/v1/providers/add-models", s.withAuth(http.HandlerFunc(s.addModelsHandler)))
+	mux.Handle("GET /api/v1/claude-accounts", s.withAuth(s.withClaudeAccounts(s.listClaudeAccounts)))
+	mux.Handle("POST /api/v1/claude-accounts/login", s.withAuth(s.withClaudeAccounts(s.startClaudeLogin)))
+	mux.Handle("GET /api/v1/claude-accounts/login/{id}", s.withAuth(s.withClaudeAccounts(s.getClaudeLogin)))
+	mux.Handle("POST /api/v1/claude-accounts/login/{id}/callback", s.withAuth(s.withClaudeAccounts(s.submitClaudeCallback)))
+	mux.Handle("DELETE /api/v1/claude-accounts/login/{id}", s.withAuth(s.withClaudeAccounts(s.cancelClaudeLogin)))
+	mux.Handle("POST /api/v1/claude-accounts/import-local", s.withAuth(s.withClaudeAccounts(s.importLocalClaudeAccount)))
+	mux.Handle("POST /api/v1/claude-accounts/import-json", s.withAuth(s.withClaudeAccounts(s.importJSONClaudeAccount)))
+	mux.Handle("PATCH /api/v1/claude-accounts/{id}", s.withAuth(s.withClaudeAccounts(s.renameClaudeAccount)))
+	mux.Handle("POST /api/v1/claude-accounts/{id}/refresh", s.withAuth(s.withClaudeAccounts(s.refreshClaudeAccount)))
+	mux.Handle("DELETE /api/v1/claude-accounts/{id}", s.withAuth(s.withClaudeAccounts(s.deleteClaudeAccount)))
 	mux.Handle("GET /api/v1/agy-accounts", s.withAuth(http.HandlerFunc(s.listAgyAccounts)))
 	mux.Handle("POST /api/v1/agy-accounts/local-usage", s.withAuth(http.HandlerFunc(s.checkLocalAgyUsage)))
 	mux.Handle("POST /api/v1/agy-accounts/{id}/switch-local", s.withAuth(http.HandlerFunc(s.switchLocalAgyAccount)))

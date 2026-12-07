@@ -10,41 +10,45 @@ import (
 )
 
 type runtimeSelectionInput struct {
-	WorkspaceID    string
-	Backend        string
-	ModelSource    string
-	ModelID        string
-	WireModel      string
-	CodexAccountID string
-	AgyAccountID   string
-	AccountMode    string
+	WorkspaceID     string
+	Backend         string
+	ModelSource     string
+	ModelID         string
+	WireModel       string
+	CodexAccountID  string
+	AgyAccountID    string
+	ClaudeAccountID string
+	AccountMode     string
 }
 
 func (input runtimeSelectionInput) snapshotAccountMode(envGroupID, codexAccountID string) string {
 	if input.AccountMode != "" {
 		return input.AccountMode
 	}
-	return domain.LegacyRuntimeAccountMode(envGroupID, codexAccountID, input.AgyAccountID)
+	return domain.LegacyRuntimeAccountMode(envGroupID, codexAccountID, input.AgyAccountID, input.ClaudeAccountID)
 }
 
-func validateRuntimeAccountSelection(source, mode, codexID, agyID string) error {
+func validateRuntimeAccountSelection(source, mode, codexID, agyID, claudeID string) error {
 	if codexID != "" && source != domain.ModelSourceOfficial {
 		return fmt.Errorf("codex_account_id requires model_source=official")
 	}
 	if agyID != "" && source != domain.ModelSourceAgyNative {
 		return fmt.Errorf("agy_account_id requires model_source=agy_native")
 	}
+	if claudeID != "" && source != domain.ModelSourceClaudeNative {
+		return fmt.Errorf("claude_account_id requires model_source=claude_native")
+	}
 	switch mode {
 	case "":
 		return nil // Legacy callers infer the mode from source and account ID.
 	case domain.AccountModeWorkspace:
-		if source == domain.ModelSourceProvider || codexID != "" || agyID != "" {
+		if source == domain.ModelSourceProvider || codexID != "" || agyID != "" || claudeID != "" {
 			return fmt.Errorf("workspace account_mode requires an Official source without an account ID")
 		}
 	case domain.AccountModeManaged:
 		if !((source == domain.ModelSourceOfficial && codexID != "") ||
-			(source == domain.ModelSourceAgyNative && agyID != "")) {
-			return fmt.Errorf("managed account_mode requires a Codex or agy Official account ID")
+			(source == domain.ModelSourceAgyNative && agyID != "") || (source == domain.ModelSourceClaudeNative && claudeID != "")) {
+			return fmt.Errorf("managed account_mode requires an Official account ID")
 		}
 	default:
 		return fmt.Errorf("account_mode must be workspace or managed")
@@ -65,8 +69,9 @@ func (s *Service) resolveRuntimeSelection(
 	}
 	input.CodexAccountID = strings.TrimSpace(input.CodexAccountID)
 	input.AgyAccountID = strings.TrimSpace(input.AgyAccountID)
+	input.ClaudeAccountID = strings.TrimSpace(input.ClaudeAccountID)
 	input.AccountMode = strings.TrimSpace(input.AccountMode)
-	if err := validateRuntimeAccountSelection(source, input.AccountMode, input.CodexAccountID, input.AgyAccountID); err != nil {
+	if err := validateRuntimeAccountSelection(source, input.AccountMode, input.CodexAccountID, input.AgyAccountID, input.ClaudeAccountID); err != nil {
 		return domain.Model{}, domain.EnvGroup{}, "", err
 	}
 	if source == domain.ModelSourceOfficial {
@@ -152,6 +157,11 @@ func (s *Service) resolveClaudeNativeSelection(
 ) (domain.Model, domain.EnvGroup, string, error) {
 	if backend := strings.TrimSpace(input.Backend); backend != "" && backend != "claude" {
 		return domain.Model{}, domain.EnvGroup{}, "", fmt.Errorf("Claude native account requires the claude backend")
+	}
+	if input.ClaudeAccountID != "" {
+		if err := s.claudeAccountAvailable(ctx, input.ClaudeAccountID); err != nil {
+			return domain.Model{}, domain.EnvGroup{}, "", err
+		}
 	}
 	wireModel := strings.ToLower(strings.TrimSpace(input.WireModel))
 	if wireModel == "" {

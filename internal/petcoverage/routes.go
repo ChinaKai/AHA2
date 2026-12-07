@@ -61,9 +61,11 @@ var nonRouteHandleCalls = map[string]string{}
 // wrapper missing here fails the scan instead of silently becoming
 // transport_auth.
 var boundaries = map[string]string{
-	"withAgentCapability":   "agent_turn",
-	"withOwnerOrAgentAuth":  "owner_or_agent",
-	"withAuth":              "owner_session",
+	"withAgentCapability":  "agent_turn",
+	"withOwnerOrAgentAuth": "owner_or_agent",
+	"withAuth":             "owner_session",
+	// Availability and no-store headers. The outer withAuth provides authentication.
+	"withClaudeAccounts":    "handler_guard",
 	"withChannelCapability": "channel_runtime",
 	"auth":                  "device_token",
 	// Owner session plus CSRF, a configured-origin check and a refusal of

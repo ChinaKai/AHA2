@@ -21,6 +21,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/backend"
+	"github.com/ChinaKai/AHA2/internal/claudeaccount"
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
@@ -260,6 +261,7 @@ type Service struct {
 	mcpToolRefreshBudget time.Duration
 	prompts              *prompt.Engine
 	agyAccounts          *agyaccount.Manager
+	claudeAccounts       *claudeaccount.Manager
 	codex                *codexaccount.Manager
 	proxyRuntime         ProxyRuntime
 	petChannels          PetChannelSender
@@ -433,6 +435,17 @@ func (s *Service) SetWorkspaceDetector(detect func(context.Context, domain.Works
 	s.workspaceDetector = detect
 }
 
+func (s *Service) SetClaudeAccountManager(manager *claudeaccount.Manager) {
+	s.claudeAccounts = manager
+}
+
+func (s *Service) claudeAccountAvailable(ctx context.Context, id string) error {
+	if s.claudeAccounts == nil {
+		return claudeaccount.ErrUnavailable
+	}
+	return s.claudeAccounts.Select(ctx, id)
+}
+
 func (s *Service) SetAgyAccountManager(manager *agyaccount.Manager) {
 	s.agyAccounts = manager
 }
@@ -500,6 +513,7 @@ type CreateTaskInput struct {
 	WireModel           string
 	CodexAccountID      string
 	AgyAccountID        string
+	ClaudeAccountID     string
 	AccountMode         string
 	ReasoningEffort     string
 	FastMode            bool
@@ -654,7 +668,7 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 	}
 	selection := runtimeSelectionInput{
 		WorkspaceID: workspace.ID, Backend: input.Backend, ModelSource: input.ModelSource, ModelID: input.ModelID,
-		WireModel: input.WireModel, CodexAccountID: input.CodexAccountID, AgyAccountID: strings.TrimSpace(input.AgyAccountID), AccountMode: strings.TrimSpace(input.AccountMode),
+		WireModel: input.WireModel, CodexAccountID: input.CodexAccountID, AgyAccountID: strings.TrimSpace(input.AgyAccountID), ClaudeAccountID: strings.TrimSpace(input.ClaudeAccountID), AccountMode: strings.TrimSpace(input.AccountMode),
 	}
 	model, envGroup, accountID, err := s.resolveRuntimeSelection(ctx, selection)
 	if err != nil {
@@ -673,15 +687,15 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		return domain.Task{}, err
 	}
 	snapshot := domain.RuntimeConfigSnapshot{
-		ID:                  domain.NewID("runtime"),
-		WorkspaceID:         workspace.ID,
-		Backend:             model.Backend,
-		ModelID:             model.ID,
-		WireModel:           model.WireModel,
-		EnvGroupID:          envGroup.ID,
-		EnvGroupRevision:    envGroup.Revision,
-		CodexAccountID:      accountID,
-		AgyAccountID:        selection.AgyAccountID,
+		ID:               domain.NewID("runtime"),
+		WorkspaceID:      workspace.ID,
+		Backend:          model.Backend,
+		ModelID:          model.ID,
+		WireModel:        model.WireModel,
+		EnvGroupID:       envGroup.ID,
+		EnvGroupRevision: envGroup.Revision,
+		CodexAccountID:   accountID,
+		AgyAccountID:     selection.AgyAccountID, ClaudeAccountID: selection.ClaudeAccountID,
 		AccountMode:         selection.snapshotAccountMode(envGroup.ID, accountID),
 		ProxyEnabled:        input.ProxyEnabled,
 		ReasoningEffort:     input.ReasoningEffort,
@@ -1426,9 +1440,9 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
-	if snapshot.AccountMode != "" {
+	if snapshot.AccountMode != "" || snapshot.ClaudeAccountID != "" {
 		source := snapshot.ModelSource()
-		if err := validateRuntimeAccountSelection(source, snapshot.AccountMode, snapshot.CodexAccountID, snapshot.AgyAccountID); err != nil {
+		if err := validateRuntimeAccountSelection(source, snapshot.AccountMode, snapshot.CodexAccountID, snapshot.AgyAccountID, snapshot.ClaudeAccountID); err != nil {
 			s.failTurn(ctx, &turn, task, err)
 			return
 		}
@@ -1443,6 +1457,25 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			return // cancellation is settled by the Turn's outer defer
 		}
 		defer unlock()
+	}
+	if snapshot.ClaudeAccountID != "" {
+		if snapshot.Backend != "claude" || s.claudeAccounts == nil {
+			s.failTurn(ctx, &turn, task, claudeaccount.ErrUnavailable)
+			return
+		}
+		unlock, err := s.claudeAccounts.LockAccount(ctx, snapshot.ClaudeAccountID)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		if runner, ok := workspacepkg.RunnerFor(workspace).(*workspacepkg.SSHRunner); ok {
+			platform, err := runner.ResolvePlatform(ctx)
+			if err != nil {
+				s.failTurn(ctx, &turn, task, fmt.Errorf("could not resolve the Claude workspace platform"))
+				return
+			}
+			workspace.Platform = platform
+		}
 	}
 	// The backend command is read before the Agent API setup: when it is a Node
 	// script, its shebang is the proof that the workspace has a node runtime for
@@ -1550,7 +1583,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	} else {
 		reusableSession, reusableSessionErr = s.store.ReusableBackendSessionForAccounts(
 			ctx, task.ID, turn.AgentID, workspace.ID, snapshot.Backend, model.ID,
-			snapshot.EnvGroupRevision, snapshot.CodexAccountID, snapshot.AgyAccountID, identityContext,
+			snapshot.EnvGroupRevision, snapshot.CodexAccountID, snapshot.AgyAccountID, snapshot.ClaudeAccountID, identityContext,
 		)
 	}
 	if reusableSessionErr != nil && !errors.Is(reusableSessionErr, sql.ErrNoRows) {
@@ -1710,7 +1743,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		// its session and is never interrupted here.
 		home, _ := workspacepkg.SessionHomeFor(workspacepkg.SessionHomeInput{
 			Backend: snapshot.Backend, Workspace: workspace, WorkDir: workDir,
-			SessionID: reusableSession.ID, CodexAccountID: reusableSession.CodexAccountID,
+			SessionID: reusableSession.ID, CodexAccountID: reusableSession.CodexAccountID, ClaudeAccountID: reusableSession.ClaudeAccountID,
 			EnvGroupID: snapshot.EnvGroupID, AccountMode: snapshot.AccountMode,
 		})
 		// The two identifiers are alternatives, not a primary and a fallback: the
@@ -1859,7 +1892,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			return
 		}
 		environment["CODEX_HOME"] = envHome
-	} else if snapshot.Backend == "claude" {
+	} else if snapshot.Backend == "claude" && snapshot.ClaudeAccountID == "" {
 		// Env-provider Claude runs keep their transcript out of the operator's
 		// own ~/.claude. The native source authenticates with that account, so it
 		// keeps the default directory and is not redirected here.
@@ -1883,6 +1916,35 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			return
 		}
 		environment[home.EnvName] = home.Dir
+	}
+	var syncClaudeProfile func() error
+	if snapshot.ClaudeAccountID != "" {
+		runner := workspacepkg.RunnerFor(workspace)
+		home, _ := workspacepkg.SessionHomeFor(workspacepkg.SessionHomeInput{
+			Backend: "claude", Workspace: workspace, WorkDir: workDir,
+			SessionID: sessionID, EnvGroupID: snapshot.EnvGroupID, ClaudeAccountID: snapshot.ClaudeAccountID,
+		})
+		profile, prepareErr := s.claudeAccounts.PrepareProfile(ctx, snapshot.ClaudeAccountID, workspace, runner, home.Dir)
+		defer func() {
+			if syncClaudeProfile != nil || prepareErr != nil {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+				defer cancel()
+				if err := profile.RemoveCredential(cleanup); err != nil {
+					log.Printf("turn %s: %v", turn.ID, err)
+				}
+			}
+		}()
+		if prepareErr != nil {
+			s.failTurn(ctx, &turn, task, prepareErr)
+			return
+		}
+		workspacepkg.ManagedClaudeEnvironment(environment)
+		environment[home.EnvName] = home.Dir
+		syncClaudeProfile = func() error {
+			syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			return s.claudeAccounts.SyncProfile(syncCtx, snapshot.ClaudeAccountID, profile)
+		}
 	}
 	var agyProfile workspacepkg.AgyProfile
 	var agyProfileHandled bool
@@ -1959,6 +2021,16 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)
 		s.recordExecutionEvent(context.Background(), turn, event)
 	})
+	if syncClaudeProfile != nil {
+		syncErr := syncClaudeProfile()
+		syncClaudeProfile = nil
+		if syncErr != nil {
+			log.Printf("turn %s: %v", turn.ID, syncErr)
+			if executeErr == nil {
+				executeErr = syncErr
+			}
+		}
+	}
 	if agyProfile.Dir != "" {
 		agyProfileHandled = true
 		var syncErr error
@@ -2024,7 +2096,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	backendSession := domain.BackendSession{
 		ID: sessionID, TaskID: task.ID, AgentID: turn.AgentID, WorkspaceID: workspace.ID,
 		Backend: snapshot.Backend, ModelID: model.ID, EnvGroupRevision: snapshot.EnvGroupRevision,
-		CodexAccountID: snapshot.CodexAccountID, AgyAccountID: snapshot.AgyAccountID, IdentityContext: identityContext,
+		CodexAccountID: snapshot.CodexAccountID, AgyAccountID: snapshot.AgyAccountID, ClaudeAccountID: snapshot.ClaudeAccountID, IdentityContext: identityContext,
 		ProviderSession: result.ProviderSessionID, Status: "active", CreatedAt: now, LastUsedAt: now,
 	}
 	if len(latestSessionUsage) > 0 {

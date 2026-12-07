@@ -5,6 +5,7 @@ import type {
   AssistantToolEvent,
   AuthStatus,
   CodexAccount,
+  ClaudeAccount,
   AgyAccount,
   AgyImportResult,
   AgyLocalLogin,
@@ -706,6 +707,10 @@ class APIClient {
 
   createOnboardingTask(payload: {workspace_id: string; model_id: string; title: string; request: string}): Promise<{task: Task}> {
     return this.request("/api/v1/onboarding/task", {method: "POST", body: JSON.stringify(payload)});
+  }
+
+  claudeAccounts(): Promise<{accounts: ClaudeAccount[]}> {
+    return this.request("/api/v1/claude-accounts");
   }
 
   agyAccounts(): Promise<{accounts: AgyAccount[]; local_login: AgyLocalLogin | null; local_usage: AgyLocalUsage | null}> {

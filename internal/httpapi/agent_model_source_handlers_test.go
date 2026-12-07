@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/claudeaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -87,7 +89,20 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	service := app.NewService(database, nil, nil)
+	secretStore, err := secrets.Open(filepath.Join(t.TempDir(), "secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude := domain.ClaudeAccount{ID: "claude-http-source", Label: "Managed Claude", Status: "ready",
+		CredentialConfigured: true, CredentialRef: "claude-account/claude-http-source/test", CreatedAt: now, UpdatedAt: now}
+	if err := secretStore.PutClaudeCredential(claude.CredentialRef, `{"claudeAiOauth":{"accessToken":"fixture","refreshToken":"fixture","expiresAt":4102444800000}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.InsertClaudeAccount(ctx, claude); err != nil {
+		t.Fatal(err)
+	}
+	service := app.NewService(database, secretStore, nil)
+	service.SetClaudeAccountManager(claudeaccount.New(ctx, database, secretStore, "", nil))
 	task, err := service.CreateTask(ctx, app.CreateTaskInput{
 		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "HTTP source task", Request: "test",
 		Isolation: "inplace", Backend: "codex", ModelSource: domain.ModelSourceProvider, ModelID: model.ID,
@@ -149,10 +164,31 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 		t.Fatalf("missing agent status=%d response=%#v", status, response)
 	}
 
+	t.Run("change Claude account mode", func(t *testing.T) {
+		code, result := patchAgentConfigForTest(t, server, task.ID, "main", map[string]any{
+			"model_source": "claude_native", "wire_model": "sonnet", "account_mode": "managed", "claude_account_id": claude.ID,
+		})
+		if code != http.StatusOK || !result.OK {
+			t.Fatalf("managed selection: %d, %s", code, result.Error)
+		}
+		agents, err := service.TaskAgents(ctx, task.ID)
+		if err != nil || len(agents) != 1 || agents[0].ClaudeAccountID != claude.ID {
+			t.Fatal("HTTP patch lost the selected account")
+		}
+		code, result = patchAgentConfigForTest(t, server, task.ID, "main", map[string]any{"model_source": "claude_native", "account_mode": "workspace"})
+		if code != http.StatusOK || !result.OK {
+			t.Fatalf("workspace selection: %d, %s", code, result.Error)
+		}
+		agents, err = service.TaskAgents(ctx, task.ID)
+		if err != nil || len(agents) != 1 || agents[0].ClaudeAccountID != "" {
+			t.Fatal("HTTP patch did not clear the managed account")
+		}
+	})
+
 	t.Run("create and persist explicit login modes", func(t *testing.T) {
 		for _, tc := range []struct {
-			name, backend, source, mode, codexID, agyID string
-			want                                        int
+			name, backend, source, mode, codexID, agyID, claudeID string
+			want                                                  int
 		}{
 			{name: "Codex workspace", backend: "codex", source: "official", mode: "workspace", want: http.StatusCreated},
 			{name: "Codex managed", backend: "codex", source: "official", mode: "managed", codexID: account.ID, want: http.StatusCreated},
@@ -164,7 +200,11 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 			{name: "agy missing account", backend: "agy", source: "agy_native", mode: "managed", want: http.StatusBadRequest},
 			{name: "agy unavailable account", backend: "agy", source: "agy_native", mode: "managed", agyID: "missing", want: http.StatusBadRequest},
 			{name: "Claude workspace", backend: "claude", source: "claude_native", mode: "workspace", want: http.StatusCreated},
-			{name: "Claude managed", backend: "claude", source: "claude_native", mode: "managed", want: http.StatusBadRequest},
+			{name: "Claude managed", backend: "claude", source: "claude_native", mode: "managed", claudeID: claude.ID, want: http.StatusCreated},
+			{name: "Claude missing account", backend: "claude", source: "claude_native", mode: "managed", want: http.StatusBadRequest},
+			{name: "Claude unavailable account", backend: "claude", source: "claude_native", mode: "managed", claudeID: "missing", want: http.StatusBadRequest},
+			{name: "Claude workspace rejects managed ID", backend: "claude", source: "claude_native", mode: "workspace", claudeID: claude.ID, want: http.StatusBadRequest},
+			{name: "Claude ID rejects other source", backend: "codex", source: "official", mode: "workspace", claudeID: claude.ID, want: http.StatusBadRequest},
 			{name: "Provider with account mode", backend: "codex", source: "provider", mode: "workspace", want: http.StatusBadRequest},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -172,7 +212,7 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 					"project_id": project.ID, "workspace_id": workspace.ID, "title": tc.name,
 					"request": "Test", "start_mode": "manual", "backend": tc.backend,
 					"model_source": tc.source, "account_mode": tc.mode,
-					"codex_account_id": tc.codexID, "agy_account_id": tc.agyID,
+					"codex_account_id": tc.codexID, "agy_account_id": tc.agyID, "claude_account_id": tc.claudeID,
 				}
 				if tc.codexID != "" {
 					payload["wire_model"] = "gpt-official"
@@ -198,7 +238,7 @@ func TestUpdateAgentConfigHTTPReportsSourceChangesAndRejections(t *testing.T) {
 					t.Fatal(err)
 				}
 				snapshot, err := database.RuntimeSnapshot(ctx, response.Task.RuntimeConfigSnapshotID)
-				if err != nil || snapshot.AccountMode != tc.mode || snapshot.CodexAccountID != tc.codexID || snapshot.AgyAccountID != tc.agyID {
+				if err != nil || snapshot.AccountMode != tc.mode || snapshot.CodexAccountID != tc.codexID || snapshot.AgyAccountID != tc.agyID || snapshot.ClaudeAccountID != tc.claudeID {
 					t.Fatalf("runtime mode or account did not round trip: %#v, %v", snapshot, err)
 				}
 			})

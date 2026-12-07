@@ -1,4 +1,4 @@
-import type {AgyAccount, ClaudeModelOption, CodexAccount, CodexModelOption, Model, WorkspaceProbe} from "./types.js";
+import type {AgyAccount, ClaudeAccount, ClaudeModelOption, CodexAccount, CodexModelOption, Model, WorkspaceProbe} from "./types.js";
 import {t} from "./i18n.js";
 import {supportedBackendName} from "./backends.js";
 
@@ -8,6 +8,7 @@ export type RuntimeSelection = {
   model_id?: string;
   codex_account_id?: string;
   agy_account_id?: string;
+  claude_account_id?: string;
   account_mode?: string;
   wire_model?: string;
   stream_idle_timeout_ms?: number;
@@ -72,11 +73,11 @@ const managedAccountPrefix = "managed:";
 const unavailableAccount = "unavailable";
 
 function savedAccountChoice(source: string, selection: RuntimeSelection): string {
-  const accountID = source === "official" ? selection.codex_account_id : source === "agy_native" ? selection.agy_account_id : "";
+  const accountID = source === "official" ? selection.codex_account_id : source === "agy_native" ? selection.agy_account_id : selection.claude_account_id;
   return accountID && selection.account_mode !== workspaceAccount ? managedAccountPrefix + accountID : workspaceAccount;
 }
 
-function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], selection: RuntimeSelection): {html: string; unavailable: boolean} {
+function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], claudeAccounts: ClaudeAccount[], selection: RuntimeSelection): {html: string; unavailable: boolean} {
   const selected = savedAccountChoice(source, selection);
   const choices = source === "official" ? accounts
     .map(account => ({
@@ -84,12 +85,11 @@ function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAcco
       label: accountName(account),
       available: Boolean(account.credential_configured && (!account.status || account.status === "ready")),
     }))
-    : source === "agy_native" ? agyAccounts.map(account => ({
+    : (source === "agy_native" ? agyAccounts : claudeAccounts).map(account => ({
       id: account.id,
-      label: account.label === account.email ? account.email : `${account.label} · ${account.email}`,
-      available: account.credential_configured,
-    }))
-      : [];
+      label: account.email && account.label !== account.email ? `${account.label} · ${account.email}` : account.label || account.id,
+      available: account.credential_configured && (!("status" in account) || account.status === "ready"),
+    }));
   const saved = choices.find(({id}) => selected === managedAccountPrefix + id);
   const unavailable = selected !== workspaceAccount && !saved?.available;
   const options = choices.map(({id, label, available}) => {
@@ -113,18 +113,19 @@ export function runtimeWorkspaceLoginSource(prefix: string): string | undefined 
   if (account && !account.disabled && account.value === workspaceAccount) return account.dataset.source;
 }
 
-export function runtimeAccountPayload(source: string, choice: unknown): {account_mode?: string; codex_account_id?: string; agy_account_id?: string} {
+export function runtimeAccountPayload(source: string, choice: unknown): {account_mode?: string; codex_account_id?: string; agy_account_id?: string; claude_account_id?: string} {
   if (!accountSources.includes(source)) return {};
   if (choice === unavailableAccount) throw new Error(runtimeAccountHelp(true));
   if (choice === workspaceAccount) return {account_mode: workspaceAccount};
   const value = typeof choice === "string" && choice.startsWith(managedAccountPrefix) ? choice.slice(managedAccountPrefix.length) : "";
   if (value && source === "official") return {account_mode: "managed", codex_account_id: value};
   if (value && source === "agy_native") return {account_mode: "managed", agy_account_id: value};
+  if (value && source === "claude_native") return {account_mode: "managed", claude_account_id: value};
   throw new Error(t("task.account.required"));
 }
 
-function runtimeAccountHTML(prefix: string, source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], selection: RuntimeSelection): string {
-  const catalogs = accountSources.map(key => ({key, ...runtimeAccountOptions(key, accounts, agyAccounts, selection)}));
+function runtimeAccountHTML(prefix: string, source: string, accounts: CodexAccount[], agyAccounts: AgyAccount[], claudeAccounts: ClaudeAccount[], selection: RuntimeSelection): string {
+  const catalogs = accountSources.map(key => ({key, ...runtimeAccountOptions(key, accounts, agyAccounts, claudeAccounts, selection)}));
   const current = catalogs.find(({key}) => key === source);
   const options = catalogs.map(({key, html}) => `<template id="${prefix}-account-options-${key}">${html}</template>`).join("");
   return `<div id="${prefix}-account-field" class="runtime-picker" ${current ? "" : "hidden"}>
@@ -306,7 +307,7 @@ export function runtimeFieldsHTML(
   accounts: CodexAccount[],
   selection: RuntimeSelection = {},
   className = "",
-  options: {fastMode?: "inline" | "external"; agyAccounts?: AgyAccount[]} = {},
+  options: {fastMode?: "inline" | "external"; agyAccounts?: AgyAccount[]; claudeAccounts?: ClaudeAccount[]} = {},
 ): string {
   const source = selection.model_source === "official"
     ? "official"
@@ -340,7 +341,7 @@ export function runtimeFieldsHTML(
         : agy ? option("agy_native", "agy Official", true) : option("env", "Provider", true)}</select></label>
   </div>
   <div class="field-help field-error" id="${prefix}-backend-error" role="alert" hidden></div>
-  ${runtimeAccountHTML(prefix, accountSource, accounts, options.agyAccounts || [], selection)}
+  ${runtimeAccountHTML(prefix, accountSource, accounts, options.agyAccounts || [], options.claudeAccounts || [], selection)}
   <label id="${prefix}-env-model-field" class="runtime-picker${runtimeClass}" ${official || native || agy ? "hidden" : ""}>Provider 模型<select name="model_id" id="${prefix}-model" ${official || native || agy ? "disabled" : "required"}>${envModelOptions(envModels, selection.model_id || "")}</select></label>
   <div id="${prefix}-official-fields" class="two runtime-picker${runtimeClass}" ${official ? "" : "hidden"}>
     <label>官方模型<select name="wire_model" id="${prefix}-wire-model" data-workspace-model="${escapeHTML(savedCodexModel)}" data-workspace-ready="false" ${official && codexChoice !== workspaceAccount ? "required" : "disabled"}>${wireModels.map(model => option(model.wire_model, model.display_name || model.wire_model, model.wire_model === selection.wire_model)).join("")}</select></label>
@@ -474,12 +475,9 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   wireSelect.dataset.workspaceReady = String(Boolean(codexCatalog?.ready));
   const codexWorkspaceHelp = document.querySelector<HTMLElement>(`#${prefix}-codex-workspace-help`);
   if (codexWorkspaceHelp) codexWorkspaceHelp.hidden = accountSelect.value !== workspaceAccount;
-  nativeFields.hidden = !native;
+  nativeFields.hidden = !native || accountUnavailable;
+  syncClaudeOfficialFields(prefix);
   const claudeCatalog = claudeOfficialCatalogs.get(prefix);
-  const preserveUnavailable = sourceSelect.dataset.initialOfficial === "true" && claudeCatalog?.availability !== "ready";
-  nativeSelect.disabled = !native || (claudeCatalog?.availability !== "ready" && !preserveUnavailable);
-  nativeSelect.required = native && claudeCatalog?.availability === "ready";
-  nativeSelect.dataset.ready = claudeCatalog?.availability === "ready" ? "true" : "false";
   if (agyFields && agySelect) {
     agyFields.hidden = !agy || accountUnavailable;
     const status = document.querySelector<HTMLElement>(`#${prefix}-agy-native-status`);
@@ -512,10 +510,7 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
         : '<option value="">该账号暂无可用模型，请先刷新账号</option>';
     if (!available.some(model => model.wire_model === previousWire)) wireSelect.value = available[0]?.wire_model || "";
     selectedCodexModel = available.find(model => model.wire_model === wireSelect.value);
-  } else if (native) {
-    const previousNative = nativeSelect.value || "default";
-    nativeSelect.innerHTML = officialModelOptions(claudeCatalog, previousNative);
-  } else if (!official && !agy) {
+  } else if (!native && !official && !agy) {
     const previousModel = modelSelect.value;
     const available = models.filter(model => model.source !== "official" && model.source !== "claude_native" && model.backend === backend);
     modelSelect.innerHTML = available.length
@@ -572,23 +567,30 @@ export function setClaudeOfficialCatalog(prefix: string, catalog: ClaudeOfficial
 function syncClaudeOfficialFields(prefix: string): void {
   const sourceSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-model-source`);
   const catalog = claudeOfficialCatalogs.get(prefix);
-  if (!sourceSelect || !catalog) return;
+  if (!sourceSelect) return;
+  const account = document.querySelector<HTMLSelectElement>(`#${prefix}-account`);
+  const managed = account?.dataset.source === "claude_native" && account.value.startsWith(managedAccountPrefix);
+  const ready = managed || catalog?.availability === "ready";
   const officialOption = sourceSelect.querySelector<HTMLOptionElement>('option[value="claude_native"]');
   const status = document.querySelector<HTMLElement>(`#${prefix}-claude-native-status`);
   const modelSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-claude-native-model`);
   if (officialOption) {
-    officialOption.textContent = CLAUDE_OFFICIAL_LABELS[catalog.availability];
+    const managedOption = document.querySelector<HTMLTemplateElement>(`#${prefix}-account-options-claude_native`)?.content.querySelector('option[value^="managed:"]:not(:disabled)');
+    officialOption.textContent = CLAUDE_OFFICIAL_LABELS[managedOption ? "ready" : catalog?.availability || "unknown"];
   }
-  if (status) status.textContent = catalog.message || (catalog.availability === "ready"
-    ? `已检测到 ${catalog.models.length} 个可用模型。`
-    : "Official 暂不可用。");
+  if (status) status.textContent = managed ? "" : catalog?.message || "";
+  const help = status?.nextElementSibling as HTMLElement | null;
+  if (help) help.hidden = Boolean(managed);
   if (modelSelect) {
     const previous = modelSelect.value || "default";
-    const preserveUnavailable = sourceSelect.dataset.initialOfficial === "true" && catalog.availability !== "ready";
-    modelSelect.innerHTML = officialModelOptions(catalog, previous);
-    modelSelect.disabled = sourceSelect.value !== "claude_native" || (catalog.availability !== "ready" && !preserveUnavailable);
-    modelSelect.required = sourceSelect.value === "claude_native" && catalog.availability === "ready";
-    modelSelect.dataset.ready = catalog.availability === "ready" ? "true" : "false";
+    const preserveUnavailable = sourceSelect.dataset.initialOfficial === "true" && !ready;
+    modelSelect.innerHTML = managed && catalog?.availability !== "ready"
+      ? [...new Set(["default", "sonnet", "opus", "haiku", previous])]
+          .map(value => option(value, value === "default" ? "Claude 默认模型" : value, value === previous)).join("")
+      : officialModelOptions(catalog, previous);
+    modelSelect.disabled = sourceSelect.value !== "claude_native" || account?.value === unavailableAccount || (!ready && !preserveUnavailable);
+    modelSelect.required = !modelSelect.disabled && Boolean(ready);
+    modelSelect.dataset.ready = String(Boolean(ready));
   }
 }
 

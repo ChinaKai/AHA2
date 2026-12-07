@@ -44,9 +44,16 @@ type PetEnvGroupBrief struct {
 }
 
 type PetModelCatalog struct {
-	Models    []PetModelBrief    `json:"models"`
-	Providers []PetProviderBrief `json:"providers"`
-	EnvGroups []PetEnvGroupBrief `json:"env_groups"`
+	Models         []PetModelBrief         `json:"models"`
+	Providers      []PetProviderBrief      `json:"providers"`
+	EnvGroups      []PetEnvGroupBrief      `json:"env_groups"`
+	ClaudeAccounts []PetClaudeAccountBrief `json:"claude_accounts"`
+}
+
+type PetClaudeAccountBrief struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Status string `json:"status"`
 }
 
 // PetModelCatalog is a read-only, redacted view of AHA model configuration.
@@ -79,6 +86,16 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 		Models:    make([]PetModelBrief, 0, len(models)),
 		Providers: make([]PetProviderBrief, 0, len(providers)),
 		EnvGroups: make([]PetEnvGroupBrief, 0, len(groups)),
+	}
+	catalog.ClaudeAccounts = []PetClaudeAccountBrief{}
+	if s.claudeAccounts != nil {
+		accounts, err := s.claudeAccounts.List(ctx)
+		if err != nil {
+			return PetModelCatalog{}, err
+		}
+		for _, account := range accounts {
+			catalog.ClaudeAccounts = append(catalog.ClaudeAccounts, PetClaudeAccountBrief{ID: account.ID, Label: account.Label, Status: account.Status})
+		}
 	}
 	for _, model := range models {
 		source := strings.TrimSpace(model.Source)

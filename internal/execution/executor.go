@@ -202,10 +202,13 @@ func (executor Executor) runClaude(ctx context.Context, adapter backend.Claude, 
 	workDir := taskWorkDir(request)
 	home, _ := workspace.SessionHomeFor(workspace.SessionHomeInput{
 		Backend: "claude", Workspace: request.Workspace, WorkDir: workDir,
-		SessionID: request.BackendSessionID, EnvGroupID: request.Snapshot.EnvGroupID,
+		SessionID: request.BackendSessionID, EnvGroupID: request.Snapshot.EnvGroupID, ClaudeAccountID: request.Snapshot.ClaudeAccountID,
 	})
 	configDir := home.Dir
-	if home.EnvName != "" {
+	if request.Snapshot.ClaudeAccountID != "" {
+		workspace.ManagedClaudeEnvironment(environment)
+		environment["CLAUDE_CONFIG_DIR"] = home.Dir
+	} else if home.EnvName != "" {
 		runner := workspace.RunnerFor(request.Workspace)
 		// A session can only be resumed from the config directory that holds its
 		// transcript. Sessions created before this isolation existed live in the
@@ -229,6 +232,7 @@ func (executor Executor) runClaude(ctx context.Context, adapter backend.Claude, 
 	}
 	backendRequest := newBackendRequest(request, model, environment)
 	backendRequest.ClaudeConfigDir = configDir
+	backendRequest.ClaudeManagedAccount = request.Snapshot.ClaudeAccountID != ""
 	result, err := adapter.Execute(ctx, backendRequest, func(event backend.Event) {
 		emit(app.ExecutionEvent{Type: event.Type, Data: event.Data})
 	})
@@ -250,7 +254,7 @@ func (executor Executor) runClaude(ctx context.Context, adapter backend.Claude, 
 //
 // Non-native sources carry their own credentials and are left untouched.
 func lendNativeClaudeCredential(ctx context.Context, request app.ExecutionRequest, environment map[string]string) map[string]string {
-	if request.Snapshot.EnvGroupID != domain.ClaudeNativeEnvGroupID {
+	if request.Snapshot.EnvGroupID != domain.ClaudeNativeEnvGroupID || request.Snapshot.ClaudeAccountID != "" {
 		return environment
 	}
 	runner := workspace.RunnerFor(request.Workspace)

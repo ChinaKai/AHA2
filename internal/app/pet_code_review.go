@@ -19,6 +19,7 @@ import (
 type PetRequestCodeReviewInput struct {
 	TaskID          string   `json:"task_id"`
 	ReviewModelID   string   `json:"review_model_id"`
+	ClaudeAccountID *string  `json:"claude_account_id"`
 	Focus           string   `json:"focus"`
 	Filesystem      string   `json:"filesystem"`
 	ReasoningEffort string   `json:"reasoning_effort"`
@@ -130,9 +131,16 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	}
 	sourceAgent := "main"
 	sourceModelID := ""
+	claudeAccountID := ""
 	if agents, agentErr := s.TaskAgents(ctx, source.ID); agentErr == nil && len(agents) > 0 {
 		sourceAgent = agents[0].AgentID
 		sourceModelID = agents[0].ModelID
+		if selection.ModelSource == domain.ModelSourceClaudeNative {
+			claudeAccountID = agents[0].ClaudeAccountID
+		}
+	}
+	if input.ClaudeAccountID != nil {
+		claudeAccountID = strings.TrimSpace(*input.ClaudeAccountID)
 	}
 	if sourceModelID == "" {
 		return PetCodeReviewResult{}, fmt.Errorf("无法读取源 Task 模型，不能创建独立评审")
@@ -147,7 +155,7 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	// rule.
 	resolvedReviewModel, _, _, err := s.resolveRuntimeSelection(ctx, runtimeSelectionInput{
 		WorkspaceID: source.WorkspaceID, Backend: selection.Backend, ModelSource: selection.ModelSource,
-		ModelID: selection.ModelID, WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID,
+		ModelID: selection.ModelID, WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID, ClaudeAccountID: claudeAccountID,
 	})
 	if err != nil {
 		return PetCodeReviewResult{}, err
@@ -164,7 +172,7 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	review, err := s.CreateTask(ctx, CreateTaskInput{
 		ProjectID: source.ProjectID, WorkspaceID: source.WorkspaceID, Title: title, Request: request,
 		Backend: selection.Backend, ModelSource: selection.ModelSource, ModelID: selection.ModelID,
-		WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID,
+		WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID, ClaudeAccountID: claudeAccountID,
 		ReasoningEffort: reasoningEffort, Filesystem: filesystem, Approval: "never",
 		CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled",
 		Isolation: "inplace", StartMode: "manual", SkillIDs: skillIDs,

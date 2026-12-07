@@ -1,0 +1,174 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/auth"
+	"github.com/ChinaKai/AHA2/internal/claudeaccount"
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/secrets"
+	"github.com/ChinaKai/AHA2/internal/store"
+)
+
+func TestClaudeAccountsAPIIsOwnerOnlyAndRedacted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses the POSIX CLI fixture")
+	}
+	ctx, dir := t.Context(), t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("TMPDIR", dir)
+	db, err := store.Open(ctx, filepath.Join(dir, "aha.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	vault, err := secrets.Open(filepath.Join(dir, "secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(dir, "claude-fixture")
+	const credential = `{"claudeAiOauth":{"accessToken":"fixture-private-access","refreshToken":"fixture-private-refresh","expiresAt":4102444800000,"scopes":["user:inference"]}}`
+	script := `#!/bin/sh
+set -eu
+case "$*" in
+  --version) echo '2.1.337 (Claude Code)';;
+  'auth status --json')
+    if grep -q rejected .credentials.json; then cat .credentials.json >&2; exit 1; fi
+    echo '{"loggedIn":true,"authMethod":"claude.ai","email":"owner@example.test","subscriptionType":"pro"}';;
+  'auth login --claudeai')
+    echo 'https://claude.ai/oauth/authorize?state=fixture-state'
+    IFS= read -r code
+    [ "$code" = 'fixture-code#fixture-state' ]
+    printf '%s' '` + credential + `' > .credentials.json;;
+  *) exit 1;;
+esac
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	manager := claudeaccount.New(ctx, db, vault, binary, nil)
+	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), ClaudeAccounts: manager}).Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, Timeout: 8 * time.Second}
+	const prefix = "/api/v1/claude-accounts"
+	call := func(method, endpoint, csrf, body string, want int) []byte {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, server.URL+prefix+endpoint, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s got %d, want %d", method, endpoint, resp.StatusCode, want)
+		}
+		for _, marker := range []string{"fixture-private", "accessToken", "refreshToken", "claudeAiOauth", "credential_ref", "fixture-code"} {
+			if strings.Contains(string(raw), marker) {
+				t.Fatalf("%s %s disclosed credential material", method, endpoint)
+			}
+		}
+		return raw
+	}
+	routes := [][2]string{
+		{"GET", ""}, {"POST", "/login"}, {"GET", "/login/example"}, {"POST", "/login/example/callback"},
+		{"DELETE", "/login/example"}, {"POST", "/import-local"}, {"POST", "/import-json"}, {"PATCH", "/example"},
+		{"POST", "/example/refresh"}, {"DELETE", "/example"},
+	}
+	for _, route := range routes {
+		call(route[0], route[1], "", "{}", http.StatusUnauthorized)
+	}
+	csrf := registerOwner(t, client, server.URL)
+	call("POST", "/import-json", "", credential, http.StatusForbidden)
+	call("POST", "/import-local", csrf, "{}", http.StatusConflict)
+	if err := os.Mkdir(filepath.Join(dir, ".claude"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".claude", ".credentials.json"), []byte(credential), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Account  domain.ClaudeAccount   `json:"account"`
+		Login    claudeaccount.Login    `json:"login"`
+		Accounts []domain.ClaudeAccount `json:"accounts"`
+	}
+	if err := json.Unmarshal(call("POST", "/import-local", csrf, "{}", http.StatusOK), &response); err != nil {
+		t.Fatal(err)
+	}
+	id := response.Account.ID
+	if id == "" || response.Account.Email != "owner@example.test" {
+		t.Fatal("import did not return account metadata")
+	}
+	call("POST", "/import-json", csrf, strings.Replace(credential, "fixture-private-access", "fixture-private-rejected", 1), http.StatusBadRequest)
+	call("POST", "/import-json", csrf, credential, http.StatusOK)
+	call("PATCH", "/"+id, csrf, `{"label":"Work account"}`, http.StatusOK)
+	call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusOK)
+	if err := json.Unmarshal(call("GET", "", csrf, "", http.StatusOK), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Accounts) != 1 || response.Accounts[0].ID != id || response.Accounts[0].Label != "Work account" {
+		t.Fatal("account import, rename or listing did not preserve metadata")
+	}
+
+	readLogin := func(raw []byte) claudeaccount.Login {
+		t.Helper()
+		response.Login = claudeaccount.Login{}
+		if err := json.Unmarshal(raw, &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Login
+	}
+	login := readLogin(call("POST", "/login", csrf, "{}", http.StatusAccepted))
+	path := "/login/" + login.ID
+	poll := func(want string) claudeaccount.Login {
+		t.Helper()
+		until := time.Now().Add(5 * time.Second)
+		for time.Now().Before(until) {
+			current := readLogin(call("GET", path, csrf, "", http.StatusOK))
+			if current.Status == want {
+				return current
+			}
+			if current.Status == "failed" {
+				t.Fatal("login fixture failed")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("login did not reach %s", want)
+		return claudeaccount.Login{}
+	}
+	if poll("awaiting_callback").AuthorizationURL == "" {
+		t.Fatal("authorization URL missing")
+	}
+	call("POST", path+"/callback", csrf, `{"callback":"fixture-code#fixture-state"}`, http.StatusAccepted)
+	done := poll("succeeded")
+	if done.Account == nil || done.Account.ID != id || done.AuthorizationURL != "" {
+		t.Fatal("login failed to replace the same account")
+	}
+	cancelled := readLogin(call("POST", "/login", csrf, "{}", http.StatusAccepted))
+	if result := readLogin(call("DELETE", "/login/"+cancelled.ID, csrf, "", http.StatusOK)); result.Status != "cancelled" {
+		t.Fatal("cancel did not settle the login")
+	}
+	call("DELETE", "/"+id, csrf, "", http.StatusOK)
+	if refs := vault.ClaudeCredentialRefs(); len(refs) != 0 {
+		t.Fatal("deleted secret remains")
+	}
+}

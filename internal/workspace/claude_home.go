@@ -44,13 +44,14 @@ type SessionHome struct {
 
 // SessionHomeInput carries what the per-backend layouts need.
 type SessionHomeInput struct {
-	Backend        string
-	Workspace      domain.Workspace
-	WorkDir        string
-	SessionID      string
-	CodexAccountID string
-	EnvGroupID     string
-	AccountMode    string
+	Backend         string
+	Workspace       domain.Workspace
+	WorkDir         string
+	SessionID       string
+	CodexAccountID  string
+	ClaudeAccountID string
+	EnvGroupID      string
+	AccountMode     string
 }
 
 // SessionHomeFor resolves the session home for a backend.
@@ -68,7 +69,7 @@ func SessionHomeFor(input SessionHomeInput) (SessionHome, bool) {
 		}, true
 	case "claude":
 		home := SessionHome{Dir: ClaudeConfigDir(input.Workspace, input.WorkDir, input.SessionID)}
-		if input.EnvGroupID != domain.ClaudeNativeEnvGroupID {
+		if input.EnvGroupID != domain.ClaudeNativeEnvGroupID || input.ClaudeAccountID != "" {
 			// Runs with their own credentials can use a private config dir.
 			home.EnvName = "CLAUDE_CONFIG_DIR"
 		}

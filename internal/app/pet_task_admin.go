@@ -280,6 +280,7 @@ type PetUpdateTaskAgentInput struct {
 	WireModel       string  `json:"wire_model"`
 	CodexAccountID  string  `json:"codex_account_id"`
 	AgyAccountID    *string `json:"agy_account_id"`
+	ClaudeAccountID *string `json:"claude_account_id"`
 	ReasoningEffort string  `json:"reasoning_effort"`
 	Filesystem      string  `json:"filesystem"`
 	Approval        string  `json:"approval"`
@@ -310,8 +311,8 @@ func (s *Service) PetApplyTaskAgent(ctx context.Context, callerTaskID string, in
 	result, err := s.ApplyAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{
 		Backend: strings.TrimSpace(input.Backend), ModelSource: strings.TrimSpace(input.ModelSource),
 		ModelID: strings.TrimSpace(input.ModelID), WireModel: strings.TrimSpace(input.WireModel),
-		CodexAccountID:  strings.TrimSpace(input.CodexAccountID),
-		AgyAccountID:    input.AgyAccountID,
+		CodexAccountID: strings.TrimSpace(input.CodexAccountID),
+		AgyAccountID:   input.AgyAccountID, ClaudeAccountID: input.ClaudeAccountID,
 		ReasoningEffort: strings.TrimSpace(input.ReasoningEffort),
 		Filesystem:      strings.TrimSpace(input.Filesystem), Approval: strings.TrimSpace(input.Approval),
 		FastMode: input.FastMode,

@@ -46,6 +46,7 @@ type AgentTaskCreateInput struct {
 	WireModel       string  `json:"wire_model,omitempty"`
 	CodexAccountID  string  `json:"codex_account_id,omitempty"`
 	AgyAccountID    *string `json:"agy_account_id,omitempty"`
+	ClaudeAccountID *string `json:"claude_account_id,omitempty"`
 	AccountMode     string  `json:"account_mode,omitempty"`
 	ReasoningEffort string  `json:"reasoning_effort,omitempty"`
 }
@@ -809,6 +810,16 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 			accountMode = ""
 		}
 	}
+	claudeAccountID := ""
+	if modelSource == domain.ModelSourceClaudeNative && accountMode != domain.AccountModeWorkspace {
+		claudeAccountID = snapshot.ClaudeAccountID
+	}
+	if input.ClaudeAccountID != nil {
+		claudeAccountID = strings.TrimSpace(*input.ClaudeAccountID)
+		if modelSource == domain.ModelSourceClaudeNative && input.AccountMode == "" {
+			accountMode = ""
+		}
+	}
 	if strings.TrimSpace(input.ReasoningEffort) != "" {
 		reasoningEffort = strings.TrimSpace(input.ReasoningEffort)
 	}
@@ -817,7 +828,7 @@ func (s *Service) CreateAgentTask(ctx context.Context, claims agentapi.Claims, i
 		ProjectID: call.Project.ID, WorkspaceID: workspace.ID, Title: input.Title, Request: input.Request,
 		Isolation: "inplace", Backend: backend, ModelSource: modelSource,
 		ModelID: modelID, WireModel: wireModel,
-		CodexAccountID: codexAccountID, AgyAccountID: agyAccountID, AccountMode: accountMode, ReasoningEffort: reasoningEffort,
+		CodexAccountID: codexAccountID, AgyAccountID: agyAccountID, ClaudeAccountID: claudeAccountID, AccountMode: accountMode, ReasoningEffort: reasoningEffort,
 		StreamIdleTimeoutMS: intPointer(snapshot.StreamIdleTimeoutMS),
 		StreamMaxRetries:    intPointer(snapshot.StreamMaxRetries),
 		Filesystem:          filesystem, Approval: approval, ProxyEnabled: snapshot.ProxyEnabled,

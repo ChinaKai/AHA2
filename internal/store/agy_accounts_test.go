@@ -80,7 +80,7 @@ func TestAgySessionReuseRequiresSameAccount(t *testing.T) {
 		if err := database.UpsertBackendSession(ctx, session); err != nil {
 			t.Fatal(err)
 		}
-		got, err := database.ReusableBackendSessionForAccounts(ctx, task.ID, "main", task.WorkspaceID, "agy", session.ModelID, 1, "", accountID, "")
+		got, err := database.ReusableBackendSessionForAccounts(ctx, task.ID, "main", task.WorkspaceID, "agy", session.ModelID, 1, "", accountID, "", "")
 		if err != nil || got.ID != session.ID || got.AgyAccountID != accountID {
 			t.Fatalf("wrong runtime account reused: %v", err)
 		}

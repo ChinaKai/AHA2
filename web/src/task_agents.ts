@@ -3,7 +3,7 @@ import {icon} from "./icons.js";
 import {currentLocale, t, tr} from "./i18n.js";
 import {fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
-import type {AgyAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskMemory, Turn} from "./types.js";
+import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskMemory, Turn} from "./types.js";
 import {stableTextSignature} from "./ui_helpers.js";
 
 export type TaskRealtimeState = "connecting" | "live" | "fallback";
@@ -521,7 +521,9 @@ function renderAgentConfigCard(item: ConversationItem): string {
   const rows = inherited ? [["配置", "继承 Main"]] : [
     ["Backend", String(payload.backend || "-")],
     ["模型", `${["official", "claude_native", "agy_native"].includes(String(payload.model_source)) ? "Official" : "Env"} · ${String(payload.model_name || payload.wire_model || "-")}`],
-    ...(payload.codex_account_name ? [["账号", String(payload.codex_account_name)]] : []),
+    ...(payload.model_source === "claude_native"
+      ? [["账号", String(payload.claude_account_name || payload.claude_account_id || t("task.account.workspace"))]]
+      : payload.codex_account_name ? [["账号", String(payload.codex_account_name)]] : []),
     ["推理", String(payload.reasoning_effort || "-")],
     ...(payload.backend === "codex" ? [
       ["Fast", payload.fast_mode ? "开启" : "关闭"],
@@ -874,6 +876,7 @@ export type AgentConfigFormOptions = {
   models: Model[];
   accounts: CodexAccount[];
   agyAccounts?: AgyAccount[];
+  claudeAccounts?: ClaudeAccount[];
   skills: Skill[];
   mcpServers: MCPServer[];
   projectID: string;
@@ -923,7 +926,7 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
   </section>` : "";
   return `<section class="agent-config-section agent-config-execution agent-runtime-fields">
     <h3>执行配置</h3>
-    ${runtimeFieldsHTML(options.prefix, options.models, options.accounts, selection, "", {fastMode: "external", agyAccounts: options.agyAccounts})}
+    ${runtimeFieldsHTML(options.prefix, options.models, options.accounts, selection, "", {fastMode: "external", agyAccounts: options.agyAccounts, claudeAccounts: options.claudeAccounts})}
     <div class="two agent-config-primary">
       <label class="agent-effort-field" ${backend === "agy" ? "hidden" : ""}>推理强度<select name="reasoning_effort" id="${options.prefix}-effort" ${backend === "agy" ? "disabled" : "required"}>${levels.map(level => `<option value="${level}" ${level === effort ? "selected" : ""}>${level}</option>`).join("")}</select></label>
       <label>沙箱（文件访问）<select name="filesystem"><option value="workspace-write" ${filesystem === "workspace-write" ? "selected" : ""}>工作区可写</option><option value="read-only" ${filesystem === "read-only" ? "selected" : ""}>只读</option><option value="danger-full-access" ${filesystem === "danger-full-access" ? "selected" : ""}>完全访问</option></select></label>
@@ -947,7 +950,7 @@ function renderTaskPolicySection(detail: TaskDetail): string {
   </section>`;
 }
 
-export function renderAgentConfigDialog(detail: TaskDetail, agentID: string, models: Model[], accounts: CodexAccount[], skills: Skill[], mcpServers: MCPServer[] = [], agyAccounts?: AgyAccount[]): string {
+export function renderAgentConfigDialog(detail: TaskDetail, agentID: string, models: Model[], accounts: CodexAccount[], skills: Skill[], mcpServers: MCPServer[] = [], agyAccounts?: AgyAccount[], claudeAccounts?: ClaudeAccount[]): string {
   const agent = (detail.agents || []).find(item => item.agent_id === agentID);
   if (!agent) return "";
   const isMain = agent.agent_id === "main";
@@ -957,6 +960,7 @@ export function renderAgentConfigDialog(detail: TaskDetail, agentID: string, mod
     models,
     accounts,
     agyAccounts,
+    claudeAccounts,
     skills,
     mcpServers,
     projectID: detail.task.project_id,

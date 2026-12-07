@@ -30,12 +30,14 @@ func TestBackendSessionUsageUpgradeFromV173(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name     string
-		usageDDL string
-		objects  int
+		name       string
+		usageDDL   string
+		objects    int
+		partial180 bool
 	}{
 		{name: "clean"},
 		{name: "interrupted-v174", usageDDL: backendSessionUsageSchema, objects: 3},
+		{name: "interrupted-v180", partial180: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -44,6 +46,17 @@ func TestBackendSessionUsageUpgradeFromV173(t *testing.T) {
 				t.Fatal(err)
 			}
 			seedBackendSessionUsageV173(t, path, tc.usageDDL, tc.objects)
+			if tc.partial180 {
+				db, err := openSQLiteDB(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.ExecContext(ctx, `ALTER TABLE runtime_config_snapshots ADD COLUMN claude_account_id TEXT NOT NULL DEFAULT ''`)
+				_ = db.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			check := func() []SessionUsage {
 				t.Helper()
@@ -52,14 +65,14 @@ func TestBackendSessionUsageUpgradeFromV173(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer db.Close()
-				for version := 174; version <= 179; version++ {
+				for version := 174; version <= 180; version++ {
 					if count := migrationVersionCount(t, db, version); count != 1 {
 						t.Fatalf("schema v%d recorded %d times", version, count)
 					}
 				}
 				for id, mode := range map[string]string{"claude-runtime": domain.AccountModeWorkspace, "codex-runtime": ""} {
 					snapshot, err := db.RuntimeSnapshot(ctx, id)
-					if err != nil || snapshot.AgyAccountID != "" || snapshot.AccountMode != mode {
+					if err != nil || snapshot.AgyAccountID != "" || snapshot.ClaudeAccountID != "" || snapshot.AccountMode != mode {
 						t.Fatalf("runtime snapshot %s: agy account=%q, account mode=%q, want %q, err=%v", id, snapshot.AgyAccountID, snapshot.AccountMode, mode, err)
 					}
 				}
@@ -85,7 +98,7 @@ func TestBackendSessionUsageUpgradeFromV173(t *testing.T) {
 					expected, ok := want[usage.ID]
 					if !ok || !usage.ready() || usage.Total != expected.total || usage.Counters != expected.counters ||
 						!usage.SourceTurnSequence.Valid || usage.SourceTurnSequence.Int64 != expected.sequence ||
-						usage.Backend != expected.backend || usage.Status != expected.status || usage.AgyAccountID != "" {
+						usage.Backend != expected.backend || usage.Status != expected.status || usage.AgyAccountID != "" || usage.ClaudeAccountID != "" {
 						t.Fatalf("summary %s: %+v, want %+v", usage.ID, usage, expected)
 					}
 				}
