@@ -55,12 +55,76 @@ func TestClaudeDecodeUsage(t *testing.T) {
 	}
 	for _, body := range []string{
 		`null`, `{}`, `{"five_hour":{"utilization":"sk-ant-response-fixture"}}`,
+		`{"limits":[{"kind":"weekly_scoped","percent":1e500,"scope":{"model":{"display_name":"Overflow"}}}]}`,
 		`{"five_hour":{"utilization":0}} true`,
 		`{"five_hour":{"utilization":0}}` + strings.Repeat(" ", 1<<20),
 	} {
 		if usage, err := decodeUsage(strings.NewReader(body)); usage != nil || !errors.Is(err, errUsageResponse) {
 			t.Fatal("an invalid, empty or oversized response was accepted")
 		}
+	}
+}
+
+func TestClaudeDecodeScopedUsage(t *testing.T) {
+	longName := strings.Repeat("模", 64)
+	usage, err := decodeUsage(strings.NewReader(`{
+		"five_hour": null,
+		"seven_day": {},
+		"limits": [
+			{"kind":"weekly_scoped","percent":77,"percent_precise":77.3,"resets_at":"2026-10-17T22:00:00.123+02:00","scope":{"model":{"id":null,"display_name":" \tFa\u0000b\u200ble  "}}},
+			{"kind":"weekly_scoped","percent":99,"scope":{"model":{"display_name":"fABLE"}}},
+			{"kind":"weekly_scoped","percent":105,"percent_precise":1e500,"resets_at":"sk-ant-response-fixture","scope":{"model":{"display_name":"Sonnet"}}},
+			{"kind":"weekly_scoped","percent":-2,"percent_precise":"NaN","scope":{"model":{"display_name":"Haiku"}}},
+			{"kind":"weekly_scoped","percent":99,"percent_precise":0,"resets_at":42,"scope":{"model":{"display_name":"` + longName + `型"}}},
+			{"kind":"weekly_scoped","percent":0,"scope":{"model":{"display_name":" \u0000\u202e "}}},
+			{"kind":"weekly_scoped","scope":{"model":{"display_name":"Missing percent"}}},
+			{"kind":"weekly_scoped","percent_precise":"Infinity","percent":"0","scope":{"model":{"display_name":"Invalid percent"}}},
+			{"kind":"weekly_scoped","percent":0,"scope":{"model":{"display_name":42}}},
+			{"kind":"weekly_scoped","percent":0,"scope":{"model":null}},
+			{"kind":"weekly_scoped","percent":0,"scope":null},
+			null,
+			{"kind":"other_kind","percent":0,"scope":{"model":{"display_name":"Ignored kind"}}}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fableUtilization := 77.3
+	want := &domain.ClaudeAccountUsage{ModelLimits: []domain.ClaudeScopedUsageWindow{
+		{DisplayName: "Fable", Utilization: fableUtilization, RemainingPercent: 100 - fableUtilization, ResetsAt: "2026-10-17T20:00:00.123Z"},
+		{DisplayName: "Sonnet", Utilization: 105},
+		{DisplayName: "Haiku", Utilization: -2, RemainingPercent: 100},
+		{DisplayName: longName, RemainingPercent: 100},
+	}}
+	if !reflect.DeepEqual(usage, want) {
+		t.Fatalf("unexpected model limits: %+v", usage.ModelLimits)
+	}
+}
+
+func TestClaudeDecodeScopedUsageWithLegacyWindows(t *testing.T) {
+	usage, err := decodeUsage(strings.NewReader(`{
+		"seven_day_opus":{"utilization":0},
+		"seven_day_sonnet":{"utilization":45},
+		"limits":[
+			{"kind":"weekly_scoped","percent_precise":22,"scope":{"model":{"display_name":" oPus "}}},
+			{"kind":"weekly_scoped","percent_precise":33,"scope":{"model":{"display_name":"sONNet"}}},
+			{"kind":"weekly_scoped","percent_precise":44,"scope":{"model":{"display_name":"Opus Next"}}}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &domain.ClaudeAccountUsage{
+		SevenDayOpus:   &domain.ClaudeUsageWindow{RemainingPercent: 100},
+		SevenDaySonnet: &domain.ClaudeUsageWindow{Utilization: 45, RemainingPercent: 55},
+		ModelLimits:    []domain.ClaudeScopedUsageWindow{{DisplayName: "Opus Next", Utilization: 44, RemainingPercent: 56}},
+	}
+	if !reflect.DeepEqual(usage, want) {
+		t.Fatalf("unexpected normalized quota: %+v", usage)
+	}
+	usage, err = decodeUsage(strings.NewReader(`{"five_hour":{"utilization":20},"limits":{"unknown_shape":true}}`))
+	if err != nil || usage.FiveHour.RemainingPercent != 80 || len(usage.ModelLimits) != 0 {
+		t.Fatalf("unsupported limits shape affected the legacy window: %+v, %v", usage, err)
 	}
 }
 

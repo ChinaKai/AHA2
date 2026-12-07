@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/proxyconfig"
@@ -224,12 +225,61 @@ func (window *usageWindow) normalized() *domain.ClaudeUsageWindow {
 	if window == nil || window.Utilization == nil || (window.IsEnabled != nil && !*window.IsEnabled) {
 		return nil
 	}
-	utilization := *window.Utilization
-	result := &domain.ClaudeUsageWindow{Utilization: utilization, RemainingPercent: min(100, max(0, 100-utilization))}
-	if resetsAt, err := time.Parse(time.RFC3339Nano, window.ResetsAt); err == nil {
+	result := normalizeUsageWindow(*window.Utilization, window.ResetsAt)
+	return &result
+}
+
+func normalizeUsageWindow(utilization float64, reset string) domain.ClaudeUsageWindow {
+	result := domain.ClaudeUsageWindow{Utilization: utilization, RemainingPercent: min(100, max(0, 100-utilization))}
+	if resetsAt, err := time.Parse(time.RFC3339Nano, reset); err == nil {
 		result.ResetsAt = resetsAt.UTC().Format(time.RFC3339Nano)
 	}
 	return result
+}
+
+type scopedUsageLimit struct {
+	Kind           string          `json:"kind"`
+	Percent        json.RawMessage `json:"percent"`
+	PercentPrecise json.RawMessage `json:"percent_precise"`
+	ResetsAt       json.RawMessage `json:"resets_at"`
+	Scope          *struct {
+		Model *struct {
+			DisplayName string `json:"display_name"`
+		} `json:"model"`
+	} `json:"scope"`
+}
+
+func (limit scopedUsageLimit) normalized() (domain.ClaudeScopedUsageWindow, bool) {
+	if limit.Kind != "weekly_scoped" || limit.Scope == nil || limit.Scope.Model == nil {
+		return domain.ClaudeScopedUsageWindow{}, false
+	}
+	name := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, limit.Scope.Model.DisplayName))
+	if name == "" {
+		return domain.ClaudeScopedUsageWindow{}, false
+	}
+	const maxNameRunes = 64
+	runes := []rune(name)
+	if len(runes) > maxNameRunes {
+		name = strings.TrimSpace(string(runes[:maxNameRunes]))
+	}
+	for _, raw := range []json.RawMessage{limit.PercentPrecise, limit.Percent} {
+		utilization, err := strconv.ParseFloat(string(raw), 64)
+		if err == nil && !math.IsNaN(utilization) && !math.IsInf(utilization, 0) {
+			var reset string
+			_ = json.Unmarshal(limit.ResetsAt, &reset)
+			window := normalizeUsageWindow(utilization, reset)
+			return domain.ClaudeScopedUsageWindow{
+				DisplayName: name, Utilization: window.Utilization,
+				RemainingPercent: window.RemainingPercent, ResetsAt: window.ResetsAt,
+			}, true
+		}
+	}
+	return domain.ClaudeScopedUsageWindow{}, false
 }
 
 func decodeUsage(body io.Reader) (*domain.ClaudeAccountUsage, error) {
@@ -239,11 +289,12 @@ func decodeUsage(body io.Reader) (*domain.ClaudeAccountUsage, error) {
 		return nil, errUsageResponse
 	}
 	var payload struct {
-		FiveHour       *usageWindow `json:"five_hour"`
-		SevenDay       *usageWindow `json:"seven_day"`
-		SevenDayOpus   *usageWindow `json:"seven_day_opus"`
-		SevenDaySonnet *usageWindow `json:"seven_day_sonnet"`
-		ExtraUsage     *usageWindow `json:"extra_usage"`
+		FiveHour       *usageWindow    `json:"five_hour"`
+		SevenDay       *usageWindow    `json:"seven_day"`
+		SevenDayOpus   *usageWindow    `json:"seven_day_opus"`
+		SevenDaySonnet *usageWindow    `json:"seven_day_sonnet"`
+		ExtraUsage     *usageWindow    `json:"extra_usage"`
+		Limits         json.RawMessage `json:"limits"`
 	}
 	if json.Unmarshal(data, &payload) != nil {
 		return nil, errUsageResponse
@@ -253,7 +304,26 @@ func decodeUsage(body io.Reader) (*domain.ClaudeAccountUsage, error) {
 		SevenDayOpus: payload.SevenDayOpus.normalized(), SevenDaySonnet: payload.SevenDaySonnet.normalized(),
 		ExtraUsage: payload.ExtraUsage.normalized(),
 	}
-	if *usage == (domain.ClaudeAccountUsage{}) {
+	var limits []json.RawMessage
+	if json.Unmarshal(payload.Limits, &limits) == nil {
+		seen := map[string]bool{"opus": usage.SevenDayOpus != nil, "sonnet": usage.SevenDaySonnet != nil}
+		for _, raw := range limits {
+			var limit scopedUsageLimit
+			if json.Unmarshal(raw, &limit) != nil {
+				continue
+			}
+			window, ok := limit.normalized()
+			if !ok {
+				continue
+			}
+			key := strings.ToLower(window.DisplayName)
+			if !seen[key] {
+				usage.ModelLimits = append(usage.ModelLimits, window)
+				seen[key] = true
+			}
+		}
+	}
+	if usage.IsEmpty() {
 		return nil, errUsageResponse
 	}
 	return usage, nil

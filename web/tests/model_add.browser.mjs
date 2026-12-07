@@ -144,7 +144,7 @@ try {
     const claudeAccount = accountsColumn.locator('[data-claude-id="claude-max"]');
     await claudeAccount.waitFor();
     assert.equal(await claudeAccount.locator(".item-title strong").innerText(), "claude@example.test");
-    assert.deepEqual(await claudeAccount.locator(".item-title small").allTextContents(), ["max"]);
+    assert.equal(await claudeAccount.locator(".codex-account-meta .status").innerText(), "max");
     assert.deepEqual(await accountsColumn.locator(":scope > .panel > .panel-head strong").allTextContents(),
       ["Codex 官方账号", "agy 官方账号", "Claude 官方账号"]);
     assert.deepEqual(await modelsColumn.locator(":scope > .panel").evaluateAll(panels => panels.map(panel => panel.className)),

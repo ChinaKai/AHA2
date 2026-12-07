@@ -3,10 +3,12 @@ import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
+import {verifyModelsProvidersLayout} from "./models_providers_layout.browser.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(root, ".tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
+const unsafeName = '<img src="fixture" data-unsafe="true">';
 
 const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="stylesheet" href="/styles.css">
 <main id="accounts"></main><script type="module">
@@ -17,6 +19,11 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), {statu
 const initialUsage = {
   five_hour: {utilization: 58.75, remaining_percent: 41.25, resets_at: "2026-12-08T02:00:00Z"},
   seven_day: {utilization: 70, remaining_percent: 30, resets_at: "2026-12-12T04:15:00Z"},
+  model_limits: [
+    {display_name: "Fable", utilization: 77.3, remaining_percent: 22.7, resets_at: "2026-12-11T22:00:00Z"},
+    {display_name: "fABLE", utilization: 95, remaining_percent: 5},
+    {display_name: ${JSON.stringify(unsafeName)}, utilization: 5, remaining_percent: 95},
+  ],
 };
 let account = {id: "claude-1", label: "", email: "claude@example.test", subscription_type: "pro",
   status: "ready", credential_configured: true, last_used_at: "2026-12-01T08:00:00Z",
@@ -88,8 +95,13 @@ window.fetch = async (input, init = {}) => {
       account = {...account, usage_updated_at: "2026-12-07T19:00:00Z", usage: {
         ...initialUsage,
         five_hour: {...initialUsage.five_hour, utilization: 90, remaining_percent: 10},
-        seven_day_opus: {utilization: 95, remaining_percent: 5},
-        seven_day_sonnet: {utilization: 20, remaining_percent: 80},
+        model_limits: [...initialUsage.model_limits,
+          {display_name: "oPuS", utilization: 95, remaining_percent: 5},
+          {display_name: "sOnNeT", utilization: 20, remaining_percent: 80},
+        ],
+        seven_day_opus: {utilization: 90, remaining_percent: 10},
+        seven_day_sonnet: {utilization: 25, remaining_percent: 75},
+        extra_usage: {utilization: 15, remaining_percent: 85},
       }};
     }
   }
@@ -155,8 +167,11 @@ try {
   await panel.locator(".item-title strong").getByText("claude@example.test", {exact: true}).waitFor();
   assert.equal(await panel.getByText("claude@example.test", {exact: true}).count(), 1);
   assert.deepEqual(await progress.evaluateAll(elements => elements.map(el => [el.max, el.value, el.parentElement.classList[1]])),
-    [[100, 41.25, "good"], [100, 30, "warn"]]);
-  for (const text of ["41.25% 剩余", "30% 剩余", "12-08 02:00 重置", "12-12 04:15 重置"]) {
+    [[100, 41.25, "good"], [100, 30, "warn"], [100, 22.7, "warn"], [100, 95, "good"]]);
+  assert.deepEqual(await panel.locator(".codex-limit-row > span").allTextContents(), ["5小时", "周额度", "Fable", unsafeName]);
+  assert.equal(await panel.getByRole("progressbar", {name: unsafeName + "剩余 95%", exact: true}).count(), 1);
+  assert.equal(await panel.locator("img, [data-unsafe]").count(), 0);
+  for (const text of ["41.25% 剩余", "30% 剩余", "22.7% 剩余", "12-08 02:00 重置", "12-12 04:15 重置", "12-11 22:00 重置"]) {
     await panel.getByText(text, {exact: true}).waitFor();
   }
   assert.match(await refresh.getAttribute("title"), /上次更新 2026-12-07 18:00/);
@@ -165,8 +180,7 @@ try {
   assert.equal(await progress.count(), 0);
   await page.evaluate(() => window.fixture.setLabel("Managed <Claude>"));
   await panel.getByText("Managed <Claude>", {exact: true}).waitFor();
-  await panel.locator(".item-title small").getByText("claude@example.test", {exact: true}).waitFor();
-  await panel.getByText(/^最近使用 /).waitFor();
+  await panel.locator(".item-title small").getByText("claude@example.test · 最近使用 2026-12-01 08:00", {exact: true}).waitFor();
   await panel.locator(".codex-account-meta .status.good").getByText("pro", {exact: true}).waitFor();
   assert.equal(await countCalls("POST", "/claude-1/refresh"), 0);
   assert.equal(await panel.locator(".panel-head strong").innerText(), "Claude 官方账号");
@@ -282,7 +296,10 @@ try {
   assert.match(await refresh.getAttribute("title"), /上次更新 2026-12-07 19:00/);
   const readBars = () => progress.evaluateAll(elements => elements.map(el => [el.value, el.parentElement.classList[1], getComputedStyle(el).accentColor]));
   const refreshedBars = await readBars();
-  assert.deepEqual(refreshedBars.map(([value, tone]) => [value, tone]), [[10, "bad"], [30, "warn"], [5, "bad"], [80, "good"]]);
+  assert.deepEqual(refreshedBars.map(([value, tone]) => [value, tone]),
+    [[10, "bad"], [30, "warn"], [22.7, "warn"], [95, "good"], [5, "bad"], [80, "good"], [85, "good"]]);
+  assert.deepEqual(await panel.locator(".codex-limit-row > span").allTextContents(),
+    ["5小时", "周额度", "Fable", unsafeName, "oPuS", "sOnNeT", "额外用量"]);
   assert.equal(new Set(refreshedBars.map(([, , color]) => color)).size, 3);
   const quotaError = panel.locator(".codex-account-error");
   await page.evaluate(() => { window.fixture.rateLimited = true; });
@@ -319,6 +336,7 @@ try {
     ["/login/login-1", "/login/login-4", "/login/login-5", "/login/login-6", "/login/login-7", "/login/login-8", "/claude-1"]);
   assert.deepEqual(errors, []);
   console.log("Verified Claude OAuth, imports, quota bars, refresh and retained snapshots in Chromium");
+  await verifyModelsProvidersLayout(browser);
 } finally {
   await browser?.close();
   server.close();

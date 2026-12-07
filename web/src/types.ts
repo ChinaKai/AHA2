@@ -532,12 +532,17 @@ export interface ClaudeAccountUsage {
   seven_day_opus?: ClaudeUsageWindow;
   seven_day_sonnet?: ClaudeUsageWindow;
   extra_usage?: ClaudeUsageWindow;
+  model_limits?: ClaudeScopedUsageWindow[];
 }
 
 export interface ClaudeUsageWindow {
   utilization: number;
   remaining_percent: number;
   resets_at?: string;
+}
+
+export interface ClaudeScopedUsageWindow extends ClaudeUsageWindow {
+  display_name: string;
 }
 
 export interface AgyAccount {

@@ -67,7 +67,9 @@ esac
 			_, _ = io.WriteString(w, credential+"sk-ant-fixture")
 			return
 		}
-		_, _ = io.WriteString(w, `{"five_hour":{"utilization":20},"seven_day":{"utilization":31}}`)
+		_, _ = io.WriteString(w, `{"five_hour":{"utilization":20},"seven_day":{"utilization":31},
+			"limits":[{"kind":"weekly_scoped","percent":77,"percent_precise":77.25,"resets_at":"2026-12-11T22:00:00Z",
+				"scope":{"model":{"id":"fixture-raw-model-id","display_name":"Fable"}}}]}`)
 	}))
 	defer upstream.Close()
 	manager := claudeaccount.New(ctx, db, vault, binary, nil, claudeaccount.WithUsageEndpoint(upstream.URL))
@@ -96,7 +98,7 @@ esac
 		if resp.StatusCode != want {
 			t.Fatalf("%s %s got %d, want %d", method, endpoint, resp.StatusCode, want)
 		}
-		for _, marker := range []string{"fixture-private", "accessToken", "refreshToken", "claudeAiOauth", "credential_ref", "fixture-code", "sk-ant-"} {
+		for _, marker := range []string{"fixture-private", "accessToken", "refreshToken", "claudeAiOauth", "credential_ref", "fixture-code", "sk-ant-", "fixture-raw-model-id", "percent_precise"} {
 			if strings.Contains(string(raw), marker) {
 				t.Fatalf("%s %s disclosed credential material", method, endpoint)
 			}
@@ -132,6 +134,10 @@ esac
 	if id == "" || response.Account.Email != "owner@example.test" || response.Account.Usage == nil || response.Account.UsageUpdatedAt == "" {
 		t.Fatal("import did not return account metadata")
 	}
+	fable := domain.ClaudeScopedUsageWindow{DisplayName: "Fable", Utilization: 77.25, RemainingPercent: 22.75, ResetsAt: "2026-12-11T22:00:00Z"}
+	if windows := response.Account.Usage.ModelLimits; len(windows) != 1 || windows[0] != fable {
+		t.Fatalf("import did not return the normalized Fable window: %+v", windows)
+	}
 	lastUpdated := response.Account.UsageUpdatedAt
 	call("POST", "/import-json", csrf, strings.Replace(credential, "fixture-private-access", "fixture-private-rejected", 1), http.StatusBadRequest)
 	limited.Store(true)
@@ -144,6 +150,7 @@ esac
 		account := result.Account
 		if account.Status != "ready" || account.Usage == nil || account.Usage.FiveHour == nil ||
 			account.Usage.FiveHour.RemainingPercent != 80 || account.UsageUpdatedAt != lastUpdated ||
+			len(account.Usage.ModelLimits) != 1 || account.Usage.ModelLimits[0] != fable ||
 			!strings.Contains(account.UsageError, "90 秒后") {
 			t.Fatalf("limited refresh or import lost the saved usage: %+v", account)
 		}

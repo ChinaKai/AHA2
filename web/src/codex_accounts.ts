@@ -64,12 +64,12 @@ function resetLabel(timestamp?: number): string {
   return formatDateTime(timestamp * 1000, "minute");
 }
 
-function quotaWindow(account: CodexAccount): CodexUsageWindow | undefined {
+function quotaWindows(account: CodexAccount): CodexUsageWindow[] {
   const codex = (account.usage?.rate_limits || []).find(limit => limit.id === "codex");
-  if (!codex) return undefined;
+  if (!codex) return [];
   return [codex.primary_window, codex.secondary_window]
     .filter((window): window is CodexUsageWindow => Boolean(window))
-    .sort((left, right) => right.limit_window_seconds - left.limit_window_seconds)[0];
+    .sort((left, right) => right.limit_window_seconds - left.limit_window_seconds);
 }
 
 function quotaLabel(seconds: number): string {
@@ -80,14 +80,7 @@ function quotaLabel(seconds: number): string {
   return `${Math.round(seconds / (60 * 60))} 小时额度`;
 }
 
-function usageHTML(account: CodexAccount): string {
-  const quota = quotaWindow(account);
-  const error = account.usage_error
-    ? `<div class="codex-account-error">${escapeHTML(account.usage_error)}</div>`
-    : "";
-  if (!quota) {
-    return `${!error ? '<div class="codex-limit-row empty"><span>额度</span><small>暂不可用</small></div>' : ""}${error}`;
-  }
+function usageRow(quota: CodexUsageWindow): string {
   const label = quotaLabel(quota.limit_window_seconds);
   const remaining = Math.max(0, Math.min(100, 100 - Number(quota.used_percent || 0)));
   const tone = remaining <= 10 ? "bad" : remaining <= 30 ? "warn" : "good";
@@ -95,7 +88,15 @@ function usageHTML(account: CodexAccount): string {
   return `<div class="codex-limit-row ${tone}">
     <span>${label}</span><progress max="100" value="${remaining}" title="${label}剩余 ${remaining}%"></progress>
     <strong>${remaining}% 剩余</strong>${reset ? `<small>${escapeHTML(reset)} 重置</small>` : ""}
-  </div>${error}`;
+  </div>`;
+}
+
+function usageHTML(account: CodexAccount): string {
+  const rows = quotaWindows(account).map(usageRow).join("");
+  const error = account.usage_error
+    ? `<div class="codex-account-error">${escapeHTML(account.usage_error)}</div>`
+    : "";
+  return (rows || (!error ? '<div class="codex-limit-row empty"><span>额度</span><small>暂不可用</small></div>' : "")) + error;
 }
 
 function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string {

@@ -458,6 +458,7 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 
 .provider-layout { display: grid; grid-template-columns: 1fr 1.5fr; align-items: start; gap: 16px; }
 .provider-sidebar, .provider-main { display: grid; align-content: start; gap: 16px; min-width: 0; }
+.provider-sidebar { container: provider-accounts / inline-size; }
 .provider-layout .list-row { grid-template-columns: minmax(0,1fr) auto auto; }
 .supported-backends-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; padding: 12px; }
 .backend-card { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-xs); }
@@ -470,8 +471,9 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .backend-protocols { display: flex; flex-wrap: wrap; gap: 4px; }
 .backend-proto { padding: 2px 6px; border-radius: var(--radius-pill); background: var(--color-info-soft); color: var(--color-info-ink); font-size: var(--font-size-11); font-weight: 800; }
 .agy-account-panel { min-width: 0; }
-.agy-account-actions { grid-column: 2 / -1; display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-.agy-account-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.agy-account-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.agy-account-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.agy-account-row:first-of-type { border-top: 0; }
 .agy-account-detail { display: grid; gap: 3px; overflow-wrap: anywhere; }
 .agy-account-detail small { color: var(--muted); }
 .agy-account-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -486,18 +488,42 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .codex-account-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .codex-account-meta { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 0 auto; }
 .codex-reset-credit { padding: 3px 6px; border: 1px solid #d8c9a7; border-radius: 4px; color: #72531a; background: #fff9e8; font-size: 10px; font-weight: 700; white-space: nowrap; }
-.codex-limit-row { display: grid; grid-template-columns: auto minmax(70px,1fr) auto; align-items: center; gap: 7px; margin: 6px 0 0 32px; font-size: 11px; }
+.codex-limit-row { display: grid; grid-template-columns: minmax(4.5em, 6em) minmax(0,1fr) auto; align-items: center; gap: 7px; margin: 6px 0 0 32px; font-size: 11px; }
+.codex-limit-row > span { overflow-wrap: anywhere; }
 .codex-limit-row progress { display: block; width: 100%; height: 7px; accent-color: var(--green); }
 .codex-limit-row.warn progress { accent-color: var(--amber); }
 .codex-limit-row.bad progress { accent-color: var(--red); }
 .codex-limit-row strong { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .codex-limit-row small { grid-column: 2 / -1; justify-self: end; color: var(--muted); font-size: 10px; white-space: nowrap; }
-.codex-limit-row.empty { grid-template-columns: auto 1fr; color: var(--muted); }
+.codex-limit-row.empty { grid-template-columns: minmax(4.5em, 6em) minmax(0,1fr); color: var(--muted); }
 .codex-limit-row.agy-usage-window { grid-template-columns: auto minmax(20px, 1fr) minmax(0, auto); margin-left: 0; }
 .agy-usage-window strong, .agy-usage-window small { white-space: normal; overflow-wrap: anywhere; }
 .agy-usage-window small { grid-column: 1 / -1; }
 .agy-usage-window.muted progress { accent-color: var(--muted); }
 .codex-account-error { margin: 7px 0 0 32px; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+@container ui-viewport (min-width: 761px) {
+  .provider-sidebar { gap: 10px; }
+  .provider-sidebar > .panel > .panel-head { min-height: 36px; padding: 3px 10px; }
+  .provider-sidebar :is(.panel-head, .codex-account-meta, .agy-account-actions, .pager-controls) button { min-height: 28px; }
+  .provider-sidebar .list-footer { padding: 5px 10px; }
+  .provider-sidebar :is(.codex-account-meta, .agy-account-actions) .icon-button { width: 28px; }
+  .provider-sidebar :is(.agy-account-row, .codex-account-card) { padding: 4px 10px; }
+  .provider-sidebar .codex-account-head .item-title { gap: 6px; line-height: 1.2; }
+  .provider-sidebar .codex-account-head small { margin-top: 1px; }
+  .provider-sidebar .codex-limit-row { gap: 2px 6px; margin: 2px 0 0; line-height: 1.35; }
+  .provider-sidebar .codex-account-error { margin-left: 0; }
+  .provider-sidebar .agy-account-row, .provider-sidebar .agy-account-actions { gap: 5px; }
+  .provider-sidebar .agy-account-detail { gap: 1px; line-height: 1.25; }
+  .provider-sidebar .agy-usage-groups { grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 6px 14px; margin-bottom: 3px; }
+  @container provider-accounts (min-width: 360px) {
+    .codex-account-card .codex-limit-row:not(.empty) { grid-template-columns: 6em minmax(0,1fr) 7em 11em; }
+    .codex-account-card .codex-limit-row:not(.empty) small { grid-column: auto; }
+  }
+}
+@container provider-accounts (max-width: 359px) {
+  .agy-account-row { grid-template-columns: minmax(0,1fr); }
+  .agy-account-actions { justify-content: flex-start; }
+}
 .codex-auth-link { display: grid; grid-template-columns: minmax(0,1fr) 36px; align-items: start; gap: 8px; }
 .proxy-toggle { display: flex; align-items: center; gap: 8px; }
 .proxy-toggle input { width: 14px; height: 14px; padding: 0; flex: 0 0 auto; }
@@ -2557,6 +2583,7 @@ label.model-add-override { margin-block: 10px 4px; }
   .two { grid-template-columns: 1fr; gap: 0; }
   .codex-account-head { display: grid; grid-template-columns: minmax(0,1fr); align-items: start; gap: 8px; }
   .codex-account-head .item-title { width: 100%; }
+  .codex-account-head .item-title small { white-space: normal; overflow-wrap: anywhere; }
   .codex-account-meta { justify-content: flex-start; width: 100%; min-width: 0; flex-wrap: wrap; gap: 4px; }
   .codex-account-meta .row-actions { margin-left: auto; }
   .codex-limit-row { margin-left: 0; }

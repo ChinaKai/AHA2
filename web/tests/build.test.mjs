@@ -2231,7 +2231,7 @@ test("round summary shows the backend activity and collapses terminal rounds", a
 });
 
 
-test("codex accounts render compact weekly quota", async () => {
+test("codex accounts render both windows for the Codex quota", async () => {
   const root = resolve(import.meta.dirname, "..");
   const {renderCodexAccounts} = await import(pathToFileURL(resolve(root, "build", "codex_accounts.js")));
   const html = renderCodexAccounts([{
@@ -2250,6 +2250,7 @@ test("codex accounts render compact weekly quota", async () => {
         allowed: true,
         limit_reached: false,
         primary_window: {used_percent: 13, limit_window_seconds: 604800, reset_at: 1789099897},
+        secondary_window: {used_percent: 68, limit_window_seconds: 18000, reset_at: 1789099997},
       }, {
         id: "spark",
         name: "GPT-5.3-Codex-Spark",
@@ -2267,6 +2268,7 @@ test("codex accounts render compact weekly quota", async () => {
   assert.match(html, /重置券 1/);
   assert.match(html, /周额度/);
   assert.match(html, /87% 剩余/);
+  assert.match(html, /5 小时额度[\s\S]*32% 剩余/);
   assert.match(html, /重置/);
   assert.doesNotMatch(html, /GPT-5\.3-Codex-Spark/);
   assert.doesNotMatch(html, /codex-quota-item/);

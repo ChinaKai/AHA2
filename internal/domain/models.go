@@ -450,14 +450,27 @@ type ClaudeAccount struct {
 }
 
 type ClaudeAccountUsage struct {
-	FiveHour       *ClaudeUsageWindow `json:"five_hour,omitempty"`
-	SevenDay       *ClaudeUsageWindow `json:"seven_day,omitempty"`
-	SevenDayOpus   *ClaudeUsageWindow `json:"seven_day_opus,omitempty"`
-	SevenDaySonnet *ClaudeUsageWindow `json:"seven_day_sonnet,omitempty"`
-	ExtraUsage     *ClaudeUsageWindow `json:"extra_usage,omitempty"`
+	FiveHour       *ClaudeUsageWindow        `json:"five_hour,omitempty"`
+	SevenDay       *ClaudeUsageWindow        `json:"seven_day,omitempty"`
+	SevenDayOpus   *ClaudeUsageWindow        `json:"seven_day_opus,omitempty"`
+	SevenDaySonnet *ClaudeUsageWindow        `json:"seven_day_sonnet,omitempty"`
+	ExtraUsage     *ClaudeUsageWindow        `json:"extra_usage,omitempty"`
+	ModelLimits    []ClaudeScopedUsageWindow `json:"model_limits,omitempty"`
+}
+
+func (u ClaudeAccountUsage) IsEmpty() bool {
+	return u.FiveHour == nil && u.SevenDay == nil && u.SevenDayOpus == nil &&
+		u.SevenDaySonnet == nil && u.ExtraUsage == nil && len(u.ModelLimits) == 0
 }
 
 type ClaudeUsageWindow struct {
+	Utilization      float64 `json:"utilization"`
+	RemainingPercent float64 `json:"remaining_percent"`
+	ResetsAt         string  `json:"resets_at,omitempty"`
+}
+
+type ClaudeScopedUsageWindow struct {
+	DisplayName      string  `json:"display_name"`
 	Utilization      float64 `json:"utilization"`
 	RemainingPercent float64 `json:"remaining_percent"`
 	ResetsAt         string  `json:"resets_at,omitempty"`

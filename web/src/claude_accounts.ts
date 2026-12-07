@@ -46,8 +46,9 @@ function usageRow(label: string, window?: ClaudeUsageWindow): string {
   const percent = Number(remaining.toFixed(2));
   const tone = remaining <= 10 ? "bad" : remaining <= 30 ? "warn" : "good";
   const reset = formatDateTime(window.resets_at, "minute").slice(5);
+  const safeLabel = escapeHTML(label);
   return `<div class="codex-limit-row ${tone}">
-    <span>${label}</span><progress max="100" value="${remaining}" aria-label="${label}剩余 ${percent}%"></progress>
+    <span>${safeLabel}</span><progress max="100" value="${remaining}" aria-label="${safeLabel}剩余 ${percent}%"></progress>
     <strong>${percent}% 剩余</strong>${reset ? `<small>${escapeHTML(reset)} 重置</small>` : ""}
   </div>`;
 }
@@ -59,17 +60,28 @@ export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
     const ready = accountReady(account);
     const title = account.label.trim() || account.email || account.id;
     const email = account.email !== title ? account.email : "";
+    const lastUsed = formatDateTime(account.last_used_at, "minute");
+    const subtitle = escapeHTML([email, lastUsed && `最近使用 ${lastUsed}`].filter(Boolean).join(" · "));
     const lastRefresh = formatDateTime(account.usage_updated_at, "minute");
     const refreshTitle = `${refreshLabel} · ${lastRefresh ? `上次更新 ${lastRefresh}` : "尚未更新额度"}`;
     const usage = account.usage;
+    const seen = new Set<string>();
+    const modelLimits = (usage?.model_limits ?? []).map(limit => {
+      const key = limit.display_name.toLowerCase();
+      if (seen.has(key)) return "";
+      const row = usageRow(limit.display_name, limit);
+      if (row) seen.add(key);
+      return row;
+    }).join("");
     const limits = usageRow("5小时", usage?.five_hour) + usageRow("周额度", usage?.seven_day)
-      + usageRow("Opus", usage?.seven_day_opus) + usageRow("Sonnet", usage?.seven_day_sonnet)
+      + modelLimits
+      + (seen.has("opus") ? "" : usageRow("Opus", usage?.seven_day_opus))
+      + (seen.has("sonnet") ? "" : usageRow("Sonnet", usage?.seven_day_sonnet))
       + usageRow("额外用量", usage?.extra_usage);
     return `<article class="codex-account-card" data-claude-id="${escapeHTML(account.id)}">
       <div class="codex-account-head">
         <div class="item-title">${icon("model")}<div><strong>${escapeHTML(title)}</strong>
-          ${email ? `<small>${escapeHTML(email)}</small>` : ""}
-          ${account.last_used_at ? `<small>最近使用 ${escapeHTML(formatDateTime(account.last_used_at, "minute"))}</small>` : ""}
+          ${subtitle ? `<small title="${subtitle}">${subtitle}</small>` : ""}
         </div></div>
         <div class="codex-account-meta">
           <span class="status ${ready ? "good" : "warn"}">${ready ? escapeHTML(account.subscription_type || "可用") : "凭据不可用"}</span>

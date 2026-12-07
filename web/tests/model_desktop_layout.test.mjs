@@ -129,7 +129,7 @@ test("the three-column table bounds the action cell and keeps a name floor", asy
   assert.match(actions, /text-align: right;/);
   // 34px + 272px leaves the name the rest; the 1040px provider-stack breakpoint
   // and this floor stop the name from being squeezed to 0px at 761-1000px.
-  const [wide = ""] = mediaBlocks(css, "min-width: 761px");
+  const wide = mediaBlocks(css, "min-width: 761px").join("\n");
   assert.notEqual(wide, "", "a min-width: 761px block must exist");
   assert.match(
     ruleFor(wide, ".models-table-wrap .models-table .model-name-cell"),
@@ -164,7 +164,7 @@ test("the action group never wraps and keeps 36px touch targets", async () => {
   assert.doesNotMatch(css, /model-health-detail/);
 });
 
-test("the accounts and provider/model columns share spacing and stack at 1040px", async () => {
+test("the accounts column has compact spacing and stacks at 1040px", async () => {
   const css = await readFile(resolve(root, "src", "styles.css"), "utf8");
   assert.match(ruleFor(css, ".provider-layout"), /grid-template-columns: 1fr 1\.5fr;/);
   const columns = ruleFor(css, ".provider-sidebar, .provider-main");
@@ -176,9 +176,8 @@ test("the accounts and provider/model columns share spacing and stack at 1040px"
   assert.notEqual(narrow, "", "a max-width: 1040px block must exist");
   assert.match(narrow, /\.provider-layout \{ grid-template-columns: minmax\(0,1fr\); \}/);
   // Above the breakpoint the two-column split leaves the name a readable floor.
-  const [wide = ""] = mediaBlocks(css, "min-width: 761px");
-  assert.notEqual(wide, "", "a min-width: 761px block must exist");
-  assert.match(ruleFor(wide, ".models-table-wrap .models-table .model-name-cell"), /min-width: 120px;/);
+  const wide = mediaBlocks(css, "min-width: 761px").join("\n");
+  assert.match(ruleFor(wide, ".provider-sidebar"), /gap: 10px;/);
 });
 
 test("the old seven-column desktop contract is gone", async () => {

@@ -130,8 +130,9 @@ let switchingAccountID: string | undefined;
 
 function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLogin): string {
   const label = escapeHTML(account?.label || account?.email || local?.email || "");
-  const email = account?.label && account.label !== account.email ? escapeHTML(account.email) : "";
+  const email = account?.label && account.label !== account.email ? account.email : "";
   const used = account?.last_used_at ? t("agyAccounts.lastUsed", {time: formatDateTime(account.last_used_at)}) : "";
+  const subtitle = escapeHTML([email, used].filter(Boolean).join(" · "));
   const catalogStatus = account ? `<span class="status ${account.credential_configured ? "good" : "warn"}">${t(account.credential_configured ? "agyAccounts.ready" : "agyAccounts.missing")}</span>` : "";
   const remove = account ? `<button type="button" class="icon-button" data-delete-agy-account="${escapeHTML(account.id)}" title="${t("agyAccounts.delete")}" aria-label="${t("agyAccounts.delete")}">${icon("close")}</button>` : "";
   const badge = local ? `<span class="status ${account ? "good" : "warn"}">${t(account ? "agyAccounts.localLogin" : "agyAccounts.localUnimported")}</span>` : "";
@@ -141,7 +142,7 @@ function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLo
     ? `<button type="button" data-switch-local-agy-account="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}"${switchingAccountID || !account.credential_configured ? " disabled" : ""}${!account.credential_configured ? ' data-unavailable' : ""}>${t(switchingAccountID === account.id ? "agyAccounts.switching" : "agyAccounts.switchLocal")}</button>`
     : "";
   return `<article class="agy-account-row">
-    <div class="agy-account-detail"><div class="agy-account-name"><strong>${label}</strong>${badge}</div>${email ? `<small>${email}</small>` : ""}${used ? `<small>${escapeHTML(used)}</small>` : ""}${hint}</div>
+    <div class="agy-account-detail"><div class="agy-account-name"><strong>${label}</strong>${badge}</div>${subtitle ? `<small>${subtitle}</small>` : ""}${hint}</div>
     <div class="agy-account-actions">${catalogStatus}${button}${switchButton}${remove}</div>
     ${local ? `<div class="agy-usage-result" id="local-agy-usage-result" role="status">${renderUsageResult(usageCheck)}</div>` : ""}
   </article>`;
