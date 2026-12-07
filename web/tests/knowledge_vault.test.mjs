@@ -74,7 +74,7 @@ test("built-in guide is available in both modes and renders without disk actions
   reset({filesMode: true, filesState: "ready", files: []});
   assert.match(vault.renderKnowledgeVaultPage(context()), /data-kv-doc="knowledge-base-guide"/);
   const guide = {
-    id, title: "知识库使用指南", built_in: true,
+    id, title: "知识库使用指南", built_in: true, helped_count: 7,
     body: "## MCP 工具\n\n优先使用 aha2_knowledge。\n\n<!-- aha-vault:prompt:start -->\n精简版\n<!-- aha-vault:prompt:end -->\n",
     outline: [{level: 2, text: "MCP 工具", slug: "mcp-工具"}], backlinks: [],
   };
@@ -87,6 +87,7 @@ test("built-in guide is available in both modes and renders without disk actions
     assert.match(html, /aha2_knowledge/);
     const workspace = html.slice(html.indexOf('<div class="kv-workspace'), html.indexOf('<dialog id="kv-settings-dialog"'));
     assert.doesNotMatch(workspace, /vscode:\/\/|obsidian:\/\/|data-kv-(copy|reveal|preview-tab|feedback)=|aha-vault:prompt/);
+    assert.doesNotMatch(workspace, /有帮助 7 次|Helped 7 times/);
   }
 });
 

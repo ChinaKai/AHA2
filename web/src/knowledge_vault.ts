@@ -1747,6 +1747,7 @@ function docBodyHTML(): string {
   const contextToggle = `<button type="button" class="kv-context-toggle" data-kv-context-toggle aria-expanded="${state.contextOpen}" aria-label="${t("kv.context")}" title="${t("kv.context")}">${icon("panel")}<span>${t("kv.context")}</span></button>`;
   const markdown = doc.built_in ? doc.body.replace(/^<!-- aha-vault:prompt:(start|end) -->\n?/gm, "") : doc.body;
   const body = `<div class="markdown-body kv-doc-body" data-kv-doc-body>${renderMarkdown(rewriteVaultWikilinks(markdown))}</div>`;
+  const helped = !doc.built_in && doc.helped_count > 0 ? `<span>${t("kv.helpedCount", {count: doc.helped_count})}</span>` : "";
   if (doc.built_in) {
     return `${back}<div class="kv-doc-head"><h1>${escapeVaultHTML(doc.title)}</h1>
       <div class="kv-doc-subhead">${badge(kt("kv.builtInGuide"), "type")}${contextToggle}</div>
@@ -1763,7 +1764,7 @@ function docBodyHTML(): string {
     <div class="kv-doc-head">
       <h1>${escapeVaultHTML(doc.title)}</h1>
       <div class="kv-doc-subhead">
-        <p class="kv-doc-meta"><span>${t("kv.source")}: ${escapeVaultHTML(doc.library_name)}</span>${doc.project_id ? `<span>${t("kv.project")}: ${escapeVaultHTML(doc.project_id)}</span>` : ""}<span>${t("kv.updated")}: ${escapeVaultHTML(safeDateTime(doc.modified_at || doc.updated))}</span><span>${t("kv.status")}: ${escapeVaultHTML(statusLabel(doc.status))}</span>${doc.helped_count > 0 ? `<span>${t("kv.helpedCount", {count: doc.helped_count})}</span>` : ""}</p>
+        <p class="kv-doc-meta"><span>${t("kv.source")}: ${escapeVaultHTML(doc.library_name)}</span>${doc.project_id ? `<span>${t("kv.project")}: ${escapeVaultHTML(doc.project_id)}</span>` : ""}<span>${t("kv.updated")}: ${escapeVaultHTML(safeDateTime(doc.modified_at || doc.updated))}</span><span>${t("kv.status")}: ${escapeVaultHTML(statusLabel(doc.status))}</span>${helped}</p>
         ${contextToggle}
       </div>
     </div>
