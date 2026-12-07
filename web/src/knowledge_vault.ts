@@ -13,6 +13,7 @@ import type {
   KnowledgeVaultDiffLine,
   KnowledgeVaultGitResponse,
   KnowledgeVaultGitStatus,
+  KnowledgeVaultHealth,
   KnowledgeVaultInbox,
   KnowledgeVaultLibrary,
   KnowledgeVaultLibraries,
@@ -181,7 +182,15 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.sidebarExpand": ["展开目录栏", "Expand contents sidebar"],
   "kv.resizeSidebar": ["调整目录栏宽度", "Resize contents sidebar"],
   "kv.activityTitle": ["动态与更新", "Activity & updates"],
-  "kv.activitySubtitle": ["最近更新与待整理", "Recent updates and inbox"],
+  "kv.activityPending": ["待修订", "Needs revision"],
+  "kv.activityPendingEmpty": ["没有待修订的条目。", "No entries need revision."],
+  "kv.activityPendingShown": ["显示 {shown} / {total} 条", "Showing {shown} of {total}"],
+  "kv.healthEntries": ["总条目 {count} 条", "{count} total entries"],
+  "kv.healthPending": ["待修订 {count} 条", "{count} need revision"],
+  "kv.healthInbox": ["待整理 {count} 条", "{count} in inbox"],
+  "kv.healthFailed": ["有 {count} 个知识库读取失败，统计未包含这些库。", "Totals omit {count} knowledge spaces that could not be read."],
+  "kv.healthError": ["暂时无法读取知识库健康度。", "Could not load knowledge health."],
+  "kv.healthGlobal": ["全局知识", "Global knowledge"],
   "kv.activityRecent": ["最近更新", "Recently updated"],
   "kv.activityInbox": ["待整理", "Inbox"],
   "kv.activityRecentCount": ["{count} 篇", "{count} documents"],
@@ -382,6 +391,10 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
 .kv-activity-block-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); }
 .kv-activity-block-head h2 { margin: 0; font-size: var(--font-size-20); }
 .kv-activity-block-head small { color: var(--color-text-muted); font-size: var(--font-size-12); }
+.kv-health-summary { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin: 0; padding: 0; list-style: none; color: var(--color-text-muted); font-size: var(--font-size-13); }
+.kv-health-summary li { white-space: nowrap; }
+.kv-health-warning { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.kv-pending-item .kv-feed-main > * { white-space: normal; overflow-wrap: anywhere; }
 .kv-activity-block-actions { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
 .kv-recent-toggle { padding: 0; border: 0; background: transparent; color: var(--color-text-muted); font: inherit; font-size: var(--font-size-12); text-decoration: underline; cursor: pointer; }
 .kv-recent-toggle:hover { color: var(--color-text); }
@@ -577,6 +590,7 @@ interface VaultState {
   inboxKey: string;
   expanded: Set<string>;
   selectedID: string;
+  legacyDoc: boolean;
   doc: KnowledgeVaultDoc | null;
   docState: LoadState;
   docError: string;
@@ -594,6 +608,8 @@ interface VaultState {
   inbox: KnowledgeVaultInbox | null;
   inboxState: LoadState;
   inboxError: string;
+  health: KnowledgeVaultHealth | null;
+  healthState: LoadState;
   skills: KnowledgeVaultSkill[];
   skillsState: LoadState;
   skillsError: string;
@@ -713,11 +729,12 @@ function initialState(): VaultState {
     filesMode: false, filesPath: "", files: [], filesState: "idle", filesError: "",
     file: null, fileRequestPath: "", fileState: "idle", fileError: "", openAvailable: false,
     recentKey: "", recentIncludeUnchanged: false, inboxKey: "",
-    selectedID: VAULT_ACTIVITY_ID, doc: null, docState: "idle", docError: "",
+    selectedID: VAULT_ACTIVITY_ID, legacyDoc: false, doc: null, docState: "idle", docError: "",
     recent: [], recentState: "idle", recentError: "",
     previewID: "", previewDoc: null, previewState: "idle", previewError: "",
     previewTab: "diff", previewDiff: null, previewDiffState: "idle", previewDiffError: "",
     inbox: null, inboxState: "idle", inboxError: "",
+    health: null, healthState: "idle",
     skills: [], skillsState: "idle", skillsError: "",
     skillRuntimeRead: false, skillBusy: "",
     searchOpen: false, searchQuery: "", searchScope: "all",
@@ -742,6 +759,7 @@ let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let treeRequest = 0;
 let recentRequest = 0;
 let inboxRequest = 0;
+let healthRequest = 0;
 let previewRequest = 0;
 let skillsRequest = 0;
 // Focus returns to the recent row after the preview is dismissed.
@@ -776,6 +794,7 @@ export function resetKnowledgeVaultPage(): void {
   treeRequest++;
   recentRequest++;
   inboxRequest++;
+  healthRequest++;
   skillsRequest++;
 }
 
@@ -809,15 +828,15 @@ export function vaultQuery(params: Record<string, string | number | undefined | 
   return query.toString();
 }
 
-export function docHash(doc: {id: string; scope?: string; project_id?: string}): string {
+export function docHash(doc: {id: string; scope?: string; project_id?: string; source?: string}): string {
   // Root libraries have no project_id; their document id is enough to reopen
   // the page, so the scope stays out of the hash instead of becoming an
   // unparsable bare "root" library selector.
   const scope = doc.scope === "global" || doc.scope === "project" || doc.scope === "archive" ? doc.scope : "";
-  return `#knowledge?${vaultQuery({doc: doc.id, scope, project: doc.project_id || ""})}`;
+  return `#knowledge?${vaultQuery({doc: doc.id, scope, project: doc.project_id, source: doc.source === "legacy" ? "legacy" : ""})}`;
 }
 
-export function parseDocHash(hash: string): {id: string; library: string; project: string} | null {
+export function parseDocHash(hash: string): {id: string; library: string; project: string; legacy?: true} | null {
   const raw = String(hash ?? "").replace(/^#/, "");
   const [name, query = ""] = raw.split("?");
   if (name !== "knowledge") return null;
@@ -830,7 +849,7 @@ export function parseDocHash(hash: string): {id: string; library: string; projec
   else if (scope === "project" && project) library = `project:${project}`;
   else if (scope === "archive" && project) library = `archive:${project}`;
   else if (scope) library = scope;
-  return {id, library, project};
+  return params.get("source") === "legacy" ? {id, library, project, legacy: true} : {id, library, project};
 }
 
 export function escapeVaultHTML(value: unknown): string {
@@ -1735,16 +1754,16 @@ function docBodyHTML(): string {
   }
   const crumbs = doc.path.split("/");
   return `${back}
-    <div class="kv-doc-toolbar">
+    ${doc.path ? `<div class="kv-doc-toolbar">
       <nav class="kv-breadcrumb" aria-label="${t("kv.breadcrumb")}">${crumbs.map((part, index) => `<span${index === crumbs.length - 1 ? ' aria-current="page"' : ""}>${escapeVaultHTML(part.replace(/\.md$/i, ""))}</span>`).join('<i aria-hidden="true">/</i>')}</nav>
       <div class="kv-doc-actions">
         ${openActions(doc.absolute_path, doc.relative_path, doc.obsidian_file)}
       </div>
-    </div>
+    </div>` : ""}
     <div class="kv-doc-head">
       <h1>${escapeVaultHTML(doc.title)}</h1>
       <div class="kv-doc-subhead">
-        <p class="kv-doc-meta"><span>${t("kv.source")}: ${escapeVaultHTML(doc.library_name)}</span>${doc.project_id ? `<span>${t("kv.project")}: ${escapeVaultHTML(doc.project_id)}</span>` : ""}<span>${t("kv.updated")}: ${escapeVaultHTML(safeDateTime(doc.modified_at || doc.updated))}</span><span>${t("kv.status")}: ${escapeVaultHTML(statusLabel(doc.status))}</span></p>
+        <p class="kv-doc-meta"><span>${t("kv.source")}: ${escapeVaultHTML(doc.library_name)}</span>${doc.project_id ? `<span>${t("kv.project")}: ${escapeVaultHTML(doc.project_id)}</span>` : ""}<span>${t("kv.updated")}: ${escapeVaultHTML(safeDateTime(doc.modified_at || doc.updated))}</span><span>${t("kv.status")}: ${escapeVaultHTML(statusLabel(doc.status))}</span>${doc.helped_count > 0 ? `<span>${t("kv.helpedCount", {count: doc.helped_count})}</span>` : ""}</p>
         ${contextToggle}
       </div>
     </div>
@@ -1784,12 +1803,19 @@ function activityBodyHTML(): string {
   const recentCount = state.recentState === "ready" ? state.recent.length : 0;
   return `<section class="kv-activity" aria-labelledby="kv-activity-title">
     <header class="kv-activity-head">
-      <div>
-        <h1 id="kv-activity-title">${kt("kv.activityTitle")}</h1>
-        <p class="kv-hint">${kt("kv.activitySubtitle")}</p>
-      </div>
+      <h1 id="kv-activity-title">${kt("kv.activityTitle")}</h1>
       <button type="button" class="kv-back kv-activity-back" data-kv-back-tree>${icon("chevron-up")}<span>${kt("kv.activityBackToTree")}</span></button>
     </header>
+    ${healthSummaryHTML()}
+    <section class="kv-activity-block" aria-labelledby="kv-activity-pending">
+      <header class="kv-activity-block-head">
+        <h2 id="kv-activity-pending">${kt("kv.activityPending")}</h2>
+        ${state.health && state.health.pending > state.health.pending_items.length
+          ? `<small>${kt("kv.activityPendingShown", {shown: state.health.pending_items.length, total: state.health.pending})}</small>`
+          : ""}
+      </header>
+      ${pendingFeedHTML()}
+    </section>
     <section class="kv-activity-block" aria-labelledby="kv-activity-inbox">
       <header class="kv-activity-block-head">
         <h2 id="kv-activity-inbox">${kt("kv.activityInbox")}</h2>
@@ -1807,6 +1833,36 @@ function activityBodyHTML(): string {
       ${recentFeedHTML()}
     </section>
   </section>`;
+}
+
+function healthSummaryHTML(): string {
+  const health = state.health;
+  if (!health) return "";
+  const parts = [
+    kt("kv.healthEntries", {count: health.entries}),
+    kt("kv.healthPending", {count: health.pending}),
+    t("kv.helpedCount", {count: health.helped}),
+    kt("kv.healthInbox", {count: state.inbox?.count ?? health.inbox}),
+  ];
+  return `<ul class="kv-health-summary">${parts.map(part => `<li>${escapeVaultHTML(part)}</li>`).join("")}</ul>`;
+}
+
+function pendingFeedHTML(): string {
+  const health = state.health;
+  if (state.healthState === "error") {
+    return `${vaultEmptyState("error", kt("kv.healthError"))}<button type="button" class="secondary" data-kv-health-retry>${t("kv.retry")}</button>`;
+  }
+  if (!health) return vaultEmptyState("loading");
+  const warning = health.failed > 0
+    ? `<div class="kv-health-warning"><span class="kv-hint" role="status">${kt("kv.healthFailed", {count: health.failed})}</span><button type="button" class="secondary" data-kv-health-retry>${t("kv.retry")}</button></div>`
+    : "";
+  if (health.pending_items.length === 0) {
+    return warning || `<p class="kv-hint">${kt("kv.activityPendingEmpty")}</p>`;
+  }
+  return `${warning}<ul class="kv-inbox-list">${health.pending_items.map(item => `<li><a class="kv-inbox-item kv-pending-item" href="${escapeVaultHTML(docHash(item))}" data-kv-doc="${escapeVaultHTML(item.id)}">
+    <span class="kv-feed-main"><strong>${escapeVaultHTML(item.title)}</strong><small>${item.scope === "global" ? kt("kv.healthGlobal") : escapeVaultHTML(item.space)}</small></span>
+    ${badge(statusLabel(item.status), "warn")}
+  </a></li>`).join("")}</ul>`;
 }
 
 // The switch is the only escape hatch for a timestamp-only row. It stays
@@ -2639,6 +2695,7 @@ function isVaultDocumentMissing(error: unknown): boolean {
 function refreshAfterMissingVaultDocument(): void {
   activeContext.setMessage("notice", kt("kv.docMissingRefreshed"));
   void loadTree(true, true);
+  void loadHealth(true);
   void loadRecent(true);
   void loadInbox(true);
   if (state.tab === "skills") void loadSkills(true);
@@ -2657,17 +2714,18 @@ function recoverMissingVaultDocument(): void {
   rerender();
 }
 
-async function loadDoc(id: string, force = false): Promise<void> {
+async function loadDoc(id: string, force = false, legacy = false): Promise<void> {
   if (!id) return;
   if (id !== VAULT_GUIDE_ID) state.filesMode = false;
   state.file = null;
   // Any route into the reader dismisses the in-page preview first.
   clearPreviewState();
-  if (!force && state.selectedID === id && state.docState === "ready") {
+  if (!force && state.selectedID === id && state.legacyDoc === legacy && state.docState === "ready") {
     rerender();
     return;
   }
   state.selectedID = id;
+  state.legacyDoc = legacy;
   state.docState = "loading";
   state.docError = "";
   state.feedback = "";
@@ -2677,13 +2735,13 @@ async function loadDoc(id: string, force = false): Promise<void> {
   expandTreePathTo(id);
   rerender();
   try {
-    const payload = await api.knowledgeVaultDoc(id);
-    if (state.selectedID !== id) return;
-    state.doc = payload.doc;
+    const doc = legacy ? await loadLegacyDoc(id) : (await api.knowledgeVaultDoc(id)).doc;
+    if (state.selectedID !== id || state.legacyDoc !== legacy) return;
+    state.doc = doc;
     state.docState = "ready";
   } catch (error) {
-    if (state.selectedID !== id) return;
-    if (isVaultDocumentMissing(error)) {
+    if (state.selectedID !== id || state.legacyDoc !== legacy) return;
+    if (isVaultDocumentMissing(error) || (legacy && (error as {code?: string})?.code === "knowledge_not_found")) {
       recoverMissingVaultDocument();
       return;
     }
@@ -2692,6 +2750,21 @@ async function loadDoc(id: string, force = false): Promise<void> {
   }
   rerender();
   decorateDocBody();
+}
+
+// A project can still read SQLite during the supported vault rollout. Open
+// those revision rows through the same reader, with no vault file actions.
+async function loadLegacyDoc(id: string): Promise<KnowledgeVaultDoc> {
+  const {knowledge: entry} = await api.knowledgeEntry(id);
+  const library = entry.scope === "global" ? "global" : `project:${entry.project_id}`;
+  const space = state.health?.spaces.find(item => item.scope === entry.scope && item.project_id === entry.project_id);
+  return {
+    id: entry.id, title: entry.title, body: entry.body, scope: entry.scope, project_id: entry.project_id,
+    library_id: library, library_name: entry.scope === "global" ? kt("kv.healthGlobal") : space?.name || entry.project_id || "",
+    type: entry.type, status: entry.feedback_state === "wrong" ? "wrong" : entry.status,
+    helped_count: entry.helped_count, updated: entry.updated_at, is_index: entry.is_index,
+    path: "", relative_path: "", absolute_path: "", obsidian_ready: false, system: false, outline: [], backlinks: [],
+  };
 }
 
 async function loadRecent(force = false): Promise<void> {
@@ -2741,6 +2814,24 @@ async function loadInbox(force = false): Promise<void> {
     if (ticket !== inboxRequest || state.inboxKey !== key) return;
     state.inboxState = "error";
     state.inboxError = error instanceof Error ? error.message : String(error);
+  }
+  rerender();
+}
+
+async function loadHealth(force = false): Promise<void> {
+  if (!force && state.healthState !== "idle") return;
+  const ticket = ++healthRequest;
+  state.health = null;
+  state.healthState = "loading";
+  rerender();
+  try {
+    const health = await api.knowledgeVaultHealth();
+    if (ticket !== healthRequest) return;
+    state.health = health;
+    state.healthState = "ready";
+  } catch {
+    if (ticket !== healthRequest) return;
+    state.healthState = "error";
   }
   rerender();
 }
@@ -2910,10 +3001,11 @@ function loadTab(tab: VaultTab): void {
   // the previous one is still in flight.
   if (tab === "knowledge") {
     void loadTree();
-    // Activity is the default selection, so its two feeds load with the tree.
+    // Activity is the default selection, so its feeds load with the tree.
     // When a document is selected the cached activity data stays untouched;
     // switching back to the activity entry reuses it instead of refetching.
     if (isActivitySelected()) {
+      void loadHealth();
       void loadRecent();
       void loadInbox();
     }
@@ -2994,7 +3086,7 @@ function syncHash(doc: KnowledgeVaultDoc | null): void {
   // the deep link then would route the next refresh back to knowledge.
   if (!document.querySelector(".knowledge-vault")) return;
   try {
-    window.history.replaceState(null, "", docHash(doc));
+    window.history.replaceState(null, "", docHash({...doc, source: state.legacyDoc ? "legacy" : undefined}));
   } catch {
     // History can be unavailable in embedded webviews; deep linking is then
     // only best-effort and the page state still works.
@@ -3028,6 +3120,7 @@ function selectActivity(options: {mobilePane?: MobilePane; refresh?: boolean} = 
   if (options.mobilePane) state.mobilePane = options.mobilePane;
   clearDocHash();
   if (!state.blocked) {
+    void loadHealth(Boolean(options.refresh));
     void loadRecent(Boolean(options.refresh));
     void loadInbox(Boolean(options.refresh));
   }
@@ -3036,7 +3129,7 @@ function selectActivity(options: {mobilePane?: MobilePane; refresh?: boolean} = 
 
 function openActivity(): void {
   // The activity entry is also the refresh affordance: re-entering it pulls
-  // fresh recent/inbox data even when the page is already showing.
+  // fresh activity data even when the page is already showing.
   selectActivity({mobilePane: "doc", refresh: true});
   if (typeof window !== "undefined") requestAnimationFrame(() => window.scrollTo(0, 0));
 }
@@ -3051,12 +3144,12 @@ function backToActivity(): void {
   requestAnimationFrame(() => window.scrollTo(0, mobile ? state.listScroll : 0));
 }
 
-function enterDoc(id: string, libraryHint = ""): void {
+function enterDoc(id: string, libraryHint = "", legacy = false): void {
   if (libraryHint && state.libraries.some(item => item.id === libraryHint)) state.libraryID = libraryHint;
   if (state.mobilePane === "list") state.listScroll = window.scrollY;
   state.mobilePane = "doc";
   state.searchOpen = false;
-  void loadDoc(id).then(() => {
+  void loadDoc(id, false, legacy).then(() => {
     const doc = state.doc;
     if (!doc) return;
     if (state.libraries.some(item => item.id === doc.library_id)) state.libraryID = doc.library_id;
@@ -3247,11 +3340,11 @@ function bindHash(): void {
     }
     if (state.blocked && parsed.id !== VAULT_GUIDE_ID) return;
     if (parsed.library) state.libraryID = parsed.library;
-    const unchanged = parsed.id === state.selectedID && state.docState === "ready";
+    const unchanged = parsed.id === state.selectedID && Boolean(parsed.legacy) === state.legacyDoc && state.docState === "ready";
     state.tab = "knowledge";
     state.mobilePane = "doc";
     if (unchanged) rerender();
-    else void loadDoc(parsed.id);
+    else void loadDoc(parsed.id, false, parsed.legacy);
   });
 }
 
@@ -3270,7 +3363,8 @@ function handleDocLink(event: Event): boolean {
   if (event instanceof MouseEvent && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) return true;
   event.preventDefault();
   const library = target.closest<HTMLElement>("[data-kv-inbox-library]")?.dataset.kvInboxLibrary || "";
-  enterDoc(target.dataset.kvDoc || "", library);
+  const legacy = parseDocHash(target.getAttribute("href") || "")?.legacy;
+  enterDoc(target.dataset.kvDoc || "", library, legacy);
   return true;
 }
 
@@ -3343,7 +3437,7 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
       }
       loadTab(state.tab);
       if (parsed?.id) {
-        void loadDoc(parsed.id).then(() => { syncHash(state.doc); decorateDocBody(); });
+        void loadDoc(parsed.id, false, parsed.legacy).then(() => { syncHash(state.doc); decorateDocBody(); });
       }
     });
   } else if (!state.blocked && state.initialized && state.loading === "ready") {
@@ -3564,9 +3658,13 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
       void loadRecent(true);
       return;
     }
+    if (target?.closest("[data-kv-health-retry]")) {
+      void loadHealth(true);
+      return;
+    }
     if (target?.closest("[data-kv-retry]")) {
       if (state.loading === "error") void loadLibraries();
-      else if (state.docState === "error" && !isActivitySelected()) void loadDoc(state.selectedID, true);
+      else if (state.docState === "error" && !isActivitySelected()) void loadDoc(state.selectedID, true, state.legacyDoc);
       else if (state.searchState === "error") performSearch();
       else if (state.tab === "skills") void loadSkills(true);
       else if (isActivitySelected()) {

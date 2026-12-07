@@ -61,10 +61,7 @@ type PetInsights struct {
 	Approvals   PetInsightApprovals `json:"approvals"`
 	Corrections int                 `json:"corrections"`
 	Wakes       PetInsightWakes     `json:"wakes"`
-	// The records page asks for these two; the overview does not, so its
-	// "last 7 days" block never waits for a knowledge read.
-	Knowledge         *PetKnowledgeHealth    `json:"knowledge,omitempty"`
-	KnowledgeError    string                 `json:"knowledge_error,omitempty"`
+	// Correction history is loaded when the records page opens.
 	CorrectionHistory *[]PetCorrectionRecord `json:"correction_history,omitempty"`
 	CorrectionsError  string                 `json:"corrections_error,omitempty"`
 	// Ledgers holds the status counts of loops.md and agenda.md.
@@ -73,9 +70,7 @@ type PetInsights struct {
 
 // PetInsightsOptions selects the optional parts of the insights response.
 type PetInsightsOptions struct {
-	// Records adds the correction history and the knowledge health. A
-	// failure in either is reported in its own error field; the counts are
-	// still returned.
+	// Records adds correction history and ledger status counts.
 	Records bool
 }
 
@@ -176,11 +171,6 @@ func (s *Service) PetInsights(ctx context.Context, tokens PetInsightsTokenCounte
 			result.CorrectionHistory = &history
 		}
 		result.Ledgers = s.PetLedgerStatusCounts(ctx)
-		if health, err := s.PetKnowledgeHealth(ctx); err != nil {
-			result.KnowledgeError = "pet_knowledge_health_failed"
-		} else {
-			result.Knowledge = &health
-		}
 	}
 	return result, nil
 }

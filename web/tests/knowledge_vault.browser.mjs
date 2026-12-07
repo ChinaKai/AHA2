@@ -37,7 +37,7 @@ const DOC = {
   relative_path: "projects/p1/guides/build.md",
   absolute_path: "/srv/vault/项目 知识/projects/p1/guides/build.md",
   scope: "project", project_id: "p1", library_id: "project:p1", library_name: "Demo",
-  type: "practice", status: "verified",
+  type: "practice", status: "verified", helped_count: 7,
   body: "# 构建\n\n## 步骤\n\n运行 `make build`。\n\n参见 [[部署]]。\n",
   tags: ["build", "ops"], modified_at: now, is_index: false, system: false,
   outline: [{level: 1, text: "构建", slug: "build"}, {level: 2, text: "步骤", slug: "steps"}],
@@ -45,7 +45,7 @@ const DOC = {
   obsidian_ready: true, obsidian_file: "projects/p1/guides/build",
   obsidian_vault: "AHA2 Knowledge",
 };
-const INBOX_DOC = {...DOC, id: "inbox-1", title: "新想法", path: "projects/p1/inbox/idea.md", relative_path: "projects/p1/inbox/idea.md", absolute_path: "/srv/vault/项目 知识/projects/p1/inbox/idea.md", type: "practice", status: "unverified", tags: []};
+const INBOX_DOC = {...DOC, helped_count: 0, id: "inbox-1", title: "新想法", path: "projects/p1/inbox/idea.md", relative_path: "projects/p1/inbox/idea.md", absolute_path: "/srv/vault/项目 知识/projects/p1/inbox/idea.md", type: "practice", status: "unverified", tags: []};
 // The outline deliberately omits `额外标题` (an older-index simulation), so
 // index-based slug assignment would attach the real heading's id to the extra
 // heading. `# 注释` is inside a fence and must never appear in the outline.
@@ -217,6 +217,7 @@ window.__vaultRequests = [];
 window.__vaultTreeRequests = [];
 window.__vaultRecentRequests = [];
 window.__vaultInboxRequests = [];
+window.__vaultHealthRequests = [];
 window.__vaultDelays = {};
 window.__vaultSettings = ${JSON.stringify(SETTINGS)};
 if (OFF) {
@@ -241,6 +242,7 @@ window.__vaultGitFailPush = false;
 const failureParams = new URLSearchParams(location.search);
 window.__vaultRecentFail = failureParams.get("failRecent") === "1";
 window.__vaultInboxFail = failureParams.get("failInbox") === "1";
+window.__vaultHealthFail = failureParams.get("failHealth") === "1";
 window.__vaultDiffMode = failureParams.get("diff") || "";
 const delay = async (kind, key) => {
   const milliseconds = Number(window.__vaultDelays?.[kind]?.[key] || 0);
@@ -252,7 +254,7 @@ window.fetch = async (input, init = {}) => {
   const path = url.pathname;
   window.__vaultRequests.push(path + url.search);
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
-  if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
+  if (path === "/api/v1/settings/general") return json({ok: true, general: {language: failureParams.get("language") || "zh-CN"}});
   if (path === "/api/v1/system") return json({system: {web_version: "v0.0.0.test", version: "v0.0.0.test", started_at: "${now}"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks") return json({tasks: [], has_more: false, counts: {status: {}, project: {}, device: {}}});
@@ -291,10 +293,23 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     const results = url.searchParams.get("q") === "aha2_knowledge" ? [{id: GUIDE.id, title: GUIDE.title, built_in: true}] : SEARCH;
     return json({ok: true, enabled: true, index_ready: true, results});
   }
+  if (path === "/api/v1/knowledge-vault/health") {
+    window.__vaultHealthRequests.push("all");
+    if (window.__vaultHealthFail) return json({ok: false, error: "health_unavailable"}, 500);
+    const pending_items = failureParams.has("emptyHealth") ? [] : failureParams.has("legacyHealth") ? [
+      {id: "legacy-1", title: "旧库部署说明", scope: "project", project_id: "p1", space: "Demo", status: "wrong", helped_count: 4, source: "legacy"},
+    ] : [
+      {id: "g-doc", title: "错误的全局指南", scope: "global", space: "global", status: "wrong", helped_count: 0},
+      {id: "doc-1", title: "构建指南", scope: "project", project_id: "p1", space: "Demo", status: "stale", helped_count: 7},
+    ];
+    return json({ok: true, entries: 42, pending: pending_items.length, helped: 7, inbox: 2, helped_partial: false, failed: 0, pending_items,
+      spaces: [{scope: "project", project_id: "p1", name: "Demo"}]});
+  }
   if (path === "/api/v1/knowledge-vault/recent") {
     const project = url.searchParams.get("project") || "";
     const includeUnchanged = url.searchParams.get("include_unchanged") === "true";
     window.__vaultRecentRequests.push(includeUnchanged ? "all+unchanged" : (project || "all"));
+    if (failureParams.has("holdRecent")) await new Promise(resolve => { window.__releaseVaultRecent = resolve; });
     await delay("recent", project || "all");
     if (window.__vaultRecentFail) return json({ok: false, error: "recent_unavailable", message: "最近更新加载失败"}, 500);
     const items = project ? RECENT : [...RECENT, ...GLOBAL_RECENT, ...UNKNOWN_RECENT, ...(includeUnchanged ? UNCHANGED_RECENT : [])];
@@ -329,6 +344,8 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
   }
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["p1"], skills: SKILLS.map(item => ({...item}))});
   if (path === "/api/v1/knowledge") return json({knowledge: OLD_KNOWLEDGE, proposals: [], review_settings: {auto_approve: false}, has_more: false});
+  if (path === "/api/v1/knowledge/legacy-1") return json({knowledge: {id: "legacy-1", title: "旧库部署说明", scope: "project", project_id: "p1",
+    type: "practice", status: "stale", feedback_state: "wrong", helped_count: 4, body: "旧库正文", updated_at: "${now}"}});
   if (path === "/api/v1/knowledge/libraries") return json({libraries: []});
   if (path === "/api/v1/knowledge/indexes") return json({indexes: []});
   if (path === "/api/v1/knowledge/proposals") return json({proposals: [], total: 0, page: 1, pages: 0, has_more: false});
@@ -478,8 +495,12 @@ try {
   assert.equal((await page.locator("#kv-activity-title").textContent()).trim(), "动态与更新");
   assert.equal(await page.locator("[data-kv-activity]").getAttribute("aria-current"), "page");
   assert.equal(await page.locator("[data-kv-activity]").evaluate(element => element.classList.contains("selected")), true);
-  assert.deepEqual(await page.locator(".kv-activity-block-head h2").allTextContents().then(items => items.map(item => item.trim())), ["待整理", "最近更新"]);
+  assert.deepEqual(await page.locator(".kv-activity-block-head h2").allTextContents().then(items => items.map(item => item.trim())), ["待修订", "待整理", "最近更新"]);
   assert.equal(await page.locator("text=从左侧选择文档").count(), 0, "the default page is not the empty reader");
+  await page.waitForSelector(".kv-health-summary");
+  assert.deepEqual(await page.locator(".kv-health-summary li").allTextContents(), ["总条目 42 条", "待修订 2 条", "有帮助 7 次", "待整理 2 条"]);
+  const pending = page.locator('section[aria-labelledby="kv-activity-pending"]');
+  assert.match(await pending.innerText(), /错误的全局指南[\s\S]*全局知识[\s\S]*错误[\s\S]*构建指南[\s\S]*Demo[\s\S]*过时/);
   await page.waitForSelector(".kv-feed-day");
   assert.match(await page.locator(".kv-feed").innerText(), /构建指南[\s\S]*Demo[\s\S]*全局指南[\s\S]*全局知识/);
 
@@ -1882,6 +1903,36 @@ try {
   assert.deepEqual(failingInboxErrors, []);
   await failingInbox.close();
 
+  const healthPage = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "en-US"});
+  await healthPage.goto(`${url}/?failHealth=1&holdRecent=1&language=en-US#knowledge`);
+  const healthBlock = healthPage.locator('section[aria-labelledby="kv-activity-pending"]');
+  await healthBlock.locator(".kv-state-error").waitFor();
+  await healthPage.waitForFunction(() => !!window.__releaseVaultRecent);
+  assert.equal(await requestCount(healthPage, "Health"), 1);
+  await healthPage.evaluate(() => { window.__vaultHealthFail = false; });
+  await healthBlock.locator("[data-kv-health-retry]").click();
+  await healthPage.locator(".kv-health-summary").waitFor();
+  assert.equal(await requestCount(healthPage, "Health"), 2);
+  assert.equal(await requestCount(healthPage, "Recent"), 1);
+  assert.equal(await requestCount(healthPage, "Inbox"), 1);
+  assert.equal(await healthPage.locator('[aria-labelledby="kv-activity-recent"] .kv-state-loading').count(), 1);
+  await healthPage.evaluate(() => window.__releaseVaultRecent());
+  const pendingLink = healthBlock.locator('[data-kv-doc="doc-1"]');
+  await pendingLink.click();
+  await healthPage.locator(".kv-doc-meta").getByText("Helped 7 times", {exact: true}).waitFor();
+  assert.equal(new URL(healthPage.url()).hash, "#knowledge?doc=doc-1&scope=project&project=p1");
+  await healthPage.goto(`${url}/?language=en-US#knowledge?doc=inbox-1&scope=project&project=p1`);
+  await healthPage.locator(".kv-doc-meta").waitFor();
+  assert.doesNotMatch(await healthPage.locator(".kv-doc-meta").innerText(), /Helped/);
+  await healthPage.goto(`${url}/?emptyHealth=1&language=en-US#knowledge`);
+  await healthBlock.getByText("No entries need revision.").waitFor();
+  await healthPage.goto(`${url}/?legacyHealth=1&language=en-US#knowledge`);
+  await healthBlock.locator('[data-kv-doc="legacy-1"]').click();
+  await healthPage.locator(".kv-doc-meta").getByText("Helped 4 times", {exact: true}).waitFor();
+  assert.match(new URL(healthPage.url()).hash, /&source=legacy$/);
+  assert.equal(await healthPage.locator(".kv-doc-toolbar").count(), 0);
+  await healthPage.close();
+
   const failingBoth = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "zh-CN"});
   await failingBoth.goto(`${url}/?failRecent=1&failInbox=1`, {waitUntil: "networkidle"});
   await failingBoth.evaluate(() => document.querySelector("[data-view=knowledge]")?.click());
@@ -1909,9 +1960,7 @@ try {
 
   // An empty diff still renders a readable state instead of an empty panel.
   const emptyPreview = await browser.newPage({viewport: {width: 390, height: 844}, locale: "zh-CN"});
-  await emptyPreview.goto(`${url}/?diff=empty`, {waitUntil: "networkidle"});
-  await emptyPreview.evaluate(() => document.querySelector("[data-view=knowledge]")?.click());
-  await emptyPreview.waitForSelector(".kv-tree-link");
+  await emptyPreview.goto(`${url}/?diff=empty#knowledge`);
   await emptyPreview.locator("[data-kv-activity]").click();
   await emptyPreview.waitForSelector(".kv-feed [data-kv-preview]", {state: "visible"});
   await emptyPreview.locator('.kv-feed [data-kv-preview="doc-1"]').click();
@@ -1925,9 +1974,7 @@ try {
   // No git history: the preview explains why and opens the full text by
   // itself. Switching back to 变化 keeps the explanation and the body.
   const unavailablePreview = await browser.newPage({viewport: {width: 390, height: 844}, locale: "zh-CN"});
-  await unavailablePreview.goto(`${url}/?diff=unavailable`, {waitUntil: "networkidle"});
-  await unavailablePreview.evaluate(() => document.querySelector("[data-view=knowledge]")?.click());
-  await unavailablePreview.waitForSelector(".kv-tree-link");
+  await unavailablePreview.goto(`${url}/?diff=unavailable#knowledge`);
   await unavailablePreview.locator("[data-kv-activity]").click();
   await unavailablePreview.waitForSelector(".kv-feed [data-kv-preview]", {state: "visible"});
   await unavailablePreview.locator('.kv-feed [data-kv-preview="doc-1"]').click();

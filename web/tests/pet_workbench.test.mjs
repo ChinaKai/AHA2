@@ -1220,12 +1220,12 @@ test("watch list labels and actions are localized", async () => {
 
 test("records share a canonical group URL with the legacy entry names", async () => {
   const {PET_RECORD_GROUPS, petRecordGroupFor, petWorkbenchHash} = await import("../build/pet_workbench.js");
-  assert.deepEqual([...PET_RECORD_GROUPS], ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"]);
+  assert.deepEqual([...PET_RECORD_GROUPS], ["tasks", "approvals", "corrections", "judgment", "promises", "worklog"]);
   for (const name of ["ideas", "approvals"]) assert.equal(petRecordGroupFor(name), "approvals");
   assert.equal(petRecordGroupFor("core"), "judgment");
   assert.equal(petRecordGroupFor("invalid"), "tasks");
-  assert.equal(petWorkbenchHash("records", "knowledge"), "#pet-workbench?tab=records&group=knowledge");
-  assert.equal(petWorkbenchHash("settings", "knowledge"), "#pet-workbench?tab=settings");
+  assert.equal(petWorkbenchHash("records", petRecordGroupFor("knowledge")), "#pet-workbench?tab=records&group=tasks");
+  assert.equal(petWorkbenchHash("settings", "tasks"), "#pet-workbench?tab=settings");
 });
 
 /* Pet desk overview (task-813, design doc section 10) --------------------- */
@@ -1712,9 +1712,9 @@ const recordCore = [
   {name: "principles.md", content: "principles"},
 ];
 
-test("all seven groups have counts, a heading and one mounted pane", async () => {
+test("all six groups have counts, a heading and one mounted pane", async () => {
   const i18n = await deskCatalog("zh-CN");
-  const groups = ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"];
+  const groups = ["tasks", "approvals", "corrections", "judgment", "promises", "worklog"];
   const options = {translate: i18n.t, emptyCore: "无", emptyWorklog: "无", approvalTotal: 60, worklogTotal: 26};
   for (const group of groups) {
     const html = renderPetRecords(recordCore, [{date: "2026-11-25", content: "did"}], {...options, group});
@@ -1758,32 +1758,8 @@ test("ledger counts come from the server, largest first", async () => {
   assert.equal(renderPetLedgerCounts(undefined, i18n.t), "", "no data, no counts");
 });
 
-test("the knowledge line shows totals, pending titles with links, and a failed read", async () => {
-  const {renderPetKnowledgeHealth, petKnowledgeEntryHash} = await import("../build/pet_desk.js");
-  const i18n = await deskCatalog("zh-CN");
-  const health = {
-    entries: 120, pending: 3, helped: 14, helped_partial: false, truncated: false, failed: 0, projects: 4, elapsed_ms: 5,
-    spaces: [], pending_items: [
-      {id: "k-1", title: "过时 <A>", scope: "global", space: "global", status: "stale"},
-      {id: "k-2", title: "错误 B", scope: "project", project_id: "p 1", space: "AHA2", status: "wrong"},
-    ],
-  };
-  const html = renderPetKnowledgeHealth(health, i18n.t);
-  assert.match(html, /<strong>知识库：<\/strong> 120 条 · 待修订 3 条 · 有帮助 14 次/);
-  assert.match(html, /<a href="#knowledge\?doc=k-1&amp;scope=global" data-pet-knowledge-link><span data-i18n-ignore>过时 &lt;A&gt;<\/span><\/a><small><span data-i18n-ignore>global<\/span> · 过时<\/small>/);
-  assert.match(html, /<a href="#knowledge\?doc=k-2&amp;scope=project&amp;project=p\+1" data-pet-knowledge-link>/);
-  assert.equal(petKnowledgeEntryHash({id: "k-2", scope: "project", project_id: "p 1"}), "#knowledge?doc=k-2&scope=project&project=p+1");
-  // Vault spaces cannot report helped feedback; the line says so.
-  assert.match(renderPetKnowledgeHealth({...health, helped_partial: true}, i18n.t), /有帮助 14 次（新知识库不记这个数，未计入）/);
-  assert.match(renderPetKnowledgeHealth({...health, truncated: true, projects: 50}, i18n.t), /只读了前 50 个项目/);
-  assert.match(renderPetKnowledgeHealth({...health, failed: 2}, i18n.t), /2 个知识空间读取失败/);
-  assert.doesNotMatch(renderPetKnowledgeHealth({...health, pending_items: []}, i18n.t), /<ul/);
-  for (const failed of [null, undefined, [], "x"]) assert.match(renderPetKnowledgeHealth(failed, i18n.t), /暂时读不到知识库的情况。/);
-  assert.doesNotMatch(renderPetKnowledgeHealth({}, i18n.t), /undefined|NaN/);
-});
-
 test("the English records page has no Chinese interface copy", async () => {
-  const {renderPetCorrectionHistory, renderPetKnowledgeHealth, renderPetLedgerCounts} = await import("../build/pet_desk.js");
+  const {renderPetCorrectionHistory, renderPetLedgerCounts} = await import("../build/pet_desk.js");
   const i18n = await deskCatalog("en-US");
   try {
     const chrome = html => html.replace(/<(\w+)[^>]*data-i18n-ignore[^>]*>[\s\S]*?<\/\1>/g, "");
@@ -1792,8 +1768,6 @@ test("the English records page has no Chinese interface copy", async () => {
       renderPetRecords(recordCore, [{date: "2026-11-25", content: "内容"}], {translate: i18n.t, emptyCore: i18n.t("petWorkbench.emptyCore"), emptyWorklog: i18n.t("petWorkbench.emptyWorklog")}).replace(/<pre>[\s\S]*?<\/pre>/g, ""),
       renderPetCorrectionHistory([{at: "2026-11-26T01:00:00Z", title: "标题", owner_note: "原因", state: "open"}, {at: "", title: "", owner_note: "x", state: "expired"}], options),
       renderPetCorrectionHistory([], options), renderPetCorrectionHistory(null, options),
-      renderPetKnowledgeHealth({entries: 1, pending: 1, helped: 0, helped_partial: true, truncated: true, failed: 1, projects: 50, pending_items: [{id: "k", title: "中文标题", scope: "global", space: "全局", status: "wrong"}]}, i18n.t),
-      renderPetKnowledgeHealth(null, i18n.t),
       renderPetLedgerCounts({name: "loops.md", counts: {等待: 1}, total: 1}, i18n.t),
       renderPetLedgerCounts({name: "loops.md", counts: {}, total: 0}, i18n.t),
     ];

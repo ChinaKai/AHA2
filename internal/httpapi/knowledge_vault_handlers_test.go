@@ -253,6 +253,7 @@ func knowledgeVaultServerAt(t *testing.T, manager *knowledgevault.Manager, dataD
 		// Production wires the same manager into both consumers. The catalog
 		// handler uses the app service for preferences and the runtime gate.
 		appService.SetKnowledgeVault(manager, true)
+		appService.SetKnowledgeVaultRuntimeWrite(true)
 	}
 	config := Config{Store: database, Auth: authService, App: appService}
 	if manager != nil {
@@ -305,6 +306,62 @@ func TestKnowledgeVaultAPIReportsDisabledWhenTheSwitchIsOff(t *testing.T) {
 	}
 }
 
+func TestKnowledgeVaultAPIHealthAndHelpedCount(t *testing.T) {
+	t.Setenv("AHA2_KNOWLEDGE_VAULT_READ_PROJECTS", "project-1")
+	manager := knowledgeVaultManagerFixture(t)
+	server, client, csrf := knowledgeVaultServer(t, manager)
+
+	healthURL := server.URL + "/api/v1/knowledge-vault/health"
+	if response := requestJSON(t, &http.Client{}, http.MethodGet, healthURL, nil, ""); response.StatusCode != http.StatusUnauthorized {
+		response.Body.Close()
+		t.Fatalf("unauthenticated health status = %d", response.StatusCode)
+	} else {
+		response.Body.Close()
+	}
+	for _, kind := range []string{"helped", "helped", "wrong"} {
+		response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/knowledge/knowledge_http_deploy/feedback", map[string]string{"kind": kind}, csrf)
+		var write struct{ OK bool }
+		decodeResponse(t, response, &write)
+		if response.StatusCode != http.StatusOK || !write.OK {
+			t.Fatalf("%s feedback status = %d", kind, response.StatusCode)
+		}
+	}
+	var health struct {
+		OK bool
+		app.KnowledgeHealth
+	}
+	response := requestJSON(t, client, http.MethodGet, healthURL, nil, "")
+	decodeResponse(t, response, &health)
+	if response.StatusCode != http.StatusOK || !health.OK || health.Entries != 1 || health.Pending != 1 ||
+		health.Helped != 2 || health.HelpedPartial || health.Inbox != 1 || len(health.Spaces) != 1 ||
+		!health.Spaces[0].HelpedKnown || len(health.PendingItems) != 1 {
+		t.Fatalf("health status = %d, payload = %+v", response.StatusCode, health)
+	}
+	if item := health.PendingItems[0]; item.ID != "knowledge_http_deploy" || item.Status != "wrong" || item.HelpedCount != 2 {
+		t.Fatalf("pending item = %+v", item)
+	}
+
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{
+		{"knowledge_http_deploy", 2},
+		{"knowledge_project_1_guide", 0},
+		{knowledgevault.GuideID, 0},
+	} {
+		response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/documents/"+tc.id, nil, "")
+		var doc struct {
+			Doc struct {
+				HelpedCount *int `json:"helped_count"`
+			}
+		}
+		decodeResponse(t, response, &doc)
+		if response.StatusCode != http.StatusOK || doc.Doc.HelpedCount == nil || *doc.Doc.HelpedCount != tc.want {
+			t.Fatalf("doc %s status = %d, payload = %+v", tc.id, response.StatusCode, doc)
+		}
+	}
+}
+
 func TestKnowledgeVaultAPIReadsLibrariesTreeDocumentSearchRecentInboxAndSkills(t *testing.T) {
 	manager := knowledgeVaultManagerFixture(t)
 	server, client, _ := knowledgeVaultServer(t, manager)
@@ -346,7 +403,7 @@ func TestKnowledgeVaultAPIReadsLibrariesTreeDocumentSearchRecentInboxAndSkills(t
 		t.Fatalf("doc status=%d payload=%#v", response.StatusCode, doc)
 	}
 	document := doc["doc"].(map[string]any)
-	if document["title"] != "部署指南" || document["obsidian_ready"] != true {
+	if document["title"] != "部署指南" || document["obsidian_ready"] != true || document["helped_count"] != float64(0) {
 		t.Fatalf("doc = %#v", document)
 	}
 	if len(document["outline"].([]any)) != 1 {

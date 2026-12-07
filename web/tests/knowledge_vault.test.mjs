@@ -512,7 +512,7 @@ test("recent and inbox default to all libraries and keep project/path context", 
   assert.match(recent, /Demo/);
 });
 
-test("the activity page groups the inbox by library and keeps both blocks visible", () => {
+test("the activity page groups the inbox by library and keeps the three maintenance blocks visible", () => {
   reset({
     recentState: "ready",
     recent: [
@@ -531,7 +531,7 @@ test("the activity page groups the inbox by library and keeps both blocks visibl
   });
   const html = vault.renderKnowledgeVaultPage(context());
   assert.match(html, /class="kv-activity"/);
-  assert.equal((html.match(/class="kv-activity-block"/g) || []).length, 2, "recent and inbox are the two activity blocks");
+  assert.equal((html.match(/class="kv-activity-block"/g) || []).length, 3, "pending revisions, inbox and recent updates are the activity blocks");
   assert.ok(html.indexOf('aria-labelledby="kv-activity-inbox"') < html.indexOf('aria-labelledby="kv-activity-recent"'), "the inbox block renders before the recent block");
   assert.match(html, /class="kv-feed"[\s\S]*最近想法[\s\S]*全局指南/);
   assert.match(html, /3 条待整理/);

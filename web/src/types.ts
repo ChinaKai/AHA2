@@ -2272,9 +2272,6 @@ export interface PetInsights {
     /** "window" or "cumulative" (the pet Task's whole history). */
     token_scope: string;
   };
-  /** Only with ?records=1 (the records tab). */
-  knowledge?: PetKnowledgeHealth;
-  knowledge_error?: string;
   /** Only with ?records=1; [] when there are none. */
   correction_history?: PetCorrectionRecord[];
   corrections_error?: string;
@@ -2296,43 +2293,6 @@ export interface PetLedgerCounts {
   name: string;
   counts: Record<string, number>;
   total: number;
-}
-
-export interface PetKnowledgeSpaceHealth {
-  scope: string;
-  project_id?: string;
-  name: string;
-  source: string;
-  entries: number;
-  pending: number;
-  helped: number;
-  /** False for vault spaces: helped feedback is not kept on the entry. */
-  helped_known: boolean;
-  error?: string;
-}
-
-export interface PetKnowledgePending {
-  id: string;
-  title: string;
-  scope: string;
-  project_id?: string;
-  space: string;
-  /** stale | wrong. */
-  status: string;
-}
-
-export interface PetKnowledgeHealth {
-  entries: number;
-  pending: number;
-  helped: number;
-  /** Some space could not report helped feedback; helped covers the rest. */
-  helped_partial: boolean;
-  spaces: PetKnowledgeSpaceHealth[];
-  pending_items: PetKnowledgePending[];
-  truncated: boolean;
-  failed: number;
-  projects: number;
-  elapsed_ms: number;
 }
 
 // --- Mail resources -------------------------------------------------------
@@ -2832,9 +2792,49 @@ export interface KnowledgeVaultBacklink {
   path: string;
 }
 
+export interface KnowledgeVaultSpaceHealth {
+  scope: string;
+  project_id?: string;
+  name: string;
+  source: string;
+  entries: number;
+  pending: number;
+  helped: number;
+  helped_known: boolean;
+  error?: string;
+}
+
+export interface KnowledgeVaultPending {
+  id: string;
+  title: string;
+  scope: string;
+  project_id?: string;
+  space: string;
+  /** stale | wrong. */
+  status: "stale" | "wrong";
+  helped_count: number;
+  source: "legacy" | "vault";
+}
+
+export interface KnowledgeVaultHealth {
+  ok: boolean;
+  entries: number;
+  pending: number;
+  helped: number;
+  /** Some space could not report helped feedback; helped covers the rest. */
+  helped_partial: boolean;
+  spaces: KnowledgeVaultSpaceHealth[];
+  pending_items: KnowledgeVaultPending[];
+  inbox: number;
+  failed: number;
+  projects: number;
+  elapsed_ms: number;
+}
+
 export interface KnowledgeVaultDoc {
   id: string;
   built_in?: boolean;
+  helped_count: number;
   title: string;
   path: string;
   relative_path: string;

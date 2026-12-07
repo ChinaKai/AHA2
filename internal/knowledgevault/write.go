@@ -439,11 +439,27 @@ func (m *Manager) KnowledgeFeedback(ctx context.Context, request FeedbackRequest
 		return FeedbackResult{}, writeError(WriteErrorValidation, "kind must be helped, stale or wrong")
 	}
 
-	state, err := m.loadAgentStateLocked()
-	if err != nil {
-		return FeedbackResult{}, err
+	request.SourceTask = strings.TrimSpace(request.SourceTask)
+	request.IdempotencyKey = strings.TrimSpace(request.IdempotencyKey)
+	durableHelped := kind == FeedbackHelped && m.helpedStore != nil
+	if m.helpedStore != nil && request.IdempotencyKey != "" {
+		replay, err := m.helpedStore.VaultHelpedReplay(ctx, request.SourceTask, request.IdempotencyKey)
+		if err != nil {
+			return FeedbackResult{}, err
+		}
+		if replay != nil {
+			return decodeHelpedReplay(replay)
+		}
 	}
-	if request.IdempotencyKey != "" {
+	var state agentWriteState
+	if !durableHelped || request.IdempotencyKey != "" {
+		var err error
+		state, err = m.loadAgentStateLocked()
+		if err != nil && !durableHelped {
+			return FeedbackResult{}, err
+		}
+		// Keep replaying any non-helped feedback that still has this key
+		// in the old log. New helped votes can survive an unreadable log.
 		if record, ok := findFeedbackRecord(state, request.SourceTask, request.IdempotencyKey); ok {
 			record.Result.IdempotentReplay = true
 			return record.Result, nil
@@ -461,6 +477,9 @@ func (m *Manager) KnowledgeFeedback(ctx context.Context, request FeedbackRequest
 		Updated: entry.Updated,
 	}
 
+	if durableHelped {
+		return m.recordHelpedLocked(ctx, request, result, now)
+	}
 	if kind != FeedbackHelped {
 		document := ParseDocument(string(raw))
 		frontmatter := document.Frontmatter

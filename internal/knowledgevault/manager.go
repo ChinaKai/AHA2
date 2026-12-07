@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 // Manager owns the runtime feature switch and the single read-only Reader used
@@ -22,11 +24,12 @@ import (
 // callback, so a Reader can never be closed while a handler is querying its
 // index. SetEnabled, Rebuild, Initialize and Close hold the write lock.
 type Manager struct {
-	mu      sync.RWMutex
-	config  Config
-	enabled bool
-	source  string
-	reader  *Reader
+	mu          sync.RWMutex
+	config      Config
+	enabled     bool
+	source      string
+	reader      *Reader
+	helpedStore *store.Store
 	// runtimeWrite is a support-only emergency write cutoff. It defaults on so
 	// the single manager switch is enough; support can still set it false to
 	// stop vault writes without touching the owner-visible switch.
@@ -193,6 +196,7 @@ func (m *Manager) SetEnabled(ctx context.Context, enabled bool) error {
 	}
 	if VaultInitialized(m.config.VaultPath) {
 		m.retireLegacyGuidesOnStartup(ctx)
+		m.backfillHelpedLocked(ctx)
 	}
 	return nil
 }
@@ -229,6 +233,23 @@ func (m *Manager) WithReader(fn func(*Reader) error) error {
 		return errors.New("knowledge vault reader is unavailable")
 	}
 	return fn(m.reader)
+}
+
+// Recent snapshots index rows under the reader lock. Filesystem and Git
+// checks then run without holding the lock or the index connection.
+func (m *Manager) Recent(ctx context.Context, projectID string, limit int, includeUnchanged bool) (RecentResponse, error) {
+	var snapshot Reader
+	var entries []IndexEntry
+	err := m.WithReader(func(reader *Reader) error {
+		snapshot = Reader{config: reader.config, manifest: reader.manifest, indexReady: reader.indexReady}
+		var err error
+		entries, err = reader.recentEntries(ctx)
+		return err
+	})
+	if err != nil {
+		return RecentResponse{}, err
+	}
+	return snapshot.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged), nil
 }
 
 // Status is safe in both switch states. When enabled it reports the live
@@ -472,6 +493,7 @@ func (m *Manager) Initialize(ctx context.Context, samples bool) (SampleInitResul
 	}
 	m.reader = reader
 	m.enabled = true
+	m.backfillHelpedLocked(ctx)
 	m.requestAutoCommit()
 	return result, nil
 }

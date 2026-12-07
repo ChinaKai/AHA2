@@ -458,6 +458,9 @@ func (s *Service) SetAgentAPI(capabilities *agentapi.Capabilities, baseURL strin
 // the Web vault does not switch Agent knowledge or skills until the operator
 // explicitly turns runtime reading on.
 func (s *Service) SetKnowledgeVault(manager knowledgeVaultBackend, runtimeRead bool) {
+	if vault, ok := manager.(*knowledgevault.Manager); ok && vault != nil && s.store != nil {
+		vault.SetHelpedStore(s.store)
+	}
 	s.knowledgeVault = manager
 	s.knowledgeVaultRuntimeRead = runtimeRead
 	// Project creation happens through the store, which has no vault

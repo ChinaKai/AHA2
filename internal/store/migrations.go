@@ -4440,6 +4440,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetInsightsIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v178 pet insights indexes: %w", err)
 	}
+	if err := s.migrateVaultHelped(ctx); err != nil {
+		return fmt.Errorf("apply schema v179 vault helped counts: %w", err)
+	}
 	return nil
 }
 

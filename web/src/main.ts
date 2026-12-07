@@ -2236,7 +2236,7 @@ function viewFromName(value: unknown): View | null {
 function applyLocationHash(): boolean {
   const raw = window.location.hash.replace(/^#/, "");
   if (!raw) return false;
-  const [name, query = ""] = raw.split("?");
+  const [name, query = ""] = raw === "pet/records/knowledge" ? ["pet-workbench", "tab=records"] : raw.split("?");
   const view = viewFromName(name);
   if (!view) return false;
   state.view = view;
@@ -10110,9 +10110,8 @@ async function bindPetWorkbenchPage(): Promise<void> {
       });
   };
 
-  // The records tab reads the correction history, ledger counts and
-  // knowledge health with ?records=1, only when the tab is opened, so the
-  // overview's first load never waits for them. Same guards as the overview
+  // The records tab loads correction history and ledger counts on demand
+  // with ?records=1. Same guards as the overview
   // block: one request per paint, aborted on leaving, written only into the
   // live nodes of the current binding, and a finished result is reused.
   let recordsData: PetInsights | null | undefined;
@@ -10124,20 +10123,15 @@ async function bindPetWorkbenchPage(): Promise<void> {
   };
   const loadRecordsData = (module: PetDeskModule): void => {
     const paint = (value: PetInsights | null) => {
-      const knowledge = body.querySelector<HTMLElement>("[data-pet-record-knowledge]");
       const corrections = body.querySelector<HTMLElement>("[data-pet-record-corrections]");
-      if (knowledge) knowledge.innerHTML = module.renderPetKnowledgeHealth(value && !value.knowledge_error ? value.knowledge : null, t);
       if (corrections) corrections.innerHTML = module.renderPetCorrectionHistory(value && !value.corrections_error ? value.correction_history : null, {translate: t, formatTime: formatDateTime});
       body.querySelectorAll<HTMLElement>("[data-pet-ledger-counts]").forEach(slot => {
         const counts = module.renderPetLedgerCounts(value?.ledgers?.find(item => item?.name === slot.dataset.petLedgerCounts), t);
         if (counts) slot.innerHTML = counts;
         else slot.textContent = module.petRecordsText(t)("petWorkbench.records.ledgerUnavailable");
       });
-      const counts = module.petRecordInsightCounts(value);
       const correctionCount = body.querySelector<HTMLElement>('[data-pet-record-count="corrections"]');
-      const knowledgeCount = body.querySelector<HTMLElement>('[data-pet-record-count="knowledge"]');
-      if (correctionCount) correctionCount.textContent = counts.corrections;
-      if (knowledgeCount) knowledgeCount.textContent = module.petRecordsText(t)("petWorkbench.records.knowledgeCount", {count: counts.knowledge});
+      if (correctionCount) correctionCount.textContent = module.petRecordCorrectionCount(value);
     };
     if (recordsData !== undefined) {
       paint(recordsData);

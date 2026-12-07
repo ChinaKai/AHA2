@@ -738,6 +738,8 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/knowledge/proposals/{id}/reject", s.withAuth(http.HandlerFunc(s.rejectKnowledgeProposal)))
 	mux.Handle("POST /api/v1/knowledge/proposals/batch", s.withAuth(http.HandlerFunc(s.batchKnowledgeProposalReviews)))
 	mux.Handle("GET /api/v1/knowledge-vault/doc/{id}", s.withAuth(http.HandlerFunc(s.knowledgeVaultDocument)))
+	mux.Handle("GET /api/v1/knowledge-vault/documents/{id}", s.withAuth(http.HandlerFunc(s.knowledgeVaultDocument)))
+	mux.Handle("GET /api/v1/knowledge-vault/health", s.withAuth(http.HandlerFunc(s.knowledgeVaultHealth)))
 	// Phase 2/3 read-only vault API. Routes are always registered when the
 	// manager exists; when the runtime switch is off every data endpoint
 	// answers 404 knowledge_vault_disabled. The legacy knowledge routes are

@@ -50,6 +50,7 @@ import type {
   KnowledgeVaultOpenInfo,
   KnowledgeVaultDiffResponse,
   KnowledgeVaultInbox,
+  KnowledgeVaultHealth,
   KnowledgeVaultInitResponse,
   KnowledgeVaultLibraries,
   KnowledgeVaultRecent,
@@ -1383,6 +1384,10 @@ class APIClient {
     const query = new URLSearchParams();
     if (projectID) query.set("project", projectID);
     return this.request(`/api/v1/knowledge-vault/inbox?${query}`);
+  }
+
+  knowledgeVaultHealth(): Promise<KnowledgeVaultHealth> {
+    return this.request("/api/v1/knowledge-vault/health");
   }
 
   knowledgeVaultSkills(projectID = ""): Promise<KnowledgeVaultSkills> {

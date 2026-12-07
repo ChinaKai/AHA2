@@ -5,7 +5,7 @@ import {formatDateTime} from "./date_time.js";
 // first screen of every other page does not carry them. The loader, page
 // keeper, tab mapping and approvals-tab helpers stay in pet_workbench.ts,
 // which the shell needs before this chunk arrives.
-import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetLedgerSource, PetWorkspaceDocument, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetKnowledgeHealth, PetKnowledgePending, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
+import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetLedgerSource, PetWorkspaceDocument, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
 import {currentLocale} from "./i18n.js";
 import {renderMarkdown, renderMarkdownInline} from "./markdown.js";
 import {petApprovalMentionPreview, renderPetApprovalMentions, petApprovalActivityTime, petApprovalResolvedTime, petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
@@ -1565,11 +1565,8 @@ function recordPicker(items: string[], selected: string, field: "file" | "date",
     `<button type="button" data-pet-record-${field}="${escapeHTML(item)}" aria-pressed="${item === selected}" data-i18n-ignore>${escapeHTML(item)}</button>`).join("")}</div>`;
 }
 
-export function petRecordInsightCounts(insights: PetInsights | null | undefined): {corrections: string; knowledge: string} {
-  return {
-    corrections: Array.isArray(insights?.correction_history) && !insights?.corrections_error ? String(insights.correction_history.length) : "—",
-    knowledge: insights?.knowledge && !insights.knowledge_error ? String(insights.knowledge.pending ?? 0) : "—",
-  };
+export function petRecordCorrectionCount(insights: PetInsights | null | undefined): string {
+  return Array.isArray(insights?.correction_history) && !insights.corrections_error ? String(insights.correction_history.length) : "—";
 }
 
 function renderRecentActivity(options: PetOverviewOptions): string {
@@ -1616,15 +1613,13 @@ export function renderPetRecords(
   const dated = sortPetWorklog(worklog);
   const selectedFile = documents.find(file => file.name === options.file) ?? documents[0];
   const selectedDate = dated.find(entry => entry.date === options.date) ?? dated[0];
-  const summary = petRecordInsightCounts(options.counts);
   const count: Record<PetRecordGroup, string> = {
     tasks: String(options.tasks?.desk?.recent_total ?? options.tasks?.desk?.recent?.length ?? 0),
     approvals: String(countValue(options.approvalTotal) ?? 0),
-    corrections: summary.corrections,
+    corrections: petRecordCorrectionCount(options.counts),
     judgment: copy("fileCount", {count: documents.length}),
     promises: copy("promiseCount", {count: options.tasks?.desk?.open_loops_total ?? options.tasks?.desk?.open_loops?.length ?? 0}),
     worklog: copy("dayCount", {count: options.worklogTotal ?? dated.length}),
-    knowledge: copy("knowledgeCount", {count: summary.knowledge}),
   };
   const nav = (Object.keys(count) as PetRecordGroup[]).map(key =>
     `<button type="button" data-pet-record-group="${key}"${key === group ? ' aria-current="page"' : ""}>
@@ -1655,9 +1650,6 @@ export function renderPetRecords(
         ${renderRecordDocument(selectedDate.date, selectedDate.content, "worklog", translate)}</div>` :
         `<p class="field-help">${escapeHTML(options.emptyWorklog)}</p>`;
       break;
-    case "knowledge":
-      body = `<div data-pet-record-knowledge>${loading}</div>`;
-      break;
   }
   const id = "pet-record-" + group;
   return `<div class="pet-records">
@@ -1687,10 +1679,6 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "fileCount": "{count} 个文件",
     "promiseCount": "未闭环 {count}",
     "dayCount": "{count} 天",
-    "knowledge": "知识库",
-    "knowledgeIntro": "知识库健康度和待修订的条目。",
-    "knowledgeCount": "待修订 {count}",
-    "knowledgeEmpty": "没有待修订的条目。",
     "filePicker": "核心文件",
     "datePicker": "记录日期",
     "at": "时间",
@@ -1723,16 +1711,6 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "ledgerUnavailable": "暂时读不到状态计数。",
     "worklog": "它做过的事",
     "worklogIntro": "宠物按日期写的工作记录，新的在上。",
-    "knowledgeTitle": "知识库：",
-    "knowledgeEntries": "{entries} 条",
-    "knowledgePending": "待修订 {pending} 条",
-    "knowledgeHelped": "有帮助 {helped} 次",
-    "knowledgeHelpedPartial": "有帮助 {helped} 次（新知识库不记这个数，未计入）",
-    "knowledgeTruncated": "只读了前 {projects} 个项目",
-    "knowledgeFailed": "{count} 个知识空间读取失败",
-    "knowledgeUnavailable": "暂时读不到知识库的情况。",
-    "knowledgeStatus.stale": "过时",
-    "knowledgeStatus.wrong": "错误",
   },
   "en-US": {
     "tasks": "Recent activity",
@@ -1744,10 +1722,6 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "fileCount": "Files: {count}",
     "promiseCount": "Open: {count}",
     "dayCount": "Days: {count}",
-    "knowledge": "Knowledge",
-    "knowledgeIntro": "Knowledge health and entries that need revision.",
-    "knowledgeCount": "To revise: {count}",
-    "knowledgeEmpty": "No entries need revision.",
     "filePicker": "Core files",
     "datePicker": "Work log dates",
     "at": "Time",
@@ -1780,16 +1754,6 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "ledgerUnavailable": "Status counts are not available right now.",
     "worklog": "What it did",
     "worklogIntro": "The pet's dated work log, newest first.",
-    "knowledgeTitle": "Knowledge:",
-    "knowledgeEntries": "{entries} entries",
-    "knowledgePending": "{pending} to revise",
-    "knowledgeHelped": "{helped} helped",
-    "knowledgeHelpedPartial": "{helped} helped (the new knowledge base does not keep this count)",
-    "knowledgeTruncated": "only the first {projects} projects read",
-    "knowledgeFailed": "{count} knowledge spaces failed to read",
-    "knowledgeUnavailable": "Knowledge health is not available right now.",
-    "knowledgeStatus.stale": "stale",
-    "knowledgeStatus.wrong": "wrong",
   },
 };
 
@@ -1904,45 +1868,6 @@ export function renderPetLedgerCounts(counts: PetLedgerCounts | undefined, pageT
     .map(([status, count]) => `${renderPetLedgerStatus(status)} ${count}`);
   if (!parts.length) return `<span class="pet-record-ledger-counts">${escapeHTML(translate("petWorkbench.records.ledgerEmpty"))}</span>`;
   return `<span class="pet-record-ledger-counts">${parts.join(" · ")}</span>`;
-}
-
-// petKnowledgeEntryHash is the knowledge page's deep link for one entry.
-export function petKnowledgeEntryHash(item: {id?: string; scope?: string; project_id?: string}): string {
-  const params = new URLSearchParams({doc: String(item.id || "")});
-  if (item.scope === "global") {
-    params.set("scope", "global");
-  } else {
-    params.set("scope", "project");
-    if (item.project_id) params.set("project", item.project_id);
-  }
-  return `#knowledge?${params.toString()}`;
-}
-
-// renderPetKnowledgeHealth is the line at the top of the records page.
-// `health` null means the read failed; the rest of the page is unaffected.
-export function renderPetKnowledgeHealth(health: PetKnowledgeHealth | null | undefined, pageTranslate: Translate): string {
-  const translate = petRecordsText(pageTranslate);
-  if (!health || typeof health !== "object" || Array.isArray(health)) {
-    return `<span class="pet-record-knowledge-summary">${escapeHTML(translate("petWorkbench.records.knowledgeUnavailable"))}</span>`;
-  }
-  const helped = health.helped_partial
-    ? translate("petWorkbench.records.knowledgeHelpedPartial", {helped: countValue(health.helped) ?? 0})
-    : translate("petWorkbench.records.knowledgeHelped", {helped: countValue(health.helped) ?? 0});
-  const parts = [
-    translate("petWorkbench.records.knowledgeEntries", {entries: countValue(health.entries) ?? 0}),
-    translate("petWorkbench.records.knowledgePending", {pending: countValue(health.pending) ?? 0}),
-    helped,
-  ];
-  if (health.truncated) parts.push(translate("petWorkbench.records.knowledgeTruncated", {projects: countValue(health.projects) ?? 0}));
-  if ((countValue(health.failed) ?? 0) > 0) parts.push(translate("petWorkbench.records.knowledgeFailed", {count: countValue(health.failed) ?? 0}));
-  const items = deskList<PetKnowledgePending>(health.pending_items).filter(item => textValue(item.id));
-  const list = items.length
-    ? `<ul class="pet-record-knowledge-pending">${items.map(item => {
-      const status = textValue(item.status) === "wrong" ? "wrong" : "stale";
-      return `<li><a href="${escapeHTML(petKnowledgeEntryHash(item))}" data-pet-knowledge-link>${deskText(textValue(item.title) || textValue(item.id))}</a><small>${deskText(textValue(item.space))} · ${escapeHTML(translate(`petWorkbench.records.knowledgeStatus.${status}`))}</small></li>`;
-    }).join("")}</ul>`
-    : `<p class="field-help">${escapeHTML(translate("petWorkbench.records.knowledgeEmpty"))}</p>`;
-  return `<span class="pet-record-knowledge-summary"><strong>${escapeHTML(translate("petWorkbench.records.knowledgeTitle"))}</strong> ${escapeHTML(parts.join(" · "))}</span>${list}`;
 }
 
 /* Live overview refresh (task-813 round 4) ----------------------------------- */

@@ -1072,6 +1072,27 @@ func (i *Index) Entries(ctx context.Context, scope, projectID string) ([]IndexEn
 	return result, rows.Err()
 }
 
+// entrySummaries serves the activity page without loading document bodies or
+// parsing metadata that the feed and health calculations do not use.
+func (i *Index) entrySummaries(ctx context.Context) ([]IndexEntry, error) {
+	rows, err := i.db.QueryContext(ctx, `SELECT id,path,scope,project_id,type,title,status,is_index,archive,updated
+		FROM entries WHERE NOT `+legacyGuideIndexFilter+` ORDER BY prefix,path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []IndexEntry
+	for rows.Next() {
+		var entry IndexEntry
+		if err := rows.Scan(&entry.ID, &entry.Path, &entry.Scope, &entry.ProjectID, &entry.Type, &entry.Title,
+			&entry.Status, &entry.IsIndex, &entry.Archive, &entry.Updated); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, rows.Err()
+}
+
 func capWarnings(values []string, limit int) []string {
 	if len(values) <= limit {
 		return values

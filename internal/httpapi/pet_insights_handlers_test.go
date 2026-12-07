@@ -117,7 +117,7 @@ func TestPetApprovalDetailAndInsightsNeedTheOwnerSession(t *testing.T) {
 		t.Fatalf("window spans %s, want seven whole days plus today", span)
 	}
 	// The overview read carries no records data; records=1 adds the
-	// correction history and the knowledge health.
+	// correction history.
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/pet/workbench/insights", nil, "")
 	var bare struct {
 		Insights map[string]any `json:"insights"`
@@ -131,18 +131,16 @@ func TestPetApprovalDetailAndInsightsNeedTheOwnerSession(t *testing.T) {
 	}
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/pet/workbench/insights?records=1", nil, "")
 	var withRecords struct {
-		Insights struct {
-			Knowledge *struct {
-				Spaces []struct {
-					Scope string `json:"scope"`
-				} `json:"spaces"`
-			} `json:"knowledge"`
-			CorrectionHistory []any `json:"correction_history"`
-		} `json:"insights"`
+		Insights map[string]any `json:"insights"`
 	}
 	decodeResponse(t, response, &withRecords)
-	if response.StatusCode != http.StatusOK || withRecords.Insights.Knowledge == nil || len(withRecords.Insights.Knowledge.Spaces) == 0 || withRecords.Insights.CorrectionHistory == nil {
+	if response.StatusCode != http.StatusOK || withRecords.Insights["correction_history"] == nil {
 		t.Fatalf("records insights = %d %#v", response.StatusCode, withRecords)
+	}
+	for _, field := range []string{"knowledge", "knowledge_error"} {
+		if _, ok := withRecords.Insights[field]; ok {
+			t.Fatalf("records insights still carries %s: %v", field, withRecords.Insights)
+		}
 	}
 	// The pet Task has no Turns, so nothing is summable and the scope is the
 	// labelled cumulative one.

@@ -1,21 +1,17 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
 )
-
-// The Phase 2 vault API is read-only by construction: every handler below only
-// calls knowledgevault.Reader methods that open the index with mode=ro and
-// never touch the existing knowledge tables. All reads run inside
-// Manager.WithReader so the runtime switch (and index rebuild) cannot close the
-// SQLite connection underneath a handler.
 
 // withKnowledgeVaultReader runs fn under the manager's read lock. A nil manager
 // and a switched-off feature report the same ErrDisabled so the legacy UI sees
@@ -111,6 +107,11 @@ func (s *Server) knowledgeVaultDocument(writer http.ResponseWriter, request *htt
 		})
 		return
 	}
+	document.HelpedCount, err = s.store.VaultHelpedCount(request.Context(), document.ID)
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "knowledge_vault_document_failed")
+		return
+	}
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "doc": document})
 }
 
@@ -195,12 +196,7 @@ func (s *Server) knowledgeVaultRecent(writer http.ResponseWriter, request *http.
 	case "1", "true", "yes":
 		includeUnchanged = true
 	}
-	var result knowledgevault.RecentResponse
-	err := s.withKnowledgeVaultReader(func(reader *knowledgevault.Reader) error {
-		var readErr error
-		result, readErr = reader.Recent(request.Context(), strings.TrimSpace(request.URL.Query().Get("project")), limit, includeUnchanged)
-		return readErr
-	})
+	result, err := s.knowledgeVault.Recent(request.Context(), strings.TrimSpace(request.URL.Query().Get("project")), limit, includeUnchanged)
 	if errors.Is(err, knowledgevault.ErrDisabled) {
 		writeKnowledgeVaultDisabled(writer)
 		return
@@ -212,6 +208,23 @@ func (s *Server) knowledgeVaultRecent(writer http.ResponseWriter, request *http.
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok": true, "enabled": true, "index_ready": result.IndexReady, "items": result.Items,
 	})
+}
+
+func (s *Server) knowledgeVaultHealth(writer http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+	defer cancel()
+	result, err := s.app.KnowledgeHealth(ctx)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(writer, http.StatusGatewayTimeout, "knowledge_vault_health_timeout")
+	case err != nil:
+		writeError(writer, http.StatusInternalServerError, "knowledge_vault_health_failed")
+	default:
+		writeJSON(writer, http.StatusOK, struct {
+			OK bool `json:"ok"`
+			app.KnowledgeHealth
+		}{OK: true, KnowledgeHealth: result})
+	}
 }
 
 func (s *Server) knowledgeVaultInbox(writer http.ResponseWriter, request *http.Request) {

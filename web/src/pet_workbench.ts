@@ -437,7 +437,7 @@ export function petWorkbenchTabAnchor(value: unknown): string {
   }
 }
 
-export const PET_RECORD_GROUPS = ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"] as const;
+export const PET_RECORD_GROUPS = ["tasks", "approvals", "corrections", "judgment", "promises", "worklog"] as const;
 export type PetRecordGroup = typeof PET_RECORD_GROUPS[number];
 
 export function petRecordGroupFor(value: unknown): PetRecordGroup {

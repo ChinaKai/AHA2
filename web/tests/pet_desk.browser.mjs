@@ -552,10 +552,6 @@ window.__recordsData = {
   ledgers: records9
     ? [{name:"loops.md",counts:{open:records9Security?2:1,blocked:1,waiting:1},total:records9Security?4:3}, {name:"agenda.md",counts:{next:1,in_progress:1},total:2}]
     : [{name:"loops.md",counts:{open:2,waiting:1},total:3}, {name:"agenda.md",counts:{next:1},total:1}],
-  knowledge: {
-    entries: 42, pending: 2, helped: 7, helped_partial: true, truncated: false, failed: 0, projects: 3, elapsed_ms: 4, spaces: [],
-    pending_items: [{id: "k-1", title: "过时的部署说明", scope: "project", project_id: "p-1", space: "AHA2", status: "stale"}],
-  },
 };
 window.__insightWaiters = [];
 window.__releaseInsights = () => { for (const resolve of window.__insightWaiters.splice(0)) resolve(); };
@@ -676,7 +672,7 @@ window.fetch = async (input, init = {}) => {
       (window.__recordsSignals ||= []).push(init.signal);
       await new Promise(resolve => (window.__recordsWaiters ||= []).push(resolve));
     }
-    if (phase7Empty) return json({ok:true,insights:{correction_history:[],ledgers:[],knowledge:{entries:0,pending:0,pending_items:[]}}});
+    if (phase7Empty) return json({ok:true,insights:{correction_history:[],ledgers:[]}});
     return json({ok: true, insights: {...${JSON.stringify(insights)}, ...window.__recordsData}});
   }
   if (path === "/api/v1/pet/workbench/insights") {
@@ -1233,7 +1229,7 @@ async function checkRecordsNine(browser) {
   page.setDefaultTimeout(9000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  const groups = ["tasks","approvals","corrections","judgment","promises","worklog","knowledge"];
+  const groups = ["tasks","approvals","corrections","judgment","promises","worklog"];
   const open = async (group, extra = "") => {
     const hash = group === "settings" ? "#pet-workbench?tab=settings" : group === "overview" ? "" : "#pet-workbench?tab=records&group=" + group;
     await page.goto(url + "/?phase7=records9&entry=" + group + "&language=" + (shots?"zh-CN":"en-US") + extra + hash);
@@ -1242,8 +1238,7 @@ async function checkRecordsNine(browser) {
     return panel;
   };
   const totals = () => page.waitForFunction(() =>
-    document.querySelector('[data-pet-record-count="corrections"]')?.textContent === "3" &&
-    /2$/.test(document.querySelector('[data-pet-record-count="knowledge"]')?.textContent ?? ""));
+    document.querySelector('[data-pet-record-count="corrections"]')?.textContent === "3");
   const reads = () => page.evaluate(() => window.__recordsReads ?? 0);
   if (shots) {
     await mkdir(shots,{recursive:true});
@@ -1303,13 +1298,19 @@ async function checkRecordsNine(browser) {
     await page.keyboard.press("Escape");
     await approvalDetail.waitFor({state:"detached"});
 
+    for (const hash of ["#pet/records/knowledge", "#pet-workbench?tab=records&group=knowledge"]) {
+      await page.goto(new URL(hash, page.url()).href);
+      await page.locator('#pet-record-tasks').waitFor();
+      assert.equal(new URL(page.url()).hash, "#pet-workbench?tab=records&group=tasks");
+      assert.equal(await page.locator('[data-pet-record-group="knowledge"]').count(), 0);
+    }
+
     await open("approvals","&records=fail");
     await page.waitForFunction(() => window.__recordsReads === 1);
     assert.equal(await page.locator('[data-pet-record-count="corrections"]').innerText(),"—");
-    assert.match(await page.locator('[data-pet-record-count="knowledge"]').innerText(),/—$/);
     assert.equal(await rows.count(),30);
-    await page.locator('[data-pet-record-group="knowledge"]').click();
-    await page.getByText("Knowledge health is not available right now.").waitFor();
+    await page.locator('[data-pet-record-group="corrections"]').click();
+    await page.getByText("Corrections are not available right now.").waitFor();
     assert.equal(await reads(),1,"failure is reused when switching groups");
 
     const promises = await open("promises","&security=1");
@@ -1651,7 +1652,7 @@ async function checkMobileEleven(browser) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   const tab = key => page.locator(`[data-pet-workbench-tab="${key}"]`);
-  const groups = ["tasks","approvals","corrections","judgment","promises","worklog","knowledge"];
+  const groups = ["tasks","approvals","corrections","judgment","promises","worklog"];
   const open = async (group = "overview") => {
     const hash = group === "settings" ? "#pet-workbench?tab=settings" :
       group === "overview" ? "" : "#pet-workbench?tab=records&group="+group;
@@ -1753,7 +1754,7 @@ async function checkMobileEleven(browser) {
     for (const group of groups) {
       const section = await open(group);
       const selector = {tasks:".pet-recent-table",approvals:".pet-record-approval-table",corrections:".pet-record-correction",
-        judgment:".pet-document-markdown",promises:".pet-record-ledger",worklog:".pet-document-markdown",knowledge:"[data-pet-knowledge-link]"}[group];
+        judgment:".pet-document-markdown",promises:".pet-record-ledger",worklog:".pet-document-markdown"}[group];
       await section.locator(selector).first().waitFor();
       await page.locator('[data-pet-record-group="'+group+'"]').click({trial:true});
       if (["tasks","approvals","corrections"].includes(group)) await checkCard(section,width+" "+group);
@@ -1763,7 +1764,6 @@ async function checkMobileEleven(browser) {
         await approvalClick(section.locator("[data-pet-approval-open]").first());
       }
       if (["judgment","promises","worklog"].includes(group)) await section.locator("[data-pet-doc-edit]").first().click({trial:true});
-      if (group==="knowledge") await section.locator("[data-pet-knowledge-link]").first().click({trial:true});
       if (group==="promises") {
         await section.locator(".pet-record-ledger-toggle:visible").first().click({trial:true});
         await screen(width,height,"promises");
@@ -2514,7 +2514,7 @@ try {
   };
   await openRecords();
   assert.deepEqual(await body.locator("[data-pet-record-group]").evaluateAll(buttons => buttons.map(button => button.dataset.petRecordGroup)),
-    ["tasks", "approvals", "corrections", "judgment", "promises", "worklog", "knowledge"]);
+    ["tasks", "approvals", "corrections", "judgment", "promises", "worklog"]);
   assert.equal(await body.locator(".pet-record-section").count(), 1);
   await page.waitForFunction(() => document.querySelector('[data-pet-record-count="corrections"]')?.textContent === "3");
   assert.equal(await page.evaluate(() => window.__recordsReads), 1);
@@ -2531,18 +2531,10 @@ try {
   await agenda.locator("button.primary").click();
   await page.waitForFunction(() => (window.__savedDocs || []).includes("agenda.md"));
   await body.locator('[data-pet-doc-name="agenda.md"]').waitFor();
-  await group("knowledge");
-  await body.locator("[data-pet-knowledge-link]").waitFor();
-  assert.match(await body.locator("[data-pet-record-knowledge]").innerText(), /Knowledge: 42 entries · 2 to revise · 7 helped/);
-  assert.equal(await body.locator("[data-pet-knowledge-link]").getAttribute("href"), "#knowledge?doc=k-1&scope=project&project=p-1");
   assert.deepEqual(await untranslated(page), []);
-  await body.locator("[data-pet-knowledge-link]").click();
-  await page.waitForSelector(".pet-workbench-page", {state: "detached"});
-  assert.match(new URL(page.url()).hash, /^#knowledge/);
+
 
   await openRecords("?records=fail");
-  await group("knowledge");
-  await body.getByText("Knowledge health is not available right now.").waitFor();
   await group("corrections");
   await body.getByText("Corrections are not available right now.").waitFor();
   await group("promises");
@@ -3237,7 +3229,7 @@ try {
   // and scroll geometry with content that exceeds a viewport.
   const phasePage = await browser.newPage({viewport:{width:1920,height:912},locale:"en-US"});
   phasePage.on("pageerror", error => errors.push(error.message));
-  const phaseGroups = ["tasks","approvals","corrections","judgment","promises","worklog","knowledge"];
+  const phaseGroups = ["tasks","approvals","corrections","judgment","promises","worklog"];
   const phaseURL = (mode, hash, language = "en-US") => url + "/?phase7=" + mode + "&language=" + language + "#" + hash;
   const route = group => "pet-workbench?tab=records&group=" + group;
   const phaseGroup = async key => {
@@ -3425,7 +3417,7 @@ try {
     assert.equal(await phasePage.locator(".pet-record-section").count(),1);
     for (const empty of ({
       tasks:["No recent activity"],approvals:["No approvals yet"],corrections:["You have not corrected"],
-      judgment:["No core"],promises:["No core"],worklog:["No work"],knowledge:["No entries need revision"],
+      judgment:["No core"],promises:["No core"],worklog:["No work"],
     })[key]) {
       await phasePage.locator(".pet-record-scroll").getByText(new RegExp(empty,"i")).first().waitFor();
     }
@@ -3443,7 +3435,6 @@ try {
       await phasePage.goto(phaseURL("big", key === "settings" ? "pet-workbench?tab=settings" : route(key), "zh-CN"), {waitUntil:"domcontentloaded"});
       await phasePage.locator(key === "settings" ? "#pet-settings-save" : ("#pet-record-" + key)).waitFor();
       if (key === "corrections") await phasePage.locator(".pet-record-correction").first().waitFor();
-      if (key === "knowledge") await phasePage.locator("[data-pet-knowledge-link]").first().waitFor();
       if (key === "promises") await phasePage.locator(".pet-record-ledger-counts").first().waitFor();
       if (key === "approvals") await phasePage.locator(".pet-record-approval-table").waitFor();
       if (key === "settings") await phasePage.locator("#pet-idle-minutes").fill("6");

@@ -364,7 +364,7 @@ func TestAgentKnowledgeFeedbackFollowsReadSourceAndNeverWritesLegacy(t *testing.
 
 	// The new endpoint writes the global vault entry while the Project is bound.
 	response = agentRequest(t, server.URL+"/api/v1/agent/knowledge/feedback", http.MethodPost, token, map[string]any{
-		"entry_id": globalEntry.ID, "kind": "helped",
+		"entry_id": globalEntry.ID, "kind": "helped", "idempotency_key": "helped-once",
 	})
 	decodeResponse(t, response, &payload)
 	if response.StatusCode != http.StatusOK || payload["source"] != "vault" {
@@ -373,14 +373,20 @@ func TestAgentKnowledgeFeedbackFollowsReadSourceAndNeverWritesLegacy(t *testing.
 	assertLegacyUnchanged(globalEntry.ID, globalEntry)
 
 	// A Project that is no longer bound still reads global knowledge from the
-	// vault; global feedback must not fall back to the legacy row.
+	// vault. Replaying the vote through the new route must keep its count.
 	t.Setenv("AHA2_KNOWLEDGE_VAULT_READ_PROJECTS", "project-unbound-elsewhere")
 	response = agentRequest(t, server.URL+"/api/v1/agent/knowledge/feedback", http.MethodPost, token, map[string]any{
-		"entry_id": globalEntry.ID, "kind": "helped",
+		"entry_id": globalEntry.ID, "kind": "helped", "idempotency_key": "helped-once",
 	})
 	decodeResponse(t, response, &payload)
 	if response.StatusCode != http.StatusOK || payload["source"] != "vault" {
 		t.Fatalf("unbound global feedback status=%d payload=%#v", response.StatusCode, payload)
+	}
+	if feedback, _ := payload["feedback"].(map[string]any); feedback["idempotent_replay"] != true {
+		t.Fatalf("expected an idempotent replay: %#v", payload)
+	}
+	if count, err := database.VaultHelpedCount(ctx, globalEntry.ID); err != nil || count != 1 {
+		t.Fatalf("vault helped count = %d, %v", count, err)
 	}
 	assertLegacyUnchanged(globalEntry.ID, globalEntry)
 

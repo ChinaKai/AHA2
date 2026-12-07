@@ -498,6 +498,7 @@ func (r *Reader) Tree(ctx context.Context, library, projectID string) (TreeResul
 // open the same file in VSCode or Obsidian.
 type Doc struct {
 	BuiltIn       bool          `json:"built_in,omitempty"`
+	HelpedCount   int           `json:"helped_count"`
 	ID            string        `json:"id"`
 	Title         string        `json:"title"`
 	Path          string        `json:"path"`
@@ -812,19 +813,30 @@ type RecentResponse struct {
 // those timestamp-only rows with content_changed=false so the Web UI can reveal
 // them behind its explicit toggle.
 func (r *Reader) Recent(ctx context.Context, projectID string, limit int, includeUnchanged bool) (RecentResponse, error) {
+	entries, err := r.recentEntries(ctx)
+	if err != nil {
+		return RecentResponse{}, err
+	}
+	return r.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged), nil
+}
+
+func (r *Reader) recentEntries(ctx context.Context) ([]IndexEntry, error) {
+	if !r.indexReady {
+		return nil, nil
+	}
+	return r.index.entrySummaries(ctx)
+}
+
+func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, projectID string, limit int, includeUnchanged bool) RecentResponse {
 	result := RecentResponse{Enabled: true, IndexReady: r.indexReady, Items: []RecentDocument{}}
 	if !r.indexReady {
-		return result, nil
+		return result
 	}
 	if limit <= 0 {
 		limit = maxRecentDocuments
 	}
 	if limit > maxRecentDocuments {
 		limit = maxRecentDocuments
-	}
-	entries, err := r.index.Entries(ctx, "", "")
-	if err != nil {
-		return result, err
 	}
 	type recentRow struct {
 		doc       RecentDocument
@@ -911,7 +923,7 @@ func (r *Reader) Recent(ctx context.Context, projectID string, limit int, includ
 		items = items[:limit]
 	}
 	result.Items = items
-	return result, nil
+	return result
 }
 
 func parseRecentTime(value string) time.Time {
@@ -940,6 +952,24 @@ type InboxResponse struct {
 	Items      []RecentDocument `json:"items"`
 }
 
+// HealthEntries returns index metadata and the all-library inbox count.
+func (r *Reader) HealthEntries(ctx context.Context) ([]IndexEntry, int, error) {
+	if !r.indexReady {
+		return nil, 0, nil
+	}
+	entries, err := r.index.entrySummaries(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	count := 0
+	for _, entry := range entries {
+		if isInboxPath(entry.Path) {
+			count++
+		}
+	}
+	return entries, count, nil
+}
+
 // Inbox is the read-only "to file" list. It contains only files under an
 // inbox/ directory; the knowledge tree deliberately never shows those paths.
 func (r *Reader) Inbox(ctx context.Context, projectID string) (InboxResponse, error) {
@@ -947,7 +977,7 @@ func (r *Reader) Inbox(ctx context.Context, projectID string) (InboxResponse, er
 	if !r.indexReady {
 		return result, nil
 	}
-	entries, err := r.index.Entries(ctx, "", "")
+	entries, err := r.index.entrySummaries(ctx)
 	if err != nil {
 		return result, err
 	}
