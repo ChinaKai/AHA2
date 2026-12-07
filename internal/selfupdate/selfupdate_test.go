@@ -334,6 +334,58 @@ func TestApplyConcurrencyAndReconciliation(t *testing.T) {
 	}
 }
 
+func TestInstallerLaunchFailurePersistsAndAllowsRetry(t *testing.T) {
+	body := "verified asset"
+	source := newGithubFixture(t, &githubFixture{
+		body: body, shaBody: fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(body)), installerName),
+	})
+	config := Config{Version: oldTag, DataDir: t.TempDir()}
+	service, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.source, service.assetName, service.runtimeReason = source, installerName, ""
+	jobs := make(chan installJob, 2)
+	var attempts atomic.Int32
+	launchErr := errors.New("Windows 安装启动器未能启动安装进程")
+	service.installer = installerFunc(func(job installJob) error {
+		jobs <- job
+		if attempts.Add(1) == 1 {
+			return launchErr
+		}
+		return writeAtomic(job.receipt+".started", []byte("1"))
+	})
+	if _, err := service.Apply(t.Context(), newTag, false); err != nil {
+		t.Fatal(err)
+	}
+	failed := waitForState(t, service, Failed)
+	if failed.Error != launchErr.Error() {
+		t.Fatalf("failed state = %+v", failed)
+	}
+	first := <-jobs
+	if _, err := os.Stat(first.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed job directory should be removed: %v", err)
+	}
+	log, err := os.ReadFile(failed.LogPath)
+	if err != nil || !strings.Contains(string(log), launchErr.Error()) {
+		t.Fatalf("launch failure log = %q, %v", log, err)
+	}
+	restored, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status := waitForState(t, restored, Failed); status.Error != failed.Error || status.LogPath != failed.LogPath {
+		t.Fatalf("restored failure = %+v", status)
+	}
+	if _, err := service.Apply(t.Context(), newTag, false); err != nil {
+		t.Fatal(err)
+	}
+	status := waitForState(t, service, Restarting)
+	if retry := <-jobs; retry.id == first.id || status.Error != "" {
+		t.Fatalf("retry = %q, status = %+v", retry.id, status)
+	}
+}
+
 func waitForState(t *testing.T, service *Service, state string) Status {
 	t.Helper()
 	deadline := time.Now().Add(4 * time.Second)

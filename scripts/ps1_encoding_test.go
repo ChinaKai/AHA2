@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"unicode/utf8"
 )
 
 func repoRoot(t *testing.T) string {
@@ -29,6 +30,7 @@ func windowsPowerShellScripts(t *testing.T, root string) []string {
 	for _, pattern := range []string{
 		filepath.Join(root, "scripts", "*.ps1"),
 		filepath.Join(root, "installer", "windows", "*.ps1"),
+		filepath.Join(root, "internal", "selfupdate", "install_windows.ps1"),
 	} {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
@@ -42,11 +44,11 @@ func windowsPowerShellScripts(t *testing.T, root string) []string {
 	return paths
 }
 
-// TestWindowsPowerShellScriptsHaveUTF8BOM guards the 0.5.471 failure: Windows
+// TestPS1WindowsScriptsHaveUTF8BOM guards the 0.5.471 failure: Windows
 // PowerShell 5.1 decodes a BOM-less script with the ANSI code page, so the
 // Chinese diagnostics introduced by task-308 turned into mojibake and the
 // scheduled worker exited with a parser error before writing a result.
-func TestWindowsPowerShellScriptsHaveUTF8BOM(t *testing.T) {
+func TestPS1WindowsScriptsHaveUTF8BOM(t *testing.T) {
 	root := repoRoot(t)
 	for _, path := range windowsPowerShellScripts(t, root) {
 		data, err := os.ReadFile(path)
@@ -57,12 +59,15 @@ func TestWindowsPowerShellScriptsHaveUTF8BOM(t *testing.T) {
 			rel, _ := filepath.Rel(root, path)
 			t.Errorf("%s must start with a UTF-8 BOM (EF BB BF); Windows PowerShell 5.1 reads a BOM-less file as ANSI", rel)
 		}
+		if !utf8.Valid(data) {
+			t.Errorf("%s must be valid UTF-8", path)
+		}
 	}
 }
 
-// TestTarPackagingPreservesUTF8BOM is the packaging side of the same guard:
+// TestPS1TarPackagingPreservesUTF8BOM is the packaging side of the same guard:
 // tar must round-trip the script bytes, BOM included.
-func TestTarPackagingPreservesUTF8BOM(t *testing.T) {
+func TestPS1TarPackagingPreservesUTF8BOM(t *testing.T) {
 	tarBin, err := exec.LookPath("tar")
 	if err != nil {
 		t.Skip("tar is not available")

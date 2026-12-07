@@ -8,9 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -18,6 +21,8 @@ import (
 
 //go:embed install_windows.ps1
 var windowsWorker []byte
+
+var launcherANSI = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
 
 type windowsInstaller struct {
 	binDir, dataDir, powerShell string
@@ -92,12 +97,44 @@ func (i windowsInstaller) launch(job installJob) error {
 	cmd.Dir = job.dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS | windows.CREATE_BREAKAWAY_FROM_JOB,
+		CreationFlags: windows.CREATE_NO_WINDOW,
 	}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("无法脱离当前 Windows 进程启动安装器：%w", err)
+	cmd.WaitDelay = 2 * time.Second
+	output, err := cmd.CombinedOutput()
+	// A fallback worker can outlive the starter and keep a pipe open after a successful exit.
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+		return nil
 	}
-	return nil
+	if detail := cleanLauncherOutput(output); detail != "" {
+		appendLog(job.log, "Windows 安装启动器输出："+detail)
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return errors.New("等待 Windows 安装启动器响应超时，请查看升级日志。")
+	}
+	return fmt.Errorf("Windows 安装启动器未能启动安装进程，请查看升级日志：%w", err)
+}
+
+func cleanLauncherOutput(output []byte) string {
+	message := launcherANSI.ReplaceAllString(strings.ToValidUTF8(string(output), "\uFFFD"), "")
+	message = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, message)
+	message = strings.Join(strings.Fields(message), " ")
+	const maxBytes = 4096
+	if len(message) > maxBytes {
+		end := maxBytes
+		for !utf8.RuneStart(message[end]) {
+			end--
+		}
+		message = message[:end] + "…"
+	}
+	return message
 }
 
 func RunWorker(_ []string) error {
