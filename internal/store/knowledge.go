@@ -299,12 +299,28 @@ func (s *Store) EnsureKnowledgeRoots(ctx context.Context) error {
 	if _, err := s.EnsureKnowledgeRoot(ctx, "global", ""); err != nil {
 		return err
 	}
-	projects, err := s.ListProjects(ctx)
+	// V33 initializes roots while projects still has its historical schema.
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM projects ORDER BY created_at DESC,id DESC`)
 	if err != nil {
 		return err
 	}
-	for _, project := range projects {
-		if _, err := s.EnsureKnowledgeRoot(ctx, "project", project.ID); err != nil {
+	defer rows.Close()
+	var projectIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		projectIDs = append(projectIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range projectIDs {
+		if _, err := s.EnsureKnowledgeRoot(ctx, "project", id); err != nil {
 			return err
 		}
 	}

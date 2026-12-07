@@ -25,6 +25,11 @@ func TestMigrationV8BackfillsRoundsAndConversation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Existing v7 databases lack the projects column added at v142.
+	if _, err := raw.ExecContext(ctx, `ALTER TABLE projects DROP COLUMN knowledge_state`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
 	for version := 1; version <= 7; version++ {
 		if _, err := raw.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(?,?)`, version, "2026-09-02T00:00:00Z"); err != nil {
 			raw.Close()
@@ -59,6 +64,10 @@ func TestMigrationV8BackfillsRoundsAndConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
+	root, err := database.Knowledge(ctx, knowledgeRootID("project", "project-v7"))
+	if err != nil || !root.IsIndex || root.ProjectID != "project-v7" {
+		t.Fatalf("v33 did not create the legacy project's knowledge root: %#v %v", root, err)
+	}
 	round, err := database.LatestRound(ctx, "task-v7")
 	if err != nil || round.Status != domain.RoundCompleted {
 		t.Fatalf("legacy round was not backfilled: %#v %v", round, err)

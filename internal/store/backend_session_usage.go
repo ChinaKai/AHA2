@@ -66,21 +66,28 @@ const sessionUsageSelect = `SELECT b.id,b.task_id,b.agent_id,b.workspace_id,b.ba
 func scanSessionUsage(scanner interface{ Scan(...any) error }) (SessionUsage, error) {
 	var result SessionUsage
 	var createdAt, lastUsedAt string
-	var updatedAt sql.NullString
-	var input, cached, read, write, output, reasoning, reported, total sql.NullFloat64
-	err := scanner.Scan(
+	err := result.scanUsage(scanner,
 		&result.ID, &result.TaskID, &result.AgentID, &result.WorkspaceID, &result.Backend, &result.ModelID,
 		&result.EnvGroupRevision, &result.CodexAccountID, &result.AgyAccountID, &result.IdentityContext, &result.ProviderSession,
 		&result.Status, &result.ContextUsageJSON, &createdAt, &lastUsedAt,
-		&input, &cached, &read, &write, &output, &reasoning, &reported, &total, &result.SourceTurnSequence, &updatedAt, &result.cursor,
 	)
 	result.CreatedAt, result.LastUsedAt = parseTime(createdAt), parseTime(lastUsedAt)
-	result.Counters = domain.TokenUsage{
+	return result, err
+}
+
+// scanUsage reads sessionUsageColumns after the session fields selected by the caller.
+func (u *SessionUsage) scanUsage(scanner interface{ Scan(...any) error }, sessionFields ...any) error {
+	var updatedAt sql.NullString
+	var input, cached, read, write, output, reasoning, reported, total sql.NullFloat64
+	err := scanner.Scan(append(sessionFields,
+		&input, &cached, &read, &write, &output, &reasoning, &reported, &total, &u.SourceTurnSequence, &updatedAt, &u.cursor,
+	)...)
+	u.Counters = domain.TokenUsage{
 		Input: input.Float64, CachedInput: cached.Float64, CacheRead: read.Float64, CacheWrite: write.Float64,
 		Output: output.Float64, Reasoning: reasoning.Float64, ReportedTotal: reported.Float64,
 	}
-	result.Total, result.updatedAt = total.Float64, updatedAt.String
-	return result, err
+	u.Total, u.updatedAt = total.Float64, updatedAt.String
+	return err
 }
 
 func (u SessionUsage) valid() bool {
@@ -276,8 +283,12 @@ func (s *Store) repairSessionUsagePage(ctx context.Context, taskID, agentID, ses
 		return false, err
 	}
 	defer tx.Rollback()
-	u, err := scanSessionUsage(tx.QueryRowContext(ctx, sessionUsageSelect+` WHERE b.task_id=? AND b.agent_id=? AND b.id=?`,
-		taskID, agentID, sessionID))
+	// The v174 backfill runs before later session metadata columns exist.
+	row := tx.QueryRowContext(ctx, `SELECT b.id,b.task_id,b.agent_id,b.backend,b.context_usage_json,`+
+		sessionUsageColumns+sessionUsageJoin+` WHERE b.task_id=? AND b.agent_id=? AND b.id=?`,
+		taskID, agentID, sessionID)
+	var u SessionUsage
+	err = u.scanUsage(row, &u.ID, &u.TaskID, &u.AgentID, &u.Backend, &u.ContextUsageJSON)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return true, nil
