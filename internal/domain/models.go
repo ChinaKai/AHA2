@@ -432,18 +432,35 @@ type AgyAccount struct {
 }
 
 type ClaudeAccount struct {
-	ID                   string    `json:"id"`
-	Label                string    `json:"label"`
-	Email                string    `json:"email"`
-	OrgName              string    `json:"org_name,omitempty"`
-	SubscriptionType     string    `json:"subscription_type,omitempty"`
-	Status               string    `json:"status"`
-	CredentialRef        string    `json:"-"`
-	CredentialConfigured bool      `json:"credential_configured"`
-	DeletionPending      bool      `json:"-"`
-	CreatedAt            time.Time `json:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at"`
-	LastUsedAt           time.Time `json:"last_used_at,omitzero"`
+	ID                   string              `json:"id"`
+	Label                string              `json:"label"`
+	Email                string              `json:"email"`
+	OrgName              string              `json:"org_name,omitempty"`
+	SubscriptionType     string              `json:"subscription_type,omitempty"`
+	Status               string              `json:"status"`
+	CredentialRef        string              `json:"-"`
+	CredentialConfigured bool                `json:"credential_configured"`
+	DeletionPending      bool                `json:"-"`
+	CreatedAt            time.Time           `json:"created_at"`
+	UpdatedAt            time.Time           `json:"updated_at"`
+	LastUsedAt           time.Time           `json:"last_used_at,omitzero"`
+	Usage                *ClaudeAccountUsage `json:"usage,omitempty"`
+	UsageUpdatedAt       string              `json:"usage_updated_at,omitempty"`
+	UsageError           string              `json:"usage_error,omitempty"`
+}
+
+type ClaudeAccountUsage struct {
+	FiveHour       *ClaudeUsageWindow `json:"five_hour,omitempty"`
+	SevenDay       *ClaudeUsageWindow `json:"seven_day,omitempty"`
+	SevenDayOpus   *ClaudeUsageWindow `json:"seven_day_opus,omitempty"`
+	SevenDaySonnet *ClaudeUsageWindow `json:"seven_day_sonnet,omitempty"`
+	ExtraUsage     *ClaudeUsageWindow `json:"extra_usage,omitempty"`
+}
+
+type ClaudeUsageWindow struct {
+	Utilization      float64 `json:"utilization"`
+	RemainingPercent float64 `json:"remaining_percent"`
+	ResetsAt         string  `json:"resets_at,omitempty"`
 }
 
 type AgyLocalUsage struct {

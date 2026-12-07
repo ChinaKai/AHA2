@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -84,14 +85,48 @@ func (s *Store) migrateClaudeAccounts(ctx context.Context) error {
 	return tx.Commit()
 }
 
-const claudeAccountColumns = `id,label,email,org_name,subscription_type,status,credential_ref,credential_configured,deletion_pending,last_used_at,created_at,updated_at`
+func (s *Store) migrateClaudeAccountUsage(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=181)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	for _, column := range []string{"usage_json", "usage_updated_at", "usage_error"} {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('claude_accounts') WHERE name=?)`, column).Scan(&present); err != nil {
+			return err
+		}
+		if !present {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE claude_accounts ADD COLUMN `+column+` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(181, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const claudeAccountBaseColumns = `id,label,email,org_name,subscription_type,status,credential_ref,credential_configured,deletion_pending,last_used_at,created_at,updated_at`
+const claudeAccountColumns = claudeAccountBaseColumns + `,usage_json,usage_updated_at,usage_error`
 
 func scanClaudeAccount(scanner interface{ Scan(...any) error }) (domain.ClaudeAccount, error) {
 	var item domain.ClaudeAccount
-	var used, created, updated string
+	var used, created, updated, usageJSON string
 	err := scanner.Scan(&item.ID, &item.Label, &item.Email, &item.OrgName, &item.SubscriptionType, &item.Status, &item.CredentialRef, &item.CredentialConfigured,
-		&item.DeletionPending, &used, &created, &updated)
+		&item.DeletionPending, &used, &created, &updated, &usageJSON, &item.UsageUpdatedAt, &item.UsageError)
 	item.LastUsedAt, item.CreatedAt, item.UpdatedAt = parseTime(used), parseTime(created), parseTime(updated)
+	if usageJSON != "" {
+		var usage *domain.ClaudeAccountUsage
+		if json.Unmarshal([]byte(usageJSON), &usage) == nil {
+			item.Usage = usage
+		}
+	}
 	return item, err
 }
 
@@ -121,7 +156,7 @@ func (s *Store) ListClaudeAccounts(ctx context.Context) ([]domain.ClaudeAccount,
 }
 
 func (s *Store) InsertClaudeAccount(ctx context.Context, item domain.ClaudeAccount) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO claude_accounts (`+claudeAccountColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO claude_accounts (`+claudeAccountBaseColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.Label, item.Email, item.OrgName, item.SubscriptionType, item.Status, item.CredentialRef, item.CredentialConfigured, item.DeletionPending,
 		timeString(item.LastUsedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt))
 	return err
@@ -134,8 +169,22 @@ func (s *Store) ReplaceClaudeAccountCredential(ctx context.Context, item domain.
 	return requireClaudeAccountUpdate(result, err)
 }
 
-func (s *Store) UpdateClaudeAccountStatus(ctx context.Context, id, status string, now time.Time) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET status=?,updated_at=? WHERE id=? AND deletion_pending=0`, status, timeString(now), id)
+// UpdateClaudeAccountUsage records the result of a query. A missing usage value
+// preserves the previous successful snapshot and timestamp.
+func (s *Store) UpdateClaudeAccountUsage(ctx context.Context, id string, usage *domain.ClaudeAccountUsage, usageError, status string, now time.Time) error {
+	var usageJSON, usageUpdatedAt string
+	if usage != nil {
+		encoded, err := json.Marshal(usage)
+		if err != nil {
+			return err
+		}
+		usageJSON, usageUpdatedAt, usageError = string(encoded), timeString(now), ""
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET
+		usage_json=COALESCE(NULLIF(?,''),usage_json), usage_updated_at=COALESCE(NULLIF(?,''),usage_updated_at), usage_error=?,
+		updated_at=CASE WHEN ?<>'' AND status<>? THEN ? ELSE updated_at END,
+		status=COALESCE(NULLIF(?,''),status)
+		WHERE id=? AND deletion_pending=0`, usageJSON, usageUpdatedAt, usageError, status, status, timeString(now), status, id)
 	return requireClaudeAccountUpdate(result, err)
 }
 

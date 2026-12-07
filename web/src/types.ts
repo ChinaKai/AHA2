@@ -521,6 +521,23 @@ export interface ClaudeAccount {
   status: string;
   credential_configured: boolean;
   last_used_at?: string;
+  usage?: ClaudeAccountUsage;
+  usage_updated_at?: string;
+  usage_error?: string;
+}
+
+export interface ClaudeAccountUsage {
+  five_hour?: ClaudeUsageWindow;
+  seven_day?: ClaudeUsageWindow;
+  seven_day_opus?: ClaudeUsageWindow;
+  seven_day_sonnet?: ClaudeUsageWindow;
+  extra_usage?: ClaudeUsageWindow;
+}
+
+export interface ClaudeUsageWindow {
+  utilization: number;
+  remaining_percent: number;
+  resets_at?: string;
 }
 
 export interface AgyAccount {

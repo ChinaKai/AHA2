@@ -26,13 +26,14 @@ type Proxy interface {
 }
 
 type Manager struct {
-	ctx     context.Context
-	store   *store.Store
-	secrets *secrets.FileStore
-	binary  string
-	proxy   Proxy
-	runner  workspace.Runner
-	home    func() (string, error)
+	ctx           context.Context
+	store         *store.Store
+	secrets       *secrets.FileStore
+	binary        string
+	proxy         Proxy
+	runner        workspace.Runner
+	home          func() (string, error)
+	usageEndpoint string
 
 	locksMu    sync.Mutex
 	locks      map[string]*accountLock
@@ -47,12 +48,23 @@ type accountLock struct {
 	users int
 }
 
-func New(ctx context.Context, database *store.Store, secretStore *secrets.FileStore, binary string, proxy Proxy) *Manager {
-	return &Manager{
+type Option func(*Manager)
+
+func WithUsageEndpoint(endpoint string) Option {
+	return func(m *Manager) { m.usageEndpoint = endpoint }
+}
+
+func New(ctx context.Context, database *store.Store, secretStore *secrets.FileStore, binary string, proxy Proxy, options ...Option) *Manager {
+	m := &Manager{
 		ctx: ctx, store: database, secrets: secretStore, binary: binary, proxy: proxy,
 		runner: workspace.LocalRunner{}, home: os.UserHomeDir, importGate: make(chan struct{}, 1),
 		locks: map[string]*accountLock{}, logins: map[string]*loginSession{}, loginTTL: 5 * time.Minute,
+		usageEndpoint: defaultUsageEndpoint,
 	}
+	for _, option := range options {
+		option(m)
+	}
+	return m
 }
 
 func (m *Manager) LockAccount(ctx context.Context, id string) (func(), error) {

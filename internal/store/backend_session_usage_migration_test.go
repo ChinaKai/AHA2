@@ -65,7 +65,7 @@ func TestBackendSessionUsageUpgradeFromV173(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer db.Close()
-				for version := 174; version <= 180; version++ {
+				for version := 174; version <= 181; version++ {
 					if count := migrationVersionCount(t, db, version); count != 1 {
 						t.Fatalf("schema v%d recorded %d times", version, count)
 					}

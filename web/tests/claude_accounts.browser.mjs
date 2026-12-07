@@ -13,9 +13,14 @@ const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel=
 import {renderClaudeAccounts, bindClaudeAccounts} from "/claude_accounts.js";
 
 const base = "/api/v1/claude-accounts";
-const json = value => new Response(JSON.stringify(value), {headers: {"Content-Type": "application/json"}});
-let account = {id: "claude-1", label: "Managed <Claude>", email: "claude@example.test", subscription_type: "pro",
-  status: "ready", credential_configured: true, last_used_at: "2026-12-01T08:00:00Z"};
+const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
+const initialUsage = {
+  five_hour: {utilization: 58.75, remaining_percent: 41.25, resets_at: "2026-12-08T02:00:00Z"},
+  seven_day: {utilization: 70, remaining_percent: 30, resets_at: "2026-12-12T04:15:00Z"},
+};
+let account = {id: "claude-1", label: "", email: "claude@example.test", subscription_type: "pro",
+  status: "ready", credential_configured: true, last_used_at: "2026-12-01T08:00:00Z",
+  usage: initialUsage, usage_updated_at: "2026-12-07T18:00:00Z"};
 const logins = new Map();
 window.calls = [];
 window.fixture = {
@@ -24,6 +29,16 @@ window.fixture = {
     login.status = "succeeded";
     if (login.label) account = {...account, label: login.label};
     login.account = account;
+  },
+  async renderWithoutUsage() {
+    const previous = account;
+    account = {...account, usage: null, usage_updated_at: ""};
+    await render();
+    account = previous;
+  },
+  async setLabel(label) {
+    account = {...account, label};
+    await render();
   },
 };
 
@@ -65,8 +80,18 @@ window.fetch = async (input, init = {}) => {
   if (suffix === "/import-local") account = {...account, label: "Local Claude"};
   if (suffix === "/import-json" || method === "PATCH") account = {...account, label: body.label};
   if (suffix === "/claude-1/refresh") {
-    await new Promise(resolve => { window.fixture.releaseRefresh = resolve; });
-    account = {...account, status: "invalid"};
+    if (window.fixture.busy) return json({error: "claude_account_in_use"}, 409);
+    if (window.fixture.rateLimited) {
+      account = {...account, usage_error: "额度查询过于频繁，请稍后重试（90 秒后）"};
+    } else {
+      await new Promise(resolve => { window.fixture.releaseRefresh = resolve; });
+      account = {...account, usage_updated_at: "2026-12-07T19:00:00Z", usage: {
+        ...initialUsage,
+        five_hour: {...initialUsage.five_hour, utilization: 90, remaining_percent: 10},
+        seven_day_opus: {utilization: 95, remaining_percent: 5},
+        seven_day_sonnet: {utilization: 20, remaining_percent: 80},
+      }};
+    }
   }
   if (suffix === "/claude-1" && method === "DELETE") account = null;
   return json({account});
@@ -97,7 +122,7 @@ let browser;
 try {
   const executablePath = process.env.AHA_BROWSER_EXECUTABLE || undefined;
   browser = await chromium.launch({headless: true, executablePath});
-  const page = await browser.newPage({permissions: ["clipboard-read", "clipboard-write"]});
+  const page = await browser.newPage({permissions: ["clipboard-read", "clipboard-write"], timezoneId: "UTC"});
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -113,6 +138,8 @@ try {
   const fileInput = dialog.locator("#claude-account-json");
   const importStatus = dialog.locator("#claude-import-status");
   const panelStatus = panel.locator("[data-claude-feedback]");
+  const progress = panel.getByRole("progressbar");
+  const refresh = panel.getByRole("button", {name: "刷新额度与校验"});
   const calls = () => page.evaluate(() => window.calls);
   const waitCall = (method, suffix) => page.waitForFunction(({method, suffix}) =>
     window.calls.some(call => call.method === method && call.suffix === suffix), {method, suffix});
@@ -125,10 +152,23 @@ try {
   const waitForAuth = id => page.waitForFunction(value => document.querySelector("#claude-auth-url")?.value === value, authorization(id));
   const waitForPanelStatus = message => panelStatus.getByText(message, {exact: true}).waitFor();
 
+  await panel.locator(".item-title strong").getByText("claude@example.test", {exact: true}).waitFor();
+  assert.equal(await panel.getByText("claude@example.test", {exact: true}).count(), 1);
+  assert.deepEqual(await progress.evaluateAll(elements => elements.map(el => [el.max, el.value, el.parentElement.classList[1]])),
+    [[100, 41.25, "good"], [100, 30, "warn"]]);
+  for (const text of ["41.25% 剩余", "30% 剩余", "12-08 02:00 重置", "12-12 04:15 重置"]) {
+    await panel.getByText(text, {exact: true}).waitFor();
+  }
+  assert.match(await refresh.getAttribute("title"), /上次更新 2026-12-07 18:00/);
+  await page.evaluate(() => window.fixture.renderWithoutUsage());
+  await panel.getByText("暂不可用", {exact: true}).waitFor();
+  assert.equal(await progress.count(), 0);
+  await page.evaluate(() => window.fixture.setLabel("Managed <Claude>"));
   await panel.getByText("Managed <Claude>", {exact: true}).waitFor();
-  await panel.getByText("claude@example.test · pro", {exact: true}).waitFor();
+  await panel.locator(".item-title small").getByText("claude@example.test", {exact: true}).waitFor();
   await panel.getByText(/^最近使用 /).waitFor();
-  await panel.getByText("可用", {exact: true}).waitFor();
+  await panel.locator(".codex-account-meta .status.good").getByText("pro", {exact: true}).waitFor();
+  assert.equal(await countCalls("POST", "/claude-1/refresh"), 0);
   assert.equal(await panel.locator(".panel-head strong").innerText(), "Claude 官方账号");
   assert.equal(await add.innerText(), "添加账号");
   assert.equal(await add.locator("svg").count(), 1);
@@ -220,23 +260,40 @@ try {
   await importStatus.getByText("无法读取有效的 JSON，请选择 Claude 凭据文件。", {exact: true}).waitFor();
   assert.equal(await countCalls("POST", "/import-json"), 0);
   const credentials = {claudeAiOauth: {accessToken: "fixture", refreshToken: "fixture", expiresAt: 4102444800000}};
-  await selectFile(JSON.stringify(credentials));
+  const credentialJSON = JSON.stringify(credentials);
+  await selectFile(credentialJSON.padEnd(256 * 1024 + 1));
+  await importStatus.getByText("Claude 凭据 JSON 文件不能超过 256 KiB。", {exact: true}).waitFor();
+  assert.equal(await countCalls("POST", "/import-json"), 0);
+  await selectFile(credentialJSON.padEnd(256 * 1024));
   await dialog.waitFor({state: "hidden"});
   await waitCall("DELETE", "/login/login-8");
   await panel.getByText("Imported JSON Claude", {exact: true}).waitFor();
   assert.deepEqual((await calls()).find(call => call.suffix === "/import-json")?.body, {label: "Imported JSON Claude", credentials});
   assert.equal(await panel.getByText("fixture", {exact: true}).count(), 0);
 
-  const refresh = panel.getByRole("button", {name: "校验"});
   await refresh.click();
   await page.waitForFunction(() => Boolean(window.fixture.releaseRefresh));
   assert.equal(await refresh.isDisabled(), true);
   assert.equal(await refresh.locator(".spin").count(), 1);
   await page.evaluate(() => window.fixture.releaseRefresh());
-  await panel.getByText("凭据不可用", {exact: true}).waitFor();
-  await waitForPanelStatus("校验完成，Claude 账号凭据不可用。");
+  await waitForPanelStatus("Claude 账号额度已刷新。");
   assert.equal(await refresh.isEnabled(), true);
   assert.equal(await refresh.locator(".spin").count(), 0);
+  assert.match(await refresh.getAttribute("title"), /上次更新 2026-12-07 19:00/);
+  const readBars = () => progress.evaluateAll(elements => elements.map(el => [el.value, el.parentElement.classList[1], getComputedStyle(el).accentColor]));
+  const refreshedBars = await readBars();
+  assert.deepEqual(refreshedBars.map(([value, tone]) => [value, tone]), [[10, "bad"], [30, "warn"], [5, "bad"], [80, "good"]]);
+  assert.equal(new Set(refreshedBars.map(([, , color]) => color)).size, 3);
+  const quotaError = panel.locator(".codex-account-error");
+  await page.evaluate(() => { window.fixture.rateLimited = true; });
+  await refresh.click();
+  await quotaError.getByText("额度查询过于频繁，请稍后重试（90 秒后）", {exact: true}).waitFor();
+  assert.deepEqual(await readBars(), refreshedBars);
+  assert.match(await refresh.getAttribute("title"), /上次更新 2026-12-07 19:00/);
+  await page.evaluate(() => { window.fixture.busy = true; });
+  await refresh.click();
+  await waitForPanelStatus("该账号正在运行任务或刷新额度，请稍后重试。");
+  assert.deepEqual(await readBars(), refreshedBars);
 
   page.once("dialog", nativeDialog => {
     assert.equal(nativeDialog.type(), "prompt");
@@ -261,7 +318,7 @@ try {
   assert.deepEqual((await calls()).filter(call => call.method === "DELETE").map(call => call.suffix),
     ["/login/login-1", "/login/login-4", "/login/login-5", "/login/login-6", "/login/login-7", "/login/login-8", "/claude-1"]);
   assert.deepEqual(errors, []);
-  console.log("Verified Claude account dialog, OAuth, imports and row actions in Chromium");
+  console.log("Verified Claude OAuth, imports, quota bars, refresh and retained snapshots in Chromium");
 } finally {
   await browser?.close();
   server.close();

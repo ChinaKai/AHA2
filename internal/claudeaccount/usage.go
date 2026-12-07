@@ -1,0 +1,214 @@
+package claudeaccount
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/proxyconfig"
+	"github.com/ChinaKai/AHA2/internal/workspace"
+)
+
+const (
+	defaultUsageEndpoint  = "https://api.anthropic.com/api/oauth/usage"
+	fallbackClaudeVersion = "2.1.220"
+	usageTimeout          = 15 * time.Second
+)
+
+var (
+	errUsageCredential = errors.New("凭据已过期或无效，请重新登录或导入")
+	errUsageResponse   = errors.New("Claude 返回的额度数据无效或暂不可用")
+	claudeVersion      = regexp.MustCompile(`^([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})\s+\(Claude Code\)$`)
+)
+
+func (m *Manager) Refresh(ctx context.Context, id string) (domain.ClaudeAccount, error) {
+	return m.refreshUsage(ctx, id, true)
+}
+
+func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bool) (domain.ClaudeAccount, error) {
+	// Turns and refreshes share the account lock. A busy account fails fast
+	// without starting another query or accessing the active Claude profile.
+	unlock, err := m.lockAccount(ctx, id, false)
+	if err != nil {
+		return domain.ClaudeAccount{}, err
+	}
+	defer unlock()
+	item, raw, err := m.credential(ctx, id)
+	if err != nil {
+		return item, err
+	}
+	usage, err := m.queryUsage(ctx, raw)
+	if ctx.Err() != nil {
+		return item, ctx.Err()
+	}
+	var usageError, status string
+	if err != nil {
+		usageError = err.Error()
+	}
+	if validateStatus {
+		switch {
+		case err == nil:
+			status = "ready"
+		case errors.Is(err, errUsageCredential):
+			status = "invalid"
+		}
+	}
+	if err := m.store.UpdateClaudeAccountUsage(ctx, id, usage, usageError, status, time.Now().UTC()); err != nil {
+		return item, ErrStorage
+	}
+	item, err = m.store.ClaudeAccount(ctx, id)
+	if err != nil {
+		return item, ErrStorage
+	}
+	return item, nil
+}
+
+func (m *Manager) queryUsage(ctx context.Context, raw string) (*domain.ClaudeAccountUsage, error) {
+	credential, err := parseCredential(raw)
+	if err != nil || credential.ExpiresAt <= time.Now().UnixMilli() {
+		return nil, errUsageCredential
+	}
+	ctx, cancel := context.WithTimeout(ctx, usageTimeout)
+	defer cancel()
+	client, err := m.usageClient(ctx)
+	if err != nil {
+		return nil, errors.New("无法配置 Claude 额度查询的共享代理")
+	}
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.usageEndpoint, nil)
+	if err != nil {
+		return nil, errors.New("Claude 额度查询地址无效")
+	}
+	req.Header.Set("Authorization", "Bearer "+credential.AccessToken)
+	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	req.Header.Set("User-Agent", "claude-code/"+m.usageClientVersion(ctx))
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("无法连接 Claude 额度服务，请稍后重试")
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return decodeUsage(resp.Body)
+	case http.StatusUnauthorized:
+		return nil, errUsageCredential
+	case http.StatusTooManyRequests:
+		return nil, usageRateLimitError(resp.Header.Get("Retry-After"), time.Now())
+	default:
+		return nil, fmt.Errorf("Claude 额度查询失败（HTTP %d）", resp.StatusCode)
+	}
+}
+
+func (m *Manager) usageClient(ctx context.Context) (*http.Client, error) {
+	base := &http.Client{Timeout: usageTimeout}
+	var client *http.Client
+	var err error
+	if runtime, ok := m.proxy.(interface {
+		Client(context.Context, *http.Client) (*http.Client, error)
+	}); ok {
+		client, err = runtime.Client(ctx, base)
+	} else {
+		settings, configErr := m.store.ProxySettings(ctx)
+		if configErr != nil {
+			return nil, configErr
+		}
+		client, err = proxyconfig.Client(base, settings)
+	}
+	if err != nil {
+		return nil, err
+	}
+	configured := *client
+	configured.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &configured, nil
+}
+
+func (m *Manager) usageClientVersion(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	binary, err := workspace.ResolveNativeClaude(ctx, m.runner, m.binary, "")
+	if err != nil {
+		return fallbackClaudeVersion
+	}
+	env := make(map[string]string)
+	workspace.ManagedClaudeEnvironment(env)
+	result, err := m.runner.Run(ctx, workspace.Command{
+		Executable: binary, Args: []string{"--version"}, Env: env, OutputLimit: 1024, KillTree: true,
+	}, nil)
+	if err == nil && result.ExitCode == 0 {
+		if matches := claudeVersion.FindStringSubmatch(strings.TrimSpace(result.Stdout)); matches != nil {
+			return matches[1]
+		}
+	}
+	return fallbackClaudeVersion
+}
+
+func usageRateLimitError(header string, now time.Time) error {
+	const message = "额度查询过于频繁，请稍后重试"
+	header = strings.TrimSpace(header)
+	seconds, err := strconv.ParseUint(header, 10, 32)
+	if err != nil {
+		seconds = 0
+		if date, err := http.ParseTime(header); err == nil && date.After(now) {
+			seconds = uint64(math.Ceil(date.Sub(now).Seconds()))
+		}
+	}
+	if seconds > 0 {
+		return fmt.Errorf("%s（%d 秒后）", message, seconds)
+	}
+	return errors.New(message)
+}
+
+type usageWindow struct {
+	Utilization *float64 `json:"utilization"`
+	ResetsAt    string   `json:"resets_at"`
+	IsEnabled   *bool    `json:"is_enabled"`
+}
+
+func (window *usageWindow) normalized() *domain.ClaudeUsageWindow {
+	if window == nil || window.Utilization == nil || (window.IsEnabled != nil && !*window.IsEnabled) {
+		return nil
+	}
+	utilization := *window.Utilization
+	result := &domain.ClaudeUsageWindow{Utilization: utilization, RemainingPercent: min(100, max(0, 100-utilization))}
+	if resetsAt, err := time.Parse(time.RFC3339Nano, window.ResetsAt); err == nil {
+		result.ResetsAt = resetsAt.UTC().Format(time.RFC3339Nano)
+	}
+	return result
+}
+
+func decodeUsage(body io.Reader) (*domain.ClaudeAccountUsage, error) {
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(body, limit))
+	if err != nil || len(data) == limit {
+		return nil, errUsageResponse
+	}
+	var payload struct {
+		FiveHour       *usageWindow `json:"five_hour"`
+		SevenDay       *usageWindow `json:"seven_day"`
+		SevenDayOpus   *usageWindow `json:"seven_day_opus"`
+		SevenDaySonnet *usageWindow `json:"seven_day_sonnet"`
+		ExtraUsage     *usageWindow `json:"extra_usage"`
+	}
+	if json.Unmarshal(data, &payload) != nil {
+		return nil, errUsageResponse
+	}
+	usage := &domain.ClaudeAccountUsage{
+		FiveHour: payload.FiveHour.normalized(), SevenDay: payload.SevenDay.normalized(),
+		SevenDayOpus: payload.SevenDayOpus.normalized(), SevenDaySonnet: payload.SevenDaySonnet.normalized(),
+		ExtraUsage: payload.ExtraUsage.normalized(),
+	}
+	if *usage == (domain.ClaudeAccountUsage{}) {
+		return nil, errUsageResponse
+	}
+	return usage, nil
+}

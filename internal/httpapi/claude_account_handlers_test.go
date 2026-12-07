@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,7 +57,20 @@ esac
 	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	manager := claudeaccount.New(ctx, db, vault, binary, nil)
+	var limited atomic.Bool
+	var usageCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		usageCalls.Add(1)
+		if limited.Load() {
+			w.Header().Set("Retry-After", "90")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, credential+"sk-ant-fixture")
+			return
+		}
+		_, _ = io.WriteString(w, `{"five_hour":{"utilization":20},"seven_day":{"utilization":31}}`)
+	}))
+	defer upstream.Close()
+	manager := claudeaccount.New(ctx, db, vault, binary, nil, claudeaccount.WithUsageEndpoint(upstream.URL))
 	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), ClaudeAccounts: manager}).Handler())
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)
@@ -82,7 +96,7 @@ esac
 		if resp.StatusCode != want {
 			t.Fatalf("%s %s got %d, want %d", method, endpoint, resp.StatusCode, want)
 		}
-		for _, marker := range []string{"fixture-private", "accessToken", "refreshToken", "claudeAiOauth", "credential_ref", "fixture-code"} {
+		for _, marker := range []string{"fixture-private", "accessToken", "refreshToken", "claudeAiOauth", "credential_ref", "fixture-code", "sk-ant-"} {
 			if strings.Contains(string(raw), marker) {
 				t.Fatalf("%s %s disclosed credential material", method, endpoint)
 			}
@@ -115,18 +129,46 @@ esac
 		t.Fatal(err)
 	}
 	id := response.Account.ID
-	if id == "" || response.Account.Email != "owner@example.test" {
+	if id == "" || response.Account.Email != "owner@example.test" || response.Account.Usage == nil || response.Account.UsageUpdatedAt == "" {
 		t.Fatal("import did not return account metadata")
 	}
+	lastUpdated := response.Account.UsageUpdatedAt
 	call("POST", "/import-json", csrf, strings.Replace(credential, "fixture-private-access", "fixture-private-rejected", 1), http.StatusBadRequest)
-	call("POST", "/import-json", csrf, credential, http.StatusOK)
+	limited.Store(true)
+	assertLimited := func(raw []byte) {
+		t.Helper()
+		var result struct{ Account domain.ClaudeAccount }
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		account := result.Account
+		if account.Status != "ready" || account.Usage == nil || account.Usage.FiveHour == nil ||
+			account.Usage.FiveHour.RemainingPercent != 80 || account.UsageUpdatedAt != lastUpdated ||
+			!strings.Contains(account.UsageError, "90 秒后") {
+			t.Fatalf("limited refresh or import lost the saved usage: %+v", account)
+		}
+	}
+	assertLimited(call("POST", "/import-json", csrf, credential, http.StatusOK))
 	call("PATCH", "/"+id, csrf, `{"label":"Work account"}`, http.StatusOK)
-	call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusOK)
+	assertLimited(call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusOK))
+	unlock, err := manager.LockAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer unlock()
+		if body := call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusConflict); !strings.Contains(string(body), `"claude_account_in_use"`) {
+			t.Fatal("active Turn conflict was not identified")
+		}
+	}()
 	if err := json.Unmarshal(call("GET", "", csrf, "", http.StatusOK), &response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Accounts) != 1 || response.Accounts[0].ID != id || response.Accounts[0].Label != "Work account" {
+	if len(response.Accounts) != 1 || response.Accounts[0].ID != id || response.Accounts[0].Label != "Work account" || response.Accounts[0].UsageUpdatedAt != lastUpdated {
 		t.Fatal("account import, rename or listing did not preserve metadata")
+	}
+	if got := usageCalls.Load(); got != 3 {
+		t.Fatalf("expected queries only for successful imports and the idle refresh, got %d", got)
 	}
 
 	readLogin := func(raw []byte) claudeaccount.Login {
@@ -162,6 +204,9 @@ esac
 	done := poll("succeeded")
 	if done.Account == nil || done.Account.ID != id || done.AuthorizationURL != "" {
 		t.Fatal("login failed to replace the same account")
+	}
+	if done.Account.UsageUpdatedAt != lastUpdated || done.Account.UsageError == "" || usageCalls.Load() != 4 {
+		t.Fatal("OAuth login should try usage once and preserve the snapshot on rate limit")
 	}
 	cancelled := readLogin(call("POST", "/login", csrf, "{}", http.StatusAccepted))
 	if result := readLogin(call("DELETE", "/login/"+cancelled.ID, csrf, "", http.StatusOK)); result.Status != "cancelled" {

@@ -236,6 +236,18 @@ func (m *Manager) checkCredential(ctx context.Context, binary, dir, raw string, 
 }
 
 func (m *Manager) save(ctx context.Context, status authStatus, raw, label string) (domain.ClaudeAccount, error) {
+	item, err := m.saveCredential(ctx, status, raw, label)
+	if err != nil {
+		return item, err
+	}
+	// Saving the login is complete even if the first quota query fails.
+	if refreshed, err := m.refreshUsage(ctx, item.ID, false); err == nil {
+		item = refreshed
+	}
+	return item, nil
+}
+
+func (m *Manager) saveCredential(ctx context.Context, status authStatus, raw, label string) (domain.ClaudeAccount, error) {
 	select {
 	case m.importGate <- struct{}{}:
 		defer func() { <-m.importGate }()
@@ -314,46 +326,4 @@ func (m *Manager) findImportAccount(ctx context.Context, email, raw string) (dom
 		}
 	}
 	return domain.ClaudeAccount{}, sql.ErrNoRows
-}
-
-func (m *Manager) Refresh(ctx context.Context, id string) (item domain.ClaudeAccount, err error) {
-	unlock, err := m.LockAccount(ctx, id)
-	if err != nil {
-		return item, err
-	}
-	defer unlock()
-	item, raw, err := m.credential(ctx, id)
-	if err != nil {
-		return item, err
-	}
-	binary, err := workspace.ResolveNativeClaude(ctx, m.runner, m.binary, "")
-	if err != nil {
-		return item, err
-	}
-	dir, err := m.newProfile(ctx)
-	if err != nil {
-		return item, err
-	}
-	defer func() {
-		if os.RemoveAll(dir) != nil {
-			err = errors.Join(err, ErrCleanup)
-		}
-	}()
-	_, verified, err := m.checkCredential(ctx, binary, dir, raw, nil)
-	if ctx.Err() != nil {
-		return item, ctx.Err()
-	}
-	status := "ready"
-	if errors.Is(err, ErrInvalidCredential) {
-		status = "invalid"
-	} else if err != nil {
-		return item, err
-	}
-	if status == "ready" && raw != verified && m.secrets.PutClaudeCredential(item.CredentialRef, verified) != nil {
-		return item, ErrStorage
-	}
-	if m.store.UpdateClaudeAccountStatus(ctx, id, status, time.Now().UTC()) != nil {
-		return item, ErrStorage
-	}
-	return m.store.ClaudeAccount(ctx, id)
 }

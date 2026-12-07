@@ -2,9 +2,11 @@ import {api} from "./api.js";
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {t} from "./i18n.js";
-import type {ClaudeAccount} from "./types.js";
+import type {ClaudeAccount, ClaudeUsageWindow} from "./types.js";
 
 const base = "/api/v1/claude-accounts";
+const maxImportFileBytes = 256 * 1024;
+const refreshLabel = "刷新额度与校验";
 const escapeHTML = (value: string) => value.replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[char]!);
@@ -21,11 +23,13 @@ const pendingActions = new Map<string, string>();
 let loginRequests = Promise.resolve();
 const restartHelp = "请关闭弹窗后重新添加账号。";
 
-function accountError(error: unknown): string {
+function accountError(error: unknown, action?: string): string {
   switch ((error as {code?: string})?.code) {
     case "claude_native_cli_required": return "托管 Claude 账号需要原生 claude CLI，不能使用 claude-share。";
     case "claude_local_login_unavailable": return "AHA 主机上的 Claude Code 没有可导入的本机登录。";
-    case "claude_account_in_use": return "仍有 Task、Agent 或会话引用该账号。";
+    case "claude_account_in_use": return action === "refresh"
+      ? "该账号正在运行任务或刷新额度，请稍后重试。"
+      : "仍有 Task、Agent 或会话引用该账号。";
     case "claude_login_limit": return "已有太多登录正在进行。";
     case "claude_login_not_accepting_callback": return "当前登录已无法接收授权码。";
     default: return "操作失败，请检查账号凭据或重试。";
@@ -36,27 +40,48 @@ function accountReady(account: ClaudeAccount): boolean {
   return account.credential_configured && account.status === "ready";
 }
 
+function usageRow(label: string, window?: ClaudeUsageWindow): string {
+  if (!window || !Number.isFinite(window.remaining_percent)) return "";
+  const remaining = Math.max(0, Math.min(100, window.remaining_percent));
+  const percent = Number(remaining.toFixed(2));
+  const tone = remaining <= 10 ? "bad" : remaining <= 30 ? "warn" : "good";
+  const reset = formatDateTime(window.resets_at, "minute").slice(5);
+  return `<div class="codex-limit-row ${tone}">
+    <span>${label}</span><progress max="100" value="${remaining}" aria-label="${label}剩余 ${percent}%"></progress>
+    <strong>${percent}% 剩余</strong>${reset ? `<small>${escapeHTML(reset)} 重置</small>` : ""}
+  </div>`;
+}
+
 export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
   const rows = accounts.map(account => {
     const pending = pendingActions.get(account.id);
     const disabled = pending ? " disabled" : "";
     const ready = accountReady(account);
-    const detail = [account.email !== account.label ? account.email : "", account.subscription_type].filter(Boolean).join(" · ");
+    const title = account.label.trim() || account.email || account.id;
+    const email = account.email !== title ? account.email : "";
+    const lastRefresh = formatDateTime(account.usage_updated_at, "minute");
+    const refreshTitle = `${refreshLabel} · ${lastRefresh ? `上次更新 ${lastRefresh}` : "尚未更新额度"}`;
+    const usage = account.usage;
+    const limits = usageRow("5小时", usage?.five_hour) + usageRow("周额度", usage?.seven_day)
+      + usageRow("Opus", usage?.seven_day_opus) + usageRow("Sonnet", usage?.seven_day_sonnet)
+      + usageRow("额外用量", usage?.extra_usage);
     return `<article class="codex-account-card" data-claude-id="${escapeHTML(account.id)}">
       <div class="codex-account-head">
-        <div class="item-title">${icon("model")}<div><strong>${escapeHTML(account.label || account.email || account.id)}</strong>
-          ${detail ? `<small>${escapeHTML(detail)}</small>` : ""}
+        <div class="item-title">${icon("model")}<div><strong>${escapeHTML(title)}</strong>
+          ${email ? `<small>${escapeHTML(email)}</small>` : ""}
           ${account.last_used_at ? `<small>最近使用 ${escapeHTML(formatDateTime(account.last_used_at, "minute"))}</small>` : ""}
         </div></div>
         <div class="codex-account-meta">
-          <span class="status ${ready ? "good" : "warn"}">${ready ? "可用" : "凭据不可用"}</span>
+          <span class="status ${ready ? "good" : "warn"}">${ready ? escapeHTML(account.subscription_type || "可用") : "凭据不可用"}</span>
           <span class="row-actions">
-            <button type="button" class="icon-button" data-claude="refresh" title="${pending === "refresh" ? "校验中" : "校验"}" aria-label="校验"${disabled}>${pending === "refresh" ? icon("spinner", true) : icon("refresh")}</button>
+            <button type="button" class="icon-button" data-claude="refresh" data-refresh-title="${escapeHTML(refreshTitle)}" title="${pending === "refresh" ? "刷新中" : escapeHTML(refreshTitle)}" aria-label="${refreshLabel}"${disabled}>${pending === "refresh" ? icon("spinner", true) : icon("refresh")}</button>
             <button type="button" class="icon-button" data-claude="rename" data-label="${escapeHTML(account.label)}" title="改名" aria-label="改名"${disabled}>${icon("edit")}</button>
             <button type="button" class="icon-button" data-claude="delete" title="删除" aria-label="删除"${disabled}>${icon("close")}</button>
           </span>
         </div>
       </div>
+      ${limits || '<div class="codex-limit-row empty"><span>额度</span><small>暂不可用</small></div>'}
+      ${account.usage_error ? `<div class="codex-account-error" role="status">${escapeHTML(account.usage_error)}</div>` : ""}
     </article>`;
   }).join("");
   return `<section class="panel codex-account-panel" id="claude-accounts">
@@ -311,6 +336,10 @@ function openAddAccount(changed: () => Promise<void>): void {
     const file = fileInput.files?.[0];
     fileInput.value = "";
     if (!file || jsonImport.disabled) return;
+    if (file.size > maxImportFileBytes) {
+      showFeedback(importStatus, "Claude 凭据 JSON 文件不能超过 256 KiB。", true);
+      return;
+    }
     const note = label.value.trim();
     let credentials: unknown;
     try {
@@ -353,7 +382,7 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
     buttons.forEach(button => { button.disabled = true; });
     if (action === "refresh") {
       button.innerHTML = icon("spinner", true);
-      button.title = "校验中";
+      button.title = "刷新中";
     }
     panelFeedback("");
     let message = "";
@@ -366,8 +395,7 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
           break;
         case "refresh": {
           const {account} = await post<{account: ClaudeAccount}>(`${path}/refresh`, {});
-          bad = !accountReady(account);
-          message = bad ? "校验完成，Claude 账号凭据不可用。" : "Claude 账号校验通过。";
+          message = account.usage_error ? "" : "Claude 账号额度已刷新。";
           break;
         }
         case "delete":
@@ -376,9 +404,9 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
           break;
       }
       try { await changed(); }
-      catch { message = `${message} 账号列表刷新失败。`; bad = true; }
+      catch { message = `${message} 账号列表刷新失败。`.trim(); bad = true; }
     } catch (error) {
-      message = accountError(error);
+      message = accountError(error, action);
       bad = true;
     } finally {
       pendingActions.delete(id);
@@ -388,7 +416,7 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
       const refresh = liveRow?.querySelector<HTMLButtonElement>('[data-claude="refresh"]');
       if (refresh && action === "refresh") {
         refresh.innerHTML = icon("refresh");
-        refresh.title = "校验";
+        refresh.title = refresh.dataset.refreshTitle || refreshLabel;
       }
     }
     panelFeedback(message, bad);

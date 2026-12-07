@@ -3,6 +3,9 @@ package claudeaccount
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,7 +65,18 @@ printf '%s' '` + fixtureCredential + `' > .credentials.json
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(t.Context(), database, secretStore, binary, nil), tmp, secretPath
+	usage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/oauth/usage" ||
+			r.Header.Get("Authorization") != "Bearer fixture-access" || r.Header.Get("Anthropic-Beta") != "oauth-2025-04-20" ||
+			r.Header.Get("User-Agent") != "claude-code/2.1.337" || r.Header.Get("Accept") != "application/json" {
+			t.Error("unexpected Claude usage request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(w, `{"five_hour":{"utilization":5},"seven_day":{"utilization":10}}`)
+	}))
+	t.Cleanup(usage.Close)
+	return New(t.Context(), database, secretStore, binary, nil, WithUsageEndpoint(usage.URL+"/api/oauth/usage")), tmp, secretPath
 }
 
 func awaitLogin(t *testing.T, m *Manager, id, status string) Login {
@@ -123,7 +137,8 @@ func TestClaudeLoginCompletesAutomaticallyAndWithPastedCallback(t *testing.T) {
 				}
 			}
 			finished := awaitLogin(t, m, login.ID, "succeeded")
-			if finished.Account == nil || finished.Account.Label != "Private account" || finished.AuthorizationURL != "" {
+			if finished.Account == nil || finished.Account.Label != "Private account" || finished.AuthorizationURL != "" ||
+				finished.Account.Usage == nil || finished.Account.UsageUpdatedAt == "" || finished.Account.UsageError != "" {
 				t.Fatal("login did not return safe account information")
 			}
 			requireCleanProfiles(t, tmp)
@@ -174,7 +189,7 @@ func TestClaudeImportPreservesHostAndExistingCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, err := m.ImportLocal(t.Context())
-	if err != nil || first.Email != "fixture@example.test" || first.SubscriptionType != "pro" {
+	if err != nil || first.Email != "fixture@example.test" || first.SubscriptionType != "pro" || first.Usage == nil {
 		t.Fatalf("local import failed: %v", err)
 	}
 	if got, err := os.ReadFile(file); err != nil || string(got) != fixtureCredential {
@@ -190,7 +205,7 @@ func TestClaudeImportPreservesHostAndExistingCredential(t *testing.T) {
 	}
 	rotated := strings.ReplaceAll(fixtureCredential, "fixture-refresh", "fixture-rotated")
 	updated, err := m.ImportJSON(t.Context(), rotated, "new name")
-	if err != nil || updated.ID != first.ID || updated.Label != first.Label {
+	if err != nil || updated.ID != first.ID || updated.Label != first.Label || updated.Usage == nil || updated.UsageError != "" {
 		t.Fatalf("reimport did not preserve the account: %v", err)
 	}
 	if _, ok := m.secrets.ClaudeCredential(first.CredentialRef); ok {
