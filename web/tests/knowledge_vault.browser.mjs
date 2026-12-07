@@ -480,6 +480,42 @@ async function axe(page, label) {
   console.log(`axe ${label}: ${result.violations.length} violation types, 0 critical/serious, 0 button-name, 0 aria-required-children`);
 }
 
+async function assertHealthSummaryAlignment(page, label, rowCount) {
+  const items = await page.locator(".kv-health-summary > li").evaluateAll(nodes => nodes.map(item => {
+    const range = document.createRange();
+    range.selectNodeContents(item.querySelector("button") || item);
+    const {top, height} = range.getBoundingClientRect();
+    return {left: item.getBoundingClientRect().left, center: top + height / 2, height};
+  }));
+  assert.equal(items.length, 4, `${label}: all four stats are present`);
+  assert.ok(items.every(item => item.height > 0), `${label}: all four stats are visible`);
+  // The horizontal position resets on wrap, independently of vertical alignment.
+  const rows = [[]];
+  for (const [index, item] of items.entries()) {
+    if (index > 0 && item.left <= items[index - 1].left) rows.push([]);
+    rows.at(-1).push(item.center);
+  }
+  const centers = rows.map(row => row.map(center => center.toFixed(2)).join(", ")).join(" | ");
+  const spread = Math.max(...rows.map(row => Math.max(...row) - Math.min(...row)));
+  assert.equal(rows.length, rowCount, `${label}: text centers by row (px): ${centers}`);
+  assert.ok(spread <= 2, `${label}: text centers (px): ${centers}, max row spread ${spread.toFixed(2)}px`);
+  console.log(`health summary ${label}: text centers (px): ${centers}, max row spread ${spread.toFixed(2)}px`);
+}
+
+async function checkHealthSummaryStates(page, label, rowCount) {
+  const pending = page.locator('[data-kv-activity-stat="pending"]');
+  const inbox = page.locator('[data-kv-activity-stat="inbox"]');
+  await assertHealthSummaryAlignment(page, label, rowCount);
+  await pending.hover();
+  assert.equal(await pending.evaluate(button => button.matches(":hover")), true);
+  await assertHealthSummaryAlignment(page, `${label} hover`, rowCount);
+  await page.mouse.move(0, 0);
+  await pending.focus();
+  await page.keyboard.press("Tab");
+  assert.equal(await inbox.evaluate(button => button.matches(":focus-visible") && parseFloat(getComputedStyle(button).outlineWidth) > 0), true);
+  await assertHealthSummaryAlignment(page, `${label} focus-visible`, rowCount);
+}
+
 async function expandGlobalTree(page) {
   await page.locator('[data-kv-toggle="g-index"]').click();
   await page.waitForSelector('[data-kv-toggle="g-folder"]');
@@ -525,6 +561,7 @@ try {
   assert.equal(await page.locator("text=从左侧选择文档").count(), 0, "the default page is not the empty reader");
   await page.waitForSelector(".kv-health-summary");
   assert.deepEqual(await page.locator(".kv-health-summary li").allTextContents(), ["总条目 42 条", "待修订 2 条", "有帮助 7 次", "待整理 2 条"]);
+  await checkHealthSummaryStates(page, "1280px", 1);
   assert.deepEqual(await page.locator(".kv-activity-tabs [role=tab]").allTextContents(), ["待修订 2", "待整理 2", "最近更新"]);
   assert.equal(await page.locator("[data-kv-activity] .kv-count").textContent(), "4");
   assert.match(await page.locator("[data-kv-activity]").getAttribute("title"), /待修订 2 条 · 待整理 2 条/);
@@ -592,6 +629,7 @@ try {
   const recentToggle = page.locator("[data-kv-recent-unchanged]");
   assert.equal(await recentToggle.getAttribute("aria-pressed"), "false");
   assert.equal((await recentToggle.innerText()).trim(), "显示仅时间更新");
+  assert.ok((await recentToggle.boundingBox()).height < 36, "the timestamp toggle takes less space than a standard button");
   assert.equal(await page.locator('.kv-feed [data-kv-preview="unchanged-1"]').count(), 0, "timestamp-only rows are hidden by default");
   assert.match(await page.locator('.kv-feed [data-kv-preview="unknown-1"] .kv-feed-main').innerText(), /变更未知/);
   await recentToggle.click();
@@ -1684,6 +1722,13 @@ try {
   assert.equal(await page.locator(".kv-tree-panel").isVisible(), false);
   assert.equal(await page.locator(".kv-doc-panel").isVisible(), true);
   assert.equal(await page.locator("[data-kv-activity]").getAttribute("aria-current"), "page");
+  await page.setViewportSize({width: 320, height: 800});
+  // Constrain the reader so the short fixture labels wrap even on hosts with fallback fonts.
+  const mobileActivity = page.locator(".kv-activity");
+  await mobileActivity.evaluate(activity => { activity.style.maxWidth = "170px"; });
+  await checkHealthSummaryStates(page, "320px viewport, 170px reader", 2);
+  await mobileActivity.evaluate(activity => { activity.style.maxWidth = ""; });
+  await page.setViewportSize({width: 390, height: 844});
   // The reveal switch stays reachable without widening the activity page.
   await page.locator('[data-kv-activity-tab="recent"]').click();
   await page.waitForSelector(".kv-feed-day");

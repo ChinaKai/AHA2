@@ -412,12 +412,12 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
 .kv-activity-tabs { display: flex; flex-wrap: wrap; gap: var(--space-2); border-bottom: 1px solid var(--color-border-subtle); padding-bottom: var(--space-2); }
 .kv-activity-tabs .kv-preview-tab[aria-selected="true"] { background: var(--color-accent-soft); color: var(--color-accent-ink); }
 .kv-activity-tabs .kv-count { margin-inline-start: 3px; }
-.kv-health-summary button { font: inherit; padding: 0; border: 0; background: transparent; color: var(--color-accent-ink); cursor: pointer; text-decoration: underline; }
-.kv-health-summary { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin: 0; padding: 0; list-style: none; color: var(--color-text-muted); font-size: var(--font-size-13); }
+.kv-health-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); margin: 0; padding: 0; list-style: none; color: var(--color-text-muted); font-size: var(--font-size-13); }
 .kv-health-summary li { white-space: nowrap; }
+.kv-health-summary button { font: inherit; min-height: 0; padding: 0; border: 0; background: transparent; color: var(--color-accent-ink); cursor: pointer; text-decoration: underline; }
 .kv-health-warning { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
 .kv-pending-item .kv-feed-main > * { white-space: normal; overflow-wrap: anywhere; }
-.kv-recent-toggle { justify-self: start; padding: 0; border: 0; background: transparent; color: var(--color-text-muted); font: inherit; font-size: var(--font-size-12); text-decoration: underline; cursor: pointer; }
+.kv-recent-toggle { justify-self: start; min-height: 0; padding: 0; border: 0; background: transparent; color: var(--color-text-muted); font: inherit; font-size: var(--font-size-12); text-decoration: underline; cursor: pointer; }
 .kv-recent-toggle:hover { color: var(--color-text); }
 .kv-recent-toggle[aria-pressed="true"] { color: var(--color-accent-ink); }
 .kv-change-note { align-self: flex-start; margin-top: 1px; color: var(--color-text-subtle); font-size: var(--font-size-11); font-style: italic; }
