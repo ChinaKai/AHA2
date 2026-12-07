@@ -76,7 +76,7 @@ func (r *Reader) resolveVaultEntry(relative string) (string, string, os.FileInfo
 	if clean == "." {
 		clean = ""
 	}
-	if clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+	if isLegacyGuidePath(clean) || IsGuideID(clean) || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
 		return "", "", nil, ErrDocumentNotFound
 	}
 	// Dot paths are hidden from the directory view and are not readable by
@@ -151,6 +151,9 @@ func (r *Reader) Files(relative string) (VaultFileList, error) {
 		relativePath := name
 		if clean != "" {
 			relativePath = path.Join(clean, name)
+		}
+		if isLegacyGuidePath(relativePath) || IsGuideID(relativePath) {
+			continue
 		}
 		item := VaultFileEntry{
 			Name: name, Path: relativePath, AbsolutePath: full, IsDir: entryInfo.IsDir(),

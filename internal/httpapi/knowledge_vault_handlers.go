@@ -84,10 +84,15 @@ func (s *Server) knowledgeVaultTree(writer http.ResponseWriter, request *http.Re
 }
 
 func (s *Server) knowledgeVaultDocument(writer http.ResponseWriter, request *http.Request) {
+	id := request.PathValue("id")
+	if knowledgevault.IsGuideID(id) {
+		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "doc": knowledgevault.GuideDocument()})
+		return
+	}
 	var document knowledgevault.Doc
 	err := s.withKnowledgeVaultReader(func(reader *knowledgevault.Reader) error {
 		var readErr error
-		document, readErr = reader.Document(request.Context(), request.PathValue("id"), request.URL.Query().Get("path"))
+		document, readErr = reader.Document(request.Context(), id, request.URL.Query().Get("path"))
 		return readErr
 	})
 	switch {

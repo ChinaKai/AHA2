@@ -381,7 +381,7 @@ func assertVaultHasOnlyScaffolding(t *testing.T, config knowledgevault.Config) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if !entry.IsIndex && entry.Path != knowledgevault.GuideRelativePath {
+		if !entry.IsIndex {
 			t.Fatalf("unexpected initial knowledge entry: %s", entry.Path)
 		}
 	}

@@ -156,7 +156,7 @@ func defaultManifest(vaultPath, vaultName string, now time.Time) Manifest {
 			"projects/*/skills", "projects/*/inbox",
 			"archive/*/skills", "archive/*/inbox",
 		},
-		ReservedFiles: []string{manifestFileName, readmeFileName, ".gitignore", "knowledge-base-guide.md"},
+		ReservedFiles: []string{manifestFileName, readmeFileName, ".gitignore"},
 		CreatedAt:     now.UTC().Format(time.RFC3339),
 		UpdatedAt:     now.UTC().Format(time.RFC3339),
 	}
@@ -204,9 +204,8 @@ func ReadManifest(vaultPath string) (Manifest, error) {
 }
 
 // normalizeReserved keeps upgrade-time manifests in sync with the reserved
-// names the current release requires. It is applied on read so an existing
-// vault immediately reports the root guide as reserved; the next rebuild
-// persists the same values.
+// names the current release requires. Extra reservations from older vaults
+// are retained, including the former guide file name.
 func normalizeReserved(manifest *Manifest) {
 	if manifest == nil {
 		return
@@ -228,7 +227,7 @@ func normalizeReserved(manifest *Manifest) {
 			manifest.ReservedPatterns = append(manifest.ReservedPatterns, pattern)
 		}
 	}
-	for _, name := range []string{manifestFileName, readmeFileName, ".gitignore", GuideRelativePath} {
+	for _, name := range []string{manifestFileName, readmeFileName, ".gitignore"} {
 		if !containsString(manifest.ReservedFiles, name) {
 			manifest.ReservedFiles = append(manifest.ReservedFiles, name)
 		}
@@ -338,14 +337,6 @@ func Bootstrap(cfg Config, options InitOptions) (InitReport, error) {
 		}
 	}
 
-	guideCreated, err := EnsureGuide(cfg.VaultPath, now)
-	if err != nil {
-		return report, err
-	}
-	if guideCreated {
-		report.Created = append(report.Created, GuideRelativePath)
-	}
-
 	globalIndex := filepath.Join(cfg.VaultPath, "global", "index.md")
 	if _, err := os.Stat(globalIndex); os.IsNotExist(err) {
 		content, renderErr := renderDocument(Frontmatter{
@@ -379,7 +370,7 @@ func vaultReadme(manifest Manifest) string {
 
 ## 结构
 
-- ` + "`knowledge-base-guide.md`" + `：vault 根目录的知识库使用指南，唯一正本。
+- 《知识库使用指南》由 AHA 内置维护，可在知识库页面阅读。
 - ` + "`global/index.md`" + `：全局知识入口。
 - ` + "`global/general/`" + `：面向人类阅读的跨项目参考资料。
 - ` + "`global/agent-lessons/`" + `：可复用的 Agent 技术诊断与行为教训。

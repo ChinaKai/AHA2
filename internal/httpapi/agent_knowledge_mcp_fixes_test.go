@@ -547,9 +547,7 @@ func TestAgentKnowledgeMCPSkillMetadataIsOpaque(t *testing.T) {
 	}
 }
 
-// TestAgentKnowledgeMCPGuideHidesInternalPaths covers the P2 path leak: a guide
-// read failure must return a fixed message and keep the host path in the log.
-func TestAgentKnowledgeMCPGuideHidesInternalPaths(t *testing.T) {
+func TestAgentKnowledgeMCPAndHTTPGuideUseBuiltinContent(t *testing.T) {
 	unsetKnowledgeVaultReadProjects(t)
 	h := newCoreMCPHarness(t)
 	task := createHardwareAPITask(t, h.database)
@@ -559,30 +557,33 @@ func TestAgentKnowledgeMCPGuideHidesInternalPaths(t *testing.T) {
 
 	manager, config := buildKnowledgeMCPVault(t, map[string]string{})
 	guidePath := filepath.Join(config.VaultPath, knowledgevault.GuideRelativePath)
-	if err := os.WriteFile(guidePath, []byte("# Guide\n\nReadable guide.\n"), 0o644); err != nil {
+	if err := os.WriteFile(guidePath, []byte("# Custom guide\n\nLocal notes.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	h.service.SetKnowledgeVault(manager, true)
 
-	control := coreMCPCallTool(t, url, token, "knowledge_guide", map[string]any{})
-	if control.Status != http.StatusOK || control.IsError || !strings.Contains(control.Text, `"available":true`) {
-		t.Fatalf("readable guide payload=%#v", control)
-	}
-
-	if err := os.Chmod(guidePath, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(guidePath, 0o644) })
-	if _, err := os.ReadFile(guidePath); err == nil {
-		t.Skip("running with privileges that ignore file permissions")
-	}
-	denied := coreMCPCallTool(t, url, token, "knowledge_guide", map[string]any{})
-	if denied.Status != http.StatusOK || !denied.IsError || !strings.Contains(denied.Text, "guide_unavailable") {
-		t.Fatalf("permission denied guide payload=%#v", denied)
-	}
-	for _, leaked := range []string{config.VaultPath, "/srv/", "/home/", guidePath} {
-		if strings.Contains(denied.Text, leaked) {
-			t.Fatalf("guide error leaked %q: %s", leaked, denied.Text)
+	want := knowledgevault.ReadGuide()
+	for _, enabled := range []bool{true, false} {
+		if err := manager.SetEnabled(h.ctx, enabled); err != nil {
+			t.Fatal(err)
+		}
+		mcp := coreMCPCallTool(t, url, token, "knowledge_guide", map[string]any{})
+		var guide app.AgentKnowledgeMCPGuide
+		err := json.Unmarshal([]byte(mcp.Text), &guide)
+		if mcp.Status != http.StatusOK || mcp.IsError || err != nil || !guide.Available ||
+			guide.Title != want.Title || guide.Content != want.Content || guide.Prompt != want.Prompt {
+			t.Fatalf("built-in MCP guide (enabled=%v): %#v, %v", enabled, mcp, err)
+		}
+		if strings.Contains(mcp.Text, config.VaultPath) || strings.Contains(mcp.Text, `"path":`) {
+			t.Fatal("MCP guide disclosed a path")
+		}
+		response := agentRequest(t, h.server.URL+"/api/v1/agent/knowledge/guide", http.MethodGet, token, nil)
+		var payload struct {
+			Guide knowledgevault.Guide `json:"guide"`
+		}
+		decodeResponse(t, response, &payload)
+		if response.StatusCode != http.StatusOK || payload.Guide != want {
+			t.Fatalf("built-in HTTP guide (enabled=%v) status=%d", enabled, response.StatusCode)
 		}
 	}
 }

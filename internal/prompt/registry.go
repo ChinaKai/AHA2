@@ -1653,9 +1653,9 @@ func knowledgeResources(input BuildInput, root string) []ContextResource {
 	directory := joinContextPath(input, root, "knowledge")
 	resources := []ContextResource{}
 	if guide := strings.TrimSpace(input.KnowledgeGuide); guide != "" {
-		description := "知识库使用指南：目录结构、读写边界、类型、反馈和 Agent API 限制"
+		description := "知识库使用指南（精简）涉及目录结构、读写边界、内置 MCP 和 HTTP 回退"
 		if domain.NormalizeLanguage(input.Language) == domain.LanguageEnglish {
-			description = "Knowledge-base guide: layout, scope boundaries, types, feedback, and Agent API limits"
+			description = "Knowledge Base Guide excerpt covering layout, access boundaries, built-in MCP, and HTTP fallback"
 		}
 		resources = append(resources, resource(input, "knowledge-guide", joinContextPath(input, directory, "guide.md"), description, guide))
 	}

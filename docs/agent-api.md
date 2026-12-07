@@ -217,12 +217,13 @@ GET  /api/v1/agent/skills/{id}
 PUT  /api/v1/agent/skills/{id}
 ```
 
-`GET /api/v1/agent/knowledge/guide` returns the vault usage guide at the vault root
-`knowledge-base-guide.md` with `path`, `title`, full `content`
-and the slim `prompt` block injected into Task Prompts. It reads the file
-directly, so it still works while the index is rebuilding; when the file is
-missing the endpoint returns 404 and Task Prompts use the built-in fallback.
-The guide is not repeated inside the regular knowledge list.
+Prefer the built-in `aha2_knowledge` MCP tools for ordinary Tasks with knowledge enabled.
+Use the matching HTTP route only when its MCP tool is unavailable.
+`GET /api/v1/agent/knowledge/guide` returns the AHA-maintained guide with a stable
+`id`, `title`, full `content` and the slim `prompt` injected into Task Prompts.
+`path` is the historic document name for API compatibility. The guide works
+without an enabled, initialized or indexed vault, subject to the existing
+Agent route authorization.
 
 Agent 模板只教 `entries` 与 `feedback` 两个写入端点。旧 candidates 与按 ID feedback
 路径仅为读取旧表项目的兼容层保留，新流程和文档不再推荐，也不会把 vault 生效项目的

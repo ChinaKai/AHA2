@@ -326,8 +326,8 @@ func TestKnowledgeVaultAPIReadsLibrariesTreeDocumentSearchRecentInboxAndSkills(t
 		library := item.(map[string]any)
 		counts[library["id"].(string)] = library["count"].(float64)
 	}
-	if counts["global"] != 5 || counts["project:project-1"] != 2 {
-		t.Fatalf("global and project library counts (without inbox): %v", counts)
+	if counts["global"] != 4 || counts["project:project-1"] != 2 {
+		t.Fatalf("global and project library counts (without inbox or guide): %v", counts)
 	}
 
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/tree?library=global", nil, "")
@@ -337,6 +337,7 @@ func TestKnowledgeVaultAPIReadsLibrariesTreeDocumentSearchRecentInboxAndSkills(t
 		t.Fatalf("tree status=%d payload=%#v", response.StatusCode, tree)
 	}
 	assertNoTreePath(t, tree["nodes"].([]any), "inbox")
+	assertNoTreePath(t, tree["nodes"].([]any), knowledgevault.GuideRelativePath)
 
 	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/doc/knowledge_http_deploy", nil, "")
 	var doc map[string]any
@@ -444,54 +445,42 @@ func assertNoTreePath(t *testing.T, nodes []any, forbidden string) {
 	}
 }
 
-func TestAgentKnowledgeGuideHandler(t *testing.T) {
-	manager := knowledgeVaultManagerFixture(t)
-	server := &Server{knowledgeVault: manager}
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/agent/knowledge/guide", nil)
-	recorder := httptest.NewRecorder()
-	server.agentKnowledgeGuide(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("guide status = %d body=%s", recorder.Code, recorder.Body.String())
+func TestAgentKnowledgeGuideSelectors(t *testing.T) {
+	server := &Server{}
+	for _, query := range []string{"", "?slug=" + knowledgevault.GuideID, "?id=" + knowledgevault.GuideID, "?id=vault_f7d51ba6a6770705", "?id=vault_9bb2d17082210f70"} {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/agent/knowledge/guide"+query, nil)
+		recorder := httptest.NewRecorder()
+		server.agentKnowledgeGuide(recorder, request)
+		var payload struct {
+			OK    bool                 `json:"ok"`
+			Guide knowledgevault.Guide `json:"guide"`
+		}
+		err := json.NewDecoder(recorder.Body).Decode(&payload)
+		if err != nil || recorder.Code != http.StatusOK || !payload.OK || payload.Guide != knowledgevault.ReadGuide() {
+			t.Fatalf("guide %s: status=%d payload=%#v err=%v", query, recorder.Code, payload, err)
+		}
 	}
-	var payload struct {
-		OK    bool                 `json:"ok"`
-		Guide knowledgevault.Guide `json:"guide"`
-	}
-	if err := json.NewDecoder(recorder.Body).Decode(&payload); err != nil {
-		t.Fatal(err)
-	}
-	if !payload.OK || payload.Guide.Path != knowledgevault.GuideRelativePath || payload.Guide.Prompt == "" {
-		t.Fatalf("guide payload = %#v", payload)
-	}
-
-	recorder = httptest.NewRecorder()
-	server.agentKnowledgeGuide(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("second guide status = %d", recorder.Code)
-	}
-
-	empty := &Server{}
-	recorder = httptest.NewRecorder()
-	empty.agentKnowledgeGuide(recorder, request)
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("missing manager status = %d", recorder.Code)
+	for _, query := range []string{"?slug=other", "?id=other"} {
+		recorder := httptest.NewRecorder()
+		server.agentKnowledgeGuide(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/agent/knowledge/guide"+query, nil))
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("unknown selector %s = %d", query, recorder.Code)
+		}
 	}
 }
 
-func TestAgentKnowledgeGuideMissingFileIsNotFound(t *testing.T) {
-	manager := knowledgeVaultManagerFixture(t)
-	guidePath := filepath.Join(manager.Config().VaultPath, filepath.FromSlash(knowledgevault.GuideRelativePath))
-	if err := os.Remove(guidePath); err != nil {
-		t.Fatal(err)
+func TestWebBuiltinGuideWorksWithVaultDisabled(t *testing.T) {
+	server, client, _ := knowledgeVaultServer(t, knowledgeVaultDisabledManager(t))
+	endpoint := server.URL + "/api/v1/knowledge-vault/doc/" + knowledgevault.GuideID
+	response := requestJSON(t, client, http.MethodGet, endpoint, nil, "")
+	var payload struct {
+		Doc knowledgevault.Doc `json:"doc"`
 	}
-	server := &Server{knowledgeVault: manager}
-	recorder := httptest.NewRecorder()
-	server.agentKnowledgeGuide(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/agent/knowledge/guide", nil))
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("missing guide status = %d body=%s, want 404", recorder.Code, recorder.Body.String())
-	}
-	if strings.Contains(recorder.Body.String(), "escapes") {
-		t.Fatalf("missing guide was reported as a path escape: %s", recorder.Body.String())
+	decodeResponse(t, response, &payload)
+	doc := payload.Doc
+	if response.StatusCode != http.StatusOK || !doc.BuiltIn || doc.Body != knowledgevault.ReadGuide().Content ||
+		len(doc.Outline) == 0 || doc.Path != "" || doc.RelativePath != "" || doc.AbsolutePath != "" || doc.ObsidianFile != "" {
+		t.Fatalf("built-in Web guide status=%d doc=%#v", response.StatusCode, doc)
 	}
 }
 

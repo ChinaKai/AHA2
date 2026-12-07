@@ -69,11 +69,11 @@ aha2 knowledge-vault import --database <data-dir>/aha2.db --kind git --remote gi
 
 ## 使用指南
 
-`knowledge-base-guide.md`（vault 根目录）是完整的知识库使用指南，也是唯一的规范入口。初始化 vault 时如果文件不存在会自动创建；旧版本位于 `global/general/` 的指南会在启动时一次性迁移到根目录，写入只写根路径。
+《知识库使用指南》由 AHA 内置维护，随版本更新。知识库页面的固定入口可打开只读正文和大纲。
 
-- `GET /api/v1/agent/knowledge/guide` 直接读取该文件，返回 `path`、`title`、完整 `content` 和精简 `prompt`；不依赖索引是否已重建。
-- Task Prompt 只注入文件内 `<!-- aha-vault:prompt:start -->` 到 `<!-- aha-vault:prompt:end -->` 之间的精简区块，避免把完整指南塞进每轮上下文。
-- 标记缺失或文件缺失时使用内置精简版并继续运行；指南不会作为普通知识条目重复注入 Agent 知识列表。
+- 普通 Task 优先调用 `aha2_knowledge` 的 `knowledge_guide`。缺少对应 MCP 工具时，`GET /api/v1/agent/knowledge/guide` 返回同一份内容。两条路径沿用各自的 Agent 权限检查。
+- Task Prompt 注入 `<!-- aha-vault:prompt:start -->` 到 `<!-- aha-vault:prompt:end -->` 之间的精简版。内置指南可以在 vault 未初始化、禁用或索引未就绪时读取，也不会计入用户知识条目。
+- 启用或重建 vault 时，AHA 检查原来的根目录 `knowledge-base-guide.md` 和 `global/general/knowledge-base-guide.md`。整篇内容匹配历史默认模板的文件会被清理，旧索引随之刷新。手工修改过的文件原样保留在原处，AHA 记录路径并从知识库界面隐藏旧文件。
 
 ## 索引自动维护
 

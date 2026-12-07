@@ -278,77 +278,63 @@ func TestManagerSetEnabledMigratesLegacyIndexSchema(t *testing.T) {
 	}
 }
 
-func TestManagerBackfillsMissingGuideOnStartupAndRebuild(t *testing.T) {
+func TestGuideIsAvailableWithoutVaultOrIndex(t *testing.T) {
 	ctx := context.Background()
 	config := DefaultConfig(t.TempDir())
-	if _, err := Bootstrap(config, InitOptions{VaultName: "Upgrade Vault", Commit: false}); err != nil {
-		t.Fatal(err)
-	}
-	guidePath := filepath.Join(config.VaultPath, filepath.FromSlash(GuideRelativePath))
-	if err := os.Remove(guidePath); err != nil {
-		t.Fatal(err)
-	}
 	manager, err := NewManager(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = manager.Close() })
 
-	if err := manager.SetEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-	guide, err := ReadGuide(config.VaultPath)
-	if err != nil {
-		t.Fatalf("startup did not backfill the guide: %v", err)
-	}
-	if guide.Title != GuideTitle || !strings.Contains(guide.Prompt, "先搜索再写") {
-		t.Fatalf("backfilled guide = %#v", guide)
-	}
-
-	custom := "---\ntitle: 手写指南\n---\n\n自定义正文。\n"
-	if err := os.WriteFile(guidePath, []byte(custom), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := manager.SetEnabled(ctx, false); err != nil {
-		t.Fatal(err)
+	want := ReadGuide()
+	if manager.Guide() != want {
+		t.Fatal("disabled manager did not return the built-in guide")
 	}
 	if err := manager.SetEnabled(ctx, true); err != nil {
 		t.Fatal(err)
-	}
-	if raw, err := os.ReadFile(guidePath); err != nil || string(raw) != custom {
-		t.Fatalf("startup overwrote the hand-written guide: %q err=%v", raw, err)
-	}
-
-	// A rebuild must repair the guide before scanning so the fresh index sees it.
-	if err := os.Remove(guidePath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := manager.Rebuild(ctx); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.Stat(guidePath)
-	if err != nil {
-		t.Fatalf("rebuild did not backfill the guide: %v", err)
 	}
 	if err := manager.WithReader(func(reader *Reader) error {
-		entries, readErr := reader.Entries(ctx, "global", "")
-		if readErr != nil {
-			return readErr
+		if reader.VaultReady() || reader.IndexReady() || reader.Guide() != want {
+			t.Fatal("empty reader did not return the built-in guide")
 		}
-		findIndexEntry(t, entries, GuideRelativePath)
+		doc, err := reader.Document(ctx, GuideID, "")
+		if err != nil || !doc.BuiltIn || doc.Body != want.Content || len(doc.Outline) == 0 {
+			t.Fatalf("guide document without index: %#v, %v", doc, err)
+		}
+		search, err := reader.Search(ctx, DocumentSearchOptions{Query: "aha2_knowledge"})
+		if err != nil || search.IndexReady || len(search.Results) != 1 || !search.Results[0].BuiltIn {
+			t.Fatalf("guide search without index: %#v, %v", search, err)
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// A second rebuild is idempotent: the guide file is not rewritten.
-	if _, err := manager.Rebuild(ctx); err != nil {
-		t.Fatal(err)
+}
+
+func TestBuiltinGuideContainsCurrentKnowledgeInstructions(t *testing.T) {
+	guide := ReadGuide()
+	if guide.ID != GuideID || guide.Title != GuideTitle || extractPromptGuide(guide.Content) != fallbackPromptGuide() {
+		t.Fatal("built-in guide metadata or prompt does not match")
 	}
-	after, err := os.Stat(guidePath)
-	if err != nil {
-		t.Fatal(err)
+	required := []string{
+		"内置维护", "aha2_knowledge", "knowledge_list", "knowledge_get", "knowledge_guide", "skill_list", "skill_get",
+		"Main", "knowledge_submit", "knowledge_feedback", "scope=project", "mode=create|revise", "search_query",
+		"duplicate_ack", "entry_id", "base_revision", "300", "20000", "kind=helped|stale|wrong",
+		"aha2-pet", "aha_knowledge_read", "aha_knowledge_write", "proposal=true",
+		"GET /api/v1/agent/knowledge", "GET /api/v1/agent/knowledge/{id}", "GET /api/v1/agent/knowledge/guide",
+		"POST /api/v1/agent/knowledge/entries", "POST /api/v1/agent/knowledge/feedback",
 	}
-	if !after.ModTime().Equal(before.ModTime()) {
-		t.Fatalf("rebuild rewrote the guide: before=%v after=%v", before.ModTime(), after.ModTime())
+	for _, part := range []string{guide.Content, guide.Prompt} {
+		for _, text := range required {
+			if !strings.Contains(part, text) {
+				t.Errorf("guide is missing %q", text)
+			}
+		}
+		for _, retired := range []string{LegacyGuideRelativePath, "写 API 和 auto-apply 未启用时", "/api/v1/agent/knowledge/candidates"} {
+			if strings.Contains(part, retired) {
+				t.Errorf("guide still contains %q", retired)
+			}
+		}
 	}
 }

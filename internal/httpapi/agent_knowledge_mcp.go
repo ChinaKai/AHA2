@@ -369,12 +369,10 @@ func knowledgeMCPErrorCode(err error) (string, string) {
 		return "knowledge_not_found", "knowledge entry is not in this Task's readable range"
 	case errors.Is(err, app.ErrKnowledgeMCPSkillNotFound):
 		return "skill_not_found", "skill is not selected on this Task"
-	case errors.Is(err, app.ErrKnowledgeMCPGuideUnavailable):
-		return "guide_unavailable", "knowledge guide is unavailable"
 	case errors.Is(err, app.ErrRevisionConflict):
 		return knowledgevault.WriteErrorRevisionConflict, "knowledge revision conflict"
 	default:
-		// A fixed copy here is deliberate: guide entry and vault file errors
+		// A fixed copy here is deliberate: vault file errors
 		// wrap absolute host paths, and those must only reach the server log.
 		return "operation_failed", "knowledge operation failed"
 	}

@@ -625,11 +625,8 @@ type failingKnowledgeVault struct {
 	err error
 }
 
-func (f failingKnowledgeVault) Config() knowledgevault.Config { return knowledgevault.Config{} }
-func (f failingKnowledgeVault) Enabled() bool                 { return true }
-func (f failingKnowledgeVault) Guide() (knowledgevault.Guide, error) {
-	return knowledgevault.Guide{}, knowledgevault.ErrGuideNotFound
-}
+func (f failingKnowledgeVault) Config() knowledgevault.Config                       { return knowledgevault.Config{} }
+func (f failingKnowledgeVault) Enabled() bool                                       { return true }
 func (f failingKnowledgeVault) WithReader(func(*knowledgevault.Reader) error) error { return f.err }
 func (f failingKnowledgeVault) SetRuntimeWrite(bool)                                {}
 func (f failingKnowledgeVault) RuntimeWriteEnabled() bool                           { return true }

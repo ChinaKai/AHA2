@@ -69,6 +69,27 @@ const doc = {
   obsidian_file: "projects/p1/guides/build.md",
 };
 
+test("built-in guide is available in both modes and renders without disk actions", () => {
+  const id = "knowledge-base-guide";
+  reset({filesMode: true, filesState: "ready", files: []});
+  assert.match(vault.renderKnowledgeVaultPage(context()), /data-kv-doc="knowledge-base-guide"/);
+  const guide = {
+    id, title: "知识库使用指南", built_in: true,
+    body: "## MCP 工具\n\n优先使用 aha2_knowledge。\n\n<!-- aha-vault:prompt:start -->\n精简版\n<!-- aha-vault:prompt:end -->\n",
+    outline: [{level: 2, text: "MCP 工具", slug: "mcp-工具"}], backlinks: [],
+  };
+  for (const filesMode of [true, false]) {
+    vault.__setKnowledgeVaultStateForTest({filesMode, selectedID: id, doc: guide, docState: "ready"});
+    const html = vault.renderKnowledgeVaultPage(context());
+    assert.equal([...html.matchAll(/data-kv-doc="knowledge-base-guide"/g)].length, 1);
+    assert.match(html, /AHA 内置 · 只读/);
+    assert.match(html, /data-kv-outline="mcp-工具"/);
+    assert.match(html, /aha2_knowledge/);
+    const workspace = html.slice(html.indexOf('<div class="kv-workspace'), html.indexOf('<dialog id="kv-settings-dialog"'));
+    assert.doesNotMatch(workspace, /vscode:\/\/|obsidian:\/\/|data-kv-(copy|reveal|preview-tab|feedback)=|aha-vault:prompt/);
+  }
+});
+
 test("VSCode local URIs encode spaces and Chinese, and keep a Windows drive letter", () => {
   assert.equal(
     vault.vscodeLocalURI("/srv/vault/项目 文档/a b.md"),
@@ -1568,6 +1589,7 @@ test("a disabled vault renders the blocked landing with a settings CTA, not the 
   assert.match(html, /data-kv-open-vault-settings/);
   assert.match(html, /去高级设置迁移或导入/);
   assert.match(html, /旧知识库只作为迁移来源/);
+  assert.match(html, /data-kv-doc="knowledge-base-guide"/);
   // No vault workbench and no legacy workspace UI on the blocked route.
   assert.doesNotMatch(html, /kv-tree|kv-tabs|kv-search-trigger|知识首页|待绑定/);
 });
