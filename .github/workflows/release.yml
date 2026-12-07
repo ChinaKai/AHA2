@@ -278,6 +278,12 @@ jobs:
           test -s SHA256SUMS
 
       - name: Publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --generate-notes --title "AHA2 ${GITHUB_REF_NAME}"
+        run: |
+          set -euo pipefail
+          notes="$(mktemp "${RUNNER_TEMP}/release-notes.XXXXXX")"
+          trap 'rm -f "$notes"' EXIT
+          python3 scripts/build-release-notes.py "${GITHUB_REF_NAME}" > "$notes"
+          gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --notes-file "$notes" --title "AHA2 ${GITHUB_REF_NAME}"

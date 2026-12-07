@@ -198,6 +198,18 @@ func TestReleaseWorkflowPublishesPackageLayout(t *testing.T) {
 	}
 }
 
+func TestReleaseWorkflowPublishesRenderedNotes(t *testing.T) {
+	workflow := readRepoFile(t, repoRoot(t), ".github/workflows/release.yml")
+	if strings.Contains(workflow, "--generate-notes") {
+		t.Error("Release workflow must not publish GitHub-generated notes")
+	}
+	render := strings.Index(workflow, `python3 scripts/build-release-notes.py "${GITHUB_REF_NAME}" > "$notes"`)
+	publish := strings.Index(workflow, `gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --notes-file "$notes" --title "AHA2 ${GITHUB_REF_NAME}"`)
+	if render < 0 || publish < 0 || render > publish {
+		t.Error("Release workflow must render notes and pass that file to gh release create")
+	}
+}
+
 func TestReleaseWorkflowRetiredPackageCheckAllowsSyncRPMs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("find-based publish-release check runs on Linux CI")

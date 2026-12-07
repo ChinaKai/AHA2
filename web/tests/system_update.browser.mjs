@@ -93,6 +93,7 @@ try {
           {version: latest, body: "## 中文\n新增模型账号\n\n## English\nNew model accounts\n\n~~~diff\ndiff --git never render this\n~~~"},
           {version: "v0.5.96", body: "## 中文\n改进任务设置\n\n## English\nImproved task settings"},
           {version: "v0.5.95", body: "**Full Changelog**: https://github.com/ChinaKai/AHA2/compare/v0.5.91...v0.5.95"},
+          {version: "v0.5.94", body: "## What's Changed\n- Fixed a legacy issue\n\n## New Contributors\n- @octocat made their first contribution"},
         ],
       });
     case "/api/v1/system/update/apply": {
@@ -122,7 +123,7 @@ try {
   await panel.getByText("v0.5.91 至 v0.5.100", {exact: false}).waitFor();
   await panel.getByText("新增模型账号").waitFor();
   await panel.getByText("改进任务设置").waitFor();
-  await panel.getByText("此 Release 暂无当前语言的更新说明。").waitFor();
+  await panel.getByText("此 Release 暂无当前语言的更新说明。").first().waitFor();
   assert.equal(await panel.getByText("New model accounts").count(), 0);
   assert.match(await panel.getByText("发布于", {exact: false}).textContent(), /发布于/);
   assert.equal(await panel.getByRole("link", {name: "查看 GitHub Release"}).getAttribute("href"), "https://github.com/ChinaKai/AHA2/releases/tag/v0.5.100");
@@ -165,8 +166,9 @@ try {
   await panel.getByText("Update available: v0.5.101").waitFor();
   await panel.getByText("New model accounts").waitFor();
   await panel.getByText("Improved task settings").waitFor();
+  await panel.getByText("Fixed a legacy issue").waitFor();
   assert.equal(await panel.getByText("新增模型账号").count(), 0);
-  assert.doesNotMatch(await panel.textContent(), /diff --git|Full Changelog/);
+  assert.doesNotMatch(await panel.textContent(), /diff --git|Full Changelog|New Contributors|@octocat/);
   assert.equal(checks.at(-1), true);
 
   newTasksConflict = 3;

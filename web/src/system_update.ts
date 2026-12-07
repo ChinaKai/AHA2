@@ -108,12 +108,13 @@ function releaseLink(value?: string): string {
   return "";
 }
 
-function localizedNotes(body: string, locale: Locale): string {
+export function localizedNotes(body: string, locale: Locale): string {
   const sections: Record<Locale, string[]> = {"zh-CN": [], "en-US": []};
   const common: string[] = [];
   let language: Locale | undefined;
   let fence = "";
   let diff = false;
+  let contributors = false;
   for (const line of body.split(/\r?\n/)) {
     const lineText = line.trim();
     const delimiter = lineText.match(/^(`{3,}|~{3,})/)?.[1];
@@ -131,6 +132,8 @@ function localizedNotes(body: string, locale: Locale): string {
     const heading = lineText.match(/^#{1,6}\s+(.+?)\s*#*$/)?.[1];
     if (heading) {
       diff = false;
+      contributors = /^new contributors$/i.test(heading);
+      if (contributors) continue;
       if (/^(zh(?:[-_]cn)?\b|中文|简体中文|chinese\b)/i.test(heading)) {
         language = "zh-CN";
         continue;
@@ -140,7 +143,7 @@ function localizedNotes(body: string, locale: Locale): string {
         continue;
       }
     }
-    (language ? sections[language] : common).push(line);
+    if (!contributors) (language ? sections[language] : common).push(line);
   }
   const commonText = common.join("\n").trim();
   const commonLocale = /\p{Script=Han}/u.test(commonText) ? "zh-CN" : "en-US";
