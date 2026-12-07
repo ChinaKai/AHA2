@@ -333,6 +333,8 @@ POST /api/v1/hardware-resources/{id}/adb/pair	httpapi	internal/httpapi/server.go
 POST /api/v1/hardware-resources/{id}/test	httpapi	internal/httpapi/server.go	testHardwareResource	owner_session	v2:e7224637d5a9	pending	pending	pending	pending	pending
 POST /api/v1/hardware/adb/usb-devices	httpapi	internal/httpapi/server.go	hardwareADBUSBDevices	owner_session	v2:9001c387710d	pending	pending	pending	pending	pending
 POST /api/v1/knowledge	httpapi	internal/httpapi/server.go	createKnowledge	owner_session	v2:d094e4040114	pending	pending	pending	pending	pending
+POST /api/v1/knowledge-vault/doc/{id}/archive	httpapi	internal/httpapi/server.go	archiveKnowledgeVaultDocument	owner_session	v2:a075cae89e79	pending	pending	pending	pending	pending
+POST /api/v1/knowledge-vault/doc/{id}/verify	httpapi	internal/httpapi/server.go	verifyKnowledgeVaultDocument	owner_session	v2:09bea0eff19e	pending	pending	pending	pending	pending
 POST /api/v1/knowledge-vault/git/commit	httpapi	internal/httpapi/server.go	commitKnowledgeVaultGit	owner_session	v2:34b23b75f18f	pending	pending	pending	pending	pending
 POST /api/v1/knowledge-vault/git/init	httpapi	internal/httpapi/server.go	initializeKnowledgeVaultGit	owner_session	v2:d9536c96b45a	pending	pending	pending	pending	pending
 POST /api/v1/knowledge-vault/git/pull	httpapi	internal/httpapi/server.go	pullKnowledgeVaultGit	owner_session	v2:4dc725e7adcf	pending	pending	pending	pending	pending

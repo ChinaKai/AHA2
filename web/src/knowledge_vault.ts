@@ -34,6 +34,9 @@ type MobilePane = "list" | "doc";
 type LoadState = "idle" | "loading" | "ready" | "error";
 type SearchScope = "all" | "project" | "directory";
 type PreviewTab = "diff" | "full";
+type ActivityTab = "pending" | "inbox" | "recent";
+type TriageAction = "verify" | "archive";
+const activityTabs: ActivityTab[] = ["pending", "inbox", "recent"];
 type GitBusy = "" | "init" | "remote" | "commit" | "pull" | "push" | "sync";
 
 // Settings and Git labels live in this lazy route chunk rather than the
@@ -181,6 +184,24 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.sidebarCollapse": ["收起目录栏", "Collapse contents sidebar"],
   "kv.sidebarExpand": ["展开目录栏", "Expand contents sidebar"],
   "kv.resizeSidebar": ["调整目录栏宽度", "Resize contents sidebar"],
+  "kv.subtitle": ["文件是正本 · 支持轻量整理", "Files are the source of truth · quick triage"],
+  "kv.triageVerify": ["仍有效", "Still valid"],
+  "kv.triageArchive": ["归档", "Archive"],
+  "kv.triageConfirm": ["将「{title}」移到 archive/？", "Move “{title}” to archive/?"],
+  "kv.triageVerified": ["已标为仍有效。", "Marked as still valid."],
+  "kv.triageArchived": ["已归档。", "Document archived."],
+  "kv.triageFailed": ["处理失败：{reason}", "Could not update document: {reason}"],
+  "kv.triageTaskMissing": ["对应项目已不可用，无法打开新建任务。", "The linked project is unavailable."],
+  "kv.triagePetMissing": ["宠物对话暂不可用，请检查宠物设置。", "Pet chat is unavailable. Check the pet settings."],
+  "kv.triageFileTask": ["开整理任务", "Create filing task"],
+  "kv.triageFilePet": ["交给宠物整理", "Ask pet to organize"],
+  "kv.triageReviseTask": ["开修订任务", "Create revision task"],
+  "kv.triageRevisePet": ["交给宠物核查", "Ask pet to review"],
+  "kv.triageFileTitle": ["整理「{name}」知识库待整理条目", "File knowledge inbox entries for {name}"],
+  "kv.triageReviseTitle": ["核查知识库条目「{name}」", "Review knowledge entry “{name}”"],
+  "kv.triageFilePrompt": ["请用 aha2_knowledge MCP 核对「{name}」的待整理条目，归类、合并重复内容，按证据修订或归档。", "Use aha2_knowledge MCP to review {name}’s inbox, classify entries, merge duplicates, and revise or archive with evidence."],
+  "kv.triageFileMore": ["共 {total} 条，下面列出前 {shown} 条。其余请查看 {paths}。", "{total} entries in total. The first {shown} are listed below. See {paths} for the rest."],
+  "kv.triageRevisePrompt": ["请用 aha2_knowledge MCP 读取这条知识，核对最新代码或其他证据，再根据核查结果修订或归档。", "Read this entry with aha2_knowledge MCP, check the latest code or other evidence, then revise or archive it based on what you find."],
   "kv.activityTitle": ["动态与更新", "Activity & updates"],
   "kv.activityPending": ["待修订", "Needs revision"],
   "kv.activityPendingEmpty": ["没有待修订的条目。", "No entries need revision."],
@@ -193,7 +214,6 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.healthGlobal": ["全局知识", "Global knowledge"],
   "kv.activityRecent": ["最近更新", "Recently updated"],
   "kv.activityInbox": ["待整理", "Inbox"],
-  "kv.activityRecentCount": ["{count} 篇", "{count} documents"],
   "kv.activityInboxGroupCount": ["{count} 条", "{count} items"],
   "kv.activityBackToTree": ["返回目录", "Back to contents"],
   "kv.docBackToActivity": ["返回动态", "Back to activity"],
@@ -201,7 +221,7 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.builtInGuide": ["AHA 内置 · 只读", "Built into AHA · Read-only"],
   "kv.guideBack": ["返回知识库", "Back to knowledge"],
   "kv.previewTitle": ["文档预览", "Document preview"],
-  "kv.openOriginal": ["打开原文", "Open document"],
+  "kv.openOriginal": ["打开正本", "Open document"],
   "kv.closePreview": ["关闭预览", "Close preview"],
   "kv.previewDiff": ["变化", "Changes"],
   "kv.previewFull": ["全文", "Full text"],
@@ -374,7 +394,7 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
 /* Documents now return to the activity page, so the back control is useful at
    every width, not only in the phone list/doc split. */
 .kv-back { display: inline-flex; }
-.kv-activity { display: grid; gap: var(--space-6); max-width: 980px; min-width: 0; }
+.kv-activity { display: grid; gap: var(--space-4); max-width: 980px; min-width: 0; }
 /* The directory list is already on screen beside the activity page at wide
    widths; this control only exists to leave the phone's reader pane. */
 .kv-activity-back { display: none; }
@@ -388,21 +408,21 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
 /* These lists are grids sized by their items. An implicit auto track takes the
    widest row's max-content width, so pin it to the available column instead. */
 .kv-feed-day ul, .kv-inbox-list { grid-template-columns: minmax(0, 1fr); }
-.kv-activity-block-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); }
-.kv-activity-block-head h2 { margin: 0; font-size: var(--font-size-20); }
-.kv-activity-block-head small { color: var(--color-text-muted); font-size: var(--font-size-12); }
+.kv-activity-tabs { display: flex; flex-wrap: wrap; gap: var(--space-2); border-bottom: 1px solid var(--color-border-subtle); padding-bottom: var(--space-2); }
+.kv-activity-tabs .kv-preview-tab[aria-selected="true"] { background: var(--color-accent-soft); color: var(--color-accent-ink); }
+.kv-activity-tabs .kv-count { margin-inline-start: 3px; }
+.kv-health-summary button { font: inherit; padding: 0; border: 0; background: transparent; color: var(--color-accent-ink); cursor: pointer; text-decoration: underline; }
 .kv-health-summary { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin: 0; padding: 0; list-style: none; color: var(--color-text-muted); font-size: var(--font-size-13); }
 .kv-health-summary li { white-space: nowrap; }
 .kv-health-warning { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
 .kv-pending-item .kv-feed-main > * { white-space: normal; overflow-wrap: anywhere; }
-.kv-activity-block-actions { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
-.kv-recent-toggle { padding: 0; border: 0; background: transparent; color: var(--color-text-muted); font: inherit; font-size: var(--font-size-12); text-decoration: underline; cursor: pointer; }
+.kv-recent-toggle { justify-self: start; padding: 0; border: 0; background: transparent; color: var(--color-text-muted); font: inherit; font-size: var(--font-size-12); text-decoration: underline; cursor: pointer; }
 .kv-recent-toggle:hover { color: var(--color-text); }
 .kv-recent-toggle[aria-pressed="true"] { color: var(--color-accent-ink); }
 .kv-change-note { align-self: flex-start; margin-top: 1px; color: var(--color-text-subtle); font-size: var(--font-size-11); font-style: italic; }
 .kv-inbox-total { margin: 0; color: var(--color-text-muted); font-size: var(--font-size-13); }
 .kv-inbox-group { display: grid; gap: 4px; margin-bottom: var(--space-4); }
-.kv-inbox-group-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.kv-inbox-group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .kv-inbox-group-head h3 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-13); }
 .kv-inbox-group-head .kv-chip { flex: 0 0 auto; }
 @container ui-viewport (min-width: 761px) {
@@ -440,7 +460,6 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
   .kv-tree-panel.collapsed .kv-panel-tools { display: flex; }
   .kv-tree-panel.collapsed .kv-tree-body { display: block; }
   .kv-activity-head { flex-wrap: wrap; }
-  .kv-activity-block-head { flex-wrap: wrap; }
   .kv-activity-block-actions { flex: 1 1 100%; justify-content: space-between; }
   .kv-activity-back { display: inline-flex; order: -1; margin-bottom: 0; }
   /* The title keeps its own row; tabs, search and settings share the row below
@@ -499,7 +518,11 @@ const PREVIEW_STYLES = `
 .kv-diff-remove .kv-diff-sign { color: var(--color-danger-ink); }
 .kv-diff-empty { margin: 0; }
 .kv-preview-notice { margin: 0 0 var(--space-2); padding: 9px 10px; border-radius: var(--radius-control); background: var(--color-warning-soft); color: var(--color-warning-ink); font-size: var(--font-size-12); line-height: 1.55; }
-.kv-preview-actions { display: flex; justify-content: flex-end; }
+.kv-preview-actions, .kv-triage-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.kv-preview-actions { justify-content: space-between; }
+.kv-preview-open { margin-inline-start: auto; }
+.kv-triage-actions button, .kv-inbox-group-head button { min-height: 32px; font-size: var(--font-size-12); }
+.kv-triage-error { margin: 0; color: var(--color-danger-ink); overflow-wrap: anywhere; }
 .kv-preview-open {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 0 14px;
   border-radius: var(--radius-control); background: var(--color-accent); color: var(--color-text-inverse);
@@ -544,6 +567,13 @@ export interface KnowledgeVaultContext {
   setMessage: (kind: "notice" | "error", message: string) => void;
   /** Speaks a transient notice without re-rendering the page. */
   announce?: (message: string) => void;
+  openDraft?: (draft: KnowledgeTriageDraft) => Promise<boolean>;
+}
+
+export interface KnowledgeTriageDraft {
+  projectID?: string;
+  title: string;
+  request: string;
 }
 
 interface VaultState {
@@ -585,6 +615,7 @@ interface VaultState {
   fileState: LoadState;
   fileError: string;
   openAvailable: boolean;
+  activityTab: ActivityTab | "";
   recentKey: string;
   recentIncludeUnchanged: boolean;
   inboxKey: string;
@@ -598,6 +629,9 @@ interface VaultState {
   recentState: LoadState;
   recentError: string;
   previewID: string;
+  previewSource: ActivityTab;
+  triageBusy: string;
+  triageError: string;
   previewDoc: KnowledgeVaultDoc | null;
   previewState: LoadState;
   previewError: string;
@@ -728,9 +762,11 @@ function initialState(): VaultState {
     tree: [], treeState: "idle", treeError: "", treeKey: "", expanded: new Set(),
     filesMode: false, filesPath: "", files: [], filesState: "idle", filesError: "",
     file: null, fileRequestPath: "", fileState: "idle", fileError: "", openAvailable: false,
+    activityTab: "",
     recentKey: "", recentIncludeUnchanged: false, inboxKey: "",
     selectedID: VAULT_ACTIVITY_ID, legacyDoc: false, doc: null, docState: "idle", docError: "",
     recent: [], recentState: "idle", recentError: "",
+    previewSource: "recent", triageBusy: "", triageError: "",
     previewID: "", previewDoc: null, previewState: "idle", previewError: "",
     previewTab: "diff", previewDiff: null, previewDiffState: "idle", previewDiffError: "",
     inbox: null, inboxState: "idle", inboxError: "",
@@ -941,7 +977,7 @@ function openActionLabel(base: string, context = ""): string {
 // copy action and never render a VSCode/Obsidian link or an empty placeholder.
 function openActions(absolutePath: string, relativePath: string, obsidianFile = "", options: {compact?: boolean; context?: string; copyKey?: string} = {}): string {
   const copyLabel = openActionLabel(t(options.copyKey || "kv.copyPath"), options.context);
-  const copy = `<button type="button" class="kv-open kv-copy" data-kv-copy="${escapeVaultHTML(absolutePath)}" title="${escapeVaultHTML(copyLabel)}" aria-label="${escapeVaultHTML(copyLabel)}">${icon("copy")}</button>`;
+  const copy = `<button type="button" class="kv-open kv-copy" id="kv-copy-${encodeURIComponent(relativePath)}" data-kv-copy="${escapeVaultHTML(absolutePath)}" title="${escapeVaultHTML(copyLabel)}" aria-label="${escapeVaultHTML(copyLabel)}">${icon("copy")}</button>`;
   if (!state.openAvailable) {
     return `<div class="kv-open-actions${options.compact ? " compact" : ""}">${copy}</div>`;
   }
@@ -1244,7 +1280,7 @@ function blockedPageHTML(): string {
   const kind = migration ? "needs_migration" : uninitialized ? "needs_rebuild" : "disabled";
   const action = migration ? kt("kv.blocked.action") : kt("kv.blocked.actionInit");
   return `<div class="page knowledge-vault knowledge-vault-blocked" data-kv-blocked="${kind}">
-    <header class="page-head kv-topbar"><div class="kv-topbar-main"><div class="kv-heading"><h1>${t("kv.title")}</h1><p>${t("kv.subtitle")}</p></div></div></header>
+    <header class="page-head kv-topbar"><div class="kv-topbar-main"><div class="kv-heading"><h1>${t("kv.title")}</h1><p>${kt("kv.subtitle")}</p></div></div></header>
     <div class="kv-state kv-state-blocked" role="status">
       ${status}
       <strong>${kt("kv.blocked.title")}</strong>
@@ -1294,7 +1330,7 @@ function topbarHTML(): string {
   ];
   return `<header class="page-head kv-topbar">
     <div class="kv-topbar-main">
-      <div class="kv-heading"><h1>${t("kv.title")}</h1><p>${t("kv.subtitle")}</p></div>
+      <div class="kv-heading"><h1>${t("kv.title")}</h1><p>${kt("kv.subtitle")}</p></div>
       <nav class="kv-tabs" aria-label="${t("kv.sections")}">
         ${tabs.map(([tab, glyph, key]) => `<button type="button" aria-current="${state.tab === tab ? "page" : "false"}" class="kv-tab kv-tab-${tab}" data-kv-tab-button="${tab}">${icon(glyph)}<span>${t(key)}</span></button>`).join("")}
       </nav>
@@ -1329,15 +1365,20 @@ function searchPanelHTML(): string {
 
 function previewPanelHTML(): string {
   if (!state.previewID) return "";
-  const summary = state.recent.find(item => item.id === state.previewID) || null;
+  const triage = state.previewSource !== "recent";
+  const pending = state.previewSource === "pending" ? state.health?.pending_items.find(item => item.id === state.previewID) : undefined;
+  const items = state.previewSource === "inbox" ? state.inbox?.items : state.previewSource === "recent" ? state.recent : undefined;
+  const summary = items?.find(item => item.id === state.previewID);
+  const entry = pending || summary;
+  const legacy = pending?.source === "legacy";
   const doc = state.previewState === "ready" ? state.previewDoc : null;
-  const title = doc?.title || summary?.title || kt("kv.previewTitle");
+  const title = doc?.title || entry?.title || kt("kv.previewTitle");
   const updated = doc ? (doc.modified_at || doc.updated) : summary?.modified_at;
   const path = doc?.path || summary?.path || "";
   const diff = state.previewDiff;
   const diffUnavailable = state.previewDiffState === "ready" && diff !== null && !diff.available;
   const markdownBody = doc ? `<div class="markdown-body">${renderMarkdown(rewriteVaultWikilinks(doc.body))}</div>` : "";
-  const tabs = `<div class="kv-preview-tools">
+  const tabs = triage ? "" : `<div class="kv-preview-tools">
     <div class="kv-preview-tabs" aria-label="${kt("kv.previewDiffAria")}">
       <button type="button" class="kv-preview-tab" data-kv-preview-tab="diff" aria-pressed="${state.previewTab === "diff"}">${kt("kv.previewDiff")}</button>
       <button type="button" class="kv-preview-tab" data-kv-preview-tab="full" aria-pressed="${state.previewTab === "full"}">${kt("kv.previewFull")}</button>
@@ -1375,20 +1416,28 @@ function previewPanelHTML(): string {
       : `<div class="markdown-body kv-preview-body">${renderMarkdown(rewriteVaultWikilinks(doc.body))}</div>`;
   }
   const targetID = doc?.id || state.previewID;
-  const href = doc
-    ? docHash({id: doc.id, scope: doc.scope, project_id: doc.project_id})
-    : docHash({id: state.previewID, scope: summary?.scope, project_id: summary?.project_id});
+  const href = docHash({id: targetID, scope: doc?.scope || entry?.scope, project_id: doc?.project_id || entry?.project_id, source: pending?.source});
+  const scope = doc?.scope || entry?.scope;
+  const project = doc?.project_id || entry?.project_id;
+  const status = doc?.status || entry?.status;
+  const metadata = triage
+    ? [scope === "global" ? kt("kv.healthGlobal") : doc?.library_name || scope,
+      project ? `${t("kv.project")}: ${vaultProjectName(project)}` : "",
+      status ? `${t("kv.status")}: ${statusLabel(status)}` : ""].filter(Boolean)
+    : [];
   return `<section class="kv-preview-panel" data-kv-preview-panel role="dialog" aria-modal="false" aria-labelledby="kv-preview-title">
     <div class="kv-preview-head">
       <div>
         <strong id="kv-preview-title">${escapeVaultHTML(title)}</strong>
-        <p class="kv-preview-meta">${updated ? `<span>${t("kv.updated")}: ${escapeVaultHTML(safeDateTime(updated))}</span>` : ""}${path ? `<span>${escapeVaultHTML(path)}</span>` : ""}</p>
+        <p class="kv-preview-meta">${updated ? `<span>${t("kv.updated")}: ${escapeVaultHTML(safeDateTime(updated))}</span>` : ""}${metadata.map(value => `<span>${escapeVaultHTML(value)}</span>`).join("")}${path ? `<span>${escapeVaultHTML(path)}</span>` : ""}</p>
       </div>
       <button type="button" class="icon-button" data-kv-preview-close aria-label="${kt("kv.closePreview")}" title="${kt("kv.closePreview")}">${icon("close")}</button>
     </div>
     ${tabs}
     ${body}
+    ${triage && doc && !legacy ? previewTriageHTML(doc) : ""}
     <footer class="kv-preview-actions">
+      ${triage && doc?.absolute_path ? openActions(doc.absolute_path, doc.relative_path, doc.obsidian_file, {compact: true}) : ""}
       <a class="kv-preview-open" href="${escapeVaultHTML(href)}" data-kv-doc="${escapeVaultHTML(targetID)}">${icon("panel")}<span>${kt("kv.openOriginal")}</span></a>
     </footer>
   </section>`;
@@ -1538,9 +1587,11 @@ const OBSIDIAN_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke=
 
 function activityEntryHTML(): string {
   const selected = isActivitySelected();
-  const count = state.inboxState === "ready" ? state.inbox?.count ?? 0 : 0;
+  const {pending, inbox} = activityCounts();
+  const count = pending + inbox;
+  const detail = `${kt("kv.healthPending", {count: pending})} · ${kt("kv.healthInbox", {count: inbox})}`;
   return `<div class="kv-tree-home">
-    <button type="button" class="kv-tree-link kv-activity-link${selected ? " selected" : ""}" data-kv-activity aria-current="${selected ? "page" : "false"}">
+    <button type="button" class="kv-tree-link kv-activity-link${selected ? " selected" : ""}" data-kv-activity aria-current="${selected ? "page" : "false"}" title="${escapeVaultHTML(detail)}">
       ${ACTIVITY_ICON}<span class="kv-tree-title">${kt("kv.activityTitle")}</span>${count > 0 ? `<span class="kv-count">${count}</span>` : ""}
     </button>
   </div>`;
@@ -1800,38 +1851,46 @@ function contextBodyHTML(): string {
     ${close}`;
 }
 
+function activityCounts(): {pending: number; inbox: number} {
+  return {pending: state.health?.pending ?? 0, inbox: state.inbox?.count ?? state.health?.inbox ?? 0};
+}
+
+function activeActivityTab(): ActivityTab {
+  if (state.activityTab) return state.activityTab;
+  const {pending, inbox} = activityCounts();
+  if (pending || state.healthState !== "ready") return "pending";
+  return inbox || state.inboxState === "error" ? "inbox" : "recent";
+}
+
+function selectActivityTab(tab: ActivityTab): void {
+  if (!activityTabs.includes(tab)) return;
+  state.activityTab = tab;
+  clearPreviewState();
+  rerender();
+}
+
 function activityBodyHTML(): string {
-  const recentCount = state.recentState === "ready" ? state.recent.length : 0;
+  const active = activeActivityTab();
+  const {pending, inbox} = activityCounts();
+  const tabs = [
+    ["pending", kt("kv.activityPending"), pending],
+    ["inbox", kt("kv.activityInbox"), inbox],
+    ["recent", kt("kv.activityRecent"), null],
+  ] as const;
+  const shown = state.health?.pending_items.length ?? 0;
   return `<section class="kv-activity" aria-labelledby="kv-activity-title">
     <header class="kv-activity-head">
       <h1 id="kv-activity-title">${kt("kv.activityTitle")}</h1>
       <button type="button" class="kv-back kv-activity-back" data-kv-back-tree>${icon("chevron-up")}<span>${kt("kv.activityBackToTree")}</span></button>
     </header>
     ${healthSummaryHTML()}
-    <section class="kv-activity-block" aria-labelledby="kv-activity-pending">
-      <header class="kv-activity-block-head">
-        <h2 id="kv-activity-pending">${kt("kv.activityPending")}</h2>
-        ${state.health && state.health.pending > state.health.pending_items.length
-          ? `<small>${kt("kv.activityPendingShown", {shown: state.health.pending_items.length, total: state.health.pending})}</small>`
-          : ""}
-      </header>
-      ${pendingFeedHTML()}
-    </section>
-    <section class="kv-activity-block" aria-labelledby="kv-activity-inbox">
-      <header class="kv-activity-block-head">
-        <h2 id="kv-activity-inbox">${kt("kv.activityInbox")}</h2>
-      </header>
-      ${inboxFeedHTML()}
-    </section>
-    <section class="kv-activity-block" aria-labelledby="kv-activity-recent">
-      <header class="kv-activity-block-head">
-        <h2 id="kv-activity-recent">${kt("kv.activityRecent")}</h2>
-        <div class="kv-activity-block-actions">
-          ${recentUnchangedToggleHTML()}
-          <small>${recentCount > 0 ? kt("kv.activityRecentCount", {count: recentCount}) : ""}</small>
-        </div>
-      </header>
-      ${recentFeedHTML()}
+    <div class="kv-activity-tabs" role="tablist" aria-label="${kt("kv.activityTitle")}">
+      ${tabs.map(([key, label, count]) => `<button type="button" class="kv-preview-tab" role="tab" id="kv-activity-tab-${key}" data-kv-activity-tab="${key}" aria-controls="kv-activity-feed" aria-selected="${active === key}" tabindex="${active === key ? 0 : -1}">${label}${count === null ? "" : ` <span class="kv-count">${count}</span>`}</button>`).join("")}
+    </div>
+    <section id="kv-activity-feed" class="kv-activity-block" role="tabpanel" tabindex="0" aria-labelledby="kv-activity-tab-${active}">
+      ${active === "pending" ? `${pending > shown ? `<small>${kt("kv.activityPendingShown", {shown, total: pending})}</small>` : ""}${pendingFeedHTML()}`
+        : active === "inbox" ? inboxFeedHTML()
+          : `${recentUnchangedToggleHTML()}${recentFeedHTML()}`}
     </section>
   </section>`;
 }
@@ -1839,13 +1898,13 @@ function activityBodyHTML(): string {
 function healthSummaryHTML(): string {
   const health = state.health;
   if (!health) return "";
-  const parts = [
-    kt("kv.healthEntries", {count: health.entries}),
-    kt("kv.healthPending", {count: health.pending}),
-    t("kv.helpedCount", {count: health.helped}),
-    kt("kv.healthInbox", {count: state.inbox?.count ?? health.inbox}),
-  ];
-  return `<ul class="kv-health-summary">${parts.map(part => `<li>${escapeVaultHTML(part)}</li>`).join("")}</ul>`;
+  const {pending, inbox} = activityCounts();
+  return `<ul class="kv-health-summary">
+    <li>${kt("kv.healthEntries", {count: health.entries})}</li>
+    <li><button type="button" data-kv-activity-stat="pending">${kt("kv.healthPending", {count: pending})}</button></li>
+    <li>${t("kv.helpedCount", {count: health.helped})}</li>
+    <li><button type="button" data-kv-activity-stat="inbox">${kt("kv.healthInbox", {count: inbox})}</button></li>
+  </ul>`;
 }
 
 function pendingFeedHTML(): string {
@@ -1860,7 +1919,7 @@ function pendingFeedHTML(): string {
   if (health.pending_items.length === 0) {
     return warning || `<p class="kv-hint">${kt("kv.activityPendingEmpty")}</p>`;
   }
-  return `${warning}<ul class="kv-inbox-list">${health.pending_items.map(item => `<li><a class="kv-inbox-item kv-pending-item" href="${escapeVaultHTML(docHash(item))}" data-kv-doc="${escapeVaultHTML(item.id)}">
+  return `${warning}<ul class="kv-inbox-list">${health.pending_items.map(item => `<li><a class="kv-inbox-item kv-pending-item" href="${escapeVaultHTML(docHash(item))}" data-kv-preview="${escapeVaultHTML(item.id)}" data-kv-preview-source="pending" aria-haspopup="dialog">
     <span class="kv-feed-main"><strong>${escapeVaultHTML(item.title)}</strong><small>${item.scope === "global" ? kt("kv.healthGlobal") : escapeVaultHTML(item.space)}</small></span>
     ${badge(statusLabel(item.status), "warn")}
   </a></li>`).join("")}</ul>`;
@@ -1933,13 +1992,126 @@ function inboxFeedHTML(): string {
   return `<section class="kv-inbox" aria-label="${kt("kv.activityInbox")}">
     <p class="kv-inbox-total">${t("kv.inboxCount", {count: state.inbox.count})}</p>
     ${groups.map(group => `<section class="kv-inbox-group" data-kv-inbox-library="${escapeVaultHTML(group.key)}">
-      <header class="kv-inbox-group-head"><h3>${escapeVaultHTML(group.library)}</h3><span class="kv-chip kv-chip-static">${kt("kv.activityInboxGroupCount", {count: group.count})}</span></header>
-      <ul class="kv-inbox-list">${group.items.map(item => `<li><a class="kv-inbox-item" href="${escapeVaultHTML(docHash({id: item.id, scope: item.scope, project_id: item.project_id}))}" data-kv-doc="${escapeVaultHTML(item.id)}">
+      <header class="kv-inbox-group-head"><h3>${escapeVaultHTML(group.library)}</h3><span class="kv-chip kv-chip-static">${kt("kv.activityInboxGroupCount", {count: group.count})}</span>${inboxDraftButton(group)}</header>
+      <ul class="kv-inbox-list">${group.items.map(item => `<li><a class="kv-inbox-item" href="${escapeVaultHTML(docHash({id: item.id, scope: item.scope, project_id: item.project_id}))}" data-kv-preview="${escapeVaultHTML(item.id)}" data-kv-preview-source="inbox" aria-haspopup="dialog">
         <span class="kv-feed-main"><strong>${escapeVaultHTML(item.title)}</strong><small>${escapeVaultHTML(item.path)} · ${escapeVaultHTML(item.library)}</small></span>
         ${badge(typeLabel(item.type), "type")}
       </a></li>`).join("")}</ul>
     </section>`).join("")}
   </section>`;
+}
+
+function linkedTriageProject(projectID?: string): string {
+  if (!projectID || !state.projects.some(item => item.project_id === projectID)) return "";
+  return state.health?.spaces.some(item => item.project_id === projectID) ? projectID : "";
+}
+
+function inboxDraftButton(group: VaultInboxGroup): string {
+  const first = group.items[0];
+  if (!first || (first.scope !== "global" && !linkedTriageProject(first.project_id))) return "";
+  return `<button type="button" class="secondary" data-kv-triage-draft="${escapeVaultHTML(group.key)}">${kt(first.scope === "global" ? "kv.triageFilePet" : "kv.triageFileTask")}</button>`;
+}
+
+function previewTriageHTML(doc: KnowledgeVaultDoc): string {
+  if (!doc.path || doc.built_in || doc.system || doc.is_index || isVaultIndexPath(doc.path) || doc.scope === "archive") return "";
+  const pending = doc.status === "stale" || doc.status === "wrong";
+  const revision = state.previewSource === "pending" && pending;
+  const canDraft = revision && (doc.scope === "global" || linkedTriageProject(doc.project_id));
+  const disabled = state.triageBusy ? "disabled" : "";
+  return `<div class="kv-triage-actions">
+    ${canDraft ? `<button type="button" class="secondary" data-kv-triage-draft="" ${disabled}>${kt(doc.scope === "global" ? "kv.triageRevisePet" : "kv.triageReviseTask")}</button>` : ""}
+    ${revision ? `<button type="button" class="secondary" data-kv-triage="verify" ${disabled}>${kt("kv.triageVerify")}</button>` : ""}
+    <button type="button" class="secondary" data-kv-triage="archive" ${disabled}>${kt("kv.triageArchive")}</button>
+    </div>
+    ${state.triageError ? `<p class="kv-triage-error" role="alert">${escapeVaultHTML(state.triageError)}</p>` : ""}`;
+}
+
+function triageDraftLine(item: {id: string; title: string; path: string; status: string}): string {
+  return `- ${item.title} · ${item.id} · ${item.path} · ${statusLabel(item.status)} (${item.status})`;
+}
+
+function inboxTriageDraft(group: VaultInboxGroup, projectID?: string): KnowledgeTriageDraft {
+  const head = kt("kv.triageFilePrompt", {name: group.library});
+  const items = projectID ? group.items.slice(0, 30) : group.items;
+  const paths = new Set(group.items.map(item => item.path.match(/^.*?\/inbox\//i)?.[0] || "inbox/"));
+  const more = group.count > items.length
+    ? kt("kv.triageFileMore", {total: group.count, shown: items.length, paths: [...paths].join(", ")})
+    : "";
+  return {
+    projectID,
+    title: kt("kv.triageFileTitle", {name: group.library}),
+    request: [head, more, items.map(triageDraftLine).join("\n")].filter(Boolean).join("\n\n"),
+  };
+}
+
+async function openTriageDraft(groupKey: string, button: HTMLElement): Promise<void> {
+  let draft: KnowledgeTriageDraft;
+  if (groupKey) {
+    const group = state.inbox && groupInboxByLibrary(state.inbox).find(item => item.key === groupKey);
+    if (!group) return;
+    const first = group.items[0];
+    const projectID = linkedTriageProject(first.project_id);
+    if (first.scope !== "global" && !projectID) return;
+    draft = inboxTriageDraft(group, projectID || undefined);
+  } else {
+    const doc = state.previewDoc;
+    if (!doc) return;
+    const projectID = linkedTriageProject(doc.project_id);
+    if (doc.scope !== "global" && !projectID) return;
+    draft = {
+      projectID: projectID || undefined,
+      title: kt("kv.triageReviseTitle", {name: doc.title.slice(0, 100)}),
+      request: `${kt("kv.triageRevisePrompt")}\n\n${triageDraftLine(doc)}`,
+    };
+  }
+  button.setAttribute("disabled", "");
+  try {
+    if (!await activeContext.openDraft?.(draft)) {
+      activeContext.setMessage("error", kt(draft.projectID ? "kv.triageTaskMissing" : "kv.triagePetMissing"));
+    }
+  } catch (error) {
+    activeContext.setMessage("error", kt("kv.triageFailed", {reason: String(error instanceof Error ? error.message : error)}));
+  } finally {
+    button.removeAttribute("disabled");
+  }
+}
+
+async function triageDocument(action: TriageAction): Promise<void> {
+  const doc = state.previewDoc;
+  if (!doc || state.triageBusy || !doc.path || (action !== "archive" && action !== "verify")) return;
+  if (action === "archive" && !window.confirm(kt("kv.triageConfirm", {title: doc.title}))) return;
+  const currentState = state;
+  const ticket = previewRequest;
+  state.triageBusy = doc.id;
+  state.triageError = "";
+  rerender();
+  const id = encodeURIComponent(doc.id);
+  const body = JSON.stringify({path: doc.path});
+  try {
+    if (action === "verify") {
+      await api.request(`/api/v1/knowledge-vault/doc/${id}/verify`, {method: "POST", body});
+    } else {
+      await api.request(`/api/v1/knowledge-vault/doc/${id}/archive`, {method: "POST", body});
+    }
+  } catch (error) {
+    if (state !== currentState) return;
+    const message = kt("kv.triageFailed", {reason: error instanceof Error ? error.message : String(error)});
+    state.triageBusy = "";
+    if (previewRequest === ticket) state.triageError = message;
+    else activeContext.setMessage("error", message);
+    rerender();
+    return;
+  }
+  if (state !== currentState) return;
+  state.activityTab ||= activeActivityTab();
+  if (previewRequest === ticket) closePreview(false);
+  // Keep the current list on screen during the refresh so the browser does
+  // not clamp the scroll position to the height of a loading placeholder.
+  await Promise.all([loadTree(true, true), loadHealth(true, true), loadInbox(true, true), loadRecent(true, true)]);
+  if (state !== currentState) return;
+  state.triageBusy = "";
+  activeContext.setMessage("notice", kt(action === "verify" ? "kv.triageVerified" : "kv.triageArchived"));
+  rerender();
 }
 
 function vaultProjectName(projectID?: string): string {
@@ -2661,7 +2833,7 @@ async function loadTree(force = false, preserveExpansion = false): Promise<void>
   if (!force && state.treeKey === key) return;
   const ticket = ++treeRequest;
   state.treeKey = key;
-  state.treeState = "loading";
+  if (!preserveExpansion || state.treeState !== "ready") state.treeState = "loading";
   state.treeError = "";
   // A freshly loaded tree starts collapsed; only the selected document's
   // ancestor path is reopened after the nodes arrive. A rebuild refresh keeps
@@ -2768,7 +2940,7 @@ async function loadLegacyDoc(id: string): Promise<KnowledgeVaultDoc> {
   };
 }
 
-async function loadRecent(force = false): Promise<void> {
+async function loadRecent(force = false, preserveList = false): Promise<void> {
   // Recent is always the all-libraries feed; every row carries its own
   // library/project/path context instead of relying on a topbar scope.
   const includeUnchanged = state.recentIncludeUnchanged;
@@ -2778,7 +2950,7 @@ async function loadRecent(force = false): Promise<void> {
   if (!force && state.recentKey === key && state.recentState !== "idle") return;
   const ticket = ++recentRequest;
   state.recentKey = key;
-  state.recentState = "loading";
+  if (!preserveList || state.recentState !== "ready") state.recentState = "loading";
   rerender();
   try {
     const payload: KnowledgeVaultRecent = await api.knowledgeVaultRecent("", 120, includeUnchanged);
@@ -2796,14 +2968,14 @@ async function loadRecent(force = false): Promise<void> {
   rerender();
 }
 
-async function loadInbox(force = false): Promise<void> {
+async function loadInbox(force = false, preserveList = false): Promise<void> {
   // Like recent, the inbox defaults to every library.
   const key = "";
   // Same error guard as recent: stay put until the retry button forces a load.
   if (!force && state.inboxKey === key && state.inboxState !== "idle") return;
   const ticket = ++inboxRequest;
   state.inboxKey = key;
-  state.inboxState = "loading";
+  if (!preserveList || state.inboxState !== "ready") state.inboxState = "loading";
   rerender();
   try {
     const payload = await api.knowledgeVaultInbox(key);
@@ -2819,11 +2991,10 @@ async function loadInbox(force = false): Promise<void> {
   rerender();
 }
 
-async function loadHealth(force = false): Promise<void> {
+async function loadHealth(force = false, preserveSummary = false): Promise<void> {
   if (!force && state.healthState !== "idle") return;
   const ticket = ++healthRequest;
-  state.health = null;
-  state.healthState = "loading";
+  if (!preserveSummary || state.healthState !== "ready") state.healthState = "loading";
   rerender();
   try {
     const health = await api.knowledgeVaultHealth();
@@ -2837,23 +3008,24 @@ async function loadHealth(force = false): Promise<void> {
   rerender();
 }
 
-async function loadPreview(id: string): Promise<void> {
+async function loadPreview(id: string, source: ActivityTab = "recent"): Promise<void> {
   if (!id) return;
   const ticket = ++previewRequest;
   state.previewID = id;
+  state.previewSource = source;
+  state.triageError = "";
   state.previewDoc = null;
   state.previewState = "loading";
   state.previewError = "";
-  // Every open starts on the change view; an unavailable diff switches the
-  // panel to the full text without a second round trip or a blank dialog.
-  state.previewTab = "diff";
+  state.previewTab = source === "recent" ? "diff" : "full";
   state.previewDiff = null;
-  state.previewDiffState = "loading";
+  state.previewDiffState = source === "recent" ? "loading" : "idle";
   state.previewDiffError = "";
   rerender();
+  const legacy = source === "pending" && state.health?.pending_items.some(item => item.id === id && item.source === "legacy");
   const [docResult, diffResult] = await Promise.allSettled([
-    api.knowledgeVaultDoc(id),
-    api.knowledgeVaultDiff(id),
+    legacy ? loadLegacyDoc(id) : api.knowledgeVaultDoc(id).then(result => result.doc),
+    source === "recent" ? api.knowledgeVaultDiff(id) : Promise.resolve(null),
   ]);
   if (ticket !== previewRequest || state.previewID !== id) return;
   if (docResult.status === "rejected" && isVaultDocumentMissing(docResult.reason)) {
@@ -2865,16 +3037,18 @@ async function loadPreview(id: string): Promise<void> {
     return;
   }
   if (docResult.status === "fulfilled") {
-    state.previewDoc = docResult.value.doc;
+    state.previewDoc = docResult.value;
     state.previewState = "ready";
   } else {
     state.previewState = "error";
     state.previewError = docResult.reason instanceof Error ? docResult.reason.message : String(docResult.reason);
   }
   if (diffResult.status === "fulfilled") {
-    state.previewDiff = diffResult.value.diff;
-    state.previewDiffState = "ready";
-    if (!state.previewDiff.available) state.previewTab = "full";
+    if (diffResult.value) {
+      state.previewDiff = diffResult.value.diff;
+      state.previewDiffState = "ready";
+      if (!state.previewDiff.available) state.previewTab = "full";
+    }
   } else {
     state.previewDiffState = "error";
     state.previewDiffError = diffResult.reason instanceof Error ? diffResult.reason.message : String(diffResult.reason);
@@ -2883,17 +3057,17 @@ async function loadPreview(id: string): Promise<void> {
   rerender();
 }
 
-// Opening the preview never touches selectedID or the hash: the activity page
-// stays the current route until the explicit 打开原文 link calls enterDoc.
-function openPreview(id: string): void {
+function openPreview(id: string, source: ActivityTab): void {
   if (!id) return;
   const active = document.activeElement;
   previewTriggerID = active instanceof HTMLElement ? (active.dataset.kvPreview || "") : "";
-  void loadPreview(id);
+  void loadPreview(id, source);
+  document.querySelector<HTMLElement>("[data-kv-preview-close]")?.focus({preventScroll: true});
 }
 
 function clearPreviewState(): void {
   state.previewID = "";
+  state.triageError = "";
   state.previewDoc = null;
   state.previewState = "idle";
   state.previewError = "";
@@ -3002,11 +3176,11 @@ function loadTab(tab: VaultTab): void {
   // the previous one is still in flight.
   if (tab === "knowledge") {
     void loadTree();
+    void loadHealth();
     // Activity is the default selection, so its feeds load with the tree.
     // When a document is selected the cached activity data stays untouched;
     // switching back to the activity entry reuses it instead of refetching.
     if (isActivitySelected()) {
-      void loadHealth();
       void loadRecent();
       void loadInbox();
     }
@@ -3354,7 +3528,7 @@ function handlePreviewLink(event: Event): boolean {
   if (!target) return false;
   if (event instanceof MouseEvent && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) return true;
   event.preventDefault();
-  openPreview(target.dataset.kvPreview || "");
+  openPreview(target.dataset.kvPreview || "", (target.dataset.kvPreviewSource as ActivityTab) || "recent");
   return true;
 }
 
@@ -3382,8 +3556,9 @@ function handleMissingWikilink(event: Event): boolean {
 
 function focusSelector(element: Element | null): string {
   if (!(element instanceof HTMLElement)) return "";
+  if (element.matches("[data-kv-preview-close]")) return "[data-kv-preview-close]";
   if (element.id) return `#${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(element.id) : element.id}`;
-  for (const name of ["kvSidebarToggle", "kvToggle", "kvFolderTitle", "kvFeedback", "kvTabButton", "kvDoc", "kvCopy", "kvTag", "kvSkillAuto"]) {
+  for (const name of ["kvActivityStat", "kvPreview", "kvToggle", "kvFolderTitle", "kvFeedback", "kvTabButton", "kvDoc", "kvCopy", "kvTag", "kvSkillAuto"]) {
     const value = (element.dataset as Record<string, string | undefined>)[name];
     if (value) return `[data-kv-${name.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`) }="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(value) : value}"]`;
   }
@@ -3412,7 +3587,7 @@ function renderPreservingFocus(renderPage: () => void): void {
 
 export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
   installGitStyles();
-  activeContext = {render: () => renderPreservingFocus(context.render), setMessage: context.setMessage, announce: context.announce};
+  activeContext = {...context, render: () => renderPreservingFocus(context.render)};
   bindKeyboard();
   bindHash();
   if (!binding) {
@@ -3456,6 +3631,17 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
 
   bindSidebarViewport();
   bindSidebarResizer(root);
+  root.querySelector(".kv-activity-tabs")?.addEventListener("keydown", event => {
+    if (!(event instanceof KeyboardEvent)) return;
+    const current = activityTabs.indexOf(activeActivityTab());
+    const last = activityTabs.length - 1;
+    const keys: Record<string, number> = {ArrowLeft: current ? current - 1 : last, ArrowRight: current === last ? 0 : current + 1, Home: 0, End: last};
+    const next = activityTabs[keys[event.key]];
+    if (!next) return;
+    event.preventDefault();
+    selectActivityTab(next);
+    document.getElementById(`kv-activity-tab-${next}`)?.focus({preventScroll: true});
+  });
 
   root.querySelectorAll<HTMLElement>("[data-kv-tab-button]").forEach(button => {
     button.addEventListener("click", () => setTab(button.dataset.kvTabButton as VaultTab));
@@ -3558,6 +3744,21 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
       void revealVaultPath(reveal.dataset.kvReveal || "");
       return;
     }
+    const tab = target?.closest<HTMLElement>("[data-kv-activity-tab], [data-kv-activity-stat]");
+    if (tab) {
+      selectActivityTab((tab.dataset.kvActivityTab || tab.dataset.kvActivityStat) as ActivityTab);
+      return;
+    }
+    const draft = target?.closest<HTMLElement>("[data-kv-triage-draft]");
+    if (draft) {
+      void openTriageDraft(draft.dataset.kvTriageDraft || "", draft);
+      return;
+    }
+    const triage = target?.closest<HTMLButtonElement>("[data-kv-triage]");
+    if (triage) {
+      void triageDocument(triage.dataset.kvTriage as TriageAction);
+      return;
+    }
     if (target?.closest("[data-kv-preview-close]")) {
       closePreview();
       return;
@@ -3575,7 +3776,7 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
       return;
     }
     if (target?.closest("[data-kv-preview-retry]")) {
-      if (state.previewID) void loadPreview(state.previewID);
+      if (state.previewID) void loadPreview(state.previewID, state.previewSource);
       return;
     }
     if (target?.closest("[data-kv-activity]")) {
@@ -3669,11 +3870,10 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
       else if (state.searchState === "error") performSearch();
       else if (state.tab === "skills") void loadSkills(true);
       else if (isActivitySelected()) {
-        // The activity page shows three independent states: the directory
-        // tree plus the two feeds. Retry whichever one actually failed.
-        if (state.treeState === "error") void loadTree(true);
-        if (state.recentState === "error") void loadRecent(true);
-        if (state.inboxState === "error") void loadInbox(true);
+        if (target.closest("#kv-activity-feed")) {
+          if (activeActivityTab() === "recent") void loadRecent(true);
+          if (activeActivityTab() === "inbox") void loadInbox(true);
+        } else if (state.treeState === "error") void loadTree(true);
       } else void loadTree(true);
       return;
     }

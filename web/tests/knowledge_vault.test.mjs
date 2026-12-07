@@ -35,6 +35,8 @@ function reset(patch = {}) {
     projects: [{id: "project:p1", kind: "project", name: "Demo", project_id: "p1", count: 3}],
     treeState: "ready",
     docState: "idle",
+    healthState: "ready",
+    health: {entries: 0, pending: 0, helped: 0, inbox: 0, pending_items: [], spaces: [{project_id: "p1"}]},
     recentState: "idle",
     inboxState: "idle",
     skillsState: "idle",
@@ -189,13 +191,14 @@ test("the page exposes two top-level tabs, the fixed activity entry, and no edit
 
   // The activity entry is a fixed first row, selected by default, and the
   // right pane is the activity page rather than the old blank "select a doc".
-  assert.match(html, /<button type="button" class="kv-tree-link kv-activity-link selected" data-kv-activity aria-current="page">/);
-  assert.equal((html.match(/data-kv-activity/g) || []).length, 1);
+  assert.match(html, /<button type="button" class="kv-tree-link kv-activity-link selected" data-kv-activity aria-current="page"[^>]*>/);
+  assert.equal((html.match(/data-kv-activity aria-current/g) || []).length, 1);
   assert.equal(html.indexOf("data-kv-activity") < html.indexOf('class="kv-tree-list"'), true, "the activity entry sits above the real directory list");
   assert.match(html, /<article class="kv-doc-panel kv-activity-panel">[\s\S]*id="kv-activity-title">动态与更新/);
-  assert.ok(html.indexOf('id="kv-activity-inbox"') < html.indexOf('id="kv-activity-recent"'), "待整理 comes before 最近更新");
-  assert.match(html, /id="kv-activity-inbox">待整理/);
-  assert.match(html, /id="kv-activity-recent">最近更新/);
+  assert.match(html, /文件是正本 · 支持轻量整理/);
+  assert.match(html, /data-kv-activity-tab="pending"[\s\S]*data-kv-activity-tab="inbox"[\s\S]*data-kv-activity-tab="recent"/);
+  assert.match(html, /role="tabpanel" tabindex="0" aria-labelledby="kv-activity-tab-recent"/);
+  assert.doesNotMatch(html, /kv-activity-link[^>]*><[^>]*class="kv-count"/);
   assert.doesNotMatch(html, /从左侧选择文档/);
   assert.doesNotMatch(html, /class="kv-context-panel"/, "the activity page does not leave an empty context column");
 });
@@ -513,8 +516,12 @@ test("recent and inbox default to all libraries and keep project/path context", 
   assert.match(recent, /Demo/);
 });
 
-test("the activity page groups the inbox by library and keeps the three maintenance blocks visible", () => {
+test("activity renders one feed, groups the inbox and shows both pending counts", () => {
   reset({
+    projects: [{project_id: "demo"}],
+    health: {entries: 5, pending: 2, helped: 1, inbox: 3, spaces: [{project_id: "demo"}], pending_items: [
+      {id: "p1", title: "待核查说明", scope: "global", status: "wrong"},
+    ]},
     recentState: "ready",
     recent: [
       {id: "r1", title: "最近想法", path: "projects/demo/inbox/idea.md", type: "practice", status: "unverified", scope: "project", project_id: "demo", library_id: "project:demo", library: "Demo", modified_at: "2026-11-14T10:00:00Z"},
@@ -530,27 +537,37 @@ test("the activity page groups the inbox by library and keeps the three maintena
       ],
     },
   });
+  const pending = vault.renderKnowledgeVaultPage(context());
+  assert.match(pending, /data-kv-activity[^>]*title="待修订 2 条 · 待整理 3 条"/);
+  assert.match(pending, /class="kv-count">5<\/span>/);
+  assert.match(pending, /aria-labelledby="kv-activity-tab-pending"/);
+  assert.match(pending, /data-kv-preview="p1" data-kv-preview-source="pending"/);
+  assert.doesNotMatch(pending, /class="kv-feed"|class="kv-inbox-group"/);
+
+  vault.__setKnowledgeVaultStateForTest({activityTab: "inbox"});
   const html = vault.renderKnowledgeVaultPage(context());
-  assert.match(html, /class="kv-activity"/);
-  assert.equal((html.match(/class="kv-activity-block"/g) || []).length, 3, "pending revisions, inbox and recent updates are the activity blocks");
-  assert.ok(html.indexOf('aria-labelledby="kv-activity-inbox"') < html.indexOf('aria-labelledby="kv-activity-recent"'), "the inbox block renders before the recent block");
-  assert.match(html, /class="kv-feed"[\s\S]*最近想法[\s\S]*全局指南/);
+  assert.equal((html.match(/role="tabpanel"/g) || []).length, 1);
+  assert.match(html, /aria-labelledby="kv-activity-tab-inbox"/);
+  assert.doesNotMatch(html, /最近想法|待核查说明/);
   assert.match(html, /3 条待整理/);
   assert.equal((html.match(/class="kv-inbox-group"/g) || []).length, 2, "inbox items are grouped by library");
   assert.equal(html.indexOf('data-kv-inbox-library="global"') < html.indexOf('data-kv-inbox-library="project:demo"'), true, "group order follows the API's counts order");
   assert.match(html, /<h3>全局知识<\/h3><span class="kv-chip kv-chip-static">1 条<\/span>/);
   assert.match(html, /<h3>Demo<\/h3><span class="kv-chip kv-chip-static">2 条<\/span>/);
-  assert.match(html, /href="#knowledge\?doc=i1&amp;scope=project&amp;project=demo"[^>]*data-kv-doc="i1"/);
-  assert.doesNotMatch(html, /data-kv-(move|archive|delete|edit)/);
+  assert.match(html, /href="#knowledge\?doc=i1&amp;scope=project&amp;project=demo"[^>]*data-kv-preview="i1" data-kv-preview-source="inbox"/);
+  assert.match(html, /data-kv-triage-draft="global">交给宠物整理/);
+  assert.match(html, /data-kv-triage-draft="project:demo">开整理任务/);
+  vault.__setKnowledgeVaultStateForTest({health: {entries: 0, pending: 0, helped: 0, inbox: 0, pending_items: [], spaces: []}, inbox: {count: 0, items: [], counts: []}});
+  assert.match(vault.renderKnowledgeVaultPage(context()), /aria-labelledby="kv-activity-tab-inbox"/, "refresh preserves manual tab selection");
 
   reset({recentState: "ready", recent: [], inboxState: "ready", inbox: {count: 0, counts: [], items: []}});
   const empty = vault.renderKnowledgeVaultPage(context());
   assert.match(empty, /最近没有变更/);
-  assert.match(empty, /待整理为空/);
+  assert.doesNotMatch(empty, /待整理为空/);
   assert.match(empty, /id="kv-activity-title">动态与更新/);
 });
 
-test("recent rows open an in-page preview and only 打开原文 links to the reader", async () => {
+test("recent rows open an in-page preview and only 打开正本 links to the reader", async () => {
   const recent = {
     id: "r1", title: "最近想法", path: "projects/demo/inbox/idea.md", type: "practice",
     status: "unverified", scope: "project", project_id: "p1", library_id: "project:p1",
@@ -613,7 +630,7 @@ test("recent preview defaults to a unified diff and keeps a full-text switch", a
   assert.match(html, /kv-diff-add[^>]*><span class="kv-diff-no"><\/span><span class="kv-diff-no">2<\/span><span class="kv-diff-sign" aria-hidden="true">\+<\/span><code>&lt;新构建命令&gt;<\/code>/);
   assert.match(html, /kv-diff-context[^>]*><span class="kv-diff-no">1<\/span><span class="kv-diff-no">1<\/span>/, "context rows keep both line numbers");
   assert.doesNotMatch(html, /class="markdown-body kv-preview-body"/);
-  assert.match(html, /class="kv-preview-open"/, "打开原文 survives the change view");
+  assert.match(html, /class="kv-preview-open"/, "打开正本 survives the change view");
 
   reset({
     recentState: "ready", recent: [recent], previewID: "r1", previewState: "ready", previewDoc: doc,

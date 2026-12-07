@@ -307,6 +307,8 @@ web/src/conversation_ui.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(ite
 web/src/desktop_panel.ts	POST	/api/v1/tasks/${encodeURIComponent(binding.state.taskID)}/desktop${suffix}	1
 web/src/desktop_panel.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(state.taskID)}/desktop/stream	1
 web/src/hardware_terminal.ts	GET/see-source	${protocol}//${location.host}/api/v1/tasks/${encodeURIComponent(options.taskID)}/hardware/${encodeURIComponent(options.hardwareID)}/terminal/ws?${query}	1
+web/src/knowledge_vault.ts	POST	/api/v1/knowledge-vault/doc/${id}/archive	1
+web/src/knowledge_vault.ts	POST	/api/v1/knowledge-vault/doc/${id}/verify	1
 web/src/knowledge_vault.ts	GET/see-source	/api/v1/knowledge-vault/git/${action}	1
 web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/${action}	1
 web/src/main.ts	GET/see-source	/api/v1/events	1

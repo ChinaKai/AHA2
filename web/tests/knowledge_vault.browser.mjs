@@ -1,4 +1,4 @@
-// Tree verification for the read-only knowledge vault. Drives the real bundle
+// Browser regression for the knowledge vault. Drives the real bundle
 // against a fixture API and covers: the two top tabs plus the fixed activity
 // entry, one real directory tree rooted at global/projects, tree links, editor
 // URIs, search scopes/deep links, activity recent/inbox/skills, mobile
@@ -240,6 +240,11 @@ window.__vaultRebuildFail = false;
 window.__vaultGitRemotePayload = null;
 window.__vaultGitFailPush = false;
 const failureParams = new URLSearchParams(location.search);
+const triageFixture = failureParams.has("triage");
+window.__triageCalls = [];
+window.__draftWrites = [];
+const removed = new Set();
+const verified = new Set();
 window.__vaultRecentFail = failureParams.get("failRecent") === "1";
 window.__vaultInboxFail = failureParams.get("failInbox") === "1";
 window.__vaultHealthFail = failureParams.get("failHealth") === "1";
@@ -256,8 +261,11 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: failureParams.get("language") || "zh-CN"}});
   if (path === "/api/v1/system") return json({system: {web_version: "v0.0.0.test", version: "v0.0.0.test", started_at: "${now}"}});
-  if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
+  if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false, pet_task_id: triageFixture ? "task_pet" : undefined}, messages: [], models: [], tools: []});
+  if (init.method === "POST" && (path === "/api/v1/tasks" || (path.startsWith("/api/v1/tasks/task_pet/") && path.endsWith("/messages")))) window.__draftWrites.push(path);
   if (path === "/api/v1/tasks") return json({tasks: [], has_more: false, counts: {status: {}, project: {}, device: {}}});
+  if (path === "/api/v1/tasks/task_pet") return json({task: {id: "task_pet", code: "pet", title: "小A", status: "waiting_user", project_id: "project_pet", workspace_id: "workspace_pet", created_at: "${now}", updated_at: "${now}"}, turns: [], agents: [{agent_id: "main", role: "main", title: "Main", status: "idle", runtime_config_valid: true}], event_cursor: 0});
+  if (path === "/api/v1/tasks/task_pet/agents/main/conversation") return json({conversation: {items: [], has_more: false, latest_sequence: 0}});
   if (path === "/api/v1/projects") return json({projects: [{id: "p1", name: "Demo", project_type: "folder"}], has_more: false});
   if (path === "/api/v1/workspaces") return json({workspaces: []});
   if (path === "/api/v1/events") return json({events: [], cursor: 0});
@@ -270,6 +278,16 @@ window.fetch = async (input, init = {}) => {
     return json({ok: true, enabled: true, index_ready: true, library, count: (TREES[library] || []).length, nodes: TREES[library] || []});
   }
   const docPrefix = "/api/v1/knowledge-vault/doc/";
+  if (path.startsWith(docPrefix) && init.method === "POST") {
+    const [id, action] = path.slice(docPrefix.length).split("/");
+    const {path: source} = JSON.parse(init.body);
+    window.__triageCalls.push({id, action, source, csrf: new Headers(init.headers).get("X-CSRF-Token")});
+    if (window.__holdTriage) await new Promise(resolve => { window.__releaseTriage = resolve; });
+    if (window.__failTriage) return json({ok: false, error: "triage_failed", message: "写入失败"}, 500);
+    if (action === "verify") verified.add(id);
+    if (action === "archive") removed.add(id);
+    return json({ok: true, path: action === "archive" ? "archive/" + source : source});
+  }
   if (path.startsWith(docPrefix) && path.endsWith("/diff")) {
     if (window.__vaultDiffMode === "empty") return json({ok: true, enabled: true, diff: EMPTY_DIFF});
     if (window.__vaultDiffMode === "unavailable") return json({ok: true, enabled: true, diff: UNAVAILABLE_DIFF});
@@ -285,6 +303,8 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     if (id === "g-gen-folder") return json({ok: true, doc: GENERATED_INDEX_DOC});
     if (id === "g-gen-doc") return json({ok: true, doc: GENERATED_DOC});
     if (id === "long-doc") return json({ok: true, doc: LONG_DOC});
+    if (triageFixture && id === "g-doc") return json({ok: true, doc: {...DEEP_DOC, id, title: "错误的全局指南", status: "wrong"}});
+    if (triageFixture && id === "doc-1") return json({ok: true, doc: {...DOC, status: verified.has(id) ? "verified" : "stale"}});
     if (id === "doc-1" || id === "doc-2" || id.startsWith("doc-") || id === "g-doc" || id === "g-index" || id === "g-folder" || id === "g-sub" || id === "g-other" || id === "p-index" || id === "p-guides") return json({ok: true, doc: DOC});
     if (id === "inbox-1") return json({ok: true, doc: INBOX_DOC});
     return json({ok: false, error: "knowledge_vault_document_not_found"}, 404);
@@ -302,7 +322,8 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
       {id: "g-doc", title: "错误的全局指南", scope: "global", space: "global", status: "wrong", helped_count: 0},
       {id: "doc-1", title: "构建指南", scope: "project", project_id: "p1", space: "Demo", status: "stale", helped_count: 7},
     ];
-    return json({ok: true, entries: 42, pending: pending_items.length, helped: 7, inbox: 2, helped_partial: false, failed: 0, pending_items,
+    const pending = pending_items.filter(item => !verified.has(item.id) && !removed.has(item.id));
+    return json({ok: true, entries: 42, pending: pending.length, helped: 7, inbox: 2 - removed.size, helped_partial: false, failed: 0, pending_items: pending,
       spaces: [{scope: "project", project_id: "p1", name: "Demo"}]});
   }
   if (path === "/api/v1/knowledge-vault/recent") {
@@ -322,7 +343,7 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     if (window.__vaultInboxFail) return json({ok: false, error: "inbox_unavailable", message: "待整理加载失败"}, 500);
     return project
       ? json({ok: true, enabled: true, index_ready: true, count: 1, counts: [{library_id: "project:p1", library: "Demo", project_id: "p1", count: 1}], items: [RECENT[1]]})
-      : json({ok: true, enabled: true, index_ready: true, count: 2, counts: [{library_id: "global", library: "全局知识", count: 1}, {library_id: "project:p1", library: "Demo", project_id: "p1", count: 1}], items: [RECENT[1], GLOBAL_INBOX]});
+      : json({ok: true, enabled: true, index_ready: true, count: 2 - removed.size, counts: [{library_id: "global", library: "全局知识", count: 1}, {library_id: "project:p1", library: "Demo", project_id: "p1", count: 1}], items: [RECENT[1], GLOBAL_INBOX].filter(item => !removed.has(item.id))});
   }
   if (path === "/api/v1/knowledge-vault/skills/auto-attach" && String(init.method || "GET").toUpperCase() === "PUT") {
     const body = JSON.parse(init.body || "{}");
@@ -495,12 +516,15 @@ try {
   assert.equal((await page.locator("#kv-activity-title").textContent()).trim(), "动态与更新");
   assert.equal(await page.locator("[data-kv-activity]").getAttribute("aria-current"), "page");
   assert.equal(await page.locator("[data-kv-activity]").evaluate(element => element.classList.contains("selected")), true);
-  assert.deepEqual(await page.locator(".kv-activity-block-head h2").allTextContents().then(items => items.map(item => item.trim())), ["待修订", "待整理", "最近更新"]);
   assert.equal(await page.locator("text=从左侧选择文档").count(), 0, "the default page is not the empty reader");
   await page.waitForSelector(".kv-health-summary");
   assert.deepEqual(await page.locator(".kv-health-summary li").allTextContents(), ["总条目 42 条", "待修订 2 条", "有帮助 7 次", "待整理 2 条"]);
-  const pending = page.locator('section[aria-labelledby="kv-activity-pending"]');
+  assert.deepEqual(await page.locator(".kv-activity-tabs [role=tab]").allTextContents(), ["待修订 2", "待整理 2", "最近更新"]);
+  assert.equal(await page.locator("[data-kv-activity] .kv-count").textContent(), "4");
+  assert.match(await page.locator("[data-kv-activity]").getAttribute("title"), /待修订 2 条 · 待整理 2 条/);
+  const pending = page.locator('section[aria-labelledby="kv-activity-tab-pending"]');
   assert.match(await pending.innerText(), /错误的全局指南[\s\S]*全局知识[\s\S]*错误[\s\S]*构建指南[\s\S]*Demo[\s\S]*过时/);
+  await page.locator('[data-kv-activity-tab="recent"]').click();
   await page.waitForSelector(".kv-feed-day");
   assert.match(await page.locator(".kv-feed").innerText(), /构建指南[\s\S]*Demo[\s\S]*全局指南[\s\S]*全局知识/);
 
@@ -573,11 +597,12 @@ try {
   await page.locator("[data-kv-recent-unchanged]").click();
   await page.waitForFunction(() => !document.querySelector('.kv-feed [data-kv-preview="unchanged-1"]'));
   assert.equal(await page.locator("[data-kv-recent-unchanged]").getAttribute("aria-pressed"), "false", "the switch returns to the content-only feed");
+  await page.locator('[data-kv-activity-stat="inbox"]').click();
   await page.waitForSelector(".kv-inbox-group");
   assert.match(await page.locator(".kv-inbox").innerText(), /2 条待整理[\s\S]*全局知识[\s\S]*1 条[\s\S]*global\/inbox\/idea\.md[\s\S]*Demo[\s\S]*1 条[\s\S]*projects\/p1\/inbox\/idea\.md/);
 
-  // Recent rows preview in place; the route only changes from 打开原文. The
-  // inbox rows remain direct document links.
+  await page.locator('[data-kv-activity-tab="recent"]').click();
+  // Recent rows keep the diff preview and use 打开正本 to enter the reader.
   const routeBeforePreview = await page.evaluate(() => location.hash);
   await page.locator('.kv-feed [data-kv-preview="doc-1"]').click();
   await page.waitForSelector(".kv-preview-panel .kv-diff .kv-diff-hunk", {timeout: 5000});
@@ -605,7 +630,7 @@ try {
   assert.equal(await page.locator('[data-kv-preview-tab="diff"]').getAttribute("aria-pressed"), "true");
   const previewOpenLink = page.locator(".kv-preview-open");
   assert.equal(await previewOpenLink.getAttribute("data-kv-doc"), "doc-1");
-  assert.equal((await previewOpenLink.innerText()).trim(), "打开原文");
+  assert.equal((await previewOpenLink.innerText()).trim(), "打开正本");
   await page.keyboard.press("Escape");
   await page.waitForTimeout(80);
   assert.equal(await page.locator(".kv-preview-panel").count(), 0, "Escape closes the preview");
@@ -615,11 +640,17 @@ try {
   await page.locator(".kv-preview-open").click();
   await page.waitForSelector(".kv-doc-body");
   assert.equal((await page.locator(".kv-doc-head h1").textContent()).trim(), "构建指南");
-  assert.match(await page.evaluate(() => location.hash), /doc=doc-1/, "打开原文 navigates to the reader");
+  assert.match(await page.evaluate(() => location.hash), /doc=doc-1/, "打开正本 navigates to the reader");
   await page.locator("[data-kv-back]").click();
   await page.waitForSelector(".kv-activity");
   assert.equal(await page.locator("[data-kv-activity]").getAttribute("aria-current"), "page");
-  await page.locator('.kv-inbox-group [data-kv-doc="inbox-1"]').click();
+  await page.locator('[data-kv-activity-tab="inbox"]').click();
+  const routeBeforeInbox = await page.evaluate(() => location.hash);
+  await page.locator('.kv-inbox-group [data-kv-preview="inbox-1"]').click();
+  await page.waitForSelector(".kv-preview-panel .markdown-body");
+  assert.equal(await page.evaluate(() => location.hash), routeBeforeInbox);
+  assert.equal(await page.locator(".kv-preview-panel [data-kv-triage=verify]").count(), 0);
+  await page.locator(".kv-preview-open").click();
   await page.waitForSelector(".kv-doc-body");
   assert.equal((await page.locator(".kv-doc-head h1").textContent()).trim(), "新想法");
   await page.locator("[data-kv-back]").click();
@@ -1162,8 +1193,10 @@ try {
   await page.locator("[data-kv-activity]").click();
   await page.waitForSelector(".kv-activity");
   assert.equal(await page.locator("[data-kv-activity]").getAttribute("aria-current"), "page");
+  await page.locator('[data-kv-activity-tab="recent"]').click();
   await page.waitForSelector(".kv-feed-day");
   assert.match(await page.locator(".kv-feed").innerText(), /构建指南[\s\S]*Demo[\s\S]*全局指南[\s\S]*全局知识/);
+  await page.locator('[data-kv-activity-tab="inbox"]').click();
   await page.waitForSelector(".kv-inbox");
   assert.match(await page.locator(".kv-inbox").innerText(), /2 条待整理[\s\S]*全局知识[\s\S]*1 条[\s\S]*global\/inbox\/idea\.md[\s\S]*Demo[\s\S]*1 条[\s\S]*projects\/p1\/inbox\/idea\.md/);
   assert.equal(await page.locator(".kv-inbox [data-kv-move], .kv-inbox [data-kv-edit]").count(), 0);
@@ -1646,6 +1679,7 @@ try {
   assert.equal(await page.locator(".kv-doc-panel").isVisible(), true);
   assert.equal(await page.locator("[data-kv-activity]").getAttribute("aria-current"), "page");
   // The reveal switch stays reachable without widening the activity page.
+  await page.locator('[data-kv-activity-tab="recent"]').click();
   await page.waitForSelector(".kv-feed-day");
   assert.equal(await page.locator("[data-kv-recent-unchanged]").isVisible(), true, "390px keeps the reveal switch reachable");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "390px activity page has no horizontal overflow with the switch");
@@ -1879,14 +1913,17 @@ try {
   failingInbox.on("pageerror", error => failingInboxErrors.push(error.message));
   await failingInbox.goto(`${url}/?failInbox=1`, {waitUntil: "networkidle"});
   await failingInbox.evaluate(() => document.querySelector("[data-view=knowledge]")?.click());
-  const inboxBlock = 'section[aria-labelledby="kv-activity-inbox"]';
+  const inboxBlock = 'section[aria-labelledby="kv-activity-tab-inbox"]';
+  await failingInbox.locator('[data-kv-activity-tab="inbox"]').click();
   await failingInbox.waitForSelector(`${inboxBlock} .kv-state-error`, {timeout: 15000});
   const requestCount = (target, key) => target.evaluate(name => window[name].length, `__vault${key}Requests`);
   const failedInboxStart = await requestCount(failingInbox, "Inbox");
   const healthyRecentStart = await requestCount(failingInbox, "Recent");
   assert.equal(failedInboxStart, 1, "the failing inbox is requested once on load");
   assert.ok(healthyRecentStart >= 1);
-  assert.ok(await failingInbox.locator(".kv-feed [data-kv-preview]").count() > 0, "the healthy recent feed still renders");
+  await failingInbox.locator('[data-kv-activity-tab="recent"]').click();
+  await failingInbox.locator(".kv-feed [data-kv-preview]").first().waitFor();
+  await failingInbox.locator('[data-kv-activity-tab="inbox"]').click();
   await failingInbox.waitForTimeout(700);
   assert.equal(await requestCount(failingInbox, "Inbox"), failedInboxStart, "an errored feed is not retried by rendering");
   assert.equal(await requestCount(failingInbox, "Recent"), healthyRecentStart, "the healthy feed is not refetched");
@@ -1905,7 +1942,7 @@ try {
 
   const healthPage = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "en-US"});
   await healthPage.goto(`${url}/?failHealth=1&holdRecent=1&language=en-US#knowledge`);
-  const healthBlock = healthPage.locator('section[aria-labelledby="kv-activity-pending"]');
+  const healthBlock = healthPage.locator('section[aria-labelledby="kv-activity-tab-pending"]');
   await healthBlock.locator(".kv-state-error").waitFor();
   await healthPage.waitForFunction(() => !!window.__releaseVaultRecent);
   assert.equal(await requestCount(healthPage, "Health"), 1);
@@ -1915,19 +1952,26 @@ try {
   assert.equal(await requestCount(healthPage, "Health"), 2);
   assert.equal(await requestCount(healthPage, "Recent"), 1);
   assert.equal(await requestCount(healthPage, "Inbox"), 1);
-  assert.equal(await healthPage.locator('[aria-labelledby="kv-activity-recent"] .kv-state-loading').count(), 1);
+  await healthPage.locator('[data-kv-activity-tab="recent"]').click();
+  assert.equal(await healthPage.locator('[aria-labelledby="kv-activity-tab-recent"] .kv-state-loading').count(), 1);
   await healthPage.evaluate(() => window.__releaseVaultRecent());
-  const pendingLink = healthBlock.locator('[data-kv-doc="doc-1"]');
-  await pendingLink.click();
+  await healthPage.locator('[data-kv-activity-tab="pending"]').click();
+  await healthBlock.locator('[data-kv-preview="doc-1"]').click();
+  await healthPage.locator(".kv-preview-open").click();
   await healthPage.locator(".kv-doc-meta").getByText("Helped 7 times", {exact: true}).waitFor();
   assert.equal(new URL(healthPage.url()).hash, "#knowledge?doc=doc-1&scope=project&project=p1");
   await healthPage.goto(`${url}/?language=en-US#knowledge?doc=inbox-1&scope=project&project=p1`);
   await healthPage.locator(".kv-doc-meta").waitFor();
   assert.doesNotMatch(await healthPage.locator(".kv-doc-meta").innerText(), /Helped/);
   await healthPage.goto(`${url}/?emptyHealth=1&language=en-US#knowledge`);
+  await healthPage.locator('[data-kv-activity-tab="inbox"][aria-selected="true"]').waitFor();
+  await healthPage.locator('[data-kv-activity-tab="pending"]').click();
   await healthBlock.getByText("No entries need revision.").waitFor();
   await healthPage.goto(`${url}/?legacyHealth=1&language=en-US#knowledge`);
-  await healthBlock.locator('[data-kv-doc="legacy-1"]').click();
+  await healthBlock.locator('[data-kv-preview="legacy-1"]').click();
+  await healthPage.locator(".kv-preview-panel .markdown-body").waitFor();
+  assert.equal(await healthPage.locator("[data-kv-triage]").count(), 0);
+  await healthPage.locator(".kv-preview-open").click();
   await healthPage.locator(".kv-doc-meta").getByText("Helped 4 times", {exact: true}).waitFor();
   assert.match(new URL(healthPage.url()).hash, /&source=legacy$/);
   assert.equal(await healthPage.locator(".kv-doc-toolbar").count(), 0);
@@ -1936,7 +1980,10 @@ try {
   const failingBoth = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "zh-CN"});
   await failingBoth.goto(`${url}/?failRecent=1&failInbox=1`, {waitUntil: "networkidle"});
   await failingBoth.evaluate(() => document.querySelector("[data-view=knowledge]")?.click());
-  await failingBoth.waitForFunction(() => document.querySelectorAll(".kv-activity .kv-state-error").length === 2, null, {timeout: 15000});
+  await failingBoth.locator('[data-kv-activity-tab="recent"]').click();
+  await failingBoth.locator(".kv-activity .kv-state-error").waitFor();
+  await failingBoth.locator('[data-kv-activity-tab="inbox"]').click();
+  await failingBoth.locator(".kv-activity .kv-state-error").waitFor();
   const bothStart = {
     recent: await requestCount(failingBoth, "Recent"),
     inbox: await requestCount(failingBoth, "Inbox"),
@@ -1946,11 +1993,13 @@ try {
     recent: await requestCount(failingBoth, "Recent"),
     inbox: await requestCount(failingBoth, "Inbox"),
   }, bothStart, "two errored feeds stay bounded");
-  assert.equal(await failingBoth.locator(".kv-activity .kv-state-error").count(), 2, "both errors remain visible");
-  await failingBoth.locator('section[aria-labelledby="kv-activity-inbox"] [data-kv-retry]').click();
+  assert.equal(await failingBoth.locator(".kv-activity .kv-state-error").count(), 1, "only the selected feed renders");
+  await failingBoth.locator('section[aria-labelledby="kv-activity-tab-inbox"] [data-kv-retry]').click();
   await failingBoth.waitForTimeout(400);
-  assert.equal(await requestCount(failingBoth, "Recent"), bothStart.recent + 1);
+  assert.equal(await requestCount(failingBoth, "Recent"), bothStart.recent);
   assert.equal(await requestCount(failingBoth, "Inbox"), bothStart.inbox + 1);
+  await failingBoth.locator('[data-kv-activity-tab="recent"]').click();
+  await failingBoth.locator('section[aria-labelledby="kv-activity-tab-recent"] [data-kv-retry]').click();
   await failingBoth.waitForTimeout(700);
   assert.deepEqual({
     recent: await requestCount(failingBoth, "Recent"),
@@ -1958,10 +2007,102 @@ try {
   }, {recent: bothStart.recent + 1, inbox: bothStart.inbox + 1}, "forced retries fail once each without starting another loop");
   await failingBoth.close();
 
+  const triagePage = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "zh-CN"});
+  await triagePage.goto(`${url}/?triage=1#knowledge`);
+  const activityTab = name => triagePage.locator(`[data-kv-activity-tab="${name}"]`);
+  const drawer = triagePage.locator(".kv-preview-panel");
+  const openPending = id => triagePage.locator(`[data-kv-preview-source="pending"][data-kv-preview="${id}"]`).click();
+  const returnToKnowledge = () => triagePage.locator('[data-view="knowledge"]').first().click();
+  await activityTab("pending").press("ArrowRight");
+  assert.equal(await activityTab("inbox").getAttribute("aria-selected"), "true");
+  await triagePage.locator('[data-kv-activity-stat="pending"]').click();
+  await openPending("doc-1");
+  await drawer.locator(".markdown-body").waitFor();
+  assert.match(await drawer.locator(".kv-preview-meta").innerText(), /项目: Demo[\s\S]*状态: 过时[\s\S]*projects\/p1\/guides\/build.md/);
+  assert.equal(await drawer.locator('a[href^="vscode:"]').count(), 1);
+  assert.equal(await drawer.locator('a[href^="obsidian:"]').count(), 1);
+  assert.equal(await drawer.locator(".kv-diff").count(), 0);
+  assert.equal(new URL(triagePage.url()).hash, "#knowledge");
+  await axe(triagePage, "pending revision preview");
+
+  const projectDraft = async (label, path, title) => {
+    await triagePage.getByRole("button", {name: label, exact: true}).click();
+    const dialog = triagePage.locator("#task-dialog[open]");
+    await dialog.waitFor();
+    assert.equal(await dialog.locator("#task-project").inputValue(), "p1");
+    assert.match(await dialog.locator('[name="title"]').inputValue(), title);
+    const request = await dialog.locator('[name="request"]').inputValue();
+    assert.ok(request.includes(path) && request.includes("aha2_knowledge"));
+    assert.deepEqual(await triagePage.evaluate(() => window.__draftWrites), []);
+    await triagePage.keyboard.press("Escape");
+    await returnToKnowledge();
+    return request;
+  };
+  const revisionDraft = await projectDraft("开修订任务", "projects/p1/guides/build.md", /核查.*构建指南/);
+  assert.match(revisionDraft, /doc-1.*过时 \(stale\)/);
+
+  await triagePage.evaluate(() => { window.__holdTriage = true; });
+  await drawer.getByRole("button", {name: "仍有效"}).click();
+  assert.equal(await drawer.getByRole("button", {name: "归档"}).isDisabled(), true);
+  await triagePage.evaluate(() => window.__releaseTriage());
+  await drawer.waitFor({state: "hidden"});
+  await triagePage.waitForFunction(() => !document.querySelector('[data-kv-preview-source="pending"][data-kv-preview="doc-1"]'));
+  assert.deepEqual(await triagePage.evaluate(() => window.__triageCalls), [{id: "doc-1", action: "verify", source: "projects/p1/guides/build.md", csrf: "csrf"}]);
+  assert.equal(await activityTab("pending").getAttribute("aria-selected"), "true");
+  assert.equal(await triagePage.locator("[data-kv-activity] .kv-count").textContent(), "3");
+
+  const petDraft = async (label, content) => {
+    await triagePage.getByRole("button", {name: label, exact: true}).click();
+    const composer = triagePage.locator("#message-form textarea");
+    await composer.waitFor();
+    assert.match(await composer.inputValue(), content);
+    assert.deepEqual(await triagePage.evaluate(() => window.__draftWrites), []);
+    await returnToKnowledge();
+  };
+  await openPending("g-doc");
+  await petDraft("交给宠物核查", /错误的全局指南.*g-doc.*global\/guides\/advanced\/deep.md.*wrong/);
+  await drawer.locator("[data-kv-preview-close]").click();
+  await activityTab("inbox").click();
+  const filingDraft = await projectDraft("开整理任务", "projects/p1/inbox/idea.md", /整理.*Demo/);
+  assert.match(filingDraft, /新想法.*inbox-1/);
+  await petDraft("交给宠物整理", /全局想法.*g-inbox.*global\/inbox\/idea.md/);
+
+  const inboxRow = triagePage.locator('[data-kv-preview-source="inbox"][data-kv-preview="inbox-1"]');
+  await inboxRow.click();
+  const archive = drawer.getByRole("button", {name: "归档"});
+  await triagePage.evaluate(() => {
+    window.confirm = message => {
+      window.__archiveConfirmation = message;
+      return false;
+    };
+  });
+  await archive.click();
+  assert.equal(await triagePage.evaluate(() => window.__triageCalls.length), 1);
+  assert.match(await triagePage.evaluate(() => window.__archiveConfirmation), /新想法.*archive\//);
+  const treeBeforeArchive = await requestCount(triagePage, "Tree");
+  await triagePage.evaluate(() => {
+    window.confirm = () => true;
+    window.__holdTriage = false;
+    window.__failTriage = true;
+  });
+  await archive.click();
+  await drawer.getByRole("alert").getByText(/写入失败/).waitFor();
+  assert.equal(await inboxRow.count(), 1);
+  assert.equal(await archive.isEnabled(), true);
+  await triagePage.evaluate(() => { window.__failTriage = false; });
+  await archive.click();
+  await drawer.waitFor({state: "hidden"});
+  await inboxRow.waitFor({state: "hidden"});
+  assert.equal(await activityTab("inbox").getAttribute("aria-selected"), "true");
+  assert.ok(await requestCount(triagePage, "Tree") > treeBeforeArchive);
+  assert.equal(await triagePage.locator("[data-kv-activity] .kv-count").textContent(), "2");
+  await triagePage.close();
+
   // An empty diff still renders a readable state instead of an empty panel.
   const emptyPreview = await browser.newPage({viewport: {width: 390, height: 844}, locale: "zh-CN"});
   await emptyPreview.goto(`${url}/?diff=empty#knowledge`);
   await emptyPreview.locator("[data-kv-activity]").click();
+  await emptyPreview.locator('[data-kv-activity-tab="recent"]').click();
   await emptyPreview.waitForSelector(".kv-feed [data-kv-preview]", {state: "visible"});
   await emptyPreview.locator('.kv-feed [data-kv-preview="doc-1"]').click();
   await emptyPreview.waitForFunction(() => document.querySelector(".kv-preview-panel")?.textContent.includes("与基线相同"), null, {timeout: 5000});
@@ -1976,6 +2117,7 @@ try {
   const unavailablePreview = await browser.newPage({viewport: {width: 390, height: 844}, locale: "zh-CN"});
   await unavailablePreview.goto(`${url}/?diff=unavailable#knowledge`);
   await unavailablePreview.locator("[data-kv-activity]").click();
+  await unavailablePreview.locator('[data-kv-activity-tab="recent"]').click();
   await unavailablePreview.waitForSelector(".kv-feed [data-kv-preview]", {state: "visible"});
   await unavailablePreview.locator('.kv-feed [data-kv-preview="doc-1"]').click();
   await unavailablePreview.waitForSelector(".kv-preview-panel .kv-preview-notice", {timeout: 5000});

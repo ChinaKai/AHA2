@@ -963,15 +963,14 @@ func (r *Reader) HealthEntries(ctx context.Context) ([]IndexEntry, int, error) {
 	}
 	count := 0
 	for _, entry := range entries {
-		if isInboxPath(entry.Path) {
+		if isActiveInboxEntry(entry) {
 			count++
 		}
 	}
 	return entries, count, nil
 }
 
-// Inbox is the read-only "to file" list. It contains only files under an
-// inbox/ directory; the knowledge tree deliberately never shows those paths.
+// Inbox lists active documents awaiting filing under an inbox/ directory.
 func (r *Reader) Inbox(ctx context.Context, projectID string) (InboxResponse, error) {
 	result := InboxResponse{Enabled: true, IndexReady: r.indexReady, Counts: []InboxCount{}, Items: []RecentDocument{}}
 	if !r.indexReady {
@@ -983,7 +982,7 @@ func (r *Reader) Inbox(ctx context.Context, projectID string) (InboxResponse, er
 	}
 	counts := map[string]*InboxCount{}
 	for _, entry := range entries {
-		if !isInboxPath(entry.Path) {
+		if !isActiveInboxEntry(entry) {
 			continue
 		}
 		if projectID != "" && entry.ProjectID != projectID {
@@ -1515,6 +1514,10 @@ func buildReaderTree(entries []IndexEntry) []TreeNode {
 		result = append(result, render(item))
 	}
 	return result
+}
+
+func isActiveInboxEntry(entry IndexEntry) bool {
+	return !entry.Archive && !isSystemEntry(entry) && isInboxPath(entry.Path)
 }
 
 func isInboxPath(relative string) bool {

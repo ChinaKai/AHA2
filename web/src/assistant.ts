@@ -1676,8 +1676,12 @@ function keepPetClearOfPanel(): void {
   if (panelOpen) positionAtDock(false);
 }
 
+export function assistantTaskID(): string | undefined {
+  return view?.assistant.pet_task_id;
+}
+
 function openPetDestination(): void {
-  const taskID = view?.assistant.pet_task_id;
+  const taskID = assistantTaskID();
   if (taskID) {
     window.dispatchEvent(new CustomEvent("aha:assistant-open-task", {detail: taskID}));
     setPanelOpen(false);

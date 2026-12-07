@@ -317,3 +317,48 @@ func (s *Server) updateKnowledgeVaultSkillAutoAttach(writer http.ResponseWriter,
 		map[string]any{"auto_attach": *payload.AutoAttach, "scope": view.Scope, "project_id": view.ProjectID})
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "skill": view})
 }
+
+func (s *Server) verifyKnowledgeVaultDocument(writer http.ResponseWriter, request *http.Request) {
+	s.triageKnowledgeVaultDocument(writer, request, knowledgevault.TriageVerify)
+}
+
+func (s *Server) archiveKnowledgeVaultDocument(writer http.ResponseWriter, request *http.Request) {
+	s.triageKnowledgeVaultDocument(writer, request, knowledgevault.TriageArchive)
+}
+
+func (s *Server) triageKnowledgeVaultDocument(writer http.ResponseWriter, request *http.Request, action knowledgevault.TriageAction) {
+	var payload struct {
+		Path string `json:"path"`
+	}
+	if err := decodeJSON(request, &payload); err != nil {
+		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	id := request.PathValue("id")
+	path, err := s.knowledgeVault.TriageDocument(request.Context(), id, payload.Path, action)
+	if errors.Is(err, knowledgevault.ErrDisabled) {
+		writeKnowledgeVaultDisabled(writer)
+		return
+	}
+	if err != nil {
+		var writeErr *knowledgevault.WriteError
+		if errors.As(err, &writeErr) {
+			status := http.StatusBadRequest
+			switch writeErr.Code {
+			case knowledgevault.WriteErrorNotFound:
+				status = http.StatusNotFound
+			case knowledgevault.WriteErrorRevisionConflict:
+				status = http.StatusConflict
+			case knowledgevault.WriteErrorUnavailable:
+				status = http.StatusServiceUnavailable
+			}
+			writeErrorDetail(writer, status, writeErr.Code, writeErr.Message)
+			return
+		}
+		writeError(writer, http.StatusInternalServerError, "knowledge_vault_triage_failed")
+		return
+	}
+	s.audit(request, "knowledge_vault.document_"+string(action), "knowledge_document", id,
+		map[string]any{"path": path, "source_path": payload.Path})
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "path": path})
+}

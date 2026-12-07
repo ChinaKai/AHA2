@@ -4,7 +4,7 @@ import type {APIRequestSample} from "./api.js";
 import {COMMAND_PALETTE_COMPOSITION_GUARD_MS, COMMAND_PALETTE_DEBOUNCE_MS, buildCommandSections, createDebouncer, flattenCommandSections, isPaletteShortcut, isPetWorkbenchShortcut, paletteKeyAction, petWorkbenchShortcutLabel, readRecentTaskIDs, rememberRecentTaskID, runPaletteSelection} from "./command_palette.js";
 import type {CommandItem, CommandSection, CommandSectionID} from "./command_palette.js";
 import type {OnboardingChecklist} from "./onboarding.js";
-import {handlePetStreamEvent, mountAssistant, showPetSettings, notifyPetTaskIdle, notifyPetTaskReply, notifyPetTaskThinking, resumePetNavigation, setAssistantVisible} from "./assistant.js";
+import {assistantTaskID, handlePetStreamEvent, mountAssistant, showPetSettings, notifyPetTaskIdle, notifyPetTaskReply, notifyPetTaskThinking, resumePetNavigation, setAssistantVisible} from "./assistant.js";
 import {backendSelectOptionsHTML, backendsPanelHTML, modelBackendBadge, modelWireOptions, persistedWireValue, resolveBackendOptions} from "./backends.js";
 import {createPetWorkbenchLoader, createPetWorkbenchPageKeeper, mapPetWorkbenchTab, petRecordGroupFor, petWorkbenchHash, petWorkbenchIntentTab, PET_APPROVAL_MAX_LIMIT, PET_WORKBENCH_TIMEOUT_MS, petApprovalMatches, petApprovalPage, renderPetApprovalLoadMore, renderPetWorkbenchLoadError, swapPetWorkbenchPage} from "./pet_workbench.js";
 import type {PetRecordGroup, PetWorkbenchIntent, PetWorkbenchPageBinding} from "./pet_workbench.js";
@@ -2323,7 +2323,9 @@ function taskCreationProjects(projects: Project[]): Project[] {
   return projects.filter(item => !item.channel_retired && !isSystemProject(item));
 }
 
-async function showTaskCreateDialog(): Promise<boolean> {
+type KnowledgeTriageDraft = import("./knowledge_vault.js").KnowledgeTriageDraft;
+
+async function showTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boolean> {
   const projectList = listPages.projects.hasMore
     ? (await api.projects().catch(() => ({projects: state.projects}))).projects
     : state.projects;
@@ -2332,11 +2334,19 @@ async function showTaskCreateDialog(): Promise<boolean> {
   const select = dialog?.querySelector<HTMLSelectElement>("#task-project");
   if (!dialog || !select || state.view !== "tasks" || state.selectedTask) return false;
   const projects = taskCreationProjects(projectList);
+  if (draft?.projectID && !projects.some(project => project.id === draft.projectID)) return false;
   select.replaceChildren(...projects.map(item => new Option(item.name, item.id)));
-  select.value = defaultTaskProject(projects);
+  select.value = draft?.projectID || defaultTaskProject(projects);
   taskSkillsDirty = false;
   syncTaskWorkspaces();
-  if (!dialog.open) dialog.showModal();
+  dialog.showModal();
+  if (draft) {
+    const title = dialog.querySelector<HTMLInputElement>('[name="title"]')!;
+    title.value = draft.title;
+    dialog.querySelector<HTMLTextAreaElement>('[name="request"]')!.value = draft.request;
+    title.focus();
+    title.setSelectionRange(title.value.length, title.value.length);
+  }
   return true;
 }
 
@@ -2664,7 +2674,8 @@ function openCommandPaletteProject(projectID: string): void {
   if (!project) void ensureViewData("projects").then(() => render());
 }
 
-async function openTaskCreateDialogFromPalette(): Promise<void> {
+async function openTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boolean> {
+  cancelTaskOpen();
   state.view = "tasks";
   state.selectedTask = null;
   clearTaskCardFocusReturn();
@@ -2674,7 +2685,18 @@ async function openTaskCreateDialogFromPalette(): Promise<void> {
   render();
   await ensureViewData("tasks");
   render();
-  await showTaskCreateDialog();
+  return showTaskCreateDialog(draft);
+}
+
+async function openKnowledgeTriageDraft(draft: KnowledgeTriageDraft): Promise<boolean> {
+  if (draft.projectID) return openTaskCreateDialog(draft);
+  const taskID = assistantTaskID();
+  if (!taskID) return false;
+  await openTask(taskID);
+  if (state.selectedTask?.task.id !== taskID) return false;
+  const existing = state.taskDraft;
+  if (!existing.includes(draft.request)) setTaskComposerText([existing, draft.request].filter(Boolean).join("\n\n"));
+  return true;
 }
 
 // petWorkbenchFocusTarget is the element an entry asked focus to land on:
@@ -2706,7 +2728,7 @@ function openPetWorkbenchFor(intent: PetWorkbenchIntent | "overview"): void {
 
 async function runCommandPaletteAction(action: string): Promise<void> {
   if (action === "new-task") {
-    await openTaskCreateDialogFromPalette();
+    await openTaskCreateDialog();
   } else if (action === "models") {
     switchView("models");
   } else if (action === "onboarding") {
@@ -3489,25 +3511,7 @@ async function createTaskFromMemo(memoID: string): Promise<void> {
   const text = item?.text.trim() || "";
   if (!item || !text) return;
   persistSidebarMemo();
-  cancelTaskOpen();
-  state.view = "tasks";
-  state.selectedTask = null;
-  clearTaskCardFocusReturn();
-  state.selectedProject = null;
-  state.dialogProjectID = "";
-  closeEvents();
-  render();
-  await ensureViewData("tasks");
-  render();
-  if (!await showTaskCreateDialog()) return;
-  const form = document.querySelector<HTMLFormElement>("#task-form");
-  if (!form) return;
-  const title = form.querySelector<HTMLInputElement>('input[name="title"]');
-  const request = form.querySelector<HTMLTextAreaElement>('textarea[name="request"]');
-  if (title) title.value = sidebarMemoTaskTitle(text);
-  if (request) request.value = text;
-  title?.focus();
-  title?.setSelectionRange(title.value.length, title.value.length);
+  await openTaskCreateDialog({title: sidebarMemoTaskTitle(text), request: text});
 }
 
 function focusSidebarMemoItem(id: string): void {
@@ -6364,7 +6368,7 @@ function syncTaskComposerState(textarea: HTMLTextAreaElement | null): void {
   if (send) send.disabled = textarea.disabled || (!textarea.value.trim() && currentAttachmentDrafts().length === 0);
 }
 
-function applyTaskSlashCommand(value: string): void {
+function setTaskComposerText(value: string): void {
   const textarea = document.querySelector<HTMLTextAreaElement>("#message-form textarea");
   if (!textarea) return;
   textarea.value = value;
@@ -8896,7 +8900,7 @@ function bindMessageComposer(): void {
     }
     if (commands.length && event.key === "Tab") {
       event.preventDefault();
-      applyTaskSlashCommand(commands[slashCommandSelection].insert);
+      setTaskComposerText(commands[slashCommandSelection].insert);
       return;
     }
     const plainEnter = event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
@@ -8904,7 +8908,7 @@ function bindMessageComposer(): void {
     if (plainEnter && !touchInput) {
       event.preventDefault();
       if (commands.length && !exactTaskSlashCommand(textarea.value)) {
-        applyTaskSlashCommand(commands[slashCommandSelection].insert);
+        setTaskComposerText(commands[slashCommandSelection].insert);
       } else {
         event.currentTarget.form?.requestSubmit();
       }
@@ -8914,7 +8918,7 @@ function bindMessageComposer(): void {
     const button = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-slash-command]") : null;
     if (!button) return;
     event.preventDefault();
-    applyTaskSlashCommand(button.dataset.slashCommand || "");
+    setTaskComposerText(button.dataset.slashCommand || "");
   });
   document.querySelector<HTMLTextAreaElement>("#message-form textarea")?.addEventListener("blur", () => {
     window.setTimeout(() => {
@@ -9032,7 +9036,7 @@ function bindTaskToolsAndPanels(): void {
   if (state.taskTool === "browser" && state.selectedTask) desktopTaskPage.loaded()?.bindDesktopPanel(state.selectedTask, setMessage);
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
   if (state.view === "knowledge" && !state.selectedProject && !state.selectedTask) {
-    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus});
+    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft});
   }
   if (state.view === "mcp") bindMCPView();
   if (state.view === "advanced") bindLanguageSetting();

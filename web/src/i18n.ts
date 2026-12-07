@@ -1038,7 +1038,6 @@ const zhCN: Record<string, string> = {
   "conversation.newMessagesFallback": "有新消息",
 
   "kv.title": "知识库",
-  "kv.subtitle": "只读 · 文件是正本",
   "kv.sections": "知识库入口",
   "kv.tab.knowledge": "知识",
   "kv.tab.recent": "最近",
@@ -3408,7 +3407,6 @@ const legacyEnglish: Record<string, string> = {
   "有新消息": "New messages",
 
   "kv.title": "Knowledge",
-  "kv.subtitle": "Read-only · files are the source of truth",
   "kv.sections": "Knowledge sections",
   "kv.tab.knowledge": "Knowledge",
   "kv.tab.recent": "Recent",

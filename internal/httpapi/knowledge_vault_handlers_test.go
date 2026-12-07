@@ -735,3 +735,81 @@ func TestKnowledgeVaultAPIResolvesContainerNavigationPage(t *testing.T) {
 		t.Fatalf("unknown navigation id status=%d", response.StatusCode)
 	}
 }
+
+func TestKnowledgeVaultOwnerTriageRoutes(t *testing.T) {
+	manager := knowledgeVaultManagerFixture(t)
+	server, client, csrf := knowledgeVaultServer(t, manager)
+	const id = "knowledge_http_deploy"
+	const relative = "global/general/deploy.md"
+	ctx := context.Background()
+	if _, err := manager.KnowledgeFeedback(ctx, knowledgevault.FeedbackRequest{
+		EntryID: id, Scope: "global", AllowGlobal: true, Kind: knowledgevault.FeedbackWrong,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(client *http.Client, docID, action, path, csrf string, status int) string {
+		t.Helper()
+		response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/knowledge-vault/doc/"+url.PathEscape(docID)+"/"+action, map[string]string{"path": path}, csrf)
+		var result struct{ Path, Error string }
+		decodeResponse(t, response, &result)
+		if response.StatusCode != status {
+			t.Fatalf("%s %s returned %d (%s), want %d", action, path, response.StatusCode, result.Error, status)
+		}
+		return result.Path
+	}
+	health := func() app.KnowledgeHealth {
+		t.Helper()
+		var result app.KnowledgeHealth
+		decodeResponse(t, requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/health", nil, ""), &result)
+		return result
+	}
+	inbox := func() knowledgevault.InboxResponse {
+		t.Helper()
+		var result knowledgevault.InboxResponse
+		decodeResponse(t, requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/inbox", nil, ""), &result)
+		return result
+	}
+
+	for _, action := range []string{"verify", "archive"} {
+		call(&http.Client{}, id, action, relative, csrf, http.StatusUnauthorized)
+		call(client, id, action, relative, "", http.StatusForbidden)
+		call(client, id, action, "../deploy.md", csrf, http.StatusBadRequest)
+		call(client, knowledgevault.GuideID, action, knowledgevault.GuideRelativePath, csrf, http.StatusBadRequest)
+		call(client, id, action, "global/general/index.md", csrf, http.StatusBadRequest)
+	}
+	if before := health(); before.Pending != 1 || before.Inbox != 1 || inbox().Count != 1 {
+		t.Fatalf("initial health or inbox: %+v", before)
+	}
+	call(client, id, "verify", relative, csrf, http.StatusOK)
+	call(client, id, "verify", relative, csrf, http.StatusOK)
+	if after := health(); after.Pending != 0 || after.Inbox != 1 || len(after.PendingItems) != 0 {
+		t.Fatalf("health after verification: %+v", after)
+	}
+
+	const inboxID = "knowledge_http_inbox"
+	const inboxPath = "global/inbox/idea.md"
+	archived := call(client, inboxID, "archive", inboxPath, csrf, http.StatusOK)
+	if archived != "archive/"+inboxPath {
+		t.Fatalf("archive path = %q", archived)
+	}
+	call(client, inboxID, "archive", archived, csrf, http.StatusBadRequest)
+	call(client, inboxID, "archive", inboxPath, csrf, http.StatusNotFound)
+	if health().Inbox != 0 || inbox().Count != 0 {
+		t.Fatal("archived inbox file still appears in active counts")
+	}
+	if got := call(client, id, "archive", relative, csrf, http.StatusOK); got != "archive/"+relative {
+		t.Fatalf("archive path = %q", got)
+	}
+	tree := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/tree?library=all", nil, "")
+	var result knowledgevault.TreeResult
+	decodeResponse(t, tree, &result)
+	encoded, err := json.Marshal(result.Nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"path":"archive/global/general/deploy.md"`) ||
+		strings.Contains(string(encoded), `"path":"global/general/deploy.md"`) {
+		t.Fatalf("tree failed to reflect archive move: %s", encoded)
+	}
+}

@@ -472,30 +472,11 @@ func writeFileIfChanged(path string, content []byte, mode os.FileMode) error {
 		return err
 	}
 	temporaryPath := temporary.Name()
-	cleanup := func() {
-		_ = temporary.Close()
-		_ = os.Remove(temporaryPath)
-	}
-	if _, err := temporary.Write(content); err != nil {
-		cleanup()
-		return err
-	}
-	if err := temporary.Chmod(mode); err != nil {
-		cleanup()
-		return err
-	}
-	// Flush before the rename so a crash cannot leave the target pointing at
-	// an empty or partially written file.
-	if err := temporary.Sync(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		_ = os.Remove(temporaryPath)
+	defer os.Remove(temporaryPath)
+	if err := flushVaultTempFile(temporary, content, mode); err != nil {
 		return err
 	}
 	if err := os.Rename(temporaryPath, path); err != nil {
-		_ = os.Remove(temporaryPath)
 		return err
 	}
 	// Best effort directory fsync: the rename itself is atomic, this only
@@ -507,6 +488,23 @@ func writeFileIfChanged(path string, content []byte, mode os.FileMode) error {
 		_ = directory.Close()
 	}
 	return nil
+}
+
+func flushVaultTempFile(file *os.File, content []byte, mode os.FileMode) error {
+	if _, err := file.Write(content); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Chmod(mode); err != nil {
+		_ = file.Close()
+		return err
+	}
+	// Flush before publishing the file so a crash cannot expose partial data.
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 // commitVault initializes a local (never remote) Git repository when needed and

@@ -278,7 +278,7 @@ test("main.ts wires the shortcut, dialog semantics, IME guard and routing", asyn
   assert.match(main, /await openTask\(item\.target\)/);
   assert.match(main, /state\.selectedProject = project;/);
   assert.match(main, /switchView\(view\)/);
-  assert.match(main, /await openTaskCreateDialogFromPalette\(\)/);
+  assert.match(main, /await openTaskCreateDialog\(\)/);
   // The approvals tab is gone (task-813): "Open approvals" and the workbench
   // page entry mean handle what is pending (the overview's "for you"); the
   // approval history entry opens the records tab on that group.
