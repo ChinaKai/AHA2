@@ -21,7 +21,7 @@ type petMCPGroup struct {
 	actions     []petMCPAction
 }
 
-// The action table only selects a legacy handler. In particular, it does not
+// The action table only selects a handler. In particular, it does not
 // carry permissions or rewrite operation input, so those checks remain in the
 // same path for both names. The MCP discovery schema is derived from that table.
 var petMCPGroups = []petMCPGroup{
@@ -35,8 +35,9 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_knowledge_read", "List knowledge metadata or read one entry.", []petMCPAction{
 		{"list", "aha_list_knowledge"}, {"get", "aha_knowledge_detail"},
 	}},
-	{"aha_knowledge_write", "Submit project/global knowledge for review or request owner approval to delete an entry.", []petMCPAction{
+	{"aha_knowledge_write", "Propose changes, request deletion, move to a topic, or archive.", []petMCPAction{
 		{"submit", "aha_submit_knowledge"}, {"request_delete", "aha_delete_knowledge"},
+		{"move", petKnowledgeMove}, {"archive", petKnowledgeArchive},
 	}},
 	{"aha_skill_read", "List Skills or read one Skill, optionally including its files.", []petMCPAction{
 		{"list", "aha_list_skills"}, {"get", "aha_skill_detail"},
@@ -134,6 +135,31 @@ var petMCPGroups = []petMCPGroup{
 	}},
 }
 
+const (
+	petKnowledgeMove    = "knowledge_move"
+	petKnowledgeArchive = "knowledge_archive"
+)
+
+// These handlers have no standalone MCP name or legacy alias.
+var petMCPGroupedInputs = map[string]map[string]any{
+	petKnowledgeMove: {
+		"required": []string{"knowledge_id", "parent_id"},
+		"properties": map[string]any{
+			"knowledge_id": map[string]any{"type": "string"},
+			"parent_id":    map[string]any{"type": "string", "description": "Same-library topic index ID."},
+			"slug":         map[string]any{"type": "string"},
+			"reason":       map[string]any{"type": "string"},
+		},
+	},
+	petKnowledgeArchive: {
+		"required": []string{"knowledge_id", "reason"},
+		"properties": map[string]any{
+			"knowledge_id": map[string]any{"type": "string"},
+			"reason":       map[string]any{"type": "string"},
+		},
+	},
+}
+
 func advertisedPetMCPTools() []gateway.ChatTool {
 	legacy := allPetMCPTools()
 	byName := make(map[string]gateway.ChatTool, len(legacy))
@@ -165,6 +191,9 @@ func (group petMCPGroup) schema(legacy map[string]gateway.ChatTool) gateway.Chat
 	for _, action := range group.actions {
 		actions = append(actions, action.action)
 		schema := legacy[action.tool].Parameters
+		if schema == nil {
+			schema = petMCPGroupedInputs[action.tool]
+		}
 		if required, _ := schema["required"].([]string); len(required) > 0 {
 			requirements = append(requirements, action.action+"("+strings.Join(required, ",")+")")
 		}
@@ -197,6 +226,9 @@ func (group petMCPGroup) schema(legacy map[string]gateway.ChatTool) gateway.Chat
 func resolvePetMCPCall(name string, args json.RawMessage) (string, json.RawMessage, error) {
 	group := petMCPGroupNamed(name)
 	if group == nil {
+		if _, groupedOnly := petMCPGroupedInputs[name]; groupedOnly {
+			return "", nil, fmt.Errorf("unknown pet MCP tool %q", name)
+		}
 		return name, args, nil
 	}
 	var input struct {

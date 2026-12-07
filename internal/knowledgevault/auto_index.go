@@ -15,25 +15,33 @@ import (
 // the same and no extra native dependency ships with the control plane.
 const AutoIndexInterval = 3 * time.Second
 
-// autoIndexFingerprint summarizes every Markdown file and directory the index
-// reads. File sizes and mtimes are enough to notice an editor save; directory
-// entries are included so creating an empty folder (which gets a generated
-// index.md) still triggers a rebuild. Content hashes would reread the whole
-// vault every tick.
-func autoIndexFingerprint(vaultPath string) (string, error) {
-	var builder strings.Builder
+type autoIndexStamp struct {
+	modified int64
+	size     int64
+	dir      bool
+}
+
+// autoIndexSnapshot records metadata for Markdown and the directories that
+// may need navigation backfill. A poll reads file bytes only to check whether
+// a changed path still contains a known, already-projected local write.
+func autoIndexSnapshot(vaultPath string) (map[string]autoIndexStamp, error) {
+	snapshot := map[string]autoIndexStamp{}
 	err := filepath.WalkDir(vaultPath, func(filePath string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
+		relative, err := filepath.Rel(vaultPath, filePath)
+		if err != nil || relative == "." {
+			return nil
+		}
+		relative = filepath.ToSlash(relative)
 		if entry.IsDir() {
 			name := strings.ToLower(entry.Name())
 			if strings.HasPrefix(name, ".") || skippedDirectoryNames[name] {
 				return filepath.SkipDir
 			}
-			if relative, err := filepath.Rel(vaultPath, filePath); err == nil && relative != "." {
-				builder.WriteString(filepath.ToSlash(relative))
-				builder.WriteString("|dir\n")
+			if name != "inbox" { // Inbox never needs a backfilled page.
+				snapshot[relative] = autoIndexStamp{dir: true}
 			}
 			return nil
 		}
@@ -43,23 +51,53 @@ func autoIndexFingerprint(vaultPath string) (string, error) {
 		if !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
 			return nil
 		}
-		relative, err := filepath.Rel(vaultPath, filePath)
-		if err != nil || relative == readmeFileName {
+		if relative == readmeFileName {
 			return nil
 		}
 		info, infoErr := entry.Info()
 		if infoErr != nil {
 			return nil
 		}
-		builder.WriteString(filepath.ToSlash(relative))
-		builder.WriteByte('|')
-		builder.WriteString(fmt.Sprintf("%d|%d\n", info.Size(), info.ModTime().UnixNano()))
+		snapshot[relative] = autoIndexStamp{modified: info.ModTime().UnixNano(), size: info.Size()}
 		return nil
 	})
-	if err != nil {
-		return "", err
+	return snapshot, err
+}
+
+// Caller holds m.mu so the comparison sees a consistent local write boundary.
+func (m *Manager) autoIndexExternalChange(before, after map[string]autoIndexStamp) bool {
+	for relative, previous := range before {
+		if _, exists := after[relative]; !exists {
+			if expected, local := m.autoIndexedPaths[relative]; !local || expected != "" {
+				return true
+			}
+		} else if previous != after[relative] && !m.matchesIndexedPath(relative, after[relative]) {
+			return true
+		}
 	}
-	return hashBytes([]byte(builder.String())), nil
+	for relative, current := range after {
+		if _, exists := before[relative]; !exists && !m.matchesIndexedPath(relative, current) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) matchesIndexedPath(relative string, stamp autoIndexStamp) bool {
+	expected, local := m.autoIndexedPaths[relative]
+	if !local {
+		return false
+	}
+	if stamp.dir {
+		return expected == "directory"
+	}
+	root, err := os.OpenRoot(m.config.VaultPath)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	raw, _, err := (&documentChanges{root: root}).read(relative)
+	return err == nil && expected == hashBytes(raw)
 }
 
 // StartAutoIndex begins the single-writer auto-index loop. It is idempotent
@@ -80,7 +118,10 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 	m.autoMu.Unlock()
 	// Establish the baseline before returning so a caller that edits the vault
 	// immediately after StartAutoIndex still produces a change tick.
-	baseline, _ := autoIndexFingerprint(m.config.VaultPath)
+	m.mu.Lock()
+	baseline, _ := autoIndexSnapshot(m.config.VaultPath)
+	m.autoIndexedPaths = map[string]string{}
+	m.mu.Unlock()
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -90,16 +131,31 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 				return
 			case <-ticker.C:
 			}
-			fingerprint, err := autoIndexFingerprint(m.config.VaultPath)
+			m.mu.RLock()
+			generation := m.autoIndexGeneration
+			m.mu.RUnlock()
+			snapshot, err := autoIndexSnapshot(m.config.VaultPath)
+			if runCtx.Err() != nil {
+				return
+			}
 			if err != nil {
 				m.recordAutoIndexError(fmt.Errorf("scan vault: %w", err))
 				continue
 			}
-			if fingerprint == baseline {
+			m.mu.Lock()
+			if generation != m.autoIndexGeneration {
+				// The scan may have seen a move partway through its local
+				// filesystem transaction. Compare again on the next tick.
+				m.mu.Unlock()
 				continue
 			}
-			baseline = fingerprint
-			m.enqueueAutoIndex(runCtx)
+			external := m.autoIndexExternalChange(baseline, snapshot)
+			baseline = snapshot
+			clear(m.autoIndexedPaths)
+			m.mu.Unlock()
+			if external {
+				m.enqueueAutoIndex(runCtx)
+			}
 		}
 	}()
 }

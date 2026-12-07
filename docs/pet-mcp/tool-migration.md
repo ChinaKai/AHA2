@@ -26,6 +26,19 @@ respective approval behavior.
 `upsert_task` explicitly selects the existing Task binding operation, which
 finds by binding ID or account and then creates or updates within that Task.
 
+For an active vault document, `aha_knowledge_write` action `move` takes
+`knowledge_id`, a same-library topic index `parent_id`, and optional `slug`
+and `reason`. Action `archive` takes `knowledge_id` and `reason` and keeps the
+original text under `archive/`. Both return the new vault-relative `path` and
+require live `manage_knowledge` permission and a writable pet Main Turn.
+
+Ordinary project Tasks use `aha2_knowledge.knowledge_submit` or
+`POST /api/v1/agent/knowledge/entries` with `mode: "move"` or
+`mode: "archive"` and an `entry_id`. A move also takes a topic index
+`parent_id` and an optional `slug`. Both require a writable Main Turn. Move
+starts in the current project's inbox, and archive accepts active documents
+from that project.
+
 | Old tool | Current tool | Action or result field |
 |---|---|---|
 | `aha_ack_knowledge_sync_notification` | `aha_knowledge_sync` | `acknowledge` |

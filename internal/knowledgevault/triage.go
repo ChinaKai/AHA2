@@ -30,6 +30,33 @@ const (
 func (m *Manager) TriageDocument(ctx context.Context, id, relative string, action TriageAction) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.triageDocumentLocked(ctx, id, relative, action)
+}
+
+// ArchiveDocument resolves the current path for an Agent write. A project
+// binding, when supplied, is checked under the same lock as the mutation.
+func (m *Manager) ArchiveDocument(ctx context.Context, id, projectID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.writePreconditionsLocked(); err != nil {
+		return "", err
+	}
+	entry, err := m.reader.entryByID(ctx, strings.TrimSpace(id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", writeError(WriteErrorNotFound, "the selected knowledge document could not be found")
+	}
+	if err != nil {
+		return "", err
+	}
+	if projectID != "" {
+		if err := validateProjectDocument(entry, projectID, m.reader.Manifest().Projects[projectID]); err != nil {
+			return "", err
+		}
+	}
+	return m.triageDocumentLocked(ctx, entry.ID, entry.Path, TriageArchive)
+}
+
+func (m *Manager) triageDocumentLocked(ctx context.Context, id, relative string, action TriageAction) (string, error) {
 	if !m.enabled || m.reader == nil {
 		return "", ErrDisabled
 	}
@@ -62,37 +89,17 @@ func (m *Manager) TriageDocument(ctx context.Context, id, relative string, actio
 		return "", err
 	}
 	defer root.Close()
+	files := &documentChanges{root: root}
 	name := filepath.FromSlash(relative)
-	if err := checkTriageDirectories(root, filepath.Dir(name), false); err != nil {
-		return "", err
-	}
-	info, err := root.Lstat(name)
-	if os.IsNotExist(err) {
-		return "", writeError(WriteErrorNotFound, "the selected document file is missing")
-	}
+	raw, mode, err := readTriageFile(root, entry)
 	if err != nil {
 		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", writeError(WriteErrorValidation, "the selected document must be a regular file")
-	}
-	raw, err := root.ReadFile(name)
-	if err != nil {
-		return "", err
-	}
-	if entry.ContentHash != hashBytes(raw) {
-		return "", writeError(WriteErrorRevisionConflict, "the document changed on disk; reload it before trying again")
-	}
-
-	if ParseDocument(string(raw)).Warning != "" {
-		return "", writeError(WriteErrorValidation, "the document has invalid frontmatter")
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
 	target := relative
-	var restore func() error
 	switch action {
 	case TriageVerify:
 		if entry.Status == StatusVerified {
@@ -102,40 +109,41 @@ func (m *Manager) TriageDocument(ctx context.Context, id, relative string, actio
 		if err != nil {
 			return "", err
 		}
-		if err := writeTriageFile(root, name, updated, info.Mode().Perm()); err != nil {
+		if err := files.write(relative, updated, raw, mode, true); err != nil {
 			return "", err
 		}
-		restore = func() error { return writeTriageFile(root, name, raw, info.Mode().Perm()) }
 	case TriageArchive:
-		archived, err := archiveDocument(root, entry)
+		archived, err := archiveDocument(files, entry)
 		if err != nil {
-			return "", err
+			return "", errors.Join(err, files.rollback())
 		}
 		target = archived
-		restore = func() error { return moveTriageFile(root, filepath.FromSlash(archived), name) }
+		files.undo = append(files.undo, func() error { return moveTriageFile(root, filepath.FromSlash(archived), name) })
 	}
 
-	if err := m.rebuildAfterTriageLocked(ctx); err != nil {
-		if restoreErr := restore(); restoreErr != nil {
-			return "", errors.Join(err, fmt.Errorf("restore knowledge document: %w", restoreErr))
-		}
-		// Repair the derived index even when the request has been cancelled.
-		m.enabled = true
-		_, restoreErr := m.rebuildLocked(context.Background())
-		return "", errors.Join(err, restoreErr)
+	if err := m.indexDocumentChangeLocked(ctx, files, relative, target); err != nil {
+		return "", errors.Join(err, files.rollback())
 	}
 	m.requestAutoCommit()
 	return target, nil
 }
 
-func (m *Manager) rebuildAfterTriageLocked(ctx context.Context) error {
-	if m.writeHook != nil {
-		if err := m.writeHook(); err != nil {
-			return fmt.Errorf("knowledge triage write hook: %w", err)
-		}
+func readTriageFile(root *os.Root, entry IndexEntry) ([]byte, os.FileMode, error) {
+	raw, mode, err := (&documentChanges{root: root}).read(entry.Path)
+	if os.IsNotExist(err) {
+		return nil, 0, writeError(WriteErrorNotFound, "the selected document file is missing")
 	}
-	_, err := m.rebuildLocked(ctx)
-	return err
+	if err != nil {
+		return nil, 0, err
+	}
+	if entry.ContentHash != hashBytes(raw) {
+		return nil, 0, writeError(WriteErrorRevisionConflict, "the document changed on disk; reload it before trying again")
+	}
+
+	if ParseDocument(string(raw)).Warning != "" {
+		return nil, 0, writeError(WriteErrorValidation, "the document has invalid frontmatter")
+	}
+	return raw, mode, nil
 }
 
 func setVerifiedFrontmatter(raw []byte, now time.Time) ([]byte, error) {
@@ -183,20 +191,24 @@ func updateTriageFrontmatter(raw []byte, updates ...triageField) ([]byte, error)
 }
 
 func setTriageField(fields *yaml.Node, update triageField) {
-	value := &yaml.Node{Kind: yaml.ScalarNode, Tag: update.tag, Value: update.value}
+	value := yaml.Node{Kind: yaml.ScalarNode, Tag: update.tag, Value: update.value}
+	found := false
 	for i := 0; i < len(fields.Content); i += 2 {
-		if fields.Content[i].Value != update.key {
+		if !strings.EqualFold(strings.TrimSpace(fields.Content[i].Value), update.key) {
 			continue
 		}
+		found = true
 		field := fields.Content[i+1]
 		if field.Anchor != "" {
 			preserveTriageAnchor(fields, field)
 		}
-		value.HeadComment, value.LineComment, value.FootComment = field.HeadComment, field.LineComment, field.FootComment
-		fields.Content[i+1] = value
-		return
+		replacement := value
+		replacement.HeadComment, replacement.LineComment, replacement.FootComment = field.HeadComment, field.LineComment, field.FootComment
+		fields.Content[i+1] = &replacement
 	}
-	fields.Content = append(fields.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: update.key}, value)
+	if !found {
+		fields.Content = append(fields.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: update.key}, &value)
+	}
 }
 
 // If another field refers to the old value, define its anchor at the first
@@ -214,9 +226,9 @@ func preserveTriageAnchor(node, old *yaml.Node) bool {
 	return false
 }
 
-func writeTriageFile(root *os.Root, name string, raw []byte, mode os.FileMode) error {
+func writeTriageFile(root *os.Root, name string, raw []byte, mode os.FileMode, replace bool) error {
 	dir := filepath.Dir(name)
-	if err := checkTriageDirectories(root, dir, false); err != nil {
+	if err := checkTriageDirectories(root, dir); err != nil {
 		return err
 	}
 	temp := filepath.Join(dir, ".triage-"+rand.Text()+".tmp")
@@ -228,7 +240,11 @@ func writeTriageFile(root *os.Root, name string, raw []byte, mode os.FileMode) e
 	if err := flushVaultTempFile(file, raw, mode); err != nil {
 		return err
 	}
-	if err := root.Rename(temp, name); err != nil {
+	install := root.Link
+	if replace {
+		install = root.Rename
+	}
+	if err := install(temp, name); err != nil {
 		return err
 	}
 	if directory, err := root.Open(dir); err == nil {
@@ -240,7 +256,7 @@ func writeTriageFile(root *os.Root, name string, raw []byte, mode os.FileMode) e
 
 // Lstat each component to reject symlinks even when they point inside the
 // vault. os.Root also confines operations if a path is swapped concurrently.
-func checkTriageDirectories(root *os.Root, dir string, create bool) error {
+func checkTriageDirectories(root *os.Root, dir string) error {
 	if dir == "." {
 		return nil
 	}
@@ -249,13 +265,7 @@ func checkTriageDirectories(root *os.Root, dir string, create bool) error {
 		current = filepath.Join(current, part)
 		info, err := root.Lstat(current)
 		if os.IsNotExist(err) {
-			if !create {
-				return writeError(WriteErrorNotFound, "the selected document directory is missing")
-			}
-			if err := root.Mkdir(current, 0o755); err != nil && !os.IsExist(err) {
-				return err
-			}
-			info, err = root.Lstat(current)
+			return writeError(WriteErrorNotFound, "the selected document directory is missing")
 		}
 		if err != nil {
 			return err
@@ -267,9 +277,9 @@ func checkTriageDirectories(root *os.Root, dir string, create bool) error {
 	return nil
 }
 
-func archiveDocument(root *os.Root, entry IndexEntry) (string, error) {
+func archiveDocument(files *documentChanges, entry IndexEntry) (string, error) {
 	target := path.Join("archive", entry.Path)
-	if err := checkTriageDirectories(root, filepath.FromSlash(path.Dir(target)), true); err != nil {
+	if err := files.mkdir(path.Dir(target)); err != nil {
 		return "", err
 	}
 	archiveRoot := path.Join("archive", prefixFromPath(entry.Path))
@@ -277,7 +287,7 @@ func archiveDocument(root *os.Root, entry IndexEntry) (string, error) {
 	if strings.HasPrefix(entry.Path, "projects/") {
 		projectID = entry.ProjectID
 	}
-	if err := ensureDocumentArchiveIndex(root, archiveRoot, projectID); err != nil {
+	if err := ensureDocumentArchiveIndex(files, archiveRoot, projectID); err != nil {
 		return "", err
 	}
 	ext := path.Ext(target)
@@ -286,7 +296,7 @@ func archiveDocument(root *os.Root, entry IndexEntry) (string, error) {
 		if attempt > 1 {
 			candidate = fmt.Sprintf("%s-%d%s", strings.TrimSuffix(target, ext), attempt, ext)
 		}
-		err := moveTriageFile(root, filepath.FromSlash(entry.Path), filepath.FromSlash(candidate))
+		err := moveTriageFile(files.root, filepath.FromSlash(entry.Path), filepath.FromSlash(candidate))
 		if os.IsExist(err) {
 			continue
 		}
@@ -300,9 +310,9 @@ func archiveDocument(root *os.Root, entry IndexEntry) (string, error) {
 
 // Bind the archive directory on disk so archived files keep their ownership
 // even after the active project is deleted or changes its vault slug.
-func ensureDocumentArchiveIndex(root *os.Root, archiveRoot, projectID string) error {
-	name := filepath.FromSlash(path.Join(archiveRoot, "index.md"))
-	info, err := root.Lstat(name)
+func ensureDocumentArchiveIndex(files *documentChanges, archiveRoot, projectID string) error {
+	relative := path.Join(archiveRoot, "index.md")
+	raw, mode, err := files.read(relative)
 	if os.IsNotExist(err) {
 		content, err := renderDocument(Frontmatter{
 			Title: humanizeSegment(path.Base(archiveRoot)), Scope: "archive", ProjectID: projectID,
@@ -311,22 +321,8 @@ func ensureDocumentArchiveIndex(root *os.Root, archiveRoot, projectID string) er
 		if err != nil {
 			return err
 		}
-		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			return err
-		}
-		if err := flushVaultTempFile(file, []byte(content), 0o644); err != nil {
-			return errors.Join(err, root.Remove(name))
-		}
-		return nil
+		return files.write(relative, []byte(content), nil, 0o644, false)
 	}
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return writeError(WriteErrorValidation, "the archive index must be a regular file")
-	}
-	raw, err := root.ReadFile(name)
 	if err != nil {
 		return err
 	}
@@ -349,7 +345,7 @@ func ensureDocumentArchiveIndex(root *os.Root, archiveRoot, projectID string) er
 		if err != nil {
 			return err
 		}
-		return writeTriageFile(root, name, updated, info.Mode().Perm())
+		return files.write(relative, updated, raw, mode, true)
 	}
 	if projectID != "" && meta.ProjectID == projectID {
 		return nil

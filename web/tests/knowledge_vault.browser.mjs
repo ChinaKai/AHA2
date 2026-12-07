@@ -336,7 +336,7 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     const project = url.searchParams.get("project") || "";
     const includeUnchanged = url.searchParams.get("include_unchanged") === "true";
     window.__vaultRecentRequests.push(includeUnchanged ? "all+unchanged" : (project || "all"));
-    if (failureParams.has("holdRecent")) await new Promise(resolve => { window.__releaseVaultRecent = resolve; });
+    if (failureParams.has("holdRecent") || window.__holdTriageRecent) await new Promise(resolve => { window.__releaseVaultRecent = resolve; });
     await delay("recent", project || "all");
     if (window.__vaultRecentFail) return json({ok: false, error: "recent_unavailable", message: "最近更新加载失败"}, 500);
     const items = project ? RECENT : [...RECENT, ...GLOBAL_RECENT, ...UNKNOWN_RECENT, ...(includeUnchanged ? UNCHANGED_RECENT : [])];
@@ -1291,6 +1291,7 @@ try {
   await projectCard.locator("[data-kv-skill-view]").click();
   await manifest.getByText("找不到 SKILL.md。").waitFor();
   await page.keyboard.press("Escape");
+  await manifest.waitFor({state: "hidden"});
   assert.equal(await page.locator(".kv-skill-card").getByText(/开启后/).count(), 0);
 
   // The skill card copy button also keeps focus while its notice appears and
@@ -2091,6 +2092,7 @@ try {
   };
   const revisionDraft = await projectDraft("开修订任务", "projects/p1/guides/build.md", /核查.*构建指南/);
   assert.match(revisionDraft, /doc-1.*过时 \(stale\)/);
+  assert.match(revisionDraft, /knowledge_submit.*revise.*archive/);
 
   await triagePage.evaluate(() => { window.__holdTriage = true; });
   await drawer.getByRole("button", {name: "仍有效"}).click();
@@ -2118,7 +2120,9 @@ try {
   await activityTab("inbox").click();
   const filingDraft = await projectDraft("开整理任务", "projects/p1/inbox/idea.md", /整理.*Demo/);
   assert.match(filingDraft, /新想法.*inbox-1/);
+  assert.match(filingDraft, /knowledge_submit.*move.*archive/);
   const globalDraft = await petDraft("交给宠物整理", /全局想法.*g-inbox.*global\/inbox\/idea.md/);
+  assert.match(globalDraft, /aha_knowledge_read.*aha_knowledge_write.*move.*archive/);
   assert.match(globalDraft, /共 32 条，下面列出前 30 条。其余请查看 global\/inbox\//);
   assert.equal(globalDraft.split("\n").filter(line => line.startsWith("- ") && line.includes("global/inbox/")).length, 30);
   assert.doesNotMatch(globalDraft, /extra-inbox-(30|31)/);
@@ -2148,6 +2152,7 @@ try {
   await triagePage.evaluate(() => {
     window.__failTriage = false;
     window.__vaultRecentFail = true;
+    window.__holdTriageRecent = true;
   });
   await archive.click();
   await drawer.waitFor({state: "hidden"});
@@ -2155,6 +2160,15 @@ try {
   assert.equal(await activityTab("inbox").getAttribute("aria-selected"), "true");
   assert.ok(await requestCount(triagePage, "Tree") > treeBeforeArchive);
   assert.equal(await triagePage.locator("[data-kv-activity] .kv-count").textContent(), "33");
+  await triagePage.waitForFunction(() => typeof window.__releaseVaultRecent === "function");
+  await activityTab("pending").click();
+  await openPending("g-doc");
+  assert.equal(await drawer.getByRole("button", {name: "仍有效"}).isEnabled(), true);
+  await drawer.locator("[data-kv-preview-close]").click();
+  await triagePage.evaluate(() => {
+    window.__holdTriageRecent = false;
+    window.__releaseVaultRecent();
+  });
   await activityTab("recent").click();
   await triagePage.locator(".kv-activity .kv-state-error").getByText(/最近更新加载失败/).waitFor();
   await activityTab("pending").click();

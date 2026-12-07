@@ -51,7 +51,14 @@ func TestPetMCPGroupsKeepEveryAliasAndSchemaField(t *testing.T) {
 		seen := map[string]bool{}
 		for _, action := range group.actions {
 			t.Run(group.name+"/"+action.action, func(t *testing.T) {
-				if seen[action.action] || moved[action.tool] || legacy[action.tool].Name == "" {
+				original := legacy[action.tool].Parameters
+				if original == nil {
+					original = petMCPGroupedInputs[action.tool]
+					if direct, _, err := resolvePetMCPCall(action.tool, json.RawMessage(`{}`)); err == nil || direct != "" {
+						t.Fatalf("grouped-only handler is callable directly: %s", action.tool)
+					}
+				}
+				if seen[action.action] || moved[action.tool] || original == nil {
 					t.Fatalf("duplicate action, duplicate target or unknown handler: %#v", action)
 				}
 				seen[action.action] = true
@@ -59,7 +66,6 @@ func TestPetMCPGroupsKeepEveryAliasAndSchemaField(t *testing.T) {
 				if !slices.Contains(actions, action.action) {
 					t.Fatal("action is missing from the enum")
 				}
-				original := legacy[action.tool].Parameters
 				if required, _ := original["required"].([]string); len(required) != 0 {
 					hint := action.action + "(" + strings.Join(required, ",") + ")"
 					if !strings.Contains(tool.Description, hint) {
@@ -134,6 +140,9 @@ func TestPetMCPGroupsRespectLivePermissionsAndApprovalKinds(t *testing.T) {
 	permissions(false, false, false)
 	for _, group := range petMCPGroups {
 		for _, action := range group.actions {
+			if _, groupedOnly := petMCPGroupedInputs[action.tool]; groupedOnly {
+				continue // The grouped-only Turn and live permission checks have their own regression test.
+			}
 			if petToolAllowed(domain.OwnerAssistant{}, action.tool) {
 				continue
 			}

@@ -32,11 +32,12 @@ const maxSkillPackageFileSize = 2 << 20
 // writes the vault and only writes the index to apply schema migrations before
 // the read-only connection is opened.
 type Reader struct {
-	config     Config
-	manifest   Manifest
-	index      *Index
-	vaultReady bool
-	indexReady bool
+	config        Config
+	manifest      Manifest
+	index         *Index
+	vaultReady    bool
+	indexReady    bool
+	recentHistory *recentHistoryCache
 }
 
 // OpenReader opens the existing vault and index if both are present. A missing
@@ -47,7 +48,7 @@ func OpenReader(ctx context.Context, config Config) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader := &Reader{config: normalized}
+	reader := &Reader{config: normalized, recentHistory: &recentHistoryCache{}}
 	if info, statErr := os.Stat(normalized.VaultPath); statErr == nil && info.IsDir() {
 		reader.vaultReady = true
 		manifest, manifestErr := ReadManifest(normalized.VaultPath)
@@ -854,6 +855,11 @@ func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, pr
 	}
 	rows := make([]recentRow, 0, len(entries))
 	candidates := make([]recentCandidate, 0, len(entries))
+	root, err := os.OpenRoot(r.config.VaultPath)
+	if err != nil {
+		return result
+	}
+	defer root.Close()
 	for _, entry := range entries {
 		if isReservedVaultPath(entry.Path) {
 			continue
@@ -864,14 +870,14 @@ func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, pr
 		if err := ValidateRelativePath(entry.Path); err != nil {
 			continue
 		}
-		absolute := filepath.Join(r.config.VaultPath, filepath.FromSlash(entry.Path))
-		if !IsInsideRoot(r.config.VaultPath, absolute) {
+		info, statErr := root.Stat(filepath.FromSlash(entry.Path))
+		if statErr != nil && !os.IsNotExist(statErr) || statErr == nil && !info.Mode().IsRegular() {
 			continue
 		}
 		libraryID, libraryName := r.libraryForEntry(entry)
 		modified := entry.Updated
 		candidate := recentCandidate{path: entry.Path, updatedAt: parseRecentTime(entry.Updated)}
-		if info, statErr := os.Stat(absolute); statErr == nil {
+		if statErr == nil {
 			candidate.exists = true
 			candidate.modifiedAt = info.ModTime()
 			modified = info.ModTime().UTC().Format(time.RFC3339Nano)

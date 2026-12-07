@@ -379,6 +379,9 @@ func (s *Server) submitAgentKnowledgeEntry(writer http.ResponseWriter, request *
 		"source": result.Source, "mode": payload.Mode,
 	})
 	body := map[string]any{"ok": true, "source": result.Source}
+	if result.Path != "" {
+		body["path"] = result.Path
+	}
 	if result.Entry != nil {
 		body["entry"] = result.Entry
 	}
@@ -447,6 +450,8 @@ func writeAgentKnowledgeWriteError(writer http.ResponseWriter, err error) {
 		}
 	}
 	switch {
+	case errors.Is(err, app.ErrAgentReadOnly):
+		writeError(writer, http.StatusForbidden, app.ErrCodeTaskReadOnly)
 	case errors.Is(err, knowledgevault.ErrDisabled), errors.Is(err, knowledgevault.ErrVaultNotInitialized):
 		writeJSON(writer, http.StatusConflict, map[string]any{
 			"ok": false, "error": "knowledge_vault_unavailable", "message": err.Error(),

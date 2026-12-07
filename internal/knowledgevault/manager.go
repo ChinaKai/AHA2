@@ -38,8 +38,12 @@ type Manager struct {
 	// DefaultWriteBudget. It is a field so tests can shrink the budget.
 	writeBudget int
 	// writeHook is a test seam called after the file write and before the
-	// index rebuild. Production leaves it nil.
+	// index update. Production leaves it nil.
 	writeHook func() error
+	// The poller discards scans that cross a local write and ignores paths
+	// whose current contents already match that write. Both use mu.
+	autoIndexGeneration uint64
+	autoIndexedPaths    map[string]string
 	// autoMu guards the single-writer auto-index loop and its health snapshot.
 	// It is separate from mu so Status never waits behind a long rebuild.
 	autoMu     sync.Mutex
@@ -239,7 +243,7 @@ func (m *Manager) Recent(ctx context.Context, projectID string, limit int, inclu
 	var snapshot Reader
 	var entries []IndexEntry
 	err := m.WithReader(func(reader *Reader) error {
-		snapshot = Reader{config: reader.config, manifest: reader.manifest, indexReady: reader.indexReady}
+		snapshot = Reader{config: reader.config, manifest: reader.manifest, indexReady: reader.indexReady, recentHistory: reader.recentHistory}
 		var err error
 		entries, err = reader.recentEntries(ctx)
 		return err
@@ -515,6 +519,7 @@ func (m *Manager) Close() error {
 	m.stopAutoIndex()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.autoIndexedPaths = nil
 	reader := m.reader
 	m.reader = nil
 	m.enabled = false

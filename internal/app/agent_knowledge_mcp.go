@@ -305,6 +305,8 @@ func (s *Service) AgentKnowledgeMCPSkillGet(ctx context.Context, claims agentapi
 // by the Turn capability. Global writes and review/delete actions are not
 // exposed here.
 type AgentKnowledgeMCPSubmitInput struct {
+	ParentID     string `json:"parent_id"`
+	Slug         string `json:"slug"`
 	Mode         string `json:"mode"`
 	Scope        string `json:"scope"`
 	EntryID      string `json:"entry_id"`
@@ -340,6 +342,7 @@ type AgentKnowledgeMCPWriteResult struct {
 	Entry      *AgentKnowledgeMCPWrittenEntry `json:"entry,omitempty"`
 	Knowledge  []domain.KnowledgeEntry        `json:"knowledge,omitempty"`
 	Proposals  []domain.KnowledgeProposal     `json:"proposals,omitempty"`
+	Path       string                         `json:"path,omitempty"`
 }
 
 func (s *Service) SubmitAgentKnowledgeMCPEntry(ctx context.Context, claims agentapi.Claims, input AgentKnowledgeMCPSubmitInput) (AgentKnowledgeMCPWriteResult, error) {
@@ -348,6 +351,12 @@ func (s *Service) SubmitAgentKnowledgeMCPEntry(ctx context.Context, claims agent
 		return AgentKnowledgeMCPWriteResult{}, err
 	}
 	mode := strings.ToLower(strings.TrimSpace(input.Mode))
+	if mode == "move" || mode == "archive" {
+		result, err := s.triageAgentProjectKnowledge(ctx, call, mode, AgentKnowledgeEntryInput{
+			Scope: input.Scope, EntryID: input.EntryID, ParentID: input.ParentID, Slug: input.Slug,
+		})
+		return AgentKnowledgeMCPWriteResult{Source: result.Source, Path: result.Path}, err
+	}
 	if mode == "" {
 		mode = knowledgevault.WriteModeCreate
 	}

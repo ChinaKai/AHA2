@@ -419,25 +419,10 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 	}
 	for _, record := range records {
 		entry := record.entry
-		frontmatterJSON := record.entry.Frontmatter
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO entries(id,path,scope,project_id,slug,parent_id,type,legacy_type,title,body,status,summary,revision,tags,
-				sort_order,is_index,archive,created,updated,source_task,source_turn,confidence,trust,prefix,content_hash,warning,frontmatter_json)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			entry.ID, entry.Path, entry.Scope, entry.ProjectID, entry.Slug, entry.ParentID,
-			entry.Type, entry.LegacyType, entry.Title, entry.Body, entry.Status, entry.Summary, entry.Revision, strings.Join(entry.Tags, ","),
-			entry.SortOrder, boolInt(entry.IsIndex), boolInt(entry.Archive), entry.Created, entry.Updated,
-			entry.SourceTask, entry.SourceTurn, entry.Confidence, entry.Trust, entry.Prefix, entry.ContentHash,
-			strings.Join(record.warnings, "; "), frontmatterJSON,
-		); err != nil {
+		if err := insertScannedEntry(ctx, tx, record); err != nil {
 			return report, err
 		}
-		for _, tag := range entry.Tags {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags(entry_id,tag) VALUES(?,?)`, entry.ID, tag); err != nil {
-				return report, err
-			}
-			report.Tags++
-		}
+		report.Tags += len(entry.Tags)
 		for _, target := range record.links {
 			targetPath := resolveLinkTarget(target, byPath)
 			if _, err := tx.ExecContext(ctx, `INSERT INTO links(source_id,target,target_path,kind) VALUES(?,?,?,?)`, entry.ID, target, targetPath, "wikilink"); err != nil {
@@ -445,11 +430,7 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 			}
 			report.Links++
 		}
-		if len(record.warnings) > 0 {
-			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO warnings(path,message) VALUES(?,?)`, entry.Path, strings.Join(record.warnings, "; ")); err != nil {
-				return report, err
-			}
-		}
+
 	}
 	for index, warning := range vaultWarnings {
 		pathKey := fmt.Sprintf(".vault-warning-%d", index)
@@ -486,6 +467,33 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 		}
 	}
 	return report, nil
+}
+
+func insertScannedEntry(ctx context.Context, tx *sql.Tx, record *scannedRecord) error {
+	entry := record.entry
+	if _, err := tx.ExecContext(ctx, `
+			INSERT INTO entries(id,path,scope,project_id,slug,parent_id,type,legacy_type,title,body,status,summary,revision,tags,
+				sort_order,is_index,archive,created,updated,source_task,source_turn,confidence,trust,prefix,content_hash,warning,frontmatter_json)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		entry.ID, entry.Path, entry.Scope, entry.ProjectID, entry.Slug, entry.ParentID,
+		entry.Type, entry.LegacyType, entry.Title, entry.Body, entry.Status, entry.Summary, entry.Revision, strings.Join(entry.Tags, ","),
+		entry.SortOrder, boolInt(entry.IsIndex), boolInt(entry.Archive), entry.Created, entry.Updated,
+		entry.SourceTask, entry.SourceTurn, entry.Confidence, entry.Trust, entry.Prefix, entry.ContentHash,
+		strings.Join(record.warnings, "; "), entry.Frontmatter,
+	); err != nil {
+		return err
+	}
+	for _, tag := range entry.Tags {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags(entry_id,tag) VALUES(?,?)`, entry.ID, tag); err != nil {
+			return err
+		}
+	}
+	if len(record.warnings) > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO warnings(path,message) VALUES(?,?)`, entry.Path, strings.Join(record.warnings, "; ")); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func buildScannedRecord(relative, raw string, document Document, reverseProjects, reverseArchives, documentArchives map[string]string) *scannedRecord {

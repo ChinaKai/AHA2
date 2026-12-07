@@ -2,6 +2,7 @@ package knowledgevault
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,7 +34,7 @@ func TestAutoIndexPicksUpExternalFileChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer manager.Close()
-	before, _ := autoIndexFingerprint(config.VaultPath)
+	before, _ := autoIndexSnapshot(config.VaultPath)
 	manager.StartAutoIndex(ctx, 10*time.Millisecond)
 
 	file := filepath.Join(config.VaultPath, "global", "general", "external.md")
@@ -41,9 +42,9 @@ func TestAutoIndexPicksUpExternalFileChanges(t *testing.T) {
 	if err := os.WriteFile(file, []byte(document), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	afterPrint, errPrint := autoIndexFingerprint(config.VaultPath)
-	if errPrint != nil || before == afterPrint {
-		t.Fatalf("fingerprint did not change: before=%q after=%q err=%v", before, afterPrint, errPrint)
+	after, err := autoIndexSnapshot(config.VaultPath)
+	if err != nil || maps.Equal(before, after) {
+		t.Fatalf("snapshot did not change: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -74,19 +75,19 @@ func TestAutoIndexFingerprintDetectsNewEmptyDirectory(t *testing.T) {
 	if _, err := Bootstrap(config, InitOptions{VaultName: "Auto Empty"}); err != nil {
 		t.Fatal(err)
 	}
-	before, err := autoIndexFingerprint(config.VaultPath)
+	before, err := autoIndexSnapshot(config.VaultPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(config.VaultPath, "projects", "new-folder", "empty-child"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	after, err := autoIndexFingerprint(config.VaultPath)
+	after, err := autoIndexSnapshot(config.VaultPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before == after {
-		t.Fatalf("fingerprint did not change for an empty directory: before=%q after=%q", before, after)
+	if maps.Equal(before, after) {
+		t.Fatal("snapshot did not change for an empty directory")
 	}
 }
 
@@ -140,6 +141,58 @@ func TestAutoIndexCreatesPageForNewEmptyDirectory(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("empty directory did not receive an index page automatically: health=%+v", manager.AutoIndexHealth())
+}
+
+func TestIncrementalChangesDoNotTriggerAutoIndexRebuild(t *testing.T) {
+	manager, config, ctx := newWriteTestManager(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	const source = "global/inbox/local.md"
+	const filed = "global/general/local.md"
+	const archived = "archive/" + filed
+	const raw = "---\nid: local-document\nstatus: stale\n---\n# Local note\n"
+	writeVaultTestFile(t, config.VaultPath, source, raw)
+	rebuildWithoutWarnings(t, manager, ctx)
+	manager.StartAutoIndex(ctx, 20*time.Millisecond)
+	reader := manager.reader
+	if _, err := manager.MoveDocument(ctx, "local-document", readMoveID(t, config, "global/general"), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.TriageDocument(ctx, "local-document", filed, TriageVerify); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.TriageDocument(ctx, "local-document", filed, TriageArchive); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		manager.mu.RLock()
+		consumed := len(manager.autoIndexedPaths) == 0
+		sameReader := manager.reader == reader
+		manager.mu.RUnlock()
+		if consumed {
+			health := manager.AutoIndexHealth()
+			if !sameReader || health.Running || !health.LastAt.IsZero() {
+				t.Fatalf("auto-index rebuilt known local writes: %+v", health)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("auto-index never observed the local documents")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	edited := writeTestFile(t, config, archived) + "\nExternal edit after archiving.\n"
+	writeVaultTestFile(t, config.VaultPath, archived, edited)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if entry := triageTestEntry(t, ctx, manager, "local-document"); entry.ContentHash == hashBytes([]byte(edited)) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("auto-index missed an external edit to a previously changed path")
 }
 
 func TestRecoverIndexQuarantinesCorruptIndex(t *testing.T) {

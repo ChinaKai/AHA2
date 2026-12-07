@@ -200,9 +200,11 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.triageRevisePet": ["交给宠物核查", "Ask pet to review"],
   "kv.triageFileTitle": ["整理「{name}」知识库待整理条目", "File knowledge inbox entries for {name}"],
   "kv.triageReviseTitle": ["核查知识库条目「{name}」", "Review knowledge entry “{name}”"],
-  "kv.triageFilePrompt": ["请用 aha2_knowledge MCP 核对「{name}」的待整理条目，归类、合并重复内容，按证据修订或归档。", "Use aha2_knowledge MCP to review {name}’s inbox, classify entries, merge duplicates, and revise or archive with evidence."],
+  "kv.triageFilePrompt": ["请用 aha2_knowledge MCP 核对「{name}」的待整理条目。用 knowledge_submit 的 move 归类到已有主题，archive 归档，revise 修订内容。", "Review {name}’s inbox with aha2_knowledge MCP. In knowledge_submit, use move to file under an existing topic, archive to preserve a copy, and revise to edit content."],
+  "kv.triageFilePetPrompt": ["请用 aha_knowledge_read 核对「{name}」的待整理条目和已有主题。用 aha_knowledge_write 的 move 将条目移到同一知识库的主题目录，用 archive 保留不再需要的原文。合并或修订内容时提交提案。", "Use aha_knowledge_read to review {name}’s inbox and existing topics. Use aha_knowledge_write with move to file entries under a topic in the same library, or archive to preserve documents you no longer need. Submit proposals for merges or revisions."],
   "kv.triageFileMore": ["共 {total} 条，下面列出前 {shown} 条。其余请查看 {paths}。", "{total} entries in total. The first {shown} are listed below. See {paths} for the rest."],
-  "kv.triageRevisePrompt": ["请用 aha2_knowledge MCP 读取这条知识，核对最新代码或其他证据，再根据核查结果修订或归档。", "Read this entry with aha2_knowledge MCP, check the latest code or other evidence, then revise or archive it based on what you find."],
+  "kv.triageRevisePrompt": ["请用 aha2_knowledge MCP 读取这条知识并核对证据，再用 knowledge_submit 的 revise 修订或 archive 归档。", "Read this entry with aha2_knowledge MCP and check the evidence. Use knowledge_submit with revise to edit or archive to file it away."],
+  "kv.triageRevisePetPrompt": ["请用 aha_knowledge_read 查看正文并核对证据，再用 aha_knowledge_write 提交修订提案或归档。", "Read the entry with aha_knowledge_read and check the evidence. Use aha_knowledge_write to propose a revision or archive it."],
   "kv.activityTitle": ["动态与更新", "Activity & updates"],
   "kv.activityPending": ["待修订", "Needs revision"],
   "kv.activityPendingEmpty": ["没有待修订的条目。", "No entries need revision."],
@@ -2032,7 +2034,7 @@ function triageDraftLine(item: {id: string; title: string; path: string; status:
 }
 
 function inboxTriageDraft(group: VaultInboxGroup, projectID?: string): KnowledgeTriageDraft {
-  const head = kt("kv.triageFilePrompt", {name: group.library});
+  const head = kt(projectID ? "kv.triageFilePrompt" : "kv.triageFilePetPrompt", {name: group.library});
   const items = group.items.slice(0, 30);
   const paths = projectID
     ? [...new Set(group.items.map(item => item.path.match(/^.*?\/inbox\//i)?.[0] || "inbox/"))].join(", ")
@@ -2064,7 +2066,7 @@ async function openTriageDraft(groupKey: string, button: HTMLElement): Promise<v
     draft = {
       projectID: projectID || undefined,
       title: kt("kv.triageReviseTitle", {name: doc.title.slice(0, 100)}),
-      request: `${kt("kv.triageRevisePrompt")}\n\n${triageDraftLine(doc)}`,
+      request: `${kt(projectID ? "kv.triageRevisePrompt" : "kv.triageRevisePetPrompt")}\n\n${triageDraftLine(doc)}`,
     };
   }
   button.setAttribute("disabled", "");
@@ -2103,9 +2105,10 @@ async function triageDocument(action: TriageAction): Promise<void> {
     if (previewRequest === ticket) closePreview(false);
     // Keep the current list on screen during the refresh so the browser does
     // not clamp the scroll position to the height of a loading placeholder.
-    await Promise.all([loadTree(true, true), loadHealth(true, true), loadInbox(true, true), loadRecent(true, true)]);
+    await Promise.all([loadTree(true, true), loadHealth(true, true), loadInbox(true, true)]);
     if (state === currentState) {
       activeContext.setMessage("notice", kt(action === "verify" ? "kv.triageVerified" : "kv.triageArchived"));
+      void loadRecent(true, true);
     }
   } catch (error) {
     if (state !== currentState) return;

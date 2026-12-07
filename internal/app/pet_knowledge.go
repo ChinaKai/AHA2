@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -90,6 +92,76 @@ func (s *Service) petKnowledgeWritable(ctx context.Context) (domain.OwnerAssista
 		return domain.OwnerAssistant{}, fmt.Errorf("owner 未开启管理知识/Skill/Prompt 权限")
 	}
 	return assistant, nil
+}
+
+func (s *Service) petKnowledgeTriage(ctx context.Context, claims agentapi.Claims, operation string, args json.RawMessage) (string, error) {
+	assistant, err := s.petAssistant(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !petToolAllowed(assistant, operation) {
+		return "", codedErrorf(ErrCodePetPermissionDenied, http.StatusForbidden, "owner 未开启 manage_knowledge 权限")
+	}
+	if !IsPetTaskID(claims.TaskID) {
+		return "", ErrAgentCallForbidden
+	}
+	call, err := s.agentWriteCallContext(ctx, claims)
+	if err != nil {
+		return "", err
+	}
+	if call.Task.ProjectID != petProjectID {
+		return "", ErrAgentCallForbidden
+	}
+
+	var input struct {
+		KnowledgeID string `json:"knowledge_id"`
+		ParentID    string `json:"parent_id"`
+		Slug        string `json:"slug"`
+		Reason      string `json:"reason"`
+	}
+	if err := json.Unmarshal(args, &input); err != nil {
+		return "", fmt.Errorf("invalid knowledge triage input")
+	}
+	input.KnowledgeID = strings.TrimSpace(input.KnowledgeID)
+	input.ParentID = strings.TrimSpace(input.ParentID)
+	input.Reason = strings.TrimSpace(input.Reason)
+	if input.KnowledgeID == "" {
+		return "", fmt.Errorf("knowledge_id is required")
+	}
+	if operation == petKnowledgeMove && input.ParentID == "" {
+		return "", fmt.Errorf("parent_id is required for move")
+	}
+	if operation == petKnowledgeArchive && input.Reason == "" {
+		return "", fmt.Errorf("reason is required for archive")
+	}
+	if s.knowledgeVault == nil || !s.knowledgeVault.RuntimeWriteEnabled() {
+		return "", fmt.Errorf("knowledge vault writes are unavailable")
+	}
+
+	// Persist the request before changing the vault so cancellation or a
+	// database failure can't leave an unaudited pet write.
+	detail, _ := json.Marshal(map[string]string{
+		"turn_id": call.Turn.ID, "knowledge_id": input.KnowledgeID,
+		"parent_id": input.ParentID, "slug": input.Slug, "reason": input.Reason,
+	})
+	if err := s.store.AppendPetEvent(ctx, domain.PetEvent{
+		ID: domain.NewID("pet_event"), At: s.now().UTC(), Actor: "pet", Kind: operation,
+		Detail: string(detail), Status: "requested",
+	}); err != nil {
+		return "", fmt.Errorf("record knowledge triage request: %w", err)
+	}
+
+	var target string
+	if operation == petKnowledgeMove {
+		target, err = s.knowledgeVault.MoveDocument(ctx, input.KnowledgeID, input.ParentID, input.Slug, "")
+	} else {
+		target, err = s.knowledgeVault.ArchiveDocument(ctx, input.KnowledgeID, "")
+	}
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(map[string]string{"knowledge_id": input.KnowledgeID, "path": target})
+	return string(raw), nil
 }
 
 func (s *Service) PetListKnowledge(ctx context.Context, scope, projectID string, limit int) (PetKnowledgeView, error) {
