@@ -457,7 +457,7 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .task-title-input { width: min(420px, 80%); }
 
 .provider-layout { display: grid; grid-template-columns: 1fr 1.5fr; align-items: start; gap: 16px; }
-.provider-sidebar { display: grid; align-content: start; gap: 16px; min-width: 0; }
+.provider-sidebar, .provider-main { display: grid; align-content: start; gap: 16px; min-width: 0; }
 .provider-layout .list-row { grid-template-columns: minmax(0,1fr) auto auto; }
 .supported-backends-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; padding: 12px; }
 .backend-card { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-xs); }

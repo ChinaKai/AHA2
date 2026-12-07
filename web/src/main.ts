@@ -4752,9 +4752,11 @@ function modelsView(): string {
         ${renderCodexAccounts(codexPage.items, paginationHTML("codex-accounts", codexPage))}
         ${renderAgyAccounts(state.agyAccounts, state.agyLocalLogin)}
         ${claudeAccountsPage.loaded()?.renderClaudeAccounts(state.claudeAccounts) ?? lazyPageState(claudeAccountsPage)}
-        <section class="panel"><div class="panel-head"><strong>${t("models.providers")}</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
       </div>
-      <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"></div><div id="model-results">${modelResultsHTML()}</div></section>
+      <div class="provider-main">
+        <section class="panel provider-panel"><div class="panel-head"><strong>${t("models.providers")}</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
+        <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"></div><div id="model-results">${modelResultsHTML()}</div></section>
+      </div>
     </div>
     ${providerDialog()}<div id="model-add-slot"></div>${editModelDialog()}
   </section>`);

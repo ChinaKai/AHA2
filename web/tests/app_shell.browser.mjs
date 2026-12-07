@@ -43,13 +43,15 @@ const fixtures = {
   tasks:{tasks:[task],has_more:false,counts:{status:{waiting_user:1},project:{p:1},device:{local:1}}},
   workspaces:{workspaces:[{id:"w",project_id:"p",name:"主要工作区",root_path:"/tmp/fixture",transport:"native",health:"ready"}]},
   providers:{providers:[{id:"provider",name:"测试 Provider",type:"openai",base_url:"https://example.invalid"}]},
-  models:{models:[{id:"m",provider_id:"provider",name:"通用模型",display_name:"通用模型",model:"fixture",wire_api:"responses",enabled:true}]},
+  models:{models:[{id:"m",provider_id:"provider",display_name:"通用模型",wire_model:"fixture",backend:"codex",wire_api:"responses",enabled:true}]},
   skills:{skills:[]},"env-groups":{env_groups:[]},"codex-accounts":{accounts:[]},"mcp-servers":{servers:[]},
+  "agy-accounts":{accounts:[],local_login:null},
   "channel-providers":{providers:[]},"channel-instances":{instances:[]},
   "knowledge-vault/libraries":{ok:true,enabled:true,vault_ready:true,index_ready:true,vault_name:"AHA 知识库",libraries:[{id:"global",kind:"global",name:"全局知识",count:1}],projects:[],archives:[]},
   "knowledge-vault/tree":{ok:true,enabled:true,index_ready:true,nodes:[{id:"shell-notes",kind:"doc",path:"global/ui.md",title:"界面验证记录",scope:"global",type:"practice",status:"verified"}]},
   "knowledge-vault/recent":{ok:true,enabled:true,index_ready:true,items:[],total:0},
   "knowledge-vault/inbox":{ok:true,enabled:true,index_ready:true,items:[],total:0},
+  "knowledge-vault/health":{ok:true,enabled:true,vault_ready:true,pending_items:[]},
   "hardware-resources":{resources:[{id:"serial",name:"串口调试台",kind:"serial",serial_device:"COM3",serial_baudrate:115200}]},
   "browser/host":{host:{status:"ready"}},"browser/profiles":{profiles:[]},
   ["tasks/"+task.id]:detail,
@@ -154,7 +156,7 @@ try {
   for(const [name,content,card] of cases) {
     await resize(1920,1080,1);
     await goto(name);
-    await page.locator(content).waitFor();
+    await page.locator(content).waitFor().catch(error=>{throw new Error(name+" page: "+errors.join("\n"),{cause:error});});
     const first=page.locator(content).locator(card).first();
     await first.waitFor().catch(error=>{throw new Error(name+" card: "+errors.join("\n"),{cause:error});});
     const measure=async scale=>(await Promise.all([

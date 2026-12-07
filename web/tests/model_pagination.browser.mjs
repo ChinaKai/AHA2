@@ -88,6 +88,7 @@ window.fetch = async (input, init = {}) => {
   }
   if (path.startsWith("/api/v1/models/") && method === "DELETE") { window.__deletedModels.push(path); return json({ok: true}); }
   if (path === "/api/v1/codex-accounts") return json({accounts: data.accounts});
+  if (path === "/api/v1/agy-accounts") return json({accounts: [], local_login: null});
   if (path === "/api/v1/env-groups") return json({env_groups: []});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/events") return json({events: [], cursor: 0});
@@ -146,9 +147,9 @@ try {
   // Provider 01 owns Model 1 and Model 21, so its header reports the filtered
   // total (2) and the part visible on this page (1).
   assert.match(await page.locator(".model-group-row").first().textContent(), /共 2 个 · 本页 1 个/);
-  assert.equal(await page.locator(".provider-row").count(), 5);
+  assert.equal(await page.locator(".provider-main .provider-row").count(), 5);
   assert.match(await page.locator(".list-footer-providers").textContent(), /第 1\/4 页/);
-  assert.equal(await page.locator(".codex-account-card").count(), 3);
+  assert.equal(await page.locator(".provider-sidebar .codex-account-card:not([data-claude-id])").count(), 3);
   assert.match(await page.locator(".list-footer-codex-accounts").textContent(), /第 1\/4 页/);
 
   // Click through evaluate: the app re-renders on its polling cadence, which

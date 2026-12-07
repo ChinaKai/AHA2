@@ -3947,6 +3947,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const dynamicRe = /import\("\.\/([^"'?]+\.js)\?v=([a-f0-9]{12})"\)/g;
   const dynamicImports = [...bundle.matchAll(dynamicRe)];
   assert.ok(dynamicImports.length >= 5, "entry must lazy-load the heavy route pages");
+  const claudeChunk = jsNames.find(name => name.startsWith("claude_accounts."));
+  assert.ok(dynamicImports.some(([, name]) => name === claudeChunk), "the Claude accounts panel must lazy-load from the entry");
+  assert.ok(!seen.has(claudeChunk), "the Claude accounts panel must stay out of the first-screen chunks");
   for (const [, name, chunkVersion] of dynamicImports) {
     assert.ok(jsNames.includes(name), `dynamic import target ${name} is missing`);
     assert.equal(chunkVersion, version, `${name} has a different build version`);

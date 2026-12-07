@@ -164,8 +164,14 @@ test("the action group never wraps and keeps 36px touch targets", async () => {
   assert.doesNotMatch(css, /model-health-detail/);
 });
 
-test("the provider sidebar stacks before the Models panel becomes too narrow", async () => {
+test("the accounts and provider/model columns share spacing and stack at 1040px", async () => {
   const css = await readFile(resolve(root, "src", "styles.css"), "utf8");
+  assert.match(ruleFor(css, ".provider-layout"), /grid-template-columns: 1fr 1\.5fr;/);
+  const columns = ruleFor(css, ".provider-sidebar, .provider-main");
+  assert.match(columns, /display: grid;/);
+  assert.match(columns, /align-content: start;/);
+  assert.match(columns, /gap: 16px;/);
+  assert.match(columns, /min-width: 0;/);
   const [narrow = ""] = mediaBlocks(css, "max-width: 1040px");
   assert.notEqual(narrow, "", "a max-width: 1040px block must exist");
   assert.match(narrow, /\.provider-layout \{ grid-template-columns: minmax\(0,1fr\); \}/);

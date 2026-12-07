@@ -46,6 +46,11 @@ function fixture(language) {
     if (path === "/api/v1/assistant") return json({assistant: {character: "none", enabled: false}, messages: []});
     if (path === "/api/v1/tasks") return json({tasks: [], counts: {status: {}, project: {}, device: {}}});
     if (path === "/api/v1/models") return json({models});
+    if (path === "/api/v1/agy-accounts") return json({accounts: [], local_login: null});
+    if (path === "/api/v1/claude-accounts") return json({accounts: [
+      {id: "claude-max", label: "claude@example.test", email: "claude@example.test", subscription_type: "max",
+        status: "ready", credential_configured: true},
+    ]});
     if (path === "/api/v1/providers" && init.method === "POST") {
       observed.saves.push(body.name);
       if (observed.saves.length === 1) return json({message: "Provider write rejected"}, 400);
@@ -133,6 +138,41 @@ try {
     assert.equal(await page.locator('[data-model-card="other"] .model-wire-id').count(), 0);
     await assertFits(page.locator("html"));
     await assertFits(page.locator(".model-panel .table-wrap"));
+
+    const accountsColumn = page.locator(".provider-layout > .provider-sidebar");
+    const modelsColumn = page.locator(".provider-layout > .provider-main");
+    const claudeAccount = accountsColumn.locator('[data-claude-id="claude-max"]');
+    await claudeAccount.waitFor();
+    assert.equal(await claudeAccount.locator(".item-title strong").innerText(), "claude@example.test");
+    assert.deepEqual(await claudeAccount.locator(".item-title small").allTextContents(), ["max"]);
+    assert.deepEqual(await accountsColumn.locator(":scope > .panel > .panel-head strong").allTextContents(),
+      ["Codex 官方账号", "agy 官方账号", "Claude 官方账号"]);
+    assert.deepEqual(await modelsColumn.locator(":scope > .panel").evaluateAll(panels => panels.map(panel => panel.className)),
+      ["panel provider-panel", "panel model-panel"]);
+    const [accountsBox, providersBox, modelsBox] = await Promise.all([
+      accountsColumn.boundingBox(),
+      modelsColumn.locator(".provider-panel").boundingBox(),
+      modelsColumn.locator(".model-panel").boundingBox(),
+    ]);
+    assert.equal(providersBox.x, modelsBox.x);
+    assert.equal(providersBox.width, modelsBox.width);
+    assert.equal(modelsBox.y - providersBox.y - providersBox.height, 16);
+    if (viewport.width > 1040) {
+      assert.equal(accountsBox.y, providersBox.y);
+      assert.ok(providersBox.x > accountsBox.x + accountsBox.width);
+      assert.ok(Math.abs(providersBox.width - 1.5 * accountsBox.width) <= 1);
+      await page.setViewportSize({...viewport, width: 1040});
+      await page.waitForFunction(() => {
+        const sidebar = document.querySelector(".provider-sidebar");
+        const main = document.querySelector(".provider-main");
+        return sidebar && main && main.getBoundingClientRect().top > sidebar.getBoundingClientRect().bottom;
+      });
+      await page.setViewportSize(viewport);
+    } else {
+      assert.equal(providersBox.x, accountsBox.x);
+      assert.equal(providersBox.width, accountsBox.width);
+      assert.ok(providersBox.y > accountsBox.y + accountsBox.height);
+    }
 
     const modelHeader = page.locator(".model-panel .panel-head");
     assert.equal(await modelHeader.locator('[data-dialog="model"]').count(), 0);
@@ -325,10 +365,10 @@ try {
   await english.addInitScript(fixture, "en-US");
   await english.goto(origin + "/#models");
   await english.locator(".models-page").getByRole("heading", {name: "Models", exact: true}).waitFor();
-  await english.locator(".provider-sidebar").getByText("Providers", {exact: true}).waitFor();
+  await english.locator(".provider-main .provider-panel").getByText("Providers", {exact: true}).waitFor();
   await english.close();
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));
 }
-console.log("Model and Provider browser flows passed at 1440×900 and 390×720, with English headings checked");
+console.log("Model and Provider layout and interactions passed at 1440×900 and 390×720, with English headings checked");

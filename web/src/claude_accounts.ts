@@ -1,5 +1,7 @@
 import {api} from "./api.js";
 import {formatDateTime} from "./date_time.js";
+import {icon} from "./icons.js";
+import {t} from "./i18n.js";
 import type {ClaudeAccount} from "./types.js";
 
 const base = "/api/v1/claude-accounts";
@@ -9,10 +11,15 @@ const escapeHTML = (value: string) => value.replace(/[&<>"']/g, char => ({
 
 type Login = {
   id: string;
-  status: string;
+  status: "starting" | "awaiting_callback" | "verifying" | "succeeded" | "failed" | "cancelled" | "expired";
   authorization_url?: string;
-  error?: string;
+  account?: ClaudeAccount;
 };
+
+const pendingActions = new Map<string, string>();
+// Wait for a stale start response so its session can be cancelled before starting another login.
+let loginRequests = Promise.resolve();
+const restartHelp = "请关闭弹窗后重新添加账号。";
 
 function accountError(error: unknown): string {
   switch ((error as {code?: string})?.code) {
@@ -25,196 +32,365 @@ function accountError(error: unknown): string {
   }
 }
 
+function accountReady(account: ClaudeAccount): boolean {
+  return account.credential_configured && account.status === "ready";
+}
+
 export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
-  return `<section class="panel" id="claude-accounts">
-    <div class="panel-head"><strong>Claude Official</strong><button type="button" data-claude="login">OAuth 登录</button></div>
-    <div class="list-row row-actions"><button type="button" data-claude="import-local">导入本机登录</button><button type="button" data-claude="import-json">导入 JSON</button></div>
-    <p class="field-help" data-claude-feedback role="status" hidden></p>
-    ${accounts.map(account => `<article class="list-row" data-claude-id="${escapeHTML(account.id)}">
-      <span class="item-title"><span><strong>${escapeHTML(account.label)}</strong><small>${escapeHTML([account.email, account.subscription_type].filter(Boolean).join(" · "))}</small>
-      ${account.last_used_at ? `<small>最近使用 ${escapeHTML(formatDateTime(account.last_used_at, "minute"))}</small>` : ""}</span></span>
-      <span class="status ${account.status === "ready" ? "good" : "warn"}">${account.status === "ready" ? "可用" : "凭据不可用"}</span>
-      <span class="row-actions"><button type="button" data-claude="rename" data-label="${escapeHTML(account.label)}">改名</button><button type="button" data-claude="refresh">校验</button><button type="button" data-claude="delete">删除</button></span>
-    </article>`).join("") || '<div class="empty">暂无托管账号</div>'}
+  const rows = accounts.map(account => {
+    const pending = pendingActions.get(account.id);
+    const disabled = pending ? " disabled" : "";
+    const ready = accountReady(account);
+    const detail = [account.email !== account.label ? account.email : "", account.subscription_type].filter(Boolean).join(" · ");
+    return `<article class="codex-account-card" data-claude-id="${escapeHTML(account.id)}">
+      <div class="codex-account-head">
+        <div class="item-title">${icon("model")}<div><strong>${escapeHTML(account.label || account.email || account.id)}</strong>
+          ${detail ? `<small>${escapeHTML(detail)}</small>` : ""}
+          ${account.last_used_at ? `<small>最近使用 ${escapeHTML(formatDateTime(account.last_used_at, "minute"))}</small>` : ""}
+        </div></div>
+        <div class="codex-account-meta">
+          <span class="status ${ready ? "good" : "warn"}">${ready ? "可用" : "凭据不可用"}</span>
+          <span class="row-actions">
+            <button type="button" class="icon-button" data-claude="refresh" title="${pending === "refresh" ? "校验中" : "校验"}" aria-label="校验"${disabled}>${pending === "refresh" ? icon("spinner", true) : icon("refresh")}</button>
+            <button type="button" class="icon-button" data-claude="rename" data-label="${escapeHTML(account.label)}" title="改名" aria-label="改名"${disabled}>${icon("edit")}</button>
+            <button type="button" class="icon-button" data-claude="delete" title="删除" aria-label="删除"${disabled}>${icon("close")}</button>
+          </span>
+        </div>
+      </div>
+    </article>`;
+  }).join("");
+  return `<section class="panel codex-account-panel" id="claude-accounts">
+    <div class="panel-head"><strong>Claude 官方账号</strong><button type="button" id="add-claude-account">${icon("plus")}添加账号</button></div>
+    ${rows || '<div class="empty">添加 Claude Code 账号后，可在 Task 与 Agent 配置中选择独立账号。</div>'}
+    <p class="field-help detect-status" data-claude-feedback role="status" hidden></p>
   </section>`;
 }
 
-function dialog(content: string): HTMLDialogElement {
-  const element = document.createElement("dialog");
-  element.className = "wide";
-  element.innerHTML = content;
-  element.addEventListener("close", () => element.remove(), {once: true});
-  document.body.append(element);
-  element.showModal();
-  element.querySelector("[data-cancel]")?.addEventListener("click", () => element.close());
-  return element;
+function showFeedback(element: HTMLElement, message: string, bad = false): void {
+  element.textContent = message;
+  element.hidden = !message;
+  element.classList.toggle("bad", bad);
 }
 
-function showFeedback(element: HTMLElement, text: string): void {
-  element.textContent = text;
-  element.hidden = !text;
+function panelFeedback(message: string, bad = false): void {
+  const element = document.querySelector<HTMLElement>("#claude-accounts [data-claude-feedback]");
+  if (element) showFeedback(element, message, bad);
 }
 
 function post<T>(path: string, value: unknown, method = "POST"): Promise<T> {
   return api.request<T>(path, {method, body: JSON.stringify(value)});
 }
 
-function openImport(changed: () => Promise<void>): void {
-  const modal = dialog(`<form><div class="dialog-head"><h2>导入 Claude 凭据</h2></div>
-    <label>备注名<input name="label" maxlength="120" autocomplete="off"></label>
-    <label>.credentials.json<textarea name="credentials" rows="7" required spellcheck="false" autocomplete="off"></textarea></label>
-    <p role="status" hidden></p><div class="dialog-actions"><button type="button" data-cancel>取消</button><button class="primary" type="submit">导入</button></div></form>`);
-  modal.querySelector("form")!.addEventListener("submit", async event => {
-    event.preventDefault();
-    const form = event.currentTarget as HTMLFormElement;
-    const data = new FormData(form);
-    const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
-    const feedback = form.querySelector("p")!;
-    submit.disabled = true;
-    try {
-      let credentials: object;
-      try { credentials = JSON.parse(String(data.get("credentials"))); }
-      catch { showFeedback(feedback, "请粘贴有效的 JSON。"); return; }
-      await post(`${base}/import-json`, {credentials, label: data.get("label")});
-      form.reset();
-      modal.close();
-      await changed();
-    } catch (error) {
-      showFeedback(feedback, accountError(error));
-    } finally { submit.disabled = false; }
-  });
+function httpsAuthorizationURL(value = ""): string {
+  if (!/^https:\/\/[^/]/i.test(value) || /[\s\\]/.test(value)) return "";
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname && !url.username && !url.password ? url.href : "";
+  } catch {
+    return "";
+  }
 }
 
-function openLogin(changed: () => Promise<void>): void {
-  const modal = dialog(`<form data-start><div class="dialog-head"><h2>Claude OAuth 登录</h2></div>
-    <label>备注名<input name="label" maxlength="120" autocomplete="off"></label>
-    <label class="security-setting-toggle"><input name="proxy" type="checkbox"><span>使用 AHA 系统代理</span></label>
-    <button class="primary" type="submit">启动 claude auth login --claudeai</button></form>
-    <div data-link hidden><a target="_blank" rel="noopener noreferrer">打开授权链接</a> <button type="button" data-copy>复制链接</button></div>
-    <form data-callback hidden><label>回调 URL 或授权码<input name="callback" required autocomplete="off" spellcheck="false"></label>
-    <button type="submit">提交授权</button></form>
-    <p class="field-help" role="status" hidden></p><div class="dialog-actions"><button type="button" data-cancel>取消</button></div>`);
-  const start = modal.querySelector<HTMLFormElement>("[data-start]")!;
-  const callback = modal.querySelector<HTMLFormElement>("[data-callback]")!;
-  const feedback = modal.querySelector<HTMLElement>('[role="status"]')!;
-  const link = modal.querySelector<HTMLAnchorElement>("a")!;
-  const linkRow = link.parentElement!;
-  let id = "";
-  let closed = false;
-  let finished = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const route = () => `${base}/login/${encodeURIComponent(id)}`;
-  const cancel = () => api.request(route(), {method: "DELETE"}).catch(() => undefined);
-  modal.addEventListener("close", () => {
-    closed = true;
-    clearTimeout(timer);
-    if (id && !finished) void cancel();
-    callback.reset();
-  }, {once: true});
+function openAddAccount(changed: () => Promise<void>): void {
+  const modal = document.createElement("dialog");
+  modal.id = "claude-account-dialog";
+  modal.className = "wide";
+  modal.setAttribute("aria-labelledby", "claude-account-title");
+  modal.innerHTML = `<div class="dialog-head"><h2 id="claude-account-title">添加 Claude 账号</h2><button type="button" data-claude-close class="icon-button" aria-label="${escapeHTML(t("common.closeDialog"))}">${icon("close")}</button></div>
+    <form class="dialog-body">
+      <label>账号备注<input id="claude-account-label" maxlength="120" autocomplete="off" placeholder="可选，例如 工作账号"></label>
+      <label for="claude-auth-url">授权链接</label>
+      <div class="codex-auth-link"><textarea id="claude-auth-url" readonly rows="4" placeholder="正在生成..."></textarea><button type="button" id="copy-claude-auth-url" class="icon-button" title="复制授权链接" aria-label="复制授权链接" disabled>${icon("copy")}</button></div>
+      <div class="field-help">复制链接到浏览器完成授权，账号会自动更新。也可粘贴回调 URL 或授权码手动完成。</div>
+      <label class="proxy-toggle"><input id="claude-login-proxy" type="checkbox" checked>OAuth 登录使用共享代理</label>
+      <label>Callback URL / 授权码<textarea id="claude-callback" rows="4" autocomplete="off" spellcheck="false"></textarea></label>
+      <div id="claude-login-status" class="detect-status" role="status"></div>
+      <div id="claude-import-status" class="detect-status" role="status" hidden></div>
+      <input type="file" id="claude-account-json" accept=".json,application/json" hidden>
+      <div class="dialog-actions"><button type="button" data-claude-close>${escapeHTML(t("common.cancel"))}</button><button type="button" id="import-local-claude-account">导入本机登录</button><button type="button" id="import-claude-json">选择 JSON 文件</button><button type="submit" id="submit-claude-callback" class="primary" disabled>添加账号</button></div>
+    </form>`;
+  const label = modal.querySelector<HTMLInputElement>("#claude-account-label")!;
+  const authURL = modal.querySelector<HTMLTextAreaElement>("#claude-auth-url")!;
+  const copy = modal.querySelector<HTMLButtonElement>("#copy-claude-auth-url")!;
+  const proxy = modal.querySelector<HTMLInputElement>("#claude-login-proxy")!;
+  const callback = modal.querySelector<HTMLTextAreaElement>("#claude-callback")!;
+  const loginStatus = modal.querySelector<HTMLElement>("#claude-login-status")!;
+  const importStatus = modal.querySelector<HTMLElement>("#claude-import-status")!;
+  const fileInput = modal.querySelector<HTMLInputElement>("#claude-account-json")!;
+  const localImport = modal.querySelector<HTMLButtonElement>("#import-local-claude-account")!;
+  const jsonImport = modal.querySelector<HTMLButtonElement>("#import-claude-json")!;
+  const submit = modal.querySelector<HTMLButtonElement>("#submit-claude-callback")!;
 
-  const status = async (login: Login): Promise<void> => {
-    if (closed) return;
-    if (login.status === "succeeded") {
-      finished = true;
-      modal.close();
-      await changed();
+  let generation = 0;
+  let path = "";
+  let phase: Login["status"] | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const current = (id: number) => modal.open && id === generation;
+  const cancelLogin = (route: string) => api.request(route, {method: "DELETE"}).then(() => {}, () => {});
+
+  const resetLogin = (): number => {
+    clearTimeout(timer);
+    const oldPath = path;
+    path = "";
+    phase = undefined;
+    authURL.value = "";
+    copy.disabled = submit.disabled = true;
+    copy.classList.remove("copied");
+    if (oldPath) loginRequests = loginRequests.then(() => cancelLogin(oldPath));
+    return ++generation;
+  };
+  const close = (): void => {
+    resetLogin();
+    callback.value = "";
+    modal.close();
+  };
+
+  const finish = async (account: ClaudeAccount | undefined, note: string, message: string): Promise<void> => {
+    if (modal.open) close();
+    let bad = false;
+    // The local import has no label field and the OAuth start predates edits in the dialog.
+    if (note && account && note !== account.label) {
+      try { await post(`${base}/${encodeURIComponent(account.id)}`, {label: note}, "PATCH"); }
+      catch { message = `${message} 备注保存失败，可在列表中改名。`; bad = true; }
+    }
+    try { await changed(); }
+    catch { message = `${message} 账号列表刷新失败。`; bad = true; }
+    panelFeedback(message, bad);
+  };
+
+  const schedulePoll = (id: number, delay = 800): void => {
+    const route = path;
+    timer = setTimeout(async () => {
+      if (!current(id)) return;
+      try {
+        const {login} = await api.request<{login: Login}>(route);
+        if (current(id)) updateLogin(login, id);
+      } catch (error) {
+        if (!current(id)) return;
+        if ((error as {code?: string})?.code === "claude_login_not_found") {
+          updateLogin({id: "", status: "expired"}, id);
+          return;
+        }
+        phase = undefined;
+        showFeedback(loginStatus, accountError(error), true);
+        schedulePoll(id, 2000);
+      }
+    }, delay);
+  };
+
+  const updateLogin = (login: Login, id: number): void => {
+    const statusChanged = phase !== login.status;
+    phase = login.status;
+    if (phase === "succeeded") {
+      path = "";
+      void finish(login.account, label.value.trim(), "Claude 账号已添加。");
       return;
     }
-    if (!["starting", "awaiting_callback", "verifying"].includes(login.status)) {
-      finished = true;
-      start.hidden = false;
-      linkRow.hidden = callback.hidden = true;
-      showFeedback(feedback, login.error || "登录已结束。");
+
+    const authorization = phase === "awaiting_callback" ? httpsAuthorizationURL(login.authorization_url) : "";
+    const authorizationChanged = authURL.value !== authorization;
+    if (authorizationChanged) {
+      authURL.value = authorization;
+      copy.classList.remove("copied");
+    }
+    submit.disabled = copy.disabled = !authorization;
+
+    switch (phase) {
+      case "starting":
+        if (statusChanged) showFeedback(loginStatus, "正在生成一次性授权链接…");
+        break;
+      case "awaiting_callback":
+        if (statusChanged || authorizationChanged) {
+          showFeedback(loginStatus, authorization ? "授权链接已生成。" : `授权链接无效。${restartHelp}`, !authorization);
+        }
+        break;
+      case "verifying":
+        if (statusChanged) showFeedback(loginStatus, "正在校验授权并添加账号…");
+        break;
+      default:
+        path = "";
+        showFeedback(loginStatus, `${phase === "expired" ? "登录已过期。" : "登录未完成。"}${restartHelp}`, true);
+        return;
+    }
+    schedulePoll(id);
+  };
+
+  const startLogin = (): void => {
+    const id = resetLogin();
+    callback.value = "";
+    showFeedback(loginStatus, "正在生成一次性授权链接…");
+    loginRequests = loginRequests.then(async () => {
+      if (!current(id)) return;
+      try {
+        const {login} = await post<{login: Login}>(`${base}/login`, {label: label.value.trim(), proxy_enabled: proxy.checked});
+        const route = `${base}/login/${encodeURIComponent(login.id)}`;
+        if (!current(id)) {
+          if (login.status === "starting" || login.status === "awaiting_callback" || login.status === "verifying") await cancelLogin(route);
+          return;
+        }
+        path = route;
+        updateLogin(login, id);
+      } catch (error) {
+        if (current(id)) showFeedback(loginStatus, accountError(error), true);
+      }
+    });
+  };
+
+  const importAccount = async (route: string, note: string, credentials?: object): Promise<void> => {
+    const id = resetLogin();
+    localImport.disabled = jsonImport.disabled = proxy.disabled = label.disabled = callback.disabled = true;
+    showFeedback(loginStatus, "");
+    showFeedback(importStatus, "正在导入 Claude 账号…");
+    await loginRequests;
+    if (!current(id)) return;
+    try {
+      const {account} = await post<{account: ClaudeAccount}>(`${base}/${route}`, {label: note, credentials});
+      await finish(account, note, "Claude 账号已导入。");
+    } catch (error) {
+      if (!current(id)) return;
+      localImport.disabled = jsonImport.disabled = proxy.disabled = label.disabled = callback.disabled = false;
+      showFeedback(importStatus, accountError(error), true);
+      startLogin();
+    }
+  };
+
+  modal.querySelectorAll("[data-claude-close]").forEach(button => button.addEventListener("click", close));
+  modal.addEventListener("cancel", event => {
+    event.preventDefault();
+    close();
+  });
+  // Keep the dialog mounted until the document's deferred-render listener receives the close event.
+  modal.addEventListener("close", () => {
+    if (path) resetLogin();
+    modal.remove();
+  }, {once: true});
+  proxy.addEventListener("change", startLogin);
+
+  copy.addEventListener("click", async () => {
+    const id = generation;
+    const url = authURL.value;
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      if (!current(id) || authURL.value !== url) return;
+      copy.classList.add("copied");
+      showFeedback(loginStatus, "授权链接已复制。");
+    } catch {
+      if (current(id) && authURL.value === url) showFeedback(loginStatus, "复制失败，请手动选择链接复制。", true);
+    }
+  });
+
+  modal.querySelector("form")!.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!path || submit.disabled) return;
+    const value = callback.value.trim();
+    if (!value) {
+      showFeedback(loginStatus, "请填写回调 URL 或授权码。", true);
       return;
     }
-    const authorization = login.authorization_url;
-    if (authorization?.startsWith("https://") && login.status === "awaiting_callback") {
-      link.href = authorization;
-      linkRow.hidden = callback.hidden = false;
-      showFeedback(feedback, "完成浏览器授权后，窗口会自动更新。也可以在此粘贴回调 URL 或授权码。");
-    } else {
-      linkRow.hidden = callback.hidden = true;
-      showFeedback(feedback, login.status === "verifying" ? "正在核验登录…" : "正在启动登录…");
-    }
-    timer = setTimeout(() => void poll(), 800);
-  };
-  const poll = async () => {
-    if (closed) return;
-    try { await status((await api.request<{login: Login}>(route())).login); }
-    catch (error) {
-      if (closed) return;
-      showFeedback(feedback, accountError(error));
-      timer = setTimeout(() => void poll(), 2000);
-    }
-  };
-  start.addEventListener("submit", async event => {
-    event.preventDefault();
-    const data = new FormData(start);
-    const submit = start.querySelector("button")!;
+    const id = ++generation;
+    clearTimeout(timer);
     submit.disabled = true;
-    showFeedback(feedback, "正在启动登录…");
+    showFeedback(loginStatus, "正在校验授权并添加账号…");
     try {
-      const {login} = await post<{login: Login}>(`${base}/login`, {label: data.get("label"), proxy_enabled: data.get("proxy") === "on"});
-      id = login.id;
-      finished = false;
-      if (closed) { void cancel(); return; }
-      start.hidden = true;
-      await status(login);
+      const {login} = await post<{login: Login}>(`${path}/callback`, {callback: value});
+      if (!current(id)) return;
+      callback.value = "";
+      updateLogin(login, id);
     } catch (error) {
-      showFeedback(feedback, accountError(error));
-    } finally { submit.disabled = false; }
+      if (!current(id)) return;
+      submit.disabled = false;
+      showFeedback(loginStatus, accountError(error), true);
+      schedulePoll(id);
+    }
   });
-  callback.addEventListener("submit", async event => {
-    event.preventDefault();
-    const submit = callback.querySelector("button")!;
-    submit.disabled = true;
+
+  localImport.addEventListener("click", () => void importAccount("import-local", label.value.trim()));
+  jsonImport.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!file || jsonImport.disabled) return;
+    const note = label.value.trim();
+    let credentials: unknown;
     try {
-      await post(`${route()}/callback`, {callback: new FormData(callback).get("callback")});
-      callback.reset();
-      callback.hidden = true;
-    } catch (error) {
-      showFeedback(feedback, accountError(error));
-    } finally { submit.disabled = false; }
+      credentials = JSON.parse(await file.text());
+    } catch {
+      if (modal.open && !jsonImport.disabled) showFeedback(importStatus, "无法读取有效的 JSON，请选择 Claude 凭据文件。", true);
+      return;
+    }
+    if (!modal.open || jsonImport.disabled) return;
+    if (!credentials || typeof credentials !== "object" || Array.isArray(credentials)) {
+      showFeedback(importStatus, "请选择包含 Claude 凭据对象的 JSON 文件。", true);
+      return;
+    }
+    await importAccount("import-json", note, credentials);
   });
-  modal.querySelector("[data-copy]")!.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(link.href);
-      showFeedback(feedback, "已复制授权链接。");
-    } catch { showFeedback(feedback, "复制失败，可以打开授权链接。"); }
-  });
+
+  document.body.append(modal);
+  modal.showModal();
+  startLogin();
 }
 
 export function bindClaudeAccounts(changed: () => Promise<void>): void {
   const panel = document.querySelector<HTMLElement>("#claude-accounts");
   if (!panel) return;
-  const feedback = panel.querySelector<HTMLElement>("[data-claude-feedback]")!;
+  panel.querySelector("#add-claude-account")?.addEventListener("click", () => openAddAccount(changed));
   panel.addEventListener("click", async event => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-claude]");
-    if (!button) return;
-    const action = button.dataset.claude;
-    if (action === "login") { openLogin(changed); return; }
-    if (action === "import-json") { openImport(changed); return; }
-    const id = button.closest<HTMLElement>("[data-claude-id]")?.dataset.claudeId || "";
+    const button = (event.target as Element).closest<HTMLButtonElement>("button[data-claude]");
+    const row = button?.closest<HTMLElement>("[data-claude-id]");
+    const id = row?.dataset.claudeId;
+    const action = button?.dataset.claude;
+    if (!button || !row || !id || !action || pendingActions.has(id)) return;
+
     const path = `${base}/${encodeURIComponent(id)}`;
-    button.disabled = true;
+    const note = action === "rename" ? window.prompt("Claude 账号备注名", button.dataset.label)?.trim() : "";
+    if (action === "rename" && !note) return;
+    if (action === "delete" && !window.confirm("删除这个托管 Claude 账号？")) return;
+
+    const buttons = row.querySelectorAll<HTMLButtonElement>("button");
+    pendingActions.set(id, action);
+    buttons.forEach(button => { button.disabled = true; });
+    if (action === "refresh") {
+      button.innerHTML = icon("spinner", true);
+      button.title = "校验中";
+    }
+    panelFeedback("");
+    let message = "";
+    let bad = false;
     try {
       switch (action) {
-        case "import-local": await post(`${base}/import-local`, {}); break;
-        case "rename": {
-          const label = window.prompt("Claude 账号备注名", button.dataset.label)?.trim();
-          if (!label) return;
-          await post(path, {label}, "PATCH");
+        case "rename":
+          await post(path, {label: note}, "PATCH");
+          message = "Claude 账号备注已更新。";
+          break;
+        case "refresh": {
+          const {account} = await post<{account: ClaudeAccount}>(`${path}/refresh`, {});
+          bad = !accountReady(account);
+          message = bad ? "校验完成，Claude 账号凭据不可用。" : "Claude 账号校验通过。";
           break;
         }
-        case "refresh": await post(`${path}/refresh`, {}); break;
         case "delete":
-          if (!window.confirm("删除这个托管 Claude 账号？")) return;
           await api.request(path, {method: "DELETE"});
+          message = "Claude 账号已删除。";
           break;
       }
-      await changed();
+      try { await changed(); }
+      catch { message = `${message} 账号列表刷新失败。`; bad = true; }
     } catch (error) {
-      showFeedback(feedback, accountError(error));
-    } finally { button.disabled = false; }
+      message = accountError(error);
+      bad = true;
+    } finally {
+      pendingActions.delete(id);
+      // A page render may have replaced the original row while the request was pending.
+      const liveRow = document.querySelector(`#claude-accounts [data-claude-id="${CSS.escape(id)}"]`);
+      liveRow?.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.disabled = false; });
+      const refresh = liveRow?.querySelector<HTMLButtonElement>('[data-claude="refresh"]');
+      if (refresh && action === "refresh") {
+        refresh.innerHTML = icon("refresh");
+        refresh.title = "校验";
+      }
+    }
+    panelFeedback(message, bad);
   });
 }

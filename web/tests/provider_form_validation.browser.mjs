@@ -38,6 +38,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/models") return json({models: []});
   if (path === "/api/v1/env-groups") return json({env_groups: []});
   if (path === "/api/v1/codex-accounts") return json({accounts: []});
+  if (path === "/api/v1/agy-accounts") return json({accounts: [], local_login: null});
   if (path === "/api/v1/events") return json({events: [], cursor: 0});
   if (path === "/api/v1/providers" && method === "GET") return json({providers});
   if (path === "/api/v1/providers" && method === "POST") {
