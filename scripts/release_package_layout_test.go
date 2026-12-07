@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // These tests pin the contract between the three pieces that make a Windows
@@ -203,11 +205,42 @@ func TestReleaseWorkflowPublishesRenderedNotes(t *testing.T) {
 	if strings.Contains(workflow, "--generate-notes") {
 		t.Error("Release workflow must not publish GitHub-generated notes")
 	}
-	render := strings.Index(workflow, `python3 scripts/build-release-notes.py "${GITHUB_REF_NAME}" > "$notes"`)
-	publish := strings.Index(workflow, `gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --notes-file "$notes" --title "AHA2 ${GITHUB_REF_NAME}"`)
-	if render < 0 || publish < 0 || render > publish {
-		t.Error("Release workflow must render notes and pass that file to gh release create")
+	var release struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Uses string
+				Run  string
+				With struct {
+					FetchDepth *int `yaml:"fetch-depth"`
+					FetchTags  bool `yaml:"fetch-tags"`
+				}
+			}
+		}
 	}
+	if err := yaml.Unmarshal([]byte(workflow), &release); err != nil {
+		t.Fatalf("parse release workflow: %v", err)
+	}
+	checkoutReady := false
+	for _, step := range release.Jobs["publish-release"].Steps {
+		if step.Uses == "actions/checkout@v5" {
+			checkoutReady = step.With.FetchDepth != nil && *step.With.FetchDepth == 0 && step.With.FetchTags
+		}
+		publish := strings.Index(step.Run, `gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --notes-file "$notes" --title "AHA2 ${GITHUB_REF_NAME}"`)
+		if publish < 0 {
+			continue
+		}
+		if !checkoutReady {
+			t.Error("publish-release must check out with fetch-depth: 0 and fetch-tags: true before publishing")
+		}
+		fetch := strings.Index(step.Run, `git fetch --force --no-tags origin "$tag_ref:$tag_ref"`)
+		render := strings.Index(step.Run, `python3 scripts/build-release-notes.py "${GITHUB_REF_NAME}" > "$notes"`)
+		guard := strings.Index(step.Run, `test -s "$notes"`)
+		if fetch < 0 || fetch >= render || render >= guard || guard >= publish {
+			t.Error("publish-release must fetch the tag, render notes and check test -s before gh release create")
+		}
+		return
+	}
+	t.Error("publish-release must pass rendered notes to gh release create")
 }
 
 func TestReleaseWorkflowRetiredPackageCheckAllowsSyncRPMs(t *testing.T) {

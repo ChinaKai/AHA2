@@ -28,6 +28,7 @@ PLACEHOLDER = re.compile(
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
 DIFF = re.compile(r"^(?:diff --git |@@ |Index: )")
 COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+TAG_SIGNATURE = re.compile(r"^-----BEGIN (?:PGP SIGNATURE|PGP MESSAGE|SIGNED MESSAGE|SSH SIGNATURE)-----", re.MULTILINE)
 
 
 def git(*args):
@@ -88,7 +89,9 @@ def previous_release(target, tag):
     for candidate in git("tag", "--merged", target, "--sort=-version:refname", "--list", "v*").splitlines():
         stable = VERSION.fullmatch(candidate)
         if stable and (upper is None or tuple(map(int, stable.groups())) < upper):
-            return candidate
+            candidate_target = git("rev-parse", "--verify", f"refs/tags/{candidate}^{{commit}}").strip()
+            if candidate_target != target:
+                return candidate
     return None
 
 
@@ -115,13 +118,27 @@ def commit_notes(tag):
     return body + "\n" if body else ""
 
 
+def annotated_notes(ref):
+    if git("cat-file", "-t", ref).strip() != "tag":
+        return ""
+    _, _, message = git("cat-file", "tag", ref).partition("\n\n")
+    signatures = list(TAG_SIGNATURE.finditer(message))
+    if signatures:
+        message = message[:signatures[-1].start()]
+    message = message.lstrip()
+    heading = HEADING.fullmatch(message.partition("\n")[0].strip())
+    if heading and heading[1] == "##" and heading[2] in LANGUAGES:
+        return message
+    return message.partition("\n\n")[2]
+
+
 def build_notes(tag):
     path = ROOT / "docs" / "releases" / f"{tag}.md"
     if path.exists():
         return validate_notes(path.read_text(encoding="utf-8"), f"docs/releases/{tag}.md")
 
-    kind, _, body = git("tag", "--list", "--format=%(objecttype)%00%(contents:body)", tag).partition("\0")
-    if kind == "tag" and nonempty_sections(COMMENT.sub("", body))[1] == set(LANGUAGES):
+    body = annotated_notes(f"refs/tags/{tag}")
+    if nonempty_sections(COMMENT.sub("", body))[1] == set(LANGUAGES):
         return validate_notes(body, f"annotated tag {tag}")
     return commit_notes(tag)
 
@@ -133,7 +150,10 @@ def main():
     if not re.fullmatch(r"v[A-Za-z0-9][A-Za-z0-9._+-]*", args.tag):
         parser.error("expected a v-prefixed release tag")
     try:
-        sys.stdout.buffer.write(build_notes(args.tag).encode("utf-8"))
+        notes = build_notes(args.tag)
+        if not notes.strip():
+            raise ValueError(f"{args.tag}: no usable release notes or commit subjects")
+        sys.stdout.buffer.write(notes.encode("utf-8"))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 

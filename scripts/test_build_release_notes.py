@@ -34,9 +34,12 @@ class ReleaseNotesTest(unittest.TestCase):
             args += ["-m", body]
         self.git(*args)
 
-    def annotate(self, body):
+    def annotate(self, *paragraphs):
         # Git's default tag cleanup strips Markdown headings as comments.
-        self.git("tag", "-f", "-a", "--cleanup=verbatim", "v1.2.0", "-m", "Release title", "-m", body)
+        args = ["tag", "-f", "-a", "--cleanup=verbatim", "v1.2.0"]
+        for paragraph in paragraphs:
+            args += ["-m", paragraph]
+        self.git(*args)
 
     def write_notes(self, content):
         path = self.repo / "docs" / "releases" / "v1.2.0.md"
@@ -51,7 +54,7 @@ class ReleaseNotesTest(unittest.TestCase):
 
     def test_repository_notes_take_precedence(self):
         self.commit("Fix a different problem")
-        self.annotate(BILINGUAL.replace("Fix", "Update"))
+        self.annotate("Release title", BILINGUAL.replace("Fix", "Update"))
         self.write_notes(BILINGUAL)
         result = self.run_notes()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -59,7 +62,7 @@ class ReleaseNotesTest(unittest.TestCase):
 
     def test_incomplete_repository_notes_fail_instead_of_falling_back(self):
         self.commit("Fix a different problem")
-        self.annotate(BILINGUAL)
+        self.annotate("Release title", BILINGUAL)
         for content, missing in [
             ("## English\n\n- Fix the task list\n", "中文"),
             ("## 中文\n\n- 修复任务列表\n", "English"),
@@ -89,10 +92,57 @@ class ReleaseNotesTest(unittest.TestCase):
         self.commit("Fix a different problem")
         for content, expected in [(BILINGUAL, 0), (BILINGUAL + "\n## New Contributors\n", 1)]:
             with self.subTest(expected=expected):
-                self.annotate(content)
+                self.annotate("Release title", content)
                 result = self.run_notes()
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertEqual(result.stdout, BILINGUAL if expected == 0 else "")
+
+    def test_annotated_tag_can_start_with_bilingual_headings(self):
+        self.commit("Fix a different problem")
+        signature = "\n-----BEGIN SSH SIGNATURE-----\nexample\n-----END SSH SIGNATURE-----\n"
+        for suffix in ("", signature):
+            with self.subTest(signed=bool(suffix)):
+                self.annotate(BILINGUAL + suffix)
+                result = self.run_notes()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, BILINGUAL)
+
+    def test_same_commit_retag_prefers_bilingual_notes_and_skips_old_tags_in_fallback(self):
+        self.commit("Already released")
+        self.git("tag", "v1.1.0")
+        self.commit("Fix the task list")
+        self.commit("修复任务列表")
+        self.git("tag", "v1.1.8")
+        self.git("tag", "-a", "v1.1.9", "-m", "Previous release")
+        body = (
+            "## 中文\n\n- 修复 `aha task list`\n- 改善错误提示\n\n"
+            "## English\n\n- Fix `aha task list`\n- Improve the error message\n"
+        )
+        self.annotate("Release title", body)
+        result = self.run_notes()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, body)
+
+        fallback = "## 中文\n\n- 修复任务列表\n\n## English\n\n- Fix the task list\n"
+        self.annotate("Release title only")
+        result = self.run_notes()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, fallback)
+
+        self.git("tag", "-f", "v1.2.0")
+        result = self.run_notes()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, fallback)
+
+    def test_no_usable_notes_or_commit_subjects_fails(self):
+        self.commit("Already released")
+        self.git("tag", "v1.1.0")
+        self.commit("Full Changelog: legacy metadata")
+        self.annotate("Release title only")
+        result = self.run_notes()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("v1.2.0: no usable release notes or commit subjects", result.stderr)
 
     def test_commit_fallback_uses_previous_reachable_stable_tag_and_splits_languages(self):
         self.commit("Already released")
@@ -107,7 +157,7 @@ class ReleaseNotesTest(unittest.TestCase):
         self.commit("New Contributors: legacy metadata")
         self.commit("Full Changelog: legacy metadata")
         self.commit("diff --git a/log b/log")
-        self.annotate("## English\n\nEnglish-only tag text")
+        self.annotate("Release title", "## English\n\nEnglish-only tag text")
         self.commit("After the tagged release")
 
         result = self.run_notes()

@@ -235,6 +235,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Download all packages
         uses: actions/download-artifact@v5
@@ -283,7 +284,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Checkout can replace an annotated tag ref with the event's commit SHA.
+          tag_ref="refs/tags/${GITHUB_REF_NAME}"
+          git fetch --force --no-tags origin "$tag_ref:$tag_ref"
+          tag_commit="$(git rev-parse --verify "${tag_ref}^{commit}")"
+          event_commit="$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          if [ "$tag_commit" != "$event_commit" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} points to $tag_commit, expected $event_commit." >&2
+            exit 1
+          fi
           notes="$(mktemp "${RUNNER_TEMP}/release-notes.XXXXXX")"
           trap 'rm -f "$notes"' EXIT
           python3 scripts/build-release-notes.py "${GITHUB_REF_NAME}" > "$notes"
+          test -s "$notes" || { echo "Release notes for ${GITHUB_REF_NAME} are empty." >&2; exit 1; }
           gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --notes-file "$notes" --title "AHA2 ${GITHUB_REF_NAME}"
