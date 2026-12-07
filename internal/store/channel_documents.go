@@ -45,46 +45,91 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string) (Channe
 // ChannelDocumentTurnScope reads server-written provenance from both the
 // initial batch and live inbox. A channel message confines the entire Turn to
 // its matching route, including when the initial message came from the owner.
-func (s *Store) ChannelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding) (ownerOnly bool, err error) {
+func (s *Store) ChannelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding) (bool, error) {
+	ownerOnly, _, err := s.channelDocumentTurnScope(ctx, turn, binding, false)
+	return ownerOnly, err
+}
+
+func (s *Store) ChannelDocumentWriteTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding) (ownerOnly, writeAllowed bool, err error) {
+	return s.channelDocumentTurnScope(ctx, turn, binding, true)
+}
+
+type channelDocumentProvenance struct {
+	InstanceID     string `json:"instance_id"`
+	ConversationID string `json:"conversation_id"`
+	ReceiptID      string `json:"inbound_receipt_id"`
+	Actor          struct {
+		ID      string `json:"identity_link_id"`
+		Role    string `json:"role"`
+		IsOwner bool   `json:"is_owner"`
+		IsBot   bool   `json:"is_bot"`
+	} `json:"actor"`
+	Route struct {
+		Mode         string `json:"mode"`
+		TargetTaskID string `json:"target_task_id"`
+	} `json:"route"`
+	Permission *struct {
+		ID                 string `json:"id"`
+		Decision           string `json:"decision"`
+		ApplicantID        string `json:"applicant_identity_link_id"`
+		ApplicantReceiptID string `json:"applicant_receipt_id"`
+	} `json:"permission_request"`
+}
+
+type documentApplicant struct {
+	receipt, identity string
+}
+
+func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding, checkWrite bool) (bool, bool, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT source_kind, source_agent_id, payload_json FROM agent_inbox
 		WHERE task_id=? AND target_agent_id=?
 		  AND ((batch_id=? AND batch_id<>'') OR (delivered_turn_id=? AND delivered_turn_id<>''))`,
 		turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer rows.Close()
 	var ownerInput, otherInput bool
+	var approvals []channelDocumentProvenance
+	var applicants []documentApplicant
 	for rows.Next() {
 		var source, sourceAgent, raw string
 		if err := rows.Scan(&source, &sourceAgent, &raw); err != nil {
-			return false, err
+			return false, false, err
 		}
 		var payload map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload == nil {
-			return false, errors.New("invalid document Turn provenance")
+			return false, false, errors.New("invalid document Turn provenance")
 		}
 		if channel, present := payload["channel_context"]; present {
 			otherInput = true
-			var provenance struct {
-				InstanceID     string `json:"instance_id"`
-				ConversationID string `json:"conversation_id"`
-				Route          struct {
-					Mode         string `json:"mode"`
-					TargetTaskID string `json:"target_task_id"`
-				} `json:"route"`
-			}
+			var provenance channelDocumentProvenance
 			if err := json.Unmarshal(channel, &provenance); err != nil ||
 				binding.InstanceID == "" || provenance.InstanceID != binding.InstanceID ||
 				provenance.ConversationID != binding.ConversationID || provenance.Route.Mode != "task_route" ||
 				(provenance.Route.TargetTaskID != "" && provenance.Route.TargetTaskID != turn.TaskID) {
-				return false, errors.New("document Turn provenance does not match its active route")
+				return false, false, errors.New("document Turn provenance does not match its active route")
+			}
+			if !checkWrite {
+				continue
+			}
+			actor := provenance.Actor
+			if provenance.Permission != nil {
+				var receiptID string
+				_ = json.Unmarshal(payload["channel_receipt_id"], &receiptID)
+				if source != "owner_message" || sourceAgent != "owner" || actor.Role != "owner" || actor.IsBot ||
+					receiptID == "" || receiptID != provenance.ReceiptID {
+					return false, false, nil
+				}
+				approvals = append(approvals, provenance)
+			} else if !actor.IsOwner || actor.Role != "owner" || actor.IsBot || actor.ID == "" {
+				applicants = append(applicants, documentApplicant{provenance.ReceiptID, actor.ID})
 			}
 			continue
 		}
 		if _, received := payload["channel_receipt_id"]; received || source == "channel_group_message" || source == "channel_message" {
-			return false, errors.New("channel document Turn provenance is missing")
+			return false, false, errors.New("channel document Turn provenance is missing")
 		}
 		var origin string
 		_ = json.Unmarshal(payload["source"], &origin)
@@ -94,5 +139,38 @@ func (s *Store) ChannelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 			otherInput = true
 		}
 	}
-	return ownerInput && !otherInput, rows.Err()
+	if err := rows.Err(); err != nil {
+		return false, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, false, err
+	}
+	approved := make(map[documentApplicant]bool, len(approvals))
+	for _, provenance := range approvals {
+		permission := provenance.Permission
+		request, err := s.TaskPermissionRequest(ctx, permission.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		// Web resumes against the original receipt and has no channel decider
+		// identity. A card continuation uses the owner identity and card receipt.
+		if permission.Decision != "approved" || request.Status != "approved" || request.TaskID != turn.TaskID ||
+			request.ChannelInstanceID != binding.InstanceID || request.ChannelConversationID != binding.ConversationID ||
+			request.InboundReceiptID == "" || request.InboundReceiptID != permission.ApplicantReceiptID ||
+			request.ApplicantIdentityLinkID == "" || request.ApplicantIdentityLinkID != permission.ApplicantID ||
+			request.DeciderIdentityLinkID != provenance.Actor.ID ||
+			(request.DeciderIdentityLinkID == "" && provenance.ReceiptID != request.InboundReceiptID) {
+			return false, false, nil
+		}
+		approved[documentApplicant{request.InboundReceiptID, request.ApplicantIdentityLinkID}] = true
+	}
+	for _, applicant := range applicants {
+		if !approved[applicant] {
+			return false, false, nil
+		}
+	}
+	return ownerInput && !otherInput, true, nil
 }

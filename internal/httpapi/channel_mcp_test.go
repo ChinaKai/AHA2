@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -113,11 +114,16 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 	check := func(token string, listed bool, wantError string) {
 		t.Helper()
 		status, names, _ := coreMCPToolsList(t, url, token)
-		for _, name := range []string{app.ChannelDocumentToolName, app.ChannelDocumentMediaToolName} {
+		for _, name := range []string{app.ChannelDocumentToolName, app.ChannelDocumentMediaToolName, app.ChannelDocumentWriteToolName} {
 			if status != http.StatusOK || slices.Contains(names, name) != listed {
 				t.Fatalf("status=%d tools=%v, want %s listed=%v", status, names, name, listed)
 			}
-			call := coreMCPCallTool(t, url, token, name, args)
+			toolArgs := args
+			if name == app.ChannelDocumentWriteToolName {
+				toolArgs = maps.Clone(args)
+				toolArgs["action"] = "list_blocks"
+			}
+			call := coreMCPCallTool(t, url, token, name, toolArgs)
 			if !call.IsError || !strings.HasPrefix(call.Text, wantError) {
 				t.Fatalf("%s call=%#v, want %q", name, call, wantError)
 			}
@@ -125,7 +131,7 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 		t.Logf("tools/list status=%d tools=%v outcome=%s", status, names, wantError)
 	}
 	check(token, true, "channel_doc_instance_unavailable:")
-	if _, names, _ := coreMCPToolsList(t, url, token); !slices.Equal(names, []string{app.ChannelDocumentToolName, app.ChannelDocumentMediaToolName}) {
+	if _, names, _ := coreMCPToolsList(t, url, token); !slices.Equal(names, []string{app.ChannelDocumentToolName, app.ChannelDocumentMediaToolName, app.ChannelDocumentWriteToolName}) {
 		t.Fatalf("unbound Main tools=%v, want only the document tools", names)
 	}
 
@@ -282,7 +288,7 @@ func seedDocumentChannelInbox(t *testing.T, h *coreMCPHarness, task domain.Task,
 
 func seedDocumentInbox(t *testing.T, h *coreMCPHarness, task domain.Task, turn domain.Turn, sender, source, payload string, live bool) {
 	t.Helper()
-	db, err := sql.Open("sqlite", h.dbPath)
+	db, err := sql.Open("sqlite", h.dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

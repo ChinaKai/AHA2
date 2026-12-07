@@ -51,7 +51,7 @@ type ChannelDocumentMedia struct {
 
 func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallContext, args json.RawMessage) (ChannelDocumentMedia, error) {
 	taskID := call.Task.ID
-	access, allowed := s.channelDocumentTurnAccess(ctx, call, false)
+	access, allowed := s.channelDocumentTurnAccess(ctx, call, false, false)
 	if !allowed {
 		s.auditChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, "", "", "channel_doc_forbidden")
 		return ChannelDocumentMedia{}, ErrAgentCallForbidden
@@ -67,7 +67,7 @@ func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallC
 		return ChannelDocumentMedia{}, ErrAgentReadOnly
 	}
 	var result ChannelDocumentMedia
-	err := s.withChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, access, input.channelDocumentInput, func(provider string) (channelDocumentAction, error) {
+	err := s.withChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, access, input.channelDocumentInput, "", func(provider string) (channelDocumentAction, error) {
 		if provider != "feishu" {
 			return nil, errUnsupportedDocumentProvider
 		}

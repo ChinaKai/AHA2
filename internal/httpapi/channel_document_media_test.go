@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/channel"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 )
@@ -23,6 +24,8 @@ import (
 type documentMediaMCPFixture struct {
 	*coreMCPHarness
 	task              domain.Task
+	turn              domain.Turn
+	endpoint          domain.ChannelEndpoint
 	instance          domain.ChannelInstance
 	token, channelURL string
 	coreURL           string
@@ -42,6 +45,10 @@ func newDocumentMediaMCPFixture(t *testing.T) documentMediaMCPFixture {
 		AppID: "fixture-app", CredentialConfigured: true, CredentialRef: "fixture-ref",
 		Config: map[string]any{"tenant_brand": "lark"}, CreatedAt: now, UpdatedAt: now,
 	}
+	endpoint := domain.ChannelEndpoint{
+		ID: "document-group-endpoint", InstanceID: instance.ID, Kind: domain.ChannelEndpointGroupDigitalHuman,
+		Enabled: true, CreatedAt: now, UpdatedAt: now,
+	}
 	files, err := secrets.Open(filepath.Join(t.TempDir(), "secrets.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -56,19 +63,23 @@ func newDocumentMediaMCPFixture(t *testing.T) documentMediaMCPFixture {
 				Enabled: true, DiscoveredAt: now, UpdatedAt: now,
 			})
 		},
-		func() error { return h.database.CreateChannelInstance(h.ctx, instance, nil) },
+		func() error {
+			return h.database.CreateChannelInstance(h.ctx, instance, []domain.ChannelEndpoint{endpoint})
+		},
 	} {
 		if err := setup(); err != nil {
 			t.Fatal(err)
 		}
 	}
+	service := app.NewService(h.database, files, app.StubExecutor{})
+	channels := channel.New(channel.Config{Store: h.database, App: service, Secrets: files, DataDir: t.TempDir()})
 	server := httptest.NewServer(New(Config{
-		Store: h.database, App: app.NewService(h.database, files, app.StubExecutor{}), AgentCapabilities: h.caps,
+		Store: h.database, App: service, AgentCapabilities: h.caps, Channels: channels,
 	}).Handler())
 	t.Cleanup(server.Close)
 	setCoreSnapshotPermissions(t, h.dbPath, task.RuntimeConfigSnapshotID, `{"filesystem":"workspace-write","approval":"never"}`)
 	return documentMediaMCPFixture{
-		coreMCPHarness: h, task: task, instance: instance, token: h.issue(task.ID, turn.AgentID, turn.ID),
+		coreMCPHarness: h, task: task, turn: turn, endpoint: endpoint, instance: instance, token: h.issue(task.ID, turn.AgentID, turn.ID),
 		channelURL: server.URL + "/api/v1/agent/channel/mcp",
 		coreURL:    server.URL + "/api/v1/agent/core/mcp",
 	}

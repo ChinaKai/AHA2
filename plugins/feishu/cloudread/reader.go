@@ -154,7 +154,11 @@ type Error struct {
 func (e Error) Error() string      { return e.code + ": " + e.message }
 func (e Error) ResultCode() string { return e.code }
 
-func toolError(ctx context.Context, err error) error {
+func toolError(ctx context.Context, err error) Error {
+	var coded Error
+	if errors.As(err, &coded) {
+		return coded
+	}
 	var response readError
 	var clientTimeout *larkcore.ClientTimeoutError
 	var serverTimeout *larkcore.ServerTimeoutError
@@ -188,6 +192,6 @@ func toolError(ctx context.Context, err error) error {
 	return Error{"channel_doc_upstream_error", "飞书云文档接口返回异常"}
 }
 
-func resourcePermissionError() error {
+func resourcePermissionError() Error {
 	return Error{"channel_doc_resource_denied", "请将所选渠道的机器人添加为文档协作者，或将应用加入知识库成员"}
 }

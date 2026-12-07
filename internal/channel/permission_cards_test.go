@@ -248,3 +248,60 @@ func TestTaskPermissionCardDecisionsNotifyTerminalTask(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskPermissionCardApprovalAuthorizesDocumentContinuation(t *testing.T) {
+	f := newPermissionCardFixture(t)
+	if _, err := f.database.ActivateOwnerChannelTaskRoute(f.ctx, f.instance.ID, f.conversation.ID, f.task.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	applicant := f.processingReceipt(t, "document-applicant-receipt")
+	if err := f.database.FinishChannelInbox(f.ctx, applicant.ID, applicant.LeaseID, "processed", f.conversation.ID, "", "delivered_to_task", f.now); err != nil {
+		t.Fatal(err)
+	}
+	request, err := f.appService.CreateTaskPermissionRequest(f.ctx, app.TaskPermissionRequestInput{
+		TaskID: f.task.ID, ChannelInstanceID: f.instance.ID, ChannelConversationID: f.conversation.ID,
+		InboundReceiptID: applicant.ID, ApplicantIdentityLinkID: "member-1", ApplicantName: "申请人",
+		Action: "上传飞书文档附件", Scope: "fixture-doc / report.txt", Reason: "提供审阅附件", Risk: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actionID, err := f.service.SendTaskPermissionRequestCard(f.ctx, f.instance.ID, f.conversation.ID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.appService.SetTaskPermissionRequestChannelAction(f.ctx, request.ID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	const messageID = "permission-confirmation-card"
+	if err := f.database.BindChannelActionProviderMessage(f.ctx, actionID, f.instance.ID, f.conversation.ID, messageID); err != nil {
+		t.Fatal(err)
+	}
+	cardReceipt := f.processingReceipt(t, "document-card-receipt")
+	if err := f.service.processCardAction(f.ctx, cardReceipt, f.instance, domain.ChannelInboundEnvelope{
+		ExternalChatID: f.conversation.ExternalChatID, ExternalSenderID: f.identity.ExternalUserID,
+		CardAction: map[string]any{"action_id": actionID, "provider_message_id": messageID, "decision": "confirm"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := f.database.LatestTurnForAgent(f.ctx, f.task.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channelCtx, err := f.database.ChannelContextForReceipt(f.ctx, f.task.ID, turn.ID, cardReceipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permission, _ := channelCtx["permission_request"].(map[string]any)
+	if permission["id"] != request.ID || permission["applicant_receipt_id"] != applicant.ID {
+		t.Fatalf("bad card continuation context: %+v", channelCtx)
+	}
+	binding, err := f.database.ChannelDocumentRoute(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cross, allow, err := f.database.ChannelDocumentWriteTurnScope(f.ctx, turn, binding)
+	if err != nil || cross || !allow {
+		t.Fatalf("Feishu approval scope = cross %v, write %v, %v", cross, allow, err)
+	}
+}

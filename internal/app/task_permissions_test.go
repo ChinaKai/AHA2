@@ -150,7 +150,7 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolved, changed, err := fixture.service.ResolveTaskPermissionRequest(
-		fixture.ctx, request.ID, "approve", "owner-1", "Owner", "同意",
+		fixture.ctx, request.ID, "approve", "", "Owner", "同意",
 	)
 	if err != nil || !changed {
 		t.Fatalf("resolved=%#v changed=%v err=%v", resolved, changed, err)
@@ -179,4 +179,12 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 	); err != nil || conversationStatus.State != "processed" {
 		t.Fatalf("continuation changed receipt state=%#v err=%v", conversationStatus, err)
 	}
+	binding, err := fixture.database.ChannelDocumentRoute(fixture.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cross, write, err := fixture.database.ChannelDocumentWriteTurnScope(fixture.ctx, turn, binding); err != nil || cross || !write {
+		t.Fatalf("Web continuation scope = cross=%v write=%v err=%v", cross, write, err)
+	}
+
 }

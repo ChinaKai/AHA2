@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	feishuPermissionCatalogVersion = 7
+	feishuPermissionCatalogVersion = 8
 )
 
 type onboardingPermissionDefinition struct {
@@ -65,6 +65,11 @@ var feishuPermissionCatalog = []onboardingPermissionDefinition{
 		ID: "cloud_docs_media", Name: "云文档图片与附件下载", Sensitive: true,
 		Description: "下载新版云文档内的图片和附件。列举和下载都需要云文档只读权限。首次开启需扫码授权。",
 		Scopes:      []string{"docs:document.media:download"},
+	},
+	{
+		ID: "cloud_docs_write", Name: "云文档编辑与上传附件", Sensitive: true,
+		Description: "编辑新版云文档内容，向文档上传文件和图片。解析知识库链接和读取文档块需要云文档只读权限。首次开启需扫码增量授权并发布应用版本。",
+		Scopes:      []string{"docx:document", "docs:document.media:upload"},
 	},
 	{
 		ID: "cards", Name: "交互卡片与菜单", Required: true,

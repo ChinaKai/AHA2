@@ -110,7 +110,7 @@ func channelMCPTools() []mcpTool {
 }
 
 func channelDocumentMCPTools() []mcpTool {
-	specs := []gateway.ChatTool{app.ChannelDocumentTool(), app.ChannelDocumentMediaTool()}
+	specs := []gateway.ChatTool{app.ChannelDocumentTool(), app.ChannelDocumentMediaTool(), app.ChannelDocumentWriteTool()}
 	tools := make([]mcpTool, 0, len(specs))
 	for _, spec := range specs {
 		tools = append(tools, mcpTool{Name: spec.Name, Description: spec.Description, InputSchema: spec.Parameters})
@@ -122,8 +122,8 @@ func channelRoutingMCPTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name: "channel_reply",
-			Description: "Reply to a channel message routed to this Turn. Pass inbound_receipt_id for live inbox messages. Group replies quote and mention the sender automatically. " +
-				"For a post requested by the Owner in Web without a channel receipt, use channel_outreach when available.",
+			Description: "Reply to routed input. Groups quote and @ the sender. " +
+				"For Owner Web posts use channel_outreach.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -131,7 +131,7 @@ func channelRoutingMCPTools() []mcpTool {
 						"type": "string", "description": "1-4000 characters.",
 					},
 					"inbound_receipt_id": map[string]any{
-						"type": "string", "description": "Defaults to the Turn's routed receipt.",
+						"type": "string", "description": "Set for live input.",
 					},
 					"attachment_ids": map[string]any{
 						"type":  "array",
@@ -139,7 +139,7 @@ func channelRoutingMCPTools() []mcpTool {
 					},
 					"mention_identity_link_ids": map[string]any{
 						"type":  "array",
-						"items": map[string]any{"type": "string"}, "description": "Group only: IDs from channel_contacts for additional people who must act. Omit typed @names.",
+						"items": map[string]any{"type": "string"}, "description": "Extra group mentions from channel_contacts.",
 					},
 				},
 				"required":             []string{"message"},
@@ -148,18 +148,18 @@ func channelRoutingMCPTools() []mcpTool {
 		},
 		{
 			Name:        "channel_request_permission",
-			Description: "Ask the channel owner to approve a non-owner group participant's sensitive request. Wait for approval before acting.",
+			Description: "Ask Owner to approve a group request. Wait for approval.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"inbound_receipt_id": map[string]any{
-						"type": "string", "description": "Receipt of the requesting message.",
+						"type": "string", "description": "Use for live input.",
 					},
 					"action": map[string]any{
 						"type": "string", "description": "1-800 characters.",
 					},
 					"scope": map[string]any{
-						"type": "string", "description": "Exact affected files, commands, branch, environment or data.",
+						"type": "string", "description": "Exact resources affected.",
 					},
 					"reason": map[string]any{
 						"type": "string",
@@ -175,7 +175,7 @@ func channelRoutingMCPTools() []mcpTool {
 		},
 		{
 			Name:        "channel_reply_decision",
-			Description: "End replies for this Turn's Feishu topic or private receipt. Reply first if needed. Reason appears on the status card.",
+			Description: "Close a Feishu topic or DM receipt after replying. Reason appears on the status card.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -183,7 +183,7 @@ func channelRoutingMCPTools() []mcpTool {
 						"type": "string", "description": "1-300 characters.",
 					},
 					"inbound_receipt_id": map[string]any{
-						"type": "string", "description": "Defaults to the Turn's routed receipt.",
+						"type": "string", "description": "Set for live input.",
 					},
 				},
 				"required":             []string{"reason"},
@@ -197,10 +197,10 @@ func channelRoutingMCPTools() []mcpTool {
 func channelContactsMCPTool() mcpTool {
 	return mcpTool{
 		Name:        "channel_contacts",
-		Description: "List mentionable contacts for this Task's group route. Use their identity_link_id with channel_reply or channel_outreach.",
+		Description: "Get group mention IDs for channel_reply or channel_outreach.",
 		InputSchema: map[string]any{
 			"type": "object", "properties": map[string]any{},
-			"required": []string{}, "additionalProperties": false,
+			"additionalProperties": false,
 		},
 	}
 }
@@ -236,13 +236,13 @@ func channelOutreachMCPTool() mcpTool {
 func channelTopicWakeMCPTool() mcpTool {
 	return mcpTool{
 		Name:        "channel_revoke_topic_wake",
-		Description: "Require a new @mention for the resolved Feishu topic. Use chat_id/thread_id from channel-context.json and this Turn's receipt.",
+		Description: "Require @mention again. Use channel-context.json IDs and this Turn's receipt.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"chat_id":            map[string]any{"type": "string"},
 				"thread_id":          map[string]any{"type": "string"},
-				"inbound_receipt_id": map[string]any{"type": "string", "description": "Defaults to latest topic receipt this Turn. After restoration, pass a newer one."},
+				"inbound_receipt_id": map[string]any{"type": "string", "description": "Defaults to latest this Turn. After restoration use a newer receipt."},
 				"reason":             map[string]any{"type": "string", "maxLength": 300},
 			},
 			"required": []string{"chat_id", "thread_id"}, "additionalProperties": false,
@@ -276,17 +276,24 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 	if len(call.Arguments) == 0 {
 		call.Arguments = json.RawMessage(`{}`)
 	}
-	if call.Name == app.ChannelDocumentToolName || call.Name == app.ChannelDocumentMediaToolName {
-		agentCall, err := s.app.AgentCallContext(request.Context(), claims, true)
-		if err != nil {
-			toolError(err.Error())
-			return
-		}
+	switch call.Name {
+	case app.ChannelDocumentToolName, app.ChannelDocumentMediaToolName, app.ChannelDocumentWriteToolName:
+		ctx := request.Context()
 		var result any
-		if call.Name == app.ChannelDocumentToolName {
-			result, err = s.app.AgentReadChannelDocument(request.Context(), agentCall, call.Arguments)
+		var err error
+		if call.Name == app.ChannelDocumentWriteToolName {
+			result, err = s.app.AgentChannelDocumentWrite(ctx, claims, false, call.Arguments)
 		} else {
-			result, err = s.app.AgentChannelDocumentMedia(request.Context(), agentCall, call.Arguments)
+			agentCall, contextErr := s.app.AgentCallContext(ctx, claims, true)
+			if contextErr != nil {
+				toolError(contextErr.Error())
+				return
+			}
+			if call.Name == app.ChannelDocumentToolName {
+				result, err = s.app.AgentReadChannelDocument(ctx, agentCall, call.Arguments)
+			} else {
+				result, err = s.app.AgentChannelDocumentMedia(ctx, agentCall, call.Arguments)
+			}
 		}
 		if err != nil {
 			toolError(err.Error())

@@ -139,7 +139,7 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 	request, err := appService.CreateTaskPermissionRequest(ctx, app.TaskPermissionRequestInput{
 		TaskID: task.ID, InboundReceiptID: receipt.ID, ChannelInstanceID: instance.ID,
 		ChannelConversationID: conversation.ID, ApplicantIdentityLinkID: "permission-member",
-		ApplicantName: "张三", Action: "push main", Reason: "联调需要", Risk: "medium",
+		ApplicantName: "张三", Action: "修改飞书云文档", Scope: "wiki/fixture, block=text", Reason: "联调需要", Risk: "medium",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -169,4 +169,24 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 		permission["applicant_identity_link_id"] != "permission-member" {
 		t.Fatalf("web approval continuation channel context=%#v", channelContext)
 	}
+	binding, err := database.ChannelDocumentRoute(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossInstance, allowWrite, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding)
+	if err != nil || !allowWrite || crossInstance {
+		t.Fatalf("Web approval did not authorize a route-bound document write: cross=%v write=%v err=%v", crossInstance, allowWrite, err)
+	}
+	harness := &coreMCPHarness{ctx: ctx, dbPath: filepath.Join(database.DataDir(), "aha2.db")}
+	seedDocumentInbox(t, harness, task, turn, "channel", "channel_group_message", `{
+		"channel_context":{
+			"instance_id":"permission-instance","conversation_id":"permission-conversation",
+			"inbound_receipt_id":"different-live-request","route":{"mode":"task_route"},
+			"actor":{"identity_link_id":"permission-member","role":"participant","is_owner":false}
+		}
+	}`, true)
+	if _, allowWrite, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding); err != nil || allowWrite {
+		t.Fatalf("Web continuation also authorized a different live request: write=%v err=%v", allowWrite, err)
+	}
+
 }
