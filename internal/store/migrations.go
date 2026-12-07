@@ -4437,6 +4437,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateRuntimeAccountMode(ctx); err != nil {
 		return fmt.Errorf("apply schema v177 runtime account mode: %w", err)
 	}
+	if err := s.migratePetInsightsIndexes(ctx); err != nil {
+		return fmt.Errorf("apply schema v178 pet insights indexes: %w", err)
+	}
 	return nil
 }
 

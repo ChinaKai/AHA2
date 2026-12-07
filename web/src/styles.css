@@ -4464,7 +4464,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-record-section > header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); border-bottom: 1px solid var(--color-border-subtle); }
 .pet-record-section h3, .assistant-settings-inline .pet-settings-column h3 { margin: 0 0 var(--space-1); color: var(--color-text); font-size: var(--font-size-16); letter-spacing: normal; }
 .pet-record-scroll { min-width: 0; min-height: 0; padding-top: var(--space-2); }
-.pet-record-scroll:focus-visible, .pet-record-toc button:focus-visible, .pet-record-picker button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.pet-record-scroll:focus-visible, .pet-record-toc button:focus-visible, .pet-record-picker button:focus-visible, #pet-record-worklog .pet-record-document:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
 .pet-record-table { table-layout: fixed; border-collapse: collapse; width: 100%; }
 .pet-record-table :is(th,td) { padding: var(--space-2) var(--space-1); text-align: start; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--color-border-subtle); }
 .pet-record-table th { text-transform: none; letter-spacing: normal; font-weight: 400; color: var(--color-text-muted); font-size: var(--font-size-13); background: transparent; }
@@ -4483,6 +4483,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-record-tag:is([data-level="rejected"],[data-level="high"]) { color: var(--color-danger-ink); background: var(--color-danger-soft); }
 .pet-record-tag:is([data-level="open"],[data-level="medium"]) { color: var(--color-warning-ink); background: var(--color-warning-soft); }
 .pet-record-picker { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-bottom: var(--space-2); }
+.pet-record-picker button { white-space: nowrap; flex-shrink: 0; }
 .pet-record-document > header { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; }
 .pet-record-document h4 { margin: 0; font-size: var(--font-size-14); overflow-wrap: anywhere; }
 .pet-document-markdown, .pet-record-ledger { margin-top: var(--space-2); overflow-wrap: anywhere; }
@@ -4498,14 +4499,6 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .pet-record-ledger-toggle[hidden] { display: none; }
 .pet-record-promises, .pet-record-worklog-layout { display: grid; gap: var(--space-2); align-items: start; }
 .pet-record-promises { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.pet-record-worklog-layout { grid-template-columns: auto minmax(0, 1fr); }
-.pet-record-worklog-layout .pet-record-picker { flex-direction: column; flex-wrap: nowrap; max-height: calc(48 * var(--layout-dvh)); overflow-y: auto; }
-/* The task title gets what the short columns leave, so a long title stays on
-   one line on a wide page; the actions keep room for three buttons. */
-.pet-recent-table :is(th, td):nth-child(2) { width: 12%; }
-.pet-recent-table :is(th, td):nth-child(3) { width: 17%; }
-.pet-recent-table :is(th, td):nth-child(4) { width: 10%; }
-.pet-recent-table :is(th, td):last-child { width: max(23%, 232px); }
 .pet-recent-table tbody :is(th, td) { padding-block: var(--space-1); vertical-align: middle; }
 .pet-recent-table .pet-watch-row-actions button { min-height: 28px; padding-block: var(--space-1); }
 [data-pet-record-knowledge] { display: grid; gap: var(--space-2); }
@@ -4545,6 +4538,17 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   .pet-record-toc { align-self: stretch; align-content: start; }
   .pet-record-section { height: 100%; min-height: 0; }
   .pet-record-scroll { flex: 1; overflow-y: auto; }
+  #pet-record-worklog .pet-record-scroll:has(> .pet-record-worklog-layout) { display: flex; flex-direction: column; overflow: clip; }
+  .pet-record-worklog-layout {
+    flex: 1;
+    min-height: 0;
+    grid-template: minmax(0, 1fr) / 128px minmax(0, 1fr);
+    align-items: stretch;
+  }
+  .pet-record-worklog-layout > * { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .pet-record-dates { scrollbar-gutter: stable; }
+  .pet-record-dates .pet-record-picker { flex-direction: column; flex-wrap: nowrap; }
+  .pet-record-dates .knowledge-list-footer { display: grid; padding-inline: var(--space-1); }
   .assistant-settings-inline .assistant-settings-body { grid-template-columns: repeat(3,minmax(0,1fr)); }
   .pet-workbench-settings, .pet-workbench-settings .assistant-settings-inline, .pet-workbench-settings .assistant-settings-card { height: 100%; min-height: 0; }
   .pet-workbench-settings .assistant-settings-body { flex: 0 1 auto; min-height: 0; grid-template-rows: minmax(0, 1fr); overflow: hidden; }
@@ -4554,8 +4558,15 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 
 @container ui-viewport (max-width: 1099px) or (max-height: 639px) {
   .pet-records, .pet-record-promises, .pet-record-worklog-layout { grid-template-columns: minmax(0, 1fr); }
-  .pet-record-worklog-layout .pet-record-picker { flex-direction: row; flex-wrap: wrap; max-height: none; overflow: visible; }
   .pet-record-tag { overflow-wrap: anywhere; }
+}
+
+@container ui-viewport (min-width: 1100px) {
+  /* Leave most of the width to the title and room for three action buttons. */
+  .pet-recent-table th:nth-child(2) { width: 12%; }
+  .pet-recent-table th:nth-child(3) { width: 17%; }
+  .pet-recent-table th:nth-child(4) { width: 10%; }
+  .pet-recent-table th:last-child { width: max(23%, 232px); }
 }
 
 .pet-mobile-cell-label { display: none; }

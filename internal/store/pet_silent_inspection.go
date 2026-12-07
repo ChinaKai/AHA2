@@ -146,11 +146,25 @@ func (s *Store) RecordPetSilentInspection(ctx context.Context, taskID string, no
 	return event, tx.Commit()
 }
 
+const petSilentInspectionCountFilter = `
+	AND rtrim(occurred_at,'Z')>=rtrim(?,'Z') AND rtrim(occurred_at,'Z')<rtrim(?,'Z')`
+
+// Pin the partial index so a database without statistics cannot choose the
+// much larger aggregate history. In the fallback, unary + excludes the
+// aggregate filters from index selection so SQLite can use the v170 index.
+const (
+	petSilentInspectionCountQuery = `SELECT COUNT(*) FROM events INDEXED BY idx_pet_silent_inspection_task_at
+		WHERE type='pet_silent_inspection' AND aggregate_type='task' AND aggregate_id=?` + petSilentInspectionCountFilter
+	petSilentInspectionCountFallback = `SELECT COUNT(*) FROM events
+		WHERE type='pet_silent_inspection' AND +aggregate_type='task' AND +aggregate_id=?` + petSilentInspectionCountFilter
+)
+
 func (s *Store) CountPetSilentInspections(ctx context.Context, taskID string, from, to time.Time) (int, error) {
+	args := []any{taskID, timeString(from), timeString(to)}
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events
-		WHERE type='pet_silent_inspection' AND aggregate_type='task' AND aggregate_id=?
-		AND rtrim(occurred_at,'Z')>=rtrim(?,'Z') AND rtrim(occurred_at,'Z')<rtrim(?,'Z')`,
-		taskID, timeString(from), timeString(to)).Scan(&count)
+	err := s.db.QueryRowContext(ctx, petSilentInspectionCountQuery, args...).Scan(&count)
+	if isMissingIndexError(err) {
+		err = s.db.QueryRowContext(ctx, petSilentInspectionCountFallback, args...).Scan(&count)
+	}
 	return count, err
 }

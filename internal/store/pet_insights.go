@@ -11,8 +11,7 @@ import (
 
 // Window reads for the pet workbench "last 7 days" block. Every query bounds
 // its rows in SQL by a [from, to) time window, so the work is proportional to
-// the rows inside the window rather than to the whole table. Times are stored
-// as RFC 3339 UTC strings (timeString), which compare correctly as text.
+// the rows inside the window rather than to the whole table.
 
 // The window queries are constants so the store tests can EXPLAIN them.
 const (
@@ -23,7 +22,8 @@ const (
 		GROUP BY kind,status ORDER BY kind,status`
 
 	petMainTurnWindowFilter = ` FROM turns
-		WHERE task_id=? AND agent_id='main' AND started_at<>'' AND started_at>=? AND started_at<?`
+		WHERE task_id=? AND agent_id='main' AND started_at<>''
+		AND rtrim(started_at,'Z')>=rtrim(?,'Z') AND rtrim(started_at,'Z')<rtrim(?,'Z')`
 
 	petMainTurnWindowCountQuery = `SELECT COUNT(*),
 		COALESCE(SUM(CASE WHEN UPPER(SUBSTR(LTRIM(result, ' '||char(9)||char(10)||char(13)),1,4))='NOOP' THEN 1 ELSE 0 END),0)` +
@@ -31,6 +31,34 @@ const (
 
 	petMainTurnWindowUsageQuery = `SELECT ` + turnTokenUsageColumns + petMainTurnWindowFilter + ` ORDER BY sequence`
 )
+
+func (s *Store) migratePetInsightsIndexes(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=178)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	// Strip the UTC suffix so whole-second timestamps sort before timestamps
+	// with a fraction in the same second. Leave wide Turn payloads out of the
+	// index: only rows in the selected window need a table lookup.
+	// Include the event type in the partial index so the count is covered.
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_pet_silent_inspection_task_at
+			ON events(aggregate_type, aggregate_id, rtrim(occurred_at,'Z'), type)
+			WHERE type='pet_silent_inspection';
+		CREATE INDEX IF NOT EXISTS idx_turns_agent_started_at
+			ON turns(task_id, agent_id, rtrim(started_at,'Z')) WHERE started_at<>'';
+		CREATE INDEX IF NOT EXISTS idx_agent_inbox_task_batch_source
+			ON agent_inbox(task_id, batch_id, source_kind);
+		INSERT INTO schema_migrations(version,applied_at) VALUES(178,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 func petActionEventsQuery(kinds int) string {
 	return `SELECT kind,detail FROM pet_events
@@ -108,11 +136,8 @@ type PetTurnWindowCounts struct {
 
 // CountMainTurnsStartedInWindow counts the Task's Main Agent Turns whose
 // started_at is in [from, to), and how many of those replied with NOOP (the
-// trimmed result starts with "NOOP", case-insensitive). The filter uses
-// idx_turns_agent (task_id, agent_id, sequence) to stay inside this Task's
-// Main Turns (checked with EXPLAIN QUERY PLAN in the store tests);
-// started_at itself is not indexed, so the window is applied to those rows.
-// The pet Task's own Turn count is what bounds the work.
+// trimmed result starts with "NOOP", case-insensitive). The index bounds the
+// table lookups to Main Turns started in the window.
 func (s *Store) CountMainTurnsStartedInWindow(ctx context.Context, taskID string, from, to time.Time) (PetTurnWindowCounts, error) {
 	var counts PetTurnWindowCounts
 	err := s.db.QueryRowContext(ctx, petMainTurnWindowCountQuery, taskID, timeString(from), timeString(to)).Scan(&counts.Started, &counts.Noop)
@@ -174,17 +199,23 @@ func (s *Store) LatestFinishedMainTurnAt(ctx context.Context, taskID string) (ti
 // instead. sql.ErrNoRows means there is none.
 func (s *Store) LatestFinishedMainTurnReply(ctx context.Context, taskID string, wakeOnly bool) (PetLastReply, error) {
 	query := `
-		SELECT t.id,t.status,t.result,t.finished_at,
-		       EXISTS(SELECT 1 FROM agent_inbox i WHERE t.inbox_batch_id<>'' AND i.batch_id=t.inbox_batch_id AND i.task_id=t.task_id AND i.source_kind=?),
-		       EXISTS(SELECT 1 FROM agent_inbox i WHERE t.inbox_batch_id<>'' AND i.batch_id=t.inbox_batch_id AND i.task_id=t.task_id AND i.source_kind<>?)
-		FROM turns t
-		WHERE t.task_id=? AND t.agent_id='main' AND t.finished_at<>'' AND TRIM(t.result)<>''`
-	args := []any{domain.PetWakeSourceKind, domain.PetWakeSourceKind, taskID}
+		WITH latest AS (
+			SELECT t.id,t.status,t.result,t.finished_at,t.task_id,t.inbox_batch_id
+			FROM turns t
+			WHERE t.task_id=? AND t.agent_id='main' AND t.finished_at<>'' AND TRIM(t.result)<>''`
+	args := []any{taskID}
 	if wakeOnly {
 		query += ` AND t.inbox_batch_id<>'' AND EXISTS(SELECT 1 FROM agent_inbox i WHERE i.batch_id=t.inbox_batch_id AND i.task_id=t.task_id AND i.source_kind=?)`
 		args = append(args, domain.PetWakeSourceKind)
 	}
-	query += ` ORDER BY t.sequence DESC LIMIT 1`
+	query += `
+			ORDER BY t.sequence DESC LIMIT 1
+		)
+		SELECT t.id,t.status,t.result,t.finished_at,
+		       EXISTS(SELECT 1 FROM agent_inbox i WHERE t.inbox_batch_id<>'' AND i.batch_id=t.inbox_batch_id AND i.task_id=t.task_id AND i.source_kind=?),
+		       EXISTS(SELECT 1 FROM agent_inbox i WHERE t.inbox_batch_id<>'' AND i.batch_id=t.inbox_batch_id AND i.task_id=t.task_id AND i.source_kind<>?)
+		FROM latest t`
+	args = append(args, domain.PetWakeSourceKind, domain.PetWakeSourceKind)
 	var reply PetLastReply
 	var finished string
 	var fromWake, mixed int

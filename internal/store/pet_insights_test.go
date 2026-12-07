@@ -34,11 +34,7 @@ func petInsightsPlan(t *testing.T, database *Store, query string, args ...any) s
 	return strings.Join(details, "\n")
 }
 
-// TestPetInsightsWindowQueriesUseTheirIndexes pins the access path of each
-// window query: pet events walk idx_pet_events_at, the pet Task's Turns walk
-// a turns index keyed by task_id, and approvals (no created_at index) scan the
-// table. It also times the reads on a populated database; the numbers are
-// logged for the record, not asserted.
+// Check the window queries against a database without ANALYZE statistics.
 func TestPetInsightsWindowQueriesUseTheirIndexes(t *testing.T) {
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
@@ -48,6 +44,10 @@ func TestPetInsightsWindowQueriesUseTheirIndexes(t *testing.T) {
 	defer database.Close()
 	now := time.Date(2026, 11, 26, 2, 0, 0, 0, time.UTC)
 	from, to := now.AddDate(0, 0, -8), now
+	var analyzed bool
+	if err := database.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')`).Scan(&analyzed); err != nil || analyzed {
+		t.Fatalf("want a database without ANALYZE statistics: analyzed=%v err=%v", analyzed, err)
+	}
 
 	plan := petInsightsPlan(t, database, petActionEventsQuery(3), timeString(from), timeString(to), "pet", "a", "b", "c")
 	t.Logf("action events plan:\n%s", plan)
@@ -58,11 +58,17 @@ func TestPetInsightsWindowQueriesUseTheirIndexes(t *testing.T) {
 	if !strings.Contains(plan, "idx_pet_events_at") {
 		t.Fatalf("event count does not use idx_pet_events_at:\n%s", plan)
 	}
+	plan = petInsightsPlan(t, database, petSilentInspectionCountQuery, "task_pet", timeString(from), timeString(to))
+	t.Logf("silent inspection count plan:\n%s", plan)
+	if !strings.Contains(plan, "USING COVERING INDEX idx_pet_silent_inspection_task_at (aggregate_type=? AND aggregate_id=? AND <expr>>? AND <expr><?)") ||
+		strings.Contains(plan, "idx_events_aggregate") {
+		t.Fatalf("silent inspection count must use the partial index for the task and time range:\n%s", plan)
+	}
 	for name, query := range map[string]string{"count": petMainTurnWindowCountQuery, "usage": petMainTurnWindowUsageQuery} {
 		plan = petInsightsPlan(t, database, query, "task_pet", timeString(from), timeString(to))
 		t.Logf("turn %s plan:\n%s", name, plan)
-		if !strings.Contains(plan, "SEARCH turns USING") || !strings.Contains(plan, "task_id=?") {
-			t.Fatalf("turn %s query is not a task_id index search:\n%s", name, plan)
+		if !strings.Contains(plan, "idx_turns_agent_started_at (task_id=? AND agent_id=? AND <expr>>? AND <expr><?)") {
+			t.Fatalf("turn %s query must use the new index for the task, agent and time range:\n%s", name, plan)
 		}
 	}
 	plan = petInsightsPlan(t, database, petApprovalWindowCountsQuery, timeString(from), timeString(to))
@@ -130,6 +136,88 @@ func TestPetInsightsWindowQueriesUseTheirIndexes(t *testing.T) {
 	}
 	t.Logf("window reads on 20000 events / 2000 approvals / 6000 turns: events %s (%d rows), approvals %s (%d rows), turns %s (%d rows)",
 		eventsElapsed, len(events), approvalsElapsed, approvalRows, turnsElapsed, turns.Started)
+}
+
+func TestPetInsightsIndexesUpgrade(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "aha2.db")
+	database, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.db.ExecContext(ctx, `
+		DROP INDEX idx_pet_silent_inspection_task_at;
+		DROP INDEX idx_turns_agent_started_at;
+		DROP INDEX idx_agent_inbox_task_batch_source;
+		DELETE FROM schema_migrations WHERE version=178;`); err != nil {
+		t.Fatal(err)
+	}
+
+	from := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	to := from.Add(time.Second)
+	conn := rawConn(t, database)
+	for index, fixture := range []struct {
+		at                    time.Time
+		task, agent, kind     string
+		aggregateType, result string
+	}{
+		{from.Add(-time.Nanosecond), "task_pet", "main", PetSilentInspectionEvent, "task", "old"},
+		{from, "task_pet", "main", PetSilentInspectionEvent, "task", " \tnOoP"},
+		{from.Add(time.Nanosecond), "task_pet", "main", PetSilentInspectionEvent, "task", "reply"},
+		{to, "task_pet", "main", PetSilentInspectionEvent, "task", "next"},
+		{from, "task_other", "main", PetSilentInspectionEvent, "task", "other task"},
+		{from, "task_pet", "helper", "other_type", "task", "other agent"},
+		{from, "task_pet", "helper", PetSilentInspectionEvent, "other_type", "other aggregate"},
+		{time.Time{}, "task_pet", "main", "other_type", "task", "never started"},
+	} {
+		id := fmt.Sprintf("legacy-%d", index)
+		at := timeString(fixture.at)
+		if _, err := conn.ExecContext(ctx, `INSERT INTO events(id,aggregate_type,aggregate_id,type,data_json,occurred_at)
+			VALUES(?,?,?,?,'{}',?)`, id, fixture.aggregateType, fixture.task, fixture.kind, at); err != nil {
+			t.Fatal(err)
+		}
+		// Sequence deliberately reverses time order.
+		if _, err := conn.ExecContext(ctx, `INSERT INTO turns(id,task_id,agent_id,sequence,input_message_id,status,
+			runtime_config_snapshot_id,queued_at,started_at,result,round_id,usage_json)
+			VALUES(?,?,?,?,'m','succeeded','s',?,?,?,?,'{"input_tokens":10}')`,
+			id, fixture.task, fixture.agent, 10-index, timeString(from), at, fixture.result, id+"-round"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if plan := petInsightsPlan(t, database, petSilentInspectionCountFallback, "task_pet", timeString(from), timeString(to)); !strings.Contains(plan, "idx_pet_silent_inspection_at") {
+		t.Fatalf("fallback must use the v170 partial index:\n%s", plan)
+	}
+	if count, err := database.CountPetSilentInspections(ctx, "task_pet", from, to); err != nil || count != 2 {
+		t.Fatalf("pre-upgrade silent inspections via fallback = %d, err = %v", count, err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	if err := upgraded.migratePetInsightsIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := upgraded.CountPetSilentInspections(ctx, "task_pet", from, to); err != nil || count != 2 {
+		t.Fatalf("upgraded silent inspections = %d, err = %v", count, err)
+	}
+	if counts, err := upgraded.CountMainTurnsStartedInWindow(ctx, "task_pet", from, to); err != nil || counts != (PetTurnWindowCounts{Started: 2, Noop: 1}) {
+		t.Fatalf("upgraded turn counts = %+v, err = %v", counts, err)
+	}
+	usage, err := upgraded.ListMainTurnTokenUsageInWindow(ctx, "task_pet", from, to)
+	if err != nil || len(usage) != 2 || usage[0].ID != "legacy-2" || usage[1].ID != "legacy-1" || usage[0].Usage["input_tokens"] != float64(10) {
+		t.Fatalf("upgraded turn usage = %+v, err = %v", usage, err)
+	}
 }
 
 // petInsightsSpread places item index of count evenly over 60 days, in

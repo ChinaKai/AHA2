@@ -800,7 +800,7 @@ test("workbench keeps approval and worklog paging for the Records groups", async
   const desk = await readFile(resolve(root, "web/src/pet_desk.ts"), "utf8");
   assert.match(main, /renderPetRecords\(view\.core, view\.worklog,/);
   assert.match(desk, /data-pet-record-file|recordPicker/);
-  assert.match(desk, /<section class="pet-doc-entry pet-record-document">/);
+  assert.match(desk, /<section class="pet-doc-entry pet-record-document"[^>]*>/);
   // The approval history shows every status by default (the pending queue
   // is the overview's "for you" list).
   assert.match(main, /let petApprovalStatusFilter[^=]*= "all";/);

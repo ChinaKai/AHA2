@@ -725,8 +725,11 @@ window.fetch = async (input, init = {}) => {
     if (phase7) {
       const approvals = phase7Empty ? [] : phase7Approvals.slice(0,limit);
       const log = phase7Empty ? [] : [...phaseLog];
-      if (phase7 === "paging" && Number(url.searchParams.get("worklog_limit")) > 30) {
-        for (let i=1;i<=5;i++) log.push({date:"2026-10-0"+i,content:"Earlier log"});
+      if (phase7 === "paging") {
+        log[0] = {...log[0], content:log[0].content + "\\n\\n- A work log entry with enough text to read. ".repeat(80)};
+        if (Number(url.searchParams.get("worklog_limit")) > 30) {
+          for (let i=1;i<=5;i++) log.push({date:"2026-10-0"+i,content:"Earlier log"});
+        }
       }
 
       return json({ok:true,core:phase7Empty ? [] : phaseCore,worklog:log,
@@ -1388,6 +1391,93 @@ async function checkRecordsNine(browser) {
   console.log("pet records step nine browser checks passed");
 }
 
+async function checkWorklogLayout(browser) {
+  const page = await browser.newPage({viewport:{width:1366,height:768}, locale:"en-US"});
+  const worklog = page.locator("#pet-record-worklog");
+  const outer = worklog.locator(".pet-record-scroll");
+  const dates = worklog.locator(".pet-record-dates");
+  const article = worklog.locator(".pet-record-document");
+  const open = () => page.goto(url + "/?phase7=paging&language=en-US#pet-workbench?tab=records&group=worklog");
+  await open();
+  await worklog.waitFor();
+  await page.addStyleTag({content:".pet-record-dates::-webkit-scrollbar { width: 17px; }"});
+  assert.equal(await dates.evaluate(el => el.offsetWidth - el.clientWidth), 17, "classic scrollbar consumes 17px of layout");
+  for (const pane of [dates, article]) {
+    assert.ok(await pane.evaluate(el => el.scrollHeight > el.clientHeight), "long content needs to scroll");
+    assert.equal(await pane.evaluate(el => getComputedStyle(el).overscrollBehaviorY), "contain");
+  }
+  const outerBox = await outer.boundingBox();
+  const dateBox = await dates.boundingBox();
+  const docBox = await article.boundingBox();
+  assert.ok(dateBox.x + dateBox.width <= docBox.x && Math.abs(dateBox.y - docBox.y) <= 1, "panes sit side by side");
+  assert.ok(Math.abs(dateBox.height - docBox.height) <= 1 &&
+    Math.abs((dateBox.y + dateBox.height) - (outerBox.y + outerBox.height)) <= 1, "both panes reach the bottom of the card");
+  assert.ok(await outer.evaluate(el => el.scrollHeight <= el.clientHeight + 1), "the outer region does not scroll");
+
+  const scrollTop = pane => pane.evaluate(el => el.scrollTop);
+  await article.hover();
+  await page.mouse.wheel(0, 250);
+  await page.waitForFunction(() => document.querySelector("#pet-record-worklog .pet-record-document").scrollTop > 0);
+  assert.equal(await scrollTop(dates), 0, "scrolling the document keeps dates still");
+  const documentTop = await scrollTop(article);
+  await dates.hover();
+  await page.mouse.wheel(0, 250);
+  await page.waitForFunction(() => document.querySelector(".pet-record-dates").scrollTop > 0);
+  assert.equal(await scrollTop(article), documentTop, "scrolling dates keeps the document still");
+  await dates.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await page.mouse.wheel(0, 500);
+  assert.equal(await scrollTop(article), documentTop, "wheeling past the final date keeps the document still");
+  assert.equal(await scrollTop(outer), 0, "wheeling past the final date keeps the outer region still");
+
+  const dateButtons = dates.locator("[data-pet-record-date]");
+  const assertDatesFit = async () => {
+    const clipped = await dateButtons.evaluateAll(buttons => buttons.filter(button => {
+      const range = window.document.createRange();
+      range.selectNodeContents(button);
+      const boxes = range.getClientRects();
+      const bounds = button.getBoundingClientRect();
+      return boxes.length !== 1 || boxes[0].left < bounds.left || boxes[0].right > bounds.right ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(button.textContent);
+    }).map(button => button.textContent));
+    assert.deepEqual(clipped, [], "every date fits on one line next to the classic scrollbar");
+    assert.ok(await dates.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "the dates pane has no horizontal overflow");
+  };
+  await assertDatesFit();
+  await dateButtons.last().click();
+  assert.equal(await dateButtons.last().getAttribute("aria-pressed"), "true");
+  await assertDatesFit();
+  await dates.locator('[data-pet-load-more="worklog"]').click();
+  await page.waitForFunction(() => document.querySelectorAll("[data-pet-record-date]").length === 31);
+  await assertDatesFit();
+  assert.equal((await dates.boundingBox()).width, dateBox.width, "finishing pagination keeps the dates pane's width");
+
+  await page.goto(url + "/?phase7=records9&language=en-US#pet-workbench?tab=records&group=worklog");
+  await dates.waitFor();
+  await page.addStyleTag({content:".pet-record-dates::-webkit-scrollbar { width: 17px; }"});
+  assert.ok(await dates.evaluate(el => el.scrollHeight <= el.clientHeight), "a single date needs no scrolling");
+  assert.equal((await dates.boundingBox()).width, dateBox.width, "the dates pane keeps its width without a visible scrollbar");
+  await assertDatesFit();
+
+  for (const [width,height] of [[1099,768],[1366,639],[390,844]]) {
+    await page.setViewportSize({width,height});
+    await open();
+    await dates.waitFor();
+    const layout = await worklog.evaluate(el => {
+      const dates = el.querySelector(".pet-record-dates");
+      const body = el.querySelector(".pet-record-document");
+      const picker = getComputedStyle(dates.firstElementChild);
+      return {
+        stacked: body.getBoundingClientRect().top >= dates.getBoundingClientRect().bottom,
+        wraps: picker.flexDirection === "row" && picker.flexWrap === "wrap",
+        natural: [dates,body].every(pane => getComputedStyle(pane).overflowY === "visible"),
+      };
+    });
+    assert.deepEqual(layout, {stacked:true,wraps:true,natural:true}, `${width}x${height} worklog flows down the page`);
+  }
+  await page.close();
+  console.log("pet worklog layout checks passed");
+}
+
 async function checkOverviewTen(browser) {
   const page = await browser.newPage({viewport:{width:1440,height:900}});
   const badge = page.locator('.sidebar [data-view="pet-workbench"] .task-tool-badge');
@@ -1603,9 +1693,24 @@ async function checkMobileEleven(browser) {
     await page.screenshot({path:resolve(screenshots,`${w}x${h}-${name}.png`),fullPage:true,animations:"disabled"});
   };
   const checkCard = async (panel,label) => {
-    const layout = await card(panel.locator(".pet-mobile-table > tbody > tr").first());
+    const rows = panel.locator(".pet-mobile-table > tbody > tr");
+    const layout = await card(rows.first());
     assert.equal(layout.display,"grid",label);
     assert.ok(layout.stack && layout.labelsFit && layout.labels.length>=3,label+" "+JSON.stringify(layout));
+    const widths = await rows.evaluateAll(rows => rows.flatMap(row => {
+      const style = getComputedStyle(row);
+      const contentWidth = row.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      return [...row.cells].map(cell => Math.abs(cell.getBoundingClientRect().width - contentWidth));
+    }));
+    assert.ok(widths.every(delta => delta <= 1), label + " every cell fills the card");
+    if (await panel.getAttribute("id") === "pet-record-tasks") {
+      const fields = await rows.first().locator(".pet-mobile-cell-value").evaluateAll(values => values.slice(0,3).map(value => {
+        const range = document.createRange();
+        range.selectNodeContents(value);
+        return new Set([...range.getClientRects()].map(rect => rect.top)).size;
+      }));
+      assert.deepEqual(fields, [1,1,1], label + " status, time and watch state each fit on one line");
+    }
   };
   const dialog = page.locator("dialog.pet-approval-detail-dialog[open]");
   const approvalClick = async button => {
@@ -1782,7 +1887,10 @@ try {
   if (!mobileOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewEleven(browser);
   if (!mobileOnly && !overviewElevenOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
   if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
-  if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) await checkRecordsNine(browser);
+  if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) {
+    await checkWorklogLayout(browser);
+    await checkRecordsNine(browser);
+  }
   if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !spaceOnly) await checkWatchLists(browser);
   if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly) await checkOverviewSpace(browser);
   if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) {

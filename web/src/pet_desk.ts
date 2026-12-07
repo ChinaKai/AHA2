@@ -1551,7 +1551,8 @@ function renderRecordDocument(name: string, content: string, section: "core" | "
   const filename = section === "worklog" ? name + ".md" : name;
   const preview = recordDocumentPreview(name, content);
   const offset = content.split("\n").length - preview.split("\n").length;
-  return `<section class="pet-doc-entry pet-record-document"><header><h4>${deskText(name)}</h4>${counts}
+  const scrollRegion = section === "worklog" ? ` tabindex="0" aria-label="${escapeHTML(name)}"` : "";
+  return `<section class="pet-doc-entry pet-record-document"${scrollRegion}><header><h4>${deskText(name)}</h4>${counts}
     <button type="button" class="pet-doc-edit" data-pet-doc-edit data-pet-doc-section="${section}" data-pet-doc-name="${escapeHTML(filename)}">${escapeHTML(translate("common.edit"))}</button>
     </header><div class="${isLedger ? "pet-record-ledger" : "pet-document-markdown markdown-body"}" data-pet-doc-source="${escapeHTML(JSON.stringify(content))}" data-i18n-ignore>${isLedger ? renderRecordLedger(preview, name, source, offset) : renderMarkdown(preview)}</div></section>`;
 }
@@ -1649,8 +1650,9 @@ export function renderPetRecords(
         `<p class="field-help">${escapeHTML(options.emptyCore)}</p>`;
       break;
     case "worklog":
-      body = selectedDate ? `<div class="pet-record-worklog-layout">${recordPicker(dated.map(entry => entry.date), selectedDate.date, "date", translate("petWorkbench.records.datePicker"))}
-        ${renderRecordDocument(selectedDate.date, selectedDate.content, "worklog", translate)}</div>${options.worklogMore ?? ""}` :
+      body = selectedDate ? `<div class="pet-record-worklog-layout">
+        <div class="pet-record-dates">${recordPicker(dated.map(entry => entry.date), selectedDate.date, "date", translate("petWorkbench.records.datePicker"))}${options.worklogMore ?? ""}</div>
+        ${renderRecordDocument(selectedDate.date, selectedDate.content, "worklog", translate)}</div>` :
         `<p class="field-help">${escapeHTML(options.emptyWorklog)}</p>`;
       break;
     case "knowledge":
