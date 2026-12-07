@@ -5,6 +5,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -143,18 +145,34 @@ func TestAutoIndexCreatesPageForNewEmptyDirectory(t *testing.T) {
 	t.Fatalf("empty directory did not receive an index page automatically: health=%+v", manager.AutoIndexHealth())
 }
 
+func newAutoIndexDocVault(t *testing.T, relative string) (*Manager, Config) {
+	t.Helper()
+	config := DefaultConfig(t.TempDir())
+	manager, err := NewManager(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	writeVaultTestFile(t, config.VaultPath, "global/index.md",
+		"---\nid: knowledge_root_global\ntitle: Global\n---\n"+indexBlockStart+"\n"+indexBlockEnd+"\n")
+	writeVaultTestFile(t, config.VaultPath, "global/general/index.md",
+		"---\nid: local-topic\ntitle: General\n---\n"+indexBlockStart+"\n"+indexBlockEnd+"\n")
+	writeVaultTestFile(t, config.VaultPath, relative, "---\nid: local-document\nstatus: stale\n---\n# Local note\n")
+	result, err := manager.Initialize(t.Context(), false)
+	if err != nil || len(result.Rebuild.Warnings) != 0 {
+		t.Fatalf("initialize: %v, warnings: %v", err, result.Rebuild.Warnings)
+	}
+	return manager, config
+}
+
 func TestIncrementalChangesDoNotTriggerAutoIndexRebuild(t *testing.T) {
-	manager, config, ctx := newWriteTestManager(t)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx := t.Context()
 	const source = "global/inbox/local.md"
 	const filed = "global/general/local.md"
 	const archived = "archive/" + filed
-	const raw = "---\nid: local-document\nstatus: stale\n---\n# Local note\n"
-	writeVaultTestFile(t, config.VaultPath, source, raw)
-	rebuildWithoutWarnings(t, manager, ctx)
-	manager.StartAutoIndex(ctx, 20*time.Millisecond)
+	manager, config := newAutoIndexDocVault(t, source)
 	reader := manager.reader
+	manager.StartAutoIndex(ctx, 20*time.Millisecond)
 	if _, err := manager.MoveDocument(ctx, "local-document", readMoveID(t, config, "global/general"), "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -185,14 +203,95 @@ func TestIncrementalChangesDoNotTriggerAutoIndexRebuild(t *testing.T) {
 
 	edited := writeTestFile(t, config, archived) + "\nExternal edit after archiving.\n"
 	writeVaultTestFile(t, config.VaultPath, archived, edited)
+	editedHash := hashBytes([]byte(edited))
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if entry := triageTestEntry(t, ctx, manager, "local-document"); entry.ContentHash == hashBytes([]byte(edited)) {
+		if entry := triageTestEntry(t, ctx, manager, "local-document"); entry.ContentHash == editedHash {
+			if err := manager.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if health := manager.AutoIndexHealth(); health.Running || health.Pending != 0 {
+				t.Fatalf("auto-index still has work after Close: %+v", health)
+			}
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("auto-index missed an external edit to a previously changed path")
+}
+
+func TestAutoIndexCloseDiscardsCanceledQueue(t *testing.T) {
+	manager, _ := newAutoIndexDocVault(t, "global/general/local.md")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var rebuilds sync.WaitGroup
+	done := make(chan struct{})
+	manager.autoCancel, manager.autoDone = cancel, done
+
+	// Keep both the first request and its follow-up queued at shutdown.
+	manager.mu.Lock()
+	manager.enqueueAutoIndex(ctx, &rebuilds)
+	manager.enqueueAutoIndex(ctx, &rebuilds)
+	go func() {
+		rebuilds.Wait()
+		close(done)
+	}()
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	<-ctx.Done()
+	manager.mu.Unlock()
+
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("Close returned before the rebuild worker stopped")
+	}
+	if health := manager.AutoIndexHealth(); health.Running || health.Pending != 0 || !health.LastAt.IsZero() {
+		t.Fatalf("auto-index ran after the queue was canceled: %+v", health)
+	}
+}
+
+func TestIncrementalArchiveDefersExternalNavigationEdit(t *testing.T) {
+	ctx := t.Context()
+	const source = "global/general/local.md"
+	const navigation = "global/general/index.md"
+	manager, config := newAutoIndexDocVault(t, source)
+	manager.StartAutoIndex(ctx, time.Hour)
+	before, err := autoIndexSnapshot(config.VaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := writeTestFile(t, config, navigation)
+	document := ParseDocument(original)
+	edited, err := updateTriageFrontmatter([]byte(original), triageField{"title", "!!str", "Edited topic title"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeVaultTestFile(t, config.VaultPath, navigation, string(edited))
+	if _, err := manager.TriageDocument(ctx, "local-document", source, TriageArchive); err != nil {
+		t.Fatal(err)
+	}
+	if got := writeTestFile(t, config, navigation); got != string(edited) {
+		t.Fatal("incremental archive overwrote the unindexed navigation page")
+	}
+	after, err := autoIndexSnapshot(config.VaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.RLock()
+	external := manager.autoIndexExternalChange(before, after)
+	manager.mu.RUnlock()
+	if !external {
+		t.Fatal("auto-index would skip the external navigation edit")
+	}
+	rebuildWithoutWarnings(t, manager, ctx)
+	entry := triageTestEntry(t, ctx, manager, document.Frontmatter.ID)
+	if entry.Title != "Edited topic title" || strings.Contains(entry.Body, "global/general/local") {
+		t.Fatalf("navigation after rebuild: title %q, body %q", entry.Title, entry.Body)
+	}
 }
 
 func TestRecoverIndexQuarantinesCorruptIndex(t *testing.T) {

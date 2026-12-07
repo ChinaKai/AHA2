@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -108,14 +109,15 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = AutoIndexInterval
 	}
-	m.autoMu.Lock()
+	m.autoLifecycleMu.Lock()
+	defer m.autoLifecycleMu.Unlock()
 	if m.autoCancel != nil {
-		m.autoMu.Unlock()
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	m.autoCancel = cancel
-	m.autoMu.Unlock()
+	m.autoDone = done
 	// Establish the baseline before returning so a caller that edits the vault
 	// immediately after StartAutoIndex still produces a change tick.
 	m.mu.Lock()
@@ -123,6 +125,9 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 	m.autoIndexedPaths = map[string]string{}
 	m.mu.Unlock()
 	go func() {
+		defer close(done)
+		var rebuilds sync.WaitGroup
+		defer rebuilds.Wait()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -134,6 +139,9 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 			m.mu.RLock()
 			generation := m.autoIndexGeneration
 			m.mu.RUnlock()
+			if runCtx.Err() != nil {
+				return
+			}
 			snapshot, err := autoIndexSnapshot(m.config.VaultPath)
 			if runCtx.Err() != nil {
 				return
@@ -152,10 +160,10 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 			external := m.autoIndexExternalChange(baseline, snapshot)
 			baseline = snapshot
 			clear(m.autoIndexedPaths)
-			m.mu.Unlock()
 			if external {
-				m.enqueueAutoIndex(runCtx)
+				m.enqueueAutoIndex(runCtx, &rebuilds)
 			}
+			m.mu.Unlock()
 		}
 	}()
 }
@@ -181,34 +189,48 @@ func (m *Manager) recordAutoIndexError(err error) {
 
 // enqueueAutoIndex coalesces bursts into at most one queued rebuild. A running
 // rebuild records one pending tick; the loop immediately picks it up after.
-func (m *Manager) enqueueAutoIndex(ctx context.Context) {
+func (m *Manager) enqueueAutoIndex(ctx context.Context, rebuilds *sync.WaitGroup) {
 	m.autoMu.Lock()
+	defer m.autoMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	if m.auto.running {
 		m.auto.pending = 1
-		m.autoMu.Unlock()
 		return
 	}
 	m.auto.running = true
-	m.autoMu.Unlock()
-	go m.runAutoIndexLoop(context.WithoutCancel(ctx))
+	rebuilds.Go(func() { m.runAutoIndexLoop(ctx) })
 }
 
 func (m *Manager) runAutoIndexLoop(ctx context.Context) {
 	for {
-		report, err := m.Rebuild(ctx)
+		var report RebuildReport
+		var err error
+		m.mu.Lock()
+		started := ctx.Err() == nil
+		if started {
+			// Finish an admitted rebuild so cancellation cannot interrupt the
+			// projection after the directory pages have been written.
+			report, err = m.rebuildLocked(context.WithoutCancel(ctx))
+		}
+		m.mu.Unlock()
+
 		m.autoMu.Lock()
-		m.auto.lastAt = time.Now().UTC()
-		if err != nil {
-			m.auto.failures++
-			m.auto.lastError = err.Error()
-		} else {
-			m.auto.failures = 0
-			m.auto.lastError = ""
-			m.auto.lastReport = report
+		if started {
+			m.auto.lastAt = time.Now().UTC()
+			if err != nil {
+				m.auto.failures++
+				m.auto.lastError = err.Error()
+			} else {
+				m.auto.failures = 0
+				m.auto.lastError = ""
+				m.auto.lastReport = report
+			}
 		}
 		pending := m.auto.pending
 		m.auto.pending = 0
-		if pending == 0 {
+		if ctx.Err() != nil || pending == 0 {
 			m.auto.running = false
 			m.autoMu.Unlock()
 			return
@@ -238,14 +260,14 @@ func (m *Manager) AutoIndexHealth() AutoIndexHealth {
 	}
 }
 
+// The caller holds autoLifecycleMu and leaves mu free for the worker to exit.
 func (m *Manager) stopAutoIndex() {
-	m.autoMu.Lock()
-	cancel := m.autoCancel
-	m.autoCancel = nil
-	m.autoMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if m.autoCancel == nil {
+		return
 	}
+	m.autoCancel()
+	<-m.autoDone
+	m.autoCancel, m.autoDone = nil, nil
 }
 
 // RecoverIndex repairs a missing or corrupt index from the files. A corrupt

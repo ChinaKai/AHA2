@@ -499,10 +499,11 @@ func refreshLocalNavigation(ctx context.Context, tx *sql.Tx, files *documentChan
 		return nil
 	}
 	relative := path.Join(dir, "index.md")
-	var indexed bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM entries WHERE path=?)`, relative).Scan(&indexed); err != nil {
+	var indexedHash sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT content_hash FROM entries WHERE path=?)`, relative).Scan(&indexedHash); err != nil {
 		return err
 	}
+	indexed := indexedHash.Valid
 	if !indexed && !rootLibraryNameAllowed(dir) {
 		return nil // Inbox and other directories without their own index.
 	}
@@ -512,6 +513,11 @@ func refreshLocalNavigation(ctx context.Context, tx *sql.Tx, files *documentChan
 	}
 	if err != nil {
 		return err
+	}
+	if indexed && indexedHash.String != hashBytes(raw) {
+		// Let auto-index rebuild the entire externally edited page, including
+		// frontmatter, before treating it as a projected navigation change.
+		return nil
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT path,title,body FROM

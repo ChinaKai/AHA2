@@ -44,11 +44,13 @@ type Manager struct {
 	// whose current contents already match that write. Both use mu.
 	autoIndexGeneration uint64
 	autoIndexedPaths    map[string]string
-	// autoMu guards the single-writer auto-index loop and its health snapshot.
-	// It is separate from mu so Status never waits behind a long rebuild.
-	autoMu     sync.Mutex
-	auto       autoIndexState
-	autoCancel context.CancelFunc
+	// autoMu guards rebuild scheduling and health. The lifecycle lock
+	// serializes StartAutoIndex and Close, including the shutdown wait.
+	autoMu          sync.Mutex
+	auto            autoIndexState
+	autoLifecycleMu sync.Mutex
+	autoCancel      context.CancelFunc
+	autoDone        chan struct{}
 	// gitMu serializes every mutating git operation on this vault. Manual Git
 	// operations and the background auto-sync share it.
 	gitMu sync.Mutex
@@ -516,6 +518,8 @@ func (m *Manager) reopenLocked(ctx context.Context) {
 
 // Close releases the Reader on process shutdown.
 func (m *Manager) Close() error {
+	m.autoLifecycleMu.Lock()
+	defer m.autoLifecycleMu.Unlock()
 	m.stopAutoIndex()
 	m.mu.Lock()
 	defer m.mu.Unlock()
