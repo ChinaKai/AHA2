@@ -40,6 +40,7 @@ func petMCPAllowedTools(task domain.Task) []string {
 		"mcp__aha2-pet__aha_prompt_template_detail",
 		"mcp__aha2-pet__aha_update_prompt_template",
 		"mcp__aha2-pet__" + ChannelDocumentToolName,
+		"mcp__aha2-pet__" + ChannelDocumentWriteToolName,
 		"mcp__aha2-pet__aha_list_channels",
 		"mcp__aha2-pet__aha_channel_detail",
 		"mcp__aha2-pet__aha_list_channel_destinations",

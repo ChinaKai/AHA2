@@ -370,7 +370,7 @@ var builtinTemplates = []domain.PromptTemplate{
 	{ID: "identity.channel-digital-human", Name: "Channel Digital Human Identity", Layer: "identity", Description: "受限群聊电子人身份", Editable: true, Required: false, Version: 3},
 	{ID: "identity.pet-task", Name: "Pet Task Identity", Layer: "identity", Description: "宠物 Task 的电子分身定位、owner-delegate 权限和 core/worklog 路径", Editable: true, Required: false, Version: 14},
 	{ID: "channel.web", Name: "AHA Web Channel", Layer: "channel", Description: "Web 渠道消息行为", Editable: true, Required: false, Version: 2},
-	{ID: "channel.external-channel", Name: "External Channel", Layer: "channel", Description: "外部渠道消息行为", Editable: true, Required: false, Version: 8},
+	{ID: "channel.external-channel", Name: "External Channel", Layer: "channel", Description: "外部渠道消息行为", Editable: true, Required: false, Version: 9},
 	{ID: "policy.auto", Name: "Auto Collaboration", Layer: "policy", Description: "AHA 自动协作策略", Editable: true, Required: false, Version: 2},
 	{ID: "policy.single", Name: "Single Agent", Layer: "policy", Description: "单 Agent 策略", Editable: true, Required: false, Version: 2},
 	{ID: "protocol.knowledge", Name: "Knowledge Protocol", Layer: "protocol", Description: "按 index 渐进读取知识并形成反馈与修订闭环", Editable: true, Required: false, Version: 3},
@@ -390,7 +390,7 @@ var builtinTemplates = []domain.PromptTemplate{
 	{ID: "section.inbox-batch-content", Name: "Inbox Batch Content", Layer: "section", Description: "Inbox 消息、渠道来源、引用上下文和附件引用的内容模板", Editable: true, Required: true, Version: 4},
 	{ID: "resource.agent-api", Name: "Agent API Reference File", Layer: "resource", Description: "Agent API 的 HTTP 参考；内置 MCP 工具不覆盖时查阅", Editable: false, Required: true, Version: 19},
 	{ID: "resource.attachment-protocol", Name: "Attachment Protocol File", Layer: "resource", Description: "只读参考模板；附件上传、绑定与回执规程", Editable: false, Required: true, Version: 1},
-	{ID: "resource.group-permissions", Name: "Group Permission Rules File", Layer: "resource", Description: "只读参考模板；群聊 task_route 的 Owner 权限申请规则", Editable: false, Required: false, Version: 1},
+	{ID: "resource.group-permissions", Name: "Group Permission Rules File", Layer: "resource", Description: "只读参考模板；群聊 task_route 的 Owner 权限申请规则", Editable: false, Required: false, Version: 2},
 }
 
 var supersededBuiltinOverrideHashes = map[string]map[string]bool{
@@ -522,6 +522,11 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"642ea6fb568b5270ce68df58b46e0532e47e087f24a532871144eeac41d91250": true,
 	},
 	"channel.external-channel": {
+		// Defaults before the Feishu document write guidance (English and Chinese, LF and CRLF).
+		"bf117edb4dc302c7d92e3a465e97d4348866fb6354da2b2a941bab5c50b37e8a": true,
+		"6f8d4219b3dd7a972cd55cc02af419d3b54d0e065d9bd774ecfc09fe7394293f": true,
+		"97c2af11ffd74b150f39dd6b390bbe3a4c9d145f7135d93eb91f32db4f0bc1ef": true,
+		"806bc121afc723cf4f4f64f580a5966719c4cd91e50889469968351d97e8ce31": true,
 		// Defaults before the Feishu topic wake action (English and Chinese, LF and CRLF).
 		"da110d661f84bce86ab1b9ed620d94c74511e26c40a88a66bc54714742750bbe": true,
 		"246a2fa7ebb70dcb52a44f65cb3a0d1044f89ebaa5b1708a5287e8be0888bd21": true,

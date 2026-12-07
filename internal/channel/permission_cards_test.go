@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
@@ -26,7 +27,7 @@ type permissionCardFixture struct {
 	now          time.Time
 }
 
-func newPermissionCardFixture(t *testing.T) *permissionCardFixture {
+func newPermissionCardFixture(t *testing.T, executor app.Executor) *permissionCardFixture {
 	t.Helper()
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
@@ -89,7 +90,7 @@ func newPermissionCardFixture(t *testing.T) *permissionCardFixture {
 	if err := database.UpsertModel(ctx, model); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := domain.RuntimeConfigSnapshot{ID: "runtime-card", WorkspaceID: workspace.ID, Backend: "stub", ModelID: model.ID, WireModel: "stub", EnvGroupID: envGroup.ID, EnvGroupRevision: 1, PermissionsJSON: "{}", CreatedAt: now}
+	snapshot := domain.RuntimeConfigSnapshot{ID: "runtime-card", WorkspaceID: workspace.ID, Backend: "stub", ModelID: model.ID, WireModel: "stub", EnvGroupID: envGroup.ID, EnvGroupRevision: 1, PermissionsJSON: `{"filesystem":"workspace-write","approval":"never"}`, CreatedAt: now}
 	if err := database.CreateRuntimeSnapshot(ctx, snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +110,14 @@ func newPermissionCardFixture(t *testing.T) *permissionCardFixture {
 	if err := database.CreateChannelConversation(ctx, conversation, session); err != nil {
 		t.Fatal(err)
 	}
-	appService := app.NewService(database, secretStore, app.StubExecutor{})
+	appService := app.NewService(database, secretStore, executor)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := appService.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	})
 	return &permissionCardFixture{
 		ctx: ctx, database: database, appService: appService,
 		service:  New(Config{Store: database, App: appService, Secrets: secretStore, DataDir: t.TempDir()}),
@@ -148,7 +156,7 @@ func (f *permissionCardFixture) resultCount(t *testing.T, text string) int {
 }
 
 func TestSendTaskPermissionRequestCardCreatesOwnerAction(t *testing.T) {
-	f := newPermissionCardFixture(t)
+	f := newPermissionCardFixture(t, app.StubExecutor{})
 	request := domain.TaskPermissionRequest{
 		ID: "task_permission_card", TaskID: f.task.ID, ApplicantName: "张三",
 		Action: "push main", Scope: "origin/main", Reason: "联调", Risk: "high",
@@ -169,7 +177,7 @@ func TestSendTaskPermissionRequestCardCreatesOwnerAction(t *testing.T) {
 // The fixture Task is terminal so the test can assert the history-only record
 // without depending on a running Agent.
 func TestTaskPermissionCardDecisionsNotifyTerminalTask(t *testing.T) {
-	f := newPermissionCardFixture(t)
+	f := newPermissionCardFixture(t, app.StubExecutor{})
 	clock := f.now
 	f.service.now = func() time.Time { return clock }
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -246,5 +254,114 @@ func TestTaskPermissionCardDecisionsNotifyTerminalTask(t *testing.T) {
 		if count := f.resultCount(t, item.want); count != 1 {
 			t.Fatalf("%s decision messages = %d, want 1", item.decision, count)
 		}
+	}
+}
+
+type permissionCardBlockingExecutor struct{ started chan struct{} }
+
+func (e permissionCardBlockingExecutor) Execute(ctx context.Context, _ app.ExecutionRequest, _ func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+	close(e.started)
+	<-ctx.Done()
+	return app.ExecutionResult{}, ctx.Err()
+}
+
+func TestTaskPermissionCardApprovalAuthorizesDocumentContinuation(t *testing.T) {
+	executor := permissionCardBlockingExecutor{started: make(chan struct{})}
+	f := newPermissionCardFixture(t, executor)
+	if _, err := f.database.ActivateOwnerChannelTaskRoute(f.ctx, f.instance.ID, f.conversation.ID, f.task.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	applicant := f.processingReceipt(t, "document-applicant-receipt")
+	if err := f.database.FinishChannelInbox(f.ctx, applicant.ID, applicant.LeaseID, "processed", f.conversation.ID, "", "delivered_to_task", f.now); err != nil {
+		t.Fatal(err)
+	}
+	request, err := f.appService.CreateTaskPermissionRequest(f.ctx, app.TaskPermissionRequestInput{
+		TaskID: f.task.ID, ChannelInstanceID: f.instance.ID, ChannelConversationID: f.conversation.ID,
+		InboundReceiptID: applicant.ID, ApplicantIdentityLinkID: "member-1", ApplicantName: "申请人",
+		Action: "上传飞书文档附件", Scope: "fixture-doc / report.txt", Reason: "提供审阅附件", Risk: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actionID, err := f.service.SendTaskPermissionRequestCard(f.ctx, f.instance.ID, f.conversation.ID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.appService.SetTaskPermissionRequestChannelAction(f.ctx, request.ID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	const messageID = "permission-confirmation-card"
+	if err := f.database.BindChannelActionProviderMessage(f.ctx, actionID, f.instance.ID, f.conversation.ID, messageID); err != nil {
+		t.Fatal(err)
+	}
+	cardReceipt := f.processingReceipt(t, "document-card-receipt")
+	if err := f.service.processCardAction(f.ctx, cardReceipt, f.instance, domain.ChannelInboundEnvelope{
+		ExternalChatID: f.conversation.ExternalChatID, ExternalSenderID: f.identity.ExternalUserID,
+		CardAction: map[string]any{"action_id": actionID, "provider_message_id": messageID, "decision": "confirm"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-executor.started:
+	case <-time.After(5 * time.Second):
+		turn, err := f.database.LatestTurnForAgent(f.ctx, f.task.ID, "main")
+		t.Fatalf("continuation did not reach the executor: status=%s error=%s lookup=%v", turn.Status, turn.Error, err)
+	}
+	turn, err := f.database.LatestTurnForAgent(f.ctx, f.task.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channelCtx, err := f.database.ChannelContextForReceipt(f.ctx, f.task.ID, turn.ID, cardReceipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permission, _ := channelCtx["permission_request"].(map[string]any)
+	if permission["id"] != request.ID || permission["applicant_receipt_id"] != applicant.ID {
+		t.Fatalf("bad card continuation context: %+v", channelCtx)
+	}
+	binding, err := f.database.ChannelDocumentRoute(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := f.database.ChannelDocumentWriteTurnScope(f.ctx, turn, binding)
+	if err != nil || scope.OwnerOnly || !scope.WriteAllowed || len(scope.PermissionRequestIDs) != 1 || scope.PermissionRequestIDs[0] != request.ID {
+		t.Fatalf("Feishu approval scope = %+v, %v", scope, err)
+	}
+	claims := agentapi.Claims{TaskID: f.task.ID, AgentID: turn.AgentID, TurnID: turn.ID}
+	args := []byte(`{"action":"delete_blocks","kind":"docx","token":"test-doc","start_index":0,"end_index":1}`)
+	checkWriteResult := func(want string) {
+		t.Helper()
+		_, err := f.appService.AgentChannelDocumentWrite(f.ctx, claims, false, args)
+		var coded interface{ ResultCode() string }
+		if !errors.As(err, &coded) || coded.ResultCode() != want {
+			t.Fatalf("write result = %v, want %s", err, want)
+		}
+	}
+	// The fixture has no connected Feishu instance. Reaching instance
+	// selection proves the write passed the approval gate without any I/O.
+	checkWriteResult("channel_doc_instance_unavailable")
+
+	live := f.processingReceipt(t, "unapproved-live-receipt")
+	_, item, _, _, err := f.database.EnqueueChannelOwnerMessage(f.ctx, live.ID, live.LeaseID, f.conversation.ID, domain.Message{
+		ID: domain.NewID("message"), TaskID: f.task.ID, Role: "user", Sender: "member-1",
+		Content: "another operation", CreatedAt: f.now,
+	}, turn.AgentID, map[string]any{
+		"instance_id": f.instance.ID, "conversation_id": f.conversation.ID, "inbound_receipt_id": live.ID,
+		"actor": map[string]any{"identity_link_id": "member-1", "role": "participant"},
+		"route": map[string]any{"mode": "task_route", "target_task_id": f.task.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered, err := f.database.ClaimOwnerInboxForTurn(f.ctx, f.task.ID, turn.AgentID, turn.RoundID, turn.ID, 0, 10)
+	if err != nil || len(delivered) != 1 || delivered[0].ID != item.ID {
+		t.Fatalf("live delivery = %v, %v", delivered, err)
+	}
+	checkWriteResult("channel_doc_permission_required")
+	audit, err := f.database.BrowserAuditEvents(f.ctx, app.ChannelDocumentWriteToolName, 2)
+	if err != nil || len(audit) != 2 ||
+		audit[0].Data["result_code"] != "channel_doc_permission_required" || audit[0].Data["permission_request_id"] != nil ||
+		audit[1].Data["result_code"] != "channel_doc_instance_unavailable" || audit[1].Data["permission_request_id"] != request.ID {
+		t.Fatalf("unexpected document write audit: %+v, %v", audit, err)
 	}
 }

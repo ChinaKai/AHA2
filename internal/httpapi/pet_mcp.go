@@ -76,7 +76,7 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 	case "tools/list":
 		tools := make([]petMCPTool, 0)
 		for _, tool := range s.app.PetMCPTools(request.Context()) {
-			if tool.Name == app.ChannelDocumentToolName && !s.petChannelDocumentAllowed(request) {
+			if (tool.Name == app.ChannelDocumentToolName || tool.Name == app.ChannelDocumentWriteToolName) && !s.petChannelDocumentAllowed(request, tool.Name == app.ChannelDocumentWriteToolName) {
 				continue
 			}
 			tools = append(tools, petMCPTool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Parameters})
@@ -107,7 +107,19 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 		}
 		var text string
 		var err error
-		if strings.EqualFold(strings.TrimSpace(call.Name), app.ChannelDocumentToolName) {
+		switch strings.ToLower(strings.TrimSpace(call.Name)) {
+		case app.ChannelDocumentWriteToolName:
+			doc, writeErr := s.app.AgentChannelDocumentWrite(request.Context(), claims, true, call.Arguments)
+			if errors.Is(writeErr, app.ErrAgentCallForbidden) || errors.Is(writeErr, app.ErrAgentTurnInactive) {
+				writeAgentControlError(writer, writeErr)
+				return
+			}
+			err = writeErr
+			if err == nil {
+				raw, _ := json.Marshal(doc)
+				text = string(raw)
+			}
+		case app.ChannelDocumentToolName:
 			current, contextErr := s.app.AgentCallContext(request.Context(), claims, true)
 			if contextErr != nil {
 				writeAgentControlError(writer, contextErr)
@@ -123,7 +135,7 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 				raw, _ := json.Marshal(doc)
 				text = string(raw)
 			}
-		} else {
+		default:
 			text, err = s.app.PetMCPToolForTask(request.Context(), callerTaskID, call.Name, call.Arguments)
 		}
 		if err != nil {
@@ -147,10 +159,16 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 	}
 }
 
-func (s *Server) petChannelDocumentAllowed(request *http.Request) bool {
+func (s *Server) petChannelDocumentAllowed(request *http.Request, write bool) bool {
 	claims, _ := agentClaimsFromContext(request.Context())
 	call, err := s.app.AgentCallContext(request.Context(), claims, true)
-	return err == nil && s.app.PetChannelDocumentTurnAllowed(request.Context(), call)
+	if err != nil {
+		return false
+	}
+	if write {
+		return s.app.PetChannelDocumentWriteTurnAllowed(request.Context(), call)
+	}
+	return s.app.PetChannelDocumentTurnAllowed(request.Context(), call)
 }
 
 func isLoopbackHost(host string) bool {

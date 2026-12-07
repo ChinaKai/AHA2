@@ -551,7 +551,9 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 		allowed = append(allowed, "mcp__"+channelMCPName+"__channel_revoke_topic_wake")
 	}
 	if docRead {
-		allowed = append(allowed, "mcp__"+channelMCPName+"__"+ChannelDocumentToolName, "mcp__"+channelMCPName+"__"+ChannelDocumentMediaToolName)
+		for _, name := range []string{ChannelDocumentToolName, ChannelDocumentMediaToolName, ChannelDocumentWriteToolName} {
+			allowed = append(allowed, "mcp__"+channelMCPName+"__"+name)
+		}
 	}
 	if channelRouted && s.AgentOwnerChannelOutreachAllowed(ctx, AgentCallContext{
 		Task: task,

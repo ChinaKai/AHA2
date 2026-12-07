@@ -161,8 +161,9 @@ func TestChannelDocumentRuntimeInjection(t *testing.T) {
 				servers, allowed := service.mcpRuntimeForTurn(ctx, task, agentID, "http://127.0.0.1:8766", batchID)
 				tool := "mcp__" + channelMCPName + "__" + ChannelDocumentToolName
 				mediaTool := "mcp__" + channelMCPName + "__" + ChannelDocumentMediaToolName
+				writeTool := "mcp__" + channelMCPName + "__" + ChannelDocumentWriteToolName
 				if hasMCPServer(servers, channelMCPName) != wantServer || slices.Contains(allowed, tool) != wantTool ||
-					slices.Contains(allowed, mediaTool) != wantTool {
+					slices.Contains(allowed, mediaTool) != wantTool || slices.Contains(allowed, writeTool) != wantTool {
 					t.Fatalf("agent=%s batch=%q channel server/tool mismatch: allowed=%v", agentID, batchID, allowed)
 				}
 				t.Logf("agent=%s bound=%t channel_input=%t channel_server=%t tools=%v", agentID, bound, batchID != "", wantServer, allowed)

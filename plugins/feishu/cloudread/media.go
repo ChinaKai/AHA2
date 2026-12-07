@@ -78,21 +78,11 @@ func (d *MediaDocument) listBlocks(ctx context.Context, options []larkcore.Reque
 	var cursor string
 	seen := make(map[string]bool)
 	for range maxBlockPages {
-		req := larkdocx.NewListDocumentBlockReqBuilder().DocumentId(d.id).DocumentRevisionId(-1).PageSize(blockPageSize)
-		if cursor != "" {
-			req.PageToken(cursor)
-		}
-		resp, err := d.reader.docx.DocumentBlock.List(ctx, req.Build(), options...)
+		data, err := d.reader.readBlockPage(ctx, d.id, cursor, blockPageSize, options)
 		if err != nil {
-			return toolError(ctx, readError{cause: err})
+			return toolError(ctx, err)
 		}
-		if !resp.Success() {
-			return toolError(ctx, readError{code: resp.Code, status: resp.StatusCode})
-		}
-		if resp.Data == nil || len(resp.Data.Items) > blockPageSize {
-			return Error{"channel_doc_upstream_error", "飞书返回了无效的文档块分页数据"}
-		}
-		for _, block := range resp.Data.Items {
+		for _, block := range data.Items {
 			item, ok := parseMediaBlock(block)
 			if !ok {
 				continue
@@ -106,10 +96,10 @@ func (d *MediaDocument) listBlocks(ctx context.Context, options []larkcore.Reque
 			d.items = append(d.items, item.Media)
 			d.blocks[item.BlockID] = item
 		}
-		if resp.Data.HasMore == nil || !*resp.Data.HasMore {
+		if data.HasMore == nil || !*data.HasMore {
 			return nil
 		}
-		cursor = larkcore.StringValue(resp.Data.PageToken)
+		cursor = larkcore.StringValue(data.PageToken)
 		if cursor == "" || len(cursor) > 4096 || seen[cursor] {
 			return Error{"channel_doc_upstream_error", "飞书返回了无效的文档块分页标记"}
 		}
@@ -122,6 +112,24 @@ func (d *MediaDocument) listBlocks(ctx context.Context, options []larkcore.Reque
 		}
 	}
 	return Error{"channel_doc_media_page_limit", "文档块分页超过读取上限"}
+}
+
+func (r Reader) readBlockPage(ctx context.Context, id, cursor string, size int, options []larkcore.RequestOptionFunc) (*larkdocx.ListDocumentBlockRespData, error) {
+	req := larkdocx.NewListDocumentBlockReqBuilder().DocumentId(id).DocumentRevisionId(-1).PageSize(size)
+	if cursor != "" {
+		req.PageToken(cursor)
+	}
+	resp, err := r.docx.DocumentBlock.List(ctx, req.Build(), options...)
+	if err != nil {
+		return nil, readError{cause: err}
+	}
+	if !resp.Success() {
+		return nil, readError{code: resp.Code, status: resp.StatusCode}
+	}
+	if resp.Data == nil || len(resp.Data.Items) > size {
+		return nil, Error{"channel_doc_upstream_error", "飞书返回了无效的文档块分页数据"}
+	}
+	return resp.Data, nil
 }
 
 func parseMediaBlock(block *larkdocx.Block) (mediaBlock, bool) {

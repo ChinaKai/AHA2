@@ -1292,7 +1292,7 @@ func petToolAllowed(assistant domain.OwnerAssistant, name string) bool {
 		return assistant.PetAllowManageKnowledge
 	case "aha_list_channels", "aha_channel_detail", "aha_list_channel_destinations", "aha_channel_contacts", ChannelDocumentToolName:
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageChannels
-	case "aha_send_channel_message", "aha_set_channel_enabled", "aha_reset_channel_binding", "aha_archive_channel", "aha_purge_channel":
+	case "aha_send_channel_message", "aha_set_channel_enabled", "aha_reset_channel_binding", "aha_archive_channel", "aha_purge_channel", ChannelDocumentWriteToolName:
 		return assistant.PetAllowManageChannels
 	case "aha_system_settings":
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageSystem
@@ -1335,6 +1335,7 @@ func isAhaPetTool(name string) bool {
 func ahaPetTools() []gateway.ChatTool {
 	return []gateway.ChatTool{
 		ChannelDocumentTool(),
+		ChannelDocumentWriteTool(),
 		{Name: "aha_overview", Description: "Summarize AHA projects, Tasks, channels and items needing attention.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
@@ -1514,13 +1515,13 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_channel_contacts", Description: "List a conversation's contacts and mention IDs.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"conversation_id": map[string]any{"type": "string"}}, "required": []string{"conversation_id"},
 		}},
-		{Name: "aha_send_channel_message", Description: "Request owner approval for a Task channel send. For groups use mention_identity_link_ids or explicit mention_none. Typed names do not mention people.", Parameters: map[string]any{
+		{Name: "aha_send_channel_message", Description: "Request Owner approval to send. Groups use mention_identity_link_ids or mention_none. Typed names do not mention people.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":                   map[string]any{"type": "string"},
 				"message":                   map[string]any{"type": "string"},
 				"reason":                    map[string]any{"type": "string", "description": "At least 8 characters."},
-				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Current group contact IDs. Required unless mention_none."},
-				"mention_none":              map[string]any{"type": "boolean", "description": "True only for untargeted group announcements. No contact IDs."},
+				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Group contact IDs unless mention_none."},
+				"mention_none":              map[string]any{"type": "boolean", "description": "For untargeted group announcements."},
 				"attachment_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"task_id", "message", "reason"},
 		}},

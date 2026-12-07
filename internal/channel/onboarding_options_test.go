@@ -94,7 +94,7 @@ func TestFeishuSensitiveGroupScopesAreOptIn(t *testing.T) {
 	}
 	for _, definition := range feishuPermissionCatalog {
 		if definition.ID == domain.FeishuFullGroupPermission {
-			if !definition.Sensitive || definition.Required || feishuPermissionCatalogVersion != 7 {
+			if !definition.Sensitive || definition.Required || feishuPermissionCatalogVersion != 8 {
 				t.Fatalf("unexpected sensitive permission %#v", definition)
 			}
 			return
@@ -235,5 +235,36 @@ func TestNewAppRequiresMenuMaintenancePermission(t *testing.T) {
 	}
 	if !sliceSet(selection.PermissionIDs)["app_menu_maintenance"] {
 		t.Fatalf("new app permission ids=%#v", selection.PermissionIDs)
+	}
+}
+
+func TestResolveFeishuCloudDocumentWriteScopesRequireOptIn(t *testing.T) {
+	t.Parallel()
+	plugin := domain.ChannelPlugin{ProviderKey: "feishu"}
+	scopes := []string{"docx:document", "docs:document.media:upload"}
+	for _, instance := range []domain.ChannelInstance{
+		{},
+		{CredentialConfigured: true},
+		{CredentialConfigured: true, Config: map[string]any{
+			"channel_permission_ids": []string{"messages_core", "cards", "cloud_docs_read"},
+		}},
+	} {
+		selection, err := resolveOnboardingSelection(instance, plugin, nil)
+		if err != nil || slices.Contains(selection.PermissionIDs, "cloud_docs_write") {
+			t.Fatalf("write permission defaulted on: %+v, %v", selection, err)
+		}
+		for _, scope := range scopes {
+			if slices.Contains(selection.TenantScopes, scope) || slices.Contains(selection.RequestScopes, scope) {
+				t.Fatalf("write scope %s defaulted on: %+v", scope, selection)
+			}
+		}
+		if !instance.CredentialConfigured {
+			continue
+		}
+		ids := append(selection.PermissionIDs, "cloud_docs_write")
+		incremental, err := resolveOnboardingSelection(instance, plugin, ids)
+		if err != nil || !slices.Equal(incremental.RequestScopes, scopes) {
+			t.Fatalf("incremental write grant = %+v, %v", incremental, err)
+		}
 	}
 }
