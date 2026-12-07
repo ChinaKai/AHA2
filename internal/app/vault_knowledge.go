@@ -62,7 +62,6 @@ func KnowledgeVaultReadScope() string {
 type knowledgeVaultBackend interface {
 	Config() knowledgevault.Config
 	Enabled() bool
-	Guide() (knowledgevault.Guide, error)
 	WithReader(func(*knowledgevault.Reader) error) error
 	SetRuntimeWrite(bool)
 	RuntimeWriteEnabled() bool
@@ -653,15 +652,5 @@ func parseVaultTime(value string) time.Time {
 }
 
 func (s *Service) knowledgeGuidePrompt() string {
-	if s.knowledgeVault == nil {
-		return ""
-	}
-	guide, err := s.knowledgeVault.Guide()
-	if err != nil {
-		if !errors.Is(err, knowledgevault.ErrGuideNotFound) {
-			log.Printf("read knowledge guide: %v", err)
-		}
-		return ""
-	}
-	return guide.Prompt
+	return knowledgevault.ReadGuide().Prompt
 }

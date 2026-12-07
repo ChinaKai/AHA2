@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/knowledgevault"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -1073,7 +1074,7 @@ func TestKnowledgeGuideIsMaterializedAheadOfScopeResources(t *testing.T) {
 		Agent:          domain.TaskAgent{AgentID: "main"},
 		Workspace:      domain.Workspace{Transport: "native"},
 		Language:       domain.LanguageSimplified,
-		KnowledgeGuide: "# 知识库使用指南（精简）\n\n先搜索再写。",
+		KnowledgeGuide: knowledgevault.ReadGuide().Prompt,
 	}
 	resources := knowledgeResources(input, "")
 	if len(resources) == 0 || resources[0].ID != "knowledge-guide" {

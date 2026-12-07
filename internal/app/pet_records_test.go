@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/knowledgevault"
 )
 
 func TestPetCorrectionHistoryShowsEveryStateNewestFirstUpToFifty(t *testing.T) {
@@ -182,8 +183,17 @@ func TestPetKnowledgeHealthListsAtMostTenPendingAndCapsProjects(t *testing.T) {
 }
 
 func TestPetKnowledgeHealthCountsVaultWrongEntriesAndMarksHelpedUnknown(t *testing.T) {
-	service, _, _, project, projectEntry, globalEntry, _ := vaultFeedbackFixture(t)
+	service, _, manager, project, projectEntry, globalEntry, _ := vaultFeedbackFixture(t)
 	ctx := context.Background()
+	for _, relative := range []string{knowledgevault.GuideRelativePath, knowledgevault.LegacyGuideRelativePath} {
+		path := filepath.Join(manager.Config().VaultPath, filepath.FromSlash(relative))
+		if err := os.WriteFile(path, []byte("# 知识库使用指南\n\n保留的手工说明。\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := manager.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// stale on the project entry and wrong on the global one, through the
 	// same feedback path the Web uses.
 	if _, err := service.FeedbackWebKnowledge(ctx, projectEntry.ID, "stale"); err != nil {

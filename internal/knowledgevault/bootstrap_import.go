@@ -1,6 +1,7 @@
 package knowledgevault
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -15,8 +16,29 @@ import (
 // including content the index skips. Local runtime state under .aha does not
 // affect whether the scaffold is still unused.
 func BootstrapFingerprint(vaultPath string) (string, error) {
+	current, _, err := bootstrapFingerprints(vaultPath, false)
+	return current, err
+}
+
+// BootstrapFingerprintAfterGuideRetirement predicts the fingerprint of the
+// same pristine scaffold after removing generated guides. The old and new
+// fingerprints share one snapshot so concurrent user edits cannot become
+// part of a new replaceable scaffold.
+func (m *Manager) BootstrapFingerprintAfterGuideRetirement(expected string) string {
+	if len(expected) != sha256.Size*2 {
+		return ""
+	}
+	current, retired, err := bootstrapFingerprints(m.config.VaultPath, true)
+	if err != nil || current != expected || current == retired {
+		return ""
+	}
+	return retired
+}
+
+func bootstrapFingerprints(vaultPath string, retireGuides bool) (string, string, error) {
 	const maxEntries, maxFileSize = 64, 128 << 10
-	hash := sha256.New()
+	current, retired := sha256.New(), sha256.New()
+	both := io.MultiWriter(current, retired)
 	count := 0
 	err := filepath.WalkDir(vaultPath, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -30,8 +52,9 @@ func BootstrapFingerprint(vaultPath string) (string, error) {
 		if err != nil {
 			return err
 		}
+		name := filepath.ToSlash(relative)
 		if entry.IsDir() {
-			fmt.Fprintf(hash, "dir %q\n", filepath.ToSlash(relative))
+			fmt.Fprintf(both, "dir %q\n", name)
 			// Keep the directory entry in the hash so existing fingerprints of
 			// the scaffold, recorded before auto-sync starts, still match.
 			if relative == stateDirectory {
@@ -45,20 +68,29 @@ func BootstrapFingerprint(vaultPath string) (string, error) {
 		}
 		defer file.Close()
 		contents := sha256.New()
-		size, err := io.Copy(contents, io.LimitReader(file, maxFileSize+1))
+		var guide bytes.Buffer
+		var digest io.Writer = contents
+		if retireGuides && (name == GuideRelativePath || name == LegacyGuideRelativePath) {
+			digest = io.MultiWriter(contents, &guide)
+		}
+		size, err := io.Copy(digest, io.LimitReader(file, maxFileSize+1))
 		if err != nil {
 			return err
 		}
 		if size > maxFileSize {
 			return ErrTargetNotEmpty
 		}
-		fmt.Fprintf(hash, "file %q %x\n", filepath.ToSlash(relative), contents.Sum(nil))
+		destination := both
+		if guide.Len() != 0 && isGeneratedLegacyGuide(guide.String()) {
+			destination = current
+		}
+		fmt.Fprintf(destination, "file %q %x\n", name, contents.Sum(nil))
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+	return fmt.Sprintf("%x", current.Sum(nil)), fmt.Sprintf("%x", retired.Sum(nil)), nil
 }
 
 // CanReplaceBootstrap reports whether the live files still match the exact

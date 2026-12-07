@@ -1077,6 +1077,9 @@ func (m *Manager) allocateDocumentPathLocked(directory, title string) (string, e
 		} else if attempt > 1 {
 			candidate = path.Join(directory, fmt.Sprintf("%s-%s-%d.md", stem, shortID(title), attempt))
 		}
+		if isLegacyGuidePath(candidate) {
+			continue
+		}
 		full := filepath.Join(m.config.VaultPath, filepath.FromSlash(candidate))
 		if _, err := os.Lstat(full); os.IsNotExist(err) {
 			return candidate, nil
@@ -1090,6 +1093,9 @@ func (m *Manager) allocateDocumentPathLocked(directory, title string) (string, e
 func validateVaultWritePath(relative, scope, projectSlug string) error {
 	if err := ValidateRelativePath(relative); err != nil {
 		return writeError(WriteErrorValidation, "invalid vault path: %v", err)
+	}
+	if isLegacyGuidePath(relative) {
+		return writeError(WriteErrorValidation, "path %q is reserved", relative)
 	}
 	segments := strings.Split(relative, "/")
 	for index, segment := range segments {

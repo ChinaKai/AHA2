@@ -25,11 +25,6 @@ var ErrKnowledgeMCPEntryNotFound = errors.New("knowledge entry not found")
 // Task. Skills are never resolved by a client-supplied vault key or path.
 var ErrKnowledgeMCPSkillNotFound = errors.New("skill not found")
 
-// ErrKnowledgeMCPGuideUnavailable is the safe sentinel for a guide read that
-// failed for a reason other than "not present". The underlying error may carry
-// a host filesystem path; it is logged in the service and never surfaced.
-var ErrKnowledgeMCPGuideUnavailable = errors.New("knowledge guide is unavailable")
-
 // AgentKnowledgeMCPAllowed is the single gate for the knowledge domain MCP.
 // The runtime injects the server only when this returns true, and every tool
 // call re-checks it server-side. Ordinary Tasks with knowledge switched off
@@ -215,8 +210,7 @@ func (s *Service) AgentKnowledgeMCPGet(ctx context.Context, claims agentapi.Clai
 	return AgentKnowledgeMCPGetResult{}, ErrKnowledgeMCPEntryNotFound
 }
 
-// AgentKnowledgeMCPGuide is the static guide view. It intentionally omits the
-// guide's filesystem path, which is server-internal.
+// AgentKnowledgeMCPGuide is the built-in guide view.
 type AgentKnowledgeMCPGuide struct {
 	Available bool   `json:"available"`
 	Title     string `json:"title,omitempty"`
@@ -228,19 +222,7 @@ func (s *Service) AgentKnowledgeMCPGuide(ctx context.Context, claims agentapi.Cl
 	if _, err := s.agentKnowledgeMCPReadContext(ctx, claims); err != nil {
 		return AgentKnowledgeMCPGuide{}, err
 	}
-	if s.knowledgeVault == nil {
-		return AgentKnowledgeMCPGuide{Available: false}, nil
-	}
-	guide, err := s.knowledgeVault.Guide()
-	if errors.Is(err, knowledgevault.ErrGuideNotFound) {
-		return AgentKnowledgeMCPGuide{Available: false}, nil
-	}
-	if err != nil {
-		// The reader wraps the open/read failure, which can contain the host
-		// vault path. Log it for operators and return a fixed sentinel.
-		log.Printf("knowledge MCP guide read failed: %v", err)
-		return AgentKnowledgeMCPGuide{}, ErrKnowledgeMCPGuideUnavailable
-	}
+	guide := knowledgevault.ReadGuide()
 	return AgentKnowledgeMCPGuide{
 		Available: true, Title: guide.Title, Content: guide.Content, Prompt: guide.Prompt,
 	}, nil

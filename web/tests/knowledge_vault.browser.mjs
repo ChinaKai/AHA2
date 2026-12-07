@@ -26,6 +26,12 @@ const screenshots = process.env.AHA_BROWSER_SCREENSHOT_DIR || resolve(tools, "sc
 await mkdir(screenshots, {recursive: true});
 
 const now = "2026-11-14T10:00:00Z";
+const GUIDE = {
+  id: "knowledge-base-guide", title: "知识库使用指南", built_in: true,
+  body: "## 内置 MCP 工具\n\n优先使用 aha2_knowledge。\n",
+  outline: [{level: 2, text: "内置 MCP 工具", slug: "内置-mcp-工具"}],
+  backlinks: [],
+};
 const DOC = {
   id: "doc-1", title: "构建指南", path: "projects/p1/guides/build.md",
   relative_path: "projects/p1/guides/build.md",
@@ -184,6 +190,7 @@ const REMOTE = location.search.includes("remote=1");
 if (location.search.includes("obsidian=off")) LIBS.obsidian_ready = false;
 const TREES = ${JSON.stringify({all: allTree})};
 const DOC = ${JSON.stringify(DOC)};
+const GUIDE = ${JSON.stringify(GUIDE)};
 const INBOX_DOC = ${JSON.stringify(INBOX_DOC)};
 const FENCE_DOC = ${JSON.stringify(FENCE_DOC)};
 const DEEP_DOC = ${JSON.stringify(DEEP_DOC)};
@@ -269,6 +276,7 @@ window.fetch = async (input, init = {}) => {
   }
   if (path.startsWith("/api/v1/knowledge-vault/doc/")) {
     const id = decodeURIComponent(path.slice("/api/v1/knowledge-vault/doc/".length));
+    if (id === GUIDE.id) return json({ok: true, doc: GUIDE});
     if (id === "doc-fence") return json({ok: true, doc: FENCE_DOC});
     if (id === "g-deep") return json({ok: true, doc: DEEP_DOC});
 if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
@@ -279,7 +287,10 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     if (id === "inbox-1") return json({ok: true, doc: INBOX_DOC});
     return json({ok: false, error: "knowledge_vault_document_not_found"}, 404);
   }
-  if (path === "/api/v1/knowledge-vault/search") return json({ok: true, enabled: true, index_ready: true, results: SEARCH});
+  if (path === "/api/v1/knowledge-vault/search") {
+    const results = url.searchParams.get("q") === "aha2_knowledge" ? [{id: GUIDE.id, title: GUIDE.title, built_in: true}] : SEARCH;
+    return json({ok: true, enabled: true, index_ready: true, results});
+  }
   if (path === "/api/v1/knowledge-vault/recent") {
     const project = url.searchParams.get("project") || "";
     const includeUnchanged = url.searchParams.get("include_unchanged") === "true";
@@ -1933,6 +1944,27 @@ try {
   await unavailablePreview.screenshot({path: resolve(screenshots, "knowledge-vault-diff-unavailable-390.png"), fullPage: false});
   await unavailablePreview.close();
 
+  const guidePage = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "zh-CN"});
+  await guidePage.goto(`${url}/#knowledge`, {waitUntil: "networkidle"});
+  await guidePage.locator("[data-kv-files-toggle]").click();
+  const guideEntry = guidePage.locator('.kv-tree-body [data-kv-doc="knowledge-base-guide"]');
+  assert.equal(await guideEntry.count(), 1);
+  await guideEntry.click();
+  await guidePage.getByRole("heading", {name: GUIDE.title, exact: true}).waitFor();
+  assert.equal(await guidePage.locator("[data-kv-files-toggle]").getAttribute("aria-pressed"), "true");
+  assert.match(await guidePage.locator(".kv-doc-head").innerText(), /AHA 内置 · 只读/);
+  assert.equal(await guidePage.locator(".kv-context-panel [data-kv-outline]").innerText(), "内置 MCP 工具");
+  assert.equal(await guidePage.locator('.kv-workspace').locator('[data-kv-copy], a[href^="vscode:"], a[href^="obsidian:"], [data-kv-preview-tab]').count(), 0);
+  await guidePage.locator("[data-kv-search-open]").click();
+  await guidePage.locator("#kv-search").fill("aha2_knowledge");
+  const guideResult = guidePage.locator('.kv-search-results [data-kv-doc="knowledge-base-guide"]');
+  await guideResult.waitFor();
+  assert.equal(await guideResult.count(), 1);
+  await guideResult.click();
+  await guidePage.locator(".kv-search-panel").waitFor({state: "hidden"});
+  assert.match(await guidePage.locator(".kv-doc-body").innerText(), /aha2_knowledge/);
+  await guidePage.close();
+
   // Switch off: there is no dual page. The knowledge route still renders the
   // vault chunk, now as a blocked landing that explains the migration and
   // links into the settings panel; the legacy workspace structure is gone.
@@ -1946,6 +1978,10 @@ try {
   assert.ok(await off.evaluate(() => window.__vaultRequests.some(item => item === "/api/v1/knowledge-vault/libraries")));
   const offStatus = await off.evaluate(async () => (await fetch("/api/v1/knowledge-vault/libraries")).status);
   assert.equal(offStatus, 404);
+  await off.locator('[data-kv-doc="knowledge-base-guide"]').click();
+  await off.getByRole("heading", {name: GUIDE.title, exact: true}).waitFor();
+  await off.getByRole("button", {name: "返回知识库"}).click();
+  await off.waitForSelector("[data-kv-blocked=needs_migration]");
   // The CTA navigates to the vault settings panel that owns migration/import.
   await off.locator("[data-kv-open-vault-settings]").click();
   await off.waitForSelector(".knowledge-vault-settings-panel", {timeout: 15000});

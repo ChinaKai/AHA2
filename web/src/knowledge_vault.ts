@@ -188,6 +188,9 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.activityInboxGroupCount": ["{count} 条", "{count} items"],
   "kv.activityBackToTree": ["返回目录", "Back to contents"],
   "kv.docBackToActivity": ["返回动态", "Back to activity"],
+  "kv.guideTitle": ["知识库使用指南", "Knowledge Base Guide"],
+  "kv.builtInGuide": ["AHA 内置 · 只读", "Built into AHA · Read-only"],
+  "kv.guideBack": ["返回知识库", "Back to knowledge"],
   "kv.previewTitle": ["文档预览", "Document preview"],
   "kv.openOriginal": ["打开原文", "Open document"],
   "kv.closePreview": ["关闭预览", "Close preview"],
@@ -635,6 +638,7 @@ interface VaultState {
 // A sentinel in selectedID keeps it selectable without inventing a document id
 // that the doc API could accidentally resolve.
 const VAULT_ACTIVITY_ID = "__kv_activity__";
+const VAULT_GUIDE_ID = "knowledge-base-guide";
 const SIDEBAR_WIDTH_KEY = "aha2.knowledgeVault.sidebarWidth";
 const SIDEBAR_COLLAPSED_KEY = "aha2.knowledgeVault.sidebarCollapsed";
 const SIDEBAR_DEFAULT_WIDTH = 270;
@@ -1226,7 +1230,10 @@ function blockedPageHTML(): string {
       ${status}
       <strong>${kt("kv.blocked.title")}</strong>
       <p>${escapeVaultHTML(body)}</p>
-      <div class="kv-blocked-actions"><button type="button" class="primary" data-kv-open-vault-settings>${action}</button></div>
+      <div class="kv-blocked-actions">
+        <button type="button" class="primary" data-kv-open-vault-settings>${action}</button>
+        <a class="secondary" href="${docHash({id: VAULT_GUIDE_ID})}" data-kv-doc="${VAULT_GUIDE_ID}">${kt("kv.guideTitle")}</a>
+      </div>
       <p class="kv-blocked-note">${kt("kv.blocked.note")}</p>
     </div>
   </div>`;
@@ -1238,7 +1245,10 @@ export function renderKnowledgeVaultPage(_context: KnowledgeVaultContext): strin
   // The main knowledge navigation always renders this page. A disabled vault
   // gets an explicit blocked state and a migration/import entry; it never
   // falls back to the legacy workspace UI.
-  if (state.blocked) return blockedPageHTML();
+  if (state.blocked) {
+    if (!isGuideSelected()) return blockedPageHTML();
+    return `<div class="page knowledge-vault" ${vaultRootAttributes()}>${knowledgeBodyHTML()}</div>`;
+  }
   if (!state.initialized || state.loading === "loading") {
     return `<div class="page knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("loading")}</div>`;
   }
@@ -1406,15 +1416,24 @@ function searchResultsHTML(): string {
   if (state.searchState === "ready" && state.searchResults.length === 0) return vaultEmptyState("empty");
   return state.searchResults.map(item => `<div class="kv-search-result">
     <a class="kv-search-result-link" href="${escapeVaultHTML(docHash({id: item.id, scope: item.scope, project_id: item.project_id}))}" data-kv-doc="${escapeVaultHTML(item.id)}">
-      <span class="kv-search-result-main"><strong>${highlightVaultText(item.title, state.searchQuery)}</strong><small>${escapeVaultHTML(item.scope || "")}${item.project_id ? ` · ${escapeVaultHTML(item.project_id)}` : ""} · ${highlightVaultText(item.path, state.searchQuery)}</small></span>
+      <span class="kv-search-result-main"><strong>${highlightVaultText(item.title, state.searchQuery)}</strong><small>${item.built_in ? kt("kv.builtInGuide") : `${escapeVaultHTML(item.scope || "")}${item.project_id ? ` · ${escapeVaultHTML(item.project_id)}` : ""} · ${highlightVaultText(item.path, state.searchQuery)}`}</small></span>
       ${item.snippet ? `<p>${highlightVaultText(item.snippet, state.searchQuery)}</p>` : ""}
     </a>
-    <span class="kv-search-result-meta">${metaBadges(item)}${item.archive || item.scope === "archive" ? badge(kt("kv.archiveBadge"), "warn") : ""}${item.tags?.length ? item.tags.map(tag => `<button type="button" class="kv-tag" data-kv-tag="${escapeVaultHTML(tag)}">#${escapeVaultHTML(tag)}</button>`).join("") : ""}</span>
+    ${item.built_in ? "" : `<span class="kv-search-result-meta">${metaBadges(item)}${item.archive || item.scope === "archive" ? badge(kt("kv.archiveBadge"), "warn") : ""}${item.tags?.length ? item.tags.map(tag => `<button type="button" class="kv-tag" data-kv-tag="${escapeVaultHTML(tag)}">#${escapeVaultHTML(tag)}</button>`).join("") : ""}</span>`}
   </div>`).join("");
 }
 
 function isActivitySelected(): boolean {
   return state.selectedID === VAULT_ACTIVITY_ID;
+}
+
+function isGuideSelected(): boolean {
+  return state.selectedID === VAULT_GUIDE_ID || Boolean(state.selectedID && state.doc?.built_in);
+}
+
+function guideEntryHTML(): string {
+  const selected = isGuideSelected();
+  return `<div class="kv-tree-home"><a class="kv-tree-link kv-tree-doc-link${selected ? " selected" : ""}" href="${docHash({id: VAULT_GUIDE_ID})}" data-kv-doc="${VAULT_GUIDE_ID}" aria-current="${selected ? "page" : "false"}">${icon("file")}<span class="kv-tree-title">${kt("kv.guideTitle")}</span></a></div>`;
 }
 
 // The directory header's copy/reveal actions always target the directory the
@@ -1463,7 +1482,8 @@ function directoryOpenActionsHTML(): string {
 function knowledgeBodyHTML(): string {
   const sidebarLabel = state.sidebarCollapsed ? kt("kv.sidebarExpand") : kt("kv.sidebarCollapse");
   const activity = isActivitySelected();
-  const directoryActions = directoryOpenActionsHTML();
+  const guide = isGuideSelected();
+  const directoryActions = guide ? "" : directoryOpenActionsHTML();
   // The activity page consumes the reader column only; keeping an empty
   // context column beside it would leave a dead gutter at wide widths.
   return `<div class="kv-workspace${activity ? " kv-workspace-activity" : ""}" data-kv-mobile-pane="${state.mobilePane}">
@@ -1471,15 +1491,15 @@ function knowledgeBodyHTML(): string {
       <div class="kv-panel-head">
         <button type="button" class="kv-sidebar-toggle icon-button" data-kv-sidebar-toggle aria-expanded="${!state.sidebarCollapsed}" aria-controls="kv-tree-panel" aria-label="${escapeVaultHTML(sidebarLabel)}" title="${escapeVaultHTML(sidebarLabel)}">${icon(state.sidebarCollapsed ? "chevron-right" : "chevron-left")}</button>
         <span class="kv-panel-title">${t("kv.tree")}</span>
-        <small>${state.filesMode ? (state.filesState === "ready" ? String(state.files.length) : "") : (state.treeState === "ready" ? `${state.tree.length} ${t("kv.groups")}` : "")}</small>
-        <button type="button" class="kv-files-mode" data-kv-files-toggle aria-pressed="${state.filesMode}" aria-label="${escapeVaultHTML(kt("kv.filesMode"))}" title="${escapeVaultHTML(`${kt("kv.filesMode")}：${kt("kv.filesModeHint")}`)}">${icon("folder")}<span>${kt("kv.filesMode")}</span></button>
+        ${state.blocked ? "" : `<small>${state.filesMode ? (state.filesState === "ready" ? String(state.files.length) : "") : (state.treeState === "ready" ? `${state.tree.length} ${t("kv.groups")}` : "")}</small>
+        <button type="button" class="kv-files-mode" data-kv-files-toggle aria-pressed="${state.filesMode}" aria-label="${escapeVaultHTML(kt("kv.filesMode"))}" title="${escapeVaultHTML(`${kt("kv.filesMode")}：${kt("kv.filesModeHint")}`)}">${icon("folder")}<span>${kt("kv.filesMode")}</span></button>`}
       </div>
       ${directoryActions ? `<div class="kv-panel-tools">${directoryActions}</div>` : ""}
-      <div class="kv-tree-body">${state.filesMode ? filesBodyHTML() : treeBodyHTML()}</div>
+      <div class="kv-tree-body">${guideEntryHTML()}${state.blocked ? "" : (state.filesMode ? filesBodyHTML() : treeBodyHTML())}</div>
     </nav>
     ${state.sidebarCollapsed ? "" : `<div class="kv-tree-resizer" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${escapeVaultHTML(kt("kv.resizeSidebar"))}" aria-valuemin="${SIDEBAR_MIN_WIDTH}" aria-valuemax="${sidebarMaximumWidth()}" aria-valuenow="${state.sidebarWidth}" data-kv-resizer></div>`}
     <article class="kv-doc-panel${activity ? " kv-activity-panel" : ""}">
-      ${activity ? activityBodyHTML() : (state.filesMode ? filePanelHTML() : docBodyHTML())}
+      ${guide ? docBodyHTML() : (activity ? activityBodyHTML() : (state.filesMode ? filePanelHTML() : docBodyHTML()))}
     </article>
     ${activity ? "" : `<aside class="kv-context-panel" aria-label="${t("kv.context")}">
       ${contextBodyHTML()}
@@ -1659,6 +1679,7 @@ async function loadFile(path: string): Promise<void> {
   // A file preview takes over the reading pane; clear the activity/doc
   // selection so the file panel is what renders.
   state.selectedID = "";
+  state.doc = null;
   state.fileRequestPath = normalizeTreePath(path);
   state.fileState = "loading";
   state.fileError = "";
@@ -1699,11 +1720,19 @@ async function revealVaultPath(path: string): Promise<void> {
 }
 
 function docBodyHTML(): string {
-  const back = `<button type="button" class="kv-back" data-kv-back>${icon("chevron-up")}<span>${kt("kv.docBackToActivity")}</span></button>`;
+  const back = `<button type="button" class="kv-back" data-kv-back>${icon("chevron-up")}<span>${kt(state.blocked ? "kv.guideBack" : "kv.docBackToActivity")}</span></button>`;
   if (state.docState === "loading") return `${back}${vaultEmptyState("loading")}`;
   if (state.docState === "error") return `${back}${vaultEmptyState("error", state.docError, true)}`;
   if (!state.doc) return `${back}${vaultEmptyState("empty", t("kv.selectDoc"))}`;
   const doc = state.doc;
+  const contextToggle = `<button type="button" class="kv-context-toggle" data-kv-context-toggle aria-expanded="${state.contextOpen}" aria-label="${t("kv.context")}" title="${t("kv.context")}">${icon("panel")}<span>${t("kv.context")}</span></button>`;
+  const markdown = doc.built_in ? doc.body.replace(/^<!-- aha-vault:prompt:(start|end) -->\n?/gm, "") : doc.body;
+  const body = `<div class="markdown-body kv-doc-body" data-kv-doc-body>${renderMarkdown(rewriteVaultWikilinks(markdown))}</div>`;
+  if (doc.built_in) {
+    return `${back}<div class="kv-doc-head"><h1>${escapeVaultHTML(doc.title)}</h1>
+      <div class="kv-doc-subhead">${badge(kt("kv.builtInGuide"), "type")}${contextToggle}</div>
+      </div>${body}`;
+  }
   const crumbs = doc.path.split("/");
   return `${back}
     <div class="kv-doc-toolbar">
@@ -1716,12 +1745,12 @@ function docBodyHTML(): string {
       <h1>${escapeVaultHTML(doc.title)}</h1>
       <div class="kv-doc-subhead">
         <p class="kv-doc-meta"><span>${t("kv.source")}: ${escapeVaultHTML(doc.library_name)}</span>${doc.project_id ? `<span>${t("kv.project")}: ${escapeVaultHTML(doc.project_id)}</span>` : ""}<span>${t("kv.updated")}: ${escapeVaultHTML(safeDateTime(doc.modified_at || doc.updated))}</span><span>${t("kv.status")}: ${escapeVaultHTML(statusLabel(doc.status))}</span></p>
-        <button type="button" class="kv-context-toggle" data-kv-context-toggle aria-expanded="${state.contextOpen}" aria-label="${t("kv.context")}" title="${t("kv.context")}">${icon("panel")}<span>${t("kv.context")}</span></button>
+        ${contextToggle}
       </div>
     </div>
     ${doc.warning ? `<div class="kv-warning" role="status">${escapeVaultHTML(doc.warning)}</div>` : ""}
     <div class="kv-doc-meta-badges">${metaBadges(doc)}${doc.tags?.map(tag => `<button type="button" class="kv-tag" data-kv-tag="${escapeVaultHTML(tag)}">#${escapeVaultHTML(tag)}</button>`).join("") || ""}</div>
-    <div class="markdown-body kv-doc-body" data-kv-doc-body>${renderMarkdown(rewriteVaultWikilinks(doc.body))}</div>
+    ${body}
     <footer class="kv-feedback">
       <span>${t("kv.feedbackPrompt")}</span>
       <button type="button" class="kv-feedback-button${state.feedback === "helped" ? " active" : ""}" data-kv-feedback="helped">${icon("shield")}<span>${t("kv.helpful")}</span></button>
@@ -1736,16 +1765,19 @@ function contextBodyHTML(): string {
   const outline = doc.outline.length
     ? `<ol class="kv-outline">${doc.outline.map((item: KnowledgeVaultOutlineItem) => `<li style="--kv-level:${item.level}"><a href="#${escapeVaultHTML(item.slug)}" data-kv-outline="${escapeVaultHTML(item.slug)}">${escapeVaultHTML(item.text)}</a></li>`).join("")}</ol>`
     : `<p class="kv-hint">${t("kv.noOutline")}</p>`;
+  const outlineSection = `<section class="kv-context-section"><h3>${t("kv.outline")}</h3>${outline}</section>`;
+  const close = `<button type="button" class="kv-context-close" data-kv-context-toggle>${t("kv.close")}</button>`;
+  if (doc.built_in) return outlineSection + close;
   const tags = doc.tags?.length
     ? `<div class="kv-tag-list">${doc.tags.map(tag => `<button type="button" class="kv-tag" data-kv-tag="${escapeVaultHTML(tag)}">#${escapeVaultHTML(tag)}</button>`).join("")}</div>`
     : `<p class="kv-hint">${t("kv.noTags")}</p>`;
   const backlinks = doc.backlinks.length
     ? `<ul class="kv-backlinks">${doc.backlinks.map(item => `<li><a href="${escapeVaultHTML(docHash({id: item.id}))}" data-kv-doc="${escapeVaultHTML(item.id)}">${escapeVaultHTML(item.title)}</a></li>`).join("")}</ul>`
     : `<p class="kv-hint">${t("kv.noBacklinks")}</p>`;
-  return `<section class="kv-context-section"><h3>${t("kv.outline")}</h3>${outline}</section>
+  return `${outlineSection}
     <section class="kv-context-section"><h3>${t("kv.tags")}</h3>${tags}</section>
     <section class="kv-context-section"><h3>${t("kv.backlinks")}</h3>${backlinks}</section>
-    <button type="button" class="kv-context-close" data-kv-context-toggle>${t("kv.close")}</button>`;
+    ${close}`;
 }
 
 function activityBodyHTML(): string {
@@ -2627,13 +2659,12 @@ function recoverMissingVaultDocument(): void {
 
 async function loadDoc(id: string, force = false): Promise<void> {
   if (!id) return;
-  state.filesMode = false;
+  if (id !== VAULT_GUIDE_ID) state.filesMode = false;
   state.file = null;
   // Any route into the reader dismisses the in-page preview first.
-  const hadPreview = Boolean(state.previewID);
   clearPreviewState();
   if (!force && state.selectedID === id && state.docState === "ready") {
-    if (hadPreview) rerender();
+    rerender();
     return;
   }
   state.selectedID = id;
@@ -2996,8 +3027,10 @@ function selectActivity(options: {mobilePane?: MobilePane; refresh?: boolean} = 
   clearPreviewState();
   if (options.mobilePane) state.mobilePane = options.mobilePane;
   clearDocHash();
-  void loadRecent(Boolean(options.refresh));
-  void loadInbox(Boolean(options.refresh));
+  if (!state.blocked) {
+    void loadRecent(Boolean(options.refresh));
+    void loadInbox(Boolean(options.refresh));
+  }
   rerender();
 }
 
@@ -3029,7 +3062,7 @@ function enterDoc(id: string, libraryHint = ""): void {
     if (state.libraries.some(item => item.id === doc.library_id)) state.libraryID = doc.library_id;
     syncHash(doc);
     if (state.mobilePane === "doc") window.scrollTo(0, 0);
-    void loadTree(false);
+    if (!state.blocked) void loadTree(false);
     decorateDocBody();
   });
 }
@@ -3212,6 +3245,7 @@ function bindHash(): void {
       }
       return;
     }
+    if (state.blocked && parsed.id !== VAULT_GUIDE_ID) return;
     if (parsed.library) state.libraryID = parsed.library;
     const unchanged = parsed.id === state.selectedID && state.docState === "ready";
     state.tab = "knowledge";
@@ -3289,12 +3323,15 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
   if (!binding) {
     binding = true;
     void loadLibraries().then(ok => {
-      if (!ok) return;
+      const parsed = parseDocHash(window.location.hash);
+      if (!ok) {
+        if (state.blocked && parsed?.id === VAULT_GUIDE_ID) enterDoc(parsed.id);
+        return;
+      }
       // The directory header shows copy/reveal actions in both the indexed
       // tree and the file browser, so resolve the vault path before the first
       // files-mode toggle.
       void loadOpenInfo();
-      const parsed = parseDocHash(window.location.hash);
       if (parsed?.library && state.libraries.some(item => item.id === parsed.library)) state.libraryID = parsed.library;
       if (parsed?.id) {
         // A doc deep link wins over the default activity selection. Set the id

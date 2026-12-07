@@ -84,32 +84,8 @@ func NewManager(config Config) (*Manager, error) {
 
 func (m *Manager) Config() Config { return m.config }
 
-// Guide reads the canonical guide directly from disk. It intentionally does
-// not require the runtime switch or a rebuilt index: the Agent API must be
-// able to explain the vault while the index is being repaired.
-func (m *Manager) Guide() (Guide, error) {
-	return ReadGuide(m.config.VaultPath)
-}
-
-// ensureGuide repairs the upgrade case where an initialized vault predates the
-// canonical guide. It never overwrites an existing (including hand-written)
-// guide, and a failure is logged instead of blocking knowledge reads.
-func (m *Manager) ensureGuide() {
-	if !VaultInitialized(m.config.VaultPath) {
-		return
-	}
-	if _, err := EnsureGuide(m.config.VaultPath, time.Now().UTC()); err != nil {
-		log.Printf("ensure knowledge guide for %s: %v", m.config.VaultPath, err)
-	}
-	// The guide is hand-editable and survives upgrades, so a vault created by an
-	// older release can still name the retired Agent endpoints. Repair only the
-	// endpoint strings; the owner's prose stays untouched.
-	if changed, err := RepairGuideEndpoints(m.config.VaultPath); err != nil {
-		log.Printf("repair knowledge guide endpoints for %s: %v", m.config.VaultPath, err)
-	} else if changed {
-		log.Printf("updated retired Agent endpoints in knowledge guide %s", m.config.VaultPath)
-	}
-}
+// Guide returns the built-in guide even when the vault is disabled.
+func (m *Manager) Guide() Guide { return ReadGuide() }
 
 func (m *Manager) Enabled() bool {
 	m.mu.RLock()
@@ -205,10 +181,6 @@ func (m *Manager) SetEnabled(ctx context.Context, enabled bool) error {
 		}
 		return nil
 	}
-	// Upgrade path: a vault created by an older release has no guide file.
-	// Repair it before opening so the Agent guide endpoint works without a
-	// manual rebuild.
-	m.ensureGuide()
 	reader, err := OpenReader(ctx, m.config)
 	if err != nil {
 		return err
@@ -219,7 +191,31 @@ func (m *Manager) SetEnabled(ctx context.Context, enabled bool) error {
 	if previous != nil {
 		_ = previous.Close()
 	}
+	if VaultInitialized(m.config.VaultPath) {
+		m.retireLegacyGuidesOnStartup(ctx)
+	}
 	return nil
+}
+
+// retireLegacyGuidesOnStartup runs under the manager's write lock.
+func (m *Manager) retireLegacyGuidesOnStartup(ctx context.Context) {
+	removed, warnings := retireLegacyGuides(m.config.VaultPath)
+	for _, warning := range warnings {
+		log.Printf("knowledge vault %s: %s", m.config.VaultPath, warning)
+	}
+	if !m.reader.IndexReady() {
+		return
+	}
+	var indexed bool
+	err := m.reader.index.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM entries WHERE `+legacyGuideIndexFilter+`)`).Scan(&indexed)
+	if err != nil {
+		log.Printf("check old guide rows in knowledge vault %s: %v", m.config.VaultPath, err)
+	}
+	if indexed || removed {
+		if _, err := m.rebuildLocked(ctx); err != nil {
+			log.Printf("refresh index after retiring old knowledge guides in %s: %v", m.config.VaultPath, err)
+		}
+	}
 }
 
 // WithReader runs fn under the read lock. The Reader must never escape fn.
@@ -379,8 +375,6 @@ func (m *Manager) rebuildLocked(ctx context.Context) (RebuildReport, error) {
 		return RebuildReport{}, ErrVaultNotInitialized
 	}
 	wasEnabled := m.enabled
-	// Backfill before the scan so a repaired guide is indexed by this rebuild.
-	m.ensureGuide()
 	if m.reader != nil {
 		_ = m.reader.Close()
 		m.reader = nil

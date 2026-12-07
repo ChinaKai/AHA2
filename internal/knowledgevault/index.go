@@ -304,6 +304,8 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 			report.Warnings = append(report.Warnings, "manifest could not be read: "+firstLine(manifestErr.Error()))
 		}
 	}
+	_, guideWarnings := retireLegacyGuides(absoluteVault)
+	report.Warnings = append(report.Warnings, guideWarnings...)
 	// Backfill directory pages before deriving the manifest: a project root
 	// index.md is exactly what binds a project slug to its project id.
 	report.Warnings = append(report.Warnings, createMissingIndexPages(absoluteVault, manifest)...)
@@ -355,7 +357,7 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 		if !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
 			return nil
 		}
-		if relative == readmeFileName {
+		if relative == readmeFileName || isLegacyGuidePath(relative) {
 			return nil
 		}
 		// Container pages are vault navigation, not project documents; the
@@ -500,11 +502,6 @@ func buildScannedRecord(relative, raw string, document Document, manifest Manife
 			projectID = strings.TrimSpace(frontmatter.ProjectID)
 		}
 	}
-	// The root guide is a global navigation page even though it lives outside
-	// global/. It must not be indexed as an unknown-scope orphan.
-	if relative == GuideRelativePath {
-		scope, projectID, archive = "global", "", false
-	}
 	body := StripGeneratedIndex(document.Body)
 	if document.Warning != "" {
 		record.warnings = append(record.warnings, document.Warning)
@@ -557,7 +554,7 @@ func buildScannedRecord(relative, raw string, document Document, manifest Manife
 	if scope == "archive" {
 		archive = true
 	}
-	if scopeForPathIsUnknown(relative) && relative != GuideRelativePath {
+	if scopeForPathIsUnknown(relative) {
 		scope = "unknown"
 		record.warnings = append(record.warnings, "path is outside global/projects/archive/root libraries; indexed as unknown scope")
 	}
@@ -837,6 +834,7 @@ type SearchOptions struct {
 }
 
 type SearchResult struct {
+	BuiltIn   bool     `json:"built_in,omitempty"`
 	ID        string   `json:"id"`
 	Title     string   `json:"title"`
 	Path      string   `json:"path"`
@@ -863,7 +861,7 @@ func (i *Index) Search(ctx context.Context, query string, options SearchOptions)
 		limit = 200
 	}
 	query = strings.TrimSpace(query)
-	sqlQuery := `SELECT id,title,path,type,scope,project_id,status,summary,revision,tags,updated,archive,body FROM entries WHERE 1=1`
+	sqlQuery := `SELECT id,title,path,type,scope,project_id,status,summary,revision,tags,updated,archive,body FROM entries WHERE NOT ` + legacyGuideIndexFilter
 	args := []any{}
 	if options.Scope != "" {
 		sqlQuery += ` AND scope=?`
@@ -1011,15 +1009,16 @@ func (i *Index) VisibleEntryCount(ctx context.Context) (int, error) {
 
 func (i *Index) Status(ctx context.Context) (IndexStatus, error) {
 	status := IndexStatus{Path: i.path}
+	const countEntries = `SELECT COUNT(*) FROM entries WHERE NOT ` + legacyGuideIndexFilter
 	counts := []struct {
 		target *int
 		query  string
 	}{
-		{&status.Entries, `SELECT COUNT(*) FROM entries`},
-		{&status.Global, `SELECT COUNT(*) FROM entries WHERE scope='global'`},
-		{&status.Projects, `SELECT COUNT(*) FROM entries WHERE scope='project'`},
-		{&status.Archives, `SELECT COUNT(*) FROM entries WHERE scope='archive'`},
-		{&status.Orphans, `SELECT COUNT(*) FROM entries WHERE scope='orphan'`},
+		{&status.Entries, countEntries},
+		{&status.Global, countEntries + ` AND scope='global'`},
+		{&status.Projects, countEntries + ` AND scope='project'`},
+		{&status.Archives, countEntries + ` AND scope='archive'`},
+		{&status.Orphans, countEntries + ` AND scope='orphan'`},
 		{&status.Tags, `SELECT COUNT(*) FROM tags`},
 		{&status.Links, `SELECT COUNT(*) FROM links`},
 		{&status.Warnings, `SELECT COUNT(*) FROM warnings`},
@@ -1037,7 +1036,7 @@ func (i *Index) Status(ctx context.Context) (IndexStatus, error) {
 func (i *Index) Entries(ctx context.Context, scope, projectID string) ([]IndexEntry, error) {
 	query := `SELECT id,path,scope,project_id,slug,parent_id,type,legacy_type,title,body,status,summary,revision,tags,
 		sort_order,is_index,archive,created,updated,source_task,source_turn,confidence,trust,prefix,content_hash,warning,frontmatter_json
-		FROM entries WHERE 1=1`
+		FROM entries WHERE NOT ` + legacyGuideIndexFilter
 	args := []any{}
 	if scope != "" {
 		query += ` AND scope=?`

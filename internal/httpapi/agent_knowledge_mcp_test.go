@@ -127,6 +127,14 @@ func TestAgentKnowledgeMCPRequiresCapabilityAndDomainGate(t *testing.T) {
 	if call := coreMCPCallTool(t, url, disabledToken, "knowledge_list", map[string]any{}); call.Status != http.StatusForbidden {
 		t.Fatalf("knowledge disabled call status=%d payload=%#v", call.Status, call)
 	}
+	if call := coreMCPCallTool(t, url, disabledToken, "knowledge_guide", map[string]any{}); call.Status != http.StatusForbidden {
+		t.Fatalf("knowledge disabled MCP guide status=%d", call.Status)
+	}
+	response = agentRequest(t, h.server.URL+"/api/v1/agent/knowledge/guide", http.MethodGet, "", nil)
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous HTTP guide status=%d", response.StatusCode)
+	}
+	response.Body.Close()
 
 	request, err := http.NewRequest(http.MethodPost, url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
 	if err != nil {
@@ -223,7 +231,7 @@ func TestAgentKnowledgeMCPReadScopeAndHTTPEquivalence(t *testing.T) {
 	}
 
 	guide := coreMCPCallTool(t, url, token, "knowledge_guide", map[string]any{})
-	if guide.Status != http.StatusOK || guide.IsError || !strings.Contains(guide.Text, `"available":false`) {
+	if guide.Status != http.StatusOK || guide.IsError || !strings.Contains(guide.Text, `"available":true`) {
 		t.Fatalf("knowledge_guide status=%d payload=%#v", guide.Status, guide)
 	}
 	skills := coreMCPCallTool(t, url, token, "skill_list", map[string]any{})

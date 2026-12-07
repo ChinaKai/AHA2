@@ -2834,6 +2834,7 @@ export interface KnowledgeVaultBacklink {
 
 export interface KnowledgeVaultDoc {
   id: string;
+  built_in?: boolean;
   title: string;
   path: string;
   relative_path: string;
@@ -2892,6 +2893,7 @@ export interface KnowledgeVaultDiffResponse {
 
 export interface KnowledgeVaultSearchResult {
   id: string;
+  built_in?: boolean;
   title: string;
   path: string;
   type: string;

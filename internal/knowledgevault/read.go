@@ -105,14 +105,8 @@ func (r *Reader) VaultReady() bool   { return r.vaultReady }
 func (r *Reader) IndexReady() bool   { return r.indexReady }
 func (r *Reader) Manifest() Manifest { return r.manifest }
 
-// Guide returns the canonical knowledge-base guide. It reads the file directly
-// so the guide remains available even when the index is missing.
-func (r *Reader) Guide() (Guide, error) {
-	if !r.vaultReady {
-		return Guide{}, ErrGuideNotFound
-	}
-	return ReadGuide(r.config.VaultPath)
-}
+// Guide returns the built-in guide regardless of vault or index readiness.
+func (r *Reader) Guide() Guide { return ReadGuide() }
 
 // Entries returns raw index rows for one scope/project. Callers are responsible
 // for filtering status, archives and reserved paths for their own surface.
@@ -503,6 +497,7 @@ func (r *Reader) Tree(ctx context.Context, library, projectID string) (TreeResul
 // Doc is the full read-only document payload, including the links needed to
 // open the same file in VSCode or Obsidian.
 type Doc struct {
+	BuiltIn       bool          `json:"built_in,omitempty"`
 	ID            string        `json:"id"`
 	Title         string        `json:"title"`
 	Path          string        `json:"path"`
@@ -546,6 +541,9 @@ type Backlink struct {
 // Document resolves an id (or, when id is empty, an explicit vault-relative
 // path) and returns the body plus outline and backlinks.
 func (r *Reader) Document(ctx context.Context, id, relativePath string) (Doc, error) {
+	if IsGuideID(strings.TrimSpace(id)) || (strings.TrimSpace(id) == "" && isLegacyGuidePath(strings.TrimSpace(relativePath))) {
+		return GuideDocument(), nil
+	}
 	if !r.indexReady {
 		return Doc{}, ErrReaderNotReady
 	}
@@ -603,6 +601,9 @@ func (r *Reader) Document(ctx context.Context, id, relativePath string) (Doc, er
 // vault-relative path comes from the index row, never from the HTTP request,
 // and is re-validated before git sees it.
 func (r *Reader) Diff(ctx context.Context, id string) (DocDiff, error) {
+	if IsGuideID(strings.TrimSpace(id)) {
+		return DocDiff{}, ErrDocumentNotFound
+	}
 	if !r.indexReady {
 		return DocDiff{}, ErrReaderNotReady
 	}
@@ -625,7 +626,7 @@ func (r *Reader) Diff(ctx context.Context, id string) (DocDiff, error) {
 }
 
 func (r *Reader) entryByID(ctx context.Context, id string) (IndexEntry, error) {
-	return scanIndexEntry(r.index.db.QueryRowContext(ctx, entrySelectSQL+` WHERE id=?`, id))
+	return scanIndexEntry(r.index.db.QueryRowContext(ctx, entrySelectSQL+` WHERE id=? AND NOT `+legacyGuideIndexFilter, id))
 }
 
 // EntryByID resolves one indexed document. Callers outside the package use it
@@ -643,7 +644,7 @@ func (r *Reader) EntryByID(ctx context.Context, id string) (IndexEntry, error) {
 
 func (r *Reader) entryByPath(ctx context.Context, relative string) (IndexEntry, error) {
 	relative = filepath.ToSlash(strings.TrimSpace(relative))
-	return scanIndexEntry(r.index.db.QueryRowContext(ctx, entrySelectSQL+` WHERE path=?`, relative))
+	return scanIndexEntry(r.index.db.QueryRowContext(ctx, entrySelectSQL+` WHERE path=? AND NOT `+legacyGuideIndexFilter, relative))
 }
 
 const entrySelectSQL = `SELECT id,path,scope,project_id,slug,parent_id,type,legacy_type,title,body,status,summary,revision,tags,
@@ -733,23 +734,43 @@ type SearchResponse struct {
 
 func (r *Reader) Search(ctx context.Context, options DocumentSearchOptions) (SearchResponse, error) {
 	result := SearchResponse{Enabled: true, IndexReady: r.indexReady, Results: []SearchResult{}}
-	if !r.indexReady {
-		result.Warning = "index_missing"
-		return result, nil
-	}
 	scope, projectID, err := r.libraryScope(options.Library, options.ProjectID)
 	if err != nil {
 		return result, err
 	}
+	prefix := rootLibraryScopeDirectory(options.Library)
+	query := strings.ToLower(strings.TrimSpace(options.Query))
+	guide := ReadGuide()
+	if query != "" && (scope == "" || scope == "global") && projectID == "" && prefix == "" &&
+		(options.Type == "" || options.Type == TypeNavigation) &&
+		(options.Status == "" || options.Status == "verified") && options.Tag == "" &&
+		(strings.Contains(strings.ToLower(guide.Title), query) || strings.Contains(strings.ToLower(guide.Content), query)) {
+		result.Results = append(result.Results, SearchResult{
+			ID: guide.ID, Title: guide.Title, BuiltIn: true, Type: TypeNavigation, Status: "verified",
+			Snippet: searchSnippet(guide.Content, options.Query, 160),
+		})
+	}
+	if !r.indexReady {
+		result.Warning = "index_missing"
+		return result, nil
+	}
+	limit := options.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	limit = min(limit, 200) - len(result.Results)
+	if limit == 0 {
+		return result, nil
+	}
 	results, err := r.index.Search(ctx, options.Query, SearchOptions{
-		Scope: scope, ProjectID: projectID, Prefix: rootLibraryScopeDirectory(options.Library),
-		Type: options.Type, Status: options.Status, Tag: options.Tag, Limit: options.Limit,
+		Scope: scope, ProjectID: projectID, Prefix: prefix,
+		Type: options.Type, Status: options.Status, Tag: options.Tag, Limit: limit,
 		IncludeArchives: options.IncludeArchives || strings.HasPrefix(strings.TrimSpace(options.Library), "archive:"),
 	})
 	if err != nil {
 		return result, err
 	}
-	result.Results = results
+	result.Results = append(result.Results, results...)
 	return result, nil
 }
 
@@ -1476,6 +1497,9 @@ func isInboxPath(relative string) bool {
 }
 
 func isReservedVaultPath(relative string) bool {
+	if isLegacyGuidePath(relative) {
+		return true
+	}
 	first := strings.SplitN(filepath.ToSlash(relative), "/", 2)[0]
 	switch strings.ToLower(first) {
 	case "skills", ".trash", ".aha", ".git", ".obsidian":
