@@ -522,6 +522,11 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"642ea6fb568b5270ce68df58b46e0532e47e087f24a532871144eeac41d91250": true,
 	},
 	"channel.external-channel": {
+		// Defaults before the Feishu document write guidance (English and Chinese, LF and CRLF).
+		"bf117edb4dc302c7d92e3a465e97d4348866fb6354da2b2a941bab5c50b37e8a": true,
+		"6f8d4219b3dd7a972cd55cc02af419d3b54d0e065d9bd774ecfc09fe7394293f": true,
+		"97c2af11ffd74b150f39dd6b390bbe3a4c9d145f7135d93eb91f32db4f0bc1ef": true,
+		"806bc121afc723cf4f4f64f580a5966719c4cd91e50889469968351d97e8ce31": true,
 		// Defaults before the Feishu topic wake action (English and Chinese, LF and CRLF).
 		"da110d661f84bce86ab1b9ed620d94c74511e26c40a88a66bc54714742750bbe": true,
 		"246a2fa7ebb70dcb52a44f65cb3a0d1044f89ebaa5b1708a5287e8be0888bd21": true,

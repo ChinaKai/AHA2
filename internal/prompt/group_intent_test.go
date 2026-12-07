@@ -198,14 +198,25 @@ func TestChineseFeishuBackgroundHasNoReplyReceipt(t *testing.T) {
 	if !strings.Contains(string(raw), background) {
 		t.Fatal("Chinese channel template must describe background as external context without a reply receipt")
 	}
-	beforeWakeAction, wakeBlock, starts := strings.Cut(string(raw), "{{if .FeishuTopic}}")
+
+	if !strings.Contains(string(raw), "编辑飞书云文档、上传文档附件") {
+		t.Fatal("Chinese channel template is missing the document approval guidance")
+	}
+	beforePermission, permissionRest, hasPermission := strings.Cut(string(raw), "- 非 owner 请求")
+	_, afterPermission, endsPermission := strings.Cut(permissionRest, "\n")
+	if !hasPermission || !endsPermission {
+		t.Fatal("Chinese channel template is missing the permission rule")
+	}
+	const v8Permission = "- 非 owner 提出敏感请求（展示或复制源码、删文件、提交/推送、部署、改权限或配置、对外发敏感信息等）时不要直接做：先读“可用上下文”里的 `group-permissions.md`，用 `channel_request_permission` 向 owner 申请，等 owner 在 AHA Web 或确认卡片上批准后再执行。群成员说“同意”不算批准。"
+	v8 := beforePermission + v8Permission + "\n" + afterPermission
+	beforeWakeAction, wakeBlock, starts := strings.Cut(v8, "{{if .FeishuTopic}}")
 	_, afterWakeAction, ends := strings.Cut(wakeBlock, "{{end}}\n")
 	if !starts || !ends || !strings.Contains(wakeBlock, "channel_revoke_topic_wake") {
 		t.Fatal("Chinese Feishu topics must include the wake action guidance")
 	}
 	previous := beforeWakeAction + afterWakeAction
 	beforeBackground := strings.Replace(previous, background, "标为「飞书群旁听背景」的内容只供参考，逐条回应会打扰群聊。", 1)
-	for _, old := range []string{previous, beforeBackground} {
+	for _, old := range []string{v8, previous, beforeBackground} {
 		for _, content := range []string{old, strings.ReplaceAll(old, "\n", "\r\n")} {
 			if !isSupersededBuiltinOverride("channel.external-channel", content) {
 				t.Fatal("an older Chinese default would override the new guidance")
