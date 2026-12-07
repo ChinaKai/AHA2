@@ -1,0 +1,5 @@
+# Keep scripts runnable on Unix even when the build checkout is on Windows.
+*.sh text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf

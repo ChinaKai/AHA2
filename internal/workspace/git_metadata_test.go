@@ -1,11 +1,55 @@
 package workspace
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 )
+
+func TestGitMetadataBashLineEndings(t *testing.T) {
+	if strings.ContainsRune(gitMetadataBash, '\r') {
+		t.Fatal("embedded Git metadata Bash script contains a carriage return after normalization")
+	}
+
+	withCR := strings.ReplaceAll(gitMetadataBash, "\n", "\r\n") + "\r"
+	normalized := normalizeGitMetadataBash(withCR)
+	if normalized != gitMetadataBash {
+		t.Fatal("normalizing CRLF and a standalone carriage return did not restore the original script")
+	}
+
+	t.Run("bash syntax", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("requires Unix Bash")
+		}
+		bash, err := exec.LookPath("bash")
+		if err != nil {
+			t.Skipf("bash is unavailable: %v", err)
+		}
+		cmd := exec.CommandContext(t.Context(), bash, "-n")
+		cmd.Stdin = strings.NewReader(normalized)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("bash -n: %v\n%s", err, out)
+		}
+	})
+}
+
+func TestGitMetadataBashCheckoutUsesLF(t *testing.T) {
+	contents, err := os.ReadFile(filepath.Join("..", "..", ".gitattributes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"*.sh", "text", "eol=lf"}
+	for _, line := range strings.Split(string(contents), "\n") {
+		if slices.Equal(strings.Fields(line), want) {
+			return
+		}
+	}
+	t.Fatal("repository .gitattributes must contain '*.sh text eol=lf'")
+}
 
 func TestCheckGitCheckoutMetadataWindowsHiddenMarker(t *testing.T) {
 	if runtime.GOOS != "windows" {

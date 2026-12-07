@@ -25,12 +25,19 @@ type GitCheckoutMetadata struct {
 }
 
 //go:embed git_metadata.sh
-var gitMetadataBash string
+var embeddedGitMetadataBash string
 
 //go:embed git_metadata.ps1
 var gitMetadataPowerShell string
 
+var gitMetadataBash = normalizeGitMetadataBash(embeddedGitMetadataBash)
 var gitMetadataPowerShellArgs = PowerShellScriptArgs(gitMetadataPowerShell)
+
+func normalizeGitMetadataBash(script string) string {
+	// Bash receives the embedded bytes verbatim, even when built on Windows.
+	script = strings.ReplaceAll(script, "\r\n", "\n")
+	return strings.ReplaceAll(script, "\r", "")
+}
 
 // CheckGitCheckoutMetadata verifies linked metadata against the configured
 // Workspace and the administration directory's backlink to this checkout.
