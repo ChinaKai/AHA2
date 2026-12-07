@@ -1378,7 +1378,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":  map[string]any{"type": "string"},
 			}, "required": []string{"permission", "enabled", "reason"},
 		}},
-		{Name: "aha_task_detail", Description: "Read a Task, state card and latest or selected Turn result. Continue by turn_id and offset=next_offset. Counts are Unicode code points.", Parameters: map[string]any{
+		{Name: "aha_task_detail", Description: "Read Task, state card and Turn result. Continue with turn_id and offset=next_offset (code points).", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 				"turn_id": map[string]any{"type": "string", "description": "Default: latest Turn."},
@@ -1664,7 +1664,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":       map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"env_group_id", "reason"},
 		}},
-		{Name: "aha_create_task", Description: "Create a Task. Defaults: start, high, full access, never, Git worktree/non-Git inplace. Infer source from catalog. agy_native uses wire_model or CLI default; other sources default to pet model. Official can select one ready account. Merge skill_ids with defaults; invalid IDs fail.", Parameters: map[string]any{
+		{Name: "aha_create_task", Description: "Create Task. Defaults: start, high, full access, never, Git worktree/non-Git inplace. Infer source from catalog. agy_native: wire_model or CLI default. Others: pet model. Official may select one ready account. Empty agy/Claude IDs use host login. Add skill_ids to defaults. Invalid IDs fail.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"project_id":        map[string]any{"type": "string"},
 				"workspace_id":      map[string]any{"type": "string"},
@@ -1674,8 +1674,8 @@ func ahaPetTools() []gateway.ChatTool {
 				"model_source":      map[string]any{"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native"}},
 				"wire_model":        map[string]any{"type": "string"},
 				"codex_account_id":  map[string]any{"type": "string"},
-				"agy_account_id":    map[string]any{"type": "string", "description": "Managed agy account for agy_native. Empty uses the Workspace host login."},
-				"claude_account_id": map[string]any{"type": "string", "description": "claude_native account. Empty uses host login."},
+				"agy_account_id":    map[string]any{"type": "string"},
+				"claude_account_id": map[string]any{"type": "string"},
 				"reasoning_effort":  map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}},
 				"filesystem":        map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
 				"approval":          map[string]any{"type": "string", "enum": []string{"never", "auto"}},
@@ -2066,28 +2066,28 @@ func ahaPetTools() []gateway.ChatTool {
 				"route_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id", "route_id"},
 		}},
-		{Name: "aha_complete_task", Description: "Complete a Task with an explicit review decision. A review Task needs a final verdict and no recursive review.", Parameters: map[string]any{
+		{Name: "aha_complete_task", Description: "Complete Task with review decision. Review Tasks need a verdict without recursive review.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":         map[string]any{"type": "string"},
-				"review_decision": map[string]any{"type": "string", "enum": []string{"required", "skipped"}, "description": "Required: independent review or skip with reason."},
-				"review_reason":   map[string]any{"type": "string", "description": "Nonempty for skipped. Prefer 8+ characters."},
-				"review_task_id":  map[string]any{"type": "string", "description": "For required: linked, completed independent Review Task with Verdict: APPROVE. Different model, high+, never, inplace, no source writes."},
+				"review_decision": map[string]any{"type": "string", "enum": []string{"required", "skipped"}},
+				"review_reason":   map[string]any{"type": "string", "description": "Required for skipped. Prefer 8+ chars."},
+				"review_task_id":  map[string]any{"type": "string", "description": "For required: linked completed independent review, Verdict: APPROVE, different model, high+, never, inplace, no source writes."},
 			}, "required": []string{"task_id", "review_decision"},
 		}},
-		{Name: "aha_finalize_task_worktree", Description: "Merge a completed Task worktree and clean up. Dirty worktrees and conflicts stop without cleanup. Returns merge strategy and heads.", Parameters: map[string]any{
+		{Name: "aha_finalize_task_worktree", Description: "Merge and clean up completed Task worktree. Dirty trees or conflicts stop cleanup. Returns strategy and heads.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_request_code_review", Description: "Create an independent review Task with a different model. Defaults: read-only, high, never, inplace. Inspect and test without source writes, commits, merges or deployment.", Parameters: map[string]any{
+		{Name: "aha_request_code_review", Description: "Independent review Task. Defaults: read-only, high, never, inplace. Inspect and test. No source writes, commits, merges or deploy.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":           map[string]any{"type": "string"},
-				"review_model_id":   map[string]any{"type": "string", "description": "Choose a stronger, different model with aha_model action catalog."},
-				"claude_account_id": map[string]any{"type": "string", "description": "For Claude Official, omit to inherit. Empty uses host login."},
+				"review_model_id":   map[string]any{"type": "string", "description": "Stronger, different model from aha_model catalog."},
+				"claude_account_id": map[string]any{"type": "string", "description": "Claude Official ID. Omit to inherit from source Task. Empty uses host login."},
 				"focus":             map[string]any{"type": "string"},
 				"filesystem":        map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
 				"reasoning_effort":  map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}},
-				"skill_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Empty selects tiered-code-review when available. Otherwise returns a warning."},
+				"skill_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Empty uses tiered-code-review if available, else warns."},
 			}, "required": []string{"task_id", "review_model_id"},
 		}},
 		{Name: "aha_delete_task", Description: "Request owner approval to delete a Task.", Parameters: map[string]any{
@@ -2109,7 +2109,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"current_goal":       map[string]any{"type": "string"},
 				"collaboration_mode": map[string]any{"type": "string", "enum": []string{"single", "auto"}},
 				"max_agents":         map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
-				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace enabled project/global Skill IDs. Empty clears. Any invalid ID aborts."},
+				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace enabled project/global Skill IDs. Empty clears. Invalid IDs abort."},
 			}, "required": []string{"task_id"},
 		}},
 		{Name: "aha_update_task_agent", Description: "Change Main Agent settings for future Turns. Provider uses model_id. Native/official uses a wire model or catalog ID.", Parameters: map[string]any{
@@ -2120,9 +2120,9 @@ func ahaPetTools() []gateway.ChatTool {
 				},
 				"model_id":          map[string]any{"type": "string"},
 				"wire_model":        map[string]any{"type": "string"},
-				"codex_account_id":  map[string]any{"type": "string", "description": "Defaults to the account providing the model."},
-				"agy_account_id":    map[string]any{"type": "string", "description": "agy_native account. Omit to keep. Empty uses host login."},
-				"claude_account_id": map[string]any{"type": "string", "description": "claude_native account. Omit to keep. Empty uses host login."},
+				"codex_account_id":  map[string]any{"type": "string", "description": "Defaults to the model's account."},
+				"agy_account_id":    map[string]any{"type": "string", "description": "agy_native ID. Omit to keep. Empty uses host login."},
+				"claude_account_id": map[string]any{"type": "string", "description": "claude_native ID. Omit to keep. Empty uses host login."},
 				"backend":           map[string]any{"type": "string"},
 				"reasoning_effort":  map[string]any{"type": "string"},
 				"filesystem":        map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
@@ -2136,13 +2136,13 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_reset_task_session", Description: "Reset the Main Agent session without compaction.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_conversation", Description: "Read Task messages and routed results. When truncated, continue via aha_task_turns with turn_id and offset=next_offset (Unicode code points).", Parameters: map[string]any{
+		{Name: "aha_task_conversation", Description: "Read Task messages and routed results. For truncation, call aha_task_turns with turn_id and offset=next_offset (code points).", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_turns", Description: "Read Turn status, errors and results. Pin turn_id and continue with offset=next_offset (Unicode code points). Past total_chars returns empty.", Parameters: map[string]any{
+		{Name: "aha_task_turns", Description: "Read Turn status, errors and results. Pin turn_id. Use offset=next_offset (code points). Past total_chars is empty.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":      map[string]any{"type": "string"},
 				"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Default 20; turn_id selects one."},
