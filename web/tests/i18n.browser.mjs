@@ -10,7 +10,11 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "../..");
 const tools = resolve(root, ".tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
-const {default: binary} = await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
+const executablePath = process.env.AHA_BROWSER_EXECUTABLE;
+const launchOptions = executablePath ? {executablePath, args: ["--no-sandbox"]} : await (async () => {
+  const {default: binary} = await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
+  return {executablePath: await binary.executablePath(), args: binary.args};
+})();
 
 const bootstrap = `
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
@@ -33,6 +37,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/settings/backend") return json({backend: {idle_timeout_seconds: 300, turn_timeout_seconds: 3600}});
   if (path === "/api/v1/settings/agent-api") return json({agent_api: {url: "", startup_url: "http://127.0.0.1:8766", effective_url: "http://127.0.0.1:8766"}});
   if (path === "/api/v1/system") return json({system: {web_version: "v0.0.0.test", version: "v0.0.0.test", started_at: new Date().toISOString()}});
+  if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks") return json({tasks: [], has_more: false});
   if (path === "/api/v1/projects") return json({projects: [], has_more: false});
   if (path === "/api/v1/workspaces") return json({workspaces: []});
@@ -72,7 +77,7 @@ const url = `http://127.0.0.1:${server.address().port}`;
 
 let browser;
 try {
-  browser = await chromium.launch({executablePath: await binary.executablePath(), args: binary.args, headless: true});
+  browser = await chromium.launch({...launchOptions, headless: true});
   const page = await browser.newPage({viewport: {width: 1280, height: 900}, locale: "zh-CN"});
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));

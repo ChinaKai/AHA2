@@ -38,6 +38,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/managedprocess"
 	"github.com/ChinaKai/AHA2/internal/outboundproxy"
 	"github.com/ChinaKai/AHA2/internal/secrets"
+	"github.com/ChinaKai/AHA2/internal/selfupdate"
 	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/webassets"
 	"github.com/ChinaKai/AHA2/internal/workspace"
@@ -85,6 +86,8 @@ func main() {
 		os.Exit(dbCommand(args, os.Stdout, os.Stderr))
 	}
 	switch command {
+	case "self-update-worker":
+		err = selfupdate.RunWorker(args)
 	case "serve":
 		err = serve(args)
 	case "service-run":
@@ -105,6 +108,8 @@ func parseCommand(args []string) (string, []string, error) {
 		return "serve", args, nil
 	}
 	switch args[0] {
+	case "self-update-worker":
+		return args[0], args[1:], nil
 	case "serve":
 		return "serve", args[1:], nil
 	case "version":
@@ -666,7 +671,11 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	} else if backfilled > 0 {
 		logger.Info("backfilled legacy providers", "providers", backfilled)
 	}
-	apiServer := httpapi.New(httpapi.Config{
+	update, err := selfupdate.New(selfupdate.Config{
+		Version: version, DataDir: absoluteDataDir, Listen: options.listen, Logger: logger,
+		Client: proxyRuntime.Client, ActiveTasks: database.ActiveTaskCount,
+	})
+	apiConfig := httpapi.Config{
 		Store: database, SyncStore: syncDatabase, Auth: authService, App: appService, Web: webassets.FS(),
 		Logger: logger, SecureCookie: options.secureCookie, AllowCrossOrigin: options.allowCrossOrigin,
 		DetectWorkspace:        detectWorkspace,
@@ -690,7 +699,13 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		LocalOwnerIngest:       options.localOwnerIngest,
 		KnowledgeVault:         knowledgeVaultManager,
 		KnowledgeVaultSync:     knowledgeVaultSyncer,
-	})
+	}
+	if err != nil {
+		logger.Error("initializing self-update", "error", err)
+	} else {
+		apiConfig.SystemUpdater = update
+	}
+	apiServer := httpapi.New(apiConfig)
 	if options.allowCrossOrigin {
 		logger.Warn("Origin host validation disabled")
 	}

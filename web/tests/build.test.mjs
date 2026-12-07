@@ -3923,7 +3923,7 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const jsNames = entries.filter(name => name.endsWith(".js"));
   assert.ok(jsNames.includes(bundleName), "entry chunk must be present");
   assert.ok(jsNames.length > 1, "route pages must be emitted as separate chunks");
-  for (const page of ["knowledge_workspace", "mcp_page", "resources", "channels", "mail_task", "codex_accounts", "claude_accounts", "prompt_admin", "proxy_settings", "sync_settings", "data_retention", "project_list", "workspace_viewer", "pet_desk", "model_add_dialog"]) {
+  for (const page of ["knowledge_workspace", "mcp_page", "resources", "channels", "mail_task", "codex_accounts", "claude_accounts", "prompt_admin", "proxy_settings", "sync_settings", "data_retention", "system_update", "project_list", "workspace_viewer", "pet_desk", "model_add_dialog"]) {
     assert.ok(jsNames.some(name => name.startsWith(`${page}.`)), `${page} must be a route chunk`);
   }
 
@@ -3952,6 +3952,10 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const claudeChunk = jsNames.find(name => name.startsWith("claude_accounts."));
   assert.ok(dynamicImports.some(([, name]) => name === claudeChunk), "the Claude accounts panel must lazy-load from the entry");
   assert.ok(!seen.has(claudeChunk), "the Claude accounts panel must stay out of the first-screen chunks");
+  const updateChunk = jsNames.find(name => name.startsWith("system_update."));
+  assert.ok(dynamicImports.some(([, name]) => name === updateChunk), "system update must lazy-load from the entry");
+  assert.ok(!seen.has(updateChunk), "system update must stay out of the first-screen chunks");
+  assert.ok([...seen.values()].every(text => !text.includes("/api/v1/system/update")), "version checks must stay in the lazy update chunk");
   for (const [, name, chunkVersion] of dynamicImports) {
     assert.ok(jsNames.includes(name), `dynamic import target ${name} is missing`);
     assert.equal(chunkVersion, version, `${name} has a different build version`);

@@ -60,6 +60,7 @@ type Config struct {
 
 	ManagedProcesses *managedprocess.Manager
 	OutboundProxy    *outboundproxy.Controller
+	SystemUpdater    systemUpdater
 	Channels         *channel.Service
 	MailTester       mailpkg.Tester
 	// MailTaskBaseURL is the external https base used for task.url template
@@ -127,6 +128,7 @@ type Server struct {
 	attachmentLimit          int64
 	managedProcesses         *managedprocess.Manager
 	outboundProxy            *outboundproxy.Controller
+	systemUpdater            systemUpdater
 	channels                 *channel.Service
 	mailTester               mailpkg.Tester
 	mailTaskBaseURL          string
@@ -269,6 +271,7 @@ func New(config Config) *Server {
 		attachmentLimit:          attachmentLimit,
 		managedProcesses:         config.ManagedProcesses,
 		outboundProxy:            config.OutboundProxy,
+		systemUpdater:            config.SystemUpdater,
 		channels:                 config.Channels,
 		mailTester:               mailTester,
 		mailTaskBaseURL:          strings.TrimRight(strings.TrimSpace(config.MailTaskBaseURL), "/"),
@@ -323,6 +326,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routeMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
+	mux.Handle("GET /api/v1/health", s.withAuth(http.HandlerFunc(s.health)))
 	if s.localOwnerIngest {
 		mux.HandleFunc("POST /api/v1/local/owner-messages", s.localOwnerMessageIngest)
 	}
@@ -346,6 +350,10 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/auth/logout", s.withAuth(http.HandlerFunc(s.authLogout)))
 
 	mux.Handle("GET /api/v1/system", s.withAuth(http.HandlerFunc(s.systemInfo)))
+	mux.Handle("GET /api/v1/system/update", s.withAuth(http.HandlerFunc(s.systemUpdate)))
+	mux.Handle("GET /api/v1/system/update/changes", s.withAuth(http.HandlerFunc(s.systemUpdateChanges)))
+	mux.Handle("POST /api/v1/system/update/check", s.withAuth(http.HandlerFunc(s.checkSystemUpdate)))
+	mux.Handle("POST /api/v1/system/update/apply", s.withAuth(http.HandlerFunc(s.applySystemUpdate)))
 	mux.Handle("GET /api/v1/system/data", s.withAuth(http.HandlerFunc(s.dataInventory)))
 	mux.Handle("GET /api/v1/system/data/backups", s.withAuth(http.HandlerFunc(s.previewBackupCleanup)))
 	mux.Handle("POST /api/v1/system/data/cleanup", s.withAuth(http.HandlerFunc(s.cleanupData)))

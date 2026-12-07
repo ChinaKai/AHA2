@@ -282,6 +282,7 @@ function lazyPageState<T>(page: LazyPage<T>): string {
     : chunkLoadingHTML(t("chunk.loading"));
 }
 
+const systemUpdatePage = createLazyPage("system-update", () => import("./system_update.js"), {onChange: () => render()});
 const claudeAccountsPage = createLazyPage("claude-accounts", () => import("./claude_accounts.js"), {onChange: () => render()});
 const modelAddPage = createLazyPage("model-add", () => import("./model_add_dialog.js"));
 const projectListPage = createLazyPage("project-list", () => import("./project_list.js"), {onChange: () => render()});
@@ -4765,9 +4766,11 @@ function modelsView(): string {
 const uiScaleOptions = ["auto", "100", "125", "150", "175", "200"] as const;
 
 function advancedSettingsView(): string {
+  if (!systemUpdatePage.loaded()) void systemUpdatePage.load();
   const language = normalizeLanguagePreference(state.generalSettings.language);
   return shell(`<section class="page advanced-settings-page">
     <header class="page-head"><div><h1>${t("advanced.title")}</h1><p>${t("advanced.subtitle")}</p></div></header>
+    <section id="system-update" class="panel" style="width:min(900px,100%);margin-bottom:16px">${systemUpdatePage.loaded() ? "" : lazyPageState(systemUpdatePage)}</section>
     <section class="panel language-settings-panel">
       <div class="language-settings-copy">${icon("settings")}<div><strong>${t("language.title")}</strong><small>${t("language.desc")}</small></div></div>
       <div class="language-settings-field"><label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
@@ -9064,6 +9067,7 @@ function bindTaskToolsAndPanels(): void {
   }
   if (state.view === "mcp") bindMCPView();
   if (state.view === "advanced") bindLanguageSetting();
+  systemUpdatePage.loaded()?.bindSystemUpdate();
   if (state.view === "data") bindDataManagementPage();
   if (state.view === "other") bindOtherSettingsPage();
   if (state.view === "pet-workbench") void bindPetWorkbenchPage().catch(showPetWorkbenchBindFailure);

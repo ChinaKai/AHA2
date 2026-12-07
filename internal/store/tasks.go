@@ -203,6 +203,13 @@ func (s *Store) UpdateTaskAgentCapabilities(ctx context.Context, taskID string, 
 	return err
 }
 
+// ActiveTaskCount counts local Tasks that a control-plane restart can interrupt.
+func (s *Store) ActiveTaskCount(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE status=?`, domain.TaskActive).Scan(&count)
+	return count, err
+}
+
 func (s *Store) ListTasks(ctx context.Context, projectID string) ([]domain.Task, error) {
 	query := `SELECT ` + taskColumns + ` FROM tasks`
 	args := []any{}

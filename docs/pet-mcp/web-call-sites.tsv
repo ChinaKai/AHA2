@@ -316,4 +316,9 @@ web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/${acti
 web/src/main.ts	GET/see-source	/api/v1/events	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(item.task_id)}/attachments/${encodeURIComponent(item.id)}	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${taskID}/events?after=${after}	1
+web/src/system_update.ts	GET/see-source	/api/v1/health	1
+web/src/system_update.ts	GET/see-source	/api/v1/system/update	1
+web/src/system_update.ts	POST	/api/v1/system/update/apply	1
+web/src/system_update.ts	GET/see-source	/api/v1/system/update/changes	1
+web/src/system_update.ts	POST	/api/v1/system/update/check	1
 web/src/workspace_viewer.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(task)}/workspace-targets	1
