@@ -189,6 +189,7 @@ func (s *Service) OwnerPetPrompts(ctx context.Context) (PetPromptView, error) {
 }
 
 const petBrainCooldown = 30 * time.Second
+const petNoopRecheckTTL = 2 * time.Hour
 
 // AskOwnerPetBrain serves both the background scheduler and the Web inspection
 // button. Only a work or free-time wake needs a model or an hourly slot.
@@ -243,8 +244,12 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 			workFingerprint = petPendingWorkFingerprint(state)
 			wake, lookupErr := s.store.LatestPetWorkWake(ctx, taskID)
 			if lookupErr == nil && wake.Fingerprint == workFingerprint && petReplyIsNoop(wake.Reply) {
-				needsWork = false
-				noopTurnID = wake.TurnID
+				recheck := !wake.FinishedAt.IsZero() && now.Sub(wake.FinishedAt) >= petNoopRecheckTTL &&
+					petHasPendingLedgerWork(state)
+				if !recheck {
+					needsWork = false
+					noopTurnID = wake.TurnID
+				}
 			}
 		}
 	}

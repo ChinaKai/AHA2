@@ -42,7 +42,7 @@ func (e *petWorkTestExecutor) Execute(ctx context.Context, req ExecutionRequest,
 	return result, err
 }
 
-func newPetWorkWakeFixture(t *testing.T) (*petDeskFixture, domain.Task, *petWorkTestExecutor) {
+func newPetWorkPollFixture(t *testing.T) (*petDeskFixture, *petWorkTestExecutor) {
 	t.Helper()
 	executor := &petWorkTestExecutor{}
 	f := newPetDeskFixtureWithExecutor(t, executor)
@@ -55,6 +55,12 @@ func newPetWorkWakeFixture(t *testing.T) (*petDeskFixture, domain.Task, *petWork
 	if err := f.database.UpdateOwnerPetFreeDailyTurns(f.ctx, assistant.ID, 0, f.now); err != nil {
 		t.Fatal(err)
 	}
+	return f, executor
+}
+
+func newPetWorkWakeFixture(t *testing.T) (*petDeskFixture, domain.Task, *petWorkTestExecutor) {
+	t.Helper()
+	f, executor := newPetWorkPollFixture(t)
 	task := f.task("stuck", domain.TaskWaitingUser, 4*time.Hour)
 	f.lifecycleTurn(task, "main", domain.TurnSucceeded, f.now.Add(-time.Hour))
 	f.card(task.ID, "Waiting for a choice", nil, []string{"Which option?"}, f.now)
@@ -70,6 +76,117 @@ func assertPetWorkPoll(t *testing.T, s *Service, ctx context.Context, device str
 	result, err := s.AskOwnerPetBrain(ctx, PetBrainContext{DeviceID: device, IdleSeconds: 900})
 	if err != nil || result.SilentSkipped != silent {
 		t.Fatalf("%s: silent=%t, want %t, err=%v", device, result.SilentSkipped, silent, err)
+	}
+}
+
+func TestPetWorkLedgerPreflight(t *testing.T) {
+	f, executor := newPetWorkPollFixture(t)
+	loopsPath, agendaPath := f.service.petCorePath(f.ctx, petCoreLoopsPath), f.service.petAgendaPath(f.ctx)
+	if err := os.Remove(loopsPath); err != nil {
+		t.Fatal(err)
+	}
+	state, err := f.service.PetWorkStateWithOptions(f.ctx, PetWorkStateOptions{inspectionOnly: true})
+	if err != nil || state.OpenLoops != "" || petHasPendingWork(state, err) {
+		t.Fatalf("missing loops should leave preflight idle: loops=%q, err=%v", state.OpenLoops, err)
+	}
+	idleFingerprint := petPendingWorkFingerprint(state)
+
+	for _, tc := range []struct {
+		name, loops, agenda string
+		pending             bool
+	}{
+		{name: "self", loops: "- [SELF] | review", pending: true},
+		{name: "open", loops: "- open | review", pending: true},
+		{name: "loops-next", loops: "- Next | review", pending: true},
+		{name: "waiting-loops", loops: "- owner | review\n- waiting | review\n- blocked | review\n- observe | review\n- paused | review\n- done | review"},
+		{name: "closed-loops", loops: "## 已关闭\n### 保留记录\n- self | review\n- done | review"},
+		{name: "agenda-next", agenda: "- next | review", pending: true},
+		{name: "agenda-bracket-next", agenda: "- [next] | review", pending: true},
+		{name: "agenda-legacy-next", agenda: "- [NEXT] review", pending: true},
+		{name: "agenda-legacy-fields", agenda: "- [next] review | verify", pending: true},
+		{name: "waiting-agenda", agenda: "- in_progress | review\n- waiting | review\n- paused | review\n- owner | review\n- blocked | review\n- done | review"},
+		{name: "closed-agenda", agenda: "## 已关闭\n- next | review"},
+		{name: "agenda-status-prefix", agenda: "- next_week | review\n- [next]review"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(loopsPath, []byte(tc.loops), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(agendaPath, []byte(tc.agenda), 0600); err != nil {
+				t.Fatal(err)
+			}
+			opts := PetWorkStateOptions{inspectionOnly: true}
+			state, err := f.service.PetWorkStateWithOptions(f.ctx, opts)
+			if err != nil || state.OpenLoops != tc.loops || petHasPendingWork(state, err) != tc.pending {
+				t.Fatalf("preflight: loops=%q, agenda=%q, want pending=%t, err=%v", state.OpenLoops, state.Agenda, tc.pending, err)
+			}
+			fingerprint := petPendingWorkFingerprint(state)
+			state.OpenLoops = strings.ReplaceAll(state.OpenLoops, "review", "check result")
+			state.Agenda = strings.ReplaceAll(state.Agenda, "review", "check result")
+			if (fingerprint != idleFingerprint) != tc.pending || (petPendingWorkFingerprint(state) != fingerprint) != tc.pending {
+				t.Fatalf("ledger fingerprint did not reflect eligibility and row edits: want pending=%t", tc.pending)
+			}
+			// A non-NOOP reply lets the cases exercise preflight independently.
+			if tc.pending {
+				executor.next.Store(&petWorkTestReply{text: "Reviewed"})
+			}
+			assertPetWorkPoll(t, f.service, f.ctx, tc.name, !tc.pending)
+			waitForTask(t, f.database, petTaskID, domain.TaskWaitingUser)
+		})
+	}
+
+	if err := os.Remove(loopsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(loopsPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.PetWorkStateWithOptions(f.ctx, PetWorkStateOptions{inspectionOnly: true}); err == nil {
+		t.Fatal("expected a loops read error")
+	}
+	assertPetWorkPoll(t, f.service, f.ctx, "loops-read-error", false)
+	waitForTask(t, f.database, petTaskID, domain.TaskWaitingUser)
+}
+
+func TestPetWorkNoopRechecksLedgerAfterTwoHours(t *testing.T) {
+	for _, tc := range []struct {
+		path, active, inactive string
+	}{
+		{petCoreLoopsPath, "- self | Check release", "## 已关闭\n- self | Check release"},
+		{petCoreLoopsPath, "- self | Check release", "- owner | Check release"},
+		{petCoreAgendaPath, "- [next] Check release", "- waiting | Check release"},
+	} {
+		t.Run(tc.inactive, func(t *testing.T) {
+			f, executor := newPetWorkPollFixture(t)
+			var elapsed atomic.Int64
+			f.service.now = func() time.Time { return f.now.Add(time.Duration(elapsed.Load())) }
+			path := f.service.petCorePath(f.ctx, tc.path)
+			if err := os.WriteFile(path, []byte(tc.active), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before := f.turnCount(t)
+			wake := func(device string) {
+				t.Helper()
+				executor.next.Store(&petWorkTestReply{text: "NOOP"})
+				assertPetWorkPoll(t, f.service, f.ctx, device, false)
+				waitForTask(t, f.database, petTaskID, domain.TaskWaitingUser)
+			}
+			wake("initial")
+			elapsed.Store(int64(2*time.Hour - time.Second))
+			assertPetWorkPoll(t, f.service, f.ctx, "before-expiry", true)
+			elapsed.Store(int64(2 * time.Hour))
+			wake("at-expiry")
+			elapsed.Store(int64(2*time.Hour + time.Minute))
+			assertPetWorkPoll(t, f.service, f.ctx, "after-recheck", true)
+			if err := os.WriteFile(path, []byte(tc.inactive), 0600); err != nil {
+				t.Fatal(err)
+			}
+			elapsed.Store(int64(4 * time.Hour))
+			assertPetWorkPoll(t, f.service, f.ctx, "after-retirement", true)
+			if got := f.turnCount(t); got != before+2 {
+				t.Fatalf("got %d Turns, want %d", got, before+2)
+			}
+		})
 	}
 }
 
@@ -110,6 +227,8 @@ func TestPetWorkNoopPersistsAndSkipsWithoutUsingBudget(t *testing.T) {
 	if err != nil || insights.Wakes.SilentSkipped != 2 || f.turnCount(t) != before+1 {
 		t.Fatalf("same database after restart: %+v, %v", insights.Wakes, err)
 	}
+	now = f.now.Add(3 * time.Hour)
+	assertPetWorkPoll(t, restarted, f.ctx, "internal-work-after-expiry", true)
 }
 
 func TestPetWorkNoopInvalidatesOnStateChanges(t *testing.T) {

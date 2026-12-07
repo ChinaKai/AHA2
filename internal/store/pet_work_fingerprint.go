@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -37,6 +38,7 @@ type PetWorkWake struct {
 	TurnID      string
 	Fingerprint string
 	Reply       string
+	FinishedAt  time.Time
 }
 
 // LatestPetWorkWake pairs the enqueue-time snapshot with the committed
@@ -50,12 +52,13 @@ func latestPetWorkWake(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, taskID string) (PetWorkWake, error) {
 	var wake PetWorkWake
+	var finishedAt string
 	err := db.QueryRowContext(ctx, `
 		WITH latest AS (
 			SELECT id,task_id,inbox_batch_id,status,finished_at,result FROM turns
 			WHERE task_id=? AND agent_id='main' ORDER BY sequence DESC LIMIT 1
 		)
-		SELECT t.id,i.pet_work_fingerprint,t.result
+		SELECT t.id,i.pet_work_fingerprint,t.result,t.finished_at
 		FROM latest t JOIN agent_inbox i ON i.task_id=t.task_id AND i.batch_id=t.inbox_batch_id
 		WHERE t.status='succeeded' AND t.finished_at<>'' AND t.inbox_batch_id<>''
 		  AND i.source_kind=? AND i.pet_work_fingerprint<>''
@@ -63,9 +66,10 @@ func latestPetWorkWake(ctx context.Context, db interface {
 			SELECT 1 FROM agent_inbox other WHERE other.task_id=t.task_id AND other.sequence<>i.sequence
 			  AND (other.batch_id=t.inbox_batch_id OR other.delivered_turn_id=t.id
 			       OR (other.target_agent_id='main' AND other.sequence>i.sequence AND other.source_kind<>?))
-		  )`, taskID, domain.PetWakeSourceKind, domain.PetWakeSourceKind).Scan(&wake.TurnID, &wake.Fingerprint, &wake.Reply)
+		  )`, taskID, domain.PetWakeSourceKind, domain.PetWakeSourceKind).Scan(&wake.TurnID, &wake.Fingerprint, &wake.Reply, &finishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PetWorkWake{}, nil
 	}
+	wake.FinishedAt = parseTime(finishedAt)
 	return wake, err
 }

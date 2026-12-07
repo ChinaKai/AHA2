@@ -36,12 +36,25 @@ func (task PetOpenTask) wakesPet() bool {
 	}
 }
 
-func petAgendaNext(line string) string {
-	line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-* ["))
-	if strings.HasPrefix(strings.ToLower(line), "next") {
-		return line
+func petPendingLedgerWork(state PetWorkState) (loops, next []string) {
+	for _, entry := range parsePetLedger(activePetLoops(state.OpenLoops)) {
+		switch entry.Status {
+		case "self", "open", "next":
+			loops = append(loops, entry.Body)
+		}
 	}
-	return ""
+	for _, entry := range parsePetLedgerRows(state.Agenda, true) {
+		if !entry.Archived && entry.Status == "next" {
+			// Keep the existing fingerprint text for eligible agenda rows.
+			next = append(next, strings.TrimLeft(entry.Body, "[ "))
+		}
+	}
+	return loops, next
+}
+
+func petHasPendingLedgerWork(state PetWorkState) bool {
+	loops, next := petPendingLedgerWork(state)
+	return len(loops) > 0 || len(next) > 0
 }
 
 // A failed read is work: the pet should investigate rather than record a
@@ -66,12 +79,7 @@ func petHasPendingWork(state PetWorkState, err error) bool {
 			return true
 		}
 	}
-	for _, line := range strings.Split(state.Agenda, "\n") {
-		if petAgendaNext(line) != "" {
-			return true
-		}
-	}
-	return false
+	return petHasPendingLedgerWork(state)
 }
 
 // These fields are only used by preflight. The full state card is available
@@ -114,7 +122,7 @@ type petPendingStuckTask struct {
 	Who     []string
 }
 
-// Maps key the unordered collections by stable identity. Agenda and card text
+// Maps key the unordered collections by stable identity. Ledger and card text
 // retain their content and order. Threshold crossings change which work is
 // eligible, but clocks, elapsed times and display notes never enter the hash.
 func petPendingWorkFingerprint(state PetWorkState) string {
@@ -128,6 +136,7 @@ func petPendingWorkFingerprint(state PetWorkState) string {
 		Stalled              map[string]petPendingTaskState
 		Open                 map[string]*petPendingTaskState
 		Next                 []string
+		Loops                []string `json:",omitempty"`
 	}{
 		Health: state.Inspection.Health, DegradedChannelCount: state.Inspection.DegradedChannelCount,
 		Channels: map[string]petPendingChannel{}, Corrections: map[string]string{}, Notifications: map[string]string{},
@@ -157,11 +166,7 @@ func petPendingWorkFingerprint(state PetWorkState) string {
 			pending.Open[task.ID] = task.pendingState
 		}
 	}
-	for _, line := range strings.Split(state.Agenda, "\n") {
-		if next := petAgendaNext(line); next != "" {
-			pending.Next = append(pending.Next, next)
-		}
-	}
+	pending.Loops, pending.Next = petPendingLedgerWork(state)
 	encoded, _ := json.Marshal(pending) // The projection contains only scalar fields, slices and maps.
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])

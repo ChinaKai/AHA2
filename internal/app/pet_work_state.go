@@ -309,9 +309,13 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return PetWorkState{}, err
 		}
+		loops, err := os.ReadFile(s.petCorePath(ctx, petCoreLoopsPath))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return PetWorkState{}, err
+		}
 		return PetWorkState{
 			Inspection: inspection, OpenTasks: openTasks, StalledTasks: stalledTasks, StuckTasks: stuckTasks,
-			Notifications: notifications, Corrections: corrections, Agenda: string(agenda),
+			Notifications: notifications, Corrections: corrections, Agenda: string(agenda), OpenLoops: string(loops),
 		}, nil
 	}
 	loops := s.PetOpenLoops(ctx)

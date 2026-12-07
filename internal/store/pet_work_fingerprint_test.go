@@ -72,7 +72,7 @@ func TestLatestPetWorkWakeRequiresSuccessfulUnmixedMainTurn(t *testing.T) {
 	}
 	turn := domain.Turn{
 		ID: "wake-turn", TaskID: task.ID, AgentID: "main", Sequence: 1, RoundID: round.ID, InputMessageID: message.ID,
-		RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, QueuedAt: now, FinishedAt: now,
+		RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, QueuedAt: now, FinishedAt: now.Add(time.Minute),
 		Status: domain.TurnSucceeded, Result: "NOOP", InboxBatchID: "batch",
 	}
 	if err := db.CreateTurn(ctx, turn); err != nil {
@@ -87,7 +87,7 @@ func TestLatestPetWorkWakeRequiresSuccessfulUnmixedMainTurn(t *testing.T) {
 			t.Fatalf("latest wake = %+v, want %+v, err=%v", got, want, err)
 		}
 	}
-	acknowledged := PetWorkWake{TurnID: turn.ID, Fingerprint: "submitted-fingerprint", Reply: "NOOP"}
+	acknowledged := PetWorkWake{TurnID: turn.ID, Fingerprint: "submitted-fingerprint", Reply: "NOOP", FinishedAt: turn.FinishedAt}
 	expect(acknowledged)
 	for _, status := range []domain.TurnStatus{domain.TurnFailed, domain.TurnStatus("cancelled"), domain.TurnInterrupted, domain.TurnSucceeded} {
 		if _, err := db.db.ExecContext(ctx, `UPDATE turns SET status=? WHERE id=?`, status, turn.ID); err != nil {
