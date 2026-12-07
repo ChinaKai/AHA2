@@ -47,13 +47,13 @@ var (
 	petCoreLoopsSeed = `# 开放闭环
 
 - 只记录尚未真正闭环的事项；已关闭的立即删除，需要留痕就写入当天 worklog。
-- 每项写：状态（open/waiting/blocked）| 事项 | 下一步 | 关闭条件
+- 每项写：状态 | 事项 | 下一步 | 关闭条件。活跃区的 self/open/next 可自主唤醒。
 - 每次最终回复附一行巡检摘要；逐条交代 stuck_tasks 和 stalled_tasks 的处理结果，按唤醒规则判断能否回 NOOP。
 `
 	petCoreAgendaSeed = `# 自主议程
 
 - 只记录宠物自己可以推进、不需要 owner 立即决策的事项。
-- 每项写：状态（next/doing/waiting）| 目标 | 下一步 | 验收标准 | 是否需要 owner 决策
+- 每项写：状态（next/in_progress/waiting，仅 next 可自主唤醒）| 目标 | 下一步 | 验收标准 | 是否需要 owner 决策
 - 每次唤醒按规则先处理卡住和停着的任务；新议程每次最多推进一项，闭环后才删除，留痕写入当天 worklog。
 - 先关闭最早的未闭环宠物任务；waiting/blocked 需决定就提交 owner_decision，failed 先重试一次再升级。
 - 最终回复附巡检摘要，逐条交代卡住或停着的任务。
@@ -192,9 +192,8 @@ func (s *Service) PetOpenLoops(ctx context.Context) string {
 	return activePetLoops(string(data))
 }
 
-// PetAgenda returns the pet's own initiative queue. Unlike open loops, which
-// often wait on the owner, agenda items are things the pet can advance without
-// a new decision.
+// PetAgenda returns the pet's initiative queue. Its next rows can wake the pet,
+// as can active self, open and next rows in the open-loop ledger.
 func (s *Service) PetAgenda(ctx context.Context) string {
 	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
 	if root == "" {

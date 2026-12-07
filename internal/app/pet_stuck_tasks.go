@@ -154,11 +154,11 @@ func petTaskAdvanceRules(english bool, assistant domain.OwnerAssistant) string {
 func petWakeActionContract(english bool, assistant domain.OwnerAssistant) string {
 	rules := petTaskAdvanceRules(english, assistant)
 	if english {
-		return "\n\nThis is a work wake-up. Call aha_pet_work_state and read inspection, stuck_tasks, stalled_tasks, open_tasks, ignored_tasks, core/agenda.md and pending approvals. Leave ignored_tasks on hold unless the Owner asks you to act.\n" +
+		return "\n\nThis is a work wake-up. Read aha_pet_work_state for inspection, stuck_tasks, stalled_tasks, open_tasks, approvals, active self/open/next in core/loops.md and next in core/agenda.md. Act on ignored_tasks only at the Owner's request.\n" +
 			rules + "\nHandle events and pending work before starting anything new. Pick the oldest open Task with created_by_pet=true, including takeovers. Verify before completing or cancelling it. Escalate real blockers once and retry failed Tasks once before escalating. For followed Tasks with created_by_pet=false, leave completion or cancellation to the Owner.\n" +
 			"Add a compact inspection line with scope, result, changes and unclosed work. Approvals and ideas go in the approval center once, agenda/loops keep references and status, and worklog keeps execution evidence. Do not invent work to avoid NOOP."
 	}
-	return "\n\n这是工作唤醒。先调用 aha_pet_work_state，读取 inspection、stuck_tasks、stalled_tasks、open_tasks、ignored_tasks、core/agenda.md 和待审批项。ignored_tasks 由 owner 搁置，只在 owner 明确要求时处理。\n" +
+	return "\n\n工作唤醒：读 aha_pet_work_state 的 inspection、stuck_tasks、stalled_tasks、open_tasks 和待审批项，以及 core/loops.md 活跃区的 self/open/next 和 core/agenda.md 的 next。仅按 owner 要求处理 ignored_tasks。\n" +
 		rules + "\n先处理事件和待办，再考虑新工作。挑出 created_by_pet=true 的任务里最早还没闭环的一个（包括接管的任务），验证后再完成或取消。真实阻塞只升级一次，失败先重试一次再升级。created_by_pet=false 的关注任务由 owner 决定完成或取消。\n" +
 		"巡检摘要附一行范围、结果、变化和未闭环情况。审批和想法只在审批中心建一次，agenda/loops 写引用和状态，worklog 留执行证据。不要为了不回 NOOP 而找事做。"
 }

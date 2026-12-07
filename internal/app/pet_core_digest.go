@@ -196,13 +196,19 @@ func (entry petLedgerEntry) Column(index int) string {
 // brackets dropped). Indented bullets are notes and guidance bullets have no
 // "|", so neither is an entry.
 func parsePetLedger(content string) []petLedgerEntry {
+	return parsePetLedgerRows(content, false)
+}
+
+// Agenda preflight also accepts the indentation and "[next] item" spelling
+// supported by older versions.
+func parsePetLedgerRows(content string, allowLegacyAgenda bool) []petLedgerEntry {
 	entries := []petLedgerEntry{}
 	archived := false
 	for index, line := range strings.Split(content, "\n") {
 		if level, title := petMarkdownHeading(line); level == 1 || level == 2 {
 			archived = level == 2 && isPetClosedLoopsHeading(title)
 		}
-		if strings.TrimSpace(line) != strings.TrimRight(line, "\r") {
+		if !allowLegacyAgenda && strings.TrimSpace(line) != strings.TrimRight(line, "\r") {
 			continue
 		}
 		trimmed := strings.TrimSpace(line)
@@ -211,12 +217,19 @@ func parsePetLedger(content string) []petLedgerEntry {
 		}
 		body := strings.TrimSpace(trimmed[2:])
 		fields := strings.Split(body, "|")
+		if allowLegacyAgenda {
+			if marker, item, found := strings.Cut(fields[0], "]"); found && strings.EqualFold(marker, "[next") {
+				title := strings.TrimSpace(item)
+				if title != "" && title != item {
+					fields = append([]string{marker + "]", title}, fields[1:]...)
+				}
+			}
+		}
 		if len(fields) < 2 {
 			continue
 		}
 		status := strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(fields[0]), "[]")))
-		// A status is one short word; this skips the seeded format line
-		// "每项写：状态（open/waiting/blocked）| 事项 | ...".
+		// A status is one short word; this skips the seeded format guidance.
 		if !petLedgerStatus.MatchString(status) {
 			continue
 		}
