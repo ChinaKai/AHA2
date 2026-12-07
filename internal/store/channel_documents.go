@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -46,11 +47,17 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string) (Channe
 // initial batch and live inbox. A channel message confines the entire Turn to
 // its matching route, including when the initial message came from the owner.
 func (s *Store) ChannelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding) (bool, error) {
-	ownerOnly, _, err := s.channelDocumentTurnScope(ctx, turn, binding, false)
-	return ownerOnly, err
+	scope, err := s.channelDocumentTurnScope(ctx, turn, binding, false)
+	return scope.OwnerOnly, err
 }
 
-func (s *Store) ChannelDocumentWriteTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding) (ownerOnly, writeAllowed bool, err error) {
+type ChannelDocumentWriteScope struct {
+	OwnerOnly            bool
+	WriteAllowed         bool
+	PermissionRequestIDs []string
+}
+
+func (s *Store) ChannelDocumentWriteTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding) (ChannelDocumentWriteScope, error) {
 	return s.channelDocumentTurnScope(ctx, turn, binding, true)
 }
 
@@ -80,14 +87,14 @@ type documentApplicant struct {
 	receipt, identity string
 }
 
-func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding, checkWrite bool) (bool, bool, error) {
+func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding, checkWrite bool) (ChannelDocumentWriteScope, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT source_kind, source_agent_id, payload_json FROM agent_inbox
 		WHERE task_id=? AND target_agent_id=?
 		  AND ((batch_id=? AND batch_id<>'') OR (delivered_turn_id=? AND delivered_turn_id<>''))`,
 		turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID)
 	if err != nil {
-		return false, false, err
+		return ChannelDocumentWriteScope{}, err
 	}
 	defer rows.Close()
 	var ownerInput, otherInput bool
@@ -96,11 +103,11 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 	for rows.Next() {
 		var source, sourceAgent, raw string
 		if err := rows.Scan(&source, &sourceAgent, &raw); err != nil {
-			return false, false, err
+			return ChannelDocumentWriteScope{}, err
 		}
 		var payload map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload == nil {
-			return false, false, errors.New("invalid document Turn provenance")
+			return ChannelDocumentWriteScope{}, errors.New("invalid document Turn provenance")
 		}
 		if channel, present := payload["channel_context"]; present {
 			otherInput = true
@@ -109,7 +116,7 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 				binding.InstanceID == "" || provenance.InstanceID != binding.InstanceID ||
 				provenance.ConversationID != binding.ConversationID || provenance.Route.Mode != "task_route" ||
 				(provenance.Route.TargetTaskID != "" && provenance.Route.TargetTaskID != turn.TaskID) {
-				return false, false, errors.New("document Turn provenance does not match its active route")
+				return ChannelDocumentWriteScope{}, errors.New("document Turn provenance does not match its active route")
 			}
 			if !checkWrite {
 				continue
@@ -120,7 +127,7 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 				_ = json.Unmarshal(payload["channel_receipt_id"], &receiptID)
 				if source != "owner_message" || sourceAgent != "owner" || actor.Role != "owner" || actor.IsBot ||
 					receiptID == "" || receiptID != provenance.ReceiptID {
-					return false, false, nil
+					return ChannelDocumentWriteScope{}, nil
 				}
 				approvals = append(approvals, provenance)
 			} else if !actor.IsOwner || actor.Role != "owner" || actor.IsBot || actor.ID == "" {
@@ -129,7 +136,7 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 			continue
 		}
 		if _, received := payload["channel_receipt_id"]; received || source == "channel_group_message" || source == "channel_message" {
-			return false, false, errors.New("channel document Turn provenance is missing")
+			return ChannelDocumentWriteScope{}, errors.New("channel document Turn provenance is missing")
 		}
 		var origin string
 		_ = json.Unmarshal(payload["source"], &origin)
@@ -140,20 +147,21 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return false, false, err
+		return ChannelDocumentWriteScope{}, err
 	}
 	if err := rows.Close(); err != nil {
-		return false, false, err
+		return ChannelDocumentWriteScope{}, err
 	}
 	approved := make(map[documentApplicant]bool, len(approvals))
+	var permissionRequestIDs []string
 	for _, provenance := range approvals {
 		permission := provenance.Permission
 		request, err := s.TaskPermissionRequest(ctx, permission.ID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, false, nil
+			return ChannelDocumentWriteScope{}, nil
 		}
 		if err != nil {
-			return false, false, err
+			return ChannelDocumentWriteScope{}, err
 		}
 		// Web resumes against the original receipt and has no channel decider
 		// identity. A card continuation uses the owner identity and card receipt.
@@ -163,14 +171,19 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 			request.ApplicantIdentityLinkID == "" || request.ApplicantIdentityLinkID != permission.ApplicantID ||
 			request.DeciderIdentityLinkID != provenance.Actor.ID ||
 			(request.DeciderIdentityLinkID == "" && provenance.ReceiptID != request.InboundReceiptID) {
-			return false, false, nil
+			return ChannelDocumentWriteScope{}, nil
 		}
 		approved[documentApplicant{request.InboundReceiptID, request.ApplicantIdentityLinkID}] = true
+		permissionRequestIDs = append(permissionRequestIDs, request.ID)
 	}
 	for _, applicant := range applicants {
 		if !approved[applicant] {
-			return false, false, nil
+			return ChannelDocumentWriteScope{}, nil
 		}
 	}
-	return ownerInput && !otherInput, true, nil
+	slices.Sort(permissionRequestIDs)
+	return ChannelDocumentWriteScope{
+		OwnerOnly: ownerInput && !otherInput, WriteAllowed: true,
+		PermissionRequestIDs: slices.Compact(permissionRequestIDs),
+	}, nil
 }

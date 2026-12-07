@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	fileBlockType  = 23
-	imageBlockType = 27
-	viewBlockType  = 33
+	fileBlockType          = 23
+	imageBlockType         = 27
+	viewBlockType          = 33
+	maxUploadResponseBytes = 1 << 20
 )
 
 func (d writeDocument) upload(ctx context.Context, parent string, index int, image bool, name string, content []byte) (WriteResult, error) {
@@ -143,7 +144,7 @@ func (d writeDocument) uploadMedia(ctx context.Context, parentType, blockID, nam
 			Token string `json:"file_token"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxUploadResponseBytes)).Decode(&result); err != nil {
 		return "", errWriteData
 	}
 	if result.Code != 0 {

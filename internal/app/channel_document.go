@@ -88,36 +88,33 @@ func ordinaryChannelDocumentAgent(task domain.Task, agentID string) bool {
 }
 
 type channelDocumentAccess struct {
-	boundID       string
-	crossInstance bool
-	writeAllowed  bool
+	boundID              string
+	crossInstance        bool
+	writeAllowed         bool
+	permissionRequestIDs []string
 }
 
 func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallContext, pet, write bool) (channelDocumentAccess, bool) {
-	if pet {
-		if call.Task.ID != petTaskID || call.Task.ProjectID != petProjectID || call.Turn.AgentID != "main" {
-			return channelDocumentAccess{}, false
-		}
-		if _, err := s.petChannelReadable(ctx); err != nil {
-			return channelDocumentAccess{}, false
-		}
-	} else if !ordinaryChannelDocumentAgent(call.Task, call.Turn.AgentID) {
+	if !pet && !ordinaryChannelDocumentAgent(call.Task, call.Turn.AgentID) {
 		return channelDocumentAccess{}, false
 	}
 	binding, err := s.store.ChannelDocumentRoute(ctx, call.Task.ID)
 	if err != nil {
 		return channelDocumentAccess{}, false
 	}
-	var ownerOnly, writeAllowed bool
+	access := channelDocumentAccess{boundID: binding.InstanceID}
 	if write {
-		ownerOnly, writeAllowed, err = s.store.ChannelDocumentWriteTurnScope(ctx, call.Turn, binding)
-	} else {
-		ownerOnly, err = s.store.ChannelDocumentTurnScope(ctx, call.Turn, binding)
+		scope, err := s.store.ChannelDocumentWriteTurnScope(ctx, call.Turn, binding)
+		if err != nil {
+			return channelDocumentAccess{}, false
+		}
+		access.crossInstance = scope.OwnerOnly
+		access.writeAllowed = scope.WriteAllowed
+		access.permissionRequestIDs = scope.PermissionRequestIDs
+		return access, true
 	}
-	if err != nil {
-		return channelDocumentAccess{}, false
-	}
-	return channelDocumentAccess{boundID: binding.InstanceID, crossInstance: ownerOnly, writeAllowed: writeAllowed}, true
+	access.crossInstance, err = s.store.ChannelDocumentTurnScope(ctx, call.Turn, binding)
+	return access, err == nil
 }
 
 func (s *Service) AgentChannelDocumentAllowed(ctx context.Context, call AgentCallContext) bool {
@@ -126,8 +123,29 @@ func (s *Service) AgentChannelDocumentAllowed(ctx context.Context, call AgentCal
 }
 
 func (s *Service) PetChannelDocumentTurnAllowed(ctx context.Context, call AgentCallContext) bool {
-	_, allowed := s.channelDocumentTurnAccess(ctx, call, true, false)
+	_, allowed := s.petChannelDocumentAccess(ctx, call, false, false)
 	return allowed
+}
+
+func (s *Service) PetChannelDocumentWriteTurnAllowed(ctx context.Context, call AgentCallContext) bool {
+	_, allowed := s.petChannelDocumentAccess(ctx, call, true, false)
+	return allowed
+}
+
+// The whole pet write tool, including list_blocks, uses the same permission
+// gate at discovery and execution. Only actual writes check approval scope.
+func (s *Service) petChannelDocumentAccess(ctx context.Context, call AgentCallContext, writeTool, mutation bool) (channelDocumentAccess, bool) {
+	if call.Task.ID != petTaskID || call.Task.ProjectID != petProjectID || call.Turn.AgentID != "main" {
+		return channelDocumentAccess{}, false
+	}
+	if writeTool {
+		if _, err := s.petChannelWritable(ctx); err != nil || !s.AgentWriteAllowed(ctx, call) {
+			return channelDocumentAccess{}, false
+		}
+	} else if _, err := s.petChannelReadable(ctx); err != nil {
+		return channelDocumentAccess{}, false
+	}
+	return s.channelDocumentTurnAccess(ctx, call, true, mutation)
 }
 
 func (s *Service) AgentReadChannelDocument(ctx context.Context, call AgentCallContext, args json.RawMessage) (ChannelDocument, error) {
@@ -139,7 +157,13 @@ func (s *Service) AgentReadPetChannelDocument(ctx context.Context, call AgentCal
 }
 
 func (s *Service) readChannelDocumentForTurn(ctx context.Context, call AgentCallContext, pet bool, args json.RawMessage) (ChannelDocument, error) {
-	access, allowed := s.channelDocumentTurnAccess(ctx, call, pet, false)
+	var access channelDocumentAccess
+	var allowed bool
+	if pet {
+		access, allowed = s.petChannelDocumentAccess(ctx, call, false, false)
+	} else {
+		access, allowed = s.channelDocumentTurnAccess(ctx, call, false, false)
+	}
 	if !allowed {
 		s.auditChannelDocument(ctx, ChannelDocumentToolName, call.Task.ID, "", "", "channel_doc_forbidden")
 		return ChannelDocument{}, ErrAgentCallForbidden
@@ -160,13 +184,26 @@ var (
 	errDocumentInstanceUnavailable = channelDocumentError{"channel_doc_instance_unavailable", "没有可用的渠道实例，请检查实例状态和应用凭据"}
 )
 
-func (s *Service) auditChannelDocument(ctx context.Context, operation, taskID, instanceID, provider, resultCode string, action ...string) {
+type channelDocumentWriteAudit struct {
+	action               string
+	permissionRequestIDs []string
+}
+
+func (s *Service) auditChannelDocument(ctx context.Context, operation, taskID, instanceID, provider, resultCode string, write ...channelDocumentWriteAudit) {
 	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	data := map[string]any{"channel_instance_id": instanceID, "provider": provider, "result_code": resultCode}
-	if len(action) > 0 {
-		data["action"] = action[0]
+	if len(write) > 0 {
+		data["action"] = write[0].action
 		data["task_id"] = taskID
+		ids := write[0].permissionRequestIDs
+		switch len(ids) {
+		case 0:
+		case 1:
+			data["permission_request_id"] = ids[0]
+		default:
+			data["permission_request_ids"] = ids
+		}
 	}
 	_ = s.store.AppendAudit(auditCtx, "", operation, "task", taskID, data, s.now().UTC().Format(time.RFC3339Nano))
 }
@@ -206,7 +243,9 @@ func (s *Service) withChannelDocument(ctx context.Context, operation, taskID str
 			result = channelDocumentResultCode(err)
 		}
 		if operation == ChannelDocumentWriteToolName {
-			s.auditChannelDocument(ctx, operation, taskID, instance.ID, provider, result, action)
+			s.auditChannelDocument(ctx, operation, taskID, instance.ID, provider, result, channelDocumentWriteAudit{
+				action: action, permissionRequestIDs: access.permissionRequestIDs,
+			})
 		} else {
 			s.auditChannelDocument(ctx, operation, taskID, instance.ID, provider, result)
 		}

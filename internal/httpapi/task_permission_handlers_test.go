@@ -173,9 +173,9 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	crossInstance, allowWrite, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding)
-	if err != nil || !allowWrite || crossInstance {
-		t.Fatalf("Web approval did not authorize a route-bound document write: cross=%v write=%v err=%v", crossInstance, allowWrite, err)
+	scope, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding)
+	if err != nil || !scope.WriteAllowed || scope.OwnerOnly || len(scope.PermissionRequestIDs) != 1 || scope.PermissionRequestIDs[0] != request.ID {
+		t.Fatalf("Web approval scope = %+v, %v", scope, err)
 	}
 	harness := &coreMCPHarness{ctx: ctx, dbPath: filepath.Join(database.DataDir(), "aha2.db")}
 	seedDocumentInbox(t, harness, task, turn, "channel", "channel_group_message", `{
@@ -185,8 +185,8 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 			"actor":{"identity_link_id":"permission-member","role":"participant","is_owner":false}
 		}
 	}`, true)
-	if _, allowWrite, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding); err != nil || allowWrite {
-		t.Fatalf("Web continuation also authorized a different live request: write=%v err=%v", allowWrite, err)
+	if scope, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding); err != nil || scope.WriteAllowed {
+		t.Fatalf("Web continuation also authorized a different live request: scope=%+v err=%v", scope, err)
 	}
 
 }

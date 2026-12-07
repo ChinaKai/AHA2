@@ -58,7 +58,7 @@ func (s *Service) AgentChannelDocumentWrite(ctx context.Context, claims agentapi
 				provider = instance.ProviderKey
 			}
 		}
-		s.auditChannelDocument(ctx, ChannelDocumentWriteToolName, claims.TaskID, instanceID, provider, code, action)
+		s.auditChannelDocument(ctx, ChannelDocumentWriteToolName, claims.TaskID, instanceID, provider, code, channelDocumentWriteAudit{action: action})
 	}
 
 	call, err := s.AgentCallContext(ctx, claims, true)
@@ -67,7 +67,13 @@ func (s *Service) AgentChannelDocumentWrite(ctx context.Context, claims agentapi
 		return cloudread.WriteResult{}, err
 	}
 	write := action != "" && action != cloudread.ListBlocks
-	access, allowed := s.channelDocumentTurnAccess(ctx, call, pet, write)
+	var access channelDocumentAccess
+	var allowed bool
+	if pet {
+		access, allowed = s.petChannelDocumentAccess(ctx, call, true, write)
+	} else {
+		access, allowed = s.channelDocumentTurnAccess(ctx, call, false, write)
+	}
 	if !allowed {
 		auditRejection("", "channel_doc_forbidden")
 		return cloudread.WriteResult{}, ErrAgentCallForbidden
@@ -76,7 +82,7 @@ func (s *Service) AgentChannelDocumentWrite(ctx context.Context, claims agentapi
 		auditRejection(access.boundID, cloudread.ErrInvalidWrite.ResultCode())
 		return cloudread.WriteResult{}, cloudread.ErrInvalidWrite
 	}
-	if write && !s.AgentWriteAllowed(ctx, call) {
+	if write && !pet && !s.AgentWriteAllowed(ctx, call) {
 		auditRejection(access.boundID, "agent_read_only")
 		return cloudread.WriteResult{}, ErrAgentReadOnly
 	}

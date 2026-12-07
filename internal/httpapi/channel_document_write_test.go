@@ -158,36 +158,72 @@ func TestPetChannelDocumentWriteMCPDispatch(t *testing.T) {
 	token := f.issue(pet.ID, turn.AgentID, turn.ID)
 	url := strings.TrimSuffix(f.channelURL, "/agent/channel/mcp") + "/pet/mcp"
 	mockDocumentMediaOrigin(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "PATCH" || r.URL.Path != "/open-apis/docx/v1/documents/fixture-doc/blocks/text" {
-			t.Errorf("wrong pet upstream operation %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(404)
-			return
-		}
+		const doc = "/open-apis/docx/v1/documents/fixture-doc"
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"code":0,"data":{"document_revision_id":10}}`)
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + doc:
+			fmt.Fprint(w, `{"code":0,"data":{"document":{"title":"Fixture"}}}`)
+		case "GET " + doc + "/raw_content":
+			fmt.Fprint(w, `{"code":0,"data":{"content":"Document contents"}}`)
+		case "PATCH " + doc + "/blocks/text":
+			fmt.Fprint(w, `{"code":0,"data":{"document_revision_id":10}}`)
+		default:
+			t.Errorf("unexpected pet upstream operation %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	})
-	args := map[string]any{"action": "update_text", "kind": "docx", "token": "fixture-doc", "block_id": "text", "text": "pet edit"}
-	status, names, _ := coreMCPToolsList(t, url, token)
-	if status != http.StatusOK || !slices.Contains(names, writeTool) {
-		t.Fatalf("pet does not expose write tool: %d %v", status, names)
-	}
-	call := coreMCPCallTool(t, url, token, writeTool, args)
-	if call.IsError || !strings.Contains(call.Text, `"document_revision_id":10`) {
-		t.Fatalf("pet cannot dispatch write: %#v", call)
-	}
-	setCoreSnapshotPermissions(t, f.dbPath, pet.RuntimeConfigSnapshotID, `{"filesystem":"read-only","approval":"never"}`)
-	checkDocumentWriteError(t, coreMCPCallTool(t, url, token, writeTool, args), app.ErrAgentReadOnly.Error())
 	assistant, err := f.database.EnsureOwnerAssistant(f.ctx, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.database.UpdateOwnerPetPermissions(f.ctx, assistant.ID, false, false, false, false, false, false, false, false, time.Now()); err != nil {
-		t.Fatal(err)
+	setPermissions := func(viewTasks, manageChannels bool) {
+		t.Helper()
+		if err := f.database.UpdateOwnerPetPermissions(f.ctx, assistant.ID, viewTasks, false, false, false, false, false, manageChannels, false, time.Now()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_, names, _ = coreMCPToolsList(t, url, token)
-	if slices.Contains(names, writeTool) || coreMCPCallTool(t, url, token, writeTool, args).Status != http.StatusForbidden {
-		t.Fatal("revoked pet permission still grants access")
+	checkTools := func(wantRead, wantWrite bool) {
+		t.Helper()
+		status, names, _ := coreMCPToolsList(t, url, token)
+		if status != http.StatusOK || slices.Contains(names, app.ChannelDocumentToolName) != wantRead || slices.Contains(names, writeTool) != wantWrite {
+			t.Fatalf("document tool discovery: status=%d names=%v, want read=%t write=%t", status, names, wantRead, wantWrite)
+		}
 	}
+	checkWriteDenied := func() {
+		t.Helper()
+		for _, args := range []map[string]any{
+			{"action": "list_blocks", "kind": "docx", "token": "fixture-doc"},
+			{"action": "delete_blocks", "kind": "docx", "token": "fixture-doc", "start_index": 0, "end_index": 1},
+		} {
+			if call := coreMCPCallTool(t, url, token, writeTool, args); call.Status != http.StatusForbidden {
+				t.Fatalf("pet %s must be denied: %#v", args["action"], call)
+			}
+		}
+	}
+
+	setPermissions(true, false)
+	checkTools(true, false)
+	checkWriteDenied()
+	read := coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, map[string]any{"kind": "docx", "token": "fixture-doc"})
+	if read.IsError || !strings.Contains(read.Text, "Document contents") {
+		t.Fatalf("view_tasks still grants document read: %#v", read)
+	}
+
+	setPermissions(false, true)
+	checkTools(true, true)
+	args := map[string]any{"action": "update_text", "kind": "docx", "token": "fixture-doc", "block_id": "text", "text": "pet edit"}
+	call := coreMCPCallTool(t, url, token, writeTool, args)
+	if call.IsError || !strings.Contains(call.Text, `"document_revision_id":10`) {
+		t.Fatalf("pet cannot dispatch write: %#v", call)
+	}
+	checkDocumentWriteError(t, coreMCPCallTool(t, f.channelURL, token, writeTool, args), app.ErrAgentCallForbidden.Error())
+
+	setCoreSnapshotPermissions(t, f.dbPath, pet.RuntimeConfigSnapshotID, `{"filesystem":"read-only","approval":"never"}`)
+	checkTools(true, false)
+	checkWriteDenied()
+	setPermissions(false, false)
+	checkTools(false, false)
+	checkWriteDenied()
 }
 
 func TestChannelDocumentWriteMCPRequiresGroupPermission(t *testing.T) {

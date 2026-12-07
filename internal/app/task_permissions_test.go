@@ -183,8 +183,8 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cross, write, err := fixture.database.ChannelDocumentWriteTurnScope(fixture.ctx, turn, binding); err != nil || cross || !write {
-		t.Fatalf("Web continuation scope = cross=%v write=%v err=%v", cross, write, err)
+	if scope, err := fixture.database.ChannelDocumentWriteTurnScope(fixture.ctx, turn, binding); err != nil || scope.OwnerOnly || !scope.WriteAllowed {
+		t.Fatalf("Web continuation scope = %+v, %v", scope, err)
 	}
 
 }

@@ -150,6 +150,7 @@ func TestWriteDocumentUploadsAndCleansUp(t *testing.T) {
 		{"direct file", UploadFile, `{"block_type":23,"block_id":"asset"}`, "asset", "asset", "", "", 1},
 		{"image at limit", UploadImage, `{"block_type":27,"block_id":"asset"}`, "asset", "asset", "", "", MaxMediaBytes},
 		{"upload denied", UploadFile, `{"block_type":33,"block_id":"wrapper","children":["asset"]}`, "wrapper", "asset", "upload", "channel_doc_scope_denied", 3},
+		{"oversized upload response", UploadFile, `{"block_type":23,"block_id":"asset"}`, "asset", "asset", "oversized", "channel_doc_upstream_error", 3},
 		{"bind denied, cleanup fails", UploadImage, `{"block_type":27,"block_id":"asset"}`, "asset", "asset", "bind", "channel_doc_resource_denied", 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -198,6 +199,9 @@ func TestWriteDocumentUploadsAndCleansUp(t *testing.T) {
 						fmt.Fprint(w, `{"code":99991672,"msg":"private-upstream-detail"}`)
 						return
 					}
+					if test.failure == "oversized" {
+						fmt.Fprint(w, strings.Repeat(" ", maxUploadResponseBytes))
+					}
 					fmt.Fprint(w, `{"code":0,"data":{"file_token":"private-file-token"}}`)
 				case "PATCH " + blocksPath + "/" + test.target:
 					stages = append(stages, "bind")
@@ -236,7 +240,7 @@ func TestWriteDocumentUploadsAndCleansUp(t *testing.T) {
 			})
 			result, err := r.WriteDocument(context.Background(), Link{"docx", "fixture-doc"}, WriteInput{Action: test.action}, "../report.txt", make([]byte, test.size))
 			want := []string{"create", "upload"}
-			if test.failure != "upload" {
+			if test.failure == "" || test.failure == "bind" {
 				want = append(want, "bind")
 			}
 			if test.code != "" {

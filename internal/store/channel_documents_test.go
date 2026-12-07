@@ -50,9 +50,13 @@ func TestChannelDocumentWriteRequiresMatchingApprovedRequest(t *testing.T) {
 	}
 	check := func(want bool) {
 		t.Helper()
-		ownerOnly, allowed, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding)
-		if ownerOnly || allowed != want || err != nil {
-			t.Fatalf("scope = %v, %v, %v; want write=%v", ownerOnly, allowed, err, want)
+		scope, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding)
+		if scope.OwnerOnly || scope.WriteAllowed != want || err != nil {
+			t.Fatalf("scope = %+v, %v; want write=%v", scope, err, want)
+		}
+		ids := scope.PermissionRequestIDs
+		if (want && (len(ids) != 1 || ids[0] != request.ID)) || (!want && len(ids) != 0) {
+			t.Fatalf("unexpected approval IDs: %v for write=%v", ids, want)
 		}
 	}
 	setProvenance(request.ID, request.InboundReceiptID, "owner-id")

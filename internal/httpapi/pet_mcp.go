@@ -76,7 +76,7 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 	case "tools/list":
 		tools := make([]petMCPTool, 0)
 		for _, tool := range s.app.PetMCPTools(request.Context()) {
-			if (tool.Name == app.ChannelDocumentToolName || tool.Name == app.ChannelDocumentWriteToolName) && !s.petChannelDocumentAllowed(request) {
+			if (tool.Name == app.ChannelDocumentToolName || tool.Name == app.ChannelDocumentWriteToolName) && !s.petChannelDocumentAllowed(request, tool.Name == app.ChannelDocumentWriteToolName) {
 				continue
 			}
 			tools = append(tools, petMCPTool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Parameters})
@@ -159,10 +159,16 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 	}
 }
 
-func (s *Server) petChannelDocumentAllowed(request *http.Request) bool {
+func (s *Server) petChannelDocumentAllowed(request *http.Request, write bool) bool {
 	claims, _ := agentClaimsFromContext(request.Context())
 	call, err := s.app.AgentCallContext(request.Context(), claims, true)
-	return err == nil && s.app.PetChannelDocumentTurnAllowed(request.Context(), call)
+	if err != nil {
+		return false
+	}
+	if write {
+		return s.app.PetChannelDocumentWriteTurnAllowed(request.Context(), call)
+	}
+	return s.app.PetChannelDocumentTurnAllowed(request.Context(), call)
 }
 
 func isLoopbackHost(host string) bool {
