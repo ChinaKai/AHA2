@@ -73,7 +73,7 @@ aha2 knowledge-vault import --database <data-dir>/aha2.db --kind git --remote gi
 
 - 普通 Task 优先调用 `aha2_knowledge` 的 `knowledge_guide`。缺少对应 MCP 工具时，`GET /api/v1/agent/knowledge/guide` 返回同一份内容。两条路径沿用各自的 Agent 权限检查。
 - Task Prompt 注入 `<!-- aha-vault:prompt:start -->` 到 `<!-- aha-vault:prompt:end -->` 之间的精简版。内置指南可以在 vault 未初始化、禁用或索引未就绪时读取，也不会计入用户知识条目。
-- 启用或重建 vault 时，AHA 检查原来的根目录 `knowledge-base-guide.md` 和 `global/general/knowledge-base-guide.md`。整篇内容匹配历史默认模板的文件会被清理，旧索引随之刷新。手工修改过的文件原样保留在原处，AHA 记录路径并从知识库界面隐藏旧文件。
+- 启用或重建 vault 时，AHA 忽略原来的 `knowledge-base-guide.md` 和 `global/general/knowledge-base-guide.md`，清理残留的索引记录，并始终提供内置指南。旧文件原样保留，避免新旧版本共用同一个 Git 远端时反复删除、重建指南。从本地目录导入时，新库会跳过可识别的旧默认指南。
 
 ## 索引自动维护
 

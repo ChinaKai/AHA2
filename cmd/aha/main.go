@@ -798,13 +798,6 @@ func initializeFreshKnowledgeVault(ctx context.Context, manager *knowledgevault.
 				return fmt.Errorf("record existing vault: %w", err)
 			}
 		}
-		if after := manager.BootstrapFingerprintAfterGuideRetirement(fingerprint); after != "" {
-			// The replacement check will use this fingerprint once startup
-			// has finished retiring the generated guide.
-			if err := database.RecordKnowledgeVaultObserved(ctx, fingerprint, after); err != nil {
-				return fmt.Errorf("record vault scaffold after guide retirement: %w", err)
-			}
-		}
 		// A startup interrupted after creating the skeleton can still be
 		// missing the derived index. Rebuild it before accepting requests.
 		if _, err := os.Stat(config.IndexPath); errors.Is(err, os.ErrNotExist) {

@@ -6,7 +6,7 @@ const (
 	GuideID    = "knowledge-base-guide"
 	GuideTitle = "知识库使用指南"
 
-	// These names are reserved for retiring old files and supporting old links.
+	// These names are reserved to hide old files and support old links.
 	GuideRelativePath       = GuideID + ".md"
 	LegacyGuideRelativePath = "global/general/" + GuideRelativePath
 

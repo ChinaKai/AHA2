@@ -195,18 +195,15 @@ func (m *Manager) SetEnabled(ctx context.Context, enabled bool) error {
 		_ = previous.Close()
 	}
 	if VaultInitialized(m.config.VaultPath) {
-		m.retireLegacyGuidesOnStartup(ctx)
+		m.clearLegacyGuideIndexRowsLocked(ctx)
 		m.backfillHelpedLocked(ctx)
 	}
 	return nil
 }
 
-// retireLegacyGuidesOnStartup runs under the manager's write lock.
-func (m *Manager) retireLegacyGuidesOnStartup(ctx context.Context) {
-	removed, warnings := retireLegacyGuides(m.config.VaultPath)
-	for _, warning := range warnings {
-		log.Printf("knowledge vault %s: %s", m.config.VaultPath, warning)
-	}
+// clearLegacyGuideIndexRowsLocked refreshes old projections and leaves the
+// guide files untouched so older nodes can keep them in a shared vault.
+func (m *Manager) clearLegacyGuideIndexRowsLocked(ctx context.Context) {
 	if !m.reader.IndexReady() {
 		return
 	}
@@ -214,10 +211,11 @@ func (m *Manager) retireLegacyGuidesOnStartup(ctx context.Context) {
 	err := m.reader.index.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM entries WHERE `+legacyGuideIndexFilter+`)`).Scan(&indexed)
 	if err != nil {
 		log.Printf("check old guide rows in knowledge vault %s: %v", m.config.VaultPath, err)
+		return
 	}
-	if indexed || removed {
+	if indexed {
 		if _, err := m.rebuildLocked(ctx); err != nil {
-			log.Printf("refresh index after retiring old knowledge guides in %s: %v", m.config.VaultPath, err)
+			log.Printf("remove old guide rows from knowledge index in %s: %v", m.config.VaultPath, err)
 		}
 	}
 }

@@ -304,8 +304,6 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 			report.Warnings = append(report.Warnings, "manifest could not be read: "+firstLine(manifestErr.Error()))
 		}
 	}
-	_, guideWarnings := retireLegacyGuides(absoluteVault)
-	report.Warnings = append(report.Warnings, guideWarnings...)
 	// Backfill directory pages before deriving the manifest: a project root
 	// index.md is exactly what binds a project slug to its project id.
 	report.Warnings = append(report.Warnings, createMissingIndexPages(absoluteVault, manifest)...)
@@ -349,6 +347,9 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 			}
 			return nil
 		}
+		if isLegacyGuidePath(relative) {
+			return nil
+		}
 		if entry.Type()&os.ModeSymlink != 0 {
 			report.Skipped++
 			vaultWarnings = append(vaultWarnings, relative+": symbolic link skipped")
@@ -357,7 +358,7 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 		if !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
 			return nil
 		}
-		if relative == readmeFileName || isLegacyGuidePath(relative) {
+		if relative == readmeFileName {
 			return nil
 		}
 		// Container pages are vault navigation, not project documents; the

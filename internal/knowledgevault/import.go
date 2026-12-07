@@ -251,6 +251,16 @@ func copyDirectoryCount(source, target string) (int, error) {
 		if info.Size() > maxSkillPackageFileSize {
 			return nil
 		}
+		// Omit generated guides from the new copy; custom guides belong to the owner.
+		if isLegacyGuidePath(filepath.ToSlash(relative)) && info.Mode().IsRegular() && info.Size() <= 16*1024 {
+			raw, err := os.ReadFile(filePath)
+			if err != nil {
+				return err
+			}
+			if isGeneratedLegacyGuide(string(raw)) {
+				return nil
+			}
+		}
 		if err := copyFile(filePath, filepath.Join(target, relative)); err != nil {
 			return err
 		}

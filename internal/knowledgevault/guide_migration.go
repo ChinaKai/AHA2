@@ -3,8 +3,6 @@ package knowledgevault
 import (
 	"crypto/sha256"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -49,64 +47,4 @@ func isGeneratedLegacyGuide(raw string) bool {
 	default:
 		return false
 	}
-}
-
-// retireLegacyGuides removes only recognized generated files. Customized
-// guides stay byte-for-byte at their original path for manual recovery.
-func retireLegacyGuides(vaultPath string) (removed bool, warnings []string) {
-	root, err := os.OpenRoot(vaultPath)
-	if err != nil {
-		return false, []string{fmt.Sprintf("retire old knowledge guides: %v", err)}
-	}
-	defer root.Close()
-	for _, relative := range []string{GuideRelativePath, LegacyGuideRelativePath} {
-		changed, err := retireLegacyGuide(root, relative)
-		removed = removed || changed
-		if err != nil && !os.IsNotExist(err) {
-			warnings = append(warnings, fmt.Sprintf("old knowledge guide %s: %v", relative, err))
-		}
-	}
-	return removed, warnings
-}
-
-func retireLegacyGuide(root *os.Root, relative string) (bool, error) {
-	if relative == LegacyGuideRelativePath {
-		for _, parent := range []string{"global", "global/general"} {
-			info, err := root.Lstat(filepath.FromSlash(parent))
-			if err != nil {
-				return false, err
-			}
-			if !info.IsDir() {
-				return false, fmt.Errorf("preserved because %s is not a regular directory", parent)
-			}
-		}
-	}
-	target := filepath.FromSlash(relative)
-	info, err := root.Lstat(target)
-	if err != nil {
-		return false, err
-	}
-	// The largest known template is under 8 KiB. Leave larger or special
-	// files intact without opening them.
-	if !info.Mode().IsRegular() || info.Size() > 16*1024 {
-		return false, fmt.Errorf("preserved at its original path (not a generated guide)")
-	}
-	data, err := root.ReadFile(target)
-	if err != nil {
-		return false, err
-	}
-	if !isGeneratedLegacyGuide(string(data)) {
-		return false, fmt.Errorf("preserved at its original path (content differs from the generated guides)")
-	}
-	current, err := root.Lstat(target)
-	if err != nil {
-		return false, err
-	}
-	if !os.SameFile(info, current) || info.Size() != current.Size() || !info.ModTime().Equal(current.ModTime()) {
-		return false, fmt.Errorf("preserved because it changed during migration")
-	}
-	if err := root.Remove(target); err != nil {
-		return false, err
-	}
-	return true, nil
 }

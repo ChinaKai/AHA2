@@ -119,9 +119,10 @@ func TestKnowledgeHealthCountsVaultWrongEntriesAndHelped(t *testing.T) {
 	service, database, manager, project, projectEntry, globalEntry, _ := vaultFeedbackFixture(t)
 	ctx := context.Background()
 	manager.SetHelpedStore(database)
-	for _, relative := range []string{knowledgevault.GuideRelativePath, knowledgevault.LegacyGuideRelativePath} {
+	for index, relative := range []string{knowledgevault.GuideRelativePath, knowledgevault.LegacyGuideRelativePath} {
 		path := filepath.Join(manager.Config().VaultPath, filepath.FromSlash(relative))
-		if err := os.WriteFile(path, []byte("# 知识库使用指南\n\n保留的手工说明。\n"), 0o644); err != nil {
+		content := fmt.Sprintf("---\nid: old-guide-%d\ntitle: 知识库使用指南\nscope: global\ntype: practice\nstatus: wrong\n---\n\n保留的手工说明。\n", index)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

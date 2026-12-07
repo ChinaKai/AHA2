@@ -28,6 +28,10 @@ func buildExportedSourceVault(t *testing.T) Config {
 func TestImportExistingVaultLocalCopiesRebuildsAndVerifies(t *testing.T) {
 	ctx := context.Background()
 	source := buildExportedSourceVault(t)
+	generated := historicalGuideFixture(t, "2026-11-16-root")
+	custom := generated + "\n用户的笔记。\n"
+	writeVaultTestFile(t, source.VaultPath, GuideRelativePath, generated)
+	writeVaultTestFile(t, source.VaultPath, LegacyGuideRelativePath, custom)
 	destination, err := DefaultConfig(t.TempDir()).Normalized()
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +51,12 @@ func TestImportExistingVaultLocalCopiesRebuildsAndVerifies(t *testing.T) {
 	if len(report.UnboundProjects) != 0 || report.VerifiedAt.IsZero() {
 		t.Fatalf("report verification = %+v", report)
 	}
+	if _, err := os.Stat(filepath.Join(destination.VaultPath, GuideRelativePath)); !os.IsNotExist(err) {
+		t.Fatalf("generated legacy guide was copied into the import: %v", err)
+	}
+	assertGuideFile(t, destination.VaultPath, LegacyGuideRelativePath, custom)
+	assertGuideFile(t, source.VaultPath, GuideRelativePath, generated)
+	assertGuideFile(t, source.VaultPath, LegacyGuideRelativePath, custom)
 	vaultManifest, err := ReadManifest(destination.VaultPath)
 	if err != nil {
 		t.Fatal(err)
