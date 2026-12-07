@@ -311,7 +311,11 @@ func (m *Manager) Probe(ctx context.Context) Probe {
 					probe.EntryCount = count
 				}
 				if latest, latestErr := latestKnowledgeModTime(config.VaultPath); latestErr == nil && !latest.IsZero() {
-					probe.IndexStale = info.ModTime().Before(latest.Add(-time.Second))
+					indexTime := info.ModTime()
+					if wal, err := os.Stat(config.IndexPath + "-wal"); err == nil && wal.Size() > 0 && wal.ModTime().After(indexTime) {
+						indexTime = wal.ModTime()
+					}
+					probe.IndexStale = indexTime.Before(latest.Add(-time.Second))
 				}
 			} else {
 				probe.IndexError = statusErr.Error()

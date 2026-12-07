@@ -44,7 +44,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_pet": {56, []string{
 			"aha_capabilities", "aha_create_task", "aha_task_config",
 			"aha_hardware_resource", "aha_request_code_review",
-			"aha_pet_work_state", "aha_takeover_remote_task", "channel_doc_write",
+			"aha_pet_work_state", "aha_takeover_remote_task", "aha_knowledge_write", "channel_doc_write",
 		}},
 	}
 	catalog := builtinMCPTools()
@@ -64,7 +64,11 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 				}
 				names[tool.Name] = true
 
-				if size := agyCachedMCPToolBytes(t, tool); size > agyMCPToolBudgetBytes {
+				size := agyCachedMCPToolBytes(t, tool)
+				if tool.Name == "aha_knowledge_write" || tool.Name == "knowledge_submit" {
+					t.Logf("%s: %d B (limit %d B)", tool.Name, size, agyMCPToolBudgetBytes)
+				}
+				if size > agyMCPToolBudgetBytes {
 					t.Errorf("%s: %d UTF-8 bytes, budget %d", tool.Name, size, agyMCPToolBudgetBytes)
 				}
 			}

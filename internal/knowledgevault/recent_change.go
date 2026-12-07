@@ -2,7 +2,9 @@ package knowledgevault
 
 import (
 	"context"
+	"maps"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -54,9 +56,69 @@ type recentCommitTouch struct {
 	contentChanged bool
 }
 
-// recentContentChanges classifies every candidate with a bounded number of git
-// processes: one status, one ls-tree, one hash-object batch and one log scan.
-// Any failure degrades that path to unknown rather than reporting "unchanged".
+type recentHistory struct {
+	head    string
+	blobs   map[string]string
+	commits map[string]recentCommitTouch
+}
+
+type recentHistoryCache struct {
+	mu      sync.Mutex
+	history recentHistory
+	loading chan struct{}
+}
+
+// Cache only the immutable view selected by HEAD. Status and worktree hashes
+// remain live, so an Obsidian edit appears immediately even before auto-commit.
+func (c *recentHistoryCache) load(ctx context.Context, git *Git, head string) (recentHistory, bool) {
+	var prior recentHistory
+	for {
+		c.mu.Lock()
+		if c.history.head == head {
+			history := c.history
+			c.mu.Unlock()
+			return history, true
+		}
+		if ready := c.loading; ready != nil {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return recentHistory{}, false
+			case <-ready:
+				continue
+			}
+		}
+		c.loading = make(chan struct{})
+		prior = c.history
+		c.mu.Unlock()
+		break
+	}
+	blobs, blobsOK := git.recentHeadBlobs(ctx, head)
+	revision := head
+	if prior.head != "" {
+		if _, err := git.command(ctx, "merge-base", "--is-ancestor", prior.head, head); err == nil {
+			revision = prior.head + ".." + head
+		}
+	}
+	commits, logOK := git.recentLastCommits(ctx, revision)
+	if logOK && revision != head {
+		newer := commits
+		commits = maps.Clone(prior.commits)
+		maps.Copy(commits, newer)
+	}
+	history := recentHistory{head: head, blobs: blobs, commits: commits}
+	c.mu.Lock()
+	if blobsOK && logOK {
+		c.history = history
+	}
+	close(c.loading)
+	c.loading = nil
+	c.mu.Unlock()
+	return history, blobsOK
+}
+
+// Only refresh the Git history when its HEAD changes. Hash dirty tracked
+// files to distinguish mode-only changes from content changes.
 func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCandidate) map[string]recentContentChange {
 	result := make(map[string]recentContentChange, len(candidates))
 	for _, candidate := range candidates {
@@ -66,44 +128,43 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 		return result
 	}
 	git := &Git{vaultPath: r.config.VaultPath, timeout: gitCommandTimeout}
-	if _, err := git.gitBinary(); err != nil {
+	if !git.isRepository(ctx) {
 		return result
 	}
-	if !git.isRepository(ctx) || !git.hasCommit(ctx) {
+	head, err := git.command(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
+	if err != nil || !diffHashPattern.MatchString(head) {
 		return result
 	}
-	headBlobs, headOK := git.recentHeadBlobs(ctx)
+	cache := r.recentHistory
+	if cache == nil {
+		cache = &recentHistoryCache{}
+	}
+	history, headOK := cache.load(ctx, git, head)
 	if !headOK {
 		return result
 	}
-	status, _ := git.recentPorcelainStatus(ctx)
+	status, statusOK := git.recentPorcelainStatus(ctx)
 
 	hashTargets := make([]recentCandidate, 0, len(candidates))
-	trackedPaths := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
-		if _, tracked := headBlobs[candidate.path]; !tracked {
+		if _, tracked := history.blobs[candidate.path]; !tracked {
 			continue
 		}
-		trackedPaths = append(trackedPaths, candidate.path)
+		_, dirty := status[candidate.path]
 		// --stdin-paths reads one path per line; a literal newline in the name
 		// cannot be represented, so those files stay unknown.
-		if candidate.exists && !strings.Contains(candidate.path, "\n") {
+		if candidate.exists && (dirty || !statusOK) && !strings.Contains(candidate.path, "\n") {
 			hashTargets = append(hashTargets, candidate)
 		}
 	}
 	worktreeHashes, hashesOK := git.recentWorktreeHashes(ctx, hashTargets)
-	lastCommits := map[string]recentCommitTouch{}
-	commitsOK := true
-	if len(trackedPaths) > 0 {
-		lastCommits, commitsOK = git.recentLastCommits(ctx)
-	}
 
 	for _, candidate := range candidates {
 		change := recentContentChange{kind: RecentChangeUnknown, changedAt: candidate.fallbackTime()}
-		headSHA, tracked := headBlobs[candidate.path]
+		headSHA, tracked := history.blobs[candidate.path]
 		code, inStatus := status[candidate.path]
 		hash, hashed := worktreeHashes[candidate.path]
-		commit, sawCommit := lastCommits[candidate.path]
+		commit, sawCommit := history.commits[candidate.path]
 		if sawCommit {
 			change.lastCommit = commit.committedAt
 			change.hasLastCommit = true
@@ -132,12 +193,12 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 		case !tracked:
 			// Not in HEAD and not reported by status: ignored or otherwise
 			// untracked. Treat it as unknown instead of claiming a change.
-		case !hashesOK || !hashed:
+		case !statusOK && (!hashesOK || !hashed):
 			// The hash batch could not compare this path.
 			change.kind = RecentChangeUnknown
-		case hash != headSHA:
+		case hashed && hash != headSHA:
 			change.kind = RecentChangeUncommitted
-		case !commitsOK || !sawCommit:
+		case !sawCommit:
 			// Clean content but no commit record (shallow clone, merge-only
 			// change, log failure). Unknown keeps it visible.
 			change.kind = RecentChangeUnknown
@@ -161,7 +222,7 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 // recentPorcelainStatus returns path -> two-letter porcelain code. One call
 // covers staged, unstaged and untracked files.
 func (g *Git) recentPorcelainStatus(ctx context.Context) (map[string]string, bool) {
-	output, err := g.commandRaw(ctx, "status", "--porcelain", "-z", "--untracked-files=all")
+	output, err := g.commandRaw(ctx, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames")
 	if err != nil {
 		return map[string]string{}, false
 	}
@@ -183,8 +244,8 @@ func (g *Git) recentPorcelainStatus(ctx context.Context) (map[string]string, boo
 }
 
 // recentHeadBlobs returns the HEAD-tree blob id for every tracked path.
-func (g *Git) recentHeadBlobs(ctx context.Context) (map[string]string, bool) {
-	output, err := g.commandRaw(ctx, "ls-tree", "-r", "-z", "HEAD")
+func (g *Git) recentHeadBlobs(ctx context.Context, head string) (map[string]string, bool) {
+	output, err := g.commandRaw(ctx, "ls-tree", "-r", "-z", head)
 	if err != nil {
 		return map[string]string{}, false
 	}
@@ -237,8 +298,8 @@ func (g *Git) recentWorktreeHashes(ctx context.Context, candidates []recentCandi
 // The explicit %x1e prefix matters: -z suppresses the default record separator,
 // so without it every commit would fold into one block and inherit the newest
 // commit's parent state.
-func (g *Git) recentLastCommits(ctx context.Context) (map[string]recentCommitTouch, bool) {
-	output, err := g.commandRaw(ctx, "log", "--format=%x1e%H%x1f%cI%x1f%P", "--raw", "--no-abbrev", "-z", "--no-color")
+func (g *Git) recentLastCommits(ctx context.Context, revision string) (map[string]recentCommitTouch, bool) {
+	output, err := g.commandRaw(ctx, "log", "--format=%x1e%H%x1f%cI%x1f%P", "--raw", "--no-abbrev", "-z", "--no-color", revision)
 	if err != nil {
 		return map[string]recentCommitTouch{}, false
 	}

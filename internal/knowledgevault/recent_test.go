@@ -85,6 +85,9 @@ func TestRecentHidesTimestampOnlyRootCommitFiles(t *testing.T) {
 
 func TestRecentShowsUncommittedContentChange(t *testing.T) {
 	config, reader, ctx := recentGitFixture(t)
+	if _, err := reader.Recent(ctx, "", 120, false); err != nil {
+		t.Fatal(err)
+	}
 	target := filepath.Join(config.VaultPath, filepath.FromSlash(recentModuleB))
 	if err := os.WriteFile(target, []byte("---\nid: module-b\ntype: decision\nstatus: verified\ntitle: 模块 B 决策\n---\n# 模块 B\n\n改过的正文。\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -108,6 +111,9 @@ func TestRecentShowsUncommittedContentChange(t *testing.T) {
 
 func TestRecentShowsCommittedChangeAndIgnoresLaterTouch(t *testing.T) {
 	config, reader, ctx := recentGitFixture(t)
+	if _, err := reader.Recent(ctx, "", 120, false); err != nil {
+		t.Fatal(err)
+	}
 	target := filepath.Join(config.VaultPath, filepath.FromSlash(recentModuleA))
 	if err := os.WriteFile(target, []byte("---\nid: module-a\ntype: reference\nstatus: verified\ntitle: 模块 A\n---\n# 模块 A\n\n提交过的正文。\n"), 0o644); err != nil {
 		t.Fatal(err)

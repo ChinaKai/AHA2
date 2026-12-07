@@ -66,6 +66,8 @@ type knowledgeVaultBackend interface {
 	SetRuntimeWrite(bool)
 	RuntimeWriteEnabled() bool
 	WriteKnowledge(context.Context, knowledgevault.WriteRequest) (knowledgevault.WriteResult, error)
+	MoveDocument(context.Context, string, string, string, string) (string, error)
+	ArchiveDocument(context.Context, string, string) (string, error)
 	KnowledgeFeedback(context.Context, knowledgevault.FeedbackRequest) (knowledgevault.FeedbackResult, error)
 	CreateSkillPackage(context.Context, knowledgevault.SkillWriteRequest) (knowledgevault.SkillWriteResult, error)
 	UpdateSkillPackage(context.Context, knowledgevault.SkillWriteRequest) (knowledgevault.SkillWriteResult, error)

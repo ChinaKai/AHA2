@@ -45,7 +45,6 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusForbidden, app.ErrCodePetIdentityRequired)
 		return
 	}
-	callerTaskID := claims.TaskID
 	request.Body = http.MaxBytesReader(writer, request.Body, petMCPMaxRequestBytes)
 	var payload petMCPRequest
 	if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
@@ -136,7 +135,7 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 				text = string(raw)
 			}
 		default:
-			text, err = s.app.PetMCPToolForTask(request.Context(), callerTaskID, call.Name, call.Arguments)
+			text, err = s.app.PetMCPToolForTurn(request.Context(), claims, call.Name, call.Arguments)
 		}
 		if err != nil {
 			respond(map[string]any{

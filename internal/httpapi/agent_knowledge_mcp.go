@@ -456,19 +456,21 @@ func knowledgeMCPTools() []mcpTool {
 		},
 		{
 			Name:        "knowledge_submit",
-			Description: "Main creates or revises Project knowledge. Create needs project scope, type, title, summary, body and search_query or duplicate_ack. Revise needs entry_id and fresh base_revision. proposal=true means pending review.",
+			Description: "Write current Project knowledge. Create: project scope, type, title, summary, body, search_query or duplicate_ack. Revise: entry_id and base_revision. Move from inbox: entry_id and topic index parent_id. Archive: entry_id. proposal=true means pending review.",
 			InputSchema: object(map[string]any{
 				"mode": map[string]any{
-					"type": "string", "enum": []string{"create", "revise"}, "description": "Default create.",
+					"type": "string", "enum": []string{"create", "revise", "move", "archive"},
 				},
 				"scope": map[string]any{
 					"type": "string", "enum": []string{"project"}, "description": "Required for create.",
 				},
 				"entry_id": map[string]any{
-					"type": "string", "maxLength": 200, "description": "Required for revise.",
+					"type": "string", "maxLength": 200,
 				},
+				"parent_id": map[string]any{"type": "string"},
+				"slug":      map[string]any{"type": "string"},
 				"base_revision": map[string]any{
-					"type": "integer", "minimum": 0, "description": "Revise: use revision from knowledge_get.",
+					"type": "integer", "minimum": 0, "description": "Revision from knowledge_get.",
 				},
 				"type": map[string]any{
 					"type": "string", "maxLength": 100, "description": "E.g. practice or diagnostic.",

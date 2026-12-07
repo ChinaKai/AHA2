@@ -419,6 +419,10 @@ func maintainProjectsRootIndex(vaultPath string, manifest Manifest) []string {
 // and nested archive/projects/<dir>), only the marker block is machine-written,
 // and neither page enters the index.
 func maintainArchiveRootIndex(vaultPath string, manifest Manifest) []string {
+	return maintainArchiveRootIndexWith(vaultPath, manifest, writeContainerIndexPage)
+}
+
+func maintainArchiveRootIndexWith(vaultPath string, manifest Manifest, writePage func(string, string, string, []string) []string) []string {
 	archiveRoot := filepath.Join(vaultPath, "archive")
 	info, err := os.Lstat(archiveRoot)
 	if err != nil {
@@ -477,10 +481,10 @@ func maintainArchiveRootIndex(vaultPath string, manifest Manifest) []string {
 	}
 	sort.Strings(flat)
 	links := append(append([]string{}, flat...), nested...)
-	warnings := writeContainerIndexPage(vaultPath, archiveRootIndexPath, "归档知识", links)
+	warnings := writePage(vaultPath, archiveRootIndexPath, "归档知识", links)
 	if !containerIsLibrary {
 		if info, statErr := os.Lstat(filepath.Join(archiveRoot, "projects")); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			warnings = append(warnings, writeContainerIndexPage(vaultPath, archiveProjectsIndexPath, "归档项目", nested)...)
+			warnings = append(warnings, writePage(vaultPath, archiveProjectsIndexPath, "归档项目", nested)...)
 		}
 	}
 	return warnings
@@ -534,13 +538,7 @@ func writeContainerIndexPage(vaultPath, relative, title string, links []string) 
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil
 	}
-	lines := []string{indexBlockStart, "## 文档", ""}
-	if len(links) == 0 {
-		lines = append(lines, "_暂无文档。_")
-	}
-	lines = append(lines, links...)
-	lines = append(lines, indexBlockEnd)
-	block := strings.Join(lines, "\n")
+	block := containerIndexBlock(links)
 
 	raw, readErr := os.ReadFile(target)
 	if readErr != nil {
@@ -574,6 +572,15 @@ func writeContainerIndexPage(vaultPath, relative, title string, links []string) 
 		return []string{fmt.Sprintf("%s: update generated index: %v", relative, writeErr)}
 	}
 	return nil
+}
+
+func containerIndexBlock(links []string) string {
+	lines := []string{indexBlockStart, "## 文档", ""}
+	if len(links) == 0 {
+		lines = append(lines, "_暂无文档。_")
+	}
+	lines = append(lines, links...)
+	return strings.Join(append(lines, indexBlockEnd), "\n")
 }
 
 // autoIndexDirectoryAllowed reports whether a vault-relative directory belongs

@@ -146,6 +146,7 @@ func TestTriageDocumentArchivesKeepBindingsAcrossRebuilds(t *testing.T) {
 	const projectDir = "projects/demo-project"
 	writeVaultTestFile(t, cfg.VaultPath, "global/index.md", "---\nscope: global\ntitle: Global\n---\n"+indexBlockStart+"\n"+indexBlockEnd+"\n")
 	writeVaultTestFile(t, cfg.VaultPath, projectDir+"/index.md", "---\nproject_id: project-demo\nscope: project\ntitle: Demo Project\n---\n"+indexBlockStart+"\n"+indexBlockEnd+"\n")
+	writeVaultTestFile(t, cfg.VaultPath, "archive/"+projectDir+"/index.md", "---\nproject_id: project-demo\nscope: archive\ntitle: Demo\n---\n"+indexBlockStart+"\n"+indexBlockEnd+"\n")
 	documents := []struct {
 		id, relative, scope, project string
 	}{
@@ -175,6 +176,9 @@ func TestTriageDocumentArchivesKeepBindingsAcrossRebuilds(t *testing.T) {
 		if target != "archive/"+doc.relative || err != nil {
 			t.Fatalf("archive %s = %q, %v", doc.id, target, err)
 		}
+	}
+	if archived, ok := ArchivedProjectSpace(cfg, projectID); ok {
+		t.Fatalf("archiving a document kept the legacy project archive binding: %s", archived)
 	}
 
 	generated := map[string]string{}

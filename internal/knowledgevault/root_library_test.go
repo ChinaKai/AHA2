@@ -2,6 +2,7 @@ package knowledgevault
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,18 +156,18 @@ func TestRootLibraryIndexPagesLibrariesTreeAndSearch(t *testing.T) {
 func TestRootLibraryAutoIndexFingerprintTracksEmptyDirectories(t *testing.T) {
 	ctx := context.Background()
 	config, _ := newRootLibraryVault(t)
-	before, err := autoIndexFingerprint(config.VaultPath)
+	before, err := autoIndexSnapshot(config.VaultPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(config.VaultPath, "notes", "fresh-empty"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	after, err := autoIndexFingerprint(config.VaultPath)
+	after, err := autoIndexSnapshot(config.VaultPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before == after {
+	if maps.Equal(before, after) {
 		t.Fatal("creating an empty root-library directory did not change the auto-index fingerprint")
 	}
 	index, err := OpenIndex(ctx, config.IndexPath)

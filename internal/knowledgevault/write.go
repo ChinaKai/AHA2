@@ -21,7 +21,7 @@ import (
 )
 
 // The Agent write API is file-first: the Markdown file is the source of truth
-// and the index is rebuilt after every successful write. All writes go through
+// and the index is updated after every successful write. Agent writes go through
 // Manager.WriteKnowledge / Manager.KnowledgeFeedback so the manager write lock
 // serializes them with the Web switch and manual rebuilds.
 const (
@@ -378,13 +378,12 @@ func (m *Manager) WriteKnowledge(ctx context.Context, request WriteRequest) (Wri
 		}
 		return WriteResult{}, cause
 	}
-	if m.writeHook != nil {
-		if hookErr := m.writeHook(); hookErr != nil {
-			return rollback(fmt.Errorf("knowledge write hook failed: %w", hookErr))
-		}
+	oldPath := target
+	if request.Mode == WriteModeCreate {
+		oldPath = ""
 	}
-	if _, err := m.rebuildLocked(ctx); err != nil {
-		return rollback(fmt.Errorf("rebuild knowledge index after write: %w", err))
+	if err := m.indexAgentDocumentWriteLocked(ctx, oldPath, target); err != nil {
+		return rollback(fmt.Errorf("update knowledge index after write: %w", err))
 	}
 
 	record := agentWriteRecord{
@@ -499,13 +498,8 @@ func (m *Manager) KnowledgeFeedback(ctx context.Context, request FeedbackRequest
 			}
 			return FeedbackResult{}, cause
 		}
-		if m.writeHook != nil {
-			if hookErr := m.writeHook(); hookErr != nil {
-				return rollback(fmt.Errorf("knowledge feedback hook failed: %w", hookErr))
-			}
-		}
-		if _, err := m.rebuildLocked(ctx); err != nil {
-			return rollback(fmt.Errorf("rebuild knowledge index after feedback: %w", err))
+		if err := m.indexAgentDocumentWriteLocked(ctx, entry.Path, entry.Path); err != nil {
+			return rollback(fmt.Errorf("update knowledge index after feedback: %w", err))
 		}
 		result.Status = kind
 		result.Updated = frontmatter.Updated
@@ -1294,8 +1288,7 @@ func (m *Manager) restoreWriteLocked(target string, previous []byte, created boo
 			return err
 		}
 	}
-	_, err := m.rebuildLocked(context.Background())
-	return err
+	return nil
 }
 
 func (m *Manager) agentStatePath() string {

@@ -3908,7 +3908,7 @@ test("boot starts auth and general settings in parallel", async () => {
   assert.match(source, /if \(state\.auth\.authenticated\) \{\s*const general = await generalRequest;/);
 });
 
-test("production web splits route chunks and keeps the first-screen budget", async () => {
+test("production web splits route chunks and keeps the first-screen budget", async t => {
   const root = resolve(import.meta.dirname, "..");
   const dist = resolve(root, "dist");
   const index = await readFile(resolve(dist, "index.html"), "utf8");
@@ -4174,6 +4174,7 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // The first paint transfers the stylesheet too; budget the whole screen.
   const stylesheetGzip = firstScreenGzip(await readFile(resolve(dist, stylesheet.slice(1)), "utf8"));
   const bootstrapGzip = firstScreenGzip(await readFile(resolve(dist, "assets/assistant/ui-scale.js"), "utf8"));
+  t.diagnostic(`first-screen gzip: ${gzipped + stylesheetGzip + bootstrapGzip} B (limit ${FIRST_SCREEN_GZIP_BUDGET} B)`);
   assert.ok(gzipped + stylesheetGzip + bootstrapGzip <= FIRST_SCREEN_GZIP_BUDGET,
     `first-screen JS+CSS gzip is ${gzipped + stylesheetGzip + bootstrapGzip} bytes`);
   const scaleScript = "/assets/assistant/ui-scale.js";

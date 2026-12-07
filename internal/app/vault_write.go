@@ -30,6 +30,8 @@ type AgentKnowledgeEntryInput struct {
 	DuplicateAck   bool     `json:"duplicate_ack"`
 	Group          string   `json:"group"`
 	IdempotencyKey string   `json:"idempotency_key"`
+	ParentID       string   `json:"parent_id"`
+	Slug           string   `json:"slug"`
 }
 
 // AgentKnowledgeEntryResult reports which source served the write. Vault writes
@@ -42,6 +44,7 @@ type AgentKnowledgeEntryResult struct {
 	Entry     *knowledgevault.WriteResult `json:"entry,omitempty"`
 	Knowledge []domain.KnowledgeEntry     `json:"knowledge,omitempty"`
 	Proposals []domain.KnowledgeProposal  `json:"proposals,omitempty"`
+	Path      string                      `json:"path,omitempty"`
 }
 
 type AgentKnowledgeFeedbackInput struct {
@@ -190,6 +193,9 @@ func (s *Service) SubmitAgentKnowledgeEntry(ctx context.Context, claims agentapi
 		input.Mode = knowledgevault.WriteModeCreate
 	}
 	mode := strings.ToLower(strings.TrimSpace(input.Mode))
+	if mode == "move" || mode == "archive" {
+		return s.triageAgentProjectKnowledge(ctx, call, mode, input)
+	}
 	if mode != knowledgevault.WriteModeCreate && mode != knowledgevault.WriteModeRevise {
 		return AgentKnowledgeEntryResult{}, &knowledgevault.WriteError{
 			Code: knowledgevault.WriteErrorValidation, Message: "mode must be create or revise",
@@ -271,6 +277,36 @@ func (s *Service) SubmitAgentKnowledgeEntry(ctx context.Context, claims agentapi
 	}
 	s.consumeLegacyKnowledgeBudget(call.Task.ID, call.Turn.ID)
 	return AgentKnowledgeEntryResult{Source: "legacy", Warning: s.vaultFallbackWarning(call.Project.ID), Knowledge: items, Proposals: proposals}, nil
+}
+
+func (s *Service) triageAgentProjectKnowledge(ctx context.Context, call AgentCallContext, mode string, input AgentKnowledgeEntryInput) (AgentKnowledgeEntryResult, error) {
+	if IsPetTaskID(call.Task.ID) || call.Project.ID == petProjectID || !knowledgeEnabled(call.Project, call.Task) {
+		return AgentKnowledgeEntryResult{}, ErrAgentCallForbidden
+	}
+	if !s.AgentWriteAllowed(ctx, call) {
+		return AgentKnowledgeEntryResult{}, ErrAgentReadOnly
+	}
+	if scope := strings.ToLower(strings.TrimSpace(input.Scope)); scope != "" && scope != knowledgevault.WriteScopeProject {
+		return AgentKnowledgeEntryResult{}, &knowledgevault.WriteError{Code: knowledgevault.WriteErrorForbiddenScope, Message: "scope must be project"}
+	}
+	if !s.vaultKnowledgeWriteEnabled(call.Project.ID) {
+		return AgentKnowledgeEntryResult{}, s.vaultWriteDisabledError()
+	}
+	id := strings.TrimSpace(input.EntryID)
+	if id == "" {
+		return AgentKnowledgeEntryResult{}, &knowledgevault.WriteError{Code: knowledgevault.WriteErrorValidation, Message: "entry_id is required"}
+	}
+	var target string
+	var err error
+	if mode == "move" {
+		target, err = s.knowledgeVault.MoveDocument(ctx, id, input.ParentID, input.Slug, call.Project.ID)
+	} else {
+		target, err = s.knowledgeVault.ArchiveDocument(ctx, id, call.Project.ID)
+	}
+	if err != nil {
+		return AgentKnowledgeEntryResult{}, err
+	}
+	return AgentKnowledgeEntryResult{Source: "vault", Path: target}, nil
 }
 
 // SubmitAgentKnowledgeFeedbackEntry routes stale/wrong/helped to the same

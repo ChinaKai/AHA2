@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -1288,7 +1289,7 @@ func petToolAllowed(assistant domain.OwnerAssistant, name string) bool {
 		// it must be able to discover them. Mutating Skill tools stay behind
 		// manage_knowledge.
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageKnowledge || assistant.PetAllowCreateTasks
-	case "aha_submit_knowledge", "aha_create_skill", "aha_update_skill", "aha_delete_skill", "aha_delete_knowledge", "aha_prompt_template_detail", "aha_update_prompt_template":
+	case "aha_submit_knowledge", "aha_create_skill", "aha_update_skill", "aha_delete_skill", "aha_delete_knowledge", "aha_prompt_template_detail", "aha_update_prompt_template", petKnowledgeMove, petKnowledgeArchive:
 		return assistant.PetAllowManageKnowledge
 	case "aha_list_channels", "aha_channel_detail", "aha_list_channel_destinations", "aha_channel_contacts", ChannelDocumentToolName:
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageChannels
@@ -1407,10 +1408,10 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_submit_knowledge", Description: "Submit knowledge candidates for owner review.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"scope":      map[string]any{"type": "string", "enum": []string{"project", "global"}},
-				"project_id": map[string]any{"type": "string", "description": "Required for project scope."},
+				"project_id": map[string]any{"type": "string", "description": "Required for project."},
 				"candidates": map[string]any{"type": "array", "items": map[string]any{
 					"type": "object", "properties": map[string]any{
-						"entry_id":        map[string]any{"type": "string", "description": "Set to revise an entry."},
+						"entry_id":        map[string]any{"type": "string", "description": "For revisions."},
 						"base_revision":   map[string]any{"type": "integer"},
 						"parent_id":       map[string]any{"type": "string"},
 						"slug":            map[string]any{"type": "string"},
@@ -2249,36 +2250,32 @@ func IsPetTaskID(taskID string) bool {
 	return strings.TrimSpace(taskID) == petTaskID
 }
 
-// PetMCPTool dispatches the pet MCP surface without a caller identity. It is
-// for in-process callers and tests; the HTTP endpoint must use
-// PetMCPToolForTask so every tool verifies the agent capability belongs to the
-// pet Task.
+// PetMCPTool dispatches tools that don't require a caller identity.
 func (s *Service) PetMCPTool(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return s.petMCPTool(ctx, "", name, args)
+	return s.petMCPTool(ctx, agentapi.Claims{}, name, args)
 }
 
-// PetMCPToolForTask dispatches one pet MCP tool on behalf of the authenticated
-// taskID. The pet MCP client sends its Turn capability as a bearer token.
-// Every tool, including the read-only ones, requires the pet Task's capability
-// and is rejected before dispatch for any other caller: the endpoint is
-// loopback-reachable by other local and tunnelled processes, so the source
-// address is not an identity.
+// PetMCPToolForTask is for in-process callers with a Task identity only.
 func (s *Service) PetMCPToolForTask(ctx context.Context, taskID, name string, args json.RawMessage) (string, error) {
-	taskID = strings.TrimSpace(taskID)
-	name = strings.TrimSpace(strings.ToLower(name))
-	if taskID != petTaskID {
+	return s.PetMCPToolForTurn(ctx, agentapi.Claims{TaskID: strings.TrimSpace(taskID)}, name, args)
+}
+
+// PetMCPToolForTurn dispatches with the authenticated pet capability from the
+// transport. Tools that mutate vault files also validate its live Turn.
+func (s *Service) PetMCPToolForTurn(ctx context.Context, claims agentapi.Claims, name string, args json.RawMessage) (string, error) {
+	if !IsPetTaskID(claims.TaskID) {
 		// The rejection carries the stable code the MCP client and tests expect.
 		return "", codedErrorf(
 			ErrCodePetIdentityRequired, http.StatusForbidden,
 			"只有携带宠物 Task capability 的调用可以访问宠物 MCP 工具",
 		)
 	}
-	return s.petMCPTool(ctx, taskID, name, args)
+	return s.petMCPTool(ctx, claims, name, args)
 }
 
 const petChannelContactsTimeout = 3 * time.Second
 
-func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, args json.RawMessage) (_ string, err error) {
+func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name string, args json.RawMessage) (_ string, err error) {
 	name = strings.TrimSpace(strings.ToLower(name))
 	name, args, err = resolvePetMCPCall(name, args)
 	if err != nil {
@@ -2294,6 +2291,9 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 				err = newCodedError("channel_contacts_unavailable", "本地渠道联系人查询超时或数据库繁忙", http.StatusServiceUnavailable)
 			}
 		}()
+	}
+	if _, groupedOnly := petMCPGroupedInputs[name]; groupedOnly {
+		return s.petKnowledgeTriage(ctx, claims, name, args)
 	}
 	if isAhaPetTool(name) {
 		assistant, err := s.petAssistant(ctx)
@@ -2340,7 +2340,7 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 		// so only a call carrying the pet Task's own Turn capability may clear
 		// them. The HTTP endpoint is loopback-only but that alone does not
 		// identify the caller.
-		if callerTaskID != petTaskID {
+		if claims.TaskID != petTaskID {
 			return "", fmt.Errorf("只有宠物 Task 可以处理知识库自动同步通知")
 		}
 		var input struct {
@@ -2364,7 +2364,7 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 	case "aha_recover_knowledge_sync":
 		// Recovery changes install-wide background sync state, so it is gated
 		// exactly like the ack tool: only the pet Task's own Turn capability.
-		if callerTaskID != petTaskID {
+		if claims.TaskID != petTaskID {
 			return "", fmt.Errorf("只有宠物 Task 可以恢复知识库自动同步")
 		}
 		result, err := s.RecoverKnowledgeSyncAutoSync(ctx)
@@ -3458,7 +3458,7 @@ func (s *Service) petMCPTool(ctx context.Context, callerTaskID, name string, arg
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid update task agent request")
 		}
-		result, err := s.PetApplyTaskAgent(ctx, callerTaskID, input)
+		result, err := s.PetApplyTaskAgent(ctx, claims.TaskID, input)
 		if err != nil {
 			return "", err
 		}

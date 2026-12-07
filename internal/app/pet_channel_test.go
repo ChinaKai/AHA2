@@ -271,7 +271,7 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 		!strings.Contains(err.Error(), `"李四" (identity_link_id="contact-li")`) {
 		t.Fatalf("missing mention choice should return the current contacts: %v", err)
 	}
-	if _, err := fixture.service.petMCPTool(fixture.ctx, petTaskID, "pet_request_approval", json.RawMessage(
+	if _, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "pet_request_approval", json.RawMessage(
 		`{"kind":" external_channel_send ","title":"绕过专用入口","summary":"测试通用入口"}`)); err == nil || !strings.Contains(err.Error(), "aha_send_channel_message") {
 		t.Fatalf("generic approval tool accepted channel send: %v", err)
 	}
@@ -282,7 +282,7 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := fixture.service.petMCPTool(fixture.ctx, petTaskID, "aha_send_channel_message", args)
+	raw, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_send_channel_message", args)
 	if err != nil {
 		t.Fatal(err)
 	}
