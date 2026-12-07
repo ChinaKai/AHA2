@@ -4,7 +4,7 @@ This is the complete procedure for attaching a file to an AHA message. Read it w
 
 ## Upload and bind
 
-Prepare the file inside the current Task workspace. A writable ordinary Task's Main can use the same upload tool in Codex, Claude, or agy.
+Prepare the file inside the current Task workspace. Writable Main Turns, including the pet's, can use the same upload tool in Codex, Claude, or agy.
 
 1. Call `aha2_core.attachment_upload` with a workspace-relative `path`, for example `{"path":"output/report.pdf"}`. Use forward slashes. The runner streams a regular file of 1 byte to 200 MiB. It rejects symlinks, hard links, `.git` and `.aha2-worktrees`. Within `.aha2-context`, use this Agent's scratch for deliverables.
 2. Verify success and read the returned `attachment.id`.

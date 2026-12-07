@@ -611,7 +611,7 @@ func coreMCPTools() []mcpTool {
 		},
 		{
 			Name:        "attachment_upload",
-			Description: "Upload a nonempty regular file up to 200 MiB from Task Workspace. Ordinary writable Main only. Use returned ID with attachment_bind or channel_reply.",
+			Description: "Stream a regular workspace file of 1 byte to 200 MiB. Writable Main Turns, including the pet. Use the returned ID to deliver the attachment.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

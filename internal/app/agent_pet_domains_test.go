@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -34,13 +35,12 @@ func TestPetDomainRuntimeUsesCurrentBindingsPermissionsAndMode(t *testing.T) {
 	if hasMCPServer(servers, collabMCPName) {
 		t.Fatal("single pet received collaboration tools")
 	}
-	if len(mcpDomainTools(allowed, hardwareMCPName)) != 7 || len(mcpDomainTools(allowed, coreMCPName)) != 8 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
+	coreTools := mcpDomainTools(allowed, coreMCPName)
+	if len(mcpDomainTools(allowed, hardwareMCPName)) != 7 || len(coreTools) != 9 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
 		t.Fatalf("unexpected tools: %v", allowed)
 	}
-	for _, name := range mcpDomainTools(allowed, coreMCPName) {
-		if name == "mcp__aha2_core__task_message" || name == "mcp__aha2_core__attachment_upload" {
-			t.Fatalf("ordinary Task tool widened pet management: %s", name)
-		}
+	if !slices.Contains(coreTools, "mcp__aha2_core__attachment_upload") || slices.Contains(coreTools, "mcp__aha2_core__task_message") {
+		t.Fatalf("unexpected pet core tools: %v", coreTools)
 	}
 	set(true, false)
 	_, allowed = f.service.mcpRuntimeForTurn(f.ctx, task, "main", "http://127.0.0.1:8766", "")

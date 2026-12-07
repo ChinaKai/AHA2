@@ -32,7 +32,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		count    int
 		required []string
 	}{
-		"aha2_core":      {10, []string{"inbox_wait", "memory_update"}},
+		"aha2_core":      {10, []string{"inbox_wait", "memory_update", "attachment_upload"}},
 		"aha2_knowledge": {7, []string{"knowledge_guide", "knowledge_submit"}},
 		"aha2_workspace": {6, []string{"workspace_process_list"}},
 		"aha2_browser":   {16, []string{"browser_status"}},
@@ -117,7 +117,7 @@ func petAgyMCPScenario(catalog map[string][]mcpTool, maximal bool) map[string][]
 		"aha2_desktop":  catalog["aha2_desktop"],
 		"aha2_hardware": catalog["aha2_hardware"],
 		"aha2_core": slices.DeleteFunc(slices.Clone(catalog["aha2_core"]), func(tool mcpTool) bool {
-			return tool.Name == "task_message" || tool.Name == "attachment_upload"
+			return tool.Name == "task_message"
 		}),
 		"aha2_channel": channelRoutingMCPTools(),
 	}

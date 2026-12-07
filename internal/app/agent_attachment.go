@@ -65,9 +65,6 @@ func (s *Service) UploadAgentAttachment(ctx context.Context, claims agentapi.Cla
 	if err != nil {
 		return domain.Attachment{}, err
 	}
-	if call.Task.ID == petTaskID {
-		return domain.Attachment{}, ErrAgentCallForbidden
-	}
 	bound, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
 	if err != nil || bound.ReadOnly {
 		return domain.Attachment{}, workspace.ErrAttachmentUploadSource

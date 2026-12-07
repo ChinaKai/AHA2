@@ -3,11 +3,14 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -313,43 +316,158 @@ func TestWorkspaceProcessMCPForPetIsScopedAndPermissionGated(t *testing.T) {
 	}
 }
 
-// The pet delivers files the way an ordinary Task does: bytes through the
-// Agent upload transport of its own Turn, then aha2_core.attachment_bind
-// attaches them to one progress message. A second bind is refused.
 func TestPetUploadsAndBindsOwnTurnAttachment(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	base := createHardwareAPITask(t, h.database)
 	pet := createPetDomainHTTPTask(t, h, base)
+	workspace, err := h.database.Workspace(h.ctx, pet.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := pet.TaskWorkspacePath
+	if root == "" {
+		root = workspace.RootPath
+	}
+	const labPath = "pet-lab/report.txt"
+	const worklogPath = "worklog/archive.bin"
+	scratchPath := ".aha2-context/" + pet.ID + "/scratch/main/note.txt"
+	for _, path := range []string{labPath, scratchPath, worklogPath} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, path)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, path), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Truncate(filepath.Join(root, worklogPath), store.MaxAttachmentBytes); err != nil {
+		t.Fatal(err)
+	}
 	turn := createCoreTurn(t, h.database, pet, "main", "batch-pet-attach")
 	token := h.issue(pet.ID, "main", turn.ID)
+	url := h.server.URL + "/api/v1/agent/core/mcp"
+	status, names, _ := coreMCPToolsList(t, url, token)
+	if status != http.StatusOK || !coreMCPNameIncluded(names, "attachment_upload") || coreMCPNameIncluded(names, "task_message") {
+		t.Fatalf("pet tools status=%d tools=%v", status, names)
+	}
+	var ids []string
+	for _, fixture := range []struct {
+		path string
+		size int64
+	}{{labPath, 1}, {scratchPath, 1}, {worklogPath, store.MaxAttachmentBytes}} {
+		item := uploadMCPFixture(t, url, token, fixture.path)
+		if item.TaskID != pet.ID || item.Name != filepath.Base(fixture.path) || item.Size != fixture.size {
+			t.Fatalf("metadata for %q: %+v", fixture.path, item)
+		}
+		ids = append(ids, item.ID)
+	}
+
 	response := agentMultipartRequest(t, h.server.URL+"/api/v1/agent/turn/attachments", token, "pet-note.txt", []byte("pet attachment body"))
 	var uploaded struct {
-		Attachment struct {
-			ID string `json:"id"`
-		} `json:"attachment"`
+		Attachment domain.Attachment `json:"attachment"`
 	}
 	decodeResponse(t, response, &uploaded)
 	if response.StatusCode != http.StatusCreated || uploaded.Attachment.ID == "" {
-		t.Fatalf("pet upload status=%d", response.StatusCode)
+		t.Fatalf("pet multipart upload status=%d", response.StatusCode)
 	}
-	url := h.server.URL + "/api/v1/agent/core/mcp"
-	status, names, _ := coreMCPToolsList(t, url, token)
-	if status != http.StatusOK || coreMCPNameIncluded(names, "attachment_upload") {
-		t.Fatalf("ordinary Task upload exposed to pet: status=%d tools=%v", status, names)
-	}
-	if call := coreMCPCallTool(t, url, token, "attachment_upload", map[string]string{"path": "pet-note.txt"}); call.Status != http.StatusForbidden {
-		t.Fatalf("ordinary Task upload accepted a pet call: %+v", call)
-	}
-	bound := coreMCPCallTool(t, url, token, "attachment_bind", map[string]any{"attachment_ids": []string{uploaded.Attachment.ID}, "message": "pet report"})
-	if bound.Status != http.StatusOK || bound.IsError || !strings.Contains(bound.Text, uploaded.Attachment.ID) {
+	ids = append(ids, uploaded.Attachment.ID)
+	bindArgs := map[string]any{"attachment_ids": ids, "message": "pet report"}
+	bound := coreMCPCallTool(t, url, token, "attachment_bind", bindArgs)
+	if bound.Status != http.StatusOK || bound.IsError {
 		t.Fatalf("pet bind=%#v", bound)
 	}
-	item, err := h.database.Attachment(h.ctx, pet.ID, uploaded.Attachment.ID)
-	if err != nil || item.MessageID == "" {
-		t.Fatalf("pet attachment not bound: %#v err=%v", item, err)
+	var messageID string
+	for _, id := range ids {
+		item, err := h.database.Attachment(h.ctx, pet.ID, id)
+		if err != nil || item.MessageID == "" || !strings.Contains(bound.Text, id) {
+			t.Fatalf("pet attachment not bound: %#v err=%v", item, err)
+		}
+		if messageID != "" && item.MessageID != messageID {
+			t.Fatalf("attachment %s is linked to a different message: %s", id, item.MessageID)
+		}
+		messageID = item.MessageID
 	}
-	if again := coreMCPCallTool(t, url, token, "attachment_bind", map[string]any{"attachment_ids": []string{uploaded.Attachment.ID}}); !refused(again) {
-		t.Fatal("pet bound the same attachment twice")
+	if again := coreMCPCallTool(t, url, token, "attachment_bind", bindArgs); !again.IsError {
+		t.Fatalf("pet duplicate bind: %+v", again)
+	}
+	response = agentRequest(t, h.server.URL+"/api/v1/tasks/"+pet.ID+"/attachments/"+ids[0], http.MethodGet, token, nil)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusOK || string(body) != "x" {
+		t.Fatalf("pet attachment download status=%d body=%q err=%v", response.StatusCode, body, err)
+	}
+
+	checkUploadError := func(t *testing.T, path, code string) {
+		t.Helper()
+		call := coreMCPCallTool(t, url, token, "attachment_upload", map[string]string{"path": path})
+		if call.Status != http.StatusOK || !call.IsError || call.Text != code {
+			t.Errorf("upload %q: %+v, want %s", path, call, code)
+		}
+	}
+	for _, path := range []string{"../report.txt", "pet-lab/../report.txt", ".git/config", ".aha2-worktrees/other/report.txt",
+		".aha2-context/" + pet.ID + "/main/task.md", ".aha2-context/" + pet.ID + "/scratch/other/note.txt"} {
+		checkUploadError(t, path, "invalid_attachment_path")
+	}
+	checkUploadError(t, "pet-lab", "attachment_source_unavailable")
+	if err := os.Truncate(filepath.Join(root, worklogPath), store.MaxAttachmentBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	checkUploadError(t, worklogPath, "invalid_attachment_size")
+	for name, link := range map[string]func(string, string) error{"symlink": os.Symlink, "hardlink": os.Link} {
+		t.Run(name, func(t *testing.T) {
+			if err := link(filepath.Join(root, labPath), filepath.Join(root, name)); err != nil {
+				if name == "symlink" && runtime.GOOS == "windows" {
+					t.Skipf("symlink creation unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			checkUploadError(t, name, "attachment_source_unavailable")
+		})
+	}
+	// Model a read-only workspace record while the Turn still has write permission.
+	raw, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.ExecContext(h.ctx, "UPDATE workspaces SET read_only=1 WHERE id=?", workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkUploadError(t, scratchPath, "attachment_source_unavailable")
+	if _, err := raw.ExecContext(h.ctx, "UPDATE workspaces SET read_only=0 WHERE id=?", workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	checkDenied := func(token string, wantList, wantCall int) {
+		t.Helper()
+		status, names, _ := coreMCPToolsList(t, url, token)
+		if status != wantList || coreMCPNameIncluded(names, "attachment_upload") {
+			t.Errorf("upload discovery status=%d want=%d tools=%v", status, wantList, names)
+		}
+		if call := coreMCPCallTool(t, url, token, "attachment_upload", map[string]string{"path": scratchPath}); call.Status != wantCall {
+			t.Errorf("upload authorization status=%d want=%d", call.Status, wantCall)
+		}
+	}
+	retireCoreTurn(t, h.database, turn)
+	checkDenied(token, http.StatusConflict, http.StatusConflict)
+	sub := createCoreTurn(t, h.database, pet, "sub", "batch-pet-sub")
+	checkDenied(h.issue(pet.ID, sub.AgentID, sub.ID), http.StatusOK, http.StatusForbidden)
+	retireCoreTurn(t, h.database, sub)
+
+	snapshot, err := h.database.RuntimeSnapshot(h.ctx, pet.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.ID = domain.NewID("snapshot")
+	snapshot.PermissionsJSON = `{"filesystem":"read-only","approval":"never"}`
+	if err := h.database.CreateRuntimeSnapshot(h.ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	pet.RuntimeConfigSnapshotID = snapshot.ID
+	readOnly := createCoreTurn(t, h.database, pet, "main", "batch-pet-read-only")
+	checkDenied(h.issue(pet.ID, readOnly.AgentID, readOnly.ID), http.StatusOK, http.StatusForbidden)
+	items, err := h.database.ListTaskAttachmentsIncludingDrafts(h.ctx, pet.ID)
+	if err != nil || len(items) != len(ids) {
+		t.Fatalf("rejected uploads changed attachment count: got %d want %d, err=%v", len(items), len(ids), err)
 	}
 }
 

@@ -18,10 +18,7 @@ import (
 func createPetDomainHTTPTask(t *testing.T, h *coreMCPHarness, base domain.Task) domain.Task {
 	t.Helper()
 	now := time.Now().UTC()
-	if err := h.database.CreateProject(h.ctx, domain.Project{ID: "project_pet", Name: "Pet", ProjectType: "system", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.database.CreateWorkspace(h.ctx, domain.Workspace{ID: "workspace_pet", ProjectID: "project_pet", Name: "Pet", Transport: "native", Locality: "local", RootPath: t.TempDir(), Health: "ready", CreatedAt: now, UpdatedAt: now}); err != nil {
+	if err := h.service.EnsurePetProject(h.ctx); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := h.database.RuntimeSnapshot(h.ctx, base.RuntimeConfigSnapshotID)

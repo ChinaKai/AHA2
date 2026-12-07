@@ -41,7 +41,7 @@ func TestAttachmentProtocolIsRequiredAcrossTasksAndChannels(t *testing.T) {
 		{name: "assistant", context: map[string]any{"endpoint": domain.ChannelEndpointAssistantDM}},
 		{name: "group", context: map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman}},
 	}
-	for _, taskID := range []string{"task-first", "task-new"} {
+	for _, taskID := range []string{"task-first", "task-new", "task_pet"} {
 		for _, backend := range []string{"codex", "claude", "agy"} {
 			for _, channel := range channels {
 				t.Run(taskID+"/"+backend+"/"+channel.name, func(t *testing.T) {
@@ -76,6 +76,7 @@ func TestAttachmentProtocolIsRequiredAcrossTasksAndChannels(t *testing.T) {
 							// The resident protocol only points at the file, so the
 							// procedure must survive in the File for every Task.
 							if !strings.Contains(resource.Content, "Upload alone does not publish") ||
+								!strings.Contains(resource.Content, "Writable Main Turns, including the pet's") ||
 								!strings.Contains(resource.Content, "aha2_core.attachment_upload") {
 								t.Fatal("attachment instructions missing from the attachment resource")
 							}
@@ -125,6 +126,18 @@ func TestAttachmentProtocolIncludesPublicationAndReceiptBoundaries(t *testing.T)
 			t.Errorf("attachment protocol is missing %q", required)
 		}
 	}
+	templates, err := engine.TemplatesForLanguage(ctx, domain.LanguageSimplified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range templates {
+		if item.ID == "resource.attachment-protocol" &&
+			strings.Contains(item.Content, "可写的 Main Turn（包括宠物）") &&
+			strings.Contains(item.Content, "aha2_core.attachment_upload") {
+			return
+		}
+	}
+	t.Fatal("Chinese attachment protocol does not document pet uploads")
 }
 
 func templateContent(t *testing.T, engine *Engine, ctx context.Context, id string) string {

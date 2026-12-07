@@ -4,7 +4,7 @@
 
 ## 上传与绑定
 
-先在当前 Task 工作区准备好文件。可写普通 Task 的 Main 在 Codex、Claude、agy 中使用同一个上传工具。
+先在当前 Task 工作区准备好文件。可写的 Main Turn（包括宠物）在 Codex、Claude、agy 中使用同一个上传工具。
 
 1. 调用 `aha2_core.attachment_upload`，传入工作区相对路径 `path`，例如 `{"path":"output/report.pdf"}`。路径用正斜杠。runner 在执行主机上流式读取 1 字节到 200 MiB 的普通文件，拒绝符号链接、硬链接、`.git` 和 `.aha2-worktrees`。`.aha2-context` 里可以上传当前 Agent 的 scratch 文件。
 2. 验证成功并读取返回的 `attachment.id`。
