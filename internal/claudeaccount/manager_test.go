@@ -19,7 +19,8 @@ import (
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
-const fixtureCredential = `{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh","expiresAt":4102444800000,"scopes":["user:inference"],"subscriptionType":"pro"}}`
+const fixtureCredential = `{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh","expiresAt":4102444800000,"scopes":["user:inference","user:profile"],"subscriptionType":"pro"}}`
+const renewedFixtureCredential = `{"claudeAiOauth":{"accessToken":"fixture-renewed-access","refreshToken":"fixture-renewed-refresh","expiresAt":4102444800001,"scopes":["user:inference","user:profile"],"subscriptionType":"pro"}}`
 
 func fixtureManager(t *testing.T) (*Manager, string, string) {
 	t.Helper()
@@ -37,10 +38,18 @@ if [ "$1" = --version ]; then echo '2.1.337 (Claude Code)'; exit; fi
 [ -z "$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_API_KEY" ]
 [ "$PWD" = "$CLAUDE_CONFIG_DIR" ]
 if [ "$*" = 'auth status --json' ]; then
+ if [ -n "${CLAUDE_FIXTURE_AUTH_TRACE:-}" ]; then
+  echo checked >> "$CLAUDE_FIXTURE_AUTH_TRACE"
+ fi
  if grep -q rejected .credentials.json; then
   echo fixture-access-rejected >&2
   exit 1
  fi
+ case "${CLAUDE_FIXTURE_AUTH_STATUS:-}" in
+  renew) printf '%s' '` + renewedFixtureCredential + `' > .credentials.json;;
+  logged-out) echo '{"loggedIn":false}'; exit 1;;
+  missing-status) echo '{"message":"fixture-private-diagnostic"}'; exit 0;;
+ esac
  printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.test","orgName":"Example","subscriptionType":"pro"}'
  exit
 fi

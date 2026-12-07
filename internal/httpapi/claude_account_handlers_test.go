@@ -38,7 +38,7 @@ func TestClaudeAccountsAPIIsOwnerOnlyAndRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	binary := filepath.Join(dir, "claude-fixture")
-	const credential = `{"claudeAiOauth":{"accessToken":"fixture-private-access","refreshToken":"fixture-private-refresh","expiresAt":4102444800000,"scopes":["user:inference"]}}`
+	const credential = `{"claudeAiOauth":{"accessToken":"fixture-private-access","refreshToken":"fixture-private-refresh","expiresAt":4102444800000,"scopes":["user:inference","user:profile"]}}`
 	script := `#!/bin/sh
 set -eu
 case "$*" in

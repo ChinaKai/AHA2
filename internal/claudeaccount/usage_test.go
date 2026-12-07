@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -106,7 +108,10 @@ func TestClaudeUsageRefreshPreservesSnapshotAndValidatesCredentials(t *testing.T
 	response.Store(http.StatusTooManyRequests)
 	read("ready", "额度查询过于频繁", account)
 	response.Store(http.StatusUnauthorized)
-	read("invalid", "请重新登录或导入", account)
+	read("ready", "Claude 拒绝了当前 access token", account)
+	if err := m.Select(ctx, account.ID); err != nil {
+		t.Fatal("401 blocked account selection")
+	}
 	response.Store(http.StatusOK)
 	updated, err := m.Refresh(ctx, account.ID)
 	if err != nil || updated.Status != "ready" || updated.UsageError != "" || updated.Usage == nil || updated.Usage.FiveHour.RemainingPercent != 10 {
@@ -117,9 +122,156 @@ func TestClaudeUsageRefreshPreservesSnapshotAndValidatesCredentials(t *testing.T
 	if err := m.secrets.PutClaudeCredential(account.CredentialRef, strings.Replace(fixtureCredential, "4102444800000", "1", 1)); err != nil {
 		t.Fatal(err)
 	}
-	read("invalid", "请重新登录或导入", updated)
-	if requests.Load() != 3 {
-		t.Fatalf("got %d upstream requests, wanted 3", requests.Load())
+	read("ready", "下次运行 Task 时 Claude CLI 会尝试自动续期", updated)
+	if err := m.Select(ctx, account.ID); err != nil {
+		t.Fatal("expired access token blocked account selection")
+	}
+	if requests.Load() != 4 {
+		t.Fatalf("got %d upstream requests, wanted 4", requests.Load())
+	}
+}
+
+type timedOutClaudeAuthRunner struct{ workspace.Runner }
+
+func (r timedOutClaudeAuthRunner) Run(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	if len(command.Args) > 0 && command.Args[0] == "auth" {
+		return workspace.Result{Stdout: `{"loggedIn":false}`, Stderr: fixtureCredential}, context.DeadlineExceeded
+	}
+	return r.Runner.Run(ctx, command, onLine)
+}
+
+func TestClaudeUsageRefreshCredentialRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, cliStatus         string
+		expired, noRefresh      bool
+		timeout, renews         bool
+		checks, requests        int32
+		wantStatus, wantMessage string
+	}{
+		{name: "renew expired token", cliStatus: "renew", expired: true, renews: true, checks: 1, requests: 1, wantStatus: "ready"},
+		{name: "renew rejected token", cliStatus: "renew", renews: true, checks: 1, requests: 2, wantStatus: "ready"},
+		{name: "CLI confirms logout", cliStatus: "logged-out", expired: true, checks: 1, wantStatus: "invalid", wantMessage: "请重新登录或导入"},
+		{name: "CLI omits login status", cliStatus: "missing-status", expired: true, checks: 1, wantStatus: "ready", wantMessage: "暂时无法校验"},
+		{name: "CLI times out", expired: true, timeout: true, wantStatus: "ready", wantMessage: "暂时无法校验"},
+		{name: "expired without refresh token", expired: true, noRefresh: true, wantStatus: "invalid", wantMessage: "请重新登录或导入"},
+		{name: "rejected without refresh token", noRefresh: true, requests: 1, wantStatus: "invalid", wantMessage: "请重新登录或导入"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, tmp, _ := fixtureManager(t)
+			ctx := t.Context()
+			previous, err := m.ImportJSON(ctx, fixtureCredential, "")
+			if err != nil || previous.Usage == nil {
+				t.Fatalf("could not seed quota: %v", err)
+			}
+			raw := fixtureCredential
+			if tc.expired {
+				raw = strings.Replace(raw, "4102444800000", "1", 1)
+			}
+			if tc.noRefresh {
+				raw = strings.Replace(raw, `"refreshToken":"fixture-refresh",`, "", 1)
+			}
+			if err := m.secrets.PutClaudeCredential(previous.CredentialRef, raw); err != nil {
+				t.Fatal(err)
+			}
+			trace := filepath.Join(t.TempDir(), "auth-checks")
+			t.Setenv("CLAUDE_FIXTURE_AUTH_TRACE", trace)
+			t.Setenv("CLAUDE_FIXTURE_AUTH_STATUS", tc.cliStatus)
+			if tc.timeout {
+				m.runner = timedOutClaudeAuthRunner{m.runner}
+			}
+			var requests atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				switch r.Header.Get("Authorization") {
+				case "Bearer fixture-renewed-access":
+					_, _ = io.WriteString(w, `{"five_hour":{"utilization":42}}`)
+				case "Bearer fixture-access":
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, fixtureCredential)
+				default:
+					t.Error("unexpected usage credential")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer upstream.Close()
+			m.usageEndpoint = upstream.URL
+			got, err := m.Refresh(ctx, previous.ID)
+			if err != nil || got.Status != tc.wantStatus || !strings.Contains(got.UsageError, tc.wantMessage) || strings.Contains(got.UsageError, "fixture") {
+				t.Fatalf("refresh had status %q and usage error %q, error %v", got.Status, got.UsageError, err)
+			}
+			if got := requests.Load(); got != tc.requests {
+				t.Fatalf("got %d usage requests, want %d", got, tc.requests)
+			}
+			checks, err := os.ReadFile(trace)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if got := int32(strings.Count(string(checks), "checked")); got != tc.checks {
+				t.Fatalf("got %d CLI auth status checks, want %d", got, tc.checks)
+			}
+			stored, ok := m.secrets.ClaudeCredential(previous.CredentialRef)
+			if tc.renews {
+				if !ok || stored != renewedFixtureCredential || got.UsageError != "" || got.Usage == nil ||
+					got.Usage.FiveHour == nil || got.Usage.FiveHour.RemainingPercent != 58 || got.UsageUpdatedAt == previous.UsageUpdatedAt {
+					t.Fatal("renewal did not persist both rotated credentials and refreshed quota")
+				}
+			} else if !ok || stored != raw || !reflect.DeepEqual(got.Usage, previous.Usage) || got.UsageUpdatedAt != previous.UsageUpdatedAt {
+				t.Fatal("failed usage refresh changed the credentials or the previous snapshot")
+			}
+			if err := m.Select(ctx, previous.ID); (err == nil) != (tc.wantStatus == "ready") {
+				t.Fatalf("account selection did not match status %q: %v", tc.wantStatus, err)
+			}
+			requireCleanProfiles(t, tmp)
+		})
+	}
+}
+
+func TestClaudeUsageBestEffortImportAndScope(t *testing.T) {
+	m, _, _ := fixtureManager(t)
+	ctx := t.Context()
+	previous, err := m.ImportJSON(ctx, fixtureCredential, "")
+	if err != nil || previous.Usage == nil {
+		t.Fatalf("could not seed quota: %v", err)
+	}
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer upstream.Close()
+	m.usageEndpoint = upstream.URL
+	trace := filepath.Join(t.TempDir(), "auth-checks")
+	t.Setenv("CLAUDE_FIXTURE_AUTH_TRACE", trace)
+	assertRetained := func(account domain.ClaudeAccount, message string) {
+		t.Helper()
+		if account.ID != previous.ID || account.Status != "ready" || !strings.Contains(account.UsageError, message) ||
+			!reflect.DeepEqual(account.Usage, previous.Usage) || account.UsageUpdatedAt != previous.UsageUpdatedAt {
+			t.Fatalf("account did not retain ready state and quota: %+v", account)
+		}
+	}
+	expired := strings.Replace(fixtureCredential, "4102444800000", "1", 1)
+	account, err := m.ImportJSON(ctx, expired, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetained(account, "下次运行 Task 时 Claude CLI 会尝试自动续期")
+	restricted := strings.NewReplacer(`"refreshToken":"fixture-refresh",`, "", `,"user:profile"`, "").Replace(fixtureCredential)
+	account, err = m.ImportJSON(ctx, restricted, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetained(account, "缺少 user:profile 权限")
+	account, err = m.Refresh(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetained(account, "缺少 user:profile 权限")
+	if err := m.Select(ctx, account.ID); err != nil {
+		t.Fatal("scope restriction blocked account selection")
+	}
+	checks, err := os.ReadFile(trace)
+	if err != nil || string(checks) != "checked\nchecked\n" || requests.Load() != 0 {
+		t.Fatal("expected one CLI validation per import and no upstream usage requests")
 	}
 }
 
@@ -209,7 +361,11 @@ func TestClaudeUsageSharedProxyAndFallbackVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.usageEndpoint = "http://usage.example.test/api/oauth/usage"
-	if _, err := m.queryUsage(t.Context(), fixtureCredential); err == nil || !strings.Contains(err.Error(), "HTTP 302") || redirected.Load() {
+	credential, err := parseCredential(fixtureCredential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.queryUsage(t.Context(), credential); err == nil || !strings.Contains(err.Error(), "HTTP 302") || redirected.Load() {
 		t.Fatalf("configured proxy or redirect restriction failed: %v", err)
 	}
 }

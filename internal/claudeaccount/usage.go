@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,9 +26,13 @@ const (
 )
 
 var (
-	errUsageCredential = errors.New("凭据已过期或无效，请重新登录或导入")
-	errUsageResponse   = errors.New("Claude 返回的额度数据无效或暂不可用")
-	claudeVersion      = regexp.MustCompile(`^([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})\s+\(Claude Code\)$`)
+	errUsageCredential    = errors.New("凭据已过期或无效，请重新登录或导入")
+	errUsageAccessExpired = errors.New("access token 已过期，暂无法查询额度。下次运行 Task 时 Claude CLI 会尝试自动续期")
+	errUsageUnauthorized  = errors.New("Claude 拒绝了当前 access token，暂无法查询额度。下次运行 Task 时 Claude CLI 会尝试自动续期")
+	errUsageScope         = errors.New("当前 Claude 凭据缺少 user:profile 权限，暂不支持额度查询")
+	errUsageCheck         = errors.New("暂时无法校验 Claude 凭据，请稍后重试")
+	errUsageResponse      = errors.New("Claude 返回的额度数据无效或暂不可用")
+	claudeVersion         = regexp.MustCompile(`^([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})\s+\(Claude Code\)$`)
 )
 
 func (m *Manager) Refresh(ctx context.Context, id string) (domain.ClaudeAccount, error) {
@@ -46,21 +51,13 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 	if err != nil {
 		return item, err
 	}
-	usage, err := m.queryUsage(ctx, raw)
+	usage, status, err := m.usageForCredential(ctx, item, raw, validateStatus)
 	if ctx.Err() != nil {
 		return item, ctx.Err()
 	}
-	var usageError, status string
+	var usageError string
 	if err != nil {
 		usageError = err.Error()
-	}
-	if validateStatus {
-		switch {
-		case err == nil:
-			status = "ready"
-		case errors.Is(err, errUsageCredential):
-			status = "invalid"
-		}
 	}
 	if err := m.store.UpdateClaudeAccountUsage(ctx, id, usage, usageError, status, time.Now().UTC()); err != nil {
 		return item, ErrStorage
@@ -72,10 +69,59 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 	return item, nil
 }
 
-func (m *Manager) queryUsage(ctx context.Context, raw string) (*domain.ClaudeAccountUsage, error) {
+func (m *Manager) usageForCredential(ctx context.Context, item domain.ClaudeAccount, raw string, validateStatus bool) (*domain.ClaudeAccountUsage, string, error) {
 	credential, err := parseCredential(raw)
-	if err != nil || credential.ExpiresAt <= time.Now().UnixMilli() {
-		return nil, errUsageCredential
+	if err != nil {
+		return nil, "", errUsageCredential
+	}
+	usage, err := m.queryUsage(ctx, credential)
+	switch {
+	case err == errUsageAccessExpired || err == errUsageUnauthorized:
+		if !validateStatus {
+			if credential.RefreshToken == "" {
+				err = errUsageCredential
+			}
+			return nil, "", err
+		}
+		if credential.RefreshToken == "" {
+			return nil, "invalid", errUsageCredential
+		}
+		return m.retryUsageAfterCredentialCheck(ctx, item, raw)
+	case validateStatus && (err == nil || err == errUsageScope):
+		return usage, "ready", err
+	default:
+		return usage, "", err
+	}
+}
+
+func (m *Manager) retryUsageAfterCredentialCheck(ctx context.Context, item domain.ClaudeAccount, raw string) (*domain.ClaudeAccountUsage, string, error) {
+	verified, err := m.recheckCredential(ctx, raw)
+	if errors.Is(err, errClaudeLoggedOut) {
+		return nil, "invalid", errUsageCredential
+	}
+	if err != nil {
+		return nil, "", errUsageCheck
+	}
+	credential, err := parseCredential(verified)
+	if err != nil {
+		return nil, "", errUsageCheck
+	}
+	if credential.ExpiresAt <= time.Now().UnixMilli() {
+		return nil, "ready", errUsageAccessExpired
+	}
+	if verified != raw && m.secrets.PutClaudeCredential(item.CredentialRef, verified) != nil {
+		return nil, "", errors.New("无法保存续期后的 Claude 凭据，请稍后重试")
+	}
+	usage, err := m.queryUsage(ctx, credential)
+	return usage, "ready", err
+}
+
+func (m *Manager) queryUsage(ctx context.Context, credential oauthCredential) (*domain.ClaudeAccountUsage, error) {
+	if len(credential.Scopes) > 0 && !slices.Contains(credential.Scopes, "user:profile") {
+		return nil, errUsageScope
+	}
+	if credential.ExpiresAt <= time.Now().UnixMilli() {
+		return nil, errUsageAccessExpired
 	}
 	ctx, cancel := context.WithTimeout(ctx, usageTimeout)
 	defer cancel()
@@ -101,7 +147,7 @@ func (m *Manager) queryUsage(ctx context.Context, raw string) (*domain.ClaudeAcc
 	case http.StatusOK:
 		return decodeUsage(resp.Body)
 	case http.StatusUnauthorized:
-		return nil, errUsageCredential
+		return nil, errUsageUnauthorized
 	case http.StatusTooManyRequests:
 		return nil, usageRateLimitError(resp.Header.Get("Retry-After"), time.Now())
 	default:

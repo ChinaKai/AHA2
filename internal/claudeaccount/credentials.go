@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/mail"
 	"os"
@@ -24,6 +25,7 @@ var (
 	ErrLocalUnavailable  = errors.New("the AHA server user's Claude Code credentials file is unavailable")
 	ErrProxy             = errors.New("could not apply the AHA proxy to Claude login")
 	ErrCleanup           = errors.New("could not remove the temporary Claude login profile")
+	errClaudeLoggedOut   = fmt.Errorf("%w: Claude Code is logged out", ErrInvalidCredential)
 )
 
 type oauthCredential struct {
@@ -36,7 +38,7 @@ type oauthCredential struct {
 }
 
 type authStatus struct {
-	LoggedIn         bool   `json:"loggedIn"`
+	LoggedIn         *bool  `json:"loggedIn"`
 	AuthMethod       string `json:"authMethod"`
 	Email            string `json:"email"`
 	OrgName          string `json:"orgName"`
@@ -52,14 +54,18 @@ func parseCredential(raw string) (oauthCredential, error) {
 	}
 	item := payload.OAuth
 	for _, value := range []string{item.AccessToken, item.RefreshToken} {
-		if value == "" || len(value) > 8192 || strings.ContainsAny(value, " \t\r\n\x00") {
+		if len(value) > 8192 || strings.ContainsAny(value, " \t\r\n\x00") {
 			return oauthCredential{}, ErrInvalidCredential
 		}
 	}
-	if item.ExpiresAt <= 0 {
+	if item.AccessToken == "" || item.ExpiresAt <= 0 {
 		return oauthCredential{}, ErrInvalidCredential
 	}
 	return item, nil
+}
+
+func (item oauthCredential) containsToken(value string) bool {
+	return strings.Contains(value, item.AccessToken) || (item.RefreshToken != "" && strings.Contains(value, item.RefreshToken))
 }
 
 func readCredential(path string) (string, error) {
@@ -135,15 +141,14 @@ func (m *Manager) verifyProfile(ctx context.Context, binary, dir string, env map
 	}
 	for _, value := range []*string{&status.Email, &status.OrgName, &status.SubscriptionType} {
 		*value = strings.TrimSpace(*value)
-		if !validLabel(*value) || strings.Contains(*value, oauth.AccessToken) || strings.Contains(*value, oauth.RefreshToken) {
+		if !validLabel(*value) || oauth.containsToken(*value) {
 			*value = ""
 		}
 	}
 	if address, err := mail.ParseAddress(status.Email); err != nil || address.Address != status.Email {
 		status.Email = ""
 	}
-	if status.SubscriptionType == "" && validLabel(oauth.SubscriptionType) &&
-		!strings.Contains(oauth.SubscriptionType, oauth.AccessToken) && !strings.Contains(oauth.SubscriptionType, oauth.RefreshToken) {
+	if status.SubscriptionType == "" && validLabel(oauth.SubscriptionType) && !oauth.containsToken(oauth.SubscriptionType) {
 		status.SubscriptionType = oauth.SubscriptionType
 	}
 	return status, string(encoded), nil
@@ -155,8 +160,14 @@ func (m *Manager) verifyStatus(ctx context.Context, binary, dir string, env map[
 		Timeout: 20 * time.Second, OutputLimit: 32 << 10, KillTree: true,
 	}, nil)
 	var status authStatus
-	if err != nil || result.ExitCode != 0 || json.Unmarshal([]byte(result.Stdout), &status) != nil ||
-		!status.LoggedIn || (status.AuthMethod != "" && status.AuthMethod != "claude.ai") {
+	if err != nil || ctx.Err() != nil || json.Unmarshal([]byte(result.Stdout), &status) != nil || status.LoggedIn == nil {
+		return authStatus{}, ErrInvalidCredential
+	}
+	// Claude can exit nonzero when it explicitly reports a logged-out account.
+	if !*status.LoggedIn {
+		return authStatus{}, errClaudeLoggedOut
+	}
+	if result.ExitCode != 0 || (status.AuthMethod != "" && status.AuthMethod != "claude.ai") {
 		return authStatus{}, ErrInvalidCredential
 	}
 	return status, nil
@@ -233,6 +244,26 @@ func (m *Manager) checkCredential(ctx context.Context, binary, dir, raw string, 
 		return authStatus{}, "", err
 	}
 	return m.verifyProfile(ctx, binary, dir, env)
+}
+
+func (m *Manager) recheckCredential(ctx context.Context, raw string) (verified string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	binary, err := workspace.ResolveNativeClaude(ctx, m.runner, m.binary, "")
+	if err != nil {
+		return "", err
+	}
+	dir, err := m.newProfile(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if os.RemoveAll(dir) != nil {
+			err = errors.Join(err, ErrCleanup)
+		}
+	}()
+	_, verified, err = m.checkCredential(ctx, binary, dir, raw, nil)
+	return verified, err
 }
 
 func (m *Manager) save(ctx context.Context, status authStatus, raw, label string) (domain.ClaudeAccount, error) {
@@ -314,6 +345,9 @@ func (m *Manager) findImportAccount(ctx context.Context, email, raw string) (dom
 	incoming, err := parseCredential(raw)
 	if err != nil {
 		return domain.ClaudeAccount{}, err
+	}
+	if incoming.RefreshToken == "" {
+		return domain.ClaudeAccount{}, sql.ErrNoRows
 	}
 	items, err := m.store.ListClaudeAccounts(ctx)
 	if err != nil {
