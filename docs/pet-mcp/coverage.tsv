@@ -59,7 +59,7 @@ GET /api/v1/agent/desktop/observation	httpapi	internal/httpapi/desktop_handlers.
 GET /api/v1/agent/hardware	httpapi	internal/httpapi/server.go	agentHardware	agent_turn	v2:96a8f4466252	aha2_hardware.hardware_list	Agent token of a live Turn; hardware bound to this Task; channel Turns excluded; writes need Main, a writable snapshot and a read-write resource; pet: view permission for reads, Task-management permission for writes	stored credentials are used server-side and never accepted or returned; terminal history masks the stored credential; SSH host-key trust and ADB pairing remain separate owner flows	internal/httpapi/agent_pet_domains_test.go:TestPetHardwareMCPExecUsesBoundResourceAndLivePermissions; internal/httpapi/agent_hardware_mcp_test.go:TestAgentHardwareMCPListOnlyExposesBoundNonSensitiveFields	direct
 GET /api/v1/agent/hardware/{hardware}/terminal	httpapi	internal/httpapi/server.go	agentHardwareTerminal	agent_turn	v2:b623a23b82b7	aha2_hardware.hardware_terminal_read	Agent token of a live Turn; hardware bound to this Task; channel Turns excluded; writes need Main, a writable snapshot and a read-write resource; pet: view permission for reads, Task-management permission for writes	stored credentials are used server-side and never accepted or returned; terminal history masks the stored credential; SSH host-key trust and ADB pairing remain separate owner flows	internal/httpapi/hardware_login_security_test.go:TestRetainedCredentialFragmentsStayMaskedAcrossPagedHistorySurfaces; internal/httpapi/hardware_login_security_test.go:TestStoredLoginEchoCannotReachHistoryHTTPMCPOrWebSocket; internal/httpapi/agent_hardware_mcp_test.go:TestAgentHardwareMCPTerminalReadPagingAndCaps	direct
 GET /api/v1/agent/knowledge	httpapi	internal/httpapi/server.go	agentKnowledge	agent_turn	v2:9293e9a485e5	pending	pending	pending	pending	pending
-GET /api/v1/agent/knowledge/guide	httpapi	internal/httpapi/server.go	agentKnowledgeGuide	agent_turn	v2:7be5d6806073	pending	pending	pending	pending	pending
+GET /api/v1/agent/knowledge/guide	httpapi	internal/httpapi/server.go	agentKnowledgeGuide	agent_turn	v2:02212a3e22fa	pending	pending	pending	pending	pending
 GET /api/v1/agent/knowledge/{knowledge}	httpapi	internal/httpapi/server.go	agentKnowledgeEntry	agent_turn	v2:b4d5da2b16ad	pending	pending	pending	pending	pending
 GET /api/v1/agent/mail/accounts	httpapi	internal/httpapi/server.go	agentMailAccounts	agent_turn	v2:1d5f7069d86b	pending	pending	pending	pending	pending
 GET /api/v1/agent/mail/messages/{id}	httpapi	internal/httpapi/server.go	agentMailMessageStatus	agent_turn	v2:ccf32853382f	pending	pending	pending	pending	pending
@@ -109,16 +109,18 @@ GET /api/v1/hardware-resources	httpapi	internal/httpapi/server.go	listHardwareRe
 GET /api/v1/hardware-resources/{id}	httpapi	internal/httpapi/server.go	getHardwareResource	owner_session	v2:11b289315dd4	pending	pending	pending	pending	pending
 GET /api/v1/hardware/serial-ports	httpapi	internal/httpapi/server.go	hardwareSerialPorts	owner_session	v2:6ed2cbf78294	pending	pending	pending	pending	pending
 GET /api/v1/knowledge	httpapi	internal/httpapi/server.go	listKnowledge	owner_session	v2:b684a0a76902	pending	pending	pending	pending	pending
-GET /api/v1/knowledge-vault/doc/{id}	httpapi	internal/httpapi/server.go	knowledgeVaultDocument	owner_session	v2:e82e2c0e1f9d	pending	pending	pending	pending	pending
+GET /api/v1/knowledge-vault/doc/{id}	httpapi	internal/httpapi/server.go	knowledgeVaultDocument	owner_session	v2:8095a34897af	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/doc/{id}/diff	httpapi	internal/httpapi/server.go	knowledgeVaultDocumentDiff	owner_session	v2:2832ab11a425	pending	pending	pending	pending	pending
+GET /api/v1/knowledge-vault/documents/{id}	httpapi	internal/httpapi/server.go	knowledgeVaultDocument	owner_session	v2:8095a34897af	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/file	httpapi	internal/httpapi/server.go	knowledgeVaultFile	owner_session	v2:eaa1c5e9de4b	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/file/download	httpapi	internal/httpapi/server.go	knowledgeVaultFileDownload	owner_session	v2:482945529e43	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/files	httpapi	internal/httpapi/server.go	knowledgeVaultFiles	owner_session	v2:ce0ef52a05e7	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/git/status	httpapi	internal/httpapi/server.go	knowledgeVaultGitStatus	owner_session	v2:6bed9a49a17e	pending	pending	pending	pending	pending
+GET /api/v1/knowledge-vault/health	httpapi	internal/httpapi/server.go	knowledgeVaultHealth	owner_session	v2:1a7e65698735	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/inbox	httpapi	internal/httpapi/server.go	knowledgeVaultInbox	owner_session	v2:a50423c9ddde	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/libraries	httpapi	internal/httpapi/server.go	knowledgeVaultLibraries	owner_session	v2:cea7106ebc4f	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/open-info	httpapi	internal/httpapi/server.go	knowledgeVaultOpenInfo	owner_session	v2:faa7364722aa	pending	pending	pending	pending	pending
-GET /api/v1/knowledge-vault/recent	httpapi	internal/httpapi/server.go	knowledgeVaultRecent	owner_session	v2:17dd720a873f	pending	pending	pending	pending	pending
+GET /api/v1/knowledge-vault/recent	httpapi	internal/httpapi/server.go	knowledgeVaultRecent	owner_session	v2:95fe884f10fa	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/search	httpapi	internal/httpapi/server.go	knowledgeVaultSearch	owner_session	v2:6ed7dbbc1497	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/skills	httpapi	internal/httpapi/server.go	knowledgeVaultSkills	owner_session	v2:371b67b1156c	pending	pending	pending	pending	pending
 GET /api/v1/knowledge-vault/skills/{key}/manifest	httpapi	internal/httpapi/server.go	knowledgeVaultSkillManifest	owner_session	v2:0c6487877656	pending	pending	pending	pending	pending
@@ -224,7 +226,7 @@ PATCH /api/v1/channel-plugins/{id}	httpapi	internal/httpapi/server.go	updateChan
 PATCH /api/v1/pet/watches/{task}	httpapi	internal/httpapi/server.go	updatePetWatch	owner_session	v2:54c4e13fcae4	pending	pending	pending	pending	pending
 PATCH /api/v1/settings/proxy/profiles/{id}	httpapi	internal/httpapi/server.go	patchProxyProfile	owner_session	v2:60b9dbb06cbc	pending	pending	pending	pending	pending
 PATCH /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	updateTaskTitle	owner_session	v2:ffd385a2b1fa	pending	pending	pending	pending	pending
-PATCH /api/v1/tasks/{id}/agents/{agent}	httpapi	internal/httpapi/server.go	updateAgentConfig	owner_session	v2:3ecadc63c305	pending	pending	pending	pending	pending
+PATCH /api/v1/tasks/{id}/agents/{agent}	httpapi	internal/httpapi/server.go	updateAgentConfig	owner_session	v2:64b57cd07bda	pending	pending	pending	pending	pending
 PATCH /api/v1/tasks/{id}/collaboration	httpapi	internal/httpapi/server.go	updateTaskCollaboration	owner_session	v2:bd2899e8802d	pending	pending	pending	pending	pending
 PATCH /v1/devices/self	centersync	internal/centersync/service.go	inline	device_token	v2:1ccff53acfe8	none	device token (or one-time bootstrap code) of the separate aha-sync center service	device-to-center sync protocol served by cmd/aha-sync, not the owner Web listener; owner sync management is the httpapi settings/sync rows	internal/centersync/service_test.go:TestDeviceRenameKeepsCenterGeneratedID	transport_na
 POST /api/channel-runtime/v1/commands/{id}/attachment	httpapi	internal/httpapi/server.go	channelRuntimeUploadMedia	channel_runtime	v2:2e08ab27837f	pending	pending	pending	pending	pending
@@ -404,7 +406,7 @@ POST /api/v1/system/data/conversation/preview	httpapi	internal/httpapi/server.go
 POST /api/v1/system/data/conversation/purge	httpapi	internal/httpapi/server.go	purgeConversation	owner_session	v2:ff9d3556bf96	pending	pending	pending	pending	pending
 POST /api/v1/system/data/hardware-io/preview	httpapi	internal/httpapi/server.go	previewHardwareIOPurge	owner_session	v2:e76596d17ca3	pending	pending	pending	pending	pending
 POST /api/v1/system/data/hardware-io/purge	httpapi	internal/httpapi/server.go	purgeHardwareIO	owner_session	v2:fa759d454ce1	pending	pending	pending	pending	pending
-POST /api/v1/tasks	httpapi	internal/httpapi/server.go	createTask	owner_session	v2:d42d01c1b40b	pending	pending	pending	pending	pending
+POST /api/v1/tasks	httpapi	internal/httpapi/server.go	createTask	owner_session	v2:9b8a03bd9d11	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/messages	httpapi	internal/httpapi/server.go	submitAgentMessage	owner_session	v2:d063035c2f26	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/compact	httpapi	internal/httpapi/server.go	compactAgentSession	owner_session	v2:bcd9debb54db	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/reset	httpapi	internal/httpapi/server.go	resetAgentSession	owner_session	v2:f71c034cdbd0	pending	pending	pending	pending	pending
@@ -427,7 +429,7 @@ POST /api/v1/tasks/{id}/messages	httpapi	internal/httpapi/server.go	submitMessag
 POST /api/v1/tasks/{id}/permission-requests/{request}/resolve	httpapi	internal/httpapi/server.go	resolveTaskPermissionRequest	owner_session	v2:0e45ed7270fd	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/reopen	httpapi	internal/httpapi/server.go	reopenTask	owner_session	v2:8f44b90a6867	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/start	httpapi	internal/httpapi/server.go	startTask	owner_session	v2:5026758a13b6	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverTask	owner_session	v2:501cfb8cacf9	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverTask	owner_session	v2:0f2067138f3b	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:b5f6ba324a53	pending	pending	pending	pending	pending
 POST /api/v1/turns/{id}/interrupt	httpapi	internal/httpapi/server.go	interruptTurn	owner_session	v2:b3de00331c1d	pending	pending	pending	pending	pending
 POST /api/v1/workspaces	httpapi	internal/httpapi/server.go	createWorkspace	owner_session	v2:649b79cd1a3f	pending	pending	pending	pending	pending

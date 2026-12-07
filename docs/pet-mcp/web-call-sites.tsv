@@ -85,6 +85,7 @@ web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/doc/${encodeURIComponent(i
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/file/download?path=${encodeURIComponent(path)}	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/file?path=${encodeURIComponent(path)}	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/files${query}	1
+web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/health	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/inbox?${query}	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/libraries	1
 web/src/api.ts	GET/see-source	/api/v1/knowledge-vault/open-info	1
