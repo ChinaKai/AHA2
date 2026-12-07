@@ -277,6 +277,10 @@ func (r *Reader) Libraries(ctx context.Context) LibraryList {
 		return result
 	}
 	counts := map[string]int{}
+	archiveProjects := map[string]bool{}
+	for id := range r.manifest.Archives {
+		archiveProjects[id] = true
+	}
 	rootIDs := map[string]string{}
 	rootCounts := map[string]int{}
 	orphans := 0
@@ -288,6 +292,9 @@ func (r *Reader) Libraries(ctx context.Context) LibraryList {
 			case "project":
 				rootIDs["project:"+entry.ProjectID] = entry.ID
 			}
+		}
+		if entry.Scope == "archive" && entry.ProjectID != "" {
+			archiveProjects[entry.ProjectID] = true
 		}
 		if isInboxPath(entry.Path) || isReservedVaultPath(entry.Path) {
 			continue
@@ -312,7 +319,7 @@ func (r *Reader) Libraries(ctx context.Context) LibraryList {
 		result.Projects[index].RootID = rootIDs[result.Projects[index].ID]
 		result.Libraries = append(result.Libraries, result.Projects[index])
 	}
-	result.Archived = r.manifestArchives()
+	result.Archived = r.archiveLibraries(archiveProjects)
 	for index := range result.Archived {
 		result.Archived[index].Count = counts[result.Archived[index].ID]
 		result.Libraries = append(result.Libraries, result.Archived[index])
@@ -363,9 +370,9 @@ func (r *Reader) manifestProjects() []Library {
 	return result
 }
 
-func (r *Reader) manifestArchives() []Library {
-	ids := make([]string, 0, len(r.manifest.Archives))
-	for id := range r.manifest.Archives {
+func (r *Reader) archiveLibraries(projects map[string]bool) []Library {
+	ids := make([]string, 0, len(projects))
+	for id := range projects {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(left, right int) bool {
@@ -402,7 +409,10 @@ func (r *Reader) archiveName(id string) string {
 	if slug := strings.TrimSpace(r.manifest.Archives[id]); slug != "" {
 		return slug
 	}
-	return id
+	if id == "" {
+		return "归档知识"
+	}
+	return r.projectName(id)
 }
 
 func (r *Reader) obsidianRegistered() bool {

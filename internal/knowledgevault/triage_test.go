@@ -26,7 +26,7 @@ func TestTriageDocumentVerifyPreservesFrontmatterAndBody(t *testing.T) {
 	manager, cfg, ctx := newWriteTestManager(t)
 	manager.SetRuntimeWrite(false)
 	const relative = "global/general/review.md"
-	const content = "---\r\nid: review\r\nstatus: &old wrong\r\nprevious_status: *old\r\nupdated: 2020-01-01\r\nrevision: 7\r\ncustom: {items: [one, two], enabled: false}\r\ntags: []\r\n---\r\n\r\n# Keep heading\r\n\r\n  Trailing whitespace \r\n"
+	const content = "---\r\nid: review\r\nstatus: &old wrong\r\nprevious_status: *old\r\nupdated: 2020-01-01\r\nrevision: 7\r\ncustom: {items: [one, two], enabled: false}\r\nlayout:\r\n  options:\r\n    enabled: false\r\ntags: []\r\n---\r\n\r\n# Keep heading\r\n\r\n  Trailing whitespace \r\n"
 	writeVaultTestFile(t, cfg.VaultPath, relative, content)
 	if _, err := manager.Rebuild(ctx); err != nil {
 		t.Fatal(err)
@@ -42,7 +42,8 @@ func TestTriageDocumentVerifyPreservesFrontmatterAndBody(t *testing.T) {
 	originalDoc, updatedDoc := ParseDocument(content), ParseDocument(updated)
 	if updatedDoc.Body != originalDoc.Body || updatedDoc.Frontmatter.Revision != 7 ||
 		updatedDoc.Frontmatter.Extra["previous_status"] != "wrong" ||
-		!strings.Contains(updated, "custom: {items: [one, two], enabled: false}") || !strings.Contains(updated, "tags: []") {
+		!strings.Contains(updated, "custom: {items: [one, two], enabled: false}") ||
+		!strings.Contains(updated, "layout:\r\n  options:\r\n    enabled: false\r\n") || !strings.Contains(updated, "tags: []") {
 		t.Fatalf("verify changed unrelated content: %q", updated)
 	}
 	if entry := triageTestEntry(t, ctx, manager, "review"); entry.Status != StatusVerified ||
@@ -59,9 +60,9 @@ func TestTriageDocumentVerifyPreservesFrontmatterAndBody(t *testing.T) {
 
 func TestTriageDocumentArchiveKeepsBothFilesAndRefreshesInbox(t *testing.T) {
 	manager, cfg, ctx := newWriteTestManager(t)
-	const relative = "projects/demo/inbox/review.md"
+	const relative = "projects/demo-project/inbox/review.md"
 	const occupied = "archive/" + relative
-	const archived = "archive/projects/demo/inbox/review-2.md"
+	const archived = "archive/projects/demo-project/inbox/review-2.md"
 	const raw = "---\nid: archive-review\nstatus: stale\n---\n\n# Preserve this document\n"
 	baseline := 0
 	if err := manager.WithReader(func(reader *Reader) error {
@@ -120,12 +121,106 @@ func TestTriageDocumentArchiveKeepsBothFilesAndRefreshesInbox(t *testing.T) {
 		t.Fatal("archive did not preserve both files")
 	}
 	entry := triageTestEntry(t, ctx, manager, "archive-review")
-	if !entry.Archive || entry.Path != archived || entry.Scope != "archive" {
+	if !entry.Archive || entry.Path != archived || entry.Scope != "archive" || entry.ProjectID != "project-demo" {
 		t.Fatalf("wrong archive index entry: %+v", entry)
 	}
 	assertInbox(false)
 	if _, err := manager.TriageDocument(ctx, "archive-review", relative, TriageArchive); errorCode(err) != WriteErrorNotFound {
 		t.Fatalf("old preview archive retry = %v", err)
+	}
+}
+
+func TestTriageDocumentArchivesKeepBindingsAcrossRebuilds(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultConfig(t.TempDir())
+	manager, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	if _, err := manager.Initialize(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	const projectID = "project-demo"
+	const projectDir = "projects/demo-project"
+	writeVaultTestFile(t, cfg.VaultPath, "global/index.md", "---\nscope: global\ntitle: Global\n---\n"+indexBlockStart+"\n"+indexBlockEnd+"\n")
+	writeVaultTestFile(t, cfg.VaultPath, projectDir+"/index.md", "---\nproject_id: project-demo\nscope: project\ntitle: Demo Project\n---\n"+indexBlockStart+"\n"+indexBlockEnd+"\n")
+	documents := []struct {
+		id, relative, scope, project string
+	}{
+		{"selected-project-inbox", projectDir + "/inbox/idea.md", "", projectID},
+		{"selected-project-guide", projectDir + "/guides/review.md", "project", projectID},
+		{"selected-global", "global/general/review.md", "global", ""},
+	}
+	for _, doc := range documents {
+		raw := "---\nid: " + doc.id + "\nstatus: stale\nscope: " + doc.scope + "\n---\n# " + doc.id + "\n"
+		writeVaultTestFile(t, cfg.VaultPath, doc.relative, raw)
+	}
+	rebuild := func() {
+		t.Helper()
+		report, err := manager.Rebuild(ctx)
+		if err != nil || len(report.Warnings) != 0 {
+			t.Fatalf("rebuild error = %v, warnings = %v", err, report.Warnings)
+		}
+	}
+	rebuild()
+
+	for _, doc := range documents {
+		before := triageTestEntry(t, ctx, manager, doc.id)
+		if before.ProjectID != doc.project || before.Archive || before.Status != StatusStale {
+			t.Fatalf("unexpected live entry: %+v", before)
+		}
+		target, err := manager.TriageDocument(ctx, doc.id, doc.relative, TriageArchive)
+		if target != "archive/"+doc.relative || err != nil {
+			t.Fatalf("archive %s = %q, %v", doc.id, target, err)
+		}
+	}
+
+	generated := map[string]string{}
+	for _, relative := range []string{"archive/" + projectDir + "/index.md", "archive/global/index.md", manifestFileName} {
+		generated[relative] = writeTestFile(t, cfg, relative)
+	}
+	for range 2 {
+		rebuild()
+		for relative, content := range generated {
+			if writeTestFile(t, cfg, relative) != content {
+				t.Fatalf("%s changed on rebuild", relative)
+			}
+		}
+		if err := manager.WithReader(func(reader *Reader) error {
+			for _, doc := range documents {
+				entry, err := reader.EntryByID(ctx, doc.id)
+				if err != nil || entry.Scope != "archive" || !entry.Archive || entry.ProjectID != doc.project || entry.Warning != "" {
+					t.Fatalf("wrong archive entry for %s: %+v, %v", doc.id, entry, err)
+				}
+				readback, err := reader.Document(ctx, doc.id, "")
+				if err != nil || readback.ProjectID != doc.project || readback.Warning != "" || !strings.Contains(readback.Body, "# "+doc.id) {
+					t.Fatalf("archive document %s unreadable: %+v, %v", doc.id, readback, err)
+				}
+			}
+			inbox, err := reader.Inbox(ctx, "")
+			if err != nil || inbox.Count != 0 {
+				t.Fatalf("active inbox after archive = %+v, %v", inbox, err)
+			}
+			projectArchive, err := reader.Tree(ctx, "archive:"+projectID, "")
+			if err != nil || projectArchive.Count != 4 {
+				t.Fatalf("archived project tree = %+v, %v", projectArchive, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if archived, ok := ArchivedProjectSpace(cfg, projectID); ok {
+		t.Fatalf("archiving a document reserved the active project's ID: %s", archived)
+	}
+	if _, err := manager.ArchiveProjectSpace(ctx, projectID); err != nil {
+		t.Fatal(err)
+	}
+	rebuild()
+	if entry := triageTestEntry(t, ctx, manager, "selected-project-guide"); !entry.Archive || entry.ProjectID != projectID {
+		t.Fatalf("project deletion changed the document archive binding: %+v", entry)
 	}
 }
 

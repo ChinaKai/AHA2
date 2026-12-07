@@ -107,7 +107,7 @@ func (m *Manager) TriageDocument(ctx context.Context, id, relative string, actio
 		}
 		restore = func() error { return writeTriageFile(root, name, raw, info.Mode().Perm()) }
 	case TriageArchive:
-		archived, err := archiveDocument(root, relative)
+		archived, err := archiveDocument(root, entry)
 		if err != nil {
 			return "", err
 		}
@@ -138,9 +138,20 @@ func (m *Manager) rebuildAfterTriageLocked(ctx context.Context) error {
 	return err
 }
 
+func setVerifiedFrontmatter(raw []byte, now time.Time) ([]byte, error) {
+	return updateTriageFrontmatter(raw,
+		triageField{"status", "!!str", StatusVerified},
+		triageField{"updated", "!!str", now.Format(time.RFC3339)},
+	)
+}
+
+type triageField struct {
+	key, tag, value string
+}
+
 // Decode the YAML as nodes so custom fields and their types survive. Keep the
 // Markdown body byte-for-byte, including the original line endings.
-func setVerifiedFrontmatter(raw []byte, now time.Time) ([]byte, error) {
+func updateTriageFrontmatter(raw []byte, updates ...triageField) ([]byte, error) {
 	match := frontmatterPattern.FindSubmatchIndex(raw)
 	if match == nil {
 		return nil, writeError(WriteErrorValidation, "the document has no valid frontmatter")
@@ -150,37 +161,42 @@ func setVerifiedFrontmatter(raw []byte, now time.Time) ([]byte, error) {
 		return nil, writeError(WriteErrorValidation, "the document has no valid frontmatter")
 	}
 	fields := doc.Content[0]
-	setField := func(key, value string) {
-		for i := 0; i < len(fields.Content); i += 2 {
-			if fields.Content[i].Value == key {
-				field := fields.Content[i+1]
-				if field.Anchor != "" {
-					preserveTriageAnchor(fields, field)
-				}
-				fields.Content[i+1] = &yaml.Node{
-					Kind: yaml.ScalarNode, Tag: "!!str", Value: value,
-					HeadComment: field.HeadComment, LineComment: field.LineComment, FootComment: field.FootComment,
-				}
-				return
-			}
-		}
-		fields.Content = append(fields.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value},
-		)
+	for _, update := range updates {
+		setTriageField(fields, update)
 	}
-	setField("status", StatusVerified)
-	setField("updated", now.Format(time.RFC3339))
-	header, err := yaml.Marshal(&doc)
-	if err != nil {
+	var header bytes.Buffer
+	encoder := yaml.NewEncoder(&header)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(&doc); err != nil {
 		return nil, err
 	}
+	if err := encoder.Close(); err != nil {
+		return nil, err
+	}
+	encoded := header.Bytes()
 	eol := []byte("\n")
 	if bytes.HasSuffix(raw[:match[2]], []byte("\r\n")) {
 		eol = []byte("\r\n")
-		header = bytes.ReplaceAll(header, []byte("\n"), eol)
+		encoded = bytes.ReplaceAll(encoded, []byte("\n"), eol)
 	}
-	return bytes.Join([][]byte{raw[:match[2]], header, []byte("---"), eol, raw[match[1]:]}, nil), nil
+	return bytes.Join([][]byte{raw[:match[2]], encoded, []byte("---"), eol, raw[match[1]:]}, nil), nil
+}
+
+func setTriageField(fields *yaml.Node, update triageField) {
+	value := &yaml.Node{Kind: yaml.ScalarNode, Tag: update.tag, Value: update.value}
+	for i := 0; i < len(fields.Content); i += 2 {
+		if fields.Content[i].Value != update.key {
+			continue
+		}
+		field := fields.Content[i+1]
+		if field.Anchor != "" {
+			preserveTriageAnchor(fields, field)
+		}
+		value.HeadComment, value.LineComment, value.FootComment = field.HeadComment, field.LineComment, field.FootComment
+		fields.Content[i+1] = value
+		return
+	}
+	fields.Content = append(fields.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: update.key}, value)
 }
 
 // If another field refers to the old value, define its anchor at the first
@@ -251,9 +267,17 @@ func checkTriageDirectories(root *os.Root, dir string, create bool) error {
 	return nil
 }
 
-func archiveDocument(root *os.Root, relative string) (string, error) {
-	target := path.Join("archive", relative)
+func archiveDocument(root *os.Root, entry IndexEntry) (string, error) {
+	target := path.Join("archive", entry.Path)
 	if err := checkTriageDirectories(root, filepath.FromSlash(path.Dir(target)), true); err != nil {
+		return "", err
+	}
+	archiveRoot := path.Join("archive", prefixFromPath(entry.Path))
+	projectID := ""
+	if strings.HasPrefix(entry.Path, "projects/") {
+		projectID = entry.ProjectID
+	}
+	if err := ensureDocumentArchiveIndex(root, archiveRoot, projectID); err != nil {
 		return "", err
 	}
 	ext := path.Ext(target)
@@ -262,7 +286,7 @@ func archiveDocument(root *os.Root, relative string) (string, error) {
 		if attempt > 1 {
 			candidate = fmt.Sprintf("%s-%d%s", strings.TrimSuffix(target, ext), attempt, ext)
 		}
-		err := moveTriageFile(root, filepath.FromSlash(relative), filepath.FromSlash(candidate))
+		err := moveTriageFile(root, filepath.FromSlash(entry.Path), filepath.FromSlash(candidate))
 		if os.IsExist(err) {
 			continue
 		}
@@ -272,6 +296,65 @@ func archiveDocument(root *os.Root, relative string) (string, error) {
 		return candidate, nil
 	}
 	return "", writeError(WriteErrorRevisionConflict, "no unused archive filename is available")
+}
+
+// Bind the archive directory on disk so archived files keep their ownership
+// even after the active project is deleted or changes its vault slug.
+func ensureDocumentArchiveIndex(root *os.Root, archiveRoot, projectID string) error {
+	name := filepath.FromSlash(path.Join(archiveRoot, "index.md"))
+	info, err := root.Lstat(name)
+	if os.IsNotExist(err) {
+		content, err := renderDocument(Frontmatter{
+			Title: humanizeSegment(path.Base(archiveRoot)), Scope: "archive", ProjectID: projectID,
+			Type: TypeNavigation, Status: StatusVerified, IsIndex: boolPointer(true), DocArchive: true,
+		}, indexBlockStart+"\n"+indexBlockEnd)
+		if err != nil {
+			return err
+		}
+		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return err
+		}
+		if err := flushVaultTempFile(file, []byte(content), 0o644); err != nil {
+			return errors.Join(err, root.Remove(name))
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return writeError(WriteErrorValidation, "the archive index must be a regular file")
+	}
+	raw, err := root.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	doc := ParseDocument(string(raw))
+	meta := doc.Frontmatter
+	if doc.Warning != "" || (meta.ProjectID != "" && meta.ProjectID != projectID) ||
+		(meta.DocArchive && meta.ProjectID != projectID) {
+		return writeError(WriteErrorRevisionConflict, "the archive directory has a different or invalid binding")
+	}
+	if meta.DocArchive {
+		return nil
+	}
+	// Reuse older generated document archive roots at the same location.
+	// Whole-project archives keep the original project index when moved.
+	if meta.Scope == "archive" && strings.Contains(doc.Body, indexBlockStart) && strings.Contains(doc.Body, indexBlockEnd) {
+		updated, err := updateTriageFrontmatter(raw,
+			triageField{"archive_documents", "!!bool", "true"},
+			triageField{"project_id", "!!str", projectID},
+		)
+		if err != nil {
+			return err
+		}
+		return writeTriageFile(root, name, updated, info.Mode().Perm())
+	}
+	if projectID != "" && meta.ProjectID == projectID {
+		return nil
+	}
+	return writeError(WriteErrorRevisionConflict, "the archive directory has no matching binding")
 }
 
 // Link fails atomically if the destination exists. Remove the original only

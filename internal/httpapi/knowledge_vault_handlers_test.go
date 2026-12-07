@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -237,6 +238,11 @@ func knowledgeVaultServer(t *testing.T, manager *knowledgevault.Manager) (*httpt
 
 func knowledgeVaultServerAt(t *testing.T, manager *knowledgevault.Manager, dataDir string) (*httptest.Server, *http.Client, string, *store.Store) {
 	t.Helper()
+	return knowledgeVaultServerWithCapabilities(t, manager, dataDir, nil)
+}
+
+func knowledgeVaultServerWithCapabilities(t *testing.T, manager *knowledgevault.Manager, dataDir string, capabilities *agentapi.Capabilities) (*httptest.Server, *http.Client, string, *store.Store) {
+	t.Helper()
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
 	if err != nil {
@@ -255,7 +261,7 @@ func knowledgeVaultServerAt(t *testing.T, manager *knowledgevault.Manager, dataD
 		appService.SetKnowledgeVault(manager, true)
 		appService.SetKnowledgeVaultRuntimeWrite(true)
 	}
-	config := Config{Store: database, Auth: authService, App: appService}
+	config := Config{Store: database, Auth: authService, App: appService, AgentCapabilities: capabilities}
 	if manager != nil {
 		config.KnowledgeVault = manager
 		// The settings view reports the persisted auto-sync switch even when
@@ -738,7 +744,12 @@ func TestKnowledgeVaultAPIResolvesContainerNavigationPage(t *testing.T) {
 
 func TestKnowledgeVaultOwnerTriageRoutes(t *testing.T) {
 	manager := knowledgeVaultManagerFixture(t)
-	server, client, csrf := knowledgeVaultServer(t, manager)
+	capabilities := agentapi.NewCapabilities()
+	server, client, csrf, _ := knowledgeVaultServerWithCapabilities(t, manager, t.TempDir(), capabilities)
+	token, err := capabilities.Issue("task-triage", "main", "turn-triage", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const id = "knowledge_http_deploy"
 	const relative = "global/general/deploy.md"
 	ctx := context.Background()
@@ -773,6 +784,12 @@ func TestKnowledgeVaultOwnerTriageRoutes(t *testing.T) {
 
 	for _, action := range []string{"verify", "archive"} {
 		call(&http.Client{}, id, action, relative, csrf, http.StatusUnauthorized)
+		response := agentRequest(t, server.URL+"/api/v1/knowledge-vault/doc/"+id+"/"+action, http.MethodPost, token, map[string]string{"path": relative})
+		var denied struct{ Error string }
+		decodeResponse(t, response, &denied)
+		if response.StatusCode != http.StatusUnauthorized || denied.Error != "authentication_required" {
+			t.Fatalf("%s accepted Agent credentials: status=%d error=%s", action, response.StatusCode, denied.Error)
+		}
 		call(client, id, action, relative, "", http.StatusForbidden)
 		call(client, id, action, "../deploy.md", csrf, http.StatusBadRequest)
 		call(client, knowledgevault.GuideID, action, knowledgevault.GuideRelativePath, csrf, http.StatusBadRequest)
@@ -798,8 +815,20 @@ func TestKnowledgeVaultOwnerTriageRoutes(t *testing.T) {
 	if health().Inbox != 0 || inbox().Count != 0 {
 		t.Fatal("archived inbox file still appears in active counts")
 	}
+	if _, err := manager.KnowledgeFeedback(ctx, knowledgevault.FeedbackRequest{
+		EntryID: id, Scope: "global", AllowGlobal: true, Kind: knowledgevault.FeedbackStale,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeArchive := health()
+	if beforeArchive.Pending != 1 {
+		t.Fatalf("stale document missing before archive: %+v", beforeArchive)
+	}
 	if got := call(client, id, "archive", relative, csrf, http.StatusOK); got != "archive/"+relative {
 		t.Fatalf("archive path = %q", got)
+	}
+	if after := health(); after.Entries != beforeArchive.Entries-1 || after.Pending != 0 || after.Inbox != 0 {
+		t.Fatalf("archived documents still count as active: before=%+v after=%+v", beforeArchive, after)
 	}
 	tree := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/knowledge-vault/tree?library=all", nil, "")
 	var result knowledgevault.TreeResult

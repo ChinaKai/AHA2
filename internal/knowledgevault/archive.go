@@ -197,7 +197,7 @@ func archiveDirectoryClaimingProject(vaultPath, projectID string) (string, bool)
 			return "", false
 		}
 		document := ParseDocument(string(raw))
-		if strings.TrimSpace(document.Frontmatter.ProjectID) != projectID {
+		if document.Frontmatter.DocArchive || document.Frontmatter.ProjectID != projectID {
 			return "", false
 		}
 		return relative, true

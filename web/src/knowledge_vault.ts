@@ -189,6 +189,7 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.triageArchive": ["归档", "Archive"],
   "kv.triageConfirm": ["将「{title}」移到 archive/？", "Move “{title}” to archive/?"],
   "kv.triageVerified": ["已标为仍有效。", "Marked as still valid."],
+  "kv.triageRefreshFailed": ["文档已处理，刷新列表时出错（{reason}）。", "Document updated. Could not refresh the lists ({reason})."],
   "kv.triageArchived": ["已归档。", "Document archived."],
   "kv.triageFailed": ["处理失败：{reason}", "Could not update document: {reason}"],
   "kv.triageTaskMissing": ["对应项目已不可用，无法打开新建任务。", "The linked project is unavailable."],
@@ -2032,10 +2033,12 @@ function triageDraftLine(item: {id: string; title: string; path: string; status:
 
 function inboxTriageDraft(group: VaultInboxGroup, projectID?: string): KnowledgeTriageDraft {
   const head = kt("kv.triageFilePrompt", {name: group.library});
-  const items = projectID ? group.items.slice(0, 30) : group.items;
-  const paths = new Set(group.items.map(item => item.path.match(/^.*?\/inbox\//i)?.[0] || "inbox/"));
+  const items = group.items.slice(0, 30);
+  const paths = projectID
+    ? [...new Set(group.items.map(item => item.path.match(/^.*?\/inbox\//i)?.[0] || "inbox/"))].join(", ")
+    : "global/inbox/";
   const more = group.count > items.length
-    ? kt("kv.triageFileMore", {total: group.count, shown: items.length, paths: [...paths].join(", ")})
+    ? kt("kv.triageFileMore", {total: group.count, shown: items.length, paths})
     : "";
   return {
     projectID,
@@ -2084,34 +2087,36 @@ async function triageDocument(action: TriageAction): Promise<void> {
   const ticket = previewRequest;
   state.triageBusy = doc.id;
   state.triageError = "";
-  rerender();
-  const id = encodeURIComponent(doc.id);
-  const body = JSON.stringify({path: doc.path});
+  let applied = false;
   try {
+    rerender();
+    const id = encodeURIComponent(doc.id);
+    const body = JSON.stringify({path: doc.path});
     if (action === "verify") {
       await api.request(`/api/v1/knowledge-vault/doc/${id}/verify`, {method: "POST", body});
     } else {
       await api.request(`/api/v1/knowledge-vault/doc/${id}/archive`, {method: "POST", body});
     }
+    applied = true;
+    if (state !== currentState) return;
+    state.activityTab ||= activeActivityTab();
+    if (previewRequest === ticket) closePreview(false);
+    // Keep the current list on screen during the refresh so the browser does
+    // not clamp the scroll position to the height of a loading placeholder.
+    await Promise.all([loadTree(true, true), loadHealth(true, true), loadInbox(true, true), loadRecent(true, true)]);
+    if (state === currentState) {
+      activeContext.setMessage("notice", kt(action === "verify" ? "kv.triageVerified" : "kv.triageArchived"));
+    }
   } catch (error) {
     if (state !== currentState) return;
-    const message = kt("kv.triageFailed", {reason: error instanceof Error ? error.message : String(error)});
-    state.triageBusy = "";
-    if (previewRequest === ticket) state.triageError = message;
+    const reason = error instanceof Error ? error.message : String(error);
+    const message = kt(applied ? "kv.triageRefreshFailed" : "kv.triageFailed", {reason});
+    if (!applied && previewRequest === ticket) state.triageError = message;
     else activeContext.setMessage("error", message);
-    rerender();
-    return;
+  } finally {
+    currentState.triageBusy = "";
+    if (state === currentState) rerender();
   }
-  if (state !== currentState) return;
-  state.activityTab ||= activeActivityTab();
-  if (previewRequest === ticket) closePreview(false);
-  // Keep the current list on screen during the refresh so the browser does
-  // not clamp the scroll position to the height of a loading placeholder.
-  await Promise.all([loadTree(true, true), loadHealth(true, true), loadInbox(true, true), loadRecent(true, true)]);
-  if (state !== currentState) return;
-  state.triageBusy = "";
-  activeContext.setMessage("notice", kt(action === "verify" ? "kv.triageVerified" : "kv.triageArchived"));
-  rerender();
 }
 
 function vaultProjectName(projectID?: string): string {

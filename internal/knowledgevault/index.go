@@ -307,8 +307,9 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 	// Backfill directory pages before deriving the manifest: a project root
 	// index.md is exactly what binds a project slug to its project id.
 	report.Warnings = append(report.Warnings, createMissingIndexPages(absoluteVault, manifest)...)
+	documentArchives := map[string]string{}
 	if manifestErr == nil || os.IsNotExist(manifestErr) {
-		derived, deriveWarnings, deriveErr := deriveManifest(absoluteVault, manifest, time.Now().UTC())
+		derived, deriveWarnings, deriveErr := deriveManifest(absoluteVault, manifest, documentArchives, time.Now().UTC())
 		report.Warnings = append(report.Warnings, deriveWarnings...)
 		if deriveErr != nil {
 			return report, deriveErr
@@ -378,7 +379,7 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 			return nil
 		}
 		document := ParseDocument(string(raw))
-		record := buildScannedRecord(relative, string(raw), document, manifest, reverseProjects, reverseArchives)
+		record := buildScannedRecord(relative, string(raw), document, reverseProjects, reverseArchives, documentArchives)
 		for _, warning := range record.warnings {
 			report.Warnings = append(report.Warnings, relative+": "+warning)
 		}
@@ -487,20 +488,22 @@ func (i *Index) Rebuild(ctx context.Context, vaultPath string) (RebuildReport, e
 	return report, nil
 }
 
-func buildScannedRecord(relative, raw string, document Document, manifest Manifest, reverseProjects, reverseArchives map[string]string) *scannedRecord {
+func buildScannedRecord(relative, raw string, document Document, reverseProjects, reverseArchives, documentArchives map[string]string) *scannedRecord {
 	record := &scannedRecord{}
 	frontmatter := document.Frontmatter
-	scope, projectID, archive := scopeForPath(relative, manifest, reverseProjects, reverseArchives)
-	if frontmatter.Scope == "archive" {
+	scope, projectID, archive := scopeForPath(relative, reverseProjects, reverseArchives)
+	archiveProjectID, documentArchive := documentArchives[prefixFromPath(relative)]
+	switch {
+	case documentArchive:
+		scope, projectID, archive = "archive", archiveProjectID, true
+	case frontmatter.Scope == "archive":
 		scope, archive = "archive", true
-	}
-	if frontmatter.Scope == "global" {
+	case frontmatter.Scope == "global":
 		scope = "global"
-	}
-	if frontmatter.Scope == "orphan" {
+	case frontmatter.Scope == "orphan":
 		scope = "orphan"
 		if projectID == "" {
-			projectID = strings.TrimSpace(frontmatter.ProjectID)
+			projectID = frontmatter.ProjectID
 		}
 	}
 	body := StripGeneratedIndex(document.Body)
@@ -559,7 +562,7 @@ func buildScannedRecord(relative, raw string, document Document, manifest Manife
 		scope = "unknown"
 		record.warnings = append(record.warnings, "path is outside global/projects/archive/root libraries; indexed as unknown scope")
 	}
-	if (scope == "project" || scope == "archive") && projectID == "" {
+	if (scope == "project" || (scope == "archive" && !documentArchive)) && projectID == "" {
 		record.warnings = append(record.warnings, "project slug is missing from the manifest")
 	}
 	revision := frontmatter.Revision
@@ -612,7 +615,7 @@ func refreshIndexRecordBodies(vaultPath string, records []*scannedRecord) []stri
 	return warnings
 }
 
-func scopeForPath(relative string, manifest Manifest, reverseProjects, reverseArchives map[string]string) (string, string, bool) {
+func scopeForPath(relative string, reverseProjects, reverseArchives map[string]string) (string, string, bool) {
 	segments := strings.Split(relative, "/")
 	if len(segments) == 0 {
 		return "unknown", "", false

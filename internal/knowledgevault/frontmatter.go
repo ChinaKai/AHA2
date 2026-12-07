@@ -117,6 +117,7 @@ type Frontmatter struct {
 	SortOrder  *int
 	IsIndex    *bool
 	Archive    *bool
+	DocArchive bool
 	Extra      map[string]any
 }
 
@@ -159,7 +160,7 @@ func frontmatterFromMap(metadata map[string]any) Frontmatter {
 		"type": true, "legacy_type": true, "tags": true, "status": true, "summary": true,
 		"revision": true, "parent": true, "created": true, "updated": true,
 		"source_task": true, "source_turn": true, "confidence": true, "trust": true,
-		"sort_order": true, "is_index": true, "archive": true,
+		"sort_order": true, "is_index": true, "archive": true, "archive_documents": true,
 	}
 	item := Frontmatter{Extra: map[string]any{}}
 	for key, value := range metadata {
@@ -221,6 +222,8 @@ func frontmatterFromMap(metadata map[string]any) Frontmatter {
 			if parsed, ok := boolValue(value); ok {
 				item.Archive = &parsed
 			}
+		case "archive_documents":
+			item.DocArchive, _ = boolValue(value)
 		}
 	}
 	if len(item.Extra) == 0 {
@@ -415,6 +418,7 @@ func renderFrontmatter(item Frontmatter) (string, error) {
 		SortOrder  *int     `yaml:"sort_order,omitempty"`
 		IsIndex    *bool    `yaml:"is_index,omitempty"`
 		Archive    *bool    `yaml:"archive,omitempty"`
+		DocArchive bool     `yaml:"archive_documents,omitempty"`
 	}
 	encoded, err := yaml.Marshal(yamlFrontmatter{
 		ID: item.ID, Title: item.Title, Slug: item.Slug, Scope: item.Scope,
@@ -423,7 +427,7 @@ func renderFrontmatter(item Frontmatter) (string, error) {
 		Created: item.Created, Updated: item.Updated,
 		SourceTask: item.SourceTask, SourceTurn: item.SourceTurn,
 		Confidence: item.Confidence, Trust: item.Trust,
-		SortOrder: item.SortOrder, IsIndex: item.IsIndex, Archive: item.Archive,
+		SortOrder: item.SortOrder, IsIndex: item.IsIndex, Archive: item.Archive, DocArchive: item.DocArchive,
 	})
 	if err != nil {
 		return "", err

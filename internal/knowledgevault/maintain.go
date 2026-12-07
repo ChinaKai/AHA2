@@ -15,9 +15,9 @@ import (
 // The vault is the source of truth: a directory without an index.md binding is
 // reported as unbound instead of silently inheriting stale manifest data. The
 // function only reads knowledge and skill files.
-func deriveManifest(vaultPath string, manifest Manifest, now time.Time) (Manifest, []string, error) {
+func deriveManifest(vaultPath string, manifest Manifest, documentArchives map[string]string, now time.Time) (Manifest, []string, error) {
 	updated := manifest
-	projects, projectNames, archives, archiveNames, warnings, err := deriveLibraries(vaultPath, manifest)
+	projects, projectNames, archives, archiveNames, warnings, err := deriveLibraries(vaultPath, manifest, documentArchives)
 	if err != nil {
 		return manifest, warnings, err
 	}
@@ -42,7 +42,7 @@ func deriveManifest(vaultPath string, manifest Manifest, now time.Time) (Manifes
 	return updated, warnings, nil
 }
 
-func deriveLibraries(vaultPath string, manifest Manifest) (map[string]string, map[string]string, map[string]string, map[string]string, []string, error) {
+func deriveLibraries(vaultPath string, manifest Manifest, documentArchives map[string]string) (map[string]string, map[string]string, map[string]string, map[string]string, []string, error) {
 	projects := map[string]string{}
 	projectNames := map[string]string{}
 	archives := map[string]string{}
@@ -79,7 +79,13 @@ func deriveLibraries(vaultPath string, manifest Manifest) (map[string]string, ma
 				return
 			}
 			document := ParseDocument(string(raw))
-			projectID := strings.TrimSpace(document.Frontmatter.ProjectID)
+			projectID := document.Frontmatter.ProjectID
+			if root.kind == "archive" && document.Frontmatter.DocArchive {
+				// These folders hold individual files and do not reserve a deleted
+				// project's identity in the manifest.
+				documentArchives[relative] = projectID
+				return
+			}
 			if projectID == "" {
 				warnings = append(warnings, fmt.Sprintf("%s: unbound (index.md frontmatter project_id is missing); no %s mapping was generated", relative, root.kind))
 				return
@@ -654,12 +660,20 @@ func missingIndexFrontmatter(vaultPath string, manifest Manifest, reverseProject
 		return frontmatter, "", true
 	}
 	projectID := ""
+	isDocumentArchive := false
 	if scope == "project" {
 		projectID = reverseProjects[slugKey]
 	} else {
 		projectID = reverseArchives[slugKey]
+		if raw, err := os.ReadFile(filepath.Join(vaultPath, filepath.FromSlash(path.Join(root, "index.md")))); err == nil {
+			binding := ParseDocument(string(raw)).Frontmatter
+			isDocumentArchive = binding.DocArchive
+			if isDocumentArchive {
+				projectID = binding.ProjectID
+			}
+		}
 	}
-	if projectID == "" {
+	if projectID == "" && !isDocumentArchive {
 		projectID = inferProjectIDFromDocuments(vaultPath, root)
 	}
 	frontmatter.Scope = scope
@@ -676,7 +690,7 @@ func missingIndexFrontmatter(vaultPath string, manifest Manifest, reverseProject
 	} else {
 		frontmatter.Title = humanizeSegment(path.Base(directory))
 	}
-	if projectID == "" {
+	if projectID == "" && !isDocumentArchive {
 		return frontmatter, fmt.Sprintf("%s: index.md is missing and no project id can be determined; page created as unbound navigation", root), true
 	}
 	return frontmatter, "", true

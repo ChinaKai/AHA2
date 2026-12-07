@@ -241,6 +241,12 @@ window.__vaultGitRemotePayload = null;
 window.__vaultGitFailPush = false;
 const failureParams = new URLSearchParams(location.search);
 const triageFixture = failureParams.has("triage");
+const triageGlobalInbox = [GLOBAL_INBOX];
+if (triageFixture) {
+  for (let number = 1; number <= 31; number++) {
+    triageGlobalInbox.push({...GLOBAL_INBOX, id: "extra-inbox-" + number, path: "global/inbox/extra-" + number + ".md"});
+  }
+}
 window.__triageCalls = [];
 window.__draftWrites = [];
 const removed = new Set();
@@ -323,7 +329,7 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
       {id: "doc-1", title: "构建指南", scope: "project", project_id: "p1", space: "Demo", status: "stale", helped_count: 7},
     ];
     const pending = pending_items.filter(item => !verified.has(item.id) && !removed.has(item.id));
-    return json({ok: true, entries: 42, pending: pending.length, helped: 7, inbox: 2 - removed.size, helped_partial: false, failed: 0, pending_items: pending,
+    return json({ok: true, entries: 42, pending: pending.length, helped: 7, inbox: 1 + triageGlobalInbox.length - removed.size, helped_partial: false, failed: 0, pending_items: pending,
       spaces: [{scope: "project", project_id: "p1", name: "Demo"}]});
   }
   if (path === "/api/v1/knowledge-vault/recent") {
@@ -343,7 +349,7 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     if (window.__vaultInboxFail) return json({ok: false, error: "inbox_unavailable", message: "待整理加载失败"}, 500);
     return project
       ? json({ok: true, enabled: true, index_ready: true, count: 1, counts: [{library_id: "project:p1", library: "Demo", project_id: "p1", count: 1}], items: [RECENT[1]]})
-      : json({ok: true, enabled: true, index_ready: true, count: 2 - removed.size, counts: [{library_id: "global", library: "全局知识", count: 1}, {library_id: "project:p1", library: "Demo", project_id: "p1", count: 1}], items: [RECENT[1], GLOBAL_INBOX].filter(item => !removed.has(item.id))});
+      : json({ok: true, enabled: true, index_ready: true, count: 1 + triageGlobalInbox.length - removed.size, counts: [{library_id: "global", library: "全局知识", count: triageGlobalInbox.length}, {library_id: "project:p1", library: "Demo", project_id: "p1", count: removed.has("inbox-1") ? 0 : 1}], items: [RECENT[1], ...triageGlobalInbox].filter(item => !removed.has(item.id))});
   }
   if (path === "/api/v1/knowledge-vault/skills/auto-attach" && String(init.method || "GET").toUpperCase() === "PUT") {
     const body = JSON.parse(init.body || "{}");
@@ -2049,15 +2055,17 @@ try {
   await triagePage.waitForFunction(() => !document.querySelector('[data-kv-preview-source="pending"][data-kv-preview="doc-1"]'));
   assert.deepEqual(await triagePage.evaluate(() => window.__triageCalls), [{id: "doc-1", action: "verify", source: "projects/p1/guides/build.md", csrf: "csrf"}]);
   assert.equal(await activityTab("pending").getAttribute("aria-selected"), "true");
-  assert.equal(await triagePage.locator("[data-kv-activity] .kv-count").textContent(), "3");
+  assert.equal(await triagePage.locator("[data-kv-activity] .kv-count").textContent(), "34");
 
   const petDraft = async (label, content) => {
     await triagePage.getByRole("button", {name: label, exact: true}).click();
     const composer = triagePage.locator("#message-form textarea");
     await composer.waitFor();
-    assert.match(await composer.inputValue(), content);
+    const draft = await composer.inputValue();
+    assert.match(draft, content);
     assert.deepEqual(await triagePage.evaluate(() => window.__draftWrites), []);
     await returnToKnowledge();
+    return draft;
   };
   await openPending("g-doc");
   await petDraft("交给宠物核查", /错误的全局指南.*g-doc.*global\/guides\/advanced\/deep.md.*wrong/);
@@ -2065,7 +2073,10 @@ try {
   await activityTab("inbox").click();
   const filingDraft = await projectDraft("开整理任务", "projects/p1/inbox/idea.md", /整理.*Demo/);
   assert.match(filingDraft, /新想法.*inbox-1/);
-  await petDraft("交给宠物整理", /全局想法.*g-inbox.*global\/inbox\/idea.md/);
+  const globalDraft = await petDraft("交给宠物整理", /全局想法.*g-inbox.*global\/inbox\/idea.md/);
+  assert.match(globalDraft, /共 32 条，下面列出前 30 条。其余请查看 global\/inbox\//);
+  assert.equal(globalDraft.split("\n").filter(line => line.startsWith("- ") && line.includes("global/inbox/")).length, 30);
+  assert.doesNotMatch(globalDraft, /extra-inbox-(30|31)/);
 
   const inboxRow = triagePage.locator('[data-kv-preview-source="inbox"][data-kv-preview="inbox-1"]');
   await inboxRow.click();
@@ -2089,13 +2100,21 @@ try {
   await drawer.getByRole("alert").getByText(/写入失败/).waitFor();
   assert.equal(await inboxRow.count(), 1);
   assert.equal(await archive.isEnabled(), true);
-  await triagePage.evaluate(() => { window.__failTriage = false; });
+  await triagePage.evaluate(() => {
+    window.__failTriage = false;
+    window.__vaultRecentFail = true;
+  });
   await archive.click();
   await drawer.waitFor({state: "hidden"});
   await inboxRow.waitFor({state: "hidden"});
   assert.equal(await activityTab("inbox").getAttribute("aria-selected"), "true");
   assert.ok(await requestCount(triagePage, "Tree") > treeBeforeArchive);
-  assert.equal(await triagePage.locator("[data-kv-activity] .kv-count").textContent(), "2");
+  assert.equal(await triagePage.locator("[data-kv-activity] .kv-count").textContent(), "33");
+  await activityTab("recent").click();
+  await triagePage.locator(".kv-activity .kv-state-error").getByText(/最近更新加载失败/).waitFor();
+  await activityTab("pending").click();
+  await openPending("g-doc");
+  assert.equal(await drawer.getByRole("button", {name: "仍有效"}).isEnabled(), true);
   await triagePage.close();
 
   // An empty diff still renders a readable state instead of an empty panel.
