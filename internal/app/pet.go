@@ -1515,13 +1515,13 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_channel_contacts", Description: "List a conversation's contacts and mention IDs.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"conversation_id": map[string]any{"type": "string"}}, "required": []string{"conversation_id"},
 		}},
-		{Name: "aha_send_channel_message", Description: "Request approval to post to a Task channel.", Parameters: map[string]any{
+		{Name: "aha_send_channel_message", Description: "Request Owner approval to send. Groups use mention_identity_link_ids or mention_none. Typed names do not mention people.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":                   map[string]any{"type": "string"},
 				"message":                   map[string]any{"type": "string"},
 				"reason":                    map[string]any{"type": "string", "description": "At least 8 characters."},
 				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Group contact IDs unless mention_none."},
-				"mention_none":              map[string]any{"type": "boolean", "description": "Untargeted group announcement."},
+				"mention_none":              map[string]any{"type": "boolean", "description": "For untargeted group announcements."},
 				"attachment_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"task_id", "message", "reason"},
 		}},

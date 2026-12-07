@@ -26,12 +26,12 @@ func ChannelDocumentWriteTool() gateway.ChatTool {
 		properties[name] = map[string]any{"type": "string"}
 	}
 	for _, name := range []string{"index", "start_index", "end_index"} {
-		properties[name] = map[string]any{"type": "integer", "minimum": 0}
+		properties[name] = map[string]any{"type": "integer"}
 	}
 	return gateway.ChatTool{
 		Name: ChannelDocumentWriteToolName,
-		Description: "Feishu wiki/docx: url or kind+token. List with cursor. Set markdown or block_id text (32 KiB). Delete [start_index,end_index). " +
-			"Upload workspace path or Task attachment_id (20 MiB). Defaults: root, append. Non-Owner writes need channel_request_permission.",
+		Description: "Feishu wiki/docx: url or kind+token. Markdown and text: 32 KiB. Delete [start_index,end_index). " +
+			"Upload workspace path or Task attachment_id (20 MiB). Defaults: root, append. Use channel_request_permission for non-Owner writes.",
 		Parameters: map[string]any{"type": "object", "properties": properties, "required": []string{"action"}, "additionalProperties": false},
 	}
 }

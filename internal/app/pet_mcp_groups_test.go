@@ -24,7 +24,7 @@ func TestPetMCPGroupsKeepEveryAliasAndSchemaField(t *testing.T) {
 		}
 		published[tool.Name] = tool
 	}
-	if len(legacy) != 119 || len(published) != 55 {
+	if len(legacy) != 120 || len(published) != 56 {
 		t.Fatalf("legacy=%d published=%d", len(legacy), len(published))
 	}
 	allowed := petMCPAllowedTools(domain.Task{ID: petTaskID})
