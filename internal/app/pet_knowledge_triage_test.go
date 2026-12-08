@@ -49,6 +49,11 @@ func TestPetKnowledgeWriteMovesAndArchivesOnlyInWritableMainTurn(t *testing.T) {
 	if _, err := manager.Initialize(f.ctx, false); err != nil {
 		t.Fatal(err)
 	}
+	const projectID = "project-pet-triage"
+	project, err := manager.ProvisionProjectSpace(f.ctx, projectID, "Pet triage")
+	if err != nil {
+		t.Fatal(err)
+	}
 	const raw = "---\nid: pet-inbox-note\nstatus: stale\n---\n\n# Keep the original\n"
 	for relative, body := range map[string]string{
 		"global/inbox/note.md":   raw,
@@ -78,12 +83,13 @@ func TestPetKnowledgeWriteMovesAndArchivesOnlyInWritableMainTurn(t *testing.T) {
 		}
 	}
 	calls := map[string]json.RawMessage{
-		"move":    json.RawMessage(`{"action":"move","input":{"knowledge_id":"pet-inbox-note","parent_id":"pet-topic-index","reason":"file under topics"}}`),
-		"archive": json.RawMessage(`{"action":"archive","input":{"knowledge_id":"pet-inbox-note","reason":"retire the old note"}}`),
+		"move":         json.RawMessage(`{"action":"move","input":{"knowledge_id":"pet-inbox-note","parent_id":"pet-topic-index","reason":"file under topics"}}`),
+		"archive":      json.RawMessage(`{"action":"archive","input":{"knowledge_id":"pet-inbox-note","reason":"retire the old note"}}`),
+		"create_topic": json.RawMessage(`{"action":"create_topic","input":{"project_id":"` + projectID + `","slug":"pet-topic","title":"Pet topic"}}`),
 	}
 	const tool = "aha_knowledge_write"
 	permit(true)
-	for _, action := range []string{"move", "archive"} {
+	for _, action := range []string{"move", "archive", "create_topic"} {
 		if _, err := f.service.PetMCPToolForTurn(f.ctx, review, tool, calls[action]); !errors.Is(err, ErrAgentReadOnly) {
 			t.Fatalf("%s in read-only Turn: %v", action, err)
 		}
@@ -109,12 +115,21 @@ func TestPetKnowledgeWriteMovesAndArchivesOnlyInWritableMainTurn(t *testing.T) {
 	}
 	main := turnClaims(task.RuntimeConfigSnapshotID)
 	permit(false)
-	for _, action := range []string{"move", "archive"} {
+	for _, action := range []string{"move", "archive", "create_topic"} {
 		if _, err := f.service.PetMCPToolForTurn(f.ctx, main, tool, calls[action]); err == nil || !strings.Contains(err.Error(), "manage_knowledge") {
 			t.Fatalf("%s without live permission: %v", action, err)
 		}
 	}
 	permit(true)
+	created, err := f.service.PetMCPToolForTurn(f.ctx, main, tool, calls["create_topic"])
+	topicPath := "projects/" + project.Slug + "/pet-topic/index.md"
+	if err != nil || !strings.Contains(created, `"path":"`+topicPath+`"`) || !strings.Contains(created, `"knowledge_id":"knowledge_`) {
+		t.Fatalf("create_topic = %s, %v", created, err)
+	}
+	events, err := f.database.ListPetEventsByKind(f.ctx, petKnowledgeCreateTopic, 10)
+	if err != nil || len(events) != 1 || !strings.Contains(events[0].Detail, projectID) {
+		t.Fatalf("create_topic audit = %+v, %v", events, err)
+	}
 	result, err := f.service.PetMCPToolForTurn(f.ctx, main, tool, calls["move"])
 	if err != nil || !strings.Contains(result, `"path":"global/topics/note.md"`) {
 		t.Fatalf("move = %s, %v", result, err)

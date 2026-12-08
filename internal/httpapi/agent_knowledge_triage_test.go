@@ -44,7 +44,8 @@ func TestAgentKnowledgeProjectTriageThroughMCPAndHTTP(t *testing.T) {
 	foreignPrefix := "projects/" + foreign.Slug
 	for relative, id := range map[string]string{
 		prefix + "/inbox/rpc.md": "triage-rpc", prefix + "/inbox/http.md": "triage-http",
-		prefix + "/topics/index.md": "triage-topic", foreignPrefix + "/topics/index.md": "triage-foreign-topic",
+		prefix + "/existing/index.md":       "triage-existing-topic",
+		foreignPrefix + "/topics/index.md":  "triage-foreign-topic",
 		foreignPrefix + "/inbox/foreign.md": "triage-foreign", "global/inbox/global.md": "triage-global",
 	} {
 		filename := filepath.Join(cfg.VaultPath, relative)
@@ -81,16 +82,40 @@ func TestAgentKnowledgeProjectTriageThroughMCPAndHTTP(t *testing.T) {
 		}
 		return body
 	}
+	topicArgs := func(slug, parent string) map[string]any {
+		return map[string]any{"mode": "create_topic", "title": slug, "slug": slug, "parent_id": parent}
+	}
+	for _, denied := range []string{reviewToken, subToken} {
+		if result := callMCP(denied, topicArgs("topics", "")); result.Status != http.StatusForbidden {
+			t.Fatalf("MCP create_topic from restricted Turn: %#v", result)
+		}
+		callHTTP(denied, topicArgs("topics", ""), http.StatusForbidden)
+	}
+	callHTTP(token, topicArgs("topics", "triage-foreign-topic"), http.StatusForbidden)
+	result := callMCP(token, topicArgs("topics", ""))
+	if result.Status != http.StatusOK || result.IsError {
+		t.Fatalf("MCP create_topic: %#v", result)
+	}
+	entry, ok := decodeKnowledgeMCPText(t, result.Text)["entry"].(map[string]any)
+	if !ok || entry["status"] != "verified" || entry["type"] != "navigation" {
+		t.Fatalf("MCP create_topic entry: %v", entry)
+	}
+	topicID, _ := entry["id"].(string)
+	nested := callHTTP(token, topicArgs("nested", topicID), http.StatusOK)
+	if entry, _ := nested["entry"].(map[string]any); entry["path"] != prefix+"/topics/nested/index.md" {
+		t.Fatalf("HTTP nested topic: %v", nested)
+	}
+	callHTTP(token, topicArgs("child", "triage-existing-topic"), http.StatusOK)
 	for _, mode := range []string{"move", "archive"} {
 		for _, denied := range []string{reviewToken, subToken} {
-			args := submit(mode, "triage-rpc", "triage-topic")
+			args := submit(mode, "triage-rpc", topicID)
 			if result := callMCP(denied, args); result.Status != http.StatusForbidden {
 				t.Fatalf("MCP %s from restricted Turn: %#v", mode, result)
 			}
 			callHTTP(denied, args, http.StatusForbidden)
 		}
 		for _, id := range []string{"triage-global", "triage-foreign"} {
-			args := submit(mode, id, "triage-topic")
+			args := submit(mode, id, topicID)
 			if result := callMCP(token, args); !result.IsError || !strings.Contains(result.Text, "knowledge_scope_forbidden") {
 				t.Fatalf("MCP %s on %s: %#v", mode, id, result)
 			}
@@ -106,7 +131,7 @@ func TestAgentKnowledgeProjectTriageThroughMCPAndHTTP(t *testing.T) {
 		{"MCP", "archive", "triage-http", "archive/" + prefix + "/topics/http.md"},
 		{"HTTP", "archive", "triage-rpc", "archive/" + prefix + "/topics/rpc.md"},
 	} {
-		args := submit(operation.mode, operation.id, "triage-topic")
+		args := submit(operation.mode, operation.id, topicID)
 		var body map[string]any
 		if operation.method == "HTTP" {
 			body = callHTTP(token, args, http.StatusOK)

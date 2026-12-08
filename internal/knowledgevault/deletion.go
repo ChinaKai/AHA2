@@ -107,6 +107,10 @@ type DeletePrepReport struct {
 	Warnings         []string             `json:"warnings,omitempty"`
 	WaitingFor       []string             `json:"waiting_for"`
 	DeleteExecuted   bool                 `json:"delete_executed"`
+
+	SyncTombstonesPlanned      int `json:"sync_tombstones_planned"`
+	SkillSyncTombstonesPlanned int `json:"skill_sync_tombstones_planned"`
+	SyncTombstonesWritten      int `json:"sync_tombstones_written"`
 }
 
 type deletePrepPaths struct {
@@ -208,6 +212,18 @@ func PrepareKnowledgeDeletion(ctx context.Context, options DeletePrepOptions) (D
 	}
 	defer backup.Close()
 	report.BackupIntegrity = integrityCheck(ctx, backup)
+
+	tombstones, err := collectDeleteSyncTombstones(ctx, backup, true)
+	if err != nil {
+		return report, err
+	}
+	for _, tombstone := range tombstones {
+		if tombstone.ObjectType == deleteSyncSkill {
+			report.SkillSyncTombstonesPlanned++
+		} else {
+			report.SyncTombstonesPlanned++
+		}
+	}
 
 	exportDir := filepath.Join(backupPath, "export")
 	if err := os.MkdirAll(exportDir, 0o700); err != nil {
@@ -786,6 +802,8 @@ func writeDeletePrepPlanMarkdown(path string, report DeletePrepReport) error {
 	}
 	builder.WriteString(fmt.Sprintf("\n删除范围合计：**%d 行**。\n\n", report.ScopeRows))
 
+	builder.WriteString(fmt.Sprintf("Profile Sync 墓碑：预计 %d 条，若选择删除技能则额外写入 %d 条，本次已写入 %d 条。\n\n",
+		report.SyncTombstonesPlanned, report.SkillSyncTombstonesPlanned, report.SyncTombstonesWritten))
 	builder.WriteString("## 未绑定到 vault 的项目\n\n")
 	if len(report.UnboundProjects) == 0 {
 		builder.WriteString("无。\n\n")

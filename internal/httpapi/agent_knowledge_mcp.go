@@ -456,10 +456,10 @@ func knowledgeMCPTools() []mcpTool {
 		},
 		{
 			Name:        "knowledge_submit",
-			Description: "Write current Project knowledge. Create: project scope, type, title, summary, body, search_query or duplicate_ack. Revise: entry_id and base_revision. Move from inbox: entry_id and topic index parent_id. Archive: entry_id. proposal=true means pending review.",
+			Description: "Write current Project knowledge. Create: project scope, type, title, summary, body, search_query or duplicate_ack. Revise: entry_id and base_revision. Create topic: title, slug, and optional parent_id (defaults to the project root). Move from inbox: entry_id and topic index parent_id. Archive: entry_id. proposal=true means pending review.",
 			InputSchema: object(map[string]any{
 				"mode": map[string]any{
-					"type": "string", "enum": []string{"create", "revise", "move", "archive"},
+					"type": "string", "enum": []string{"create", "revise", "move", "archive", "create_topic"},
 				},
 				"scope": map[string]any{
 					"type": "string", "enum": []string{"project"}, "description": "Required for create.",

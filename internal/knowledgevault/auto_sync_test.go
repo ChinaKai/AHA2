@@ -1,9 +1,11 @@
 package knowledgevault
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -493,11 +495,11 @@ func TestSyncerPreflightFailurePausesAndPreservesFiles(t *testing.T) {
 	writeGitTestFile(t, config.VaultPath, "assets/logo.png", "binary-looking")
 	commitBefore := headSHA(t, config.VaultPath)
 	var events []SyncEvent
-	syncer, _, _ := newTestSyncer(t, manager, func(event SyncEvent) { events = append(events, event) })
+	syncer, _, clock := newTestSyncer(t, manager, func(event SyncEvent) { events = append(events, event) })
 	syncer.RunOnce(ctx)
 
 	status := syncer.Status()
-	if !status.Paused || status.PauseReason != "preflight_failed" {
+	if !status.Paused || status.PauseReason != "preflight_failed" || status.LocalAutoCommitActive {
 		t.Fatalf("unexpected preflight failure status: %+v", status)
 	}
 	if len(events) != 1 || events[0].Kind != SyncEventPaused {
@@ -511,6 +513,97 @@ func TestSyncerPreflightFailurePausesAndPreservesFiles(t *testing.T) {
 	}
 	if head := headSHA(t, config.VaultPath); head != commitBefore {
 		t.Fatalf("failed preflight committed: %s -> %s", commitBefore, head)
+	}
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(previous)
+	clock.Advance(time.Minute)
+	syncer.runCycle(ctx, false)
+	if logs := output.String(); !strings.Contains(logs, "knowledge auto-sync paused (preflight_failed): cycle skipped") || strings.Contains(logs, "sync run finished") {
+		t.Fatalf("paused cycle logs = %q", logs)
+	}
+}
+
+func TestSyncerPreflightAlignsBeforeCommittingTextPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		remotePolicy bool
+	}{
+		{name: "policy already on remote", remotePolicy: true},
+		{name: "policy still missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			config, manager := newAutoSyncTestManager(t)
+			git := manager.Git()
+			remote := newBareRemote(t)
+			if err := os.Remove(filepath.Join(config.VaultPath, gitAttributesFile)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := git.Commit(ctx, "legacy vault without policy"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := git.SetRemote(ctx, remote, "main"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := git.Push(ctx); err != nil {
+				t.Fatal(err)
+			}
+			clone := cloneRemote(t, remote, "upgrade-writer")
+			writeGitTestFile(t, clone, "global/remote.md", "# Remote\n")
+			if tc.remotePolicy {
+				writeGitTestFile(t, clone, gitAttributesFile, GitAttributesContent())
+			}
+			testGitCommand(t, clone, "add", "-A")
+			testGitCommand(t, clone, "commit", "-m", "remote change during upgrade")
+			testGitCommand(t, clone, "push", "origin", "main")
+			remoteHead := headSHA(t, clone)
+
+			syncer, settings, clock := newTestSyncer(t, manager, func(event SyncEvent) {
+				t.Errorf("unexpected sync event: %+v", event)
+			})
+			syncer.RunOnce(ctx)
+			status := syncer.Status()
+			if status.Paused || !status.PreflightDone || !status.LocalAutoCommitActive || status.LastSyncAt == "" {
+				t.Fatalf("status = %+v", status)
+			}
+			localHead := headSHA(t, config.VaultPath)
+			if tc.remotePolicy {
+				if localHead != remoteHead || status.LastLocalCommit != "" || status.LastLocalCommitAt != "" {
+					t.Fatalf("pull-only preflight created or reported a commit: HEAD=%s status=%+v", localHead, status)
+				}
+			} else if testGitCommand(t, config.VaultPath, "rev-parse", "HEAD^") != remoteHead ||
+				status.LastLocalCommit != localHead || status.LastCommit != localHead || status.LastLocalCommitAt != status.LastCommitAt {
+				t.Fatalf("policy commit did not build on the remote commit: HEAD=%s status=%+v", localHead, status)
+			}
+			if got := testGitCommand(t, remote, "rev-parse", "refs/heads/main"); got != localHead {
+				t.Fatalf("remote = %s, local = %s", got, localHead)
+			}
+			if tc.remotePolicy {
+				writeGitTestFile(t, config.VaultPath, "global/local.md", "# Local\n")
+				syncer.NotifyWrite()
+				clock.Advance(2 * time.Second)
+				syncer.RunOnce(ctx)
+				status = syncer.Status()
+			}
+			raw, err := os.ReadFile(syncer.statePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var persisted autoSyncStateFile
+			if err := json.Unmarshal(raw, &persisted); err != nil {
+				t.Fatal(err)
+			}
+			if !persisted.LocalAutoCommitActive || status.LastLocalCommit == "" ||
+				persisted.LastLocalCommit != status.LastLocalCommit || persisted.LastLocalCommitAt == "" {
+				t.Fatalf("persisted local commit = %+v; status = %+v", persisted, status)
+			}
+			reloaded := NewSyncer(manager, settings, SyncerConfig{}).Status()
+			if reloaded.LastLocalCommit != status.LastLocalCommit || reloaded.LastLocalCommitAt != status.LastLocalCommitAt {
+				t.Fatalf("reloaded status lost local commit: %+v", reloaded)
+			}
+		})
 	}
 }
 
@@ -898,7 +991,7 @@ func TestSyncerPushRejectionWithAncestorLocalDoesNotConflict(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	hook := fmt.Sprintf("#!/bin/sh\nset -e\ncd %q\nprintf 'advanced\\n' > remote-advance.md\ngit add -A\ngit -c user.name=Hook -c user.email=hook@example.com commit -q -m advance\ngit push -q origin main\necho 'rejected by pre-push hook' >&2\nexit 1\n", clone)
+	hook := fmt.Sprintf("#!/bin/sh\nset -e\ncd %q\nprintf 'advanced\\n' > remote-advance.md\ngit add -A\ngit -c user.name=Hook -c user.email=hook@example.com commit -q -m advance\ngit push -q origin main\nexit 1\n", clone)
 	if err := os.WriteFile(hookPath, []byte(hook), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -912,7 +1005,7 @@ func TestSyncerPushRejectionWithAncestorLocalDoesNotConflict(t *testing.T) {
 		t.Fatalf("ancestor push rejection emitted a conflict event: %+v", events)
 	}
 	status := syncer.Status()
-	if status.Paused || status.Conflict || status.PauseReason != "" {
+	if status.Paused || status.Conflict || status.PauseReason != "" || !status.LocalAutoCommitActive {
 		t.Fatalf("ancestor push rejection paused the syncer: %+v", status)
 	}
 	if !strings.Contains(status.LastError, "远端已前进") {
@@ -921,8 +1014,20 @@ func TestSyncerPushRejectionWithAncestorLocalDoesNotConflict(t *testing.T) {
 	if head := headSHA(t, config.VaultPath); head != localHead {
 		t.Fatalf("safe rejection moved local HEAD: %s -> %s", localHead, head)
 	}
-	if remoteHead, local := testGitCommand(t, remote, "rev-parse", "refs/heads/main"), headSHA(t, config.VaultPath); remoteHead == local {
+	remoteHead := testGitCommand(t, remote, "rev-parse", "refs/heads/main")
+	if remoteHead == localHead {
 		t.Fatal("hook did not advance the remote before the rejected push")
+	}
+	if err := os.Remove(hookPath); err != nil {
+		t.Fatal(err)
+	}
+	syncer.RunOnce(ctx)
+	if got := headSHA(t, config.VaultPath); got != remoteHead {
+		t.Fatalf("retry did not fast-forward: HEAD=%s, remote=%s", got, remoteHead)
+	}
+	status = syncer.Status()
+	if status.LastError != "" || status.LastLocalCommit != "" || status.LastSyncAt == "" || !status.LocalAutoCommitActive {
+		t.Fatalf("pull-only recovery status = %+v", status)
 	}
 }
 

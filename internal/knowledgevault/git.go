@@ -518,7 +518,20 @@ func (g *Git) fetchOrigin(ctx context.Context, branch string) error {
 	}
 	_, err = g.command(ctx, "fetch", "--no-tags", "origin",
 		"+refs/heads/"+branch+":refs/remotes/origin/"+branch)
-	return redactGitError(err, remote)
+	return classifyMissingRemoteBranch(redactGitError(err, remote))
+}
+
+func classifyMissingRemoteBranch(err error) error {
+	var commandErr *GitCommandError
+	if errors.As(err, &commandErr) {
+		detail := strings.ToLower(commandErr.Detail)
+		if strings.Contains(detail, "couldn't find remote ref") ||
+			strings.Contains(detail, "could not find remote ref") ||
+			(strings.Contains(detail, "remote branch") && strings.Contains(detail, "not found")) {
+			return ErrGitRemoteBranchMissing
+		}
+	}
+	return err
 }
 
 // isClean reports content changes, not git's stat cache: a CRLF rewrite that
@@ -1100,7 +1113,7 @@ func (g *Git) pullWithPolicy(ctx context.Context, record, requireClean bool) (Gi
 	}
 	branch := g.configuredBranch(ctx)
 	if _, err := g.command(ctx, "pull", "--ff-only", "origin", branch); err != nil {
-		err = redactGitError(err, remote)
+		err = classifyMissingRemoteBranch(redactGitError(err, remote))
 		var commandErr *GitCommandError
 		if errors.As(err, &commandErr) {
 			detail := strings.ToLower(commandErr.Detail)
@@ -1108,11 +1121,6 @@ func (g *Git) pullWithPolicy(ctx context.Context, record, requireClean bool) (Gi
 				strings.Contains(detail, "not possible to fast forward") ||
 				strings.Contains(detail, "diverging branches") {
 				return GitOpResult{}, fmt.Errorf("%w：远程与本地已分叉，未执行合并；请手动处理", ErrGitDiverged)
-			}
-			if strings.Contains(detail, "couldn't find remote ref") ||
-				strings.Contains(detail, "could not find remote ref") ||
-				(strings.Contains(detail, "remote branch") && strings.Contains(detail, "not found")) {
-				return GitOpResult{}, ErrGitRemoteBranchMissing
 			}
 		}
 		return GitOpResult{}, err
@@ -1147,14 +1155,15 @@ func (g *Git) push(ctx context.Context, record bool) (GitOpResult, error) {
 		return GitOpResult{}, ErrGitNoCommit
 	}
 	branch := g.configuredBranch(ctx)
-	if _, err := g.command(ctx, "push", "--set-upstream", "origin", "HEAD:refs/heads/"+branch); err != nil {
+	if output, err := g.command(ctx, "push", "--porcelain", "--set-upstream", "origin", "HEAD:refs/heads/"+branch); err != nil {
 		err = redactGitError(err, remote)
 		var commandErr *GitCommandError
 		if errors.As(err, &commandErr) {
 			detail := strings.ToLower(commandErr.Detail)
-			if strings.Contains(detail, "non-fast-forward") || strings.Contains(detail, "fetch first") ||
-				strings.Contains(detail, "rejected") {
-				return GitOpResult{}, fmt.Errorf("%w：远程有新的提交，请先拉取；未执行强推", ErrGitPushRejected)
+			if strings.HasPrefix(output, "!\t") || strings.Contains(output, "\n!\t") ||
+				strings.Contains(detail, "non-fast-forward") || strings.Contains(detail, "fetch first") ||
+				strings.Contains(detail, "rejected") || strings.Contains(detail, "failed to push some refs") {
+				return GitOpResult{}, fmt.Errorf("%w：推送被拒绝，未执行强推", ErrGitPushRejected)
 			}
 		}
 		return GitOpResult{}, err

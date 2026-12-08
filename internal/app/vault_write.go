@@ -193,12 +193,12 @@ func (s *Service) SubmitAgentKnowledgeEntry(ctx context.Context, claims agentapi
 		input.Mode = knowledgevault.WriteModeCreate
 	}
 	mode := strings.ToLower(strings.TrimSpace(input.Mode))
-	if mode == "move" || mode == "archive" {
+	if mode == "move" || mode == "archive" || mode == knowledgevault.WriteModeCreateTopic {
 		return s.triageAgentProjectKnowledge(ctx, call, mode, input)
 	}
 	if mode != knowledgevault.WriteModeCreate && mode != knowledgevault.WriteModeRevise {
 		return AgentKnowledgeEntryResult{}, &knowledgevault.WriteError{
-			Code: knowledgevault.WriteErrorValidation, Message: "mode must be create or revise",
+			Code: knowledgevault.WriteErrorValidation, Message: "mode must be create, revise, move, archive, or create_topic",
 		}
 	}
 	scope := strings.ToLower(strings.TrimSpace(input.Scope))
@@ -291,6 +291,16 @@ func (s *Service) triageAgentProjectKnowledge(ctx context.Context, call AgentCal
 	}
 	if !s.vaultKnowledgeWriteEnabled(call.Project.ID) {
 		return AgentKnowledgeEntryResult{}, s.vaultWriteDisabledError()
+	}
+	if mode == knowledgevault.WriteModeCreateTopic {
+		topic, err := s.knowledgeVault.CreateTopic(ctx, call.Project.ID, input.ParentID, input.Slug, input.Title)
+		if err != nil {
+			return AgentKnowledgeEntryResult{}, err
+		}
+		s.emit(ctx, call.Task.ID, "knowledge", topic.ID, "knowledge_vault_entry_written", map[string]any{
+			"mode": mode, "path": topic.Path, "revision": topic.Revision, "writer": call.Turn.AgentID,
+		})
+		return AgentKnowledgeEntryResult{Source: "vault", Entry: &topic}, nil
 	}
 	id := strings.TrimSpace(input.EntryID)
 	if id == "" {

@@ -270,12 +270,16 @@ var (
 // nothing and makes no commit. Any precondition failure returns before a
 // commit, leaving the working tree and index exactly as they were.
 func (g *Git) Renormalize(ctx context.Context) (RenormalizeResult, error) {
-	result := RenormalizeResult{}
 	if err := g.requireVault(ctx); err != nil {
-		return result, err
+		return RenormalizeResult{}, err
 	}
 	unlock := g.lockRepo()
 	defer unlock()
+	return g.renormalize(ctx)
+}
+
+func (g *Git) renormalize(ctx context.Context) (RenormalizeResult, error) {
+	result := RenormalizeResult{}
 	if !g.hasCommit(ctx) {
 		return result, ErrGitNoCommit
 	}

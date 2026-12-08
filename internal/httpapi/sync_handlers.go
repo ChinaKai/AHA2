@@ -250,7 +250,7 @@ func (s *Server) executeSyncRun(appCtx context.Context, ownerID string) {
 	phaseDurations[phase] += time.Since(phaseStarted)
 	stats := database.PoolStats()
 	s.logger.Info(
-		"sync run finished",
+		"profile sync completed",
 		"duration", time.Since(started).Round(time.Millisecond),
 		"phases", syncPhaseDurations(phaseDurations),
 		"pool_wait_count", stats.WaitCount,

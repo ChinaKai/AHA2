@@ -116,7 +116,9 @@ func (s *Service) petKnowledgeTriage(ctx context.Context, claims agentapi.Claims
 	var input struct {
 		KnowledgeID string `json:"knowledge_id"`
 		ParentID    string `json:"parent_id"`
+		ProjectID   string `json:"project_id"`
 		Slug        string `json:"slug"`
+		Title       string `json:"title"`
 		Reason      string `json:"reason"`
 	}
 	if err := json.Unmarshal(args, &input); err != nil {
@@ -125,7 +127,11 @@ func (s *Service) petKnowledgeTriage(ctx context.Context, claims agentapi.Claims
 	input.KnowledgeID = strings.TrimSpace(input.KnowledgeID)
 	input.ParentID = strings.TrimSpace(input.ParentID)
 	input.Reason = strings.TrimSpace(input.Reason)
-	if input.KnowledgeID == "" {
+	input.ProjectID = strings.TrimSpace(input.ProjectID)
+	if operation == petKnowledgeCreateTopic && input.ProjectID == "" {
+		return "", fmt.Errorf("project_id is required for create_topic")
+	}
+	if operation != petKnowledgeCreateTopic && input.KnowledgeID == "" {
 		return "", fmt.Errorf("knowledge_id is required")
 	}
 	if operation == petKnowledgeMove && input.ParentID == "" {
@@ -143,6 +149,7 @@ func (s *Service) petKnowledgeTriage(ctx context.Context, claims agentapi.Claims
 	detail, _ := json.Marshal(map[string]string{
 		"turn_id": call.Turn.ID, "knowledge_id": input.KnowledgeID,
 		"parent_id": input.ParentID, "slug": input.Slug, "reason": input.Reason,
+		"project_id": input.ProjectID,
 	})
 	if err := s.store.AppendPetEvent(ctx, domain.PetEvent{
 		ID: domain.NewID("pet_event"), At: s.now().UTC(), Actor: "pet", Kind: operation,
@@ -152,9 +159,16 @@ func (s *Service) petKnowledgeTriage(ctx context.Context, claims agentapi.Claims
 	}
 
 	var target string
-	if operation == petKnowledgeMove {
+	switch operation {
+	case petKnowledgeCreateTopic:
+		topic, createErr := s.knowledgeVault.CreateTopic(ctx, input.ProjectID, input.ParentID, input.Slug, input.Title)
+		if createErr != nil {
+			return "", createErr
+		}
+		input.KnowledgeID, target = topic.ID, topic.Path
+	case petKnowledgeMove:
 		target, err = s.knowledgeVault.MoveDocument(ctx, input.KnowledgeID, input.ParentID, input.Slug, "")
-	} else {
+	case petKnowledgeArchive:
 		target, err = s.knowledgeVault.ArchiveDocument(ctx, input.KnowledgeID, "")
 	}
 	if err != nil {

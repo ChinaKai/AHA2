@@ -38,6 +38,7 @@ const (
 	PreflightStageWorktree       = "worktree"
 	PreflightStagePendingChanges = "pending_changes"
 	PreflightStageLineEndings    = "line_endings"
+	preflightRemoteAlignment     = "remote_alignment"
 
 	// SyncEventConflict is the pet-facing conflict event. It fires once per
 	// (local HEAD, remote HEAD) pair and contains commits plus file names only.
@@ -87,6 +88,12 @@ type AutoSyncStatus struct {
 	Failures       int             `json:"failures,omitempty"`
 	NextRetryAt    string          `json:"next_retry_at,omitempty"`
 	PreflightDone  bool            `json:"preflight_done"`
+
+	// Active means the local commit loop is enabled, past preflight and unpaused.
+	// A remote fast-forward never changes the last local commit.
+	LocalAutoCommitActive bool   `json:"local_auto_commit_active"`
+	LastLocalCommitAt     string `json:"last_local_commit_at,omitempty"`
+	LastLocalCommit       string `json:"last_local_commit,omitempty"`
 }
 
 // SyncerConfig carries test seams and production defaults. Zero values use the
@@ -137,6 +144,7 @@ type autoSyncState struct {
 	writeRequestedAt         time.Time
 	preflightVersion         int
 	lastRemoteAttempt        time.Time
+	lastPausedLog            time.Time
 	lastEventKey             string
 }
 
@@ -156,6 +164,10 @@ type autoSyncStateFile struct {
 	ConflictKey        string          `json:"conflict_key,omitempty"`
 	ConflictDetail     string          `json:"conflict_detail,omitempty"`
 	ConflictEmittedKey string          `json:"conflict_emitted_key,omitempty"`
+
+	LocalAutoCommitActive bool   `json:"local_auto_commit_active"`
+	LastLocalCommitAt     string `json:"last_local_commit_at,omitempty"`
+	LastLocalCommit       string `json:"last_local_commit,omitempty"`
 }
 
 // Syncer owns the background loop. Manager owns the vault, Git owns the
@@ -359,8 +371,14 @@ func (s *Syncer) Status() AutoSyncStatus {
 	}
 	status.LastSyncAt = formatSyncTime(s.state.lastSyncAt)
 	status.LastCommitAt = formatSyncTime(s.state.lastCommitAt)
+	status.LocalAutoCommitActive = s.state.localAutoCommitActive()
+	status.LastLocalCommit, status.LastLocalCommitAt = status.LastCommit, status.LastCommitAt
 	status.NextRetryAt = formatSyncTime(s.state.nextAttempt)
 	return status
+}
+
+func (s *autoSyncState) localAutoCommitActive() bool {
+	return s.enabled && !s.paused && s.preflightVersion >= AutoSyncPreflightVersion
 }
 
 // StatusLive is the settings read model. While paused it refreshes pending and
@@ -432,7 +450,16 @@ func (s *Syncer) runCycle(ctx context.Context, force bool) {
 		return
 	}
 	if s.state.paused {
+		reason := s.state.pauseReason
+		now := s.now()
+		logDue := force || now.Sub(s.state.lastPausedLog) >= s.config.RemoteInterval
+		if logDue {
+			s.state.lastPausedLog = now
+		}
 		s.mu.Unlock()
+		if logDue {
+			log.Printf("knowledge auto-sync paused (%s): cycle skipped", sanitizeSyncDetail(reason))
+		}
 		return
 	}
 	s.state.running = true
@@ -466,10 +493,22 @@ func (s *Syncer) cycle(ctx context.Context, force bool) {
 
 	s.mu.Lock()
 	preflightNeeded := s.state.preflightVersion < AutoSyncPreflightVersion
+	nextAttempt := s.state.nextAttempt
 	s.mu.Unlock()
 	if preflightNeeded {
+		if !force && s.now().Before(nextAttempt) {
+			return
+		}
 		stage, err := s.runPreflight(ctx)
 		if err != nil {
+			if stage == preflightRemoteAlignment {
+				if errors.Is(err, ErrGitDiverged) {
+					s.handleConflict(ctx, git)
+				} else {
+					s.backoff("preflight_remote_alignment", err)
+				}
+				return
+			}
 			detail := sanitizeSyncDetail(err.Error())
 			s.pausePreflight(stage, detail)
 			prefix := "自动同步预检失败："
@@ -602,7 +641,7 @@ func (s *Syncer) cycle(ctx context.Context, force bool) {
 	// Backoff applies to network work only: local auto-commits keep working
 	// while an unreachable remote waits for its next retry.
 	s.mu.Lock()
-	nextAttempt := s.state.nextAttempt
+	nextAttempt = s.state.nextAttempt
 	s.mu.Unlock()
 	if !force && !nextAttempt.IsZero() && now.Before(nextAttempt) {
 		return
@@ -795,15 +834,30 @@ func (s *Syncer) runPreflight(ctx context.Context) (string, error) {
 			s.applyScan(scan)
 			return PreflightStagePendingChanges, fmt.Errorf("preflight 自动提交没有进展；保留现场并暂停。%s", blockedDetailText(scan.Blocked))
 		}
+		if result.Committed {
+			s.mu.Lock()
+			s.state.lastCommit, s.state.lastCommitAt = result.Commit, s.now()
+			s.mu.Unlock()
+		}
 	}
+	unlock := git.lockRepo()
+	defer unlock()
 	if clean, changed, err := git.isClean(ctx); err != nil {
 		return PreflightStageWorktree, err
 	} else if !clean {
 		return PreflightStagePendingChanges, fmt.Errorf("%w：仍有 %d 个改动", ErrGitDirty, changed)
 	}
+	if err := git.requireNoGitOperation(ctx); err != nil {
+		return PreflightStageWorktree, err
+	}
+	if _, err := os.Lstat(filepath.Join(git.vaultPath, gitAttributesFile)); os.IsNotExist(err) {
+		if err := git.alignBeforeTextPolicy(ctx); err != nil {
+			return preflightRemoteAlignment, err
+		}
+	}
 	// 2. Policy file and repo-local autocrlf. A missing .gitattributes is
 	//    created with `* text=auto eol=lf`; an existing one is never rewritten.
-	policy, err := git.EnsureTextPolicy(ctx)
+	policy, err := git.ensureTextPolicy(ctx)
 	if err != nil {
 		return PreflightStageLineEndings, err
 	}
@@ -820,7 +874,7 @@ func (s *Syncer) runPreflight(ctx context.Context) (string, error) {
 	//    nothing and creates no commit. `-text` files are never staged by
 	//    renormalize, and any `eol=crlf` file with a CRLF blob already failed
 	//    the step-0 gate, so this cannot silently rewrite an owner policy.
-	renormalized, err := git.Renormalize(ctx)
+	renormalized, err := git.renormalize(ctx)
 	if err != nil {
 		return PreflightStageLineEndings, err
 	}
@@ -828,6 +882,9 @@ func (s *Syncer) runPreflight(ctx context.Context) (string, error) {
 		log.Printf("knowledge auto-sync preflight warning: %s", renormalized.Warning)
 	}
 	s.mu.Lock()
+	if renormalized.Committed {
+		s.state.lastCommit, s.state.lastCommitAt = renormalized.After, s.now()
+	}
 	// A warning is durable: a normal sync success must not hide a failed
 	// backup-tag creation. A later clean preflight clears it.
 	s.state.warning = sanitizeSyncDetail(renormalized.Warning)
@@ -845,6 +902,31 @@ func (s *Syncer) runPreflight(ctx context.Context) (string, error) {
 	return "", nil
 }
 
+// alignBeforeTextPolicy runs under the repo lock on a clean worktree.
+// Refreshing origin first distinguishes a new branch from divergence and
+// lets us reuse a policy another device already committed.
+func (g *Git) alignBeforeTextPolicy(ctx context.Context) error {
+	branch := g.configuredBranch(ctx)
+	if err := g.fetchOrigin(ctx, branch); err != nil {
+		if errors.Is(err, ErrGitRemoteMissing) || errors.Is(err, ErrGitRemoteBranchMissing) {
+			return nil
+		}
+		return err
+	}
+	ahead, behind, ok := g.aheadBehind(ctx, branch)
+	if !ok {
+		return errors.New("could not compare the local vault with its fetched remote branch")
+	}
+	if ahead > 0 && behind > 0 {
+		return ErrGitDiverged
+	}
+	if behind > 0 {
+		_, err := g.pull(ctx, false)
+		return err
+	}
+	return nil
+}
+
 func (s *Syncer) handleConflict(ctx context.Context, git *Git) {
 	branch := git.configuredBranch(ctx)
 	local := strings.TrimSpace(git.commandOrEmpty(ctx, "rev-parse", "--verify", "HEAD"))
@@ -854,6 +936,7 @@ func (s *Syncer) handleConflict(ctx context.Context, git *Git) {
 
 	s.mu.Lock()
 	s.state.paused = true
+	s.state.lastPausedLog = s.now()
 	s.state.pauseReason = "conflict"
 	s.state.preflightStage = ""
 	s.state.conflict = true
@@ -867,7 +950,7 @@ func (s *Syncer) handleConflict(ctx context.Context, git *Git) {
 	s.saveState()
 	if emit {
 		s.emit(SyncEventConflict, detail)
-		log.Printf("knowledge sync conflict: %s", detail)
+		log.Printf("knowledge auto-sync paused (conflict): %s", detail)
 	}
 }
 
@@ -960,6 +1043,7 @@ func (s *Syncer) pause(reason, detail string) {
 	s.mu.Lock()
 	changed := !s.state.paused || s.state.pauseReason != reason
 	s.state.paused = true
+	s.state.lastPausedLog = s.now()
 	s.state.pauseReason = reason
 	s.state.preflightStage = ""
 	s.state.lastError = sanitizeSyncDetail(detail)
@@ -977,6 +1061,7 @@ func (s *Syncer) pausePreflight(stage, detail string) {
 	s.mu.Lock()
 	changed := !s.state.paused || s.state.pauseReason != "preflight_failed" || s.state.preflightStage != stage
 	s.state.paused = true
+	s.state.lastPausedLog = s.now()
 	s.state.pauseReason = "preflight_failed"
 	s.state.preflightStage = normalizePreflightStage(stage)
 	s.state.lastError = sanitizeSyncDetail(detail)
@@ -1013,6 +1098,7 @@ func (s *Syncer) backoff(reason string, err error) {
 	paused := s.state.failures >= s.config.MaxFailures
 	if paused {
 		s.state.paused = true
+		s.state.lastPausedLog = s.now()
 		s.state.pauseReason = reason
 		s.state.preflightStage = ""
 	}
@@ -1020,6 +1106,7 @@ func (s *Syncer) backoff(reason string, err error) {
 	s.mu.Unlock()
 	s.saveState()
 	if paused {
+		log.Printf("knowledge auto-sync paused (%s): %s", reason, sanitizeSyncDetail(err.Error()))
 		s.emitOnce(fmt.Sprintf("paused:%s:%d", reason, failures), SyncEventPaused,
 			fmt.Sprintf("知识库自动同步连续失败 %d 次，已暂停：%s", failures, sanitizeSyncDetail(err.Error())))
 	}
@@ -1078,6 +1165,10 @@ func (s *Syncer) loadState() {
 	s.state.lastSyncAt = parseSyncTime(file.LastSyncAt)
 	s.state.lastCommitAt = parseSyncTime(file.LastCommitAt)
 	s.state.lastCommit = file.LastCommit
+	if file.LastLocalCommit != "" {
+		s.state.lastCommit = file.LastLocalCommit
+		s.state.lastCommitAt = parseSyncTime(file.LastLocalCommitAt)
+	}
 	s.state.lastError = file.LastError
 	s.state.warning = file.Warning
 	s.state.pauseReason = file.PauseReason
@@ -1130,6 +1221,10 @@ func (s *Syncer) saveState() {
 		ConflictKey:        s.state.conflictKey,
 		ConflictDetail:     s.state.conflictDetail,
 		ConflictEmittedKey: s.state.conflictEmittedKey,
+
+		LocalAutoCommitActive: s.state.localAutoCommitActive(),
+		LastLocalCommitAt:     formatSyncTime(s.state.lastCommitAt),
+		LastLocalCommit:       s.state.lastCommit,
 	}
 	file.Blocked, file.BlockedTotal = normalizeBlockedChanges(file.Blocked, file.BlockedTotal)
 	s.mu.Unlock()

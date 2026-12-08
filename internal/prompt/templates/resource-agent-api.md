@@ -206,6 +206,8 @@ Revise sends `entry_id` and the current `base_revision` from a fresh read:
 {"mode":"revise","entry_id":"knowledge_...","base_revision":2,"type":"practice","title":"...","summary":"...","body":"..."}
 ```
 
+In a writable Main Turn using a bound project vault, create a topic with `{"mode":"create_topic","title":"Systems","slug":"systems"}`. Omit `parent_id` to use the project root, or supply the ID of an existing topic index in the same project. Use the returned `entry.id` as `parent_id` when moving an inbox entry with `{"mode":"move","entry_id":"knowledge_...","parent_id":"knowledge_..."}`.
+
 The response `source` names the store that served the write (`vault` or `legacy`); a legacy write is a proposal, so treat a revision as current only after it reports verified. Use the new endpoints even when `source` is `legacy`.
 
 Feedback uses `{"entry_id":"knowledge_...","kind":"helped|stale|wrong"}`. Take the entry ID from `GET /api/v1/agent/knowledge`; feedback follows the same read source as the list, so it never writes the legacy tables for vault knowledge.

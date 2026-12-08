@@ -35,9 +35,9 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_knowledge_read", "List knowledge metadata or read one entry.", []petMCPAction{
 		{"list", "aha_list_knowledge"}, {"get", "aha_knowledge_detail"},
 	}},
-	{"aha_knowledge_write", "Propose changes, request deletion, move to a topic, or archive.", []petMCPAction{
+	{"aha_knowledge_write", "Write knowledge.", []petMCPAction{
 		{"submit", "aha_submit_knowledge"}, {"request_delete", "aha_delete_knowledge"},
-		{"move", petKnowledgeMove}, {"archive", petKnowledgeArchive},
+		{"move", petKnowledgeMove}, {"archive", petKnowledgeArchive}, {"create_topic", petKnowledgeCreateTopic},
 	}},
 	{"aha_skill_read", "List Skills or read one Skill, optionally including its files.", []petMCPAction{
 		{"list", "aha_list_skills"}, {"get", "aha_skill_detail"},
@@ -136,12 +136,22 @@ var petMCPGroups = []petMCPGroup{
 }
 
 const (
-	petKnowledgeMove    = "knowledge_move"
-	petKnowledgeArchive = "knowledge_archive"
+	petKnowledgeMove        = "knowledge_move"
+	petKnowledgeArchive     = "knowledge_archive"
+	petKnowledgeCreateTopic = "knowledge_create_topic"
 )
 
 // These handlers have no standalone MCP name or legacy alias.
 var petMCPGroupedInputs = map[string]map[string]any{
+	petKnowledgeCreateTopic: {
+		"required": []string{"project_id", "slug", "title"},
+		"properties": map[string]any{
+			"project_id": map[string]any{"type": "string"},
+			"slug":       map[string]any{"type": "string"},
+			"title":      map[string]any{"type": "string"},
+			"parent_id":  map[string]any{"type": "string"},
+		},
+	},
 	petKnowledgeMove: {
 		"required": []string{"knowledge_id", "parent_id"},
 		"properties": map[string]any{

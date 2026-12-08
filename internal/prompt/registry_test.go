@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"text/template"
@@ -14,7 +17,87 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
 	"github.com/ChinaKai/AHA2/internal/store"
+	"github.com/ChinaKai/AHA2/internal/workspace"
 )
+
+func TestKnowledgeSnapshotMaterializesCollidingSlugsAndLinks(t *testing.T) {
+	workDir := t.TempDir()
+	root := filepath.Join(workDir, ".aha2-context", "task-test", "shared-test")
+	input := BuildInput{
+		ProjectKnowledge: []domain.KnowledgeEntry{
+			{ID: "root", Title: "Root", IsIndex: true},
+			{ID: "topic", Title: "Topic", ParentID: "root", Slug: "same", IsIndex: true, Type: "navigation"},
+			{ID: "leaf-a", Title: "Leaf A", ParentID: "root", Slug: "same", Body: "First body."},
+			{ID: "leaf-b", Title: "Leaf B", ParentID: "root", Slug: "same", Body: "Second body."},
+			{ID: "leaf-c", Title: "Leaf C", ParentID: "root", Slug: "Same", Body: "Case-sensitive body."},
+			{ID: "extension", Title: "Extension topic", ParentID: "root", Slug: "same.md", IsIndex: true},
+			{ID: "child-a", Title: "Child A", ParentID: "topic", Slug: "name with spaces", Body: "First child."},
+			{ID: "child-b", Title: "Child B", ParentID: "topic", Slug: "name with spaces", Body: "Second child."},
+			{ID: "extension-child", Title: "Extension child", ParentID: "extension", Slug: "note", Body: "Extension body."},
+			{ID: "nav", Title: "Navigation topic", ParentID: "root", Slug: "navigation", IsIndex: true},
+			{ID: "nav-child", Title: "Navigation child", ParentID: "nav", Slug: "note", Body: "Navigation body."},
+		},
+		GlobalKnowledge: []domain.KnowledgeEntry{
+			{ID: "global-a", Title: "Global A", Slug: "same", Body: "First global."},
+			{ID: "global-b", Title: "Global B", Slug: "same", Body: "Second global."},
+		},
+		StaleKnowledge: []domain.KnowledgeEntry{
+			{ID: "stale-b-c", Scope: "project", Title: "Stale B", Slug: "old", Body: "Second stale."},
+			{ID: "b-c", Scope: "project", Title: "Stale A", Slug: "old-stale", Body: "First stale."},
+		},
+	}
+	resources := knowledgeResources(input, root)
+	files := map[string]string{}
+	pathByID := map[string]string{}
+	folded := map[string]string{}
+	for _, resource := range resources {
+		key := strings.ToLower(resource.Path)
+		if prev, exists := folded[key]; exists {
+			t.Fatalf("%s and %s share the path %s", resource.ID, prev, resource.Path)
+		}
+		folded[key] = resource.ID
+		files[resource.Path] = resource.Content
+		pathByID[resource.ID] = resource.Path
+	}
+	if got := len(resources); got != len(input.ProjectKnowledge)+len(input.GlobalKnowledge)+len(input.StaleKnowledge)+3 {
+		t.Fatalf("materialization lost entries: %d resources", got)
+	}
+	if err := workspace.MaterializeContext(t.Context(), domain.Workspace{Transport: "native"}, workDir, root, files); err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range resources {
+		if got, err := os.ReadFile(resource.Path); err != nil || string(got) != resource.Content {
+			t.Fatalf("materialized %s = %q, %v", resource.ID, got, err)
+		}
+	}
+	for _, pair := range [][2]string{
+		{"knowledge-project-index", "knowledge-topic"}, {"knowledge-project-index", "knowledge-leaf-a"},
+		{"knowledge-project-index", "knowledge-leaf-b"}, {"knowledge-project-index", "knowledge-leaf-c"},
+		{"knowledge-project-index", "knowledge-extension"}, {"knowledge-project-index", "knowledge-nav"},
+		{"knowledge-topic", "knowledge-child-a"}, {"knowledge-topic", "knowledge-child-b"},
+		{"knowledge-extension", "knowledge-extension-child"}, {"knowledge-nav", "knowledge-nav-child"},
+		{"knowledge-global-index", "knowledge-global-a"}, {"knowledge-global-index", "knowledge-global-b"},
+		{"knowledge-pending-updates", "knowledge-stale-b-c"}, {"knowledge-pending-updates", "knowledge-stale-stale-b-c"},
+	} {
+		from, to := pathByID[pair[0]], pathByID[pair[1]]
+		relative, err := filepath.Rel(filepath.Dir(from), to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := (&url.URL{Path: filepath.ToSlash(relative)}).EscapedPath()
+		if !strings.Contains(files[from], "("+link+")") {
+			t.Errorf("%s does not link to %s (%s)", pair[0], pair[1], link)
+		}
+	}
+	slices.Reverse(input.ProjectKnowledge)
+	slices.Reverse(input.GlobalKnowledge)
+	slices.Reverse(input.StaleKnowledge)
+	for _, resource := range knowledgeResources(input, root) {
+		if resource.Path != pathByID[resource.ID] {
+			t.Errorf("%s changed path after reordering input: %s", resource.ID, resource.Path)
+		}
+	}
+}
 
 func TestEngineRoutesTemplatesAndBuildsContextManifest(t *testing.T) {
 	t.Parallel()

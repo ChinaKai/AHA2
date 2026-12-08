@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -50,8 +51,16 @@ func deleteTestHealthClient(status int) *http.Client {
 
 func newDeleteTestFixture(t *testing.T) *deleteTestFixture {
 	t.Helper()
+	return newDeleteTestFixtureWithSync(t, false)
+}
+
+func newDeleteTestFixtureWithSync(t *testing.T, enabled bool) *deleteTestFixture {
+	t.Helper()
 	database, databasePath := openTestStore(t)
 	ctx := context.Background()
+	if err := database.PutSyncSettings(ctx, domain.SyncSettings{Scope: "default", Enabled: enabled, IntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
 	dataDir := filepath.Dir(databasePath)
 	for _, table := range []string{
 		"channel_knowledge_grants", "channel_knowledge_policies",
@@ -615,14 +624,18 @@ func TestExecuteKnowledgeDeletionRollsBackOnInjectedError(t *testing.T) {
 }
 
 func TestExecuteKnowledgeDeletionWritesSyncTombstones(t *testing.T) {
-	fixture := newDeleteTestFixture(t)
+	fixture := newDeleteTestFixtureWithSync(t, true)
+	plan, _, _, _, err := loadDeletePrep(fixture.prepDir)
+	if err != nil || plan.SyncTombstonesPlanned != 7 || plan.SkillSyncTombstonesPlanned != 15 || plan.SyncTombstonesWritten != 0 {
+		t.Fatalf("delete-prep plan counts = %+v, %v", plan, err)
+	}
 	options := fixture.options(true)
 	options.DeleteSkills = true
 	report, err := ExecuteKnowledgeDeletion(context.Background(), options)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	if !report.DeleteExecuted {
+	if !report.DeleteExecuted || report.SyncTombstonesPlanned != 22 || report.SyncTombstonesWritten != 22 {
 		t.Fatalf("report = %+v", report)
 	}
 	fixture.assertKnowledgeCounts(t, 0, 0, 0, 0, 0, 0)
@@ -649,12 +662,12 @@ func TestExecuteKnowledgeDeletionWritesSyncTombstones(t *testing.T) {
 }
 
 func TestExecuteKnowledgeDeletionDryRunWritesNoSyncTombstones(t *testing.T) {
-	fixture := newDeleteTestFixture(t)
+	fixture := newDeleteTestFixtureWithSync(t, true)
 	report, err := ExecuteKnowledgeDeletion(context.Background(), fixture.options(false))
 	if err != nil {
 		t.Fatalf("dry-run: %v", err)
 	}
-	if report.DeleteExecuted {
+	if report.DeleteExecuted || report.SyncTombstonesPlanned != 7 || report.SyncTombstonesWritten != 0 {
 		t.Fatalf("dry-run report = %+v", report)
 	}
 	if got := deleteTestTableCount(t, fixture.databasePath, "sync_tombstones"); got != 0 {
@@ -664,7 +677,7 @@ func TestExecuteKnowledgeDeletionDryRunWritesNoSyncTombstones(t *testing.T) {
 }
 
 func TestExecuteKnowledgeDeletionWritesNoSkillTombstonesWithoutFlag(t *testing.T) {
-	fixture := newDeleteTestFixture(t)
+	fixture := newDeleteTestFixtureWithSync(t, true)
 	report, err := ExecuteKnowledgeDeletion(context.Background(), fixture.options(true))
 	if err != nil {
 		t.Fatalf("execute: %v", err)
@@ -683,8 +696,32 @@ func TestExecuteKnowledgeDeletionWritesNoSkillTombstonesWithoutFlag(t *testing.T
 	}
 }
 
+func TestExecuteKnowledgeDeletionWithoutActiveProfileSync(t *testing.T) {
+	for _, tc := range []struct {
+		objectType string
+		want       int
+	}{
+		{objectType: "project", want: 0},
+		{objectType: deleteSyncKnowledge, want: 7},
+	} {
+		t.Run(tc.objectType, func(t *testing.T) {
+			fixture := newDeleteTestFixture(t)
+			execTestSQL(t, fixture.databasePath, `INSERT INTO sync_applied(idempotency_key,scope,object_type,object_id,applied_at)
+				VALUES('old-sync-event','default',?,'knowledge_test_1','2026-11-16T00:00:00Z')`, tc.objectType)
+			report, err := ExecuteKnowledgeDeletion(t.Context(), fixture.options(true))
+			if err != nil || !report.DeleteExecuted || report.SyncTombstonesWritten != tc.want || report.SyncTombstonesPlanned != tc.want {
+				t.Fatalf("execute = %+v, %v; want %d tombstones", report, err, tc.want)
+			}
+			if got := deleteTestTableCount(t, fixture.databasePath, "sync_tombstones"); got != tc.want {
+				t.Fatalf("sync_tombstones = %d, want %d", got, tc.want)
+			}
+			fixture.assertKnowledgeCounts(t, 0, 0, 0, 0, 15, 0)
+		})
+	}
+}
+
 func TestExecuteKnowledgeDeletionRollsBackWhenTombstoneWriteFails(t *testing.T) {
-	fixture := newDeleteTestFixture(t)
+	fixture := newDeleteTestFixtureWithSync(t, true)
 	execTestSQL(t, fixture.databasePath, `CREATE TRIGGER delete_test_fail_tombstones
 		BEFORE INSERT ON sync_tombstones BEGIN SELECT RAISE(ABORT,'injected tombstone failure'); END`)
 	options := fixture.options(true)
@@ -703,7 +740,7 @@ func TestExecuteKnowledgeDeletionRollsBackWhenTombstoneWriteFails(t *testing.T) 
 }
 
 func TestExecuteKnowledgeDeletionUpsertsExistingSyncTombstones(t *testing.T) {
-	fixture := newDeleteTestFixture(t)
+	fixture := newDeleteTestFixtureWithSync(t, true)
 	execTestSQL(t, fixture.databasePath, `INSERT INTO sync_tombstones(object_type,object_id,version,sync_key,deleted_at)
 		VALUES('knowledge','knowledge_test_1','0','existing-key','2026-11-15T00:00:00Z')`)
 	report, err := ExecuteKnowledgeDeletion(context.Background(), fixture.options(true))
@@ -721,7 +758,7 @@ func TestExecuteKnowledgeDeletionUpsertsExistingSyncTombstones(t *testing.T) {
 }
 
 func TestExecuteKnowledgeDeletionSkipsKnowledgeRootSyncTombstones(t *testing.T) {
-	fixture := newDeleteTestFixture(t)
+	fixture := newDeleteTestFixtureWithSync(t, true)
 	if _, err := ExecuteKnowledgeDeletion(context.Background(), fixture.options(true)); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -771,7 +808,7 @@ func TestExecuteKnowledgeDeletionSkipsKnowledgeRootSyncTombstones(t *testing.T) 
 }
 
 func TestExecuteKnowledgeDeletionProposalTombstoneFallsBackToCreatedAt(t *testing.T) {
-	fixture := newDeleteTestFixture(t)
+	fixture := newDeleteTestFixtureWithSync(t, true)
 	createdAt := "2026-09-07T09:40:41.3609763Z"
 	execTestSQL(t, fixture.databasePath, `UPDATE knowledge_proposals SET updated_at='', created_at=? WHERE id='proposal_test_1'`, createdAt)
 	if _, err := ExecuteKnowledgeDeletion(context.Background(), fixture.options(true)); err != nil {

@@ -633,6 +633,10 @@ func (f failingKnowledgeVault) RuntimeWriteEnabled() bool                       
 func (f failingKnowledgeVault) WriteKnowledge(context.Context, knowledgevault.WriteRequest) (knowledgevault.WriteResult, error) {
 	return knowledgevault.WriteResult{}, f.err
 }
+func (f failingKnowledgeVault) CreateTopic(context.Context, string, string, string, string) (knowledgevault.WriteResult, error) {
+	return knowledgevault.WriteResult{}, f.err
+}
+
 func (f failingKnowledgeVault) MoveDocument(context.Context, string, string, string, string) (string, error) {
 	return "", f.err
 }

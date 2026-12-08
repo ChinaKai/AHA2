@@ -360,9 +360,9 @@ func (s *Service) SubmitAgentKnowledgeMCPEntry(ctx context.Context, claims agent
 	if mode == "" {
 		mode = knowledgevault.WriteModeCreate
 	}
-	if mode != knowledgevault.WriteModeCreate && mode != knowledgevault.WriteModeRevise {
+	if mode != knowledgevault.WriteModeCreate && mode != knowledgevault.WriteModeRevise && mode != knowledgevault.WriteModeCreateTopic {
 		return AgentKnowledgeMCPWriteResult{}, &knowledgevault.WriteError{
-			Code: knowledgevault.WriteErrorValidation, Message: "mode must be create or revise",
+			Code: knowledgevault.WriteErrorValidation, Message: "mode must be create, revise, move, archive, or create_topic",
 		}
 	}
 	scope := strings.ToLower(strings.TrimSpace(input.Scope))
@@ -412,6 +412,7 @@ func (s *Service) SubmitAgentKnowledgeMCPEntry(ctx context.Context, claims agent
 		Mode: mode, Scope: scope, EntryID: input.EntryID, BaseRevision: input.BaseRevision,
 		Type: input.Type, Title: input.Title, Summary: input.Summary, Body: input.Body,
 		SearchQuery: input.SearchQuery, DuplicateAck: input.DuplicateAck,
+		ParentID: input.ParentID, Slug: input.Slug,
 	})
 	if err != nil {
 		return AgentKnowledgeMCPWriteResult{}, err

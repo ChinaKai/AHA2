@@ -145,6 +145,9 @@ type DeleteExecuteReport struct {
 	Before DeleteCounts  `json:"before"`
 	After  *DeleteCounts `json:"after,omitempty"`
 
+	SyncTombstonesPlanned int `json:"sync_tombstones_planned"`
+	SyncTombstonesWritten int `json:"sync_tombstones_written"`
+
 	Policies         []DeletePolicyRecord `json:"channel_knowledge_policies"`
 	DeletedPolicyIDs []string             `json:"deleted_policy_ids"`
 	Skills           []DeleteSkillRecord  `json:"skills"`
@@ -464,6 +467,11 @@ func inspectKnowledgeDeletion(ctx context.Context, paths deleteExecutePaths, opt
 	report.Policies = policies
 	report.Skills = skills
 	report.BlockingTaskRefs = refs
+	tombstones, err := collectDeleteSyncTombstones(ctx, database, options.DeleteSkills)
+	if err != nil {
+		return report, err
+	}
+	report.SyncTombstonesPlanned = len(tombstones)
 	for _, problem := range deleteStateProblems(plan, planTables, counts, len(policies)) {
 		report.Warnings = append(report.Warnings, problem)
 	}
@@ -535,6 +543,7 @@ func executeKnowledgeDeletion(ctx context.Context, paths deleteExecutePaths, opt
 	if err != nil {
 		return report, err
 	}
+	report.SyncTombstonesPlanned = len(tombstones)
 
 	for _, policy := range policies {
 		report.DeletedPolicyIDs = append(report.DeletedPolicyIDs, policy.ID)
@@ -576,6 +585,7 @@ func executeKnowledgeDeletion(ctx context.Context, paths deleteExecutePaths, opt
 	}
 
 	report.DeleteExecuted = true
+	report.SyncTombstonesWritten = len(tombstones)
 	if options.DeleteSkills {
 		report.SkillsDeleted = len(skills)
 	}
@@ -612,6 +622,35 @@ type deleteSyncTombstone struct {
 	Version    string
 }
 
+func deleteNeedsSyncTombstones(ctx context.Context, queryer deleteQueryer) (bool, error) {
+	for _, check := range []struct {
+		table string
+		where string
+		args  []any
+	}{
+		{table: "sync_settings", where: "enabled <> 0"},
+		{table: "sync_applied", where: "object_type IN (?,?,?,?)",
+			args: []any{deleteSyncKnowledge, deleteSyncKnowledgeProposal, deleteSyncKnowledgeBinding, deleteSyncSkill}},
+	} {
+		exists, err := deleteTableExists(ctx, queryer, check.table)
+		if err != nil {
+			return false, err
+		}
+		if !exists {
+			continue
+		}
+		var found bool
+		query := "SELECT EXISTS(SELECT 1 FROM " + quoteIdentifier(check.table) + " WHERE " + check.where + ")"
+		if err := queryer.QueryRowContext(ctx, query, check.args...).Scan(&found); err != nil {
+			return false, fmt.Errorf("check Profile Sync in %s: %w", check.table, err)
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // collectDeleteSyncTombstones reads the identity of every synchronized row the
 // execute path is about to remove. Skills are only included with -delete-skills,
 // matching the row delete. knowledge_libraries is intentionally absent: it has
@@ -625,6 +664,10 @@ type deleteSyncTombstone struct {
 // that needs to disappear from peers must be handled by the library/project
 // delete path with its container, not as a lone knowledge object.
 func collectDeleteSyncTombstones(ctx context.Context, queryer deleteQueryer, includeSkills bool) ([]deleteSyncTombstone, error) {
+	needed, err := deleteNeedsSyncTombstones(ctx, queryer)
+	if err != nil || !needed {
+		return nil, err
+	}
 	tombstones := []deleteSyncTombstone{}
 	rows, err := queryer.QueryContext(ctx, `SELECT id,revision FROM `+quoteIdentifier("knowledge_entries")+` WHERE is_index=0 ORDER BY id`)
 	if err != nil {

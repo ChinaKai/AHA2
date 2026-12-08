@@ -198,7 +198,7 @@ func (s *Service) knowledgeMCPDetail() domain.MCPServer {
 		"knowledge_guide":    "读取知识库静态指南；不暴露内部路径或凭据。",
 		"skill_list":         "列出当前 Task 已选 Skill 的元数据；不包含打包文件、vault key 或内部路径。",
 		"skill_get":          "只读读取当前 Task 已选 Skill 的说明；不包含打包文件、vault key 或内部路径。",
-		"knowledge_submit":   "向当前 Project 提交 create/revise 候选；Main 专用，仅 project scope，不支持发布、删除或审核。",
+		"knowledge_submit":   "仅限可写 Main Turn。提交当前 Project 的知识候选，或创建主题、移动 inbox 条目和归档知识。候选按项目规则审核。",
 		"knowledge_feedback": "为当前可读范围内的一条知识记录 helped/stale/wrong；Main 专用。",
 	}
 	tools := make([]domain.MCPTool, 0, len(knowledgeMCPReadToolNames)+len(knowledgeMCPWriteToolNames))

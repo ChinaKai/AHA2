@@ -100,9 +100,10 @@ Agent 读取、技能加载和写入都跟随同一个 owner 总开关，没有�
 
 - 写入来源跟随实际读取来源。项目正在读 vault 时，`POST /api/v1/agent/knowledge/entries` 与 `/feedback` 写 vault；读旧表的项目继续走旧知识 proposal/反馈流程，不会双写。
 - 支持开关 `AHA2_KNOWLEDGE_VAULT_RUNTIME_WRITE=false`（或 `--knowledge-vault-runtime-write=false`）关闭写入时，正在读 vault 的项目返回 409 `knowledge_vault_write_disabled`，**不会**回退到旧表，避免同一 Turn 出现 vault 读、legacy 写的分裂；重新打开后立即恢复。此开关仅用于支持诊断，默认 true，不在 Web 展示。
-- `POST /api/v1/agent/knowledge/entries` 支持 `mode=create|revise`。create 必须提供六种规范 `type` 之一、`title`、`summary`、`body`、以及 `search_query` 或 `duplicate_ack`；服务端按标题分配文件名，不接受客户端路径。与已有文档高度相似（Dice 相似度 ≥ 0.8）的 create 返回 409 `duplicate_knowledge` 与 `duplicate_candidates`，确认后可带 `duplicate_ack` 重试。
+- `POST /api/v1/agent/knowledge/entries` 支持 `mode=create|revise|create_topic|move|archive`。create 必须提供六种规范 `type` 之一、`title`、`summary`、`body`、以及 `search_query` 或 `duplicate_ack`；服务端按标题分配文件名，不接受客户端路径。与已有文档高度相似（Dice 相似度 ≥ 0.8）的 create 返回 409 `duplicate_knowledge` 与 `duplicate_candidates`，确认后可带 `duplicate_ack` 重试。
 - revise 必须提供 `entry_id` 和 `base_revision`（可选 `base_hash`）；revision 或 hash 与磁盘不一致返回 409 `knowledge_revision_conflict`，不会覆盖更新版本。写入成功后 revision + 1 并同步重建索引。
-- 路径策略：项目知识只能写入已存在的 topic group（含 `index.md` 的子目录）或 `projects/<slug>/inbox/`；全局知识只能进入 `global/inbox/`。Agent 不能创建项目根、topic group、`index.md`、`skills`、`archive`、`orphans`、`.trash`，路径穿越、绝对路径、反斜杠和 symlink 目标一律拒绝。
+- 普通知识写入目标为已有 topic group（含 `index.md` 的子目录）、`projects/<slug>/inbox/` 或 `global/inbox/`。路径策略禁止直接写项目根、索引页、`skills`、`archive`、`orphans`、`.trash`，也禁止路径穿越、绝对路径、反斜杠和 symlink 目标。
+- 可写 Main Turn 可用 `create_topic` 在已绑定的项目中创建主题索引。提供 `title`、`slug`，可选 `parent_id` 指向同项目的父主题，省略时使用项目根。用返回的 `entry.id` 作为 `move` 的 `parent_id`，即可把 inbox 条目移入新主题。宠物使用 `aha_knowledge_write` 的 `create_topic` 动作，另需 `project_id` 和实时 `manage_knowledge` 权限。
 - `POST /api/v1/agent/knowledge/feedback` 支持 `helped|stale|wrong`。`stale`/`wrong` 只改 frontmatter `status` 并进入待修订队列，不改正文、不增加 revision；`helped` 只记录正向反馈。两种来源都不会因反馈改写正文。反馈按条目 ID 跟随实际读取源：global 条目不依赖项目绑定，全局知识读 vault 时就写 vault；不会因为项目未绑定而写旧表。
 - 原子性：临时文件写入并 fsync 后 rename，随后重建索引；任一步失败会恢复旧文件并回滚索引重建，不留下半写文件。审计（`source_task`、`source_turn`、旧 revision、diff 摘要、writer）与幂等键、每 Task/Turn 默认 3 条写入预算保存在 vault 内 `.aha/agent-writes.json`。
 
@@ -130,6 +131,7 @@ aha2 knowledge-vault delete --prep <prep> --execute --confirm <sha256> \
 - `--execute` 必须同时提供 `--confirm`，且等于 `delete-plan.json` 的 SHA256。
 - 执行时若 `-health-url` 返回 HTTP 200，拒绝执行，必须先停服务。
 - 行删除在单个 SQLite 事务内完成：策略 → proposals → entries → bindings → libraries → skills；任何错误整体回滚。
+- Profile Sync 已启用或数据库有旧知识或技能的同步记录时，删除事务也会写入对应的同步墓碑。报告中的 `sync_tombstones_planned` 和 `sync_tombstones_written` 分别显示预计和实际写入数。准备报告另列 `skill_sync_tombstones_planned`，供启用 `-delete-skills` 时核对。
 - `-delete-skills` 会扫描仍处于 draft/preparing/active/waiting_user/blocked/failed 的任务；只要 `skill_ids_json` 仍引用将被删除的旧 `skill_*` ID，就拒绝整个 execute 并列出任务，需要先迁移到 vault-skill key 或清空选择。
 - `-delete-skill-files` 会在事务前逐个校验：目录位于 `<data-dir>/knowledge/skills` 内、不是符号链接/不越界、delete-prep 备份中有同名目录、vault 中有对应 slug 的 `SKILL.md`。文件删除在数据库事务提交后执行。
 - 成功写 `<prep>/delete-result.json`，包含前后行数、删除的策略 ID、`skills_deleted`、`skill_files_deleted`、`blocking_task_refs`（成功时应为空）、`delete_executed=true`、确认哈希和时间。

@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"path"
 	"path/filepath"
 	"sort"
@@ -1681,7 +1682,10 @@ func staleKnowledgeResources(input BuildInput, directory string, entries []domai
 		if entries[left].ProjectID != entries[right].ProjectID {
 			return entries[left].ProjectID < entries[right].ProjectID
 		}
-		return entries[left].Title < entries[right].Title
+		if entries[left].Title != entries[right].Title {
+			return entries[left].Title < entries[right].Title
+		}
+		return entries[left].ID < entries[right].ID
 	})
 	queuePath := joinContextPath(input, directory, "pending-updates", "index.md")
 	english := domain.NormalizeLanguage(input.Language) == domain.LanguageEnglish
@@ -1704,9 +1708,11 @@ func staleKnowledgeResources(input BuildInput, directory string, entries []domai
 		"",
 	}
 	resources := make([]ContextResource, 0, len(entries)+1)
+	used := make(map[string]bool)
 	for _, entry := range entries {
-		name := knowledgePathSegment(entry) + "-" + entry.ID + ".md"
-		detailPath := joinContextPath(input, directory, "pending-updates", entry.Scope, name)
+		scopeDirectory := joinContextPath(input, directory, "pending-updates", contextPathSegment(entry.Scope))
+		name := knowledgePathSegment(entry) + "-" + contextPathSegment(entry.ID)
+		detailPath := allocateKnowledgePath(input, used, scopeDirectory, name, entry.ID)
 		relative := knowledgeRelativePath(queuePath, detailPath)
 		feedback := entry.FeedbackState
 		if feedback == "" {
@@ -1764,6 +1770,21 @@ func knowledgeScopeResources(input BuildInput, directory, scope string, entries 
 		}
 	}
 	paths := make(map[string]string, len(entries))
+	used := map[string]bool{
+		strings.ToLower(joinContextPath(input, scopeDirectory, "index.md")): true,
+	}
+	if scope == "project" {
+		used[strings.ToLower(joinContextPath(input, scopeDirectory, "navigation"))] = true
+		used[strings.ToLower(joinContextPath(input, scopeDirectory, "navigation", "index.md"))] = true
+	}
+	var rootEntry *domain.KnowledgeEntry
+	for index := range entries {
+		if entries[index].IsIndex && entries[index].ParentID == "" {
+			rootEntry = &entries[index]
+			paths[rootEntry.ID] = joinContextPath(input, scopeDirectory, "index.md")
+			break
+		}
+	}
 	entryCategory := func(entry domain.KnowledgeEntry) string {
 		if scope == "project" && !entry.IsIndex && navigationIDs[entry.ID] {
 			return "navigation"
@@ -1775,33 +1796,25 @@ func knowledgeScopeResources(input BuildInput, directory, scope string, entries 
 		if value := paths[entry.ID]; value != "" {
 			return value
 		}
-		if entry.IsIndex && entry.ParentID == "" {
-			value := joinContextPath(input, scopeDirectory, "index.md")
-			paths[entry.ID] = value
-			return value
-		}
-		segment := knowledgePathSegment(entry)
 		category := entryCategory(entry)
 		baseDirectory := scopeDirectory
 		if category != "" {
 			baseDirectory = joinContextPath(input, scopeDirectory, category)
 		}
-		value := joinContextPath(input, baseDirectory, segment+".md")
-		if parent, ok := byID[entry.ParentID]; ok && entryCategory(parent) == category && !visiting[parent.ID] && !(parent.IsIndex && parent.ParentID == "") {
+		if parent, ok := byID[entry.ParentID]; ok && entryCategory(parent) == category && !visiting[parent.ID] && (rootEntry == nil || parent.ID != rootEntry.ID) {
 			visiting[entry.ID] = true
-			parentPath := strings.TrimSuffix(entryPath(parent, visiting), ".md")
+			baseDirectory = strings.TrimSuffix(entryPath(parent, visiting), ".md")
 			delete(visiting, entry.ID)
-			value = joinContextPath(input, parentPath, segment+".md")
 		}
+		if value := paths[entry.ID]; value != "" {
+			return value
+		}
+		value := allocateKnowledgePath(input, used, baseDirectory, knowledgePathSegment(entry), entry.ID)
 		paths[entry.ID] = value
 		return value
 	}
-	var rootEntry *domain.KnowledgeEntry
-	for index := range entries {
-		if entries[index].IsIndex && entries[index].ParentID == "" {
-			rootEntry = &entries[index]
-			break
-		}
+	for _, entry := range entries {
+		entryPath(entry, map[string]bool{})
 	}
 	type indexSpec struct {
 		id, path, title, description, empty string
@@ -1928,22 +1941,47 @@ func knowledgeEntryText(entry domain.KnowledgeEntry) string {
 }
 
 func knowledgePathSegment(entry domain.KnowledgeEntry) string {
-	if entry.Slug != "" && entry.Slug != "index" {
-		return entry.Slug
+	slug := contextPathSegment(entry.Slug)
+	fallback := contextPathSegment(entry.ID)
+	if fallback == "" {
+		fallback = "document"
 	}
-	fallback := strings.NewReplacer("/", "-", "\\", "-", "..", "-").Replace(entry.ID)
-	if entry.Slug == "index" {
+	if strings.EqualFold(slug, "index") {
 		return "index-" + fallback
 	}
+	if slug != "" {
+		return slug
+	}
 	return fallback
+}
+
+// A page can also have children under its basename. Reserve both names so
+// case-insensitive filesystems and names such as "topic" and "topic.md" work.
+func allocateKnowledgePath(input BuildInput, used map[string]bool, directory, segment, id string) string {
+	sum := sha256.Sum256([]byte(id))
+	suffix := fmt.Sprintf("-%x", sum[:4])
+	name := segment
+	for attempt := 0; ; attempt++ {
+		dirKey := strings.ToLower(joinContextPath(input, directory, name))
+		file := joinContextPath(input, directory, name+".md")
+		fileKey := strings.ToLower(file)
+		if !used[fileKey] && !used[dirKey] {
+			used[fileKey], used[dirKey] = true, true
+			return file
+		}
+		name = segment + suffix
+		if attempt > 0 {
+			name += fmt.Sprintf("-%d", attempt+1)
+		}
+	}
 }
 
 func knowledgeRelativePath(from, to string) string {
 	value, err := filepath.Rel(filepath.Dir(from), to)
 	if err != nil {
-		return filepath.ToSlash(to)
+		value = to
 	}
-	return filepath.ToSlash(value)
+	return (&url.URL{Path: filepath.ToSlash(value)}).EscapedPath()
 }
 
 // skillPackageDirectory resolves the per-skill context directory. The layout
