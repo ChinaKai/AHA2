@@ -233,3 +233,40 @@ test("a logged-in Workspace login and managed accounts are both offered, each la
   const channel = picker.buildModelSourceOptions(providerModels, [], ready, providerSaved).find(item => item.source === "claude_native");
   assert.deepEqual(channel.entries.map(entry => [entry.accountID, entry.value, entry.label, entry.group]), [["", "claude-sonnet", "Sonnet", undefined]]);
 });
+
+// task-1040 review: when GET /claude-accounts fails the pet picker falls back to
+// the flat (channel) list. A saved managed account must still be the selected
+// entry, so saving unrelated settings sends the same account and model back
+// instead of an explicit "" (switch to the Workspace login).
+test("a failed Claude account list keeps the saved managed account selected in the flat fallback", () => {
+  const saved = {source: "claude_native", modelID: "model_claude_native_opus", wireModel: "opus", accountID: "claude-a"};
+  const loggedIn = {availability: "ready", models: [
+    {wire_model: "default", display_name: "Default"}, {wire_model: "opus", display_name: "Opus"},
+  ], message: "ready"};
+  for (const [name, catalog] of [["workspace logged in", loggedIn], ["workspace not logged in", notLoggedIn]]) {
+    const options = picker.buildModelSourceOptions(providerModels, [], catalog, saved, {claudeAccounts: undefined});
+    const native = options.find(item => item.source === "claude_native");
+    const kept = native.entries.find(entry => entry.accountID === "claude-a");
+    assert.ok(kept, `${name}: saved account entry must be kept`);
+    assert.equal(kept.value, "opus");
+    assert.match(kept.reason, /暂时读不到 Claude 账号列表/);
+    assert.doesNotMatch(kept.reason, /已不存在/, `${name}: a failed list is not a deleted account`);
+
+    const mounted = mountPicker("pet-model", options, saved);
+    try {
+      assert.equal(mounted.source.value, "claude_native", name);
+      assert.deepEqual([mounted.model.selectedOptions[0]?.dataset.accountId, mounted.model.value], ["claude-a", "opus"], name);
+      assert.deepEqual(picker.readModelSourceSelection("pet-model"), {
+        model_source: "claude_native", model_id: "", wire_model: "opus", codex_account_id: "",
+      }, name);
+      assert.equal(picker.readModelSourceClaudeAccount("pet-model"), "claude-a", name);
+      assert.match(mounted.help.textContent, /保存会保留当前账号/, name);
+    } finally {
+      mounted.restore();
+    }
+  }
+  // Channels never send an account for Claude native and keep the plain list.
+  const channelSaved = {source: "claude_native", wireModel: "opus", accountID: ""};
+  const channel = picker.buildModelSourceOptions(providerModels, [], loggedIn, channelSaved).find(item => item.source === "claude_native");
+  assert.deepEqual(channel.entries.map(entry => [entry.accountID, entry.value, entry.disabled]), [["", "default", false], ["", "opus", false]]);
+});

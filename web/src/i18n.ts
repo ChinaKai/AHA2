@@ -2823,6 +2823,7 @@ const legacyEnglish: Record<string, string> = {
   "Claude 默认模型": "Claude default model",
   "也没有可用的 Claude 官方账号": "and no Claude official account is available",
   "没有可选的模型或账号": "No model or account can be selected",
+  "暂时读不到 Claude 账号列表，保存会保留当前账号；刷新后可重新选择": "The Claude account list could not be read; saving keeps the current account. Refresh to choose again",
   "添加 Codex 账号": "Add Codex account",
   "添加 OpenAI Codex 账号后，可为每个模型选择独立账号。": "Add an OpenAI Codex account, then choose a dedicated account per model.",
   "正在生成一次性授权链接...": "Generating a one-time authorization link…",

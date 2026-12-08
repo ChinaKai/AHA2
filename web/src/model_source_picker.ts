@@ -25,6 +25,7 @@ const modelSourceCopy = {
   claudeWorkspaceLogin: "Workspace 登录", claudeAccountMissing: "所选 Claude 账号已不存在",
   claudeDefaultModel: "Claude 默认模型", noClaudeAccount: "也没有可用的 Claude 官方账号",
   noSelectable: "没有可选的模型或账号",
+  claudeAccountsUnloaded: "暂时读不到 Claude 账号列表，保存会保留当前账号；刷新后可重新选择",
 } as const;
 
 // agy copy is only used in these lazy-loaded settings.
@@ -78,6 +79,9 @@ export type SourceModelEntry = {
   reason: string;
   // Optional <optgroup> label; consecutive entries with the same group share one.
   group?: string;
+  // The saved selection is kept as-is because it could not be checked (the
+  // Claude account list failed to load), not because it is unavailable.
+  kept?: boolean;
 };
 
 export type SourceModelOption = {
@@ -288,17 +292,24 @@ function nativeEntries(
   // A saved Claude native selection that is no longer offered stays visible
   // (and selected) with its reason. Nothing else becomes an entry: another
   // source's wire model must never create a ghost Claude option.
+  //
+  // The saved account is kept even without an account list. A failed account
+  // request is not "the account is gone" and not "switch to the Workspace
+  // login": the entry stays selected with the same (wire, account), so saving
+  // unrelated settings sends the stored account back unchanged.
   const savedWire = normalizeModelSource(saved.source) === "claude_native" ? String(saved.wireModel || "") : "";
-  const savedAccount = managed ? String(saved.accountID || "") : "";
+  const savedAccount = savedWire !== "" ? String(saved.accountID || "") : "";
   if (savedWire !== "" && !entries.some(entry => entry.value === savedWire && entry.accountID === savedAccount)) {
     const account = (claudeAccounts || []).find(item => item.id === savedAccount);
+    const unloaded = savedAccount !== "" && !managed;
     const reason = savedAccount === ""
       ? workspaceReason || modelSourceText("modelNotInCatalog")
-      : !account ? modelSourceText("claudeAccountMissing") : claudeAccountReason(account) || modelSourceText("modelNotInCatalog");
+      : unloaded ? modelSourceText("claudeAccountsUnloaded")
+        : !account ? modelSourceText("claudeAccountMissing") : claudeAccountReason(account) || modelSourceText("modelNotInCatalog");
     const owner = savedAccount === "" ? workspaceGroup : account ? claudeAccountName(account) : savedAccount;
     entries.unshift({
       value: savedWire, label: owner ? `${owner} · ${savedWire}` : savedWire, accountID: savedAccount,
-      disabled: true, reason, group: undefined,
+      disabled: true, reason, group: undefined, kept: unloaded,
     });
   }
   let reason = "";
@@ -488,6 +499,7 @@ function helpText(source: SourceModelOption, selection: ModelSourceSelection, so
 }
 
 function entryHelpText(source: SourceModelOption, selected: SourceModelEntry | undefined): string {
+  if (selected?.kept && selected.reason) return selected.reason;
   if (selected?.disabled && selected.reason) return modelSourceText("savedUnavailable", {reason: selected.reason});
   if (source.disabled && source.reason) return source.reason;
   if (!selected && source.reason) return source.reason;

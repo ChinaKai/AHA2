@@ -50,7 +50,10 @@ const bootstrap = `
 const json=(v,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{"Content-Type":"application/json"}});
 const providerModel=${JSON.stringify(providerModel)};
 const providerReadback=${JSON.stringify(providerReadback)};
-const accounts=new URLSearchParams(location.search).get("accounts")==="none"?[]:${JSON.stringify(claudeAccounts)};
+const query=new URLSearchParams(location.search);
+const accounts=query.get("accounts")==="none"?[]:${JSON.stringify(claudeAccounts)};
+const failAccounts=query.get("accounts")==="fail";
+if(query.get("reset"))sessionStorage.removeItem("fixture-current");
 const stored=sessionStorage.getItem("fixture-current");
 let current=stored?JSON.parse(stored):providerReadback;
 window.__savedBody=null;
@@ -66,8 +69,9 @@ window.fetch=async(input,init={})=>{
  if(path==="/api/v1/pet/workbench")return json({core:[],worklog:[],approvals:[],inspection:{health:"ok",checked_at:new Date().toISOString(),pending_approvals:0},channels:[],channel_total:0});
  if(path==="/api/v1/models")return json({models:[providerModel]});
  if(path==="/api/v1/codex-accounts")return json({accounts:[]});
- if(path==="/api/v1/claude-accounts")return json({accounts});
- if(path==="/api/v1/workspaces")return json({workspaces:[{id:"workspace-pet",project_id:"project_pet",name:"pet-workspace",locality:"local",transport:"native",health:"ready",capabilities:{claude:{status:"ready",auth_status:"not_logged_in"}}}]});
+ if(path==="/api/v1/claude-accounts")return failAccounts?json({ok:false,error:"database_busy"},500):json({accounts});
+ const claudeProbe=query.get("login")==="1"?{status:"ready",auth_status:"logged_in",models:[{wire_model:"default",display_name:"Default"},{wire_model:"opus",display_name:"Opus"}]}:{status:"ready",auth_status:"not_logged_in"};
+ if(path==="/api/v1/workspaces")return json({workspaces:[{id:"workspace-pet",project_id:"project_pet",name:"pet-workspace",locality:"local",transport:"native",health:"ready",capabilities:{claude:claudeProbe}}]});
  if(path==="/api/v1/pet/settings"&&method==="PUT"){
   const body=JSON.parse(init.body||"{}");
   window.__savedBody=body;
@@ -194,6 +198,27 @@ try {
   assert.equal(state.value, "opus");
   assert.match(state.chat, /Claude native · Max B \/ opus/);
   await shot(page, "3-saved-managed-account-reopened.png");
+
+  // 4. task-1040 review: the account list fails to load while the saved runtime
+  //    is a managed account. Saving an unrelated setting must send the same
+  //    account and model back, never "" (which means "use the Workspace login").
+  for (const login of ["0", "1"]) {
+    await openSettings(page, `/?accounts=fail&login=${login}`);
+    state = await pickerState(page);
+    assert.equal(state.source, "claude_native", `login=${login} ` + JSON.stringify(state));
+    assert.equal(state.accountID, "claude-b", `login=${login} ` + JSON.stringify(state));
+    assert.equal(state.value, "opus");
+    assert.match(state.help, /保存会保留当前账号/);
+    await page.evaluate(() => { window.__savedBody = null; });
+    await page.fill("#pet-idle-minutes", login === "1" ? "12" : "11");
+    await page.locator("#pet-settings-save").click();
+    await page.waitForFunction(() => window.__savedBody !== null, null, {timeout: 5000});
+    const kept = await page.evaluate(() => window.__savedBody);
+    assert.equal(kept.pet_model_source, "claude_native", `login=${login}`);
+    assert.equal(kept.pet_wire_model, "opus", `login=${login}`);
+    assert.equal(kept.pet_claude_account_id, "claude-b", `login=${login}`);
+  }
+  if (screenshots) await shot(page, "4-account-list-failed-keeps-account.png");
 
   assert.deepEqual(errors, [], "page errors");
   console.log("pet Claude account browser check passed");
