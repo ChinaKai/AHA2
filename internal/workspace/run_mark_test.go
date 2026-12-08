@@ -14,11 +14,11 @@ import (
 
 func TestMarkCommandOnlyTagsKillTreeCommandsAndCopiesEnv(t *testing.T) {
 	env := map[string]string{"A": "1"}
-	plain, mark := markCommand(Command{Executable: "x", Env: env})
+	plain, mark := markCommand(t.Context(), Command{Executable: "x", Env: env})
 	if mark != "" || len(plain.Env) != 1 {
 		t.Fatalf("a command that did not ask for KillTree was marked: %q %#v", mark, plain.Env)
 	}
-	tagged, mark := markCommand(Command{Executable: "x", Env: env, KillTree: true})
+	tagged, mark := markCommand(t.Context(), Command{Executable: "x", Env: env, KillTree: true})
 	if mark == "" || tagged.Env[runMarkEnv] != mark || tagged.Env["A"] != "1" {
 		t.Fatalf("mark=%q env=%#v", mark, tagged.Env)
 	}

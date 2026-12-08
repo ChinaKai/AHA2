@@ -25,9 +25,13 @@ type PetCodeReviewLink struct {
 // CreatePetCodeReviewLink is only called by the server's review creation flow.
 // Links are immutable and local: task input, watches and sync cannot create them.
 func (s *Store) CreatePetCodeReviewLink(ctx context.Context, reviewTaskID, sourceTaskID string) error {
-	result, err := s.db.ExecContext(ctx, `INSERT INTO pet_code_reviews(review_task_id,source_task_id)
-		SELECT review.id,source.id FROM tasks review JOIN tasks source ON source.project_id=review.project_id
-		WHERE review.id=? AND source.id=? AND review.id<>source.id`, reviewTaskID, sourceTaskID)
+	return s.CreatePetCodeReviewLinkAtHead(ctx, reviewTaskID, sourceTaskID, "")
+}
+
+func (s *Store) CreatePetCodeReviewLinkAtHead(ctx context.Context, reviewTaskID, sourceTaskID, sourceHead string) error {
+	result, err := s.db.ExecContext(ctx, `INSERT INTO pet_code_reviews(review_task_id,source_task_id,source_head)
+		SELECT review.id,source.id,? FROM tasks review JOIN tasks source ON source.project_id=review.project_id
+		WHERE review.id=? AND source.id=? AND review.id<>source.id`, sourceHead, reviewTaskID, sourceTaskID)
 	if err != nil {
 		return err
 	}
@@ -142,4 +146,30 @@ func (s *Store) PetCodeReviewSource(ctx context.Context, reviewTaskID string) (s
 		JOIN tasks source ON source.id=link.source_task_id
 		WHERE review.id=? AND review.id<>source.id AND review.project_id=source.project_id`, reviewTaskID).Scan(&sourceID)
 	return sourceID, err
+}
+
+func (s *Store) PetCodeReviewSourceHead(ctx context.Context, reviewTaskID, sourceTaskID string) (string, error) {
+	var head string
+	err := s.db.QueryRowContext(ctx, `SELECT source_head FROM pet_code_reviews
+		WHERE review_task_id=? AND source_task_id=?`, reviewTaskID, sourceTaskID).Scan(&head)
+	return head, err
+}
+
+func (s *Store) migratePetCodeReviewSourceHead(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=182)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		ALTER TABLE pet_code_reviews ADD COLUMN source_head TEXT NOT NULL DEFAULT '';
+		INSERT INTO schema_migrations(version, applied_at) VALUES(182, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+	`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

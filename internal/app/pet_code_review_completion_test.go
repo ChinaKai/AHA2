@@ -144,3 +144,70 @@ func TestPetReviewCompletionRequiresSuccessfulTurn(t *testing.T) {
 		})
 	}
 }
+
+func TestPetReviewApprovalSurvivesInterruptionAndChecksCurrentBaseline(t *testing.T) {
+	fixture, project, workspace, root := petGitFixture(t)
+	reviewModel := addReviewModel(t, fixture)
+	fixture.service.executor = &petReviewExecutor{reply: "Verdict: APPROVE"}
+	source, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "实现", Request: "修改代码",
+		Isolation: "inplace", Start: boolPointer(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTask(t, fixture.database, source.ID, domain.TaskWaitingUser)
+	source, err = fixture.database.Task(fixture.ctx, source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := fixture.service.PetRequestCodeReview(fixture.ctx, PetRequestCodeReviewInput{
+		TaskID: source.ID, ReviewModelID: reviewModel.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTask(t, fixture.database, review.ID, domain.TaskWaitingUser)
+	first, err := fixture.database.LatestSucceededTurnForAgent(fixture.ctx, review.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTurn := func(sequence int, status domain.TurnStatus, result, snapshotID string) {
+		t.Helper()
+		turn := first
+		turn.ID, turn.Sequence, turn.Status, turn.Result = domain.NewID("turn"), sequence, status, result
+		turn.RuntimeConfigSnapshotID = snapshotID
+		if err := fixture.database.CreateTurn(fixture.ctx, turn); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendTurn(first.Sequence+1, domain.TurnInterrupted, "", first.RuntimeConfigSnapshotID)
+	if _, err := fixture.service.PetCompleteTaskWithDecision(fixture.ctx, review.ID, "skipped", "独立评审任务无需递归评审", ""); err != nil {
+		t.Fatalf("interrupted follow-up erased the review: %v", err)
+	}
+	if err := fixture.service.requirePetCodeReview(fixture.ctx, source, review.ID); err != nil {
+		t.Fatalf("interrupted follow-up erased APPROVE: %v", err)
+	}
+	weak, err := fixture.database.RuntimeSnapshot(fixture.ctx, first.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weak.ID, weak.ReasoningEffort = domain.NewID("runtime"), "low"
+	if err := fixture.database.CreateRuntimeSnapshot(fixture.ctx, weak); err != nil {
+		t.Fatal(err)
+	}
+	appendTurn(first.Sequence+2, domain.TurnSucceeded, "Verdict: APPROVE", weak.ID)
+	if _, err := fixture.service.PetCompleteTaskWithReview(fixture.ctx, source.ID, review.ID); err == nil || !strings.Contains(err.Error(), "high") {
+		t.Fatalf("approval produced by a weak runtime was accepted: %v", err)
+	}
+	appendTurn(first.Sequence+3, domain.TurnSucceeded, "Verdict: REQUEST_CHANGES", first.RuntimeConfigSnapshotID)
+	if _, err := fixture.service.PetCompleteTaskWithReview(fixture.ctx, source.ID, review.ID); err == nil || !strings.Contains(err.Error(), "要求修改") {
+		t.Fatalf("newer successful REQUEST_CHANGES did not supersede APPROVE: %v", err)
+	}
+	appendTurn(first.Sequence+4, domain.TurnSucceeded, "Verdict: APPROVE", first.RuntimeConfigSnapshotID)
+	runGitTest(t, root, "commit", "--allow-empty", "-m", "change the reviewed HEAD")
+	if _, err := fixture.service.PetCompleteTaskWithReview(fixture.ctx, source.ID, review.ID); err == nil || !strings.Contains(err.Error(), "偏离评审基线") {
+		t.Fatalf("approval was accepted after source HEAD changed: %v", err)
+	}
+}

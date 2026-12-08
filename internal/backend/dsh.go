@@ -70,7 +70,7 @@ func (adapter DSH) Execute(ctx context.Context, request Request, emit func(Event
 		emitMu.Unlock()
 	}
 	runContext, cancelRun := context.WithCancelCause(ctx)
-	activity := make(chan string, 1)
+	activity := newBackendActivity()
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 	stream := &dshStream{}
@@ -85,10 +85,7 @@ func (adapter DSH) Execute(ctx context.Context, request Request, emit func(Event
 		ReverseForward: request.ReverseForward,
 	}, func(line string) {
 		for _, event := range stream.Consume(line) {
-			select {
-			case activity <- event.Type:
-			default:
-			}
+			activity.observe(event)
 			if event.Type == "agent_error" {
 				providerError = strings.TrimSpace(fmt.Sprint(event.Data["message"]))
 				if providerError == "<nil>" {
@@ -119,7 +116,7 @@ func (adapter DSH) Execute(ctx context.Context, request Request, emit func(Event
 		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, ErrBackendIdleTimeout
 	}
 	if runErr != nil {
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, runErr
+		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, activity.reportDeadline(runErr, send)
 	}
 	if result.ExitCode != 0 {
 		message := strings.TrimSpace(result.Stderr)

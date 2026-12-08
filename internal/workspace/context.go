@@ -434,7 +434,13 @@ func (runner *contextDeadlineRetryRunner) Run(ctx context.Context, command Comma
 func isContextMaterializationRoot(root string) bool {
 	cleaned := strings.Trim(strings.ReplaceAll(filepath.Clean(root), "\\", "/"), "/")
 	parts := strings.Split(cleaned, "/")
-	return len(parts) >= 3 && parts[len(parts)-3] == ".aha2-context" && parts[len(parts)-2] != "" && parts[len(parts)-1] != ""
+	if len(parts) < 3 || parts[len(parts)-3] != ahaContextDirectoryName || parts[len(parts)-2] == "" {
+		return false
+	}
+	// Scratch is a sibling of the generated context roots. Reserve its
+	// name here, including Windows aliases, before any reset can remove it.
+	leaf := strings.TrimRight(parts[len(parts)-1], " .")
+	return leaf != "" && !strings.EqualFold(leaf, scratchDirectoryName)
 }
 
 func ensureContextIgnored(ctx context.Context, item domain.Workspace, workDir string) error {

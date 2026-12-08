@@ -384,7 +384,7 @@ func TestWSLHostCommandStreamsScriptAsArgument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(decoded), "exec 'claude' '--input-format' 'stream-json'") ||
+	if !strings.Contains(string(decoded), "aha_supervise 'claude' '--input-format' 'stream-json'") ||
 		!strings.Contains(string(decoded), "<&3") {
 		t.Fatalf("metadata script lost the backend exec: %s", decoded)
 	}

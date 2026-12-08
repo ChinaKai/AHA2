@@ -30,6 +30,7 @@ func (LocalRunner) DetectedPlatform() string { return runtime.GOOS + "/" + runti
 func (LocalRunner) StreamsInput() bool { return true }
 
 func (runner LocalRunner) Run(parent context.Context, command Command, onLine LineHandler) (Result, error) {
+	command, _ = markCommand(parent, command)
 	env := localEnvironment(os.Environ(), command.Env)
 	command.Executable = resolveExecutable(command.Executable, env)
 	return runProcess(parent, command, env, onLine)
@@ -213,8 +214,15 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 	start := time.Now()
 	process := exec.CommandContext(processContext, command.Executable, command.Args...)
 	var treeStopped atomic.Bool
+	var startTree func() error
 	if command.KillTree {
-		configureProcessTree(process, &treeStopped)
+		var closeTree func()
+		var err error
+		startTree, closeTree, err = configureProcessTree(process, &treeStopped)
+		if err != nil {
+			return Result{}, err
+		}
+		defer closeTree()
 	}
 	process.Dir = command.Dir
 	process.Env = env
@@ -268,6 +276,21 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 		closeStdin()
 		return Result{}, err
 	}
+	if startTree != nil {
+		if err := startTree(); err != nil {
+			_ = process.Process.Kill()
+			_ = process.Wait()
+			_ = stdoutRead.Close()
+			_ = stdoutWrite.Close()
+			_ = stderrRead.Close()
+			_ = stderrWrite.Close()
+			closeStdin()
+			if ctx.Err() != nil {
+				return Result{ProcessTreeStopped: treeStopped.Load()}, ctx.Err()
+			}
+			return Result{}, err
+		}
+	}
 	// The child inherited the write ends; keeping the parent's copies open
 	// would keep the drainers from ever seeing EOF. Likewise the parent's copy
 	// of the stdin read end would keep a write to an exited child pending
@@ -290,7 +313,11 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 		stopOutput()
 	}
 	go scanOutput(stdoutSpool, stdout, onLine, &wait, command.StdoutLineLimit, failOutput)
-	go scanOutput(stderrSpool, stderr, nil, &wait, 0, failOutput)
+	if command.posixProcessLease {
+		go scanOutput(stderrSpool, io.Discard, discardProcessLeaseProbes(stderr), &wait, 0, failOutput)
+	} else {
+		go scanOutput(stderrSpool, stderr, nil, &wait, 0, failOutput)
+	}
 	exited := make(chan struct{})
 	feederDone := make(chan struct{})
 	if stdinPipe != nil {
@@ -299,6 +326,23 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 		close(feederDone)
 	}
 	processErr := process.Wait()
+	// os/exec stops watching cancellation when the direct child exits.
+	// Descendants can still own the I/O pipes while we finish draining them.
+	var finishTreeWatch func()
+	if command.KillTree {
+		watchDone := make(chan struct{})
+		stop := context.AfterFunc(processContext, func() {
+			defer close(watchDone)
+			if !treeStopped.Load() {
+				_ = process.Cancel()
+			}
+		})
+		finishTreeWatch = func() {
+			if !stop() {
+				<-watchDone
+			}
+		}
+	}
 	close(exited)
 	if stdinPipe != nil {
 		awaitInputFeeder(stdinPipe, feederDone)
@@ -315,6 +359,9 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 	stdoutSpool.CloseWrite()
 	stderrSpool.CloseWrite()
 	wait.Wait()
+	if finishTreeWatch != nil {
+		finishTreeWatch()
+	}
 	if errors.Is(processErr, exec.ErrWaitDelay) {
 		processErr = nil
 	}

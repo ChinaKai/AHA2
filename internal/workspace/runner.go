@@ -31,6 +31,9 @@ type Command struct {
 	// without knowing how the forward is carried. It is best-effort: a transport
 	// that cannot forward still runs the command.
 	ReverseForward *ReverseForward
+	// posixProcessLease marks the WSL host hop whose stderr includes the
+	// POSIX supervisor's connection probes.
+	posixProcessLease bool
 }
 
 type Result struct {

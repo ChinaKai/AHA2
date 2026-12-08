@@ -11,7 +11,7 @@ import (
 func TestBackendErrorsAndUnknownOutputDoNotResetIdleTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(context.Canceled)
-	activity := make(chan string, 1)
+	activity := newBackendActivity()
 	done := make(chan struct{})
 	var mu sync.Mutex
 	events := []string{}
@@ -29,10 +29,7 @@ func TestBackendErrorsAndUnknownOutputDoNotResetIdleTimeout(t *testing.T) {
 		select {
 		case <-ticker.C:
 			for _, eventType := range []string{"agent_error", ""} {
-				select {
-				case activity <- eventType:
-				default:
-				}
+				activity.observe(Event{Type: eventType})
 			}
 		case <-done:
 			if !errors.Is(context.Cause(ctx), ErrBackendIdleTimeout) {
@@ -64,7 +61,7 @@ func TestBackendErrorsAndUnknownOutputDoNotResetIdleTimeout(t *testing.T) {
 func TestMeaningfulBackendActivityResetsIdleTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(context.Canceled)
-	activity := make(chan string, 1)
+	activity := newBackendActivity()
 	done := make(chan struct{})
 	events := make(chan Event, 8)
 	go monitorBackendActivity(ctx, 10*time.Millisecond, 80*time.Millisecond, 10*time.Millisecond, activity, func(event Event) {
@@ -79,7 +76,7 @@ func TestMeaningfulBackendActivityResetsIdleTimeout(t *testing.T) {
 			if event.Type != "agent_stalled" {
 				continue
 			}
-			activity <- "agent_message"
+			activity.observe(Event{Type: "agent_message"})
 			select {
 			case resumed := <-events:
 				if resumed.Type != "agent_resumed" {
@@ -94,5 +91,55 @@ func TestMeaningfulBackendActivityResetsIdleTimeout(t *testing.T) {
 		case <-deadline.C:
 			t.Fatal("watchdog did not report a stall")
 		}
+	}
+}
+
+func TestBackendActivityTracksParallelToolsUntilTheirResults(t *testing.T) {
+	a := newBackendActivity()
+	start := time.Now()
+	timeout := time.Second
+	tool := func(kind, id string, at time.Time) {
+		a.observeAt(Event{Type: kind, Data: map[string]any{"tool_use_id": id}}, at)
+	}
+	tool("agent_command_started", "a", start)
+	tool("agent_command_started", "b", start)
+	tool("agent_command_finished", "a", start.Add(time.Second))
+	if _, _, timedOut := a.idleAt(start.Add(2*time.Minute), timeout); timedOut {
+		t.Fatal("idle watchdog expired while the second tool was still running")
+	}
+
+	var deadline Event
+	err := a.reportDeadline(context.DeadlineExceeded, func(event Event) { deadline = event })
+	if !errors.Is(err, context.DeadlineExceeded) || deadline.Type != "agent_turn_timeout" ||
+		deadline.Data["timeout_reason"] != "active_tool_turn_deadline" || deadline.Data["active_tool_count"] != 1 {
+		t.Fatalf("hard deadline = %#v, err=%v", deadline, err)
+	}
+
+	finished := start.Add(2 * time.Minute)
+	tool("agent_command_finished", "b", finished)
+	if _, _, timedOut := a.idleAt(finished, timeout); timedOut {
+		t.Fatal("tool result did not reset idle")
+	}
+	if _, event, timedOut := a.idleAt(finished.Add(timeout), timeout); !timedOut || event != "agent_command_finished" {
+		t.Fatalf("idle after the last tool finished: timedOut=%t, event=%s", timedOut, event)
+	}
+}
+
+func TestClaudeWatchdogTracksEveryToolResultInOneMessage(t *testing.T) {
+	a := newBackendActivity()
+	start := time.Now()
+	starts, _, _ := parseClaudeLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a"},{"type":"tool_use","id":"b"}]}}`)
+	results, _, _ := parseClaudeLine(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a"},{"type":"tool_result","tool_use_id":"b"}]}}`)
+	for _, event := range starts {
+		a.observeAt(event, start)
+	}
+	if _, _, count := a.snapshot(); count != 2 {
+		t.Fatalf("active tools = %d, want 2", count)
+	}
+	for _, event := range results {
+		a.observeAt(event, start.Add(time.Second))
+	}
+	if _, _, count := a.snapshot(); count != 0 {
+		t.Fatalf("active tools = %d after both results", count)
 	}
 }

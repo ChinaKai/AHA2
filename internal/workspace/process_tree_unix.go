@@ -10,7 +10,7 @@ import (
 	"syscall"
 )
 
-func configureProcessTree(command *exec.Cmd, stopped *atomic.Bool) {
+func configureProcessTree(command *exec.Cmd, stopped *atomic.Bool) (func() error, func(), error) {
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Cancel = func() error {
 		if command.Process == nil {
@@ -25,4 +25,5 @@ func configureProcessTree(command *exec.Cmd, stopped *atomic.Bool) {
 		}
 		return err
 	}
+	return nil, func() {}, nil
 }

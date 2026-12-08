@@ -175,8 +175,23 @@ func TestScratchStaysIgnoredByGit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(directory, "probe.log"), []byte("temporary"), 0o600); err != nil {
+	probePath := filepath.Join(directory, "probe.log")
+	if err := os.WriteFile(probePath, []byte("temporary"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if err := MaterializeContext(context.Background(), item, root, contextRoot, map[string]string{
+		filepath.Join(contextRoot, "task.md"): "next Turn",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := MaterializeContext(t.Context(), item, root, filepath.Dir(directory), nil); err == nil {
+		t.Fatal("materializer accepted the Task scratch root")
+	}
+	if isContextMaterializationRoot(filepath.Join(filepath.Dir(contextRoot), "Scratch.")) {
+		t.Fatal("materializer accepted a Windows alias for scratch")
+	}
+	if data, err := os.ReadFile(probePath); err != nil || string(data) != "temporary" {
+		t.Fatalf("context refresh changed the scratch file: %q, %v", data, err)
 	}
 	status, err := exec.Command("git", "-C", root, "status", "--porcelain").Output()
 	if err != nil {

@@ -27,6 +27,7 @@ const MaxAttachmentBytes = 200 << 20
 
 var (
 	ErrInvalidAttachmentSize  = errors.New("invalid attachment size")
+	ErrAttachmentAlreadySent  = errors.New("attachment is already sent")
 	ErrAttachmentTurnInactive = errors.New("attachment upload Turn is inactive")
 )
 
@@ -368,7 +369,7 @@ func (s *Store) resolveMessageAttachments(ctx context.Context, db attachmentQuer
 				return nil, err
 			}
 		} else if item.MessageID != "" {
-			return nil, fmt.Errorf("attachment is already sent")
+			return nil, ErrAttachmentAlreadySent
 		}
 		result = append(result, item)
 	}

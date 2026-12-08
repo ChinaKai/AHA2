@@ -4449,6 +4449,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateClaudeAccountUsage(ctx); err != nil {
 		return fmt.Errorf("apply schema v181 Claude account usage: %w", err)
 	}
+	if err := s.migratePetCodeReviewSourceHead(ctx); err != nil {
+		return fmt.Errorf("apply schema v182 code review source HEAD: %w", err)
+	}
 	return nil
 }
 

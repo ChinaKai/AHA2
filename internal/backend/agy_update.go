@@ -50,10 +50,7 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 		return nil
 	}
 	update := params.Update
-	select {
-	case turn.activity <- update.Type:
-	default:
-	}
+	turn.activity.observe(Event{Type: update.Type})
 	switch update.Type {
 	case "agent_message_chunk", "agent_thought_chunk":
 		var content struct {
@@ -81,12 +78,16 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 		}
 		turn.recordTool(update)
 		eventType := "agent_command_started"
-		if update.Type == "tool_call_update" {
-			if update.Status != "completed" && update.Status != "failed" {
+		switch update.Status {
+		case "completed", "failed", "cancelled":
+			eventType = "agent_command_finished"
+		case "in_progress":
+		default:
+			if update.Type == "tool_call_update" {
 				return nil
 			}
-			eventType = "agent_command_finished"
 		}
+		turn.activity.observe(Event{Type: eventType, Data: map[string]any{"item_id": update.ID}})
 		// Tool contents, titles and arguments may echo secrets or file data.
 		// Only forward the identifier, name and status from a tool update.
 		turn.sendEvent(eventType, map[string]any{

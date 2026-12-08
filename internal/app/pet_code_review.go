@@ -10,6 +10,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
+	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 // PetRequestCodeReviewInput asks for an independent review Task using a model
@@ -167,7 +168,11 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	if err != nil {
 		return PetCodeReviewResult{}, err
 	}
-	request := petCodeReviewRequest(source, input.Focus, sourceAgent)
+	sourceHead, err := s.petCodeReviewSourceHead(ctx, source, project, workspace)
+	if err != nil {
+		return PetCodeReviewResult{}, err
+	}
+	request := petCodeReviewRequest(source, input.Focus, sourceAgent, sourceHead)
 	title := truncateAssistantText("代码评审："+source.Code+" "+source.Title, 120)
 	review, err := s.CreateTask(ctx, CreateTaskInput{
 		ProjectID: source.ProjectID, WorkspaceID: source.WorkspaceID, Title: title, Request: request,
@@ -180,7 +185,7 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	if err != nil {
 		return PetCodeReviewResult{}, err
 	}
-	if err := s.store.CreatePetCodeReviewLink(ctx, review.ID, source.ID); err != nil {
+	if err := s.store.CreatePetCodeReviewLinkAtHead(ctx, review.ID, source.ID, sourceHead); err != nil {
 		return PetCodeReviewResult{Task: review}, fmt.Errorf("Review Task 已创建但关联失败，未启动：%w", err)
 	}
 	s.watchPetTask(ctx, review.ID, "review")
@@ -246,7 +251,7 @@ func (s *Service) petCodeReviewSkillIDs(ctx context.Context, projectID string, r
 	return nil, missing, nil
 }
 
-func petCodeReviewRequest(source domain.Task, focus, sourceAgent string) string {
+func petCodeReviewRequest(source domain.Task, focus, sourceAgent, sourceHead string) string {
 	var b strings.Builder
 	b.WriteString("你是独立的高级代码评审 Agent。可以运行 git diff、测试和构建，但不得修改、提交、合并或部署源码。\n")
 	fmt.Fprintf(&b, "源 Task：%s「%s」（%s，agent=%s）\n", source.Code, source.Title, source.ID, sourceAgent)
@@ -261,6 +266,10 @@ func petCodeReviewRequest(source domain.Task, focus, sourceAgent string) string 
 	} else {
 		b.WriteString("源 Task 原地执行，直接检查当前 Workspace 的改动。\n")
 	}
+	if sourceHead != "" {
+		fmt.Fprintf(&b, "评审基线（源 HEAD）：%s。评审前请核对。\n", sourceHead)
+	}
+	b.WriteString("临时文件和 go test -overlay 副本只放在 AHA2_SCRATCH_DIR。main/ 和 shared-* 上下文会重写。\n")
 	if strings.TrimSpace(focus) != "" {
 		fmt.Fprintf(&b, "owner 额外关注：%s\n", strings.TrimSpace(focus))
 	}
@@ -297,8 +306,8 @@ func (s *Service) requirePetCodeReview(ctx context.Context, source domain.Task, 
 		if source.Status != domain.TaskWaitingUser && source.Status != domain.TaskCompleted {
 			return fmt.Errorf("Review Task 尚未结束评审执行")
 		}
-		turn, err := s.store.LatestTurnForAgent(ctx, source.ID, "main")
-		if err != nil || turn.Status != domain.TurnSucceeded {
+		turn, err := s.store.LatestSucceededTurnForAgent(ctx, source.ID, "main")
+		if err != nil {
 			return fmt.Errorf("Review Task 没有成功的评审结果")
 		}
 		if petCodeReviewVerdict(turn.Result) == "" {
@@ -349,28 +358,31 @@ func (s *Service) requirePetCodeReview(ctx context.Context, source domain.Task, 
 		return fmt.Errorf("无法读取源 Task 的模型配置")
 	}
 	sourceModelID := strings.TrimSpace(agents[0].ModelID)
-	if sourceModelID == "" || strings.TrimSpace(reviewAgents[0].ModelID) == "" || reviewAgents[0].ModelID == sourceModelID {
-		return fmt.Errorf("Review Task 必须使用与源 Task 不同的模型")
-	}
-	switch strings.TrimSpace(reviewAgents[0].Filesystem) {
-	case "read-only", "workspace-write", "danger-full-access":
-	default:
-		return fmt.Errorf("Review Task 的 filesystem 配置无效")
-	}
-	switch strings.ToLower(strings.TrimSpace(reviewAgents[0].ReasoningEffort)) {
-	case "high", "xhigh", "max":
-	default:
-		return fmt.Errorf("Review Task 必须使用 high、xhigh 或 max 推理")
-	}
-	if reviewAgents[0].Approval != "never" {
-		return fmt.Errorf("Review Task 必须使用 never 审批")
+	reviewAgent := reviewAgents[0]
+	if err := validatePetCodeReviewRuntime(sourceModelID, reviewAgent.ModelID, reviewAgent.Filesystem, reviewAgent.ReasoningEffort, reviewAgent.Approval); err != nil {
+		return err
 	}
 	if strings.TrimSpace(review.Isolation) != "inplace" {
 		return fmt.Errorf("Review Task 必须使用 inplace 隔离")
 	}
-	turn, err := s.store.LatestTurnForAgent(ctx, review.ID, "main")
-	if err != nil || turn.Status != domain.TurnSucceeded {
+	if err := s.checkPetCodeReviewSourceHead(ctx, source, review.ID); err != nil {
+		return err
+	}
+	turn, err := s.store.LatestSucceededTurnForAgent(ctx, review.ID, "main")
+	if err != nil {
 		return fmt.Errorf("Review Task 没有成功的评审结果")
+	}
+	if turn.RuntimeConfigSnapshotID != reviewAgent.RuntimeConfigSnapshotID {
+		// A later interrupted attempt may have changed the current runtime.
+		// Validate the snapshot that actually produced the retained verdict.
+		snapshot, err := s.store.RuntimeSnapshot(ctx, turn.RuntimeConfigSnapshotID)
+		if err != nil {
+			return fmt.Errorf("无法读取评审结果对应的运行配置")
+		}
+		filesystem, approval := parsePermissionsJSON(snapshot.PermissionsJSON)
+		if err := validatePetCodeReviewRuntime(sourceModelID, snapshot.ModelID, filesystem, snapshot.ReasoningEffort, approval); err != nil {
+			return err
+		}
 	}
 	result := strings.ToUpper(turn.Result)
 	if strings.Contains(result, petCodeReviewRequestChanges) {
@@ -380,4 +392,69 @@ func (s *Service) requirePetCodeReview(ctx context.Context, source domain.Task, 
 		return fmt.Errorf("Review Task 未给出 Verdict: APPROVE")
 	}
 	return nil
+}
+
+func validatePetCodeReviewRuntime(sourceModelID, modelID, filesystem, effort, approval string) error {
+	if sourceModelID == "" || strings.TrimSpace(modelID) == "" || modelID == sourceModelID {
+		return fmt.Errorf("Review Task 必须使用与源 Task 不同的模型")
+	}
+	switch strings.TrimSpace(filesystem) {
+	case "read-only", "workspace-write", "danger-full-access":
+	default:
+		return fmt.Errorf("Review Task 的 filesystem 配置无效")
+	}
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "high", "xhigh", "max":
+	default:
+		return fmt.Errorf("Review Task 必须使用 high、xhigh 或 max 推理")
+	}
+	if approval != "never" {
+		return fmt.Errorf("Review Task 必须使用 never 审批")
+	}
+	return nil
+}
+
+func (s *Service) checkPetCodeReviewSourceHead(ctx context.Context, source domain.Task, reviewID string) error {
+	project, err := s.store.Project(ctx, source.ProjectID)
+	if err != nil {
+		return err
+	}
+	baseline, err := s.store.PetCodeReviewSourceHead(ctx, reviewID, source.ID)
+	if err != nil {
+		return fmt.Errorf("无法读取评审基线：%w", err)
+	}
+	if baseline == "" && project.ProjectType != "git" {
+		return nil
+	}
+	if baseline == "" {
+		return fmt.Errorf("Review Task 缺少源 HEAD 基线，请重新评审")
+	}
+	workspace, err := s.store.Workspace(ctx, source.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	head, err := s.petCodeReviewSourceHead(ctx, source, project, workspace)
+	if err != nil {
+		return err
+	}
+	if head != baseline {
+		return fmt.Errorf("源 Task 的 HEAD 已偏离评审基线（%s → %s），请重新评审", baseline, head)
+	}
+	return nil
+}
+
+func (s *Service) petCodeReviewSourceHead(ctx context.Context, source domain.Task, project domain.Project, workspace domain.Workspace) (string, error) {
+	if project.ProjectType != "git" {
+		return "", nil
+	}
+	dir := source.TaskWorkspacePath
+	if dir == "" {
+		dir = workspace.RootPath
+	}
+	s.loadWorkspaceSSHPassword(&workspace)
+	head, err := gitText(ctx, workspacepkg.RunnerFor(workspace), dir, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil || head == "" {
+		return "", fmt.Errorf("无法读取源 Task 的 Git HEAD")
+	}
+	return head, nil
 }

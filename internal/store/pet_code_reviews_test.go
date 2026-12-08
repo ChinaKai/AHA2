@@ -107,7 +107,7 @@ func TestPetCodeReviewLinksMigrationAndPersistence(t *testing.T) {
 	}
 	// Simulate the pre-link v125 schema; old Tasks must not be backfilled by
 	// title, request or any other user-controlled text.
-	if _, err := database.db.ExecContext(ctx, `DROP TABLE pet_code_reviews; DELETE FROM schema_migrations WHERE version=126`); err != nil {
+	if _, err := database.db.ExecContext(ctx, `DROP TABLE pet_code_reviews; DELETE FROM schema_migrations WHERE version IN (126,182)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.migrate(ctx); err != nil {
@@ -119,7 +119,8 @@ func TestPetCodeReviewLinksMigrationAndPersistence(t *testing.T) {
 	if ids, err := database.PetCodeReviewsForSource(ctx, source.ID); err != nil || len(ids) != 0 {
 		t.Fatalf("unlinked source acquired reviews: %v %v", ids, err)
 	}
-	if err := database.CreatePetCodeReviewLink(ctx, review.ID, source.ID); err != nil {
+	const baseline = "a9a229e79ba31db7006c9ff748403da2915e11b6"
+	if err := database.CreatePetCodeReviewLinkAtHead(ctx, review.ID, source.ID, baseline); err != nil {
 		t.Fatal(err)
 	}
 	second := review
@@ -136,6 +137,9 @@ func TestPetCodeReviewLinksMigrationAndPersistence(t *testing.T) {
 	database, err = Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got, err := database.PetCodeReviewSourceHead(ctx, review.ID, source.ID); err != nil || got != baseline {
+		t.Fatalf("review baseline=%q, err=%v", got, err)
 	}
 	if got, err := database.PetCodeReviewSource(ctx, review.ID); err != nil || got != source.ID {
 		t.Fatalf("link did not survive reopen/migration: %q %v", got, err)

@@ -1435,6 +1435,25 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	if workDir == "" {
 		workDir = workspace.RootPath
 	}
+	allTurns, err := s.store.ListTurns(ctx, task.ID)
+	if err != nil {
+		s.failTurn(ctx, &turn, task, fmt.Errorf("load prior Turns for process recovery: %w", err))
+		return
+	}
+	priorTurn := previousTurnForAgent(turn, allTurns)
+	if priorTurn.ID != "" && !priorTurn.Status.EndedCleanly() {
+		probeErr := workspacepkg.StopPreviousTurnProcesses(ctx, workspacepkg.RunnerFor(workspace), task.ID, turn.AgentID, workDir)
+		switch {
+		case errors.Is(probeErr, workspacepkg.ErrTurnProcessProbeUnavailable):
+			s.recordExecutionEvent(ctx, turn, ExecutionEvent{Type: "agent_progress", Data: map[string]any{
+				"message":  "此工作区无法确认上一轮后端进程树已退出，恢复时请留意工作区是否还有旧进程在写入。",
+				"recovery": "previous_turn_process_unconfirmed", "previous_turn_id": priorTurn.ID,
+			}})
+		case probeErr != nil:
+			s.failTurn(ctx, &turn, task, fmt.Errorf("无法确认上一轮 %s 的后端进程已退出，已停在恢复启动前：%w", priorTurn.ID, probeErr))
+			return
+		}
+	}
 	snapshot, err := s.store.RuntimeSnapshot(ctx, turn.RuntimeConfigSnapshotID)
 	if err != nil {
 		s.failTurn(ctx, &turn, task, err)
@@ -1568,7 +1587,6 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		return
 	}
 	conversation, _ := s.store.ConversationPageForAgent(ctx, task.ID, turn.AgentID, 0, 0, 200, nil)
-	allTurns, _ := s.store.ListTurns(ctx, task.ID)
 	identityContext := prompt.BackendSessionContext(channelContext)
 	var reusableSession domain.BackendSession
 	var reusableSessionErr error
@@ -1593,17 +1611,53 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	if snapshot.AgyAccountID != "" && reusableSessionErr == nil {
 		// An interrupted transport may leave a remote agy process behind.
 		// A new profile keeps it from writing into the next session's files.
-		prior := previousTurnForAgent(turn, allTurns)
-		if prior.ID != "" && !prior.Status.EndedCleanly() {
+		if priorTurn.ID != "" && !priorTurn.Status.EndedCleanly() {
 			reusableSession, reusableSessionErr = domain.BackendSession{}, sql.ErrNoRows
 		}
 	}
 	releaseLeftoverWriter := reusableSessionErr == nil &&
 		workspacepkg.SupportsSessionHome(snapshot.Backend) &&
-		func() bool {
-			previous := previousTurnForAgent(turn, allTurns)
-			return previous.ID != "" && !previous.Status.EndedCleanly()
-		}()
+		priorTurn.ID != "" && !priorTurn.Status.EndedCleanly()
+	if releaseLeftoverWriter {
+		// Resuming a provider session is only unsafe while another process still
+		// holds it. A turn that did not end cleanly is the signal that AHA may
+		// have lost track of its backend process (a service restart cannot kill a
+		// process running behind a WSL/SSH hop), so confirm that writer is gone
+		// before appending to the same transcript. A cleanly finished turn keeps
+		// its session and is never interrupted here.
+		home, _ := workspacepkg.SessionHomeFor(workspacepkg.SessionHomeInput{
+			Backend: snapshot.Backend, Workspace: workspace, WorkDir: workDir,
+			SessionID: reusableSession.ID, CodexAccountID: reusableSession.CodexAccountID, ClaudeAccountID: reusableSession.ClaudeAccountID,
+			EnvGroupID: snapshot.EnvGroupID, AccountMode: snapshot.AccountMode,
+		})
+		// The two identifiers are alternatives, not a primary and a fallback: the
+		// query matches a process by either one. The session home identifies an
+		// isolated run exactly, and the resume id covers backends that keep their
+		// default config directory. Supplying both widens coverage rather than
+		// weakening it, and it is also what a Windows target needs, which exposes
+		// a process command line but not its environment.
+		query := workspacepkg.WriterQuery{
+			EnvName: home.EnvName, EnvValue: home.Dir,
+			ResumeSessionID: reusableSession.ProviderSession,
+		}
+		if snapshot.Backend == "dsh" {
+			query.SessionFlag = "--session-id"
+		} else if snapshot.Backend == "agy" {
+			query = workspacepkg.WriterQuery{EnvName: backend.AgyRunSessionEnv, EnvValue: reusableSession.ID}
+		} else if snapshot.UsesWorkspaceCodexLogin() {
+			query.EnvName, query.EnvValue = backend.CodexRunSessionEnv, reusableSession.ID
+		}
+		if err := s.stopLeftoverBackendWriter(ctx, task, workspace, query); err != nil {
+			// Legacy runs may predate the workspace process mark. Keep
+			// their provider transcript isolated and surface the uncertainty.
+			s.recordExecutionEvent(ctx, turn, ExecutionEvent{Type: "agent_progress", Data: map[string]any{
+				"message":  "无法确认上一轮的后端会话写入进程已退出，本轮将启用新会话。请检查工作区是否仍有旧进程。",
+				"recovery": "previous_turn_writer_unconfirmed", "previous_turn_id": priorTurn.ID,
+			}})
+			_ = s.store.CloseBackendSessionsForAgent(ctx, task.ID, turn.AgentID)
+			reusableSession, reusableSessionErr = domain.BackendSession{}, sql.ErrNoRows
+		}
+	}
 	recoveryRecentContext, includeRecoveryHandoff, includeTurnDiagnostics := recoveryContextNeeds(turn, allTurns, reusableSessionErr == nil, handoff.Summary)
 	// The model needs an explicit dialogue anchor even when a backend session is
 	// resumed. Image-only follow-ups otherwise have no referent except a possibly
@@ -1733,42 +1787,6 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	if err := workspacepkg.MaterializeContext(ctx, workspace, workDir, preview.ContextRoot, contextFiles, readOnlyContextFiles...); err != nil {
 		s.failTurn(ctx, &turn, task, fmt.Errorf("materialize prompt context: agent resources: %w", err))
 		return
-	}
-	if releaseLeftoverWriter {
-		// Resuming a provider session is only unsafe while another process still
-		// holds it. A turn that did not end cleanly is the signal that AHA may
-		// have lost track of its backend process (a service restart cannot kill a
-		// process running behind a WSL/SSH hop), so confirm that writer is gone
-		// before appending to the same transcript. A cleanly finished turn keeps
-		// its session and is never interrupted here.
-		home, _ := workspacepkg.SessionHomeFor(workspacepkg.SessionHomeInput{
-			Backend: snapshot.Backend, Workspace: workspace, WorkDir: workDir,
-			SessionID: reusableSession.ID, CodexAccountID: reusableSession.CodexAccountID, ClaudeAccountID: reusableSession.ClaudeAccountID,
-			EnvGroupID: snapshot.EnvGroupID, AccountMode: snapshot.AccountMode,
-		})
-		// The two identifiers are alternatives, not a primary and a fallback: the
-		// query matches a process by either one. The session home identifies an
-		// isolated run exactly, and the resume id covers backends that keep their
-		// default config directory. Supplying both widens coverage rather than
-		// weakening it, and it is also what a Windows target needs, which exposes
-		// a process command line but not its environment.
-		query := workspacepkg.WriterQuery{
-			EnvName: home.EnvName, EnvValue: home.Dir,
-			ResumeSessionID: reusableSession.ProviderSession,
-		}
-		if snapshot.Backend == "dsh" {
-			query.SessionFlag = "--session-id"
-		} else if snapshot.Backend == "agy" {
-			query = workspacepkg.WriterQuery{EnvName: backend.AgyRunSessionEnv, EnvValue: reusableSession.ID}
-		} else if snapshot.UsesWorkspaceCodexLogin() {
-			query.EnvName, query.EnvValue = backend.CodexRunSessionEnv, reusableSession.ID
-		}
-		if err := s.stopLeftoverBackendWriter(ctx, task, workspace, query); err != nil {
-			// The old writer could not be confirmed dead; starting a second one
-			// on the same transcript is exactly the corruption being prevented.
-			_ = s.store.CloseBackendSessionsForAgent(ctx, task.ID, turn.AgentID)
-			reusableSession, reusableSessionErr = domain.BackendSession{}, sql.ErrNoRows
-		}
 	}
 	packedPrompt := preview.EffectivePrompt
 	turn.ContextWindow = model.ContextWindow
@@ -1992,7 +2010,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		LiveInbox: liveInbox,
 	}, func(event ExecutionEvent) {
 		now := s.now().UTC()
-		watchdogEvent := event.Type == "agent_stalled" || event.Type == "agent_heartbeat" || event.Type == "agent_idle_timeout"
+		watchdogEvent := event.Type == "agent_stalled" || event.Type == "agent_heartbeat" || event.Type == "agent_idle_timeout" || event.Type == "agent_turn_timeout"
 		if !watchdogEvent {
 			if turn.FirstEventAt.IsZero() {
 				turn.FirstEventAt = now
@@ -2000,7 +2018,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			turn.LastActivityAt = now
 		}
 		switch event.Type {
-		case "agent_stalled", "agent_idle_timeout":
+		case "agent_stalled", "agent_idle_timeout", "agent_turn_timeout":
 			if turn.StalledAt.IsZero() {
 				turn.StalledAt = now
 			}
@@ -2984,6 +3002,9 @@ func (s *Service) stopLeftoverBackendWriter(ctx context.Context, task domain.Tas
 	if len(pids) == 0 {
 		return nil
 	}
+	if err := workspacepkg.TerminateProcesses(ctx, runner, pids); err != nil {
+		return err
+	}
 	_, _ = s.store.AddConversationItem(ctx, domain.ConversationItem{
 		ID: domain.NewID("conversation"), TaskID: task.ID, AgentID: "aha", StreamAgentID: "main",
 		FromAgentID: "aha", ToAgentID: "main", RouteKind: "recovery",
@@ -2992,7 +3013,7 @@ func (s *Service) stopLeftoverBackendWriter(ctx context.Context, task domain.Tas
 		Payload:   map[string]any{"pids": pids, "env_name": query.EnvName, "env_value": query.EnvValue, "resume_session_id": query.ResumeSessionID},
 		CreatedAt: s.now().UTC(),
 	})
-	return workspacepkg.TerminateProcesses(ctx, runner, pids)
+	return nil
 }
 
 func recoveryContextNeeds(current domain.Turn, turns []domain.Turn, hasReusableSession bool, handoff string) (bool, bool, bool) {
@@ -3280,8 +3301,13 @@ func (s *Service) recordExecutionEvent(ctx context.Context, turn domain.Turn, ev
 		summary = "Backend 已恢复活动"
 	case "agent_idle_timeout":
 		category = "error"
-		kind = "agent_idle_timeout"
-		summary = fmt.Sprintf("Backend 空闲超过 %s，AHA 已中断并准备重试", time.Duration(usageValue(event.Data["idle_ms"]))*time.Millisecond)
+		summary = fmt.Sprintf("Backend 无在途工具，已静默 %s，触发空闲超时", time.Duration(usageValue(event.Data["idle_ms"]))*time.Millisecond)
+	case "agent_turn_timeout":
+		category = "error"
+		summary = "Backend 已达到 Turn 总时限"
+		if count := usageValue(event.Data["active_tool_count"]); count > 0 {
+			summary = fmt.Sprintf("Backend 达到 Turn 总时限时，仍有 %d 个工具调用在途", int(count))
+		}
 	}
 	if category != "" {
 		if summary == "" {

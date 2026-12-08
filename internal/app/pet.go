@@ -1848,7 +1848,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"attachment_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id", "attachment_id"},
 		}},
-		{Name: "aha_copy_task_attachment", Description: "Copy an attachment within its Task to a new unbound ID.", Parameters: map[string]any{
+		{Name: "aha_copy_task_attachment", Description: "Copy an attachment within its Task to a new unbound ID for resend after a failed or interrupted Turn. The original message keeps its attachment.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":       map[string]any{"type": "string"},
 				"attachment_id": map[string]any{"type": "string"},
