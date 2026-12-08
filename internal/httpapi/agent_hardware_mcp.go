@@ -453,13 +453,15 @@ func agentHardwareMCPTerminalView(hardwareID, transport, encoding string, after 
 		page = hardware.TextHistory(page)
 	}
 	for _, item := range page.Items {
-		switch encoding {
-		case "base64":
-			item.Data = base64.StdEncoding.EncodeToString([]byte(item.Data))
-			item.Encoding = encoding
-		case "hex":
-			item.Data = hex.EncodeToString([]byte(item.Data))
-			item.Encoding = encoding
+		if item.Direction == "rx" {
+			switch encoding {
+			case "base64":
+				item.Data = base64.StdEncoding.EncodeToString([]byte(item.Data))
+				item.Encoding = encoding
+			case "hex":
+				item.Data = hex.EncodeToString([]byte(item.Data))
+				item.Encoding = encoding
+			}
 		}
 		result.Items = append(result.Items, agentHardwareMCPEvent{
 			Sequence: item.Sequence, Direction: item.Direction, Data: item.Data,
@@ -513,8 +515,9 @@ func fitHardwareMCPTerminalResponse(requestID json.RawMessage, result agentHardw
 		return result, nil
 	}
 	result.Items = result.Items[:1]
-	result.NextAfter = result.Items[0].Sequence
-	if result.Items[0].Encoding == "base64" || result.Items[0].Encoding == "hex" {
+	item := result.Items[0]
+	result.NextAfter = item.Sequence
+	if item.Direction == "rx" && (item.Encoding == "base64" || item.Encoding == "hex") {
 		// Never advance the cursor past bytes that could not be returned.
 		return agentHardwareMCPTerminal{}, errHardwareMCPResponseTooLarge
 	}
@@ -522,7 +525,6 @@ func fitHardwareMCPTerminalResponse(requestID json.RawMessage, result agentHardw
 	// bytes per input byte (quote-heavy output is the worst case), so the byte
 	// overrun is not a safe prefix length. Binary-search the longest prefix of
 	// Data whose complete response fits, keeping the cursor on this event.
-	item := result.Items[0]
 	originalData := item.Data
 	prefix := func(length int) string {
 		if length >= len(originalData) {
@@ -632,7 +634,7 @@ func agentHardwareMCPTools() []mcpTool {
 		},
 		{
 			Name:        "hardware_terminal_read",
-			Description: "Read bound terminal history (64 KiB cap). Use base64 or hex for exact received bytes, and next_after to continue.",
+			Description: "Read-only bound terminal history (64 KiB cap). Use base64 or hex for exact received bytes. Continue with next_after.",
 			InputSchema: object(map[string]any{
 				"hardware_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 64,

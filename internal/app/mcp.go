@@ -297,10 +297,10 @@ func (s *Service) hardwareMCPDetail() domain.MCPServer {
 		"hardware_connect":       "连接当前 Task 已绑定的设备；保留资源权限与 host key 检查，不接收或返回凭据。",
 		"hardware_disconnect":    "断开已绑定设备连接。",
 		"hardware_send":          "向已绑定、可读写的连接发送数据。",
-		"hardware_login":         "用服务端已保存的凭据登录设备。可用 force 重新登录。",
+		"hardware_login":         "用服务端已保存的凭据登录设备。不接收密码。可用 force 重登。",
 		"hardware_adb_exec":      "执行设备范围的 ADB 命令；不允许 host 管理或配对。",
 		"hardware_list":          "列出当前 Task 绑定的硬件资源 ID、名称、说明（如有）、模式、权限、连接方式与健康状态；不含密码、凭据引用、串口设备或网络配置。",
-		"hardware_terminal_read": "按硬件 ID、连接方式与游标读取终端输出，单次响应上限 64 KiB。用 base64 或 hex 读取原始接收字节。",
+		"hardware_terminal_read": "只读已绑定设备的终端记录，单次响应上限 64 KiB。用 base64 或 hex 读取原始接收字节。",
 	}
 	tools := make([]domain.MCPTool, 0, len(HardwareMCPToolNames()))
 	for _, name := range HardwareMCPToolNames() {
