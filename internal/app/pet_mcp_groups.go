@@ -96,7 +96,7 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_task_config", "Update Task, Skills or future Main runtime. Provider uses model_id. Official uses wire_model or catalog ID. agy_native accepts default.", []petMCPAction{
 		{"update_task", "aha_update_task"}, {"update_agent", "aha_update_task_agent"},
 	}},
-	{"aha_task_attachment", "List metadata, upload base64, delete an unbound attachment, or copy one to a new unbound ID.", []petMCPAction{
+	{"aha_task_attachment", "List metadata, upload base64, delete a draft, or copy to a new unbound ID. After a failed or interrupted Turn, copy the original and send the new ID.", []petMCPAction{
 		{"list", "aha_list_task_attachments"}, {"upload", "aha_upload_task_attachment"},
 		{"delete", "aha_delete_task_attachment"}, {"copy", "aha_copy_task_attachment"},
 	}},

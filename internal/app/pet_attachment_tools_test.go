@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -135,8 +137,14 @@ func setupPetAttachmentTask(t *testing.T, fixture *petTaskFixture, title string)
 	return task
 }
 
-func TestPetCopyTaskAttachmentAllowsResendAfterBinding(t *testing.T) {
-	fixture := newPetTaskFixture(t)
+func TestPetCopyTaskAttachmentAllowsResendAfterFailedTurn(t *testing.T) {
+	executor := workspaceLoginTestExecutor(func(_ context.Context, request ExecutionRequest) (ExecutionResult, error) {
+		if request.Turn.Sequence == 1 {
+			return ExecutionResult{}, errors.New("upstream request failed: HTTP 429")
+		}
+		return ExecutionResult{Reply: "attachment received"}, nil
+	})
+	fixture := newPetTaskFixtureWithExecutor(t, executor)
 	task := setupPetAttachmentTask(t, fixture, "附件任务")
 	uploaded, err := fixture.service.PetUploadTaskAttachment(fixture.ctx, PetUploadAttachmentInput{
 		TaskID: task.ID, Name: "report.txt", MediaType: "text/plain",
@@ -159,8 +167,15 @@ func TestPetCopyTaskAttachmentAllowsResendAfterBinding(t *testing.T) {
 		t.Fatalf("source was not bound to the first message: %#v", sent)
 	}
 
-	payload := fmt.Sprintf(`{"task_id":%q,"attachment_id":%q}`, task.ID, uploaded.ID)
-	output, err := fixture.service.PetMCPTool(fixture.ctx, "aha_copy_task_attachment", json.RawMessage(payload))
+	waitForTurn(t, fixture.database, firstTurn.ID, domain.TurnFailed)
+	waitForRoundSettled(t, fixture.database, firstTurn.RoundID)
+	if _, err := fixture.service.PetSendTaskMessage(fixture.ctx, PetSendTaskMessageInput{
+		TaskID: task.ID, Content: "直接重投原 ID", AttachmentIDs: []string{uploaded.ID},
+	}); err == nil || !strings.Contains(err.Error(), "aha_task_attachment 的 copy") {
+		t.Fatalf("old ID was accepted or copy hint missing: %v", err)
+	}
+	payload := fmt.Sprintf(`{"action":"copy","input":{"task_id":%q,"attachment_id":%q}}`, task.ID, uploaded.ID)
+	output, err := fixture.service.PetMCPTool(fixture.ctx, "aha_task_attachment", json.RawMessage(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,15 +205,13 @@ func TestPetCopyTaskAttachmentAllowsResendAfterBinding(t *testing.T) {
 		t.Fatalf("clone changed the source binding: %#v", stillSent)
 	}
 
-	// Let the first Round settle so the resend opens a new Turn instead of
-	// being queued into the Round that is finishing.
-	waitForRoundSettled(t, fixture.database, firstTurn.RoundID)
 	secondTurn, err := fixture.service.PetSendTaskMessage(fixture.ctx, PetSendTaskMessageInput{
 		TaskID: task.ID, Content: "重投附件", AttachmentIDs: []string{copied.ID},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitForTurn(t, fixture.database, secondTurn.ID, domain.TurnSucceeded)
 	rebound, err := fixture.database.Attachment(fixture.ctx, task.ID, copied.ID)
 	if err != nil {
 		t.Fatal(err)

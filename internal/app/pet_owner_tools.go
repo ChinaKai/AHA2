@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -515,6 +516,9 @@ func (s *Service) petSendTaskMessage(ctx context.Context, input PetSendTaskMessa
 	submitted, err := s.submitMessageWithSourceResult(ctx, task.ID, "main", content, input.AttachmentIDs,
 		"", "", "", nil, "pet", "pet_delegate_message", false, nil, source, "")
 	result, err := taskMessageDelivery(submitted, err)
+	if errors.Is(err, store.ErrAttachmentAlreadySent) {
+		return TaskMessageDelivery{}, fmt.Errorf("%w；重发时用 aha_task_attachment 的 copy 操作复制目标 Task 中的原附件，再发送返回的新 ID", err)
+	}
 	if err != nil {
 		return TaskMessageDelivery{}, err
 	}

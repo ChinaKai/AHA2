@@ -9,4 +9,4 @@
 ## Where files go
 - Deliver real artifacts through the Task workspace or the attachment protocol.
 - Put test programs, temporary logs, screenshots, and one-off scripts only in your scratch directory (shown in the Task section, also exported as `AHA2_SCRATCH_DIR`); never write them to the workspace root, your home directory, AHA data directories, or attachments, because that pollutes the repository and the Owner's machine.
-- The Task context directory is read-only except for your own `scratch/<agent-id>/`. Scratch is not a delivery location. Clean scratch before finishing.
+- AHA rewrites read-only Agent and shared context. Your `scratch/<agent-id>/` stays writable across Turns. Scratch is not a delivery location. Clean scratch before finishing.

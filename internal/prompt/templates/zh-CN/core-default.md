@@ -9,4 +9,4 @@
 ## 文件放哪里
 - 正式产物放进 Task 工作目录，或按附件流程交付。
 - 测试程序、临时日志、截图、一次性脚本只放你的 scratch 目录（路径见“Task 与工作区”，也在环境变量 `AHA2_SCRATCH_DIR` 里）；不要写入 workspace 根目录、用户目录、AHA 数据目录或 attachments，那样会弄脏仓库和 owner 的机器。
-- Task 上下文目录里，除了你自己的 `scratch/<agent-id>/`，其余都是只读的。scratch 不是交付位置，任务结束前要清理。
+- AHA 会重写只读的 Agent 和 shared 上下文目录。只有自己的 `scratch/<agent-id>/` 可写，跨 Turn 保留。scratch 不是交付位置，任务结束前要清理。

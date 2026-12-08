@@ -233,7 +233,7 @@ type agyTurn struct {
 	agentToken  string
 	message     strings.Builder
 	thoughtTail string
-	activity    chan string
+	activity    *backendActivity
 	contextUsed int64
 	contextSize int64
 	tools       map[string]*agyToolActivity
@@ -273,7 +273,7 @@ func (turn *agyTurn) configure(ctx context.Context, session agySessionState, mod
 func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time.Duration) (Result, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	warning, idle, heartbeat := backendWatchdogDurations(0, idleTimeout, 0)
-	turn.activity = make(chan string, 1)
+	turn.activity = newBackendActivity()
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(ctx, warning, idle, heartbeat, turn.activity, func(event Event) {
 		turn.sendEvent(event.Type, event.Data)
@@ -291,7 +291,9 @@ func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time
 		err = turn.rpc.receive(ctx, id, &response)
 		if ctx.Err() != nil {
 			turn.cancelPrompt(ctx, id)
-			err = context.Cause(ctx)
+			err = turn.activity.reportDeadline(context.Cause(ctx), func(event Event) {
+				turn.sendEvent(event.Type, event.Data)
+			})
 		}
 	}
 	turn.prompting = false

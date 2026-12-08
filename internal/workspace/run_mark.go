@@ -3,7 +3,10 @@ package workspace
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -19,6 +22,58 @@ import (
 // themselves into another session or process group, so it finds processes a
 // process-group kill would miss.
 const runMarkEnv = "AHA2_RUN_MARK"
+
+const turnScopeEnv = "AHA2_TURN_PROCESS_SCOPE"
+
+type turnProcessScopeKey struct{}
+
+// WithTurnProcessScope tags commands started for a Task Agent in a workdir.
+// Unlike an individual run mark, this scope survives retries and a server restart.
+func WithTurnProcessScope(ctx context.Context, taskID, agentID, workDir string) context.Context {
+	return context.WithValue(ctx, turnProcessScopeKey{}, turnProcessScope(taskID, agentID, workDir))
+}
+
+func turnProcessScope(taskID, agentID, workDir string) string {
+	sum := sha256.Sum256([]byte(taskID + "\x00" + agentID + "\x00" + workDir))
+	return hex.EncodeToString(sum[:])
+}
+
+var ErrTurnProcessProbeUnavailable = errors.New("host does not support the Turn process probe")
+
+// StopPreviousTurnProcesses converges only processes tagged for this Task
+// Agent and workdir. It runs before the recovery Turn launches a backend.
+func StopPreviousTurnProcesses(ctx context.Context, runner Runner, taskID, agentID, workDir string) error {
+	ctx, cancel := context.WithTimeout(ctx, remoteKillTimeout)
+	defer cancel()
+	if ssh, ok := runner.(*SSHRunner); ok {
+		if _, err := ssh.ResolvePlatform(ctx); err != nil {
+			return err
+		}
+	}
+	if IsWindowsRunner(runner) {
+		if _, local := runner.(LocalRunner); local {
+			// Native runs are contained in a kill-on-close Job Object.
+			return nil
+		}
+		return ErrTurnProcessProbeUnavailable
+	}
+	result, err := runner.Run(ctx, Command{
+		Executable: "sh",
+		Args:       []string{"-c", killMarkedScript, "aha-kill", turnProcessScope(taskID, agentID, workDir), turnScopeEnv},
+		Timeout:    remoteKillTimeout,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	switch result.ExitCode {
+	case 0:
+		return nil
+	case 2:
+		return ErrTurnProcessProbeUnavailable
+	default:
+		return fmt.Errorf("Turn process probe could not verify termination (exit %d)", result.ExitCode)
+	}
+}
 
 // remoteKillTimeout bounds the cleanup, so a slow or dead remote host cannot
 // keep an interrupt from returning.
@@ -37,7 +92,7 @@ func newRunMark() string {
 // markCommand returns a copy of command whose environment carries a new run
 // mark, and the mark. Only commands that asked for their tree to be killed are
 // marked. The caller's Env map is never modified.
-func markCommand(command Command) (Command, string) {
+func markCommand(ctx context.Context, command Command) (Command, string) {
 	if !command.KillTree {
 		return command, ""
 	}
@@ -45,11 +100,14 @@ func markCommand(command Command) (Command, string) {
 	if mark == "" {
 		return command, ""
 	}
-	env := make(map[string]string, len(command.Env)+1)
+	env := make(map[string]string, len(command.Env)+2)
 	for key, value := range command.Env {
 		env[key] = value
 	}
 	env[runMarkEnv] = mark
+	if scope, ok := ctx.Value(turnProcessScopeKey{}).(string); ok {
+		env[turnScopeEnv] = scope
+	}
 	command.Env = env
 	return command, mark
 }
@@ -61,20 +119,34 @@ func markCommand(command Command) (Command, string) {
 // left as it was and the script reports failure. Exit status zero confirms
 // that no visible process still carries the mark.
 const killMarkedScript = `mark=$1
-[ -n "$mark" ] && [ -r /proc/self/environ ] || exit 1
-command -v tr >/dev/null && command -v grep >/dev/null || exit 1
+name=${2:-` + runMarkEnv + `}
+[ -n "$mark" ] && [ -r /proc/self/environ ] || exit 2
+# Check the exact NUL-delimited environment entry, never a substring of argv.
+printf '%s\000' "$name=$mark" | grep -zqxF "$name=$mark" || exit 2
+matches() {
+  grep -zqxF "$name=$mark" "/proc/$1/environ" 2>/dev/null
+}
 marked() {
   for pid_dir in /proc/[0-9]*; do
     pid=${pid_dir#/proc/}
     [ "$pid" = "$$" ] && continue
-    if tr '\0' '\n' 2>/dev/null < "$pid_dir/environ" | grep -qxF "` + runMarkEnv + `=$mark"; then
+    if matches "$pid"; then
       printf '%s ' "$pid"
+    fi
+  done
+}
+signal_marked() {
+  signal=$1
+  shift
+  for pid do
+    if matches "$pid"; then
+      kill "-$signal" "$pid" 2>/dev/null || :
     fi
   done
 }
 pids=$(marked)
 [ -n "$pids" ] || exit 0
-kill -TERM $pids 2>/dev/null
+signal_marked TERM $pids
 tries=0
 while [ "$tries" -lt 10 ]; do
   sleep 0.3 2>/dev/null || sleep 1
@@ -82,10 +154,11 @@ while [ "$tries" -lt 10 ]; do
   [ -n "$pids" ] || exit 0
   tries=$((tries + 1))
 done
-kill -KILL $pids 2>/dev/null
 tries=0
 while [ "$tries" -lt 10 ]; do
-  [ -n "$(marked)" ] || exit 0
+  pids=$(marked)
+  [ -n "$pids" ] || exit 0
+  signal_marked KILL $pids
   sleep 0.1 2>/dev/null || sleep 1
   tries=$((tries + 1))
 done

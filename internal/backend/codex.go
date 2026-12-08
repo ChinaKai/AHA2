@@ -47,6 +47,8 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	if timeout == 0 {
 		timeout = defaultBackendTurnTimeout
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	if request.CodexWorkspaceLogin {
 		// Use the execution host's CLI environment for both the probe and the
 		// Turn. Never surface login status output (it can include account data).
@@ -106,7 +108,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	if request.LiveInbox != nil && workspace.StreamsInput(request.Runner) {
 		liveResult, liveErr, started := adapter.executeLiveInbox(ctx, request, emit, binary, timeout)
 		if started {
-			if liveErr == nil || ctx.Err() != nil || errors.Is(liveErr, ErrBackendIdleTimeout) {
+			if liveErr == nil || ctx.Err() != nil || errors.Is(liveErr, ErrBackendIdleTimeout) || errors.Is(liveErr, context.DeadlineExceeded) {
 				return liveResult, liveErr
 			}
 			if errors.Is(liveErr, errCodexAppServerExited) && liveResult.ProviderSessionID != "" {
@@ -127,7 +129,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 					}})
 				}
 				recovered, recoveryErr, recoveryStarted := adapter.executeLiveInbox(ctx, recovery, emit, binary, timeout)
-				if recoveryStarted || recoveryErr == nil || ctx.Err() != nil || errors.Is(recoveryErr, ErrBackendIdleTimeout) {
+				if recoveryStarted || recoveryErr == nil || ctx.Err() != nil || errors.Is(recoveryErr, ErrBackendIdleTimeout) || errors.Is(recoveryErr, context.DeadlineExceeded) {
 					return recovered, recoveryErr
 				}
 				// The resumed app-server could not start a new turn. Continue the
@@ -145,7 +147,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 			} else {
 				return liveResult, liveErr
 			}
-		} else if liveErr == nil || ctx.Err() != nil || errors.Is(liveErr, ErrBackendIdleTimeout) {
+		} else if liveErr == nil || ctx.Err() != nil || errors.Is(liveErr, ErrBackendIdleTimeout) || errors.Is(liveErr, context.DeadlineExceeded) {
 			return liveResult, liveErr
 		} else {
 			// app-server could not start the turn (an unsupported CLI or a
@@ -197,7 +199,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	// that exists before the process starts so only this turn's thinking is
 	// projected; a fresh session has no file yet and starts at zero.
 	rollout.prime(runContext)
-	activity := make(chan string, 1)
+	activity := newBackendActivity()
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 	result, err := request.Runner.Run(runContext, workspace.Command{
@@ -214,10 +216,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 			send(event)
 		}
 		event, parsedReply, parsedSession := parseCodexLine(line)
-		select {
-		case activity <- event.Type:
-		default:
-		}
+		activity.observe(event)
 		if parsedReply != "" {
 			reply = parsedReply
 		}
@@ -257,7 +256,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, ErrBackendIdleTimeout
 	}
 	if err != nil {
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, err
+		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, activity.reportDeadline(err, send)
 	}
 	if sessionID == "" {
 		sessionID = request.ProviderSessionID
@@ -630,9 +629,13 @@ func parseCodexLine(line string) (Event, string, string) {
 			}
 			return Event{Type: "agent_message", Data: data}, text, ""
 		}
-		if itemType == "command_execution" {
+		if itemType == "command_execution" || itemType == "mcp_tool_call" {
 			data := map[string]any{
-				"tool_call_id": item["id"], "command": item["command"], "status": item["status"], "exit_code": item["exit_code"],
+				"tool_call_id": item["id"], "command": item["command"],
+				"status": item["status"], "exit_code": item["exit_code"],
+			}
+			if tool, _ := item["tool"].(string); tool != "" {
+				data["tool_name"] = tool
 			}
 			if rawType == "item.completed" {
 				output, _ := item["aggregated_output"].(string)

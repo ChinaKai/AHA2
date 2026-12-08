@@ -31,6 +31,7 @@ func (executor Executor) Execute(ctx context.Context, request app.ExecutionReque
 	if err != nil {
 		return app.ExecutionResult{}, err
 	}
+	ctx = workspace.WithTurnProcessScope(ctx, request.Task.ID, request.Turn.AgentID, taskWorkDir(request))
 	switch request.Snapshot.Backend {
 	case "codex":
 		return executor.runCodex(ctx, codex, request, emit)

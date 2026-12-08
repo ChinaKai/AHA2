@@ -2,9 +2,11 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -76,5 +78,86 @@ func TestKillMarkedProcessesEndsTheWholeMarkedTree(t *testing.T) {
 	}
 	if !processAlive(other.Process.Pid) {
 		t.Fatal("an empty mark killed a process")
+	}
+}
+
+func TestStopPreviousTurnProcessesScopesRecoveryToTheAgentAndWorkdir(t *testing.T) {
+	dir := t.TempDir()
+	start := func(agentID string) *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command("sleep", "60")
+		cmd.Env = append(os.Environ(), turnScopeEnv+"="+turnProcessScope("task-test", agentID, dir))
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		return cmd
+	}
+	old := start("main")
+	other := start("sub-001")
+	if err := StopPreviousTurnProcesses(t.Context(), LocalRunner{}, "task-test", "main", dir); err != nil {
+		t.Fatal(err)
+	}
+	if processAlive(old.Process.Pid) || !processAlive(other.Process.Pid) {
+		t.Fatalf("old task process alive=%t, unrelated Agent alive=%t", processAlive(old.Process.Pid), processAlive(other.Process.Pid))
+	}
+}
+
+func TestLocalProcessTreeCancelAfterBackendExits(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pids := make(chan string, 1)
+	type outcome struct {
+		result Result
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := (LocalRunner{}).Run(ctx, Command{
+			Executable: "sh", KillTree: true, Timeout: 5 * time.Second,
+			Args: []string{"-c", `sleep 30 & printf '%s %s\n' "$$" "$!"`},
+		}, func(line string) { pids <- line })
+		done <- outcome{result, err}
+	}()
+	var root, child int
+	select {
+	case line := <-pids:
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("missing process IDs: %q", line)
+		}
+		root, _ = strconv.Atoi(fields[0])
+		child, _ = strconv.Atoi(fields[1])
+	case result := <-done:
+		t.Fatalf("process exited without reporting PIDs: %#v", result)
+	case <-time.After(time.Second):
+		t.Fatal("backend did not start")
+	}
+	if root <= 1 || child <= 1 {
+		t.Fatalf("invalid process IDs: %d %d", root, child)
+	}
+	t.Cleanup(func() {
+		if processAlive(child) {
+			_ = syscall.Kill(child, syscall.SIGKILL)
+		}
+	})
+	until := time.Now().Add(time.Second)
+	for processAlive(root) && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if processAlive(root) || !processAlive(child) {
+		t.Fatal("expected the backend to exit before its descendant")
+	}
+	cancel()
+	result := <-done
+	if !errors.Is(result.err, context.Canceled) || !result.result.ProcessTreeStopped {
+		t.Fatalf("local tree was not stopped: %#v", result)
+	}
+	until = time.Now().Add(time.Second)
+	for processAlive(child) && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if processAlive(child) {
+		t.Fatal("descendant survived cancellation")
 	}
 }

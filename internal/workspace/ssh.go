@@ -230,8 +230,11 @@ func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, co
 	}
 	// Tag the remote tree so an interrupt or timeout can end it; closing the
 	// connection alone leaves the remote processes running.
-	command, mark := markCommand(command)
-	onCancel := func() bool { return runner.killMarked(client, mark) }
+	command, mark := markCommand(ctx, command)
+	var onCancel func() bool
+	if mark != "" {
+		onCancel = func() bool { return runner.killMarked(client, mark) }
+	}
 	if command.Input != nil {
 		// The script carries the Turn's environment, including its capability
 		// token. It cannot travel as a "sh -c" argument (the SSH exec request and
@@ -243,13 +246,24 @@ func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, co
 		if err != nil {
 			return Result{}, err
 		}
-		return runner.execOnClientWithCancel(ctx, client, streamBootstrapCommand(), metadata+command.Stdin, command.Input, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
+		result, runErr := runner.execOnClientWithCancel(ctx, client, streamBootstrapCommand(), metadata+command.Stdin, command.Input, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
+		return runner.finishPOSIXRun(result, runErr, mark)
 	}
 	script, err := remoteScript(command)
 	if err != nil {
 		return Result{}, err
 	}
-	return runner.execOnClientWithCancel(ctx, client, "sh -s", script, nil, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
+	result, runErr := runner.execOnClientWithCancel(ctx, client, "sh -s", script, nil, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
+	return runner.finishPOSIXRun(result, runErr, mark)
+}
+
+func (runner *SSHRunner) finishPOSIXRun(result Result, err error, mark string) (Result, error) {
+	if err != nil && mark != "" && !result.ProcessTreeStopped {
+		// A broken SSH connection cannot carry the cancellation request. Open a
+		// fresh connection when possible to verify the tagged run is gone.
+		result.ProcessTreeStopped = KillMarkedProcesses(runner, mark)
+	}
+	return result, err
 }
 
 // killMarked ends the remote processes of one marked run over a second session
@@ -392,8 +406,15 @@ func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh
 	readContext, stopOutput := context.WithCancel(ctx)
 	defer stopOutput()
 	start := time.Now()
+	// NewSession has no context parameter. Bound channel creation too,
+	// including when a recovery probe reaches a half-open SSH connection.
+	stopOpening := context.AfterFunc(ctx, func() { _ = client.Close() })
 	session, err := client.NewSession()
+	stopOpening()
 	if err != nil {
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
 		return Result{}, err
 	}
 	defer session.Close()
@@ -424,7 +445,11 @@ func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh
 		stopOutput()
 	}
 	go scanOutput(stdoutPipe, stdout, onLine, &wait, stdoutLineLimit, failOutput)
-	go scanOutput(stderrPipe, stderr, nil, &wait, 0, failOutput)
+	if onCancel == nil {
+		go scanOutput(stderrPipe, stderr, nil, &wait, 0, failOutput)
+	} else {
+		go scanOutput(stderrPipe, io.Discard, discardProcessLeaseProbes(stderr), &wait, 0, failOutput)
+	}
 	done := make(chan error, 1)
 	go func() { done <- session.Run(remoteCommand) }()
 	exited := make(chan struct{})
@@ -754,13 +779,21 @@ func buildRemoteScript(command Command, streamedStdin bool) (string, error) {
 		script.WriteString(shellQuote(value))
 		script.WriteByte('\n')
 	}
-	if command.Stdin != "" && !streamedStdin {
-		encoded := base64.StdEncoding.EncodeToString([]byte(command.Stdin))
-		script.WriteString("printf %s ")
-		script.WriteString(shellQuote(encoded))
-		script.WriteString(" | base64 -d | ")
+	if command.KillTree {
+		script.WriteString(posixProcessSupervisor)
+		if !streamedStdin && command.Stdin != "" {
+			script.WriteString("aha_encoded_stdin=1\n")
+		}
+		script.WriteString("aha_supervise ")
+	} else {
+		if command.Stdin != "" && !streamedStdin {
+			encoded := base64.StdEncoding.EncodeToString([]byte(command.Stdin))
+			script.WriteString("printf %s ")
+			script.WriteString(shellQuote(encoded))
+			script.WriteString(" | base64 -d | ")
+		}
+		script.WriteString("exec ")
 	}
-	script.WriteString("exec ")
 	script.WriteString(shellQuote(command.Executable))
 	for _, argument := range command.Args {
 		script.WriteByte(' ')
@@ -770,6 +803,14 @@ func buildRemoteScript(command Command, streamedStdin bool) (string, error) {
 		// fd 3 is the session stream saved by the bootstrap before it read the
 		// metadata line; the backend must keep receiving it while it runs.
 		script.WriteString(" <&3")
+	} else if command.KillTree {
+		if command.Stdin == "" {
+			script.WriteString(" </dev/null")
+		} else {
+			script.WriteString(" <<'AHA2_BACKEND_STDIN'\n")
+			script.WriteString(base64.StdEncoding.EncodeToString([]byte(command.Stdin)))
+			script.WriteString("\nAHA2_BACKEND_STDIN")
+		}
 	}
 	script.WriteByte('\n')
 	return script.String(), nil

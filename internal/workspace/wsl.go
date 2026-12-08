@@ -36,7 +36,7 @@ func (runner WSLRunner) Run(parent context.Context, command Command, onLine Line
 	// Killing wsl.exe ends the Windows-side client, not the processes inside
 	// the distro, so tag the run and end the tagged processes when the context
 	// is cancelled.
-	command, mark := markCommand(command)
+	command, mark := markCommand(parent, command)
 	host, err := wslHostCommand(distro, command)
 	if err != nil {
 		return Result{}, err
@@ -63,11 +63,12 @@ func (runner WSLRunner) Run(parent context.Context, command Command, onLine Line
 // exported environment (measured: $#=0, env empty). -e execs the argv directly.
 func wslHostCommand(distro string, command Command) (Command, error) {
 	host := Command{
-		Executable:      findWSLExecutable(),
-		Timeout:         command.Timeout,
-		OutputLimit:     command.OutputLimit,
-		StdoutLineLimit: command.StdoutLineLimit,
-		KillTree:        command.KillTree,
+		Executable:        findWSLExecutable(),
+		Timeout:           command.Timeout,
+		OutputLimit:       command.OutputLimit,
+		StdoutLineLimit:   command.StdoutLineLimit,
+		KillTree:          command.KillTree,
+		posixProcessLease: command.KillTree,
 	}
 	if command.Input != nil {
 		// The script carries the Turn's environment, including its capability

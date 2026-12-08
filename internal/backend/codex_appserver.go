@@ -551,10 +551,14 @@ func (session *codexAppServerSession) handleItem(method string, item map[string]
 			session.note(text)
 		}
 		session.emit(Event{Type: "agent_reasoning", Data: map[string]any{"text": text, "reasoning": true}})
-	case "commandExecution":
+	case "commandExecution", "mcpToolCall", "dynamicToolCall":
 		session.flushPending(false)
 		data := map[string]any{
-			"tool_call_id": item["id"], "command": item["command"], "status": item["status"], "exit_code": item["exitCode"],
+			"tool_call_id": item["id"], "command": item["command"],
+			"status": item["status"], "exit_code": item["exitCode"],
+		}
+		if tool, _ := item["tool"].(string); tool != "" {
+			data["tool_name"] = tool
 		}
 		if method == "item/completed" {
 			output, _ := item["aggregatedOutput"].(string)
@@ -692,7 +696,7 @@ func (adapter Codex) executeLiveInbox(
 		emit(event)
 		emitMu.Unlock()
 	}
-	activity := make(chan string, 1)
+	activity := newBackendActivity()
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 
@@ -710,13 +714,12 @@ func (adapter Codex) executeLiveInbox(
 			// Large JSONL frames need a separate bound from retained diagnostics.
 			StdoutLineLimit: 16 * 1024 * 1024, OutputLimit: 64 * 1024,
 		}, func(line string) {
-			select {
-			case activity <- "app_server":
-			default:
-			}
 			var message codexRPCMessage
 			if json.Unmarshal([]byte(line), &message) != nil {
 				return
+			}
+			if message.Method != "error" {
+				activity.observe(Event{Type: "app_server"})
 			}
 			select {
 			case messages <- message:
@@ -729,7 +732,10 @@ func (adapter Codex) executeLiveInbox(
 	}()
 
 	session := &codexAppServerSession{
-		request: request, emit: send, input: input, messages: messages,
+		request: request, emit: func(event Event) {
+			activity.observe(event)
+			send(event)
+		}, input: input, messages: messages,
 		runDone: runDone, ctx: runContext, poll: adapter.LivePoll,
 		note:     func(text string) { rollout.note(text) },
 		onThread: func(thread string) { rollout.thread = thread },
@@ -772,17 +778,16 @@ func (adapter Codex) executeLiveInbox(
 	if errors.Is(cause, ErrBackendIdleTimeout) {
 		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, ErrBackendIdleTimeout, started
 	}
+	if hardTimeout {
+		// The Turn deadline ends both app-server recovery and exec fallback.
+		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, activity.reportDeadline(context.DeadlineExceeded, send), started
+	}
 	if ctx.Err() != nil {
 		// The caller cancelled or its deadline expired. The context is the
 		// authoritative cause; never start another app-server or exec.
 		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, ctx.Err(), started
 	}
-	if hardTimeout {
-		// The runner's own timeout killed the process. This is a Turn timeout,
-		// not an unexpected exit, so it must not be resumed or retried. The
-		// caller's context is still live, so runFailure is the deadline here.
-		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, fmt.Errorf("codex app-server turn timed out: %w", runFailure), started
-	}
+
 	if errors.Is(runFailure, context.Canceled) {
 		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, context.Canceled, started
 	}

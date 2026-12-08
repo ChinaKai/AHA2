@@ -43,6 +43,7 @@ func TestBuildExposesAgentScratchDirectory(t *testing.T) {
 		"scratch is the only writable AHA context directory",
 		"`AHA2_SCRATCH_DIR`",
 		"never write them to the workspace root",
+		"stays writable across Turns",
 		"Clean scratch before finishing",
 	} {
 		if !strings.Contains(result.EffectivePrompt, expected) {
@@ -60,6 +61,7 @@ func TestBuildExposesAgentScratchDirectory(t *testing.T) {
 		"scratch 是唯一可写的 AHA 上下文目录",
 		"`AHA2_SCRATCH_DIR`",
 		"不要写入 workspace 根目录",
+		"跨 Turn 保留",
 		"最终答复前清理 scratch 目录",
 	} {
 		if !strings.Contains(result.EffectivePrompt, expected) {

@@ -1086,6 +1086,22 @@ func (s *Store) LatestTurnForAgent(ctx context.Context, taskID, agentID string) 
 	))
 }
 
+// LatestSucceededTurnForAgent selects the last completed successful result
+// for a settled Agent, including after failed or interrupted follow-ups.
+func (s *Store) LatestSucceededTurnForAgent(ctx context.Context, taskID, agentID string) (domain.Turn, error) {
+	return scanTurn(s.db.QueryRowContext(ctx, `
+		SELECT `+turnColumns+` FROM turns
+		WHERE task_id=? AND agent_id=? AND status='succeeded'
+		AND NOT EXISTS (
+			SELECT 1 FROM turns active
+			WHERE active.task_id=? AND active.agent_id=?
+			AND active.status IN ('queued','preparing','starting','running','waiting')
+		)
+		ORDER BY sequence DESC LIMIT 1`,
+		taskID, agentID, taskID, agentID,
+	))
+}
+
 // ClaimInboxAndCreateTurn claims the still-pending subset of items and creates
 // the Turn that processes them. Items are re-read inside the claim transaction:
 // one that the running Turn's live inbox (or the model-driven wait path)

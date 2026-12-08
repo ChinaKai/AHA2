@@ -101,7 +101,7 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		emitMu.Unlock()
 	}
 	runContext, cancelRun := context.WithCancelCause(ctx)
-	activity := make(chan string, 1)
+	activity := newBackendActivity()
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 	command := workspace.Command{
@@ -147,11 +147,10 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		if parsedSession != "" {
 			sessionID = parsedSession
 		}
+		for _, event := range events {
+			activity.observe(event)
+		}
 		for _, event := range stream.Consume(events) {
-			select {
-			case activity <- event.Type:
-			default:
-			}
 			if event.Type == "agent_error" {
 				providerError = strings.TrimSpace(fmt.Sprint(event.Data["message"]))
 				if providerError == "<nil>" {
@@ -183,7 +182,7 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		if providerError != "" && claudeContextWindowExceeded(providerError) {
 			return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%w: %s", ErrContextWindowExceeded, clipError(providerError, 8000))
 		}
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, err
+		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, activity.reportDeadline(err, send)
 	}
 	if sessionID == "" {
 		sessionID = request.ProviderSessionID
@@ -467,6 +466,7 @@ func parseClaudeLine(line string) ([]Event, string, string) {
 	case "user":
 		message, _ := payload["message"].(map[string]any)
 		content, _ := message["content"].([]any)
+		var events []Event
 		for _, item := range content {
 			block, _ := item.(map[string]any)
 			if block["type"] != "tool_result" {
@@ -476,9 +476,12 @@ func parseClaudeLine(line string) ([]Event, string, string) {
 			if output == "<nil>" {
 				output = ""
 			}
-			return []Event{{Type: "agent_command_finished", Data: map[string]any{
+			events = append(events, Event{Type: "agent_command_finished", Data: map[string]any{
 				"tool_use_id": block["tool_use_id"], "status": "completed", "output_tail": tail(output, 2000),
-			}}}, "", ""
+			}})
+		}
+		if len(events) > 0 {
+			return events, "", ""
 		}
 	}
 	// Any other stream event that marks itself as an error must not disappear:
