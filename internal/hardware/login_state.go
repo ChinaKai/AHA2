@@ -9,6 +9,7 @@ import (
 )
 
 var loginANSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+var serialBootBoundary = regexp.MustCompile(`(?m)^[ \t]*(?:u-boot[ \t]+[0-9]|starting kernel\b|booting linux\b|(?:reboot: )?restarting system\b)[^\r\n]*`)
 
 // stopLoginLocked invalidates every queued credential write and timer. Sent
 // markers remain as facts about the completed attempt; only a new explicit
@@ -26,6 +27,9 @@ func (session *terminalSession) stopLoginLocked(status, message string) {
 	}
 	session.loginStatus = status
 	session.loginError = message
+	if status == "authenticated" {
+		session.loginAttempts = 0
+	}
 }
 
 func (session *terminalSession) armLoginLocked(options LoginOptions, key string, attempt int, implicit bool) {
@@ -44,9 +48,9 @@ func validLoginOptions(options LoginOptions) bool {
 	return (options.TimeoutSeconds == 0 || (options.TimeoutSeconds >= 3 && options.TimeoutSeconds <= 300)) && (options.Retries >= 0 && options.Retries <= 3) && (options.LineEnding == "" || options.LineEnding == "lf" || options.LineEnding == "cr" || options.LineEnding == "crlf")
 }
 
-// retry count is a connection-local explicit-attempt limit. A replayed prompt
+// Retry count limits explicit attempts in one login cycle. A replayed prompt
 // never resends a credential. Failure/timeout/cancel disarms; a further explicit
-// login needs remaining budget (1 by default, at most 3) or a new connection.
+// login needs remaining budget (1 by default, at most 3) or a new login cycle.
 func (manager *Manager) Login(taskID, hardwareID, transport string, options LoginOptions) (domain.HardwareTerminalStatus, error) {
 	key := attachmentKey(taskID, hardwareID, transport)
 	manager.mu.Lock()
@@ -59,33 +63,43 @@ func (manager *Manager) Login(taskID, hardwareID, transport string, options Logi
 		return domain.HardwareTerminalStatus{}, ErrLoginOptionsInvalid
 	}
 	session.writeMu.Lock()
-	defer session.writeMu.Unlock()
+	replayPrompt, err := session.startLoginLocked(key, options)
+	session.writeMu.Unlock()
+	if err != nil {
+		return domain.HardwareTerminalStatus{}, err
+	}
+	if replayPrompt {
+		session.maybeAutoLogin(nil)
+	}
+	return session.statusFor(taskID, hardwareID, false), nil
+}
+
+func (session *terminalSession) startLoginLocked(key string, options LoginOptions) (bool, error) {
 	session.mu.Lock()
 	attachment, ok := session.attachments[key]
 	if !ok || session.closing || session.status != "running" {
 		session.mu.Unlock()
-		return domain.HardwareTerminalStatus{}, ErrNotConnected
+		return false, ErrNotConnected
 	}
 	if attachment.readOnly {
 		session.mu.Unlock()
-		return domain.HardwareTerminalStatus{}, ErrReadOnly
+		return false, ErrReadOnly
 	}
 	if options.Cancel {
 		if session.loginArmed {
 			session.stopLoginLocked("cancelled", "")
 		}
-		status := session.statusForLocked(taskID, hardwareID, attachment.readOnly)
 		session.mu.Unlock()
-		return status, nil
+		return false, nil
 	}
-	if session.loginStatus == "authenticated" || (session.loginArmed && (!session.loginImplicit || session.usernameSent || session.passwordSent)) {
-		status := session.statusForLocked(taskID, hardwareID, attachment.readOnly)
+	if (session.loginStatus == "authenticated" && !options.Force) ||
+		(session.loginArmed && (!session.loginImplicit || session.usernameSent || session.passwordSent)) {
 		session.mu.Unlock()
-		return status, nil
+		return false, nil
 	}
 	if session.username == "" && session.password == "" {
 		session.mu.Unlock()
-		return domain.HardwareTerminalStatus{}, ErrLoginCredentialsNotConfigured
+		return false, ErrLoginCredentialsNotConfigured
 	}
 	normalized := normalizeLoginOptions(options)
 	attempt := session.loginAttempts + 1
@@ -97,23 +111,31 @@ func (manager *Manager) Login(taskID, hardwareID, transport string, options Logi
 	}
 	if attempt > normalized.Retries {
 		session.mu.Unlock()
-		return domain.HardwareTerminalStatus{}, ErrLoginRetryLimit
+		return false, ErrLoginRetryLimit
+	}
+	prompt := ""
+	if session.transport == domain.HardwareTransportSerial && !session.loginArmed &&
+		matchesLoginPrompt(strings.ToLower(loginANSI.ReplaceAllString(session.loginBuffer, "")), normalized.UsernamePrompts) {
+		prompt = session.loginBuffer
 	}
 	session.armLoginLocked(normalized, key, attempt, false)
+	session.loginBuffer = prompt
 	generation, done := session.loginGeneration, session.loginDone
 	session.mu.Unlock()
-	if normalized.Wakeup {
+	if normalized.Wakeup && prompt == "" {
 		if err := session.writeLoginLocked(generation, key, loginLineEnding(normalized.LineEnding), "<wakeup>"); err != nil {
-			return domain.HardwareTerminalStatus{}, err
+			return false, err
 		}
 	}
 	go session.loginTimeout(generation, normalized.TimeoutSeconds, done)
-	return session.statusFor(taskID, hardwareID, attachment.readOnly), nil
+	return prompt != "", nil
 }
 
 func (session *terminalSession) maybeAutoLogin(chunk []byte) {
 	session.mu.Lock()
-	if !session.loginArmed || session.closing {
+	serial := session.transport == domain.HardwareTransportSerial &&
+		session.loginStatus != "read_only" && session.loginStatus != "not_configured"
+	if session.closing || (!session.loginArmed && !serial) {
 		session.mu.Unlock()
 		return
 	}
@@ -121,6 +143,30 @@ func (session *terminalSession) maybeAutoLogin(chunk []byte) {
 	session.loginBuffer = appendLoginBuffer(session.loginBuffer, text)
 	lower := strings.ToLower(loginANSI.ReplaceAllString(session.loginBuffer, ""))
 	options := session.loginOptions
+	usernamePrompt := matchesLoginPrompt(lower, options.UsernamePrompts)
+	if serial {
+		if boundary := serialBootBoundary.FindStringIndex(lower); boundary != nil {
+			rest := lower[boundary[1]:]
+			session.loginBuffer = rest
+			lower = rest
+			usernamePrompt = matchesLoginPrompt(lower, options.UsernamePrompts)
+			if !session.loginArmed || session.usernameSent || session.passwordSent {
+				session.stopLoginLocked("login_required", "")
+				session.loginBuffer = rest
+				session.loginAttempts = 0
+			}
+		}
+		if !session.loginArmed && session.loginStatus == "authenticated" && usernamePrompt {
+			prompt := session.loginBuffer
+			session.stopLoginLocked("login_required", "")
+			session.loginBuffer = prompt
+			session.loginAttempts = 0
+		}
+	}
+	if !session.loginArmed {
+		session.mu.Unlock()
+		return
+	}
 	// Credential and success prompts must end the buffered output, so text
 	// that merely mentions a prompt never triggers a credential write. A
 	// failure only disarms, so after a credential was sent (the buffer then
@@ -129,6 +175,10 @@ func (session *terminalSession) maybeAutoLogin(chunk []byte) {
 	sent := session.usernameSent || session.passwordSent
 	if matchesLoginPrompt(lower, options.FailurePrompts) || (sent && containsLoginPrompt(lower, options.FailurePrompts)) {
 		session.stopLoginLocked("failed", "hardware reported a login failure")
+		if serial && usernamePrompt {
+			prompt := strings.TrimRight(lower, " \t\r\n")
+			session.loginBuffer = prompt[strings.LastIndexAny(prompt, "\r\n")+1:]
+		}
 		session.mu.Unlock()
 		return
 	}
@@ -137,7 +187,7 @@ func (session *terminalSession) maybeAutoLogin(chunk []byte) {
 		session.mu.Unlock()
 		return
 	}
-	sendUsername := session.username != "" && !session.usernameSent && matchesLoginPrompt(lower, options.UsernamePrompts)
+	sendUsername := session.username != "" && !session.usernameSent && usernamePrompt
 	sendPassword := session.password != "" && !session.passwordSent && matchesLoginPrompt(lower, options.PasswordPrompts)
 	if sendUsername {
 		session.usernameSent = true

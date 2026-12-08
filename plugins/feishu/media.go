@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +73,21 @@ var inboundImageReference = regexp.MustCompile(`!\[[^\]\r\n]*\]\(([^)\r\n]+)\)`)
 
 func normalizedInboundMedia(message *channeltypes.NormalizedMessage) (string, []map[string]any) {
 	content, sourceResources := repairedInboundPost(message)
+	var fileMetadata struct {
+		Name     string          `json:"file_name"`
+		MIMEType string          `json:"mime_type"`
+		FileSize json.RawMessage `json:"file_size"`
+		Size     json.RawMessage `json:"size"`
+	}
+	if message.RawContentType == "file" {
+		content = "[文件附件]"
+		if event, ok := message.RawEvent.(*larkim.P2MessageReceiveV1); ok && event.Event != nil && event.Event.Message != nil {
+			_ = json.Unmarshal([]byte(optionalString(event.Event.Message.Content)), &fileMetadata)
+		}
+		if len(sourceResources) == 0 {
+			sourceResources = []channeltypes.Resource{{Type: "file", FileName: fileMetadata.Name}}
+		}
+	}
 	if message.RawContentType == "interactive" {
 		if event, ok := message.RawEvent.(*larkim.P2MessageReceiveV1); ok && event.Event != nil && event.Event.Message != nil {
 			if text := interactiveCardText(optionalString(event.Event.Message.Content)); text != "" {
@@ -82,7 +98,18 @@ func normalizedInboundMedia(message *channeltypes.NormalizedMessage) (string, []
 	resources := make([]map[string]any, 0, len(sourceResources))
 	imageKeys := make(map[string]bool)
 	for _, resource := range sourceResources {
-		resources = append(resources, map[string]any{"type": resource.Type, "file_key": resource.FileKey, "file_name": resource.FileName})
+		item := map[string]any{"type": resource.Type, "file_key": resource.FileKey, "file_name": resource.FileName}
+		if message.RawContentType == "file" && resource.Type == "file" {
+			item["mime_type"] = fileMetadata.MIMEType
+			size := fileMetadata.FileSize
+			if len(size) == 0 {
+				size = fileMetadata.Size
+			}
+			if value, err := strconv.ParseInt(strings.Trim(string(size), `"`), 10, 64); err == nil && value >= 0 {
+				item["size"] = strconv.FormatInt(value, 10)
+			}
+		}
+		resources = append(resources, item)
 		if resource.Type == "image" && resource.FileKey != "" {
 			imageKeys[resource.FileKey] = true
 		}

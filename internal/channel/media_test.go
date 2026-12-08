@@ -113,7 +113,7 @@ func TestChannelMediaInboundAuthorizationAndAttachmentBinding(t *testing.T) {
 	if lookupErr != nil {
 		t.Fatal(lookupErr)
 	}
-	if _, _, _, routeErr := service.inboundAttachments(ctx, receipt, conversation, "changed-task", envelope); routeErr != errMediaRouteChanged {
+	if _, _, _, routeErr := service.inboundAttachments(ctx, receipt, conversation, "changed-task", envelope, true); routeErr != errMediaRouteChanged {
 		t.Fatalf("target change was not rejected: %v", routeErr)
 	}
 	if err := service.CompleteCommand(ctx, claims, command.ID, command.LeaseID, true, map[string]any{"attachment_id": "foreign"}, ""); err == nil {
@@ -244,7 +244,7 @@ func TestChannelMediaFailureNoticeRetainsSanitizedDiagnostic(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ids, warning, pending, err := service.inboundAttachments(ctx, receipt, conversation, stringField(command.Payload, "task_id"), envelope)
+			ids, warning, pending, err := service.inboundAttachments(ctx, receipt, conversation, stringField(command.Payload, "task_id"), envelope, true)
 			if err != nil || pending || len(ids) != 0 || !strings.Contains(warning, scenario.want) || strings.Contains(warning, "private-url") {
 				t.Fatalf("warning=%q pending=%v err=%v", warning, pending, err)
 			}

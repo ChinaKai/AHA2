@@ -312,6 +312,11 @@ func (s *Service) SetAgentChannelReplyDecision(ctx context.Context, claims agent
 			return fmt.Errorf("inbound_receipt_id does not belong to this Turn")
 		}
 	}
+	if decision == "end" {
+		return s.SyncAgentChannelMessageStatuses(
+			ctx, claims.TaskID, claims.TurnID, inboundReceiptID, "decided_end", "reply_decision_end", reason,
+		)
+	}
 	threadID, topicScoped := channelContext["thread_id"].(string)
 	if endpointKind == domain.ChannelEndpointGroupDigitalHuman && topicScoped {
 		conversationID, _ := channelContext["conversation_id"].(string)
@@ -322,14 +327,8 @@ func (s *Service) SetAgentChannelReplyDecision(ctx context.Context, claims agent
 	if err != nil {
 		return err
 	}
-	terminalState := "decided_continue"
-	reasonCode := "reply_decision_continue"
-	reasonText := ""
-	if decision == "end" {
-		terminalState, reasonCode, reasonText = "decided_end", "reply_decision_end", reason
-	}
 	return s.SyncAgentChannelMessageStatuses(
-		ctx, claims.TaskID, claims.TurnID, inboundReceiptID, terminalState, reasonCode, reasonText,
+		ctx, claims.TaskID, claims.TurnID, inboundReceiptID, "decided_continue", "reply_decision_continue", "",
 	)
 }
 

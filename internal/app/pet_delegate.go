@@ -1008,6 +1008,9 @@ type PetTaskDetail struct {
 	ReadOnly      bool                     `json:"read_only,omitempty"`
 	OwnerDeviceID string                   `json:"owner_device_id,omitempty"`
 	Hardware      []PetRemoteHardwareBrief `json:"hardware,omitempty"`
+
+	RecentChannelDeliveries []store.TaskChannelDeliveryBrief `json:"recent_channel_deliveries,omitempty"`
+
 	// StateCard is the Task's own status note, including the decisions it says
 	// are waiting on the Owner. Nil when the Task never wrote one.
 	StateCard *PetTaskStateCard `json:"state_card,omitempty"`
@@ -1065,6 +1068,10 @@ func (s *Service) petTaskDetail(ctx context.Context, taskID, turnID string, page
 	}
 	if cards, cardErr := s.store.TaskStateCards(ctx, []string{task.ID}); cardErr == nil {
 		detail.StateCard = petTaskStateCard(cards[task.ID])
+	}
+	detail.RecentChannelDeliveries, err = s.store.RecentTaskChannelDeliveries(ctx, task.ID)
+	if err != nil {
+		return PetTaskDetail{}, err
 	}
 	var turn domain.Turn
 	if turnID = strings.TrimSpace(turnID); turnID != "" {

@@ -4,18 +4,22 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/hardware"
 )
 
 // agentHardwareMCPMaxRequestBytes bounds one JSON-RPC request. Terminal output
@@ -258,12 +262,13 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 		var args struct {
 			HardwareID string `json:"hardware_id"`
 			Transport  string `json:"transport"`
+			Encoding   string `json:"encoding"`
 			After      int64  `json:"after"`
 			Limit      int    `json:"limit"`
 		}
 		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
 			auditResult = "invalid"
-			invalidToolError("hardware_terminal_read accepts hardware_id, transport, after and limit")
+			invalidToolError("hardware_terminal_read accepts hardware_id, transport, after, limit and encoding")
 			return
 		}
 		hardwareID := strings.TrimSpace(args.HardwareID)
@@ -283,6 +288,15 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 			invalidToolError("after must be a non-negative cursor")
 			return
 		}
+		encoding := args.Encoding
+		if encoding == "" {
+			encoding = "text"
+		}
+		if encoding != "text" && encoding != "base64" && encoding != "hex" {
+			auditResult = "invalid"
+			invalidToolError("encoding must be text, base64 or hex")
+			return
+		}
 		limit := args.Limit
 		if limit == 0 {
 			limit = agentHardwareMCPDefaultLimit
@@ -292,7 +306,7 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 			invalidToolError("limit must be between 1 and 1000")
 			return
 		}
-		result, canonicalID, err := s.agentHardwareMCPTerminalRead(request.Context(), call, payload.ID, hardwareID, transport, args.After, limit)
+		result, canonicalID, err := s.agentHardwareMCPTerminalRead(request.Context(), call, payload.ID, hardwareID, transport, encoding, args.After, limit)
 		if err != nil {
 			auditResult = "error"
 			fail(err)
@@ -388,7 +402,7 @@ type agentHardwareMCPTerminal struct {
 // another Task's hardware and a cross-Project hardware ID all return the same
 // hardware_group_not_found, so the tool cannot probe existence. The second
 // return value is the canonical bound group ID for the audit row.
-func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.AgentCallContext, requestID json.RawMessage, hardwareID, transport string, after int64, limit int) (agentHardwareMCPTerminal, string, error) {
+func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.AgentCallContext, requestID json.RawMessage, hardwareID, transport, encoding string, after int64, limit int) (agentHardwareMCPTerminal, string, error) {
 	group, err := s.store.HardwareGroup(ctx, call.Task.ID, hardwareID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return agentHardwareMCPTerminal{}, "", &hardwareMCPError{
@@ -416,7 +430,7 @@ func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.Agen
 			code: "hardware_io_failed", message: "terminal output could not be read",
 		}
 	}
-	view := agentHardwareMCPTerminalView(group.ID, transport, after, page)
+	view := agentHardwareMCPTerminalView(group.ID, transport, encoding, after, page)
 	view, err = fitHardwareMCPTerminalResponse(requestID, view, after)
 	if err != nil {
 		return agentHardwareMCPTerminal{}, "", err
@@ -427,7 +441,7 @@ func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.Agen
 // agentHardwareMCPTerminalView bounds one page. NextAfter starts at the
 // caller's cursor, so an empty page or a page that exactly catches up never
 // moves the cursor backwards; it only advances by events actually returned.
-func agentHardwareMCPTerminalView(hardwareID, transport string, after int64, page domain.HardwareIOPage) agentHardwareMCPTerminal {
+func agentHardwareMCPTerminalView(hardwareID, transport, encoding string, after int64, page domain.HardwareIOPage) agentHardwareMCPTerminal {
 	if after < 0 {
 		after = 0
 	}
@@ -435,7 +449,18 @@ func agentHardwareMCPTerminalView(hardwareID, transport string, after int64, pag
 		HardwareID: hardwareID, Transport: transport,
 		Items: make([]agentHardwareMCPEvent, 0, len(page.Items)), NextAfter: after,
 	}
+	if encoding == "text" {
+		page = hardware.TextHistory(page)
+	}
 	for _, item := range page.Items {
+		switch encoding {
+		case "base64":
+			item.Data = base64.StdEncoding.EncodeToString([]byte(item.Data))
+			item.Encoding = encoding
+		case "hex":
+			item.Data = hex.EncodeToString([]byte(item.Data))
+			item.Encoding = encoding
+		}
 		result.Items = append(result.Items, agentHardwareMCPEvent{
 			Sequence: item.Sequence, Direction: item.Direction, Data: item.Data,
 			Encoding: item.Encoding, Source: item.Source, CreatedAt: item.CreatedAt,
@@ -451,7 +476,7 @@ func agentHardwareMCPTerminalView(hardwareID, transport string, after int64, pag
 // fitHardwareMCPTerminalResponse enforces the 64 KiB cap on the complete
 // JSON-RPC response, not just the inner result: the inner JSON is embedded in
 // content.text and escaped a second time. Whole trailing events are dropped
-// first; a single oversized event is trimmed in place. Both paths set the
+// first; a single oversized text event is trimmed in place. Both paths set the
 // explicit truncated flag. floor is the caller's cursor, so dropping every
 // event never rewinds next_after below it. A candidate that does not fit is
 // never returned as success: if even the fixed envelope is over budget
@@ -471,31 +496,42 @@ func fitHardwareMCPTerminalResponse(requestID json.RawMessage, result agentHardw
 		return result, nil
 	}
 	result.Truncated = true
-	for len(result.Items) > 1 && !fits(result) {
-		result.Items = result.Items[:len(result.Items)-1]
-		result.NextAfter = result.Items[len(result.Items)-1].Sequence
-	}
 	// An empty page that still does not fit means the envelope itself exceeds
 	// the budget; reject it instead of emitting an oversized success.
 	if len(result.Items) == 0 {
 		return agentHardwareMCPTerminal{}, errHardwareMCPResponseTooLarge
 	}
-	if fits(result) {
+	prefixCount := sort.Search(len(result.Items), func(index int) bool {
+		candidate := result
+		candidate.Items = result.Items[:index+1]
+		candidate.NextAfter = candidate.Items[index].Sequence
+		return !fits(candidate)
+	})
+	if prefixCount > 0 {
+		result.Items = result.Items[:prefixCount]
+		result.NextAfter = result.Items[prefixCount-1].Sequence
 		return result, nil
+	}
+	result.Items = result.Items[:1]
+	result.NextAfter = result.Items[0].Sequence
+	if result.Items[0].Encoding == "base64" || result.Items[0].Encoding == "hex" {
+		// Never advance the cursor past bytes that could not be returned.
+		return agentHardwareMCPTerminal{}, errHardwareMCPResponseTooLarge
 	}
 	// One event still exceeds the cap. The outer escaping can cost up to four
 	// bytes per input byte (quote-heavy output is the worst case), so the byte
 	// overrun is not a safe prefix length. Binary-search the longest prefix of
 	// Data whose complete response fits, keeping the cursor on this event.
 	item := result.Items[0]
+	originalData := item.Data
 	prefix := func(length int) string {
-		if length >= len(item.Data) {
-			return item.Data
+		if length >= len(originalData) {
+			return originalData
 		}
 		if length < 0 {
 			length = 0
 		}
-		data := item.Data[:length]
+		data := originalData[:length]
 		// Never split a UTF-8 sequence at the truncation point.
 		for back := 0; back < utf8.UTFMax && len(data) > 0 && !utf8.ValidString(data); back++ {
 			data = data[:len(data)-1]
@@ -596,7 +632,7 @@ func agentHardwareMCPTools() []mcpTool {
 		},
 		{
 			Name:        "hardware_terminal_read",
-			Description: "Read bound terminal output only (64 KiB cap). Use next_after to continue.",
+			Description: "Read bound terminal history (64 KiB cap). Use base64 or hex for exact received bytes, and next_after to continue.",
 			InputSchema: object(map[string]any{
 				"hardware_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 64,
@@ -605,6 +641,7 @@ func agentHardwareMCPTools() []mcpTool {
 				"transport": map[string]any{
 					"type": "string", "enum": []string{"serial", "network"}, "description": "Defaults to the group's transport.",
 				},
+				"encoding": map[string]any{"type": "string", "enum": []string{"text", "base64", "hex"}, "default": "text"},
 				"after": map[string]any{
 					"type": "integer", "minimum": 0, "description": "Use next_after; zero reads latest.",
 				},

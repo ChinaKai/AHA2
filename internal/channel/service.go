@@ -2111,7 +2111,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 			"active": true, "turn": botDialogueTurns,
 		}
 	}
-	attachmentIDs, warning, pending, err := s.inboundAttachments(ctx, receipt, conversation, targetTaskID, envelope)
+	attachmentIDs, warning, pending, err := s.inboundAttachments(ctx, receipt, conversation, targetTaskID, envelope, instance.ProviderKey == "feishu")
 	if errors.Is(err, errMediaRouteChanged) {
 		if noticeErr := s.store.EnqueueChannelControlDelivery(ctx, instance.ID, conversation.ID, receipt.ID+":media-route-changed", "media_notice", map[string]any{"text": "接管目标已变化，本条消息及附件未转发，请在当前会话重新发送。", "reply_to_receipt_id": receipt.ID}, s.now().UTC()); noticeErr != nil {
 			return noticeErr

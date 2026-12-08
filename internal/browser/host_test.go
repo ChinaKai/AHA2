@@ -181,6 +181,11 @@ func TestHTTPHostFrameReturnsImageAndMapsHostFailures(t *testing.T) {
 		case "/v1/profiles/profile_1/tabs/tab_1/frame":
 			writer.Header().Set("Content-Type", "image/jpeg")
 			_, _ = writer.Write([]byte{0xff, 0xd8, 0xff, 0xd9})
+		case "/v1/profiles/profile_1/tabs/tab_hidden/frame":
+			writer.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(writer).Encode(map[string]any{"error": map[string]string{
+				"code": "browser_tab_not_active",
+			}})
 		default:
 			writer.Header().Set("Content-Type", "application/json")
 			writer.WriteHeader(http.StatusBadGateway)
@@ -204,5 +209,9 @@ func TestHTTPHostFrameReturnsImageAndMapsHostFailures(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "screenshot failed") || strings.Contains(err.Error(), `C:\`) {
 		t.Fatalf("frame diagnostics leaked: %v", err)
+	}
+	_, err = host.Frame(context.Background(), "profile_1", "session_1", "tab_hidden")
+	if browser.Code(err) != "browser_tab_not_active" || !strings.Contains(browser.PublicMessage(err), "切换") {
+		t.Fatalf("background frame error mapping: %v", err)
 	}
 }

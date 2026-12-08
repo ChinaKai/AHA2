@@ -183,6 +183,10 @@ func (s *Store) ReceiveChannelGroupMessage(ctx context.Context, receipt domain.C
 
 func storeListeningMessage(ctx context.Context, tx *sql.Tx, receipt domain.ChannelInboxReceipt, route domain.ChannelTaskRoute, envelope domain.ChannelInboundEnvelope) (domain.ChannelInboxReceipt, bool, error) {
 	receipt.State, receipt.Outcome, receipt.NormalizedPayload = "listening", "listening_only", nil
+	content := envelope.Content
+	if notice := domain.FeishuUndownloadedFileNotice(envelope.Resources); notice != "" {
+		content = "[渠道附件提示] " + notice + "\n" + content
+	}
 	messageID := envelope.ExternalMessageID
 	if messageID == "" {
 		messageID = envelope.ExternalEventID
@@ -191,7 +195,7 @@ func storeListeningMessage(ctx context.Context, tx *sql.Tx, receipt domain.Chann
 		INSERT INTO channel_group_listening(id,conversation_id,route_id,target_task_id,message_id,thread_id,sender_name,sender_type,content,occurred_at,received_ms)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(conversation_id,message_id) DO NOTHING`,
 		receipt.ID, route.ConversationID, nullableString(route.ID), route.TargetTaskID, messageID, envelope.ThreadID,
-		envelope.SenderDisplayName, envelope.SenderType, limitChannelText(envelope.Content, channelListeningBytes),
+		envelope.SenderDisplayName, envelope.SenderType, limitChannelText(content, channelListeningBytes),
 		timeString(receipt.OccurredAt), receipt.ReceivedAt.UnixMilli())
 	if err != nil {
 		return domain.ChannelInboxReceipt{}, false, err

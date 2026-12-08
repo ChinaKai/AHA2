@@ -27,7 +27,7 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 			"kind": mcpEnum("click", "double_click", "type", "key", "scroll", "hover"), "ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "text": map[string]any{"type": "string", "maxLength": 65536}, "keys": map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}, "delta_x": mcpInteger(-100000, 100000), "delta_y": mcpInteger(-100000, 100000)}, "kind"),
 		op("browser_upload", "Upload bounded bytes to a granted tab with files capability. Use Agent upload for larger files.", http.MethodPost, s.agentBrowserUpload, true, true, map[string]any{
 			"ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "files": map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": mcpObject(map[string]any{"name": mcpString(), "content_base64": map[string]any{"type": "string", "maxLength": 524288}}, "name", "content_base64")}}, "files"),
-		op("browser_frame", "Read one authorized frame as media type and base64.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
+		op("browser_frame", "Read one authorized frame as media type and base64. If the tab is in the background, activate it explicitly.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
 		op("browser_downloads_list", "List this grant's downloads.", http.MethodGet, s.agentBrowserDownloads, false, false, nil),
 		op("browser_download_get", "Read a grant's bounded download. Use Agent byte transport for larger files.", http.MethodGet, s.agentBrowserDownload, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
 		op("browser_bookmarks_list", "List bookmarks allowed by this grant.", http.MethodGet, s.agentBrowserBookmarks, false, false, nil),

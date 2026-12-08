@@ -29,23 +29,37 @@ func mediaImageType(mediaType string) bool {
 	}
 }
 
-func (s *Service) inboundAttachments(ctx context.Context, receipt domain.ChannelInboxReceipt, conversation domain.ChannelConversation, taskID string, envelope domain.ChannelInboundEnvelope) ([]string, string, bool, error) {
+func (s *Service) inboundAttachments(ctx context.Context, receipt domain.ChannelInboxReceipt, conversation domain.ChannelConversation, taskID string, envelope domain.ChannelInboundEnvelope, feishu bool) ([]string, string, bool, error) {
+	withFileNotice := func(warning string, missing []map[string]any) string {
+		if feishu {
+			if notice := domain.FeishuUndownloadedFileNotice(missing); notice != "" {
+				return strings.TrimSpace(notice + " " + warning)
+			}
+		}
+		return warning
+	}
 	if len(envelope.Resources) == 0 {
 		return nil, "", false, nil
 	}
 	if len(envelope.Resources) > MaxMediaResources {
-		return nil, "每条消息最多支持 8 个图片或文件，请分批发送。", false, nil
+		return nil, withFileNotice("每条消息最多支持 8 个图片或文件，请分批发送。", envelope.Resources), false, nil
 	}
 	if envelope.ExternalMessageID == "" {
-		return nil, "媒体消息缺少来源，无法读取附件，请重新发送。", false, nil
+		return nil, withFileNotice("媒体消息缺少来源，无法读取附件，请重新发送。", envelope.Resources), false, nil
 	}
 	var ids []string
+	var missing []map[string]any
 	warning := ""
 	pending := false
 	for index, resource := range envelope.Resources {
 		kind, key := stringField(resource, "type"), stringField(resource, "file_key")
-		if (kind != "image" && kind != "file") || key == "" || len(key) > 1024 {
+		if kind != "image" && kind != "file" {
 			warning = "本期仅支持图片和文件，其他媒体未读取。"
+			continue
+		}
+		if key == "" || len(key) > 1024 {
+			warning = "部分附件缺少可用的下载信息。"
+			missing = append(missing, resource)
 			continue
 		}
 		commandID := stableID("channel_media", receipt.ID, strconv.Itoa(index))
@@ -73,15 +87,17 @@ func (s *Service) inboundAttachments(ctx context.Context, receipt domain.Channel
 			ids = append(ids, attachmentID)
 		case "failed":
 			warning = "部分附件读取失败（诊断码：" + store.SafeChannelMediaErrorCode(command.LastErrorCode) + "）。请根据诊断码排查；通用失败不代表文件过大或缺少权限。"
+			missing = append(missing, resource)
 		default:
 			if s.now().UTC().Sub(command.CreatedAt) > 10*time.Minute {
 				warning = "附件读取超时，请检查渠道连接后重新发送。"
+				missing = append(missing, resource)
 			} else {
 				pending = true
 			}
 		}
 	}
-	return ids, warning, pending, nil
+	return ids, withFileNotice(warning, missing), pending, nil
 }
 
 func (s *Service) MediaCommand(ctx context.Context, claims RuntimeClaims, id, leaseID string) (domain.ChannelPluginCommand, error) {

@@ -40,6 +40,7 @@ type ConnectRequest struct {
 
 type LoginOptions struct {
 	Cancel          bool     `json:"cancel,omitempty"`
+	Force           bool     `json:"force,omitempty"`
 	UsernamePrompts []string `json:"username_prompts"`
 	PasswordPrompts []string `json:"password_prompts"`
 	SuccessPrompts  []string `json:"success_prompts"`
@@ -80,7 +81,6 @@ type terminalSession struct {
 	baudrate       int
 	conn           io.ReadWriteCloser
 	codec          *telnetCodec
-	decoder        streamDecoder
 	promptDecoder  streamDecoder
 	outputRedactor *secretStream
 	startedAt      time.Time
@@ -534,13 +534,7 @@ func (session *terminalSession) statusForLocked(taskID, hardwareID string, readO
 }
 
 func (session *terminalSession) readLoop() {
-	defer func() {
-		if pending := session.outputRedactor.Finish(); len(pending) > 0 {
-			if text, raw := session.decoder.Decode(pending); len(raw) > 0 {
-				session.record("rx", text, "runtime", raw, nil)
-			}
-		}
-	}()
+	defer func() { session.recordOutput(session.outputRedactor.Finish()) }()
 	buffer := make([]byte, 4096)
 	for {
 		count, err := session.conn.Read(buffer)
@@ -554,9 +548,7 @@ func (session *terminalSession) readLoop() {
 				}
 			}
 			session.maybeAutoLogin(payload)
-			if text, terminalData := session.decoder.Decode(session.outputRedactor.Feed(payload)); len(terminalData) > 0 {
-				session.record("rx", text, "runtime", terminalData, nil)
-			}
+			session.recordOutput(session.outputRedactor.Feed(payload))
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || session.isClosing() {
@@ -565,6 +557,17 @@ func (session *terminalSession) readLoop() {
 			session.fail(err)
 			break
 		}
+	}
+}
+
+func (session *terminalSession) recordOutput(raw []byte) {
+	// Bound each retained record after credential masking. Even hex output of
+	// a whole record fits in a terminal-read page.
+	const maxRecordBytes = 4096
+	for len(raw) > 0 {
+		size := min(len(raw), maxRecordBytes)
+		session.record("rx", "", "runtime", raw[:size], nil)
+		raw = raw[size:]
 	}
 }
 
@@ -687,9 +690,10 @@ func (session *terminalSession) record(direction, data, source string, raw []byt
 		raw = bytes.ReplaceAll(raw, []byte(session.password), []byte(secretMaskFor(session.password)))
 	}
 	if direction == "rx" {
-		if data == "" && len(raw) == 0 {
+		if len(raw) == 0 {
 			return
 		}
+		data = string(raw)
 	} else if strings.TrimSpace(data) == "" {
 		return
 	}

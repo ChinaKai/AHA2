@@ -631,7 +631,14 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 		content, resources := normalizedInboundMedia(message)
 		chatName, senderName := feishuDisplayNames(eventCtx, client, message)
 		if listenOnly {
-			resources = nil
+			files := resources[:0]
+			for _, resource := range resources {
+				if resource["type"] == "file" {
+					delete(resource, "file_key")
+					files = append(files, resource)
+				}
+			}
+			resources = files
 		}
 		if senderName == "" && senderIsBot {
 			senderName = "其他机器人"

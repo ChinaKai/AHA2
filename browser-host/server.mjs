@@ -989,6 +989,15 @@ export function createHostServer(options) {
         }
         try {
           if (!tab.framePending) {
+            const visibility = await settleWithin(
+              tab.page.evaluate(() => document.visibilityState), PAGE_METADATA_TIMEOUT_MS, "",
+            );
+            if (visibility === "hidden") {
+              return json(response, 409, fail(409, "browser_tab_not_active",
+                "页面在后台，请切换到该标签页后重试").body);
+            }
+          }
+          if (!tab.framePending) {
             const capture = (async () => {
               // Read the CSS viewport together with the screenshot. The image
               // pixel size may include a device scale factor; the Web UI uses

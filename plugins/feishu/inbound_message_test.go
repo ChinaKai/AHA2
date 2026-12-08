@@ -33,8 +33,9 @@ func TestInboundMessageKeepsOriginalText(t *testing.T) {
 	t.Cleanup(func() { displayNameCache.Delete("chat:oc_inbound_message_test") })
 
 	type inboundPayload struct {
-		ChatType string `json:"chat_type"`
-		Content  string `json:"content"`
+		ChatType  string           `json:"chat_type"`
+		Content   string           `json:"content"`
+		Resources []map[string]any `json:"resources"`
 	}
 	requests := make(chan inboundPayload, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -58,7 +59,7 @@ func TestInboundMessageKeepsOriginalText(t *testing.T) {
 	}))
 	defer server.Close()
 	runtime := &runtimeClient{baseURL: server.URL, instanceID: "feishu", http: server.Client(), groupTopics: true}
-	handler := runtime.inboundMessageHandler(client, nil, "ou_bot", &channelHealthReporter{state: &channelHealthState{}})
+	handler := runtime.inboundMessageHandler(client, []string{"oc_inbound_message_test"}, "ou_bot", &channelHealthReporter{state: &channelHealthState{}})
 
 	for _, chatType := range []string{"p2p", "group"} {
 		t.Run(chatType, func(t *testing.T) {
@@ -88,5 +89,21 @@ func TestInboundMessageKeepsOriginalText(t *testing.T) {
 				})
 			}
 		})
+	}
+	if err := handler(context.Background(), &channeltypes.NormalizedMessage{
+		ChatType: "group", ChatID: "oc_inbound_message_test", EventID: "evt_listening_file",
+		RawContentType: "file",
+		Resources:      []channeltypes.Resource{{Type: "file", FileKey: "provider-key", FileName: "logs.bin"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case payload := <-requests:
+		if len(payload.Resources) != 1 || payload.Resources[0]["file_name"] != "logs.bin" ||
+			payload.Resources[0]["file_key"] != nil {
+			t.Fatalf("listening file metadata=%v", payload.Resources)
+		}
+	default:
+		t.Fatal("listening file did not reach the runtime")
 	}
 }

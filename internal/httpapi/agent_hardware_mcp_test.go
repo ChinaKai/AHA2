@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -485,9 +487,53 @@ type hardwareMCPTerminalPayload struct {
 	Items      []struct {
 		Sequence int64  `json:"sequence"`
 		Data     string `json:"data"`
+		Encoding string `json:"encoding"`
 	} `json:"items"`
 	Truncated bool  `json:"truncated"`
 	NextAfter int64 `json:"next_after"`
+}
+
+func TestAgentHardwareMCPTerminalBinaryEncodingsKeepWholeEventsAndCursor(t *testing.T) {
+	f := newHardwareMCPFixture(t)
+	floor := f.serial[len(f.serial)-1]
+	raw := strings.Repeat("\x00\xff\xe2", 1300)
+	var last int64
+	for range 18 {
+		sequence, err := f.h.database.AppendHardwareIO(f.h.ctx, domain.HardwareIOEvent{
+			ID: domain.NewID("hardware_io"), TaskID: f.task.ID, HardwareID: "board",
+			Transport: domain.HardwareTransportSerial, Direction: "rx", Data: raw, Encoding: "text", CreatedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = sequence
+	}
+	for encoding, decode := range map[string]func(string) ([]byte, error){"base64": base64.StdEncoding.DecodeString, "hex": hex.DecodeString} {
+		t.Run(encoding, func(t *testing.T) {
+			after, count := floor, 0
+			for after < last {
+				call := f.call(t, f.token, "hardware_terminal_read", map[string]any{"hardware_id": "board", "after": after, "encoding": encoding})
+				page := decodeHardwareMCPTerminal(t, call)
+				if call.IsError || page.NextAfter <= after || page.Truncated != (page.NextAfter < last) {
+					t.Fatalf("invalid page: count=%d next_after=%d truncated=%v error=%v", len(page.Items), page.NextAfter, page.Truncated, call.IsError)
+				}
+				for _, item := range page.Items {
+					data, err := decode(item.Data)
+					if err != nil || item.Encoding != encoding || string(data) != raw || item.Sequence <= after {
+						t.Fatalf("raw bytes or sequence lost in %s event: seq=%d len=%d err=%v", encoding, item.Sequence, len(data), err)
+					}
+					after = item.Sequence
+					count++
+				}
+				if after != page.NextAfter {
+					t.Fatalf("cursor=%d, last event=%d", page.NextAfter, after)
+				}
+			}
+			if count != 18 {
+				t.Fatalf("read %d events, want 18", count)
+			}
+		})
+	}
 }
 
 func decodeHardwareMCPTerminal(t *testing.T, call coreMCPToolCall) hardwareMCPTerminalPayload {
