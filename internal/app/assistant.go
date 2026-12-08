@@ -53,6 +53,7 @@ type OwnerAssistantView struct {
 	PetModelSource            string        `json:"pet_model_source,omitempty"`
 	PetWireModel              string        `json:"pet_wire_model,omitempty"`
 	PetCodexAccountID         string        `json:"pet_codex_account_id,omitempty"`
+	PetClaudeAccountID        string        `json:"pet_claude_account_id,omitempty"`
 	PetModelName              string        `json:"pet_model_name,omitempty"`
 	PetAccountName            string        `json:"pet_account_name,omitempty"`
 	PetModelLabel             string        `json:"pet_model_label,omitempty"`
@@ -216,6 +217,7 @@ func (s *Service) fillAssistantModelReadback(ctx context.Context, view *OwnerAss
 	view.PetModelSource = source
 	view.PetWireModel = model.WireModel
 	view.PetCodexAccountID = model.CodexAccountID
+	view.PetClaudeAccountID = petClaudeAccountFor(view.Assistant, model)
 	view.PetModelName = model.DisplayName
 	view.ModelName = model.DisplayName
 	view.BrainModelName = model.DisplayName
@@ -227,8 +229,14 @@ func (s *Service) fillAssistantModelReadback(ctx context.Context, view *OwnerAss
 			}
 		}
 	}
+	if accountID := view.PetClaudeAccountID; accountID != "" {
+		view.PetAccountName = accountID
+		if account, accountErr := s.store.ClaudeAccount(ctx, accountID); accountErr == nil {
+			view.PetAccountName = emptyAs(strings.TrimSpace(account.Label), emptyAs(account.Email, accountID))
+		}
+	}
 	view.PetModelLabel = assistantModelLabel(source, model, view.PetAccountName)
-	view.PetModelAvailable, view.PetModelUnavailableReason = s.assistantModelAvailability(ctx, model, source, view.PetWorkspaceID)
+	view.PetModelAvailable, view.PetModelUnavailableReason = s.petModelAvailability(ctx, model, source, view.PetWorkspaceID, view.PetClaudeAccountID)
 }
 
 // assistantModelLabel is the readable source + model/account description shown
@@ -246,6 +254,9 @@ func assistantModelLabel(source string, model domain.Model, accountName string) 
 		}
 		return "Codex 官方账号 · " + emptyAs(account, "未知账号") + " / " + emptyAs(name, model.ID)
 	case domain.ModelSourceClaudeNative:
+		if account := strings.TrimSpace(accountName); account != "" {
+			return "Claude native · " + account + " / " + emptyAs(name, model.WireModel)
+		}
 		return "Claude native · " + emptyAs(name, model.WireModel)
 	case domain.ModelSourceAgyNative:
 		if model.WireModel == "default" {
@@ -345,6 +356,37 @@ func (s *Service) providerAPIKey(provider domain.Provider) string {
 	}
 	apiKey, _ := s.secrets.Get(provider.CredentialRef)
 	return apiKey
+}
+
+// petModelAvailability is assistantModelAvailability for the pet's own runtime.
+// A claude_native model bound to a managed Claude account does not depend on
+// the Workspace's Claude Code login, only on the CLI being installed there and
+// on the account itself being usable.
+func (s *Service) petModelAvailability(ctx context.Context, model domain.Model, source, workspaceID, claudeAccountID string) (bool, string) {
+	if source != domain.ModelSourceClaudeNative || strings.TrimSpace(claudeAccountID) == "" {
+		return s.assistantModelAvailability(ctx, model, source, workspaceID)
+	}
+	workspace, err := s.store.Workspace(ctx, workspaceID)
+	if err != nil {
+		return false, "运行工作区不可用"
+	}
+	if err := workspacepkg.CheckBackendProbe(workspace, "claude"); err != nil {
+		return false, err.Error()
+	}
+	account, err := s.store.ClaudeAccount(ctx, claudeAccountID)
+	if err != nil || account.DeletionPending {
+		return false, "所选 Claude 官方账号已删除，请重新选择账号"
+	}
+	if !account.CredentialConfigured {
+		return false, "所选 Claude 官方账号尚未配置凭据"
+	}
+	if status := strings.TrimSpace(account.Status); status != "ready" {
+		return false, "所选 Claude 官方账号当前不可用（" + emptyAs(status, "unknown") + "）"
+	}
+	if s.claudeAccounts == nil {
+		return false, "Claude 官方账号运行时不可用"
+	}
+	return true, ""
 }
 
 // claudeNativeAvailability reads the probe from the selected execution host.
@@ -834,7 +876,8 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 	if err != nil {
 		return "", err
 	}
-	if ok, reason := s.assistantModelAvailability(ctx, model, source, assistant.PetWorkspaceID); !ok {
+	claudeAccountID := petClaudeAccountFor(assistant, model)
+	if ok, reason := s.petModelAvailability(ctx, model, source, assistant.PetWorkspaceID, claudeAccountID); !ok {
 		// The settings page and the chat runtime use one availability decision.
 		// An explicitly unavailable account or login fails here with the same
 		// wording instead of spawning a backend that can only fail later.
@@ -865,12 +908,21 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		EnvGroupID:          envGroup.ID,
 		EnvGroupRevision:    envGroup.Revision,
 		CodexAccountID:      model.CodexAccountID,
+		ClaudeAccountID:     claudeAccountID,
 		ProxyEnabled:        policy.ProxyEnabled,
 		ReasoningEffort:     policy.ReasoningEffort,
 		FastMode:            policy.FastMode,
 		StreamIdleTimeoutMS: policy.StreamIdleTimeoutMS,
 		StreamMaxRetries:    policy.StreamMaxRetries,
 		PermissionsJSON:     permissionsJSON(policy.Filesystem, policy.Approval),
+	}
+	if claudeAccountID != "" {
+		snapshot.AccountMode = domain.AccountModeManaged
+		release, err := s.prepareAssistantClaudeAccount(ctx, claudeAccountID, &assistantWorkspace, envGroup.ID, environment)
+		if err != nil {
+			return "", err
+		}
+		defer release()
 	}
 	timeout := assistantBackendTimeout
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -899,6 +951,59 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		return "", fmt.Errorf("模型没有返回内容")
 	}
 	return reply, nil
+}
+
+// assistantClaudeAccountWait bounds how long chat waits for a managed Claude
+// account that another run (usually the Pet Task's own Turn) is holding.
+const assistantClaudeAccountWait = time.Minute
+
+// prepareAssistantClaudeAccount gives the one-shot chat the same managed
+// Claude profile a Pet Task Turn gets: the account lock is held for the whole
+// run, the credential is written into the chat's private config directory, and
+// release syncs any refreshed credential back and removes it from the host.
+func (s *Service) prepareAssistantClaudeAccount(ctx context.Context, accountID string, assistantWorkspace *domain.Workspace, envGroupID string, environment map[string]string) (func(), error) {
+	if s.claudeAccounts == nil {
+		return nil, fmt.Errorf("Claude 官方账号运行时不可用")
+	}
+	lockCtx, cancelLock := context.WithTimeout(ctx, assistantClaudeAccountWait)
+	unlock, err := s.claudeAccounts.LockAccount(lockCtx, accountID)
+	cancelLock()
+	if err != nil {
+		return nil, fmt.Errorf("所选 Claude 官方账号正在被宠物的其他运行使用，请稍后再试")
+	}
+	runner := workspacepkg.RunnerFor(*assistantWorkspace)
+	if sshRunner, ok := runner.(*workspacepkg.SSHRunner); ok {
+		platform, platformErr := sshRunner.ResolvePlatform(ctx)
+		if platformErr != nil {
+			unlock()
+			return nil, fmt.Errorf("无法识别宠物 Workspace 的平台，不能准备 Claude 官方账号")
+		}
+		assistantWorkspace.Platform = platform
+	}
+	home, _ := workspacepkg.SessionHomeFor(workspacepkg.SessionHomeInput{
+		Backend: "claude", Workspace: *assistantWorkspace, WorkDir: assistantWorkspace.RootPath,
+		SessionID: "assistant_chat", EnvGroupID: envGroupID, ClaudeAccountID: accountID,
+	})
+	profile, err := s.claudeAccounts.PrepareProfile(ctx, accountID, *assistantWorkspace, runner, home.Dir)
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		if removeErr := profile.RemoveCredential(cleanup); removeErr != nil {
+			log.Printf("assistant chat: %v", removeErr)
+		}
+		cancel()
+		unlock()
+		return nil, fmt.Errorf("准备 Claude 官方账号失败：%w", err)
+	}
+	workspacepkg.ManagedClaudeEnvironment(environment)
+	environment["CLAUDE_CONFIG_DIR"] = home.Dir
+	return func() {
+		defer unlock()
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if err := s.claudeAccounts.SyncProfile(syncCtx, accountID, profile); err != nil {
+			log.Printf("assistant chat: sync Claude account profile: %v", err)
+		}
+	}, nil
 }
 
 // petRuntimePolicy is the Pet Task's permission and runtime policy. Chat and

@@ -4455,6 +4455,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateInboxLookupIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v183 inbox lookup indexes: %w", err)
 	}
+	if err := s.migratePetClaudeAccount(ctx); err != nil {
+		return fmt.Errorf("apply schema v184 pet Claude account: %w", err)
+	}
 	return nil
 }
 

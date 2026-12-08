@@ -1905,6 +1905,8 @@ export interface OwnerAssistantView {
   pet_model_source?: string;
   pet_wire_model?: string;
   pet_codex_account_id?: string;
+  /** Managed Claude account of a claude_native pet runtime; empty = Workspace login. */
+  pet_claude_account_id?: string;
   pet_model_name?: string;
   pet_account_name?: string;
   /** Readable "source · model/account" description for the read-only chat field. */

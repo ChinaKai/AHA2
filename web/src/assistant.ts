@@ -7,7 +7,7 @@ import {computeSpeechBubblePlacement} from "./pet_bubble.js";
 import {isPetNoCharacter, PET_NO_CHARACTER, shouldRenderPetAvatar} from "./pet_character.js";
 import {createPetNavigationClaimer} from "./pet_navigation.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
-import type {AssistantHint, AssistantMessage, AssistantToolEvent, CodexAccount, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace} from "./types.js";
+import type {AssistantHint, AssistantMessage, AssistantToolEvent, ClaudeAccount, CodexAccount, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace} from "./types.js";
 
 const PET_SIZE = 64;
 const PET_RESET_CONFIRM = "重置宠物";
@@ -77,7 +77,9 @@ let bubbleBody: HTMLElement;
 let panel: HTMLElement;
 let modelLabel: HTMLElement;
 let view: OwnerAssistantView | null = null;
-let petModelContext: {models: Model[]; accounts: CodexAccount[]; workspaces: Workspace[]} | null = null;
+// claudeAccounts is undefined when the account list could not be read; the
+// picker then offers the Workspace login only, as before managed accounts.
+let petModelContext: {models: Model[]; accounts: CodexAccount[]; claudeAccounts?: ClaudeAccount[]; workspaces: Workspace[]} | null = null;
 let petModelContextLoading: Promise<void> | null = null;
 let petModelPicker: typeof import("./model_source_picker.js") | null = null;
 
@@ -506,8 +508,9 @@ function bindEvents(): void {
     const selected = petModelPicker?.readModelSourceSelection("pet-model");
     if (selected) {
       renderPetModelPicker({
-        source: selected.model_source, modelID: selected.model_id,
-        wireModel: selected.wire_model, accountID: selected.codex_account_id,
+        source: selected.model_source, modelID: selected.model_id, wireModel: selected.wire_model,
+        accountID: selected.model_source === "claude_native"
+          ? petModelPicker!.readModelSourceClaudeAccount("pet-model") : selected.codex_account_id,
       });
     }
   });
@@ -591,6 +594,7 @@ async function refreshAssistant(): Promise<void> {
     view = {assistant: result.assistant, messages: result.messages || [], models: result.models || [], model_name: result.model_name, brain_model_name: result.brain_model_name, tools: result.tools || [],
       pet_model_id: result.pet_model_id, pet_model_source: result.pet_model_source,
       pet_wire_model: result.pet_wire_model, pet_codex_account_id: result.pet_codex_account_id,
+      pet_claude_account_id: result.pet_claude_account_id,
       pet_model_name: result.pet_model_name, pet_account_name: result.pet_account_name,
       pet_model_label: result.pet_model_label, pet_model_available: result.pet_model_available,
       pet_model_unavailable_reason: result.pet_model_unavailable_reason,
@@ -701,11 +705,13 @@ function restoreLocalPetPosition(): boolean {
 }
 
 function petModelSelection(): ModelSourceSelection {
+  const source = view?.pet_model_source || "";
   return {
-    source: view?.pet_model_source || "",
+    source,
     modelID: view?.pet_model_id || "",
     wireModel: view?.pet_wire_model || "",
-    accountID: view?.pet_codex_account_id || "",
+    // The picker's account is the one that belongs to the selected source.
+    accountID: (source === "claude_native" ? view?.pet_claude_account_id : view?.pet_codex_account_id) || "",
   };
 }
 
@@ -713,13 +719,15 @@ async function loadPetModelContext(force = false): Promise<void> {
   if (petModelContext && !force) return;
   if (petModelContextLoading && !force) return petModelContextLoading;
   petModelContextLoading = (async () => {
-    const [picker, models, accounts, workspaces] = await Promise.all([
+    const [picker, models, accounts, workspaces, claudeAccounts] = await Promise.all([
       loadPetModelPicker(), api.models(), api.codexAccounts(), api.workspaces(),
+      api.claudeAccounts().then(result => result.accounts || [], () => undefined),
     ]);
     petModelPicker = picker;
     petModelContext = {
       models: models.models || [],
       accounts: accounts.accounts || [],
+      claudeAccounts,
       workspaces: workspaces.workspaces || [],
     };
   })();
@@ -744,7 +752,8 @@ function renderPetModelPicker(selection = petModelSelection()): void {
   const agyProbe = petModelPicker.petAgyProbe(petModelContext.workspaces, workspace);
   const options = petModelPicker.buildModelSourceOptions(
     petModelContext.models, petModelContext.accounts,
-    petModelPicker.claudeCatalogFromWorkspace(workspace), selection, {workspace, agyProbe},
+    petModelPicker.claudeCatalogFromWorkspace(workspace), selection,
+    {workspace, agyProbe, claudeAccounts: petModelContext.claudeAccounts},
   );
   settingsPetModelHost.innerHTML = petModelPicker.modelSourceFieldsHTML("pet-model", options, selection);
   petModelPicker.bindModelSourceFields("pet-model", options);
@@ -889,15 +898,23 @@ function applyPetEnabled(enabled: boolean): void {
 
 function readPetSettings() {
   const selected = petModelSelection();
-  const petRuntime = petModelPicker?.readModelSourceSelection("pet-model") ?? {
-    model_source: selected.source, model_id: selected.modelID, wire_model: selected.wireModel, codex_account_id: selected.accountID,
+  const picked = petModelPicker?.readModelSourceSelection("pet-model");
+  const petRuntime = picked ?? {
+    model_source: selected.source, model_id: selected.modelID, wire_model: selected.wireModel,
+    codex_account_id: selected.source === "claude_native" ? "" : selected.accountID,
   };
+  // Always sent: "" is an explicit Workspace login, so switching back from a
+  // managed account is a real change rather than "keep the stored account".
+  const claudeAccountID = picked
+    ? petModelPicker!.readModelSourceClaudeAccount("pet-model")
+    : selected.source === "claude_native" ? selected.accountID || "" : "";
   return {
       enabled: settingsEnabled.checked,
       character: settingsCharacters.querySelector<HTMLElement>(".active")?.dataset.petCharacter || view?.assistant.character || "",
       pet_workspace_id: petRuntimeWorkspaceSelect().value || undefined,
       pet_model_source: petRuntime.model_source, pet_model_id: petRuntime.model_id,
       pet_wire_model: petRuntime.wire_model, pet_codex_account_id: petRuntime.codex_account_id,
+      pet_claude_account_id: claudeAccountID,
       actions: ["walk", "jump", "happy", "angry"],
       idle_minutes: Number(settingsIdleMinutes.value) || 5,
       pet_wake_mode: settingsWakeMode?.value === "scheduled" ? "scheduled" as const : "auto" as const,
@@ -929,7 +946,7 @@ function updatePetSettingsDraft(event?: Event): void {
   settingsPanel.querySelector<HTMLElement>("#pet-delegate-lock")!.hidden = !settingsAllowDelegateAnswers.disabled;
   if (!savedPetSettings) return;
   const current = readPetSettings();
-  const modelKeys: ReadonlySet<string> = new Set(["pet_model_source", "pet_model_id", "pet_wire_model", "pet_codex_account_id"]);
+  const modelKeys: ReadonlySet<string> = new Set(["pet_model_source", "pet_model_id", "pet_wire_model", "pet_codex_account_id", "pet_claude_account_id"]);
   const changed = (Object.keys(current) as Array<keyof typeof current>)
     .filter(key => key !== "actions" && current[key] !== savedPetSettings?.[key]);
   const count = changed.filter(key => !modelKeys.has(key)).length + Number(changed.some(key => modelKeys.has(key)));
@@ -957,6 +974,7 @@ async function savePetSettings(): Promise<void> {
       model_name: result.model_name ?? view.model_name, brain_model_name: result.brain_model_name ?? view.brain_model_name,
       pet_model_id: result.pet_model_id ?? view.pet_model_id, pet_model_source: result.pet_model_source ?? view.pet_model_source,
       pet_wire_model: result.pet_wire_model ?? view.pet_wire_model, pet_codex_account_id: result.pet_codex_account_id ?? view.pet_codex_account_id,
+      pet_claude_account_id: result.pet_claude_account_id ?? view.pet_claude_account_id,
       pet_model_name: result.pet_model_name ?? view.pet_model_name, pet_account_name: result.pet_account_name ?? view.pet_account_name,
       pet_model_label: result.pet_model_label ?? view.pet_model_label,
       pet_model_available: result.pet_model_available ?? view.pet_model_available,

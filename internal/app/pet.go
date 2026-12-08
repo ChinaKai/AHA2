@@ -662,21 +662,26 @@ type PetSettingsInput struct {
 	// BrainModelID is the legacy pet runtime field. New callers select a
 	// source-first runtime with the four PetModel* fields; the catalog model ID
 	// is then derived server-side and stored in BrainModelID.
-	WorkspaceID       string             `json:"pet_workspace_id"`
-	BrainModelID      string             `json:"brain_model_id"`
-	PetModelSource    string             `json:"pet_model_source"`
-	PetModelID        string             `json:"pet_model_id"`
-	PetWireModel      string             `json:"pet_wire_model"`
-	PetCodexAccountID string             `json:"pet_codex_account_id"`
-	Actions           []string           `json:"actions"`
-	Identity          string             `json:"identity"`
-	Principles        string             `json:"principles"`
-	IdleMinutes       int                `json:"idle_minutes"`
-	WakeMode          domain.PetWakeMode `json:"pet_wake_mode"`
-	QuietEnabled      *bool              `json:"quiet_enabled"`
-	QuietStart        int                `json:"quiet_start"`
-	QuietEnd          int                `json:"quiet_end"`
-	HourlyLimit       int                `json:"hourly_limit"`
+	WorkspaceID       string `json:"pet_workspace_id"`
+	BrainModelID      string `json:"brain_model_id"`
+	PetModelSource    string `json:"pet_model_source"`
+	PetModelID        string `json:"pet_model_id"`
+	PetWireModel      string `json:"pet_wire_model"`
+	PetCodexAccountID string `json:"pet_codex_account_id"`
+	// PetClaudeAccountID picks a managed Claude official account for a
+	// claude_native pet runtime; "" selects the runtime Workspace's Claude
+	// Code login. nil keeps the stored choice, so older clients that never
+	// send the field cannot drop an account they do not know about.
+	PetClaudeAccountID *string            `json:"pet_claude_account_id"`
+	Actions            []string           `json:"actions"`
+	Identity           string             `json:"identity"`
+	Principles         string             `json:"principles"`
+	IdleMinutes        int                `json:"idle_minutes"`
+	WakeMode           domain.PetWakeMode `json:"pet_wake_mode"`
+	QuietEnabled       *bool              `json:"quiet_enabled"`
+	QuietStart         int                `json:"quiet_start"`
+	QuietEnd           int                `json:"quiet_end"`
+	HourlyLimit        int                `json:"hourly_limit"`
 	// FreeDailyTurns is the pet's daily free-time allowance in Turns; nil keeps
 	// the stored value, 0 turns free time off.
 	FreeDailyTurns *int `json:"free_daily_turns"`
@@ -743,7 +748,8 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	petSelectionProvided := strings.TrimSpace(input.PetModelSource) != "" ||
 		strings.TrimSpace(input.PetModelID) != "" ||
 		strings.TrimSpace(input.PetWireModel) != "" ||
-		strings.TrimSpace(input.PetCodexAccountID) != ""
+		strings.TrimSpace(input.PetCodexAccountID) != "" ||
+		(input.PetClaudeAccountID != nil && strings.TrimSpace(*input.PetClaudeAccountID) != "")
 	if petSelectionProvided {
 		if s.petSelectionMatchesStored(ctx, assistant, input) {
 			// The submitted runtime is already in effect. Re-resolving it would
@@ -785,6 +791,11 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		assistant.BrainModelID = strings.TrimSpace(assistant.ModelID)
 	}
 	assistant.ModelID = strings.TrimSpace(assistant.BrainModelID)
+	claudeAccountID, err := s.petClaudeAccountForSettings(ctx, assistant, input.PetClaudeAccountID)
+	if err != nil {
+		return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", err)
+	}
+	assistant.PetClaudeAccountID = claudeAccountID
 	allowed := map[string]bool{"walk": true, "jump": true, "happy": true, "angry": true}
 	actions := []string{}
 	seen := map[string]bool{}
@@ -860,12 +871,12 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	// Holding scheduleMu here also makes pending-wake cancellation atomic with
 	// claiming the next Turn after a running one settles.
 	s.scheduleMu.Lock()
-	settingsErr := s.store.UpdateOwnerPetSettings(ctx, assistant.ID, assistant.PetEnabled, assistant.BrainModelID, assistant.PetActions, assistant.UpdatedAt, strings.TrimSpace(input.WorkspaceID))
+	settingsErr := s.store.UpdateOwnerPetRuntimeSettings(ctx, assistant.ID, assistant.PetEnabled, assistant.BrainModelID, assistant.PetClaudeAccountID, assistant.PetActions, assistant.UpdatedAt, strings.TrimSpace(input.WorkspaceID))
 	if settingsErr == nil && input.WakeMode != "" {
 		settingsErr = s.store.UpdateOwnerPetWakeMode(ctx, assistant.ID, input.WakeMode, assistant.UpdatedAt)
 	}
 	if settingsErr == nil && assistant.PetEnabled {
-		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID); err != nil {
+		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID, assistant.PetClaudeAccountID); err != nil {
 			settingsErr = fmt.Errorf("宠物 Task 模型同步失败：%w", err)
 		}
 	}
@@ -909,6 +920,40 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		}
 	}
 	return s.OwnerAssistant(ctx)
+}
+
+// petClaudeAccountForSettings decides the managed Claude account stored with
+// the pet model. Only a claude_native runtime carries one; any other source
+// clears it so a stale account cannot resurface when the owner later switches
+// back. A newly chosen account is validated here, while an unchanged one is
+// kept as-is for the same reason petSelectionMatchesStored keeps an unchanged
+// model: a since-deleted account must not block unrelated settings.
+func (s *Service) petClaudeAccountForSettings(ctx context.Context, assistant domain.OwnerAssistant, submitted *string) (string, error) {
+	stored := strings.TrimSpace(assistant.PetClaudeAccountID)
+	model, err := s.store.Model(ctx, strings.TrimSpace(assistant.BrainModelID))
+	if err != nil || model.Source != domain.ModelSourceClaudeNative {
+		return "", nil
+	}
+	if submitted == nil {
+		return stored, nil
+	}
+	accountID := strings.TrimSpace(*submitted)
+	if accountID == "" || accountID == stored {
+		return accountID, nil
+	}
+	if err := s.claudeAccountAvailable(ctx, accountID); err != nil {
+		return "", fmt.Errorf("所选 Claude 官方账号不可用，请重新选择账号")
+	}
+	return accountID, nil
+}
+
+// petClaudeAccountFor is the managed Claude account the pet runtime uses for
+// model. It is empty (Workspace login) for every non-claude_native model.
+func petClaudeAccountFor(assistant domain.OwnerAssistant, model domain.Model) string {
+	if model.Source != domain.ModelSourceClaudeNative {
+		return ""
+	}
+	return strings.TrimSpace(assistant.PetClaudeAccountID)
 }
 
 // petSelectionMatchesStored reports whether the submitted pet runtime selection

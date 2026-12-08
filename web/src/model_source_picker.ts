@@ -1,5 +1,5 @@
 import {currentLocale, tr} from "./i18n.js";
-import type {ClaudeModelOption, CodexAccount, Model, Workspace, WorkspaceProbe} from "./types.js";
+import type {ClaudeAccount, ClaudeModelOption, CodexAccount, Model, Workspace, WorkspaceProbe} from "./types.js";
 
 // This module is lazy-loaded on the pet/channel surfaces. The Chinese copy
 // stays here so the first-screen catalog does not grow for two secondary pages;
@@ -21,6 +21,10 @@ const modelSourceCopy = {
   helpProvider: "使用 Provider 的凭据与 Env Group。",
   helpOfficial: "使用所选 Codex 官方账号的额度；账号与模型必须同时可用。",
   helpClaudeNative: "使用当前 Workspace 的 Claude Code 登录，不读取也不保存凭据。",
+  helpClaudeManaged: "使用所选 Claude 官方账号的额度；凭据由 AHA 保管，只在运行时写入 Workspace。",
+  claudeWorkspaceLogin: "Workspace 登录", claudeAccountMissing: "所选 Claude 账号已不存在",
+  claudeDefaultModel: "Claude 默认模型", noClaudeAccount: "也没有可用的 Claude 官方账号",
+  noSelectable: "没有可选的模型或账号",
 } as const;
 
 // agy copy is only used in these lazy-loaded settings.
@@ -72,6 +76,8 @@ export type SourceModelEntry = {
   accountID: string;
   disabled: boolean;
   reason: string;
+  // Optional <optgroup> label; consecutive entries with the same group share one.
+  group?: string;
 };
 
 export type SourceModelOption = {
@@ -154,7 +160,10 @@ function providerEntries(models: SourceModelLike[], saved: ModelSourceSelection)
     disabled: false,
     reason: "",
   })).sort((left, right) => left.label.localeCompare(right.label));
-  const savedID = String(saved.modelID || "");
+  // Only a saved Provider selection names a catalog model here. Other sources
+  // also carry a model ID (the derived official/native row), which must not
+  // turn into a disabled ghost entry in the Provider list.
+  const savedID = normalizeModelSource(saved.source) === "provider" ? String(saved.modelID || "") : "";
   if (savedID !== "" && !entries.some(entry => entry.value === savedID)) {
     entries.unshift({
       value: savedID, label: savedID, accountID: "",
@@ -195,8 +204,12 @@ function officialEntries(accounts: CodexAccount[], saved: ModelSourceSelection):
       });
     }
   }
-  const savedWire = String(saved.wireModel || "");
-  const savedAccount = String(saved.accountID || "");
+  // Only a saved official selection is kept as a disabled "current" entry.
+  // Another source's wire model or account (Claude native, agy) is not a Codex
+  // selection and must not appear here.
+  const savedOfficial = normalizeModelSource(saved.source) === "official";
+  const savedWire = savedOfficial ? String(saved.wireModel || "") : "";
+  const savedAccount = savedOfficial ? String(saved.accountID || "") : "";
   const hasSaved = savedWire !== "" && entries.some(entry => entry.value === savedWire && (!savedAccount || entry.accountID === savedAccount));
   if ((savedWire !== "" || savedAccount !== "") && !hasSaved) {
     const account = accounts.find(item => item.id === savedAccount);
@@ -215,30 +228,85 @@ function officialEntries(accounts: CodexAccount[], saved: ModelSourceSelection):
   return {entries, reason: ""};
 }
 
-function nativeEntries(catalog: ClaudeOfficialCatalog | undefined, saved: ModelSourceSelection): {entries: SourceModelEntry[]; reason: string} {
+// Claude Code aliases offered for a managed account when the Workspace probe has
+// no model list of its own (the same fallback the Task Agent runtime picker uses).
+const managedClaudeAliases = ["default", "sonnet", "opus", "haiku"];
+
+function claudeAccountName(account: ClaudeAccount): string {
+  return account.email && account.label !== account.email ? `${account.label} · ${account.email}` : account.label || account.id;
+}
+
+function claudeAccountReason(account: ClaudeAccount): string {
+  if (!account.credential_configured) return modelSourceText("noCredential");
+  if (account.status !== "ready") return modelSourceText("accountStatus", {status: account.status || "unknown"});
+  return "";
+}
+
+// nativeEntries lists Claude native choices. Without managed accounts (channel
+// settings) it is the Workspace login's model list only. With managed accounts
+// (pet settings) the Workspace login and every account are separate groups, so
+// an unavailable Workspace login still shows its reason while ready accounts
+// stay selectable.
+function nativeEntries(
+  catalog: ClaudeOfficialCatalog | undefined, saved: ModelSourceSelection, claudeAccounts?: ClaudeAccount[],
+): {entries: SourceModelEntry[]; reason: string} {
   const source = catalog || {availability: "unavailable" as const, models: []};
-  const reason = source.availability === "ready" ? "" : (source.message || modelSourceText("noModels"));
-  if (source.availability === "ready" && source.models.length > 0) {
-    return {
-      entries: source.models.map(model => ({
-        value: model.wire_model,
-        label: model.display_name || model.wire_model,
-        accountID: "",
-        disabled: false,
-        reason: "",
-      })),
-      reason: "",
-    };
-  }
-  const savedWire = String(saved.wireModel || "");
-  const entries: SourceModelEntry[] = [];
-  if (savedWire !== "") {
+  const workspaceReady = source.availability === "ready" && source.models.length > 0;
+  const workspaceReason = workspaceReady ? "" : (source.message || modelSourceText("noModels"));
+  const managed = Array.isArray(claudeAccounts);
+  const workspaceGroup = managed ? modelSourceText("claudeWorkspaceLogin") : undefined;
+  const entries: SourceModelEntry[] = workspaceReady
+    ? source.models.map(model => ({
+      value: model.wire_model,
+      label: workspaceGroup ? `${workspaceGroup} · ${model.display_name || model.wire_model}` : model.display_name || model.wire_model,
+      accountID: "", disabled: false, reason: "", group: workspaceGroup,
+    }))
+    : [];
+  if (managed && !workspaceReady) {
     entries.push({
-      value: savedWire, label: savedWire, accountID: "",
-      disabled: true, reason: reason || modelSourceText("modelNotInCatalog"),
+      value: "", label: modelSourceText("claudeWorkspaceLogin"), accountID: "",
+      disabled: true, reason: workspaceReason, group: workspaceGroup,
     });
   }
-  return {entries, reason: reason || modelSourceText("noModels")};
+  const managedModels: ClaudeModelOption[] = workspaceReady
+    ? source.models
+    : managedClaudeAliases.map(alias => ({wire_model: alias, display_name: alias === "default" ? modelSourceText("claudeDefaultModel") : alias}));
+  for (const account of claudeAccounts || []) {
+    const name = claudeAccountName(account);
+    const reason = claudeAccountReason(account);
+    if (reason) {
+      entries.push({value: "", label: name, accountID: account.id, disabled: true, reason, group: name});
+      continue;
+    }
+    for (const model of managedModels) {
+      entries.push({
+        value: model.wire_model, label: `${name} · ${model.display_name || model.wire_model}`,
+        accountID: account.id, disabled: false, reason: "", group: name,
+      });
+    }
+  }
+  // A saved Claude native selection that is no longer offered stays visible
+  // (and selected) with its reason. Nothing else becomes an entry: another
+  // source's wire model must never create a ghost Claude option.
+  const savedWire = normalizeModelSource(saved.source) === "claude_native" ? String(saved.wireModel || "") : "";
+  const savedAccount = managed ? String(saved.accountID || "") : "";
+  if (savedWire !== "" && !entries.some(entry => entry.value === savedWire && entry.accountID === savedAccount)) {
+    const account = (claudeAccounts || []).find(item => item.id === savedAccount);
+    const reason = savedAccount === ""
+      ? workspaceReason || modelSourceText("modelNotInCatalog")
+      : !account ? modelSourceText("claudeAccountMissing") : claudeAccountReason(account) || modelSourceText("modelNotInCatalog");
+    const owner = savedAccount === "" ? workspaceGroup : account ? claudeAccountName(account) : savedAccount;
+    entries.unshift({
+      value: savedWire, label: owner ? `${owner} · ${savedWire}` : savedWire, accountID: savedAccount,
+      disabled: true, reason, group: undefined,
+    });
+  }
+  let reason = "";
+  if (!entries.some(entry => !entry.disabled)) {
+    reason = workspaceReason || modelSourceText("noSelectable");
+    if (managed && workspaceReason) reason = `${workspaceReason}；${modelSourceText("noClaudeAccount")}`;
+  }
+  return {entries, reason};
 }
 
 function agyEntries(probe: WorkspaceProbe | undefined, saved: ModelSourceSelection): {entries: SourceModelEntry[]; reason: string} {
@@ -293,7 +361,7 @@ export function buildModelSourceOptions(
   accounts: CodexAccount[],
   claudeCatalog: ClaudeOfficialCatalog | undefined,
   selection: ModelSourceSelection = {},
-  options: {allowAuto?: boolean; agyProbe?: WorkspaceProbe; workspace?: Workspace} = {},
+  options: {allowAuto?: boolean; agyProbe?: WorkspaceProbe; workspace?: Workspace; claudeAccounts?: ClaudeAccount[]} = {},
 ): SourceModelOption[] {
   const savedSource = normalizeModelSource(selection.source);
   const providers = providerEntries(models, selection);
@@ -317,7 +385,18 @@ export function buildModelSourceOptions(
       entry.reason = codexReason;
     }
   }
-  const native = nativeEntries(claudeCatalog, selection);
+  const native = nativeEntries(claudeCatalog, selection, options.claudeAccounts);
+  const claudeReason = workspaceBackendReason(options.workspace, "claude");
+  if (claudeReason) {
+    // Managed accounts still run the Workspace's claude CLI, so a missing CLI
+    // greys out every Claude native entry, not only the Workspace login.
+    native.reason = claudeCatalog?.message || claudeReason;
+    for (const entry of native.entries) {
+      entry.disabled = true;
+      entry.reason = native.reason;
+    }
+  }
+  const officialSelectable = official.entries.some(entry => !entry.disabled);
   const agy = agyEntries(options.agyProbe, {...selection, source: savedSource});
   return [
     {
@@ -330,14 +409,16 @@ export function buildModelSourceOptions(
     {
       source: "official",
       label: modelSourceText("official"),
-      disabled: official.entries.length === 0 || Boolean(codexReason),
-      reason: official.reason,
+      // A source with nothing selectable is greyed out with its reason; a saved
+      // but unavailable selection keeps the source visible and selected.
+      disabled: !officialSelectable,
+      reason: official.reason || (officialSelectable ? "" : official.entries.find(entry => entry.reason)?.reason || modelSourceText("noSelectable")),
       entries: official.entries,
     },
     {
       source: "claude_native",
       label: modelSourceText("claudeNative"),
-      disabled: native.entries.length === 0,
+      disabled: !native.entries.some(entry => !entry.disabled),
       reason: native.reason,
       entries: native.entries,
     },
@@ -359,7 +440,8 @@ function savedEntryIndex(source: SourceModelOption, selection: ModelSourceSelect
     return source.entries.findIndex(entry => entry.value === String(selection.modelID || ""));
   }
   if (source.source === "claude_native") {
-    return source.entries.findIndex(entry => entry.value === String(selection.wireModel || ""));
+    return source.entries.findIndex(entry => entry.value === String(selection.wireModel || "") &&
+      entry.accountID === String(selection.accountID || ""));
   }
   if (source.source === "agy_native") {
     return source.entries.findIndex(entry => entry.value === String(selection.wireModel || "default"));
@@ -372,27 +454,47 @@ function savedEntryIndex(source: SourceModelOption, selection: ModelSourceSelect
 function modelOptionsHTML(source: SourceModelOption, selection: ModelSourceSelection, sourceChanged: boolean): string {
   const selectedIndex = savedEntryIndex(source, selection, sourceChanged);
   const fallback = selectedIndex >= 0 ? selectedIndex : source.entries.findIndex(entry => !entry.disabled);
+  const reason = source.reason || modelSourceText("unavailable");
   if (source.entries.length === 0) {
-    return `<option value="" disabled selected>${escapeHTML(source.reason || modelSourceText("unavailable"))}</option>`;
+    return `<option value="" disabled selected>${escapeHTML(reason)}</option>`;
   }
-  return source.entries.map((entry, index) => option(
-    entry.value,
-    entry.disabled && entry.reason ? `${entry.label} · ${entry.reason}` : entry.label,
-    index === fallback,
-    entry.disabled,
-    {"account-id": entry.accountID},
-  )).join("");
+  // A select whose options are all disabled and none selected renders blank.
+  // Lead with the reason instead so the field always says why.
+  const placeholder = fallback < 0 ? `<option value="" disabled selected>${escapeHTML(reason)}</option>` : "";
+  let html = placeholder;
+  let group: string | undefined;
+  source.entries.forEach((entry, index) => {
+    if (entry.group !== group) {
+      if (group !== undefined) html += "</optgroup>";
+      group = entry.group;
+      if (group !== undefined) html += `<optgroup label="${escapeHTML(group)}">`;
+    }
+    html += option(
+      entry.value,
+      entry.disabled && entry.reason ? `${entry.label} · ${entry.reason}` : entry.label,
+      index === fallback,
+      entry.disabled,
+      {"account-id": entry.accountID},
+    );
+  });
+  if (group !== undefined) html += "</optgroup>";
+  return html;
 }
 
 function helpText(source: SourceModelOption, selection: ModelSourceSelection, sourceChanged: boolean): string {
   const selectedIndex = savedEntryIndex(source, selection, sourceChanged);
-  const selected = selectedIndex >= 0 ? source.entries[selectedIndex] : undefined;
+  const fallback = selectedIndex >= 0 ? selectedIndex : source.entries.findIndex(entry => !entry.disabled);
+  return entryHelpText(source, fallback >= 0 ? source.entries[fallback] : undefined);
+}
+
+function entryHelpText(source: SourceModelOption, selected: SourceModelEntry | undefined): string {
   if (selected?.disabled && selected.reason) return modelSourceText("savedUnavailable", {reason: selected.reason});
   if (source.disabled && source.reason) return source.reason;
+  if (!selected && source.reason) return source.reason;
   if (source.source === "provider") return modelSourceText("helpProvider");
   if (source.source === "official") return modelSourceText("helpOfficial");
   if (source.source === "agy_native") return agyText("help");
-  return modelSourceText("helpClaudeNative");
+  return selected?.accountID ? modelSourceText("helpClaudeManaged") : modelSourceText("helpClaudeNative");
 }
 
 export function modelSourceFieldsHTML(prefix: string, options: SourceModelOption[], selection: ModelSourceSelection = {}): string {
@@ -425,13 +527,26 @@ export function syncModelSourceFields(prefix: string, options: SourceModelOption
   if (help) help.textContent = helpText(source, selection, sourceChanged);
 }
 
+function syncModelSourceHelp(prefix: string, options: SourceModelOption[]): void {
+  const help = document.querySelector<HTMLElement>(`#${prefix}-help`);
+  const source = selectedSource(options, prefix);
+  if (!help || !source) return;
+  const selected = document.querySelector<HTMLSelectElement>(`#${prefix}-model`)?.selectedOptions?.[0];
+  const accountID = selected?.dataset?.accountId || "";
+  const entry = source.entries.find(item => item.value === (selected?.value ?? "") && item.accountID === accountID);
+  help.textContent = entryHelpText(source, entry);
+}
+
 export function bindModelSourceFields(prefix: string, options: SourceModelOption[], onChange?: () => void): void {
   const sourceSelect = document.querySelector<HTMLSelectElement>(`#${prefix}-source`);
   sourceSelect?.addEventListener("change", () => {
     syncModelSourceFields(prefix, options, {}, true);
     onChange?.();
   });
-  document.querySelector<HTMLSelectElement>(`#${prefix}-model`)?.addEventListener("change", () => onChange?.());
+  document.querySelector<HTMLSelectElement>(`#${prefix}-model`)?.addEventListener("change", () => {
+    syncModelSourceHelp(prefix, options);
+    onChange?.();
+  });
 }
 
 export type ModelSourcePick = {
@@ -440,6 +555,16 @@ export type ModelSourcePick = {
   wire_model: string;
   codex_account_id: string;
 };
+
+// readModelSourceClaudeAccount returns the managed Claude account behind the
+// selected Claude native entry ("" = the Workspace login, or another source).
+// It is separate from readModelSourceSelection so the channel payload, which has
+// no Claude account field, keeps its exact shape.
+export function readModelSourceClaudeAccount(prefix: string): string {
+  const source = normalizeModelSource(document.querySelector<HTMLSelectElement>(`#${prefix}-source`)?.value);
+  if (source !== "claude_native") return "";
+  return document.querySelector<HTMLSelectElement>(`#${prefix}-model`)?.selectedOptions?.[0]?.dataset.accountId || "";
+}
 
 export function readModelSourceSelection(prefix: string): ModelSourcePick {
   const source = normalizeModelSource(document.querySelector<HTMLSelectElement>(`#${prefix}-source`)?.value);

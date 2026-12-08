@@ -16,7 +16,7 @@ func (s *Server) ownerAssistant(writer http.ResponseWriter, request *http.Reques
 		"ok": true, "assistant": view.Assistant, "messages": view.Messages,
 		"models": view.Models, "model_name": view.ModelName, "brain_model_name": view.BrainModelName,
 		"pet_model_id": view.PetModelID, "pet_model_source": view.PetModelSource,
-		"pet_wire_model": view.PetWireModel, "pet_codex_account_id": view.PetCodexAccountID,
+		"pet_wire_model": view.PetWireModel, "pet_codex_account_id": view.PetCodexAccountID, "pet_claude_account_id": view.PetClaudeAccountID,
 		"pet_model_name": view.PetModelName, "pet_account_name": view.PetAccountName,
 		"pet_model_label": view.PetModelLabel, "pet_model_available": view.PetModelAvailable,
 		"pet_model_unavailable_reason": view.PetModelUnavailableReason,

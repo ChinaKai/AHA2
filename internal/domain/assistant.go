@@ -69,6 +69,11 @@ type OwnerAssistant struct {
 	PetAllowManageChannels   bool `json:"pet_allow_manage_channels"`
 	PetAllowManageSystem     bool `json:"pet_allow_manage_system"`
 
+	// PetClaudeAccountID selects a managed Claude official account for a
+	// claude_native pet runtime. Empty means the runtime Workspace's own
+	// Claude Code login. It is ignored for every other model source.
+	PetClaudeAccountID string `json:"pet_claude_account_id"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
