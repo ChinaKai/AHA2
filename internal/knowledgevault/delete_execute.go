@@ -623,14 +623,16 @@ type deleteSyncTombstone struct {
 }
 
 func deleteNeedsSyncTombstones(ctx context.Context, queryer deleteQueryer) (bool, error) {
+	// Turning sync off does not remove remote copies. A push-only device can
+	// have an empty outbox and no applied events after a successful push.
 	for _, check := range []struct {
-		table string
-		where string
-		args  []any
+		table  string
+		filter string
 	}{
-		{table: "sync_settings", where: "enabled <> 0"},
-		{table: "sync_applied", where: "object_type IN (?,?,?,?)",
-			args: []any{deleteSyncKnowledge, deleteSyncKnowledgeProposal, deleteSyncKnowledgeBinding, deleteSyncSkill}},
+		{table: "sync_settings", filter: " WHERE enabled <> 0 OR endpoint <> '' OR device_id <> ''"},
+		{table: "sync_state", filter: " WHERE last_push_at <> '' OR last_pull_at <> '' OR cursor <> ''"},
+		{table: "sync_applied"},
+		{table: "sync_outbox"},
 	} {
 		exists, err := deleteTableExists(ctx, queryer, check.table)
 		if err != nil {
@@ -640,8 +642,8 @@ func deleteNeedsSyncTombstones(ctx context.Context, queryer deleteQueryer) (bool
 			continue
 		}
 		var found bool
-		query := "SELECT EXISTS(SELECT 1 FROM " + quoteIdentifier(check.table) + " WHERE " + check.where + ")"
-		if err := queryer.QueryRowContext(ctx, query, check.args...).Scan(&found); err != nil {
+		query := "SELECT EXISTS(SELECT 1 FROM " + quoteIdentifier(check.table) + check.filter + ")"
+		if err := queryer.QueryRowContext(ctx, query).Scan(&found); err != nil {
 			return false, fmt.Errorf("check Profile Sync in %s: %w", check.table, err)
 		}
 		if found {

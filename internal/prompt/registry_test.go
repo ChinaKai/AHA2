@@ -197,7 +197,7 @@ func TestEngineRoutesTemplatesAndBuildsContextManifest(t *testing.T) {
 		StaleKnowledge: []domain.KnowledgeEntry{
 			{ID: "project-stale", Scope: "project", ProjectID: "project-1", Slug: "old-flow", Type: "practice", Title: "Old flow", Body: "Outdated instructions", Status: domain.KnowledgeStale, FeedbackState: "wrong", Revision: 3},
 		},
-		Attachments: []AttachmentResource{{Attachment: domain.Attachment{ID: "attachment-1", TaskID: "task-1", Name: "screen.png", MediaType: "image/png", Size: 4}, Content: "PNG!", Inline: true}},
+		Attachments: []AttachmentResource{{Attachment: domain.Attachment{ID: "attachment-1", TaskID: "task-1", Name: "截图 2026.png", MediaType: "image/png", Size: 4}, Content: "PNG!", Inline: true}},
 		Skills: []domain.Skill{{ID: "skill-1", PackageSlug: "review", Scope: "global", Name: "Review", Description: "Review code", Instructions: strings.Repeat("review", 200), Version: 1, Enabled: true, PackageFiles: []domain.SkillFile{
 			{Path: "SKILL.md", Content: "---\nname: Review\ndescription: Review code\n---\n\n" + strings.Repeat("review", 200)},
 			{Path: "scripts/check.sh", Content: "echo reviewed"},
@@ -290,10 +290,10 @@ func TestEngineRoutesTemplatesAndBuildsContextManifest(t *testing.T) {
 		if resource.ID == "knowledge-project-navigation-deep" && !resource.EntryPoint && strings.Contains(resource.Path, filepath.Join("knowledge", "project", "navigation", "modules", "project-navigation", "deep.md")) {
 			nestedNavigationDetailFound = true
 		}
-		if resource.ID == "attachments-index" && resource.EntryPoint && strings.Contains(resource.Content, "attachment-1/screen.png") && !strings.Contains(resource.Content, `\attachment-1`) {
+		if resource.ID == "attachments-index" && resource.EntryPoint && strings.Contains(resource.Content, "[截图 2026.png](<attachment-1/截图 2026.png>)") {
 			attachmentIndexFound = true
 		}
-		if resource.ID == "attachment-attachment-1" && !resource.EntryPoint && resource.Content == "PNG!" {
+		if resource.ID == "attachment-attachment-1" && !resource.EntryPoint && resource.Content == "PNG!" && filepath.Base(resource.Path) == "截图 2026.png" {
 			attachmentFileFound = true
 		}
 		// Native Windows manifest paths use "\"; the skill layout is asserted

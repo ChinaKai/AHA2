@@ -1237,7 +1237,7 @@ func attachmentResources(
 		}
 		if value.Inline {
 			filePath := joinContextPath(input, directory, item.ID, item.Name)
-			entry.RelativePath = knowledgeRelativePath(indexPath, filePath)
+			entry.RelativePath = relativeContextPath(indexPath, filePath)
 			resources = append(resources, attachmentDetailResource(
 				input, "attachment-"+item.ID, filePath, "Message attachment: "+item.Name, value.Content))
 		} else {
@@ -1245,7 +1245,7 @@ func attachmentResources(
 			// links to a small metadata file instead of a file that was never
 			// written.
 			metadataPath := joinContextPath(input, directory, item.ID, "metadata.md")
-			entry.RelativePath = knowledgeRelativePath(indexPath, metadataPath)
+			entry.RelativePath = relativeContextPath(indexPath, metadataPath)
 			resources = append(resources, attachmentDetailResource(
 				input, "attachment-"+item.ID+"-metadata", metadataPath,
 				"Attachment metadata; content not inlined: "+item.Name,
@@ -1977,11 +1977,15 @@ func allocateKnowledgePath(input BuildInput, used map[string]bool, directory, se
 }
 
 func knowledgeRelativePath(from, to string) string {
+	return (&url.URL{Path: relativeContextPath(from, to)}).EscapedPath()
+}
+
+func relativeContextPath(from, to string) string {
 	value, err := filepath.Rel(filepath.Dir(from), to)
 	if err != nil {
 		value = to
 	}
-	return (&url.URL{Path: filepath.ToSlash(value)}).EscapedPath()
+	return filepath.ToSlash(value)
 }
 
 // skillPackageDirectory resolves the per-skill context directory. The layout

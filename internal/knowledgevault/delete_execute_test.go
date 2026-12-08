@@ -698,16 +698,80 @@ func TestExecuteKnowledgeDeletionWritesNoSkillTombstonesWithoutFlag(t *testing.T
 
 func TestExecuteKnowledgeDeletionWithoutActiveProfileSync(t *testing.T) {
 	for _, tc := range []struct {
-		objectType string
+		name       string
+		statements []string
 		want       int
 	}{
-		{objectType: "project", want: 0},
-		{objectType: deleteSyncKnowledge, want: 7},
+		{name: "never configured", want: 0},
+		{
+			name: "disabled after successful push",
+			statements: []string{
+				`UPDATE sync_settings SET endpoint='https://sync.example.test', device_id='device-test' WHERE scope='default'`,
+				`INSERT INTO sync_state(scope,last_push_at,updated_at) VALUES('default','2026-11-16T00:00:00Z','2026-11-16T00:00:00Z')`,
+			},
+			want: 7,
+		},
+		{
+			name: "configured endpoint only",
+			statements: []string{
+				`UPDATE sync_settings SET endpoint='https://sync.example.test' WHERE scope='default'`,
+			},
+			want: 7,
+		},
+		{
+			name: "configured device only",
+			statements: []string{
+				`UPDATE sync_settings SET device_id='device-test' WHERE scope='default'`,
+			},
+			want: 7,
+		},
+		{
+			name: "push history only",
+			statements: []string{
+				`INSERT INTO sync_state(scope,last_push_at,updated_at) VALUES('default','2026-11-16T00:00:00Z','2026-11-16T00:00:00Z')`,
+			},
+			want: 7,
+		},
+		{
+			name: "pull history only",
+			statements: []string{
+				`INSERT INTO sync_state(scope,last_pull_at,updated_at) VALUES('default','2026-11-16T00:00:00Z','2026-11-16T00:00:00Z')`,
+			},
+			want: 7,
+		},
+		{
+			name: "cursor only",
+			statements: []string{
+				`INSERT INTO sync_state(scope,cursor,updated_at) VALUES('default','sync-cursor','2026-11-16T00:00:00Z')`,
+			},
+			want: 7,
+		},
+		{
+			name: "applied project event",
+			statements: []string{
+				`INSERT INTO sync_applied(idempotency_key,scope,object_type,object_id,applied_at)
+				  VALUES('old-sync-event','default','project','project-bound','2026-11-16T00:00:00Z')`,
+			},
+			want: 7,
+		},
+		{
+			name: "pending project event",
+			statements: []string{
+				`INSERT INTO sync_outbox(id,scope,object_type,object_id,operation,idempotency_key,created_at,updated_at)
+				  VALUES('queued','default','project','project-bound','upsert','queued-event','2026-11-16T00:00:00Z','2026-11-16T00:00:00Z')`,
+			},
+			want: 7,
+		},
 	} {
-		t.Run(tc.objectType, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			fixture := newDeleteTestFixture(t)
-			execTestSQL(t, fixture.databasePath, `INSERT INTO sync_applied(idempotency_key,scope,object_type,object_id,applied_at)
-				VALUES('old-sync-event','default',?,'knowledge_test_1','2026-11-16T00:00:00Z')`, tc.objectType)
+			for _, statement := range tc.statements {
+				execTestSQL(t, fixture.databasePath, statement)
+			}
+			preview, err := ExecuteKnowledgeDeletion(t.Context(), fixture.options(false))
+			if err != nil || preview.DeleteExecuted || preview.SyncTombstonesPlanned != tc.want || preview.SyncTombstonesWritten != 0 {
+				t.Fatalf("dry-run = %+v, %v; want %d planned and 0 written", preview, err, tc.want)
+			}
 			report, err := ExecuteKnowledgeDeletion(t.Context(), fixture.options(true))
 			if err != nil || !report.DeleteExecuted || report.SyncTombstonesWritten != tc.want || report.SyncTombstonesPlanned != tc.want {
 				t.Fatalf("execute = %+v, %v; want %d tombstones", report, err, tc.want)
