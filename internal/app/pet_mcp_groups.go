@@ -29,7 +29,7 @@ var petMCPGroups = []petMCPGroup{
 		{"play", "pet_play"}, {"move_to", "pet_move_to"}, {"mood", "pet_mood"},
 		{"thinking", "pet_thinking"}, {"sleep", "pet_sleep"}, {"wake", "pet_wake"},
 	}},
-	{"aha_knowledge_sync", "Acknowledge notifications or resume paused auto-sync after repair. Resume does not clear notices. Neither runs Git.", []petMCPAction{
+	{"aha_knowledge_sync", "Acknowledge sync notices or resume auto-sync after repair without clearing notices. Neither runs Git.", []petMCPAction{
 		{"acknowledge", "aha_ack_knowledge_sync_notification"}, {"recover", "aha_recover_knowledge_sync"},
 	}},
 	{"aha_knowledge_read", "List knowledge metadata or read one entry.", []petMCPAction{
@@ -39,20 +39,20 @@ var petMCPGroups = []petMCPGroup{
 		{"submit", "aha_submit_knowledge"}, {"request_delete", "aha_delete_knowledge"},
 		{"move", petKnowledgeMove}, {"archive", petKnowledgeArchive}, {"create_topic", petKnowledgeCreateTopic},
 	}},
-	{"aha_skill_read", "List Skills or read one Skill, optionally including its files.", []petMCPAction{
+	{"aha_skill_read", "List Skills or read a Skill with optional files.", []petMCPAction{
 		{"list", "aha_list_skills"}, {"get", "aha_skill_detail"},
 	}},
-	{"aha_skill_write", "Create or update a Skill. Supplied files replace the package and include SKILL.md. Deletion needs owner approval.", []petMCPAction{
+	{"aha_skill_write", "Write Skills. Supplied files replace the package and require SKILL.md. Owner approves deletion.", []petMCPAction{
 		{"create", "aha_create_skill"}, {"update", "aha_update_skill"}, {"request_delete", "aha_delete_skill"},
 	}},
 	{"aha_prompt_template", "List, read, or request an owner-approved edit. Protected templates are read-only.", []petMCPAction{
 		{"list", "aha_list_prompt_templates"}, {"get", "aha_prompt_template_detail"}, {"request_update", "aha_update_prompt_template"},
 	}},
-	{"aha_channels", "Read channel instances, endpoints, destinations, or conversation contacts. No credentials.", []petMCPAction{
+	{"aha_channels", "Read channel instances, endpoints, destinations and contacts. No credentials.", []petMCPAction{
 		{"list", "aha_list_channels"}, {"get", "aha_channel_detail"},
 		{"destinations", "aha_list_channel_destinations"}, {"contacts", "aha_channel_contacts"},
 	}},
-	{"aha_channel_admin", "Enable, reset bindings, archive, or permanently purge an archived channel. Requires owner approval.", []petMCPAction{
+	{"aha_channel_admin", "Channel admin requires owner approval. Reset bindings or permanently purge archived channels.", []petMCPAction{
 		{"set_enabled", "aha_set_channel_enabled"}, {"request_reset", "aha_reset_channel_binding"},
 		{"request_archive", "aha_archive_channel"}, {"request_purge", "aha_purge_channel"},
 	}},
@@ -63,74 +63,74 @@ var petMCPGroups = []petMCPGroup{
 		{"create", "aha_create_provider"}, {"update", "aha_update_provider"},
 		{"request_delete", "aha_delete_provider"}, {"detect_models", "aha_detect_models"},
 	}},
-	{"aha_model", "Read or manage models. Deletion requires owner approval. Batch deletion is atomic (1-100 IDs). Catalog includes managed Claude account IDs. No credentials.", []petMCPAction{
+	{"aha_model", "Manage models. Owner approves deletion. Atomic batch deletion: 1-100 IDs. Catalog includes managed Claude account IDs. No credentials.", []petMCPAction{
 		{"catalog", "aha_model_catalog"}, {"create", "aha_create_model"},
 		{"update", "aha_update_model"}, {"request_delete", "aha_delete_models"},
 		{"request_delete_one", "aha_delete_model"},
 	}},
-	{"aha_env_group", "Manage env groups. Environment replaces prior values, retaining one rollback version. No values returned. Deletion needs approval.", []petMCPAction{
+	{"aha_env_group", "Manage env groups. New values replace old, keeping one rollback version. No values returned. Deletion needs approval.", []petMCPAction{
 		{"create", "aha_create_env_group"}, {"update", "aha_update_env_group"}, {"request_delete", "aha_delete_env_group"},
 	}},
-	{"aha_project", "List projects and Workspaces, create or patch a project, or request deletion of it and local children.", []petMCPAction{
+	{"aha_project", "Manage projects and list Workspaces. Deletion requests include local Tasks and Workspaces.", []petMCPAction{
 		{"list", "aha_list_projects"}, {"create", "aha_create_project"},
 		{"update", "aha_update_project"}, {"request_delete", "aha_delete_project"},
 	}},
-	{"aha_workspace", "Create or patch a Workspace, detect health, or request owner-approved deletion with its local Tasks. Native paths must exist.", []petMCPAction{
+	{"aha_workspace", "Manage Workspaces and check health. Native paths must exist. Owner approves deletion with local Tasks.", []petMCPAction{
 		{"create", "aha_create_workspace"}, {"update", "aha_update_workspace"},
 		{"detect", "aha_detect_workspace"}, {"request_delete", "aha_delete_workspace"},
 	}},
-	{"aha_remote_workspace", "Take over a remote read-only Workspace with an explicit local target, or retire the mirror.", []petMCPAction{
+	{"aha_remote_workspace", "Take over a read-only Workspace mirror with an explicit local target, or retire it.", []petMCPAction{
 		{"takeover", "aha_takeover_remote_workspace"}, {"retire", "aha_retire_remote_workspace_mirror"},
 	}},
 	{"aha_remote_task", "List remote read-only Task mirrors or retire one.", []petMCPAction{
 		{"list", "aha_list_remote_tasks"}, {"retire", "aha_retire_remote_task_mirror"},
 	}},
-	{"aha_task_lifecycle", "Start, reopen, interrupt, follow or unfollow a Task. Deletion requires owner approval. Owner holds apply.", []petMCPAction{
+	{"aha_task_lifecycle", "Manage Task state and watches. Owner holds apply and approves deletion.", []petMCPAction{
 		{"start", "aha_start_task"}, {"reopen", "aha_reopen_task"},
 		{"interrupt", "aha_interrupt_task"}, {"request_delete", "aha_delete_task"},
 		{"watch", "pet_watch_task"}, {"unwatch", "pet_unwatch_task"},
 	}},
-	{"aha_task_session", "Compact and reset, or reset without compaction, the Main Agent session.", []petMCPAction{
+	{"aha_task_session", "Reset the Main Agent session with optional compaction.", []petMCPAction{
 		{"compact", "aha_compact_task_session"}, {"reset", "aha_reset_task_session"},
 	}},
-	{"aha_task_config", "Update Task, Skills or future Main runtime. Provider uses model_id. Official uses wire_model or catalog ID. agy_native accepts default.", []petMCPAction{
+	{"aha_task_config", "Update Task, Skills or future Main runtime. Provider: model_id. Official: wire_model or catalog ID. agy_native accepts default.", []petMCPAction{
 		{"update_task", "aha_update_task"}, {"update_agent", "aha_update_task_agent"},
 	}},
-	{"aha_task_attachment", "List metadata, upload base64, delete a draft, or copy to a new unbound ID. After a failed or interrupted Turn, copy the original and send the new ID.", []petMCPAction{
+	{"aha_task_attachment", "List metadata, upload base64, delete drafts or copy to a new unbound ID. Resend with the copy after a failed or interrupted Turn.", []petMCPAction{
 		{"list", "aha_list_task_attachments"}, {"upload", "aha_upload_task_attachment"},
 		{"delete", "aha_delete_task_attachment"}, {"copy", "aha_copy_task_attachment"},
 	}},
-	{"aha_hardware_resource", "List, create, patch or request deletion of hardware. Owner sets credentials in Web. No credentials accepted or returned.", []petMCPAction{
+	{"aha_hardware_resource", "Manage hardware. Owner sets credentials in Web. No credentials accepted or returned.", []petMCPAction{
 		{"list", "aha_hardware_resources"}, {"create", "aha_create_hardware_resource"},
 		{"update", "aha_update_hardware_resource"}, {"request_delete", "aha_delete_hardware_resource"},
 	}},
-	{"aha_task_hardware_config", "Read a Task's hardware bindings or replace the full set.", []petMCPAction{
+	{"aha_task_hardware_config", "Read or fully replace Task hardware bindings.", []petMCPAction{
 		{"get", "aha_task_hardware"}, {"replace", "aha_update_task_hardware"},
 	}},
-	{"aha_mail_account", "Create or patch a mail account. No credentials accepted or returned. Existing credentials lock SMTP target, TLS and sender.", []petMCPAction{
+	{"aha_mail_account", "Manage mail accounts. No credentials accepted or returned. Existing credentials lock SMTP target, TLS and sender.", []petMCPAction{
 		{"create", "aha_create_mail_account"}, {"update", "aha_update_mail_account"},
 	}},
-	{"aha_mail_template", "Create or patch a mail template. Each write creates an immutable version. Updates keep scope and project.", []petMCPAction{
+	{"aha_mail_template", "Write immutable mail template versions. Updates keep scope and project.", []petMCPAction{
 		{"create", "aha_create_mail_template"}, {"update", "aha_update_mail_template"},
 	}},
-	{"aha_mail_binding", "Create or patch a binding. Use upsert_task only for the explicit Task-scoped create-or-update operation. Approval is always required to send.", []petMCPAction{
+	{"aha_mail_binding", "Manage mail bindings. upsert_task creates or updates an explicit Task binding. Sends always require approval.", []petMCPAction{
 		{"create", "aha_create_mail_binding"}, {"update", "aha_update_mail_binding"},
 		{"upsert_task", "aha_update_task_mail"},
 	}},
-	{"aha_mail_catalog", "Read mail resources and effective Task bindings, or request owner approval to delete a resource. No credentials.", []petMCPAction{
+	{"aha_mail_catalog", "Read mail resources and effective Task bindings. Owner approves resource deletion. No credentials.", []petMCPAction{
 		{"list", "aha_mail_resources"}, {"task", "aha_task_mail"}, {"request_delete", "aha_delete_mail_resource"},
 	}},
 	{"aha_mcp_discovery", "List MCP servers or probe connectivity and tools/list. Credential keys only. Errors are redacted.", []petMCPAction{
 		{"list", "aha_list_mcp_servers"}, {"test", "aha_test_mcp_server"},
 	}},
-	{"aha_mcp_server", "Request owner approval for external MCP changes. No secret values or shell wrappers. Verify the source: it runs as the AHA service user.", []petMCPAction{
+	{"aha_mcp_server", "External MCP changes need owner approval. No secret values or shell wrappers. Verify source: servers run as the AHA service user.", []petMCPAction{
 		{"request_create", "aha_request_mcp_server_create"}, {"request_update", "aha_request_mcp_server_update"},
 		{"request_delete", "aha_request_mcp_server_delete"},
 	}},
-	{"aha_task_mcp", "Read or set Task MCP bindings. Only enabled, non-auto-injected servers. Changes for another Task require owner approval.", []petMCPAction{
+	{"aha_task_mcp", "Read Task MCP bindings or set enabled, non-auto-injected servers. Owner approves changes to other Tasks.", []petMCPAction{
 		{"list", "aha_list_task_mcp_servers"}, {"set", "aha_set_task_mcp_servers"},
 	}},
-	{"aha_system", "Read redacted security and proxy settings, or ask the owner to approve a security change.", []petMCPAction{
+	{"aha_system", "Read redacted security and proxy settings. Owner approves security changes.", []petMCPAction{
 		{"get", "aha_system_settings"}, {"request_security_update", "aha_update_security_settings"},
 	}},
 }
@@ -219,7 +219,7 @@ func (group petMCPGroup) schema(legacy map[string]gateway.ChatTool) gateway.Chat
 	}
 	description := group.description
 	if len(requirements) > 0 {
-		description += " Required input: " + strings.Join(requirements, " ") + "."
+		description += " Required: " + strings.Join(requirements, " ") + "."
 	}
 	return gateway.ChatTool{
 		Name: group.name, Description: description,
