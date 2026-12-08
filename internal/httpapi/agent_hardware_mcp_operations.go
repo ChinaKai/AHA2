@@ -20,8 +20,9 @@ func (s *Server) hardwareMCPOperations() []agentMCPOperation {
 	connect := operation("hardware_connect", "Connect a bound device with stored credentials. Writable Main only. Unknown SSH host keys need owner confirmation.", s.agentConnectHardware, nil)
 	disconnect := operation("hardware_disconnect", "Disconnect one bound transport without changing bindings or credentials.", s.agentDisconnectHardware, nil)
 	send := operation("hardware_send", "Send to a bound, writable, connected device. No credentials. Use hardware_login and read via hardware_terminal_read.", s.agentSendHardware, map[string]any{"data": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536}, "encoding": mcpEnum("text", "base64")}, "data")
-	login := operation("hardware_login", "Start stored-credential login on a bound writable device. No credential values. Active attempts are idempotent. Failure/timeout/cancel disarms. Retries: 1-3, default 1.", s.agentLoginHardware, map[string]any{
+	login := operation("hardware_login", "Log in to a bound writable device with stored credentials only. Active attempts are idempotent. Retries per cycle: 1-3, default 1.", s.agentLoginHardware, map[string]any{
 		"cancel": map[string]any{"type": "boolean", "description": "Disarm pending login. Keep authenticated session."},
+		"force":  map[string]any{"type": "boolean", "description": "Start a login attempt even when already authenticated."},
 		"wakeup": map[string]any{"type": "boolean"}, "line_ending": mcpEnum("lf", "crlf", "cr"),
 		"timeout_seconds": mcpInteger(3, 300), "retries": mcpInteger(1, 3),
 	})

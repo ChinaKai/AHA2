@@ -179,7 +179,7 @@ func channelRoutingMCPTools() []mcpTool {
 		},
 		{
 			Name:        "channel_reply_decision",
-			Description: "Close a Feishu topic or DM receipt after replying. Reason appears on the status card.",
+			Description: "Close one routed channel receipt. Its status card records the reason.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -187,7 +187,7 @@ func channelRoutingMCPTools() []mcpTool {
 						"type": "string", "description": "1-300 characters.",
 					},
 					"inbound_receipt_id": map[string]any{
-						"type": "string", "description": "Set for live input.",
+						"type": "string", "description": "Set to close a specific receipt, including live input.",
 					},
 				},
 				"required":             []string{"reason"},

@@ -670,7 +670,7 @@ func (s *Server) hardwareTerminal(writer http.ResponseWriter, request *http.Requ
 		status = s.hardware.Status(task.ID, group.ID, transport, readOnly)
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{
-		"ok": true, "group": group, "transport": transport, "status": status, "stream": page,
+		"ok": true, "group": group, "transport": transport, "status": status, "stream": hardware.TextHistory(page),
 	})
 }
 

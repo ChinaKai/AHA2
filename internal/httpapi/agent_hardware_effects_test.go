@@ -68,6 +68,10 @@ func TestAgentHardwareFourLifecyclesUseFakeTransportForPetAndOrdinaryTask(t *tes
 					t.Fatal("credential was recorded in terminal history")
 				}
 			}
+			result = f.mcp(t, "hardware_login", map[string]any{"hardware_id": "board", "force": true})
+			if result.Status != 200 || result.IsError || f.manager.Status(f.task.ID, "board", "network", false).LoginStatus != "waiting" {
+				t.Fatalf("forced login did not rearm: status=%d error=%v", result.Status, result.IsError)
+			}
 			result = f.mcp(t, "hardware_disconnect", map[string]any{"hardware_id": "board"})
 			if result.Status != 200 || result.IsError || f.manager.Status(f.task.ID, "board", "network", false).Connected {
 				t.Fatalf("disconnect=%#v", result)

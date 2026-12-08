@@ -299,6 +299,91 @@ func TestManagerExplicitSerialLoginRecognizesExistingShell(t *testing.T) {
 	waitForHardwareLoginStatus(t, manager, "authenticated")
 }
 
+func TestManagerSerialLoginStartsNewCyclesAndRetainsBinaryOutput(t *testing.T) {
+	recorder := &memoryRecorder{}
+	manager := NewManager(recorder)
+	device, bridge := net.Pipe()
+	manager.openSerial = func(string, int) (io.ReadWriteCloser, error) { return device, nil }
+	t.Cleanup(func() { _ = bridge.Close(); _ = manager.Close() })
+	group := domain.HardwareGroup{
+		ID: "board", Mode: domain.HardwareModeSerial,
+		Serial:   domain.HardwareSerialConfig{Device: "COM3", Baudrate: 115200},
+		Username: "root", Access: domain.HardwareAccessReadWrite,
+	}
+	if _, err := manager.Connect(context.Background(), ConnectRequest{
+		TaskID: "task-1", HardwareID: group.ID, Transport: "serial", Group: group,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	write := func(text string) {
+		t.Helper()
+		_ = bridge.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.WriteString(bridge, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writes := make(chan string, 4)
+	go func() {
+		buffer := make([]byte, 64)
+		for {
+			n, err := bridge.Read(buffer)
+			if err != nil {
+				return
+			}
+			writes <- string(buffer[:n])
+		}
+	}()
+	wantUsername := func() {
+		t.Helper()
+		select {
+		case value := <-writes:
+			if value != "root\r\n" {
+				t.Fatalf("unexpected login write %q", value)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing username after login prompt")
+		}
+	}
+	login := func(force bool) error {
+		_, err := manager.Login("task-1", "board", "serial", LoginOptions{Force: force})
+		return err
+	}
+	write("ready\r\n# ")
+	waitForHardwareLoginStatus(t, manager, "authenticated")
+	write("\x00\xff\xe2")
+	waitForHardwareEvent(t, recorder, "rx", "\x00\xff\xe2")
+	if err := login(true); err != nil {
+		t.Fatal(err)
+	}
+	waitForHardwareLoginStatus(t, manager, "waiting")
+	write("\r\nboard login:")
+	wantUsername()
+	write("\r\n# ")
+	waitForHardwareLoginStatus(t, manager, "authenticated")
+
+	write("\r\nboard log")
+	write("in:")
+	waitForHardwareLoginStatus(t, manager, "login_required")
+	if err := login(false); err != nil {
+		t.Fatal(err)
+	}
+	wantUsername()
+	write("\r\nLogin incorrect\r\nboard login:")
+	waitForHardwareLoginStatus(t, manager, "failed")
+	write("\r\nboard login:")
+	if err := login(true); !errors.Is(err, ErrLoginRetryLimit) {
+		t.Fatalf("a repeated login prompt reset the failure budget: %v", err)
+	}
+	write("\r\nStarting kernel ...\r\nboard login:")
+	waitForHardwareLoginStatus(t, manager, "login_required")
+	if err := login(false); err != nil {
+		t.Fatal(err)
+	}
+	wantUsername()
+	write("\r\n# ")
+	waitForHardwareLoginStatus(t, manager, "authenticated")
+}
+
 func TestManagerNetworkSSHUsesInteractiveTerminal(t *testing.T) {
 	t.Parallel()
 	recorder := &memoryRecorder{}

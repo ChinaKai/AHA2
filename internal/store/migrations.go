@@ -4440,9 +4440,6 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetInsightsIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v178 pet insights indexes: %w", err)
 	}
-	if err := s.migrateInboxLookupIndexes(ctx); err != nil {
-		return fmt.Errorf("apply schema v183 inbox lookup indexes: %w", err)
-	}
 	if err := s.migrateVaultHelped(ctx); err != nil {
 		return fmt.Errorf("apply schema v179 vault helped counts: %w", err)
 	}
@@ -4454,6 +4451,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if err := s.migratePetCodeReviewSourceHead(ctx); err != nil {
 		return fmt.Errorf("apply schema v182 code review source HEAD: %w", err)
+	}
+	if err := s.migrateInboxLookupIndexes(ctx); err != nil {
+		return fmt.Errorf("apply schema v183 inbox lookup indexes: %w", err)
 	}
 	return nil
 }

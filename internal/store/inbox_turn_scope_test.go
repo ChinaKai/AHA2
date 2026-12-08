@@ -21,7 +21,7 @@ func TestTurnInboxQueriesUseIndexes(t *testing.T) {
 		DROP INDEX idx_agent_inbox_batch;
 		DROP INDEX idx_agent_inbox_agent_sequence;
 		DELETE FROM schema_migrations WHERE version=183;
-		INSERT INTO schema_migrations(version,applied_at) VALUES(182,'fixture');`); err != nil {
+		INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(182,'fixture');`); err != nil {
 		database.Close()
 		t.Fatal(err)
 	}

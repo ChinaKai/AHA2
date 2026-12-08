@@ -102,13 +102,22 @@ func (s *Store) ReconcileChannelMessageStatuses(
 				return nil, err
 			}
 		}
+		receiptEnd := ""
+		if terminalState == "decided_end" && receiptFilter == inbound.receiptID {
+			receiptEnd = reasonText
+		} else if receiptEnd, err = channelReceiptEndReasonTx(ctx, tx, taskID, inbound.receiptID); err != nil {
+			return nil, err
+		}
+		if receiptEnd != "" {
+			inboundDecision, inboundReason = "end", receiptEnd
+		}
 		messageStatus, statusReason := channelStatusOutcome(
 			terminalState, reason, inboundDecision, replyFound,
 		)
 		if messageStatus == "" {
 			continue
 		}
-		statusReasonText := ""
+		statusReasonText := receiptEnd
 		if messageStatus == "not_replied" && statusReason == "reply_decision_end" {
 			statusReasonText = strings.TrimSpace(inboundReason)
 			if statusReasonText == "" {
@@ -181,6 +190,9 @@ func (s *Store) ReconcileChannelMessageStatuses(
 			},
 			CreatedAt: at,
 		})
+		if receiptEnd != "" {
+			item.Payload["receipt_reply_end"] = receiptEnd
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO conversation_items(
 				id,task_id,round_id,turn_id,agent_id,stream_agent_id,from_agent_id,to_agent_id,
@@ -274,6 +286,23 @@ func (s *Store) hasActiveTaskRoute(ctx context.Context, taskID string, endpointK
 			  AND endpoint.kind IN (`+placeholders+`)
 		)`, args...).Scan(&active)
 	return active, err
+}
+
+func channelReceiptEndReasonTx(ctx context.Context, tx *sql.Tx, taskID, receiptID string) (string, error) {
+	var reason string
+	err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(json_extract(payload_json,'$.receipt_reply_end'),'')
+		FROM conversation_items
+		WHERE task_id=? AND kind='agent_channel_route'
+		  AND json_extract(payload_json,'$.status_card')=1
+		  AND json_extract(payload_json,'$.inbound_receipt_id')=?
+		ORDER BY sequence DESC LIMIT 1`,
+		taskID, receiptID,
+	).Scan(&reason)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return reason, err
 }
 
 func channelStatusReasonTextTx(ctx context.Context, tx *sql.Tx, taskID, receiptID string) (string, error) {

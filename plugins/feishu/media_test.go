@@ -64,6 +64,21 @@ func TestNormalizedInboundDirectPostUsesRawEventResources(t *testing.T) {
 	}
 }
 
+func TestNormalizedInboundFileKeepsMetadataEvenWithoutDownloadKey(t *testing.T) {
+	messageType := "file"
+	content := `{"file_name":"board.log","mime_type":"text/plain","file_size":42}`
+	event := &larkim.P2MessageReceiveV1{
+		Event: &larkim.P2MessageReceiveV1Data{
+			Message: &larkim.EventMessage{MessageType: &messageType, Content: &content},
+		},
+	}
+	text, resources := normalizedInboundMedia(normalize.ParseMessage(event))
+	if text != "[文件附件]" || len(resources) != 1 || resources[0]["file_name"] != "board.log" ||
+		resources[0]["type"] != "file" || resources[0]["mime_type"] != "text/plain" || resources[0]["size"] != "42" {
+		t.Fatalf("content=%q resources=%#v", text, resources)
+	}
+}
+
 func TestNormalizedInboundMentionsSeparateSenderVisibleText(t *testing.T) {
 	message := &channeltypes.NormalizedMessage{
 		Content: "@_user_1 请和 @_user_2 联调",

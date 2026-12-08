@@ -175,7 +175,7 @@ func (s *Service) channelMCPDetail() domain.MCPServer {
 		Transport:   "builtin", Enabled: true, Builtin: true, AutoInject: true, Health: "ok",
 		Tools: []domain.MCPTool{
 			{Name: "channel_reply", Description: "回复触发本 Turn 的渠道消息；立即送达，只在最终答复时调用一次。群聊里自动 @ 发送者，可另外 @ 联系人。"},
-			{Name: "channel_reply_decision", Description: "结束本轮对这个飞书话题的回复，或结案指定私聊消息。理由显示在 AHA Web 状态卡。"},
+			{Name: "channel_reply_decision", Description: "结案一条飞书路由消息。理由显示在 AHA Web 状态卡。"},
 			{Name: "channel_request_permission", Description: "为非 Owner 群成员的敏感操作申请权限。申请会一直等待 Owner 批准或拒绝，批准后才能执行。"},
 			{Name: "channel_contacts", Description: "列出本 Task 群里可以 @ 的联系人及其 ID，供渠道回复或主动发送使用。"},
 			{Name: "channel_outreach", Description: "仅当 Owner 在本轮 Web 对话明确要求时，向 Task 当前的群聊主渠道发送消息和附件。"},
@@ -297,10 +297,10 @@ func (s *Service) hardwareMCPDetail() domain.MCPServer {
 		"hardware_connect":       "连接当前 Task 已绑定的设备；保留资源权限与 host key 检查，不接收或返回凭据。",
 		"hardware_disconnect":    "断开已绑定设备连接。",
 		"hardware_send":          "向已绑定、可读写的连接发送数据。",
-		"hardware_login":         "用服务端已保存的凭据登录设备；不接收密码。",
+		"hardware_login":         "用服务端已保存的凭据登录设备。不接收密码。可用 force 重登。",
 		"hardware_adb_exec":      "执行设备范围的 ADB 命令；不允许 host 管理或配对。",
 		"hardware_list":          "列出当前 Task 绑定的硬件资源 ID、名称、说明（如有）、模式、权限、连接方式与健康状态；不含密码、凭据引用、串口设备或网络配置。",
-		"hardware_terminal_read": "按硬件 ID、连接方式与游标读取终端输出，单次响应上限 64 KiB；只读，不含连接、发送、登录或配置操作。",
+		"hardware_terminal_read": "只读已绑定设备的终端记录，单次响应上限 64 KiB。用 base64 或 hex 读取原始接收字节。",
 	}
 	tools := make([]domain.MCPTool, 0, len(HardwareMCPToolNames()))
 	for _, name := range HardwareMCPToolNames() {

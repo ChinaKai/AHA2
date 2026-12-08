@@ -316,6 +316,24 @@ test("frame capture failure is a declared 502 without the profile root", async (
   }
 });
 
+test("an inactive tab reports a conflict before taking a screenshot", async () => {
+  const host = await startHost({initialURLs: ["https://example.com/active", "https://example.com/background"]});
+  try {
+    const opened = await host.call("POST", "/v1/profiles/browser_profile_1/session", {browser_kind: "edge"});
+    assert.equal(opened.status, 200);
+    const listed = await host.call("GET", "/v1/profiles/browser_profile_1/tabs");
+    const tab = listed.body.tabs.find(item => !item.active);
+    assert.ok(tab);
+    const frame = await host.raw("GET", `/v1/profiles/browser_profile_1/tabs/${tab.id}/frame`);
+    assert.equal(frame.status, 409);
+    assert.equal(JSON.parse(frame.body.toString("utf8")).error.code, "browser_tab_not_active");
+    assert.equal(host.screenshots(), 0);
+    assert.equal(host.page().broughtToFront, undefined);
+  } finally {
+    await host.close();
+  }
+});
+
 test("shutdown endpoint closes sessions and invokes the supervisor callback", async () => {
   const host = await startHost();
   try {

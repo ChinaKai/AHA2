@@ -1046,7 +1046,8 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 			SELECT 1 FROM conversation_items
 			WHERE task_id=?
 			  AND json_extract(payload_json,'$.inbound_receipt_id')=?
-			  AND json_extract(payload_json,'$.status_reason')='reply_decision_end'
+			  AND (json_extract(payload_json,'$.status_reason')='reply_decision_end'
+			       OR json_extract(payload_json,'$.receipt_reply_end') IS NOT NULL)
 		)`,
 		taskID, inboundReceiptID,
 	).Scan(&replyEnded); err != nil {

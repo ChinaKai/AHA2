@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -661,13 +662,16 @@ func TestInboundOwnerAndGroupScopesAreServerEnforcedAndIdempotent(t *testing.T) 
 		t.Fatalf("deterministic menu started an Agent turn: before=%d after=%d err=%v", len(turnsBeforeMenu), len(turnsAfterMenu), err)
 	}
 	menuDeliveries, err := database.ChannelDeliveries(ctx, instance.ID, 100)
-	if err != nil || len(menuDeliveries) == 0 || menuDeliveries[0].SemanticPayload["kind"] != "menu_card" {
+	menuIndex := slices.IndexFunc(menuDeliveries, func(item domain.ChannelDelivery) bool {
+		return item.IdempotencyKey == "channel-control:"+storedMenu.ID+":menu"
+	})
+	if err != nil || menuIndex < 0 || menuDeliveries[menuIndex].SemanticPayload["kind"] != "menu_card" {
 		t.Fatalf("menu delivery=%#v err=%v", menuDeliveries, err)
 	}
 	if err := database.SkipEphemeralMenuCards(ctx, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	staleMenu, err := database.ChannelDelivery(ctx, menuDeliveries[0].ID)
+	staleMenu, err := database.ChannelDelivery(ctx, menuDeliveries[menuIndex].ID)
 	if err != nil || staleMenu.State != "skipped" {
 		t.Fatalf("stale menu card state=%s err=%v", staleMenu.State, err)
 	}

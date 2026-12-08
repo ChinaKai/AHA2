@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -483,11 +485,120 @@ type hardwareMCPTerminalPayload struct {
 	HardwareID string `json:"hardware_id"`
 	Transport  string `json:"transport"`
 	Items      []struct {
-		Sequence int64  `json:"sequence"`
-		Data     string `json:"data"`
+		Sequence  int64  `json:"sequence"`
+		Direction string `json:"direction"`
+		Data      string `json:"data"`
+		Encoding  string `json:"encoding"`
 	} `json:"items"`
 	Truncated bool  `json:"truncated"`
 	NextAfter int64 `json:"next_after"`
+}
+
+func TestAgentHardwareMCPTerminalBinaryEncodingsKeepWholeEventsAndCursor(t *testing.T) {
+	f := newHardwareMCPFixture(t)
+	floor := f.serial[len(f.serial)-1]
+	raw := strings.Repeat("\x00\xff\xe2", 1300)
+	var last int64
+	for range 18 {
+		sequence, err := f.h.database.AppendHardwareIO(f.h.ctx, domain.HardwareIOEvent{
+			ID: domain.NewID("hardware_io"), TaskID: f.task.ID, HardwareID: "board",
+			Transport: domain.HardwareTransportSerial, Direction: "rx", Data: raw, Encoding: "text", CreatedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = sequence
+	}
+	for encoding, decode := range map[string]func(string) ([]byte, error){"base64": base64.StdEncoding.DecodeString, "hex": hex.DecodeString} {
+		t.Run(encoding, func(t *testing.T) {
+			after, count := floor, 0
+			for after < last {
+				call := f.call(t, f.token, "hardware_terminal_read", map[string]any{"hardware_id": "board", "after": after, "encoding": encoding})
+				page := decodeHardwareMCPTerminal(t, call)
+				if call.IsError || page.NextAfter <= after || page.Truncated != (page.NextAfter < last) {
+					t.Fatalf("invalid page: count=%d next_after=%d truncated=%v error=%v", len(page.Items), page.NextAfter, page.Truncated, call.IsError)
+				}
+				for _, item := range page.Items {
+					data, err := decode(item.Data)
+					if err != nil || item.Encoding != encoding || string(data) != raw || item.Sequence <= after {
+						t.Fatalf("raw bytes or sequence lost in %s event: seq=%d len=%d err=%v", encoding, item.Sequence, len(data), err)
+					}
+					after = item.Sequence
+					count++
+				}
+				if after != page.NextAfter {
+					t.Fatalf("cursor=%d, last event=%d", page.NextAfter, after)
+				}
+			}
+			if count != 18 {
+				t.Fatalf("read %d events, want 18", count)
+			}
+		})
+	}
+}
+
+func TestAgentHardwareMCPTerminalBinaryReadAdvancesPastOversizedTX(t *testing.T) {
+	const rx = "\x00\xff\xe2"
+	const system = "terminal connected"
+	for _, tx := range []struct {
+		encoding, data string
+	}{
+		{"text", strings.Repeat(`"`, 60000)},
+		{"base64", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 60000)))},
+	} {
+		t.Run(tx.encoding+" TX", func(t *testing.T) {
+			f := newHardwareMCPFixture(t)
+			appendEvent := func(direction, encoding, data string) int64 {
+				t.Helper()
+				sequence, err := f.h.database.AppendHardwareIO(f.h.ctx, domain.HardwareIOEvent{
+					ID: domain.NewID("hardware_io"), TaskID: f.task.ID, HardwareID: "board",
+					Transport: domain.HardwareTransportSerial, Direction: direction, Data: data, Encoding: encoding, CreatedAt: time.Now().UTC(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return sequence
+			}
+			txSeq := appendEvent("tx", tx.encoding, tx.data)
+			rxSeq := appendEvent("rx", "text", rx)
+			systemSeq := appendEvent("system", "text", system)
+
+			for encoding, decode := range map[string]func(string) ([]byte, error){"base64": base64.StdEncoding.DecodeString, "hex": hex.DecodeString} {
+				t.Run(encoding+" read", func(t *testing.T) {
+					read := func(after int64) hardwareMCPTerminalPayload {
+						t.Helper()
+						call := f.call(t, f.token, "hardware_terminal_read", map[string]any{"hardware_id": "board", "after": after, "encoding": encoding})
+						if call.IsError {
+							t.Fatalf("read after %d: %s", after, call.Text)
+						}
+						return decodeHardwareMCPTerminal(t, call)
+					}
+					first := read(f.serial[len(f.serial)-1])
+					if len(first.Items) != 1 || !first.Truncated || first.NextAfter != txSeq {
+						t.Fatalf("TX page: items=%d truncated=%v next_after=%d, want 1, true, %d", len(first.Items), first.Truncated, first.NextAfter, txSeq)
+					}
+					sent := first.Items[0]
+					if sent.Sequence != txSeq || sent.Direction != "tx" || sent.Encoding != tx.encoding ||
+						sent.Data == "" || len(sent.Data) >= len(tx.data) || !strings.HasPrefix(tx.data, sent.Data) {
+						t.Fatalf("TX record: seq=%d direction=%s encoding=%s bytes=%d", sent.Sequence, sent.Direction, sent.Encoding, len(sent.Data))
+					}
+					next := read(first.NextAfter)
+					if len(next.Items) != 2 || next.Truncated || next.NextAfter != systemSeq {
+						t.Fatalf("continuation page: items=%d truncated=%v next_after=%d, want 2, false, %d", len(next.Items), next.Truncated, next.NextAfter, systemSeq)
+					}
+					received := next.Items[0]
+					data, err := decode(received.Data)
+					if received.Sequence != rxSeq || received.Direction != "rx" || received.Encoding != encoding || err != nil || string(data) != rx {
+						t.Fatalf("RX record: seq=%d direction=%s encoding=%s bytes=%x err=%v", received.Sequence, received.Direction, received.Encoding, data, err)
+					}
+					notice := next.Items[1]
+					if notice.Sequence != systemSeq || notice.Direction != "system" || notice.Encoding != "text" || notice.Data != system {
+						t.Fatalf("system record: %#v", notice)
+					}
+				})
+			}
+		})
+	}
 }
 
 func decodeHardwareMCPTerminal(t *testing.T, call coreMCPToolCall) hardwareMCPTerminalPayload {

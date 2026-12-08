@@ -285,6 +285,8 @@ func hostErrorMessage(code string) string {
 		return "浏览器宿主自动启动失败（端口被占用或依赖缺失），请查看 AHA2 日志"
 	case "browser_frame_failed":
 		return "读取页面画面失败"
+	case "browser_tab_not_active":
+		return "页面在后台，请切换到该标签页后重试"
 	case "browser_edge_unavailable":
 		return "宿主未找到 Microsoft Edge，请检查安装或 AHA2_EDGE_PATH"
 	case "browser_chrome_unavailable":
@@ -364,6 +366,7 @@ var hostCodes = map[string]bool{
 	"browser_host_node_missing": true, "browser_host_script_missing": true,
 	"browser_host_starting": true, "browser_host_not_ready": true,
 	"browser_host_start_failed": true, "browser_frame_failed": true,
+	"browser_tab_not_active":      true,
 	"browser_sandbox_unavailable": true, "browser_chrome_unavailable": true, "browser_chromium_unavailable": true, "browser_kind_mismatch": true, "browser_edge_unavailable": true, "browser_profile_locked": true,
 	"browser_profile_unavailable": true, "browser_profile_invalid": true,
 	"browser_launch_failed": true, "browser_navigation_failed": true,

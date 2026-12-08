@@ -323,6 +323,24 @@ func TestPetChannelTurnUsesEveryChannelToolThroughARealTaskRoute(t *testing.T) {
 	}
 	t.Logf("evidence permission request id=%s status=%s receipt=%s", requests[0].ID, requests[0].Status, requests[0].InboundReceiptID)
 
+	silentReceipt := receive("pet-route-silent-event", "pet-route-silent-message", "不用回复这一条")
+	claimLive(t, silentReceipt.ID)
+	closeReceipt := func(receiptID string) coreMCPToolCall {
+		args := map[string]any{"reason": "已在群里说明"}
+		if receiptID != "" {
+			args["inbound_receipt_id"] = receiptID
+		}
+		return coreMCPCallTool(t, url, token, "channel_reply_decision", args)
+	}
+	if decision := closeReceipt(silentReceipt.ID); decision.IsError {
+		t.Fatalf("closing the silent receipt failed: %#v", decision)
+	}
+	if reply := coreMCPCallTool(t, url, token, "channel_reply", map[string]any{
+		"message": "CLOSED-RECEIPT-REPLY", "inbound_receipt_id": silentReceipt.ID,
+	}); !reply.IsError || len(carrying("CLOSED-RECEIPT-REPLY")) != 0 {
+		t.Fatalf("closed receipt accepted a reply: %#v", reply)
+	}
+
 	// channel_reply: queued once for this receipt; a retry is idempotent.
 	for attempt := 0; attempt < 2; attempt++ {
 		reply := coreMCPCallTool(t, url, token, "channel_reply", map[string]any{"message": "PET-CHANNEL-REPLY"})
@@ -358,7 +376,7 @@ func TestPetChannelTurnUsesEveryChannelToolThroughARealTaskRoute(t *testing.T) {
 	}
 
 	liveReply := coreMCPCallTool(t, url, token, "channel_reply", map[string]any{
-		"message": "PET-LIVE-REPLY", "inbound_receipt_id": liveReceipt.ID,
+		"message": "PET-LIVE-REPLY\nContent beyond the preview", "inbound_receipt_id": liveReceipt.ID,
 	})
 	liveReplies := carrying("PET-LIVE-REPLY")
 	if liveReply.IsError || len(liveReplies) != 1 {
@@ -368,6 +386,22 @@ func TestPetChannelTurnUsesEveryChannelToolThroughARealTaskRoute(t *testing.T) {
 	if err != nil || liveTarget["thread_id"] != "omt_pet" || liveTarget["reply_message_id"] != "pet-route-live-message" ||
 		liveTarget["mention_user_ids"] != `["extra-provider-member-0"]` {
 		t.Fatalf("reply used the wrong live message target: %v err=%v", liveTarget, err)
+	}
+
+	currentConversation, err := database.ChannelConversation(ctx, conversation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail, err := appService.PetTaskDetail(ctx, pet.ID)
+	if err != nil || !slices.ContainsFunc(detail.RecentChannelDeliveries, func(item store.TaskChannelDeliveryBrief) bool {
+		return item.Preview == "PET-LIVE-REPLY" && item.State == "pending" &&
+			item.Target == currentConversation.DisplayName && item.Channel == instance.Name && item.CreatedAt != ""
+	}) {
+		t.Fatalf("Task detail lost its delivery or first-line preview: %v, %v", detail.RecentChannelDeliveries, err)
+	}
+	otherDetail, err := appService.PetTaskDetail(ctx, base.ID)
+	if err != nil || len(otherDetail.RecentChannelDeliveries) != 0 {
+		t.Fatalf("another Task's detail leaked deliveries: %v, %v", otherDetail.RecentChannelDeliveries, err)
 	}
 
 	// Boundary: another Task's Turn cannot borrow task_pet's receipt.
@@ -518,7 +552,7 @@ func TestPetChannelTurnUsesEveryChannelToolThroughARealTaskRoute(t *testing.T) {
 			WHERE instance_id=? AND chat_id=? AND thread_id=? AND task_id=? AND agent_id='main' AND turn_id=?
 			  AND receipt_id IN (?,?)
 			  AND reason='验证完成' AND revoked_at<>'' AND restored_by IN ('topic-user','topic-app')
-		`, instance.ID, externalChat, topic, pet.ID, turn.ID, liveReceipt.ID, humanRestore.ID).Scan(&records, &restored); err != nil || records != 2 || restored != 2 {
+		`, instance.ID, externalChat, topic, pet.ID, turn.ID, silentReceipt.ID, humanRestore.ID).Scan(&records, &restored); err != nil || records != 2 || restored != 2 {
 			t.Fatalf("revocation audit: records=%d restored=%d err=%v", records, restored, err)
 		}
 
@@ -574,13 +608,16 @@ func TestPetChannelTurnUsesEveryChannelToolThroughARealTaskRoute(t *testing.T) {
 	})
 
 	// Record the end decision once the live receipt checks have finished.
-	decision := coreMCPCallTool(t, url, token, "channel_reply_decision", map[string]any{"reason": "已在群里回复"})
+	decision := closeReceipt("")
 	if decision.IsError {
 		t.Fatalf("decision=%#v", decision)
 	}
-	stored, err := database.ChannelTopicReplyDecision(ctx, turn.ID, conversation.ID, "omt_pet")
-	if err != nil || stored != "end" {
-		t.Fatalf("topic decision=%q err=%v", stored, err)
+	if reply := coreMCPCallTool(t, url, token, "channel_reply", map[string]any{
+		"message": "DEFAULT-CLOSED-RECEIPT", "inbound_receipt_id": receipt.ID,
+	}); !reply.IsError || len(carrying("DEFAULT-CLOSED-RECEIPT")) != 0 {
+		t.Fatalf("omitted receipt did not close the default reply target: %#v", reply)
 	}
-	t.Logf("evidence channel_reply_decision status=%d isError=%v text=%s topic.decision=%s", decision.Status, decision.IsError, decision.Text, stored)
+	if decision := closeReceipt(liveReceipt.ID); decision.IsError {
+		t.Fatalf("closing another receipt in the same topic failed: %#v", decision)
+	}
 }

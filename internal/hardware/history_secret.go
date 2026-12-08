@@ -1,6 +1,28 @@
 package hardware
 
-import "github.com/ChinaKai/AHA2/internal/domain"
+import (
+	"unicode/utf8"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+)
+
+// TextHistory decodes received bytes for text clients. A UTF-8 character
+// split across records in the page appears when its final byte arrives.
+func TextHistory(page domain.HardwareIOPage) domain.HardwareIOPage {
+	var decoder streamDecoder
+	last := -1
+	for i := range page.Items {
+		item := &page.Items[i]
+		if item.Direction == "rx" {
+			item.Data, _ = decoder.Decode([]byte(item.Data))
+			last = i
+		}
+	}
+	if last >= 0 && len(decoder.pending) > 0 {
+		page.Items[last].Data += string(utf8.RuneError)
+	}
+	return page
+}
 
 // RedactHistory is a defense for retained records from older versions and for
 // stored credentials typed as separate keystroke events. Newly received output

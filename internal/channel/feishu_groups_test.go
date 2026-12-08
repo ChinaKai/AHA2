@@ -179,7 +179,7 @@ func TestFeishuGroupReceptionMatrix(t *testing.T) {
 						MentionedBot: message.mentioned, SenderType: message.senderType, ThreadID: message.thread, OccurredAt: now,
 					}
 					if !message.mentioned {
-						envelope.Resources = []map[string]any{{"type": "file", "file_key": "must-not-download"}}
+						envelope.Resources = []map[string]any{{"type": "file", "file_key": "must-not-download", "file_name": "群日志.bin", "size": "42"}}
 					}
 					before, err := service.store.ListTasks(ctx, instance.HostProjectID)
 					if err != nil {
@@ -263,6 +263,10 @@ func TestFeishuGroupReceptionMatrix(t *testing.T) {
 							if err != nil || !strings.Contains(background, "matrix "+group.chat+"-"+suffix) {
 								t.Fatalf("mention did not find the earlier listening background: %q, %v", background, err)
 							}
+						}
+						if !strings.Contains(background, "包含未自动下载的飞书文件：群日志.bin（类型 file，大小 42 字节）") ||
+							strings.Contains(background, "must-not-download") {
+							t.Fatalf("listening context lost file metadata or exposed a file key: %q", background)
 						}
 					}
 				})
