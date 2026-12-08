@@ -154,14 +154,15 @@ func TestCreateProjectFailureLeavesRetryableErrorState(t *testing.T) {
 	}
 }
 
-func TestCreateProjectLeavesMissingVaultSpaceUninitialized(t *testing.T) {
-	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+func TestFreshInstallCreatesAnEmptyVaultBeforeFirstProject(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	database, err := store.Open(ctx, filepath.Join(root, "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	config := knowledgevault.DefaultConfig(t.TempDir())
+	config := knowledgevault.DefaultConfig(root)
 	manager, err := knowledgevault.NewManager(config)
 	if err != nil {
 		t.Fatal(err)
@@ -174,15 +175,59 @@ func TestCreateProjectLeavesMissingVaultSpaceUninitialized(t *testing.T) {
 	service.SetKnowledgeVault(manager, true)
 	now := time.Now().UTC()
 	project, err := service.CreateProject(ctx, domain.Project{
-		ID: "project-uninitialized", Name: "Uninitialized", ProjectType: "folder",
+		ID: "project-first", Name: "First project", ProjectType: "folder",
 		KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
 	})
-	if err != nil || project.KnowledgeState != domain.KnowledgeStateUninitialized {
-		t.Fatalf("project = %#v, err = %v", project, err)
+	if err != nil || project.KnowledgeState != domain.KnowledgeStateReady {
+		t.Fatalf("first project %s, err = %v", project.KnowledgeState, err)
 	}
 	stored, err := database.Project(ctx, project.ID)
-	if err != nil || stored.KnowledgeState != domain.KnowledgeStateUninitialized {
+	if err != nil || stored.KnowledgeState != domain.KnowledgeStateReady {
 		t.Fatalf("stored project = %#v, err = %v", stored, err)
+	}
+	for _, path := range []string{".aha-vault.json", "global/index.md", "projects/index.md"} {
+		if _, err := os.Stat(filepath.Join(config.VaultPath, filepath.FromSlash(path))); err != nil {
+			t.Fatalf("vault skeleton is missing %s: %v", path, err)
+		}
+	}
+	documents, err := filepath.Glob(filepath.Join(config.VaultPath, "global", "*", "*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range documents {
+		if filepath.Base(path) != "index.md" {
+			t.Fatalf("unexpected sample document %s", path)
+		}
+	}
+}
+
+func TestKnowledgeSpaceMissingVaultWithReadyProjectFailsClosed(t *testing.T) {
+	service, database, _, config := newSpaceTestService(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	ready := domain.Project{
+		ID: "project-ready", Name: "Previously ready", ProjectType: "folder",
+		KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
+	}
+	if project, err := service.CreateProject(ctx, ready); err != nil || project.KnowledgeState != domain.KnowledgeStateReady {
+		t.Fatalf("create prior project: %s, %v", project.KnowledgeState, err)
+	}
+	if err := os.Rename(config.VaultPath, config.VaultPath+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RetryProjectKnowledgeSpace(ctx, ready.ID); !IsKnowledgeSpaceNotReadyError(err) {
+		t.Fatalf("retry should require original vault: %v", err)
+	}
+	incoming := ready
+	incoming.ID = "project-new"
+	if _, err := service.CreateProject(ctx, incoming); !IsKnowledgeSpaceNotReadyError(err) {
+		t.Fatalf("create should require original vault: %v", err)
+	}
+	if _, err := os.Stat(config.VaultPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lost vault was replaced: %v", err)
+	}
+	if project, err := database.Project(ctx, ready.ID); err != nil || project.KnowledgeState != domain.KnowledgeStateReady {
+		t.Fatalf("original binding was changed: %s, %v", project.KnowledgeState, err)
 	}
 }
 

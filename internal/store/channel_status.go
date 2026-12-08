@@ -368,3 +368,19 @@ func boolValue(value any) bool {
 	result, _ := value.(bool)
 	return result
 }
+
+// ExplicitChannelTurnOutcome reads channel actions persisted by the server
+// for this Turn. A status card generated just because time ran out or the
+// backend stopped does not prove a reply or a decision to end.
+func (s *Store) ExplicitChannelTurnOutcome(ctx context.Context, taskID, turnID string) (replied, ended bool, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(MAX(json_extract(payload_json,'$.message_status')='replied'
+				AND COALESCE(json_extract(payload_json,'$.delivery_id'),'')<>''),0),
+			COALESCE(MAX(json_extract(payload_json,'$.message_status')='not_replied'
+				AND json_extract(payload_json,'$.status_reason')='reply_decision_end'),0)
+		FROM conversation_items
+		WHERE task_id=? AND turn_id=? AND kind='agent_channel_route'
+		  AND json_extract(payload_json,'$.status_card')=1`, taskID, turnID).Scan(&replied, &ended)
+	return
+}

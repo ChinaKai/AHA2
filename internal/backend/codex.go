@@ -169,7 +169,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	catalogPath := adapter.ensureModelCatalog(ctx, request)
 	args := codexArguments(request, catalogPath)
 	environment := codexProcessEnvironment(request)
-	var reply, sessionID, providerError string
+	var reply, sessionID, providerError, toolPermissionFailure string
 	rollout := &codexRollout{
 		home:   strings.TrimSpace(environment["CODEX_HOME"]),
 		thread: strings.TrimSpace(request.ProviderSessionID),
@@ -191,6 +191,9 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		}
 		pendingUnphasedMessage.Data["intermediate"] = !final
 		pendingUnphasedMessage.Data["final"] = final
+		if final {
+			reply, _ = pendingUnphasedMessage.Data["text"].(string)
+		}
 		send(*pendingUnphasedMessage)
 		pendingUnphasedMessage = nil
 	}
@@ -217,7 +220,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		}
 		event, parsedReply, parsedSession := parseCodexLine(line)
 		activity.observe(event)
-		if parsedReply != "" {
+		if event.Data["final"] == true {
 			reply = parsedReply
 		}
 		if parsedSession != "" {
@@ -229,6 +232,9 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 			if providerError == "<nil>" {
 				providerError = ""
 			}
+		}
+		if refusal, _ := event.Data["tool_permission_failure"].(string); refusal != "" {
+			toolPermissionFailure = refusal
 		}
 		if event.Type == "agent_message" {
 			if _, hasPhase := event.Data["phase"]; !hasPhase {
@@ -273,7 +279,10 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%s", message)
 	}
 	if strings.TrimSpace(reply) == "" {
-		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("codex returned no agent message")
+		if providerError != "" {
+			return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, errors.New(providerError)
+		}
+		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, codexNoAgentMessage(toolPermissionFailure)
 	}
 	return Result{Reply: strings.TrimSpace(reply), ExitCode: result.ExitCode, ProviderSessionID: sessionID}, nil
 }
@@ -590,7 +599,7 @@ func parseCodexLine(line string) (Event, string, string) {
 		usage, _ := payload["usage"].(map[string]any)
 		sessionID, _ := payload["thread_id"].(string)
 		return Event{Type: "agent_usage", Data: map[string]any{"usage": usage}}, "", sessionID
-	case "error":
+	case "error", "turn.failed":
 		// codex exec reports provider failures as a top-level error event. Keep
 		// the full message and any nested error object instead of projecting an
 		// empty string when the CLI puts the cause outside "message".
@@ -640,12 +649,45 @@ func parseCodexLine(line string) (Event, string, string) {
 			if rawType == "item.completed" {
 				output, _ := item["aggregated_output"].(string)
 				data["output_tail"] = tail(output, 2000)
+				if refusal := codexToolPermissionFailure(item, output); refusal != "" {
+					data["tool_permission_failure"] = refusal
+				}
 				return Event{Type: "agent_command_finished", Data: data}, "", ""
 			}
 			return Event{Type: "agent_command_started", Data: data}, "", ""
 		}
 	}
 	return Event{}, "", ""
+}
+
+func codexToolPermissionFailure(item map[string]any, output string) string {
+	status, _ := item["status"].(string)
+	detail := errorValueText(item["error"])
+	if detail == "" {
+		detail = output
+	}
+	switch status {
+	case "denied", "rejected":
+		if detail == "" {
+			detail = status
+		}
+	case "failed":
+		lower := strings.ToLower(detail)
+		if !strings.Contains(lower, "permission denied") && !strings.Contains(lower, "approval required") &&
+			!strings.Contains(lower, "not permitted") && !strings.Contains(lower, "forbidden") {
+			return ""
+		}
+	default:
+		return ""
+	}
+	return clipError(providerErrorText(detail), 300)
+}
+
+func codexNoAgentMessage(permissionFailure string) error {
+	if permissionFailure != "" {
+		return fmt.Errorf("codex %w；工具权限被拒：%s", ErrNoAgentMessage, permissionFailure)
+	}
+	return fmt.Errorf("codex %w", ErrNoAgentMessage)
 }
 
 func codexSandbox(value string) string {

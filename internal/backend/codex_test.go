@@ -612,3 +612,31 @@ func TestCodexArgumentsKeepMCPOutOfArgv(t *testing.T) {
 		t.Fatalf("hyphenated MCP key must be normalized:\n%s", config)
 	}
 }
+
+func TestCodexNoAgentMessageRetainsToolPermissionDiagnostic(t *testing.T) {
+	const line = `{"type":"item.completed","item":{"type":"mcp_tool_call","status":"failed","tool":"channel_reply","error":{"message":"permission denied"}}}`
+	event, _, _ := parseCodexLine(line)
+	denial, _ := event.Data["tool_permission_failure"].(string)
+	err := codexNoAgentMessage(denial)
+	if !errors.Is(err, ErrNoAgentMessage) || !strings.Contains(err.Error(), "工具权限被拒") || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("missing denial diagnostic: %v", err)
+	}
+}
+
+type codexCommentaryOnlyRunner struct{}
+
+func (codexCommentaryOnlyRunner) Run(_ context.Context, _ workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	if onLine != nil {
+		onLine(`{"type":"item.completed","item":{"type":"agent_message","text":"I will handle the channel","phase":"commentary"}}`)
+		onLine(`{"type":"item.completed","item":{"type":"mcp_tool_call","status":"completed","tool":"channel_reply_decision"}}`)
+		onLine(`{"type":"turn.completed"}`)
+	}
+	return workspace.Result{}, nil
+}
+
+func TestCodexCommentaryOnlyLeavesFinalMessageEmpty(t *testing.T) {
+	result, err := (Codex{}).Execute(t.Context(), Request{Runner: codexCommentaryOnlyRunner{}, WorkDir: t.TempDir()}, nil)
+	if result.Reply != "" || result.ExitCode != 0 || !errors.Is(err, ErrNoAgentMessage) {
+		t.Fatalf("commentary was treated as final: result=%#v err=%v", result, err)
+	}
+}

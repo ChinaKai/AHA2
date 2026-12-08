@@ -160,6 +160,30 @@ func TestKnowledgeVaultStartupAllowsProjectsAndTasks(t *testing.T) {
 				}
 				if tc.name == "ready project vault missing" {
 					request(http.MethodPost, "projects/"+existingProjectID+"/knowledge-space", nil, http.StatusConflict, nil)
+					var failure struct{ Error string }
+					request(http.MethodPost, "projects", map[string]string{"name": "Test project"}, http.StatusConflict, &failure)
+					if failure.Error != "knowledge_space_not_ready" {
+						t.Fatalf("create project with a lost binding returned %q", failure.Error)
+					}
+					if _, err := os.Stat(config.VaultPath); !os.IsNotExist(err) {
+						t.Fatalf("project creation replaced the missing vault: %v", err)
+					}
+					stop()
+					if err := os.Rename(backupVault, config.VaultPath); err != nil {
+						t.Fatal(err)
+					}
+					baseURL, _ = startVaultTestControlPlane(t, dataDir, claude)
+					request(http.MethodPost, "projects/"+existingProjectID+"/knowledge-space", nil, http.StatusOK, nil)
+					request(http.MethodGet, "settings/knowledge-vault", nil, http.StatusOK, &status)
+					if status.Settings.ProjectBindings[existingProjectID] != existingSlug {
+						t.Fatalf("previous project lost its binding: %+v", status.Settings.ProjectBindings)
+					}
+					var recovered struct{ Project domain.Project }
+					request(http.MethodPost, "projects", map[string]string{"name": "Test project"}, http.StatusCreated, &recovered)
+					if recovered.Project.KnowledgeState != domain.KnowledgeStateReady {
+						t.Fatalf("project creation did not recover after restoring the vault: %+v", recovered.Project)
+					}
+					return
 				}
 			}
 
@@ -234,9 +258,6 @@ func TestKnowledgeVaultStartupAllowsProjectsAndTasks(t *testing.T) {
 				request(http.MethodGet, "settings/knowledge-vault", nil, http.StatusOK, &status)
 				if !status.Settings.IndexReady || status.Settings.ProjectBindings[project.Project.ID] == "" {
 					t.Fatalf("vault did not recover the existing project's space: %+v", status.Settings.Status)
-				}
-				if existingSlug != "" && status.Settings.ProjectBindings[existingProjectID] != existingSlug {
-					t.Fatalf("previous project lost its binding: %+v", status.Settings.ProjectBindings)
 				}
 			}
 		})

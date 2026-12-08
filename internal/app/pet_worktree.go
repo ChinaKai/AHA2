@@ -63,6 +63,8 @@ type PetFinalizeTaskWorktreeResult struct {
 //
 // When in doubt, keep the directory; it costs disk space, not correctness.
 func (s *Service) PetFinalizeTaskWorktree(ctx context.Context, taskID string) (_ PetFinalizeTaskWorktreeResult, retErr error) {
+	s.worktreeLifecycleMu.Lock()
+	defer s.worktreeLifecycleMu.Unlock()
 	task, _, err := s.petManageableTask(ctx, taskID)
 	if err != nil {
 		return PetFinalizeTaskWorktreeResult{}, err

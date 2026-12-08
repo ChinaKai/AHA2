@@ -88,7 +88,7 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		args = append(args, request.AllowedTools...)
 	}
 	startedAt := time.Now().UTC()
-	var reply, sessionID, providerError string
+	var reply, sessionID, providerError, billingError string
 	var terminalError bool
 	var stream claudeStream
 	var emitMu sync.Mutex
@@ -142,7 +142,7 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 			// failure would fail a run that actually recovered (the same run
 			// keeps running while more input is queued).
 			terminalError = false
-			providerError = ""
+			providerError, billingError = "", ""
 		}
 		if parsedSession != "" {
 			sessionID = parsedSession
@@ -155,6 +155,9 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 				providerError = strings.TrimSpace(fmt.Sprint(event.Data["message"]))
 				if providerError == "<nil>" {
 					providerError = ""
+				}
+				if IsClaudeBillingFailure(providerError) {
+					billingError = providerError
 				}
 				if terminal, _ := event.Data["terminal"].(bool); terminal {
 					terminalError = true
@@ -178,14 +181,21 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	if errors.Is(cause, ErrBackendIdleTimeout) {
 		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, ErrBackendIdleTimeout
 	}
-	if err != nil {
-		if providerError != "" && claudeContextWindowExceeded(providerError) {
-			return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%w: %s", ErrContextWindowExceeded, clipError(providerError, 8000))
-		}
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, activity.reportDeadline(err, send)
-	}
 	if sessionID == "" {
 		sessionID = request.ProviderSessionID
+	}
+	runResult := Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}
+	if err != nil {
+		switch {
+		case errors.Is(err, context.Canceled), ctx.Err() != nil:
+			return runResult, activity.reportDeadline(err, send)
+		case billingError != "":
+			return runResult, claudeDiagnostic(billingError)
+		case claudeLocalBlockingLimit(providerError), claudeContextWindowExceeded(providerError):
+			return runResult, claudeDiagnostic(providerError)
+		default:
+			return runResult, activity.reportDeadline(err, send)
+		}
 	}
 	since := startedAt.Add(-2 * time.Second)
 	configDir := ""
@@ -198,47 +208,41 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 			result.Stderr = redactClaudeOAuth(result.Stderr)
 		}
 	}
+	// The final CLI result can replace a more specific upstream billing
+	// error with a local stop reason. Keep the billing cause until a later
+	// successful result, including when only stderr or the transcript has it.
+	stderr := providerErrorText(result.Stderr)
+	billingDetails := []string{billingError, providerError}
+	if result.ExitCode != 0 || terminalError || strings.TrimSpace(reply) == "" {
+		billingDetails = append(billingDetails, stderr, transcriptError)
+	}
+	for _, detail := range billingDetails {
+		if IsClaudeBillingFailure(detail) {
+			return runResult, claudeDiagnostic(detail)
+		}
+	}
 	if result.ExitCode != 0 {
-		message := providerErrorText(result.Stderr)
-		if transcriptError != "" {
-			// The CLI can hide the provider's error in the transcript while
-			// exiting non-zero with an empty stderr. Prefer the transcript so
-			// every provider error is shown verbatim, not just the 400 case.
-			message = providerErrorText(transcriptError)
-		} else if message == "" {
-			message = providerError
+		for _, detail := range []string{transcriptError, stderr, providerError} {
+			if detail != "" {
+				return runResult, claudeDiagnostic(detail)
+			}
 		}
-		if message == "" {
-			message = fmt.Sprintf("claude exited with code %d", result.ExitCode)
-		}
-		message = clipError(message, 8000)
-		if claudeContextWindowExceeded(message) {
-			return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%w: %s", ErrContextWindowExceeded, message)
-		}
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%s", message)
+		return runResult, fmt.Errorf("claude exited with code %d", result.ExitCode)
 	}
-	// A result event with an error subtype is terminal even when commentary
-	// text arrived earlier. Returning that partial reply as success would hide
-	// the provider failure and drop the only diagnostic the CLI sent.
-	if terminalError && strings.TrimSpace(providerError) != "" {
-		message := clipError(providerError, 8000)
-		if claudeContextWindowExceeded(message) {
-			return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%w: %s", ErrContextWindowExceeded, message)
+	// A terminal error may follow commentary. Recover transcript diagnostics
+	// when there was no clean result.
+	if terminalError || claudeLocalBlockingLimit(providerError) || claudeContextWindowExceeded(providerError) {
+		return runResult, claudeDiagnostic(providerError)
+	}
+	if strings.TrimSpace(reply) == "" {
+		for _, detail := range []string{transcriptError, providerError} {
+			if detail != "" {
+				return runResult, claudeDiagnostic(detail)
+			}
 		}
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%s", message)
-	}
-	if providerError != "" && claudeContextWindowExceeded(providerError) {
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%w: %s", ErrContextWindowExceeded, clipError(providerError, 8000))
-	}
-	if strings.TrimSpace(reply) == "" && transcriptError != "" {
-		message := providerErrorText(transcriptError)
-		if claudeContextWindowExceeded(message) {
-			return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%w: %s", ErrContextWindowExceeded, message)
+		if claudeLocalBlockingLimit(stderr) || claudeContextWindowExceeded(stderr) {
+			return runResult, claudeDiagnostic(stderr)
 		}
-		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%s", message)
-	}
-	if providerError != "" && strings.TrimSpace(reply) == "" {
-		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%s", clipError(providerError, 8000))
 	}
 	if strings.TrimSpace(reply) == "" {
 		// A clean exit without a result line can still have written the reply
@@ -254,12 +258,50 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		}
 	}
 	if strings.TrimSpace(reply) == "" {
-		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("claude returned no agent message")
+		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("claude %w", ErrNoAgentMessage)
 	}
 	if request.ClaudeManagedAccount {
 		reply = redactClaudeOAuth(reply)
 	}
 	return Result{Reply: strings.TrimSpace(reply), ExitCode: result.ExitCode, ProviderSessionID: sessionID}, nil
+}
+
+// ErrClaudeBilling makes a provider billing rejection ineligible for automatic retry.
+var ErrClaudeBilling = errors.New("Claude 上游余额不足，请充值或切换账号或模型")
+
+// ErrClaudeLocalBlockingLimit identifies a CLI-generated stop before a remote call.
+var ErrClaudeLocalBlockingLimit = errors.New("Claude CLI 本地上下文已达阻断上限，请压缩或重置会话")
+
+var claudeHTTP402 = regexp.MustCompile(`(?i)(?:^|\b(?:http(?:/\S+)?|(?:http[_ -]?)?status(?:[_ -]?code)?|api error|error)["']?\s*[:=]?\s*)402\b`)
+var claudeRemoteStatus = regexp.MustCompile(`(?i)(?:api error|http|status(?: code)?)["']?\s*[:=]?\s*[45][0-9]{2}\b`)
+
+func IsClaudeBillingFailure(detail string) bool {
+	lower := strings.ToLower(strings.TrimSpace(detail))
+	return strings.Contains(lower, "billing_error") ||
+		strings.Contains(lower, "insufficient balance") ||
+		strings.Contains(lower, "credit balance is too low") ||
+		strings.Contains(lower, "payment required") || claudeHTTP402.MatchString(lower)
+}
+
+func claudeLocalBlockingLimit(detail string) bool {
+	lower := strings.ToLower(detail)
+	return strings.Contains(lower, "terminal_reason: blocking_limit") &&
+		strings.Contains(lower, "prompt is too long") &&
+		!claudeRemoteStatus.MatchString(lower) && !strings.Contains(lower, "error_details:")
+}
+
+func claudeDiagnostic(detail string) error {
+	detail = providerErrorText(detail)
+	switch {
+	case IsClaudeBillingFailure(detail):
+		return fmt.Errorf("%w：%s", ErrClaudeBilling, detail)
+	case claudeLocalBlockingLimit(detail):
+		return fmt.Errorf("%w：%s", ErrClaudeLocalBlockingLimit, detail)
+	case claudeContextWindowExceeded(detail):
+		return fmt.Errorf("%w: %s", ErrContextWindowExceeded, detail)
+	default:
+		return errors.New(detail)
+	}
 }
 
 var claudeOAuthToken = regexp.MustCompile(`\bsk-ant-[A-Za-z0-9._-]{8,}`)
@@ -373,7 +415,7 @@ func parseClaudeLine(line string) ([]Event, string, string) {
 		sessionID, _ := payload["session_id"].(string)
 		subtype, _ := payload["subtype"].(string)
 		isError := boolValue(payload["is_error"]) || boolValue(payload["isError"])
-		if subtype == "success" && !isError {
+		if subtype == "success" && !isError && claudeString(payload, "terminal_reason", "terminalReason") != "blocking_limit" {
 			if text, ok := payload["result"].(string); ok && text != "" {
 				data := map[string]any{"text": text, "final": true}
 				if usage, ok := payload["usage"].(map[string]any); ok {
@@ -403,18 +445,9 @@ func parseClaudeLine(line string) ([]Event, string, string) {
 		// 400) as a synthetic assistant message instead of a result event. The
 		// text is the only place that carries the provider's explanation, so
 		// project it as an error and let Execute surface it verbatim.
-		if boolValue(payload["isApiErrorMessage"]) || boolValue(payload["is_api_error_message"]) {
+		if boolValue(payload["isApiErrorMessage"]) || boolValue(payload["is_api_error_message"]) ||
+			claudeString(payload, "terminal_reason", "terminalReason") == "blocking_limit" {
 			text := claudeAssistantText(payload)
-			// errorDetails carries the raw provider text (for example the exact
-			// prompt-too-long token counts) that the user-facing synthetic
-			// message may have replaced with a short summary.
-			if details := claudeString(payload, "errorDetails", "error_details"); details != "" && !strings.Contains(text, details) {
-				if text == "" {
-					text = details
-				} else {
-					text += " — " + details
-				}
-			}
 			if meta := claudeErrorMeta(payload); len(meta) > 0 {
 				if text == "" {
 					text = "Claude API error"
@@ -568,7 +601,8 @@ func claudeErrorMeta(payload map[string]any) []string {
 		}
 	}
 	add("subtype", "subtype")
-	add("status", "apiErrorStatus", "api_error_status")
+	add("status", "apiErrorStatus", "api_error_status", "status_code", "statusCode", "status")
+	add("error_details", "errorDetails", "error_details")
 	add("code", "apiError", "api_error", "code")
 	add("stop_reason", "stop_reason", "stopReason")
 	add("terminal_reason", "terminal_reason", "terminalReason")

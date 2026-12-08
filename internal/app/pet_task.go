@@ -79,7 +79,7 @@ const (
 // An owner- or pet-authored goal must never match this by accident.
 func isGeneratedPetTaskGoal(value string) bool {
 	switch strings.TrimSpace(value) {
-	case petTaskIntro, petTaskLegacyIntro, petTaskLegacyMissionGoal:
+	case "", petTaskIntro, petTaskLegacyIntro, petTaskLegacyMissionGoal:
 		return true
 	default:
 		return false
@@ -382,7 +382,7 @@ func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeT
 // whether the inbox write committed even when scheduling later failed.
 func (s *Service) enqueuePetWake(ctx context.Context, taskID, message, workFingerprint string) (bool, error) {
 	result, err := s.submitMessageWithSourceResult(ctx, taskID, "main", message, nil, "", "", "", nil,
-		"aha", domain.PetWakeSourceKind, false, nil, nil, workFingerprint)
+		"aha", domain.PetWakeSourceKind, false, nil, nil, workFingerprint, "")
 	return result.MessageID != "", err
 }
 

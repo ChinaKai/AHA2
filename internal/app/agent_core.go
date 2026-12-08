@@ -220,7 +220,7 @@ func (s *Service) SubmitPeerTaskMessage(ctx context.Context, claims agentapi.Cla
 	source := &store.TaskMessageAttachmentSource{TaskID: call.Task.ID, Actor: "agent:" + call.Turn.AgentID}
 	return taskMessageDelivery(s.submitMessageWithSourceResult(
 		ctx, target.ID, "main", content, attachmentIDs,
-		"", "", "", nil, "task:"+call.Task.ID, peerTaskMessageKind, false, nil, source, "",
+		"", "", "", nil, "task:"+call.Task.ID, peerTaskMessageKind, false, nil, source, "", "",
 	))
 }
 

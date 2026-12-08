@@ -155,6 +155,28 @@ func (s *Store) PetCodeReviewSourceHead(ctx context.Context, reviewTaskID, sourc
 	return head, err
 }
 
+// PetCodeReviewVerdictHead reads only the input claimed by the successful
+// review Turn. A pending or interrupted follow-up cannot change that Turn's
+// baseline. Older reviews retain the original link's baseline.
+func (s *Store) PetCodeReviewVerdictHead(ctx context.Context, turn domain.Turn, sourceTaskID string) (string, error) {
+	var head string
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE((
+		SELECT json_extract(payload_json,'$.pet_review_head') FROM agent_inbox
+		WHERE task_id=?1 AND target_agent_id='main' AND source_kind='pet_delegate_message'
+		  AND batch_id=?3 AND batch_id<>'' AND json_extract(payload_json,'$.pet_review_head') IS NOT NULL
+		ORDER BY sequence DESC LIMIT 1
+	), CASE WHEN EXISTS(
+		SELECT 1 FROM turns prior
+		JOIN agent_inbox inbox ON inbox.batch_id=prior.inbox_batch_id AND inbox.task_id=prior.task_id
+		WHERE prior.task_id=?1 AND prior.agent_id='main' AND prior.sequence<?4
+		  AND inbox.batch_id<>'' AND inbox.source_kind='pet_delegate_message'
+		  AND json_extract(inbox.payload_json,'$.pet_review_head') IS NOT NULL
+	) THEN '' ELSE source_head END)
+	FROM pet_code_reviews WHERE review_task_id=?1 AND source_task_id=?2`,
+		turn.TaskID, sourceTaskID, turn.InboxBatchID, turn.Sequence).Scan(&head)
+	return head, err
+}
+
 func (s *Store) migratePetCodeReviewSourceHead(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

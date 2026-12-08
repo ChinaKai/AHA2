@@ -211,3 +211,90 @@ func TestPetReviewApprovalSurvivesInterruptionAndChecksCurrentBaseline(t *testin
 		t.Fatalf("approval was accepted after source HEAD changed: %v", err)
 	}
 }
+
+func TestPetCodeReviewReusedTaskPinsSuccessfulRound(t *testing.T) {
+	f, project, workspace, root := petGitFixture(t)
+	reviewModel := addReviewModel(t, f)
+	executor := &petReviewExecutor{reply: "Verdict: REQUEST_CHANGES"}
+	f.service.executor = executor
+	source, err := f.service.PetCreateTask(f.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "实现", Request: "修改代码",
+		Isolation: "inplace", Start: boolPointer(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTask(t, f.database, source.ID, domain.TaskWaitingUser)
+	review, err := f.service.PetRequestCodeReview(f.ctx, PetRequestCodeReviewInput{
+		TaskID: source.ID, ReviewModelID: reviewModel.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTask(t, f.database, review.ID, domain.TaskWaitingUser)
+	r1, err := f.database.LatestSucceededTurnForAgent(f.ctx, review.ID, "main")
+	if err != nil || r1.Result != "Verdict: REQUEST_CHANGES" {
+		t.Fatalf("R1 = %#v, %v", r1, err)
+	}
+	closeReview := func() {
+		t.Helper()
+		if _, err := f.service.PetCompleteTaskWithDecision(f.ctx, review.ID, "skipped", "独立评审无需递归评审", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	closeReview()
+	if _, err := f.service.PetCompleteTaskWithReview(f.ctx, source.ID, review.ID); err == nil || !strings.Contains(err.Error(), "要求修改") {
+		t.Fatalf("R1 should block completion: %v", err)
+	}
+
+	runGitTest(t, root, "commit", "--allow-empty", "-m", "R2")
+	if _, err := f.service.PetReopenTask(f.ctx, review.ID); err != nil {
+		t.Fatal(err)
+	}
+	executor.reply = "Verdict: APPROVE"
+	r2, err := f.service.PetSendTaskMessage(f.ctx, PetSendTaskMessageInput{TaskID: review.ID, Content: "请复审 R2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTurn(t, f.database, r2.ID, domain.TurnSucceeded)
+	waitForTask(t, f.database, review.ID, domain.TaskWaitingUser)
+	head2 := strings.TrimSpace(runGitTest(t, root, "rev-parse", "HEAD"))
+	if !strings.Contains(r2.Instruction, head2) {
+		t.Fatalf("R2 had no captured baseline: %q", r2.Instruction)
+	}
+	interrupted := r2
+	interrupted.ID, interrupted.Sequence, interrupted.Status = domain.NewID("turn"), r2.Sequence+1, domain.TurnInterrupted
+	interrupted.InboxBatchID = ""
+	if err := f.database.CreateTurn(f.ctx, interrupted); err != nil {
+		t.Fatal(err)
+	}
+	closeReview()
+	if completed, err := f.service.PetCompleteTaskWithReview(f.ctx, source.ID, review.ID); err != nil || completed.Status != domain.TaskCompleted {
+		t.Fatalf("R2 approval after interruption: %s, %v", completed.Status, err)
+	}
+
+	runGitTest(t, root, "commit", "--allow-empty", "-m", "R3")
+	if _, err := f.service.PetReopenTask(f.ctx, review.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.service.executor = workspaceLoginTestExecutor(func(ctx context.Context, _ ExecutionRequest) (ExecutionResult, error) {
+		<-ctx.Done()
+		return ExecutionResult{}, ctx.Err()
+	})
+	r3, err := f.service.PetSendTaskMessage(f.ctx, PetSendTaskMessageInput{TaskID: review.ID, Content: "请复审 R3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.InterruptTurn(f.ctx, r3.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitForTurn(t, f.database, r3.ID, domain.TurnInterrupted)
+	waitForTask(t, f.database, review.ID, domain.TaskWaitingUser)
+	closeReview()
+	if _, err := f.service.PetCompleteTaskWithReview(f.ctx, source.ID, review.ID); err == nil || !strings.Contains(err.Error(), "偏离评审基线") {
+		t.Fatalf("R3 should invalidate R2 approval: %v", err)
+	}
+	if _, err := f.service.PetCompleteTaskWithDecision(f.ctx, source.ID, "skipped", "尝试跳过复审", ""); err == nil || !strings.Contains(err.Error(), "偏离评审基线") {
+		t.Fatalf("R3 bypassed review with skipped: %v", err)
+	}
+}

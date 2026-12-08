@@ -513,8 +513,15 @@ func (s *Service) petSendTaskMessage(ctx context.Context, input PetSendTaskMessa
 			return TaskMessageDelivery{}, fmt.Errorf("启动目标 Task 失败：%w", err)
 		}
 	}
+	reviewHead, err := s.petCodeReviewFollowupHead(ctx, task.ID)
+	if err != nil {
+		return TaskMessageDelivery{}, err
+	}
+	if reviewHead != "" {
+		content = fmt.Sprintf("本轮复审基线（源 HEAD）：%s。请先核对该提交，HEAD 不一致时停止评审并报告差异。\n\n%s", reviewHead, content)
+	}
 	submitted, err := s.submitMessageWithSourceResult(ctx, task.ID, "main", content, input.AttachmentIDs,
-		"", "", "", nil, "pet", "pet_delegate_message", false, nil, source, "")
+		"", "", "", nil, "pet", "pet_delegate_message", false, nil, source, "", reviewHead)
 	result, err := taskMessageDelivery(submitted, err)
 	if errors.Is(err, store.ErrAttachmentAlreadySent) {
 		return TaskMessageDelivery{}, fmt.Errorf("%w；重发时用 aha_task_attachment 的 copy 操作复制目标 Task 中的原附件，再发送返回的新 ID", err)

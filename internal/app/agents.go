@@ -935,11 +935,15 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return domain.Turn{}, false, err
 	}
-	items = selectInboxBatch(items)
 	agent, err := s.store.TaskAgent(ctx, taskID, agentID)
 	if err != nil {
 		return domain.Turn{}, false, err
 	}
+	items, err = s.dropBillingPausedWakes(ctx, items, agent)
+	if err != nil || len(items) == 0 {
+		return domain.Turn{}, false, err
+	}
+	items = selectInboxBatch(items)
 	round, err := s.store.Round(ctx, items[0].RoundID)
 	if err != nil {
 		return domain.Turn{}, false, err
@@ -948,15 +952,18 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 		_ = s.store.CancelPendingInboxForRound(ctx, round.ID, s.now().UTC())
 		return domain.Turn{}, false, nil
 	}
-	generation := 0
-	if latest, latestErr := s.store.LatestTurnForAgent(ctx, taskID, agentID); latestErr == nil {
-		generation = latest.Generation + 1
-	} else if !errors.Is(latestErr, sql.ErrNoRows) {
+	latest, latestErr := s.store.LatestTurnForAgent(ctx, taskID, agentID)
+	if latestErr != nil && !errors.Is(latestErr, sql.ErrNoRows) {
 		return domain.Turn{}, false, latestErr
+	}
+	generation := 0
+	if latestErr == nil {
+		generation = latest.Generation + 1
 	}
 	// Load the inbox template outside the claim transaction so the batch can be
 	// re-rendered inside it from the items the scheduler actually claimed.
-	templates, err := s.prompts.TemplatesForLanguage(ctx, s.promptLanguage(ctx))
+	language := s.promptLanguage(ctx)
+	templates, err := s.prompts.TemplatesForLanguage(ctx, language)
 	if err != nil {
 		return domain.Turn{}, false, err
 	}
@@ -978,7 +985,7 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 		if renderErr != nil {
 			return domain.Turn{}, renderErr
 		}
-		turn.Instruction = instruction
+		turn.Instruction = instruction + imageFollowupAnchor(turn, latest, claimed, language)
 		return turn, nil
 	}
 	var claimed []domain.AgentInboxItem
@@ -1002,14 +1009,17 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 	return turn, true, nil
 }
 
-// Start a group Turn from one receipt. Later messages in the same topic
-// can reach it through the live inbox while it is running.
+// Start a group Turn from one receipt. A pinned re-review also gets its own
+// Turn so a verdict always has a single captured baseline.
 func selectInboxBatch(items []domain.AgentInboxItem) []domain.AgentInboxItem {
-	if items[0].SourceKind == "channel_group_message" {
+	if items[0].SourceKind == "channel_group_message" || items[0].Payload["pet_review_head"] != nil {
 		return items[:1]
 	}
 	selected := items[:0]
 	for _, item := range items {
+		if item.Payload["pet_review_head"] != nil {
+			break
+		}
 		if item.SourceKind != "channel_group_message" {
 			selected = append(selected, item)
 		}
@@ -1818,7 +1828,8 @@ func (s *Service) recordOrchestrationError(ctx context.Context, taskID string, t
 func (s *Service) retryTurn(ctx context.Context, turn domain.Turn) bool {
 	mainRetryable := turn.AgentID == "main" &&
 		(turn.WaitingReason == waitingReasonBackendIdleTimeout || turn.WaitingReason == waitingReasonContextWindow)
-	if turn.Status != domain.TurnFailed || turn.Attempt >= maxTurnAttempts || turn.AgentID == "main" && !mainRetryable {
+	if turn.Status != domain.TurnFailed || turn.Attempt >= maxTurnAttempts ||
+		turn.WaitingReason == waitingReasonClaudeBilling || turn.AgentID == "main" && !mainRetryable {
 		return false
 	}
 	// An interrupted or otherwise settled Round must not accept a retry Turn.

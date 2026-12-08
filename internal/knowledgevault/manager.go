@@ -454,6 +454,21 @@ type SampleInitResult struct {
 func (m *Manager) Initialize(ctx context.Context, samples bool) (SampleInitResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.initializeLocked(ctx, samples)
+}
+
+// InitializeEmptyIfEnabled bootstraps on first use without racing a switch
+// change that disabled the vault.
+func (m *Manager) InitializeEmptyIfEnabled(ctx context.Context) (SampleInitResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.enabled {
+		return SampleInitResult{}, ErrDisabled
+	}
+	return m.initializeLocked(ctx, false)
+}
+
+func (m *Manager) initializeLocked(ctx context.Context, samples bool) (SampleInitResult, error) {
 	if VaultInitialized(m.config.VaultPath) {
 		return SampleInitResult{}, ErrVaultExists
 	}
