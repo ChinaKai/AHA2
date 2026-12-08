@@ -149,6 +149,10 @@ func (s *Service) PetTakeoverRemoteTask(ctx context.Context, input PetTakeoverTa
 	if taskID == "" {
 		return domain.Task{}, nil, fmt.Errorf("task_id 不能为空")
 	}
+	taskID, err = s.resolveRemotePetTaskRef(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, nil, err
+	}
 	source, err := s.store.RemoteTaskMirror(ctx, taskID)
 	if err != nil {
 		return domain.Task{}, nil, fmt.Errorf("远程 Task 镜像不存在")

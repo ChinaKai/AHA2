@@ -1236,3 +1236,39 @@ func TestBuildKeepsSameSlugSkillsIsolatedByScope(t *testing.T) {
 		t.Fatalf("skill manifests share a path: %#v", manifestPaths)
 	}
 }
+
+func TestKnowledgeProtocolRendersHTTPFallback(t *testing.T) {
+	ctx := t.Context()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	engine := NewEngine(database)
+	for _, test := range []struct{ language, fallback string }{
+		{domain.LanguageSimplified, "没有这些工具时用 `agent-api.md` 的 HTTP 知识端点"},
+		{"en", "the HTTP knowledge endpoints in `agent-api.md` when the tools are absent"},
+	} {
+		t.Run(test.language, func(t *testing.T) {
+			preview, err := engine.Build(ctx, BuildInput{
+				Task: domain.Task{ID: "task_knowledge_fallback"}, Agent: domain.TaskAgent{AgentID: "main", Role: "main"},
+				Workspace: domain.Workspace{RootPath: t.TempDir()}, Language: test.language,
+				KnowledgeEnabled: true, KnowledgeGuide: knowledgevault.ReadGuide().Prompt,
+				AgentAPIURL: "http://127.0.0.1:8765",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(preview.EffectivePrompt, test.fallback) {
+				t.Fatalf("prompt is missing the fallback %q", test.fallback)
+			}
+			for _, resource := range preview.SharedManifest {
+				if resource.ID == "agent-api" && strings.Contains(resource.Content, "POST /api/v1/agent/knowledge/entries") &&
+					strings.Contains(resource.Content, "POST /api/v1/agent/knowledge/feedback") {
+					return
+				}
+			}
+			t.Fatal("Agent API resource is missing knowledge write and feedback endpoints")
+		})
+	}
+}

@@ -115,16 +115,12 @@ func (s *Service) ClosePetLedgerEntry(ctx context.Context, name, hash string, li
 		return fmt.Errorf("找不到可结掉的清单条目")
 	}
 	worklog := filepath.Join(root, "worklog")
-	date := s.now().UTC().Format("2006-01-02") + ".md"
+	date := s.now().Local().Format("2006-01-02") + ".md"
 	notes, err := os.ReadFile(filepath.Join(worklog, date))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	nextNotes := string(notes)
-	if nextNotes != "" && !strings.HasSuffix(nextNotes, "\n") {
-		nextNotes += "\n"
-	}
-	nextNotes += fmt.Sprintf("- owner 在工作台把「%s」标为%s\n", selected.title(), label)
+	nextNotes := appendPetWorklogEntry(string(notes), fmt.Sprintf("- owner 在工作台把「%s」标为%s\n", selected.title(), label))
 	if err := writePetWorkbenchFile(core, name, archivePetLedgerLine(original, line, status)); err != nil {
 		return err
 	}

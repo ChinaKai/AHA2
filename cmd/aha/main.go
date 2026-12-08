@@ -53,6 +53,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	if command == "help" {
+		fmt.Print(topLevelHelp)
+		return
+	}
 	if command == "version" {
 		fmt.Println("aha2", version)
 		return
@@ -82,6 +86,9 @@ func main() {
 		}
 		return
 	}
+	if command == "worktrees" {
+		os.Exit(worktreesCommand(args, os.Stdout, os.Stderr))
+	}
 	if command == "db" {
 		os.Exit(dbCommand(args, os.Stdout, os.Stderr))
 	}
@@ -103,11 +110,31 @@ func main() {
 	}
 }
 
+const topLevelHelp = `Usage: aha2 [serve flags]
+       aha2 <command> [options]
+
+Commands:
+  serve                    Run the AHA2 control plane (default)
+  version                  Print the AHA2 version
+  listen                   Print the effective listen address
+  service run              Run as a platform service
+  db compact               Compact the database offline
+  worktrees inspect|prune  List or safely remove orphan Task worktrees
+  knowledge-vault          Manage the knowledge vault
+  import-aha1-knowledge    Import AHA1 knowledge
+  local-ingest-secret      Store the local ingest secret
+  help, -h, --help         Show this help
+`
+
 func parseCommand(args []string) (string, []string, error) {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+	if len(args) == 0 {
 		return "serve", args, nil
 	}
 	switch args[0] {
+	case "help", "-h", "--help":
+		return "help", nil, nil
+	case "worktrees":
+		return "worktrees", args[1:], nil
 	case "self-update-worker":
 		return args[0], args[1:], nil
 	case "serve":
@@ -135,6 +162,9 @@ func parseCommand(args []string) (string, []string, error) {
 		}
 		return "service-run", args[2:], nil
 	default:
+		if strings.HasPrefix(args[0], "-") {
+			return "serve", args, nil
+		}
 		return "", nil, fmt.Errorf("unknown command %q", args[0])
 	}
 }

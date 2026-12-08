@@ -179,7 +179,9 @@ func seedLegacyPetOptIn(t *testing.T, path string, version int, enabled bool) {
 	if _, err := raw.Exec(`UPDATE owner_assistants SET pet_enabled=? WHERE id=?`, enabled, ownerAssistantID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version>?`, version); err != nil {
+	// Only replay the onboarding and pet opt-in migrations. The fixture was
+	// created with current DDL and already has later migrations' columns.
+	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version>? AND version IN (159,160)`, version); err != nil {
 		t.Fatal(err)
 	}
 	if version == 158 {

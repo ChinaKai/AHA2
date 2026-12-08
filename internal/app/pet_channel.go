@@ -343,9 +343,12 @@ func (s *Service) PetRequestChannelSend(ctx context.Context, input PetChannelSen
 	if message == "" || len([]rune(message)) > 1000 {
 		return domain.PetApproval{}, fmt.Errorf("消息不能为空且不能超过 1000 个字符")
 	}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil || task.ReadOnly {
-		return domain.PetApproval{}, fmt.Errorf("Task 不存在或只读")
+	task, err := s.resolveTaskRef(ctx, taskID)
+	if err != nil {
+		return domain.PetApproval{}, err
+	}
+	if task.ReadOnly {
+		return domain.PetApproval{}, fmt.Errorf("该 Task 只读")
 	}
 	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, task.ID)
 	if err != nil {

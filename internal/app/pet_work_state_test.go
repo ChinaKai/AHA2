@@ -126,6 +126,9 @@ func TestPetWorkStateShowsInspectionAndAllOpenTasks(t *testing.T) {
 	if state.Inspection.OpenTasks != 1 || state.Inspection.AttentionTasks != 1 {
 		t.Fatalf("inspection open/attention=%#v", state.Inspection)
 	}
+	if state.Inspection.WaitingUserTotal != 2 || state.Inspection.PetOpenTasks != 1 || state.Inspection.PetWaitingUser != 1 {
+		t.Fatalf("inspection scope counts=%#v", state.Inspection)
+	}
 	if len(state.OpenTasks) != 1 || state.OpenTasks[0].ID != openTask.ID || !state.OpenTasks[0].NeedsAttention {
 		t.Fatalf("open tasks=%#v", state.OpenTasks)
 	}

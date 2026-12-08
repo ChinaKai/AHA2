@@ -212,6 +212,10 @@ type WorkspacePreparer interface {
 	Prepare(context.Context, domain.Workspace, string, string, string, string, string) (PreparedWorkspace, error)
 }
 
+type pinnedWorkspacePreparer interface {
+	PrepareAtBase(context.Context, domain.Workspace, string, string, string, string, string) (PreparedWorkspace, error)
+}
+
 type SecretResolver interface {
 	Get(string) (string, bool)
 	PutMany(map[string]string) error
@@ -504,6 +508,7 @@ type CreateTaskInput struct {
 	CurrentGoal         string
 	TargetBranch        string
 	BaseCommit          string
+	BaseRef             string
 	TaskBranch          string
 	Isolation           string
 	WorktreeDir         string
@@ -732,6 +737,19 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 	if err != nil {
 		return domain.Task{}, err
 	}
+	if baseRef := strings.TrimSpace(input.BaseRef); baseRef != "" {
+		if isolation != "worktree" {
+			return domain.Task{}, fmt.Errorf("base_ref requires Git worktree isolation")
+		}
+		if _, ok := s.preparer.(pinnedWorkspacePreparer); !ok {
+			return domain.Task{}, fmt.Errorf("workspace preparer does not support base_ref")
+		}
+		s.loadWorkspaceSSHPassword(&workspace)
+		input.BaseCommit, err = workspacepkg.ResolveWorktreeBase(ctx, workspace, baseRef)
+		if err != nil {
+			return domain.Task{}, redactWorkspaceSSHError(workspace, err)
+		}
+	}
 	taskStatus := domain.TaskPreparing
 	if startMode == "manual" {
 		taskStatus = domain.TaskDraft
@@ -807,7 +825,13 @@ func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.W
 	now := s.now().UTC()
 	if s.preparer != nil {
 		s.loadWorkspaceSSHPassword(&workspace)
-		prepared, prepareErr := s.preparer.Prepare(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.Isolation, task.WorktreeDir)
+		var prepared PreparedWorkspace
+		var prepareErr error
+		if pinned, ok := s.preparer.(pinnedWorkspacePreparer); ok && task.Isolation == "worktree" && task.BaseCommit != "" {
+			prepared, prepareErr = pinned.PrepareAtBase(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.WorktreeDir, task.BaseCommit)
+		} else {
+			prepared, prepareErr = s.preparer.Prepare(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.Isolation, task.WorktreeDir)
+		}
 		if prepareErr != nil {
 			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()

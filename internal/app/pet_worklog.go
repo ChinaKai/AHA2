@@ -8,6 +8,16 @@ import (
 	"strings"
 )
 
+func appendPetWorklogEntry(previous, content string) string {
+	if previous != "" && content != "" && !strings.HasSuffix(previous, "\n") && !strings.HasPrefix(content, "\n") && !strings.HasPrefix(content, "\r\n") {
+		if strings.Contains(previous, "\r\n") {
+			return previous + "\r\n" + content
+		}
+		return previous + "\n" + content
+	}
+	return previous + content
+}
+
 type PetMarkdownEntry struct {
 	Date    string `json:"date"`
 	Content string `json:"content"`

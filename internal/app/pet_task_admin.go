@@ -25,15 +25,9 @@ func (s *Service) petManageableTask(ctx context.Context, taskID string) (domain.
 			ErrCodePetPermissionDenied, http.StatusForbidden, "owner 未开启主动创建/管理任务权限",
 		)
 	}
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return domain.Task{}, domain.OwnerAssistant{}, newCodedError("task_id_required", "task_id 不能为空")
-	}
-	task, err := s.store.Task(ctx, taskID)
+	task, err := s.resolveTaskRef(ctx, taskID)
 	if err != nil {
-		return domain.Task{}, domain.OwnerAssistant{}, codedErrorf(
-			ErrCodeTaskNotFound, http.StatusNotFound, "Task 不存在",
-		)
+		return domain.Task{}, domain.OwnerAssistant{}, err
 	}
 	if task.ReadOnly {
 		return domain.Task{}, domain.OwnerAssistant{}, codedErrorf(
@@ -78,6 +72,13 @@ func (s *Service) PetCompleteTaskWithDecision(ctx context.Context, taskID, decis
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return task, fmt.Errorf("无法读取 Review Task 关联：%w", err)
 	} else if decision == "required" {
+		if reviewTaskID != "" {
+			review, err := s.resolveTaskRef(ctx, reviewTaskID)
+			if err != nil {
+				return task, fmt.Errorf("review_task_id: %w", err)
+			}
+			reviewTaskID = review.ID
+		}
 		if err := s.requirePetCodeReview(ctx, task, reviewTaskID); err != nil {
 			return task, err
 		}
@@ -358,15 +359,11 @@ func (s *Service) petViewableTask(ctx context.Context, taskID string) (domain.Ta
 	if !assistant.PetAllowViewTasks {
 		return domain.Task{}, fmt.Errorf("owner 未开启查看其他任务信息权限")
 	}
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return domain.Task{}, fmt.Errorf("task_id 不能为空")
+	task, err := s.resolveTaskRef(ctx, taskID)
+	if coded, ok := AsCodedError(err); ok && coded.Code == ErrCodeTaskNotFound {
+		return domain.Task{}, errors.New(coded.Message)
 	}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		return domain.Task{}, fmt.Errorf("Task 不存在")
-	}
-	return task, nil
+	return task, err
 }
 
 type PetConversationItem struct {

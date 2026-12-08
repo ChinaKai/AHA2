@@ -308,6 +308,7 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 	if _, err := fixture.service.PetRequestChannelSend(fixture.ctx, contradictory); err == nil {
 		t.Fatal("accepted both mention_none and a mention list")
 	}
+	input.TaskID = " " + task.Code + " "
 	approval, err := fixture.service.PetRequestChannelSend(fixture.ctx, input)
 	if err != nil {
 		t.Fatal(err)

@@ -65,6 +65,10 @@ func (s *Service) PetRetireRemoteTaskMirror(ctx context.Context, taskID string) 
 	if !assistant.PetAllowCreateTasks {
 		return PetRemoteMirrorResult{}, fmt.Errorf("owner 未开启主动管理任务权限")
 	}
+	taskID, err = s.resolveRemotePetTaskRef(ctx, taskID)
+	if err != nil {
+		return PetRemoteMirrorResult{}, err
+	}
 	mirror, err := s.store.RetireRemoteTaskMirror(ctx, taskID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

@@ -47,7 +47,7 @@ func TestPrepareTaskWorkspaceSSHProbeErrors(t *testing.T) {
 					return Result{}, nil
 				}
 			})
-			prepared, err := prepareGitWorktree(t.Context(), item, runner, "task", tc.ref, "", "")
+			prepared, err := prepareGitWorktree(t.Context(), item, runner, "task", tc.ref, "", "", "")
 			if prepared != (PreparedTaskWorkspace{}) || err == nil {
 				t.Fatal("probe failure should return an error with no workspace")
 			}

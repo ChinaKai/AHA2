@@ -156,11 +156,15 @@ func normalizePetEntryDate(value string, now time.Time) (string, error) {
 }
 
 func (s *Service) PetWriteWorklog(ctx context.Context, date, content string) error {
-	date, err := normalizePetEntryDate(date, s.now().UTC())
+	return s.writePetWorklog(ctx, date, content, false)
+}
+
+func (s *Service) writePetWorklog(ctx context.Context, date, content string, appendEntry bool) error {
+	date, err := normalizePetEntryDate(date, s.now().Local())
 	if err != nil {
 		return err
 	}
-	return s.PetSaveWorkbenchDocument(ctx, "worklog", date+".md", content)
+	return s.savePetWorkbenchDocument(ctx, "worklog", date+".md", content, appendEntry)
 }
 
 func (s *Service) PetUpdateCore(ctx context.Context, document, content string) error {

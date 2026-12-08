@@ -505,9 +505,9 @@ func (s *Service) PetMailResources(ctx context.Context, input PetMailResourcesIn
 	}
 	taskID := strings.TrimSpace(input.TaskID)
 	if taskID != "" {
-		task, err := s.store.Task(ctx, taskID)
+		task, err := s.resolveTaskRef(ctx, taskID)
 		if err != nil {
-			return PetMailResourcesView{}, fmt.Errorf("mail_task_not_found: Task 不存在")
+			return PetMailResourcesView{}, fmt.Errorf("mail_task_not_found: %w", err)
 		}
 		taskBindings, err := s.store.TaskMailBindings(ctx, task.ID, task.WorkspaceID, task.ProjectID, 200)
 		if err != nil {
@@ -808,10 +808,11 @@ func (s *Service) validatePetMailBindingTarget(ctx context.Context, scopeType do
 		}
 		projectID = workspace.ProjectID
 	case domain.MailBindingScopeTask:
-		task, err := s.store.Task(ctx, scopeID)
+		task, err := s.resolveTaskRef(ctx, scopeID)
 		if err != nil {
-			return "", "", fmt.Errorf("mail_binding_invalid: 绑定作用域不存在")
+			return "", "", fmt.Errorf("mail_binding_invalid: %w", err)
 		}
+		scopeID = task.ID
 		projectID = task.ProjectID
 		taskStatus = task.Status
 	}
@@ -825,7 +826,7 @@ func (s *Service) validatePetMailBindingTarget(ctx context.Context, scopeType do
 	if err := s.validatePetMailTemplateVisible(ctx, templateID, projectID); err != nil {
 		return "", "", err
 	}
-	return projectID, taskStatus, nil
+	return scopeID, taskStatus, nil
 }
 
 func (s *Service) validatePetMailTemplateVisible(ctx context.Context, templateID, projectID string) error {
@@ -860,7 +861,7 @@ func (s *Service) PetCreateMailBinding(ctx context.Context, input PetMailBinding
 	if input.DefaultTemplateID != nil {
 		templateID = strings.TrimSpace(*input.DefaultTemplateID)
 	}
-	_, taskStatus, err := s.validatePetMailBindingTarget(ctx, scopeType, scopeID, accountID, templateID)
+	scopeID, taskStatus, err := s.validatePetMailBindingTarget(ctx, scopeType, scopeID, accountID, templateID)
 	if err != nil {
 		return domain.MailBinding{}, err
 	}
@@ -990,9 +991,9 @@ func (s *Service) PetTaskMail(ctx context.Context, taskID string) (PetTaskMailVi
 	if _, err := s.petManageSystemAssistant(ctx); err != nil {
 		return PetTaskMailView{}, err
 	}
-	task, err := s.store.Task(ctx, strings.TrimSpace(taskID))
+	task, err := s.resolveTaskRef(ctx, taskID)
 	if err != nil {
-		return PetTaskMailView{}, fmt.Errorf("Task 不存在")
+		return PetTaskMailView{}, err
 	}
 	bindings, err := s.store.MailBindings(ctx, domain.MailBindingScopeTask, task.ID, false, 100)
 	if err != nil {
@@ -1009,9 +1010,9 @@ func (s *Service) PetUpdateTaskMail(ctx context.Context, input PetUpdateTaskMail
 	if _, err := s.petManageSystemAssistant(ctx); err != nil {
 		return PetTaskMailView{}, err
 	}
-	task, err := s.store.Task(ctx, strings.TrimSpace(input.TaskID))
+	task, err := s.resolveTaskRef(ctx, input.TaskID)
 	if err != nil {
-		return PetTaskMailView{}, fmt.Errorf("Task 不存在")
+		return PetTaskMailView{}, err
 	}
 	if task.Status.Terminal() {
 		return PetTaskMailView{}, fmt.Errorf("mail_binding_invalid: 任务已结束，不能修改邮件绑定")

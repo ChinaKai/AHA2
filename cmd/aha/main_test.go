@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -387,4 +388,40 @@ func TestDeprecatedAgentAPIInsecureSwitchIsNoOp(t *testing.T) {
 	if options.agentAPIURL != "http://127.0.0.1:8766" {
 		t.Fatalf("agent api url=%q", options.agentAPIURL)
 	}
+}
+
+func TestTopLevelHelpHasNoSideEffects(t *testing.T) {
+	t.Setenv("AHA2_DATA_DIR", ".data")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{"-h", "--help", "help"} {
+		t.Run(arg, func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestTopLevelHelpProcess$", "--", arg)
+			cmd.Dir = dir
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("help exit: %v\n%s", err, output)
+			}
+			for _, name := range []string{"Usage: aha2", "serve", "version", "listen", "service run", "db compact", "worktrees inspect|prune", "knowledge-vault", "import-aha1-knowledge", "local-ingest-secret"} {
+				if !strings.Contains(string(output), name) {
+					t.Errorf("help does not contain %q: %s", name, output)
+				}
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("help wrote files: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestTopLevelHelpProcess(t *testing.T) {
+	if len(os.Args) != 4 || os.Args[2] != "--" {
+		return
+	}
+	os.Args = []string{"aha2", os.Args[3]}
+	main()
 }

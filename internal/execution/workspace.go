@@ -14,3 +14,8 @@ func (WorkspacePreparer) Prepare(ctx context.Context, item domain.Workspace, tas
 	prepared, err := workspace.PrepareTaskWorkspace(ctx, item, taskID, targetBranch, taskBranch, isolation, worktreeDir)
 	return app.PreparedWorkspace{Path: prepared.Path, BaseCommit: prepared.BaseCommit, Branch: prepared.Branch, TargetBranch: prepared.TargetBranch}, err
 }
+
+func (WorkspacePreparer) PrepareAtBase(ctx context.Context, item domain.Workspace, taskID, targetBranch, taskBranch, worktreeDir, baseCommit string) (app.PreparedWorkspace, error) {
+	prepared, err := workspace.PrepareTaskWorkspaceAtBase(ctx, item, taskID, targetBranch, taskBranch, worktreeDir, baseCommit)
+	return app.PreparedWorkspace{Path: prepared.Path, BaseCommit: prepared.BaseCommit, Branch: prepared.Branch, TargetBranch: prepared.TargetBranch}, err
+}

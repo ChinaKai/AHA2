@@ -29,7 +29,7 @@ func TestClosePetLedgerEntryMovesOnlySelectedLineAndLogs(t *testing.T) {
 	if err != nil || string(raw) != expected {
 		t.Fatalf("content=%q err=%v", raw, err)
 	}
-	notes, err := os.ReadFile(filepath.Join(root, "worklog", f.now.UTC().Format("2006-01-02")+".md"))
+	notes, err := os.ReadFile(filepath.Join(root, "worklog", f.now.Local().Format("2006-01-02")+".md"))
 	if err != nil || string(notes) != "原记录\n- owner 在工作台把「同名」标为已解决\n" {
 		t.Fatalf("worklog=%q err=%v", notes, err)
 	}

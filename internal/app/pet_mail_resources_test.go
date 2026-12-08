@@ -325,8 +325,8 @@ func TestPetMailResourcesBindingsAndTaskMail(t *testing.T) {
 		t.Fatalf("binding was not disabled: %#v", updated)
 	}
 
-	taskView := decodePetTaskMailView(t, petMailToolCall(t, fixture, "aha_update_task_mail",
-		fmt.Sprintf(`{"task_id":%q,"account_id":"mail-bind-acc","default_template_id":%q}`, task.ID, template.ID)))
+	taskView := decodePetTaskMailView(t, petMailToolCall(t, fixture, "aha_mail_binding",
+		fmt.Sprintf(`{"action":"upsert_task","input":{"task_id":%q,"account_id":"mail-bind-acc","default_template_id":%q}}`, task.Code, template.ID)))
 	if taskView.TaskID != task.ID || len(taskView.Bindings) != 1 || len(taskView.Effective) != 1 {
 		t.Fatalf("task mail after create=%#v", taskView)
 	}

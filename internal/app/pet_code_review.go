@@ -51,13 +51,13 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	if !assistant.PetAllowCreateTasks {
 		return PetCodeReviewResult{}, fmt.Errorf("owner 未开启主动创建任务权限")
 	}
-	sourceID := strings.TrimSpace(input.TaskID)
-	if sourceID == "" || sourceID == petTaskID {
-		return PetCodeReviewResult{}, fmt.Errorf("task_id 无效")
-	}
-	source, err := s.store.Task(ctx, sourceID)
+	source, err := s.resolveTaskRef(ctx, input.TaskID)
 	if err != nil {
-		return PetCodeReviewResult{}, fmt.Errorf("Task 不存在")
+		return PetCodeReviewResult{}, err
+	}
+	sourceID := source.ID
+	if sourceID == petTaskID {
+		return PetCodeReviewResult{}, fmt.Errorf("task_id 无效")
 	}
 	project, err := s.store.Project(ctx, source.ProjectID)
 	if err != nil {

@@ -93,6 +93,7 @@ type PetCreateTaskInput struct {
 	Filesystem      string `json:"filesystem"`
 	Approval        string `json:"approval"`
 	Isolation       string `json:"isolation"`
+	BaseRef         string `json:"base_ref"`
 	Start           *bool  `json:"start"`
 	// SkillIDs are requested on top of the project's auto-attach Skills, the
 	// same default CreateTask gives every internal caller. Each ID is validated
@@ -193,7 +194,7 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 		Backend: selection.Backend, ModelSource: selection.ModelSource, ModelID: selection.ModelID,
 		WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID, AgyAccountID: input.AgyAccountID, ClaudeAccountID: input.ClaudeAccountID,
 		ReasoningEffort: reasoningEffort, Filesystem: filesystem, Approval: approval,
-		Isolation: isolation, CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled",
+		Isolation: isolation, BaseRef: input.BaseRef, CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled",
 		StartMode: "manual", SkillIDs: input.SkillIDs,
 	})
 	if err != nil {
@@ -282,13 +283,9 @@ func (s *Service) PetStartTask(ctx context.Context, taskID string) (domain.Task,
 	if !assistant.PetAllowCreateTasks {
 		return domain.Task{}, fmt.Errorf("owner 未开启主动创建任务权限")
 	}
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return domain.Task{}, fmt.Errorf("task_id 不能为空")
-	}
-	task, err := s.store.Task(ctx, taskID)
+	task, err := s.resolveTaskRef(ctx, taskID)
 	if err != nil {
-		return domain.Task{}, fmt.Errorf("Task 不存在")
+		return domain.Task{}, err
 	}
 	if task.ReadOnly {
 		return task, fmt.Errorf("该 Task 只读，不能启动")
@@ -485,7 +482,7 @@ func (s *Service) petSendTaskMessage(ctx context.Context, input PetSendTaskMessa
 	}
 	taskID := strings.TrimSpace(input.TaskID)
 	content := strings.TrimSpace(input.Content)
-	if taskID == "" || taskID == petTaskID {
+	if taskID == "" {
 		return TaskMessageDelivery{}, fmt.Errorf("不能给宠物自己的 Task 发消息")
 	}
 	if content == "" && len(input.AttachmentIDs) == 0 {
@@ -494,9 +491,12 @@ func (s *Service) petSendTaskMessage(ctx context.Context, input PetSendTaskMessa
 	if len([]rune(content)) > 8000 {
 		return TaskMessageDelivery{}, fmt.Errorf("消息不能超过 8000 个字符")
 	}
-	task, err := s.store.Task(ctx, taskID)
+	task, err := s.resolveTaskRef(ctx, taskID)
 	if err != nil {
-		return TaskMessageDelivery{}, fmt.Errorf("Task 不存在")
+		return TaskMessageDelivery{}, err
+	}
+	if task.ID == petTaskID {
+		return TaskMessageDelivery{}, fmt.Errorf("不能给宠物自己的 Task 发消息")
 	}
 	if task.ReadOnly {
 		return TaskMessageDelivery{}, fmt.Errorf("该 Task 只读，不能发消息")

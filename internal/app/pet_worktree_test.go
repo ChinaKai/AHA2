@@ -172,7 +172,7 @@ func TestPetFinalizeTaskWorktreeMergesAndCleans(t *testing.T) {
 	}
 	completeTaskForTest(t, fixture, task)
 
-	result, err := fixture.service.PetFinalizeTaskWorktree(fixture.ctx, task.ID)
+	result, err := fixture.service.PetFinalizeTaskWorktree(fixture.ctx, task.Code)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -768,4 +768,57 @@ func longPathExists(target string) bool {
 	}
 	_, statErr := os.Lstat(long)
 	return statErr == nil
+}
+
+type testPinnedWorkspacePreparer struct{ WorkspacePreparer }
+
+func (testPinnedWorkspacePreparer) PrepareAtBase(ctx context.Context, item domain.Workspace, taskID, targetBranch, taskBranch, worktreeDir, baseCommit string) (PreparedWorkspace, error) {
+	prepared, err := workspacepkg.PrepareTaskWorkspaceAtBase(ctx, item, taskID, targetBranch, taskBranch, worktreeDir, baseCommit)
+	return PreparedWorkspace(prepared), err
+}
+
+func TestPetCreateTaskPinsExplicitWorktreeBaseForDraft(t *testing.T) {
+	fixture, project, ws, root := petGitFixture(t)
+	fixture.service.SetWorkspacePreparer(testPinnedWorkspacePreparer{})
+	initial := strings.TrimSpace(runGitTest(t, root, "rev-parse", "main"))
+	runGitTest(t, root, "switch", "-c", "feature/base")
+	runGitTest(t, root, "commit", "--allow-empty", "-m", "candidate")
+	pinned := strings.TrimSpace(runGitTest(t, root, "rev-parse", "HEAD"))
+	runGitTest(t, root, "switch", "main")
+	call := func(ref string) (domain.Task, error) {
+		args := fmt.Sprintf(`{"project_id":%q,"workspace_id":%q,"title":"base test","request":"verify base","start":false,"base_ref":%q}`, project.ID, ws.ID, ref)
+		raw, err := fixture.service.PetMCPTool(fixture.ctx, "aha_create_task", json.RawMessage(args))
+		var task domain.Task
+		if err == nil {
+			err = json.Unmarshal([]byte(raw), &task)
+		}
+		return task, err
+	}
+	task, err := call(" feature/base ")
+	if err != nil || task.Status != domain.TaskDraft || task.BaseCommit != pinned {
+		t.Fatalf("draft=%+v err=%v", task, err)
+	}
+	runGitTest(t, root, "branch", "-f", "feature/base", "main")
+	started, err := fixture.service.StartTask(fixture.ctx, task.ID)
+	if err != nil || started.BaseCommit != pinned || started.TargetBranch != "main" {
+		t.Fatalf("started=%+v err=%v", started, err)
+	}
+	if head := strings.TrimSpace(runGitTest(t, started.TaskWorkspacePath, "rev-parse", "HEAD")); head != pinned {
+		t.Fatalf("worktree head=%s, want %s", head, pinned)
+	}
+	if head := strings.TrimSpace(runGitTest(t, root, "rev-parse", "main")); head != initial {
+		t.Fatalf("main moved to %s", head)
+	}
+	for _, ref := range []string{"--help", "main~1", "no-such-branch"} {
+		if _, err := call(ref); err == nil || !strings.Contains(err.Error(), "base_ref") {
+			t.Errorf("base_ref %q accepted: %v", ref, err)
+		}
+	}
+	if task, err := call(pinned); err != nil || task.BaseCommit != pinned {
+		t.Fatalf("commit base: task=%+v err=%v", task, err)
+	}
+	tasks, err := fixture.database.ListTasks(fixture.ctx, project.ID)
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("invalid requests created Tasks: count=%d err=%v", len(tasks), err)
+	}
 }

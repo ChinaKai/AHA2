@@ -142,6 +142,8 @@ type PetInspection struct {
 	TasksTotal           int                `json:"tasks_total"`
 	Active               int                `json:"active"`
 	WaitingUser          int                `json:"waiting_user"`
+	WaitingUserTotal     int                `json:"waiting_user_total"` // Excludes the system pet Task.
+	PetWaitingUser       int                `json:"pet_waiting_user"`
 	Failed               int                `json:"failed"`
 	Blocked              int                `json:"blocked"`
 	Completed            int                `json:"completed"`
@@ -151,6 +153,7 @@ type PetInspection struct {
 	Channels             []PetChannelHealth `json:"channels,omitempty"`
 	ChannelsTotal        int                `json:"channels_total,omitempty"`
 	OpenTasks            int                `json:"open_tasks"`
+	PetOpenTasks         int                `json:"pet_open_tasks"`
 	AttentionTasks       int                `json:"attention_tasks"`
 	Note                 string             `json:"note,omitempty"`
 	pendingChannels      []petPendingChannel
@@ -289,10 +292,9 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 	if err != nil {
 		return PetWorkState{}, err
 	}
-	openTaskTotal, attentionTasks := petOpenTaskCounts(candidates, pendingByTask)
 	now := s.now().UTC()
 	channels := s.petChannelSnapshotValues(ctx, now)
-	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, openTaskTotal, attentionTasks, channels)
+	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, candidates, pendingByTask, channels)
 	if opts.inspectionOnly {
 		if channels.Err != nil {
 			return PetWorkState{}, channels.Err
@@ -884,24 +886,29 @@ func petOpenTaskAttentionReason(status domain.TaskStatus, lastTurnStatus domain.
 
 // petOpenTaskCounts supplies the totals for both inspection snapshots without
 // the per-task project, workspace and latest-turn lookups the full list needs.
-func petOpenTaskCounts(tasks []petOpenTaskCandidate, pendingByTask map[string]string) (open int, attention int) {
+func petOpenTaskCounts(tasks []petOpenTaskCandidate, pendingByTask map[string]string) (open, attention, waiting int) {
 	for _, task := range tasks {
+		if task.Status == domain.TaskWaitingUser {
+			waiting++
+		}
 		if task.needsAttention(pendingByTask[task.ID]) {
 			attention++
 		}
 	}
-	return len(tasks), attention
+	return len(tasks), attention, waiting
 }
 
 // petInspectionWithChannelSnapshot builds the compact snapshot from an already
 // loaded channel snapshot, so the workbench can share one channel read between
 // the inspection summary and its channel cards.
-func (s *Service) petInspectionWithChannelSnapshot(now time.Time, tasks []domain.Task, pendingApprovals []domain.PetApproval, openTasks int, attentionTasks int, channels petChannelSnapshotValues) PetInspection {
+func (s *Service) petInspectionWithChannelSnapshot(now time.Time, tasks []domain.Task, pendingApprovals []domain.PetApproval, candidates []petOpenTaskCandidate, pendingByTask map[string]string, channels petChannelSnapshotValues) PetInspection {
+	openTasks, attentionTasks, petWaitingUser := petOpenTaskCounts(candidates, pendingByTask)
 	inspection := PetInspection{
 		CheckedAt: now.Format(time.RFC3339), Health: "ok",
 		Version: s.buildVersion, WebVersion: s.webVersion,
 		PendingApprovals: len(pendingApprovals),
 		OpenTasks:        openTasks, AttentionTasks: attentionTasks,
+		PetOpenTasks: openTasks, PetWaitingUser: petWaitingUser,
 	}
 	if !s.startedAt.IsZero() {
 		inspection.StartedAt = s.startedAt.UTC().Format(time.RFC3339)
@@ -928,6 +935,7 @@ func (s *Service) petInspectionWithChannelSnapshot(now time.Time, tasks []domain
 			inspection.Completed++
 		}
 	}
+	inspection.WaitingUserTotal = inspection.WaitingUser
 	switch {
 	case attentionTasks > 0:
 		inspection.Note = fmt.Sprintf("有 %d 个未闭环任务需要宠物处理。遇到真实阻塞时提交一次 owner_decision 审批。", attentionTasks)

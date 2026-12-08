@@ -192,10 +192,29 @@ func (s *Store) Task(ctx context.Context, id string) (domain.Task, error) {
 	return scanTask(s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id=?`, id))
 }
 
-// TaskByCode looks a Task up by its human-facing code (task-001). Pet tools
-// may carry either the internal id or the code the owner sees in the Web UI.
+// TaskByCode looks a Task up by its human-facing code (task-001).
 func (s *Store) TaskByCode(ctx context.Context, code string) (domain.Task, error) {
 	return scanTask(s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE code=?`, code))
+}
+
+// TasksByReference returns at most two matches so callers can detect ambiguity
+// between a legacy persistent ID and a short code, or between duplicate codes.
+func (s *Store) TasksByReference(ctx context.Context, id, originalCode, canonicalCode string) ([]domain.Task, error) {
+	query := `SELECT ` + taskColumns + ` FROM tasks WHERE id=? OR code IN (?, ?) LIMIT 2`
+	rows, err := s.db.QueryContext(ctx, query, id, originalCode, canonicalCode)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tasks []domain.Task
+	for rows.Next() {
+		task, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
 }
 
 func (s *Store) UpdateTaskAgentCapabilities(ctx context.Context, taskID string, capabilities map[string]bool, updatedAt string) error {

@@ -883,13 +883,9 @@ func sanitizePetMCPURLForDisplay(raw string) string {
 }
 
 func (s *Service) petTaskAndProject(ctx context.Context, taskID string) (domain.Task, domain.Project, error) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return domain.Task{}, domain.Project{}, fmt.Errorf("task_id 不能为空")
-	}
-	task, err := s.store.Task(ctx, taskID)
+	task, err := s.resolveTaskRef(ctx, taskID)
 	if err != nil {
-		return domain.Task{}, domain.Project{}, fmt.Errorf("Task 不存在")
+		return domain.Task{}, domain.Project{}, err
 	}
 	project, err := s.store.Project(ctx, task.ProjectID)
 	if err != nil {

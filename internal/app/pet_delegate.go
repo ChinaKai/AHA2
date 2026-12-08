@@ -239,8 +239,7 @@ func (s *Service) petWorkbenchInspection(ctx context.Context, tasks []domain.Tas
 		return PetInspection{}, err
 	}
 	candidates := petOpenTaskCandidates(ids, tasks, watches)
-	openTasks, attentionTasks := petOpenTaskCounts(candidates, petPendingApprovalTaskMap(pendingApprovals))
-	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, openTasks, attentionTasks, channels)
+	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, candidates, petPendingApprovalTaskMap(pendingApprovals), channels)
 	// The workbench already renders the full channel cards, so keep the
 	// embedded snapshot compact; callers that need the rows use PetWorkState.
 	inspection.Channels = nil
@@ -1029,16 +1028,23 @@ func (s *Service) petTaskDetail(ctx context.Context, taskID, turnID string, page
 	if !assistant.PetAllowViewTasks {
 		return PetTaskDetail{}, fmt.Errorf("owner 未开启查看其他任务信息权限")
 	}
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return PetTaskDetail{}, fmt.Errorf("task_id 不能为空")
-	}
-	task, err := s.store.Task(ctx, taskID)
+	task, err := s.resolveTaskRef(ctx, taskID)
 	var remote store.RemoteTaskMirror
 	if err != nil {
-		remote, err = s.store.RemoteTaskDetailMirror(ctx, taskID)
+		coded, ok := AsCodedError(err)
+		if !ok || coded.Code != ErrCodeTaskNotFound {
+			return PetTaskDetail{}, err
+		}
+		id, resolveErr := s.resolveRemotePetTaskRef(ctx, taskID)
+		if resolveErr != nil {
+			return PetTaskDetail{}, resolveErr
+		}
+		remote, err = s.store.RemoteTaskDetailMirror(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return PetTaskDetail{}, errors.New(coded.Message)
+		}
 		if err != nil {
-			return PetTaskDetail{}, fmt.Errorf("Task 不存在")
+			return PetTaskDetail{}, err
 		}
 		task = remote.Task
 	}

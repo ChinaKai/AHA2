@@ -1345,7 +1345,7 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_overview", Description: "Summarize AHA projects, Tasks, channels and items needing attention.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
-		{Name: "aha_pet_work_state", Description: "Read pet work state, inspection, open Tasks, approvals and agenda. Call on wake.", Parameters: map[string]any{
+		{Name: "aha_pet_work_state", Description: "Read work state, approvals and agenda on wake. Inspection: waiting_user_total is global; pet_* counts followed Tasks.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"history_limit": map[string]any{
 					"type": "integer", "minimum": 0, "maximum": 50, "description": "Per-list history limit. Default 8, zero omits it.",
@@ -1686,6 +1686,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"filesystem":        map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
 				"approval":          map[string]any{"type": "string", "enum": []string{"never", "auto"}},
 				"isolation":         map[string]any{"type": "string", "enum": []string{"worktree", "inplace"}},
+				"base_ref":          map[string]any{"type": "string", "description": "Worktree base branch, tag or commit."},
 				"start":             map[string]any{"type": "boolean"},
 				"skill_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"project_id", "workspace_id", "title", "request"},
@@ -3551,11 +3552,12 @@ func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name s
 		var input struct {
 			Date    string `json:"date"`
 			Content string `json:"content"`
+			Append  bool   `json:"append"`
 		}
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid write worklog request")
 		}
-		if err := s.PetWriteWorklog(ctx, input.Date, input.Content); err != nil {
+		if err := s.writePetWorklog(ctx, input.Date, input.Content, input.Append); err != nil {
 			return "", err
 		}
 		return `{"ok":true}`, nil
@@ -3725,8 +3727,9 @@ func assistantPetTools() []gateway.ChatTool {
 		}},
 		{Name: "pet_write_worklog", Description: "Write worklog/YYYY-MM-DD.md.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"date":    map[string]any{"type": "string", "description": "YYYY-MM-DD."},
+				"date":    map[string]any{"type": "string", "description": "YYYY-MM-DD, defaults to host date."},
 				"content": map[string]any{"type": "string"},
+				"append":  map[string]any{"type": "boolean", "description": "Append instead of replacing."},
 			}, "required": []string{"content"},
 		}},
 		{Name: "pet_play", Description: "Play a Web pet animation.", Parameters: map[string]any{

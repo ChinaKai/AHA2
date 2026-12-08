@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,6 +127,28 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// OpenReadOnly opens an existing database for inspection without migrations or
+// initialization of other stores.
+func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(absolute), RawQuery: "mode=ro"}
+	if !strings.HasPrefix(dsn.Path, "/") {
+		dsn.Path = "/" + dsn.Path
+	}
+	db, err := openSQLitePool(dsn.String(), 1)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db, dataDir: filepath.Dir(absolute), path: absolute}, nil
 }
 
 func openSQLiteDB(path string) (*sql.DB, error) {

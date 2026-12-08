@@ -89,7 +89,7 @@ func TestPetKnowledgeEquivalentToolsDispatchByNameUnderLivePermissions(t *testin
 func TestPetSendTaskMessageToolDeliversUnderMessagePermission(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	task := setupPetAttachmentTask(t, fixture, "消息目标")
-	raw, err := fixture.service.PetMCPTool(fixture.ctx, "aha_send_task_message", json.RawMessage(`{"task_id":"`+task.ID+`","content":"PET-EQUIVALENT-MESSAGE"}`))
+	raw, err := fixture.service.PetMCPTool(fixture.ctx, "aha_send_task_message", json.RawMessage(`{"task_id":"`+task.Code+`","content":"PET-EQUIVALENT-MESSAGE"}`))
 	if err != nil {
 		t.Fatal(err)
 	}

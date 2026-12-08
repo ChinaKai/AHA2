@@ -350,7 +350,7 @@ func TestPetMCPRequestCodeReviewAcceptsRunConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	args, _ := json.Marshal(map[string]any{
-		"task_id": source.ID, "review_model_id": reviewModel.ID,
+		"task_id": source.Code, "review_model_id": reviewModel.ID,
 		"filesystem": "workspace-write", "reasoning_effort": "high",
 		"skill_ids": []string{extraKey},
 	})
@@ -529,7 +529,7 @@ func completeTaskWithReview(t *testing.T, filesystem, effort string) {
 	if completed, err := fixture.service.PetCompleteTaskWithDecision(fixture.ctx, review.ID, "skipped", "独立评审任务无需递归评审", ""); err != nil || completed.Status != domain.TaskCompleted {
 		t.Fatalf("review completion recursed: status=%s err=%v", completed.Status, err)
 	}
-	args, _ := json.Marshal(map[string]string{"task_id": source.ID, "review_decision": "required", "review_task_id": review.ID})
+	args, _ := json.Marshal(map[string]string{"task_id": source.Code, "review_decision": "required", "review_task_id": review.Code})
 	raw, err := fixture.service.PetMCPTool(fixture.ctx, "aha_complete_task", args)
 	if err != nil {
 		t.Fatal(err)
