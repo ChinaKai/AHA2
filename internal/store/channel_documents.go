@@ -87,11 +87,12 @@ type documentApplicant struct {
 	receipt, identity string
 }
 
+var channelDocumentTurnInboxQuery = `
+	SELECT source_kind,source_agent_id,payload_json FROM agent_inbox
+	WHERE sequence IN (` + turnInboxScope + `)`
+
 func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, binding ChannelDocumentBinding, checkWrite bool) (ChannelDocumentWriteScope, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT source_kind, source_agent_id, payload_json FROM agent_inbox
-		WHERE task_id=? AND target_agent_id=?
-		  AND ((batch_id=? AND batch_id<>'') OR (delivered_turn_id=? AND delivered_turn_id<>''))`,
+	rows, err := s.db.QueryContext(ctx, channelDocumentTurnInboxQuery,
 		turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID)
 	if err != nil {
 		return ChannelDocumentWriteScope{}, err

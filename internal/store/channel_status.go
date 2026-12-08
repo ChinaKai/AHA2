@@ -16,6 +16,25 @@ type channelInboundStatus struct {
 	payload   map[string]any
 }
 
+var channelStatusInboxQuery = `
+	SELECT content,payload_json FROM agent_inbox
+	WHERE sequence IN (` + turnInboxScope + `)
+	  AND json_extract(payload_json,'$.channel_receipt_id') IS NOT NULL
+	ORDER BY sequence`
+
+var channelReceiptDeliveredQuery = `
+	SELECT EXISTS(
+		SELECT 1 FROM agent_inbox WHERE sequence IN (` + turnInboxScope + `)
+		  AND json_extract(payload_json,'$.channel_receipt_id')=?5
+	)`
+
+var channelContextForReceiptQuery = `
+	SELECT payload_json FROM agent_inbox
+	WHERE sequence IN (` + turnInboxSequences("?1", "'main'",
+	"(SELECT inbox_batch_id FROM turns WHERE id=?2 AND task_id=?1)", "?2") + `)
+	  AND json_extract(payload_json,'$.channel_receipt_id')=?3
+	ORDER BY sequence DESC LIMIT 1`
+
 // ReconcileChannelMessageStatuses creates or updates one Web-visible status card
 // for every channel receipt delivered to the current main Turn.
 func (s *Store) ReconcileChannelMessageStatuses(
@@ -40,15 +59,7 @@ func (s *Store) ReconcileChannelMessageStatuses(
 	).Scan(&roundID, &inboxBatchID, &replyDecision); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `
-		SELECT content,payload_json
-		FROM agent_inbox
-		WHERE task_id=? AND target_agent_id='main'
-		  AND (delivered_turn_id=? OR batch_id=?)
-		  AND json_extract(payload_json,'$.channel_receipt_id') IS NOT NULL
-		ORDER BY sequence`,
-		taskID, turnID, inboxBatchID,
-	)
+	rows, err := tx.QueryContext(ctx, channelStatusInboxQuery, taskID, "main", inboxBatchID, turnID)
 	if err != nil {
 		return nil, err
 	}
@@ -204,15 +215,8 @@ func (s *Store) ChannelReceiptDeliveredToTurn(
 		return false, nil
 	}
 	var delivered bool
-	err := s.db.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM agent_inbox
-			WHERE task_id=? AND target_agent_id='main'
-			  AND (delivered_turn_id=? OR (?<>'' AND batch_id=?))
-			  AND json_extract(payload_json,'$.channel_receipt_id')=?
-		)`,
-		taskID, turnID, inboxBatchID, inboxBatchID, receiptID,
-	).Scan(&delivered)
+	err := s.db.QueryRowContext(ctx, channelReceiptDeliveredQuery,
+		taskID, "main", inboxBatchID, turnID, receiptID).Scan(&delivered)
 	return delivered, err
 }
 
@@ -224,16 +228,7 @@ func (s *Store) ChannelContextForReceipt(
 		return nil, sql.ErrNoRows
 	}
 	var payloadJSON string
-	err := s.db.QueryRowContext(ctx, `
-		SELECT payload_json FROM agent_inbox
-		WHERE task_id=? AND target_agent_id='main'
-		  AND (delivered_turn_id=? OR (batch_id<>'' AND batch_id=(
-			SELECT inbox_batch_id FROM turns WHERE id=? AND task_id=?
-		  )))
-		  AND json_extract(payload_json,'$.channel_receipt_id')=?
-		ORDER BY sequence DESC LIMIT 1`,
-		taskID, turnID, turnID, taskID, receiptID,
-	).Scan(&payloadJSON)
+	err := s.db.QueryRowContext(ctx, channelContextForReceiptQuery, taskID, turnID, receiptID).Scan(&payloadJSON)
 	if err != nil {
 		return nil, err
 	}

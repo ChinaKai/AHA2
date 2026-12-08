@@ -74,8 +74,14 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusAccepted)
 	case "tools/list":
 		tools := make([]petMCPTool, 0)
-		for _, tool := range s.app.PetMCPTools(request.Context()) {
-			if (tool.Name == app.ChannelDocumentToolName || tool.Name == app.ChannelDocumentWriteToolName) && !s.petChannelDocumentAllowed(request, tool.Name == app.ChannelDocumentWriteToolName) {
+		var documentRead, documentWrite bool
+		ctx := request.Context()
+		if call, err := s.app.AgentCallContext(ctx, claims, true); err == nil {
+			documentRead, documentWrite = s.app.PetChannelDocumentToolsAllowed(ctx, call)
+		}
+		for _, tool := range s.app.PetMCPTools(ctx) {
+			if (tool.Name == app.ChannelDocumentToolName && !documentRead) ||
+				(tool.Name == app.ChannelDocumentWriteToolName && !documentWrite) {
 				continue
 			}
 			tools = append(tools, petMCPTool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Parameters})
@@ -156,18 +162,6 @@ func (s *Server) petMCP(writer http.ResponseWriter, request *http.Request) {
 		}
 		respond(nil, map[string]any{"code": -32601, "message": "method not found"})
 	}
-}
-
-func (s *Server) petChannelDocumentAllowed(request *http.Request, write bool) bool {
-	claims, _ := agentClaimsFromContext(request.Context())
-	call, err := s.app.AgentCallContext(request.Context(), claims, true)
-	if err != nil {
-		return false
-	}
-	if write {
-		return s.app.PetChannelDocumentWriteTurnAllowed(request.Context(), call)
-	}
-	return s.app.PetChannelDocumentTurnAllowed(request.Context(), call)
 }
 
 func isLoopbackHost(host string) bool {

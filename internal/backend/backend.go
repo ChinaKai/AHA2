@@ -85,6 +85,8 @@ type LiveInbox interface {
 type MCPServer struct {
 	Name      string
 	Transport string
+	// Builtin identifies AHA2's own HTTP MCP servers for agy's readiness wait.
+	Builtin bool
 	// URL is the concrete endpoint. URLFromEnv/URLPath are set when the
 	// reachable address is only known inside the backend process (for example a
 	// workspace reached through the Agent API tunnel). Claude and DSH resolve

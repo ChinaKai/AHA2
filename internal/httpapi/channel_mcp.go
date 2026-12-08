@@ -60,7 +60,7 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 		if s.app != nil {
 			if call, err := s.app.AgentCallContext(request.Context(), claims, true); err == nil {
 				ctx := request.Context()
-				outreachAllowed := s.channels != nil && s.channels.AgentOwnerChannelOutreachAllowed(ctx, call)
+				checkContacts := false
 				switch s.app.AgentFeishuTopicRoute(ctx, call) {
 				case "group_qa":
 					tools = []mcpTool{channelTopicWakeMCPTool()}
@@ -70,14 +70,18 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 					// The Main Turn may receive a replyable receipt after discovery.
 					if routed, _ := s.store.HasActiveChannelTaskRoute(ctx, call.Task.ID); routed {
 						tools = channelRoutingMCPTools()
-					} else if s.channels != nil {
-						if _, _, err := s.channels.AgentTaskChannelContacts(ctx, claims); err == nil {
-							tools = append(tools, channelContactsMCPTool())
-						}
+					} else {
+						checkContacts = true
 					}
 				}
-				if outreachAllowed {
-					tools = append(tools, channelOutreachMCPTool())
+				if s.channels != nil {
+					contacts, outreach := s.channels.AgentChannelToolsAllowed(ctx, call, checkContacts)
+					if contacts {
+						tools = append(tools, channelContactsMCPTool())
+					}
+					if outreach {
+						tools = append(tools, channelOutreachMCPTool())
+					}
 				}
 				if s.app.AgentChannelDocumentAllowed(ctx, call) {
 					tools = append(tools, channelDocumentMCPTools()...)

@@ -43,6 +43,14 @@ func TestAgentChannelMCPRequiresCapabilityAndLiveTurn(t *testing.T) {
 	}
 	response.Body.Close()
 
+	response = agentRequest(t, server.URL+"/api/v1/agent/channel/mcp", http.MethodPost, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+	})
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized tools/list status=%d", response.StatusCode)
+	}
+	response.Body.Close()
+
 	token, err := capabilities.Issue("task-mcp", "main", "turn-mcp", time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -214,6 +222,11 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 	if _, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, other.InstanceID, route.ConversationID, pet.ID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	status, names, _ = coreMCPToolsList(t, url, token)
+	if status != http.StatusOK || slices.Contains(names, app.ChannelDocumentToolName) ||
+		slices.Contains(names, app.ChannelDocumentWriteToolName) {
+		t.Fatalf("pet exposed document tools with a mismatched route: status=%d tools=%v", status, names)
+	}
 	call = coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, args)
 	if call.Status != http.StatusForbidden {
 		t.Fatalf("mismatched route used another instance: %#v", call)
@@ -230,7 +243,8 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, names, _ = coreMCPToolsList(t, url, token)
-	if status != http.StatusOK || slices.Contains(names, app.ChannelDocumentToolName) {
+	if status != http.StatusOK || slices.Contains(names, app.ChannelDocumentToolName) ||
+		slices.Contains(names, app.ChannelDocumentWriteToolName) {
 		t.Fatalf("pet tool exposed after permission revocation: status=%d tools=%v", status, names)
 	}
 	call = coreMCPCallTool(t, url, token, app.ChannelDocumentToolName, args)

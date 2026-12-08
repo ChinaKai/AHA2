@@ -176,6 +176,9 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 	if err := turn.configure(ctx, session, mode, request.Model); err != nil {
 		return Result{}, err
 	}
+	if err := proxy.waitForTools(ctx, agyMCPReadyTimeout); err != nil {
+		return Result{}, err
+	}
 	turn.sendEvent("agent_session", map[string]any{"provider_session_id": turn.sessionID})
 	return turn.prompt(ctx, request.Prompt, adapter.IdleTimeout)
 }

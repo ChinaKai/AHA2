@@ -122,20 +122,30 @@ func (s *Service) AgentChannelDocumentAllowed(ctx context.Context, call AgentCal
 	return allowed
 }
 
-func (s *Service) PetChannelDocumentTurnAllowed(ctx context.Context, call AgentCallContext) bool {
-	_, allowed := s.petChannelDocumentAccess(ctx, call, false, false)
-	return allowed
+func petChannelDocumentAgent(call AgentCallContext) bool {
+	return call.Task.ID == petTaskID && call.Task.ProjectID == petProjectID && call.Turn.AgentID == "main"
 }
 
-func (s *Service) PetChannelDocumentWriteTurnAllowed(ctx context.Context, call AgentCallContext) bool {
-	_, allowed := s.petChannelDocumentAccess(ctx, call, true, false)
-	return allowed
+// PetChannelDocumentToolsAllowed shares the discovery scope for both tools.
+// Manage-channels permission also grants read access.
+func (s *Service) PetChannelDocumentToolsAllowed(ctx context.Context, call AgentCallContext) (read, write bool) {
+	if !petChannelDocumentAgent(call) {
+		return false, false
+	}
+	assistant, err := s.petChannelReadable(ctx)
+	if err != nil {
+		return false, false
+	}
+	if _, allowed := s.channelDocumentTurnAccess(ctx, call, true, false); !allowed {
+		return false, false
+	}
+	return true, assistant.PetAllowManageChannels && s.AgentWriteAllowed(ctx, call)
 }
 
 // The whole pet write tool, including list_blocks, uses the same permission
 // gate at discovery and execution. Only actual writes check approval scope.
 func (s *Service) petChannelDocumentAccess(ctx context.Context, call AgentCallContext, writeTool, mutation bool) (channelDocumentAccess, bool) {
-	if call.Task.ID != petTaskID || call.Task.ProjectID != petProjectID || call.Turn.AgentID != "main" {
+	if !petChannelDocumentAgent(call) {
 		return channelDocumentAccess{}, false
 	}
 	if writeTool {

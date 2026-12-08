@@ -438,7 +438,7 @@ func (s *Service) mcpRuntimeForTask(ctx context.Context, task domain.Task, agent
 				}
 				if server.Builtin && server.ID == "mcp_pet" {
 					petServer := backend.MCPServer{
-						Name: "aha2-pet", Transport: "http",
+						Name: "aha2-pet", Transport: "http", Builtin: true,
 						URL: strings.TrimSpace(os.Getenv("AHA2_PET_MCP_URL")),
 					}
 					if petServer.URL == "" {
@@ -511,7 +511,7 @@ func (s *Service) mcpRuntimeForTask(ctx context.Context, task domain.Task, agent
 		}
 		if accounts, _, _ := s.MailTaskResources(ctx, task); len(accounts) > 0 {
 			servers = append(servers, backend.MCPServer{
-				Name: mailMCPName, Transport: "http",
+				Name: mailMCPName, Transport: "http", Builtin: true,
 				URL:            strings.TrimRight(agentAPIURL, "/") + mailMCPPath,
 				URLFromEnv:     "AHA2_AGENT_API_URL",
 				URLPath:        mailMCPPath,
@@ -566,7 +566,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	ioWrite := agentErr == nil && s.hardwareMCPSnapshotWritable(ctx, task, agent.RuntimeConfigSnapshotID, agentID)
 
 	servers = append(servers, backend.MCPServer{
-		Name: coreMCPName, Transport: "http",
+		Name: coreMCPName, Transport: "http", Builtin: true,
 		URL:            strings.TrimRight(agentAPIURL, "/") + coreMCPPath,
 		URLFromEnv:     "AHA2_AGENT_API_URL",
 		URLPath:        coreMCPPath,
@@ -578,7 +578,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	}
 	if s.knowledgeMCPInjected(ctx, task, inboxBatchID) {
 		servers = append(servers, backend.MCPServer{
-			Name: knowledgeMCPName, Transport: "http",
+			Name: knowledgeMCPName, Transport: "http", Builtin: true,
 			URL:            strings.TrimRight(agentAPIURL, "/") + knowledgeMCPPath,
 			URLFromEnv:     "AHA2_AGENT_API_URL",
 			URLPath:        knowledgeMCPPath,
@@ -590,7 +590,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	}
 	if s.workspaceMCPInjected(ctx, task, inboxBatchID) {
 		servers = append(servers, backend.MCPServer{
-			Name: workspaceMCPName, Transport: "http",
+			Name: workspaceMCPName, Transport: "http", Builtin: true,
 			URL:            strings.TrimRight(agentAPIURL, "/") + workspaceMCPPath,
 			URLFromEnv:     "AHA2_AGENT_API_URL",
 			URLPath:        workspaceMCPPath,
@@ -605,7 +605,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	}
 	if s.browserMCPInjected(ctx, task, inboxBatchID) {
 		servers = append(servers, backend.MCPServer{
-			Name: browserMCPName, Transport: "http",
+			Name: browserMCPName, Transport: "http", Builtin: true,
 			URL:            strings.TrimRight(agentAPIURL, "/") + browserMCPPath,
 			URLFromEnv:     "AHA2_AGENT_API_URL",
 			URLPath:        browserMCPPath,
@@ -618,7 +618,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 	}
 	if s.hardwareMCPInjected(ctx, task, inboxBatchID) {
 		servers = append(servers, backend.MCPServer{
-			Name: hardwareMCPName, Transport: "http",
+			Name: hardwareMCPName, Transport: "http", Builtin: true,
 			URL:            strings.TrimRight(agentAPIURL, "/") + hardwareMCPPath,
 			URLFromEnv:     "AHA2_AGENT_API_URL",
 			URLPath:        hardwareMCPPath,
@@ -630,7 +630,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 		}
 	}
 	if s.desktopMCPInjected(ctx, task, agentID, inboxBatchID) {
-		servers = append(servers, backend.MCPServer{Name: desktopMCPName, Transport: "http", URL: strings.TrimRight(agentAPIURL, "/") + desktopMCPPath, URLFromEnv: "AHA2_AGENT_API_URL", URLPath: desktopMCPPath, BearerTokenEnv: "AHA2_AGENT_API_TOKEN"})
+		servers = append(servers, backend.MCPServer{Name: desktopMCPName, Transport: "http", Builtin: true, URL: strings.TrimRight(agentAPIURL, "/") + desktopMCPPath, URLFromEnv: "AHA2_AGENT_API_URL", URLPath: desktopMCPPath, BearerTokenEnv: "AHA2_AGENT_API_TOKEN"})
 
 		for _, tool := range DesktopMCPToolNames(ioWrite) {
 			allowed = append(allowed, "mcp__"+desktopMCPName+"__"+tool)
@@ -639,7 +639,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 
 	if s.collabMCPInjected(ctx, task, agentID, inboxBatchID) {
 		servers = append(servers, backend.MCPServer{
-			Name: collabMCPName, Transport: "http",
+			Name: collabMCPName, Transport: "http", Builtin: true,
 			URL:            strings.TrimRight(agentAPIURL, "/") + collabMCPPath,
 			URLFromEnv:     "AHA2_AGENT_API_URL",
 			URLPath:        collabMCPPath,
@@ -654,7 +654,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 
 func channelMCPServer(agentAPIURL string) backend.MCPServer {
 	return backend.MCPServer{
-		Name: channelMCPName, Transport: "http",
+		Name: channelMCPName, Transport: "http", Builtin: true,
 		URL:            strings.TrimRight(agentAPIURL, "/") + channelMCPPath,
 		URLFromEnv:     "AHA2_AGENT_API_URL",
 		URLPath:        channelMCPPath,

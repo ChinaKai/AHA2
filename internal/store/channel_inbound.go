@@ -617,29 +617,32 @@ func (s *Store) OwnerWebTurnOnly(ctx context.Context, turn domain.Turn) (bool, e
 	return ownerWebTurnOnly(ctx, s.db, turn)
 }
 
+var ownerWebTurnInboxQuery = `
+		SELECT COALESCE(SUM(CASE WHEN batch_id=?3 THEN 1 ELSE 0 END),0),
+		       COALESCE(SUM(CASE WHEN source_kind='owner_message' AND source_agent_id='owner'
+		           AND json_valid(payload_json) AND json_extract(payload_json,'$.source')=?5
+		           AND json_type(payload_json,'$.channel_context') IS NULL
+		           AND json_type(payload_json,'$.channel_receipt_id') IS NULL
+		         THEN 0 ELSE 1 END),0)
+		FROM agent_inbox WHERE sequence IN (` + turnInboxScope + `)`
+
 func ownerWebTurnOnly(ctx context.Context, db attachmentQueryer, turn domain.Turn) (bool, error) {
 	if turn.InboxBatchID == "" {
 		return false, nil
 	}
 	var initial, other int
-	err := db.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(CASE WHEN batch_id=? THEN 1 ELSE 0 END),0),
-		       COALESCE(SUM(CASE WHEN source_kind='owner_message' AND source_agent_id='owner'
-		           AND json_valid(payload_json) AND json_extract(payload_json,'$.source')=?
-		           AND json_type(payload_json,'$.channel_context') IS NULL
-		           AND json_type(payload_json,'$.channel_receipt_id') IS NULL
-		         THEN 0 ELSE 1 END),0)
-		FROM agent_inbox WHERE task_id=? AND target_agent_id=?
-		  AND (batch_id=? OR (delivered_turn_id=? AND delivered_turn_id<>''))
-	`, turn.InboxBatchID, domain.OwnerWebMessageSource, turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID).Scan(&initial, &other)
+	err := db.QueryRowContext(ctx, ownerWebTurnInboxQuery,
+		turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID, domain.OwnerWebMessageSource).Scan(&initial, &other)
 	return err == nil && initial > 0 && other == 0, err
 }
+
+const channelContextForInboxBatchQuery = `SELECT payload_json FROM agent_inbox WHERE batch_id=? ORDER BY sequence`
 
 func (s *Store) ChannelContextForInboxBatch(ctx context.Context, batchID string) (map[string]any, error) {
 	if batchID == "" {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM agent_inbox WHERE batch_id=? ORDER BY sequence`, batchID)
+	rows, err := s.db.QueryContext(ctx, channelContextForInboxBatchQuery, batchID)
 	if err != nil {
 		return nil, err
 	}
