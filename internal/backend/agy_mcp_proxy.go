@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,8 +12,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/workspace"
@@ -22,8 +25,11 @@ import (
 // The returned URL and connection are used only during the current Turn.
 type MCPProxyExpose func(context.Context, string) (string, io.Closer, error)
 
+const agyMCPReadyTimeout = 3 * time.Second
+
 type agyMCPProxy struct {
-	routes    map[string]*httputil.ReverseProxy
+	routes    map[string]http.Handler
+	builtin   []*agyMCPReadiness
 	transport *http.Transport
 	server    *http.Server
 	done      chan struct{}
@@ -37,7 +43,7 @@ func newAgyMCPProxy() *agyMCPProxy {
 	// The upstream is fixed by registration. Do not let a process proxy
 	// configuration copy its Authorization header to a separate HTTP proxy.
 	transport.Proxy = nil
-	return &agyMCPProxy{routes: make(map[string]*httputil.ReverseProxy), transport: transport}
+	return &agyMCPProxy{routes: make(map[string]http.Handler), transport: transport}
 }
 
 func (proxy *agyMCPProxy) register(server MCPServer, environment map[string]string) (string, error) {
@@ -68,7 +74,7 @@ func (proxy *agyMCPProxy) register(server MCPServer, environment map[string]stri
 		return "", fmt.Errorf("agy ACP: MCP credentials require an HTTPS or loopback upstream for %s", server.Name)
 	}
 	path := "/mcp/" + rand.Text()
-	proxy.routes[path] = &httputil.ReverseProxy{
+	route := &httputil.ReverseProxy{
 		Transport: proxy.transport,
 		ErrorLog:  log.New(io.Discard, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
@@ -98,10 +104,133 @@ func (proxy *agyMCPProxy) register(server MCPServer, environment map[string]stri
 			for _, name := range []string{"Set-Cookie", "Authorization", "WWW-Authenticate", "Proxy-Authenticate"} {
 				response.Header.Del(name)
 			}
+			if observation, _ := response.Request.Context().Value(agyMCPObservationKey{}).(*agyMCPRequestBody); observation != nil {
+				observation.responseOK = response.StatusCode == http.StatusOK
+			}
 			return nil
 		},
 	}
+	proxy.routes[path] = route
+	if server.Builtin {
+		ready := &agyMCPReadiness{name: server.Name, done: make(chan struct{})}
+		proxy.builtin = append(proxy.builtin, ready)
+		proxy.routes[path] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ready.forward(route, w, r)
+		})
+	}
 	return path, nil
+}
+
+type agyMCPReadiness struct {
+	name    string
+	started atomic.Bool
+	done    chan struct{}
+	once    sync.Once
+}
+
+type agyMCPObservationKey struct{}
+
+type agyMCPRequestBody struct {
+	io.ReadCloser
+	readiness  *agyMCPReadiness
+	prefix     []byte
+	classified bool
+	toolsList  atomic.Bool
+	responseOK bool // only read and written by the proxy handler goroutine
+}
+
+func (body *agyMCPRequestBody) Read(p []byte) (int, error) {
+	n, err := body.ReadCloser.Read(p)
+	if !body.classified && n != 0 {
+		// Inspect only small discovery envelopes, as the transport reads them.
+		// Large tool calls and streamed bodies still pass through unchanged.
+		const limit = 4096
+		body.prefix = append(body.prefix, p[:min(n, limit-len(body.prefix))]...)
+		var rpc struct {
+			Version string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Method  string          `json:"method"`
+		}
+		if json.Unmarshal(body.prefix, &rpc) == nil {
+			if rpc.Version == "2.0" && rpc.Method == "tools/list" && len(rpc.ID) != 0 && string(rpc.ID) != "null" {
+				body.readiness.started.Store(true)
+				body.toolsList.Store(true)
+			}
+			body.classified = true
+		}
+		if body.classified || len(body.prefix) == limit {
+			body.prefix = nil
+			body.classified = true
+		}
+	}
+	return n, err
+}
+
+func (ready *agyMCPReadiness) forward(route http.Handler, w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-ready.done:
+		route.ServeHTTP(w, r)
+		return
+	default:
+	}
+	if r.Method != http.MethodPost || r.Body == nil {
+		route.ServeHTTP(w, r)
+		return
+	}
+	body := &agyMCPRequestBody{ReadCloser: r.Body, readiness: ready}
+	r = r.WithContext(context.WithValue(r.Context(), agyMCPObservationKey{}, body))
+	r.Body = body
+	route.ServeHTTP(w, r)
+	// ServeHTTP has forwarded the response body. Flush small JSON responses
+	// before unblocking ACP, while leaving regular streaming to ReverseProxy.
+	if body.responseOK && body.toolsList.Load() && http.NewResponseController(w).Flush() == nil {
+		ready.once.Do(func() { close(ready.done) })
+	}
+}
+
+func (proxy *agyMCPProxy) waitForTools(ctx context.Context, timeout time.Duration) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if proxy == nil || len(proxy.builtin) == 0 {
+		return nil
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for _, ready := range proxy.builtin {
+		select {
+		case <-ready.done:
+			continue
+		default:
+		}
+		select {
+		case <-ready.done:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-deadline.C:
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			var pending []string
+			for _, route := range proxy.builtin {
+				select {
+				case <-route.done:
+				default:
+					state := "not started"
+					if route.started.Load() {
+						state = "started, no successful response completed"
+					}
+					pending = append(pending, route.name+" ("+state+")")
+				}
+			}
+			if len(pending) != 0 {
+				slices.Sort(pending)
+				log.Printf("agy ACP: MCP tools/list readiness timed out after %s; starting prompt with pending built-ins: %s", timeout, strings.Join(pending, ", "))
+			}
+			return nil
+		}
+	}
+	return context.Cause(ctx)
 }
 
 func isAgyMCPConnectionHeader(name string) bool {

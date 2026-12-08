@@ -155,6 +155,181 @@ func TestAgyMCPProxyFailsClosedWithoutSecureRoute(t *testing.T) {
 	}
 }
 
+func TestAgyWaitsForBuiltinMCPDiscoveryAfterSessionLoad(t *testing.T) {
+	ctx := t.Context()
+	listCompleted := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var message agyWireMessage
+		if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+			t.Errorf("decode MCP request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch message.Method {
+		case "initialize":
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}`)
+		case "tools/list":
+			time.Sleep(180 * time.Millisecond)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+			close(listCompleted)
+		default:
+			t.Errorf("unexpected MCP method %s", message.Method)
+		}
+	}))
+	defer upstream.Close()
+
+	discovery := make(chan error, 1)
+	runner := &agyTestRunner{run: func(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+		var endpoint string
+		for line := range command.Input {
+			var request agyWireMessage
+			if err := json.Unmarshal([]byte(line), &request); err != nil {
+				return workspace.Result{}, err
+			}
+			result := map[string]any{}
+			switch request.Method {
+			case "initialize":
+				result = map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]bool{"loadSession": true}}
+			case "session/load":
+				var params struct {
+					MCPServers []agyHTTPMCP `json:"mcpServers"`
+				}
+				if json.Unmarshal(request.Params, &params) != nil || len(params.MCPServers) != 1 {
+					return workspace.Result{}, errors.New("expected one MCP registration")
+				}
+				endpoint = params.MCPServers[0].URL
+				result = map[string]any{"sessionId": "reloaded", "modes": map[string]any{"availableModes": []agyMode{{ID: "default"}}}}
+			case "session/set_mode":
+				go func(endpoint string) {
+					// The session has already loaded. agy's first HTTP
+					// callback can arrive after even set_mode returns.
+					time.Sleep(40 * time.Millisecond)
+					if err := agyTestMCPPost(ctx, endpoint, "initialize"); err != nil {
+						discovery <- err
+						return
+					}
+					time.Sleep(30 * time.Millisecond)
+					discovery <- agyTestMCPPost(ctx, endpoint, "tools/list")
+				}(endpoint)
+			case "session/prompt":
+				select {
+				case <-listCompleted:
+				default:
+					t.Error("prompt arrived before the builtin tools/list response completed")
+				}
+				// Keep the fake process alive until its HTTP client has read
+				// the response. A real Turn cannot finish before using its tools.
+				select {
+				case err := <-discovery:
+					if err != nil {
+						return workspace.Result{}, err
+					}
+				case <-time.After(2 * time.Second):
+					return workspace.Result{}, errors.New("MCP discovery did not return")
+				}
+				agyTestEncode(t, onLine, agyRPCMessage{Method: "session/update", Params: map[string]any{
+					"sessionId": "reloaded", "update": map[string]any{
+						"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "ready"},
+					},
+				}})
+				result = map[string]any{"stopReason": "end_turn"}
+			default:
+				t.Errorf("unexpected ACP method %s", request.Method)
+			}
+			agyTestEncode(t, onLine, agyRPCMessage{ID: request.ID, Result: result})
+		}
+		return workspace.Result{}, nil
+	}}
+	result, err := (Agy{Timeout: 5 * time.Second}).Execute(ctx, Request{
+		Runner: runner, WorkDir: "/task", Filesystem: "danger-full-access", Approval: "never",
+		ProviderSessionID: "reloaded",
+		MCPServers:        []MCPServer{{Name: "aha2-pet", Transport: "http", URL: upstream.URL, Builtin: true}},
+	}, nil)
+	if err != nil || result.Reply != "ready" {
+		t.Fatalf("ACP reply=%q, err=%v", result.Reply, err)
+	}
+}
+
+func TestAgyBuiltinMCPReadinessBound(t *testing.T) {
+	ctx := t.Context()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+	}))
+	defer upstream.Close()
+
+	registrations, proxy, err := agyMCPRegistrations(ctx, Request{MCPServers: []MCPServer{
+		{Name: "aha2-pet", Transport: "http", URL: upstream.URL, Builtin: true},
+		{Name: "aha2_channel", Transport: "http", URL: upstream.URL, Builtin: true},
+		{Name: "external", Transport: "http", URL: upstream.URL},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.close()
+	post := func(index int, method string) {
+		t.Helper()
+		if err := agyTestMCPPost(ctx, registrations[index].(*agyHTTPMCP).URL, method); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post(0, "tools/list")
+	post(1, "initialize")
+	t.Run("timeout with one builtin pending", func(t *testing.T) {
+		timeout := 40 * time.Millisecond
+		start := time.Now()
+		if err := proxy.waitForTools(ctx, timeout); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed < timeout || elapsed > time.Second {
+			t.Fatalf("pending builtin wait took %v, budget %v", elapsed, timeout)
+		}
+	})
+	t.Run("cancellation while waiting", func(t *testing.T) {
+		waitCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		cause := errors.New("the Turn was cancelled")
+		timer := time.AfterFunc(20*time.Millisecond, func() { cancel(cause) })
+		defer timer.Stop()
+		start := time.Now()
+		if err := proxy.waitForTools(waitCtx, 3*time.Second); !errors.Is(err, cause) {
+			t.Fatalf("wait returned %v, want cancellation cause", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("cancellation took %v", elapsed)
+		}
+	})
+	t.Run("already ready ignores external route", func(t *testing.T) {
+		post(1, "tools/list")
+		waitCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		if err := proxy.waitForTools(waitCtx, 3*time.Second); err != nil {
+			t.Fatalf("ready builtins delayed prompt: %v", err)
+		}
+	})
+}
+
+func agyTestMCPPost(ctx context.Context, endpoint, method string) error {
+	body := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"` + method + `"}`)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 2 * time.Second}).Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return errors.New("unexpected MCP HTTP status " + response.Status)
+	}
+	_, err = io.Copy(io.Discard, response.Body)
+	return err
+}
+
 func TestAgyMCPProxyClosesDuringACPCancel(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)

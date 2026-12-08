@@ -2457,11 +2457,19 @@ func (s *Service) SendAgentTaskChannelMessage(ctx context.Context, claims agenta
 }
 
 func (s *Service) AgentOwnerChannelOutreachAllowed(ctx context.Context, call app.AgentCallContext) bool {
-	if !s.application.AgentOwnerChannelOutreachAllowed(ctx, call) {
-		return false
+	_, outreach := s.AgentChannelToolsAllowed(ctx, call, false)
+	return outreach
+}
+
+// AgentChannelToolsAllowed evaluates both discovery gates with the already
+// authenticated Turn and a shared contact lookup.
+func (s *Service) AgentChannelToolsAllowed(ctx context.Context, call app.AgentCallContext, checkContacts bool) (contacts, outreach bool) {
+	outreach = s.application.AgentOwnerChannelOutreachAllowed(ctx, call)
+	if !checkContacts && !outreach {
+		return false, false
 	}
 	_, _, err := s.taskChannelContacts(ctx, call.Task.ID)
-	return err == nil
+	return checkContacts && err == nil, outreach && err == nil
 }
 
 func (s *Service) SendOwnerRequestedChannelMessage(ctx context.Context, claims agentapi.Claims, input OwnerChannelOutreachInput) (domain.ChannelDelivery, error) {

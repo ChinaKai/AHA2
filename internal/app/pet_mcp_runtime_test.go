@@ -63,6 +63,7 @@ func TestPetMCPRuntimeEndpoint(t *testing.T) {
 			}
 			want := tc.want
 			want.Name, want.Transport = "aha2-pet", "http"
+			want.Builtin = true
 			if !reflect.DeepEqual(pet, want) {
 				t.Fatalf("pet MCP = %#v, want %#v", pet, want)
 			}

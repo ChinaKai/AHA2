@@ -134,22 +134,12 @@ func restoreFeishuTopicOnMention(ctx context.Context, tx *sql.Tx, receipt domain
 	return err
 }
 
-func (s *Store) RevokeFeishuTopicWake(ctx context.Context, taskID, agentID, turnID, chatID, threadID, requestedReceipt, reason string, at time.Time) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// Resolve the instance and authorization from a receipt delivered to this
-	// Turn. Allow the host only while it still owns the unbound group.
-	// If no receipt was specified, prefer the latest one so a new @mention
-	// delivered to this Turn can serve as the basis for a fresh revocation.
-	var instanceID, receiptID string
-	err = tx.QueryRowContext(ctx, `
+// Resolve authorization from a delivered receipt, preferring the newest when
+// none was specified. An unbound group can only be revoked by its host.
+var feishuTopicWakeReceiptQuery = `
 		SELECT c.instance_id,r.id
 		FROM turns t
-		JOIN agent_inbox a ON a.task_id=t.task_id AND a.target_agent_id=t.agent_id
-		    AND (a.delivered_turn_id=t.id OR (t.inbox_batch_id<>'' AND a.batch_id=t.inbox_batch_id))
+		CROSS JOIN agent_inbox a ON a.sequence IN (` + turnInboxSequences("t.task_id", "t.agent_id", "t.inbox_batch_id", "t.id") + `)
 		JOIN channel_inbox_dedup r ON r.id=json_extract(a.payload_json,'$.channel_receipt_id')
 		JOIN channel_conversations c ON c.id=r.conversation_id AND c.instance_id=r.instance_id AND c.status='active'
 		JOIN channel_endpoints e ON e.id=c.endpoint_id AND e.kind='group_digital_human' AND e.enabled=1
@@ -169,8 +159,17 @@ func (s *Store) RevokeFeishuTopicWake(ctx context.Context, taskID, agentID, turn
 		            AND bound.endpoint_id=c.endpoint_id AND bound.external_chat_id=c.external_chat_id
 		      ))
 		  )
-		ORDER BY a.sequence DESC LIMIT 1
-	`, turnID, taskID, agentID, requestedReceipt, requestedReceipt, chatID, threadID).Scan(&instanceID, &receiptID)
+		ORDER BY a.sequence DESC LIMIT 1`
+
+func (s *Store) RevokeFeishuTopicWake(ctx context.Context, taskID, agentID, turnID, chatID, threadID, requestedReceipt, reason string, at time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var instanceID, receiptID string
+	err = tx.QueryRowContext(ctx, feishuTopicWakeReceiptQuery,
+		turnID, taskID, agentID, requestedReceipt, requestedReceipt, chatID, threadID).Scan(&instanceID, &receiptID)
 	if err != nil {
 		return err
 	}

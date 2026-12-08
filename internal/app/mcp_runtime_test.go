@@ -226,6 +226,9 @@ func TestAgyDefaultMCPNamespacesHaveNoAmbiguousPrefixes(t *testing.T) {
 	servers, _ := service.mcpRuntimeForTurn(ctx, task, "main", "http://127.0.0.1:8766", "")
 	names := make([]string, 0, len(servers))
 	for _, server := range servers {
+		if !server.Builtin {
+			t.Errorf("AHA2 server %s is missing the builtin marker", server.Name)
+		}
 		names = append(names, strings.ReplaceAll(server.Name, "-", "_"))
 	}
 	slices.Sort(names)
