@@ -23,13 +23,14 @@
   #define OutputDir "..\..\dist\installer"
 #endif
 #define AppName "AHA2"
+#define AHA2AppId "{D23028A1-597D-4D7B-BB12-E29A58AC53A8}"
 #define ListenAddress "127.0.0.1:8766"
 
 [Setup]
 ; The Windows package ships a single per-user installer. It never requests
 ; elevation: the program goes under the current user's LocalAppData and the
 ; login task runs with that same user's limited token.
-AppId={{D23028A1-597D-4D7B-BB12-E29A58AC53A8}
+AppId={{#AHA2AppId}
 AppName={#AppName}
 AppVersion={#MyAppVersion}
 AppPublisher=AHA2
@@ -65,8 +66,9 @@ Source: "..\..\third_party\yaml-v3\NOTICE"; DestDir: "{app}\licenses"; DestName:
 Source: "..\..\third_party\xray-core\LICENSE"; DestDir: "{app}\licenses"; DestName: "Xray-core-MPL-2.0.txt"; Flags: ignoreversion
 Source: "..\..\third_party\xray-core\README.AHA2.md"; DestDir: "{app}\licenses"; DestName: "Xray-core-SOURCE.txt"; Flags: ignoreversion
 #ifdef SourceFeishuPlugin
-Source: "{#SourceFeishuPlugin}"; DestDir: "{code:SelectedDataDir}\plugins\channels\feishu"; DestName: "aha2-channel-feishu.exe"; Flags: ignoreversion
-Source: "{#SourceFeishuManifest}"; DestDir: "{code:SelectedDataDir}\plugins\channels\feishu"; DestName: "plugin.json"; Flags: ignoreversion
+; The data directory and its plugin are shared across installation paths.
+Source: "{#SourceFeishuPlugin}"; DestDir: "{code:SelectedDataDir}\plugins\channels\feishu"; DestName: "aha2-channel-feishu.exe"; Flags: ignoreversion uninsneveruninstall
+Source: "{#SourceFeishuManifest}"; DestDir: "{code:SelectedDataDir}\plugins\channels\feishu"; DestName: "plugin.json"; Flags: ignoreversion uninsneveruninstall
 #endif
 
 [InstallDelete]
@@ -109,6 +111,7 @@ Filename: "{code:LocalManagementURL}"; Description: "打开 AHA2 管理页面"; 
 [Code]
 const
   AHA2UserTaskName = 'AHA2 User';
+  AHA2UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AHA2AppId}_is1';
 
 var
   DataDirPage: TInputDirWizardPage;
@@ -436,12 +439,60 @@ begin
   end;
 end;
 
-procedure RemoveAHA2UserTask();
+function RunAppScopedPowerShell(const Script: String): Integer;
+var
+  AppPath, PathChars, ScopeScript: String;
+  Index, ResultCode: Integer;
 begin
-  if UserTaskExists() then
+  AppPath := ExpandConstant('{app}');
+  { Pass path characters as data so quotes in a directory name cannot affect
+    either Windows command-line parsing or the PowerShell script. }
+  PathChars := '';
+  for Index := 1 to Length(AppPath) do
   begin
-    StopAHA2UserTask();
-    RunScheduledTask('/Delete /F /TN "' + AHA2UserTaskName + '"');
+    if Index > 1 then
+      PathChars := PathChars + ',';
+    PathChars := PathChars + IntToStr(Ord(AppPath[Index]));
+  end;
+  ScopeScript := '$ErrorActionPreference=''Stop'';' +
+    'function Get-NormalizedPath([string]$path){' +
+      'if($path -notmatch ''^(?:[a-z]:[\\/]|[\\/]{2})''){return ''''};' +
+      'try{return [IO.Path]::GetFullPath($path).TrimEnd([char]92)}catch{return ''''}};' +
+    '$app=Get-NormalizedPath (-join [char[]](' + PathChars + '));if(!$app){exit 1};' +
+    '$prefix=$app+[char]92;' +
+    'function Test-AppPath([string]$path){' +
+      'return (Get-NormalizedPath $path).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)};';
+  Result := -1;
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -Command "' + ScopeScript + Script + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := ResultCode;
+end;
+
+procedure RemoveAHA2UserTask();
+var
+  ResultCode: Integer;
+begin
+  ResultCode := RunAppScopedPowerShell(
+    '$task=Get-ScheduledTask -TaskName ''' + AHA2UserTaskName + ''' -TaskPath ''\'' -ErrorAction SilentlyContinue;' +
+    'if(!$task){exit 3};' +
+    'if(@($task.Actions).Count -ne 1){exit 4};' +
+    '$action=$task.Actions[0];$exe=([string]$action.Execute).Trim([char]34);' +
+    'if(!(Test-AppPath $exe) -or [IO.Path]::GetFileName($exe) -ine ''aha2-tray.exe''){exit 4};' +
+    '$arguments=[string]$action.Arguments;' +
+    '$switches=[regex]::Matches($arguments,''(?i)(?:^|\s)--server(?=\s|=|$)'');' +
+    'if($switches.Count -gt 0){' +
+      '$server=[regex]::Matches($arguments,''(?i)(?:^|\s)--server\s+\x22([^\x22]+)\x22(?=\s|$)'');' +
+      'if($switches.Count -ne 1 -or $server.Count -ne 1 -or !(Test-AppPath $server[0].Groups[1].Value)){exit 4}};' +
+    'Disable-ScheduledTask -InputObject $task | Out-Null;' +
+    'Stop-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue;' +
+    'Unregister-ScheduledTask -InputObject $task -Confirm:$false;exit 0');
+  case ResultCode of
+    0: Log('Removed the AHA2 login task for this installation.');
+    3: Log('No accessible root AHA2 login task was found.');
+    4: Log('Skipped the AHA2 login task because its action does not resolve to this installation.');
+  else
+    Log('Could not remove the AHA2 login task, PowerShell exit code ' + IntToStr(ResultCode) + '.');
   end;
 end;
 
@@ -492,6 +543,23 @@ begin
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+procedure StopUninstallUserProcesses();
+var
+  ResultCode: Integer;
+begin
+  { Upgrade stops the full runtime tree. Uninstall can only stop processes
+    whose executables are known to live under this installation. }
+  ResultCode := RunAppScopedPowerShell(
+    '$filter=''Name={0}aha2.exe{0} OR Name={0}aha2-tray.exe{0} OR Name={0}node.exe{0}'' -f [char]34;' +
+    '$items=Get-CimInstance -ClassName Win32_Process -Filter $filter;' +
+    'foreach($item in $items){' +
+      'if(!(Test-AppPath $item.ExecutablePath)){continue};' +
+      'if($item.Name -ieq ''node.exe'' -and (Get-NormalizedPath $item.ExecutablePath) -ine ($prefix+''node\node.exe'')){continue};' +
+      'Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue};exit 0');
+  if ResultCode <> 0 then
+    Log('Could not inspect this installation''s processes, PowerShell exit code ' + IntToStr(ResultCode) + '.');
 end;
 
 function StartInstalledUserProcess(): Boolean;
@@ -579,11 +647,34 @@ begin
   end;
 end;
 
+function InitializeUninstall(): Boolean;
+var
+  RegisteredApp: String;
+begin
+  { Inno's uninstall log deletes the AppId's shared registry key and Start
+    menu entries. Older appended logs can also delete shared Feishu files.
+    Abort before log replay when the entry belongs to a different directory. }
+  Result := not RegKeyExists(HKCU, AHA2UninstallKey);
+  if not Result then
+  begin
+    if RegQueryStringValue(HKCU, AHA2UninstallKey, 'Inno Setup: App Path', RegisteredApp) and
+      (RegisteredApp <> '') then
+      Result := CompareText(AddBackslash(ExpandFileName(RegisteredApp)),
+        AddBackslash(ExpandFileName(ExpandConstant('{app}')))) = 0;
+  end;
+  if not Result then
+  begin
+    Log('Skipped uninstall because the shared AHA2 uninstall entry cannot be attributed to this directory.');
+    SuppressibleMsgBox('当前目录与 Windows 中登记的 AHA2 安装目录不一致。已停止卸载，以保留现有安装的注册表项、快捷方式和共享文件。',
+      mbError, MB_OK, IDOK);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    StopInstalledUserProcesses();
     RemoveAHA2UserTask();
+    StopUninstallUserProcesses();
   end;
 end;

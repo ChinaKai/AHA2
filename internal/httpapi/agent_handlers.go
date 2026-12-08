@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -274,9 +275,8 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 	}
 	// adb forward --remove-all and --remove act on the host-wide listener table,
 	// not on the selected device: --remove-all deletes every device's forwards
-	// on this adb server, and --remove matches only the local name. Keep the
-	// read-only and add forms, but refuse the host-wide delete and only allow
-	// removing a local name this binding previously created through this path.
+	// on this adb server, and --remove matches only the local name. Require
+	// ownership to remove a listener and allow adds to create new listeners.
 	forwardAction := adbForwardInvalid
 	forwardLocal := ""
 	forwardScope := adbForwardScope(task.ID, group.ID, target)
@@ -288,18 +288,6 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 		}
 		if action == adbForwardRemoveAll {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "adb_forward_remove_all_not_allowed", "message": "forward --remove-all 会清除同一 ADB server 上所有设备的转发，禁止使用"})
-			return
-		}
-		// Serialize forward mutations from authorization through the registry
-		// update: a concurrent add can rebind (and invalidate) the same local
-		// name, so a remove that passed the ownership check must not execute
-		// after such an add interleaves.
-		if action == adbForwardAdd || action == adbForwardRemove {
-			s.adbForwardMu.Lock()
-			defer s.adbForwardMu.Unlock()
-		}
-		if action == adbForwardRemove && !s.adbForwards.allows(forwardScope, local) {
-			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "adb_forward_remove_not_allowed", "message": "只能删除本 Task 通过该硬件资源创建的转发端口"})
 			return
 		}
 		forwardAction, forwardLocal = action, local
@@ -337,6 +325,31 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "adb_timeout_invalid", "message": "ADB 超时时间必须在 1 到 120 秒之间"})
 		return
 	}
+	if forwardAction == adbForwardAdd || forwardAction == adbForwardRemove {
+		// Keep the ownership check and the registry update in the same critical
+		// section as the adb call, including dynamic port allocation.
+		s.adbForwardMu.Lock()
+		defer s.adbForwardMu.Unlock()
+	}
+	args := payload.Args
+	switch forwardAction {
+	case adbForwardAdd:
+		if s.adbForwards.ownedByAnother(forwardScope, forwardLocal) {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "adb_command_not_allowed", "message": "该 ADB 本地转发端口已由其他硬件绑定登记，请选择其他端口"})
+			return
+		}
+		// The ADB server may already have a listener created outside AHA.
+		// Require --no-rebind on every add. To update its own listener, a
+		// binding removes it first, then creates the new forwarding rule.
+		if len(command.arguments) == 2 {
+			args = slices.Insert(args, len(args)-len(command.arguments), "--no-rebind")
+		}
+	case adbForwardRemove:
+		if !s.adbForwards.allows(forwardScope, forwardLocal) {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "adb_forward_remove_not_allowed", "message": "只能删除本 Task 通过该硬件资源创建的转发端口"})
+			return
+		}
+	}
 	// The target comes only from this Task's bound resource: USB direct runs
 	// on that serial without connect/mDNS, network direct connects exactly
 	// its host:port without mDNS, wireless debugging keeps its mDNS path.
@@ -346,11 +359,11 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 	startedAt := time.Now()
 	switch {
 	case group.Network.ADBUSB():
-		result, err = s.executeADBUSB(request.Context(), group.Network.ADBSerial, payload.Args, input, timeout)
+		result, err = s.executeADBUSB(request.Context(), group.Network.ADBSerial, args, input, timeout)
 	case group.Network.ADBTCP():
-		result, err = s.executeADBTCP(request.Context(), net.JoinHostPort(group.Network.Host, strconv.Itoa(group.Network.Port)), payload.Args, input, timeout)
+		result, err = s.executeADBTCP(request.Context(), net.JoinHostPort(group.Network.Host, strconv.Itoa(group.Network.Port)), args, input, timeout)
 	default:
-		result, err = s.executeADB(request.Context(), net.JoinHostPort(group.Network.Host, strconv.Itoa(group.Network.Port)), payload.Args, input, timeout)
+		result, err = s.executeADB(request.Context(), net.JoinHostPort(group.Network.Host, strconv.Itoa(group.Network.Port)), args, input, timeout)
 	}
 	if err != nil {
 		code := http.StatusConflict
@@ -372,11 +385,8 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 		return
 	}
 	// A forward only enters or leaves the registry when adb reported success:
-	// a failed add created nothing to remove, and a failed remove leaves the
-	// record in place (fail closed). A successful add also invalidates the same
-	// local name under every other binding, because adb may have rebound that
-	// listener to this transport. tcp:0 is stored under the port adb picked,
-	// because the literal tcp:0 cannot be removed later.
+	// a failed add creates no ownership, and a failed remove keeps its record.
+	// tcp:0 is stored under the port adb picked.
 	if result.ExitCode == 0 {
 		switch forwardAction {
 		case adbForwardAdd:
