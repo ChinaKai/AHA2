@@ -7,7 +7,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -494,7 +496,7 @@ func (m *Manager) writeSkillPackageLocked(target string, files []SkillPackageFil
 	if _, statErr := os.Lstat(target); statErr == nil {
 		backup = stage + "-old"
 		if err := os.Rename(target, backup); err != nil {
-			return fmt.Errorf("move existing skill package aside: %w", err)
+			return skillPackageRenameError("move existing skill package aside", err, runtime.GOOS)
 		}
 	} else if !os.IsNotExist(statErr) {
 		return statErr
@@ -503,12 +505,27 @@ func (m *Manager) writeSkillPackageLocked(target string, files []SkillPackageFil
 		if backup != "" {
 			_ = os.Rename(backup, target)
 		}
-		return fmt.Errorf("install skill package: %w", err)
+		return skillPackageRenameError("install staged skill package", err, runtime.GOOS)
 	}
 	if backup != "" {
 		_ = os.RemoveAll(backup)
 	}
 	return nil
+}
+
+func skillPackageRenameError(operation string, err error, goos string) error {
+	// Win32 error numbers overlap with unrelated Unix errno values.
+	const (
+		windowsAccessDenied     = syscall.Errno(5)
+		windowsSharingViolation = syscall.Errno(32)
+		windowsLockViolation    = syscall.Errno(33)
+	)
+	windowsBlocked := goos == "windows" && (errors.Is(err, windowsAccessDenied) ||
+		errors.Is(err, windowsSharingViolation) || errors.Is(err, windowsLockViolation))
+	if windowsBlocked || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EBUSY) {
+		return fmt.Errorf("%s: 目标 Skill 目录可能被终端当前工作目录（cwd）或程序打开的文件句柄占用。请先让终端切出该目录及其子目录，或关闭占用目录的程序，再重试。文件系统错误: %w", operation, err)
+	}
+	return fmt.Errorf("%s: %w", operation, err)
 }
 
 func skillResultFromPackage(skill SkillPackage) SkillWriteResult {

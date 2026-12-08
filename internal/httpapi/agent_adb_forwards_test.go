@@ -3,9 +3,9 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,9 +53,10 @@ func TestClassifyADBForward(t *testing.T) {
 }
 
 type adbExecOutcome struct {
-	allowed bool
-	code    string
-	message string
+	allowed  bool
+	code     string
+	message  string
+	exitCode int
 }
 
 // callAgentADBExec issues one hardware_adb_exec request over HTTP or MCP and
@@ -75,22 +76,24 @@ func callAgentADBExec(t *testing.T, serverURL, token string, group domain.Hardwa
 			return adbExecOutcome{code: code, message: message}
 		}
 		var payload struct {
-			OK bool `json:"ok"`
+			OK       bool `json:"ok"`
+			ExitCode int  `json:"exit_code"`
 		}
 		if err := json.Unmarshal([]byte(result.Text), &payload); err != nil {
 			t.Fatalf("MCP result is not JSON: %v text=%q", err, result.Text)
 		}
-		return adbExecOutcome{allowed: payload.OK}
+		return adbExecOutcome{allowed: payload.OK, exitCode: payload.ExitCode}
 	}
 	response := agentRequest(t, serverURL+"/api/v1/agent/hardware/"+group.ID+"/adb/exec", http.MethodPost, token, map[string]any{"args": args})
 	var payload struct {
-		OK      bool   `json:"ok"`
-		Error   string `json:"error"`
-		Message string `json:"message"`
+		OK       bool   `json:"ok"`
+		Error    string `json:"error"`
+		Message  string `json:"message"`
+		ExitCode int    `json:"exit_code"`
 	}
 	decodeResponse(t, response, &payload)
 	if response.StatusCode == http.StatusOK && payload.OK {
-		return adbExecOutcome{allowed: true}
+		return adbExecOutcome{allowed: true, exitCode: payload.ExitCode}
 	}
 	return adbExecOutcome{code: payload.Error, message: payload.Message}
 }
@@ -138,8 +141,8 @@ func TestAgentADBForwardDeletePolicy(t *testing.T) {
 	var executions atomic.Int32
 	results := map[string]hardware.ADBExecResult{
 		// adb prints the port it picked for tcp:0; only that port can be removed.
-		"forward tcp:0 tcp:8080":     {Stdout: []byte("41234\r\n")},
-		"forward tcp:22003 tcp:8080": {ExitCode: 1, Stderr: []byte("error: cannot bind listener")},
+		"forward --no-rebind tcp:0 tcp:8080":     {Stdout: []byte("41234\r\n")},
+		"forward --no-rebind tcp:22003 tcp:8080": {ExitCode: 1, Stderr: []byte("error: cannot bind listener")},
 	}
 	executor := func(_ context.Context, _ string, args []string, _ []byte, _ time.Duration) (hardware.ADBExecResult, error) {
 		executions.Add(1)
@@ -290,82 +293,116 @@ func TestADBForwardScopeSeparatesTaskGroupAndTarget(t *testing.T) {
 	}
 }
 
-// TestADBForwardRegistryAddTransfersOwnership covers the rebind rule at the
-// registry boundary: one host-wide listener table keyed by local name, so a
-// successful add by another scope must take that local name away. The
-// unrelated local name proves the transfer is not a wholesale clear.
-func TestADBForwardRegistryAddTransfersOwnership(t *testing.T) {
+// An allocated dynamic port can reuse a stale registry entry after the old
+// listener disappeared outside AHA. Only the new owner may remove it.
+func TestADBForwardRegistryDynamicAllocationReplacesStaleOwner(t *testing.T) {
 	registry := newADBForwardRegistry()
 	scopeA := adbForwardScope("task-a", "usb", "SERIAL-A")
 	scopeB := adbForwardScope("task-b", "usb", "SERIAL-B")
 
 	registry.add(scopeA, "tcp:8080")
 	registry.add(scopeA, "tcp:8081")
-	registry.add(scopeB, "tcp:8080")
+	picked := registeredADBForwardLocal("tcp:0", hardware.ADBExecResult{Stdout: []byte("8080")})
+	registry.add(scopeB, picked)
 
-	if registry.allows(scopeA, "tcp:8080") {
-		t.Fatal("the previous owner can still remove a local name that was rebound")
-	}
-	if !registry.allows(scopeB, "tcp:8080") {
-		t.Fatal("the binding that just added the local name cannot remove it")
+	if registry.allows(scopeA, "tcp:8080") || !registry.allows(scopeB, "tcp:8080") {
+		t.Fatal("the allocated port must belong only to the new binding")
 	}
 	if !registry.allows(scopeA, "tcp:8081") {
-		t.Fatal("an unrelated local name was dropped by another scope's add")
-	}
-
-	registry.remove(scopeB, "tcp:8080")
-	if registry.allows(scopeB, "tcp:8080") {
-		t.Fatal("a successful remove left its own record in place")
+		t.Fatal("the previous binding lost an unrelated port")
 	}
 }
 
-// TestAgentADBForwardRebindInvalidatesPreviousOwner is the S2 regression: Task
-// A records tcp:22100, Task B plain-adds the same local name (AOSP rebinds the
-// listener to B), and A's later remove must not reach adb. Both transports are
-// exercised because they share agentADBExec but have separate error mapping.
-func TestAgentADBForwardRebindInvalidatesPreviousOwner(t *testing.T) {
+func TestAgentADBForwardTaskIsolation(t *testing.T) {
 	h := newCoreMCPHarness(t)
+	group := adbForwardTestUSBGroup("usb", "SHARED-SERIAL")
+	_, tokenA := newADBForwardTestTask(t, h, []domain.HardwareGroup{group}, "batch-forward-isolation-a")
+	_, tokenB := newADBForwardTestTask(t, h, []domain.HardwareGroup{group}, "batch-forward-isolation-b")
 	var executions atomic.Int32
 	server := newADBForwardTestServer(t, h, &executions, nil)
 
-	// Same group ID, connection and target; only the Task differs, which is
-	// exactly the cross-Task collision from the review.
-	_, tokenA := newADBForwardTestTask(t, h, []domain.HardwareGroup{adbForwardTestUSBGroup("usb", "SHARED-SERIAL")}, "batch-forward-rebind-a")
-	_, tokenB := newADBForwardTestTask(t, h, []domain.HardwareGroup{adbForwardTestUSBGroup("usb", "SHARED-SERIAL")}, "batch-forward-rebind-b")
-	groupA, groupB := adbForwardTestUSBGroup("usb", "SHARED-SERIAL"), adbForwardTestUSBGroup("usb", "SHARED-SERIAL")
-
+	expectAgentADBExec(t, server.URL, tokenA, group, []string{"forward", "tcp:8080", "tcp:9000"}, false, &executions, true, "")
 	for _, mcp := range []bool{false, true} {
-		name, basePort := "http", 22100
+		expectAgentADBExec(t, server.URL, tokenB, group, []string{"forward", "--remove", "tcp:8080"}, mcp, &executions, false, "adb_forward_remove_not_allowed")
+	}
+	expectAgentADBExec(t, server.URL, tokenA, group, []string{"forward", "--remove", "tcp:8080"}, true, &executions, true, "")
+}
+
+func TestAgentADBForwardPreventsCrossDeviceRebind(t *testing.T) {
+	for _, mcp := range []bool{false, true} {
+		name := "http"
 		if mcp {
-			name, basePort = "mcp", 22110
+			name = "mcp"
 		}
 		t.Run(name, func(t *testing.T) {
-			local := fmt.Sprintf("tcp:%d", basePort)
-			other := fmt.Sprintf("tcp:%d", basePort+1)
-			// A creates the listener plus an unrelated one of its own.
-			expectAgentADBExec(t, server.URL, tokenA, groupA, []string{"forward", local, "tcp:9000"}, mcp, &executions, true, "")
-			expectAgentADBExec(t, server.URL, tokenA, groupA, []string{"forward", other, "tcp:9001"}, mcp, &executions, true, "")
-			// B plain-adds the same local name. adb reports success after
-			// rebinding the existing listener to B's transport.
-			expectAgentADBExec(t, server.URL, tokenB, groupB, []string{"forward", local, "tcp:9000"}, mcp, &executions, true, "")
-			// A's record is stale: allowing this remove would delete B's
-			// listener, so it must be refused before the executor runs.
-			expectAgentADBExec(t, server.URL, tokenA, groupA, []string{"forward", "--remove", local}, mcp, &executions, false, "adb_forward_remove_not_allowed")
-			// B owns the rebound listener and can still clean it up.
-			expectAgentADBExec(t, server.URL, tokenB, groupB, []string{"forward", "--remove", local}, mcp, &executions, true, "")
-			// Invalidation is per local name: A's other listener is untouched.
-			expectAgentADBExec(t, server.URL, tokenA, groupA, []string{"forward", "--remove", other}, mcp, &executions, true, "")
+			h := newCoreMCPHarness(t)
+			groupA, groupB := adbForwardTestUSBGroup("usb", "SERIAL-A"), adbForwardTestUSBGroup("usb", "SERIAL-B")
+			_, tokenA := newADBForwardTestTask(t, h, []domain.HardwareGroup{groupA}, "batch-forward-add-a")
+			_, tokenB := newADBForwardTestTask(t, h, []domain.HardwareGroup{groupB}, "batch-forward-add-b")
+			var executions atomic.Int32
+			argv := make(chan []string, 8)
+			var bound bool // Accessed by the serialized forward executor.
+			executor := func(_ context.Context, _ string, args []string, _ []byte, _ time.Duration) (hardware.ADBExecResult, error) {
+				executions.Add(1)
+				argv <- slices.Clone(args)
+				switch {
+				case slices.Contains(args, "--remove"):
+					bound = false
+				case slices.Contains(args, "forward"):
+					if bound && slices.Contains(args, "--no-rebind") {
+						return hardware.ADBExecResult{ExitCode: 1, Stderr: []byte("cannot rebind")}, nil
+					}
+					bound = true
+				}
+				return hardware.ADBExecResult{}, nil
+			}
+			server := httptest.NewServer(New(Config{
+				Store: h.database, App: h.service, AgentCapabilities: h.caps, ExecuteADBUSB: executor,
+			}).Handler())
+			t.Cleanup(server.Close)
+
+			run := func(args, wantArgs []string, wantExitCode int) {
+				t.Helper()
+				outcome := callAgentADBExec(t, server.URL, tokenA, groupA, args, mcp)
+				if !outcome.allowed || outcome.exitCode != wantExitCode {
+					t.Fatalf("args=%q outcome=%+v, want exit %d", args, outcome, wantExitCode)
+				}
+				select {
+				case got := <-argv:
+					if !slices.Equal(got, wantArgs) {
+						t.Fatalf("executor args=%q, want %q", got, wantArgs)
+					}
+				default:
+					t.Fatal("executor was never called")
+				}
+			}
+			run([]string{"--exit-on-write-error", "wait-for-device", "forward", "tcp:8080", "tcp:9000"},
+				[]string{"--exit-on-write-error", "wait-for-device", "forward", "--no-rebind", "tcp:8080", "tcp:9000"}, 0)
+			for _, args := range [][]string{
+				{"forward", "tcp:8080", "tcp:9001"},
+				{"forward", "--no-rebind", "tcp:8080", "tcp:9001"},
+			} {
+				expectAgentADBExec(t, server.URL, tokenB, groupB, args, mcp, &executions, false, "adb_command_not_allowed")
+			}
+			expectAgentADBExec(t, server.URL, tokenB, groupB, []string{"forward", "--remove", "tcp:8080"}, mcp, &executions, false, "adb_forward_remove_not_allowed")
+
+			// Updating one's own listener requires removing it before adding it again.
+			run([]string{"forward", "tcp:8080", "tcp:9001"}, []string{"forward", "--no-rebind", "tcp:8080", "tcp:9001"}, 1)
+			remove := []string{"forward", "--remove", "tcp:8080"}
+			run(remove, remove, 0)
+			explicit := []string{"forward", "--no-rebind", "tcp:8080", "tcp:9001"}
+			run(explicit, explicit, 0)
+			reverse := []string{"reverse", "tcp:8080", "tcp:9001"}
+			run(reverse, reverse, 0)
+			run(remove, remove, 0)
 		})
 	}
 }
 
 // TestAgentADBForwardMutationsAreSerialized closes the authorize-then-execute
 // race: A's remove passes the ownership check and enters the executor, then B
-// plain-adds the same local name. Without serialization B's add would rebind
-// and invalidate A's record while A's already-authorized remove was still in
-// flight, so the remove would delete B's listener. The blocking executor makes
-// that interleaving observable: B's add must not reach the executor until A's
-// remove has returned.
+// adds the same local name. B waits for A's remove and registry update, then
+// can add the now-free port. The blocking executor makes that ordering observable.
 func TestAgentADBForwardMutationsAreSerialized(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	_, tokenA := newADBForwardTestTask(t, h, []domain.HardwareGroup{adbForwardTestUSBGroup("usb", "SERIAL-A")}, "batch-forward-serialized-a")
@@ -421,20 +458,20 @@ func TestAgentADBForwardMutationsAreSerialized(t *testing.T) {
 	select {
 	case interleaved := <-calls:
 		close(releaseRemove)
-		t.Fatalf("the rebinding add ran while the authorized remove was still in flight: %v", interleaved)
+		t.Fatalf("the competing add ran while the authorized remove was still in flight: %v", interleaved)
 	case <-time.After(500 * time.Millisecond):
 	}
 	close(releaseRemove)
 	select {
 	case <-calls: // B's add, now serialized after A's remove
 	case <-time.After(5 * time.Second):
-		t.Fatal("the rebinding add never reached the executor after the remove finished")
+		t.Fatal("the competing add never reached the executor after the remove finished")
 	}
 	if outcome := <-removeDone; !outcome.allowed {
 		t.Fatalf("the owning remove was refused: %+v", outcome)
 	}
 	if outcome := <-addDone; !outcome.allowed {
-		t.Fatalf("the rebinding add was refused: %+v", outcome)
+		t.Fatalf("the competing add was refused: %+v", outcome)
 	}
 
 	// B owns the name after the serialized sequence; A's record is gone.
@@ -442,7 +479,7 @@ func TestAgentADBForwardMutationsAreSerialized(t *testing.T) {
 		t.Fatalf("stale owner remove outcome=%+v, want adb_forward_remove_not_allowed", outcome)
 	}
 	if outcome := callAgentADBExec(t, server.URL, tokenB, groupB, []string{"forward", "--remove", local}, false); !outcome.allowed {
-		t.Fatalf("rebinding owner remove was refused: %+v", outcome)
+		t.Fatalf("new owner remove was refused: %+v", outcome)
 	}
 }
 

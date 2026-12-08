@@ -6,8 +6,41 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestSkillPackageRenameError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		goos string
+		err  error
+		hint bool
+	}{
+		{"permission", "linux", os.ErrPermission, true},
+		{"busy", "linux", syscall.EBUSY, true},
+		{"windows_access_denied", "windows", syscall.Errno(5), true},
+		{"windows_sharing_violation", "windows", syscall.Errno(32), true},
+		{"windows_lock_violation", "windows", syscall.Errno(33), true},
+		{"unix_errno_overlap", "linux", syscall.Errno(32), false},
+		{"missing", "linux", os.ErrNotExist, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := &os.LinkError{Op: "rename", Old: "source", New: "destination", Err: tc.err}
+			for _, operation := range []string{"move existing skill package aside", "install staged skill package"} {
+				err := skillPackageRenameError(operation, original, tc.goos)
+				if !errors.Is(err, original) || !errors.Is(err, tc.err) || !strings.Contains(err.Error(), operation) {
+					t.Fatalf("%v lost the operation or original error %v", err, original)
+				}
+				for _, phrase := range []string{"当前工作目录（cwd）", "文件句柄", "切出该目录", "关闭占用目录的程序", "再重试"} {
+					if strings.Contains(err.Error(), phrase) != tc.hint {
+						t.Errorf("%v: contains %q, want %v", err, phrase, tc.hint)
+					}
+				}
+			}
+		})
+	}
+}
 
 func newSkillWriteVault(t *testing.T) (Config, *Manager) {
 	t.Helper()

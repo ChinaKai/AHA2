@@ -127,10 +127,10 @@ if ($postInstall -lt 0 -or $startTask -le $postInstall -or $health -le $startTas
     throw "Installer transition must start the tray task, verify health, and then commit."
 }
 $uninstall = $installer.IndexOf("if CurUninstallStep = usUninstall then")
-$uninstallProcesses = $installer.IndexOf("StopInstalledUserProcesses();", $uninstall)
-$uninstallTask = $installer.IndexOf("RemoveAHA2UserTask();", $uninstallProcesses)
-if ($uninstall -lt 0 -or $uninstallProcesses -le $uninstall -or $uninstallTask -le $uninstallProcesses) {
-    throw "Uninstall must kill the complete runtime tree before removing the unique task."
+$uninstallTask = $installer.IndexOf("RemoveAHA2UserTask();", $uninstall)
+$uninstallProcesses = $installer.IndexOf("StopUninstallUserProcesses();", $uninstallTask)
+if ($uninstall -lt 0 -or $uninstallTask -le $uninstall -or $uninstallProcesses -le $uninstallTask) {
+    throw "Uninstall must remove this installation's login task before stopping its processes."
 }
 
 $taskScriptPath = Join-Path $repo "installer\windows\Register-AHA2UserTask.ps1"

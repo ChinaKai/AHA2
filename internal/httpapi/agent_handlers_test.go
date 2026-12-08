@@ -276,8 +276,6 @@ func TestAgentADBExecParsesCommandBeforeApplyingPolicy(t *testing.T) {
 			{"shell_arguments_are_not_commands", []string{"shell", "echo", "tcpip", "-s"}, true},
 			{"shell_raw_argument_is_not_command", []string{"shell", "echo", "raw", "host:devices"}, true},
 			{"forward_list_remains_available", []string{"forward", "--list"}, true},
-			{"forward_add_remains_available", []string{"forward", "tcp:22001", "tcp:8080"}, true},
-			{"forward_add_no_rebind_remains_available", []string{"forward", "--no-rebind", "tcp:22002", "tcp:8080"}, true},
 			{"reverse_list_remains_available", []string{"reverse", "--list"}, true},
 			{"wait_only", []string{"wait-for-device"}, true},
 			{"wait_shell", []string{"wait-for-device", "shell"}, true},
