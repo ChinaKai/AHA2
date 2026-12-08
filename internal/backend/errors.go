@@ -15,6 +15,10 @@ import (
 // session and retry once with a fresh context.
 var ErrContextWindowExceeded = errors.New("context window exceeded")
 
+// ErrNoAgentMessage is reserved for a clean backend run with no final text.
+// The application can settle it when a persisted channel action proves closure.
+var ErrNoAgentMessage = errors.New("returned no agent message")
+
 var ErrWorkspaceLoginUnavailable = errors.New("authentication required on the workspace host")
 
 // IsWorkspaceAuthenticationError also covers login expiry detected by the

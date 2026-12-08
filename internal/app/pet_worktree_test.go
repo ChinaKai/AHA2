@@ -822,3 +822,62 @@ func TestPetCreateTaskPinsExplicitWorktreeBaseForDraft(t *testing.T) {
 		t.Fatalf("invalid requests created Tasks: count=%d err=%v", len(tasks), err)
 	}
 }
+
+func TestReopenRebuildsMissingWorktree(t *testing.T) {
+	for _, missing := range []string{"finalized", "deleted_checkout", "bad_target"} {
+		t.Run(missing, func(t *testing.T) {
+			f, project, workspace, root := petGitFixture(t)
+			f.service.SetWorkspacePreparer(workspacePreparerFunc(func(ctx context.Context, item domain.Workspace, taskID, target, branch, isolation, worktreeDir string) (PreparedWorkspace, error) {
+				prepared, err := workspacepkg.PrepareTaskWorkspace(ctx, item, taskID, target, branch, isolation, worktreeDir)
+				return PreparedWorkspace(prepared), err
+			}))
+			task, oldPath := createPreparedPetWorktreeTask(t, f, project, workspace)
+			completeTaskForTest(t, f, task)
+			switch missing {
+			case "finalized", "bad_target":
+				if _, err := f.service.PetFinalizeTaskWorktree(f.ctx, task.ID); err != nil {
+					t.Fatal(err)
+				}
+			case "deleted_checkout":
+				if err := os.RemoveAll(oldPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if missing == "bad_target" {
+				if err := f.database.UpdateTaskWorkspace(f.ctx, task.ID, "", task.BaseCommit, task.TaskBranch, "missing", timeString(f.createdAt)); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.service.ReopenTask(f.ctx, task.ID); err == nil {
+					t.Fatal("reopen accepted missing target")
+				}
+				stored, err := f.database.Task(f.ctx, task.ID)
+				if err != nil || stored.Status != domain.TaskCompleted || stored.TaskWorkspacePath != "" {
+					t.Fatalf("failed reopen changed task: %#v, %v", stored, err)
+				}
+				return
+			}
+
+			runGitTest(t, root, "commit", "--allow-empty", "-m", "advance target")
+			target := strings.TrimSpace(runGitTest(t, root, "rev-parse", "HEAD"))
+			if err := f.service.ReopenTask(f.ctx, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := f.database.Task(f.ctx, task.ID)
+			if err != nil || stored.Status != domain.TaskWaitingUser || stored.TaskWorkspacePath == "" ||
+				sameGitPath(stored.TaskWorkspacePath, root) || stored.TaskBranch == "" || stored.TargetBranch != "main" ||
+				stored.BaseCommit != target {
+				t.Fatalf("invalid reopened task binding: %#v, %v", stored, err)
+			}
+			if _, err := f.service.ReadTaskWorkspace(f.ctx, task.ID, WorkspaceViewerRequest{View: "tree"}); err != nil {
+				t.Fatalf("viewer unavailable: %v", err)
+			}
+			if err := f.service.ReopenTask(f.ctx, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			if again, err := f.database.Task(f.ctx, task.ID); err != nil || again.TaskWorkspacePath != stored.TaskWorkspacePath ||
+				again.TaskBranch != stored.TaskBranch || again.BaseCommit != stored.BaseCommit || !again.UpdatedAt.Equal(stored.UpdatedAt) {
+				t.Fatalf("second reopen changed binding: %#v, %v", again, err)
+			}
+		})
+	}
+}

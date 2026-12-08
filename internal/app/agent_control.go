@@ -391,6 +391,15 @@ func (s *Service) UpdateAgentMemory(ctx context.Context, claims agentapi.Claims,
 	if update.Empty() {
 		return domain.TaskMemory{}, fmt.Errorf("memory update is empty")
 	}
+	if call.Task.ID == petTaskID {
+		s.migratePetTaskGoal(ctx, call.Task)
+		// Keep the persistent mission (including an owner's custom goal).
+		// The pet can still report what it is working on in the state card.
+		update.CurrentGoal, update.GoalChangeType, update.GoalReason = nil, "", ""
+		if update.Empty() {
+			return s.store.TaskMemory(ctx, call.Task.ID)
+		}
+	}
 	now := s.now().UTC()
 	if err := s.store.UpdateTaskMemory(ctx, call.Task.ID, call.Turn, now, update.Lines,
 		func(memory *domain.TaskMemory) (*domain.TaskGoalChange, error) {

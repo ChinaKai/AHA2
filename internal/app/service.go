@@ -302,7 +302,8 @@ type Service struct {
 	// project on the legacy knowledge tables. knowledgeVaultRuntimeRead is a
 	// separate, default-off gate: the Web vault switch may be enabled while
 	// Agent turns still read the legacy DB.
-	knowledgeVault knowledgeVaultBackend
+	knowledgeVault       knowledgeVaultBackend
+	knowledgeBootstrapMu sync.Mutex
 	// knowledgeSyncRecovery is the narrow syncer slice behind the pet's
 	// recovery tool. The engine lives outside the app layer, so app only needs
 	// to read its state and clear a pause without exposing the whole syncer.
@@ -355,6 +356,7 @@ type Service struct {
 	closing             bool
 	settleMu            sync.Mutex
 	scheduleMu          sync.Mutex
+	worktreeLifecycleMu sync.Mutex
 	mergeMu             sync.Mutex
 	mergeDelay          time.Duration
 	mergeTimers         map[string]*time.Timer
@@ -1011,7 +1013,7 @@ func (s *Service) submitMessageWithSource(ctx context.Context, taskID, agentID, 
 	result, err := s.submitMessageWithSourceResult(
 		ctx, taskID, agentID, content, attachmentIDs,
 		channelReceiptID, channelReceiptLeaseID, channelConversationID,
-		channelProvenance, sender, sourceKind, channelContinuation, nil, nil, "",
+		channelProvenance, sender, sourceKind, channelContinuation, nil, nil, "", "",
 	)
 	return result.Turn, err
 }
@@ -1052,7 +1054,7 @@ type localOwnerMessageMeta struct {
 	ClientRequestID string
 }
 
-func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, agentID, content string, attachmentIDs []string, channelReceiptID, channelReceiptLeaseID, channelConversationID string, channelProvenance map[string]any, sender, sourceKind string, channelContinuation bool, local *localOwnerMessageMeta, attachmentSource *store.TaskMessageAttachmentSource, petWorkFingerprint string) (submittedMessage, error) {
+func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, agentID, content string, attachmentIDs []string, channelReceiptID, channelReceiptLeaseID, channelConversationID string, channelProvenance map[string]any, sender, sourceKind string, channelContinuation bool, local *localOwnerMessageMeta, attachmentSource *store.TaskMessageAttachmentSource, petWorkFingerprint, reviewHead string) (submittedMessage, error) {
 	content = strings.TrimSpace(content)
 	if content == "" && len(attachmentIDs) == 0 {
 		return submittedMessage{}, fmt.Errorf("message or attachment is required")
@@ -1090,6 +1092,12 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	}
 	if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled || task.Status == domain.TaskBlocked {
 		return submittedMessage{}, fmt.Errorf("task is %s", task.Status)
+	}
+	if sourceKind == domain.PetWakeSourceKind {
+		paused, err := s.claudeBillingPausesWake(ctx, task.ID, agentID, snapshot)
+		if err != nil || paused {
+			return submittedMessage{}, err
+		}
 	}
 	if task.Status == domain.TaskWaitingUser || task.Status == domain.TaskFailed {
 		now := s.now().UTC()
@@ -1141,7 +1149,7 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 			round, inbox, createdRound, inserted, err = s.store.EnqueueChannelOwnerMessage(ctx, channelReceiptID, channelReceiptLeaseID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
 		}
 	} else if sourceKind == "pet_delegate_message" {
-		round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessage(ctx, message, agentID, attachmentIDs, attachmentSource)
+		round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessageAtHead(ctx, message, agentID, attachmentIDs, attachmentSource, reviewHead)
 		inserted = err == nil
 	} else if sourceKind == domain.PetWakeSourceKind {
 		round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID, petWorkFingerprint)
@@ -1372,6 +1380,8 @@ func (s *Service) ReopenTask(ctx context.Context, taskID string) error {
 }
 
 func (s *Service) reopenTask(ctx context.Context, taskID string, source store.TaskStatusSource) error {
+	s.worktreeLifecycleMu.Lock()
+	defer s.worktreeLifecycleMu.Unlock()
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		return err
@@ -1389,8 +1399,12 @@ func (s *Service) reopenTask(ctx context.Context, taskID string, source store.Ta
 	default:
 		return fmt.Errorf("task is %s", task.Status)
 	}
+	binding, err := s.reopenTaskWorktree(ctx, task)
+	if err != nil {
+		return err
+	}
 	now := s.now().UTC()
-	if err := s.store.UpdateTaskStatusWithSource(ctx, task.ID, task.Status, domain.TaskWaitingUser, timeString(now), "", source); err != nil {
+	if err := s.store.ReopenTaskWithWorkspace(ctx, task, binding, timeString(now), source); err != nil {
 		return err
 	}
 	s.recordTaskLifecycleGoalEvent(ctx, task, "reopen", "Task 重新打开（系统记录）")
@@ -1401,6 +1415,7 @@ func (s *Service) reopenTask(ctx context.Context, taskID string, source store.Ta
 const (
 	waitingReasonBackendIdleTimeout = "backend_idle_timeout"
 	waitingReasonContextWindow      = "context_window_exceeded"
+	waitingReasonClaudeBilling      = "claude_billing"
 	// maxTurnAttempts bounds a Main turn to its first run plus one automatic
 	// retry, including the context-window recovery below.
 	maxTurnAttempts = 2
@@ -1683,9 +1698,8 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 	}
 	recoveryRecentContext, includeRecoveryHandoff, includeTurnDiagnostics := recoveryContextNeeds(turn, allTurns, reusableSessionErr == nil, handoff.Summary)
-	// The model needs an explicit dialogue anchor even when a backend session is
-	// resumed. Image-only follow-ups otherwise have no referent except a possibly
-	// stale current_goal.
+	// Main still needs recent dialogue when resuming a session. For an
+	// attachment-only follow-up, the inbox also carries the adjacent result.
 	includeRecentContext := includeRecentContextForTurn(turn.AgentID, recoveryRecentContext)
 	promptConversation := conversation.Items
 	if includeRecentContext {
@@ -2095,6 +2109,27 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	}
 	turn.BackendFinishedAt = s.now().UTC()
 	_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)
+	now := s.now().UTC()
+	backendSession := domain.BackendSession{
+		ID: sessionID, TaskID: task.ID, AgentID: turn.AgentID, WorkspaceID: workspace.ID,
+		Backend: snapshot.Backend, ModelID: model.ID, EnvGroupRevision: snapshot.EnvGroupRevision,
+		CodexAccountID: snapshot.CodexAccountID, AgyAccountID: snapshot.AgyAccountID, ClaudeAccountID: snapshot.ClaudeAccountID, IdentityContext: identityContext,
+		ProviderSession: result.ProviderSessionID, Status: "active", CreatedAt: now, LastUsedAt: now,
+	}
+	if len(latestSessionUsage) > 0 {
+		usageJSON, _ := json.Marshal(latestSessionUsage)
+		backendSession.ContextUsageJSON = string(usageJSON)
+	}
+	if !session.CreatedAt.IsZero() {
+		backendSession.CreatedAt = session.CreatedAt
+	}
+	webOnly := false
+	if ctx.Err() == nil && result.ExitCode == 0 && strings.TrimSpace(result.Reply) == "" &&
+		(executeErr == nil || errors.Is(executeErr, backend.ErrNoAgentMessage)) {
+		if final := s.channelOnlyFinalMessage(ctx, turn, responseLanguage); final != "" {
+			result.Reply, executeErr, webOnly = final, nil, true
+		}
+	}
 	if executeErr != nil {
 		if errors.Is(executeErr, context.Canceled) {
 			if !s.runCanceled() {
@@ -2115,6 +2150,15 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			}
 			executeErr = fmt.Errorf("Workspace %q（%s，主机 %s）的 %s 默认登录不可用，请在该主机上检查 CLI 登录",
 				workspace.Name, workspace.ID, host, snapshot.Backend)
+		case errors.Is(executeErr, backend.ErrClaudeBilling):
+			turn.WaitingReason = waitingReasonClaudeBilling
+			// Keep a newly reported session addressable so an explicit reset
+			// can clear the circuit even if the first Turn failed.
+			if session.ID == "" && result.ProviderSessionID != "" {
+				if err := s.store.UpsertBackendSession(ctx, backendSession); err != nil {
+					log.Printf("save Claude billing session %s: %v", turn.ID, err)
+				}
+			}
 		case errors.Is(executeErr, backend.ErrBackendIdleTimeout):
 			turn.WaitingReason = waitingReasonBackendIdleTimeout
 		case errors.Is(executeErr, backend.ErrContextWindowExceeded):
@@ -2133,20 +2177,6 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 		s.failTurn(context.Background(), &turn, task, executeErr)
 		return
-	}
-	now := s.now().UTC()
-	backendSession := domain.BackendSession{
-		ID: sessionID, TaskID: task.ID, AgentID: turn.AgentID, WorkspaceID: workspace.ID,
-		Backend: snapshot.Backend, ModelID: model.ID, EnvGroupRevision: snapshot.EnvGroupRevision,
-		CodexAccountID: snapshot.CodexAccountID, AgyAccountID: snapshot.AgyAccountID, ClaudeAccountID: snapshot.ClaudeAccountID, IdentityContext: identityContext,
-		ProviderSession: result.ProviderSessionID, Status: "active", CreatedAt: now, LastUsedAt: now,
-	}
-	if len(latestSessionUsage) > 0 {
-		usageJSON, _ := json.Marshal(latestSessionUsage)
-		backendSession.ContextUsageJSON = string(usageJSON)
-	}
-	if !session.CreatedAt.IsZero() {
-		backendSession.CreatedAt = session.CreatedAt
 	}
 	turn.BackendSessionID = sessionID
 	turn.Result = strings.TrimSpace(result.Reply)
@@ -2177,10 +2207,14 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			category = "update"
 			kind = "agent_result"
 		}
+		payload := map[string]any{"attempt": turn.Attempt, "generation": turn.Generation}
+		if webOnly {
+			payload["web_only"] = true
+		}
 		finalItem, finalizeErr := s.store.FinalizeTurnReply(context.Background(), message, domain.ConversationItem{
 			ID: domain.NewID("conversation"), TaskID: task.ID, RoundID: turn.RoundID, TurnID: turn.ID,
 			AgentID: turn.AgentID, Category: category, Kind: kind, Summary: turn.Result,
-			Payload: map[string]any{"attempt": turn.Attempt, "generation": turn.Generation}, CreatedAt: now,
+			Payload: payload, CreatedAt: now,
 		})
 		if finalizeErr == nil && turn.AgentID == "main" && category == "chat" {
 			s.emit(context.Background(), task.ID, "conversation", finalItem.ID, "agent_reply", map[string]any{

@@ -404,14 +404,14 @@ func (s *Store) EnqueueOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "")
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "", "")
 	return round, inbox, createdRound, err
 }
 
 // EnqueuePetWake identifies server-generated messages so disabling the pet
 // can cancel queued wakes while leaving owner messages and history intact.
 func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID, workFingerprint string) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil, workFingerprint)
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil, workFingerprint, "")
 	return round, inbox, createdRound, err
 }
 
@@ -427,7 +427,7 @@ func (s *Store) EnqueueLocalOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (round domain.TaskRound, inbox domain.AgentInboxItem, createdRound, inserted, duplicate bool, messageID string, err error) {
-	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "")
+	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "", "")
 }
 
 // EnqueuePetDelegatedMessage keeps a pet-sent message distinct from the
@@ -441,7 +441,16 @@ func (s *Store) EnqueuePetDelegatedMessage(
 	attachmentIDs []string,
 	attachmentSource *TaskMessageAttachmentSource,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs, attachmentSource, "")
+	return s.EnqueuePetDelegatedMessageAtHead(ctx, message, targetAgentID, attachmentIDs, attachmentSource, "")
+}
+
+// EnqueuePetDelegatedMessageAtHead stores the server-captured review baseline
+// in the same transaction as the message, before a Turn can claim it.
+func (s *Store) EnqueuePetDelegatedMessageAtHead(
+	ctx context.Context, message domain.Message, targetAgentID string, attachmentIDs []string,
+	attachmentSource *TaskMessageAttachmentSource, reviewHead string,
+) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs, attachmentSource, "", reviewHead)
 	return round, inbox, createdRound, err
 }
 
@@ -457,7 +466,7 @@ func (s *Store) EnqueuePeerTaskMessage(
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
 	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(
 		ctx, message, targetAgentID, strings.TrimSpace(sourceTaskID),
-		"peer_task_message", "peer_task_message", attachmentIDs, attachmentSource, "",
+		"peer_task_message", "peer_task_message", attachmentIDs, attachmentSource, "", "",
 	)
 	return round, inbox, createdRound, err
 }
@@ -468,7 +477,7 @@ func (s *Store) enqueueUserMessage(
 	targetAgentID, sourceAgentID, sourceKind, routeKind string,
 	attachmentIDs []string,
 	attachmentSource *TaskMessageAttachmentSource,
-	petWorkFingerprint string,
+	petWorkFingerprint, reviewHead string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, bool, bool, string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -539,6 +548,9 @@ func (s *Store) enqueueUserMessage(
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
 	payload := map[string]any{}
+	if reviewHead != "" {
+		payload["pet_review_head"] = reviewHead
+	}
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments
 	}
@@ -839,7 +851,9 @@ func (s *Store) ClaimOwnerInboxForLiveInjection(
 		SELECT `+inboxColumns+` FROM agent_inbox
 		WHERE task_id=? AND target_agent_id=? AND round_id=?
 		  AND status='pending'
-		  AND (source_kind IN ('owner_message','pet_delegate_message','peer_task_message') OR `+liveChannelGroupMatchesTurn+`)
+		  AND (source_kind IN ('owner_message','peer_task_message')
+		       OR (source_kind='pet_delegate_message' AND json_extract(payload_json,'$.pet_review_head') IS NULL)
+		       OR `+liveChannelGroupMatchesTurn+`)
 		ORDER BY sequence LIMIT ?`,
 		taskID, agentID, roundID, turnID, limit,
 	)
@@ -1299,4 +1313,45 @@ func (s *Store) CancelPendingInboxForRound(ctx context.Context, roundID string, 
 		timeString(cancelledAt), roundID,
 	)
 	return err
+}
+
+// CancelPendingPetWakes drops only server-generated messages after the
+// billing circuit opens. Owner messages can still start an explicit Turn.
+func (s *Store) CancelPendingPetWakes(ctx context.Context, taskID, agentID string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE agent_inbox SET status='cancelled',processed_at=?
+		WHERE task_id=? AND target_agent_id=? AND source_kind=? AND status='pending'`,
+		timeString(at), taskID, agentID, domain.PetWakeSourceKind)
+	return err
+}
+
+// LatestBackendTurnResult ignores interruptions, which do not clear a
+// previous provider failure.
+func (s *Store) LatestBackendTurnResult(ctx context.Context, taskID, agentID string) (domain.Turn, error) {
+	var turn domain.Turn
+	var finished string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT status,error,waiting_reason,runtime_config_snapshot_id,backend_session_id,finished_at
+		FROM turns WHERE task_id=? AND agent_id=? AND status IN ('succeeded','failed')
+		ORDER BY sequence DESC LIMIT 1`, taskID, agentID).
+		Scan(&turn.Status, &turn.Error, &turn.WaitingReason, &turn.RuntimeConfigSnapshotID, &turn.BackendSessionID, &finished)
+	turn.FinishedAt = parseTime(finished)
+	return turn, err
+}
+
+// ExplicitOwnerMessageAfter checks direct Owner messages and authenticated
+// Owner channel messages. Other participants and automatic wakes cannot reset
+// a billing pause. Dropping the UTC suffix keeps fractional timestamps ordered.
+func (s *Store) ExplicitOwnerMessageAfter(ctx context.Context, taskID, agentID string, at time.Time) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM agent_inbox
+		WHERE task_id=? AND target_agent_id=? AND status<>'cancelled'
+		  AND rtrim(created_at,'Z') > rtrim(?,'Z')
+		  AND ((source_kind='owner_message' AND source_agent_id='owner'
+		        AND json_type(payload_json,'$.channel_context') IS NULL)
+		       OR (source_kind IN ('owner_message','channel_group_message')
+		           AND json_extract(payload_json,'$.channel_context.actor.role')='owner')))`,
+		taskID, agentID, timeString(at)).Scan(&exists)
+	return exists, err
 }

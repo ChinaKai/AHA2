@@ -527,14 +527,20 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, id string, from, to domain
 }
 
 func (s *Store) UpdateTaskStatusWithSource(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, source TaskStatusSource) error {
-	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, false, source)
+	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, nil, false, source)
+}
+
+// ReopenTaskWithWorkspace publishes the replacement worktree and reopened
+// status together. The existing binding is preserved when workspace is nil.
+func (s *Store) ReopenTaskWithWorkspace(ctx context.Context, task domain.Task, workspace *domain.Task, updatedAt string, source TaskStatusSource) error {
+	return s.updateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, updatedAt, "", nil, workspace, true, source)
 }
 
 // updateTaskStatus writes the status with a compare-and-set on the current
 // value. guardNoActiveTurn additionally makes the write conditional on there
 // being no queued/active Turn in the same statement, so task completion cannot
 // race a scheduler that just created a Turn.
-func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, guardNoActiveTurn bool, source TaskStatusSource) error {
+func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, workspace *domain.Task, guardNoActiveTurn bool, source TaskStatusSource) error {
 	if err := domain.ValidateTaskTransition(from, to); err != nil {
 		return err
 	}
@@ -545,6 +551,10 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	} else if decision != nil {
 		query += `,review_decision_json=?`
 		args = append(args, encodeJSON(*decision))
+	}
+	if workspace != nil {
+		query += `,task_workspace_path=?,base_commit=?,task_branch=?,target_branch=?`
+		args = append(args, workspace.TaskWorkspacePath, workspace.BaseCommit, workspace.TaskBranch, workspace.TargetBranch)
 	}
 	query += ` WHERE id=? AND status=?`
 	args = append(args, id, from)
@@ -618,7 +628,7 @@ func (s *Store) UpdateTaskGoal(ctx context.Context, id, goal, updatedAt string) 
 func (s *Store) UpdateTaskGoalIfCurrent(ctx context.Context, id, from, to, updatedAt string) (bool, error) {
 	from = strings.TrimSpace(from)
 	to = strings.TrimSpace(to)
-	if from == "" || to == "" || from == to {
+	if to == "" || from == to {
 		return false, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)

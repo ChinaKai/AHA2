@@ -126,16 +126,17 @@ type codexAppServerSession struct {
 	onThread func(string)
 	poll     time.Duration
 
-	nextID          int64
-	pendingUnphased *Event
-	threadID        string
-	turnID          string
-	reply           string
-	providerError   string
-	started         bool
-	completed       bool
-	claim           *codexLiveClaim
-	abandoned       map[int64]bool
+	nextID                int64
+	pendingUnphased       *Event
+	threadID              string
+	turnID                string
+	reply                 string
+	providerError         string
+	toolPermissionFailure string
+	started               bool
+	completed             bool
+	claim                 *codexLiveClaim
+	abandoned             map[int64]bool
 }
 
 func (session *codexAppServerSession) send(method string, params any) (int64, error) {
@@ -324,6 +325,9 @@ func (session *codexAppServerSession) handle(message codexRPCMessage) error {
 			// app-server may ask the client to approve something. Approval is
 			// disabled for AHA Turns, so answer a request we do not implement
 			// instead of leaving the server blocked.
+			if strings.HasSuffix(message.Method, "/requestApproval") {
+				session.toolPermissionFailure = "当前 Turn 禁止确认工具审批"
+			}
 			_, _ = session.sendMessage(map[string]any{
 				"jsonrpc": "2.0", "id": *message.ID,
 				"error": map[string]any{"code": -32601, "message": "AHA has no handler for this app-server request"},
@@ -524,7 +528,6 @@ func (session *codexAppServerSession) handleItem(method string, item map[string]
 			return nil
 		}
 		text, _ := item["text"].(string)
-		session.reply = text
 		event := Event{Type: "agent_message", Data: map[string]any{"text": text}}
 		phase, _ := item["phase"].(string)
 		if phase != "" {
@@ -532,6 +535,9 @@ func (session *codexAppServerSession) handleItem(method string, item map[string]
 			event.Data["intermediate"] = phase == "commentary"
 			event.Data["final"] = phase == "final_answer"
 			session.flushPending(false)
+			if phase == "final_answer" {
+				session.reply = text
+			}
 		} else {
 			session.flushPending(false)
 			session.pendingUnphased = &event
@@ -563,6 +569,9 @@ func (session *codexAppServerSession) handleItem(method string, item map[string]
 		if method == "item/completed" {
 			output, _ := item["aggregatedOutput"].(string)
 			data["output_tail"] = tail(output, 2000)
+			if refusal := codexToolPermissionFailure(item, output); refusal != "" {
+				session.toolPermissionFailure = refusal
+			}
 			session.emit(Event{Type: "agent_command_finished", Data: data})
 		} else {
 			session.emit(Event{Type: "agent_command_started", Data: data})
@@ -577,6 +586,9 @@ func (session *codexAppServerSession) flushPending(final bool) {
 	}
 	session.pendingUnphased.Data["intermediate"] = !final
 	session.pendingUnphased.Data["final"] = final
+	if final {
+		session.reply, _ = session.pendingUnphased.Data["text"].(string)
+	}
 	session.emit(*session.pendingUnphased)
 	session.pendingUnphased = nil
 }
@@ -817,7 +829,7 @@ func (adapter Codex) executeLiveInbox(
 		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, runFailure, started
 	}
 	if strings.TrimSpace(session.reply) == "" {
-		return Result{ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, fmt.Errorf("codex returned no agent message"), started
+		return Result{ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, codexNoAgentMessage(session.toolPermissionFailure), started
 	}
 	return Result{
 		Reply: strings.TrimSpace(session.reply), ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID,

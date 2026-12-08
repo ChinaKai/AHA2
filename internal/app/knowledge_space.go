@@ -84,8 +84,11 @@ func (s *Service) createProject(ctx context.Context, project domain.Project, per
 	}
 	project.KnowledgeState = domain.KnowledgeStateUninitialized
 	if s.knowledgeVault.Enabled() {
-		if err := s.knowledgeVault.CheckProjectSpacePrerequisites(); err != nil {
-			if !errors.Is(err, knowledgevault.ErrVaultNotInitialized) {
+		if err := s.prepareProjectVault(ctx); err != nil {
+			if IsKnowledgeSpaceNotReadyError(err) {
+				return domain.Project{}, err
+			}
+			if !errors.Is(err, knowledgevault.ErrVaultNotInitialized) && !errors.Is(err, knowledgevault.ErrDisabled) {
 				project.KnowledgeState = domain.KnowledgeStateError
 			}
 			log.Printf("project %s knowledge space unavailable (%s): %v", project.ID, project.KnowledgeState, err)

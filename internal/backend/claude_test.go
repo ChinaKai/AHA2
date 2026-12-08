@@ -785,3 +785,50 @@ func (r *managedClaudeTestRunner) Run(_ context.Context, command workspace.Comma
 	onLine(`{"type":"result","subtype":"success","result":"{\"accessToken\":\"fixture-private-access\",\"refreshToken\":\"fixture-private-refresh\"}","session_id":"previous"}`)
 	return workspace.Result{}, nil
 }
+
+type claudeDiagnosticRunner struct {
+	lines  []string
+	stderr string
+}
+
+func (runner claudeDiagnosticRunner) Run(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	if command.Executable != "claude" {
+		return workspace.Result{ExitCode: 1}, nil
+	}
+	for _, line := range runner.lines {
+		onLine(line)
+	}
+	return workspace.Result{Stderr: runner.stderr}, nil
+}
+
+func TestClaudeExecuteSeparatesBillingAndLocalBlocking(t *testing.T) {
+	const local = `{"type":"result","subtype":"error_during_execution","errors":["Prompt is too long"],"terminal_reason":"blocking_limit"}`
+	const billing = `{"type":"assistant","isApiErrorMessage":true,"apiErrorStatus":402,"apiError":"billing_error","message":{"content":[{"type":"text","text":"Insufficient Balance"}]}}`
+	for _, test := range []struct {
+		name   string
+		lines  []string
+		stderr string
+		want   error
+		detail string
+	}{
+		{name: "billing", lines: []string{billing}, want: ErrClaudeBilling, detail: "Insufficient Balance"},
+		{name: "billing_before_local", lines: []string{billing, local}, want: ErrClaudeBilling, detail: "402"},
+		{name: "billing_stderr", lines: []string{local}, stderr: "HTTP 402 Payment Required", want: ErrClaudeBilling, detail: "HTTP 402"},
+		{name: "local_only", lines: []string{local}, want: ErrClaudeLocalBlockingLimit, detail: "blocking_limit"},
+		{name: "remote_context", lines: []string{`{"type":"result","subtype":"error_during_execution","error":"API Error: 400 maximum context length exceeded","terminal_reason":"blocking_limit"}`}, want: ErrContextWindowExceeded, detail: "API Error: 400"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			_, err := (Claude{Binary: "claude"}).Execute(t.Context(), Request{
+				Runner:  claudeDiagnosticRunner{lines: test.lines, stderr: test.stderr},
+				WorkDir: dir, ClaudeConfigDir: dir,
+			}, nil)
+			if !errors.Is(err, test.want) || !strings.Contains(err.Error(), test.detail) {
+				t.Fatalf("diagnostic = %v, want %v with %q", err, test.want, test.detail)
+			}
+		})
+	}
+	if IsClaudeBillingFailure("failed to create output line 402") {
+		t.Fatal("an unrelated number was treated as a provider billing status")
+	}
+}

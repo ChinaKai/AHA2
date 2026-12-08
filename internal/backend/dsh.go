@@ -129,7 +129,10 @@ func (adapter DSH) Execute(ctx context.Context, request Request, emit func(Event
 		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("%s", clipError(message, 8000))
 	}
 	if strings.TrimSpace(reply) == "" {
-		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("dsh returned no agent message")
+		if providerError != "" {
+			return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, errors.New(clipError(providerError, 8000))
+		}
+		return Result{ExitCode: result.ExitCode, ProviderSessionID: sessionID}, fmt.Errorf("dsh %w", ErrNoAgentMessage)
 	}
 	return Result{Reply: strings.TrimSpace(reply), ExitCode: result.ExitCode, ProviderSessionID: sessionID}, nil
 }

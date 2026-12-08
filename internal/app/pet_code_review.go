@@ -365,12 +365,12 @@ func (s *Service) requirePetCodeReview(ctx context.Context, source domain.Task, 
 	if strings.TrimSpace(review.Isolation) != "inplace" {
 		return fmt.Errorf("Review Task 必须使用 inplace 隔离")
 	}
-	if err := s.checkPetCodeReviewSourceHead(ctx, source, review.ID); err != nil {
-		return err
-	}
 	turn, err := s.store.LatestSucceededTurnForAgent(ctx, review.ID, "main")
 	if err != nil {
 		return fmt.Errorf("Review Task 没有成功的评审结果")
+	}
+	if err := s.checkPetCodeReviewSourceHead(ctx, source, turn); err != nil {
+		return err
 	}
 	if turn.RuntimeConfigSnapshotID != reviewAgent.RuntimeConfigSnapshotID {
 		// A later interrupted attempt may have changed the current runtime.
@@ -414,12 +414,35 @@ func validatePetCodeReviewRuntime(sourceModelID, modelID, filesystem, effort, ap
 	return nil
 }
 
-func (s *Service) checkPetCodeReviewSourceHead(ctx context.Context, source domain.Task, reviewID string) error {
+func (s *Service) petCodeReviewFollowupHead(ctx context.Context, reviewID string) (string, error) {
+	sourceID, err := s.store.PetCodeReviewSource(ctx, reviewID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	source, err := s.store.Task(ctx, sourceID)
+	if err != nil {
+		return "", err
+	}
+	project, err := s.store.Project(ctx, source.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	workspace, err := s.store.Workspace(ctx, source.WorkspaceID)
+	if err != nil {
+		return "", err
+	}
+	return s.petCodeReviewSourceHead(ctx, source, project, workspace)
+}
+
+func (s *Service) checkPetCodeReviewSourceHead(ctx context.Context, source domain.Task, turn domain.Turn) error {
 	project, err := s.store.Project(ctx, source.ProjectID)
 	if err != nil {
 		return err
 	}
-	baseline, err := s.store.PetCodeReviewSourceHead(ctx, reviewID, source.ID)
+	baseline, err := s.store.PetCodeReviewVerdictHead(ctx, turn, source.ID)
 	if err != nil {
 		return fmt.Errorf("无法读取评审基线：%w", err)
 	}
