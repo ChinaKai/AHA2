@@ -37,6 +37,12 @@ func TestPetMCPTaskStatusWatchSource(t *testing.T) {
 	if err := h.database.UpdateOwnerPetSettings(h.ctx, assistant.ID, true, "", assistant.PetActions, now); err != nil {
 		t.Fatal(err)
 	}
+	// This test checks status sources with immediate delivery. Quiet hours
+	// would defer the completion notification based on the time of day.
+	if err := h.database.UpdateOwnerPetBudget(h.ctx, assistant.ID, assistant.PetIdleMinutes, false,
+		assistant.PetQuietStart, assistant.PetQuietEnd, assistant.PetHourlyLimit, now); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.database.UpdateOwnerPetPermissions(h.ctx, assistant.ID, true, true, false, true, false, false, false, false, now); err != nil {
 		t.Fatal(err)
 	}
