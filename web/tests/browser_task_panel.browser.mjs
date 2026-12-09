@@ -91,6 +91,7 @@ window.__ownerActive = "";
 // Foreground window of a multi-window Profile; independent of active.
 window.__ownerFocused = "";
 window.__syncRequests = 0;
+window.__tabsError = "";
 window.__bookmarks = null;
 // Explicit gate for delayed-response probes: arm {promise, release} before the
 // request that must be held; the fixture awaits it and the test releases it by
@@ -100,6 +101,8 @@ window.__syncHoldTaken = false;
 window.__syncHoldDone = false;
 window.__frameErrorTab = "";
 window.__frameErrorStatus = 404;
+window.__frameNotActiveTab = "";
+window.__frameNotActiveCount = 0;
 window.__frameRequests = 0;
 // Frame provenance: which tab each served frame came from, so a test can prove
 // the picture matches the selected tab rather than some other window's page.
@@ -201,6 +204,7 @@ const currentState = () => {
     return {...base, tabs: ownerView(base.tabs.concat(window.__openedTabs))};
   }
   const base = window.__mode === "empty" ? {...STATE_UP, tabs: []} : {...STATE_UP};
+  if (window.__tabsError) return {...base, tabs: [], tabs_error: window.__tabsError};
   return {...base, tabs: ownerView(base.tabs.concat(window.__openedTabs))};
 };
 const newTab = (url, title) => {
@@ -271,6 +275,10 @@ window.fetch = async (input, init = {}) => {
     if (window.__frameUnavailable) {
       window.__frame503++;
       return json({error: {code: "browser_host_unavailable", message: "浏览器宿主不可用"}}, 503);
+    }
+    if (window.__frameNotActiveTab && path.includes(window.__frameNotActiveTab)) {
+      window.__frameNotActiveCount++;
+      return json({error: {code: "browser_tab_not_active", message: "页面在后台"}}, 409);
     }
     if (window.__frameErrorTab && path.includes(window.__frameErrorTab)) {
       const failing = path.split("/").slice(-2)[0];
@@ -952,11 +960,29 @@ try {
     {timeout: 5000});
   await page.evaluate(() => window.__panel.dispose());
 
-  // 6. Empty profile: the start page opens automatically once.
+  // A transient failure must retain the same grant's current tab and frame.
+  const tabSyncError = "读取浏览器标签页失败，正在重试";
+  await reset(page, {__mode: "tabs", __openedTabs: [], __opens: []});
+  await page.waitForSelector("#desktop-browser-frame:not([hidden])");
+  await page.evaluate(message => { window.__tabsError = message; }, tabSyncError);
+  await waitFor(page, message => document.querySelector("#desktop-browser-control-status")?.textContent === message,
+    {arg: tabSyncError});
+  assert.equal(await page.locator("[data-browser-tab]").count(), 2);
+  assert.equal(await page.locator("#desktop-browser-frame").isVisible(), true);
+  assert.deepEqual(await page.evaluate(() => window.__opens), []);
+  await page.click("#desktop-browser-newtab");
+  await waitFor(page, () => document.querySelector(".desktop-browser-tab.active")?.title === "https://aha2.invalid/browser-newtab");
+  assert.equal(await page.locator("[data-browser-tab]").count(), 3);
+  await page.evaluate(() => window.__panel.dispose());
+
+  // 6. Wait for a successful read before bootstrapping a genuinely empty profile.
   await reset(page, {__mode: "empty", __released: false, __opened: 0, __openedTabs: [], __opens: [], __granted: 0});
+  await waitFor(page, message => document.querySelector("#desktop-browser-frame-status")?.textContent === message,
+    {arg: tabSyncError});
+  assert.deepEqual(await page.evaluate(() => window.__opens), []);
+  await page.evaluate(() => { window.__tabsError = ""; });
   await waitFor(page, () => window.__opens.length > 0);
-  assert.equal(await page.evaluate(() => new URL(window.__opens[0]).pathname), "/browser-newtab");
-  assert.equal(await page.evaluate(() => window.__opens[0].startsWith("about:")), false);
+  assert.equal(await page.evaluate(() => window.__opens[0]), "https://aha2.invalid/browser-newtab");
   await page.waitForSelector("[data-browser-tab]");
   assert.match(await page.locator("[data-browser-tab]").first().getAttribute("title"), /browser-newtab/);
   assert.equal(await page.evaluate(() => window.__opens.length), 1, "the start page opens once per grant");
@@ -1234,6 +1260,16 @@ try {
   assert.equal(await page.evaluate(() => document.querySelector("#desktop-browser-frame").hidden), false,
     "the preview must recover after hidden→visible");
   await page.evaluate(() => { delete document.visibilityState; window.__vis = "visible"; });
+  await page.evaluate(() => window.__panel.dispose());
+
+  // The new selection can request its first frame before activation finishes.
+  await reset(page, {__frameNotActiveTab: "browser_tab_2", __frameNotActiveCount: 0});
+  await page.waitForSelector("#desktop-browser-frame:not([hidden])");
+  await page.click("[data-browser-tab='browser_tab_2']");
+  await waitFor(page, () => window.__frameNotActiveCount > 0);
+  await page.evaluate(() => { window.__frameNotActiveTab = ""; });
+  await waitForFrameColor(page, "green");
+  assert.equal(await page.locator("[data-browser-tab='browser_tab_2']").getAttribute("aria-pressed"), "true");
   await page.evaluate(() => window.__panel.dispose());
 
   // 15. A terminal frame answer (409/403) is never retried by the 2s error

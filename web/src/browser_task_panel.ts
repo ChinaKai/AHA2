@@ -35,6 +35,7 @@ interface PanelState {
   host: BrowserHostView | null;
   grant: BrowserTaskGrant | null;
   tabs: BrowserTab[];
+  tabsError: string;
   bookmarks: BrowserBookmark[];
   profileID: string;
   selectedTabID: string;
@@ -89,11 +90,11 @@ const httpStatusConflict = 409;
 const httpStatusGone = 410;
 const httpStatusServiceUnavailable = 503;
 const browserHostUnavailableCode = "browser_host_unavailable";
+const browserTabNotActiveCode = "browser_tab_not_active";
 const searchEngine = "https://www.bing.com/search";
-// AHA serves this page itself (see internal/httpapi/web.go). The host only
-// accepts http(s) URLs, so the new-tab page must never be about:blank or an
-// edge:// surface even though Edge can display those.
-export const BROWSER_START_PAGE_PATH = "/browser-newtab";
+// The browser host serves this page inside Chromium without fetching the
+// Owner Web origin. Keep it in sync with START_PAGE_URL in browser-host/tabs.mjs.
+const BROWSER_START_PAGE_URL = "https://aha2.invalid/browser-newtab";
 
 // Comparing a small sample is enough to tell unchanged previews apart without
 // decoding the JPEG or keeping the full previous frame in memory.
@@ -278,14 +279,6 @@ export function browserTextActions(text: string, maxBytes = BROWSER_CONTROL_MAX_
 export function browserScrollStep(value: number, max = BROWSER_CONTROL_MAX_SCROLL): number {
   if (!Number.isFinite(value)) return 0;
   return Math.max(-max, Math.min(max, Math.trunc(value)));
-}
-
-export function browserStartPageURL(origin: string): string {
-  try {
-    return new URL(BROWSER_START_PAGE_PATH, origin || "http://127.0.0.1").toString();
-  } catch {
-    return "http://127.0.0.1/browser-newtab";
-  }
 }
 
 // Edge's address bar doubles as a search box. A plain word becomes a search;
@@ -553,7 +546,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     profiles: [], host: null, grant: null, tabs: [], bookmarks: [], profileID: "", selectedTabID: "",
     loading: true, binding: false, bookmarksLoading: false, bookmarksLoaded: false, bookmarksError: "",
     bookmarksMenu: "", bookmarksMenuFolder: "", bookmarkBarHiddenFolders: [], inUseProfileID: "", urlDraft: "", error: "",
-    frameError: "", frameLive: false, startPageGrantID: "",
+    frameError: "", frameLive: false, startPageGrantID: "", tabsError: "",
     controlMode: false, controlNotice: "", frameViewportWidth: 0, frameViewportHeight: 0,
   };
 
@@ -969,6 +962,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (state.binding) return "正在处理浏览器操作…";
     if (state.host && !state.host.available) return "浏览器宿主不可用，无法获取画面";
     if (state.frameError) return `画面暂不可用：${state.frameError}`;
+    if (!state.tabs.length && state.tabsError) return state.tabsError;
     if (!state.tabs.length) return "当前没有打开的页面";
     if (!selectedTab()) return "选择页面后显示画面";
     if (!state.frameLive) return "正在获取画面…";
@@ -979,6 +973,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // the exclusive-control state (left) and the read-only frame state (right).
   const controlStatusText = (session: BrowserSession | null): string => {
     if (state.error) return state.error;
+    if (state.tabsError) return state.tabsError;
     if (!state.grant) return "尚未开启浏览器共享";
     if (session?.error) return `浏览器共享中 · ${session.error}`;
     if (session?.host_reachable === false) return "浏览器共享中 · 宿主不可达";
@@ -1744,6 +1739,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         paintFrameStatus();
         return;
       }
+      if (status === httpStatusConflict && code === browserTabNotActiveCode) {
+        // A frame can arrive before the activation request has brought a
+        // background tab to the foreground. Keep the stream retryable.
+        paintFrameStatus();
+        frameDelay = 2000;
+        return;
+      }
       // Revoked/closed/wrong-session answers are terminal for the preview; do
       // not keep hammering the API until the owner refreshes or the tab/lease
       // changes. A closed tab is removed immediately and the next page (or the
@@ -1821,6 +1823,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // how grants, tabs and the preview selection are derived from one read.
   const applyBrowserState = (data: TaskBrowserState): AppliedBrowserState => {
     const beforeGrant = state.grant?.id || "";
+    const beforeTabsError = state.tabsError;
     const beforeIDs = state.tabs.map(tab => tab.id).join("\n");
     const beforeTabs = state.tabs.map(tab => `${tab.id}|${tab.url}|${tab.title}|${tab.active ? 1 : 0}|${tab.focused ? 1 : 0}`).join("\n");
     const beforeProfile = state.profileID;
@@ -1833,7 +1836,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     state.grant = active;
     // The server syncs every visible http(s) page under the exclusive lease,
     // including pages the Owner opened by hand.
-    state.tabs = active ? (data.tabs || []) : [];
+    state.tabsError = active ? (data.tabs_error || "") : "";
+    if (!active || active.id !== beforeGrant || !state.tabsError) {
+      state.tabs = active ? (data.tabs || []) : [];
+    }
     if (active) state.inUseProfileID = "";
     if (active && active.id !== beforeGrant) {
       state.bookmarks = [];
@@ -1856,7 +1862,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     // A tab click in the panel is optimistic until the host confirms it; do
     // not let a sync that started earlier pull the selection back.
-    const followActive = state.host?.session_modes?.[state.profileID] !== "headless" && Date.now() - lastManualSelectAt > 2500;
+    const followActive = !state.tabsError && state.host?.session_modes?.[state.profileID] !== "headless"
+      && Date.now() - lastManualSelectAt > 2500;
     const nextSelected = browserFollowTabID(state.tabs, state.selectedTabID, followActive);
     const selectionChanged = nextSelected !== state.selectedTabID;
     if (selectionChanged) {
@@ -1891,7 +1898,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     return {
       changed: beforeGrant !== (active?.id || "") || beforeTabs !== afterTabs
         || selectionChanged || beforeProfile !== state.profileID || beforeHost !== afterHost
-        || beforeControl !== state.controlMode,
+        || beforeControl !== state.controlMode || beforeTabsError !== state.tabsError,
       grantChanged: beforeGrant !== (active?.id || ""),
       selectionChanged,
       tabsChanged: beforeTabs !== afterTabs,
@@ -1916,8 +1923,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       const applied = applyBrowserState(data);
       // A successfully read, healthy state supersedes an error from an earlier
       // operation; leaving it pinned would keep the panel red after recovery.
-      const clearedError = Boolean(state.error);
-      if (clearedError && state.grant && !(state.host && !state.host.available)) state.error = "";
+      const clearedError = Boolean(state.error && state.tabs.length && !state.tabsError && state.host?.available);
+      if (clearedError) state.error = "";
       // Only a tab added/removed is new evidence about the lease/session. A
       // title update is not, so it must not retry a terminal 403/409 frame.
       if (applied.setChanged) terminalStreamKey = "";
@@ -2060,7 +2067,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const openPage = async (targetOverride?: string, quiet = false): Promise<void> => {
-    if (!state.grant) return;
+    const grant = state.grant;
+    if (!grant) return;
     const target = browserAddressTarget(targetOverride ?? state.urlDraft);
     if (!target) {
       state.error = "请填写要打开的网址或搜索词";
@@ -2071,10 +2079,14 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     state.error = "";
     paint();
     try {
-      const result = await api.openTaskBrowserTab(state.grant.id, target);
+      const {tab} = await api.openTaskBrowserTab(grant.id, target);
+      if (disposed || state.grant?.id !== grant.id) return;
       if (targetOverride === undefined) state.urlDraft = "";
+      // The open response is already persisted by AHA. Keep the new tab
+      // usable even if the next list read temporarily fails.
+      if (!state.tabs.some(existing => existing.id === tab.id)) state.tabs.push(tab);
+      selectTab(tab.id, tab.url || target);
       await load();
-      selectTab(result.tab.id, result.tab.url || target);
       paint();
       startStream();
       if (!quiet) notify("notice", "页面已在内置浏览器中打开");
@@ -2094,18 +2106,18 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // enumerable page yet; never close pages the Owner opened by hand.
   const ensureStartPage = (): void => {
     const grant = state.grant;
-    if (!grant || state.startPageGrantID === grant.id) return;
+    if (!grant || state.tabsError || !state.host?.available || state.startPageGrantID === grant.id) return;
     // The start page is only a bootstrap for a brand-new grant. Consume the
     // marker even when pages already exist, so the Owner closing the last real
     // page clears the panel instead of silently opening a replacement.
     state.startPageGrantID = grant.id;
     if (state.tabs.length) return;
-    void openPage(browserStartPageURL(window.location.origin), true);
+    void openStartPage();
   };
 
   const openStartPage = async (): Promise<void> => {
     if (!state.grant) return;
-    await openPage(browserStartPageURL(window.location.origin), true);
+    await openPage(BROWSER_START_PAGE_URL, true);
   };
 
   const releaseControl = async (): Promise<void> => {
@@ -2121,6 +2133,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       await api.releaseTaskBrowserGrant(grantID);
       if (state.grant?.id === grantID) state.grant = null;
       state.tabs = [];
+      state.tabsError = "";
       state.bookmarks = [];
       state.bookmarksLoaded = false;
       state.bookmarksMenu = "";

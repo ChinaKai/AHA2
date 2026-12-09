@@ -216,6 +216,35 @@ test("reports foreground focus separately from visibility across browser windows
   }
 });
 
+test("reconciles pages missed by the page event and tolerates a broken metadata probe", async () => {
+  const host = await startHost({initialURL: "about:blank"});
+  const path = "/v1/profiles/browser_profile_1";
+  try {
+    const opened = await host.call("POST", path + "/session", {browser_kind: "edge"});
+    assert.equal(opened.status, 200);
+    const tabs = path + "/tabs?session_id=" + opened.body.session.id;
+    assert.deepEqual((await host.call("GET", tabs)).body.tabs, []);
+
+    // This fake's context never emits page events.
+    const {context} = host.host.state.get("browser_profile_1");
+    const initial = context.pages()[0];
+    await initial.goto("https://example.com/manual");
+    const popup = await context.newPage();
+    await popup.goto("https://example.com/popup");
+    popup.title = () => { throw new Error("page title unavailable"); };
+    const result = await host.call("GET", tabs);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.tabs.map(tab => [tab.url, tab.title]), [
+      ["https://example.com/manual", "Example"],
+      ["https://example.com/popup", ""],
+    ]);
+    assert.deepEqual((await host.call("GET", tabs)).body.tabs, result.body.tabs);
+    assert.equal((await host.call("POST", path + "/tabs/" + result.body.tabs[1].id + "/activate")).status, 200);
+  } finally {
+    await host.close();
+  }
+});
+
 test("a page whose hasFocus probe throws is listed without focus", async () => {
   const host = await startHost({pageStates: [
     {url: "https://example.com/broken-focus", visible: true, focusThrows: true},
