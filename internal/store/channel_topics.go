@@ -408,34 +408,26 @@ func checkGroupInboxRoute(ctx context.Context, tx *sql.Tx, receiptID, taskID str
 	return checkGroupRouteTx(ctx, tx, route, chatID, mentioned)
 }
 
-// Both live inbox paths match the pending receipt to the Turn's original
-// binding and topic. After end, new messages stay pending for the next Turn.
-const liveChannelGroupMatchesTurn = `(
-	source_kind='channel_group_message' AND EXISTS (
-		SELECT 1
-		FROM turns active
-		JOIN agent_inbox origin ON origin.batch_id=active.inbox_batch_id
-		    AND origin.task_id=active.task_id AND origin.target_agent_id=active.agent_id
-		    AND origin.source_kind='channel_group_message'
-		JOIN channel_group_receipts initial ON initial.receipt_id=json_extract(origin.payload_json,'$.channel_receipt_id')
-		JOIN channel_group_receipts incoming ON incoming.receipt_id=json_extract(agent_inbox.payload_json,'$.channel_receipt_id')
-		    AND incoming.route_id IS initial.route_id AND incoming.thread_id=initial.thread_id
-		    AND incoming.conversation_id=initial.conversation_id AND incoming.target_task_id=initial.target_task_id
-		LEFT JOIN channel_topic_turns topic ON topic.turn_id=active.id
-		    AND topic.conversation_id=initial.conversation_id AND topic.thread_id=initial.thread_id
-		WHERE active.id=? AND active.inbox_batch_id<>'' AND active.status IN ('starting','running')
-		  AND active.task_id=agent_inbox.task_id AND active.round_id=agent_inbox.round_id
-		  AND active.agent_id=agent_inbox.target_agent_id
-		  AND COALESCE(topic.decision,'')<>'end'
-	)
-)`
-
 func markChannelTopicLiveHuman(ctx context.Context, tx *sql.Tx, turnID string) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO channel_topic_turns(turn_id,conversation_id,thread_id,queued_ms,bot_only)
+		SELECT ?, receipt.conversation_id,receipt.thread_id,
+		       CAST(strftime('%s',inbox.delivered_at) AS INTEGER)*1000,
+		       COALESCE(json_extract(inbox.payload_json,'$.channel_context.actor.is_bot'),0)
+		FROM agent_inbox inbox JOIN channel_group_receipts receipt
+		  ON receipt.receipt_id=json_extract(inbox.payload_json,'$.channel_receipt_id')
+		WHERE inbox.delivered_turn_id=? AND inbox.delivered_turn_id<>''
+		  AND inbox.status='delivered_in_turn' AND inbox.source_kind='channel_group_message'
+		ORDER BY inbox.sequence LIMIT 1
+		ON CONFLICT(turn_id,conversation_id,thread_id) DO UPDATE SET queued_ms=excluded.queued_ms,bot_only=excluded.bot_only
+		WHERE channel_topic_turns.queued_ms=0`, turnID, turnID); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `
 		UPDATE channel_topic_turns SET bot_only=0
 		WHERE turn_id=? AND bot_only=1 AND EXISTS (
 			SELECT 1 FROM agent_inbox
-			WHERE delivered_turn_id=channel_topic_turns.turn_id
+			WHERE delivered_turn_id=channel_topic_turns.turn_id AND delivered_turn_id<>''
 			  AND status='delivered_in_turn' AND source_kind='channel_group_message'
 			  AND COALESCE(json_extract(payload_json,'$.channel_context.actor.is_bot'),0)=0
 		)`, turnID)
@@ -536,7 +528,12 @@ func copyChannelTopicForRetry(ctx context.Context, tx *sql.Tx, turn domain.Turn)
 		       CASE WHEN topic.decision='end' THEN 'end' ELSE '' END,
 		       CASE WHEN topic.decision='end' THEN topic.reason ELSE '' END
 		FROM channel_topic_turns topic JOIN turns previous ON previous.id=topic.turn_id
-		WHERE topic.turn_id=? AND topic.queued_ms>0 AND previous.task_id=? AND previous.inbox_batch_id=?`,
+		WHERE topic.turn_id=? AND topic.queued_ms>0 AND previous.task_id=? AND previous.inbox_batch_id=?
+		  AND EXISTS (SELECT 1 FROM agent_inbox origin INDEXED BY idx_agent_inbox_task_batch_source
+		      WHERE origin.task_id=previous.task_id AND origin.target_agent_id=previous.agent_id
+		        AND origin.batch_id=previous.inbox_batch_id AND origin.source_kind='channel_group_message'
+		        AND json_extract(origin.payload_json,'$.channel_context.conversation_id')=topic.conversation_id
+	        AND COALESCE(json_extract(origin.payload_json,'$.channel_context.thread_id'),'')=topic.thread_id)`,
 		turn.ID, turn.QueuedAt.UnixMilli(), turn.ParentTurnID, turn.TaskID, turn.InboxBatchID)
 	return err
 }

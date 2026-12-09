@@ -3,6 +3,7 @@ package httpapi
 import (
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,64 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+func TestTaskContextLiveInboxProjection(t *testing.T) {
+	fixture := newTaskDetailFixture(t, false)
+	ctx, task := t.Context(), fixture.task
+	at := time.Now().UTC()
+	round, _, _, err := fixture.database.EnqueueOwnerMessage(ctx, domain.Message{
+		ID: domain.NewID("message"), TaskID: task.ID, Role: "user", Sender: "owner", Content: "line one\nline two", CreatedAt: at,
+	}, "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.database.UpsertTaskAgent(ctx, domain.TaskAgent{
+		TaskID: task.ID, AgentID: "helper", Role: "worker", Status: "idle", RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.database.EnqueueAgentRoute(ctx, domain.AgentInboxItem{
+		ID: domain.NewID("inbox"), TaskID: task.ID, RoundID: round.ID, TargetAgentID: "main", SourceKind: "peer_task_message",
+		Content: "Authorization: Bearer test-only-sensitive", Payload: map[string]any{"private": "payload-should-not-appear"}, Status: "pending", CreatedAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	url := fixture.server.URL + "/api/v1/tasks/" + task.ID
+	get := func(client *http.Client, path string) (int, []byte) {
+		t.Helper()
+		response, err := client.Get(url + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response.StatusCode, body
+	}
+	code, body := get(fixture.client, "/context")
+	var result struct {
+		Context struct {
+			LiveInbox store.LiveInboxSnapshot `json:"live_inbox"`
+		} `json:"context"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil || code != http.StatusOK {
+		t.Fatalf("context status=%d, err=%v", code, err)
+	}
+	snapshot := result.Context.LiveInbox
+	if snapshot.TurnStatus != "idle" || snapshot.Count != 2 || len(snapshot.Items) != 2 ||
+		snapshot.Items[0].Preview != "line one line two" || snapshot.Items[0].DeferReason != "no_active_turn" || snapshot.Items[1].Preview != "" ||
+		strings.Contains(string(body), "test-only-sensitive") || strings.Contains(string(body), "payload-should-not-appear") {
+		t.Fatalf("unexpected context projection: %+v", snapshot)
+	}
+	if code, body := get(fixture.client, "/agents/helper/context"); code != http.StatusOK || strings.Contains(string(body), `"live_inbox"`) {
+		t.Fatalf("helper context exposed main inbox (status=%d)", code)
+	}
+	if code, body := get(http.DefaultClient, "/context"); code != http.StatusUnauthorized || strings.Contains(string(body), `"live_inbox"`) {
+		t.Fatalf("unauthenticated context exposed inbox (status=%d)", code)
+	}
+}
 
 func legacyContextMetrics(
 	turn domain.Turn,
@@ -196,7 +255,8 @@ func TestAgentContextReadsSessionUsageWithLargeHistory(t *testing.T) {
 		"turn_id": latest.ID, "agent_id": latest.AgentID, "prompt": latest.PromptSnapshot,
 		"prompt_chars": latest.PromptChars, "context_window": latest.ContextWindow,
 		"usage": latest.Usage, "context_percent": turnContextPercent(latest),
-		"metrics": legacyContextMetrics(latest, sessions, all),
+		"metrics":    legacyContextMetrics(latest, sessions, all),
+		"live_inbox": store.LiveInboxSnapshot{TurnStatus: "idle", Items: []store.LiveInboxPreviewItem{}},
 	}
 	wantJSON, err := json.Marshal(want)
 	if err != nil {
@@ -229,7 +289,7 @@ func TestAgentContextReadsSessionUsageWithLargeHistory(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		var latestReads, roundReads, summaryReads, repairReads int
+		var latestReads, roundReads, summaryReads, repairReads, activeInboxTurnReads int
 		for _, query := range statements {
 			switch {
 			case strings.Contains(query, "LEFT JOIN backend_session_usage"):
@@ -240,12 +300,14 @@ func TestAgentContextReadsSessionUsageWithLargeHistory(t *testing.T) {
 				latestReads++
 			case strings.Contains(query, "FROM turns INDEXED BY idx_turns_session_usage"):
 				repairReads++
+			case strings.Contains(query, "SELECT id,round_id,inbox_batch_id,status,backend_finished_at FROM turns"):
+				activeInboxTurnReads++
 			case strings.Contains(query, "FROM turns "):
 				t.Errorf("unexpected turn query: %s", query)
 			}
 		}
-		if latestReads != 1 || roundReads != 1 || summaryReads == 0 || (repairReads > 0) != wantRepair {
-			t.Fatalf("turn reads: latest=%d round=%d summary=%d repair=%d (want repair=%v)", latestReads, roundReads, summaryReads, repairReads, wantRepair)
+		if latestReads != 1 || roundReads != 1 || summaryReads == 0 || (repairReads > 0) != wantRepair || activeInboxTurnReads != 1 {
+			t.Fatalf("turn reads: latest=%d round=%d summary=%d repair=%d (want repair=%v) inbox=%d", latestReads, roundReads, summaryReads, repairReads, wantRepair, activeInboxTurnReads)
 		}
 	}
 	get(false)

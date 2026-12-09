@@ -121,7 +121,7 @@ func (s *Service) NotifyTaskApprovalResult(ctx context.Context, input TaskApprov
 
 func (s *Service) submitTaskApprovalWake(ctx context.Context, taskID, content string) error {
 	if taskID == petTaskID {
-		return s.submitPetWake(ctx, content)
+		return s.submitPetWake(ctx, content, domain.PetWakeApprovalResult)
 	}
 	_, err := s.SubmitMessage(ctx, taskID, content)
 	return err

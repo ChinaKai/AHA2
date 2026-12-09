@@ -119,7 +119,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.IsIgnored() {
 		return
 	}
-	if _, err := s.submitPetWakeLocked(ctx, message, false, ""); err != nil {
+	if _, err := s.submitPetWakeLocked(ctx, message, false, domain.PetWake{Kind: domain.PetWakeTaskStatus}); err != nil {
 		if !errors.Is(err, errPetDisabled) {
 			log.Printf("notify pet task about watched task status: %v", err)
 		}

@@ -1013,7 +1013,7 @@ func (s *Service) submitMessageWithSource(ctx context.Context, taskID, agentID, 
 	result, err := s.submitMessageWithSourceResult(
 		ctx, taskID, agentID, content, attachmentIDs,
 		channelReceiptID, channelReceiptLeaseID, channelConversationID,
-		channelProvenance, sender, sourceKind, channelContinuation, nil, nil, "", "",
+		channelProvenance, sender, sourceKind, channelContinuation, nil, nil, domain.PetWake{}, "",
 	)
 	return result.Turn, err
 }
@@ -1054,7 +1054,7 @@ type localOwnerMessageMeta struct {
 	ClientRequestID string
 }
 
-func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, agentID, content string, attachmentIDs []string, channelReceiptID, channelReceiptLeaseID, channelConversationID string, channelProvenance map[string]any, sender, sourceKind string, channelContinuation bool, local *localOwnerMessageMeta, attachmentSource *store.TaskMessageAttachmentSource, petWorkFingerprint, reviewHead string) (submittedMessage, error) {
+func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, agentID, content string, attachmentIDs []string, channelReceiptID, channelReceiptLeaseID, channelConversationID string, channelProvenance map[string]any, sender, sourceKind string, channelContinuation bool, local *localOwnerMessageMeta, attachmentSource *store.TaskMessageAttachmentSource, wake domain.PetWake, reviewHead string) (submittedMessage, error) {
 	content = strings.TrimSpace(content)
 	if content == "" && len(attachmentIDs) == 0 {
 		return submittedMessage{}, fmt.Errorf("message or attachment is required")
@@ -1152,7 +1152,7 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 		round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessageAtHead(ctx, message, agentID, attachmentIDs, attachmentSource, reviewHead)
 		inserted = err == nil
 	} else if sourceKind == domain.PetWakeSourceKind {
-		round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID, petWorkFingerprint)
+		round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID, wake)
 		inserted = err == nil
 	} else if sourceKind == peerTaskMessageKind {
 		round, inbox, createdRound, err = s.store.EnqueuePeerTaskMessage(

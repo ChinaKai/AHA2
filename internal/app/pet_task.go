@@ -46,7 +46,7 @@ var petWorkspaceGuides = []string{
 const (
 	petProjectID   = "project_pet"
 	petWorkspaceID = "workspace_pet"
-	petTaskID      = "task_pet"
+	petTaskID      = domain.PetTaskID
 
 	// petTaskReasoningEffort and petTaskFilesystem are the Owner-chosen runtime
 	// defaults for the pet Task: high reasoning with full filesystem access so
@@ -361,25 +361,25 @@ func (s *Service) ensurePetTaskStarted(ctx context.Context, task domain.Task) {
 	if turns > 0 {
 		return
 	}
-	if _, err := s.enqueuePetWake(ctx, started.ID, petTaskIntro, ""); err != nil {
+	if _, err := s.enqueuePetWake(ctx, started.ID, petTaskIntro, domain.PetWake{Kind: domain.PetWakeAutonomous}); err != nil {
 		s.resetPetTaskDraft(ctx, started.ID)
 	}
 }
 
 // submitPetWake serializes notifications and autonomous submissions with
 // disabling the pet. Settings use the same lock as lazy Task startup.
-func (s *Service) submitPetWake(ctx context.Context, message string) error {
-	_, err := s.submitPetWakeWithMode(ctx, message, false, "")
+func (s *Service) submitPetWake(ctx context.Context, message, kind string) error {
+	_, err := s.submitPetWakeWithMode(ctx, message, false, domain.PetWake{Kind: kind})
 	return err
 }
 
-func (s *Service) submitPetWakeWithMode(ctx context.Context, message string, freeTime bool, workFingerprint string) (bool, error) {
+func (s *Service) submitPetWakeWithMode(ctx context.Context, message string, freeTime bool, wake domain.PetWake) (bool, error) {
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
-	return s.submitPetWakeLocked(ctx, message, freeTime, workFingerprint)
+	return s.submitPetWakeLocked(ctx, message, freeTime, wake)
 }
 
-func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeTime bool, workFingerprint string) (bool, error) {
+func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeTime bool, wake domain.PetWake) (bool, error) {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
 		return false, err
@@ -393,16 +393,16 @@ func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeT
 		message += petWakeActionContract(s.petUsesEnglish(ctx), assistant)
 	}
 	if freeTime || assistant.PetWakeMode == domain.PetWakeScheduled {
-		workFingerprint = ""
+		wake.WorkFingerprint = ""
 	}
-	return s.enqueuePetWake(ctx, petTaskID, message, workFingerprint)
+	return s.enqueuePetWake(ctx, petTaskID, message, wake)
 }
 
 // enqueuePetWake requires petTaskMu and an enabled assistant. It reports
 // whether the inbox write committed even when scheduling later failed.
-func (s *Service) enqueuePetWake(ctx context.Context, taskID, message, workFingerprint string) (bool, error) {
+func (s *Service) enqueuePetWake(ctx context.Context, taskID, message string, wake domain.PetWake) (bool, error) {
 	result, err := s.submitMessageWithSourceResult(ctx, taskID, "main", message, nil, "", "", "", nil,
-		"aha", domain.PetWakeSourceKind, false, nil, nil, workFingerprint, "")
+		"aha", domain.PetWakeSourceKind, false, nil, nil, wake, "")
 	return result.MessageID != "", err
 }
 

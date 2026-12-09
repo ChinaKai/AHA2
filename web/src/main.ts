@@ -53,6 +53,7 @@ import {
   renderTaskSkills,
   renderTaskReviewDecision,
   renderContextMetrics,
+  renderLiveInbox,
   usageNumber,
   validateAgentConfigInput,
 } from "./task_agents.js";
@@ -7027,6 +7028,7 @@ function taskCtxHtml(): string {
     || Boolean(state.selectedTask?.turns.some(turn => turn.agent_id === state.selectedTaskAgent && isActiveTurn(turn.status)));
   return `<div class="ctx-view">
     ${renderContextMetrics(context, sessionActionDisabled)}
+    ${renderLiveInbox(context.live_inbox)}
     <details class="prompt-snapshot" open><summary>${t("context.prompt")}</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || t("context.noPrompt"))}</div></details>
   </div>`;
 }

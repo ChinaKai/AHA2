@@ -4,6 +4,22 @@ import "time"
 
 const PetWakeSourceKind = "pet_wake"
 
+const (
+	PetTaskID             = "task_pet"
+	PetWakeTaskStatus     = "task_status"
+	PetWakeApprovalResult = "approval_result"
+	PetWakeAutonomous     = "autonomous"
+)
+
+type PetWake struct {
+	Kind            string
+	WorkFingerprint string
+}
+
+func ValidPetWakeKind(kind string) bool {
+	return kind == PetWakeTaskStatus || kind == PetWakeApprovalResult || kind == PetWakeAutonomous
+}
+
 // PetState is the owner-scoped, server-authoritative state of the web pet.
 // Position is stored as a normalized viewport coordinate plus a semantic zone
 // so desktop and mobile clients can render the same pet without sharing pixels.

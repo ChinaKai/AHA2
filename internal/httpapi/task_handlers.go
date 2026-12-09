@@ -917,6 +917,13 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 		"prompt_chars": latest.PromptChars, "context_window": latest.ContextWindow,
 		"usage": contextUsage, "context_percent": contextPercent, "metrics": metrics,
 	}
+	if agentID == "main" {
+		liveInbox, err := s.store.MainLiveInboxSnapshot(ctx, taskID)
+		if err != nil {
+			return nil, err
+		}
+		contextData["live_inbox"] = liveInbox
+	}
 	return map[string]any{
 		"ok": true, "task": task, "latest_round": round, "turns": turns,
 		"memory": compactTaskMemory(memory), "context": contextData,

@@ -144,6 +144,44 @@ func (f *petTaskFixture) turnCount(t *testing.T) int {
 	return count
 }
 
+func TestPetLiveInboxNotificationSources(t *testing.T) {
+	block := make(chan struct{})
+	fixture := newPetTaskFixtureWithExecutor(t, &stubExecutor{block: block})
+	defer close(block)
+	ctx, service, database := fixture.ctx, fixture.service, fixture.database
+	if _, err := service.OwnerAssistant(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := database.ActiveTurn(ctx, petTaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTurn(t, database, turn.ID, domain.TurnRunning)
+	task := fixture.petTask(t)
+	if err := database.UpsertPetTaskWatch(ctx, task.ID, "test watch", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	service.deliverPetTaskStatusMessage(task.ID, "watched task status note", false)
+	if err := service.submitTaskApprovalWake(ctx, task.ID, "approval resolved note"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.submitPetWake(ctx, "autonomous note", domain.PetWakeAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := service.claimLiveInbox(ctx, task, turn, 20)
+	if err != nil || len(claim.Messages) != 2 || claim.Messages[0].Payload["wake_kind"] != domain.PetWakeTaskStatus ||
+		claim.Messages[1].Payload["wake_kind"] != domain.PetWakeApprovalResult {
+		t.Fatalf("live notifications=%+v, err=%v", claim.Messages, err)
+	}
+	if !strings.Contains(claim.InjectionText, "watched task status note") || !strings.Contains(claim.InjectionText, "approval resolved note") ||
+		strings.Contains(claim.InjectionText, "autonomous note") || strings.Contains(claim.InjectionText, "authority=owner") {
+		t.Fatalf("live notification text: %s", claim.InjectionText)
+	}
+	if pending, err := database.PendingAgentInbox(ctx, task.ID, "main"); err != nil || len(pending) != 1 || pending[0].Payload["wake_kind"] != domain.PetWakeAutonomous {
+		t.Fatalf("pending=%+v, err=%v", pending, err)
+	}
+}
+
 func TestOwnerAssistantStartsNewPetTaskWithIntroduction(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	view, err := fixture.service.OwnerAssistant(fixture.ctx)

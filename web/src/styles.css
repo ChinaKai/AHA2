@@ -1917,6 +1917,12 @@ label.model-add-override { margin-block: 10px 4px; }
 .ctx-session-actions span { margin-right: auto; color: var(--muted); font-size: 10px; }
 .ctx-session-actions button { min-height: 30px; padding: 0 9px; font-size: 10px; }
 .prompt-snapshot { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--line); background: #fff; }
+.ctx-live-inbox { margin-top: 12px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); background: #fff; overflow-wrap: anywhere; }
+.ctx-live-inbox summary { cursor: pointer; font-weight: 700; }
+.ctx-live-inbox summary > span, .ctx-live-inbox > span, .ctx-live-inbox time, .ctx-live-inbox small { font-weight: 400; color: var(--muted); }
+.ctx-live-inbox-list { margin: 8px 0 0; padding: 0; list-style: none; }
+.ctx-live-inbox-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 12px; }
+.ctx-live-inbox-preview { flex: 1 1 9em; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .prompt-snapshot summary { cursor: pointer; font-weight: 700; }
 .prompt-snapshot-body { max-height: min(calc(60 * var(--layout-vh)),720px); overflow: auto; margin-top: 10px; padding: 12px; border: 1px solid #e2e8f0; background: #fafbfc; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
 .prompt-snapshot-body pre { max-height: none; }

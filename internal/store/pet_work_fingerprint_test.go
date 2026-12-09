@@ -21,7 +21,7 @@ func TestPetWorkWakeMigrationPreservesInbox(t *testing.T) {
 	now := time.Now().UTC()
 	_, inbox, _, err := db.EnqueuePetWake(ctx, domain.Message{
 		ID: "legacy-wake", TaskID: task.ID, Role: "user", Sender: "aha", Content: "legacy wake", CreatedAt: now,
-	}, "main", "")
+	}, "main", domain.PetWake{Kind: domain.PetWakeAutonomous})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,12 +63,12 @@ func TestLatestPetWorkWakeRequiresSuccessfulUnmixedMainTurn(t *testing.T) {
 	task := createStoreTestTask(t, db)
 	now := time.Now().UTC()
 	message := domain.Message{ID: "test-wake", TaskID: task.ID, Role: "user", Sender: "aha", Content: "wake", CreatedAt: now}
-	round, inbox, _, err := db.EnqueuePetWake(ctx, message, "main", "submitted-fingerprint")
+	round, inbox, _, err := db.EnqueuePetWake(ctx, message, "main", domain.PetWake{Kind: domain.PetWakeAutonomous, WorkFingerprint: "submitted-fingerprint"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inbox.Payload) != 0 {
-		t.Fatalf("internal wake metadata leaked to the inbox payload: %v", inbox.Payload)
+	if len(inbox.Payload) != 1 || inbox.Payload["wake_kind"] != domain.PetWakeAutonomous {
+		t.Fatalf("inbox payload must expose only the structured wake kind: %v", inbox.Payload)
 	}
 	turn := domain.Turn{
 		ID: "wake-turn", TaskID: task.ID, AgentID: "main", Sequence: 1, RoundID: round.ID, InputMessageID: message.ID,

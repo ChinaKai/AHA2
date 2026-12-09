@@ -224,14 +224,14 @@ func TestClaudeBillingPausesAutomaticWakesUntilExplicitRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "start wake", ""); err != nil || !queued {
+			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "start wake", domain.PetWake{Kind: domain.PetWakeAutonomous}); err != nil || !queued {
 				t.Fatalf("first wake: %t, %v", queued, err)
 			}
 			first, err := f.database.LatestTurnForAgent(f.ctx, task.ID, "main")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "queued before billing failed", ""); err != nil || !queued {
+			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "queued before billing failed", domain.PetWake{Kind: domain.PetWakeAutonomous}); err != nil || !queued {
 				t.Fatalf("race-test wake: %t, %v", queued, err)
 			}
 			close(allowBilling)
@@ -243,7 +243,7 @@ func TestClaudeBillingPausesAutomaticWakesUntilExplicitRecovery(t *testing.T) {
 			if err := f.database.CreateTurn(f.ctx, interrupted); err != nil {
 				t.Fatal(err)
 			}
-			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "blocked wake", ""); err != nil || queued {
+			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "blocked wake", domain.PetWake{Kind: domain.PetWakeAutonomous}); err != nil || queued {
 				t.Fatalf("billing wake: %t, %v", queued, err)
 			}
 			if pending, err := f.database.PendingAgentInbox(f.ctx, task.ID, "main"); err != nil || len(pending) != 0 || runs.Load() != 1 {
@@ -270,7 +270,7 @@ func TestClaudeBillingPausesAutomaticWakesUntilExplicitRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "wake after recovery", ""); err != nil || !queued {
+			if queued, err := f.service.enqueuePetWake(f.ctx, task.ID, "wake after recovery", domain.PetWake{Kind: domain.PetWakeAutonomous}); err != nil || !queued {
 				t.Fatalf("recovery wake: %t, %v", queued, err)
 			}
 			latest, err := f.database.LatestTurnForAgent(f.ctx, task.ID, "main")

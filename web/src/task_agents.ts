@@ -3,7 +3,7 @@ import {icon} from "./icons.js";
 import {currentLocale, t, tr} from "./i18n.js";
 import {fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
-import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskMemory, Turn} from "./types.js";
+import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskLiveInbox, TaskMemory, Turn} from "./types.js";
 import {stableTextSignature} from "./ui_helpers.js";
 
 export type TaskRealtimeState = "connecting" | "live" | "fallback";
@@ -163,6 +163,35 @@ export function renderContextMetrics(context: TaskContextDetail["context"], sess
   return `<section class="ctx-token-grid">${rows.map(([label, value, detail, id]) =>
     `<div><small>${label}</small><strong>${value}</strong><span>${detail}</span>${id ? `<div class="session-id-row"><code class="session-id" title="${escapeHTML(id)}">${escapeHTML(id)}</code><button type="button" class="icon-button" data-copy-session-id="${escapeHTML(id)}" title="${t("context.copySession")}" aria-label="${t("context.copySession")}">${icon("copy")}</button></div>` : ""}</div>`
   ).join("")}</section><div class="ctx-session-actions"><span>${escapeHTML(context.agent_id || "main")} · ${t("context.session")}</span><button type="button" data-session-action="compact" ${controlsDisabled ? "disabled" : ""}>${t("task.action.compact")}</button><button type="button" data-session-action="reset" class="danger" ${controlsDisabled ? "disabled" : ""}>${t("task.action.reset")}</button></div>`;
+}
+
+export function renderLiveInbox(inbox?: TaskLiveInbox): string {
+  if (!inbox) return "";
+  const heading = t("context.inbox.title");
+  const lookup = (key: string, fallback: string) => t(key) === key ? t(fallback) : t(key);
+  const turn = lookup(`context.inbox.turn.${inbox.turn_status}`, "context.unknown");
+  const turnLine = t("context.inbox.turnState", {state: turn});
+  if (!inbox.count) {
+    return `<section class="ctx-live-inbox"><strong>${heading}</strong> <span>${t("context.inbox.empty")} · ${turnLine}</span></section>`;
+  }
+  const elapsed = (at?: string) => {
+    const ms = durationMs(at);
+    return `<span${liveElapsedAttributes(ms, Boolean(at))}>${formatDuration(ms)}</span>`;
+  };
+  const rows = inbox.items.map(item => {
+    const source = lookup(`context.inbox.source.${item.wake_kind || item.source_kind}`, "context.inbox.source.other");
+    const status = item.status === "claimed_in_turn" ? t("context.inbox.claimed") : item.defer_reason
+      ? t("context.inbox.deferred", {reason: lookup(`context.inbox.reason.${item.defer_reason}`, "context.inbox.reason.source_not_live")})
+      : t("context.inbox.pending");
+    return `<li class="ctx-live-inbox-row">
+      <strong>${source}</strong><span class="ctx-live-inbox-preview" data-i18n-ignore title="${escapeHTML(item.preview)}">${escapeHTML(item.preview) || t("context.inbox.noPreview")}</span>
+      <time datetime="${escapeHTML(item.created_at)}">${escapeHTML(formatDateTime(item.created_at))}</time>
+      <span>${t("context.inbox.waited", {age: elapsed(item.created_at)})}</span><span>${status}</span>
+    </li>`;
+  }).join("");
+  const more = inbox.count > inbox.items.length ? `<small>${t("context.inbox.more", {count: inbox.items.length})}</small>` : "";
+  return `<details id="ctx-live-inbox" class="ctx-live-inbox"><summary>${heading} <span>${t("context.inbox.summary", {count: inbox.count, age: elapsed(inbox.oldest_at), turn: turnLine})}</span></summary>
+    <ul class="ctx-live-inbox-list">${rows}</ul>${more}</details>`;
 }
 
 export function contextPercent(turn: Turn): number {

@@ -336,7 +336,7 @@ func TestPetRuntimeWorkspaceDisableSwitchCancelsOnlyQueuedWakes(t *testing.T) {
 				t.Fatal(err)
 			}
 			wake := domain.Message{ID: "test-wake", TaskID: task.ID, Role: "user", Sender: "aha", Content: "wake", CreatedAt: f.createdAt}
-			round, item, _, err := f.database.EnqueuePetWake(f.ctx, wake, "main", "")
+			round, item, _, err := f.database.EnqueuePetWake(f.ctx, wake, "main", domain.PetWake{Kind: domain.PetWakeAutonomous})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -359,7 +359,7 @@ func TestPetRuntimeWorkspaceDisableSwitchCancelsOnlyQueuedWakes(t *testing.T) {
 			}
 			// A pending wake must roll back as well if this save is rejected.
 			wake.ID = "pending-wake"
-			if _, _, _, err := f.database.EnqueuePetWake(f.ctx, wake, "main", ""); err != nil {
+			if _, _, _, err := f.database.EnqueuePetWake(f.ctx, wake, "main", domain.PetWake{Kind: domain.PetWakeAutonomous}); err != nil {
 				t.Fatal(err)
 			}
 			view, err := f.service.UpdateOwnerPetSettings(f.ctx, PetSettingsInput{WorkspaceID: custom.ID, Actions: []string{"walk"}})

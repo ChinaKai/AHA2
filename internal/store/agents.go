@@ -404,14 +404,17 @@ func (s *Store) EnqueueOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "", "")
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, domain.PetWake{}, "")
 	return round, inbox, createdRound, err
 }
 
 // EnqueuePetWake identifies server-generated messages so disabling the pet
 // can cancel queued wakes while leaving owner messages and history intact.
-func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID, workFingerprint string) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil, workFingerprint, "")
+func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID string, wake domain.PetWake) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
+	if !domain.ValidPetWakeKind(wake.Kind) {
+		return domain.TaskRound{}, domain.AgentInboxItem{}, false, fmt.Errorf("invalid pet wake kind")
+	}
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil, wake, "")
 	return round, inbox, createdRound, err
 }
 
@@ -427,7 +430,7 @@ func (s *Store) EnqueueLocalOwnerMessage(
 	targetAgentID string,
 	attachmentIDs []string,
 ) (round domain.TaskRound, inbox domain.AgentInboxItem, createdRound, inserted, duplicate bool, messageID string, err error) {
-	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, "", "")
+	return s.enqueueUserMessage(ctx, message, targetAgentID, "owner", "owner_message", "owner_message", attachmentIDs, nil, domain.PetWake{}, "")
 }
 
 // EnqueuePetDelegatedMessage keeps a pet-sent message distinct from the
@@ -450,7 +453,7 @@ func (s *Store) EnqueuePetDelegatedMessageAtHead(
 	ctx context.Context, message domain.Message, targetAgentID string, attachmentIDs []string,
 	attachmentSource *TaskMessageAttachmentSource, reviewHead string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
-	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs, attachmentSource, "", reviewHead)
+	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "pet", "pet_delegate_message", "pet_delegate_message", attachmentIDs, attachmentSource, domain.PetWake{}, reviewHead)
 	return round, inbox, createdRound, err
 }
 
@@ -466,7 +469,7 @@ func (s *Store) EnqueuePeerTaskMessage(
 ) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
 	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(
 		ctx, message, targetAgentID, strings.TrimSpace(sourceTaskID),
-		"peer_task_message", "peer_task_message", attachmentIDs, attachmentSource, "", "",
+		"peer_task_message", "peer_task_message", attachmentIDs, attachmentSource, domain.PetWake{}, "",
 	)
 	return round, inbox, createdRound, err
 }
@@ -477,7 +480,7 @@ func (s *Store) enqueueUserMessage(
 	targetAgentID, sourceAgentID, sourceKind, routeKind string,
 	attachmentIDs []string,
 	attachmentSource *TaskMessageAttachmentSource,
-	petWorkFingerprint, reviewHead string,
+	wake domain.PetWake, reviewHead string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, bool, bool, string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -548,6 +551,9 @@ func (s *Store) enqueueUserMessage(
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
 	payload := map[string]any{}
+	if wake.Kind != "" {
+		payload["wake_kind"] = wake.Kind
+	}
 	if reviewHead != "" {
 		payload["pet_review_head"] = reviewHead
 	}
@@ -600,7 +606,7 @@ func (s *Store) enqueueUserMessage(
 			content,payload_json,status,batch_id,created_at,claimed_at,processed_at,pet_work_fingerprint
 		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		inbox.ID, inbox.TaskID, inbox.RoundID, inbox.TargetAgentID, inbox.SourceAgentID, inbox.SourceKind,
-		"", inbox.MessageID, inbox.Content, encodeJSON(inbox.Payload), inbox.Status, "", timeString(inbox.CreatedAt), "", "", petWorkFingerprint,
+		"", inbox.MessageID, inbox.Content, encodeJSON(inbox.Payload), inbox.Status, "", timeString(inbox.CreatedAt), "", "", wake.WorkFingerprint,
 	)
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
@@ -680,14 +686,14 @@ func (s *Store) EnqueueAgentRoute(ctx context.Context, item domain.AgentInboxIte
 	return true, tx.Commit()
 }
 
-func scanInbox(scanner interface{ Scan(...any) error }) (domain.AgentInboxItem, error) {
+func scanInbox(scanner interface{ Scan(...any) error }, extra ...any) (domain.AgentInboxItem, error) {
 	var item domain.AgentInboxItem
 	var payload, createdAt, claimedAt, processedAt string
-	err := scanner.Scan(
+	err := scanner.Scan(append([]any{
 		&item.Sequence, &item.ID, &item.TaskID, &item.RoundID, &item.TargetAgentID,
 		&item.SourceAgentID, &item.SourceKind, &item.SourceTurnID, &item.MessageID,
 		&item.Content, &payload, &item.Status, &item.BatchID, &createdAt, &claimedAt, &processedAt,
-	)
+	}, extra...)...)
 	item.Payload = decodeJSON(payload, map[string]any{})
 	item.CreatedAt = parseTime(createdAt)
 	item.ClaimedAt = parseTime(claimedAt)
@@ -733,64 +739,7 @@ func (s *Store) ClaimOwnerInboxForTurn(
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `
-		SELECT `+inboxColumns+` FROM agent_inbox
-		WHERE task_id=? AND target_agent_id=? AND round_id=? AND sequence>?
-		  AND status='pending'
-		  AND (source_kind IN ('owner_message','peer_task_message') OR `+liveChannelGroupMatchesTurn+`)
-		ORDER BY sequence LIMIT ?`,
-		taskID, agentID, roundID, after, turnID, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	var items []domain.AgentInboxItem
-	for rows.Next() {
-		item, err := scanInbox(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	items, err = recheckChannelGroupInbox(ctx, tx, taskID, items, now)
-	if err != nil {
-		return nil, err
-	}
-	for _, item := range items {
-		result, err := tx.ExecContext(ctx, `
-			UPDATE agent_inbox
-			SET status='delivered_in_turn',claimed_at=?,delivered_turn_id=?,delivered_at=?
-			WHERE id=? AND status='pending'`,
-			timeString(now), turnID, timeString(now), item.ID,
-		)
-		if err != nil {
-			return nil, err
-		}
-		affected, _ := result.RowsAffected()
-		if affected != 1 {
-			return nil, fmt.Errorf("owner inbox item changed concurrently")
-		}
-	}
-	if len(items) > 0 {
-		if err := markChannelTopicLiveHuman(ctx, tx, turnID); err != nil {
-			return nil, err
-		}
-	}
-	return items, tx.Commit()
+	return s.claimLiveInbox(ctx, taskID, agentID, roundID, turnID, after, limit, true)
 }
 
 func (s *Store) MarkLiveInboxProcessedForTurn(ctx context.Context, turnID string, processedAt time.Time) error {
@@ -827,13 +776,7 @@ func (s *Store) RequeueClaimedInboxForTurn(ctx context.Context, turnID string) (
 	return int(affected), nil
 }
 
-// ClaimOwnerInboxForLiveInjection atomically claims pending owner/channel,
-// pet-delegated and peer-Task messages for a running turn without waiting. A
-// claim is not a delivery: it stays claimed_in_turn until the backend confirms
-// the steer (Ack) or fails to inject it (Nack). Unlike the model-driven Wait
-// endpoint, this is called by the DSH control plugin at tool boundaries inside
-// the current turn. Bound Feishu group messages can join a running Turn
-// when its original input belongs to the same binding and topic.
+// ClaimOwnerInboxForLiveInjection reserves messages until the backend acks the steer.
 func (s *Store) ClaimOwnerInboxForLiveInjection(
 	ctx context.Context,
 	taskID, agentID, roundID, turnID string,
@@ -842,64 +785,7 @@ func (s *Store) ClaimOwnerInboxForLiveInjection(
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `
-		SELECT `+inboxColumns+` FROM agent_inbox
-		WHERE task_id=? AND target_agent_id=? AND round_id=?
-		  AND status='pending'
-		  AND (source_kind IN ('owner_message','peer_task_message')
-		       OR (source_kind='pet_delegate_message' AND json_extract(payload_json,'$.pet_review_head') IS NULL)
-		       OR `+liveChannelGroupMatchesTurn+`)
-		ORDER BY sequence LIMIT ?`,
-		taskID, agentID, roundID, turnID, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	var items []domain.AgentInboxItem
-	for rows.Next() {
-		item, scanErr := scanInbox(rows)
-		if scanErr != nil {
-			rows.Close()
-			return nil, scanErr
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	items, err = recheckChannelGroupInbox(ctx, tx, taskID, items, now)
-	if err != nil {
-		return nil, err
-	}
-	for _, item := range items {
-		result, execErr := tx.ExecContext(ctx, `
-			UPDATE agent_inbox
-			SET status='claimed_in_turn',claimed_at=?,delivered_turn_id=?
-			WHERE id=? AND status='pending'`,
-			timeString(now), turnID, item.ID,
-		)
-		if execErr != nil {
-			return nil, execErr
-		}
-		affected, _ := result.RowsAffected()
-		if affected != 1 {
-			return nil, fmt.Errorf("owner inbox item changed concurrently")
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return s.claimLiveInbox(ctx, taskID, agentID, roundID, turnID, 0, limit, false)
 }
 
 // AckLiveInboxForTurn confirms (delivered) or rolls back (failed) live-injection

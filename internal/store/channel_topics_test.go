@@ -321,3 +321,121 @@ func TestFeishuTopicLiveInboxMatchesTurnAndRechecksPermission(t *testing.T) {
 		t.Fatalf("messages for another Turn did not stay pending, or revoked item %s survived: %v, %v", revoked.ID, items, err)
 	}
 }
+
+func TestFeishuLiveInboxAnchorsOwnerTurn(t *testing.T) {
+	ctx := t.Context()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	task, round, turn := liveInboxTestTurn(t, database)
+	otherTask := createStoreTestTask(t, database)
+	instance, firstConversation := createDeliveryTestInstance(t, database)
+	now := time.Now().UTC()
+	foreignConversation := firstConversation
+	foreignConversation.ID, foreignConversation.ScopeKey, foreignConversation.ExternalChatID = domain.NewID("conversation"), "oc_foreign", "oc_foreign"
+	foreignConversation.HostTaskID = createStoreTestTask(t, database).ID
+	if err := database.CreateChannelConversation(ctx, foreignConversation, domain.ChannelSession{
+		ID: domain.NewID("session"), ConversationID: foreignConversation.ID, Generation: 1,
+		Mode: "group_qa", Status: "active", StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enqueue := func(id, thread, taskID string, conversation domain.ChannelConversation) domain.AgentInboxItem {
+		t.Helper()
+		route, err := database.ActiveChannelTaskRouteForTask(ctx, taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		envelope := domain.ChannelInboundEnvelope{ExternalChatID: conversation.ExternalChatID, ThreadID: thread, MentionedBot: true}
+		if _, _, err := database.ReceiveChannelGroupMessage(ctx, domain.ChannelInboxReceipt{
+			ID: id, InstanceID: instance.ID, ExternalEventID: id, EventType: "message",
+			State: "received", ReceivedAt: now, OccurredAt: now, PayloadDigest: id,
+			NormalizedPayload: map[string]any{"external_chat_id": conversation.ExternalChatID, "thread_id": thread, "mentioned_bot": true},
+		}, route, envelope); err != nil {
+			t.Fatal(err)
+		}
+		leases, err := database.ClaimChannelInbox(ctx, 10, now, time.Minute)
+		if err != nil || len(leases) != 1 || leases[0].ID != id {
+			t.Fatalf("lease=%+v, err=%v", leases, err)
+		}
+		group, err := database.ChannelGroupReceipt(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, item, _, inserted, err := database.EnqueueChannelOwnerMessage(ctx, id, leases[0].LeaseID, conversation.ID,
+			domain.Message{ID: domain.NewID("message"), TaskID: taskID, Role: "user", Content: id, CreatedAt: now}, "main",
+			map[string]any{"group_batch_id": group.BatchID, "conversation_id": conversation.ID, "thread_id": thread, "inbound_receipt_id": id})
+		if err != nil || !inserted {
+			t.Fatalf("enqueue inserted=%v, err=%v", inserted, err)
+		}
+		return item
+	}
+	firstRoute, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, firstConversation.ID, task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, foreignConversation.ID, otherTask.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	foreign := enqueue("foreign-task", "thread", otherTask.ID, foreignConversation)
+	first := enqueue("first-channel", "thread", task.ID, firstConversation)
+	otherThread := enqueue("other-thread", "other", task.ID, firstConversation)
+	sameTopic := enqueue("same-topic", "thread", task.ID, firstConversation)
+	items, err := database.ClaimOwnerInboxForLiveInjection(ctx, task.ID, "main", round.ID, turn.ID, 1)
+	if err != nil || len(items) != 1 || items[0].ID != first.ID {
+		t.Fatalf("first claim=%+v, err=%v", items, err)
+	}
+	snapshot, err := database.MainLiveInboxSnapshot(ctx, task.ID)
+	if err != nil || snapshot.Count != 3 || snapshot.Items[0].Status != "claimed_in_turn" || snapshot.Items[0].ClaimedAt == "" ||
+		snapshot.Items[1].DeferReason != "channel_topic_mismatch" || snapshot.Items[2].DeferReason != "" {
+		t.Fatalf("channel snapshot=%+v, err=%v", snapshot, err)
+	}
+	for _, receipt := range []string{foreign.Content, otherThread.Content} {
+		if _, _, _, err := database.EnqueueAgentChannelReplyWithMentions(ctx, task.ID, turn.ID, "", receipt, "reply", nil, nil, now); err == nil {
+			t.Fatalf("unclaimed receipt %q accepted for reply", receipt)
+		}
+	}
+	if _, err := database.AckLiveInboxForTurn(ctx, task.ID, "main", turn.ID, []string{first.ID}, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if contextForReply, err := database.ChannelContextForReceipt(ctx, task.ID, turn.ID, first.Content); err != nil || contextForReply["thread_id"] != "thread" {
+		t.Fatalf("first live reply context=%+v, err=%v", contextForReply, err)
+	}
+	items, err = database.ClaimOwnerInboxForLiveInjection(ctx, task.ID, "main", round.ID, turn.ID, 20)
+	if err != nil || len(items) != 1 || items[0].ID != sameTopic.ID {
+		t.Fatalf("later claim=%+v, err=%v", items, err)
+	}
+	if err := database.SetChannelTopicReplyDecision(ctx, turn.ID, firstConversation.ID, "thread", "end", "done"); err != nil {
+		t.Fatal(err)
+	}
+	afterEnd := enqueue("after-end", "thread", task.ID, firstConversation)
+	items, err = database.ClaimOwnerInboxForLiveInjection(ctx, task.ID, "main", round.ID, turn.ID, 20)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("claim after end=%+v, err=%v", items, err)
+	}
+	snapshot, err = database.MainLiveInboxSnapshot(ctx, task.ID)
+	if err != nil || snapshot.Count != 3 || snapshot.Items[2].Preview != afterEnd.Content || snapshot.Items[2].DeferReason != "channel_topic_ended" {
+		t.Fatalf("snapshot after end=%+v, err=%v", snapshot, err)
+	}
+	rebound, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, firstConversation.ID, task.ID, now)
+	if err != nil || rebound.ID == firstRoute.ID {
+		t.Fatalf("rebind=%+v, err=%v", rebound, err)
+	}
+	otherRoute := enqueue("other-route", "thread", task.ID, firstConversation)
+	snapshot, err = database.MainLiveInboxSnapshot(ctx, task.ID)
+	if err != nil || snapshot.Count != 4 || snapshot.Items[3].Preview != otherRoute.Content || snapshot.Items[3].DeferReason != "channel_topic_mismatch" {
+		t.Fatalf("snapshot after rebind=%+v, err=%v", snapshot, err)
+	}
+	items, err = database.ClaimOwnerInboxForLiveInjection(ctx, task.ID, "main", round.ID, turn.ID, 20)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("claim after rebind=%+v, err=%v", items, err)
+	}
+	if _, _, _, err := database.EnqueueAgentChannelReplyWithMentions(ctx, task.ID, turn.ID, "", otherRoute.Content, "reply", nil, nil, now); err == nil {
+		t.Fatal("unclaimed route receipt accepted for reply")
+	}
+	if items, err := database.PendingAgentInbox(ctx, otherTask.ID, "main"); err != nil || len(items) != 1 || items[0].ID != foreign.ID {
+		t.Fatalf("foreign inbox=%+v, err=%v", items, err)
+	}
+}

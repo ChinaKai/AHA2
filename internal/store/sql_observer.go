@@ -36,12 +36,13 @@ func (c observedConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	return &observedConn{Conn: conn, observe: c.observe}, nil
 }
 
-// observedConn implements only the context exec/query interfaces. When the
-// underlying driver lacks one, database/sql falls back to prepare on the
-// promoted driver.Conn methods.
 type observedConn struct {
 	driver.Conn
 	observe func(string)
+}
+
+func (c *observedConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	return c.Conn.(driver.ConnBeginTx).BeginTx(ctx, options)
 }
 
 func (c *observedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {

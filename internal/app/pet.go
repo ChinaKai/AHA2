@@ -306,7 +306,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	if freeDay != "" {
 		message = petFreeTimeMessage(english, assistant.PetFreeUsed, assistant.PetFreeDailyTurns, page, input.Layout)
 	}
-	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "", workFingerprint)
+	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "", domain.PetWake{Kind: domain.PetWakeAutonomous, WorkFingerprint: workFingerprint})
 	if !queued {
 		s.releasePetBrainRun(deviceID, now)
 		return PetBrainResult{}, err

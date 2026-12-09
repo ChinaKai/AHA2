@@ -1,0 +1,353 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+)
+
+type liveInboxTurn struct {
+	id, roundID, batchID, status, backendFinishedAt string
+}
+
+func readLiveInboxTurn(ctx context.Context, tx *sql.Tx, taskID, agentID, turnID string) (liveInboxTurn, error) {
+	var turn liveInboxTurn
+	query := `SELECT id,round_id,inbox_batch_id,status,backend_finished_at FROM turns WHERE task_id=? AND agent_id=?`
+	args := []any{taskID, agentID}
+	if turnID == "" {
+		query += ` AND status IN ('queued','preparing','starting','running','waiting') ORDER BY sequence DESC LIMIT 1`
+	} else {
+		query += ` AND id=?`
+		args = append(args, turnID)
+	}
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&turn.id, &turn.roundID, &turn.batchID, &turn.status, &turn.backendFinishedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return turn, err
+}
+
+func (turn liveInboxTurn) state() string {
+	if turn.id == "" {
+		return "idle"
+	}
+	if turn.backendFinishedAt != "" {
+		return "finalizing"
+	}
+	return turn.status
+}
+
+func (turn liveInboxTurn) deferReason() string {
+	switch turn.state() {
+	case "starting", "running":
+		return ""
+	case "queued", "preparing", "waiting":
+		return "turn_not_ready"
+	case "finalizing":
+		return "turn_finalizing"
+	default:
+		return "no_active_turn"
+	}
+}
+
+type liveChannelTopic struct {
+	routeID, conversationID, threadID string
+}
+
+type liveInboxEligibility struct {
+	turn         liveInboxTurn
+	anchor       liveChannelTopic
+	anchorLoaded bool
+}
+
+const liveInboxCandidatePageSize = 50
+
+var liveChannelAnchorQuery = `
+	SELECT COALESCE(receipt.route_id,''),receipt.conversation_id,receipt.thread_id
+	FROM agent_inbox origin JOIN channel_group_receipts receipt
+	  ON receipt.receipt_id=json_extract(origin.payload_json,'$.channel_receipt_id')
+	WHERE origin.sequence IN (` + turnInboxScope + `)
+	  AND origin.source_kind='channel_group_message' AND receipt.target_task_id=?1
+	  AND origin.round_id=?5 AND origin.status IN ('claimed','claimed_in_turn','delivered_in_turn','processed')
+	ORDER BY (origin.delivered_turn_id=?4) ASC, origin.sequence LIMIT 1`
+
+func (eligibility *liveInboxEligibility) loadAnchor(ctx context.Context, tx *sql.Tx, taskID, agentID string) error {
+	if eligibility.anchorLoaded {
+		return nil
+	}
+	turn := eligibility.turn
+	err := tx.QueryRowContext(ctx, liveChannelAnchorQuery, taskID, agentID, turn.batchID, turn.id, turn.roundID).Scan(&eligibility.anchor.routeID, &eligibility.anchor.conversationID, &eligibility.anchor.threadID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	eligibility.anchorLoaded = true
+	return nil
+}
+
+func liveWakeKind(item domain.AgentInboxItem) string {
+	kind := stringValue(item.Payload["wake_kind"])
+	if item.SourceKind == domain.PetWakeSourceKind && domain.ValidPetWakeKind(kind) {
+		return kind
+	}
+	return ""
+}
+
+func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem) (string, error) {
+	if reason := eligibility.turn.deferReason(); reason != "" {
+		return reason, nil
+	}
+	if item.RoundID != eligibility.turn.roundID {
+		return "round_mismatch", nil
+	}
+	switch item.SourceKind {
+	case "owner_message", "peer_task_message":
+		return "", nil
+	case "pet_delegate_message":
+		if item.Payload["pet_review_head"] == nil {
+			return "", nil
+		}
+	case domain.PetWakeSourceKind:
+		if item.TaskID != domain.PetTaskID || item.TargetAgentID != "main" {
+			break
+		}
+		switch liveWakeKind(item) {
+		case domain.PetWakeTaskStatus, domain.PetWakeApprovalResult:
+			return "", nil
+		case domain.PetWakeAutonomous:
+			return "autonomous_wake", nil
+		}
+	case "channel_group_message":
+		return eligibility.channelDeferReason(ctx, tx, item)
+	}
+	return "source_not_live", nil
+}
+
+func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem) (string, error) {
+	if err := eligibility.loadAnchor(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
+		return "", err
+	}
+	receiptID := stringValue(item.Payload["channel_receipt_id"])
+	var incoming liveChannelTopic
+	err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(route_id,''),conversation_id,thread_id FROM channel_group_receipts
+		WHERE receipt_id=? AND target_task_id=?`, receiptID, item.TaskID,
+	).Scan(&incoming.routeID, &incoming.conversationID, &incoming.threadID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "channel_receipt_mismatch", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if anchor := eligibility.anchor; anchor.conversationID != "" && anchor != incoming {
+		return "channel_topic_mismatch", nil
+	}
+	decision, _, err := channelTopicDecisionTx(ctx, tx, eligibility.turn.id, incoming.conversationID, incoming.threadID)
+	if err != nil {
+		return "", err
+	}
+	if decision == "end" {
+		return "channel_topic_ended", nil
+	}
+	err = checkGroupInboxRoute(ctx, tx, receiptID, item.TaskID)
+	if errors.Is(err, ErrChannelGroupUnbound) || errors.Is(err, ErrChannelGroupNotAllowed) {
+		return err.Error(), nil
+	}
+	if err == nil {
+		eligibility.anchor = incoming
+	}
+	return "", err
+}
+
+func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, turnID string, after int64, limit int, wait bool) ([]domain.AgentInboxItem, error) {
+	if turnID == "" {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	turn, err := readLiveInboxTurn(ctx, tx, taskID, agentID, turnID)
+	if err != nil || turn.deferReason() != "" || turn.roundID != roundID {
+		return nil, err
+	}
+	eligibility := liveInboxEligibility{turn: turn}
+	now := time.Now().UTC()
+	var items []domain.AgentInboxItem
+	for len(items) < limit {
+		candidates, err := liveInboxCandidates(ctx, tx, taskID, agentID, roundID, after, wait)
+		if err != nil {
+			return nil, err
+		}
+		if len(candidates) == 0 {
+			break
+		}
+		for _, item := range candidates {
+			after = item.Sequence
+			reason, err := eligibility.deferReason(ctx, tx, item)
+			if err != nil {
+				return nil, err
+			}
+			if reason == ErrChannelGroupUnbound.Error() || reason == ErrChannelGroupNotAllowed.Error() {
+				if err := suppressChannelInboxItem(ctx, tx, item, reason, now); err != nil {
+					return nil, err
+				}
+			}
+			if reason != "" {
+				continue
+			}
+			items = append(items, item)
+			if len(items) == limit {
+				break
+			}
+		}
+		if len(candidates) < liveInboxCandidatePageSize {
+			break
+		}
+	}
+	status, deliveredAt := "claimed_in_turn", ""
+	if wait {
+		status, deliveredAt = "delivered_in_turn", timeString(now)
+	}
+	for _, item := range items {
+		result, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status=?,claimed_at=?,delivered_turn_id=?,delivered_at=?
+			WHERE id=? AND status='pending'`, status, timeString(now), turnID, deliveredAt, item.ID)
+		if err != nil {
+			return nil, err
+		}
+		if affected, _ := result.RowsAffected(); affected != 1 {
+			return nil, fmt.Errorf("owner inbox item changed concurrently")
+		}
+	}
+	if wait && len(items) > 0 {
+		if err := markChannelTopicLiveHuman(ctx, tx, turnID); err != nil {
+			return nil, err
+		}
+	}
+	return items, tx.Commit()
+}
+
+func liveInboxCandidates(ctx context.Context, tx *sql.Tx, taskID, agentID, roundID string, after int64, wait bool) ([]domain.AgentInboxItem, error) {
+	sources := `'owner_message','peer_task_message','channel_group_message'`
+	if !wait {
+		sources += `,'pet_delegate_message','pet_wake'`
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+` FROM agent_inbox
+		WHERE task_id=? AND target_agent_id=? AND round_id=? AND status='pending' AND sequence>?
+		  AND source_kind IN (`+sources+`) ORDER BY sequence LIMIT ?`, taskID, agentID, roundID, after, liveInboxCandidatePageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []domain.AgentInboxItem
+	for rows.Next() {
+		item, err := scanInbox(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+type LiveInboxSnapshot struct {
+	TurnStatus string                 `json:"turn_status"`
+	Count      int                    `json:"count"`
+	OldestAt   string                 `json:"oldest_at,omitempty"`
+	Items      []LiveInboxPreviewItem `json:"items"`
+}
+
+type LiveInboxPreviewItem struct {
+	SourceKind  string `json:"source_kind"`
+	WakeKind    string `json:"wake_kind"`
+	Preview     string `json:"preview"`
+	CreatedAt   string `json:"created_at"`
+	ClaimedAt   string `json:"claimed_at"`
+	DeliveredAt string `json:"delivered_at"`
+	SteeredAt   string `json:"steered_at"`
+	Status      string `json:"status"`
+	DeferReason string `json:"defer_reason"`
+}
+
+func (s *Store) MainLiveInboxSnapshot(ctx context.Context, taskID string) (LiveInboxSnapshot, error) {
+	const agentID = "main"
+	snapshot := LiveInboxSnapshot{Items: []LiveInboxPreviewItem{}}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return snapshot, err
+	}
+	defer tx.Rollback()
+	turn, err := readLiveInboxTurn(ctx, tx, taskID, agentID, "")
+	if err != nil {
+		return snapshot, err
+	}
+	snapshot.TurnStatus = turn.state()
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(rtrim(created_at,'Z')) || 'Z','')
+		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn')`,
+		taskID, agentID).Scan(&snapshot.Count, &snapshot.OldestAt); err != nil {
+		return snapshot, err
+	}
+	if snapshot.Count == 0 {
+		return snapshot, tx.Commit()
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+`,delivered_at,steered_at
+		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn')
+		ORDER BY sequence LIMIT 20`, taskID, agentID)
+	if err != nil {
+		return snapshot, err
+	}
+	defer rows.Close()
+	var items []domain.AgentInboxItem
+	for rows.Next() {
+		var preview LiveInboxPreviewItem
+		item, err := scanInbox(rows, &preview.DeliveredAt, &preview.SteeredAt)
+		if err != nil {
+			return snapshot, err
+		}
+		preview.SourceKind, preview.WakeKind = item.SourceKind, liveWakeKind(item)
+		preview.Preview, preview.Status = liveInboxPreview(item.Content), item.Status
+		preview.CreatedAt, preview.ClaimedAt = timeString(item.CreatedAt), timeString(item.ClaimedAt)
+		snapshot.Items = append(snapshot.Items, preview)
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return snapshot, err
+	}
+	if err := rows.Close(); err != nil {
+		return snapshot, err
+	}
+	eligibility := liveInboxEligibility{turn: turn}
+	for index, item := range items {
+		if item.Status == "pending" {
+			reason, err := eligibility.deferReason(ctx, tx, item)
+			if err != nil {
+				return snapshot, err
+			}
+			snapshot.Items[index].DeferReason = reason
+		}
+	}
+	return snapshot, tx.Commit()
+}
+
+var sensitiveInboxText = regexp.MustCompile(`(?i)://|-----BEGIN|凭据|密码|密钥|令牌|口令|\b(?:sk-(?:ant-)?|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|AIza|eyJ)[a-z\d_./+-]{8,}|\b[\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|credential)[\w-]*\b|\b(?:bearer|basic)\s+\S+|[a-z\d_-]{40,}`)
+
+func liveInboxPreview(content string) string {
+	singleLine := strings.Join(strings.FieldsFunc(content, func(char rune) bool {
+		return unicode.IsSpace(char) || unicode.IsControl(char) || unicode.Is(unicode.Cf, char)
+	}), " ")
+	if sensitiveInboxText.MatchString(content) || sensitiveInboxText.MatchString(singleLine) {
+		return ""
+	}
+	runes := []rune(singleLine)
+	if len(runes) > 120 {
+		return string(runes[:119]) + "…"
+	}
+	return singleLine
+}

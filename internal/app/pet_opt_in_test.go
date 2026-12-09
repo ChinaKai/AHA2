@@ -58,7 +58,7 @@ func TestPetExplicitOptInAcrossModelChanges(t *testing.T) {
 	waitForTurn(t, db, introduction.ID, domain.TurnRunning)
 
 	// Queue a wake while the introduction is still running, then disable.
-	if err := service.submitPetWake(ctx, "Background wake"); err != nil {
+	if err := service.submitPetWake(ctx, "Background wake", domain.PetWakeTaskStatus); err != nil {
 		t.Fatal(err)
 	}
 	if pending, err := db.PendingAgentInbox(ctx, petTaskID, "main"); err != nil || len(pending) != 1 || pending[0].SourceKind != domain.PetWakeSourceKind {
@@ -74,7 +74,7 @@ func TestPetExplicitOptInAcrossModelChanges(t *testing.T) {
 	if _, err := service.AskOwnerPetBrain(ctx, PetBrainContext{DeviceID: "disabled", IdleSeconds: 900}); !errors.Is(err, errPetDisabled) {
 		t.Fatalf("direct brain call after disable = %v", err)
 	}
-	if err := service.submitPetWake(ctx, "Delayed notification"); !errors.Is(err, errPetDisabled) {
+	if err := service.submitPetWake(ctx, "Delayed notification", domain.PetWakeApprovalResult); !errors.Is(err, errPetDisabled) {
 		t.Fatalf("delayed wake after disable = %v", err)
 	}
 

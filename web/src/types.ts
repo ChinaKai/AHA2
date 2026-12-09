@@ -1337,6 +1337,23 @@ export interface TaskDetail {
   server_time_ms: number;
 }
 
+export interface TaskLiveInbox {
+  turn_status: string;
+  count: number;
+  oldest_at?: string;
+  items: {
+    source_kind: string;
+    wake_kind?: string;
+    preview: string;
+    created_at: string;
+    claimed_at?: string;
+    delivered_at?: string;
+    steered_at?: string;
+    status: "pending" | "claimed_in_turn";
+    defer_reason?: string;
+  }[];
+}
+
 export interface TaskContextDetail {
   task: Task;
   latest_round?: TaskRound;
@@ -1350,6 +1367,7 @@ export interface TaskContextDetail {
     context_window?: number;
     usage?: Record<string, number>;
     context_percent?: number;
+    live_inbox?: TaskLiveInbox;
     metrics?: {
       total_tokens?: number;
       history_tokens?: number;

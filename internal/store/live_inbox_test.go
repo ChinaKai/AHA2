@@ -112,6 +112,10 @@ func TestClaimAckLiveInbox(t *testing.T) {
 	task, round, turn := liveInboxTestTurn(t, database)
 	first := insertLiveInboxItem(t, database, task, round, "first")
 	second := insertLiveInboxItem(t, database, task, round, "second")
+	snapshot, err := database.MainLiveInboxSnapshot(ctx, task.ID)
+	if err != nil || snapshot.Count != 2 || snapshot.TurnStatus != "running" || len(snapshot.Items) != 2 {
+		t.Fatalf("live inbox snapshot = %+v, %v", snapshot, err)
+	}
 
 	items, err := database.ClaimOwnerInboxForLiveInjection(ctx, task.ID, "main", round.ID, turn.ID, 20)
 	if err != nil || len(items) != 2 || items[0].ID != first || items[1].ID != second {
@@ -295,6 +299,117 @@ func TestRequeueUnacknowledgedLiveInboxAtTurnEnd(t *testing.T) {
 	}
 }
 
+func TestPetWakeLiveInboxAndNextTurn(t *testing.T) {
+	ctx := t.Context()
+	database := openDataRetentionTestStore(t)
+	ordinary, ordinaryRound, ordinaryTurn := liveInboxTestTurn(t, database)
+	snapshot, err := database.RuntimeSnapshot(ctx, ordinary.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pet := ordinary
+	pet.ID, pet.Code = domain.PetTaskID, ""
+	snapshot.ID = domain.NewID("runtime")
+	pet.RuntimeConfigSnapshotID = snapshot.ID
+	if pet, err = database.CreateTaskWithSnapshot(ctx, snapshot, pet); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	enqueue := func(task domain.Task, content, kind string) (domain.TaskRound, domain.AgentInboxItem) {
+		t.Helper()
+		round, item, _, err := database.EnqueuePetWake(ctx, domain.Message{
+			ID: domain.NewID("message"), TaskID: task.ID, Role: "user", Content: content, CreatedAt: now,
+		}, "main", domain.PetWake{Kind: kind})
+		if err != nil || item.Payload["wake_kind"] != kind {
+			t.Fatalf("enqueue %s: %+v, %v", kind, item, err)
+		}
+		return round, item
+	}
+	_, _ = enqueue(ordinary, "Not a pet Task", domain.PetWakeTaskStatus)
+	items, err := database.ClaimOwnerInboxForLiveInjection(ctx, ordinary.ID, "main", ordinaryRound.ID, ordinaryTurn.ID, 20)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("ordinary Task claimed pet wakes: %+v, %v", items, err)
+	}
+	round, start := enqueue(pet, "Start the pet turn", domain.PetWakeAutonomous)
+	newTurn := func() domain.Turn {
+		return domain.Turn{
+			ID: domain.NewID("turn"), TaskID: pet.ID, RoundID: round.ID, AgentID: "main", InputMessageID: start.MessageID,
+			Status: domain.TurnRunning, Attempt: 1, Required: true, QueuedAt: now,
+			RuntimeConfigSnapshotID: pet.RuntimeConfigSnapshotID, InboxBatchID: domain.NewID("batch"),
+		}
+	}
+	turn, _, err := database.ClaimInboxAndCreateTurn(ctx, newTurn(), []domain.AgentInboxItem{start}, nil)
+	if err != nil || turn.ID == "" {
+		t.Fatalf("start pet = %+v, %v", turn, err)
+	}
+	_, status := enqueue(pet, "Update\nready", domain.PetWakeTaskStatus)
+	_, approval := enqueue(pet, "Approved", domain.PetWakeApprovalResult)
+	_, autonomous := enqueue(pet, "Autonomous", domain.PetWakeAutonomous)
+	legacy := insertLiveInboxItemWithSource(t, database, pet, round.ID, "aha", domain.PetWakeSourceKind, "pending", "[审批结果] no structured kind")
+	stale, err := database.PendingAgentInbox(ctx, pet.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err = database.ClaimOwnerInboxForLiveInjection(ctx, pet.ID, "main", round.ID, turn.ID, 20)
+	if err != nil || len(items) != 2 || items[0].ID != status.ID || items[1].ID != approval.ID {
+		t.Fatalf("pet live claim = %+v, %v", items, err)
+	}
+	if _, err := database.AckLiveInboxForTurn(ctx, pet.ID, "main", turn.ID, []string{status.ID}, true, now); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := database.MainLiveInboxSnapshot(ctx, pet.ID)
+	if err != nil || preview.Count != 3 || preview.Items[1].DeferReason != "autonomous_wake" || preview.Items[2].DeferReason != "source_not_live" {
+		t.Fatalf("running pet snapshot=%+v, err=%v", preview, err)
+	}
+	if _, err := database.db.ExecContext(ctx, `UPDATE turns SET backend_finished_at=? WHERE id=?`, timeString(now), turn.ID); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = database.MainLiveInboxSnapshot(ctx, pet.ID)
+	if err != nil || preview.TurnStatus != "finalizing" || preview.Count != 3 || preview.Items[0].WakeKind != domain.PetWakeApprovalResult ||
+		preview.Items[0].Status != "claimed_in_turn" || preview.Items[1].DeferReason != "turn_finalizing" {
+		t.Fatalf("finalizing snapshot=%+v, err=%v", preview, err)
+	}
+	if items, err := database.ClaimOwnerInboxForLiveInjection(ctx, pet.ID, "main", round.ID, turn.ID, 20); err != nil || len(items) != 0 {
+		t.Fatalf("finalizing turn still claims = %+v, %v", items, err)
+	}
+	finishLiveInboxTurnRow(t, database, turn.ID)
+	if count, err := database.RequeueClaimedInboxForTurn(ctx, turn.ID); err != nil || count != 1 {
+		t.Fatalf("requeue unacked = %d, %v", count, err)
+	}
+	if err := database.MarkLiveInboxProcessedForTurn(ctx, turn.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	_, items, err = database.ClaimInboxAndCreateTurn(ctx, newTurn(), stale, nil)
+	if err != nil || len(items) != 3 || items[0].ID != approval.ID || items[1].ID != autonomous.ID || items[2].ID != legacy {
+		t.Fatalf("stale scheduler snapshot redelivered acked wake or lost unacked wake: %+v, %v", items, err)
+	}
+}
+
+func TestLiveInboxSnapshotLimitsAndSanitizes(t *testing.T) {
+	database := openDataRetentionTestStore(t)
+	task, round, _ := liveInboxTestTurn(t, database)
+	if _, err := database.UpsertTaskAgent(t.Context(), domain.TaskAgent{
+		TaskID: task.ID, AgentID: "helper", Role: "worker", Status: "idle", RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	other := createStoreTestTask(t, database)
+	otherRound := insertLiveInboxTestRound(t, database, other)
+	insertLiveInboxItem(t, database, other, otherRound, "Private to another task")
+	insertLiveInboxItemForTargetAgent(t, database, task, round.ID, "helper", "owner", "owner_message", "pending", "Private to helper")
+	insertLiveInboxItem(t, database, task, round, "一\n二\r\n三\u2028四")
+	insertLiveInboxItem(t, database, task, round, "share this\nAuthorization: Bearer test-only-sensitive")
+	insertLiveInboxItem(t, database, task, round, strings.Repeat("测", 200))
+	for range 20 {
+		insertLiveInboxItem(t, database, task, round, "pending note")
+	}
+	preview, err := database.MainLiveInboxSnapshot(t.Context(), task.ID)
+	if err != nil || preview.Count != 23 || len(preview.Items) != 20 || preview.OldestAt == "" ||
+		preview.Items[0].Preview != "一 二 三 四" || preview.Items[1].Preview != "" || preview.Items[2].Preview != strings.Repeat("测", 119)+"…" {
+		t.Fatalf("snapshot scope, size or preview incorrect: %+v, %v", preview, err)
+	}
+}
+
 // finishLiveInboxTurnRow makes the fixture Turn terminal so
 // ClaimInboxAndCreateTurn's active-Turn guard lets the stale claim proceed.
 func finishLiveInboxTurnRow(t *testing.T, database *Store, turnID string) {
@@ -404,7 +519,6 @@ func TestClaimInboxAndCreateTurnSkipsLiveDeliveredSnapshot(t *testing.T) {
 	}
 	defer database.Close()
 	task, round, turn := liveInboxTestTurn(t, database)
-	finishLiveInboxTurnRow(t, database, turn.ID)
 	now := time.Now().UTC()
 	itemID := insertLiveInboxItem(t, database, task, round, "delivered while scheduling")
 	items, err := database.PendingAgentInbox(ctx, task.ID, "main")
@@ -418,6 +532,7 @@ func TestClaimInboxAndCreateTurnSkipsLiveDeliveredSnapshot(t *testing.T) {
 	if _, err := database.AckLiveInboxForTurn(ctx, task.ID, "main", turn.ID, []string{itemID}, true, now); err != nil {
 		t.Fatal(err)
 	}
+	finishLiveInboxTurnRow(t, database, turn.ID)
 	if err := database.MarkLiveInboxProcessedForTurn(ctx, turn.ID, now); err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +695,6 @@ func TestClaimInboxAndCreateTurnRendersOnlyClaimedItems(t *testing.T) {
 	}
 	defer database.Close()
 	task, round, turn := liveInboxTestTurn(t, database)
-	finishLiveInboxTurnRow(t, database, turn.ID)
 	now := time.Now().UTC()
 	liveID := insertLiveInboxItem(t, database, task, round, "already steered owner text")
 	assignmentID := insertLiveInboxItemWithSource(t, database, task, round.ID, "main", "assignment", "pending", "pending assignment text")
@@ -595,6 +709,7 @@ func TestClaimInboxAndCreateTurnRendersOnlyClaimedItems(t *testing.T) {
 	if _, err := database.AckLiveInboxForTurn(ctx, task.ID, "main", turn.ID, []string{liveID}, true, now); err != nil {
 		t.Fatal(err)
 	}
+	finishLiveInboxTurnRow(t, database, turn.ID)
 	if err := database.MarkLiveInboxProcessedForTurn(ctx, turn.ID, now); err != nil {
 		t.Fatal(err)
 	}
