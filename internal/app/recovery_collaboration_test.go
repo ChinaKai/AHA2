@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -271,6 +272,162 @@ func TestResumePendingDeliversOutstandingFallbackAfterRestart(t *testing.T) {
 	}
 }
 
+const recoveryFirstSubResult = "first sub-agent result to integrate"
+
+func TestResumePendingReplaysInterruptedFallbackWake(t *testing.T) {
+	t.Parallel()
+	for _, coalesced := range []bool{false, true} {
+		name := "original parent"
+		if coalesced {
+			name = "parent overwritten by another inbox item"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
+				MainStatus: domain.TurnSucceeded, ChildStatus: domain.TurnSucceeded, Linked: true,
+				BatchStatus:        domain.CollaborationBatchFallback,
+				CollaborationDelay: 2 * time.Millisecond,
+			})
+			wake, inboxID := claimRecoveryFallbackWake(t, state, true, coalesced)
+			recovery, err := state.database.RecoverInterrupted(ctx, time.Now().UTC())
+			if err != nil || recovery.Turns != 1 || recovery.RequeuedInboxItems == 0 {
+				t.Fatalf("RecoverInterrupted=%#v err=%v", recovery, err)
+			}
+			if err := state.service.ResumePending(ctx); err != nil {
+				t.Fatal(err)
+			}
+			batch, round, task := waitForCollaborationSettled(t, state)
+			if batch.Status != domain.CollaborationBatchConsumed || round.Status != domain.RoundCompleted || task.Status != domain.TaskWaitingUser {
+				t.Fatalf("fallback did not finish: batch=%q round=%q task=%q", batch.Status, round.Status, task.Status)
+			}
+			continued := assertRecoveredFallbackMain(t, state, wake.Sequence, recoveryFirstSubResult)
+			raw, err := sql.Open("sqlite", state.databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			var status, inboxBatchID string
+			err = raw.QueryRowContext(ctx, `SELECT status,batch_id FROM agent_inbox WHERE id=?`, inboxID).Scan(&status, &inboxBatchID)
+			if err != nil || status != "processed" || inboxBatchID != continued.InboxBatchID {
+				t.Fatalf("original wake was not processed by resumed Main: status=%q batch=%q err=%v", status, inboxBatchID, err)
+			}
+		})
+	}
+}
+
+func TestResumePendingDeliversRemainingResultAfterIncrementalFallbackWake(t *testing.T) {
+	t.Parallel()
+	for _, coalesced := range []bool{false, true} {
+		name := "original parent"
+		if coalesced {
+			name = "parent overwritten by another inbox item"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
+				MainStatus: domain.TurnSucceeded, ChildStatus: domain.TurnSucceeded, Linked: true, SecondMember: true,
+				BatchStatus: domain.CollaborationBatchFallback, CollaborationDelay: 2 * time.Millisecond,
+			})
+			second := state.child
+			second.ID, second.AgentID, second.InboxBatchID = domain.NewID("turn"), "sub-002", domain.NewID("inbox_batch")
+			second.Status, second.Sequence, second.FinishedAt = domain.TurnRunning, second.Sequence+1, time.Time{}
+			if err := state.database.CreateTurn(ctx, second); err != nil {
+				t.Fatal(err)
+			}
+			if err := state.database.LinkCollaborationMemberTurn(ctx, state.batchID, second.AgentID, second.ID, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			wake, _ := claimRecoveryFallbackWake(t, state, false, coalesced)
+			if err := state.database.MarkInboxBatchProcessed(ctx, wake.InboxBatchID, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			recovery, err := state.database.RecoverInterrupted(ctx, time.Now().UTC())
+			if err != nil || recovery.Turns != 1 {
+				t.Fatalf("RecoverInterrupted=%#v err=%v", recovery, err)
+			}
+			if err := state.service.ResumePending(ctx); err != nil {
+				t.Fatal(err)
+			}
+			batch, round, task := waitForCollaborationSettled(t, state)
+			if batch.Status != domain.CollaborationBatchConsumed || round.Status != domain.RoundCompleted || task.Status != domain.TaskWaitingUser {
+				t.Fatalf("fallback did not finish: batch=%q round=%q task=%q", batch.Status, round.Status, task.Status)
+			}
+			state.child = second
+			assertBackfilledCollaborationResult(t, state, 2)
+			continued := assertRecoveredFallbackMain(t, state, wake.Sequence, "sub-002 [interrupted, attempt 1]")
+			if strings.Contains(continued.Instruction, recoveryFirstSubResult) {
+				t.Fatal("incremental wake replayed the already delivered result")
+			}
+		})
+	}
+}
+
+func claimRecoveryFallbackWake(t *testing.T, state *collaborationRecoveryState, allComplete, coalesced bool) (domain.Turn, string) {
+	t.Helper()
+	ctx := t.Context()
+	_, inserted, err := state.database.RecordCollaborationResult(ctx, state.child, string(state.child.Status), recoveryFirstSubResult)
+	if err != nil || !inserted {
+		t.Fatalf("record first result: inserted=%v err=%v", inserted, err)
+	}
+	progress, err := state.database.CollaborationProgress(ctx, state.batchID, 0)
+	if err != nil || progress.Complete != allComplete || len(progress.Results) != 1 {
+		t.Fatalf("first result: progress=%#v err=%v", progress, err)
+	}
+	now := time.Now().UTC()
+	item := domain.AgentInboxItem{
+		ID: domain.NewID("inbox_collaboration_fallback"), TaskID: state.task.ID, RoundID: state.round.ID,
+		TargetAgentID: "main", SourceAgentID: "aha", SourceKind: "collaboration_fallback",
+		SourceTurnID: state.parent.ID, Content: recoveryFirstSubResult, CreatedAt: now,
+		Payload: map[string]any{
+			"parent_turn_id": state.parent.ID, "batch_id": state.batchID, "batch_ids": []string{state.batchID},
+			"cursors": map[string]int64{state.batchID: progress.NextCursor}, "all_complete": allComplete,
+		},
+	}
+	if inserted, err := state.database.EnqueueAgentRoute(ctx, item); err != nil || !inserted {
+		t.Fatalf("enqueue fallback wake: inserted=%v err=%v", inserted, err)
+	}
+	if err := state.database.MarkCollaborationDelivered(ctx, state.batchID, progress.NextCursor, domain.CollaborationBatchFallback, now); err != nil {
+		t.Fatal(err)
+	}
+	if coalesced {
+		extra := domain.AgentInboxItem{
+			ID: domain.NewID("inbox"), TaskID: item.TaskID, RoundID: item.RoundID, TargetAgentID: "main",
+			SourceAgentID: state.child.AgentID, SourceKind: "agent_result", SourceTurnID: state.child.ID,
+			Content: "another route in the same inbox batch", CreatedAt: now,
+		}
+		if inserted, err := state.database.EnqueueAgentRoute(ctx, extra); err != nil || !inserted {
+			t.Fatalf("enqueue coalesced route: inserted=%v err=%v", inserted, err)
+		}
+	}
+	items, err := state.database.PendingAgentInbox(ctx, state.task.ID, "main")
+	if err != nil || len(items) == 0 {
+		t.Fatalf("read pending wake inbox: count=%d err=%v", len(items), err)
+	}
+	wake := state.parent
+	wake.ID, wake.InboxBatchID = domain.NewID("turn"), domain.NewID("inbox_batch")
+	wake.ParentTurnID, wake.Status, wake.Generation = items[len(items)-1].SourceTurnID, domain.TurnRunning, wake.Generation+1
+	wake.QueuedAt, wake.StartedAt, wake.FinishedAt = now, now, time.Time{}
+	if !allComplete {
+		wake.Status, wake.FinishedAt = domain.TurnSucceeded, now
+	}
+	wake, claimed, err := state.database.ClaimInboxAndCreateTurn(ctx, wake, items, nil)
+	if err != nil || len(claimed) != len(items) {
+		t.Fatalf("claim fallback wake: claimed=%d err=%v", len(claimed), err)
+	}
+	return wake, item.ID
+}
+
+func assertRecoveredFallbackMain(t *testing.T, state *collaborationRecoveryState, precedingSequence int, content string) domain.Turn {
+	t.Helper()
+	turn, err := state.database.LatestTurnForAgent(t.Context(), state.task.ID, "main")
+	if err != nil || turn.Sequence != precedingSequence+1 || turn.Status != domain.TurnSucceeded ||
+		!strings.Contains(turn.Instruction, content) {
+		t.Fatalf("expected one recovered Main Turn carrying %q, got sequence=%d status=%q carrying=%v err=%v",
+			content, turn.Sequence, turn.Status, strings.Contains(turn.Instruction, content), err)
+	}
+	return turn
+}
+
 // Historical or crash-window data can have a terminal child Turn and a complete
 // batch without the collaboration event that routeAgentOutcome would have
 // written. Startup must backfill both the event and the Web conversation item,
@@ -309,8 +466,8 @@ func assertBackfilledCollaborationResult(t *testing.T, state *collaborationRecov
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(progress.Results) != want || progress.Results[0].ChildTurnID != state.child.ID ||
-		progress.Results[0].Status != string(domain.TurnInterrupted) {
+	if len(progress.Results) != want || progress.Results[want-1].ChildTurnID != state.child.ID ||
+		progress.Results[want-1].Status != string(domain.TurnInterrupted) {
 		t.Fatalf("progress=%#v", progress)
 	}
 	page, err := state.database.ConversationPageForAgent(ctx, state.task.ID, "main", 0, 0, 200, nil)
@@ -328,8 +485,8 @@ func assertBackfilledCollaborationResult(t *testing.T, state *collaborationRecov
 			t.Fatalf("conversation item=%#v", item)
 		}
 	}
-	if found != want {
-		t.Fatalf("collaboration conversation items=%d want %d", found, want)
+	if found != 1 {
+		t.Fatalf("recovered child conversation items=%d want 1", found)
 	}
 }
 
@@ -400,6 +557,7 @@ type collaborationRecoveryInput struct {
 	MainStatus         domain.TurnStatus
 	ChildStatus        domain.TurnStatus
 	Linked             bool
+	SecondMember       bool
 	BatchStatus        string
 	AssignmentInbox    bool
 	MainInboxPending   bool
@@ -483,6 +641,9 @@ func newCollaborationRecoveryState(t *testing.T, input collaborationRecoveryInpu
 		Status: domain.TaskActive, RuntimeConfigSnapshotID: snapshot.ID,
 		CollaborationMode: "auto", MaxAgents: 2, CreatedAt: now, UpdatedAt: now,
 	}
+	if input.SecondMember {
+		task.MaxAgents++
+	}
 	for _, operation := range []func() error{
 		func() error { return database.CreateProject(ctx, project) },
 		func() error { return database.CreateWorkspace(ctx, workspace) },
@@ -526,13 +687,25 @@ func newCollaborationRecoveryState(t *testing.T, input collaborationRecoveryInpu
 		t.Fatal(err)
 	}
 	batchID := domain.NewID("collaboration_batch")
+	members := []domain.CollaborationMember{{
+		BatchID: batchID, AgentID: "sub-001", Required: true,
+		Status: domain.CollaborationMemberQueued, CreatedAt: now, UpdatedAt: now,
+	}}
+	if input.SecondMember {
+		if _, err := database.UpsertTaskAgent(ctx, domain.TaskAgent{
+			TaskID: task.ID, AgentID: "sub-002", Role: "sub", Status: "idle", Title: "Sub 2",
+			RuntimeConfigSnapshotID: snapshot.ID, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		member := members[0]
+		member.AgentID = "sub-002"
+		members = append(members, member)
+	}
 	if err := database.CreateCollaborationBatch(ctx, domain.CollaborationBatch{
 		ID: batchID, TaskID: task.ID, RoundID: createdRound.ID, ParentTurnID: createdParent.ID,
 		Status: domain.CollaborationBatchPending, CreatedAt: now, UpdatedAt: now,
-	}, []domain.CollaborationMember{{
-		BatchID: batchID, AgentID: "sub-001", Required: true,
-		Status: domain.CollaborationMemberQueued, CreatedAt: now, UpdatedAt: now,
-	}}); err != nil {
+	}, members); err != nil {
 		t.Fatal(err)
 	}
 	var child domain.Turn

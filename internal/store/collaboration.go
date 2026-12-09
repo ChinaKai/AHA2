@@ -275,17 +275,33 @@ type collaborationRecoveryBatch struct {
 	superseded bool
 }
 
-// Fallback is a delivery state. Recovery only abandons delivery once the
-// dispatching Main was interrupted, a later Main has taken over, or the Round
-// is already closed. Otherwise it can still wake Main with a recovered result.
+const outstandingFallbackWake = `EXISTS (
+	SELECT 1 FROM agent_inbox wake
+	WHERE wake.task_id=batch.task_id AND wake.round_id=batch.round_id
+	  AND wake.target_agent_id='main' AND wake.source_kind='collaboration_fallback'
+	  AND wake.source_turn_id=batch.parent_turn_id AND wake.status IN ('pending','claimed')
+)`
+
+// A fallback wake continues its dispatching Main's work. The inbox identifies
+// it even when another item in the same claim set ParentTurnID. After a
+// restart, a requeued wake no longer carries the former Turn's batch ID, so
+// its pending delivery must also keep the collaboration recoverable.
 const collaborationRecoveryBatchQuery = `
 	SELECT batch.id,batch.status,CASE WHEN batch.status='fallback' THEN (
-		parent.id IS NULL OR parent.status='interrupted'
-		OR round.id IS NULL OR round.status NOT IN ('running','waiting')
-		OR EXISTS (
-			SELECT 1 FROM turns later
-			WHERE later.task_id=parent.task_id AND later.agent_id='main' AND later.sequence>parent.sequence
-		)
+		round.id IS NULL OR round.status NOT IN ('running','waiting')
+		OR (NOT ` + outstandingFallbackWake + ` AND (
+			parent.id IS NULL OR parent.status='interrupted' OR EXISTS (
+				SELECT 1 FROM turns later
+				WHERE later.task_id=parent.task_id AND later.agent_id='main' AND later.sequence>parent.sequence
+				  AND later.parent_turn_id<>parent.id
+				  AND NOT EXISTS (
+					SELECT 1 FROM agent_inbox wake
+					WHERE wake.task_id=later.task_id AND wake.target_agent_id='main'
+					  AND wake.batch_id=later.inbox_batch_id AND wake.batch_id<>''
+					  AND wake.source_kind='collaboration_fallback'
+				  )
+			)
+		))
 	) ELSE 0 END
 	FROM collaboration_batches batch
 	LEFT JOIN turns parent ON parent.id=batch.parent_turn_id
@@ -327,21 +343,16 @@ func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborat
 			batch.id, batch.id, batch.id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE agent_inbox SET status='cancelled',processed_at=?
-			WHERE source_kind='collaboration_fallback' AND status='pending'
-			  AND source_turn_id=(SELECT parent_turn_id FROM collaboration_batches WHERE id=?)`,
-			at, batch.id); err != nil {
-			return err
-		}
 	}
+	// The cursor advances when a wake is enqueued, before Main has processed
+	// it. Keep the batch open if the wake still needs to run.
 	_, err := tx.ExecContext(ctx, `
-		UPDATE collaboration_batches SET status='consumed',consumed_at=?,updated_at=?
-		WHERE id=? AND status='fallback' AND NOT EXISTS (
+		UPDATE collaboration_batches AS batch SET status='consumed',consumed_at=?,updated_at=?
+		WHERE id=? AND status='fallback' AND (? OR NOT `+outstandingFallbackWake+`) AND NOT EXISTS (
 			SELECT 1 FROM collaboration_members WHERE batch_id=? AND status IN ('queued','running')
 		) AND NOT EXISTS (
-			SELECT 1 FROM collaboration_events WHERE batch_id=? AND sequence>collaboration_batches.delivered_cursor
-		)`, at, at, batch.id, batch.id, batch.id)
+			SELECT 1 FROM collaboration_events WHERE batch_id=? AND sequence>batch.delivered_cursor
+		)`, at, at, batch.id, batch.superseded, batch.id, batch.id)
 	return err
 }
 

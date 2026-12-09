@@ -112,7 +112,9 @@ Native 使用本机文件系统；POSIX SSH 和 WSL 用执行主机上的 `pytho
 
 Main 用 `aha2_collab.collab_batch_wait` 读取子 Agent 结果。当前 Main 仍在运行时，结果写入协作批次和对话。若批次记录失败，结果才直接转进实时 Inbox。Main 结束后还在等子结果时，批次进入 `fallback`，未读结果可通过兜底消息唤醒 Main。
 
-启动恢复会为 `pending`、`complete` 和仍等结果的 `fallback` 批次补写缺失结果。若 `fallback` 的父 Main 已中断、后续 Main 已接手，或 Round 已关闭，恢复只收尾成员和批次状态。旧结果留在已有历史里，未记录的旧结果不再补写，也不会因此唤醒 Main。
+启动恢复会为 `pending`、`complete` 和仍等结果的 `fallback` 批次补写缺失结果。通过兜底消息唤醒的 Main Turn 会继续原批次的交付。只要 Round 仍开放，重启前未处理完的兜底消息会重新交给 Main，批次会保持开放直到交付完成。
+
+若 Round 已关闭，或在没有待交付兜底消息的情况下父 Main 已中断、后续独立 Main Turn 已接手，恢复只收尾成员和批次状态。旧结果留在已有历史里，未记录的旧结果不会补写或唤醒 Main。
 
 ### 修改已有子 Agent 的模型
 
