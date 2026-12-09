@@ -1,6 +1,24 @@
 # 测试与快速验证
 
-AHA2 的 Go 测试分两档：默认全量覆盖，以及供代码评审使用的 `-short` 快速档。快速档不改变默认覆盖面，只跳过少数依赖真实计时器等待的重集成用例。
+AHA2 的 Go 测试有全量和 `-short` 快速档。发布前用下面的全量入口，代码评审和定向验证可用快速档。
+
+## 发布前全量
+
+在 Linux 上用 Python 3.8 或更新版本运行：
+
+```bash
+scripts/test-release-go.py
+```
+
+这个入口覆盖根模块 `go test ./...` 枚举的包。`internal/knowledgevault` 默认 8 片，`internal/app`、`internal/httpapi`、`internal/store` 默认各 4 片。其余包由 `go test` 正常并行，与分片同时运行。长包各编译一次，从各自的包目录启动分片，每片独占一个临时目录。脚本用 Go 列出的顶层名称校验分片并集，再核对每个分片实际启动和结束的用例。子测试由父测试正常运行，示例和 fuzz seed 也纳入分片。Vault 的 `TestExportHandlesAcceptanceScale` 单独占一片。
+
+```bash
+scripts/test-release-go.py --package ./internal/knowledgevault --shards 8 --timeout 20m
+```
+
+`--package` 只运行指定包，默认 8 片。省略 `--package` 时跑根模块全量，传入 `--shards` 可给各长包统一指定分片数。每个包或分片都用 `-count=1`，默认超时为 `20m`。入口清空 `GOFLAGS`，使用 Go 默认测试范围。可用 `GO_BIN` 指定 Go 可执行文件，用 `TMPDIR` 指定有足够空间的临时目录。每片的 `TMPDIR` 和 `GOTMPDIR` 都指向自己的子目录。各分片分摊包内的 `t.Parallel` 并发额度。
+
+任一支路失败时，入口返回非零，并打印日志目录。目录内有测试清单、各片 `.log` 和 `.exit`，以及其余包的日志和退出码。测试二进制和临时数据会清理。需要保留成功轮的记录时，用 `--log-dir` 指定一个已存在的目录。
 
 ## 快速档
 
