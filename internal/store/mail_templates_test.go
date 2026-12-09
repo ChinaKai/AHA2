@@ -15,7 +15,7 @@ import (
 
 func TestMailTemplateVersionsAreImmutable(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 
 	created, err := database.CreateMailTemplate(ctx, domain.MailTemplate{
 		Scope: domain.MailTemplateScopeGlobal, Name: "Release notice",
@@ -105,7 +105,7 @@ func TestMailTemplateVersionsAreImmutable(t *testing.T) {
 
 func TestMailTemplateUpdateRollsBackWhenVersionInsertConflicts(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 
 	template, err := database.CreateMailTemplate(ctx, domain.MailTemplate{
 		Scope: domain.MailTemplateScopeGlobal, Name: "Manual version",
@@ -151,7 +151,7 @@ func TestMailTemplateUpdateRollsBackWhenVersionInsertConflicts(t *testing.T) {
 
 func TestMailTemplateConcurrentUpdatesDoNotDuplicateVersions(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 
 	template, err := database.CreateMailTemplate(ctx, domain.MailTemplate{
 		Scope: domain.MailTemplateScopeGlobal, Name: "Concurrent",
@@ -284,7 +284,7 @@ func TestMailTemplateConcurrentUpdatesAcrossConnections(t *testing.T) {
 
 func TestMailTemplateScopeAndListing(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 
 	if _, err := database.CreateMailTemplate(ctx, domain.MailTemplate{
 		Scope: domain.MailTemplateScopeProject, Name: "Missing project",
@@ -335,7 +335,7 @@ func TestMailTemplateScopeAndListing(t *testing.T) {
 
 func TestPurgeMailTemplateOnlyRemovesUnreferencedTemplates(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	create := func(name string) domain.MailTemplate {
 		t.Helper()
 		item, err := database.CreateMailTemplate(ctx, domain.MailTemplate{
@@ -425,7 +425,7 @@ func TestPurgeMailTemplateOnlyRemovesUnreferencedTemplates(t *testing.T) {
 
 func TestMailTemplateUpdateStrictlyAdvancesFromFutureTimestamp(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	created, err := database.CreateMailTemplate(ctx, domain.MailTemplate{
 		Scope: domain.MailTemplateScopeGlobal, Name: "Clock regression",
 		SubjectTemplate: "v1", BodyTextTemplate: "text v1",
@@ -470,7 +470,7 @@ func TestMailTemplateUpdateStrictlyAdvancesFromFutureTimestamp(t *testing.T) {
 
 func TestMailTemplateModeDefaultsAndSnapshots(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 
 	// New templates default to guide and never persist required variables.
 	guide, err := database.CreateMailTemplate(ctx, domain.MailTemplate{

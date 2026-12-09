@@ -11,7 +11,7 @@ import (
 
 func TestMailBindingScopeIsolationAndCleanup(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, projectID, workspaceID := createMailTaskFixture(t, database)
 
 	accountA := createMailAccountFixture(t, database, "Account A", "a@example.com")

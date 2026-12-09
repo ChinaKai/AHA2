@@ -13,9 +13,11 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
+	"github.com/ChinaKai/AHA2/internal/testsqlite"
 )
 
 var testKnowledgeSequence atomic.Int64
+var currentSchemaStoreTemplate = testsqlite.NewTemplate(store.Open)
 
 type testKnowledge struct {
 	Scope     string
@@ -29,9 +31,19 @@ type testKnowledge struct {
 
 func openTestStore(t *testing.T) (*store.Store, string) {
 	t.Helper()
+	return openTestStoreWith(t, store.Open)
+}
+
+func openCurrentSchemaTestStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	return openTestStoreWith(t, currentSchemaStoreTemplate.Open)
+}
+
+func openTestStoreWith(t *testing.T, open func(context.Context, string) (*store.Store, error)) (*store.Store, string) {
+	t.Helper()
 	directory := t.TempDir()
 	path := filepath.Join(directory, "aha2.db")
-	database, err := store.Open(context.Background(), path)
+	database, err := open(context.Background(), path)
 	if err != nil {
 		t.Fatalf("open test store: %v", err)
 	}

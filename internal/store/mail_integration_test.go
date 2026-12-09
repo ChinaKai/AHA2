@@ -12,7 +12,7 @@ import (
 
 func TestMailBindingsCleanupOnTaskWorkspaceProjectDelete(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, projectID, _ := createMailTaskFixture(t, database)
 
 	// Deleting the Task itself must remove its task-scoped bindings.
@@ -96,7 +96,7 @@ func TestMailBindingsCleanupOnTaskWorkspaceProjectDelete(t *testing.T) {
 
 func TestDeleteTaskCascadesMailGraph(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, _, _ := createMailTaskFixture(t, database)
 	account := createMailAccountFixture(t, database, "Cascade", "cascade@example.com")
 	now := time.Now().UTC()
@@ -173,7 +173,7 @@ func TestDeleteTaskCascadesMailGraph(t *testing.T) {
 
 func TestDeleteDraftAttachmentMapsBuildArtifactReference(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, _, _ := createMailTaskFixture(t, database)
 	now := time.Now().UTC()
 

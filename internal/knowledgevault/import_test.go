@@ -13,7 +13,7 @@ import (
 func buildExportedSourceVault(t *testing.T) Config {
 	t.Helper()
 	ctx := context.Background()
-	database, databasePath := openTestStore(t)
+	database, databasePath := openCurrentSchemaTestStore(t)
 	seedStandardVaultDatabase(t, database)
 	source, err := DefaultConfig(t.TempDir()).Normalized()
 	if err != nil {

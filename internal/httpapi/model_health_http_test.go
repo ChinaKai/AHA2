@@ -46,7 +46,7 @@ func newModelHealthUpstream(t *testing.T, respond func(writer http.ResponseWrite
 
 func newModelHealthTestServer(t *testing.T, upstreamURL, apiKey string) (*store.Store, *httptest.Server, *http.Client, string, domain.Model) {
 	t.Helper()
-	database, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

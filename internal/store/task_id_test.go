@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"testing"
 	"testing/cryptotest"
@@ -12,11 +11,7 @@ import (
 
 func openTaskIDTestStore(t *testing.T) (*Store, domain.Task, domain.RuntimeConfigSnapshot) {
 	t.Helper()
-	database, err := Open(t.Context(), filepath.Join(t.TempDir(), "aha2.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { database.Close() })
+	database := openCurrentSchemaTestStore(t, t.Context())
 	task := createStoreTestTask(t, database)
 	snapshot, err := database.RuntimeSnapshot(t.Context(), task.RuntimeConfigSnapshotID)
 	if err != nil {

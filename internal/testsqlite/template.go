@@ -14,6 +14,8 @@ import (
 // Use it when the test needs the current schema but does not exercise the
 // initial migration. The opener must open a file-backed database and close
 // all of its connections on Close.
+// Open requires a writable parent directory for path. The template snapshot
+// is built in a temporary directory under the first fixture's parent.
 type Template[T io.Closer] struct {
 	open  func(context.Context, string) (T, error)
 	mu    sync.Mutex

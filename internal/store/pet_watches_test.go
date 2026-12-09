@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -14,11 +13,7 @@ import (
 func openPetWatchTestStore(t *testing.T) (*Store, context.Context) {
 	t.Helper()
 	ctx := context.Background()
-	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { database.Close() })
+	database := openCurrentSchemaTestStore(t, ctx)
 	return database, ctx
 }
 

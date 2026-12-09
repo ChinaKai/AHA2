@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,11 +27,7 @@ func envGroupDeleted(t *testing.T, database *Store, ctx context.Context, id stri
 func newModelBatchTestStore(t *testing.T) (*Store, context.Context) {
 	t.Helper()
 	ctx := context.Background()
-	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = database.Close() })
+	database := openCurrentSchemaTestStore(t, ctx)
 	now := time.Now().UTC()
 	if err := database.UpsertProvider(ctx, domain.Provider{
 		ID: "provider-batch", Name: "Batch Provider", BaseURL: "https://example.test/v1",

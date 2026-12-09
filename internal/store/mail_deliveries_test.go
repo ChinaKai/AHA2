@@ -12,7 +12,7 @@ import (
 
 func TestMailDeliveryConditionalStateAndLeasePrimitives(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, _, _ := createMailTaskFixture(t, database)
 	account := createMailAccountFixture(t, database, "Delivery", "delivery@example.com")
 	message := createMailMessageFixture(t, database, taskID, account.ID, "delivery-1")
@@ -228,7 +228,7 @@ func TestMailDeliveryConditionalStateAndLeasePrimitives(t *testing.T) {
 
 func TestMailDeliveryPhaseRejectsExpiredLease(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, _, _ := createMailTaskFixture(t, database)
 	account := createMailAccountFixture(t, database, "Expired", "expired@example.com")
 	message := createMailMessageFixture(t, database, taskID, account.ID, "expired-1")
@@ -258,7 +258,7 @@ func TestMailDeliveryPhaseRejectsExpiredLease(t *testing.T) {
 
 func TestMailDeliveryDataPhaseTemporaryFailureRecovery(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, _, _ := createMailTaskFixture(t, database)
 	account := createMailAccountFixture(t, database, "Retry", "retry@example.com")
 	message := createMailMessageFixture(t, database, taskID, account.ID, "retry-1")
@@ -353,7 +353,7 @@ func TestMailDeliveryDataPhaseTemporaryFailureRecovery(t *testing.T) {
 
 func TestMailDeliveryActiveMessageUniqueness(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, _, _ := createMailTaskFixture(t, database)
 	account := createMailAccountFixture(t, database, "Active", "active@example.com")
 	message := createMailMessageFixture(t, database, taskID, account.ID, "active-1")
@@ -417,7 +417,7 @@ func TestMailDeliveryActiveMessageUniqueness(t *testing.T) {
 
 func TestMailDeliveryTransactionCompositionAndRollback(t *testing.T) {
 	ctx := context.Background()
-	database := openMailTestStore(t)
+	database := openCurrentSchemaTestStore(t, ctx)
 	taskID, _, _ := createMailTaskFixture(t, database)
 	account := createMailAccountFixture(t, database, "Tx", "tx@example.com")
 	message, err := database.CreateMailMessage(ctx, domain.MailMessage{
