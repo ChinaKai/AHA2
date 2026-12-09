@@ -225,7 +225,7 @@ func channelOutreachMCPTool() mcpTool {
 				},
 				"thread_anchor_receipt_id": map[string]any{
 					"type":        "string",
-					"description": "Processed inbound receipt ID for the requested topic in this Task's current group. Use a receipt you have. Never invent one.",
+					"description": "Processed inbound receipt ID with a non-empty thread_id for the requested topic in this Task's current group. A root_id alone cannot identify a topic. Use a receipt you have. Never invent one.",
 				},
 				"attachment_ids": map[string]any{
 					"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 8,

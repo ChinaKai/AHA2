@@ -286,18 +286,23 @@ func TestAnchoredOutreachRepliesInTopicOrFails(t *testing.T) {
 		withdrawn                                    bool
 	}{
 		{name: "known topic", threadID: "omt_topic", replyID: "om_leaf", rootID: "om_root", wantReplyID: "om_leaf"},
-		{name: "root only", replyID: "om_leaf", rootID: "om_root", wantReplyID: "om_root"},
+		{name: "root only", rootID: "om_root"},
+		{name: "ordinary quoted reply", replyID: "om_leaf", rootID: "om_root"},
+		{name: "known topic without a leaf message ID", threadID: "omt_topic", rootID: "om_root", wantReplyID: "om_root"},
 		{name: "withdrawn anchor", threadID: "omt_topic", replyID: "om_leaf", rootID: "om_root", wantReplyID: "om_leaf", withdrawn: true},
-		{name: "withdrawn root", rootID: "om_root", wantReplyID: "om_root", withdrawn: true},
+		{name: "withdrawn topic root", threadID: "omt_topic", rootID: "om_root", wantReplyID: "om_root", withdrawn: true},
 		{name: "missing reply address", threadID: "omt_topic"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			replies := 0
 			client := lark.NewClient("anchored-outreach-"+test.name, "fixture", lark.WithHttpClient(mockHTTPClient{do: func(request *http.Request) (*http.Response, error) {
+				if test.wantReplyID == "" {
+					t.Fatalf("invalid topic target made a provider request: %s %s", request.Method, request.URL.Path)
+				}
 				if strings.Contains(request.URL.Path, "/auth/") {
 					return mediaTestResponse(200, `{"code":0,"tenant_access_token":"token","expire":3600}`), nil
 				}
-				if request.Method != http.MethodPost || test.wantReplyID == "" || request.URL.Path != "/open-apis/im/v1/messages/"+test.wantReplyID+"/reply" {
+				if request.Method != http.MethodPost || request.URL.Path != "/open-apis/im/v1/messages/"+test.wantReplyID+"/reply" {
 					t.Fatalf("unexpected provider request %s %s", request.Method, request.URL.Path)
 				}
 				replies++

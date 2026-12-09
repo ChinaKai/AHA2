@@ -779,8 +779,8 @@ func validateChannelOutreachThreadAnchor(ctx context.Context, tx *sql.Tx, route 
 		}
 	}
 	payload := decodeJSON(payloadJSON, map[string]any{})
-	if stringValue(payload["thread_id"]) == "" && stringValue(payload["root_id"]) == "" {
-		return errors.New("thread anchor receipt is not in a topic; use channel_outreach without thread_anchor_receipt_id")
+	if stringValue(payload["thread_id"]) == "" {
+		return errors.New("thread anchor receipt is not in a topic. A thread_id is required. Ordinary quoted replies do not qualify. Use channel_outreach without thread_anchor_receipt_id to post to the group")
 	}
 	return nil
 }

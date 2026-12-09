@@ -1331,9 +1331,12 @@ func sendRenderedDelivery(ctx context.Context, client *lark.Client, item deliver
 	uuid := deterministicUUID(item.IdempotencyKey)
 	threadID, replyID := item.Target["thread_id"], item.Target["reply_message_id"]
 	if item.Target["thread_reply_required"] == "true" {
-		// With only a root ID, reply to the root so ReplyInThread cannot start
-		// a topic on the leaf. An explicit anchor never falls back after a reply fails.
-		if threadID == "" || replyID == "" {
+		// Ordinary quote chains also have a root ID. Require a known topic
+		// before ReplyInThread, which can otherwise start a new topic.
+		if threadID == "" {
+			return deliverySendResult{}, deliverySendFailure{code: "feishu_topic_target_missing"}
+		}
+		if replyID == "" {
 			replyID = item.Target["root_id"]
 		}
 		if replyID == "" {

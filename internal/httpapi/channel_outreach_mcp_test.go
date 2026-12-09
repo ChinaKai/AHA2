@@ -315,7 +315,12 @@ func TestOwnerWebChannelOutreachThreadAnchorMCP(t *testing.T) {
 		"external_message_id": "om_leaf", "thread_id": "omt_topic", "root_id": "om_root", "external_sender_id": "ou_author",
 	}
 	seedReceipt("topic", route.ConversationID, "processed", topic)
-	seedReceipt("root-only", route.ConversationID, "processed", map[string]any{"root_id": "om_root_only"})
+	seedReceipt("root-only", route.ConversationID, "processed", map[string]any{
+		"external_message_id": "om_quote", "root_id": "om_quote_root",
+	})
+	seedReceipt("other-topic", route.ConversationID, "processed", map[string]any{
+		"thread_id": "omt_other_topic", "root_id": "om_other_root",
+	})
 	seedReceipt("other-group", foreignRoute.ConversationID, "processed", topic)
 	seedReceipt("unprocessed", route.ConversationID, "received", topic)
 	seedReceipt("no-topic", route.ConversationID, "processed", map[string]any{"external_message_id": "om_group"})
@@ -376,7 +381,8 @@ func TestOwnerWebChannelOutreachThreadAnchorMCP(t *testing.T) {
 		{"missing", "missing", "does not exist"},
 		{"unprocessed", "unprocessed", "has not been processed"},
 		{"other group", "other-group", "different conversation"},
-		{"no topic", "no-topic", "use channel_outreach without thread_anchor_receipt_id"},
+		{"no topic", "no-topic", "Use channel_outreach without thread_anchor_receipt_id"},
+		{"root-only quoted reply", "root-only", "Ordinary quoted replies do not qualify"},
 		{"other task", "other-task", "different Task"},
 		{"other task route", "other-route", "different Task"},
 		{"other task message", "other-task-message", "different Task"},
@@ -405,7 +411,7 @@ func TestOwnerWebChannelOutreachThreadAnchorMCP(t *testing.T) {
 	if retry := call(t, "thread-reply", "missing"); retry.IsError || retry.Text != first.Text {
 		t.Fatalf("a retry should return the first delivery without revalidating the anchor: %+v", retry)
 	}
-	if next := call(t, "thread-reply-root", "root-only"); next.IsError || next.Text == first.Text {
+	if next := call(t, "thread-reply-other", "other-topic"); next.IsError || next.Text == first.Text {
 		t.Fatalf("a new request should use its own anchor: %+v", next)
 	}
 	deliveries, err := h.database.ChannelDeliveries(h.ctx, route.InstanceID, 10)
@@ -423,9 +429,9 @@ func TestOwnerWebChannelOutreachThreadAnchorMCP(t *testing.T) {
 			if target["reply_message_id"] != "om_leaf" || target["thread_id"] != "omt_topic" || target["root_id"] != "om_root" {
 				t.Fatalf("topic target = %v", target)
 			}
-		case "root-only":
-			if target["root_id"] != "om_root_only" || target["thread_id"] != "" {
-				t.Fatalf("root-only target = %v", target)
+		case "other-topic":
+			if target["reply_message_id"] != "" || target["thread_id"] != "omt_other_topic" || target["root_id"] != "om_other_root" {
+				t.Fatalf("topic target lacking a leaf message ID = %v", target)
 			}
 		default:
 			t.Fatalf("unexpected receipt %v", receipt)
