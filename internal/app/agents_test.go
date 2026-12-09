@@ -226,17 +226,19 @@ func TestDSHReusesProviderSessionAcrossModelAndWireProtocolChange(t *testing.T) 
 		t.Fatal(err)
 	}
 	waitForTurn(t, database, first.ID, domain.TurnSucceeded)
+	// A successful Turn can still be settling its Round. Let the task return
+	// to waiting_user before sending another message.
+	waitForTask(t, database, task.ID, domain.TaskWaitingUser)
 	if _, err := service.UpdateAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{
 		Backend: "dsh", ModelSource: domain.ModelSourceProvider, ModelID: models[1].ID,
 		Filesystem: "workspace-write", Approval: "never",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	second, err := service.SubmitMessage(ctx, task.ID, "second")
-	if err != nil {
+	if _, err := service.SubmitMessage(ctx, task.ID, "second"); err != nil {
 		t.Fatal(err)
 	}
-	waitForTurn(t, database, second.ID, domain.TurnSucceeded)
+	waitForTask(t, database, task.ID, domain.TaskWaitingUser)
 
 	turns, err := database.ListTurns(ctx, task.ID)
 	if err != nil {
@@ -244,6 +246,9 @@ func TestDSHReusesProviderSessionAcrossModelAndWireProtocolChange(t *testing.T) 
 	}
 	if len(turns) != 2 || turns[0].BackendSessionID == "" || turns[0].BackendSessionID != turns[1].BackendSessionID {
 		t.Fatalf("DSH session was not reused across model change: %#v", turns)
+	}
+	if turns[0].Status != domain.TurnSucceeded || turns[1].Status != domain.TurnSucceeded {
+		t.Fatalf("DSH session reuse requires two succeeded Turns, got %s and %s", turns[0].Status, turns[1].Status)
 	}
 	_, providerInputs := executor.requestHistory()
 	if len(providerInputs) != 2 || providerInputs[0] != "" || providerInputs[1] != "stub-session-1" {
