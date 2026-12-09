@@ -3504,6 +3504,13 @@ const legacyEnglish: Record<string, string> = {
   // main.ts renders literal zh-CN copy and startUITranslationObserver swaps it
   // in en-US; these entries are that dictionary.
   "群聊成员": "Group members",
+  "参与的话题": "Participated topics",
+  "这个 Task 暂未参与群聊话题。": "This Task has not participated in any group topics yet.",
+  "连接飞书群聊后可查看参与的话题。": "Connect a Feishu group chat to see participated topics.",
+  "话题": "Topic",
+  "最后活动": "Last activity",
+  "入站": "Inbound",
+  "出站": "Outbound",
   "勾选加入联调 · Agent 只会看到这里的人": "Select to join integration · The Agent only sees the people here",
   "同步群成员": "Sync group members",
   "身份": "Role",

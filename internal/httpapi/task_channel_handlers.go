@@ -23,6 +23,7 @@ func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Req
 	var activeRoute any
 	contacts := []domain.ChannelContact{}
 	members := []domain.ChannelGroupMember{}
+	topics := []domain.TaskChannelTopic{}
 	if route.ID != "" {
 		activeRoute = route
 		contacts, err = s.channels.OwnerTaskChannelContacts(request.Context(), session.OwnerID, request.PathValue("id"))
@@ -35,8 +36,13 @@ func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Req
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_members_unavailable", "message": err.Error()})
 			return
 		}
+		topics, err = s.channels.OwnerTaskChannelTopics(request.Context(), session.OwnerID, route)
+		if err != nil {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_topics_unavailable", "message": err.Error()})
+			return
+		}
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "destinations": destinations, "route": activeRoute, "contacts": contacts, "members": members})
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "destinations": destinations, "route": activeRoute, "contacts": contacts, "members": members, "topics": topics})
 }
 
 func (s *Server) bindTaskChannelRoute(writer http.ResponseWriter, request *http.Request) {

@@ -28,6 +28,7 @@ import type {
   ChannelPlugin,
   ChannelPurgePreview,
   ChannelTaskRoute,
+  TaskChannelTopic,
   DataCleanupResult,
   DataInventory,
   DataBackupPreview,
@@ -972,7 +973,7 @@ class APIClient {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/takeover`, {method: "POST", body: JSON.stringify(payload)});
   }
 
-  taskChannelRoutes(id: string): Promise<{destinations: ChannelDestination[]; route?: ChannelTaskRoute; contacts: ChannelContact[]; members: ChannelGroupMember[]}> {
+  taskChannelRoutes(id: string): Promise<{destinations: ChannelDestination[]; route?: ChannelTaskRoute | null; contacts: ChannelContact[]; members: ChannelGroupMember[]; topics: TaskChannelTopic[]}> {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-routes`);
   }
 

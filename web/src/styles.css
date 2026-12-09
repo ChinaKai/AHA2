@@ -1597,6 +1597,15 @@ dialog > .dialog-head { margin: 0; padding: 18px 18px 0; }
 .task-channel-group-head strong, .task-channel-group-head small { display: block; }
 .task-channel-group-head small { margin-top: 3px; color: var(--muted); font-size: 9px; }
 .task-channel-group-head button { min-height: 30px; padding: 0 9px; font-size: 9px; }
+.task-channel-topics { min-width: 0; border-bottom: 1px solid var(--color-border); }
+.task-channel-topics h3 { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--color-border); font-size: var(--font-size-12); }
+.task-channel-topics-empty { margin: 0; padding: 10px 12px; color: var(--color-text-muted); font-size: var(--font-size-12); }
+.task-channel-topic-list { display: grid; grid-template-columns: minmax(0,1fr); margin: 0; padding: 0; max-height: calc(32 * var(--layout-vh)); overflow: auto; list-style: none; }
+.task-channel-topic { display: grid; gap: 3px; padding: 8px 12px; overflow-wrap: anywhere; }
+.task-channel-topic + .task-channel-topic { border-top: 1px solid var(--color-border); }
+.task-channel-topic strong { font-size: var(--font-size-12); }
+.task-channel-topic code, .task-channel-topic-meta { color: var(--color-text-muted); font-size: var(--font-size-11); }
+.task-channel-topic-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 12px; }
 #task-channel-contacts-form { display: grid; flex: 0 0 auto; min-height: 0; grid-template-rows: auto auto; }
 .task-channel-people { display: grid; grid-template-columns: minmax(0,1fr); min-height: 0; }
 .task-channel-people > section { min-width: 0; min-height: 0; overflow: hidden; }

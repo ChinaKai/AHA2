@@ -359,7 +359,11 @@ func (s *Store) AckChannelDelivery(ctx context.Context, instanceID, id, leaseID,
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_attempts SET outcome='provider_accepted',provider_request_id=?,finished_at=? WHERE delivery_id=? AND lease_id=?`, providerRequestID, timeString(at), id, leaseID); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE channel_delivery_attempts
+		SET outcome='provider_accepted',provider_request_id=?,finished_at=?,
+		    feishu_thread_id=COALESCE(NULLIF(?,''),feishu_thread_id)
+		WHERE delivery_id=? AND lease_id=?`, providerRequestID, timeString(at), providerThreadID, id, leaseID); err != nil {
 		return err
 	}
 	if providerMessageID != "" {

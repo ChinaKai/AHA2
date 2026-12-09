@@ -1642,6 +1642,15 @@ export interface ChannelContact {
   last_seen_at: string;
 }
 
+export interface TaskChannelTopic {
+  thread_id: string;
+  sender_name?: string;
+  summary?: string;
+  last_activity_at: string;
+  inbound_count: number;
+  outbound_count: number;
+}
+
 export interface ChannelGroupMember {
   identity_link_id: string;
   display_name: string;

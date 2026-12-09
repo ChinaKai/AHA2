@@ -92,6 +92,11 @@ func TestFeishuTopicWakeUpgradeDoesNotBackfillParticipation(t *testing.T) {
 	if err := database.AckChannelDelivery(ctx, instance.ID, delivery.ID, leased[0].LeaseID, "om_new", "", &actualThread, now); err != nil {
 		t.Fatal(err)
 	}
+	var attemptThread string
+	if err := database.db.QueryRowContext(ctx, `SELECT feishu_thread_id FROM channel_delivery_attempts WHERE delivery_id=?`,
+		delivery.ID).Scan(&attemptThread); err != nil || attemptThread != actualThread {
+		t.Fatalf("delivery must retain the actual provider thread: %q, %v", attemptThread, err)
+	}
 	if _, err := database.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=166`); err != nil {
 		t.Fatal(err)
 	}

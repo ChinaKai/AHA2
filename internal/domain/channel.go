@@ -321,6 +321,15 @@ type ChannelInboundEnvelope struct {
 	MenuAction        map[string]any       `json:"menu_action,omitempty"`
 }
 
+type TaskChannelTopic struct {
+	ThreadID       string    `json:"thread_id"`
+	SenderName     string    `json:"sender_name,omitempty"`
+	Summary        string    `json:"summary,omitempty"`
+	LastActivityAt time.Time `json:"last_activity_at"`
+	InboundCount   int       `json:"inbound_count"`
+	OutboundCount  int       `json:"outbound_count"`
+}
+
 type ChannelSourceEvent struct {
 	Sequence           int64          `json:"sequence"`
 	ID                 string         `json:"id"`

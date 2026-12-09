@@ -71,6 +71,7 @@ import type {
   ChannelInstance,
   ChannelPlugin,
   ChannelTaskRoute,
+  TaskChannelTopic,
   ConversationCategory,
   ConversationItem,
   ConversationPurgeResult,
@@ -132,9 +133,10 @@ type TaskFilterKind = "project" | "status" | "device";
 interface ResourceState {loading: boolean; loaded: boolean; error: string; updatedAt: number}
 interface TaskChannelState {
   destinations: ChannelDestination[];
-  route?: ChannelTaskRoute;
+  route?: ChannelTaskRoute | null;
   contacts: ChannelContact[];
   members: ChannelGroupMember[];
+  topics: TaskChannelTopic[];
 }
 interface State extends ModelHealthState {
   auth: AuthStatus | null;
@@ -6124,6 +6126,27 @@ function taskChannelMemberMatches(member: ChannelGroupMember, query: string): bo
   return member.display_name.toLocaleLowerCase().includes(query);
 }
 
+function taskChannelTopicsHTML(topics: TaskChannelTopic[], emptyText = "这个 Task 暂未参与群聊话题。"): string {
+  const rows = topics.map(topic => {
+    const summary = topic.summary
+      ? [topic.sender_name, topic.summary].filter(Boolean).join(" · ")
+      : `${tr("话题")} ${topic.thread_id.slice(-12)}`;
+    return `<li class="task-channel-topic">
+      <strong data-i18n-ignore>${escapeHTML(summary)}</strong>
+      <code>${escapeHTML(topic.thread_id)}</code>
+      <div class="task-channel-topic-meta">
+        <time datetime="${escapeHTML(topic.last_activity_at)}" title="${escapeHTML(tr("最后活动"))}">${escapeHTML(formatDateTime(topic.last_activity_at, "minute"))}</time>
+        <span>${escapeHTML(tr("入站"))} ${topic.inbound_count} · ${escapeHTML(tr("出站"))} ${topic.outbound_count}</span>
+      </div>
+    </li>`;
+  }).join("");
+  return `<section class="task-channel-topics" aria-labelledby="task-channel-topics-title">
+    <h3 id="task-channel-topics-title">${tr("参与的话题")}</h3>
+    ${rows ? `<ul class="task-channel-topic-list" tabindex="0" aria-labelledby="task-channel-topics-title">${rows}</ul>`
+      : `<p class="task-channel-topics-empty">${tr(emptyText)}</p>`}
+  </section>`;
+}
+
 function taskChannelPanelHTML(): string {
   const detail = state.selectedTask;
   const approvals = detail ? taskPermissionSectionHtml(detail) : "";
@@ -6156,7 +6179,7 @@ function taskChannelPanelHTML(): string {
     ${current ? `<button type="button" id="disconnect-task-channel" class="danger-quiet">解除主渠道</button>` : ""}
   </form>`;
   if (!current || !currentDestination) {
-    return `<div class="task-channel-tool">${switcher}<div class="task-channel-empty"><strong>未连接主渠道</strong><p>先在上方选择已登记的私聊或群聊。每个 Task 只能连接一个主渠道。</p></div>${approvals}</div>`;
+    return `<div class="task-channel-tool">${switcher}${taskChannelTopicsHTML([], "连接飞书群聊后可查看参与的话题。")}<div class="task-channel-empty"><strong>未连接主渠道</strong><p>先在上方选择已登记的私聊或群聊。每个 Task 只能连接一个主渠道。</p></div>${approvals}</div>`;
   }
   if (currentDestination.endpoint_kind !== "group_digital_human") {
     return `<div class="task-channel-tool">${switcher}<section class="task-channel-private"><span class="channel-route-icon">${icon("channel")}</span><div><strong>${escapeHTML(currentDestination.display_name || "Owner 私聊")}</strong><small>${escapeHTML(currentDestination.instance_name)} · 私聊主渠道</small></div></section>${approvals}</div>`;
@@ -6183,6 +6206,7 @@ function taskChannelPanelHTML(): string {
   return `<div class="task-channel-tool">
     ${switcher}
     <div class="task-channel-group-head"><div><strong>${escapeHTML(currentDestination.display_name || "未命名群聊")}</strong><small>${escapeHTML(currentDestination.instance_name)} · ${result.members.length} 名已登记成员</small></div></div>
+    ${currentDestination.provider_key === "feishu" ? taskChannelTopicsHTML(result.topics ?? []) : ""}
     <form id="task-channel-contacts-form">
       <div class="task-channel-people">
         <section class="task-channel-members-section">

@@ -327,6 +327,17 @@ func (s *Service) OwnerTaskChannelMembers(ctx context.Context, ownerID, taskID s
 	return s.store.ChannelMembersForConversation(ctx, route.InstanceID, route.ConversationID)
 }
 
+func (s *Service) OwnerTaskChannelTopics(ctx context.Context, ownerID string, route domain.ChannelTaskRoute) ([]domain.TaskChannelTopic, error) {
+	destination, err := s.store.ChannelDestination(ctx, ownerID, route.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	if destination.ProviderKey != "feishu" || destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman || destination.RouteID != route.ID {
+		return []domain.TaskChannelTopic{}, nil
+	}
+	return s.store.TaskChannelTopics(ctx, route)
+}
+
 func (s *Service) SetOwnerTaskChannelContacts(ctx context.Context, ownerID, taskID string, contacts []store.TaskChannelContactInput) ([]domain.ChannelContact, error) {
 	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, taskID)
 	if err != nil {

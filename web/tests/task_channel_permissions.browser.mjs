@@ -24,6 +24,7 @@ const now = new Date().toISOString();
 const bootstrap = `
 const LANG = new URL(location.href).searchParams.get("lang") || "zh-CN";
 const PRIVATE = new URL(location.href).searchParams.has("private");
+const TOPICS = new URL(location.href).searchParams.get("topics");
 const task = {id: "t-ui", code: "task-736", title: "Channel UI", status: "waiting_user", project_id: "project-1", workspace_id: "workspace-1", channel_instance_id: "", collaboration_mode: "auto", max_agents: 3};
 const hostedTask = {id: "t-hosted", code: "task-737", title: "Channel hosted", status: "waiting_user", project_id: "project-1", workspace_id: "workspace-1", channel_instance_id: "instance-hosted", collaboration_mode: "auto", max_agents: 3};
 const readonlyTask = {id: "t-readonly", code: "task-738", title: "Read only channel", status: "waiting_user", project_id: "project-1", workspace_id: "workspace-1", read_only: true, collaboration_mode: "auto", max_agents: 3};
@@ -34,6 +35,14 @@ const members = [
   {identity_link_id: "self", display_name: "AHA Bot", is_bot: true, source: "provider", is_self: true},
 ];
 let contacts = [{identity_link_id: "alice", display_name: "Alice Chen", role: "participant", collaboration_role: "APP", is_bot: false, last_seen_at: ${JSON.stringify(now)}}];
+const topics = Array.from({length: 50}, (_, index) => ({
+  thread_id: index === 0 ? "omt_" + "long".repeat(62) : "omt_topic_" + String(index).padStart(3, "0"),
+  sender_name: index === 0 ? "Alice Chen" : "",
+  summary: index === 0 ? "<b>构建日志</b>" : "",
+  last_activity_at: new Date(Date.parse(${JSON.stringify(now)}) - index * 60_000).toISOString(),
+  inbound_count: index === 0 ? 3 : 0,
+  outbound_count: 2,
+}));
 const pending = {id: "perm-pending", task_id: "t-ui", action: "在群聊里公布构建产物下载地址", scope: "release artifacts", reason: "测试同学要看包", status: "pending", applicant_name: "Alice Chen", applicant_is_bot: false, risk: "medium", created_at: ${JSON.stringify(now)}, expires_at: ${JSON.stringify(new Date(Date.now() + 600000).toISOString())}};
 const approved = {id: "perm-approved", task_id: "t-ui", action: "重跑 CI", scope: "workflow", reason: "偶发失败", status: "approved", applicant_name: "Bob Bot", applicant_is_bot: true, decider_name: "owner", decision_reason: "同意重跑", created_at: ${JSON.stringify(now)}, decided_at: ${JSON.stringify(now)}, expires_at: ${JSON.stringify(new Date(Date.now() + 600000).toISOString())}};
 const hostedApproved = {id: "perm-hosted-approved", task_id: "t-hosted", action: "重跑历史 CI", scope: "workflow", reason: "偶发失败", status: "approved", applicant_name: "Bob Bot", applicant_is_bot: true, decider_name: "owner", decision_reason: "同意重跑", created_at: ${JSON.stringify(now)}, decided_at: ${JSON.stringify(now)}, expires_at: ${JSON.stringify(new Date(Date.now() + 600000).toISOString())}};
@@ -64,8 +73,8 @@ window.fetch = async (input, init = {}) => {
   if (["t-ui", "t-hosted", "t-readonly"].includes(path.split("/")[4]) && path.split("/").length === 5 && method === "GET") return json(detailFor(path.split("/")[4]));
   if (path === "/api/v1/tasks/t-ui/channel-routes" && method === "GET") return json({
     destinations: [{conversation_id: "conversation-1", instance_id: "instance-1", instance_name: "Feishu", provider_key: "feishu", endpoint_kind: PRIVATE ? "assistant_dm" : "group_digital_human", display_name: "联调群", status: "active", updated_at: ${JSON.stringify(now)}}],
-    route: {id: "route-1", instance_id: "instance-1", conversation_id: "conversation-1", target_task_id: "t-ui", state: "active", revision: 1},
-    contacts, members,
+    route: TOPICS === "unbound" ? null : {id: "route-1", instance_id: "instance-1", conversation_id: "conversation-1", target_task_id: "t-ui", state: "active", revision: 1},
+    contacts, members, topics: TOPICS || PRIVATE ? [] : topics,
   });
   // The real server rejects routes for hosted and read-only Tasks with 400.
   if ((path === "/api/v1/tasks/t-hosted/channel-routes" || path === "/api/v1/tasks/t-readonly/channel-routes") && method === "GET") {
@@ -142,6 +151,20 @@ try {
   await page.locator('[data-task-tool="channel"]').click();
   await page.waitForSelector("#task-channel-contacts-form", {timeout: 8000});
   assert.equal(await page.locator('[data-task-tool="channel"]').evaluate(node => node.classList.contains("connected")), true);
+
+  const topicList = page.locator(".task-channel-topic-list");
+  const topicRows = topicList.locator("li");
+  assert.equal(await topicRows.count(), 50);
+  assert.equal(await topicRows.first().locator("strong").innerText(), "Alice Chen · <b>构建日志</b>");
+  assert.equal(await topicRows.first().locator("strong b").count(), 0, "message preview must render as text");
+  assert.equal(await topicRows.first().locator("time").getAttribute("datetime"), now);
+  assert.match(await topicRows.first().innerText(), /入站 3 · 出站 2/);
+  assert.equal(await topicRows.last().locator("strong").innerText(), "话题 mt_topic_049");
+  assert.equal(await topicRows.last().locator("code").innerText(), "omt_topic_049");
+  assert.equal(await topicList.evaluate(node => node.scrollHeight > node.clientHeight), true);
+  assert.equal(await page.locator(".task-channel-topics").evaluate(node =>
+    node.previousElementSibling?.classList.contains("task-channel-group-head") &&
+    node.nextElementSibling?.id === "task-channel-contacts-form"), true);
 
   const columns = await page.locator(".task-channel-member-list").evaluate(node => getComputedStyle(node).gridTemplateColumns.split(" ").length);
   assert.equal(columns, 2, `desktop member grid has ${columns} columns`);
@@ -245,7 +268,24 @@ try {
   assert.equal(narrowOrder.dom, true, "narrow Sync must sit with members before approvals");
   assert.equal(narrowOrder.visual, true, "narrow Member actions must render above approvals");
   assert.equal(narrowOrder.overflow, false, "the channel page overflows on a phone");
+  assert.equal(await topicList.evaluate(node => node.scrollWidth <= node.clientWidth), true, "long thread ID overflowed on a phone");
+  await topicList.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  assert.equal(await topicList.evaluate(node => node.scrollTop > 0), true, "the long topic list cannot scroll");
   await page.screenshot({path: resolve(output, "task-channel-merged-390.png")});
+
+  for (const [kind, message] of [
+    ["empty", "这个 Task 暂未参与群聊话题。"],
+    ["unbound", "连接飞书群聊后可查看参与的话题。"],
+  ]) {
+    const empty = await browser.newPage({viewport: {width: 390, height: 844}});
+    await empty.goto(`${url}?topics=${kind}`, {waitUntil: "networkidle"});
+    await empty.locator('.task-card[data-task="t-ui"]').click();
+    await empty.locator('[data-task-tool="channel"]').click();
+    await empty.waitForSelector(".task-channel-topics-empty");
+    assert.equal(await empty.locator(".task-channel-topics-empty").innerText(), message);
+    assert.equal(await empty.locator(".task-channel-topic-list").count(), 0);
+    await empty.close();
+  }
 
   // Channel-hosted Tasks keep the channel entry at zero pending and can open
   // their approval history; an SSE-created request must update the badge.
