@@ -197,7 +197,7 @@ GET /api/v1/tasks/{id}/attachments/{attachment}	httpapi	internal/httpapi/server.
 GET /api/v1/tasks/{id}/browser	httpapi	internal/httpapi/browser_handlers.go	taskBrowser	owner_session	v2:318d6d95a563	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
-GET /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	taskChannelRoutes	owner_session	v2:8f6fb52493ea	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	taskChannelRoutes	owner_session	v2:f4f3a6b07260	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/context	httpapi	internal/httpapi/server.go	taskContext	owner_session	v2:45f299be3572	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/conversation	httpapi	internal/httpapi/server.go	taskConversation	owner_session	v2:2b3310c5e593	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop	httpapi	internal/httpapi/desktop_handlers.go	desktopStatus	owner_session	v2:52b4d609669a	pending	pending	pending	pending	pending
