@@ -1147,6 +1147,7 @@ export interface TaskBrowserState {
   profiles: BrowserProfile[];
   grants: BrowserTaskGrant[];
   tabs: BrowserTab[];
+  tabs_error?: string;
   session?: BrowserSession | null;
   host_available: boolean;
   host: BrowserHostView;

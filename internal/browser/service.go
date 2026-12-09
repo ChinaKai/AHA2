@@ -167,6 +167,7 @@ type TaskBrowserView struct {
 	Profiles      []ProfileView          `json:"profiles"`
 	Grants        []GrantView            `json:"grants"`
 	Tabs          []domain.BrowserTab    `json:"tabs"`
+	TabsError     string                 `json:"tabs_error,omitempty"`
 	Session       *domain.BrowserSession `json:"session,omitempty"`
 	HostAvailable bool                   `json:"host_available"`
 	Host          HostView               `json:"host"`
@@ -1138,7 +1139,10 @@ func (s *Service) TaskBrowserState(ctx context.Context, taskID string) (TaskBrow
 			view.Session = &session
 			// Sync every visible page under the exclusive lease so an
 			// Owner-opened tab appears without a separate bind step.
-			if tabs, err := s.syncSessionTabs(ctx, grant.BrowserTaskGrant); err == nil {
+			tabs, err := s.syncSessionTabs(ctx, grant.BrowserTaskGrant)
+			if err != nil {
+				view.TabsError = "读取浏览器标签页失败，正在重试"
+			} else {
 				view.Tabs = tabs
 			}
 		}
@@ -1499,6 +1503,9 @@ func isWebPageURL(raw string) bool {
 // Task/grant assignment follows the lease, which is why transfer does not need
 // to rewrite every tab explicitly.
 func (s *Service) syncSessionTabs(ctx context.Context, grant domain.BrowserTaskGrant) ([]domain.BrowserTab, error) {
+	if s.host == nil {
+		return nil, newError(http.StatusServiceUnavailable, "browser_host_unavailable", "浏览器宿主未启动")
+	}
 	session, err := s.sessionForGrant(ctx, grant)
 	if err != nil {
 		return nil, err

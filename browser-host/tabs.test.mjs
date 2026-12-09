@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {NAVIGATION_TIMEOUT_MS, navigatePage, openTabPage} from "./tabs.mjs";
+import {NAVIGATION_TIMEOUT_MS, START_PAGE_URL, navigatePage, openTabPage} from "./tabs.mjs";
 
 function fakePage(overrides = {}) {
   const page = {
@@ -33,6 +33,30 @@ test("a failed navigation closes the orphan page before propagating", async () =
   const context = {newPage: async () => page};
   await assert.rejects(openTabPage(context, "https://slow.example", "tab-2"), failure);
   assert.equal(page.closed, 1);
+});
+
+test("the AHA start page is fulfilled before navigation without a network request", async () => {
+  let handler;
+  let response;
+  const page = fakePage({
+    route: async (url, callback) => {
+      assert.equal(url, START_PAGE_URL);
+      handler = callback;
+    },
+    goto: async target => {
+      assert.equal(target, START_PAGE_URL);
+      await handler({
+        request: () => ({isNavigationRequest: () => true, method: () => "GET"}),
+        fulfill: async value => { response = value; },
+      });
+    },
+    url: () => START_PAGE_URL,
+  });
+  const tab = await openTabPage({newPage: async () => page}, START_PAGE_URL, "start");
+  assert.equal(tab.url, START_PAGE_URL);
+  assert.equal(response.contentType, "text/html; charset=utf-8");
+  assert.match(response.body, /AHA 内置浏览器/);
+  assert.match(response.headers["Content-Security-Policy"], /default-src 'none'/);
 });
 
 test("close failure during cleanup still propagates the navigation error", async () => {

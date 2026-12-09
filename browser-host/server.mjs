@@ -89,7 +89,7 @@ const PAGE_METADATA_TIMEOUT_MS = 1500;
 
 // A page can be wedged by a dialog or a crashed renderer. Never let one page's
 // title/visibility probe hold up the whole Owner-facing page list.
-function settleWithin(promise, timeoutMs, fallback) {
+function settleWithin(probe, timeoutMs, fallback) {
   return new Promise(resolve => {
     let done = false;
     const finish = value => {
@@ -99,7 +99,7 @@ function settleWithin(promise, timeoutMs, fallback) {
       resolve(value);
     };
     const timer = setTimeout(() => finish(fallback), timeoutMs);
-    Promise.resolve(promise).then(finish).catch(() => finish(fallback));
+    Promise.resolve().then(probe).then(finish).catch(() => finish(fallback));
   });
 }
 
@@ -173,9 +173,9 @@ async function describePage(tab) {
   // The whole page description shares PAGE_METADATA_TIMEOUT_MS as its wait
   // budget: a wedged page costs one timeout instead of three serialized ones.
   const startedAt = Date.now();
-  const titleProbe = settleWithin(page.title(), PAGE_METADATA_TIMEOUT_MS, "");
+  const titleProbe = settleWithin(() => page.title(), PAGE_METADATA_TIMEOUT_MS, "");
   const active = (await settleWithin(
-    page.evaluate(() => document.visibilityState),
+    () => page.evaluate(() => document.visibilityState),
     PAGE_METADATA_TIMEOUT_MS,
     "",
   )) === "visible";
@@ -189,7 +189,7 @@ async function describePage(tab) {
   let focusProbe = Promise.resolve(false);
   if (active) {
     focusProbe = settleWithin(
-      page.evaluate(() => (typeof document.hasFocus === "function" ? document.hasFocus() === true : false)),
+      () => page.evaluate(() => (typeof document.hasFocus === "function" ? document.hasFocus() === true : false)),
       Math.max(0, PAGE_METADATA_TIMEOUT_MS - (Date.now() - startedAt)),
       false,
     );
@@ -199,6 +199,12 @@ async function describePage(tab) {
 }
 
 async function listSessionPages(session) {
+  // Page events attach downloads promptly. Reconcile against the live
+  // context too, so a missed event cannot permanently hide a native tab.
+  const registered = new Set([...session.tabs.values()].map(tab => tab.page));
+  for (const page of session.context.pages()) {
+    if (!registered.has(page)) attachPage(session, page);
+  }
   const tabs = [...session.tabs.values()];
   const result = new Array(tabs.length);
   let next = 0;
@@ -990,7 +996,7 @@ export function createHostServer(options) {
         try {
           if (!tab.framePending) {
             const visibility = await settleWithin(
-              tab.page.evaluate(() => document.visibilityState), PAGE_METADATA_TIMEOUT_MS, "",
+              () => tab.page.evaluate(() => document.visibilityState), PAGE_METADATA_TIMEOUT_MS, "",
             );
             if (visibility === "hidden") {
               return json(response, 409, fail(409, "browser_tab_not_active",
@@ -1006,7 +1012,7 @@ export function createHostServer(options) {
                 try {
                   // A wedged page must not hold the whole frame request; the
                   // same short budget as the other page metadata probes.
-                  const size = await settleWithin(tab.page.evaluate(() => ({
+                  const size = await settleWithin(() => tab.page.evaluate(() => ({
                     width: window.innerWidth, height: window.innerHeight,
                   })), PAGE_METADATA_TIMEOUT_MS, null);
                   if (size && Number.isInteger(size.width) && Number.isInteger(size.height) &&

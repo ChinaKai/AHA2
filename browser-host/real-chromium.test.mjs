@@ -14,6 +14,7 @@ import {access, mkdtemp, readdir} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createHostServer} from "./server.mjs";
+import {START_PAGE_URL} from "./tabs.mjs";
 
 const playwrightModule = process.env.AHA2_PLAYWRIGHT_MODULE || "";
 const chromiumExecutable = process.env.AHA2_CHROMIUM_EXECUTABLE || "";
@@ -53,6 +54,13 @@ function localServer() {
     if (path === "/blank") {
       response.writeHead(200, {"Content-Type": "text/html; charset=utf-8"});
       response.end("<!doctype html><html><body></body></html>");
+      return;
+    }
+    if (path === "/page-discovery") {
+      response.writeHead(200, {"Content-Type": "text/html; charset=utf-8"});
+      response.end(`<!doctype html><title>Manual tab</title>
+        <a id="link" href="/blank?linked" target="_blank">Open link</a>
+        <button id="popup" onclick="window.open('/blank?popup')">Open window</button>`);
       return;
     }
     if (path === "/huge") {
@@ -164,6 +172,45 @@ async function openTab(host, url, fence = "") {
 function pageFor(host, tabID) {
   return host.host.state.get(PROFILE).tabs.get(tabID).page;
 }
+
+test("real chromium: start page, native tab and popups are discoverable", {
+  skip: !enabled, timeout: 30_000,
+}, async () => {
+  const host = await startRealHost();
+  const prefix = `/v1/profiles/${PROFILE}`;
+  try {
+    const startID = await openTab(host, START_PAGE_URL);
+    const start = pageFor(host, startID);
+    assert.match(await start.locator("h1").textContent(), /AHA 内置浏览器/);
+    await start.reload();
+    assert.equal(start.url(), START_PAGE_URL);
+    const {context, id} = host.host.state.get(PROFILE);
+    const native = context.pages().find(page => page.url() === "about:blank") || await context.newPage();
+    await native.goto(host.origin + "/page-discovery");
+    for (const selector of ["#link", "#popup"]) {
+      const [popup] = await Promise.all([context.waitForEvent("page"), native.click(selector)]);
+      await popup.waitForURL("**/blank?*");
+    }
+    const list = await host.call("GET", prefix + "/tabs?session_id=" + id);
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.body.tabs.map(tab => tab.url).sort(), [
+      START_PAGE_URL,
+      host.origin + "/page-discovery",
+      host.origin + "/blank?linked",
+      host.origin + "/blank?popup",
+    ].sort());
+    for (const tab of list.body.tabs) {
+      assert.equal((await host.call("POST", prefix + "/tabs/" + tab.id + "/activate")).status, 200);
+      const frame = await fetch(`http://127.0.0.1:${host.host.server.address().port}${prefix}/tabs/${tab.id}/frame?session_id=${id}`,
+        {headers: {Authorization: `Bearer ${TOKEN}`}});
+      assert.equal(frame.status, 200);
+      assert.equal(frame.headers.get("content-type"), "image/jpeg");
+      assert.ok((await frame.arrayBuffer()).byteLength > 0);
+    }
+  } finally {
+    await host.close();
+  }
+});
 
 function downloadStats(host) {
   return host.host.state.get(PROFILE).downloads.stats();

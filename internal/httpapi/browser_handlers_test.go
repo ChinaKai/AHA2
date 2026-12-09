@@ -585,14 +585,28 @@ func TestExclusiveTaskControlsOwnerOpenedTabsOverHTTP(t *testing.T) {
 	}
 	grantID := payload["grant"].(map[string]any)["id"].(string)
 	host.SetCurrentPages(profileID, []browser.HostTab{
+		{ID: "host-page-internal", URL: "about:blank"},
 		{ID: "host-page-one", URL: "https://owner.example/one", Title: "One", Active: true},
 		{ID: "host-page-two", URL: "https://owner.example/two", Title: "Two"},
 	})
+	host.FailListTabs = errors.New("private host diagnostic")
+	response, payload = f.do(t, http.MethodGet, "/api/v1/tasks/"+f.task.ID+"/browser", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("tab sync failure state: %d %#v", response.StatusCode, payload)
+	}
+	if message, _ := payload["browser"].(map[string]any)["tabs_error"].(string); message == "" || strings.Contains(message, "private") {
+		t.Fatalf("tab sync error=%q", message)
+	}
+	host.FailListTabs = nil
 	response, payload = f.do(t, http.MethodGet, "/api/v1/tasks/"+f.task.ID+"/browser", nil)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("task browser state: %d %#v", response.StatusCode, payload)
 	}
-	tabs := payload["browser"].(map[string]any)["tabs"].([]any)
+	state := payload["browser"].(map[string]any)
+	if state["tabs_error"] != nil {
+		t.Fatalf("recovered tab sync error=%v", state["tabs_error"])
+	}
+	tabs := state["tabs"].([]any)
 	if len(tabs) != 2 {
 		t.Fatalf("owner tabs=%#v", tabs)
 	}

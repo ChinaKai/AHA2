@@ -483,6 +483,39 @@ func TestTaskBrowserStateReportsProfilesGrantsAndTabs(t *testing.T) {
 	}
 }
 
+func TestTaskBrowserStateDistinguishesTabSyncFailureFromEmpty(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	profile := createProfile(t, f)
+	if _, err := f.service.CreateGrant(ctx, "owner", f.task.ID, profile.ID, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	read := func() browser.TaskBrowserView {
+		t.Helper()
+		state, err := f.service.TaskBrowserState(ctx, f.task.ID)
+		if err != nil || state.Session == nil || len(state.Grants) != 1 {
+			t.Fatalf("state=%#v err=%v", state, err)
+		}
+		return state
+	}
+	f.host.FailListTabs = errors.New("private path from host diagnostic")
+	if state := read(); state.TabsError == "" || strings.Contains(state.TabsError, "private") {
+		t.Fatalf("tab sync failure=%q", state.TabsError)
+	}
+	f.host.FailListTabs = nil
+	if state := read(); state.TabsError != "" || len(state.Tabs) != 0 {
+		t.Fatalf("healthy empty state=%#v", state)
+	}
+	f.host.SetCurrentPages(profile.ID, []browser.HostTab{
+		{ID: "internal", URL: "edge://newtab/"},
+		{ID: "native", URL: "https://example.com/manual"},
+		{ID: "popup", URL: "https://example.com/popup"},
+	})
+	if state := read(); state.TabsError != "" || len(state.Tabs) != 2 {
+		t.Fatalf("recovered state=%#v", state)
+	}
+}
+
 func TestHostProfileMismatch(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
