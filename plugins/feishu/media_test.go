@@ -89,7 +89,7 @@ func TestNormalizedInboundMentionsSeparateSenderVisibleText(t *testing.T) {
 	}
 	content, _ := normalizedInboundMedia(message)
 	mentions := normalizedInboundMentions(message)
-	if content != "请和 @APP 张三 联调" {
+	if content != "@机器人 请和 @APP 张三 联调" {
 		t.Fatalf("content=%q", content)
 	}
 	if len(mentions) != 2 || mentions[1]["external_user_id"] != "app-user" || mentions[1]["display_name"] != "APP 张三" {
@@ -101,12 +101,42 @@ func TestNormalizedInboundMentionsSeparateSenderVisibleText(t *testing.T) {
 	}
 }
 
+func TestNormalizedInboundMediaRemovesOnlySelfMention(t *testing.T) {
+	message := &channeltypes.NormalizedMessage{
+		Content: "@_user_1 请和 @_user_10、@_user_2 联调",
+		Mentions: []channeltypes.Mention{
+			{Key: "@_user_1", OpenID: " self-open ", UserID: "self-user", Name: "当前机器人"},
+			{Key: "@_user_10", OpenID: "peer-open", UserID: "self-open", Name: " 联调机器人 ", IsBot: true},
+			{Key: "@_user_2", OpenID: "member-open", Name: "张三"},
+		},
+	}
+
+	if got, _ := normalizedInboundMedia(message, "self-open"); got != "请和 @联调机器人、@张三 联调" {
+		t.Fatalf("content=%q", got)
+	}
+}
+
+func TestNormalizedInboundMediaUsesSafeNamesForUnnamedMentions(t *testing.T) {
+	message := &channeltypes.NormalizedMessage{
+		Content: "@_user_1 请和 @_user_2、@_user_3 联调",
+		Mentions: []channeltypes.Mention{
+			{Key: "@_user_1", UserID: "self-open"},
+			{Key: "@_user_2", IsBot: true},
+			{Key: "@_user_3", Name: " \t "},
+		},
+	}
+
+	if got, _ := normalizedInboundMedia(message, " self-open "); got != "请和 @群机器人、@群成员 联调" {
+		t.Fatalf("content=%q", got)
+	}
+}
+
 func TestRestoreInboundMentionTypesUsesRawMentionedType(t *testing.T) {
 	messageType := "text"
-	content := `{"text":"@_user_1 @_user_2 测试"}`
+	content := `{"text":"@_user_1 协议可以推送，推送完同步给zcore，编译最新固件刷机到T32P-5166 @_user_2 你可以使用这台设备测试也可以把修改后的APP下载链接发给关关"}`
 	selfKey, otherKey := "@_user_1", "@_user_2"
 	selfID, otherID := "self-bot-open", "other-bot-open"
-	selfName, otherName := "HOME-AHA", "WORK-AHA"
+	selfName, otherName := "蒋关关", "ZCore"
 	botType := "bot"
 	event := &larkim.P2MessageReceiveV1{
 		Event: &larkim.P2MessageReceiveV1Data{
@@ -126,9 +156,10 @@ func TestRestoreInboundMentionTypesUsesRawMentionedType(t *testing.T) {
 	}
 
 	restoreInboundMentionTypes(message)
-	normalizedContent, _ := normalizedInboundMedia(message)
+	normalizedContent, _ := normalizedInboundMedia(message, selfID)
+	wantContent := "协议可以推送，推送完同步给zcore，编译最新固件刷机到T32P-5166 @ZCore 你可以使用这台设备测试也可以把修改后的APP下载链接发给关关"
 	mentions := normalizedInboundMentions(message, selfID)
-	if normalizedContent != "测试" || len(mentions) != 1 ||
+	if normalizedContent != wantContent || len(mentions) != 1 ||
 		mentions[0]["external_user_id"] != otherID || mentions[0]["is_bot"] != true {
 		t.Fatalf("content=%q mentions=%#v", normalizedContent, mentions)
 	}

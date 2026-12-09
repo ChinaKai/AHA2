@@ -628,7 +628,7 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 			replyContextResult <- inboundReplyContext(eventCtx, client, message)
 		}()
 		restoreInboundMentionTypes(message)
-		content, resources := normalizedInboundMedia(message)
+		content, resources := normalizedInboundMedia(message, selfBotOpenID)
 		chatName, senderName := feishuDisplayNames(eventCtx, client, message)
 		if listenOnly {
 			files := resources[:0]
