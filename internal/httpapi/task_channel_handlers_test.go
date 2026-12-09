@@ -330,7 +330,7 @@ func TestTaskChannelRouteAPI(t *testing.T) {
 	}
 	if _, _, _, err := database.EnqueueTaskChannelOutreach(
 		ctx, task.ID, turn.ID, "cross-conversation-contact", "blocker",
-		"不应发送", []string{foreignParticipant.ID}, nil, now,
+		"不应发送", "", []string{foreignParticipant.ID}, nil, now,
 	); err == nil {
 		t.Fatal("outreach accepted a participant from another conversation")
 	}

@@ -149,6 +149,8 @@ Channel context endpoints are available only with a server-verified ChannelConte
 
 Use `channel_outreach` only when the Owner explicitly asks this Web Turn to post a message or files to the current Task's active primary group channel. The tool is available to Main on ordinary Tasks. Channel-origin Turns use receipt-bound `channel_reply`. Provide `message` (1–1000 characters), a stable `request_id` (up to 120 characters, with no whitespace, slash or backslash), and optional `attachment_ids` and `mention_identity_link_ids`. Attach up to eight draft IDs uploaded by Main this Turn. Use `channel_contacts` for mention IDs and omit them for a plain post. Reuse the same token when retrying the same send. A successful call returns a delivery ID for the queued message. The server records purpose `owner_request`. The capabilities flag `channel_outreach_mcp` reports tool availability.
 
+If the Owner explicitly asks this Web Turn to reply in an existing topic, pass a processed inbound `thread_anchor_receipt_id` for that topic in the current group. Use a receipt you have. Omitting the anchor posts a new group message. A retry keeps the original delivery, so use a new `request_id` if the anchor changes.
+
 For blocker coordination, Main can use the existing HTTP outreach endpoint with `purpose: "blocker"` and a stable request ID. Its capability flag is `channel_outreach`.
 
 - `GET /api/v1/agent/channel/context`

@@ -278,3 +278,62 @@ func TestWithdrawnTopicReplyUsesRootAndNeverCreatesGroupMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestAnchoredOutreachRepliesInTopicOrFails(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, threadID, replyID, rootID, wantReplyID string
+		withdrawn                                    bool
+	}{
+		{name: "known topic", threadID: "omt_topic", replyID: "om_leaf", rootID: "om_root", wantReplyID: "om_leaf"},
+		{name: "root only", replyID: "om_leaf", rootID: "om_root", wantReplyID: "om_root"},
+		{name: "withdrawn anchor", threadID: "omt_topic", replyID: "om_leaf", rootID: "om_root", wantReplyID: "om_leaf", withdrawn: true},
+		{name: "withdrawn root", rootID: "om_root", wantReplyID: "om_root", withdrawn: true},
+		{name: "missing reply address", threadID: "omt_topic"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			replies := 0
+			client := lark.NewClient("anchored-outreach-"+test.name, "fixture", lark.WithHttpClient(mockHTTPClient{do: func(request *http.Request) (*http.Response, error) {
+				if strings.Contains(request.URL.Path, "/auth/") {
+					return mediaTestResponse(200, `{"code":0,"tenant_access_token":"token","expire":3600}`), nil
+				}
+				if request.Method != http.MethodPost || test.wantReplyID == "" || request.URL.Path != "/open-apis/im/v1/messages/"+test.wantReplyID+"/reply" {
+					t.Fatalf("unexpected provider request %s %s", request.Method, request.URL.Path)
+				}
+				replies++
+				var body struct {
+					InThread bool `json:"reply_in_thread"`
+				}
+				if err := json.NewDecoder(request.Body).Decode(&body); err != nil || !body.InThread {
+					t.Fatalf("reply not marked for the topic: %#v err=%v", body, err)
+				}
+				if test.withdrawn {
+					return deliveryResponse(400, "req-withdrawn", `{"code":230011,"msg":"message withdrawn"}`), nil
+				}
+				return deliveryResponse(200, "req-topic", `{"code":0,"data":{"message_id":"om_sent"}}`), nil
+			}}))
+			sent, err := sendDelivery(context.Background(), client, delivery{
+				IdempotencyKey: "anchored-outreach",
+				Target: map[string]string{
+					"chat_id": "oc_chat", "thread_reply_required": "true",
+					"thread_id": test.threadID, "reply_message_id": test.replyID, "root_id": test.rootID,
+				},
+				SemanticPayload: map[string]any{"kind": "agent_outreach", "text": "hello"},
+			})
+			switch {
+			case test.wantReplyID == "":
+				if replies != 0 || classifyDeliveryError(err).code != "feishu_topic_target_missing" {
+					t.Fatalf("missing target: replies=%d err=%v", replies, err)
+				}
+			case test.withdrawn:
+				if replies != 1 || classifyDeliveryError(err).code != "feishu_reply_target_unavailable" {
+					t.Fatalf("withdrawn target: replies=%d err=%v", replies, err)
+				}
+			default:
+				if replies != 1 || err != nil || sent.messageID != "om_sent" {
+					t.Fatalf("valid target: replies=%d message=%q err=%v", replies, sent.messageID, err)
+				}
+			}
+		})
+	}
+}

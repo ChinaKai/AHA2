@@ -621,15 +621,18 @@ func (s *Store) ChannelDeliveryAttempts(ctx context.Context, deliveryID string) 
 	return result, rows.Err()
 }
 
-func setChannelReplyTarget(target map[string]string, normalizedPayloadJSON string) {
+func setChannelReplyTarget(target map[string]string, normalizedPayloadJSON string, requireThread bool) {
 	payload := decodeJSON(normalizedPayloadJSON, map[string]any{})
 	messageID, threadID := stringValue(payload["external_message_id"]), stringValue(payload["thread_id"])
-	if messageID == "" && threadID == "" {
+	rootID := stringValue(payload["root_id"])
+	if requireThread {
+		target["thread_reply_required"] = "true"
+	} else if messageID == "" && threadID == "" {
 		return
 	}
 	target["reply_message_id"] = messageID
 	target["thread_id"] = threadID
-	target["root_id"] = stringValue(payload["root_id"])
+	target["root_id"] = rootID
 }
 
 func (s *Store) ChannelDeliveryTarget(ctx context.Context, conversationID string, sourceEventSequence int64) (map[string]string, error) {
@@ -654,7 +657,10 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 	}
 	var taskID, roundID, sourcePayloadJSON string
 	if sourceEventSequence > 0 {
-		_ = db.QueryRowContext(ctx, `SELECT task_id,round_id,semantic_payload_json FROM channel_source_events WHERE sequence=?`, sourceEventSequence).Scan(&taskID, &roundID, &sourcePayloadJSON)
+		if err := db.QueryRowContext(ctx, `SELECT task_id,round_id,semantic_payload_json FROM channel_source_events WHERE sequence=?`, sourceEventSequence).
+			Scan(&taskID, &roundID, &sourcePayloadJSON); err != nil {
+			return nil, err
+		}
 	}
 	sourcePayload := decodeJSON(sourcePayloadJSON, map[string]any{})
 	replyReceiptID := strings.TrimSpace(fmt.Sprint(sourcePayload["reply_to_receipt_id"]))
@@ -667,7 +673,7 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 		).Scan(&normalizedPayloadJSON); err != nil {
 			return nil, err
 		}
-		setChannelReplyTarget(target, normalizedPayloadJSON)
+		setChannelReplyTarget(target, normalizedPayloadJSON, sourcePayload["kind"] == "agent_outreach")
 	} else if taskID != "" && roundID != "" {
 		var receiptPayload, actorID string
 		err := db.QueryRowContext(ctx, `
@@ -678,7 +684,7 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 			  AND r.state='processed' AND r.outcome<>'listening_only'
 			ORDER BY i.sequence DESC LIMIT 1`, taskID, roundID, conversationID).Scan(&receiptPayload, &actorID)
 		if err == nil {
-			setChannelReplyTarget(target, receiptPayload)
+			setChannelReplyTarget(target, receiptPayload, false)
 			if target["reply_message_id"] != "" {
 				var userID, name string
 				err = db.QueryRowContext(ctx, `
@@ -738,18 +744,57 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 		var payloadJSON string
 		if err := db.QueryRowContext(ctx, `SELECT normalized_payload_json FROM channel_inbox_dedup WHERE conversation_id=? AND state='processed' AND outcome<>'listening_only'
 			ORDER BY received_at DESC,rowid DESC LIMIT 1`, conversationID).Scan(&payloadJSON); err == nil {
-			setChannelReplyTarget(target, payloadJSON)
+			setChannelReplyTarget(target, payloadJSON, false)
 		}
 	}
 	return target, nil
 }
 
-func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, requestID, purpose, message string, identityIDs, attachmentIDs []string, at time.Time) (domain.ChannelDelivery, string, bool, error) {
+func validateChannelOutreachThreadAnchor(ctx context.Context, tx *sql.Tx, route domain.ChannelTaskRoute, receiptID string) error {
+	var state, conversationID, payloadJSON, receiptTaskID, routeTaskID, messageTaskID string
+	err := tx.QueryRowContext(ctx, `
+		SELECT receipt.state,COALESCE(receipt.conversation_id,''),receipt.normalized_payload_json,
+		       COALESCE(group_receipt.target_task_id,''),COALESCE(receipt_route.target_task_id,''),COALESCE(message.task_id,'')
+		FROM channel_inbox_dedup receipt
+		LEFT JOIN channel_group_receipts group_receipt ON group_receipt.receipt_id=receipt.id
+		LEFT JOIN channel_task_routes receipt_route ON receipt_route.id=group_receipt.route_id
+		LEFT JOIN messages message ON message.id=receipt.aha_message_id
+		WHERE receipt.id=?`, receiptID,
+	).Scan(&state, &conversationID, &payloadJSON, &receiptTaskID, &routeTaskID, &messageTaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("thread anchor receipt does not exist")
+	}
+	if err != nil {
+		return err
+	}
+	if state != "processed" {
+		return errors.New("thread anchor receipt has not been processed")
+	}
+	if conversationID != route.ConversationID {
+		return errors.New("thread anchor receipt belongs to a different conversation")
+	}
+	for _, targetTaskID := range []string{receiptTaskID, routeTaskID, messageTaskID} {
+		if targetTaskID != "" && targetTaskID != route.TargetTaskID {
+			return errors.New("thread anchor receipt belongs to a different Task")
+		}
+	}
+	payload := decodeJSON(payloadJSON, map[string]any{})
+	if stringValue(payload["thread_id"]) == "" && stringValue(payload["root_id"]) == "" {
+		return errors.New("thread anchor receipt is not in a topic; use channel_outreach without thread_anchor_receipt_id")
+	}
+	return nil
+}
+
+func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, requestID, purpose, message, threadAnchorReceiptID string, identityIDs, attachmentIDs []string, at time.Time) (domain.ChannelDelivery, string, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
 	}
 	defer tx.Rollback()
+	threadAnchorReceiptID = strings.TrimSpace(threadAnchorReceiptID)
+	if threadAnchorReceiptID != "" && purpose != domain.ChannelOutreachOwnerRequest {
+		return domain.ChannelDelivery{}, "", false, errors.New("thread_anchor_receipt_id requires owner-requested channel outreach in a Web Turn")
+	}
 	if purpose == domain.ChannelOutreachOwnerRequest {
 		turn := domain.Turn{ID: turnID, TaskID: taskID, AgentID: "main"}
 		if err := tx.QueryRowContext(ctx, `
@@ -831,6 +876,12 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 		"kind": "agent_outreach", "purpose": purpose, "task_id": taskID, "text": message,
 		"mention_identity_link_ids": identityIDs,
 	}
+	if threadAnchorReceiptID != "" {
+		if err := validateChannelOutreachThreadAnchor(ctx, tx, route, threadAnchorReceiptID); err != nil {
+			return domain.ChannelDelivery{}, "", false, err
+		}
+		payload["reply_to_receipt_id"] = threadAnchorReceiptID
+	}
 	attachments, err := s.bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
@@ -905,10 +956,14 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 	summary := fmt.Sprintf("AHA 已向 %d 位联调人主动路由阻塞协调消息", len(recipients))
 	if purpose == domain.ChannelOutreachOwnerRequest {
 		summary = "AHA 已按 Owner 要求将消息加入群聊发送队列"
-		if err := appendAudit(ctx, tx, "agent:main", "agent.channel.outreach", "task", taskID, map[string]any{
+		auditData := map[string]any{
 			"turn_id": turnID, "purpose": purpose, "delivery_id": deliveryID,
 			"mentions": len(identityIDs), "attachments": len(attachmentIDs),
-		}, timeString(at)); err != nil {
+		}
+		if threadAnchorReceiptID != "" {
+			auditData["anchor_receipt_id"] = threadAnchorReceiptID
+		}
+		if err := appendAudit(ctx, tx, "agent:main", "agent.channel.outreach", "task", taskID, auditData, timeString(at)); err != nil {
 			return domain.ChannelDelivery{}, "", false, err
 		}
 	}

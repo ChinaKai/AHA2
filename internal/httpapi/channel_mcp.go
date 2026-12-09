@@ -213,8 +213,8 @@ func channelOutreachMCPTool() mcpTool {
 	return mcpTool{
 		Name: "channel_outreach",
 		Description: "Use only when the Owner explicitly asks in this Web Turn to post a message or files to this Task's current primary group channel. " +
-			"For channel-origin Turns, use receipt-bound channel_reply. Reuse request_id only to retry the same send. " +
-			"The same request_id in this Turn returns the first delivery even if the text changes.",
+			"Use thread_anchor_receipt_id only when the Owner explicitly asks in this Web Turn to reply in an existing topic. Omit it to post a new group message. " +
+			"For channel-origin Turns, use receipt-bound channel_reply. The same request_id in this Turn returns the first delivery. Use a new request_id if the anchor changes.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -222,6 +222,10 @@ func channelOutreachMCPTool() mcpTool {
 				"request_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 120, "pattern": `^[^\s/\\]+$`,
 					"description": "Stable token. Reuse it for retries of the same send.",
+				},
+				"thread_anchor_receipt_id": map[string]any{
+					"type":        "string",
+					"description": "Processed inbound receipt ID for the requested topic in this Task's current group. Use a receipt you have. Never invent one.",
 				},
 				"attachment_ids": map[string]any{
 					"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 8,

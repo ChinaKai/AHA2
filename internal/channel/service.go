@@ -92,6 +92,7 @@ type AgentOutreachInput struct {
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
 	AttachmentIDs          []string `json:"attachment_ids,omitempty"`
+	ThreadAnchorReceiptID  string   `json:"thread_anchor_receipt_id,omitempty"`
 }
 
 type OwnerChannelOutreachInput struct {
@@ -99,6 +100,7 @@ type OwnerChannelOutreachInput struct {
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
 	AttachmentIDs          []string `json:"attachment_ids"`
+	ThreadAnchorReceiptID  string   `json:"thread_anchor_receipt_id,omitempty"`
 }
 
 type AgentChannelReplyInput struct {
@@ -2490,6 +2492,7 @@ func (s *Service) SendOwnerRequestedChannelMessage(ctx context.Context, claims a
 	return s.sendTaskChannelOutreach(ctx, call.Task.ID, call.Turn.ID, contacts, AgentOutreachInput{
 		RequestID: input.RequestID, Purpose: domain.ChannelOutreachOwnerRequest, Message: input.Message,
 		MentionIdentityLinkIDs: input.MentionIdentityLinkIDs, AttachmentIDs: input.AttachmentIDs,
+		ThreadAnchorReceiptID: input.ThreadAnchorReceiptID,
 	}, s.now().UTC())
 }
 
@@ -2555,7 +2558,7 @@ func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID st
 		identityIDs = append(identityIDs, identityID)
 	}
 	delivery, conversationItemID, created, err := s.store.EnqueueTaskChannelOutreach(
-		ctx, taskID, turnID, requestID, purpose, message, identityIDs, input.AttachmentIDs, at,
+		ctx, taskID, turnID, requestID, purpose, message, input.ThreadAnchorReceiptID, identityIDs, input.AttachmentIDs, at,
 	)
 	if err == nil && created && s.application != nil {
 		s.application.PublishAgentChannelOutreach(ctx, taskID, turnID, conversationItemID, len(identityIDs))

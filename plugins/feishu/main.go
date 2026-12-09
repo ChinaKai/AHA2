@@ -1330,6 +1330,17 @@ func sendRenderedDelivery(ctx context.Context, client *lark.Client, item deliver
 	}
 	uuid := deterministicUUID(item.IdempotencyKey)
 	threadID, replyID := item.Target["thread_id"], item.Target["reply_message_id"]
+	if item.Target["thread_reply_required"] == "true" {
+		// With only a root ID, reply to the root so ReplyInThread cannot start
+		// a topic on the leaf. An explicit anchor never falls back after a reply fails.
+		if threadID == "" || replyID == "" {
+			replyID = item.Target["root_id"]
+		}
+		if replyID == "" {
+			return deliverySendResult{}, deliverySendFailure{code: "feishu_topic_target_missing"}
+		}
+		return replyRenderedDelivery(ctx, client, item, replyID, true, msgType, content, uuid)
+	}
 	if threadID != "" && replyID == "" {
 		replyID = item.Target["root_id"]
 		if replyID == "" {
