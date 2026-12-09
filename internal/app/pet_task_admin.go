@@ -274,21 +274,22 @@ func (s *Service) deleteTaskNow(ctx context.Context, taskID string) error {
 }
 
 type PetUpdateTaskAgentInput struct {
-	TaskID          string  `json:"task_id"`
-	AgentID         string  `json:"agent_id"`
-	Backend         string  `json:"backend"`
-	ModelSource     string  `json:"model_source"`
-	ModelID         string  `json:"model_id"`
-	WireModel       string  `json:"wire_model"`
-	CodexAccountID  string  `json:"codex_account_id"`
-	AgyAccountID    *string `json:"agy_account_id"`
-	ClaudeAccountID *string `json:"claude_account_id"`
-	AccountMode     string  `json:"account_mode"`
-	ReasoningEffort string  `json:"reasoning_effort"`
-	Filesystem      string  `json:"filesystem"`
-	Approval        string  `json:"approval"`
-	FastMode        *bool   `json:"fast_mode"`
-	InheritMain     *bool   `json:"inherit_main"`
+	TaskID             string  `json:"task_id"`
+	AgentID            string  `json:"agent_id"`
+	Backend            string  `json:"backend"`
+	ModelSource        string  `json:"model_source"`
+	ModelID            string  `json:"model_id"`
+	WireModel          string  `json:"wire_model"`
+	CodexAccountID     string  `json:"codex_account_id"`
+	AgyAccountID       *string `json:"agy_account_id"`
+	ClaudeAccountID    *string `json:"claude_account_id"`
+	AccountMode        string  `json:"account_mode"`
+	ReasoningEffort    string  `json:"reasoning_effort"`
+	Filesystem         string  `json:"filesystem"`
+	Approval           string  `json:"approval"`
+	FastMode           *bool   `json:"fast_mode"`
+	InheritMain        *bool   `json:"inherit_main"`
+	inheritMainPresent bool
 }
 
 // PetApplyTaskAgent applies a model source / model change and reports whether it
@@ -321,15 +322,19 @@ func (s *Service) PetApplyTaskAgent(ctx context.Context, callerTaskID string, in
 		ModelID: strings.TrimSpace(input.ModelID), WireModel: strings.TrimSpace(input.WireModel),
 		CodexAccountID: strings.TrimSpace(input.CodexAccountID),
 		AgyAccountID:   input.AgyAccountID, ClaudeAccountID: input.ClaudeAccountID,
+		AccountMode:     strings.TrimSpace(input.AccountMode),
 		ReasoningEffort: strings.TrimSpace(input.ReasoningEffort), FastMode: input.FastMode,
 	}
 	if agentID == "main" {
+		if input.inheritMainPresent || input.InheritMain != nil {
+			return AgentConfigUpdateResult{}, codedErrorf(ErrCodeAgentConfigForbidden, http.StatusBadRequest, "inherit_main 仅适用于子 Agent")
+		}
 		config.Filesystem, config.Approval = strings.TrimSpace(input.Filesystem), strings.TrimSpace(input.Approval)
 	} else {
 		if input.Filesystem != "" || input.Approval != "" {
 			return AgentConfigUpdateResult{}, petSubAgentConfigFieldsError()
 		}
-		config.AccountMode, config.InheritMain = strings.TrimSpace(input.AccountMode), input.InheritMain
+		config.InheritMain = input.InheritMain
 		config.subModelOnly = true
 	}
 	result, err := s.ApplyAgentConfig(ctx, task.ID, agentID, config)

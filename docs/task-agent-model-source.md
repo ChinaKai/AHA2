@@ -26,7 +26,7 @@ Task Agent 的运行时模型由「模型源 + 模型」共同决定。Owner 通
 provider。反过来，`model_source=provider` 搭配 official/claude_native 目录模型会返回
 `model_source_mismatch`，不会静默忽略 `model_id`。
 
-新建 Task 和 Owner 的运行时编辑均接受 `account_mode`。
+新建 Task、Owner 的运行时编辑，以及宠物编辑 Main 或子 Agent 时均可指定 `account_mode`。
 
 - `workspace` 使用该 Workspace 主机的 CLI 登录。多个 Task 和手动 CLI 共用登录、额度和会话。AHA 不展示这份额度。工作区登录不可用时，本轮失败并标明 Workspace，账号选择保持原样。
 - `managed` 需要对应的托管账号 ID。Codex 所选模型必须在该账号的 `available_models` 里。Claude 当前只支持工作区登录，Provider 沿用 Env Group。
@@ -101,7 +101,7 @@ curl -sS -X PATCH \
 Turn capability（`AHA2_AGENT_API_TOKEN`）；loopback 地址本身不是身份，匿名、其他
 Task 的 capability 以及带转发头的请求都会被拒绝。工具
 `aha_task_config` 的 `update_agent` 动作接收与 Owner API 一致的模型字段。
-旧名 `aha_update_task_agent` 仍接受原来的平铺参数。省略 `agent_id` 或传入 `main` 保留原有行为。
+旧名 `aha_update_task_agent` 仍接受原来的平铺参数。省略 `agent_id` 或传入 `main` 时编辑 Main，显式传入的 `account_mode` 会参与模型源校验。Main 请求若包含 `inherit_main`，返回 `agent_config_field_forbidden`。
 要改另一个可管理 Task 下的已有子 Agent，在 `input` 里传入它的 `agent_id`，例如
 `"agent_id": "sub-001"`。子 Agent 只接受模型、账号选择（包括 `account_mode`）、推理强度、
 Fast Mode 和 `inherit_main`。请省略 `filesystem`、`approval` 和其他运行时字段。

@@ -110,7 +110,9 @@ Native 使用本机文件系统；POSIX SSH 和 WSL 用执行主机上的 `pytho
   被拒的 Agent 需要在新的 Main Turn 重新派发。
 - 正常批次仍返回 `202`。新的 Main Turn 对同一子 Agent 的 assignment 不受影响。
 
-Main 用 `aha2_collab.collab_batch_wait` 读取正常的子 Agent 结果。正常结果写入协作批次和对话，实时 Inbox 只在批次记录失败时用于兜底投递。启动恢复会为 `pending` 和 `complete` 批次补写缺失且有效的结果。已经兜底或放弃的 `fallback` 批次不会重放，回收重启后重新入队的 assignment 时也跳过这些旧结果。
+Main 用 `aha2_collab.collab_batch_wait` 读取子 Agent 结果。当前 Main 仍在运行时，结果写入协作批次和对话。若批次记录失败，结果才直接转进实时 Inbox。Main 结束后还在等子结果时，批次进入 `fallback`，未读结果可通过兜底消息唤醒 Main。
+
+启动恢复会为 `pending`、`complete` 和仍等结果的 `fallback` 批次补写缺失结果。若 `fallback` 的父 Main 已中断、后续 Main 已接手，或 Round 已关闭，恢复只收尾成员和批次状态。旧结果留在已有历史里，未记录的旧结果不再补写，也不会因此唤醒 Main。
 
 ### 修改已有子 Agent 的模型
 
@@ -120,7 +122,7 @@ Main 用 `aha2_collab.collab_batch_wait` 读取正常的子 Agent 结果。正�
 
 子 Agent 有活动 Turn 时，调用返回 HTTP `409` 和 `agent_turn_active`。等该 Turn 结束后再改。当前 Task 查不到目标时返回 `agent_not_found`，目标是 Main 或其他非子角色时返回 `agent_role_invalid`。成功时返回 Agent ID、Backend、模型源、模型 ID、wire model、推理强度和 Fast Mode。
 
-宠物可通过 `aha_task_config` 的 `update_agent` 动作修改可管理 Task 中的空闲子 Agent，旧工具名 `aha_update_task_agent` 继续可用。省略 `agent_id` 仍编辑 Main。权限、模型选择和审计见 [Task Agent 模型源配置](task-agent-model-source.md)。
+宠物可通过 `aha_task_config` 的 `update_agent` 动作修改可管理 Task 中的空闲子 Agent，旧工具名 `aha_update_task_agent` 继续可用。省略 `agent_id` 仍编辑 Main。Main 可显式指定 `account_mode`，`inherit_main` 仅适用于子 Agent。权限、模型选择和审计见 [Task Agent 模型源配置](task-agent-model-source.md)。
 
 项目 Workspace 列表和 Task 创建能力仅对 Main 开放，并强制限定到当前 Project。
 `workspace_read`、`task_create`、`clone_hardware` 三项能力对 Main 默认可用，不再要求在

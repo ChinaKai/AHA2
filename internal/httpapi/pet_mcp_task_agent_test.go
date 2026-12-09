@@ -66,6 +66,7 @@ func TestPetMCPUpdateTaskAgentSwitchesModelSource(t *testing.T) {
 	workspace := domain.Workspace{
 		ID: "workspace-pet-source", ProjectID: project.ID, Name: "Pet source", Locality: "local",
 		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready", CreatedAt: now, UpdatedAt: now,
+		Capabilities: map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in"}},
 	}
 	provider := domain.Provider{
 		ID: "provider-pet-source", Name: "Gateway", BaseURL: "https://gateway.test/v1",
@@ -140,7 +141,12 @@ func TestPetMCPUpdateTaskAgentSwitchesModelSource(t *testing.T) {
 	}
 
 	call := petCall("aha_update_task_agent",
-		`{"task_id":"`+task.ID+`","model_source":"official","wire_model":"gpt-official","codex_account_id":"`+account.ID+`"}`)
+		`{"task_id":"`+task.ID+`","model_source":"official","account_mode":"workspace"}`)
+	if call.IsError || !strings.Contains(call.Text, `"account_mode":"workspace"`) {
+		t.Fatalf("workspace account mode was not applied to Main: %#v", call)
+	}
+	call = petCall("aha_update_task_agent",
+		`{"task_id":"`+task.ID+`","model_source":"official","account_mode":"managed","wire_model":"gpt-official","codex_account_id":"`+account.ID+`"}`)
 	if call.IsError || !strings.Contains(call.Text, `"ok":true`) || !strings.Contains(call.Text, `"status":"updated"`) {
 		t.Fatalf("official switch through MCP failed: %#v", call)
 	}
@@ -148,10 +154,22 @@ func TestPetMCPUpdateTaskAgentSwitchesModelSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(agents) == 0 || agents[0].ModelSource != domain.ModelSourceOfficial || agents[0].CodexAccountID != account.ID {
+	if len(agents) == 0 || agents[0].ModelSource != domain.ModelSourceOfficial ||
+		agents[0].AccountMode != domain.AccountModeManaged || agents[0].CodexAccountID != account.ID {
 		t.Fatalf("MCP did not persist the official source: %#v", agents)
 	}
 	officialModelID := agents[0].ModelID
+	for _, value := range []string{"true", "false", "null"} {
+		call = petCall("aha_task_config", `{"action":"update_agent","input":{"task_id":"`+task.ID+
+			`","agent_id":"main","model_source":"provider","model_id":"`+model.ID+`","inherit_main":`+value+`}}`)
+		if !call.IsError || !strings.HasPrefix(call.Text, app.ErrCodeAgentConfigForbidden+":") {
+			t.Fatalf("Main accepted inherit_main=%s: %#v", value, call)
+		}
+	}
+	main, err := database.TaskAgent(ctx, task.ID, "main")
+	if err != nil || main.RuntimeConfigSnapshotID != agents[0].RuntimeConfigSnapshotID {
+		t.Fatalf("rejected Main edits changed its snapshot: %#v err=%v", main, err)
+	}
 
 	call = petCall("aha_update_task_agent",
 		`{"task_id":"`+task.ID+`","model_source":"provider","model_id":"`+model.ID+`"}`)

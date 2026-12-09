@@ -3291,7 +3291,10 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 	if err := s.store.UpdateRound(ctx, round, previous); err != nil {
 		return
 	}
-	if !task.Status.Terminal() && task.Status != nextTaskStatus {
+	// Recovery can settle a superseded collaboration Round after a later
+	// Round has taken over. Only the latest Round determines Task status.
+	if latestRound, err := s.store.LatestRound(ctx, taskID); err == nil && latestRound.ID == roundID &&
+		!task.Status.Terminal() && task.Status != nextTaskStatus {
 		completedAt := ""
 		if nextTaskStatus == domain.TaskFailed {
 			completedAt = timeString(now)

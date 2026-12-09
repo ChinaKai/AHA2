@@ -104,6 +104,8 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover agents: %w", err)
 	}
+	// Let collaboration recovery deliver outstanding fallback results, or
+	// settle the Round from already consumed batches without waking Main.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_rounds
 		SET status=?,finished_at=?
@@ -111,6 +113,9 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		  AND NOT EXISTS (
 			SELECT 1 FROM agent_inbox
 			WHERE agent_inbox.round_id=task_rounds.id AND agent_inbox.status='pending'
+		  ) AND NOT EXISTS (
+			SELECT 1 FROM collaboration_batches
+			WHERE round_id=task_rounds.id AND status IN ('fallback','consumed')
 		  )`,
 		domain.RoundInterrupted, finishedAt,
 	); err != nil {

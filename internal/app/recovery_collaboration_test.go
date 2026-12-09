@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -152,6 +153,124 @@ func TestResumePendingFinalizesAfterMainTurnEnded(t *testing.T) {
 	}
 }
 
+func TestResumePendingSuppressesSupersededFallback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		mainStatus domain.TurnStatus
+		round      domain.RoundStatus
+	}{
+		{"interrupted Main", domain.TurnInterrupted, domain.RoundInterrupted},
+		{"later Main took over", domain.TurnSucceeded, domain.RoundCompleted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
+				MainStatus: tc.mainStatus, ChildStatus: domain.TurnFailed, Linked: true,
+				BatchStatus: domain.CollaborationBatchFallback,
+			})
+			turnCount := state.turnsBefore
+			if tc.mainStatus == domain.TurnSucceeded {
+				later := state.parent
+				later.ID, later.InboxBatchID = domain.NewID("turn"), domain.NewID("inbox_batch")
+				later.Sequence, later.Generation = state.child.Sequence+1, state.parent.Generation+1
+				later.QueuedAt, later.FinishedAt = time.Now().UTC(), time.Now().UTC()
+				if err := state.database.CreateTurn(ctx, later); err != nil {
+					t.Fatal(err)
+				}
+				turnCount++
+			}
+			if _, err := state.database.RecoverInterrupted(ctx, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := state.service.ResumePending(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// Exercise the wake directly, without relying on negative timing
+				// assertions about the background timer.
+				state.service.enqueueCollaborationWake(ctx, state.parent.ID)
+			}
+			batch, round, task := waitForCollaborationSettled(t, state)
+			if batch.Status != domain.CollaborationBatchConsumed || round.Status != tc.round || task.Status != domain.TaskWaitingUser {
+				t.Fatalf("batch=%q round=%q task=%q", batch.Status, round.Status, task.Status)
+			}
+			progress, err := state.database.CollaborationProgress(ctx, batch.ID, 0)
+			if err != nil || !progress.Complete || len(progress.Results) != 0 {
+				t.Fatalf("old result resurfaced or batch still pending: %#v err=%v", progress, err)
+			}
+			page, err := state.database.ConversationPageForAgent(ctx, state.task.ID, "main", 0, 0, 200, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range page.Items {
+				if item.ID == domain.CollaborationResultConversationID(state.child.ID) {
+					t.Fatal("old failure appeared in Main conversation")
+				}
+			}
+			if total, err := state.database.TaskTurnCount(ctx, state.task.ID); err != nil || total != turnCount {
+				t.Fatalf("old result started a Turn: turns=%d err=%v", total, err)
+			}
+			raw, err := sql.Open("sqlite", state.databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			var inboxCount int
+			err = raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE task_id=? AND target_agent_id='main'`, state.task.ID).Scan(&inboxCount)
+			if err != nil || inboxCount != 0 {
+				t.Fatalf("old result wrote Main inbox: count=%d err=%v", inboxCount, err)
+			}
+		})
+	}
+}
+
+func TestResumePendingDeliversOutstandingFallbackAfterRestart(t *testing.T) {
+	t.Parallel()
+	for _, claimed := range []bool{false, true} {
+		name := "no assignment left"
+		if claimed {
+			name = "assignment requeued"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
+				MainStatus: domain.TurnSucceeded, ChildStatus: domain.TurnRunning, Linked: true,
+				BatchStatus: domain.CollaborationBatchFallback, AssignmentInbox: claimed,
+				CollaborationDelay: 2 * time.Millisecond,
+			})
+			if claimed {
+				raw, err := sql.Open("sqlite", state.databasePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				if _, err = raw.ExecContext(ctx,
+					`UPDATE agent_inbox SET status='claimed',batch_id=? WHERE id=?`, state.child.InboxBatchID, state.assignmentInboxID,
+				); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recovery, err := state.database.RecoverInterrupted(ctx, time.Now().UTC())
+			if err != nil || recovery.Turns != 1 || (recovery.RequeuedInboxItems == 1) != claimed {
+				t.Fatalf("RecoverInterrupted=%#v err=%v", recovery, err)
+			}
+			if err := state.service.ResumePending(ctx); err != nil {
+				t.Fatal(err)
+			}
+			batch, round, task := waitForCollaborationSettled(t, state)
+			if batch.Status != domain.CollaborationBatchConsumed || round.Status != domain.RoundCompleted ||
+				task.Status != domain.TaskWaitingUser || batch.DeliveredCursor == 0 {
+				t.Fatalf("batch=%#v round=%q task=%q", batch, round.Status, task.Status)
+			}
+			assertBackfilledCollaborationResult(t, state, 1)
+			if total, err := state.database.TaskTurnCount(ctx, state.task.ID); err != nil || total != state.turnsBefore+1 {
+				t.Fatalf("expected exactly one Main wake Turn: turns=%d err=%v", total, err)
+			}
+		})
+	}
+}
+
 // Historical or crash-window data can have a terminal child Turn and a complete
 // batch without the collaboration event that routeAgentOutcome would have
 // written. Startup must backfill both the event and the Web conversation item,
@@ -289,6 +408,7 @@ type collaborationRecoveryInput struct {
 
 type collaborationRecoveryState struct {
 	database          *store.Store
+	databasePath      string
 	service           *Service
 	task              domain.Task
 	round             domain.TaskRound
@@ -319,7 +439,8 @@ func newCollaborationRecoveryFixture(
 func newCollaborationRecoveryState(t *testing.T, input collaborationRecoveryInput) *collaborationRecoveryState {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	databasePath := filepath.Join(t.TempDir(), "aha2.db")
+	database, err := store.Open(ctx, databasePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +600,7 @@ func newCollaborationRecoveryState(t *testing.T, input collaborationRecoveryInpu
 		t.Fatal(err)
 	}
 	return &collaborationRecoveryState{
-		database: database, service: service, task: task, round: createdRound,
+		database: database, databasePath: databasePath, service: service, task: task, round: createdRound,
 		parent: createdParent, child: child, batchID: batchID,
 		assignmentInboxID: assignmentInboxID, mainInboxID: mainInboxID,
 		turnsBefore: turnsBefore,

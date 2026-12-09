@@ -269,14 +269,9 @@ func assertCollaborationBackfilledOnce(t *testing.T, initialStatus string) {
 	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 1)
 }
 
-// Restart recovery must not replay a stale result from a terminal batch.
-func TestReconcileInterruptedCollaborationSkipsTerminalBatches(t *testing.T) {
+func TestReconcileInterruptedCollaborationLeavesConsumedBatchUnchanged(t *testing.T) {
 	t.Parallel()
-	for _, status := range []string{domain.CollaborationBatchFallback, domain.CollaborationBatchConsumed} {
-		t.Run(status, func(t *testing.T) {
-			assertNoStaleCollaborationReplay(t, status, domain.TurnInterrupted)
-		})
-	}
+	assertNoStaleCollaborationReplay(t, domain.CollaborationBatchConsumed, domain.TurnInterrupted)
 }
 
 // task-931 had an interrupted Main and a failed child in a batch already
@@ -284,6 +279,53 @@ func TestReconcileInterruptedCollaborationSkipsTerminalBatches(t *testing.T) {
 func TestReconcileInterruptedCollaborationDoesNotReplayStaleFailure(t *testing.T) {
 	t.Parallel()
 	assertNoStaleCollaborationReplay(t, domain.CollaborationBatchFallback, domain.TurnFailed)
+}
+
+func TestReconcileSupersededFallbackKeepsUnfinishedMembersOpen(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	_, batchID, _, childTurnID, _ := createCollaborationReconciliationFixture(t, database, domain.TurnFailed, true)
+	if err := database.MarkCollaborationFallback(ctx, batchID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ReconcileInterruptedCollaboration(ctx, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := database.CollaborationBatch(ctx, batchID)
+	if err != nil || batch.Status != domain.CollaborationBatchFallback {
+		t.Fatalf("recovery closed unfinished batch: %#v err=%v", batch, err)
+	}
+	progress, err := database.CollaborationProgress(ctx, batchID, 0)
+	if err != nil || progress.Complete || len(progress.Results) != 0 ||
+		len(progress.PendingAgentIDs) != 1 || progress.PendingAgentIDs[0] != "sub-002" {
+		t.Fatalf("superseded terminal outcome kept the member pending: %#v err=%v", progress, err)
+	}
+	child, err := database.Turn(ctx, childTurnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	child.ID, child.AgentID = domain.NewID("turn"), "sub-002"
+	child.Sequence++
+	child.Status, child.QueuedAt, child.FinishedAt = domain.TurnSucceeded, now, now
+	if err := database.CreateTurn(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.LinkCollaborationMemberTurn(ctx, batchID, child.AgentID, child.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, inserted, err := database.RecordCollaborationResult(ctx, child, string(child.Status), "new result"); err != nil || !inserted {
+		t.Fatalf("new result was not recorded: inserted=%v err=%v", inserted, err)
+	}
+	progress, err = database.CollaborationProgress(ctx, batchID, 0)
+	if err != nil || !progress.Complete || len(progress.Results) != 1 || progress.Results[0].ChildTurnID != child.ID {
+		t.Fatalf("new result could not complete the fallback: %#v err=%v", progress, err)
+	}
 }
 
 func assertNoStaleCollaborationReplay(t *testing.T, status string, childStatus domain.TurnStatus) {
@@ -318,7 +360,16 @@ func assertNoStaleCollaborationReplay(t *testing.T, status string, childStatus d
 	).Scan(&actualStatus, &updatedAt); err != nil {
 		t.Fatal(err)
 	}
-	if actualStatus != status || updatedAt != timeString(now) {
+	wantUpdatedAt := now
+	if status == domain.CollaborationBatchFallback {
+		wantUpdatedAt = now.Add(time.Second)
+		var member string
+		if err := database.db.QueryRowContext(ctx, `SELECT status FROM collaboration_members WHERE batch_id=?`, batchID).Scan(&member); err != nil ||
+			member != collaborationMemberStatusForTurn(childStatus) {
+			t.Fatalf("superseded fallback member did not settle: status=%q err=%v", member, err)
+		}
+	}
+	if actualStatus != domain.CollaborationBatchConsumed || updatedAt != timeString(wantUpdatedAt) {
 		t.Fatalf("terminal batch changed: status=%s updated_at=%s", actualStatus, updatedAt)
 	}
 	var inboxRows int

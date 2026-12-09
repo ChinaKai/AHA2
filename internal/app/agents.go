@@ -147,6 +147,13 @@ func (s *Service) ResumePending(ctx context.Context) error {
 			log.Printf("resume pending agent inbox %s/%s: %v", agent.TaskID, agent.AgentID, err)
 		}
 	}
+	rounds, err := s.store.RoundsWithConsumedCollaboration(ctx)
+	if err != nil {
+		return err
+	}
+	for _, round := range rounds {
+		s.settleRound(ctx, round.TaskID, round.ID)
+	}
 	batches, err := s.store.OpenCollaborationBatchIDs(ctx)
 	if err != nil {
 		return err

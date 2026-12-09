@@ -2183,7 +2183,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"filesystem":        map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
 				"approval":          map[string]any{"type": "string", "enum": []string{"never", "auto"}},
 				"fast_mode":         map[string]any{"type": "boolean"},
-				"inherit_main":      map[string]any{"type": "boolean"},
+				"inherit_main":      map[string]any{"type": "boolean", "description": "Sub only."},
 			}, "required": []string{"task_id"},
 		}},
 		{Name: "aha_compact_task_session", Description: "Compact and reset the Main Agent session.", Parameters: map[string]any{
@@ -3509,9 +3509,19 @@ func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name s
 		data, _ := json.Marshal(task)
 		return string(data), nil
 	case "aha_update_task_agent":
-		var input PetUpdateTaskAgentInput
-		if err := json.Unmarshal(args, &input); err != nil {
+		var request struct {
+			PetUpdateTaskAgentInput
+			InheritMain json.RawMessage `json:"inherit_main"`
+		}
+		if err := json.Unmarshal(args, &request); err != nil {
 			return "", fmt.Errorf("invalid update task agent request")
+		}
+		input := request.PetUpdateTaskAgentInput
+		if len(request.InheritMain) > 0 {
+			input.inheritMainPresent = true
+			if err := json.Unmarshal(request.InheritMain, &input.InheritMain); err != nil {
+				return "", fmt.Errorf("invalid update task agent request")
+			}
 		}
 		if id := strings.TrimSpace(input.AgentID); id != "" && id != "main" {
 			// Check the actual keys as well as the decoded values. Even an empty

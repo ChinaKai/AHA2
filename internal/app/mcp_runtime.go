@@ -288,7 +288,7 @@ func HardwareMCPToolIsRead(name string) bool {
 	return false
 }
 
-// collabMCPToolNames is the complete collaboration surface. Both tools are
+// collabMCPToolNames is the complete collaboration surface. All tools are
 // Main-only, so the domain is advertised as a unit rather than split into a
 // read/write subset like the core and knowledge domains.
 var collabMCPToolNames = []string{
