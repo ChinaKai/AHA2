@@ -1,8 +1,8 @@
 // Package testsqlite keeps SQLite-backed tests fast on disks where fsync is
 // expensive.
 //
-// Every test that opens a store runs the full migration chain against a fresh
-// database file, which is several hundred commits. With SQLite's default
+// Opening a store on a fresh database file runs the full migration chain,
+// which is several hundred commits. With SQLite's default
 // synchronous mode each commit waits for an fsync; on a disk where that costs
 // around 10 ms a single store.Open takes about six seconds, and the app,
 // httpapi and store packages cannot finish inside go test's 10 minute limit.

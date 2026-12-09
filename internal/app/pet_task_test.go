@@ -12,7 +12,10 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
+	"github.com/ChinaKai/AHA2/internal/testsqlite"
 )
+
+var petTaskStoreTemplate = testsqlite.NewTemplate(store.Open)
 
 type petTaskFixture struct {
 	ctx          context.Context
@@ -31,14 +34,20 @@ func newPetTaskFixture(t *testing.T) *petTaskFixture {
 
 func newPetTaskFixtureWithExecutor(t *testing.T, executor Executor) *petTaskFixture {
 	t.Helper()
-	return newPetTaskFixtureWithEnabled(t, executor, true)
+	return newPetTaskFixtureWithStore(t, executor, true, petTaskStoreTemplate.Open)
 }
 
 func newPetTaskFixtureWithEnabled(t *testing.T, executor Executor, enabled bool) *petTaskFixture {
 	t.Helper()
+	// The opt-in tests use a fresh database for startup and upgrade coverage.
+	return newPetTaskFixtureWithStore(t, executor, enabled, store.Open)
+}
+
+func newPetTaskFixtureWithStore(t *testing.T, executor Executor, enabled bool, open func(context.Context, string) (*store.Store, error)) *petTaskFixture {
+	t.Helper()
 	ctx := context.Background()
 	databasePath := filepath.Join(t.TempDir(), "aha2.db")
-	database, err := store.Open(ctx, databasePath)
+	database, err := open(ctx, databasePath)
 	if err != nil {
 		t.Fatal(err)
 	}

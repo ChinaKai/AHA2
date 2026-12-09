@@ -636,7 +636,7 @@ func TestStallListsUseLatestGoalEvent(t *testing.T) {
 		}
 		if history.stop == "" {
 			// Simulate an imported Task whose goal events were never recorded.
-			raw, err := sql.Open("sqlite", f.databasePath)
+			raw, err := sql.Open("sqlite", f.databasePath+"?_pragma=busy_timeout(5000)")
 			if err != nil {
 				t.Fatal(err)
 			}

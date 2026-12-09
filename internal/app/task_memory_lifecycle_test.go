@@ -62,6 +62,11 @@ func TestTaskCompletionAndReopenAreRecordedOnTheGoalTimeline(t *testing.T) {
 
 func TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt(t *testing.T) {
 	fixture := newPetDeskFixture(t)
+	// The fixture starts a Pet introduction on the same executor. Let it
+	// finish before recording the prompts for this Task.
+	waitForTask(t, fixture.database, petTaskID, domain.TaskWaitingUser)
+	executor := fixture.service.executor.(*stubExecutor)
+	initialPrompts, _ := executor.requestHistory()
 	task, err := fixture.service.CreateTask(fixture.ctx, CreateTaskInput{
 		ProjectID: fixture.project.ID, WorkspaceID: fixture.workspace.ID, Title: "Parallel work",
 		Request: "Verify release", ModelID: fixture.model.ID, Isolation: "inplace", Filesystem: "workspace-write",
@@ -73,11 +78,41 @@ func TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt(t *testing.T) {
 	if _, err := fixture.service.StartTask(fixture.ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
-	first, err := fixture.service.SubmitAgentMessage(fixture.ctx, task.ID, "main", "Start verification")
-	if err != nil {
-		t.Fatal(err)
+	submitAndWait := func(content string) domain.Turn {
+		t.Helper()
+		if _, err := fixture.service.SubmitAgentMessage(fixture.ctx, task.ID, "main", content); err != nil {
+			t.Fatal(err)
+		}
+		// The Turn is terminal before afterTurnTerminal sweeps the inbox and
+		// settles the Round. Wait for settlement before reading the result or
+		// submitting the next message.
+		waitForTask(t, fixture.database, task.ID, domain.TaskWaitingUser)
+		// A scheduler other than SubmitAgentMessage can claim the message.
+		// Read its persisted Turn link to identify the actual execution.
+		messages, err := fixture.database.ListMessages(fixture.ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, message := range messages {
+			if message.Role != "user" || message.Content != content {
+				continue
+			}
+			if message.TurnID == "" {
+				t.Fatalf("message %q has no Turn after the Round settled", content)
+			}
+			turn, err := fixture.database.Turn(fixture.ctx, message.TurnID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if turn.Status != domain.TurnSucceeded {
+				t.Fatalf("Turn %s for %q ended as %s: %s", turn.ID, content, turn.Status, turn.Error)
+			}
+			return turn
+		}
+		t.Fatalf("message %q was not persisted", content)
+		return domain.Turn{}
 	}
-	waitForTurn(t, fixture.database, first.ID, domain.TurnSucceeded)
+	first := submitAndWait("Start verification")
 
 	title, owner, state, step := "Verify on a device", "self", "open", "Build sent to the device"
 	plan := "Ask QA for a loaner"
@@ -88,13 +123,10 @@ func TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt(t *testing.T) {
 		}); err != nil {
 		t.Fatal(err)
 	}
-	next, err := fixture.service.SubmitAgentMessage(fixture.ctx, task.ID, "main", "Continue")
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitForTurn(t, fixture.database, next.ID, domain.TurnSucceeded)
-	prompts, _ := fixture.service.executor.(*stubExecutor).requestHistory()
-	if len(prompts) < 2 {
+	submitAndWait("Continue")
+	prompts, _ := executor.requestHistory()
+	prompts = prompts[len(initialPrompts):]
+	if len(prompts) != 2 {
 		t.Fatalf("received %d executor prompts for two Turns", len(prompts))
 	}
 	patch := "device: Verify on a device (owner: self, state: open) | step: Build sent to the device | plan: Ask QA for a loaner"

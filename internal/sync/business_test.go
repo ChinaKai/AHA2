@@ -13,11 +13,14 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
+	"github.com/ChinaKai/AHA2/internal/testsqlite"
 )
+
+var businessStoreTemplate = testsqlite.NewTemplate(store.Open)
 
 func businessStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
+	s, err := businessStoreTemplate.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
