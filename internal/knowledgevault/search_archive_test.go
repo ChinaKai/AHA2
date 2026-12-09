@@ -3,7 +3,7 @@ package knowledgevault
 import "testing"
 
 func TestReaderSearchIncludesArchivesWhenRequested(t *testing.T) {
-	config, index, ctx := exportCurrentSchemaSeedVault(t)
+	config, index, ctx := exportSeedVault(t)
 	if _, err := index.Rebuild(ctx, config.VaultPath); err != nil {
 		t.Fatal(err)
 	}

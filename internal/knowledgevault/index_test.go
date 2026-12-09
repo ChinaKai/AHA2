@@ -6,25 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 func exportSeedVault(t *testing.T) (Config, *Index, context.Context) {
 	t.Helper()
-	return exportSeedVaultFrom(t, openTestStore)
-}
-
-// Ordinary reader and index tests only need the current source Store schema.
-// Each fixture still exports its own documents and opens a real vault index.
-func exportCurrentSchemaSeedVault(t *testing.T) (Config, *Index, context.Context) {
-	t.Helper()
-	return exportSeedVaultFrom(t, openCurrentSchemaTestStore)
-}
-
-func exportSeedVaultFrom(t *testing.T, open func(*testing.T) (*store.Store, string)) (Config, *Index, context.Context) {
-	t.Helper()
-	database, databasePath := open(t)
+	database, databasePath := openTestStore(t)
 	seedStandardVaultDatabase(t, database)
 	config := DefaultConfig(t.TempDir())
 	if _, err := Export(context.Background(), config, databasePath, ExportOptions{Commit: false}); err != nil {
@@ -51,7 +37,7 @@ func findIndexEntry(t *testing.T, entries []IndexEntry, relative string) IndexEn
 }
 
 func TestRebuildProjectsVaultTree(t *testing.T) {
-	config, index, ctx := exportCurrentSchemaSeedVault(t)
+	config, index, ctx := exportSeedVault(t)
 	report, err := index.Rebuild(ctx, config.VaultPath)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +125,7 @@ func TestRebuildProjectsVaultTree(t *testing.T) {
 }
 
 func TestRebuildIsRepeatable(t *testing.T) {
-	config, index, ctx := exportCurrentSchemaSeedVault(t)
+	config, index, ctx := exportSeedVault(t)
 	first, err := index.Rebuild(ctx, config.VaultPath)
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +193,7 @@ func TestRebuildAfterDeletingIndexDatabase(t *testing.T) {
 }
 
 func TestRebuildKeepsMalformedFrontmatterFile(t *testing.T) {
-	config, index, ctx := exportCurrentSchemaSeedVault(t)
+	config, index, ctx := exportSeedVault(t)
 	raw := "---\nid: [broken\n---\n\n# Broken note\n\nstill-searchable-content\n"
 	brokenPath := filepath.Join(config.VaultPath, "projects", "demo-project", "inbox", "broken.md")
 	if err := os.WriteFile(brokenPath, []byte(raw), 0o644); err != nil {
@@ -253,7 +239,7 @@ func TestRebuildKeepsMalformedFrontmatterFile(t *testing.T) {
 }
 
 func TestRebuildSkipsSymlinkEscape(t *testing.T) {
-	config, index, ctx := exportCurrentSchemaSeedVault(t)
+	config, index, ctx := exportSeedVault(t)
 	outside := t.TempDir()
 	secret := filepath.Join(outside, "secret.md")
 	if err := os.WriteFile(secret, []byte("# Outside secret\n\noutside-secret-content\n"), 0o644); err != nil {
@@ -292,7 +278,7 @@ func TestRebuildSkipsSymlinkEscape(t *testing.T) {
 }
 
 func TestRebuildInfersFrontmatterAndStableIDs(t *testing.T) {
-	config, index, ctx := exportCurrentSchemaSeedVault(t)
+	config, index, ctx := exportSeedVault(t)
 	raw := "# 自带头衔\n\n推断正文 inference-body\n"
 	relative := "projects/demo-project/inbox/loose-note.md"
 	if err := os.WriteFile(filepath.Join(config.VaultPath, filepath.FromSlash(relative)), []byte(raw), 0o644); err != nil {

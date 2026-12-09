@@ -17,12 +17,7 @@ import (
 // returns a reader opened exactly like the HTTP server does (read-only index).
 func readerFixture(t *testing.T) (Config, *Reader, context.Context) {
 	t.Helper()
-	return readerFixtureFrom(t, exportCurrentSchemaSeedVault)
-}
-
-func readerFixtureFrom(t *testing.T, seed func(*testing.T) (Config, *Index, context.Context)) (Config, *Reader, context.Context) {
-	t.Helper()
-	config, index, ctx := seed(t)
+	config, index, ctx := exportSeedVault(t)
 	if _, err := index.Rebuild(ctx, config.VaultPath); err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +478,7 @@ func TestReaderOutlineSkipsFencedCode(t *testing.T) {
 }
 
 func TestReaderIndexIsReadOnly(t *testing.T) {
-	_, reader, _ := readerFixtureFrom(t, exportSeedVault)
+	_, reader, _ := readerFixture(t)
 	if _, err := reader.index.db.Exec(`INSERT INTO entries (id) VALUES ('should-fail')`); err == nil {
 		t.Fatal("the reader index accepted a write")
 	}
