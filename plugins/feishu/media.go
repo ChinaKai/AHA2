@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,7 +72,7 @@ func mediaProviderError(stage string, status, code int) error {
 
 var inboundImageReference = regexp.MustCompile(`!\[[^\]\r\n]*\]\(([^)\r\n]+)\)`)
 
-func normalizedInboundMedia(message *channeltypes.NormalizedMessage) (string, []map[string]any) {
+func normalizedInboundMedia(message *channeltypes.NormalizedMessage, selfBotOpenID ...string) (string, []map[string]any) {
 	content, sourceResources := repairedInboundPost(message)
 	var fileMetadata struct {
 		Name     string          `json:"file_name"`
@@ -126,17 +127,46 @@ func normalizedInboundMedia(message *channeltypes.NormalizedMessage) (string, []
 			content = strings.ReplaceAll(content, resource.FileKey, "[附件]")
 		}
 	}
-	for _, mention := range message.Mentions {
-		replacement := ""
-		if !mention.IsBot {
-			replacement = "@" + strings.TrimSpace(mention.Name)
-		}
-		if mention.Key != "" {
-			content = strings.ReplaceAll(content, mention.Key, replacement)
-		}
+	selfID := ""
+	if len(selfBotOpenID) > 0 {
+		selfID = strings.TrimSpace(selfBotOpenID[0])
 	}
-	content = strings.TrimSpace(content)
-	return content, resources
+	content = replaceInboundMentionKeys(content, message.Mentions, selfID)
+	return strings.TrimSpace(content), resources
+}
+
+func replaceInboundMentionKeys(content string, mentions []channeltypes.Mention, selfID string) string {
+	// Match longer keys first so @_user_1 cannot consume the start of @_user_10.
+	mentions = slices.Clone(mentions)
+	slices.SortStableFunc(mentions, func(a, b channeltypes.Mention) int {
+		return len(b.Key) - len(a.Key)
+	})
+	replacements := make([]string, 0, 2*len(mentions))
+	for _, mention := range mentions {
+		if mention.Key == "" {
+			continue
+		}
+		externalID := strings.TrimSpace(mention.OpenID)
+		if externalID == "" {
+			externalID = strings.TrimSpace(mention.UserID)
+		}
+		if selfID != "" && externalID == selfID {
+			replacements = append(replacements, mention.Key, "")
+			continue
+		}
+		name := strings.TrimSpace(mention.Name)
+		if name == "" {
+			name = "群成员"
+			if mention.IsBot {
+				name = "群机器人"
+			}
+		}
+		replacements = append(replacements, mention.Key, "@"+name)
+	}
+	if len(replacements) == 0 {
+		return content
+	}
+	return strings.NewReplacer(replacements...).Replace(content)
 }
 
 func repairedInboundPost(message *channeltypes.NormalizedMessage) (string, []channeltypes.Resource) {
