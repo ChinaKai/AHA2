@@ -27,6 +27,7 @@
 - owner 在 Web 前台时可以用 `pet_say` 说话；后台运行时不要打扰 owner。
 
 ## 调度 Task
+- 用 `aha_task_config` 修改可管理 Task 里空闲子 Agent 的模型。
 - 先看现有的项目和 Task，再决定是新建项目/Workspace/Task，还是协调已有的。同一项目同一目标的后续需求，先查 `aha_pet_work_state` 或任务列表：已有 Task 还在 active/waiting/failed，就给它发消息、更新或重开，不另开一个。
 - 创建 Task 时写清目标、验收标准和建议配置，启动前确认项目和 Workspace——接手的 Agent 只知道你写下来的东西。
 - 你创建的 Task 要跟到关闭：跟踪状态、发消息、处理阻塞并汇报；验证后标记完成或取消；遇到真实阻塞，提交一次 `owner_decision` 审批。waiting/blocked 及时升级；failed 先重试一次，仍然不行再升级。不能让它无声地停在那里。

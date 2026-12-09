@@ -208,6 +208,15 @@ func createCollaborationReconciliationFixture(
 // repeated recovery must not duplicate them.
 func TestReconcileInterruptedCollaborationBackfillsMissingEvent(t *testing.T) {
 	t.Parallel()
+	for _, status := range []string{domain.CollaborationBatchPending, domain.CollaborationBatchComplete} {
+		t.Run(status, func(t *testing.T) {
+			assertCollaborationBackfilledOnce(t, status)
+		})
+	}
+}
+
+func assertCollaborationBackfilledOnce(t *testing.T, initialStatus string) {
+	t.Helper()
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
@@ -224,7 +233,7 @@ func TestReconcileInterruptedCollaborationBackfillsMissingEvent(t *testing.T) {
 	}{
 		{`UPDATE agent_inbox SET status='processed',processed_at=? WHERE id=?`, []any{timeString(now), inboxID}},
 		{`UPDATE collaboration_members SET status='interrupted',updated_at=? WHERE batch_id=? AND agent_id='sub-001'`, []any{timeString(now), batchID}},
-		{`UPDATE collaboration_batches SET status='complete',updated_at=? WHERE id=?`, []any{timeString(now), batchID}},
+		{`UPDATE collaboration_batches SET status=?,updated_at=? WHERE id=?`, []any{initialStatus, timeString(now), batchID}},
 	} {
 		if _, err := database.db.ExecContext(ctx, statement.query, statement.args...); err != nil {
 			t.Fatal(err)
@@ -260,66 +269,63 @@ func TestReconcileInterruptedCollaborationBackfillsMissingEvent(t *testing.T) {
 	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 1)
 }
 
-// Recovery must leave fallback and consumed delivery states untouched while
-// still recording a missing result. Consumed batches are not scanned at all.
-func TestReconcileInterruptedCollaborationPreservesTerminalBatchStatus(t *testing.T) {
+// Restart recovery must not replay a stale result from a terminal batch.
+func TestReconcileInterruptedCollaborationSkipsTerminalBatches(t *testing.T) {
 	t.Parallel()
+	for _, status := range []string{domain.CollaborationBatchFallback, domain.CollaborationBatchConsumed} {
+		t.Run(status, func(t *testing.T) {
+			assertNoStaleCollaborationReplay(t, status, domain.TurnInterrupted)
+		})
+	}
+}
+
+// task-931 had an interrupted Main and a failed child in a batch already
+// marked fallback. The old failure must not reappear after a restart.
+func TestReconcileInterruptedCollaborationDoesNotReplayStaleFailure(t *testing.T) {
+	t.Parallel()
+	assertNoStaleCollaborationReplay(t, domain.CollaborationBatchFallback, domain.TurnFailed)
+}
+
+func assertNoStaleCollaborationReplay(t *testing.T, status string, childStatus domain.TurnStatus) {
+	t.Helper()
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
+	taskID, batchID, inboxID, childTurnID, _ := createCollaborationReconciliationFixture(t, database, childStatus, false)
 	now := time.Now().UTC()
-	_, batchID, _, childTurnID, _ := createCollaborationReconciliationFixture(
-		t, database, domain.TurnInterrupted, false,
-	)
 	if _, err := database.db.ExecContext(ctx,
-		`UPDATE collaboration_batches SET status=?,updated_at=? WHERE id=?`,
-		domain.CollaborationBatchFallback, timeString(now), batchID,
+		`UPDATE collaboration_batches SET status=?,updated_at=? WHERE id=?`, status, timeString(now), batchID,
 	); err != nil {
 		t.Fatal(err)
 	}
 	recoveries, err := database.ReconcileInterruptedCollaboration(ctx, now.Add(time.Second))
-	if err != nil || len(recoveries) != 1 {
-		t.Fatalf("fallback reconcile=%#v err=%v", recoveries, err)
-	}
-	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 1)
-	var status string
-	if err := database.db.QueryRowContext(ctx, `SELECT status FROM collaboration_batches WHERE id=?`, batchID).Scan(&status); err != nil {
-		t.Fatal(err)
-	}
-	if status != domain.CollaborationBatchFallback {
-		t.Fatalf("fallback batch was reopened as %q", status)
-	}
-
-	if _, err := database.db.ExecContext(ctx,
-		`UPDATE collaboration_batches SET status=?,updated_at=? WHERE id=?`,
-		domain.CollaborationBatchConsumed, timeString(now), batchID,
-	); err != nil {
-		t.Fatal(err)
-	}
-	for _, statement := range []struct {
-		query string
-		args  []any
-	}{
-		{`DELETE FROM collaboration_events WHERE batch_id=? AND child_turn_id=?`, []any{batchID, childTurnID}},
-		{`DELETE FROM conversation_items WHERE id=?`, []any{domain.CollaborationResultConversationID(childTurnID)}},
-	} {
-		if _, err := database.db.ExecContext(ctx, statement.query, statement.args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	recoveries, err = database.ReconcileInterruptedCollaboration(ctx, now.Add(2*time.Second))
 	if err != nil || len(recoveries) != 0 {
-		t.Fatalf("consumed reconcile=%#v err=%v", recoveries, err)
+		t.Fatalf("%s reconcile=%#v err=%v", status, recoveries, err)
 	}
 	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 0)
-	if err := database.db.QueryRowContext(ctx, `SELECT status FROM collaboration_batches WHERE id=?`, batchID).Scan(&status); err != nil {
+	assignments, err := database.ReconcilePendingCollaborationAssignments(ctx, taskID, "sub-001", now.Add(2*time.Second))
+	if err != nil || len(assignments) != 1 || assignments[0].InboxID != inboxID ||
+		assignments[0].Action != CollaborationRecoveryReclaimedTerminal {
+		t.Fatalf("pending assignment was not reclaimed: %#v err=%v", assignments, err)
+	}
+	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 0)
+	var actualStatus, updatedAt string
+	if err := database.db.QueryRowContext(ctx,
+		`SELECT status,updated_at FROM collaboration_batches WHERE id=?`, batchID,
+	).Scan(&actualStatus, &updatedAt); err != nil {
 		t.Fatal(err)
 	}
-	if status != domain.CollaborationBatchConsumed {
-		t.Fatalf("consumed batch was reopened as %q", status)
+	if actualStatus != status || updatedAt != timeString(now) {
+		t.Fatalf("terminal batch changed: status=%s updated_at=%s", actualStatus, updatedAt)
+	}
+	var inboxRows int
+	if err := database.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM agent_inbox WHERE task_id=? AND target_agent_id='main'`, taskID,
+	).Scan(&inboxRows); err != nil || inboxRows != 0 {
+		t.Fatalf("Main inbox contains %d rows after recovery, err=%v", inboxRows, err)
 	}
 }
 
@@ -333,9 +339,8 @@ func assertBackfilledResultRows(t *testing.T, database *Store, ctx context.Conte
 		t.Fatal(err)
 	}
 	if err := database.db.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM conversation_items
-		WHERE id=? AND kind='collaboration_error_routed' AND category='error' AND stream_agent_id='main'`,
-		domain.CollaborationResultConversationID(childTurnID),
+		SELECT COUNT(*) FROM conversation_items WHERE turn_id=? AND route_kind='collaboration_result'`,
+		childTurnID,
 	).Scan(&conversations); err != nil {
 		t.Fatal(err)
 	}

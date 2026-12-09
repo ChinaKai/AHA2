@@ -272,8 +272,8 @@ func recordRecoveredCollaborationResultTx(
 // ReconcileInterruptedCollaboration backfills results for members whose child
 // Turn is terminal but has no collaboration event. This covers restarts between
 // Inbox processing and routeAgentOutcome, and historical repairs that changed
-// only member and batch rows. It is idempotent and never reopens a consumed or
-// fallback batch.
+// only member and batch rows. Recovery is idempotent. Fallback batches have
+// already been routed or abandoned, so backfilling them would replay stale results.
 func (s *Store) ReconcileInterruptedCollaboration(
 	ctx context.Context,
 	now time.Time,
@@ -284,8 +284,8 @@ func (s *Store) ReconcileInterruptedCollaboration(
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id FROM collaboration_batches WHERE status<>? ORDER BY created_at,id`,
-		domain.CollaborationBatchConsumed,
+		SELECT id FROM collaboration_batches WHERE status NOT IN (?,?) ORDER BY created_at,id`,
+		domain.CollaborationBatchConsumed, domain.CollaborationBatchFallback,
 	)
 	if err != nil {
 		return nil, err
@@ -465,11 +465,14 @@ func (s *Store) ReconcilePendingCollaborationAssignments(
 		if batchID == "" || batchID == "<nil>" {
 			continue
 		}
-		var childTurnID string
+		var childTurnID, batchStatus string
 		if err := tx.QueryRowContext(ctx, `
-			SELECT child_turn_id FROM collaboration_members WHERE batch_id=? AND agent_id=?`,
+			SELECT member.child_turn_id,batch.status
+			FROM collaboration_members member
+			JOIN collaboration_batches batch ON batch.id=member.batch_id
+			WHERE member.batch_id=? AND member.agent_id=?`,
 			batchID, agentID,
-		).Scan(&childTurnID); err != nil {
+		).Scan(&childTurnID, &batchStatus); err != nil {
 			if err == sql.ErrNoRows {
 				recoveries = append(recoveries, CollaborationAssignmentRecovery{
 					InboxID: item.id, BatchID: batchID, AgentID: agentID,
@@ -501,18 +504,22 @@ func (s *Store) ReconcilePendingCollaborationAssignments(
 		status := turn.Status
 		switch {
 		case status.Terminal():
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE collaboration_members SET status=?,updated_at=?
-				WHERE batch_id=? AND agent_id=?`,
-				collaborationMemberStatusForTurn(status), recordedAt, batchID, agentID,
-			); err != nil {
-				return nil, err
-			}
-			if _, err := recordRecoveredCollaborationResultTx(ctx, tx, turn, batchID, now); err != nil {
-				return nil, err
-			}
-			if err := updateCollaborationBatchStatusTx(ctx, tx, batchID, now); err != nil {
-				return nil, err
+			// Reclaim the assignment, but skip result backfill for batches whose
+			// delivery already ended, just as the startup batch scan does.
+			if batchStatus != domain.CollaborationBatchConsumed && batchStatus != domain.CollaborationBatchFallback {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE collaboration_members SET status=?,updated_at=?
+					WHERE batch_id=? AND agent_id=?`,
+					collaborationMemberStatusForTurn(status), recordedAt, batchID, agentID,
+				); err != nil {
+					return nil, err
+				}
+				if _, err := recordRecoveredCollaborationResultTx(ctx, tx, turn, batchID, now); err != nil {
+					return nil, err
+				}
+				if err := updateCollaborationBatchStatusTx(ctx, tx, batchID, now); err != nil {
+					return nil, err
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE agent_inbox SET status='processed',processed_at=?

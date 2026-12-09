@@ -93,7 +93,7 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_task_session", "Reset the Main Agent session with optional compaction.", []petMCPAction{
 		{"compact", "aha_compact_task_session"}, {"reset", "aha_reset_task_session"},
 	}},
-	{"aha_task_config", "Update Task, Skills or future Main runtime. Provider: model_id. Official: wire_model or catalog ID. agy_native accepts default.", []petMCPAction{
+	{"aha_task_config", "Update Task, Skills or future runtime. For an idle sub, omit filesystem and approval. Provider: model_id. Official: wire_model or catalog ID.", []petMCPAction{
 		{"update_task", "aha_update_task"}, {"update_agent", "aha_update_task_agent"},
 	}},
 	{"aha_task_attachment", "List metadata, upload base64, delete drafts or copy to a new unbound ID. Resend with the copy after a failed or interrupted Turn.", []petMCPAction{

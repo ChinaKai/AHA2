@@ -240,13 +240,13 @@ func (s *Service) workspaceMCPDetail() domain.MCPServer {
 
 // collabMCPDetail describes the built-in collaboration domain MCP. The endpoint
 // is injected per Turn for a Main agent in auto collaboration mode; it claims
-// no static URL and offers no agent-lifecycle operation beyond the existing
-// batch submit and wait endpoints.
+// no static URL. It offers batch submit and wait plus sub-agent model edits.
 func (s *Service) collabMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
 		"collab_batch_submit": "向当前 Task 的子 Agent 提交一个协作批次；仅自动协作模式的 Main 可用，沿用现有数量上限与去重校验。",
-		"collab_batch_wait":   "轮询当前 Task 本轮的一个协作批次；仅 Main 可用，游标单调，超时返回未完成而不是错误。",
+		"collab_batch_wait":   "从当前 Task 本轮的协作批次读取子 Agent 结果，正常结果不进实时 Inbox。超时返回未完成。",
+		"collab_agent_config": "仅 Main 可修改当前 Task 内已有且空闲的子 Agent 的模型和推理设置。",
 	}
 	tools := make([]domain.MCPTool, 0, len(collabMCPToolNames))
 	for _, name := range collabMCPToolNames {

@@ -2,7 +2,8 @@
 
 Task Agent 的运行时模型由「模型源 + 模型」共同决定。Owner 通过 Task 详情页或
 `PATCH /api/v1/tasks/{id}/agents/{agent}` 修改，宠物（pet）通过 MCP 工具
-`aha_task_config` 的 `update_agent` 动作修改。两个入口共用服务端校验、持久化和审计逻辑。
+`aha_task_config` 的 `update_agent` 动作修改。自动协作 Task 的 Main 也可以用
+`aha2_collab.collab_agent_config` 修改自己 Task 内已有子 Agent 的模型。三个入口共用服务端校验、持久化和配置事件逻辑。
 
 模型源切换必须真实生效：请求被拒绝、被忽略或没有产生变化时，API 不会再返回
 看似成功的 200 空操作。
@@ -100,7 +101,14 @@ curl -sS -X PATCH \
 Turn capability（`AHA2_AGENT_API_TOKEN`）；loopback 地址本身不是身份，匿名、其他
 Task 的 capability 以及带转发头的请求都会被拒绝。工具
 `aha_task_config` 的 `update_agent` 动作接收与 Owner API 一致的模型字段。
-旧名 `aha_update_task_agent` 仍接受原来的平铺参数。
+旧名 `aha_update_task_agent` 仍接受原来的平铺参数。省略 `agent_id` 或传入 `main` 保留原有行为。
+要改另一个可管理 Task 下的已有子 Agent，在 `input` 里传入它的 `agent_id`，例如
+`"agent_id": "sub-001"`。子 Agent 只接受模型、账号选择（包括 `account_mode`）、推理强度、
+Fast Mode 和 `inherit_main`。请省略 `filesystem`、`approval` 和其他运行时字段。
+
+两个 MCP 入口都要求子 Agent 没有活动 Turn。若子 Agent 仍在运行，等它结束后再调用。
+设置 `inherit_main=true` 会恢复继承 Main 运行时。若继承会连带修改子 Agent 的权限、代理、
+工作区或流设置，调用会被拒绝。子 Agent 的运行权限始终受 Main 上限约束。
 
 ```json
 {
@@ -147,7 +155,8 @@ MCP `isError: true`，并在文本中给出稳定错误码，不会返回成功�
 
 ## 错误码
 
-所有拒绝路径返回 4xx，响应体为：
+Owner HTTP 接口的配置错误返回 4xx。MCP 通常在工具错误文本中给出同样的稳定错误码。Main
+协作配置工具对活动子 Agent 返回 HTTP 409。HTTP 错误响应示例：
 
 ```json
 {"ok": false, "error": "model_source_mismatch", "message": "模型 \"...\" 属于模型源 official，不能通过 model_source=provider 选择"}
@@ -164,6 +173,10 @@ MCP `isError: true`，并在文本中给出稳定错误码，不会返回成功�
 | `runtime_config_changed` | 409 | 有另一次运行时编辑先保存成功，刷新后可重试 |
 | `codex_account_unavailable` | 409 | 没有已配置的 Codex 账号提供该 official 模型 |
 | `agent_not_found` | 404 | Task 下不存在该 Agent |
+| `agent_role_invalid` | 400 | 目标不是子 Agent（仅 MCP 子 Agent 配置） |
+| `agent_turn_active` | 409 | 子 Agent 有活动 Turn，结束后可重试 |
+| `agent_config_field_forbidden` | 400 | 子 Agent 模型编辑涉及该入口禁止修改的字段 |
+| `agent_runtime_exceeds_main` | 403 | 子 Agent 的运行权限超出 Main 上限 |
 | `task_not_found` | 404 | Task 不存在 |
 | `task_read_only` | 403 | Task 为只读（如跨机镜像） |
 | `task_not_editable` | 409 | Task 已完成或已取消 |
@@ -174,11 +187,9 @@ MCP `isError: true`，并在文本中给出稳定错误码，不会返回成功�
 
 ## 审计
 
-每次成功切换（包括由宠物发起的切换）都会写入：
-
-- 会话审计卡 `agent_config_updated`；
-- 宠物事件 `task_agent_config_updated`（仅宠物路径）；
-- 服务端审计日志 `agent.update_config`。
+配置变更会写入一条会话审计卡和一条 `agent_config_updated` 事件。Owner HTTP 接口写
+`agent.update_config` 审计，宠物写 `task_agent_config_updated` 审计。Main 通过协作 MCP
+修改时，`agent.collab_mcp.call` 记录调用者 `agent:main`、目标 Agent ID 和变更前后的模型设置。
 
 记录字段包括 `task_id`、`agent_id`、`status`、`changed`，以及变更前后的
 `model_source`、`model_id`、`wire_model`、`codex_account_id`。Owner 的 HTTP 审计同时记录 `account_mode` 和 `agy_account_id`。审计只记录模型身份，

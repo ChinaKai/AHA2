@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -57,6 +58,37 @@ type AgentCollabMCPSubmitResult struct {
 	CreatedAgents int    `json:"created_agents"`
 }
 
+type AgentModelConfigInput struct {
+	Backend         string  `json:"backend"`
+	ModelSource     string  `json:"model_source"`
+	ModelID         string  `json:"model_id"`
+	WireModel       string  `json:"wire_model"`
+	CodexAccountID  string  `json:"codex_account_id"`
+	AgyAccountID    *string `json:"agy_account_id"`
+	ClaudeAccountID *string `json:"claude_account_id"`
+	AccountMode     string  `json:"account_mode"`
+	ReasoningEffort string  `json:"reasoning_effort"`
+	FastMode        *bool   `json:"fast_mode"`
+	InheritMain     *bool   `json:"inherit_main"`
+}
+
+func (input AgentModelConfigInput) agentConfig() UpdateAgentConfigInput {
+	return UpdateAgentConfigInput{
+		Backend: strings.TrimSpace(input.Backend), ModelSource: strings.TrimSpace(input.ModelSource),
+		ModelID: strings.TrimSpace(input.ModelID), WireModel: strings.TrimSpace(input.WireModel),
+		CodexAccountID: strings.TrimSpace(input.CodexAccountID),
+		AgyAccountID:   input.AgyAccountID, ClaudeAccountID: input.ClaudeAccountID,
+		AccountMode:     strings.TrimSpace(input.AccountMode),
+		ReasoningEffort: strings.TrimSpace(input.ReasoningEffort),
+		FastMode:        input.FastMode, InheritMain: input.InheritMain,
+	}
+}
+
+type AgentCollabMCPConfigInput struct {
+	AgentID string `json:"agent_id"`
+	AgentModelConfigInput
+}
+
 // AgentCollabMCPAllowed is the single gate for the collab domain MCP. The
 // runtime injects the server only when this returns true, and every tool call
 // re-checks it server-side. The domain is Main-only, requires auto
@@ -98,10 +130,24 @@ func (s *Service) agentCollabMCPContext(ctx context.Context, claims agentapi.Cla
 	if call.Task.CollaborationMode != "auto" {
 		return AgentCallContext{}, ErrAgentCollaborationRequiresAuto
 	}
-	if s.agentMCPChannelBound(ctx, call.Task.ID, call.Turn.InboxBatchID) {
+	if !s.AgentCollabMCPAllowed(ctx, call) {
 		return AgentCallContext{}, ErrAgentCallForbidden
 	}
 	return call, nil
+}
+
+func (s *Service) AgentCollabMCPConfig(ctx context.Context, claims agentapi.Claims, input AgentCollabMCPConfigInput) (AgentConfigUpdateResult, error) {
+	call, err := s.agentCollabMCPContext(ctx, claims)
+	if err != nil {
+		return AgentConfigUpdateResult{}, err
+	}
+	agentID := strings.TrimSpace(input.AgentID)
+	if agentID == "" {
+		return AgentConfigUpdateResult{}, codedErrorf("invalid_arguments", http.StatusBadRequest, "agent_id is required")
+	}
+	config := input.agentConfig()
+	config.subModelOnly = true
+	return s.ApplyAgentConfig(ctx, call.Task.ID, agentID, config)
 }
 
 // AgentCollabMCPSubmit dispatches through the existing collaboration service,

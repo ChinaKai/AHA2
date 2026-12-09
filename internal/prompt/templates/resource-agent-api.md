@@ -13,7 +13,7 @@ AHA exposes one Task-scoped control plane two ways, behind the same server-side 
 | --- | --- | --- |
 | `aha2_core` | `inbox_wait`, `progress`, `memory_update`, `attachment_upload`, `attachment_bind`, `task_get`, `task_list`, `task_message`, `capabilities` | Turn state |
 | `aha2_knowledge` | `knowledge_list`, `knowledge_get`, `knowledge_guide`, `knowledge_submit`, `knowledge_feedback`, `skill_list`, `skill_get` | Knowledge and Skills |
-| `aha2_collab` | `collab_batch_submit`, `collab_batch_wait` | Turn state (collaboration batches) |
+| `aha2_collab` | `collab_batch_submit`, `collab_batch_wait`, `collab_agent_config` | Collaboration batches and model settings for existing idle sub-agents |
 | `aha2_channel` | `channel_reply`, `channel_reply_decision`, `channel_request_permission`, `channel_contacts`, `channel_outreach`, `channel_revoke_topic_wake` | Receipt-bound replies, Owner Web outreach, and topic wake control |
 
 Which servers a Turn receives depends on the Task. A Sub Agent or a read-only Turn sees only the read tools. Use `attachment_upload` for a file already in the Task workspace. Direct multipart uploads, creating Tasks, and creating or updating Skills use HTTP. When the Owner asks in this Web Turn to post a message or files to the Task's primary group, use `aha2_channel.channel_outreach`. The HTTP channel message endpoint is only for coordination with `purpose=blocker`.

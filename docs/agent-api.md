@@ -110,6 +110,18 @@ Native 使用本机文件系统；POSIX SSH 和 WSL 用执行主机上的 `pytho
   被拒的 Agent 需要在新的 Main Turn 重新派发。
 - 正常批次仍返回 `202`。新的 Main Turn 对同一子 Agent 的 assignment 不受影响。
 
+Main 用 `aha2_collab.collab_batch_wait` 读取正常的子 Agent 结果。正常结果写入协作批次和对话，实时 Inbox 只在批次记录失败时用于兜底投递。启动恢复会为 `pending` 和 `complete` 批次补写缺失且有效的结果。已经兜底或放弃的 `fallback` 批次不会重放，回收重启后重新入队的 assignment 时也跳过这些旧结果。
+
+### 修改已有子 Agent 的模型
+
+当前 Task 的 Main 可以用 `aha2_collab.collab_agent_config` 修改已有子 Agent 后续 Turn 的模型。仅自动协作模式可用，宠物 Task、宠物 Project 和绑定渠道的 Turn 都不能调用。
+
+传入目标子 Agent 的 `agent_id`。可编辑的字段是 `backend`、`model_source`、`model_id`、`wire_model`、`codex_account_id`、`agy_account_id`、`claude_account_id`、`account_mode`、`reasoning_effort`、`fast_mode` 和 `inherit_main`。工具只查当前 Task，传入 `task_id`、`filesystem`、`approval` 或 `proxy_enabled` 会被拒绝。
+
+子 Agent 有活动 Turn 时，调用返回 HTTP `409` 和 `agent_turn_active`。等该 Turn 结束后再改。当前 Task 查不到目标时返回 `agent_not_found`，目标是 Main 或其他非子角色时返回 `agent_role_invalid`。成功时返回 Agent ID、Backend、模型源、模型 ID、wire model、推理强度和 Fast Mode。
+
+宠物可通过 `aha_task_config` 的 `update_agent` 动作修改可管理 Task 中的空闲子 Agent，旧工具名 `aha_update_task_agent` 继续可用。省略 `agent_id` 仍编辑 Main。权限、模型选择和审计见 [Task Agent 模型源配置](task-agent-model-source.md)。
+
 项目 Workspace 列表和 Task 创建能力仅对 Main 开放，并强制限定到当前 Project。
 `workspace_read`、`task_create`、`clone_hardware` 三项能力对 Main 默认可用，不再要求在
 Task 上显式开启持久化授权；`GET /api/v1/agent/capabilities` 仍返回这三个字段以兼容旧客户端。

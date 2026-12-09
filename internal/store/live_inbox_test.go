@@ -488,7 +488,7 @@ func TestClaimInboxAndCreateTurnUsesUpdatedAgentSnapshot(t *testing.T) {
 	case failed := <-result:
 		t.Fatalf("scheduler could not load the Agent: %v", failed.err)
 	}
-	if err := database.ApplyTaskAgentSnapshot(ctx, task.ID, agentID, task.RuntimeConfigSnapshotID, updated, true, false, nil, updated.CreatedAt); err != nil {
+	if err := database.ApplyTaskAgentSnapshot(ctx, task.ID, agentID, task.RuntimeConfigSnapshotID, updated, true, false, nil, updated.CreatedAt, ""); err != nil {
 		t.Fatal(err)
 	}
 	close(editCommitted)
@@ -502,6 +502,19 @@ func TestClaimInboxAndCreateTurnUsesUpdatedAgentSnapshot(t *testing.T) {
 	stored, err := database.Turn(ctx, claimed.turn.ID)
 	if err != nil || stored.RuntimeConfigSnapshotID != updated.ID {
 		t.Fatalf("stored Turn uses snapshot %q, want %q, err = %v", stored.RuntimeConfigSnapshotID, updated.ID, err)
+	}
+
+	// A model edit prepared while the sub was idle must lose to the Turn
+	// claim once that claim has committed.
+	later := updated
+	later.ID, later.ReasoningEffort = domain.NewID("runtime"), "low"
+	if err := database.ApplyTaskAgentSnapshot(ctx, task.ID, agentID, updated.ID, later, true, false, nil,
+		time.Now().UTC(), task.RuntimeConfigSnapshotID); err != ErrActiveTurn {
+		t.Fatalf("configuration write after Turn claim returned %v, want ErrActiveTurn", err)
+	}
+	configured, err := database.TaskAgent(ctx, task.ID, agentID)
+	if err != nil || configured.RuntimeConfigSnapshotID != updated.ID {
+		t.Fatalf("rejected configuration changed snapshot: %#v err=%v", configured, err)
 	}
 }
 

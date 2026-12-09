@@ -192,17 +192,15 @@ func (s *Server) callAgentCollabMCPTool(writer http.ResponseWriter, request *htt
 		return
 	}
 	auditResult := "ok"
+	auditData := map[string]any{}
 	started := time.Now()
 	defer func() {
-		// Only the tool identity, result classification, duration and argument
-		// key names are recorded. Assignment text, integration instructions,
-		// batch result bodies and client-supplied identifiers can all carry
-		// task data, so none of them reach the audit row.
-		s.audit(request, "agent.collab_mcp.call", "task", call.Task.ID, map[string]any{
-			"tool": input.Name, "turn_id": call.Turn.ID, "result": auditResult,
-			"duration_ms":   time.Since(started).Milliseconds(),
-			"argument_keys": coreMCPArgumentKeys(input.Arguments),
-		})
+		// Batch calls audit metadata only. Config calls also record the verified
+		// target and the safe before/after model settings returned by the service.
+		auditData["tool"], auditData["turn_id"], auditData["result"] = input.Name, call.Turn.ID, auditResult
+		auditData["duration_ms"] = time.Since(started).Milliseconds()
+		auditData["argument_keys"] = coreMCPArgumentKeys(input.Arguments)
+		s.audit(request, "agent.collab_mcp.call", "task", call.Task.ID, auditData)
 	}()
 
 	switch input.Name {
@@ -250,6 +248,36 @@ func (s *Server) callAgentCollabMCPTool(writer http.ResponseWriter, request *htt
 			return
 		}
 		respondJSON(progress)
+
+	case "collab_agent_config":
+		var args app.AgentCollabMCPConfigInput
+		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil || strings.TrimSpace(args.AgentID) == "" {
+			auditResult = "invalid"
+			invalidToolError("collab_agent_config requires agent_id and accepts only model settings")
+			return
+		}
+		result, err := s.app.AgentCollabMCPConfig(request.Context(), claims, args)
+		if err != nil {
+			auditResult = "error"
+			if coded, ok := app.AsCodedError(err); ok {
+				if coded.Code == app.ErrCodeAgentTurnActive {
+					writeError(writer, coded.Status, coded.Code)
+				} else {
+					respondText(coded.Code+": sub-agent model configuration was rejected", true)
+				}
+				return
+			}
+			fail(err)
+			return
+		}
+		agent := result.Agent
+		auditData["agent_id"], auditData["changed"] = agent.AgentID, result.Changed
+		auditData["previous"], auditData["current"] = result.Previous, result.Current
+		respondJSON(map[string]any{
+			"agent_id": agent.AgentID, "backend": agent.Backend, "model_source": agent.ModelSource,
+			"model_id": agent.ModelID, "wire_model": agent.WireModel,
+			"reasoning_effort": agent.ReasoningEffort, "fast_mode": agent.FastMode,
+		})
 
 	default:
 		auditResult = "invalid"
@@ -317,7 +345,7 @@ func agentCollabMCPTools() []mcpTool {
 		},
 		{
 			Name:        "collab_batch_wait",
-			Description: "Main polls its Task/Round batch. Cursor is monotonic. Timeout returns complete=false. Unknown and foreign batches are refused.",
+			Description: "Read sub-agent results from this Round's batch. Normal results stay out of live inbox. Cursor is monotonic. Timeout returns complete=false.",
 			InputSchema: object(map[string]any{
 				"batch_id": map[string]any{
 					"type": "string", "minLength": 1, "description": "Use ID from collab_batch_submit.",
@@ -329,6 +357,24 @@ func agentCollabMCPTools() []mcpTool {
 					"type": "integer", "minimum": 0, "maximum": 30, "default": 20,
 				},
 			}, "batch_id"),
+		},
+		{
+			Name:        "collab_agent_config",
+			Description: "Main edits an existing idle sub in this Task for future Turns. Active sub Turns return agent_turn_active. Only model settings are editable.",
+			InputSchema: object(map[string]any{
+				"agent_id":          map[string]any{"type": "string", "minLength": 1},
+				"backend":           map[string]any{"type": "string"},
+				"model_source":      map[string]any{"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native", "env", "codex_official"}},
+				"model_id":          map[string]any{"type": "string"},
+				"wire_model":        map[string]any{"type": "string"},
+				"codex_account_id":  map[string]any{"type": "string"},
+				"agy_account_id":    map[string]any{"type": "string"},
+				"claude_account_id": map[string]any{"type": "string"},
+				"account_mode":      map[string]any{"type": "string", "enum": []string{"workspace", "managed"}},
+				"reasoning_effort":  map[string]any{"type": "string"},
+				"fast_mode":         map[string]any{"type": "boolean"},
+				"inherit_main":      map[string]any{"type": "boolean"},
+			}, "agent_id"),
 		},
 	}
 }

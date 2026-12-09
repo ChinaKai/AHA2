@@ -206,29 +206,49 @@ func (s *Store) UpdateInheritedTaskAgentSnapshots(ctx context.Context, taskID, s
 // ApplyTaskAgentSnapshot updates the Task and its inheriting agents together.
 // Turn claims read the selected snapshot under the same database write lock.
 // A claimed Turn keeps its own reference when this updates the agents.
+// expectedMainSnapshotID guards edits made through the sub-agent model tools:
+// the target must still be idle, and Main must still have the checked runtime.
 func (s *Store) ApplyTaskAgentSnapshot(
 	ctx context.Context, taskID, agentID, previousSnapshotID string, snapshot domain.RuntimeConfigSnapshot,
-	insert, inheritMain bool, rotateAgents []string, updatedAt time.Time,
+	insert, inheritMain bool, rotateAgents []string, updatedAt time.Time, expectedMainSnapshotID string,
 ) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var currentID string
-	if err := tx.QueryRowContext(ctx, `SELECT runtime_config_snapshot_id FROM task_agents WHERE task_id=? AND agent_id=?`,
-		taskID, agentID).Scan(&currentID); err != nil {
+	var currentID, role string
+	if err := tx.QueryRowContext(ctx, `SELECT runtime_config_snapshot_id,role FROM task_agents WHERE task_id=? AND agent_id=?`,
+		taskID, agentID).Scan(&currentID, &role); err != nil {
 		return err
+	}
+	if expectedMainSnapshotID != "" {
+		if agentID == "main" || role != "sub" {
+			return ErrRuntimeConfigChanged
+		}
+		var active bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM turns WHERE task_id=? AND agent_id=?
+			AND status IN ('queued','preparing','starting','running','waiting')
+		)`, taskID, agentID).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			return ErrActiveTurn
+		}
 	}
 	if currentID != previousSnapshotID {
 		return ErrRuntimeConfigChanged
 	}
 	if inheritMain {
+		expectedMainSnapshotID = snapshot.ID
+	}
+	if expectedMainSnapshotID != "" {
 		if err := tx.QueryRowContext(ctx, `SELECT runtime_config_snapshot_id FROM task_agents WHERE task_id=? AND agent_id='main'`,
 			taskID).Scan(&currentID); err != nil {
 			return err
 		}
-		if currentID != snapshot.ID {
+		if currentID != expectedMainSnapshotID {
 			return ErrRuntimeConfigChanged
 		}
 	}

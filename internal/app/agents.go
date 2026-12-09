@@ -36,6 +36,7 @@ type UpdateAgentConfigInput struct {
 	ProxyEnabled        *bool
 	FastMode            *bool
 	InheritMain         *bool
+	subModelOnly        bool
 }
 
 // AgentRuntimeConfigSummary is the non-secret runtime identity used in audit
@@ -49,6 +50,8 @@ type AgentRuntimeConfigSummary struct {
 	AgyAccountID    string `json:"agy_account_id,omitempty"`
 	ClaudeAccountID string `json:"claude_account_id,omitempty"`
 	AccountMode     string `json:"account_mode,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	FastMode        *bool  `json:"fast_mode,omitempty"`
 }
 
 // AgentConfigUpdateResult tells callers whether the request actually persisted
@@ -361,10 +364,31 @@ func (s *Service) ApplyAgentConfig(
 	if err != nil {
 		return AgentConfigUpdateResult{}, codedErrorf(ErrCodeAgentNotFound, http.StatusNotFound, "Agent 不存在")
 	}
+	if input.subModelOnly {
+		if agentID == "main" || agent.Role != "sub" {
+			return AgentConfigUpdateResult{}, codedErrorf(ErrCodeAgentRoleInvalid, http.StatusBadRequest, "只能修改已有的子 Agent")
+		}
+		if _, err := s.store.ActiveTurnForAgent(ctx, taskID, agentID); err == nil {
+			return AgentConfigUpdateResult{}, agentConfigActiveTurnError()
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return AgentConfigUpdateResult{}, err
+		}
+	}
 	now := s.now().UTC()
 	inheritMain := false
 	var previousSnapshot domain.RuntimeConfigSnapshot
 	var snapshot domain.RuntimeConfigSnapshot
+	var mainSnapshot domain.RuntimeConfigSnapshot
+	if input.subModelOnly || (agentID != "main" && input.InheritMain != nil && *input.InheritMain) {
+		mainAgent, mainErr := s.store.TaskAgent(ctx, taskID, "main")
+		if mainErr != nil {
+			return AgentConfigUpdateResult{}, mainErr
+		}
+		mainSnapshot, err = s.store.RuntimeSnapshot(ctx, mainAgent.RuntimeConfigSnapshotID)
+		if err != nil {
+			return AgentConfigUpdateResult{}, err
+		}
+	}
 	inheritedSnapshots := map[string]domain.RuntimeConfigSnapshot{}
 	if agentID == "main" {
 		if agents, listErr := s.store.ListTaskAgents(ctx, taskID); listErr == nil {
@@ -387,11 +411,7 @@ func (s *Service) ApplyAgentConfig(
 		if err != nil {
 			return AgentConfigUpdateResult{}, err
 		}
-		mainAgent, mainErr := s.store.TaskAgent(ctx, taskID, "main")
-		if mainErr != nil {
-			return AgentConfigUpdateResult{}, mainErr
-		}
-		snapshot, err = s.store.RuntimeSnapshot(ctx, mainAgent.RuntimeConfigSnapshotID)
+		snapshot = mainSnapshot
 		inheritMain = true
 		unchanged = agent.InheritMain && agent.RuntimeConfigSnapshotID == snapshot.ID
 	} else {
@@ -421,6 +441,15 @@ func (s *Service) ApplyAgentConfig(
 		Previous: summarizeRuntimeSnapshot(previousSnapshot),
 		Current:  summarizeRuntimeSnapshot(snapshot),
 	}
+	var expectedMainSnapshotID string
+	if input.subModelOnly {
+		if err := validateSubModelConfig(mainSnapshot, previousSnapshot, snapshot); err != nil {
+			return AgentConfigUpdateResult{}, err
+		}
+		expectedMainSnapshotID = mainSnapshot.ID
+		result.Previous.ReasoningEffort, result.Previous.FastMode = previousSnapshot.ReasoningEffort, &previousSnapshot.FastMode
+		result.Current.ReasoningEffort, result.Current.FastMode = snapshot.ReasoningEffort, &snapshot.FastMode
+	}
 	if unchanged {
 		result.Status, result.Changed = "unchanged", false
 		return s.finishAgentConfigResult(ctx, taskID, agentID, result, now)
@@ -435,7 +464,10 @@ func (s *Service) ApplyAgentConfig(
 		}
 	}
 	insert := !inheritMain && snapshot.ID != previousSnapshot.ID
-	if err := s.store.ApplyTaskAgentSnapshot(ctx, taskID, agentID, previousSnapshot.ID, snapshot, insert, inheritMain, rotateAgents, now); err != nil {
+	if err := s.store.ApplyTaskAgentSnapshot(ctx, taskID, agentID, previousSnapshot.ID, snapshot, insert, inheritMain, rotateAgents, now, expectedMainSnapshotID); err != nil {
+		if errors.Is(err, store.ErrActiveTurn) {
+			return AgentConfigUpdateResult{}, agentConfigActiveTurnError()
+		}
 		if errors.Is(err, store.ErrRuntimeConfigChanged) {
 			err = codedErrorf("runtime_config_changed", http.StatusConflict, "运行配置已更新，请刷新后重试")
 		}
@@ -457,6 +489,24 @@ func (s *Service) ApplyAgentConfig(
 		}
 	}
 	return AgentConfigUpdateResult{}, sql.ErrNoRows
+}
+
+func agentConfigActiveTurnError() error {
+	return codedErrorf(ErrCodeAgentTurnActive, http.StatusConflict, "请等该子 Agent 的活动 Turn 结束后重试")
+}
+
+func validateSubModelConfig(main, previous, next domain.RuntimeConfigSnapshot) error {
+	if !runtimeWithinMain(main, next) {
+		return codedErrorf(ErrCodeAgentRuntimeExceedsMain, http.StatusForbidden, "子 Agent 的权限超出 Main 的上限")
+	}
+	previousFilesystem, previousApproval := parsePermissionsJSON(previous.PermissionsJSON)
+	nextFilesystem, nextApproval := parsePermissionsJSON(next.PermissionsJSON)
+	if previousFilesystem != nextFilesystem || previousApproval != nextApproval ||
+		previous.ProxyEnabled != next.ProxyEnabled || previous.WorkspaceID != next.WorkspaceID ||
+		previous.StreamIdleTimeoutMS != next.StreamIdleTimeoutMS || previous.StreamMaxRetries != next.StreamMaxRetries {
+		return codedErrorf(ErrCodeAgentConfigForbidden, http.StatusBadRequest, "子 Agent 模型编辑不能更改权限、代理、工作区或流设置")
+	}
+	return nil
 }
 
 func (s *Service) finishAgentConfigResult(

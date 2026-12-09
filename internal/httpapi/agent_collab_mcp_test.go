@@ -115,6 +115,19 @@ func TestAgentCollabMCPRequiresCapabilityAndDomainGate(t *testing.T) {
 	if len(required) != 3 {
 		t.Fatalf("action required fields=%#v", required)
 	}
+	configSchema := schemas["collab_agent_config"]
+	configFields := configSchema["properties"].(map[string]any)
+	allowed := []string{"agent_id", "backend", "model_source", "model_id", "wire_model",
+		"codex_account_id", "agy_account_id", "claude_account_id", "account_mode",
+		"reasoning_effort", "fast_mode", "inherit_main"}
+	if len(configFields) != len(allowed) {
+		t.Fatalf("unexpected config fields: %#v", configFields)
+	}
+	for _, name := range allowed {
+		if _, ok := configFields[name]; !ok {
+			t.Errorf("config schema missing %s", name)
+		}
+	}
 
 	for _, header := range []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "X-Forwarded-Host", "X-Forwarded-Proto"} {
 		request, err := http.NewRequest(http.MethodPost, url,
@@ -205,6 +218,13 @@ func TestAgentCollabMCPRejectsSingleModeAndNonMain(t *testing.T) {
 	}); call.Status != http.StatusForbidden {
 		t.Fatalf("non-main wait payload=%#v", call)
 	}
+	for _, token := range []string{singleToken, subToken} {
+		if call := coreMCPCallTool(t, url, token, "collab_agent_config", map[string]any{
+			"agent_id": "sub-001", "reasoning_effort": "high",
+		}); call.Status != http.StatusForbidden {
+			t.Fatalf("config bypassed collaboration gate: %#v", call)
+		}
+	}
 	response = agentRequest(t, url, http.MethodPost, subToken, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "initialize",
 	})
@@ -212,6 +232,180 @@ func TestAgentCollabMCPRejectsSingleModeAndNonMain(t *testing.T) {
 		t.Fatalf("non-main initialize status=%d body=%s", response.StatusCode, readBody(t, response))
 	}
 	response.Body.Close()
+}
+
+func TestAgentCollabMCPConfigEditsOnlyAnIdleLocalSub(t *testing.T) {
+	h := newCoreMCPHarness(t)
+	task := collabMCPTask(t, h, "auto", 4)
+	foreign := collabMCPTask(t, h, "auto", 4)
+	main := createCoreTurn(t, h.database, task, "main", "config-main")
+	seedConfigTestAgent(t, h, task, "sub-001", "sub")
+	sub := domain.Turn{
+		ID: domain.NewID("turn"), TaskID: task.ID, RoundID: main.RoundID, ParentTurnID: main.ID,
+		AgentID: "sub-001", InputMessageID: main.InputMessageID, Sequence: 2, Status: domain.TurnRunning,
+		RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, Attempt: 1, Required: true, QueuedAt: time.Now().UTC(),
+	}
+	if err := h.database.CreateTurn(h.ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	foreignSub := createCoreTurn(t, h.database, foreign, "sub-foreign", "config-foreign")
+	seedConfigTestAgent(t, h, task, "non-sub", "main")
+	token := h.issue(task.ID, "main", main.ID)
+	url := collabMCPURL(h)
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		code string
+	}{
+		{"main", map[string]any{"agent_id": "main"}, app.ErrCodeAgentRoleInvalid},
+		{"non-sub", map[string]any{"agent_id": "non-sub"}, app.ErrCodeAgentRoleInvalid},
+		{"unknown", map[string]any{"agent_id": "absent"}, app.ErrCodeAgentNotFound},
+		{"foreign ID", map[string]any{"agent_id": foreignSub.AgentID}, app.ErrCodeAgentNotFound},
+		{"cross-task field", map[string]any{"agent_id": foreignSub.AgentID, "task_id": foreign.ID}, "invalid_arguments"},
+		{"missing ID", map[string]any{"reasoning_effort": "high"}, "invalid_arguments"},
+		{"filesystem", map[string]any{"agent_id": sub.AgentID, "filesystem": "danger-full-access"}, "invalid_arguments"},
+		{"approval", map[string]any{"agent_id": sub.AgentID, "approval": "auto"}, "invalid_arguments"},
+		{"proxy", map[string]any{"agent_id": sub.AgentID, "proxy_enabled": true}, "invalid_arguments"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := coreMCPCallTool(t, url, token, "collab_agent_config", tc.args)
+			if call.Status != http.StatusOK || !call.IsError || !strings.HasPrefix(call.Text, tc.code+":") {
+				t.Fatalf("wanted %s, got %#v", tc.code, call)
+			}
+		})
+	}
+
+	base, err := h.database.RuntimeSnapshot(h.ctx, sub.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := h.database.Model(h.ctx, base.ModelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.ID, model.WireModel = "model-config-target", "stub-config-target"
+	if err := h.database.UpsertModel(h.ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"agent_id": sub.AgentID, "model_id": model.ID, "reasoning_effort": "high", "fast_mode": true}
+	response := agentRequest(t, url, http.MethodPost, token, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "collab_agent_config", "arguments": args},
+	})
+	var conflict struct {
+		Error string `json:"error"`
+	}
+	decodeResponse(t, response, &conflict)
+	if response.StatusCode != http.StatusConflict || conflict.Error != app.ErrCodeAgentTurnActive {
+		t.Fatalf("active sub status=%d error=%q", response.StatusCode, conflict.Error)
+	}
+	before, err := h.database.TaskAgent(h.ctx, task.ID, sub.AgentID)
+	if err != nil || before.RuntimeConfigSnapshotID != base.ID || !before.InheritMain {
+		t.Fatalf("rejected requests changed the sub: %#v err=%v", before, err)
+	}
+	sub, err = h.database.Turn(h.ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.Status, sub.FinishedAt = domain.TurnSucceeded, time.Now().UTC()
+	if err := h.database.UpdateTurn(h.ctx, sub, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	badModel := map[string]any{"agent_id": sub.AgentID, "model_id": model.ID, "model_source": "bogus"}
+	if call := coreMCPCallTool(t, url, token, "collab_agent_config", badModel); !call.IsError || !strings.HasPrefix(call.Text, app.ErrCodeModelSourceInvalid+":") {
+		t.Fatalf("invalid model source accepted: %#v", call)
+	}
+	call := coreMCPCallTool(t, url, token, "collab_agent_config", args)
+	var result map[string]any
+	if err := json.Unmarshal([]byte(call.Text), &result); err != nil || call.IsError ||
+		len(result) != 7 || result["agent_id"] != sub.AgentID || result["model_id"] != model.ID ||
+		result["wire_model"] != model.WireModel || result["model_source"] != domain.ModelSourceProvider ||
+		result["backend"] != model.Backend || result["reasoning_effort"] != "high" || result["fast_mode"] != true {
+		t.Fatalf("unexpected config result: %#v err=%v", call, err)
+	}
+	after, err := h.database.TaskAgent(h.ctx, task.ID, sub.AgentID)
+	if err != nil || after.InheritMain || after.RuntimeConfigSnapshotID == base.ID {
+		t.Fatalf("requested sub config not saved: %#v err=%v", after, err)
+	}
+	frozen, err := h.database.Turn(h.ctx, sub.ID)
+	if err != nil || frozen.RuntimeConfigSnapshotID != base.ID {
+		t.Fatalf("finished Turn snapshot changed: %#v err=%v", frozen, err)
+	}
+	for _, target := range []domain.Turn{main, foreignSub} {
+		unchanged, err := h.database.TaskAgent(h.ctx, target.TaskID, target.AgentID)
+		if err != nil || unchanged.RuntimeConfigSnapshotID != target.RuntimeConfigSnapshotID {
+			t.Fatalf("unrelated agent changed: %#v err=%v", unchanged, err)
+		}
+	}
+
+	audit := waitForCollabMCPAudit(t, h.dbPath, "collab_agent_config")
+	var record struct {
+		AgentID  string                        `json:"agent_id"`
+		Previous app.AgentRuntimeConfigSummary `json:"previous"`
+		Current  app.AgentRuntimeConfigSummary `json:"current"`
+	}
+	if err := json.Unmarshal([]byte(audit), &record); err != nil || record.AgentID != sub.AgentID ||
+		record.Previous.ModelID != base.ModelID || record.Current.ModelID != model.ID ||
+		record.Previous.FastMode == nil || *record.Previous.FastMode ||
+		record.Current.ReasoningEffort != "high" || record.Current.FastMode == nil || !*record.Current.FastMode {
+		t.Fatalf("audit missing before/after model settings: %s err=%v", audit, err)
+	}
+	raw, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var actors, cards, events int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE owner_id='agent:main' AND resource_id=? AND data_json=?`, task.ID, audit).Scan(&actors); err != nil || actors != 1 {
+		t.Fatalf("matching Main audit rows=%d err=%v", actors, err)
+	}
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM conversation_items WHERE task_id=? AND kind='agent_config_updated'`, task.ID).Scan(&cards); err != nil || cards != 1 {
+		t.Fatalf("config conversation items=%d err=%v", cards, err)
+	}
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM events WHERE aggregate_id=? AND type='agent_config_updated'`, task.ID).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("config events=%d err=%v", events, err)
+	}
+
+	inherit := map[string]any{"agent_id": sub.AgentID, "inherit_main": true}
+	if call := coreMCPCallTool(t, url, token, "collab_agent_config", inherit); call.Status != http.StatusOK || call.IsError {
+		t.Fatalf("inherit_main=true failed with matching permissions: %#v", call)
+	}
+	inherited, err := h.database.TaskAgent(h.ctx, task.ID, sub.AgentID)
+	if err != nil || !inherited.InheritMain || inherited.RuntimeConfigSnapshotID != main.RuntimeConfigSnapshotID {
+		t.Fatalf("sub did not reattach to Main: %#v err=%v", inherited, err)
+	}
+	// A model-only caller cannot use inheritance to grant the child stronger
+	// permissions even when the new permissions would be within Main's ceiling.
+	restricted, err := h.service.UpdateAgentConfig(h.ctx, task.ID, sub.AgentID, app.UpdateAgentConfigInput{
+		Filesystem: "read-only", Approval: "never",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.service.UpdateAgentConfig(h.ctx, task.ID, "main", app.UpdateAgentConfigInput{
+		Filesystem: "danger-full-access", Approval: "auto",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if call := coreMCPCallTool(t, url, token, "collab_agent_config", inherit); !call.IsError ||
+		!strings.HasPrefix(call.Text, app.ErrCodeAgentConfigForbidden+":") {
+		t.Fatalf("inherit_main expanded permissions: %#v", call)
+	}
+	saved, err := h.database.TaskAgent(h.ctx, task.ID, sub.AgentID)
+	if err != nil || saved.InheritMain || saved.RuntimeConfigSnapshotID != restricted.RuntimeConfigSnapshotID {
+		t.Fatalf("rejected inheritance changed the sub: %#v err=%v", saved, err)
+	}
+}
+
+func seedConfigTestAgent(t *testing.T, h *coreMCPHarness, task domain.Task, id, role string) {
+	t.Helper()
+	if _, err := h.database.UpsertTaskAgent(h.ctx, domain.TaskAgent{
+		TaskID: task.ID, AgentID: id, Role: role, Status: "idle", Title: id,
+		RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, InheritMain: role == "sub",
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAgentCollabMCPSubmitAndWait(t *testing.T) {
@@ -468,6 +662,11 @@ func TestAgentCollabMCPRejectsChannelBoundTurns(t *testing.T) {
 		seedKnowledgeMCPInbox(t, h.dbPath, task, turn, order.kinds...)
 		if call := coreMCPCallTool(t, url, token, "collab_batch_submit", submit); call.Status != http.StatusForbidden {
 			t.Fatalf("%s mixed batch payload=%#v", order.name, call)
+		}
+		if call := coreMCPCallTool(t, url, token, "collab_agent_config", map[string]any{
+			"agent_id": "sub-001", "reasoning_effort": "high",
+		}); call.Status != http.StatusForbidden {
+			t.Fatalf("%s channel-bound config payload=%#v", order.name, call)
 		}
 		response := agentRequest(t, url, http.MethodPost, token, map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "initialize",

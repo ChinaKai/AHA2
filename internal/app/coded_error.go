@@ -61,6 +61,10 @@ const (
 	ErrCodePetIdentityRequired     = "pet_identity_required"
 	ErrCodeTaskNotFound            = "task_not_found"
 	ErrCodeAgentNotFound           = "agent_not_found"
+	ErrCodeAgentRoleInvalid        = "agent_role_invalid"
+	ErrCodeAgentTurnActive         = "agent_turn_active"
+	ErrCodeAgentConfigForbidden    = "agent_config_field_forbidden"
+	ErrCodeAgentRuntimeExceedsMain = "agent_runtime_exceeds_main"
 	ErrCodeTaskReadOnly            = "task_read_only"
 	ErrCodeTaskNotEditable         = "task_not_editable"
 )

@@ -275,6 +275,7 @@ func (s *Service) deleteTaskNow(ctx context.Context, taskID string) error {
 
 type PetUpdateTaskAgentInput struct {
 	TaskID          string  `json:"task_id"`
+	AgentID         string  `json:"agent_id"`
 	Backend         string  `json:"backend"`
 	ModelSource     string  `json:"model_source"`
 	ModelID         string  `json:"model_id"`
@@ -282,10 +283,12 @@ type PetUpdateTaskAgentInput struct {
 	CodexAccountID  string  `json:"codex_account_id"`
 	AgyAccountID    *string `json:"agy_account_id"`
 	ClaudeAccountID *string `json:"claude_account_id"`
+	AccountMode     string  `json:"account_mode"`
 	ReasoningEffort string  `json:"reasoning_effort"`
 	Filesystem      string  `json:"filesystem"`
 	Approval        string  `json:"approval"`
 	FastMode        *bool   `json:"fast_mode"`
+	InheritMain     *bool   `json:"inherit_main"`
 }
 
 // PetApplyTaskAgent applies a model source / model change and reports whether it
@@ -309,22 +312,34 @@ func (s *Service) PetApplyTaskAgent(ctx context.Context, callerTaskID string, in
 			ErrCodeTaskNotEditable, http.StatusConflict, "Task 已处于 %s，不能修改 Agent", task.Status,
 		)
 	}
-	result, err := s.ApplyAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{
+	agentID := strings.TrimSpace(input.AgentID)
+	if agentID == "" {
+		agentID = "main"
+	}
+	config := UpdateAgentConfigInput{
 		Backend: strings.TrimSpace(input.Backend), ModelSource: strings.TrimSpace(input.ModelSource),
 		ModelID: strings.TrimSpace(input.ModelID), WireModel: strings.TrimSpace(input.WireModel),
 		CodexAccountID: strings.TrimSpace(input.CodexAccountID),
 		AgyAccountID:   input.AgyAccountID, ClaudeAccountID: input.ClaudeAccountID,
-		ReasoningEffort: strings.TrimSpace(input.ReasoningEffort),
-		Filesystem:      strings.TrimSpace(input.Filesystem), Approval: strings.TrimSpace(input.Approval),
-		FastMode: input.FastMode,
-	})
+		ReasoningEffort: strings.TrimSpace(input.ReasoningEffort), FastMode: input.FastMode,
+	}
+	if agentID == "main" {
+		config.Filesystem, config.Approval = strings.TrimSpace(input.Filesystem), strings.TrimSpace(input.Approval)
+	} else {
+		if input.Filesystem != "" || input.Approval != "" {
+			return AgentConfigUpdateResult{}, petSubAgentConfigFieldsError()
+		}
+		config.AccountMode, config.InheritMain = strings.TrimSpace(input.AccountMode), input.InheritMain
+		config.subModelOnly = true
+	}
+	result, err := s.ApplyAgentConfig(ctx, task.ID, agentID, config)
 	if err != nil {
 		return AgentConfigUpdateResult{}, err
 	}
 	// Persist an explicit pet audit record next to the conversation card. It
 	// carries identifiers only -- never environment values or credentials.
 	detail, _ := json.Marshal(map[string]any{
-		"task_id": task.ID, "agent_id": "main", "status": result.Status,
+		"task_id": task.ID, "agent_id": agentID, "status": result.Status,
 		"changed":  result.Changed,
 		"previous": result.Previous, "current": result.Current,
 	})
@@ -333,6 +348,10 @@ func (s *Service) PetApplyTaskAgent(ctx context.Context, callerTaskID string, in
 		Kind: "task_agent_config_updated", Detail: string(detail), Status: result.Status,
 	})
 	return result, nil
+}
+
+func petSubAgentConfigFieldsError() error {
+	return codedErrorf(ErrCodeAgentConfigForbidden, http.StatusBadRequest, "子 Agent 只接受模型、账号、推理和继承设置，请省略 filesystem、approval 等字段")
 }
 
 func (s *Service) PetCompactTaskSession(ctx context.Context, taskID string) (domain.BackendSession, error) {

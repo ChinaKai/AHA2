@@ -292,7 +292,7 @@ func HardwareMCPToolIsRead(name string) bool {
 // Main-only, so the domain is advertised as a unit rather than split into a
 // read/write subset like the core and knowledge domains.
 var collabMCPToolNames = []string{
-	"collab_batch_submit", "collab_batch_wait",
+	"collab_batch_submit", "collab_batch_wait", "collab_agent_config",
 }
 
 // CollabMCPToolNames is the exact allowlist for a collab MCP client. It is

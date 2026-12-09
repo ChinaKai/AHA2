@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -2164,22 +2165,25 @@ func ahaPetTools() []gateway.ChatTool {
 				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace enabled project/global Skill IDs. Empty clears. Invalid IDs abort."},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_update_task_agent", Description: "Change Main Agent settings for future Turns. Provider uses model_id. Native/official uses a wire model or catalog ID.", Parameters: map[string]any{
+		{Name: "aha_update_task_agent", Description: "Change future runtime settings on a manageable Task. Omit agent_id for Main. For an idle sub, set only model fields or inherit_main.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"task_id": map[string]any{"type": "string"},
+				"task_id":  map[string]any{"type": "string"},
+				"agent_id": map[string]any{"type": "string", "description": "Default: main."},
 				"model_source": map[string]any{
 					"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native", "env", "codex_official"},
 				},
 				"model_id":          map[string]any{"type": "string"},
 				"wire_model":        map[string]any{"type": "string"},
-				"codex_account_id":  map[string]any{"type": "string", "description": "Defaults to the model's account."},
-				"agy_account_id":    map[string]any{"type": "string", "description": "agy_native ID. Omit to keep. Empty uses host login."},
-				"claude_account_id": map[string]any{"type": "string", "description": "claude_native ID. Omit to keep. Empty uses host login."},
+				"codex_account_id":  map[string]any{"type": "string"},
+				"agy_account_id":    map[string]any{"type": "string"},
+				"claude_account_id": map[string]any{"type": "string"},
+				"account_mode":      map[string]any{"type": "string", "enum": []string{"workspace", "managed"}},
 				"backend":           map[string]any{"type": "string"},
 				"reasoning_effort":  map[string]any{"type": "string"},
 				"filesystem":        map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}},
 				"approval":          map[string]any{"type": "string", "enum": []string{"never", "auto"}},
 				"fast_mode":         map[string]any{"type": "boolean"},
+				"inherit_main":      map[string]any{"type": "boolean"},
 			}, "required": []string{"task_id"},
 		}},
 		{Name: "aha_compact_task_session", Description: "Compact and reset the Main Agent session.", Parameters: map[string]any{
@@ -3508,6 +3512,20 @@ func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name s
 		var input PetUpdateTaskAgentInput
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid update task agent request")
+		}
+		if id := strings.TrimSpace(input.AgentID); id != "" && id != "main" {
+			// Check the actual keys as well as the decoded values. Even an empty
+			// or null permission field is outside the sub-agent contract.
+			var subInput struct {
+				TaskID  string `json:"task_id"`
+				AgentID string `json:"agent_id"`
+				AgentModelConfigInput
+			}
+			decoder := json.NewDecoder(bytes.NewReader(args))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&subInput); err != nil {
+				return "", petSubAgentConfigFieldsError()
+			}
 		}
 		result, err := s.PetApplyTaskAgent(ctx, claims.TaskID, input)
 		if err != nil {

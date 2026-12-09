@@ -307,3 +307,134 @@ func TestPetMCPUpdateTaskAgentSwitchesModelSource(t *testing.T) {
 		}
 	}
 }
+
+func TestPetMCPUpdateTaskAgentTargetsSubAcrossTasks(t *testing.T) {
+	h := newCoreMCPHarness(t)
+	target := collabMCPTask(t, h, "auto", 4)
+	completed := target
+	completed.ID, completed.Status = domain.NewID("task"), domain.TaskCompleted
+	if err := h.database.CreateTask(h.ctx, completed); err != nil {
+		t.Fatal(err)
+	}
+	seedConfigTestAgent(t, h, target, "non-sub", "main")
+	seedConfigTestAgent(t, h, completed, "sub-001", "sub")
+	active := createCoreTurn(t, h.database, target, "sub-001", "pet-config-active-sub")
+
+	mirrorData, err := json.Marshal(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.database.UpsertRemoteTaskObject(h.ctx, store.RemoteTaskObject{
+		OwnerDeviceID: "device-pet-config-test", ObjectType: "task", ObjectID: target.ID, TaskID: target.ID,
+		ProjectID: target.ProjectID, Payload: mirrorData, CreatedAt: target.CreatedAt, UpdatedAt: target.UpdatedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mirrors, err := h.database.RemoteTaskMirrors(h.ctx, target.ProjectID)
+	if err != nil || len(mirrors) != 1 || !mirrors[0].Task.ReadOnly {
+		t.Fatalf("expected a read-only Task mirror: %#v err=%v", mirrors, err)
+	}
+	now := time.Now().UTC()
+	allow := true
+	if _, err := h.service.UpdateOwnerPetSettings(h.ctx, app.PetSettingsInput{
+		Actions: []string{"walk"}, AllowCreateTasks: &allow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := New(Config{Store: h.database, App: h.service, AgentCapabilities: h.caps})
+	petToken := h.issue("task_pet", "main", "turn_pet")
+	subArgs := `{"task_id":"` + target.ID + `","agent_id":"sub-001","reasoning_effort":"high"}`
+	unauthorized := callPetMCPTool(t, server, h.issue(target.ID, active.AgentID, active.ID), "aha_update_task_agent", subArgs)
+	if unauthorized.Status != http.StatusForbidden || unauthorized.Error != app.ErrCodePetIdentityRequired {
+		t.Fatalf("non-pet sub edit was not denied: %#v", unauthorized)
+	}
+	for _, tc := range []struct {
+		name  string
+		task  string
+		agent string
+		extra string
+		code  string
+	}{
+		{"unknown sub", target.ID, "absent", "", app.ErrCodeAgentNotFound},
+		{"non-sub role", target.ID, "non-sub", "", app.ErrCodeAgentRoleInvalid},
+		{"completed Task", completed.ID, "sub-001", "", app.ErrCodeTaskNotEditable},
+		{"read-only Task mirror", mirrors[0].Task.ID, "sub-001", "", app.ErrCodeTaskNotFound},
+		{"active sub", target.ID, "sub-001", `,"reasoning_effort":"high"`, app.ErrCodeAgentTurnActive},
+		{"filesystem", target.ID, "sub-001", `,"filesystem":"danger-full-access"`, app.ErrCodeAgentConfigForbidden},
+		{"approval even if null", target.ID, "sub-001", `,"approval":null`, app.ErrCodeAgentConfigForbidden},
+		{"proxy", target.ID, "sub-001", `,"proxy_enabled":true`, app.ErrCodeAgentConfigForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := `{"task_id":"` + tc.task + `","agent_id":"` + tc.agent + `"` + tc.extra + `}`
+			call := callPetMCPTool(t, server, petToken, "aha_update_task_agent", args)
+			if !call.IsError || !strings.HasPrefix(call.Text, tc.code+":") {
+				t.Fatalf("wanted %s, got %#v", tc.code, call)
+			}
+		})
+	}
+	before, err := h.database.TaskAgent(h.ctx, target.ID, active.AgentID)
+	if err != nil || before.RuntimeConfigSnapshotID != target.RuntimeConfigSnapshotID || !before.InheritMain {
+		t.Fatalf("rejected requests changed the sub: %#v err=%v", before, err)
+	}
+	active, err = h.database.Turn(h.ctx, active.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active.Status, active.FinishedAt = domain.TurnSucceeded, now
+	if err := h.database.UpdateTurn(h.ctx, active, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	base, err := h.database.RuntimeSnapshot(h.ctx, target.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := h.database.Model(h.ctx, base.ModelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.ID, model.WireModel = "model-pet-sub-config", "stub-pet-config"
+	if err := h.database.UpsertModel(h.ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	call := callPetMCPTool(t, server, petToken, "aha_task_config",
+		`{"action":"update_agent","input":{"task_id":"`+target.ID+`","agent_id":"sub-001","model_id":"`+model.ID+`"}}`)
+	var updated domain.TaskAgent
+	if err := json.Unmarshal([]byte(call.Text), &updated); err != nil || call.IsError ||
+		updated.TaskID != target.ID || updated.AgentID != active.AgentID || updated.ModelID != model.ID {
+		t.Fatalf("grouped cross-Task sub update failed: %#v err=%v", call, err)
+	}
+	agent, err := h.database.TaskAgent(h.ctx, target.ID, active.AgentID)
+	if err != nil || agent.RuntimeConfigSnapshotID != updated.RuntimeConfigSnapshotID || agent.InheritMain {
+		t.Fatalf("sub model update not persisted: %#v err=%v", agent, err)
+	}
+	main, err := h.database.TaskAgent(h.ctx, target.ID, "main")
+	if err != nil || main.RuntimeConfigSnapshotID != base.ID {
+		t.Fatalf("sub update modified Main: %#v err=%v", main, err)
+	}
+	events, err := h.database.ListPetEvents(h.ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var configEvents int
+	for _, event := range events {
+		if event.Kind != "task_agent_config_updated" {
+			continue
+		}
+		configEvents++
+		var detail struct {
+			TaskID   string                        `json:"task_id"`
+			AgentID  string                        `json:"agent_id"`
+			Previous app.AgentRuntimeConfigSummary `json:"previous"`
+			Current  app.AgentRuntimeConfigSummary `json:"current"`
+		}
+		if err := json.Unmarshal([]byte(event.Detail), &detail); err != nil || event.Actor != "pet" ||
+			detail.TaskID != target.ID || detail.AgentID != active.AgentID ||
+			detail.Previous.ModelID != base.ModelID || detail.Current.ModelID != model.ID {
+			t.Fatalf("audit does not identify the changed sub: %#v err=%v", detail, err)
+		}
+	}
+	if configEvents != 1 {
+		t.Fatalf("pet config audit events=%d, want one", configEvents)
+	}
+}
