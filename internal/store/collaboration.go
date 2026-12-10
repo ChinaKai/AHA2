@@ -293,6 +293,7 @@ func recordRecoveredCollaborationResultTx(
 	tx *sql.Tx,
 	turn domain.Turn,
 	batchID string,
+	historyOnly bool,
 	now time.Time,
 ) (bool, error) {
 	content := strings.TrimSpace(turn.Result)
@@ -303,11 +304,11 @@ func recordRecoveredCollaborationResultTx(
 		}
 	}
 	content = fmt.Sprintf("%s [%s, attempt %d]\n%s", turn.AgentID, turn.Status, turn.Attempt, content)
-	return recordCollaborationResultTx(ctx, tx, turn, batchID, string(turn.Status), content, true, now)
+	return recordCollaborationResultTx(ctx, tx, turn, batchID, string(turn.Status), content, true, historyOnly, now)
 }
 
 func recordCollaborationResultTx(
-	ctx context.Context, tx *sql.Tx, turn domain.Turn, batchID, status, content string, recovered bool, now time.Time,
+	ctx context.Context, tx *sql.Tx, turn domain.Turn, batchID, status, content string, recovered, historyOnly bool, now time.Time,
 ) (bool, error) {
 	result, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO collaboration_events(
@@ -343,17 +344,22 @@ func recordCollaborationResultTx(
 	if recovered {
 		payload["recovered_after_restart"] = true
 	}
-	parent, err := readLiveInboxTurn(ctx, tx, turn.TaskID, "main", parentTurnID)
-	if err != nil {
-		return false, err
-	}
-	if roundOpen && (parent.deferReason() == "" || parent.state() == "waiting") {
-		if _, err := insertAgentRouteInboxTx(ctx, tx, domain.AgentInboxItem{
-			ID: domain.NewID("inbox"), TaskID: turn.TaskID, RoundID: turn.RoundID,
-			TargetAgentID: "main", SourceAgentID: turn.AgentID, SourceKind: sourceKind,
-			SourceTurnID: turn.ID, Content: content, Payload: payload, Status: inboxPendingCollaboration, CreatedAt: now,
-		}); err != nil {
+	streamAgentID := "main"
+	if historyOnly {
+		streamAgentID = turn.AgentID
+	} else if roundOpen {
+		parent, err := readLiveInboxTurn(ctx, tx, turn.TaskID, "main", parentTurnID)
+		if err != nil {
 			return false, err
+		}
+		if parent.deferReason() == "" || parent.state() == "waiting" {
+			if _, err := insertAgentRouteInboxTx(ctx, tx, domain.AgentInboxItem{
+				ID: domain.NewID("inbox"), TaskID: turn.TaskID, RoundID: turn.RoundID,
+				TargetAgentID: "main", SourceAgentID: turn.AgentID, SourceKind: sourceKind,
+				SourceTurnID: turn.ID, Content: content, Payload: payload, Status: inboxPendingCollaboration, CreatedAt: now,
+			}); err != nil {
+				return false, err
+			}
 		}
 	}
 	conversationID := domain.CollaborationResultConversationID(turn.ID)
@@ -367,7 +373,7 @@ func recordCollaborationResultTx(
 		if _, err := insertConversationItem(ctx, tx, domain.ConversationItem{
 			ID:     conversationID,
 			TaskID: turn.TaskID, RoundID: turn.RoundID, TurnID: turn.ID,
-			AgentID: turn.AgentID, StreamAgentID: "main", FromAgentID: turn.AgentID, ToAgentID: "main",
+			AgentID: turn.AgentID, StreamAgentID: streamAgentID, FromAgentID: turn.AgentID, ToAgentID: streamAgentID,
 			RouteKind: "collaboration_result", Category: category, Kind: kind, Summary: content,
 			Payload:   payload,
 			CreatedAt: now,
@@ -379,9 +385,12 @@ func recordCollaborationResultTx(
 }
 
 type collaborationRecoveryBatch struct {
-	id         string
-	status     string
-	superseded bool
+	id                  string
+	status              string
+	superseded          bool
+	roundOpen           bool
+	outstandingDelivery bool
+	archiveFailures     bool
 }
 
 const outstandingFallbackWake = `EXISTS (
@@ -389,6 +398,20 @@ const outstandingFallbackWake = `EXISTS (
 	WHERE wake.task_id=batch.task_id AND wake.round_id=batch.round_id
 	  AND wake.target_agent_id='main' AND wake.source_kind='collaboration_fallback'
 	  AND wake.source_turn_id=batch.parent_turn_id AND wake.status IN ('pending','claimed')
+)`
+
+const outstandingCollaborationResult = `EXISTS (
+	SELECT 1 FROM collaboration_events event` + collaborationResultInboxJoin + `
+	WHERE event.batch_id=batch.id AND event.sequence>batch.delivered_cursor AND inbox.id IS NULL
+) OR EXISTS (
+	SELECT 1 FROM agent_inbox inbox
+	WHERE inbox.task_id=batch.task_id AND inbox.target_agent_id='main'
+	  AND inbox.source_kind IN (` + liveInboxResultSources + `)
+	  AND inbox.status IN ('pending','claimed','pending_collaboration','claimed_in_turn','delivered_in_turn')
+	  AND (json_extract(inbox.payload_json,'$.batch_id')=batch.id OR EXISTS (
+		SELECT 1 FROM collaboration_members member
+		WHERE member.batch_id=batch.id AND member.child_turn_id<>'' AND member.child_turn_id=inbox.source_turn_id
+	  ))
 )`
 
 // A fallback wake continues its dispatching Main's work. The inbox identifies
@@ -411,10 +434,38 @@ const collaborationRecoveryBatchQuery = `
 				  )
 			)
 		))
-	) ELSE 0 END
+	) ELSE 0 END, COALESCE(round.status IN ('running','waiting'),0),
+	(` + outstandingFallbackWake + ` OR ` + outstandingCollaborationResult + `)
 	FROM collaboration_batches batch
 	LEFT JOIN turns parent ON parent.id=batch.parent_turn_id
 	LEFT JOIN task_rounds round ON round.id=batch.round_id`
+
+// Archive failures when the fallback has no remaining work to deliver. A
+// superseded Main can also leave historical failures while other children are
+// still running. A fresh interruption still needs normal fallback delivery.
+func prepareFallbackRecoveryTx(ctx context.Context, tx *sql.Tx, batch *collaborationRecoveryBatch) error {
+	if batch.status != domain.CollaborationBatchFallback || !batch.roundOpen || batch.outstandingDelivery {
+		return nil
+	}
+	return tx.QueryRowContext(ctx, `
+		SELECT (?1 OR (
+			COALESCE(parent.status IN ('succeeded','failed','interrupted','blocked'),0) AND NOT EXISTS (
+				SELECT 1 FROM turns active WHERE active.round_id=batch.round_id
+				  AND active.status IN ('queued','preparing','starting','running','waiting')
+			)
+		)) AND NOT EXISTS (
+			SELECT 1 FROM collaboration_members member LEFT JOIN turns child ON child.id=member.child_turn_id
+			WHERE member.batch_id=batch.id AND (
+				(NOT ?1 AND (child.id IS NULL OR child.status NOT IN ('succeeded','failed','interrupted','blocked'))) OR (
+					(child.status='succeeded' OR (child.status='interrupted' AND NOT ?1)) AND NOT EXISTS (
+						SELECT 1 FROM collaboration_events event
+						WHERE event.batch_id=batch.id AND event.child_turn_id=child.id
+					)
+				)
+			)
+		) FROM collaboration_batches batch LEFT JOIN turns parent ON parent.id=batch.parent_turn_id
+		WHERE batch.id=?2`, batch.superseded, batch.id).Scan(&batch.archiveFailures)
+}
 
 func reconcileTerminalCollaborationMemberTx(
 	ctx context.Context, tx *sql.Tx, batch collaborationRecoveryBatch, turn domain.Turn, now time.Time,
@@ -432,18 +483,18 @@ func reconcileTerminalCollaborationMemberTx(
 		return false, false, err
 	}
 	updated, _ := result.RowsAffected()
-	if batch.superseded {
+	if batch.superseded && !batch.roundOpen {
 		return false, updated != 0, nil
 	}
-	inserted, err = recordRecoveredCollaborationResultTx(ctx, tx, turn, batch.id, now)
+	inserted, err = recordRecoveredCollaborationResultTx(ctx, tx, turn, batch.id, batch.archiveFailures, now)
 	return inserted, inserted || updated != 0, err
 }
 
 func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborationRecoveryBatch, now time.Time) error {
 	at := timeString(now)
-	if batch.superseded {
-		// Old events can already exist from an earlier recovery. Keep them in
-		// history and advance the wake cursor past them.
+	if batch.archiveFailures {
+		// Preparation verified that there was no outstanding delivery. The
+		// backfill above adds only historical events in this transaction.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE collaboration_batches SET delivered_cursor=MAX(delivered_cursor,COALESCE(
 				(SELECT MAX(sequence) FROM collaboration_events WHERE batch_id=?),0))
@@ -452,24 +503,20 @@ func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborat
 			batch.id, batch.id, batch.id); err != nil {
 			return err
 		}
-		if err := markCollaborationResultRowsProcessedTx(ctx, tx, batch.id, 0, 9223372036854775807, now); err != nil {
-			return err
-		}
 	}
 	// The cursor advances when a wake is enqueued, before Main has processed
 	// it. Keep the batch open if the wake still needs to run.
 	_, err := tx.ExecContext(ctx, `
 		UPDATE collaboration_batches AS batch SET status='consumed',consumed_at=?,updated_at=?
-		WHERE id=? AND status='fallback' AND (? OR NOT `+outstandingFallbackWake+`) AND NOT EXISTS (
-			SELECT 1 FROM collaboration_members member WHERE member.batch_id=batch.id
-			  AND (member.status IN ('queued','running') OR (batch.live_result_delivery=1 AND NOT ? AND NOT EXISTS (
+		WHERE id=? AND status='fallback' AND NOT (`+outstandingFallbackWake+` OR `+outstandingCollaborationResult+`) AND NOT EXISTS (
+			SELECT 1 FROM collaboration_members member LEFT JOIN turns child ON child.id=member.child_turn_id
+			WHERE member.batch_id=batch.id AND (
+			  child.id IS NULL OR child.status NOT IN ('succeeded','failed','interrupted','blocked')
+			  OR member.status IN ('queued','running') OR (NOT ? AND NOT EXISTS (
 				SELECT 1 FROM collaboration_events event
 				WHERE event.batch_id=batch.id AND event.child_turn_id=member.child_turn_id
 			  )))
-		) AND NOT EXISTS (
-			SELECT 1 FROM collaboration_events event`+collaborationResultInboxJoin+`
-			WHERE event.batch_id=batch.id AND (event.sequence>batch.delivered_cursor OR inbox.status='pending_collaboration')
-		)`, at, at, batch.id, batch.superseded, batch.superseded)
+		)`, at, at, batch.id, !batch.roundOpen)
 	return err
 }
 
@@ -495,7 +542,7 @@ func (s *Store) ReconcileInterruptedCollaboration(
 	var batches []collaborationRecoveryBatch
 	for rows.Next() {
 		var batch collaborationRecoveryBatch
-		if err := rows.Scan(&batch.id, &batch.status, &batch.superseded); err != nil {
+		if err := rows.Scan(&batch.id, &batch.status, &batch.superseded, &batch.roundOpen, &batch.outstandingDelivery); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -514,6 +561,9 @@ func (s *Store) ReconcileInterruptedCollaboration(
 	}
 	var recoveries []CollaborationBatchRecovery
 	for _, batch := range batches {
+		if err := prepareFallbackRecoveryTx(ctx, tx, &batch); err != nil {
+			return nil, err
+		}
 		rows, err := tx.QueryContext(ctx, `
 			SELECT agent_id,child_turn_id FROM collaboration_members
 			WHERE batch_id=? AND child_turn_id<>'' ORDER BY agent_id`,
@@ -706,7 +756,10 @@ func (s *Store) ReconcilePendingCollaborationAssignments(
 		case status.Terminal():
 			var batch collaborationRecoveryBatch
 			if err := tx.QueryRowContext(ctx, collaborationRecoveryBatchQuery+` WHERE batch.id=?`, batchID).
-				Scan(&batch.id, &batch.status, &batch.superseded); err != nil {
+				Scan(&batch.id, &batch.status, &batch.superseded, &batch.roundOpen, &batch.outstandingDelivery); err != nil {
+				return nil, err
+			}
+			if err := prepareFallbackRecoveryTx(ctx, tx, &batch); err != nil {
 				return nil, err
 			}
 			_, changed, err := reconcileTerminalCollaborationMemberTx(ctx, tx, batch, turn, now)
@@ -779,7 +832,7 @@ func (s *Store) RecordCollaborationResult(ctx context.Context, turn domain.Turn,
 		return "", false, err
 	}
 	now := time.Now().UTC()
-	inserted, err := recordCollaborationResultTx(ctx, tx, turn, batchID, status, content, false, now)
+	inserted, err := recordCollaborationResultTx(ctx, tx, turn, batchID, status, content, false, false, now)
 	if err != nil {
 		return batchID, false, err
 	}

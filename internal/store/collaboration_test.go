@@ -300,7 +300,8 @@ func TestReconcileSupersededFallbackKeepsUnfinishedMembersOpen(t *testing.T) {
 	if err != nil || batch.Status != domain.CollaborationBatchFallback {
 		t.Fatalf("recovery closed unfinished batch: %#v err=%v", batch, err)
 	}
-	progress, err := database.CollaborationProgress(ctx, batchID, 0)
+	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 1)
+	progress, err := database.UnreadCollaborationProgress(ctx, batchID)
 	if err != nil || progress.Complete || len(progress.Results) != 0 ||
 		len(progress.PendingAgentIDs) != 1 || progress.PendingAgentIDs[0] != "sub-002" {
 		t.Fatalf("superseded terminal outcome kept the member pending: %#v err=%v", progress, err)
@@ -322,9 +323,76 @@ func TestReconcileSupersededFallbackKeepsUnfinishedMembersOpen(t *testing.T) {
 	if _, inserted, err := database.RecordCollaborationResult(ctx, child, string(child.Status), "new result"); err != nil || !inserted {
 		t.Fatalf("new result was not recorded: inserted=%v err=%v", inserted, err)
 	}
-	progress, err = database.CollaborationProgress(ctx, batchID, 0)
+	progress, err = database.UnreadCollaborationProgress(ctx, batchID)
 	if err != nil || !progress.Complete || len(progress.Results) != 1 || progress.Results[0].ChildTurnID != child.ID {
 		t.Fatalf("new result could not complete the fallback: %#v err=%v", progress, err)
+	}
+}
+
+func TestReconcileFallbackKeepsOutstandingWork(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name        string
+		childStatus domain.TurnStatus
+		seed        string
+	}{
+		{"active child with stale member status", domain.TurnRunning, "active"},
+		{"unread result", domain.TurnSucceeded, "unread"},
+		{"pending result inbox", domain.TurnFailed, "pending"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			taskID, batchID, assignmentID, childID, _ := createCollaborationReconciliationFixture(t, database, test.childStatus, false)
+			now := time.Now().UTC()
+			if _, err := database.db.ExecContext(ctx, `UPDATE agent_inbox SET status='processed' WHERE id=?`, assignmentID); err != nil {
+				t.Fatal(err)
+			}
+			child, err := database.Turn(ctx, childID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch test.seed {
+			case "active":
+				if _, err := database.db.ExecContext(ctx, `UPDATE collaboration_members SET status='failed' WHERE batch_id=?`, batchID); err != nil {
+					t.Fatal(err)
+				}
+			case "unread":
+				if _, inserted, err := database.RecordCollaborationResult(ctx, child, string(child.Status), "deliver this result"); err != nil || !inserted {
+					t.Fatalf("record result: inserted=%v err=%v", inserted, err)
+				}
+			case "pending":
+				inbox := domain.AgentInboxItem{
+					ID: domain.NewID("inbox"), TaskID: taskID, RoundID: child.RoundID,
+					TargetAgentID: "main", SourceAgentID: child.AgentID, SourceKind: "agent_error", SourceTurnID: child.ID,
+					Content: "deliver this failure", Payload: map[string]any{"batch_id": batchID},
+					Status: inboxPendingCollaboration, CreatedAt: now,
+				}
+				if inserted, err := database.EnqueueAgentRoute(ctx, inbox); err != nil || !inserted {
+					t.Fatalf("enqueue result: inserted=%v err=%v", inserted, err)
+				}
+			}
+			if err := database.MarkCollaborationFallback(ctx, batchID, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.ReconcileInterruptedCollaboration(ctx, now); err != nil {
+				t.Fatal(err)
+			}
+			batch, err := database.CollaborationBatch(ctx, batchID)
+			if err != nil || batch.Status != domain.CollaborationBatchFallback || batch.DeliveredCursor != 0 {
+				t.Fatalf("batch with outstanding work=%#v err=%v", batch, err)
+			}
+			if test.seed != "active" {
+				progress, err := database.UnreadCollaborationProgress(ctx, batchID)
+				if err != nil || len(progress.Results) != 1 || progress.Results[0].ChildTurnID != childID {
+					t.Fatalf("unread progress=%#v err=%v", progress, err)
+				}
+			}
+		})
 	}
 }
 
@@ -344,16 +412,20 @@ func assertNoStaleCollaborationReplay(t *testing.T, status string, childStatus d
 		t.Fatal(err)
 	}
 	recoveries, err := database.ReconcileInterruptedCollaboration(ctx, now.Add(time.Second))
-	if err != nil || len(recoveries) != 0 {
+	wantBackfill := 0
+	if status == domain.CollaborationBatchFallback {
+		wantBackfill = 1
+	}
+	if err != nil || len(recoveries) != wantBackfill {
 		t.Fatalf("%s reconcile=%#v err=%v", status, recoveries, err)
 	}
-	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 0)
+	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, wantBackfill)
 	assignments, err := database.ReconcilePendingCollaborationAssignments(ctx, taskID, "sub-001", now.Add(2*time.Second))
 	if err != nil || len(assignments) != 1 || assignments[0].InboxID != inboxID ||
 		assignments[0].Action != CollaborationRecoveryReclaimedTerminal {
 		t.Fatalf("pending assignment was not reclaimed: %#v err=%v", assignments, err)
 	}
-	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, 0)
+	assertBackfilledResultRows(t, database, ctx, batchID, childTurnID, wantBackfill)
 	var actualStatus, updatedAt string
 	if err := database.db.QueryRowContext(ctx,
 		`SELECT status,updated_at FROM collaboration_batches WHERE id=?`, batchID,
