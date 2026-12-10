@@ -138,6 +138,13 @@ type recentContextExchange struct {
 	Users  []recentContextUser
 	Reply  string
 	Time   string
+	// Incomplete marks a round whose user messages exist but whose Main reply
+	// never arrived because every Turn for the round ended in a terminal
+	// failure. Status is "failed" or "interrupted"; Error is the failed Turn's
+	// error text, normalized for a single prompt line.
+	Incomplete bool
+	Status     string
+	Error      string
 }
 
 // FormatPromptTime gives the model an unambiguous local timestamp. It is used
@@ -508,6 +515,15 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"41877414dfa11c8d0a5945f7d9d01f13e9d4c7b6cb1623f54f77aeb7c3ae3f67": true,
 		"20e40b8e28d7708a3c08e603a87728172ea8fbbe0c4e6d2413a30ae627aaee0b": true,
 		"121b709cf85a67e3ddbaab3b2d4df9ff80ec95b266fd8dbf94437e46a48f6729": true,
+	},
+	"context.recent-context": {
+		// The builtins before abnormal (failed/interrupted) rounds were kept.
+		// An unmodified copy of either language must not hide the fix from an
+		// existing installation; a real custom override still wins. LF and CRLF.
+		"462f3cc1eafd6c1c1ca52608d84ce4cfc601b33ffeb631e1fd8a581cee1017b3": true,
+		"3a63ede876b83bd5e69cce38f644188073449bfd74a24624dc6a411d7c5e4f04": true,
+		"c1035c56a9f076585d07fba4bf24663bd12b47c9d3f947a8532cba4dcc3fe302": true,
+		"9b7c62f6854baba699a8cd0bad779c2be41c8cec999f908007713bebc0ab46ae": true,
 	},
 	"section.available-context": {
 		// The previous builtins repeated the pet core/diary paths that Pet Task
@@ -1077,7 +1093,7 @@ func buildResources(
 	}
 	if input.IncludeRecentContext {
 		recentData := data
-		recentData.RecentExchanges = recentContextExchanges(input.Conversation, input.CurrentTurnID, input.CurrentRoundID)
+		recentData.RecentExchanges = recentContextExchanges(input.Conversation, input.Turns, input.CurrentTurnID, input.CurrentRoundID)
 		if len(recentData.RecentExchanges) > 0 {
 			recent, renderErr := renderTemplateByID(templates, "context.recent-context", recentData)
 			if renderErr != nil {
@@ -2102,16 +2118,30 @@ func recentContextSender(item domain.ConversationItem) (string, string) {
 	return sender, role
 }
 
-func recentContextExchanges(items []domain.ConversationItem, currentTurnID, currentRoundID string) []recentContextExchange {
-	type exchange struct {
-		users     []recentContextUser
-		reply     string
-		replyTime time.Time
-	}
-	exchanges := map[string]*exchange{}
+// recentContextAbnormal is the round-level failure evidence shown when a round
+// never produced a Main reply. A failed Turn dominates an interrupted one so
+// the prompt keeps the actionable error (for example a quota reset time).
+type recentContextAbnormal struct {
+	Status string
+	Error  string
+}
+
+// recentContextExchangeCandidate is one round while it is being classified as
+// a successful or an abnormal exchange.
+type recentContextExchangeCandidate struct {
+	users        []recentContextUser
+	reply        string
+	replyTime    time.Time
+	lastUserTime time.Time
+	abnormal     *recentContextAbnormal
+}
+
+func recentContextExchanges(items []domain.ConversationItem, turns []domain.Turn, currentTurnID, currentRoundID string) []recentContextExchange {
+	abnormalRounds := recentContextAbnormalRounds(turns)
+	exchanges := map[string]*recentContextExchangeCandidate{}
 	var order []string
 	for _, item := range items {
-		if item.TurnID == currentTurnID || currentRoundID != "" && item.RoundID == currentRoundID || item.Category != "chat" {
+		if (currentTurnID != "" && item.TurnID == currentTurnID) || (currentRoundID != "" && item.RoundID == currentRoundID) || item.Category != "chat" {
 			continue
 		}
 		summary := strings.TrimSpace(item.Summary)
@@ -2127,7 +2157,7 @@ func recentContextExchanges(items []domain.ConversationItem, currentTurnID, curr
 		}
 		current, ok := exchanges[key]
 		if !ok {
-			current = &exchange{}
+			current = &recentContextExchangeCandidate{}
 			exchanges[key] = current
 			order = append(order, key)
 		}
@@ -2135,6 +2165,7 @@ func recentContextExchanges(items []domain.ConversationItem, currentTurnID, curr
 		case "user_message":
 			sender, role := recentContextSender(item)
 			current.users = append(current.users, recentContextUser{Sender: sender, Role: role, Time: FormatPromptTime(item.CreatedAt), Summary: summary})
+			current.lastUserTime = item.CreatedAt
 		case "agent_message":
 			if item.AgentID != "" && item.AgentID != "main" {
 				continue
@@ -2146,27 +2177,105 @@ func recentContextExchanges(items []domain.ConversationItem, currentTurnID, curr
 			current.replyTime = item.CreatedAt
 		}
 	}
-	var completed []*exchange
+	// Successful rounds keep their old contract: users plus a Main reply. A
+	// round without a reply is only kept when one of its Turns ended in a
+	// terminal failure, so the next Turn can still see the dropped instruction.
+	var kept []*recentContextExchangeCandidate
 	for _, key := range order {
 		item := exchanges[key]
-		if len(item.users) > 0 && item.reply != "" {
-			completed = append(completed, item)
+		if len(item.users) == 0 {
+			continue
+		}
+		if item.reply != "" {
+			kept = append(kept, item)
+			continue
+		}
+		if info, ok := abnormalRounds[key]; ok {
+			item.abnormal = &info
+			kept = append(kept, item)
 		}
 	}
+	// Order by the event that closes the round, then keep the last six across
+	// successful and abnormal rounds alike.
+	sort.SliceStable(kept, func(left, right int) bool {
+		return recentContextExchangeTime(kept[left]).Before(recentContextExchangeTime(kept[right]))
+	})
 	const exchangeLimit = 6
-	if len(completed) > exchangeLimit {
-		completed = completed[len(completed)-exchangeLimit:]
+	if len(kept) > exchangeLimit {
+		kept = kept[len(kept)-exchangeLimit:]
 	}
-	result := make([]recentContextExchange, 0, len(completed))
-	for index, item := range completed {
-		result = append(result, recentContextExchange{
+	result := make([]recentContextExchange, 0, len(kept))
+	for index, item := range kept {
+		entry := recentContextExchange{
 			Number: index + 1,
 			Users:  item.users,
 			Reply:  item.reply,
 			Time:   FormatPromptTime(item.replyTime),
-		})
+		}
+		if item.abnormal != nil {
+			entry.Incomplete = true
+			entry.Status = item.abnormal.Status
+			entry.Error = recentContextErrorText(item.abnormal.Error)
+		}
+		result = append(result, entry)
 	}
 	return result
+}
+
+// recentContextAbnormalRounds maps a round key to its terminal failure. Round
+// is the normal key; a Turn without a round falls back to its own ID so items
+// grouped by TurnID still resolve.
+func recentContextAbnormalRounds(turns []domain.Turn) map[string]recentContextAbnormal {
+	result := map[string]recentContextAbnormal{}
+	for _, turn := range turns {
+		if turn.Status != domain.TurnFailed && turn.Status != domain.TurnInterrupted {
+			continue
+		}
+		key := strings.TrimSpace(turn.RoundID)
+		if key == "" {
+			key = strings.TrimSpace(turn.ID)
+		}
+		if key == "" {
+			continue
+		}
+		info := result[key]
+		if turn.Status == domain.TurnFailed {
+			info.Status = string(domain.TurnFailed)
+			if text := strings.TrimSpace(turn.Error); text != "" {
+				info.Error = text
+			}
+		} else if info.Status != string(domain.TurnFailed) {
+			// No failed Turn in this round: keep the last terminal status, and
+			// only carry an error the Turn actually recorded.
+			info.Status = string(domain.TurnInterrupted)
+			info.Error = strings.TrimSpace(turn.Error)
+		}
+		result[key] = info
+	}
+	return result
+}
+
+func recentContextExchangeTime(item *recentContextExchangeCandidate) time.Time {
+	if !item.replyTime.IsZero() {
+		return item.replyTime
+	}
+	return item.lastUserTime
+}
+
+// recentContextErrorText folds a Turn error into one prompt line and caps it so
+// a verbose backend dump cannot crowd out the rest of recent-context.md. The
+// cap applies to the whole field, ellipsis included.
+func recentContextErrorText(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if value == "" {
+		return ""
+	}
+	const limit = 500
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit-3]) + "..."
 }
 
 func recoveryHandoffEvidenceFor(input BuildInput) *recoveryHandoffEvidence {

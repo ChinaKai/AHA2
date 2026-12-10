@@ -757,7 +757,7 @@ func TestRecoveryResourcesKeepCompletedExchangesAndExcludeUpdateNoise(t *testing
 		domain.ConversationItem{Category: "error", Kind: "agent_error", FromAgentID: "main", Summary: "failure-noise", RoundID: "round-6"},
 		domain.ConversationItem{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current request", RoundID: "round-current", TurnID: "turn-current"},
 	)
-	recent := recentContextExchanges(items, "turn-current", "round-current")
+	recent := recentContextExchanges(items, nil, "turn-current", "round-current")
 	if len(recent) != 6 || recent[0].Users[0].Summary != "request-1" || recent[0].Reply != "reply-1" ||
 		recent[5].Users[0].Summary != "request-6" || recent[5].Reply != "reply-6" ||
 		recent[0].Users[0].Sender != "张三" || recent[0].Users[0].Role != "participant" ||
@@ -1271,4 +1271,326 @@ func TestKnowledgeProtocolRendersHTTPFallback(t *testing.T) {
 			t.Fatal("Agent API resource is missing knowledge write and feedback endpoints")
 		})
 	}
+}
+
+func TestRecentContextKeepsFailedRoundWithoutReply(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 14, 46, 0, 0, time.FixedZone("CST", 8*3600))
+	items := []domain.ConversationItem{
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-ONLY-INSTRUCTION", RoundID: "round-a", TurnID: "turn-a", CreatedAt: base},
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "继续", RoundID: "round-current", TurnID: "turn-current", CreatedAt: base.Add(time.Minute)},
+	}
+	turns := []domain.Turn{
+		{ID: "turn-a", RoundID: "round-a", Status: domain.TurnFailed, Error: "You've hit your usage limit. Try again at 2026-12-11 09:00."},
+		{ID: "turn-current", RoundID: "round-current", Status: domain.TurnRunning},
+	}
+	recent := recentContextExchanges(items, turns, "turn-current", "round-current")
+	if len(recent) != 1 {
+		t.Fatalf("recent=%#v", recent)
+	}
+	if !recent[0].Incomplete || recent[0].Status != string(domain.TurnFailed) {
+		t.Fatalf("failed round was not marked incomplete: %#v", recent[0])
+	}
+	if !strings.Contains(recent[0].Error, "usage limit") || !strings.Contains(recent[0].Error, "2026-12-11 09:00") {
+		t.Fatalf("failed error lost useful detail: %q", recent[0].Error)
+	}
+	if recent[0].Users[0].Summary != "A-ONLY-INSTRUCTION" || recent[0].Reply != "" {
+		t.Fatalf("failed round users=%#v reply=%q", recent[0].Users, recent[0].Reply)
+	}
+}
+
+func TestRecentContextKeepsInterruptedRoundWithoutReply(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 14, 50, 0, 0, time.FixedZone("CST", 8*3600))
+	items := []domain.ConversationItem{
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "interrupted instruction", RoundID: "round-a", CreatedAt: base},
+	}
+	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnInterrupted}}
+	recent := recentContextExchanges(items, turns, "", "")
+	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnInterrupted) {
+		t.Fatalf("recent=%#v", recent)
+	}
+	if recent[0].Error != "" {
+		t.Fatalf("interrupted round invented an error: %q", recent[0].Error)
+	}
+}
+
+func TestRecentContextSkipsRunningRoundWithoutReply(t *testing.T) {
+	t.Parallel()
+	items := []domain.ConversationItem{
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "still running", RoundID: "round-a", CreatedAt: time.Now()},
+	}
+	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnRunning}}
+	if recent := recentContextExchanges(items, turns, "", ""); len(recent) != 0 {
+		t.Fatalf("running round leaked into recent context: %#v", recent)
+	}
+	if recent := recentContextExchanges(items, []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnQueued}}, "", ""); len(recent) != 0 {
+		t.Fatalf("queued round leaked into recent context: %#v", recent)
+	}
+}
+
+func TestRecentContextFailedRoundWithReplyStaysSuccessful(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 15, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	items := []domain.ConversationItem{
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "do the work", RoundID: "round-a", CreatedAt: base},
+		{Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main", Summary: "done after fallback", RoundID: "round-a", CreatedAt: base.Add(time.Minute)},
+	}
+	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnFailed, Error: "first backend failed"}}
+	recent := recentContextExchanges(items, turns, "", "")
+	if len(recent) != 1 || recent[0].Incomplete || recent[0].Status != "" || recent[0].Error != "" {
+		t.Fatalf("round with a Main reply was marked abnormal: %#v", recent)
+	}
+	if recent[0].Reply != "done after fallback" || len(recent[0].Users) != 1 {
+		t.Fatalf("successful round layout changed: %#v", recent[0])
+	}
+}
+
+func TestRecentContextIgnoresCurrentRoundAndNonChatMessages(t *testing.T) {
+	t.Parallel()
+	items := []domain.ConversationItem{
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current round", RoundID: "round-current", CreatedAt: time.Now()},
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current turn", TurnID: "turn-current", RoundID: "round-old", CreatedAt: time.Now()},
+		{Category: "update", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "progress noise", RoundID: "round-noise", CreatedAt: time.Now()},
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "round without terminal failure", RoundID: "round-chat", CreatedAt: time.Now()},
+	}
+	turns := []domain.Turn{
+		{ID: "turn-current", RoundID: "round-current", Status: domain.TurnFailed, Error: "current failure"},
+		{ID: "turn-old", RoundID: "round-old", Status: domain.TurnFailed, Error: "old failure"},
+		{ID: "turn-noise", RoundID: "round-noise", Status: domain.TurnFailed, Error: "noise failure"},
+	}
+	// items[0] is excluded by the current round, items[1] by the current Turn,
+	// items[2] by category, and items[3] belongs to a round without a terminal
+	// failure, so nothing should survive.
+	recent := recentContextExchanges(items, turns, "turn-current", "round-current")
+	if len(recent) != 0 {
+		t.Fatalf("current or non-chat items leaked into recent context: %#v", recent)
+	}
+}
+
+func TestRecentContextLastSixIncludesAbnormalRound(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	var items []domain.ConversationItem
+	var turns []domain.Turn
+	for index := 0; index < 7; index++ {
+		round := fmt.Sprintf("round-%d", index)
+		at := base.Add(time.Duration(index) * time.Minute)
+		items = append(items, domain.ConversationItem{
+			Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner",
+			Summary: fmt.Sprintf("request-%d", index), RoundID: round, CreatedAt: at,
+		})
+		if index == 2 {
+			turns = append(turns, domain.Turn{ID: "turn-2", RoundID: round, Status: domain.TurnFailed, Error: "quota exhausted"})
+			continue
+		}
+		items = append(items, domain.ConversationItem{
+			Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main",
+			Summary: fmt.Sprintf("reply-%d", index), RoundID: round, CreatedAt: at.Add(30 * time.Second),
+		})
+	}
+	recent := recentContextExchanges(items, turns, "", "")
+	if len(recent) != 6 {
+		t.Fatalf("expected six entries, got %#v", recent)
+	}
+	if recent[0].Users[0].Summary != "request-1" {
+		t.Fatalf("oldest entry was not trimmed: %#v", recent)
+	}
+	if !recent[1].Incomplete || recent[1].Status != string(domain.TurnFailed) {
+		t.Fatalf("abnormal round did not participate in truncation: %#v", recent)
+	}
+	if recent[5].Users[0].Summary != "request-6" || recent[5].Reply != "reply-6" {
+		t.Fatalf("newest successful round changed: %#v", recent[5])
+	}
+}
+
+func TestRecentContextErrorTextFoldsAndTruncates(t *testing.T) {
+	t.Parallel()
+	if got := recentContextErrorText(""); got != "" {
+		t.Fatalf("empty error became %q", got)
+	}
+	if got := recentContextErrorText("line one\r\nline two\nline three"); got != "line one line two line three" {
+		t.Fatalf("multi-line error was not folded: %q", got)
+	}
+	long := strings.Repeat("x", 900)
+	if got := recentContextErrorText(long); len(got) > 500 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("long error was not capped: len=%d suffix=%q", len(got), got[len(got)-5:])
+	}
+
+	base := time.Date(2026, 12, 10, 16, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	items := []domain.ConversationItem{
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "retry", RoundID: "round-a", CreatedAt: base},
+	}
+	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnFailed, Error: "first line\nsecond line"}}
+	recent := recentContextExchanges(items, turns, "", "")
+	if len(recent) != 1 || strings.ContainsAny(recent[0].Error, "\r\n") {
+		t.Fatalf("exchange error kept newlines: %#v", recent)
+	}
+	empty := []domain.ConversationItem{
+		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "no error", RoundID: "round-b", CreatedAt: base},
+	}
+	emptyTurns := []domain.Turn{{ID: "turn-b", RoundID: "round-b", Status: domain.TurnFailed}}
+	recent = recentContextExchanges(empty, emptyTurns, "", "")
+	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnFailed) || recent[0].Error != "" {
+		t.Fatalf("failed round without an error was mishandled: %#v", recent)
+	}
+}
+
+func TestRecentContextTemplatesRenderIncompleteAndSuccessfulRounds(t *testing.T) {
+	t.Parallel()
+	data := templateData{RecentExchanges: []recentContextExchange{
+		{
+			Number:     1,
+			Users:      []recentContextUser{{Sender: "owner", Time: "2026-12-10 14:46:00 +08:00", Summary: "lost instruction"}},
+			Incomplete: true, Status: string(domain.TurnFailed), Error: "usage limit reached",
+		},
+		{
+			Number: 2,
+			Users:  []recentContextUser{{Sender: "owner", Time: "2026-12-10 14:48:00 +08:00", Summary: "continue"}},
+			Reply:  "recovered work", Time: "2026-12-10 14:49:00 +08:00",
+		},
+	}}
+	for _, test := range []struct {
+		language      string
+		incomplete    string
+		heading       string
+		successPrefix string
+	}{
+		{domain.LanguageSimplified, "本轮未完成（failed）：usage limit reached", "## 第 2 轮", "- Main Agent（2026-12-10 14:49:00 +08:00）：recovered work"},
+		{domain.LanguageEnglish, "Turn did not complete (failed): usage limit reached", "## Exchange 2", "- Main Agent (2026-12-10 14:49:00 +08:00): recovered work"},
+	} {
+		content := builtinBody("context.recent-context", test.language)
+		rendered, err := renderTemplate("context.recent-context", content, data)
+		if err != nil {
+			t.Fatalf("%s template render failed: %v", test.language, err)
+		}
+		for _, expected := range []string{test.incomplete, test.heading, test.successPrefix, "lost instruction"} {
+			if !strings.Contains(rendered, expected) {
+				t.Fatalf("%s template missing %q:\n%s", test.language, expected, rendered)
+			}
+		}
+	}
+}
+
+func TestBuildRecentContextKeepsFailedRoundInstruction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	engine := NewEngine(database)
+	base := time.Date(2026, 12, 10, 14, 46, 0, 0, time.FixedZone("CST", 8*3600))
+	current := domain.Turn{
+		ID: "turn-current", AgentID: "main", Sequence: 2, Status: domain.TurnPreparing,
+		RoundID: "round-current", InputMessageID: "message-current",
+	}
+	failed := domain.Turn{
+		ID: "turn-failed", AgentID: "main", Sequence: 1, Status: domain.TurnFailed,
+		RoundID: "round-a", InputMessageID: "message-a",
+		Error: "You've hit your usage limit. Try again at 2026-12-11 09:00.",
+	}
+	input := BuildInput{
+		Project:   domain.Project{Name: "Project"},
+		Workspace: domain.Workspace{Name: "Workspace", RootPath: t.TempDir(), Transport: "native"},
+		Task: domain.Task{
+			ID: "task-931-shape", Code: "task-931", Title: "Quota failure", CurrentGoal: "continue",
+			CollaborationMode: "single", MaxAgents: 1,
+		},
+		Agent:                domain.TaskAgent{AgentID: "main", Role: "main"},
+		Snapshot:             domain.RuntimeConfigSnapshot{Backend: "codex"},
+		UserMessage:          "继续",
+		AgentAPIURL:          "http://127.0.0.1:8766",
+		CurrentTurnID:        current.ID,
+		CurrentRoundID:       current.RoundID,
+		Language:             domain.LanguageSimplified,
+		IncludeRecentContext: true,
+		Conversation: []domain.ConversationItem{
+			{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-ONLY-INSTRUCTION", RoundID: "round-a", TurnID: failed.ID, CreatedAt: base},
+			{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "CURRENT-ONLY-MESSAGE", RoundID: current.RoundID, TurnID: current.ID, CreatedAt: base.Add(time.Minute)},
+		},
+		Turns: []domain.Turn{failed, current},
+	}
+	result, err := engine.Build(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recent *ContextResource
+	for index := range result.ContextManifest {
+		if result.ContextManifest[index].ID == "recent-context" {
+			recent = &result.ContextManifest[index]
+			break
+		}
+	}
+	if recent == nil {
+		t.Fatalf("recent-context.md was not assembled: %#v", result.ContextManifest)
+	}
+	for _, expected := range []string{"A-ONLY-INSTRUCTION", "本轮未完成（failed）", "usage limit", "2026-12-11 09:00"} {
+		if !strings.Contains(recent.Content, expected) {
+			t.Fatalf("recent-context missing %q:\n%s", expected, recent.Content)
+		}
+	}
+	if strings.Contains(recent.Content, "CURRENT-ONLY-MESSAGE") {
+		t.Fatalf("current round leaked into recent-context:\n%s", recent.Content)
+	}
+}
+
+func TestBuildRecentContextHonorsTemplateOverride(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	engine := NewEngine(database)
+	templates, err := engine.Templates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range templates {
+		if item.ID == "context.recent-context" {
+			override := "CUSTOM RECENT{{range .RecentExchanges}}\n{{range .Users}}{{.Summary}}{{end}}{{end}}"
+			if err := engine.UpdateTemplate(ctx, item.ID, override, time.Now().UTC()); err != nil {
+				t.Fatalf("recent-context template override was rejected: %v", err)
+			}
+			break
+		}
+	}
+	input := BuildInput{
+		Project:   domain.Project{Name: "Project"},
+		Workspace: domain.Workspace{Name: "Workspace", RootPath: t.TempDir(), Transport: "native"},
+		Task: domain.Task{
+			ID: "task-override", Code: "task-001", Title: "Override", CurrentGoal: "continue",
+			CollaborationMode: "single", MaxAgents: 1,
+		},
+		Agent:                domain.TaskAgent{AgentID: "main", Role: "main"},
+		Snapshot:             domain.RuntimeConfigSnapshot{Backend: "stub"},
+		UserMessage:          "continue",
+		CurrentTurnID:        "turn-current",
+		CurrentRoundID:       "round-current",
+		IncludeRecentContext: true,
+		Conversation: []domain.ConversationItem{
+			{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "override instruction", RoundID: "round-a", CreatedAt: time.Now()},
+		},
+		Turns: []domain.Turn{
+			{ID: "turn-a", RoundID: "round-a", Status: domain.TurnFailed, Error: "quota"},
+			{ID: "turn-current", RoundID: "round-current", Status: domain.TurnRunning},
+		},
+	}
+	result, err := engine.Build(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range result.ContextManifest {
+		if resource.ID != "recent-context" {
+			continue
+		}
+		if !strings.Contains(resource.Content, "CUSTOM RECENT") || !strings.Contains(resource.Content, "override instruction") {
+			t.Fatalf("recent-context override was not applied: %q", resource.Content)
+		}
+		return
+	}
+	t.Fatalf("recent-context was not assembled under a template override: %#v", result.ContextManifest)
 }
