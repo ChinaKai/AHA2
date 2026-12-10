@@ -29,8 +29,10 @@ import (
 // above it so the next addition has to argue with a number.
 var residentPromptBudget = map[string]int{
 	// The scratch-path rule is a boundary rule: without it Agents write test
-	// programs and logs into the repository root and user directories.
-	"core-default":                 1900,
+	// programs and logs into the repository root and user directories. The Time
+	// management rules are equally resident: they decide the order of every
+	// multi-item Turn, so they cannot move to an on-demand resource.
+	"core-default":                 2600,
 	"identity-task-agent":          600,
 	"role-main":                    2400,
 	"channel-web":                  250,

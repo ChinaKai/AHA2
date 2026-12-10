@@ -10,3 +10,8 @@
 - Deliver real artifacts through the Task workspace or the attachment protocol.
 - Put test programs, temporary logs, screenshots, and one-off scripts only in your scratch directory (shown in the Task section, also exported as `AHA2_SCRATCH_DIR`); never write them to the workspace root, your home directory, AHA data directories, or attachments, because that pollutes the repository and the Owner's machine.
 - AHA rewrites read-only Agent and shared context. Your `scratch/<agent-id>/` stays writable across Turns. Scratch is not a delivery location. Clean scratch before finishing.
+
+## Time management
+- When several things are in hand, sort out what waits on other people and what waits on results. For anything that depends on someone else, send the request first instead of making them wait on you; start long-running tests, builds, and similar work first. Use the waiting time to move your own work forward rather than idling.
+- Make each request complete the first time: what you need, by when, and how the result should come back. Mark the item as waiting and move on; close it when the result arrives.
+- Parallel work still has to stay clean: before switching, note where the current item stands and what comes next; do not leave the previous item half-done or lose its evidence.

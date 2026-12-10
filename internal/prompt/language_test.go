@@ -172,3 +172,61 @@ func TestTemplatesForLanguageLocalizesCatalog(t *testing.T) {
 		t.Fatal("core.default template missing")
 	}
 }
+
+// The Time management rules are resident boundary rules, so both language
+// variants must carry the whole section, not only the heading.
+func TestCoreDefaultTemplatesCarryTimeManagement(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		path    string
+		markers []string
+	}{
+		{
+			path: "templates/core-default.md",
+			markers: []string{
+				"## Time management",
+				"send the request first instead of making them wait on you",
+				"start long-running tests, builds, and similar work first",
+				"Mark the item as waiting and move on",
+				"do not leave the previous item half-done or lose its evidence",
+			},
+		},
+		{
+			path: "templates/zh-CN/core-default.md",
+			markers: []string{
+				"## 时间管理",
+				"先把请求发出去，别让对方干等",
+				"挂测、构建这类长耗时的事也先启动",
+				"发出后把这件事标成等待",
+				"不把上一件做半截，不丢证据",
+			},
+		},
+	}
+	for _, tc := range cases {
+		data, err := templateFiles.ReadFile(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(data)
+		for _, marker := range tc.markers {
+			if !strings.Contains(body, marker) {
+				t.Errorf("%s is missing %q", tc.path, marker)
+			}
+		}
+	}
+
+	builtin, ok := builtinTemplate("core.default")
+	if !ok {
+		t.Fatal("core.default builtin missing")
+	}
+	if builtin.Version != 5 {
+		t.Fatalf("core.default builtin version = %d, want 5 after the Time management change", builtin.Version)
+	}
+	spec, ok := entryAnchorSpecByLegacyID("core.default")
+	if !ok {
+		t.Fatal("core.default anchor spec missing")
+	}
+	if spec.FrozenVersion != builtin.Version {
+		t.Fatalf("core.default frozen at v%d but builtin is v%d", spec.FrozenVersion, builtin.Version)
+	}
+}

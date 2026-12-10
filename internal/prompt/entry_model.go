@@ -92,7 +92,7 @@ type entryAnchorSpec struct {
 // Agent reads. Resident templates carry their own "## " section headings: the
 // template Name is an admin label, not prompt text.
 var phaseThreeAnchorSpecs = []entryAnchorSpec{
-	{EntryID: EntryCore, Key: "main", LegacyID: "core.default", Kind: anchorKindResident, FrozenVersion: 4, Order: 2, Condition: "always"},
+	{EntryID: EntryCore, Key: "main", LegacyID: "core.default", Kind: anchorKindResident, FrozenVersion: 5, Order: 2, Condition: "always"},
 	{EntryID: EntryCore, Key: "identity-task", LegacyID: "identity.task-agent", Kind: anchorKindResident, FrozenVersion: 2, Order: 0, Condition: "identity:task-agent"},
 	{EntryID: EntryCore, Key: "identity-channel-assistant", LegacyID: "identity.channel-assistant", Kind: anchorKindResident, FrozenVersion: 2, Order: 0, Condition: "identity:channel-assistant"},
 	{EntryID: EntryCore, Key: "identity-channel-digital-human", LegacyID: "identity.channel-digital-human", Kind: anchorKindResident, FrozenVersion: 3, Order: 0, Condition: "identity:channel-digital-human"},

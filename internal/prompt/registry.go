@@ -383,7 +383,7 @@ func NewEngine(repository Repository) *Engine {
 }
 
 var builtinTemplates = []domain.PromptTemplate{
-	{ID: "core.default", Name: "AHA Core", Layer: "core", Description: "所有 Agent 共用的安全、Workspace 与 AHA 编排边界", Editable: true, Required: true, Version: 4},
+	{ID: "core.default", Name: "AHA Core", Layer: "core", Description: "所有 Agent 共用的安全、Workspace 与 AHA 编排边界", Editable: true, Required: true, Version: 5},
 	{ID: "role.main", Name: "Main Agent", Layer: "role", Description: "Main 的规划、整合和最终交付职责", Editable: true, Required: true, Version: 9},
 	{ID: "role.sub", Name: "Sub Agent", Layer: "role", Description: "Sub 的聚焦执行和隔离职责", Editable: true, Required: true, Version: 2},
 	{ID: "identity.task-agent", Name: "Task Agent Identity", Layer: "identity", Description: "代码与项目任务场景身份", Editable: true, Required: false, Version: 2},
@@ -434,6 +434,17 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"b761495ae018cbca2a875655fce189d2d92e062fa742e4ec8c47d635b09ea542": true,
 		"a0bb0f79c613c3cebe465d927f1f213ac00662b63270b2442ffef065c6a00cea": true,
 		"2a18b808af82a9c02a189ce6bfbaacd823adcefe09874fbf0718323dbf2d775e": true,
+		// The v4 builtins before the Time management rules were added. v4 shipped
+		// two contents: the initial pet-avatar revision and the scratch-boundary
+		// revision (en, zh-CN; LF and CRLF).
+		"ed35957bd86ff7e968035f5e702ea0ea1133e92cee1d1f6caccc3800dad7f0e2": true,
+		"c92197cdca53ba3f7a340315008dc6b2ab4d817453eb48eb47db765542fd82ef": true,
+		"4cc152fc80fcf879dd037cad8d75017e4bd1f0e6a026acbd3f36b3e0311c3fa2": true,
+		"0a2f8d8af290b3ccf07102874d74e92069c7dfd9828e781639468249249f71d3": true,
+		"be286628e2958c79e9364d1527bb0c30b09bca01da4f13c6ab19ac79324cf855": true,
+		"b8eae8ab00cb75b147dd23799bea599bbe1166020b1af44765717a566403a61e": true,
+		"6b4429fb2acfe427c1c406a3951533a1688c2cef242c0c183bf701ee82724a63": true,
+		"4034c25f53fef2eb4c8055fba425eae768caec0b5028a664f05ed4227bb4e772": true,
 	},
 	"role.main": {
 		"497fffe9552e6978f283985916e9563ec59b8a3a080f2759ef5da56731a489a0": true,
