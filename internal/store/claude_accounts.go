@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -120,6 +121,9 @@ func scanClaudeAccount(scanner interface{ Scan(...any) error }) (domain.ClaudeAc
 	var used, created, updated, usageJSON string
 	err := scanner.Scan(&item.ID, &item.Label, &item.Email, &item.OrgName, &item.SubscriptionType, &item.Status, &item.CredentialRef, &item.CredentialConfigured,
 		&item.DeletionPending, &used, &created, &updated, &usageJSON, &item.UsageUpdatedAt, &item.UsageError)
+	if item.Status == domain.ClaudeAccountDeleted {
+		item.Email = strings.TrimPrefix(item.Email, item.ID+":")
+	}
 	item.LastUsedAt, item.CreatedAt, item.UpdatedAt = parseTime(used), parseTime(created), parseTime(updated)
 	if usageJSON != "" {
 		var usage *domain.ClaudeAccountUsage
@@ -135,11 +139,20 @@ func (s *Store) ClaudeAccount(ctx context.Context, id string) (domain.ClaudeAcco
 }
 
 func (s *Store) ClaudeAccountByEmail(ctx context.Context, email string) (domain.ClaudeAccount, error) {
-	return scanClaudeAccount(s.db.QueryRowContext(ctx, `SELECT `+claudeAccountColumns+` FROM claude_accounts WHERE email=?`, email))
+	return scanClaudeAccount(s.db.QueryRowContext(ctx, `SELECT `+claudeAccountColumns+` FROM claude_accounts WHERE email=? AND status<>'deleted'`, email))
 }
 
 func (s *Store) ListClaudeAccounts(ctx context.Context) ([]domain.ClaudeAccount, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+claudeAccountColumns+` FROM claude_accounts ORDER BY last_used_at DESC,label,id`)
+	return s.listClaudeAccounts(ctx, false)
+}
+
+func (s *Store) ListClaudeAccountsForReconcile(ctx context.Context) ([]domain.ClaudeAccount, error) {
+	return s.listClaudeAccounts(ctx, true)
+}
+
+func (s *Store) listClaudeAccounts(ctx context.Context, includePending bool) ([]domain.ClaudeAccount, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+claudeAccountColumns+` FROM claude_accounts
+		WHERE status<>'deleted' AND (deletion_pending=0 OR ?) ORDER BY last_used_at DESC,label,id`, includePending)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +178,7 @@ func (s *Store) InsertClaudeAccount(ctx context.Context, item domain.ClaudeAccou
 func (s *Store) ReplaceClaudeAccountCredential(ctx context.Context, item domain.ClaudeAccount) error {
 	result, err := s.db.ExecContext(ctx, `
   UPDATE claude_accounts SET credential_ref=?,credential_configured=1,org_name=?,subscription_type=?,status=?,updated_at=?
-  WHERE id=? AND deletion_pending=0`, item.CredentialRef, item.OrgName, item.SubscriptionType, item.Status, timeString(item.UpdatedAt), item.ID)
+  WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, item.CredentialRef, item.OrgName, item.SubscriptionType, item.Status, timeString(item.UpdatedAt), item.ID)
 	return requireClaudeAccountUpdate(result, err)
 }
 
@@ -184,12 +197,12 @@ func (s *Store) UpdateClaudeAccountUsage(ctx context.Context, id string, usage *
 		usage_json=COALESCE(NULLIF(?,''),usage_json), usage_updated_at=COALESCE(NULLIF(?,''),usage_updated_at), usage_error=?,
 		updated_at=CASE WHEN ?<>'' AND status<>? THEN ? ELSE updated_at END,
 		status=COALESCE(NULLIF(?,''),status)
-		WHERE id=? AND deletion_pending=0`, usageJSON, usageUpdatedAt, usageError, status, status, timeString(now), status, id)
+		WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, usageJSON, usageUpdatedAt, usageError, status, status, timeString(now), status, id)
 	return requireClaudeAccountUpdate(result, err)
 }
 
 func (s *Store) RenameClaudeAccount(ctx context.Context, id, label string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET label=?,updated_at=? WHERE id=? AND deletion_pending=0`, label, timeString(time.Now().UTC()), id)
+	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET label=?,updated_at=? WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, label, timeString(time.Now().UTC()), id)
 	return requireClaudeAccountUpdate(result, err)
 }
 
@@ -206,7 +219,7 @@ func requireClaudeAccountUpdate(result sql.Result, err error) error {
 
 func (s *Store) TouchClaudeAccount(ctx context.Context, id string, used time.Time) error {
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE claude_accounts SET last_used_at=?,updated_at=? WHERE id=? AND deletion_pending=0`,
+		UPDATE claude_accounts SET last_used_at=?,updated_at=? WHERE id=? AND deletion_pending=0 AND status<>'deleted'`,
 		timeString(used), timeString(used), id)
 	if err != nil {
 		return err
@@ -217,30 +230,19 @@ func (s *Store) TouchClaudeAccount(ctx context.Context, id string, used time.Tim
 	return nil
 }
 
-var ErrClaudeAccountInUse = errors.New("claude account is referenced by a Task, agent, Turn, or session")
-
-// Guard the same references tracked by CodexAccountInUse. Mark the row before
-// touching the secret so a failed or interrupted deletion can be retried.
+// Mark the row before touching the secret so an interrupted deletion can be retried.
 func (s *Store) MarkClaudeAccountForDeletion(ctx context.Context, id string) (domain.ClaudeAccount, error) {
-	item, err := scanClaudeAccount(s.db.QueryRowContext(ctx, `
-		UPDATE claude_accounts SET deletion_pending=1 WHERE id=? AND NOT EXISTS(
-			SELECT 1 FROM runtime_config_snapshots snapshot
-			WHERE snapshot.claude_account_id=claude_accounts.id AND (
-				EXISTS(SELECT 1 FROM tasks WHERE runtime_config_snapshot_id=snapshot.id) OR
-				EXISTS(SELECT 1 FROM task_agents WHERE runtime_config_snapshot_id=snapshot.id) OR
-				EXISTS(SELECT 1 FROM turns WHERE runtime_config_snapshot_id=snapshot.id)
-			)
-		) AND NOT EXISTS(SELECT 1 FROM backend_sessions WHERE claude_account_id=claude_accounts.id)
+	return scanClaudeAccount(s.db.QueryRowContext(ctx, `
+		UPDATE claude_accounts SET deletion_pending=CASE WHEN status='deleted' THEN 0 ELSE 1 END WHERE id=?
 		RETURNING `+claudeAccountColumns, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		if _, lookupErr := s.ClaudeAccount(ctx, id); lookupErr == nil {
-			return item, ErrClaudeAccountInUse
-		}
-	}
-	return item, err
 }
 
 func (s *Store) FinishClaudeAccountDeletion(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM claude_accounts WHERE id=? AND deletion_pending=1`, id)
+	// Release the existing unique email for a new login. The ID prefix is
+	// outside the syntax of saved login emails and lets reads recover the original.
+	_, err := s.db.ExecContext(ctx, `UPDATE claude_accounts
+		SET status='deleted',deletion_pending=0,credential_configured=0,updated_at=?,
+			email=CASE WHEN email='' THEN '' ELSE id || ':' || email END
+		WHERE id=? AND deletion_pending=1 AND status<>'deleted'`, timeString(time.Now().UTC()), id)
 	return err
 }

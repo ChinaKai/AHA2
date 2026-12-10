@@ -431,6 +431,8 @@ type AgyAccount struct {
 	LastUsedAt           time.Time `json:"last_used_at,omitzero"`
 }
 
+const ClaudeAccountDeleted = "deleted"
+
 type ClaudeAccount struct {
 	ID                   string              `json:"id"`
 	Label                string              `json:"label"`

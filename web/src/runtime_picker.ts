@@ -85,7 +85,7 @@ function runtimeAccountOptions(source: string, accounts: CodexAccount[], agyAcco
       label: accountName(account),
       available: Boolean(account.credential_configured && (!account.status || account.status === "ready")),
     }))
-    : (source === "agy_native" ? agyAccounts : claudeAccounts).map(account => ({
+    : (source === "agy_native" ? agyAccounts : claudeAccounts.filter(account => account.status !== "deleted")).map(account => ({
       id: account.id,
       label: account.email && account.label !== account.email ? `${account.label} · ${account.email}` : account.label || account.id,
       available: account.credential_configured && (!("status" in account) || account.status === "ready"),

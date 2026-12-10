@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
-	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -368,7 +367,7 @@ func TestClaudeUsageRefreshDoesNotWaitForAccount(t *testing.T) {
 		t.Helper()
 		short, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 		defer cancel()
-		if _, err := m.Refresh(short, account.ID); !errors.Is(err, store.ErrClaudeAccountInUse) {
+		if _, err := m.Refresh(short, account.ID); !errors.Is(err, ErrInUse) {
 			t.Fatalf("busy refresh should return without waiting for the lock: %v", err)
 		}
 	}

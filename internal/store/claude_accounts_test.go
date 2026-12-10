@@ -1,6 +1,8 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -8,6 +10,57 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
+
+func TestClaudeAccountSoftDeletionPreservesEmailAndReleasesIt(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "aha.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	original := domain.ClaudeAccount{
+		ID: "claude-old", Email: "Owner@example.test", Label: "Old account", Status: "ready",
+		CredentialRef: "claude-account/claude-old/test", CredentialConfigured: true,
+	}
+	if err := db.InsertClaudeAccount(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := db.MarkClaudeAccountForDeletion(ctx, original.ID); err != nil || !pending.DeletionPending {
+		t.Fatalf("mark for deletion: %v", err)
+	}
+	if items, err := db.ListClaudeAccounts(ctx); err != nil || len(items) != 0 {
+		t.Fatalf("pending deletion appeared in the list: %d (%v)", len(items), err)
+	}
+	if err := db.FinishClaudeAccountDeletion(ctx, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	db, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ClaudeAccountByEmail(ctx, original.Email); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("deleted account appeared in the email lookup: %v", err)
+	}
+	replacement := original
+	replacement.ID, replacement.CredentialRef, replacement.Email = "claude-new", "claude-account/claude-new/test", "owner@example.test"
+	if err := db.InsertClaudeAccount(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if item, err := db.ClaudeAccountByEmail(ctx, original.Email); err != nil || item.ID != replacement.ID {
+		t.Fatalf("case-insensitive lookup did not find the replacement: %v", err)
+	}
+	if err := db.ReplaceClaudeAccountCredential(ctx, original); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("credential replacement accepted a deleted account: %v", err)
+	}
+	deleted, err := db.ClaudeAccount(ctx, original.ID)
+	if err != nil || deleted.Status != domain.ClaudeAccountDeleted || deleted.CredentialConfigured || deleted.DeletionPending ||
+		deleted.Email != original.Email || deleted.Label != original.Label {
+		t.Fatalf("deleted row lost history or remained usable: %v", err)
+	}
+}
 
 func TestClaudeAccountUsageUpgradeAndPersistence(t *testing.T) {
 	ctx := t.Context()

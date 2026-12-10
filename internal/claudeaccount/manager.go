@@ -17,6 +17,7 @@ import (
 
 var (
 	ErrUnavailable  = errors.New("selected Claude account is unavailable")
+	ErrInUse        = errors.New("Claude account is running a Turn or refreshing usage")
 	ErrStorage      = errors.New("could not update Claude account storage")
 	ErrInvalidLabel = errors.New("Claude account label must contain 1 to 120 characters")
 )
@@ -101,7 +102,7 @@ func (m *Manager) lockAccount(ctx context.Context, id string, wait bool) (func()
 		case lock.slot <- struct{}{}:
 		default:
 			release()
-			return nil, store.ErrClaudeAccountInUse
+			return nil, ErrInUse
 		}
 	}
 	unlock := func() { <-lock.slot; release() }
@@ -119,9 +120,6 @@ func (m *Manager) List(ctx context.Context) ([]domain.ClaudeAccount, error) {
 	}
 	result := make([]domain.ClaudeAccount, 0, len(items))
 	for _, item := range items {
-		if item.DeletionPending {
-			continue
-		}
 		_, item.CredentialConfigured = m.secrets.ClaudeCredential(item.CredentialRef)
 		if !item.CredentialConfigured {
 			item.Status = "unavailable"
@@ -133,7 +131,7 @@ func (m *Manager) List(ctx context.Context) ([]domain.ClaudeAccount, error) {
 
 func (m *Manager) credential(ctx context.Context, id string) (domain.ClaudeAccount, string, error) {
 	item, err := m.store.ClaudeAccount(ctx, id)
-	if err != nil || item.DeletionPending || !item.CredentialConfigured {
+	if err != nil || item.DeletionPending || item.Status == domain.ClaudeAccountDeleted || !item.CredentialConfigured {
 		return domain.ClaudeAccount{}, "", ErrUnavailable
 	}
 	raw, ok := m.secrets.ClaudeCredential(item.CredentialRef)
@@ -171,17 +169,22 @@ func (m *Manager) Rename(ctx context.Context, id, label string) (domain.ClaudeAc
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {
-	unlock, err := m.lockAccount(ctx, id, false)
+	// Let an in-flight Turn or quota query finish syncing its credentials
+	// before removing them from storage.
+	unlock, err := m.LockAccount(ctx, id)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	item, err := m.store.MarkClaudeAccountForDeletion(ctx, id)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, store.ErrClaudeAccountInUse) {
+		if errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		return ErrStorage
+	}
+	if item.Status == domain.ClaudeAccountDeleted {
+		return nil
 	}
 	return m.finishDeletion(ctx, item)
 }
@@ -197,7 +200,15 @@ func (m *Manager) finishDeletion(ctx context.Context, item domain.ClaudeAccount)
 }
 
 func (m *Manager) Reconcile(ctx context.Context) error {
-	items, err := m.store.ListClaudeAccounts(ctx)
+	// An import writes its secret before the account row. Wait for that write
+	// to settle before looking for orphaned credentials.
+	select {
+	case m.importGate <- struct{}{}:
+		defer func() { <-m.importGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	items, err := m.store.ListClaudeAccountsForReconcile(ctx)
 	if err != nil {
 		return ErrStorage
 	}
@@ -205,7 +216,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	var reconcileErr error
 	for _, item := range items {
 		refs[item.CredentialRef] = true
-		if item.DeletionPending && m.finishDeletion(ctx, item) != nil {
+		if item.DeletionPending && m.Delete(ctx, item.ID) != nil {
 			reconcileErr = ErrStorage
 		}
 	}

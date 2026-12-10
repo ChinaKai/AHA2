@@ -297,7 +297,7 @@ export function renderAgentTurnCard(
 }
 
 function agentSummary(agent: TaskAgent): string {
-  const runtime = [agent.backend, agent.model_name || agent.model_id].filter(Boolean).join(" · ");
+  const runtime = [agent.backend, agent.model_name || agent.model_id, agent.claude_account_name].filter(Boolean).join(" · ");
   return runtime || (agent.inherit_main ? "继承 Main 配置" : "等待配置");
 }
 

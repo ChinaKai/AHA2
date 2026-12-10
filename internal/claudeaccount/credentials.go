@@ -302,8 +302,11 @@ func (m *Manager) saveCredential(ctx context.Context, status authStatus, raw, la
 		if err != nil || item.DeletionPending {
 			return domain.ClaudeAccount{}, ErrUnavailable
 		}
+		// Deletion may have completed while the import waited for the lock.
+		wasExisting = item.Status != domain.ClaudeAccountDeleted
 		existing = item
-	} else {
+	}
+	if !wasExisting {
 		if label == "" {
 			label = status.Email
 		}

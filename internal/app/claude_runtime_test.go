@@ -13,7 +13,6 @@ import (
 	"github.com/ChinaKai/AHA2/internal/claudeaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
-	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const claudeRuntimeCredential = `{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh","expiresAt":4102444800000}}`
@@ -94,9 +93,6 @@ func TestClaudeManagedTurnResumeSwitchAndCleanup(t *testing.T) {
 			t.Fatalf("conflicting %s reached executor", name)
 		}
 	}
-	if err := manager.Delete(ctx, account.ID); !errors.Is(err, store.ErrClaudeAccountInUse) {
-		t.Fatalf("running account delete: %v", err)
-	}
 	file := filepath.Join(profile, ".credentials.json")
 	rotated := strings.ReplaceAll(claudeRuntimeCredential, "fixture-refresh", "fixture-refresh-next")
 	if err := os.WriteFile(file, []byte(rotated), 0600); err != nil {
@@ -152,6 +148,73 @@ func TestClaudeAccountSelectionRejectsInvalidModeAndSource(t *testing.T) {
 	}
 	if err := validateRuntimeAccountSelection("claude_native", "managed", "", "", "claude-1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClaudeSoftDeleteKeepsTaskTurnAndSessionHistory(t *testing.T) {
+	ctx := t.Context()
+	finished := make(chan struct{})
+	close(finished)
+	executor := agyTurnExecutor{started: make(chan ExecutionRequest, 1), proceed: map[string]chan struct{}{"History": finished}}
+	fixture := newAgyTurnFixture(t, executor)
+	service, database := fixture.service, fixture.database
+	manager := claudeaccount.New(ctx, database, fixture.secrets, "", nil)
+	service.SetClaudeAccountManager(manager)
+	account := seedClaudeRuntimeAccount(t, service, fixture.secrets, "History")
+	input := CreateTaskInput{
+		ProjectID: "project-agy", WorkspaceID: "workspace-agy", Title: "History", Request: "test",
+		ModelSource: domain.ModelSourceClaudeNative, ClaudeAccountID: account.ID, AccountMode: domain.AccountModeManaged,
+		Filesystem: "workspace-write", Approval: "never", CollaborationMode: "single",
+	}
+	task, err := service.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Title = "Can no longer run"
+	otherTask, err := service.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := fixture.submit(t, task)
+	executor.awaitStart(t, "History")
+	waitForTurn(t, database, turn.ID, domain.TurnSucceeded)
+	if err := service.CompleteTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Delete(ctx, account.ID); err != nil {
+		t.Fatalf("delete an account referenced by Task, Agent, Turn and session: %v", err)
+	}
+	if _, ok := fixture.secrets.ClaudeCredential(account.CredentialRef); ok {
+		t.Fatal("deleted credential remains")
+	}
+	history, err := database.Task(ctx, task.ID)
+	if err != nil || history.Status != domain.TaskCompleted || history.RuntimeConfigSnapshotID != task.RuntimeConfigSnapshotID {
+		t.Fatalf("completed Task changed after deletion: %v", err)
+	}
+	agents, err := service.TaskAgents(ctx, task.ID)
+	if err != nil || len(agents) != 1 || agents[0].Status != "idle" || agents[0].ClaudeAccountID != account.ID ||
+		agents[0].ClaudeAccountName != account.Label || agents[0].RuntimeConfigValid {
+		t.Fatalf("historical Agent lost its account details or remained runnable: %+v (%v)", agents, err)
+	}
+	savedTurn, err := database.Turn(ctx, turn.ID)
+	if err != nil || savedTurn.Status != domain.TurnSucceeded || savedTurn.BackendSessionID == "" {
+		t.Fatalf("finished Turn or session link changed: %v", err)
+	}
+	for _, id := range []string{history.RuntimeConfigSnapshotID, agents[0].RuntimeConfigSnapshotID, savedTurn.RuntimeConfigSnapshotID} {
+		snapshot, err := database.RuntimeSnapshot(ctx, id)
+		if err != nil || snapshot.ClaudeAccountID != account.ID {
+			t.Fatalf("historical snapshot lost the account: %v", err)
+		}
+	}
+	sessions, err := database.ListBackendSessionsForTask(ctx, task.ID)
+	if err != nil || len(sessions) != 1 || sessions[0].ID != savedTurn.BackendSessionID || sessions[0].ClaudeAccountID != account.ID {
+		t.Fatalf("historical session lost the account: %v", err)
+	}
+	if _, err := service.CreateTask(ctx, input); !errors.Is(err, claudeaccount.ErrUnavailable) {
+		t.Fatalf("create with deleted account: %v", err)
+	}
+	if _, err := service.SubmitAgentMessage(ctx, otherTask.ID, "main", "test"); err == nil || !strings.Contains(err.Error(), "Claude 账号凭据不可用") {
+		t.Fatalf("new Turn with deleted account: %v", err)
 	}
 }
 

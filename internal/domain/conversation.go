@@ -87,6 +87,7 @@ type TaskAgent struct {
 	CodexAccountID          string    `json:"codex_account_id,omitempty"`
 	AgyAccountID            string    `json:"agy_account_id,omitempty"`
 	ClaudeAccountID         string    `json:"claude_account_id,omitempty"`
+	ClaudeAccountName       string    `json:"claude_account_name,omitempty"`
 	AccountMode             string    `json:"account_mode,omitempty"`
 	ReasoningEffort         string    `json:"reasoning_effort,omitempty"`
 	StreamIdleTimeoutMS     int       `json:"stream_idle_timeout_ms,omitempty"`

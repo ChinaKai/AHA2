@@ -518,7 +518,7 @@ export interface ClaudeAccount {
   email?: string;
   org_name?: string;
   subscription_type?: string;
-  status: string;
+  status: "ready" | "invalid" | "unavailable" | "deleted";
   credential_configured: boolean;
   last_used_at?: string;
   usage?: ClaudeAccountUsage;
@@ -895,6 +895,7 @@ export interface TaskAgent {
   codex_account_id?: string;
   agy_account_id?: string;
   claude_account_id?: string;
+  claude_account_name?: string;
   account_mode?: "workspace" | "managed";
   reasoning_effort?: string;
   stream_idle_timeout_ms?: number;

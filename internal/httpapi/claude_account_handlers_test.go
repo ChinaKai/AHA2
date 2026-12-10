@@ -220,7 +220,26 @@ esac
 		t.Fatal("cancel did not settle the login")
 	}
 	call("DELETE", "/"+id, csrf, "", http.StatusOK)
+	call("DELETE", "/"+id, csrf, "", http.StatusOK)
 	if refs := vault.ClaudeCredentialRefs(); len(refs) != 0 {
 		t.Fatal("deleted secret remains")
+	}
+	if err := json.Unmarshal(call("GET", "", csrf, "", http.StatusOK), &response); err != nil || len(response.Accounts) != 0 {
+		t.Fatalf("deleted account appeared in the API list: %v", err)
+	}
+	if body := call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusNotFound); !strings.Contains(string(body), `"claude_account_unavailable"`) || usageCalls.Load() != 4 {
+		t.Fatal("refresh accessed a deleted account")
+	}
+	login = readLogin(call("POST", "/login", csrf, "{}", http.StatusAccepted))
+	path = "/login/" + login.ID
+	poll("awaiting_callback")
+	call("POST", path+"/callback", csrf, `{"callback":"fixture-code#fixture-state"}`, http.StatusAccepted)
+	done = poll("succeeded")
+	if done.Account == nil || done.Account.ID == id || done.Account.Email != "owner@example.test" || usageCalls.Load() != 5 {
+		t.Fatal("OAuth login after deletion did not create a new account for the same email")
+	}
+	call("DELETE", "/"+id, csrf, "", http.StatusOK)
+	if err := manager.Select(ctx, done.Account.ID); err != nil {
+		t.Fatalf("repeated delete affected the replacement account: %v", err)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"net/http"
 
 	"github.com/ChinaKai/AHA2/internal/claudeaccount"
-	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -33,7 +32,7 @@ func writeClaudeAccountError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "claude_login_not_found")
 	case errors.Is(err, claudeaccount.ErrUnavailable), errors.Is(err, sql.ErrNoRows):
 		writeError(w, http.StatusNotFound, "claude_account_unavailable")
-	case errors.Is(err, store.ErrClaudeAccountInUse):
+	case errors.Is(err, claudeaccount.ErrInUse):
 		writeError(w, http.StatusConflict, "claude_account_in_use")
 	case errors.Is(err, claudeaccount.ErrLoginState):
 		writeError(w, http.StatusConflict, "claude_login_not_accepting_callback")

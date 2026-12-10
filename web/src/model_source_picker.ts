@@ -241,6 +241,7 @@ function claudeAccountName(account: ClaudeAccount): string {
 }
 
 function claudeAccountReason(account: ClaudeAccount): string {
+  if (account.status === "deleted") return modelSourceText("claudeAccountMissing");
   if (!account.credential_configured) return modelSourceText("noCredential");
   if (account.status !== "ready") return modelSourceText("accountStatus", {status: account.status || "unknown"});
   return "";
@@ -276,6 +277,7 @@ function nativeEntries(
     ? source.models
     : managedClaudeAliases.map(alias => ({wire_model: alias, display_name: alias === "default" ? modelSourceText("claudeDefaultModel") : alias}));
   for (const account of claudeAccounts || []) {
+    if (account.status === "deleted") continue;
     const name = claudeAccountName(account);
     const reason = claudeAccountReason(account);
     if (reason) {
