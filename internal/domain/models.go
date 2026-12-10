@@ -634,8 +634,13 @@ type RuntimeConfigSnapshot struct {
 	StreamInput         bool      `json:"stream_input"`
 	StreamIdleTimeoutMS int       `json:"stream_idle_timeout_ms"`
 	StreamMaxRetries    int       `json:"stream_max_retries"`
-	PermissionsJSON     string    `json:"-"`
-	CreatedAt           time.Time `json:"created_at"`
+	PermissionsJSON string `json:"-"`
+	// Fallback marks a snapshot created by the auth/rate-limit failover path.
+	// Such a snapshot may temporarily drive a channel Task while the primary is
+	// unavailable; the next owner message returns to the configured primary.
+	// It never marks an owner's manual model choice.
+	Fallback  bool      `json:"fallback,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 func (snapshot RuntimeConfigSnapshot) UsesWorkspaceCodexLogin() bool {

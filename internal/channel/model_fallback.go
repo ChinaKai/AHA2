@@ -349,7 +349,7 @@ func (s *Service) channelFallbackChoice(ctx context.Context, runtimeConfig map[s
 		}
 		return channelRuntimeChoice{
 			Model: model, ModelSource: domain.ModelSourceProvider, WireModel: firstNonEmpty(item.WireModel, model.WireModel),
-			ReasoningEffort: effort, ProxyEnabled: proxyEnabled,
+			ReasoningEffort: effort, ProxyEnabled: proxyEnabled, Fallback: true,
 		}, nil
 	case domain.ModelSourceOfficial:
 		account, err := s.store.CodexAccount(ctx, item.CodexAccountID)
@@ -386,7 +386,7 @@ func (s *Service) channelFallbackChoice(ctx context.Context, runtimeConfig map[s
 		return channelRuntimeChoice{
 			Model: model, ModelSource: domain.ModelSourceOfficial, WireModel: item.WireModel,
 			CodexAccountID: account.ID, ReasoningEffort: effort,
-			ProxyEnabled: boolFieldDefault(runtimeConfig, "proxy_enabled", account.ProxyEnabled),
+			ProxyEnabled: boolFieldDefault(runtimeConfig, "proxy_enabled", account.ProxyEnabled), Fallback: true,
 		}, nil
 	case domain.ModelSourceClaudeNative:
 		if available, detail := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, nativeAuth); !available {
@@ -404,7 +404,7 @@ func (s *Service) channelFallbackChoice(ctx context.Context, runtimeConfig map[s
 		return channelRuntimeChoice{
 			Model: model, ModelSource: domain.ModelSourceClaudeNative, WireModel: item.WireModel,
 			ReasoningEffort: effort, ProxyEnabled: proxyEnabled,
-			ClaudeAccountID: item.ClaudeAccountID, AccountMode: accountMode,
+			ClaudeAccountID: item.ClaudeAccountID, AccountMode: accountMode, Fallback: true,
 		}, nil
 	case domain.ModelSourceAgyNative:
 		model := domain.Model{
@@ -419,7 +419,7 @@ func (s *Service) channelFallbackChoice(ctx context.Context, runtimeConfig map[s
 		return channelRuntimeChoice{
 			Model: model, ModelSource: domain.ModelSourceAgyNative, WireModel: item.WireModel,
 			ReasoningEffort: effort, ProxyEnabled: proxyEnabled,
-			AgyAccountID: item.AgyAccountID, AccountMode: accountMode,
+			AgyAccountID: item.AgyAccountID, AccountMode: accountMode, Fallback: true,
 		}, nil
 	}
 	return channelRuntimeChoice{}, fmt.Errorf("unsupported fallback source")

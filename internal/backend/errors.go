@@ -46,10 +46,15 @@ func IsWorkspaceAuthenticationError(err error) bool {
 
 // IsAuthOrRateLimitFailoverError reports whether a failure should move a pet or
 // channel Round to its next configured fallback model. It covers authentication
-// failures (expired/absent credentials, workspace login, rejected API keys) and
+// failures (expired credentials, workspace login, rejected API keys) and
 // rate/usage/billing exhaustion. It deliberately does not cover cancellation,
-// shutdown, context-window rotation, idle timeouts, or ordinary tool/code
-// errors: those must keep their existing handling.
+// shutdown, context-window rotation, idle timeouts, deleted models/accounts or
+// ordinary tool/code errors: those must keep their existing handling.
+//
+// Matching is intentionally narrower than a raw substring scan. A bare
+// "401 Unauthorized" in a shell command is not a model failure, so HTTP status
+// codes only count when the same line also names a provider/API context. Test
+// names such as TestRateLimit must not trip the rate-limit markers either.
 func IsAuthOrRateLimitFailoverError(err error) bool {
 	if err == nil {
 		return false
@@ -62,17 +67,28 @@ func IsAuthOrRateLimitFailoverError(err error) bool {
 	if errors.Is(err, ErrContextWindowExceeded) {
 		return false
 	}
-	if errors.Is(err, ErrClaudeBilling) {
-		return true
-	}
-	if IsWorkspaceAuthenticationError(err) {
+	if errors.Is(err, ErrClaudeBilling) || errors.Is(err, ErrWorkspaceLoginUnavailable) {
 		return true
 	}
 	message := strings.ToLower(err.Error())
+	return hasFailoverAuthSignal(message) || hasFailoverRateSignal(message)
+}
+
+func hasFailoverAuthSignal(message string) bool {
+	if failoverAuthStatusPattern.MatchString(message) {
+		return true
+	}
 	for _, marker := range failoverAuthMarkers {
 		if strings.Contains(message, marker) {
 			return true
 		}
+	}
+	return false
+}
+
+func hasFailoverRateSignal(message string) bool {
+	if failoverRateLimitPattern.MatchString(message) || failoverRateStatusPattern.MatchString(message) {
+		return true
 	}
 	for _, marker := range failoverRateLimitMarkers {
 		if strings.Contains(message, marker) {
@@ -90,34 +106,41 @@ func FailoverReason(err error) string {
 		return ""
 	}
 	message := strings.ToLower(err.Error())
-	for _, marker := range failoverRateLimitMarkers {
-		if strings.Contains(message, marker) {
-			return "限速或额度不足"
-		}
-	}
-	if errors.Is(err, ErrClaudeBilling) || strings.Contains(message, "billing") || strings.Contains(message, "余额") {
+	if errors.Is(err, ErrClaudeBilling) || hasFailoverRateSignal(message) {
 		return "限速或额度不足"
+	}
+	if hasFailoverAuthSignal(message) {
+		return "认证失败"
 	}
 	return "认证失败"
 }
 
 var failoverAuthMarkers = []string{
-	"status code 401", "status code 403", "status: 401", "status: 403", "401 unauthorized", "403 forbidden",
-	"invalid_api_key", "invalid api key", "incorrect api key", "authentication_error", "authentication failed",
-	"authentication required", "not logged in", "please run /login", "please run codex login", "please run claude login",
+	"invalid_api_key", "invalid api key", "incorrect api key", "403 forbidden",
+	"authentication_error", "authentication failed", "authentication required",
+	"not logged in", "please run /login", "please run codex login", "please run claude login",
 	"token has expired", "token expired", "expired token", "invalid oauth token", "oauth token expired",
-	"login expired", "login required", "unauthorized", "credentials have expired", "credit balance is too low",
-	"认证失败", "登录已失效", "登录过期", "未登录", "登录不可用", "账号不可用", "账号当前不可用",
-	"账号尚未配置凭据", "官方账号已删除", "凭据不可用", "凭据已失效",
+	"login expired", "login required", "credentials have expired",
+	"认证失败", "登录已失效", "登录过期", "未登录", "登录不可用", "账号当前不可用",
+	"账号尚未配置凭据", "凭据不可用", "凭据已失效",
 }
 
 var failoverRateLimitMarkers = []string{
-	"rate_limit", "rate limit", "ratelimit", "usage_limit", "usage limit", "usage_limit_reached",
-	"too many requests", "status code 429", "http 429", "429 too many requests",
-	"quota", "insufficient_quota", "overloaded", "status code 529", "529 overloaded",
-	"billing", "insufficient balance", "payment required", "status code 402",
+	"usage_limit_reached", "usage limit", "too many requests",
+	"insufficient_quota", "quota exceeded", "exceeded your current quota",
+	"overloaded", "529 overloaded", "billing", "insufficient balance",
+	"payment required", "credit balance is too low",
 	"限流", "限速", "配额", "额度不足", "余额不足", "用量已用完",
 }
+
+var (
+	// Status codes only count with a nearby provider/API context word, and the
+	// code family decides the reason category.
+	failoverAuthStatusPattern = regexp.MustCompile(`\b(?:status(?:\s*code)?|http|api|provider|upstream|response|openai|anthropic|claude|codex)\b[^\n]{0,48}\b(?:401|403)\b|\b(?:401|403)\b[^\n]{0,48}\b(?:status(?:\s*code)?|http|api|provider|upstream|response)\b`)
+	failoverRateStatusPattern = regexp.MustCompile(`\b(?:status(?:\s*code)?|http|api|provider|upstream|response|openai|anthropic|claude|codex)\b[^\n]{0,48}\b(?:429|529)\b|\b(?:429|529)\b[^\n]{0,48}\b(?:status(?:\s*code)?|http|api|provider|upstream|response)\b`)
+	// rate_limit / rate limit with a word boundary so TestRateLimit fails closed.
+	failoverRateLimitPattern = regexp.MustCompile(`\brate[\s_-]?limit|\busage[\s_-]?limit`)
+)
 
 // providerDetailLimit bounds the provider error text carried by an
 // agent_error event and the Turn error. Provider payloads can embed whole

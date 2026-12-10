@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -132,6 +133,25 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+// failoverPlan separates the configured primary from the ordered fallbacks.
+// Keeping them apart matters when the primary is "automatic": it must never be
+// mistaken for the first fallback during a per-Turn primary refresh.
+type failoverPlan struct {
+	Primary    domain.FallbackModel
+	HasPrimary bool
+	Fallbacks  []domain.FallbackModel
+	// ChannelRuntime is runtime_default for a channel Task; nil for a pet.
+	ChannelRuntime map[string]any
+}
+
+func (plan failoverPlan) ordered() []domain.FallbackModel {
+	result := make([]domain.FallbackModel, 0, len(plan.Fallbacks)+1)
+	if plan.HasPrimary {
+		result = append(result, plan.Primary)
+	}
+	return append(result, plan.Fallbacks...)
+}
+
 // runtimeCandidate is one model a Round may run on. Identity is the dedupe key
 // shared with the persisted snapshot; Snapshot is already persisted.
 type runtimeCandidate struct {
@@ -147,28 +167,37 @@ type runtimeCandidate struct {
 // The current snapshot is always present so the caller can locate what was
 // already attempted even if the configuration changed mid-Round.
 func (s *Service) turnFailoverCandidates(ctx context.Context, task domain.Task, current domain.RuntimeConfigSnapshot) []runtimeCandidate {
-	selections := s.turnFailoverSelections(ctx, task)
+	plan := s.failoverPlanFor(ctx, task)
+	selections := plan.ordered()
 	if len(selections) == 0 {
 		return nil
 	}
 	candidates := make([]runtimeCandidate, 0, len(selections)+1)
 	for index, item := range selections {
+		ordinal := index
+		if !plan.HasPrimary {
+			// With an automatic primary the first configured fallback is still
+			// "fallback 1", not the primary slot.
+			ordinal = index + 1
+		}
 		identity := fallbackModelIdentity(item)
 		if identity == "" || identity == "provider|" {
 			continue
 		}
 		if s.snapshotMatchesFallback(current, item) {
 			candidates = append(candidates, runtimeCandidate{
-				Snapshot: current, Identity: identity, Label: s.modelLabel(ctx, current.ModelID), Ordinal: index,
+				Snapshot: current, Identity: identity, Label: s.modelLabel(ctx, current.ModelID), Ordinal: ordinal,
 			})
 			continue
 		}
-		snapshot, err := s.buildFallbackSnapshot(ctx, task, current, item)
+		snapshot, err := s.buildRuntimeSnapshot(ctx, task, current, item, runtimeSnapshotBuildOptions{
+			MarkFallback: true, InheritBaseEffort: true,
+		})
 		if err != nil {
 			continue
 		}
 		candidates = append(candidates, runtimeCandidate{
-			Snapshot: snapshot, Identity: identity, Label: s.modelLabel(ctx, snapshot.ModelID), Ordinal: index,
+			Snapshot: snapshot, Identity: identity, Label: s.modelLabel(ctx, snapshot.ModelID), Ordinal: ordinal,
 		})
 	}
 	currentIdentity := s.snapshotFallbackIdentity(ctx, current)
@@ -187,37 +216,35 @@ func (s *Service) turnFailoverCandidates(ctx context.Context, task domain.Task, 
 	return candidates
 }
 
-func (s *Service) turnFailoverSelections(ctx context.Context, task domain.Task) []domain.FallbackModel {
+func (s *Service) failoverPlanFor(ctx context.Context, task domain.Task) failoverPlan {
 	if task.ID == petTaskID {
+		var plan failoverPlan
 		assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
 		if err != nil {
-			return nil
+			return plan
 		}
-		result := []domain.FallbackModel{}
 		if primary, ok := s.assistantPrimaryFallback(ctx, assistant); ok {
-			result = append(result, primary)
+			plan.Primary, plan.HasPrimary = primary, true
 		}
 		for _, item := range assistant.PetFallbackModels {
-			result = append(result, item.Normalized())
+			plan.Fallbacks = append(plan.Fallbacks, item.Normalized())
 		}
-		return result
+		return plan
 	}
 	instance, err := s.store.ChannelInstanceForTask(ctx, task.ID)
 	if err != nil {
-		return nil
+		return failoverPlan{}
 	}
 	runtimeConfig := mapFieldValue(instance.Config, "runtime_default")
 	if runtimeConfig == nil || boolMapValue(runtimeConfig, "inherit") {
-		return nil
+		return failoverPlan{}
 	}
-	result := []domain.FallbackModel{}
+	plan := failoverPlan{ChannelRuntime: runtimeConfig}
 	if primary := channelRuntimeFallbackModel(runtimeConfig); fallbackModelIdentity(primary) != "provider|" {
-		result = append(result, primary)
+		plan.Primary, plan.HasPrimary = primary, true
 	}
-	for _, item := range channelFallbackModels(runtimeConfig) {
-		result = append(result, item)
-	}
-	return result
+	plan.Fallbacks = channelFallbackModels(runtimeConfig)
+	return plan
 }
 
 func (s *Service) assistantPrimaryFallback(ctx context.Context, assistant domain.OwnerAssistant) (domain.FallbackModel, bool) {
@@ -269,9 +296,21 @@ func (s *Service) snapshotMatchesFallback(snapshot domain.RuntimeConfigSnapshot,
 	}
 }
 
-// buildFallbackSnapshot resolves one fallback entry with the same runtime
-// resolver the main Task path uses and persists a snapshot for this Turn only.
-func (s *Service) buildFallbackSnapshot(ctx context.Context, task domain.Task, base domain.RuntimeConfigSnapshot, item domain.FallbackModel) (domain.RuntimeConfigSnapshot, error) {
+type runtimeSnapshotBuildOptions struct {
+	// MarkFallback records that this snapshot is a temporary failover runtime.
+	MarkFallback bool
+	// InheritBaseEffort keeps the previous runtime's effort when the selected
+	// model declares none. A primary refresh sets this false so a fallback's
+	// effort never leaks into the primary.
+	InheritBaseEffort bool
+	// ProxyOverride preserves runtime_default.proxy_enabled for a primary
+	// refresh; nil keeps the base snapshot's proxy setting.
+	ProxyOverride *bool
+}
+
+// buildRuntimeSnapshot resolves one model with the same runtime resolver the
+// main Task path uses and persists a snapshot for this Turn only.
+func (s *Service) buildRuntimeSnapshot(ctx context.Context, task domain.Task, base domain.RuntimeConfigSnapshot, item domain.FallbackModel, options runtimeSnapshotBuildOptions) (domain.RuntimeConfigSnapshot, error) {
 	item = item.Normalized()
 	source, ok := domain.NormalizeModelSource(item.ModelSource)
 	if !ok || source == "" {
@@ -303,7 +342,7 @@ func (s *Service) buildFallbackSnapshot(ctx context.Context, task domain.Task, b
 	if effort == "" {
 		effort = strings.TrimSpace(model.DefaultEffort)
 	}
-	if effort == "" {
+	if effort == "" && options.InheritBaseEffort {
 		effort = strings.TrimSpace(base.ReasoningEffort)
 	}
 	claudeAccountID := ""
@@ -327,6 +366,10 @@ func (s *Service) buildFallbackSnapshot(ctx context.Context, task domain.Task, b
 	snapshot.AgyAccountID = agyAccountID
 	snapshot.AccountMode = domain.LegacyRuntimeAccountMode(envGroup.ID, codexAccountID, agyAccountID, claudeAccountID)
 	snapshot.ReasoningEffort = effort
+	snapshot.Fallback = options.MarkFallback
+	if options.ProxyOverride != nil {
+		snapshot.ProxyEnabled = *options.ProxyOverride
+	}
 	snapshot.CreatedAt = s.now().UTC()
 	if err := s.store.CreateRuntimeSnapshot(ctx, snapshot); err != nil {
 		return domain.RuntimeConfigSnapshot{}, err
@@ -347,14 +390,14 @@ func (s *Service) modelLabel(ctx context.Context, modelID string) string {
 }
 
 // refreshChannelTurnPrimary returns the snapshot a channel-host Turn should
-// start from. A channel Task is long-lived and may have been created with a
-// fallback while the primary was unavailable; every later owner message must
-// try the primary again, without persisting that choice, so recovery is
-// automatic. Failover/retry Turns (which carry a parent) and the task's first
-// Turn keep their snapshot: the former must continue on the chosen fallback,
-// the latter is the preparation-stage fallback itself.
+// start from. Only a snapshot explicitly marked as a failover runtime is
+// replaced: a Task created while the primary could not authenticate (or a Turn
+// that had to fall back) returns to the configured primary on the next owner
+// message. An owner's manual model choice is a normal snapshot and is never
+// overridden. The refresh keeps runtime_default's effort/proxy settings and is
+// Turn-scoped: neither the Task nor the channel setting is rewritten.
 func (s *Service) refreshChannelTurnPrimary(ctx context.Context, task domain.Task, turn *domain.Turn, allTurns []domain.Turn, current domain.RuntimeConfigSnapshot) domain.RuntimeConfigSnapshot {
-	if turn == nil || turn.ParentTurnID != "" || turn.AgentID != "main" || task.ID == petTaskID {
+	if turn == nil || turn.ParentTurnID != "" || turn.AgentID != "main" || task.ID == petTaskID || !current.Fallback {
 		return current
 	}
 	hasPrior := false
@@ -367,15 +410,24 @@ func (s *Service) refreshChannelTurnPrimary(ctx context.Context, task domain.Tas
 	if !hasPrior {
 		return current
 	}
-	selections := s.turnFailoverSelections(ctx, task)
-	if len(selections) == 0 {
+	plan := s.failoverPlanFor(ctx, task)
+	if !plan.HasPrimary || s.snapshotMatchesFallback(current, plan.Primary) {
 		return current
 	}
-	primary := selections[0]
-	if s.snapshotMatchesFallback(current, primary) {
-		return current
+	options := runtimeSnapshotBuildOptions{MarkFallback: false}
+	if plan.ChannelRuntime != nil {
+		if value, ok := plan.ChannelRuntime["proxy_enabled"].(bool); ok {
+			options.ProxyOverride = &value
+		} else if plan.Primary.ModelSource == domain.ModelSourceOfficial {
+			// Match channel creation: an official runtime without an explicit
+			// proxy switch inherits its account's proxy preference.
+			if account, err := s.store.CodexAccount(ctx, plan.Primary.CodexAccountID); err == nil {
+				value := account.ProxyEnabled
+				options.ProxyOverride = &value
+			}
+		}
 	}
-	next, err := s.buildFallbackSnapshot(ctx, task, current, primary)
+	next, err := s.buildRuntimeSnapshot(ctx, task, current, plan.Primary, options)
 	if err != nil {
 		// The stored primary is no longer resolvable; keep the previous
 		// snapshot so the Turn can still run (and fail over if needed).
@@ -389,15 +441,35 @@ func (s *Service) refreshChannelTurnPrimary(ctx context.Context, task domain.Tas
 }
 
 // nextFailoverCandidate returns the first configured candidate this Round has
-// not already run on. The Round's persisted Turns are the attempt ledger, so a
-// fresh process, a configuration change, or a retry cannot loop forever.
+// not already failed on. The ledger contains only failed auth/rate-limit
+// attempts, so a fallback that succeeded in an earlier Turn of the same Round
+// stays available for a later Turn. The current Turn is always counted so it is
+// never retried.
 func (s *Service) nextFailoverCandidate(ctx context.Context, task domain.Task, turn domain.Turn, current domain.RuntimeConfigSnapshot) (runtimeCandidate, bool) {
+	plan := s.failoverPlanFor(ctx, task)
 	candidates := s.turnFailoverCandidates(ctx, task, current)
 	if len(candidates) < 2 {
 		return runtimeCandidate{}, false
 	}
-	attempted := s.roundRuntimeIdentities(ctx, turn)
-	primaryIdentity := candidates[0].Identity
+	attempted := s.roundFailoverAttempts(ctx, turn, current)
+	primaryIdentity := ""
+	if plan.HasPrimary {
+		primaryIdentity = fallbackModelIdentity(plan.Primary)
+	} else if currentIdentity := s.snapshotFallbackIdentity(ctx, current); currentIdentity != "" {
+		// An automatic primary resolved to a concrete model at Task creation.
+		// That model occupies the primary slot; only later failures count as
+		// fallback attempts.
+		isConfiguredFallback := false
+		for _, item := range plan.Fallbacks {
+			if fallbackModelIdentity(item) == currentIdentity {
+				isConfiguredFallback = true
+				break
+			}
+		}
+		if !isConfiguredFallback {
+			primaryIdentity = currentIdentity
+		}
+	}
 	fallbackAttempts := 0
 	for identity := range attempted {
 		if identity != "" && identity != primaryIdentity {
@@ -424,8 +496,14 @@ func (s *Service) nextFailoverCandidate(ctx context.Context, task domain.Task, t
 	return runtimeCandidate{}, false
 }
 
-func (s *Service) roundRuntimeIdentities(ctx context.Context, turn domain.Turn) map[string]bool {
+// roundFailoverAttempts lists the identities that actually failed an
+// auth/rate/usage/billing attempt in this Round, plus the current Turn. Merely
+// running (or succeeding) on a fallback does not consume it for later Turns.
+func (s *Service) roundFailoverAttempts(ctx context.Context, turn domain.Turn, current domain.RuntimeConfigSnapshot) map[string]bool {
 	result := map[string]bool{}
+	if identity := s.snapshotFallbackIdentity(ctx, current); identity != "" {
+		result[identity] = true
+	}
 	if turn.RoundID == "" {
 		return result
 	}
@@ -435,9 +513,14 @@ func (s *Service) roundRuntimeIdentities(ctx context.Context, turn domain.Turn) 
 	}
 	ids := make([]string, 0, len(turns))
 	for _, item := range turns {
-		if item.AgentID == turn.AgentID && item.RuntimeConfigSnapshotID != "" {
-			ids = append(ids, item.RuntimeConfigSnapshotID)
+		if item.AgentID != turn.AgentID || item.RuntimeConfigSnapshotID == "" ||
+			item.Status != domain.TurnFailed || strings.TrimSpace(item.Error) == "" {
+			continue
 		}
+		if !backend.IsAuthOrRateLimitFailoverError(errors.New(item.Error)) {
+			continue
+		}
+		ids = append(ids, item.RuntimeConfigSnapshotID)
 	}
 	snapshots, err := s.store.RuntimeSnapshotsByIDs(ctx, ids)
 	if err != nil {
@@ -463,7 +546,11 @@ func (s *Service) failoverExhaustedError(ctx context.Context, turn domain.Turn, 
 			return cause
 		}
 	}
-	attempted := s.roundRuntimeIdentities(ctx, turn)
+	snapshot, err := s.store.RuntimeSnapshot(ctx, turn.RuntimeConfigSnapshotID)
+	if err != nil {
+		return cause
+	}
+	attempted := s.roundFailoverAttempts(ctx, turn, snapshot)
 	if len(attempted) < 2 {
 		return cause
 	}
@@ -479,6 +566,12 @@ func (s *Service) failoverTurn(ctx context.Context, turn *domain.Turn, task doma
 	}
 	if task.ID != petTaskID {
 		if _, err := s.store.ChannelInstanceForTask(ctx, task.ID); err != nil {
+			return false
+		}
+	}
+	// Align with retryTurn: a settled Round no longer accepts a new Turn.
+	if turn.RoundID != "" {
+		if round, err := s.store.Round(ctx, turn.RoundID); err == nil && round.Status.Terminal() {
 			return false
 		}
 	}
@@ -498,6 +591,10 @@ func (s *Service) failoverTurn(ctx context.Context, turn *domain.Turn, task doma
 	code := 1
 	turn.ExitCode = &code
 	if err := s.store.UpdateTurn(ctx, *turn, previous); err != nil {
+		turn.Status = previous
+		turn.Error = ""
+		turn.ExitCode = nil
+		turn.FinishedAt = time.Time{}
 		return false
 	}
 	s.updateOrchestrationRouteStatus(ctx, *turn)
@@ -542,10 +639,10 @@ func (s *Service) failoverTurn(ctx context.Context, turn *domain.Turn, task doma
 	retry.PromptSnapshot = ""
 	created, err := s.store.CreateAgentTurn(ctx, retry)
 	if err != nil {
-		// The Round became terminal or the insert failed. Leave the failed Turn
-		// settled; the normal failure path already ran its housekeeping above.
-		s.settleRound(ctx, task.ID, turn.RoundID)
-		return true
+		// The Round became terminal or the insert failed. Return false so the
+		// caller finishes this Turn as a normal failure instead of leaving the
+		// Agent queued with re-enqueued live inbox and no consumer.
+		return false
 	}
 	fromLabel := s.modelLabel(ctx, snapshot.ModelID)
 	ordinal := candidate.Ordinal
@@ -594,10 +691,11 @@ func boolMapValue(values map[string]any, key string) bool {
 
 func channelRuntimeFallbackModel(config map[string]any) domain.FallbackModel {
 	return domain.FallbackModel{
-		ModelSource:    stringValue(config["model_source"]),
-		ModelID:        stringValue(config["model_id"]),
-		WireModel:      stringValue(config["wire_model"]),
-		CodexAccountID: stringValue(config["codex_account_id"]),
+		ModelSource:     stringValue(config["model_source"]),
+		ModelID:         stringValue(config["model_id"]),
+		WireModel:       stringValue(config["wire_model"]),
+		CodexAccountID:  stringValue(config["codex_account_id"]),
+		ReasoningEffort: stringValue(config["reasoning_effort"]),
 	}.Normalized()
 }
 

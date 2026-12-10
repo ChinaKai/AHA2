@@ -4464,7 +4464,38 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetFallbackModels(ctx); err != nil {
 		return fmt.Errorf("apply schema v186 pet fallback models: %w", err)
 	}
+	if err := s.migrateRuntimeSnapshotFallback(ctx); err != nil {
+		return fmt.Errorf("apply schema v187 runtime snapshot fallback marker: %w", err)
+	}
 	return nil
+}
+
+// migrateRuntimeSnapshotFallback marks snapshots created by the auth/rate-limit
+// failover path. Channel Tasks use the marker to return to the configured
+// primary on the next owner message without overriding a manual model choice.
+func (s *Store) migrateRuntimeSnapshotFallback(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=187)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	columns, err := tableColumnsTx(ctx, tx, "runtime_config_snapshots")
+	if err != nil {
+		return err
+	}
+	if !columns["fallback"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE runtime_config_snapshots ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(187,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) migrateLiveCollaborationResults(ctx context.Context) error {

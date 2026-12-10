@@ -82,6 +82,7 @@ func TestIsAuthOrRateLimitFailoverError(t *testing.T) {
 		{"workspace auth", ErrWorkspaceLoginUnavailable},
 		{"billing sentinel", fmt.Errorf("wrapped: %w", ErrClaudeBilling)},
 		{"billing text", errors.New("Claude 上游余额不足，请充值")},
+		{"credit balance", errors.New("credit balance is too low")},
 	}
 	for _, test := range included {
 		if !IsAuthOrRateLimitFailoverError(test.err) {
@@ -100,6 +101,14 @@ func TestIsAuthOrRateLimitFailoverError(t *testing.T) {
 		{"idle timeout", ErrBackendIdleTimeout},
 		{"tool error", errors.New("tool call failed: no such file")},
 		{"exit code", errors.New("backend exited with code 2")},
+		{"deleted model", errors.New("所选模型已删除，请重新选择模型")},
+		{"deleted account", errors.New("所选 Claude 官方账号已删除，请重新选择账号")},
+		{"deleted codex account", errors.New("所选 Codex 官方账号已删除")},
+		{"go test name", errors.New("go test failed: TestRateLimit FAIL")},
+		{"curl status", errors.New("curl -sS https://example.test returned 401 Unauthorized")},
+		{"canceled with auth text", fmt.Errorf("429 rate limit: 401 unauthorized: %w", context.Canceled)},
+		{"deadline with usage text", fmt.Errorf("usage_limit_reached: %w", context.DeadlineExceeded)},
+		{"context window with 429", fmt.Errorf("429 rate limit: %w", ErrContextWindowExceeded)},
 	}
 	for _, test := range excluded {
 		if IsAuthOrRateLimitFailoverError(test.err) {
@@ -111,6 +120,15 @@ func TestIsAuthOrRateLimitFailoverError(t *testing.T) {
 	}
 	if got := FailoverReason(errors.New("invalid_api_key")); got != "认证失败" {
 		t.Errorf("auth reason=%q", got)
+	}
+	if got := FailoverReason(errors.New("credit balance is too low")); got != "限速或额度不足" {
+		t.Errorf("credit-balance reason=%q", got)
+	}
+	if got := FailoverReason(errors.New("API error: status code 401")); got != "认证失败" {
+		t.Errorf("401 reason=%q", got)
+	}
+	if got := FailoverReason(errors.New("API error: 429 Too Many Requests")); got != "限速或额度不足" {
+		t.Errorf("429 reason=%q", got)
 	}
 }
 

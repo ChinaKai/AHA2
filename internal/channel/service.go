@@ -3239,6 +3239,7 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 		agyErr = s.checkChannelAgyModel(ctx, finished.WorkspaceID, previous.WireModel)
 	}
 	var nativeAuth channelClaudeNativeAuthCache
+	fallbackUsed := false
 	if inheritedNative {
 		modelSource = domain.ModelSourceClaudeNative
 		s.cachedChannelClaudeNativeAvailable(ctx, finished.WorkspaceID, &nativeAuth)
@@ -3256,6 +3257,7 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 		}
 		model = fallback.Model
 		modelSource = fallback.ModelSource
+		fallbackUsed = fallback.Fallback
 		previous.Backend = fallback.Model.Backend
 		previous.WireModel = fallback.WireModel
 		previous.CodexAccountID = fallback.CodexAccountID
@@ -3288,6 +3290,7 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 		Backend: previous.Backend, ModelSource: modelSource, ModelID: model.ID, WireModel: previous.WireModel,
 		CodexAccountID: previous.CodexAccountID, ClaudeAccountID: previous.ClaudeAccountID,
 		AgyAccountID: previous.AgyAccountID, AccountMode: previous.AccountMode, ReasoningEffort: effort,
+		RuntimeFallback:     fallbackUsed,
 		StreamIdleTimeoutMS: intPointer(previous.StreamIdleTimeoutMS), StreamMaxRetries: intPointer(previous.StreamMaxRetries),
 		Filesystem: filesystem, Approval: approval,
 		ProxyEnabled: previous.ProxyEnabled, CollaborationMode: finished.CollaborationMode,
@@ -3407,7 +3410,8 @@ func (s *Service) executeCreateTaskAction(ctx context.Context, action domain.Cha
 			Isolation: "inplace", Backend: runtimeChoice.Model.Backend, ModelSource: runtimeChoice.ModelSource, ModelID: runtimeChoice.Model.ID, WireModel: runtimeChoice.WireModel,
 			CodexAccountID: runtimeChoice.CodexAccountID, ClaudeAccountID: runtimeChoice.ClaudeAccountID,
 			AgyAccountID: runtimeChoice.AgyAccountID, AccountMode: runtimeChoice.AccountMode,
-			ProxyEnabled: runtimeChoice.ProxyEnabled, ReasoningEffort: runtimeChoice.ReasoningEffort, Filesystem: "workspace-write", Approval: "never",
+			RuntimeFallback: runtimeChoice.Fallback,
+			ProxyEnabled:    runtimeChoice.ProxyEnabled, ReasoningEffort: runtimeChoice.ReasoningEffort, Filesystem: "workspace-write", Approval: "never",
 			CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "inherit",
 		})
 	}
@@ -3552,7 +3556,8 @@ func (s *Service) createChannelHostTask(ctx context.Context, instance domain.Cha
 		Request: "System-managed external channel conversation host.", Isolation: "inplace",
 		Backend: runtimeChoice.Model.Backend, ModelSource: runtimeChoice.ModelSource, ModelID: runtimeChoice.Model.ID, WireModel: runtimeChoice.WireModel,
 		CodexAccountID: runtimeChoice.CodexAccountID, ClaudeAccountID: runtimeChoice.ClaudeAccountID,
-		AgyAccountID: runtimeChoice.AgyAccountID, AccountMode: runtimeChoice.AccountMode, ProxyEnabled: runtimeChoice.ProxyEnabled,
+		AgyAccountID: runtimeChoice.AgyAccountID, AccountMode: runtimeChoice.AccountMode,
+		RuntimeFallback: runtimeChoice.Fallback, ProxyEnabled: runtimeChoice.ProxyEnabled,
 		ReasoningEffort: effort, Filesystem: filesystem, Approval: "never",
 		CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled", AllowSystemProject: true,
 	})
@@ -3595,6 +3600,10 @@ type channelRuntimeChoice struct {
 	ClaudeAccountID string
 	AgyAccountID    string
 	AccountMode     string
+	// Fallback marks a preparation-stage fallback choice. The Task is created
+	// with a fallback-marked snapshot so the next channel Round can return to
+	// the configured primary without overriding an owner model choice.
+	Fallback        bool
 	ReasoningEffort string
 	ProxyEnabled    bool
 }
