@@ -79,12 +79,18 @@ window.fetch = async (input, init = {}) => {
       const scheme = window.fixture.insecure ? "http" : "https";
       login.authorization_url = scheme + "://claude.ai/oauth/authorize?state=" + id;
     } else if (login.status === "verifying") {
-      window.fixture.completeLogin(id);
+      if (window.fixture.deleting) {
+        login.status = "failed";
+        login.error_code = "claude_account_deletion_pending";
+      } else {
+        window.fixture.completeLogin(id);
+      }
     }
     return json({login});
   }
 
   if (suffix === "/import-local") account = {...account, label: "Local Claude"};
+  if (suffix === "/import-json" && window.fixture.deleting) return json({error: "claude_account_deletion_pending"}, 409);
   if (suffix === "/import-json" || method === "PATCH") account = {...account, label: body.label};
   if (suffix === "/claude-1/refresh") {
     if (window.fixture.busy) return json({error: "claude_account_in_use"}, 409);
@@ -334,6 +340,19 @@ try {
   await waitForPanelStatus("Claude 账号已删除。");
   assert.deepEqual((await calls()).filter(call => call.method === "DELETE").map(call => call.suffix),
     ["/login/login-1", "/login/login-4", "/login/login-5", "/login/login-6", "/login/login-7", "/login/login-8", "/claude-1"]);
+
+  await page.evaluate(() => { window.fixture.deleting = true; });
+  await open();
+  await waitForAuth(9);
+  await selectFile(credentialJSON);
+  const retryMessage = "该 Claude 账号正在删除，请在删除完成后重试。";
+  await importStatus.getByText(retryMessage, {exact: true}).waitFor();
+  await waitForAuth(10);
+  await callback.fill(callbackURL);
+  await submit.click();
+  await dialog.locator("#claude-login-status").getByText(retryMessage + "请关闭弹窗后重新添加账号。", {exact: true}).waitFor();
+  await cancel.click();
+  await dialog.waitFor({state: "hidden"});
   assert.deepEqual(errors, []);
   console.log("Verified Claude OAuth, imports, quota bars, refresh and retained snapshots in Chromium");
   await verifyModelsProvidersLayout(browser);

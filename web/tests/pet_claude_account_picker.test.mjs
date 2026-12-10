@@ -12,6 +12,9 @@ import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
 const picker = await import(pathToFileURL(resolve(root, "build", "model_source_picker.js")).href);
+const {runtimeFieldsHTML, runtimeAccountPayload} = await import(pathToFileURL(resolve(root, "build", "runtime_picker.js")).href);
+const {renderClaudeAccounts} = await import(pathToFileURL(resolve(root, "build", "claude_accounts.js")).href);
+const {renderTaskAgentSelectors} = await import(pathToFileURL(resolve(root, "build", "task_agents.js")).href);
 const assistant = await readFile(resolve(root, "build", "assistant.js"), "utf8");
 
 const providerModels = [
@@ -27,6 +30,38 @@ const claudeAccounts = [
 // The saved selection exactly as the pet settings readback sends it for a
 // Provider pet: the Provider model's wire model is filled in.
 const providerSaved = {source: "provider", modelID: "model-provider", wireModel: "claude-provider", accountID: ""};
+
+test("deleted Claude accounts stay out of active lists and remain identifiable in history", () => {
+  const deleted = {id: "claude-deleted", label: "Original Account", status: "deleted", credential_configured: false};
+  const accounts = [...claudeAccounts, deleted];
+  const accountPage = renderClaudeAccounts(accounts);
+  assert.match(accountPage, /data-claude-id="claude-a"/);
+  assert.doesNotMatch(accountPage, /claude-deleted|Original Account/);
+
+  const render = selection => runtimeFieldsHTML("task", [], [], {backend: "claude", ...selection}, "", {claudeAccounts: accounts});
+  const create = render({});
+  assert.match(create, /value="managed:claude-a"/);
+  assert.doesNotMatch(create, /claude-deleted|Original Account/);
+  const edit = render({claude_account_id: deleted.id, account_mode: "managed"});
+  assert.match(edit, /value="unavailable" selected/);
+  assert.doesNotMatch(edit, /value="managed:claude-deleted"/);
+  assert.throws(() => runtimeAccountPayload("claude_native", "unavailable"));
+
+  const native = selection => picker.buildModelSourceOptions(providerModels, [], notLoggedIn, selection, {claudeAccounts: accounts})
+    .find(item => item.source === "claude_native");
+  assert.equal(native(providerSaved).entries.some(entry => entry.accountID === deleted.id), false);
+  const saved = native({source: "claude_native", wireModel: "opus", accountID: deleted.id});
+  const entries = saved.entries.filter(entry => entry.accountID === deleted.id);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].disabled, true);
+  assert.match(entries[0].label, /Original Account/);
+  assert.match(entries[0].reason, /已不存在/);
+
+  const history = renderTaskAgentSelectors({agents: [{
+    agent_id: "main", status: "idle", backend: "claude", claude_account_name: deleted.label,
+  }]}, "main", "desktop");
+  assert.match(history, /Original Account/);
+});
 
 function parseOptions(html) {
   const options = [];

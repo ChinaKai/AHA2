@@ -15,6 +15,7 @@ type Login = {
   id: string;
   status: "starting" | "awaiting_callback" | "verifying" | "succeeded" | "failed" | "cancelled" | "expired";
   authorization_url?: string;
+  error_code?: string;
   account?: ClaudeAccount;
 };
 
@@ -23,13 +24,13 @@ const pendingActions = new Map<string, string>();
 let loginRequests = Promise.resolve();
 const restartHelp = "请关闭弹窗后重新添加账号。";
 
-function accountError(error: unknown, action?: string): string {
+function accountError(error: unknown): string {
   switch ((error as {code?: string})?.code) {
     case "claude_native_cli_required": return "托管 Claude 账号需要原生 claude CLI，不能使用 claude-share。";
     case "claude_local_login_unavailable": return "AHA 主机上的 Claude Code 没有可导入的本机登录。";
-    case "claude_account_in_use": return action === "refresh"
-      ? "该账号正在运行任务或刷新额度，请稍后重试。"
-      : "仍有 Task、Agent 或会话引用该账号。";
+    case "claude_account_in_use": return "该账号正在运行任务或刷新额度，请稍后重试。";
+    case "claude_account_deletion_pending": return "该 Claude 账号正在删除，请在删除完成后重试。";
+    case "claude_account_unavailable": return "该 Claude 账号已不可用。";
     case "claude_login_limit": return "已有太多登录正在进行。";
     case "claude_login_not_accepting_callback": return "当前登录已无法接收授权码。";
     default: return "操作失败，请检查账号凭据或重试。";
@@ -54,7 +55,7 @@ function usageRow(label: string, window?: ClaudeUsageWindow): string {
 }
 
 export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
-  const rows = accounts.map(account => {
+  const rows = accounts.filter(account => account.status !== "deleted").map(account => {
     const pending = pendingActions.get(account.id);
     const disabled = pending ? " disabled" : "";
     const ready = accountReady(account);
@@ -246,7 +247,9 @@ function openAddAccount(changed: () => Promise<void>): void {
         break;
       default:
         path = "";
-        showFeedback(loginStatus, `${phase === "expired" ? "登录已过期。" : "登录未完成。"}${restartHelp}`, true);
+        const failure = phase === "failed" && login.error_code ? accountError({code: login.error_code})
+          : phase === "expired" ? "登录已过期。" : "登录未完成。";
+        showFeedback(loginStatus, `${failure}${restartHelp}`, true);
         return;
     }
     schedulePoll(id);
@@ -418,7 +421,7 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
       try { await changed(); }
       catch { message = `${message} 账号列表刷新失败。`.trim(); bad = true; }
     } catch (error) {
-      message = accountError(error, action);
+      message = accountError(error);
       bad = true;
     } finally {
       pendingActions.delete(id);

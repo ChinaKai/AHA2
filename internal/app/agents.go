@@ -200,6 +200,7 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 	models := map[string]domain.Model{}
 	unavailableModels := map[string]string{}
 	codexAccounts := map[string]string{}
+	claudeAccountNames := map[string]string{}
 	for index := range agents {
 		agents[index].RuntimeConfigValid = false
 		snapshot, ok := snapshots[agents[index].RuntimeConfigSnapshotID]
@@ -214,6 +215,16 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 		agents[index].CodexAccountID = snapshot.CodexAccountID
 		agents[index].AgyAccountID = snapshot.AgyAccountID
 		agents[index].ClaudeAccountID = snapshot.ClaudeAccountID
+		if id := snapshot.ClaudeAccountID; id != "" {
+			name, loaded := claudeAccountNames[id]
+			if !loaded {
+				if account, err := s.store.ClaudeAccount(ctx, id); err == nil {
+					name = emptyAs(account.Label, account.Email)
+				}
+				claudeAccountNames[id] = name
+			}
+			agents[index].ClaudeAccountName = name
+		}
 		agents[index].AccountMode = snapshot.AccountMode
 		agents[index].ReasoningEffort = snapshot.ReasoningEffort
 		agents[index].StreamIdleTimeoutMS = snapshot.StreamIdleTimeoutMS

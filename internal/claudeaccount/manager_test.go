@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,7 +51,13 @@ if [ "$*" = 'auth status --json' ]; then
   logged-out) echo '{"loggedIn":false}'; exit 1;;
   missing-status) echo '{"message":"fixture-private-diagnostic"}'; exit 0;;
  esac
- printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.test","orgName":"Example","subscriptionType":"pro"}'
+ email='fixture@example.test'
+ if grep -q fixture-other-refresh .credentials.json; then
+  email='other@example.test'
+ elif grep -q fixture-email-less .credentials.json; then
+  email=''
+ fi
+ printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%s","orgName":"Example","subscriptionType":"pro"}\n' "$email"
  exit
 fi
 [ "$*" = 'auth login --claudeai' ]
@@ -238,6 +245,66 @@ func TestClaudeImportPreservesHostAndExistingCredential(t *testing.T) {
 	requireCleanProfiles(t, tmp)
 }
 
+func TestClaudeImportWhileAccountDeleting(t *testing.T) {
+	m, _, _ := fixtureManager(t)
+	ctx := t.Context()
+	old, err := m.ImportJSON(ctx, fixtureCredential, "Old account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := m.LockAccount(ctx, old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer unlock()
+		if err := m.Delete(ctx, old.ID); err != nil {
+			t.Fatal(err)
+		}
+		emailLess := strings.Replace(fixtureCredential, `"subscriptionType":"pro"`, `"subscriptionType":"fixture-email-less"`, 1)
+		for _, incoming := range []struct{ name, raw string }{{"email", fixtureCredential}, {"refresh token", emailLess}} {
+			short, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, err := m.ImportJSON(short, incoming.raw, "")
+			expired := short.Err()
+			cancel()
+			if expired != nil {
+				t.Fatalf("%s import waited for the held account lock: %v", incoming.name, err)
+			}
+			if err == nil || !strings.Contains(err.Error(), "deletion is in progress") {
+				t.Fatalf("%s import did not report pending deletion: %v", incoming.name, err)
+			}
+		}
+
+		short, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		otherRaw := strings.Replace(fixtureCredential, "fixture-refresh", "fixture-other-refresh", 1)
+		other, err := m.ImportJSON(short, otherRaw, "Other account")
+		if err != nil || other.Email != "other@example.test" || other.ID == old.ID {
+			t.Fatalf("other email could not import while the old lock was held: %v", err)
+		}
+		if err := m.Reconcile(short); err != nil {
+			t.Fatalf("Reconcile was blocked by a held account lock: %v", err)
+		}
+		if _, ok := m.secrets.ClaudeCredential(old.CredentialRef); !ok {
+			t.Fatal("old credential was removed before the holder released the lock")
+		}
+		if err := m.Select(short, other.ID); err != nil {
+			t.Fatalf("Reconcile removed the other account's credential: %v", err)
+		}
+	}()
+	awaitClaudeAccountDeleted(t, m, old)
+	fresh, err := m.ImportJSON(ctx, fixtureCredential, "New account")
+	if err != nil || fresh.Email != old.Email || fresh.ID == old.ID || fresh.CredentialRef == old.CredentialRef {
+		t.Fatalf("reimport after cleanup did not create a new account: %v", err)
+	}
+	if _, ok := m.secrets.ClaudeCredential(old.CredentialRef); ok {
+		t.Fatal("reimport restored the old credential reference")
+	}
+	if err := m.Select(ctx, fresh.ID); err != nil {
+		t.Fatalf("replacement was not usable: %v", err)
+	}
+}
+
 func TestClaudeProfileRefreshCleanupAndAccountLock(t *testing.T) {
 	m, _, _ := fixtureManager(t)
 	ctx := t.Context()
@@ -249,14 +316,12 @@ func TestClaudeProfileRefreshCleanupAndAccountLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unlock = sync.OnceFunc(unlock)
 	defer unlock()
 	waiting, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
 	defer cancel()
 	if _, err := m.LockAccount(waiting, account.ID); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lock did not serialize: %v", err)
-	}
-	if err := m.Delete(ctx, account.ID); !errors.Is(err, store.ErrClaudeAccountInUse) {
-		t.Fatalf("in-flight account deletion: %v", err)
 	}
 	dir := filepath.Join(t.TempDir(), "config")
 	runner := workspace.LocalRunner{}
@@ -300,6 +365,134 @@ func TestClaudeProfileRefreshCleanupAndAccountLock(t *testing.T) {
 	_, raw, err = m.credential(ctx, account.ID)
 	if err != nil || raw != refresh {
 		t.Fatal("failed sync overwrote stored credential")
+	}
+
+	deleteCtx, cancelDelete := context.WithTimeout(ctx, time.Second)
+	defer cancelDelete()
+	if err := m.Delete(deleteCtx, account.ID); err != nil {
+		t.Fatalf("delete waited while a Turn was preparing: %v", err)
+	}
+	if _, err := m.PrepareProfile(ctx, account.ID, item, runner, dir); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Turn preparation accepted a pending account: %v", err)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Turn preparation wrote a credential for the pending account: %v", err)
+	}
+	if _, ok := m.secrets.ClaudeCredential(account.CredentialRef); !ok {
+		t.Fatal("deletion removed the vault credential before preparation released the lock")
+	}
+	unlock()
+	awaitClaudeAccountDeleted(t, m, account)
+}
+
+func TestClaudeDeleteRetriesCredentialCleanup(t *testing.T) {
+	m, _, secretPath := fixtureManager(t)
+	ctx := t.Context()
+	account, err := m.ImportJSON(ctx, fixtureCredential, "Busy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the vault path prevents the secret store's atomic rename.
+	backup := secretPath + ".saved"
+	if err := os.Rename(secretPath, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(secretPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := m.Delete(requestCtx, account.ID); err != nil {
+		t.Fatalf("committed deletion returned a cleanup failure: %v", err)
+	}
+	cancel()
+	if item, err := m.store.ClaudeAccount(ctx, account.ID); err != nil || !item.DeletionPending {
+		t.Fatalf("cleanup failure lost the deletion marker: %v", err)
+	}
+	if err := m.Select(ctx, account.ID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("pending account became selectable: %v", err)
+	}
+	unlock, err := m.LockAccount(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer unlock()
+		if err := os.Remove(secretPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backup, secretPath); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	awaitClaudeAccountDeleted(t, m, account)
+	reopened, err := secrets.Open(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.ClaudeCredentialRefs()) != 0 {
+		t.Fatal("retry left a credential on disk")
+	}
+}
+
+func awaitClaudeAccountDeleted(t *testing.T, m *Manager, account domain.ClaudeAccount) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		item, err := m.store.ClaudeAccount(t.Context(), account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Status == domain.ClaudeAccountDeleted && !item.DeletionPending {
+			if _, ok := m.secrets.ClaudeCredential(account.CredentialRef); ok {
+				t.Fatal("credential survived the final deletion status")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("background deletion did not finish")
+}
+
+func TestClaudeReconcileFinishesInterruptedDeletion(t *testing.T) {
+	for _, stage := range []string{"marked", "secret removed"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			m, _, secretPath := fixtureManager(t)
+			account, err := m.ImportJSON(ctx, fixtureCredential, "Historical")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.store.MarkClaudeAccountForDeletion(ctx, account.ID); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "secret removed" {
+				if err := m.secrets.DeleteClaudeCredential(account.CredentialRef); err != nil {
+					t.Fatal(err)
+				}
+			}
+			vault, err := secrets.Open(secretPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted := New(ctx, m.store, vault, m.binary, nil, WithUsageEndpoint(m.usageEndpoint))
+			if err := restarted.Reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := restarted.Reconcile(ctx); err != nil {
+				t.Fatalf("repeated reconcile: %v", err)
+			}
+			deleted, err := m.store.ClaudeAccount(ctx, account.ID)
+			if err != nil || deleted.Status != domain.ClaudeAccountDeleted || deleted.DeletionPending || deleted.CredentialConfigured || deleted.Email != account.Email {
+				t.Fatalf("reconcile did not finish deletion: %v", err)
+			}
+			if refs := vault.ClaudeCredentialRefs(); len(refs) != 0 {
+				t.Fatal("reconcile left a credential")
+			}
+			reimported, err := restarted.ImportJSON(ctx, fixtureCredential, "Replacement")
+			if err != nil || reimported.ID == account.ID || reimported.Email != account.Email || reimported.CredentialRef == account.CredentialRef {
+				t.Fatalf("reimport did not create a separate account: %v", err)
+			}
+		})
 	}
 }
 

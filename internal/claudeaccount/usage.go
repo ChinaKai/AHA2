@@ -2,6 +2,7 @@ package claudeaccount
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,12 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 	// without starting another query or accessing the active Claude profile.
 	unlock, err := m.lockAccount(ctx, id, false)
 	if err != nil {
+		if errors.Is(err, ErrInUse) {
+			// The current lock holder may still be using a pending account.
+			if _, accountErr := m.activeAccount(ctx, id); accountErr != nil {
+				return domain.ClaudeAccount{}, accountErr
+			}
+		}
 		return domain.ClaudeAccount{}, err
 	}
 	defer unlock()
@@ -61,13 +68,12 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 		usageError = err.Error()
 	}
 	if err := m.store.UpdateClaudeAccountUsage(ctx, id, usage, usageError, status, time.Now().UTC()); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ClaudeAccount{}, ErrUnavailable
+		}
 		return item, ErrStorage
 	}
-	item, err = m.store.ClaudeAccount(ctx, id)
-	if err != nil {
-		return item, ErrStorage
-	}
-	return item, nil
+	return m.activeAccount(ctx, id)
 }
 
 func (m *Manager) usageForCredential(ctx context.Context, item domain.ClaudeAccount, raw string, validateStatus bool) (*domain.ClaudeAccountUsage, string, error) {

@@ -293,17 +293,33 @@ func (m *Manager) saveCredential(ctx context.Context, status authStatus, raw, la
 	wasExisting := err == nil
 	item := existing
 	if wasExisting {
-		unlock, err := m.LockAccount(ctx, item.ID)
+		if item.DeletionPending {
+			return domain.ClaudeAccount{}, ErrDeletionPending
+		}
+		// Never wait for a Turn while holding the gate shared with other
+		// imports and credential reconciliation.
+		unlock, err := m.lockAccount(ctx, item.ID, false)
 		if err != nil {
+			if errors.Is(err, ErrInUse) {
+				if current, lookupErr := m.store.ClaudeAccount(ctx, item.ID); lookupErr == nil && current.DeletionPending {
+					return domain.ClaudeAccount{}, ErrDeletionPending
+				}
+			}
 			return domain.ClaudeAccount{}, err
 		}
 		defer unlock()
 		item, err = m.store.ClaudeAccount(ctx, item.ID)
-		if err != nil || item.DeletionPending {
+		if err != nil {
 			return domain.ClaudeAccount{}, ErrUnavailable
 		}
+		if item.DeletionPending {
+			return domain.ClaudeAccount{}, ErrDeletionPending
+		}
+		// Deletion may have completed between lookup and lock acquisition.
+		wasExisting = item.Status != domain.ClaudeAccountDeleted
 		existing = item
-	} else {
+	}
+	if !wasExisting {
 		if label == "" {
 			label = status.Email
 		}
@@ -328,6 +344,10 @@ func (m *Manager) saveCredential(ctx context.Context, status authStatus, raw, la
 	}
 	if err != nil {
 		_ = m.secrets.DeleteClaudeCredential(item.CredentialRef)
+		// Deletion can mark the row even while the import holds its lock.
+		if wasExisting && errors.Is(err, sql.ErrNoRows) {
+			return domain.ClaudeAccount{}, ErrDeletionPending
+		}
 		return domain.ClaudeAccount{}, ErrStorage
 	}
 	if wasExisting {
@@ -341,7 +361,8 @@ func (m *Manager) findImportAccount(ctx context.Context, email, raw string) (dom
 		return m.store.ClaudeAccountByEmail(ctx, email)
 	}
 	// A standalone credentials file may have no account email. A repeated
-	// import of the same refresh token still identifies that credential.
+	// import of the same refresh token still identifies that credential,
+	// including while its account is pending deletion.
 	incoming, err := parseCredential(raw)
 	if err != nil {
 		return domain.ClaudeAccount{}, err
@@ -349,7 +370,7 @@ func (m *Manager) findImportAccount(ctx context.Context, email, raw string) (dom
 	if incoming.RefreshToken == "" {
 		return domain.ClaudeAccount{}, sql.ErrNoRows
 	}
-	items, err := m.store.ListClaudeAccounts(ctx)
+	items, err := m.store.ListClaudeAccountsIncludingPending(ctx)
 	if err != nil {
 		return domain.ClaudeAccount{}, err
 	}

@@ -374,7 +374,7 @@ func (s *Service) petModelAvailability(ctx context.Context, model domain.Model, 
 		return false, err.Error()
 	}
 	account, err := s.store.ClaudeAccount(ctx, claudeAccountID)
-	if err != nil || account.DeletionPending {
+	if err != nil || account.DeletionPending || account.Status == domain.ClaudeAccountDeleted {
 		return false, "所选 Claude 官方账号已删除，请重新选择账号"
 	}
 	if !account.CredentialConfigured {

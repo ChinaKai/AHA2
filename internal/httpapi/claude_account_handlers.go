@@ -8,7 +8,6 @@ import (
 	"net/http"
 
 	"github.com/ChinaKai/AHA2/internal/claudeaccount"
-	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -33,14 +32,18 @@ func writeClaudeAccountError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "claude_login_not_found")
 	case errors.Is(err, claudeaccount.ErrUnavailable), errors.Is(err, sql.ErrNoRows):
 		writeError(w, http.StatusNotFound, "claude_account_unavailable")
-	case errors.Is(err, store.ErrClaudeAccountInUse):
-		writeError(w, http.StatusConflict, "claude_account_in_use")
+	case errors.Is(err, claudeaccount.ErrDeletionPending):
+		writeErrorDetail(w, http.StatusConflict, claudeaccount.CodeAccountDeletionPending, claudeaccount.ErrDeletionPending.Error())
+	case errors.Is(err, claudeaccount.ErrInUse):
+		writeError(w, http.StatusConflict, claudeaccount.CodeAccountInUse)
 	case errors.Is(err, claudeaccount.ErrLoginState):
 		writeError(w, http.StatusConflict, "claude_login_not_accepting_callback")
 	case errors.Is(err, claudeaccount.ErrLocalUnavailable):
 		writeError(w, http.StatusConflict, "claude_local_login_unavailable")
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusGatewayTimeout, "claude_account_timeout")
+	case errors.Is(err, context.Canceled):
+		writeErrorDetail(w, http.StatusRequestTimeout, "claude_account_cancelled", "Claude account request was cancelled.")
 	case errors.Is(err, claudeaccount.ErrStorage), errors.Is(err, claudeaccount.ErrCleanup):
 		writeError(w, http.StatusInternalServerError, "claude_account_storage_failed")
 	default:
