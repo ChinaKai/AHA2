@@ -285,7 +285,26 @@ body.sidebar-resizing { cursor: col-resize; user-select: none; }
 .owner-actions { display: flex; align-items: center; gap: 2px; }
 .owner-block .icon-button { border: 0; background: transparent; color: var(--color-nav-muted); }
 .owner-block .icon-button:hover:not(:disabled), .sidebar .icon-button:hover:not(:disabled) { border-color: transparent; background: var(--color-nav-active); color: var(--color-nav-text); }
-.owner-block .owner-actions .icon-button { width: 30px; min-height: 30px; }
+/* The badge is absolutely positioned so the 30px settings button never shifts. */
+.owner-block .owner-actions .icon-button { position: relative; width: 30px; min-height: 30px; }
+.update-badge {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border: 1.5px solid var(--color-nav);
+  border-radius: 999px;
+  background: var(--color-danger);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  pointer-events: none;
+}
 .owner-block .avatar { min-height: 32px; padding: 0; border: 0; cursor: default; }
 /* Keep the full navigation and account controls above notes on short screens.
    CSS-only visibility preserves the locally saved text, colour and fold state.

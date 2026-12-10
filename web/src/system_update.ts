@@ -1,6 +1,7 @@
 import {api} from "./api.js";
 import {currentLocale, formatLocaleDateTime, type Locale} from "./i18n.js";
 import {renderMarkdown} from "./markdown.js";
+import {applyUpdateView, setUpdateAvailable} from "./update_badge.js";
 
 type Phase = "idle" | "checking" | "downloading" | "verifying" | "installing" | "restarting" | "succeeded" | "failed";
 type UpdateStatus = {
@@ -259,6 +260,9 @@ function rememberTarget(target: string): void {
 function accept(next: UpdateView): void {
   if (!next?.status || typeof next.current_version !== "string") throw new Error(label("checkFailed"));
   view = next;
+  // A finished upgrade means the new version is running; the badge must go.
+  if (next.status.state === "succeeded") setUpdateAvailable(false);
+  else applyUpdateView(next);
   reconnecting = false;
   if (active() && next.status.target_version) rememberTarget(next.status.target_version);
   if (next.status.state === "succeeded" && pendingTarget && next.status.target_version === pendingTarget &&

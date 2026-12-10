@@ -15,6 +15,7 @@ import type {LazyPage} from "./lazy_page.js";
 import {icon} from "./icons.js";
 import {createPetApprovalCounter, petApprovalFilterCount, petPendingApprovalBadge, petApprovalOptions, petApprovalRecommendation, renderPetApprovalDetail, renderPetApprovalFilters, selectedPetApprovalOption} from "./pet_approvals.js";
 import {applyLocale, normalizeLanguagePreference, startUITranslationObserver, t, tr, translateUI} from "./i18n.js";
+import {settingsButtonTitle, startUpdateBadge, stopUpdateBadge, updateBadgeButtonClass, updateBadgeMarkup} from "./update_badge.js";
 import {bindHardwarePanel, refreshHardwarePanel, stopHardwarePanel} from "./hardware_panel.js";
 import type {ResourcesTab} from "./resources.js";
 import type {MailResourcesData} from "./mail_resources.js";
@@ -2878,6 +2879,9 @@ async function bootstrap(): Promise<void> {
         applyLocale(general.general.language);
       }
       if (isWorkspaceViewer) return;
+      // Owner is signed in: one non-forced check drives the settings badge even
+      // when the update panel has never been opened.
+      startUpdateBadge();
       state.loading = false;
       state.hydrating = true;
       render();
@@ -4350,7 +4354,7 @@ function shell(content: string, options: {taskShell?: boolean; taskBand?: string
         <div class="sidebar-memo-body">${sidebarMemoItemsHTML()}<small id="sidebar-memo-status">已保存</small></div>
       </section>
       <div class="system-meta"><span>AHA2 ${escapeHTML(state.system.web_version || state.system.version || "dev")}</span><span id="system-uptime">${systemUptimeText()}</span></div>
-      <div class="owner-block"><button id="owner-avatar" class="avatar" type="button" title="Owner">O</button><div><strong>${escapeHTML(state.auth?.username || "Owner")}</strong><small>${t("owner.signedIn")}</small></div><div class="owner-actions"><button id="advanced-settings" class="icon-button" type="button" data-view="advanced" title="${t("owner.advanced")}" aria-label="${t("owner.advanced")}">${icon("settings")}</button><button id="logout" class="icon-button" title="${t("owner.logout")}">${icon("logout")}</button></div></div>
+      <div class="owner-block"><button id="owner-avatar" class="avatar" type="button" title="Owner">O</button><div><strong>${escapeHTML(state.auth?.username || "Owner")}</strong><small>${t("owner.signedIn")}</small></div><div class="owner-actions"><button id="advanced-settings" class="icon-button${updateBadgeButtonClass()}" type="button" data-view="advanced" title="${escapeHTML(settingsButtonTitle())}" aria-label="${escapeHTML(settingsButtonTitle())}">${icon("settings")}${updateBadgeMarkup()}</button><button id="logout" class="icon-button" title="${t("owner.logout")}">${icon("logout")}</button></div></div>
     </aside>
     ${taskShell ? "" : `<div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin="${SIDEBAR_MIN_WIDTH}" aria-valuemax="${SIDEBAR_MAX_WIDTH}" aria-valuenow="${state.sidebarWidth}" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>`}
     ${taskShell ? (options.taskBand || "") : ""}
@@ -7742,6 +7746,7 @@ async function loadAfterWebLogin(): Promise<void> {
   }
   await loadAll();
   openGlobalEvents();
+  startUpdateBadge();
 }
 
 function bindAuth(): void {
@@ -8153,6 +8158,7 @@ function bindCommon(): void {
       clearNavigationSnapshot();
       closeEvents();
       closeGlobalEvents();
+      stopUpdateBadge();
       render();
     });
   });

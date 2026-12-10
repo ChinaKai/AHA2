@@ -1298,7 +1298,7 @@ test("built web contains responsive application", async () => {
   assert.match(script, /以计划任务 <code>--data-dir<\/code> 的实际路径为准/);
   assert.match(i18n, /请使用实际数据目录中的 setup-token/);
   assert.match(script, /id="owner-avatar"/);
-  assert.match(script, /id="advanced-settings"[^>]*data-view="advanced"[^>]*aria-label="\$\{t\("owner\.advanced"\)\}"/);
+  assert.match(script, /id="advanced-settings"[^>]*data-view="advanced"[^>]*aria-label="\$\{escapeHTML\(settingsButtonTitle\(\)\)\}"/);
   assert.doesNotMatch(script, /ownerAvatarClicks\s*>=\s*5/);
   assert.match(script, /id="change-password-form"/);
   assert.match(script, /id="origin-validation-form"/);
@@ -3955,7 +3955,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const updateChunk = jsNames.find(name => name.startsWith("system_update."));
   assert.ok(dynamicImports.some(([, name]) => name === updateChunk), "system update must lazy-load from the entry");
   assert.ok(!seen.has(updateChunk), "system update must stay out of the first-screen chunks");
-  assert.ok([...seen.values()].every(text => !text.includes("/api/v1/system/update")), "version checks must stay in the lazy update chunk");
+  // The startup badge check is intentionally in the entry (it must run without
+  // opening the panel). Everything else about the update page stays lazy.
+  assert.ok([...seen.values()].every(text => !/\/api\/v1\/system\/update(?!\/check)/.test(text)), "version data must stay in the lazy update chunk");
   for (const [, name, chunkVersion] of dynamicImports) {
     assert.ok(jsNames.includes(name), `dynamic import target ${name} is missing`);
     assert.equal(chunkVersion, version, `${name} has a different build version`);
