@@ -19,6 +19,9 @@ const visibilityMinIntervalMs = 5 * 60_000;
 
 let available = false;
 let started = false;
+// Incremented on every start/stop. A response that arrives after logout (or
+// after a new session started) belongs to an older generation and is dropped.
+let generation = 0;
 let inFlight: Promise<boolean | undefined> | null = null;
 let lastAttemptAt = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -80,6 +83,7 @@ export function applyUpdateView(view: unknown): boolean {
 }
 
 async function checkOnce(): Promise<boolean | undefined> {
+  const requestGeneration = generation;
   lastAttemptAt = Date.now();
   try {
     const view = await api.request<UpdateAvailabilityView>(checkEndpoint, {
@@ -87,6 +91,8 @@ async function checkOnce(): Promise<boolean | undefined> {
       body: JSON.stringify({force: false}),
       signal: AbortSignal.timeout(checkTimeoutMs),
     });
+    // A late response must not revive the badge after stopUpdateBadge().
+    if (requestGeneration !== generation) return undefined;
     setUpdateAvailable(updateAvailableFromView(view));
     return available;
   } catch {
@@ -117,6 +123,7 @@ function onVisibilityChange(): void {
 export function startUpdateBadge(): void {
   if (started) return;
   started = true;
+  generation++;
   void checkUpdateBadge();
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
   if (typeof window !== "undefined") {
@@ -129,6 +136,10 @@ export function startUpdateBadge(): void {
 
 export function stopUpdateBadge(): void {
   started = false;
+  generation++;
+  // Let a later start issue a fresh check; the stale promise is dropped by the
+  // generation check even though it cannot be cancelled.
+  inFlight = null;
   if (timer !== undefined) {
     clearInterval(timer);
     timer = undefined;

@@ -93,3 +93,18 @@ test("concurrent callers share one in-flight check", async () => {
   assert.equal(calls, 1);
   assert.equal(badge.updateBadgeVisible(), false);
 });
+
+test("a response arriving after stop does not revive the badge", async () => {
+  badge.setUpdateAvailable(false);
+  let release;
+  globalThis.fetch = () => new Promise(resolve => {
+    release = () => resolve({ok: true, status: 200, json: async () => ({has_update: true})});
+  });
+  const pending = badge.checkUpdateBadge();
+  // Logout while the request is in flight.
+  badge.stopUpdateBadge();
+  release();
+  assert.equal(await pending, undefined);
+  assert.equal(badge.updateBadgeVisible(), false);
+  assert.equal(badge.updateBadgeMarkup(), "");
+});

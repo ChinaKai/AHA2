@@ -118,7 +118,7 @@ try {
   await startupCheck;
   assert.equal(requests.some(path => path.startsWith("/system_update.")), false, "the update panel stays lazy");
   assert.deepEqual(checks, [false], "startup detection is a single non-forced check");
-  assert.equal(await page.locator("#advanced-settings .update-badge").count(), 1, "startup detection renders the settings badge");
+  await page.locator("#advanced-settings .update-badge").waitFor();
   checks.length = 0;
   await page.evaluate(() => document.querySelector("[data-view=advanced]")?.click());
   const panel = page.locator("#system-update");
@@ -134,6 +134,16 @@ try {
   assert.equal(await panel.getByRole("link", {name: "查看 GitHub Release"}).getAttribute("href"), "https://github.com/ChinaKai/AHA2/releases/tag/v0.5.100");
   assert.doesNotMatch(await panel.textContent(), /diff --git/);
   assert.deepEqual(checks, [false]);
+
+  // The panel's own check must drive the badge in the same page session: no
+  // reload and no startup detection is involved in this pair.
+  found = false;
+  await panel.getByRole("button", {name: "检查更新"}).click();
+  await page.locator("#advanced-settings .update-badge").waitFor({state: "detached"});
+  found = true;
+  await panel.getByRole("button", {name: "检查更新"}).click();
+  await page.locator("#advanced-settings .update-badge").waitFor();
+  await panel.getByText("发现新版本 v0.5.100").waitFor();
 
   const upgrade = panel.getByRole("button", {name: "立即升级"});
   await upgrade.click();
@@ -159,7 +169,7 @@ try {
   await navigation;
   await panel.getByText("升级成功，当前运行 0.5.100。").waitFor();
   await panel.getByText("当前已是最新版本").waitFor();
-  assert.equal(await page.locator("#advanced-settings .update-badge").count(), 0, "badge clears after a successful upgrade");
+  await page.locator("#advanced-settings .update-badge").waitFor({state: "detached"});
   assert.equal(healthCalls >= 2, true);
   assert.equal(await upgrade.count(), 0);
 
