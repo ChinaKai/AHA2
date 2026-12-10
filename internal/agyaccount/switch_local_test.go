@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ func switchToken(email, access, refresh, expiry string) string {
 
 type switchAccountStore struct {
 	accounts []domain.AgyAccount
+	listErr  error
 }
 
 func (s *switchAccountStore) AgyAccount(_ context.Context, id string) (domain.AgyAccount, error) {
@@ -40,21 +42,24 @@ func (s *switchAccountStore) AgyAccount(_ context.Context, id string) (domain.Ag
 }
 
 func (s *switchAccountStore) ListAgyAccounts(context.Context) ([]domain.AgyAccount, error) {
-	return s.accounts, nil
+	return s.accounts, s.listErr
 }
 
 type switchCredentialStore struct {
 	tokens map[string]string
+	ops    []string
 	puts   int
 	putErr error
 }
 
 func (s *switchCredentialStore) AgyCredential(ref string) (string, bool) {
+	s.ops = append(s.ops, "read "+ref)
 	value, ok := s.tokens[ref]
 	return value, ok
 }
 
 func (s *switchCredentialStore) PutAgyCredential(ref, value string) error {
+	s.ops = append(s.ops, "write "+ref)
 	s.puts++
 	if s.putErr != nil {
 		return s.putErr
@@ -117,8 +122,10 @@ func TestSwitchLocalTokenComparison(t *testing.T) {
 		{"same token", switchSourceEmail, "source-access", "source-refresh", switchExpiry, nil, false},
 		{"newer local token", switchSourceEmail, "new-access", "source-refresh", switchLaterExpiry, nil, true},
 		{"newer catalog token", switchSourceEmail, "old-access", "source-refresh", "2099-01-01T09:00:00Z", nil, false},
-		{"different refresh token", switchSourceEmail, "new-access", "new-refresh", switchLaterExpiry, ErrLocalTokenDiverged, false},
+		{"different refresh token with newer local expiry", switchSourceEmail, "new-access", "new-refresh", switchLaterExpiry, nil, true},
+		{"different refresh token with newer catalog expiry", switchSourceEmail, "old-access", "old-refresh", "2099-01-01T09:00:00Z", nil, false},
 		{"different token with same expiry", switchSourceEmail, "new-access", "source-refresh", switchExpiry, ErrLocalTokenAmbiguous, false},
+		{"different refresh token with same expiry", switchSourceEmail, "source-access", "new-refresh", switchExpiry, ErrLocalTokenAmbiguous, false},
 		{"missing local refresh token", switchSourceEmail, "source-access", "", switchExpiry, ErrLocalRead, false},
 		{"unimported local login", "other@example.test", "other-access", "other-refresh", switchExpiry, nil, false},
 	} {
@@ -146,6 +153,9 @@ func TestSwitchLocalTokenComparison(t *testing.T) {
 				if catalog.tokens["source"] != original || catalog.puts != 1 {
 					t.Fatal("newer local token was not synced back")
 				}
+				if !slices.Equal(catalog.ops, []string{"read source", "write source", "read target"}) {
+					t.Fatalf("credential operations out of order: %v", catalog.ops)
+				}
 			} else if catalog.tokens["source"] != previous || catalog.puts != 0 {
 				t.Fatal("the catalog credential should have been preserved")
 			}
@@ -156,9 +166,24 @@ func TestSwitchLocalTokenComparison(t *testing.T) {
 func TestSwitchLocalGuards(t *testing.T) {
 	t.Run("same login is a no-op", func(t *testing.T) {
 		manager, host, accounts, catalog, _ := switchFixture()
+		original := switchToken(switchSourceEmail, "new-access", "new-refresh", switchLaterExpiry)
+		host.token = []byte(original)
+		accounts.listErr = errors.New("the source lookup must be skipped")
 		result, err := manager.switchLocal(t.Context(), "source", accounts, catalog)
-		if err != nil || result.LocalLogin.AccountID != "source" || result.SwitchedAt != nil || host.writes != 0 || catalog.puts != 0 {
+		if err != nil || result.LocalLogin.AccountID != "source" || result.SwitchedAt != nil ||
+			host.writes != 0 || string(host.token) != original || catalog.puts != 0 {
 			t.Fatal("the current login should be a no-op")
+		}
+	})
+	t.Run("source lookup failed", func(t *testing.T) {
+		manager, host, accounts, catalog, _ := switchFixture()
+		accounts.listErr = errors.New("fixture-private-detail")
+		original := bytes.Clone(host.token)
+		if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog); !errors.Is(err, ErrAccountStore) {
+			t.Fatalf("switch error = %v, want %v", err, ErrAccountStore)
+		}
+		if host.writes != 0 || !bytes.Equal(host.token, original) || len(catalog.ops) != 0 {
+			t.Fatal("the switch accessed a catalog credential or changed the local credential after a source lookup failure")
 		}
 	})
 	t.Run("source held by a Turn", func(t *testing.T) {
@@ -193,7 +218,7 @@ func TestSwitchLocalGuards(t *testing.T) {
 			h.read = func(int) error { return errors.New("fixture-private-detail") }
 		}, ErrLocalRead},
 		{"source sync failed", func(h *switchHostCredential, c *switchCredentialStore) {
-			h.token = []byte(switchToken(switchSourceEmail, "new-access", "source-refresh", switchLaterExpiry))
+			h.token = []byte(switchToken(switchSourceEmail, "new-access", "new-refresh", switchLaterExpiry))
 			c.putErr = errors.New("fixture-private-detail")
 		}, ErrAccountStore},
 	} {
@@ -206,6 +231,9 @@ func TestSwitchLocalGuards(t *testing.T) {
 			}
 			if host.writes != 0 || !bytes.Equal(host.token, original) {
 				t.Fatal("local credential was modified after a preflight failure")
+			}
+			if catalog.putErr != nil && !slices.Equal(catalog.ops, []string{"read source", "write source"}) {
+				t.Fatalf("unexpected credential operations after source sync failed: %v", catalog.ops)
 			}
 		})
 	}
@@ -226,7 +254,7 @@ func TestSwitchLocalRollback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, host, accounts, catalog, _ := switchFixture()
-			original := []byte(switchToken(switchSourceEmail, "new-access", "source-refresh", switchLaterExpiry))
+			original := []byte(switchToken(switchSourceEmail, "new-access", "new-refresh", switchLaterExpiry))
 			host.token = bytes.Clone(original)
 			bad := []byte(switchToken("other@example.test", "fixture-private-detail", "other-refresh", switchExpiry))
 			ctx, cancel := context.WithCancel(t.Context())

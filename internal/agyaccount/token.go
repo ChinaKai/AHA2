@@ -16,9 +16,8 @@ var ErrInvalidToken = errors.New("invalid agy token JSON")
 var errTokenIdentity = fmt.Errorf("%w: id_token_email must be an email address", ErrInvalidToken)
 
 type tokenIdentity struct {
-	email   string
-	expiry  time.Time
-	refresh string
+	email  string
+	expiry time.Time
 }
 
 func parseToken(data []byte) (tokenIdentity, error) {
@@ -38,10 +37,7 @@ func parseToken(data []byte) (tokenIdentity, error) {
 		if err != nil {
 			return identity, err
 		}
-		switch field {
-		case "refresh_token":
-			identity.refresh = value
-		case "expiry":
+		if field == "expiry" {
 			expiry, err := time.Parse(time.RFC3339Nano, value)
 			if err != nil {
 				return identity, fmt.Errorf("%w: token.expiry must be an RFC 3339 timestamp", ErrInvalidToken)

@@ -169,18 +169,26 @@ func (m *Manager) accountCredential(ctx context.Context, id string) (domain.AgyA
 }
 
 func readAccountCredential(ctx context.Context, id string, accounts agyAccountReader, credentials agyCredentialReader) (domain.AgyAccount, string, error) {
-	item, err := accounts.AgyAccount(ctx, id)
-	if errors.Is(err, sql.ErrNoRows) || item.DeletionPending {
-		return domain.AgyAccount{}, "", ErrAccountUnavailable
-	}
+	item, err := readAvailableAccount(ctx, id, accounts)
 	if err != nil {
-		return domain.AgyAccount{}, "", ErrAccountStore
+		return domain.AgyAccount{}, "", err
 	}
 	credential, ok := credentials.AgyCredential(item.CredentialRef)
 	if !ok {
 		return domain.AgyAccount{}, "", ErrAccountUnavailable
 	}
 	return item, credential, nil
+}
+
+func readAvailableAccount(ctx context.Context, id string, accounts agyAccountReader) (domain.AgyAccount, error) {
+	item, err := accounts.AgyAccount(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) || item.DeletionPending {
+		return domain.AgyAccount{}, ErrAccountUnavailable
+	}
+	if err != nil {
+		return domain.AgyAccount{}, ErrAccountStore
+	}
+	return item, nil
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {
