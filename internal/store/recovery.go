@@ -20,6 +20,17 @@ type RecoveryResult struct {
 // back with the process, so the row only needs to become retryable again.
 const PetApprovalRestartInterrupted = "服务重启导致执行中断，请重试"
 
+// The collaboration event identifies results whose original delivery queue
+// is the batch fallback. Standalone results use the ordinary Main inbox.
+const requeueLiveInboxFields = `
+	SET status=CASE WHEN source_kind IN (` + liveInboxResultSources + `) AND EXISTS (
+		SELECT 1 FROM collaboration_events event
+		WHERE event.batch_id=json_extract(agent_inbox.payload_json,'$.batch_id')
+		  AND event.child_turn_id=agent_inbox.source_turn_id
+	) THEN 'pending_collaboration' ELSE 'pending' END,
+	batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
+	recovery_attempts=recovery_attempts+1`
+
 func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (RecoveryResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -81,24 +92,17 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover inbox: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE agent_inbox
-		SET status='processed',processed_at=?
-		WHERE status='delivered_in_turn' AND source_kind IN ('agent_result','agent_error')
-		  AND delivered_turn_id IN (SELECT id FROM turns WHERE status='interrupted' AND finished_at=?)
-	`, finishedAt, finishedAt); err != nil {
-		return RecoveryResult{}, fmt.Errorf("recover delivered collaboration results: %w", err)
-	}
 	liveRequeueResult, err := tx.ExecContext(ctx, `
-		UPDATE agent_inbox
-		SET status='pending',batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
-		    recovery_attempts=recovery_attempts+1
+		UPDATE agent_inbox `+requeueLiveInboxFields+`
 		WHERE status IN ('claimed_in_turn','delivered_in_turn')
-		  AND delivered_turn_id IN (
+		  AND (delivered_turn_id IN (
 			SELECT interrupted.id
 			FROM turns interrupted
 			WHERE interrupted.status=? AND interrupted.finished_at=?
-		  )`,
+		  ) OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`) AND delivered_turn_id IN (
+			-- A crash can happen after the Turn ends but before its inbox sweep.
+			SELECT id FROM turns WHERE agent_id='main' AND status IN ('succeeded','failed','interrupted','blocked')
+		  )))`,
 		domain.TurnInterrupted, finishedAt,
 	)
 	if err != nil {

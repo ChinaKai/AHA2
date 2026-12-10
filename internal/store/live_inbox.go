@@ -68,6 +68,7 @@ type liveInboxEligibility struct {
 }
 
 const liveInboxCandidatePageSize = 50
+const liveInboxResultSources = `'agent_result','agent_error'`
 
 var liveChannelAnchorQuery = `
 	SELECT COALESCE(receipt.route_id,''),receipt.conversation_id,receipt.thread_id
@@ -188,9 +189,19 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 	}
 	eligibility := liveInboxEligibility{turn: turn}
 	now := time.Now().UTC()
+	if wait && agentID == "main" && after > 0 {
+		// Only a cursor sent back by Main proves it received the response.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agent_inbox SET status='processed',processed_at=?
+			WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND status='delivered_in_turn'
+			  AND sequence<=? AND source_kind IN (`+liveInboxResultSources+`)`,
+			timeString(now), turnID, after); err != nil {
+			return nil, err
+		}
+	}
 	var items []domain.AgentInboxItem
 	for len(items) < limit {
-		candidates, err := liveInboxCandidates(ctx, tx, taskID, agentID, roundID, after, wait)
+		candidates, err := liveInboxCandidates(ctx, tx, taskID, agentID, turn, after, wait)
 		if err != nil {
 			return nil, err
 		}
@@ -225,7 +236,11 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 		status, deliveredAt = "delivered_in_turn", timeString(now)
 	}
 	batches := map[string]bool{}
+	newDelivery := false
 	for _, item := range items {
+		if item.Status == "delivered_in_turn" {
+			continue
+		}
 		result, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status=?,claimed_at=?,delivered_turn_id=?,delivered_at=?
 			WHERE id=? AND status=?`, status, timeString(now), turnID, deliveredAt, item.ID, item.Status)
 		if err != nil {
@@ -234,6 +249,7 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 		if affected, _ := result.RowsAffected(); affected != 1 {
 			return nil, fmt.Errorf("live inbox item changed concurrently")
 		}
+		newDelivery = true
 		if item.Status == inboxPendingCollaboration {
 			batches[stringValue(item.Payload["batch_id"])] = true
 		}
@@ -243,7 +259,7 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 			return nil, err
 		}
 	}
-	if wait && len(items) > 0 {
+	if wait && newDelivery {
 		if err := markChannelTopicLiveHuman(ctx, tx, turnID); err != nil {
 			return nil, err
 		}
@@ -251,20 +267,30 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 	return items, tx.Commit()
 }
 
-func liveInboxCandidates(ctx context.Context, tx *sql.Tx, taskID, agentID, roundID string, after int64, wait bool) ([]domain.AgentInboxItem, error) {
+func liveInboxCandidates(ctx context.Context, tx *sql.Tx, taskID, agentID string, turn liveInboxTurn, after int64, wait bool) ([]domain.AgentInboxItem, error) {
 	sources := `'owner_message','peer_task_message','channel_group_message'`
 	statuses := `'pending'`
 	if wait && agentID == "main" {
-		sources += `,'agent_result','agent_error'`
+		sources += `,` + liveInboxResultSources
 		statuses += `,'pending_collaboration'`
 	} else if !wait {
 		sources += `,'pet_delegate_message','pet_wake'`
 	}
 	// With two eligible statuses, SQLite can prefer the sequence index to
 	// avoid sorting and scan the Agent's history on every empty poll.
-	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+` FROM agent_inbox INDEXED BY idx_agent_inbox_pending
-		WHERE task_id=? AND target_agent_id=? AND round_id=? AND status IN (`+statuses+`) AND sequence>?
-		  AND source_kind IN (`+sources+`) ORDER BY sequence LIMIT ?`, taskID, agentID, roundID, after, liveInboxCandidatePageSize)
+	candidates := `SELECT sequence FROM agent_inbox INDEXED BY idx_agent_inbox_pending
+		WHERE task_id=? AND target_agent_id=? AND round_id=? AND status IN (` + statuses + `) AND sequence>?
+		  AND source_kind IN (` + sources + `)`
+	args := []any{taskID, agentID, turn.roundID, after}
+	if wait && agentID == "main" {
+		candidates += ` UNION ALL
+			SELECT sequence FROM agent_inbox INDEXED BY idx_agent_inbox_live_delivery
+			WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND status='delivered_in_turn'
+			  AND sequence>? AND source_kind IN (` + liveInboxResultSources + `)`
+		args = append(args, turn.id, after)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+` FROM agent_inbox
+		WHERE sequence IN (`+candidates+`) ORDER BY sequence LIMIT ?`, append(args, liveInboxCandidatePageSize)...)
 	if err != nil {
 		return nil, err
 	}

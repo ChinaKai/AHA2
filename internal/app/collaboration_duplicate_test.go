@@ -366,11 +366,20 @@ func (f *collaborationDuplicateFixture) dispatchAndRead(t *testing.T, assignment
 	if err != nil || created != 1 {
 		t.Fatalf("dispatch: batch=%q created=%d err=%v", batchID, created, err)
 	}
-	messages, _, err := f.service.WaitAgentInbox(t.Context(), f.claims(), 0, 15*time.Second)
+	messages, cursor, err := f.service.WaitAgentInbox(t.Context(), f.claims(), 0, 15*time.Second)
 	if err != nil || len(messages) != 1 || messages[0].Payload["batch_id"] != batchID {
 		t.Fatalf("wait for %s: messages=%#v err=%v", batchID, messages, err)
 	}
+	f.confirmLiveOutcome(t, cursor)
 	return batchID
+}
+
+func (f *collaborationDuplicateFixture) confirmLiveOutcome(t *testing.T, cursor int64) {
+	t.Helper()
+	messages, next, err := f.service.WaitAgentInbox(t.Context(), f.claims(), cursor, time.Millisecond)
+	if err != nil || next != cursor || len(messages) != 0 {
+		t.Fatalf("confirm cursor %d: messages=%#v next=%d err=%v", cursor, messages, next, err)
+	}
 }
 
 func (f *collaborationDuplicateFixture) waitForCollaborationResults(t *testing.T, batchID string, count int) domain.CollaborationProgress {
@@ -466,11 +475,20 @@ func TestLiveCollaborationOutcomesAllowThreeAssignmentsInOneTurn(t *testing.T) {
 			message.Payload["batch_id"] != batch || message.Payload["child_turn_id"] != child.ID {
 			t.Fatalf("assignment %d inbox message=%#v", i+1, message)
 		}
-		cursor = next
+		// Simulate losing the response. The assignment stays blocked and the
+		// batch endpoint cannot deliver the outcome owned by inbox_wait.
+		reject()
 		progress, err = f.service.WaitAgentCollaboration(t.Context(), f.claims(), batch, 0, time.Second)
 		if err != nil || !progress.Complete || len(progress.Results) != 0 {
 			t.Fatalf("batch wait replayed a live result: progress=%#v err=%v", progress, err)
 		}
+		replayed, retryCursor, err := f.service.WaitAgentInbox(t.Context(), f.claims(), cursor, time.Second)
+		if err != nil || len(replayed) != 1 || retryCursor != next || replayed[0].ID != message.ID ||
+			replayed[0].Sequence != message.Sequence || replayed[0].Content != message.Content {
+			t.Fatalf("retry with old cursor %d: outcomes=%#v cursor=%d err=%v", cursor, replayed, retryCursor, err)
+		}
+		f.confirmLiveOutcome(t, next)
+		cursor = next
 	}
 	messages, _, err := f.service.WaitAgentInbox(t.Context(), f.claims(), 0, time.Millisecond)
 	if err != nil || len(messages) != 0 {
@@ -493,8 +511,16 @@ func TestLiveCollaborationOutcomesAllowThreeAssignmentsInOneTurn(t *testing.T) {
 }
 
 func TestUnreadLiveCollaborationOutcomeFallsBackToNextTurn(t *testing.T) {
-	for _, restart := range []bool{false, true} {
-		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		claimed bool
+		restart bool
+	}{
+		{name: "unclaimed at Turn end"},
+		{name: "unconfirmed at Turn end", claimed: true},
+		{name: "unconfirmed at restart", claimed: true, restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newCollaborationDuplicateFixture(t)
 			first := f.dispatchAndRead(t, "first")
 			second, created, err := f.submit(AgentAction{AgentID: "sub-001", Assignment: "unread second review"})
@@ -503,9 +529,16 @@ func TestUnreadLiveCollaborationOutcomeFallsBackToNextTurn(t *testing.T) {
 			}
 			read := f.waitForCollaborationResults(t, first, 1).Results[0]
 			unread := f.waitForCollaborationResults(t, second, 1).Results[0]
-			if restart {
-				if _, err := f.database.RecoverInterrupted(t.Context(), time.Now().UTC()); err != nil {
-					t.Fatal(err)
+			if tc.claimed {
+				messages, _, err := f.service.WaitAgentInbox(t.Context(), f.claims(), 0, time.Second)
+				if err != nil || len(messages) != 1 || messages[0].Payload["batch_id"] != second {
+					t.Fatalf("initial live claim of %q: messages=%#v err=%v", second, messages, err)
+				}
+			}
+			if tc.restart {
+				recovered, err := f.database.RecoverInterrupted(t.Context(), time.Now().UTC())
+				if err != nil || recovered.RequeuedInboxItems != 1 {
+					t.Fatalf("restart did not requeue the unconfirmed result: recovery=%#v err=%v", recovered, err)
 				}
 				if err := f.service.ResumePending(t.Context()); err != nil {
 					t.Fatal(err)

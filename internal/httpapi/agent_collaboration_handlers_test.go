@@ -102,6 +102,11 @@ func TestAgentCollaborationDuplicateAssignmentReturnsConflict(t *testing.T) {
 		t.Fatalf("rejected detail = %#v", item)
 	}
 
+	waitURL := server.URL + "/api/v1/agent/turn/inbox/wait"
+	response = agentRequest(t, waitURL, http.MethodPost, token, map[string]any{"timeout_seconds": 15})
+	if err := response.Body.Close(); err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("discard original HTTP response: status=%d err=%v", response.StatusCode, err)
+	}
 	coreURL := server.URL + "/api/v1/agent/core/mcp"
 	call := coreMCPCallTool(t, coreURL, token, "inbox_wait", map[string]any{"timeout_seconds": 15})
 	if call.Status != http.StatusOK || call.IsError {
@@ -117,14 +122,26 @@ func TestAgentCollaborationDuplicateAssignmentReturnsConflict(t *testing.T) {
 		waited.Messages[0].Payload["batch_id"] != firstBatchID || waited.NextCursor == 0 {
 		t.Fatalf("MCP inbox result: %#v", waited)
 	}
-	response, payload = post([]map[string]any{
+	review := []map[string]any{
 		{"agent_id": "sub-001", "title": "Review", "assignment": "review the work", "required": true},
+	}
+	if response, payload := post(review); response.StatusCode != http.StatusConflict {
+		t.Fatalf("reuse before cursor confirmation: %d %#v", response.StatusCode, payload)
+	}
+	response = agentRequest(t, waitURL, http.MethodPost, token, map[string]any{
+		"after_cursor": waited.NextCursor, "timeout_seconds": 1,
 	})
+	waited.Messages = nil
+	decodeResponse(t, response, &waited)
+	if response.StatusCode != http.StatusOK || len(waited.Messages) != 0 {
+		t.Fatalf("HTTP cursor confirmation: status=%d payload=%#v", response.StatusCode, waited)
+	}
+	response, payload = post(review)
 	if response.StatusCode != http.StatusAccepted || payload["ok"] != true || payload["batch_id"] == firstBatchID {
 		t.Fatalf("same-Turn reuse after MCP inbox_wait: %d %#v", response.StatusCode, payload)
 	}
 	secondBatchID := payload["batch_id"]
-	response = agentRequest(t, server.URL+"/api/v1/agent/turn/inbox/wait", http.MethodPost, token, map[string]any{
+	response = agentRequest(t, waitURL, http.MethodPost, token, map[string]any{
 		"after_cursor": waited.NextCursor, "timeout_seconds": 15,
 	})
 	waited.Messages = nil

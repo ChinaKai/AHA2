@@ -27,6 +27,7 @@ func TestLiveCollaborationAndBatchWaitShareDelivery(t *testing.T) {
 	}
 	var firstSequence int64
 	var previous int64
+	var inboxCursor int64
 	for _, kind := range []string{"agent_result", "agent_error"} {
 		batch := domain.CollaborationBatch{
 			ID: domain.NewID("batch"), TaskID: task.ID, RoundID: round.ID, ParentTurnID: parent.ID,
@@ -82,20 +83,34 @@ func TestLiveCollaborationAndBatchWaitShareDelivery(t *testing.T) {
 		// Both entry points race for the same result under BEGIN IMMEDIATE.
 		type claim struct {
 			count int
+			seq   int64
 			err   error
 		}
 		claims := make(chan claim, 2)
 		go func() {
-			items, err := database.ClaimOwnerInboxForTurn(ctx, task.ID, "main", round.ID, parent.ID, 0, 20)
-			claims <- claim{len(items), err}
+			items, err := database.ClaimOwnerInboxForTurn(ctx, task.ID, "main", round.ID, parent.ID, inboxCursor, 20)
+			result := claim{count: len(items), err: err}
+			if len(items) == 1 {
+				result.seq = items[0].Sequence
+			}
+			claims <- result
 		}()
 		go func() {
 			progress, err := database.ClaimCollaborationProgress(ctx, batch, parent.ID, 0, now)
-			claims <- claim{len(progress.Results), err}
+			claims <- claim{count: len(progress.Results), err: err}
 		}()
 		first, second := <-claims, <-claims
 		if first.err != nil || second.err != nil || first.count+second.count != 1 {
 			t.Fatalf("competing claims: %#v and %#v", first, second)
+		}
+		if claimed := max(first.seq, second.seq); claimed > 0 {
+			if _, blocked, err := database.AgentAssignmentStateForTurn(ctx, task.ID, agentID, parent.ID); err != nil || !blocked {
+				t.Fatalf("gate before live confirmation: blocked=%t err=%v", blocked, err)
+			}
+			inboxCursor = claimed
+			if items, err := database.ClaimOwnerInboxForTurn(ctx, task.ID, "main", round.ID, parent.ID, inboxCursor, 20); err != nil || len(items) != 0 {
+				t.Fatalf("confirm live outcome: items=%#v err=%v", items, err)
+			}
 		}
 		previous, blocked, err = database.AgentAssignmentStateForTurn(ctx, task.ID, agentID, parent.ID)
 		if err != nil || blocked || previous != sequence {
@@ -132,7 +147,7 @@ func TestLiveCollaborationAndBatchWaitShareDelivery(t *testing.T) {
 	}
 }
 
-func TestLiveCollaborationMigrationPreservesV184Routes(t *testing.T) {
+func TestLiveCollaborationMigrationRepairsV184DuplicateOutcomes(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "aha2.db")
@@ -154,10 +169,6 @@ func TestLiveCollaborationMigrationPreservesV184Routes(t *testing.T) {
 		SourceAgentID: child.AgentID, SourceKind: "agent_result", SourceTurnID: child.ID,
 		Content: "old routed result", Status: "processed", CreatedAt: time.Now().UTC(),
 	}
-	if inserted, err := database.EnqueueAgentRoute(ctx, result); err != nil || !inserted {
-		t.Fatalf("seed old result: inserted=%t err=%v", inserted, err)
-	}
-
 	// Recreate the v184 index and batch layout with populated rows, then
 	// exercise the normal store startup and migration path twice.
 	for _, statement := range []string{
@@ -174,6 +185,15 @@ func TestLiveCollaborationMigrationPreservesV184Routes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	conflict := result
+	conflict.ID, conflict.SourceKind = domain.NewID("inbox"), "agent_error"
+	conflict.Content, conflict.Status = "contradicts the persisted succeeded Turn", "pending"
+	if inserted, err := database.EnqueueAgentRoute(ctx, conflict); err != nil || !inserted {
+		t.Fatalf("seed conflicting v184 outcome: inserted=%t err=%v", inserted, err)
+	}
+	if inserted, err := database.EnqueueAgentRoute(ctx, result); err != nil || !inserted {
+		t.Fatalf("seed old result: inserted=%t err=%v", inserted, err)
+	}
 	for range 2 {
 		if err := database.Close(); err != nil {
 			t.Fatal(err)
@@ -188,6 +208,13 @@ func TestLiveCollaborationMigrationPreservesV184Routes(t *testing.T) {
 		if err := database.db.QueryRowContext(ctx, `SELECT content FROM agent_inbox WHERE id=?`, id).Scan(&content); err != nil || content != expected {
 			t.Fatalf("v184 inbox row %s: content=%q err=%v", id, content, err)
 		}
+	}
+	var outcomes, conflicts int
+	if err := database.db.QueryRowContext(ctx, `
+		SELECT COUNT(*),COALESCE(SUM(id=?),0) FROM agent_inbox
+		WHERE source_turn_id=? AND source_kind IN ('agent_result','agent_error')`, conflict.ID, child.ID).
+		Scan(&outcomes, &conflicts); err != nil || outcomes != 1 || conflicts != 0 {
+		t.Fatalf("after migration: outcomes=%d conflicts=%d err=%v", outcomes, conflicts, err)
 	}
 	progress, err := database.CollaborationProgress(ctx, batchID, 0)
 	if err != nil || len(progress.Results) != 1 || progress.Results[0].Content != "old batch event" {

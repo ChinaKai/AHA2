@@ -497,7 +497,7 @@ func coreMCPTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "inbox_wait",
-			Description: "Claim this Turn's live inbox, including terminal sub-agent outcomes on Main. Reuse next_cursor as after_cursor. Timeout returns an empty list.",
+			Description: "Claim live messages. On Main, reuse next_cursor as after_cursor to confirm sub-agent outcomes before reassigning. Retry a lost response with the old cursor.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

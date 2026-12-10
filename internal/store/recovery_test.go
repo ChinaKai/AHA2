@@ -201,8 +201,20 @@ func TestRecoverInterruptedRequeuesLiveInTurnInbox(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	outcome := domain.AgentInboxItem{
+		ID: domain.NewID("inbox"), TaskID: task.ID, RoundID: round.ID, TargetAgentID: "main",
+		SourceAgentID: "sub-001", SourceKind: "agent_error", SourceTurnID: domain.NewID("turn"),
+		Content: "standalone sub-agent outcome", CreatedAt: now,
+	}
+	if inserted, err := database.EnqueueAgentRoute(ctx, outcome); err != nil || !inserted {
+		t.Fatalf("enqueue standalone outcome: inserted=%t err=%v", inserted, err)
+	}
+	claimed, err := database.ClaimOwnerInboxForTurn(ctx, task.ID, "main", round.ID, turn.ID, 0, 20)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != outcome.ID {
+		t.Fatalf("claim standalone outcome: items=%#v err=%v", claimed, err)
+	}
 	recovered, err := database.RecoverInterrupted(ctx, now.Add(time.Second))
-	if err != nil || recovered.Turns != 1 || recovered.RequeuedInboxItems != 1 {
+	if err != nil || recovered.Turns != 1 || recovered.RequeuedInboxItems != 2 {
 		t.Fatalf("recovery=%#v err=%v", recovered, err)
 	}
 	var status, deliveredTurnID, deliveredAt string
@@ -214,5 +226,9 @@ func TestRecoverInterruptedRequeuesLiveInTurnInbox(t *testing.T) {
 	}
 	if status != "pending" || deliveredTurnID != "" || deliveredAt != "" {
 		t.Fatalf("live inbox status=%q delivered_turn=%q delivered_at=%q", status, deliveredTurnID, deliveredAt)
+	}
+	items, err := database.PendingAgentInbox(ctx, task.ID, "main")
+	if err != nil || len(items) != 2 || items[0].ID != inboxID || items[1].ID != outcome.ID {
+		t.Fatalf("normal inbox after restart: items=%#v err=%v", items, err)
 	}
 }

@@ -127,16 +127,22 @@ func (s *Service) WaitAgentInbox(
 		}
 		if len(items) > 0 {
 			messages := make([]domain.LiveInboxMessage, 0, len(items))
+			newCount := 0
 			for _, item := range items {
 				messages = append(messages, liveInboxMessage(item))
+				if item.Status != "delivered_in_turn" {
+					newCount++
+				}
 				if item.Sequence > after {
 					after = item.Sequence
 				}
 			}
-			s.emit(ctx, call.Task.ID, "inbox", call.Turn.ID, "agent_inbox_delivered_in_turn", map[string]any{
-				"round_id": call.Turn.RoundID, "turn_id": call.Turn.ID, "agent_id": call.Turn.AgentID,
-				"message_count": len(messages), "next_cursor": after,
-			})
+			if newCount > 0 {
+				s.emit(ctx, call.Task.ID, "inbox", call.Turn.ID, "agent_inbox_delivered_in_turn", map[string]any{
+					"round_id": call.Turn.RoundID, "turn_id": call.Turn.ID, "agent_id": call.Turn.AgentID,
+					"message_count": newCount, "next_cursor": after,
+				})
+			}
 			return messages, after, nil
 		}
 		select {

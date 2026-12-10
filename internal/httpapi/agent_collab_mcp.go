@@ -332,7 +332,7 @@ func agentCollabMCPTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "collab_batch_submit",
-			Description: "Submit a sub-agent batch as Main in auto mode. Reassign a sub after receiving its previous terminal outcome.",
+			Description: "Submit a batch as Main in auto mode. Reassign a sub after confirming its previous terminal outcome.",
 			InputSchema: object(map[string]any{
 				"actions": map[string]any{
 					"type": "array", "minItems": 1, "maxItems": 8,

@@ -666,7 +666,7 @@ func agentAssignmentStateForTurn(ctx context.Context, db agentAssignmentQueryer,
 			  AND (child.id=member.child_turn_id OR (
 				member.batch_id IS NULL AND assignment.batch_id<>'' AND child.inbox_batch_id=assignment.batch_id
 			  ))
-			  AND outcome.target_agent_id='main' AND outcome.status IN ('delivered_in_turn','processed')
+			  AND outcome.target_agent_id='main' AND outcome.status='processed'
 		)
 		FROM agent_inbox assignment
 		LEFT JOIN collaboration_members member
@@ -795,7 +795,8 @@ func (s *Store) PendingAgentInbox(ctx context.Context, taskID, agentID string) (
 }
 
 // ClaimOwnerInboxForTurn claims eligible messages, including sub-agent results,
-// for inbox/wait. Rows stay ordered by inbox sequence within the current Round.
+// for inbox/wait. The cursor confirms earlier results and replays unconfirmed
+// results above it within this Turn. Rows stay ordered by inbox sequence.
 func (s *Store) ClaimOwnerInboxForTurn(
 	ctx context.Context,
 	taskID, agentID, roundID, turnID string,
@@ -815,24 +816,24 @@ func (s *Store) MarkLiveInboxProcessedForTurn(ctx context.Context, turnID string
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE agent_inbox
 		SET status='processed',processed_at=?
-		WHERE delivered_turn_id=? AND status='delivered_in_turn'`,
+		WHERE delivered_turn_id=? AND status='delivered_in_turn'
+		  AND source_kind NOT IN (`+liveInboxResultSources+`)`,
 		timeString(processedAt), turnID,
 	)
 	return err
 }
 
-// RequeueClaimedInboxForTurn returns live-injection claims that were never
-// acknowledged before the turn ended. The message stays Pending for the next
-// turn, so a backend crash between claim and steer cannot lose it.
+// RequeueClaimedInboxForTurn returns unconfirmed live-injection claims and
+// inbox/wait results to their original delivery queues when a Turn ends.
 func (s *Store) RequeueClaimedInboxForTurn(ctx context.Context, turnID string) (int, error) {
 	if turnID == "" {
 		return 0, nil
 	}
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE agent_inbox
-		SET status='pending',batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
-		    recovery_attempts=recovery_attempts+1
-		WHERE delivered_turn_id=? AND status='claimed_in_turn'`,
+		UPDATE agent_inbox `+requeueLiveInboxFields+`
+		WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND (
+			status='claimed_in_turn' OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`))
+		)`,
 		turnID,
 	)
 	if err != nil {

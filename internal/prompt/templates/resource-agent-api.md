@@ -98,6 +98,8 @@ Poll live messages queued for this active Turn:
 
 \`POST /api/v1/agent/turn/inbox/wait\` returns source metadata, content, and `next_cursor`. Process each delivered message according to its source authority. On Main, `agent_result` and `agent_error` carry terminal sub-agent outcomes with the `sub_agent` authority.
 
+Pass `next_cursor` back as `after_cursor` to confirm those outcomes. If the response was lost, retry with the previous cursor to recover them in the same Turn.
+
 - Verified Owner stop/cancel means stop the affected work and preserve unrelated work.
 - A correction or problem report adds constraints or repairs the affected step; it does not automatically replace the goal.
 - An explicit Owner request to do something else replaces or pauses the current objective.
@@ -129,9 +131,9 @@ The dispatch response includes `batch_id`. Sub results are not injected into a r
 {"after_cursor":0,"timeout_seconds":20}
 ```
 
-`POST /api/v1/agent/collaboration/batches/{batch}/wait` long-polls server-side for up to 30 seconds. Process returned `results`, retain its batch `next_cursor`, and call again while `complete=false`. Main can also receive terminal outcomes through `inbox_wait` using its separate inbox cursor. Once an outcome has been received through either path, Main can submit a new assignment for that sub-agent in the same Turn. If a wait times out with pending agents, continue useful work or wait again. `main_followup` remains an accepted compatibility alias for `integration_instructions`.
+`POST /api/v1/agent/collaboration/batches/{batch}/wait` long-polls server-side for up to 30 seconds. Process returned `results`, retain its batch `next_cursor`, and call again while `complete=false`. Main can reassign a sub-agent in the same Turn after reading its outcome with `collab_batch_wait`, or after confirming it with the next `inbox_wait` using the separate inbox cursor. If a wait times out with pending agents, continue useful work or wait again. `main_followup` remains an accepted compatibility alias for `integration_instructions`.
 
-If Main ends before a batch completes, AHA wakes it after the first unread result and briefly coalesces near-simultaneous completions. Process the supplied incremental results, continue polling every open batch from its supplied cursor, and give the one final answer only after all batches are complete.
+If Main ends with unfinished work or unconfirmed outcomes, AHA wakes it for outstanding results and briefly coalesces near-simultaneous completions. Process the supplied results, continue polling every open batch from its supplied cursor, and give the final answer after all batches are complete.
 
 Task creation is Main-only, stays inside the current Project, and inherits the current runtime when model fields are omitted. To select another configured runtime, first read the project runtime list and submit its exact non-secret fields.
 

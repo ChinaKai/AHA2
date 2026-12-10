@@ -4485,6 +4485,27 @@ func (s *Store) migrateLiveCollaborationResults(ctx context.Context) error {
 		`CREATE INDEX idx_agent_inbox_assignment_turn
 		 ON agent_inbox(task_id,target_agent_id,source_turn_id,sequence)
 		 WHERE source_kind='assignment'`,
+		// Older indexes allowed success and error rows for the same child.
+		// Prefer the route to Main from that child and the persisted terminal
+		// status, then the earliest row as a stable tie-breaker.
+		`WITH ranked_outcomes AS (
+			SELECT inbox.sequence, ROW_NUMBER() OVER (
+				PARTITION BY inbox.source_turn_id
+				ORDER BY (inbox.target_agent_id='main' AND inbox.task_id=child.task_id
+				          AND inbox.source_agent_id=child.agent_id) IS TRUE DESC,
+				         CASE child.status
+				           WHEN 'succeeded' THEN inbox.source_kind='agent_result'
+				           WHEN 'failed' THEN inbox.source_kind='agent_error'
+				           WHEN 'interrupted' THEN inbox.source_kind='agent_error'
+				           WHEN 'blocked' THEN inbox.source_kind='agent_error'
+				           ELSE 0
+				         END DESC,
+				         inbox.sequence
+			) AS rank
+			FROM agent_inbox inbox LEFT JOIN turns child ON child.id=inbox.source_turn_id
+			WHERE inbox.source_turn_id<>'' AND inbox.source_kind IN ('agent_result','agent_error')
+		)
+		DELETE FROM agent_inbox WHERE sequence IN (SELECT sequence FROM ranked_outcomes WHERE rank>1)`,
 		`CREATE UNIQUE INDEX idx_agent_inbox_outcome_turn
 		 ON agent_inbox(source_turn_id)
 		 WHERE source_turn_id<>'' AND source_kind IN ('agent_result','agent_error')`,

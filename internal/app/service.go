@@ -170,7 +170,7 @@ func duplicateAssignmentRejection(agentID, turnID string) *CollaborationAssignme
 		AgentID: agentID,
 		Code:    CollaborationAssignmentDuplicate,
 		Reason:  CollaborationAssignmentDuplicateInTurn,
-		Message: fmt.Sprintf("子 Agent %s 在当前 Main Turn（%s）已有 assignment 或刚被另一个请求派发；请先领取上一条 assignment 的终态结果。", agentID, turnID),
+		Message: fmt.Sprintf("子 Agent %s 在当前 Main Turn（%s）已有 assignment 或刚被另一个请求派发。请先确认上一条终态结果。通过 inbox_wait 领取时，用 next_cursor 再轮询一次确认。", agentID, turnID),
 	}
 }
 
