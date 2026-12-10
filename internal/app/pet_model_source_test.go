@@ -447,7 +447,7 @@ func TestPetOfficialAutoSelectRequiresSingleReadyAccount(t *testing.T) {
 		}
 	}
 	// Only one ready account offers the model, so it is selected automatically.
-	if _, err := fixture.service.resolvePetRuntimeSelection(fixture.ctx, domain.ModelSourceOfficial, "", "gpt-pet-shared", ""); err != nil {
+	if _, err := fixture.service.resolvePetRuntimeSelection(fixture.ctx, domain.ModelSourceOfficial, "", "gpt-pet-shared", "", ""); err != nil {
 		t.Fatalf("single ready account was not auto-selected: %v", err)
 	}
 
@@ -458,7 +458,7 @@ func TestPetOfficialAutoSelectRequiresSingleReadyAccount(t *testing.T) {
 	if err := fixture.database.UpsertCodexAccount(fixture.ctx, second); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.service.resolvePetRuntimeSelection(fixture.ctx, domain.ModelSourceOfficial, "", "gpt-pet-shared", ""); err == nil || !strings.Contains(err.Error(), "多个") {
+	if _, err := fixture.service.resolvePetRuntimeSelection(fixture.ctx, domain.ModelSourceOfficial, "", "gpt-pet-shared", "", ""); err == nil || !strings.Contains(err.Error(), "多个") {
 		t.Fatalf("ambiguous ready accounts were silently resolved: %v", err)
 	}
 
@@ -469,7 +469,7 @@ func TestPetOfficialAutoSelectRequiresSingleReadyAccount(t *testing.T) {
 	if err := fixture.database.UpsertCodexAccount(fixture.ctx, none); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.service.resolvePetRuntimeSelection(fixture.ctx, domain.ModelSourceOfficial, "", "gpt-pet-nobody", ""); err == nil || !strings.Contains(err.Error(), "没有可用") {
+	if _, err := fixture.service.resolvePetRuntimeSelection(fixture.ctx, domain.ModelSourceOfficial, "", "gpt-pet-nobody", "", ""); err == nil || !strings.Contains(err.Error(), "没有可用") {
 		t.Fatalf("unconfigured account counted as available: %v", err)
 	}
 }

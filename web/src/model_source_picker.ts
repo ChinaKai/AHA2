@@ -1,5 +1,5 @@
 import {currentLocale, tr} from "./i18n.js";
-import type {ClaudeAccount, ClaudeModelOption, CodexAccount, Model, Workspace, WorkspaceProbe} from "./types.js";
+import type {AgyAccount, ClaudeAccount, ClaudeModelOption, CodexAccount, Model, Workspace, WorkspaceProbe} from "./types.js";
 
 // This module is lazy-loaded on the pet/channel surfaces. The Chinese copy
 // stays here so the first-screen catalog does not grow for two secondary pages;
@@ -35,6 +35,9 @@ const agyCopy = {
   noModels: ["当前 Workspace 未检测到 agy 模型列表，请刷新 Workspace 状态", "No agy model list was detected. Refresh the Workspace status."],
   current: ["CLI 当前模型", "Current CLI model"],
   help: ["使用当前 Workspace 主机上的 Antigravity CLI 登录。", "Uses the Antigravity CLI login on this Workspace host."],
+  helpManaged: ["使用所选 Antigravity 账号的登录；凭据由 AHA 保管。", "Uses the selected Antigravity account login; AHA stores the credential."],
+  accountMissing: ["所选 Antigravity 账号已不存在", "The selected Antigravity account no longer exists"],
+  accountsUnloaded: ["暂时读不到 Antigravity 账号列表，保存会保留当前账号；刷新后可重新选择", "The Antigravity account list could not be loaded. Saving keeps the current account; refresh to choose again."],
 } as const;
 
 function agyText(key: keyof typeof agyCopy): string {
@@ -322,23 +325,88 @@ function nativeEntries(
   return {entries, reason};
 }
 
-function agyEntries(probe: WorkspaceProbe | undefined, saved: ModelSourceSelection): {entries: SourceModelEntry[]; reason: string} {
+function agyAccountName(account: AgyAccount): string {
+  return account.email && account.label !== account.email ? `${account.label} · ${account.email}` : account.label || account.email || account.id;
+}
+
+function agyModelLabel(value: string, current: string | undefined, owner?: string): string {
+  const model = value === "default" ? [agyText("current"), current].filter(Boolean).join(" · ") : value;
+  return owner ? `${owner} · ${model}` : model;
+}
+
+// agyEntries lists the Workspace login and, when the account list is loaded,
+// every managed Antigravity account. The model catalog still comes from the
+// target Workspace probe: every account offers the same detected models.
+function agyEntries(probe: WorkspaceProbe | undefined, saved: ModelSourceSelection, accounts?: AgyAccount[]): {entries: SourceModelEntry[]; reason: string} {
   const modelIDs = probe?.status === "ready" && Array.isArray(probe.model_ids) ? probe.model_ids.filter(Boolean) : [];
   let reason = "";
   if (!probe?.status) reason = agyText("notDetected");
   else if (probe.status === "not_installed") reason = agyText("notInstalled");
   else if (modelIDs.length === 0) reason = probe.error || agyText("noModels");
   const current = probe?.current_model_id;
-  const entries = modelIDs.length === 0 ? [] : [...new Set(["default", ...modelIDs])].map(value => ({
-    value, label: value === "default" ? [agyText("current"), current].filter(Boolean).join(" · ") : value,
-    accountID: "", disabled: false, reason: "",
-  }));
-  const savedWire = saved.source === "agy_native" ? String(saved.wireModel || "default") : "";
-  if (savedWire && !entries.some(entry => entry.value === savedWire)) {
-    entries.unshift({value: savedWire, label: savedWire === "default" ? agyText("current") : savedWire, accountID: "",
-      disabled: true, reason: reason || modelSourceText("modelNotInCatalog")});
+  const values = modelIDs.length === 0 ? [] : [...new Set(["default", ...modelIDs])];
+  const managed = Array.isArray(accounts);
+  const workspaceGroup = managed ? modelSourceText("claudeWorkspaceLogin") : undefined;
+  const entries: SourceModelEntry[] = [];
+  if (values.length > 0) {
+    for (const value of values) {
+      entries.push({
+        value, label: agyModelLabel(value, current, workspaceGroup), accountID: "",
+        disabled: false, reason: "", group: workspaceGroup,
+      });
+    }
+  } else if (managed) {
+    // Keep the Workspace login visible with its reason; account rows still
+    // need a detected model catalog before they can offer a choice.
+    entries.push({
+      value: "", label: workspaceGroup!, accountID: "",
+      disabled: true, reason: reason || agyText("noModels"), group: workspaceGroup,
+    });
   }
-  return {entries, reason};
+  if (values.length > 0 && managed) {
+    for (const account of accounts!) {
+      const name = agyAccountName(account);
+      if (!account.credential_configured) {
+        entries.push({
+          value: "", label: name, accountID: account.id,
+          disabled: true, reason: modelSourceText("noCredential"), group: name,
+        });
+        continue;
+      }
+      for (const value of values) {
+        entries.push({
+          value, label: agyModelLabel(value, current, name), accountID: account.id,
+          disabled: false, reason: "", group: name,
+        });
+      }
+    }
+  }
+  // A saved selection that is no longer offered stays visible (and selected)
+  // with its reason. An unloaded account list is not "the account is gone":
+  // the entry keeps the stored account so saving unrelated settings preserves
+  // it.
+  const savedWire = saved.source === "agy_native" ? String(saved.wireModel || "default") : "";
+  const savedAccount = savedWire !== "" ? String(saved.accountID || "") : "";
+  if (savedWire !== "" && !entries.some(entry => entry.value === savedWire && entry.accountID === savedAccount)) {
+    const account = (accounts || []).find(item => item.id === savedAccount);
+    const unloaded = savedAccount !== "" && !managed;
+    const savedReason = savedAccount === ""
+      ? reason || modelSourceText("modelNotInCatalog")
+      : unloaded ? agyText("accountsUnloaded")
+        : !account ? agyText("accountMissing")
+          : !account.credential_configured ? modelSourceText("noCredential")
+            : modelSourceText("modelNotInCatalog");
+    const owner = savedAccount === "" ? workspaceGroup : account ? agyAccountName(account) : savedAccount;
+    entries.unshift({
+      value: savedWire, label: agyModelLabel(savedWire, current, owner), accountID: savedAccount,
+      disabled: true, reason: savedReason, group: undefined, kept: unloaded,
+    });
+  }
+  let sourceReason = "";
+  if (!entries.some(entry => !entry.disabled)) {
+    sourceReason = reason || modelSourceText("noSelectable");
+  }
+  return {entries, reason: sourceReason};
 }
 
 export function petAgyProbe(workspaces: Workspace[], selected?: Workspace): WorkspaceProbe | undefined {
@@ -374,7 +442,7 @@ export function buildModelSourceOptions(
   accounts: CodexAccount[],
   claudeCatalog: ClaudeOfficialCatalog | undefined,
   selection: ModelSourceSelection = {},
-  options: {allowAuto?: boolean; agyProbe?: WorkspaceProbe; workspace?: Workspace; claudeAccounts?: ClaudeAccount[]} = {},
+  options: {allowAuto?: boolean; agyProbe?: WorkspaceProbe; workspace?: Workspace; claudeAccounts?: ClaudeAccount[]; agyAccounts?: AgyAccount[]} = {},
 ): SourceModelOption[] {
   const savedSource = normalizeModelSource(selection.source);
   const providers = providerEntries(models, selection);
@@ -410,7 +478,7 @@ export function buildModelSourceOptions(
     }
   }
   const officialSelectable = official.entries.some(entry => !entry.disabled);
-  const agy = agyEntries(options.agyProbe, {...selection, source: savedSource});
+  const agy = agyEntries(options.agyProbe, {...selection, source: savedSource}, options.agyAccounts);
   return [
     {
       source: "provider",
@@ -457,7 +525,8 @@ function savedEntryIndex(source: SourceModelOption, selection: ModelSourceSelect
       entry.accountID === String(selection.accountID || ""));
   }
   if (source.source === "agy_native") {
-    return source.entries.findIndex(entry => entry.value === String(selection.wireModel || "default"));
+    return source.entries.findIndex(entry => entry.value === String(selection.wireModel || "default") &&
+      entry.accountID === String(selection.accountID || ""));
   }
   return source.entries.findIndex(entry =>
     entry.value === String(selection.wireModel || "") &&
@@ -507,7 +576,7 @@ function entryHelpText(source: SourceModelOption, selected: SourceModelEntry | u
   if (!selected && source.reason) return source.reason;
   if (source.source === "provider") return modelSourceText("helpProvider");
   if (source.source === "official") return modelSourceText("helpOfficial");
-  if (source.source === "agy_native") return agyText("help");
+  if (source.source === "agy_native") return selected?.accountID ? agyText("helpManaged") : agyText("help");
   return selected?.accountID ? modelSourceText("helpClaudeManaged") : modelSourceText("helpClaudeNative");
 }
 
@@ -568,6 +637,7 @@ export type ModelSourcePick = {
   model_id: string;
   wire_model: string;
   codex_account_id: string;
+  agy_account_id: string;
 };
 
 // readModelSourceClaudeAccount returns the managed Claude account behind the
@@ -586,10 +656,13 @@ export function readModelSourceSelection(prefix: string): ModelSourcePick {
   const selected = model?.selectedOptions?.[0];
   const value = selected?.value || "";
   if (source === "official") {
-    return {model_source: "official", model_id: "", wire_model: value, codex_account_id: selected?.dataset.accountId || ""};
+    return {model_source: "official", model_id: "", wire_model: value, codex_account_id: selected?.dataset.accountId || "", agy_account_id: ""};
   }
-  if (source === "claude_native" || source === "agy_native") {
-    return {model_source: source, model_id: "", wire_model: value, codex_account_id: ""};
+  if (source === "agy_native") {
+    return {model_source: source, model_id: "", wire_model: value, codex_account_id: "", agy_account_id: selected?.dataset.accountId || ""};
   }
-  return {model_source: "provider", model_id: value, wire_model: "", codex_account_id: ""};
+  if (source === "claude_native") {
+    return {model_source: source, model_id: "", wire_model: value, codex_account_id: "", agy_account_id: ""};
+  }
+  return {model_source: "provider", model_id: value, wire_model: "", codex_account_id: "", agy_account_id: ""};
 }

@@ -88,7 +88,7 @@ func (s *Service) resolvePetFallbackModelInput(ctx context.Context, item domain.
 	if item.AgyAccountID != "" && source != domain.ModelSourceAgyNative {
 		return domain.FallbackModel{}, fmt.Errorf("agy_account_id 只能用于 agy_native 来源")
 	}
-	model, err := s.resolvePetRuntimeSelection(ctx, source, item.ModelID, item.WireModel, item.CodexAccountID, workspaceID)
+	model, err := s.resolvePetRuntimeSelection(ctx, source, item.ModelID, item.WireModel, item.CodexAccountID, item.AgyAccountID, workspaceID)
 	if err != nil {
 		return domain.FallbackModel{}, err
 	}
@@ -262,6 +262,9 @@ func (s *Service) assistantPrimaryFallback(ctx context.Context, assistant domain
 	}
 	if source == domain.ModelSourceClaudeNative {
 		item.ClaudeAccountID = strings.TrimSpace(assistant.PetClaudeAccountID)
+	}
+	if source == domain.ModelSourceAgyNative {
+		item.AgyAccountID = strings.TrimSpace(assistant.PetAgyAccountID)
 	}
 	return item, true
 }
@@ -695,6 +698,7 @@ func channelRuntimeFallbackModel(config map[string]any) domain.FallbackModel {
 		ModelID:         stringValue(config["model_id"]),
 		WireModel:       stringValue(config["wire_model"]),
 		CodexAccountID:  stringValue(config["codex_account_id"]),
+		AgyAccountID:    stringValue(config["agy_account_id"]),
 		ReasoningEffort: stringValue(config["reasoning_effort"]),
 	}.Normalized()
 }

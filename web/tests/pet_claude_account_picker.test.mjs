@@ -221,6 +221,7 @@ test("pet settings can pick a managed Claude account and model while the Workspa
     mounted.model.dispatch("change");
     assert.deepEqual(picker.readModelSourceSelection("pet-model"), {
       model_source: "claude_native", model_id: "", wire_model: "opus", codex_account_id: "",
+      agy_account_id: "",
     });
     assert.equal(picker.readModelSourceClaudeAccount("pet-model"), "claude-b");
   } finally {
@@ -252,7 +253,7 @@ test("pet settings load Claude accounts and send the selected account", () => {
   assert.match(assistant, /claudeAccounts: petModelContext\.claudeAccounts/);
   assert.match(assistant, /pet_claude_account_id: claudeAccountID/);
   assert.match(assistant, /readModelSourceClaudeAccount\("pet-model"\)/);
-  assert.match(assistant, /source === "claude_native" \? view\?\.pet_claude_account_id : view\?\.pet_codex_account_id/);
+  assert.match(assistant, /source === "claude_native" \? view\?\.pet_claude_account_id\s*:\s*source === "agy_native" \? view\?\.pet_agy_account_id\s*:\s*view\?\.pet_codex_account_id/);
 });
 
 test("a logged-in Workspace login and managed accounts are both offered, each labelled with its owner", () => {
@@ -293,6 +294,7 @@ test("a failed Claude account list keeps the saved managed account selected in t
       assert.deepEqual([mounted.model.selectedOptions[0]?.dataset.accountId, mounted.model.value], ["claude-a", "opus"], name);
       assert.deepEqual(picker.readModelSourceSelection("pet-model"), {
         model_source: "claude_native", model_id: "", wire_model: "opus", codex_account_id: "",
+        agy_account_id: "",
       }, name);
       assert.equal(picker.readModelSourceClaudeAccount("pet-model"), "claude-a", name);
       assert.match(mounted.help.textContent, /保存会保留当前账号/, name);

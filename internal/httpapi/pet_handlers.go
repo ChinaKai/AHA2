@@ -93,14 +93,15 @@ func (s *Server) updateOwnerPetSettings(writer http.ResponseWriter, request *htt
 	}
 	s.audit(request, "pet.settings", "assistant", view.Assistant.ID, map[string]any{
 		"enabled": view.Assistant.PetEnabled, "character": view.Assistant.Character, "pet_wake_mode": view.Assistant.PetWakeMode,
-		"brain_model_id": view.Assistant.BrainModelID, "actions": view.Assistant.PetActions, "pet_claude_account_id": view.Assistant.PetClaudeAccountID,
+		"brain_model_id": view.Assistant.BrainModelID, "actions": view.Assistant.PetActions, "pet_claude_account_id": view.Assistant.PetClaudeAccountID, "pet_agy_account_id": view.Assistant.PetAgyAccountID,
 	})
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok": true, "assistant": view.Assistant, "models": view.Models,
 		"model_name": view.ModelName, "brain_model_name": view.BrainModelName,
 		"pet_model_id": view.PetModelID, "pet_model_source": view.PetModelSource,
 		"pet_wire_model": view.PetWireModel, "pet_codex_account_id": view.PetCodexAccountID, "pet_claude_account_id": view.PetClaudeAccountID,
-		"pet_model_name": view.PetModelName, "pet_account_name": view.PetAccountName,
+		"pet_agy_account_id": view.PetAgyAccountID,
+		"pet_model_name":     view.PetModelName, "pet_account_name": view.PetAccountName,
 		"pet_model_label": view.PetModelLabel, "pet_model_available": view.PetModelAvailable,
 		"pet_model_unavailable_reason": view.PetModelUnavailableReason,
 		"pet_workspace_id":             view.PetWorkspaceID,

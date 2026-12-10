@@ -733,7 +733,7 @@ func mergeUnchangedChannelRuntime(incoming, stored map[string]any) map[string]an
 	for key, value := range incoming {
 		merged[key] = value
 	}
-	for _, key := range []string{"model_source", "model_id", "wire_model", "codex_account_id", "fallback_models"} {
+	for _, key := range []string{"model_source", "model_id", "wire_model", "codex_account_id", "agy_account_id", "fallback_models"} {
 		if value, ok := stored[key]; ok {
 			merged[key] = value
 		} else {
@@ -787,7 +787,7 @@ func sameChannelRuntimeSelection(incoming, stored map[string]any) bool {
 	if !compare("model_id", effectiveSource != domain.ModelSourceProvider) {
 		return false
 	}
-	for _, key := range []string{"wire_model", "codex_account_id"} {
+	for _, key := range []string{"wire_model", "codex_account_id", "agy_account_id"} {
 		if !compare(key, true) {
 			return false
 		}
@@ -867,9 +867,10 @@ func (s *Service) normalizeChannelPrimaryRuntimeConfig(ctx context.Context, work
 	modelID := strings.TrimSpace(stringField(config, "model_id"))
 	wireModel := strings.TrimSpace(stringField(config, "wire_model"))
 	accountID := strings.TrimSpace(stringField(config, "codex_account_id"))
-	if modelID == "" && wireModel == "" && accountID == "" &&
+	agyAccountID := strings.TrimSpace(stringField(config, "agy_account_id"))
+	if modelID == "" && wireModel == "" && accountID == "" && agyAccountID == "" &&
 		(requestedSource == "" || requestedSource == domain.ModelSourceProvider) {
-		return map[string]any{"model_id": "", "codex_account_id": ""}, nil
+		return map[string]any{"model_id": "", "codex_account_id": "", "agy_account_id": ""}, nil
 	}
 
 	executionWorkspace, _ := s.store.Workspace(ctx, workspaceID)
@@ -913,9 +914,12 @@ func (s *Service) normalizeChannelPrimaryRuntimeConfig(ctx context.Context, work
 		if accountID != "" {
 			return nil, fmt.Errorf("Provider 模型不能绑定 Codex 官方账号")
 		}
+		if agyAccountID != "" {
+			return nil, fmt.Errorf("Provider 模型不能绑定 Antigravity 账号")
+		}
 		return map[string]any{
 			"model_source": domain.ModelSourceProvider, "model_id": selected.ID,
-			"wire_model": "", "codex_account_id": "",
+			"wire_model": "", "codex_account_id": "", "agy_account_id": "",
 		}, nil
 
 	case domain.ModelSourceOfficial:
@@ -957,9 +961,12 @@ func (s *Service) normalizeChannelPrimaryRuntimeConfig(ctx context.Context, work
 		if !codexAccountOffersModel(account, wireModel) {
 			return nil, fmt.Errorf("所选模型 %q 不在 Codex 官方账号 %q 的可用模型列表中", wireModel, account.Label)
 		}
+		if agyAccountID != "" {
+			return nil, fmt.Errorf("Codex 官方模型不能绑定 Antigravity 账号")
+		}
 		return map[string]any{
 			"model_source": domain.ModelSourceOfficial, "model_id": domain.OfficialCodexModelID(account.ID, wireModel),
-			"wire_model": wireModel, "codex_account_id": account.ID,
+			"wire_model": wireModel, "codex_account_id": account.ID, "agy_account_id": "",
 		}, nil
 
 	case domain.ModelSourceClaudeNative:
@@ -981,13 +988,16 @@ func (s *Service) normalizeChannelPrimaryRuntimeConfig(ctx context.Context, work
 		if accountID != "" {
 			return nil, fmt.Errorf("Claude native 模型不能绑定 Codex 官方账号")
 		}
+		if agyAccountID != "" {
+			return nil, fmt.Errorf("Claude native 模型不能绑定 Antigravity 账号")
+		}
 		return map[string]any{
 			"model_source": domain.ModelSourceClaudeNative, "model_id": domain.ClaudeNativeModelID(wireModel),
-			"wire_model": wireModel, "codex_account_id": "",
+			"wire_model": wireModel, "codex_account_id": "", "agy_account_id": "",
 		}, nil
 	case domain.ModelSourceAgyNative:
 		if accountID != "" {
-			return nil, fmt.Errorf("Antigravity CLI 使用 Workspace 主机登录，不能绑定 Codex 官方账号")
+			return nil, fmt.Errorf("Antigravity CLI 不能绑定 Codex 官方账号")
 		}
 		wireModel = firstNonEmpty(wireModel, selected.WireModel, "default")
 		if modelID != "" && modelID != domain.AgyNativeModelID(wireModel) {
@@ -996,12 +1006,32 @@ func (s *Service) normalizeChannelPrimaryRuntimeConfig(ctx context.Context, work
 		if err := s.checkChannelAgyModel(ctx, workspaceID, wireModel); err != nil {
 			return nil, err
 		}
+		if err := s.validateChannelAgyAccount(ctx, agyAccountID); err != nil {
+			return nil, err
+		}
 		return map[string]any{
 			"model_source": domain.ModelSourceAgyNative, "model_id": domain.AgyNativeModelID(wireModel),
-			"wire_model": wireModel, "codex_account_id": "",
+			"wire_model": wireModel, "codex_account_id": "", "agy_account_id": agyAccountID,
 		}, nil
 	}
 	return nil, fmt.Errorf("model_source 必须是 provider、official、claude_native 或 agy_native")
+}
+
+// validateChannelAgyAccount checks a saved managed Antigravity account. An
+// empty ID is the Workspace login and needs no account row.
+func (s *Service) validateChannelAgyAccount(ctx context.Context, accountID string) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil
+	}
+	account, err := s.store.AgyAccount(ctx, accountID)
+	if err != nil || account.DeletionPending {
+		return fmt.Errorf("所选 Antigravity 账号已删除，请重新选择账号")
+	}
+	if !account.CredentialConfigured {
+		return fmt.Errorf("所选 Antigravity 账号尚未配置凭据")
+	}
+	return nil
 }
 
 func (s *Service) checkChannelAgyModel(ctx context.Context, workspaceID, wireModel string) error {
@@ -3631,7 +3661,7 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 		runtimeConfig = map[string]any{}
 	}
 	configured := false
-	for _, key := range []string{"model_source", "model_id", "wire_model", "codex_account_id"} {
+	for _, key := range []string{"model_source", "model_id", "wire_model", "codex_account_id", "agy_account_id"} {
 		if strings.TrimSpace(stringField(runtimeConfig, key)) != "" {
 			configured = true
 			break
@@ -3650,6 +3680,14 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 			modelID := stringField(normalized, "model_id")
 			wireModel := stringField(normalized, "wire_model")
 			accountID := stringField(normalized, "codex_account_id")
+			agyAccountID := stringField(normalized, "agy_account_id")
+			accountMode := ""
+			if source == domain.ModelSourceAgyNative {
+				accountMode = domain.AccountModeWorkspace
+				if agyAccountID != "" {
+					accountMode = domain.AccountModeManaged
+				}
+			}
 			effort := firstNonEmpty(stringField(runtimeConfig, "reasoning_effort"), "")
 			if model, modelErr := s.store.Model(ctx, modelID); modelErr == nil {
 				if effort == "" {
@@ -3665,7 +3703,7 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 				}
 				return channelRuntimeChoice{
 					Model: model, ModelSource: source, WireModel: firstNonEmpty(wireModel, model.WireModel),
-					CodexAccountID: accountID, ReasoningEffort: effort,
+					CodexAccountID: accountID, AgyAccountID: agyAccountID, AccountMode: accountMode, ReasoningEffort: effort,
 					ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
 				}, nil
 			}
@@ -3730,6 +3768,7 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 				}
 				return channelRuntimeChoice{
 					Model: model, ModelSource: domain.ModelSourceAgyNative, WireModel: wireModel,
+					AgyAccountID: agyAccountID, AccountMode: accountMode,
 					ReasoningEffort: effort, ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
 				}, nil
 			}
@@ -3775,7 +3814,7 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 		}
 		model, modelErr := s.store.Model(ctx, snapshot.ModelID)
 		accountID := snapshot.CodexAccountID
-		if modelErr != nil || !s.channelRuntimeModelAvailable(ctx, executionWorkspaceID, model, accountID, snapshot.WireModel) {
+		if modelErr != nil || !s.channelRuntimeModelAvailable(ctx, executionWorkspaceID, model, accountID, snapshot.AgyAccountID, snapshot.WireModel) {
 			continue
 		}
 		// A native snapshot is only usable when the machine that will run this
@@ -3788,9 +3827,14 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 				continue
 			}
 		}
+		accountMode := ""
+		if snapshot.AgyAccountID != "" {
+			accountMode = domain.AccountModeManaged
+		}
 		return channelRuntimeChoice{
 			Model: model, ModelSource: domain.RuntimeModelSource(snapshot.EnvGroupID, accountID),
 			WireModel: snapshot.WireModel, CodexAccountID: accountID,
+			AgyAccountID: snapshot.AgyAccountID, AccountMode: accountMode,
 			ReasoningEffort: firstNonEmpty(stringField(runtimeConfig, "reasoning_effort"), snapshot.ReasoningEffort), ProxyEnabled: boolFieldDefault(runtimeConfig, "proxy_enabled", snapshot.ProxyEnabled),
 		}, nil
 	}
@@ -3812,7 +3856,7 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 				if !account.CredentialConfigured || account.Status != "ready" {
 					continue
 				}
-				if s.channelRuntimeModelAvailable(ctx, executionWorkspaceID, model, account.ID, model.WireModel) {
+				if s.channelRuntimeModelAvailable(ctx, executionWorkspaceID, model, account.ID, "", model.WireModel) {
 					return channelRuntimeChoice{
 						Model: model, ModelSource: domain.ModelSourceOfficial, WireModel: model.WireModel,
 						CodexAccountID: account.ID, ReasoningEffort: firstNonEmpty(stringField(runtimeConfig, "reasoning_effort"), model.DefaultEffort),
@@ -3822,7 +3866,7 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 			}
 			continue
 		}
-		if s.channelRuntimeModelAvailable(ctx, executionWorkspaceID, model, "", model.WireModel) {
+		if s.channelRuntimeModelAvailable(ctx, executionWorkspaceID, model, "", "", model.WireModel) {
 			return channelRuntimeChoice{
 				Model: model, ModelSource: domain.ModelSourceProvider, WireModel: model.WireModel,
 				ReasoningEffort: firstNonEmpty(stringField(runtimeConfig, "reasoning_effort"), model.DefaultEffort), ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
@@ -3973,13 +4017,15 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (s *Service) channelRuntimeModelAvailable(ctx context.Context, workspaceID string, model domain.Model, accountID, wireModel string) bool {
+func (s *Service) channelRuntimeModelAvailable(ctx context.Context, workspaceID string, model domain.Model, accountID, agyAccountID, wireModel string) bool {
 	executionWorkspace, _ := s.store.Workspace(ctx, workspaceID)
 	if workspacepkg.CheckBackendProbe(executionWorkspace, model.Backend) != nil {
 		return false
 	}
 	if model.Source == domain.ModelSourceAgyNative {
-		return model.Backend == "agy" && accountID == "" && model.WireModel == wireModel && s.checkChannelAgyModel(ctx, workspaceID, wireModel) == nil
+		return model.Backend == "agy" && accountID == "" && model.WireModel == wireModel &&
+			s.checkChannelAgyModel(ctx, workspaceID, wireModel) == nil &&
+			s.validateChannelAgyAccount(ctx, agyAccountID) == nil
 	}
 	if model.Source == domain.ModelSourceClaudeNative {
 		return strings.TrimSpace(wireModel) != "" && strings.EqualFold(model.WireModel, wireModel)

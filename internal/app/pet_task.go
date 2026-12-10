@@ -112,9 +112,10 @@ func (s *Service) reopenPetTaskIfNeeded(ctx context.Context, task domain.Task) d
 //
 // claudeAccountID is the managed Claude account for a claude_native model ("" =
 // the runtime Workspace's Claude Code login). It is ignored for other sources.
-func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccountID string) error {
+func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccountID, agyAccountID string) error {
 	modelID = strings.TrimSpace(modelID)
 	claudeAccountID = strings.TrimSpace(claudeAccountID)
+	agyAccountID = strings.TrimSpace(agyAccountID)
 	agent, err := s.store.TaskAgent(ctx, petTaskID, "main")
 	if err != nil {
 		// The Task does not exist yet; ensureOwnerPetTask creates it with the
@@ -136,7 +137,8 @@ func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccount
 			}
 			needsModel = snapshot.ModelID != runtimeModel.ID || currentSource != modelSource ||
 				(modelSource == domain.ModelSourceOfficial && snapshot.CodexAccountID != runtimeModel.CodexAccountID) ||
-				(modelSource == domain.ModelSourceClaudeNative && snapshot.ClaudeAccountID != claudeAccountID)
+				(modelSource == domain.ModelSourceClaudeNative && snapshot.ClaudeAccountID != claudeAccountID) ||
+				(modelSource == domain.ModelSourceAgyNative && snapshot.AgyAccountID != agyAccountID)
 		} else {
 			needsModel = snapshot.ModelID != modelID
 		}
@@ -163,6 +165,14 @@ func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccount
 				// account the snapshot had, which is exactly what is changing.
 				accountID := claudeAccountID
 				input.ClaudeAccountID = &accountID
+				input.AccountMode = domain.AccountModeWorkspace
+				if accountID != "" {
+					input.AccountMode = domain.AccountModeManaged
+				}
+			}
+			if input.ModelSource == domain.ModelSourceAgyNative {
+				accountID := agyAccountID
+				input.AgyAccountID = &accountID
 				input.AccountMode = domain.AccountModeWorkspace
 				if accountID != "" {
 					input.AccountMode = domain.AccountModeManaged
@@ -267,7 +277,7 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 		if err := s.ensurePetWorkspaceFiles(ctx, assistant); err != nil {
 			log.Printf("prepare pet workspace: %v", err)
 		}
-		_ = s.syncPetTaskRuntime(ctx, petModelID, petClaudeAccountFor(*assistant, petRuntime))
+		_ = s.syncPetTaskRuntime(ctx, petModelID, petClaudeAccountFor(*assistant, petRuntime), petAgyAccountFor(*assistant, petRuntime))
 	}
 	for _, id := range []string{assistant.PetTaskID, petTaskID} {
 		if id == "" {
@@ -300,15 +310,15 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 	}
 	wireModel := petRuntime.WireModel
 	codexAccountID := petRuntime.CodexAccountID
-	claudeAccountID, accountMode := petClaudeAccountFor(*assistant, petRuntime), ""
-	if claudeAccountID != "" {
+	claudeAccountID, agyAccountID, accountMode := petClaudeAccountFor(*assistant, petRuntime), petAgyAccountFor(*assistant, petRuntime), ""
+	if claudeAccountID != "" || agyAccountID != "" {
 		accountMode = domain.AccountModeManaged
 	}
 	task, err := s.CreateTask(ctx, CreateTaskInput{
 		ID: petTaskID, ProjectID: petProjectID, WorkspaceID: assistant.PetWorkspaceID,
 		Title: "宠物", Request: petTaskIntro, CurrentGoal: petTaskMissionGoal,
 		ModelSource: modelSource, ModelID: petModelID, WireModel: wireModel, CodexAccountID: codexAccountID,
-		ClaudeAccountID: claudeAccountID, AccountMode: accountMode,
+		AgyAccountID: agyAccountID, ClaudeAccountID: claudeAccountID, AccountMode: accountMode,
 		ReasoningEffort: petTaskReasoningEffort,
 		Isolation:       "inplace", Filesystem: petTaskFilesystem, Approval: "never",
 		CollaborationMode: "single", MaxAgents: 1, StartMode: "manual",

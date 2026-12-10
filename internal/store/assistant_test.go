@@ -91,6 +91,47 @@ func TestPetWakeModeMigrationDefaultsExistingAndFreshAssistantsToAuto(t *testing
 	}
 }
 
+// v188 adds the pet's managed Antigravity account. Existing rows must default
+// to the Workspace login (empty), and a rerun with the ledger row missing must
+// not fail on the already-present column.
+func TestPetAgyAccountMigrationDefaultsAndIsIdempotent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	if _, err := db.EnsureOwnerAssistant(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, `
+		ALTER TABLE owner_assistants DROP COLUMN pet_agy_account_id;
+		DELETE FROM schema_migrations WHERE version=188;
+		INSERT INTO owner_assistants(id,name,model_id,created_at,updated_at) VALUES('legacy','Legacy','','','')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.OwnerAssistant(ctx, "legacy")
+	if err != nil || legacy.PetAgyAccountID != "" {
+		t.Fatalf("legacy agy account=%q err=%v", legacy.PetAgyAccountID, err)
+	}
+	// A restored ledger can lose the version row while the column survives.
+	if _, err := db.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=188`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.migrate(ctx); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+	legacy, err = db.OwnerAssistant(ctx, "legacy")
+	if err != nil || legacy.PetAgyAccountID != "" {
+		t.Fatalf("agy account after repeat migration=%q err=%v", legacy.PetAgyAccountID, err)
+	}
+}
+
 func TestPetFallbackModelsMigrationAndRoundTrip(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

@@ -33,13 +33,13 @@ func (s *Store) OwnerAssistant(ctx context.Context, id string) (domain.OwnerAssi
 			pet_idle_minutes,pet_quiet_enabled,pet_quiet_start,pet_quiet_end,pet_hourly_limit,pet_task_id,
 			pet_free_daily_turns,pet_free_day,pet_free_used,pet_wake_mode,COALESCE(pet_workspace_id,'workspace_pet'),
 			pet_allow_view_tasks,pet_allow_create_tasks,pet_allow_create_workspaces,pet_allow_message_tasks,pet_allow_manage_models,pet_allow_manage_knowledge,pet_allow_manage_channels,pet_allow_manage_system,pet_allow_delegate_answers,
-			pet_claude_account_id,pet_fallback_models_json,created_at,updated_at
+			pet_claude_account_id,pet_agy_account_id,pet_fallback_models_json,created_at,updated_at
 		FROM owner_assistants WHERE id=?`, id).
 		Scan(&item.ID, &item.Name, &item.ModelID, &item.Character, &enabled, &item.BrainModelID, &actions, &item.PetIdentity, &item.PetPrinciples,
 			&item.PetIdleMinutes, &quietEnabled, &item.PetQuietStart, &item.PetQuietEnd, &item.PetHourlyLimit, &item.PetTaskID,
 			&item.PetFreeDailyTurns, &item.PetFreeDay, &item.PetFreeUsed, &item.PetWakeMode, &item.PetWorkspaceID,
 			&allowViewTasks, &allowCreateTasks, &allowCreateWorkspaces, &allowMessageTasks, &allowManageModels, &allowManageKnowledge, &allowManageChannels, &allowManageSystem, &allowDelegateAnswers,
-			&item.PetClaudeAccountID, &fallbackJSON, &created, &updated)
+			&item.PetClaudeAccountID, &item.PetAgyAccountID, &fallbackJSON, &created, &updated)
 	item.PetEnabled = enabled != 0
 	item.PetQuietEnabled = quietEnabled != 0
 	item.PetAllowViewTasks = allowViewTasks != 0
@@ -158,17 +158,25 @@ func splitPetActions(value string) []string {
 }
 
 func (s *Store) UpdateOwnerPetSettings(ctx context.Context, id string, enabled bool, brainModelID string, actions []string, updatedAt time.Time, workspaceID ...string) error {
-	return s.updateOwnerPetSettings(ctx, id, enabled, brainModelID, nil, actions, updatedAt, workspaceID...)
+	return s.updateOwnerPetSettings(ctx, id, enabled, brainModelID, nil, nil, actions, updatedAt, workspaceID...)
 }
 
 // UpdateOwnerPetRuntimeSettings is UpdateOwnerPetSettings that also writes the
 // pet's managed Claude account in the same transaction, so a reader never sees
 // a new model paired with the previous account (or the reverse).
 func (s *Store) UpdateOwnerPetRuntimeSettings(ctx context.Context, id string, enabled bool, brainModelID, claudeAccountID string, actions []string, updatedAt time.Time, workspaceID ...string) error {
-	return s.updateOwnerPetSettings(ctx, id, enabled, brainModelID, &claudeAccountID, actions, updatedAt, workspaceID...)
+	return s.updateOwnerPetSettings(ctx, id, enabled, brainModelID, &claudeAccountID, nil, actions, updatedAt, workspaceID...)
 }
 
-func (s *Store) updateOwnerPetSettings(ctx context.Context, id string, enabled bool, brainModelID string, claudeAccountID *string, actions []string, updatedAt time.Time, workspaceID ...string) error {
+// UpdateOwnerPetRuntimeAccounts writes the unified pet model, its managed
+// Claude and Antigravity accounts, and the enabled switch in one transaction.
+// A reader never sees a new model paired with a previous account (or the
+// reverse).
+func (s *Store) UpdateOwnerPetRuntimeAccounts(ctx context.Context, id string, enabled bool, brainModelID, claudeAccountID, agyAccountID string, actions []string, updatedAt time.Time, workspaceID ...string) error {
+	return s.updateOwnerPetSettings(ctx, id, enabled, brainModelID, &claudeAccountID, &agyAccountID, actions, updatedAt, workspaceID...)
+}
+
+func (s *Store) updateOwnerPetSettings(ctx context.Context, id string, enabled bool, brainModelID string, claudeAccountID, agyAccountID *string, actions []string, updatedAt time.Time, workspaceID ...string) error {
 	value := strings.Join(actions, ",")
 	if strings.TrimSpace(value) == "" {
 		value = ""
@@ -190,6 +198,12 @@ func (s *Store) updateOwnerPetSettings(ctx context.Context, id string, enabled b
 	if claudeAccountID != nil {
 		if _, err := tx.ExecContext(ctx, `UPDATE owner_assistants SET pet_claude_account_id=? WHERE id=?`,
 			strings.TrimSpace(*claudeAccountID), id); err != nil {
+			return err
+		}
+	}
+	if agyAccountID != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE owner_assistants SET pet_agy_account_id=? WHERE id=?`,
+			strings.TrimSpace(*agyAccountID), id); err != nil {
 			return err
 		}
 	}
@@ -584,6 +598,47 @@ func (s *Store) migratePetClaudeAccount(ctx context.Context) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(184,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migratePetAgyAccount adds the pet's managed Antigravity account. Existing
+// rows default to the Workspace login, which is what every agy pet ran on
+// before. A pet Task whose main Agent was already switched to a managed agy
+// account directly is carried over so the next settings sync does not silently
+// move it back to the Workspace login.
+func (s *Store) migratePetAgyAccount(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=188)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	columns, err := tableColumnsTx(ctx, tx, "owner_assistants")
+	if err != nil {
+		return err
+	}
+	if !columns["pet_agy_account_id"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE owner_assistants ADD COLUMN pet_agy_account_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE owner_assistants SET pet_agy_account_id=COALESCE((
+			SELECT snapshot.agy_account_id FROM task_agents agent
+			JOIN runtime_config_snapshots snapshot ON snapshot.id=agent.runtime_config_snapshot_id
+			WHERE agent.task_id='task_pet' AND agent.agent_id='main'
+			  AND snapshot.env_group_id=? AND snapshot.agy_account_id<>''
+			  AND snapshot.model_id=owner_assistants.pet_brain_model_id
+		),'')
+		WHERE pet_agy_account_id=''`, domain.AgyNativeEnvGroupID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(188,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
 		return err
 	}
 	return tx.Commit()

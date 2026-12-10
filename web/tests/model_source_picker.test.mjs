@@ -91,6 +91,59 @@ test("official saved account and model stay selected when the account is unavail
   assert.equal((html.match(/ selected/g) || []).length, 2);
 });
 
+const agyAccounts = [
+  {id: "agy-a", label: "Agy A", email: "a@example.test", credential_configured: true},
+  {id: "agy-b", label: "Agy B", credential_configured: true},
+  {id: "agy-no-credential", label: "No Cred", credential_configured: false},
+];
+
+test("Antigravity CLI offers the Workspace login and every managed account with the same detected models", () => {
+  const probe = {status: "ready", model_ids: ["fixture-model"], current_model_id: "fixture-model"};
+  const selection = {source: "agy_native", wireModel: "fixture-model", accountID: "agy-a"};
+  const options = module.buildModelSourceOptions([], [], undefined, selection, {agyProbe: probe, agyAccounts});
+  const agy = options.find(item => item.source === "agy_native");
+  assert.equal(agy.disabled, false);
+  // Workspace login rows first, then one optgroup per account.
+  assert.deepEqual(
+    agy.entries.filter(entry => !entry.disabled).map(entry => [entry.group, entry.accountID, entry.value]),
+    [
+      ["Workspace 登录", "", "default"],
+      ["Workspace 登录", "", "fixture-model"],
+      ["Agy A · a@example.test", "agy-a", "default"],
+      ["Agy A · a@example.test", "agy-a", "fixture-model"],
+      ["Agy B", "agy-b", "default"],
+      ["Agy B", "agy-b", "fixture-model"],
+    ],
+  );
+  const unavailable = agy.entries.find(entry => entry.accountID === "agy-no-credential");
+  assert.equal(unavailable.disabled, true);
+  assert.match(unavailable.reason, /未配置凭据/);
+
+  const html = module.modelSourceFieldsHTML("agy", options, selection);
+  assert.match(html, /<optgroup label="Workspace 登录">/);
+  assert.match(html, /<optgroup label="Agy A · a@example.test">/);
+  assert.match(html, /value="fixture-model"[^>]*data-account-id="agy-a"[^>]*\sselected/);
+});
+
+test("a saved Antigravity account stays selected when it is missing or the account list failed to load", () => {
+  const probe = {status: "ready", model_ids: ["fixture-model"]};
+  const saved = {source: "agy_native", wireModel: "fixture-model", accountID: "agy-gone"};
+  const gone = module.buildModelSourceOptions([], [], undefined, saved, {agyProbe: probe, agyAccounts})
+    .find(item => item.source === "agy_native");
+  const ghost = gone.entries.find(entry => entry.accountID === "agy-gone");
+  assert.equal(ghost.disabled, true);
+  assert.match(ghost.reason, /已不存在/);
+  assert.match(module.modelSourceFieldsHTML("agy", [gone], saved), /data-account-id="agy-gone"[^>]*\sselected[^>]*\sdisabled/);
+
+  // An unloaded list must not read as "the account was deleted": the entry is
+  // kept so saving unrelated settings still sends the same account back.
+  const unloaded = module.buildModelSourceOptions([], [], undefined, saved, {agyProbe: probe})
+    .find(item => item.source === "agy_native");
+  const kept = unloaded.entries.find(entry => entry.accountID === "agy-gone");
+  assert.equal(kept.kept, true);
+  assert.match(kept.reason, /暂时读不到 Antigravity 账号列表/);
+});
+
 test("unknown source values normalize to provider", () => {
   assert.equal(module.normalizeModelSource("env"), "provider");
   assert.equal(module.normalizeModelSource("codex_official"), "official");

@@ -105,6 +105,10 @@ type OwnerAssistant struct {
 	// claude_native pet runtime. Empty means the runtime Workspace's own
 	// Claude Code login. It is ignored for every other model source.
 	PetClaudeAccountID string `json:"pet_claude_account_id"`
+	// PetAgyAccountID selects a managed Antigravity CLI account for an
+	// agy_native pet runtime. Empty means the runtime Workspace's own agy
+	// login. It is ignored for every other model source.
+	PetAgyAccountID string `json:"pet_agy_account_id"`
 
 	// PetFallbackModels is the ordered auth/rate-limit failover chain for the
 	// pet runtime. It is stored for settings and read per Turn; it never

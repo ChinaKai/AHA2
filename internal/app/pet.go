@@ -674,6 +674,11 @@ type PetSettingsInput struct {
 	// Code login. nil keeps the stored choice, so older clients that never
 	// send the field cannot drop an account they do not know about.
 	PetClaudeAccountID *string `json:"pet_claude_account_id"`
+	// PetAgyAccountID picks a managed Antigravity CLI account for an
+	// agy_native pet runtime; "" selects the runtime Workspace's agy login.
+	// nil keeps the stored choice, so older clients that never send the field
+	// cannot drop an account they do not know about.
+	PetAgyAccountID *string `json:"pet_agy_account_id"`
 	// PetFallbackModels is the ordered auth/rate-limit failover chain. nil keeps
 	// the stored list (older clients never send it); an empty list clears it.
 	PetFallbackModels *[]domain.FallbackModel `json:"pet_fallback_models"`
@@ -753,7 +758,8 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		strings.TrimSpace(input.PetModelID) != "" ||
 		strings.TrimSpace(input.PetWireModel) != "" ||
 		strings.TrimSpace(input.PetCodexAccountID) != "" ||
-		(input.PetClaudeAccountID != nil && strings.TrimSpace(*input.PetClaudeAccountID) != "")
+		(input.PetClaudeAccountID != nil && strings.TrimSpace(*input.PetClaudeAccountID) != "") ||
+		(input.PetAgyAccountID != nil && strings.TrimSpace(*input.PetAgyAccountID) != "")
 	if petSelectionProvided {
 		if s.petSelectionMatchesStored(ctx, assistant, input) {
 			// The submitted runtime is already in effect. Re-resolving it would
@@ -762,7 +768,7 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 			// permissions, so keep the stored selection as-is.
 		} else {
 			model, resolveErr := s.resolvePetRuntimeSelection(ctx,
-				input.PetModelSource, input.PetModelID, input.PetWireModel, input.PetCodexAccountID, workspaceID)
+				input.PetModelSource, input.PetModelID, input.PetWireModel, input.PetCodexAccountID, stringPointerValue(input.PetAgyAccountID), workspaceID)
 			if resolveErr != nil {
 				return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", resolveErr)
 			}
@@ -772,7 +778,7 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		if brainModelID == strings.TrimSpace(assistant.BrainModelID) {
 			// Legacy field naming the current runtime; nothing to re-resolve.
 		} else {
-			model, resolveErr := s.resolvePetRuntimeSelection(ctx, "", brainModelID, "", "", workspaceID)
+			model, resolveErr := s.resolvePetRuntimeSelection(ctx, "", brainModelID, "", "", "", workspaceID)
 			if resolveErr != nil {
 				return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", resolveErr)
 			}
@@ -785,7 +791,7 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		if !validModel(chatModelID) {
 			return OwnerAssistantView{}, fmt.Errorf("聊天模型不可用，请选择 Provider 模型")
 		}
-		model, resolveErr := s.resolvePetRuntimeSelection(ctx, domain.ModelSourceProvider, chatModelID, "", "", workspaceID)
+		model, resolveErr := s.resolvePetRuntimeSelection(ctx, domain.ModelSourceProvider, chatModelID, "", "", "", workspaceID)
 		if resolveErr != nil {
 			return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", resolveErr)
 		}
@@ -800,6 +806,11 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", err)
 	}
 	assistant.PetClaudeAccountID = claudeAccountID
+	agyAccountID, err := s.petAgyAccountForSettings(ctx, assistant, input.PetAgyAccountID)
+	if err != nil {
+		return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", err)
+	}
+	assistant.PetAgyAccountID = agyAccountID
 	if input.PetFallbackModels != nil {
 		fallbacks, fallbackErr := s.normalizePetFallbackModelsInput(ctx, assistant.PetFallbackModels, *input.PetFallbackModels, workspaceID)
 		if fallbackErr != nil {
@@ -882,12 +893,12 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	// Holding scheduleMu here also makes pending-wake cancellation atomic with
 	// claiming the next Turn after a running one settles.
 	s.scheduleMu.Lock()
-	settingsErr := s.store.UpdateOwnerPetRuntimeSettings(ctx, assistant.ID, assistant.PetEnabled, assistant.BrainModelID, assistant.PetClaudeAccountID, assistant.PetActions, assistant.UpdatedAt, strings.TrimSpace(input.WorkspaceID))
+	settingsErr := s.store.UpdateOwnerPetRuntimeAccounts(ctx, assistant.ID, assistant.PetEnabled, assistant.BrainModelID, assistant.PetClaudeAccountID, assistant.PetAgyAccountID, assistant.PetActions, assistant.UpdatedAt, strings.TrimSpace(input.WorkspaceID))
 	if settingsErr == nil && input.WakeMode != "" {
 		settingsErr = s.store.UpdateOwnerPetWakeMode(ctx, assistant.ID, input.WakeMode, assistant.UpdatedAt)
 	}
 	if settingsErr == nil && assistant.PetEnabled {
-		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID, assistant.PetClaudeAccountID); err != nil {
+		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID, assistant.PetClaudeAccountID, assistant.PetAgyAccountID); err != nil {
 			settingsErr = fmt.Errorf("宠物 Task 模型同步失败：%w", err)
 		}
 	}
@@ -970,6 +981,69 @@ func petClaudeAccountFor(assistant domain.OwnerAssistant, model domain.Model) st
 		return ""
 	}
 	return strings.TrimSpace(assistant.PetClaudeAccountID)
+}
+
+// petAgyAccountForSettings decides the managed Antigravity account stored with
+// the pet model. Only an agy_native runtime carries one; any other source
+// clears it so a stale account cannot resurface when the owner later switches
+// back. A newly chosen account is validated here, while an unchanged one is
+// kept as-is so a since-deleted account cannot block unrelated settings.
+func (s *Service) petAgyAccountForSettings(ctx context.Context, assistant domain.OwnerAssistant, submitted *string) (string, error) {
+	stored := strings.TrimSpace(assistant.PetAgyAccountID)
+	model, err := s.store.Model(ctx, strings.TrimSpace(assistant.BrainModelID))
+	if err != nil || model.Source != domain.ModelSourceAgyNative {
+		return "", nil
+	}
+	if submitted == nil {
+		return stored, nil
+	}
+	accountID := strings.TrimSpace(*submitted)
+	if accountID == "" || accountID == stored {
+		return accountID, nil
+	}
+	if err := s.validatePetAgyAccount(ctx, accountID); err != nil {
+		return "", err
+	}
+	return accountID, nil
+}
+
+// petAgyAccountFor is the managed Antigravity account the pet runtime uses for
+// model. It is empty (Workspace login) for every non-agy_native model.
+func petAgyAccountFor(assistant domain.OwnerAssistant, model domain.Model) string {
+	if model.Source != domain.ModelSourceAgyNative {
+		return ""
+	}
+	return strings.TrimSpace(assistant.PetAgyAccountID)
+}
+
+// validatePetAgyAccount reports why a chosen Antigravity account cannot run.
+// The account must still exist and have a stored credential; an empty ID is
+// the Workspace login and never reaches this check.
+func (s *Service) validatePetAgyAccount(ctx context.Context, accountID string) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil
+	}
+	account, err := s.store.AgyAccount(ctx, accountID)
+	if err != nil || account.DeletionPending {
+		return fmt.Errorf("所选 Antigravity 账号已不存在，请重新选择账号")
+	}
+	if !account.CredentialConfigured {
+		return fmt.Errorf("所选 Antigravity 账号尚未配置凭据，请重新选择账号")
+	}
+	if s.agyAccounts != nil {
+		if err := s.agyAccounts.Select(ctx, accountID); err != nil {
+			return fmt.Errorf("所选 Antigravity 账号当前不可用，请重新选择账号")
+		}
+	}
+	return nil
+}
+
+func stringPointerValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 // petSelectionMatchesStored reports whether the submitted pet runtime selection
@@ -1061,6 +1135,9 @@ func (s *Service) petSelectionMatchesStored(ctx context.Context, assistant domai
 		if strings.TrimSpace(input.PetCodexAccountID) != "" || (submittedID != "" && submittedID != currentID) {
 			return false
 		}
+		// The managed account is not part of the model identity: switching it is
+		// handled by petAgyAccountForSettings and the Task runtime sync, so an
+		// account-only change does not need to re-resolve the model.
 		wireModel := inherit(strings.TrimSpace(input.PetWireModel), stored.WireModel)
 		return storedFound && stored.Source == normalized && wireModel != "" && domain.AgyNativeModelID(wireModel) == currentID
 	default:
@@ -1111,7 +1188,7 @@ func codexAccountOffersWireModel(account domain.CodexAccount, wireModel string) 
 // model. An empty source is inferred from model_id; an official selection
 // without an explicit account is resolved only when exactly one configured
 // account offers that wire model.
-func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelID, wireModel, accountID string, executionWorkspaceID ...string) (domain.Model, error) {
+func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelID, wireModel, accountID, agyAccountID string, executionWorkspaceID ...string) (domain.Model, error) {
 	workspaceID := petWorkspaceID
 	if len(executionWorkspaceID) > 0 {
 		workspaceID = executionWorkspaceID[0]
@@ -1123,7 +1200,10 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 	modelID = strings.TrimSpace(modelID)
 	wireModel = strings.TrimSpace(wireModel)
 	accountID = strings.TrimSpace(accountID)
-	if modelID != "" {
+	agyAccountID = strings.TrimSpace(agyAccountID)
+	// An agy selection may carry its synthetic catalog ID before any Task has
+	// materialized that model row; the wire model is the real identity.
+	if modelID != "" && !(normalized == domain.ModelSourceAgyNative && wireModel != "" && modelID == domain.AgyNativeModelID(wireModel)) {
 		model, err := s.store.Model(ctx, modelID)
 		if err != nil {
 			return domain.Model{}, fmt.Errorf("所选模型不存在或已删除")
@@ -1159,7 +1239,7 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 	}
 	if normalized == domain.ModelSourceAgyNative {
 		if accountID != "" {
-			return domain.Model{}, fmt.Errorf("Antigravity CLI 使用 Workspace 主机登录，不能绑定 Codex 官方账号")
+			return domain.Model{}, fmt.Errorf("Antigravity CLI 不能绑定 Codex 官方账号")
 		}
 		if wireModel == "" {
 			wireModel = "default"
@@ -1167,6 +1247,11 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 		if err := s.checkPetAgyModel(ctx, workspaceID, wireModel); err != nil {
 			return domain.Model{}, err
 		}
+		if err := s.validatePetAgyAccount(ctx, agyAccountID); err != nil {
+			return domain.Model{}, err
+		}
+	} else if agyAccountID != "" {
+		return domain.Model{}, fmt.Errorf("Antigravity 账号只能用于 agy_native 来源")
 	}
 	if normalized == domain.ModelSourceOfficial && accountID == "" && wireModel != "" {
 		resolved, err := s.petCodexAccountForWireModel(ctx, wireModel)
@@ -1194,7 +1279,7 @@ func (s *Service) resolvePetRuntimeSelection(ctx context.Context, source, modelI
 	}
 	model, _, accountID, err := s.resolveRuntimeSelection(ctx, runtimeSelectionInput{
 		WorkspaceID: workspaceID, ModelSource: normalized, ModelID: modelID,
-		WireModel: wireModel, CodexAccountID: accountID,
+		WireModel: wireModel, CodexAccountID: accountID, AgyAccountID: agyAccountID,
 	})
 	if err != nil {
 		return domain.Model{}, petRuntimeSelectionError(normalized, err)

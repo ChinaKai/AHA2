@@ -4467,6 +4467,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateRuntimeSnapshotFallback(ctx); err != nil {
 		return fmt.Errorf("apply schema v187 runtime snapshot fallback marker: %w", err)
 	}
+	if err := s.migratePetAgyAccount(ctx); err != nil {
+		return fmt.Errorf("apply schema v188 pet Antigravity account: %w", err)
+	}
 	return nil
 }
 

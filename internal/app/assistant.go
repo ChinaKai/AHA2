@@ -54,6 +54,7 @@ type OwnerAssistantView struct {
 	PetWireModel              string `json:"pet_wire_model,omitempty"`
 	PetCodexAccountID         string `json:"pet_codex_account_id,omitempty"`
 	PetClaudeAccountID        string `json:"pet_claude_account_id,omitempty"`
+	PetAgyAccountID           string `json:"pet_agy_account_id,omitempty"`
 	PetModelName              string `json:"pet_model_name,omitempty"`
 	PetAccountName            string `json:"pet_account_name,omitempty"`
 	PetModelLabel             string `json:"pet_model_label,omitempty"`
@@ -222,6 +223,7 @@ func (s *Service) fillAssistantModelReadback(ctx context.Context, view *OwnerAss
 	view.PetWireModel = model.WireModel
 	view.PetCodexAccountID = model.CodexAccountID
 	view.PetClaudeAccountID = petClaudeAccountFor(view.Assistant, model)
+	view.PetAgyAccountID = petAgyAccountFor(view.Assistant, model)
 	view.PetModelName = model.DisplayName
 	view.ModelName = model.DisplayName
 	view.BrainModelName = model.DisplayName
@@ -239,8 +241,14 @@ func (s *Service) fillAssistantModelReadback(ctx context.Context, view *OwnerAss
 			view.PetAccountName = emptyAs(strings.TrimSpace(account.Label), emptyAs(account.Email, accountID))
 		}
 	}
+	if accountID := view.PetAgyAccountID; accountID != "" {
+		view.PetAccountName = accountID
+		if account, accountErr := s.store.AgyAccount(ctx, accountID); accountErr == nil {
+			view.PetAccountName = emptyAs(strings.TrimSpace(account.Label), emptyAs(account.Email, accountID))
+		}
+	}
 	view.PetModelLabel = assistantModelLabel(source, model, view.PetAccountName)
-	view.PetModelAvailable, view.PetModelUnavailableReason = s.petModelAvailability(ctx, model, source, view.PetWorkspaceID, view.PetClaudeAccountID)
+	view.PetModelAvailable, view.PetModelUnavailableReason = s.petModelAvailability(ctx, model, source, view.PetWorkspaceID, view.PetClaudeAccountID, view.PetAgyAccountID)
 }
 
 // assistantModelLabel is the readable source + model/account description shown
@@ -263,10 +271,15 @@ func assistantModelLabel(source string, model domain.Model, accountName string) 
 		}
 		return "Claude native · " + emptyAs(name, model.WireModel)
 	case domain.ModelSourceAgyNative:
-		if model.WireModel == "default" {
-			return "Antigravity CLI · CLI 当前模型"
+		account := strings.TrimSpace(accountName)
+		wire := "CLI 当前模型"
+		if model.WireModel != "" && model.WireModel != "default" {
+			wire = emptyAs(model.WireModel, model.ID)
 		}
-		return "Antigravity CLI · " + emptyAs(model.WireModel, model.ID)
+		if account != "" {
+			return "Antigravity CLI · " + account + " / " + wire
+		}
+		return "Antigravity CLI · " + wire
 	default:
 		provider := strings.TrimSpace(model.ProviderName)
 		return "Provider 模型 · " + emptyAs(provider, "未知 Provider") + " / " + emptyAs(name, model.ID)
@@ -366,7 +379,16 @@ func (s *Service) providerAPIKey(provider domain.Provider) string {
 // A claude_native model bound to a managed Claude account does not depend on
 // the Workspace's Claude Code login, only on the CLI being installed there and
 // on the account itself being usable.
-func (s *Service) petModelAvailability(ctx context.Context, model domain.Model, source, workspaceID, claudeAccountID string) (bool, string) {
+func (s *Service) petModelAvailability(ctx context.Context, model domain.Model, source, workspaceID, claudeAccountID, agyAccountID string) (bool, string) {
+	if source == domain.ModelSourceAgyNative && strings.TrimSpace(agyAccountID) != "" {
+		if ok, reason := s.assistantModelAvailability(ctx, model, source, workspaceID); !ok {
+			return false, reason
+		}
+		if err := s.validatePetAgyAccount(ctx, agyAccountID); err != nil {
+			return false, err.Error()
+		}
+		return true, ""
+	}
 	if source != domain.ModelSourceClaudeNative || strings.TrimSpace(claudeAccountID) == "" {
 		return s.assistantModelAvailability(ctx, model, source, workspaceID)
 	}
@@ -881,7 +903,8 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		return "", err
 	}
 	claudeAccountID := petClaudeAccountFor(assistant, model)
-	if ok, reason := s.petModelAvailability(ctx, model, source, assistant.PetWorkspaceID, claudeAccountID); !ok {
+	agyAccountID := petAgyAccountFor(assistant, model)
+	if ok, reason := s.petModelAvailability(ctx, model, source, assistant.PetWorkspaceID, claudeAccountID, agyAccountID); !ok {
 		// The settings page and the chat runtime use one availability decision.
 		// An explicitly unavailable account or login fails here with the same
 		// wording instead of spawning a backend that can only fail later.
@@ -913,6 +936,7 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		EnvGroupRevision:    envGroup.Revision,
 		CodexAccountID:      model.CodexAccountID,
 		ClaudeAccountID:     claudeAccountID,
+		AgyAccountID:        agyAccountID,
 		ProxyEnabled:        policy.ProxyEnabled,
 		ReasoningEffort:     policy.ReasoningEffort,
 		FastMode:            policy.FastMode,
@@ -927,6 +951,16 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 			return "", err
 		}
 		defer release()
+	}
+	agyProfileDir := ""
+	if agyAccountID != "" {
+		snapshot.AccountMode = domain.AccountModeManaged
+		profile, release, err := s.prepareAssistantAgyAccount(ctx, agyAccountID, &assistantWorkspace)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		agyProfileDir = profile.Dir
 	}
 	timeout := assistantBackendTimeout
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -944,6 +978,7 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		Environment:      environment,
 		Prompt:           prompt,
 		BackendSessionID: "assistant_chat",
+		AgyProfileDir:    agyProfileDir,
 		Filesystem:       policy.Filesystem,
 		Approval:         policy.Approval,
 	}, func(ExecutionEvent) {})
@@ -1006,6 +1041,35 @@ func (s *Service) prepareAssistantClaudeAccount(ctx context.Context, accountID s
 		defer cancel()
 		if err := s.claudeAccounts.SyncProfile(syncCtx, accountID, profile); err != nil {
 			log.Printf("assistant chat: sync Claude account profile: %v", err)
+		}
+	}, nil
+}
+
+// prepareAssistantAgyAccount gives the one-shot chat the same managed agy
+// profile a Pet Task Turn gets: the account lock is held for the whole run,
+// the credential lives in a private profile directory, and release syncs any
+// refreshed token back before removing it from the host.
+func (s *Service) prepareAssistantAgyAccount(ctx context.Context, accountID string, assistantWorkspace *domain.Workspace) (workspacepkg.AgyProfile, func(), error) {
+	if s.agyAccounts == nil {
+		return workspacepkg.AgyProfile{}, nil, fmt.Errorf("Antigravity 账号运行时不可用")
+	}
+	lockCtx, cancelLock := context.WithTimeout(ctx, assistantClaudeAccountWait)
+	unlock, err := s.agyAccounts.LockAccount(lockCtx, accountID)
+	cancelLock()
+	if err != nil {
+		return workspacepkg.AgyProfile{}, nil, fmt.Errorf("所选 Antigravity 账号正在被宠物的其他运行使用，请稍后再试")
+	}
+	profile, err := s.agyAccounts.PrepareProfile(ctx, accountID, workspacepkg.RunnerFor(*assistantWorkspace), "assistant_chat")
+	if err != nil {
+		unlock()
+		return workspacepkg.AgyProfile{}, nil, fmt.Errorf("准备 Antigravity 账号失败：%w", err)
+	}
+	return profile, func() {
+		defer unlock()
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if err := s.agyAccounts.SyncProfile(syncCtx, accountID, profile); err != nil {
+			log.Printf("assistant chat: sync agy account profile: %v", err)
 		}
 	}, nil
 }

@@ -29,6 +29,10 @@ const claudeReady = {
   message: "ready",
 };
 const agyProbe = {status: "ready", model_ids: ["fixture-agy"], current_model_id: "fixture-agy"};
+const agyAccounts = [
+  {id: "agy-a", label: "Agy A", email: "a@example.test", credential_configured: true},
+  {id: "agy-b", label: "Agy B", email: "b@example.test", credential_configured: true},
+];
 
 function settingsContract() {
   const hostID = assistant.match(/settingsPetModelHost = layer\.querySelector\("#([^"]+)"\)/)?.[1];
@@ -185,6 +189,7 @@ test("switching the source updates the model list and readback on the settings p
     assert.doesNotMatch(modelSelect.innerHTML, /value="model-provider"/);
     assert.deepEqual(picker.readModelSourceSelection(renderPrefix), {
       model_source: "official", model_id: "", wire_model: "gpt-ready", codex_account_id: "account-ready",
+      agy_account_id: "",
     });
 
     // Back to Provider.
@@ -193,6 +198,7 @@ test("switching the source updates the model list and readback on the settings p
     assert.match(modelSelect.innerHTML, /value="model-provider"/);
     assert.deepEqual(picker.readModelSourceSelection(renderPrefix), {
       model_source: "provider", model_id: "model-provider", wire_model: "", codex_account_id: "",
+      agy_account_id: "",
     });
 
     // And to Claude native.
@@ -201,6 +207,7 @@ test("switching the source updates the model list and readback on the settings p
     assert.match(modelSelect.innerHTML, /value="claude-sonnet"/);
     assert.deepEqual(picker.readModelSourceSelection(renderPrefix), {
       model_source: "claude_native", model_id: "", wire_model: "claude-sonnet", codex_account_id: "",
+      agy_account_id: "",
     });
 
     sourceSelect.value = "agy_native";
@@ -209,6 +216,7 @@ test("switching the source updates the model list and readback on the settings p
     modelSelect.value = "fixture-agy";
     assert.deepEqual(picker.readModelSourceSelection(renderPrefix), {
       model_source: "agy_native", model_id: "", wire_model: "fixture-agy", codex_account_id: "",
+      agy_account_id: "",
     });
   } finally {
     restore();
@@ -270,6 +278,7 @@ test("channel runtime reads and writes Antigravity CLI using its host probe", ()
   try {
     assert.deepEqual(picker.readModelSourceSelection(prefix), {
       model_source: "agy_native", model_id: "", wire_model: "fixture-agy", codex_account_id: "",
+      agy_account_id: "",
     });
   } finally {
     restore();
@@ -277,6 +286,48 @@ test("channel runtime reads and writes Antigravity CLI using its host probe", ()
   context.workspaces[1].capabilities.agy = {status: "not_installed"};
   const unavailable = channels.channelRuntimeEditor(config, context, instance);
   assert.match(unavailable, /value="agy_native"[^>]*\sdisabled[^>]*>Antigravity CLI · [^<]*未安装/);
+});
+
+test("channel runtime and fallback keep the selected Antigravity account", () => {
+  const context = {
+    models: providerModels, accounts, agyAccounts,
+    workspaces: [{id: "host", capabilities: {agy: agyProbe}}],
+  };
+  const config = {runtime_default: {
+    model_source: "agy_native", wire_model: "fixture-agy", agy_account_id: "agy-a",
+    fallback_models: [{model_source: "agy_native", wire_model: "fixture-agy", agy_account_id: "agy-b"}],
+  }};
+  const html = channels.channelRuntimeEditor(config, context, {host_workspace_id: "host"});
+  const primary = parseOptions(selectInnerHTML(html, "channel-runtime-model"));
+  const primarySelected = primary.find(option => option.selected);
+  assert.deepEqual([primarySelected.dataset.accountId, primarySelected.value], ["agy-a", "fixture-agy"]);
+  const fallback = parseOptions(selectInnerHTML(html, "channel-fallback-0-model"));
+  const fallbackSelected = fallback.find(option => option.selected);
+  assert.deepEqual([fallbackSelected.dataset.accountId, fallbackSelected.value], ["agy-b", "fixture-agy"]);
+
+  // Reading the primary pick sends agy_account_id, never codex_account_id.
+  const sourceSelect = new FakeSelect("channel-runtime-source");
+  const modelSelect = new FakeSelect("channel-runtime-model");
+  sourceSelect.innerHTML = selectInnerHTML(html, sourceSelect.id);
+  modelSelect.innerHTML = selectInnerHTML(html, modelSelect.id);
+  const restore = installFakeDocument([sourceSelect, modelSelect]);
+  try {
+    assert.deepEqual(picker.readModelSourceSelection("channel-runtime"), {
+      model_source: "agy_native", model_id: "", wire_model: "fixture-agy", codex_account_id: "", agy_account_id: "agy-a",
+    });
+    modelSelect.value = "fixture-agy";
+    modelSelect.selectedOptions = modelSelect.options.filter(option => option.dataset.accountId === "agy-b");
+    assert.equal(picker.readModelSourceSelection("channel-runtime").agy_account_id, "agy-b");
+  } finally {
+    restore();
+  }
+});
+
+test("pet settings load Antigravity accounts and send the selected account", () => {
+  assert.match(assistant, /api\.agyAccounts\(\)/);
+  assert.match(assistant, /agyAccounts: petModelContext\.agyAccounts/);
+  assert.match(assistant, /pet_agy_account_id: agyAccountID/);
+  assert.match(assistant, /agy_account_id: picked\.agy_account_id/);
 });
 
 test("system Workspace controls follow built-in, active and archive protection", async () => {

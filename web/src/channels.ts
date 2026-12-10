@@ -4,11 +4,14 @@ import {icon} from "./icons.js";
 import {t, tr} from "./i18n.js";
 import {bindModelSourceFields, buildModelSourceOptions, claudeCatalogFromWorkspace, modelSourceFieldsHTML, readModelSourceClaudeAccount, readModelSourceSelection, runtimeWorkspaceOptionsHTML} from "./model_source_picker.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
-import type {ChannelConversationSummary, ChannelDelivery, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Knowledge, KnowledgeLibrary, KnowledgeVaultLibrary, Model, Project, Workspace} from "./types.js";
+import type {AgyAccount, ChannelConversationSummary, ChannelDelivery, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Knowledge, KnowledgeLibrary, KnowledgeVaultLibrary, Model, Project, Workspace} from "./types.js";
 
 interface ChannelUIContext {
 	models: Model[];
 	accounts: CodexAccount[];
+	// Managed Antigravity CLI accounts. An empty array means none configured;
+	// the channel page always loads the list with the rest of its data.
+	agyAccounts: AgyAccount[];
 	projects: Project[];
 	workspaces: Workspace[];
 	// One verified knowledge root per project, from /knowledge/indexes. Not a page.
@@ -127,11 +130,14 @@ export function channelRuntimeSelection(config: Record<string, unknown>, context
   // managed models, so an account is the remaining signal that the saved row
   // was an official selection. Never infer Provider in that case.
   const source = String(runtime.model_source || model?.source || (accountID ? "official" : ""));
+  // The picker's account slot is source-specific: agy reads its own account
+  // field so a Codex account can never leak into an agy selection (or back).
+  const agyAccountID = source === "agy_native" ? String(runtime.agy_account_id || "") : "";
   return {
     source,
     modelID,
     wireModel: String(runtime.wire_model || model?.wire_model || ""),
-    accountID,
+    accountID: source === "agy_native" ? agyAccountID : accountID,
   };
 }
 
@@ -139,7 +145,7 @@ export function channelRuntimeOptionsFor(config: Record<string, unknown>, contex
   selectedID = instance?.runtime_workspace_id || instance?.host_workspace_id || "", selection = channelRuntimeSelection(config, context)) {
   const workspace = (context.workspaces || []).find(item => item.id === selectedID);
   const options = buildModelSourceOptions(context.models, context.accounts, claudeCatalogFromWorkspace(workspace), selection,
-    {allowAuto: true, workspace, agyProbe: workspace?.capabilities?.agy});
+    {allowAuto: true, workspace, agyProbe: workspace?.capabilities?.agy, agyAccounts: context.agyAccounts});
   return {selection, options};
 }
 
@@ -185,7 +191,7 @@ export function readChannelFallbackEntries(host: HTMLElement): ChannelFallbackEn
       wire_model: picked.wire_model,
       codex_account_id: picked.codex_account_id,
       claude_account_id: readModelSourceClaudeAccount(prefix),
-      agy_account_id: "",
+      agy_account_id: picked.agy_account_id,
       reasoning_effort: "",
     };
   });
@@ -198,7 +204,8 @@ function channelFallbackSelection(entry: ChannelFallbackEntry): ModelSourceSelec
     modelID: entry.model_id,
     wireModel: entry.wire_model,
     accountID: source === "claude_native" ? entry.claude_account_id
-      : source === "official" ? entry.codex_account_id : "",
+      : source === "official" ? entry.codex_account_id
+        : source === "agy_native" ? entry.agy_account_id : "",
   };
 }
 
@@ -210,7 +217,7 @@ function newChannelFallbackEntry(selection: ModelSourceSelection): ChannelFallba
     wire_model: String(selection.wireModel || ""),
     codex_account_id: source === "official" ? String(selection.accountID || "") : "",
     claude_account_id: "",
-    agy_account_id: "",
+    agy_account_id: source === "agy_native" ? String(selection.accountID || "") : "",
     reasoning_effort: "",
   };
 }
@@ -220,7 +227,7 @@ function channelFallbackEditor(config: Record<string, unknown>, context: Channel
   const workspace = (context.workspaces || []).find(item => item.id === workspaceID);
   const optionsFor = (entry: ChannelFallbackEntry) => buildModelSourceOptions(
     context.models, context.accounts, claudeCatalogFromWorkspace(workspace), channelFallbackSelection(entry),
-    {workspace, agyProbe: workspace?.capabilities?.agy},
+    {workspace, agyProbe: workspace?.capabilities?.agy, agyAccounts: context.agyAccounts},
   );
   const rows = fallbacks.map((entry, index) => {
     const prefix = `channel-fallback-${index}`;
@@ -246,7 +253,7 @@ export function bindChannelFallbackPickers(context: ChannelUIContext, workspaceI
   entries.forEach((entry, index) => {
     const options = buildModelSourceOptions(
       context.models, context.accounts, claudeCatalogFromWorkspace(workspace), channelFallbackSelection(entry),
-      {workspace, agyProbe: workspace?.capabilities?.agy},
+      {workspace, agyProbe: workspace?.capabilities?.agy, agyAccounts: context.agyAccounts},
     );
     bindModelSourceFields(`channel-fallback-${index}`, options);
   });
@@ -442,7 +449,10 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
   let fallbackDraft = channelFallbackEntries(config);
   const selectionFromPrimary = (): ModelSourceSelection => {
     const selected = readModelSourceSelection("channel-runtime");
-    return {source: selected.model_source, modelID: selected.model_id, wireModel: selected.wire_model, accountID: selected.codex_account_id};
+    return {
+      source: selected.model_source, modelID: selected.model_id, wireModel: selected.wire_model,
+      accountID: selected.model_source === "agy_native" ? selected.agy_account_id : selected.codex_account_id,
+    };
   };
   const renderRuntime = (selection = selectionFromPrimary()) => {
     const workspaceID = workspaceSelect.value;

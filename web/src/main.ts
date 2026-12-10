@@ -3128,7 +3128,7 @@ async function ensureViewData(view: View, force = false): Promise<void> {
   if (view === "models" || view === "tasks") jobs.push(loadResource("claude-accounts", force, async () => {
     state.claudeAccounts = (await api.claudeAccounts()).accounts || [];
   }));
-  if (view === "models" || view === "tasks") jobs.push(loadResource("agy-accounts", force, async () => {
+  if (view === "models" || view === "tasks" || view === "channels") jobs.push(loadResource("agy-accounts", force, async () => {
     const result = await loadAgyAccounts();
     state.agyAccounts = result.accounts;
     state.agyLocalLogin = result.local_login ?? null;
@@ -7612,7 +7612,7 @@ function render(): void {
   } else {
     const views: Record<View, () => string> = {
       projects: projectsView,
-		channels: () => shell(renderChannels(state.channelProviders, state.channelInstances, {models: state.models, accounts: state.codexAccounts, projects: state.projects, workspaces: state.workspaces, knowledgeIndexes: state.knowledgeIndexes, libraries: state.knowledgeLibraries, knowledgeVaultEnabled: state.knowledgeVaultEnabled === true, vaultLibraries: state.vaultLibraries})),
+		channels: () => shell(renderChannels(state.channelProviders, state.channelInstances, {models: state.models, accounts: state.codexAccounts, agyAccounts: state.agyAccounts, projects: state.projects, workspaces: state.workspaces, knowledgeIndexes: state.knowledgeIndexes, libraries: state.knowledgeLibraries, knowledgeVaultEnabled: state.knowledgeVaultEnabled === true, vaultLibraries: state.vaultLibraries})),
       models: modelsView,
       resources: () => shell(renderResourcesPage({
         tab: state.resourcesTab,
@@ -8090,7 +8090,7 @@ function bindCommon(): void {
     conflicts: state.syncConflicts,
   });
   if (state.view === "channels") bindChannels({
-		context: {models: state.models, accounts: state.codexAccounts, projects: state.projects, workspaces: state.workspaces, knowledgeIndexes: state.knowledgeIndexes, libraries: state.knowledgeLibraries, knowledgeVaultEnabled: state.knowledgeVaultEnabled === true, vaultLibraries: state.vaultLibraries},
+		context: {models: state.models, accounts: state.codexAccounts, agyAccounts: state.agyAccounts, projects: state.projects, workspaces: state.workspaces, knowledgeIndexes: state.knowledgeIndexes, libraries: state.knowledgeLibraries, knowledgeVaultEnabled: state.knowledgeVaultEnabled === true, vaultLibraries: state.vaultLibraries},
     instances: state.channelInstances,
     refresh: async () => {
       const [providers, instances, projects, workspaces, tasks] = await Promise.all([
