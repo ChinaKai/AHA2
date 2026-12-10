@@ -61,19 +61,18 @@ func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agy
 	}
 	defer m.usageMu.Unlock()
 
-	target, stored, err := readAccountCredential(ctx, targetID, accounts, credentials)
+	// Read the target email now to detect a no-op. Read its credential after source sync.
+	target, err := readAvailableAccount(ctx, targetID, accounts)
 	if errors.Is(err, ErrAccountUnavailable) {
 		return LocalSwitch{}, ErrLocalSwitchTarget
 	}
 	if err != nil {
 		return LocalSwitch{}, err
 	}
-	targetToken := []byte(stored)
-	targetIdentity, err := parseToken(targetToken)
-	if err != nil || targetIdentity.email != normalizeEmail(target.Email) {
+	targetEmail := normalizeEmail(target.Email)
+	if targetEmail == "" {
 		return LocalSwitch{}, ErrLocalSwitchTarget
 	}
-
 	original, err := m.localToken()
 	if err != nil {
 		if errors.Is(err, ErrLocalUnavailable) {
@@ -85,28 +84,40 @@ func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agy
 	if err != nil {
 		return LocalSwitch{}, ErrLocalRead
 	}
-	result := LocalSwitch{LocalLogin: LocalLogin{Email: targetIdentity.email, AccountID: target.ID}}
-	if localIdentity.email == targetIdentity.email {
+
+	sameLogin := localIdentity.email == targetEmail
+	if !sameLogin {
+		source, unlock, err := m.lockAccountByEmail(ctx, localIdentity.email, accounts)
+		if err != nil {
+			return LocalSwitch{}, err
+		}
+		defer unlock()
+		if source.ID != "" {
+			if err := syncLocalSwitchSource(ctx, credentials, source, original, localIdentity); err != nil {
+				return LocalSwitch{}, err
+			}
+		}
+	}
+	stored, ok := credentials.AgyCredential(target.CredentialRef)
+	if !ok {
+		return LocalSwitch{}, ErrLocalSwitchTarget
+	}
+	targetToken := []byte(stored)
+	targetIdentity, err := parseToken(targetToken)
+	if err != nil || targetIdentity.email != targetEmail {
+		return LocalSwitch{}, ErrLocalSwitchTarget
+	}
+	result := LocalSwitch{LocalLogin: LocalLogin{Email: targetEmail, AccountID: target.ID}}
+	if sameLogin {
 		return result, nil
 	}
 	if len(targetToken) > maxLocalCredentialBytes {
 		return LocalSwitch{}, ErrLocalSwitchTarget
 	}
-
-	source, unlock, err := m.lockAccountByEmail(ctx, localIdentity.email, accounts)
-	if err != nil {
-		return LocalSwitch{}, err
-	}
-	defer unlock()
-	if source.ID != "" {
-		if err := syncLocalSwitchSource(ctx, credentials, source, original, localIdentity); err != nil {
-			return LocalSwitch{}, err
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return LocalSwitch{}, err
 	}
-	if err := m.replaceLocalToken(writer, bytes.Clone(original), targetToken, localIdentity.email, targetIdentity.email); err != nil {
+	if err := m.replaceLocalToken(writer, bytes.Clone(original), targetToken, localIdentity.email, targetEmail); err != nil {
 		return LocalSwitch{}, err
 	}
 	now := m.now().UTC()
@@ -125,8 +136,6 @@ func syncLocalSwitchSource(ctx context.Context, credentials agyCredentialStore, 
 		return ErrLocalSwitchSource
 	}
 	switch {
-	case identity.refresh != localIdentity.refresh:
-		return ErrLocalTokenDiverged
 	case identity.expiry.After(localIdentity.expiry):
 		return nil
 	case identity.expiry.Equal(localIdentity.expiry):
