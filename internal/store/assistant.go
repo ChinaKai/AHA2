@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -22,7 +24,7 @@ func (s *Store) EnsureOwnerAssistant(ctx context.Context, now time.Time) (domain
 
 func (s *Store) OwnerAssistant(ctx context.Context, id string) (domain.OwnerAssistant, error) {
 	var item domain.OwnerAssistant
-	var created, updated, actions string
+	var created, updated, actions, fallbackJSON string
 	var enabled, quietEnabled, allowDelegateAnswers int
 	var allowViewTasks, allowCreateTasks, allowCreateWorkspaces, allowMessageTasks, allowManageModels, allowManageKnowledge, allowManageChannels, allowManageSystem int
 	err := s.db.QueryRowContext(ctx, `
@@ -31,13 +33,13 @@ func (s *Store) OwnerAssistant(ctx context.Context, id string) (domain.OwnerAssi
 			pet_idle_minutes,pet_quiet_enabled,pet_quiet_start,pet_quiet_end,pet_hourly_limit,pet_task_id,
 			pet_free_daily_turns,pet_free_day,pet_free_used,pet_wake_mode,COALESCE(pet_workspace_id,'workspace_pet'),
 			pet_allow_view_tasks,pet_allow_create_tasks,pet_allow_create_workspaces,pet_allow_message_tasks,pet_allow_manage_models,pet_allow_manage_knowledge,pet_allow_manage_channels,pet_allow_manage_system,pet_allow_delegate_answers,
-			pet_claude_account_id,created_at,updated_at
+			pet_claude_account_id,pet_fallback_models_json,created_at,updated_at
 		FROM owner_assistants WHERE id=?`, id).
 		Scan(&item.ID, &item.Name, &item.ModelID, &item.Character, &enabled, &item.BrainModelID, &actions, &item.PetIdentity, &item.PetPrinciples,
 			&item.PetIdleMinutes, &quietEnabled, &item.PetQuietStart, &item.PetQuietEnd, &item.PetHourlyLimit, &item.PetTaskID,
 			&item.PetFreeDailyTurns, &item.PetFreeDay, &item.PetFreeUsed, &item.PetWakeMode, &item.PetWorkspaceID,
 			&allowViewTasks, &allowCreateTasks, &allowCreateWorkspaces, &allowMessageTasks, &allowManageModels, &allowManageKnowledge, &allowManageChannels, &allowManageSystem, &allowDelegateAnswers,
-			&item.PetClaudeAccountID, &created, &updated)
+			&item.PetClaudeAccountID, &fallbackJSON, &created, &updated)
 	item.PetEnabled = enabled != 0
 	item.PetQuietEnabled = quietEnabled != 0
 	item.PetAllowViewTasks = allowViewTasks != 0
@@ -50,8 +52,56 @@ func (s *Store) OwnerAssistant(ctx context.Context, id string) (domain.OwnerAssi
 	item.PetAllowManageChannels = allowManageChannels != 0
 	item.PetAllowManageSystem = allowManageSystem != 0
 	item.PetActions = splitPetActions(actions)
+	item.PetFallbackModels = parseFallbackModels(fallbackJSON)
 	item.CreatedAt, item.UpdatedAt = parseTime(created), parseTime(updated)
 	return item, err
+}
+
+// parseFallbackModels decodes the stored JSON list. A malformed historical
+// value reads as an empty chain instead of failing the whole assistant read:
+// the settings page can then rewrite it.
+func parseFallbackModels(value string) []domain.FallbackModel {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "[]" || value == "null" {
+		return []domain.FallbackModel{}
+	}
+	var items []domain.FallbackModel
+	if err := json.Unmarshal([]byte(value), &items); err != nil {
+		return []domain.FallbackModel{}
+	}
+	result := make([]domain.FallbackModel, 0, len(items))
+	for _, item := range items {
+		item = item.Normalized()
+		if item.ModelSource == "" && item.ModelID == "" && item.WireModel == "" {
+			continue
+		}
+		result = append(result, item)
+	}
+	return result
+}
+
+func encodeFallbackModels(items []domain.FallbackModel) (string, error) {
+	if items == nil {
+		items = []domain.FallbackModel{}
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return "", fmt.Errorf("encode pet fallback models: %w", err)
+	}
+	return string(encoded), nil
+}
+
+// UpdateOwnerPetFallbackModels replaces the ordered failover chain. It is a
+// separate statement from the primary runtime so a stale settings save can
+// never roll back a model another request just chose.
+func (s *Store) UpdateOwnerPetFallbackModels(ctx context.Context, id string, models []domain.FallbackModel, updatedAt time.Time) error {
+	encoded, err := encodeFallbackModels(models)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE owner_assistants SET pet_fallback_models_json=?,updated_at=? WHERE id=?`,
+		encoded, timeString(updatedAt), id)
+	return err
 }
 
 func (s *Store) UpdateOwnerAssistant(ctx context.Context, item domain.OwnerAssistant) error {
@@ -465,6 +515,33 @@ func (s *Store) migratePetDelegateAnswers(ctx context.Context) error {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(168,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migratePetFallbackModels adds the pet's ordered failover chain. Existing rows
+// default to an empty list, which is exactly the pre-feature behavior.
+func (s *Store) migratePetFallbackModels(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=186)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	columns, err := tableColumnsTx(ctx, tx, "owner_assistants")
+	if err != nil {
+		return err
+	}
+	if !columns["pet_fallback_models_json"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE owner_assistants ADD COLUMN pet_fallback_models_json TEXT NOT NULL DEFAULT '[]'`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(186,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
 		return err
 	}
 	return tx.Commit()

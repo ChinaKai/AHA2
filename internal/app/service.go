@@ -502,26 +502,30 @@ func (s *Service) SetBuildInfo(version, webVersion string, startedAt time.Time) 
 }
 
 type CreateTaskInput struct {
-	ID                  string
-	ProjectID           string
-	WorkspaceID         string
-	Title               string
-	Request             string
-	CurrentGoal         string
-	TargetBranch        string
-	BaseCommit          string
-	BaseRef             string
-	TaskBranch          string
-	Isolation           string
-	WorktreeDir         string
-	Backend             string
-	ModelSource         string
-	ModelID             string
-	WireModel           string
-	CodexAccountID      string
-	AgyAccountID        string
-	ClaudeAccountID     string
-	AccountMode         string
+	ID              string
+	ProjectID       string
+	WorkspaceID     string
+	Title           string
+	Request         string
+	CurrentGoal     string
+	TargetBranch    string
+	BaseCommit      string
+	BaseRef         string
+	TaskBranch      string
+	Isolation       string
+	WorktreeDir     string
+	Backend         string
+	ModelSource     string
+	ModelID         string
+	WireModel       string
+	CodexAccountID  string
+	AgyAccountID    string
+	ClaudeAccountID string
+	AccountMode     string
+	// RuntimeFallback marks the created Task's runtime as a temporary failover
+	// choice (channel preparation). The next channel Round returns to the
+	// configured primary; owner edits never set this flag.
+	RuntimeFallback     bool
 	ReasoningEffort     string
 	FastMode            bool
 	StreamIdleTimeoutMS *int
@@ -710,6 +714,7 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		StreamIdleTimeoutMS: streamIdleTimeoutMS,
 		StreamMaxRetries:    streamMaxRetries,
 		PermissionsJSON:     permissionsJSON(input.Filesystem, input.Approval),
+		Fallback:            input.RuntimeFallback,
 		CreatedAt:           now,
 	}
 	if snapshot.ReasoningEffort == "" {
@@ -1498,6 +1503,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
+	snapshot = s.refreshChannelTurnPrimary(ctx, task, &turn, allTurns, snapshot)
 	if snapshot.AccountMode != "" || snapshot.ClaudeAccountID != "" {
 		source := snapshot.ModelSource()
 		if err := validateRuntimeAccountSelection(source, snapshot.AccountMode, snapshot.CodexAccountID, snapshot.AgyAccountID, snapshot.ClaudeAccountID); err != nil {
@@ -2620,6 +2626,20 @@ func (s *Service) failTurn(ctx context.Context, turn *domain.Turn, task domain.T
 		s.interruptTurn(context.Background(), turn, task)
 		return
 	}
+	if s.failoverTurn(ctx, turn, task, cause) {
+		return
+	}
+	if turn.Status == domain.TurnFailed {
+		// failoverTurn settled the failed Turn but could not create its
+		// replacement. Finish the normal failure bookkeeping so the Agent and
+		// its requeued live inbox are not left waiting on a Turn that never ran.
+		cleanupCtx, cleanupCancel := terminalWriteContext()
+		defer cleanupCancel()
+		_ = s.store.UpdateTaskAgentStatus(cleanupCtx, task.ID, turn.AgentID, "failed", s.now().UTC())
+		s.settleRound(cleanupCtx, task.ID, turn.RoundID)
+		return
+	}
+	cause = s.failoverExhaustedError(ctx, *turn, task, cause)
 	ctx, cancel := terminalWriteContext()
 	defer cancel()
 	now := s.now().UTC()

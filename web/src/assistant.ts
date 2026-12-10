@@ -7,7 +7,7 @@ import {computeSpeechBubblePlacement} from "./pet_bubble.js";
 import {isPetNoCharacter, PET_NO_CHARACTER, shouldRenderPetAvatar} from "./pet_character.js";
 import {createPetNavigationClaimer} from "./pet_navigation.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
-import type {AssistantHint, AssistantMessage, AssistantToolEvent, ClaudeAccount, CodexAccount, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace} from "./types.js";
+import type {AssistantHint, AssistantMessage, AssistantToolEvent, ClaudeAccount, CodexAccount, FallbackModel, Model, OwnerAssistantView, PetBrainAction, PetLayout, PetResetResult, PetState, PetStatePatch, Workspace} from "./types.js";
 
 const PET_SIZE = 64;
 const PET_RESET_CONFIRM = "重置宠物";
@@ -136,6 +136,8 @@ let settingsQuietEnd: HTMLInputElement;
 let settingsCharacters: HTMLElement;
 let settingsChatModel: HTMLInputElement;
 let settingsPetModelHost: HTMLElement;
+let settingsPetFallbackHost: HTMLElement;
+let settingsPetFallbackAdd: HTMLButtonElement;
 let settingsBrainStatus: HTMLElement;
 let settingsError: HTMLElement;
 let settingsAllowViewTasks: HTMLInputElement;
@@ -234,7 +236,12 @@ export function mountAssistant(): void {
             <p class="assistant-settings-note">${tr("切换工作区时，pet-lab/ 留在原工作区。")}</p>
             <label class="assistant-settings-field">助手聊天模型<input id="pet-chat-model" type="text" readonly aria-describedby="pet-chat-model-help"></label>
             <div id="pet-model-source-host"></div>
-            <p class="assistant-settings-note" id="pet-chat-model-help">聊天和自主行为使用同一个模型；下面的「模型来源 / 模型账号」是唯一修改入口。不可用来源不会回退。</p>
+            <p class="assistant-settings-note" id="pet-chat-model-help">聊天和自主行为使用同一个模型；下面的「模型来源 / 模型账号」是唯一修改入口。主模型不会自动换成其他来源；需要兜底请配置备用模型。</p>
+            <div class="model-fallback-block" id="pet-fallback-models">
+              <div class="model-fallback-head"><strong>${tr("备用模型（最多 3 个）")}</strong><button type="button" id="pet-fallback-add">${tr("添加备用模型")}</button></div>
+              <p class="assistant-settings-note">${tr("主模型因认证或限速失败时按顺序自动兜底切换，不会改写主模型设置。")}</p>
+              <div id="pet-fallback-models-host"></div>
+            </div>
           </section>
           </div>
           <div class="pet-settings-column">
@@ -308,6 +315,8 @@ export function mountAssistant(): void {
   settingsCharacters = layer.querySelector<HTMLElement>("#pet-character-options")!;
   settingsChatModel = layer.querySelector<HTMLInputElement>("#pet-chat-model")!;
   settingsPetModelHost = layer.querySelector<HTMLElement>("#pet-model-source-host")!;
+  settingsPetFallbackHost = layer.querySelector<HTMLElement>("#pet-fallback-models-host")!;
+  settingsPetFallbackAdd = layer.querySelector<HTMLButtonElement>("#pet-fallback-add")!;
   settingsError = layer.querySelector<HTMLElement>("#pet-settings-error")!;
   settingsAllowViewTasks = layer.querySelector<HTMLInputElement>("#pet-allow-view-tasks")!;
   settingsAllowCreateTasks = layer.querySelector<HTMLInputElement>("#pet-allow-create-tasks")!;
@@ -505,6 +514,7 @@ function bindEvents(): void {
   settingsPanel.querySelector("#assistant-settings-close")!.addEventListener("click", closePetSettings);
   settingsPanel.querySelector("#pet-settings-cancel")!.addEventListener("click", renderPetSettings);
   settingsPanel.querySelector<HTMLSelectElement>("#pet-runtime-workspace")!.addEventListener("change", () => {
+    capturePetFallbackDraft();
     const selected = petModelPicker?.readModelSourceSelection("pet-model");
     if (selected) {
       renderPetModelPicker({
@@ -513,7 +523,9 @@ function bindEvents(): void {
           ? petModelPicker!.readModelSourceClaudeAccount("pet-model") : selected.codex_account_id,
       });
     }
+    renderPetFallbackModels();
   });
+  bindPetFallbackControls();
   settingsPanel.addEventListener("input", updatePetSettingsDraft);
   settingsPanel.addEventListener("change", updatePetSettingsDraft);
   settingsPanel.querySelector("#pet-settings-back")!.addEventListener("click", () => {
@@ -759,6 +771,135 @@ function renderPetModelPicker(selection = petModelSelection()): void {
   petModelPicker.bindModelSourceFields("pet-model", options);
 }
 
+type PetFallbackEntry = {
+  model_source: string;
+  model_id: string;
+  wire_model: string;
+  codex_account_id: string;
+  claude_account_id: string;
+  agy_account_id: string;
+  reasoning_effort: string;
+};
+
+let petFallbackDraft: PetFallbackEntry[] = [];
+
+function petFallbackEntriesFromView(): PetFallbackEntry[] {
+  return (view?.assistant.pet_fallback_models || []).slice(0, 3).map(item => ({
+    model_source: String(item.model_source || "provider"),
+    model_id: String(item.model_id || ""),
+    wire_model: String(item.wire_model || ""),
+    codex_account_id: String(item.codex_account_id || ""),
+    claude_account_id: String(item.claude_account_id || ""),
+    agy_account_id: String(item.agy_account_id || ""),
+    reasoning_effort: String(item.reasoning_effort || ""),
+  }));
+}
+
+function petFallbackSelection(entry: PetFallbackEntry): ModelSourceSelection {
+  const source = entry.model_source || "provider";
+  return {
+    source,
+    modelID: entry.model_id,
+    wireModel: entry.wire_model,
+    accountID: source === "claude_native" ? entry.claude_account_id
+      : source === "official" ? entry.codex_account_id : "",
+  };
+}
+
+function currentPetFallbackEntry(): PetFallbackEntry {
+  const selected = petModelSelection();
+  const picked = petModelPicker?.readModelSourceSelection("pet-model");
+  const claudeAccount = petModelPicker?.readModelSourceClaudeAccount("pet-model") || "";
+  const source = picked?.model_source || selected.source || "provider";
+  return {
+    model_source: source,
+    model_id: picked?.model_id || (source === "provider" ? selected.modelID : ""),
+    wire_model: picked?.wire_model || selected.wireModel,
+    codex_account_id: source === "official" ? (picked?.codex_account_id || selected.accountID || "") : "",
+    claude_account_id: source === "claude_native" ? claudeAccount : "",
+    agy_account_id: "",
+    reasoning_effort: "",
+  };
+}
+
+function capturePetFallbackDraft(): void {
+  if (!petModelPicker || !settingsPetFallbackHost) return;
+  if (settingsPetFallbackHost.querySelectorAll("[data-pet-fallback-row]").length !== petFallbackDraft.length) return;
+  petFallbackDraft = petFallbackDraft.map((entry, index) => {
+    const prefix = `pet-fallback-${index}`;
+    const picked = petModelPicker!.readModelSourceSelection(prefix);
+    return {
+      ...entry,
+      model_source: picked.model_source,
+      model_id: picked.model_id,
+      wire_model: picked.wire_model,
+      codex_account_id: picked.codex_account_id,
+      claude_account_id: petModelPicker!.readModelSourceClaudeAccount(prefix),
+    };
+  });
+}
+
+function renderPetFallbackModels(): void {
+  if (!settingsPetFallbackHost) return;
+  if (!petModelContext || !petModelPicker) {
+    settingsPetFallbackHost.innerHTML = `<small class="field-help">读取中…</small>`;
+    return;
+  }
+  const workspace = petModelContext.workspaces.find(item => item.id === petRuntimeWorkspaceSelect().value);
+  const agyProbe = petModelPicker.petAgyProbe(petModelContext.workspaces, workspace);
+  const optionsFor = (entry: PetFallbackEntry) => petModelPicker!.buildModelSourceOptions(
+    petModelContext!.models, petModelContext!.accounts,
+    petModelPicker!.claudeCatalogFromWorkspace(workspace), petFallbackSelection(entry),
+    {workspace, agyProbe, claudeAccounts: petModelContext!.claudeAccounts},
+  );
+  settingsPetFallbackHost.innerHTML = petFallbackDraft.map((entry, index) => {
+    const prefix = `pet-fallback-${index}`;
+    return `<div class="model-fallback-row" data-pet-fallback-row="${index}">
+      <span class="model-fallback-order" aria-hidden="true">${index + 1}</span>
+      <div class="model-fallback-fields">${petModelPicker!.modelSourceFieldsHTML(prefix, optionsFor(entry), petFallbackSelection(entry))}</div>
+      <div class="model-fallback-actions">
+        <button type="button" data-pet-fallback-up="${index}" aria-label="${tr("上移")}" ${index === 0 ? "disabled" : ""}>↑</button>
+        <button type="button" data-pet-fallback-down="${index}" aria-label="${tr("下移")}" ${index === petFallbackDraft.length - 1 ? "disabled" : ""}>↓</button>
+        <button type="button" data-pet-fallback-remove="${index}" aria-label="${tr("删除")}">${tr("删除")}</button>
+      </div>
+    </div>`;
+  }).join("") || `<small class="field-help">${tr("还没有备用模型。")}</small>`;
+  petFallbackDraft.forEach((entry, index) => {
+    petModelPicker!.bindModelSourceFields(`pet-fallback-${index}`, optionsFor(entry), updatePetSettingsDraft);
+  });
+  settingsPetFallbackAdd.disabled = petFallbackDraft.length >= 3;
+}
+
+function bindPetFallbackControls(): void {
+  settingsPetFallbackAdd.addEventListener("click", () => {
+    if (petFallbackDraft.length >= 3) return;
+    capturePetFallbackDraft();
+    petFallbackDraft.push(currentPetFallbackEntry());
+    renderPetFallbackModels();
+    updatePetSettingsDraft();
+  });
+  settingsPetFallbackHost.addEventListener("click", event => {
+    const target = event.target as HTMLElement;
+    const up = target.closest<HTMLElement>("[data-pet-fallback-up]");
+    const down = target.closest<HTMLElement>("[data-pet-fallback-down]");
+    const remove = target.closest<HTMLElement>("[data-pet-fallback-remove]");
+    if (!up && !down && !remove) return;
+    capturePetFallbackDraft();
+    if (up) {
+      const index = Number(up.dataset.petFallbackUp);
+      if (index > 0) [petFallbackDraft[index - 1], petFallbackDraft[index]] = [petFallbackDraft[index], petFallbackDraft[index - 1]];
+    } else if (down) {
+      const index = Number(down.dataset.petFallbackDown);
+      if (index >= 0 && index < petFallbackDraft.length - 1) [petFallbackDraft[index + 1], petFallbackDraft[index]] = [petFallbackDraft[index], petFallbackDraft[index + 1]];
+    } else if (remove) {
+      const index = Number(remove.dataset.petFallbackRemove);
+      if (index >= 0) petFallbackDraft.splice(index, 1);
+    }
+    renderPetFallbackModels();
+    updatePetSettingsDraft();
+  });
+}
+
 function renderPetSettings(): void {
   if (!view) return;
   settingsEnabled.checked = Boolean(view.assistant.pet_enabled);
@@ -781,6 +922,8 @@ function renderPetSettings(): void {
     petModelContext?.workspaces || [], "project_pet", view.pet_workspace_id || "workspace_pet",
   ) || "";
   renderPetModelPicker();
+  petFallbackDraft = petFallbackEntriesFromView();
+  renderPetFallbackModels();
   if (settingsWakeMode) settingsWakeMode.value = view.assistant.pet_wake_mode === "scheduled" ? "scheduled" : "auto";
   settingsIdleMinutes.value = String(view.assistant.pet_idle_minutes || 5);
   settingsHourlyLimit.value = String(view.assistant.pet_hourly_limit ?? 6);
@@ -897,6 +1040,7 @@ function applyPetEnabled(enabled: boolean): void {
 }
 
 function readPetSettings() {
+  capturePetFallbackDraft();
   const selected = petModelSelection();
   const picked = petModelPicker?.readModelSourceSelection("pet-model");
   const petRuntime = picked ?? {
@@ -915,6 +1059,7 @@ function readPetSettings() {
       pet_model_source: petRuntime.model_source, pet_model_id: petRuntime.model_id,
       pet_wire_model: petRuntime.wire_model, pet_codex_account_id: petRuntime.codex_account_id,
       pet_claude_account_id: claudeAccountID,
+      pet_fallback_models: petFallbackDraft.map(entry => ({...entry})),
       actions: ["walk", "jump", "happy", "angry"],
       idle_minutes: Number(settingsIdleMinutes.value) || 5,
       pet_wake_mode: settingsWakeMode?.value === "scheduled" ? "scheduled" as const : "auto" as const,
@@ -948,7 +1093,13 @@ function updatePetSettingsDraft(event?: Event): void {
   const current = readPetSettings();
   const modelKeys: ReadonlySet<string> = new Set(["pet_model_source", "pet_model_id", "pet_wire_model", "pet_codex_account_id", "pet_claude_account_id"]);
   const changed = (Object.keys(current) as Array<keyof typeof current>)
-    .filter(key => key !== "actions" && current[key] !== savedPetSettings?.[key]);
+    .filter(key => {
+      if (key === "actions") return false;
+      if (key === "pet_fallback_models") {
+        return JSON.stringify(current[key] ?? []) !== JSON.stringify(savedPetSettings?.[key] ?? []);
+      }
+      return current[key] !== savedPetSettings?.[key];
+    });
   const count = changed.filter(key => !modelKeys.has(key)).length + Number(changed.some(key => modelKeys.has(key)));
   settingsPanel.querySelector("#pet-settings-draft")!.textContent = count ? t("pet.settings.unsaved", {count}) : "";
   if (event) settingsPanel.querySelector("#pet-settings-saved")!.textContent = "";

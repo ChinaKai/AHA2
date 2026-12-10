@@ -1748,6 +1748,16 @@ export interface ChannelDeliveryAttempt {
   finished_at?: string;
 }
 
+export interface FallbackModel {
+  model_source: string;
+  model_id?: string;
+  wire_model?: string;
+  codex_account_id?: string;
+  claude_account_id?: string;
+  agy_account_id?: string;
+  reasoning_effort?: string;
+}
+
 export interface OwnerAssistant {
   id: string;
   name: string;
@@ -1777,6 +1787,7 @@ export interface OwnerAssistant {
   pet_allow_manage_knowledge: boolean;
   pet_allow_manage_channels: boolean;
   pet_allow_manage_system: boolean;
+  pet_fallback_models?: FallbackModel[];
   created_at: string;
   updated_at: string;
 }

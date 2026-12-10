@@ -2,7 +2,7 @@ import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
 import {t, tr} from "./i18n.js";
-import {bindModelSourceFields, buildModelSourceOptions, claudeCatalogFromWorkspace, modelSourceFieldsHTML, readModelSourceSelection, runtimeWorkspaceOptionsHTML} from "./model_source_picker.js";
+import {bindModelSourceFields, buildModelSourceOptions, claudeCatalogFromWorkspace, modelSourceFieldsHTML, readModelSourceClaudeAccount, readModelSourceSelection, runtimeWorkspaceOptionsHTML} from "./model_source_picker.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
 import type {ChannelConversationSummary, ChannelDelivery, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Knowledge, KnowledgeLibrary, KnowledgeVaultLibrary, Model, Project, Workspace} from "./types.js";
 
@@ -143,10 +143,145 @@ export function channelRuntimeOptionsFor(config: Record<string, unknown>, contex
   return {selection, options};
 }
 
+export type ChannelFallbackEntry = {
+  model_source: string;
+  model_id: string;
+  wire_model: string;
+  codex_account_id: string;
+  claude_account_id: string;
+  agy_account_id: string;
+  reasoning_effort: string;
+};
+
+// channelFallbackEntries reads the stored chain. Only an array on
+// runtime_default.fallback_models is meaningful; anything else means "none".
+export function channelFallbackEntries(config: Record<string, unknown>): ChannelFallbackEntry[] {
+  const runtime = objectValue(config.runtime_default);
+  const raw = runtime.fallback_models;
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 3).map(value => {
+    const item = objectValue(value);
+    return {
+      model_source: String(item.model_source || "provider"),
+      model_id: String(item.model_id || ""),
+      wire_model: String(item.wire_model || ""),
+      codex_account_id: String(item.codex_account_id || ""),
+      claude_account_id: String(item.claude_account_id || ""),
+      agy_account_id: String(item.agy_account_id || ""),
+      reasoning_effort: String(item.reasoning_effort || ""),
+    };
+  });
+}
+
+export function readChannelFallbackEntries(host: HTMLElement): ChannelFallbackEntry[] {
+  const rows = [...host.querySelectorAll<HTMLElement>("[data-channel-fallback-row]")];
+  return rows.map(row => {
+    const index = row.getAttribute("data-channel-fallback-row") || "0";
+    const prefix = `channel-fallback-${index}`;
+    const picked = readModelSourceSelection(prefix);
+    return {
+      model_source: picked.model_source,
+      model_id: picked.model_id,
+      wire_model: picked.wire_model,
+      codex_account_id: picked.codex_account_id,
+      claude_account_id: readModelSourceClaudeAccount(prefix),
+      agy_account_id: "",
+      reasoning_effort: "",
+    };
+  });
+}
+
+function channelFallbackSelection(entry: ChannelFallbackEntry): ModelSourceSelection {
+  const source = entry.model_source || "provider";
+  return {
+    source,
+    modelID: entry.model_id,
+    wireModel: entry.wire_model,
+    accountID: source === "claude_native" ? entry.claude_account_id
+      : source === "official" ? entry.codex_account_id : "",
+  };
+}
+
+function newChannelFallbackEntry(selection: ModelSourceSelection): ChannelFallbackEntry {
+  const source = selection.source || "provider";
+  return {
+    model_source: source,
+    model_id: source === "provider" ? String(selection.modelID || "") : "",
+    wire_model: String(selection.wireModel || ""),
+    codex_account_id: source === "official" ? String(selection.accountID || "") : "",
+    claude_account_id: "",
+    agy_account_id: "",
+    reasoning_effort: "",
+  };
+}
+
+function channelFallbackEditor(config: Record<string, unknown>, context: ChannelUIContext, instance: ChannelInstance | undefined,
+  workspaceID: string | undefined, fallbacks: ChannelFallbackEntry[]): string {
+  const workspace = (context.workspaces || []).find(item => item.id === workspaceID);
+  const optionsFor = (entry: ChannelFallbackEntry) => buildModelSourceOptions(
+    context.models, context.accounts, claudeCatalogFromWorkspace(workspace), channelFallbackSelection(entry),
+    {workspace, agyProbe: workspace?.capabilities?.agy},
+  );
+  const rows = fallbacks.map((entry, index) => {
+    const prefix = `channel-fallback-${index}`;
+    return `<div class="model-fallback-row" data-channel-fallback-row="${index}">
+      <span class="model-fallback-order" aria-hidden="true">${index + 1}</span>
+      <div class="model-fallback-fields">${modelSourceFieldsHTML(prefix, optionsFor(entry), channelFallbackSelection(entry))}</div>
+      <div class="model-fallback-actions">
+        <button type="button" data-channel-fallback-up="${index}" aria-label="${tr("上移")}" ${index === 0 ? "disabled" : ""}>↑</button>
+        <button type="button" data-channel-fallback-down="${index}" aria-label="${tr("下移")}" ${index === fallbacks.length - 1 ? "disabled" : ""}>↓</button>
+        <button type="button" data-channel-fallback-remove="${index}" aria-label="${tr("删除")}">${tr("删除")}</button>
+      </div>
+    </div>`;
+  }).join("") || `<small class="field-help">${tr("还没有备用模型。")}</small>`;
+  return `<div class="model-fallback-block" data-channel-fallback-block>
+    <div class="model-fallback-head"><strong>${tr("备用模型（最多 3 个）")}</strong><button type="button" data-channel-fallback-add ${fallbacks.length >= 3 ? "disabled" : ""}>${tr("添加备用模型")}</button></div>
+    <p class="channel-runtime-help">${tr("主模型因认证或限速失败时按顺序自动兜底切换，不会改写主模型设置。")}</p>
+    <div data-channel-fallback-host>${rows}</div>
+  </div>`;
+}
+
+export function bindChannelFallbackPickers(context: ChannelUIContext, workspaceID: string | undefined, entries: ChannelFallbackEntry[]): void {
+  const workspace = (context.workspaces || []).find(item => item.id === workspaceID);
+  entries.forEach((entry, index) => {
+    const options = buildModelSourceOptions(
+      context.models, context.accounts, claudeCatalogFromWorkspace(workspace), channelFallbackSelection(entry),
+      {workspace, agyProbe: workspace?.capabilities?.agy},
+    );
+    bindModelSourceFields(`channel-fallback-${index}`, options);
+  });
+}
+
+export function bindChannelFallbackControls(host: HTMLElement, current: () => ChannelFallbackEntry[],
+  rerender: (fallbacks: ChannelFallbackEntry[]) => void, primary: () => ModelSourceSelection): void {
+  host.querySelector<HTMLButtonElement>("[data-channel-fallback-add]")?.addEventListener("click", () => {
+    const entries = current();
+    if (entries.length >= 3) return;
+    rerender([...entries, newChannelFallbackEntry(primary())]);
+  });
+  for (const button of host.querySelectorAll<HTMLElement>("[data-channel-fallback-up], [data-channel-fallback-down], [data-channel-fallback-remove]")) {
+    button.addEventListener("click", () => {
+      const entries = current();
+      if (button.hasAttribute("data-channel-fallback-up")) {
+        const index = Number(button.getAttribute("data-channel-fallback-up"));
+        if (index > 0) [entries[index - 1], entries[index]] = [entries[index], entries[index - 1]];
+      } else if (button.hasAttribute("data-channel-fallback-down")) {
+        const index = Number(button.getAttribute("data-channel-fallback-down"));
+        if (index >= 0 && index < entries.length - 1) [entries[index + 1], entries[index]] = [entries[index], entries[index + 1]];
+      } else {
+        const index = Number(button.getAttribute("data-channel-fallback-remove"));
+        if (index >= 0) entries.splice(index, 1);
+      }
+      rerender(entries);
+    });
+  }
+}
+
 export function channelRuntimeEditor(config: Record<string, unknown>, context: ChannelUIContext, instance?: ChannelInstance,
-  workspaceID?: string, currentSelection?: ModelSourceSelection): string {
+  workspaceID?: string, currentSelection?: ModelSourceSelection, fallbacks?: ChannelFallbackEntry[]): string {
   const {selection, options} = channelRuntimeOptionsFor(config, context, instance, workspaceID, currentSelection);
-  return `<fieldset class="channel-runtime-editor"><legend>运行模型</legend>${modelSourceFieldsHTML("channel-runtime", options, selection)}<small>私聊和群聊共用。官方来源会同时确定账号和模型；不可用的账号或模型不可选。</small></fieldset>`;
+  const chain = fallbacks ?? channelFallbackEntries(config);
+  return `<fieldset class="channel-runtime-editor"><legend>运行模型</legend>${modelSourceFieldsHTML("channel-runtime", options, selection)}<small>私聊和群聊共用。官方来源会同时确定账号和模型；不可用的账号或模型不可选。</small>${channelFallbackEditor(config, context, instance, workspaceID || instance?.runtime_workspace_id || instance?.host_workspace_id, chain)}</fieldset>`;
 }
 
 export interface ChannelKnowledgeSource {
@@ -295,23 +430,36 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
       <label>${tr("运行工作区")}<select name="runtime_workspace_id">${runtimeWorkspaceOptionsHTML(
         context.workspaces, instance.host_project_id, instance.runtime_workspace_id || instance.host_workspace_id,
       )}</select></label>
-      <div data-channel-runtime-editor>${channelRuntimeEditor(config, context, instance)}</div>
+      <div data-channel-runtime-editor></div>
       <fieldset><legend>消息通知</legend><label class="channel-check"><input type="checkbox" name="notify_task_status" ${config.notify_task_status === true ? "checked" : ""}>普通 Task 状态变更推送到飞书私聊助手</label><small>仅推送等待处理、完成、失败或中断等状态；不会推送普通消息、过程输出或渠道宿主 Task。</small></fieldset>
       <section class="channel-settings-knowledge"><div class="panel-head"><strong>Knowledge 访问范围</strong><span>私聊不限制；群聊可选全局知识 + 项目知识库</span></div><div data-channel-settings-knowledge><small>加载中…</small></div></section>
     </div>
     <div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" class="primary" data-save>保存设置</button></div>`;
   document.body.append(dialog);
   dialog.showModal();
-  const runtimePicker = channelRuntimeOptionsFor(config, context, instance);
-  bindModelSourceFields("channel-runtime", runtimePicker.options);
   const workspaceSelect = dialog.querySelector<HTMLSelectElement>('select[name="runtime_workspace_id"]')!;
   const runtimeHost = dialog.querySelector<HTMLElement>("[data-channel-runtime-editor]")!;
-  workspaceSelect.addEventListener("change", () => {
+  let fallbackDraft = channelFallbackEntries(config);
+  const selectionFromPrimary = (): ModelSourceSelection => {
     const selected = readModelSourceSelection("channel-runtime");
-    const selection = {source: selected.model_source, modelID: selected.model_id, wireModel: selected.wire_model, accountID: selected.codex_account_id};
+    return {source: selected.model_source, modelID: selected.model_id, wireModel: selected.wire_model, accountID: selected.codex_account_id};
+  };
+  const renderRuntime = (selection = selectionFromPrimary()) => {
     const workspaceID = workspaceSelect.value;
-    runtimeHost.innerHTML = channelRuntimeEditor(config, context, instance, workspaceID, selection);
+    runtimeHost.innerHTML = channelRuntimeEditor(config, context, instance, workspaceID, selection, fallbackDraft);
     bindModelSourceFields("channel-runtime", channelRuntimeOptionsFor(config, context, instance, workspaceID, selection).options);
+    bindChannelFallbackPickers(context, workspaceID, fallbackDraft);
+    bindChannelFallbackControls(
+      runtimeHost,
+      () => readChannelFallbackEntries(runtimeHost),
+      entries => { fallbackDraft = entries; renderRuntime(selectionFromPrimary()); },
+      () => selectionFromPrimary(),
+    );
+  };
+  renderRuntime(channelRuntimeSelection(config, context));
+  workspaceSelect.addEventListener("change", () => {
+    fallbackDraft = readChannelFallbackEntries(runtimeHost);
+    renderRuntime(selectionFromPrimary());
   });
   const close = () => { dialog.close(); dialog.remove(); };
   dialog.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", close));
@@ -356,7 +504,7 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
     void (async () => {
       const runtimeSelection = readModelSourceSelection("channel-runtime");
       const configUpdate = {
-        runtime_default: runtimeSelection,
+        runtime_default: {...runtimeSelection, fallback_models: readChannelFallbackEntries(runtimeHost)},
         runtime_assistant_dm: {inherit: true},
         runtime_group_digital_human: {inherit: true},
         notify_task_status: Boolean(dialog.querySelector<HTMLInputElement>('input[name="notify_task_status"]')?.checked),

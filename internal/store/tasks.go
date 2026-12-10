@@ -1108,6 +1108,14 @@ func (s *Store) UpdateTurn(ctx context.Context, item domain.Turn, from domain.Tu
 	return writeTurn(ctx, s.db, item, from)
 }
 
+// UpdateTurnRuntimeSnapshot switches the runtime a not-yet-executed Turn will
+// use. Channel host Tasks use it to start each new message from the primary
+// model again without rewriting the Task's persisted runtime.
+func (s *Store) UpdateTurnRuntimeSnapshot(ctx context.Context, id, snapshotID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE turns SET runtime_config_snapshot_id=? WHERE id=?`, snapshotID, id)
+	return err
+}
+
 // FinishTurn commits the provider session snapshot and the terminal turn
 // together. A losing terminal transition cannot publish a new baseline.
 func (s *Store) FinishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session domain.BackendSession, supersede bool) error {
