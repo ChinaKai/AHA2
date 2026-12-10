@@ -169,13 +169,7 @@ func TestStartupSettlesFallbackWithMissingFailedChildResult(t *testing.T) {
 					t.Fatal(err)
 				}
 				// task-931 also had a later successful Main in the same Round.
-				later := state.parent
-				later.ID, later.InboxBatchID = domain.NewID("turn"), domain.NewID("inbox_batch")
-				later.Sequence, later.Generation, later.ParentTurnID = state.child.Sequence+1, state.parent.Generation+1, state.parent.ID
-				if err := state.database.CreateTurn(ctx, later); err != nil {
-					t.Fatal(err)
-				}
-				state.turnsBefore++
+				addCollaborationRecoveryMain(t, state, domain.TurnSucceeded, state.parent.ID)
 			}
 			progress, err := state.database.CollaborationProgress(ctx, state.batchID, 0)
 			if err != nil || progress.Status != domain.CollaborationBatchFallback || len(progress.Results) != 0 || len(progress.PendingAgentIDs) != 1 {
@@ -230,9 +224,13 @@ func assertArchivedCollaborationResult(t *testing.T, state *collaborationRecover
 	if err != nil || len(members) != 1 || members[0].Status != string(state.child.Status) {
 		t.Fatalf("members=%#v err=%v", members, err)
 	}
+	content, category := state.child.Error, "error"
+	if state.child.Status == domain.TurnSucceeded {
+		content, category = state.child.Result, "update"
+	}
 	progress, err := state.database.CollaborationProgress(ctx, state.batchID, 0)
 	if err != nil || len(progress.Results) != 1 || progress.Results[0].ChildTurnID != state.child.ID ||
-		progress.Results[0].Status != string(state.child.Status) || !strings.Contains(progress.Results[0].Content, state.child.Error) ||
+		progress.Results[0].Status != string(state.child.Status) || !strings.Contains(progress.Results[0].Content, content) ||
 		progress.DeliveredCursor != progress.Results[0].Sequence {
 		t.Fatalf("historical progress=%#v err=%v", progress, err)
 	}
@@ -245,39 +243,39 @@ func assertArchivedCollaborationResult(t *testing.T, state *collaborationRecover
 		t.Fatal(err)
 	}
 	for _, item := range page.Items {
-		if item.ID == domain.CollaborationResultConversationID(state.child.ID) && item.Category == "error" && item.Payload["recovered_after_restart"] == true {
+		if item.ID == domain.CollaborationResultConversationID(state.child.ID) && item.Category == category && item.Payload["recovered_after_restart"] == true {
 			return
 		}
 	}
-	t.Fatal("child conversation is missing the recovered error")
+	t.Fatal("child conversation is missing the recovered result")
 }
 
 func TestResumePendingSuppressesSupersededFallback(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name       string
-		mainStatus domain.TurnStatus
-		round      domain.RoundStatus
+		name        string
+		mainStatus  domain.TurnStatus
+		childStatus domain.TurnStatus
+		round       domain.RoundStatus
 	}{
-		{"interrupted Main", domain.TurnInterrupted, domain.RoundInterrupted},
-		{"later Main took over", domain.TurnSucceeded, domain.RoundCompleted},
+		{"interrupted Main", domain.TurnInterrupted, domain.TurnFailed, domain.RoundInterrupted},
+		{"later Main took over after failure", domain.TurnSucceeded, domain.TurnFailed, domain.RoundCompleted},
+		{"later Main took over after success", domain.TurnSucceeded, domain.TurnSucceeded, domain.RoundCompleted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
-				MainStatus: tc.mainStatus, ChildStatus: domain.TurnFailed, Linked: true,
+				MainStatus: tc.mainStatus, ChildStatus: tc.childStatus, Linked: true,
 				BatchStatus: domain.CollaborationBatchFallback,
 			})
-			turnCount := state.turnsBefore
-			if tc.mainStatus == domain.TurnSucceeded {
-				later := state.parent
-				later.ID, later.InboxBatchID = domain.NewID("turn"), domain.NewID("inbox_batch")
-				later.Sequence, later.Generation = state.child.Sequence+1, state.parent.Generation+1
-				later.QueuedAt, later.FinishedAt = time.Now().UTC(), time.Now().UTC()
-				if err := state.database.CreateTurn(ctx, later); err != nil {
+			if tc.childStatus == domain.TurnSucceeded {
+				state.child.Result = "old child completed successfully"
+				if err := state.database.UpdateTurn(ctx, state.child, tc.childStatus); err != nil {
 					t.Fatal(err)
 				}
-				turnCount++
+			}
+			if tc.mainStatus == domain.TurnSucceeded {
+				addCollaborationRecoveryMain(t, state, domain.TurnSucceeded, "")
 			}
 			if _, err := state.database.RecoverInterrupted(ctx, time.Now().UTC()); err != nil {
 				t.Fatal(err)
@@ -305,10 +303,10 @@ func TestResumePendingSuppressesSupersededFallback(t *testing.T) {
 			}
 			for _, item := range page.Items {
 				if item.ID == domain.CollaborationResultConversationID(state.child.ID) {
-					t.Fatal("old failure appeared in Main conversation")
+					t.Fatal("old result appeared in Main conversation")
 				}
 			}
-			if total, err := state.database.TaskTurnCount(ctx, state.task.ID); err != nil || total != turnCount {
+			if total, err := state.database.TaskTurnCount(ctx, state.task.ID); err != nil || total != state.turnsBefore {
 				t.Fatalf("old result started a Turn: turns=%d err=%v", total, err)
 			}
 			raw, err := sql.Open("sqlite", state.databasePath)
@@ -323,6 +321,137 @@ func TestResumePendingSuppressesSupersededFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResumePendingSuppressesSupersededPendingCollaborationResult(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		closed    bool
+		withEvent bool
+	}{
+		{name: "open Round with event", withEvent: true},
+		{name: "closed Round with event", closed: true, withEvent: true},
+		{name: "closed Round without event", closed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
+				MainStatus: domain.TurnSucceeded, ChildStatus: domain.TurnSucceeded, Linked: true,
+				BatchStatus: domain.CollaborationBatchFallback,
+			})
+			addCollaborationRecoveryMain(t, state, domain.TurnSucceeded, "")
+			now := time.Now().UTC()
+			if test.closed {
+				round := state.round
+				round.Status, round.FinishedAt = domain.RoundCompleted, now
+				if err := state.database.UpdateRound(ctx, round, state.round.Status); err != nil {
+					t.Fatal(err)
+				}
+				if err := state.database.UpdateTaskStatus(ctx, state.task.ID, state.task.Status, domain.TaskWaitingUser, timeString(now), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, err := sql.Open("sqlite", state.databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if test.withEvent {
+				if _, err := raw.ExecContext(ctx, `
+					INSERT INTO collaboration_events(id,batch_id,child_turn_id,agent_id,status,content,created_at)
+					VALUES(?,?,?,?,'succeeded','old result',?)`, "collaboration_event_"+state.child.ID,
+					state.batchID, state.child.ID, state.child.AgentID, timeString(now)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			inboxID := domain.NewID("inbox")
+			if _, err := raw.ExecContext(ctx, `
+				INSERT INTO agent_inbox(id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,content,payload_json,status,created_at)
+				VALUES(?,?,?,'main',?,'agent_result',?,'old result',json_object('batch_id',?),'pending_collaboration',?)`,
+				inboxID, state.task.ID, state.round.ID, state.child.AgentID, state.child.ID, state.batchID, timeString(now)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := state.database.RecoverInterrupted(ctx, now); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := state.service.ResumePending(ctx); err != nil {
+					t.Fatal(err)
+				}
+				state.service.enqueueCollaborationWake(ctx, state.parent.ID)
+				progress, err := state.database.UnreadCollaborationProgress(ctx, state.batchID)
+				if err != nil || progress.Status != domain.CollaborationBatchConsumed || len(progress.Results) != 0 {
+					t.Fatalf("superseded batch progress=%#v err=%v", progress, err)
+				}
+				var total int
+				var status, processedAt string
+				if err := raw.QueryRowContext(ctx, `
+					SELECT status,processed_at,(SELECT COUNT(*) FROM agent_inbox WHERE task_id=? AND target_agent_id='main')
+					FROM agent_inbox WHERE id=?`, state.task.ID, inboxID).Scan(&status, &processedAt, &total); err != nil ||
+					status != "processed" || processedAt == "" || total != 1 {
+					t.Fatalf("Main inbox: status=%q processedAt=%q total=%d err=%v", status, processedAt, total, err)
+				}
+				if total, err := state.database.TaskTurnCount(ctx, state.task.ID); err != nil || total != state.turnsBefore {
+					t.Fatalf("old result started a Turn: turns=%d err=%v", total, err)
+				}
+			}
+			round, err := state.database.Round(ctx, state.round.ID)
+			if err != nil || round.Status != domain.RoundCompleted {
+				t.Fatalf("round=%#v err=%v", round, err)
+			}
+			task, err := state.database.Task(ctx, state.task.ID)
+			if err != nil || task.Status != domain.TaskWaitingUser {
+				t.Fatalf("task status=%q err=%v", task.Status, err)
+			}
+			var mainResults int
+			if err := raw.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM conversation_items WHERE task_id=? AND stream_agent_id='main' AND route_kind='collaboration_result'`,
+				state.task.ID).Scan(&mainResults); err != nil || mainResults != 0 {
+				t.Fatalf("old result appeared in Main conversation: count=%d err=%v", mainResults, err)
+			}
+		})
+	}
+}
+
+func TestResumePendingKeepsMissingFailureDeliverableWithActiveMain(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
+		MainStatus: domain.TurnSucceeded, ChildStatus: domain.TurnFailed, Linked: true,
+		BatchStatus: domain.CollaborationBatchFallback,
+	})
+	// The later Main is a continuation of the dispatching Main, so the batch
+	// still owns its results while that continuation is running.
+	addCollaborationRecoveryMain(t, state, domain.TurnRunning, state.parent.ID)
+	if err := state.service.ResumePending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := state.database.UnreadCollaborationProgress(ctx, state.batchID)
+	if err != nil || progress.Status != domain.CollaborationBatchFallback || progress.DeliveredCursor != 0 ||
+		len(progress.Results) != 1 || progress.Results[0].ChildTurnID != state.child.ID || progress.Results[0].Status != string(domain.TurnFailed) {
+		t.Fatalf("active Main lost the child failure: progress=%#v err=%v", progress, err)
+	}
+	round, err := state.database.Round(ctx, state.round.ID)
+	if err != nil || round.Status != domain.RoundRunning {
+		t.Fatalf("round=%#v err=%v", round, err)
+	}
+}
+
+func addCollaborationRecoveryMain(t *testing.T, state *collaborationRecoveryState, status domain.TurnStatus, parentTurnID string) {
+	t.Helper()
+	later := state.parent
+	later.ID, later.InboxBatchID = domain.NewID("turn"), domain.NewID("inbox_batch")
+	later.Sequence, later.Generation = state.child.Sequence+1, state.parent.Generation+1
+	later.Status, later.ParentTurnID = status, parentTurnID
+	later.QueuedAt, later.FinishedAt = time.Now().UTC(), time.Time{}
+	if status.Terminal() {
+		later.FinishedAt = later.QueuedAt
+	}
+	if err := state.database.CreateTurn(t.Context(), later); err != nil {
+		t.Fatal(err)
+	}
+	state.turnsBefore++
 }
 
 func TestResumePendingDeliversOutstandingFallbackAfterRestart(t *testing.T) {

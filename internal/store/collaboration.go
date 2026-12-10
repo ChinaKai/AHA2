@@ -400,18 +400,19 @@ const outstandingFallbackWake = `EXISTS (
 	  AND wake.source_turn_id=batch.parent_turn_id AND wake.status IN ('pending','claimed')
 )`
 
+const collaborationResultInboxForBatch = `inbox.task_id=batch.task_id AND inbox.target_agent_id='main'
+	AND inbox.source_kind IN (` + liveInboxResultSources + `)
+	AND (json_extract(inbox.payload_json,'$.batch_id')=batch.id OR EXISTS (
+		SELECT 1 FROM collaboration_members member
+		WHERE member.batch_id=batch.id AND member.child_turn_id<>'' AND member.child_turn_id=inbox.source_turn_id
+	))`
+
 const outstandingCollaborationResult = `EXISTS (
 	SELECT 1 FROM collaboration_events event` + collaborationResultInboxJoin + `
 	WHERE event.batch_id=batch.id AND event.sequence>batch.delivered_cursor AND inbox.id IS NULL
 ) OR EXISTS (
-	SELECT 1 FROM agent_inbox inbox
-	WHERE inbox.task_id=batch.task_id AND inbox.target_agent_id='main'
-	  AND inbox.source_kind IN (` + liveInboxResultSources + `)
+	SELECT 1 FROM agent_inbox inbox WHERE ` + collaborationResultInboxForBatch + `
 	  AND inbox.status IN ('pending','claimed','pending_collaboration','claimed_in_turn','delivered_in_turn')
-	  AND (json_extract(inbox.payload_json,'$.batch_id')=batch.id OR EXISTS (
-		SELECT 1 FROM collaboration_members member
-		WHERE member.batch_id=batch.id AND member.child_turn_id<>'' AND member.child_turn_id=inbox.source_turn_id
-	  ))
 )`
 
 // A fallback wake continues its dispatching Main's work. The inbox identifies
@@ -440,31 +441,28 @@ const collaborationRecoveryBatchQuery = `
 	LEFT JOIN turns parent ON parent.id=batch.parent_turn_id
 	LEFT JOIN task_rounds round ON round.id=batch.round_id`
 
-// Archive failures when the fallback has no remaining work to deliver. A
-// superseded Main can also leave historical failures while other children are
-// still running. A fresh interruption still needs normal fallback delivery.
+// An idle Round can archive missing failures once the fallback has no work
+// left to deliver. A fresh interruption still needs normal fallback delivery.
 func prepareFallbackRecoveryTx(ctx context.Context, tx *sql.Tx, batch *collaborationRecoveryBatch) error {
-	if batch.status != domain.CollaborationBatchFallback || !batch.roundOpen || batch.outstandingDelivery {
+	if batch.status != domain.CollaborationBatchFallback || batch.superseded || batch.outstandingDelivery {
 		return nil
 	}
 	return tx.QueryRowContext(ctx, `
-		SELECT (?1 OR (
-			COALESCE(parent.status IN ('succeeded','failed','interrupted','blocked'),0) AND NOT EXISTS (
+		SELECT COALESCE(parent.status IN ('succeeded','failed','interrupted','blocked'),0) AND NOT EXISTS (
 				SELECT 1 FROM turns active WHERE active.round_id=batch.round_id
 				  AND active.status IN ('queued','preparing','starting','running','waiting')
-			)
-		)) AND NOT EXISTS (
+		) AND NOT EXISTS (
 			SELECT 1 FROM collaboration_members member LEFT JOIN turns child ON child.id=member.child_turn_id
 			WHERE member.batch_id=batch.id AND (
-				(NOT ?1 AND (child.id IS NULL OR child.status NOT IN ('succeeded','failed','interrupted','blocked'))) OR (
-					(child.status='succeeded' OR (child.status='interrupted' AND NOT ?1)) AND NOT EXISTS (
+				child.id IS NULL OR child.status NOT IN ('succeeded','failed','interrupted','blocked') OR (
+					child.status IN ('succeeded','interrupted') AND NOT EXISTS (
 						SELECT 1 FROM collaboration_events event
 						WHERE event.batch_id=batch.id AND event.child_turn_id=child.id
 					)
 				)
 			)
 		) FROM collaboration_batches batch LEFT JOIN turns parent ON parent.id=batch.parent_turn_id
-		WHERE batch.id=?2`, batch.superseded, batch.id).Scan(&batch.archiveFailures)
+		WHERE batch.id=?`, batch.id).Scan(&batch.archiveFailures)
 }
 
 func reconcileTerminalCollaborationMemberTx(
@@ -486,15 +484,26 @@ func reconcileTerminalCollaborationMemberTx(
 	if batch.superseded && !batch.roundOpen {
 		return false, updated != 0, nil
 	}
-	inserted, err = recordRecoveredCollaborationResultTx(ctx, tx, turn, batch.id, batch.archiveFailures, now)
+	inserted, err = recordRecoveredCollaborationResultTx(ctx, tx, turn, batch.id, batch.superseded || batch.archiveFailures, now)
 	return inserted, inserted || updated != 0, err
 }
 
 func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborationRecoveryBatch, now time.Time) error {
 	at := timeString(now)
-	if batch.archiveFailures {
-		// Preparation verified that there was no outstanding delivery. The
-		// backfill above adds only historical events in this transaction.
+	if batch.superseded {
+		// Retire the old result's delivery even if recovery found an Inbox row
+		// without an event. Keep both existing rows and backfilled history.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agent_inbox AS inbox SET status='processed',processed_at=?
+			WHERE inbox.status='pending_collaboration' AND EXISTS (
+				SELECT 1 FROM collaboration_batches batch WHERE batch.id=? AND `+collaborationResultInboxForBatch+`
+			)`, at, batch.id); err != nil {
+			return err
+		}
+	}
+	if batch.superseded || batch.archiveFailures {
+		// Superseded events are historical. For other batches the preparation
+		// check guarantees that only backfilled history remains to acknowledge.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE collaboration_batches SET delivered_cursor=MAX(delivered_cursor,COALESCE(
 				(SELECT MAX(sequence) FROM collaboration_events WHERE batch_id=?),0))
@@ -508,7 +517,8 @@ func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborat
 	// it. Keep the batch open if the wake still needs to run.
 	_, err := tx.ExecContext(ctx, `
 		UPDATE collaboration_batches AS batch SET status='consumed',consumed_at=?,updated_at=?
-		WHERE id=? AND status='fallback' AND NOT (`+outstandingFallbackWake+` OR `+outstandingCollaborationResult+`) AND NOT EXISTS (
+		WHERE id=? AND status='fallback' AND (? OR NOT `+outstandingFallbackWake+`)
+		AND NOT (`+outstandingCollaborationResult+`) AND NOT EXISTS (
 			SELECT 1 FROM collaboration_members member LEFT JOIN turns child ON child.id=member.child_turn_id
 			WHERE member.batch_id=batch.id AND (
 			  child.id IS NULL OR child.status NOT IN ('succeeded','failed','interrupted','blocked')
@@ -516,7 +526,7 @@ func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborat
 				SELECT 1 FROM collaboration_events event
 				WHERE event.batch_id=batch.id AND event.child_turn_id=member.child_turn_id
 			  )))
-		)`, at, at, batch.id, !batch.roundOpen)
+		)`, at, at, batch.id, !batch.roundOpen, !batch.roundOpen)
 	return err
 }
 

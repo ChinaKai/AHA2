@@ -356,6 +356,11 @@ func TestReconcileFallbackKeepsOutstandingWork(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// This batch is still owned by the original Main, so existing
+			// results must stay deliverable.
+			if _, err := database.db.ExecContext(ctx, `UPDATE turns SET status='succeeded' WHERE id=?`, child.ParentTurnID); err != nil {
+				t.Fatal(err)
+			}
 			switch test.seed {
 			case "active":
 				if _, err := database.db.ExecContext(ctx, `UPDATE collaboration_members SET status='failed' WHERE batch_id=?`, batchID); err != nil {
