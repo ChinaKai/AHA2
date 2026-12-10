@@ -436,9 +436,19 @@ func TestAgentCollabMCPSubmitAndWait(t *testing.T) {
 	if submitted.BatchID == "" || submitted.CreatedAgents != 1 {
 		t.Fatalf("submit result=%#v", submitted)
 	}
+	reassign := map[string]any{
+		"actions": []map[string]any{{
+			"agent_id": "sub-001", "title": "Review", "assignment": "review the implementation",
+		}},
+		"integration_instructions": "integrate",
+	}
+	if call := coreMCPCallTool(t, url, token, "collab_batch_submit", reassign); call.Status != http.StatusOK || !call.IsError ||
+		!strings.Contains(call.Text, app.CollaborationAssignmentDuplicate) {
+		t.Fatalf("duplicate submit before reading the result: payload=%#v", call)
+	}
 
 	call = coreMCPCallTool(t, url, token, "collab_batch_wait", map[string]any{
-		"batch_id": submitted.BatchID, "after_cursor": 0, "timeout_seconds": 2,
+		"batch_id": submitted.BatchID, "after_cursor": 0, "timeout_seconds": 15,
 	})
 	if call.Status != http.StatusOK || call.IsError {
 		t.Fatalf("wait payload=%#v", call)
@@ -452,8 +462,8 @@ func TestAgentCollabMCPSubmitAndWait(t *testing.T) {
 	if err := json.Unmarshal([]byte(call.Text), &progress); err != nil {
 		t.Fatal(err)
 	}
-	if progress.BatchID != submitted.BatchID {
-		t.Fatalf("wait batch=%q want=%q", progress.BatchID, submitted.BatchID)
+	if progress.BatchID != submitted.BatchID || !progress.Complete || len(progress.Results) != 1 {
+		t.Fatalf("wait result=%#v, want completed batch %q with one result", progress, submitted.BatchID)
 	}
 
 	audit := waitForCollabMCPAudit(t, h.dbPath, "collab_batch_submit")
@@ -471,14 +481,14 @@ func TestAgentCollabMCPSubmitAndWait(t *testing.T) {
 		t.Fatalf("wait audit shape=%s", waitAudit)
 	}
 
-	if call := coreMCPCallTool(t, url, token, "collab_batch_submit", map[string]any{
-		"actions": []map[string]any{{
-			"agent_id": "sub-001", "title": "Again", "assignment": "duplicate",
-		}},
-		"integration_instructions": "integrate",
-	}); call.Status != http.StatusOK || !call.IsError ||
-		!strings.Contains(call.Text, app.CollaborationAssignmentDuplicate) {
-		t.Fatalf("duplicate submit payload=%#v", call)
+	call = coreMCPCallTool(t, url, token, "collab_batch_submit", reassign)
+	var reassigned struct {
+		BatchID       string `json:"batch_id"`
+		CreatedAgents int    `json:"created_agents"`
+	}
+	if call.Status != http.StatusOK || call.IsError || json.Unmarshal([]byte(call.Text), &reassigned) != nil ||
+		reassigned.BatchID == "" || reassigned.BatchID == submitted.BatchID || reassigned.CreatedAgents != 1 {
+		t.Fatalf("reassign after batch wait: payload=%#v", call)
 	}
 
 	if call := coreMCPCallTool(t, url, token, "collab_batch_submit", map[string]any{

@@ -90,13 +90,13 @@ These live-inbox checkpoints are mandatory:
 - If a returned message changes the work, handle it before starting any unrelated action.
 - A silent timeout means no new message; continue the current work.
 
-Poll Owner and channel messages already queued for this active Turn:
+Poll live messages queued for this active Turn:
 
 ```json
 {"after_cursor":0,"timeout_seconds":20}
 ```
 
-\`POST /api/v1/agent/turn/inbox/wait\` returns source metadata, content, and `next_cursor`. A delivered message does not start another Turn; process it before continuing or ending. Treat this as a new instruction whose intent must be classified:
+\`POST /api/v1/agent/turn/inbox/wait\` returns source metadata, content, and `next_cursor`. Process each delivered message according to its source authority. On Main, `agent_result` and `agent_error` carry terminal sub-agent outcomes with the `sub_agent` authority.
 
 - Verified Owner stop/cancel means stop the affected work and preserve unrelated work.
 - A correction or problem report adds constraints or repairs the affected step; it does not automatically replace the goal.
@@ -129,7 +129,7 @@ The dispatch response includes `batch_id`. Sub results are not injected into a r
 {"after_cursor":0,"timeout_seconds":20}
 ```
 
-`POST /api/v1/agent/collaboration/batches/{batch}/wait` long-polls server-side for up to 30 seconds. Process returned `results`, retain `next_cursor`, and call again while `complete=false`. Do not claim child results or final completion before the batch is complete. If a wait times out with pending agents, continue useful work or wait again. `main_followup` remains an accepted compatibility alias for `integration_instructions`.
+`POST /api/v1/agent/collaboration/batches/{batch}/wait` long-polls server-side for up to 30 seconds. Process returned `results`, retain its batch `next_cursor`, and call again while `complete=false`. Main can also receive terminal outcomes through `inbox_wait` using its separate inbox cursor. Once an outcome has been received through either path, Main can submit a new assignment for that sub-agent in the same Turn. If a wait times out with pending agents, continue useful work or wait again. `main_followup` remains an accepted compatibility alias for `integration_instructions`.
 
 If Main ends before a batch completes, AHA wakes it after the first unread result and briefly coalesces near-simultaneous completions. Process the supplied incremental results, continue polling every open batch from its supplied cursor, and give the one final answer only after all batches are complete.
 

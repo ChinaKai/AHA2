@@ -411,12 +411,16 @@ func TestCollabMCPSubmitAndWaitRules(t *testing.T) {
 	if result.BatchID == "" || result.CreatedAgents != 1 {
 		t.Fatalf("submit result=%#v", result)
 	}
-	progress, err := f.service.AgentCollabMCPWait(f.ctx, f.claims("main"), result.BatchID, 0, 2*time.Second)
+	reassign := collabSubmitInput("review the implementation")
+	if _, err := f.service.AgentCollabMCPSubmit(f.ctx, f.claims("main"), reassign); err == nil {
+		t.Fatal("duplicate assignment was accepted before the first result was read")
+	}
+	progress, err := f.service.AgentCollabMCPWait(f.ctx, f.claims("main"), result.BatchID, 0, 15*time.Second)
 	if err != nil {
 		t.Fatalf("wait: %v", err)
 	}
-	if progress.BatchID != result.BatchID {
-		t.Fatalf("wait batch=%q want=%q", progress.BatchID, result.BatchID)
+	if progress.BatchID != result.BatchID || !progress.Complete || len(progress.Results) != 1 {
+		t.Fatalf("wait result=%#v, want completed batch %q with one result", progress, result.BatchID)
 	}
 	// A cursor far ahead must not redeliver earlier events.
 	seen, err := f.service.AgentCollabMCPWait(f.ctx, f.claims("main"), result.BatchID, 1<<40, 100*time.Millisecond)
@@ -427,14 +431,9 @@ func TestCollabMCPSubmitAndWaitRules(t *testing.T) {
 		t.Fatalf("cursor redelivered events: %#v", seen.Results)
 	}
 
-	if _, err := f.service.AgentCollabMCPSubmit(f.ctx, f.claims("main"), AgentCollabMCPSubmitInput{
-		Actions: []AgentCollabMCPAction{{
-			AgentID: collabStringPtr("sub-001"), Title: collabStringPtr("Duplicate"),
-			Assignment: collabStringPtr("again"),
-		}},
-		IntegrationInstructions: collabStringPtr("integrate"),
-	}); err == nil {
-		t.Fatal("duplicate assignment was silently accepted")
+	reassigned, err := f.service.AgentCollabMCPSubmit(f.ctx, f.claims("main"), reassign)
+	if err != nil || reassigned.CreatedAgents != 1 || reassigned.BatchID == "" || reassigned.BatchID == result.BatchID {
+		t.Fatalf("reassign after batch wait: result=%#v err=%v", reassigned, err)
 	}
 
 	capped := newCollabMCPFixture(t, "auto", 1)

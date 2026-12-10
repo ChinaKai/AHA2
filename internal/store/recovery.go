@@ -81,6 +81,14 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover inbox: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agent_inbox
+		SET status='processed',processed_at=?
+		WHERE status='delivered_in_turn' AND source_kind IN ('agent_result','agent_error')
+		  AND delivered_turn_id IN (SELECT id FROM turns WHERE status='interrupted' AND finished_at=?)
+	`, finishedAt, finishedAt); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover delivered collaboration results: %w", err)
+	}
 	liveRequeueResult, err := tx.ExecContext(ctx, `
 		UPDATE agent_inbox
 		SET status='pending',batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
@@ -95,6 +103,16 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	)
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover live inbox: %w", err)
+	}
+	// New batches with terminal parents can still deliver through fallback
+	// after a restart, including a crash before the parent finalized them.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE collaboration_batches AS batch SET status='fallback',updated_at=?
+		WHERE batch.live_result_delivery=1 AND status IN ('pending','complete') AND EXISTS (
+			SELECT 1 FROM turns parent WHERE parent.id=batch.parent_turn_id
+			  AND parent.status IN ('succeeded','failed','interrupted','blocked')
+		)`, finishedAt); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover live collaboration results: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_agents

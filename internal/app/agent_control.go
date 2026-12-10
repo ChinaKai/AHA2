@@ -156,6 +156,10 @@ func liveInboxMessage(item domain.AgentInboxItem) domain.LiveInboxMessage {
 		Content: item.Content, Payload: item.Payload, CreatedAt: item.CreatedAt,
 		Source: domain.LiveInboxSource{Kind: "owner", Authority: "owner", AgentID: item.SourceAgentID},
 	}
+	if item.SourceKind == "agent_result" || item.SourceKind == "agent_error" {
+		result.Source = domain.LiveInboxSource{Kind: "agent", Authority: "sub_agent", AgentID: item.SourceAgentID}
+		return result
+	}
 	if item.SourceKind == domain.PetWakeSourceKind {
 		result.Source = domain.LiveInboxSource{Kind: "aha", Authority: "system_notification", AgentID: item.SourceAgentID}
 		return result

@@ -4458,7 +4458,43 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetClaudeAccount(ctx); err != nil {
 		return fmt.Errorf("apply schema v184 pet Claude account: %w", err)
 	}
+	if err := s.migrateLiveCollaborationResults(ctx); err != nil {
+		return fmt.Errorf("apply schema v185 live collaboration results: %w", err)
+	}
 	return nil
+}
+
+func (s *Store) migrateLiveCollaborationResults(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=185)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	// Assignment reuse is gated under the write lock. Outcome uniqueness
+	// remains a database invariant, shared by success and error routes.
+	for _, statement := range []string{
+		`ALTER TABLE collaboration_batches ADD COLUMN live_result_delivery INTEGER NOT NULL DEFAULT 0`,
+		`DROP INDEX idx_agent_inbox_routed_turn`,
+		`CREATE UNIQUE INDEX idx_agent_inbox_routed_turn
+		 ON agent_inbox(task_id,target_agent_id,source_turn_id,source_kind)
+		 WHERE source_turn_id<>'' AND source_kind NOT IN ('assignment','collaboration_fallback','agent_result','agent_error')`,
+		`CREATE INDEX idx_agent_inbox_assignment_turn
+		 ON agent_inbox(task_id,target_agent_id,source_turn_id,sequence)
+		 WHERE source_kind='assignment'`,
+		`CREATE UNIQUE INDEX idx_agent_inbox_outcome_turn
+		 ON agent_inbox(source_turn_id)
+		 WHERE source_turn_id<>'' AND source_kind IN ('agent_result','agent_error')`,
+		`INSERT INTO schema_migrations(version,applied_at) VALUES(185,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) migrateRuntimeAccountMode(ctx context.Context) error {

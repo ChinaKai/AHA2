@@ -245,7 +245,7 @@ func (s *Service) collabMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
 		"collab_batch_submit": "向当前 Task 的子 Agent 提交一个协作批次；仅自动协作模式的 Main 可用，沿用现有数量上限与去重校验。",
-		"collab_batch_wait":   "从当前 Task 本轮的协作批次读取子 Agent 结果，正常结果不进实时 Inbox。超时返回未完成。",
+		"collab_batch_wait":   "按批次读取子 Agent 结果和完成状态。Main 也可以用 inbox_wait 领取终态结果，两个入口各用自己的游标。",
 		"collab_agent_config": "仅 Main 可修改当前 Task 内已有且空闲的子 Agent 的模型和推理设置。",
 	}
 	tools := make([]domain.MCPTool, 0, len(collabMCPToolNames))

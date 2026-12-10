@@ -641,18 +641,44 @@ func (s *Store) enqueueUserMessage(
 	return round, inbox, createdRound, true, false, message.ID, nil
 }
 
-// AgentAssignmentExistsForTurn reports whether the agent already has an
-// assignment routed from this exact source Turn. It mirrors the partial unique
-// index idx_agent_inbox_routed_turn; callers use it to reject a duplicate
-// before doing any of the agent/config preparation that precedes the insert.
-func (s *Store) AgentAssignmentExistsForTurn(ctx context.Context, taskID, agentID, sourceTurnID string) (bool, error) {
-	var exists bool
-	err := s.db.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM agent_inbox
-			WHERE task_id=? AND target_agent_id=? AND source_turn_id=? AND source_kind='assignment'
-		)`, taskID, agentID, sourceTurnID).Scan(&exists)
-	return exists, err
+type agentAssignmentQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// AgentAssignmentStateForTurn is the preflight for preparing an assignment.
+// The sequence lets the write transaction detect a competing dispatch even
+// if that dispatch has already finished and its result has been read.
+func (s *Store) AgentAssignmentStateForTurn(ctx context.Context, taskID, agentID, sourceTurnID string) (int64, bool, error) {
+	return agentAssignmentStateForTurn(ctx, s.db, taskID, agentID, sourceTurnID)
+}
+
+func agentAssignmentStateForTurn(ctx context.Context, db agentAssignmentQueryer, taskID, agentID, sourceTurnID string) (int64, bool, error) {
+	var sequence int64
+	var blocked bool
+	err := db.QueryRowContext(ctx, `
+		SELECT assignment.sequence, NOT EXISTS (
+			SELECT 1 FROM turns child
+			JOIN agent_inbox outcome ON outcome.source_turn_id=child.id
+			 AND outcome.source_turn_id<>''
+			 AND outcome.source_kind IN ('agent_result','agent_error')
+			WHERE child.task_id=assignment.task_id AND child.agent_id=assignment.target_agent_id
+			  AND child.status IN ('succeeded','failed','interrupted','blocked')
+			  AND (child.id=member.child_turn_id OR (
+				member.batch_id IS NULL AND assignment.batch_id<>'' AND child.inbox_batch_id=assignment.batch_id
+			  ))
+			  AND outcome.target_agent_id='main' AND outcome.status IN ('delivered_in_turn','processed')
+		)
+		FROM agent_inbox assignment
+		LEFT JOIN collaboration_members member
+		  ON member.batch_id=json_extract(assignment.payload_json,'$.collaboration_batch_id')
+		 AND member.agent_id=assignment.target_agent_id
+		WHERE assignment.task_id=? AND assignment.target_agent_id=?
+		  AND assignment.source_turn_id=? AND assignment.source_kind='assignment'
+		ORDER BY assignment.sequence DESC LIMIT 1`, taskID, agentID, sourceTurnID).Scan(&sequence, &blocked)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return sequence, blocked, err
 }
 
 func (s *Store) EnqueueAgentRoute(ctx context.Context, item domain.AgentInboxItem) (bool, error) {
@@ -661,21 +687,23 @@ func (s *Store) EnqueueAgentRoute(ctx context.Context, item domain.AgentInboxIte
 		return false, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO agent_inbox(
-			id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,message_id,
-			content,payload_json,status,batch_id,created_at,claimed_at,processed_at
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		item.ID, item.TaskID, item.RoundID, item.TargetAgentID, item.SourceAgentID, item.SourceKind,
-		item.SourceTurnID, item.MessageID, item.Content, encodeJSON(item.Payload), "pending", "",
-		timeString(item.CreatedAt), "", "",
-	)
+	if item.SourceKind == "assignment" && item.SourceTurnID != "" {
+		_, blocked, err := agentAssignmentStateForTurn(ctx, tx, item.TaskID, item.TargetAgentID, item.SourceTurnID)
+		if err != nil || blocked {
+			return false, err
+		}
+	}
+	inserted, err := enqueueAgentRouteTx(ctx, tx, item)
 	if err != nil {
 		return false, err
 	}
-	inserted, _ := result.RowsAffected()
-	if inserted == 0 {
-		return false, tx.Commit()
+	return inserted, tx.Commit()
+}
+
+func enqueueAgentRouteTx(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem) (bool, error) {
+	inserted, err := insertAgentRouteInboxTx(ctx, tx, item)
+	if err != nil || !inserted {
+		return false, err
 	}
 	category := "update"
 	kind := "agent_result_routed"
@@ -692,7 +720,7 @@ func (s *Store) EnqueueAgentRoute(ctx context.Context, item domain.AgentInboxIte
 		category = "error"
 		kind = "agent_error_routed"
 	}
-	if _, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO conversation_items(
 			id,task_id,round_id,turn_id,agent_id,stream_agent_id,from_agent_id,to_agent_id,route_kind,
 			category,kind,summary,payload_json,created_at
@@ -700,10 +728,29 @@ func (s *Store) EnqueueAgentRoute(ctx context.Context, item domain.AgentInboxIte
 		domain.NewID("conversation"), item.TaskID, item.RoundID, item.SourceTurnID, item.SourceAgentID,
 		item.TargetAgentID, item.SourceAgentID, item.TargetAgentID, item.SourceKind,
 		category, kind, item.Content, encodeJSON(item.Payload), timeString(item.CreatedAt),
-	); err != nil {
+	)
+	return err == nil, err
+}
+
+func insertAgentRouteInboxTx(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem) (bool, error) {
+	status := item.Status
+	if status == "" {
+		status = "pending"
+	}
+	result, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO agent_inbox(
+			id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,message_id,
+			content,payload_json,status,batch_id,created_at,claimed_at,processed_at
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		item.ID, item.TaskID, item.RoundID, item.TargetAgentID, item.SourceAgentID, item.SourceKind,
+		item.SourceTurnID, item.MessageID, item.Content, encodeJSON(item.Payload), status, "",
+		timeString(item.CreatedAt), "", "",
+	)
+	if err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	inserted, err := result.RowsAffected()
+	return inserted == 1, err
 }
 
 func scanInbox(scanner interface{ Scan(...any) error }, extra ...any) (domain.AgentInboxItem, error) {
@@ -747,9 +794,8 @@ func (s *Store) PendingAgentInbox(ctx context.Context, taskID, agentID string) (
 	return result, rows.Err()
 }
 
-// ClaimOwnerInboxForTurn claims pending owner, peer-Task and matching Feishu
-// group messages for inbox/wait. Rows stay ordered by inbox sequence within
-// the current round and after the caller's cursor.
+// ClaimOwnerInboxForTurn claims eligible messages, including sub-agent results,
+// for inbox/wait. Rows stay ordered by inbox sequence within the current Round.
 func (s *Store) ClaimOwnerInboxForTurn(
 	ctx context.Context,
 	taskID, agentID, roundID, turnID string,
@@ -975,6 +1021,11 @@ func (s *Store) SubAgentFanInState(ctx context.Context, roundID string) (active 
 					WHERE inbox.source_turn_id=turn.id
 					  AND inbox.target_agent_id='main'
 					  AND inbox.source_kind IN ('agent_result','agent_error')
+				 )
+				 AND NOT EXISTS (
+					SELECT 1 FROM collaboration_members member
+					JOIN collaboration_events event ON event.batch_id=member.batch_id AND event.child_turn_id=member.child_turn_id
+					WHERE member.child_turn_id=turn.id AND member.child_turn_id<>''
 				 )
 				THEN 1 ELSE 0 END),0)
 		FROM turns turn
@@ -1215,7 +1266,7 @@ func (s *Store) CancelPendingInboxForRound(ctx context.Context, roundID string, 
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE agent_inbox
 		SET status='cancelled',processed_at=?
-		WHERE round_id=? AND status IN ('pending','claimed')`,
+		WHERE round_id=? AND status IN ('pending','claimed','pending_collaboration')`,
 		timeString(cancelledAt), roundID,
 	)
 	return err

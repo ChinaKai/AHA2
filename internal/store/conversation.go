@@ -121,6 +121,17 @@ func (s *Store) CreateAgentTurn(ctx context.Context, item domain.Turn) (domain.T
 	if err := insertTurnTx(ctx, tx, item); err != nil {
 		return domain.Turn{}, err
 	}
+	if item.AgentID != "main" && item.Attempt > 1 {
+		// An automatic retry is the same assignment. Move its batch member
+		// with the retry insert so only the final attempt can publish a result.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE collaboration_members SET child_turn_id=?,status='running',updated_at=?
+			WHERE child_turn_id=? AND agent_id=? AND NOT EXISTS (
+				SELECT 1 FROM collaboration_events WHERE child_turn_id=?
+			)`, item.ID, timeString(item.QueuedAt), item.ParentTurnID, item.AgentID, item.ParentTurnID); err != nil {
+			return domain.Turn{}, err
+		}
+	}
 	if err := copyChannelTopicForRetry(ctx, tx, item); err != nil {
 		return domain.Turn{}, err
 	}
@@ -420,10 +431,18 @@ func (s *Store) UpdateAgentBatchRouteStatus(
 	}
 	payload := decodeJSON(payloadJSON, map[string]any{})
 	rawRoutes, _ := payload["agent_routes"].([]any)
+	var batchID string
+	if err := tx.QueryRowContext(ctx, `SELECT batch_id FROM collaboration_members WHERE child_turn_id=?`, turn.ID).
+		Scan(&batchID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	changed := false
 	for _, rawRoute := range rawRoutes {
 		route, ok := rawRoute.(map[string]any)
 		if !ok || fmt.Sprint(route["agent_id"]) != agentID {
+			continue
+		}
+		if routeBatchID := stringValue(route["batch_id"]); routeBatchID != "" && routeBatchID != batchID {
 			continue
 		}
 		route["status"] = string(turn.Status)
@@ -494,22 +513,27 @@ func (s *Store) MergeAgentBatchDispatch(
 		}
 	}
 	mergedRoutes, _ := payload["agent_routes"].([]any)
-	added := false
 	for index, agentID := range agentIDs {
 		value := strings.TrimSpace(agentID)
-		if value == "" || seen[value] {
+		if value == "" {
 			continue
 		}
-		seen[value] = true
-		mergedIDs = append(mergedIDs, value)
-		if index < len(routes) {
+		if !seen[value] {
+			seen[value] = true
+			mergedIDs = append(mergedIDs, value)
+		}
+		if index >= len(routes) {
+			continue
+		}
+		routeIndex := slices.IndexFunc(mergedRoutes, func(raw any) bool {
+			route, _ := raw.(map[string]any)
+			return stringValue(route["agent_id"]) == value
+		})
+		if routeIndex >= 0 {
+			mergedRoutes[routeIndex] = routes[index]
+		} else {
 			mergedRoutes = append(mergedRoutes, routes[index])
 		}
-		added = true
-	}
-	if !added {
-		// The card is already complete for this Turn; nothing to write.
-		return true, nil
 	}
 	payload["agent_ids"] = mergedIDs
 	payload["agent_routes"] = mergedRoutes

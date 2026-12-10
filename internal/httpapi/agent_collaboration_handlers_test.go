@@ -21,7 +21,7 @@ func TestAgentCollaborationDuplicateAssignmentReturnsConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	t.Cleanup(func() { _ = database.Close() })
 	service := app.NewService(database, nil, app.StubExecutor{})
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 	task := createHardwareAPITask(t, database)
@@ -79,6 +79,7 @@ func TestAgentCollaborationDuplicateAssignmentReturnsConflict(t *testing.T) {
 	if response.StatusCode != http.StatusAccepted || payload["ok"] != true || payload["batch_id"] == "" {
 		t.Fatalf("first dispatch: %d %#v", response.StatusCode, payload)
 	}
+	firstBatchID, _ := payload["batch_id"].(string)
 
 	// The same agent in the same Main Turn must not look like a successful
 	// empty dispatch: it is a conflict carrying the rejected agent_id.
@@ -99,6 +100,37 @@ func TestAgentCollaborationDuplicateAssignmentReturnsConflict(t *testing.T) {
 	if item["agent_id"] != "sub-001" || item["code"] != app.CollaborationAssignmentDuplicate ||
 		item["reason"] != app.CollaborationAssignmentDuplicateInTurn {
 		t.Fatalf("rejected detail = %#v", item)
+	}
+
+	coreURL := server.URL + "/api/v1/agent/core/mcp"
+	call := coreMCPCallTool(t, coreURL, token, "inbox_wait", map[string]any{"timeout_seconds": 15})
+	if call.Status != http.StatusOK || call.IsError {
+		t.Fatalf("MCP inbox_wait: %#v", call)
+	}
+	var waited struct {
+		Messages   []domain.LiveInboxMessage `json:"messages"`
+		NextCursor int64                     `json:"next_cursor"`
+	}
+	decodeMCPText(t, call, &waited)
+	if len(waited.Messages) != 1 || waited.Messages[0].SourceKind != "agent_result" ||
+		waited.Messages[0].Source.Authority != "sub_agent" || waited.Messages[0].Source.AgentID != "sub-001" ||
+		waited.Messages[0].Payload["batch_id"] != firstBatchID || waited.NextCursor == 0 {
+		t.Fatalf("MCP inbox result: %#v", waited)
+	}
+	response, payload = post([]map[string]any{
+		{"agent_id": "sub-001", "title": "Review", "assignment": "review the work", "required": true},
+	})
+	if response.StatusCode != http.StatusAccepted || payload["ok"] != true || payload["batch_id"] == firstBatchID {
+		t.Fatalf("same-Turn reuse after MCP inbox_wait: %d %#v", response.StatusCode, payload)
+	}
+	secondBatchID := payload["batch_id"]
+	response = agentRequest(t, server.URL+"/api/v1/agent/turn/inbox/wait", http.MethodPost, token, map[string]any{
+		"after_cursor": waited.NextCursor, "timeout_seconds": 15,
+	})
+	waited.Messages = nil
+	decodeResponse(t, response, &waited)
+	if response.StatusCode != http.StatusOK || len(waited.Messages) != 1 || waited.Messages[0].Payload["batch_id"] != secondBatchID {
+		t.Fatalf("HTTP inbox_wait: status=%d payload=%#v", response.StatusCode, waited)
 	}
 
 	// A partial batch keeps the accepted work visible instead of swallowing the

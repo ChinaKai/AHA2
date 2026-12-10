@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -151,10 +152,6 @@ func countAgentTurns(t *testing.T, database *store.Store, roundID, agentID strin
 	return count
 }
 
-// Regression: before the fix the second submission in the same Main Turn hit
-// the partial unique index, INSERT OR IGNORE reported no row, and the dispatcher
-// returned an empty batch with a nil error. The caller could not tell that
-// nothing was queued.
 func TestDuplicateAssignmentInSameMainTurnIsRejected(t *testing.T) {
 	f := newCollaborationDuplicateFixture(t)
 	batchID, created, err := f.submit(AgentAction{
@@ -244,10 +241,11 @@ func TestDuplicateInBatchRejectedWhenFirstActionFailsConfiguration(t *testing.T)
 }
 
 // The pre-check is only an optimization: two dispatches can both pass it and
-// then race the INSERT. The partial unique index must decide, and the loser
+// then race the write transaction. The store must decide, and the loser
 // must surface the same explicit rejection instead of an empty success.
-func TestConcurrentDispatchPastPrecheckIsRejectedByUniqueIndex(t *testing.T) {
+func TestConcurrentDispatchPastPrecheckIsRejectedByStore(t *testing.T) {
 	f := newCollaborationDuplicateFixture(t)
+	f.dispatchAndRead(t, "previous assignment")
 	var reached int32
 	bothReached := make(chan struct{})
 	release := make(chan struct{})
@@ -279,10 +277,12 @@ func TestConcurrentDispatchPastPrecheckIsRejectedByUniqueIndex(t *testing.T) {
 	close(release)
 
 	successes, rejections := 0, 0
+	var winningBatch string
 	for i := 0; i < 2; i++ {
 		result := <-results
 		if result.err == nil {
 			successes++
+			winningBatch = result.batchID
 			if result.batchID == "" || result.created != 1 {
 				t.Fatalf("winning dispatch: batch=%q created=%d", result.batchID, result.created)
 			}
@@ -298,13 +298,17 @@ func TestConcurrentDispatchPastPrecheckIsRejectedByUniqueIndex(t *testing.T) {
 	if successes != 1 || rejections != 1 {
 		t.Fatalf("race outcome: %d success(es), %d rejection(s)", successes, rejections)
 	}
-	waitForRoundAgentTurn(t, f.database, f.round.ID, "sub-001", domain.TurnSucceeded)
-	if turns := countAgentTurns(t, f.database, f.round.ID, "sub-001"); turns != 1 {
-		t.Fatalf("race produced %d sub-001 Turns, want 1", turns)
+	f.waitForCollaborationResults(t, winningBatch, 1)
+	if turns := countAgentTurns(t, f.database, f.round.ID, "sub-001"); turns != 2 {
+		t.Fatalf("initial assignment plus race produced %d sub-001 Turns, want 2", turns)
+	}
+	batches, err := f.database.CollaborationBatchesForParentTurn(t.Context(), f.turn.ID)
+	if err != nil || len(batches) != 2 {
+		t.Fatalf("initial assignment plus race: batches=%#v err=%v", batches, err)
 	}
 }
 
-// The unique index is scoped to the source Turn: a later Main Turn must still
+// The assignment gate is scoped to the source Turn: a later Main Turn must still
 // be able to assign the same sub-agent (task-627's second review round).
 func TestAssignmentToSameAgentInNewMainTurnStillSucceeds(t *testing.T) {
 	f := newCollaborationDuplicateFixture(t)
@@ -330,5 +334,204 @@ func TestAssignmentToSameAgentInNewMainTurnStillSucceeds(t *testing.T) {
 	}
 	if turns := countAgentTurns(t, f.database, f.round.ID, "sub-001"); turns != 1 {
 		t.Fatalf("second round sub-001 Turns = %d", turns)
+	}
+}
+
+type gatedCollaborationExecutor struct {
+	started chan domain.Turn
+	outcome chan error
+}
+
+func (e *gatedCollaborationExecutor) Execute(ctx context.Context, request ExecutionRequest, _ func(ExecutionEvent)) (ExecutionResult, error) {
+	select {
+	case e.started <- request.Turn:
+	case <-ctx.Done():
+		return ExecutionResult{}, ctx.Err()
+	}
+	select {
+	case err := <-e.outcome:
+		return ExecutionResult{Reply: "review result"}, err
+	case <-ctx.Done():
+		return ExecutionResult{}, ctx.Err()
+	}
+}
+
+func (f *collaborationDuplicateFixture) claims() agentapi.Claims {
+	return agentapi.Claims{TaskID: f.task.ID, AgentID: "main", TurnID: f.turn.ID}
+}
+
+func (f *collaborationDuplicateFixture) dispatchAndRead(t *testing.T, assignment string) string {
+	t.Helper()
+	batchID, created, err := f.submit(AgentAction{AgentID: "sub-001", Assignment: assignment})
+	if err != nil || created != 1 {
+		t.Fatalf("dispatch: batch=%q created=%d err=%v", batchID, created, err)
+	}
+	messages, _, err := f.service.WaitAgentInbox(t.Context(), f.claims(), 0, 15*time.Second)
+	if err != nil || len(messages) != 1 || messages[0].Payload["batch_id"] != batchID {
+		t.Fatalf("wait for %s: messages=%#v err=%v", batchID, messages, err)
+	}
+	return batchID
+}
+
+func (f *collaborationDuplicateFixture) waitForCollaborationResults(t *testing.T, batchID string, count int) domain.CollaborationProgress {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		progress, err := f.database.CollaborationProgress(t.Context(), batchID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(progress.Results) == count {
+			return progress
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("batch %s did not record %d result(s)", batchID, count)
+	return domain.CollaborationProgress{}
+}
+
+func (f *collaborationDuplicateFixture) endMainAndFinalize(t *testing.T) {
+	t.Helper()
+	f.turn.Status, f.turn.FinishedAt = domain.TurnSucceeded, time.Now().UTC()
+	if err := f.database.UpdateTurn(t.Context(), f.turn, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	f.service.afterTurnTerminal(t.Context(), f.task, f.turn)
+}
+
+func TestLiveCollaborationOutcomesAllowThreeAssignmentsInOneTurn(t *testing.T) {
+	f := newCollaborationDuplicateFixture(t)
+	executor := &gatedCollaborationExecutor{
+		started: make(chan domain.Turn), outcome: make(chan error),
+	}
+	f.service.executor = executor
+	started := func() domain.Turn {
+		t.Helper()
+		select {
+		case turn := <-executor.started:
+			return turn
+		case <-time.After(15 * time.Second):
+			t.Fatal("child did not enter the test executor")
+			return domain.Turn{}
+		}
+	}
+	action := AgentAction{AgentID: "sub-001", Assignment: "review"}
+	reject := func() {
+		t.Helper()
+		batch, created, err := f.submit(action)
+		rejected := requireAssignmentRejection(t, err)
+		if batch != "" || created != 0 || len(rejected.Rejected) != 1 ||
+			rejected.Rejected[0].Reason != CollaborationAssignmentDuplicateInTurn {
+			t.Fatalf("blocked dispatch: batch=%q created=%d err=%#v", batch, created, rejected)
+		}
+	}
+	var batches []string
+	var cursor int64
+	seenChildren := map[string]bool{}
+	for i, wantKind := range []string{"agent_result", "agent_error", "agent_result"} {
+		action.Assignment = fmt.Sprintf("review %d", i+1)
+		batch, created, err := f.submit(action)
+		if err != nil || created != 1 || batch == "" {
+			t.Fatalf("dispatch %d: batch=%q created=%d err=%v", i+1, batch, created, err)
+		}
+		batches = append(batches, batch)
+		child := started()
+		reject()
+		var executionErr error
+		if wantKind == "agent_error" {
+			executionErr = errors.New("review failed")
+			for attempt := 1; attempt < maxTurnAttempts; attempt++ {
+				executor.outcome <- executionErr
+				child = started()
+				reject()
+				messages, _, err := f.service.WaitAgentInbox(t.Context(), f.claims(), cursor, time.Millisecond)
+				if err != nil || len(messages) != 0 {
+					t.Fatalf("intermediate retry delivered: %#v err=%v", messages, err)
+				}
+			}
+		}
+		executor.outcome <- executionErr
+		progress := f.waitForCollaborationResults(t, batch, 1)
+		if !progress.Complete || progress.Results[0].ChildTurnID != child.ID || seenChildren[child.ID] {
+			t.Fatalf("assignment %d result=%#v child=%s", i+1, progress, child.ID)
+		}
+		seenChildren[child.ID] = true
+		reject()
+		messages, next, err := f.service.WaitAgentInbox(t.Context(), f.claims(), cursor, 15*time.Second)
+		if err != nil || len(messages) != 1 || next <= cursor {
+			t.Fatalf("wait for %d: messages=%#v cursor=%d err=%v", i+1, messages, next, err)
+		}
+		message := messages[0]
+		if message.SourceKind != wantKind || message.Source.Authority != "sub_agent" || message.Source.AgentID != action.AgentID ||
+			message.Payload["batch_id"] != batch || message.Payload["child_turn_id"] != child.ID {
+			t.Fatalf("assignment %d inbox message=%#v", i+1, message)
+		}
+		cursor = next
+		progress, err = f.service.WaitAgentCollaboration(t.Context(), f.claims(), batch, 0, time.Second)
+		if err != nil || !progress.Complete || len(progress.Results) != 0 {
+			t.Fatalf("batch wait replayed a live result: progress=%#v err=%v", progress, err)
+		}
+	}
+	messages, _, err := f.service.WaitAgentInbox(t.Context(), f.claims(), 0, time.Millisecond)
+	if err != nil || len(messages) != 0 {
+		t.Fatalf("live inbox replayed an outcome: messages=%#v err=%v", messages, err)
+	}
+	f.endMainAndFinalize(t)
+	for _, id := range batches {
+		batch, err := f.database.CollaborationBatch(t.Context(), id)
+		if err != nil || batch.Status != domain.CollaborationBatchConsumed || batch.DeliveredCursor == 0 {
+			t.Fatalf("batch %s was not consumed: %#v err=%v", id, batch, err)
+		}
+	}
+	round, err := f.database.Round(t.Context(), f.round.ID)
+	if err != nil || round.Status != domain.RoundCompleted {
+		t.Fatalf("Round did not settle: %#v err=%v", round, err)
+	}
+	if turns := countAgentTurns(t, f.database, f.round.ID, "main"); turns != 1 {
+		t.Fatalf("live results produced %d Main Turns, want 1", turns)
+	}
+}
+
+func TestUnreadLiveCollaborationOutcomeFallsBackToNextTurn(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			f := newCollaborationDuplicateFixture(t)
+			first := f.dispatchAndRead(t, "first")
+			second, created, err := f.submit(AgentAction{AgentID: "sub-001", Assignment: "unread second review"})
+			if err != nil || created != 1 {
+				t.Fatalf("dispatch: created=%d err=%v", created, err)
+			}
+			read := f.waitForCollaborationResults(t, first, 1).Results[0]
+			unread := f.waitForCollaborationResults(t, second, 1).Results[0]
+			if restart {
+				if _, err := f.database.RecoverInterrupted(t.Context(), time.Now().UTC()); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.service.ResumePending(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.endMainAndFinalize(t)
+			}
+			f.service.enqueueCollaborationWake(t.Context(), f.turn.ID)
+			main := waitForRoundMainTurn(t, f.database, f.round.ID, f.turn.Generation+1, domain.TurnSucceeded)
+			if !strings.Contains(main.Instruction, second) || strings.Contains(main.Instruction, first) ||
+				strings.Count(main.Instruction, unread.Content) != 1 {
+				t.Fatalf("fallback did not carry only the unread batch: read=%s unread=%s instruction=%q", read.BatchID, unread.BatchID, main.Instruction)
+			}
+			if round := waitForRoundSettled(t, f.database, f.round.ID); round.Status != domain.RoundCompleted {
+				t.Fatalf("fallback Round did not complete: %#v", round)
+			}
+			for _, id := range []string{first, second} {
+				batch, err := f.database.CollaborationBatch(t.Context(), id)
+				if err != nil || batch.Status != domain.CollaborationBatchConsumed {
+					t.Fatalf("fallback left batch open: %#v err=%v", batch, err)
+				}
+			}
+			f.service.enqueueCollaborationWake(t.Context(), f.turn.ID)
+			if turns := countAgentTurns(t, f.database, f.round.ID, "main"); turns != 2 {
+				t.Fatalf("fallback produced %d Main Turns, want 2", turns)
+			}
+		})
 	}
 }

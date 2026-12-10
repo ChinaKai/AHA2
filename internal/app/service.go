@@ -170,7 +170,7 @@ func duplicateAssignmentRejection(agentID, turnID string) *CollaborationAssignme
 		AgentID: agentID,
 		Code:    CollaborationAssignmentDuplicate,
 		Reason:  CollaborationAssignmentDuplicateInTurn,
-		Message: fmt.Sprintf("子 Agent %s 在当前 Main Turn（%s）已有协作 assignment，不能在同一 Turn 内重复派发；请在新的 Main Turn 再派发。", agentID, turnID),
+		Message: fmt.Sprintf("子 Agent %s 在当前 Main Turn（%s）已有 assignment 或刚被另一个请求派发；请先领取上一条 assignment 的终态结果。", agentID, turnID),
 	}
 }
 
@@ -3094,12 +3094,10 @@ func (s *Service) spawnAgentTurns(
 	actions []AgentAction,
 	integrationInstructions string,
 ) (string, int, error) {
-	var routed []string
-	var routes []map[string]any
-	var members []domain.CollaborationMember
+	var assignments []store.PreparedCollaborationAssignment
+	routesByAgent := map[string]map[string]any{}
 	var rejections []CollaborationAssignmentRejection
 	limitReached := false
-	accepted := map[string]bool{}
 	// requested tracks explicit agent IDs in this batch. A repeated ID is an
 	// input error even when the earlier action never reached the queue (for
 	// example its model configuration failed), so it is checked before any
@@ -3120,7 +3118,7 @@ func (s *Service) spawnAgentTurns(
 			}
 			requested[requestedID] = true
 		}
-		actualAgentID, ok, enqueueErr := s.enqueueAgentAction(ctx, task, parent, action, index+1, batchID)
+		actualAgentID, assignment, enqueueErr := s.prepareAgentAssignment(ctx, task, parent, action, index+1, batchID)
 		if enqueueErr != nil {
 			var rejection *CollaborationAssignmentRejection
 			if errors.As(enqueueErr, &rejection) {
@@ -3129,7 +3127,7 @@ func (s *Service) spawnAgentTurns(
 				// a within-batch duplicate (for example a blank agent_id that
 				// resolved to the same slot as an explicit one); otherwise it
 				// came from an earlier submission in this Turn.
-				if accepted[item.AgentID] {
+				if routesByAgent[item.AgentID] != nil {
 					item = withinBatchAssignmentRejection(item.AgentID)
 				}
 				rejections = append(rejections, item)
@@ -3143,26 +3141,44 @@ func (s *Service) spawnAgentTurns(
 			log.Printf("collaboration assignment for task %s turn %s: %v", task.ID, parent.ID, enqueueErr)
 			continue
 		}
-		if !ok {
+		if assignment.Item.ID == "" {
 			continue
 		}
-		accepted[actualAgentID] = true
-		routed = append(routed, actualAgentID)
-		now := s.now().UTC()
-		members = append(members, domain.CollaborationMember{
-			BatchID: batchID, AgentID: actualAgentID, Required: true,
-			Status: domain.CollaborationMemberQueued, CreatedAt: now, UpdatedAt: now,
-		})
+		if routesByAgent[actualAgentID] != nil {
+			rejections = append(rejections, withinBatchAssignmentRejection(actualAgentID))
+			continue
+		}
+		assignments = append(assignments, assignment)
 		title := strings.TrimSpace(action.Title)
 		if title == "" {
 			if agent, err := s.store.TaskAgent(ctx, task.ID, actualAgentID); err == nil {
 				title = agent.Title
 			}
 		}
-		routes = append(routes, map[string]any{
+		routesByAgent[actualAgentID] = map[string]any{
 			"agent_id": actualAgentID, "title": title, "assignment": strings.TrimSpace(action.Assignment),
-			"status": string(domain.TurnQueued),
-		})
+			"status": string(domain.TurnQueued), "batch_id": batchID,
+		}
+	}
+	now := s.now().UTC()
+	var routed []string
+	if len(assignments) > 0 {
+		var duplicates []string
+		var err error
+		routed, duplicates, err = s.store.EnqueueCollaborationBatch(ctx, domain.CollaborationBatch{
+			ID: batchID, TaskID: task.ID, RoundID: parent.RoundID, ParentTurnID: parent.ID,
+			IntegrationInstructions: integrationInstructions,
+			Status:                  domain.CollaborationBatchPending, CreatedAt: now, UpdatedAt: now,
+		}, assignments)
+		if err != nil {
+			if errors.Is(err, store.ErrRoundTerminal) {
+				err = ErrAgentCallForbidden
+			}
+			return "", 0, err
+		}
+		for _, agentID := range duplicates {
+			rejections = append(rejections, *duplicateAssignmentRejection(agentID, parent.ID))
+		}
 	}
 	if len(routed) == 0 {
 		if len(rejections) > 0 {
@@ -3176,13 +3192,12 @@ func (s *Service) spawnAgentTurns(
 		}
 		return "", 0, nil
 	}
-	now := s.now().UTC()
-	if err := s.store.CreateCollaborationBatch(ctx, domain.CollaborationBatch{
-		ID: batchID, TaskID: task.ID, RoundID: parent.RoundID, ParentTurnID: parent.ID,
-		IntegrationInstructions: integrationInstructions,
-		Status:                  domain.CollaborationBatchPending, CreatedAt: now, UpdatedAt: now,
-	}, members); err != nil {
-		return "", 0, err
+	routes := make([]map[string]any, 0, len(routed))
+	for _, agentID := range routed {
+		routes = append(routes, routesByAgent[agentID])
+		s.emit(ctx, task.ID, "inbox", agentID, "agent_assignment_queued", map[string]any{
+			"round_id": parent.RoundID, "agent_id": agentID, "source_turn_id": parent.ID,
+		})
 	}
 	if len(routed) > 0 {
 		// A Turn may submit more than one batch. The card is identified by the

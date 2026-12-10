@@ -23,29 +23,101 @@ func (s *Store) CreateCollaborationBatch(ctx context.Context, batch domain.Colla
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO collaboration_batches(
-			id,task_id,round_id,parent_turn_id,integration_instructions,
-			status,delivered_cursor,created_at,updated_at,consumed_at
-		) VALUES(?,?,?,?,?,?,?,?,?,'')`,
-		batch.ID, batch.TaskID, batch.RoundID, batch.ParentTurnID, batch.IntegrationInstructions,
-		domain.CollaborationBatchPending, batch.DeliveredCursor,
-		timeString(batch.CreatedAt), timeString(batch.UpdatedAt),
-	); err != nil {
+	if err := insertCollaborationBatchTx(ctx, tx, batch, false); err != nil {
 		return err
 	}
 	for _, member := range members {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO collaboration_members(
-				batch_id,agent_id,required,child_turn_id,status,created_at,updated_at
-			) VALUES(?,?,?,?,?,?,?)`,
-			batch.ID, member.AgentID, boolInt(member.Required), member.ChildTurnID,
-			domain.CollaborationMemberQueued, timeString(member.CreatedAt), timeString(member.UpdatedAt),
-		); err != nil {
+		if err := insertCollaborationMemberTx(ctx, tx, batch.ID, member); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+type PreparedCollaborationAssignment struct {
+	Item                  domain.AgentInboxItem
+	PreviousAssignmentSeq int64
+}
+
+// EnqueueCollaborationBatch commits the batch, accepted assignments and their
+// members together. BEGIN IMMEDIATE serializes the preflight recheck and all
+// writes, including against live result claims and other submissions.
+func (s *Store) EnqueueCollaborationBatch(ctx context.Context, batch domain.CollaborationBatch, assignments []PreparedCollaborationAssignment) (accepted, duplicates []string, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	var parentActive bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM turns parent JOIN task_rounds round ON round.id=parent.round_id
+			WHERE parent.id=? AND parent.task_id=? AND parent.agent_id='main' AND parent.round_id=?
+			  AND parent.status IN ('starting','running','waiting') AND parent.backend_finished_at=''
+			  AND round.status IN ('running','waiting')
+		)`, batch.ParentTurnID, batch.TaskID, batch.RoundID).Scan(&parentActive); err != nil {
+		return nil, nil, err
+	}
+	if !parentActive {
+		return nil, nil, ErrRoundTerminal
+	}
+	for _, assignment := range assignments {
+		item := assignment.Item
+		sequence, blocked, err := agentAssignmentStateForTurn(ctx, tx, item.TaskID, item.TargetAgentID, item.SourceTurnID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if blocked || sequence != assignment.PreviousAssignmentSeq {
+			duplicates = append(duplicates, item.TargetAgentID)
+			continue
+		}
+		if len(accepted) == 0 {
+			if err := insertCollaborationBatchTx(ctx, tx, batch, true); err != nil {
+				return nil, nil, err
+			}
+		}
+		inserted, err := enqueueAgentRouteTx(ctx, tx, item)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !inserted {
+			return nil, nil, fmt.Errorf("collaboration assignment %s was not inserted", item.ID)
+		}
+		if err := insertCollaborationMemberTx(ctx, tx, batch.ID, domain.CollaborationMember{
+			AgentID: item.TargetAgentID, Required: true, CreatedAt: item.CreatedAt, UpdatedAt: item.CreatedAt,
+		}); err != nil {
+			return nil, nil, err
+		}
+		accepted = append(accepted, item.TargetAgentID)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return accepted, duplicates, nil
+}
+
+func insertCollaborationBatchTx(ctx context.Context, tx *sql.Tx, batch domain.CollaborationBatch, liveResults bool) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO collaboration_batches(
+			id,task_id,round_id,parent_turn_id,integration_instructions,
+			status,delivered_cursor,created_at,updated_at,consumed_at,live_result_delivery
+		) VALUES(?,?,?,?,?,?,?,?,?,'',?)`,
+		batch.ID, batch.TaskID, batch.RoundID, batch.ParentTurnID, batch.IntegrationInstructions,
+		domain.CollaborationBatchPending, batch.DeliveredCursor,
+		timeString(batch.CreatedAt), timeString(batch.UpdatedAt), boolInt(liveResults),
+	)
+	return err
+}
+
+func insertCollaborationMemberTx(ctx context.Context, tx *sql.Tx, batchID string, member domain.CollaborationMember) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO collaboration_members(
+			batch_id,agent_id,required,child_turn_id,status,created_at,updated_at
+		) VALUES(?,?,?,?,?,?,?)`,
+		batchID, member.AgentID, boolInt(member.Required), member.ChildTurnID,
+		domain.CollaborationMemberQueued, timeString(member.CreatedAt), timeString(member.UpdatedAt),
+	)
+	return err
 }
 
 func (s *Store) CollaborationBatch(ctx context.Context, id string) (domain.CollaborationBatch, error) {
@@ -130,6 +202,11 @@ type CollaborationAssignmentRecovery struct {
 }
 
 const (
+	// The batch's fallback owns delivery after the parent Turn ends. Keeping
+	// these rows out of the normal pending queue prevents a second Main Turn
+	// from being scheduled for the same result.
+	inboxPendingCollaboration = "pending_collaboration"
+
 	// CollaborationRecoveryReusedActive keeps the assignment with the child
 	// Turn that is still active and closes the duplicate pending Inbox item.
 	CollaborationRecoveryReusedActive = "reused_active"
@@ -219,21 +296,25 @@ func recordRecoveredCollaborationResultTx(
 	now time.Time,
 ) (bool, error) {
 	content := strings.TrimSpace(turn.Result)
-	category, kind := "update", "collaboration_result_routed"
 	if turn.Status != domain.TurnSucceeded {
-		category, kind = "error", "collaboration_error_routed"
 		content = strings.TrimSpace(turn.Error)
 		if content == "" {
 			content = fmt.Sprintf("%s ended with status %s", turn.AgentID, turn.Status)
 		}
 	}
 	content = fmt.Sprintf("%s [%s, attempt %d]\n%s", turn.AgentID, turn.Status, turn.Attempt, content)
+	return recordCollaborationResultTx(ctx, tx, turn, batchID, string(turn.Status), content, true, now)
+}
+
+func recordCollaborationResultTx(
+	ctx context.Context, tx *sql.Tx, turn domain.Turn, batchID, status, content string, recovered bool, now time.Time,
+) (bool, error) {
 	result, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO collaboration_events(
 			id,batch_id,child_turn_id,agent_id,status,content,created_at
 		) VALUES(?,?,?,?,?,?,?)`,
 		"collaboration_event_"+turn.ID, batchID, turn.ID, turn.AgentID,
-		string(turn.Status), content, timeString(now),
+		status, content, timeString(now),
 	)
 	if err != nil {
 		return false, err
@@ -241,6 +322,39 @@ func recordRecoveredCollaborationResultTx(
 	inserted, _ := result.RowsAffected()
 	if inserted != 1 || turn.TaskID == "" || turn.RoundID == "" {
 		return inserted == 1, nil
+	}
+	var parentTurnID string
+	var roundOpen bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT batch.parent_turn_id, COALESCE(round.status IN ('running','waiting'),0)
+		FROM collaboration_batches batch LEFT JOIN task_rounds round ON round.id=batch.round_id WHERE batch.id=?`, batchID).
+		Scan(&parentTurnID, &roundOpen); err != nil {
+		return false, err
+	}
+	category, kind, sourceKind := "update", "collaboration_result_routed", "agent_result"
+	if status != string(domain.TurnSucceeded) {
+		category, kind, sourceKind = "error", "collaboration_error_routed", "agent_error"
+	}
+	payload := map[string]any{
+		"batch_id": batchID, "parent_turn_id": parentTurnID, "child_turn_id": turn.ID,
+		"agent_id": turn.AgentID, "status": status, "attempt": turn.Attempt,
+		"result": turn.Result, "error": turn.Error,
+	}
+	if recovered {
+		payload["recovered_after_restart"] = true
+	}
+	parent, err := readLiveInboxTurn(ctx, tx, turn.TaskID, "main", parentTurnID)
+	if err != nil {
+		return false, err
+	}
+	if roundOpen && (parent.deferReason() == "" || parent.state() == "waiting") {
+		if _, err := insertAgentRouteInboxTx(ctx, tx, domain.AgentInboxItem{
+			ID: domain.NewID("inbox"), TaskID: turn.TaskID, RoundID: turn.RoundID,
+			TargetAgentID: "main", SourceAgentID: turn.AgentID, SourceKind: sourceKind,
+			SourceTurnID: turn.ID, Content: content, Payload: payload, Status: inboxPendingCollaboration, CreatedAt: now,
+		}); err != nil {
+			return false, err
+		}
 	}
 	conversationID := domain.CollaborationResultConversationID(turn.ID)
 	var existing int
@@ -255,12 +369,7 @@ func recordRecoveredCollaborationResultTx(
 			TaskID: turn.TaskID, RoundID: turn.RoundID, TurnID: turn.ID,
 			AgentID: turn.AgentID, StreamAgentID: "main", FromAgentID: turn.AgentID, ToAgentID: "main",
 			RouteKind: "collaboration_result", Category: category, Kind: kind, Summary: content,
-			Payload: map[string]any{
-				"batch_id": batchID, "parent_turn_id": turn.ParentTurnID,
-				"child_turn_id": turn.ID, "agent_id": turn.AgentID, "status": string(turn.Status),
-				"attempt": turn.Attempt, "result": turn.Result, "error": turn.Error,
-				"recovered_after_restart": true,
-			},
+			Payload:   payload,
 			CreatedAt: now,
 		}); err != nil {
 			return false, err
@@ -289,7 +398,7 @@ const outstandingFallbackWake = `EXISTS (
 const collaborationRecoveryBatchQuery = `
 	SELECT batch.id,batch.status,CASE WHEN batch.status='fallback' THEN (
 		round.id IS NULL OR round.status NOT IN ('running','waiting')
-		OR (NOT ` + outstandingFallbackWake + ` AND (
+		OR (batch.live_result_delivery=0 AND NOT ` + outstandingFallbackWake + ` AND (
 			parent.id IS NULL OR parent.status='interrupted' OR EXISTS (
 				SELECT 1 FROM turns later
 				WHERE later.task_id=parent.task_id AND later.agent_id='main' AND later.sequence>parent.sequence
@@ -343,16 +452,24 @@ func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborat
 			batch.id, batch.id, batch.id); err != nil {
 			return err
 		}
+		if err := markCollaborationResultRowsProcessedTx(ctx, tx, batch.id, 0, 9223372036854775807, now); err != nil {
+			return err
+		}
 	}
 	// The cursor advances when a wake is enqueued, before Main has processed
 	// it. Keep the batch open if the wake still needs to run.
 	_, err := tx.ExecContext(ctx, `
 		UPDATE collaboration_batches AS batch SET status='consumed',consumed_at=?,updated_at=?
 		WHERE id=? AND status='fallback' AND (? OR NOT `+outstandingFallbackWake+`) AND NOT EXISTS (
-			SELECT 1 FROM collaboration_members WHERE batch_id=? AND status IN ('queued','running')
+			SELECT 1 FROM collaboration_members member WHERE member.batch_id=batch.id
+			  AND (member.status IN ('queued','running') OR (batch.live_result_delivery=1 AND NOT ? AND NOT EXISTS (
+				SELECT 1 FROM collaboration_events event
+				WHERE event.batch_id=batch.id AND event.child_turn_id=member.child_turn_id
+			  )))
 		) AND NOT EXISTS (
-			SELECT 1 FROM collaboration_events WHERE batch_id=? AND sequence>batch.delivered_cursor
-		)`, at, at, batch.id, batch.superseded, batch.id, batch.id)
+			SELECT 1 FROM collaboration_events event`+collaborationResultInboxJoin+`
+			WHERE event.batch_id=batch.id AND (event.sequence>batch.delivered_cursor OR inbox.status='pending_collaboration')
+		)`, at, at, batch.id, batch.superseded, batch.superseded)
 	return err
 }
 
@@ -662,35 +779,9 @@ func (s *Store) RecordCollaborationResult(ctx context.Context, turn domain.Turn,
 		return "", false, err
 	}
 	now := time.Now().UTC()
-	result, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO collaboration_events(
-			id,batch_id,child_turn_id,agent_id,status,content,created_at
-		) VALUES(?,?,?,?,?,?,?)`,
-		"collaboration_event_"+turn.ID, batchID, turn.ID, agentID, status, content, timeString(now),
-	)
+	inserted, err := recordCollaborationResultTx(ctx, tx, turn, batchID, status, content, false, now)
 	if err != nil {
-		return "", false, err
-	}
-	inserted, _ := result.RowsAffected()
-	if inserted == 1 && turn.TaskID != "" && turn.RoundID != "" {
-		category, kind := "update", "collaboration_result_routed"
-		if status != string(domain.TurnSucceeded) {
-			category, kind = "error", "collaboration_error_routed"
-		}
-		if _, err := insertConversationItem(ctx, tx, domain.ConversationItem{
-			ID:     domain.CollaborationResultConversationID(turn.ID),
-			TaskID: turn.TaskID, RoundID: turn.RoundID, TurnID: turn.ID,
-			AgentID: agentID, StreamAgentID: "main", FromAgentID: agentID, ToAgentID: "main",
-			RouteKind: "collaboration_result", Category: category, Kind: kind, Summary: content,
-			Payload: map[string]any{
-				"batch_id": batchID, "parent_turn_id": turn.ParentTurnID,
-				"child_turn_id": turn.ID, "agent_id": agentID, "status": status,
-				"attempt": turn.Attempt, "result": turn.Result, "error": turn.Error,
-			},
-			CreatedAt: now,
-		}); err != nil {
-			return "", false, err
-		}
+		return batchID, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE collaboration_members SET status=?,updated_at=?
@@ -705,15 +796,71 @@ func (s *Store) RecordCollaborationResult(ctx context.Context, turn domain.Turn,
 	if err := tx.Commit(); err != nil {
 		return "", false, err
 	}
-	return batchID, inserted == 1, nil
+	return batchID, inserted, nil
 }
 
+type collaborationResultSelection int
+
+const (
+	allCollaborationResults collaborationResultSelection = iota
+	unreadCollaborationResults
+	collaborationWaitResults
+)
+
 func (s *Store) CollaborationProgress(ctx context.Context, batchID string, after int64) (domain.CollaborationProgress, error) {
+	return s.readCollaborationProgress(ctx, batchID, after, allCollaborationResults)
+}
+
+func (s *Store) UnreadCollaborationProgress(ctx context.Context, batchID string) (domain.CollaborationProgress, error) {
+	return s.readCollaborationProgress(ctx, batchID, 0, unreadCollaborationResults)
+}
+
+func (s *Store) readCollaborationProgress(ctx context.Context, batchID string, after int64, selection collaborationResultSelection) (domain.CollaborationProgress, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return domain.CollaborationProgress{}, err
 	}
 	defer tx.Rollback()
+	progress, err := collaborationProgressTx(ctx, tx, batchID, after, selection)
+	if err != nil {
+		return domain.CollaborationProgress{}, err
+	}
+	return progress, tx.Commit()
+}
+
+// ClaimCollaborationProgress reads and acknowledges collaboration results
+// under the same write lock used by inbox_wait. It preserves a caller's batch
+// cursor, while results already delivered through the live inbox are omitted.
+func (s *Store) ClaimCollaborationProgress(ctx context.Context, batch domain.CollaborationBatch, turnID string, after int64, now time.Time) (domain.CollaborationProgress, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.CollaborationProgress{}, err
+	}
+	defer tx.Rollback()
+	turn, err := readLiveInboxTurn(ctx, tx, batch.TaskID, "main", turnID)
+	if err != nil {
+		return domain.CollaborationProgress{}, err
+	}
+	if turn.deferReason() != "" || turn.roundID != batch.RoundID {
+		return domain.CollaborationProgress{}, ErrActiveTurn
+	}
+	progress, err := collaborationProgressTx(ctx, tx, batch.ID, after, collaborationWaitResults)
+	if err != nil {
+		return domain.CollaborationProgress{}, err
+	}
+	if len(progress.Results) > 0 {
+		if err := markCollaborationResultRowsProcessedTx(ctx, tx, batch.ID, after, progress.NextCursor, now); err != nil {
+			return domain.CollaborationProgress{}, err
+		}
+		if err := advanceCollaborationCursorTx(ctx, tx, batch.ID, progress.NextCursor, now); err != nil {
+			return domain.CollaborationProgress{}, err
+		}
+		progress.DeliveredCursor = max(progress.DeliveredCursor, progress.NextCursor)
+	}
+	return progress, tx.Commit()
+}
+
+func collaborationProgressTx(ctx context.Context, tx *sql.Tx, batchID string, after int64, selection collaborationResultSelection) (domain.CollaborationProgress, error) {
 	var batch domain.CollaborationBatch
 	var createdAt, updatedAt, consumedAt string
 	if err := tx.QueryRowContext(ctx, `
@@ -729,11 +876,23 @@ func (s *Store) CollaborationProgress(ctx context.Context, batchID string, after
 	batch.CreatedAt = parseTime(createdAt)
 	batch.UpdatedAt = parseTime(updatedAt)
 	batch.ConsumedAt = parseTime(consumedAt)
-	rows, err := tx.QueryContext(ctx, `
-		SELECT sequence,id,batch_id,child_turn_id,agent_id,status,content,created_at
-		FROM collaboration_events WHERE batch_id=? AND sequence>? ORDER BY sequence`,
-		batchID, after,
-	)
+	query := `
+		SELECT event.sequence,event.id,event.batch_id,event.child_turn_id,event.agent_id,event.status,event.content,event.created_at
+		FROM collaboration_events event`
+	args := []any{batchID, after}
+	switch selection {
+	case unreadCollaborationResults:
+		query += collaborationResultInboxJoin + `
+			WHERE event.batch_id=? AND (inbox.status='pending_collaboration' OR (inbox.id IS NULL AND event.sequence>?))`
+		after = batch.DeliveredCursor
+		args[1] = after
+	case collaborationWaitResults:
+		query += collaborationResultInboxJoin + `
+			WHERE event.batch_id=? AND event.sequence>? AND COALESCE(inbox.delivered_turn_id,'')=''`
+	default:
+		query += ` WHERE event.batch_id=? AND event.sequence>?`
+	}
+	rows, err := tx.QueryContext(ctx, query+` ORDER BY event.sequence`, args...)
 	if err != nil {
 		return domain.CollaborationProgress{}, err
 	}
@@ -797,19 +956,75 @@ func (s *Store) CollaborationProgress(ctx context.Context, batchID string, after
 		return domain.CollaborationProgress{}, err
 	}
 	progress.Complete = len(progress.PendingAgentIDs) == 0
-	if progress.Complete {
+	if batch.Status == domain.CollaborationBatchFallback || batch.Status == domain.CollaborationBatchConsumed {
+		progress.Status = batch.Status
+	} else if progress.Complete {
 		progress.Status = domain.CollaborationBatchComplete
 	} else {
 		progress.Status = domain.CollaborationBatchPending
 	}
-	if err := tx.Commit(); err != nil {
-		return domain.CollaborationProgress{}, err
-	}
 	return progress, nil
 }
 
+const collaborationResultInboxJoin = `
+	LEFT JOIN agent_inbox inbox ON inbox.source_turn_id=event.child_turn_id AND inbox.source_turn_id<>''
+	 AND inbox.source_kind IN ('agent_result','agent_error') AND inbox.target_agent_id='main'
+	 AND json_extract(inbox.payload_json,'$.batch_id')=event.batch_id`
+
+func advanceCollaborationCursorForLiveClaimTx(ctx context.Context, tx *sql.Tx, batchID string, now time.Time) error {
+	// Inbox and batch cursors are independent. An inbox caller can start above
+	// an unread result, so only advance the batch cursor through a contiguous
+	// prefix of acknowledged events.
+	var cursor int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(event.sequence),0) FROM collaboration_events event
+		WHERE event.batch_id=? AND event.sequence < COALESCE((
+			SELECT MIN(event.sequence) FROM collaboration_events event`+collaborationResultInboxJoin+`
+			JOIN collaboration_batches batch ON batch.id=event.batch_id
+			WHERE batch.id=? AND (inbox.status='pending_collaboration'
+				OR (inbox.id IS NULL AND event.sequence>batch.delivered_cursor))
+		), 9223372036854775807)`, batchID, batchID).Scan(&cursor)
+	if err != nil {
+		return err
+	}
+	return advanceCollaborationCursorTx(ctx, tx, batchID, cursor, now)
+}
+
+func advanceCollaborationCursorTx(ctx context.Context, tx *sql.Tx, batchID string, cursor int64, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE collaboration_batches SET delivered_cursor=?,updated_at=?
+		WHERE id=? AND delivered_cursor<? AND status<>'consumed'`, cursor, timeString(now), batchID, cursor)
+	return err
+}
+
+func markCollaborationResultRowsProcessedTx(ctx context.Context, tx *sql.Tx, batchID string, after, through int64, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE agent_inbox SET status='processed',processed_at=?
+		WHERE status='pending_collaboration' AND target_agent_id='main'
+		  AND source_turn_id<>'' AND source_kind IN ('agent_result','agent_error')
+		  AND json_extract(payload_json,'$.batch_id')=? AND source_turn_id IN (
+			SELECT child_turn_id FROM collaboration_events WHERE batch_id=? AND sequence>? AND sequence<=?
+		)`, timeString(now), batchID, batchID, after, through)
+	return err
+}
+
 func (s *Store) MarkCollaborationDelivered(ctx context.Context, batchID string, cursor int64, status string, updatedAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := markCollaborationDeliveredTx(ctx, tx, batchID, cursor, status, updatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func markCollaborationDeliveredTx(ctx context.Context, tx *sql.Tx, batchID string, cursor int64, status string, updatedAt time.Time) error {
+	if err := markCollaborationResultRowsProcessedTx(ctx, tx, batchID, 0, cursor, updatedAt); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
 		UPDATE collaboration_batches
 		SET delivered_cursor=CASE WHEN delivered_cursor<? THEN ? ELSE delivered_cursor END,
 		    status=?,updated_at=?
@@ -817,6 +1032,63 @@ func (s *Store) MarkCollaborationDelivered(ctx context.Context, batchID string, 
 		cursor, cursor, status, timeString(updatedAt), batchID, domain.CollaborationBatchConsumed,
 	)
 	return err
+}
+
+type CollaborationWakeCursor struct {
+	BatchID   string
+	Delivered int64
+	Through   int64
+	Unread    int
+}
+
+// EnqueueCollaborationFallback records the wake and its delivery cursors
+// together. Recovery can requeue the durable wake without rebuilding it from
+// outcome rows that were already consumed into the wake.
+func (s *Store) EnqueueCollaborationFallback(ctx context.Context, wake domain.AgentInboxItem, cursors []CollaborationWakeCursor) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var busy bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM turns WHERE task_id=? AND agent_id='main'
+			  AND status IN ('queued','preparing','starting','running','waiting')
+		) OR EXISTS (
+			SELECT 1 FROM agent_inbox WHERE task_id=? AND target_agent_id='main'
+			  AND source_turn_id=? AND source_kind='collaboration_fallback' AND status='pending'
+		) OR NOT EXISTS (
+			SELECT 1 FROM task_rounds WHERE id=? AND status IN ('running','waiting')
+		)`, wake.TaskID, wake.TaskID, wake.SourceTurnID, wake.RoundID).Scan(&busy); err != nil || busy {
+		return false, err
+	}
+	for _, cursor := range cursors {
+		var delivered int64
+		var unread int
+		err := tx.QueryRowContext(ctx, `
+			SELECT batch.delivered_cursor, (
+				SELECT COUNT(*) FROM collaboration_events event`+collaborationResultInboxJoin+`
+				WHERE event.batch_id=batch.id AND event.sequence<=?
+				  AND (inbox.status='pending_collaboration' OR (inbox.id IS NULL AND event.sequence>batch.delivered_cursor))
+			) FROM collaboration_batches batch WHERE id=? AND status<>'consumed'`, cursor.Through, cursor.BatchID).Scan(&delivered, &unread)
+		if err == sql.ErrNoRows || err == nil && (delivered != cursor.Delivered || unread != cursor.Unread) {
+			return false, fmt.Errorf("collaboration batch %s changed while preparing its wake", cursor.BatchID)
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	inserted, err := enqueueAgentRouteTx(ctx, tx, wake)
+	if err != nil || !inserted {
+		return false, err
+	}
+	for _, cursor := range cursors {
+		if err := markCollaborationDeliveredTx(ctx, tx, cursor.BatchID, cursor.Through, domain.CollaborationBatchFallback, wake.CreatedAt); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 func (s *Store) CollaborationBatchesForParentTurn(ctx context.Context, parentTurnID string) ([]domain.CollaborationBatch, error) {

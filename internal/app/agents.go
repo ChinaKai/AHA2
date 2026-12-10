@@ -1243,7 +1243,12 @@ func (s *Service) routeAgentOutcome(ctx context.Context, task domain.Task, turn 
 		}
 	}
 	content = fmt.Sprintf("%s [%s, attempt %d]\n%s", turn.AgentID, turn.Status, turn.Attempt, content)
-	if batchID, inserted, batchErr := s.store.RecordCollaborationResult(ctx, turn, string(turn.Status), content); batchErr == nil && batchID != "" {
+	batchID, inserted, batchErr := s.store.RecordCollaborationResult(ctx, turn, string(turn.Status), content)
+	if batchErr != nil {
+		log.Printf("route collaboration result for turn %s: %v", turn.ID, batchErr)
+		return false
+	}
+	if batchID != "" {
 		if inserted {
 			conversationID := domain.CollaborationResultConversationID(turn.ID)
 			s.emit(ctx, task.ID, "conversation", conversationID, "collaboration_result_routed", map[string]any{
@@ -1309,18 +1314,14 @@ func (s *Service) WaitAgentCollaboration(
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		progress, progressErr := s.store.CollaborationProgress(ctx, batch.ID, after)
+		progress, progressErr := s.store.ClaimCollaborationProgress(ctx, batch, call.Turn.ID, after, s.now().UTC())
 		if progressErr != nil {
+			if errors.Is(progressErr, store.ErrActiveTurn) {
+				progressErr = ErrAgentTurnInactive
+			}
 			return domain.CollaborationProgress{}, progressErr
 		}
 		if len(progress.Results) > 0 || progress.Complete {
-			status := batch.Status
-			if progress.Complete && (status == "" || status == domain.CollaborationBatchPending) {
-				status = domain.CollaborationBatchComplete
-			}
-			_ = s.store.MarkCollaborationDelivered(ctx, batch.ID, progress.NextCursor, status, s.now().UTC())
-			progress.DeliveredCursor = progress.NextCursor
-			progress.Status = status
 			return progress, nil
 		}
 		select {
@@ -1361,16 +1362,16 @@ func (s *Service) finalizeMainCollaboration(ctx context.Context, turn domain.Tur
 		if err != nil || batch.Status == domain.CollaborationBatchConsumed {
 			continue
 		}
-		progress, progressErr := s.store.CollaborationProgress(ctx, batch.ID, 0)
+		progress, progressErr := s.store.UnreadCollaborationProgress(ctx, batch.ID)
 		if progressErr != nil {
 			continue
 		}
-		if progress.Complete && batch.DeliveredCursor >= progress.NextCursor {
+		if progress.Complete && len(progress.Results) == 0 {
 			_ = s.store.MarkCollaborationConsumed(ctx, batch.ID, s.now().UTC())
 			continue
 		}
 		_ = s.store.MarkCollaborationFallback(ctx, batch.ID, s.now().UTC())
-		if batch.DeliveredCursor < progress.NextCursor {
+		if len(progress.Results) > 0 {
 			s.maybeScheduleCollaborationFallback(ctx, batch.ID)
 		}
 	}
@@ -1462,7 +1463,7 @@ func (s *Service) enqueueCollaborationWake(ctx context.Context, parentTurnID str
 	keyParts := make([]string, 0, len(batches)*2+1)
 	keyParts = append(keyParts, parentTurnID)
 	for _, batch := range batches {
-		progress, progressErr := s.store.CollaborationProgress(ctx, batch.ID, batch.DeliveredCursor)
+		progress, progressErr := s.store.UnreadCollaborationProgress(ctx, batch.ID)
 		if progressErr != nil {
 			return
 		}
@@ -1491,9 +1492,14 @@ func (s *Service) enqueueCollaborationWake(ctx context.Context, parentTurnID str
 	content.WriteString("\nOpen batches and cursors:\n")
 	batchIDs := make([]string, 0, len(wakes))
 	cursors := map[string]int64{}
+	wakeCursors := make([]store.CollaborationWakeCursor, 0, len(wakes))
 	for _, wake := range wakes {
 		batchIDs = append(batchIDs, wake.batch.ID)
 		cursors[wake.batch.ID] = wake.progress.NextCursor
+		wakeCursors = append(wakeCursors, store.CollaborationWakeCursor{
+			BatchID: wake.batch.ID, Delivered: wake.progress.DeliveredCursor, Through: wake.progress.NextCursor,
+			Unread: len(wake.progress.Results),
+		})
 		content.WriteString("- `")
 		content.WriteString(wake.batch.ID)
 		content.WriteString("` after_cursor=")
@@ -1519,7 +1525,7 @@ func (s *Service) enqueueCollaborationWake(ctx context.Context, parentTurnID str
 		content.WriteString("\nContinue polling every open batch with its saved cursor. Return the final answer only after every batch reports complete.\n")
 	}
 
-	_, err = s.store.EnqueueAgentRoute(ctx, domain.AgentInboxItem{
+	inserted, err := s.store.EnqueueCollaborationFallback(ctx, domain.AgentInboxItem{
 		ID: wakeID, TaskID: parent.TaskID, RoundID: parent.RoundID,
 		TargetAgentID: "main", SourceAgentID: "aha", SourceKind: "collaboration_fallback",
 		SourceTurnID: parentTurnID, Content: strings.TrimSpace(content.String()),
@@ -1528,18 +1534,15 @@ func (s *Service) enqueueCollaborationWake(ctx context.Context, parentTurnID str
 			"parent_turn_id": parentTurnID, "all_complete": allComplete,
 		},
 		Status: "pending", CreatedAt: s.now().UTC(),
-	})
+	}, wakeCursors)
 	if err != nil {
+		log.Printf("enqueue collaboration wake for turn %s: %v", parentTurnID, err)
+		s.armCollaborationWake(parentTurnID)
 		return
 	}
-	now := s.now().UTC()
-	for _, wake := range wakes {
-		_ = s.store.MarkCollaborationDelivered(
-			ctx, wake.batch.ID, wake.progress.NextCursor, domain.CollaborationBatchFallback, now,
-		)
-		_ = s.store.MarkCollaborationFallback(ctx, wake.batch.ID, now)
+	if inserted {
+		_, _, _ = s.scheduleAgent(ctx, parent.TaskID, "main")
 	}
-	_, _, _ = s.scheduleAgent(ctx, parent.TaskID, "main")
 }
 
 func (s *Service) updateOrchestrationRouteStatus(ctx context.Context, turn domain.Turn) {
@@ -1677,33 +1680,34 @@ func (s *Service) cancelMainResultMerge(taskID string) {
 	s.mergeMu.Unlock()
 }
 
-func (s *Service) enqueueAgentAction(
+func (s *Service) prepareAgentAssignment(
 	ctx context.Context,
 	task domain.Task,
 	parent domain.Turn,
 	action AgentAction,
 	fallback int,
 	collaborationBatchID string,
-) (string, bool, error) {
+) (string, store.PreparedCollaborationAssignment, error) {
+	var prepared store.PreparedCollaborationAssignment
 	if task.CollaborationMode != "auto" {
 		s.recordOrchestrationError(ctx, task.ID, parent, "Task is in single-agent mode; sub-agent request was ignored")
-		return "", false, nil
+		return "", prepared, nil
 	}
 	agents, err := s.store.ListTaskAgents(ctx, task.ID)
 	if err != nil {
-		return "", false, err
+		return "", prepared, err
 	}
 	existing := make(map[string]domain.TaskAgent, len(agents))
 	for _, item := range agents {
 		existing[item.AgentID] = item
 	}
 	agentID := resolveAgentActionID(existing, action, fallback)
-	duplicate, err := s.store.AgentAssignmentExistsForTurn(ctx, task.ID, agentID, parent.ID)
+	sequence, duplicate, err := s.store.AgentAssignmentStateForTurn(ctx, task.ID, agentID, parent.ID)
 	if err != nil {
-		return "", false, err
+		return "", prepared, err
 	}
 	if duplicate {
-		return agentID, false, duplicateAssignmentRejection(agentID, parent.ID)
+		return agentID, prepared, duplicateAssignmentRejection(agentID, parent.ID)
 	}
 	if _, ok := existing[agentID]; !ok {
 		// Fast path: a Task that the (non-authoritative) list already shows as
@@ -1716,11 +1720,11 @@ func (s *Service) enqueueAgentAction(
 			s.recordOrchestrationError(ctx, task.ID, parent, fmt.Sprintf(
 				"Agent limit reached: %d/%d", len(agents), task.MaxAgents,
 			))
-			return "", false, ErrAgentLimitReached
+			return "", prepared, ErrAgentLimitReached
 		}
 		mainAgent, mainErr := s.store.TaskAgent(ctx, task.ID, "main")
 		if mainErr != nil {
-			return "", false, mainErr
+			return "", prepared, mainErr
 		}
 		snapshotID := mainAgent.RuntimeConfigSnapshotID
 		inheritMain := true
@@ -1728,7 +1732,7 @@ func (s *Service) enqueueAgentAction(
 			action.Filesystem != "" || action.Approval != "" {
 			base, baseErr := s.store.RuntimeSnapshot(ctx, mainAgent.RuntimeConfigSnapshotID)
 			if baseErr != nil {
-				return "", false, baseErr
+				return "", prepared, baseErr
 			}
 			snapshot, deriveErr := s.deriveRuntimeSnapshot(ctx, task, base, UpdateAgentConfigInput{
 				Backend: action.Backend, ModelID: action.ModelID, ReasoningEffort: action.ReasoningEffort,
@@ -1736,14 +1740,14 @@ func (s *Service) enqueueAgentAction(
 			})
 			if deriveErr != nil {
 				s.recordOrchestrationError(ctx, task.ID, parent, deriveErr.Error())
-				return "", false, nil
+				return "", prepared, nil
 			}
 			if !runtimeWithinMain(base, snapshot) {
 				s.recordOrchestrationError(ctx, task.ID, parent, "sub-agent permissions exceed the main Agent security ceiling")
-				return "", false, nil
+				return "", prepared, nil
 			}
 			if err := s.store.CreateRuntimeSnapshot(ctx, snapshot); err != nil {
-				return "", false, err
+				return "", prepared, err
 			}
 			snapshotID = snapshot.ID
 			inheritMain = false
@@ -1761,7 +1765,7 @@ func (s *Service) enqueueAgentAction(
 			RuntimeConfigSnapshotID: snapshotID, InheritMain: inheritMain, CreatedAt: now, UpdatedAt: now,
 		})
 		if err != nil {
-			return "", false, err
+			return "", prepared, err
 		}
 		switch outcome {
 		case store.TaskAgentCreated:
@@ -1776,9 +1780,9 @@ func (s *Service) enqueueAgentAction(
 			// this dispatch started with (for example after an Owner downgrade),
 			// so the event does not quote the cached numbers.
 			s.recordOrchestrationError(ctx, task.ID, parent, "Agent limit reached: the Task is at its Max Agents limit")
-			return "", false, ErrAgentLimitReached
+			return "", prepared, ErrAgentLimitReached
 		default:
-			return "", false, fmt.Errorf("create task agent %s: unknown outcome %d", agentID, outcome)
+			return "", prepared, fmt.Errorf("create task agent %s: unknown outcome %d", agentID, outcome)
 		}
 	} else if action.Backend != "" || action.ModelID != "" || action.ReasoningEffort != "" ||
 		action.Filesystem != "" || action.Approval != "" {
@@ -1788,7 +1792,7 @@ func (s *Service) enqueueAgentAction(
 		})
 		if err != nil {
 			s.recordOrchestrationError(ctx, task.ID, parent, err.Error())
-			return "", false, nil
+			return "", prepared, nil
 		}
 	}
 	if current, ok := existing[agentID]; ok {
@@ -1802,7 +1806,8 @@ func (s *Service) enqueueAgentAction(
 		hook()
 	}
 	now := s.now().UTC()
-	inserted, err := s.store.EnqueueAgentRoute(ctx, domain.AgentInboxItem{
+	prepared.PreviousAssignmentSeq = sequence
+	prepared.Item = domain.AgentInboxItem{
 		ID: domain.NewID("inbox"), TaskID: task.ID, RoundID: parent.RoundID,
 		TargetAgentID: agentID, SourceAgentID: "main", SourceKind: "assignment",
 		SourceTurnID: parent.ID, Content: strings.TrimSpace(action.Assignment),
@@ -1811,19 +1816,8 @@ func (s *Service) enqueueAgentAction(
 			"collaboration_batch_id": collaborationBatchID,
 		},
 		Status: "pending", CreatedAt: now,
-	})
-	if err != nil {
-		return "", false, err
 	}
-	if !inserted {
-		// The partial unique index is the final authority; the pre-check can
-		// lose a race with another dispatch. Surface the same explicit reason.
-		return agentID, false, duplicateAssignmentRejection(agentID, parent.ID)
-	}
-	s.emit(ctx, task.ID, "inbox", agentID, "agent_assignment_queued", map[string]any{
-		"round_id": parent.RoundID, "agent_id": agentID, "source_turn_id": parent.ID,
-	})
-	return agentID, true, nil
+	return agentID, prepared, nil
 }
 
 // resolveAgentActionID mirrors the ID choice this path has always made: an

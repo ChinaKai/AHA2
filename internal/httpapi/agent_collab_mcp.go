@@ -332,7 +332,7 @@ func agentCollabMCPTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "collab_batch_submit",
-			Description: "Submit a sub-agent batch. Main in auto mode only. Limits, deduplication and permissions apply.",
+			Description: "Submit a sub-agent batch as Main in auto mode. Reassign a sub after receiving its previous terminal outcome.",
 			InputSchema: object(map[string]any{
 				"actions": map[string]any{
 					"type": "array", "minItems": 1, "maxItems": 8,
@@ -345,7 +345,7 @@ func agentCollabMCPTools() []mcpTool {
 		},
 		{
 			Name:        "collab_batch_wait",
-			Description: "Read sub-agent results from this Round's batch. Normal results stay out of live inbox. Cursor is monotonic. Timeout returns complete=false.",
+			Description: "Read sub-agent results and completion for this batch. Outcomes already claimed with inbox_wait are omitted. Reuse the batch cursor.",
 			InputSchema: object(map[string]any{
 				"batch_id": map[string]any{
 					"type": "string", "minLength": 1, "description": "Use ID from collab_batch_submit.",

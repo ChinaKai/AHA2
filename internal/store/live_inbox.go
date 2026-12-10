@@ -109,6 +109,14 @@ func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sq
 	switch item.SourceKind {
 	case "owner_message", "peer_task_message":
 		return "", nil
+	case "agent_result", "agent_error":
+		if item.TargetAgentID != "main" {
+			break
+		}
+		if item.Status == inboxPendingCollaboration && stringValue(item.Payload["parent_turn_id"]) != eligibility.turn.id {
+			return "turn_mismatch", nil
+		}
+		return "", nil
 	case "pet_delegate_message":
 		if item.Payload["pet_review_head"] == nil {
 			return "", nil
@@ -216,14 +224,23 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 	if wait {
 		status, deliveredAt = "delivered_in_turn", timeString(now)
 	}
+	batches := map[string]bool{}
 	for _, item := range items {
 		result, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status=?,claimed_at=?,delivered_turn_id=?,delivered_at=?
-			WHERE id=? AND status='pending'`, status, timeString(now), turnID, deliveredAt, item.ID)
+			WHERE id=? AND status=?`, status, timeString(now), turnID, deliveredAt, item.ID, item.Status)
 		if err != nil {
 			return nil, err
 		}
 		if affected, _ := result.RowsAffected(); affected != 1 {
-			return nil, fmt.Errorf("owner inbox item changed concurrently")
+			return nil, fmt.Errorf("live inbox item changed concurrently")
+		}
+		if item.Status == inboxPendingCollaboration {
+			batches[stringValue(item.Payload["batch_id"])] = true
+		}
+	}
+	for batchID := range batches {
+		if err := advanceCollaborationCursorForLiveClaimTx(ctx, tx, batchID, now); err != nil {
+			return nil, err
 		}
 	}
 	if wait && len(items) > 0 {
@@ -236,11 +253,17 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 
 func liveInboxCandidates(ctx context.Context, tx *sql.Tx, taskID, agentID, roundID string, after int64, wait bool) ([]domain.AgentInboxItem, error) {
 	sources := `'owner_message','peer_task_message','channel_group_message'`
-	if !wait {
+	statuses := `'pending'`
+	if wait && agentID == "main" {
+		sources += `,'agent_result','agent_error'`
+		statuses += `,'pending_collaboration'`
+	} else if !wait {
 		sources += `,'pet_delegate_message','pet_wake'`
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+` FROM agent_inbox
-		WHERE task_id=? AND target_agent_id=? AND round_id=? AND status='pending' AND sequence>?
+	// With two eligible statuses, SQLite can prefer the sequence index to
+	// avoid sorting and scan the Agent's history on every empty poll.
+	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+` FROM agent_inbox INDEXED BY idx_agent_inbox_pending
+		WHERE task_id=? AND target_agent_id=? AND round_id=? AND status IN (`+statuses+`) AND sequence>?
 		  AND source_kind IN (`+sources+`) ORDER BY sequence LIMIT ?`, taskID, agentID, roundID, after, liveInboxCandidatePageSize)
 	if err != nil {
 		return nil, err
@@ -290,7 +313,7 @@ func (s *Store) MainLiveInboxSnapshot(ctx context.Context, taskID string) (LiveI
 	}
 	snapshot.TurnStatus = turn.state()
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(rtrim(created_at,'Z')) || 'Z','')
-		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn')`,
+		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn','pending_collaboration')`,
 		taskID, agentID).Scan(&snapshot.Count, &snapshot.OldestAt); err != nil {
 		return snapshot, err
 	}
@@ -298,7 +321,7 @@ func (s *Store) MainLiveInboxSnapshot(ctx context.Context, taskID string) (LiveI
 		return snapshot, tx.Commit()
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+`,delivered_at,steered_at
-		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn')
+		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn','pending_collaboration')
 		ORDER BY sequence LIMIT 20`, taskID, agentID)
 	if err != nil {
 		return snapshot, err
@@ -313,6 +336,9 @@ func (s *Store) MainLiveInboxSnapshot(ctx context.Context, taskID string) (LiveI
 		}
 		preview.SourceKind, preview.WakeKind = item.SourceKind, liveWakeKind(item)
 		preview.Preview, preview.Status = liveInboxPreview(item.Content), item.Status
+		if preview.Status == inboxPendingCollaboration {
+			preview.Status = "pending"
+		}
 		preview.CreatedAt, preview.ClaimedAt = timeString(item.CreatedAt), timeString(item.ClaimedAt)
 		snapshot.Items = append(snapshot.Items, preview)
 		items = append(items, item)
@@ -325,7 +351,7 @@ func (s *Store) MainLiveInboxSnapshot(ctx context.Context, taskID string) (LiveI
 	}
 	eligibility := liveInboxEligibility{turn: turn}
 	for index, item := range items {
-		if item.Status == "pending" {
+		if snapshot.Items[index].Status == "pending" {
 			reason, err := eligibility.deferReason(ctx, tx, item)
 			if err != nil {
 				return snapshot, err
