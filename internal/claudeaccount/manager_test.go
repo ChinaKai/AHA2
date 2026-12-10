@@ -51,7 +51,13 @@ if [ "$*" = 'auth status --json' ]; then
   logged-out) echo '{"loggedIn":false}'; exit 1;;
   missing-status) echo '{"message":"fixture-private-diagnostic"}'; exit 0;;
  esac
- printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.test","orgName":"Example","subscriptionType":"pro"}'
+ email='fixture@example.test'
+ if grep -q fixture-other-refresh .credentials.json; then
+  email='other@example.test'
+ elif grep -q fixture-email-less .credentials.json; then
+  email=''
+ fi
+ printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%s","orgName":"Example","subscriptionType":"pro"}\n' "$email"
  exit
 fi
 [ "$*" = 'auth login --claudeai' ]
@@ -237,6 +243,66 @@ func TestClaudeImportPreservesHostAndExistingCredential(t *testing.T) {
 		t.Fatal("generic secret lookup disclosed a Claude credential")
 	}
 	requireCleanProfiles(t, tmp)
+}
+
+func TestClaudeImportWhileAccountDeleting(t *testing.T) {
+	m, _, _ := fixtureManager(t)
+	ctx := t.Context()
+	old, err := m.ImportJSON(ctx, fixtureCredential, "Old account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := m.LockAccount(ctx, old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer unlock()
+		if err := m.Delete(ctx, old.ID); err != nil {
+			t.Fatal(err)
+		}
+		emailLess := strings.Replace(fixtureCredential, `"subscriptionType":"pro"`, `"subscriptionType":"fixture-email-less"`, 1)
+		for _, incoming := range []struct{ name, raw string }{{"email", fixtureCredential}, {"refresh token", emailLess}} {
+			short, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, err := m.ImportJSON(short, incoming.raw, "")
+			expired := short.Err()
+			cancel()
+			if expired != nil {
+				t.Fatalf("%s import waited for the held account lock: %v", incoming.name, err)
+			}
+			if err == nil || !strings.Contains(err.Error(), "deletion is in progress") {
+				t.Fatalf("%s import did not report pending deletion: %v", incoming.name, err)
+			}
+		}
+
+		short, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		otherRaw := strings.Replace(fixtureCredential, "fixture-refresh", "fixture-other-refresh", 1)
+		other, err := m.ImportJSON(short, otherRaw, "Other account")
+		if err != nil || other.Email != "other@example.test" || other.ID == old.ID {
+			t.Fatalf("other email could not import while the old lock was held: %v", err)
+		}
+		if err := m.Reconcile(short); err != nil {
+			t.Fatalf("Reconcile was blocked by a held account lock: %v", err)
+		}
+		if _, ok := m.secrets.ClaudeCredential(old.CredentialRef); !ok {
+			t.Fatal("old credential was removed before the holder released the lock")
+		}
+		if err := m.Select(short, other.ID); err != nil {
+			t.Fatalf("Reconcile removed the other account's credential: %v", err)
+		}
+	}()
+	awaitClaudeAccountDeleted(t, m, old)
+	fresh, err := m.ImportJSON(ctx, fixtureCredential, "New account")
+	if err != nil || fresh.Email != old.Email || fresh.ID == old.ID || fresh.CredentialRef == old.CredentialRef {
+		t.Fatalf("reimport after cleanup did not create a new account: %v", err)
+	}
+	if _, ok := m.secrets.ClaudeCredential(old.CredentialRef); ok {
+		t.Fatal("reimport restored the old credential reference")
+	}
+	if err := m.Select(ctx, fresh.ID); err != nil {
+		t.Fatalf("replacement was not usable: %v", err)
+	}
 }
 
 func TestClaudeProfileRefreshCleanupAndAccountLock(t *testing.T) {

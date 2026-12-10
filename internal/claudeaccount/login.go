@@ -35,6 +35,7 @@ type Login struct {
 	Status           string                `json:"status"`
 	AuthorizationURL string                `json:"authorization_url,omitempty"`
 	Error            string                `json:"error,omitempty"`
+	ErrorCode        string                `json:"error_code,omitempty"`
 	ExpiresAt        time.Time             `json:"expires_at"`
 	Account          *domain.ClaudeAccount `json:"account,omitempty"`
 }
@@ -165,6 +166,12 @@ func (m *Manager) runLogin(session *loginSession, label string, proxy bool) {
 		session.state.Status, session.state.Error = "cancelled", "Claude login was cancelled"
 	default:
 		session.state.Status, session.state.Error = "failed", err.Error()
+		switch {
+		case errors.Is(err, ErrDeletionPending):
+			session.state.ErrorCode = CodeAccountDeletionPending
+		case errors.Is(err, ErrInUse):
+			session.state.ErrorCode = CodeAccountInUse
+		}
 	}
 }
 

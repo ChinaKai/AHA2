@@ -87,20 +87,7 @@ func TestClaudeDeleteWhileAccountLocked(t *testing.T) {
 		}
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		item, err := db.ClaudeAccount(ctx, account.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if item.Status == domain.ClaudeAccountDeleted {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("background cleanup did not finish after releasing the lock")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	awaitClaudeDeletion(t, db, account.ID)
 	if _, ok := vault.ClaudeCredential(account.CredentialRef); ok {
 		t.Fatal("credential survived deletion")
 	}
@@ -116,6 +103,21 @@ func TestClaudeDeleteWhileAccountLocked(t *testing.T) {
 	if response.Code != http.StatusRequestTimeout || !strings.Contains(response.Body.String(), `"claude_account_cancelled"`) {
 		t.Fatalf("delete cancelled before commit: HTTP %d %s", response.Code, response.Body.String())
 	}
+}
+
+func awaitClaudeDeletion(t *testing.T, db *store.Store, id string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		item, err := db.ClaudeAccount(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Status == domain.ClaudeAccountDeleted {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("background cleanup did not finish after releasing the lock")
 }
 
 func TestClaudeAccountsAPIIsOwnerOnlyAndRedacted(t *testing.T) {
@@ -264,6 +266,9 @@ esac
 		if body := call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusConflict); !strings.Contains(string(body), `"claude_account_in_use"`) {
 			t.Fatal("active Turn conflict was not identified")
 		}
+		if body := call("POST", "/import-json", csrf, credential, http.StatusConflict); !strings.Contains(string(body), `"claude_account_in_use"`) {
+			t.Fatal("import waited for the active account")
+		}
 	}()
 	if err := json.Unmarshal(call("GET", "", csrf, "", http.StatusOK), &response); err != nil {
 		t.Fatal(err)
@@ -316,7 +321,31 @@ esac
 	if result := readLogin(call("DELETE", "/login/"+cancelled.ID, csrf, "", http.StatusOK)); result.Status != "cancelled" {
 		t.Fatal("cancel did not settle the login")
 	}
-	call("DELETE", "/"+id, csrf, "", http.StatusOK)
+
+	login = readLogin(call("POST", "/login", csrf, "{}", http.StatusAccepted))
+	path = "/login/" + login.ID
+	poll("awaiting_callback")
+	unlock, err = manager.LockAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer unlock()
+		call("DELETE", "/"+id, csrf, "", http.StatusOK)
+		for _, entry := range []struct{ route, body string }{{"/import-local", "{}"}, {"/import-json", credential}} {
+			body := call("POST", entry.route, csrf, entry.body, http.StatusConflict)
+			if !strings.Contains(string(body), `"error":"claude_account_deletion_pending"`) ||
+				!strings.Contains(string(body), "Try again after it finishes.") {
+				t.Fatalf("%s did not report a retryable deletion conflict", entry.route)
+			}
+		}
+		call("POST", path+"/callback", csrf, `{"callback":"fixture-code#fixture-state"}`, http.StatusAccepted)
+		if failed := poll("failed"); failed.Account != nil || failed.ErrorCode != "claude_account_deletion_pending" ||
+			!strings.Contains(failed.Error, "Try again after it finishes.") {
+			t.Fatal("OAuth login did not report the pending deletion")
+		}
+	}()
+	awaitClaudeDeletion(t, db, id)
 	call("DELETE", "/"+id, csrf, "", http.StatusOK)
 	if refs := vault.ClaudeCredentialRefs(); len(refs) != 0 {
 		t.Fatal("deleted secret remains")

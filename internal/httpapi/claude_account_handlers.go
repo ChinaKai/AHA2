@@ -32,8 +32,10 @@ func writeClaudeAccountError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "claude_login_not_found")
 	case errors.Is(err, claudeaccount.ErrUnavailable), errors.Is(err, sql.ErrNoRows):
 		writeError(w, http.StatusNotFound, "claude_account_unavailable")
+	case errors.Is(err, claudeaccount.ErrDeletionPending):
+		writeErrorDetail(w, http.StatusConflict, claudeaccount.CodeAccountDeletionPending, claudeaccount.ErrDeletionPending.Error())
 	case errors.Is(err, claudeaccount.ErrInUse):
-		writeError(w, http.StatusConflict, "claude_account_in_use")
+		writeError(w, http.StatusConflict, claudeaccount.CodeAccountInUse)
 	case errors.Is(err, claudeaccount.ErrLoginState):
 		writeError(w, http.StatusConflict, "claude_login_not_accepting_callback")
 	case errors.Is(err, claudeaccount.ErrLocalUnavailable):

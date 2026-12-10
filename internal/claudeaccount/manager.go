@@ -17,10 +17,16 @@ import (
 )
 
 var (
-	ErrUnavailable  = errors.New("selected Claude account is unavailable")
-	ErrInUse        = errors.New("Claude account is running a Turn or refreshing usage")
-	ErrStorage      = errors.New("could not update Claude account storage")
-	ErrInvalidLabel = errors.New("Claude account label must contain 1 to 120 characters")
+	ErrUnavailable     = errors.New("selected Claude account is unavailable")
+	ErrInUse           = errors.New("Claude account is running a Turn or refreshing usage")
+	ErrDeletionPending = errors.New("Claude account deletion is in progress. Try again after it finishes.")
+	ErrStorage         = errors.New("could not update Claude account storage")
+	ErrInvalidLabel    = errors.New("Claude account label must contain 1 to 120 characters")
+)
+
+const (
+	CodeAccountInUse           = "claude_account_in_use"
+	CodeAccountDeletionPending = "claude_account_deletion_pending"
 )
 
 const (
@@ -274,7 +280,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	items, err := m.store.ListClaudeAccountsForReconcile(ctx)
+	items, err := m.store.ListClaudeAccountsIncludingPending(ctx)
 	if err != nil {
 		return ErrStorage
 	}

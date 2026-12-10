@@ -15,6 +15,7 @@ type Login = {
   id: string;
   status: "starting" | "awaiting_callback" | "verifying" | "succeeded" | "failed" | "cancelled" | "expired";
   authorization_url?: string;
+  error_code?: string;
   account?: ClaudeAccount;
 };
 
@@ -28,6 +29,7 @@ function accountError(error: unknown): string {
     case "claude_native_cli_required": return "托管 Claude 账号需要原生 claude CLI，不能使用 claude-share。";
     case "claude_local_login_unavailable": return "AHA 主机上的 Claude Code 没有可导入的本机登录。";
     case "claude_account_in_use": return "该账号正在运行任务或刷新额度，请稍后重试。";
+    case "claude_account_deletion_pending": return "该 Claude 账号正在删除，请在删除完成后重试。";
     case "claude_account_unavailable": return "该 Claude 账号已不可用。";
     case "claude_login_limit": return "已有太多登录正在进行。";
     case "claude_login_not_accepting_callback": return "当前登录已无法接收授权码。";
@@ -245,7 +247,9 @@ function openAddAccount(changed: () => Promise<void>): void {
         break;
       default:
         path = "";
-        showFeedback(loginStatus, `${phase === "expired" ? "登录已过期。" : "登录未完成。"}${restartHelp}`, true);
+        const failure = phase === "failed" && login.error_code ? accountError({code: login.error_code})
+          : phase === "expired" ? "登录已过期。" : "登录未完成。";
+        showFeedback(loginStatus, `${failure}${restartHelp}`, true);
         return;
     }
     schedulePoll(id);

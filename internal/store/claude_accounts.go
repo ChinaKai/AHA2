@@ -145,7 +145,7 @@ func (s *Store) ListClaudeAccounts(ctx context.Context) ([]domain.ClaudeAccount,
 	return s.listClaudeAccounts(ctx, false)
 }
 
-func (s *Store) ListClaudeAccountsForReconcile(ctx context.Context) ([]domain.ClaudeAccount, error) {
+func (s *Store) ListClaudeAccountsIncludingPending(ctx context.Context) ([]domain.ClaudeAccount, error) {
 	return s.listClaudeAccounts(ctx, true)
 }
 
