@@ -40,6 +40,8 @@ func writeClaudeAccountError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "claude_local_login_unavailable")
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusGatewayTimeout, "claude_account_timeout")
+	case errors.Is(err, context.Canceled):
+		writeErrorDetail(w, http.StatusRequestTimeout, "claude_account_cancelled", "Claude account request was cancelled.")
 	case errors.Is(err, claudeaccount.ErrStorage), errors.Is(err, claudeaccount.ErrCleanup):
 		writeError(w, http.StatusInternalServerError, "claude_account_storage_failed")
 	default:

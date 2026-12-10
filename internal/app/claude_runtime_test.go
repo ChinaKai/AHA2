@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/claudeaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const claudeRuntimeCredential = `{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh","expiresAt":4102444800000}}`
@@ -151,6 +153,90 @@ func TestClaudeAccountSelectionRejectsInvalidModeAndSource(t *testing.T) {
 	}
 }
 
+func TestClaudeDeleteDuringTurn(t *testing.T) {
+	ctx := t.Context()
+	finish := make(chan struct{})
+	executor := agyTurnExecutor{started: make(chan ExecutionRequest, 1), proceed: map[string]chan struct{}{"Running": finish}}
+	fixture := newAgyTurnFixture(t, executor)
+	service, database := fixture.service, fixture.database
+	manager := claudeaccount.New(ctx, database, fixture.secrets, "", nil)
+	service.SetClaudeAccountManager(manager)
+	account := seedClaudeRuntimeAccount(t, service, fixture.secrets, "Running")
+	input := CreateTaskInput{
+		ProjectID: "project-agy", WorkspaceID: "workspace-agy", Title: "Running", Request: "test",
+		ModelSource: domain.ModelSourceClaudeNative, ClaudeAccountID: account.ID, AccountMode: domain.AccountModeManaged,
+		Filesystem: "workspace-write", Approval: "never", CollaborationMode: "single",
+	}
+	task, err := service.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Title = "Other Task"
+	other, err := service.CreateTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := fixture.submit(t, task)
+	execution := executor.awaitStart(t, task.Title)
+	dir := execution.Environment["CLAUDE_CONFIG_DIR"]
+	if dir == "" {
+		t.Fatal("running Turn had no Claude profile")
+	}
+	profile := filepath.Join(dir, ".credentials.json")
+
+	deleteCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := manager.Delete(deleteCtx, account.ID); err != nil {
+		t.Fatalf("delete waited for a running Turn: %v", err)
+	}
+	cancel()
+	if _, ok := fixture.secrets.ClaudeCredential(account.CredentialRef); !ok {
+		t.Fatal("vault credential was removed during the Turn")
+	}
+	if _, err := os.Stat(profile); err != nil {
+		t.Fatalf("Turn lost its live credential: %v", err)
+	}
+	if _, err := service.CreateTask(ctx, input); !errors.Is(err, claudeaccount.ErrUnavailable) {
+		t.Fatalf("new Task accepted the pending account: %v", err)
+	}
+	_, err = service.ApplyAgentConfig(ctx, other.ID, "main", UpdateAgentConfigInput{ClaudeAccountID: &account.ID})
+	if coded, ok := AsCodedError(err); !ok || coded.Code != ErrCodeModelSelectionInvalid || coded.Message != claudeaccount.ErrUnavailable.Error() {
+		t.Fatalf("edited Agent accepted the pending account: %v", err)
+	}
+	if _, err := service.SubmitAgentMessage(ctx, other.ID, "main", "test"); err == nil || !strings.Contains(err.Error(), "Claude 账号凭据不可用") {
+		t.Fatalf("new Turn accepted the pending account: %v", err)
+	}
+
+	rotated := strings.ReplaceAll(claudeRuntimeCredential, "fixture-refresh", "fixture-refresh-after-delete")
+	if err := os.WriteFile(profile, []byte(rotated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	close(finish)
+	waitForTurn(t, database, turn.ID, domain.TurnSucceeded)
+	waitForClaudeAccountDeletion(t, database, fixture.secrets, account)
+	if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("finished Turn left a local credential: %v", err)
+	}
+}
+
+func waitForClaudeAccountDeletion(t *testing.T, database *store.Store, vault *secrets.FileStore, account domain.ClaudeAccount) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		item, err := database.ClaudeAccount(t.Context(), account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Status == domain.ClaudeAccountDeleted && !item.DeletionPending {
+			if _, ok := vault.ClaudeCredential(account.CredentialRef); ok {
+				t.Fatal("deleted credential remains")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("account deletion did not finish")
+}
+
 func TestClaudeSoftDeleteKeepsTaskTurnAndSessionHistory(t *testing.T) {
 	ctx := t.Context()
 	finished := make(chan struct{})
@@ -184,9 +270,7 @@ func TestClaudeSoftDeleteKeepsTaskTurnAndSessionHistory(t *testing.T) {
 	if err := manager.Delete(ctx, account.ID); err != nil {
 		t.Fatalf("delete an account referenced by Task, Agent, Turn and session: %v", err)
 	}
-	if _, ok := fixture.secrets.ClaudeCredential(account.CredentialRef); ok {
-		t.Fatal("deleted credential remains")
-	}
+	waitForClaudeAccountDeletion(t, database, fixture.secrets, account)
 	history, err := database.Task(ctx, task.ID)
 	if err != nil || history.Status != domain.TaskCompleted || history.RuntimeConfigSnapshotID != task.RuntimeConfigSnapshotID {
 		t.Fatalf("completed Task changed after deletion: %v", err)

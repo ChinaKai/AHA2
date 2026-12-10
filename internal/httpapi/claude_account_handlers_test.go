@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -20,6 +21,102 @@ import (
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+func TestClaudeDeleteWhileAccountLocked(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	vault, err := secrets.Open(filepath.Join(t.TempDir(), "secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := domain.ClaudeAccount{
+		ID: "busy", Label: "Busy", Email: "busy@example.test", Status: "ready",
+		CredentialRef: "claude-account/busy/fixture", CredentialConfigured: true,
+	}
+	if err := db.InsertClaudeAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.PutClaudeCredential(account.CredentialRef, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	manager := claudeaccount.New(ctx, db, vault, "", nil)
+	server := &Server{store: db, claudeAccounts: manager}
+	request := func(requestCtx context.Context, handler http.HandlerFunc, method, id string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(requestCtx, method, "/api/v1/claude-accounts/"+id, nil)
+		req.SetPathValue("id", id)
+		response := httptest.NewRecorder()
+		handler(response, req)
+		return response
+	}
+
+	unlock, err := manager.LockAccount(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer unlock()
+		requestCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		response := request(requestCtx, server.deleteClaudeAccount, http.MethodDelete, account.ID)
+		if response.Code != http.StatusOK || requestCtx.Err() != nil {
+			t.Fatalf("delete waited for the held lock: HTTP %d %s", response.Code, response.Body.String())
+		}
+		cancel()
+		response = request(ctx, server.deleteClaudeAccount, http.MethodDelete, account.ID)
+		if response.Code != http.StatusOK {
+			t.Fatalf("repeat delete while pending: HTTP %d", response.Code)
+		}
+		item, err := db.ClaudeAccount(ctx, account.ID)
+		if err != nil || !item.DeletionPending {
+			t.Fatalf("pending deletion was not committed: %v", err)
+		}
+		if _, ok := vault.ClaudeCredential(account.CredentialRef); !ok {
+			t.Fatal("credential was removed while the lock was held")
+		}
+		response = request(ctx, server.listClaudeAccounts, http.MethodGet, "")
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"accounts":[]`) {
+			t.Fatalf("account was still listed: %s", response.Body.String())
+		}
+		response = request(ctx, server.refreshClaudeAccount, http.MethodPost, account.ID)
+		if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), `"claude_account_unavailable"`) {
+			t.Fatalf("pending deletion allowed refresh: HTTP %d %s", response.Code, response.Body.String())
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		item, err := db.ClaudeAccount(ctx, account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Status == domain.ClaudeAccountDeleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background cleanup did not finish after releasing the lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := vault.ClaudeCredential(account.CredentialRef); ok {
+		t.Fatal("credential survived deletion")
+	}
+	if response := request(ctx, server.deleteClaudeAccount, http.MethodDelete, account.ID); response.Code != http.StatusOK {
+		t.Fatalf("repeat delete of tombstone: HTTP %d", response.Code)
+	}
+	if response := request(ctx, server.deleteClaudeAccount, http.MethodDelete, "missing"); response.Code != http.StatusNotFound {
+		t.Fatalf("delete of missing ID: HTTP %d", response.Code)
+	}
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	response := request(cancelledCtx, server.deleteClaudeAccount, http.MethodDelete, "missing")
+	if response.Code != http.StatusRequestTimeout || !strings.Contains(response.Body.String(), `"claude_account_cancelled"`) {
+		t.Fatalf("delete cancelled before commit: HTTP %d %s", response.Code, response.Body.String())
+	}
+}
 
 func TestClaudeAccountsAPIIsOwnerOnlyAndRedacted(t *testing.T) {
 	if runtime.GOOS == "windows" {

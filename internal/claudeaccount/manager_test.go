@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -249,6 +250,7 @@ func TestClaudeProfileRefreshCleanupAndAccountLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unlock = sync.OnceFunc(unlock)
 	defer unlock()
 	waiting, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
 	defer cancel()
@@ -298,32 +300,91 @@ func TestClaudeProfileRefreshCleanupAndAccountLock(t *testing.T) {
 	if err != nil || raw != refresh {
 		t.Fatal("failed sync overwrote stored credential")
 	}
+
+	deleteCtx, cancelDelete := context.WithTimeout(ctx, time.Second)
+	defer cancelDelete()
+	if err := m.Delete(deleteCtx, account.ID); err != nil {
+		t.Fatalf("delete waited while a Turn was preparing: %v", err)
+	}
+	if _, err := m.PrepareProfile(ctx, account.ID, item, runner, dir); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Turn preparation accepted a pending account: %v", err)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Turn preparation wrote a credential for the pending account: %v", err)
+	}
+	if _, ok := m.secrets.ClaudeCredential(account.CredentialRef); !ok {
+		t.Fatal("deletion removed the vault credential before preparation released the lock")
+	}
+	unlock()
+	awaitClaudeAccountDeleted(t, m, account)
 }
 
-func TestClaudeDeleteWaitsForAccountLock(t *testing.T) {
-	m, _, _ := fixtureManager(t)
+func TestClaudeDeleteRetriesCredentialCleanup(t *testing.T) {
+	m, _, secretPath := fixtureManager(t)
 	ctx := t.Context()
 	account, err := m.ImportJSON(ctx, fixtureCredential, "Busy")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A directory at the vault path prevents the secret store's atomic rename.
+	backup := secretPath + ".saved"
+	if err := os.Rename(secretPath, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(secretPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := m.Delete(requestCtx, account.ID); err != nil {
+		t.Fatalf("committed deletion returned a cleanup failure: %v", err)
+	}
+	cancel()
+	if item, err := m.store.ClaudeAccount(ctx, account.ID); err != nil || !item.DeletionPending {
+		t.Fatalf("cleanup failure lost the deletion marker: %v", err)
+	}
+	if err := m.Select(ctx, account.ID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("pending account became selectable: %v", err)
+	}
 	unlock, err := m.LockAccount(ctx, account.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	waiting, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	defer cancel()
-	err = m.Delete(waiting, account.ID)
-	unlock()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("delete did not wait for the active account lock: %v", err)
-	}
-	if err := m.Select(ctx, account.ID); err != nil {
-		t.Fatalf("cancelled deletion changed the account: %v", err)
-	}
-	if err := m.Delete(ctx, account.ID); err != nil {
+	func() {
+		defer unlock()
+		if err := os.Remove(secretPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backup, secretPath); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	awaitClaudeAccountDeleted(t, m, account)
+	reopened, err := secrets.Open(secretPath)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if len(reopened.ClaudeCredentialRefs()) != 0 {
+		t.Fatal("retry left a credential on disk")
+	}
+}
+
+func awaitClaudeAccountDeleted(t *testing.T, m *Manager, account domain.ClaudeAccount) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		item, err := m.store.ClaudeAccount(t.Context(), account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Status == domain.ClaudeAccountDeleted && !item.DeletionPending {
+			if _, ok := m.secrets.ClaudeCredential(account.CredentialRef); ok {
+				t.Fatal("credential survived the final deletion status")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("background deletion did not finish")
 }
 
 func TestClaudeReconcileFinishesInterruptedDeletion(t *testing.T) {

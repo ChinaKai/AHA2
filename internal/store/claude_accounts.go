@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -221,20 +220,23 @@ func (s *Store) TouchClaudeAccount(ctx context.Context, id string, used time.Tim
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE claude_accounts SET last_used_at=?,updated_at=? WHERE id=? AND deletion_pending=0 AND status<>'deleted'`,
 		timeString(used), timeString(used), id)
-	if err != nil {
-		return err
-	}
-	if count, err := result.RowsAffected(); err != nil || count == 0 {
-		return errors.Join(sql.ErrNoRows, err)
-	}
-	return nil
+	return requireClaudeAccountUpdate(result, err)
 }
 
 // Mark the row before touching the secret so an interrupted deletion can be retried.
 func (s *Store) MarkClaudeAccountForDeletion(ctx context.Context, id string) (domain.ClaudeAccount, error) {
-	return scanClaudeAccount(s.db.QueryRowContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ClaudeAccount{}, err
+	}
+	defer tx.Rollback()
+	item, err := scanClaudeAccount(tx.QueryRowContext(ctx, `
 		UPDATE claude_accounts SET deletion_pending=CASE WHEN status='deleted' THEN 0 ELSE 1 END WHERE id=?
 		RETURNING `+claudeAccountColumns, id))
+	if err != nil {
+		return domain.ClaudeAccount{}, err
+	}
+	return item, tx.Commit()
 }
 
 func (s *Store) FinishClaudeAccountDeletion(ctx context.Context, id string) error {

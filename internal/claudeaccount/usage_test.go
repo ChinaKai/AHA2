@@ -399,6 +399,61 @@ func TestClaudeUsageRefreshDoesNotWaitForAccount(t *testing.T) {
 	}
 }
 
+func TestClaudeDeleteDuringUsageRefresh(t *testing.T) {
+	m, _, _ := fixtureManager(t)
+	account, err := m.ImportJSON(t.Context(), fixtureCredential, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, finish := make(chan struct{}, 1), make(chan struct{})
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-finish:
+			_, _ = io.WriteString(w, `{"five_hour":{"utilization":20}}`)
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	m.usageEndpoint = upstream.URL
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Refresh(ctx, account.ID)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("refresh never reached the upstream")
+	}
+	deleteCtx, cancelDelete := context.WithTimeout(ctx, time.Second)
+	defer cancelDelete()
+	if err := m.Delete(deleteCtx, account.ID); err != nil {
+		t.Fatalf("deletion did not return while refresh was running: %v", err)
+	}
+	if _, ok := m.secrets.ClaudeCredential(account.CredentialRef); !ok {
+		t.Fatal("deletion removed the credential during an active refresh")
+	}
+	if _, err := m.Refresh(ctx, account.ID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a new refresh accepted the pending account: %v", err)
+	}
+	if items, err := m.List(ctx); err != nil || len(items) != 0 {
+		t.Fatalf("account remained listed during deletion: %v", err)
+	}
+	close(finish)
+	if err := <-done; !errors.Is(err, ErrUnavailable) || requests.Load() != 1 {
+		t.Fatalf("refresh completed against a deleted account: %d requests, error %v", requests.Load(), err)
+	}
+	awaitClaudeAccountDeleted(t, m, account)
+}
+
 func TestClaudeUsageSharedProxyAndFallbackVersion(t *testing.T) {
 	m, _, _ := fixtureManager(t)
 	m.runner = missingClaudeRunner{}
