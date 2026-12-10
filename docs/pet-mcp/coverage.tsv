@@ -76,7 +76,7 @@ GET /api/v1/agent/skills/{skill}	httpapi	internal/httpapi/server.go	agentSkill	a
 GET /api/v1/agent/tasks/{task}	httpapi	internal/httpapi/server.go	agentTaskStatus	agent_turn	v2:ce22bcdaf370	pending	pending	pending	pending	pending
 GET /api/v1/agy-accounts	httpapi	internal/httpapi/server.go	listAgyAccounts	owner_session	v2:55818a461ddf	pending	pending	pending	pending	pending
 GET /api/v1/agy-accounts/login/{id}	httpapi	internal/httpapi/server.go	agyAccountLoginStatus	owner_session	v2:819f03c3c0fc	pending	pending	pending	pending	pending
-GET /api/v1/assistant	httpapi	internal/httpapi/server.go	ownerAssistant	owner_session	v2:7aca9e8a3b30	pending	pending	pending	pending	pending
+GET /api/v1/assistant	httpapi	internal/httpapi/server.go	ownerAssistant	owner_session	v2:fc0d77fbff65	pending	pending	pending	pending	pending
 GET /api/v1/assistant/hints	httpapi	internal/httpapi/server.go	ownerAssistantHints	owner_session	v2:ec7c76aa2ec9	pending	pending	pending	pending	pending
 GET /api/v1/auth/status	httpapi	internal/httpapi/server.go	authStatus	transport_auth	v2:d34e4b7b5fa0	pending	pending	pending	pending	pending
 GET /api/v1/browser-grants/{id}	httpapi	internal/httpapi/browser_handlers.go	browserGrantDetail	owner_session	v2:d47b8bcd660e	pending	pending	pending	pending	pending
@@ -154,6 +154,7 @@ GET /api/v1/pet/approvals/pending-count	httpapi	internal/httpapi/server.go	petPe
 GET /api/v1/pet/approvals/{id}	httpapi	internal/httpapi/server.go	petApprovalDetail	owner_session	v2:848d17f9b941	pending	pending	pending	pending	pending
 GET /api/v1/pet/events	httpapi	internal/httpapi/server.go	ownerPetEvents	owner_session	v2:a31b43d1d76d	pending	pending	pending	pending	pending
 GET /api/v1/pet/prompts	httpapi	internal/httpapi/server.go	ownerPetPrompts	owner_session	v2:72a708b3a025	pending	pending	pending	pending	pending
+GET /api/v1/pet/settings	httpapi	internal/httpapi/server.go	ownerAssistant	owner_session	v2:fc0d77fbff65	pending	pending	pending	pending	pending
 GET /api/v1/pet/workbench	httpapi	internal/httpapi/server.go	petWorkbench	owner_session	v2:4c9196df401a	pending	pending	pending	pending	pending
 GET /api/v1/pet/workbench/insights	httpapi	internal/httpapi/server.go	petInsights	owner_session	v2:d42366fccd68	pending	pending	pending	pending	pending
 GET /api/v1/projects	httpapi	internal/httpapi/server.go	listProjects	owner_session	v2:21583a335a86	pending	pending	pending	pending	pending
@@ -477,7 +478,7 @@ PUT /api/v1/mail-templates/{id}	httpapi	internal/httpapi/server.go	updateMailTem
 PUT /api/v1/models/{id}	httpapi	internal/httpapi/server.go	updateModel	owner_session	v2:6e1d8cc9ea85	pending	pending	pending	pending	pending
 PUT /api/v1/onboarding/dismiss	httpapi	internal/httpapi/server.go	dismissOnboarding	owner_session	v2:d31a0e58ce9f	pending	pending	pending	pending	pending
 PUT /api/v1/pet	httpapi	internal/httpapi/server.go	updateOwnerPetState	owner_session	v2:beaf01dec104	pending	pending	pending	pending	pending
-PUT /api/v1/pet/settings	httpapi	internal/httpapi/server.go	updateOwnerPetSettings	owner_session	v2:b7d6c02db89c	pending	pending	pending	pending	pending
+PUT /api/v1/pet/settings	httpapi	internal/httpapi/server.go	updateOwnerPetSettings	owner_session	v2:08294579fec8	pending	pending	pending	pending	pending
 PUT /api/v1/pet/workbench/core/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:73271591a4cd	pending	pending	pending	pending	pending
 PUT /api/v1/pet/workbench/worklog/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:4b5b8a3691a7	pending	pending	pending	pending	pending
 PUT /api/v1/projects/{id}	httpapi	internal/httpapi/server.go	updateProject	owner_session	v2:941077222de7	pending	pending	pending	pending	pending

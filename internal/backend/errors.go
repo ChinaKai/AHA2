@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +42,81 @@ func IsWorkspaceAuthenticationError(err error) bool {
 		}
 	}
 	return false
+}
+
+// IsAuthOrRateLimitFailoverError reports whether a failure should move a pet or
+// channel Round to its next configured fallback model. It covers authentication
+// failures (expired/absent credentials, workspace login, rejected API keys) and
+// rate/usage/billing exhaustion. It deliberately does not cover cancellation,
+// shutdown, context-window rotation, idle timeouts, or ordinary tool/code
+// errors: those must keep their existing handling.
+func IsAuthOrRateLimitFailoverError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	// Context-window rotation has its own recovery path and must not consume a
+	// fallback slot.
+	if errors.Is(err, ErrContextWindowExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrClaudeBilling) {
+		return true
+	}
+	if IsWorkspaceAuthenticationError(err) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range failoverAuthMarkers {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	for _, marker := range failoverRateLimitMarkers {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// FailoverReason returns the owner-facing category for a failover trigger. The
+// raw error is never returned: provider payloads can embed credentials and the
+// conversation item is persisted.
+func FailoverReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range failoverRateLimitMarkers {
+		if strings.Contains(message, marker) {
+			return "限速或额度不足"
+		}
+	}
+	if errors.Is(err, ErrClaudeBilling) || strings.Contains(message, "billing") || strings.Contains(message, "余额") {
+		return "限速或额度不足"
+	}
+	return "认证失败"
+}
+
+var failoverAuthMarkers = []string{
+	"status code 401", "status code 403", "status: 401", "status: 403", "401 unauthorized", "403 forbidden",
+	"invalid_api_key", "invalid api key", "incorrect api key", "authentication_error", "authentication failed",
+	"authentication required", "not logged in", "please run /login", "please run codex login", "please run claude login",
+	"token has expired", "token expired", "expired token", "invalid oauth token", "oauth token expired",
+	"login expired", "login required", "unauthorized", "credentials have expired", "credit balance is too low",
+	"认证失败", "登录已失效", "登录过期", "未登录", "登录不可用", "账号不可用", "账号当前不可用",
+	"账号尚未配置凭据", "官方账号已删除", "凭据不可用", "凭据已失效",
+}
+
+var failoverRateLimitMarkers = []string{
+	"rate_limit", "rate limit", "ratelimit", "usage_limit", "usage limit", "usage_limit_reached",
+	"too many requests", "status code 429", "http 429", "429 too many requests",
+	"quota", "insufficient_quota", "overloaded", "status code 529", "529 overloaded",
+	"billing", "insufficient balance", "payment required", "status code 402",
+	"限流", "限速", "配额", "额度不足", "余额不足", "用量已用完",
 }
 
 // providerDetailLimit bounds the provider error text carried by an

@@ -390,6 +390,17 @@ func (s *Store) RetiredChannelInstanceForProject(ctx context.Context, id string)
 	return scanChannelInstance(s.db.QueryRowContext(ctx, `SELECT `+channelInstanceColumns+` FROM channel_instances WHERE host_project_id=? AND retired_at<>''`, id))
 }
 
+// ChannelInstanceForTask returns the active channel instance whose host
+// project owns the given Task. Channel host and continuation Tasks always run
+// in that project, so this is how the turn path reads the latest channel
+// runtime/fallback configuration instead of a snapshot frozen at creation.
+func (s *Store) ChannelInstanceForTask(ctx context.Context, id string) (domain.ChannelInstance, error) {
+	return scanChannelInstance(s.db.QueryRowContext(ctx,
+		`SELECT `+channelInstanceColumns+` FROM channel_instances
+		 WHERE host_project_id=(SELECT project_id FROM tasks WHERE id=?) AND retired_at=''
+		 ORDER BY updated_at DESC LIMIT 1`, id))
+}
+
 func (s *Store) RetiredChannelInstanceForWorkspace(ctx context.Context, id string) (domain.ChannelInstance, error) {
 	return scanChannelInstance(s.db.QueryRowContext(ctx, `SELECT `+channelInstanceColumns+` FROM channel_instances WHERE host_project_id=(SELECT project_id FROM workspaces WHERE id=?) AND retired_at<>''`, id))
 }

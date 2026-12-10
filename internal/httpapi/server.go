@@ -380,6 +380,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("PUT /api/v1/pet", s.withAuth(http.HandlerFunc(s.updateOwnerPetState)))
 	mux.Handle("GET /api/v1/pet/events", s.withAuth(http.HandlerFunc(s.ownerPetEvents)))
 	mux.Handle("POST /api/v1/pet/brain", s.withAuth(http.HandlerFunc(s.ownerPetBrain)))
+	mux.Handle("GET /api/v1/pet/settings", s.withAuth(http.HandlerFunc(s.ownerAssistant)))
 	mux.Handle("PUT /api/v1/pet/settings", s.withAuth(http.HandlerFunc(s.updateOwnerPetSettings)))
 	mux.Handle("POST /api/v1/pet/reset", s.withAuth(http.HandlerFunc(s.resetOwnerPet)))
 	mux.Handle("GET /api/v1/pet/activity", s.withAuth(http.HandlerFunc(s.ownerPetActivity)))

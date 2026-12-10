@@ -91,6 +91,70 @@ func TestPetWakeModeMigrationDefaultsExistingAndFreshAssistantsToAuto(t *testing
 	}
 }
 
+func TestPetFallbackModelsMigrationAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	databasePath := filepath.Join(t.TempDir(), "aha2.db")
+	db, err := Open(ctx, databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	assistant, err := db.EnsureOwnerAssistant(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(assistant.PetFallbackModels) != 0 {
+		t.Fatalf("fresh fallback chain=%#v", assistant.PetFallbackModels)
+	}
+	chain := []domain.FallbackModel{
+		{ModelSource: domain.ModelSourceProvider, ModelID: "model-a", WireModel: "a"},
+		{ModelSource: domain.ModelSourceClaudeNative, WireModel: "sonnet", ClaudeAccountID: "claude-1", ReasoningEffort: "high"},
+	}
+	if err := db.UpdateOwnerPetFallbackModels(ctx, assistant.ID, chain, now); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := db.OwnerAssistant(ctx, assistant.ID)
+	if err != nil || len(stored.PetFallbackModels) != 2 || stored.PetFallbackModels[1].ClaudeAccountID != "claude-1" ||
+		stored.PetFallbackModels[1].ReasoningEffort != "high" {
+		t.Fatalf("stored chain=%#v err=%v", stored.PetFallbackModels, err)
+	}
+	// Simulate an older database: drop the column and its ledger row, then
+	// reopen. The standard idempotent migration must add it back with the
+	// empty default without touching other settings.
+	for _, query := range []string{
+		`ALTER TABLE owner_assistants DROP COLUMN pet_fallback_models_json`,
+		`DELETE FROM schema_migrations WHERE version=186`,
+	} {
+		if _, err := db.db.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	legacy, err := reopened.OwnerAssistant(ctx, assistant.ID)
+	if err != nil || len(legacy.PetFallbackModels) != 0 {
+		t.Fatalf("upgraded chain=%#v err=%v", legacy.PetFallbackModels, err)
+	}
+	var applied int
+	if err := reopened.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version=186`).Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("schema v186 rows=%d err=%v", applied, err)
+	}
+	if err := reopened.UpdateOwnerPetFallbackModels(ctx, assistant.ID, chain[:1], now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := reopened.OwnerAssistant(ctx, assistant.ID)
+	if err != nil || len(updated.PetFallbackModels) != 1 || updated.PetFallbackModels[0].ModelID != "model-a" {
+		t.Fatalf("updated chain=%#v err=%v", updated.PetFallbackModels, err)
+	}
+}
+
 func TestAssistantHintDismissalsExpireAndFilter(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

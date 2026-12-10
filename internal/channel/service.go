@@ -706,7 +706,13 @@ func (s *Service) validateChannelInstanceConfig(ctx context.Context, instance do
 			// still persist non-identity changes from this request.
 			config["runtime_default"] = mergeUnchangedChannelRuntime(runtimeConfig, existing)
 		} else {
-			normalized, err := s.normalizeChannelRuntimeConfig(ctx, instance.ExecutionWorkspaceID(), runtimeConfig)
+			var normalized map[string]any
+			var err error
+			if existingPresent {
+				normalized, err = s.normalizeChannelRuntimeConfig(ctx, instance.ExecutionWorkspaceID(), runtimeConfig, existing)
+			} else {
+				normalized, err = s.normalizeChannelRuntimeConfig(ctx, instance.ExecutionWorkspaceID(), runtimeConfig)
+			}
 			if err != nil {
 				return err
 			}
@@ -727,7 +733,7 @@ func mergeUnchangedChannelRuntime(incoming, stored map[string]any) map[string]an
 	for key, value := range incoming {
 		merged[key] = value
 	}
-	for _, key := range []string{"model_source", "model_id", "wire_model", "codex_account_id"} {
+	for _, key := range []string{"model_source", "model_id", "wire_model", "codex_account_id", "fallback_models"} {
 		if value, ok := stored[key]; ok {
 			merged[key] = value
 		} else {
@@ -786,14 +792,71 @@ func sameChannelRuntimeSelection(incoming, stored map[string]any) bool {
 			return false
 		}
 	}
+	if !sameChannelFallbackModels(incoming, stored) {
+		return false
+	}
 	return true
 }
 
 // normalizeChannelRuntimeConfig validates one saved channel runtime selection
-// and returns its canonical form. An empty selection keeps the legacy
-// "automatic" behavior. Explicit sources never fall back: an unknown model,
-// an unavailable account or a source/model mismatch is an error.
-func (s *Service) normalizeChannelRuntimeConfig(ctx context.Context, workspaceID string, config map[string]any) (map[string]any, error) {
+// and returns its canonical form, including the ordered fallback chain. stored
+// carries the previously saved runtime_default so unchanged fallback entries
+// keep working even if their account/model was deleted later.
+func (s *Service) normalizeChannelRuntimeConfig(ctx context.Context, workspaceID string, config map[string]any, stored ...map[string]any) (map[string]any, error) {
+	normalized, err := s.normalizeChannelPrimaryRuntimeConfig(ctx, workspaceID, config)
+	if err != nil {
+		return nil, err
+	}
+	if boolField(config, "inherit") {
+		return normalized, nil
+	}
+	var storedConfig map[string]any
+	if len(stored) > 0 && stored[0] != nil {
+		storedConfig = stored[0]
+	}
+	submitted, present, parseErr := fallbackModelsField(config)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if !present {
+		// An older client did not know the field: keep the stored chain.
+		if _, storedPresent, _ := fallbackModelsField(storedConfig); storedPresent {
+			items, _, _ := fallbackModelsField(storedConfig)
+			normalized["fallback_models"] = fallbackModelsPayload(items)
+		}
+		return normalized, nil
+	}
+	storedItems, _, _ := fallbackModelsField(storedConfig)
+	items, err := s.normalizeChannelFallbackModels(ctx, workspaceID, submitted, storedItems)
+	if err != nil {
+		return nil, err
+	}
+	normalized["fallback_models"] = fallbackModelsPayload(items)
+	return normalized, nil
+}
+
+func fallbackModelsPayload(items []domain.FallbackModel) []any {
+	result := make([]any, 0, len(items))
+	for _, item := range items {
+		item = item.Normalized()
+		result = append(result, map[string]any{
+			"model_source":      item.ModelSource,
+			"model_id":          item.ModelID,
+			"wire_model":        item.WireModel,
+			"codex_account_id":  item.CodexAccountID,
+			"claude_account_id": item.ClaudeAccountID,
+			"agy_account_id":    item.AgyAccountID,
+			"reasoning_effort":  item.ReasoningEffort,
+		})
+	}
+	return result
+}
+
+// normalizeChannelPrimaryRuntimeConfig validates the primary selection only.
+// Runtime resolution uses this variant: a historical invalid fallback entry must
+// not stop an otherwise valid primary from running; the failover path skips
+// entries it cannot resolve.
+func (s *Service) normalizeChannelPrimaryRuntimeConfig(ctx context.Context, workspaceID string, config map[string]any) (map[string]any, error) {
 	if boolField(config, "inherit") {
 		return map[string]any{"inherit": true}, nil
 	}
@@ -3196,6 +3259,9 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 		previous.Backend = fallback.Model.Backend
 		previous.WireModel = fallback.WireModel
 		previous.CodexAccountID = fallback.CodexAccountID
+		previous.ClaudeAccountID = fallback.ClaudeAccountID
+		previous.AgyAccountID = fallback.AgyAccountID
+		previous.AccountMode = fallback.AccountMode
 		previous.ReasoningEffort = fallback.ReasoningEffort
 		previous.ProxyEnabled = fallback.ProxyEnabled
 	}
@@ -3220,7 +3286,8 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 		Isolation: finished.Isolation, WorktreeDir: finished.WorktreeDir,
 		TargetBranch: finished.TargetBranch, TaskBranch: finished.TaskBranch,
 		Backend: previous.Backend, ModelSource: modelSource, ModelID: model.ID, WireModel: previous.WireModel,
-		CodexAccountID: previous.CodexAccountID, ReasoningEffort: effort,
+		CodexAccountID: previous.CodexAccountID, ClaudeAccountID: previous.ClaudeAccountID,
+		AgyAccountID: previous.AgyAccountID, AccountMode: previous.AccountMode, ReasoningEffort: effort,
 		StreamIdleTimeoutMS: intPointer(previous.StreamIdleTimeoutMS), StreamMaxRetries: intPointer(previous.StreamMaxRetries),
 		Filesystem: filesystem, Approval: approval,
 		ProxyEnabled: previous.ProxyEnabled, CollaborationMode: finished.CollaborationMode,
@@ -3338,7 +3405,9 @@ func (s *Service) executeCreateTaskAction(ctx context.Context, action domain.Cha
 		task, err = s.application.CreateTask(ctx, app.CreateTaskInput{
 			ID: taskID, ProjectID: workspace.ProjectID, WorkspaceID: workspace.ID, Title: stringField(intent, "title"), Request: stringField(intent, "request"),
 			Isolation: "inplace", Backend: runtimeChoice.Model.Backend, ModelSource: runtimeChoice.ModelSource, ModelID: runtimeChoice.Model.ID, WireModel: runtimeChoice.WireModel,
-			CodexAccountID: runtimeChoice.CodexAccountID, ProxyEnabled: runtimeChoice.ProxyEnabled, ReasoningEffort: runtimeChoice.ReasoningEffort, Filesystem: "workspace-write", Approval: "never",
+			CodexAccountID: runtimeChoice.CodexAccountID, ClaudeAccountID: runtimeChoice.ClaudeAccountID,
+			AgyAccountID: runtimeChoice.AgyAccountID, AccountMode: runtimeChoice.AccountMode,
+			ProxyEnabled: runtimeChoice.ProxyEnabled, ReasoningEffort: runtimeChoice.ReasoningEffort, Filesystem: "workspace-write", Approval: "never",
 			CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "inherit",
 		})
 	}
@@ -3482,7 +3551,8 @@ func (s *Service) createChannelHostTask(ctx context.Context, instance domain.Cha
 		Title:   s.channelConversationTitle(ctx, instance, endpoint.Kind, envelope),
 		Request: "System-managed external channel conversation host.", Isolation: "inplace",
 		Backend: runtimeChoice.Model.Backend, ModelSource: runtimeChoice.ModelSource, ModelID: runtimeChoice.Model.ID, WireModel: runtimeChoice.WireModel,
-		CodexAccountID: runtimeChoice.CodexAccountID, ProxyEnabled: runtimeChoice.ProxyEnabled,
+		CodexAccountID: runtimeChoice.CodexAccountID, ClaudeAccountID: runtimeChoice.ClaudeAccountID,
+		AgyAccountID: runtimeChoice.AgyAccountID, AccountMode: runtimeChoice.AccountMode, ProxyEnabled: runtimeChoice.ProxyEnabled,
 		ReasoningEffort: effort, Filesystem: filesystem, Approval: "never",
 		CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled", AllowSystemProject: true,
 	})
@@ -3522,6 +3592,9 @@ type channelRuntimeChoice struct {
 	ModelSource     string
 	WireModel       string
 	CodexAccountID  string
+	ClaudeAccountID string
+	AgyAccountID    string
+	AccountMode     string
 	ReasoningEffort string
 	ProxyEnabled    bool
 }
@@ -3559,98 +3632,112 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 	// gets an error instead of silently running on a Provider model or another
 	// account.
 	if configured {
-		normalized, err := s.normalizeChannelRuntimeConfig(ctx, executionWorkspaceID, runtimeConfig)
-		if err != nil {
-			return channelRuntimeChoice{}, fmt.Errorf("channel runtime: %w", err)
-		}
-		source := stringField(normalized, "model_source")
-		modelID := stringField(normalized, "model_id")
-		wireModel := stringField(normalized, "wire_model")
-		accountID := stringField(normalized, "codex_account_id")
-		effort := firstNonEmpty(stringField(runtimeConfig, "reasoning_effort"), "")
-		if model, modelErr := s.store.Model(ctx, modelID); modelErr == nil {
-			if effort == "" {
-				effort = model.DefaultEffort
+		choice, choiceErr := func() (channelRuntimeChoice, error) {
+			normalized, err := s.normalizeChannelPrimaryRuntimeConfig(ctx, executionWorkspaceID, runtimeConfig)
+			if err != nil {
+				return channelRuntimeChoice{}, fmt.Errorf("channel runtime: %w", err)
 			}
-			// An explicit native choice is honored as written: never rewrite it to
-			// another source. If the login is not usable the owner gets an error
-			// that says where to fix it, instead of a Task that fails on Turn one.
-			if source == domain.ModelSourceClaudeNative || model.DefaultEnvGroupID == domain.ClaudeNativeEnvGroupID {
+			source := stringField(normalized, "model_source")
+			modelID := stringField(normalized, "model_id")
+			wireModel := stringField(normalized, "wire_model")
+			accountID := stringField(normalized, "codex_account_id")
+			effort := firstNonEmpty(stringField(runtimeConfig, "reasoning_effort"), "")
+			if model, modelErr := s.store.Model(ctx, modelID); modelErr == nil {
+				if effort == "" {
+					effort = model.DefaultEffort
+				}
+				// An explicit native choice is honored as written: never rewrite it to
+				// another source. If the login is not usable the owner gets an error
+				// that says where to fix it, instead of a Task that fails on Turn one.
+				if source == domain.ModelSourceClaudeNative || model.DefaultEnvGroupID == domain.ClaudeNativeEnvGroupID {
+					if available, detail := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, nativeAuth); !available {
+						return channelRuntimeChoice{}, channelClaudeNativeUnavailableError(detail)
+					}
+				}
+				return channelRuntimeChoice{
+					Model: model, ModelSource: source, WireModel: firstNonEmpty(wireModel, model.WireModel),
+					CodexAccountID: accountID, ReasoningEffort: effort,
+					ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
+				}, nil
+			}
+			switch source {
+			case domain.ModelSourceProvider:
+				return channelRuntimeChoice{}, fmt.Errorf("channel runtime: provider 模型 %q 不存在或已删除", modelID)
+			case domain.ModelSourceOfficial:
+				account, err := s.store.CodexAccount(ctx, accountID)
+				if err != nil {
+					return channelRuntimeChoice{}, fmt.Errorf("channel runtime: Codex 官方账号不存在")
+				}
+				var option domain.CodexModelOption
+				for _, candidate := range account.AvailableModels {
+					if candidate.WireModel == wireModel {
+						option = candidate
+						break
+					}
+				}
+				if option.WireModel == "" {
+					return channelRuntimeChoice{}, fmt.Errorf("channel runtime: 所选模型不在该 Codex 账号的可用模型列表中")
+				}
+				if effort == "" {
+					effort = option.DefaultEffort
+				}
+				contextWindow := option.MaxContextWindow
+				if contextWindow == 0 {
+					contextWindow = option.ContextWindow
+				}
+				model := domain.Model{
+					ID: domain.OfficialCodexModelID(account.ID, wireModel), DisplayName: option.DisplayName,
+					ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
+					CodexAccountID: account.ID, Backend: "codex", WireModel: wireModel, WireAPI: "responses",
+					ContextWindow: contextWindow, DefaultEffort: option.DefaultEffort,
+					Capabilities: map[string]any{"reasoning_efforts": option.ReasoningEfforts},
+				}
+				if model.DisplayName == "" {
+					model.DisplayName = wireModel
+				}
+				return channelRuntimeChoice{
+					Model: model, ModelSource: domain.ModelSourceOfficial, WireModel: wireModel,
+					CodexAccountID: account.ID, ReasoningEffort: effort,
+					ProxyEnabled: boolFieldDefault(runtimeConfig, "proxy_enabled", account.ProxyEnabled),
+				}, nil
+			case domain.ModelSourceClaudeNative:
 				if available, detail := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, nativeAuth); !available {
 					return channelRuntimeChoice{}, channelClaudeNativeUnavailableError(detail)
 				}
-			}
-			return channelRuntimeChoice{
-				Model: model, ModelSource: source, WireModel: firstNonEmpty(wireModel, model.WireModel),
-				CodexAccountID: accountID, ReasoningEffort: effort,
-				ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
-			}, nil
-		}
-		switch source {
-		case domain.ModelSourceProvider:
-			return channelRuntimeChoice{}, fmt.Errorf("channel runtime: provider 模型 %q 不存在或已删除", modelID)
-		case domain.ModelSourceOfficial:
-			account, err := s.store.CodexAccount(ctx, accountID)
-			if err != nil {
-				return channelRuntimeChoice{}, fmt.Errorf("channel runtime: Codex 官方账号不存在")
-			}
-			var option domain.CodexModelOption
-			for _, candidate := range account.AvailableModels {
-				if candidate.WireModel == wireModel {
-					option = candidate
-					break
+				model := domain.Model{
+					ID: domain.ClaudeNativeModelID(wireModel), DisplayName: wireModel,
+					ProviderID: domain.OfficialClaudeProviderID, Source: domain.ModelSourceClaudeNative,
+					Backend: "claude", WireModel: wireModel, WireAPI: "anthropic_messages",
 				}
+				return channelRuntimeChoice{
+					Model: model, ModelSource: domain.ModelSourceClaudeNative, WireModel: wireModel,
+					ReasoningEffort: effort, ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
+				}, nil
+			case domain.ModelSourceAgyNative:
+				model := domain.Model{
+					ID: modelID, DisplayName: "Antigravity CLI / " + wireModel,
+					ProviderID: domain.AgyNativeProviderID, Source: domain.ModelSourceAgyNative,
+					Backend: "agy", WireModel: wireModel, WireAPI: "acp", DefaultEnvGroupID: domain.AgyNativeEnvGroupID,
+				}
+				return channelRuntimeChoice{
+					Model: model, ModelSource: domain.ModelSourceAgyNative, WireModel: wireModel,
+					ReasoningEffort: effort, ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
+				}, nil
 			}
-			if option.WireModel == "" {
-				return channelRuntimeChoice{}, fmt.Errorf("channel runtime: 所选模型不在该 Codex 账号的可用模型列表中")
-			}
-			if effort == "" {
-				effort = option.DefaultEffort
-			}
-			contextWindow := option.MaxContextWindow
-			if contextWindow == 0 {
-				contextWindow = option.ContextWindow
-			}
-			model := domain.Model{
-				ID: domain.OfficialCodexModelID(account.ID, wireModel), DisplayName: option.DisplayName,
-				ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
-				CodexAccountID: account.ID, Backend: "codex", WireModel: wireModel, WireAPI: "responses",
-				ContextWindow: contextWindow, DefaultEffort: option.DefaultEffort,
-				Capabilities: map[string]any{"reasoning_efforts": option.ReasoningEfforts},
-			}
-			if model.DisplayName == "" {
-				model.DisplayName = wireModel
-			}
-			return channelRuntimeChoice{
-				Model: model, ModelSource: domain.ModelSourceOfficial, WireModel: wireModel,
-				CodexAccountID: account.ID, ReasoningEffort: effort,
-				ProxyEnabled: boolFieldDefault(runtimeConfig, "proxy_enabled", account.ProxyEnabled),
-			}, nil
-		case domain.ModelSourceClaudeNative:
-			if available, detail := s.cachedChannelClaudeNativeAvailable(ctx, executionWorkspaceID, nativeAuth); !available {
-				return channelRuntimeChoice{}, channelClaudeNativeUnavailableError(detail)
-			}
-			model := domain.Model{
-				ID: domain.ClaudeNativeModelID(wireModel), DisplayName: wireModel,
-				ProviderID: domain.OfficialClaudeProviderID, Source: domain.ModelSourceClaudeNative,
-				Backend: "claude", WireModel: wireModel, WireAPI: "anthropic_messages",
-			}
-			return channelRuntimeChoice{
-				Model: model, ModelSource: domain.ModelSourceClaudeNative, WireModel: wireModel,
-				ReasoningEffort: effort, ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
-			}, nil
-		case domain.ModelSourceAgyNative:
-			model := domain.Model{
-				ID: modelID, DisplayName: "Antigravity CLI / " + wireModel,
-				ProviderID: domain.AgyNativeProviderID, Source: domain.ModelSourceAgyNative,
-				Backend: "agy", WireModel: wireModel, WireAPI: "acp", DefaultEnvGroupID: domain.AgyNativeEnvGroupID,
-			}
-			return channelRuntimeChoice{
-				Model: model, ModelSource: domain.ModelSourceAgyNative, WireModel: wireModel,
-				ReasoningEffort: effort, ProxyEnabled: boolField(runtimeConfig, "proxy_enabled"),
-			}, nil
+			return channelRuntimeChoice{}, fmt.Errorf("channel runtime: model_source 必须是 provider、official、claude_native 或 agy_native")
+		}()
+		if choiceErr == nil {
+			return choice, nil
 		}
-		return channelRuntimeChoice{}, fmt.Errorf("channel runtime: model_source 必须是 provider、official、claude_native 或 agy_native")
+		// A primary that cannot authenticate or is rate-limited retries once
+		// through the configured chain. Structural errors keep their existing
+		// explicit failure so a bad save is not silently masked.
+		if channelSelectionFailoverEligible(choiceErr) {
+			if fallback, ok := s.resolveChannelFallbackRuntime(ctx, runtimeConfig, executionWorkspaceID, nativeAuth); ok {
+				return fallback, nil
+			}
+		}
+		return channelRuntimeChoice{}, choiceErr
 	}
 
 	// Fallback reuses the runtime of the owner's own Tasks. The order is

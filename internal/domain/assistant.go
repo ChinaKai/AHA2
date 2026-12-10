@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -27,6 +28,37 @@ func (mode *PetWakeMode) UnmarshalJSON(data []byte) error {
 	}
 	*mode = PetWakeMode(value)
 	return nil
+}
+
+// MaxFallbackModels bounds the ordered failover list a pet or channel may
+// configure. A Round tries the primary model plus at most this many fallbacks.
+const MaxFallbackModels = 3
+
+// FallbackModel is one ordered failover runtime selection. Its fields mirror the
+// model-selection fields used by pet settings and channel runtime_default, so a
+// stored entry can be resolved by the same runtime resolver as the primary.
+type FallbackModel struct {
+	ModelSource     string `json:"model_source"`
+	ModelID         string `json:"model_id,omitempty"`
+	WireModel       string `json:"wire_model,omitempty"`
+	CodexAccountID  string `json:"codex_account_id,omitempty"`
+	ClaudeAccountID string `json:"claude_account_id,omitempty"`
+	AgyAccountID    string `json:"agy_account_id,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+// Normalized returns the entry with trimmed fields. It never changes the
+// selection's meaning; it only removes transport whitespace so two equal
+// selections compare and deduplicate consistently.
+func (item FallbackModel) Normalized() FallbackModel {
+	item.ModelSource = strings.TrimSpace(strings.ToLower(item.ModelSource))
+	item.ModelID = strings.TrimSpace(item.ModelID)
+	item.WireModel = strings.TrimSpace(item.WireModel)
+	item.CodexAccountID = strings.TrimSpace(item.CodexAccountID)
+	item.ClaudeAccountID = strings.TrimSpace(item.ClaudeAccountID)
+	item.AgyAccountID = strings.TrimSpace(item.AgyAccountID)
+	item.ReasoningEffort = strings.TrimSpace(item.ReasoningEffort)
+	return item
 }
 
 // OwnerAssistant is the device-local assistant behind the Web pet. It is not a
@@ -73,6 +105,11 @@ type OwnerAssistant struct {
 	// claude_native pet runtime. Empty means the runtime Workspace's own
 	// Claude Code login. It is ignored for every other model source.
 	PetClaudeAccountID string `json:"pet_claude_account_id"`
+
+	// PetFallbackModels is the ordered auth/rate-limit failover chain for the
+	// pet runtime. It is stored for settings and read per Turn; it never
+	// rewrites the primary model.
+	PetFallbackModels []FallbackModel `json:"pet_fallback_models"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

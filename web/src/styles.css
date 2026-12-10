@@ -1522,6 +1522,11 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .channel-retired-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin: 12px 0; }
 .channel-retired-note { margin: 12px 0; color: var(--muted); font-size: 10px; line-height: 1.6; }
 .channel-runtime-editor { display: grid; gap: 10px; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 6px; }
+.model-fallback-block { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.model-fallback-head, .model-fallback-actions { display: flex; justify-content: space-between; gap: 8px; }
+.model-fallback-row { margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.model-fallback-actions { justify-content: flex-end; }
+.channel-runtime-help { color: var(--muted); font-size: 10px; }
 .channel-settings-dialog, .channel-conversations-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) - 24px)); }
 .channel-conversations-dialog .dialog-body { max-height: min(calc(72 * var(--layout-vh)),680px); overflow: auto; }
 .channel-settings-knowledge { display: grid; gap: 8px; padding-top: 4px; border-top: 1px solid var(--line); }

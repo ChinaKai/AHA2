@@ -1498,6 +1498,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
+	snapshot = s.refreshChannelTurnPrimary(ctx, task, &turn, allTurns, snapshot)
 	if snapshot.AccountMode != "" || snapshot.ClaudeAccountID != "" {
 		source := snapshot.ModelSource()
 		if err := validateRuntimeAccountSelection(source, snapshot.AccountMode, snapshot.CodexAccountID, snapshot.AgyAccountID, snapshot.ClaudeAccountID); err != nil {
@@ -2620,6 +2621,10 @@ func (s *Service) failTurn(ctx context.Context, turn *domain.Turn, task domain.T
 		s.interruptTurn(context.Background(), turn, task)
 		return
 	}
+	if s.failoverTurn(ctx, turn, task, cause) {
+		return
+	}
+	cause = s.failoverExhaustedError(ctx, *turn, task, cause)
 	ctx, cancel := terminalWriteContext()
 	defer cancel()
 	now := s.now().UTC()

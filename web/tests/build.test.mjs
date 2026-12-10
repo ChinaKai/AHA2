@@ -4145,7 +4145,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // Workspace detection and the shared agy Official picker (task-852) take
   // the measured bundle from 298,683 to 299,404 bytes. Keep the 256-byte rule.
   // Task search and localized UI updates (task-918) extend the shared shell.
-  const FIRST_SCREEN_GZIP_BUDGET = 301824;
+  // The pet/channel fallback-model editor (task-1072) adds one settings block
+  // to the shared assistant shell; the 256-byte rule gains four boundaries.
+  const FIRST_SCREEN_GZIP_BUDGET = 302848;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

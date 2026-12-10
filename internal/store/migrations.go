@@ -4461,6 +4461,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateLiveCollaborationResults(ctx); err != nil {
 		return fmt.Errorf("apply schema v185 live collaboration results: %w", err)
 	}
+	if err := s.migratePetFallbackModels(ctx); err != nil {
+		return fmt.Errorf("apply schema v186 pet fallback models: %w", err)
+	}
 	return nil
 }
 

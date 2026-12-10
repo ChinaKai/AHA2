@@ -1,6 +1,9 @@
 package backend
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -57,6 +60,57 @@ func TestProviderErrorTextRedactsCommonProviderKeyPrefixes(t *testing.T) {
 	}
 	if !strings.Contains(got, "[redacted]") {
 		t.Fatalf("redaction marker missing: %s", got)
+	}
+}
+
+func TestIsAuthOrRateLimitFailoverError(t *testing.T) {
+	t.Parallel()
+	included := []struct {
+		name string
+		err  error
+	}{
+		{"401", errors.New("API error: status code 401")},
+		{"403", errors.New("403 Forbidden")},
+		{"429", errors.New("429 Too Many Requests")},
+		{"rate limit", errors.New("rate_limit_exceeded")},
+		{"usage limit", errors.New("usage_limit_reached")},
+		{"quota", errors.New("insufficient_quota: quota exceeded")},
+		{"overloaded", errors.New("529 overloaded")},
+		{"invalid api key", errors.New("invalid_api_key")},
+		{"auth error", errors.New("authentication_error")},
+		{"not logged in", errors.New("not logged in; run claude login")},
+		{"workspace auth", ErrWorkspaceLoginUnavailable},
+		{"billing sentinel", fmt.Errorf("wrapped: %w", ErrClaudeBilling)},
+		{"billing text", errors.New("Claude 上游余额不足，请充值")},
+	}
+	for _, test := range included {
+		if !IsAuthOrRateLimitFailoverError(test.err) {
+			t.Errorf("%s: %v was not classified as failover", test.name, test.err)
+		}
+	}
+	excluded := []struct {
+		name string
+		err  error
+	}{
+		{"nil", nil},
+		{"canceled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+		{"wrapped canceled", fmt.Errorf("turn: %w", context.Canceled)},
+		{"context window", fmt.Errorf("provider: %w", ErrContextWindowExceeded)},
+		{"idle timeout", ErrBackendIdleTimeout},
+		{"tool error", errors.New("tool call failed: no such file")},
+		{"exit code", errors.New("backend exited with code 2")},
+	}
+	for _, test := range excluded {
+		if IsAuthOrRateLimitFailoverError(test.err) {
+			t.Errorf("%s: %v was classified as failover", test.name, test.err)
+		}
+	}
+	if got := FailoverReason(errors.New("429 Too Many Requests")); got != "限速或额度不足" {
+		t.Errorf("rate-limit reason=%q", got)
+	}
+	if got := FailoverReason(errors.New("invalid_api_key")); got != "认证失败" {
+		t.Errorf("auth reason=%q", got)
 	}
 }
 

@@ -49,21 +49,24 @@ type OwnerAssistantView struct {
 	// Unified pet model readback. The same source/model/account runs the Web
 	// assistant chat and the Pet Task; the settings page renders the read-only
 	// chat field and the source picker from these fields only.
-	PetModelID                string        `json:"pet_model_id,omitempty"`
-	PetModelSource            string        `json:"pet_model_source,omitempty"`
-	PetWireModel              string        `json:"pet_wire_model,omitempty"`
-	PetCodexAccountID         string        `json:"pet_codex_account_id,omitempty"`
-	PetClaudeAccountID        string        `json:"pet_claude_account_id,omitempty"`
-	PetModelName              string        `json:"pet_model_name,omitempty"`
-	PetAccountName            string        `json:"pet_account_name,omitempty"`
-	PetModelLabel             string        `json:"pet_model_label,omitempty"`
-	PetModelAvailable         bool          `json:"pet_model_available"`
-	PetModelUnavailableReason string        `json:"pet_model_unavailable_reason,omitempty"`
-	PetWorkspaceID            string        `json:"pet_workspace_id,omitempty"`
-	Tools                     []PetToolInfo `json:"tools"`
-	PetLastBrainAt            time.Time     `json:"pet_last_brain_at,omitempty"`
-	PetNextBrainAt            time.Time     `json:"pet_next_brain_at,omitempty"`
-	PetBrainRuns              int           `json:"pet_brain_runs"`
+	PetModelID                string `json:"pet_model_id,omitempty"`
+	PetModelSource            string `json:"pet_model_source,omitempty"`
+	PetWireModel              string `json:"pet_wire_model,omitempty"`
+	PetCodexAccountID         string `json:"pet_codex_account_id,omitempty"`
+	PetClaudeAccountID        string `json:"pet_claude_account_id,omitempty"`
+	PetModelName              string `json:"pet_model_name,omitempty"`
+	PetAccountName            string `json:"pet_account_name,omitempty"`
+	PetModelLabel             string `json:"pet_model_label,omitempty"`
+	PetModelAvailable         bool   `json:"pet_model_available"`
+	PetModelUnavailableReason string `json:"pet_model_unavailable_reason,omitempty"`
+	PetWorkspaceID            string `json:"pet_workspace_id,omitempty"`
+	// PetFallbackModels mirrors the assistant field for clients that read the
+	// flat settings view rather than the nested assistant object.
+	PetFallbackModels []domain.FallbackModel `json:"pet_fallback_models"`
+	Tools             []PetToolInfo          `json:"tools"`
+	PetLastBrainAt    time.Time              `json:"pet_last_brain_at,omitempty"`
+	PetNextBrainAt    time.Time              `json:"pet_next_brain_at,omitempty"`
+	PetBrainRuns      int                    `json:"pet_brain_runs"`
 }
 
 type AssistantToolEvent struct {
@@ -192,6 +195,7 @@ func (s *Service) normalizeAssistantUnifiedModel(ctx context.Context, assistant 
 // read-only chat field and the source picker can never disagree.
 func (s *Service) fillAssistantModelReadback(ctx context.Context, view *OwnerAssistantView) {
 	view.PetWorkspaceID = view.Assistant.PetWorkspaceID
+	view.PetFallbackModels = view.Assistant.PetFallbackModels
 	modelID := unifiedAssistantModelID(view.Assistant)
 	view.PetModelID = modelID
 	if modelID == "" {

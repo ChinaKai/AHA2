@@ -673,16 +673,19 @@ type PetSettingsInput struct {
 	// claude_native pet runtime; "" selects the runtime Workspace's Claude
 	// Code login. nil keeps the stored choice, so older clients that never
 	// send the field cannot drop an account they do not know about.
-	PetClaudeAccountID *string            `json:"pet_claude_account_id"`
-	Actions            []string           `json:"actions"`
-	Identity           string             `json:"identity"`
-	Principles         string             `json:"principles"`
-	IdleMinutes        int                `json:"idle_minutes"`
-	WakeMode           domain.PetWakeMode `json:"pet_wake_mode"`
-	QuietEnabled       *bool              `json:"quiet_enabled"`
-	QuietStart         int                `json:"quiet_start"`
-	QuietEnd           int                `json:"quiet_end"`
-	HourlyLimit        int                `json:"hourly_limit"`
+	PetClaudeAccountID *string `json:"pet_claude_account_id"`
+	// PetFallbackModels is the ordered auth/rate-limit failover chain. nil keeps
+	// the stored list (older clients never send it); an empty list clears it.
+	PetFallbackModels *[]domain.FallbackModel `json:"pet_fallback_models"`
+	Actions           []string                `json:"actions"`
+	Identity          string                  `json:"identity"`
+	Principles        string                  `json:"principles"`
+	IdleMinutes       int                     `json:"idle_minutes"`
+	WakeMode          domain.PetWakeMode      `json:"pet_wake_mode"`
+	QuietEnabled      *bool                   `json:"quiet_enabled"`
+	QuietStart        int                     `json:"quiet_start"`
+	QuietEnd          int                     `json:"quiet_end"`
+	HourlyLimit       int                     `json:"hourly_limit"`
 	// FreeDailyTurns is the pet's daily free-time allowance in Turns; nil keeps
 	// the stored value, 0 turns free time off.
 	FreeDailyTurns *int `json:"free_daily_turns"`
@@ -797,6 +800,13 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 		return OwnerAssistantView{}, fmt.Errorf("宠物模型不可用：%w", err)
 	}
 	assistant.PetClaudeAccountID = claudeAccountID
+	if input.PetFallbackModels != nil {
+		fallbacks, fallbackErr := s.normalizePetFallbackModelsInput(ctx, assistant.PetFallbackModels, *input.PetFallbackModels, workspaceID)
+		if fallbackErr != nil {
+			return OwnerAssistantView{}, fallbackErr
+		}
+		assistant.PetFallbackModels = fallbacks
+	}
 	allowed := map[string]bool{"walk": true, "jump": true, "happy": true, "angry": true}
 	actions := []string{}
 	seen := map[string]bool{}
@@ -902,6 +912,11 @@ func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsI
 	}
 	if input.AllowDelegateAnswers != nil {
 		if err := s.store.UpdateOwnerPetDelegateAnswers(ctx, assistant.ID, *input.AllowDelegateAnswers, assistant.UpdatedAt); err != nil {
+			return OwnerAssistantView{}, err
+		}
+	}
+	if input.PetFallbackModels != nil {
+		if err := s.store.UpdateOwnerPetFallbackModels(ctx, assistant.ID, assistant.PetFallbackModels, assistant.UpdatedAt); err != nil {
 			return OwnerAssistantView{}, err
 		}
 	}
