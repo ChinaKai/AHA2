@@ -1594,3 +1594,234 @@ func TestBuildRecentContextHonorsTemplateOverride(t *testing.T) {
 	}
 	t.Fatalf("recent-context was not assembled under a template override: %#v", result.ContextManifest)
 }
+
+func TestRecentContextSameRoundFollowUp(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 17, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	var items []domain.ConversationItem
+	for index := 0; index < 6; index++ {
+		round := fmt.Sprintf("round-old-%d", index)
+		at := base.Add(time.Duration(index) * time.Minute)
+		items = append(items,
+			domain.ConversationItem{
+				ID: fmt.Sprintf("old-user-%d", index), Category: "chat", Kind: "user_message", RouteKind: "owner_message",
+				FromAgentID: "owner", Summary: fmt.Sprintf("old-%d", index), RoundID: round, CreatedAt: at,
+			},
+			domain.ConversationItem{
+				ID: fmt.Sprintf("old-reply-%d", index), Category: "chat", Kind: "agent_message", RouteKind: "turn_result",
+				AgentID: "main", FromAgentID: "main", Summary: fmt.Sprintf("old-reply-%d", index), RoundID: round, CreatedAt: at.Add(30 * time.Second),
+			},
+		)
+	}
+	const round = "round-follow-up"
+	failed := domain.Turn{ID: "turn-failed", RoundID: round, Sequence: 6, Status: domain.TurnFailed, Error: "You've hit your usage limit."}
+	current := domain.Turn{ID: "turn-current", RoundID: round, Sequence: 7, Status: domain.TurnPreparing}
+	at := base.Add(6 * time.Minute)
+	items = append(items,
+		domain.ConversationItem{
+			ID: "same-round-user", Sequence: 100, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
+			FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: at,
+		},
+		domain.ConversationItem{
+			ID: "same-round-user", Sequence: 100, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
+			FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: at,
+		},
+		domain.ConversationItem{
+			ID: "same-round-current", Sequence: 101, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
+			FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, TurnID: current.ID, CreatedAt: at.Add(10 * time.Second),
+		},
+		domain.ConversationItem{
+			ID: "same-round-current", Sequence: 101, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
+			FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, TurnID: current.ID, CreatedAt: at.Add(10 * time.Second),
+		},
+	)
+	recent := recentContextExchanges(items, []domain.Turn{failed, current}, current.ID, current.RoundID)
+	if len(recent) != 6 {
+		t.Fatalf("expected six exchanges, got %d: %#v", len(recent), recent)
+	}
+	last := recent[len(recent)-1]
+	if !last.Incomplete || last.Status != string(domain.TurnFailed) || !strings.Contains(last.Error, "usage limit") {
+		t.Fatalf("same-round failed turn was not marked incomplete: %#v", last)
+	}
+	if recent[0].Users[0].Summary != "old-1" {
+		t.Fatalf("oldest successful round was not trimmed: %#v", recent[0])
+	}
+	seenA, seenB := 0, 0
+	for _, exchange := range recent {
+		for _, user := range exchange.Users {
+			switch user.Summary {
+			case "A-SAME-ROUND-INSTRUCTION":
+				seenA++
+			case "B-CURRENT-INBOX":
+				seenB++
+			}
+		}
+	}
+	if seenA != 1 || seenB != 0 {
+		t.Fatalf("same-round dedup/exclusion failed: A=%d B=%d", seenA, seenB)
+	}
+}
+
+func TestRecentContextSameRoundInterruptedTurn(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 17, 10, 0, 0, time.FixedZone("CST", 8*3600))
+	const round = "round-interrupted"
+	failed := domain.Turn{ID: "turn-interrupted", RoundID: round, Sequence: 1, Status: domain.TurnInterrupted}
+	current := domain.Turn{ID: "turn-current", RoundID: round, Sequence: 2, Status: domain.TurnPreparing}
+	items := []domain.ConversationItem{
+		{ID: "user-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "interrupted instruction", RoundID: round, TurnID: failed.ID, CreatedAt: base},
+		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(time.Minute)},
+	}
+	recent := recentContextExchanges(items, []domain.Turn{failed, current}, current.ID, current.RoundID)
+	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnInterrupted) || recent[0].Error != "" {
+		t.Fatalf("recent=%#v", recent)
+	}
+	if recent[0].Users[0].Summary != "interrupted instruction" {
+		t.Fatalf("interrupted user message was lost: %#v", recent[0].Users)
+	}
+}
+
+func TestRecentContextSameRoundFallbackSuccess(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 17, 20, 0, 0, time.FixedZone("CST", 8*3600))
+	const round = "round-fallback"
+	failed := domain.Turn{ID: "turn-failed", RoundID: round, Sequence: 1, Status: domain.TurnFailed, Error: "first backend failed"}
+	fallback := domain.Turn{ID: "turn-fallback", RoundID: round, Sequence: 2, Status: domain.TurnSucceeded, Result: "ok"}
+	current := domain.Turn{ID: "turn-current", RoundID: round, Sequence: 3, Status: domain.TurnPreparing}
+	items := []domain.ConversationItem{
+		{ID: "user-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "work to do", RoundID: round, TurnID: failed.ID, CreatedAt: base},
+		{ID: "reply-fallback", Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main", Summary: "fallback reply", RoundID: round, TurnID: fallback.ID, CreatedAt: base.Add(time.Minute)},
+		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(2 * time.Minute)},
+	}
+	recent := recentContextExchanges(items, []domain.Turn{failed, fallback, current}, current.ID, current.RoundID)
+	if len(recent) != 1 || recent[0].Incomplete || recent[0].Reply != "fallback reply" {
+		t.Fatalf("fallback success was not rendered as a completed round: %#v", recent)
+	}
+	if len(recent[0].Users) != 1 || recent[0].Users[0].Summary != "work to do" {
+		t.Fatalf("fallback round users=%#v", recent[0].Users)
+	}
+}
+
+func TestRecentContextEmptyRoundIDAbnormalUnchanged(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 17, 30, 0, 0, time.FixedZone("CST", 8*3600))
+	items := []domain.ConversationItem{
+		{ID: "user-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "no round instruction", TurnID: "turn-failed", CreatedAt: base},
+	}
+	turns := []domain.Turn{
+		{ID: "turn-failed", Status: domain.TurnFailed, Error: "quota"},
+		{ID: "turn-current", RoundID: "round-current", Sequence: 2, Status: domain.TurnPreparing},
+	}
+	recent := recentContextExchanges(items, turns, "turn-current", "round-current")
+	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnFailed) {
+		t.Fatalf("empty RoundID abnormal grouping regressed: %#v", recent)
+	}
+}
+
+func TestRecentContextDeduplicatesRequeuedItems(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 17, 40, 0, 0, time.FixedZone("CST", 8*3600))
+	const round = "round-done"
+	items := []domain.ConversationItem{
+		{ID: "dup-reply", Sequence: 2, Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main", Summary: "reply once", RoundID: round, CreatedAt: base.Add(time.Minute)},
+		{ID: "dup-user", Sequence: 1, Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "only once", RoundID: round, CreatedAt: base},
+		{ID: "dup-user", Sequence: 1, Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "only once", RoundID: round, CreatedAt: base},
+		// A replay can also come back under a fresh ID while keeping its
+		// sequence; either stable identity must collapse it.
+		{ID: "dup-user-replayed", Sequence: 1, Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "only once", RoundID: round, CreatedAt: base},
+		{ID: "dup-reply", Sequence: 2, Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main", Summary: "reply once", RoundID: round, CreatedAt: base.Add(time.Minute)},
+	}
+	recent := recentContextExchanges(items, nil, "", "")
+	if len(recent) != 1 || len(recent[0].Users) != 1 || recent[0].Reply != "reply once" {
+		t.Fatalf("requeued items were not deduplicated: %#v", recent)
+	}
+}
+
+func TestRecentContextSameRoundAggregatesAbnormalTurns(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 10, 17, 50, 0, 0, time.FixedZone("CST", 8*3600))
+	const round = "round-multi"
+	interrupted := domain.Turn{ID: "turn-interrupted", RoundID: round, Sequence: 1, Status: domain.TurnInterrupted, Error: "service restarted"}
+	failed := domain.Turn{ID: "turn-failed", RoundID: round, Sequence: 2, Status: domain.TurnFailed, Error: "usage limit"}
+	current := domain.Turn{ID: "turn-current", RoundID: round, Sequence: 3, Status: domain.TurnPreparing}
+	items := []domain.ConversationItem{
+		{ID: "user-a1", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "first instruction", RoundID: round, TurnID: interrupted.ID, CreatedAt: base},
+		{ID: "user-a2", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "second instruction", RoundID: round, TurnID: failed.ID, CreatedAt: base.Add(10 * time.Second)},
+		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(20 * time.Second)},
+	}
+	recent := recentContextExchanges(items, []domain.Turn{interrupted, failed, current}, current.ID, current.RoundID)
+	if len(recent) != 1 || len(recent[0].Users) != 2 {
+		t.Fatalf("abnormal turns did not aggregate: %#v", recent)
+	}
+	if !recent[0].Incomplete || recent[0].Status != string(domain.TurnFailed) || !strings.Contains(recent[0].Error, "usage limit") {
+		t.Fatalf("failed turn did not dominate: %#v", recent[0])
+	}
+}
+
+func TestBuildRecentContextSameRoundFollowUp(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	engine := NewEngine(database)
+	base := time.Date(2026, 12, 10, 18, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	const round = "round-same"
+	failed := domain.Turn{
+		ID: "turn-failed", AgentID: "main", Sequence: 1, Status: domain.TurnFailed,
+		RoundID: round, InputMessageID: "message-a", Error: "You've hit your usage limit.",
+	}
+	current := domain.Turn{
+		ID: "turn-current", AgentID: "main", Sequence: 2, Status: domain.TurnPreparing,
+		RoundID: round, InputMessageID: "message-b",
+	}
+	input := BuildInput{
+		Project:   domain.Project{Name: "Project"},
+		Workspace: domain.Workspace{Name: "Workspace", RootPath: t.TempDir(), Transport: "native"},
+		Task: domain.Task{
+			ID: "task-same-round", Code: "task-1066", Title: "Same round follow-up", CurrentGoal: "continue",
+			CollaborationMode: "single", MaxAgents: 1,
+		},
+		Agent:                domain.TaskAgent{AgentID: "main", Role: "main"},
+		Snapshot:             domain.RuntimeConfigSnapshot{Backend: "codex"},
+		UserMessage:          "current inbox",
+		AgentAPIURL:          "http://127.0.0.1:8766",
+		CurrentTurnID:        current.ID,
+		CurrentRoundID:       current.RoundID,
+		Language:             domain.LanguageSimplified,
+		IncludeRecentContext: true,
+		Conversation: []domain.ConversationItem{
+			{ID: "same-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: base},
+			{ID: "same-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: base},
+			{ID: "same-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(time.Minute)},
+		},
+		Turns: []domain.Turn{failed, current},
+	}
+	result, err := engine.Build(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recent *ContextResource
+	for index := range result.ContextManifest {
+		if result.ContextManifest[index].ID == "recent-context" {
+			recent = &result.ContextManifest[index]
+			break
+		}
+	}
+	if recent == nil {
+		t.Fatalf("same-round recent-context.md was not assembled: %#v", result.ContextManifest)
+	}
+	for _, expected := range []string{"A-SAME-ROUND-INSTRUCTION", "本轮未完成（failed）", "usage limit"} {
+		if !strings.Contains(recent.Content, expected) {
+			t.Fatalf("same-round recent-context missing %q:\n%s", expected, recent.Content)
+		}
+	}
+	if strings.Contains(recent.Content, "B-CURRENT-INBOX") {
+		t.Fatalf("current inbox message was duplicated into recent-context:\n%s", recent.Content)
+	}
+	if strings.Count(recent.Content, "A-SAME-ROUND-INSTRUCTION") != 1 {
+		t.Fatalf("same-round user message appeared more than once:\n%s", recent.Content)
+	}
+}

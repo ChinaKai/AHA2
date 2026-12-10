@@ -139,9 +139,9 @@ type recentContextExchange struct {
 	Reply  string
 	Time   string
 	// Incomplete marks a round whose user messages exist but whose Main reply
-	// never arrived because every Turn for the round ended in a terminal
-	// failure. Status is "failed" or "interrupted"; Error is the failed Turn's
-	// error text, normalized for a single prompt line.
+	// never arrived because a Turn for the round ended in a terminal failure.
+	// Status is "failed" or "interrupted"; Error is the failed Turn's error
+	// text, normalized for a single prompt line.
 	Incomplete bool
 	Status     string
 	Error      string
@@ -2138,11 +2138,73 @@ type recentContextExchangeCandidate struct {
 
 func recentContextExchanges(items []domain.ConversationItem, turns []domain.Turn, currentTurnID, currentRoundID string) []recentContextExchange {
 	abnormalRounds := recentContextAbnormalRounds(turns)
+	// The current Round is normally excluded so its messages do not duplicate
+	// the Current Inbox Batch. One case must stay visible: a previous Turn in
+	// the same Round already failed, and the Owner appended the current input
+	// while that Turn was still pending. Keep only user messages from those
+	// earlier abnormal Turns, plus earlier Main replies so a successful
+	// fallback still renders as a completed exchange.
+	priorTurns := map[string]bool{}
+	priorAbnormalTurns := map[string]bool{}
+	currentSequence := 0
+	for _, turn := range turns {
+		if turn.ID == currentTurnID {
+			currentSequence = turn.Sequence
+			break
+		}
+	}
+	if currentRoundID != "" {
+		for _, turn := range turns {
+			if turn.ID == "" || turn.ID == currentTurnID || turn.RoundID != currentRoundID {
+				continue
+			}
+			if currentSequence > 0 && turn.Sequence >= currentSequence {
+				continue
+			}
+			priorTurns[turn.ID] = true
+			if turn.Status == domain.TurnFailed || turn.Status == domain.TurnInterrupted {
+				priorAbnormalTurns[turn.ID] = true
+			}
+		}
+		// Only the earlier Turns may speak for the current Round. A failed
+		// Turn at or after the current one must not mark it incomplete.
+		priorAbnormal := make([]domain.Turn, 0, len(priorAbnormalTurns))
+		for _, turn := range turns {
+			if priorAbnormalTurns[turn.ID] {
+				priorAbnormal = append(priorAbnormal, turn)
+			}
+		}
+		if info, ok := recentContextAbnormalRounds(priorAbnormal)[currentRoundID]; ok {
+			abnormalRounds[currentRoundID] = info
+		} else {
+			delete(abnormalRounds, currentRoundID)
+		}
+	}
 	exchanges := map[string]*recentContextExchangeCandidate{}
+	seenItems := map[string]bool{}
 	var order []string
 	for _, item := range items {
-		if (currentTurnID != "" && item.TurnID == currentTurnID) || (currentRoundID != "" && item.RoundID == currentRoundID) || item.Category != "chat" {
+		if item.Category != "chat" {
 			continue
+		}
+		if currentTurnID != "" && item.TurnID == currentTurnID {
+			continue
+		}
+		if currentRoundID != "" && item.RoundID == currentRoundID {
+			// Attribute by TurnID; an unattributed item could be the live
+			// claim that already appears in the Current Inbox Batch.
+			switch item.Kind {
+			case "user_message":
+				if !priorAbnormalTurns[item.TurnID] {
+					continue
+				}
+			case "agent_message":
+				if !priorTurns[item.TurnID] {
+					continue
+				}
+			default:
+				continue
+			}
 		}
 		summary := strings.TrimSpace(item.Summary)
 		if summary == "" {
@@ -2154,6 +2216,23 @@ func recentContextExchanges(items []domain.ConversationItem, turns []domain.Turn
 		}
 		if key == "" {
 			continue
+		}
+		// A live claim can re-enter the conversation page after a requeue or
+		// be reordered by sequence. Deduplicate on the stable item identity so
+		// one message never renders twice.
+		identities := recentContextItemIdentities(item)
+		duplicate := false
+		for _, identity := range identities {
+			if seenItems[identity] {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		for _, identity := range identities {
+			seenItems[identity] = true
 		}
 		current, ok := exchanges[key]
 		if !ok {
@@ -2260,6 +2339,21 @@ func recentContextExchangeTime(item *recentContextExchangeCandidate) time.Time {
 		return item.replyTime
 	}
 	return item.lastUserTime
+}
+
+// recentContextItemIdentities returns the stable identities used to collapse a
+// conversation item that the live claim requeued or reordered. ID and sequence
+// are both stable, so a replayed row is caught even if only one of them
+// survives the requeue; items without either are never deduplicated.
+func recentContextItemIdentities(item domain.ConversationItem) []string {
+	identities := make([]string, 0, 2)
+	if id := strings.TrimSpace(item.ID); id != "" {
+		identities = append(identities, "id:"+id)
+	}
+	if item.Sequence != 0 {
+		identities = append(identities, fmt.Sprintf("seq:%d", item.Sequence))
+	}
+	return identities
 }
 
 // recentContextErrorText folds a Turn error into one prompt line and caps it so
