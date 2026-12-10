@@ -95,6 +95,39 @@ func (fixture channelAgyFixture) instance(config map[string]any) domain.ChannelI
 	}
 }
 
+// newInstance creates the owner/plugin/instance the channel settings save path
+// needs, with an agy-capable host Workspace.
+func (fixture channelAgyFixture) newInstance(t *testing.T) (domain.Owner, domain.ChannelInstance) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	owner := domain.Owner{ID: "owner-channel-agy", Username: "owner", PasswordHash: "fixture", CreatedAt: now}
+	if err := fixture.database.CreateOwner(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	plugin := domain.ChannelPlugin{
+		ID: "feishu", ProviderKey: "feishu", DisplayName: "Fixture", ManifestVersion: 1, PackageVersion: "1",
+		ProtocolMin: 1, ProtocolMax: 1, ExecutablePath: "test", ExecutableSHA256: "test",
+		InstallState: "installed", Enabled: true, Revision: 1, DiscoveredAt: now, UpdatedAt: now,
+	}
+	if err := fixture.database.UpsertChannelPlugin(ctx, plugin); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := fixture.service.CreateInstance(ctx, owner.ID, plugin.ID, "Agy", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := fixture.database.Workspace(ctx, instance.HostWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.Capabilities["agy"] = map[string]any{"status": "ready", "model_ids": []string{"channel-agy-model", "channel-agy-alt"}}
+	if err := fixture.database.UpdateWorkspaceDetection(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	return owner, instance
+}
+
 func TestChannelRuntimeConfigSavesAgyAccountPrimaryAndFallback(t *testing.T) {
 	ctx := context.Background()
 	fixture := newChannelAgyFixture(t)
@@ -129,31 +162,7 @@ func TestChannelRuntimeConfigSavesAgyAccountPrimaryAndFallback(t *testing.T) {
 func TestChannelInstanceSaveReadsBackAgyAccounts(t *testing.T) {
 	ctx := context.Background()
 	fixture := newChannelAgyFixture(t)
-	now := time.Now().UTC()
-	owner := domain.Owner{ID: "owner-channel-agy", Username: "owner", PasswordHash: "fixture", CreatedAt: now}
-	if err := fixture.database.CreateOwner(ctx, owner); err != nil {
-		t.Fatal(err)
-	}
-	plugin := domain.ChannelPlugin{
-		ID: "feishu", ProviderKey: "feishu", DisplayName: "Fixture", ManifestVersion: 1, PackageVersion: "1",
-		ProtocolMin: 1, ProtocolMax: 1, ExecutablePath: "test", ExecutableSHA256: "test",
-		InstallState: "installed", Enabled: true, Revision: 1, DiscoveredAt: now, UpdatedAt: now,
-	}
-	if err := fixture.database.UpsertChannelPlugin(ctx, plugin); err != nil {
-		t.Fatal(err)
-	}
-	instance, err := fixture.service.CreateInstance(ctx, owner.ID, plugin.ID, "Agy", "fixture")
-	if err != nil {
-		t.Fatal(err)
-	}
-	host, err := fixture.database.Workspace(ctx, instance.HostWorkspaceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host.Capabilities["agy"] = map[string]any{"status": "ready", "model_ids": []string{"channel-agy-model", "channel-agy-alt"}}
-	if err := fixture.database.UpdateWorkspaceDetection(ctx, host); err != nil {
-		t.Fatal(err)
-	}
+	owner, instance := fixture.newInstance(t)
 	if _, err := fixture.service.UpdateInstance(ctx, owner.ID, instance.ID, "", map[string]any{
 		"runtime_default": map[string]any{
 			"model_source": "agy_native", "wire_model": "channel-agy-model", "agy_account_id": fixture.first.ID,
@@ -180,6 +189,73 @@ func TestChannelInstanceSaveReadsBackAgyAccounts(t *testing.T) {
 	choice, err := fixture.service.resolveChannelRuntime(ctx, stored)
 	if err != nil || choice.AgyAccountID != fixture.first.ID || choice.AccountMode != domain.AccountModeManaged {
 		t.Fatalf("resolved runtime=%#v err=%v", choice, err)
+	}
+}
+
+// task-1075 M1: switching a channel primary from a managed agy account back
+// to the Workspace login with the same wire model must persist the empty
+// account. An older client that omits the field entirely keeps the stored one.
+func TestChannelInstanceSaveClearsAgyAccountToWorkspaceLogin(t *testing.T) {
+	ctx := context.Background()
+	fixture := newChannelAgyFixture(t)
+	owner, instance := fixture.newInstance(t)
+	save := func(accountID any, revision int, includeAccount bool) domain.ChannelInstance {
+		t.Helper()
+		runtimeConfig := map[string]any{"model_source": "agy_native", "wire_model": "channel-agy-model"}
+		if includeAccount {
+			runtimeConfig["agy_account_id"] = accountID
+		}
+		updated, err := fixture.service.UpdateInstance(ctx, owner.ID, instance.ID, "", map[string]any{"runtime_default": runtimeConfig}, revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return updated
+	}
+
+	// First save selects the managed account.
+	updated := save(fixture.first.ID, instance.Revision, true)
+	stored, err := fixture.database.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeConfig, _ := mapField(stored.Config, "runtime_default")
+	if stringField(runtimeConfig, "agy_account_id") != fixture.first.ID {
+		t.Fatalf("first save account=%#v", runtimeConfig)
+	}
+	choice, err := fixture.service.resolveChannelRuntime(ctx, stored)
+	if err != nil || choice.AgyAccountID != fixture.first.ID || choice.AccountMode != domain.AccountModeManaged {
+		t.Fatalf("managed runtime=%#v err=%v", choice, err)
+	}
+
+	// Explicit "" is a real change back to the Workspace login.
+	updated = save("", updated.Revision, true)
+	stored, err = fixture.database.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeConfig, _ = mapField(stored.Config, "runtime_default")
+	if stringField(runtimeConfig, "agy_account_id") != "" {
+		t.Fatalf("cleared account was written back: %#v", runtimeConfig)
+	}
+	choice, err = fixture.service.resolveChannelRuntime(ctx, stored)
+	if err != nil || choice.AgyAccountID != "" || choice.AccountMode != domain.AccountModeWorkspace {
+		t.Fatalf("workspace-login runtime=%#v err=%v", choice, err)
+	}
+
+	// An older client omitting the key keeps the stored account.
+	updated = save(fixture.first.ID, updated.Revision, true)
+	updated = save(nil, updated.Revision, false)
+	stored, err = fixture.database.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeConfig, _ = mapField(stored.Config, "runtime_default")
+	if stringField(runtimeConfig, "agy_account_id") != fixture.first.ID {
+		t.Fatalf("omitted key dropped the stored account: %#v", runtimeConfig)
+	}
+	choice, err = fixture.service.resolveChannelRuntime(ctx, stored)
+	if err != nil || choice.AgyAccountID != fixture.first.ID || choice.AccountMode != domain.AccountModeManaged {
+		t.Fatalf("omitted-key runtime=%#v err=%v", choice, err)
 	}
 }
 

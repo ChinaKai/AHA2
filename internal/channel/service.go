@@ -750,6 +750,9 @@ func mergeUnchangedChannelRuntime(incoming, stored map[string]any) map[string]an
 // incoming model_id keeps the stored one there. A provider model id is literal:
 // empty means the explicit "automatic" choice and must be compared, never
 // inherited. Other empty identity fields keep inheriting the stored value.
+// agy_account_id is different: a missing key means an older client that does
+// not know the field (keep the stored account), while an explicitly submitted
+// "" is the Workspace login and must be treated as a change.
 func sameChannelRuntimeSelection(incoming, stored map[string]any) bool {
 	if boolField(incoming, "inherit") != boolField(stored, "inherit") {
 		return false
@@ -787,10 +790,19 @@ func sameChannelRuntimeSelection(incoming, stored map[string]any) bool {
 	if !compare("model_id", effectiveSource != domain.ModelSourceProvider) {
 		return false
 	}
-	for _, key := range []string{"wire_model", "codex_account_id", "agy_account_id"} {
+	for _, key := range []string{"wire_model", "codex_account_id"} {
 		if !compare(key, true) {
 			return false
 		}
+	}
+	if _, present := incoming["agy_account_id"]; present {
+		if strings.TrimSpace(stringField(incoming, "agy_account_id")) != strings.TrimSpace(stringField(stored, "agy_account_id")) {
+			return false
+		}
+	} else if effectiveSource != domain.ModelSourceAgyNative && strings.TrimSpace(stringField(stored, "agy_account_id")) != "" {
+		// A non-agy selection has no account to inherit; a stale stored value
+		// must be normalized away instead of copied back by the merge.
+		return false
 	}
 	if !sameChannelFallbackModels(incoming, stored) {
 		return false
