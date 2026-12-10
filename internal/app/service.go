@@ -1707,6 +1707,15 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			promptConversation = recentConversation.Items
 		}
 	}
+	var recentContextClaims []prompt.RecentContextClaim
+	if includeRecentContext {
+		claims, claimErr := s.recentContextClaims(ctx, turn, allTurns)
+		if claimErr != nil {
+			s.failTurn(ctx, &turn, task, fmt.Errorf("resolve recent-context claims: %w", claimErr))
+			return
+		}
+		recentContextClaims = claims
+	}
 	hardwareGroups, _ := s.store.HardwareGroups(ctx, task.ID)
 	mailAccounts, mailTemplates, mailDefaultTemplates := s.MailTaskResources(ctx, task)
 	attachmentItems := []domain.Attachment{}
@@ -1785,7 +1794,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		Project: project, Workspace: workspace, Task: task, Agent: agent, Snapshot: snapshot,
 		GlobalKnowledge: globalKB, ProjectKnowledge: projectKB, StaleKnowledge: staleKB, KnowledgeGuide: knowledgeGuide, Skills: skills,
 		ProductLine: productLine, KnowledgeEnabled: kbEnabled,
-		Conversation: promptConversation, Turns: allTurns, Hardware: hardwareGroups,
+		Conversation: promptConversation, Turns: allTurns, Hardware: hardwareGroups, RecentContextClaims: recentContextClaims,
 		MailAccounts: mailAccounts, MailTemplates: mailTemplates, MailDefaultTemplates: mailDefaultTemplates,
 		Attachments: attachments, UserMessage: userMessage,
 		RecoveryConversation: conversation.Items,
@@ -3085,6 +3094,57 @@ func recoveryContextNeeds(current domain.Turn, turns []domain.Turn, hasReusableS
 
 func includeRecentContextForTurn(agentID string, recovery bool) bool {
 	return agentID == "main" || recovery
+}
+
+// recentContextClaims resolves the inbox batches of earlier failed or
+// interrupted Turns in the current Round to the user conversation items they
+// actually claimed. ConversationItem.TurnID is empty for owner and channel
+// user messages, so the prompt must not infer this attribution from the items.
+func (s *Service) recentContextClaims(ctx context.Context, current domain.Turn, turns []domain.Turn) ([]prompt.RecentContextClaim, error) {
+	if current.RoundID == "" {
+		return nil, nil
+	}
+	type selectedTurn struct {
+		id      string
+		batchID string
+	}
+	var selected []selectedTurn
+	var batchIDs []string
+	seenBatch := map[string]bool{}
+	for _, candidate := range turns {
+		if candidate.ID == "" || candidate.ID == current.ID || candidate.RoundID != current.RoundID {
+			continue
+		}
+		if candidate.Status != domain.TurnFailed && candidate.Status != domain.TurnInterrupted {
+			continue
+		}
+		if current.Sequence > 0 && candidate.Sequence >= current.Sequence {
+			continue
+		}
+		batchID := strings.TrimSpace(candidate.InboxBatchID)
+		if batchID == "" || seenBatch[batchID] {
+			continue
+		}
+		seenBatch[batchID] = true
+		batchIDs = append(batchIDs, batchID)
+		selected = append(selected, selectedTurn{id: candidate.ID, batchID: batchID})
+	}
+	if len(batchIDs) == 0 {
+		return nil, nil
+	}
+	itemsByBatch, err := s.store.ClaimedUserConversationItemIDs(ctx, current.TaskID, batchIDs)
+	if err != nil {
+		return nil, err
+	}
+	claims := make([]prompt.RecentContextClaim, 0, len(selected))
+	for _, item := range selected {
+		itemIDs := itemsByBatch[item.batchID]
+		if len(itemIDs) == 0 {
+			continue
+		}
+		claims = append(claims, prompt.RecentContextClaim{TurnID: item.id, ItemIDs: itemIDs})
+	}
+	return claims, nil
 }
 
 func (s *Service) spawnAgentTurns(

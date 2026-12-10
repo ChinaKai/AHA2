@@ -51,13 +51,18 @@ type BuildInput struct {
 	StaleKnowledge   []domain.KnowledgeEntry
 	// KnowledgeGuide is the slim vault guide injected ahead of the knowledge
 	// tree. It explains boundaries and the Agent API in every Turn.
-	KnowledgeGuide         string
-	Skills                 []domain.Skill
-	ProductLine            domain.ProductLine
-	KnowledgeEnabled       bool
-	Conversation           []domain.ConversationItem
-	RecoveryConversation   []domain.ConversationItem
-	Turns                  []domain.Turn
+	KnowledgeGuide       string
+	Skills               []domain.Skill
+	ProductLine          domain.ProductLine
+	KnowledgeEnabled     bool
+	Conversation         []domain.ConversationItem
+	RecoveryConversation []domain.ConversationItem
+	Turns                []domain.Turn
+	// RecentContextClaims links earlier failed/interrupted Turns in the current
+	// Round to the user conversation items their inbox batches claimed.
+	// ConversationItem.TurnID stays empty for owner and channel user messages,
+	// so the prompt cannot derive this attribution from the items themselves.
+	RecentContextClaims    []RecentContextClaim
 	Hardware               []domain.HardwareGroup
 	MailAccounts           []domain.MailAccount
 	MailTemplates          []domain.MailTemplate
@@ -82,6 +87,14 @@ type BuildInput struct {
 	// printed after the Task section so the Agent starts from where the work
 	// stands instead of reconstructing it from the conversation.
 	Memory domain.TaskMemory
+}
+
+// RecentContextClaim is one failed or interrupted Turn's claimed user
+// conversation items. The app resolves it from the Turn's inbox batch; the
+// items themselves do not carry the Turn ID in production.
+type RecentContextClaim struct {
+	TurnID  string
+	ItemIDs []string
 }
 
 // MaxInlineAttachmentBytes is the per-Turn Context inline cap. It is
@@ -1093,7 +1106,7 @@ func buildResources(
 	}
 	if input.IncludeRecentContext {
 		recentData := data
-		recentData.RecentExchanges = recentContextExchanges(input.Conversation, input.Turns, input.CurrentTurnID, input.CurrentRoundID)
+		recentData.RecentExchanges = recentContextExchanges(input.Conversation, input.Turns, input.RecentContextClaims, input.CurrentTurnID, input.CurrentRoundID)
 		if len(recentData.RecentExchanges) > 0 {
 			recent, renderErr := renderTemplateByID(templates, "context.recent-context", recentData)
 			if renderErr != nil {
@@ -2136,7 +2149,7 @@ type recentContextExchangeCandidate struct {
 	abnormal     *recentContextAbnormal
 }
 
-func recentContextExchanges(items []domain.ConversationItem, turns []domain.Turn, currentTurnID, currentRoundID string) []recentContextExchange {
+func recentContextExchanges(items []domain.ConversationItem, turns []domain.Turn, claims []RecentContextClaim, currentTurnID, currentRoundID string) []recentContextExchange {
 	abnormalRounds := recentContextAbnormalRounds(turns)
 	// The current Round is normally excluded so its messages do not duplicate
 	// the Current Inbox Batch. One case must stay visible: a previous Turn in
@@ -2180,6 +2193,20 @@ func recentContextExchanges(items []domain.ConversationItem, turns []domain.Turn
 			delete(abnormalRounds, currentRoundID)
 		}
 	}
+	// Owner and channel user messages are stored with an empty TurnID, so the
+	// claimed item IDs are the only reliable attribution from an earlier
+	// abnormal Turn to its messages.
+	claimedAbnormalItems := map[string]bool{}
+	for _, claim := range claims {
+		if !priorAbnormalTurns[claim.TurnID] {
+			continue
+		}
+		for _, id := range claim.ItemIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				claimedAbnormalItems[id] = true
+			}
+		}
+	}
 	exchanges := map[string]*recentContextExchangeCandidate{}
 	seenItems := map[string]bool{}
 	var order []string
@@ -2191,11 +2218,12 @@ func recentContextExchanges(items []domain.ConversationItem, turns []domain.Turn
 			continue
 		}
 		if currentRoundID != "" && item.RoundID == currentRoundID {
-			// Attribute by TurnID; an unattributed item could be the live
-			// claim that already appears in the Current Inbox Batch.
+			// User messages are attributed through the inbox claims; an
+			// unattributed item could be the live claim that already appears in
+			// the Current Inbox Batch. Main replies keep their TurnID.
 			switch item.Kind {
 			case "user_message":
-				if !priorAbnormalTurns[item.TurnID] {
+				if !claimedAbnormalItems[item.ID] {
 					continue
 				}
 			case "agent_message":

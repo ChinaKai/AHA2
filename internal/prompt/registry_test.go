@@ -757,7 +757,7 @@ func TestRecoveryResourcesKeepCompletedExchangesAndExcludeUpdateNoise(t *testing
 		domain.ConversationItem{Category: "error", Kind: "agent_error", FromAgentID: "main", Summary: "failure-noise", RoundID: "round-6"},
 		domain.ConversationItem{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current request", RoundID: "round-current", TurnID: "turn-current"},
 	)
-	recent := recentContextExchanges(items, nil, "turn-current", "round-current")
+	recent := recentContextExchanges(items, nil, nil, "turn-current", "round-current")
 	if len(recent) != 6 || recent[0].Users[0].Summary != "request-1" || recent[0].Reply != "reply-1" ||
 		recent[5].Users[0].Summary != "request-6" || recent[5].Reply != "reply-6" ||
 		recent[0].Users[0].Sender != "张三" || recent[0].Users[0].Role != "participant" ||
@@ -1284,7 +1284,7 @@ func TestRecentContextKeepsFailedRoundWithoutReply(t *testing.T) {
 		{ID: "turn-a", RoundID: "round-a", Status: domain.TurnFailed, Error: "You've hit your usage limit. Try again at 2026-12-11 09:00."},
 		{ID: "turn-current", RoundID: "round-current", Status: domain.TurnRunning},
 	}
-	recent := recentContextExchanges(items, turns, "turn-current", "round-current")
+	recent := recentContextExchanges(items, turns, nil, "turn-current", "round-current")
 	if len(recent) != 1 {
 		t.Fatalf("recent=%#v", recent)
 	}
@@ -1306,7 +1306,7 @@ func TestRecentContextKeepsInterruptedRoundWithoutReply(t *testing.T) {
 		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "interrupted instruction", RoundID: "round-a", CreatedAt: base},
 	}
 	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnInterrupted}}
-	recent := recentContextExchanges(items, turns, "", "")
+	recent := recentContextExchanges(items, turns, nil, "", "")
 	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnInterrupted) {
 		t.Fatalf("recent=%#v", recent)
 	}
@@ -1321,10 +1321,10 @@ func TestRecentContextSkipsRunningRoundWithoutReply(t *testing.T) {
 		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "still running", RoundID: "round-a", CreatedAt: time.Now()},
 	}
 	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnRunning}}
-	if recent := recentContextExchanges(items, turns, "", ""); len(recent) != 0 {
+	if recent := recentContextExchanges(items, turns, nil, "", ""); len(recent) != 0 {
 		t.Fatalf("running round leaked into recent context: %#v", recent)
 	}
-	if recent := recentContextExchanges(items, []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnQueued}}, "", ""); len(recent) != 0 {
+	if recent := recentContextExchanges(items, []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnQueued}}, nil, "", ""); len(recent) != 0 {
 		t.Fatalf("queued round leaked into recent context: %#v", recent)
 	}
 }
@@ -1337,7 +1337,7 @@ func TestRecentContextFailedRoundWithReplyStaysSuccessful(t *testing.T) {
 		{Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main", Summary: "done after fallback", RoundID: "round-a", CreatedAt: base.Add(time.Minute)},
 	}
 	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnFailed, Error: "first backend failed"}}
-	recent := recentContextExchanges(items, turns, "", "")
+	recent := recentContextExchanges(items, turns, nil, "", "")
 	if len(recent) != 1 || recent[0].Incomplete || recent[0].Status != "" || recent[0].Error != "" {
 		t.Fatalf("round with a Main reply was marked abnormal: %#v", recent)
 	}
@@ -1362,7 +1362,7 @@ func TestRecentContextIgnoresCurrentRoundAndNonChatMessages(t *testing.T) {
 	// items[0] is excluded by the current round, items[1] by the current Turn,
 	// items[2] by category, and items[3] belongs to a round without a terminal
 	// failure, so nothing should survive.
-	recent := recentContextExchanges(items, turns, "turn-current", "round-current")
+	recent := recentContextExchanges(items, turns, nil, "turn-current", "round-current")
 	if len(recent) != 0 {
 		t.Fatalf("current or non-chat items leaked into recent context: %#v", recent)
 	}
@@ -1389,7 +1389,7 @@ func TestRecentContextLastSixIncludesAbnormalRound(t *testing.T) {
 			Summary: fmt.Sprintf("reply-%d", index), RoundID: round, CreatedAt: at.Add(30 * time.Second),
 		})
 	}
-	recent := recentContextExchanges(items, turns, "", "")
+	recent := recentContextExchanges(items, turns, nil, "", "")
 	if len(recent) != 6 {
 		t.Fatalf("expected six entries, got %#v", recent)
 	}
@@ -1422,7 +1422,7 @@ func TestRecentContextErrorTextFoldsAndTruncates(t *testing.T) {
 		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "retry", RoundID: "round-a", CreatedAt: base},
 	}
 	turns := []domain.Turn{{ID: "turn-a", RoundID: "round-a", Status: domain.TurnFailed, Error: "first line\nsecond line"}}
-	recent := recentContextExchanges(items, turns, "", "")
+	recent := recentContextExchanges(items, turns, nil, "", "")
 	if len(recent) != 1 || strings.ContainsAny(recent[0].Error, "\r\n") {
 		t.Fatalf("exchange error kept newlines: %#v", recent)
 	}
@@ -1430,7 +1430,7 @@ func TestRecentContextErrorTextFoldsAndTruncates(t *testing.T) {
 		{Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "no error", RoundID: "round-b", CreatedAt: base},
 	}
 	emptyTurns := []domain.Turn{{ID: "turn-b", RoundID: "round-b", Status: domain.TurnFailed}}
-	recent = recentContextExchanges(empty, emptyTurns, "", "")
+	recent = recentContextExchanges(empty, emptyTurns, nil, "", "")
 	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnFailed) || recent[0].Error != "" {
 		t.Fatalf("failed round without an error was mishandled: %#v", recent)
 	}
@@ -1620,22 +1620,23 @@ func TestRecentContextSameRoundFollowUp(t *testing.T) {
 	items = append(items,
 		domain.ConversationItem{
 			ID: "same-round-user", Sequence: 100, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
-			FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: at,
+			FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, CreatedAt: at,
 		},
 		domain.ConversationItem{
 			ID: "same-round-user", Sequence: 100, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
-			FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: at,
+			FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, CreatedAt: at,
 		},
 		domain.ConversationItem{
 			ID: "same-round-current", Sequence: 101, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
-			FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, TurnID: current.ID, CreatedAt: at.Add(10 * time.Second),
+			FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, CreatedAt: at.Add(10 * time.Second),
 		},
 		domain.ConversationItem{
 			ID: "same-round-current", Sequence: 101, Category: "chat", Kind: "user_message", RouteKind: "owner_message",
-			FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, TurnID: current.ID, CreatedAt: at.Add(10 * time.Second),
+			FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, CreatedAt: at.Add(10 * time.Second),
 		},
 	)
-	recent := recentContextExchanges(items, []domain.Turn{failed, current}, current.ID, current.RoundID)
+	claims := []RecentContextClaim{{TurnID: failed.ID, ItemIDs: []string{"same-round-user"}}}
+	recent := recentContextExchanges(items, []domain.Turn{failed, current}, claims, current.ID, current.RoundID)
 	if len(recent) != 6 {
 		t.Fatalf("expected six exchanges, got %d: %#v", len(recent), recent)
 	}
@@ -1669,10 +1670,11 @@ func TestRecentContextSameRoundInterruptedTurn(t *testing.T) {
 	failed := domain.Turn{ID: "turn-interrupted", RoundID: round, Sequence: 1, Status: domain.TurnInterrupted}
 	current := domain.Turn{ID: "turn-current", RoundID: round, Sequence: 2, Status: domain.TurnPreparing}
 	items := []domain.ConversationItem{
-		{ID: "user-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "interrupted instruction", RoundID: round, TurnID: failed.ID, CreatedAt: base},
-		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(time.Minute)},
+		{ID: "user-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "interrupted instruction", RoundID: round, CreatedAt: base},
+		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, CreatedAt: base.Add(time.Minute)},
 	}
-	recent := recentContextExchanges(items, []domain.Turn{failed, current}, current.ID, current.RoundID)
+	claims := []RecentContextClaim{{TurnID: failed.ID, ItemIDs: []string{"user-a"}}}
+	recent := recentContextExchanges(items, []domain.Turn{failed, current}, claims, current.ID, current.RoundID)
 	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnInterrupted) || recent[0].Error != "" {
 		t.Fatalf("recent=%#v", recent)
 	}
@@ -1689,11 +1691,12 @@ func TestRecentContextSameRoundFallbackSuccess(t *testing.T) {
 	fallback := domain.Turn{ID: "turn-fallback", RoundID: round, Sequence: 2, Status: domain.TurnSucceeded, Result: "ok"}
 	current := domain.Turn{ID: "turn-current", RoundID: round, Sequence: 3, Status: domain.TurnPreparing}
 	items := []domain.ConversationItem{
-		{ID: "user-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "work to do", RoundID: round, TurnID: failed.ID, CreatedAt: base},
+		{ID: "user-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "work to do", RoundID: round, CreatedAt: base},
 		{ID: "reply-fallback", Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main", Summary: "fallback reply", RoundID: round, TurnID: fallback.ID, CreatedAt: base.Add(time.Minute)},
-		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(2 * time.Minute)},
+		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, CreatedAt: base.Add(2 * time.Minute)},
 	}
-	recent := recentContextExchanges(items, []domain.Turn{failed, fallback, current}, current.ID, current.RoundID)
+	claims := []RecentContextClaim{{TurnID: failed.ID, ItemIDs: []string{"user-a"}}}
+	recent := recentContextExchanges(items, []domain.Turn{failed, fallback, current}, claims, current.ID, current.RoundID)
 	if len(recent) != 1 || recent[0].Incomplete || recent[0].Reply != "fallback reply" {
 		t.Fatalf("fallback success was not rendered as a completed round: %#v", recent)
 	}
@@ -1712,7 +1715,7 @@ func TestRecentContextEmptyRoundIDAbnormalUnchanged(t *testing.T) {
 		{ID: "turn-failed", Status: domain.TurnFailed, Error: "quota"},
 		{ID: "turn-current", RoundID: "round-current", Sequence: 2, Status: domain.TurnPreparing},
 	}
-	recent := recentContextExchanges(items, turns, "turn-current", "round-current")
+	recent := recentContextExchanges(items, turns, nil, "turn-current", "round-current")
 	if len(recent) != 1 || !recent[0].Incomplete || recent[0].Status != string(domain.TurnFailed) {
 		t.Fatalf("empty RoundID abnormal grouping regressed: %#v", recent)
 	}
@@ -1731,7 +1734,7 @@ func TestRecentContextDeduplicatesRequeuedItems(t *testing.T) {
 		{ID: "dup-user-replayed", Sequence: 1, Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "only once", RoundID: round, CreatedAt: base},
 		{ID: "dup-reply", Sequence: 2, Category: "chat", Kind: "agent_message", RouteKind: "turn_result", AgentID: "main", FromAgentID: "main", Summary: "reply once", RoundID: round, CreatedAt: base.Add(time.Minute)},
 	}
-	recent := recentContextExchanges(items, nil, "", "")
+	recent := recentContextExchanges(items, nil, nil, "", "")
 	if len(recent) != 1 || len(recent[0].Users) != 1 || recent[0].Reply != "reply once" {
 		t.Fatalf("requeued items were not deduplicated: %#v", recent)
 	}
@@ -1745,11 +1748,15 @@ func TestRecentContextSameRoundAggregatesAbnormalTurns(t *testing.T) {
 	failed := domain.Turn{ID: "turn-failed", RoundID: round, Sequence: 2, Status: domain.TurnFailed, Error: "usage limit"}
 	current := domain.Turn{ID: "turn-current", RoundID: round, Sequence: 3, Status: domain.TurnPreparing}
 	items := []domain.ConversationItem{
-		{ID: "user-a1", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "first instruction", RoundID: round, TurnID: interrupted.ID, CreatedAt: base},
-		{ID: "user-a2", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "second instruction", RoundID: round, TurnID: failed.ID, CreatedAt: base.Add(10 * time.Second)},
-		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(20 * time.Second)},
+		{ID: "user-a1", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "first instruction", RoundID: round, CreatedAt: base},
+		{ID: "user-a2", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "second instruction", RoundID: round, CreatedAt: base.Add(10 * time.Second)},
+		{ID: "user-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "current inbox", RoundID: round, CreatedAt: base.Add(20 * time.Second)},
 	}
-	recent := recentContextExchanges(items, []domain.Turn{interrupted, failed, current}, current.ID, current.RoundID)
+	claims := []RecentContextClaim{
+		{TurnID: interrupted.ID, ItemIDs: []string{"user-a1"}},
+		{TurnID: failed.ID, ItemIDs: []string{"user-a2"}},
+	}
+	recent := recentContextExchanges(items, []domain.Turn{interrupted, failed, current}, claims, current.ID, current.RoundID)
 	if len(recent) != 1 || len(recent[0].Users) != 2 {
 		t.Fatalf("abnormal turns did not aggregate: %#v", recent)
 	}
@@ -1793,11 +1800,12 @@ func TestBuildRecentContextSameRoundFollowUp(t *testing.T) {
 		Language:             domain.LanguageSimplified,
 		IncludeRecentContext: true,
 		Conversation: []domain.ConversationItem{
-			{ID: "same-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: base},
-			{ID: "same-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, TurnID: failed.ID, CreatedAt: base},
-			{ID: "same-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, TurnID: current.ID, CreatedAt: base.Add(time.Minute)},
+			{ID: "same-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, CreatedAt: base},
+			{ID: "same-a", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "A-SAME-ROUND-INSTRUCTION", RoundID: round, CreatedAt: base},
+			{ID: "same-b", Category: "chat", Kind: "user_message", RouteKind: "owner_message", FromAgentID: "owner", Summary: "B-CURRENT-INBOX", RoundID: round, CreatedAt: base.Add(time.Minute)},
 		},
-		Turns: []domain.Turn{failed, current},
+		Turns:               []domain.Turn{failed, current},
+		RecentContextClaims: []RecentContextClaim{{TurnID: failed.ID, ItemIDs: []string{"same-a"}}},
 	}
 	result, err := engine.Build(ctx, input)
 	if err != nil {

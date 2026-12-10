@@ -1263,6 +1263,60 @@ func (s *Store) MarkInboxBatchProcessed(ctx context.Context, batchID string, pro
 	return err
 }
 
+// ClaimedUserConversationItemIDs maps each inbox batch to the user
+// conversation items that batch claimed. Owner and channel messages are
+// written with an empty conversation_items.turn_id, so the batch plus the
+// message content and creation time is the stable link for rows written by
+// both the current and the previous store versions.
+func (s *Store) ClaimedUserConversationItemIDs(ctx context.Context, taskID string, batchIDs []string) (map[string][]string, error) {
+	result := map[string][]string{}
+	if taskID == "" || len(batchIDs) == 0 {
+		return result, nil
+	}
+	query := `
+		SELECT inbox.batch_id,item.id
+		FROM agent_inbox inbox
+		JOIN conversation_items item
+		  ON item.task_id=inbox.task_id
+		 AND item.round_id=inbox.round_id
+		 AND item.category='chat'
+		 AND item.kind='user_message'
+		 AND item.summary=inbox.content
+		 AND item.created_at=inbox.created_at
+		WHERE inbox.task_id=? AND inbox.batch_id<>'' AND inbox.message_id<>''
+		  AND inbox.batch_id IN (` + placeholders(len(batchIDs)) + `)
+		ORDER BY item.sequence`
+	args := make([]any, 0, len(batchIDs)+1)
+	args = append(args, taskID)
+	for _, batchID := range batchIDs {
+		args = append(args, batchID)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]map[string]bool{}
+	for rows.Next() {
+		var batchID, itemID string
+		if err := rows.Scan(&batchID, &itemID); err != nil {
+			return nil, err
+		}
+		if seen[batchID] == nil {
+			seen[batchID] = map[string]bool{}
+		}
+		if seen[batchID][itemID] {
+			continue
+		}
+		seen[batchID][itemID] = true
+		result[batchID] = append(result[batchID], itemID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (s *Store) CancelPendingInboxForRound(ctx context.Context, roundID string, cancelledAt time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE agent_inbox
