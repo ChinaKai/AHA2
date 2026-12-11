@@ -141,7 +141,7 @@ func (s *Service) PetInsights(ctx context.Context, tokens PetInsightsTokenCounte
 		return PetInsights{}, err
 	}
 
-	wakes, err := s.store.CountMainTurnsStartedInWindow(ctx, petTaskID, from, to)
+	wakes, turns, err := s.store.PetMainTurnsStartedInWindow(ctx, from, to, tokens != nil)
 	if err != nil {
 		return PetInsights{}, err
 	}
@@ -151,10 +151,6 @@ func (s *Service) PetInsights(ctx context.Context, tokens PetInsightsTokenCounte
 	}
 	result.Wakes.TokenScope = PetTokenScopeCumulative
 	if tokens != nil {
-		turns, err := s.store.ListMainTurnTokenUsageInWindow(ctx, petTaskID, from, to)
-		if err != nil {
-			return PetInsights{}, err
-		}
 		total, scope, err := tokens(ctx, petTaskID, turns)
 		if err != nil {
 			return PetInsights{}, err

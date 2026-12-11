@@ -1,0 +1,124 @@
+package store
+
+import (
+	"maps"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPetWorkbenchIndexesMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "aha2.db")
+	legacy, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	if _, err := legacy.db.ExecContext(ctx, `
+		DROP INDEX idx_conversation_pet_delegate;
+		DROP INDEX idx_turns_finished_at;
+		DROP INDEX idx_turns_task_finished_at;
+		DROP INDEX idx_turns_pet_insights;
+		DELETE FROM schema_migrations WHERE version=190;`); err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := legacy.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 189 {
+		t.Fatalf("fixture schema version = %d, err = %v", version, err)
+	}
+	conn := rawConn(t, legacy)
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO tasks(id,project_id,workspace_id,title,original_request,current_goal,status,runtime_config_snapshot_id,created_at,updated_at)
+		VALUES('long','p','w','Long','','','active','s','',''),
+		      ('delegated','p','w','Delegated','','','completed','s','',''),
+		      ('old','p','w','Old','','','active','s','',''),
+		      ('unfinished','p','w','Unfinished','','','active','s','','');
+
+		WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<32000)
+		INSERT INTO conversation_items(id,task_id,category,kind,summary,created_at,route_kind,from_agent_id)
+		SELECT 'owner-'||i,'long','chat','user_message','Owner message','2026-12-01T00:00:00Z','owner_message','owner' FROM seq;
+		INSERT INTO conversation_items(id,task_id,category,kind,summary,created_at,route_kind,from_agent_id) VALUES
+			('first','delegated','chat','user_message','First','2026-12-02T00:00:00Z','pet_delegate_message','pet'),
+			('latest','delegated','chat','user_message','Latest','2026-12-01T00:00:00Z','pet_delegate_message','pet'),
+			('wrong-route','delegated','chat','user_message','Wrong route','2026-12-03T00:00:00Z','owner_message','pet'),
+			('wrong-sender','delegated','chat','user_message','Wrong sender','2026-12-03T00:00:00Z','pet_delegate_message','owner'),
+			('wrong-kind','delegated','chat','assistant_message','Wrong kind','2026-12-03T00:00:00Z','pet_delegate_message','pet');
+
+		INSERT INTO turns(id,task_id,agent_id,sequence,input_message_id,status,runtime_config_snapshot_id,queued_at,finished_at,round_id) VALUES
+			('fraction','delegated','sub-001',1,'m','succeeded','s','','2026-12-04T00:00:00.000000001Z','r1'),
+			('whole','delegated','main',2,'m','succeeded','s','','2026-12-04T00:00:00Z','r1'),
+			('before','old','sub-001',1,'m','succeeded','s','','2026-12-03T23:59:59.999999999Z','r2'),
+			('running','old','main',2,'m','running','s','','','r2'),
+			('only-running','unfinished','main',1,'m','running','s','','','r3'),
+			('exact','long','main',1,'m','succeeded','s','','2026-12-04T00:00:00Z','r4');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = upgraded.Close() })
+	var appliedAt, reappliedAt string
+	const migrationTime = `SELECT applied_at FROM schema_migrations WHERE version=190`
+	if err := upgraded.db.QueryRowContext(ctx, migrationTime).Scan(&appliedAt); err != nil || appliedAt == "" {
+		t.Fatalf("v190 applied_at = %q, err = %v", appliedAt, err)
+	}
+	if err := upgraded.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.db.QueryRowContext(ctx, migrationTime).Scan(&reappliedAt); err != nil || reappliedAt != appliedAt {
+		t.Fatalf("v190 reapplied_at = %q, want %q, err = %v", reappliedAt, appliedAt, err)
+	}
+
+	cutoff := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	for _, check := range []struct {
+		query, lookup string
+		args          []any
+	}{
+		{latestPetTaskMessagesQuery(2), "idx_conversation_pet_delegate (task_id=?)", []any{"long", "delegated"}},
+		{petTaskMessagesQuery, "idx_conversation_pet_delegate (task_id=?)", []any{"delegated"}},
+		{latestTaskTurnFinishesSinceQuery, "idx_turns_finished_at (<expr>>?)", []any{timeString(cutoff)}},
+		{latestTaskTurnFinishesQuery(2), "idx_turns_task_finished_at (task_id=?)", []any{"old", "unfinished"}},
+	} {
+		plan := petInsightsPlan(t, upgraded, check.query, check.args...)
+		t.Log(plan)
+		if !strings.Contains(plan, check.lookup) || strings.Contains(plan, "USE TEMP B-TREE FOR ORDER BY") {
+			t.Errorf("expected indexed lookup %s without an ORDER BY sort:\n%s", check.lookup, plan)
+		}
+	}
+
+	latest, err := upgraded.LatestPetTaskMessages(ctx, []string{"long", "delegated"})
+	if err != nil || len(latest) != 1 || latest["delegated"].ID != "latest" || latest["delegated"].Text != "Latest" {
+		t.Fatalf("latest messages = %+v, err = %v", latest, err)
+	}
+	for _, taskID := range []string{"long", "missing"} {
+		if got, err := upgraded.PetTaskMessages(ctx, taskID); err != nil || len(got) != 0 {
+			t.Fatalf("message history for %s = %+v, err = %v", taskID, got, err)
+		}
+	}
+	if got, err := upgraded.PetTaskMessages(ctx, "delegated"); err != nil || len(got) != 2 || got[0].ID != "first" || got[1].ID != "latest" {
+		t.Fatalf("delegated message history = %+v, err = %v", got, err)
+	}
+
+	finishes, err := upgraded.LatestTaskTurnFinishes(ctx, nil, cutoff)
+	want := map[string]time.Time{"delegated": cutoff.Add(time.Nanosecond), "long": cutoff}
+	if err != nil || !maps.Equal(finishes, want) {
+		t.Fatalf("recent finishes = %+v, want %+v, err = %v", finishes, want, err)
+	}
+	finishes, err = upgraded.LatestTaskTurnFinishes(ctx, []string{"old", "unfinished", "missing", "delegated"}, cutoff)
+	want["old"] = cutoff.Add(-time.Nanosecond)
+	if err != nil || !maps.Equal(finishes, want) {
+		t.Fatalf("recent and progress finishes = %+v, want %+v, err = %v", finishes, want, err)
+	}
+	if got, err := upgraded.LatestTaskTurnFinishes(ctx, nil, cutoff.Add(time.Second)); err != nil || len(got) != 0 {
+		t.Fatalf("empty finish window = %+v, err = %v", got, err)
+	}
+}

@@ -176,6 +176,64 @@ func TestPetDeskProgressCountsBeforeIndependentLimits(t *testing.T) {
 	}
 }
 
+func TestPetDeskRecentWindowKeepsOlderProgressActivity(t *testing.T) {
+	f := newPetDeskFixture(t)
+	cutoff := f.now.Add(-petDeskRecentWindow)
+	oldAge := 10 * 24 * time.Hour
+	closed := f.task("closed-with-recent-turn", domain.TaskCompleted, oldAge)
+	open := f.task("open-with-recent-sub", domain.TaskActive, oldAge)
+	old := f.task("open-with-old-sub", domain.TaskActive, oldAge)
+	ignored := f.task("ignored-with-recent-turn", domain.TaskActive, oldAge)
+	draft := f.task("draft-with-recent-turn", domain.TaskDraft, oldAge)
+	updated := f.task("recently-updated", domain.TaskCompleted, time.Hour)
+	if err := f.database.IgnorePetTaskWatch(f.ctx, ignored.ID, "ignore-only", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.lifecycleTurn(closed, "main", domain.TurnSucceeded, cutoff)
+	f.lifecycleTurn(open, "sub-001", domain.TurnSucceeded, cutoff.Add(2*time.Nanosecond))
+	f.turn(open, domain.TurnRunning, "")
+	f.lifecycleTurn(old, "sub-001", domain.TurnSucceeded, cutoff.Add(-time.Nanosecond))
+	f.turn(old, domain.TurnRunning, "")
+	f.lifecycleTurn(ignored, "main", domain.TurnSucceeded, cutoff.Add(time.Nanosecond))
+	f.lifecycleTurn(draft, "main", domain.TurnSucceeded, f.now)
+
+	desk := f.desk()
+	if desk.RecentTotal != 4 || len(desk.Recent) != 4 {
+		t.Fatalf("recent tasks = %+v, total = %d", desk.Recent, desk.RecentTotal)
+	}
+	for i, want := range []struct {
+		task domain.Task
+		at   time.Time
+	}{
+		{updated, updated.UpdatedAt},
+		{open, cutoff.Add(2 * time.Nanosecond)},
+		{ignored, cutoff.Add(time.Nanosecond)},
+		{closed, cutoff},
+	} {
+		if row := desk.Recent[i]; row.TaskID != want.task.ID || !row.LastActive.Equal(want.at) || row.Ignored != (want.task.ID == ignored.ID) {
+			t.Errorf("recent[%d] = %+v, want %s at %s", i, row, want.task.ID, want.at)
+		}
+	}
+	overview, err := f.service.PetWorkbenchWithOptions(f.ctx, PetWorkbenchOptions{OverviewOnly: true})
+	if err != nil || overview.Desk == nil {
+		t.Fatalf("overview desk missing: %v", err)
+	}
+	if len(overview.Desk.Recent) != 0 || overview.Desk.RecentTotal != 0 {
+		t.Fatalf("overview should skip recent tasks: %+v", overview.Desk.Recent)
+	}
+	wantProgress := map[string]time.Time{open.ID: cutoff.Add(2 * time.Nanosecond), old.ID: cutoff.Add(-time.Nanosecond)}
+	for _, view := range []PetDesk{desk, *overview.Desk} {
+		if view.ProgressTotal != len(wantProgress) || len(view.Progress) != len(wantProgress) {
+			t.Fatalf("progress tasks = %+v, total = %d", view.Progress, view.ProgressTotal)
+		}
+		for _, row := range view.Progress {
+			if row.State != "running" || !row.LastActive.Equal(wantProgress[row.TaskID]) {
+				t.Errorf("unexpected progress activity: %+v", row)
+			}
+		}
+	}
+}
+
 func TestPetDeskProjectsChannelMentionPreviews(t *testing.T) {
 	f := newPetDeskFixture(t)
 	task := f.task("mention-target", domain.TaskWaitingUser, time.Minute)

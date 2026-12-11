@@ -15,29 +15,31 @@ type PetTaskMessage struct {
 // "pet" and messages from the task itself must not show as pet delegates.
 const petTaskMessagePredicate = "route_kind='pet_delegate_message' AND from_agent_id='pet' AND kind='user_message'"
 
+const petTaskMessagesQuery = `
+	SELECT id,created_at,substr(summary,1,200)
+	FROM conversation_items WHERE task_id=? AND ` + petTaskMessagePredicate + ` ORDER BY sequence`
+
+func latestPetTaskMessagesQuery(n int) string {
+	return `
+		SELECT t.id,c.id,c.created_at,substr(c.summary,1,200)
+		FROM tasks t JOIN conversation_items c ON c.sequence=(
+			SELECT sequence FROM conversation_items WHERE task_id=t.id AND ` + petTaskMessagePredicate + `
+			ORDER BY sequence DESC LIMIT 1)
+		WHERE t.id IN (` + placeholders(n) + `)`
+}
+
 func (s *Store) LatestPetTaskMessages(ctx context.Context, ids []string) (map[string]PetTaskMessage, error) {
 	result := make(map[string]PetTaskMessage, len(ids))
-	for start := 0; start < len(ids); start += petDeskBatchSize {
-		end := min(start+petDeskBatchSize, len(ids))
-		args := make([]any, end-start)
-		for index, id := range ids[start:end] {
-			args[index] = id
-		}
-		err := s.latestPetTaskMessageBatch(ctx, args, result)
-		if err != nil {
-			return nil, err
-		}
+	if err := petTaskIDBatches(ids, func(args []any) error {
+		return s.latestPetTaskMessageBatch(ctx, args, result)
+	}); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
 
 func (s *Store) latestPetTaskMessageBatch(ctx context.Context, ids []any, result map[string]PetTaskMessage) error {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT t.id,c.id,c.created_at,substr(c.summary,1,200)
-		FROM tasks t JOIN conversation_items c ON c.sequence=(
-			SELECT sequence FROM conversation_items WHERE task_id=t.id AND `+petTaskMessagePredicate+`
-			ORDER BY sequence DESC LIMIT 1)
-		WHERE t.id IN (`+placeholders(len(ids))+`)`, ids...)
+	rows, err := s.db.QueryContext(ctx, latestPetTaskMessagesQuery(len(ids)), ids...)
 	if err != nil {
 		return err
 	}
@@ -57,9 +59,7 @@ func (s *Store) latestPetTaskMessageBatch(ctx context.Context, ids []any, result
 // PetTaskMessages returns events in insertion order, ready to merge with
 // other lifecycle events using their recorded timestamps.
 func (s *Store) PetTaskMessages(ctx context.Context, taskID string) ([]PetTaskMessage, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id,created_at,substr(summary,1,200)
-		FROM conversation_items WHERE task_id=? AND `+petTaskMessagePredicate+` ORDER BY sequence`, taskID)
+	rows, err := s.db.QueryContext(ctx, petTaskMessagesQuery, taskID)
 	if err != nil {
 		return nil, err
 	}

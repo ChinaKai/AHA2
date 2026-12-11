@@ -21,15 +21,19 @@ const (
 		WHERE created_at>=? AND created_at<?
 		GROUP BY kind,status ORDER BY kind,status`
 
-	petMainTurnWindowFilter = ` FROM turns
-		WHERE task_id=? AND agent_id='main' AND started_at<>''
+	petMainTurnWindowPredicate = `task_id='` + domain.PetTaskID + `' AND agent_id='main' AND started_at<>''`
+
+	// SQLite otherwise favors the smaller started_at index, which has to
+	// look up each wide Turn row for its result and usage.
+	petMainTurnWindowFilter = ` FROM turns INDEXED BY idx_turns_pet_insights WHERE ` + petMainTurnWindowPredicate + `
 		AND rtrim(started_at,'Z')>=rtrim(?,'Z') AND rtrim(started_at,'Z')<rtrim(?,'Z')`
 
-	petMainTurnWindowCountQuery = `SELECT COUNT(*),
-		COALESCE(SUM(CASE WHEN UPPER(SUBSTR(LTRIM(result, ' '||char(9)||char(10)||char(13)),1,4))='NOOP' THEN 1 ELSE 0 END),0)` +
-		petMainTurnWindowFilter
+	petMainTurnIsNoop = `CASE WHEN UPPER(SUBSTR(LTRIM(result, ' '||char(9)||char(10)||char(13)),1,4))='NOOP' THEN 1 ELSE 0 END`
 
-	petMainTurnWindowUsageQuery = `SELECT ` + turnTokenUsageColumns + petMainTurnWindowFilter + ` ORDER BY sequence`
+	petMainTurnWindowCountQuery = `SELECT COUNT(*),COALESCE(SUM(` + petMainTurnIsNoop + `),0)` + petMainTurnWindowFilter
+
+	petMainTurnWindowQuery = `SELECT ` + turnTokenUsageColumns + `,` + petMainTurnIsNoop +
+		petMainTurnWindowFilter + ` ORDER BY sequence`
 )
 
 func (s *Store) migratePetInsightsIndexes(ctx context.Context) error {
@@ -134,37 +138,40 @@ type PetTurnWindowCounts struct {
 	Noop    int
 }
 
-// CountMainTurnsStartedInWindow counts the Task's Main Agent Turns whose
-// started_at is in [from, to), and how many of those replied with NOOP (the
-// trimmed result starts with "NOOP", case-insensitive). The index bounds the
-// table lookups to Main Turns started in the window.
-func (s *Store) CountMainTurnsStartedInWindow(ctx context.Context, taskID string, from, to time.Time) (PetTurnWindowCounts, error) {
+// PetMainTurnsStartedInWindow counts the pet's Main Agent Turns that started in
+// [from, to) and how many replied with NOOP. When requested, the same read
+// returns partial Turns for the token counter, ordered by sequence.
+func (s *Store) PetMainTurnsStartedInWindow(ctx context.Context, from, to time.Time, includeUsage bool) (PetTurnWindowCounts, []domain.Turn, error) {
 	var counts PetTurnWindowCounts
-	err := s.db.QueryRowContext(ctx, petMainTurnWindowCountQuery, taskID, timeString(from), timeString(to)).Scan(&counts.Started, &counts.Noop)
-	return counts, err
-}
-
-// ListMainTurnTokenUsageInWindow returns the same partial Turns as
-// ListTurnTokenUsageForTasks (ID, TaskID, Sequence, BackendSessionID,
-// RuntimeConfigSnapshotID, Usage), limited to the Task's Main Agent Turns
-// that started in [from, to).
-func (s *Store) ListMainTurnTokenUsageInWindow(ctx context.Context, taskID string, from, to time.Time) ([]domain.Turn, error) {
-	rows, err := s.db.QueryContext(ctx, petMainTurnWindowUsageQuery, taskID, timeString(from), timeString(to))
+	args := []any{timeString(from), timeString(to)}
+	if !includeUsage {
+		err := s.db.QueryRowContext(ctx, petMainTurnWindowCountQuery, args...).Scan(&counts.Started, &counts.Noop)
+		return counts, nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, petMainTurnWindowQuery, args...)
 	if err != nil {
-		return nil, err
+		return counts, nil, err
 	}
 	defer rows.Close()
 	result := []domain.Turn{}
 	for rows.Next() {
 		var item domain.Turn
 		var usage string
-		if err := rows.Scan(&item.ID, &item.TaskID, &item.Sequence, &item.BackendSessionID, &item.RuntimeConfigSnapshotID, &usage); err != nil {
-			return nil, err
+		var isNoop bool
+		if err := rows.Scan(&item.ID, &item.TaskID, &item.Sequence, &item.BackendSessionID, &item.RuntimeConfigSnapshotID, &usage, &isNoop); err != nil {
+			return PetTurnWindowCounts{}, nil, err
+		}
+		counts.Started++
+		if isNoop {
+			counts.Noop++
 		}
 		item.Usage = decodeJSON(usage, map[string]any{})
 		result = append(result, item)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return PetTurnWindowCounts{}, nil, err
+	}
+	return counts, result, nil
 }
 
 // PetLastReply is the latest finished Main Agent Turn of a Task, with whether

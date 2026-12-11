@@ -236,6 +236,11 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	var reviews map[string][]store.PetCodeReviewLink
 	var finishes map[string]time.Time
 	var unresolved map[string]bool
+	recentCutoff := input.now.Add(-petDeskRecentWindow)
+	var recentSince time.Time
+	if len(recentIDs) > 0 {
+		recentSince = recentCutoff
+	}
 	reads, readCtx := errgroup.WithContext(ctx)
 	reads.SetLimit(2)
 	reads.Go(func() error { var err error; cards, err = s.store.TaskStateCards(readCtx, turnIDs); return err })
@@ -255,13 +260,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		unresolved, err = s.store.TasksWithUnresolvedPetApproval(readCtx)
 		return err
 	})
-	finishIDs := recentIDs
-	if input.skipRecent {
-		finishIDs = turnIDs
-	}
 	reads.Go(func() error {
 		var err error
-		finishes, err = s.store.LatestTaskTurnFinishes(readCtx, finishIDs)
+		finishes, err = s.store.LatestTaskTurnFinishes(readCtx, turnIDs, recentSince)
 		return err
 	})
 
@@ -269,7 +270,6 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		return PetDesk{}, err
 	}
 	pendingByTask := petPendingApprovalTaskMap(pendingApprovals)
-	recentCutoff := input.now.Add(-petDeskRecentWindow)
 	for _, id := range recentIDs {
 		task := taskByID[id]
 		last := task.UpdatedAt
