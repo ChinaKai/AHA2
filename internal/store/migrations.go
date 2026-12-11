@@ -4473,6 +4473,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateAgyAccountSoftDelete(ctx); err != nil {
 		return fmt.Errorf("apply schema v189 agy account soft delete: %w", err)
 	}
+	if err := s.migratePetWorkbenchIndexes(ctx); err != nil {
+		return fmt.Errorf("apply schema v190 pet workbench indexes: %w", err)
+	}
 	return nil
 }
 

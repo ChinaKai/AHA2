@@ -64,11 +64,11 @@ func TestPetInsightsWindowQueriesUseTheirIndexes(t *testing.T) {
 		strings.Contains(plan, "idx_events_aggregate") {
 		t.Fatalf("silent inspection count must use the partial index for the task and time range:\n%s", plan)
 	}
-	for name, query := range map[string]string{"count": petMainTurnWindowCountQuery, "usage": petMainTurnWindowUsageQuery} {
-		plan = petInsightsPlan(t, database, query, "task_pet", timeString(from), timeString(to))
+	for name, query := range map[string]string{"count": petMainTurnWindowCountQuery, "count and usage": petMainTurnWindowQuery} {
+		plan = petInsightsPlan(t, database, query, timeString(from), timeString(to))
 		t.Logf("turn %s plan:\n%s", name, plan)
-		if !strings.Contains(plan, "idx_turns_agent_started_at (task_id=? AND agent_id=? AND <expr>>? AND <expr><?)") {
-			t.Fatalf("turn %s query must use the new index for the task, agent and time range:\n%s", name, plan)
+		if !strings.Contains(plan, "idx_turns_pet_insights (task_id=? AND agent_id=? AND <expr>>? AND <expr><?)") {
+			t.Fatalf("turn %s query must use the index for the task, agent and time range:\n%s", name, plan)
 		}
 	}
 	plan = petInsightsPlan(t, database, petApprovalWindowCountsQuery, timeString(from), timeString(to))
@@ -114,11 +114,7 @@ func TestPetInsightsWindowQueriesUseTheirIndexes(t *testing.T) {
 	}
 	approvalsElapsed := time.Since(started)
 	started = time.Now()
-	turns, err := database.CountMainTurnsStartedInWindow(ctx, "task_pet", from, to)
-	if err != nil {
-		t.Fatal(err)
-	}
-	usage, err := database.ListMainTurnTokenUsageInWindow(ctx, "task_pet", from, to)
+	turns, usage, err := database.PetMainTurnsStartedInWindow(ctx, from, to, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +146,8 @@ func TestPetInsightsIndexesUpgrade(t *testing.T) {
 		DROP INDEX idx_pet_silent_inspection_task_at;
 		DROP INDEX idx_turns_agent_started_at;
 		DROP INDEX idx_agent_inbox_task_batch_source;
-		DELETE FROM schema_migrations WHERE version=178;`); err != nil {
+		DROP INDEX idx_turns_pet_insights;
+		DELETE FROM schema_migrations WHERE version IN (178,190);`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -163,8 +160,8 @@ func TestPetInsightsIndexesUpgrade(t *testing.T) {
 		aggregateType, result string
 	}{
 		{from.Add(-time.Nanosecond), "task_pet", "main", PetSilentInspectionEvent, "task", "old"},
-		{from, "task_pet", "main", PetSilentInspectionEvent, "task", " \tnOoP"},
-		{from.Add(time.Nanosecond), "task_pet", "main", PetSilentInspectionEvent, "task", "reply"},
+		{from, "task_pet", "main", PetSilentInspectionEvent, "task", " \t\r\nnOoP followed by a summary"},
+		{from.Add(time.Nanosecond), "task_pet", "main", PetSilentInspectionEvent, "task", "\u00a0NOOP"},
 		{to, "task_pet", "main", PetSilentInspectionEvent, "task", "next"},
 		{from, "task_other", "main", PetSilentInspectionEvent, "task", "other task"},
 		{from, "task_pet", "helper", "other_type", "task", "other agent"},
@@ -179,8 +176,8 @@ func TestPetInsightsIndexesUpgrade(t *testing.T) {
 		}
 		// Sequence deliberately reverses time order.
 		if _, err := conn.ExecContext(ctx, `INSERT INTO turns(id,task_id,agent_id,sequence,input_message_id,status,
-			runtime_config_snapshot_id,queued_at,started_at,result,round_id,usage_json)
-			VALUES(?,?,?,?,'m','succeeded','s',?,?,?,?,'{"input_tokens":10}')`,
+			backend_session_id,runtime_config_snapshot_id,queued_at,started_at,result,round_id,usage_json)
+			VALUES(?,?,?,?,'m','succeeded','session','snapshot',?,?,?,?,'{"input_tokens":10}')`,
 			id, fixture.task, fixture.agent, 10-index, timeString(from), at, fixture.result, id+"-round"); err != nil {
 			t.Fatal(err)
 		}
@@ -211,12 +208,22 @@ func TestPetInsightsIndexesUpgrade(t *testing.T) {
 	if count, err := upgraded.CountPetSilentInspections(ctx, "task_pet", from, to); err != nil || count != 2 {
 		t.Fatalf("upgraded silent inspections = %d, err = %v", count, err)
 	}
-	if counts, err := upgraded.CountMainTurnsStartedInWindow(ctx, "task_pet", from, to); err != nil || counts != (PetTurnWindowCounts{Started: 2, Noop: 1}) {
-		t.Fatalf("upgraded turn counts = %+v, err = %v", counts, err)
+	want := PetTurnWindowCounts{Started: 2, Noop: 1}
+	if counts, usage, err := upgraded.PetMainTurnsStartedInWindow(ctx, from, to, false); err != nil || counts != want || usage != nil {
+		t.Fatalf("upgraded turn counts = %+v, usage = %+v, err = %v", counts, usage, err)
 	}
-	usage, err := upgraded.ListMainTurnTokenUsageInWindow(ctx, "task_pet", from, to)
-	if err != nil || len(usage) != 2 || usage[0].ID != "legacy-2" || usage[1].ID != "legacy-1" || usage[0].Usage["input_tokens"] != float64(10) {
+	counts, usage, err := upgraded.PetMainTurnsStartedInWindow(ctx, from, to, true)
+	if err != nil || counts != want {
+		t.Fatalf("combined turn counts = %+v, err = %v", counts, err)
+	}
+	if len(usage) != 2 || usage[0].ID != "legacy-2" || usage[1].ID != "legacy-1" || usage[0].TaskID != "task_pet" ||
+		usage[0].Sequence != 8 || usage[0].BackendSessionID != "session" || usage[0].RuntimeConfigSnapshotID != "snapshot" ||
+		usage[0].Usage["input_tokens"] != float64(10) {
 		t.Fatalf("upgraded turn usage = %+v, err = %v", usage, err)
+	}
+	counts, usage, err = upgraded.PetMainTurnsStartedInWindow(ctx, to.Add(time.Hour), to.Add(2*time.Hour), true)
+	if err != nil || counts != (PetTurnWindowCounts{}) || usage == nil || len(usage) != 0 {
+		t.Fatalf("empty window counts = %+v, usage = %#v, err = %v", counts, usage, err)
 	}
 }
 

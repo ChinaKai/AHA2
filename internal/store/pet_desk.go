@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"time"
 
@@ -170,40 +171,68 @@ func (s *Store) PetDeskHardwareLabels(ctx context.Context, ids []string) (map[st
 	return result, err
 }
 
-// LatestTaskTurnFinishes finds the last activity from any agent, including a
-// finished Sub when the Main or a newer Turn is still running. Stored times
-// are UTC RFC3339Nano. Removing the Z makes a whole second sort before a
-// fractional value in that same second.
-func (s *Store) LatestTaskTurnFinishes(ctx context.Context, taskIDs []string) (map[string]time.Time, error) {
+// Stored times are UTC RFC3339Nano. Removing the Z makes a whole second
+// sort before a fractional value in that same second.
+// Pin the time index so SQLite bounds the scan before grouping by task_id.
+const latestTaskTurnFinishesSinceQuery = `
+	SELECT task_id, MAX(rtrim(finished_at,'Z'))
+	FROM turns INDEXED BY idx_turns_finished_at
+	WHERE finished_at<>'' AND rtrim(finished_at,'Z')>=rtrim(?,'Z')
+	GROUP BY task_id`
+
+func latestTaskTurnFinishesQuery(n int) string {
+	return `
+		SELECT t.id, (SELECT rtrim(finished_at,'Z') FROM turns
+			WHERE task_id=t.id AND finished_at<>''
+			ORDER BY rtrim(finished_at,'Z') DESC LIMIT 1)
+		FROM tasks t WHERE t.id IN (` + placeholders(n) + `)`
+}
+
+// LatestTaskTurnFinishes finds the last finish from any agent for tasks with
+// a finish at or after recentSince (omitted if zero). The listed tasks also
+// get older finishes, which progress cards can display. Both reads share a
+// snapshot so the recent list and progress cards agree on a task's activity.
+func (s *Store) LatestTaskTurnFinishes(ctx context.Context, taskIDs []string, recentSince time.Time) (map[string]time.Time, error) {
 	result := make(map[string]time.Time, len(taskIDs))
-	for start := 0; start < len(taskIDs); start += petDeskBatchSize {
-		end := min(start+petDeskBatchSize, len(taskIDs))
-		args := make([]any, end-start)
-		for index, id := range taskIDs[start:end] {
-			args[index] = id
-		}
-		if err := s.latestTaskTurnFinishBatch(ctx, args, result); err != nil {
+	if len(taskIDs) == 0 && recentSince.IsZero() {
+		return result, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if !recentSince.IsZero() {
+		if err := readTaskTurnFinishes(ctx, tx, result, latestTaskTurnFinishesSinceQuery, timeString(recentSince)); err != nil {
 			return nil, err
 		}
+	}
+	if err := petTaskIDBatches(taskIDs, func(args []any) error {
+		return readTaskTurnFinishes(ctx, tx, result, latestTaskTurnFinishesQuery(len(args)), args...)
+	}); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
 
-func (s *Store) latestTaskTurnFinishBatch(ctx context.Context, args []any, result map[string]time.Time) error {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT task_id, MAX(rtrim(finished_at,'Z'))
-		FROM turns WHERE finished_at<>'' AND task_id IN (`+placeholders(len(args))+`)
-		GROUP BY task_id`, args...)
+func readTaskTurnFinishes(ctx context.Context, tx *sql.Tx, result map[string]time.Time, query string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, finished string
+		var id string
+		var finished sql.NullString
 		if err := rows.Scan(&id, &finished); err != nil {
 			return err
 		}
-		result[id] = parseTime(finished + "Z")
+		if finished.Valid {
+			result[id] = parseTime(finished.String + "Z")
+		}
 	}
 	return rows.Err()
 }
