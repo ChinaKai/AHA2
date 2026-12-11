@@ -1196,7 +1196,7 @@ test("watch lists align titles, status and actions to the left", async () => {
   assert.match(css, /\.pet-watch-row-main strong, \.pet-watch-row-main small \{[^}]*text-align: left;/);
   assert.match(css, /\.pet-watch-row-actions \{[^}]*justify-content: flex-start;/);
   assert.match(css, /\.pet-overview-follows, \.pet-overview-other \{ text-align: left; \}/);
-  assert.match(css, /\.pet-record-toc button,[^}]*text-align: start;/);
+  assert.match(css, /\.pet-record-toc :is\(button, a\),[^}]*text-align: start;/);
   const mobile = css.slice(css.lastIndexOf("@container ui-viewport (max-width: 640px)"));
   assert.match(mobile, /\.pet-watch-row-actions \{ width: 100%; justify-content: flex-start; \}/);
   assert.doesNotMatch(mobile, /\.pet-watch-row-actions \{[^}]*justify-content: flex-end/);

@@ -7,6 +7,7 @@ import {formatDateTime} from "./date_time.js";
 // which the shell needs before this chunk arrives.
 import type {PetApproval, PetChannelHealth, PetCorrectionRecord, PetDesk, PetDeskCorrection, PetDeskLastReply, PetDeskLine, PetLedgerSource, PetWorkspaceDocument, PetDeskNeed, PetDeskProgress, PetDeskRecent, PetDeskRun, PetDeskStalled, PetDeskWait, PetInsights, PetInspection, PetLedgerCounts, PetTaskWatch, PetWatchState, PetWorkbench, TaskLifecycle} from "./types.js";
 import {currentLocale} from "./i18n.js";
+import {icon} from "./icons.js";
 import {renderMarkdown, renderMarkdownInline} from "./markdown.js";
 import {petApprovalMentionPreview, renderPetApprovalMentions, petApprovalActivityTime, petApprovalResolvedTime, petApprovalDurationText, petApprovalKindLabel, petApprovalRiskLabel, petApprovalStatusLabel, petApprovalWaitingMinutes, petApprovalWaitingText} from "./pet_approvals.js";
 import type {PetRecordGroup} from "./pet_workbench.js";
@@ -1456,7 +1457,12 @@ export interface PetRecordsOptions {
   worklogMore?: string;
   counts?: PetInsights | null;
   tasks?: PetOverviewOptions;
+  // main.ts's Workspace Viewer link builder; the page binds and probes it.
+  workspaceEntry?: (className: string, options: {workspace: string; label: string; content: string}) => string;
 }
+
+// The control-plane pet workspace (internal/app petWorkspaceID).
+const PET_WORKSPACE_ID = "workspace_pet";
 
 // Worklog entries are dated filenames, so newest-first is a plain string sort.
 // Copy first: the tab keeps the server response for pagination counts.
@@ -1653,7 +1659,10 @@ export function renderPetRecords(
   }
   const id = "pet-record-" + group;
   return `<div class="pet-records">
-    <nav id="pet-record-toc-nav" class="pet-record-toc" aria-label="${escapeHTML(translate("petWorkbench.recordsToc"))}">${nav}</nav>
+    <nav id="pet-record-toc-nav" class="pet-record-toc" aria-label="${escapeHTML(translate("petWorkbench.recordsToc"))}">${nav}${options.workspaceEntry?.("pet-record-workspace", {
+      workspace: PET_WORKSPACE_ID, label: translate("petWorkbench.records.browseWorkspace"),
+      content: `${icon("folder")}<span>${copy("browseWorkspace")}</span><small data-workspace-entry-reason hidden></small>`,
+    }) ?? ""}</nav>
     <section class="pet-record-section" id="${id}" aria-labelledby="${id}-title">
       <header><div><h3 id="${id}-title" tabindex="-1">${copy(group)}</h3><p class="pet-record-intro">${copy(group + "Intro")}</p></div>
       ${group === "approvals" ? '<div class="pet-approvals-toolbar" data-pet-approval-toolbar></div>' : ""}<small class="pet-desk-updated" data-pet-desk-updated role="status"></small></header>
@@ -1711,6 +1720,7 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "ledgerUnavailable": "暂时读不到状态计数。",
     "worklog": "它做过的事",
     "worklogIntro": "宠物按日期写的工作记录，新的在上。",
+    "browseWorkspace": "浏览宠物工作区",
   },
   "en-US": {
     "tasks": "Recent activity",
@@ -1754,6 +1764,7 @@ const PET_RECORDS_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "ledgerUnavailable": "Status counts are not available right now.",
     "worklog": "What it did",
     "worklogIntro": "The pet's dated work log, newest first.",
+    "browseWorkspace": "Browse pet workspace",
   },
 };
 

@@ -1107,7 +1107,9 @@ test("core colour, type, spacing, radius, elevation and motion tokens exist", ()
     "--font-size-11": "11px", "--font-size-12": "12px", "--font-size-13": "13px",
     "--font-size-14": "14px", "--font-size-16": "16px", "--font-size-20": "20px", "--font-size-26": "26px",
   };
-  for (const [name, value] of Object.entries(fontSize)) assert.equal(token(css, name), value);
+  // Settings -> Font size multiplies every type token by --font-scale.
+  assert.equal(token(css, "--font-scale"), "1");
+  for (const [name, value] of Object.entries(fontSize)) assert.equal(token(css, name), `calc(${value} * var(--font-scale))`);
 
   const spacing = {
     "--space-1": "4px", "--space-2": "8px", "--space-3": "12px", "--space-4": "16px",

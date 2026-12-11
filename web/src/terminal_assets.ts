@@ -18,7 +18,7 @@ export function loadStylesheet(path: string): Promise<void> {
     link.onerror = () => {
       link.remove();
       stylesheets.delete(path);
-      reject(new Error("Unable to load terminal stylesheet"));
+      reject(new Error(`Unable to load ${path}`));
     };
     document.head.append(link);
   });

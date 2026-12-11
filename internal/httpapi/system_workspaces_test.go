@@ -2,8 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,5 +81,85 @@ func TestSystemProjectsCatalogAndWorkspacePermissions(t *testing.T) {
 			call(http.MethodPut, "/api/v1/pet/settings", settings, http.StatusOK)
 		}
 		call(http.MethodDelete, path, nil, http.StatusOK)
+	}
+}
+
+// The pet workbench links to the Workspace Viewer for the control-plane pet
+// workspace. The viewer must browse its folders and files even though the
+// workspace is built in, and browsing must not loosen the rename and delete
+// protection of that workspace.
+func TestPetWorkspaceOpensInWorkspaceViewer(t *testing.T) {
+	database, api, server := newPetInsightsAPI(t)
+	ctx := context.Background()
+	if err := api.app.EnsurePetProject(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pet, err := database.Workspace(ctx, "workspace_pet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folders := []string{"core", "hobbies", "pet-lab", "policies", "work", "worklog"}
+	for _, folder := range folders {
+		if err := os.MkdirAll(filepath.Join(pet.RootPath, folder), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pet.RootPath, folder, "note.md"), []byte("inside "+folder), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, server.URL)
+	read := func(path string) (int, string) {
+		t.Helper()
+		response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/workspaces/workspace_pet/viewer/"+path, nil, "")
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response.StatusCode, string(body)
+	}
+	for path, want := range map[string]string{
+		"state?availability=1": `"available":true`,
+		"state":                `"isGit":false`,
+	} {
+		if status, body := read(path); status != http.StatusOK || !strings.Contains(body, want) {
+			t.Fatalf("%s: HTTP %d %s, want %s", path, status, body, want)
+		}
+	}
+	status, body := read("tree?path=")
+	if status != http.StatusOK {
+		t.Fatalf("root tree: HTTP %d %s", status, body)
+	}
+	for _, folder := range folders {
+		if !strings.Contains(body, `"path":"`+folder+`","kind":"directory"`) {
+			t.Fatalf("root tree misses %s: %s", folder, body)
+		}
+		if status, body := read("tree?path=" + folder); status != http.StatusOK || !strings.Contains(body, `"path":"`+folder+`/note.md"`) {
+			t.Fatalf("%s tree: HTTP %d %s", folder, status, body)
+		}
+		if status, body := read("file?path=" + folder + "/note.md"); status != http.StatusOK || !strings.Contains(body, "inside "+folder) {
+			t.Fatalf("%s file: HTTP %d %s", folder, status, body)
+		}
+	}
+	for _, check := range []struct {
+		method string
+		path   string
+		data   any
+		want   int
+	}{
+		{http.MethodPost, "/api/v1/workspaces/workspace_pet/viewer/file?path=core/note.md", nil, http.StatusMethodNotAllowed},
+		{http.MethodPut, "/api/v1/workspaces/workspace_pet", map[string]string{"name": "Renamed"}, http.StatusForbidden},
+		{http.MethodDelete, "/api/v1/workspaces/workspace_pet", nil, http.StatusConflict},
+	} {
+		response := requestJSON(t, client, check.method, server.URL+check.path, check.data, csrf)
+		response.Body.Close()
+		if response.StatusCode != check.want {
+			t.Fatalf("%s %s: HTTP %d, want %d", check.method, check.path, response.StatusCode, check.want)
+		}
+	}
+	if after, err := database.Workspace(ctx, "workspace_pet"); err != nil || after.Name != pet.Name || after.RootPath != pet.RootPath {
+		t.Fatalf("pet workspace changed: %#v (%v)", after, err)
 	}
 }

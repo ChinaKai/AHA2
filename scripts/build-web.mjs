@@ -15,12 +15,38 @@ const source = resolve(root, "web");
 const modulesOutput = resolve(source, "build");
 const output = resolve(source, "dist");
 const terminalStylesBlock = /\/\* workspace-terminal:start \*\/([\s\S]*?)\/\* workspace-terminal:end \*\//;
+const viewerStylesBlock = /\/\* workspace-viewer:start \*\/([\s\S]*?)\/\* workspace-viewer:end \*\//;
+
+// Settings -> Font size: text sizes follow --font-scale (see the token block
+// in styles.css). Rewrite literal px font sizes here so every rule, including
+// ones added later, follows the setting. A px line-height next to a px font
+// size scales with it so lines do not overlap; !important line-heights belong
+// to terminal grids sized by JavaScript and stay as written.
+const scaledSize = value => `calc(${value}px * var(--font-scale))`;
+function scaleFontSizes(css) {
+  return css.replace(/\{[^{}]*\}/g, block => {
+    let sized = false;
+    const scaled = block
+      .replace(/(\bfont-size:\s*)(\d*\.?\d+)px\b/g, (_, property, value) => {
+        sized = true;
+        return property + scaledSize(value);
+      })
+      .replace(/(\bfont:\s*(?:(?:italic|oblique|normal|bold|bolder|lighter|small-caps|\d00)\s+)*)(\d*\.?\d+)px(?:\/(\d*\.?\d+)px\b)?/g, (_, property, value, lineHeight) => {
+        sized = true;
+        return property + scaledSize(value) + (lineHeight ? "/" + scaledSize(lineHeight) : "");
+      });
+    return sized ? scaled.replace(/(\bline-height:\s*)(\d*\.?\d+)px\b(?!\s*!important)/g, (_, property, value) => property + scaledSize(value)) : scaled;
+  });
+}
 
 async function readStyles() {
-  const styles = await readFile(resolve(source, "src", "styles.css"), "utf8");
+  const [styles, mailStyles] = await Promise.all(["styles.css", "mail.css"].map(async name =>
+    scaleFontSizes(await readFile(resolve(source, "src", name), "utf8"))));
   const [block, terminalStyles] = styles.match(terminalStylesBlock) || [];
   if (!block) throw new Error("workspace terminal styles are missing");
-  return [styles.replace(block, ""), terminalStyles];
+  const [viewerBlock, viewerStyles] = styles.match(viewerStylesBlock) || [];
+  if (!viewerBlock) throw new Error("workspace viewer styles are missing");
+  return [`${styles.replace(block, "").replace(viewerBlock, "")}\n${mailStyles}`, terminalStyles, viewerStyles];
 }
 
 // esbuild is pinned in web/package.json. Resolve it from there so a plain
@@ -60,10 +86,10 @@ async function buildModules() {
     await writeFile(resolve(modulesOutput, `${outputName}.js`), transformed);
   }
   await copyFile(resolve(source, "index.html"), resolve(modulesOutput, "index.html"));
-  const [styles, terminalStyles] = await readStyles();
-  const mailStyles = await readFile(resolve(source, "src", "mail.css"), "utf8");
+  const [styles, terminalStyles, viewerStyles] = await readStyles();
   await writeFile(resolve(modulesOutput, "workspace-terminal.css"), terminalStyles);
-  await writeFile(resolve(modulesOutput, "styles.css"), `${styles}\n${mailStyles}`);
+  await writeFile(resolve(modulesOutput, "workspace-viewer.css"), viewerStyles);
+  await writeFile(resolve(modulesOutput, "styles.css"), styles);
 
   // A single build version keeps every shared singleton module on the exact
   // same URL; two URLs would instantiate api.js twice and drop the CSRF token.
@@ -71,6 +97,7 @@ async function buildModules() {
     ...moduleNames.map(name => readFile(resolve(modulesOutput, `${name === "main" ? "app" : name}.js`))),
     readFile(resolve(modulesOutput, "styles.css")),
     readFile(resolve(modulesOutput, "workspace-terminal.css")),
+    readFile(resolve(modulesOutput, "workspace-viewer.css")),
     readFile(resolve(modulesOutput, "vendor", "xterm.js")),
     readFile(resolve(modulesOutput, "vendor", "xterm.css")),
   ]);
@@ -80,7 +107,7 @@ async function buildModules() {
   // that hold shared state. Missing a rewrite here duplicates a singleton at
   // runtime, so the list stays explicit per file.
   const importers = {
-    "app.js": ["api", "i18n", "icons", "lazy_page", "pet_approvals", "pet_workbench", "pet_desk", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "hardware_panel", "desktop_panel", "hardware_terminal", "task_tools", "markdown", "conversation_ui", "assistant", "backends", "ui_helpers", "model_health", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "hardware_resources", "browser_resources", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "channels", "resources", "mail_task", "mail_cards", "mail_resources", "command_palette", "onboarding", "mcp_page", "project_list", "workspace_viewer", "workspace_terminal"],
+    "app.js": ["api", "i18n", "icons", "lazy_page", "pet_approvals", "pet_workbench", "pet_desk", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "hardware_panel", "terminal_assets", "desktop_panel", "hardware_terminal", "task_tools", "markdown", "conversation_ui", "assistant", "backends", "ui_helpers", "model_health", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "hardware_resources", "browser_resources", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "channels", "resources", "mail_task", "mail_cards", "mail_resources", "command_palette", "onboarding", "mcp_page", "project_list", "workspace_viewer", "workspace_terminal"],
     "project_list.js": ["api", "i18n", "icons"],
     "workspace_viewer.js": ["api", "i18n", "icons", "workspace_terminal"],
     "workspace_terminal.js": ["api", "i18n", "icons", "terminal_assets"],
@@ -121,7 +148,7 @@ async function buildModules() {
     "task_vault_skills.js": ["api"],
     "model_source_picker.js": ["i18n"],
     "channels.js": ["api", "icons", "i18n", "model_source_picker"],
-    "pet_desk.js": ["i18n", "pet_approvals", "pet_lifecycle", "ui_helpers"],
+    "pet_desk.js": ["i18n", "icons", "pet_approvals", "pet_lifecycle", "ui_helpers"],
     "pet_lifecycle.js": ["i18n"],
     "assistant.js": ["api", "i18n", "pet_bubble", "pet_character", "pet_navigation", "model_source_picker", "pet_inspection_settings"],
     "pet_inspection_settings.js": ["i18n"],
@@ -176,12 +203,12 @@ async function buildProduction() {
   if (!entry) throw new Error("production build produced no entry chunk");
   const jsHash = contentHash(entry.text);
 
-  const [styles, terminalStyles] = await readStyles();
-  const mailStyles = await readFile(resolve(source, "src", "mail.css"), "utf8");
+  const [styles, terminalStyles, viewerStyles] = await readStyles();
   const cssOptions = {loader: "css", minify: true, charset: "utf8", legalComments: "none"};
-  const [css, terminalCSS] = await Promise.all([
-    esbuild.transform(`${styles}\n${mailStyles}`, cssOptions),
+  const [css, terminalCSS, viewerCSS] = await Promise.all([
+    esbuild.transform(styles, cssOptions),
     esbuild.transform(terminalStyles, cssOptions),
+    esbuild.transform(viewerStyles, cssOptions),
   ]);
   const cssHash = contentHash(css.code);
 
@@ -196,6 +223,7 @@ async function buildProduction() {
     ...jsOutputs.map(file => Buffer.from(file.text, "utf8")),
     Buffer.from(css.code, "utf8"),
     Buffer.from(terminalCSS.code, "utf8"),
+    Buffer.from(viewerCSS.code, "utf8"),
     ...vendorContent,
   ]));
 
@@ -213,6 +241,7 @@ async function buildProduction() {
   }
   await writeFile(resolve(output, `styles.${cssHash}.css`), css.code);
   await writeFile(resolve(output, "workspace-terminal.css"), terminalCSS.code);
+  await writeFile(resolve(output, "workspace-viewer.css"), viewerCSS.code);
 
   const template = await readFile(resolve(source, "index.html"), "utf8");
   // The file name stays the app bundle hash (that is the true cache key); the
