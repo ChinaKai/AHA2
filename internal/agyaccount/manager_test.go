@@ -189,6 +189,22 @@ func TestReconcileKeepsCompletedSoftDeletes(t *testing.T) {
 	}
 }
 
+func TestCanceledNewImportLeavesNoTombstone(t *testing.T) {
+	manager, _ := testManager(t)
+	imported, err := manager.saveImportedCredential(t.Context(), domain.AgyAccount{}, "canceled@example.test", syntheticToken, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.restoreNativeImportLocked(domain.AgyAccount{}, imported, imported.Email, "", false)
+	items, err := manager.store.ListAgyAccountsIncludingDeleted(t.Context())
+	if err != nil || len(items) != 0 {
+		t.Fatalf("canceled import left a catalog tombstone: %#v err=%v", items, err)
+	}
+	if len(manager.secrets.AgyCredentialRefs()) != 0 {
+		t.Fatal("canceled import left a credential")
+	}
+}
+
 func TestAccountLockCancellationAndIsolation(t *testing.T) {
 	manager := New(nil, nil, nil)
 	release, err := manager.LockAccount(t.Context(), "shared")

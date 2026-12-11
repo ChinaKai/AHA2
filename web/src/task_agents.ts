@@ -297,7 +297,7 @@ export function renderAgentTurnCard(
 }
 
 function agentSummary(agent: TaskAgent): string {
-  const runtime = [agent.backend, agent.model_name || agent.model_id, agent.claude_account_name].filter(Boolean).join(" · ");
+  const runtime = [agent.backend, agent.model_name || agent.model_id, agent.agy_account_name, agent.claude_account_name].filter(Boolean).join(" · ");
   return runtime || (agent.inherit_main ? "继承 Main 配置" : "等待配置");
 }
 
@@ -550,9 +550,11 @@ function renderAgentConfigCard(item: ConversationItem): string {
   const rows = inherited ? [["配置", "继承 Main"]] : [
     ["Backend", String(payload.backend || "-")],
     ["模型", `${["official", "claude_native", "agy_native"].includes(String(payload.model_source)) ? "Official" : "Env"} · ${String(payload.model_name || payload.wire_model || "-")}`],
-    ...(payload.model_source === "claude_native"
-      ? [["账号", String(payload.claude_account_name || payload.claude_account_id || t("task.account.workspace"))]]
-      : payload.codex_account_name ? [["账号", String(payload.codex_account_name)]] : []),
+    ...(payload.model_source === "agy_native"
+      ? [["账号", String(payload.agy_account_name || payload.agy_account_id || t("task.account.workspace"))]]
+      : payload.model_source === "claude_native"
+        ? [["账号", String(payload.claude_account_name || payload.claude_account_id || t("task.account.workspace"))]]
+        : payload.codex_account_name ? [["账号", String(payload.codex_account_name)]] : []),
     ["推理", String(payload.reasoning_effort || "-")],
     ...(payload.backend === "codex" ? [
       ["Fast", payload.fast_mode ? "开启" : "关闭"],

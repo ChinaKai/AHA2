@@ -200,6 +200,7 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 	models := map[string]domain.Model{}
 	unavailableModels := map[string]string{}
 	codexAccounts := map[string]string{}
+	agyAccountNames := map[string]string{}
 	claudeAccountNames := map[string]string{}
 	for index := range agents {
 		agents[index].RuntimeConfigValid = false
@@ -215,6 +216,18 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 		agents[index].CodexAccountID = snapshot.CodexAccountID
 		agents[index].AgyAccountID = snapshot.AgyAccountID
 		agents[index].ClaudeAccountID = snapshot.ClaudeAccountID
+		if id := snapshot.AgyAccountID; id != "" {
+			name, loaded := agyAccountNames[id]
+			if !loaded {
+				// Historical Agents keep the account name after a soft delete;
+				// store.AgyAccount deliberately returns deleted rows.
+				if account, err := s.store.AgyAccount(ctx, id); err == nil {
+					name = emptyAs(account.Label, account.Email)
+				}
+				agyAccountNames[id] = name
+			}
+			agents[index].AgyAccountName = name
+		}
 		if id := snapshot.ClaudeAccountID; id != "" {
 			name, loaded := claudeAccountNames[id]
 			if !loaded {
@@ -608,6 +621,12 @@ func (s *Service) recordAgentConfigUpdate(
 			}
 		}
 	}
+	agyAccountName := ""
+	if agent.AgyAccountID != "" {
+		if account, err := s.store.AgyAccount(ctx, agent.AgyAccountID); err == nil {
+			agyAccountName = emptyAs(account.Label, account.Email)
+		}
+	}
 	claudeAccountName := ""
 	if agent.ClaudeAccountID != "" {
 		if account, err := s.store.ClaudeAccount(ctx, agent.ClaudeAccountID); err == nil {
@@ -634,7 +653,7 @@ func (s *Service) recordAgentConfigUpdate(
 			"task_id": agent.TaskID, "agent_id": agent.AgentID, "backend": agent.Backend,
 			"model_source": agent.ModelSource, "model_id": agent.ModelID, "model_name": modelName,
 			"wire_model": agent.WireModel, "codex_account_id": agent.CodexAccountID, "agy_account_id": agent.AgyAccountID, "claude_account_id": agent.ClaudeAccountID,
-			"codex_account_name": accountName, "claude_account_name": claudeAccountName,
+			"codex_account_name": accountName, "agy_account_name": agyAccountName, "claude_account_name": claudeAccountName,
 			"previous_backend": previous.Backend, "previous_model_source": previous.ModelSource,
 			"previous_model_id": previous.ModelID, "previous_wire_model": previous.WireModel,
 			"previous_codex_account_id": previous.CodexAccountID, "previous_agy_account_id": previous.AgyAccountID, "previous_claude_account_id": previous.ClaudeAccountID,

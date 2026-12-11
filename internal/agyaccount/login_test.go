@@ -141,8 +141,8 @@ func TestCancelLoginStopsProcessAndMarksCancelled(t *testing.T) {
 	if current, _ := manager.Login(login.ID); current.Status != LoginCancelled {
 		t.Fatal("login status was overwritten after cancel")
 	}
-	if items, err := manager.List(t.Context()); err != nil || len(items) != 0 {
-		t.Fatal("cancelled login created an account")
+	if items, err := manager.store.ListAgyAccountsIncludingDeleted(t.Context()); err != nil || len(items) != 0 {
+		t.Fatal("cancelled login left a catalog row")
 	}
 	if _, err := manager.CancelLogin("missing"); !errors.Is(err, ErrLoginNotFound) {
 		t.Fatal("missing login cancel did not report not-found")

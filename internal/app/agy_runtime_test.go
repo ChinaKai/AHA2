@@ -189,6 +189,19 @@ func TestAgyTurnAccountIsolationAndRefresh(t *testing.T) {
 	if err != nil || result.Agent.AgyAccountID != b.ID {
 		t.Fatalf("agent account switch failed: %v", err)
 	}
+	page, err := fixture.database.ConversationPageForAgent(ctx, first.ID, "main", 0, 0, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configAccountFound := false
+	for _, item := range page.Items {
+		if item.Kind == "agent_config_updated" && item.Payload["agy_account_name"] == b.Label {
+			configAccountFound = true
+		}
+	}
+	if !configAccountFound {
+		t.Fatalf("config update record did not keep the agy account name: %#v", page.Items)
+	}
 	switched := fixture.submit(t, first)
 	switchedRun := executor.awaitStart(t, "first")
 	if switchedRun.AgyProfileDir == firstRun.AgyProfileDir || switchedRun.ProviderSessionID != "" {
@@ -199,6 +212,97 @@ func TestAgyTurnAccountIsolationAndRefresh(t *testing.T) {
 	if result, err := fixture.service.ApplyAgentConfig(ctx, first.ID, "main", UpdateAgentConfigInput{AgyAccountID: &empty}); err != nil || result.Agent.AgyAccountID != "" {
 		t.Fatalf("could not restore host login: %v", err)
 	}
+}
+
+func TestAgySoftDeleteKeepsTaskTurnAndSessionHistory(t *testing.T) {
+	ctx := t.Context()
+	finished := make(chan struct{})
+	close(finished)
+	executor := agyTurnExecutor{started: make(chan ExecutionRequest, 1), proceed: map[string]chan struct{}{"History": finished}}
+	fixture := newAgyTurnFixture(t, executor)
+	service, database := fixture.service, fixture.database
+	manager := agyaccount.New(database, fixture.secrets, nil)
+	service.SetAgyAccountManager(manager)
+	account := fixture.seedAccount(t, "owner@example.test", "History Account", agyTurnToken)
+	task := fixture.createTask(t, "History", account.ID)
+	otherTask, err := service.CreateTask(ctx, CreateTaskInput{
+		ProjectID: "project-agy", WorkspaceID: "workspace-agy", Title: "Can no longer run", Request: "test",
+		Isolation: "inplace", Backend: "agy", ModelSource: domain.ModelSourceAgyNative,
+		AgyAccountID: account.ID, Filesystem: "danger-full-access", Approval: "never", CollaborationMode: "single",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := fixture.submit(t, task)
+	executor.awaitStart(t, "History")
+	waitForTurn(t, database, turn.ID, domain.TurnSucceeded)
+	if err := service.CompleteTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The Turn goroutine publishes its terminal status just before its deferred
+	// unlock runs; wait for the lock instead of racing it.
+	waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+	unlock, err := manager.LockAccount(waitCtx, account.ID)
+	cancelWait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := manager.Delete(ctx, account.ID); err != nil {
+		t.Fatalf("delete an account referenced by Task, Agent, Turn and session: %v", err)
+	}
+	waitForAgyAccountDeletion(t, database, fixture.secrets, account)
+	history, err := database.Task(ctx, task.ID)
+	if err != nil || history.Status != domain.TaskCompleted || history.RuntimeConfigSnapshotID != task.RuntimeConfigSnapshotID {
+		t.Fatalf("completed Task changed after deletion: %v", err)
+	}
+	agents, err := service.TaskAgents(ctx, task.ID)
+	if err != nil || len(agents) != 1 || agents[0].Status != "idle" || agents[0].AgyAccountID != account.ID ||
+		agents[0].AgyAccountName != account.Label || agents[0].RuntimeConfigValid {
+		t.Fatalf("historical Agent lost its account details or remained runnable: %+v (%v)", agents, err)
+	}
+	savedTurn, err := database.Turn(ctx, turn.ID)
+	if err != nil || savedTurn.Status != domain.TurnSucceeded || savedTurn.BackendSessionID == "" {
+		t.Fatalf("finished Turn or session link changed: %v", err)
+	}
+	for _, id := range []string{history.RuntimeConfigSnapshotID, agents[0].RuntimeConfigSnapshotID, savedTurn.RuntimeConfigSnapshotID} {
+		snapshot, err := database.RuntimeSnapshot(ctx, id)
+		if err != nil || snapshot.AgyAccountID != account.ID {
+			t.Fatalf("historical snapshot lost the account: %v", err)
+		}
+	}
+	sessions, err := database.ListBackendSessionsForTask(ctx, task.ID)
+	if err != nil || len(sessions) != 1 || sessions[0].ID != savedTurn.BackendSessionID || sessions[0].AgyAccountID != account.ID {
+		t.Fatalf("historical session lost the account: %v", err)
+	}
+	if _, err := service.CreateTask(ctx, CreateTaskInput{
+		ProjectID: "project-agy", WorkspaceID: "workspace-agy", Title: "Rejected", Request: "test",
+		Isolation: "inplace", Backend: "agy", ModelSource: domain.ModelSourceAgyNative,
+		AgyAccountID: account.ID, Filesystem: "danger-full-access", Approval: "never", CollaborationMode: "single",
+	}); !errors.Is(err, agyaccount.ErrAccountUnavailable) {
+		t.Fatalf("create with deleted account: %v", err)
+	}
+	if _, err := service.SubmitAgentMessage(ctx, otherTask.ID, "main", "test"); err == nil || !strings.Contains(err.Error(), "agy 账号凭据不可用") {
+		t.Fatalf("new Turn with deleted account: %v", err)
+	}
+}
+
+func waitForAgyAccountDeletion(t *testing.T, database *store.Store, vault *secrets.FileStore, account domain.AgyAccount) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		item, err := database.AgyAccount(t.Context(), account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Status == domain.AgyAccountDeleted && !item.DeletionPending {
+			if _, ok := vault.AgyCredential(account.CredentialRef); ok {
+				t.Fatal("deleted credential remains")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("account deletion did not finish")
 }
 
 func TestAgyTurnUnconfirmedShutdownPreservesProfileToken(t *testing.T) {

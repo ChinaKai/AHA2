@@ -75,19 +75,22 @@ func (s *Store) migrateAgyAccountSoftDelete(ctx context.Context) error {
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=189)`).Scan(&applied); err != nil {
 		return err
 	}
-	if !applied {
-		columns, err := tableColumnsTx(ctx, tx, "agy_accounts")
-		if err != nil {
+	if applied {
+		// The column and trigger replacement commit atomically with this
+		// version, so a normal open does not rewrite schema objects.
+		return tx.Commit()
+	}
+	columns, err := tableColumnsTx(ctx, tx, "agy_accounts")
+	if err != nil {
+		return err
+	}
+	if !columns["status"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE agy_accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`); err != nil {
 			return err
 		}
-		if !columns["status"] {
-			if _, err := tx.ExecContext(ctx, `ALTER TABLE agy_accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(189, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
-			return err
-		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(189, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
 	}
 	if err := ensureAgyAccountGuardTriggers(ctx, tx); err != nil {
 		return err
@@ -230,6 +233,15 @@ func (s *Store) MarkAgyAccountForDeletion(ctx context.Context, id string) (domai
 	return scanAgyAccount(s.db.QueryRowContext(ctx, `
 		UPDATE agy_accounts SET deletion_pending=1 WHERE id=? AND status<>'deleted'
 		RETURNING `+agyAccountColumns, id))
+}
+
+// DiscardAgyAccountImport removes a row created by an import or login that was
+// rolled back before the account was ever exposed. It is not a user deletion
+// and must not leave a soft-deleted tombstone behind.
+func (s *Store) DiscardAgyAccountImport(ctx context.Context, id, credentialRef string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM agy_accounts
+		WHERE id=? AND credential_ref=? AND deletion_pending=0 AND status<>'deleted'`, id, credentialRef)
+	return err
 }
 
 // FinishAgyAccountDeletion keeps the row so historical snapshots can still

@@ -120,11 +120,13 @@ func (m *Manager) restoreNativeImport(previous, imported domain.AgyAccount, emai
 func (m *Manager) restoreNativeImportLocked(previous, imported domain.AgyAccount, email, previousCredential string, hadPrevious bool) {
 	ctx := context.Background()
 	if previous.ID == "" {
+		// The account never became visible: remove the row instead of leaving
+		// a soft-deleted tombstone from a canceled login.
 		m.mu.Lock()
-		item, err := m.store.MarkAgyAccountForDeletion(ctx, imported.ID)
+		err := m.store.DiscardAgyAccountImport(ctx, imported.ID, imported.CredentialRef)
 		m.mu.Unlock()
 		if err == nil {
-			_ = m.finishDeletion(ctx, item)
+			_ = m.secrets.DeleteAgyCredential(imported.CredentialRef)
 		}
 		return
 	}

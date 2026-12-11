@@ -894,6 +894,7 @@ export interface TaskAgent {
   wire_model?: string;
   codex_account_id?: string;
   agy_account_id?: string;
+  agy_account_name?: string;
   claude_account_id?: string;
   claude_account_name?: string;
   account_mode?: "workspace" | "managed";

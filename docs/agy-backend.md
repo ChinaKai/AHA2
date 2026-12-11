@@ -45,7 +45,7 @@ OAuth 与本机导入共用同一条原生 token 路径：解析并核对邮箱�
 
 在创建 Task 或编辑 agy Agent 时，选择「agy 账号」。默认选项使用 Workspace 主机的既有登录。检测报告显示已安装 agy 但暂未取得主机模型列表时，可选择已导入账号和「CLI 当前模型」。指定其他模型时，运行中的 CLI 会验证它是否对所选账号可用。
 
-`POST /api/v1/tasks` 接受可选的 `agy_account_id`，配合 `backend: "agy"` 和 `model_source: "agy_native"`。对 `PATCH /api/v1/tasks/{id}/agents/{agent}`，省略此字段会保留已有 agy 账号，传空字符串恢复主机默认登录。账号仍被 Task、Agent、Turn 或后端会话引用时，删除返回冲突，历史引用也计入。
+`POST /api/v1/tasks` 接受可选的 `agy_account_id`，配合 `backend: "agy"` 和 `model_source: "agy_native"`。对 `PATCH /api/v1/tasks/{id}/agents/{agent}`，省略此字段会保留已有 agy 账号，传空字符串恢复主机默认登录。删除账号是软删除：历史 Task、Agent、Turn 和会话引用都不再阻塞删除；只有正在运行并持有该账号锁的 Turn 会让删除返回 409，等 Turn 结束后即可删除。
 
 AHA 在同一服务进程内串行使用同一个账号，其他账号可以同时运行。CLI 的 profile 按后端会话保存在 Workspace 用户目录下的 `.aha2-agy-profiles`，与 Git checkout 分开。切换账号会开启新会话。AHA 在 Turn 内写入 `antigravity-cli/antigravity-oauth-token`，进程退出后核对邮箱和文件格式，再把刷新后的凭据写回加密存储，并清理运行时的 token 文件。POSIX profile 和 token 权限分别为 `0700` 和 `0600`，Windows 通过用户 ACL 限制访问。使用相同操作系统账户的进程仍能读取运行中的 profile。AHA 进程崩溃、无法确认远程进程退出或无法写回加密存储时，执行主机上可能保留 token 文件。恢复前确认旧进程已经退出，再按需从该 profile 安全回收或删除凭据文件。
 
