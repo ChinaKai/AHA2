@@ -85,10 +85,12 @@ func (s *Server) serveWeb(writer http.ResponseWriter, request *http.Request) {
 	_, _ = writer.Write(responseData)
 }
 
-// localizeIndex aligns the first HTML paint with the owner's saved language.
+// localizeIndex aligns the first HTML paint with the owner's saved settings.
 // The boot card itself is language-neutral (logo plus spinner), but the html
 // lang attribute and any surrounding text should not wait for the Web bundle to
-// fetch general settings.
+// fetch general settings. The desktop interface scale and font size go on the
+// same tag: ui-scale.js reads them in the head, so a new browser, a cleared
+// cache or a private window paints at the saved size without a flash.
 func (s *Server) localizeIndex(data []byte, request *http.Request) []byte {
 	if s.store == nil {
 		return data
@@ -106,9 +108,12 @@ func (s *Server) localizeIndex(data []byte, request *http.Request) []byte {
 		}
 	}
 	if language != domain.LanguageEnglish {
-		return data
+		language = domain.LanguageSimplified
 	}
-	return bytes.ReplaceAll(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="en-US">`))
+	// Both values come from fixed whitelists, so they are safe in an attribute.
+	tag := fmt.Sprintf(`<html lang="%s" data-ui-scale-preference="%s" data-font-scale-preference="%s">`,
+		language, domain.NormalizeUIScale(settings.UIScale), domain.NormalizeFontScale(settings.FontScale))
+	return bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(tag), 1)
 }
 
 // hashedAssetName reports whether the build stamped a content hash into the

@@ -1,6 +1,7 @@
-// task-1083: Settings -> Font size (this browser only) and the stylesheet
-// split that pays for it. Reads web/build and web/dist, so run the Web build
-// first (npm test does not build).
+// task-1083 / task-1086: Settings -> Font size and interface scale, saved on
+// the server and applied on desktop only, plus the stylesheet split that pays
+// for it. Reads web/build and web/dist, so run the Web build first (npm test
+// does not build).
 import assert from "node:assert/strict";
 import {readFile, readdir} from "node:fs/promises";
 import {resolve} from "node:path";
@@ -9,83 +10,141 @@ import vm from "node:vm";
 
 const root = resolve(import.meta.dirname, "..");
 
-// Runs the head script against a stub document; storage is a Map, or null for
-// a browser that refuses local storage.
-async function boot(storage) {
-  const script = await readFile(resolve(root, "src/assets/assistant/ui-scale.js"), "utf8");
+// Runs the head script against a stub document. `injected` is what the server
+// wrote onto <html>; storage holds old per-browser values that must be ignored.
+async function boot(injected = {}, {width = 1440, height = 900, touchOnly = false, file = "src/assets/assistant/ui-scale.js"} = {}) {
+  const script = await readFile(resolve(root, file), "utf8");
   const properties = new Map();
   const listeners = [];
-  const documentElement = {dataset: {}, style: {zoom: "", setProperty: (name, value) => properties.set(name, value)}};
+  const attributes = new Set();
+  const documentElement = {
+    dataset: {...injected},
+    style: {zoom: "", setProperty: (name, value) => properties.set(name, value)},
+    toggleAttribute: (name, force) => force ? attributes.add(name) : attributes.delete(name),
+  };
+  const media = {matches: touchOnly, listeners: [], addEventListener(type, listener) { this.listeners.push(listener); }};
   const context = {
     document: {documentElement},
-    innerWidth: 1440,
-    innerHeight: 900,
-    window: {addEventListener: (type, listener) => listeners.push([type, listener])},
-    localStorage: {
-      getItem(key) {
-        if (!storage) throw new Error("SecurityError");
-        return storage.get(key) ?? null;
-      },
+    innerWidth: width,
+    innerHeight: height,
+    matchMedia: query => {
+      assert.equal(query, "(pointer: coarse) and (hover: none)");
+      return media;
     },
+    window: {addEventListener: (type, listener) => listeners.push([type, listener])},
+    localStorage: {getItem: () => { throw new Error("ui-scale.js must not read local storage"); }},
   };
   vm.runInNewContext(script, context);
-  const resize = () => listeners.filter(([type]) => type === "resize").forEach(([, listener]) => listener());
-  return {dataset: documentElement.dataset, properties, zoom: () => documentElement.style.zoom, resize};
+  const resize = (nextWidth = context.innerWidth, nextHeight = context.innerHeight) => {
+    context.innerWidth = nextWidth;
+    context.innerHeight = nextHeight;
+    listeners.filter(([type]) => type === "resize").forEach(([, listener]) => listener());
+  };
+  return {
+    dataset: documentElement.dataset, properties, resize, media,
+    zoom: () => documentElement.style.zoom,
+    mobile: () => attributes.has("data-mobile-scale"),
+  };
 }
 
-test("the head script applies the saved font size before the app loads", async () => {
+test("the head script applies the server-injected sizes before the app loads", async () => {
   for (const [saved, preference, scale] of [
     [undefined, "100", "1"], ["110", "110", "1.1"], ["120", "120", "1.2"], ["130", "130", "1.3"],
-    ["100", "100", "1"], ["999", "100", "1"], ["1.2", "100", "1"], ["", "100", "1"],
+    ["150", "150", "1.5"], ["175", "175", "1.75"], ["200", "200", "2"],
+    ["100", "100", "1"], ["999", "100", "1"], ["1.2", "100", "1"], ["", "100", "1"], ["125", "100", "1"],
   ]) {
-    const storage = new Map(saved === undefined ? [] : [["aha2.font-scale", saved]]);
-    const page = await boot(storage);
-    assert.equal(page.dataset.fontScalePreference, preference, `stored ${saved}`);
-    assert.equal(page.properties.get("--font-scale"), scale, `stored ${saved}`);
+    const page = await boot(saved === undefined ? {} : {fontScalePreference: saved});
+    assert.equal(page.dataset.fontScalePreference, preference, `injected ${saved}`);
+    assert.equal(page.properties.get("--font-scale"), scale, `injected ${saved}`);
   }
+  for (const [saved, preference, zoom] of [[undefined, "auto", "1"], ["125", "125", "1.25"], ["200", "200", "2"], ["110", "auto", "1"], ["x", "auto", "1"]]) {
+    const page = await boot(saved === undefined ? {} : {uiScalePreference: saved});
+    assert.equal(page.dataset.uiScalePreference, preference, `injected ui ${saved}`);
+    assert.equal(page.zoom(), zoom, `injected ui ${saved}`);
+  }
+  // The shipped (minified) copy behaves the same.
+  const shipped = await boot({uiScalePreference: "150", fontScalePreference: "200"}, {file: "dist/assets/assistant/ui-scale.js"});
+  assert.equal(shipped.zoom(), "1.5");
+  assert.equal(shipped.properties.get("--font-scale"), "2");
+  assert.doesNotMatch(await readFile(resolve(root, "dist/assets/assistant/ui-scale.js"), "utf8"), /\/\/|\/\*/, "shipped without comments");
 });
 
 test("font size and interface scale are independent and both re-apply on resize", async () => {
-  const page = await boot(new Map([["aha2.font-scale", "120"], ["aha2.ui-scale", "150"]]));
+  const page = await boot({fontScalePreference: "120", uiScalePreference: "150"});
   assert.equal(page.zoom(), "1.5");
   assert.equal(page.properties.get("--ui-scale"), "1.5");
   assert.equal(page.properties.get("--font-scale"), "1.2");
   // The settings page writes the dataset and dispatches resize.
-  page.dataset.fontScalePreference = "130";
+  page.dataset.fontScalePreference = "200";
   page.resize();
-  assert.equal(page.properties.get("--font-scale"), "1.3");
+  assert.equal(page.properties.get("--font-scale"), "2");
   assert.equal(page.zoom(), "1.5", "changing the font size leaves the zoom alone");
   page.dataset.uiScalePreference = "100";
   page.resize();
   assert.equal(page.zoom(), "1");
-  assert.equal(page.properties.get("--font-scale"), "1.3", "changing the zoom leaves the font size alone");
+  assert.equal(page.properties.get("--font-scale"), "2", "changing the zoom leaves the font size alone");
 });
 
-test("blocked local storage falls back to 100% text and auto scale", async () => {
-  const page = await boot(null);
-  assert.equal(page.dataset.fontScalePreference, "100");
-  assert.equal(page.dataset.uiScalePreference, "auto");
-  assert.equal(page.properties.get("--font-scale"), "1");
+test("mobile viewports ignore the saved desktop sizes and resize switches back and forth", async () => {
+  const saved = {uiScalePreference: "200", fontScalePreference: "200"};
+  const phone = await boot(saved, {width: 390, height: 844});
+  assert.equal(phone.mobile(), true);
+  assert.equal(phone.zoom(), "1");
+  assert.equal(phone.properties.get("--ui-scale"), "1");
+  assert.equal(phone.properties.get("--font-scale"), "1");
+  assert.equal(phone.dataset.uiScalePreference, "200", "the saved value is kept, only not applied");
+  // 760 is mobile, 761 desktop (styles.css: max-width 760px).
+  phone.resize(760, 900);
+  assert.equal(phone.mobile(), true);
+  phone.resize(761, 900);
+  assert.equal(phone.mobile(), false);
+  assert.equal(phone.zoom(), "2");
+  assert.equal(phone.properties.get("--font-scale"), "2");
+  phone.resize(700, 900);
+  assert.equal([phone.mobile(), phone.zoom(), phone.properties.get("--font-scale")].join(), "true,1,1");
+
+  // The breakpoint is the window, not the zoomed layout: 1440 at 200% is a
+  // 720px layout but still a desktop.
+  const desktop = await boot(saved, {width: 1440, height: 900});
+  assert.equal([desktop.mobile(), desktop.zoom(), desktop.properties.get("--font-scale")].join(), "false,2,2");
+
+  // A touch-screen laptop (fine pointer that hovers) stays desktop; a
+  // touch-only phone held sideways is mobile even past 760px.
+  const laptop = await boot(saved, {width: 1366, height: 768, touchOnly: false});
+  assert.equal(laptop.mobile(), false);
+  const landscape = await boot(saved, {width: 915, height: 412, touchOnly: true});
+  assert.equal([landscape.mobile(), landscape.zoom()].join(), "true,1");
+  const tablet = await boot(saved, {width: 1180, height: 820, touchOnly: true});
+  assert.equal(tablet.mobile(), false, "a large touch tablet keeps the desktop sizes");
+  // Docking a keyboard/mouse flips the media query without a resize.
+  landscape.media.matches = false;
+  landscape.media.listeners.forEach(listener => listener());
+  assert.equal([landscape.mobile(), landscape.zoom()].join(), "false,2");
 });
 
-test("the settings card offers the font size next to, not instead of, the interface scale", async () => {
+test("the settings card saves both sizes to the server and hides them on mobile", async () => {
   const source = await readFile(resolve(root, "src/main.ts"), "utf8");
   assert.match(source, /<select id="ui-scale-setting">/);
   assert.match(source, /<select id="font-scale-setting">/);
-  assert.match(source, /const fontScaleOptions = \["100", "110", "120", "130"\];/);
-  // Stored per browser under the same scheme as the interface scale; never
-  // sent to the settings API.
-  assert.match(source, /localStorage\.setItem\(`aha2\.\$\{name\}`, value\)/);
-  assert.match(source, /\["font-scale", "fontScalePreference", fontScaleOptions\]/);
+  assert.match(source, /const fontScaleOptions = \["100", "110", "120", "130", "150", "175", "200"\];/);
+  assert.match(source, /\["font-scale", "fontScalePreference", "font_scale"\]/);
+  assert.equal((source.match(/class="language-settings-field desktop-scale"/g) || []).length, 2);
+  assert.doesNotMatch(source, /aha2\.(?:ui|font)-scale/, "no per-browser copy any more");
+  const css = await readFile(resolve(root, "src/styles.css"), "utf8");
+  assert.match(css, /\[data-mobile-scale\] \.desktop-scale \{ display: none; \}/);
   const {t, applyLocale} = await import(resolve(root, "build/i18n.js"));
-  for (const [locale, title, labels] of [
-    ["zh-CN", "字体大小", ["标准 100%", "偏大 110%", "大 120%", "特大 130%"]],
-    ["en-US", "Font size", ["Standard 100%", "Large 110%", "Larger 120%", "Largest 130%"]],
+  for (const [locale, title, labels, note] of [
+    ["zh-CN", "字体大小", ["标准 100%", "偏大 110%", "大 120%", "特大 130%", "超大 150%", "巨大 175%", "最大 200%"], /保存到服务端，仅桌面端生效/],
+    ["en-US", "Font size", ["Standard 100%", "Large 110%", "Larger 120%", "Very large 130%", "Extra large 150%", "Huge 175%", "Maximum 200%"], /Saved on the server; desktop only/],
   ]) {
     applyLocale(locale);
     assert.equal(t("fontScale.title"), title);
-    assert.deepEqual(["100", "110", "120", "130"].map(value => t(`fontScale.${value}`)), labels);
-    assert.notEqual(t("fontScale.note"), "fontScale.note");
+    assert.deepEqual(["100", "110", "120", "130", "150", "175", "200"].map(value => t(`fontScale.${value}`)), labels);
+    for (const key of ["fontScale.note", "uiScale.note"]) {
+      assert.match(t(key), note, `${locale} ${key}`);
+      assert.doesNotMatch(t(key), /浏览器|browser/i, `${locale} ${key}`);
+    }
+    assert.notEqual(t("scale.saveFailed"), "scale.saveFailed");
   }
 });
 

@@ -3738,7 +3738,8 @@ test("i18n catalogs and language preference are wired into the shell", async () 
 
   assert.match(api, /\/api\/v1\/settings\/general/);
   assert.match(main, /id="language-setting"/);
-  assert.match(main, /api\.updateGeneralSettings\(language\)/);
+  // Partial update: the language select sends only the language.
+  assert.match(main, /api\.updateGeneralSettings\(\{language\}\)/);
   assert.match(main, /applyLocale\(result\.general\.language\)/);
   assert.match(main, /generalSettings: \{language: "auto"\}/);
 });
@@ -4151,6 +4152,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // (loaded with the viewer chunk, about 1.7 KB gzip) and spends part of that
   // on the font-size setting and the pet workspace link: 302,817 on 01de614,
   // 302,606 after. The budget stays.
+  // task-1086 saves the interface scale and font size on the server and ships
+  // ui-scale.js minified (its comments were 40% of its bytes): 302,596 on
+  // d0441ce, 302,627 after. The budget stays.
   const FIRST_SCREEN_GZIP_BUDGET = 302848;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

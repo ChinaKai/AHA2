@@ -60,6 +60,7 @@ const fixtures = {
   ["tasks/"+task.id+"/channel-routes"]:{destinations:[],contacts:[],members:[]},
 };
 const eventStreams=new Set();
+const settingWrites=[];
 const server = createServer(async (req,res)=>{
   const {pathname} = new URL(req.url,"http://localhost");
   if (pathname === "/api/v1/events") {
@@ -77,6 +78,14 @@ const server = createServer(async (req,res)=>{
     history.push({...history.at(-1),id:"message-"+(history.length+1),sequence:history.length+1,summary:"新消息，用来验证跳到最新。"});
     return res.writeHead(204).end();
   }
+  // Like the Go server: a partial PUT is merged and index.html carries the
+  // saved scales (internal/httpapi/web.go localizeIndex).
+  if (pathname === "/api/v1/settings/general" && req.method === "PUT") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    Object.assign(fixtures["settings/general"].general, JSON.parse(body));
+    settingWrites.push(JSON.parse(body));
+  }
   if (pathname.startsWith("/api/v1/")) {
     const key = pathname.slice(8);
     const value = key.endsWith("/conversation")
@@ -88,7 +97,11 @@ const server = createServer(async (req,res)=>{
     const name = pathname === "/" ? "/index.html" : pathname;
     if (!/^\/[a-zA-Z0-9/_.-]+$/.test(name) || name.includes("..")) return res.writeHead(404).end();
     const file = name.startsWith("/modules/") ? "web/build/"+name.slice(9) : "web/dist"+name;
-    const data = await readFile(resolve(root,file));
+    let data = await readFile(resolve(root,file));
+    if (name === "/index.html") {
+      const {ui_scale="auto",font_scale="100"}=fixtures["settings/general"].general;
+      data = String(data).replace('<html lang="zh-CN">',`<html lang="zh-CN" data-ui-scale-preference="${ui_scale}" data-font-scale-preference="${font_scale}">`);
+    }
     res.writeHead(200,{"Content-Type":mime[extname(name)] || "application/octet-stream",
       "Content-Security-Policy":"default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"});
     res.end(data);
@@ -335,14 +348,57 @@ try {
 
   await page.locator("#advanced-settings").click();
   const setting=page.locator("#ui-scale-setting");
+  // Waits for the settings PUT a select change sends.
+  const saved=async (select,value)=>{
+    await Promise.all([page.waitForResponse(response=>response.url().endsWith("/api/v1/settings/general")&&response.request().method()==="PUT"),select.selectOption(value)]);
+  };
   for(const value of ["100","125","150","175","200","auto"]) {
-    await setting.selectOption(value);
+    await saved(setting,value);
     await resize(1920,1080,value==="auto"?1:Number(value)/100);
+    assert.deepEqual(settingWrites.at(-1),{ui_scale:value},"the interface scale is saved on the server");
     await page.reload({waitUntil:"domcontentloaded"});
     await setting.waitFor();
     assert.equal(await setting.inputValue(),value);
     assert.equal(await currentScale(),value==="auto"?1:Number(value)/100);
   }
+  // task-1086: 200% font size at 1440x900, alone and with a 125% interface
+  // scale. The Task header grows instead of cutting its second line, the
+  // status pill and the send button stay on one line, and nothing spills out
+  // of the page. The font size stays at 200% for the xterm check below.
+  await saved(page.locator("#font-scale-setting"),"200");
+  assert.deepEqual(settingWrites.at(-1),{font_scale:"200"});
+  for(const ui of ["auto","125"]) {
+    await saved(setting,ui);
+    await resize(1440,900,ui==="auto"?1:1.25);
+    await goto("task-detail");
+    await page.locator("#message-send").waitFor();
+    const head=await page.evaluate(()=>{
+      const rect=selector=>document.querySelector(selector).getBoundingClientRect();
+      const head=rect(".task-head"),status=document.querySelector("#task-detail-status"),send=document.querySelector("#message-send");
+      const label=send.querySelector(".send-label");
+      return {font:document.documentElement.style.getPropertyValue("--font-scale"),
+        top:Math.min(rect(".task-title-block h1").top,rect(".task-head-subline").top)-head.top,
+        bottom:head.bottom-Math.max(rect(".task-head-subline").bottom,rect(".task-title-block h1").bottom,status.getBoundingClientRect().bottom),
+        statusWrapped:status.scrollWidth>status.clientWidth+1||status.getClientRects().length>1||status.getBoundingClientRect().height>parseFloat(getComputedStyle(status).fontSize)*2.2,
+        sendInside:label.getBoundingClientRect().right<=send.getBoundingClientRect().right+1&&label.getBoundingClientRect().height<parseFloat(getComputedStyle(label).fontSize)*1.8,
+        gridTop:rect(".task-grid").top-head.bottom,
+        overflow:document.scrollingElement.scrollWidth-innerWidth};
+    });
+    assert.equal(head.font,"2");
+    assert.ok(head.top>=0&&head.bottom>=0,`task header clips its lines at ${ui}: ${JSON.stringify(head)}`);
+    assert.ok(!head.statusWrapped,`status pill wrapped at ${ui}`);
+    assert.ok(head.sendInside,`send label wrapped or left the button at ${ui}`);
+    assert.ok(Math.abs(head.gridTop)<=1,`conversation does not start under the header at ${ui}: ${head.gridTop}`);
+    assert.ok(head.overflow<=0,`horizontal overflow at ${ui}`);
+    for(const [name,content] of cases.slice(0,7)) {
+      await goto(name);
+      await page.locator(content).waitFor();
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth+1),
+        name+" horizontal overflow at 200% font, interface "+ui);
+    }
+    await page.locator("#advanced-settings").click();
+  }
+  await saved(setting,"auto");
   await resize(3840,2160,2);
 
   // Real vendored xterm and the real hardware terminal wrapper.
@@ -367,6 +423,8 @@ try {
     return {cols:term.cols,rows:term.rows,font:term.options.fontSize,x:screen.x,y:screen.y,w:screen.width,h:screen.height,W:host.width,H:host.height};
   });
   const grid=await terminalGrid();
+  // 13px at 200% interface scale; the 200% font size does not reach it.
+  assert.equal(await page.evaluate(()=>document.documentElement.style.getPropertyValue("--font-scale")),"2");
   assert.equal(grid.font,26);
   assert.ok(grid.w<=grid.W && grid.h<=grid.H && grid.W-grid.w<grid.w/grid.cols+1 && grid.H-grid.h<grid.h/grid.rows+1);
   const cell=(x,y)=>[grid.x+(x+.25)*grid.w/grid.cols,grid.y+(y+.5)*grid.h/grid.rows];

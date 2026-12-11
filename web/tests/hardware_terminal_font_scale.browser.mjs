@@ -1,10 +1,15 @@
 // task-1085 review M2: Settings -> Font size must not reach the hardware
-// terminal's fixed character grid. On a 390px touch screen the panel draws a
+// terminal's fixed character grid. On a touch screen the panel draws a
 // 13px/15px mirror of the xterm rows; when the build rewrite scaled that font to
 // 16.9px while the rows stayed 15px high, real console output was cut off.
 //
-// Real Chromium as a touch phone (390px, hasTouch), the built bundle with the
-// real vendored xterm, ui-scale.js in the head and aha2.font-scale = 130. Console
+// task-1086: the font size is saved on the server, injected onto <html> and
+// applied on desktop only. Two runs with 200% saved: a 390px touch phone (the
+// setting must not apply at all) and a 1440px touch-screen laptop (it applies,
+// the panel still uses the touch terminal, and the grid keeps its size).
+//
+// Real Chromium, the built bundle with the real vendored xterm and ui-scale.js
+// in the head. Console
 // bytes arrive through the hardware stream the panel replays on mount, exactly as
 // in hardware_copy.browser.mjs. Every output row that holds text is checked: the
 // glyphs fit inside the row vertically and the row does not overflow its width.
@@ -43,7 +48,7 @@ const LONG = Array.from({length: 12}, (_, index) => `${index}`.padStart(2, "0") 
 const CONSOLE_TEXT = `AT+GMR\r\nBOOT gpio=jq yg\r\nTEMP 42C | HUMIDITY 58%\r\n${LONG}\r\nOK\r\n`;
 const STATUS = {connected: true, read_only: false, status: "connected", endpoint: "/dev/ttyUSB0", error: ""};
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+const html = `<!doctype html><html data-font-scale-preference="200"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <script src="/assets/assistant/ui-scale.js"></script><link rel="stylesheet" href="/styles.css"></head>
 <body><div id="app"></div><script src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
 
@@ -106,9 +111,11 @@ const url = `http://127.0.0.1:${server.address().port}`;
 let browser;
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
-  const context = await browser.newContext({viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, deviceScaleFactor: 2});
-  // Stored before ui-scale.js runs in the head, as after a real reload.
-  await context.addInitScript(() => localStorage.setItem("aha2.font-scale", "130"));
+  for (const run of [
+    {name: "390px touch phone", width: 390, height: 844, isMobile: true, scale: 1},
+    {name: "1440px touch laptop", width: 1440, height: 900, isMobile: false, scale: 2},
+  ]) {
+  const context = await browser.newContext({viewport: {width: run.width, height: run.height}, isMobile: run.isMobile, hasTouch: true, deviceScaleFactor: 2});
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -185,26 +192,30 @@ try {
     };
   });
 
-  assert.equal(result.scale, "1.3", "the stored 130% font size was not applied");
+  assert.equal(result.scale, String(run.scale), `${run.name}: wrong font scale`);
   assert.equal(result.touch, true, "the panel did not switch to the touch terminal");
-  assert.equal(result.viewDisplay, "block", "the touch terminal mirror is not showing");
-  assert.equal(result.viewFont, 13, "the terminal mirror font followed the font size setting");
+  // The mirror is the mobile layout's; a wide touch laptop shows xterm itself.
+  assert.equal(result.viewDisplay, run.isMobile ? "block" : "none", `${run.name}: touch terminal mirror display`);
+  if (run.isMobile) assert.equal(result.viewFont, 13, "the terminal mirror font followed the font size setting");
   assert.equal(result.viewOverflowsX, false, "terminal rows are wider than the touch terminal");
-  // The terminal grid is fixed; the chrome around it still grows (10px * 1.3).
-  assert.ok(Math.abs(result.keysFont - 13) < 0.05, `terminal shortcut keys did not follow the font size: ${result.keysFont}`);
-  for (const [name, rows] of [["mirror", result.mirror], ["xterm", result.xterm]]) {
+  // The terminal grid is fixed; the chrome around it follows the font size.
+  // (Soft keys, like the mirror, only show in the mobile layout.)
+  if (run.isMobile) assert.ok(Math.abs(result.keysFont - 10 * run.scale) < 0.05, `${run.name}: terminal shortcut keys did not follow the font size: ${result.keysFont}`);
+  for (const [name, rows] of run.isMobile ? [["mirror", result.mirror], ["xterm", result.xterm]] : [["xterm", result.xterm]]) {
     assert.ok(rows.length >= 5, `${name}: expected the replayed console rows, got ${JSON.stringify(rows.map(row => row.text))}`);
     assert.ok(rows.some(row => row.text.includes("DEADBEEF")) && rows.some(row => row.text.startsWith("OK")), `${name}: console output missing`);
     for (const row of rows) {
-      const label = `${name} row ${JSON.stringify(row.text)} (${row.fontSize}px in ${row.height}px)`;
+      const label = `${run.name} ${name} row ${JSON.stringify(row.text)} (${row.fontSize}px in ${row.height}px)`;
       assert.equal(row.fontSize, 13, `${label}: font size changed`);
       assert.ok(row.inkTop >= -0.5 && row.inkBottom <= row.height + 0.5, `${label}: glyphs clipped vertically (ink ${row.inkTop.toFixed(1)}..${row.inkBottom.toFixed(1)})`);
       assert.ok(row.scrollWidth <= row.width + 1 && row.textWidth <= row.width + 1, `${label}: text ${row.textWidth.toFixed(1)}px overflows ${row.width}px`);
     }
   }
 
-  await page.screenshot({path: resolve(output, "hardware-terminal-font-scale-390.png")});
-  console.log("hardware terminal at 390px touch, 130% font size:", result.mirror.length, "mirror rows,", result.xterm.length, "xterm rows,", `${result.viewFont}px/${result.mirror[0].lineHeight}px`);
+  await page.screenshot({path: resolve(output, `hardware-terminal-font-scale-${run.width}.png`)});
+  console.log(`hardware terminal on a ${run.name}, 200% saved, --font-scale ${result.scale}:`, result.mirror.length, "mirror rows,", result.xterm.length, "xterm rows,", `${result.xterm[0].fontSize}px/${result.xterm[0].lineHeight}px`);
+  await context.close();
+  }
 } finally {
   if (browser) await browser.close();
   server.close();

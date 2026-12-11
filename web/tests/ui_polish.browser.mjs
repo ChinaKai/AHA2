@@ -167,14 +167,21 @@ try {
     await noOverflow(".hardware-resource-row:visible");
 
     await goto("advanced");
-    await page.locator("#ui-scale-setting").waitFor();
-    const alignment = await page.evaluate(() => {
-      const rect = id => document.getElementById(id).getBoundingClientRect();
-      const language = rect("language-setting");
-      const scale = rect("ui-scale-setting");
-      return [Math.abs(language.left - scale.left), Math.abs(language.width - scale.width)];
-    });
-    assert.ok(alignment.every(delta => delta <= 1), alignment.join(", "));
+    if (viewport.width > 760) {
+      await page.locator("#ui-scale-setting").waitFor();
+      const alignment = await page.evaluate(() => {
+        const rect = id => document.getElementById(id).getBoundingClientRect();
+        const language = rect("language-setting");
+        const scale = rect("ui-scale-setting");
+        return [Math.abs(language.left - scale.left), Math.abs(language.width - scale.width)];
+      });
+      assert.ok(alignment.every(delta => delta <= 1), alignment.join(", "));
+    } else {
+      // The interface scale and font size are desktop-only (task-1086).
+      await page.locator("#language-setting").waitFor();
+      assert.equal(await page.locator("#ui-scale-setting").isVisible(), false);
+      assert.equal(await page.locator("#font-scale-setting").isVisible(), false);
+    }
     const svg = view => page.locator('.advanced-tool-card [data-view="' + view + '"]').locator("..").locator("svg").innerHTML();
     assert.notEqual(await svg("prompts"), await svg("mcp"));
     await noOverflow(".advanced-settings-page");

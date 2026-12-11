@@ -4777,7 +4777,7 @@ function modelsView(): string {
 
 const uiScaleOptions = ["auto", "100", "125", "150", "175", "200"];
 // Text-only size, independent of the interface scale; ui-scale.js applies it.
-const fontScaleOptions = ["100", "110", "120", "130"];
+const fontScaleOptions = ["100", "110", "120", "130", "150", "175", "200"];
 
 function advancedSettingsView(): string {
   if (!systemUpdatePage.loaded()) void systemUpdatePage.load();
@@ -4793,11 +4793,11 @@ function advancedSettingsView(): string {
         <option value="en-US" ${language === "en-US" ? "selected" : ""}>${t("language.en")}</option>
       </select></label>
       <p class="field-help">${t("language.note")}</p></div>
-      <div class="language-settings-field"><label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
+      <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
         ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
       </select></label>
       <p class="field-help">${t("uiScale.note")}</p></div>
-      <div class="language-settings-field"><label class="language-settings-control"><span>${t("fontScale.title")}</span><select id="font-scale-setting">
+      <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("fontScale.title")}</span><select id="font-scale-setting">
         ${fontScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.fontScalePreference || "100") === value ? "selected" : ""}>${t(`fontScale.${value}`)}</option>`).join("")}
       </select></label>
       <p class="field-help">${t("fontScale.note")}</p></div>
@@ -4952,26 +4952,33 @@ function dataManagementView(): string {
 }
 
 function bindLanguageSetting(): void {
-  // Both sizes are kept per browser (screens differ); ui-scale.js reapplies
-  // the dataset values on resize.
-  for (const [name, key, options] of [["ui-scale", "uiScalePreference", uiScaleOptions], ["font-scale", "fontScalePreference", fontScaleOptions]] as const) {
+  // Both sizes are saved on the server (desktop only; the fields are hidden
+  // on mobile). A choice applies at once through ui-scale.js, which rereads
+  // the dataset on resize, and is rolled back if the save fails.
+  for (const [name, key, field] of [["ui-scale", "uiScalePreference", "ui_scale"], ["font-scale", "fontScalePreference", "font_scale"]] as const) {
     const select = document.querySelector<HTMLSelectElement>(`#${name}-setting`);
     select?.addEventListener("change", () => {
-      const value = options.includes(select.value) ? select.value : options[0];
-      document.documentElement.dataset[key] = value;
-      try {
-        localStorage.setItem(`aha2.${name}`, value);
-      } catch {
-        // The choice still applies in this tab when storage is unavailable.
-      }
-      window.dispatchEvent(new Event("resize"));
+      const root = document.documentElement.dataset;
+      const previous = root[key]!;
+      const apply = (value: string) => {
+        root[key] = select.value = value;
+        window.dispatchEvent(new Event("resize"));
+      };
+      apply(select.value);
+      select.disabled = true;
+      void api.updateGeneralSettings({[field]: select.value}).then(result => {
+        state.generalSettings = result.general;
+      }, (error: unknown) => {
+        apply(previous);
+        setMessage("error", `${t("scale.saveFailed")}: ${error instanceof Error ? error.message : error}`);
+      }).finally(() => { select.disabled = false; });
     });
   }
   const select = document.querySelector<HTMLSelectElement>("#language-setting");
   select?.addEventListener("change", () => {
     const language = normalizeLanguagePreference(select.value);
     select.disabled = true;
-    void api.updateGeneralSettings(language).then(result => {
+    void api.updateGeneralSettings({language}).then(result => {
       state.generalSettings = result.general;
       applyLocale(result.general.language);
       setMessage("notice", t("language.saved"));
