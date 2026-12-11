@@ -10,6 +10,9 @@
 //   - a failed save rolls the select and the page back and says so;
 //   - a late response to an older choice never undoes a newer one, even after
 //     a re-render replaced the select (task-1087 review M1);
+//   - each size has one save in flight at a time, so two quick choices that
+//     both succeed end with the newer one on the server, and a size reply
+//     never brings back an older language (task-1087 R3 M and S);
 //   - stale per-browser values from the old local storage scheme are ignored;
 //   - mobile (390px touch) hides both controls and stays at 1x / 100% even with
 //     200% saved; resizing across the 760px breakpoint switches both ways;
@@ -39,10 +42,12 @@ const general = {language: "zh-CN", ui_scale: "auto", font_scale: "100"};
 const writes = [];
 let failNextWrite = false;
 // Holds the next settings PUT until the test releases it with a status.
+// "reply" saves it at once and only holds the answer (as it was then).
 let holdNextWrite = false;
 const heldWrites = [];
 const releaseHeld = status => {
-  const {patch, response} = heldWrites.shift();
+  const {patch, response, reply} = heldWrites.shift();
+  if (reply) return response.end(reply);
   if (status !== 200) return response.writeHead(status).end(JSON.stringify({error: "update_general_settings_failed"}));
   Object.assign(general, patch);
   response.end(JSON.stringify({ok: true, general}));
@@ -91,8 +96,9 @@ const server = createServer(async (request, response) => {
       const patch = JSON.parse(body);
       writes.push(patch);
       if (holdNextWrite) {
+        const reply = holdNextWrite === "reply" && JSON.stringify({ok: true, general: Object.assign(general, patch)});
         holdNextWrite = false;
-        return heldWrites.push({patch, response});
+        return heldWrites.push({patch, response, reply});
       }
       if (failNextWrite) {
         failNextWrite = false;
@@ -164,6 +170,9 @@ try {
     page.waitForResponse(response => response.url().endsWith("/api/v1/settings/general") && response.request().method() === "PUT"),
     action(),
   ]);
+  // Waits for the PUT that sends exactly this patch.
+  const sent = (page, patch, status = 200) => page.waitForResponse(response => response.request().method() === "PUT" &&
+    response.request().postData() === JSON.stringify(patch) && response.status() === status);
   const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   // The resize listener runs after the viewport change lands.
   const resizeTo = async (page, width, height, mobile) => {
@@ -225,51 +234,96 @@ try {
   assert.equal(general.font_scale, "200");
 
   // Review M1, in the reported order: 150% is chosen and its save hangs; a
-  // language change re-renders the page (a new select); 175% is chosen and
-  // saved; then the old 150% save fails. The page, the select and the server
-  // must all stay at 175%, with no error shown for the stale request.
+  // language change re-renders the page (a new select); 175% is chosen; then
+  // the old 150% save fails. 175% is sent only after that (one save per field
+  // in flight). Page, select and server end at 175%, with no error shown for
+  // the stale request.
   // The banner, not the live region (which keeps its last announcement).
   const saveError = page.locator(".banner").filter({hasText: /显示设置保存失败|Could not save the display setting/});
   await saveError.first().waitFor({state: "detached", timeout: 10000});
   const fontState = () => page.evaluate(() => [document.documentElement.style.getPropertyValue("--font-scale"),
     document.documentElement.dataset.fontScalePreference, document.querySelector("#font-scale-setting").value]);
+  const fontSize = value => page.waitForFunction(value => document.documentElement.style.getPropertyValue("--font-scale") === value, value);
   holdNextWrite = true;
   await select.selectOption("150");
-  await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--font-scale") === "1.5");
+  await fontSize("1.5");
   while (heldWrites.length === 0) await page.waitForTimeout(20);
   const oldSelect = await select.elementHandle();
   await saved(page, () => page.locator("#language-setting").selectOption("en-US"));
   await page.waitForFunction(element => !element.isConnected, oldSelect);
-  await saved(page, () => select.selectOption("175"));
-  assert.equal(general.font_scale, "175");
-  const staleFailure = page.waitForResponse(response => response.status() === 500);
+  let count = writes.length;
+  let next = sent(page, {font_scale: "175"});
+  await select.selectOption("175");
+  await fontSize("1.75");
+  await page.waitForTimeout(200);
+  assert.equal(writes.length, count, "a second font size save waits for the one in flight");
   releaseHeld(500);
-  await staleFailure;
+  await next;
+  assert.deepEqual(writes.slice(count), [{font_scale: "175"}]);
   await frames(page);
   await page.waitForTimeout(300);
   assert.deepEqual(await fontState(), ["1.75", "175", "175"], "a stale failed save rolled back a newer font size");
   assert.equal(general.font_scale, "175");
   assert.equal(await saveError.count(), 0, "a stale failure must not report an error");
 
-  // The converse: the newest choice fails while an older save is still in
-  // flight; when that older one then succeeds, the page shows what the
-  // server holds now.
+  // The converse: an older save succeeds, then the newest choice fails; the
+  // page shows what the server holds now.
   holdNextWrite = true;
   await select.selectOption("130");
   while (heldWrites.length === 0) await page.waitForTimeout(20);
   failNextWrite = true;
-  await saved(page, () => select.selectOption("110"));
-  await saveError.first().waitFor({timeout: 10000});
-  assert.deepEqual(await fontState(), ["1.75", "175", "175"], "the failed newest choice goes back to the confirmed size");
-  const lateSuccess = page.waitForResponse(response => response.request().method() === "PUT" && response.status() === 200);
+  next = sent(page, {font_scale: "110"}, 500);
+  await select.selectOption("110");
+  await fontSize("1.1");
   releaseHeld(200);
-  await lateSuccess;
-  await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--font-scale") === "1.3");
-  assert.deepEqual(await fontState(), ["1.3", "130", "130"]);
+  await next;
+  await saveError.first().waitFor({timeout: 10000});
+  await fontSize("1.3");
+  assert.deepEqual(await fontState(), ["1.3", "130", "130"], "the failed newest choice goes back to the confirmed size");
   assert.equal(general.font_scale, "130");
   await saved(page, () => page.locator("#language-setting").selectOption("zh-CN"));
   await saved(page, () => select.selectOption("200"));
   assert.equal(general.font_scale, "200");
+
+  // Review R3 M: two quick choices that both succeed, the first one slow. The
+  // second goes out only after the first settles, so the server keeps the
+  // newer one and a reload shows it. The same for the interface scale.
+  for (const [control, field, first, second] of [[select, "font_scale", "175", "200"], [uiSelect, "ui_scale", "150", "125"]]) {
+    holdNextWrite = true;
+    await control.selectOption(first);
+    while (heldWrites.length === 0) await page.waitForTimeout(20);
+    count = writes.length;
+    next = sent(page, {[field]: second});
+    await control.selectOption(second);
+    await page.waitForTimeout(200);
+    assert.equal(writes.length, count, `a second ${field} save waits for the one in flight`);
+    releaseHeld(200);
+    await next;
+    assert.deepEqual(writes.slice(count - 1), [{[field]: first}, {[field]: second}]);
+    assert.equal(general[field], second, `the server keeps the newer ${field}`);
+  }
+  await open(page);
+  assert.deepEqual([await select.inputValue(), await uiSelect.inputValue()], ["200", "125"], "a reload keeps the newer sizes");
+  assert.deepEqual([(await measure(page)).scale, (await measure(page)).zoom], ["2", "1.25"]);
+
+  // Review R3 S: a size reply only updates that size. This font save is stored
+  // at once but answered late, after a language change, so its reply still
+  // says zh-CN; the settings page must keep showing en-US when it comes back.
+  holdNextWrite = "reply";
+  await select.selectOption("175");
+  while (heldWrites.length === 0) await page.waitForTimeout(20);
+  await saved(page, () => page.locator("#language-setting").selectOption("en-US"));
+  next = sent(page, {font_scale: "175"});
+  releaseHeld(200);
+  assert.equal(JSON.parse(await (await next).text()).general.language, "zh-CN", "the held reply is the old snapshot");
+  await page.locator('button[data-view="other"]').click();
+  await page.locator('.advanced-subview-back button[data-view="advanced"]').click();
+  await page.locator("#language-setting").waitFor();
+  assert.equal(await page.locator("#language-setting").inputValue(), "en-US", "a late size reply brought the old language back");
+  assert.equal(await select.inputValue(), "175");
+  await saved(page, () => page.locator("#language-setting").selectOption("zh-CN"));
+  await saved(page, () => select.selectOption("200"));
+  assert.deepEqual(general, {language: "zh-CN", ui_scale: "125", font_scale: "200"});
 
   // --- A new browser profile: sizes come from the server, before the app ----
   const fresh = await newPage();
