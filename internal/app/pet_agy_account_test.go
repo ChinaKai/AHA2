@@ -219,6 +219,17 @@ func TestPetSettingsAgyAccountValidation(t *testing.T) {
 		!strings.Contains(err.Error(), "已不存在") {
 		t.Fatalf("deleting account accepted: %v", err)
 	}
+	deleted := seedPetAgyAccount(t, fixture, nil, "agy-deleted@example.test", "Deleted", false)
+	if _, err := fixture.database.MarkAgyAccountForDeletion(fixture.ctx, deleted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.FinishAgyAccountDeletion(fixture.ctx, deleted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, petAgySettings("fixture-model", &deleted.ID)); err == nil ||
+		!strings.Contains(err.Error(), "已不存在") {
+		t.Fatalf("soft-deleted account accepted: %v", err)
+	}
 	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, petAgySettings("fixture-model", &first.ID)); err != nil {
 		t.Fatal(err)
 	}

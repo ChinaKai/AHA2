@@ -423,6 +423,7 @@ type AgyAccount struct {
 	ID                   string    `json:"id"`
 	Label                string    `json:"label"`
 	Email                string    `json:"email"`
+	Status               string    `json:"-"`
 	CredentialRef        string    `json:"-"`
 	CredentialConfigured bool      `json:"credential_configured"`
 	DeletionPending      bool      `json:"-"`
@@ -430,6 +431,11 @@ type AgyAccount struct {
 	UpdatedAt            time.Time `json:"updated_at"`
 	LastUsedAt           time.Time `json:"last_used_at,omitzero"`
 }
+
+const (
+	AgyAccountActive  = "active"
+	AgyAccountDeleted = "deleted"
+)
 
 const ClaudeAccountDeleted = "deleted"
 

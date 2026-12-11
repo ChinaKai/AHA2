@@ -318,6 +318,18 @@ func TestChannelRuntimeRejectsInvalidAgyAccount(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "已删除") {
 		t.Fatalf("deleting account accepted: %v", err)
 	}
+	deleted := seedChannelAgyAccount(t, fixture.database, nil, "channel-deleted@example.test", "Deleted", false)
+	if _, err := fixture.database.MarkAgyAccountForDeletion(ctx, deleted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.FinishAgyAccountDeletion(ctx, deleted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.normalizeChannelRuntimeConfig(ctx, fixture.workspace.ID, map[string]any{
+		"model_source": "agy_native", "wire_model": "channel-agy-model", "agy_account_id": deleted.ID,
+	}); err == nil || !strings.Contains(err.Error(), "已删除") {
+		t.Fatalf("soft-deleted account accepted: %v", err)
+	}
 	// An agy account cannot be attached to a Provider or Codex selection.
 	if _, err := fixture.service.normalizeChannelRuntimeConfig(ctx, fixture.workspace.ID, map[string]any{
 		"model_source": "provider", "model_id": fixture.model.ID, "agy_account_id": fixture.first.ID,

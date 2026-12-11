@@ -1025,7 +1025,7 @@ func (s *Service) validatePetAgyAccount(ctx context.Context, accountID string) e
 		return nil
 	}
 	account, err := s.store.AgyAccount(ctx, accountID)
-	if err != nil || account.DeletionPending {
+	if err != nil || account.DeletionPending || account.Status == domain.AgyAccountDeleted {
 		return fmt.Errorf("所选 Antigravity 账号已不存在，请重新选择账号")
 	}
 	if !account.CredentialConfigured {

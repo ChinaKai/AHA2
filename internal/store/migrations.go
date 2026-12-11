@@ -4470,6 +4470,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetAgyAccount(ctx); err != nil {
 		return fmt.Errorf("apply schema v188 pet Antigravity account: %w", err)
 	}
+	if err := s.migrateAgyAccountSoftDelete(ctx); err != nil {
+		return fmt.Errorf("apply schema v189 agy account soft delete: %w", err)
+	}
 	return nil
 }
 

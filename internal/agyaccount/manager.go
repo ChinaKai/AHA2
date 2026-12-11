@@ -182,7 +182,7 @@ func readAccountCredential(ctx context.Context, id string, accounts agyAccountRe
 
 func readAvailableAccount(ctx context.Context, id string, accounts agyAccountReader) (domain.AgyAccount, error) {
 	item, err := accounts.AgyAccount(ctx, id)
-	if errors.Is(err, sql.ErrNoRows) || item.DeletionPending {
+	if errors.Is(err, sql.ErrNoRows) || item.DeletionPending || item.Status == domain.AgyAccountDeleted {
 		return domain.AgyAccount{}, ErrAccountUnavailable
 	}
 	if err != nil {
@@ -192,8 +192,8 @@ func readAvailableAccount(ctx context.Context, id string, accounts agyAccountRea
 }
 
 func (m *Manager) Delete(ctx context.Context, id string) error {
-	// A running Turn owns the lock until synchronization finishes. Return a
-	// conflict right away, then use the store's reference check when idle.
+	// A running Turn owns the lock until synchronization finishes. Historical
+	// Task, Agent, Turn and session references do not block deletion.
 	unlock, err := m.lockAccount(ctx, id, false)
 	if err != nil {
 		return err
@@ -202,10 +202,10 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	item, err := m.store.MarkAgyAccountForDeletion(ctx, id)
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, store.ErrAgyAccountInUse) {
-		return err
-	}
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		return ErrAccountStore
 	}
 	return m.finishDeletion(context.WithoutCancel(ctx), item)
@@ -224,7 +224,7 @@ func (m *Manager) finishDeletion(ctx context.Context, item domain.AgyAccount) er
 // Reconcile finishes interrupted deletes and removes credentials left by an
 // interrupted import. Run at startup before the manager is exposed.
 func (m *Manager) Reconcile(ctx context.Context) error {
-	items, err := m.store.ListAgyAccounts(ctx)
+	items, err := m.store.ListAgyAccountsIncludingDeleted(ctx)
 	if err != nil {
 		return ErrAccountStore
 	}
@@ -232,10 +232,11 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	var reconcileErr error
 	for _, item := range items {
 		referenced[item.CredentialRef] = true
-		if item.DeletionPending {
-			if err := m.finishDeletion(ctx, item); err != nil {
-				reconcileErr = err
-			}
+		if item.Status == domain.AgyAccountDeleted || !item.DeletionPending {
+			continue
+		}
+		if err := m.finishDeletion(ctx, item); err != nil {
+			reconcileErr = err
 		}
 	}
 	for _, ref := range m.secrets.AgyCredentialRefs() {

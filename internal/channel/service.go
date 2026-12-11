@@ -1037,7 +1037,7 @@ func (s *Service) validateChannelAgyAccount(ctx context.Context, accountID strin
 		return nil
 	}
 	account, err := s.store.AgyAccount(ctx, accountID)
-	if err != nil || account.DeletionPending {
+	if err != nil || account.DeletionPending || account.Status == domain.AgyAccountDeleted {
 		return fmt.Errorf("所选 Antigravity 账号已删除，请重新选择账号")
 	}
 	if !account.CredentialConfigured {

@@ -2,7 +2,6 @@ package agyaccount
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -84,8 +83,13 @@ func TestNativeTokenValidationAndEncryptedStorage(t *testing.T) {
 	if err := manager.Delete(t.Context(), first.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.store.AgyAccount(t.Context(), first.ID); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal("deleted account is still in the catalog")
+	deleted, err := manager.store.AgyAccount(t.Context(), first.ID)
+	if err != nil || deleted.Status != domain.AgyAccountDeleted || deleted.DeletionPending ||
+		deleted.Label != first.Label || deleted.Email != first.Email {
+		t.Fatalf("soft-deleted account row=%#v err=%v", deleted, err)
+	}
+	if items, err := manager.List(t.Context()); err != nil || len(items) != 0 {
+		t.Fatalf("deleted account is still selectable: %v", err)
 	}
 	if len(manager.secrets.AgyCredentialRefs()) != 0 {
 		t.Fatal("deleted account secret remains")
@@ -115,6 +119,73 @@ func TestReconcileInterruptedAccountChanges(t *testing.T) {
 	}
 	if items, err := manager.List(t.Context()); err != nil || len(items) != 0 || len(manager.secrets.AgyCredentialRefs()) != 0 {
 		t.Fatal("interrupted changes were not cleaned up")
+	}
+}
+
+func TestDeleteRefusesRunningTurnAndAllowsReimport(t *testing.T) {
+	manager, _ := testManager(t)
+	first := seedAccount(t, manager)
+	unlock, err := manager.LockAccount(t.Context(), first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Delete(t.Context(), first.ID); !errors.Is(err, store.ErrAgyAccountInUse) {
+		t.Fatalf("delete while a Turn holds the lock = %v", err)
+	}
+	unlock()
+	if err := manager.Delete(t.Context(), first.ID); err != nil {
+		t.Fatal(err)
+	}
+	reimported, err := manager.saveImportedCredential(t.Context(), domain.AgyAccount{}, first.Email, syntheticToken, "")
+	if err != nil {
+		t.Fatalf("the same email could not be imported again: %v", err)
+	}
+	if reimported.ID == first.ID {
+		t.Fatal("reimport reused the soft-deleted row")
+	}
+	if items, err := manager.List(t.Context()); err != nil || len(items) != 1 || items[0].ID != reimported.ID {
+		t.Fatalf("reimported account is not selectable: %#v err=%v", items, err)
+	}
+	if err := manager.Delete(t.Context(), reimported.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReconcileKeepsCompletedSoftDeletes(t *testing.T) {
+	manager, _ := testManager(t)
+	first := seedAccount(t, manager)
+	second, err := manager.saveImportedCredential(t.Context(), domain.AgyAccount{}, "second@example.test", syntheticToken, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Delete(t.Context(), first.ID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := manager.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := manager.store.AgyAccount(t.Context(), first.ID)
+	if err != nil || deleted.Status != domain.AgyAccountDeleted {
+		t.Fatalf("reconcile deleted or revived a completed soft delete: %#v err=%v", deleted, err)
+	}
+	if items, err := manager.List(t.Context()); err != nil || len(items) != 1 || items[0].ID != second.ID {
+		t.Fatalf("reconcile changed the selectable catalog: %#v err=%v", items, err)
+	}
+	// An interrupted delete is still completed by the next reconcile.
+	if _, err := manager.store.MarkAgyAccountForDeletion(t.Context(), second.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := manager.store.AgyAccount(t.Context(), second.ID)
+	if err != nil || interrupted.Status != domain.AgyAccountDeleted {
+		t.Fatalf("interrupted delete was not finished: %#v err=%v", interrupted, err)
+	}
+	if len(manager.secrets.AgyCredentialRefs()) != 0 {
+		t.Fatal("reconcile left a credential behind")
 	}
 }
 
