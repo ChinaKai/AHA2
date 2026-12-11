@@ -41,8 +41,7 @@ func TestPetCoreDigestSummarizesCoreFiles(t *testing.T) {
 	if !strings.Contains(digest.Principles, "  - 子条目也保留") || digest.PrinciplesTruncated {
 		t.Fatalf("principles=%q", digest.Principles)
 	}
-	// The seeded format line ("每项写：状态（open/waiting/blocked）| ...") is not an
-	// entry, closed entries and the archived section are skipped.
+	// Skip the seeded format line, closed entries, and the archived section.
 	if digest.OpenLoopsTotal != 4 || len(digest.OpenLoops) != 3 || !strings.HasPrefix(digest.OpenLoops[0], "open | 事项 A") || !strings.HasPrefix(digest.OpenLoops[2], "blocked | 事项 C") {
 		t.Fatalf("open loops=%d %#v", digest.OpenLoopsTotal, digest.OpenLoops)
 	}

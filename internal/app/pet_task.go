@@ -197,15 +197,21 @@ func (s *Service) storeModelForPetRuntime(ctx context.Context, modelID string) (
 	return model, true
 }
 
-// EnsurePetProject exposes the cold-start catalog entries without starting the pet.
+// EnsurePetProject prepares the workspace and catalog entries without starting the pet.
 func (s *Service) EnsurePetProject(ctx context.Context) error {
-	if _, err := s.store.Workspace(ctx, petWorkspaceID); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.store.Workspace(ctx, petWorkspaceID); errors.Is(err, sql.ErrNoRows) {
+		s.petTaskMu.Lock()
+		defer s.petTaskMu.Unlock()
+		if _, err := s.ensurePetWorkspace(ctx); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
-	s.petTaskMu.Lock()
-	defer s.petTaskMu.Unlock()
-	_, err := s.ensurePetWorkspace(ctx)
-	return err
+	if err := s.ensurePetWorkspaceFiles(ctx); err != nil {
+		log.Printf("prepare pet workspace: %v", err)
+	}
+	return nil
 }
 
 func (s *Service) ensurePetWorkspace(ctx context.Context) (domain.Workspace, error) {
@@ -273,8 +279,7 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 	}
 	if found {
 		s.removeGeneratedPetWorkspaceGuides()
-		// Only seed missing files; existing files belong to the pet.
-		if err := s.ensurePetWorkspaceFiles(ctx, assistant); err != nil {
+		if err := s.ensurePetWorkspaceFiles(ctx); err != nil {
 			log.Printf("prepare pet workspace: %v", err)
 		}
 		_ = s.syncPetTaskRuntime(ctx, petModelID, petClaudeAccountFor(*assistant, petRuntime), petAgyAccountFor(*assistant, petRuntime))

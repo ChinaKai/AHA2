@@ -70,6 +70,10 @@ func (s *Service) savePetWorkbenchDocument(ctx context.Context, section, name, c
 }
 
 func writePetWorkbenchFile(directory, name, content string) error {
+	return replacePetWorkbenchFile(directory, name, content, nil)
+}
+
+func replacePetWorkbenchFile(directory, name, content string, unchanged func() (bool, error)) error {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}
@@ -93,6 +97,11 @@ func writePetWorkbenchFile(directory, name, content string) error {
 	}
 	if err := temp.Close(); err != nil {
 		return err
+	}
+	if unchanged != nil {
+		if ok, err := unchanged(); !ok || err != nil {
+			return err
+		}
 	}
 	return os.Rename(tempName, target)
 }

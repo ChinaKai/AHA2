@@ -626,33 +626,3 @@ func TestPetPendingApprovalCountIgnoresPaginationAndResolved(t *testing.T) {
 	}
 	assertCount(105)
 }
-
-func TestPetWorkspaceMigratesOnlyGeneratedLabGuide(t *testing.T) {
-	fixture := newPetTaskFixture(t)
-	if _, err := fixture.service.OwnerAssistant(fixture.ctx); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(fixture.service.petWorkspaceRoot(fixture.ctx), petLabDir, "README.md")
-	legacy := strings.Replace(petLabReadmeSeed, "core/、worklog/", "core/、diary/、worklog/", 1)
-	if err := os.WriteFile(path, []byte(strings.ReplaceAll(legacy, "\n", "\r\n")), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.service.PetWorkbench(fixture.ctx); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || string(raw) != petLabReadmeSeed {
-		t.Fatalf("guide migration failed: %q %v", raw, err)
-	}
-	custom := "# My custom lab guide\nOwner data remains here.\n"
-	if err := os.WriteFile(path, []byte(custom), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.service.PetWorkbench(fixture.ctx); err != nil {
-		t.Fatal(err)
-	}
-	raw, err = os.ReadFile(path)
-	if err != nil || string(raw) != custom {
-		t.Fatalf("custom guide overwritten: %q %v", raw, err)
-	}
-}

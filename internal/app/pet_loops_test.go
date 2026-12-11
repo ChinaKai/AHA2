@@ -44,8 +44,8 @@ func TestPetOpenLoopsDropsClosedSections(t *testing.T) {
 
 func TestPetAgendaIsSeededUpdatedAndSurfaced(t *testing.T) {
 	fixture := newPetTaskFixture(t)
-	if agenda := fixture.service.PetAgenda(fixture.ctx); !strings.Contains(agenda, "# 自主议程") || !strings.Contains(agenda, "owner_decision") {
-		t.Fatalf("agenda was not seeded with decision guidance: %q", agenda)
+	if agenda := fixture.service.PetAgenda(fixture.ctx); !strings.Contains(agenda, "# 自主议程") || !strings.Contains(agenda, "是否需要 owner 决策") {
+		t.Fatalf("agenda was not seeded with the item format: %q", agenda)
 	}
 	content := "# 自主议程\n\n- [next] 优化唤醒 | 创建 Task 验证 | 测试通过 | 否\n"
 	if err := fixture.service.PetUpdateCore(fixture.ctx, "agenda", content); err != nil {
@@ -83,7 +83,7 @@ func TestPetWorkspaceSeedsLabAndReportsPath(t *testing.T) {
 	}
 	root := fixture.service.petWorkspaceRoot(fixture.ctx)
 	readme, err := os.ReadFile(filepath.Join(root, petLabDir, "README.md"))
-	if err != nil || !strings.Contains(string(readme), "直接写脚本") {
+	if err != nil || !strings.Contains(string(readme), "AHA 分配的 scratch") {
 		t.Fatalf("pet-lab README=%q err=%v", readme, err)
 	}
 	state, err := fixture.service.PetWorkState(fixture.ctx)
