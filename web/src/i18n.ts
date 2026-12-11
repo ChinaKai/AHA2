@@ -3178,7 +3178,7 @@ const legacyEnglish: Record<string, string> = {
   "添加所选模型": "Add selected models",
   "显示名称": "Display name",
   "模型 ID（发送给后端）": "Model ID (sent to backend)",
-  "决定实际调用的模型；Claude 走网关且需要 1M 上下文时，在此追加 [1m]。": "The model actually called; append [1m] here when using Claude through the gateway with a 1M context.",
+  "决定实际发送给上游的模型 ID。Claude 走第三方网关且上下文窗口 ≥ 1M 时，后端会自动启用 1M 窗口。": "The model ID actually sent upstream. When Claude goes through a third-party gateway with a context window of 1M or more, the backend turns on the 1M window automatically.",
   "模型协议": "Model protocol",
   "默认推理强度": "Default reasoning effort",
   "继承默认": "Inherit default",

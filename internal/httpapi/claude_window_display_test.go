@@ -40,6 +40,14 @@ type windowFixture struct {
 // backend Session has a transcript holding a measured occupancy.
 func claudeWindowFixture(t *testing.T, wireModel, envModel string) windowFixture {
 	t.Helper()
+	return claudeWindowFixtureWithWindow(t, wireModel, envModel, 0)
+}
+
+// claudeWindowFixtureWithWindow is claudeWindowFixture for a model that declares
+// its own context window. The fixture Turn records none, which is the display
+// fallback path: Turns that predate the window, or whose model gained one later.
+func claudeWindowFixtureWithWindow(t *testing.T, wireModel, envModel string, window int64) windowFixture {
+	t.Helper()
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
@@ -64,7 +72,7 @@ func claudeWindowFixture(t *testing.T, wireModel, envModel string) windowFixture
 	if err := database.UpsertEnvGroup(ctx, group); err != nil {
 		t.Fatal(err)
 	}
-	model := domain.Model{ID: "model-window", DisplayName: wireModel, ProviderID: "provider-window", Backend: "claude", WireModel: wireModel, WireAPI: "anthropic_messages", DefaultEnvGroupID: group.ID}
+	model := domain.Model{ID: "model-window", DisplayName: wireModel, ProviderID: "provider-window", Backend: "claude", WireModel: wireModel, WireAPI: "anthropic_messages", ContextWindow: window, DefaultEnvGroupID: group.ID}
 	if err := database.UpsertModel(ctx, model); err != nil {
 		t.Fatal(err)
 	}
@@ -242,5 +250,53 @@ func TestContextPageKeepsUnmarkedGatewayRunAtFallback(t *testing.T) {
 	// as a share of a window it does not fit in.
 	if payload.Context.Usage["context_inconsistent"] == nil && payload.Context.ContextPercent > 100 {
 		t.Fatalf("percent = %v exceeds 100 without being flagged", payload.Context.ContextPercent)
+	}
+}
+
+// A gateway model declared at 1M runs with the "[1m]" marker that execution
+// adds, even though its stored name is clean. The page must report the 1M the
+// run had, not the 200K fallback of an unmarked gateway name.
+func TestContextPageReportsOneMillionForCleanGatewayModelDeclaredAt1M(t *testing.T) {
+	for name, envModel := range map[string]string{"env names the model": "glm-5.4", "env leaves the model out": ""} {
+		t.Run(name, func(t *testing.T) {
+			fixture := claudeWindowFixtureWithWindow(t, "glm-5.4", envModel, 1_000_000)
+			payload := fixture.readContext(t)
+			if payload.Context.ContextWindow != 1_000_000 {
+				t.Fatalf("context_window = %d, want 1000000", payload.Context.ContextWindow)
+			}
+			if want := 44.6; payload.Context.ContextPercent < want-0.1 || payload.Context.ContextPercent > want+0.1 {
+				t.Fatalf("context_percent = %v, want about %v", payload.Context.ContextPercent, want)
+			}
+			// Display never writes its answer back onto the model: the model's
+			// window drives CLAUDE_CODE_MAX_CONTEXT_TOKENS at execution.
+			model, err := fixture.database.Model(context.Background(), "model-window")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if model.WireModel != "glm-5.4" || model.ContextWindow != 1_000_000 {
+				t.Fatalf("model was rewritten: wire=%q window=%d", model.WireModel, model.ContextWindow)
+			}
+		})
+	}
+}
+
+// A model declared below 1M gets no marker at execution, so its gateway run
+// stays at the fallback window.
+func TestContextPageKeepsGatewayModelBelow1MAtFallback(t *testing.T) {
+	fixture := claudeWindowFixtureWithWindow(t, "glm-5.4", "glm-5.4", 200_000)
+	payload := fixture.readContext(t)
+	if payload.Context.ContextWindow != 200_000 {
+		t.Fatalf("context_window = %d, want the 200000 fallback", payload.Context.ContextWindow)
+	}
+}
+
+// A stored name that still carries the marker keeps reporting 1M, with or
+// without a declared window.
+func TestContextPageKeepsLegacyMarkedGatewayModelAt1M(t *testing.T) {
+	for _, window := range []int64{0, 1_000_000} {
+		fixture := claudeWindowFixtureWithWindow(t, "glm-5.4[1M]", "glm-5.4[1M]", window)
+		if got := fixture.readContext(t).Context.ContextWindow; got != 1_000_000 {
+			t.Fatalf("window=%d: context_window = %d, want 1000000", window, got)
+		}
 	}
 }

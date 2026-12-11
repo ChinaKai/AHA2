@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 const (
@@ -549,6 +551,9 @@ func probeEvidenceSnippet(detail string, code int) string {
 // endpoint is retried once with stream=true because some gateways only accept
 // this protocol in streaming mode.
 func probeWireAPI(ctx context.Context, client *http.Client, base, apiKey, authStyle, modelID, wireAPI string) (string, int, string) {
+	// The "[1m]" marker is Claude Code's CLI convention, not part of the id the
+	// gateway serves, so a marked name must be probed without it.
+	modelID = domain.StripClaudeOneMillionMarker(modelID)
 	rel := ""
 	switch wireAPI {
 	case "responses":

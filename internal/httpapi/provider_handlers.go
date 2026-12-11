@@ -561,9 +561,10 @@ func (s *Server) updateModel(writer http.ResponseWriter, request *http.Request) 
 	}
 	var payload struct {
 		DisplayName string `json:"display_name"`
-		// WireModel is the model id sent to the backend. It has to be editable:
-		// it is the only place a "[1m]" marker can go, and the CLI reads the
-		// marker from the name it is invoked with rather than from a variable.
+		// WireModel is the model id sent to the upstream gateway. Keep it clean:
+		// a Claude gateway run whose ContextWindow is at least 1M gets Claude
+		// Code's "[1m]" marker added at execution time, and health checks strip
+		// a marker an older entry still carries.
 		WireModel       string `json:"wire_model"`
 		WireAPI         string `json:"wire_api"`
 		Backend         string `json:"backend"`

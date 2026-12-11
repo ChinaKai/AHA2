@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 // Model health statuses describe whether the configured account can call a
@@ -101,7 +103,10 @@ func NormalizeModelHealthWireAPI(backend, wireAPI string) (string, error) {
 // deliberately not used: reporting them "ok" would hide that a real Task fails.
 func CheckModelHealth(ctx context.Context, client *http.Client, baseURL, anthropicBaseURL, apiKey, authStyle, backend, wireModel, wireAPI string, timeout time.Duration) ModelHealth {
 	result := ModelHealth{Status: ModelHealthInconclusive, CheckedAt: time.Now().UTC()}
-	modelID := strings.TrimSpace(wireModel)
+	// A stored model may still carry Claude Code's "[1m]" marker from before the
+	// marker was added at run time. The gateway serves the bare id, so the check
+	// must send that, or a healthy model reports missing.
+	modelID := domain.StripClaudeOneMillionMarker(wireModel)
 	key := strings.TrimSpace(apiKey)
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	anthropicBase := strings.TrimRight(strings.TrimSpace(anthropicBaseURL), "/")

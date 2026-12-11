@@ -285,7 +285,7 @@ try {
     await page.selectOption("#model-provider", "beta");
     await waitText("#model-catalog-error", "Catalog is disabled");
     await page.locator("#model-add-manual summary").click();
-    await page.fill("#model-add-manual-id", "qwen4-max-preview[1m]");
+    await page.fill("#model-add-manual-id", "qwen4-max-preview");
     await target("claude").check();
     await target("codex").check();
     await page.evaluate(() => { window.fixture.failAdd = true; });
@@ -293,12 +293,12 @@ try {
     await confirm.click();
     await waitText("#model-add-error", "Model write rejected");
     assert.equal(await dialogIdentity.evaluate(node => node.open && node.isConnected), true);
-    assert.equal(await page.inputValue("#model-add-manual-id"), "qwen4-max-preview[1m]");
+    assert.equal(await page.inputValue("#model-add-manual-id"), "qwen4-max-preview");
     assert.equal(await target("claude").isChecked(), true);
     await confirm.click();
     await waitText("#model-add-status", "已添加 2 项");
     assert.equal(await evaluate(({probes}) => probes.length), probeCount);
-    assert.deepEqual(await evaluate(({adds}) => adds.at(-1).models.map(model => model.id)), ["qwen4-max-preview[1m]", "qwen4-max-preview[1m]"]);
+    assert.deepEqual(await evaluate(({adds}) => adds.at(-1).models.map(model => model.id)), ["qwen4-max-preview", "qwen4-max-preview"]);
     await assertFits(modelDialog);
     await close("model-dialog");
     await assertFits(page.locator("html"));

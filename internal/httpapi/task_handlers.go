@@ -953,10 +953,12 @@ func (s *Server) displayContextWindow(ctx context.Context, turn domain.Turn, wor
 		return 0
 	}
 	resolved := ""
+	var declaredWindow int64
 	if model, modelErr := s.store.Model(ctx, snapshot.ModelID); modelErr == nil {
 		if value, ok := model.Capabilities["resolved_model"].(string); ok {
 			resolved = value
 		}
+		declaredWindow = model.ContextWindow
 	}
 	group := s.claudeRunEnvironment(ctx, snapshot, workspace)
 	// An env group may name the model itself, and that name is where the 1M
@@ -966,7 +968,15 @@ func (s *Server) displayContextWindow(ctx context.Context, turn domain.Turn, wor
 	if named := envValue(group, "ANTHROPIC_MODEL"); named != "" {
 		wireModel = named
 	}
-	return app.ClaudeContextWindow(wireModel, resolved, claudeEndpointFrom(group) != "")
+	gateway := claudeEndpointFrom(group) != ""
+	if gateway {
+		// Execution adds the marker itself to a gateway model declared at 1M or
+		// more, so the run is budgeted at 1M even though the stored name is
+		// clean. Mirror that here, or the page would report the 200K fallback
+		// for a run that actually had 1M.
+		wireModel = domain.ClaudeOneMillionModel(wireModel, declaredWindow)
+	}
+	return app.ClaudeContextWindow(wireModel, resolved, gateway)
 }
 
 // claudeRunEnvironment resolves the environment a Claude run is actually given,

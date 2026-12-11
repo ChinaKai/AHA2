@@ -531,7 +531,7 @@ export function mountModelAddDialog(slot: HTMLElement, context: ModelAddContext)
           <div id="model-detect-results"></div>
         </fieldset>
         <details id="model-add-manual" class="model-add-manual"><summary>手动添加模型</summary>
-          <label>模型 ID<input id="model-add-manual-id" spellcheck="false" autocomplete="off" placeholder="qwen4-max-preview[1m]"></label>
+          <label>模型 ID<input id="model-add-manual-id" spellcheck="false" autocomplete="off" placeholder="qwen4-max-preview"></label>
         </details>
         <fieldset id="model-add-controls" class="model-add-controls">
           <legend>目标 Backend</legend>${targets}
