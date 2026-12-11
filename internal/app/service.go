@@ -1783,7 +1783,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	if task.ID == petTaskID {
 		// A Turn can start after a restart or direct message, before anyone
 		// opens the pet settings page.
-		if err := s.ensurePetWorkspaceFiles(ctx, nil); err != nil {
+		if err := s.ensurePetWorkspaceFiles(ctx); err != nil {
 			s.failTurn(ctx, &turn, task, fmt.Errorf("prepare pet memory: %w", err))
 			return
 		}
