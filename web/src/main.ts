@@ -1642,14 +1642,11 @@ function openProviderDialog(provider: Provider | null): void {
   const dialog = document.querySelector<HTMLDialogElement>("#provider-dialog");
   if (!dialog) return;
   const editId = dialog.querySelector<HTMLInputElement>("#provider-edit-id");
-  const preset = dialog.querySelector<HTMLSelectElement>("#provider-preset");
   const nameInput = dialog.querySelector<HTMLInputElement>("#provider-name");
   const baseInput = dialog.querySelector<HTMLInputElement>("#provider-base-url");
   const anthropicInput = dialog.querySelector<HTMLInputElement>("#provider-anthropic-url");
   const keyInput = dialog.querySelector<HTMLInputElement>("#provider-api-key");
   if (editId) editId.value = provider ? provider.id : "";
-  if (preset?.parentElement) preset.parentElement.hidden = Boolean(provider);
-  if (preset) preset.disabled = Boolean(provider);
   const saveAndAdd = dialog.querySelector<HTMLButtonElement>("#save-provider-and-add");
   if (saveAndAdd) saveAndAdd.hidden = Boolean(provider);
   dialog.querySelector("#save-provider")?.classList.toggle("primary", Boolean(provider));
@@ -1659,11 +1656,10 @@ function openProviderDialog(provider: Provider | null): void {
   }
   modelDialogMessage("provider-form-error", "");
   if (!provider) {
-    // create: start from the first preset for convenience
-    if (preset) preset.selectedIndex = 0;
-    applyProviderPreset();
+    if (nameInput) nameInput.value = "";
+    if (baseInput) baseInput.value = "";
+    if (anthropicInput) anthropicInput.value = "";
   } else {
-    if (preset) preset.value = "custom";
     if (nameInput) nameInput.value = provider.name;
     if (baseInput) baseInput.value = provider.base_url;
     if (anthropicInput) anthropicInput.value = provider.anthropic_base_url || "";
@@ -2156,18 +2152,6 @@ function workspaceAgentAPIStatusText(workspace: Workspace | null): string {
   return `自动选择（尚未检测）${migration ? ` · ${migration}` : ""}`;
 }
 
-const PROVIDER_PRESETS: Record<string, {name: string; base_url: string; anthropic_base_url?: string}> = {
-  deepseek: {name: "DeepSeek", base_url: "https://api.deepseek.com/v1", anthropic_base_url: "https://api.deepseek.com/anthropic"},
-  glm: {name: "智谱 GLM", base_url: "https://open.bigmodel.cn/api/paas/v4"},
-  openai: {name: "OpenAI", base_url: "https://api.openai.com/v1"},
-  anthropic: {name: "Anthropic", base_url: "https://api.anthropic.com"},
-  openrouter: {name: "OpenRouter", base_url: "https://openrouter.ai/api/v1"},
-  moonshot: {name: "Moonshot Kimi", base_url: "https://api.moonshot.cn/v1", anthropic_base_url: "https://api.moonshot.cn/anthropic"},
-  siliconflow: {name: "SiliconFlow", base_url: "https://api.siliconflow.cn/v1"},
-  ollama: {name: "Ollama 本地", base_url: "http://localhost:11434/v1"},
-  custom: {name: "", base_url: ""},
-};
-
 function backendProtocolLabel(model: Model): string {
   const wire = model.wire_api || (model.backend === "claude" ? "anthropic_messages" : "responses");
   const protocol = wire === "anthropic_messages" ? "messages" : wire === "chat_completions" ? "chat" : wire;
@@ -2176,21 +2160,6 @@ function backendProtocolLabel(model: Model): string {
 
 function modelSupportsImage(model: Model): boolean {
   return model.capabilities?.supports_image_input !== false;
-}
-
-function applyProviderPreset(): void {
-  const key = String((document.querySelector("#provider-preset") as HTMLSelectElement)?.value || "custom");
-  const preset = PROVIDER_PRESETS[key] || PROVIDER_PRESETS.custom;
-  const nameInput = document.querySelector<HTMLInputElement>("#provider-name");
-  const baseInput = document.querySelector<HTMLInputElement>("#provider-base-url");
-  const anthropicInput = document.querySelector<HTMLInputElement>("#provider-anthropic-url");
-  if (nameInput) nameInput.value = preset.name;
-  if (baseInput) baseInput.value = preset.base_url;
-  if (anthropicInput) anthropicInput.value = preset.anthropic_base_url || "";
-  // Selecting a preset is an edit too: do not leave a stale "required" error
-  // next to a field the preset just filled.
-  setModelFormFieldError(nameInput, "");
-  setModelFormFieldError(baseInput, "");
 }
 
 function setMessage(type: "error" | "notice", value: string): void {
@@ -5557,11 +5526,7 @@ function advancedSubview(content: string): string {
 }
 
 function providerDialog(): string {
-  const presets = Object.entries(PROVIDER_PRESETS)
-    .filter(([key]) => key !== "custom")
-    .map(([key, preset]) => `<option value="${key}">${escapeHTML(preset.name)}</option>`)
-    .join("");
-  return `<dialog id="provider-dialog"><div class="dialog-head"><h2>添加 Provider</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><input type="hidden" id="provider-edit-id" name="provider_edit_id" value=""><label>常用供应商<select id="provider-preset">${presets}<option value="custom">自定义</option></select></label><label>名称<input id="provider-name" placeholder="网关名称" aria-describedby="provider-name-error"><span id="provider-name-error" class="field-error" hidden></span></label><label>API Base URL（OpenAI 风格）<input id="provider-base-url" placeholder="https://api.example.com/v1" aria-describedby="provider-base-url-error"><span id="provider-base-url-error" class="field-error" hidden></span></label><label>Anthropic Base URL（可选，仅当与上方不同）<input id="provider-anthropic-url" placeholder="https://api.example.com/anthropic"></label><label>API Key<input id="provider-api-key" type="password" placeholder="输入 API Key"></label><div id="provider-form-error" class="form-error" role="alert" hidden></div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="save-provider">保存 Provider</button><button type="button" id="save-provider-and-add" class="primary">保存并添加模型</button></div></div></dialog>`;
+  return `<dialog id="provider-dialog"><div class="dialog-head"><h2>添加 Provider</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><input type="hidden" id="provider-edit-id" name="provider_edit_id" value=""><label>名称<input id="provider-name" placeholder="网关名称" aria-describedby="provider-name-error"><span id="provider-name-error" class="field-error" hidden></span></label><label>API Base URL（OpenAI 风格）<input id="provider-base-url" placeholder="https://api.example.com/v1" aria-describedby="provider-base-url-error"><span id="provider-base-url-error" class="field-error" hidden></span></label><label>Anthropic Base URL（可选，仅当与上方不同）<input id="provider-anthropic-url" placeholder="https://api.example.com/anthropic"></label><label>API Key<input id="provider-api-key" type="password" placeholder="输入 API Key"></label><div id="provider-form-error" class="form-error" role="alert" hidden></div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" id="save-provider">保存 Provider</button><button type="button" id="save-provider-and-add" class="primary">保存并添加模型</button></div></div></dialog>`;
 }
 
 function editModelDialog(): string {
@@ -8401,7 +8366,6 @@ function bindCommon(): void {
   document.querySelector<HTMLSelectElement>('[name="ssh_auth"]')?.addEventListener("change", syncWorkspaceFields);
   document.querySelector<HTMLSelectElement>('#workspace-takeover-dialog [name="transport"]')?.addEventListener("change", syncWorkspaceTakeoverFields);
   document.querySelector<HTMLInputElement>('[name="clear_ssh_password"]')?.addEventListener("change", syncWorkspaceFields);
-  document.querySelector("#provider-preset")?.addEventListener("change", applyProviderPreset);
   document.querySelectorAll<HTMLInputElement>("#provider-name, #provider-base-url, #model-edit-name, #model-edit-wire-model").forEach(input => {
     input.addEventListener("input", () => setModelFormFieldError(input, ""));
   });

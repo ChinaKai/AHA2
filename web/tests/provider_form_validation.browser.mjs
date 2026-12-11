@@ -156,22 +156,25 @@ try {
   assert.equal((await fieldState("#provider-base-url")).error, "请填写 API Base URL", "the edit form has no base URL inline error");
   assert.equal(await activeID(), "provider-base-url", "focus did not move to the invalid base URL field");
 
-  assert.equal(await page.locator("#provider-preset").isVisible(), false, "editing exposed a preset that could overwrite saved fields");
-  assert.equal(await page.locator("#provider-preset").isDisabled(), true);
+  assert.equal(await page.locator("#provider-preset").count(), 0, "the edit dialog still renders the removed preset select");
+  assert.equal(await page.locator("#provider-name").inputValue(), "Provider One", "edit did not backfill the name");
   assert.equal(await page.locator("#provider-api-key").getAttribute("placeholder"), "留空则保持不变");
   assert.equal(await page.locator("#save-provider-and-add").isVisible(), false);
 
-  // The same preset remains usable when creating a Provider.
+  // Creating starts blank and clears the previous error; no preset select exists.
   await page.locator("#provider-dialog .dialog-actions [data-close]").click();
   await page.locator('[data-dialog="provider"]').click();
+  assert.equal(await page.locator("#provider-preset").count(), 0, "the create dialog still renders the removed preset select");
   assert.equal(await page.locator("#provider-api-key").getAttribute("placeholder"), "输入 API Key");
-  await page.selectOption("#provider-preset", "custom");
+  for (const sel of ["#provider-name", "#provider-base-url", "#provider-anthropic-url", "#provider-api-key"]) {
+    assert.equal(await page.locator(sel).inputValue(), "", `${sel} was not blank when creating`);
+  }
+  assert.equal((await fieldState("#provider-base-url")).error, "", "stale base URL error survived reopening");
+  assert.equal((await fieldState("#provider-name")).error, "", "stale name error survived reopening");
   await page.click("#save-provider");
+  assert.equal((await fieldState("#provider-name")).error, "请填写 Provider 名称");
   assert.equal((await fieldState("#provider-base-url")).error, "请填写 API Base URL");
-  await page.selectOption("#provider-preset", "openai");
-  assert.equal((await fieldState("#provider-base-url")).error, "", "a preset left the stale base URL error behind");
-  assert.equal((await fieldState("#provider-base-url")).value, "https://api.openai.com/v1");
-  assert.equal((await writes()).length, 1, "selecting a preset wrote a Provider");
+  assert.equal((await writes()).length, 1, "empty create submit wrote a Provider");
 
   assert.deepEqual(errors, [], "the Provider dialog threw while being driven");
   console.log("Provider empty-value inline validation verified in the built Web bundle");
