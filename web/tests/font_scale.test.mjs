@@ -99,9 +99,12 @@ test("every shipped px font size follows --font-scale", async () => {
   const sheets = (await readdir(dist)).filter(name => name.endsWith(".css"));
   assert.deepEqual(sheets.map(name => name.replace(/\.[a-f0-9]{12}\./, ".")).sort(), ["styles.css", "workspace-terminal.css", "workspace-viewer.css"]);
   for (const name of sheets) {
-    const text = await readFile(resolve(dist, name), "utf8");
-    assert.doesNotMatch(text, /font-size:\s*\d*\.?\d+px/, `${name} has an unscaled font-size`);
-    assert.doesNotMatch(text, /[{;]font:(?:[a-z0-9-]+\s+)*\d*\.?\d+px/, `${name} has an unscaled font shorthand`);
+    // Terminal character grids are the one exception (see the next test).
+    const rules = (await readFile(resolve(dist, name), "utf8")).split("}").filter(rule => !/xterm|mobile-terminal/.test(rule.split("{")[0]));
+    for (const rule of rules) {
+      assert.doesNotMatch(rule, /font-size:\s*\d*\.?\d+px/, `${name} has an unscaled font-size: ${rule}`);
+      assert.doesNotMatch(rule, /[{;]font:(?:[a-z0-9-]+\s+)*\d*\.?\d+px/, `${name} has an unscaled font shorthand: ${rule}`);
+    }
   }
   const app = await readFile(resolve(dist, sheets.find(name => name.startsWith("styles."))), "utf8");
   // A px line-height next to a px size grows with it; terminal rows sized by
@@ -117,6 +120,43 @@ test("every shipped px font size follows --font-scale", async () => {
     const source = await readFile(resolve(root, "src", name), "utf8");
     assert.doesNotMatch(source, /font-size:\s*\d+px/, `${name} has an unscaled font-size`);
   }
+});
+
+test("terminal character grids keep their written size at every font size", async () => {
+  const dist = resolve(root, "dist");
+  const app = await readFile(resolve(dist, (await readdir(dist)).find(name => /^styles\.[a-f0-9]{12}\.css$/.test(name))), "utf8");
+  // Rows are clipped 15px boxes; a scaled 13px font would cut accents and
+  // line ends off (task-1085 review, 390px touch at 130%).
+  assert.match(app, /\.hardware-xterm \.xterm-rows\{[^}]*font:13px\/15px ui-monospace/);
+  assert.match(app, /\.hardware-mobile-terminal-view\{[^}]*font:13px\/15px ui-monospace/);
+  assert.match(app, /\.hardware-mobile-terminal-input\{[^}]*font-size:16px/);
+  assert.ok(!/\.hardware-xterm[^{}]*\{[^}]*--font-scale/.test(app), "no hardware terminal rule follows --font-scale");
+  // Terminal chrome around the grid (soft keys, toolbar labels) still scales.
+  assert.match(app, /\.hardware-terminal-keys button\{[^}]*font:calc\(10px \* var\(--font-scale\)\)/);
+});
+
+test("the build rewrite touches real declarations only", async () => {
+  const {scaleFontSizes, FIXED_FONT_SELECTOR} = await import(resolve(root, "../scripts/web-font-scale.mjs"));
+  // Custom properties are not font sizes, even when their name says so.
+  assert.equal(scaleFontSizes(".a { --example-font-size: 14px; --x-font: 12px Inter; --line-height: 9px; }"),
+    ".a { --example-font-size: 14px; --x-font: 12px Inter; --line-height: 9px; }");
+  // Comments, both outside and inside a block, are copied as written.
+  assert.equal(scaleFontSizes("/* font-size: 14px; } .x { font-size: 1px */ .a { /* font-size: 14px */ color: red; }"),
+    "/* font-size: 14px; } .x { font-size: 1px */ .a { /* font-size: 14px */ color: red; }");
+  // So are strings, including ones with braces, semicolons and escapes.
+  assert.equal(scaleFontSizes(`.a::before { content: "font: 12px; }"; } .b::after { content: 'font-size: 9px \\' }'; }`),
+    `.a::before { content: "font: 12px; }"; } .b::after { content: 'font-size: 9px \\' }'; }`);
+  // Next to them, real declarations still change.
+  assert.equal(scaleFontSizes(`.a { content: "font-size: 1px"; font-size: 14px; line-height: 20px; --font-size-x: 3px; } /* c */ .b { font: 600 9px/12px mono; }`),
+    `.a { content: "font-size: 1px"; font-size: calc(14px * var(--font-scale)); line-height: calc(20px * var(--font-scale)); --font-size-x: 3px; } /* c */ .b { font: 600 calc(9px * var(--font-scale))/calc(12px * var(--font-scale)) mono; }`);
+  // A px line-height only follows a size scaled in the same rule; !important
+  // ones stay.
+  assert.equal(scaleFontSizes(".a { line-height: 15px; } .b { font-size: 10px; line-height: 15px !important; }"),
+    ".a { line-height: 15px; } .b { font-size: calc(10px * var(--font-scale)); line-height: 15px !important; }");
+  // Terminal grids keep their size, also inside at-rules.
+  assert.equal(scaleFontSizes("@media (max-width: 1px) { .hardware-xterm .xterm-rows { font: 13px/15px mono; } }"),
+    "@media (max-width: 1px) { .hardware-xterm .xterm-rows { font: 13px/15px mono; } }");
+  assert.ok(FIXED_FONT_SELECTOR.test(".hardware-mobile-terminal-view") && !FIXED_FONT_SELECTOR.test(".hardware-terminal-keys button"));
 });
 
 test("the workspace viewer's rules load with the viewer, not on the first screen", async () => {

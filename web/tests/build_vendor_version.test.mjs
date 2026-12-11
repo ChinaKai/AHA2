@@ -27,7 +27,9 @@ test("vendor-only change bumps the production vendor URL but not the app hash", 
   const workDir = await mkdtemp(join(tmpdir(), "aha2-web-vendor-"));
   try {
     await mkdir(join(workDir, "scripts"), {recursive: true});
-    await cp(join(repo, "scripts", "build-web.mjs"), join(workDir, "scripts", "build-web.mjs"));
+    for (const name of ["build-web.mjs", "web-font-scale.mjs"]) {
+      await cp(join(repo, "scripts", name), join(workDir, "scripts", name));
+    }
     await cp(join(repo, "assets"), join(workDir, "assets"), {recursive: true});
     await mkdir(join(workDir, "web"), {recursive: true});
     for (const name of ["src", "vendor", "package.json", "index.html", "browser-newtab.html"]) {

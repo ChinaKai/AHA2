@@ -60,7 +60,7 @@
 | `--font-size-20` | `20px` | 页面/弹窗标题 |
 | `--font-size-26` | `26px` | 登录标题、大数字 |
 
-字号随“设置 → 界面与 Agent 语言 → 字体大小”变化（task-1083，只存在当前浏览器）：`ui-scale.js` 在首屏前把 `--font-scale`（默认 `1`，可选 `1.1` / `1.2` / `1.3`）写到 `<html>` 上，上表的 token 实际是 `calc(Npx * var(--font-scale))`。样式里直接写的 `font-size: Npx`、`font:` 简写里的 px 字号，以及同一条规则里的 px 行高，由 `scripts/build-web.mjs` 在构建时改写成同样的 calc，新规则不用手写。边距、边框、侧栏宽度不受影响；“界面缩放”的 zoom 叠加在它上面。
+字号随“设置 → 界面与 Agent 语言 → 字体大小”变化（task-1083，只存在当前浏览器）：`ui-scale.js` 在首屏前把 `--font-scale`（默认 `1`，可选 `1.1` / `1.2` / `1.3`）写到 `<html>` 上，上表的 token 实际是 `calc(Npx * var(--font-scale))`。样式里直接写的 `font-size: Npx`、`font:` 简写里的 px 字号，以及同一条规则里的 px 行高，由 `scripts/web-font-scale.mjs` 在构建时改写成同样的 calc，新规则不用手写；注释、字符串和 `--` 开头的自定义属性不动，终端字符网格（选择器里有 `xterm` 或 `mobile-terminal` 的规则）保持原字号。边距、边框、侧栏宽度不受影响；“界面缩放”的 zoom 叠加在它上面。
 
 ## 间距
 

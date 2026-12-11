@@ -2,6 +2,8 @@ import {readFile, readdir, mkdir, writeFile, copyFile, rm, cp} from "node:fs/pro
 import {createHash} from "node:crypto";
 import {createRequire, stripTypeScriptTypes} from "node:module";
 import {resolve, basename} from "node:path";
+// Settings -> Font size: rewrites px text sizes to follow --font-scale.
+import {scaleFontSizes} from "./web-font-scale.mjs";
 
 // Two outputs come out of one build:
 //   web/build/  readable ES modules, one file per source module. Tests and the
@@ -16,28 +18,6 @@ const modulesOutput = resolve(source, "build");
 const output = resolve(source, "dist");
 const terminalStylesBlock = /\/\* workspace-terminal:start \*\/([\s\S]*?)\/\* workspace-terminal:end \*\//;
 const viewerStylesBlock = /\/\* workspace-viewer:start \*\/([\s\S]*?)\/\* workspace-viewer:end \*\//;
-
-// Settings -> Font size: text sizes follow --font-scale (see the token block
-// in styles.css). Rewrite literal px font sizes here so every rule, including
-// ones added later, follows the setting. A px line-height next to a px font
-// size scales with it so lines do not overlap; !important line-heights belong
-// to terminal grids sized by JavaScript and stay as written.
-const scaledSize = value => `calc(${value}px * var(--font-scale))`;
-function scaleFontSizes(css) {
-  return css.replace(/\{[^{}]*\}/g, block => {
-    let sized = false;
-    const scaled = block
-      .replace(/(\bfont-size:\s*)(\d*\.?\d+)px\b/g, (_, property, value) => {
-        sized = true;
-        return property + scaledSize(value);
-      })
-      .replace(/(\bfont:\s*(?:(?:italic|oblique|normal|bold|bolder|lighter|small-caps|\d00)\s+)*)(\d*\.?\d+)px(?:\/(\d*\.?\d+)px\b)?/g, (_, property, value, lineHeight) => {
-        sized = true;
-        return property + scaledSize(value) + (lineHeight ? "/" + scaledSize(lineHeight) : "");
-      });
-    return sized ? scaled.replace(/(\bline-height:\s*)(\d*\.?\d+)px\b(?!\s*!important)/g, (_, property, value) => property + scaledSize(value)) : scaled;
-  });
-}
 
 async function readStyles() {
   const [styles, mailStyles] = await Promise.all(["styles.css", "mail.css"].map(async name =>

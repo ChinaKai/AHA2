@@ -62,10 +62,12 @@
   /* Settings -> Font size sets --font-scale on <html> (ui-scale.js, this
      browser only). It multiplies text sizes and nothing else, so padding,
      borders and the sidebar keep their size; the interface scale zooms
-     everything on top. scripts/build-web.mjs rewrites every literal
-     "font-size: Npx" (and the size in a "font:" shorthand, plus a px
-     line-height in the same rule) to calc(Npx * var(--font-scale)), so new
-     rules follow the setting without spelling the calc out. */
+     everything on top. scripts/web-font-scale.mjs (run by the Web build)
+     rewrites every literal "font-size: Npx" (and the size in a "font:"
+     shorthand, plus a px line-height in the same rule) to
+     calc(Npx * var(--font-scale)), so new rules follow the setting without
+     spelling the calc out. Terminal grids (selectors naming xterm or
+     mobile-terminal) keep their written size. */
   --font-scale: 1;
   --font-size-11: calc(11px * var(--font-scale));
   --font-size-12: calc(12px * var(--font-scale));
@@ -2529,6 +2531,8 @@ label.model-add-override { margin-block: 10px 4px; }
   #hardware-endpoint { display: none; }
   .hardware-console-actions button { min-height: 28px; padding: 0 7px; }
   .hardware-xterm.mobile-terminal-compat .xterm { visibility: hidden; }
+  /* Fixed 13px/15px character grid: the build keeps these sizes out of the
+     Settings -> Font size rewrite (scripts/web-font-scale.mjs). */
   .hardware-mobile-terminal-view { position: absolute; inset: 8px 6px; z-index: 5; display: block; overflow: auto; color: #d7e0ea; font: 13px/15px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; white-space: pre; pointer-events: none; }
   .hardware-mobile-terminal-view > div { min-height: 15px; overflow: hidden; line-height: 15px; }
   .hardware-mobile-terminal-view span { display: inline-block; height: 100%; vertical-align: top; }
