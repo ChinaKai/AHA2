@@ -290,6 +290,7 @@ const systemUpdatePage = createLazyPage("system-update", () => import("./system_
 const claudeAccountsPage = createLazyPage("claude-accounts", () => import("./claude_accounts.js"), {onChange: () => render()});
 const modelAddPage = createLazyPage("model-add", () => import("./model_add_dialog.js"));
 const projectListPage = createLazyPage("project-list", () => import("./project_list.js"), {onChange: () => render()});
+const taskAttachmentDropPage = createLazyPage("task-attachment-drop", () => import("./task_attachment_drop.js"));
 // The workbench overview (desk, last 7 days) and records renderers load with
 // the workbench. The mounted page survives same-view renders, so a plain
 // render() would not repaint it; the bound page repaints its own tab instead.
@@ -3874,6 +3875,7 @@ async function openTask(taskID: string): Promise<void> {
   const summary = taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
   if (summary) showTaskLoading(summary);
   try {
+    const attachmentDrop = taskAttachmentDropPage.load();
     // Read-only mirrors use the same filter state as local Tasks: the control
     // and the request must always name the same categories.
     const categories: ConversationCategory[] = selectedConversationCategories();
@@ -3885,7 +3887,7 @@ async function openTask(taskID: string): Promise<void> {
     if (summary?.status === "draft" && detail.task.status !== "draft") {
       pagePromise = api.agentConversation(taskID, "main", {limit: initialConversationPageSize, categories});
     }
-    const page = await pagePromise;
+    const [page] = await Promise.all([pagePromise, attachmentDrop]);
     if (version !== taskOpenVersion) return;
     detail.agents ||= [];
     state.selectedTask = detail;
@@ -6279,12 +6281,26 @@ function attachmentTrayHTML(attachments: Attachment[]): string {
 }
 
 function attachmentButtonTitle(): string {
-  return `添加附件或直接粘贴图片（${taskAttachmentLimitHint()}）`;
+  return messageAttachmentUploadPending ? "正在上传附件" : `添加附件或直接粘贴图片（${taskAttachmentLimitHint()}）`;
+}
+
+function messageAttachmentBlockedReason(disabled: boolean, count: number): string {
+  if (disabled) return "当前无法上传附件";
+  if (messageSubmitPending) return "消息发送中…";
+  if (messageAttachmentUploadPending) return "正在上传附件";
+  if (count >= TASK_ATTACHMENT_MAX_COUNT) return "附件数量已达上限";
+  return "";
+}
+
+function attachmentButtonContent(count: number): string {
+  return messageAttachmentUploadPending
+    ? `${icon("spinner", true)}<small>${count}</small>`
+    : `${icon("attachment")}${count ? `<small>${count}</small>` : ""}`;
 }
 
 function renderAttachmentComposer(disabled: boolean): string {
   const attachments = currentAttachmentDrafts();
-  return `${attachmentTrayHTML(attachments)}<input id="message-attachment-input" type="file" multiple hidden ${disabled ? "disabled" : ""}><button id="message-attachment-pick" class="composer-attachment-button" type="button" title="${escapeHTML(attachmentButtonTitle())}" aria-label="${escapeHTML(`添加附件（${taskAttachmentLimitHint()}）`)}" ${disabled || attachments.length >= TASK_ATTACHMENT_MAX_COUNT ? "disabled" : ""}>${icon("attachment")}${attachments.length ? `<small>${attachments.length}</small>` : ""}</button>`;
+  return `<span class="composer-attachment-drop-hint" hidden></span>${attachmentTrayHTML(attachments)}<input id="message-attachment-input" type="file" multiple hidden ${disabled ? "disabled" : ""}><button id="message-attachment-pick" class="composer-attachment-button" type="button" title="${escapeHTML(attachmentButtonTitle())}" aria-label="${escapeHTML(`添加附件（${taskAttachmentLimitHint()}）`)}" ${messageAttachmentBlockedReason(disabled, attachments.length) ? "disabled" : ""}>${attachmentButtonContent(attachments.length)}</button>`;
 }
 
 let messageAttachmentUploadPending = false;
@@ -6311,11 +6327,8 @@ function refreshMessageAttachmentDOM(): void {
   document.querySelector(".composer-attachment-tray")?.remove();
   const attachments = currentAttachmentDrafts();
   input.insertAdjacentHTML("beforebegin", attachmentTrayHTML(attachments));
-  button.disabled = messageAttachmentUploadPending || attachments.length >= TASK_ATTACHMENT_MAX_COUNT;
-  button.title = messageAttachmentUploadPending ? "正在上传附件" : attachmentButtonTitle();
-  button.innerHTML = messageAttachmentUploadPending
-    ? `${icon("spinner", true)}<small>${attachments.length}</small>`
-    : `${icon("attachment")}${attachments.length ? `<small>${attachments.length}</small>` : ""}`;
+  button.title = attachmentButtonTitle();
+  button.innerHTML = attachmentButtonContent(attachments.length);
   bindRemoveAttachmentButtons();
   syncTaskComposerState(document.querySelector<HTMLTextAreaElement>("#message-form textarea"));
 }
@@ -6356,7 +6369,7 @@ async function uploadMessageAttachments(files: File[]): Promise<void> {
     setMessage("error", error instanceof Error ? error.message : String(error));
   } finally {
     messageAttachmentUploadPending = false;
-    if (sameComposer()) refreshMessageAttachmentDOM();
+    refreshMessageAttachmentDOM();
   }
 }
 
@@ -6400,18 +6413,25 @@ function renderTaskSlashCommandMenu(textarea: HTMLTextAreaElement | null): void 
 
 function syncTaskComposerState(textarea: HTMLTextAreaElement | null): void {
   if (!textarea) return;
-  const agent = state.selectedTask?.agents.find(item => item.agent_id === state.selectedTaskAgent);
+  const detail = state.selectedTask;
+  const agent = detail?.agents.find(item => item.agent_id === state.selectedTaskAgent);
   const runtimeError = agent?.runtime_config_valid === false
     ? (agent.runtime_config_error || "模型配置不可用，请修改模型配置") : "";
-  const readOnly = Boolean(state.selectedTask?.task.read_only);
-  textarea.disabled = Boolean(runtimeError) || readOnly || messageSubmitPending ||
-    state.taskDetailLoading || state.selectedTask?.task.status === "draft";
+  const flags = detail && taskComposerFlags(detail);
+  const disabled = Boolean(runtimeError || state.taskDetailLoading || flags?.readOnly || flags?.draft);
+  textarea.disabled = disabled || messageSubmitPending;
   if (runtimeError) textarea.placeholder = runtimeError;
   else if (messageSubmitPending) textarea.placeholder = "消息发送中…";
   resizeGrowingTextarea(textarea);
   renderTaskSlashCommandMenu(textarea);
-  const send = document.querySelector<HTMLButtonElement>("#message-send");
-  if (send) send.disabled = textarea.disabled || (!textarea.value.trim() && currentAttachmentDrafts().length === 0);
+  const attachmentCount = currentAttachmentDrafts().length;
+  const input = textarea.form?.querySelector<HTMLInputElement>("#message-attachment-input");
+  const button = textarea.form?.querySelector<HTMLButtonElement>("#message-attachment-pick");
+  if (input) input.disabled = disabled;
+  if (button) button.disabled = Boolean(messageAttachmentBlockedReason(disabled, attachmentCount));
+  const send = textarea.form?.querySelector<HTMLButtonElement>("#message-send");
+  if (send) send.disabled = textarea.disabled || messageAttachmentUploadPending ||
+    (!textarea.value.trim() && attachmentCount === 0);
 }
 
 function setTaskComposerText(value: string): void {
@@ -8806,15 +8826,6 @@ function bindCommon(): void {
 		state.backendSettings = response.backend;
 		setMessage("notice", "Backend 超时设置已保存，将对后续执行生效");
 	}, "保存中");
-  document.querySelector<HTMLButtonElement>("#message-attachment-pick")?.addEventListener("click", () => {
-    document.querySelector<HTMLInputElement>("#message-attachment-input")?.click();
-  });
-  document.querySelector<HTMLInputElement>("#message-attachment-input")?.addEventListener("change", async event => {
-    const input = event.currentTarget;
-    const files = Array.from(input.files || []);
-    input.value = "";
-    await uploadMessageAttachments(files);
-  });
   document.querySelector<HTMLFormElement>("#workspace-takeover-form")?.addEventListener("submit", event => {
     event.preventDefault();
     const element = event.currentTarget;
@@ -8835,23 +8846,59 @@ function bindCommon(): void {
       render();
     });
   });
-  bindRemoveAttachmentButtons();
   bindMessageComposer();
-  document.querySelector<HTMLTextAreaElement>("#message-form textarea")?.addEventListener("paste", event => {
+  bindTaskToolsAndPanels();
+}
+
+function bindMessageAttachments(composer: HTMLFormElement): void {
+  const input = composer.querySelector<HTMLInputElement>("#message-attachment-input");
+  const button = composer.querySelector<HTMLButtonElement>("#message-attachment-pick");
+  const hint = composer.querySelector<HTMLElement>(".composer-attachment-drop-hint");
+  if (!input || !button || !hint) return;
+  const blockedReason = () => messageAttachmentBlockedReason(input.disabled, currentAttachmentDrafts().length);
+  const showError = (message: string) => setMessage("error", message);
+  const upload = (files: File[]) => {
+    if (!files.length) return;
+    const reason = blockedReason();
+    if (reason) showError(reason);
+    else void uploadMessageAttachments(files);
+  };
+  button.addEventListener("click", () => input.click());
+  input.addEventListener("change", () => {
+    const files = Array.from(input.files || []);
+    input.value = "";
+    upload(files);
+  });
+  composer.querySelector("textarea")?.addEventListener("paste", event => {
     const files = clipboardImageFiles(event);
     if (!files.length) return;
     event.preventDefault();
-    void uploadMessageAttachments(files);
+    upload(files);
   });
-  bindTaskToolsAndPanels();
+  bindRemoveAttachmentButtons();
+  const drop = taskAttachmentDropPage.loaded();
+  if (drop) {
+    drop.bindTaskAttachmentDrop(composer, hint, blockedReason, upload, showError);
+  } else {
+    // Keep the browser from navigating to the local file while Task detail loads
+    // or if the optional drop module is unavailable.
+    for (const type of ["dragover", "drop"] as const) {
+      composer.addEventListener(type, event => {
+        if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+      });
+    }
+  }
 }
 
 // The composer element is replaced whenever the Task freezes or reopens, so
 // its listeners are attached from one place that can be re-run on a new node.
 function bindMessageComposer(): void {
-  document.querySelector<HTMLFormElement>("#message-form")?.addEventListener("submit", async event => {
+  const composer = document.querySelector("#message-form");
+  if (!(composer instanceof HTMLFormElement)) return;
+  bindMessageAttachments(composer);
+  composer.addEventListener("submit", async event => {
     event.preventDefault();
-    if (messageSubmitPending) return;
+    if (messageSubmitPending || messageAttachmentUploadPending) return;
     const form = new FormData(event.currentTarget);
     const content = String(form.get("content") || "").trim();
     if (!state.selectedTask) return;
@@ -8870,11 +8917,8 @@ function bindMessageComposer(): void {
     if (clearTextarea) {
       clearTextarea.value = "";
       clearTextarea.style.height = "auto";
-      syncTaskComposerState(clearTextarea);
     }
-    document.querySelector(".composer-attachment-tray")?.remove();
-    const attachmentButton = document.querySelector<HTMLButtonElement>("#message-attachment-pick");
-    if (attachmentButton) attachmentButton.innerHTML = icon("attachment");
+    refreshMessageAttachmentDOM();
     persistNavigationState();
     let accepted = false;
     try {
@@ -8903,7 +8947,6 @@ function bindMessageComposer(): void {
           state.taskDraft = content;
           const currentTextarea = document.querySelector<HTMLTextAreaElement>("#message-form textarea");
           if (currentTextarea) currentTextarea.value = content;
-          refreshMessageAttachmentDOM();
         }
       }
       persistNavigationState();
@@ -8911,7 +8954,7 @@ function bindMessageComposer(): void {
       setMessage("error", accepted ? `消息已发送，但刷新失败：${message}` : message);
     } finally {
       messageSubmitPending = false;
-      syncTaskComposerState(document.querySelector<HTMLTextAreaElement>("#message-form textarea"));
+      refreshMessageAttachmentDOM();
     }
   });
   document.querySelector<HTMLTextAreaElement>("#message-form textarea")?.addEventListener("input", event => {

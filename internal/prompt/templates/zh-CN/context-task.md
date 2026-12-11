@@ -9,6 +9,9 @@ ID：{{.TaskID}}
 当前目标（在 Current Inbox Batch 之后具有权威性）：
 {{.CurrentGoal}}
 
-项目：{{.ProjectName}}
+项目：{{.ProjectName}}{{if .ProjectDescription}}
+项目描述：
+{{.ProjectDescription}}
+{{end}}
 工作区：{{.Workspace}}
 Task 工作目录：{{.TaskWorkspace}}

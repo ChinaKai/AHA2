@@ -117,7 +117,7 @@ var phaseThreeAnchorSpecs = []entryAnchorSpec{
 
 	// Generated files: Go code produces them from live Turn data. They stay
 	// previewable but are not independently editable in the entry model.
-	{EntryID: EntryTaskContext, Key: "task", LegacyID: "context.task", Kind: anchorKindGenerated, FrozenVersion: 1, Order: 100},
+	{EntryID: EntryTaskContext, Key: "task", LegacyID: "context.task", Kind: anchorKindGenerated, FrozenVersion: 2, Order: 100},
 	{EntryID: EntryTaskContext, Key: "recent-context", LegacyID: "context.recent-context", Kind: anchorKindGenerated, FrozenVersion: 2, Order: 101},
 	{EntryID: EntryTaskContext, Key: "recovery-handoff", LegacyID: "context.recovery-handoff", Kind: anchorKindGenerated, FrozenVersion: 2, Order: 102},
 	{EntryID: EntryTaskContext, Key: "turn-diagnostics", LegacyID: "context.turn-diagnostics", Kind: anchorKindGenerated, FrozenVersion: 1, Order: 103},
@@ -375,7 +375,7 @@ func sampleTemplateData() templateData {
 		ContextRoot:   "/workspace/.aha2-context/task-sample/main",
 		ScratchRoot:   "/workspace/.aha2-context/task-sample/scratch/main",
 		TaskWorkspace: "/workspace", Workspace: "Sample workspace", WorkspaceTransport: "native",
-		ProjectName: "Sample project", OriginalRequest: "Sample request", CurrentGoal: "Sample goal",
+		ProjectName: "Sample project", ProjectDescription: "Sample project description", OriginalRequest: "Sample request", CurrentGoal: "Sample goal",
 		TaskBranch: "aha/task-sample", InboxBatch: "Sample inbox", AgentAPIURL: "http://127.0.0.1:8766",
 	}
 }

@@ -310,6 +310,7 @@ type templateData struct {
 	Workspace             string
 	WorkspaceTransport    string
 	ProjectName           string
+	ProjectDescription    string
 	OriginalRequest       string
 	CurrentGoal           string
 	CurrentGoalSummary    string
@@ -397,7 +398,7 @@ var builtinTemplates = []domain.PromptTemplate{
 	{ID: "protocol.knowledge", Name: "Knowledge Protocol", Layer: "protocol", Description: "按 index 渐进读取知识并形成反馈与修订闭环", Editable: true, Required: false, Version: 3},
 	{ID: "protocol.agent-api", Name: "Agent Control API Protocol", Layer: "protocol", Description: "Agent API 的权限、进度与输出边界", Editable: true, Required: true, Version: 5},
 	{ID: "protocol.attachment-delivery", Name: "Attachment Delivery Protocol", Layer: "protocol", Description: "所有 Task 必须遵守的附件上传、绑定与回执边界", Editable: false, Required: true, Version: 2},
-	{ID: "context.task", Name: "Task Context File", Layer: "context", Description: "内容模板", Editable: true, Required: true, Version: 1},
+	{ID: "context.task", Name: "Task Context File", Layer: "context", Description: "内容模板", Editable: true, Required: true, Version: 2},
 	{ID: "context.recent-context", Name: "Recent Context File", Layer: "context", Description: "recent-context.md 的内容模板", Editable: true, Required: false, Version: 2},
 	{ID: "context.recovery-handoff", Name: "Recovery Handoff Inline", Layer: "context", Description: "Current Inbox Batch 开头的中断续接证据模板", Editable: true, Required: false, Version: 2},
 	{ID: "context.turn-diagnostics", Name: "Turn Diagnostics File", Layer: "context", Description: "diagnostics/turns.md 的内容模板", Editable: true, Required: false, Version: 1},
@@ -415,6 +416,13 @@ var builtinTemplates = []domain.PromptTemplate{
 }
 
 var supersededBuiltinOverrideHashes = map[string]map[string]bool{
+	"context.task": {
+		// v1 in en and zh-CN, with LF and CRLF line endings.
+		"221f2bbf8b679bf36902b037873a48a2e1cb06a0ae83d59d659db6d97f140f99": true,
+		"55469994cc7486bf5736dab5f853bfee702264b21ec75a5df6d2cf05ec660b2a": true,
+		"5cf0a510ce1836dc69246e18f5ef336b67f25f1b600f95fa0d319aef396f1f2c": true,
+		"a0e3a264879284c647617acddebdffe114186d80410842bc8b8504c96ea114dc": true,
+	},
 	"core.default": {
 		"920d894f754ef5fee568b02244dce076e63c79323f5c04c03b3524e44f399c3b": true,
 		"a347ba83ec16dd0e946bbd8ad3350841d56187fd01251d61fe8bc0c848bdfadd": true,
@@ -1108,6 +1116,7 @@ func buildResources(
 	templates map[string]domain.PromptTemplate,
 	data templateData,
 ) ([]ContextResource, error) {
+	data.ProjectDescription = strings.TrimSpace(input.Project.Description)
 	taskContent, err := renderTemplateByID(templates, "context.task", data)
 	if err != nil {
 		return nil, err

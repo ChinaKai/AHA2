@@ -6,11 +6,85 @@ import {pathToFileURL} from "node:url";
 
 const modulesDir = resolve(import.meta.dirname, "..", "build");
 const composer = await import(pathToFileURL(resolve(modulesDir, "task_composer.js")));
+const {bindTaskAttachmentDrop} = await import(pathToFileURL(resolve(modulesDir, "task_attachment_drop.js")));
 const mailTask = await import(pathToFileURL(resolve(modulesDir, "mail_task.js")));
 
 const MiB = 1024 * 1024;
 const appSource = readFileSync(resolve(modulesDir, "app.js"), "utf8");
 const mailSource = readFileSync(resolve(modulesDir, "mail_task.js"), "utf8");
+
+function attachmentDropFixture(blockedReason = "") {
+  const form = new EventTarget();
+  form.dataset = {};
+  const hint = {hidden: true, textContent: ""};
+  const uploads = [];
+  const errors = [];
+  bindTaskAttachmentDrop(form, hint, () => blockedReason, files => uploads.push(files), error => errors.push(error));
+  const dispatch = (type, dataTransfer) => {
+    const event = Object.assign(new Event(type, {cancelable: true}), {dataTransfer});
+    form.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  return {form, hint, uploads, errors, dispatch};
+}
+
+test("attachment drop highlights across child transitions and clears on exit or drop", () => {
+  const {form, hint, uploads, dispatch} = attachmentDropFixture();
+  const files = [new File(["a"], "a.txt"), new File(["b"], "b.txt")];
+  const data = {types: ["Files"], files, items: []};
+
+  assert.equal(dispatch("dragenter", data), true);
+  assert.equal(form.dataset.attachmentDrag, "ready");
+  assert.equal(hint.hidden, false);
+  dispatch("dragenter", data);
+  dispatch("dragleave", data);
+  assert.equal(hint.hidden, false, "moving onto a child keeps the hint");
+  dispatch("dragleave", data);
+  assert.equal(hint.hidden, true);
+  assert.equal(form.dataset.attachmentDrag, undefined);
+
+  assert.equal(dispatch("dragover", data), true);
+  assert.equal(data.dropEffect, "copy");
+  assert.equal(dispatch("drop", data), true);
+  assert.equal(hint.hidden, true);
+  assert.deepEqual(uploads, [files]);
+});
+
+test("attachment drop leaves text alone and rejects blocked or invalid files", () => {
+  const blocked = attachmentDropFixture("当前无法上传附件");
+  const file = new File(["data"], "entry.txt");
+  const data = {types: ["Files"], files: [file], items: []};
+  const text = {types: ["text/plain"]};
+  for (const type of ["dragenter", "dragover", "drop"]) {
+    assert.equal(blocked.dispatch(type, text), false, type);
+  }
+  assert.equal(blocked.hint.hidden, true);
+  assert.deepEqual(blocked.errors, []);
+
+  assert.equal(blocked.dispatch("dragover", data), true);
+  assert.equal(data.dropEffect, "none");
+  assert.equal(blocked.form.dataset.attachmentDrag, "blocked");
+  assert.equal(blocked.hint.textContent, "当前无法上传附件");
+  assert.equal(blocked.dispatch("drop", data), true);
+  assert.equal(blocked.hint.hidden, true);
+  assert.deepEqual(blocked.errors, ["当前无法上传附件"]);
+  assert.deepEqual(blocked.uploads, []);
+
+  const invalid = attachmentDropFixture();
+  const directory = {kind: "file", webkitGetAsEntry: () => ({isDirectory: true}), getAsFile: () => file};
+  const unreadable = {kind: "file", getAsFile: () => null};
+  for (const payload of [
+    {...data, files: []},
+    {...data, files: [new File([], "empty.txt")]},
+    {...data, items: [directory]},
+    {...data, items: [unreadable]},
+  ]) {
+    assert.equal(invalid.dispatch("drop", payload), true);
+  }
+  assert.equal(invalid.errors.length, 4);
+  assert.ok(invalid.errors.every(error => error.includes("不支持文件夹")));
+  assert.deepEqual(invalid.uploads, []);
+});
 
 test("Task attachment hint and pre-upload validation use the 8 / 200MiB limit", () => {
   assert.equal(composer.TASK_ATTACHMENT_MAX_COUNT, 8);

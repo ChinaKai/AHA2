@@ -979,6 +979,124 @@ func TestRecoveryHandoffKeepsLatestInProgressToolState(t *testing.T) {
 	}
 }
 
+func TestTaskContextRendersProjectDescription(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	engine := NewEngine(&fixturePromptRepository{})
+	for _, locale := range []struct {
+		language, project, label, workspace string
+	}{
+		{"en", "Project: Project", "Project description:", "Workspace: Workspace"},
+		{"zh-CN", "项目：Project", "项目描述：", "工作区：Workspace"},
+	} {
+		t.Run(locale.language, func(t *testing.T) {
+			input := BuildInput{
+				Language:  locale.language,
+				Project:   domain.Project{Name: "Project", Description: " \n First paragraph.\n\n- Detail A\n- Detail B \n\t"},
+				Workspace: domain.Workspace{Name: "Workspace"},
+				Task:      domain.Task{ID: "task-1"},
+				Agent:     domain.TaskAgent{AgentID: "main", Role: "main"},
+			}
+			for _, tc := range []struct{ description, want string }{
+				{input.Project.Description, locale.project + "\n" + locale.label + "\nFirst paragraph.\n\n- Detail A\n- Detail B\n\n" + locale.workspace},
+				{" \t\n", locale.project + "\n" + locale.workspace},
+			} {
+				input.Project.Description = tc.description
+				result, err := engine.Build(ctx, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				task := taskContextResource(t, result)
+				if !strings.Contains(task, tc.want) || (strings.TrimSpace(tc.description) == "" && strings.Contains(task, locale.label)) {
+					t.Fatalf("task.md should contain %q, got %q", tc.want, task)
+				}
+				if strings.Contains(result.EffectivePrompt, "First paragraph.") {
+					t.Fatal("project description leaked into the resident prompt")
+				}
+			}
+		})
+	}
+}
+
+func TestTaskContextUpgradeKeepsCustomOverride(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	engine := NewEngine(database)
+	input := BuildInput{
+		Project: domain.Project{Name: "Project", Description: "Upgrade test"},
+		Task:    domain.Task{ID: "task-1"},
+		Agent:   domain.TaskAgent{AgentID: "main", Role: "main"},
+	}
+	const id = "context.task"
+	for _, language := range []string{"en", "zh-CN"} {
+		t.Run(language, func(t *testing.T) {
+			input.Language = language
+			previous, err := os.ReadFile(filepath.Join("testdata", "superseded-6", language, "context-task.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldBody := strings.ReplaceAll(string(previous), "\r\n", "\n")
+			for _, tc := range []struct {
+				content, source string
+				useDescription  bool
+			}{
+				{oldBody, "builtin", true},
+				{strings.ReplaceAll(oldBody, "\n", "\r\n"), "builtin", true},
+				{oldBody + "\nOwner custom instruction", "override", false},
+			} {
+				if err := database.ImportPromptTemplateOverride(ctx, id, tc.content, 1, time.Now().UTC()); err != nil {
+					t.Fatal(err)
+				}
+				catalog, err := engine.TemplatesForLanguage(ctx, language)
+				if err != nil {
+					t.Fatal(err)
+				}
+				index := slices.IndexFunc(catalog, func(item domain.PromptTemplate) bool { return item.ID == id })
+				if index < 0 {
+					t.Fatal("context.task template missing")
+				}
+				template := catalog[index]
+				if template.Source != tc.source || (tc.useDescription && template.Version != 2) ||
+					(tc.source == "override" && template.Content != tc.content) {
+					t.Fatalf("unexpected resolved template: %#v", template)
+				}
+				result, err := engine.Build(ctx, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				task := taskContextResource(t, result)
+				if strings.Contains(task, input.Project.Description) != tc.useDescription ||
+					strings.Contains(task, "Owner custom instruction") == tc.useDescription {
+					t.Fatalf("wrong task.md for %s source: %q", tc.source, task)
+				}
+				overrides, err := database.PromptTemplateOverrides(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if row := overrides[id]; row.Content != tc.content || row.Version != 1 {
+					t.Fatalf("template resolution changed the stored override: %#v", row)
+				}
+			}
+		})
+	}
+}
+
+func taskContextResource(t *testing.T, result BuildResult) string {
+	t.Helper()
+	for _, item := range result.ContextManifest {
+		if item.ID == "task" && filepath.Base(item.Path) == "task.md" {
+			return item.Content
+		}
+	}
+	t.Fatal("task.md resource missing")
+	return ""
+}
+
 func TestTemplatesIgnoreOverrideThatMatchesSupersededBuiltin(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

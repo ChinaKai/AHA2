@@ -69,7 +69,7 @@ func TestAvailableContextDoesNotDuplicatePetPaths(t *testing.T) {
 // testdata/superseded holds the builtins as they were before the rewrite.
 func TestPreviousBuiltinsAreSupersededWithoutOverwritingCustom(t *testing.T) {
 	// Each directory is one generation of builtins that has since been rewritten.
-	for _, snapshot := range []string{"superseded/en", "superseded/zh-CN", "superseded-2/en", "superseded-2/zh-CN", "superseded-3/en", "superseded-3/zh-CN", "superseded-4/en", "superseded-4/zh-CN", "superseded-5/en", "superseded-5/zh-CN"} {
+	for _, snapshot := range []string{"superseded/en", "superseded/zh-CN", "superseded-2/en", "superseded-2/zh-CN", "superseded-3/en", "superseded-3/zh-CN", "superseded-4/en", "superseded-4/zh-CN", "superseded-5/en", "superseded-5/zh-CN", "superseded-6/en", "superseded-6/zh-CN"} {
 		entries, err := os.ReadDir(filepath.Join("testdata", filepath.FromSlash(snapshot)))
 		if err != nil {
 			t.Fatal(err)

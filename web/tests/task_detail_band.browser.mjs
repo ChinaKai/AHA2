@@ -11,6 +11,7 @@
 //
 // Dependencies stay in .tools/web-validation by default; point
 // AHA_PLAYWRIGHT_MODULE / AHA_BROWSER_EXECUTABLE at a local install otherwise.
+// Set AHA_BROWSER_PRODUCTION=1 to exercise the hashed production chunks.
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {mkdir, readFile} from "node:fs/promises";
@@ -18,6 +19,11 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "../..");
+const production = process.env.AHA_BROWSER_PRODUCTION === "1";
+const assets = resolve(root, production ? "web/dist" : "web/build");
+const productionIndex = production ? await readFile(resolve(assets, "index.html"), "utf8") : "";
+const scriptURL = production ? productionIndex.match(/<script type="module" src="([^"]+)"/)[1] : "/app.js";
+const styleURL = production ? productionIndex.match(/rel="stylesheet" href="([^"]+)"/)[1] : "/styles.css";
 const tools = resolve(root, ".tools/web-validation");
 const playwrightModule = process.env.AHA_PLAYWRIGHT_MODULE || resolve(tools, "node_modules/playwright/index.mjs");
 const {chromium} = await import(pathToFileURL(playwrightModule));
@@ -56,6 +62,8 @@ window.__allTasks = TASKS.map(task => ({...task}));
 window.__taskList = window.__allTasks.map(task => ({...task}));
 window.__uploadSeq = 0;
 window.__uploadDelay = 0;
+window.__uploadFailure = false;
+window.__uploadedFiles = [];
 window.__deleteDelay = 0;
 window.__messageDelay = 0;
 const sleep = delay => new Promise(resolve => setTimeout(resolve, delay));
@@ -83,7 +91,10 @@ window.fetch = async (input, init = {}) => {
   if (path.includes("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   if (method === "POST" && /\\/attachments$/.test(path)) {
     const taskID = path.split("/")[4];
+    const file = init.body.get("file");
+    window.__uploadedFiles.push({taskID, name: file.name});
     await sleep(window.__uploadDelay);
+    if (window.__uploadFailure) return json({message: "附件上传失败测试"}, 500);
     const sequence = ++window.__uploadSeq;
     return json({attachment: {id: \`att-\${sequence}\`, task_id: taskID, name: \`upload-\${sequence}.png\`, media_type: "image/png", size: 4, sha256: "test", created_at: new Date().toISOString()}});
   }
@@ -113,7 +124,7 @@ window.EventSource = class {
 window.__emitTaskEvent = (type, data) => window.__eventSources.forEach(source => (source.listeners.update || []).forEach(fn => fn({data: JSON.stringify({type, data})})));
 if (!sessionStorage.getItem("aha2.navigation")) sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "tasks"}));
 `;
-const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"></head><body><main id="app"></main><div id="app-status" role="status" aria-live="polite"></div><script type="module" src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
+const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="${styleURL}"></head><body><main id="app"></main><div id="app-status" role="status" aria-live="polite"></div><script type="module" src="/fixture.js"></script><script type="module" src="${scriptURL}"></script></body></html>`;
 const server = createServer(async (request, response) => {
   const name = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
   try {
@@ -124,9 +135,9 @@ const server = createServer(async (request, response) => {
       response.setHeader("Content-Type", "text/javascript");
       response.end(bootstrap);
     } else {
-      if (!/^\/(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.(?:js|css|svg|png|ico)$/.test(name)) { response.writeHead(404).end(); return; }
+      if (!/^\/(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.(?:js|css|svg|png|ico)$/.test(name)) { response.writeHead(404).end(); return; }
       response.setHeader("Content-Type", name.endsWith(".css") ? "text/css" : name.endsWith(".svg") ? "image/svg+xml" : name.endsWith(".png") ? "image/png" : "text/javascript");
-      response.end(await readFile(resolve(root, "web/build", name.slice(1))));
+      response.end(await readFile(resolve(assets, name.slice(1))));
     }
   } catch { response.writeHead(404).end(); }
 });
@@ -154,6 +165,20 @@ const uploadFile = (page, name) => page.locator("#message-attachment-input").set
   mimeType: "image/png",
   buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
 });
+const dragOnComposer = (page, type, {target = "#message-form textarea", names = ["drop.txt"], related, size} = {}) =>
+  page.locator(target).evaluate((element, {type, names, related, size}) => {
+    const dataTransfer = new DataTransfer();
+    if (!names.length) dataTransfer.setData("text/plain", "selected text");
+    for (const name of names) {
+      const file = new File(["attachment"], name, {type: "text/plain"});
+      if (size) Object.defineProperty(file, "size", {value: size});
+      dataTransfer.items.add(file);
+    }
+    const event = new DragEvent(type, {
+      bubbles: true, cancelable: true, dataTransfer, relatedTarget: related ? document.querySelector(related) : null,
+    });
+    return !element.dispatchEvent(event);
+  }, {type, names, related, size});
 const switchBandTask = async (page, id) => {
   await page.locator(`.task-band-card[data-task-band-open="${id}"]`).click();
   await page.waitForFunction(expected => {
@@ -388,6 +413,87 @@ try {
 
   await page.setViewportSize({width: 1280, height: 900});
   await page.screenshot({path: resolve(output, "task-detail-band.png")});
+  await page.close();
+
+  const dropPage = await browser.newPage({viewport: {width: 1280, height: 900}});
+  dropPage.on("pageerror", error => errors.push(error.message));
+  await dropPage.goto(url, {waitUntil: "networkidle"});
+  await openDetail(dropPage);
+  const dropHint = dropPage.locator(".composer-attachment-drop-hint");
+  const uploadButton = dropPage.locator("#message-attachment-pick");
+  const draftAttachments = dropPage.locator("[data-remove-attachment]");
+  const openByID = id => dropPage.evaluate(id => {
+    window.dispatchEvent(new CustomEvent("aha:assistant-open-task", {detail: id}));
+  }, id);
+  await dropPage.waitForSelector("#message-attachment-pick:enabled");
+
+  for (const phase of ["dragenter", "dragover", "drop"]) {
+    assert.equal(await dragOnComposer(dropPage, phase, {names: []}), false, phase);
+  }
+  assert.equal(await dropHint.isVisible(), false);
+  assert.deepEqual(await dropPage.evaluate(() => window.__uploadedFiles), []);
+
+  assert.equal(await dragOnComposer(dropPage, "dragenter"), true);
+  assert.equal(await dropHint.innerText(), "松开以上传附件");
+  assert.equal(await dropHint.isVisible(), true);
+  assert.notEqual(await dropPage.locator("#message-form").evaluate(form => getComputedStyle(form).boxShadow), "none");
+  assert.equal(await dragOnComposer(dropPage, "dragenter", {target: "#message-attachment-pick"}), true);
+  await dragOnComposer(dropPage, "dragleave", {related: "#message-attachment-pick"});
+  assert.equal(await dropHint.isVisible(), true, "dragging from the textarea to a child keeps the highlight");
+  await dragOnComposer(dropPage, "dragleave", {target: "#message-attachment-pick", related: ".task-band"});
+  assert.equal(await dropHint.isVisible(), false);
+  assert.equal(await dropPage.locator("#message-form").evaluate(form => getComputedStyle(form).boxShadow), "none");
+
+  await dropPage.evaluate(() => { window.__uploadDelay = 400; });
+  assert.equal(await dragOnComposer(dropPage, "dragover"), true);
+  assert.equal(await dragOnComposer(dropPage, "drop", {names: ["first.txt", "second.txt"]}), true);
+  assert.equal(await dropHint.isVisible(), false);
+  assert.equal(await uploadButton.isDisabled(), true, "the picker stays disabled during a drop upload");
+  await dropPage.waitForSelector("#message-attachment-pick:enabled");
+  assert.deepEqual(await dropPage.evaluate(() => window.__uploadedFiles), [
+    {taskID: "t-alpha", name: "first.txt"}, {taskID: "t-alpha", name: "second.txt"},
+  ]);
+  assert.equal(await draftAttachments.count(), 2);
+  await draftAttachments.first().click();
+  await dropPage.waitForFunction(() => document.querySelectorAll("[data-remove-attachment]").length === 1);
+
+  const dropAndExpectError = async (options, message) => {
+    assert.equal(await dragOnComposer(dropPage, "drop", options), true);
+    await dropPage.getByRole("status").filter({hasText: message}).waitFor();
+    assert.equal(await dropHint.isVisible(), false);
+  };
+  await dropAndExpectError({names: Array.from({length: 8}, (_, i) => `extra-${i}.txt`)}, "每条消息最多发送 8 个附件");
+  await dropAndExpectError({size: 200 * 1024 * 1024 + 1}, "以下附件超过 200MiB");
+  assert.equal(await dropPage.evaluate(() => window.__uploadedFiles.length), 2);
+
+  await dropPage.evaluate(() => { window.__uploadDelay = 0; window.__uploadFailure = true; });
+  await dropAndExpectError({}, "附件上传失败测试");
+  await dropPage.waitForSelector("#message-attachment-pick:enabled");
+  assert.equal(await draftAttachments.count(), 1);
+
+  await openByID("t-remote");
+  await dropPage.getByText("该 Task 属于其他设备，本机只读", {exact: true}).waitFor();
+  assert.equal(await uploadButton.isDisabled(), true);
+  assert.equal(await dragOnComposer(dropPage, "dragover"), true);
+  assert.equal(await dropHint.innerText(), "当前无法上传附件");
+  await dropAndExpectError({}, "当前无法上传附件");
+  assert.equal(await dropPage.evaluate(() => window.__uploadedFiles.length), 3);
+
+  await dropPage.evaluate(() => {
+    window.__uploadFailure = false;
+    window.__allTasks.push({...window.__allTasks[1], id: "task_pet", title: "宠物测试任务", code: "task-pet"});
+  });
+  await openByID("task_pet");
+  await dropPage.waitForSelector("#message-attachment-pick:enabled");
+  assert.equal(await dragOnComposer(dropPage, "drop", {names: ["pet.txt"]}), true);
+  await dropPage.waitForSelector("#message-send:enabled");
+  assert.deepEqual(await dropPage.evaluate(() => window.__uploadedFiles.at(-1)), {taskID: "task_pet", name: "pet.txt"});
+  const petAttachmentID = await draftAttachments.first().getAttribute("data-remove-attachment");
+  await dropPage.locator("#message-send").click();
+  await dropPage.waitForFunction(() => window.__messages.at(-1)?.path === "/api/v1/tasks/task_pet/agents/main/messages");
+  assert.deepEqual(await dropPage.evaluate(() => window.__messages.at(-1).body.attachment_ids), [petAttachmentID]);
+  await dropPage.close();
+
   assert.deepEqual(errors, [], `page errors: ${errors.join("; ")}`);
 } finally {
   await browser?.close();
