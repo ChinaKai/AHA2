@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,10 +27,10 @@ const (
 `
 	petCoreIdentitySeedEnglish = `# Identity
 
-- Name
-- Appearance
-- Personality
-- Habits
+- Name:
+- Appearance:
+- Personality:
+- Habits:
 `
 	petCorePrinciplesSeed = `# 做事准则
 
@@ -80,7 +81,8 @@ Keep items the pet can advance autonomously.
 )
 
 // ensurePetWorkspaceFiles prepares the control plane's workspace. Core files
-// are created once. Only unmodified, built-in guides are eligible for replacement.
+// are created once. Guide refreshes are best-effort and only replace
+// unmodified, built-in guides.
 func (s *Service) ensurePetWorkspaceFiles(ctx context.Context) error {
 	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
 	if root == "" {
@@ -102,17 +104,18 @@ func (s *Service) ensurePetWorkspaceFiles(ctx context.Context) error {
 		}
 		target := filepath.Join(root, relative)
 		info, err := os.Lstat(target)
-		switch {
-		case err == nil:
+		if errors.Is(err, os.ErrNotExist) {
+			err = os.MkdirAll(target, 0o700)
+			dirs[relative] = err == nil
+		} else if err == nil {
 			// Leave conflicting legacy files and symlinked directories in place.
 			dirs[relative] = info.IsDir()
-		case errors.Is(err, os.ErrNotExist):
-			if err := os.MkdirAll(target, 0o700); err != nil {
+		}
+		if err != nil {
+			if relative == "core" || relative == "worklog" {
 				return err
 			}
-			dirs[relative] = true
-		default:
-			return err
+			log.Printf("prepare pet workspace directory %s: %v", relative, err)
 		}
 	}
 
@@ -127,7 +130,7 @@ func (s *Service) ensurePetWorkspaceFiles(ctx context.Context) error {
 	} {
 		if dirs[path.Dir(relative)] {
 			if err := seedPetWorkspaceGuide(root, relative, english); err != nil {
-				return err
+				log.Printf("prepare pet workspace guide %s: %v", relative, err)
 			}
 		}
 	}

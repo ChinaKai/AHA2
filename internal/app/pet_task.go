@@ -16,7 +16,8 @@ var errPetDisabled = errors.New("宠物已停用")
 
 // petWorkspaceGuides are the files earlier versions wrote into the Pet
 // Workspace. The core instructions now live in the Task prompt only; these
-// strings identify generated copies during an explicit owner reset.
+// strings exist so the assistant page can remove the generated copies without
+// touching a file the owner deliberately customized.
 var petWorkspaceGuides = []string{
 	`# 宠物 Task 工作区
 
@@ -277,6 +278,7 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 		_ = s.store.UpdateOwnerPetTask(ctx, assistant.ID, taskID, assistant.UpdatedAt)
 	}
 	if found {
+		s.removeGeneratedPetWorkspaceGuides()
 		if err := s.ensurePetWorkspaceFiles(ctx); err != nil {
 			log.Printf("prepare pet workspace: %v", err)
 		}
@@ -474,6 +476,29 @@ func (s *Service) MigratePetTaskGoal(ctx context.Context) {
 func (s *Service) resetPetTaskDraft(ctx context.Context, taskID string) {
 	if err := s.store.ResetTaskToDraft(ctx, taskID, timeString(s.now().UTC())); err != nil {
 		log.Printf("pet task %s start rollback failed: %v", taskID, err)
+	}
+}
+
+// removeGeneratedPetWorkspaceGuides deletes CLAUDE.md/AGENTS.md only when they
+// still match a guide AHA generated. A file the owner edited is left alone.
+func (s *Service) removeGeneratedPetWorkspaceGuides() {
+	if s == nil || s.store == nil {
+		return
+	}
+	root := filepath.Join(s.store.DataDir(), "pet-workspace")
+	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
+		path := filepath.Join(root, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		content := strings.TrimSpace(string(data))
+		for _, guide := range petWorkspaceGuides {
+			if content == strings.TrimSpace(guide) {
+				_ = os.Remove(path)
+				break
+			}
+		}
 	}
 }
 

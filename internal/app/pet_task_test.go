@@ -683,7 +683,7 @@ func TestOwnerAssistantReopensTerminalPetTaskStates(t *testing.T) {
 	}
 }
 
-func TestOwnerAssistantPreservesLegacyPetWorkspaceGuides(t *testing.T) {
+func TestOwnerAssistantRemovesGeneratedPetWorkspaceGuides(t *testing.T) {
 	fixture := newPetTaskFixture(t)
 	root := filepath.Join(fixture.database.DataDir(), "pet-workspace")
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -698,8 +698,8 @@ func TestOwnerAssistantPreservesLegacyPetWorkspaceGuides(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-		if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != petWorkspaceGuides[0] {
-			t.Fatalf("legacy guide %s changed: %q %v", name, data, err)
+		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("generated guide %s was not removed: %v", name, err)
 		}
 	}
 

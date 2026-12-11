@@ -42,6 +42,14 @@ func TestPetWorkspaceSeedsCompleteLocalizedLayout(t *testing.T) {
 					t.Errorf("%s has the wrong heading: %q", relative, content)
 				}
 			}
+			if tc.language == domain.LanguageEnglish {
+				identity := readPetWorkspaceTestFile(t, root, petCoreIdentityPath)
+				for _, field := range []string{"Name", "Appearance", "Personality", "Habits"} {
+					if !strings.Contains(identity, "- "+field+":\n") {
+						t.Errorf("English identity seed missing the %s field: %q", field, identity)
+					}
+				}
+			}
 			assertPetWorkspaceTestTree(t, root, append(files,
 				"core/", "worklog/", "pet-lab/", "pet-lab/work/", "pet-lab/hobbies/",
 				"pet-lab/hobbies/project/", "pet-lab/hobbies/notes/", "pet-lab/policies/",
@@ -167,10 +175,10 @@ func TestPetWorkspaceLeavesConflictingLegacyPathsInPlace(t *testing.T) {
 	writePetWorkspaceTestFile(t, root, "pet-lab/work", "Legacy file at a new directory path")
 	outside := t.TempDir()
 	writePetWorkspaceTestFile(t, outside, "README.md", petLabReadmeBeforeDiaryRemoval)
-	if err := os.Symlink(filepath.Join(outside, "README.md"), filepath.Join(root, "pet-lab", "README.md")); err != nil {
-		if runtime.GOOS != "windows" {
-			t.Fatal(err)
-		}
+	link := filepath.Join(root, "pet-lab", "README.md")
+	linkErr := os.Symlink(filepath.Join(outside, "README.md"), link)
+	if linkErr != nil && runtime.GOOS != "windows" {
+		t.Fatal(linkErr)
 	}
 	if err := fixture.service.ensurePetWorkspaceFiles(fixture.ctx); err != nil {
 		t.Fatal(err)
@@ -178,10 +186,82 @@ func TestPetWorkspaceLeavesConflictingLegacyPathsInPlace(t *testing.T) {
 	if got := readPetWorkspaceTestFile(t, outside, "README.md"); got != petLabReadmeBeforeDiaryRemoval {
 		t.Fatal("initializer followed the lab guide symlink")
 	}
+	if linkErr == nil {
+		info, err := os.Lstat(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("initializer replaced the lab guide symlink: mode %v", info.Mode())
+		}
+	}
 	if got := readPetWorkspaceTestFile(t, root, "pet-lab/work"); got != "Legacy file at a new directory path" {
 		t.Fatal("initializer replaced the legacy file")
 	}
 	readPetWorkspaceTestFile(t, root, "pet-lab/tools/README.md")
+}
+
+func TestPetWorkspaceReadOnlyGuideDoesNotBlockCoreDocuments(t *testing.T) {
+	fixture := newPetTaskFixture(t)
+	setPetWorkspaceTestLanguage(t, fixture, domain.LanguageEnglish)
+	root := fixture.service.petWorkspaceRoot(fixture.ctx)
+	const guide = "pet-lab/work/README.md"
+	original, err := petWorkspaceGuidesFS.ReadFile("pet_workspace_templates/zh-CN/" + guide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePetWorkspaceTestFile(t, root, guide, string(original))
+	directory := filepath.Dir(filepath.Join(root, guide))
+	if err := os.Chmod(directory, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(directory, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := seedPetWorkspaceGuide(root, guide, true); err == nil {
+		t.Skip("filesystem allows replacing a guide in a directory with mode 0500")
+	} else if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("expected the guide replacement to fail with permission denied, got %v", err)
+	}
+
+	documents, err := fixture.service.PetCoreDocuments(fixture.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(documents) != 4 {
+		t.Fatalf("got %d core documents, want 4", len(documents))
+	}
+	if agenda := fixture.service.PetAgenda(fixture.ctx); agenda != strings.TrimSpace(petCoreAgendaSeedEnglish) {
+		t.Errorf("agenda unavailable after a guide refresh failed: %q", agenda)
+	}
+	if loops := fixture.service.PetOpenLoops(fixture.ctx); loops != strings.TrimSpace(petCoreLoopsSeedEnglish) {
+		t.Errorf("open loops unavailable after a guide refresh failed: %q", loops)
+	}
+	if content := readPetWorkspaceTestFile(t, root, guide); content != string(original) {
+		t.Errorf("read-only guide was changed: %q", content)
+	}
+	if content := readPetWorkspaceTestFile(t, root, "pet-lab/tools/README.md"); !strings.HasPrefix(content, "# Shared tools") {
+		t.Errorf("later guides were skipped after a guide refresh failed: %q", content)
+	}
+}
+
+func TestPetWorkbenchFileReplacementKeepsConcurrentEdit(t *testing.T) {
+	root := t.TempDir()
+	const name = "README.md"
+	const edited = "# Owner edited the guide\n"
+	writePetWorkspaceTestFile(t, root, name, "# Old template\n")
+
+	if err := replacePetWorkbenchFile(root, name, "# New template\n", func() (bool, error) {
+		return false, os.WriteFile(filepath.Join(root, name), []byte(edited), 0o600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPetWorkspaceTestFile(t, root, name); got != edited {
+		t.Errorf("replacement discarded the concurrent edit: %q", got)
+	}
+	assertPetWorkspaceTestTree(t, root, []string{name})
 }
 
 func TestPetCoreSeedsHaveNoLedgerItems(t *testing.T) {
