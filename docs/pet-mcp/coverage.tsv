@@ -486,7 +486,7 @@ PUT /api/v1/prompts/templates/{id}	httpapi	internal/httpapi/server.go	updateProm
 PUT /api/v1/providers/{id}	httpapi	internal/httpapi/server.go	updateProvider	owner_session	v2:168d2f2c6dd6	pending	pending	pending	pending	pending
 PUT /api/v1/settings/agent-api	httpapi	internal/httpapi/server.go	updateAgentAPISettings	owner_session	v2:aba13aaaf2f0	pending	pending	pending	pending	pending
 PUT /api/v1/settings/backend	httpapi	internal/httpapi/server.go	updateBackendSettings	owner_session	v2:0687bf16a639	pending	pending	pending	pending	pending
-PUT /api/v1/settings/general	httpapi	internal/httpapi/server.go	updateGeneralSettings	owner_session	v2:b15e70dba2a5	pending	pending	pending	pending	pending
+PUT /api/v1/settings/general	httpapi	internal/httpapi/server.go	updateGeneralSettings	owner_session	v2:bc2c2b51535d	pending	pending	pending	pending	pending
 PUT /api/v1/settings/knowledge-review	httpapi	internal/httpapi/server.go	updateKnowledgeReviewSettings	owner_session	v2:d2a2193c5a87	pending	pending	pending	pending	pending
 PUT /api/v1/settings/knowledge-vault	httpapi	internal/httpapi/server.go	updateKnowledgeVaultSettings	owner_session	v2:0e0964a7398b	pending	pending	pending	pending	pending
 PUT /api/v1/settings/network	httpapi	internal/httpapi/server.go	updateNetworkSettings	owner_session	v2:6f59656365d2	pending	pending	pending	pending	pending

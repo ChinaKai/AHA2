@@ -8,10 +8,13 @@
 //   - a fresh browser profile (new context, nothing stored) gets the saved
 //     sizes from the HTML, already on the boot card before the app loads;
 //   - a failed save rolls the select and the page back and says so;
+//   - a late response to an older choice never undoes a newer one, even after
+//     a re-render replaced the select (task-1087 review M1);
 //   - stale per-browser values from the old local storage scheme are ignored;
 //   - mobile (390px touch) hides both controls and stays at 1x / 100% even with
 //     200% saved; resizing across the 760px breakpoint switches both ways;
-//   - a touch-screen laptop is still a desktop;
+//   - a touch-screen laptop (fine pointer that hovers) is still a desktop at
+//     1280x720, while a touch-only device of the same size is mobile;
 //   - English copy is complete.
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
@@ -35,6 +38,15 @@ const FONT = ["100", "110", "120", "130", "150", "175", "200"];
 const general = {language: "zh-CN", ui_scale: "auto", font_scale: "100"};
 const writes = [];
 let failNextWrite = false;
+// Holds the next settings PUT until the test releases it with a status.
+let holdNextWrite = false;
+const heldWrites = [];
+const releaseHeld = status => {
+  const {patch, response} = heldWrites.shift();
+  if (status !== 200) return response.writeHead(status).end(JSON.stringify({error: "update_general_settings_failed"}));
+  Object.assign(general, patch);
+  response.end(JSON.stringify({ok: true, general}));
+};
 
 // Runs before every page script: everything but the settings API is stubbed in
 // the page; the settings API goes to the server above.
@@ -78,6 +90,10 @@ const server = createServer(async (request, response) => {
       for await (const chunk of request) body += chunk;
       const patch = JSON.parse(body);
       writes.push(patch);
+      if (holdNextWrite) {
+        holdNextWrite = false;
+        return heldWrites.push({patch, response});
+      }
       if (failNextWrite) {
         failNextWrite = false;
         return response.writeHead(500).end(JSON.stringify({error: "update_general_settings_failed"}));
@@ -143,6 +159,12 @@ try {
     };
   });
   const visible = (page, selector) => page.locator(selector).isVisible();
+  // Runs a select change and waits for the settings PUT it sends to finish.
+  const saved = (page, action) => Promise.all([
+    page.waitForResponse(response => response.url().endsWith("/api/v1/settings/general") && response.request().method() === "PUT"),
+    action(),
+  ]);
+  const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   // The resize listener runs after the viewport change lands.
   const resizeTo = async (page, width, height, mobile) => {
     await page.setViewportSize({width, height});
@@ -167,7 +189,7 @@ try {
   assert.equal(base.heading, 24);
 
   for (const [value, factor] of [["110", 1.1], ["130", 1.3], ["150", 1.5], ["175", 1.75], ["200", 2]]) {
-    await select.selectOption(value);
+    await saved(page, () => select.selectOption(value));
     const after = await measure(page);
     assert.equal(after.scale, String(factor));
     close(after.heading, base.heading * factor, `heading at ${value}`);
@@ -177,13 +199,11 @@ try {
     assert.equal(after.sidebar, base.sidebar, `sidebar width at ${value}`);
     assert.equal(after.padding, base.padding, `card padding at ${value}`);
     assert.ok(after.overflow <= 0, `no horizontal overflow at ${value}`);
-    await page.waitForFunction(() => !document.querySelector("#font-scale-setting").disabled);
     assert.deepEqual(writes.at(-1), {font_scale: value}, "only the font size is sent");
     assert.equal(general.font_scale, value);
     assert.deepEqual(after.stored, [], "nothing is kept in local storage");
   }
-  await uiSelect.selectOption("125");
-  await page.waitForFunction(() => !document.querySelector("#ui-scale-setting").disabled);
+  await saved(page, () => uiSelect.selectOption("125"));
   assert.deepEqual(writes.at(-1), {ui_scale: "125"});
   const zoomed = await measure(page);
   assert.equal(zoomed.zoom, "1.25");
@@ -191,8 +211,7 @@ try {
   assert.equal(general.language, "zh-CN", "size changes never touch the language");
 
   // Language changes keep both sizes on the server.
-  await page.locator("#language-setting").selectOption("zh-CN");
-  await page.waitForFunction(() => !document.querySelector("#language-setting").disabled);
+  await saved(page, () => page.locator("#language-setting").selectOption("zh-CN"));
   assert.deepEqual(writes.at(-1), {language: "zh-CN"});
   assert.equal(general.ui_scale, "125");
   assert.equal(general.font_scale, "200");
@@ -203,6 +222,53 @@ try {
   await page.locator(".banner-stack, .banner").filter({hasText: "显示设置保存失败"}).first().waitFor({timeout: 10000});
   assert.equal(await select.inputValue(), "200");
   assert.equal((await measure(page)).scale, "2");
+  assert.equal(general.font_scale, "200");
+
+  // Review M1, in the reported order: 150% is chosen and its save hangs; a
+  // language change re-renders the page (a new select); 175% is chosen and
+  // saved; then the old 150% save fails. The page, the select and the server
+  // must all stay at 175%, with no error shown for the stale request.
+  // The banner, not the live region (which keeps its last announcement).
+  const saveError = page.locator(".banner").filter({hasText: /显示设置保存失败|Could not save the display setting/});
+  await saveError.first().waitFor({state: "detached", timeout: 10000});
+  const fontState = () => page.evaluate(() => [document.documentElement.style.getPropertyValue("--font-scale"),
+    document.documentElement.dataset.fontScalePreference, document.querySelector("#font-scale-setting").value]);
+  holdNextWrite = true;
+  await select.selectOption("150");
+  await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--font-scale") === "1.5");
+  while (heldWrites.length === 0) await page.waitForTimeout(20);
+  const oldSelect = await select.elementHandle();
+  await saved(page, () => page.locator("#language-setting").selectOption("en-US"));
+  await page.waitForFunction(element => !element.isConnected, oldSelect);
+  await saved(page, () => select.selectOption("175"));
+  assert.equal(general.font_scale, "175");
+  const staleFailure = page.waitForResponse(response => response.status() === 500);
+  releaseHeld(500);
+  await staleFailure;
+  await frames(page);
+  await page.waitForTimeout(300);
+  assert.deepEqual(await fontState(), ["1.75", "175", "175"], "a stale failed save rolled back a newer font size");
+  assert.equal(general.font_scale, "175");
+  assert.equal(await saveError.count(), 0, "a stale failure must not report an error");
+
+  // The converse: the newest choice fails while an older save is still in
+  // flight; when that older one then succeeds, the page shows what the
+  // server holds now.
+  holdNextWrite = true;
+  await select.selectOption("130");
+  while (heldWrites.length === 0) await page.waitForTimeout(20);
+  failNextWrite = true;
+  await saved(page, () => select.selectOption("110"));
+  await saveError.first().waitFor({timeout: 10000});
+  assert.deepEqual(await fontState(), ["1.75", "175", "175"], "the failed newest choice goes back to the confirmed size");
+  const lateSuccess = page.waitForResponse(response => response.request().method() === "PUT" && response.status() === 200);
+  releaseHeld(200);
+  await lateSuccess;
+  await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--font-scale") === "1.3");
+  assert.deepEqual(await fontState(), ["1.3", "130", "130"]);
+  assert.equal(general.font_scale, "130");
+  await saved(page, () => page.locator("#language-setting").selectOption("zh-CN"));
+  await saved(page, () => select.selectOption("200"));
   assert.equal(general.font_scale, "200");
 
   // --- A new browser profile: sizes come from the server, before the app ----
@@ -284,15 +350,28 @@ try {
   assert.deepEqual(phone.errors, [], `phone page errors: ${phone.errors.join(" | ")}`);
   await phone.context.close();
 
-  // --- Touch-screen laptop: still a desktop ---------------------------------
+  // --- 1280x720: touch-screen laptop vs touch-only device ------------------
+  // The short side is under 760px, so ui-scale.js decides by the pointer.
+  // Chromium's hasTouch also switches the media queries to a coarse pointer
+  // that cannot hover (a touch-only device). A touch laptop keeps its mouse or
+  // touchpad, so it is emulated with the normal pointer plus touch points.
   general.ui_scale = "125";
-  const laptop = await newPage({viewport: {width: 1366, height: 768}, hasTouch: true});
+  const laptop = await newPage({viewport: {width: 1280, height: 720}});
+  await laptop.context.addInitScript(() => Object.defineProperty(Navigator.prototype, "maxTouchPoints", {get: () => 10}));
   await open(laptop.page);
-  assert.ok(await laptop.page.evaluate(() => navigator.maxTouchPoints > 0), "the laptop has a touch screen");
+  assert.deepEqual(await laptop.page.evaluate(() => [navigator.maxTouchPoints, matchMedia("(pointer: fine)").matches, matchMedia("(hover: hover)").matches,
+    matchMedia("(pointer: coarse) and (hover: none)").matches]), [10, true, true, false], "laptop emulation");
   state = await measure(laptop.page);
-  assert.deepEqual([state.mobile, state.zoom, state.scale], [false, "1.25", "2"]);
+  assert.deepEqual([state.mobile, state.zoom, state.scale], [false, "1.25", "2"], "a 1280x720 touch laptop is a desktop");
   assert.equal(await visible(laptop.page, "#font-scale-setting"), true);
   await laptop.context.close();
+  const touchOnly = await newPage({viewport: {width: 1280, height: 720}, hasTouch: true});
+  await open(touchOnly.page);
+  assert.equal(await touchOnly.page.evaluate(() => matchMedia("(pointer: coarse) and (hover: none)").matches), true);
+  state = await measure(touchOnly.page);
+  assert.deepEqual([state.mobile, state.zoom, state.scale], [true, "1", "1"], "a 1280x720 touch-only device is mobile");
+  assert.equal(await visible(touchOnly.page, "#font-scale-setting"), false);
+  await touchOnly.context.close();
 } finally {
   await browser?.close();
   for (const response of held.splice(0)) response.destroy();

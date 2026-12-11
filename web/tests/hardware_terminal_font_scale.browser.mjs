@@ -5,7 +5,7 @@
 //
 // task-1086: the font size is saved on the server, injected onto <html> and
 // applied on desktop only. Two runs with 200% saved: a 390px touch phone (the
-// setting must not apply at all) and a 1440px touch-screen laptop (it applies,
+// setting must not apply at all) and a 1440x900 touch screen (desktop width; it applies,
 // the panel still uses the touch terminal, and the grid keeps its size).
 //
 // Real Chromium, the built bundle with the real vendored xterm and ui-scale.js
@@ -113,7 +113,7 @@ try {
   browser = await chromium.launch({...launchOptions, headless: true});
   for (const run of [
     {name: "390px touch phone", width: 390, height: 844, isMobile: true, scale: 1},
-    {name: "1440px touch laptop", width: 1440, height: 900, isMobile: false, scale: 2},
+    {name: "1440px touch screen", width: 1440, height: 900, isMobile: false, scale: 2},
   ]) {
   const context = await browser.newContext({viewport: {width: run.width, height: run.height}, isMobile: run.isMobile, hasTouch: true, deviceScaleFactor: 2});
   const page = await context.newPage();
@@ -194,7 +194,7 @@ try {
 
   assert.equal(result.scale, String(run.scale), `${run.name}: wrong font scale`);
   assert.equal(result.touch, true, "the panel did not switch to the touch terminal");
-  // The mirror is the mobile layout's; a wide touch laptop shows xterm itself.
+  // The mirror is the mobile layout's; a desktop-width touch screen shows xterm itself.
   assert.equal(result.viewDisplay, run.isMobile ? "block" : "none", `${run.name}: touch terminal mirror display`);
   if (run.isMobile) assert.equal(result.viewFont, 13, "the terminal mirror font followed the font size setting");
   assert.equal(result.viewOverflowsX, false, "terminal rows are wider than the touch terminal");

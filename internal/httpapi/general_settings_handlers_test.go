@@ -160,6 +160,36 @@ func TestGeneralSettingsScalesPartialUpdate(t *testing.T) {
 	if status != http.StatusBadRequest || code != "invalid_json" {
 		t.Fatalf("numeric font_scale = %d %q", status, code)
 	}
+	// Only a JSON object is a patch (task-1087 review S1): a top-level null,
+	// array, string or number, or an empty body, is refused without touching
+	// the row or the audit.
+	before, err := database.GeneralSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"null", " null ", "[]", `"ui_scale"`, "1", "", "{} {}"} {
+		request, err := http.NewRequest(http.MethodPut, endpoint, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-CSRF-Token", csrf)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload struct {
+			Error string `json:"error"`
+		}
+		decodeResponse(t, response, &payload)
+		if response.StatusCode != http.StatusBadRequest || payload.Error != "invalid_json" {
+			t.Fatalf("body %q = %d %q", body, response.StatusCode, payload.Error)
+		}
+	}
+	after, err := database.GeneralSettings(ctx)
+	if err != nil || !after.UpdatedAt.Equal(before.UpdatedAt) || after != before {
+		t.Fatalf("a refused body changed the row: %+v -> %+v err=%v", before, after, err)
+	}
 
 	status, got, _ = call(http.MethodPut, map[string]any{"language": "auto", "ui_scale": "auto", "font_scale": "100"})
 	if status != http.StatusOK {

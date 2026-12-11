@@ -4951,27 +4951,44 @@ function dataManagementView(): string {
   </section>`);
 }
 
+// Per size field, across re-renders: only the newest choice may change the
+// page. A late response to an older choice (the select can be re-rendered and
+// changed again meanwhile) only records what the server confirmed.
+const scaleSaves: Record<string, {seq: number; confirmed: string; confirmedSeq: number; failed: boolean}> = {};
+
 function bindLanguageSetting(): void {
   // Both sizes are saved on the server (desktop only; the fields are hidden
   // on mobile). A choice applies at once through ui-scale.js, which rereads
-  // the dataset on resize, and is rolled back if the save fails.
+  // the dataset on resize; if the newest save fails the page goes back to the
+  // last value the server confirmed.
   for (const [name, key, field] of [["ui-scale", "uiScalePreference", "ui_scale"], ["font-scale", "fontScalePreference", "font_scale"]] as const) {
-    const select = document.querySelector<HTMLSelectElement>(`#${name}-setting`);
-    select?.addEventListener("change", () => {
+    document.querySelector<HTMLSelectElement>(`#${name}-setting`)?.addEventListener("change", event => {
       const root = document.documentElement.dataset;
-      const previous = root[key]!;
-      const apply = (value: string) => {
-        root[key] = select.value = value;
+      const value = (event.target as HTMLSelectElement).value;
+      const save = scaleSaves[field] ||= {seq: 0, confirmed: root[key]!, confirmedSeq: 0, failed: false};
+      const seq = ++save.seq;
+      const apply = (next: string) => {
+        root[key] = next;
+        const select = document.querySelector<HTMLSelectElement>(`#${name}-setting`);
+        if (select) select.value = next;
         window.dispatchEvent(new Event("resize"));
       };
-      apply(select.value);
-      select.disabled = true;
-      void api.updateGeneralSettings({[field]: select.value}).then(result => {
-        state.generalSettings = result.general;
+      save.failed = false;
+      apply(value);
+      void api.updateGeneralSettings({[field]: value}).then(result => {
+        if (seq > save.confirmedSeq) {
+          save.confirmed = result.general[field] || value;
+          save.confirmedSeq = seq;
+        }
+        if (seq === save.seq) state.generalSettings = result.general;
+        // The newest choice already failed: show what the server now holds.
+        else if (save.failed) apply(save.confirmed);
       }, (error: unknown) => {
-        apply(previous);
+        if (seq !== save.seq) return;
+        save.failed = true;
+        apply(save.confirmed);
         setMessage("error", `${t("scale.saveFailed")}: ${error instanceof Error ? error.message : error}`);
-      }).finally(() => { select.disabled = false; });
+      });
     });
   }
   const select = document.querySelector<HTMLSelectElement>("#language-setting");

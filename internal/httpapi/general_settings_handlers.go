@@ -22,12 +22,15 @@ func (s *Server) generalSettings(writer http.ResponseWriter, request *http.Reque
 // selects can save independently. Every present key is validated before
 // anything is written.
 func (s *Server) updateGeneralSettings(writer http.ResponseWriter, request *http.Request) {
-	var payload struct {
+	// A pointer so a top-level JSON null (which would otherwise decode as an
+	// empty patch and still bump updated_at and the audit) is rejected; null
+	// inside the object still means "keep this field".
+	var payload *struct {
 		Language  *string `json:"language"`
 		UIScale   *string `json:"ui_scale"`
 		FontScale *string `json:"font_scale"`
 	}
-	if err := decodeJSON(request, &payload); err != nil {
+	if err := decodeJSON(request, &payload); err != nil || payload == nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
