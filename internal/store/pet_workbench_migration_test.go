@@ -21,7 +21,9 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		DROP INDEX idx_turns_finished_at;
 		DROP INDEX idx_turns_task_finished_at;
 		DROP INDEX idx_turns_pet_insights;
-		DELETE FROM schema_migrations WHERE version=190;`); err != nil {
+		ALTER TABLE general_settings DROP COLUMN ui_scale;
+		ALTER TABLE general_settings DROP COLUMN font_scale;
+		DELETE FROM schema_migrations WHERE version IN (190,191);`); err != nil {
 		t.Fatal(err)
 	}
 	var version int

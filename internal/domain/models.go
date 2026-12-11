@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -177,9 +178,55 @@ type BackendSettings struct {
 	UpdatedAt          time.Time `json:"updated_at,omitempty"`
 }
 
+// GeneralSettings holds the owner-wide preferences on the Advanced settings
+// page. UIScale and FontScale are desktop Web preferences: the server injects
+// them into index.html so the first paint already uses them, and the Web shell
+// ignores them on mobile-sized viewports.
 type GeneralSettings struct {
 	Language  string    `json:"language"`
+	UIScale   string    `json:"ui_scale"`
+	FontScale string    `json:"font_scale"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
+// GeneralSettingsPatch is a partial update. A nil field keeps the stored value,
+// so changing the language never resets the scales and the reverse.
+type GeneralSettingsPatch struct {
+	Language  *string
+	UIScale   *string
+	FontScale *string
+	UpdatedAt time.Time
+}
+
+const (
+	UIScaleAuto      = "auto"
+	FontScaleDefault = "100"
+)
+
+// The Web settings page offers exactly these values; ui-scale.js keeps the
+// same lists for its fallback.
+var (
+	uiScaleValues   = []string{UIScaleAuto, "100", "125", "150", "175", "200"}
+	fontScaleValues = []string{FontScaleDefault, "110", "120", "130", "150", "175", "200"}
+)
+
+func ValidUIScale(value string) bool   { return slices.Contains(uiScaleValues, value) }
+func ValidFontScale(value string) bool { return slices.Contains(fontScaleValues, value) }
+
+// NormalizeUIScale maps anything outside the whitelist to "auto".
+func NormalizeUIScale(value string) string {
+	if value = strings.TrimSpace(value); ValidUIScale(value) {
+		return value
+	}
+	return UIScaleAuto
+}
+
+// NormalizeFontScale maps anything outside the whitelist to "100".
+func NormalizeFontScale(value string) string {
+	if value = strings.TrimSpace(value); ValidFontScale(value) {
+		return value
+	}
+	return FontScaleDefault
 }
 
 // KnowledgeVaultSettings is the single owner-visible knowledge manager switch.

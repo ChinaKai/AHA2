@@ -407,8 +407,9 @@ class APIClient {
     return this.request("/api/v1/settings/general");
   }
 
-  updateGeneralSettings(language: string): Promise<{ok: boolean; general: GeneralSettings}> {
-    return this.request("/api/v1/settings/general", {method: "PUT", body: JSON.stringify({language})});
+  // A partial update: keys left out keep their saved value.
+  updateGeneralSettings(patch: Partial<GeneralSettings>): Promise<{ok: boolean; general: GeneralSettings}> {
+    return this.request("/api/v1/settings/general", {method: "PUT", body: JSON.stringify(patch)});
   }
 
 	updateBackendSettings(payload: {idle_timeout_seconds: number; turn_timeout_seconds: number}): Promise<{backend: BackendSettings}> {

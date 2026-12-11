@@ -37,6 +37,8 @@ export interface BackendSettings {
 }
 export interface GeneralSettings {
   language: string;
+  ui_scale?: string;
+  font_scale?: string;
   updated_at?: string;
 }
 export interface SystemInfo {

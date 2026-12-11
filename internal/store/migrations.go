@@ -4476,6 +4476,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetWorkbenchIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v190 pet workbench indexes: %w", err)
 	}
+	if err := s.migrateGeneralSettingsScales(ctx); err != nil {
+		return fmt.Errorf("apply schema v191 general settings scales: %w", err)
+	}
 	return nil
 }
 

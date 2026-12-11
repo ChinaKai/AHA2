@@ -43,6 +43,10 @@ const moduleNames = ["api", "i18n", "icons", "types", "date_time", "lazy_page", 
 async function writeAssets(target) {
   await mkdir(resolve(target, "vendor"), {recursive: true});
   await cp(resolve(source, "src", "assets", "assistant"), resolve(target, "assets", "assistant"), {recursive: true});
+  // The head scale script is part of the first-screen transfer; ship it
+  // without its comments like the app bundle.
+  const scaleScript = resolve(target, "assets", "assistant", "ui-scale.js");
+  await writeFile(scaleScript, (await esbuild.transform(await readFile(scaleScript, "utf8"), {loader: "js", minify: true, legalComments: "none"})).code);
   await copyFile(resolve(root, "assets", "aha-logo.svg"), resolve(target, "assets", "aha-logo.svg"));
   await copyFile(resolve(root, "assets", "aha2-logo.png"), resolve(target, "assets", "aha2-logo.png"));
   await copyFile(resolve(root, "assets", "aha2.ico"), resolve(target, "favicon.ico"));
