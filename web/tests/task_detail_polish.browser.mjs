@@ -290,8 +290,12 @@ async function assertPanelHeader(panel, tool, label) {
         const node = head.querySelector(selector);
         const range = document.createRange();
         range.selectNodeContents(node);
-        return {selector, lines: range.getClientRects().length, width: range.getBoundingClientRect().width};
+        const style = getComputedStyle(node);
+        return {selector, lines: range.getClientRects().length, width: range.getBoundingClientRect().width,
+          ellipsis: style.whiteSpace === "nowrap" && style.textOverflow === "ellipsis" && style.overflow === "hidden",
+          height: node.getBoundingClientRect().height, fontSize: parseFloat(style.fontSize)};
       }),
+      viewport: innerWidth,
       overlap: box(head.querySelector(".task-tool-panel-title-row")).right - box(head.querySelector(".task-tool-panel-actions")).left,
     };
   }, tool);
@@ -309,7 +313,15 @@ async function assertPanelHeader(panel, tool, label) {
     assert.ok(box.width > 0 && box.left >= layout.header.left - 1 && box.right <= layout.header.right + 1,
       `${label} ${box.selector} is clipped: ${JSON.stringify(box)}`);
   }
+  // The panel is a minmax(0, 1fr) column, so it never grows past the screen
+  // (task-1083: before, a long hardware group name pushed the close button
+  // 8px off a 360px phone). A long group name ends in an ellipsis instead.
+  assert.ok(layout.header.right <= layout.viewport + 1, `${label} header overflows the viewport: ${layout.header.right}`);
   for (const [index, text] of layout.text.entries()) {
+    if (text.selector === ".hardware-title-group-trigger span" && text.ellipsis) {
+      assert.ok(text.height < text.fontSize * 2, `${label} ${text.selector} wraps`);
+      continue;
+    }
     assert.equal(text.lines, 1, `${label} ${text.selector} lines`);
     assert.ok(text.width <= layout.labels[index].width + 1, `${label} ${text.selector} text is clipped`);
   }

@@ -783,6 +783,11 @@ window.fetch = async (input, init = {}) => {
     }
     return json({ok: true, turn: {id: "new-turn"}});
   }
+  // The records nav probes the pet workspace's viewer before enabling its link;
+  // ?petws=fail answers like a server that cannot open it.
+  if (path === "/api/v1/workspaces/workspace_pet/viewer/state") {
+    return params.get("petws") === "fail" ? json({ok: false, error: "workspace_viewer_unavailable"}, 404) : json({available: true});
+  }
   if (path.startsWith("/api/v1/tasks/")) {
     window.__taskReads.push(path.split("/")[4]);
     return json({ok: false, error: "task_stub"}, 404);
@@ -1220,6 +1225,50 @@ const assertLedgerInline = async row => {
   assert.equal(await detail.locator('script,img,[href^="javascript:"]').count(),0);
   assert.equal(await detail.getAttribute("data-i18n-ignore"),"");
 };
+
+// task-1083: the records nav ends with a link that opens the control-plane pet
+// workspace in the Workspace Viewer (new tab), once the viewer probe succeeds.
+async function checkPetWorkspaceEntry(browser) {
+  const context = await browser.newContext({viewport:{width:1440,height:900},reducedMotion:"reduce"});
+  const page = await context.newPage();
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const link = page.locator("#pet-record-toc-nav a.pet-record-workspace");
+  for (const [language, label] of [["en-US","Browse pet workspace"],["zh-CN","浏览宠物工作区"]]) {
+    await page.goto(`${url}/?phase7=records9&language=${language}#pet-workbench?tab=records&group=judgment`);
+    await page.locator("#pet-record-toc-nav a.pet-record-workspace[href]").waitFor();
+    assert.equal(await link.getAttribute("href"), "/workspace-viewer?workspace=workspace_pet");
+    assert.equal(await link.getAttribute("target"), "_blank");
+    assert.equal(await link.getAttribute("rel"), "noopener");
+    assert.equal(await link.getAttribute("aria-disabled"), null);
+    assert.equal((await link.innerText()).trim(), label);
+    assert.equal(await link.getAttribute("aria-label"), label);
+    assert.equal(await link.getAttribute("title"), label);
+    // The link sits after the six groups, outside their arrow-key loop.
+    assert.equal(await page.locator("#pet-record-toc-nav > *").last().evaluate(el => el.classList.contains("pet-record-workspace")), true);
+    assert.equal(await page.locator("#pet-record-toc-nav [data-pet-record-group]").count(), 6);
+  }
+  const [popup] = await Promise.all([context.waitForEvent("page"), link.click()]);
+  const opened = new URL(popup.url());
+  assert.equal(opened.pathname + opened.search, "/workspace-viewer?workspace=workspace_pet");
+  await popup.close();
+  // Switching groups repaints the nav without a full render; the new link is
+  // probed and enabled again.
+  await page.locator('[data-pet-record-group="worklog"]').click();
+  await page.locator("#pet-record-worklog").waitFor();
+  await page.locator("#pet-record-toc-nav a.pet-record-workspace[href]").waitFor();
+  // A viewer that cannot open the workspace leaves the link disabled and says why.
+  await page.goto(`${url}/?phase7=records9&language=en-US&petws=fail#pet-workbench?tab=records&group=judgment`);
+  await link.locator("[data-workspace-entry-reason]:not([hidden])").waitFor();
+  assert.equal(await link.getAttribute("href"), null);
+  assert.equal(await link.getAttribute("aria-disabled"), "true");
+  assert.match(await link.getAttribute("aria-label"), /^Browse pet workspace — \S/);
+  assert.equal(await link.evaluate(el => getComputedStyle(el).cursor), "not-allowed");
+  assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
+  await context.close();
+  console.log("pet workspace entry browser checks passed");
+}
 
 // Step nine: direct entry to each record group, document rendering and the
 // records/overview agreement on the pending approval clock.
@@ -1888,6 +1937,7 @@ try {
   if (!mobileOnly && !overviewElevenOnly && !overviewTenOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkChannelMentions(browser);
   if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !recordsOnly && !watchOnly && !spaceOnly) await checkOverviewTen(browser);
   if (!mobileOnly && !overviewElevenOnly && !mentionOnly && !overviewTenOnly && !watchOnly && !spaceOnly) {
+    await checkPetWorkspaceEntry(browser);
     await checkWorklogLayout(browser);
     await checkRecordsNine(browser);
   }

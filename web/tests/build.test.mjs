@@ -4147,6 +4147,10 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // Task search and localized UI updates (task-918) extend the shared shell.
   // The pet/channel fallback-model editor (task-1072) adds one settings block
   // to the shared assistant shell; the 256-byte rule gains four boundaries.
+  // task-1083 moves the Workspace Viewer's rules into workspace-viewer.css
+  // (loaded with the viewer chunk, about 1.7 KB gzip) and spends part of that
+  // on the font-size setting and the pet workspace link: 302,817 on 01de614,
+  // 302,606 after. The budget stays.
   const FIRST_SCREEN_GZIP_BUDGET = 302848;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

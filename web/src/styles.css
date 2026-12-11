@@ -59,13 +59,23 @@
   /* Typography */
   --font-sans: Inter, "Segoe UI", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --font-size-11: 11px;
-  --font-size-12: 12px;
-  --font-size-13: 13px;
-  --font-size-14: 14px;
-  --font-size-16: 16px;
-  --font-size-20: 20px;
-  --font-size-26: 26px;
+  /* Settings -> Font size sets --font-scale on <html> (ui-scale.js, this
+     browser only). It multiplies text sizes and nothing else, so padding,
+     borders and the sidebar keep their size; the interface scale zooms
+     everything on top. scripts/web-font-scale.mjs (run by the Web build)
+     rewrites every literal "font-size: Npx" (and the size in a "font:"
+     shorthand, plus a px line-height in the same rule) to
+     calc(Npx * var(--font-scale)), so new rules follow the setting without
+     spelling the calc out. Terminal grids (selectors naming xterm or
+     mobile-terminal) keep their written size. */
+  --font-scale: 1;
+  --font-size-11: calc(11px * var(--font-scale));
+  --font-size-12: calc(12px * var(--font-scale));
+  --font-size-13: calc(13px * var(--font-scale));
+  --font-size-14: calc(14px * var(--font-scale));
+  --font-size-16: calc(16px * var(--font-scale));
+  --font-size-20: calc(20px * var(--font-scale));
+  --font-size-26: calc(26px * var(--font-scale));
 
   /* Spacing scale */
   --space-1: 4px;
@@ -354,6 +364,8 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .advanced-tools-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; width: min(900px,100%); margin-bottom: 16px; }
 .advanced-tool-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px; }
 .advanced-tool-card > div { display: flex; align-items: center; gap: 10px; min-width: 0; }
+/* Larger text (Settings -> Font size) wraps the description, not the button. */
+.advanced-tool-card > button { flex: none; }
 .advanced-tool-card > div > span, .advanced-tool-card strong, .advanced-tool-card small { display: block; }
 .advanced-tool-card small { margin-top: 4px; color: var(--muted); font-size: 9px; }
 .advanced-subview-back { padding: 18px 30px 0; }
@@ -795,7 +807,7 @@ td small { margin-top: 3px; color: var(--muted); }
 .task-head .actions { display: flex; align-items: center; }
 .task-grid { --task-tool-width: 42%; position: relative; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); height: calc(100% - 60px); overflow: hidden; border: 1px solid var(--line); background: #fff; }
 .task-grid.task-tool-open.task-tool-split { grid-template-columns: minmax(320px,1fr) clamp(300px,var(--task-tool-width),calc(100% - 320px)); }
-.task-tool-panel { position: absolute; inset: 0; z-index: 20; display: grid; grid-template-rows: 52px minmax(0,1fr); width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: #fafbfc; transform: translateX(101%); transition: transform .18s ease; pointer-events: none; }
+.task-tool-panel { position: absolute; inset: 0; z-index: 20; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: 52px minmax(0,1fr); width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: #fafbfc; transform: translateX(101%); transition: transform .18s ease; pointer-events: none; }
 .task-tool-panel.open { transform: translateX(0); pointer-events: auto; }
 .task-grid.task-tool-open.task-tool-split .task-tool-panel { position: relative; inset: auto; z-index: 2; grid-column: 2; min-width: 0; border-left: 1px solid var(--line); transform: none; }
 .task-grid.task-tool-open.task-tool-split .conversation { grid-column: 1; min-width: 0; }
@@ -2519,6 +2531,8 @@ label.model-add-override { margin-block: 10px 4px; }
   #hardware-endpoint { display: none; }
   .hardware-console-actions button { min-height: 28px; padding: 0 7px; }
   .hardware-xterm.mobile-terminal-compat .xterm { visibility: hidden; }
+  /* Fixed 13px/15px character grid: the build keeps these sizes out of the
+     Settings -> Font size rewrite (scripts/web-font-scale.mjs). */
   .hardware-mobile-terminal-view { position: absolute; inset: 8px 6px; z-index: 5; display: block; overflow: auto; color: #d7e0ea; font: 13px/15px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; white-space: pre; pointer-events: none; }
   .hardware-mobile-terminal-view > div { min-height: 15px; overflow: hidden; line-height: 15px; }
   .hardware-mobile-terminal-view span { display: inline-block; height: 100%; vertical-align: top; }
@@ -4177,6 +4191,10 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .task-tool-actions .workspace-viewer-entry:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -3px; }
 .task-tool-actions .workspace-viewer-entry[aria-disabled="true"],
 .task-tool-actions .workspace-viewer-entry[aria-disabled="true"]:hover { background: #f8fafc; color: #a0a7b1; cursor: default; }
+/* workspace-viewer:start */
+/* Only the /workspace-viewer page uses these rules. The build moves them to
+   workspace-viewer.css, which main.ts loads together with the viewer chunk,
+   so they cost the app's first screen nothing. */
 .workspace-viewer { display: grid; grid-template-rows: auto auto minmax(0, 1fr); height: calc(100 * var(--layout-dvh)); color: var(--text); background: var(--surface); }
 .workspace-viewer [hidden] { display: none; }
 .wv-header { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); align-items: center; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--line); background: var(--color-surface-raised); }
@@ -4305,6 +4323,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 }
 
 .wv-drawers { flex: none; min-width: 0; }
+/* workspace-viewer:end */
 
 /* workspace-terminal:start */
 .wv-terminal {
@@ -4519,15 +4538,18 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
   border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface);
 }
 .pet-record-toc { display: grid; gap: 2px; padding: var(--space-2); }
-.pet-record-toc button, .pet-record-picker button { font: inherit; font-size: var(--font-size-13); display: flex; align-items: center; text-align: start; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-muted); cursor: pointer; }
-.pet-record-toc small { color: var(--color-text-muted); font-size: var(--font-size-12); margin-inline-start: auto; }
+.pet-record-toc :is(button, a), .pet-record-picker button { font: inherit; font-size: var(--font-size-13); display: flex; align-items: center; text-align: start; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-muted); cursor: pointer; }
+.pet-record-toc small { color: var(--color-text-muted); font-size: var(--font-size-12); margin-inline-start: auto; white-space: nowrap; }
 .pet-record-toc button[aria-current], .pet-record-picker button[aria-pressed="true"] { color: var(--color-accent-ink); background: var(--color-accent-soft); }
 .pet-record-toc button[aria-current] > span { font-weight: 700; }
+.pet-record-toc .pet-record-workspace { grid-column: 1 / -1; justify-content: start; margin-top: var(--space-2); border-top: 1px solid var(--color-border-subtle); border-radius: 0; }
+.pet-record-workspace[href]:hover { color: var(--color-accent-ink); }
+.pet-record-workspace[aria-disabled="true"] { opacity: .6; cursor: not-allowed; }
 .pet-record-section { display: flex; flex-direction: column; min-width: 0; padding: var(--space-2) var(--space-3); }
 .pet-record-section > header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); border-bottom: 1px solid var(--color-border-subtle); }
 .pet-record-section h3, .assistant-settings-inline .pet-settings-column h3 { margin: 0 0 var(--space-1); color: var(--color-text); font-size: var(--font-size-16); letter-spacing: normal; }
 .pet-record-scroll { min-width: 0; min-height: 0; padding-top: var(--space-2); }
-.pet-record-scroll:focus-visible, .pet-record-toc button:focus-visible, .pet-record-picker button:focus-visible, #pet-record-worklog .pet-record-document:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.pet-record-scroll:focus-visible, .pet-record-toc :is(button, a):focus-visible, .pet-record-picker button:focus-visible, #pet-record-worklog .pet-record-document:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
 .pet-record-table { table-layout: fixed; border-collapse: collapse; width: 100%; }
 .pet-record-table :is(th,td) { padding: var(--space-2) var(--space-1); text-align: start; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--color-border-subtle); }
 .pet-record-table th { text-transform: none; letter-spacing: normal; font-weight: 400; color: var(--color-text-muted); font-size: var(--font-size-13); background: transparent; }

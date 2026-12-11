@@ -273,7 +273,7 @@ const GIT_STYLES = `
 #kv-git-commit { grid-column: 3; }
 .kv-git-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: var(--space-2); }
 .kv-autosync-head { margin-top: var(--space-2); }
-.kv-settings-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: 10px; font-weight: 700; white-space: nowrap; }
+.kv-settings-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: calc(10px * var(--font-scale)); font-weight: 700; white-space: nowrap; }
 .kv-settings-badge.is-ok { background: var(--color-success-soft); color: var(--color-success-ink); }
 .kv-settings-badge.is-warn { background: var(--color-warning-soft); color: var(--color-warning-ink); }
 .kv-settings-badge.is-bad { background: var(--color-danger-soft); color: var(--color-danger-ink); }
@@ -383,9 +383,9 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
 }
 .kv-tree-title { padding-left: 6px; }
 .kv-tree-link { padding: 5px 6px; }
-.kv-files-path { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 4px 6px; font-size: 12px; color: var(--color-text-muted); }
+.kv-files-path { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 4px 6px; font-size: calc(12px * var(--font-scale)); color: var(--color-text-muted); }
 .kv-files-list { margin-top: 4px; }
-.kv-file-text { margin: 0; padding: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+.kv-file-text { margin: 0; padding: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-size: calc(12px * var(--font-scale)); }
 .kv-tree-doc-link { padding-left: 0; }
 /* The activity entry is pinned above the real directory list, outside the
    tree's folder/leaf model. It uses the same selected pill as tree rows. */
@@ -402,7 +402,7 @@ body.kv-resizing { cursor: col-resize; user-select: none; }
    widths; this control only exists to leave the phone's reader pane. */
 .kv-activity-back { display: none; }
 .kv-activity-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
-.kv-activity-head h1 { margin: 0 0 4px; font-size: 24px; line-height: 1.2; overflow-wrap: anywhere; }
+.kv-activity-head h1 { margin: 0 0 4px; font-size: calc(24px * var(--font-scale)); line-height: 1.2; overflow-wrap: anywhere; }
 .kv-activity-block { display: grid; gap: var(--space-3); min-width: 0; }
 /* The feed/inbox blocks are grid items inside the reader column. Without an
    explicit zero minimum their longest unbreakable path becomes the column's

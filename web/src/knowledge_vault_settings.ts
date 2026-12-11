@@ -189,14 +189,14 @@ const IMPORT_STYLES = `
 .knowledge-vault-settings-panel .knowledge-vault-toggle.is-locked input:disabled { cursor: not-allowed; }
 .knowledge-vault-toggle.is-locked small { color: var(--color-text-muted); }
 .knowledge-vault-settings-panel .panel-head > .knowledge-vault-state { flex: 0 0 auto; }
-.knowledge-vault-state { flex: 0 0 auto; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: 10px; font-weight: 700; white-space: nowrap; }
+.knowledge-vault-state { flex: 0 0 auto; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: calc(10px * var(--font-scale)); font-weight: 700; white-space: nowrap; }
 .knowledge-vault-state.is-on { background: var(--color-success-soft); color: var(--color-success-ink); }
 .knowledge-vault-group { padding: 16px 18px 0; }
 .knowledge-vault-group + .knowledge-vault-group { margin-top: 16px; border-top: 1px solid var(--color-border-subtle); padding-top: 16px; }
 .knowledge-vault-group:last-of-type { padding-bottom: 16px; }
 .knowledge-vault-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 10px; flex-wrap: wrap; margin: 0 0 10px; }
 .knowledge-vault-group-head h3 { margin: 0; color: var(--color-text-muted); font-size: var(--font-size-11); font-weight: 700; letter-spacing: .02em; }
-.knowledge-vault-badge { flex: 0 0 auto; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: 10px; font-weight: 700; white-space: nowrap; }
+.knowledge-vault-badge { flex: 0 0 auto; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: calc(10px * var(--font-scale)); font-weight: 700; white-space: nowrap; }
 .knowledge-vault-badge.is-ok { background: var(--color-success-soft); color: var(--color-success-ink); }
 .knowledge-vault-badge.is-warn { background: var(--color-warning-soft); color: var(--color-warning-ink); }
 .knowledge-vault-badge.is-bad { background: var(--color-danger-soft); color: var(--color-danger-ink); }
@@ -227,7 +227,7 @@ const IMPORT_STYLES = `
 .knowledge-vault-settings-panel .knowledge-vault-import { margin: 14px 18px 0; border: 1px solid var(--line); border-radius: 6px; background: #f8fafc; }
 .knowledge-vault-import > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; padding: 10px 12px; cursor: pointer; font-size: var(--font-size-12); font-weight: 700; list-style: none; }
 .knowledge-vault-import > summary::-webkit-details-marker { display: none; }
-.knowledge-vault-import > summary::after { content: "›"; flex: 0 0 auto; color: var(--color-text-muted); font-size: 14px; transform: rotate(90deg); transition: transform .15s ease; }
+.knowledge-vault-import > summary::after { content: "›"; flex: 0 0 auto; color: var(--color-text-muted); font-size: calc(14px * var(--font-scale)); transform: rotate(90deg); transition: transform .15s ease; }
 .knowledge-vault-import[open] > summary::after { transform: rotate(-90deg); }
 .knowledge-vault-import-body { display: grid; gap: 12px; min-width: 0; padding: 0 12px 12px; }
 .knowledge-vault-import-modes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; min-width: 0; margin: 0; padding: 0; border: 0; }

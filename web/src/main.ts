@@ -17,6 +17,7 @@ import {createPetApprovalCounter, petApprovalFilterCount, petPendingApprovalBadg
 import {applyLocale, normalizeLanguagePreference, startUITranslationObserver, t, tr, translateUI} from "./i18n.js";
 import {settingsButtonTitle, startUpdateBadge, stopUpdateBadge, updateBadgeButtonClass, updateBadgeMarkup} from "./update_badge.js";
 import {bindHardwarePanel, refreshHardwarePanel, stopHardwarePanel} from "./hardware_panel.js";
+import {loadStylesheet} from "./terminal_assets.js";
 import type {ResourcesTab} from "./resources.js";
 import type {MailResourcesData} from "./mail_resources.js";
 import type {BrowserResourcesData} from "./browser_resources.js";
@@ -298,7 +299,9 @@ type PetDeskModule = typeof import("./pet_desk.js");
 const petDeskPage = createLazyPage<PetDeskModule>("pet-desk", () => import("./pet_desk.js"), {
   onChange: () => petWorkbenchPageKeeper.binding?.repaint?.(),
 });
-const workspaceViewerPage = createLazyPage("workspace-viewer", () => import("./workspace_viewer.js"), {onChange: () => render()});
+// The viewer's rules live in workspace-viewer.css (scripts/build-web.mjs), so
+// the page counts as loaded only once both arrive and never paints unstyled.
+const workspaceViewerPage = createLazyPage("workspace-viewer", () => Promise.all([import("./workspace_viewer.js"), loadStylesheet("/workspace-viewer.css")]).then(([module]) => module), {onChange: () => render()});
 const workspaceTerminalPage = createLazyPage("workspace-terminal-settings", () => import("./workspace_terminal.js"), {onChange: () => render()});
 
 type KnowledgePageModule = typeof import("./knowledge_workspace.js");
@@ -4772,7 +4775,9 @@ function modelsView(): string {
   </section>`);
 }
 
-const uiScaleOptions = ["auto", "100", "125", "150", "175", "200"] as const;
+const uiScaleOptions = ["auto", "100", "125", "150", "175", "200"];
+// Text-only size, independent of the interface scale; ui-scale.js applies it.
+const fontScaleOptions = ["100", "110", "120", "130"];
 
 function advancedSettingsView(): string {
   if (!systemUpdatePage.loaded()) void systemUpdatePage.load();
@@ -4792,6 +4797,10 @@ function advancedSettingsView(): string {
         ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
       </select></label>
       <p class="field-help">${t("uiScale.note")}</p></div>
+      <div class="language-settings-field"><label class="language-settings-control"><span>${t("fontScale.title")}</span><select id="font-scale-setting">
+        ${fontScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.fontScalePreference || "100") === value ? "selected" : ""}>${t(`fontScale.${value}`)}</option>`).join("")}
+      </select></label>
+      <p class="field-help">${t("fontScale.note")}</p></div>
     </section>
     <section class="advanced-tools-grid">
       <article class="panel advanced-tool-card"><div>${icon("file")}<span><strong>${t("advanced.prompts.title")}</strong><small>${t("advanced.prompts.desc")}</small></span></div><button type="button" data-view="prompts">${t("advanced.prompts.action")}</button></article>
@@ -4943,17 +4952,21 @@ function dataManagementView(): string {
 }
 
 function bindLanguageSetting(): void {
-  const zoom = document.querySelector<HTMLSelectElement>("#ui-scale-setting");
-  zoom?.addEventListener("change", () => {
-    const value = uiScaleOptions.find(option => option === zoom.value) ?? "auto";
-    document.documentElement.dataset.uiScalePreference = value;
-    try {
-      localStorage.setItem("aha2.ui-scale", value);
-    } catch {
-      // The choice still applies in this tab when storage is unavailable.
-    }
-    window.dispatchEvent(new Event("resize"));
-  });
+  // Both sizes are kept per browser (screens differ); ui-scale.js reapplies
+  // the dataset values on resize.
+  for (const [name, key, options] of [["ui-scale", "uiScalePreference", uiScaleOptions], ["font-scale", "fontScalePreference", fontScaleOptions]] as const) {
+    const select = document.querySelector<HTMLSelectElement>(`#${name}-setting`);
+    select?.addEventListener("change", () => {
+      const value = options.includes(select.value) ? select.value : options[0];
+      document.documentElement.dataset[key] = value;
+      try {
+        localStorage.setItem(`aha2.${name}`, value);
+      } catch {
+        // The choice still applies in this tab when storage is unavailable.
+      }
+      window.dispatchEvent(new Event("resize"));
+    });
+  }
   const select = document.querySelector<HTMLSelectElement>("#language-setting");
   select?.addEventListener("change", () => {
     const language = normalizeLanguagePreference(select.value);
@@ -10466,7 +10479,9 @@ async function bindPetWorkbenchPage(): Promise<void> {
         worklogTotal: view.worklog_total,
         worklogMore: petRecordsGroup === "worklog" ? loadMoreFooter("worklog", view.worklog.length, view.worklog_total ?? view.worklog.length) : "",
         tasks: {watches: view.watches, desk: view.desk, translate: t, formatTime: formatDateTime, statusLabel: taskStatusText},
+        workspaceEntry: workspaceEntryHTML,
       });
+      bindWorkspaceEntries(body);
       if (loadError) body.querySelector(".pet-record-scroll")?.insertAdjacentHTML("afterbegin", renderPetWorkbenchLoadError(loadError, t));
       deskModule.bindPetDocEditorButtons(body, {
         translate: t,
