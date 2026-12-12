@@ -255,3 +255,96 @@ func TestProbeRejectsMarkerOnlyIDForClaude(t *testing.T) {
 		}
 	}
 }
+
+// routedModelClient serves Anthropic Messages per base path: a request to
+// "<prefix>/v1/messages" succeeds only for the ids listed under that prefix.
+// Everything else is a 404, as from a gateway without that route or model.
+func routedModelClient(served map[string][]string) *http.Client {
+	return &http.Client{Transport: probeRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		var payload map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			return healthJSONResponse(http.StatusBadRequest, `{"error":"bad json"}`, nil), nil
+		}
+		model, _ := payload["model"].(string)
+		for prefix, ids := range served {
+			if request.URL.Path != prefix+"/v1/messages" {
+				continue
+			}
+			for _, id := range ids {
+				if model == id {
+					return healthJSONResponse(http.StatusOK, `{}`, nil), nil
+				}
+			}
+		}
+		return healthJSONResponse(http.StatusNotFound, `{"error":{"message":"model not found"}}`, nil), nil
+	})}
+}
+
+// probeOneAddress probes a marked id against a provider whose Anthropic
+// candidates are /configured, /default and /default/anthropic, then runs both
+// backends' health checks against the single address the provider would keep.
+// Each backend's health must agree with the capability it reads.
+func probeOneAddress(t *testing.T, served map[string][]string, wantBase string) map[string]string {
+	t.Helper()
+	const (
+		baseURL       = "https://gateway.example/default"
+		configuredURL = "https://gateway.example/configured"
+	)
+	caps, anthropicBase, errs := ProbeModelCapabilitiesForProviderContext(context.Background(), baseURL, configuredURL,
+		"secret-key", "x-api-key", "vendor-model[1m]", 5*time.Second, routedModelClient(served))
+	if anthropicBase != wantBase {
+		t.Fatalf("anthropic base = %q, want %q (capabilities %v errors %v)", anthropicBase, wantBase, caps, errs)
+	}
+	effective := configuredURL
+	if anthropicBase != "" {
+		effective = anthropicBase
+	}
+	for backend, capability := range map[string]string{"claude": ClaudeAnthropicMessagesCapability, "dsh": "anthropic_messages"} {
+		health := CheckModelHealth(context.Background(), routedModelClient(served), baseURL, effective,
+			"secret-key", "x-api-key", backend, "vendor-model[1m]", "anthropic_messages", 5*time.Second)
+		if (health.Status == ModelHealthOK) != (caps[capability] == "supported") {
+			t.Fatalf("%s health on %s = %q (%s), but probe %s = %q: probe and health disagree on one address",
+				backend, effective, health.Status, health.Detail, capability, caps[capability])
+		}
+	}
+	return caps
+}
+
+// The configured address serves only the marked id and the default base only
+// the bare id. DSH works on the configured address, so it is kept, and Claude
+// is reported as it behaves there rather than as it would on /default.
+func TestProbeLocksConfiguredAddressWhenOnlyMarkedIDIsServedThere(t *testing.T) {
+	t.Parallel()
+	caps := probeOneAddress(t, map[string][]string{
+		"/configured": {"vendor-model[1m]"},
+		"/default":    {"vendor-model"},
+	}, "")
+	if caps["anthropic_messages"] != "supported" || caps[ClaudeAnthropicMessagesCapability] == "supported" {
+		t.Fatalf("capabilities = %v, want DSH supported and Claude not on /configured", caps)
+	}
+}
+
+// The mirror case: Claude works on the configured address, so it is kept and
+// DSH is not credited with the default base it would never be sent to.
+func TestProbeLocksConfiguredAddressWhenOnlyBareIDIsServedThere(t *testing.T) {
+	t.Parallel()
+	caps := probeOneAddress(t, map[string][]string{
+		"/configured": {"vendor-model"},
+		"/default":    {"vendor-model[1m]"},
+	}, "")
+	if caps[ClaudeAnthropicMessagesCapability] != "supported" || caps["anthropic_messages"] == "supported" {
+		t.Fatalf("capabilities = %v, want Claude supported and DSH not on /configured", caps)
+	}
+}
+
+// When neither id works on the first candidates, both move to the next one
+// together, and the address that serves either id is the one returned.
+func TestProbeFallsBackToOneAddressForBothIDs(t *testing.T) {
+	t.Parallel()
+	caps := probeOneAddress(t, map[string][]string{
+		"/default/anthropic": {"vendor-model"},
+	}, "https://gateway.example/default/anthropic")
+	if caps[ClaudeAnthropicMessagesCapability] != "supported" || caps["anthropic_messages"] == "supported" {
+		t.Fatalf("capabilities = %v, want Claude supported and DSH not on /default/anthropic", caps)
+	}
+}
