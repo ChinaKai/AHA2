@@ -714,7 +714,7 @@ func (adapter Codex) executeLiveInbox(
 		emit(event)
 		emitMu.Unlock()
 	}
-	activity := newBackendActivity()
+	activity := newBackendActivity().withToolIdleTimeout(adapter.ToolIdleTimeout)
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 
@@ -798,8 +798,8 @@ func (adapter Codex) executeLiveInbox(
 	<-monitorDone
 	session.rollbackClaim()
 
-	if errors.Is(cause, ErrBackendIdleTimeout) {
-		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, ErrBackendIdleTimeout, started
+	if watchdogErr := backendWatchdogError(cause); watchdogErr != nil {
+		return Result{Reply: session.reply, ExitCode: runResult.ExitCode, ProviderSessionID: session.threadID}, watchdogErr, started
 	}
 	if hardTimeout {
 		// The Turn deadline ends both app-server recovery and exec fallback.

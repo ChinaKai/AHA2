@@ -2185,7 +2185,7 @@ test("round summary shows the backend activity and collapses terminal rounds", a
     ["session_wake", "正在唤醒 Session"],
     ["thinking", "正在思考"],
     ["tool", "Read"],
-    ["waiting_backend", "等待 Backend 响应"],
+    ["waiting_backend", "等待 Read 退出"],
     ["retrying", "重试中"],
     ["finalizing", "正在整理结果"],
   ]);
@@ -2195,8 +2195,12 @@ test("round summary shows the backend activity and collapses terminal rounds", a
     assert.ok(html.includes(`<span class="round-activity-text">${label}</span>`), `${phase} label: ${html}`);
     assert.match(html, /data-round-time="step"/, `${phase} step clock`);
     assert.match(html, /data-round-time="total"/, `${phase} total clock`);
-    if (phase !== "tool") assert.doesNotMatch(html, /Read/, `${phase} rendered the tool name`);
+    if (phase !== "tool" && phase !== "waiting_backend") assert.doesNotMatch(html, /Read/, `${phase} rendered the tool name`);
   }
+  // task-1098: a stall without an open tool keeps the generic backend label;
+  // with one, it names the command that has not exited.
+  const stalledNoTool = renderAgentTurnCard({...base, activity: {...activity("waiting_backend"), tool_name: ""}}, "live");
+  assert.ok(stalledNoTool.includes(`<span class="round-activity-text">等待 Backend 响应</span>`), stalledNoTool);
 
   const done = renderAgentTurnCard({...base,
     latest_round: {...base.latest_round, status: "completed", started_at_ms: 1000, finished_at_ms: 61000},
@@ -2225,7 +2229,8 @@ test("round summary shows the backend activity and collapses terminal rounds", a
     assert.doesNotMatch(english, /Calling tool/);
     const englishFallback = renderAgentTurnCard({...base, activity: {...activity("tool"), tool_name: ""}}, "live");
     assert.match(englishFallback, /<span class="round-activity-text">Tool<\/span>/);
-    assert.match(renderAgentTurnCard({...base, activity: activity("waiting_backend")}, "live"), /Waiting for backend/);
+    assert.match(renderAgentTurnCard({...base, activity: activity("waiting_backend")}, "live"), /Waiting for Read to exit/);
+    assert.match(renderAgentTurnCard({...base, activity: {...activity("waiting_backend"), tool_name: ""}}, "live"), /Waiting for backend/);
   } finally {
     i18n.applyLocale("zh-CN");
   }
@@ -4171,11 +4176,15 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // leaves the task detail on hashchange; the four duplicated panel-stop
   // blocks became one helper: 303,649 on 69bca59, 303,868 after trimming.
   // The budget stays.
+  // task-1098 names the open tool in a stalled Round card, hides superseded
+  // backend stream placeholders in the live conversation and stops anchoring
+  // the search palette: 303,868 on 63849e5 (main with task-1096), 304,125
+  // after merging and trimming. One 256-byte step.
   // task-1099 turns the setup guide into a dialog and moves all of its rules
-  // (and the return bar's) into onboarding.css, loaded with the guide chunk:
-  // 303,868 on 63849e5 (task-1096 included), 303,665 after (the stylesheet now
-  // loads only when the guide opens). The budget stays.
-  const FIRST_SCREEN_GZIP_BUDGET = 303872;
+  // (and the return bar's) into onboarding.css, loaded only when the guide
+  // opens: 304,125 on 0dd1683 (task-1098 included), 303,919 after. The
+  // budget stays.
+  const FIRST_SCREEN_GZIP_BUDGET = 304128;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

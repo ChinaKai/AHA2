@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -141,5 +142,89 @@ func TestClaudeWatchdogTracksEveryToolResultInOneMessage(t *testing.T) {
 	}
 	if _, _, count := a.snapshot(); count != 0 {
 		t.Fatalf("active tools = %d after both results", count)
+	}
+}
+
+// task-1098: an outstanding tool keeps the model silence timeout away, but no
+// longer silences the watchdog. A stall names the tool, and a tool that stays
+// silent for the tool idle limit cancels the run with its own error.
+func TestWatchdogReportsAndBoundsSilentOutstandingTools(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(context.Canceled)
+	activity := newBackendActivity().withToolIdleTimeout(400 * time.Millisecond)
+	activity.observe(Event{Type: "agent_message"})
+	activity.observe(Event{Type: "agent_command_started", Data: map[string]any{"tool_call_id": "call-1", "tool_name": "run_command"}})
+	done := make(chan struct{})
+	var mu sync.Mutex
+	var events []Event
+	started := time.Now()
+	// The model silence timeout (60ms) is far below the tool limit: it must
+	// not fire while the tool is outstanding.
+	go monitorBackendActivity(ctx, 20*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond, activity, func(event Event) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}, cancel, done)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("silent outstanding tool was never bounded")
+	}
+	if elapsed := time.Since(started); elapsed < 350*time.Millisecond {
+		t.Fatalf("model silence timeout fired with a tool outstanding after %s", elapsed)
+	}
+	if cause := context.Cause(ctx); !errors.Is(cause, ErrBackendToolIdleTimeout) || errors.Is(cause, ErrBackendIdleTimeout) {
+		t.Fatalf("watchdog cause = %v", cause)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var stalled, timeout *Event
+	heartbeats := 0
+	for index := range events {
+		switch events[index].Type {
+		case "agent_stalled":
+			stalled = &events[index]
+		case "agent_heartbeat":
+			heartbeats++
+		case "agent_idle_timeout":
+			timeout = &events[index]
+		}
+	}
+	if stalled == nil || stalled.Data["active_tool_count"] != 1 || stalled.Data["tool_name"] != "run_command" ||
+		stalled.Data["reply_produced"] != true || !strings.Contains(stalled.Data["message"].(string), "run_command") {
+		t.Fatalf("stall event = %#v (events %#v)", stalled, events)
+	}
+	// Tool heartbeats repeat at 5x the model heartbeat (100ms here), so a
+	// quiet build does not flood the conversation: about 3 in 400ms, not 18.
+	if heartbeats < 1 || heartbeats > 5 {
+		t.Fatalf("tool heartbeats = %d, want a slower cadence", heartbeats)
+	}
+	if timeout == nil || timeout.Data["timeout_reason"] != "active_tool_idle_timeout" ||
+		timeout.Data["active_tool_count"] != 1 || timeout.Data["tool_name"] != "run_command" {
+		t.Fatalf("timeout event = %#v", timeout)
+	}
+}
+
+func TestBackendWatchdogErrorKeepsTheTwoTimeoutsApart(t *testing.T) {
+	for _, tc := range []struct {
+		cause, want error
+	}{
+		{ErrBackendIdleTimeout, ErrBackendIdleTimeout},
+		{ErrBackendToolIdleTimeout, ErrBackendToolIdleTimeout},
+		{context.Canceled, nil},
+		{nil, nil},
+	} {
+		if got := backendWatchdogError(tc.cause); got != tc.want {
+			t.Errorf("backendWatchdogError(%v) = %v, want %v", tc.cause, got, tc.want)
+		}
+	}
+	a := newBackendActivity()
+	start := time.Now()
+	a.observeAt(Event{Type: "agent_command_started", Data: map[string]any{"item_id": "x", "tool_name": "run_command"}}, start)
+	if state := a.sample(start.Add(29*time.Minute), time.Minute); state.timedOut || state.reason != "active_tool_idle_timeout" {
+		t.Fatalf("default tool idle limit tripped early: %#v", state)
+	}
+	if state := a.sample(start.Add(30*time.Minute), time.Minute); !state.timedOut {
+		t.Fatalf("default 30 minute tool idle limit did not trip: %#v", state)
 	}
 }

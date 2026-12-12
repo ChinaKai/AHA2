@@ -64,6 +64,14 @@ func TestCodexAppServerProcessHelper(t *testing.T) {
 				}
 				continue
 			}
+			if mode == "tool-hang" {
+				// task-1098: a command starts, the final answer arrives, and the
+				// command never reports completion or the turn its end.
+				_, _ = io.WriteString(os.Stdout, `{"method":"item/started","params":{"threadId":"synthetic-thread","turnId":"synthetic-turn","item":{"type":"commandExecution","id":"cmd-hang","command":"sleep infinity","status":"inProgress"}}}`+"\n")
+				_, _ = io.WriteString(os.Stdout, `{"method":"item/completed","params":{"threadId":"synthetic-thread","turnId":"synthetic-turn","item":{"type":"agentMessage","id":"reply","text":"synthetic-result","phase":"final_answer"}}}`+"\n")
+				time.Sleep(30 * time.Second)
+				continue
+			}
 			_, _ = io.WriteString(os.Stdout, `{"method":"item/completed","params":{"threadId":"synthetic-thread","turnId":"synthetic-turn","item":{"type":"agentMessage","id":"reply","text":"synthetic-result","phase":"final_answer"}}}`+"\n")
 			_, _ = io.WriteString(os.Stdout, `{"method":"turn/completed","params":{"threadId":"synthetic-thread","turn":{"id":"synthetic-turn","status":"completed"}}}`+"\n")
 		}
@@ -164,5 +172,36 @@ func TestCodexAppServerRealProcessErrorPrecedence(t *testing.T) {
 				t.Fatalf("error settlement took too long: %s", time.Since(begin))
 			}
 		})
+	}
+}
+
+// task-1098 review M3: a final_answer must not clear a command that never
+// finished. The run ends through the tool idle limit (not retried by Main),
+// not through model_silence with active_tool_count=0.
+func TestCodexAppServerFinalAnswerKeepsAnUnfinishedToolCounted(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &appServerProcessTestRunner{mode: "tool-hang"}
+	request := Request{Runner: runner, WorkDir: t.TempDir(), Prompt: "synthetic", ProviderSessionID: "synthetic-thread"}
+	var timeout map[string]any
+	// The helper process needs time to start, so model silence gets 2s; the
+	// tool limit (4s) is longer, so a cleared tool count would end as
+	// model_silence first.
+	codex := Codex{IdleWarning: 200 * time.Millisecond, IdleTimeout: 2 * time.Second, Heartbeat: 200 * time.Millisecond, ToolIdleTimeout: 4 * time.Second}
+	result, err, started := codex.executeLiveInbox(context.Background(), request, func(event Event) {
+		if event.Type == "agent_idle_timeout" {
+			timeout = event.Data
+		}
+	}, executable, 20*time.Second)
+	if !started || !errors.Is(err, ErrBackendToolIdleTimeout) || errors.Is(err, ErrBackendIdleTimeout) {
+		t.Fatalf("started=%v err=%v", started, err)
+	}
+	if result.Reply != "synthetic-result" {
+		t.Fatalf("reply = %q", result.Reply)
+	}
+	if timeout["timeout_reason"] != "active_tool_idle_timeout" || timeout["active_tool_count"] != 1 {
+		t.Fatalf("timeout event = %#v", timeout)
 	}
 }

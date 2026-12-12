@@ -145,6 +145,37 @@ try {
     return {x,y,width,height};
   });
   const box=async item=>Object.values(await bounds(item));
+  // task-1098: the global search palette is centered on every desktop open.
+  // It used to be anchored next to the sidebar button, and because closing
+  // returns focus to that button, the next Ctrl+K opened it there as well.
+  const paletteCentered=async label=>{
+    const dialog=page.locator("#command-palette");
+    await dialog.waitFor();
+    await frame();
+    const geometry=await page.evaluate(()=>{
+      const dialog=document.querySelector("#command-palette"),sidebar=document.querySelector(".sidebar");
+      const rect=dialog.getBoundingClientRect(),side=sidebar.getBoundingClientRect();
+      return {left:rect.left,right:rect.right,width:rect.width,viewport:innerWidth,sidebarRight:side.right,
+        inline:dialog.style.inset+dialog.style.margin,scale:Number(document.documentElement.style.getPropertyValue("--ui-scale"))};
+    });
+    assert.equal(geometry.inline,"",label+": palette has inline anchoring "+JSON.stringify(geometry));
+    assert.ok(Math.abs((geometry.left+geometry.right)/2-geometry.viewport/2)<=1,label+": palette is not centered "+JSON.stringify(geometry));
+    assert.ok(geometry.left>geometry.sidebarRight+8,label+": palette touches the sidebar "+JSON.stringify(geometry));
+    return geometry;
+  };
+  const paletteOpensCentered=async label=>{
+    const trigger=page.locator(".sidebar [data-command-palette-open]").first();
+    await trigger.click();
+    await paletteCentered(label+" sidebar click");
+    await page.keyboard.press("Escape");
+    await page.locator("#command-palette").waitFor({state:"hidden"});
+    assert.ok(await trigger.evaluate(el=>document.activeElement===el),label+": closing must return focus to the search button");
+    await page.keyboard.press("Control+k");
+    const geometry=await paletteCentered(label+" Ctrl+K after closing");
+    await page.keyboard.press("Escape");
+    await page.locator("#command-palette").waitFor({state:"hidden"});
+    return geometry;
+  };
   const currentScale=()=>page.evaluate(()=>+document.documentElement.style.getPropertyValue("--ui-scale"));
   const near=(left,right,label)=>left.forEach((x,i)=>assert.ok(Math.abs(x-right[i])<=1,label+" ["+i+"] "+x+" vs "+right[i]));
   const frame=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
@@ -271,7 +302,7 @@ try {
     await page.keyboard.press("Escape");
     await d.waitFor({state:"hidden"});
   };
-  await nearDialog(".sidebar [data-command-palette-open]","#command-palette");
+  assert.equal((await paletteOpensCentered("3840x2160 auto")).scale,2);
   await nearDialog("#pet-desk-needs [data-pet-approval-open]",".pet-approval-detail-dialog");
   await nearDialog("#pet-desk-needs [data-pet-task-lifecycle]",".pet-lifecycle-dialog");
   const pet=page.locator(".assistant-pet");
@@ -360,6 +391,10 @@ try {
     await setting.waitFor();
     assert.equal(await setting.inputValue(),value);
     assert.equal(await currentScale(),value==="auto"?1:Number(value)/100);
+    if(value==="100"||value==="150") {
+      await page.locator(".sidebar [data-command-palette-open]").first().waitFor();
+      assert.equal((await paletteOpensCentered("1920x1080 interface "+value)).scale,Number(value)/100);
+    }
   }
   // task-1086: 200% font size at 1440x900, alone and with a 125% interface
   // scale. The Task header grows instead of cutting its second line, the

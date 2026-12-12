@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
@@ -484,7 +485,9 @@ func TestAgyACPGroupsMessageChunksAtToolStartsAndEndTurn(t *testing.T) {
 		return workspace.Result{}, nil
 	}}
 	var got []string
-	result, err := (Agy{}).Execute(context.Background(), Request{
+	// The quiet-window flush is pinned off so only usage_update shows text
+	// early; TestAgyACPShowsReplyWhileABackgroundToolHangs covers the timer.
+	result, err := (Agy{MessageFlushDelay: time.Hour}).Execute(context.Background(), Request{
 		Runner: runner, WorkDir: "/task", Filesystem: "danger-full-access", Approval: "never",
 		Environment: map[string]string{"AHA2_AGENT_API_TOKEN": "synthetic-test-secret"},
 	}, func(event Event) {
@@ -495,6 +498,8 @@ func TestAgyACPGroupsMessageChunksAtToolStartsAndEndTurn(t *testing.T) {
 				kind = "update"
 			} else if event.Data["final"] == true && event.Data["intermediate"] == false {
 				kind = "final"
+			} else if event.Data["final"] == false && event.Data["intermediate"] == false && event.Data["streaming"] == true {
+				kind = "stream"
 			}
 			got = append(got, kind, event.Data["text"].(string))
 		case "agent_command_started", "agent_command_finished":
@@ -505,7 +510,9 @@ func TestAgyACPGroupsMessageChunksAtToolStartsAndEndTurn(t *testing.T) {
 	if err != nil || result.Reply != final {
 		t.Fatalf("result = %+v, err = %v", result, err)
 	}
-	want := []string{"update", "先检查第一处。", "agent_command_started", "1", "agent_command_finished", "1",
+	// usage_update ends a model step and shows its text as the stream
+	// placeholder; the tool start then stores the whole segment once.
+	want := []string{"stream", "先检查", "update", "先检查第一处。", "agent_command_started", "1", "agent_command_finished", "1",
 		"update", "再检查第二处。", "agent_command_started", "2", "final", final}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("event order/content = %q, want %q", got, want)

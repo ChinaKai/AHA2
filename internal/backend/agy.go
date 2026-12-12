@@ -20,7 +20,23 @@ type Agy struct {
 	Binary      string
 	Timeout     time.Duration
 	IdleTimeout time.Duration
+	// ToolIdleTimeout bounds silence while tools are outstanding; zero uses the default.
+	ToolIdleTimeout time.Duration
+	// MessageFlushDelay is how long assistant text may sit unseen after its
+	// last chunk before it is shown as a stream placeholder. Zero uses
+	// defaultAgyMessageFlushDelay; tests inject milliseconds.
+	MessageFlushDelay time.Duration
 }
+
+// defaultAgyMessageFlushDelay shows buffered assistant text once agy pauses.
+// A background command that never exits keeps session/prompt open long after
+// the model wrote its reply; the text must not wait for end_turn.
+const defaultAgyMessageFlushDelay = 2 * time.Second
+
+// agyBackgroundTaskHint goes to agy as a separate prompt block. run_command
+// moves a command to the background after at most 10 seconds, and one that
+// never exits holds session/prompt open after the final reply.
+const agyBackgroundTaskHint = "AHA 运行提示（agy）：命令超过等待时间会转入后台运行。给出最终回复前，先检查并结束本轮启动的、已不再需要或卡住的非 daemon 后台任务，不要带着孤儿后台命令结束本轮。"
 
 // AgyRunSessionEnv identifies an agy process for AHA's interrupted-writer
 // cleanup. The provider session ID only travels over ACP.
@@ -60,7 +76,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		}
 	}
 
-	turn := &agyTurn{emit: emit, sessionID: request.ProviderSessionID, fullAccess: fullAccess}
+	turn := &agyTurn{emit: emit, sessionID: request.ProviderSessionID, fullAccess: fullAccess, flushDelay: adapter.MessageFlushDelay}
 	// Classify the reply after shutdown, proxy teardown, and workspace
 	// verification. A rejected Turn keeps the received text as an update.
 	defer func() {
@@ -180,7 +196,7 @@ func (adapter Agy) Execute(ctx context.Context, request Request, emit func(Event
 		return Result{}, err
 	}
 	turn.sendEvent("agent_session", map[string]any{"provider_session_id": turn.sessionID})
-	return turn.prompt(ctx, request.Prompt, adapter.IdleTimeout)
+	return turn.prompt(ctx, request.Prompt, adapter.IdleTimeout, adapter.ToolIdleTimeout)
 }
 
 func agyProcessEnvironment(request Request, hasProxy bool) map[string]string {
@@ -227,14 +243,21 @@ type agySessionState struct {
 }
 
 type agyTurn struct {
-	rpc         *agyRPC
-	emit        func(Event)
-	emitMu      sync.Mutex
-	sessionID   string
-	prompting   bool
-	fullAccess  bool
-	agentToken  string
+	rpc        *agyRPC
+	emit       func(Event)
+	emitMu     sync.Mutex
+	sessionID  string
+	prompting  bool
+	fullAccess bool
+	agentToken string
+	// messageMu orders the quiet-window flush timer against chunk appends
+	// and segment ends, so a stale placeholder cannot follow the durable
+	// message that replaced it.
+	messageMu   sync.Mutex
 	message     strings.Builder
+	streamed    string
+	flushTimer  *time.Timer
+	flushDelay  time.Duration
 	thoughtTail string
 	activity    *backendActivity
 	contextUsed int64
@@ -273,10 +296,10 @@ func (turn *agyTurn) configure(ctx context.Context, session agySessionState, mod
 	return fmt.Errorf("agy ACP: configured model %q is unavailable on the workspace host", model)
 }
 
-func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time.Duration) (Result, error) {
+func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout, toolIdleTimeout time.Duration) (Result, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	warning, idle, heartbeat := backendWatchdogDurations(0, idleTimeout, 0)
-	turn.activity = newBackendActivity()
+	turn.activity = newBackendActivity().withToolIdleTimeout(toolIdleTimeout)
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(ctx, warning, idle, heartbeat, turn.activity, func(event Event) {
 		turn.sendEvent(event.Type, event.Data)
@@ -288,7 +311,10 @@ func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time
 	turn.prompting = true
 	var response agyPromptResult
 	id, err := turn.rpc.start(ctx, "session/prompt", map[string]any{
-		"sessionId": turn.sessionID, "prompt": []map[string]string{{"type": "text", "text": prompt}},
+		"sessionId": turn.sessionID, "prompt": []map[string]string{
+			{"type": "text", "text": prompt},
+			{"type": "text", "text": agyBackgroundTaskHint},
+		},
 	})
 	if err == nil {
 		err = turn.rpc.receive(ctx, id, &response)
@@ -300,6 +326,7 @@ func (turn *agyTurn) prompt(ctx context.Context, prompt string, idleTimeout time
 		}
 	}
 	turn.prompting = false
+	turn.stopMessageFlush()
 	turn.emitThought(turn.thoughtTail)
 	result := Result{Reply: turn.takeMessage(), ProviderSessionID: turn.sessionID}
 	if err == nil {

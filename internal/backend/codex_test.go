@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -638,5 +639,44 @@ func TestCodexCommentaryOnlyLeavesFinalMessageEmpty(t *testing.T) {
 	result, err := (Codex{}).Execute(t.Context(), Request{Runner: codexCommentaryOnlyRunner{}, WorkDir: t.TempDir()}, nil)
 	if result.Reply != "" || result.ExitCode != 0 || !errors.Is(err, ErrNoAgentMessage) {
 		t.Fatalf("commentary was treated as final: result=%#v err=%v", result, err)
+	}
+}
+
+// toolHangCodexRunner emits a started command and then a final answer, and
+// never reports the command's completion before the watchdog ends the run.
+type toolHangCodexRunner struct{}
+
+func (toolHangCodexRunner) Run(ctx context.Context, _ workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	onLine(`{"type":"thread.started","thread_id":"session-hang"}`)
+	onLine(`{"type":"item.started","item":{"id":"cmd-hang","type":"command_execution","command":"sleep infinity","status":"in_progress"}}`)
+	onLine(`{"type":"item.completed","item":{"type":"agent_message","text":"done","phase":"final_answer"}}`)
+	<-ctx.Done()
+	return workspace.Result{ExitCode: 1}, ctx.Err()
+}
+
+// task-1098 review M3: codex exec reports final_answer before an unfinished
+// command; the command stays counted and the tool idle limit ends the run.
+func TestCodexExecFinalAnswerKeepsAnUnfinishedToolCounted(t *testing.T) {
+	var timeout map[string]any
+	var mu sync.Mutex
+	result, err := (Codex{IdleWarning: 20 * time.Millisecond, IdleTimeout: 150 * time.Millisecond, Heartbeat: 20 * time.Millisecond, ToolIdleTimeout: 900 * time.Millisecond}).Execute(
+		context.Background(), Request{Runner: toolHangCodexRunner{}, WorkDir: t.TempDir()}, func(event Event) {
+			if event.Type == "agent_idle_timeout" {
+				mu.Lock()
+				timeout = event.Data
+				mu.Unlock()
+			}
+		},
+	)
+	if !errors.Is(err, ErrBackendToolIdleTimeout) || errors.Is(err, ErrBackendIdleTimeout) {
+		t.Fatalf("err = %v", err)
+	}
+	if result.Reply != "done" {
+		t.Fatalf("reply = %q", result.Reply)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if timeout["timeout_reason"] != "active_tool_idle_timeout" || timeout["active_tool_count"] != 1 {
+		t.Fatalf("timeout event = %#v", timeout)
 	}
 }

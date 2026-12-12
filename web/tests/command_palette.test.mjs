@@ -311,3 +311,22 @@ test("main.ts wires the shortcut, dialog semantics, IME guard and routing", asyn
   assert.match(styles, /@container ui-viewport \(max-width: 760px\)[\s\S]*?#command-palette \{ position: fixed;[\s\S]*?height: var\(--visual-viewport-height\)/);
   assert.match(styles, /env\(safe-area-inset-bottom\)/);
 });
+
+test("the palette always opens as a centered dialog, never anchored to its trigger", async () => {
+  const main = await readFile(resolve(webRoot, "src", "main.ts"), "utf8");
+  const css = await readFile(resolve(webRoot, "src", "styles.css"), "utf8");
+  const start = main.indexOf("function openCommandPalette(): void {");
+  assert.ok(start >= 0, "openCommandPalette must exist");
+  const body = main.slice(start, main.indexOf("\nfunction closeCommandPalette", start));
+  // Anchoring to the sidebar button also stuck to Ctrl+K: closing the palette
+  // returns focus to that button, so the next shortcut open found it again.
+  assert.doesNotMatch(body, /anchorViewportDialog/);
+  assert.doesNotMatch(body, /\.style\.(inset|margin|left|top)/);
+  assert.match(body, /root\.showModal\(\)/);
+  // The desktop rule centers the dialog with auto inline margins; the phone
+  // rule keeps its full-screen sheet.
+  assert.match(css, /#command-palette \{ width: min\(680px,[^}]*margin: calc\(10 \* var\(--layout-vh\)\) auto auto;/);
+  assert.match(css, /#command-palette \{ position: fixed; top: var\(--visual-viewport-offset-top\); right: 0; bottom: auto; left: 0;[^}]*margin: 0;/);
+  // Other popover dialogs keep their trigger anchoring.
+  assert.match(main, /anchorViewportDialog\(dialog, trigger\);/);
+});

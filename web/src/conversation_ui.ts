@@ -156,7 +156,27 @@ export function coalesceToolConversationItems(items: ConversationItem[]): Conver
 // one row and delivered channel replies are hidden by their status card, so
 // these are also the only rows that can be measured or windowed.
 export function conversationRenderableItems(items: ConversationItem[]): ConversationItem[] {
-  return conversationItemsWithContent(coalesceToolConversationItems(items));
+  return conversationItemsWithContent(coalesceToolConversationItems(withoutSupersededStreamItems(items)));
+}
+
+// A Turn keeps at most one backend stream placeholder (route_kind
+// backend_stream): text a backend has shown before it knows whether the text
+// is a progress update or the final reply. The server replaces it with a newer
+// placeholder, deletes it when the same text is stored as a durable update, and
+// deletes it when the final reply is stored. The live list only appends rows
+// after the newest sequence, so hide the copies the server already superseded;
+// otherwise the same text would show twice until the next full reload.
+export function withoutSupersededStreamItems(items: ConversationItem[]): ConversationItem[] {
+  // Per Turn, the newest sequence a stream placeholder must reach to stay:
+  // newer placeholders and durable updates raise it, the final reply hides all.
+  const keepFrom = new Map<string, number>();
+  for (const item of items) {
+    if (!item.turn_id) continue;
+    const sequence = item.route_kind === "turn_result" ? Infinity
+      : item.kind === "agent_message_update" ? item.sequence : -1;
+    if (sequence > (keepFrom.get(item.turn_id) ?? -1)) keepFrom.set(item.turn_id, sequence);
+  }
+  return items.filter(item => item.route_kind !== "backend_stream" || item.sequence >= (keepFrom.get(item.turn_id || "") ?? -1));
 }
 
 export function conversationItemKeys(items: ConversationItem[]): string[] {

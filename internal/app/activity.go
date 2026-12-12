@@ -46,7 +46,8 @@ func (s *Service) noteExecutionActivity(turn domain.Turn, event ExecutionEvent) 
 }
 
 func activityToolID(data map[string]any) string {
-	return firstText(data, "tool_call_id", "tool_use_id")
+	// agy reports its ACP toolCallId as item_id.
+	return firstText(data, "tool_call_id", "tool_use_id", "item_id")
 }
 
 func activityToolName(data map[string]any) string {
