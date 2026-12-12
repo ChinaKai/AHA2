@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 const (
@@ -348,7 +346,7 @@ func ProbeModelCapabilitiesForProviderContext(ctx context.Context, baseURL, anth
 	// Probes are independent: run them concurrently so a slow gateway does not
 	// multiply its latency by three before the UI gets a result.
 	var responsesStatus, responsesErr, chatStatus, chatErr string
-	var anthropicBase string
+	var anthropicStatus, anthropicErr, anthropicBase string
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
@@ -359,133 +357,57 @@ func ProbeModelCapabilitiesForProviderContext(ctx context.Context, baseURL, anth
 		defer wg.Done()
 		chatStatus, _, chatErr = probeWireAPI(ctx, client, base, key, normalizedAuth, modelID, "chat_completions")
 	}()
-	// Claude Code removes a trailing "[1m]" before calling the gateway, while
-	// DSH sends the id as given, so a marked id gets a second, Claude-shaped
-	// probe. A clean id sends no extra request and records no extra key.
-	claudeModelID := domain.StripClaudeOneMillionMarker(modelID)
-	claudeDiffers := claudeModelID != strings.TrimSpace(modelID)
-	ids := []string{modelID}
-	if claudeDiffers && claudeModelID != "" {
-		ids = append(ids, claudeModelID)
-	}
-	var anthropicResults []anthropicProbeResult
 	go func() {
 		defer wg.Done()
-		anthropicResults, anthropicBase = probeAnthropicCandidates(ctx, client, base, anthropicBaseURL, key, normalizedAuth, ids)
+		candidates := anthropicBaseCandidates(base, anthropicBaseURL)
+		if len(candidates) == 0 {
+			anthropicStatus, anthropicErr = "unavailable", "provider base URL is empty"
+			return
+		}
+		status, code, errText := probeWireAPI(ctx, client, candidates[0], key, normalizedAuth, modelID, "anthropic_messages")
+		evidence := make([]string, 0, len(candidates))
+		if line := probeEvidence(candidates[0], status, code, errText); line != "" {
+			evidence = append(evidence, line)
+		}
+		if anthropicCandidateFallback(status) {
+			for _, candidate := range candidates[1:] {
+				if ctx.Err() != nil {
+					status, errText = "unavailable", ctx.Err().Error()
+					if line := probeEvidence(candidate, status, 0, errText); line != "" {
+						evidence = append(evidence, line)
+					}
+					break
+				}
+				retriedStatus, retriedCode, retriedErr := probeWireAPI(ctx, client, candidate, key, normalizedAuth, modelID, "anthropic_messages")
+				if retriedStatus == "supported" || retriedStatus == "rate_limited" {
+					// 429 proves the endpoint exists and serves the protocol;
+					// keep the status but record the base the caller must use.
+					status, errText = retriedStatus, ""
+					anthropicBase = candidate
+					break
+				}
+				if line := probeEvidence(candidate, retriedStatus, retriedCode, retriedErr); line != "" {
+					evidence = append(evidence, line)
+				}
+				// Keep the most diagnostic result instead of letting whichever
+				// candidate ran last rewrite an auth or service failure.
+				if statusRank(retriedStatus) > statusRank(status) {
+					status = retriedStatus
+				}
+			}
+		}
+		if status != "supported" && status != "rate_limited" {
+			// Every failed candidate keeps its URL and HTTP status so the UI can
+			// tell a missing route (404) from an auth problem (401/403).
+			errText = strings.Join(evidence, "; ")
+		}
+		anthropicStatus, anthropicErr = status, errText
 	}()
 	wg.Wait()
 	record("responses", responsesStatus, responsesErr)
 	record("chat_completions", chatStatus, chatErr)
-	record("anthropic_messages", anthropicResults[0].status, anthropicResults[0].detail)
-	if claudeDiffers {
-		claude := anthropicProbeResult{status: "rejected", detail: "model id is empty after removing Claude Code's [1m] marker"}
-		if len(anthropicResults) > 1 {
-			claude = anthropicResults[1]
-		}
-		record(ClaudeAnthropicMessagesCapability, claude.status, claude.detail)
-	}
+	record("anthropic_messages", anthropicStatus, anthropicErr)
 	return capabilities, anthropicBase, protocolErrors
-}
-
-// ClaudeAnthropicMessagesCapability is the capability key for the Anthropic
-// Messages request Claude Code actually sends: the model id without a trailing
-// "[1m]". It is only present when the probed id carries the marker; otherwise
-// "anthropic_messages" already describes the Claude request.
-const ClaudeAnthropicMessagesCapability = "claude_anthropic_messages"
-
-// anthropicProbeResult is one model id's Anthropic Messages verdict.
-type anthropicProbeResult struct {
-	status, detail string
-}
-
-// probeAnthropicCandidates probes the Anthropic Messages protocol for one or
-// more model ids (the id as given, and the id Claude Code sends) across the
-// provider's candidate base URLs, all ids on the same candidate together.
-//
-// A provider has a single anthropic_base_url that every backend uses, so the
-// verdicts must all describe one address. The first candidate on which any id
-// is supported or rate limited is locked: every id keeps the result measured
-// there, and no id looks further for an address of its own. Only when no id
-// succeeds on a candidate, and at least one was refused in a way another base
-// URL could fix, is the next candidate tried. When none succeeds, each id keeps
-// its most diagnostic status and the evidence of every candidate.
-//
-// The returned base is the locked candidate when it is not the first one, and
-// "" otherwise, matching how callers store anthropic_base_url.
-func probeAnthropicCandidates(ctx context.Context, client *http.Client, base, anthropicBaseURL, key, normalizedAuth string, ids []string) ([]anthropicProbeResult, string) {
-	results := make([]anthropicProbeResult, len(ids))
-	candidates := anthropicBaseCandidates(base, anthropicBaseURL)
-	if len(candidates) == 0 {
-		for index := range results {
-			results[index] = anthropicProbeResult{status: "unavailable", detail: "provider base URL is empty"}
-		}
-		return results, ""
-	}
-	type attempt struct {
-		status string
-		code   int
-		detail string
-	}
-	evidence := make([][]string, len(ids))
-	for position, candidate := range candidates {
-		if position > 0 && ctx.Err() != nil {
-			for index := range ids {
-				results[index].status = "unavailable"
-				if line := probeEvidence(candidate, "unavailable", 0, ctx.Err().Error()); line != "" {
-					evidence[index] = append(evidence[index], line)
-				}
-			}
-			break
-		}
-		attempts := make([]attempt, len(ids))
-		var wg sync.WaitGroup
-		for index, id := range ids {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				status, code, detail := probeWireAPI(ctx, client, candidate, key, normalizedAuth, id, "anthropic_messages")
-				attempts[index] = attempt{status: status, code: code, detail: detail}
-			}()
-		}
-		wg.Wait()
-		locked := false
-		for _, item := range attempts {
-			locked = locked || item.status == "supported" || item.status == "rate_limited"
-		}
-		if locked {
-			for index, item := range attempts {
-				results[index] = anthropicProbeResult{status: item.status}
-				if item.status != "supported" && item.status != "rate_limited" {
-					results[index].detail = probeEvidence(candidate, item.status, item.code, item.detail)
-				}
-			}
-			if position == 0 {
-				return results, ""
-			}
-			return results, candidate
-		}
-		fallback := false
-		for index, item := range attempts {
-			if line := probeEvidence(candidate, item.status, item.code, item.detail); line != "" {
-				evidence[index] = append(evidence[index], line)
-			}
-			// Keep the most diagnostic result instead of letting whichever
-			// candidate ran last rewrite an auth or service failure.
-			if position == 0 || statusRank(item.status) > statusRank(results[index].status) {
-				results[index].status = item.status
-			}
-			fallback = fallback || anthropicCandidateFallback(item.status)
-		}
-		if !fallback {
-			break
-		}
-	}
-	// Every failed candidate keeps its URL and HTTP status so the UI can tell
-	// a missing route (404) from an auth problem (401/403).
-	for index := range results {
-		results[index].detail = strings.Join(evidence[index], "; ")
-	}
-	return results, ""
 }
 
 // anthropicBaseCandidates returns the configured Anthropic entry point first
@@ -626,10 +548,6 @@ func probeEvidenceSnippet(detail string, code int) string {
 // When a non-streaming Responses request is rejected with 400, the same
 // endpoint is retried once with stream=true because some gateways only accept
 // this protocol in streaming mode.
-//
-// The model id is sent exactly as given, as DSH does. Claude Code removes a
-// trailing "[1m]" before calling the gateway; ProbeModelCapabilitiesForProviderContext
-// probes that request separately as ClaudeAnthropicMessagesCapability.
 func probeWireAPI(ctx context.Context, client *http.Client, base, apiKey, authStyle, modelID, wireAPI string) (string, int, string) {
 	rel := ""
 	switch wireAPI {

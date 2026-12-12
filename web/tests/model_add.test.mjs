@@ -48,36 +48,8 @@ test("catalog-only metadata does not pass a probe and manual IDs can be added wi
 
 test("new model health reflects only its saved protocol's probe", () => {
   const model = detected("first", {chat_completions: "supported", responses: "rate_limited", anthropic_messages: "inconclusive"});
-  assert.equal(healthFromModelProbe(model, "chat", "codex")?.status, "ok");
-  assert.equal(healthFromModelProbe(model, "responses", "codex")?.status, "rate_limited");
-  assert.equal(healthFromModelProbe(model, "anthropic_messages", "dsh"), undefined);
-  assert.equal(healthFromModelProbe(undefined, "responses", "codex"), undefined);
-});
-
-// Claude Code strips a trailing "[1m]" before calling the gateway; DSH sends the
-// id as given. A marked id's probe reports both requests, and each backend
-// must read its own.
-test("claude reads the Claude-shaped probe of a marked id, dsh reads the id as given", () => {
-  const targets = [{backend: "claude", wire: "anthropic_messages"}, {backend: "dsh", wire: "anthropic_messages"}];
-  const plan = (id, capabilities) => planModelAdd([id], targets, new Map(), [], new Map([[id, detected(id, capabilities)]]), false);
-
-  // Only "vendor-model[1m]" is served upstream: DSH works, Claude does not.
-  const onlyMarked = {anthropic_messages: "supported", claude_anthropic_messages: "unsupported"};
-  assert.deepEqual(plan("vendor-model[1m]", onlyMarked).models.map(model => model.backend), ["dsh"]);
-  assert.equal(healthFromModelProbe(detected("vendor-model[1m]", onlyMarked), "anthropic_messages", "claude"), undefined);
-  assert.equal(healthFromModelProbe(detected("vendor-model[1m]", onlyMarked), "anthropic_messages", "dsh")?.status, "ok");
-
-  // Only "vendor-model" is served: Claude works, DSH does not.
-  const onlyBare = {anthropic_messages: "rejected", claude_anthropic_messages: "supported"};
-  assert.deepEqual(plan("vendor-model[1m]", onlyBare).models.map(model => model.backend), ["claude"]);
-  assert.equal(healthFromModelProbe(detected("vendor-model[1m]", onlyBare), "anthropic_messages", "claude")?.status, "ok");
-  assert.equal(healthFromModelProbe(detected("vendor-model[1m]", onlyBare), "anthropic_messages", "dsh"), undefined);
-  assert.equal(preferredModelWire("dsh", [detected("vendor-model[1m]", {...onlyBare, responses: "supported"})]), "responses");
-
-  // A marker-only id leaves Claude nothing to send.
-  const markerOnly = {anthropic_messages: "unsupported", claude_anthropic_messages: "rejected"};
-  assert.deepEqual(plan("[1M]", markerOnly).models, []);
-
-  // A clean id has no Claude-specific key, so Claude reads anthropic_messages.
-  assert.deepEqual(plan("glm-5.4", {anthropic_messages: "supported"}).models.map(model => model.backend), ["claude", "dsh"]);
+  assert.equal(healthFromModelProbe(model, "chat")?.status, "ok");
+  assert.equal(healthFromModelProbe(model, "responses")?.status, "rate_limited");
+  assert.equal(healthFromModelProbe(model, "anthropic_messages"), undefined);
+  assert.equal(healthFromModelProbe(undefined, "responses"), undefined);
 });
