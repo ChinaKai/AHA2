@@ -571,6 +571,11 @@ func TestOnboardingRetryIgnoresLaterOwnerTurns(t *testing.T) {
 		if count, err := db.TaskTurnCount(ctx, task.ID); err != nil || count != 2 {
 			t.Fatalf("%s: turn count = %d %v", label, count, err)
 		}
+		// The guide's GET uses the same rule: it still shows the Task.
+		view, err := service.Onboarding(ctx)
+		if err != nil || view.TaskID != task.ID || view.TaskError != "" {
+			t.Fatalf("%s: GET task_id=%q task_error=%q %v", label, view.TaskID, view.TaskError, err)
+		}
 	}
 	if running := run(second.ID); running.Status != domain.TurnRunning {
 		t.Fatalf("second turn status = %s", running.Status)
@@ -743,5 +748,41 @@ func TestOnboardingPetActivationsDoNotRollBackEachOther(t *testing.T) {
 	}
 	if name := service.onboardingPetName(ctx); name != "Mochi" {
 		t.Fatalf("pet name = %q", name)
+	}
+}
+
+// Before any Turn exists the Task's own configuration is what counts: a draft
+// whose Main was widened is not the setup Task any more, and GET and POST
+// agree on that.
+func TestOnboardingWidenedDraftIsRefusedByGetAndPost(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
+	model := addOnboardingProviderModel(t, db, "dsh")
+	root := t.TempDir()
+	workspace, err := service.CreateOnboardingWorkspace(ctx, "Existing", &root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R", StartMode: "manual"}
+	draft, err := service.CreateOnboardingTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view, err := service.Onboarding(ctx); err != nil || view.TaskID != draft.ID || view.TaskError != "" {
+		t.Fatalf("read-only draft: task_id=%q task_error=%q %v", view.TaskID, view.TaskError, err)
+	}
+	if _, err := service.UpdateAgentConfig(ctx, draft.ID, "main", UpdateAgentConfigInput{Filesystem: "workspace-write"}); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := service.Onboarding(ctx); err != nil || view.TaskID != "" || view.TaskError != ErrOnboardingPermissions.Error() {
+		t.Fatalf("widened draft: task_id=%q task_error=%q %v", view.TaskID, view.TaskError, err)
+	}
+	input.StartMode = ""
+	if _, err := service.CreateOnboardingTask(ctx, input); !errors.Is(err, ErrOnboardingPermissions) {
+		t.Fatalf("starting a widened draft must be refused, got %v", err)
+	}
+	if count, err := db.TaskTurnCount(ctx, draft.ID); err != nil || count != 0 {
+		t.Fatalf("turns after refusal = %d %v", count, err)
 	}
 }

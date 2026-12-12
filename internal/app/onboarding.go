@@ -324,7 +324,7 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 		return OnboardingView{}, err
 	}
 	if task.ID != "" {
-		if err := s.verifyOnboardingTask(ctx, task); err != nil {
+		if _, err := s.checkOnboardingTask(ctx, task); err != nil {
 			view.TaskError = ErrOnboardingPermissions.Error()
 		} else {
 			view.TaskID, view.TaskWorkspaceID, view.TaskStatus = task.ID, task.WorkspaceID, string(task.Status)
@@ -382,18 +382,31 @@ func onboardingWorkspaceLogin(host domain.Workspace, backend string) string {
 	return claudeAuthUnknown
 }
 
+// onboardingPetRuntimeWorkspace is the workspace the pet would run in, read
+// the way ActivateOnboardingPet resolves it: the owner's chosen pet workspace
+// (for example a WSL/SSH host), else the built-in one. A fresh install has no
+// built-in pet workspace yet; activation creates it, so check that one. A
+// chosen workspace that is gone cannot run the pet.
+func (s *Service) onboardingPetRuntimeWorkspace(ctx context.Context) (domain.Workspace, error) {
+	runtimeWorkspaceID := petWorkspaceID
+	if assistant, err := s.store.OwnerAssistant(ctx, ownerAssistantID); err == nil {
+		runtimeWorkspaceID = emptyAs(strings.TrimSpace(assistant.PetWorkspaceID), petWorkspaceID)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return domain.Workspace{}, err
+	}
+	workspace, err := s.store.Workspace(ctx, runtimeWorkspaceID)
+	if errors.Is(err, sql.ErrNoRows) && runtimeWorkspaceID == petWorkspaceID {
+		return domain.Workspace{ID: petWorkspaceID, Locality: "local", Transport: "native"}, nil
+	}
+	return workspace, err
+}
+
 func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, installed map[string]bool) ([]OnboardingSource, error) {
 	sources := []OnboardingSource{}
 	// The pet runs agy in its own workspace and checks the model against that
 	// workspace's probe (resolvePetRuntimeSelection → checkPetAgyModel). A
 	// fresh install has no pet workspace yet: check the one activation creates.
-	petWorkspace, err := s.store.Workspace(ctx, petWorkspaceID)
-	if errors.Is(err, sql.ErrNoRows) {
-		petWorkspace, err = domain.Workspace{ID: petWorkspaceID, Locality: "local", Transport: "native"}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
+	petWorkspace, petWorkspaceErr := s.onboardingPetRuntimeWorkspace(ctx)
 	petAgy := map[string]error{}
 	add := func(source OnboardingSource, usable bool, reason string) {
 		source.configured = usable
@@ -413,7 +426,10 @@ func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, 
 			wire := emptyAs(source.WireModel, "default")
 			checked, seen := petAgy[wire]
 			if !seen {
-				checked = s.checkPetAgyModelIn(ctx, petWorkspace, wire)
+				checked = petWorkspaceErr
+				if checked == nil {
+					checked = s.checkPetAgyModelIn(ctx, petWorkspace, wire)
+				}
 				petAgy[wire] = checked
 			}
 			if checked != nil {
@@ -1158,16 +1174,12 @@ func (s *Service) startOnboardingTask(ctx context.Context, taskID string, start 
 	if err != nil {
 		return domain.Task{}, err
 	}
-	if first, ok, err := s.onboardingFirstTurn(ctx, task.ID); err != nil {
-		return task, err
-	} else if ok {
-		if !onboardingSnapshotReadOnly(ctx, s, first.RuntimeConfigSnapshotID) {
-			return task, ErrOnboardingPermissions
-		}
-		return task, nil
-	}
-	if err := s.verifyOnboardingTask(ctx, task); err != nil {
+	started, err := s.checkOnboardingTask(ctx, task)
+	if err != nil {
 		return domain.Task{}, err
+	}
+	if started {
+		return task, nil
 	}
 	if !start {
 		return task, nil
@@ -1217,6 +1229,26 @@ func onboardingSnapshotReadOnly(ctx context.Context, s *Service, snapshotID stri
 	var permissions map[string]string
 	return json.Unmarshal([]byte(snapshot.PermissionsJSON), &permissions) == nil &&
 		permissions["filesystem"] == "read-only" && permissions["approval"] == "never"
+}
+
+// checkOnboardingTask is the setup Task's read-only rule, shared by the
+// guide's GET and its create/retry POST so both agree on whether the Task is
+// still the setup Task. Once the first Turn exists only that Turn counts (it
+// must have run read-only; started is true). Later Turns and later Agent
+// config edits are the owner's ordinary work. Before it, the Task and its
+// main Agent must still hold the read-only configuration.
+func (s *Service) checkOnboardingTask(ctx context.Context, task domain.Task) (started bool, err error) {
+	first, ok, err := s.onboardingFirstTurn(ctx, task.ID)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		if !onboardingSnapshotReadOnly(ctx, s, first.RuntimeConfigSnapshotID) {
+			return true, ErrOnboardingPermissions
+		}
+		return true, nil
+	}
+	return false, s.verifyOnboardingTask(ctx, task)
 }
 
 // onboardingFirstTurn is the Task's earliest Turn, the one the setup guide

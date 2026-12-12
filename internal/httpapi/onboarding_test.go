@@ -166,8 +166,11 @@ func TestOnboardingHTTPManagedWorkspaceReadOnlyDraftAndPersistentDismissal(t *te
 	if _, err := service.UpdateAgentConfig(ctx, taskID, "main", app.UpdateAgentConfigInput{Filesystem: "workspace-write"}); err != nil {
 		t.Fatal(err)
 	}
-	if view := read(); view.TaskID != "" || view.TaskError != "onboarding_permissions_mismatch" {
-		t.Fatalf("permission mismatch was not reported: %+v", view)
+	// The first Turn already ran read-only; widening Main afterwards is the
+	// owner's choice, so the guide keeps showing the Task (same rule as the
+	// POST retry).
+	if view := read(); view.TaskID != taskID || view.TaskError != "" {
+		t.Fatalf("a widened Main after the read-only first Turn hid the Task: %+v", view)
 	}
 
 	response = requestJSON(t, client, http.MethodPut, base+"/dismiss", nil, "")
