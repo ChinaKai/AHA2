@@ -5,7 +5,8 @@
 //    Fast follows the model's service tiers, and the dialog saves ultra.
 // 2. An account refresh that finishes after the owner left the Models page
 //    still reaches Create Task: the account list is not served from a stale
-//    cache.
+//    cache. A stale account whose refresh fails is not retried in a loop, and
+//    Fast is not submitted for a model without a Fast tier (task-1094 review).
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
@@ -36,6 +37,7 @@ const bootstrap = `
 window.__patches = [];
 window.__accountReads = 0;
 window.__accountVersion = 1;
+window.__badPosts = 0;
 window.confirm = () => true;
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASK = ${JSON.stringify(TASK)};
@@ -68,7 +70,14 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/env-groups") return json({env_groups: []});
   if (path === "/api/v1/codex-accounts") {
     window.__accountReads++;
-    return json({accounts: [account()]});
+    // codex-bad has expired credentials: its refresh fails early and leaves
+    // the old timestamps, so it looks stale on every render.
+    return json({accounts: [account(), {id: "codex-bad", label: "Expired Codex", status: "ready", credential_configured: true,
+      usage_updated_at: "2020-01-01T00:00:00Z", models_updated_at: "2020-01-01T00:00:00Z", available_models: []}]});
+  }
+  if (path === "/api/v1/codex-accounts/codex-bad/refresh" && method === "POST") {
+    window.__badPosts++;
+    return json({error: "refresh_failed", message: "凭据已失效"}, 502);
   }
   if (path === "/api/v1/codex-accounts/codex-1/refresh" && method === "POST") {
     await new Promise(resolve => { window.__releaseRefresh = resolve; });
@@ -175,6 +184,23 @@ try {
   assert.equal(patch.fast_mode, true);
   await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open, null, {timeout: 5000});
 
+  // M6: the stored Fast choice is not submitted for a model without Fast, and
+  // the summary says so.
+  await page.locator('[data-agent-config="main"]').click();
+  await page.waitForSelector("#agent-config-dialog[open]", {timeout: 5000});
+  assert.equal(await fastInput.isChecked(), true);
+  assert.match(await page.locator("#agent-config-advanced-summary").textContent(), /Fast 开/);
+  await wire.selectOption("gpt-6.2-sol");
+  assert.match(await page.locator("#agent-config-advanced-summary").textContent(), /Fast 关/);
+  assert.equal(await effort.inputValue(), "ultra", "sol also has ultra");
+  await page.locator("#agent-config-form button.primary").click();
+  await page.waitForFunction(() => window.__patches.length === 2, null, {timeout: 5000});
+  const solPatch = await page.evaluate(() => window.__patches[1]);
+  assert.equal(solPatch.wire_model, "gpt-6.2-sol");
+  assert.equal(solPatch.fast_mode, false, "Fast was submitted for a model without a Fast tier");
+  assert.equal(solPatch.reasoning_effort, "ultra");
+  await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open, null, {timeout: 5000});
+
   // 2. Refresh the account on the Models page, leave before it answers.
   await page.locator('nav [data-view="models"], [data-view="models"]').first().click();
   await page.waitForSelector('[data-refresh-codex-account="codex-1"]', {timeout: 10000});
@@ -185,6 +211,17 @@ try {
   const readsBefore = await page.evaluate(() => window.__accountReads);
   await page.evaluate(() => window.__releaseRefresh());
   await page.waitForTimeout(300);
+
+  // M1: the expired account was auto-refreshed once on the first Models visit.
+  // Its failure must not start a retry loop across re-renders or revisits.
+  await page.locator('[data-view="models"]').first().click();
+  await page.waitForSelector('[data-refresh-codex-account="codex-bad"]', {timeout: 10000});
+  await page.waitForTimeout(800);
+  await page.locator('[data-view="knowledge"]').first().click();
+  await page.locator('[data-view="models"]').first().click();
+  await page.waitForSelector('[data-refresh-codex-account="codex-bad"]', {timeout: 10000});
+  await page.waitForTimeout(800);
+  assert.equal(await page.evaluate(() => window.__badPosts), 1, "a failed stale refresh was retried on re-render");
 
   await page.locator('[data-view="tasks"]').first().click();
   await page.waitForSelector('[data-dialog="task"]', {timeout: 10000});

@@ -103,12 +103,12 @@ type PetCreateTaskInput struct {
 }
 
 // Pet-created code work defaults to the strongest runtime the owner asked for:
-// high reasoning and full filesystem access. The pet may lower either per Task
-// when the work is trivial, but must pass the values explicitly.
+// high reasoning (or the closest tier the model declares, see
+// defaultReasoningEffort) and full filesystem access. The pet may lower either
+// per Task when the work is trivial, but must pass the values explicitly.
 const (
-	petCreatedTaskReasoningEffort = "high"
-	petCreatedTaskFilesystem      = "danger-full-access"
-	petCreatedTaskApproval        = "never"
+	petCreatedTaskFilesystem = "danger-full-access"
+	petCreatedTaskApproval   = "never"
 )
 
 func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (domain.Task, error) {
@@ -140,9 +140,6 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 	reasoningEffort, err := normalizeReasoningEffort(input.ReasoningEffort)
 	if err != nil {
 		return domain.Task{}, err
-	}
-	if reasoningEffort == "" {
-		reasoningEffort = petCreatedTaskReasoningEffort
 	}
 	filesystem := strings.TrimSpace(input.Filesystem)
 	if filesystem == "" {
@@ -187,7 +184,14 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 	if err != nil {
 		return domain.Task{}, err
 	}
-	if err := checkDeclaredReasoningEffort(reasoningEffort, s.declaredReasoningEfforts(ctx, selection)); err != nil {
+	effortSelection := selection
+	effortSelection.WorkspaceID = workspaceID
+	declaredEfforts := s.declaredReasoningEfforts(ctx, effortSelection)
+	if reasoningEffort == "" {
+		// high by default, or the closest tier the model actually declares.
+		reasoningEffort, _ = defaultReasoningEffort(declaredEfforts, false)
+	}
+	if err := checkDeclaredReasoningEffort(reasoningEffort, declaredEfforts); err != nil {
 		return domain.Task{}, err
 	}
 	task, err := s.CreateTask(ctx, CreateTaskInput{

@@ -107,13 +107,21 @@ func newBackendRequest(request app.ExecutionRequest, model string, environment m
 		AutoCompactWindow:  request.Model.AutoCompactWindow,
 		ReasoningEffort:    request.Snapshot.ReasoningEffort,
 		SupportsImageInput: modelSupportsImageInput(request.Model),
-		FastMode:           request.Snapshot.FastMode,
+		FastMode:           request.Snapshot.FastMode && modelOffersFastMode(request.Model),
 		Environment:        environment,
 		Prompt:             request.Prompt, ProviderSessionID: request.ProviderSessionID,
 		Filesystem: request.Filesystem, Approval: request.Approval,
 		MCPServers: request.MCPServers, AllowedTools: request.AllowedTools, ReverseForward: request.AgentAPIForward,
 		LiveInbox: request.LiveInbox,
 	}
+}
+
+// modelOffersFastMode is false only when the model's catalog explicitly lists
+// no Fast tier, so a Task saved with Fast does not send service_tier=priority
+// to a model that cannot take it. Unknown keeps the stored choice.
+func modelOffersFastMode(model domain.Model) bool {
+	value, declared := model.Capabilities["supports_fast_mode"].(bool)
+	return !declared || value
 }
 
 // modelSupportsImageInput resolves the model's input capability. The editor

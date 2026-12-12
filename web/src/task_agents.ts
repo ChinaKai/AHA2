@@ -1,7 +1,7 @@
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {currentLocale, t, tr} from "./i18n.js";
-import {CLAUDE_DEFAULT_EFFORT_LEVELS, DEFAULT_EFFORT_LEVELS, effortOptionsHTML, fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, runtimeSelectionEffortLevels} from "./runtime_picker.js";
+import {CLAUDE_DEFAULT_EFFORT_LEVELS, DEFAULT_EFFORT_LEVELS, effortOptionsHTML, fastModeFieldHTML, isEffortToken, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, runtimeSelectionEffortLevels} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
 import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskLiveInbox, TaskMemory, Turn} from "./types.js";
 import {stableTextSignature} from "./ui_helpers.js";
@@ -698,6 +698,7 @@ export function validateAgentConfigInput(input: AgentConfigValidationInput): str
   if (source === "official" && !modelID) errors.push("请选择 Codex 官方模型");
   if (source === "claude_native" && !modelID) errors.push("请选择 Claude 官方模型");
   if (source === "agy_native" && !modelID) errors.push("请选择 agy Official 模型");
+  // Callers pass runtimeEffortChoices(), already lowercase single-word tokens.
   const levels = input.effortLevels?.length ? input.effortLevels : effortLevelsForBackend(backend);
   const effort = String(input.reasoningEffort || "");
   if (backend !== "agy" && !levels.includes(effort)) errors.push(`推理强度无效，可选值：${levels.join(" / ")}`);
@@ -940,7 +941,7 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
   const backend = String(selection.backend || backends[0] || "");
   const levels = runtimeSelectionEffortLevels(options.prefix, options.models, options.accounts, {...selection, backend});
   const requestedEffort = String(options.effort || selection.reasoning_effort || "");
-  const savedEffort = options.preserveSavedEffort && backend !== "agy" ? requestedEffort : "";
+  const savedEffort = options.preserveSavedEffort && backend !== "agy" && isEffortToken(requestedEffort) ? requestedEffort : "";
   const effort = levels.includes(requestedEffort) || (savedEffort && requestedEffort === savedEffort) ? requestedEffort : defaultAgentEffort(backend, levels);
   const skillIDs = options.skillIDs || [];
   const mcpIDs = options.mcpIDs || [];

@@ -69,13 +69,23 @@ export interface ResourceLoaderOptions {
 // A forced load must read data newer than the call (for example after an
 // account refresh), so it does not reuse a read already in flight: it queues
 // one follow-up read after it, shared by every forced caller meanwhile.
-export function createResourceLoader(options: ResourceLoaderOptions): (key: string, force: boolean, action: () => Promise<void>) => Promise<void> {
+// invalidate(key) marks the data stale. A read started before it may still
+// finish, but it does not mark the resource loaded, and later callers wait for
+// a read started after the invalidation instead of reusing the old one.
+export type ResourceLoader = ((key: string, force: boolean, action: () => Promise<void>) => Promise<void>) & {
+  invalidate: (key: string) => void;
+};
+
+export function createResourceLoader(options: ResourceLoaderOptions): ResourceLoader {
   const followUps = new Map<string, Promise<void>>();
+  // Requests started before an invalidate(): nobody new joins them and their
+  // completion does not mark the resource loaded.
+  const stale = new WeakSet<Promise<void>>();
   const load = (key: string, force: boolean, action: () => Promise<void>): Promise<void> => {
     const state = options.states[key];
     if (!force && state.loaded) return Promise.resolve();
     const current = options.requests.get(key);
-    if (current && !force) return current;
+    if (current && !force && !stale.has(current)) return current;
     if (current) {
       const queued = followUps.get(key);
       if (queued) return queued;
@@ -90,6 +100,7 @@ export function createResourceLoader(options: ResourceLoaderOptions): (key: stri
     state.error = "";
     options.onStart?.(key);
     const request = action().then(() => {
+      if (stale.has(request)) return;
       state.loaded = true;
       state.updatedAt = Date.now();
     }).catch(error => {
@@ -102,7 +113,13 @@ export function createResourceLoader(options: ResourceLoaderOptions): (key: stri
     options.requests.set(key, request);
     return request;
   };
-  return load;
+  return Object.assign(load, {
+    invalidate(key: string) {
+      const current = options.requests.get(key);
+      if (current) stale.add(current);
+      options.states[key].loaded = false;
+    },
+  });
 }
 
 // Loads where the newest started load decides the result. A slower, older

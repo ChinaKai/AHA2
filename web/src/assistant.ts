@@ -981,21 +981,29 @@ function renderPetSettings(): void {
   updatePetSettingsDraft();
 }
 
+// Each open starts async work; only the newest open may mount and render, so
+// a slower earlier one cannot reset a form the owner is already editing.
+let petSettingsOpens = 0;
+
 export async function showPetSettings(lastSweep = ""): Promise<void> {
   if (!mounted || !layer) return;
+  const open = ++petSettingsOpens;
+  const current = () => open === petSettingsOpens;
   if (!view) {
     await refreshAssistant();
   }
-  if (!view) return;
+  if (!view || !current()) return;
   characterMenu.hidden = true;
   motionMenu.hidden = true;
   [inspectionSettings] = await Promise.all([
     import("./pet_inspection_settings.js"),
     loadPetModelContext(true).catch(error => console.error("load pet model catalog failed", error)),
   ]);
+  if (!current()) return;
   mountPetInspectionSettings();
   let attempts = 0;
   const mountInline = () => {
+    if (!current()) return;
     const host = document.querySelector<HTMLElement>("#pet-settings-host");
     if (host) {
       host.replaceChildren(settingsPanel);

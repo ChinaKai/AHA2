@@ -319,26 +319,58 @@ export function bindCodexAccounts(options: {
       await options.onChanged();
     }, undefined, true);
   }));
-  const stale = options.accounts.filter(account => {
+  staleRefresher.run(options.accounts, {
+    refresh: id => refreshAccount(id, false),
+    onChanged: options.onChanged,
+  })?.catch(error => options.setMessage("error", error instanceof Error ? error.message : String(error)));
+}
+
+const STALE_ACCOUNT_MS = 5 * 60 * 1000;
+
+export function staleCodexAccounts(accounts: CodexAccount[], now: number): CodexAccount[] {
+  return accounts.filter(account => {
     if (!account.credential_configured) return false;
     const checked = [account.usage_updated_at, account.models_updated_at]
       .map(value => Date.parse(value || ""));
-    return checked.some(value => !Number.isFinite(value) || Date.now() - value > 5 * 60 * 1000);
+    return checked.some(value => !Number.isFinite(value) || now - value > STALE_ACCOUNT_MS);
   });
-  if (stale.length) {
-    void (async () => {
-      // One failing account must not keep the others' fresh models out of the
-      // shared state, so every account is tried and the lists always reload.
-      let failure: unknown;
-      for (const account of stale) {
-        try {
-          await refreshAccount(account.id, false);
-        } catch (error) {
-          failure ??= error;
-        }
-      }
-      await options.onChanged();
-      if (failure) throw failure;
-    })().catch(error => options.setMessage("error", error instanceof Error ? error.message : String(error)));
-  }
 }
+
+// The Models page re-binds on every render, and a refresh that fails early
+// (bad credentials) leaves the account's timestamps old, so it would look stale
+// again on the very next render. The refresher runs one batch at a time and
+// tries each account at most once per retryMs, success or not. A failing
+// account does not hold back the others: the lists reload when any succeeded.
+export function createStaleCodexRefresher(retryMs = STALE_ACCOUNT_MS, now: () => number = Date.now) {
+  const attempts = new Map<string, number>();
+  let batch: Promise<void> | null = null;
+  return {
+    run(accounts: CodexAccount[], deps: {refresh: (id: string) => Promise<void>; onChanged: () => Promise<void>}): Promise<void> | null {
+      if (batch) return null;
+      const at = now();
+      const due = staleCodexAccounts(accounts, at).filter(account => {
+        const last = attempts.get(account.id);
+        return last === undefined || at - last >= retryMs;
+      });
+      if (!due.length) return null;
+      for (const account of due) attempts.set(account.id, at);
+      batch = (async () => {
+        let failure: unknown;
+        let refreshed = 0;
+        for (const account of due) {
+          try {
+            await deps.refresh(account.id);
+            refreshed++;
+          } catch (error) {
+            failure ??= error;
+          }
+        }
+        if (refreshed) await deps.onChanged();
+        if (failure) throw failure;
+      })().finally(() => { batch = null; });
+      return batch;
+    },
+  };
+}
+
+const staleRefresher = createStaleCodexRefresher();

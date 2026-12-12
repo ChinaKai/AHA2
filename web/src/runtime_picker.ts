@@ -171,15 +171,32 @@ export function proxyOptionsHTML(enabled: boolean): string {
 export const DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
 export const CLAUDE_DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 
-// Trims, drops empty and non-string entries, and de-duplicates in catalog order.
+// One short lowercase word, the same shape the server accepts.
+const EFFORT_TOKEN = /^[a-z][a-z0-9_-]{0,31}$/;
+
+export function isEffortToken(value: unknown): value is string {
+  return typeof value === "string" && EFFORT_TOKEN.test(value);
+}
+
+// Trims and lowercases catalog entries, drops anything that is not a tier word
+// (blank, spaces, punctuation, non-strings) and de-duplicates in catalog order.
 export function cleanEffortLevels(values: unknown): string[] {
   if (!Array.isArray(values)) return [];
   const result: string[] = [];
   for (const value of values) {
-    const level = typeof value === "string" ? value.trim() : "";
-    if (level && !result.includes(level)) result.push(level);
+    const level = typeof value === "string" ? value.trim().toLowerCase() : "";
+    if (isEffortToken(level) && !result.includes(level)) result.push(level);
   }
   return result;
+}
+
+// Default-effort choices in the model edit dialog: the model's declared tiers
+// when it has them (so a model declaring only high/persistent cannot default to
+// low), else the generic list; a stored default of valid shape stays listed.
+export function modelEditEffortOptions(fallback: string[], declared: unknown, stored: string): string[] {
+  const levels = cleanEffortLevels(declared);
+  const base = levels.length ? levels : cleanEffortLevels(fallback);
+  return isEffortToken(stored) && !base.includes(stored) ? [...base, stored] : base;
 }
 
 export type EffortModelSelection = {

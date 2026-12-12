@@ -72,6 +72,26 @@ func (s *Service) declaredReasoningEfforts(ctx context.Context, selection runtim
 			}
 		}
 		return nil
+	case domain.ModelSourceClaudeNative:
+		// The Workspace probe of the Claude CLI is the source the picker reads;
+		// the stored runtime model keeps the list from its last selection.
+		wire := strings.ToLower(strings.TrimSpace(selection.WireModel))
+		if wire == "" {
+			wire = "default"
+		}
+		if option, ok := s.claudeModelOption(ctx, selection.WorkspaceID, wire); ok {
+			if efforts := cleanReasoningEfforts(option.SupportedEffortLevels); len(efforts) > 0 {
+				return efforts
+			}
+		}
+		modelID := selection.ModelID
+		if modelID == "" {
+			modelID = domain.ClaudeNativeModelID(wire)
+		}
+		if model, err := s.store.Model(ctx, modelID); err == nil {
+			return modelCapabilityReasoningEfforts(model)
+		}
+		return nil
 	case "", domain.ModelSourceProvider:
 		if selection.ModelID == "" {
 			return nil
@@ -114,6 +134,39 @@ func cleanReasoningEfforts(values []string) []string {
 		}
 	}
 	return result
+}
+
+// defaultReasoningEffort picks the tier used when the caller omits one: high
+// when the model offers it (or declares nothing), otherwise the lowest known
+// tier above high. Without a floor it falls back to the strongest known tier
+// below high, then the first declared one. With the review floor and no
+// qualifying tier it reports false.
+func defaultReasoningEffort(declared []string, reviewFloor bool) (string, bool) {
+	if len(declared) == 0 || slices.Contains(declared, "high") {
+		return "high", true
+	}
+	best, bestRank := "", -1
+	for _, effort := range declared {
+		rank, ok := reasoningEffortRanks[effort]
+		if ok && rank >= reasoningEffortRanks["high"] && (best == "" || rank < bestRank) {
+			best, bestRank = effort, rank
+		}
+	}
+	if best != "" {
+		return best, true
+	}
+	if reviewFloor {
+		return "", false
+	}
+	for _, effort := range declared {
+		if rank, ok := reasoningEffortRanks[effort]; ok && rank > bestRank {
+			best, bestRank = effort, rank
+		}
+	}
+	if best == "" {
+		best = declared[0]
+	}
+	return best, true
 }
 
 // checkDeclaredReasoningEffort rejects effort when the model declares a tier

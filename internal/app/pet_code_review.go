@@ -39,7 +39,6 @@ const petCodeReviewRequestChanges = "VERDICT: REQUEST_CHANGES"
 
 const (
 	petCodeReviewFilesystem      = "read-only"
-	petCodeReviewReasoningEffort = "high"
 	petCodeReviewTieredSkillName = "tiered-code-review"
 )
 
@@ -125,15 +124,22 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	if err != nil {
 		return PetCodeReviewResult{}, err
 	}
+	effortSelection := selection
+	effortSelection.WorkspaceID = source.WorkspaceID
+	declaredEfforts := s.declaredReasoningEfforts(ctx, effortSelection)
 	if reasoningEffort == "" {
-		reasoningEffort = petCodeReviewReasoningEffort
+		// high by default, or the lowest declared tier above it.
+		var ok bool
+		if reasoningEffort, ok = defaultReasoningEffort(declaredEfforts, true); !ok {
+			return PetCodeReviewResult{}, fmt.Errorf("评审模型没有声明不低于 high 的推理档位（%s）", strings.Join(declaredEfforts, "、"))
+		}
 	}
 	// A review must stay strong: only known tiers at or above high qualify, and
 	// the review model must actually offer the chosen one.
 	if !reasoningEffortAtLeastHigh(reasoningEffort) {
 		return PetCodeReviewResult{}, fmt.Errorf("评审 reasoning_effort 至少为 high，可选：%s", reviewReasoningEfforts)
 	}
-	if err := checkDeclaredReasoningEffort(reasoningEffort, s.declaredReasoningEfforts(ctx, selection)); err != nil {
+	if err := checkDeclaredReasoningEffort(reasoningEffort, declaredEfforts); err != nil {
 		return PetCodeReviewResult{}, err
 	}
 	sourceAgent := "main"

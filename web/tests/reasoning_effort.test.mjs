@@ -197,3 +197,124 @@ test("createLatestLoader keeps the newest load when an older one answers last", 
   await assert.rejects(failedOld, /new failed/);
   await assert.rejects(failedNew, /new failed/);
 });
+
+// ---- L2 review follow-ups (task-1094) ----
+const accountsModule = await import(pathToFileURL(resolve(root, "build", "codex_accounts.js")).href);
+const {readFile} = await import("node:fs/promises");
+
+test("M5: tier lists keep only lowercase tier words, and validation uses the same shape", () => {
+  assert.deepEqual(picker.cleanEffortLevels([" High ", "high max", "x!", "ultra", "", 4, "a".repeat(33), "persistent"]), ["high", "ultra", "persistent"]);
+  const base = {backend: "codex", modelSource: "official", modelID: "m"};
+  // The validator gets runtimeEffortChoices(), which is cleanEffortLevels() of
+  // the catalog, so a malformed catalog entry never becomes a valid choice.
+  const levels = picker.cleanEffortLevels(["high max", "high", "x!"]);
+  assert.equal(agents.validateAgentConfigInput({...base, reasoningEffort: "high max", effortLevels: levels}).length, 1);
+  assert.deepEqual(agents.validateAgentConfigInput({...base, reasoningEffort: "high", effortLevels: levels}), []);
+  assert.equal(agents.validateAgentConfigInput({...base, reasoningEffort: "x!", effortLevels: levels}).length, 1);
+  assert.equal(agents.validateAgentConfigInput({...base, reasoningEffort: "x!"}).length, 1);
+});
+
+test("M5: the model edit dialog lists the model's declared tiers only, keeping a stored valid default", () => {
+  const generic = ["low", "medium", "high", "xhigh", "max"];
+  assert.deepEqual(picker.modelEditEffortOptions(generic, ["high", "persistent"], ""), ["high", "persistent"]);
+  assert.deepEqual(picker.modelEditEffortOptions(generic, ["high", "persistent"], "medium"), ["high", "persistent", "medium"]);
+  assert.deepEqual(picker.modelEditEffortOptions(generic, [], "ultra"), [...generic, "ultra"]);
+  assert.deepEqual(picker.modelEditEffortOptions(generic, undefined, "bad value"), generic);
+});
+
+test("M2: an invalidated resource is not restored by a read started before the invalidation", async () => {
+  const states = {accounts: {loading: false, loaded: false, error: "", updatedAt: 0}};
+  const requests = new Map();
+  const load = helpers.createResourceLoader({states, requests});
+  let version = 1;
+  const releases = [];
+  const reads = [];
+  let value = "";
+  const action = () => {
+    const seen = version;
+    reads.push(seen);
+    return new Promise(resolve => releases.push(() => { value = `v${seen}`; resolve(); }));
+  };
+  const old = load("accounts", false, action);
+  // The refresh finishes on another view: the list is invalidated, not reloaded.
+  version = 2;
+  load.invalidate("accounts");
+  releases.shift()();
+  await old;
+  assert.equal(states.accounts.loaded, false, "a pre-invalidation read marked the stale list loaded");
+  // The next consumer reads again instead of trusting the stale data.
+  const fresh = load("accounts", false, action);
+  assert.deepEqual(reads, [1, 2]);
+  releases.shift()();
+  await fresh;
+  assert.equal(value, "v2");
+  assert.equal(states.accounts.loaded, true);
+
+  // Invalidated while the old read is still in flight: a new caller waits for
+  // a read started after the invalidation instead of sharing the old one.
+  const inflight = load("accounts", true, action);
+  version = 3;
+  load.invalidate("accounts");
+  const waiting = load("accounts", false, action);
+  assert.notEqual(waiting, inflight);
+  releases.shift()();
+  await inflight;
+  assert.equal(states.accounts.loaded, false);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(reads, [1, 2, 2, 3]);
+  releases.shift()();
+  await waiting;
+  assert.equal(value, "v3");
+  assert.equal(states.accounts.loaded, true);
+});
+
+test("M1: stale auto-refresh runs one batch, backs off failed accounts and still publishes the others", async () => {
+  let clock = 1_000_000;
+  const refresher = accountsModule.createStaleCodexRefresher(60_000, () => clock);
+  const old = new Date(0).toISOString();
+  const accounts = ["bad", "good"].map(id => ({id, label: id, credential_configured: true, usage_updated_at: old, models_updated_at: old}));
+  const posts = [];
+  let changed = 0;
+  let release;
+  const deps = {
+    refresh: async id => {
+      posts.push(id);
+      if (id === "bad") throw new Error("凭据无效");
+      await new Promise(resolve => { release = resolve; });
+    },
+    onChanged: async () => { changed++; },
+  };
+  const batch = refresher.run(accounts, deps);
+  assert.ok(batch);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  // The page re-renders while the batch runs: no second batch starts.
+  assert.equal(refresher.run(accounts, deps), null);
+  release();
+  await assert.rejects(batch, /凭据无效/);
+  assert.deepEqual(posts, ["bad", "good"]);
+  assert.equal(changed, 1, "the good account's models were not published");
+  // Re-binding right after (onChanged re-renders) does not POST again.
+  assert.equal(refresher.run(accounts, deps), null);
+  clock += 59_999;
+  assert.equal(refresher.run(accounts, deps), null);
+  assert.deepEqual(posts, ["bad", "good"]);
+  // After the back-off window the account is tried once more.
+  clock += 1;
+  const retry = refresher.run([accounts[0]], deps);
+  await assert.rejects(retry, /凭据无效/);
+  assert.deepEqual(posts, ["bad", "good", "bad"]);
+  assert.equal(changed, 1, "a batch where every account failed still reloaded the lists");
+  // Fresh accounts are not refreshed at all.
+  const fresh = {id: "fresh", credential_configured: true, usage_updated_at: new Date(clock).toISOString(), models_updated_at: new Date(clock).toISOString()};
+  assert.deepEqual(accountsModule.staleCodexAccounts([fresh], clock), []);
+});
+
+test("M3: only the newest pet settings open may mount and render", async () => {
+  const source = await readFile(resolve(root, "build", "assistant.js"), "utf8");
+  const body = source.slice(source.indexOf("async function showPetSettings"), source.indexOf("function mountPetInspectionSettings"));
+  assert.match(body, /const open = \+\+petSettingsOpens;\s*const current = \(\)\s*=>\s*open === petSettingsOpens;/);
+  // Every await is followed by a check before the panel is mounted or rendered.
+  assert.match(body, /await refreshAssistant\(\);\s*\}\s*if \(!view \|\| !current\(\)\) return;/);
+  assert.match(body, /\]\);\s*if \(!current\(\)\) return;\s*mountPetInspectionSettings\(\);/);
+  assert.match(body, /const mountInline = \(\)\s*=>\s*\{\s*if \(!current\(\)\) return;/);
+});

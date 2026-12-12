@@ -28,7 +28,7 @@ import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
-import {bindRuntimeFields, cleanEffortLevels, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeEffortChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceCatalog, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
+import {bindRuntimeFields, modelEditEffortOptions, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeEffortChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceCatalog, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
@@ -2901,7 +2901,7 @@ async function accountsChanged(): Promise<void> {
   await loadAll();
   const current = new Set(resourcesForView(state.view));
   for (const key of ACCOUNT_RESOURCES) {
-    if (!current.has(key)) resourceStates[key].loaded = false;
+    if (!current.has(key)) loadResource.invalidate(key);
   }
   window.dispatchEvent(new CustomEvent("aha:accounts-changed"));
 }
@@ -4628,8 +4628,8 @@ function openEditModelDialog(id: string): void {
   syncModelEditWireOptions(model.wire_api);
   if (effortInput) {
     const effort = model.default_reasoning_effort || "";
-    // A model that declares its tiers (e.g. ultra, persistent) offers those too.
-    const efforts = cleanEffortLevels([...MODEL_EDIT_EFFORTS, ...cleanEffortLevels(model.capabilities?.reasoning_efforts), effort]);
+    // A model that declares its tiers offers exactly those (plus a stored one).
+    const efforts = modelEditEffortOptions(MODEL_EDIT_EFFORTS, model.capabilities?.reasoning_efforts, effort);
     effortInput.replaceChildren(new Option(tr("继承默认"), ""), ...efforts.map(value => new Option(value, value)));
     effortInput.value = effort;
   }
@@ -6051,10 +6051,17 @@ function syncSkillsFoldCount(scope: string, id: string): void {
   if (badge) badge.textContent = selected ? `已选 ${selected}` : "未选择";
 }
 
+// A model without Fast disables the switch, so the form submits no Fast even
+// though the checkbox keeps its state for a model that has it.
+function fastModeSubmitted(root: HTMLElement, prefix: string): boolean {
+  const input = root.querySelector<HTMLInputElement>(`#${prefix}-fast-mode-row input[name="fast_mode"]`);
+  return Boolean(input?.checked && !input.disabled);
+}
+
 function syncFastFoldCount(scope: string, prefix: string): void {
   const root = document.querySelector<HTMLElement>(`#${scope}`);
   if (!root) return;
-  const checked = root.querySelector<HTMLInputElement>(`#${prefix}-fast-mode-row input[name="fast_mode"]`)?.checked;
+  const checked = fastModeSubmitted(root, prefix);
   const badge = root.querySelector<HTMLElement>(`#${prefix}-fast-fold [data-fold-count]`);
   if (badge) badge.textContent = checked ? "开" : "关";
 }
@@ -6066,7 +6073,7 @@ function syncAdvancedSummary(scope: string, prefix: string): void {
   if (!root) return;
   const skills = root.querySelectorAll<HTMLInputElement>(`#${prefix}-skills-fold input[name="skill_ids"]:checked`).length;
   const mcp = root.querySelectorAll<HTMLInputElement>(`#${prefix}-mcp-fold input[name="mcp_server_ids"]:checked`).length;
-  const fast = Boolean(root.querySelector<HTMLInputElement>(`#${prefix}-fast-mode-row input[name="fast_mode"]`)?.checked);
+  const fast = fastModeSubmitted(root, prefix);
   const backend = root.querySelector<HTMLSelectElement>(`#${prefix}-backend`)?.value || "";
   const summary = root.querySelector<HTMLElement>(`#${prefix}-advanced-summary`);
   if (!summary) return;
@@ -8561,6 +8568,9 @@ function bindCommon(): void {
     if (target instanceof HTMLInputElement && target.type === "checkbox") {
       if (target.name === "skill_ids") taskSkillsDirty = true;
       syncTaskFormFoldCounts();
+    } else if (target instanceof HTMLSelectElement) {
+      // A model change can disable Fast; keep the summary on what is submitted.
+      syncTaskFormFoldCounts();
     }
   });
   document.querySelector("#task-workspace")?.addEventListener("change", () => {
@@ -8660,7 +8670,7 @@ function bindCommon(): void {
   // Collapsed summaries report what is selected inside them.
   document.querySelector<HTMLElement>("#agent-config-dialog")?.addEventListener("change", event => {
     const target = event.target;
-    if (target instanceof HTMLInputElement && target.type === "checkbox") syncAgentFoldCounts();
+    if ((target instanceof HTMLInputElement && target.type === "checkbox") || target instanceof HTMLSelectElement) syncAgentFoldCounts();
   });
   bindForm("#agent-config-form", async form => {
     if (!state.selectedTask) return;

@@ -241,3 +241,202 @@ func TestPetMCPSchemasDoNotEnumerateReasoningEfforts(t *testing.T) {
 		}
 	}
 }
+
+// setClaudeEfforts publishes one Claude Official model with the given tiers in
+// the Workspace probe, the same source the picker reads.
+func setClaudeEfforts(t *testing.T, fixture *petTaskFixture, workspaceID, wireModel string, efforts []string) domain.Model {
+	t.Helper()
+	workspace, err := fixture.database.Workspace(fixture.ctx, workspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace.Capabilities = map[string]any{"claude": map[string]any{
+		"status": "ready", "auth_status": "logged_in",
+		"models": []domain.ClaudeModelOption{{
+			WireModel: wireModel, DisplayName: "Claude " + wireModel, SupportsEffort: true, SupportedEffortLevels: efforts,
+		}},
+	}}
+	workspace.UpdatedAt = fixture.service.now().UTC()
+	if err := fixture.database.UpdateWorkspaceDetection(fixture.ctx, workspace); err != nil {
+		t.Fatal(err)
+	}
+	now := fixture.service.now().UTC()
+	model := domain.Model{
+		ID: domain.ClaudeNativeModelID(wireModel), DisplayName: "Claude " + wireModel,
+		ProviderID: domain.OfficialClaudeProviderID, Source: domain.ModelSourceClaudeNative,
+		Backend: "claude", WireModel: wireModel, WireAPI: "anthropic_messages",
+		DefaultEnvGroupID: domain.ClaudeNativeEnvGroupID, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := fixture.database.UpsertModel(fixture.ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	return model
+}
+
+// M4: Claude Official declares its tiers through the Workspace probe; pet
+// create, review and the pet model catalog all read that list.
+func TestPetToolsUseClaudeOfficialDeclaredEfforts(t *testing.T) {
+	fixture, project, workspace := petReviewFixture(t)
+	opus := setClaudeEfforts(t, fixture, workspace.ID, "opus", []string{"low", "high"})
+	create := func(effort string) (domain.Task, error) {
+		return fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+			ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "claude " + effort,
+			Request: "Claude 官方档位", ModelID: opus.ID, ReasoningEffort: effort, Start: boolPointer(false),
+		})
+	}
+	if _, err := create("persistent"); err == nil || !strings.Contains(err.Error(), "不支持") {
+		t.Fatalf("Claude tier missing from the probe accepted: %v", err)
+	}
+	if _, err := create("high"); err != nil {
+		t.Fatalf("declared Claude tier rejected: %v", err)
+	}
+	source, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "待评审", Request: "改动代码", Start: boolPointer(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.PetRequestCodeReview(fixture.ctx, PetRequestCodeReviewInput{
+		TaskID: source.ID, ReviewModelID: opus.ID, ReasoningEffort: "persistent",
+	}); err == nil || !strings.Contains(err.Error(), "不支持") {
+		t.Fatalf("review accepted a tier the Claude model does not declare: %v", err)
+	}
+	if _, err := fixture.service.PetRequestCodeReview(fixture.ctx, PetRequestCodeReviewInput{
+		TaskID: source.ID, ReviewModelID: opus.ID, ReasoningEffort: "low",
+	}); err == nil || !strings.Contains(err.Error(), "high") {
+		t.Fatalf("review accepted a low Claude tier: %v", err)
+	}
+
+	// The pet model catalog reports the same list from the pet's Workspace.
+	view, err := fixture.service.OwnerAssistant(fixture.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setClaudeEfforts(t, fixture, view.Assistant.PetWorkspaceID, "opus", []string{"low", "high", "max"})
+	catalog, err := fixture.service.PetModelCatalog(fixture.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, model := range catalog.Models {
+		if model.ID == opus.ID {
+			found = true
+			if !reflect.DeepEqual(model.ReasoningEfforts, []string{"low", "high", "max"}) {
+				t.Fatalf("pet catalog Claude tiers = %#v", model.ReasoningEfforts)
+			}
+		}
+	}
+	if !found || view.Assistant.PetWorkspaceID == "" {
+		t.Fatalf("pet catalog has no Claude entry (pet workspace %q): %#v", view.Assistant.PetWorkspaceID, catalog.Models)
+	}
+}
+
+// S1: an omitted tier follows the model's list instead of a fixed high.
+func TestPetToolsDefaultEffortFollowsDeclaredTiers(t *testing.T) {
+	fixture, project, workspace := petReviewFixture(t)
+	xhighOnly := upsertEffortModel(t, fixture, "model-xhigh-only", []string{"medium", "xhigh", "max"})
+	lowOnly := upsertEffortModel(t, fixture, "model-low-only", []string{"minimal", "low", "medium"})
+	effortOf := func(task domain.Task) string {
+		agents, err := fixture.service.TaskAgents(fixture.ctx, task.ID)
+		if err != nil || len(agents) == 0 {
+			t.Fatalf("agents=%#v err=%v", agents, err)
+		}
+		return agents[0].ReasoningEffort
+	}
+	for _, tc := range []struct{ model, want string }{
+		{xhighOnly.ID, "xhigh"}, {lowOnly.ID, "medium"}, {fixture.model.ID, "high"},
+	} {
+		task, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+			ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "默认档位 " + tc.model,
+			Request: "省略推理强度", ModelID: tc.model, Start: boolPointer(false),
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.model, err)
+		}
+		if got := effortOf(task); got != tc.want {
+			t.Fatalf("%s default effort = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+	source, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "待评审", Request: "改动代码", Start: boolPointer(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := fixture.service.PetRequestCodeReview(fixture.ctx, PetRequestCodeReviewInput{TaskID: source.ID, ReviewModelID: xhighOnly.ID})
+	if err != nil {
+		t.Fatalf("review without high in the list failed: %v", err)
+	}
+	if got := effortOf(domain.Task{ID: review.ID}); got != "xhigh" {
+		t.Fatalf("review default effort = %q, want xhigh", got)
+	}
+	if _, err := fixture.service.PetRequestCodeReview(fixture.ctx, PetRequestCodeReviewInput{TaskID: source.ID, ReviewModelID: lowOnly.ID}); err == nil || !strings.Contains(err.Error(), "不低于 high") {
+		t.Fatalf("review picked a tier below high: %v", err)
+	}
+}
+
+func TestDefaultReasoningEffort(t *testing.T) {
+	for _, tc := range []struct {
+		declared []string
+		review   bool
+		want     string
+		ok       bool
+	}{
+		{nil, true, "high", true},
+		{[]string{"low", "high", "max"}, true, "high", true},
+		{[]string{"low", "max", "xhigh"}, true, "xhigh", true},
+		{[]string{"low", "medium"}, true, "", false},
+		{[]string{"low", "medium"}, false, "medium", true},
+		{[]string{"turbo"}, false, "turbo", true},
+	} {
+		got, ok := defaultReasoningEffort(tc.declared, tc.review)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("defaultReasoningEffort(%v, %v) = %q, %v; want %q, %v", tc.declared, tc.review, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// M6: the official runtime model records whether the catalog offers Fast so
+// execution can drop a stored Fast choice for a model without it.
+func TestOfficialCodexRuntimeModelRecordsFastSupport(t *testing.T) {
+	fixture, project, workspace := petReviewFixture(t)
+	now := fixture.service.now().UTC()
+	account := domain.CodexAccount{
+		ID: "account-fast", Label: "Fast", Status: "ready", CredentialConfigured: true,
+		AvailableModels: []domain.CodexModelOption{
+			{WireModel: "gpt-fast", DisplayName: "Fast", ServiceTiers: []domain.CodexServiceTier{{ID: "priority", Name: "Fast"}}},
+			{WireModel: "gpt-slow", DisplayName: "Slow", ServiceTiers: []domain.CodexServiceTier{}},
+			{WireModel: "gpt-unknown", DisplayName: "Unknown"},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := fixture.database.UpsertCodexAccount(fixture.ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		wire        string
+		want, known bool
+	}{{"gpt-fast", true, true}, {"gpt-slow", false, true}, {"gpt-unknown", false, false}} {
+		modelID := domain.OfficialCodexModelID(account.ID, tc.wire)
+		if err := fixture.database.UpsertModel(fixture.ctx, domain.Model{
+			ID: modelID, DisplayName: tc.wire, ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
+			CodexAccountID: account.ID, Backend: "codex", WireModel: tc.wire, WireAPI: "responses", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+			ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "fast " + tc.wire, Request: "Fast 档位",
+			ModelID: modelID, Start: boolPointer(false),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		model, err := fixture.database.Model(fixture.ctx, modelID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, known := model.Capabilities["supports_fast_mode"].(bool)
+		if known != tc.known || value != tc.want {
+			t.Fatalf("%s supports_fast_mode = %v (known %v), want %v (known %v)", tc.wire, value, known, tc.want, tc.known)
+		}
+	}
+}

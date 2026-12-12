@@ -458,13 +458,19 @@ func (s *Service) resolveOfficialCodexSelection(
 	if contextWindow == 0 {
 		contextWindow = option.ContextWindow
 	}
+	capabilities := map[string]any{"reasoning_efforts": option.ReasoningEfforts}
+	// Recorded only when the catalog lists service tiers, so execution can drop
+	// a stored Fast choice for a model that has no Fast tier.
+	if fast, known := domain.CodexFastSupport(option); known {
+		capabilities["supports_fast_mode"] = fast
+	}
 	model := domain.Model{
 		ID: modelID, DisplayName: option.DisplayName,
 		ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
 		CodexAccountID: accountID,
 		Backend:        "codex", WireModel: option.WireModel, WireAPI: "responses",
 		ContextWindow: contextWindow, DefaultEffort: option.DefaultEffort,
-		Capabilities:      map[string]any{"reasoning_efforts": option.ReasoningEfforts},
+		Capabilities:      capabilities,
 		DefaultEnvGroupID: envGroup.ID, CreatedAt: now, UpdatedAt: now,
 	}
 	if model.DisplayName == "" {

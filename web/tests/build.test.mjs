@@ -4159,7 +4159,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // model (runtime_picker, task_agents), forces account reloads after a refresh
   // and keeps the newest pet catalog load (ui_helpers, main, assistant): the
   // same build measures 302,273 on ad19241 and 303,408 after. Ceil to the next
-  // 256-byte boundary.
+  // 256-byte boundary. The task-1094 review fixes (cache epochs, Fast sent
+  // only when submittable, newest pet settings open wins) measure 303,615
+  // after trimming. The budget stays.
   const FIRST_SCREEN_GZIP_BUDGET = 303616;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

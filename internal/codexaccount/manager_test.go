@@ -314,7 +314,7 @@ func TestImportedExpiredCodexAccountRefreshesAfter401(t *testing.T) {
 					"context_window": 272000, "max_context_window": 872000,
 					"default_reasoning_level":    "low",
 					"supported_reasoning_levels": []map[string]string{{"effort": "low"}, {"effort": "high"}},
-					"service_tiers": []map[string]string{{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}},
+					"service_tiers":              []map[string]string{{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}},
 				},
 			}})
 		case "/oauth/token":

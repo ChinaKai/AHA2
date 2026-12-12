@@ -626,9 +626,24 @@ type CodexServiceTier struct {
 // CodexFastServiceTier is the tier AHA's Fast switch requests.
 const CodexFastServiceTier = "priority"
 
-// CodexServiceTiersFromCatalog turns a catalog's service_tiers and deprecated
-// additional_speed_tiers into the stored list. Both absent yields nil so the
-// result stays "unknown"; a present but empty list yields an empty slice.
+// CodexFastSupport reports whether a catalog entry offers Fast and whether the
+// catalog said so at all (nil service tiers: unknown).
+func CodexFastSupport(option CodexModelOption) (supported, known bool) {
+	if option.ServiceTiers == nil {
+		return false, false
+	}
+	for _, tier := range option.ServiceTiers {
+		if tier.ID == CodexFastServiceTier {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// CodexServiceTiersFromCatalog turns a catalog's service_tiers (or, only when
+// that field is absent, the deprecated additional_speed_tiers) into the stored
+// list. Both absent yields nil so the result stays "unknown"; a present but
+// empty list yields an empty slice.
 func CodexServiceTiersFromCatalog(serviceTiers *[]CodexServiceTier, speedTiers *[]string) []CodexServiceTier {
 	if serviceTiers == nil && speedTiers == nil {
 		return nil
@@ -645,7 +660,9 @@ func CodexServiceTiersFromCatalog(serviceTiers *[]CodexServiceTier, speedTiers *
 			result = append(result, CodexServiceTier{ID: id, Name: strings.TrimSpace(tier.Name), Description: strings.TrimSpace(tier.Description)})
 		}
 	}
-	if speedTiers != nil {
+	// The deprecated field only counts when the catalog has no service_tiers at
+	// all: an explicit (even empty) service_tiers is authoritative.
+	if serviceTiers == nil && speedTiers != nil {
 		for _, tier := range *speedTiers {
 			// The deprecated field names the tier "fast"; it is requested as priority.
 			if strings.EqualFold(strings.TrimSpace(tier), "fast") && !seen[CodexFastServiceTier] {
