@@ -265,38 +265,13 @@ func lendNativeClaudeCredential(ctx context.Context, request app.ExecutionReques
 	return environment
 }
 
+// claudeExecutionRuntime returns the environment overrides and --model a
+// Claude run starts with. app.ResolveClaudeRun decides both, including the
+// "[1m]" marker a gateway model declared at 1M or more receives; the marker
+// goes on this run's copy only, never onto the stored model or env group.
 func claudeExecutionRuntime(request app.ExecutionRequest) (map[string]string, string) {
-	environment := make(map[string]string, len(request.Environment)+1)
-	for key, value := range request.Environment {
-		environment[key] = value
-	}
-	// One spelling per variable: the runner merges overrides case-insensitively
-	// in map order, so a second spelling would let the child read either value.
-	app.NormalizeClaudeEnvironment(environment)
-	model := request.Model.WireModel
-	if request.Snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
-		// The native source must use Claude Code's own logged-in account,
-		// even when AHA itself was launched with ANTHROPIC_* variables set.
-		environment["ANTHROPIC_API_KEY"] = ""
-		environment["ANTHROPIC_AUTH_TOKEN"] = ""
-		environment["ANTHROPIC_BASE_URL"] = ""
-		environment["ANTHROPIC_MODEL"] = ""
-		if model == "default" {
-			model = ""
-		}
-	}
-	// Through a gateway Claude Code budgets an unmarked model at its 200K
-	// fallback, so a model declared at 1M or more gets the "[1m]" marker here.
-	// The marker is a CLI convention: it goes on this run's argument and
-	// environment copy only, never onto the stored wire model or env group, so
-	// health checks keep sending the gateway's real id.
-	gateway := app.ClaudeRunsThroughGateway(request.Snapshot, request.Model, request.Workspace, environment)
-	named, hasNamed := environment["ANTHROPIC_MODEL"]
-	model, named = app.ClaudeRunModels(model, named, request.Model.ContextWindow, gateway)
-	if hasNamed {
-		environment["ANTHROPIC_MODEL"] = named
-	}
-	return environment, model
+	run := app.ResolveClaudeRun(request.Snapshot, request.Model, request.Workspace, request.Environment)
+	return run.Environment, run.Model
 }
 
 func taskWorkDir(request app.ExecutionRequest) string {

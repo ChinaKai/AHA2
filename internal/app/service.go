@@ -2035,6 +2035,16 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			return
 		}
 	}
+	if snapshot.Backend == "claude" && turn.ContextWindow <= 0 {
+		// A Claude model with no declared window still runs at a definite one:
+		// the gateway fallback, or 1M when its name carries the "[1m]" marker.
+		// Record the window this run is launched with, resolved exactly as
+		// execution resolves it, so the Turn keeps describing its own run after
+		// the model is renamed or edited. The value is for display only:
+		// execution reads the model's ContextWindow, never the Turn's.
+		resolved, _ := model.Capabilities["resolved_model"].(string)
+		turn.ContextWindow = ClaudeRunContextWindow(ResolveClaudeRun(snapshot, model, workspace, environment), model.WireModel, resolved)
+	}
 	turn.SessionReadyAt = s.now().UTC()
 	if err := s.store.UpdateTurn(ctx, turn, turn.Status); err != nil {
 		s.failTurn(ctx, &turn, task, err)

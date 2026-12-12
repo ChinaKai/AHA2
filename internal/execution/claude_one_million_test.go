@@ -264,3 +264,24 @@ func TestClaudeGatewayRunWithDuplicateSpellingsAlwaysPassesMarker(t *testing.T) 
 		}
 	}
 }
+
+// R2-M3 end to end: neither the wire model nor the env group names a model, so
+// a local run inherits AHA's own ANTHROPIC_MODEL. For a 1M gateway model the
+// child must read the marked name, not the bare inherited one.
+func TestClaudeGatewayRunMarksInheritedModelForChild(t *testing.T) {
+	t.Setenv("ANTHROPIC_MODEL", "glm-5.4")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	request := gatewayClaudeRequest("", "", 1_000_000)
+	modelArg, envModel := runRecordedClaude(t, request)
+	if modelArg != "" {
+		t.Fatalf("--model = %q, want none", modelArg)
+	}
+	if envModel != "glm-5.4[1m]" {
+		t.Fatalf("child read ANTHROPIC_MODEL=%q, want glm-5.4[1m]", envModel)
+	}
+	// Below 1M the child keeps reading the inherited name unchanged.
+	request = gatewayClaudeRequest("", "", 200_000)
+	if _, envModel := runRecordedClaude(t, request); envModel != "glm-5.4" {
+		t.Fatalf("child read ANTHROPIC_MODEL=%q, want the inherited glm-5.4", envModel)
+	}
+}

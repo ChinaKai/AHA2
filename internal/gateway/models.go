@@ -550,17 +550,34 @@ func probeEvidenceSnippet(detail string, code int) string {
 // When a non-streaming Responses request is rejected with 400, the same
 // endpoint is retried once with stream=true because some gateways only accept
 // this protocol in streaming mode.
+//
+// On the Anthropic Messages protocol a trailing "[1m]" is ambiguous: it is
+// Claude Code's CLI marker on older stored models, but an upstream (for DSH,
+// say) may really serve an id ending in it. The id is therefore probed as given
+// first, and only when the gateway does not accept it is the bare id tried once
+// more. An id that is nothing but markers is refused without a request.
+// Responses and Chat Completions always keep the id as given.
 func probeWireAPI(ctx context.Context, client *http.Client, base, apiKey, authStyle, modelID, wireAPI string) (string, int, string) {
-	if wireAPI == "anthropic_messages" {
-		// The "[1m]" marker is Claude Code's CLI convention, not part of the id
-		// the gateway serves, so a marked name is probed without it on the
-		// Claude protocol. Responses and Chat Completions keep the id as given:
-		// an upstream id there may really end in "[1m]".
-		modelID = domain.StripClaudeOneMillionMarker(modelID)
-		if modelID == "" {
-			return "rejected", 0, "model id is empty after removing Claude Code's [1m] marker"
-		}
+	if wireAPI != "anthropic_messages" {
+		return probeWireAPIModel(ctx, client, base, apiKey, authStyle, modelID, wireAPI)
 	}
+	bare := domain.StripClaudeOneMillionMarker(modelID)
+	if bare == "" {
+		return "rejected", 0, "model id is empty after removing Claude Code's [1m] marker"
+	}
+	status, code, detail := probeWireAPIModel(ctx, client, base, apiKey, authStyle, modelID, wireAPI)
+	if bare == strings.TrimSpace(modelID) || (status != "unsupported" && status != "rejected") || ctx.Err() != nil {
+		return status, code, detail
+	}
+	retryStatus, retryCode, retryDetail := probeWireAPIModel(ctx, client, base, apiKey, authStyle, bare, wireAPI)
+	if statusRank(retryStatus) > statusRank(status) {
+		return retryStatus, retryCode, retryDetail
+	}
+	return status, code, detail
+}
+
+// probeWireAPIModel is one probe of a protocol for exactly this model id.
+func probeWireAPIModel(ctx context.Context, client *http.Client, base, apiKey, authStyle, modelID, wireAPI string) (string, int, string) {
 	rel := ""
 	switch wireAPI {
 	case "responses":

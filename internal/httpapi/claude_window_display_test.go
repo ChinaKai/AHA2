@@ -180,6 +180,13 @@ func (f windowFixture) readContext(t *testing.T) windowPayload {
 
 func (f windowFixture) startNextTurn(t *testing.T) {
 	t.Helper()
+	f.startNextTurnWithWindow(t, 0)
+}
+
+// startNextTurnWithWindow starts the next Turn with the window its run was
+// launched with, as execution records it.
+func (f windowFixture) startNextTurnWithWindow(t *testing.T, window int64) {
+	t.Helper()
 	ctx := context.Background()
 	// Round 1 has to close first: a Task accepts one running round at a time.
 	first, err := f.database.LatestRound(ctx, f.task.ID)
@@ -199,6 +206,7 @@ func (f windowFixture) startNextTurn(t *testing.T) {
 	running := domain.Turn{
 		ID: "turn-window-2", TaskID: f.task.ID, AgentID: "main", Sequence: 2, Status: domain.TurnRunning,
 		InputMessageID: message.ID, RuntimeConfigSnapshotID: f.task.RuntimeConfigSnapshotID,
+		ContextWindow: window,
 	}
 	if _, _, err := f.database.CreateMessageRoundAndTurn(ctx, message, round, running); err != nil {
 		t.Fatalf("create running turn: %v", err)
@@ -346,5 +354,37 @@ func TestContextPageGatewayDecisionMatchesExecution(t *testing.T) {
 	fixture = claudeWindowFixtureWith(t, windowOptions{wireModel: "claude-sonnet-5", envModel: "claude-sonnet-5", baseURL: "HTTPS://API.Anthropic.com/"})
 	if got := fixture.readContext(t).Context.ContextWindow; got != 1_000_000 {
 		t.Fatalf("official endpoint: context_window = %d, want the native 1000000", got)
+	}
+}
+
+// R2-M1: after the model is renamed to a marked name, the next Turn's run is
+// launched with that name and records 1M, which the page shows. An older Turn
+// that recorded nothing keeps the window its snapshot implies; the rename does
+// not rewrite it.
+func TestContextPageAfterModelRenameShowsEachTurnsOwnWindow(t *testing.T) {
+	fixture := claudeWindowFixtureWith(t, windowOptions{wireModel: "glm-old", envModel: "glm-old"})
+	ctx := context.Background()
+	model, err := fixture.database.Model(ctx, "model-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.WireModel = "glm-new[1m]"
+	if err := fixture.database.UpsertModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	group, err := fixture.database.EnvGroup(ctx, "env-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group.Environment["ANTHROPIC_MODEL"] = "glm-new[1m]"
+	if err := fixture.database.UpsertEnvGroup(ctx, group); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixture.readContext(t).Context.ContextWindow; got != 200_000 {
+		t.Fatalf("finished Turn: context_window = %d, want the 200000 it ran with", got)
+	}
+	fixture.startNextTurnWithWindow(t, 1_000_000)
+	if got := fixture.readContext(t).Context.ContextWindow; got != 1_000_000 {
+		t.Fatalf("Turn after the rename: context_window = %d, want 1000000", got)
 	}
 }

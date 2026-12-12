@@ -78,17 +78,23 @@ func ClaudeRunInheritsProcessEnv(workspace domain.Workspace) bool {
 	return workspace.Transport != "wsl" && workspace.Transport != "ssh" && workspace.Locality != "remote"
 }
 
-// ClaudeRunBaseURL is the ANTHROPIC_BASE_URL a Claude run reaches. A value the
-// run environment sets (even an empty one) overrides the inherited one; when it
-// sets none, a local run inherits AHA's own. Pass a normalised environment.
-func ClaudeRunBaseURL(environment map[string]string, workspace domain.Workspace) string {
-	if value, ok := environment["ANTHROPIC_BASE_URL"]; ok {
+// ClaudeRunVariable is the value of an ANTHROPIC_* variable a Claude run's
+// process sees. A value the run environment sets (even an empty one) overrides
+// the inherited one; when it sets none, a local run inherits AHA's own and a
+// remote run inherits nothing AHA can see. Pass a normalised environment.
+func ClaudeRunVariable(environment map[string]string, workspace domain.Workspace, name string) string {
+	if value, ok := environment[name]; ok {
 		return strings.TrimSpace(value)
 	}
 	if ClaudeRunInheritsProcessEnv(workspace) {
-		return strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+		return strings.TrimSpace(os.Getenv(name))
 	}
 	return ""
+}
+
+// ClaudeRunBaseURL is the ANTHROPIC_BASE_URL a Claude run reaches.
+func ClaudeRunBaseURL(environment map[string]string, workspace domain.Workspace) string {
+	return ClaudeRunVariable(environment, workspace, "ANTHROPIC_BASE_URL")
 }
 
 // ClaudeRunsThroughGateway reports whether a Claude run reaches a third-party
@@ -154,4 +160,62 @@ func ClaudeRunEffectiveModel(cliModel, envModel string) string {
 		return model
 	}
 	return strings.TrimSpace(envModel)
+}
+
+// ClaudeRun is how a Claude run is started: the environment overrides handed to
+// the process, the --model argument (empty for none), the ANTHROPIC_MODEL the
+// process ends up seeing, and whether it reaches a third-party gateway.
+type ClaudeRun struct {
+	Environment map[string]string
+	Model       string
+	EnvModel    string
+	Gateway     bool
+}
+
+// ResolveClaudeRun is the single place that decides how a Claude run starts.
+// Execution launches the CLI from it, the Turn records the window it implies,
+// and the context page uses it for Turns that recorded none, so the three can
+// never disagree. The input environment is not modified.
+//
+// The native source clears ANTHROPIC_* so the run uses Claude Code's own login
+// even when AHA was launched with those variables set. Any other run resolves
+// ANTHROPIC_MODEL the way its process will: the run environment first, then,
+// for a local run, AHA's inherited value. When a gateway model needs the "[1m]"
+// marker on that name, the marked value is written into the overrides so it
+// replaces the inherited one.
+func ResolveClaudeRun(snapshot domain.RuntimeConfigSnapshot, model domain.Model, workspace domain.Workspace, environment map[string]string) ClaudeRun {
+	run := ClaudeRun{Environment: make(map[string]string, len(environment)+1), Model: model.WireModel}
+	for key, value := range environment {
+		run.Environment[key] = value
+	}
+	// One spelling per variable: the runner merges overrides case-insensitively
+	// in map order, so a second spelling would let the child read either value.
+	NormalizeClaudeEnvironment(run.Environment)
+	if snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
+		for _, name := range claudeCanonicalEnvironment {
+			run.Environment[name] = ""
+		}
+		if run.Model == "default" {
+			run.Model = ""
+		}
+	}
+	run.Gateway = ClaudeRunsThroughGateway(snapshot, model, workspace, run.Environment)
+	named := ClaudeRunVariable(run.Environment, workspace, "ANTHROPIC_MODEL")
+	run.Model, run.EnvModel = ClaudeRunModels(run.Model, named, model.ContextWindow, run.Gateway)
+	if _, explicit := run.Environment["ANTHROPIC_MODEL"]; explicit || run.EnvModel != named {
+		run.Environment["ANTHROPIC_MODEL"] = run.EnvModel
+	}
+	return run
+}
+
+// ClaudeRunContextWindow is the window a resolved run is budgeted at, for a
+// model that declares none. storedWireModel names the model when the run passes
+// neither --model nor ANTHROPIC_MODEL (the native "default"), so the alias still
+// resolves; resolvedModel is the concrete id the CLI reported, when known.
+func ClaudeRunContextWindow(run ClaudeRun, storedWireModel, resolvedModel string) int64 {
+	name := ClaudeRunEffectiveModel(run.Model, run.EnvModel)
+	if name == "" {
+		name = strings.TrimSpace(storedWireModel)
+	}
+	return ClaudeContextWindow(name, resolvedModel, run.Gateway)
 }

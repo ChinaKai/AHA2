@@ -137,3 +137,82 @@ func TestClaudeRunModels(t *testing.T) {
 		t.Fatalf("--model must take precedence, got %q", got)
 	}
 }
+
+// R2-M3: on a local workspace the run inherits AHA's own ANTHROPIC_MODEL when
+// neither the wire model nor the env group names one. A 1M gateway model must
+// get the marker on that inherited name too, written as an override so the
+// child sees the marked value.
+func TestResolveClaudeRunMarksInheritedModel(t *testing.T) {
+	t.Setenv("ANTHROPIC_MODEL", "glm-5.4")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example")
+	local := domain.Workspace{Transport: "native", Locality: "local"}
+	snapshot := domain.RuntimeConfigSnapshot{Backend: "claude", EnvGroupID: "env-gateway"}
+	model := domain.Model{ProviderID: "provider-gateway", Source: domain.ModelSourceProvider, ContextWindow: 1_000_000}
+
+	run := ResolveClaudeRun(snapshot, model, local, map[string]string{})
+	if !run.Gateway || run.Model != "" || run.EnvModel != "glm-5.4[1m]" || run.Environment["ANTHROPIC_MODEL"] != "glm-5.4[1m]" {
+		t.Fatalf("run = %+v, want the inherited model marked as an override", run)
+	}
+	if got := ClaudeRunContextWindow(run, "", ""); got != 1_000_000 {
+		t.Fatalf("window = %d, want 1000000", got)
+	}
+
+	// Below 1M nothing is overridden: the child keeps reading the inherited name.
+	model.ContextWindow = 200_000
+	run = ResolveClaudeRun(snapshot, model, local, map[string]string{})
+	if _, set := run.Environment["ANTHROPIC_MODEL"]; set || run.EnvModel != "glm-5.4" {
+		t.Fatalf("run = %+v, want the inherited name untouched", run)
+	}
+	if got := ClaudeRunContextWindow(run, "", ""); got != 200_000 {
+		t.Fatalf("window = %d, want the 200000 gateway fallback", got)
+	}
+
+	// A marker typed into AHA's own environment is honoured as-is.
+	t.Setenv("ANTHROPIC_MODEL", "glm-5.4[1m]")
+	model.ContextWindow = 0
+	run = ResolveClaudeRun(snapshot, model, local, map[string]string{})
+	if run.EnvModel != "glm-5.4[1m]" || ClaudeRunContextWindow(run, "", "") != 1_000_000 {
+		t.Fatalf("run = %+v, want the inherited marker to give 1M", run)
+	}
+
+	// An explicit wire model or env group value wins over the inherited one.
+	model.WireModel, model.ContextWindow = "kimi-k3", 1_000_000
+	run = ResolveClaudeRun(snapshot, model, local, map[string]string{"ANTHROPIC_MODEL": "kimi-k3"})
+	if run.Model != "kimi-k3[1m]" || run.EnvModel != "kimi-k3[1m]" {
+		t.Fatalf("run = %+v, want the explicit names to win", run)
+	}
+
+	// A remote run inherits nothing AHA can see.
+	model.WireModel = ""
+	run = ResolveClaudeRun(snapshot, model, domain.Workspace{Transport: "ssh"}, map[string]string{"ANTHROPIC_BASE_URL": "https://gateway.example"})
+	if run.EnvModel != "" {
+		t.Fatalf("remote run = %+v, want no inherited model", run)
+	}
+}
+
+// The native source and managed accounts keep clearing ANTHROPIC_* and are
+// never marked, whatever AHA's own process carries.
+func TestResolveClaudeRunKeepsOfficialRunsClean(t *testing.T) {
+	t.Setenv("ANTHROPIC_MODEL", "glm-5.4")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example")
+	local := domain.Workspace{Transport: "native", Locality: "local"}
+	native := ResolveClaudeRun(domain.RuntimeConfigSnapshot{EnvGroupID: domain.ClaudeNativeEnvGroupID},
+		domain.Model{WireModel: "default", Source: domain.ModelSourceClaudeNative, ContextWindow: 1_000_000}, local,
+		map[string]string{"anthropic_model": "x", "ANTHROPIC_API_KEY": "k"})
+	if native.Gateway || native.Model != "" || native.EnvModel != "" {
+		t.Fatalf("native run = %+v", native)
+	}
+	for _, name := range claudeCanonicalEnvironment {
+		if value, ok := native.Environment[name]; !ok || value != "" {
+			t.Fatalf("native run must blank %s: %#v", name, native.Environment)
+		}
+	}
+	if len(native.Environment) != len(claudeCanonicalEnvironment) {
+		t.Fatalf("native run kept another spelling: %#v", native.Environment)
+	}
+	managed := ResolveClaudeRun(domain.RuntimeConfigSnapshot{EnvGroupID: "env", ClaudeAccountID: "acct"},
+		domain.Model{WireModel: "opus", ContextWindow: 1_000_000}, local, map[string]string{})
+	if managed.Gateway || managed.Model != "opus" {
+		t.Fatalf("managed run = %+v", managed)
+	}
+}

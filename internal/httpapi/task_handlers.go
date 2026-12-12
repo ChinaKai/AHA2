@@ -884,10 +884,10 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	// The recorded window is authoritative. Claude's official models record none,
-	// because the CLI reports none, so fall back to a known value for display
-	// only -- it is never written back to the turn, and therefore never reaches
-	// execution as a compaction threshold.
+	// The recorded window is authoritative. Claude Turns record the window
+	// their run was launched with (the CLI reports none); Turns from before
+	// that fall back to a value resolved for display only -- it is never
+	// written back, and a Turn's window never reaches execution.
 	//
 	// This resolves before the metrics because the percentage is computed against
 	// it: resolving afterwards left the page showing a window with no share of it
@@ -932,11 +932,10 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 // displayContextWindow resolves the context window a Claude turn actually ran
 // with, for display only.
 //
-// Claude's official models never record one: the CLI reports no window, and the
-// execution path turns a recorded window into CLAUDE_CODE_MAX_CONTEXT_TOKENS, so
-// writing a guess onto the model would silently change when Claude compacts.
-// Resolving it here keeps the guess out of the run and still lets the context
-// page show a percentage.
+// Execution turns a model's window into CLAUDE_CODE_MAX_CONTEXT_TOKENS, so a
+// guess must never be written onto the model: it would silently change when
+// Claude compacts. Resolving it here keeps the guess out of the run and still
+// lets the context page show a percentage.
 //
 // It answers "what the run used", not "what the model can do": a run routed
 // through a custom endpoint is budgeted at the fallback window unless the model
@@ -944,11 +943,12 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 // would show context the run cannot reach. A model with no known window returns
 // 0, which the page renders as "window unknown".
 //
-// Whether the run went through a gateway and which name Claude Code received
-// are decided by the same app helpers execution uses, so the two cannot
-// disagree. The window input is only what the Turn recorded at execution, never
-// the model's current ContextWindow: editing a model afterwards must not
-// rewrite how a finished Turn is shown.
+// Turns started since the run-time "[1m]" marker record their window at
+// execution, so this path only serves older Turns. It resolves them with the
+// same app.ResolveClaudeRun execution uses, from what the Turn's snapshot
+// froze: its wire model and the window the Turn recorded (none, here). The
+// model's current name and ContextWindow are deliberately not read: editing a
+// model afterwards must not rewrite how a finished Turn is shown.
 func (s *Server) displayContextWindow(ctx context.Context, turn domain.Turn, workspace domain.Workspace) int64 {
 	if turn.RuntimeConfigSnapshotID == "" {
 		return 0
@@ -958,41 +958,25 @@ func (s *Server) displayContextWindow(ctx context.Context, turn domain.Turn, wor
 		return 0
 	}
 	resolved := ""
-	// Only the model's identity (provider, source) is read here; its mutable
-	// ContextWindow is deliberately not.
-	var model domain.Model
+	model := domain.Model{ID: snapshot.ModelID, WireModel: snapshot.WireModel, ContextWindow: turn.ContextWindow}
 	if stored, modelErr := s.store.Model(ctx, snapshot.ModelID); modelErr == nil {
-		model = domain.Model{ID: stored.ID, ProviderID: stored.ProviderID, Source: stored.Source}
+		// Only the model's identity (provider, source) comes from the store.
+		model.ProviderID, model.Source = stored.ProviderID, stored.Source
 		if value, ok := stored.Capabilities["resolved_model"].(string); ok {
 			resolved = value
 		}
 	}
-	environment := s.claudeRunEnvironment(ctx, snapshot, workspace)
-	gateway := app.ClaudeRunsThroughGateway(snapshot, model, workspace, environment)
-	cliModel, envModel := app.ClaudeRunModels(snapshot.WireModel, environment["ANTHROPIC_MODEL"], turn.ContextWindow, gateway)
-	return app.ClaudeContextWindow(app.ClaudeRunEffectiveModel(cliModel, envModel), resolved, gateway)
+	run := app.ResolveClaudeRun(snapshot, model, workspace, s.claudeRunEnvironment(ctx, snapshot))
+	return app.ClaudeRunContextWindow(run, snapshot.WireModel, resolved)
 }
 
-// claudeRunEnvironment resolves the environment a Claude run is given, mirroring
-// execution: the env group's values with its secrets, normalised to one
-// spelling per ANTHROPIC_* variable exactly as execution does. What the run
-// inherits from AHA's own process is resolved by app.ClaudeRunBaseURL, the same
-// call execution makes.
-//
-// The native source contributes a deliberate blank rather than an absence.
-// Execution clears ANTHROPIC_* for this source so the run always reaches
-// Anthropic on the operator's own login; reporting the variable the AHA process
-// happens to carry would instead mark an Official run as gateway-routed and
-// budget its window at the 200K fallback.
-func (s *Server) claudeRunEnvironment(ctx context.Context, snapshot domain.RuntimeConfigSnapshot, item domain.Workspace) map[string]string {
+// claudeRunEnvironment returns the env group values (secrets included) a Claude
+// run starts from, as execution receives them. app.ResolveClaudeRun applies the
+// rest exactly as execution does: one spelling per ANTHROPIC_* variable, the
+// native source's blanks, and what a local run inherits from AHA's process.
+func (s *Server) claudeRunEnvironment(ctx context.Context, snapshot domain.RuntimeConfigSnapshot) map[string]string {
 	environment := map[string]string{}
-	if snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
-		for _, name := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"} {
-			environment[name] = ""
-		}
-		return environment
-	}
-	if snapshot.EnvGroupID == "" {
+	if snapshot.EnvGroupID == "" || snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
 		return environment
 	}
 	group, err := s.store.EnvGroup(ctx, snapshot.EnvGroupID)
@@ -1010,7 +994,6 @@ func (s *Server) claudeRunEnvironment(ctx context.Context, snapshot domain.Runti
 			environment[name] = value
 		}
 	}
-	app.NormalizeClaudeEnvironment(environment)
 	return environment
 }
 
