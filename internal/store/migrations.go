@@ -4479,6 +4479,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateGeneralSettingsScales(ctx); err != nil {
 		return fmt.Errorf("apply schema v191 general settings scales: %w", err)
 	}
+	if err := s.migrateRemoteStreamPlaceholders(ctx); err != nil {
+		return fmt.Errorf("apply schema v192 remote stream placeholders: %w", err)
+	}
 	return nil
 }
 

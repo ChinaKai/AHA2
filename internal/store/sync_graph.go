@@ -319,9 +319,9 @@ func (s *Store) UpsertSyncedWorkspaceFromSource(ctx context.Context, item domain
 }
 
 // remoteStreamPlaceholder matches a mirrored backend_stream placeholder. Since
-// task-1098 senders never export them, but a device that synced before the
-// upgrade can still hold some; readers hide them and a new conversation row
-// for the same Task removes them.
+// task-1098 senders never export them and receivers ignore them; a device that
+// synced before the upgrade loses its leftovers once in schema v192, and
+// readers still hide any as a defence.
 const remoteStreamPlaceholder = `object_type='conversation' AND COALESCE(json_extract(payload_json,'$.route_kind'),'')='backend_stream'`
 
 func (s *Store) UpsertRemoteTaskObject(ctx context.Context, item RemoteTaskObject) error {
@@ -335,10 +335,6 @@ func (s *Store) UpsertRemoteTaskObject(ctx context.Context, item RemoteTaskObjec
 	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_remote_task_objects(owner_device_id,object_type,object_id,task_id,project_id,payload_json,created_at,updated_at)
 		SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM sync_tombstones WHERE object_type='task' AND object_id=?)
 		ON CONFLICT(owner_device_id,object_type,object_id) DO UPDATE SET task_id=excluded.task_id,project_id=excluded.project_id,payload_json=excluded.payload_json,updated_at=excluded.updated_at`, item.OwnerDeviceID, item.ObjectType, item.ObjectID, item.TaskID, item.ProjectID, string(item.Payload), timeString(item.CreatedAt), timeString(item.UpdatedAt), wireTaskID)
-	if err != nil || item.ObjectType != "conversation" {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM sync_remote_task_objects WHERE owner_device_id=? AND task_id=? AND `+remoteStreamPlaceholder, item.OwnerDeviceID, item.TaskID)
 	return err
 }
 
@@ -666,4 +662,26 @@ func (s *Store) SyncConversationSummaries(ctx context.Context, ids []string) (ma
 		rows.Close()
 	}
 	return result, nil
+}
+
+// migrateRemoteStreamPlaceholders removes backend_stream placeholders mirrored
+// before task-1098 (schema v192). It scans the mirror once; afterwards the
+// receive guard keeps new ones out, so mirror writes need no cleanup.
+func (s *Store) migrateRemoteStreamPlaceholders(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=192)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_remote_task_objects WHERE `+remoteStreamPlaceholder); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(192,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

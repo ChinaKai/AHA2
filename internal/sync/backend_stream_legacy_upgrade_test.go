@@ -23,6 +23,22 @@ type legacyStreamDevice struct {
 	dbPath string
 }
 
+// reopen closes the device database and opens it again, as an upgraded build
+// starting on the same file.
+func (d *legacyStreamDevice) reopen(t *testing.T) {
+	t.Helper()
+	if err := d.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(context.Background(), d.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	d.store = database
+	d.runner.Store = database
+}
+
 type legacyStreamFixture struct {
 	center      *centersync.Store
 	source      legacyStreamDevice
@@ -123,8 +139,9 @@ func rawDB(t *testing.T, path string) *sql.DB {
 }
 
 // Upgrade path 1: a device that synced before task-1098 holds a mirrored
-// backend_stream placeholder. The updates page hides it at once, and the next
-// conversation row for the Task (the final reply) removes it from the mirror.
+// backend_stream placeholder. Readers hide it, opening the database with the
+// upgraded build removes it once (schema v192), and the final reply then
+// arrives without it ever showing on the updates page.
 func TestBackendStreamLegacyMirrorPlaceholderIsHiddenAndCleaned(t *testing.T) {
 	ctx := context.Background()
 	f := newLegacyStreamFixture(t)
@@ -135,7 +152,8 @@ func TestBackendStreamLegacyMirrorPlaceholderIsHiddenAndCleaned(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO sync_remote_task_objects(owner_device_id,object_type,object_id,task_id,project_id,payload_json,created_at,updated_at)
 		SELECT owner_device_id,object_type,owner_device_id||':legacy-placeholder',task_id,project_id,
 			json_set(payload_json,'$.id','legacy-placeholder','$.route_kind','backend_stream','$.summary','legacy draft'),created_at,updated_at
-		FROM sync_remote_task_objects WHERE object_type='conversation' LIMIT 1`); err != nil {
+		FROM sync_remote_task_objects WHERE object_type='conversation' LIMIT 1;
+		DELETE FROM schema_migrations WHERE version=192`); err != nil {
 		t.Fatal(err)
 	}
 	countPlaceholders := func() int {
@@ -182,6 +200,11 @@ func TestBackendStreamLegacyMirrorPlaceholderIsHiddenAndCleaned(t *testing.T) {
 		}
 	}
 
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.destination.reopen(t)
+	db = rawDB(t, f.destination.dbPath)
 	f.addDurable(t, "agent_message", "chat", "final answer", 2)
 	f.sync(t, "final reply")
 	if rows := updates("after final reply"); len(rows) != 1 || rows[0] != "agent_message_update:durable progress" {
