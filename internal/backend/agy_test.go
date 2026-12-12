@@ -728,17 +728,25 @@ func TestAgyACPRejectsStdioCredentialsBeforeStarting(t *testing.T) {
 // the Turn. A folder root re-resolves the root instead.
 func TestAgyWindowsInplaceWriteChecks(t *testing.T) {
 	const root = `C:\Windows Workspace`
+	digest := workspace.Result{Stdout: strings.Repeat("c", 64) + "\r\n"}
+	layout := workspace.Result{ExitCode: 3, Stderr: "config sets include.path\r\n"}
+	unreadable := workspace.Result{ExitCode: 1, Stderr: "Access to the path is denied.\r\n"}
+	gitChecks := []string{"root", "kind", "metadata", "admin", "metadata", "admin"}
 	for _, tc := range []struct {
-		name, kind, failure string
-		adminAfter          string
-		checks              []string
+		name, kind, failure     string
+		adminBefore, adminAfter workspace.Result
+		checks                  []string
 	}{
-		{"git", "git", "", "", []string{"root", "kind", "metadata", "admin", "metadata", "admin"}},
-		{"git config changed", "git", "Git config or hooks were modified", strings.Repeat("d", 64), []string{"root", "kind", "metadata", "admin", "metadata", "admin"}},
-		{"folder", "folder", "", "", []string{"root", "kind", "root", "root"}},
+		{"git", "git", "", digest, digest, gitChecks},
+		{"git config changed", "git", "Git config or hooks were modified", digest, workspace.Result{Stdout: strings.Repeat("d", 64) + "\r\n"}, gitChecks},
+		{"layout refused before the Turn", "git", "does not support this Git layout (config sets include.path)", layout, digest, gitChecks[:4]},
+		{"layout added during the Turn", "git", "Git config or hooks were modified (config sets include.path)", digest, layout, gitChecks},
+		{"unreadable after the Turn", "git", "could not re-check the Git config and hooks", digest, unreadable, gitChecks},
+		{"folder", "folder", "", digest, digest, []string{"root", "kind", "root", "root"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var checks []string
+			acpStarted := false
 			runner := &agyWindowsTestRunner{}
 			runner.run = func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
 				if command.Executable == "powershell.exe" {
@@ -763,13 +771,14 @@ func TestAgyWindowsInplaceWriteChecks(t *testing.T) {
 						if command.Env["AHA2_AGY_COMMON_DIR"] != root+`\.git` || command.Env["AHA2_AGY_GIT_DIR"] != root+`\.git` {
 							t.Errorf("unexpected admin paths: %#v", command.Env)
 						}
-						if len(checks) > 4 && tc.adminAfter != "" {
-							return workspace.Result{Stdout: tc.adminAfter + "\r\n"}, nil
+						if len(checks) > 4 {
+							return tc.adminAfter, nil
 						}
-						return workspace.Result{Stdout: strings.Repeat("c", 64) + "\r\n"}, nil
+						return tc.adminBefore, nil
 					}
 					return workspace.Result{}, errors.New("unexpected safety check")
 				}
+				acpStarted = true
 				if command.Dir != root {
 					t.Errorf("agy started in %q, want the Workspace root", command.Dir)
 				}
@@ -800,6 +809,9 @@ func TestAgyWindowsInplaceWriteChecks(t *testing.T) {
 			}, nil)
 			if !reflect.DeepEqual(checks, tc.checks) {
 				t.Fatalf("checks = %v, want %v", checks, tc.checks)
+			}
+			if refusedBeforeTurn := tc.adminBefore.ExitCode != 0; acpStarted == refusedBeforeTurn {
+				t.Fatalf("ACP started = %v; a layout refused before the Turn must not start agy", acpStarted)
 			}
 			if tc.failure != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.failure) {

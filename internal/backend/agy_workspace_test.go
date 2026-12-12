@@ -3,6 +3,7 @@ package backend
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -339,4 +340,140 @@ func snapshotGitAdmin(t *testing.T, gitDir string) func() {
 			t.Error(err)
 		}
 	}
+}
+
+// Layouts the fixed config/hooks digest cannot cover are refused before an
+// inplace write Turn starts: symbolic links among the managed paths, and local
+// config that loads other files or runs hooks from somewhere else. A default
+// layout passes, and a Turn that adds such a key is caught afterwards.
+func TestAgyInplaceWriteRefusesUncoverableGitLayouts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("agy workspace checks use Bash here; Windows has its own fixture")
+	}
+	for _, executable := range []string{"bash", "git"} {
+		if _, err := exec.LookPath(executable); err != nil {
+			t.Skipf("%s is unavailable", executable)
+		}
+	}
+	ctx := t.Context()
+	newRepo := func(t *testing.T) string {
+		t.Helper()
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(ctx, "git", "init", "-q", root).CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v: %s", err, out)
+		}
+		if err := os.MkdirAll(filepath.Join(root, ".git", "hooks"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	gitConfig := func(t *testing.T, root string, args ...string) {
+		t.Helper()
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", root, "config"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git config %v: %v: %s", args, err, out)
+		}
+	}
+	request := func(root string) Request {
+		return Request{Runner: workspace.LocalRunner{}, WorkDir: root, AgyWorkspaceRoot: root, AgyInplace: true}
+	}
+	outside := t.TempDir()
+	for name, prepare := range map[string]func(t *testing.T, root string){
+		"include.path": func(t *testing.T, root string) {
+			gitConfig(t, root, "include.path", filepath.Join(outside, "extra.gitconfig"))
+		},
+		"includeIf path": func(t *testing.T, root string) {
+			gitConfig(t, root, "includeIf.gitdir:"+root+"/.path", filepath.Join(outside, "extra.gitconfig"))
+		},
+		"custom core.hooksPath": func(t *testing.T, root string) {
+			gitConfig(t, root, "core.hooksPath", outside)
+		},
+		"home core.hooksPath": func(t *testing.T, root string) {
+			gitConfig(t, root, "core.hooksPath", "~/hooks")
+		},
+		"include in config.worktree": func(t *testing.T, root string) {
+			if err := os.WriteFile(filepath.Join(root, ".git", "config.worktree"), []byte("[include]\n\tpath = /tmp/x\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"config symlink": func(t *testing.T, root string) {
+			config := filepath.Join(root, ".git", "config")
+			moved := filepath.Join(outside, "config-"+filepath.Base(root))
+			if err := os.Rename(config, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(moved, config); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"config.worktree symlink": func(t *testing.T, root string) {
+			if err := os.Symlink(filepath.Join(outside, "missing"), filepath.Join(root, ".git", "config.worktree")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"hooks symlink": func(t *testing.T, root string) {
+			hooks := filepath.Join(root, ".git", "hooks")
+			if err := os.RemoveAll(hooks); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, hooks); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"symlink inside hooks": func(t *testing.T, root string) {
+			nested := filepath.Join(root, ".git", "hooks", "lib")
+			if err := os.MkdirAll(nested, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(outside, "hook"), filepath.Join(nested, "pre-commit")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := newRepo(t)
+			prepare(t, root)
+			_, err := prepareAgyWorkspaceCheck(ctx, request(root), false)
+			var layout *agyGitLayoutError
+			if !errors.As(err, &layout) || !strings.Contains(err.Error(), "does not support this Git layout") {
+				t.Fatalf("%s was not refused before the Turn: %v", name, err)
+			}
+		})
+	}
+
+	t.Run("default hooksPath passes and an added include is caught", func(t *testing.T) {
+		root := newRepo(t)
+		gitConfig(t, root, "core.hooksPath", ".git/hooks")
+		check, err := prepareAgyWorkspaceCheck(ctx, request(root), false)
+		if err != nil {
+			t.Fatalf("core.hooksPath at the default hooks directory was refused: %v", err)
+		}
+		gitConfig(t, root, "include.path", filepath.Join(outside, "extra.gitconfig"))
+		err = check.verify(ctx, request(root))
+		if err == nil || !strings.Contains(err.Error(), "Git config or hooks were modified") {
+			t.Fatalf("an include added during the Turn was not caught: %v", err)
+		}
+	})
+
+	t.Run("a failed read is not reported as a change", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads unreadable files")
+		}
+		root := newRepo(t)
+		check, err := prepareAgyWorkspaceCheck(ctx, request(root), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hooks := filepath.Join(root, ".git", "hooks")
+		if err := os.Chmod(hooks, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(hooks, 0700)
+		err = check.verify(ctx, request(root))
+		if err == nil || !strings.Contains(err.Error(), "could not re-check the Git config and hooks") {
+			t.Fatalf("an unreadable hooks directory was not reported as a failed read: %v", err)
+		}
+	})
 }

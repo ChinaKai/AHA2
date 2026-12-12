@@ -486,9 +486,11 @@ func (session *codexAppServerSession) handleNotification(message codexRPCMessage
 		if params.Turn.ID != "" && params.Turn.ID != session.turnID {
 			return nil
 		}
-		session.flushPending(true)
 		session.completed = true
 		if strings.EqualFold(params.Turn.Status, "failed") || strings.EqualFold(params.Turn.Status, "interrupted") {
+			// A failed or interrupted Turn has no answer. Keep its partial
+			// text visible as an update; a final event would not be stored.
+			session.flushPending(false)
 			message := codexTurnErrorText(params.Turn.Error, false)
 			if message == "" {
 				message = session.providerError
@@ -500,6 +502,7 @@ func (session *codexAppServerSession) handleNotification(message codexRPCMessage
 			}
 			return errors.New(message)
 		}
+		session.flushPending(true)
 		return nil
 	case "error":
 		message := codexErrorNotificationText(params, message.Params)

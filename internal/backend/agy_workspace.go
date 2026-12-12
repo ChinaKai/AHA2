@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"time"
@@ -33,11 +34,41 @@ repo_git() {
 if [ "$1" = admin ]; then
   # Inplace writes reach the main checkout's .git. Digest the files Git
   # executes or obeys (config and hooks) so a Turn that edits them fails.
+  # Exit 3 refuses a layout these fixed paths cannot cover: a symbolic link
+  # among them (its target could change unseen), or local config that loads
+  # other files (include.path, includeIf.*.path) or runs hooks from elsewhere
+  # (core.hooksPath). Exit 1 is a failed read.
+  common=$AHA2_AGY_COMMON_DIR
+  gitdir=$AHA2_AGY_GIT_DIR
+  refuse() { printf '%s\n' "$1" >&2; exit 3; }
+  for item in "$common/config" "$gitdir/config.worktree" "$common/hooks"; do
+    if [ -L "$item" ]; then refuse "${item##*/} is a symbolic link"; fi
+  done
+  if [ -d "$common/hooks" ]; then
+    found=$(find "$common/hooks" -mindepth 1 -type l -print -quit)
+    if [ -n "$found" ]; then refuse "hooks contain a symbolic link"; fi
+  fi
+  default_hooks=$(cd -P -- "$common" && pwd -P)/hooks
+  layout() {
+    [ -f "$1" ] || return 0
+    local status=0 record key value resolved
+    repo_git config --file "$1" --get-regexp '^(include|includeif\..*)\.path$|^core\.hookspath$' >/dev/null 2>&1 || status=$?
+    [ "$status" = 1 ] && return 0
+    [ "$status" = 0 ] || exit 1
+    while IFS= read -r -d '' record; do
+      key=${record%%$'\n'*}
+      value=${record#*$'\n'}
+      if [ "$key" != core.hookspath ]; then refuse "$2 sets $key"; fi
+      case $value in "~"*) refuse "$2 sets a custom core.hooksPath" ;; esac
+      resolved=$(cd -P -- "$value" 2>/dev/null && pwd -P) || refuse "$2 sets a custom core.hooksPath"
+      if [ "$resolved" != "$default_hooks" ]; then refuse "$2 sets a custom core.hooksPath"; fi
+    done < <(repo_git config --file "$1" --null --get-regexp '^(include|includeif\..*)\.path$|^core\.hookspath$')
+  }
+  layout "$common/config" config
+  layout "$gitdir/config.worktree" config.worktree
   entry() {
     printf '%s\0' "$1"
-    if [ -L "$2" ]; then
-      printf 'link\0'; readlink -- "$2"
-    elif [ -f "$2" ]; then
+    if [ -f "$2" ]; then
       if [ -x "$2" ]; then printf 'exec\0'; else printf 'file\0'; fi
       repo_git hash-object --no-filters -- "$2"
     elif [ -d "$2" ]; then
@@ -49,13 +80,13 @@ if [ "$1" = admin ]; then
     fi
   }
   {
-    entry common/config "$AHA2_AGY_COMMON_DIR/config"
-    entry gitdir/config.worktree "$AHA2_AGY_GIT_DIR/config.worktree"
-    entry common/hooks "$AHA2_AGY_COMMON_DIR/hooks"
-    if [ -d "$AHA2_AGY_COMMON_DIR/hooks" ] && [ ! -L "$AHA2_AGY_COMMON_DIR/hooks" ]; then
-      (cd -- "$AHA2_AGY_COMMON_DIR/hooks" && find . -mindepth 1 -print0 | LC_ALL=C sort -z) |
+    entry common/config "$common/config"
+    entry gitdir/config.worktree "$gitdir/config.worktree"
+    entry common/hooks "$common/hooks"
+    if [ -d "$common/hooks" ]; then
+      (cd -- "$common/hooks" && find . -mindepth 1 -print0 | LC_ALL=C sort -z) |
         while IFS= read -r -d '' hook; do
-          entry "common/hooks/${hook#./}" "$AHA2_AGY_COMMON_DIR/hooks/${hook#./}"
+          entry "common/hooks/${hook#./}" "$common/hooks/${hook#./}"
         done
     fi
   } | repo_git hash-object --stdin
@@ -170,8 +201,16 @@ func (check agyWorkspaceSnapshot) verify(ctx context.Context, request Request) e
 		return errors.New("agy workspace Git metadata changed during the Turn")
 	}
 	if check.admin != "" {
+		// The layout passed before the Turn, so a refusal now means the Turn
+		// changed it. A failed read is reported as such, not as a change.
 		admin, err := digestAgyGitAdmin(checkCtx, request.Runner, after)
-		if err != nil || admin != check.admin {
+		var layout *agyGitLayoutError
+		switch {
+		case errors.As(err, &layout):
+			return errors.New("agy workspace Git metadata changed during the Turn: Git config or hooks were modified (" + layout.reason + ")")
+		case err != nil:
+			return fmt.Errorf("agy could not re-check the Git config and hooks after the Turn: %w", err)
+		case admin != check.admin:
 			return errors.New("agy workspace Git metadata changed during the Turn: Git config or hooks were modified")
 		}
 	}
@@ -188,6 +227,15 @@ func (check agyWorkspaceSnapshot) verify(ctx context.Context, request Request) e
 	return nil
 }
 
+// agyGitLayoutError is a Git layout the inplace config/hooks digest cannot
+// cover (see the admin check), as opposed to a failed read.
+type agyGitLayoutError struct{ reason string }
+
+func (err *agyGitLayoutError) Error() string {
+	return "agy inplace workspace-write does not support this Git layout (" + err.reason +
+		"); remove Git include/includeIf, a custom core.hooksPath and symbolic links under .git config/hooks, or use a worktree Task"
+}
+
 func digestAgyGitAdmin(ctx context.Context, runner workspace.Runner, metadata workspace.GitCheckoutMetadata) (string, error) {
 	result, err := runAgyWorkspaceCheck(ctx, runner, metadata.Directory, "admin", map[string]string{
 		"AHA2_AGY_COMMON_DIR": metadata.CommonDir, "AHA2_AGY_GIT_DIR": metadata.GitDir,
@@ -195,13 +243,20 @@ func digestAgyGitAdmin(ctx context.Context, runner workspace.Runner, metadata wo
 	if ctx.Err() != nil {
 		return "", context.Cause(ctx)
 	}
+	if err == nil && result.ExitCode == 3 {
+		reason := strings.TrimSpace(strings.SplitN(strings.TrimSpace(result.Stderr), "\n", 2)[0])
+		if reason == "" || strings.ContainsAny(reason, "\x00\uFFFD") || len(reason) > 200 {
+			reason = "unsupported Git config or hooks"
+		}
+		return "", &agyGitLayoutError{reason: reason}
+	}
 	digest := strings.TrimSpace(result.Stdout)
 	if err == nil && result.ExitCode == 0 && (len(digest) == 40 || len(digest) == 64) {
 		if _, err := hex.DecodeString(digest); err == nil {
 			return digest, nil
 		}
 	}
-	return "", errors.New("agy could not record the Git config and hooks of the Workspace")
+	return "", errors.New("agy could not read the Git config and hooks of the Workspace")
 }
 
 func agyWorkspaceKind(ctx context.Context, runner workspace.Runner, root string) (string, error) {

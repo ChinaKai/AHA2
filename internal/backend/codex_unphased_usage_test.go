@@ -184,3 +184,140 @@ func TestCodexExecUnphasedReplySurvivesProviderNotice(t *testing.T) {
 		t.Fatalf("result = %#v messages = %#v", result, messages)
 	}
 }
+
+// A failed or interrupted Turn has no answer. Its partial unphased text must
+// stay visible as an update: a final event is not stored as one, so marking it
+// final would lose the text the owner already saw stream in.
+func TestCodexAppServerFailedTurnKeepsUnphasedTextAsUpdate(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{"failed", "interrupted"} {
+		t.Run(status, func(t *testing.T) {
+			session, events := newCodexNotificationSession("turn-1")
+			for _, step := range []struct{ method, params string }{
+				{"item/completed", `{"turnId":"turn-1","item":{"type":"agentMessage","id":"m1","text":"partial work"}}`},
+				{"thread/tokenUsage/updated", `{"turnId":"turn-1","tokenUsage":{"total":{"totalTokens":5}}}`},
+			} {
+				if err := handleCodexNotification(session, step.method, step.params); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := handleCodexNotification(session, "turn/completed", `{"turn":{"id":"turn-1","status":"`+status+`"}}`)
+			if err == nil {
+				t.Fatalf("%s turn returned no error", status)
+			}
+			messages := codexEventsOfType(*events, "agent_message")
+			if len(messages) != 1 || messages[0].Data["text"] != "partial work" ||
+				messages[0].Data["intermediate"] != true || messages[0].Data["final"] != false {
+				t.Fatalf("partial text classification = %#v", messages)
+			}
+			if session.reply != "" {
+				t.Fatalf("a %s Turn produced a reply: %q", status, session.reply)
+			}
+		})
+	}
+}
+
+type codexExecFailureRunner struct {
+	lines  []string
+	result workspace.Result
+	err    error
+}
+
+func (runner codexExecFailureRunner) Run(_ context.Context, _ workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	for _, line := range runner.lines {
+		onLine(line)
+	}
+	return runner.result, runner.err
+}
+
+// codex exec: turn.failed, a failed exit and a cancelled run all end without
+// an answer, so the pending unphased text is an update, never final.
+func TestCodexExecFailedTurnKeepsUnphasedTextAsUpdate(t *testing.T) {
+	t.Parallel()
+	started := `{"type":"thread.started","thread_id":"session-failed"}`
+	partial := `{"type":"item.completed","item":{"type":"agent_message","text":"partial work"}}`
+	failed := `{"type":"turn.failed","error":{"message":"upstream 500"}}`
+	for name, runner := range map[string]codexExecFailureRunner{
+		"turn.failed then exit 1": {lines: []string{started, partial, failed}, result: workspace.Result{ExitCode: 1}},
+		"turn.failed with exit 0": {lines: []string{started, partial, failed}},
+		"retry then exit 1":       {lines: []string{started, partial, `{"type":"error","message":"Reconnecting... 1/5"}`}, result: workspace.Result{ExitCode: 1}},
+		"non-zero exit":           {lines: []string{started, partial}, result: workspace.Result{ExitCode: 2}},
+		"cancelled":               {lines: []string{started, partial}, result: workspace.Result{ExitCode: 1}, err: context.Canceled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			messages := []Event{}
+			_, err := (Codex{}).Execute(context.Background(), Request{Runner: runner, WorkDir: t.TempDir()}, func(event Event) {
+				if event.Type == "agent_message" {
+					messages = append(messages, event)
+				}
+			})
+			if err == nil {
+				t.Fatal("a failed Turn returned no error")
+			}
+			if len(messages) != 1 || messages[0].Data["text"] != "partial work" ||
+				messages[0].Data["intermediate"] != true || messages[0].Data["final"] != false {
+				t.Fatalf("partial text classification = %#v", messages)
+			}
+		})
+	}
+}
+
+// An app-server Turn that stops without turn/completed (the process exits)
+// also keeps the partial text as an update.
+func TestCodexLiveUnphasedTextSurvivesProcessExitAsUpdate(t *testing.T) {
+	t.Parallel()
+	events := []Event{}
+	_, err := (Codex{LivePoll: time.Millisecond}).Execute(
+		context.Background(), newLiveCodexRequest(exitingUnphasedAppServer{}, newFakeLiveInbox()),
+		func(event Event) { events = append(events, event) },
+	)
+	if err == nil {
+		t.Fatal("an app-server exit before turn/completed returned no error")
+	}
+	// The adapter recovers once after a process exit, so each attempt may
+	// surface its partial text; none of them may be final.
+	messages := codexEventsOfType(events, "agent_message")
+	if len(messages) == 0 {
+		t.Fatal("the partial text was dropped")
+	}
+	for _, message := range messages {
+		if message.Data["text"] != "PARTIAL" || message.Data["final"] != false || message.Data["intermediate"] != true {
+			t.Fatalf("messages = %#v", messages)
+		}
+	}
+}
+
+type exitingUnphasedAppServer struct{}
+
+func (exitingUnphasedAppServer) StreamsInput() bool { return true }
+
+func (exitingUnphasedAppServer) Run(ctx context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return workspace.Result{ExitCode: 1}, ctx.Err()
+		case line, ok := <-command.Input:
+			if !ok {
+				return workspace.Result{ExitCode: 0}, nil
+			}
+			var message struct {
+				ID     *int64 `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal([]byte(line), &message) != nil || message.ID == nil {
+				continue
+			}
+			id := itoa(*message.ID)
+			switch message.Method {
+			case "initialize":
+				onLine(`{"id":` + id + `,"result":{"userAgent":"fake"}}`)
+			case "thread/start", "thread/resume":
+				onLine(`{"id":` + id + `,"result":{"thread":{"id":"thread-exit"}}}`)
+			case "turn/start":
+				onLine(`{"id":` + id + `,"result":{"turn":{"id":"turn-exit"}}}`)
+				onLine(`{"method":"item/completed","params":{"threadId":"thread-exit","turnId":"turn-exit","item":{"type":"agentMessage","id":"a1","text":"PARTIAL"}}}`)
+				return workspace.Result{ExitCode: 3, Stderr: "crashed"}, nil
+			}
+		}
+	}
+}

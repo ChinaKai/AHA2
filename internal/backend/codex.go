@@ -176,6 +176,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		runner: request.Runner,
 	}
 	var pendingUnphasedMessage *Event
+	turnFailed := false
 	var emitMu sync.Mutex
 	send := func(event Event) {
 		if event.Type == "" || emit == nil {
@@ -236,6 +237,12 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		if refusal, _ := event.Data["tool_permission_failure"].(string); refusal != "" {
 			toolPermissionFailure = refusal
 		}
+		if event.Type == "agent_error" && codexLineIsTurnFailed(line) {
+			// turn.failed ends the Turn without an answer: the pending text
+			// is an update, not a reply.
+			turnFailed = true
+			flushPendingMessage(false)
+		}
 		if event.Type == "agent_message" {
 			if _, hasPhase := event.Data["phase"]; !hasPhase {
 				flushPendingMessage(false)
@@ -246,8 +253,9 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 		} else if pendingUnphasedMessage != nil && event.Type != "" && event.Type != "agent_error" {
 			// turn.completed (agent_usage) closes the turn, so the pending
 			// message is the answer. A tool, reasoning or message item after it
-			// makes it an update. A provider error (often a retry notice) says
+			// makes it an update. A recoverable provider notice (a retry) says
 			// nothing about its position: keep it pending like app-server does.
+			// turn.failed was handled above.
 			flushPendingMessage(event.Type == "agent_usage")
 		}
 		if event.Type == "agent_reasoning" {
@@ -258,7 +266,9 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	for _, event := range rollout.drain(runContext, true) {
 		send(event)
 	}
-	flushPendingMessage(true)
+	// Only a clean exit makes the pending text the reply. A failed exit,
+	// cancellation, idle timeout or turn.failed keeps it as an update.
+	flushPendingMessage(err == nil && result.ExitCode == 0 && runContext.Err() == nil && !turnFailed)
 	cause := context.Cause(runContext)
 	cancelRun(context.Canceled)
 	<-monitorDone
@@ -664,6 +674,15 @@ func parseCodexLine(line string) (Event, string, string) {
 		}
 	}
 	return Event{}, "", ""
+}
+
+// codexLineIsTurnFailed tells turn.failed apart from the error notices codex
+// exec also reports as agent_error (often a recoverable retry).
+func codexLineIsTurnFailed(line string) bool {
+	var payload struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal([]byte(line), &payload) == nil && payload.Type == "turn.failed"
 }
 
 func codexToolPermissionFailure(item map[string]any, output string) string {
