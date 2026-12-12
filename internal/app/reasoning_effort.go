@@ -124,12 +124,14 @@ func modelCapabilityReasoningEfforts(model domain.Model) []string {
 }
 
 // cleanReasoningEfforts trims, lowercases and de-duplicates while keeping the
-// catalog order.
+// catalog order, and drops entries that are not one lowercase word: a catalog
+// entry like "high max" is neither a valid choice nor a default. A catalog
+// with no valid entry counts as declaring nothing.
 func cleanReasoningEfforts(values []string) []string {
 	var result []string
 	for _, value := range values {
 		effort := strings.ToLower(strings.TrimSpace(value))
-		if effort != "" && !slices.Contains(result, effort) {
+		if reasoningEffortToken.MatchString(effort) && !slices.Contains(result, effort) {
 			result = append(result, effort)
 		}
 	}
@@ -142,6 +144,7 @@ func cleanReasoningEfforts(values []string) []string {
 // below high, then the first declared one. With the review floor and no
 // qualifying tier it reports false.
 func defaultReasoningEffort(declared []string, reviewFloor bool) (string, bool) {
+	declared = cleanReasoningEfforts(declared)
 	if len(declared) == 0 || slices.Contains(declared, "high") {
 		return "high", true
 	}

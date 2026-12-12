@@ -7,6 +7,9 @@
 //    still reaches Create Task: the account list is not served from a stale
 //    cache. A stale account whose refresh fails is not retried in a loop, and
 //    Fast is not submitted for a model without a Fast tier (task-1094 review).
+// 3. A refresh whose reload is still running when the owner opens Tasks does
+//    not leave Tasks on the old account list; Create Task omits fast_mode for
+//    a model without Fast.
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
@@ -38,6 +41,8 @@ window.__patches = [];
 window.__accountReads = 0;
 window.__accountVersion = 1;
 window.__badPosts = 0;
+window.__creates = [];
+window.__holdProjects = false;
 window.confirm = () => true;
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASK = ${JSON.stringify(TASK)};
@@ -50,9 +55,10 @@ const sol = {wire_model: "gpt-6.2-sol", display_name: "Sol", default_reasoning_e
   reasoning_efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], service_tiers: []};
 const legacy = {wire_model: "gpt-legacy", display_name: "Legacy", default_reasoning_effort: "high"};
 const nova = {wire_model: "gpt-6.4-nova", display_name: "Nova", reasoning_efforts: ["high", "max", "persistent"]};
+const zen = {wire_model: "gpt-6.5-zen", display_name: "Zen", reasoning_efforts: ["xhigh", "ultra"]};
 const account = () => ({id: "codex-1", label: "Managed Codex", status: "ready", credential_configured: true,
   usage_updated_at: now, models_updated_at: now,
-  available_models: window.__accountVersion > 1 ? [astra, sol, legacy, nova] : [astra, sol, legacy]});
+  available_models: [astra, sol, legacy, ...(window.__accountVersion > 1 ? [nova] : []), ...(window.__accountVersion > 2 ? [zen] : [])]});
 const WORKSPACE = {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native",
   health: "ready", read_only: false, capabilities: {codex: {status: "ready", auth_status: "logged_in"}}};
 window.fetch = async (input, init = {}) => {
@@ -63,6 +69,15 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "none", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks" && method === "GET") return json({tasks: [TASK], has_more: false, counts: {}});
+  if (path === "/api/v1/projects" && window.__holdProjects) {
+    // Holds one core reload (the one accountsChanged() starts) open.
+    window.__holdProjects = false;
+    await new Promise(resolve => { window.__releaseProjects = resolve; });
+  }
+  if (path === "/api/v1/tasks" && method === "POST") {
+    window.__creates.push(JSON.parse(init.body || "{}"));
+    return json({task: TASK});
+  }
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project One", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"}], has_more: false});
   if (path === "/api/v1/workspaces") return json({workspaces: [WORKSPACE]});
   if (path === "/api/v1/models") return json({models: []});
@@ -81,7 +96,8 @@ window.fetch = async (input, init = {}) => {
   }
   if (path === "/api/v1/codex-accounts/codex-1/refresh" && method === "POST") {
     await new Promise(resolve => { window.__releaseRefresh = resolve; });
-    window.__accountVersion = 2;
+    window.__releaseRefresh = null;
+    window.__accountVersion++;
     return json({account: account()});
   }
   if (path === "/api/v1/claude-accounts") return json({accounts: []});
@@ -197,7 +213,7 @@ try {
   await page.waitForFunction(() => window.__patches.length === 2, null, {timeout: 5000});
   const solPatch = await page.evaluate(() => window.__patches[1]);
   assert.equal(solPatch.wire_model, "gpt-6.2-sol");
-  assert.equal(solPatch.fast_mode, false, "Fast was submitted for a model without a Fast tier");
+  assert.ok(!("fast_mode" in solPatch), `a disabled Fast switch still sent fast_mode: ${JSON.stringify(solPatch)}`);
   assert.equal(solPatch.reasoning_effort, "ultra");
   await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open, null, {timeout: 5000});
 
@@ -237,6 +253,46 @@ try {
   await page.selectOption("#task-wire-model", "gpt-6.4-nova");
   assert.deepEqual(await page.locator("#task-effort option").evaluateAll(items => items.map(item => item.value)), ["high", "max", "persistent"]);
   assert.equal(await page.locator("#task-effort").inputValue(), "high");
+  await page.locator("#task-dialog [data-close]").first().click();
+  await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open, null, {timeout: 5000});
+
+  // 3. M2: the refresh finishes on a view without account lists and the owner
+  // moves to Tasks while accountsChanged() is still reloading. The account
+  // list must be read again there, not served from the pre-refresh cache.
+  await page.locator('[data-view="models"]').first().click();
+  await page.waitForSelector('[data-refresh-codex-account="codex-1"]', {timeout: 10000});
+  await page.locator('[data-refresh-codex-account="codex-1"]').click();
+  await page.waitForFunction(() => typeof window.__releaseRefresh === "function", null, {timeout: 5000});
+  await page.locator('[data-view="knowledge"]').first().click();
+  await page.waitForFunction(() => document.querySelector('[data-view="knowledge"]')?.classList.contains("active"), null, {timeout: 5000});
+  await page.evaluate(() => { window.__holdProjects = true; window.__releaseRefresh(); });
+  await page.waitForFunction(() => typeof window.__releaseProjects === "function", null, {timeout: 5000});
+  const readsMidReload = await page.evaluate(() => window.__accountReads);
+  await page.locator('[data-view="tasks"]').first().click();
+  await page.waitForSelector('[data-dialog="task"]', {timeout: 10000});
+  await page.waitForFunction(before => window.__accountReads > before, readsMidReload, {timeout: 5000})
+    .catch(() => { throw new Error("Tasks reused the account list cached before a refresh whose reload was still running"); });
+  await page.evaluate(() => window.__releaseProjects());
+  await page.waitForTimeout(300);
+  await page.locator('[data-dialog="task"]').click();
+  await page.waitForSelector("#task-dialog[open]", {timeout: 5000});
+  await page.selectOption("#task-backend", "codex");
+  await page.selectOption("#task-model-source", "official");
+  await page.selectOption("#task-account", "managed:codex-1");
+  const zenWire = await page.locator("#task-wire-model option").evaluateAll(items => items.map(item => item.value));
+  assert.ok(zenWire.includes("gpt-6.5-zen"), `Create Task missed the model the second refresh added: ${zenWire.join(", ")}`);
+
+  // M6: Create Task with a model without Fast sends no fast_mode at all.
+  await page.selectOption("#task-wire-model", "gpt-6.2-sol");
+  assert.equal(await page.locator('#task-fast-mode-row input[name="fast_mode"]').isDisabled(), true);
+  await page.fill('#task-dialog [name="title"]', "Fast omitted");
+  await page.fill('#task-dialog [name="request"]', "check the payload");
+  await page.locator("#task-form button.primary").click();
+  await page.waitForFunction(() => window.__creates.length === 1, null, {timeout: 5000})
+    .catch(async () => { throw new Error(`Create Task did not submit: ${await page.locator(".message, [role=alert]").allTextContents()}`); });
+  const created = await page.evaluate(() => window.__creates[0]);
+  assert.equal(created.wire_model, "gpt-6.2-sol");
+  assert.ok(!("fast_mode" in created), `Create Task sent fast_mode for a model without Fast: ${JSON.stringify(created)}`);
 
   assert.deepEqual(errors, [], "the page threw while being driven");
   console.log("Verified model-driven reasoning tiers, Fast per model, and account refresh reaching Create Task in Chromium");

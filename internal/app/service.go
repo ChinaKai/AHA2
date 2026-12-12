@@ -2065,7 +2065,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	}
 	result, executeErr := s.executor.Execute(ctx, ExecutionRequest{
 		Turn: turn, Task: task, Project: project, Workspace: workspace, Snapshot: snapshot,
-		Model: model, EnvGroup: envGroup, Environment: environment, Prompt: packedPrompt,
+		Model: s.withLiveCodexFastSupport(ctx, snapshot, model), EnvGroup: envGroup, Environment: environment, Prompt: packedPrompt,
 		ProviderSessionID: providerSession, BackendSessionID: sessionID, AgyProfileDir: agyProfile.Dir,
 		AgentAPIForward: agentAPIForward,
 		Filesystem:      filesystem, Approval: approval,

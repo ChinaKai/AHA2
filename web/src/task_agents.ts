@@ -698,8 +698,9 @@ export function validateAgentConfigInput(input: AgentConfigValidationInput): str
   if (source === "official" && !modelID) errors.push("请选择 Codex 官方模型");
   if (source === "claude_native" && !modelID) errors.push("请选择 Claude 官方模型");
   if (source === "agy_native" && !modelID) errors.push("请选择 agy Official 模型");
-  // Callers pass runtimeEffortChoices(), already lowercase single-word tokens.
-  const levels = input.effortLevels?.length ? input.effortLevels : effortLevelsForBackend(backend);
+  // The same shape check as cleanEffortLevels, whatever the caller passed.
+  const declared = input.effortLevels?.filter(isEffortToken);
+  const levels = declared?.length ? declared : effortLevelsForBackend(backend);
   const effort = String(input.reasoningEffort || "");
   if (backend !== "agy" && !levels.includes(effort)) errors.push(`推理强度无效，可选值：${levels.join(" / ")}`);
   if (input.availableSkillIDs) {

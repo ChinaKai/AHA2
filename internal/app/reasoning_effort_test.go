@@ -2,6 +2,7 @@ package app
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -388,6 +389,11 @@ func TestDefaultReasoningEffort(t *testing.T) {
 		{[]string{"low", "medium"}, true, "", false},
 		{[]string{"low", "medium"}, false, "medium", true},
 		{[]string{"turbo"}, false, "turbo", true},
+		// Malformed catalog entries never become the default.
+		{[]string{"high max"}, false, "high", true},
+		{[]string{"high max"}, true, "high", true},
+		{[]string{"high max", "low"}, false, "low", true},
+		{[]string{"high max", " XHigh "}, true, "xhigh", true},
 	} {
 		got, ok := defaultReasoningEffort(tc.declared, tc.review)
 		if got != tc.want || ok != tc.ok {
@@ -438,5 +444,52 @@ func TestOfficialCodexRuntimeModelRecordsFastSupport(t *testing.T) {
 		if known != tc.known || value != tc.want {
 			t.Fatalf("%s supports_fast_mode = %v (known %v), want %v (known %v)", tc.wire, value, known, tc.want, tc.known)
 		}
+	}
+}
+
+// S1: a catalog holding only malformed entries declares nothing, so an omitted
+// reasoning_effort falls back to high and the malformed string is never saved.
+func TestPetToolsDefaultEffortIgnoresMalformedTiers(t *testing.T) {
+	if got := cleanReasoningEfforts([]string{"high max", " High ", "x!", "", "ultra", "HIGH"}); !slices.Equal(got, []string{"high", "ultra"}) {
+		t.Fatalf("cleanReasoningEfforts = %v", got)
+	}
+	fixture, project, workspace := petReviewFixture(t)
+	malformed := upsertEffortModel(t, fixture, "model-malformed-tiers", []string{"high max"})
+	task, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "非法目录", Request: "省略推理强度",
+		ModelID: malformed.ID, Start: boolPointer(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := fixture.service.TaskAgents(fixture.ctx, task.ID)
+	if err != nil || len(agents) == 0 {
+		t.Fatalf("agents=%#v err=%v", agents, err)
+	}
+	if got := agents[0].ReasoningEffort; got != "high" {
+		t.Fatalf("default effort for a malformed catalog = %q, want high", got)
+	}
+	source, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "待评审", Request: "改动代码", Start: boolPointer(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := fixture.service.PetRequestCodeReview(fixture.ctx, PetRequestCodeReviewInput{TaskID: source.ID, ReviewModelID: malformed.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewAgents, err := fixture.service.TaskAgents(fixture.ctx, review.ID)
+	if err != nil || len(reviewAgents) == 0 {
+		t.Fatalf("agents=%#v err=%v", reviewAgents, err)
+	}
+	if got := reviewAgents[0].ReasoningEffort; got != "high" {
+		t.Fatalf("review default effort for a malformed catalog = %q, want high", got)
+	}
+	if _, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "显式非法", Request: "x",
+		ModelID: malformed.ID, ReasoningEffort: "high max", Start: boolPointer(false),
+	}); err == nil {
+		t.Fatal("an explicit malformed reasoning_effort was accepted")
 	}
 }

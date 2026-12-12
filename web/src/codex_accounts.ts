@@ -191,8 +191,11 @@ export function bindCodexAccounts(options: {
     }
   };
 
-  const refreshAccount = async (id: string, notify: boolean): Promise<void> => {
-    if (!id || refreshingAccounts.has(id)) return;
+  // True only when this call's refresh POST succeeded. An account another
+  // refresh already holds is skipped (false), so the auto batch cannot count
+  // it as refreshed; a failed POST throws.
+  const refreshAccount = async (id: string, notify: boolean): Promise<boolean> => {
+    if (!id || refreshingAccounts.has(id)) return false;
     refreshingAccounts.add(id);
     try {
       const result = await api.refreshCodexAccount(id);
@@ -200,6 +203,7 @@ export function bindCodexAccounts(options: {
         options.setMessage(result.warnings?.length ? "error" : "notice",
           result.warnings?.join("；") || "账号额度和模型目录已刷新");
       }
+      return true;
     } finally {
       refreshingAccounts.delete(id);
     }
@@ -340,12 +344,14 @@ export function staleCodexAccounts(accounts: CodexAccount[], now: number): Codex
 // (bad credentials) leaves the account's timestamps old, so it would look stale
 // again on the very next render. The refresher runs one batch at a time and
 // tries each account at most once per retryMs, success or not. A failing
-// account does not hold back the others: the lists reload when any succeeded.
+// account does not hold back the others: the lists reload when any refresh
+// really succeeded. refresh() resolving false means it was skipped (a manual
+// refresh of that account is still running) and does not count.
 export function createStaleCodexRefresher(retryMs = STALE_ACCOUNT_MS, now: () => number = Date.now) {
   const attempts = new Map<string, number>();
   let batch: Promise<void> | null = null;
   return {
-    run(accounts: CodexAccount[], deps: {refresh: (id: string) => Promise<void>; onChanged: () => Promise<void>}): Promise<void> | null {
+    run(accounts: CodexAccount[], deps: {refresh: (id: string) => Promise<boolean>; onChanged: () => Promise<void>}): Promise<void> | null {
       if (batch) return null;
       const at = now();
       const due = staleCodexAccounts(accounts, at).filter(account => {
@@ -359,8 +365,7 @@ export function createStaleCodexRefresher(retryMs = STALE_ACCOUNT_MS, now: () =>
         let refreshed = 0;
         for (const account of due) {
           try {
-            await deps.refresh(account.id);
-            refreshed++;
+            if (await deps.refresh(account.id)) refreshed++;
           } catch (error) {
             failure ??= error;
           }

@@ -2894,15 +2894,14 @@ const ACCOUNT_RESOURCES: ResourceKey[] = ["models", "accounts", "claude-accounts
 
 // An account was refreshed, added, switched or removed. loadAll only reloads
 // the current view, and the owner may have left the Models page while the
-// refresh ran, so mark the other account lists stale for the next view that
-// reads them (Create Task, Agent config) and let pet settings reload its own
+// refresh ran, so every account list is marked stale for the next view that
+// reads it (Create Task, Agent config), and pet settings reloads its own
 // catalog.
 async function accountsChanged(): Promise<void> {
+  // Invalidate before reloading: the owner may switch views while loadAll
+  // runs, and whichever view reads an account list next must fetch it again.
+  for (const key of ACCOUNT_RESOURCES) loadResource.invalidate(key);
   await loadAll();
-  const current = new Set(resourcesForView(state.view));
-  for (const key of ACCOUNT_RESOURCES) {
-    if (!current.has(key)) loadResource.invalidate(key);
-  }
   window.dispatchEvent(new CustomEvent("aha:accounts-changed"));
 }
 
@@ -3102,9 +3101,11 @@ async function ensureViewData(view: View, force = false): Promise<void> {
         state.modelPage = 1;
       }
     }));
-    jobs.push(loadResource("models", force, async () => {
+    jobs.push(loadResource("models", force, async current => {
       if (force) forgetAllModelHealth();
-      state.models = (await api.models()).models || [];
+      const models = (await api.models()).models || [];
+      if (!current()) return;
+      state.models = models;
       // Drop health results and selections for models that no longer exist so a
       // stale badge or batch action cannot outlive its model record.
       const ids = new Set(state.models.map(item => item.id));
@@ -3113,13 +3114,18 @@ async function ensureViewData(view: View, force = false): Promise<void> {
       }
       pruneModelSelection(state.modelSelected, state.models);
     }));
-    jobs.push(loadResource("accounts", force, async () => { state.codexAccounts = (await api.codexAccounts()).accounts || []; }));
+    jobs.push(loadResource("accounts", force, async current => {
+      const accounts = (await api.codexAccounts()).accounts || [];
+      if (current()) state.codexAccounts = accounts;
+    }));
   }
-  if (view === "models" || view === "tasks") jobs.push(loadResource("claude-accounts", force, async () => {
-    state.claudeAccounts = (await api.claudeAccounts()).accounts || [];
+  if (view === "models" || view === "tasks") jobs.push(loadResource("claude-accounts", force, async current => {
+    const accounts = (await api.claudeAccounts()).accounts || [];
+    if (current()) state.claudeAccounts = accounts;
   }));
-  if (view === "models" || view === "tasks" || view === "channels") jobs.push(loadResource("agy-accounts", force, async () => {
+  if (view === "models" || view === "tasks" || view === "channels") jobs.push(loadResource("agy-accounts", force, async current => {
     const result = await loadAgyAccounts();
+    if (!current()) return;
     state.agyAccounts = result.accounts;
     state.agyLocalLogin = result.local_login ?? null;
   }));
@@ -6051,17 +6057,18 @@ function syncSkillsFoldCount(scope: string, id: string): void {
   if (badge) badge.textContent = selected ? `已选 ${selected}` : "未选择";
 }
 
-// A model without Fast disables the switch, so the form submits no Fast even
-// though the checkbox keeps its state for a model that has it.
-function fastModeSubmitted(root: HTMLElement, prefix: string): boolean {
+// A model without Fast disables the switch: it keeps its checked state for a
+// model that has it, but the form sends no fast_mode (the server keeps or
+// defaults it, and each run checks the live catalog) and summaries show off.
+function fastModePayload(prefix: string, root: ParentNode = document): {fast_mode?: boolean} {
   const input = root.querySelector<HTMLInputElement>(`#${prefix}-fast-mode-row input[name="fast_mode"]`);
-  return Boolean(input?.checked && !input.disabled);
+  return input?.disabled ? {} : {fast_mode: Boolean(input?.checked)};
 }
 
 function syncFastFoldCount(scope: string, prefix: string): void {
   const root = document.querySelector<HTMLElement>(`#${scope}`);
   if (!root) return;
-  const checked = fastModeSubmitted(root, prefix);
+  const checked = fastModePayload(prefix, root).fast_mode;
   const badge = root.querySelector<HTMLElement>(`#${prefix}-fast-fold [data-fold-count]`);
   if (badge) badge.textContent = checked ? "开" : "关";
 }
@@ -6073,7 +6080,7 @@ function syncAdvancedSummary(scope: string, prefix: string): void {
   if (!root) return;
   const skills = root.querySelectorAll<HTMLInputElement>(`#${prefix}-skills-fold input[name="skill_ids"]:checked`).length;
   const mcp = root.querySelectorAll<HTMLInputElement>(`#${prefix}-mcp-fold input[name="mcp_server_ids"]:checked`).length;
-  const fast = fastModeSubmitted(root, prefix);
+  const fast = !!fastModePayload(prefix, root).fast_mode;
   const backend = root.querySelector<HTMLSelectElement>(`#${prefix}-backend`)?.value || "";
   const summary = root.querySelector<HTMLElement>(`#${prefix}-advanced-summary`);
   if (!summary) return;
@@ -8615,7 +8622,7 @@ function bindCommon(): void {
       mcp_server_ids: form.getAll("mcp_server_ids").map(String),
       max_agents: Number(payload.max_agents || 3),
       proxy_enabled: proxyEnabledFrom(payload.proxy_enabled),
-      fast_mode: payload.fast_mode === "on",
+      ...fastModePayload("task"),
       stream_idle_timeout_ms: Number(streamIdleTimeoutSeconds || 120) * 1000,
       stream_max_retries: Number(payload.stream_max_retries || 0),
     });
@@ -8724,7 +8731,7 @@ function bindCommon(): void {
       filesystem: String(form.get("filesystem") || ""),
       approval: String(form.get("approval") || ""),
       proxy_enabled: proxyEnabledFrom(form.get("proxy_enabled")),
-      fast_mode: form.get("fast_mode") === "on",
+      ...fastModePayload("agent-config"),
     });
     await refreshTaskRuntime(state.selectedTask.task.id);
     agentConfigBaseline = "";
@@ -8766,7 +8773,7 @@ function bindCommon(): void {
         stream_idle_timeout_ms: Number(form.get("stream_idle_timeout_seconds") || 120) * 1000,
         stream_max_retries: Number(form.get("stream_max_retries") || 0),
         filesystem: String(form.get("filesystem") || "workspace-write"), approval: String(form.get("approval") || "never"), collaboration_mode: String(form.get("collaboration_mode") || "auto"),
-        fast_mode: form.get("fast_mode") === "on",
+        ...fastModePayload("takeover-task"),
         max_agents: Number(form.get("max_agents") || 3), groups,
       });
       element.closest<HTMLDialogElement>("dialog")?.close();

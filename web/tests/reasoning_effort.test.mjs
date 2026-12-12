@@ -212,6 +212,10 @@ test("M5: tier lists keep only lowercase tier words, and validation uses the sam
   assert.deepEqual(agents.validateAgentConfigInput({...base, reasoningEffort: "high", effortLevels: levels}), []);
   assert.equal(agents.validateAgentConfigInput({...base, reasoningEffort: "x!", effortLevels: levels}).length, 1);
   assert.equal(agents.validateAgentConfigInput({...base, reasoningEffort: "x!"}).length, 1);
+  // A caller that skips cleaning cannot get a malformed tier through either.
+  assert.equal(agents.validateAgentConfigInput({...base, reasoningEffort: "high max", effortLevels: ["high max", "high"]}).length, 1);
+  assert.equal(agents.validateAgentConfigInput({...base, reasoningEffort: "x!", effortLevels: ["x!"]}).length, 1);
+  assert.deepEqual(agents.validateAgentConfigInput({...base, reasoningEffort: "high", effortLevels: ["high max", "high"]}), []);
 });
 
 test("M5: the model edit dialog lists the model's declared tiers only, keeping a stored valid default", () => {
@@ -230,10 +234,11 @@ test("M2: an invalidated resource is not restored by a read started before the i
   const releases = [];
   const reads = [];
   let value = "";
-  const action = () => {
+  // Like main.ts's account actions: write only while the read is current.
+  const action = isCurrent => {
     const seen = version;
     reads.push(seen);
-    return new Promise(resolve => releases.push(() => { value = `v${seen}`; resolve(); }));
+    return new Promise(resolve => releases.push(() => { if (isCurrent()) value = `v${seen}`; resolve(); }));
   };
   const old = load("accounts", false, action);
   // The refresh finishes on another view: the list is invalidated, not reloaded.
@@ -242,6 +247,7 @@ test("M2: an invalidated resource is not restored by a read started before the i
   releases.shift()();
   await old;
   assert.equal(states.accounts.loaded, false, "a pre-invalidation read marked the stale list loaded");
+  assert.equal(value, "", "a pre-invalidation read wrote its stale data");
   // The next consumer reads again instead of trusting the stale data.
   const fresh = load("accounts", false, action);
   assert.deepEqual(reads, [1, 2]);
@@ -260,6 +266,7 @@ test("M2: an invalidated resource is not restored by a read started before the i
   releases.shift()();
   await inflight;
   assert.equal(states.accounts.loaded, false);
+  assert.equal(value, "v2", "the read in flight at the invalidation overwrote the cache");
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(reads, [1, 2, 2, 3]);
   releases.shift()();
@@ -281,6 +288,7 @@ test("M1: stale auto-refresh runs one batch, backs off failed accounts and still
       posts.push(id);
       if (id === "bad") throw new Error("凭据无效");
       await new Promise(resolve => { release = resolve; });
+      return true;
     },
     onChanged: async () => { changed++; },
   };
@@ -304,9 +312,34 @@ test("M1: stale auto-refresh runs one batch, backs off failed accounts and still
   await assert.rejects(retry, /凭据无效/);
   assert.deepEqual(posts, ["bad", "good", "bad"]);
   assert.equal(changed, 1, "a batch where every account failed still reloaded the lists");
+  // A refresh skipped because a manual refresh holds the account resolves
+  // false and does not count: a batch of one failure plus one skip publishes
+  // nothing.
+  clock += 60_000;
+  const skipped = refresher.run(accounts, {...deps, refresh: async id => {
+    posts.push(id);
+    if (id === "bad") throw new Error("凭据无效");
+    return false;
+  }});
+  await assert.rejects(skipped, /凭据无效/);
+  assert.deepEqual(posts, ["bad", "good", "bad", "bad", "good"]);
+  assert.equal(changed, 1, "a skipped refresh was counted as a success");
   // Fresh accounts are not refreshed at all.
   const fresh = {id: "fresh", credential_configured: true, usage_updated_at: new Date(clock).toISOString(), models_updated_at: new Date(clock).toISOString()};
   assert.deepEqual(accountsModule.staleCodexAccounts([fresh], clock), []);
+});
+
+test("M2: an account change invalidates every account list before reloading the current view", async () => {
+  const source = await readFile(resolve(root, "build", "app.js"), "utf8");
+  const body = source.slice(source.indexOf("async function accountsChanged"));
+  assert.match(body, /^async function accountsChanged\(\)\s*\{(?:\s*\/\/[^\n]*)*\s*for \(const key of ACCOUNT_RESOURCES\)\s*loadResource\.invalidate\(key\);\s*await loadAll\(\);/);
+  // Every account list action checks isCurrent() before it writes state.
+  for (const key of ["models", "accounts", "claude-accounts", "agy-accounts"]) {
+    const start = source.search(new RegExp(`loadResource\\("${key}", force, async \\(?current\\)?\\s*=>`));
+    assert.ok(start > 0, `${key} action does not take isCurrent`);
+    const action = source.slice(start, source.indexOf("}));", start));
+    assert.match(action, /await [\s\S]*current\(\)/, `${key} writes before checking isCurrent`);
+  }
 });
 
 test("M3: only the newest pet settings open may mount and render", async () => {

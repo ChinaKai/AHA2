@@ -499,3 +499,47 @@ func validateWorkspaceCodexLogin(workspace domain.Workspace) error {
 		return fmt.Errorf("Codex 工作区登录状态未检测或未知，请刷新 Workspace 状态")
 	}
 }
+
+// withLiveCodexFastSupport overlays the Fast support the Codex catalog declares
+// now (the account's AvailableModels, or the Workspace probe for a Workspace
+// login) onto the stored model before a run. The model row records Fast only
+// when it was last selected, so without this a Task saved with Fast would keep
+// sending service_tier=priority after an account refresh dropped the tier. A
+// catalog that no longer lists the model, or says nothing about tiers, leaves
+// the stored record alone.
+func (s *Service) withLiveCodexFastSupport(ctx context.Context, snapshot domain.RuntimeConfigSnapshot, model domain.Model) domain.Model {
+	if !snapshot.FastMode || snapshot.Backend != "codex" || model.Source != domain.ModelSourceOfficial {
+		return model
+	}
+	wire := strings.TrimSpace(snapshot.WireModel)
+	if wire == "" {
+		wire = model.WireModel
+	}
+	var options []domain.CodexModelOption
+	if snapshot.CodexAccountID != "" {
+		account, err := s.store.CodexAccount(ctx, snapshot.CodexAccountID)
+		if err != nil {
+			return model
+		}
+		options = account.AvailableModels
+	} else if workspace, err := s.store.Workspace(ctx, snapshot.WorkspaceID); err == nil {
+		options = workspacepkg.CodexModelsFromCapabilities(workspace.Capabilities)
+	}
+	for _, option := range options {
+		if option.WireModel != wire {
+			continue
+		}
+		fast, known := domain.CodexFastSupport(option)
+		if !known {
+			return model
+		}
+		capabilities := make(map[string]any, len(model.Capabilities)+1)
+		for key, value := range model.Capabilities {
+			capabilities[key] = value
+		}
+		capabilities["supports_fast_mode"] = fast
+		model.Capabilities = capabilities
+		return model
+	}
+	return model
+}

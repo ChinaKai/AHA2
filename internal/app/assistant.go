@@ -973,7 +973,7 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		Task:             chatTask,
 		Workspace:        assistantWorkspace,
 		Snapshot:         snapshot,
-		Model:            model,
+		Model:            s.withLiveCodexFastSupport(ctx, snapshot, model),
 		EnvGroup:         envGroup,
 		Environment:      environment,
 		Prompt:           prompt,

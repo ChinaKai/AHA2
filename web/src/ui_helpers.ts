@@ -71,8 +71,11 @@ export interface ResourceLoaderOptions {
 // one follow-up read after it, shared by every forced caller meanwhile.
 // invalidate(key) marks the data stale. A read started before it may still
 // finish, but it does not mark the resource loaded, and later callers wait for
-// a read started after the invalidation instead of reusing the old one.
-export type ResourceLoader = ((key: string, force: boolean, action: () => Promise<void>) => Promise<void>) & {
+// a read started after the invalidation instead of reusing the old one. The
+// action gets isCurrent() and must check it after its await, before writing
+// state, so a stale response never lands in the cache.
+export type ResourceAction = (isCurrent: () => boolean) => Promise<void>;
+export type ResourceLoader = ((key: string, force: boolean, action: ResourceAction) => Promise<void>) & {
   invalidate: (key: string) => void;
 };
 
@@ -81,7 +84,7 @@ export function createResourceLoader(options: ResourceLoaderOptions): ResourceLo
   // Requests started before an invalidate(): nobody new joins them and their
   // completion does not mark the resource loaded.
   const stale = new WeakSet<Promise<void>>();
-  const load = (key: string, force: boolean, action: () => Promise<void>): Promise<void> => {
+  const load = (key: string, force: boolean, action: ResourceAction): Promise<void> => {
     const state = options.states[key];
     if (!force && state.loaded) return Promise.resolve();
     const current = options.requests.get(key);
@@ -99,8 +102,12 @@ export function createResourceLoader(options: ResourceLoaderOptions): ResourceLo
     state.loading = true;
     state.error = "";
     options.onStart?.(key);
-    const request = action().then(() => {
-      if (stale.has(request)) return;
+    // WeakSet.has(undefined) is false: a read checking before its promise
+    // exists is still current.
+    let request: Promise<void> | undefined;
+    const isCurrent = () => !stale.has(request!);
+    request = action(isCurrent).then(() => {
+      if (!isCurrent()) return;
       state.loaded = true;
       state.updatedAt = Date.now();
     }).catch(error => {
