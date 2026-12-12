@@ -379,3 +379,42 @@ func TestOnboardingAgyPetSupportFollowsPetWorkspaceProbe(t *testing.T) {
 		t.Fatalf("a pet-supported agy account was refused: %v", err)
 	}
 }
+
+// The guide now sends the owner to the Tasks page for the first Task, so the
+// view must name a first Task created there too, not only the template Task.
+// Pet Tasks do not count.
+func TestOnboardingFirstTaskIncludesTasksPageTasks(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	if err := service.EnsurePetProject(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	project := domain.Project{ID: "project-user", Name: "Mine", ProjectType: "folder", DefaultWorkspaceID: "workspace-user", KnowledgePolicy: "inherit", CreatedAt: now, UpdatedAt: now}
+	folder := domain.Workspace{ID: "workspace-user", ProjectID: project.ID, Name: "Mine", RootPath: t.TempDir(), Locality: "local", Transport: "native", Health: "ready", CreatedAt: now, UpdatedAt: now}
+	if err := db.CreateProjectWithWorkspace(ctx, project, folder); err != nil {
+		t.Fatal(err)
+	}
+	view, err := service.Onboarding(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.FirstTaskID != "" || view.TaskID != "" {
+		t.Fatalf("no owner Task yet: first=%q template=%q", view.FirstTaskID, view.TaskID)
+	}
+	model := addOnboardingProviderModel(t, db, "codex")
+	task, err := service.CreateTask(ctx, CreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: folder.ID, Title: "Read the README", Request: "Summarize README.md",
+		Isolation: "inplace", Backend: "codex", ModelSource: domain.ModelSourceProvider, ModelID: model.ID,
+		Filesystem: "read-only", Approval: "never", StartMode: "manual",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view, err = service.Onboarding(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if view.FirstTaskID != task.ID || view.FirstTaskTitle != task.Title || view.FirstTaskStatus != string(domain.TaskDraft) || view.TaskID != "" {
+		t.Fatalf("first task = %q %q %q, template %q", view.FirstTaskID, view.FirstTaskTitle, view.FirstTaskStatus, view.TaskID)
+	}
+}

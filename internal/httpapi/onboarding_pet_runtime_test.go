@@ -22,12 +22,15 @@ import (
 // for it); every other CLI is missing.
 type onboardingAgyExecutor struct {
 	app.StubExecutor
-	agy, missing string
+	agy, codex, missing string
 }
 
 func (e onboardingAgyExecutor) BackendBinary(name string) string {
 	if name == "agy" {
 		return e.agy
+	}
+	if name == "codex" && e.codex != "" {
+		return e.codex
 	}
 	return e.missing
 }
@@ -52,6 +55,13 @@ type onboardingAgyPetFixture struct {
 // the AHA host itself has the agy CLI.
 func newOnboardingAgyPetFixture(t *testing.T, localAgy bool) onboardingAgyPetFixture {
 	t.Helper()
+	return newOnboardingPetFixture(t, localAgy, false)
+}
+
+// newOnboardingPetFixture is newOnboardingAgyPetFixture with an optional
+// local codex CLI, so Codex Provider models are ready for the pet too.
+func newOnboardingPetFixture(t *testing.T, localAgy, localCodex bool) onboardingAgyPetFixture {
+	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	executable, err := os.Executable()
@@ -67,7 +77,11 @@ func newOnboardingAgyPetFixture(t *testing.T, localAgy bool) onboardingAgyPetFix
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := app.NewService(database, nil, onboardingAgyExecutor{agy: agy, missing: missing})
+	codex := ""
+	if localCodex {
+		codex = executable
+	}
+	service := app.NewService(database, nil, onboardingAgyExecutor{agy: agy, codex: codex, missing: missing})
 	server := httptest.NewServer(New(Config{Store: database, App: service, Auth: auth.NewService(database, "setup-test", time.Hour)}).Handler())
 	t.Cleanup(func() { server.Close(); _ = service.Shutdown(ctx); _ = database.Close() })
 	secretStore, err := secrets.Open(filepath.Join(dataDir, "secrets.json"))
@@ -94,6 +108,9 @@ func newOnboardingAgyPetFixture(t *testing.T, localAgy bool) onboardingAgyPetFix
 		t.Fatal(err)
 	}
 	pet.Capabilities = map[string]any{"agy": onboardingAgyReadyProbe()}
+	if localCodex {
+		pet.Capabilities["codex"] = map[string]any{"status": "ready", "auth_status": "logged_in"}
+	}
 	pet.LastDetectedAt = now
 	if err := database.UpdateWorkspaceDetection(ctx, pet); err != nil {
 		t.Fatal(err)
@@ -230,5 +247,146 @@ func TestOnboardingHTTPAgyPetOnSSHWithoutLocalCLI(t *testing.T) {
 		if status := f.wake(t, payload); status != http.StatusOK {
 			t.Fatalf("waking the pet with %v: %d, want 200", payload, status)
 		}
+	}
+}
+
+// onboardingGuideSource is one source of GET /api/v1/onboarding with every
+// field the guide's selectionPayload() reads.
+type onboardingGuideSource struct {
+	Key             string `json:"key"`
+	Kind            string `json:"kind"`
+	Backend         string `json:"backend"`
+	ModelSource     string `json:"model_source"`
+	ModelID         string `json:"model_id"`
+	WireModel       string `json:"wire_model"`
+	AccountMode     string `json:"account_mode"`
+	CodexAccountID  string `json:"codex_account_id"`
+	ClaudeAccountID string `json:"claude_account_id"`
+	AgyAccountID    string `json:"agy_account_id"`
+	PetSupported    bool   `json:"pet_supported"`
+}
+
+// guidePetPayload is exactly what web/src/onboarding.ts wakePet() posts:
+// selectionPayload(source) (every field as a string, "" when unset) plus the
+// name and personality inputs. Keep the two in step.
+func guidePetPayload(source onboardingGuideSource, name, personality string) map[string]any {
+	return map[string]any{
+		"model_source": source.ModelSource, "model_id": source.ModelID, "wire_model": source.WireModel,
+		"codex_account_id": source.CodexAccountID, "claude_account_id": source.ClaudeAccountID,
+		"agy_account_id": source.AgyAccountID, "account_mode": source.AccountMode, "backend": source.Backend,
+		"name": name, "personality": personality,
+	}
+}
+
+func (f onboardingAgyPetFixture) guideSources(t *testing.T) []onboardingGuideSource {
+	t.Helper()
+	var view struct {
+		Backends []struct {
+			Sources []onboardingGuideSource `json:"sources"`
+		} `json:"backends"`
+	}
+	response := requestJSON(t, f.client, http.MethodGet, f.base+"/api/v1/onboarding", nil, "")
+	decodeResponse(t, response, &view)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("GET onboarding: %d", response.StatusCode)
+	}
+	var sources []onboardingGuideSource
+	for _, backend := range view.Backends {
+		sources = append(sources, backend.Sources...)
+	}
+	return sources
+}
+
+func (f onboardingAgyPetFixture) wakeBody(t *testing.T, payload map[string]any) (int, map[string]any) {
+	t.Helper()
+	response := requestJSON(t, f.client, http.MethodPost, f.base+"/api/v1/onboarding/pet", payload, f.csrf)
+	var body map[string]any
+	decodeResponse(t, response, &body)
+	return response.StatusCode, body
+}
+
+// The regression behind "宠物唤醒失败：invalid_json": the guide posts backend
+// and account_mode with every selection and the handler refuses unknown
+// fields. Every pet-supported source the guide lists (a Codex Provider model,
+// the agy host login, a managed agy account) must wake the pet through the
+// real HTTP handler with the guide's full payload.
+func TestOnboardingHTTPPetAcceptsGuideWakePayload(t *testing.T) {
+	f := newOnboardingPetFixture(t, true, true)
+	now := time.Now().UTC()
+	ctx := context.Background()
+	if err := f.database.UpsertProvider(ctx, domain.Provider{ID: "provider-hl", Name: "HL", BaseURL: "http://127.0.0.1:1", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpsertModel(ctx, domain.Model{ID: "model-codex-provider", DisplayName: "codex-deepseek-v4.1-flash", ProviderID: "provider-hl",
+		Source: domain.ModelSourceProvider, Backend: "codex", WireAPI: "responses", WireModel: "deepseek-v4.1-flash", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"provider:model-codex-provider": false, "workspace:agy": false, "agy_account:agy-managed": false}
+	for _, source := range f.guideSources(t) {
+		if _, ok := want[source.Key]; !ok {
+			continue
+		}
+		if !source.PetSupported {
+			t.Fatalf("%s should be offered to the pet: %+v", source.Key, source)
+		}
+		want[source.Key] = true
+		payload := guidePetPayload(source, "Mochi", "calm")
+		status, body := f.wakeBody(t, payload)
+		if status != http.StatusOK || body["ok"] != true {
+			t.Fatalf("waking the pet with the guide payload %v: %d %v", payload, status, body)
+		}
+		assistant, err := f.database.EnsureOwnerAssistant(ctx, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !assistant.PetEnabled || assistant.PetAgyAccountID != source.AgyAccountID {
+			t.Fatalf("%s: pet enabled=%v agy account=%q", source.Key, assistant.PetEnabled, assistant.PetAgyAccountID)
+		}
+		if source.ModelSource == domain.ModelSourceProvider && assistant.BrainModelID != source.ModelID {
+			t.Fatalf("%s: pet model = %q", source.Key, assistant.BrainModelID)
+		}
+	}
+	for key, seen := range want {
+		if !seen {
+			t.Fatalf("GET onboarding did not list %s", key)
+		}
+	}
+}
+
+// backend and account_mode are checked, not just tolerated: a backend that
+// does not match the source is refused as an unavailable model, and a host
+// login selection ("workspace") drops a managed account ID that came along
+// instead of quietly switching the pet onto that account.
+func TestOnboardingHTTPPetChecksBackendAndAccountMode(t *testing.T) {
+	f := newOnboardingPetFixture(t, true, false)
+	ctx := context.Background()
+	for _, payload := range []map[string]any{
+		{"model_source": "agy_native", "wire_model": "default", "backend": "codex", "account_mode": ""},
+		{"model_source": "agy_native", "wire_model": "default", "backend": "agy", "account_mode": "shared"},
+	} {
+		status, body := f.wakeBody(t, payload)
+		if status != http.StatusConflict || body["error"] != app.ErrOnboardingModel.Error() {
+			t.Fatalf("waking the pet with %v: %d %v", payload, status, body)
+		}
+	}
+	status, body := f.wakeBody(t, map[string]any{"model_source": "agy_native", "wire_model": "default", "backend": "agy",
+		"account_mode": "workspace", "agy_account_id": "agy-managed", "model_id": "", "codex_account_id": "", "claude_account_id": "", "name": "", "personality": ""})
+	if status != http.StatusOK {
+		t.Fatalf("host login selection: %d %v", status, body)
+	}
+	assistant, err := f.database.EnsureOwnerAssistant(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assistant.PetAgyAccountID != "" {
+		t.Fatalf("account_mode=workspace kept the managed account %q", assistant.PetAgyAccountID)
+	}
+	status, body = f.wakeBody(t, map[string]any{"model_source": "agy_native", "wire_model": "default", "backend": "agy",
+		"account_mode": "managed", "agy_account_id": "agy-managed"})
+	if status != http.StatusOK {
+		t.Fatalf("managed selection: %d %v", status, body)
+	}
+	if assistant, err = f.database.EnsureOwnerAssistant(ctx, time.Now().UTC()); err != nil || assistant.PetAgyAccountID != "agy-managed" {
+		t.Fatalf("managed selection stored %q %v", assistant.PetAgyAccountID, err)
 	}
 }

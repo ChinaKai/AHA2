@@ -150,6 +150,13 @@ type OnboardingView struct {
 	TaskWorkspaceID string `json:"task_workspace_id,omitempty"`
 	TaskStatus      string `json:"task_status,omitempty"`
 	TaskError       string `json:"task_error,omitempty"`
+	// FirstTask* name the owner's first Task however it was made: the guide
+	// now sends the owner through the Projects and Tasks pages, so the first
+	// Task is usually not the template Task above. The template Task wins
+	// when it exists.
+	FirstTaskID     string `json:"first_task_id,omitempty"`
+	FirstTaskTitle  string `json:"first_task_title,omitempty"`
+	FirstTaskStatus string `json:"first_task_status,omitempty"`
 }
 
 // onboardingCLI is one live lookup. A missing CLI is never cached.
@@ -325,6 +332,14 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 		} else {
 			view.TaskID, view.TaskWorkspaceID, view.TaskStatus = task.ID, task.WorkspaceID, string(task.Status)
 		}
+	}
+	if view.TaskID == "" {
+		if task, err = s.store.FirstOwnerTask(ctx); err != nil {
+			return OnboardingView{}, err
+		}
+	}
+	if task.ID != "" {
+		view.FirstTaskID, view.FirstTaskTitle, view.FirstTaskStatus = task.ID, task.Title, string(task.Status)
 	}
 	return view, nil
 }
@@ -1298,10 +1313,17 @@ func (s *Service) verifyOnboardingTask(ctx context.Context, task domain.Task) er
 // OnboardingPetInput wakes the pet with one runtime choice. Name and
 // personality are optional preferences written into an untouched identity
 // template before the first Turn, so the pet's self-introduction uses them.
+// OnboardingPetInput mirrors the guide's model selection, the same fields
+// OnboardingTaskInput takes. Backend and AccountMode are part of the payload
+// the guide sends for every source; the handler decodes with unknown fields
+// disallowed, so they must be declared here even though the pet runtime only
+// uses them to check the selection is consistent.
 type OnboardingPetInput struct {
+	Backend         string `json:"backend"`
 	ModelSource     string `json:"model_source"`
 	ModelID         string `json:"model_id"`
 	WireModel       string `json:"wire_model"`
+	AccountMode     string `json:"account_mode"`
 	CodexAccountID  string `json:"codex_account_id"`
 	ClaudeAccountID string `json:"claude_account_id"`
 	AgyAccountID    string `json:"agy_account_id"`
@@ -1328,6 +1350,10 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 	source, ok := domain.NormalizeModelSource(input.ModelSource)
 	if !ok {
 		return OnboardingPet{}, ErrOnboardingModel
+	}
+	input, err = s.onboardingPetSelection(ctx, source, input)
+	if err != nil {
+		return OnboardingPet{}, err
 	}
 	// A host-login runtime is checked against the pet workspace's saved probe;
 	// refresh it when it predates a CLI installed after AHA started.
@@ -1374,6 +1400,43 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 		return OnboardingPet{}, fmt.Errorf("%w: %v", ErrOnboardingPet, err)
 	}
 	return s.onboardingPet(ctx), nil
+}
+
+// onboardingPetSelection checks the backend and account mode the guide sends
+// alongside the model. Both are optional (older callers never sent them):
+//   - backend, when set, must be the backend the source runs on: codex for
+//     official, claude for claude_native, agy for agy_native, and the stored
+//     model's backend for a Provider model;
+//   - account_mode "workspace" means the runtime host's own CLI login, so any
+//     managed account ID that came along is dropped rather than silently
+//     switching the pet onto a managed account; "managed" keeps them.
+//
+// Provider models carry no account, so account_mode is ignored for them.
+func (s *Service) onboardingPetSelection(ctx context.Context, source string, input OnboardingPetInput) (OnboardingPetInput, error) {
+	input.Backend = strings.TrimSpace(input.Backend)
+	input.AccountMode = strings.TrimSpace(input.AccountMode)
+	switch input.AccountMode {
+	case "", domain.AccountModeWorkspace, domain.AccountModeManaged:
+	default:
+		return input, ErrOnboardingModel
+	}
+	if input.Backend != "" {
+		want := map[string]string{domain.ModelSourceOfficial: "codex", domain.ModelSourceClaudeNative: "claude", domain.ModelSourceAgyNative: "agy"}[source]
+		if want == "" {
+			if modelID := strings.TrimSpace(input.ModelID); modelID != "" {
+				if model, err := s.store.Model(ctx, modelID); err == nil {
+					want = strings.TrimSpace(model.Backend)
+				}
+			}
+		}
+		if want != "" && input.Backend != want {
+			return input, ErrOnboardingModel
+		}
+	}
+	if source != domain.ModelSourceProvider && input.AccountMode == domain.AccountModeWorkspace {
+		input.CodexAccountID, input.ClaudeAccountID, input.AgyAccountID = "", "", ""
+	}
+	return input, nil
 }
 
 // seedOnboardingPetIdentity writes the owner's naming and personality

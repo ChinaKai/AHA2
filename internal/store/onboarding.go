@@ -89,3 +89,23 @@ func (s *Store) OnboardingTask(ctx context.Context) (domain.Task, error) {
 	}
 	return s.Task(ctx, id)
 }
+
+// FirstOwnerTask returns the owner's earliest Task in a user project, however
+// it was created: the guide's template Task or one made on the Tasks page.
+// Pet, system, channel and knowledge Tasks and read-only mirrors don't count.
+func (s *Store) FirstOwnerTask(ctx context.Context) (domain.Task, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT t.id FROM tasks t
+		JOIN workspaces w ON w.id=t.workspace_id JOIN projects p ON p.id=t.project_id
+		WHERE w.read_only=0 AND t.id<>'task_pet' AND t.project_id<>'project_pet'
+		AND p.project_type NOT IN ('system','channel','knowledge')
+		AND NOT EXISTS(SELECT 1 FROM owner_assistants WHERE pet_task_id=t.id)
+		ORDER BY t.created_at,t.id LIMIT 1`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Task{}, nil
+	}
+	if err != nil {
+		return domain.Task{}, err
+	}
+	return s.Task(ctx, id)
+}

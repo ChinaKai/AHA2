@@ -872,8 +872,11 @@ function loadOnboarding(): Promise<OnboardingChecklist> {
 }
 
 async function refreshOnboarding(): Promise<void> {
-  if (!state.auth?.authenticated || (state.view !== "tasks" && state.view !== "projects")) return;
+  if (!state.auth?.authenticated) return;
   try {
+    // A guide hidden behind its return bar ("Hide for now") follows the owner
+    // to every page, also after a reload.
+    if (state.view !== "tasks" && state.view !== "projects" && sessionStorage.getItem("aha2.onboarding.parked") !== "1") return;
     const guide = await loadOnboarding();
     if (state.auth?.authenticated) await guide.refresh();
   } catch {
@@ -4378,7 +4381,7 @@ function shell(content: string, options: {taskShell?: boolean; taskBand?: string
     ${taskShell ? "" : `<div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin="${SIDEBAR_MIN_WIDTH}" aria-valuemax="${SIDEBAR_MAX_WIDTH}" aria-valuenow="${state.sidebarWidth}" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>`}
     ${taskShell ? (options.taskBand || "") : ""}
     <header class="mobile-header"><div class="brand-lockup"><span class="brand-mark"><img src="/assets/aha-logo.svg" alt=""></span><strong>AHA</strong></div><button id="mobile-context" class="icon-button">${icon("menu")}</button></header>
-    <main class="workspace">${resourceStatusHTML()}${onboarding?.showReturn ? `<div class="onboarding-return-bar"><span>${t("onboarding.openDetail")}</span><button type="button" class="primary" data-onboarding-return>${t("onboarding.return")}</button></div>` : ""}${banner()}${content}</main>
+    <main class="workspace">${resourceStatusHTML()}${onboarding?.bar(state.view, state.selectedTask?.task.id) || ""}${banner()}${content}</main>
     <button type="button" class="command-palette-fab" data-command-palette-open aria-label="${t("palette.ariaLabel")}（${commandPaletteShortcutLabel()}）" title="${t("palette.placeholder")}">${icon("search")}</button>
     <nav class="bottom-nav">${mobileNav.map(([view, glyph, label]) => navButton(view, glyph, label)).join("")}</nav>
   </div>`;

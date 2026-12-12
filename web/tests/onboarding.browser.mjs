@@ -5,9 +5,12 @@ import {resolve} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {pathToFileURL} from "node:url";
 
-// The setup guide (task-1099): a centered four-step dialog. A fake server
-// stands in for the onboarding API so the test can install a CLI, sign in and
-// create the first task between two reads.
+// The setup guide (task-1099, reworked in task-1102): a centered four-step
+// dialog that hides behind a context bar at the top of the page instead of
+// closing for good, walks the real Projects and Tasks pages in step 3, shows a
+// quick tour on the first Task and asks before finishing. A fake server
+// stands in for the onboarding API so the test can install a CLI, sign in,
+// add a workspace and create the first task between two reads.
 const root = resolve(import.meta.dirname, "../..");
 const {chromium} = await import(pathToFileURL(process.env.AHA_PLAYWRIGHT_MODULE || resolve(root, ".tools/web-validation/node_modules/playwright/index.mjs")));
 
@@ -17,9 +20,14 @@ const mock = {
   proxy: {...storedProxy}, proxyWrites: [], network: {reachable: true, delays: []}, networkChecks: 0,
   pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false, remoteReady: false, petOnSSH: false,
   workspace: false, task: false, taskRequests: [], refreshReads: 0, slowPlainRead: false, plainInFlight: 0,
+  noWorkspace: false, firstTask: false, guideMissesFirstTask: false, language: "en-US",
 };
 const workspace = {id: "workspace_starter_test", project_id: "project_starter", name: "Starter Workspace", root_path: "/aha/data/starter-workspaces/workspace_starter_test", transport: "native", locality: "local"};
 const remote = {id: "workspace_remote_test", project_id: "project_remote", name: "Build box", root_path: "/home/owner/repo", transport: "ssh", locality: "remote"};
+// The first Task as the Tasks page creates it (task-1102): an ordinary Task.
+const firstTask = {id: "task_first_test", code: "task-001", project_id: remote.project_id, workspace_id: remote.id, title: "Read the README", status: "waiting_user",
+  collaboration_mode: "single", max_agents: 1, original_request: "Summarize README.md", current_goal: "Summarize README.md", task_branch: "",
+  runtime_config_snapshot_id: "runtime-1", total_tokens: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString()};
 const task = {id: "task_starter_test", project_id: workspace.project_id, workspace_id: workspace.id, title: "Explore this workspace", status: "active", isolation: "inplace", collaboration_mode: "single", max_agents: 1};
 
 function proxySummary() {
@@ -48,9 +56,9 @@ function onboardingView() {
   ];
   const sources = backends.flatMap(item => item.sources);
   const ready = sources.filter(item => item.ready);
-  const workspaces = mock.workspace ? [workspace, remote] : [remote];
+  const workspaces = mock.noWorkspace ? [] : mock.workspace ? [workspace, remote] : [remote];
   return {
-    show_automatically: !mock.dismissedAt && !mock.task, onboarding_dismissed_at: mock.dismissedAt, host_os: mock.hostOS,
+    show_automatically: !mock.dismissedAt && !mock.task && !mock.firstTask, onboarding_dismissed_at: mock.dismissedAt, host_os: mock.hostOS,
     backend_cli: mock.cli, models: [], backends, recommended: codexReady ? workspaceCodex : ready[0],
     recommended_pet: ready.find(item => item.pet_supported),
     proxy: proxySummary(),
@@ -61,6 +69,9 @@ function onboardingView() {
     workspace_git: {[remote.id]: true, [workspace.id]: mock.starterGit},
     starter_git: mock.starterGit,
     task_id: mock.task ? task.id : undefined, task_workspace_id: mock.task ? workspace.id : undefined, task_status: mock.task ? "active" : undefined,
+    first_task_id: mock.task ? task.id : mock.firstTask && !mock.guideMissesFirstTask ? firstTask.id : undefined,
+    first_task_title: mock.task ? task.title : mock.firstTask ? firstTask.title : undefined,
+    first_task_status: mock.task ? task.status : mock.firstTask ? firstTask.status : undefined,
   };
 }
 
@@ -84,12 +95,23 @@ const server = createServer(async (request, response) => {
     response.setHeader("Set-Cookie", "onboarding-test=1; Path=/; HttpOnly; SameSite=Lax");
     return json({username: "owner", csrf_token: "csrf"}, 201);
   }
-  if (pathname === "/api/v1/settings/general") return json({general: {language: "en-US"}});
+  if (pathname === "/api/v1/settings/general") return json({general: {language: mock.language}});
   if (pathname === "/api/v1/system") return json({system: {}});
   if (pathname === "/api/v1/assistant") return json({assistant: {character: "none", pet_enabled: false}, models: []});
   if (pathname === "/api/v1/projects") return json({projects: [{id: remote.project_id, name: remote.name, project_type: "git"}, ...(mock.workspace ? [{id: workspace.project_id, name: workspace.name, project_type: "folder"}] : [])]});
   if (pathname === "/api/v1/workspaces") return json({workspaces: mock.workspace ? [workspace, remote] : [remote]});
-  if (pathname === "/api/v1/tasks") return json({tasks: mock.task ? [task] : []});
+  if (pathname === "/api/v1/tasks") return json({tasks: mock.task ? [task] : mock.firstTask ? [firstTask] : []});
+  if (pathname === `/api/v1/tasks/${firstTask.id}` && request.method === "GET") {
+    return json({task: firstTask, turns: [], agents: [{agent_id: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}], latest_round: null, hardware: [], memory: {current_goal: firstTask.current_goal}});
+  }
+  if (pathname.startsWith(`/api/v1/tasks/${firstTask.id}/`)) {
+    // Just enough of a Task detail page to render it.
+    if (pathname.endsWith("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
+    if (pathname.endsWith("/channel-routes")) return json({ok: true, destinations: [], route: null, contacts: [], members: []});
+    if (pathname.endsWith("/agents")) return json({agents: [{agent_id: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}]});
+    if (pathname.endsWith("/context")) return json({context: {}});
+    if (pathname.endsWith("/events")) return json({events: [], cursor: 0});
+  }
   if (pathname === "/api/v1/agy-accounts") return json({accounts: [], local_login: null, local_usage: null});
   if (pathname === "/api/v1/settings/proxy") return json({ok: true, proxy: mock.proxy});
   if (pathname === "/api/v1/onboarding/proxy") {
@@ -358,6 +380,10 @@ try {
   await page.locator(".models-page").waitFor();
   const returnBar = page.locator(".onboarding-return-bar");
   await returnBar.waitFor();
+  // The bar says how to add a model on this page.
+  assert.equal(await returnBar.getAttribute("data-onboarding-page"), "models");
+  await returnBar.getByText(/Connect a model here: .*Add provider.*API Base URL and API Key/).waitFor();
+  assert.equal(mock.dismissedAt, null, "leaving for the Models page never ends the guide");
   mock.codexAccount = true;
   refreshes = mock.refreshReads;
   await returnBar.getByRole("button", {name: "Return to setup"}).click();
@@ -370,10 +396,17 @@ try {
   await dialog.locator("#onboarding-pet-source").selectOption("codex_account:acc1");
   await dialog.locator("#onboarding-pet-name").fill("Mochi");
   await dialog.locator("#onboarding-pet-personality").fill("quiet");
+  // Step three starts without any workspace.
+  mock.noWorkspace = true;
   await dialog.locator("#onboarding-pet-wake").click();
   await dialog.locator("#onboarding-pet-ready").getByText("Your pet is ready · Mochi").waitFor();
-  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.account_mode, item.codex_account_id, item.wire_model, item.name, item.personality]),
-    [["official", "managed", "acc1", "gpt-5", "Mochi", "quiet"]]);
+  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.account_mode, item.codex_account_id, item.wire_model, item.backend, item.name, item.personality]),
+    [["official", "managed", "acc1", "gpt-5", "codex", "Mochi", "quiet"]]);
+  // The request body is exactly what the server's OnboardingPetInput declares
+  // (internal/app/onboarding.go); its decoder refuses any other field, which
+  // is how backend/account_mode used to fail with invalid_json.
+  assert.deepEqual(Object.keys(mock.petRequests[0]).sort(),
+    ["account_mode", "agy_account_id", "backend", "claude_account_id", "codex_account_id", "model_id", "model_source", "name", "personality", "wire_model"]);
   assert.equal(await dialog.locator(".onboarding-progress li").nth(1).evaluate(element => element.classList.contains("done")), true);
 
   // A second tab follows the guide over BroadcastChannel.
@@ -381,63 +414,132 @@ try {
   await second.goto(url);
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
 
-  // 8. Step three. A WSL/SSH workspace offers what its own host has (DSH
-  // here), even though the AHA host lacks that CLI.
+  // 8. Step three walks the real flow: no form inside the dialog, only where
+  // things stand and buttons to the Projects and Tasks pages.
   await dialog.locator("#onboarding-next").click();
-  await dialog.locator("#onboarding-mode-existing").check();
-  await dialog.locator("#onboarding-workspace-choice").selectOption(remote.id);
-  assert.deepEqual(await dialog.locator("#onboarding-task-source option").allTextContents(), ["DSH · Provider · Gateway / dsh-chat"]);
-  assert.equal(await dialog.locator("#onboarding-create-task").isEnabled(), true);
-  await dialog.locator("#onboarding-mode-path").check();
-  await dialog.locator("#onboarding-folder").fill("/missing");
-  await dialog.locator("#onboarding-create-task").click();
-  await dialog.getByText("The server has no folder at this path.").waitFor();
-  assert.equal(await dialog.locator("#onboarding-folder").inputValue(), "/missing");
-  await dialog.locator("#onboarding-mode-remote").check();
-  await dialog.getByText(/remote workspace runs the CLI on that host/).waitFor();
-  await dialog.locator("#onboarding-mode-starter").check();
-  // agy needs a Git repository; without git on the host the starter folder is
-  // a plain folder, so the guide refuses before creating anything.
-  await dialog.locator("#onboarding-task-source").selectOption("workspace:agy");
-  await dialog.locator("#onboarding-agy-git").getByText(/agy runs read-only tasks only in a Git repository/).waitFor();
-  assert.equal(await dialog.locator("#onboarding-create-task").isDisabled(), true);
-  await dialog.locator("#onboarding-task-source").selectOption("workspace:codex");
-  assert.equal(await dialog.locator("#onboarding-agy-git").count(), 0);
-  assert.match(await dialog.locator(".onboarding-readonly").innerText(), /\.aha2-context\/.*\.git\/info\/exclude/s);
-  assert.equal(await dialog.locator("#onboarding-task-request").inputValue(), "Outline this folder's structure, main modules and recent changes. If there is a README, summarize it first.");
-  await dialog.locator("#onboarding-create-task").evaluate(button => {
-    button.click();
-    button.click();
-  });
-  await dialog.getByText(/verifying its read-only permissions/).waitFor();
-  await dialog.locator("#onboarding-open-task").waitFor();
-  assert.equal(mock.taskRequests.length, 1);
-  assert.deepEqual([mock.taskRequests[0].model_source, mock.taskRequests[0].account_mode, mock.taskRequests[0].start_mode, mock.taskRequests[0].workspace_id],
-    ["official", "workspace", "auto", workspace.id]);
-  await dialog.getByText("First task created: Explore this workspace").waitFor();
+  assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
+  await dialog.locator("#onboarding-workspace-empty").getByText(/No workspace yet/).waitFor();
+  assert.equal(await dialog.locator("#onboarding-task-form, #onboarding-create-task, #onboarding-mode-starter").count(), 0, "the black-box task form is gone");
+  const projectsButton = dialog.locator("#onboarding-projects");
+  assert.equal(await projectsButton.textContent(), "Create a project and workspace on the Projects page");
+  assert.equal(await projectsButton.evaluate(element => element.classList.contains("primary")), true);
+  assert.equal(await dialog.locator("#onboarding-next").count(), 0);
+  await dialog.locator("#onboarding-skip").waitFor();
+  await projectsButton.click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.locator(".onboarding-return-bar[data-onboarding-page=\"projects\"]").getByText(/Choose New project first/).waitFor();
+  assert.equal(mock.dismissedAt, null);
+  // The owner adds a workspace there, then follows the bar to the Tasks page.
+  mock.noWorkspace = false;
+  await returnBar.getByRole("button", {name: "Go to Tasks"}).click();
+  await page.locator(".onboarding-return-bar[data-onboarding-page=\"tasks\"]").getByText(/Choose Create Task at the top right/).waitFor();
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  await dialog.locator("#onboarding-workspace-ready").getByText("Ready: 1 workspace(s) (Build box).").waitFor();
+  assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
+  assert.equal(await dialog.locator("#onboarding-projects").textContent(), "Open the Projects page");
+  assert.equal(await dialog.locator("#onboarding-tasks").evaluate(element => element.classList.contains("primary")), true);
+  await dialog.locator("#onboarding-tasks").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.locator(".onboarding-return-bar[data-onboarding-page=\"tasks\"]").waitFor();
+  // The first task is made on the Tasks page, not through the guide's API.
+  mock.firstTask = true;
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.locator("#onboarding-task-created").getByText("First task created: Read the README").waitFor();
+  assert.equal(await dialog.locator(".onboarding-progress li").nth(2).evaluate(element => element.classList.contains("done")), true);
+  assert.equal(await dialog.locator("#onboarding-next").textContent(), "Next: Ready");
+  assert.equal(mock.taskRequests.length, 0, "step 3 no longer creates tasks itself");
 
-  // 9. Step four summarizes and offers the advanced entry points.
-  await dialog.locator("#onboarding-next").click();
+  // 9. Opening the first task keeps the guide: the return bar says what this
+  // page is, and a quick tour sits on top until "Got it".
+  await dialog.locator("#onboarding-open-task").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  const taskBar = page.locator(".onboarding-return-bar[data-onboarding-page=\"task-first\"]");
+  await taskBar.getByText(/This is your first task/).waitFor();
+  const tour = page.locator(".onboarding-tour");
+  await tour.waitFor();
+  assert.equal(await tour.locator("li").count(), 3);
+  assert.match(await tour.innerText(), /Conversation[\s\S]*Side panel[\s\S]*Extensions/);
+  assert.equal(mock.dismissedAt, null, "opening the first task must not end the guide");
+  // The Task shares the screen with the bar and the tour: its composer stays in view.
+  const composerFits = target => target.evaluate(() => {
+    const composer = document.querySelector("#message-form").getBoundingClientRect();
+    const nav = document.querySelector(".bottom-nav");
+    const limit = nav && getComputedStyle(nav).display !== "none" ? nav.getBoundingClientRect().top : innerHeight;
+    return composer.bottom <= limit + 1 ? true : {composer: composer.bottom, limit};
+  });
+  assert.equal(await composerFits(page), true, "desktop composer pushed off screen");
+  await tour.getByRole("button", {name: "Got it"}).click();
+  await tour.waitFor({state: "detached"});
+  assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.tour-seen")), "1");
+  await taskBar.waitFor();
+  // Back from the first task the guide goes on with the last step.
+  await taskBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  await dialog.locator(".onboarding-summary").waitFor();
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "3");
-  assert.match(await dialog.locator(".onboarding-summary").innerText(), /Codex · Host sign-in[\s\S]*Mochi[\s\S]*Explore this workspace/);
+  assert.equal(await page.locator(".onboarding-tour").count(), 0, "the tour stays away once acknowledged");
+
+  // 10. Step four: one primary button, no duplicate "Open first task".
+  assert.match(await dialog.locator(".onboarding-summary").innerText(), /Codex · Host sign-in[\s\S]*Mochi[\s\S]*Read the README · Waiting for input/);
+  assert.equal(await dialog.locator("#onboarding-open-task, #onboarding-workbench").count(), 0);
+  await dialog.locator("#onboarding-summary-task").waitFor();
+  await dialog.locator("#onboarding-say-hello").waitFor();
+  assert.deepEqual(await dialog.locator(".onboarding-body button.primary, .onboarding-foot button.primary").allTextContents(), ["Finish setup"]);
   assert.equal(await dialog.locator(".onboarding-cards button").count(), 6);
-  await dialog.getByRole("button", {name: "Say hello to your pet"}).waitFor();
   assert.doesNotMatch(await dialog.innerText(), /\p{Script=Han}/u);
+  // An explore card leaves the guide behind the bar, not dismissed.
+  await dialog.locator('.onboarding-cards [data-onboarding-go="mail"]').click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.locator(".onboarding-return-bar").getByText("Setup guide hidden · step 4: Ready. Come back any time.").waitFor();
+  assert.equal(mock.dismissedAt, null, "an explore card must not end the guide");
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  // Escape hides the guide too, and "Hide for now" survives a reload.
+  await dialog.locator("#onboarding-park").waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await returnBar.waitFor();
+  assert.equal(mock.dismissedAt, null, "Escape must not end the guide");
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  assert.equal(await dialog.locator("#onboarding-park").textContent(), "Hide for now");
+  await dialog.locator("#onboarding-park").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.reload();
+  await page.locator(".onboarding-return-bar").waitFor();
+  await delay(400);
+  assert.equal(await page.locator("dialog.onboarding-dialog[open]").count(), 0, "a hidden guide does not pop up again on reload");
+  assert.equal(mock.dismissedAt, null);
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  await dialog.locator('[data-onboarding-step="3"]').click();
+  // Finishing asks first and says how to reopen the guide.
+  await dialog.locator("#onboarding-finish").click();
+  const confirmBody = dialog.locator("#onboarding-confirm-body");
+  await confirmBody.waitFor();
+  assert.match(await confirmBody.textContent(), /Settings ⚙ at the bottom left → Open setup checklist, or press Ctrl\+K and search for “setup”/);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "onboarding-finish-confirm");
+  assert.equal(mock.dismissedAt, null, "the confirmation has not dismissed anything yet");
+  await page.keyboard.press("Escape");
+  await confirmBody.waitFor({state: "detached"});
+  assert.equal(await dialog.isVisible(), true, "Escape backs out of the confirmation only");
+  await dialog.locator("#onboarding-finish").click();
+  // The second tab opened on its own; the first task turns
+  // show_automatically off, but a guide in progress must stay until finished.
+  assert.equal(await second.evaluate(() => document.querySelector("dialog.onboarding-dialog")?.open), true, "an auto-opened guide survives the first task");
   // The second tab's own polling would also see the dismissal; cut it off so
   // only the BroadcastChannel message can close its dialog.
-  // The second tab opened on its own; creating the first task turns
-  // show_automatically off, but a guide in progress must stay until finished.
-  await second.waitForFunction(() => document.querySelectorAll(".onboarding-progress li")[2]?.classList.contains("done"), null, {timeout: 10000});
-  assert.equal(await second.evaluate(() => document.querySelector("dialog.onboarding-dialog")?.open), true, "an auto-opened guide survives the first task");
   const blockSecondGuideReads = route => route.abort();
   await second.route(/\/api\/v1\/onboarding(\?|$)/, blockSecondGuideReads);
-  await dialog.locator("#onboarding-finish").click();
+  await dialog.locator("#onboarding-finish-confirm").click();
   await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   await second.unroute(/\/api\/v1\/onboarding(\?|$)/, blockSecondGuideReads);
   assert.ok(mock.dismissedAt, "finishing persists the dismissal");
+  assert.equal(await page.locator(".onboarding-return-bar").count(), 0, "a finished guide leaves no return bar");
 
-  // 10. A dismissed guide stays closed after a reload, without downloading
+  // 11. A dismissed guide stays closed after a reload, without downloading
   // its stylesheet, and reopens from the palette.
   const guideStyles = [];
   second.on("request", request => { if (new URL(request.url()).pathname === "/onboarding.css") guideStyles.push(request.url()); });
@@ -451,18 +553,20 @@ try {
   await second.locator("#command-palette-input").press("Enter");
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
   assert.equal(guideStyles.length, 1, "reopening loads the guide stylesheet");
-  await second.locator("dialog.onboarding-dialog[open] #onboarding-dismiss").click();
+  // A reopened guide hides behind the bar like any other.
+  await second.locator("dialog.onboarding-dialog[open] #onboarding-park").click();
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await second.locator(".onboarding-return-bar").waitFor();
   assert.deepEqual(pageErrors, []);
   await context.close();
 
-  // 11. Interface scale 150%: still centered and inside the viewport. The
+  // 12. Interface scale 150%: still centered and inside the viewport. The
   // server runs on Windows here, so install commands switch to PowerShell.
   mock.scale = "150";
   mock.hostOS = "windows";
   mock.cli.claude = mock.cli.agy = false;
   mock.dismissedAt = null;
-  mock.task = false;
+  mock.task = mock.firstTask = false;
   const scaled = await browser.newContext({locale: "en-US", viewport: {width: 1600, height: 1000}});
   await scaled.addCookies([{name: "onboarding-test", value: "1", url}]);
   const scaledPage = await scaled.newPage();
@@ -480,7 +584,7 @@ try {
   }
   await scaled.close();
 
-  // 12. A phone gets a full-screen dialog.
+  // 13. A phone gets a full-screen dialog.
   mock.scale = "";
   const phone = await browser.newContext({locale: "en-US", viewport: {width: 390, height: 800}});
   await phone.addCookies([{name: "onboarding-test", value: "1", url}]);
@@ -492,10 +596,10 @@ try {
   assert.equal(box.overflow, false);
   await phone.close();
 
-  // 13. The pet runs on an SSH host that has agy while the AHA host has no
+  // 14. The pet runs on an SSH host that has agy while the AHA host has no
   // CLI at all: the source is not ready for local tasks but pet_supported,
   // so the guide opens on step 2, offers it and wakes the pet with it.
-  Object.assign(mock, {dismissedAt: null, task: false, remoteReady: false, codexAccount: false, petOnSSH: true, petRequests: []});
+  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, remoteReady: false, codexAccount: false, petOnSSH: true, petRequests: []});
   mock.cli = {claude: false, codex: false, agy: false, dsh: false};
   mock.pet = {enabled: false, activated: false, name: ""};
   const sshPet = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
@@ -514,7 +618,39 @@ try {
   await sshDialog.locator("#onboarding-pet-ready").waitFor();
   assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.wire_model, item.agy_account_id || ""]), [["agy_native", "default", ""]]);
   await sshPet.close();
-  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, remote workspace sources, agy needs Git, auto-started read-only task, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
+  // 15. On a phone, the first task opened straight from the Tasks page,
+  // created after the guide's last read: opening it re-reads the guide once,
+  // and the bar and the quick tour follow.
+  // The Chinese copy this time.
+  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, petRequests: [], language: "zh-CN"});
+  mock.pet = {enabled: true, activated: true, name: "Mochi"};
+  const fromList = await browser.newContext({locale: "zh-CN", viewport: {width: 390, height: 800}});
+  await fromList.addCookies([{name: "onboarding-test", value: "1", url}]);
+  const listPage = await fromList.newPage();
+  const listErrors = [];
+  listPage.on("pageerror", error => listErrors.push(error.message));
+  await listPage.goto(url);
+  const listDialog = listPage.locator("dialog.onboarding-dialog[open]");
+  await listDialog.locator("#onboarding-tasks").waitFor();
+  assert.equal(await listDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
+  assert.equal(await listDialog.locator("#onboarding-park").textContent(), "暂时收起");
+  await listDialog.locator("#onboarding-tasks").click();
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="tasks"]').getByText(/点右上角「创建任务」/).waitFor();
+  // The task exists, but the guide has not seen it yet.
+  Object.assign(mock, {firstTask: true, guideMissesFirstTask: true});
+  await listPage.reload();
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="tasks"]').waitFor();
+  mock.guideMissesFirstTask = false;
+  await listPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').getByText(/这是你的首个任务/).waitFor();
+  await listPage.locator(".onboarding-tour").getByText("首个任务速览").waitFor();
+  assert.match(await listPage.locator(".onboarding-tour").innerText(), /主对话区[\s\S]*右侧面板[\s\S]*扩展能力/);
+  assert.equal(await listPage.locator(".onboarding-tour").getByRole("button", {name: "知道了"}).count(), 1);
+  assert.equal(await composerFits(listPage), true, "phone composer hidden behind the bottom navigation");
+  assert.equal(mock.dismissedAt, null);
+  assert.deepEqual(listErrors, []);
+  await fromList.close();
+  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

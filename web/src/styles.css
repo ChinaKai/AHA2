@@ -4167,8 +4167,8 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 
 /* onboarding:start */
 /* Only the setup guide uses these rules. The build moves them to
-   onboarding.css, which main.ts loads together with the onboarding chunk;
-   the return bar is only shown after that load as well. */
+   onboarding.css, which the onboarding chunk loads when it first shows the
+   dialog, the return bar or the first-task tour. */
 dialog.onboarding-dialog { width: min(720px,calc(calc(100 * var(--layout-vw)) - 32px)); max-height: calc(calc(100 * var(--layout-dvh)) - 32px); overflow: hidden; }
 dialog.onboarding-dialog[open] { display: flex; flex-direction: column; }
 .onboarding-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px 10px; }
@@ -4199,7 +4199,6 @@ dialog.onboarding-dialog[open] { display: flex; flex-direction: column; }
 .onboarding-proxy-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
 dialog.onboarding-dialog form.onboarding-proxy-form { margin-top: 8px; padding: 0; }
 dialog.onboarding-dialog form.onboarding-form { padding: 0; }
-.onboarding-modes { margin: 0; }
 .onboarding-backends { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .onboarding-backend { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--color-border); border-radius: var(--radius-card); }
 .onboarding-backend.ready { border-color: var(--color-success-ink); background: var(--color-success-soft); }
@@ -4214,9 +4213,6 @@ dialog.onboarding-dialog form.onboarding-form { padding: 0; }
 .onboarding-empty { padding: 10px 12px; border-radius: var(--radius-card); background: var(--color-warning-soft); color: var(--color-warning-ink); }
 .onboarding-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .onboarding-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 12px; }
-.onboarding-modes { margin: 0 0 6px; padding: 8px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); }
-.onboarding-modes legend { padding: 0 6px; font-size: 13px; font-weight: 700; }
-.onboarding-readonly { padding: 8px 10px; border-left: 3px solid var(--color-accent); background: var(--color-accent-soft); }
 .onboarding-summary { display: grid; gap: 6px; margin: 0; }
 .onboarding-summary div { display: grid; grid-template-columns: 96px minmax(0,1fr); gap: 8px; align-items: baseline; }
 .onboarding-summary dt, .onboarding-summary dd { margin: 0; padding: 0; font-size: 13px; line-height: 1.5; }
@@ -4230,6 +4226,28 @@ dialog.onboarding-dialog form.onboarding-form { padding: 0; }
 .onboarding-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--color-border); }
 .onboarding-foot-spacer { flex: 1 1 auto; }
 .onboarding-return-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 0 0 12px; padding: 10px 14px; border: 1px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-accent-soft); color: var(--color-accent-ink); }
+.onboarding-bar-hint { flex: 1 1 320px; min-width: 0; margin: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.onboarding-bar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.onboarding-tour { margin: 0 0 12px; padding: 12px 14px; border: 1px solid var(--color-border); border-left: 3px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-surface); }
+.onboarding-tour-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.onboarding-tour h2 { margin: 0; font-size: 14px; }
+.onboarding-tour ol { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px 16px; margin: 8px 0 0; padding-inline-start: 18px; font-size: 13px; line-height: 1.5; }
+.onboarding-tour strong { display: block; }
+.onboarding-flow { display: grid; gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; counter-reset: onboarding-flow; }
+.onboarding-flow > li { padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); counter-increment: onboarding-flow; }
+.onboarding-flow > li.done { border-color: var(--color-success-ink); background: var(--color-success-soft); }
+.onboarding-body .onboarding-flow h4 { margin: 0 0 4px; color: var(--color-text); }
+.onboarding-flow h4::before { content: counter(onboarding-flow) ". "; }
+.onboarding-flow li.done h4::before { content: "✓ "; color: var(--color-success-ink); }
+.onboarding-summary .link-button { padding: 0 4px; border: 0; background: none; color: var(--color-accent-ink); font-size: inherit; text-decoration: underline; }
+/* On a Task page the bar and the tour share the screen with the Task: the
+   Task takes what is left instead of a full viewport, so the composer stays
+   in view. */
+body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) { display: flex; flex-direction: column; }
+body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > .task-screen { flex: 1 1 auto; min-height: 0; height: auto; }
+body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active .workspace > .onboarding-tour { flex: 0 0 auto; margin: 12px 28px 0; }
+.onboarding-confirm { flex: 1 1 100%; padding: 10px 12px; border: 1px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-accent-soft); }
+.onboarding-confirm p { margin: 4px 0 0; font-size: 13px; line-height: 1.5; }
 @media (max-width: 760px) {
   dialog.onboarding-dialog { width: calc(100 * var(--layout-vw)); max-width: none; height: calc(100 * var(--layout-dvh)); max-height: none; margin: 0; border: 0; border-radius: 0; }
   .onboarding-head, .onboarding-body, .onboarding-foot { padding-inline: 14px; }
@@ -4238,6 +4256,9 @@ dialog.onboarding-dialog form.onboarding-form { padding: 0; }
   .onboarding-progress-nav { padding-inline: 14px; }
   .onboarding-step-label { display: none; }
   .onboarding-progress .current .onboarding-step-label { display: inline; }
+  .onboarding-tour ol { grid-template-columns: minmax(0,1fr); }
+  body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active .workspace > .onboarding-tour { margin: 8px 8px 0; }
+  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) { height: calc(var(--visual-viewport-height) - var(--mobile-bottom-nav-height)); }
   .onboarding-grid, .onboarding-cards { grid-template-columns: minmax(0,1fr); }
 }
 /* onboarding:end */
