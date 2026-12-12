@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -313,6 +314,7 @@ func TestImportedExpiredCodexAccountRefreshesAfter401(t *testing.T) {
 					"context_window": 272000, "max_context_window": 872000,
 					"default_reasoning_level":    "low",
 					"supported_reasoning_levels": []map[string]string{{"effort": "low"}, {"effort": "high"}},
+					"service_tiers": []map[string]string{{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}},
 				},
 			}})
 		case "/oauth/token":
@@ -370,7 +372,8 @@ func TestImportedExpiredCodexAccountRefreshesAfter401(t *testing.T) {
 		t.Fatalf("quota was not normalized: %+v", got.Usage)
 	}
 	if len(got.AvailableModels) != 1 || got.AvailableModels[0].WireModel != "gpt-5.6-sol" ||
-		got.AvailableModels[0].MaxContextWindow != 872000 {
+		got.AvailableModels[0].MaxContextWindow != 872000 ||
+		!reflect.DeepEqual(got.AvailableModels[0].ServiceTiers, []domain.CodexServiceTier{{ID: "priority", Name: "Fast", Description: "2x speed, increased usage"}}) {
 		t.Fatalf("model catalog was not normalized: %+v", got.AvailableModels)
 	}
 	reopened, err := secrets.Open(path)

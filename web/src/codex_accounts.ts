@@ -327,10 +327,18 @@ export function bindCodexAccounts(options: {
   });
   if (stale.length) {
     void (async () => {
+      // One failing account must not keep the others' fresh models out of the
+      // shared state, so every account is tried and the lists always reload.
+      let failure: unknown;
       for (const account of stale) {
-        await refreshAccount(account.id, false);
+        try {
+          await refreshAccount(account.id, false);
+        } catch (error) {
+          failure ??= error;
+        }
       }
       await options.onChanged();
+      if (failure) throw failure;
     })().catch(error => options.setMessage("error", error instanceof Error ? error.message : String(error)));
   }
 }

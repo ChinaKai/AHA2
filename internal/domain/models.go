@@ -610,6 +610,51 @@ type CodexModelOption struct {
 	MaxContextWindow int64    `json:"max_context_window,omitempty"`
 	DefaultEffort    string   `json:"default_reasoning_effort,omitempty"`
 	ReasoningEfforts []string `json:"reasoning_efforts,omitempty"`
+	// ServiceTiers lists the extra service tiers the catalog offers for this
+	// model, such as Codex "Fast" (id priority). nil means the catalog did not
+	// say (older cached data), an empty list means the model has none.
+	ServiceTiers []CodexServiceTier `json:"service_tiers"`
+}
+
+// CodexServiceTier is one entry of a Codex model's service_tiers.
+type CodexServiceTier struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// CodexFastServiceTier is the tier AHA's Fast switch requests.
+const CodexFastServiceTier = "priority"
+
+// CodexServiceTiersFromCatalog turns a catalog's service_tiers and deprecated
+// additional_speed_tiers into the stored list. Both absent yields nil so the
+// result stays "unknown"; a present but empty list yields an empty slice.
+func CodexServiceTiersFromCatalog(serviceTiers *[]CodexServiceTier, speedTiers *[]string) []CodexServiceTier {
+	if serviceTiers == nil && speedTiers == nil {
+		return nil
+	}
+	result := []CodexServiceTier{}
+	seen := map[string]bool{}
+	if serviceTiers != nil {
+		for _, tier := range *serviceTiers {
+			id := strings.TrimSpace(tier.ID)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			result = append(result, CodexServiceTier{ID: id, Name: strings.TrimSpace(tier.Name), Description: strings.TrimSpace(tier.Description)})
+		}
+	}
+	if speedTiers != nil {
+		for _, tier := range *speedTiers {
+			// The deprecated field names the tier "fast"; it is requested as priority.
+			if strings.EqualFold(strings.TrimSpace(tier), "fast") && !seen[CodexFastServiceTier] {
+				seen[CodexFastServiceTier] = true
+				result = append(result, CodexServiceTier{ID: CodexFastServiceTier, Name: "Fast"})
+			}
+		}
+	}
+	return result
 }
 
 type ClaudeModelOption struct {
@@ -684,10 +729,10 @@ type RuntimeConfigSnapshot struct {
 	// column is retained so old snapshots load unchanged, but the runtime ignores
 	// it: Claude and Codex always deliver live inbox messages when the runner can
 	// stream stdin.
-	StreamInput         bool      `json:"stream_input"`
-	StreamIdleTimeoutMS int       `json:"stream_idle_timeout_ms"`
-	StreamMaxRetries    int       `json:"stream_max_retries"`
-	PermissionsJSON string `json:"-"`
+	StreamInput         bool   `json:"stream_input"`
+	StreamIdleTimeoutMS int    `json:"stream_idle_timeout_ms"`
+	StreamMaxRetries    int    `json:"stream_max_retries"`
+	PermissionsJSON     string `json:"-"`
 	// Fallback marks a snapshot created by the auth/rate-limit failover path.
 	// Such a snapshot may temporarily drive a channel Task while the primary is
 	// unavailable; the next owner message returns to the configured primary.

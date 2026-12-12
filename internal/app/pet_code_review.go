@@ -121,14 +121,20 @@ func (s *Service) PetRequestCodeReview(ctx context.Context, input PetRequestCode
 	default:
 		return PetCodeReviewResult{}, fmt.Errorf("filesystem 必须是 read-only、workspace-write 或 danger-full-access")
 	}
-	reasoningEffort := strings.ToLower(strings.TrimSpace(input.ReasoningEffort))
+	reasoningEffort, err := normalizeReasoningEffort(input.ReasoningEffort)
+	if err != nil {
+		return PetCodeReviewResult{}, err
+	}
 	if reasoningEffort == "" {
 		reasoningEffort = petCodeReviewReasoningEffort
 	}
-	switch reasoningEffort {
-	case "high", "xhigh", "max":
-	default:
-		return PetCodeReviewResult{}, fmt.Errorf("评审 reasoning_effort 必须是 high、xhigh 或 max")
+	// A review must stay strong: only known tiers at or above high qualify, and
+	// the review model must actually offer the chosen one.
+	if !reasoningEffortAtLeastHigh(reasoningEffort) {
+		return PetCodeReviewResult{}, fmt.Errorf("评审 reasoning_effort 至少为 high，可选：%s", reviewReasoningEfforts)
+	}
+	if err := checkDeclaredReasoningEffort(reasoningEffort, s.declaredReasoningEfforts(ctx, selection)); err != nil {
+		return PetCodeReviewResult{}, err
 	}
 	sourceAgent := "main"
 	sourceModelID := ""
@@ -403,10 +409,8 @@ func validatePetCodeReviewRuntime(sourceModelID, modelID, filesystem, effort, ap
 	default:
 		return fmt.Errorf("Review Task 的 filesystem 配置无效")
 	}
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "high", "xhigh", "max":
-	default:
-		return fmt.Errorf("Review Task 必须使用 high、xhigh 或 max 推理")
+	if !reasoningEffortAtLeastHigh(effort) {
+		return fmt.Errorf("Review Task 的推理强度至少为 high（%s）", reviewReasoningEfforts)
 	}
 	if approval != "never" {
 		return fmt.Errorf("Review Task 必须使用 never 审批")

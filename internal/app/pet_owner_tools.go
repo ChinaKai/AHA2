@@ -137,14 +137,12 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 	if modelID == "" && modelSource != domain.ModelSourceAgyNative && (modelSource != domain.ModelSourceClaudeNative || strings.TrimSpace(input.ClaudeAccountID) == "") {
 		modelID = assistant.ModelID
 	}
-	reasoningEffort := strings.ToLower(strings.TrimSpace(input.ReasoningEffort))
+	reasoningEffort, err := normalizeReasoningEffort(input.ReasoningEffort)
+	if err != nil {
+		return domain.Task{}, err
+	}
 	if reasoningEffort == "" {
 		reasoningEffort = petCreatedTaskReasoningEffort
-	}
-	switch reasoningEffort {
-	case "low", "medium", "high", "xhigh", "max":
-	default:
-		return domain.Task{}, fmt.Errorf("reasoning_effort 必须是 low、medium、high、xhigh 或 max")
 	}
 	filesystem := strings.TrimSpace(input.Filesystem)
 	if filesystem == "" {
@@ -187,6 +185,9 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 		ctx, input.ModelSource, modelID, input.WireModel, input.CodexAccountID,
 	)
 	if err != nil {
+		return domain.Task{}, err
+	}
+	if err := checkDeclaredReasoningEffort(reasoningEffort, s.declaredReasoningEfforts(ctx, selection)); err != nil {
 		return domain.Task{}, err
 	}
 	task, err := s.CreateTask(ctx, CreateTaskInput{

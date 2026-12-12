@@ -14,7 +14,7 @@ import (
 )
 
 const codexModelCatalogFixture = `{"models":[
-	{"slug":"later","visibility":"list","supported_in_api":true,"priority":10,"context_window":200000},
+	{"slug":"later","visibility":"list","supported_in_api":true,"priority":10,"context_window":200000,"additional_speed_tiers":["fast"]},
 	{"slug":"first","visibility":"list","supported_in_api":true,"priority":4,"display_name":"Duplicate"},
 	{"slug":"hidden","visibility":"hide","supported_in_api":true,"priority":0},
 	{"slug":"no-api","visibility":"list","supported_in_api":false,"priority":0},
@@ -23,15 +23,17 @@ const codexModelCatalogFixture = `{"models":[
 	{"slug":"default","visibility":"list","supported_in_api":true,"priority":0},
 	{"slug":"first","visibility":"list","supported_in_api":true,"priority":1,"display_name":"First model",
 	 "context_window":300000,"max_context_window":500000,"default_reasoning_level":"medium",
-	 "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"max"},{"effort":""}]}
+	 "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"max"},{"effort":""}],
+	 "service_tiers":[]}
 ]}`
 
 func TestParseCodexModelCatalog(t *testing.T) {
 	models, err := parseCodexModelCatalog(codexModelCatalogFixture)
 	want := []domain.CodexModelOption{
 		{WireModel: "first", DisplayName: "First model", ContextWindow: 300000, MaxContextWindow: 500000,
-			DefaultEffort: "medium", ReasoningEfforts: []string{"low", "medium", "max"}},
-		{WireModel: "later", DisplayName: "later", ContextWindow: 200000},
+			DefaultEffort: "medium", ReasoningEfforts: []string{"low", "medium", "max"}, ServiceTiers: []domain.CodexServiceTier{}},
+		{WireModel: "later", DisplayName: "later", ContextWindow: 200000,
+			ServiceTiers: []domain.CodexServiceTier{{ID: domain.CodexFastServiceTier, Name: "Fast"}}},
 	}
 	if err != nil || !reflect.DeepEqual(models, want) {
 		t.Fatalf("parsed models = %#v, err = %v", models, err)

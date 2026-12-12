@@ -1,4 +1,4 @@
-import {layoutPixels, layoutRect, layoutViewportWidth, layoutViewportHeight} from "./ui_helpers.js";
+import {createLatestLoader, layoutPixels, layoutRect, layoutViewportWidth, layoutViewportHeight} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {renderMarkdown} from "./markdown.js";
 import {t, tr} from "./i18n.js";
@@ -511,6 +511,9 @@ function bindEvents(): void {
     void openPetSettings();
   });
   window.addEventListener("aha:pet-settings", () => { void openPetSettings(); });
+  window.addEventListener("aha:accounts-changed", () => {
+    void petAccountsChanged().catch(error => console.error("reload pet model catalog failed", error));
+  });
   settingsPanel.querySelector("#assistant-settings-close")!.addEventListener("click", closePetSettings);
   settingsPanel.querySelector("#pet-settings-cancel")!.addEventListener("click", renderPetSettings);
   settingsPanel.querySelector<HTMLSelectElement>("#pet-runtime-workspace")!.addEventListener("change", () => {
@@ -731,15 +734,15 @@ function petModelSelection(): ModelSourceSelection {
   };
 }
 
-async function loadPetModelContext(force = false): Promise<void> {
-  if (petModelContext && !force) return;
-  if (petModelContextLoading && !force) return petModelContextLoading;
-  petModelContextLoading = (async () => {
-    const [picker, models, accounts, workspaces, claudeAccounts, agyAccounts] = await Promise.all([
-      loadPetModelPicker(), api.models(), api.codexAccounts(), api.workspaces(),
-      api.claudeAccounts().then(result => result.accounts || [], () => undefined),
-      api.agyAccounts().then(result => result.accounts || [], () => undefined),
-    ]);
+// Opening pet settings and an account refresh can both reload the catalog; a
+// slower older read must not overwrite the newer one.
+const loadLatestPetModelContext = createLatestLoader(
+  () => Promise.all([
+    loadPetModelPicker(), api.models(), api.codexAccounts(), api.workspaces(),
+    api.claudeAccounts().then(result => result.accounts || [], () => undefined),
+    api.agyAccounts().then(result => result.accounts || [], () => undefined),
+  ]),
+  ([picker, models, accounts, workspaces, claudeAccounts, agyAccounts]) => {
     petModelPicker = picker;
     petModelContext = {
       models: models.models || [],
@@ -748,12 +751,32 @@ async function loadPetModelContext(force = false): Promise<void> {
       agyAccounts,
       workspaces: workspaces.workspaces || [],
     };
-  })();
+  },
+);
+
+async function loadPetModelContext(force = false): Promise<void> {
+  if (petModelContext && !force) return;
+  if (petModelContextLoading && !force) return petModelContextLoading;
+  const request = loadLatestPetModelContext();
+  petModelContextLoading = request;
   try {
-    await petModelContextLoading;
+    await request;
   } finally {
-    petModelContextLoading = null;
+    if (petModelContextLoading === request) petModelContextLoading = null;
   }
+}
+
+// An account was refreshed, added or removed elsewhere. Open pet settings
+// reload the catalog now and redraw the pickers, unless the owner has already
+// edited the model fields (their draft wins; the next open reads fresh data).
+async function petAccountsChanged(): Promise<void> {
+  if (!petModelContext && !petModelContextLoading) return;
+  await loadPetModelContext(true);
+  if (settingsPanel.hidden || !settingsPanel.isConnected) return;
+  const current = savedPetSettings ? readPetSettings() : undefined;
+  const modelEdited = current && savedPetSettings && PET_MODEL_KEYS.some(key => current[key] !== savedPetSettings?.[key]);
+  if (!modelEdited) renderPetModelPicker();
+  renderPetFallbackModels();
 }
 
 function petRuntimeWorkspaceSelect(): HTMLSelectElement {
@@ -1093,6 +1116,7 @@ function readPetSettings() {
 }
 
 let savedPetSettings: ReturnType<typeof readPetSettings> | undefined;
+const PET_MODEL_KEYS = ["pet_model_source", "pet_model_id", "pet_wire_model", "pet_codex_account_id", "pet_claude_account_id", "pet_agy_account_id"] as const;
 let savingPetSettings = false;
 function updatePetSettingsDraft(event?: Event): void {
   if (settingsWakeMode) {
@@ -1103,7 +1127,7 @@ function updatePetSettingsDraft(event?: Event): void {
   settingsPanel.querySelector<HTMLElement>("#pet-delegate-lock")!.hidden = !settingsAllowDelegateAnswers.disabled;
   if (!savedPetSettings) return;
   const current = readPetSettings();
-  const modelKeys: ReadonlySet<string> = new Set(["pet_model_source", "pet_model_id", "pet_wire_model", "pet_codex_account_id", "pet_claude_account_id", "pet_agy_account_id"]);
+  const modelKeys: ReadonlySet<string> = new Set(PET_MODEL_KEYS);
   const changed = (Object.keys(current) as Array<keyof typeof current>)
     .filter(key => {
       if (key === "actions") return false;

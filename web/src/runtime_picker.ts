@@ -167,6 +167,97 @@ export function proxyOptionsHTML(enabled: boolean): string {
   return `<option value="disabled" ${enabled ? "" : "selected"}>关闭</option><option value="enabled" ${enabled ? "selected" : ""}>开启</option>`;
 }
 
+// Fallback tiers when the selected model does not declare its own list.
+export const DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
+export const CLAUDE_DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+// Trims, drops empty and non-string entries, and de-duplicates in catalog order.
+export function cleanEffortLevels(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const result: string[] = [];
+  for (const value of values) {
+    const level = typeof value === "string" ? value.trim() : "";
+    if (level && !result.includes(level)) result.push(level);
+  }
+  return result;
+}
+
+export type EffortModelSelection = {
+  backend: string;
+  source?: string;
+  codexModel?: CodexModelOption;
+  claudeModel?: ClaudeModelOption;
+  model?: Model;
+};
+
+// The one place that decides which reasoning tiers a Backend + source + model
+// offers. The picker, the Agent config form and its validation all call it, so
+// a model that declares max/ultra/persistent is offered and accepted everywhere.
+// agy has no effort control and gets an empty list.
+export function reasoningEffortLevels(selection: EffortModelSelection): string[] {
+  const {backend} = selection;
+  if (backend === "agy") return [];
+  const fallback = backend === "claude" ? CLAUDE_DEFAULT_EFFORT_LEVELS : DEFAULT_EFFORT_LEVELS;
+  let declared: string[] = [];
+  if (backend === "codex" && selection.source === "official") {
+    declared = cleanEffortLevels(selection.codexModel?.reasoning_efforts);
+  } else if (backend === "claude" && selection.source === "claude_native") {
+    declared = cleanEffortLevels(selection.claudeModel?.supported_effort_levels);
+  } else {
+    declared = cleanEffortLevels(selection.model?.capabilities?.reasoning_efforts);
+  }
+  return declared.length ? declared : [...fallback];
+}
+
+export const CODEX_FAST_SERVICE_TIER = "priority";
+
+// Whether a Codex Official model offers the Fast (priority) tier. A model whose
+// catalog did not report service tiers (older cached data, the CLI default
+// entry) keeps the switch, as before; one that reports a list without priority
+// does not.
+export function codexFastTier(model?: CodexModelOption): {supported: boolean; description: string} {
+  const tiers = model?.service_tiers;
+  if (!Array.isArray(tiers)) return {supported: true, description: ""};
+  const tier = tiers.find(item => item?.id === CODEX_FAST_SERVICE_TIER);
+  return {supported: Boolean(tier), description: String(tier?.description || "").trim()};
+}
+
+// Tiers for a stored selection before the picker has synced, used for the
+// first render of the Agent config form.
+export function runtimeSelectionEffortLevels(prefix: string, models: Model[], accounts: CodexAccount[], selection: RuntimeSelection): string[] {
+  const backend = String(selection.backend || "");
+  const source = String(selection.model_source || "env");
+  const codexModel = backend === "codex" && source === "official"
+    ? codexModelOptions(accounts, savedAccountChoice("official", selection), "").find(model => model.wire_model === selection.wire_model)
+    : undefined;
+  const claudeModel = backend === "claude" && source === "claude_native"
+    ? claudeOfficialCatalogs.get(prefix)?.models.find(model => model.wire_model === selection.wire_model)
+    : undefined;
+  const model = source === "env" ? models.find(item => item.id === selection.model_id) : undefined;
+  return reasoningEffortLevels({backend, source, codexModel, claudeModel, model});
+}
+
+// The tiers the effort select currently allows: the model's list plus a stored
+// tier the model does not declare, which is kept visible rather than dropped.
+export function runtimeEffortChoices(prefix: string): string[] | undefined {
+  const effort = document.querySelector<HTMLSelectElement>(`#${prefix}-effort`);
+  if (!effort?.dataset.effortLevels) return undefined;
+  let levels: string[] = [];
+  try {
+    levels = cleanEffortLevels(JSON.parse(effort.dataset.effortLevels));
+  } catch {
+    return undefined;
+  }
+  const saved = effort.dataset.savedEffort || "";
+  return saved && !levels.includes(saved) ? [...levels, saved] : levels;
+}
+
+export function effortOptionsHTML(levels: string[], saved: string, selected: string): string {
+  const extra = saved && !levels.includes(saved) ? saved : "";
+  return levels.map(level => option(level, level, level === selected)).join("") +
+    (extra ? option(extra, t("task.effort.undeclared", {effort: extra}), extra === selected) : "");
+}
+
 export function resolveReasoningEffort(
   effortLevels: string[],
   savedEffort: string,
@@ -293,12 +384,17 @@ export function runtimeBackendChoices(
   ])];
 }
 
+// Codex's catalog describes the tier per model (for example "2x speed,
+// increased usage"); this is the text when it does not.
+const FAST_MODE_SCOPE = "仅对 Codex 生效";
+const FAST_MODE_HELP = `更快，但按更高费率计费。${FAST_MODE_SCOPE}。`;
+
 // Fast is a Codex-only tier. The row is rendered on its own so the shared Agent
 // config form can place it in the collapsed advanced section while keeping the
 // id that syncRuntimeFields toggles.
 export function fastModeFieldHTML(prefix: string, checked: boolean, backend: string, className = ""): string {
   const runtimeClass = className ? ` ${className}` : "";
-  return `<label id="${prefix}-fast-mode-row" class="security-setting-toggle runtime-picker${runtimeClass}" ${backend === "codex" ? "" : "hidden"}><input name="fast_mode" type="checkbox" ${checked ? "checked" : ""}><span><strong>Fast 模式</strong><small>约 1.5 倍速度，但按更高费率计费。仅对 Codex 生效。</small></span></label>`;
+  return `<label id="${prefix}-fast-mode-row" class="security-setting-toggle runtime-picker${runtimeClass}" ${backend === "codex" ? "" : "hidden"}><input name="fast_mode" type="checkbox" ${checked ? "checked" : ""}><span><strong>Fast 模式</strong><small data-fast-mode-help>${FAST_MODE_HELP}</small></span></label>`;
 }
 
 export function runtimeFieldsHTML(
@@ -446,8 +542,6 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   // Fast follows the Backend the same way. It stays enabled while hidden rather
   // than disabled: a disabled checkbox drops out of the form, so saving an edit
   // made while another Backend is selected would clear a stored tier.
-  if (fastModeRow) fastModeRow.hidden = !supportsOfficial;
-  if (fastModeFold) fastModeFold.hidden = !supportsOfficial;
   envField.hidden = official || native || agy;
   modelSelect.disabled = envField.hidden;
   modelSelect.required = !envField.hidden;
@@ -519,6 +613,20 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
     if (!available.some(model => model.id === previousModel)) modelSelect.value = available[0]?.id || "";
   }
 
+  // Fast is a per-model Codex tier: hide and disable it for an Official model
+  // whose catalog lists service tiers without priority. Disabled keeps the
+  // checked state for a later model that has it, but submits no fast_mode.
+  const fast = codexFastTier(official && !accountUnavailable ? selectedCodexModel : undefined);
+  const fastVisible = supportsOfficial && fast.supported;
+  if (fastModeRow) {
+    fastModeRow.hidden = !fastVisible;
+    const fastInput = fastModeRow.querySelector<HTMLInputElement>('input[name="fast_mode"]');
+    if (fastInput) fastInput.disabled = supportsOfficial && !fast.supported;
+    const fastHelp = fastModeRow.querySelector<HTMLElement>("[data-fast-mode-help]");
+    if (fastHelp) fastHelp.textContent = fast.description ? `${fast.description}（${FAST_MODE_SCOPE}）` : FAST_MODE_HELP;
+  }
+  if (fastModeFold) fastModeFold.hidden = !fastVisible;
+
   const effort = document.querySelector<HTMLSelectElement>(`#${prefix}-effort`);
   if (!effort) return;
   const effortField = effort.closest("label");
@@ -527,21 +635,20 @@ export function syncRuntimeFields(prefix: string, models: Model[], accounts: Cod
   effort.required = !agy;
   if (agy) return;
   const previousEffort = effort.value;
-  const effortLevels = backend === "claude"
-    ? ["low", "medium", "high", "xhigh", "max"]
-    : ["low", "medium", "high", "xhigh"];
-  effort.innerHTML = effortLevels.map(level => option(level, level, level === previousEffort)).join("");
-  const selectedModel = official
-    ? selectedCodexModel
-    : native
-      ? undefined
-      : models.find(model => model.id === modelSelect.value);
+  const selectedClaudeModel = native ? claudeCatalog?.models.find(model => model.wire_model === nativeSelect.value) : undefined;
+  const selectedModel = official || native ? undefined : models.find(model => model.id === modelSelect.value);
+  const effortLevels = reasoningEffortLevels({
+    backend, source: sourceSelect.value, codexModel: selectedCodexModel, claudeModel: selectedClaudeModel, model: selectedModel,
+  });
+  const savedEffort = effort.dataset.savedEffort || "";
+  effort.dataset.effortLevels = JSON.stringify(effortLevels);
+  effort.innerHTML = effortOptionsHTML(effortLevels, savedEffort, previousEffort);
+  const choices = savedEffort && !effortLevels.includes(savedEffort) ? [...effortLevels, savedEffort] : effortLevels;
+  const modelDefault = official ? selectedCodexModel?.default_reasoning_effort : selectedModel?.default_reasoning_effort;
   // Once someone picks an effort explicitly, changing the model must not
   // silently replace that choice with the model default.
   const preferDefault = preferModelDefault && effort.dataset.userChosen !== "true";
-  effort.value = resolveReasoningEffort(
-    effortLevels, previousEffort, selectedModel?.default_reasoning_effort || "", preferDefault,
-  );
+  effort.value = resolveReasoningEffort(choices, previousEffort, modelDefault || "", preferDefault);
 }
 
 function restoreSourceValue(
@@ -604,8 +711,16 @@ export function bindRuntimeFields(
   // A dialog that owns its effort value (Create Task starts at high, an Agent
   // starts from its stored tier) must not let a new model default replace it.
   const preferModelDefaultOnChange = !preserveInitialEffort;
+  // A stored tier the model does not declare is offered only for the stored
+  // runtime. Once the owner picks another Backend, source, account or model,
+  // the effort follows the new model's list.
+  const forgetSavedEffort = () => {
+    const effort = document.querySelector<HTMLSelectElement>(`#${prefix}-effort`);
+    if (effort) delete effort.dataset.savedEffort;
+  };
   const backend = document.querySelector<HTMLSelectElement>(`#${prefix}-backend`);
   backend?.addEventListener("change", () => {
+    forgetSavedEffort();
     syncRuntimeBackendError(backend);
     syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
     onBackendChange?.();
@@ -613,10 +728,14 @@ export function bindRuntimeFields(
   const source = document.querySelector<HTMLSelectElement>(`#${prefix}-model-source`);
   source?.addEventListener("change", () => {
     delete source.dataset.initialOfficial;
+    forgetSavedEffort();
     syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
   });
-  for (const suffix of ["model", "account", "wire-model"]) {
-    document.querySelector(`#${prefix}-${suffix}`)?.addEventListener("change", () => syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange));
+  for (const suffix of ["model", "account", "wire-model", "claude-native-model"]) {
+    document.querySelector(`#${prefix}-${suffix}`)?.addEventListener("change", () => {
+      forgetSavedEffort();
+      syncRuntimeFields(prefix, models, accounts, preferModelDefaultOnChange);
+    });
   }
   document.querySelector(`#${prefix}-effort`)?.addEventListener("change", event => {
     (event.currentTarget as HTMLSelectElement).dataset.userChosen = "true";

@@ -1,7 +1,7 @@
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {currentLocale, t, tr} from "./i18n.js";
-import {fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML} from "./runtime_picker.js";
+import {CLAUDE_DEFAULT_EFFORT_LEVELS, DEFAULT_EFFORT_LEVELS, effortOptionsHTML, fastModeFieldHTML, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, runtimeSelectionEffortLevels} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
 import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskLiveInbox, TaskMemory, Turn} from "./types.js";
 import {stableTextSignature} from "./ui_helpers.js";
@@ -637,19 +637,17 @@ export function renderConversationWithOrchestration(
 
 export type AgentEffortLevel = string;
 
-// Claude exposes one more tier than the other Backends. Both the model picker
-// and the shared Agent config form read the list from here so they cannot drift.
+// Fallback tiers for a Backend when no model list is known. The selected
+// model's own list comes from reasoningEffortLevels in runtime_picker.
 export function effortLevelsForBackend(backend: string): AgentEffortLevel[] {
-  return backend === "claude"
-    ? ["low", "medium", "high", "xhigh", "max"]
-    : ["low", "medium", "high", "xhigh"];
+  if (backend === "agy") return [];
+  return [...(backend === "claude" ? CLAUDE_DEFAULT_EFFORT_LEVELS : DEFAULT_EFFORT_LEVELS)];
 }
 
 // New Agent config starts at high rather than whatever the selected model
 // happens to prefer; an existing value is never replaced.
-export function defaultAgentEffort(backend: string): AgentEffortLevel {
-  const levels = effortLevelsForBackend(backend);
-  return levels.includes("high") ? "high" : (levels[levels.length - 1] || "");
+export function defaultAgentEffort(backend: string, levels: AgentEffortLevel[] = effortLevelsForBackend(backend)): AgentEffortLevel {
+  return levels.includes("high") ? "high" : levels.includes("medium") ? "medium" : (levels[0] || "");
 }
 
 export function agentConfigSummary(skillCount: number, mcpCount: number, fastMode: boolean, backend = "codex"): string {
@@ -680,6 +678,8 @@ export type AgentConfigValidationInput = {
   modelSource?: string;
   modelID?: string;
   reasoningEffort?: string;
+  /** Tiers the selected model allows (runtimeEffortChoices); Backend fallback when absent. */
+  effortLevels?: string[];
   skillIDs?: string[];
   availableSkillIDs?: string[];
   mcpIDs?: string[];
@@ -698,7 +698,7 @@ export function validateAgentConfigInput(input: AgentConfigValidationInput): str
   if (source === "official" && !modelID) errors.push("请选择 Codex 官方模型");
   if (source === "claude_native" && !modelID) errors.push("请选择 Claude 官方模型");
   if (source === "agy_native" && !modelID) errors.push("请选择 agy Official 模型");
-  const levels = effortLevelsForBackend(backend);
+  const levels = input.effortLevels?.length ? input.effortLevels : effortLevelsForBackend(backend);
   const effort = String(input.reasoningEffort || "");
   if (backend !== "agy" && !levels.includes(effort)) errors.push(`推理强度无效，可选值：${levels.join(" / ")}`);
   if (input.availableSkillIDs) {
@@ -913,6 +913,9 @@ export type AgentConfigFormOptions = {
   projectID: string;
   selection?: RuntimeSelection;
   effort?: string;
+  // An existing Agent's stored tier stays selectable even when the current
+  // model does not declare it, instead of being silently replaced.
+  preserveSavedEffort?: boolean;
   skillIDs?: string[];
   mcpIDs?: string[];
   fastMode?: boolean;
@@ -935,9 +938,10 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
   const selection = options.selection || {};
   const backends = runtimeBackendChoices(options.models, options.accounts, selection);
   const backend = String(selection.backend || backends[0] || "");
-  const levels = effortLevelsForBackend(backend);
+  const levels = runtimeSelectionEffortLevels(options.prefix, options.models, options.accounts, {...selection, backend});
   const requestedEffort = String(options.effort || selection.reasoning_effort || "");
-  const effort = levels.includes(requestedEffort) ? requestedEffort : defaultAgentEffort(backend);
+  const savedEffort = options.preserveSavedEffort && backend !== "agy" ? requestedEffort : "";
+  const effort = levels.includes(requestedEffort) || (savedEffort && requestedEffort === savedEffort) ? requestedEffort : defaultAgentEffort(backend, levels);
   const skillIDs = options.skillIDs || [];
   const mcpIDs = options.mcpIDs || [];
   const fastMode = options.fastMode ?? Boolean(selection.fast_mode);
@@ -959,7 +963,7 @@ export function renderAgentConfigForm(options: AgentConfigFormOptions): string {
     <h3>执行配置</h3>
     ${runtimeFieldsHTML(options.prefix, options.models, options.accounts, selection, "", {fastMode: "external", agyAccounts: options.agyAccounts, claudeAccounts: options.claudeAccounts})}
     <div class="two agent-config-primary">
-      <label class="agent-effort-field" ${backend === "agy" ? "hidden" : ""}>推理强度<select name="reasoning_effort" id="${options.prefix}-effort" ${backend === "agy" ? "disabled" : "required"}>${levels.map(level => `<option value="${level}" ${level === effort ? "selected" : ""}>${level}</option>`).join("")}</select></label>
+      <label class="agent-effort-field" ${backend === "agy" ? "hidden" : ""}>推理强度<select name="reasoning_effort" id="${options.prefix}-effort" ${backend === "agy" ? "disabled" : "required"} data-effort-levels="${escapeHTML(JSON.stringify(levels))}" data-saved-effort="${escapeHTML(savedEffort)}">${effortOptionsHTML(levels, savedEffort, effort)}</select></label>
       <label>沙箱（文件访问）<select name="filesystem"><option value="workspace-write" ${filesystem === "workspace-write" ? "selected" : ""}>工作区可写</option><option value="read-only" ${filesystem === "read-only" ? "selected" : ""}>只读</option><option value="danger-full-access" ${filesystem === "danger-full-access" ? "selected" : ""}>完全访问</option></select></label>
     </div>
     <div class="two">
@@ -997,6 +1001,7 @@ export function renderAgentConfigDialog(detail: TaskDetail, agentID: string, mod
     projectID: detail.task.project_id,
     selection: agent,
     effort: agent.reasoning_effort,
+    preserveSavedEffort: true,
     skillIDs: detail.task.skill_ids || [],
     mcpIDs: detail.task.mcp_server_ids || [],
     fastMode: agent.fast_mode,

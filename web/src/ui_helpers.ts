@@ -66,12 +66,26 @@ export interface ResourceLoaderOptions {
 // count real requests instead of prefetch attempts. Every view resource must go
 // through this loader; a fetch helper that bypasses it is re-requested by the
 // idle prefetch even when its data is already on screen.
+// A forced load must read data newer than the call (for example after an
+// account refresh), so it does not reuse a read already in flight: it queues
+// one follow-up read after it, shared by every forced caller meanwhile.
 export function createResourceLoader(options: ResourceLoaderOptions): (key: string, force: boolean, action: () => Promise<void>) => Promise<void> {
-  return (key, force, action) => {
+  const followUps = new Map<string, Promise<void>>();
+  const load = (key: string, force: boolean, action: () => Promise<void>): Promise<void> => {
     const state = options.states[key];
     if (!force && state.loaded) return Promise.resolve();
     const current = options.requests.get(key);
-    if (current) return current;
+    if (current && !force) return current;
+    if (current) {
+      const queued = followUps.get(key);
+      if (queued) return queued;
+      const next = current.then(() => {
+        followUps.delete(key);
+        return options.requests.get(key) || load(key, true, action);
+      });
+      followUps.set(key, next);
+      return next;
+    }
     state.loading = true;
     state.error = "";
     options.onStart?.(key);
@@ -87,6 +101,31 @@ export function createResourceLoader(options: ResourceLoaderOptions): (key: stri
     });
     options.requests.set(key, request);
     return request;
+  };
+  return load;
+}
+
+// Loads where the newest started load decides the result. A slower, older
+// response is dropped instead of overwriting a newer one, an older load's
+// failure is ignored once superseded, and every caller resolves only after the
+// newest load has applied.
+export function createLatestLoader<T>(fetch: () => Promise<T>, apply: (value: T) => void): () => Promise<void> {
+  let generation = 0;
+  let latest: Promise<void> = Promise.resolve();
+  return async () => {
+    const mine = ++generation;
+    const request = fetch().then(value => {
+      if (mine === generation) apply(value);
+    }, error => {
+      if (mine === generation) throw error;
+    });
+    latest = request;
+    let waiting = request;
+    await waiting;
+    while (latest !== waiting) {
+      waiting = latest;
+      await waiting;
+    }
   };
 }
 

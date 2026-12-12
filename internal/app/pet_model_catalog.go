@@ -21,6 +21,9 @@ type PetModelBrief struct {
 	ContextWindow     int64  `json:"context_window,omitempty"`
 	MaxOutputTokens   int64  `json:"max_output_tokens,omitempty"`
 	AutoCompactWindow int64  `json:"auto_compact_window,omitempty"`
+	// ReasoningEfforts are the tiers the model declares (empty: CLI default
+	// list). aha_create_task / aha_request_code_review accept these.
+	ReasoningEfforts []string `json:"reasoning_efforts,omitempty"`
 }
 
 type PetProviderBrief struct {
@@ -108,6 +111,9 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 			WireModel: model.WireModel, WireAPI: model.WireAPI,
 			ContextWindow: model.ContextWindow, MaxOutputTokens: model.MaxOutputTokens,
 			AutoCompactWindow: model.AutoCompactWindow,
+			ReasoningEfforts: s.declaredReasoningEfforts(ctx, runtimeSelectionInput{
+				ModelSource: source, ModelID: model.ID, WireModel: model.WireModel, CodexAccountID: model.CodexAccountID,
+			}),
 		})
 	}
 	for _, provider := range providers {

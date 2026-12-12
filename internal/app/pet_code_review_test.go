@@ -383,6 +383,8 @@ func TestPetCompleteTaskRequiresApprovedSeniorReview(t *testing.T) {
 		{name: "default runtime", filesystem: "read-only", effort: "high"},
 		{name: "configured runtime", filesystem: "workspace-write", effort: "xhigh"},
 		{name: "full access", filesystem: "danger-full-access", effort: "max"},
+		{name: "ultra tier", filesystem: "read-only", effort: "ultra"},
+		{name: "persistent tier", filesystem: "read-only", effort: "persistent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			completeTaskWithReview(t, tc.filesystem, tc.effort)

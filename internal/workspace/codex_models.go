@@ -118,6 +118,8 @@ func parseCodexModelCatalog(output string) ([]domain.CodexModelOption, error) {
 			SupportedReasoningLevels []struct {
 				Effort string `json:"effort"`
 			} `json:"supported_reasoning_levels"`
+			ServiceTiers         *[]domain.CodexServiceTier `json:"service_tiers"`
+			AdditionalSpeedTiers *[]string                  `json:"additional_speed_tiers"`
 		} `json:"models"`
 	}
 	if json.Unmarshal([]byte(output), &catalog) != nil || catalog.Models == nil {
@@ -138,6 +140,7 @@ func parseCodexModelCatalog(output string) ([]domain.CodexModelOption, error) {
 			WireModel: slug, DisplayName: strings.TrimSpace(entry.DisplayName),
 			ContextWindow: entry.ContextWindow, MaxContextWindow: entry.MaxContextWindow,
 			DefaultEffort: strings.TrimSpace(entry.DefaultReasoningLevel),
+			ServiceTiers:  domain.CodexServiceTiersFromCatalog(entry.ServiceTiers, entry.AdditionalSpeedTiers),
 		}
 		if model.DisplayName == "" {
 			model.DisplayName = slug

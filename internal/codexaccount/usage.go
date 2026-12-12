@@ -224,6 +224,7 @@ func (m *Manager) fetchModels(
 			WireModel: model.Slug, DisplayName: model.DisplayName, Description: model.Description,
 			ContextWindow: model.ContextWindow, MaxContextWindow: model.MaxContextWindow,
 			DefaultEffort: model.DefaultReasoningLevel, ReasoningEfforts: efforts,
+			ServiceTiers: domain.CodexServiceTiersFromCatalog(model.ServiceTiers, model.AdditionalSpeedTiers),
 		})
 	}
 	sort.SliceStable(models, func(i, j int) bool {
@@ -519,5 +520,7 @@ type modelsResponse struct {
 		SupportedReasoningLevels []struct {
 			Effort string `json:"effort"`
 		} `json:"supported_reasoning_levels"`
+		ServiceTiers         *[]domain.CodexServiceTier `json:"service_tiers"`
+		AdditionalSpeedTiers *[]string                  `json:"additional_speed_tiers"`
 	} `json:"models"`
 }

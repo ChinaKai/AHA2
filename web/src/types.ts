@@ -650,6 +650,14 @@ export interface CodexModelOption {
   max_context_window?: number;
   default_reasoning_effort?: string;
   reasoning_efforts?: string[];
+  /** Extra service tiers, e.g. Fast (id "priority"). null/absent = not reported. */
+  service_tiers?: CodexServiceTier[] | null;
+}
+
+export interface CodexServiceTier {
+  id: string;
+  name?: string;
+  description?: string;
 }
 
 export interface CodexImportResult {

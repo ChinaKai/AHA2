@@ -4155,7 +4155,12 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // task-1086 saves the interface scale and font size on the server and ships
   // ui-scale.js minified (its comments were 40% of its bytes): 302,596 on
   // d0441ce, 302,627 after. The budget stays.
-  const FIRST_SCREEN_GZIP_BUDGET = 302848;
+  // task-1093 derives reasoning tiers and the Fast switch from the selected
+  // model (runtime_picker, task_agents), forces account reloads after a refresh
+  // and keeps the newest pet catalog load (ui_helpers, main, assistant): the
+  // same build measures 302,273 on ad19241 and 303,408 after. Ceil to the next
+  // 256-byte boundary.
+  const FIRST_SCREEN_GZIP_BUDGET = 303616;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the

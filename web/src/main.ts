@@ -28,7 +28,7 @@ import type {ModelAddDialog} from "./model_add_dialog.js";
 import type {ModelHealthState} from "./model_health.js";
 import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndicator, modelSelectionState, pruneModelSelection, selectModelIDs, toggleModelSelection} from "./model_selection.js";
 import type {DataRetentionViewState} from "./data_retention.js";
-import {bindRuntimeFields, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceCatalog, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
+import {bindRuntimeFields, cleanEffortLevels, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeEffortChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceCatalog, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
@@ -2889,6 +2889,23 @@ async function loadAll(): Promise<void> {
   await Promise.all([loadCoreData(true), ensureViewData(state.view, true)]);
 }
 
+// Account lists (and the model catalogs they carry) every runtime picker reads.
+const ACCOUNT_RESOURCES: ResourceKey[] = ["models", "accounts", "claude-accounts", "agy-accounts"];
+
+// An account was refreshed, added, switched or removed. loadAll only reloads
+// the current view, and the owner may have left the Models page while the
+// refresh ran, so mark the other account lists stale for the next view that
+// reads them (Create Task, Agent config) and let pet settings reload its own
+// catalog.
+async function accountsChanged(): Promise<void> {
+  await loadAll();
+  const current = new Set(resourcesForView(state.view));
+  for (const key of ACCOUNT_RESOURCES) {
+    if (!current.has(key)) resourceStates[key].loaded = false;
+  }
+  window.dispatchEvent(new CustomEvent("aha:accounts-changed"));
+}
+
 function forgetProject(projectID: string): void {
   if (state.selectedProject?.id === projectID) state.selectedProject = null;
   state.projects = state.projects.filter(item => item.id !== projectID);
@@ -4611,7 +4628,8 @@ function openEditModelDialog(id: string): void {
   syncModelEditWireOptions(model.wire_api);
   if (effortInput) {
     const effort = model.default_reasoning_effort || "";
-    const efforts = effort && !MODEL_EDIT_EFFORTS.includes(effort) ? [...MODEL_EDIT_EFFORTS, effort] : MODEL_EDIT_EFFORTS;
+    // A model that declares its tiers (e.g. ultra, persistent) offers those too.
+    const efforts = cleanEffortLevels([...MODEL_EDIT_EFFORTS, ...cleanEffortLevels(model.capabilities?.reasoning_efforts), effort]);
     effortInput.replaceChildren(new Option(tr("继承默认"), ""), ...efforts.map(value => new Option(value, value)));
     effortInput.value = effort;
   }
@@ -8062,6 +8080,7 @@ function bindCommon(): void {
       await loadResource("claude-accounts", true, async () => {
         state.claudeAccounts = (await api.claudeAccounts()).accounts || [];
       });
+      window.dispatchEvent(new CustomEvent("aha:accounts-changed"));
       render();
     });
     else if (!claudeAccountsPage.error()) void claudeAccountsPage.load();
@@ -8074,13 +8093,14 @@ function bindCommon(): void {
       if (operation === "switch-local" && resourceStates["agy-accounts"].error) {
         throw new Error(resourceStates["agy-accounts"].error);
       }
+      window.dispatchEvent(new CustomEvent("aha:accounts-changed"));
       render();
     },
     setMessage,
   });
   if (state.view === "models") bindCodexAccounts({
     accounts: state.codexAccounts,
-    onChanged: async () => { await loadAll(); render(); },
+    onChanged: async () => { await accountsChanged(); render(); },
     setMessage,
   });
   if (state.view === "proxy") bindProxySettings({
@@ -8570,6 +8590,7 @@ function bindCommon(): void {
       modelSource,
       modelID,
       reasoningEffort: String(form.get("reasoning_effort") || ""),
+      effortLevels: runtimeEffortChoices("task"),
       skillIDs: form.getAll("skill_ids").map(String),
       availableSkillIDs: [...document.querySelectorAll<HTMLInputElement>('#task-skills-fold input[name="skill_ids"]')].map(input => input.value),
       mcpIDs: form.getAll("mcp_server_ids").map(String),
@@ -8657,6 +8678,7 @@ function bindCommon(): void {
         modelSource,
         modelID,
         reasoningEffort: String(form.get("reasoning_effort") || ""),
+        effortLevels: runtimeEffortChoices("agent-config"),
         skillIDs: agentID === "main" ? form.getAll("skill_ids").map(String) : [],
         availableSkillIDs: agentID === "main"
           ? [...document.querySelectorAll<HTMLInputElement>('#agent-config-skills-fold input[name="skill_ids"]')].map(input => input.value)
