@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,8 +16,6 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/proxyconfig"
 )
-
-const fallbackCodexClientVersion = "0.146.0"
 
 type RefreshResult struct {
 	Account  domain.CodexAccount `json:"account"`
@@ -43,27 +40,6 @@ func (e *accountHTTPError) Error() string {
 		return fmt.Sprintf("HTTP %d", e.status)
 	}
 	return fmt.Sprintf("HTTP %d: %s", e.status, e.message)
-}
-
-func detectCodexClientVersion(binary string) string {
-	if strings.TrimSpace(binary) == "" {
-		binary = "codex"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	output, err := exec.CommandContext(ctx, binary, "--version").Output()
-	if err != nil {
-		return fallbackCodexClientVersion
-	}
-	fields := strings.Fields(string(output))
-	if len(fields) == 0 {
-		return fallbackCodexClientVersion
-	}
-	version := strings.TrimPrefix(fields[len(fields)-1], "v")
-	if version == "" {
-		return fallbackCodexClientVersion
-	}
-	return version
 }
 
 func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult, error) {
@@ -220,7 +196,7 @@ func (m *Manager) fetchModels(
 		return nil, fmt.Errorf("模型目录地址无效")
 	}
 	query := endpoint.Query()
-	query.Set("client_version", m.clientVersion)
+	query.Set("client_version", m.currentClientVersion(ctx))
 	endpoint.RawQuery = query.Encode()
 	body, err := m.accountGET(ctx, client, endpoint.String(), credentials)
 	if err != nil {
@@ -268,7 +244,7 @@ func (m *Manager) accountGET(
 	}
 	request.Header.Set("Authorization", "Bearer "+credentials.AccessToken)
 	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", "codex-cli/"+m.clientVersion)
+	request.Header.Set("User-Agent", "codex-cli/"+m.currentClientVersion(ctx))
 	accountID := strings.TrimSpace(credentials.AccountID)
 	if accountID != "" {
 		request.Header.Set("ChatGPT-Account-Id", accountID)
@@ -322,7 +298,7 @@ func (m *Manager) requestRefresh(
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", "codex-cli/"+m.clientVersion)
+	request.Header.Set("User-Agent", "codex-cli/"+m.currentClientVersion(ctx))
 	response, err := client.Do(request)
 	if err != nil {
 		return accountCredentials{}, fmt.Errorf("请求失败: %w", err)

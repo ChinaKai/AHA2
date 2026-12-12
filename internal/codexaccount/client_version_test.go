@@ -1,0 +1,415 @@
+package codexaccount
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+)
+
+func TestParseCodexVersion(t *testing.T) {
+	cases := []struct {
+		name, output, want string
+		ok                 bool
+	}{
+		{"plain", "codex-cli 0.177.3\n", "0.177.3", true},
+		{"v prefix", "codex-cli v0.177.3", "0.177.3", true},
+		{"surrounding whitespace", "  \r\n\tcodex-cli 0.177.3  \r\n\r\n", "0.177.3", true},
+		{"prerelease", "codex-cli 0.178.0-alpha.2\n", "0.178.0-alpha.2", true},
+		{"noise around the version line",
+			"WARNING: node v20.1.0 is deprecated\nUpdate available: 0.180.0\ncodex-cli 0.177.3\ndone\n", "0.177.3", true},
+		{"bare version line", "\n0.177.3\n", "0.177.3", true},
+		{"bare v version line", "v0.177.3", "0.177.3", true},
+		{"windows crlf", "codex-cli 0.177.3\r\n", "0.177.3", true},
+		{"empty", "", "", false},
+		{"error text", "'codex' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", "", false},
+		{"version only inside a warning", "WARNING: node v20.1.0 is deprecated\n", "", false},
+		{"not a version", "codex-cli unknown\n", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseCodexVersion(tc.output)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("parseCodexVersion(%q) = %q, %v; want %q, %v", tc.output, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// fakeVersionSource stands in for the local codex binary: tests change what it
+// reports to simulate an upgrade or a broken install.
+type fakeVersionSource struct {
+	mu      sync.Mutex
+	version string
+	err     error
+	calls   atomic.Int32
+}
+
+func (f *fakeVersionSource) set(version string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.version, f.err = version, err
+}
+
+func (f *fakeVersionSource) detect(ctx context.Context, _ string) (string, error) {
+	f.calls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.version, f.err
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func newVersionTestManager(source *fakeVersionSource, clock *fakeClock) (*Manager, *fakeAccountStore, *fakeSecretStore) {
+	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
+	secrets := &fakeSecretStore{items: map[string]string{}}
+	manager := New(context.Background(), store, secrets, "", "test-codex-binary-unavailable")
+	manager.detectVersion = source.detect
+	manager.clock = clock.Now
+	return manager, store, secrets
+}
+
+func staleCredentials(account string) string {
+	return string(mustJSON(map[string]any{"tokens": map[string]any{
+		"access_token": "stale-access-" + account, "refresh_token": "refresh-" + account, "account_id": account,
+	}}))
+}
+
+type seenVersions struct {
+	mu   sync.Mutex
+	seen map[string][]string // endpoint -> versions in arrival order
+}
+
+func (s *seenVersions) add(endpoint, version string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seen[endpoint] = append(s.seen[endpoint], version)
+}
+
+func (s *seenVersions) last(endpoint string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	items := s.seen[endpoint]
+	if len(items) == 0 {
+		return ""
+	}
+	return items[len(items)-1]
+}
+
+// versionRecordingServer answers usage, models and token refresh. A stale
+// access token gets 401 so that every refresh round also exercises
+// requestRefresh. It records the client_version query and the User-Agent.
+func versionRecordingServer(t *testing.T, seen *seenVersions) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		userAgent := strings.TrimPrefix(request.Header.Get("User-Agent"), "codex-cli/")
+		switch request.URL.Path {
+		case "/usage":
+			seen.add("usage-ua", userAgent)
+			if strings.HasPrefix(request.Header.Get("Authorization"), "Bearer stale-") {
+				writer.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(writer).Encode(map[string]any{"plan_type": "pro"})
+		case "/models":
+			seen.add("models-ua", userAgent)
+			seen.add("models-query", request.URL.Query().Get("client_version"))
+			_ = json.NewEncoder(writer).Encode(map[string]any{"models": []map[string]any{
+				{"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list"},
+			}})
+		case "/oauth/token":
+			seen.add("token-ua", userAgent)
+			var payload map[string]string
+			_ = json.NewDecoder(request.Body).Decode(&payload)
+			account := strings.TrimPrefix(payload["refresh_token"], "refresh-")
+			_ = json.NewEncoder(writer).Encode(map[string]string{
+				"access_token": "fresh-access-" + account, "refresh_token": "refresh-" + account,
+			})
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func addVersionTestAccount(store *fakeAccountStore, secrets *fakeSecretStore, id string) {
+	ref := "codex-account:" + id
+	store.items[id] = domain.CodexAccount{ID: id, CredentialRef: ref}
+	secrets.items[ref] = staleCredentials(id)
+}
+
+func TestRefreshAccountSendsUpgradedCodexVersionWithoutRestart(t *testing.T) {
+	ctx := context.Background()
+	source := &fakeVersionSource{version: "0.166.0"}
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, store, secrets := newVersionTestManager(source, clock)
+	seen := &seenVersions{seen: map[string][]string{}}
+	server := versionRecordingServer(t, seen)
+	manager.SetHTTPEndpoints(server.URL+"/oauth/token", server.URL+"/usage", server.URL+"/models")
+	addVersionTestAccount(store, secrets, "acct-1")
+
+	check := func(want string) {
+		t.Helper()
+		result, err := manager.RefreshAccount(ctx, "acct-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Warnings) != 0 {
+			t.Fatalf("refresh warnings: %v", result.Warnings)
+		}
+		for _, endpoint := range []string{"usage-ua", "token-ua", "models-ua", "models-query"} {
+			if got := seen.last(endpoint); got != want {
+				t.Fatalf("%s = %q, want %q (all: %v)", endpoint, got, want, seen.seen)
+			}
+		}
+	}
+	check("0.166.0")
+
+	// The operator upgrades codex and clicks refresh again; the Manager is
+	// not rebuilt.
+	source.set("0.177.3", nil)
+	clock.Advance(codexVersionProbeTTL)
+	secrets.items["codex-account:acct-1"] = staleCredentials("acct-1")
+	check("0.177.3")
+}
+
+func TestClientVersionKeepsLastKnownVersionWhenProbeFails(t *testing.T) {
+	source := &fakeVersionSource{err: errors.New("codex: not found")}
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, _, _ := newVersionTestManager(source, clock)
+	ctx := context.Background()
+
+	if got := manager.currentClientVersion(ctx); got != fallbackCodexClientVersion {
+		t.Fatalf("never detected: got %q, want fallback %q", got, fallbackCodexClientVersion)
+	}
+
+	source.set("0.177.3", nil)
+	clock.Advance(codexVersionProbeTTL)
+	if got := manager.currentClientVersion(ctx); got != "0.177.3" {
+		t.Fatalf("after detection: got %q", got)
+	}
+
+	for _, failure := range []struct {
+		version string
+		err     error
+	}{
+		{"", context.DeadlineExceeded}, // probe timed out
+		{"", errors.New("exit status 1")},
+		{"   ", nil}, // ran but reported nothing usable
+	} {
+		source.set(failure.version, failure.err)
+		clock.Advance(codexVersionProbeTTL)
+		if got := manager.currentClientVersion(ctx); got != "0.177.3" {
+			t.Fatalf("failed probe (%q, %v) replaced the known version with %q", failure.version, failure.err, got)
+		}
+	}
+
+	// A cancelled caller is not a check of the binary: the next caller probes
+	// again instead of waiting for the TTL.
+	source.set("0.178.0", nil)
+	clock.Advance(codexVersionProbeTTL)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := manager.currentClientVersion(cancelled); got != "0.177.3" {
+		t.Fatalf("cancelled probe: got %q", got)
+	}
+	if got := manager.currentClientVersion(ctx); got != "0.178.0" {
+		t.Fatalf("probe after a cancelled one: got %q, want 0.178.0", got)
+	}
+}
+
+func TestClientVersionProbeIsMergedOnlyWithinTTL(t *testing.T) {
+	source := &fakeVersionSource{version: "0.177.3"}
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, _, _ := newVersionTestManager(source, clock)
+	ctx := context.Background()
+
+	for range 5 {
+		manager.currentClientVersion(ctx)
+	}
+	if calls := source.calls.Load(); calls != 1 {
+		t.Fatalf("probes within the TTL = %d, want 1", calls)
+	}
+	clock.Advance(codexVersionProbeTTL - time.Millisecond)
+	manager.currentClientVersion(ctx)
+	if calls := source.calls.Load(); calls != 1 {
+		t.Fatalf("probes just before the TTL = %d, want 1", calls)
+	}
+	clock.Advance(time.Millisecond)
+	manager.currentClientVersion(ctx)
+	if calls := source.calls.Load(); calls != 2 {
+		t.Fatalf("probes after the TTL = %d, want 2", calls)
+	}
+	if codexVersionProbeTTL > 5*time.Second {
+		t.Fatalf("probe TTL %s would hide an upgrade from the next refresh click", codexVersionProbeTTL)
+	}
+}
+
+// Run with -race: many accounts refresh concurrently while the detected
+// version changes underneath them.
+func TestConcurrentRefreshesReadClientVersionSafely(t *testing.T) {
+	ctx := context.Background()
+	source := &fakeVersionSource{version: "0.166.0"}
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, store, secrets := newVersionTestManager(source, clock)
+	seen := &seenVersions{seen: map[string][]string{}}
+	server := versionRecordingServer(t, seen)
+	manager.SetHTTPEndpoints(server.URL+"/oauth/token", server.URL+"/usage", server.URL+"/models")
+	const accounts = 8
+	for i := range accounts {
+		addVersionTestAccount(store, secrets, fmt.Sprintf("acct-%d", i))
+	}
+	// Refreshing rewrites the secret; fakeSecretStore is not safe for
+	// concurrent writers, so give each refresh its own locked store.
+	locked := &lockedSecretStore{items: secrets.items}
+	manager.secrets = locked
+
+	var wg sync.WaitGroup
+	for round := range 3 {
+		if round == 1 {
+			source.set("0.177.3", nil)
+		}
+		clock.Advance(codexVersionProbeTTL)
+		for i := range accounts {
+			wg.Add(1)
+			go func(id string) {
+				defer wg.Done()
+				if _, err := manager.RefreshAccount(ctx, id); err != nil {
+					t.Error(err)
+				}
+			}(fmt.Sprintf("acct-%d", i))
+		}
+		wg.Wait()
+	}
+	if got := seen.last("models-query"); got != "0.177.3" {
+		t.Fatalf("last models client_version = %q", got)
+	}
+	if calls := source.calls.Load(); calls > 3 {
+		t.Fatalf("concurrent refreshes started %d probes in 3 TTL windows", calls)
+	}
+}
+
+type lockedSecretStore struct {
+	mu    sync.Mutex
+	items map[string]string
+}
+
+func (s *lockedSecretStore) PutMany(values map[string]string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, value := range values {
+		s.items[key] = value
+	}
+	return nil
+}
+
+func (s *lockedSecretStore) DeleteMany(keys []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range keys {
+		delete(s.items, key)
+	}
+	return nil
+}
+
+func (s *lockedSecretStore) Get(key string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.items[key]
+	return value, ok
+}
+
+func TestDetectCodexClientVersionRunsTheBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell scripts as fake codex binaries")
+	}
+	dir := t.TempDir()
+	script := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	ctx := context.Background()
+
+	noisy := script("codex-noisy", `echo "WARNING: node v20.1.0 is deprecated" >&2
+printf '\n  codex-cli v0.177.3  \n'`)
+	if got, err := detectCodexClientVersion(ctx, noisy); err != nil || got != "0.177.3" {
+		t.Fatalf("noisy output: %q, %v", got, err)
+	}
+	stderrOnly := script("codex-stderr", `echo "codex-cli 0.177.4" >&2`)
+	if got, err := detectCodexClientVersion(ctx, stderrOnly); err != nil || got != "0.177.4" {
+		t.Fatalf("stderr output: %q, %v", got, err)
+	}
+	failing := script("codex-failing", `echo "codex-cli 0.177.3"; exit 3`)
+	if got, err := detectCodexClientVersion(ctx, failing); err == nil {
+		t.Fatalf("non-zero exit accepted version %q", got)
+	}
+	garbage := script("codex-garbage", `echo "Segmentation fault"`)
+	if got, err := detectCodexClientVersion(ctx, garbage); err == nil {
+		t.Fatalf("garbage output accepted as %q", got)
+	}
+
+	start := time.Now()
+	if got, err := detectCodexClientVersion(ctx, "test-codex-binary-unavailable"); err == nil {
+		t.Fatalf("missing binary reported %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("missing binary took %s to fail", elapsed)
+	}
+
+	hanging := script("codex-hanging", `sleep 30`)
+	cancelled, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	if _, err := detectCodexClientVersion(cancelled, hanging); err == nil {
+		t.Fatal("hanging binary reported a version")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("caller cancellation was ignored for %s", elapsed)
+	}
+}
+
+func TestNewDoesNotProbeTheCodexBinary(t *testing.T) {
+	start := time.Now()
+	manager := New(context.Background(), &fakeAccountStore{items: map[string]domain.CodexAccount{}},
+		&fakeSecretStore{items: map[string]string{}}, "", "test-codex-binary-unavailable")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("New took %s", elapsed)
+	}
+	if !manager.versionCheckedAt.IsZero() || manager.codexBinary != "test-codex-binary-unavailable" {
+		t.Fatal("New should keep the binary and probe lazily")
+	}
+}

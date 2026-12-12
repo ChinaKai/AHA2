@@ -56,16 +56,24 @@ type Login struct {
 }
 
 type Manager struct {
-	ctx           context.Context
-	store         AccountStore
-	secrets       SecretStore
-	httpClient    *http.Client
-	authURL       string
-	tokenURL      string
-	usageURL      string
-	modelsURL     string
-	clientVersion string
-	proxyRuntime  ProxyRuntime
+	ctx          context.Context
+	store        AccountStore
+	secrets      SecretStore
+	httpClient   *http.Client
+	authURL      string
+	tokenURL     string
+	usageURL     string
+	modelsURL    string
+	proxyRuntime ProxyRuntime
+
+	// codexBinary is probed with --version whenever a request needs
+	// client_version; see currentClientVersion.
+	codexBinary      string
+	detectVersion    codexVersionDetector
+	clock            func() time.Time
+	versionProbeMu   sync.Mutex
+	clientVersion    string // last successfully detected version, "" if none
+	versionCheckedAt time.Time
 
 	importValidationConcurrency  int
 	importValidationTimeout      time.Duration
@@ -110,7 +118,8 @@ func New(ctx context.Context, store AccountStore, secrets SecretStore, _ string,
 		tokenURL:                     "https://auth.openai.com/oauth/token",
 		usageURL:                     "https://chatgpt.com/backend-api/wham/usage",
 		modelsURL:                    "https://chatgpt.com/backend-api/codex/models",
-		clientVersion:                detectCodexClientVersion(codexBinary),
+		codexBinary:                  codexBinary,
+		detectVersion:                detectCodexClientVersion,
 		importValidationConcurrency:  defaultImportValidationConcurrency,
 		importValidationTimeout:      defaultImportValidationTimeout,
 		importValidationTotalTimeout: defaultImportValidationTotalTimeout,
