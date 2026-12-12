@@ -551,9 +551,16 @@ func probeEvidenceSnippet(detail string, code int) string {
 // endpoint is retried once with stream=true because some gateways only accept
 // this protocol in streaming mode.
 func probeWireAPI(ctx context.Context, client *http.Client, base, apiKey, authStyle, modelID, wireAPI string) (string, int, string) {
-	// The "[1m]" marker is Claude Code's CLI convention, not part of the id the
-	// gateway serves, so a marked name must be probed without it.
-	modelID = domain.StripClaudeOneMillionMarker(modelID)
+	if wireAPI == "anthropic_messages" {
+		// The "[1m]" marker is Claude Code's CLI convention, not part of the id
+		// the gateway serves, so a marked name is probed without it on the
+		// Claude protocol. Responses and Chat Completions keep the id as given:
+		// an upstream id there may really end in "[1m]".
+		modelID = domain.StripClaudeOneMillionMarker(modelID)
+		if modelID == "" {
+			return "rejected", 0, "model id is empty after removing Claude Code's [1m] marker"
+		}
+	}
 	rel := ""
 	switch wireAPI {
 	case "responses":

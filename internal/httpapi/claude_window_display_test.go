@@ -40,14 +40,23 @@ type windowFixture struct {
 // backend Session has a transcript holding a measured occupancy.
 func claudeWindowFixture(t *testing.T, wireModel, envModel string) windowFixture {
 	t.Helper()
-	return claudeWindowFixtureWithWindow(t, wireModel, envModel, 0)
+	return claudeWindowFixtureWith(t, windowOptions{wireModel: wireModel, envModel: envModel})
 }
 
-// claudeWindowFixtureWithWindow is claudeWindowFixture for a model that declares
-// its own context window. The fixture Turn records none, which is the display
-// fallback path: Turns that predate the window, or whose model gained one later.
-func claudeWindowFixtureWithWindow(t *testing.T, wireModel, envModel string, window int64) windowFixture {
+// windowOptions varies the gateway fixture. modelWindow is the model's current
+// ContextWindow; turnWindow is what the Turn recorded at execution (0 sends the
+// page down its fallback path). baseURL replaces the gateway endpoint; set
+// noBaseURL to leave the env group without one.
+type windowOptions struct {
+	wireModel, envModel     string
+	modelWindow, turnWindow int64
+	baseURL                 string
+	noBaseURL               bool
+}
+
+func claudeWindowFixtureWith(t *testing.T, options windowOptions) windowFixture {
 	t.Helper()
+	wireModel, envModel := options.wireModel, options.envModel
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
@@ -65,6 +74,12 @@ func claudeWindowFixtureWithWindow(t *testing.T, wireModel, envModel string, win
 		t.Fatal(err)
 	}
 	environment := map[string]string{"ANTHROPIC_BASE_URL": "https://tokens-api.example"}
+	if options.baseURL != "" {
+		environment["ANTHROPIC_BASE_URL"] = options.baseURL
+	}
+	if options.noBaseURL {
+		delete(environment, "ANTHROPIC_BASE_URL")
+	}
 	if envModel != "" {
 		environment["ANTHROPIC_MODEL"] = envModel
 	}
@@ -72,7 +87,7 @@ func claudeWindowFixtureWithWindow(t *testing.T, wireModel, envModel string, win
 	if err := database.UpsertEnvGroup(ctx, group); err != nil {
 		t.Fatal(err)
 	}
-	model := domain.Model{ID: "model-window", DisplayName: wireModel, ProviderID: "provider-window", Backend: "claude", WireModel: wireModel, WireAPI: "anthropic_messages", ContextWindow: window, DefaultEnvGroupID: group.ID}
+	model := domain.Model{ID: "model-window", DisplayName: wireModel, ProviderID: "provider-window", Backend: "claude", WireModel: wireModel, WireAPI: "anthropic_messages", ContextWindow: options.modelWindow, DefaultEnvGroupID: group.ID}
 	if err := database.UpsertModel(ctx, model); err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +115,7 @@ func claudeWindowFixtureWithWindow(t *testing.T, wireModel, envModel string, win
 	turn := domain.Turn{
 		ID: "turn-window-1", TaskID: task.ID, AgentID: "main", Sequence: 1, Status: domain.TurnSucceeded,
 		InputMessageID: message.ID, RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, BackendSessionID: session.ID,
+		ContextWindow: options.turnWindow,
 	}
 	if _, _, err := database.CreateMessageRoundAndTurn(ctx, message, round, turn); err != nil {
 		t.Fatalf("create turn: %v", err)
@@ -253,13 +269,13 @@ func TestContextPageKeepsUnmarkedGatewayRunAtFallback(t *testing.T) {
 	}
 }
 
-// A gateway model declared at 1M runs with the "[1m]" marker that execution
-// adds, even though its stored name is clean. The page must report the 1M the
-// run had, not the 200K fallback of an unmarked gateway name.
+// A new Turn records the model's window at execution, and with a window of 1M
+// execution marks the clean gateway name. The page reports that recorded 1M,
+// not the 200K fallback of an unmarked gateway name.
 func TestContextPageReportsOneMillionForCleanGatewayModelDeclaredAt1M(t *testing.T) {
 	for name, envModel := range map[string]string{"env names the model": "glm-5.4", "env leaves the model out": ""} {
 		t.Run(name, func(t *testing.T) {
-			fixture := claudeWindowFixtureWithWindow(t, "glm-5.4", envModel, 1_000_000)
+			fixture := claudeWindowFixtureWith(t, windowOptions{wireModel: "glm-5.4", envModel: envModel, modelWindow: 1_000_000, turnWindow: 1_000_000})
 			payload := fixture.readContext(t)
 			if payload.Context.ContextWindow != 1_000_000 {
 				t.Fatalf("context_window = %d, want 1000000", payload.Context.ContextWindow)
@@ -267,8 +283,6 @@ func TestContextPageReportsOneMillionForCleanGatewayModelDeclaredAt1M(t *testing
 			if want := 44.6; payload.Context.ContextPercent < want-0.1 || payload.Context.ContextPercent > want+0.1 {
 				t.Fatalf("context_percent = %v, want about %v", payload.Context.ContextPercent, want)
 			}
-			// Display never writes its answer back onto the model: the model's
-			// window drives CLAUDE_CODE_MAX_CONTEXT_TOKENS at execution.
 			model, err := fixture.database.Model(context.Background(), "model-window")
 			if err != nil {
 				t.Fatal(err)
@@ -280,10 +294,20 @@ func TestContextPageReportsOneMillionForCleanGatewayModelDeclaredAt1M(t *testing
 	}
 }
 
+// M4: a finished Turn that recorded no window ran without the marker, so it was
+// budgeted at the fallback. Raising the model's ContextWindow afterwards must
+// not rewrite that history to 1M.
+func TestContextPageDoesNotRewriteHistoryWhenModelWindowIsEditedLater(t *testing.T) {
+	fixture := claudeWindowFixtureWith(t, windowOptions{wireModel: "glm-5.4", envModel: "glm-5.4", modelWindow: 1_000_000})
+	if got := fixture.readContext(t).Context.ContextWindow; got != 200_000 {
+		t.Fatalf("context_window = %d, want the 200000 the run had", got)
+	}
+}
+
 // A model declared below 1M gets no marker at execution, so its gateway run
 // stays at the fallback window.
 func TestContextPageKeepsGatewayModelBelow1MAtFallback(t *testing.T) {
-	fixture := claudeWindowFixtureWithWindow(t, "glm-5.4", "glm-5.4", 200_000)
+	fixture := claudeWindowFixtureWith(t, windowOptions{wireModel: "glm-5.4", envModel: "glm-5.4", modelWindow: 200_000})
 	payload := fixture.readContext(t)
 	if payload.Context.ContextWindow != 200_000 {
 		t.Fatalf("context_window = %d, want the 200000 fallback", payload.Context.ContextWindow)
@@ -291,12 +315,36 @@ func TestContextPageKeepsGatewayModelBelow1MAtFallback(t *testing.T) {
 }
 
 // A stored name that still carries the marker keeps reporting 1M, with or
-// without a declared window.
+// without a declared window, and so does a marker only the env group carries:
+// execution passes it on to --model for the same model.
 func TestContextPageKeepsLegacyMarkedGatewayModelAt1M(t *testing.T) {
-	for _, window := range []int64{0, 1_000_000} {
-		fixture := claudeWindowFixtureWithWindow(t, "glm-5.4[1M]", "glm-5.4[1M]", window)
+	for _, options := range []windowOptions{
+		{wireModel: "glm-5.4[1M]", envModel: "glm-5.4[1M]"},
+		{wireModel: "glm-5.4[1M]", envModel: "glm-5.4[1M]", modelWindow: 1_000_000},
+		{wireModel: "glm-5.4", envModel: "glm-5.4[1m]"},
+		{wireModel: "glm-5.4[1m]", envModel: ""},
+	} {
+		fixture := claudeWindowFixtureWith(t, options)
 		if got := fixture.readContext(t).Context.ContextWindow; got != 1_000_000 {
-			t.Fatalf("window=%d: context_window = %d, want 1000000", window, got)
+			t.Fatalf("%+v: context_window = %d, want 1000000", options, got)
 		}
+	}
+}
+
+// M3: the page decides "gateway or not" with the helper execution uses. A
+// provider model without an endpoint is a gateway run in both; an explicit
+// Anthropic endpoint is not a gateway in either.
+func TestContextPageGatewayDecisionMatchesExecution(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	// The provider model has no endpoint in its group, so execution treats it
+	// as a gateway run and the unmarked name is budgeted at the fallback.
+	fixture := claudeWindowFixtureWith(t, windowOptions{wireModel: "claude-sonnet-5", envModel: "claude-sonnet-5", noBaseURL: true})
+	if got := fixture.readContext(t).Context.ContextWindow; got != 200_000 {
+		t.Fatalf("provider model without endpoint: context_window = %d, want the 200000 gateway fallback", got)
+	}
+	// Anthropic's own API, in any spelling, is direct: the model's native window applies.
+	fixture = claudeWindowFixtureWith(t, windowOptions{wireModel: "claude-sonnet-5", envModel: "claude-sonnet-5", baseURL: "HTTPS://API.Anthropic.com/"})
+	if got := fixture.readContext(t).Context.ContextWindow; got != 1_000_000 {
+		t.Fatalf("official endpoint: context_window = %d, want the native 1000000", got)
 	}
 }

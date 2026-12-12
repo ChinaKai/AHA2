@@ -17,14 +17,16 @@ func HasClaudeOneMillionMarker(model string) bool {
 	return strings.Contains(strings.ToLower(model), claudeOneMillionMarker)
 }
 
-// StripClaudeOneMillionMarker removes a trailing "[1m]" marker (any case) so the
-// name matches the id the upstream gateway serves. Stored models may still
-// carry a marker the operator typed by hand; requests sent straight to the
-// gateway must not include it.
+// StripClaudeOneMillionMarker removes every trailing "[1m]" marker (any case,
+// with any surrounding whitespace) so the name matches the id the upstream
+// gateway serves: "glm-5.4[1m] [1M]" becomes "glm-5.4". Stored models may still
+// carry a marker the operator typed by hand; Claude requests sent straight to
+// the gateway must not include it. A name that is only markers becomes "",
+// which callers must reject rather than send.
 func StripClaudeOneMillionMarker(model string) string {
 	trimmed := strings.TrimSpace(model)
-	if strings.HasSuffix(strings.ToLower(trimmed), claudeOneMillionMarker) {
-		return strings.TrimSpace(trimmed[:len(trimmed)-len(claudeOneMillionMarker)])
+	for strings.HasSuffix(strings.ToLower(trimmed), claudeOneMillionMarker) {
+		trimmed = strings.TrimSpace(trimmed[:len(trimmed)-len(claudeOneMillionMarker)])
 	}
 	return trimmed
 }

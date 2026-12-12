@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -944,6 +943,12 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 // name carries the 1M marker, and reporting the model's capable window there
 // would show context the run cannot reach. A model with no known window returns
 // 0, which the page renders as "window unknown".
+//
+// Whether the run went through a gateway and which name Claude Code received
+// are decided by the same app helpers execution uses, so the two cannot
+// disagree. The window input is only what the Turn recorded at execution, never
+// the model's current ContextWindow: editing a model afterwards must not
+// rewrite how a finished Turn is shown.
 func (s *Server) displayContextWindow(ctx context.Context, turn domain.Turn, workspace domain.Workspace) int64 {
 	if turn.RuntimeConfigSnapshotID == "" {
 		return 0
@@ -953,53 +958,41 @@ func (s *Server) displayContextWindow(ctx context.Context, turn domain.Turn, wor
 		return 0
 	}
 	resolved := ""
-	var declaredWindow int64
-	if model, modelErr := s.store.Model(ctx, snapshot.ModelID); modelErr == nil {
-		if value, ok := model.Capabilities["resolved_model"].(string); ok {
+	// Only the model's identity (provider, source) is read here; its mutable
+	// ContextWindow is deliberately not.
+	var model domain.Model
+	if stored, modelErr := s.store.Model(ctx, snapshot.ModelID); modelErr == nil {
+		model = domain.Model{ID: stored.ID, ProviderID: stored.ProviderID, Source: stored.Source}
+		if value, ok := stored.Capabilities["resolved_model"].(string); ok {
 			resolved = value
 		}
-		declaredWindow = model.ContextWindow
 	}
-	group := s.claudeRunEnvironment(ctx, snapshot, workspace)
-	// An env group may name the model itself, and that name is where the 1M
-	// marker goes when the endpoint is a gateway. Resolve against it when
-	// present, so a marker the operator set is reflected in the window shown.
-	wireModel := snapshot.WireModel
-	if named := envValue(group, "ANTHROPIC_MODEL"); named != "" {
-		wireModel = named
-	}
-	gateway := claudeEndpointFrom(group) != ""
-	if gateway {
-		// Execution adds the marker itself to a gateway model declared at 1M or
-		// more, so the run is budgeted at 1M even though the stored name is
-		// clean. Mirror that here, or the page would report the 200K fallback
-		// for a run that actually had 1M.
-		wireModel = domain.ClaudeOneMillionModel(wireModel, declaredWindow)
-	}
-	return app.ClaudeContextWindow(wireModel, resolved, gateway)
+	environment := s.claudeRunEnvironment(ctx, snapshot, workspace)
+	gateway := app.ClaudeRunsThroughGateway(snapshot, model, workspace, environment)
+	cliModel, envModel := app.ClaudeRunModels(snapshot.WireModel, environment["ANTHROPIC_MODEL"], turn.ContextWindow, gateway)
+	return app.ClaudeContextWindow(app.ClaudeRunEffectiveModel(cliModel, envModel), resolved, gateway)
 }
 
-// claudeRunEnvironment resolves the environment a Claude run is actually given,
-// mirroring execution: the env group's values (secrets included) layered over the
-// environment the run starts from. Reading it this way is what keeps the context
-// window shown equal to the one the run used.
+// claudeRunEnvironment resolves the environment a Claude run is given, mirroring
+// execution: the env group's values with its secrets, normalised to one
+// spelling per ANTHROPIC_* variable exactly as execution does. What the run
+// inherits from AHA's own process is resolved by app.ClaudeRunBaseURL, the same
+// call execution makes.
 //
-// The native source contributes nothing, and that is a deliberate blank rather
-// than an absence. Execution clears ANTHROPIC_* for this source so the run always
-// reaches Anthropic on the operator's own login; reporting the variable the AHA
-// process happens to carry would instead mark an Official run as gateway-routed
-// and budget its window at the 200K fallback. The distinction only shows up on a
-// host whose AHA is itself launched with a gateway endpoint set -- which is
-// exactly where it would be believed.
+// The native source contributes a deliberate blank rather than an absence.
+// Execution clears ANTHROPIC_* for this source so the run always reaches
+// Anthropic on the operator's own login; reporting the variable the AHA process
+// happens to carry would instead mark an Official run as gateway-routed and
+// budget its window at the 200K fallback.
 func (s *Server) claudeRunEnvironment(ctx context.Context, snapshot domain.RuntimeConfigSnapshot, item domain.Workspace) map[string]string {
 	environment := map[string]string{}
-	if claudeRunInheritsProcessEnv(item) {
-		environment["ANTHROPIC_BASE_URL"] = os.Getenv("ANTHROPIC_BASE_URL")
-	}
-	if snapshot.EnvGroupID == "" || snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
+	if snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
 		for _, name := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"} {
 			environment[name] = ""
 		}
+		return environment
+	}
+	if snapshot.EnvGroupID == "" {
 		return environment
 	}
 	group, err := s.store.EnvGroup(ctx, snapshot.EnvGroupID)
@@ -1017,41 +1010,8 @@ func (s *Server) claudeRunEnvironment(ctx context.Context, snapshot domain.Runti
 			environment[name] = value
 		}
 	}
+	app.NormalizeClaudeEnvironment(environment)
 	return environment
-}
-
-// claudeRunInheritsProcessEnv reports whether a run's process starts from AHA's
-// own environment.
-//
-// Only a local run does: LocalRunner merges os.Environ() (internal/workspace/local.go),
-// so an endpoint set on the AHA process reaches the backend. A wsl or ssh run
-// executes on another host with its own environment -- WSL passes only
-// SystemRoot/WINDIR -- so AHA's value never arrives there.
-func claudeRunInheritsProcessEnv(item domain.Workspace) bool {
-	return item.Transport != "wsl" && item.Transport != "ssh" && item.Locality != "remote"
-}
-
-// envValue reads a variable case-insensitively, since an env group's environment
-// is free-form even though the canonical spelling is uppercase.
-func envValue(environment map[string]string, name string) string {
-	for key, value := range environment {
-		if strings.EqualFold(key, name) {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-
-// claudeEndpointFrom returns the endpoint a run with this environment would use,
-// or "" when it talks to Anthropic directly.
-//
-// Pointing at Anthropic itself is the direct path, not a gateway.
-func claudeEndpointFrom(environment map[string]string) string {
-	endpoint := envValue(environment, "ANTHROPIC_BASE_URL")
-	if strings.Contains(strings.ToLower(endpoint), "api.anthropic.com") {
-		return ""
-	}
-	return endpoint
 }
 
 func activeContextSession(sessions []store.SessionUsage) store.SessionUsage {

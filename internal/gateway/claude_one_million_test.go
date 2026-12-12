@@ -37,33 +37,58 @@ func recordingModelClient() (*http.Client, func() map[string][]string) {
 	}
 }
 
-// A stored model may still carry Claude Code's "[1m]" marker. The gateway serves
-// the bare id, so the health check must send that or report a healthy model as
-// missing.
+// A stored Claude model may still carry Claude Code's "[1m]" marker, possibly
+// more than once. The gateway serves the bare id, so the health check must send
+// that or report a healthy model as missing.
 func TestCheckModelHealthStripsClaudeOneMillionMarker(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ backend, wireAPI, wireModel string }{
-		{"claude", "anthropic_messages", "glm-5.4[1m]"},
-		{"claude", "anthropic_messages", " glm-5.4[1M] "},
-		{"codex", "responses", "glm-5.4[1m]"},
-		{"codex", "chat", "glm-5.4[1m]"},
+	for _, wireModel := range []string{"glm-5.4[1m]", " glm-5.4[1M] ", "glm-5.4[1m] [1M]"} {
+		client, seen := recordingModelClient()
+		health := CheckModelHealth(context.Background(), client, "https://gateway.example", "",
+			"secret-key", "bearer", "claude", wireModel, "anthropic_messages", 5*time.Second)
+		if health.Status != ModelHealthOK {
+			t.Fatalf("%q: status=%q detail=%q", wireModel, health.Status, health.Detail)
+		}
+		if got := seen()["/v1/messages"]; len(got) != 1 || got[0] != "glm-5.4" {
+			t.Fatalf("%q: sent models = %v, want [glm-5.4]", wireModel, got)
+		}
+	}
+}
+
+// The marker is Claude Code's convention only. A Codex or DSH model id that
+// really ends in "[1m]" upstream must reach the gateway unchanged.
+func TestCheckModelHealthKeepsMarkerForNonClaudeBackends(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ backend, wireAPI, path string }{
+		{"codex", "responses", "/v1/responses"},
+		{"codex", "chat", "/v1/chat/completions"},
+		{"dsh", "anthropic_messages", "/v1/v1/messages"},
 	} {
 		client, seen := recordingModelClient()
 		health := CheckModelHealth(context.Background(), client, "https://gateway.example/v1", "",
-			"secret-key", "bearer", tc.backend, tc.wireModel, tc.wireAPI, 5*time.Second)
+			"secret-key", "bearer", tc.backend, "vendor-model[1m]", tc.wireAPI, 5*time.Second)
 		if health.Status != ModelHealthOK {
 			t.Fatalf("%s/%s: status=%q detail=%q", tc.backend, tc.wireAPI, health.Status, health.Detail)
 		}
-		bodies := seen()
-		if len(bodies) == 0 {
-			t.Fatalf("%s/%s: no request was sent", tc.backend, tc.wireAPI)
+		if got := seen()[tc.path]; len(got) != 1 || got[0] != "vendor-model[1m]" {
+			t.Fatalf("%s/%s: sent %v, want the id unchanged (all=%v)", tc.backend, tc.wireAPI, got, seen())
 		}
-		for path, models := range bodies {
-			for _, model := range models {
-				if model != "glm-5.4" {
-					t.Fatalf("%s/%s: %s sent model %q, want glm-5.4", tc.backend, tc.wireAPI, path, model)
-				}
-			}
+	}
+}
+
+// A Claude model id that is nothing but markers would leave an empty model.
+// The check must refuse it without sending anything upstream.
+func TestCheckModelHealthRejectsMarkerOnlyClaudeModel(t *testing.T) {
+	t.Parallel()
+	for _, wireModel := range []string{"[1M]", " [1m] [1m] "} {
+		client, seen := recordingModelClient()
+		health := CheckModelHealth(context.Background(), client, "https://gateway.example", "",
+			"secret-key", "bearer", "claude", wireModel, "anthropic_messages", 5*time.Second)
+		if health.Status != ModelHealthRejected || !strings.Contains(health.Detail, "[1m]") {
+			t.Fatalf("%q: status=%q detail=%q, want a rejection naming the marker", wireModel, health.Status, health.Detail)
+		}
+		if sent := seen(); len(sent) != 0 {
+			t.Fatalf("%q: requests were sent: %v", wireModel, sent)
 		}
 	}
 }
@@ -82,34 +107,55 @@ func TestCheckModelHealthKeepsUnmarkedModelID(t *testing.T) {
 	}
 }
 
-// The protocol probe sends the same bare id for every wire protocol.
-func TestProbeWireAPIStripsClaudeOneMillionMarker(t *testing.T) {
+// The protocol probe strips the marker on the Claude protocol only.
+func TestProbeWireAPIStripsMarkerOnlyForAnthropicMessages(t *testing.T) {
 	t.Parallel()
-	for _, wireAPI := range []string{"responses", "chat_completions", "anthropic_messages"} {
+	for _, tc := range []struct{ wireAPI, want string }{
+		{"anthropic_messages", "glm-5.4"},
+		{"responses", "glm-5.4[1m] [1M]"},
+		{"chat_completions", "glm-5.4[1m] [1M]"},
+	} {
 		client, seen := recordingModelClient()
-		status, _, detail := probeWireAPI(context.Background(), client, "https://gateway.example/v1", "secret-key", "bearer", "glm-5.4[1m]", wireAPI)
+		status, _, detail := probeWireAPI(context.Background(), client, "https://gateway.example/v1", "secret-key", "bearer", "glm-5.4[1m] [1M]", tc.wireAPI)
 		if status != "supported" {
-			t.Fatalf("%s: status=%q detail=%q", wireAPI, status, detail)
+			t.Fatalf("%s: status=%q detail=%q", tc.wireAPI, status, detail)
 		}
-		for path, models := range seen() {
+		sent := seen()
+		if len(sent) == 0 {
+			t.Fatalf("%s: nothing was sent", tc.wireAPI)
+		}
+		for path, models := range sent {
 			for _, model := range models {
-				if model != "glm-5.4" {
-					t.Fatalf("%s: %s sent model %q, want glm-5.4", wireAPI, path, model)
+				if model != tc.want {
+					t.Fatalf("%s: %s sent model %q, want %q", tc.wireAPI, path, model, tc.want)
 				}
 			}
 		}
 	}
-	// Through the public capability probe as well.
+}
+
+// On the Claude protocol a marker-only id is rejected before any request.
+func TestProbeWireAPIRejectsMarkerOnlyClaudeModel(t *testing.T) {
+	t.Parallel()
 	client, seen := recordingModelClient()
-	caps, _, _ := ProbeModelCapabilitiesForProviderContext(context.Background(), "https://gateway.example/v1", "",
-		"secret-key", "bearer", "glm-5.4[1M]", 5*time.Second, client)
-	if caps["anthropic_messages"] != "supported" {
-		t.Fatalf("capabilities = %v", caps)
+	status, _, detail := probeWireAPI(context.Background(), client, "https://gateway.example/v1", "secret-key", "bearer", "[1M]", "anthropic_messages")
+	if status != "rejected" || !strings.Contains(detail, "[1m]") {
+		t.Fatalf("status=%q detail=%q, want a rejection naming the marker", status, detail)
+	}
+	if sent := seen(); len(sent) != 0 {
+		t.Fatalf("requests were sent: %v", sent)
+	}
+	// Through the public capability probe, the other protocols still run.
+	client, seen = recordingModelClient()
+	caps, _, errs := ProbeModelCapabilitiesForProviderContext(context.Background(), "https://gateway.example/v1", "",
+		"secret-key", "bearer", "[1M]", 5*time.Second, client)
+	if caps["anthropic_messages"] != "rejected" || !strings.Contains(errs["anthropic_messages"], "[1m]") {
+		t.Fatalf("capabilities = %v errors = %v", caps, errs)
 	}
 	for path, models := range seen() {
 		for _, model := range models {
-			if strings.Contains(strings.ToLower(model), "[1m]") {
-				t.Fatalf("%s sent marked model %q", path, model)
+			if model == "" {
+				t.Fatalf("%s sent an empty model", path)
 			}
 		}
 	}

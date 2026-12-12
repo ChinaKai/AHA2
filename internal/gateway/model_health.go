@@ -103,10 +103,7 @@ func NormalizeModelHealthWireAPI(backend, wireAPI string) (string, error) {
 // deliberately not used: reporting them "ok" would hide that a real Task fails.
 func CheckModelHealth(ctx context.Context, client *http.Client, baseURL, anthropicBaseURL, apiKey, authStyle, backend, wireModel, wireAPI string, timeout time.Duration) ModelHealth {
 	result := ModelHealth{Status: ModelHealthInconclusive, CheckedAt: time.Now().UTC()}
-	// A stored model may still carry Claude Code's "[1m]" marker from before the
-	// marker was added at run time. The gateway serves the bare id, so the check
-	// must send that, or a healthy model reports missing.
-	modelID := domain.StripClaudeOneMillionMarker(wireModel)
+	modelID := strings.TrimSpace(wireModel)
 	key := strings.TrimSpace(apiKey)
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	anthropicBase := strings.TrimRight(strings.TrimSpace(anthropicBaseURL), "/")
@@ -118,6 +115,19 @@ func CheckModelHealth(ctx context.Context, client *http.Client, baseURL, anthrop
 	if modelID == "" {
 		result.Detail = "模型没有配置 wire_model"
 		return result
+	}
+	if strings.EqualFold(strings.TrimSpace(backend), "claude") {
+		// A stored Claude model may still carry Claude Code's "[1m]" marker from
+		// before the marker was added at run time. The gateway serves the bare
+		// id, so the check must send that, or a healthy model reports missing.
+		// Other backends never had the marker, and an upstream id that really
+		// ends in "[1m]" must reach them unchanged.
+		modelID = domain.StripClaudeOneMillionMarker(modelID)
+		if modelID == "" {
+			result.Status = ModelHealthRejected
+			result.Detail = "模型 ID 去掉 [1m] 后为空，请填写网关实际提供的模型 ID"
+			return result
+		}
 	}
 	if wire == "anthropic_messages" && anthropicBase != "" {
 		base = anthropicBase

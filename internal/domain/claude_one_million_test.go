@@ -29,14 +29,18 @@ func TestClaudeOneMillionModel(t *testing.T) {
 func TestStripClaudeOneMillionMarker(t *testing.T) {
 	t.Parallel()
 	cases := map[string]string{
-		"glm-5.4[1m]":     "glm-5.4",
-		"glm-5.4[1M]":     "glm-5.4",
-		" glm-5.4[1m] ":   "glm-5.4",
-		"glm-5.4":         "glm-5.4",
-		"vendor/model-1m": "vendor/model-1m",
-		"[1m]":            "",
-		"glm[1m]-preview": "glm[1m]-preview",
-		"claude-sonnet-5": "claude-sonnet-5",
+		"glm-5.4[1m]":      "glm-5.4",
+		"glm-5.4[1M]":      "glm-5.4",
+		" glm-5.4[1m] ":    "glm-5.4",
+		"glm-5.4":          "glm-5.4",
+		"vendor/model-1m":  "vendor/model-1m",
+		"[1m]":             "",
+		"glm[1m]-preview":  "glm[1m]-preview",
+		"glm-5.4[1m] [1M]": "glm-5.4",
+		"glm-5.4[1m][1m]":  "glm-5.4",
+		"[1M]":             "",
+		" [1m] [1M] ":      "",
+		"claude-sonnet-5":  "claude-sonnet-5",
 	}
 	for input, want := range cases {
 		if got := StripClaudeOneMillionMarker(input); got != want {

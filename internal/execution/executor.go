@@ -270,6 +270,9 @@ func claudeExecutionRuntime(request app.ExecutionRequest) (map[string]string, st
 	for key, value := range request.Environment {
 		environment[key] = value
 	}
+	// One spelling per variable: the runner merges overrides case-insensitively
+	// in map order, so a second spelling would let the child read either value.
+	app.NormalizeClaudeEnvironment(environment)
 	model := request.Model.WireModel
 	if request.Snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID {
 		// The native source must use Claude Code's own logged-in account,
@@ -282,63 +285,18 @@ func claudeExecutionRuntime(request app.ExecutionRequest) (map[string]string, st
 			model = ""
 		}
 	}
-	if claudeRoutedThroughGateway(request, environment) {
-		model = withClaudeOneMillionMarker(request, environment, model)
+	// Through a gateway Claude Code budgets an unmarked model at its 200K
+	// fallback, so a model declared at 1M or more gets the "[1m]" marker here.
+	// The marker is a CLI convention: it goes on this run's argument and
+	// environment copy only, never onto the stored wire model or env group, so
+	// health checks keep sending the gateway's real id.
+	gateway := app.ClaudeRunsThroughGateway(request.Snapshot, request.Model, request.Workspace, environment)
+	named, hasNamed := environment["ANTHROPIC_MODEL"]
+	model, named = app.ClaudeRunModels(model, named, request.Model.ContextWindow, gateway)
+	if hasNamed {
+		environment["ANTHROPIC_MODEL"] = named
 	}
 	return environment, model
-}
-
-// claudeRoutedThroughGateway reports whether this Claude run reaches a
-// third-party endpoint rather than Anthropic on the operator's own login or a
-// managed Claude account. Only such runs need the "[1m]" marker: Claude Code
-// already budgets the official models at their native window.
-func claudeRoutedThroughGateway(request app.ExecutionRequest, environment map[string]string) bool {
-	if request.Snapshot.EnvGroupID == domain.ClaudeNativeEnvGroupID || request.Snapshot.ClaudeAccountID != "" {
-		return false
-	}
-	if request.Model.Source == domain.ModelSourceClaudeNative {
-		return false
-	}
-	if _, baseURL := environmentValue(environment, "ANTHROPIC_BASE_URL"); strings.TrimSpace(baseURL) != "" {
-		return true
-	}
-	provider := strings.TrimSpace(request.Model.ProviderID)
-	return provider != "" && provider != domain.OfficialClaudeProviderID
-}
-
-// withClaudeOneMillionMarker adds Claude Code's "[1m]" marker to a gateway run
-// whose model declares a window of at least 1M. Through a gateway the CLI
-// budgets an unmarked model at its 200K fallback, so without the marker a 1M
-// model would compact long before its window is used.
-//
-// The marker is a CLI convention, so it is applied to this run's arguments and
-// environment copy only; the stored wire model and env group stay clean, and
-// health checks keep sending the gateway's real id. ANTHROPIC_MODEL is marked
-// only when it names the same model, so the two never disagree about which
-// variant runs.
-func withClaudeOneMillionMarker(request app.ExecutionRequest, environment map[string]string, model string) string {
-	window := request.Model.ContextWindow
-	marked := domain.ClaudeOneMillionModel(model, window)
-	if key, named := environmentValue(environment, "ANTHROPIC_MODEL"); strings.TrimSpace(named) != "" &&
-		strings.EqualFold(domain.StripClaudeOneMillionMarker(named), domain.StripClaudeOneMillionMarker(model)) {
-		environment[key] = domain.ClaudeOneMillionModel(named, window)
-	}
-	return marked
-}
-
-// environmentValue looks a variable up the way the Claude adapter filters it:
-// by name, ignoring case. It returns the key actually present so an update
-// replaces that entry instead of adding a second spelling.
-func environmentValue(environment map[string]string, name string) (string, string) {
-	if value, ok := environment[name]; ok {
-		return name, value
-	}
-	for key, value := range environment {
-		if strings.EqualFold(key, name) {
-			return key, value
-		}
-	}
-	return name, ""
 }
 
 func taskWorkDir(request app.ExecutionRequest) string {
