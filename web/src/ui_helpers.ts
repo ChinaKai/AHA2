@@ -590,6 +590,22 @@ export function staleViewHashTarget(
   return `${pathname}${search}`;
 }
 
+// In-page entries that open another top-level view (a task tool's empty state
+// linking to 资源 → 浏览器/硬件/邮箱) are plain links marked data-view-link.
+// The app handles the click itself instead of waiting for hashchange: when the
+// address bar already shows the target hash no hashchange fires, and panels
+// re-render their markup asynchronously, so a per-element listener would be
+// lost. Disabled buttons never produce a click event. Returns the hash to navigate to, or null to leave the click alone
+// (Ctrl/Cmd/Shift clicks keep the browser's own new-tab behaviour).
+// Only the primary button fires click (others fire auxclick).
+export function viewLinkClickHash(event: Pick<MouseEvent, "target" | "defaultPrevented" | "metaKey" | "ctrlKey" | "shiftKey">, isViewName: (name: string) => unknown): string | null {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey) return null;
+  const link = (event.target as Element | null)?.closest?.("[data-view-link]");
+  // A link carries the hash in href; a button names it in data-view-link.
+  const hash = link?.getAttribute("data-view-link") || link?.getAttribute("href") || "";
+  return hash[0] === "#" && isViewName(hash.slice(1).split("?")[0]) ? hash : null;
+}
+
 export interface InteractiveRegionState {
   rootScrollTop: number;
   rootScrollLeft: number;

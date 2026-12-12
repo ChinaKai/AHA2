@@ -1416,7 +1416,8 @@ test("built web contains responsive application", async () => {
   assert.match(hardwarePanel, /data-hardware-resource-select/);
   assert.match(hardwarePanel, /hardware-toggle/);
   assert.match(hardwarePanel, /updateTaskHardwareBindings/);
-  assert.match(hardwarePanel, /data-view="hardware"/);
+  assert.match(hardwarePanel, /data-view-link="#resources\?tab=hardware"/);
+  assert.doesNotMatch(hardwarePanel, /data-view="hardware"/);
   assert.doesNotMatch(hardwarePanel, /hardware-config-form/);
   assert.doesNotMatch(hardwarePanel, /aha2:hardware-draft:/);
   assert.doesNotMatch(hardwarePanel, /data-hardware-resource-access/);
@@ -4166,9 +4167,13 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // stale read (isCurrent), invalidates before the reload and omits fast_mode
   // when the switch is disabled: 303,615 on 7c2f985, 303,658 after trimming.
   // Ceil to the next 256-byte boundary.
+  // task-1096 routes data-view-link entries (task panels → Resources) and
+  // leaves the task detail on hashchange; the four duplicated panel-stop
+  // blocks became one helper: 303,649 on 69bca59, 303,868 after trimming.
+  // The budget stays.
   // task-1099 turns the setup guide into a dialog and moves all of its rules
   // (and the return bar's) into onboarding.css, loaded with the guide chunk:
-  // 303,649 on 69bca59, 303,433 after. The budget stays.
+  // 303,868 on 63849e5 (task-1096 included), 303,653 after. The budget stays.
   const FIRST_SCREEN_GZIP_BUDGET = 303872;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

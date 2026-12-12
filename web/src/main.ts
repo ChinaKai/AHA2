@@ -36,7 +36,7 @@ import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel} from "./task_tools.js";
 import type {TaskTool, TaskToolMode} from "./task_tools.js";
-import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, writePerfPanelPreference} from "./ui_helpers.js";
+import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
 import {
   compactNumber,
@@ -2277,6 +2277,8 @@ function syncViewHash(): void {
 function switchView(nextView: View): void {
   if (nextView !== "pet-workbench") closePetWorkbenchDialogs();
   cancelTaskOpen();
+  // Leaving a task detail stops its live tool panels like closeTaskDetail.
+  if (state.selectedTask) stopTaskToolPanels();
   state.view = nextView;
   if (nextView === "models") {
     state.modelSearch = "";
@@ -3816,6 +3818,11 @@ function selectedConversationCategories(): ConversationCategory[] {
 // variable-height rows are still enough to make every patch expensive.
 const initialConversationPageSize = 20;
 
+function stopTaskToolPanels(): void {
+  if (state.taskTool === "hardware") stopHardwarePanel();
+  if (state.taskTool === "browser") desktopTaskPage.loaded()?.stopDesktopPanel();
+}
+
 function cancelTaskOpen(): void {
   taskOpenVersion++;
   openingTaskID = "";
@@ -3827,8 +3834,7 @@ function cancelTaskOpen(): void {
 // refresh fall back to the list container when that row disappears.
 function closeTaskDetail(): void {
   cancelTaskOpen();
-  if (state.taskTool === "hardware") stopHardwarePanel();
-  if (state.taskTool === "browser") desktopTaskPage.loaded()?.stopDesktopPanel();
+  stopTaskToolPanels();
   const returnID = taskCardFocusReturnID;
   state.selectedTask = null;
   clearTaskCardFocusReturn();
@@ -9102,8 +9108,7 @@ function bindMessageComposer(): void {
     // Old layouts could still carry a permissions entry; it resolves to the
     // channel page that now hosts the approval section.
     const tool = (button.dataset.taskTool === "permissions" ? "channel" : button.dataset.taskTool) as TaskTool;
-    if (state.taskTool === "hardware") stopHardwarePanel();
-    if (state.taskTool === "browser") desktopTaskPage.loaded()?.stopDesktopPanel();
+    stopTaskToolPanels();
     if (state.taskTool === tool) {
       if (state.taskToolPinned === tool) {
         state.taskToolPinned = "";
@@ -9162,8 +9167,7 @@ function bindMessageComposer(): void {
   bindSessionActions();
   const closeTaskTool = document.querySelector<HTMLButtonElement>("#close-task-tool");
   if (closeTaskTool) closeTaskTool.onclick = () => {
-    if (state.taskTool === "hardware") stopHardwarePanel();
-    if (state.taskTool === "browser") desktopTaskPage.loaded()?.stopDesktopPanel();
+    stopTaskToolPanels();
     if (state.taskToolPinned === state.taskTool) {
       state.taskToolPinned = "";
       persistTaskToolLayout();
@@ -9936,12 +9940,33 @@ window.addEventListener("aha-mail-subtab", event => {
 window.addEventListener("aha-mail-show-archived", event => {
   state.mailShowArchived = Boolean((event as CustomEvent).detail);
 });
-window.addEventListener("hashchange", () => {
+// Route the current hash. A top-level link followed from a task or project
+// detail (e.g. 前往资源页创建 Profile → #resources?tab=browser) must leave the
+// detail exactly like the sidebar does; otherwise render() keeps showing the
+// selected task. Any change of top-level view takes the same path. A hash
+// within the current view (a workbench tab) only updates that page.
+// applyLocationHash has already applied the requested resources/workbench
+// tab, which switchView leaves untouched.
+function navigateToLocationHash(): void {
+  const leaving = state.selectedTask || state.selectedProject, previousView = state.view;
   if (!applyLocationHash()) return;
+  if (leaving || state.view !== previousView) return switchView(state.view);
   if (state.view === "pet-workbench" && window.location.hash.startsWith("#pet-workbench?tab=")) {
     petWorkbenchPageKeeper.binding?.show?.(petWorkbenchTab);
   }
   void ensureViewData(state.view).then(() => render());
+}
+
+window.addEventListener("hashchange", navigateToLocationHash);
+// data-view-link entries navigate on click, so a link to the hash the address
+// bar already shows still works, and panels that re-render themselves need no
+// per-element binding.
+document.addEventListener("click", event => {
+  const hash = viewLinkClickHash(event, viewFromName);
+  if (!hash) return;
+  event.preventDefault();
+  if (window.location.hash !== hash) window.history.pushState(null, "", hash);
+  navigateToLocationHash();
 });
 syncVisualViewportHeight();
 window.addEventListener("resize", syncVisualViewportHeight);

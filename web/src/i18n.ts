@@ -2757,6 +2757,8 @@ const legacyEnglish: Record<string, string> = {
   "暂无硬件资源": "No hardware resources",
   "系统还没有硬件资源": "No system hardware resources",
   "前往硬件资源页添加": "Add one on the Hardware page",
+  "前往资源页添加邮箱账号": "Add email in Resources",
+  "前往资源页配置邮箱账号": "Set up email in Resources",
   "管理硬件资源": "Manage hardware resources",
   "收起硬件资源": "Collapse hardware resources",
   "当前任务未启用硬件": "No hardware enabled for this Task",
