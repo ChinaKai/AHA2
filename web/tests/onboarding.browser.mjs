@@ -715,18 +715,44 @@ try {
   await parkedDialog.locator("#onboarding-finish-confirm").click();
   await parkedPage.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   assert.ok(mock.dismissedAt);
-  // Its first read is slow: the stale bar must not show (and invite a click
+  // Holds a tab's plain guide read (GET /api/v1/onboarding) once the tab has
+  // really sent it, so the test acts while it is under way and then lets it
+  // go, whenever the guide's code happens to load.
+  const holdGuideRead = async target => {
+    let arrived;
+    const sent = new Promise(resolve => { arrived = resolve; });
+    const held = [];
+    let released = false;
+    const hold = route => {
+      if (released) return route.continue();
+      held.push(route);
+      arrived();
+    };
+    await target.route(/\/api\/v1\/onboarding$/, hold);
+    return {
+      sent,
+      // Answers the held reads (later ones pass straight through), then
+      // removes the hold once they are answered.
+      release: async () => {
+        released = true;
+        const answered = Promise.all(held.map(route => target.waitForResponse(response => response.request() === route.request())));
+        for (const route of held) await route.continue();
+        await answered;
+        await target.unroute(/\/api\/v1\/onboarding$/, hold);
+      },
+    };
+  };
+  // Its first read is held: the stale bar must not show (and invite a click
   // that reopens a finished guide) while it is under way.
-  mock.slowPlainRead = true;
+  const missingRead = await holdGuideRead(missing);
   await missing.goto(url);
+  await missingRead.sent;
   await missing.locator(".command-palette-trigger").waitFor();
-  await delay(300);
-  assert.ok(mock.plainInFlight > 0, "the first read is still under way");
   assert.equal(await missing.locator(".onboarding-return-bar").count(), 0, "a stale bar showed before the first read");
-  await delay(1800);
-  mock.slowPlainRead = false;
+  await missingRead.release();
+  // The read reports the guide finished: the stale parking goes, no bar comes.
+  await missing.waitForFunction(() => !sessionStorage.getItem("aha2.onboarding.parked"), null, {timeout: 5000});
   assert.equal(await missing.locator(".onboarding-return-bar, dialog.onboarding-dialog[open]").count(), 0, "a guide finished in another tab came back");
-  assert.equal(await missing.evaluate(() => sessionStorage.getItem("aha2.onboarding.parked")), null, "the stale parking stays behind");
   // A first read that fails shows the bar after all; returning through it
   // re-reads, finds the guide finished and closes the dialog again.
   // (Plain reads fail; Return re-detects with ?refresh=1, which goes through.)
@@ -736,20 +762,24 @@ try {
   await failing.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
   await failing.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open && !document.querySelector(".onboarding-return-bar"), null, {timeout: 5000});
   await failing.unroute(/\/api\/v1\/onboarding$/, failPlainReads);
-  // Opening the guide on purpose (palette) while that slow first read is
-  // still under way is not acting on the stale bar: it stays open.
-  mock.slowPlainRead = true;
+  // Opening the guide on purpose (palette) while the first read is still
+  // under way is not acting on the stale bar: it stays open. The order is
+  // fixed: the first read is held, the palette opens the guide, its re-detect
+  // (?refresh=1) answers "finished", then the held read answers the same.
+  const explicitRead = await holdGuideRead(explicit);
   await explicit.goto(url);
-  await explicit.locator(".command-palette-trigger").waitFor();
-  assert.ok(mock.plainInFlight > 0, "the first read is still under way");
+  await explicitRead.sent;
+  const recheck = explicit.waitForResponse(response => response.url().endsWith("/api/v1/onboarding?refresh=1"));
   await explicit.keyboard.press("Control+k");
   await explicit.locator("#command-palette-input").fill("open setup");
   await explicit.locator("#command-palette-input").press("Enter");
   await explicit.locator("dialog.onboarding-dialog[open]").waitFor();
-  await delay(2000);
-  mock.slowPlainRead = false;
-  assert.equal(mock.plainInFlight, 0);
-  assert.equal(await explicit.locator("dialog.onboarding-dialog[open]").count(), 1, "a guide opened from the palette closed by itself");
+  await recheck;
+  await explicitRead.release();
+  // Both answers are in; the dialog shows the read guide and does not close.
+  await explicit.locator("dialog.onboarding-dialog[open] .onboarding-body h3").waitFor();
+  const closed = await explicit.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open, null, {timeout: 1500}).then(() => true, () => false);
+  assert.equal(closed, false, "a guide opened from the palette closed by itself");
   await parkedContext.close();
 
   // 17. Narrow phones in English (task-1104 review): with the return bar and
