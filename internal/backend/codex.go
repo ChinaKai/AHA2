@@ -20,11 +20,13 @@ import (
 )
 
 type Codex struct {
-	Binary          string
-	Timeout         time.Duration
-	IdleWarning     time.Duration
-	IdleTimeout     time.Duration
-	Heartbeat       time.Duration
+	Binary      string
+	Timeout     time.Duration
+	IdleWarning time.Duration
+	IdleTimeout time.Duration
+	Heartbeat   time.Duration
+	// ToolIdleTimeout bounds silence while tools are outstanding; zero uses the default.
+	ToolIdleTimeout time.Duration
 	ModelsCachePath string
 	// LivePoll overrides how often a running Turn claims live inbox messages.
 	LivePoll time.Duration
@@ -108,7 +110,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	if request.LiveInbox != nil && workspace.StreamsInput(request.Runner) {
 		liveResult, liveErr, started := adapter.executeLiveInbox(ctx, request, emit, binary, timeout)
 		if started {
-			if liveErr == nil || ctx.Err() != nil || errors.Is(liveErr, ErrBackendIdleTimeout) || errors.Is(liveErr, context.DeadlineExceeded) {
+			if liveErr == nil || ctx.Err() != nil || backendWatchdogError(liveErr) != nil || errors.Is(liveErr, context.DeadlineExceeded) {
 				return liveResult, liveErr
 			}
 			if errors.Is(liveErr, errCodexAppServerExited) && liveResult.ProviderSessionID != "" {
@@ -129,7 +131,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 					}})
 				}
 				recovered, recoveryErr, recoveryStarted := adapter.executeLiveInbox(ctx, recovery, emit, binary, timeout)
-				if recoveryStarted || recoveryErr == nil || ctx.Err() != nil || errors.Is(recoveryErr, ErrBackendIdleTimeout) || errors.Is(recoveryErr, context.DeadlineExceeded) {
+				if recoveryStarted || recoveryErr == nil || ctx.Err() != nil || backendWatchdogError(recoveryErr) != nil || errors.Is(recoveryErr, context.DeadlineExceeded) {
 					return recovered, recoveryErr
 				}
 				// The resumed app-server could not start a new turn. Continue the
@@ -147,7 +149,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 			} else {
 				return liveResult, liveErr
 			}
-		} else if liveErr == nil || ctx.Err() != nil || errors.Is(liveErr, ErrBackendIdleTimeout) || errors.Is(liveErr, context.DeadlineExceeded) {
+		} else if liveErr == nil || ctx.Err() != nil || backendWatchdogError(liveErr) != nil || errors.Is(liveErr, context.DeadlineExceeded) {
 			return liveResult, liveErr
 		} else {
 			// app-server could not start the turn (an unsupported CLI or a
@@ -202,7 +204,7 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	// that exists before the process starts so only this turn's thinking is
 	// projected; a fresh session has no file yet and starts at zero.
 	rollout.prime(runContext)
-	activity := newBackendActivity()
+	activity := newBackendActivity().withToolIdleTimeout(adapter.ToolIdleTimeout)
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 	result, err := request.Runner.Run(runContext, workspace.Command{
@@ -258,8 +260,8 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 	cause := context.Cause(runContext)
 	cancelRun(context.Canceled)
 	<-monitorDone
-	if errors.Is(cause, ErrBackendIdleTimeout) {
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, ErrBackendIdleTimeout
+	if watchdogErr := backendWatchdogError(cause); watchdogErr != nil {
+		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, watchdogErr
 	}
 	if err != nil {
 		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, activity.reportDeadline(err, send)

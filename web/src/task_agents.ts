@@ -85,15 +85,18 @@ export function isActiveTurn(status: string): boolean {
   return !["succeeded", "failed", "interrupted", "blocked"].includes(status);
 }
 
-// The running summary names the backend phase. Tool names are deliberately
-// not rendered; they change too fast to read and cost width.
+// The running summary names the backend phase. A stall names the open tool:
+// a command that has not exited is exactly what the owner needs to see.
 function liveEventLabel(activity: TaskActivity | null | undefined): string {
   switch (activity?.phase) {
     case "queued": return t("round.activity.queued");
     case "preparing": return t("round.activity.preparing");
     case "session_wake": return t("round.activity.sessionWake");
     case "tool": return activity.tool_name?.trim() || t("round.activity.toolFallback");
-    case "waiting_backend": return t("round.activity.waitingBackend");
+    case "waiting_backend": {
+      const tool = activity.tool_name?.trim();
+      return tool ? t("round.activity.waitingTool", {tool}) : t("round.activity.waitingBackend");
+    }
     case "retrying": return t("round.activity.retrying");
     case "finalizing": return t("round.activity.finalizing");
     case "thinking":
@@ -290,7 +293,7 @@ export function renderAgentTurnCard(
         <span><small>Output</small><strong>${compactNumber(outputTokens)}</strong></span>
         <span><small>Context</small><strong>${compactNumber(usageNumber(usage, "context_tokens"))} / ${compactNumber(Number(focus.context_window || 0))}</strong></span>
       </div>
-      ${timestampMs(focus.stalled_at_ms || focus.stalled_at) > 0 ? `<div class="turn-stalled-note"><strong>等待 Backend 流事件</strong><span>可能处于模型推理、网络重连或上游排队；AHA 会在空闲超时后中断并自动重试一次。</span></div>` : ""}
+      ${timestampMs(focus.stalled_at_ms || focus.stalled_at) > 0 ? `<div class="turn-stalled-note"><strong>等待 Backend 流事件</strong><span>没有在途工具时，可能处于模型推理、网络重连或上游排队，AHA 会在空闲超时后中断并自动重试一次；有工具未退出时，所有工具静默满 30 分钟会取消本轮。</span></div>` : ""}
       ${failure ? `<div class="turn-failure"><strong>${escapeHTML(failure.agent_id)} 失败</strong><span>${escapeHTML(failure.error || "Backend 执行失败，未返回详细原因")}</span></div>` : ""}
     </details>
   </section>`;

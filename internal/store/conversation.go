@@ -214,6 +214,8 @@ func (s *Store) AddConversationItem(ctx context.Context, item domain.Conversatio
 
 // UpsertBackendStreamItem keeps transient assistant output to one placeholder per Turn.
 // Explicit progress and routed messages use different route kinds and are not affected.
+// Each call replaces the previous placeholder with a new row, so the newer text gets a
+// newer sequence and a live client that only fetches rows after its newest sequence sees it.
 func (s *Store) UpsertBackendStreamItem(ctx context.Context, item domain.ConversationItem) (domain.ConversationItem, error) {
 	item = normalizeConversationItem(item)
 	item.RouteKind = "backend_stream"
@@ -222,43 +224,34 @@ func (s *Store) UpsertBackendStreamItem(ctx context.Context, item domain.Convers
 		return domain.ConversationItem{}, err
 	}
 	defer tx.Rollback()
-	var existingID string
-	var sequence int64
-	err = tx.QueryRowContext(ctx, `
-		SELECT id,sequence FROM conversation_items
-		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
-		  AND route_kind IN ('','backend_stream')
-		ORDER BY sequence LIMIT 1`, item.TaskID, item.TurnID).Scan(&existingID, &sequence)
-	if err == nil {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE conversation_items
-			SET round_id=?,agent_id=?,stream_agent_id=?,from_agent_id=?,to_agent_id=?,route_kind=?,
-			    category=?,kind=?,summary=?,payload_json=?
-			WHERE id=?`,
-			item.RoundID, item.AgentID, item.StreamAgentID, item.FromAgentID, item.ToAgentID, item.RouteKind,
-			item.Category, item.Kind, item.Summary, encodeJSON(item.Payload), existingID,
-		); err != nil {
-			return domain.ConversationItem{}, err
-		}
-		item.ID, item.Sequence = existingID, sequence
-	} else if errors.Is(err, sql.ErrNoRows) {
-		item, err = insertConversationItem(ctx, tx, item)
-		if err != nil {
-			return domain.ConversationItem{}, err
-		}
-	} else {
-		return domain.ConversationItem{}, err
-	}
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM conversation_items
 		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
-		  AND route_kind IN ('','backend_stream') AND id<>?`, item.TaskID, item.TurnID, item.ID); err != nil {
+		  AND route_kind IN ('','backend_stream')`, item.TaskID, item.TurnID); err != nil {
+		return domain.ConversationItem{}, err
+	}
+	item, err = insertConversationItem(ctx, tx, item)
+	if err != nil {
 		return domain.ConversationItem{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.ConversationItem{}, err
 	}
 	return item, nil
+}
+
+// DeleteBackendStreamItems removes a Turn's transient stream placeholder. The
+// service calls it when the same text is stored as a durable update, so the
+// placeholder and the update never show the same assistant text twice.
+func (s *Store) DeleteBackendStreamItems(ctx context.Context, taskID, turnID string) error {
+	if taskID == "" || turnID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM conversation_items
+		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
+		  AND route_kind IN ('','backend_stream')`, taskID, turnID)
+	return err
 }
 
 // FinalizeTurnReply atomically replaces backend stream placeholders with one durable reply.

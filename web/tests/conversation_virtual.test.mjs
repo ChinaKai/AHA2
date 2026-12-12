@@ -193,3 +193,30 @@ test("the virtual list reports item heights and bounds from the same keys", asyn
   assert.match(source, /const renderable = conversationRenderableItems\(items\)/);
   assert.match(source, /const visible = window \? renderable\.slice\(window\.start, window\.end\) : renderable/);
 });
+test("superseded backend stream placeholders are hidden in the live list (task-1098)", async () => {
+  const {conversationRenderableItems, withoutSupersededStreamItems} = await import(pathToFileURL(resolve(root, "build", "conversation_ui.js")));
+  const row = (sequence, turn, route, kind, summary, category = "update") => ({
+    id: `c${sequence}`, sequence, task_id: "t", turn_id: turn, route_kind: route, category, kind, summary, created_at: "2026-12-12T00:00:00Z",
+  });
+  const ids = items => items.map(item => item.id);
+  // A newer placeholder replaces the older copy of the same Turn.
+  const growing = [row(1, "a", "backend_stream", "agent_message_update", "draft"), row(2, "a", "backend_stream", "agent_message_update", "draft more")];
+  assert.deepEqual(ids(withoutSupersededStreamItems(growing)), ["c2"]);
+  // The final reply removes every placeholder of its Turn, so the reply text
+  // is never shown twice.
+  const finished = [...growing, row(3, "a", "turn_result", "agent_message", "draft more", "chat")];
+  assert.deepEqual(ids(conversationRenderableItems(finished)), ["c3"]);
+  // A durable update (tool start or failure) replaces the earlier placeholder,
+  // while the next segment's newer placeholder stays visible.
+  const segments = [
+    row(1, "a", "backend_stream", "agent_message_update", "before tool"),
+    row(2, "a", "agent_progress", "agent_message_update", "before tool"),
+    row(3, "a", "backend_stream", "agent_message_update", "after tool"),
+  ];
+  assert.deepEqual(ids(withoutSupersededStreamItems(segments)), ["c2", "c3"]);
+  // Other Turns and lists without placeholders are untouched.
+  const other = [row(1, "b", "backend_stream", "agent_message_update", "other turn"), row(2, "a", "turn_result", "agent_message", "done", "chat")];
+  assert.deepEqual(ids(withoutSupersededStreamItems(other)), ["c1", "c2"]);
+  const plain = [row(1, "a", "", "agent_message", "hi", "chat")];
+  assert.equal(withoutSupersededStreamItems(plain), plain);
+});

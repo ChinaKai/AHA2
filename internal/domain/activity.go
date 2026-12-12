@@ -103,6 +103,11 @@ func DeriveActivity(turn Turn, state *TurnActivityState, now time.Time) TaskActi
 		phase, since = ActivityFinalizing, turn.BackendFinishedAt
 	case !turn.StalledAt.IsZero():
 		phase, since = ActivityWaitingBackend, turn.StalledAt
+		// A stall with an open tool is a command that has not exited; name it
+		// so the Round card says what the Turn is waiting on.
+		if state != nil && len(state.OpenTools) > 0 {
+			activity.ToolName = state.OpenTools[len(state.OpenTools)-1].Name
+		}
 	case turn.Attempt > 1 && turn.FirstEventAt.IsZero():
 		phase, since = ActivityRetrying, fallbackTime(turn.QueuedAt, turn.PreparedAt)
 	case turn.Status == TurnQueued:

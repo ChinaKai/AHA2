@@ -3456,18 +3456,27 @@ func (s *Service) recordExecutionEvent(ctx context.Context, turn domain.Turn, ev
 	case "agent_stalled":
 		category = "update"
 		kind = "agent_stalled"
-		summary = fmt.Sprintf("Backend 已连续 %s 未产生新的流式事件，仍在等待响应", time.Duration(usageValue(event.Data["idle_ms"]))*time.Millisecond)
+		summary = fmt.Sprintf("Backend 已连续 %s 未产生新的流式事件，仍在等待响应", watchdogIdle(event.Data))
+		if tools := watchdogToolLabel(event.Data); tools != "" {
+			summary = fmt.Sprintf("Backend 已连续 %s 无新事件，正在等待未退出的工具：%s%s", watchdogIdle(event.Data), tools, watchdogReplyNote(event.Data))
+		}
 	case "agent_heartbeat":
 		category = "update"
 		kind = "agent_stalled_heartbeat"
-		summary = fmt.Sprintf("Backend 仍未产生新的流式事件，已等待 %s", time.Duration(usageValue(event.Data["idle_ms"]))*time.Millisecond)
+		summary = fmt.Sprintf("Backend 仍未产生新的流式事件，已等待 %s", watchdogIdle(event.Data))
+		if tools := watchdogToolLabel(event.Data); tools != "" {
+			summary = fmt.Sprintf("仍在等待未退出的工具：%s，已静默 %s%s", tools, watchdogIdle(event.Data), watchdogReplyNote(event.Data))
+		}
 	case "agent_resumed":
 		category = "update"
 		kind = "agent_resumed"
 		summary = "Backend 已恢复活动"
 	case "agent_idle_timeout":
 		category = "error"
-		summary = fmt.Sprintf("Backend 无在途工具，已静默 %s，触发空闲超时", time.Duration(usageValue(event.Data["idle_ms"]))*time.Millisecond)
+		summary = fmt.Sprintf("Backend 无在途工具，已静默 %s，触发空闲超时", watchdogIdle(event.Data))
+		if firstText(event.Data, "timeout_reason") == "active_tool_idle_timeout" {
+			summary = fmt.Sprintf("在途工具 %s 已静默 %s，达到工具静默上限，已取消本轮", watchdogToolLabel(event.Data), watchdogIdle(event.Data))
+		}
 	case "agent_turn_timeout":
 		category = "error"
 		summary = "Backend 已达到 Turn 总时限"
@@ -3485,6 +3494,14 @@ func (s *Service) recordExecutionEvent(ctx context.Context, turn domain.Turn, ev
 			Payload: event.Data, CreatedAt: s.now().UTC(),
 		}
 		if durableUpdate {
+			if kind == "agent_message_update" {
+				// A durable update carries the text a stream placeholder of
+				// this Turn may already show (agy shows text before a tool
+				// starts or the Turn fails). Keep only the durable copy.
+				if err := s.store.DeleteBackendStreamItems(ctx, turn.TaskID, turn.ID); err != nil {
+					log.Printf("turn %s: remove stream placeholder: %v", turn.ID, err)
+				}
+			}
 			item.StreamAgentID = turn.AgentID
 			item.FromAgentID = turn.AgentID
 			item.ToAgentID = "owner"
@@ -3503,6 +3520,42 @@ func (s *Service) recordExecutionEvent(ctx context.Context, turn domain.Turn, ev
 		}
 	}
 	s.emitTurn(ctx, turn, event.Type, event.Data)
+}
+
+// watchdogIdle renders a watchdog event's idle_ms to whole seconds.
+func watchdogIdle(data map[string]any) time.Duration {
+	return (time.Duration(usageValue(data["idle_ms"])) * time.Millisecond).Round(time.Second)
+}
+
+// watchdogToolLabel names the outstanding tools of a watchdog event, or returns
+// "" when none were outstanding.
+func watchdogToolLabel(data map[string]any) string {
+	count := int(usageValue(data["active_tool_count"]))
+	if count <= 0 {
+		return ""
+	}
+	var names []string
+	switch values := data["active_tools"].(type) {
+	case []string:
+		names = values
+	case []any:
+		for _, value := range values {
+			if name := strings.TrimSpace(fmt.Sprint(value)); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Sprintf("%d 个工具调用", count)
+	}
+	return fmt.Sprintf("%s（%d 个调用）", strings.Join(names, "、"), count)
+}
+
+func watchdogReplyNote(data map[string]any) string {
+	if produced, _ := data["reply_produced"].(bool); produced {
+		return "；正文已输出"
+	}
+	return ""
 }
 
 func firstText(data map[string]any, keys ...string) string {

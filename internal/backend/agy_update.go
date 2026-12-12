@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 type agyPromptResult struct {
@@ -64,12 +65,15 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 			if update.Type == "agent_thought_chunk" {
 				turn.appendThought(content.Text)
 			} else {
-				turn.message.WriteString(content.Text)
+				turn.appendMessage(content.Text)
 			}
 		}
 	case "usage_update":
 		turn.contextUsed, turn.contextSize = update.Used, update.Size
 		turn.emitUsage(nil)
+		// usage_update closes one model step. Show what the step wrote now:
+		// the next step may be a tool that keeps session/prompt open.
+		turn.flushMessage()
 	case "tool_call", "tool_call_update":
 		if update.Type == "tool_call" {
 			// A started tool ends the preceding assistant message. Updates
@@ -87,7 +91,11 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 				return nil
 			}
 		}
-		turn.activity.observe(Event{Type: eventType, Data: map[string]any{"item_id": update.ID}})
+		toolName := ""
+		if tool := turn.tools[update.ID]; tool != nil {
+			toolName = tool.name
+		}
+		turn.activity.observe(Event{Type: eventType, Data: map[string]any{"item_id": update.ID, "tool_name": toolName}})
 		// Tool contents, titles and arguments may echo secrets or file data.
 		// Only forward the identifier, name and status from a tool update.
 		turn.sendEvent(eventType, map[string]any{
@@ -236,16 +244,20 @@ func (turn *agyTurn) redact(text string) string {
 	return strings.ReplaceAll(text, turn.agentToken, "[redacted]")
 }
 
-func (turn *agyTurn) appendThought(chunk string) {
-	text := turn.redact(turn.thoughtTail + chunk)
-	// Hold a possible credential prefix until its next chunk arrives.
-	hold := 0
+// tokenPrefixHold is the length of a possible credential prefix at the end of
+// text. That tail stays hidden until the next chunk shows whether it is one.
+func (turn *agyTurn) tokenPrefixHold(text string) int {
 	for size := min(len(turn.agentToken)-1, len(text)); size > 0; size-- {
 		if strings.HasSuffix(text, turn.agentToken[:size]) {
-			hold = size
-			break
+			return size
 		}
 	}
+	return 0
+}
+
+func (turn *agyTurn) appendThought(chunk string) {
+	text := turn.redact(turn.thoughtTail + chunk)
+	hold := turn.tokenPrefixHold(text)
 	turn.thoughtTail = text[len(text)-hold:]
 	turn.emitThought(text[:len(text)-hold])
 }
@@ -256,9 +268,57 @@ func (turn *agyTurn) emitThought(text string) {
 	}
 }
 
+// appendMessage buffers assistant text and restarts the quiet window. The
+// buffer stays the source of Result.Reply; flushing only shows a copy.
+func (turn *agyTurn) appendMessage(chunk string) {
+	turn.messageMu.Lock()
+	defer turn.messageMu.Unlock()
+	turn.message.WriteString(chunk)
+	delay := turn.flushDelay
+	if delay <= 0 {
+		delay = defaultAgyMessageFlushDelay
+	}
+	if turn.flushTimer == nil {
+		turn.flushTimer = time.AfterFunc(delay, turn.flushMessage)
+	} else {
+		turn.flushTimer.Reset(delay)
+	}
+}
+
+// flushMessage shows the current segment as the Turn's stream placeholder
+// (final=false, intermediate=false). The service keeps one placeholder per
+// Turn and removes it when the segment becomes a durable update at a tool
+// start or failure, or when the final reply is stored, so the text is never
+// shown twice. The buffer is not cleared: Result.Reply still gets all of it.
+func (turn *agyTurn) flushMessage() {
+	turn.messageMu.Lock()
+	defer turn.messageMu.Unlock()
+	text := turn.redact(turn.message.String())
+	text = strings.TrimSpace(text[:len(text)-turn.tokenPrefixHold(text)])
+	if text == "" || text == turn.streamed {
+		return
+	}
+	turn.streamed = text
+	turn.sendEvent("agent_message", map[string]any{"text": text, "final": false, "intermediate": false, "streaming": true})
+}
+
+func (turn *agyTurn) stopMessageFlush() {
+	turn.messageMu.Lock()
+	defer turn.messageMu.Unlock()
+	if turn.flushTimer != nil {
+		turn.flushTimer.Stop()
+	}
+}
+
 func (turn *agyTurn) takeMessage() string {
+	turn.messageMu.Lock()
+	defer turn.messageMu.Unlock()
 	text := strings.TrimSpace(turn.redact(turn.message.String()))
 	turn.message.Reset()
+	turn.streamed = ""
+	if turn.flushTimer != nil {
+		turn.flushTimer.Stop()
+	}
 	return text
 }
 

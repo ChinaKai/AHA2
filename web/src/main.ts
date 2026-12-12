@@ -2619,10 +2619,10 @@ function openCommandPalette(): void {
   commandPaletteDebouncer.cancel();
   input.value = "";
   applyCommandPaletteQuery("");
-  if (!root.open) {
-    root.showModal();
-    anchorViewportDialog(root, commandPaletteOpenedFrom?.closest("[data-command-palette-open]") ?? null);
-  }
+  // The palette is a global search, not a popover of its trigger: it always
+  // opens centered. Anchoring it to the sidebar button also kept it there for
+  // Ctrl+K, because closing returns focus to that button.
+  if (!root.open) root.showModal();
   input.focus();
 }
 

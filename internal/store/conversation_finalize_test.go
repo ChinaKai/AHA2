@@ -164,3 +164,55 @@ func TestBackendStreamUpsertIsRaceSafe(t *testing.T) {
 		t.Fatalf("stream placeholder count=%d items=%#v", placeholders, page.Items)
 	}
 }
+
+// task-1098: the live conversation only fetches rows after its newest
+// sequence, so a newer stream text must arrive as a newer row, and the
+// durable-update cleanup removes the placeholder.
+func TestBackendStreamItemMovesToANewSequenceAndCanBeDeleted(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	task := createStoreTestTask(t, database)
+	const turnID = "turn-stream-sequence"
+	upsert := func(text string) domain.ConversationItem {
+		item, err := database.UpsertBackendStreamItem(ctx, domain.ConversationItem{
+			ID: domain.NewID("conversation"), TaskID: task.ID, TurnID: turnID, AgentID: "main",
+			Category: "update", Kind: "agent_message_update", Summary: text, CreatedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	first, second := upsert("draft"), upsert("draft more")
+	if second.Sequence <= first.Sequence {
+		t.Fatalf("newer stream text kept sequence %d (first %d)", second.Sequence, first.Sequence)
+	}
+	page, err := database.ConversationPageForAgent(ctx, task.ID, "main", 0, first.Sequence, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].Summary != "draft more" || page.Items[0].RouteKind != "backend_stream" {
+		t.Fatalf("rows after the first placeholder = %#v", page.Items)
+	}
+	if _, err := database.AddConversationItem(ctx, domain.ConversationItem{
+		ID: domain.NewID("conversation"), TaskID: task.ID, TurnID: turnID, AgentID: "main", RouteKind: "agent_progress",
+		Category: "update", Kind: "agent_message_update", Summary: "draft more", CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.DeleteBackendStreamItems(ctx, task.ID, turnID); err != nil {
+		t.Fatal(err)
+	}
+	page, err = database.ConversationPageForAgent(ctx, task.ID, "main", 0, 0, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].RouteKind != "agent_progress" {
+		t.Fatalf("durable update must remain alone: %#v", page.Items)
+	}
+}

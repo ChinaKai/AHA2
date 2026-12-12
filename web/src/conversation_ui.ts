@@ -156,7 +156,39 @@ export function coalesceToolConversationItems(items: ConversationItem[]): Conver
 // one row and delivered channel replies are hidden by their status card, so
 // these are also the only rows that can be measured or windowed.
 export function conversationRenderableItems(items: ConversationItem[]): ConversationItem[] {
-  return conversationItemsWithContent(coalesceToolConversationItems(items));
+  return conversationItemsWithContent(coalesceToolConversationItems(withoutSupersededStreamItems(items)));
+}
+
+// A Turn keeps at most one backend stream placeholder (route_kind
+// backend_stream): text a backend has shown before it knows whether the text
+// is a progress update or the final reply. The server replaces it with a newer
+// placeholder, deletes it when the same text is stored as a durable update, and
+// deletes it when the final reply is stored. The live list only appends rows
+// after the newest sequence, so hide the copies the server already superseded;
+// otherwise the same text would show twice until the next full reload.
+export function withoutSupersededStreamItems(items: ConversationItem[]): ConversationItem[] {
+  const newestStream = new Map<string, number>();
+  const newestDurable = new Map<string, number>();
+  const finished = new Set<string>();
+  for (const item of items) {
+    const turn = item.turn_id || "";
+    if (!turn) continue;
+    if (item.route_kind === "backend_stream") {
+      newestStream.set(turn, Math.max(newestStream.get(turn) ?? -Infinity, item.sequence));
+    } else if (item.route_kind === "turn_result") {
+      finished.add(turn);
+    } else if (item.kind === "agent_message_update") {
+      newestDurable.set(turn, Math.max(newestDurable.get(turn) ?? -Infinity, item.sequence));
+    }
+  }
+  if (!newestStream.size) return items;
+  return items.filter(item => {
+    const turn = item.turn_id || "";
+    if (item.route_kind !== "backend_stream" || !turn) return true;
+    if (finished.has(turn)) return false;
+    if (item.sequence < (newestStream.get(turn) ?? -Infinity)) return false;
+    return item.sequence > (newestDurable.get(turn) ?? -Infinity);
+  });
 }
 
 export function conversationItemKeys(items: ConversationItem[]): string[] {

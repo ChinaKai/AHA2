@@ -19,6 +19,8 @@ type Claude struct {
 	IdleWarning time.Duration
 	IdleTimeout time.Duration
 	Heartbeat   time.Duration
+	// ToolIdleTimeout bounds silence while tools are outstanding; zero uses the default.
+	ToolIdleTimeout time.Duration
 	// LivePoll overrides how often a stream-input run claims live messages.
 	LivePoll time.Duration
 	// LiveReplayGrace overrides how long stdin stays open after a result for
@@ -101,7 +103,7 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		emitMu.Unlock()
 	}
 	runContext, cancelRun := context.WithCancelCause(ctx)
-	activity := newBackendActivity()
+	activity := newBackendActivity().withToolIdleTimeout(adapter.ToolIdleTimeout)
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 	command := workspace.Command{
@@ -178,8 +180,8 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	cause := context.Cause(runContext)
 	cancelRun(context.Canceled)
 	<-monitorDone
-	if errors.Is(cause, ErrBackendIdleTimeout) {
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, ErrBackendIdleTimeout
+	if watchdogErr := backendWatchdogError(cause); watchdogErr != nil {
+		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, watchdogErr
 	}
 	if sessionID == "" {
 		sessionID = request.ProviderSessionID

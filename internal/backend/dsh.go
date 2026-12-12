@@ -30,6 +30,8 @@ type DSH struct {
 	IdleWarning time.Duration
 	IdleTimeout time.Duration
 	Heartbeat   time.Duration
+	// ToolIdleTimeout bounds silence while tools are outstanding; zero uses the default.
+	ToolIdleTimeout time.Duration
 }
 
 func (adapter DSH) Execute(ctx context.Context, request Request, emit func(Event)) (turnResult Result, turnErr error) {
@@ -70,7 +72,7 @@ func (adapter DSH) Execute(ctx context.Context, request Request, emit func(Event
 		emitMu.Unlock()
 	}
 	runContext, cancelRun := context.WithCancelCause(ctx)
-	activity := newBackendActivity()
+	activity := newBackendActivity().withToolIdleTimeout(adapter.ToolIdleTimeout)
 	monitorDone := make(chan struct{})
 	go monitorBackendActivity(runContext, idleWarning, idleTimeout, heartbeat, activity, send, cancelRun, monitorDone)
 	stream := &dshStream{}
@@ -112,8 +114,8 @@ func (adapter DSH) Execute(ctx context.Context, request Request, emit func(Event
 	if sessionID == "" {
 		sessionID = request.ProviderSessionID
 	}
-	if errors.Is(cause, ErrBackendIdleTimeout) {
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, ErrBackendIdleTimeout
+	if watchdogErr := backendWatchdogError(cause); watchdogErr != nil {
+		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, watchdogErr
 	}
 	if runErr != nil {
 		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, activity.reportDeadline(runErr, send)
