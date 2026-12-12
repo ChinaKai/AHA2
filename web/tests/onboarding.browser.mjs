@@ -15,7 +15,7 @@ const storedProxy = {mode: "external", http_proxy: "http://127.0.0.1:7890", http
 const mock = {
   dismissedAt: null, scale: "", hostOS: "linux", cli: {claude: false, codex: false, agy: false, dsh: false}, codexLogin: false, codexAccount: false,
   proxy: {...storedProxy}, proxyWrites: [], network: {reachable: true, delays: []}, networkChecks: 0,
-  pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false, remoteReady: false,
+  pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false, remoteReady: false, petOnSSH: false,
   workspace: false, task: false, taskRequests: [], refreshReads: 0, slowPlainRead: false, plainInFlight: 0,
 };
 const workspace = {id: "workspace_starter_test", project_id: "project_starter", name: "Starter Workspace", root_path: "/aha/data/starter-workspaces/workspace_starter_test", transport: "native", locality: "local"};
@@ -35,7 +35,7 @@ function onboardingView() {
     ready: codexReady, reason: mock.cli.codex ? (codexReady ? undefined : "login_unknown") : "cli_missing", pet_supported: false, pet_reason: "pet_needs_codex_account"};
   const codexAccount = {key: "codex_account:acc1", kind: "managed_account", backend: "codex", model_source: "official", account_mode: "managed", codex_account_id: "acc1", wire_model: "gpt-5", label: "Work",
     ready: mock.cli.codex, pet_supported: mock.cli.codex};
-  const workspaceAgy = {key: "workspace:agy", kind: "workspace_login", backend: "agy", model_source: "agy_native", wire_model: "default", label: "workspace_login", ready: mock.cli.agy, pet_supported: mock.cli.agy};
+  const workspaceAgy = {key: "workspace:agy", kind: "workspace_login", backend: "agy", model_source: "agy_native", wire_model: "default", label: "workspace_login", ready: mock.cli.agy, pet_supported: mock.cli.agy || mock.petOnSSH};
   const dshProvider = {key: "provider:model-dsh", kind: "provider", backend: "dsh", model_source: "provider", model_id: "model-dsh", label: "Gateway / dsh-chat", ready: mock.cli.dsh, reason: mock.cli.dsh ? undefined : "cli_missing", pet_supported: mock.cli.dsh};
   const codexSources = mock.codexAccount ? [workspaceCodex, codexAccount] : [workspaceCodex];
   const backends = [
@@ -491,7 +491,30 @@ try {
   assert.ok(box.left <= 1 && box.top <= 1 && box.width >= box.viewportWidth - 1, `phone dialog is not full screen: ${JSON.stringify(box)}`);
   assert.equal(box.overflow, false);
   await phone.close();
-  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, stale read vs Recheck, pet-supported sources, remote workspace sources, agy needs Git, auto-started read-only task, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
+
+  // 13. The pet runs on an SSH host that has agy while the AHA host has no
+  // CLI at all: the source is not ready for local tasks but pet_supported,
+  // so the guide opens on step 2, offers it and wakes the pet with it.
+  Object.assign(mock, {dismissedAt: null, task: false, remoteReady: false, codexAccount: false, petOnSSH: true, petRequests: []});
+  mock.cli = {claude: false, codex: false, agy: false, dsh: false};
+  mock.pet = {enabled: false, activated: false, name: ""};
+  const sshPet = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+  await sshPet.addCookies([{name: "onboarding-test", value: "1", url}]);
+  const sshPage = await sshPet.newPage();
+  await sshPage.goto(url);
+  const sshDialog = sshPage.locator("dialog.onboarding-dialog[open]");
+  await sshDialog.locator("#onboarding-pet-source").waitFor();
+  assert.equal(await sshDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "1");
+  assert.deepEqual(await sshDialog.locator("#onboarding-pet-source option").allTextContents(), ["Antigravity (agy) · Host sign-in"]);
+  await sshDialog.locator('[data-onboarding-step="0"]').click();
+  await sshDialog.locator("#onboarding-pet-remote-ready").getByText(/the pet's workspace can run a CLI/).waitFor();
+  assert.equal(await sshDialog.locator('.onboarding-backend[data-backend="agy"]').evaluate(element => element.classList.contains("ready")), false);
+  await sshDialog.locator("#onboarding-next").click();
+  await sshDialog.locator("#onboarding-pet-wake").click();
+  await sshDialog.locator("#onboarding-pet-ready").waitFor();
+  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.wire_model, item.agy_account_id || ""]), [["agy_native", "default", ""]]);
+  await sshPet.close();
+  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, remote workspace sources, agy needs Git, auto-started read-only task, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

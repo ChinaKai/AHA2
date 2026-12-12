@@ -68,6 +68,7 @@ const copy: Record<string, Record<string, string>> = {
     "brain": "选用的模型",
     "noReady": "还没有可用组合：至少需要一个已安装的 CLI，加上本机登录、托管账号或 Provider 模型之一。",
     "remoteReady": "本机还没有就绪的组合，但已有 WSL/SSH 工作区可以运行 CLI。可以继续，在第 3 步选这个工作区。",
+    "petRemoteReady": "本机还没有就绪的组合，但宠物所在的工作区可以运行 CLI。可以继续，在第 2 步唤醒宠物。",
     "readyHint": "已就绪，可以继续。",
     "openModels": "登录官方账号 / 添加 Provider",
     "test": "测试连通性（可选）",
@@ -196,6 +197,7 @@ const copy: Record<string, Record<string, string>> = {
     "brain": "Model to use",
     "noReady": "Nothing is ready yet: you need one installed CLI plus a host sign-in, a managed account or a provider model.",
     "remoteReady": "Nothing is ready on this computer yet, but a WSL/SSH workspace can run a CLI. Continue and pick that workspace in step 3.",
+    "petRemoteReady": "Nothing is ready on this computer yet, but the pet's workspace can run a CLI. Continue and wake the pet in step 2.",
     "readyHint": "Ready. You can continue.",
     "openModels": "Sign in an account / add a provider",
     "test": "Test connection (optional)",
@@ -467,9 +469,11 @@ export class OnboardingChecklist {
     return this.readySources().find(item => item.key === key);
   }
 
-  // Sources the pet runtime accepts (pet_supported comes from the server).
+  // Sources the pet runtime accepts. pet_supported comes from the server and
+  // follows the pet's own workspace, which may be an SSH host with a CLI the
+  // AHA host lacks, so local readiness is not required.
   private petSources(): OnboardingSource[] {
-    return this.readySources().filter(item => item.pet_supported);
+    return this.sources().filter(item => item.pet_supported);
   }
 
   private petSource(): OnboardingSource | undefined {
@@ -517,14 +521,14 @@ export class OnboardingChecklist {
 
   private firstOpenStep(): number {
     const view = this.view!;
-    if (!this.readySources().length && !this.workspaceReady()) return 0;
+    if (!this.readySources().length && !this.workspaceReady() && !this.petSources().length) return 0;
     if (!view.pet?.activated) return 1;
     if (!view.task_id) return 2;
     return 3;
   }
 
   private stepAllowed(step: number): boolean {
-    return step === 0 || Boolean(this.source(this.sourceKey)) || this.workspaceReady() || (step === 3 && Boolean(this.view?.task_id));
+    return step === 0 || Boolean(this.source(this.sourceKey)) || this.workspaceReady() || this.petSources().length > 0 || (step === 3 && Boolean(this.view?.task_id));
   }
 
   private setParked(value: boolean): void {
@@ -977,7 +981,7 @@ export class OnboardingChecklist {
       <h4>${t("backends")}</h4>
       <ul class="onboarding-backends">${rows}</ul>
       ${selected ? `<div class="onboarding-ready">${this.sourceSelect("onboarding-source", "source", this.sourceKey, t("brain"))}
-          <p class="field-help good">${t("readyHint")}</p></div>` : this.workspaceReady() ? `<p class="field-help good" id="onboarding-remote-ready">${t("remoteReady")}</p>` : `<p class="onboarding-empty">${t("noReady")}</p>`}
+          <p class="field-help good">${t("readyHint")}</p></div>` : this.workspaceReady() ? `<p class="field-help good" id="onboarding-remote-ready">${t("remoteReady")}</p>` : this.petSources().length ? `<p class="field-help good" id="onboarding-pet-remote-ready">${t("petRemoteReady")}</p>` : `<p class="onboarding-empty">${t("noReady")}</p>`}
       <div class="onboarding-actions">
         <button type="button" id="onboarding-models" data-onboarding-go="models">${t("openModels")}</button>
         ${selected?.kind === "provider" ? `<button type="button" id="onboarding-test" data-onboarding-action="test" aria-disabled="${health === "checking"}">${t("test")}</button>` : ""}

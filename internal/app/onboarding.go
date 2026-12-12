@@ -289,14 +289,10 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 		}
 		view.Backends = append(view.Backends, item)
 	}
-	view.Recommended = recommendOnboardingSource(sources)
-	petSources := make([]OnboardingSource, 0, len(sources))
-	for _, source := range sources {
-		if source.PetSupported {
-			petSources = append(petSources, source)
-		}
-	}
-	view.RecommendedPet = recommendOnboardingSource(petSources)
+	view.Recommended = recommendOnboardingSource(sources, func(source OnboardingSource) bool { return source.Ready })
+	// The pet may run on another host (its SSH workspace): its sources are
+	// usable when pet_supported, whatever the AHA host has installed.
+	view.RecommendedPet = recommendOnboardingSource(sources, func(source OnboardingSource) bool { return source.PetSupported })
 	view.HostOS = runtime.GOOS
 	models, err := s.store.ListModels(ctx)
 	if err != nil {
@@ -407,6 +403,10 @@ func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, 
 	// workspace's probe (resolvePetRuntimeSelection → checkPetAgyModel). A
 	// fresh install has no pet workspace yet: check the one activation creates.
 	petWorkspace, petWorkspaceErr := s.onboardingPetRuntimeWorkspace(ctx)
+	// On a WSL/SSH pet workspace the pet's CLI and host login are that host's,
+	// as activation checks them (assistantModelAvailability uses the
+	// workspace's probe), not the AHA host's.
+	petRemote := petWorkspaceErr == nil && !onboardingLocalWorkspace(petWorkspace)
 	petAgy := map[string]error{}
 	add := func(source OnboardingSource, usable bool, reason string) {
 		source.configured = usable
@@ -417,6 +417,23 @@ func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, 
 			source.Reason = reason
 		}
 		source.PetSupported = source.Ready
+		switch {
+		case petWorkspaceErr != nil:
+			source.PetSupported, source.PetReason = false, "pet_workspace_unavailable"
+		case petRemote:
+			configured := usable
+			if source.Kind == "workspace_login" {
+				login := onboardingWorkspaceLogin(petWorkspace, source.Backend)
+				configured, reason = login == claudeAuthLoggedIn, "login_"+login
+			}
+			if workspacepkg.CheckBackendProbe(petWorkspace, source.Backend) != nil {
+				source.PetSupported, source.PetReason = false, "pet_cli_missing"
+			} else if !configured {
+				source.PetSupported, source.PetReason = false, "pet_"+reason
+			} else {
+				source.PetSupported, source.PetReason = true, ""
+			}
+		}
 		if source.Kind == "workspace_login" && source.ModelSource == domain.ModelSourceOfficial {
 			// resolvePetRuntimeSelection requires a managed Codex account for
 			// the official source; a host login cannot run the pet.
@@ -526,11 +543,11 @@ func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, 
 
 // recommendOnboardingSource prefers what needs no further setup: a host login,
 // then a managed account, then a Provider model, in backend display order.
-func recommendOnboardingSource(sources []OnboardingSource) *OnboardingSource {
+func recommendOnboardingSource(sources []OnboardingSource, usable func(OnboardingSource) bool) *OnboardingSource {
 	for _, kind := range []string{"workspace_login", "managed_account", "provider"} {
 		for _, backend := range onboardingBackends {
 			for _, source := range sources {
-				if source.Ready && source.Kind == kind && source.Backend == backend.id {
+				if usable(source) && source.Kind == kind && source.Backend == backend.id {
 					recommended := source
 					return &recommended
 				}
