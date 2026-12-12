@@ -2380,6 +2380,8 @@ const legacyEnglish: Record<string, string> = {
   "已启用": "Enabled",
   "已停用": "Disabled",
   "已中断": "Interrupted",
+  "受阻": "Blocked",
+  "等待 Agent": "Waiting for agent",
   "已归档": "Archived",
   "已完成": "Completed",
   "执行中": "Running",

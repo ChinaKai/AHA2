@@ -4259,6 +4259,14 @@ body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active
   .onboarding-tour ol { grid-template-columns: minmax(0,1fr); }
   body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active .workspace > .onboarding-tour { margin: 8px 8px 0; }
   body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) { height: calc(var(--visual-viewport-height) - var(--mobile-bottom-nav-height)); }
+  /* Short phones: the bar and the tour each keep to about a quarter of the
+     space above the bottom navigation and scroll inside it, so the Task's
+     composer stays in view and takes a tap (320x568 in English). */
+  body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active .workspace > .onboarding-tour { max-height: calc((var(--visual-viewport-height) - var(--mobile-bottom-nav-height)) * .24); overflow-y: auto; overscroll-behavior: contain; padding: 6px 10px; }
+  body.task-view-active .workspace > .onboarding-return-bar { gap: 4px 8px; }
+  body.task-view-active .workspace > .onboarding-return-bar .onboarding-bar-hint, body.task-view-active .workspace > .onboarding-tour ol { font-size: 12px; line-height: 1.4; }
+  body.task-view-active .workspace > .onboarding-tour ol { gap: 4px; margin-top: 4px; }
+  body.task-view-active .workspace > .onboarding-tour .onboarding-tour-head { position: sticky; top: -6px; z-index: 1; background: var(--color-surface); }
   .onboarding-grid, .onboarding-cards { grid-template-columns: minmax(0,1fr); }
 }
 /* onboarding:end */

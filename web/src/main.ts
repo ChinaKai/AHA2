@@ -856,6 +856,7 @@ function loadOnboarding(): Promise<OnboardingChecklist> {
         } else switchView(target);
       },
       openTask: id => { void openTask(id); },
+      statusLabel: status => tr(statusLabel(status)),
       updateCatalog: async () => {
         await loadCoreData(true);
         render();
@@ -876,7 +877,7 @@ async function refreshOnboarding(): Promise<void> {
   try {
     // A guide hidden behind its return bar ("Hide for now") follows the owner
     // to every page, also after a reload.
-    if (state.view !== "tasks" && state.view !== "projects" && sessionStorage.getItem("aha2.onboarding.parked") !== "1") return;
+    if (state.view !== "tasks" && state.view !== "projects" && !sessionStorage.getItem("aha2.onboarding.parked")) return;
     const guide = await loadOnboarding();
     if (state.auth?.authenticated) await guide.refresh();
   } catch {

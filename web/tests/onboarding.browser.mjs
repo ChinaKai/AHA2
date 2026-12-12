@@ -473,6 +473,8 @@ try {
   await tour.waitFor({state: "detached"});
   assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.tour-seen")), "1");
   await taskBar.waitFor();
+  // With the tour gone the bar no longer points at it.
+  assert.doesNotMatch(await taskBar.innerText(), /quick tour/i);
   // Back from the first task the guide goes on with the last step.
   await taskBar.getByRole("button", {name: "Return to setup"}).click();
   await dialog.waitFor();
@@ -556,6 +558,9 @@ try {
   // A reopened guide hides behind the bar like any other.
   await second.locator("dialog.onboarding-dialog[open] #onboarding-park").click();
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await second.locator(".onboarding-return-bar").waitFor();
+  // That bar belongs to a guide reopened after finishing: a reload keeps it.
+  await second.reload();
   await second.locator(".onboarding-return-bar").waitFor();
   assert.deepEqual(pageErrors, []);
   await context.close();
@@ -641,16 +646,111 @@ try {
   await listPage.reload();
   await listPage.locator('.onboarding-return-bar[data-onboarding-page="tasks"]').waitFor();
   mock.guideMissesFirstTask = false;
+  // The re-read answers well after the Task page is drawn: its answer alone
+  // has to turn the generic bar into the first-task bar with the tour.
+  mock.slowPlainRead = true;
   await listPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
-  await listPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').getByText(/这是你的首个任务/).waitFor();
+  await listPage.locator("#message-form").waitFor();
+  await listPage.waitForFunction(() => document.querySelector(".onboarding-return-bar")?.dataset.onboardingPage === "other" || document.querySelector('.onboarding-return-bar[data-onboarding-page="parked"]'));
+  assert.equal(await listPage.locator(".onboarding-tour").count(), 0, "the guide has not seen the first task yet");
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').getByText(/这是你的首个任务/).waitFor({timeout: 5000});
+  mock.slowPlainRead = false;
   await listPage.locator(".onboarding-tour").getByText("首个任务速览").waitFor();
   assert.match(await listPage.locator(".onboarding-tour").innerText(), /主对话区[\s\S]*右侧面板[\s\S]*扩展能力/);
   assert.equal(await listPage.locator(".onboarding-tour").getByRole("button", {name: "知道了"}).count(), 1);
   assert.equal(await composerFits(listPage), true, "phone composer hidden behind the bottom navigation");
+  await listPage.locator(".onboarding-tour").getByRole("button", {name: "知道了"}).click();
+  await listPage.locator(".onboarding-tour").waitFor({state: "detached"});
+  assert.doesNotMatch(await listPage.locator(".onboarding-return-bar").innerText(), /速览/, "the bar still points at a tour that is gone");
   assert.equal(mock.dismissedAt, null);
   assert.deepEqual(listErrors, []);
   await fromList.close();
-  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
+
+  // 16. A reload keeps the parked step (task-1104 review): the pet skipped,
+  // the guide leaves step 3 for the Projects page, and after a reload the bar
+  // still explains that page and leads back to step 3. A second tab parked in
+  // the same unfinished guide misses the first tab's finish; its next load
+  // reads the finish and shows no bar.
+  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, petOnSSH: false, codexAccount: true, codexLogin: true, noWorkspace: true, petRequests: [], language: "en-US"});
+  mock.cli = {claude: false, codex: true, agy: false, dsh: false};
+  mock.pet = {enabled: false, activated: false, name: ""};
+  const parkedContext = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+  await parkedContext.addCookies([{name: "onboarding-test", value: "1", url}]);
+  const parkTo = async target => {
+    await target.goto(url);
+    const guide = target.locator("dialog.onboarding-dialog[open]");
+    await guide.locator("#onboarding-pet-source").waitFor();
+    await guide.locator("#onboarding-skip").click();
+    await guide.locator("#onboarding-projects").click();
+    await target.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+    return guide;
+  };
+  const parkedPage = await parkedContext.newPage();
+  const parkedDialog = await parkTo(parkedPage);
+  await parkedPage.reload();
+  await parkedPage.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+  const missing = await parkedContext.newPage();
+  await parkTo(missing);
+  await missing.goto("about:blank");
+  await parkedPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+  await parkedDialog.waitFor();
+  assert.equal(await parkedDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "back to step 3 after the reload");
+  await parkedDialog.locator('[data-onboarding-step="3"]').click();
+  await parkedDialog.locator("#onboarding-finish").click();
+  await parkedDialog.locator("#onboarding-finish-confirm").click();
+  await parkedPage.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  assert.ok(mock.dismissedAt);
+  await missing.goto(url);
+  await missing.locator(".command-palette-trigger").waitFor();
+  await delay(800);
+  assert.equal(await missing.locator(".onboarding-return-bar, dialog.onboarding-dialog[open]").count(), 0, "a guide finished in another tab came back");
+  await parkedContext.close();
+
+  // 17. Narrow phones in English (task-1104 review): with the return bar and
+  // the quick tour on the first task, the composer stays above the bottom
+  // navigation and takes a tap.
+  for (const [width, height] of [[320, 568], [360, 640]]) {
+    Object.assign(mock, {dismissedAt: null, task: false, firstTask: true, guideMissesFirstTask: false, slowPlainRead: false, noWorkspace: false, language: "en-US"});
+    mock.pet = {enabled: true, activated: true, name: "Mochi"};
+    const narrow = await browser.newContext({locale: "en-US", viewport: {width, height}});
+    await narrow.addCookies([{name: "onboarding-test", value: "1", url}]);
+    await narrow.addInitScript(() => { if (!sessionStorage.getItem("aha2.onboarding.parked")) sessionStorage.setItem("aha2.onboarding.parked", "step:2"); });
+    const narrowPage = await narrow.newPage();
+    await narrowPage.goto(`${url}/#tasks`);
+    await narrowPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
+    await narrowPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').waitFor();
+    await narrowPage.locator(".onboarding-tour").waitFor();
+    await delay(300);
+    const reach = await narrowPage.evaluate(() => {
+      const input = document.querySelector("#message-form textarea");
+      const rect = input.getBoundingClientRect();
+      const nav = document.querySelector(".bottom-nav");
+      const limit = nav && getComputedStyle(nav).display !== "none" ? nav.getBoundingClientRect().top : innerHeight;
+      const x = rect.left + rect.width / 2, y = rect.top + Math.min(rect.height / 2, 12);
+      const hit = document.elementFromPoint(x, y);
+      const box = selector => { const r = document.querySelector(selector)?.getBoundingClientRect(); return r ? [Math.round(r.top), Math.round(r.bottom)] : null; };
+      // The bar's way back stays in sight without scrolling the bar.
+      const back = document.querySelector(".onboarding-return-bar [data-onboarding-return]").getBoundingClientRect();
+      const bar = document.querySelector(".onboarding-return-bar").getBoundingClientRect();
+      const backVisible = back.top >= bar.top - 1 && back.bottom <= bar.bottom + 1;
+      return {ok: rect.top >= 0 && rect.bottom <= limit + 1 && input === hit && backVisible, backVisible, x, y,
+        input: [Math.round(rect.top), Math.round(rect.bottom)], limit: Math.round(limit), bar: box(".onboarding-return-bar"), tour: box(".onboarding-tour"), screen: box(".task-screen"), hit: hit?.className || hit?.tagName};
+    });
+    assert.equal(reach.ok, true, `${width}x${height}: composer out of reach ${JSON.stringify(reach)}`);
+    await narrowPage.mouse.click(reach.x, reach.y);
+    assert.equal(await narrowPage.evaluate(() => document.activeElement === document.querySelector("#message-form textarea")), true, `${width}x${height}: tapping the composer did not focus it`);
+    // The tour still closes from its own button.
+    await narrowPage.locator(".onboarding-tour").getByRole("button", {name: "Got it"}).click();
+    await narrowPage.locator(".onboarding-tour").waitFor({state: "detached"});
+    // Step four words the task status as the task list does, in English too.
+    const [status, label] = width === 320 ? ["preparing", "Preparing"] : ["blocked", "Blocked"];
+    firstTask.status = status;
+    await narrowPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+    await narrowPage.locator("dialog.onboarding-dialog[open] .onboarding-summary").getByText(`Read the README · ${label}`).waitFor();
+    firstTask.status = "waiting_user";
+    await narrow.close();
+  }
+  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list with a late guide read, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload, finish missed by a parked tab, 320x568/360x640 composer reachable, shared status words)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

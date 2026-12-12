@@ -156,3 +156,141 @@ func TestOnboardingSyncMirrorArrivingAfterUpgradeSuppressesAutomaticCard(t *test
 		t.Fatalf("remote mirror visibility = %v, %v, %v", at, automatic, err)
 	}
 }
+
+// The guide's "first task" is the owner's own earliest Task. Tasks a channel
+// made in an ordinary project don't count (a finished create_task action, one
+// still executing before it records its target, an accepted handoff's Task
+// and a continuation that took over the conversation), and "earliest" is real time: RFC3339Nano text puts
+// "...:00.001Z" before "...:00Z".
+func TestOnboardingTasksSkipsChannelTasksAndSortsByRealTime(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	base := createStoreTestTask(t, database)
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	add := func(id string, at time.Time) {
+		t.Helper()
+		task := base
+		task.ID, task.Code, task.Title, task.CreatedAt, task.UpdatedAt = id, "", id, at, at
+		if err := database.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The fixture's handoff names task_handoff as the Task it created; the
+	// base Task held the conversation's route.
+	add("task_handoff", start.Add(-5*time.Hour))
+	channel := createChannelHistoryFixture(t, database, "task_handoff", base.ID)
+	identity, err := database.BindChannelOwnerIdentity(ctx, domain.ChannelIdentityLink{
+		ID: "owner-identity", InstanceID: channel.instance.ID, OwnerID: channel.instance.OwnerID,
+		ExternalUserID: "owner-open", Role: "owner", Status: "active", LinkedAt: start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := func(id, target, status string) {
+		t.Helper()
+		if _, err := database.CreateChannelPendingAction(ctx, domain.ChannelPendingAction{
+			ID: id, InstanceID: channel.instance.ID, ConversationID: channel.conversation.ID, ActorIdentityLinkID: identity.ID,
+			Operation: "create_task", TargetType: "task", TargetID: target, Status: status,
+			CreatedAt: start, UpdatedAt: start, ExpiresAt: start.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Inserted first, so rowid alone would pick it: 1 ms after task_whole.
+	add("task_ms", start.Add(time.Millisecond))
+	add("task_whole", start)
+	add("task_starter_guide", start.Add(time.Second))
+	// Channel-made Tasks in the same ordinary project, all earlier.
+	action("action-done", "", "executing")
+	add(ChannelCreateTaskID("action-done"), start.Add(-3*time.Hour))
+	if err := database.FinishChannelPendingAction(ctx, "action-done", ChannelCreateTaskID("action-done"), "succeeded", map[string]any{}, start); err != nil {
+		t.Fatal(err)
+	}
+	action("action-running", "", "executing")
+	add(ChannelCreateTaskID("action-running"), start.Add(-2*time.Hour))
+	// The base Task held the conversation; its continuation took over.
+	add("task_continuation", start.Add(-time.Hour))
+	if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET created_at=? WHERE id=?`, timeString(start.Add(-4*time.Hour)), base.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, channel.instance.ID, channel.conversation.ID, "task_continuation", start); err != nil {
+		t.Fatal(err)
+	}
+	template, first, err := database.OnboardingTasks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The base Task is the owner's: a route into a conversation does not make
+	// it a channel Task.
+	if first.ID != base.ID || template.ID != "task_starter_guide" {
+		t.Fatalf("first = %q, template = %q", first.ID, template.ID)
+	}
+	// Without the base Task in front (and its continuation after it, as
+	// always), real time decides between task_whole and task_ms.
+	for id, at := range map[string]time.Time{base.ID: start.Add(time.Hour), "task_continuation": start.Add(2 * time.Hour)} {
+		if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET created_at=? WHERE id=?`, timeString(at), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, first, err = database.OnboardingTasks(ctx); err != nil || first.ID != "task_whole" {
+		t.Fatalf("first after the base Task moved later = %q, %v", first.ID, err)
+	}
+	if guide, err := database.OnboardingTask(ctx); err != nil || guide.ID != "task_starter_guide" {
+		t.Fatalf("template = %q, %v", guide.ID, err)
+	}
+}
+
+// A conversation whose channel-made Task finished goes on in a continuation
+// Task in the same ordinary project. The continuation is channel-made too and
+// must not become the owner's first Task, even though it is older than the
+// owner's own.
+func TestOnboardingTasksSkipsChannelContinuation(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	owner := createStoreTestTask(t, database)
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	add := func(id string, at time.Time) {
+		t.Helper()
+		task := owner
+		task.ID, task.Code, task.Title, task.CreatedAt, task.UpdatedAt = id, "", id, at, at
+		if err := database.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET created_at=? WHERE id=?`, timeString(start), owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	add("task_handoff", start.Add(-5*time.Hour))
+	made := ChannelCreateTaskID("action-made")
+	add(made, start.Add(-3*time.Hour))
+	channel := createChannelHistoryFixture(t, database, "task_handoff", made)
+	identity, err := database.BindChannelOwnerIdentity(ctx, domain.ChannelIdentityLink{
+		ID: "owner-identity", InstanceID: channel.instance.ID, OwnerID: channel.instance.OwnerID,
+		ExternalUserID: "owner-open", Role: "owner", Status: "active", LinkedAt: start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.CreateChannelPendingAction(ctx, domain.ChannelPendingAction{
+		ID: "action-made", InstanceID: channel.instance.ID, ConversationID: channel.conversation.ID, ActorIdentityLinkID: identity.ID,
+		Operation: "create_task", TargetType: "task", TargetID: made, Status: "succeeded",
+		CreatedAt: start, UpdatedAt: start, ExpiresAt: start.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	add("task_continuation", start.Add(-2*time.Hour))
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, channel.instance.ID, channel.conversation.ID, "task_continuation", start); err != nil {
+		t.Fatal(err)
+	}
+	if _, first, err := database.OnboardingTasks(ctx); err != nil || first.ID != owner.ID {
+		t.Fatalf("first = %q, %v", first.ID, err)
+	}
+}

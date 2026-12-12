@@ -3444,7 +3444,7 @@ func (s *Service) executeCreateTaskAction(ctx context.Context, action domain.Cha
 	if err != nil {
 		return fmt.Errorf("task runtime is unavailable: %w", err)
 	}
-	taskID := stableID("task", action.ID)
+	taskID := store.ChannelCreateTaskID(action.ID)
 	task, err := s.store.Task(ctx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		task, err = s.application.CreateTask(ctx, app.CreateTaskInput{

@@ -1,6 +1,6 @@
 import {api} from "./api.js";
 import {SUPPORTED_BACKENDS} from "./backends.js";
-import {currentLocale, t as translate, tr} from "./i18n.js";
+import {currentLocale, t as translate} from "./i18n.js";
 import {createModelHealthState, forgetModelHealth, runModelHealthCheck} from "./model_health.js";
 import type {OnboardingSource, OnboardingView} from "./types.js";
 
@@ -126,7 +126,8 @@ const copy: Record<string, Record<string, string>> = {
     "barProjects": "先点「新建项目」，再为它配置本机或远程（WSL/SSH）工作区目录。配好后可以去「任务」页创建首个任务，或点右侧「返回首装引导」。",
     "barGoTasks": "去任务页",
     "barTasks": "点右上角「创建任务」，选择刚建好的项目、工作区和模型，发出你的第一个任务。",
-    "barTask": "这是你的首个任务。看完下方速览后，点右侧「返回首装引导」进入最后一步。",
+    "barTask": "这是你的首个任务。看完下方速览后，点「返回首装引导」进入最后一步。",
+    "barTaskSeen": "这是你的首个任务。点「返回首装引导」进入最后一步。",
     "tourTitle": "首个任务速览",
     "tourChatLabel": "主对话区",
     "tourChat": "实时查看 Agent 的思考过程、工具调用和最终回复；底部输入框随时追问或纠偏。",
@@ -255,7 +256,8 @@ const copy: Record<string, Record<string, string>> = {
     "barProjects": "Choose New project first, then give it a local or WSL/SSH workspace folder. Once it's ready, go to Tasks to create your first task, or choose Return to setup on the right.",
     "barGoTasks": "Go to Tasks",
     "barTasks": "Choose Create Task at the top right, pick the project, workspace and model you just set up, and send your first task.",
-    "barTask": "This is your first task. After the quick tour below, choose Return to setup on the right for the last step.",
+    "barTask": "This is your first task. After the quick tour below, choose Return to setup for the last step.",
+    "barTaskSeen": "This is your first task. Choose Return to setup for the last step.",
     "tourTitle": "Your first task at a glance",
     "tourChatLabel": "Conversation",
     "tourChat": "Follow the agent's reasoning, tool calls and final reply live; ask a follow-up or correct course from the box at the bottom.",
@@ -308,10 +310,17 @@ export type OnboardingDestination = "models" | "projects" | "proxy" | "channels"
 // the first Task's detail page.
 type BarPage = "models" | "projects" | "tasks" | "task-first" | "other";
 
-// "Hide for now" survives a reload of this tab; the quick tour stays away
-// once the owner chose "Got it".
+// "Hide for now" survives a reload of this tab: "step:<n>" while the guide is
+// unfinished, with the step to come back to, or "done" when the owner reopened
+// a finished guide. The quick tour stays away once the owner chose "Got it".
 const PARKED_KEY = "aha2.onboarding.parked";
 const TOUR_KEY = "aha2.onboarding.tour-seen";
+
+function savedParking(): {parked: boolean; done: boolean; step: number} {
+  const value = readStorage(() => sessionStorage, PARKED_KEY);
+  const step = /^step:([0-3])$/.exec(value);
+  return {parked: value !== "", done: value === "done", step: step ? Number(step[1]) : -1};
+}
 
 function readStorage(storage: () => Storage, key: string): string {
   try { return storage().getItem(key) || ""; } catch { return ""; }
@@ -326,19 +335,14 @@ function writeStorage(storage: () => Storage, key: string, value: string): void 
   }
 }
 
-// Task status words as the task list shows them (translated by the shared
-// dictionary), for the step 4 summary.
-function taskStatus(status: string): string {
-  const label = ({draft: "草稿", active: "执行中", running: "执行中", waiting_user: "等待输入", completed: "已完成", failed: "失败", cancelled: "已取消"} as Record<string, string>)[status];
-  return label ? tr(label) : status;
-}
-
 interface OnboardingNavigation {
   loadStyles(): Promise<void>;
   open(destination: OnboardingDestination): void;
   openTask(id: string): void;
   updateCatalog(): Promise<void>;
   returnChanged(): void;
+  /** A Task status as the task list words it, in the page's language. */
+  statusLabel(status: string): string;
 }
 
 export class OnboardingChecklist {
@@ -351,12 +355,15 @@ export class OnboardingChecklist {
   private loadFailed = false;
   private manual = false;
   private suppressed = false;
-  private parked = readStorage(() => sessionStorage, PARKED_KEY) === "1";
+  private parked = savedParking().parked;
+  // Parked after the guide was already finished (reopened from Settings):
+  // a finish seen on the next read must not take that bar away.
+  private parkedDone = savedParking().done;
   // Set once the guide is finished here or in another tab: the quick tour
   // and the return bar are for a guide still in progress.
   private dismissed = false;
   private confirming = false;
-  private step = -1;
+  private step = savedParking().step;
   private sourceKey = "";
   private petSourceKey = "";
   private petName = "";
@@ -379,6 +386,7 @@ export class OnboardingChecklist {
   // The page the top bar was last rendered for, and its markup, so a guide
   // read that changes what the bar says can ask the shell to re-render.
   private barPage: BarPage = "other";
+  private barView = "";
   private barTaskID = "";
   private barMarkup = "";
   private checkedTaskID = "";
@@ -426,7 +434,7 @@ export class OnboardingChecklist {
     if (returning && this.barPage === "task-first" && this.stepAllowed(3)) this.step = 3;
     // Show the dialog first: a failing page re-render behind it must not keep
     // the owner from getting back into the guide.
-    this.parked = false;
+    this.parked = this.parkedDone = false;
     writeStorage(() => sessionStorage, PARKED_KEY, "");
     this.render();
     if (returning) this.navigation.returnChanged();
@@ -453,9 +461,10 @@ export class OnboardingChecklist {
     this.networkSeq++;
     this.loadSeq++;
     this.setParked(false);
+    this.parkedDone = false;
     this.step = -1;
     this.sourceKey = this.petSourceKey = this.petName = this.petPersonality = "";
-    this.feedback = this.notice = this.copied = this.barMarkup = this.barTaskID = this.checkedTaskID = "";
+    this.feedback = this.notice = this.copied = this.barMarkup = this.barView = this.barTaskID = this.checkedTaskID = "";
     this.pending = this.proxyEnabled = this.proxyURL = null;
     this.barPage = "other";
     this.health = createModelHealthState();
@@ -474,8 +483,10 @@ export class OnboardingChecklist {
         const next = (view.backends || []).flatMap(item => item.sources).find(item => item.key === source.key);
         if (source.model_id && next?.updated_at !== source.updated_at) forgetModelHealth(this.health, source.model_id);
       }
-      // Finished in a way this tab did not hear about: drop the return bar.
-      if (view.onboarding_dismissed_at && this.view && !this.view.onboarding_dismissed_at) {
+      // Finished in a way this tab did not hear about (also before its first
+      // read, e.g. a reload after the other tab's message): drop the return
+      // bar of a guide parked unfinished.
+      if (view.onboarding_dismissed_at && ((this.view && !this.view.onboarding_dismissed_at) || (this.parked && !this.parkedDone))) {
         this.dismissed = true;
         if (!this.manual) this.setParked(false);
       }
@@ -556,10 +567,11 @@ export class OnboardingChecklist {
   }
 
   private setParked(value: boolean): void {
-    if (this.parked === value) return;
+    const changed = this.parked !== value;
     this.parked = value;
-    writeStorage(() => sessionStorage, PARKED_KEY, value ? "1" : "");
-    this.navigation.returnChanged();
+    if (value) this.parkedDone = Boolean(this.dismissed || this.view?.onboarding_dismissed_at);
+    writeStorage(() => sessionStorage, PARKED_KEY, !value ? "" : this.parkedDone ? "done" : `step:${Math.max(0, this.step)}`);
+    if (changed) this.navigation.returnChanged();
   }
 
   // "Hide for now", Escape and every trip to another page close the dialog
@@ -591,9 +603,9 @@ export class OnboardingChecklist {
    */
   bar(view: string, taskID?: string): string {
     const first = this.firstTask();
+    this.barView = view;
     this.barTaskID = taskID || "";
-    this.barPage = taskID ? (taskID === first?.id ? "task-first" : "other")
-      : view === "models" || view === "projects" || view === "tasks" ? view : "other";
+    this.barPage = this.pageFor(view, this.barTaskID);
     // A Task opened while the guide is in progress may be the first one, made
     // on the Tasks page since the last read: read again once per Task (after
     // any read already under way, which may predate the Task).
@@ -606,7 +618,14 @@ export class OnboardingChecklist {
     return this.barMarkup;
   }
 
+  private pageFor(view: string, taskID: string): BarPage {
+    if (taskID) return taskID === this.firstTask()?.id ? "task-first" : "other";
+    return view === "models" || view === "projects" || view === "tasks" ? view : "other";
+  }
+
+  // After a read: the open Task may only now be known as the first one.
   private barChanged(): void {
+    this.barPage = this.pageFor(this.barView, this.barTaskID);
     if (this.barHTML() !== this.barMarkup) this.navigation.returnChanged();
   }
 
@@ -618,7 +637,7 @@ export class OnboardingChecklist {
     // The Projects and Tasks pages get their how-to once the guide reached
     // step 3; before that the bar just says where the guide stands.
     const kind = page === "models" || page === "task-first" || (step >= 2 && page !== "other") ? page : "parked";
-    const hint = {models: t("barModels"), projects: t("barProjects"), tasks: t("barTasks"), "task-first": t("barTask")}[kind as string]
+    const hint = {models: t("barModels"), projects: t("barProjects"), tasks: t("barTasks"), "task-first": t(tour ? "barTask" : "barTaskSeen")}[kind as string]
       ?? t("barParked", {n: step + 1, step: t("step" + (step + 1))});
     const bar = this.parked ? `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="${kind}">
       <p class="onboarding-bar-hint">${escapeHTML(hint)}</p>
@@ -1113,7 +1132,7 @@ export class OnboardingChecklist {
     const rows = [
       [t("summaryModel"), escapeHTML(source ? this.sourceLabel(source) : t("summaryNone"))],
       [t("summaryPet"), pet?.activated ? escapeHTML(pet.name || t("petReady", {name: ""})) + (pet.task_id ? link("onboarding-say-hello", "say-hello", t("sayHello")) : "") : t("summaryNone")],
-      [t("summaryTask"), first ? escapeHTML([first.title, taskStatus(first.status)].filter(Boolean).join(" · ")) + link("onboarding-summary-task", "open-task", t("open")) : t("summaryNone")],
+      [t("summaryTask"), first ? escapeHTML([first.title, this.navigation.statusLabel(first.status)].filter(Boolean).join(" · ")) + link("onboarding-summary-task", "open-task", t("open")) : t("summaryNone")],
     ];
     const cards: [OnboardingDestination, string][] = [["channels", "channels"], ["browser", "browser"], ["hardware", "hardware"], ["mail", "mail"], ["knowledge", "knowledge"], ["sync", "sync"]];
     return `<h3 tabindex="-1">${t("step4")}</h3>

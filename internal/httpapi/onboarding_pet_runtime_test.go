@@ -390,3 +390,64 @@ func TestOnboardingHTTPPetChecksBackendAndAccountMode(t *testing.T) {
 		t.Fatalf("managed selection stored %q %v", assistant.PetAgyAccountID, err)
 	}
 }
+
+// An explicit account_mode is held to what the pet runtime supports for the
+// source; leaving it out keeps the old behavior. Found by review: official +
+// "workspace" used to bind the one managed Codex account offering the model,
+// and "managed" without an account ID fell back to the host login.
+func TestOnboardingHTTPPetAccountModeBoundaries(t *testing.T) {
+	f := newOnboardingPetFixture(t, true, true)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := f.database.UpsertCodexAccount(ctx, domain.CodexAccount{ID: "codex-managed", Label: "Work", Status: "ready", CredentialConfigured: true,
+		CredentialRef: "codex-account/codex-managed/auth", AvailableModels: []domain.CodexModelOption{{WireModel: "gpt-5", DisplayName: "GPT-5"}},
+		CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpsertProvider(ctx, domain.Provider{ID: "provider-hl", Name: "HL", BaseURL: "http://127.0.0.1:1", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpsertModel(ctx, domain.Model{ID: "model-codex-provider", DisplayName: "flash", ProviderID: "provider-hl",
+		Source: domain.ModelSourceProvider, Backend: "codex", WireAPI: "responses", WireModel: "flash", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() domain.OwnerAssistant {
+		t.Helper()
+		assistant, err := f.database.EnsureOwnerAssistant(ctx, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return assistant
+	}
+	before := stored()
+	for _, payload := range []map[string]any{
+		{"model_source": "official", "wire_model": "gpt-5", "backend": "codex", "account_mode": "workspace"},
+		{"model_source": "official", "wire_model": "gpt-5", "backend": "codex", "account_mode": "workspace", "codex_account_id": "codex-managed"},
+		{"model_source": "official", "wire_model": "gpt-5", "backend": "codex", "account_mode": "managed", "codex_account_id": ""},
+		{"model_source": "agy_native", "wire_model": "default", "backend": "agy", "account_mode": "managed", "agy_account_id": ""},
+		{"model_source": "claude_native", "wire_model": "default", "backend": "claude", "account_mode": "managed", "claude_account_id": ""},
+		{"model_source": "provider", "model_id": "model-codex-provider", "backend": "codex", "account_mode": "managed"},
+		{"model_source": "provider", "model_id": "model-codex-provider", "backend": "codex", "account_mode": "workspace"},
+	} {
+		status, body := f.wakeBody(t, payload)
+		if status != http.StatusConflict || body["error"] != app.ErrOnboardingModel.Error() {
+			t.Fatalf("waking the pet with %v: %d %v", payload, status, body)
+		}
+		if after := stored(); after.PetEnabled || after.BrainModelID != before.BrainModelID {
+			t.Fatalf("a refused selection %v changed the pet: enabled=%v model=%q", payload, after.PetEnabled, after.BrainModelID)
+		}
+	}
+	// What the guide really sends still works, and so does an old caller
+	// without account_mode (agy on the host login).
+	for _, payload := range []map[string]any{
+		{"model_source": "official", "wire_model": "gpt-5", "backend": "codex", "account_mode": "managed", "codex_account_id": "codex-managed"},
+		{"model_source": "agy_native", "wire_model": "default"},
+	} {
+		if status, body := f.wakeBody(t, payload); status != http.StatusOK {
+			t.Fatalf("waking the pet with %v: %d %v", payload, status, body)
+		}
+	}
+	if after := stored(); !after.PetEnabled || after.PetAgyAccountID != "" {
+		t.Fatalf("legacy agy wake: enabled=%v agy account=%q", after.PetEnabled, after.PetAgyAccountID)
+	}
+}

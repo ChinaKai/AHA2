@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -75,12 +78,18 @@ func (s *Store) DismissOnboarding(ctx context.Context, now time.Time) error {
 	return err
 }
 
+// onboardingTaskOrder sorts Tasks by when they were really created.
+// created_at is RFC3339Nano text, which drops trailing zeros: as text
+// "...:00.001Z" sorts before "...:00Z" ('.' < 'Z'). julianday() reads both
+// (to the millisecond); rowid, the insertion order, breaks ties.
+const onboardingTaskOrder = `ORDER BY julianday(t.created_at),t.rowid`
+
 // OnboardingTask returns the first template Task still present in a local
 // Workspace. Its ID is an ordinary Task ID with a prefix for this entry point.
 func (s *Store) OnboardingTask(ctx context.Context) (domain.Task, error) {
 	var id string
 	err := s.db.QueryRowContext(ctx, `SELECT t.id FROM tasks t JOIN workspaces w ON w.id=t.workspace_id
-		WHERE t.id GLOB 'task_starter_*' AND w.read_only=0 ORDER BY t.created_at,t.id LIMIT 1`).Scan(&id)
+		WHERE t.id GLOB 'task_starter_*' AND w.read_only=0 `+onboardingTaskOrder+` LIMIT 1`).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Task{}, nil
 	}
@@ -90,22 +99,84 @@ func (s *Store) OnboardingTask(ctx context.Context) (domain.Task, error) {
 	return s.Task(ctx, id)
 }
 
-// FirstOwnerTask returns the owner's earliest Task in a user project, however
-// it was created: the guide's template Task or one made on the Tasks page.
-// Pet, system, channel and knowledge Tasks and read-only mirrors don't count.
-func (s *Store) FirstOwnerTask(ctx context.Context) (domain.Task, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT t.id FROM tasks t
+// ChannelCreateTaskID is the ID a channel "create_task" action gives the Task
+// it creates. The channel service uses it, and FirstOwnerTasks uses it to
+// recognize such a Task even before the action records it as its target.
+func ChannelCreateTaskID(actionID string) string {
+	digest := sha256.Sum256([]byte(actionID))
+	return "task_" + hex.EncodeToString(digest[:12])
+}
+
+// OnboardingTasks reads, in one pass, the guide's first template Task (as
+// OnboardingTask) and the owner's first Task however it was created: on the
+// Tasks page or by the guide. Pet, system, channel-host and knowledge Tasks
+// and read-only mirrors don't count as the owner's, and neither do Tasks a
+// channel created in an ordinary project: by a "create_task" action, by an
+// accepted handoff, or as the continuation that takes over a conversation
+// after an earlier Task in it finished.
+func (s *Store) OnboardingTasks(ctx context.Context) (template, first domain.Task, err error) {
+	channelTasks := map[string]bool{}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,target_id FROM channel_pending_actions WHERE operation='create_task'`)
+	if err != nil {
+		return template, first, err
+	}
+	for rows.Next() {
+		var actionID, targetID string
+		if err := rows.Scan(&actionID, &targetID); err != nil {
+			rows.Close()
+			return template, first, err
+		}
+		channelTasks[ChannelCreateTaskID(actionID)] = true
+		if targetID != "" {
+			channelTasks[targetID] = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return template, first, err
+	}
+	rows, err = s.db.QueryContext(ctx, `SELECT t.id FROM tasks t
 		JOIN workspaces w ON w.id=t.workspace_id JOIN projects p ON p.id=t.project_id
 		WHERE w.read_only=0 AND t.id<>'task_pet' AND t.project_id<>'project_pet'
 		AND p.project_type NOT IN ('system','channel','knowledge')
 		AND NOT EXISTS(SELECT 1 FROM owner_assistants WHERE pet_task_id=t.id)
-		ORDER BY t.created_at,t.id LIMIT 1`).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Task{}, nil
-	}
+		AND NOT EXISTS(SELECT 1 FROM channel_handoffs h WHERE h.created_task_id=t.id)
+		AND NOT EXISTS(SELECT 1 FROM channel_task_routes r
+			JOIN channel_task_routes e ON e.conversation_id=r.conversation_id AND e.target_task_id<>r.target_task_id
+			JOIN tasks earlier ON earlier.id=e.target_task_id
+			WHERE r.target_task_id=t.id AND julianday(earlier.created_at)<julianday(t.created_at))
+		`+onboardingTaskOrder)
 	if err != nil {
-		return domain.Task{}, err
+		return template, first, err
 	}
-	return s.Task(ctx, id)
+	var templateID, firstID string
+	for rows.Next() && (templateID == "" || firstID == "") {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return template, first, err
+		}
+		if channelTasks[id] {
+			continue
+		}
+		if firstID == "" {
+			firstID = id
+		}
+		if templateID == "" && strings.HasPrefix(id, "task_starter_") {
+			templateID = id
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return template, first, err
+	}
+	if templateID != "" {
+		if template, err = s.Task(ctx, templateID); err != nil {
+			return template, first, err
+		}
+	}
+	if firstID != "" {
+		if first, err = s.Task(ctx, firstID); err != nil {
+			return template, first, err
+		}
+	}
+	return template, first, nil
 }

@@ -322,7 +322,9 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 	view.StarterGit = gitErr == nil
 	view.Proxy = s.onboardingProxy(ctx)
 	view.Pet = s.onboardingPet(ctx)
-	task, err := s.store.OnboardingTask(ctx)
+	// One read gives both: the guide's template Task from older versions
+	// and the owner's first Task, usually made on the Tasks page.
+	task, first, err := s.store.OnboardingTasks(ctx)
 	if err != nil {
 		return OnboardingView{}, err
 	}
@@ -331,14 +333,10 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 			view.TaskError = ErrOnboardingPermissions.Error()
 		} else {
 			view.TaskID, view.TaskWorkspaceID, view.TaskStatus = task.ID, task.WorkspaceID, string(task.Status)
+			first = task
 		}
 	}
-	if view.TaskID == "" {
-		if task, err = s.store.FirstOwnerTask(ctx); err != nil {
-			return OnboardingView{}, err
-		}
-	}
-	if task.ID != "" {
+	if task = first; task.ID != "" {
 		view.FirstTaskID, view.FirstTaskTitle, view.FirstTaskStatus = task.ID, task.Title, string(task.Status)
 	}
 	return view, nil
@@ -1403,15 +1401,18 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 }
 
 // onboardingPetSelection checks the backend and account mode the guide sends
-// alongside the model. Both are optional (older callers never sent them):
-//   - backend, when set, must be the backend the source runs on: codex for
-//     official, claude for claude_native, agy for agy_native, and the stored
-//     model's backend for a Provider model;
-//   - account_mode "workspace" means the runtime host's own CLI login, so any
-//     managed account ID that came along is dropped rather than silently
-//     switching the pet onto a managed account; "managed" keeps them.
-//
-// Provider models carry no account, so account_mode is ignored for them.
+// alongside the model. Both are optional: older callers never sent them and
+// keep the old behavior. When sent:
+//   - backend must be the backend the source runs on: codex for official,
+//     claude for claude_native, agy for agy_native, and the stored model's
+//     backend for a Provider model;
+//   - account_mode must be one the pet runtime supports for the source. The
+//     pet runs official Codex only on a managed account, so "workspace" is
+//     refused there (it used to pick a managed account silently); Claude and
+//     agy take "workspace" (the runtime host's login, any account ID that
+//     came along is dropped) or "managed" (the matching account ID must be
+//     given, never a quiet fallback to the host login); a Provider model has
+//     no account, so only "" fits.
 func (s *Service) onboardingPetSelection(ctx context.Context, source string, input OnboardingPetInput) (OnboardingPetInput, error) {
 	input.Backend = strings.TrimSpace(input.Backend)
 	input.AccountMode = strings.TrimSpace(input.AccountMode)
@@ -1420,20 +1421,42 @@ func (s *Service) onboardingPetSelection(ctx context.Context, source string, inp
 	default:
 		return input, ErrOnboardingModel
 	}
+	var model *domain.Model
+	if modelID := strings.TrimSpace(input.ModelID); modelID != "" && (source == "" || source == domain.ModelSourceProvider) {
+		if found, err := s.store.Model(ctx, modelID); err == nil {
+			model = &found
+			if source == "" {
+				source = emptyAs(strings.TrimSpace(found.Source), domain.ModelSourceProvider)
+			}
+		}
+	}
 	if input.Backend != "" {
 		want := map[string]string{domain.ModelSourceOfficial: "codex", domain.ModelSourceClaudeNative: "claude", domain.ModelSourceAgyNative: "agy"}[source]
-		if want == "" {
-			if modelID := strings.TrimSpace(input.ModelID); modelID != "" {
-				if model, err := s.store.Model(ctx, modelID); err == nil {
-					want = strings.TrimSpace(model.Backend)
-				}
-			}
+		if want == "" && model != nil {
+			want = strings.TrimSpace(model.Backend)
 		}
 		if want != "" && input.Backend != want {
 			return input, ErrOnboardingModel
 		}
 	}
-	if source != domain.ModelSourceProvider && input.AccountMode == domain.AccountModeWorkspace {
+	if input.AccountMode == "" {
+		return input, nil
+	}
+	account := map[string]string{
+		domain.ModelSourceOfficial:     strings.TrimSpace(input.CodexAccountID),
+		domain.ModelSourceClaudeNative: strings.TrimSpace(input.ClaudeAccountID),
+		domain.ModelSourceAgyNative:    strings.TrimSpace(input.AgyAccountID),
+	}
+	managedID, accountSource := account[source]
+	switch {
+	case !accountSource:
+		// Provider (or an unknown model): no account mode applies.
+		return input, ErrOnboardingModel
+	case input.AccountMode == domain.AccountModeManaged && managedID == "":
+		return input, ErrOnboardingModel
+	case input.AccountMode == domain.AccountModeWorkspace && source == domain.ModelSourceOfficial:
+		return input, ErrOnboardingModel
+	case input.AccountMode == domain.AccountModeWorkspace:
 		input.CodexAccountID, input.ClaudeAccountID, input.AgyAccountID = "", "", ""
 	}
 	return input, nil
