@@ -513,6 +513,9 @@ export interface OnboardingView {
   task_workspace_id?: string;
   task_status?: string;
   task_error?: string;
+  first_task_id?: string;
+  first_task_title?: string;
+  first_task_status?: string;
 }
 
 /** Account usability of a configured model, measured by one real call. */

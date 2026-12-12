@@ -5,9 +5,12 @@ import {resolve} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {pathToFileURL} from "node:url";
 
-// The setup guide (task-1099): a centered four-step dialog. A fake server
-// stands in for the onboarding API so the test can install a CLI, sign in and
-// create the first task between two reads.
+// The setup guide (task-1099, reworked in task-1102): a centered four-step
+// dialog that hides behind a context bar at the top of the page instead of
+// closing for good, walks the real Projects and Tasks pages in step 3, shows a
+// quick tour on the first Task and asks before finishing. A fake server
+// stands in for the onboarding API so the test can install a CLI, sign in,
+// add a workspace and create the first task between two reads.
 const root = resolve(import.meta.dirname, "../..");
 const {chromium} = await import(pathToFileURL(process.env.AHA_PLAYWRIGHT_MODULE || resolve(root, ".tools/web-validation/node_modules/playwright/index.mjs")));
 
@@ -17,9 +20,14 @@ const mock = {
   proxy: {...storedProxy}, proxyWrites: [], network: {reachable: true, delays: []}, networkChecks: 0,
   pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false, remoteReady: false, petOnSSH: false,
   workspace: false, task: false, taskRequests: [], refreshReads: 0, slowPlainRead: false, plainInFlight: 0,
+  noWorkspace: false, firstTask: false, guideMissesFirstTask: false, language: "en-US", projectsFail: false, projectReads: 0,
 };
 const workspace = {id: "workspace_starter_test", project_id: "project_starter", name: "Starter Workspace", root_path: "/aha/data/starter-workspaces/workspace_starter_test", transport: "native", locality: "local"};
 const remote = {id: "workspace_remote_test", project_id: "project_remote", name: "Build box", root_path: "/home/owner/repo", transport: "ssh", locality: "remote"};
+// The first Task as the Tasks page creates it (task-1102): an ordinary Task.
+const firstTask = {id: "task_first_test", code: "task-001", project_id: remote.project_id, workspace_id: remote.id, title: "Read the README", status: "waiting_user",
+  collaboration_mode: "single", max_agents: 1, original_request: "Summarize README.md", current_goal: "Summarize README.md", task_branch: "",
+  runtime_config_snapshot_id: "runtime-1", total_tokens: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString()};
 const task = {id: "task_starter_test", project_id: workspace.project_id, workspace_id: workspace.id, title: "Explore this workspace", status: "active", isolation: "inplace", collaboration_mode: "single", max_agents: 1};
 
 function proxySummary() {
@@ -48,9 +56,9 @@ function onboardingView() {
   ];
   const sources = backends.flatMap(item => item.sources);
   const ready = sources.filter(item => item.ready);
-  const workspaces = mock.workspace ? [workspace, remote] : [remote];
+  const workspaces = mock.noWorkspace ? [] : mock.workspace ? [workspace, remote] : [remote];
   return {
-    show_automatically: !mock.dismissedAt && !mock.task, onboarding_dismissed_at: mock.dismissedAt, host_os: mock.hostOS,
+    show_automatically: !mock.dismissedAt && !mock.task && !mock.firstTask, onboarding_dismissed_at: mock.dismissedAt, host_os: mock.hostOS,
     backend_cli: mock.cli, models: [], backends, recommended: codexReady ? workspaceCodex : ready[0],
     recommended_pet: ready.find(item => item.pet_supported),
     proxy: proxySummary(),
@@ -61,6 +69,9 @@ function onboardingView() {
     workspace_git: {[remote.id]: true, [workspace.id]: mock.starterGit},
     starter_git: mock.starterGit,
     task_id: mock.task ? task.id : undefined, task_workspace_id: mock.task ? workspace.id : undefined, task_status: mock.task ? "active" : undefined,
+    first_task_id: mock.task ? task.id : mock.firstTask && !mock.guideMissesFirstTask ? firstTask.id : undefined,
+    first_task_title: mock.task ? task.title : mock.firstTask ? firstTask.title : undefined,
+    first_task_status: mock.task ? task.status : mock.firstTask ? firstTask.status : undefined,
   };
 }
 
@@ -84,12 +95,24 @@ const server = createServer(async (request, response) => {
     response.setHeader("Set-Cookie", "onboarding-test=1; Path=/; HttpOnly; SameSite=Lax");
     return json({username: "owner", csrf_token: "csrf"}, 201);
   }
-  if (pathname === "/api/v1/settings/general") return json({general: {language: "en-US"}});
+  if (pathname === "/api/v1/settings/general") return json({general: {language: mock.language}});
   if (pathname === "/api/v1/system") return json({system: {}});
   if (pathname === "/api/v1/assistant") return json({assistant: {character: "none", pet_enabled: false}, models: []});
+  if (pathname === "/api/v1/projects" && (mock.projectReads++, mock.projectsFail)) return json({ok: false, error: "unavailable"}, 503);
   if (pathname === "/api/v1/projects") return json({projects: [{id: remote.project_id, name: remote.name, project_type: "git"}, ...(mock.workspace ? [{id: workspace.project_id, name: workspace.name, project_type: "folder"}] : [])]});
   if (pathname === "/api/v1/workspaces") return json({workspaces: mock.workspace ? [workspace, remote] : [remote]});
-  if (pathname === "/api/v1/tasks") return json({tasks: mock.task ? [task] : []});
+  if (pathname === "/api/v1/tasks") return json({tasks: mock.task ? [task] : mock.firstTask ? [firstTask] : []});
+  if (pathname === `/api/v1/tasks/${firstTask.id}` && request.method === "GET") {
+    return json({task: firstTask, turns: [], agents: [{agent_id: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}], latest_round: null, hardware: [], memory: {current_goal: firstTask.current_goal}});
+  }
+  if (pathname.startsWith(`/api/v1/tasks/${firstTask.id}/`)) {
+    // Just enough of a Task detail page to render it.
+    if (pathname.endsWith("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
+    if (pathname.endsWith("/channel-routes")) return json({ok: true, destinations: [], route: null, contacts: [], members: []});
+    if (pathname.endsWith("/agents")) return json({agents: [{agent_id: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}]});
+    if (pathname.endsWith("/context")) return json({context: {}});
+    if (pathname.endsWith("/events")) return json({events: [], cursor: 0});
+  }
   if (pathname === "/api/v1/agy-accounts") return json({accounts: [], local_login: null, local_usage: null});
   if (pathname === "/api/v1/settings/proxy") return json({ok: true, proxy: mock.proxy});
   if (pathname === "/api/v1/onboarding/proxy") {
@@ -358,6 +381,10 @@ try {
   await page.locator(".models-page").waitFor();
   const returnBar = page.locator(".onboarding-return-bar");
   await returnBar.waitFor();
+  // The bar says how to add a model on this page.
+  assert.equal(await returnBar.getAttribute("data-onboarding-page"), "models");
+  await returnBar.getByText(/Connect a model here: .*Add provider.*API Base URL and API Key/).waitFor();
+  assert.equal(mock.dismissedAt, null, "leaving for the Models page never ends the guide");
   mock.codexAccount = true;
   refreshes = mock.refreshReads;
   await returnBar.getByRole("button", {name: "Return to setup"}).click();
@@ -370,10 +397,17 @@ try {
   await dialog.locator("#onboarding-pet-source").selectOption("codex_account:acc1");
   await dialog.locator("#onboarding-pet-name").fill("Mochi");
   await dialog.locator("#onboarding-pet-personality").fill("quiet");
+  // Step three starts without any workspace.
+  mock.noWorkspace = true;
   await dialog.locator("#onboarding-pet-wake").click();
   await dialog.locator("#onboarding-pet-ready").getByText("Your pet is ready · Mochi").waitFor();
-  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.account_mode, item.codex_account_id, item.wire_model, item.name, item.personality]),
-    [["official", "managed", "acc1", "gpt-5", "Mochi", "quiet"]]);
+  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.account_mode, item.codex_account_id, item.wire_model, item.backend, item.name, item.personality]),
+    [["official", "managed", "acc1", "gpt-5", "codex", "Mochi", "quiet"]]);
+  // The request body is exactly what the server's OnboardingPetInput declares
+  // (internal/app/onboarding.go); its decoder refuses any other field, which
+  // is how backend/account_mode used to fail with invalid_json.
+  assert.deepEqual(Object.keys(mock.petRequests[0]).sort(),
+    ["account_mode", "agy_account_id", "backend", "claude_account_id", "codex_account_id", "model_id", "model_source", "name", "personality", "wire_model"]);
   assert.equal(await dialog.locator(".onboarding-progress li").nth(1).evaluate(element => element.classList.contains("done")), true);
 
   // A second tab follows the guide over BroadcastChannel.
@@ -381,63 +415,134 @@ try {
   await second.goto(url);
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
 
-  // 8. Step three. A WSL/SSH workspace offers what its own host has (DSH
-  // here), even though the AHA host lacks that CLI.
+  // 8. Step three walks the real flow: no form inside the dialog, only where
+  // things stand and buttons to the Projects and Tasks pages.
   await dialog.locator("#onboarding-next").click();
-  await dialog.locator("#onboarding-mode-existing").check();
-  await dialog.locator("#onboarding-workspace-choice").selectOption(remote.id);
-  assert.deepEqual(await dialog.locator("#onboarding-task-source option").allTextContents(), ["DSH · Provider · Gateway / dsh-chat"]);
-  assert.equal(await dialog.locator("#onboarding-create-task").isEnabled(), true);
-  await dialog.locator("#onboarding-mode-path").check();
-  await dialog.locator("#onboarding-folder").fill("/missing");
-  await dialog.locator("#onboarding-create-task").click();
-  await dialog.getByText("The server has no folder at this path.").waitFor();
-  assert.equal(await dialog.locator("#onboarding-folder").inputValue(), "/missing");
-  await dialog.locator("#onboarding-mode-remote").check();
-  await dialog.getByText(/remote workspace runs the CLI on that host/).waitFor();
-  await dialog.locator("#onboarding-mode-starter").check();
-  // agy needs a Git repository; without git on the host the starter folder is
-  // a plain folder, so the guide refuses before creating anything.
-  await dialog.locator("#onboarding-task-source").selectOption("workspace:agy");
-  await dialog.locator("#onboarding-agy-git").getByText(/agy runs read-only tasks only in a Git repository/).waitFor();
-  assert.equal(await dialog.locator("#onboarding-create-task").isDisabled(), true);
-  await dialog.locator("#onboarding-task-source").selectOption("workspace:codex");
-  assert.equal(await dialog.locator("#onboarding-agy-git").count(), 0);
-  assert.match(await dialog.locator(".onboarding-readonly").innerText(), /\.aha2-context\/.*\.git\/info\/exclude/s);
-  assert.equal(await dialog.locator("#onboarding-task-request").inputValue(), "Outline this folder's structure, main modules and recent changes. If there is a README, summarize it first.");
-  await dialog.locator("#onboarding-create-task").evaluate(button => {
-    button.click();
-    button.click();
-  });
-  await dialog.getByText(/verifying its read-only permissions/).waitFor();
-  await dialog.locator("#onboarding-open-task").waitFor();
-  assert.equal(mock.taskRequests.length, 1);
-  assert.deepEqual([mock.taskRequests[0].model_source, mock.taskRequests[0].account_mode, mock.taskRequests[0].start_mode, mock.taskRequests[0].workspace_id],
-    ["official", "workspace", "auto", workspace.id]);
-  await dialog.getByText("First task created: Explore this workspace").waitFor();
+  assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
+  await dialog.locator("#onboarding-workspace-empty").getByText(/No workspace yet/).waitFor();
+  assert.equal(await dialog.locator("#onboarding-task-form, #onboarding-create-task, #onboarding-mode-starter").count(), 0, "the black-box task form is gone");
+  const projectsButton = dialog.locator("#onboarding-projects");
+  assert.equal(await projectsButton.textContent(), "Create a project and workspace on the Projects page");
+  assert.equal(await projectsButton.evaluate(element => element.classList.contains("primary")), true);
+  assert.equal(await dialog.locator("#onboarding-next").count(), 0);
+  await dialog.locator("#onboarding-skip").waitFor();
+  await projectsButton.click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.locator(".onboarding-return-bar[data-onboarding-page=\"projects\"]").getByText(/Choose New project first/).waitFor();
+  assert.equal(mock.dismissedAt, null);
+  // The owner adds a workspace there, then follows the bar to the Tasks page.
+  mock.noWorkspace = false;
+  await returnBar.getByRole("button", {name: "Go to Tasks"}).click();
+  await page.locator(".onboarding-return-bar[data-onboarding-page=\"tasks\"]").getByText(/Choose Create Task at the top right/).waitFor();
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  await dialog.locator("#onboarding-workspace-ready").getByText("Ready: 1 workspace(s) (Build box).").waitFor();
+  assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
+  assert.equal(await dialog.locator("#onboarding-projects").textContent(), "Open the Projects page");
+  assert.equal(await dialog.locator("#onboarding-tasks").evaluate(element => element.classList.contains("primary")), true);
+  await dialog.locator("#onboarding-tasks").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.locator(".onboarding-return-bar[data-onboarding-page=\"tasks\"]").waitFor();
+  // The first task is made on the Tasks page, not through the guide's API.
+  mock.firstTask = true;
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.locator("#onboarding-task-created").getByText("First task created: Read the README").waitFor();
+  assert.equal(await dialog.locator(".onboarding-progress li").nth(2).evaluate(element => element.classList.contains("done")), true);
+  assert.equal(await dialog.locator("#onboarding-next").textContent(), "Next: Ready");
+  assert.equal(mock.taskRequests.length, 0, "step 3 no longer creates tasks itself");
 
-  // 9. Step four summarizes and offers the advanced entry points.
-  await dialog.locator("#onboarding-next").click();
+  // 9. Opening the first task keeps the guide: the return bar says what this
+  // page is, and a quick tour sits on top until "Got it".
+  await dialog.locator("#onboarding-open-task").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  const taskBar = page.locator(".onboarding-return-bar[data-onboarding-page=\"task-first\"]");
+  await taskBar.getByText(/This is your first task/).waitFor();
+  const tour = page.locator(".onboarding-tour");
+  await tour.waitFor();
+  assert.equal(await tour.locator("li").count(), 3);
+  assert.match(await tour.innerText(), /Conversation[\s\S]*Side panel[\s\S]*Extensions/);
+  assert.equal(mock.dismissedAt, null, "opening the first task must not end the guide");
+  // The Task shares the screen with the bar and the tour: its composer stays in view.
+  const composerFits = target => target.evaluate(() => {
+    const composer = document.querySelector("#message-form").getBoundingClientRect();
+    const nav = document.querySelector(".bottom-nav");
+    const limit = nav && getComputedStyle(nav).display !== "none" ? nav.getBoundingClientRect().top : innerHeight;
+    return composer.bottom <= limit + 1 ? true : {composer: composer.bottom, limit};
+  });
+  assert.equal(await composerFits(page), true, "desktop composer pushed off screen");
+  await tour.getByRole("button", {name: "Got it"}).click();
+  await tour.waitFor({state: "detached"});
+  assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.tour-seen")), "1");
+  await taskBar.waitFor();
+  // With the tour gone the bar no longer points at it.
+  assert.doesNotMatch(await taskBar.innerText(), /quick tour/i);
+  // Back from the first task the guide goes on with the last step.
+  await taskBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  await dialog.locator(".onboarding-summary").waitFor();
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "3");
-  assert.match(await dialog.locator(".onboarding-summary").innerText(), /Codex · Host sign-in[\s\S]*Mochi[\s\S]*Explore this workspace/);
+  assert.equal(await page.locator(".onboarding-tour").count(), 0, "the tour stays away once acknowledged");
+
+  // 10. Step four: one primary button, no duplicate "Open first task".
+  assert.match(await dialog.locator(".onboarding-summary").innerText(), /Codex · Host sign-in[\s\S]*Mochi[\s\S]*Read the README · Waiting for input/);
+  assert.equal(await dialog.locator("#onboarding-open-task, #onboarding-workbench").count(), 0);
+  await dialog.locator("#onboarding-summary-task").waitFor();
+  await dialog.locator("#onboarding-say-hello").waitFor();
+  assert.deepEqual(await dialog.locator(".onboarding-body button.primary, .onboarding-foot button.primary").allTextContents(), ["Finish setup"]);
   assert.equal(await dialog.locator(".onboarding-cards button").count(), 6);
-  await dialog.getByRole("button", {name: "Say hello to your pet"}).waitFor();
   assert.doesNotMatch(await dialog.innerText(), /\p{Script=Han}/u);
+  // An explore card leaves the guide behind the bar, not dismissed.
+  await dialog.locator('.onboarding-cards [data-onboarding-go="mail"]').click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.locator(".onboarding-return-bar").getByText("Setup guide hidden · step 4: Ready. Come back any time.").waitFor();
+  assert.equal(mock.dismissedAt, null, "an explore card must not end the guide");
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  // Escape hides the guide too, and "Hide for now" survives a reload.
+  await dialog.locator("#onboarding-park").waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await returnBar.waitFor();
+  assert.equal(mock.dismissedAt, null, "Escape must not end the guide");
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  assert.equal(await dialog.locator("#onboarding-park").textContent(), "Hide for now");
+  await dialog.locator("#onboarding-park").click();
+  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await page.reload();
+  await page.locator(".onboarding-return-bar").waitFor();
+  await delay(400);
+  assert.equal(await page.locator("dialog.onboarding-dialog[open]").count(), 0, "a hidden guide does not pop up again on reload");
+  assert.equal(mock.dismissedAt, null);
+  await returnBar.getByRole("button", {name: "Return to setup"}).click();
+  await dialog.waitFor();
+  await dialog.locator('[data-onboarding-step="3"]').click();
+  // Finishing asks first and says how to reopen the guide.
+  await dialog.locator("#onboarding-finish").click();
+  const confirmBody = dialog.locator("#onboarding-confirm-body");
+  await confirmBody.waitFor();
+  assert.match(await confirmBody.textContent(), /Settings ⚙ at the bottom left → Open setup checklist, or press Ctrl\+K and search for “setup”/);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "onboarding-finish-confirm");
+  assert.equal(mock.dismissedAt, null, "the confirmation has not dismissed anything yet");
+  await page.keyboard.press("Escape");
+  await confirmBody.waitFor({state: "detached"});
+  assert.equal(await dialog.isVisible(), true, "Escape backs out of the confirmation only");
+  await dialog.locator("#onboarding-finish").click();
+  // The second tab opened on its own; the first task turns
+  // show_automatically off, but a guide in progress must stay until finished.
+  assert.equal(await second.evaluate(() => document.querySelector("dialog.onboarding-dialog")?.open), true, "an auto-opened guide survives the first task");
   // The second tab's own polling would also see the dismissal; cut it off so
   // only the BroadcastChannel message can close its dialog.
-  // The second tab opened on its own; creating the first task turns
-  // show_automatically off, but a guide in progress must stay until finished.
-  await second.waitForFunction(() => document.querySelectorAll(".onboarding-progress li")[2]?.classList.contains("done"), null, {timeout: 10000});
-  assert.equal(await second.evaluate(() => document.querySelector("dialog.onboarding-dialog")?.open), true, "an auto-opened guide survives the first task");
   const blockSecondGuideReads = route => route.abort();
   await second.route(/\/api\/v1\/onboarding(\?|$)/, blockSecondGuideReads);
-  await dialog.locator("#onboarding-finish").click();
+  await dialog.locator("#onboarding-finish-confirm").click();
   await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   await second.unroute(/\/api\/v1\/onboarding(\?|$)/, blockSecondGuideReads);
   assert.ok(mock.dismissedAt, "finishing persists the dismissal");
+  assert.equal(await page.locator(".onboarding-return-bar").count(), 0, "a finished guide leaves no return bar");
 
-  // 10. A dismissed guide stays closed after a reload, without downloading
+  // 11. A dismissed guide stays closed after a reload, without downloading
   // its stylesheet, and reopens from the palette.
   const guideStyles = [];
   second.on("request", request => { if (new URL(request.url()).pathname === "/onboarding.css") guideStyles.push(request.url()); });
@@ -451,18 +556,30 @@ try {
   await second.locator("#command-palette-input").press("Enter");
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
   assert.equal(guideStyles.length, 1, "reopening loads the guide stylesheet");
-  await second.locator("dialog.onboarding-dialog[open] #onboarding-dismiss").click();
+  // A reopened guide hides behind the bar like any other. That bar belongs
+  // to a finished guide: a reload keeps it, and its step (task-1104 review).
+  const reopened = second.locator("dialog.onboarding-dialog[open]");
+  await reopened.locator('[data-onboarding-step="2"]').click();
+  await reopened.locator("#onboarding-projects").click();
+  await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  await second.locator('.onboarding-return-bar[data-onboarding-page="projects"]').waitFor();
+  await second.reload();
+  await second.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+  await second.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+  await reopened.waitFor();
+  assert.equal(await reopened.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "back to step 3 of the reopened guide");
+  await reopened.locator("#onboarding-park").click();
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   assert.deepEqual(pageErrors, []);
   await context.close();
 
-  // 11. Interface scale 150%: still centered and inside the viewport. The
+  // 12. Interface scale 150%: still centered and inside the viewport. The
   // server runs on Windows here, so install commands switch to PowerShell.
   mock.scale = "150";
   mock.hostOS = "windows";
   mock.cli.claude = mock.cli.agy = false;
   mock.dismissedAt = null;
-  mock.task = false;
+  mock.task = mock.firstTask = false;
   const scaled = await browser.newContext({locale: "en-US", viewport: {width: 1600, height: 1000}});
   await scaled.addCookies([{name: "onboarding-test", value: "1", url}]);
   const scaledPage = await scaled.newPage();
@@ -480,7 +597,7 @@ try {
   }
   await scaled.close();
 
-  // 12. A phone gets a full-screen dialog.
+  // 13. A phone gets a full-screen dialog.
   mock.scale = "";
   const phone = await browser.newContext({locale: "en-US", viewport: {width: 390, height: 800}});
   await phone.addCookies([{name: "onboarding-test", value: "1", url}]);
@@ -492,10 +609,10 @@ try {
   assert.equal(box.overflow, false);
   await phone.close();
 
-  // 13. The pet runs on an SSH host that has agy while the AHA host has no
+  // 14. The pet runs on an SSH host that has agy while the AHA host has no
   // CLI at all: the source is not ready for local tasks but pet_supported,
   // so the guide opens on step 2, offers it and wakes the pet with it.
-  Object.assign(mock, {dismissedAt: null, task: false, remoteReady: false, codexAccount: false, petOnSSH: true, petRequests: []});
+  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, remoteReady: false, codexAccount: false, petOnSSH: true, petRequests: []});
   mock.cli = {claude: false, codex: false, agy: false, dsh: false};
   mock.pet = {enabled: false, activated: false, name: ""};
   const sshPet = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
@@ -514,7 +631,230 @@ try {
   await sshDialog.locator("#onboarding-pet-ready").waitFor();
   assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.wire_model, item.agy_account_id || ""]), [["agy_native", "default", ""]]);
   await sshPet.close();
-  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, remote workspace sources, agy needs Git, auto-started read-only task, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
+  // 15. On a phone, the first task opened straight from the Tasks page,
+  // created after the guide's last read: opening it re-reads the guide once,
+  // and the bar and the quick tour follow.
+  // The Chinese copy this time.
+  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, petRequests: [], language: "zh-CN"});
+  mock.pet = {enabled: true, activated: true, name: "Mochi"};
+  const fromList = await browser.newContext({locale: "zh-CN", viewport: {width: 390, height: 800}});
+  await fromList.addCookies([{name: "onboarding-test", value: "1", url}]);
+  const listPage = await fromList.newPage();
+  const listErrors = [];
+  listPage.on("pageerror", error => listErrors.push(error.message));
+  await listPage.goto(url);
+  const listDialog = listPage.locator("dialog.onboarding-dialog[open]");
+  await listDialog.locator("#onboarding-tasks").waitFor();
+  assert.equal(await listDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
+  assert.equal(await listDialog.locator("#onboarding-park").textContent(), "暂时收起");
+  await listDialog.locator("#onboarding-tasks").click();
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="tasks"]').getByText(/点右上角「创建任务」/).waitFor();
+  // The task exists, but the guide has not seen it yet.
+  Object.assign(mock, {firstTask: true, guideMissesFirstTask: true});
+  await listPage.reload();
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="tasks"]').waitFor();
+  mock.guideMissesFirstTask = false;
+  // The re-read answers well after the Task page is drawn: its answer alone
+  // has to turn the generic bar into the first-task bar with the tour.
+  mock.slowPlainRead = true;
+  await listPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
+  await listPage.locator("#message-form").waitFor();
+  await listPage.waitForFunction(() => document.querySelector(".onboarding-return-bar")?.dataset.onboardingPage === "other" || document.querySelector('.onboarding-return-bar[data-onboarding-page="parked"]'));
+  assert.equal(await listPage.locator(".onboarding-tour").count(), 0, "the guide has not seen the first task yet");
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').getByText(/这是你的首个任务/).waitFor({timeout: 5000});
+  mock.slowPlainRead = false;
+  await listPage.locator(".onboarding-tour").getByText("首个任务速览").waitFor();
+  assert.match(await listPage.locator(".onboarding-tour").innerText(), /主对话区[\s\S]*右侧面板[\s\S]*扩展能力/);
+  assert.equal(await listPage.locator(".onboarding-tour").getByRole("button", {name: "知道了"}).count(), 1);
+  assert.equal(await composerFits(listPage), true, "phone composer hidden behind the bottom navigation");
+  await listPage.locator(".onboarding-tour").getByRole("button", {name: "知道了"}).click();
+  await listPage.locator(".onboarding-tour").waitFor({state: "detached"});
+  assert.doesNotMatch(await listPage.locator(".onboarding-return-bar").innerText(), /速览/, "the bar still points at a tour that is gone");
+  assert.equal(mock.dismissedAt, null);
+  assert.deepEqual(listErrors, []);
+  await fromList.close();
+
+  // 16. A reload keeps the parked step (task-1104 review): the pet skipped,
+  // the guide leaves step 3 for the Projects page, and after a reload the bar
+  // still explains that page and leads back to step 3. A second tab parked in
+  // the same unfinished guide misses the first tab's finish; its next load
+  // reads the finish and shows no bar.
+  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, petOnSSH: false, codexAccount: true, codexLogin: true, noWorkspace: true, petRequests: [], language: "en-US"});
+  mock.cli = {claude: false, codex: true, agy: false, dsh: false};
+  mock.pet = {enabled: false, activated: false, name: ""};
+  const parkedContext = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+  await parkedContext.addCookies([{name: "onboarding-test", value: "1", url}]);
+  const parkTo = async target => {
+    await target.goto(url);
+    const guide = target.locator("dialog.onboarding-dialog[open]");
+    await guide.locator("#onboarding-pet-source").waitFor();
+    await guide.locator("#onboarding-skip").click();
+    await guide.locator("#onboarding-projects").click();
+    await target.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+    return guide;
+  };
+  const parkedPage = await parkedContext.newPage();
+  const parkedDialog = await parkTo(parkedPage);
+  await parkedPage.reload();
+  await parkedPage.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+  // Two more tabs park the same guide and miss the finish.
+  const missing = await parkedContext.newPage();
+  await parkTo(missing);
+  await missing.goto("about:blank");
+  const failing = await parkedContext.newPage();
+  await parkTo(failing);
+  await failing.goto("about:blank");
+  const explicit = await parkedContext.newPage();
+  await parkTo(explicit);
+  await explicit.goto("about:blank");
+  await parkedPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+  await parkedDialog.waitFor();
+  assert.equal(await parkedDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "back to step 3 after the reload");
+  await parkedDialog.locator('[data-onboarding-step="3"]').click();
+  await parkedDialog.locator("#onboarding-finish").click();
+  await parkedDialog.locator("#onboarding-finish-confirm").click();
+  await parkedPage.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  assert.ok(mock.dismissedAt);
+  // Holds a tab's plain guide read (GET /api/v1/onboarding) once the tab has
+  // really sent it, so the test acts while it is under way and then lets it
+  // go, whenever the guide's code happens to load.
+  const holdGuideRead = async target => {
+    let arrived;
+    const sent = new Promise(resolve => { arrived = resolve; });
+    const held = [];
+    let released = false;
+    const hold = route => {
+      if (released) return route.continue();
+      held.push(route);
+      arrived();
+    };
+    await target.route(/\/api\/v1\/onboarding$/, hold);
+    return {
+      sent,
+      // Answers the held reads (later ones pass straight through), then
+      // removes the hold once they are answered.
+      release: async () => {
+        released = true;
+        const answered = Promise.all(held.map(route => target.waitForResponse(response => response.request() === route.request())));
+        for (const route of held) await route.continue();
+        await answered;
+        await target.unroute(/\/api\/v1\/onboarding$/, hold);
+      },
+    };
+  };
+  // Its first read is held: the stale bar must not show (and invite a click
+  // that reopens a finished guide) while it is under way.
+  const missingRead = await holdGuideRead(missing);
+  await missing.goto(url);
+  await missingRead.sent;
+  await missing.locator(".command-palette-trigger").waitFor();
+  assert.equal(await missing.locator(".onboarding-return-bar").count(), 0, "a stale bar showed before the first read");
+  await missingRead.release();
+  // The read reports the guide finished: the stale parking goes, no bar comes.
+  await missing.waitForFunction(() => !sessionStorage.getItem("aha2.onboarding.parked"), null, {timeout: 5000});
+  assert.equal(await missing.locator(".onboarding-return-bar, dialog.onboarding-dialog[open]").count(), 0, "a guide finished in another tab came back");
+  // A first read that fails shows the bar after all; returning through it
+  // re-reads, finds the guide finished and closes the dialog again.
+  // (Plain reads fail; Return re-detects with ?refresh=1, which goes through.)
+  const failPlainReads = route => route.abort();
+  await failing.route(/\/api\/v1\/onboarding$/, failPlainReads);
+  await failing.goto(url);
+  await failing.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+  await failing.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open && !document.querySelector(".onboarding-return-bar"), null, {timeout: 5000});
+  await failing.unroute(/\/api\/v1\/onboarding$/, failPlainReads);
+  // Opening the guide on purpose (palette) while the first read is still
+  // under way is not acting on the stale bar: it stays open. The order is
+  // fixed: the first read is held, the palette opens the guide, its re-detect
+  // (?refresh=1) answers "finished", then the held read answers the same.
+  const explicitRead = await holdGuideRead(explicit);
+  await explicit.goto(url);
+  await explicitRead.sent;
+  const recheck = explicit.waitForResponse(response => response.url().endsWith("/api/v1/onboarding?refresh=1"));
+  await explicit.keyboard.press("Control+k");
+  await explicit.locator("#command-palette-input").fill("open setup");
+  await explicit.locator("#command-palette-input").press("Enter");
+  await explicit.locator("dialog.onboarding-dialog[open]").waitFor();
+  await recheck;
+  await explicitRead.release();
+  // Both answers are in; the dialog shows the read guide and does not close.
+  await explicit.locator("dialog.onboarding-dialog[open] .onboarding-body h3").waitFor();
+  const closed = await explicit.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open, null, {timeout: 1500}).then(() => true, () => false);
+  assert.equal(closed, false, "a guide opened from the palette closed by itself");
+  await parkedContext.close();
+
+  // 17. Narrow phones in English (task-1104 review): with the return bar and
+  // the quick tour on the first task, the composer stays above the bottom
+  // navigation and takes a tap.
+  for (const [width, height] of [[320, 568], [360, 640], [667, 375], [761, 375]]) {
+    // Short screens also get a failed load notice (Projects answers 503): it
+    // must keep its own row, with Retry in reach, beside the guide's column.
+    const failing503 = height <= 480;
+    Object.assign(mock, {dismissedAt: null, task: false, firstTask: true, guideMissesFirstTask: false, slowPlainRead: false, noWorkspace: false, language: "en-US", projectsFail: failing503});
+    mock.pet = {enabled: true, activated: true, name: "Mochi"};
+    const narrow = await browser.newContext({locale: "en-US", viewport: {width, height}});
+    await narrow.addCookies([{name: "onboarding-test", value: "1", url}]);
+    await narrow.addInitScript(() => { if (!sessionStorage.getItem("aha2.onboarding.parked")) sessionStorage.setItem("aha2.onboarding.parked", "step:2"); });
+    const narrowPage = await narrow.newPage();
+    await narrowPage.goto(`${url}/#tasks`);
+    await narrowPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
+    await narrowPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').waitFor();
+    await narrowPage.locator(".onboarding-tour").waitFor();
+    await delay(300);
+    if (failing503) {
+      const retry = await narrowPage.locator("#retry-view-data").evaluate(button => {
+        const rect = button.getBoundingClientRect();
+        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+        return {ok: rect.width > 0 && rect.bottom <= innerHeight && document.elementFromPoint(x, y) === button, x, y, hit: document.elementFromPoint(x, y)?.className};
+      });
+      assert.equal(retry.ok, true, `${width}x${height}: Retry covered ${JSON.stringify(retry)}`);
+      mock.projectsFail = false;
+      const reads = mock.projectReads;
+      await narrowPage.mouse.click(retry.x, retry.y);
+      await narrowPage.locator(".resource-error").waitFor({state: "detached"});
+      assert.ok(mock.projectReads > reads, "Retry read the projects again");
+      await delay(200);
+    }
+    // The tour is one column, inside the screen, and scrolls to its end.
+    const tourLayout = await narrowPage.locator(".onboarding-tour").evaluate(tour => {
+      const list = tour.querySelector("ol");
+      tour.scrollTop = tour.scrollHeight;
+      const box = tour.getBoundingClientRect(), last = list.lastElementChild.getBoundingClientRect();
+      const columns = getComputedStyle(list).gridTemplateColumns.split(" ").length;
+      const overflowX = tour.scrollWidth > tour.clientWidth + 1 || [...list.children].some(item => item.scrollWidth > item.clientWidth + 1);
+      return {ok: columns === 1 && !overflowX && last.bottom <= box.bottom + 1 && box.bottom <= innerHeight + 1, columns, overflowX, last: Math.round(last.bottom), box: Math.round(box.bottom), innerHeight};
+    });
+    assert.equal(tourLayout.ok, true, `${width}x${height}: tour cut off ${JSON.stringify(tourLayout)}`);
+    await narrowPage.locator(".onboarding-tour").evaluate(tour => { tour.scrollTop = 0; });
+    const reach = await narrowPage.evaluate(() => {
+      const input = document.querySelector("#message-form textarea");
+      const rect = input.getBoundingClientRect();
+      const nav = document.querySelector(".bottom-nav");
+      const limit = nav && getComputedStyle(nav).display !== "none" ? nav.getBoundingClientRect().top : innerHeight;
+      const x = rect.left + rect.width / 2, y = rect.top + Math.min(rect.height / 2, 12);
+      const hit = document.elementFromPoint(x, y);
+      const box = selector => { const r = document.querySelector(selector)?.getBoundingClientRect(); return r ? [Math.round(r.top), Math.round(r.bottom)] : null; };
+      // The bar's way back stays in sight without scrolling the bar.
+      const back = document.querySelector(".onboarding-return-bar [data-onboarding-return]").getBoundingClientRect();
+      const bar = document.querySelector(".onboarding-return-bar").getBoundingClientRect();
+      const backVisible = back.top >= bar.top - 1 && back.bottom <= bar.bottom + 1;
+      return {ok: rect.top >= 0 && rect.bottom <= limit + 1 && input === hit && backVisible, backVisible, x, y,
+        input: [Math.round(rect.top), Math.round(rect.bottom)], limit: Math.round(limit), bar: box(".onboarding-return-bar"), tour: box(".onboarding-tour"), screen: box(".task-screen"), hit: hit?.className || hit?.tagName};
+    });
+    assert.equal(reach.ok, true, `${width}x${height}: composer out of reach ${JSON.stringify(reach)}`);
+    await narrowPage.mouse.click(reach.x, reach.y);
+    assert.equal(await narrowPage.evaluate(() => document.activeElement === document.querySelector("#message-form textarea")), true, `${width}x${height}: tapping the composer did not focus it`);
+    // The tour still closes from its own button.
+    await narrowPage.locator(".onboarding-tour").getByRole("button", {name: "Got it"}).click();
+    await narrowPage.locator(".onboarding-tour").waitFor({state: "detached"});
+    // Step four words the task status as the task list does, in English too.
+    const [status, label] = ({320: ["preparing", "Preparing"], 360: ["blocked", "Blocked"], 667: ["queued", "Queued"]})[width] || ["interrupted", "Interrupted"];
+    firstTask.status = status;
+    await narrowPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+    await narrowPage.locator("dialog.onboarding-dialog[open] .onboarding-summary").getByText(`Read the README · ${label}`).waitFor();
+    firstTask.status = "waiting_user";
+    await narrow.close();
+  }
+  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list with a late guide read, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload (also of a reopened guide), finish missed by a parked tab with a slow or failed first read, palette open during that read, 320x568/360x640/667x375/761x375 composer reachable, failed-load Retry and one-column tour on short screens, shared status words)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

@@ -3227,7 +3227,7 @@ func (s *Service) continueFinishedChannelTask(ctx context.Context, instance doma
 	// Deriving the ID from the finished Task and the inbound receipt keeps a
 	// redelivery idempotent without ever reusing an older continuation that has
 	// already finished (the conversation keeps pointing at its original host).
-	continuationID := stableID("task", "channel-continuation", finished.ID, receiptID)
+	continuationID := store.ChannelContinuationTaskID(finished.ID, receiptID)
 	task, err := s.store.Task(ctx, continuationID)
 	created := errors.Is(err, sql.ErrNoRows)
 	if created {
@@ -3444,7 +3444,7 @@ func (s *Service) executeCreateTaskAction(ctx context.Context, action domain.Cha
 	if err != nil {
 		return fmt.Errorf("task runtime is unavailable: %w", err)
 	}
-	taskID := stableID("task", action.ID)
+	taskID := store.ChannelCreateTaskID(action.ID)
 	task, err := s.store.Task(ctx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		task, err = s.application.CreateTask(ctx, app.CreateTaskInput{
