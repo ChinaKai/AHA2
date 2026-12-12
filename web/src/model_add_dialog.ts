@@ -338,14 +338,14 @@ export function mountModelAddDialog(slot: HTMLElement, context: ModelAddContext)
       }
       modelDialogMessage("model-add-status", label("savingCount", {count: plan.models.length}));
       const useAnthropicEndpoint = plan.models.some(item => item.wire_api === "anthropic_messages"
-        && healthFromModelProbe(session.results.get(item.id), item.wire_api));
+        && healthFromModelProbe(session.results.get(item.id), item.wire_api, item.backend));
       const payload = {provider_id: session.providerID, models: plan.models,
         ...(useAnthropicEndpoint && session.anthropicBaseURL ? {anthropic_base_url: session.anthropicBaseURL} : {})};
       const response = await api.addModels(payload);
       const created = response.models || [];
       const health: Record<string, ModelHealthView> = {};
       for (const model of created) {
-        const inherited = healthFromModelProbe(session.results.get(model.wire_model), model.wire_api || "");
+        const inherited = healthFromModelProbe(session.results.get(model.wire_model), model.wire_api || "", model.backend);
         if (inherited) health[model.id] = inherited;
       }
       context.onCreated(created, health, session.providerID, payload.anthropic_base_url);

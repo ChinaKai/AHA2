@@ -2,14 +2,27 @@ import {modelWireOptions, runtimeWireValue, type ModelWire} from "./backends.js"
 import type {DetectedModel, Model} from "./types.js";
 import type {ModelHealthView} from "./ui_helpers.js";
 
-function protocolHealth(model: DetectedModel | undefined, wire: ModelWire): "ok" | "rate_limited" | undefined {
-  const status = model?.capabilities?.[wire];
+// Claude Code removes a trailing "[1m]" before calling the gateway, while DSH
+// sends the id as given. For a marked id the probe reports the Claude request
+// separately under this key; "anthropic_messages" is the id as given.
+const CLAUDE_ANTHROPIC_MESSAGES = "claude_anthropic_messages";
+
+function probeStatus(model: DetectedModel | undefined, wire: ModelWire, backend: string): string | undefined {
+  const capabilities = model?.capabilities;
+  if (backend === "claude" && wire === "anthropic_messages" && capabilities?.[CLAUDE_ANTHROPIC_MESSAGES]) {
+    return capabilities[CLAUDE_ANTHROPIC_MESSAGES];
+  }
+  return capabilities?.[wire];
+}
+
+function protocolHealth(model: DetectedModel | undefined, wire: ModelWire, backend: string): "ok" | "rate_limited" | undefined {
+  const status = probeStatus(model, wire, backend);
   if (status === "supported") return "ok";
   if (status === "rate_limited") return "rate_limited";
 }
 
-export function healthFromModelProbe(model: DetectedModel | undefined, wire: string): ModelHealthView | undefined {
-  const status = protocolHealth(model, runtimeWireValue(wire));
+export function healthFromModelProbe(model: DetectedModel | undefined, wire: string, backend: string): ModelHealthView | undefined {
+  const status = protocolHealth(model, runtimeWireValue(wire), backend);
   return status ? {status, source: "protocol_probe"} : undefined;
 }
 
@@ -32,7 +45,7 @@ export function preferredModelWire(backend: string, models: Array<DetectedModel 
   for (const {value} of options) {
     let score = 0;
     for (const model of models) {
-      const health = protocolHealth(model, value);
+      const health = protocolHealth(model, value, backend);
       if (health) score += models.length + 1 + Number(health === "ok");
     }
     if (score > bestScore) {
@@ -63,7 +76,7 @@ export function planModelAdd(
         duplicates++;
         continue;
       }
-      if (!protocolHealth(probed, wire)) {
+      if (!protocolHealth(probed, wire, backend)) {
         unverified++;
         if (!allowUnverified) continue;
       }

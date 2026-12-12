@@ -107,10 +107,10 @@ func TestCheckModelHealthKeepsUnmarkedModelID(t *testing.T) {
 	}
 }
 
-// Responses and Chat Completions probe the id exactly as given.
-func TestProbeWireAPIKeepsMarkerForOpenAIProtocols(t *testing.T) {
+// Every protocol probe sends the id exactly as given, as DSH and Codex do.
+func TestProbeWireAPISendsIDAsGiven(t *testing.T) {
 	t.Parallel()
-	for _, wireAPI := range []string{"responses", "chat_completions"} {
+	for _, wireAPI := range []string{"responses", "chat_completions", "anthropic_messages"} {
 		client, seen := recordingModelClient()
 		status, _, detail := probeWireAPI(context.Background(), client, "https://gateway.example/v1", "secret-key", "bearer", "glm-5.4[1m] [1M]", wireAPI)
 		if status != "supported" {
@@ -156,92 +156,101 @@ func selectiveModelClient(missingStatus int, served ...string) (*http.Client, fu
 	}
 }
 
-// An upstream that really serves an id ending in "[1m]" (a DSH gateway, say)
-// is probed with that id and found supported, without a stripped retry. The
-// DSH health check sends the same id and agrees.
-func TestProbeWireAPIProbesRealMarkedIDAsGiven(t *testing.T) {
-	t.Parallel()
-	client, sent := selectiveModelClient(http.StatusNotFound, "vendor-real-id[1m]")
-	status, _, detail := probeWireAPI(context.Background(), client, "https://gateway.example", "secret-key", "x-api-key", "vendor-real-id[1m]", "anthropic_messages")
-	if status != "supported" {
-		t.Fatalf("status=%q detail=%q, want supported", status, detail)
-	}
-	for _, model := range sent() {
-		if model != "vendor-real-id[1m]" {
-			t.Fatalf("sent %v, want only the id as given", sent())
+// probeBoth runs the provider probe and both health checks against fresh
+// clients serving only the given ids, so their verdicts can be compared.
+func probeBoth(t *testing.T, missing int, modelID string, served ...string) (caps map[string]string, errs map[string]string, sent []string, claude, dsh ModelHealth) {
+	t.Helper()
+	client, sentModels := selectiveModelClient(missing, served...)
+	caps, _, errs = ProbeModelCapabilitiesForProviderContext(context.Background(), "https://gateway.example", "",
+		"secret-key", "x-api-key", modelID, 5*time.Second, client)
+	sent = sentModels()
+	for _, backend := range []string{"claude", "dsh"} {
+		client, _ := selectiveModelClient(missing, served...)
+		health := CheckModelHealth(context.Background(), client, "https://gateway.example", "",
+			"secret-key", "x-api-key", backend, modelID, "anthropic_messages", 5*time.Second)
+		if backend == "claude" {
+			claude = health
+		} else {
+			dsh = health
 		}
 	}
-	client, _ = selectiveModelClient(http.StatusNotFound, "vendor-real-id[1m]")
-	health := CheckModelHealth(context.Background(), client, "https://gateway.example", "",
-		"secret-key", "x-api-key", "dsh", "vendor-real-id[1m]", "anthropic_messages", 5*time.Second)
-	if health.Status != ModelHealthOK {
-		t.Fatalf("dsh health status=%q detail=%q, want ok like the probe", health.Status, health.Detail)
-	}
+	return caps, errs, sent, claude, dsh
 }
 
-// An older stored Claude model whose name carries a hand-typed marker is not
-// served under that name. When the gateway refuses it (400 or 404), the probe
-// retries the bare id once and finds it supported, as the Claude health check,
-// which always sends the bare id, does.
-func TestProbeWireAPIFallsBackToBareIDForHandTypedMarker(t *testing.T) {
+func supportedStatus(status string) bool { return status == "supported" || status == "rate_limited" }
+
+// The upstream really serves "vendor-model[1m]" and not "vendor-model". DSH
+// sends the id as given and works; Claude Code strips the marker and does not.
+// The probe must say so per backend, matching both health checks.
+func TestProbeSplitsClaudeAndDSHWhenOnlyMarkedIDIsServed(t *testing.T) {
 	t.Parallel()
 	for _, missing := range []int{http.StatusBadRequest, http.StatusNotFound} {
-		client, sent := selectiveModelClient(missing, "glm-5.4")
-		status, _, detail := probeWireAPI(context.Background(), client, "https://gateway.example", "secret-key", "x-api-key", "glm-5.4[1m] [1M]", "anthropic_messages")
-		if status != "supported" {
-			t.Fatalf("missing=%d: status=%q detail=%q, want supported via the bare id", missing, status, detail)
+		caps, _, _, claude, dsh := probeBoth(t, missing, "vendor-model[1m]", "vendor-model[1m]")
+		if caps["anthropic_messages"] != "supported" || supportedStatus(caps[ClaudeAnthropicMessagesCapability]) {
+			t.Fatalf("missing=%d: capabilities = %v, want DSH supported and Claude not", missing, caps)
 		}
-		models := sent()
-		if models[0] != "glm-5.4[1m] [1M]" || models[len(models)-1] != "glm-5.4" {
-			t.Fatalf("missing=%d: sent %v, want the id as given first and the bare id last", missing, models)
-		}
-		client, _ = selectiveModelClient(missing, "glm-5.4")
-		health := CheckModelHealth(context.Background(), client, "https://gateway.example", "",
-			"secret-key", "x-api-key", "claude", "glm-5.4[1m] [1M]", "anthropic_messages", 5*time.Second)
-		if health.Status != ModelHealthOK {
-			t.Fatalf("missing=%d: claude health status=%q detail=%q, want ok like the probe", missing, health.Status, health.Detail)
+		if dsh.Status != ModelHealthOK || claude.Status == ModelHealthOK {
+			t.Fatalf("missing=%d: health dsh=%q claude=%q, want them to match the probe", missing, dsh.Status, claude.Status)
 		}
 	}
 }
 
-// A refusal that is not about the id (auth, rate limit) is final: retrying the
-// bare id would only add a request.
-func TestProbeWireAPIDoesNotRetryOnAuthFailure(t *testing.T) {
+// The upstream serves only "vendor-model"; the stored id carries a hand-typed
+// marker. Claude Code strips it and works; DSH sends it as given and does not.
+func TestProbeSplitsClaudeAndDSHWhenOnlyBareIDIsServed(t *testing.T) {
 	t.Parallel()
-	client, sent := selectiveModelClient(http.StatusUnauthorized)
-	status, _, _ := probeWireAPI(context.Background(), client, "https://gateway.example", "secret-key", "x-api-key", "glm-5.4[1m]", "anthropic_messages")
-	if status != "unauthorized" {
-		t.Fatalf("status=%q, want unauthorized", status)
-	}
-	for _, model := range sent() {
-		if model != "glm-5.4[1m]" {
-			t.Fatalf("sent %v, want no bare-id retry", sent())
+	for _, missing := range []int{http.StatusBadRequest, http.StatusNotFound} {
+		caps, _, sent, claude, dsh := probeBoth(t, missing, "vendor-model[1m] [1M]", "vendor-model")
+		if supportedStatus(caps["anthropic_messages"]) || caps[ClaudeAnthropicMessagesCapability] != "supported" {
+			t.Fatalf("missing=%d: capabilities = %v, want Claude supported and DSH not", missing, caps)
+		}
+		if claude.Status != ModelHealthOK || dsh.Status == ModelHealthOK {
+			t.Fatalf("missing=%d: health claude=%q dsh=%q, want them to match the probe", missing, claude.Status, dsh.Status)
+		}
+		var bare, marked bool
+		for _, model := range sent {
+			bare = bare || model == "vendor-model"
+			marked = marked || model == "vendor-model[1m] [1M]"
+		}
+		if !bare || !marked {
+			t.Fatalf("missing=%d: sent %v, want both the given and the bare id", missing, sent)
 		}
 	}
 }
 
-// On the Claude protocol a marker-only id is rejected before any request.
-func TestProbeWireAPIRejectsMarkerOnlyClaudeModel(t *testing.T) {
+// A clean id is probed exactly as before: no Claude-specific key and no
+// request beyond the three protocols.
+func TestProbeCleanIDHasNoClaudeSpecificProbe(t *testing.T) {
 	t.Parallel()
 	client, seen := recordingModelClient()
-	status, _, detail := probeWireAPI(context.Background(), client, "https://gateway.example/v1", "secret-key", "bearer", "[1M]", "anthropic_messages")
-	if status != "rejected" || !strings.Contains(detail, "[1m]") {
-		t.Fatalf("status=%q detail=%q, want a rejection naming the marker", status, detail)
+	caps, _, _ := ProbeModelCapabilitiesForProviderContext(context.Background(), "https://gateway.example", "",
+		"secret-key", "x-api-key", "glm-5.4", 5*time.Second, client)
+	if _, ok := caps[ClaudeAnthropicMessagesCapability]; ok || caps["anthropic_messages"] != "supported" {
+		t.Fatalf("capabilities = %v, want no Claude-specific key", caps)
 	}
-	if sent := seen(); len(sent) != 0 {
-		t.Fatalf("requests were sent: %v", sent)
+	requests := 0
+	for _, models := range seen() {
+		requests += len(models)
 	}
-	// Through the public capability probe, the other protocols still run.
-	client, seen = recordingModelClient()
-	caps, _, errs := ProbeModelCapabilitiesForProviderContext(context.Background(), "https://gateway.example/v1", "",
-		"secret-key", "bearer", "[1M]", 5*time.Second, client)
-	if caps["anthropic_messages"] != "rejected" || !strings.Contains(errs["anthropic_messages"], "[1m]") {
-		t.Fatalf("capabilities = %v errors = %v", caps, errs)
+	if requests != 3 {
+		t.Fatalf("sent %d requests (%v), want one per protocol", requests, seen())
+	}
+}
+
+// An id that is only markers leaves Claude nothing to send: its key is
+// rejected without a request, while the as-given probe runs for DSH.
+func TestProbeRejectsMarkerOnlyIDForClaude(t *testing.T) {
+	t.Parallel()
+	client, seen := recordingModelClient()
+	caps, _, errs := ProbeModelCapabilitiesForProviderContext(context.Background(), "https://gateway.example", "",
+		"secret-key", "x-api-key", "[1M]", 5*time.Second, client)
+	if caps[ClaudeAnthropicMessagesCapability] != "rejected" || !strings.Contains(errs[ClaudeAnthropicMessagesCapability], "[1m]") {
+		t.Fatalf("capabilities = %v errors = %v, want Claude rejected naming the marker", caps, errs)
 	}
 	for path, models := range seen() {
 		for _, model := range models {
-			if model == "" {
-				t.Fatalf("%s sent an empty model", path)
+			if model != "[1M]" {
+				t.Fatalf("%s sent %q, want only the id as given", path, model)
 			}
 		}
 	}
