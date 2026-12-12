@@ -385,6 +385,13 @@ type Service struct {
 	// and act on them atomically, such as starting the read-only setup Task.
 	taskRuntimeLocks sync.Map
 
+	// onboardingPetMu runs one setup-guide pet activation at a time, so a
+	// failed activation's identity rollback cannot undo an overlapping one
+	// that succeeded. onboardingPetSeededHook is a test seam that runs after
+	// the identity is seeded and before the settings are saved.
+	onboardingPetMu         sync.Mutex
+	onboardingPetSeededHook func()
+
 	// scheduleSnapshotHook is a test seam that runs after scheduleAgent has read
 	// the pending inbox snapshot and before it claims it. Production leaves it nil.
 	scheduleSnapshotHook func()

@@ -475,13 +475,125 @@ func TestOnboardingTaskStartLocksPermissionsUntilFirstTurn(t *testing.T) {
 		t.Fatalf("the edit should apply after the start: %v", err)
 	}
 	assertOnboardingFirstTurn(t, db, draft.ID, "R")
-	// The widened Task is no longer the read-only setup Task: a retry refuses
-	// it and starts nothing.
-	if _, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R"}); !errors.Is(err, ErrOnboardingPermissions) {
-		t.Fatalf("a widened task must be refused, got %v", err)
+	// The first Turn is read-only; widening afterwards is the owner's choice.
+	// A retry returns the Task and starts nothing.
+	if _, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R"}); err != nil {
+		t.Fatalf("a retry after the first Turn must succeed, got %v", err)
 	}
 	if count, err := db.TaskTurnCount(ctx, draft.ID); err != nil || count != 1 {
-		t.Fatalf("turn count after refused retry = %d %v", count, err)
+		t.Fatalf("turn count after retry = %d %v", count, err)
+	}
+}
+
+// After the read-only first Turn the owner may run ordinary Turns with wider
+// permissions. Retrying the setup Task checks only the first Turn and leaves
+// the later ones alone, whether they are still running or done, and whatever
+// the Agent is configured with now.
+func TestOnboardingRetryIgnoresLaterOwnerTurns(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
+	model := addOnboardingProviderModel(t, db, "dsh")
+	root := t.TempDir()
+	workspace, err := service.CreateOnboardingWorkspace(ctx, "Existing", &root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "Summarize README.md"}
+	task, err := service.CreateOnboardingTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(turnID string) domain.Turn {
+		t.Helper()
+		turn, err := db.Turn(ctx, turnID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := map[domain.TurnStatus]domain.TurnStatus{domain.TurnQueued: domain.TurnPreparing, domain.TurnPreparing: domain.TurnStarting, domain.TurnStarting: domain.TurnRunning}
+		for turn.Status != domain.TurnRunning {
+			from := turn.Status
+			turn.Status, turn.StartedAt = next[from], time.Now().UTC()
+			if err := db.UpdateTurn(ctx, turn, from); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return turn
+	}
+	finish := func(turnID string) {
+		t.Helper()
+		turn := run(turnID)
+		from, now := turn.Status, time.Now().UTC()
+		session := domain.BackendSession{
+			ID: "session-" + turn.ID, TaskID: task.ID, AgentID: "main", WorkspaceID: task.WorkspaceID,
+			Backend: model.Backend, ModelID: model.ID, EnvGroupRevision: 1,
+			Status: "active", CreatedAt: now, LastUsedAt: now,
+		}
+		turn.Status, turn.FinishedAt, turn.BackendSessionID = domain.TurnSucceeded, now, session.ID
+		if err := db.FinishTurn(ctx, turn, from, session, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.MarkInboxBatchProcessed(ctx, turn.InboxBatchID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turns, err := db.ListTurns(ctx, task.ID)
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("first turns = %+v %v", turns, err)
+	}
+	finish(turns[0].ID)
+	if _, err := service.UpdateAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{Filesystem: "workspace-write"}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.SubmitMessage(ctx, task.ID, "Now fix the typo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID == "" || second.ID == turns[0].ID {
+		t.Fatalf("second turn = %+v", second)
+	}
+	retry := func(label string) {
+		t.Helper()
+		before, err := db.Turn(ctx, second.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.CreateOnboardingTask(ctx, input); err != nil {
+			t.Fatalf("%s: retry failed: %v", label, err)
+		}
+		after, err := db.Turn(ctx, second.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Status != before.Status {
+			t.Fatalf("%s: the owner's second turn went from %s to %s", label, before.Status, after.Status)
+		}
+		if count, err := db.TaskTurnCount(ctx, task.ID); err != nil || count != 2 {
+			t.Fatalf("%s: turn count = %d %v", label, count, err)
+		}
+	}
+	if running := run(second.ID); running.Status != domain.TurnRunning {
+		t.Fatalf("second turn status = %s", running.Status)
+	}
+	retry("second turn running, agent widened")
+	finish(second.ID)
+	retry("second turn done, agent widened")
+	if _, err := service.UpdateAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{Filesystem: "read-only"}); err != nil {
+		t.Fatal(err)
+	}
+	retry("second turn done, agent read-only again")
+	messages, err := db.ListMessages(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	for _, message := range messages {
+		if message.Role == "user" && message.Content == "Summarize README.md" {
+			sent++
+		}
+	}
+	if sent != 1 {
+		t.Fatalf("the setup request was queued %d times", sent)
 	}
 }
 
@@ -590,5 +702,46 @@ func TestOnboardingPetIdentityRollbackKeepsNewerEdits(t *testing.T) {
 		if err := service.PetSaveWorkbenchDocument(ctx, "core", "identity.md", template); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Two overlapping activations: A seeds its name and then fails; B succeeds in
+// between. A's rollback must not wipe B's identity, so the flows run one at a
+// time and B seeds its own name after A has rolled back.
+func TestOnboardingPetActivationsDoNotRollBackEachOther(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	model := addOnboardingProviderModel(t, db, "codex")
+	done := make(chan error, 1)
+	var once sync.Once
+	service.onboardingPetSeededHook = func() {
+		once.Do(func() {
+			// A has seeded "Kiki" and is about to fail; B starts now.
+			go func() {
+				_, err := service.ActivateOnboardingPet(context.Background(), OnboardingPetInput{ModelSource: "provider", ModelID: model.ID, Name: "Mochi", Personality: "calm"})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				done <- err
+			case <-time.After(time.Second):
+			}
+		})
+	}
+	if _, err := service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: "provider", ModelID: "missing-model", Name: "Kiki"}); err == nil {
+		t.Fatal("activation A with an unknown model must fail")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("activation B: %v", err)
+	}
+	identity, err := os.ReadFile(filepath.Join(service.petWorkspaceRoot(ctx), petCoreIdentityPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(identity), "Mochi") || !strings.Contains(string(identity), "calm") || strings.Contains(string(identity), "Kiki") {
+		t.Fatalf("identity after overlapping activations: %q", identity)
+	}
+	if name := service.onboardingPetName(ctx); name != "Mochi" {
+		t.Fatalf("pet name = %q", name)
 	}
 }

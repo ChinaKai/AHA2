@@ -174,7 +174,7 @@ func (s *Server) onboardingNetworkCheck(writer http.ResponseWriter, request *htt
 	} else {
 		client, err = proxyconfig.Client(nil, settings)
 	}
-	proxyEnabled := strings.TrimSpace(settings.Mode) != "" && settings.Mode != "off"
+	proxyEnabled := !proxyconfig.Off(settings)
 	if err != nil {
 		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "reachable": false, "proxy_enabled": proxyEnabled, "error": "proxy_invalid"})
 		return

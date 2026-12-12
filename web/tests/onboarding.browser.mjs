@@ -15,7 +15,7 @@ const storedProxy = {mode: "external", http_proxy: "http://127.0.0.1:7890", http
 const mock = {
   dismissedAt: null, scale: "", hostOS: "linux", cli: {claude: false, codex: false, agy: false, dsh: false}, codexLogin: false, codexAccount: false,
   proxy: {...storedProxy}, proxyWrites: [], network: {reachable: true, delays: []}, networkChecks: 0,
-  pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false,
+  pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false, remoteReady: false,
   workspace: false, task: false, taskRequests: [], refreshReads: 0, slowPlainRead: false, plainInFlight: 0,
 };
 const workspace = {id: "workspace_starter_test", project_id: "project_starter", name: "Starter Workspace", root_path: "/aha/data/starter-workspaces/workspace_starter_test", transport: "native", locality: "local"};
@@ -57,7 +57,7 @@ function onboardingView() {
     pet: {enabled: mock.pet.enabled, model_configured: mock.pet.enabled, model_available: mock.pet.enabled, activated: mock.pet.activated, name: mock.pet.name, task_id: mock.pet.enabled ? "task_pet" : undefined, model_label: mock.pet.enabled ? "Codex Work" : undefined},
     workspaces,
     // The remote host has its own DSH; the AHA host does not.
-    workspace_sources: {[remote.id]: ["provider:model-dsh"], [workspace.id]: ready.map(item => item.key)},
+    workspace_sources: {[remote.id]: mock.remoteReady ? ["provider:model-dsh"] : [], [workspace.id]: ready.map(item => item.key)},
     workspace_git: {[remote.id]: true, [workspace.id]: mock.starterGit},
     starter_git: mock.starterGit,
     task_id: mock.task ? task.id : undefined, task_workspace_id: mock.task ? workspace.id : undefined, task_status: mock.task ? "active" : undefined,
@@ -213,6 +213,13 @@ try {
   await dialog.getByText(/Nothing is ready yet/).waitFor();
   assert.equal(await dialog.locator("#onboarding-next").isDisabled(), true);
   assert.doesNotMatch(await dialog.innerText(), /\p{Script=Han}/u);
+  // Only the SSH box has a CLI (DSH there): the guide may still continue.
+  mock.remoteReady = true;
+  await dialog.locator("#onboarding-recheck").click();
+  await dialog.locator("#onboarding-remote-ready").getByText(/a WSL\/SSH workspace can run a CLI/).waitFor();
+  assert.equal(await dialog.locator("#onboarding-next").isEnabled(), true, "a remote-only source unlocks Next");
+  assert.equal(await dialog.locator('[data-onboarding-step="2"]').isEnabled(), true);
+  assert.equal(await dialog.getByText(/Nothing is ready yet/).count(), 0);
 
   // 2. The network check runs on its own. With the proxy on, the proxy area
   // is open and says a domestic provider needs no proxy.
@@ -291,6 +298,22 @@ try {
     agy: ["curl -fsSL https://antigravity.google/cli/install.sh | bash"],
     dsh: ["npm install -g @deepseek-ai/dsh"],
   };
+  // A refused clipboard must not claim "Copied", and clears an earlier one.
+  const codexInstall = dialog.locator('.onboarding-backend[data-backend="codex"]');
+  await codexInstall.locator("summary").click();
+  await codexInstall.locator('[data-onboarding-copy="codex"]').click();
+  await codexInstall.locator('[data-onboarding-copy="codex"]').getByText("Copied").waitFor();
+  await page.evaluate(() => navigator.clipboard.writeText("untouched"));
+  // The refusal arrives late (a permission prompt): no "Copied" meanwhile.
+  await page.evaluate(() => { navigator.clipboard.writeText = () => new Promise((_, reject) => setTimeout(() => reject(new DOMException("denied", "NotAllowedError")), 800)); });
+  await codexInstall.locator('[data-onboarding-copy="codex"]').click();
+  for (const wait of [150, 400, 600]) {
+    await delay(wait);
+    assert.equal(await codexInstall.locator('[data-onboarding-copy="codex"]').textContent(), "Copy", `after ${wait} ms`);
+  }
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "untouched");
+  await page.evaluate(() => { delete navigator.clipboard.writeText; });
+  await codexInstall.locator("summary").click();
   for (const [backend, commands] of Object.entries(expectedInstall)) {
     const row = dialog.locator(`.onboarding-backend[data-backend="${backend}"]`);
     await row.locator("summary").click();
@@ -468,7 +491,7 @@ try {
   assert.ok(box.left <= 1 && box.top <= 1 && box.width >= box.viewportWidth - 1, `phone dialog is not full screen: ${JSON.stringify(box)}`);
   assert.equal(box.overflow, false);
   await phone.close();
-  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, stale read vs Recheck, pet-supported sources, remote workspace sources, agy needs Git, auto-started read-only task, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
+  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, stale read vs Recheck, pet-supported sources, remote workspace sources, agy needs Git, auto-started read-only task, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

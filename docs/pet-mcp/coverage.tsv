@@ -381,7 +381,7 @@ POST /api/v1/mcp-servers/test	httpapi	internal/httpapi/server.go	testMCPServer	o
 POST /api/v1/models	httpapi	internal/httpapi/server.go	createModel	owner_session	v2:ee2e0f2d3a7d	pending	pending	pending	pending	pending
 POST /api/v1/models/batch-delete	httpapi	internal/httpapi/server.go	requestBatchDeleteModels	owner_session	v2:137c152abb5b	pending	pending	pending	pending	pending
 POST /api/v1/models/{id}/health-check	httpapi	internal/httpapi/server.go	checkModelHealth	owner_session	v2:e5a177e8c760	pending	pending	pending	pending	pending
-POST /api/v1/onboarding/network-check	httpapi	internal/httpapi/server.go	onboardingNetworkCheck	owner_session	v2:5b52c2f73230	pending	pending	pending	pending	pending
+POST /api/v1/onboarding/network-check	httpapi	internal/httpapi/server.go	onboardingNetworkCheck	owner_session	v2:28c2c5ade84e	pending	pending	pending	pending	pending
 POST /api/v1/onboarding/pet	httpapi	internal/httpapi/server.go	activateOnboardingPet	owner_session	v2:28b4f2e1d777	pending	pending	pending	pending	pending
 POST /api/v1/onboarding/task	httpapi	internal/httpapi/server.go	createOnboardingTask	owner_session	v2:f410b422acf9	pending	pending	pending	pending	pending
 POST /api/v1/onboarding/workspace	httpapi	internal/httpapi/server.go	createOnboardingWorkspace	owner_session	v2:e28e8db3ad16	pending	pending	pending	pending	pending

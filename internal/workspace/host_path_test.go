@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -228,5 +229,13 @@ func TestLocalRunnerExplicitPathBeatsProcessPath(t *testing.T) {
 	}
 	if got := run(map[string]string{"PATH": explicitDir + ":/usr/bin:/bin"}); got != "explicit" {
 		t.Fatalf("the explicit PATH must win, got %q", got)
+	}
+	// Not on the explicit PATH: no fallback to the process PATH, which has it.
+	result, err := LocalRunner{}.Run(context.Background(), Command{Executable: name, Env: map[string]string{"PATH": t.TempDir() + ":/usr/bin:/bin"}, Timeout: 15 * time.Second}, nil)
+	if !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("a miss on the explicit PATH must fail, got %#v %v", result, err)
+	}
+	if strings.Contains(result.Stdout, "process") {
+		t.Fatalf("ran the process PATH copy: %q", result.Stdout)
 	}
 }

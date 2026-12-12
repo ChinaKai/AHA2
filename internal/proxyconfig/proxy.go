@@ -74,10 +74,20 @@ func ApplyEnvironment(environment map[string]string, settings domain.ProxySettin
 	}
 }
 
+// Off reports whether settings connect directly (mode off or omitted).
+func Off(settings domain.ProxySettings) bool {
+	mode := strings.TrimSpace(settings.Mode)
+	return mode == "" || mode == "off"
+}
+
 func Client(base *http.Client, settings domain.ProxySettings) (*http.Client, error) {
-	normalized, err := Normalize(settings)
-	if err != nil {
-		return nil, err
+	normalized := domain.ProxySettings{Mode: "off"}
+	if !Off(settings) {
+		// Only a proxy in use is validated; off ignores stored addresses.
+		var err error
+		if normalized, err = Normalize(settings); err != nil {
+			return nil, err
+		}
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = proxyFunc(normalized)

@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/backend"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/secrets"
 	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -216,4 +219,163 @@ func TestOnboardingAgyNeedsGitAndStarterProvidesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertOnboardingFirstTurn(t, db, task.ID, "R")
+}
+
+// An inherited GIT_DIR / GIT_WORK_TREE (AHA started from a Git hook or a
+// wrapper) must not redirect the starter commit into another repository.
+func TestOnboardingStarterGitIgnoresInheritedGitEnvironment(t *testing.T) {
+	gitPath, err := workspacepkg.LookPathLive("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		command := exec.Command(gitPath, append([]string{"-c", "user.name=T", "-c", "user.email=t@local", "-c", "commit.gpgsign=false"}, args...)...)
+		command.Dir = dir
+		command.Env = append(onboardingEnvWithoutGit(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	outside := t.TempDir()
+	runGit(outside, "init", "--quiet")
+	if err := os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(outside, "add", "keep.txt")
+	runGit(outside, "commit", "--quiet", "-m", "outside")
+	before := runGit(outside, "rev-parse", "HEAD")
+
+	service, db := newOnboardingTestService(t)
+	service.onboardingLookPathFn = func(name string) (string, error) {
+		if name == "git" {
+			return gitPath, nil
+		}
+		return "/opt/cli/" + name, nil
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_DIR", filepath.Join(outside, ".git"))
+	t.Setenv("GIT_WORK_TREE", outside)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(outside, ".git", "index"))
+	starter, err := service.CreateOnboardingWorkspace(context.Background(), "Starter", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !onboardingIsGitRoot(starter.RootPath) {
+		t.Fatal("the starter folder has no .git of its own")
+	}
+	if got := runGit(starter.RootPath, "log", "--format=%s"); got != "AHA2 starter workspace" {
+		t.Fatalf("starter history = %q", got)
+	}
+	if got := runGit(starter.RootPath, "ls-files"); got != "README.md\nnotes/ideas.md" {
+		t.Fatalf("starter files = %q", got)
+	}
+	if after := runGit(outside, "rev-parse", "HEAD"); after != before {
+		t.Fatalf("the outside repository moved from %s to %s", before, after)
+	}
+	if got := runGit(outside, "ls-files"); got != "keep.txt" {
+		t.Fatalf("the outside index changed: %q", got)
+	}
+	if project, err := db.Project(context.Background(), starter.ProjectID); err != nil || project.ProjectType != "git" {
+		t.Fatalf("starter project type: %+v %v", project, err)
+	}
+}
+
+// Agy sources are offered to the pet only while the pet workspace's agy probe
+// lists the model, the same check activation runs (checkPetAgyModel); a failed
+// probe must not make the guide recommend a source the POST then refuses.
+func TestOnboardingAgyPetSupportFollowsPetWorkspaceProbe(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
+	secretStore, err := secrets.Open(filepath.Join(t.TempDir(), "secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secretStore.PutAgyCredential("agy-account/agy-managed/token", agyTurnToken); err != nil {
+		t.Fatal(err)
+	}
+	service.SetAgyAccountManager(agyaccount.New(db, secretStore, nil))
+	now := time.Now().UTC()
+	if err := db.InsertAgyAccount(ctx, domain.AgyAccount{
+		ID: "agy-managed", Label: "Managed agy", Email: "agy@example.test", Status: domain.AgyAccountActive,
+		CredentialRef: "agy-account/agy-managed/token", CredentialConfigured: true, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agySources := func() map[string]OnboardingSource {
+		t.Helper()
+		view, err := service.Onboarding(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if view.RecommendedPet != nil && view.RecommendedPet.Backend == "agy" && !view.RecommendedPet.PetSupported {
+			t.Fatalf("recommended an unsupported pet source: %+v", view.RecommendedPet)
+		}
+		found := map[string]OnboardingSource{}
+		for _, item := range view.Backends {
+			for _, source := range item.Sources {
+				if source.Backend == "agy" {
+					found[source.Key] = source
+				}
+			}
+		}
+		if _, ok := found["agy_account:agy-managed"]; !ok {
+			t.Fatalf("agy sources = %+v", found)
+		}
+		return found
+	}
+	// Marked configured but its credential is gone: activation would refuse
+	// it (agyAccountAvailable), so the guide does not offer it at all.
+	if err := db.InsertAgyAccount(ctx, domain.AgyAccount{
+		ID: "agy-broken", Label: "Broken agy", Email: "broken@example.test", Status: domain.AgyAccountActive,
+		CredentialRef: "agy-account/agy-broken/token", CredentialConfigured: true, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activate := func() error {
+		_, err := service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: domain.ModelSourceAgyNative, WireModel: "default", AgyAccountID: "agy-managed"})
+		return err
+	}
+
+	// The probe failed: the host login is ready for tasks, but neither agy
+	// source is offered to the pet, and activation agrees.
+	failed := onboardingReadyCapabilities()
+	failed["agy"] = map[string]any{"status": "error", "auth_status": "logged_in", "error": "model list timed out"}
+	// Activation re-detects a probe that is not ready; the host still fails.
+	detected := failed
+	service.SetWorkspaceDetector(func(_ context.Context, item domain.Workspace) (domain.Workspace, error) {
+		item.LastDetectedAt, item.Capabilities = time.Now().UTC(), detected
+		return item, nil
+	})
+	onboardingDetectedHost(t, service, failed)
+	sources := agySources()
+	if managed := sources["agy_account:agy-managed"]; !managed.Ready || managed.PetSupported || managed.PetReason != "pet_agy_model_unavailable" {
+		t.Fatalf("managed agy with a failed probe: %+v", managed)
+	}
+	if host := sources["workspace:agy"]; host.PetSupported {
+		t.Fatalf("host agy with a failed probe: %+v", host)
+	}
+	if err := activate(); err == nil {
+		t.Fatal("activation accepted agy although the probe failed")
+	}
+
+	// The probe is ready and lists the model: both are offered and activate.
+	detected = onboardingReadyCapabilities()
+	onboardingDetectedHost(t, service, detected)
+	sources = agySources()
+	if broken := sources["agy_account:agy-broken"]; broken.Ready || broken.PetSupported || broken.Reason != "account_unavailable" {
+		t.Fatalf("agy account without a credential: %+v", broken)
+	}
+	delete(sources, "agy_account:agy-broken")
+	for key, source := range sources {
+		if !source.PetSupported || source.PetReason != "" {
+			t.Fatalf("%s with a ready probe: %+v", key, source)
+		}
+	}
+	if err := activate(); err != nil {
+		t.Fatalf("a pet-supported agy account was refused: %v", err)
+	}
 }

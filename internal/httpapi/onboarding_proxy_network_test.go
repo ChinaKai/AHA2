@@ -18,6 +18,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/outboundproxy"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -207,4 +208,41 @@ func toJSON(t *testing.T, value any) string {
 		t.Fatal(err)
 	}
 	return string(encoded)
+}
+
+// With the proxy off, a stored legacy address with credentials (refused by
+// today's validation) must not block the check: it probes directly.
+func TestOnboardingNetworkCheckOffIgnoresLegacyProxy(t *testing.T) {
+	for _, withController := range []bool{false, true} {
+		f := newOnboardingHTTPFixture(t)
+		if withController {
+			f.server.outboundProxy = outboundproxy.New(f.db, nil)
+		}
+		if _, err := f.db.UpdateProxySettings(context.Background(), domain.ProxySettings{Mode: "off", HTTPProxy: "http://user:secret-pass@10.0.0.2:8443", HTTPSProxy: "http://user:secret-pass@10.0.0.2:8443", ManagedRefreshIntervalMins: 1440}); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		f.server.onboardingNetworkProbe = func(_ context.Context, client *http.Client, target string) error {
+			calls.Add(1)
+			if transport, ok := client.Transport.(*http.Transport); ok && transport.Proxy != nil {
+				probe, _ := http.NewRequest(http.MethodHead, target, nil)
+				if address, _ := transport.Proxy(probe); address != nil {
+					t.Errorf("off probe routed through a proxy (controller=%v)", withController)
+				}
+			}
+			return nil
+		}
+		response := requestJSON(t, f.client, http.MethodPost, f.base+"/network-check", nil, f.csrf)
+		var body map[string]any
+		decodeResponse(t, response, &body)
+		if response.StatusCode != http.StatusOK || body["reachable"] != true || body["proxy_enabled"] != false || body["error"] != nil {
+			t.Fatalf("controller=%v: %d %v", withController, response.StatusCode, body)
+		}
+		if calls.Load() != int32(len(onboardingNetworkTargets)) {
+			t.Fatalf("controller=%v: probe calls = %d", withController, calls.Load())
+		}
+		if strings.Contains(toJSON(t, body), "secret-pass") {
+			t.Fatal("the check echoed the stored credentials")
+		}
+	}
 }

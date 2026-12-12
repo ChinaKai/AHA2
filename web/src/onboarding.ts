@@ -67,6 +67,7 @@ const copy: Record<string, Record<string, string>> = {
     "provider": "Provider",
     "brain": "选用的模型",
     "noReady": "还没有可用组合：至少需要一个已安装的 CLI，加上本机登录、托管账号或 Provider 模型之一。",
+    "remoteReady": "本机还没有就绪的组合，但已有 WSL/SSH 工作区可以运行 CLI。可以继续，在第 3 步选这个工作区。",
     "readyHint": "已就绪，可以继续。",
     "openModels": "登录官方账号 / 添加 Provider",
     "test": "测试连通性（可选）",
@@ -194,6 +195,7 @@ const copy: Record<string, Record<string, string>> = {
     "provider": "Provider",
     "brain": "Model to use",
     "noReady": "Nothing is ready yet: you need one installed CLI plus a host sign-in, a managed account or a provider model.",
+    "remoteReady": "Nothing is ready on this computer yet, but a WSL/SSH workspace can run a CLI. Continue and pick that workspace in step 3.",
     "readyHint": "Ready. You can continue.",
     "openModels": "Sign in an account / add a provider",
     "test": "Test connection (optional)",
@@ -507,16 +509,22 @@ export class OnboardingChecklist {
     return false;
   }
 
+  // A WSL/SSH workspace runs the CLI on its own host, so a source ready
+  // there is enough to continue even when the AHA host has none.
+  private workspaceReady(): boolean {
+    return Object.values(this.view?.workspace_sources || {}).some(keys => keys.length > 0);
+  }
+
   private firstOpenStep(): number {
     const view = this.view!;
-    if (!this.readySources().length) return 0;
+    if (!this.readySources().length && !this.workspaceReady()) return 0;
     if (!view.pet?.activated) return 1;
     if (!view.task_id) return 2;
     return 3;
   }
 
   private stepAllowed(step: number): boolean {
-    return step === 0 || Boolean(this.source(this.sourceKey)) || (step === 3 && Boolean(this.view?.task_id));
+    return step === 0 || Boolean(this.source(this.sourceKey)) || this.workspaceReady() || (step === 3 && Boolean(this.view?.task_id));
   }
 
   private setParked(value: boolean): void {
@@ -615,9 +623,14 @@ export class OnboardingChecklist {
       const [backend, variant] = button.dataset.onboardingCopy.split(":");
       const install = installCommand(backend, this.view?.host_os || "");
       const command = (variant === "alt" ? install?.alternative : install?.command) || "";
-      void navigator.clipboard?.writeText(command).catch(() => {});
-      this.copied = button.dataset.onboardingCopy;
-      this.render();
+      const key = button.dataset.onboardingCopy;
+      // Show "Copied" only once the clipboard took it; a refused or missing
+      // clipboard leaves the button as it was.
+      const copy = navigator.clipboard?.writeText(command) ?? Promise.reject(new Error("no clipboard"));
+      if (this.copied) { this.copied = ""; this.render(); }
+      copy.then(() => { this.copied = key; this.render(); }, () => {
+        if (this.copied === key) { this.copied = ""; this.render(); }
+      });
       return;
     }
     const view = this.view;
@@ -964,7 +977,7 @@ export class OnboardingChecklist {
       <h4>${t("backends")}</h4>
       <ul class="onboarding-backends">${rows}</ul>
       ${selected ? `<div class="onboarding-ready">${this.sourceSelect("onboarding-source", "source", this.sourceKey, t("brain"))}
-          <p class="field-help good">${t("readyHint")}</p></div>` : `<p class="onboarding-empty">${t("noReady")}</p>`}
+          <p class="field-help good">${t("readyHint")}</p></div>` : this.workspaceReady() ? `<p class="field-help good" id="onboarding-remote-ready">${t("remoteReady")}</p>` : `<p class="onboarding-empty">${t("noReady")}</p>`}
       <div class="onboarding-actions">
         <button type="button" id="onboarding-models" data-onboarding-go="models">${t("openModels")}</button>
         ${selected?.kind === "provider" ? `<button type="button" id="onboarding-test" data-onboarding-action="test" aria-disabled="${health === "checking"}">${t("test")}</button>` : ""}

@@ -448,3 +448,25 @@ func TestConcurrentBridgeAndSettingsUpdatesDoNotDeadlock(t *testing.T) {
 		}
 	}
 }
+
+// Turning the proxy off must not leave clients failing on an address kept from
+// before, such as one with credentials that a save would now refuse.
+func TestClientForOffIgnoresStoredLegacyAddress(t *testing.T) {
+	legacy := domain.ProxySettings{Mode: "off", HTTPSProxy: "http://user:secret@10.0.0.2:8443", ManagedRefreshIntervalMins: 1440}
+	controller := New(&memorySettingsStore{settings: legacy}, &memorySecrets{values: map[string]string{}})
+	defer controller.Close()
+	client, err := controller.ClientFor(context.Background(), nil, legacy)
+	if err != nil {
+		t.Fatalf("off with a legacy address: %v", err)
+	}
+	if transport, ok := client.Transport.(*http.Transport); ok && transport.Proxy != nil {
+		request, _ := http.NewRequest(http.MethodHead, "https://api.openai.com/", nil)
+		if proxy, _ := transport.Proxy(request); proxy != nil {
+			t.Fatalf("off routes through %v", proxy)
+		}
+	}
+	legacy.Mode = "external"
+	if _, err := controller.ClientFor(context.Background(), nil, legacy); err == nil {
+		t.Fatal("an external proxy with credentials must still be refused")
+	}
+}

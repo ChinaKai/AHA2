@@ -760,6 +760,11 @@ func (c *Controller) ServiceClient(ctx context.Context, base *http.Client) (*htt
 }
 
 func (c *Controller) ClientFor(ctx context.Context, base *http.Client, settings domain.ProxySettings) (*http.Client, error) {
+	if proxyconfig.Off(settings) {
+		// Off is direct: an address left from before (possibly with
+		// credentials that are no longer accepted) is not validated.
+		return cloneDirectClient(base, nil), nil
+	}
 	normalized, err := proxyconfig.Normalize(settings)
 	if err != nil {
 		return nil, err

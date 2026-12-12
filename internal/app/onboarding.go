@@ -384,6 +384,17 @@ func onboardingWorkspaceLogin(host domain.Workspace, backend string) string {
 
 func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, installed map[string]bool) ([]OnboardingSource, error) {
 	sources := []OnboardingSource{}
+	// The pet runs agy in its own workspace and checks the model against that
+	// workspace's probe (resolvePetRuntimeSelection → checkPetAgyModel). A
+	// fresh install has no pet workspace yet: check the one activation creates.
+	petWorkspace, err := s.store.Workspace(ctx, petWorkspaceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		petWorkspace, err = domain.Workspace{ID: petWorkspaceID, Locality: "local", Transport: "native"}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	petAgy := map[string]error{}
 	add := func(source OnboardingSource, usable bool, reason string) {
 		source.configured = usable
 		source.Ready = usable && installed[source.Backend]
@@ -397,6 +408,17 @@ func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, 
 			// resolvePetRuntimeSelection requires a managed Codex account for
 			// the official source; a host login cannot run the pet.
 			source.PetSupported, source.PetReason = false, "pet_needs_codex_account"
+		}
+		if source.PetSupported && source.ModelSource == domain.ModelSourceAgyNative {
+			wire := emptyAs(source.WireModel, "default")
+			checked, seen := petAgy[wire]
+			if !seen {
+				checked = s.checkPetAgyModelIn(ctx, petWorkspace, wire)
+				petAgy[wire] = checked
+			}
+			if checked != nil {
+				source.PetSupported, source.PetReason = false, "pet_agy_model_unavailable"
+			}
 		}
 		sources = append(sources, source)
 	}
@@ -457,7 +479,7 @@ func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, 
 			ModelSource: domain.ModelSourceAgyNative, AccountMode: domain.AccountModeManaged,
 			AgyAccountID: account.ID, WireModel: "default",
 			Label: emptyAs(strings.TrimSpace(account.Label), account.Email),
-		}, true, "")
+		}, s.agyAccountAvailable(ctx, account.ID) == nil, "account_unavailable")
 	}
 	models, err := s.store.ListModels(ctx)
 	if err != nil {
@@ -786,7 +808,7 @@ func (s *Service) onboardingInitStarterGit(ctx context.Context, root string) boo
 		"-c", "user.name=AHA", "-c", "user.email=aha@local", "-c", "init.defaultBranch=main",
 		"-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.autocrlf=false",
 	}
-	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
+	env := append(onboardingEnvWithoutGit(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
 	for _, args := range [][]string{
 		{"init", "--quiet"},
 		{"add", "--", "README.md", "notes/ideas.md"},
@@ -800,6 +822,22 @@ func (s *Service) onboardingInitStarterGit(ctx context.Context, root string) boo
 		}
 	}
 	return true
+}
+
+// onboardingEnvWithoutGit drops every inherited GIT_* variable. AHA may run
+// inside a Git hook or under a wrapper that sets GIT_DIR, GIT_WORK_TREE,
+// GIT_INDEX_FILE and the like; any of them would send the starter commit to
+// another repository instead of the practice folder.
+func onboardingEnvWithoutGit(environ []string) []string {
+	kept := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(strings.ToUpper(name), "GIT_") {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept
 }
 
 func onboardingIsGitRoot(path string) bool {
@@ -1107,14 +1145,26 @@ func (s *Service) CreateOnboardingTask(ctx context.Context, input OnboardingTask
 // start mode, activates the draft and submits its request as the first Turn.
 // The Task's runtime-config lock is held from the verification until the
 // first Turn has captured its runtime snapshot, so an Agent config edit cannot
-// widen the permissions in between. A retry finds the existing Round and only
-// repairs scheduling, so it never queues the request twice.
+// widen the permissions in between.
+//
+// Only that first Turn is the setup guide's business. Once it exists a retry
+// returns the Task as is: later Turns are ordinary owner work (possibly with
+// wider permissions chosen on purpose), so they are neither checked nor
+// interrupted, and the request is never queued twice.
 func (s *Service) startOnboardingTask(ctx context.Context, taskID string, start bool) (domain.Task, error) {
 	unlock := s.lockTaskRuntime(taskID)
 	defer unlock()
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		return domain.Task{}, err
+	}
+	if first, ok, err := s.onboardingFirstTurn(ctx, task.ID); err != nil {
+		return task, err
+	} else if ok {
+		if !onboardingSnapshotReadOnly(ctx, s, first.RuntimeConfigSnapshotID) {
+			return task, ErrOnboardingPermissions
+		}
+		return task, nil
 	}
 	if err := s.verifyOnboardingTask(ctx, task); err != nil {
 		return domain.Task{}, err
@@ -1138,22 +1188,20 @@ func (s *Service) startOnboardingTask(ctx context.Context, taskID string, start 
 		}
 	} else if err != nil {
 		return task, err
-	} else if count, err := s.store.TaskTurnCount(ctx, task.ID); err == nil && count == 0 {
+	} else {
 		// The request was queued but never scheduled (for example the
 		// process stopped in between): schedule it instead of re-sending.
 		if _, _, err := s.scheduleAgent(ctx, task.ID, "main"); err != nil {
 			return task, fmt.Errorf("onboarding first turn: %w", err)
 		}
 	}
-	turns, err := s.store.ListTurns(ctx, task.ID)
-	if err != nil {
+	// This call created the first Turn: it must have captured the read-only
+	// configuration; stop it otherwise.
+	if first, ok, err := s.onboardingFirstTurn(ctx, task.ID); err != nil {
 		return task, err
-	}
-	for _, turn := range turns {
-		if !onboardingSnapshotReadOnly(ctx, s, turn.RuntimeConfigSnapshotID) {
-			_ = s.InterruptTurn(context.WithoutCancel(ctx), turn.ID)
-			return task, ErrOnboardingPermissions
-		}
+	} else if ok && !onboardingSnapshotReadOnly(ctx, s, first.RuntimeConfigSnapshotID) {
+		_ = s.InterruptTurn(context.WithoutCancel(ctx), first.ID)
+		return task, ErrOnboardingPermissions
 	}
 	if current, err := s.store.Task(ctx, task.ID); err == nil {
 		task = current
@@ -1169,6 +1217,16 @@ func onboardingSnapshotReadOnly(ctx context.Context, s *Service, snapshotID stri
 	var permissions map[string]string
 	return json.Unmarshal([]byte(snapshot.PermissionsJSON), &permissions) == nil &&
 		permissions["filesystem"] == "read-only" && permissions["approval"] == "never"
+}
+
+// onboardingFirstTurn is the Task's earliest Turn, the one the setup guide
+// started.
+func (s *Service) onboardingFirstTurn(ctx context.Context, taskID string) (domain.Turn, bool, error) {
+	turns, err := s.store.ListTurns(ctx, taskID)
+	if err != nil || len(turns) == 0 {
+		return domain.Turn{}, false, err
+	}
+	return turns[0], true, nil
 }
 
 func (s *Service) verifyOnboardingTask(ctx context.Context, task domain.Task) error {
@@ -1206,6 +1264,11 @@ type OnboardingPetInput struct {
 // every stored setting, enables the pet with the chosen model, and lets the
 // existing lazy start send the self-introduction.
 func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPetInput) (OnboardingPet, error) {
+	// Seed, save and roll back as one unit: two overlapping activations
+	// (two tabs, a double submit) would otherwise interleave, and the failing
+	// one's rollback would put the template back over the winner's identity.
+	s.onboardingPetMu.Lock()
+	defer s.onboardingPetMu.Unlock()
 	if _, err := s.ensurePetWorkspace(ctx); err != nil {
 		return OnboardingPet{}, err
 	}
@@ -1248,6 +1311,9 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 	restoreIdentity, err := s.seedOnboardingPetIdentity(ctx, input.Name, input.Personality)
 	if err != nil {
 		return OnboardingPet{}, err
+	}
+	if s.onboardingPetSeededHook != nil {
+		s.onboardingPetSeededHook()
 	}
 	if _, err := s.UpdateOwnerPetSettings(ctx, settings); err != nil {
 		// A rejected model must not leave the name behind: identity.md would

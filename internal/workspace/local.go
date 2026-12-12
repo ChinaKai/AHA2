@@ -32,8 +32,14 @@ func (runner LocalRunner) Run(parent context.Context, command Command, onLine Li
 	command, _ = markCommand(parent, command)
 	env := localEnvironment(os.Environ(), command.Env)
 	if explicitPath(command.Env) {
-		// The caller chose the search path: honour it before the process PATH.
-		command.Executable = resolveExecutableIn(command.Executable, env, false)
+		// The caller chose the search path: look only there. A bare name left
+		// unresolved would make exec fall back to the process PATH, so a miss
+		// is reported instead.
+		resolved := resolveExecutableIn(command.Executable, env, false)
+		if resolved == command.Executable && bareExecutable(resolved) {
+			return Result{}, &exec.Error{Name: resolved, Err: exec.ErrNotFound}
+		}
+		command.Executable = resolved
 	} else {
 		command.Executable = resolveExecutable(command.Executable, env)
 	}
@@ -61,9 +67,14 @@ func resolveExecutable(executable string, env []string) string {
 
 // resolveExecutableIn searches the PATH of env; processFirst keeps the
 // historical order of trying the process PATH before it.
+// bareExecutable reports whether exec would search PATH for executable.
+func bareExecutable(executable string) bool {
+	return executable != "" && !strings.ContainsRune(executable, '/') &&
+		!(runtime.GOOS == "windows" && strings.ContainsRune(executable, '\\'))
+}
+
 func resolveExecutableIn(executable string, env []string, processFirst bool) string {
-	if executable == "" || strings.ContainsRune(executable, '/') ||
-		(runtime.GOOS == "windows" && strings.ContainsRune(executable, '\\')) {
+	if !bareExecutable(executable) {
 		return executable
 	}
 	if processFirst {

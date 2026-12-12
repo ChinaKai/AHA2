@@ -180,3 +180,24 @@ func TestNormalizeUpdateKeepsOnlyUnchangedStoredCredentials(t *testing.T) {
 		t.Fatal("Normalize without a stored value still refuses credentials")
 	}
 }
+
+// Off connects directly without validating an address kept from before, even
+// one with credentials that a save would now refuse; on still refuses it.
+func TestClientOffIgnoresStoredLegacyAddress(t *testing.T) {
+	legacy := domain.ProxySettings{HTTPSProxy: "http://user:secret@10.0.0.2:8443", ManagedRefreshIntervalMins: 1440}
+	for _, mode := range []string{"off", "", " off "} {
+		legacy.Mode = mode
+		client, err := Client(nil, legacy)
+		if err != nil {
+			t.Fatalf("mode %q: %v", mode, err)
+		}
+		request, _ := http.NewRequest(http.MethodHead, "https://api.openai.com/", nil)
+		if proxy, err := client.Transport.(*http.Transport).Proxy(request); err != nil || proxy != nil {
+			t.Fatalf("mode %q routes through %v %v", mode, proxy, err)
+		}
+	}
+	legacy.Mode = "external"
+	if _, err := Client(nil, legacy); err == nil {
+		t.Fatal("an external proxy with credentials must still be refused")
+	}
+}

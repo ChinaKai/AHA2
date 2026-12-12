@@ -345,6 +345,13 @@ func (s *Service) checkPetAgyModel(ctx context.Context, workspaceID, wireModel s
 	if err != nil {
 		return fmt.Errorf("读取宠物 Workspace 的 agy 探测结果失败：%w", err)
 	}
+	return s.checkPetAgyModelIn(ctx, workspace, wireModel)
+}
+
+// checkPetAgyModelIn is checkPetAgyModel for an already loaded workspace, so
+// a read-only caller (the setup guide) can check the pet workspace that
+// activation is about to create.
+func (s *Service) checkPetAgyModelIn(ctx context.Context, workspace domain.Workspace, wireModel string) error {
 	if localNativePetProbeHost(workspace) && workspace.Capabilities["agy"] == nil {
 		// Older versions kept the built-in pet workspace read-only. A probe
 		// from another writable workspace on this host sees the same CLI.
