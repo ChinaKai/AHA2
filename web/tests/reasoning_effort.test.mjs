@@ -334,12 +334,18 @@ test("M2: an account change invalidates every account list before reloading the 
   const body = source.slice(source.indexOf("async function accountsChanged"));
   assert.match(body, /^async function accountsChanged\(\)\s*\{(?:\s*\/\/[^\n]*)*\s*for \(const key of ACCOUNT_RESOURCES\)\s*loadResource\.invalidate\(key\);\s*await loadAll\(\);/);
   // Every account list action checks isCurrent() before it writes state.
-  for (const key of ["models", "accounts", "claude-accounts", "agy-accounts"]) {
+  for (const key of ["models", "accounts", "agy-accounts"]) {
     const start = source.search(new RegExp(`loadResource\\("${key}", force, async \\(?current\\)?\\s*=>`));
     assert.ok(start > 0, `${key} action does not take isCurrent`);
     const action = source.slice(start, source.indexOf("}));", start));
     assert.match(action, /await [\s\S]*current\(\)/, `${key} writes before checking isCurrent`);
   }
+  // Claude has a second reader (the Claude panel's refresh): both use the one
+  // guarded list read, and nothing else writes state.claudeAccounts.
+  const claudeReader = source.slice(source.indexOf("async function loadClaudeAccountList"));
+  assert.match(claudeReader, /^async function loadClaudeAccountList\(current\)\s*\{\s*const accounts = \(await api\.claudeAccounts\(\)\)\.accounts \|\| \[\];\s*if \(current\(\)\) state\.claudeAccounts = accounts;/);
+  assert.equal(source.match(/loadResource\("claude-accounts", (?:force|true), loadClaudeAccountList\)/g)?.length, 2);
+  assert.equal(source.match(/state\.claudeAccounts = /g)?.length, 1);
 });
 
 test("M3: only the newest pet settings open may mount and render", async () => {

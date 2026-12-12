@@ -10,6 +10,9 @@
 // 3. A refresh whose reload is still running when the owner opens Tasks does
 //    not leave Tasks on the old account list; Create Task omits fast_mode for
 //    a model without Fast.
+// 4. Switching the model while the main Agent's Task PATCH runs does not
+//    change the Fast field of the Agent PATCH that follows.
+// 5. A Claude list read invalidated by a Codex refresh never writes its answer.
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
@@ -43,6 +46,10 @@ window.__accountVersion = 1;
 window.__badPosts = 0;
 window.__creates = [];
 window.__holdProjects = false;
+window.__claudeReads = 0;
+window.__claudeHolds = [];
+window.__holdClaude = false;
+window.__holdTaskPatch = false;
 window.confirm = () => true;
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASK = ${JSON.stringify(TASK)};
@@ -100,7 +107,19 @@ window.fetch = async (input, init = {}) => {
     window.__accountVersion++;
     return json({account: account()});
   }
-  if (path === "/api/v1/claude-accounts") return json({accounts: []});
+  if (path === "/api/v1/claude-accounts") {
+    // Each read answers with its own number, so a late old answer is visible.
+    const n = ++window.__claudeReads;
+    if (window.__holdClaude) await new Promise(resolve => window.__claudeHolds.push(resolve));
+    return json({accounts: [{id: "claude-1", label: "Claude read " + n, email: "c@example.test", status: "ready", credential_configured: true}]});
+  }
+  if (path === "/api/v1/claude-accounts/claude-1/refresh" && method === "POST") {
+    return json({account: {id: "claude-1", label: "Claude", status: "ready", credential_configured: true}});
+  }
+  if (path === "/api/v1/tasks/" + TASK.id && method === "PATCH") {
+    if (window.__holdTaskPatch) await new Promise(resolve => { window.__releaseTaskPatch = resolve; });
+    return json({task: TASK});
+  }
   if (path === "/api/v1/agy-accounts") return json({accounts: [], local_login: null});
   if (path.includes("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   if (path === "/api/v1/tasks/" + TASK.id && method === "GET") return json({task: {...TASK}, turns: [], agents: [{...AGENT}], latest_round: null, hardware: [], memory: {}});
@@ -294,7 +313,62 @@ try {
   assert.equal(created.wire_model, "gpt-6.2-sol");
   assert.ok(!("fast_mode" in created), `Create Task sent fast_mode for a model without Fast: ${JSON.stringify(created)}`);
 
+  // 4. M6: the main Agent save PATCHes the Task first. Switching the model
+  // while that PATCH runs must not change the Fast field of the Agent PATCH:
+  // it is read with the rest of the form when the owner pressed Save.
+  // Start from a fresh page: the stub's Create Task answer leaves the task
+  // dialog in an odd state, and steps 4 and 5 do not depend on steps 1-3.
+  await page.reload({waitUntil: "networkidle"});
+  await page.waitForSelector(".task-card", {timeout: 15000});
+  await page.locator(`.task-card[data-task="${TASK.id}"]`).click();
+  await page.waitForSelector('[data-agent-config="main"]', {timeout: 10000});
+  await page.locator('[data-agent-config="main"]').click();
+  await page.waitForSelector("#agent-config-dialog[open]", {timeout: 5000});
+  await wire.selectOption("gpt-6.2-sol");
+  assert.equal(await fastInput.isDisabled(), true);
+  const patchesBefore = await page.evaluate(() => window.__patches.length);
+  await page.evaluate(() => { window.__holdTaskPatch = true; });
+  await page.locator("#agent-config-form button.primary").click();
+  await page.waitForFunction(() => typeof window.__releaseTaskPatch === "function", null, {timeout: 5000});
+  await wire.selectOption("gpt-6.3-astra");
+  assert.equal(await fastInput.isDisabled(), false);
+  assert.equal(await fastInput.isChecked(), true);
+  await page.evaluate(() => { window.__holdTaskPatch = false; window.__releaseTaskPatch(); });
+  await page.waitForFunction(before => window.__patches.length === before + 1, patchesBefore, {timeout: 5000});
+  const racedPatch = await page.evaluate(() => window.__patches.at(-1));
+  assert.equal(racedPatch.wire_model, "gpt-6.2-sol", "the Agent PATCH should carry the model chosen at Save");
+  assert.ok(!("fast_mode" in racedPatch), `a model switch during the Task PATCH leaked Fast into the Agent PATCH: ${JSON.stringify(racedPatch)}`);
+  await page.waitForFunction(() => !document.querySelector("#agent-config-dialog")?.open, null, {timeout: 5000});
+
+  // 5. M2: a Claude list read started by the Claude panel's refresh is
+  // invalidated by a Codex refresh; its late answer must not land.
+  await page.locator('[data-view="models"]').first().click();
+  await page.waitForSelector('#claude-accounts [data-claude="refresh"]', {timeout: 10000});
+  const shownClaude = async () => (await page.locator("#claude-accounts [data-claude-id]").first().textContent()) || "";
+  assert.match(await shownClaude(), /Claude read \d+/, "the Claude account row did not render");
+  await page.evaluate(() => { window.__holdClaude = true; });
+  const heldRead = await page.evaluate(() => window.__claudeReads + 1);
+  await page.locator('#claude-accounts [data-claude="refresh"]').click();
+  await page.waitForFunction(() => window.__claudeHolds.length === 1, null, {timeout: 5000});
+  await page.locator('[data-refresh-codex-account="codex-1"]').click();
+  await page.waitForFunction(() => typeof window.__releaseRefresh === "function", null, {timeout: 5000});
+  await page.evaluate(() => window.__releaseRefresh());
+  // accountsChanged() invalidates the held read and queues a fresh one.
+  await page.waitForFunction(() => window.__claudeReads > window.__claudeHolds.length && window.__claudeHolds.length >= 1, null, {timeout: 5000});
+  await page.waitForTimeout(200);
+  await page.evaluate(() => window.__claudeHolds.shift()());
+  await page.waitForFunction(() => window.__claudeHolds.length >= 1, null, {timeout: 5000});
+  await page.waitForTimeout(300);
+  const midLabel = await shownClaude();
+  assert.ok(!midLabel.includes(`Claude read ${heldRead}`), `the invalidated Claude read wrote its answer: ${midLabel}`);
+  await page.evaluate(() => { window.__holdClaude = false; while (window.__claudeHolds.length) window.__claudeHolds.shift()(); });
+  await page.waitForFunction(held => {
+    const text = document.querySelector("#claude-accounts [data-claude-id]")?.textContent || "";
+    return Number(text.match(/Claude read (\d+)/)?.[1] || 0) > held;
+  }, heldRead, {timeout: 5000}).catch(async () => { throw new Error(`the fresh Claude read never showed: ${await shownClaude()}`); });
+
   assert.deepEqual(errors, [], "the page threw while being driven");
+
   console.log("Verified model-driven reasoning tiers, Fast per model, and account refresh reaching Create Task in Chromium");
 } finally {
   await browser?.close();

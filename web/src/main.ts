@@ -2892,6 +2892,13 @@ async function loadAll(): Promise<void> {
 // Account lists (and the model catalogs they carry) every runtime picker reads.
 const ACCOUNT_RESOURCES: ResourceKey[] = ["models", "accounts", "claude-accounts", "agy-accounts"];
 
+// The one Claude account list read: the view load and the Claude panel's
+// refresh share it, so neither writes a response invalidated meanwhile.
+async function loadClaudeAccountList(current: () => boolean): Promise<void> {
+  const accounts = (await api.claudeAccounts()).accounts || [];
+  if (current()) state.claudeAccounts = accounts;
+}
+
 // An account was refreshed, added, switched or removed. loadAll only reloads
 // the current view, and the owner may have left the Models page while the
 // refresh ran, so every account list is marked stale for the next view that
@@ -3119,10 +3126,7 @@ async function ensureViewData(view: View, force = false): Promise<void> {
       if (current()) state.codexAccounts = accounts;
     }));
   }
-  if (view === "models" || view === "tasks") jobs.push(loadResource("claude-accounts", force, async current => {
-    const accounts = (await api.claudeAccounts()).accounts || [];
-    if (current()) state.claudeAccounts = accounts;
-  }));
+  if (view === "models" || view === "tasks") jobs.push(loadResource("claude-accounts", force, loadClaudeAccountList));
   if (view === "models" || view === "tasks" || view === "channels") jobs.push(loadResource("agy-accounts", force, async current => {
     const result = await loadAgyAccounts();
     if (!current()) return;
@@ -8091,9 +8095,7 @@ function bindCommon(): void {
     void prepareModelAddDialog();
     const claudePanel = claudeAccountsPage.loaded();
     if (claudePanel) claudePanel.bindClaudeAccounts(async () => {
-      await loadResource("claude-accounts", true, async () => {
-        state.claudeAccounts = (await api.claudeAccounts()).accounts || [];
-      });
+      await loadResource("claude-accounts", true, loadClaudeAccountList);
       window.dispatchEvent(new CustomEvent("aha:accounts-changed"));
       render();
     });
@@ -8688,6 +8690,9 @@ function bindCommon(): void {
     const backend = String(form.get("backend") || "");
     const modelSource = String(form.get("model_source") || "env");
     const account = inheritMain ? {} : runtimeAccountPayload(modelSource, form.get("account_choice"));
+    // Read the live switch with the rest of the form, before the first await:
+    // the owner can change the model while the Task PATCH runs.
+    const fast = fastModePayload("agent-config");
     if (!inheritMain) {
       const modelID = modelSource === "env" ? String(form.get("model_id") || "") : String(form.get("wire_model") || "");
       const errors = validateAgentConfigInput({
@@ -8731,7 +8736,7 @@ function bindCommon(): void {
       filesystem: String(form.get("filesystem") || ""),
       approval: String(form.get("approval") || ""),
       proxy_enabled: proxyEnabledFrom(form.get("proxy_enabled")),
-      ...fastModePayload("agent-config"),
+      ...fast,
     });
     await refreshTaskRuntime(state.selectedTask.task.id);
     agentConfigBaseline = "";
