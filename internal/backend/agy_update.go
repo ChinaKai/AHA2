@@ -91,15 +91,17 @@ func (turn *agyTurn) handleUpdate(ctx context.Context, message agyWireMessage) e
 				return nil
 			}
 		}
-		toolName := ""
-		if tool := turn.tools[update.ID]; tool != nil {
+		toolName := turn.redact(update.Name)
+		if tool := turn.tools[update.ID]; tool != nil && tool.name != "" {
 			toolName = tool.name
 		}
 		turn.activity.observe(Event{Type: eventType, Data: map[string]any{"item_id": update.ID, "tool_name": toolName}})
 		// Tool contents, titles and arguments may echo secrets or file data.
 		// Only forward the identifier, name and status from a tool update.
+		// A later update may omit the name; reuse the redacted name already
+		// recorded for this toolCallId so the Round card keeps it.
 		turn.sendEvent(eventType, map[string]any{
-			"item_id": turn.redact(update.ID), "tool_name": turn.redact(update.Name),
+			"item_id": turn.redact(update.ID), "tool_name": toolName,
 			"status": turn.redact(update.Status),
 		})
 	}

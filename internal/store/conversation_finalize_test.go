@@ -168,7 +168,7 @@ func TestBackendStreamUpsertIsRaceSafe(t *testing.T) {
 // task-1098: the live conversation only fetches rows after its newest
 // sequence, so a newer stream text must arrive as a newer row, and the
 // durable-update cleanup removes the placeholder.
-func TestBackendStreamItemMovesToANewSequenceAndCanBeDeleted(t *testing.T) {
+func TestBackendStreamItemMovesToANewSequenceAndIsReplacedAtomically(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
@@ -199,13 +199,30 @@ func TestBackendStreamItemMovesToANewSequenceAndCanBeDeleted(t *testing.T) {
 	if len(page.Items) != 1 || page.Items[0].Summary != "draft more" || page.Items[0].RouteKind != "backend_stream" {
 		t.Fatalf("rows after the first placeholder = %#v", page.Items)
 	}
-	if _, err := database.AddConversationItem(ctx, domain.ConversationItem{
+	durable := domain.ConversationItem{
 		ID: domain.NewID("conversation"), TaskID: task.ID, TurnID: turnID, AgentID: "main", RouteKind: "agent_progress",
 		Category: "update", Kind: "agent_message_update", Summary: "draft more", CreatedAt: time.Now().UTC(),
-	}); err != nil {
+	}
+	// task-1098 review M2: a failed durable insert rolls back the placeholder
+	// removal, so the text stays visible in one copy instead of none.
+	if _, err := database.db.ExecContext(ctx, `CREATE TRIGGER fail_progress_insert BEFORE INSERT ON conversation_items
+		WHEN NEW.route_kind='agent_progress' BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.DeleteBackendStreamItems(ctx, task.ID, turnID); err != nil {
+	if _, err := database.ReplaceBackendStreamItem(ctx, durable); err == nil {
+		t.Fatal("injected insert failure was not reported")
+	}
+	page, err = database.ConversationPageForAgent(ctx, task.ID, "main", 0, 0, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].RouteKind != "backend_stream" || page.Items[0].Summary != "draft more" {
+		t.Fatalf("failed replacement lost the placeholder: %#v", page.Items)
+	}
+	if _, err := database.db.ExecContext(ctx, `DROP TRIGGER fail_progress_insert`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ReplaceBackendStreamItem(ctx, durable); err != nil {
 		t.Fatal(err)
 	}
 	page, err = database.ConversationPageForAgent(ctx, task.ID, "main", 0, 0, 100, nil)

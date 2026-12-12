@@ -77,7 +77,15 @@ func (e taskHistoryExporter) turn(item domain.Turn) error {
 	return e.add(TypeTurn, item.ID, item, item.FinishedAt)
 }
 
+// backendStreamRoute marks a Turn's transient stream placeholder. The source
+// replaces or deletes it within the Turn and conversation rows have no
+// delete propagation, so it stays a local live display and never syncs.
+const backendStreamRoute = "backend_stream"
+
 func (e taskHistoryExporter) conversation(item domain.ConversationItem) error {
+	if item.RouteKind == backendStreamRoute {
+		return nil
+	}
 	item.Sequence = 0
 	item.Payload = nil
 	return e.add(TypeConversation, item.ID, item, item.CreatedAt)
@@ -457,6 +465,11 @@ func applyTaskGraphObject(ctx context.Context, database *store.Store, obj domain
 		var item domain.ConversationItem
 		if err := json.Unmarshal(value, &item); err != nil {
 			return err
+		}
+		// A sender from before task-1098 can still export a placeholder;
+		// it would never be removed here.
+		if item.RouteKind == backendStreamRoute {
+			return nil
 		}
 		item.Sequence = 0
 		item.Payload = nil

@@ -3494,20 +3494,22 @@ func (s *Service) recordExecutionEvent(ctx context.Context, turn domain.Turn, ev
 			Payload: event.Data, CreatedAt: s.now().UTC(),
 		}
 		if durableUpdate {
-			if kind == "agent_message_update" {
-				// A durable update carries the text a stream placeholder of
-				// this Turn may already show (agy shows text before a tool
-				// starts or the Turn fails). Keep only the durable copy.
-				if err := s.store.DeleteBackendStreamItems(ctx, turn.TaskID, turn.ID); err != nil {
-					log.Printf("turn %s: remove stream placeholder: %v", turn.ID, err)
-				}
-			}
 			item.StreamAgentID = turn.AgentID
 			item.FromAgentID = turn.AgentID
 			item.ToAgentID = "owner"
 			item.RouteKind = "agent_progress"
-			if stored, storeErr := s.store.AddConversationItem(ctx, item); storeErr == nil {
+			write := s.store.AddConversationItem
+			if kind == "agent_message_update" {
+				// A durable update carries the text a stream placeholder of
+				// this Turn may already show (agy shows text before a tool
+				// starts or the Turn fails). Replace the placeholder in one
+				// transaction so a failed write keeps it.
+				write = s.store.ReplaceBackendStreamItem
+			}
+			if stored, storeErr := write(ctx, item); storeErr == nil {
 				event.Data["conversation_item_id"] = stored.ID
+			} else {
+				log.Printf("turn %s: store %s: %v", turn.ID, kind, storeErr)
 			}
 		} else if kind == "agent_message_update" {
 			if stored, storeErr := s.store.UpsertBackendStreamItem(ctx, item); storeErr == nil {

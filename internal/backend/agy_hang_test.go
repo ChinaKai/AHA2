@@ -239,3 +239,32 @@ func TestAgyACPFlushesTextAfterTheQuietWindowAndKeepsTheReply(t *testing.T) {
 		t.Fatalf("messages = %q, want %q", messages, want)
 	}
 }
+
+// task-1098 review S1: an in_progress update that omits the name must not
+// blank the tool name the Round card already shows; the name stays redacted.
+func TestAgyACPToolUpdateWithoutNameKeepsTheRecordedName(t *testing.T) {
+	const token = "synthetic-test-secret"
+	fake := &agyHangRunner{answer: "end_turn", script: func(update func(string, map[string]any)) {
+		update("tool_call", map[string]any{"toolCallId": "t1", "name": "run_command " + token, "status": "pending"})
+		update("tool_call_update", map[string]any{"toolCallId": "t1", "status": "in_progress"})
+		update("tool_call_update", map[string]any{"toolCallId": "t1", "status": "completed"})
+		update("agent_message_chunk", map[string]any{"content": map[string]string{"type": "text", "text": "ok"}})
+	}}
+	log := &agyEventLog{}
+	if _, err := (Agy{MessageFlushDelay: time.Hour}).Execute(context.Background(), Request{
+		Runner: fake.runner(t), WorkDir: "/task", Filesystem: "danger-full-access", Approval: "never",
+		Environment: map[string]string{"AHA2_AGENT_API_TOKEN": token},
+	}, log.add); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, event := range log.snapshot() {
+		if event.Type == "agent_command_started" || event.Type == "agent_command_finished" {
+			names = append(names, event.Type+"="+event.Data["tool_name"].(string))
+		}
+	}
+	want := []string{"agent_command_started=run_command [redacted]", "agent_command_started=run_command [redacted]", "agent_command_finished=run_command [redacted]"}
+	if strings.Join(names, "|") != strings.Join(want, "|") {
+		t.Fatalf("tool names = %q, want %q", names, want)
+	}
+}

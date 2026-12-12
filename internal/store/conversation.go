@@ -240,18 +240,33 @@ func (s *Store) UpsertBackendStreamItem(ctx context.Context, item domain.Convers
 	return item, nil
 }
 
-// DeleteBackendStreamItems removes a Turn's transient stream placeholder. The
-// service calls it when the same text is stored as a durable update, so the
-// placeholder and the update never show the same assistant text twice.
-func (s *Store) DeleteBackendStreamItems(ctx context.Context, taskID, turnID string) error {
-	if taskID == "" || turnID == "" {
-		return nil
+// ReplaceBackendStreamItem stores a durable item for a Turn and removes that Turn's
+// transient stream placeholder in one transaction. The durable item carries the text
+// the placeholder showed, so a failed insert must keep the placeholder: the caller
+// would otherwise lose both copies.
+func (s *Store) ReplaceBackendStreamItem(ctx context.Context, item domain.ConversationItem) (domain.ConversationItem, error) {
+	item = normalizeConversationItem(item)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ConversationItem{}, err
 	}
-	_, err := s.db.ExecContext(ctx, `
-		DELETE FROM conversation_items
-		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
-		  AND route_kind IN ('','backend_stream')`, taskID, turnID)
-	return err
+	defer tx.Rollback()
+	if item.TaskID != "" && item.TurnID != "" {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM conversation_items
+			WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
+			  AND route_kind IN ('','backend_stream')`, item.TaskID, item.TurnID); err != nil {
+			return domain.ConversationItem{}, err
+		}
+	}
+	item, err = insertConversationItem(ctx, tx, item)
+	if err != nil {
+		return domain.ConversationItem{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.ConversationItem{}, err
+	}
+	return item, nil
 }
 
 // FinalizeTurnReply atomically replaces backend stream placeholders with one durable reply.

@@ -113,9 +113,10 @@ func (a *backendActivity) observeAt(event Event, now time.Time) {
 	if event.Type == "agent_message" || event.Type == "agent_message_chunk" {
 		a.replied = true
 	}
-	if final, _ := event.Data["final"].(bool); final {
-		clear(a.tools)
-	}
+	// A final answer does not close outstanding tools. Codex can report a
+	// final_answer while a command it started never reports completion; the
+	// tool stays counted until agent_command_finished or the end of the run,
+	// so the silence is bounded by the tool idle limit, not model_silence.
 	if event.Type != "agent_command_started" && event.Type != "agent_command_finished" {
 		return
 	}
