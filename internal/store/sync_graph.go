@@ -165,7 +165,7 @@ func (s *Store) RemoteConversationPageForAgent(
 		return domain.ConversationPage{}, fmt.Errorf("remote task not found")
 	}
 
-	baseWhere := []string{"owner_device_id=?", "task_id=?", "object_type='conversation'"}
+	baseWhere := []string{"owner_device_id=?", "task_id=?", "object_type='conversation'", "NOT (" + remoteStreamPlaceholder + ")"}
 	baseArgs := []any{mirror.Task.OwnerDeviceID, mirror.SourceTaskID}
 	if agentID != "main" {
 		baseWhere = append(baseWhere, `(COALESCE(json_extract(payload_json,'$.agent_id'),'')=? OR COALESCE(json_extract(payload_json,'$.stream_agent_id'),'')=?)`)
@@ -318,6 +318,12 @@ func (s *Store) UpsertSyncedWorkspaceFromSource(ctx context.Context, item domain
 	return err
 }
 
+// remoteStreamPlaceholder matches a mirrored backend_stream placeholder. Since
+// task-1098 senders never export them, but a device that synced before the
+// upgrade can still hold some; readers hide them and a new conversation row
+// for the same Task removes them.
+const remoteStreamPlaceholder = `object_type='conversation' AND COALESCE(json_extract(payload_json,'$.route_kind'),'')='backend_stream'`
+
 func (s *Store) UpsertRemoteTaskObject(ctx context.Context, item RemoteTaskObject) error {
 	if item.CreatedAt.IsZero() {
 		item.CreatedAt = time.Now().UTC()
@@ -329,6 +335,10 @@ func (s *Store) UpsertRemoteTaskObject(ctx context.Context, item RemoteTaskObjec
 	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_remote_task_objects(owner_device_id,object_type,object_id,task_id,project_id,payload_json,created_at,updated_at)
 		SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM sync_tombstones WHERE object_type='task' AND object_id=?)
 		ON CONFLICT(owner_device_id,object_type,object_id) DO UPDATE SET task_id=excluded.task_id,project_id=excluded.project_id,payload_json=excluded.payload_json,updated_at=excluded.updated_at`, item.OwnerDeviceID, item.ObjectType, item.ObjectID, item.TaskID, item.ProjectID, string(item.Payload), timeString(item.CreatedAt), timeString(item.UpdatedAt), wireTaskID)
+	if err != nil || item.ObjectType != "conversation" {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM sync_remote_task_objects WHERE owner_device_id=? AND task_id=? AND `+remoteStreamPlaceholder, item.OwnerDeviceID, item.TaskID)
 	return err
 }
 
@@ -343,7 +353,7 @@ func (s *Store) RemoteTaskObjects(ctx context.Context, ownerDeviceID, taskID str
 }
 
 func (s *Store) remoteTaskObjects(ctx context.Context, ownerDeviceID, taskID string, includeConversation bool) ([]RemoteTaskObject, error) {
-	conversationFilter := ""
+	conversationFilter := " AND NOT (" + remoteStreamPlaceholder + ")"
 	if !includeConversation {
 		conversationFilter = " AND object_type<>'conversation'"
 	}

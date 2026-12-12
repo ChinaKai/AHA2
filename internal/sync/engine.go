@@ -103,6 +103,23 @@ func (e *Engine) Push(ctx context.Context) error {
 	if err != nil || len(items) == 0 {
 		return err
 	}
+	// Drop backend_stream placeholders queued before task-1098: they are a
+	// local live display and must not reach the center.
+	var dropped []string
+	kept := items[:0]
+	for _, item := range items {
+		if isBackendStreamObject(item.Object) {
+			dropped = append(dropped, item.ID)
+		} else {
+			kept = append(kept, item)
+		}
+	}
+	if err := e.Store.AckSync(ctx, e.Scope, dropped, e.now()); err != nil {
+		return err
+	}
+	if items = kept; len(items) == 0 {
+		return nil
+	}
 	objects := make([]domain.SyncObject, len(items))
 	byKey := map[string]string{}
 	for i, item := range items {

@@ -82,6 +82,23 @@ func (e taskHistoryExporter) turn(item domain.Turn) error {
 // delete propagation, so it stays a local live display and never syncs.
 const backendStreamRoute = "backend_stream"
 
+// isBackendStreamObject reports whether a queued sync object carries a
+// backend_stream placeholder. An outbox filled before task-1098 can still hold
+// some; they are dropped instead of pushed.
+func isBackendStreamObject(obj domain.SyncObject) bool {
+	if obj.Type != TypeConversation || obj.Operation == "delete" {
+		return false
+	}
+	var envelope graphEnvelope
+	if json.Unmarshal(obj.Payload, &envelope) != nil {
+		return false
+	}
+	var item struct {
+		RouteKind string `json:"route_kind"`
+	}
+	return json.Unmarshal(envelope.Value, &item) == nil && item.RouteKind == backendStreamRoute
+}
+
 func (e taskHistoryExporter) conversation(item domain.ConversationItem) error {
 	if item.RouteKind == backendStreamRoute {
 		return nil
