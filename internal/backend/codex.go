@@ -243,7 +243,11 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 				return
 			}
 			flushPendingMessage(false)
-		} else if pendingUnphasedMessage != nil && event.Type != "" {
+		} else if pendingUnphasedMessage != nil && event.Type != "" && event.Type != "agent_error" {
+			// turn.completed (agent_usage) closes the turn, so the pending
+			// message is the answer. A tool, reasoning or message item after it
+			// makes it an update. A provider error (often a retry notice) says
+			// nothing about its position: keep it pending like app-server does.
 			flushPendingMessage(event.Type == "agent_usage")
 		}
 		if event.Type == "agent_reasoning" {

@@ -722,3 +722,92 @@ func TestAgyACPRejectsStdioCredentialsBeforeStarting(t *testing.T) {
 		t.Fatalf("unsafe stdio registration did not fail closed: %v", err)
 	}
 }
+
+// Windows inplace write Turns use the same PowerShell checks: kind, then for a
+// Git root the checkout metadata and the config/hooks digest before and after
+// the Turn. A folder root re-resolves the root instead.
+func TestAgyWindowsInplaceWriteChecks(t *testing.T) {
+	const root = `C:\Windows Workspace`
+	for _, tc := range []struct {
+		name, kind, failure string
+		adminAfter          string
+		checks              []string
+	}{
+		{"git", "git", "", "", []string{"root", "kind", "metadata", "admin", "metadata", "admin"}},
+		{"git config changed", "git", "Git config or hooks were modified", strings.Repeat("d", 64), []string{"root", "kind", "metadata", "admin", "metadata", "admin"}},
+		{"folder", "folder", "", "", []string{"root", "kind", "root", "root"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks []string
+			runner := &agyWindowsTestRunner{}
+			runner.run = func(_ context.Context, command workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+				if command.Executable == "powershell.exe" {
+					if command.Env["AHA2_GIT_METADATA_DIR"] != "" {
+						checks = append(checks, "metadata")
+						if command.Env["AHA2_GIT_METADATA_ROOT"] != root || command.Env["AHA2_GIT_METADATA_DIR"] != root {
+							t.Error("inplace metadata check must use the Workspace root for both paths")
+						}
+						return workspace.Result{Stdout: strings.Join([]string{root, root + `\.git`, root + `\.git`, "-"}, "\r\n") + "\r\n"}, nil
+					}
+					mode := command.Env["AHA2_AGY_CHECK"]
+					checks = append(checks, mode)
+					if command.Env["AHA2_AGY_CHECK_DIR"] != root {
+						t.Errorf("unexpected check directory: %#v", command.Env)
+					}
+					switch mode {
+					case "root":
+						return workspace.Result{Stdout: root + "\r\n"}, nil
+					case "kind":
+						return workspace.Result{Stdout: tc.kind + "\r\n"}, nil
+					case "admin":
+						if command.Env["AHA2_AGY_COMMON_DIR"] != root+`\.git` || command.Env["AHA2_AGY_GIT_DIR"] != root+`\.git` {
+							t.Errorf("unexpected admin paths: %#v", command.Env)
+						}
+						if len(checks) > 4 && tc.adminAfter != "" {
+							return workspace.Result{Stdout: tc.adminAfter + "\r\n"}, nil
+						}
+						return workspace.Result{Stdout: strings.Repeat("c", 64) + "\r\n"}, nil
+					}
+					return workspace.Result{}, errors.New("unexpected safety check")
+				}
+				if command.Dir != root {
+					t.Errorf("agy started in %q, want the Workspace root", command.Dir)
+				}
+				for line := range command.Input {
+					var message agyWireMessage
+					if err := json.Unmarshal([]byte(line), &message); err != nil {
+						return workspace.Result{}, err
+					}
+					var result any = map[string]any{}
+					switch message.Method {
+					case "initialize":
+						result = map[string]any{"protocolVersion": 1}
+					case "session/new":
+						result = map[string]any{"sessionId": "win", "modes": map[string]any{"availableModes": []agyMode{{ID: "accept-edits"}}}}
+					case "session/prompt":
+						agyTestEncode(t, onLine, agyRPCMessage{Method: "session/update", Params: map[string]any{"sessionId": "win", "update": map[string]any{
+							"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "ok"},
+						}}})
+						result = map[string]string{"stopReason": "end_turn"}
+					}
+					agyTestEncode(t, onLine, agyRPCMessage{ID: message.ID, Result: result})
+				}
+				return workspace.Result{}, nil
+			}
+			result, err := (Agy{}).Execute(context.Background(), Request{
+				Runner: runner, WorkDir: root, AgyWorkspaceRoot: root, AgyInplace: true,
+				Filesystem: "workspace-write", Approval: "never", Model: "default",
+			}, nil)
+			if !reflect.DeepEqual(checks, tc.checks) {
+				t.Fatalf("checks = %v, want %v", checks, tc.checks)
+			}
+			if tc.failure != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.failure) {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err != nil || result.Reply != "ok" {
+				t.Fatalf("result = %#v, err = %v", result, err)
+			}
+		})
+	}
+}

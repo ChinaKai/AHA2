@@ -77,6 +77,66 @@ try {
         [Console]::Out.WriteLine($directory)
         exit 0
     }
+    if ($mode -eq 'kind') {
+        # Enumeration lists a .git entry even when it is a dangling reparse
+        # point, so only a Workspace with no .git entry at all is a folder.
+        $entries = @([IO.Directory]::EnumerateFileSystemEntries($directory, '.git'))
+        if ($entries.Length -gt 0) { [Console]::Out.WriteLine('git') } else { [Console]::Out.WriteLine('folder') }
+        exit 0
+    }
+
+    if ($mode -eq 'admin') {
+        # Inplace writes reach the main checkout's .git. Digest the files Git
+        # executes or obeys (config and hooks) so a Turn that edits them fails.
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $manifest = New-Object IO.MemoryStream
+        try {
+            $addText = {
+                param([string]$text)
+                $bytes = $utf8.GetBytes($text + [char]0)
+                $manifest.Write($bytes, 0, $bytes.Length)
+            }
+            $addEntry = {
+                param([string]$label, [string]$entryPath)
+                & $addText $label
+                if (!(Test-Path -LiteralPath $entryPath)) {
+                    & $addText 'none'
+                    return
+                }
+                $attributes = [IO.File]::GetAttributes($entryPath)
+                if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in Git metadata' }
+                if ($attributes -band [IO.FileAttributes]::Directory) {
+                    & $addText 'dir'
+                } else {
+                    & $addText 'file'
+                    $file = [IO.File]::OpenRead($entryPath)
+                    try { $digest = $sha.ComputeHash($file) } finally { $file.Dispose() }
+                    $manifest.Write($digest, 0, $digest.Length)
+                }
+            }
+            # These come from the Git metadata check. Normalize-Path rejects a
+            # .git component, so resolve them directly and refuse reparse points.
+            $common = [IO.Path]::GetFullPath($env:AHA2_AGY_COMMON_DIR).TrimEnd('\')
+            $gitDir = [IO.Path]::GetFullPath($env:AHA2_AGY_GIT_DIR).TrimEnd('\')
+            $null = Inspect-Path $common
+            $null = Inspect-Path $gitDir
+            & $addEntry 'common/config' ([IO.Path]::Combine($common, 'config'))
+            & $addEntry 'gitdir/config.worktree' ([IO.Path]::Combine($gitDir, 'config.worktree'))
+            $hooks = [IO.Path]::Combine($common, 'hooks')
+            & $addEntry 'common/hooks' $hooks
+            if (Test-Path -LiteralPath $hooks -PathType Container) {
+                $names = @([IO.Directory]::EnumerateFileSystemEntries($hooks, '*', [IO.SearchOption]::AllDirectories) |
+                    ForEach-Object { $_.Substring($hooks.Length + 1) })
+                [Array]::Sort($names, [StringComparer]::Ordinal)
+                foreach ($name in $names) {
+                    & $addEntry ('common/hooks/' + $name.Replace('\', '/')) ([IO.Path]::Combine($hooks, $name))
+                }
+            }
+            $manifest.Position = 0
+            [Console]::Out.WriteLine([BitConverter]::ToString($sha.ComputeHash($manifest)).Replace('-', '').ToLowerInvariant())
+        } finally { $manifest.Dispose(); $sha.Dispose() }
+        exit 0
+    }
 
     if ($mode -ne 'read') { throw 'Unknown workspace check' }
     [Environment]::SetEnvironmentVariable('GIT_INDEX_FILE', $null, 'Process')

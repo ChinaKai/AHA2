@@ -305,11 +305,11 @@ export function renderHardwarePanel(detail: TaskDetail): string {
         <div class="hardware-group-row">
           <select id="hardware-group-select" aria-label="已启用硬件" ${state.groups.length === 1 && !remoteReadOnly && state.resources.some(resource => resource.id === (group?.resource_id || group?.id)) ? "hidden" : ""}>${groupOptions(state) || '<option value="">当前任务未启用硬件</option>'}</select>
           <button type="button" id="hardware-config-collapse" class="icon-button" title="收起硬件资源" aria-label="收起硬件资源">${icon("panel")}</button>
-          ${remoteReadOnly ? "" : `<button type="button" id="hardware-manage-resources" class="icon-button" data-view="hardware" title="管理硬件资源" aria-label="管理硬件资源">${icon("hardware")}</button>`}
+          ${remoteReadOnly ? "" : `<button type="button" id="hardware-manage-resources" class="icon-button" data-view-link="#resources?tab=hardware" title="管理硬件资源" aria-label="管理硬件资源">${icon("hardware")}</button>`}
         </div>
         <div class="hardware-binding-config">
           ${remoteReadOnly ? `<div class="field-help">这是其他设备的只读 Task，硬件绑定仅供查看；在本机接管后才能重新选择资源。</div>` : `<div class="hardware-resource-picker-head"><strong>系统硬件资源</strong><span>开启后仅供当前任务使用</span></div>
-          <div class="hardware-resource-picker">${resourcePicker(state) || `<div class="hardware-empty"><p>系统还没有硬件资源</p><button type="button" data-view="hardware">前往硬件资源页添加</button></div>`}</div>`}
+          <div class="hardware-resource-picker">${resourcePicker(state) || `<div class="hardware-empty"><p>系统还没有硬件资源</p><a class="desktop-browser-cta" data-view-link href="#resources?tab=hardware">前往硬件资源页添加</a></div>`}</div>`}
         </div>
       </div>
     </details>

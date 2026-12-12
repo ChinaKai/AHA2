@@ -474,8 +474,11 @@ func (session *codexAppServerSession) handleNotification(message codexRPCMessage
 		if params.TurnID != "" && session.turnID != "" && params.TurnID != session.turnID {
 			return nil
 		}
+		// Usage updates arrive between an unphased agentMessage and
+		// turn/completed. They say nothing about the message's position, so
+		// leave it pending: turn/completed promotes it to the reply, and a
+		// later item demotes it to an intermediate update.
 		if usage := codexLiveUsage(params.TokenUsage.Total); len(usage) > 0 {
-			session.flushPending(false)
 			session.emit(Event{Type: "agent_usage", Data: map[string]any{"usage": usage}})
 		}
 		return nil
@@ -759,6 +762,11 @@ func (adapter Codex) executeLiveInbox(
 	}
 	sessionErr := session.run()
 	started = session.started
+	if !session.completed {
+		// No turn/completed means no final answer. Still surface the text of
+		// an unphased message as an update instead of dropping it.
+		session.flushPending(false)
+	}
 	// Flush reasoning the app-server stream did not carry (raw reasoning,
 	// empty summary) the same way the exec path does at process end.
 	for _, event := range rollout.drain(runContext, true) {
