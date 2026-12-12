@@ -2791,10 +2791,10 @@ async function executeCommandPaletteItem(item: CommandItem): Promise<void> {
   }
 }
 
-async function openOnboardingChecklist(): Promise<void> {
+async function openOnboardingChecklist(fromBar = false): Promise<void> {
   const guide = await loadOnboarding();
   if (!state.auth?.authenticated) return;
-  guide.open();
+  guide.open(fromBar);
   guide.focus();
 }
 
@@ -8213,7 +8213,7 @@ function bindCommon(): void {
   }));
   document.querySelectorAll<HTMLElement>("[data-command-palette-open]").forEach(button => button.addEventListener("click", () => openCommandPalette()));
   document.querySelectorAll("[data-onboarding-return]").forEach(button => button.addEventListener("click", () => {
-    void openOnboardingChecklist().catch(() => {
+    void openOnboardingChecklist(Boolean(button.closest(".onboarding-return-bar"))).catch(() => {
       setMessage("error", t("onboarding.loadFailed"));
       render();
     });

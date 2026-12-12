@@ -20,7 +20,7 @@ const mock = {
   proxy: {...storedProxy}, proxyWrites: [], network: {reachable: true, delays: []}, networkChecks: 0,
   pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false, remoteReady: false, petOnSSH: false,
   workspace: false, task: false, taskRequests: [], refreshReads: 0, slowPlainRead: false, plainInFlight: 0,
-  noWorkspace: false, firstTask: false, guideMissesFirstTask: false, language: "en-US",
+  noWorkspace: false, firstTask: false, guideMissesFirstTask: false, language: "en-US", projectsFail: false, projectReads: 0,
 };
 const workspace = {id: "workspace_starter_test", project_id: "project_starter", name: "Starter Workspace", root_path: "/aha/data/starter-workspaces/workspace_starter_test", transport: "native", locality: "local"};
 const remote = {id: "workspace_remote_test", project_id: "project_remote", name: "Build box", root_path: "/home/owner/repo", transport: "ssh", locality: "remote"};
@@ -98,6 +98,7 @@ const server = createServer(async (request, response) => {
   if (pathname === "/api/v1/settings/general") return json({general: {language: mock.language}});
   if (pathname === "/api/v1/system") return json({system: {}});
   if (pathname === "/api/v1/assistant") return json({assistant: {character: "none", pet_enabled: false}, models: []});
+  if (pathname === "/api/v1/projects" && (mock.projectReads++, mock.projectsFail)) return json({ok: false, error: "unavailable"}, 503);
   if (pathname === "/api/v1/projects") return json({projects: [{id: remote.project_id, name: remote.name, project_type: "git"}, ...(mock.workspace ? [{id: workspace.project_id, name: workspace.name, project_type: "folder"}] : [])]});
   if (pathname === "/api/v1/workspaces") return json({workspaces: mock.workspace ? [workspace, remote] : [remote]});
   if (pathname === "/api/v1/tasks") return json({tasks: mock.task ? [task] : mock.firstTask ? [firstTask] : []});
@@ -703,6 +704,9 @@ try {
   const failing = await parkedContext.newPage();
   await parkTo(failing);
   await failing.goto("about:blank");
+  const explicit = await parkedContext.newPage();
+  await parkTo(explicit);
+  await explicit.goto("about:blank");
   await parkedPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
   await parkedDialog.waitFor();
   assert.equal(await parkedDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "back to step 3 after the reload");
@@ -732,13 +736,30 @@ try {
   await failing.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
   await failing.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open && !document.querySelector(".onboarding-return-bar"), null, {timeout: 5000});
   await failing.unroute(/\/api\/v1\/onboarding$/, failPlainReads);
+  // Opening the guide on purpose (palette) while that slow first read is
+  // still under way is not acting on the stale bar: it stays open.
+  mock.slowPlainRead = true;
+  await explicit.goto(url);
+  await explicit.locator(".command-palette-trigger").waitFor();
+  assert.ok(mock.plainInFlight > 0, "the first read is still under way");
+  await explicit.keyboard.press("Control+k");
+  await explicit.locator("#command-palette-input").fill("open setup");
+  await explicit.locator("#command-palette-input").press("Enter");
+  await explicit.locator("dialog.onboarding-dialog[open]").waitFor();
+  await delay(2000);
+  mock.slowPlainRead = false;
+  assert.equal(mock.plainInFlight, 0);
+  assert.equal(await explicit.locator("dialog.onboarding-dialog[open]").count(), 1, "a guide opened from the palette closed by itself");
   await parkedContext.close();
 
   // 17. Narrow phones in English (task-1104 review): with the return bar and
   // the quick tour on the first task, the composer stays above the bottom
   // navigation and takes a tap.
-  for (const [width, height] of [[320, 568], [360, 640], [667, 375]]) {
-    Object.assign(mock, {dismissedAt: null, task: false, firstTask: true, guideMissesFirstTask: false, slowPlainRead: false, noWorkspace: false, language: "en-US"});
+  for (const [width, height] of [[320, 568], [360, 640], [667, 375], [761, 375]]) {
+    // Short screens also get a failed load notice (Projects answers 503): it
+    // must keep its own row, with Retry in reach, beside the guide's column.
+    const failing503 = height <= 480;
+    Object.assign(mock, {dismissedAt: null, task: false, firstTask: true, guideMissesFirstTask: false, slowPlainRead: false, noWorkspace: false, language: "en-US", projectsFail: failing503});
     mock.pet = {enabled: true, activated: true, name: "Mochi"};
     const narrow = await browser.newContext({locale: "en-US", viewport: {width, height}});
     await narrow.addCookies([{name: "onboarding-test", value: "1", url}]);
@@ -749,6 +770,31 @@ try {
     await narrowPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').waitFor();
     await narrowPage.locator(".onboarding-tour").waitFor();
     await delay(300);
+    if (failing503) {
+      const retry = await narrowPage.locator("#retry-view-data").evaluate(button => {
+        const rect = button.getBoundingClientRect();
+        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+        return {ok: rect.width > 0 && rect.bottom <= innerHeight && document.elementFromPoint(x, y) === button, x, y, hit: document.elementFromPoint(x, y)?.className};
+      });
+      assert.equal(retry.ok, true, `${width}x${height}: Retry covered ${JSON.stringify(retry)}`);
+      mock.projectsFail = false;
+      const reads = mock.projectReads;
+      await narrowPage.mouse.click(retry.x, retry.y);
+      await narrowPage.locator(".resource-error").waitFor({state: "detached"});
+      assert.ok(mock.projectReads > reads, "Retry read the projects again");
+      await delay(200);
+    }
+    // The tour is one column, inside the screen, and scrolls to its end.
+    const tourLayout = await narrowPage.locator(".onboarding-tour").evaluate(tour => {
+      const list = tour.querySelector("ol");
+      tour.scrollTop = tour.scrollHeight;
+      const box = tour.getBoundingClientRect(), last = list.lastElementChild.getBoundingClientRect();
+      const columns = getComputedStyle(list).gridTemplateColumns.split(" ").length;
+      const overflowX = tour.scrollWidth > tour.clientWidth + 1 || [...list.children].some(item => item.scrollWidth > item.clientWidth + 1);
+      return {ok: columns === 1 && !overflowX && last.bottom <= box.bottom + 1 && box.bottom <= innerHeight + 1, columns, overflowX, last: Math.round(last.bottom), box: Math.round(box.bottom), innerHeight};
+    });
+    assert.equal(tourLayout.ok, true, `${width}x${height}: tour cut off ${JSON.stringify(tourLayout)}`);
+    await narrowPage.locator(".onboarding-tour").evaluate(tour => { tour.scrollTop = 0; });
     const reach = await narrowPage.evaluate(() => {
       const input = document.querySelector("#message-form textarea");
       const rect = input.getBoundingClientRect();
@@ -771,14 +817,14 @@ try {
     await narrowPage.locator(".onboarding-tour").getByRole("button", {name: "Got it"}).click();
     await narrowPage.locator(".onboarding-tour").waitFor({state: "detached"});
     // Step four words the task status as the task list does, in English too.
-    const [status, label] = width === 320 ? ["preparing", "Preparing"] : width === 360 ? ["blocked", "Blocked"] : ["queued", "Queued"];
+    const [status, label] = ({320: ["preparing", "Preparing"], 360: ["blocked", "Blocked"], 667: ["queued", "Queued"]})[width] || ["interrupted", "Interrupted"];
     firstTask.status = status;
     await narrowPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
     await narrowPage.locator("dialog.onboarding-dialog[open] .onboarding-summary").getByText(`Read the README · ${label}`).waitFor();
     firstTask.status = "waiting_user";
     await narrow.close();
   }
-  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list with a late guide read, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload (also of a reopened guide), finish missed by a parked tab with a slow or failed first read, 320x568/360x640/667x375 composer reachable, shared status words)");
+  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list with a late guide read, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload (also of a reopened guide), finish missed by a parked tab with a slow or failed first read, palette open during that read, 320x568/360x640/667x375/761x375 composer reachable, failed-load Retry and one-column tour on short screens, shared status words)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

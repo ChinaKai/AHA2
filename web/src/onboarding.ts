@@ -360,8 +360,9 @@ export class OnboardingChecklist {
   // Parked after the guide was already finished (reopened from Settings):
   // a finish seen on the next read must not take that bar away.
   private parkedDone = savedParking().done;
-  // The dialog was opened from a bar no read had confirmed yet: if the first
-  // read finds the guide finished elsewhere, it closes again.
+  // The dialog was opened from a bar no read had confirmed yet (shown because
+  // the read failed): if a read then finds the guide finished elsewhere, it
+  // closes again.
   private returnUnverified = false;
   // Set once the guide is finished here or in another tab: the quick tour
   // and the return bar are for a guide still in progress.
@@ -431,10 +432,15 @@ export class OnboardingChecklist {
     this.render();
   }
 
-  open(): void {
+  /**
+   * Opens the guide. fromBar is set when the owner chose Return on the bar,
+   * the only way to act on a parking no read has confirmed yet; opening from
+   * the palette or Settings is explicit and stays open whatever the read says.
+   */
+  open(fromBar = false): void {
     this.manual = true;
     const returning = this.parked;
-    this.returnUnverified = returning && !this.parkedDone && !this.view;
+    this.returnUnverified = fromBar && returning && !this.parkedDone && !this.view;
     // Back from the first Task's page: the last step is next.
     if (returning && this.barPage === "task-first" && this.stepAllowed(3)) this.step = 3;
     // Show the dialog first: a failing page re-render behind it must not keep
