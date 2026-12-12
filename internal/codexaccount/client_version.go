@@ -135,12 +135,14 @@ func (m *Manager) runVersionProbe(done chan struct{}) {
 	m.versionMu.Lock()
 	defer m.versionMu.Unlock()
 	switch {
+	case base.Err() != nil:
+		// AHA is shutting down: whatever the probe returned, leave the
+		// cache and its check time alone. Waiters are still released below.
 	case err == nil && version != "":
 		m.clientVersion = version
 		m.versionCheckedAt = m.now()
-	case base.Err() == nil:
-		// A probe cut short by AHA shutting down says nothing about the
-		// binary; only a real failure counts as a check.
+	default:
+		// A real failure counts as a check but keeps the last known version.
 		m.versionCheckedAt = m.now()
 	}
 	m.versionProbe = nil

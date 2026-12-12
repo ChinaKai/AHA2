@@ -555,3 +555,59 @@ func TestModelsRequestUsesOneVersionForQueryAndUserAgent(t *testing.T) {
 		t.Fatalf("models client_version %q != User-Agent %q", query, userAgent)
 	}
 }
+
+// A probe that succeeds after the Manager context was cancelled must not
+// write its result or refresh the check time, but it still clears the
+// in-flight probe and releases waiters.
+func TestProbeSucceedingAfterManagerCancelDoesNotWriteBack(t *testing.T) {
+	source := &fakeVersionSource{version: "0.166.0"}
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, _, _ := newVersionTestManager(source, clock)
+	managerCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	manager.ctx = managerCtx
+	if got := manager.currentClientVersion(context.Background()); got != "0.166.0" {
+		t.Fatalf("initial version %q", got)
+	}
+	manager.versionMu.Lock()
+	checkedAt := manager.versionCheckedAt
+	manager.versionMu.Unlock()
+
+	started, gate := make(chan struct{}), make(chan struct{})
+	// Unlike a real probe this one ignores its ctx and reports success, the
+	// way a codex that exits just as AHA stops would.
+	manager.detectVersion = func(context.Context, string) (string, error) {
+		close(started)
+		<-gate
+		return "0.177.3", nil
+	}
+	clock.Advance(codexVersionProbeTTL)
+	result := make(chan string, 1)
+	go func() { result <- manager.currentClientVersion(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		close(gate)
+		t.Fatal("probe did not start")
+	}
+	stop()
+	close(gate)
+
+	select {
+	case got := <-result:
+		if got != "0.166.0" {
+			t.Fatalf("waiter got %q, want the unchanged 0.166.0", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter was not released")
+	}
+	manager.versionMu.Lock()
+	defer manager.versionMu.Unlock()
+	if manager.clientVersion != "0.166.0" || !manager.versionCheckedAt.Equal(checkedAt) {
+		t.Fatalf("cancelled probe wrote back: version=%q checkedAt=%v (was %v)",
+			manager.clientVersion, manager.versionCheckedAt, checkedAt)
+	}
+	if manager.versionProbe != nil {
+		t.Fatal("in-flight probe was not cleared")
+	}
+}
