@@ -529,3 +529,35 @@ func TestAgyInplaceWriteRefusesUncoverableGitLayouts(t *testing.T) {
 		}
 	})
 }
+
+// An inherited CDPATH makes Bash's cd print the directory it changed to, which
+// would corrupt the paths the check resolves with $(cd ... && pwd -P) and
+// refuse the default hooks directory. Not parallel: it sets the process env.
+func TestAgyInplaceWriteCheckIgnoresInheritedCDPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("agy workspace checks use Bash here; Windows has its own fixture")
+	}
+	for _, executable := range []string{"bash", "git"} {
+		if _, err := exec.LookPath(executable); err != nil {
+			t.Skipf("%s is unavailable", executable)
+		}
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q", root}, {"-C", root, "config", "core.hooksPath", ".git/hooks"}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	t.Setenv("CDPATH", ".")
+	request := Request{Runner: workspace.LocalRunner{}, WorkDir: root, AgyWorkspaceRoot: root, AgyInplace: true}
+	check, err := prepareAgyWorkspaceCheck(t.Context(), request, false)
+	if err != nil {
+		t.Fatalf("CDPATH=. refused the default hooks directory: %v", err)
+	}
+	if err := check.verify(t.Context(), request); err != nil {
+		t.Fatalf("CDPATH=. failed verification of an unchanged checkout: %v", err)
+	}
+}

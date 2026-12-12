@@ -16,6 +16,8 @@ import (
 // content. It does not write objects and disables Git's optional index writes.
 const agyWorkspaceCheck = `
 set -euo pipefail
+# An inherited CDPATH makes cd print the directory and corrupt $(cd ...).
+unset CDPATH
 if [ "$1" = root ]; then
   pwd -P
   exit
