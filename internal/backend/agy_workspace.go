@@ -59,8 +59,19 @@ if [ "$1" = admin ]; then
       key=${record%%$'\n'*}
       value=${record#*$'\n'}
       if [ "$key" != core.hookspath ]; then refuse "$2 sets $key"; fi
-      case $value in "~"*) refuse "$2 sets a custom core.hooksPath" ;; esac
-      resolved=$(cd -P -- "$value" 2>/dev/null && pwd -P) || refuse "$2 sets a custom core.hooksPath"
+      case $value in "~"*|"") refuse "$2 sets a custom core.hooksPath" ;; esac
+      # Relative paths are taken from the checkout root, the working directory.
+      while [ "${#value}" -gt 1 ] && [ "${value%/}" != "$value" ]; do value=${value%/}; done
+      if [ -L "$value" ]; then refuse "$2 sets core.hooksPath to a symbolic link"; fi
+      if [ -e "$value" ]; then
+        resolved=$(cd -P -- "$value" 2>/dev/null && pwd -P) || refuse "$2 sets a custom core.hooksPath"
+      else
+        # The default hooks directory may not exist yet. Accept the path when
+        # its parent resolves to the Git directory and its name is hooks.
+        case $value in */*) parent=${value%/*} ;; *) parent=. ;; esac
+        [ -n "$parent" ] || parent=/
+        resolved=$(cd -P -- "$parent" 2>/dev/null && pwd -P)/${value##*/} || refuse "$2 sets a custom core.hooksPath"
+      fi
       if [ "$resolved" != "$default_hooks" ]; then refuse "$2 sets a custom core.hooksPath"; fi
     done < <(repo_git config --file "$1" --null --get-regexp '^(include|includeif\..*)\.path$|^core\.hookspath$')
   }

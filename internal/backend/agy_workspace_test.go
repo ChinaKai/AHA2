@@ -422,6 +422,30 @@ func TestAgyInplaceWriteRefusesUncoverableGitLayouts(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"dangling hooks symlink": func(t *testing.T, root string) {
+			hooks := filepath.Join(root, ".git", "hooks")
+			if err := os.RemoveAll(hooks); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(outside, "missing-hooks"), hooks); err != nil {
+				t.Fatal(err)
+			}
+			gitConfig(t, root, "core.hooksPath", ".git/hooks")
+		},
+		"core.hooksPath to a dangling symlink": func(t *testing.T, root string) {
+			link := filepath.Join(root, "hooks-link")
+			if err := os.Symlink(filepath.Join(outside, "missing-hooks"), link); err != nil {
+				t.Fatal(err)
+			}
+			gitConfig(t, root, "core.hooksPath", link)
+		},
+		"core.hooksPath through a symlink to the default hooks": func(t *testing.T, root string) {
+			link := filepath.Join(root, "hooks-alias")
+			if err := os.Symlink(filepath.Join(root, ".git", "hooks"), link); err != nil {
+				t.Fatal(err)
+			}
+			gitConfig(t, root, "core.hooksPath", link)
+		},
 		"symlink inside hooks": func(t *testing.T, root string) {
 			nested := filepath.Join(root, ".git", "hooks", "lib")
 			if err := os.MkdirAll(nested, 0700); err != nil {
@@ -454,6 +478,34 @@ func TestAgyInplaceWriteRefusesUncoverableGitLayouts(t *testing.T) {
 		err = check.verify(ctx, request(root))
 		if err == nil || !strings.Contains(err.Error(), "Git config or hooks were modified") {
 			t.Fatalf("an include added during the Turn was not caught: %v", err)
+		}
+	})
+
+	t.Run("default hooksPath passes before the hooks directory exists", func(t *testing.T) {
+		for _, value := range []string{".git/hooks", ".git/hooks/", "./.git/hooks"} {
+			root := newRepo(t)
+			if err := os.RemoveAll(filepath.Join(root, ".git", "hooks")); err != nil {
+				t.Fatal(err)
+			}
+			gitConfig(t, root, "core.hooksPath", value)
+			if _, err := prepareAgyWorkspaceCheck(ctx, request(root), false); err != nil {
+				t.Fatalf("core.hooksPath=%s without a hooks directory was refused: %v", value, err)
+			}
+			absolute := newRepo(t)
+			if err := os.RemoveAll(filepath.Join(absolute, ".git", "hooks")); err != nil {
+				t.Fatal(err)
+			}
+			gitConfig(t, absolute, "core.hooksPath", filepath.Join(absolute, ".git", "hooks"))
+			if _, err := prepareAgyWorkspaceCheck(ctx, request(absolute), false); err != nil {
+				t.Fatalf("an absolute default core.hooksPath without a hooks directory was refused: %v", err)
+			}
+		}
+		// A missing directory with another name or parent is still custom.
+		root := newRepo(t)
+		gitConfig(t, root, "core.hooksPath", ".git/other-hooks")
+		var layout *agyGitLayoutError
+		if _, err := prepareAgyWorkspaceCheck(ctx, request(root), false); !errors.As(err, &layout) {
+			t.Fatalf("a missing non-default hooks directory passed: %v", err)
 		}
 	})
 

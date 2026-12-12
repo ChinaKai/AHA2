@@ -237,12 +237,16 @@ func TestCodexExecFailedTurnKeepsUnphasedTextAsUpdate(t *testing.T) {
 	started := `{"type":"thread.started","thread_id":"session-failed"}`
 	partial := `{"type":"item.completed","item":{"type":"agent_message","text":"partial work"}}`
 	failed := `{"type":"turn.failed","error":{"message":"upstream 500"}}`
+	completed := `{"type":"turn.completed","usage":{"input_tokens":1}}`
 	for name, runner := range map[string]codexExecFailureRunner{
 		"turn.failed then exit 1": {lines: []string{started, partial, failed}, result: workspace.Result{ExitCode: 1}},
 		"turn.failed with exit 0": {lines: []string{started, partial, failed}},
 		"retry then exit 1":       {lines: []string{started, partial, `{"type":"error","message":"Reconnecting... 1/5"}`}, result: workspace.Result{ExitCode: 1}},
 		"non-zero exit":           {lines: []string{started, partial}, result: workspace.Result{ExitCode: 2}},
 		"cancelled":               {lines: []string{started, partial}, result: workspace.Result{ExitCode: 1}, err: context.Canceled},
+		// turn.completed does not settle the answer: the process result does.
+		"turn.completed then exit 1":    {lines: []string{started, partial, completed}, result: workspace.Result{ExitCode: 1}},
+		"turn.completed then cancelled": {lines: []string{started, partial, completed}, result: workspace.Result{ExitCode: 1}, err: context.Canceled},
 	} {
 		t.Run(name, func(t *testing.T) {
 			messages := []Event{}

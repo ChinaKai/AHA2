@@ -250,13 +250,14 @@ func (adapter Codex) Execute(ctx context.Context, request Request, emit func(Eve
 				return
 			}
 			flushPendingMessage(false)
-		} else if pendingUnphasedMessage != nil && event.Type != "" && event.Type != "agent_error" {
-			// turn.completed (agent_usage) closes the turn, so the pending
-			// message is the answer. A tool, reasoning or message item after it
-			// makes it an update. A recoverable provider notice (a retry) says
-			// nothing about its position: keep it pending like app-server does.
-			// turn.failed was handled above.
-			flushPendingMessage(event.Type == "agent_usage")
+		} else if pendingUnphasedMessage != nil && event.Type != "" && event.Type != "agent_error" && event.Type != "agent_usage" {
+			// A tool, reasoning or message item after the pending message
+			// makes it an update. turn.completed (agent_usage) and recoverable
+			// provider notices keep it pending: whether it is the answer is
+			// decided after the process returns, since a failed exit or a
+			// cancellation can still follow turn.completed. turn.failed was
+			// handled above.
+			flushPendingMessage(false)
 		}
 		if event.Type == "agent_reasoning" {
 			rollout.note(fmt.Sprint(event.Data["text"]))

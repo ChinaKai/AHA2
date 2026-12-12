@@ -144,6 +144,9 @@ try {
                 if ($key -cne 'core.hookspath') { & $refuse ($label + ' sets ' + $key) }
                 $value = if ($parts.Length -gt 1) { $parts[1].Replace('/', '\') } else { '' }
                 if (!$value -or $value.StartsWith('~')) { & $refuse ($label + ' sets a custom core.hooksPath') }
+                # Compared as normalized text, so the default hooks directory
+                # passes before it exists; a hooks reparse point is refused by
+                # the walk below.
                 if (![IO.Path]::IsPathRooted($value)) { $value = [IO.Path]::Combine($directory, $value) }
                 if ([IO.Path]::GetFullPath($value).TrimEnd('\') -cne $defaultHooks) { & $refuse ($label + ' sets a custom core.hooksPath') }
             }
