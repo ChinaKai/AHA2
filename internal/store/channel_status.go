@@ -288,15 +288,34 @@ func (s *Store) hasActiveTaskRoute(ctx context.Context, taskID string, endpointK
 	return active, err
 }
 
+// The receipt index is sparse: ordinary conversation payloads have no receipt
+// field. Guard json_extract so legacy malformed payloads cannot fail migration.
+const channelStatusReceiptSQL = `CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.inbound_receipt_id') END`
+const channelStatusReceiptFilter = `(` + channelStatusReceiptSQL + `)=? AND (` + channelStatusReceiptSQL + `) IS NOT NULL`
+
+const channelReceiptEndReasonSQL = `
+	SELECT COALESCE(json_extract(payload_json,'$.receipt_reply_end'),'')
+	FROM conversation_items
+	WHERE task_id=? AND ` + channelStatusReceiptFilter + ` AND kind='agent_channel_route'
+	  AND json_extract(payload_json,'$.status_card')=1
+	ORDER BY sequence DESC LIMIT 1`
+
+const channelStatusReasonTextSQL = `
+	SELECT COALESCE(json_extract(payload_json,'$.status_reason_text'),'')
+	FROM conversation_items
+	WHERE task_id=? AND ` + channelStatusReceiptFilter + `
+	  AND json_extract(payload_json,'$.status_card')=1
+	ORDER BY sequence DESC LIMIT 1`
+
+const channelReplyPayloadSQL = `
+	SELECT id,payload_json FROM conversation_items
+	WHERE task_id=? AND ` + channelStatusReceiptFilter + `
+	  AND (kind='agent_channel_reply' OR json_extract(payload_json,'$.message_status')='replied')
+	ORDER BY sequence DESC LIMIT 1`
+
 func channelReceiptEndReasonTx(ctx context.Context, tx *sql.Tx, taskID, receiptID string) (string, error) {
 	var reason string
-	err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(json_extract(payload_json,'$.receipt_reply_end'),'')
-		FROM conversation_items
-		WHERE task_id=? AND kind='agent_channel_route'
-		  AND json_extract(payload_json,'$.status_card')=1
-		  AND json_extract(payload_json,'$.inbound_receipt_id')=?
-		ORDER BY sequence DESC LIMIT 1`,
+	err := tx.QueryRowContext(ctx, channelReceiptEndReasonSQL,
 		taskID, receiptID,
 	).Scan(&reason)
 	if err == sql.ErrNoRows {
@@ -307,13 +326,7 @@ func channelReceiptEndReasonTx(ctx context.Context, tx *sql.Tx, taskID, receiptI
 
 func channelStatusReasonTextTx(ctx context.Context, tx *sql.Tx, taskID, receiptID string) (string, error) {
 	var reasonText string
-	err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(json_extract(payload_json,'$.status_reason_text'),'')
-		FROM conversation_items
-		WHERE task_id=?
-		  AND json_extract(payload_json,'$.status_card')=1
-		  AND json_extract(payload_json,'$.inbound_receipt_id')=?
-		ORDER BY sequence DESC LIMIT 1`,
+	err := tx.QueryRowContext(ctx, channelStatusReasonTextSQL,
 		taskID, receiptID,
 	).Scan(&reasonText)
 	if err == sql.ErrNoRows {
@@ -324,12 +337,7 @@ func channelStatusReasonTextTx(ctx context.Context, tx *sql.Tx, taskID, receiptI
 
 func channelReplyPayloadTx(ctx context.Context, tx *sql.Tx, taskID, receiptID string) (map[string]any, string, bool, error) {
 	var itemID, payloadJSON string
-	err := tx.QueryRowContext(ctx, `
-		SELECT id,payload_json FROM conversation_items
-		WHERE task_id=?
-		  AND (kind='agent_channel_reply' OR json_extract(payload_json,'$.message_status')='replied')
-		  AND json_extract(payload_json,'$.inbound_receipt_id')=?
-		ORDER BY sequence DESC LIMIT 1`,
+	err := tx.QueryRowContext(ctx, channelReplyPayloadSQL,
 		taskID, receiptID,
 	).Scan(&itemID, &payloadJSON)
 	if err == sql.ErrNoRows {

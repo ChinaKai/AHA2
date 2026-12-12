@@ -49,7 +49,7 @@ func (s *Store) PatchGeneralSettings(ctx context.Context, patch domain.GeneralSe
 	fontScale := normalized(patch.FontScale, domain.NormalizeFontScale)
 	var item domain.GeneralSettings
 	var updatedAt string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.db.QueryRowWriteContext(ctx, `
 		INSERT INTO general_settings(id,language,ui_scale,font_scale,updated_at)
 		VALUES(1,coalesce(?1,'auto'),coalesce(?2,'auto'),coalesce(?3,'100'),?4)
 		ON CONFLICT(id) DO UPDATE SET

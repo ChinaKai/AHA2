@@ -269,6 +269,14 @@ func (s *Store) ReplaceBackendStreamItem(ctx context.Context, item domain.Conver
 	return item, nil
 }
 
+const (
+	finalReplyFindMessageSQL = `SELECT id FROM messages
+		WHERE task_id=? AND turn_id=? AND role='assistant' AND turn_id<>''
+		ORDER BY created_at,id LIMIT 1`
+	finalReplyDeleteMessagesSQL = `DELETE FROM messages
+		WHERE task_id=? AND turn_id=? AND role='assistant' AND turn_id<>'' AND id<>?`
+)
+
 // FinalizeTurnReply atomically replaces backend stream placeholders with one durable reply.
 // Repeating the call updates the same records, while identical text from different Turns remains distinct.
 func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, item domain.ConversationItem) (domain.ConversationItem, error) {
@@ -289,9 +297,7 @@ func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, i
 		return domain.ConversationItem{}, err
 	}
 	var messageID string
-	err = tx.QueryRowContext(ctx, `
-		SELECT id FROM messages WHERE task_id=? AND turn_id=? AND role='assistant'
-		ORDER BY created_at,id LIMIT 1`, message.TaskID, message.TurnID).Scan(&messageID)
+	err = tx.QueryRowContext(ctx, finalReplyFindMessageSQL, message.TaskID, message.TurnID).Scan(&messageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO messages(id,task_id,turn_id,role,sender,content,created_at) VALUES(?,?,?,?,?,?,?)`,
 			message.ID, message.TaskID, message.TurnID, message.Role, message.Sender, message.Content, timeString(message.CreatedAt)); err != nil {
@@ -304,7 +310,7 @@ func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, i
 		message.Sender, message.Content, timeString(message.CreatedAt), messageID); err != nil {
 		return domain.ConversationItem{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE task_id=? AND turn_id=? AND role='assistant' AND id<>?`, message.TaskID, message.TurnID, messageID); err != nil {
+	if _, err := tx.ExecContext(ctx, finalReplyDeleteMessagesSQL, message.TaskID, message.TurnID, messageID); err != nil {
 		return domain.ConversationItem{}, err
 	}
 	var existingID string

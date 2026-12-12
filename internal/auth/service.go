@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -42,6 +43,7 @@ type Service struct {
 	sessionTTL     time.Duration
 	passwordParams PasswordParams
 	now            func() time.Time
+	touchInFlight  atomic.Bool
 }
 
 type LoginResult struct {
@@ -182,8 +184,17 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (domain.Ses
 	if !session.RevokedAt.IsZero() || !session.ExpiresAt.After(now) {
 		return domain.Session{}, ErrUnauthorized
 	}
+	// LastSeen is informational. Authentication must not wait behind writes,
+	// and repeated polls for an active session need at most one update per minute.
+	if now.Sub(session.LastSeen) >= time.Minute && s.touchInFlight.CompareAndSwap(false, true) {
+		go func(sessionID string) {
+			defer s.touchInFlight.Store(false)
+			touchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			_ = s.repository.TouchSession(touchCtx, sessionID, now.Format(time.RFC3339Nano))
+		}(session.ID)
+	}
 	session.LastSeen = now
-	_ = s.repository.TouchSession(ctx, session.ID, now.Format(time.RFC3339Nano))
 	return session, nil
 }
 

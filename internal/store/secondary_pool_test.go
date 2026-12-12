@@ -57,8 +57,9 @@ func assertPoolPragmas(t *testing.T, label string, database *sql.DB) {
 func TestOpenSecondarySharesFileAndPragmas(t *testing.T) {
 	ctx := context.Background()
 	web, syncStore := openTestPoolPair(t)
-	assertPoolPragmas(t, "web", web.db)
-	assertPoolPragmas(t, "sync", syncStore.db)
+	assertPoolPragmas(t, "web reader", web.db.reader)
+	assertPoolPragmas(t, "shared writer", web.db.writer)
+	assertPoolPragmas(t, "sync reader", syncStore.db.reader)
 
 	now := time.Now().UTC()
 	if err := syncStore.PutSyncSettings(ctx, domain.SyncSettings{
@@ -89,8 +90,8 @@ func TestSharedPoolReadBlocksBehindLongTransaction(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = shared.Close() })
 	// The legacy server used exactly one connection for Web and sync.
-	shared.db.SetMaxOpenConns(1)
-	shared.db.SetMaxIdleConns(1)
+	shared.db.reader.SetMaxOpenConns(1)
+	shared.db.reader.SetMaxIdleConns(1)
 
 	tx, err := shared.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -258,16 +259,14 @@ func TestConcurrentWebReadsDuringSyncWriteTransaction(t *testing.T) {
 	}
 }
 
-// TestWebReadsStayAvailableWhileWebWriteWaitsForSync reproduces the remaining
-// single-connection hazard: with sync holding the write lock, a Web write can
-// wait up to busy_timeout. If that write owned the only Web connection, every
-// read behind it would queue for the same window. The bounded Web pool must
-// keep other connections available for reads.
+// TestWebReadsStayAvailableWhileWebWriteWaitsForSync holds the shared
+// writer while another write queues, then verifies WAL reads can finish
+// before either write commits.
 func TestWebReadsStayAvailableWhileWebWriteWaitsForSync(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	web, syncStore := openTestPoolPair(t)
-	if _, err := web.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS web_wait_hold(id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := web.db.ExecContext(ctx, `CREATE TABLE web_wait_hold(id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -275,70 +274,51 @@ func TestWebReadsStayAvailableWhileWebWriteWaitsForSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO web_wait_hold(id,value) VALUES(1,'sync')`); err != nil {
 		t.Fatal(err)
 	}
-	const hold = 1200 * time.Millisecond
-	released := make(chan struct{})
-	go func() {
-		defer close(released)
-		time.Sleep(hold)
-		_ = tx.Commit()
-	}()
 
+	waitCount := web.db.writer.Stats().WaitCount
 	webWriteDone := make(chan error, 1)
 	go func() {
 		_, err := web.db.ExecContext(ctx, `INSERT INTO web_wait_hold(id,value) VALUES(2,'web')`)
 		webWriteDone <- err
 	}()
-	// Give the Web write time to reach SQLite and start waiting on the writer.
-	time.Sleep(200 * time.Millisecond)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for web.db.writer.Stats().WaitCount == waitCount {
+		select {
+		case err := <-webWriteDone:
+			t.Fatalf("Web write completed before the sync writer committed: %v", err)
+		case <-ctx.Done():
+			t.Fatal("Web write did not join the writer queue")
+		case <-ticker.C:
+		}
+	}
 
+	readCtx, cancelReads := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelReads()
 	const readers = 24
-	start := make(chan struct{})
 	var wg sync.WaitGroup
-	latencies := make([]time.Duration, readers)
-	readErrs := make([]error, readers)
-	started := time.Now()
-	for index := 0; index < readers; index++ {
-		wg.Add(1)
-		go func(index int) {
-			defer wg.Done()
-			<-start
-			readStarted := time.Now()
+	for range readers {
+		wg.Go(func() {
 			var count int
-			readErrs[index] = web.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM web_wait_hold`).Scan(&count)
-			latencies[index] = time.Since(readStarted)
-		}(index)
+			if err := web.db.QueryRowContext(readCtx, `SELECT COUNT(*) FROM web_wait_hold`).Scan(&count); err != nil || count != 0 {
+				t.Errorf("Web read during sync transaction: count=%d err=%v", count, err)
+			}
+		})
 	}
-	close(start)
 	wg.Wait()
-	total := time.Since(started)
-
-	var slowest time.Duration
-	for index := range readers {
-		if readErrs[index] != nil {
-			t.Fatalf("reader %d failed while a Web write waited for sync: %v", index, readErrs[index])
-		}
-		if latencies[index] > slowest {
-			slowest = latencies[index]
-		}
-	}
-	t.Logf("%d Web reads finished in %v (slowest %v) while a Web write waited for the sync writer", readers, total.Round(time.Millisecond), slowest.Round(time.Millisecond))
-	if slowest > hold/2 {
-		t.Fatalf("a Web read waited %v behind the blocked Web write (sync hold %v)", slowest, hold)
-	}
-
-	if err := <-webWriteDone; err != nil {
-		t.Fatalf("Web write did not recover after sync released the writer lock: %v", err)
-	}
-	<-released
-	var count int
-	if err := web.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM web_wait_hold`).Scan(&count); err != nil {
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 {
-		t.Fatalf("row count after sync and Web writes = %d, want 2", count)
+	if err := <-webWriteDone; err != nil {
+		t.Fatalf("Web write did not recover after sync released the writer: %v", err)
+	}
+	var count int
+	if err := web.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM web_wait_hold`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("row count after sync and Web writes = %d, err=%v, want 2", count, err)
 	}
 }
 
@@ -363,7 +343,7 @@ func TestConcurrentCrossPoolReadModifyWrite(t *testing.T) {
 			database = syncStore.db
 		}
 		wg.Add(1)
-		go func(database *sql.DB) {
+		go func(database *sqlitePools) {
 			defer wg.Done()
 			<-start
 			for attempt := 0; attempt < perWorker; attempt++ {

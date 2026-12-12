@@ -39,20 +39,15 @@ import (
 // connection setting.
 const sqliteConnectionOptions = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
 
-// webPoolConnections bounds the Web API pool. The pool is bounded on purpose:
-// SQLite allows one writer, so more connections do not increase write
-// throughput, and a read request must still be able to run while a write waits
-// out SQLite's busy timeout. In-memory databases are pinned to one connection
-// because every connection would otherwise get a separate database.
+// Web reads use WAL snapshots on a pool reserved for readers. In-process
+// writes queue separately on one connection before entering SQLite.
 const webPoolConnections = 4
 
-// syncPoolConnections keeps scheduled sync serialized on one connection. Its
-// isolation from Web traffic comes from using a second pool, not from
-// parallelism inside sync itself.
+// Scheduled sync has its own read connection for long export snapshots.
 const syncPoolConnections = 1
 
 type Store struct {
-	db      *sql.DB
+	db      *sqlitePools
 	dataDir string
 	path    string
 
@@ -113,17 +108,27 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
-	db, err := openSQLiteDB(path)
+	writer, err := openSQLiteDB(path)
 	if err != nil {
 		return nil, err
 	}
-	result := &Store{db: db, dataDir: filepath.Dir(path), path: path}
+	result := &Store{db: &sqlitePools{reader: writer, writer: writer}, dataDir: filepath.Dir(path), path: path}
 	if err := result.migrate(ctx); err != nil {
-		db.Close()
+		writer.Close()
 		return nil, err
 	}
+	if !isMemoryDatabase(path) {
+		writer.SetMaxOpenConns(1)
+		writer.SetMaxIdleConns(1)
+		reader, err := openSQLitePool(sqliteQueryOnly(path), webPoolConnections)
+		if err != nil {
+			writer.Close()
+			return nil, err
+		}
+		result.db.reader, result.db.ownsWriter = reader, true
+	}
 	if err := result.openHardwareIO(); err != nil {
-		db.Close()
+		result.db.Close()
 		return nil, err
 	}
 	return result, nil
@@ -148,7 +153,7 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, dataDir: filepath.Dir(absolute), path: absolute}, nil
+	return &Store{db: &sqlitePools{reader: db, writer: db}, dataDir: filepath.Dir(absolute), path: absolute}, nil
 }
 
 func openSQLiteDB(path string) (*sql.DB, error) {
@@ -180,20 +185,23 @@ func openSQLitePool(path string, maxConnections int) (*sql.DB, error) {
 }
 
 func sqliteDSN(path string) string {
-	if strings.ContainsRune(path, '?') {
-		return path + "&" + sqliteConnectionOptions
-	}
-	return path + "?" + sqliteConnectionOptions
+	return appendSQLiteOptions(path, sqliteConnectionOptions)
 }
 
-// OpenSecondary opens an independent single-connection pool for the same
-// SQLite file. The periodic sync worker uses it so its long export/pull phases
-// cannot occupy the Web API pool. The pools share WAL, busy_timeout and
-// foreign_keys settings; they do not share transactions.
-//
-// The caller owns the returned Store and must close it; closing it does not
-// close the Store it was opened from. Migrations are not re-run because the
-// primary Store has already opened the file.
+func sqliteQueryOnly(path string) string {
+	return appendSQLiteOptions(path, "_pragma=query_only(1)")
+}
+
+func appendSQLiteOptions(path, options string) string {
+	if strings.ContainsRune(path, '?') {
+		return path + "&" + options
+	}
+	return path + "?" + options
+}
+
+// OpenSecondary reserves a read pool for sync over the same WAL file. It
+// shares the primary writer so sync mutations queue with other local writes.
+// Close the secondary before closing its primary Store.
 func (s *Store) OpenSecondary(ctx context.Context) (*Store, error) {
 	if s == nil || s.path == "" {
 		return nil, errors.New("secondary store requires an open file-backed database")
@@ -201,11 +209,11 @@ func (s *Store) OpenSecondary(ctx context.Context) (*Store, error) {
 	if isMemoryDatabase(s.path) {
 		return nil, errors.New("secondary store requires a file-backed database")
 	}
-	db, err := openSQLitePool(s.path, syncPoolConnections)
+	db, err := openSQLitePool(sqliteQueryOnly(s.path), syncPoolConnections)
 	if err != nil {
 		return nil, err
 	}
-	secondary := &Store{db: db, dataDir: s.dataDir, path: s.path, hardwareIO: s.hardwareIO}
+	secondary := &Store{db: &sqlitePools{reader: db, writer: s.db.writer}, dataDir: s.dataDir, path: s.path, hardwareIO: s.hardwareIO}
 	var journal string
 	var foreignKeys, busyTimeout int
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
@@ -249,14 +257,13 @@ func (s *Store) Close() error {
 	return errors.Join(s.db.Close(), hardwareErr)
 }
 
-// PoolStats reports connection pool counters for this Store. It is used by the
-// slow-request log to distinguish time spent waiting for a connection from time
-// spent executing the query.
+// PoolStats reports cumulative read-pool counters for this Store. These
+// counters include concurrent requests and exclude time inside SQLite.
 func (s *Store) PoolStats() sql.DBStats {
 	if s == nil || s.db == nil {
 		return sql.DBStats{}
 	}
-	return s.db.Stats()
+	return s.db.reader.Stats()
 }
 
 // ErrDatabaseUnavailable identifies a failed database operation whose cause

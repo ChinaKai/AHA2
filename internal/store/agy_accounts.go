@@ -230,7 +230,7 @@ var ErrAgyAccountInUse = errors.New("agy account is in use by a running Turn")
 // block deletion; the caller separately refuses accounts locked by a running
 // Turn.
 func (s *Store) MarkAgyAccountForDeletion(ctx context.Context, id string) (domain.AgyAccount, error) {
-	return scanAgyAccount(s.db.QueryRowContext(ctx, `
+	return scanAgyAccount(s.db.QueryRowWriteContext(ctx, `
 		UPDATE agy_accounts SET deletion_pending=1 WHERE id=? AND status<>'deleted'
 		RETURNING `+agyAccountColumns, id))
 }

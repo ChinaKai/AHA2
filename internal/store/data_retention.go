@@ -195,7 +195,7 @@ func (s *Store) PurgeProgress(kind string) domain.DatabasePurgeProgress {
 // to exercise the abort path.
 var databasePurgeBackup = func(ctx context.Context, s *Store, category string) (string, error) {
 	prefix := "database-cleanup-" + category
-	path, err := s.backupDatabaseTo(ctx, s.db, prefix)
+	path, err := s.backupDatabaseTo(ctx, prefix)
 	if err != nil {
 		return "", err
 	}

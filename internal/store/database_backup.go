@@ -23,15 +23,14 @@ var databaseCompactRowCountTables = []string{
 	"data_retention_settings",
 }
 
-// sqlExecer is *sql.DB or *sql.Conn. Cleanup backups run through the ordinary
-// pool; offline compaction uses its exclusive-lock connection.
+// sqlExecer is the part of a SQLite connection or transaction needed for writes.
 type sqlExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
 // backupDatabaseTo writes a consistent VACUUM INTO snapshot under
 // <dataDir>/backups/<prefix>-<timestamp>/aha2.db and returns its path.
-func (s *Store) backupDatabaseTo(ctx context.Context, exec sqlExecer, prefix string) (string, error) {
+func (s *Store) backupDatabaseTo(ctx context.Context, prefix string) (string, error) {
 	if s.path == "" || isMemoryDatabase(s.path) {
 		return "", errors.New("cleanup backup requires a file-backed database")
 	}
@@ -51,7 +50,14 @@ func (s *Store) backupDatabaseTo(ctx context.Context, exec sqlExecer, prefix str
 		return "", fmt.Errorf("create %s backup directory: %w", prefix, err)
 	}
 	backupPath := filepath.Join(target, "aha2.db")
-	if _, err := exec.ExecContext(ctx, `VACUUM INTO ?`, backupPath); err != nil {
+	// VACUUM INTO reads the source and writes the destination. Use a dedicated
+	// connection so a large copy does not occupy the serving writer or a Web reader.
+	backup, err := openSQLitePool(s.path, 1)
+	if err != nil {
+		return "", err
+	}
+	defer backup.Close()
+	if _, err := backup.ExecContext(ctx, `VACUUM INTO ?`, backupPath); err != nil {
 		return "", fmt.Errorf("backup database before %s: %w", prefix, err)
 	}
 	if err := os.Chmod(backupPath, 0o600); err != nil {

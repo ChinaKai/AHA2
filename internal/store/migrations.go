@@ -4482,6 +4482,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateRemoteStreamPlaceholders(ctx); err != nil {
 		return fmt.Errorf("apply schema v192 remote stream placeholders: %w", err)
 	}
+	if err := s.migrateTurnCloseoutIndexes(ctx); err != nil {
+		return fmt.Errorf("apply schema v193 turn closeout indexes: %w", err)
+	}
 	return nil
 }
 

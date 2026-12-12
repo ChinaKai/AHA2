@@ -35,7 +35,7 @@ func TestOfflineCompactionLargeDatabaseWindows(t *testing.T) {
 	if _, err := database.db.ExecContext(ctx, `CREATE TABLE large_payload(id INTEGER PRIMARY KEY, data BLOB)`); err != nil {
 		t.Fatal(err)
 	}
-	statement, err := database.db.PrepareContext(ctx, `INSERT INTO large_payload(data) VALUES(?)`)
+	statement, err := database.db.writer.PrepareContext(ctx, `INSERT INTO large_payload(data) VALUES(?)`)
 	if err != nil {
 		t.Fatal(err)
 	}

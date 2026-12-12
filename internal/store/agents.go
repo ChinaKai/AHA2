@@ -809,17 +809,16 @@ func (s *Store) ClaimOwnerInboxForTurn(
 	return s.claimLiveInbox(ctx, taskID, agentID, roundID, turnID, after, limit, true)
 }
 
+const markLiveInboxProcessedSQL = `
+	UPDATE agent_inbox SET status='processed',processed_at=?
+	WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND status='delivered_in_turn'
+	  AND source_kind NOT IN (` + liveInboxResultSources + `)`
+
 func (s *Store) MarkLiveInboxProcessedForTurn(ctx context.Context, turnID string, processedAt time.Time) error {
 	if turnID == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE agent_inbox
-		SET status='processed',processed_at=?
-		WHERE delivered_turn_id=? AND status='delivered_in_turn'
-		  AND source_kind NOT IN (`+liveInboxResultSources+`)`,
-		timeString(processedAt), turnID,
-	)
+	_, err := s.db.ExecContext(ctx, markLiveInboxProcessedSQL, timeString(processedAt), turnID)
 	return err
 }
 
@@ -1002,12 +1001,11 @@ func (s *Store) AllPendingAgents(ctx context.Context) ([]PendingAgent, error) {
 	return result, rows.Err()
 }
 
+const pendingTaskInboxSQL = `SELECT COUNT(*) FROM agent_inbox WHERE task_id=? AND status='pending'`
+
 func (s *Store) PendingInboxCount(ctx context.Context, taskID string) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM agent_inbox WHERE task_id=? AND status='pending'`,
-		taskID,
-	).Scan(&count)
+	err := s.db.QueryRowContext(ctx, pendingTaskInboxSQL, taskID).Scan(&count)
 	return count, err
 }
 

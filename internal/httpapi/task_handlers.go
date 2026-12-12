@@ -177,37 +177,14 @@ func (s *Server) applyTaskTokenTotals(ctx context.Context, tasks []domain.Task) 
 			ids = append(ids, task.ID)
 		}
 	}
-	turnsByTask, err := s.store.ListTurnTokenUsageForTasks(ctx, ids)
+	totals, err := s.store.TaskListTokenTotals(ctx, ids)
 	if err != nil {
 		return
-	}
-	sessionsByTask, err := s.store.ListBackendSessionsForTasks(ctx, ids)
-	if err != nil {
-		return
-	}
-	snapshotIDs := make([]string, 0)
-	seenSnapshots := map[string]bool{}
-	for _, turns := range turnsByTask {
-		for _, turn := range turns {
-			if turn.RuntimeConfigSnapshotID != "" && !seenSnapshots[turn.RuntimeConfigSnapshotID] {
-				seenSnapshots[turn.RuntimeConfigSnapshotID] = true
-				snapshotIDs = append(snapshotIDs, turn.RuntimeConfigSnapshotID)
-			}
-		}
-	}
-	snapshots, err := s.store.RuntimeSnapshotsByIDs(ctx, snapshotIDs)
-	if err != nil {
-		return
-	}
-	backends := make(map[string]string, len(snapshots))
-	for id, snapshot := range snapshots {
-		backends[id] = snapshot.Backend
 	}
 	for index := range tasks {
-		if tasks[index].OwnerDeviceID != "" {
-			continue
+		if tasks[index].OwnerDeviceID == "" {
+			tasks[index].TotalTokens = int64(totals[tasks[index].ID])
 		}
-		tasks[index].TotalTokens = int64(taskTotalTokens(turnsByTask[tasks[index].ID], sessionsByTask[tasks[index].ID], backends))
 	}
 }
 

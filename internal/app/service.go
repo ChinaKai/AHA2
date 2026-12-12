@@ -3380,14 +3380,6 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 			return
 		}
 	}
-	pending, err := s.store.PendingInboxCount(ctx, taskID)
-	if err != nil || pending > 0 {
-		return
-	}
-	openCollaborations, err := s.store.OpenCollaborationBatchCountForRound(ctx, roundID)
-	if err != nil || openCollaborations > 0 {
-		return
-	}
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		return
@@ -3407,7 +3399,8 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 		round.Status = domain.RoundFailed
 		nextTaskStatus = domain.TaskFailed
 	}
-	if err := s.store.UpdateRound(ctx, round, previous); err != nil {
+	settled, err := s.store.SettleRound(ctx, round, previous, turns[len(turns)-1].Sequence)
+	if err != nil || !settled {
 		return
 	}
 	// Recovery can settle a superseded collaboration Round after a later

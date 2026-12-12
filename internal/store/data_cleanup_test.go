@@ -352,14 +352,22 @@ func TestDatabaseCleanupBacksUpBeforeDeletingAndAbortsOnBackupFailure(t *testing
 	if _, err := os.Stat(result.BackupPath); err != nil {
 		t.Fatalf("conversation cleanup backup missing: %v", err)
 	}
-	if _, err := database.db.Exec(`ATTACH DATABASE ? AS backup_check`, result.BackupPath); err != nil {
+	conn, err := database.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS backup_check`, result.BackupPath); err != nil {
 		t.Fatal(err)
 	}
 	var backedUp int
-	if err := database.db.QueryRow(`SELECT COUNT(*) FROM backup_check.conversation_items`).Scan(&backedUp); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM backup_check.conversation_items`).Scan(&backedUp); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.db.Exec(`DETACH DATABASE backup_check`); err != nil {
+	if _, err := conn.ExecContext(ctx, `DETACH DATABASE backup_check`); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if backedUp != 1 {
@@ -378,7 +386,7 @@ func TestDatabaseCleanupBacksUpBeforeDeletingAndAbortsOnBackupFailure(t *testing
 		t.Fatalf("backup failure did not abort: result=%#v err=%v", result, err)
 	}
 	var remaining int
-	if err := database.db.QueryRow(`SELECT COUNT(*) FROM conversation_items`).Scan(&remaining); err != nil || remaining != 1 {
+	if err := database.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversation_items`).Scan(&remaining); err != nil || remaining != 1 {
 		t.Fatalf("rows after failed backup=%d err=%v", remaining, err)
 	}
 

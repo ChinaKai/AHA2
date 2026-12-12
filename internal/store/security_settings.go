@@ -27,14 +27,14 @@ func (s *Store) UpdateSecuritySettings(ctx context.Context, item domain.Security
 	if item.UpdatedAt.IsZero() {
 		item.UpdatedAt = time.Now().UTC()
 	}
-	return scanSecuritySettings(s.db.QueryRowContext(ctx, `
+	return scanSecuritySettings(s.db.QueryRowWriteContext(ctx, `
 		INSERT INTO security_settings(id,validate_origin,access_scope,updated_at) VALUES(1,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET validate_origin=excluded.validate_origin,access_scope=excluded.access_scope,updated_at=excluded.updated_at
 		RETURNING `+securitySettingsColumns, boolInt(item.ValidateOrigin), domain.NormalizeAccessScope(item.AccessScope), timeString(item.UpdatedAt)))
 }
 
 func (s *Store) UpdateWorkspaceTerminalSettings(ctx context.Context, enabled *bool, externalOrigin *string) (domain.SecuritySettings, error) {
-	return scanSecuritySettings(s.db.QueryRowContext(ctx,
+	return scanSecuritySettings(s.db.QueryRowWriteContext(ctx,
 		`UPDATE security_settings SET workspace_terminal_lan=COALESCE(?,workspace_terminal_lan),
 			workspace_terminal_external_origin=COALESCE(?,workspace_terminal_external_origin),
 			updated_at=? WHERE id=1 RETURNING `+securitySettingsColumns,

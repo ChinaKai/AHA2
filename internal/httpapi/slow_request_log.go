@@ -51,9 +51,9 @@ func slowRequestLogHandler(logger *slog.Logger, threshold time.Duration, next ht
 	return slowRequestLogHandlerWithStats(logger, threshold, nil, next)
 }
 
-// slowRequestLogHandlerWithStats optionally samples pool counters around the
-// request. The delta separates time spent waiting for a database connection
-// (db_wait) from time spent executing the request and its queries.
+// slowRequestLogHandlerWithStats optionally samples cumulative read-pool
+// counters. The delta (db_wait) includes all requests waiting during the same
+// window and excludes SQLite execution and writer-queue time.
 func slowRequestLogHandlerWithStats(logger *slog.Logger, threshold time.Duration, stats func() sql.DBStats, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		var before sql.DBStats

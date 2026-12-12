@@ -233,22 +233,24 @@ func petInsightsSpread(index, count int) time.Duration {
 	return time.Duration(int64(index)*60*24*3600/int64(count)) * time.Second
 }
 
-// rawConn returns one pooled connection with foreign keys off, so fixtures
+// rawConn opens a separate connection with foreign keys off, so fixtures
 // can write Turns and inbox rows without their parent rows. The pragma is
 // per connection, which is why it must not go through the pool.
 func rawConn(t *testing.T, database *Store) *sql.Conn {
 	t.Helper()
-	conn, err := database.db.Conn(context.Background())
+	pool, err := openSQLitePool(database.path, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = pool.Close() })
+	conn, err := pool.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if _, err := conn.ExecContext(context.Background(), `PRAGMA foreign_keys=OFF`); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`)
-		_ = conn.Close()
-	})
 	return conn
 }
 

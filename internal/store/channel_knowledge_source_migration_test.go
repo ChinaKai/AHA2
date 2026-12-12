@@ -27,9 +27,6 @@ func TestChannelKnowledgeGrantMigrationCopiesRowsAndKeepsOtherForeignKeys(t *tes
 	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`)
-	}()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -62,6 +59,9 @@ func TestChannelKnowledgeGrantMigrationCopiesRowsAndKeepsOtherForeignKeys(t *tes
 		t.Fatal(err)
 	}
 	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
 

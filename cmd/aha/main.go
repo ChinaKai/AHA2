@@ -477,10 +477,9 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 			"runtime_write", options.knowledgeVaultRuntimeWrite,
 			"read_projects", app.KnowledgeVaultReadScope())
 	}
-	// The periodic sync worker gets its own pool over the same WAL file. Long
-	// export/pull phases no longer occupy the Web API connection; writes still
-	// serialize through SQLite with busy_timeout and an immediate transaction
-	// lock. Close order matters: this handle closes before the primary one.
+	// The periodic sync worker gets a separate read pool for its WAL
+	// snapshots. Its writes share the primary writer. Close this handle
+	// before the primary one.
 	syncDatabase, err := database.OpenSecondary(ctx)
 	if err != nil {
 		return fmt.Errorf("open sync database: %w", err)
