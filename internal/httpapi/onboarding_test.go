@@ -145,7 +145,9 @@ func TestOnboardingHTTPManagedWorkspaceReadOnlyDraftAndPersistentDismissal(t *te
 		response = requestJSON(t, client, http.MethodPost, base+"/task", payload, csrf)
 		var reply struct{ Task domain.Task }
 		decodeResponse(t, response, &reply)
-		if response.StatusCode != http.StatusOK || reply.Task.ID == "" || reply.Task.Status != domain.TaskDraft ||
+		// Older clients send no start_mode; the guide now starts the task
+		// right after verifying its read-only permissions.
+		if response.StatusCode != http.StatusOK || reply.Task.ID == "" || reply.Task.Status == domain.TaskDraft ||
 			reply.Task.Isolation != "inplace" || reply.Task.CollaborationMode != "single" || reply.Task.MaxAgents != 1 {
 			t.Fatalf("read-only task: %d %+v", response.StatusCode, reply)
 		}
@@ -196,5 +198,86 @@ func TestOnboardingHTTPManagedWorkspaceReadOnlyDraftAndPersistentDismissal(t *te
 	response.Body.Close()
 	if view := read(); view.ShowAutomatically || view.DismissedAt == nil || !view.DismissedAt.Equal(*firstDismissed) {
 		t.Fatalf("dismissal after restart/new browser: %+v", view)
+	}
+}
+
+func TestOnboardingHTTPRecheckDirectoryReasonsAndPetActivation(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := onboardingTestExecutor{codex: filepath.Join(dataDir, "missing-codex"), missing: filepath.Join(dataDir, "missing-cli")}
+	service := app.NewService(database, nil, executor)
+	server := httptest.NewServer(New(Config{Store: database, App: service, Auth: auth.NewService(database, "setup-test", time.Hour)}).Handler())
+	t.Cleanup(func() { server.Close(); _ = service.Shutdown(ctx); _ = database.Close() })
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar}
+	base := server.URL + "/api/v1/onboarding"
+	response := requestJSON(t, client, http.MethodPost, base+"/pet", map[string]string{"model_source": "official"}, "")
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous pet activation status = %d", response.StatusCode)
+	}
+	response.Body.Close()
+	csrf := registerOwner(t, client, server.URL)
+
+	// "Recheck" is the same read plus re-detection; both list the four
+	// backends in a fixed order.
+	response = requestJSON(t, client, http.MethodGet, base+"?refresh=1", nil, "")
+	var view app.OnboardingView
+	decodeResponse(t, response, &view)
+	if response.StatusCode != http.StatusOK || len(view.Backends) != 4 {
+		t.Fatalf("recheck: %d %+v", response.StatusCode, view.Backends)
+	}
+	for index, id := range []string{"claude", "codex", "agy", "dsh"} {
+		if view.Backends[index].ID != id || view.Backends[index].CLIInstalled {
+			t.Fatalf("backend %d = %+v", index, view.Backends[index])
+		}
+	}
+
+	file := filepath.Join(dataDir, "plain.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct{ path, reason string }{
+		{"relative/path", "relative"},
+		{filepath.Join(dataDir, "absent"), "missing"},
+		{file, "not_directory"},
+	} {
+		response = requestJSON(t, client, http.MethodPost, base+"/workspace", map[string]string{"root_path": check.path}, csrf)
+		var reply struct{ Error, Reason string }
+		decodeResponse(t, response, &reply)
+		if response.StatusCode != http.StatusBadRequest || reply.Error != "onboarding_directory_unavailable" || reply.Reason != check.reason {
+			t.Fatalf("%s: %d %+v", check.path, response.StatusCode, reply)
+		}
+	}
+	project := t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	response = requestJSON(t, client, http.MethodPost, base+"/workspace", map[string]string{"name": "Project", "root_path": project}, csrf)
+	var added struct {
+		Workspace domain.Workspace `json:"workspace"`
+		IsGit     bool             `json:"is_git"`
+	}
+	decodeResponse(t, response, &added)
+	if response.StatusCode != http.StatusOK || !added.IsGit || added.Workspace.RootPath != project {
+		t.Fatalf("existing git folder: %d %+v", response.StatusCode, added)
+	}
+
+	response = requestJSON(t, client, http.MethodPost, base+"/pet", map[string]string{"model_source": "official"}, "")
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("pet activation without CSRF status = %d", response.StatusCode)
+	}
+	response.Body.Close()
+	response = requestJSON(t, client, http.MethodPost, base+"/pet", map[string]string{"model_source": "nonsense"}, csrf)
+	var refused struct{ Error string }
+	decodeResponse(t, response, &refused)
+	if response.StatusCode != http.StatusConflict || refused.Error != "onboarding_model_unavailable" {
+		t.Fatalf("unknown model source: %d %+v", response.StatusCode, refused)
 	}
 }

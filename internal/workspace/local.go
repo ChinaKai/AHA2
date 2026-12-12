@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,10 +94,14 @@ func executableNames(executable string) []string {
 // ~/.bashrc or ~/.profile. Without this, a CLI installed to ~/.local/bin (for
 // example DSH from its installer) looks missing to workspace detection and to
 // every Turn, even though the operator can run it in a terminal.
+//
+// The search path is rebuilt on every call (see host_path.go): on Windows it
+// also merges the live registry PATH, so a CLI installed after AHA started is
+// found without restarting the service.
 func localEnvironment(base []string, overrides map[string]string) []string {
 	env := mergeEnvironment(base, nil)
-	if dirs := localPathDirectories(); len(dirs) > 0 {
-		env = mergeEnvironment(env, map[string]string{"PATH": prependPathDirectories(environmentValue(env, "PATH"), dirs)})
+	if path := currentHostPathSources().searchPath(environmentValue(env, "PATH")); path != "" {
+		env = mergeEnvironment(env, map[string]string{"PATH": path})
 	}
 	// An explicit command environment always wins over the inherited PATH.
 	return mergeEnvironment(env, overrides)
@@ -107,24 +110,7 @@ func localEnvironment(base []string, overrides map[string]string) []string {
 // localPathDirectories lists user-level binary directories that are normally
 // only added by an interactive shell profile.
 func localPathDirectories() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return nil
-	}
-	dirs := []string{filepath.Join(home, ".local", "bin")}
-	if runtime.GOOS == "windows" {
-		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-			dirs = append(dirs, filepath.Join(appData, "npm"))
-		}
-		return dirs
-	}
-	dirs = append(dirs, filepath.Join(home, "bin"))
-	matches, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin"))
-	if err == nil {
-		sort.Strings(matches)
-		dirs = append(dirs, matches...)
-	}
-	return dirs
+	return currentHostPathSources().userDirectories()
 }
 
 // environmentValue reads an environment entry case-insensitively.

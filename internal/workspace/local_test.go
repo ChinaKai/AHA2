@@ -69,7 +69,9 @@ func TestLocalEnvironmentKeepsExistingPathAndHonorsOverride(t *testing.T) {
 	if !strings.HasPrefix(path, filepath.Join(home, ".local", "bin")) {
 		t.Fatalf("expected ~/.local/bin prepended, got %q", path)
 	}
-	if !strings.HasSuffix(path, "/usr/bin:/bin") {
+	// System package-manager directories may follow, but the inherited
+	// entries keep their order and are not shadowed by them.
+	if !strings.Contains(path, ":/usr/bin:/bin") {
 		t.Fatalf("expected original PATH preserved, got %q", path)
 	}
 

@@ -464,14 +464,47 @@ export interface Model {
   capabilities?: Record<string, unknown>;
 }
 
+export interface OnboardingSource {
+  key: string;
+  kind: "workspace_login" | "managed_account" | "provider";
+  backend: string;
+  model_source: string;
+  model_id?: string;
+  wire_model?: string;
+  account_mode?: string;
+  codex_account_id?: string;
+  claude_account_id?: string;
+  agy_account_id?: string;
+  label: string;
+  ready: boolean;
+  reason?: string;
+  updated_at?: string;
+}
+
+export interface OnboardingBackend {
+  id: string;
+  name: string;
+  cli_installed: boolean;
+  cli_path?: string;
+  cli_version?: string;
+  workspace_login: "logged_in" | "not_logged_in" | "unknown" | "unsupported" | string;
+  sources: OnboardingSource[];
+  ready: boolean;
+}
+
 export interface OnboardingView {
   onboarding_dismissed_at: string | null;
   show_automatically: boolean;
   backend_cli: Record<string, boolean>;
   models: {id: string; name: string; backend: string; updated_at: string}[];
+  backends?: OnboardingBackend[];
+  recommended?: OnboardingSource;
+  proxy?: {mode: string; enabled: boolean; address?: string};
+  pet?: {enabled: boolean; model_configured: boolean; model_available: boolean; model_label?: string; reason?: string; activated: boolean; name?: string; task_id?: string};
   workspaces: Workspace[];
   task_id?: string;
   task_workspace_id?: string;
+  task_status?: string;
   task_error?: string;
 }
 

@@ -844,12 +844,22 @@ let loadingOnboarding: Promise<OnboardingChecklist> | null = null;
 
 function loadOnboarding(): Promise<OnboardingChecklist> {
   if (onboarding) return Promise.resolve(onboarding);
-  return loadingOnboarding ??= import("./onboarding.js").then(({OnboardingChecklist}) => {
+  return loadingOnboarding ??= Promise.all([import("./onboarding.js"), loadStylesheet("/onboarding.css")]).then(([{OnboardingChecklist}]) => {
     onboarding = new OnboardingChecklist({
-      openModels: () => switchView("models"),
+      open: target => {
+        if (target === "browser" || target === "hardware" || target === "mail") {
+          state.resourcesTab = target;
+          switchView("resources");
+        } else switchView(target);
+      },
       openTask: id => { void openTask(id); },
       updateCatalog: async () => {
         await loadCoreData(true);
+        render();
+      },
+      // render() waits while a dialog is open; drop the bar right away.
+      returnChanged: () => {
+        if (!onboarding?.showReturn) document.querySelector(".onboarding-return-bar")?.remove();
         render();
       },
     });
@@ -2776,7 +2786,6 @@ async function openOnboardingChecklist(): Promise<void> {
   const guide = await loadOnboarding();
   if (!state.auth?.authenticated) return;
   guide.open();
-  switchView("tasks");
   guide.focus();
 }
 
@@ -4360,7 +4369,7 @@ function shell(content: string, options: {taskShell?: boolean; taskBand?: string
     ${taskShell ? "" : `<div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin="${SIDEBAR_MIN_WIDTH}" aria-valuemax="${SIDEBAR_MAX_WIDTH}" aria-valuenow="${state.sidebarWidth}" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>`}
     ${taskShell ? (options.taskBand || "") : ""}
     <header class="mobile-header"><div class="brand-lockup"><span class="brand-mark"><img src="/assets/aha-logo.svg" alt=""></span><strong>AHA</strong></div><button id="mobile-context" class="icon-button">${icon("menu")}</button></header>
-    <main class="workspace">${resourceStatusHTML()}${banner()}${content}</main>
+    <main class="workspace">${resourceStatusHTML()}${onboarding?.showReturn ? `<div class="onboarding-return-bar"><span>${t("onboarding.openDetail")}</span><button type="button" class="primary" data-onboarding-return>${t("onboarding.return")}</button></div>` : ""}${banner()}${content}</main>
     <button type="button" class="command-palette-fab" data-command-palette-open aria-label="${t("palette.ariaLabel")}（${commandPaletteShortcutLabel()}）" title="${t("palette.placeholder")}">${icon("search")}</button>
     <nav class="bottom-nav">${mobileNav.map(([view, glyph, label]) => navButton(view, glyph, label)).join("")}</nav>
   </div>`;
@@ -4755,7 +4764,7 @@ function modelsView(): string {
   }).join("");
   const codexPage = paginateItems(state.codexAccounts, state.codexAccountPage, CODEX_ACCOUNT_PAGE_SIZE);
   return shell(`<section class="page models-page">
-    ${pageHead(t("nav.models"), t("models.subtitle"), onboarding?.showModelReturn ? `<button type="button" data-onboarding-return>${t("onboarding.return")}</button>` : "")}
+    ${pageHead(t("nav.models"), t("models.subtitle"))}
     ${backendsPanelHTML()}
     <div class="provider-layout">
       <div class="provider-sidebar">
@@ -4780,7 +4789,7 @@ function advancedSettingsView(): string {
   if (!systemUpdatePage.loaded()) void systemUpdatePage.load();
   const language = normalizeLanguagePreference(state.generalSettings.language);
   return shell(`<section class="page advanced-settings-page">
-    <header class="page-head"><div><h1>${t("advanced.title")}</h1><p>${t("advanced.subtitle")}</p></div></header>
+    <header class="page-head"><div><h1>${t("advanced.title")}</h1><p>${t("advanced.subtitle")}</p></div><button type="button" data-onboarding-return>${t("onboarding.open")}</button></header>
     <section id="system-update" class="panel" style="width:min(900px,100%);margin-bottom:16px">${systemUpdatePage.loaded() ? "" : lazyPageState(systemUpdatePage)}</section>
     <section class="panel language-settings-panel">
       <div class="language-settings-copy">${icon("settings")}<div><strong>${t("language.title")}</strong><small>${t("language.desc")}</small></div></div>
@@ -8190,12 +8199,12 @@ function bindCommon(): void {
     switchView(button.dataset.view as View);
   }));
   document.querySelectorAll<HTMLElement>("[data-command-palette-open]").forEach(button => button.addEventListener("click", () => openCommandPalette()));
-  document.querySelector("[data-onboarding-return]")?.addEventListener("click", () => {
+  document.querySelectorAll("[data-onboarding-return]").forEach(button => button.addEventListener("click", () => {
     void openOnboardingChecklist().catch(() => {
       setMessage("error", t("onboarding.loadFailed"));
       render();
     });
-  });
+  }));
   document.querySelector<HTMLElement>("#retry-view-data")?.addEventListener("click", () => {
     void ensureViewData(state.view, true).then(() => render());
   });

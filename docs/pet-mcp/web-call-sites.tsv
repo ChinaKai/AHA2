@@ -316,6 +316,13 @@ web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/${acti
 web/src/main.ts	GET/see-source	/api/v1/events	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(item.task_id)}/attachments/${encodeURIComponent(item.id)}	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${taskID}/events?after=${after}	1
+web/src/onboarding.ts	GET/see-source	/api/v1/onboarding	1
+web/src/onboarding.ts	POST	/api/v1/onboarding/pet	1
+web/src/onboarding.ts	POST	/api/v1/onboarding/task	1
+web/src/onboarding.ts	POST	/api/v1/onboarding/workspace	1
+web/src/onboarding.ts	GET/see-source	/api/v1/onboarding?refresh=1	1
+web/src/onboarding.ts	GET/see-source	/api/v1/settings/proxy	1
+web/src/onboarding.ts	PUT	/api/v1/settings/proxy	1
 web/src/system_update.ts	GET/see-source	/api/v1/health	1
 web/src/system_update.ts	GET/see-source	/api/v1/system/update	1
 web/src/system_update.ts	POST	/api/v1/system/update/apply	1

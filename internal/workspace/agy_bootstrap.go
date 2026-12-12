@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -25,8 +24,7 @@ func BootstrapAgyCredential(ctx context.Context, binary, seed string, limit int)
 	if strings.TrimSpace(binary) == "" {
 		binary = "agy"
 	}
-	binary = resolveExecutable(binary, localEnvironment(os.Environ(), nil))
-	binary, err = exec.LookPath(binary)
+	binary, err = LookPathLive(binary)
 	if err != nil {
 		return "", ErrAgyBootstrapUnavailable
 	}
@@ -109,9 +107,11 @@ func BootstrapAgyCredential(ctx context.Context, binary, seed string, limit int)
 }
 
 func agyBootstrapEnvironment(dir string) []string {
-	env := []string{"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"}
+	// agy is often an npm shim that needs node; use the live host search path
+	// so a Node installed after AHA started is found too.
+	env := []string{"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1", "PATH=" + LocalSearchPath()}
 	for _, key := range []string{
-		"PATH", "SystemRoot", "WINDIR", "PATHEXT", "HTTPS_PROXY", "https_proxy",
+		"SystemRoot", "WINDIR", "PATHEXT", "HTTPS_PROXY", "https_proxy",
 		"HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
 	} {
 		if value, ok := os.LookupEnv(key); ok {

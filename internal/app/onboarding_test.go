@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,7 +33,7 @@ func TestOnboardingExistingDirectoryUsesHostPathWithoutCreatingFiles(t *testing.
 		t.Fatal(err)
 	}
 	file := filepath.Join(root, "unavailable")
-	if _, err := service.CreateOnboardingWorkspace(ctx, "Invalid directory", &file); err != ErrOnboardingDirectory {
+	if _, err := service.CreateOnboardingWorkspace(ctx, "Invalid directory", &file); !errors.Is(err, ErrOnboardingDirectory) {
 		t.Fatalf("using a file as a directory = %v", err)
 	}
 }

@@ -4166,6 +4166,9 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // stale read (isCurrent), invalidates before the reload and omits fast_mode
   // when the switch is disabled: 303,615 on 7c2f985, 303,658 after trimming.
   // Ceil to the next 256-byte boundary.
+  // task-1099 turns the setup guide into a dialog and moves all of its rules
+  // (and the return bar's) into onboarding.css, loaded with the guide chunk:
+  // 303,649 on 69bca59, 303,433 after. The budget stays.
   const FIRST_SCREEN_GZIP_BUDGET = 303872;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
@@ -4191,6 +4194,14 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   const viewerChunk = jsNames.find(name => name.startsWith("workspace_viewer."));
   assert.ok((await readFile(resolve(dist, viewerChunk), "utf8")).includes(repositoryNotice));
   assert.ok([...seen.values()].every(text => !text.includes(repositoryNotice)), "viewer copy stays in the lazy chunk");
+  const guideChunk = jsNames.find(name => name.startsWith("onboarding."));
+  const guideSource = await readFile(resolve(dist, guideChunk), "utf8");
+  assert.ok(guideSource.includes("onboarding-dialog") && guideSource.includes("Wake your pet"), "the setup guide renders from its lazy chunk");
+  assert.ok([...seen.values()].every(text => !text.includes("Wake your pet") && !text.includes("唤醒宠物")), "setup guide copy stays in the lazy chunk");
+  assert.ok([...seen.values()].some(text => text.includes('"/onboarding.css"')), "the guide stylesheet loads with the guide chunk");
+  const guideCSS = await readFile(resolve(dist, "onboarding.css"), "utf8");
+  assert.match(guideCSS, /dialog\.onboarding-dialog\{[^}]*width:min\(720px/);
+  assert.match(guideCSS, /\.onboarding-return-bar\{/);
   assert.ok(gzipped <= FIRST_SCREEN_GZIP_BUDGET, `first-screen JS gzip is ${gzipped} bytes`);
   const stylesheet = index.match(/rel="stylesheet" href="([^"]+)"/)?.[1];
   assert.match(stylesheet, /^\/styles\.[a-f0-9]{12}\.css$/);

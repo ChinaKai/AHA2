@@ -374,9 +374,11 @@ type Service struct {
 	petAutonomyNext     time.Time
 	petBrainRuns        map[string][]time.Time
 	onboardingMu        sync.Mutex
-	sharedContextMu     sync.Mutex
-	sharedContexts      map[string]*sharedContextState
-	latestShared        map[string]string
+	// onboardingLookPathFn replaces the live CLI lookup in tests.
+	onboardingLookPathFn func(string) (string, error)
+	sharedContextMu      sync.Mutex
+	sharedContexts       map[string]*sharedContextState
+	latestShared         map[string]string
 
 	// scheduleSnapshotHook is a test seam that runs after scheduleAgent has read
 	// the pending inbox snapshot and before it claims it. Production leaves it nil.

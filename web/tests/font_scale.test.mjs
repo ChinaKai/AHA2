@@ -156,7 +156,7 @@ test("every shipped px font size follows --font-scale", async () => {
   assert.match(css, /--font-scale: 1;/);
   const dist = resolve(root, "dist");
   const sheets = (await readdir(dist)).filter(name => name.endsWith(".css"));
-  assert.deepEqual(sheets.map(name => name.replace(/\.[a-f0-9]{12}\./, ".")).sort(), ["styles.css", "workspace-terminal.css", "workspace-viewer.css"]);
+  assert.deepEqual(sheets.map(name => name.replace(/\.[a-f0-9]{12}\./, ".")).sort(), ["onboarding.css", "styles.css", "workspace-terminal.css", "workspace-viewer.css"]);
   for (const name of sheets) {
     // Terminal character grids are the one exception (see the next test).
     const rules = (await readFile(resolve(dist, name), "utf8")).split("}").filter(rule => !/xterm|mobile-terminal/.test(rule.split("{")[0]));

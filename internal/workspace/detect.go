@@ -360,6 +360,6 @@ func sameWorkspaceRoot(item domain.Workspace, gitRoot string) bool {
 }
 
 func FindLocalCodex() string {
-	path, _ := exec.LookPath("codex")
+	path, _ := LookPathLive("codex")
 	return path
 }

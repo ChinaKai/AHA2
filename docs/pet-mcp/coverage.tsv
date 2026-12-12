@@ -147,7 +147,7 @@ GET /api/v1/mail-templates/{id}/versions	httpapi	internal/httpapi/server.go	mail
 GET /api/v1/mcp-servers	httpapi	internal/httpapi/server.go	listMCPServers	owner_session	v2:40efb30b39db	pending	pending	pending	pending	pending
 GET /api/v1/mcp-servers/{id}	httpapi	internal/httpapi/server.go	mcpServerDetail	owner_session	v2:77bedeb9707c	pending	pending	pending	pending	pending
 GET /api/v1/models	httpapi	internal/httpapi/server.go	listModels	owner_session	v2:2edc805403fb	pending	pending	pending	pending	pending
-GET /api/v1/onboarding	httpapi	internal/httpapi/server.go	onboarding	owner_session	v2:bbf32bf92381	pending	pending	pending	pending	pending
+GET /api/v1/onboarding	httpapi	internal/httpapi/server.go	onboarding	owner_session	v2:dd2bd7429d59	pending	pending	pending	pending	pending
 GET /api/v1/pet	httpapi	internal/httpapi/server.go	ownerPetState	owner_session	v2:bf6b306bfdc3	pending	pending	pending	pending	pending
 GET /api/v1/pet/activity	httpapi	internal/httpapi/server.go	ownerPetActivity	owner_session	v2:f25ad1fb2a43	pending	pending	pending	pending	pending
 GET /api/v1/pet/approvals/pending-count	httpapi	internal/httpapi/server.go	petPendingApprovalCount	owner_session	v2:6b24470e8932	pending	pending	pending	pending	pending
@@ -381,8 +381,9 @@ POST /api/v1/mcp-servers/test	httpapi	internal/httpapi/server.go	testMCPServer	o
 POST /api/v1/models	httpapi	internal/httpapi/server.go	createModel	owner_session	v2:ee2e0f2d3a7d	pending	pending	pending	pending	pending
 POST /api/v1/models/batch-delete	httpapi	internal/httpapi/server.go	requestBatchDeleteModels	owner_session	v2:137c152abb5b	pending	pending	pending	pending	pending
 POST /api/v1/models/{id}/health-check	httpapi	internal/httpapi/server.go	checkModelHealth	owner_session	v2:e5a177e8c760	pending	pending	pending	pending	pending
-POST /api/v1/onboarding/task	httpapi	internal/httpapi/server.go	createOnboardingTask	owner_session	v2:fe85878b1a6e	pending	pending	pending	pending	pending
-POST /api/v1/onboarding/workspace	httpapi	internal/httpapi/server.go	createOnboardingWorkspace	owner_session	v2:fae0118665ee	pending	pending	pending	pending	pending
+POST /api/v1/onboarding/pet	httpapi	internal/httpapi/server.go	activateOnboardingPet	owner_session	v2:28b4f2e1d777	pending	pending	pending	pending	pending
+POST /api/v1/onboarding/task	httpapi	internal/httpapi/server.go	createOnboardingTask	owner_session	v2:c071673dae18	pending	pending	pending	pending	pending
+POST /api/v1/onboarding/workspace	httpapi	internal/httpapi/server.go	createOnboardingWorkspace	owner_session	v2:e28e8db3ad16	pending	pending	pending	pending	pending
 POST /api/v1/pet/approvals/{id}/resolve	httpapi	internal/httpapi/server.go	resolvePetApproval	owner_session	v2:15c2fe133905	pending	pending	pending	pending	pending
 POST /api/v1/pet/brain	httpapi	internal/httpapi/server.go	ownerPetBrain	owner_session	v2:1f4910c88c4b	pending	pending	pending	pending	pending
 POST /api/v1/pet/control	httpapi	internal/httpapi/server.go	controlOwnerPet	owner_session	v2:53d3305941c3	pending	pending	pending	pending	pending

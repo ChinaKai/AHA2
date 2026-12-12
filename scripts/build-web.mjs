@@ -18,6 +18,7 @@ const modulesOutput = resolve(source, "build");
 const output = resolve(source, "dist");
 const terminalStylesBlock = /\/\* workspace-terminal:start \*\/([\s\S]*?)\/\* workspace-terminal:end \*\//;
 const viewerStylesBlock = /\/\* workspace-viewer:start \*\/([\s\S]*?)\/\* workspace-viewer:end \*\//;
+const onboardingStylesBlock = /\/\* onboarding:start \*\/([\s\S]*?)\/\* onboarding:end \*\//;
 
 async function readStyles() {
   const [styles, mailStyles] = await Promise.all(["styles.css", "mail.css"].map(async name =>
@@ -26,7 +27,9 @@ async function readStyles() {
   if (!block) throw new Error("workspace terminal styles are missing");
   const [viewerBlock, viewerStyles] = styles.match(viewerStylesBlock) || [];
   if (!viewerBlock) throw new Error("workspace viewer styles are missing");
-  return [`${styles.replace(block, "").replace(viewerBlock, "")}\n${mailStyles}`, terminalStyles, viewerStyles];
+  const [onboardingBlock, onboardingStyles] = styles.match(onboardingStylesBlock) || [];
+  if (!onboardingBlock) throw new Error("onboarding styles are missing");
+  return [`${styles.replace(block, "").replace(viewerBlock, "").replace(onboardingBlock, "")}\n${mailStyles}`, terminalStyles, viewerStyles, onboardingStyles];
 }
 
 // esbuild is pinned in web/package.json. Resolve it from there so a plain
@@ -70,9 +73,10 @@ async function buildModules() {
     await writeFile(resolve(modulesOutput, `${outputName}.js`), transformed);
   }
   await copyFile(resolve(source, "index.html"), resolve(modulesOutput, "index.html"));
-  const [styles, terminalStyles, viewerStyles] = await readStyles();
+  const [styles, terminalStyles, viewerStyles, onboardingStyles] = await readStyles();
   await writeFile(resolve(modulesOutput, "workspace-terminal.css"), terminalStyles);
   await writeFile(resolve(modulesOutput, "workspace-viewer.css"), viewerStyles);
+  await writeFile(resolve(modulesOutput, "onboarding.css"), onboardingStyles);
   await writeFile(resolve(modulesOutput, "styles.css"), styles);
 
   // A single build version keeps every shared singleton module on the exact
@@ -82,6 +86,7 @@ async function buildModules() {
     readFile(resolve(modulesOutput, "styles.css")),
     readFile(resolve(modulesOutput, "workspace-terminal.css")),
     readFile(resolve(modulesOutput, "workspace-viewer.css")),
+    readFile(resolve(modulesOutput, "onboarding.css")),
     readFile(resolve(modulesOutput, "vendor", "xterm.js")),
     readFile(resolve(modulesOutput, "vendor", "xterm.css")),
   ]);
@@ -187,12 +192,13 @@ async function buildProduction() {
   if (!entry) throw new Error("production build produced no entry chunk");
   const jsHash = contentHash(entry.text);
 
-  const [styles, terminalStyles, viewerStyles] = await readStyles();
+  const [styles, terminalStyles, viewerStyles, onboardingStyles] = await readStyles();
   const cssOptions = {loader: "css", minify: true, charset: "utf8", legalComments: "none"};
-  const [css, terminalCSS, viewerCSS] = await Promise.all([
+  const [css, terminalCSS, viewerCSS, onboardingCSS] = await Promise.all([
     esbuild.transform(styles, cssOptions),
     esbuild.transform(terminalStyles, cssOptions),
     esbuild.transform(viewerStyles, cssOptions),
+    esbuild.transform(onboardingStyles, cssOptions),
   ]);
   const cssHash = contentHash(css.code);
 
@@ -208,6 +214,7 @@ async function buildProduction() {
     Buffer.from(css.code, "utf8"),
     Buffer.from(terminalCSS.code, "utf8"),
     Buffer.from(viewerCSS.code, "utf8"),
+    Buffer.from(onboardingCSS.code, "utf8"),
     ...vendorContent,
   ]));
 
@@ -226,6 +233,7 @@ async function buildProduction() {
   await writeFile(resolve(output, `styles.${cssHash}.css`), css.code);
   await writeFile(resolve(output, "workspace-terminal.css"), terminalCSS.code);
   await writeFile(resolve(output, "workspace-viewer.css"), viewerCSS.code);
+  await writeFile(resolve(output, "onboarding.css"), onboardingCSS.code);
 
   const template = await readFile(resolve(source, "index.html"), "utf8");
   // The file name stays the app bundle hash (that is the true cache key); the

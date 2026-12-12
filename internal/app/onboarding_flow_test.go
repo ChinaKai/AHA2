@@ -1,0 +1,398 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
+)
+
+// onboardingNamedExecutor gives each backend a unique binary name so a real
+// codex/claude on the test host cannot satisfy the lookup.
+type onboardingNamedExecutor struct{ StubExecutor }
+
+func (onboardingNamedExecutor) BackendBinary(name string) string {
+	return "aha-onboarding-test-" + name
+}
+
+func newOnboardingTestService(t *testing.T) (*Service, *store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(db, nil, onboardingNamedExecutor{})
+	t.Cleanup(func() { _ = service.Shutdown(ctx); _ = db.Close() })
+	return service, db
+}
+
+func onboardingBackend(view OnboardingView, id string) OnboardingBackend {
+	for _, backend := range view.Backends {
+		if backend.ID == id {
+			return backend
+		}
+	}
+	return OnboardingBackend{}
+}
+
+func addOnboardingProviderModel(t *testing.T, db *store.Store, backend string) domain.Model {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	provider := domain.Provider{ID: "provider", Name: "Provider", BaseURL: "http://127.0.0.1:1", CreatedAt: now, UpdatedAt: now}
+	if err := db.UpsertProvider(ctx, provider); err != nil {
+		t.Fatal(err)
+	}
+	model := domain.Model{ID: "model-" + backend, DisplayName: "Model " + backend, ProviderID: provider.ID, Source: domain.ModelSourceProvider,
+		Backend: backend, WireAPI: "responses", WireModel: "example", CreatedAt: now, UpdatedAt: now}
+	if err := db.UpsertModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	return model
+}
+
+// The blocking scenario: the owner installs a backend CLI while AHA runs. The
+// next guide read (no restart, no cache flush) must see it through the same
+// live lookup Turns use, and only then offer the Provider model as ready.
+func TestOnboardingDetectsCLIInstalledWhileRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX only")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	model := addOnboardingProviderModel(t, db, "codex")
+
+	view, err := service.Onboarding(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{}
+	for _, backend := range view.Backends {
+		ids = append(ids, backend.ID)
+	}
+	if strings.Join(ids, ",") != "claude,codex,agy,dsh" || len(view.BackendCLI) != 4 {
+		t.Fatalf("all four backends must be reported: %v %v", ids, view.BackendCLI)
+	}
+	codex := onboardingBackend(view, "codex")
+	if codex.CLIInstalled || codex.Ready || view.Recommended != nil || len(codex.Sources) == 0 {
+		t.Fatalf("before installation: %+v recommended=%+v", codex, view.Recommended)
+	}
+	for _, source := range codex.Sources {
+		if source.Ready || source.Reason != "cli_missing" {
+			t.Fatalf("a source without CLI must not be ready: %+v", source)
+		}
+	}
+
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "aha-onboarding-test-codex"), []byte("#!/bin/sh\necho codex-cli 9.9.9\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	view, err = service.Onboarding(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex = onboardingBackend(view, "codex")
+	if !codex.CLIInstalled || !view.BackendCLI["codex"] || codex.CLIVersion != "codex-cli 9.9.9" || codex.CLIPath != filepath.Join("~", ".local", "bin", "aha-onboarding-test-codex") {
+		t.Fatalf("CLI installed while running was not detected: %+v", codex)
+	}
+	if !codex.Ready || view.Recommended == nil || view.Recommended.Key != "provider:"+model.ID || view.Recommended.ModelID != model.ID {
+		t.Fatalf("ready provider source was not recommended: %+v %+v", codex, view.Recommended)
+	}
+	if len(view.Models) != 1 || view.Models[0].ID != model.ID {
+		t.Fatalf("legacy models field changed: %+v", view.Models)
+	}
+}
+
+func TestOnboardingRefreshRedetectsStaleHostProbes(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) {
+		if strings.HasSuffix(name, "-claude") || strings.HasSuffix(name, "-codex") {
+			return "/opt/cli/" + name, nil
+		}
+		return "", errors.New("missing")
+	}
+	var detections atomic.Int32
+	// Refresh re-detects up to two workspaces at once.
+	var detectedMu sync.Mutex
+	detected := map[string]bool{}
+	service.SetWorkspaceDetector(func(_ context.Context, item domain.Workspace) (domain.Workspace, error) {
+		detections.Add(1)
+		detectedMu.Lock()
+		detected[item.ID] = true
+		detectedMu.Unlock()
+		item.LastDetectedAt = time.Now().UTC()
+		item.Capabilities = map[string]any{
+			"claude": map[string]any{"status": "ready", "auth_status": "logged_in"},
+			"codex":  map[string]any{"status": "ready", "auth_status": "logged_in"},
+		}
+		return item, nil
+	})
+	root := t.TempDir()
+	user, err := service.CreateOnboardingWorkspace(ctx, "Mine", &root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.Capabilities = map[string]any{"codex": map[string]any{"status": "not_installed"}}
+	user.LastDetectedAt = time.Now().UTC()
+	if err := db.UpdateWorkspaceDetection(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := service.Onboarding(ctx)
+	if err != nil || detections.Load() != 0 {
+		t.Fatalf("a plain read must not detect: %d %v", detections.Load(), err)
+	}
+	if onboardingBackend(view, "claude").WorkspaceLogin != "unknown" {
+		t.Fatalf("login before detection: %+v", onboardingBackend(view, "claude"))
+	}
+	view, err = service.Onboarding(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detectedMu.Lock()
+	missed := !detected[petWorkspaceID] || !detected[user.ID]
+	detectedMu.Unlock()
+	if missed {
+		t.Fatalf("refresh must re-detect the pet workspace and the stale user probe: %v", detected)
+	}
+	stored, err := db.Workspace(ctx, user.ID)
+	if probe, _ := stored.Capabilities["codex"].(map[string]any); err != nil || probe["status"] != "ready" {
+		t.Fatalf("stale probe was not replaced: %+v %v", stored.Capabilities, err)
+	}
+	claude := onboardingBackend(view, "claude")
+	if claude.WorkspaceLogin != "logged_in" || !claude.Ready {
+		t.Fatalf("host login after refresh: %+v", claude)
+	}
+	if view.Recommended == nil || view.Recommended.Key != "workspace:claude" || view.Recommended.ModelSource != domain.ModelSourceClaudeNative {
+		t.Fatalf("host login should be recommended first: %+v", view.Recommended)
+	}
+	if dsh := onboardingBackend(view, "dsh"); dsh.WorkspaceLogin != "unsupported" || dsh.Ready {
+		t.Fatalf("dsh has no host login: %+v", dsh)
+	}
+}
+
+// Every non-Provider source is accepted; the read-only boundary is verified
+// before the Task starts, and the default starts it.
+func TestOnboardingTaskAcceptsNativeSourceAndStartsAfterVerification(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	found := map[string]bool{"agy": false}
+	service.onboardingLookPathFn = func(name string) (string, error) {
+		if found[strings.TrimPrefix(name, "aha-onboarding-test-")] {
+			return "/opt/cli/" + name, nil
+		}
+		return "", errors.New("missing")
+	}
+	var detections atomic.Int32
+	service.SetWorkspaceDetector(func(_ context.Context, item domain.Workspace) (domain.Workspace, error) {
+		detections.Add(1)
+		item.LastDetectedAt = time.Now().UTC()
+		item.Capabilities = map[string]any{"agy": map[string]any{"status": "ready", "model_ids": []string{"default"}, "current_model_id": "default"}}
+		return item, nil
+	})
+	workspace, err := service.CreateOnboardingWorkspace(ctx, "Starter", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := OnboardingTaskInput{WorkspaceID: workspace.ID, ModelSource: "agy_native", WireModel: "default", Title: "Explore", Request: "Summarize README.md"}
+	if _, err := service.CreateOnboardingTask(ctx, input); !errors.Is(err, ErrOnboardingCLI) {
+		t.Fatalf("missing agy must be reported, got %v", err)
+	}
+	found["agy"] = true
+	task, err := service.CreateOnboardingTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status == domain.TaskDraft {
+		t.Fatalf("default start mode must start the task: %+v", task)
+	}
+	if detections.Load() != 1 {
+		t.Fatalf("host-login source should refresh the unprobed workspace once, got %d", detections.Load())
+	}
+	agent, err := db.TaskAgent(ctx, task.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := db.RuntimeSnapshot(ctx, agent.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var permissions map[string]string
+	_ = json.Unmarshal([]byte(snapshot.PermissionsJSON), &permissions)
+	if snapshot.Backend != "agy" || permissions["filesystem"] != "read-only" || permissions["approval"] != "never" ||
+		task.Isolation != "inplace" || task.CollaborationMode != "single" || task.MaxAgents != 1 {
+		t.Fatalf("read-only boundary not kept: %+v %+v %+v", task, snapshot, permissions)
+	}
+	again, err := service.CreateOnboardingTask(ctx, input)
+	if err != nil || again.ID != task.ID {
+		t.Fatalf("a retry must return the same task: %+v %v", again, err)
+	}
+	view, err := service.Onboarding(ctx)
+	if err != nil || view.TaskID != task.ID || view.TaskStatus == string(domain.TaskDraft) {
+		t.Fatalf("view after task: %+v %v", view, err)
+	}
+}
+
+func TestOnboardingTaskManualStartAndModelIDCompatibility(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
+	model := addOnboardingProviderModel(t, db, "dsh")
+	root := t.TempDir()
+	workspace, err := service.CreateOnboardingWorkspace(ctx, "Existing", &root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, ModelSource: "agy_native", Title: "T", Request: "R"}); !errors.Is(err, ErrOnboardingModel) {
+		t.Fatalf("a source that contradicts the model must be refused, got %v", err)
+	}
+	task, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R", StartMode: "manual"})
+	if err != nil || task.Status != domain.TaskDraft {
+		t.Fatalf("manual start must stay a draft: %+v %v", task, err)
+	}
+	if _, err := service.UpdateAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{Filesystem: "workspace-write"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R"}); !errors.Is(err, ErrOnboardingPermissions) {
+		t.Fatalf("a widened draft must not be started, got %v", err)
+	}
+	stored, err := db.Task(ctx, task.ID)
+	if err != nil || stored.Status != domain.TaskDraft {
+		t.Fatalf("the widened draft was started: %+v %v", stored, err)
+	}
+}
+
+func TestOnboardingWorkspaceStepIsIdempotentAndDetectsGit(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	first, err := service.CreateOnboardingWorkspace(ctx, "Starter", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.CreateOnboardingWorkspace(ctx, "Starter", nil)
+	if err != nil || second.ID != first.ID {
+		t.Fatalf("second managed request created %+v, %v", second, err)
+	}
+	readme, err := os.ReadFile(filepath.Join(first.RootPath, "README.md"))
+	if err != nil || !strings.Contains(string(readme), "Task") || !strings.Contains(string(readme), first.ID) {
+		t.Fatalf("starter README: %q %v", readme, err)
+	}
+	if _, err := os.Stat(filepath.Join(first.RootPath, "notes", "ideas.md")); err != nil {
+		t.Fatalf("starter notes missing: %v", err)
+	}
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git, err := service.CreateOnboardingWorkspace(ctx, "Repo", &repo)
+	if err != nil || git.ID == first.ID {
+		t.Fatalf("existing directory after starter: %+v %v", git, err)
+	}
+	project, err := db.Project(ctx, git.ProjectID)
+	if err != nil || project.ProjectType != "git" {
+		t.Fatalf("git root should create a git project: %+v %v", project, err)
+	}
+	same, err := service.CreateOnboardingWorkspace(ctx, "Repo again", &repo)
+	if err != nil || same.ID != git.ID {
+		t.Fatalf("same folder twice: %+v %v", same, err)
+	}
+	var detail *OnboardingDirectoryError
+	missing := filepath.Join(repo, "missing")
+	if _, err := service.CreateOnboardingWorkspace(ctx, "x", &missing); !errors.As(err, &detail) || detail.Reason != "missing" {
+		t.Fatalf("missing folder reason: %v", err)
+	}
+	relative := "relative/path"
+	if _, err := service.CreateOnboardingWorkspace(ctx, "x", &relative); !errors.As(err, &detail) || detail.Reason != "relative" {
+		t.Fatalf("relative folder reason: %v", err)
+	}
+	view, err := service.Onboarding(ctx)
+	if err != nil || len(view.Workspaces) != 2 {
+		t.Fatalf("workspaces listed: %+v %v", view.Workspaces, err)
+	}
+}
+
+func TestOnboardingProxySummaryOmitsCredentialsAndPath(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	if _, err := db.UpdateProxySettings(ctx, domain.ProxySettings{Mode: "external", HTTPSProxy: "http://user:secret@127.0.0.1:7897/path?token=abc", ManagedRefreshIntervalMins: 1440}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := service.Onboarding(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.Proxy.Enabled || view.Proxy.Mode != "external" || view.Proxy.Address != "http://127.0.0.1:7897" {
+		t.Fatalf("proxy summary: %+v", view.Proxy)
+	}
+	data, _ := json.Marshal(view)
+	for _, leaked := range []string{"secret", "token", "user:"} {
+		if strings.Contains(string(data), leaked) {
+			t.Fatalf("onboarding view leaked %q: %s", leaked, data)
+		}
+	}
+}
+
+func TestOnboardingPetActivationSeedsNameAndStartsIntroduction(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	model := addOnboardingProviderModel(t, db, "codex")
+	view, err := service.Onboarding(ctx)
+	if err != nil || view.Pet.Enabled || view.Pet.Activated {
+		t.Fatalf("fresh pet state: %+v %v", view.Pet, err)
+	}
+	if _, err := service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: "provider", ModelID: model.ID, Name: "Line\nbreak"}); err == nil {
+		t.Fatal("a multi-line name must be refused")
+	}
+	// A model the settings reject must not leave its name behind, or the retry
+	// below could not name the pet any more.
+	if _, err := service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: "provider", ModelID: "missing-model", Name: "Kiki"}); err == nil {
+		t.Fatal("an unknown model must be refused")
+	}
+	if name := service.onboardingPetName(ctx); name != "" {
+		t.Fatalf("a failed activation left the name %q", name)
+	}
+	pet, err := service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: "provider", ModelID: model.ID, Name: "Mochi", Personality: "calm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pet.Enabled || !pet.ModelConfigured || pet.Name != "Mochi" || pet.TaskID == "" {
+		t.Fatalf("pet after activation: %+v", pet)
+	}
+	identity, err := os.ReadFile(filepath.Join(service.petWorkspaceRoot(ctx), petCoreIdentityPath))
+	if err != nil || !strings.Contains(string(identity), "calm") {
+		t.Fatalf("identity preference not seeded: %q %v", identity, err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !pet.Activated && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		pet = service.onboardingPet(ctx)
+	}
+	if !pet.Activated {
+		t.Fatalf("the self-introduction Turn never started: %+v", pet)
+	}
+	// A second activation keeps the pet's own identity.
+	if _, err := service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: "provider", ModelID: model.ID, Name: "Other"}); err != nil {
+		t.Fatal(err)
+	}
+	if name := service.onboardingPetName(ctx); name != "Mochi" {
+		t.Fatalf("an introduced pet was renamed to %q", name)
+	}
+}

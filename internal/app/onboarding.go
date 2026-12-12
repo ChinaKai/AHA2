@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 var (
@@ -21,7 +24,29 @@ var (
 	ErrOnboardingModel       = errors.New("onboarding_model_unavailable")
 	ErrOnboardingCLI         = errors.New("onboarding_cli_missing")
 	ErrOnboardingPermissions = errors.New("onboarding_permissions_mismatch")
+	ErrOnboardingPet         = errors.New("onboarding_pet_unavailable")
 )
+
+// OnboardingDirectoryError keeps the stable ErrOnboardingDirectory code and
+// adds why the folder was refused, so the guide can say what to fix.
+type OnboardingDirectoryError struct {
+	Reason string // relative | missing | not_directory | permission
+	Err    error
+}
+
+func (err *OnboardingDirectoryError) Error() string {
+	if err.Err != nil {
+		return ErrOnboardingDirectory.Error() + ": " + err.Reason + ": " + err.Err.Error()
+	}
+	return ErrOnboardingDirectory.Error() + ": " + err.Reason
+}
+
+func (err *OnboardingDirectoryError) Unwrap() error { return ErrOnboardingDirectory }
+
+// onboardingBackends is the display order of the four backends.
+var onboardingBackends = []struct{ id, name string }{
+	{"claude", "Claude Code"}, {"codex", "Codex"}, {"agy", "Antigravity (agy)"}, {"dsh", "DSH"},
+}
 
 type OnboardingModel struct {
 	ID        string    `json:"id"`
@@ -30,49 +55,228 @@ type OnboardingModel struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-type OnboardingView struct {
-	DismissedAt       *time.Time         `json:"onboarding_dismissed_at"`
-	ShowAutomatically bool               `json:"show_automatically"`
-	BackendCLI        map[string]bool    `json:"backend_cli"`
-	Models            []OnboardingModel  `json:"models"`
-	Workspaces        []domain.Workspace `json:"workspaces"`
-	TaskID            string             `json:"task_id,omitempty"`
-	TaskWorkspaceID   string             `json:"task_workspace_id,omitempty"`
-	TaskError         string             `json:"task_error,omitempty"`
+// OnboardingSource is one runnable model choice: a Workspace login, a managed
+// official account or a Provider model. Its fields are exactly what
+// CreateOnboardingTask and ActivateOnboardingPet accept.
+type OnboardingSource struct {
+	Key             string     `json:"key"`
+	Kind            string     `json:"kind"` // workspace_login | managed_account | provider
+	Backend         string     `json:"backend"`
+	ModelSource     string     `json:"model_source"`
+	ModelID         string     `json:"model_id,omitempty"`
+	WireModel       string     `json:"wire_model,omitempty"`
+	AccountMode     string     `json:"account_mode,omitempty"`
+	CodexAccountID  string     `json:"codex_account_id,omitempty"`
+	ClaudeAccountID string     `json:"claude_account_id,omitempty"`
+	AgyAccountID    string     `json:"agy_account_id,omitempty"`
+	Label           string     `json:"label"`
+	Ready           bool       `json:"ready"`
+	Reason          string     `json:"reason,omitempty"`
+	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
 }
 
-func (s *Service) onboardingCLIFound(backend string) bool {
+type OnboardingBackend struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	CLIInstalled bool   `json:"cli_installed"`
+	CLIPath      string `json:"cli_path,omitempty"`
+	CLIVersion   string `json:"cli_version,omitempty"`
+	// WorkspaceLogin is the AHA host's own CLI login as last detected:
+	// logged_in | not_logged_in | unknown | unsupported.
+	WorkspaceLogin string             `json:"workspace_login"`
+	Sources        []OnboardingSource `json:"sources"`
+	Ready          bool               `json:"ready"`
+}
+
+// OnboardingProxy never carries credentials: only the mode and host:port.
+type OnboardingProxy struct {
+	Mode    string `json:"mode"`
+	Enabled bool   `json:"enabled"`
+	Address string `json:"address,omitempty"`
+}
+
+type OnboardingPet struct {
+	Enabled         bool   `json:"enabled"`
+	ModelConfigured bool   `json:"model_configured"`
+	ModelAvailable  bool   `json:"model_available"`
+	ModelLabel      string `json:"model_label,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	Activated       bool   `json:"activated"`
+	Name            string `json:"name,omitempty"`
+	TaskID          string `json:"task_id,omitempty"`
+}
+
+type OnboardingView struct {
+	DismissedAt       *time.Time `json:"onboarding_dismissed_at"`
+	ShowAutomatically bool       `json:"show_automatically"`
+	// BackendCLI and Models keep the shape older clients read.
+	BackendCLI  map[string]bool     `json:"backend_cli"`
+	Models      []OnboardingModel   `json:"models"`
+	Backends    []OnboardingBackend `json:"backends"`
+	Recommended *OnboardingSource   `json:"recommended,omitempty"`
+	Proxy       OnboardingProxy     `json:"proxy"`
+	Pet         OnboardingPet       `json:"pet"`
+	// Workspaces lists folders the first task may use: local folders on the
+	// AHA host and existing WSL/SSH workspaces.
+	Workspaces      []domain.Workspace `json:"workspaces"`
+	TaskID          string             `json:"task_id,omitempty"`
+	TaskWorkspaceID string             `json:"task_workspace_id,omitempty"`
+	TaskStatus      string             `json:"task_status,omitempty"`
+	TaskError       string             `json:"task_error,omitempty"`
+}
+
+// onboardingCLI is one live lookup. A missing CLI is never cached.
+type onboardingCLI struct {
+	path, version string
+}
+
+type onboardingVersionKey struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+// onboardingCLIVersions remembers versions of binaries that exist, keyed by the
+// file identity, so a refresh does not run every CLI again. Replacing the file
+// (an upgrade) changes the key.
+var onboardingCLIVersions sync.Map
+
+func (s *Service) onboardingLookPath(backend string) (string, error) {
 	binary := s.backendBinary(backend)
 	if binary == "" {
 		binary = backend
 	}
-	_, err := exec.LookPath(binary)
+	if s.onboardingLookPathFn != nil {
+		return s.onboardingLookPathFn(binary)
+	}
+	return workspacepkg.LookPathLive(binary)
+}
+
+func (s *Service) onboardingCLIFound(backend string) bool {
+	_, err := s.onboardingLookPath(backend)
 	return err == nil
 }
 
-func (s *Service) Onboarding(ctx context.Context) (OnboardingView, error) {
+func (s *Service) probeOnboardingCLI(ctx context.Context, backend string) onboardingCLI {
+	path, err := s.onboardingLookPath(backend)
+	if err != nil {
+		return onboardingCLI{}
+	}
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		return onboardingCLI{path: path}
+	}
+	key := onboardingVersionKey{path: path, size: info.Size(), modTime: info.ModTime()}
+	if cached, ok := onboardingCLIVersions.Load(key); ok {
+		return onboardingCLI{path: path, version: cached.(string)}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	result, runErr := (workspacepkg.LocalRunner{}).Run(probeCtx, workspacepkg.Command{
+		Executable: path, Args: []string{"--version"}, Timeout: 4 * time.Second,
+		OutputLimit: 512, KillTree: true,
+	}, nil)
+	version := ""
+	if runErr == nil && result.ExitCode == 0 {
+		version = firstLine(result.Stdout)
+		if version == "" {
+			version = firstLine(result.Stderr)
+		}
+		if len(version) > 80 {
+			version = version[:80]
+		}
+		onboardingCLIVersions.Store(key, version)
+	}
+	return onboardingCLI{path: path, version: version}
+}
+
+func firstLine(text string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	return strings.TrimSpace(line)
+}
+
+// onboardingPathSummary shortens the home directory to ~.
+func onboardingPathSummary(path string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if rel, err := filepath.Rel(home, path); err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			return filepath.Join("~", rel)
+		}
+	}
+	return path
+}
+
+// Onboarding reads the guide state. refresh re-runs Workspace detection on the
+// AHA host's own workspaces whose saved probe no longer matches the live CLI
+// lookup (for example a CLI installed or logged in after AHA started), so the
+// next pet save or Turn sees the new state without a restart.
+func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingView, error) {
 	dismissedAt, automatic, err := s.store.OnboardingVisibility(ctx)
 	if err != nil {
 		return OnboardingView{}, err
 	}
 	view := OnboardingView{
 		DismissedAt: dismissedAt, ShowAutomatically: automatic,
-		BackendCLI: map[string]bool{"codex": s.onboardingCLIFound("codex"), "claude": s.onboardingCLIFound("claude"), "dsh": s.onboardingCLIFound("dsh")},
-		Models:     []OnboardingModel{}, Workspaces: []domain.Workspace{},
+		BackendCLI: map[string]bool{}, Models: []OnboardingModel{}, Workspaces: []domain.Workspace{},
 	}
+	clis := make([]onboardingCLI, len(onboardingBackends))
+	var wait sync.WaitGroup
+	for index, backend := range onboardingBackends {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			clis[index] = s.probeOnboardingCLI(ctx, backend.id)
+		}()
+	}
+	wait.Wait()
+	installed := map[string]bool{}
+	for index, backend := range onboardingBackends {
+		installed[backend.id] = clis[index].path != ""
+		view.BackendCLI[backend.id] = installed[backend.id]
+	}
+	if len(refresh) > 0 && refresh[0] {
+		s.refreshOnboardingProbes(ctx, installed)
+	}
+	host := s.onboardingHostWorkspace(ctx)
+	sources, err := s.onboardingSources(ctx, host, installed)
+	if err != nil {
+		return OnboardingView{}, err
+	}
+	for index, backend := range onboardingBackends {
+		item := OnboardingBackend{
+			ID: backend.id, Name: backend.name, CLIInstalled: installed[backend.id],
+			CLIVersion: clis[index].version, WorkspaceLogin: onboardingWorkspaceLogin(host, backend.id),
+			Sources: []OnboardingSource{},
+		}
+		if item.CLIInstalled {
+			item.CLIPath = onboardingPathSummary(clis[index].path)
+		}
+		for _, source := range sources {
+			if source.Backend == backend.id {
+				item.Sources = append(item.Sources, source)
+				item.Ready = item.Ready || source.Ready
+			}
+		}
+		view.Backends = append(view.Backends, item)
+	}
+	view.Recommended = recommendOnboardingSource(sources)
 	models, err := s.store.ListModels(ctx)
 	if err != nil {
 		return OnboardingView{}, err
 	}
 	for _, model := range models {
-		if _, supported := view.BackendCLI[model.Backend]; supported && onboardingProviderModel(model) {
-			view.Models = append(view.Models, OnboardingModel{ID: model.ID, Name: model.DisplayName, Backend: model.Backend, UpdatedAt: model.UpdatedAt})
+		switch model.Backend {
+		case "codex", "claude", "dsh":
+			if onboardingProviderModel(model) {
+				view.Models = append(view.Models, OnboardingModel{ID: model.ID, Name: model.DisplayName, Backend: model.Backend, UpdatedAt: model.UpdatedAt})
+			}
 		}
 	}
 	view.Workspaces, err = s.onboardingWorkspaces(ctx)
 	if err != nil {
 		return OnboardingView{}, err
 	}
+	view.Proxy = s.onboardingProxy(ctx)
+	view.Pet = s.onboardingPet(ctx)
 	task, err := s.store.OnboardingTask(ctx)
 	if err != nil {
 		return OnboardingView{}, err
@@ -81,7 +285,7 @@ func (s *Service) Onboarding(ctx context.Context) (OnboardingView, error) {
 		if err := s.verifyOnboardingTask(ctx, task); err != nil {
 			view.TaskError = ErrOnboardingPermissions.Error()
 		} else {
-			view.TaskID, view.TaskWorkspaceID = task.ID, task.WorkspaceID
+			view.TaskID, view.TaskWorkspaceID, view.TaskStatus = task.ID, task.WorkspaceID, string(task.Status)
 		}
 	}
 	return view, nil
@@ -89,6 +293,311 @@ func (s *Service) Onboarding(ctx context.Context) (OnboardingView, error) {
 
 func onboardingProviderModel(model domain.Model) bool {
 	return model.Source == "" || model.Source == domain.ModelSourceProvider
+}
+
+// onboardingHostWorkspace is the Workspace whose saved probe describes the AHA
+// host's own CLI logins: the pet workspace when present, otherwise the most
+// recently detected local folder.
+func (s *Service) onboardingHostWorkspace(ctx context.Context) domain.Workspace {
+	if workspace, err := s.store.Workspace(ctx, petWorkspaceID); err == nil && workspace.LastDetectedAt.After(time.Time{}) {
+		return workspace
+	}
+	workspaces, err := s.store.ListWorkspaces(ctx, "")
+	if err != nil {
+		return domain.Workspace{}
+	}
+	var best domain.Workspace
+	for _, workspace := range workspaces {
+		if onboardingLocalWorkspace(workspace) && workspace.LastDetectedAt.After(best.LastDetectedAt) {
+			best = workspace
+		}
+	}
+	return best
+}
+
+func onboardingWorkspaceLogin(host domain.Workspace, backend string) string {
+	switch backend {
+	case "claude":
+		if ok, state, _ := claudeProbeAuthState(host); ok {
+			return state
+		}
+	case "codex":
+		if status, _ := workspacepkg.CodexAuthStatusFromCapabilities(host.Capabilities); status != "" {
+			return status
+		}
+	case "agy":
+		if probe, _ := host.Capabilities["agy"].(map[string]any); probe != nil {
+			switch probe["status"] {
+			case "ready":
+				return claudeAuthLoggedIn
+			case "execution_failed":
+				return claudeAuthNotLoggedIn
+			}
+		}
+	default:
+		return "unsupported"
+	}
+	return claudeAuthUnknown
+}
+
+func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, installed map[string]bool) ([]OnboardingSource, error) {
+	sources := []OnboardingSource{}
+	add := func(source OnboardingSource, usable bool, reason string) {
+		source.Ready = usable && installed[source.Backend]
+		if !installed[source.Backend] {
+			source.Reason = "cli_missing"
+		} else if !source.Ready {
+			source.Reason = reason
+		}
+		sources = append(sources, source)
+	}
+	for _, backend := range []string{"claude", "codex", "agy"} {
+		login := onboardingWorkspaceLogin(host, backend)
+		source := OnboardingSource{Key: "workspace:" + backend, Kind: "workspace_login", Backend: backend, WireModel: "default", Label: "workspace_login"}
+		switch backend {
+		case "claude":
+			source.ModelSource = domain.ModelSourceClaudeNative
+		case "codex":
+			source.ModelSource, source.AccountMode = domain.ModelSourceOfficial, domain.AccountModeWorkspace
+		case "agy":
+			source.ModelSource = domain.ModelSourceAgyNative
+		}
+		add(source, login == claudeAuthLoggedIn, "login_"+login)
+	}
+	codexAccounts, err := s.store.ListCodexAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, account := range codexAccounts {
+		if !account.CredentialConfigured || len(account.AvailableModels) == 0 {
+			continue
+		}
+		status := strings.TrimSpace(account.Status)
+		add(OnboardingSource{
+			Key: "codex_account:" + account.ID, Kind: "managed_account", Backend: "codex",
+			ModelSource: domain.ModelSourceOfficial, AccountMode: domain.AccountModeManaged,
+			CodexAccountID: account.ID, WireModel: account.AvailableModels[0].WireModel,
+			Label: emptyAs(strings.TrimSpace(account.Label), account.Email),
+		}, status == "" || status == "ready", "account_"+status)
+	}
+	claudeAccounts, err := s.store.ListClaudeAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, account := range claudeAccounts {
+		if !account.CredentialConfigured || account.DeletionPending || account.Status == domain.ClaudeAccountDeleted {
+			continue
+		}
+		add(OnboardingSource{
+			Key: "claude_account:" + account.ID, Kind: "managed_account", Backend: "claude",
+			ModelSource: domain.ModelSourceClaudeNative, AccountMode: domain.AccountModeManaged,
+			ClaudeAccountID: account.ID, WireModel: "default",
+			Label: emptyAs(strings.TrimSpace(account.Label), account.Email),
+		}, account.Status == "ready" && s.claudeAccounts != nil, "account_"+emptyAs(account.Status, "unknown"))
+	}
+	agyAccounts, err := s.store.ListAgyAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, account := range agyAccounts {
+		if !account.CredentialConfigured || account.DeletionPending || account.Status != domain.AgyAccountActive {
+			continue
+		}
+		add(OnboardingSource{
+			Key: "agy_account:" + account.ID, Kind: "managed_account", Backend: "agy",
+			ModelSource: domain.ModelSourceAgyNative, AccountMode: domain.AccountModeManaged,
+			AgyAccountID: account.ID, WireModel: "default",
+			Label: emptyAs(strings.TrimSpace(account.Label), account.Email),
+		}, true, "")
+	}
+	models, err := s.store.ListModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, model := range models {
+		if !onboardingProviderModel(model) || strings.TrimSpace(model.ProviderID) == "" {
+			continue
+		}
+		switch model.Backend {
+		case "codex", "claude", "dsh":
+		default:
+			continue
+		}
+		updatedAt := model.UpdatedAt
+		label := strings.TrimSpace(model.DisplayName)
+		if provider := strings.TrimSpace(model.ProviderName); provider != "" {
+			label = provider + " / " + emptyAs(label, model.WireModel)
+		}
+		add(OnboardingSource{
+			Key: "provider:" + model.ID, Kind: "provider", Backend: model.Backend,
+			ModelSource: domain.ModelSourceProvider, ModelID: model.ID, Label: emptyAs(label, model.ID),
+			UpdatedAt: &updatedAt,
+		}, true, "")
+	}
+	return sources, nil
+}
+
+// recommendOnboardingSource prefers what needs no further setup: a host login,
+// then a managed account, then a Provider model, in backend display order.
+func recommendOnboardingSource(sources []OnboardingSource) *OnboardingSource {
+	for _, kind := range []string{"workspace_login", "managed_account", "provider"} {
+		for _, backend := range onboardingBackends {
+			for _, source := range sources {
+				if source.Ready && source.Kind == kind && source.Backend == backend.id {
+					recommended := source
+					return &recommended
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) onboardingProxy(ctx context.Context) OnboardingProxy {
+	settings, err := s.store.ProxySettings(ctx)
+	if err != nil {
+		return OnboardingProxy{Mode: "off"}
+	}
+	proxy := OnboardingProxy{Mode: emptyAs(strings.TrimSpace(settings.Mode), "off")}
+	proxy.Enabled = proxy.Mode != "off"
+	if proxy.Mode == "external" {
+		for _, value := range []string{settings.HTTPSProxy, settings.HTTPProxy} {
+			if parsed, err := url.Parse(strings.TrimSpace(value)); err == nil && parsed.Host != "" {
+				// Only scheme and host:port; never userinfo, path or query.
+				proxy.Address = parsed.Scheme + "://" + parsed.Host
+				break
+			}
+		}
+	}
+	return proxy
+}
+
+func (s *Service) onboardingPet(ctx context.Context) OnboardingPet {
+	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
+	if err != nil {
+		return OnboardingPet{}
+	}
+	view := OwnerAssistantView{Assistant: assistant}
+	s.fillAssistantModelReadback(ctx, &view)
+	pet := OnboardingPet{
+		Enabled: assistant.PetEnabled, ModelConfigured: view.PetModelID != "",
+		ModelAvailable: view.PetModelAvailable, Name: s.onboardingPetName(ctx),
+	}
+	if pet.ModelConfigured {
+		pet.ModelLabel = view.PetModelLabel
+		if !pet.ModelAvailable {
+			pet.Reason = view.PetModelUnavailableReason
+		}
+	}
+	for _, id := range []string{assistant.PetTaskID, petTaskID} {
+		if id == "" {
+			continue
+		}
+		if task, err := s.store.Task(ctx, id); err == nil {
+			pet.TaskID = task.ID
+			if turns, err := s.store.TaskTurnCount(ctx, task.ID); err == nil && turns > 0 {
+				pet.Activated = assistant.PetEnabled
+			}
+			break
+		}
+	}
+	return pet
+}
+
+// onboardingPetName reads the name line of the pet's identity document.
+func (s *Service) onboardingPetName(ctx context.Context) string {
+	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
+	if root == "" {
+		return ""
+	}
+	content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(petCoreIdentityPath)))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(content), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "-"))
+		for _, prefix := range []string{"名字：", "名字:", "Name:"} {
+			if value, ok := strings.CutPrefix(line, prefix); ok {
+				value = strings.TrimSpace(value)
+				if len([]rune(value)) > 40 {
+					value = string([]rune(value)[:40])
+				}
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+// refreshOnboardingProbes re-detects the host's own workspaces whose saved
+// probe disagrees with the live lookup or has never run. The pet workspace is
+// created first so the guide always has one host probe to read logins from.
+func (s *Service) refreshOnboardingProbes(ctx context.Context, installed map[string]bool) {
+	if _, err := s.ensurePetWorkspace(ctx); err != nil {
+		return
+	}
+	workspaces, err := s.store.ListWorkspaces(ctx, "")
+	if err != nil {
+		return
+	}
+	var stale []domain.Workspace
+	for _, workspace := range workspaces {
+		if !onboardingLocalWorkspace(workspace) || workspace.ChannelRetired {
+			continue
+		}
+		if workspace.ID == petWorkspaceID || onboardingProbeStale(workspace, installed) {
+			stale = append(stale, workspace)
+		}
+		if len(stale) >= 6 {
+			break
+		}
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	limit := make(chan struct{}, 2)
+	var wait sync.WaitGroup
+	for _, workspace := range stale {
+		wait.Add(1)
+		limit <- struct{}{}
+		go func() {
+			defer func() { <-limit; wait.Done() }()
+			s.redetectOnboardingWorkspace(refreshCtx, workspace)
+		}()
+	}
+	wait.Wait()
+}
+
+// onboardingProbeStale reports a saved probe that contradicts the live lookup:
+// never detected, or saying "not installed" for a CLI that is now found.
+func onboardingProbeStale(workspace domain.Workspace, installed map[string]bool) bool {
+	if workspace.LastDetectedAt.IsZero() || len(workspace.Capabilities) == 0 {
+		return true
+	}
+	for backend, found := range installed {
+		probe, _ := workspace.Capabilities[backend].(map[string]any)
+		status, _ := probe["status"].(string)
+		if found && (status == "" || status == "not_installed") {
+			return true
+		}
+		if !found && status == "ready" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) redetectOnboardingWorkspace(ctx context.Context, workspace domain.Workspace) domain.Workspace {
+	if s.workspaceDetector == nil {
+		return workspace
+	}
+	detected, _ := s.workspaceDetector(ctx, workspace)
+	if detected.ID == "" {
+		return workspace
+	}
+	if err := s.store.UpdateWorkspaceDetection(context.WithoutCancel(ctx), detected); err != nil {
+		return workspace
+	}
+	return detected
 }
 
 func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace, error) {
@@ -100,49 +609,109 @@ func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace,
 	if err != nil {
 		return nil, err
 	}
-	localProjects := make(map[string]bool, len(projects))
+	userProjects := make(map[string]bool, len(projects))
 	for _, project := range projects {
-		localProjects[project.ID] = !domain.IsSystemManagedProject(project) && project.ProjectType != "knowledge"
+		userProjects[project.ID] = !domain.IsSystemManagedProject(project) && project.ProjectType != "knowledge"
 	}
-	result := make([]domain.Workspace, 0)
+	local, remote := []domain.Workspace{}, []domain.Workspace{}
 	for _, workspace := range workspaces {
-		if localProjects[workspace.ProjectID] && onboardingLocalWorkspace(workspace) && onboardingCheckDirectory(workspace.RootPath) == nil {
-			result = append(result, workspace)
+		if !userProjects[workspace.ProjectID] {
+			continue
+		}
+		if onboardingLocalWorkspace(workspace) && onboardingCheckDirectory(workspace.RootPath) == nil {
+			local = append(local, workspace)
+		} else if onboardingRemoteWorkspace(workspace) {
+			workspace.SSHPassword = ""
+			remote = append(remote, workspace)
 		}
 	}
-	return result, nil
+	return append(local, remote...), nil
 }
 
 func onboardingLocalWorkspace(workspace domain.Workspace) bool {
 	return !workspace.ReadOnly && !workspace.ChannelRetired && workspace.Locality == "local" && workspace.Transport == "native"
 }
 
+// onboardingRemoteWorkspace accepts an existing WSL or SSH workspace. Its CLI
+// runs on that host, so the guide relies on the workspace's own probe.
+func onboardingRemoteWorkspace(workspace domain.Workspace) bool {
+	return !workspace.ReadOnly && !workspace.ChannelRetired && strings.TrimSpace(workspace.RootPath) != "" &&
+		(workspace.Transport == "wsl" || workspace.Transport == "ssh")
+}
+
 func onboardingCheckDirectory(path string) error {
 	if !filepath.IsAbs(path) {
-		return ErrOnboardingDirectory
+		return &OnboardingDirectoryError{Reason: "relative"}
 	}
 	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &OnboardingDirectoryError{Reason: "missing", Err: err}
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return &OnboardingDirectoryError{Reason: "permission", Err: err}
+	}
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrOnboardingDirectory, err)
+		return &OnboardingDirectoryError{Reason: "missing", Err: err}
 	}
 	if !info.IsDir() {
-		return ErrOnboardingDirectory
+		return &OnboardingDirectoryError{Reason: "not_directory"}
 	}
 	dir, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrOnboardingDirectory, err)
+		return &OnboardingDirectoryError{Reason: "permission", Err: err}
 	}
 	return dir.Close()
 }
+
+func onboardingIsGitRoot(path string) bool {
+	_, err := os.Stat(filepath.Join(path, ".git"))
+	return err == nil
+}
+
+// onboardingStarterReadme is the practice folder's README: enough real
+// content for a read-only first task to summarize something useful.
+func onboardingStarterReadme(workspaceID string) string {
+	return `# AHA2 Starter Workspace / AHA2 新手练习目录
+
+AHA2 created this folder for your first task. It is a safe sandbox: nothing
+here is important, and the first task only has read-only access.
+这是 AHA2 为第一个任务创建的练习目录，里面没有重要文件，首个任务也只有只读权限。
+
+## Try asking / 可以这样试试
+
+- "Summarize what this folder contains." / “概括一下这个目录里有什么。”
+- "Read notes/ideas.md and suggest which idea to start with." / “读一读 notes/ideas.md，建议先做哪个点子。”
+- "Explain what a Task, a Turn and a Workspace are in AHA2." / “解释 AHA2 里的 Task、Turn 和 Workspace。”
+
+## How AHA2 works / AHA2 怎么工作
+
+- A **Task** is a long-lived goal. Every message you send starts a **Turn**.
+- 一个 **Task** 是一个长期目标，你发的每条消息开启一个 **Turn**。
+- A **Workspace** is the folder an agent works in. This one lives on the AHA2 server.
+- **Workspace** 是 Agent 干活的目录，这个目录在 AHA2 服务端上。
+- Read-only tasks can look at files but cannot change them. When you are ready,
+  create a new task with write access in a real project.
+- 只读任务只能看、不能改。熟悉之后，可以在真实项目里新建有写权限的任务。
+
+Workspace ID: ` + workspaceID + "\n"
+}
+
+const onboardingStarterIdeas = `# Ideas / 点子
+
+1. Write a short weekly summary of what I worked on. / 每周写一段工作小结。
+2. Keep a reading list with one-line notes. / 维护一个带一句话笔记的阅读清单。
+3. Draft a checklist for setting up a new laptop. / 起草一份新电脑装机清单。
+`
 
 func (s *Service) CreateOnboardingWorkspace(ctx context.Context, name string, rootPath *string) (domain.Workspace, error) {
 	s.onboardingMu.Lock()
 	defer s.onboardingMu.Unlock()
 
-	workspaces, err := s.onboardingWorkspaces(ctx)
+	workspaces, err := s.store.ListWorkspaces(ctx, "")
 	if err != nil {
 		return domain.Workspace{}, err
 	}
+	starterParent := filepath.Join(s.store.DataDir(), "starter-workspaces")
 	root := ""
 	if rootPath != nil {
 		root = strings.TrimSpace(*rootPath)
@@ -151,39 +720,53 @@ func (s *Service) CreateOnboardingWorkspace(ctx context.Context, name string, ro
 		}
 		root = filepath.Clean(root)
 	}
-	if len(workspaces) > 0 {
-		// Another tab may have finished this step while the owner was
-		// submitting it. Return a workspace already suitable for the guide.
-		return workspaces[0], nil
+	// Repeating the same step (a retry, a second tab) returns the workspace it
+	// already created instead of a duplicate.
+	for _, workspace := range workspaces {
+		if !onboardingLocalWorkspace(workspace) || onboardingCheckDirectory(workspace.RootPath) != nil {
+			continue
+		}
+		existing := filepath.Clean(workspace.RootPath)
+		if (root == "" && filepath.Dir(existing) == starterParent) || (root != "" && existing == root) {
+			if project, err := s.store.Project(ctx, workspace.ProjectID); err == nil && !domain.IsSystemManagedProject(project) && project.ProjectType != "knowledge" {
+				return workspace, nil
+			}
+		}
 	}
 	if name = strings.TrimSpace(name); name == "" {
 		name = "Starter Workspace"
 	}
 	now := s.now().UTC()
 	workspaceID := domain.NewID("workspace_starter")
+	projectType := "folder"
+	if root != "" && onboardingIsGitRoot(root) {
+		projectType = "git"
+	}
 	project := domain.Project{
-		ID: domain.NewID("project"), Name: name, ProjectType: "folder",
+		ID: domain.NewID("project"), Name: name, ProjectType: projectType,
 		DefaultWorkspaceID: workspaceID, KnowledgePolicy: "inherit", CreatedAt: now, UpdatedAt: now,
 	}
 	managed := root == ""
 	if managed {
-		parent := filepath.Join(s.store.DataDir(), "starter-workspaces")
-		root = filepath.Join(parent, workspaceID)
-		if err := os.MkdirAll(parent, 0o700); err != nil {
+		root = filepath.Join(starterParent, workspaceID)
+		if err := os.MkdirAll(starterParent, 0o700); err != nil {
 			return domain.Workspace{}, err
 		}
 		if err := os.Mkdir(root, 0o700); err != nil {
 			return domain.Workspace{}, err
 		}
-		readme := filepath.Join(root, "README.md")
 		defer func() {
 			if _, err := s.store.Workspace(context.WithoutCancel(ctx), workspaceID); errors.Is(err, sql.ErrNoRows) {
-				_ = os.Remove(readme)
-				_ = os.Remove(root)
+				_ = os.RemoveAll(root)
 			}
 		}()
-		content := "# AHA2 Starter Workspace\n\nThis folder is managed by AHA2. Your first task can read this file.\n\nWorkspace ID: " + workspaceID + "\n"
-		if err := os.WriteFile(readme, []byte(content), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, "README.md"), []byte(onboardingStarterReadme(workspaceID)), 0o600); err != nil {
+			return domain.Workspace{}, err
+		}
+		if err := os.Mkdir(filepath.Join(root, "notes"), 0o700); err != nil {
+			return domain.Workspace{}, err
+		}
+		if err := os.WriteFile(filepath.Join(root, "notes", "ideas.md"), []byte(onboardingStarterIdeas), 0o600); err != nil {
 			return domain.Workspace{}, err
 		}
 	}
@@ -201,43 +784,163 @@ func (s *Service) CreateOnboardingWorkspace(ctx context.Context, name string, ro
 	return workspace, nil
 }
 
-func (s *Service) CreateOnboardingTask(ctx context.Context, workspaceID, modelID, title, request string) (domain.Task, error) {
+// OnboardingTaskInput selects a runtime with the same fields as a guide
+// source. A request with only ModelID (older clients) uses that model's own
+// source. StartMode defaults to auto: the Task starts right after its
+// read-only permissions are verified.
+type OnboardingTaskInput struct {
+	WorkspaceID     string `json:"workspace_id"`
+	Backend         string `json:"backend"`
+	ModelSource     string `json:"model_source"`
+	ModelID         string `json:"model_id"`
+	WireModel       string `json:"wire_model"`
+	AccountMode     string `json:"account_mode"`
+	CodexAccountID  string `json:"codex_account_id"`
+	ClaudeAccountID string `json:"claude_account_id"`
+	AgyAccountID    string `json:"agy_account_id"`
+	Title           string `json:"title"`
+	Request         string `json:"request"`
+	StartMode       string `json:"start_mode"`
+}
+
+// onboardingSelection fills the runtime fields from the stored model when
+// only a model ID was sent, and derives the backend.
+func (s *Service) onboardingSelection(ctx context.Context, input OnboardingTaskInput) (OnboardingTaskInput, error) {
+	source, ok := domain.NormalizeModelSource(input.ModelSource)
+	if !ok {
+		return input, ErrOnboardingModel
+	}
+	input.ModelID, input.WireModel = strings.TrimSpace(input.ModelID), strings.TrimSpace(input.WireModel)
+	input.CodexAccountID = strings.TrimSpace(input.CodexAccountID)
+	input.ClaudeAccountID = strings.TrimSpace(input.ClaudeAccountID)
+	input.AgyAccountID = strings.TrimSpace(input.AgyAccountID)
+	input.AccountMode = strings.TrimSpace(input.AccountMode)
+	if input.ModelID != "" {
+		model, err := s.store.Model(ctx, input.ModelID)
+		if err != nil {
+			return input, ErrOnboardingModel
+		}
+		modelSource := emptyAs(strings.TrimSpace(model.Source), domain.ModelSourceProvider)
+		if source != "" && source != modelSource {
+			return input, ErrOnboardingModel
+		}
+		source = modelSource
+		if source != domain.ModelSourceProvider {
+			if input.WireModel == "" {
+				input.WireModel = model.WireModel
+			}
+			if input.CodexAccountID == "" {
+				input.CodexAccountID = model.CodexAccountID
+			}
+			if source != domain.ModelSourceOfficial {
+				input.ModelID = ""
+			}
+		}
+		if input.Backend == "" {
+			input.Backend = model.Backend
+		}
+	}
+	if source == "" {
+		return input, ErrOnboardingModel
+	}
+	input.ModelSource = source
+	switch source {
+	case domain.ModelSourceOfficial:
+		input.Backend = "codex"
+		if input.AccountMode == "" {
+			input.AccountMode = domain.AccountModeManaged
+			if input.CodexAccountID == "" {
+				input.AccountMode = domain.AccountModeWorkspace
+			}
+		}
+		if input.AccountMode == domain.AccountModeWorkspace {
+			input.ModelID = ""
+		}
+	case domain.ModelSourceClaudeNative:
+		input.Backend = "claude"
+	case domain.ModelSourceAgyNative:
+		input.Backend = "agy"
+	}
+	if input.AccountMode == "" && (input.ClaudeAccountID != "" || input.AgyAccountID != "") {
+		input.AccountMode = domain.AccountModeManaged
+	}
+	if !slices.ContainsFunc(onboardingBackends, func(item struct{ id, name string }) bool { return item.id == input.Backend }) {
+		return input, ErrOnboardingModel
+	}
+	return input, nil
+}
+
+// onboardingUsesHostLogin reports a selection that runs on the workspace
+// host's own CLI login rather than a managed account or Provider key.
+func onboardingUsesHostLogin(input OnboardingTaskInput) bool {
+	switch input.ModelSource {
+	case domain.ModelSourceOfficial:
+		return input.AccountMode == domain.AccountModeWorkspace
+	case domain.ModelSourceClaudeNative:
+		return input.ClaudeAccountID == ""
+	case domain.ModelSourceAgyNative:
+		return input.AgyAccountID == ""
+	}
+	return false
+}
+
+func (s *Service) CreateOnboardingTask(ctx context.Context, input OnboardingTaskInput) (domain.Task, error) {
 	s.onboardingMu.Lock()
 	defer s.onboardingMu.Unlock()
 
+	startMode := strings.TrimSpace(input.StartMode)
+	if startMode == "" || startMode == "immediate" {
+		startMode = "auto"
+	}
+	if startMode != "auto" && startMode != "manual" {
+		return domain.Task{}, ErrOnboardingModel
+	}
 	task, err := s.store.OnboardingTask(ctx)
 	if err != nil {
 		return domain.Task{}, err
 	}
 	if task.ID == "" {
-		workspace, err := s.store.Workspace(ctx, workspaceID)
-		if err != nil || !onboardingLocalWorkspace(workspace) {
+		workspace, err := s.store.Workspace(ctx, strings.TrimSpace(input.WorkspaceID))
+		if err != nil || !(onboardingLocalWorkspace(workspace) || onboardingRemoteWorkspace(workspace)) {
 			return domain.Task{}, ErrOnboardingWorkspace
 		}
 		project, err := s.store.Project(ctx, workspace.ProjectID)
 		if err != nil || domain.IsSystemManagedProject(project) || project.ProjectType == "knowledge" {
 			return domain.Task{}, ErrOnboardingWorkspace
 		}
-		if err := onboardingCheckDirectory(workspace.RootPath); err != nil {
+		local := onboardingLocalWorkspace(workspace)
+		if local {
+			if err := onboardingCheckDirectory(workspace.RootPath); err != nil {
+				return domain.Task{}, err
+			}
+		}
+		selection, err := s.onboardingSelection(ctx, input)
+		if err != nil {
 			return domain.Task{}, err
 		}
-		model, err := s.store.Model(ctx, modelID)
-		if err != nil || !onboardingProviderModel(model) {
-			return domain.Task{}, ErrOnboardingModel
-		}
-		switch model.Backend {
-		case "codex", "claude", "dsh":
-		default:
-			return domain.Task{}, ErrOnboardingModel
-		}
-		if !s.onboardingCLIFound(model.Backend) {
+		if local {
+			if !s.onboardingCLIFound(selection.Backend) {
+				return domain.Task{}, ErrOnboardingCLI
+			}
+			// A host login is validated against this workspace's saved probe;
+			// detect it now if that probe predates the CLI or never ran.
+			probe, _ := workspace.Capabilities[selection.Backend].(map[string]any)
+			if onboardingUsesHostLogin(selection) && probe["status"] != "ready" {
+				workspace = s.redetectOnboardingWorkspace(ctx, workspace)
+			}
+		} else if err := workspacepkg.CheckBackendProbe(workspace, selection.Backend); err != nil {
 			return domain.Task{}, ErrOnboardingCLI
 		}
+		proxy, _ := s.store.ProxySettings(ctx)
 		autoSkills := false
 		task, err = s.CreateTask(ctx, CreateTaskInput{
 			ID: domain.NewID("task_starter"), ProjectID: workspace.ProjectID, WorkspaceID: workspace.ID,
-			Title: title, Request: request, Backend: model.Backend, ModelSource: domain.ModelSourceProvider, ModelID: model.ID,
-			Filesystem: "read-only", Approval: "never", Isolation: "inplace", CollaborationMode: "single", MaxAgents: 1,
+			Title: input.Title, Request: input.Request, Backend: selection.Backend,
+			ModelSource: selection.ModelSource, ModelID: selection.ModelID, WireModel: selection.WireModel,
+			CodexAccountID: selection.CodexAccountID, ClaudeAccountID: selection.ClaudeAccountID,
+			AgyAccountID: selection.AgyAccountID, AccountMode: selection.AccountMode,
+			ProxyEnabled: strings.TrimSpace(proxy.Mode) != "" && proxy.Mode != "off",
+			Filesystem:   "read-only", Approval: "never", Isolation: "inplace", CollaborationMode: "single", MaxAgents: 1,
 			StartMode: "manual", ApplyAutoSkills: &autoSkills,
 		})
 		if err != nil {
@@ -250,6 +953,15 @@ func (s *Service) CreateOnboardingTask(ctx context.Context, workspaceID, modelID
 	}
 	if err := s.verifyOnboardingTask(ctx, task); err != nil {
 		return domain.Task{}, err
+	}
+	// The draft starts only after its read-only boundary was read back, so no
+	// Turn can ever run with different permissions.
+	if startMode == "auto" && task.Status == domain.TaskDraft {
+		started, err := s.StartTask(ctx, task.ID)
+		if err != nil {
+			return task, fmt.Errorf("onboarding task start: %w", err)
+		}
+		task = started
 	}
 	return task, nil
 }
@@ -272,4 +984,114 @@ func (s *Service) verifyOnboardingTask(ctx context.Context, task domain.Task) er
 		return ErrOnboardingPermissions
 	}
 	return nil
+}
+
+// OnboardingPetInput wakes the pet with one runtime choice. Name and
+// personality are optional preferences written into an untouched identity
+// template before the first Turn, so the pet's self-introduction uses them.
+type OnboardingPetInput struct {
+	ModelSource     string `json:"model_source"`
+	ModelID         string `json:"model_id"`
+	WireModel       string `json:"wire_model"`
+	CodexAccountID  string `json:"codex_account_id"`
+	ClaudeAccountID string `json:"claude_account_id"`
+	AgyAccountID    string `json:"agy_account_id"`
+	Name            string `json:"name"`
+	Personality     string `json:"personality"`
+}
+
+// ActivateOnboardingPet is a thin wrapper over UpdateOwnerPetSettings: it keeps
+// every stored setting, enables the pet with the chosen model, and lets the
+// existing lazy start send the self-introduction.
+func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPetInput) (OnboardingPet, error) {
+	if _, err := s.ensurePetWorkspace(ctx); err != nil {
+		return OnboardingPet{}, err
+	}
+	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
+	if err != nil {
+		return OnboardingPet{}, err
+	}
+	source, ok := domain.NormalizeModelSource(input.ModelSource)
+	if !ok {
+		return OnboardingPet{}, ErrOnboardingModel
+	}
+	// A host-login runtime is checked against the pet workspace's saved probe;
+	// refresh it when it predates a CLI installed after AHA started.
+	runtimeWorkspaceID := emptyAs(strings.TrimSpace(assistant.PetWorkspaceID), petWorkspaceID)
+	if source == domain.ModelSourceAgyNative || source == domain.ModelSourceClaudeNative || source == domain.ModelSourceOfficial {
+		if workspace, err := s.store.Workspace(ctx, runtimeWorkspaceID); err == nil && onboardingLocalWorkspace(workspace) {
+			backend := map[string]string{domain.ModelSourceAgyNative: "agy", domain.ModelSourceClaudeNative: "claude", domain.ModelSourceOfficial: "codex"}[source]
+			if probe, _ := workspace.Capabilities[backend].(map[string]any); probe["status"] != "ready" && s.onboardingCLIFound(backend) {
+				s.redetectOnboardingWorkspace(ctx, workspace)
+			}
+		}
+	}
+	claudeAccountID, agyAccountID := strings.TrimSpace(input.ClaudeAccountID), strings.TrimSpace(input.AgyAccountID)
+	settings := PetSettingsInput{
+		Enabled: true, WorkspaceID: runtimeWorkspaceID,
+		PetModelSource: source, PetModelID: strings.TrimSpace(input.ModelID), PetWireModel: strings.TrimSpace(input.WireModel),
+		PetCodexAccountID:  strings.TrimSpace(input.CodexAccountID),
+		PetClaudeAccountID: &claudeAccountID, PetAgyAccountID: &agyAccountID,
+		Actions: assistant.PetActions, IdleMinutes: assistant.PetIdleMinutes,
+		QuietStart: assistant.PetQuietStart, QuietEnd: assistant.PetQuietEnd, HourlyLimit: assistant.PetHourlyLimit,
+	}
+	quiet := assistant.PetQuietEnabled
+	settings.QuietEnabled = &quiet
+	if len(settings.Actions) == 0 {
+		settings.Actions = []string{"walk", "jump", "happy", "angry"}
+	}
+	if settings.PetModelSource == "" && settings.PetModelID == "" {
+		return OnboardingPet{}, ErrOnboardingModel
+	}
+	restoreIdentity, err := s.seedOnboardingPetIdentity(ctx, input.Name, input.Personality)
+	if err != nil {
+		return OnboardingPet{}, err
+	}
+	if _, err := s.UpdateOwnerPetSettings(ctx, settings); err != nil {
+		// A rejected model must not leave the name behind: identity.md would
+		// no longer be the template and a retry with another name would be
+		// ignored.
+		if restoreIdentity != nil {
+			restoreIdentity()
+		}
+		return OnboardingPet{}, fmt.Errorf("%w: %v", ErrOnboardingPet, err)
+	}
+	return s.onboardingPet(ctx), nil
+}
+
+// seedOnboardingPetIdentity writes the owner's naming and personality
+// preference into identity.md only while it is still the empty template; a
+// pet that already introduced itself keeps its own identity. The returned
+// function puts the template back when the activation fails afterwards.
+func (s *Service) seedOnboardingPetIdentity(ctx context.Context, name, personality string) (func(), error) {
+	name, personality = strings.TrimSpace(name), strings.TrimSpace(personality)
+	if name == "" && personality == "" {
+		return nil, nil
+	}
+	if len([]rune(name)) > 40 || len([]rune(personality)) > 200 || strings.ContainsAny(name+personality, "\r\n") {
+		return nil, fmt.Errorf("%w: name or personality too long", ErrOnboardingPet)
+	}
+	if err := s.ensurePetWorkspaceFiles(ctx); err != nil {
+		return nil, err
+	}
+	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
+	content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(petCoreIdentityPath)))
+	if err != nil {
+		return nil, nil
+	}
+	var seeded string
+	switch string(content) {
+	case petCoreIdentitySeed:
+		seeded = "# 身份\n\n- 名字：" + name + "\n- 形象：\n- 性格：" + personality + "\n- 习惯：\n"
+	case petCoreIdentitySeedEnglish:
+		seeded = "# Identity\n\n- Name: " + name + "\n- Appearance:\n- Personality: " + personality + "\n- Habits:\n"
+	default:
+		return nil, nil
+	}
+	if err := s.PetSaveWorkbenchDocument(ctx, "core", "identity.md", seeded); err != nil {
+		return nil, err
+	}
+	return func() {
+		_ = s.PetSaveWorkbenchDocument(context.WithoutCancel(ctx), "core", "identity.md", string(content))
+	}, nil
 }

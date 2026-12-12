@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -61,8 +60,7 @@ func StartAgyLogin(binary string, ttl time.Duration) (*AgyLoginProcess, error) {
 	if strings.TrimSpace(binary) == "" {
 		binary = "agy"
 	}
-	binary = resolveExecutable(binary, localEnvironment(os.Environ(), nil))
-	resolved, err := exec.LookPath(binary)
+	resolved, err := LookPathLive(binary)
 	if err != nil {
 		return nil, ErrAgyLoginUnavailable
 	}
