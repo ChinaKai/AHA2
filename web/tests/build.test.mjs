@@ -1416,7 +1416,8 @@ test("built web contains responsive application", async () => {
   assert.match(hardwarePanel, /data-hardware-resource-select/);
   assert.match(hardwarePanel, /hardware-toggle/);
   assert.match(hardwarePanel, /updateTaskHardwareBindings/);
-  assert.match(hardwarePanel, /data-view="hardware"/);
+  assert.match(hardwarePanel, /data-view-link="#resources\?tab=hardware"/);
+  assert.doesNotMatch(hardwarePanel, /data-view="hardware"/);
   assert.doesNotMatch(hardwarePanel, /hardware-config-form/);
   assert.doesNotMatch(hardwarePanel, /aha2:hardware-draft:/);
   assert.doesNotMatch(hardwarePanel, /data-hardware-resource-access/);
@@ -4171,9 +4172,14 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // stale read (isCurrent), invalidates before the reload and omits fast_mode
   // when the switch is disabled: 303,615 on 7c2f985, 303,658 after trimming.
   // Ceil to the next 256-byte boundary.
+  // task-1096 routes data-view-link entries (task panels → Resources) and
+  // leaves the task detail on hashchange; the four duplicated panel-stop
+  // blocks became one helper: 303,649 on 69bca59, 303,868 after trimming.
+  // The budget stays.
   // task-1098 names the open tool in a stalled Round card, hides superseded
   // backend stream placeholders in the live conversation and stops anchoring
-  // the search palette: 303,649 on 69bca59, 304,008 after. One 256-byte step.
+  // the search palette: 303,868 on 63849e5 (main with task-1096), 304,125
+  // after merging and trimming. One 256-byte step.
   const FIRST_SCREEN_GZIP_BUDGET = 304128;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

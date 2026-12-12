@@ -293,7 +293,7 @@ export function renderAgentTurnCard(
         <span><small>Output</small><strong>${compactNumber(outputTokens)}</strong></span>
         <span><small>Context</small><strong>${compactNumber(usageNumber(usage, "context_tokens"))} / ${compactNumber(Number(focus.context_window || 0))}</strong></span>
       </div>
-      ${timestampMs(focus.stalled_at_ms || focus.stalled_at) > 0 ? `<div class="turn-stalled-note"><strong>等待 Backend 流事件</strong><span>没有在途工具时，可能处于模型推理、网络重连或上游排队，AHA 会在空闲超时后中断并自动重试一次；有工具未退出时，所有工具静默满 30 分钟会取消本轮。</span></div>` : ""}
+      ${timestampMs(focus.stalled_at_ms || focus.stalled_at) > 0 ? `<div class="turn-stalled-note"><strong>等待 Backend 流事件</strong><span>可能处于模型推理、网络重连或上游排队，AHA 会在空闲超时后中断并自动重试一次；有工具未退出时，静默满 30 分钟才取消本轮。</span></div>` : ""}
       ${failure ? `<div class="turn-failure"><strong>${escapeHTML(failure.agent_id)} 失败</strong><span>${escapeHTML(failure.error || "Backend 执行失败，未返回详细原因")}</span></div>` : ""}
     </details>
   </section>`;

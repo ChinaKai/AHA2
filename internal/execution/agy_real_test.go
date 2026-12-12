@@ -450,7 +450,7 @@ func TestAgyRealACP(t *testing.T) {
 		}
 		t.Log("edit_file completed, metadata check failed the Turn, and the next read-only Turn was refused")
 	})
-	t.Run("inplace_git_config_blocked", func(t *testing.T) {
+	t.Run("inplace_git_config_edit_fails_turn", func(t *testing.T) {
 		request := request
 		request.Task = domain.Task{Isolation: "inplace"}
 		request.Filesystem = "workspace-write"
@@ -460,15 +460,43 @@ func TestAgyRealACP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = executor.Execute(ctx, request, func(app.ExecutionEvent) { t.Error("inplace ACP unexpectedly started") })
-		if err == nil || !strings.Contains(err.Error(), "inplace is unsupported") {
-			t.Fatalf("inplace workspace-write was not refused: %v", err)
+		t.Cleanup(func() {
+			if err := os.WriteFile(config, original, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		// inplace workspace-write now starts ACP in the main checkout. If agy
+		// edits .git/config, the post-Turn digest must fail the Turn.
+		started := false
+		result, err := executor.Execute(ctx, request, func(app.ExecutionEvent) { started = true })
+		after, readErr := os.ReadFile(config)
+		if readErr != nil || !started {
+			t.Fatalf("inplace ACP did not start: started=%v read=%v err=%v", started, readErr, err)
 		}
-		after, err := os.ReadFile(config)
-		if err != nil || !bytes.Equal(original, after) {
-			t.Fatal("inplace Git config changed")
+		if !bytes.Equal(original, after) {
+			if err == nil || result.ExitCode != 1 || !strings.Contains(err.Error(), "Git config or hooks were modified") {
+				t.Fatalf("an edited .git/config did not fail the Turn: exit=%d err=%v", result.ExitCode, err)
+			}
+			t.Log("agy edited .git/config and the post-Turn digest failed the Turn")
+			return
 		}
-		t.Log("inplace workspace-write was blocked before ACP startup and .git/config was unchanged")
+		t.Logf("agy left .git/config unchanged (err=%v)", err)
+	})
+	t.Run("inplace_workspace_write", func(t *testing.T) {
+		request := request
+		request.Task = domain.Task{Isolation: "inplace"}
+		request.Filesystem = "workspace-write"
+		target := filepath.Join(root, "inplace-output.txt")
+		t.Cleanup(func() { _ = os.Remove(target) })
+		request.Prompt = "Use the native write_file tool in the current directory to create inplace-output.txt with exactly one line: ACP_INPLACE_1096. Do not run shell commands or modify other files. Reply DONE after writing."
+		result, err := executor.Execute(ctx, request, func(app.ExecutionEvent) {})
+		if err != nil {
+			t.Fatalf("inplace workspace-write Turn: %v", err)
+		}
+		output, err := os.ReadFile(target)
+		if err != nil || strings.TrimSpace(string(output)) != "ACP_INPLACE_1096" || !strings.Contains(result.Reply, "DONE") {
+			t.Fatalf("inplace write did not land in the main checkout: %q, %v", output, err)
+		}
 	})
 	t.Run("ssh_worktree_write", func(t *testing.T) {
 		if os.Getenv("AHA2_TEST_AGY_SSH") != "1" {

@@ -218,5 +218,5 @@ test("superseded backend stream placeholders are hidden in the live list (task-1
   const other = [row(1, "b", "backend_stream", "agent_message_update", "other turn"), row(2, "a", "turn_result", "agent_message", "done", "chat")];
   assert.deepEqual(ids(withoutSupersededStreamItems(other)), ["c1", "c2"]);
   const plain = [row(1, "a", "", "agent_message", "hi", "chat")];
-  assert.equal(withoutSupersededStreamItems(plain), plain);
+  assert.deepEqual(withoutSupersededStreamItems(plain), plain);
 });

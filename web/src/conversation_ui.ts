@@ -167,28 +167,16 @@ export function conversationRenderableItems(items: ConversationItem[]): Conversa
 // after the newest sequence, so hide the copies the server already superseded;
 // otherwise the same text would show twice until the next full reload.
 export function withoutSupersededStreamItems(items: ConversationItem[]): ConversationItem[] {
-  const newestStream = new Map<string, number>();
-  const newestDurable = new Map<string, number>();
-  const finished = new Set<string>();
+  // Per Turn, the newest sequence a stream placeholder must reach to stay:
+  // newer placeholders and durable updates raise it, the final reply hides all.
+  const keepFrom = new Map<string, number>();
   for (const item of items) {
-    const turn = item.turn_id || "";
-    if (!turn) continue;
-    if (item.route_kind === "backend_stream") {
-      newestStream.set(turn, Math.max(newestStream.get(turn) ?? -Infinity, item.sequence));
-    } else if (item.route_kind === "turn_result") {
-      finished.add(turn);
-    } else if (item.kind === "agent_message_update") {
-      newestDurable.set(turn, Math.max(newestDurable.get(turn) ?? -Infinity, item.sequence));
-    }
+    if (!item.turn_id) continue;
+    const sequence = item.route_kind === "turn_result" ? Infinity
+      : item.kind === "agent_message_update" ? item.sequence : -1;
+    if (sequence > (keepFrom.get(item.turn_id) ?? -1)) keepFrom.set(item.turn_id, sequence);
   }
-  if (!newestStream.size) return items;
-  return items.filter(item => {
-    const turn = item.turn_id || "";
-    if (item.route_kind !== "backend_stream" || !turn) return true;
-    if (finished.has(turn)) return false;
-    if (item.sequence < (newestStream.get(turn) ?? -Infinity)) return false;
-    return item.sequence > (newestDurable.get(turn) ?? -Infinity);
-  });
+  return items.filter(item => item.route_kind !== "backend_stream" || item.sequence >= (keepFrom.get(item.turn_id || "") ?? -1));
 }
 
 export function conversationItemKeys(items: ConversationItem[]): string[] {

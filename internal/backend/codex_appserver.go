@@ -474,8 +474,11 @@ func (session *codexAppServerSession) handleNotification(message codexRPCMessage
 		if params.TurnID != "" && session.turnID != "" && params.TurnID != session.turnID {
 			return nil
 		}
+		// Usage updates arrive between an unphased agentMessage and
+		// turn/completed. They say nothing about the message's position, so
+		// leave it pending: turn/completed promotes it to the reply, and a
+		// later item demotes it to an intermediate update.
 		if usage := codexLiveUsage(params.TokenUsage.Total); len(usage) > 0 {
-			session.flushPending(false)
 			session.emit(Event{Type: "agent_usage", Data: map[string]any{"usage": usage}})
 		}
 		return nil
@@ -483,9 +486,11 @@ func (session *codexAppServerSession) handleNotification(message codexRPCMessage
 		if params.Turn.ID != "" && params.Turn.ID != session.turnID {
 			return nil
 		}
-		session.flushPending(true)
 		session.completed = true
 		if strings.EqualFold(params.Turn.Status, "failed") || strings.EqualFold(params.Turn.Status, "interrupted") {
+			// A failed or interrupted Turn has no answer. Keep its partial
+			// text visible as an update; a final event would not be stored.
+			session.flushPending(false)
 			message := codexTurnErrorText(params.Turn.Error, false)
 			if message == "" {
 				message = session.providerError
@@ -497,6 +502,7 @@ func (session *codexAppServerSession) handleNotification(message codexRPCMessage
 			}
 			return errors.New(message)
 		}
+		session.flushPending(true)
 		return nil
 	case "error":
 		message := codexErrorNotificationText(params, message.Params)
@@ -759,6 +765,11 @@ func (adapter Codex) executeLiveInbox(
 	}
 	sessionErr := session.run()
 	started = session.started
+	if !session.completed {
+		// No turn/completed means no final answer. Still surface the text of
+		// an unphased message as an update instead of dropping it.
+		session.flushPending(false)
+	}
 	// Flush reasoning the app-server stream did not carry (raw reasoning,
 	// empty summary) the same way the exec path does at process end.
 	for _, event := range rollout.drain(runContext, true) {

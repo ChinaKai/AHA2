@@ -54,36 +54,44 @@ func TestConfiguredAdaptersUseTenMinuteAndTenHourDefaults(t *testing.T) {
 	}
 }
 
-func TestAgyInplaceWorkspaceWriteIsRejected(t *testing.T) {
+// Owner decision (task-1096): an inplace Task may write with agy in the main
+// checkout. The workspace checks pass for both a Git checkout and a plain
+// folder, so the Turn reaches ACP startup (here a missing binary).
+func TestAgyInplaceWorkspaceWritePassesWorkspaceChecks(t *testing.T) {
 	shell := "bash"
 	if runtime.GOOS == "windows" {
 		shell = "powershell.exe"
 	}
-	if _, err := exec.LookPath(shell); err != nil {
-		t.Skipf("agy workspace checks require %s", shell)
+	for _, executable := range []string{shell, "git"} {
+		if _, err := exec.LookPath(executable); err != nil {
+			t.Skipf("agy workspace checks require %s", executable)
+		}
 	}
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	executor := Executor{Agy: backend.Agy{Binary: filepath.Join(root, "missing-agy")}}
-	request := app.ExecutionRequest{
-		Snapshot:   domain.RuntimeConfigSnapshot{Backend: "agy"},
-		Task:       domain.Task{Isolation: "inplace"},
-		Workspace:  domain.Workspace{RootPath: root},
-		Filesystem: "workspace-write",
-		Approval:   "never",
-	}
-	for _, tc := range []struct{ name, taskPath string }{
-		{"without prepared path", ""},
-		{"matching prepared path after cleaning", root + "/."},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			request := request
-			request.Task.TaskWorkspacePath = tc.taskPath
-			_, err := executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
-			if err == nil || !strings.Contains(err.Error(), "inplace is unsupported") {
-				t.Fatalf("inplace workspace-write was not rejected before ACP start: %v", err)
+	for _, kind := range []string{"git", "folder"} {
+		t.Run(kind, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "git" {
+				if output, err := exec.CommandContext(t.Context(), "git", "init", "-q", root).CombinedOutput(); err != nil {
+					t.Fatalf("git init: %v\n%s", err, output)
+				}
+			}
+			executor := Executor{Agy: backend.Agy{Binary: filepath.Join(root, "missing-agy")}}
+			request := app.ExecutionRequest{
+				Snapshot:   domain.RuntimeConfigSnapshot{Backend: "agy"},
+				Task:       domain.Task{Isolation: "inplace"},
+				Workspace:  domain.Workspace{RootPath: root},
+				Filesystem: "workspace-write",
+				Approval:   "never",
+			}
+			for _, taskPath := range []string{"", root + "/."} {
+				request.Task.TaskWorkspacePath = taskPath
+				_, err := executor.Execute(context.Background(), request, func(app.ExecutionEvent) {})
+				if err == nil || !strings.Contains(err.Error(), "agy ACP initialize") {
+					t.Fatalf("task path %q: inplace workspace-write did not reach ACP startup: %v", taskPath, err)
+				}
 			}
 		})
 	}

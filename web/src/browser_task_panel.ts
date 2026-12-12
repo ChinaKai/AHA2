@@ -1444,7 +1444,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         : hostDown ? "确认 AHA2 的浏览器宿主进程正在运行，然后重新检测。"
           : "在「共享目标」里选择 Profile 并打开共享开关，之后这里会显示标签页、地址栏、收藏夹和实时画面。";
       const action = noProfiles
-        ? `<a class="desktop-browser-cta" href="#resources?tab=browser">前往资源页创建 Profile</a>`
+        ? `<a class="desktop-browser-cta" data-view-link href="#resources?tab=browser">前往资源页创建 Profile</a>`
         : hostDown
           ? `<button type="button" id="desktop-browser-retry" class="desktop-browser-cta">重新检测浏览器宿主</button>`
           : `<button type="button" id="desktop-browser-open-targets" class="desktop-browser-cta">选择共享目标</button>`;
