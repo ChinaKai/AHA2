@@ -197,3 +197,36 @@ func TestAgyBootstrapEnvironmentUsesLiveSearchPath(t *testing.T) {
 		t.Fatalf("agy bootstrap PATH should include live directories, got %q", path)
 	}
 }
+
+// A PATH set in the command environment is searched before the process PATH,
+// so a caller can pin which copy of a CLI runs.
+func TestLocalRunnerExplicitPathBeatsProcessPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX only")
+	}
+	const name = "aha-explicit-path-cli"
+	write := func(output string) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+output+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	processDir, explicitDir := write("process"), write("explicit")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", processDir+string(os.PathListSeparator)+"/usr/bin:/bin")
+	run := func(env map[string]string) string {
+		t.Helper()
+		result, err := LocalRunner{}.Run(context.Background(), Command{Executable: name, Env: env, Timeout: 15 * time.Second}, nil)
+		if err != nil || result.ExitCode != 0 {
+			t.Fatalf("run: %#v %v", result, err)
+		}
+		return strings.TrimSpace(result.Stdout)
+	}
+	if got := run(nil); got != "process" {
+		t.Fatalf("without an explicit PATH the process PATH wins, got %q", got)
+	}
+	if got := run(map[string]string{"PATH": explicitDir + ":/usr/bin:/bin"}); got != "explicit" {
+		t.Fatalf("the explicit PATH must win, got %q", got)
+	}
+}

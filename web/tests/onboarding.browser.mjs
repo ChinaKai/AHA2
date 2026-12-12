@@ -11,32 +11,55 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "../..");
 const {chromium} = await import(pathToFileURL(process.env.AHA_PLAYWRIGHT_MODULE || resolve(root, ".tools/web-validation/node_modules/playwright/index.mjs")));
 
+const storedProxy = {mode: "external", http_proxy: "http://127.0.0.1:7890", https_proxy: "http://user:secret-pass@10.0.0.2:8443", no_proxy: "localhost,127.0.0.1", managed_refresh_interval_minutes: 1440};
 const mock = {
-  dismissedAt: null, scale: "", cli: {claude: false, codex: false, agy: false, dsh: false}, codexLogin: false,
-  proxy: {mode: "off", http_proxy: "", https_proxy: "", no_proxy: "localhost,127.0.0.1", managed_refresh_interval_minutes: 1440},
-  proxyWrites: [], pet: {enabled: false, activated: false, name: ""}, petRequests: [],
-  workspace: false, task: false, taskRequests: [], refreshReads: 0,
+  dismissedAt: null, scale: "", hostOS: "linux", cli: {claude: false, codex: false, agy: false, dsh: false}, codexLogin: false, codexAccount: false,
+  proxy: {...storedProxy}, proxyWrites: [], network: {reachable: true, delays: []}, networkChecks: 0,
+  pet: {enabled: false, activated: false, name: ""}, petRequests: [], starterGit: false,
+  workspace: false, task: false, taskRequests: [], refreshReads: 0, slowPlainRead: false, plainInFlight: 0,
 };
 const workspace = {id: "workspace_starter_test", project_id: "project_starter", name: "Starter Workspace", root_path: "/aha/data/starter-workspaces/workspace_starter_test", transport: "native", locality: "local"};
+const remote = {id: "workspace_remote_test", project_id: "project_remote", name: "Build box", root_path: "/home/owner/repo", transport: "ssh", locality: "remote"};
 const task = {id: "task_starter_test", project_id: workspace.project_id, workspace_id: workspace.id, title: "Explore this workspace", status: "active", isolation: "inplace", collaboration_mode: "single", max_agents: 1};
+
+function proxySummary() {
+  const value = mock.proxy.https_proxy || mock.proxy.http_proxy;
+  let address = "";
+  try { const parsed = new URL(value); address = `${parsed.protocol}//${parsed.host}`; } catch {}
+  return {mode: mock.proxy.mode, enabled: mock.proxy.mode !== "off", address: mock.proxy.mode === "external" ? address : ""};
+}
 
 function onboardingView() {
   const codexReady = mock.cli.codex && mock.codexLogin;
-  const workspaceCodex = {key: "workspace:codex", kind: "workspace_login", backend: "codex", model_source: "official", account_mode: "workspace", wire_model: "default", label: "workspace_login", ready: codexReady, reason: mock.cli.codex ? "login_unknown" : "cli_missing"};
+  const workspaceCodex = {key: "workspace:codex", kind: "workspace_login", backend: "codex", model_source: "official", account_mode: "workspace", wire_model: "default", label: "workspace_login",
+    ready: codexReady, reason: mock.cli.codex ? (codexReady ? undefined : "login_unknown") : "cli_missing", pet_supported: false, pet_reason: "pet_needs_codex_account"};
+  const codexAccount = {key: "codex_account:acc1", kind: "managed_account", backend: "codex", model_source: "official", account_mode: "managed", codex_account_id: "acc1", wire_model: "gpt-5", label: "Work",
+    ready: mock.cli.codex, pet_supported: mock.cli.codex};
+  const workspaceAgy = {key: "workspace:agy", kind: "workspace_login", backend: "agy", model_source: "agy_native", wire_model: "default", label: "workspace_login", ready: mock.cli.agy, pet_supported: mock.cli.agy};
+  const dshProvider = {key: "provider:model-dsh", kind: "provider", backend: "dsh", model_source: "provider", model_id: "model-dsh", label: "Gateway / dsh-chat", ready: mock.cli.dsh, reason: mock.cli.dsh ? undefined : "cli_missing", pet_supported: mock.cli.dsh};
+  const codexSources = mock.codexAccount ? [workspaceCodex, codexAccount] : [workspaceCodex];
   const backends = [
     {id: "claude", name: "Claude Code", cli_installed: mock.cli.claude, workspace_login: "unknown", ready: false,
       sources: [{key: "workspace:claude", kind: "workspace_login", backend: "claude", model_source: "claude_native", wire_model: "default", label: "workspace_login", ready: false, reason: "cli_missing"}]},
     {id: "codex", name: "Codex", cli_installed: mock.cli.codex, cli_version: mock.cli.codex ? "codex-cli 1.2.3" : "", cli_path: mock.cli.codex ? "~/.local/bin/codex" : "",
-      workspace_login: mock.codexLogin ? "logged_in" : "unknown", ready: codexReady, sources: [workspaceCodex]},
-    {id: "agy", name: "Antigravity (agy)", cli_installed: mock.cli.agy, workspace_login: "unknown", ready: false, sources: []},
-    {id: "dsh", name: "DSH", cli_installed: mock.cli.dsh, workspace_login: "unsupported", ready: false, sources: []},
+      workspace_login: mock.codexLogin ? "logged_in" : "unknown", ready: codexSources.some(item => item.ready), sources: codexSources},
+    {id: "agy", name: "Antigravity (agy)", cli_installed: mock.cli.agy, workspace_login: mock.cli.agy ? "logged_in" : "unknown", ready: mock.cli.agy, sources: [workspaceAgy]},
+    {id: "dsh", name: "DSH", cli_installed: mock.cli.dsh, workspace_login: "unsupported", ready: mock.cli.dsh, sources: [dshProvider]},
   ];
+  const sources = backends.flatMap(item => item.sources);
+  const ready = sources.filter(item => item.ready);
+  const workspaces = mock.workspace ? [workspace, remote] : [remote];
   return {
-    show_automatically: !mock.dismissedAt && !mock.task, onboarding_dismissed_at: mock.dismissedAt,
-    backend_cli: mock.cli, models: [], backends, recommended: codexReady ? workspaceCodex : undefined,
-    proxy: {mode: mock.proxy.mode, enabled: mock.proxy.mode !== "off", address: mock.proxy.mode === "external" ? mock.proxy.https_proxy : ""},
-    pet: {enabled: mock.pet.enabled, model_configured: mock.pet.enabled, model_available: mock.pet.enabled, activated: mock.pet.activated, name: mock.pet.name, task_id: mock.pet.enabled ? "task_pet" : undefined, model_label: mock.pet.enabled ? "Codex CLI default" : undefined},
-    workspaces: mock.workspace ? [workspace] : [],
+    show_automatically: !mock.dismissedAt && !mock.task, onboarding_dismissed_at: mock.dismissedAt, host_os: mock.hostOS,
+    backend_cli: mock.cli, models: [], backends, recommended: codexReady ? workspaceCodex : ready[0],
+    recommended_pet: ready.find(item => item.pet_supported),
+    proxy: proxySummary(),
+    pet: {enabled: mock.pet.enabled, model_configured: mock.pet.enabled, model_available: mock.pet.enabled, activated: mock.pet.activated, name: mock.pet.name, task_id: mock.pet.enabled ? "task_pet" : undefined, model_label: mock.pet.enabled ? "Codex Work" : undefined},
+    workspaces,
+    // The remote host has its own DSH; the AHA host does not.
+    workspace_sources: {[remote.id]: ["provider:model-dsh"], [workspace.id]: ready.map(item => item.key)},
+    workspace_git: {[remote.id]: true, [workspace.id]: mock.starterGit},
+    starter_git: mock.starterGit,
     task_id: mock.task ? task.id : undefined, task_workspace_id: mock.task ? workspace.id : undefined, task_status: mock.task ? "active" : undefined,
   };
 }
@@ -64,21 +87,40 @@ const server = createServer(async (request, response) => {
   if (pathname === "/api/v1/settings/general") return json({general: {language: "en-US"}});
   if (pathname === "/api/v1/system") return json({system: {}});
   if (pathname === "/api/v1/assistant") return json({assistant: {character: "none", pet_enabled: false}, models: []});
-  if (pathname === "/api/v1/projects") return json({projects: mock.workspace ? [{id: workspace.project_id, name: workspace.name, project_type: "folder"}] : []});
-  if (pathname === "/api/v1/workspaces") return json({workspaces: mock.workspace ? [workspace] : []});
+  if (pathname === "/api/v1/projects") return json({projects: [{id: remote.project_id, name: remote.name, project_type: "git"}, ...(mock.workspace ? [{id: workspace.project_id, name: workspace.name, project_type: "folder"}] : [])]});
+  if (pathname === "/api/v1/workspaces") return json({workspaces: mock.workspace ? [workspace, remote] : [remote]});
   if (pathname === "/api/v1/tasks") return json({tasks: mock.task ? [task] : []});
   if (pathname === "/api/v1/agy-accounts") return json({accounts: [], local_login: null, local_usage: null});
-  if (pathname === "/api/v1/settings/proxy" && request.method === "GET") return json({ok: true, proxy: mock.proxy});
-  if (pathname === "/api/v1/settings/proxy" && request.method === "PUT") {
+  if (pathname === "/api/v1/settings/proxy") return json({ok: true, proxy: mock.proxy});
+  if (pathname === "/api/v1/onboarding/proxy") {
+    // Mirrors the server: stored addresses stay unless url is sent.
+    assert.equal(request.method, "PUT");
     assert.equal(request.headers["x-csrf-token"], "csrf");
     const payload = await body();
     mock.proxyWrites.push(payload);
-    mock.proxy = payload;
-    return json({ok: true, proxy: payload});
+    const next = {...mock.proxy, mode: payload.enabled ? "external" : "off"};
+    if ("url" in payload) next.http_proxy = next.https_proxy = payload.url;
+    if (next.mode === "external" && !next.http_proxy && !next.https_proxy) return json({ok: false, error: "proxy_address_required"}, 400);
+    mock.proxy = next;
+    return json({ok: true, proxy: proxySummary()});
+  }
+  if (pathname === "/api/v1/onboarding/network-check") {
+    assert.equal(request.headers["x-csrf-token"], "csrf");
+    mock.networkChecks++;
+    const reachable = mock.network.reachable;
+    await delay(mock.network.delays.shift() || 0);
+    return json({ok: true, reachable, proxy_enabled: mock.proxy.mode !== "off"});
   }
   if (pathname === "/api/v1/onboarding") {
     if (url.searchParams.get("refresh") === "1") mock.refreshReads++;
-    return json(onboardingView());
+    // A slow plain read answers with the state from when it started.
+    const view = onboardingView();
+    if (mock.slowPlainRead && url.searchParams.get("refresh") !== "1") {
+      mock.plainInFlight++;
+      await delay(1500);
+      mock.plainInFlight--;
+    }
+    return json(view);
   }
   if (pathname === "/api/v1/onboarding/dismiss") {
     assert.equal(request.headers["x-csrf-token"], "csrf");
@@ -171,62 +213,144 @@ try {
   await dialog.getByText(/Nothing is ready yet/).waitFor();
   assert.equal(await dialog.locator("#onboarding-next").isDisabled(), true);
   assert.doesNotMatch(await dialog.innerText(), /\p{Script=Han}/u);
-  const codexRow = dialog.locator('.onboarding-backend[data-backend="codex"]');
-  await codexRow.locator("summary").click();
-  assert.equal(await codexRow.locator("code").textContent(), "npm install -g @openai/codex");
-  await codexRow.getByRole("button", {name: "Copy"}).click();
-  await codexRow.getByRole("button", {name: "Copied"}).waitFor();
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "npm install -g @openai/codex");
-  assert.match(await dialog.locator('.onboarding-backend[data-backend="dsh"]').textContent(), /official docs/);
 
-  // 2. The proxy is configured inline and keeps the fields it does not edit.
+  // 2. The network check runs on its own. With the proxy on, the proxy area
+  // is open and says a domestic provider needs no proxy.
+  const networkStatus = dialog.locator("#onboarding-network-status");
+  await networkStatus.getByText("The proxy is on. Check result: overseas model services are reachable").waitFor();
+  assert.ok(mock.networkChecks >= 1);
+  await dialog.locator("#onboarding-proxy-form").waitFor();
+  await dialog.locator("#onboarding-network-domestic").getByText(/providers in mainland China/).waitFor();
+  assert.equal(await dialog.locator("#onboarding-proxy-url").inputValue(), "http://10.0.0.2:8443");
+  assert.doesNotMatch(await dialog.innerHTML(), /secret-pass/);
+
+  // 3. Saving without touching the address keeps both stored proxies (they
+  // differ, one has credentials); only the switch changes.
+  let checks = mock.networkChecks;
+  let refreshes = mock.refreshReads;
+  await dialog.locator("#onboarding-proxy-enabled").uncheck();
+  await dialog.locator("#onboarding-proxy-save").click();
+  await dialog.locator("#onboarding-proxy-status").getByText("Off, connecting directly").waitFor();
+  assert.deepEqual(mock.proxyWrites.at(-1), {enabled: false});
+  assert.deepEqual([mock.proxy.mode, mock.proxy.http_proxy, mock.proxy.https_proxy, mock.proxy.no_proxy], ["off", storedProxy.http_proxy, storedProxy.https_proxy, storedProxy.no_proxy]);
+  assert.ok(mock.refreshReads > refreshes, "saving the proxy rechecks the environment");
+  // Direct access works and the proxy is off: the proxy area folds away.
+  await networkStatus.getByText("The network works. You can skip the proxy.").waitFor();
+  assert.ok(mock.networkChecks > checks, "saving the proxy re-runs the network check");
+  await dialog.locator("#onboarding-proxy-form").waitFor({state: "detached"});
+  assert.equal(await dialog.locator("#onboarding-network-domestic").count(), 0);
   await dialog.locator("#onboarding-proxy-toggle").click();
   await dialog.locator("#onboarding-proxy-enabled").check();
+  await dialog.locator("#onboarding-proxy-save").click();
+  await dialog.locator("#onboarding-proxy-status").getByText("On · http://10.0.0.2:8443").waitFor();
+  assert.deepEqual(mock.proxyWrites.at(-1), {enabled: true});
+  assert.deepEqual([mock.proxy.mode, mock.proxy.http_proxy, mock.proxy.https_proxy], ["external", storedProxy.http_proxy, storedProxy.https_proxy]);
+  // An address the owner types replaces both.
   await dialog.locator("#onboarding-proxy-url").fill("http://127.0.0.1:7897");
-  let refreshes = mock.refreshReads;
   await dialog.locator("#onboarding-proxy-save").click();
   await dialog.locator("#onboarding-proxy-status").getByText("On · http://127.0.0.1:7897").waitFor();
-  assert.equal(mock.proxyWrites.length, 1);
-  assert.deepEqual({mode: mock.proxyWrites[0].mode, https: mock.proxyWrites[0].https_proxy, http: mock.proxyWrites[0].http_proxy, no: mock.proxyWrites[0].no_proxy},
-    {mode: "external", https: "http://127.0.0.1:7897", http: "http://127.0.0.1:7897", no: "localhost,127.0.0.1"});
-  assert.ok(mock.refreshReads > refreshes, "saving the proxy rechecks the environment");
+  assert.deepEqual(mock.proxyWrites.at(-1), {enabled: true, url: "http://127.0.0.1:7897"});
+  assert.deepEqual([mock.proxy.http_proxy, mock.proxy.https_proxy, mock.proxy.no_proxy], ["http://127.0.0.1:7897", "http://127.0.0.1:7897", storedProxy.no_proxy]);
   await dialog.getByText("Proxy saved and status rechecked.").waitFor();
+  // Clearing it is explicit too: on, the server asks for an address; off, it clears.
+  await dialog.locator("#onboarding-proxy-url").fill("");
+  await dialog.locator("#onboarding-proxy-save").click();
+  await dialog.getByText("Enter a proxy address to turn the proxy on.").waitFor();
+  assert.deepEqual(mock.proxyWrites.at(-1), {enabled: true, url: ""});
+  await dialog.locator("#onboarding-proxy-enabled").uncheck();
+  await dialog.locator("#onboarding-proxy-save").click();
+  await dialog.locator("#onboarding-proxy-status").getByText("Off, connecting directly").waitFor();
+  assert.deepEqual(mock.proxyWrites.at(-1), {enabled: false, url: ""});
+  assert.deepEqual([mock.proxy.mode, mock.proxy.http_proxy, mock.proxy.https_proxy], ["off", "", ""]);
 
-  // 3. A CLI installed (and signed in) while AHA2 runs shows up on Recheck.
-  mock.cli.codex = true;
-  mock.codexLogin = true;
+  // 4. Network checks answer out of order: only the newest counts. A slow
+  // check that saw the network down must not override a newer good one.
+  await networkStatus.getByText("The network works. You can skip the proxy.").waitFor();
+  mock.network = {reachable: false, delays: [1500]};
+  await dialog.locator("#onboarding-network-recheck").click();
+  await networkStatus.getByText(/Checking whether/).waitFor();
+  while (mock.network.delays.length) await delay(20);
+  mock.network = {reachable: true, delays: []};
+  await dialog.locator("#onboarding-proxy-toggle").click();
+  await dialog.locator("#onboarding-proxy-save").click();
+  await networkStatus.getByText("The network works. You can skip the proxy.").waitFor();
+  await delay(1700);
+  assert.equal(await networkStatus.textContent(), "The network works. You can skip the proxy.");
+  // Down with the proxy off: the proxy area opens with the domestic hint.
+  mock.network = {reachable: false, delays: []};
+  await dialog.locator("#onboarding-network-recheck").click();
+  await networkStatus.getByText(/are unreachable/).waitFor();
+  await dialog.locator("#onboarding-proxy-form").waitFor();
+  await dialog.locator("#onboarding-network-domestic").waitFor();
+  mock.network = {reachable: true, delays: []};
+
+  // 5. Every backend has a copyable install command for the server's OS.
+  const expectedInstall = {
+    claude: ["curl -fsSL https://claude.ai/install.sh | bash", "npm install -g @anthropic-ai/claude-code"],
+    codex: ["npm install -g @openai/codex"],
+    agy: ["curl -fsSL https://antigravity.google/cli/install.sh | bash"],
+    dsh: ["npm install -g @deepseek-ai/dsh"],
+  };
+  for (const [backend, commands] of Object.entries(expectedInstall)) {
+    const row = dialog.locator(`.onboarding-backend[data-backend="${backend}"]`);
+    await row.locator("summary").click();
+    assert.deepEqual(await row.locator("code").allTextContents(), commands, backend);
+    for (const [index, command] of commands.entries()) {
+      const key = index ? `${backend}:alt` : backend;
+      await row.locator(`[data-onboarding-copy="${key}"]`).click();
+      await row.locator(`[data-onboarding-copy="${key}"]`).getByText("Copied").waitFor();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), command, `${backend} command ${index}`);
+    }
+    assert.match(await row.locator("a").getAttribute("href"), /^https:\/\//, `${backend} keeps its docs link`);
+  }
+
+  // 6. A CLI installed (and signed in) while AHA2 runs shows up on Recheck,
+  // even if an older plain read answers after it.
+  const codexRow = dialog.locator('.onboarding-backend[data-backend="codex"]');
+  mock.slowPlainRead = true;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  while (!mock.plainInFlight) await delay(20);
+  mock.cli.codex = mock.codexLogin = mock.cli.agy = true;
   refreshes = mock.refreshReads;
   await dialog.locator("#onboarding-recheck").click();
   await codexRow.getByText("CLI installed · codex-cli 1.2.3").waitFor();
   assert.ok(mock.refreshReads > refreshes, "Recheck asks the server to re-detect");
+  while (mock.plainInFlight) await delay(20);
+  await delay(200);
+  mock.slowPlainRead = false;
+  assert.equal(await codexRow.getByText("CLI installed · codex-cli 1.2.3").count(), 1, "a stale read put the CLI back to missing");
   assert.equal(await dialog.locator("#onboarding-source option:checked").textContent(), "Codex · Host sign-in");
   assert.equal(await dialog.locator("#onboarding-next").isEnabled(), true);
   assert.equal(await codexRow.evaluate(element => element.classList.contains("ready")), true);
 
-  // 4. Leaving for the Models page parks the guide behind a return bar.
-  await dialog.locator("#onboarding-models").click();
-  await page.locator("dialog.onboarding-dialog[open]").waitFor({state: "detached"}).catch(() => {});
+  // 7. Step two offers only sources the pet runtime accepts. A Codex host
+  // login runs tasks but not the pet, and the guide says what to do.
+  await dialog.locator("#onboarding-next").click();
+  assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "1");
+  assert.deepEqual(await dialog.locator("#onboarding-pet-source option").allTextContents(), ["Antigravity (agy) · Host sign-in"]);
+  await dialog.locator("#onboarding-pet-codex-hint").getByText(/needs a managed account for official Codex/).waitFor();
+  // Importing a Codex account on the Models page parks the guide behind a return bar.
+  await dialog.locator("#onboarding-pet-codex-hint button").click();
   await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   await page.locator(".models-page").waitFor();
   const returnBar = page.locator(".onboarding-return-bar");
   await returnBar.waitFor();
+  mock.codexAccount = true;
   refreshes = mock.refreshReads;
   await returnBar.getByRole("button", {name: "Return to setup"}).click();
   await dialog.waitFor();
   await page.waitForFunction(() => !document.querySelector(".onboarding-return-bar"));
   assert.ok(mock.refreshReads > refreshes, "returning to the guide rechecks the environment");
-  assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "0");
-
-  // 5. Step two wakes the pet with the selected (non-Provider) source.
-  await dialog.locator("#onboarding-next").click();
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "1");
-  assert.equal(await dialog.locator("#onboarding-pet-source option:checked").textContent(), "Codex · Host sign-in");
+  await dialog.locator('#onboarding-pet-source option[value="codex_account:acc1"]').waitFor({state: "attached"});
+  assert.equal(await dialog.locator("#onboarding-pet-codex-hint").count(), 0);
+  await dialog.locator("#onboarding-pet-source").selectOption("codex_account:acc1");
   await dialog.locator("#onboarding-pet-name").fill("Mochi");
   await dialog.locator("#onboarding-pet-personality").fill("quiet");
   await dialog.locator("#onboarding-pet-wake").click();
   await dialog.locator("#onboarding-pet-ready").getByText("Your pet is ready · Mochi").waitFor();
-  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.account_mode, item.wire_model, item.name, item.personality]),
-    [["official", "workspace", "default", "Mochi", "quiet"]]);
+  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.account_mode, item.codex_account_id, item.wire_model, item.name, item.personality]),
+    [["official", "managed", "acc1", "gpt-5", "Mochi", "quiet"]]);
   assert.equal(await dialog.locator(".onboarding-progress li").nth(1).evaluate(element => element.classList.contains("done")), true);
 
   // A second tab follows the guide over BroadcastChannel.
@@ -234,8 +358,13 @@ try {
   await second.goto(url);
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
 
-  // 6. Step three: a starter folder plus a read-only task that starts at once.
+  // 8. Step three. A WSL/SSH workspace offers what its own host has (DSH
+  // here), even though the AHA host lacks that CLI.
   await dialog.locator("#onboarding-next").click();
+  await dialog.locator("#onboarding-mode-existing").check();
+  await dialog.locator("#onboarding-workspace-choice").selectOption(remote.id);
+  assert.deepEqual(await dialog.locator("#onboarding-task-source option").allTextContents(), ["DSH · Provider · Gateway / dsh-chat"]);
+  assert.equal(await dialog.locator("#onboarding-create-task").isEnabled(), true);
   await dialog.locator("#onboarding-mode-path").check();
   await dialog.locator("#onboarding-folder").fill("/missing");
   await dialog.locator("#onboarding-create-task").click();
@@ -244,6 +373,13 @@ try {
   await dialog.locator("#onboarding-mode-remote").check();
   await dialog.getByText(/remote workspace runs the CLI on that host/).waitFor();
   await dialog.locator("#onboarding-mode-starter").check();
+  // agy needs a Git repository; without git on the host the starter folder is
+  // a plain folder, so the guide refuses before creating anything.
+  await dialog.locator("#onboarding-task-source").selectOption("workspace:agy");
+  await dialog.locator("#onboarding-agy-git").getByText(/agy runs read-only tasks only in a Git repository/).waitFor();
+  assert.equal(await dialog.locator("#onboarding-create-task").isDisabled(), true);
+  await dialog.locator("#onboarding-task-source").selectOption("workspace:codex");
+  assert.equal(await dialog.locator("#onboarding-agy-git").count(), 0);
   assert.match(await dialog.locator(".onboarding-readonly").innerText(), /\.aha2-context\/.*\.git\/info\/exclude/s);
   assert.equal(await dialog.locator("#onboarding-task-request").inputValue(), "Outline this folder's structure, main modules and recent changes. If there is a README, summarize it first.");
   await dialog.locator("#onboarding-create-task").evaluate(button => {
@@ -257,7 +393,7 @@ try {
     ["official", "workspace", "auto", workspace.id]);
   await dialog.getByText("First task created: Explore this workspace").waitFor();
 
-  // 7. Step four summarizes and offers the advanced entry points.
+  // 9. Step four summarizes and offers the advanced entry points.
   await dialog.locator("#onboarding-next").click();
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "3");
   assert.match(await dialog.locator(".onboarding-summary").innerText(), /Codex · Host sign-in[\s\S]*Mochi[\s\S]*Explore this workspace/);
@@ -278,22 +414,30 @@ try {
   await second.unroute(/\/api\/v1\/onboarding(\?|$)/, blockSecondGuideReads);
   assert.ok(mock.dismissedAt, "finishing persists the dismissal");
 
-  // 8. A dismissed guide stays closed after a reload and reopens from the palette.
+  // 10. A dismissed guide stays closed after a reload, without downloading
+  // its stylesheet, and reopens from the palette.
+  const guideStyles = [];
+  second.on("request", request => { if (new URL(request.url()).pathname === "/onboarding.css") guideStyles.push(request.url()); });
   await second.reload();
   await second.locator(".command-palette-trigger").waitFor();
-  await delay(400);
+  await delay(600);
   assert.equal(await second.locator("dialog.onboarding-dialog[open]").count(), 0);
+  assert.deepEqual(guideStyles, [], "a finished guide must not load onboarding.css");
   await second.keyboard.press("Control+k");
   await second.locator("#command-palette-input").fill("open setup");
   await second.locator("#command-palette-input").press("Enter");
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
+  assert.equal(guideStyles.length, 1, "reopening loads the guide stylesheet");
   await second.locator("dialog.onboarding-dialog[open] #onboarding-dismiss").click();
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   assert.deepEqual(pageErrors, []);
   await context.close();
 
-  // 9. Interface scale 150%: still centered and inside the viewport.
+  // 11. Interface scale 150%: still centered and inside the viewport. The
+  // server runs on Windows here, so install commands switch to PowerShell.
   mock.scale = "150";
+  mock.hostOS = "windows";
+  mock.cli.claude = mock.cli.agy = false;
   mock.dismissedAt = null;
   mock.task = false;
   const scaled = await browser.newContext({locale: "en-US", viewport: {width: 1600, height: 1000}});
@@ -304,9 +448,16 @@ try {
   box = await geometry(scaledPage);
   assert.equal(box.scale, "1.5");
   assertCentered(box, "ui-scale 1.5");
+  const scaledDialog = scaledPage.locator("dialog.onboarding-dialog[open]");
+  await scaledDialog.locator('[data-onboarding-step="0"]').click();
+  for (const [backend, command] of [["claude", "irm https://claude.ai/install.ps1 | iex"], ["agy", "irm https://antigravity.google/cli/install.ps1 | iex"]]) {
+    const row = scaledDialog.locator(`.onboarding-backend[data-backend="${backend}"]`);
+    await row.locator("summary").click();
+    assert.equal(await row.locator("code").first().textContent(), command);
+  }
   await scaled.close();
 
-  // 10. A phone gets a full-screen dialog.
+  // 12. A phone gets a full-screen dialog.
   mock.scale = "";
   const phone = await browser.newContext({locale: "en-US", viewport: {width: 390, height: 800}});
   await phone.addCookies([{name: "onboarding-test", value: "1", url}]);
@@ -317,7 +468,7 @@ try {
   assert.ok(box.left <= 1 && box.top <= 1 && box.width >= box.viewportWidth - 1, `phone dialog is not full screen: ${JSON.stringify(box)}`);
   assert.equal(box.overflow, false);
   await phone.close();
-  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, live CLI recheck, inline proxy, pet wake, auto-started read-only task, return bar, dismissal, palette reopen, two tabs)");
+  console.log("Onboarding dialog flow passed (centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, stale read vs Recheck, pet-supported sources, remote workspace sources, agy needs Git, auto-started read-only task, return bar, dismissal without onboarding.css, palette reopen, two tabs)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

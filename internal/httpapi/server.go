@@ -172,6 +172,10 @@ type Server struct {
 	// production (the platform opener is used) and injectable in tests so a
 	// loopback request never launches a real file manager under `go test`.
 	revealPath func(string) error
+
+	// onboardingNetworkProbe replaces the guide's outbound reachability probe
+	// in tests; nil uses a HEAD request through the configured proxy.
+	onboardingNetworkProbe func(ctx context.Context, client *http.Client, target string) error
 }
 
 func New(config Config) *Server {
@@ -373,6 +377,8 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/onboarding/workspace", s.withAuth(http.HandlerFunc(s.createOnboardingWorkspace)))
 	mux.Handle("POST /api/v1/onboarding/task", s.withAuth(http.HandlerFunc(s.createOnboardingTask)))
 	mux.Handle("POST /api/v1/onboarding/pet", s.withAuth(http.HandlerFunc(s.activateOnboardingPet)))
+	mux.Handle("PUT /api/v1/onboarding/proxy", s.withAuth(http.HandlerFunc(s.updateOnboardingProxy)))
+	mux.Handle("POST /api/v1/onboarding/network-check", s.withAuth(http.HandlerFunc(s.onboardingNetworkCheck)))
 	mux.Handle("PUT /api/v1/assistant", s.withAuth(http.HandlerFunc(s.updateOwnerAssistant)))
 	mux.Handle("POST /api/v1/assistant/messages", s.withAuth(http.HandlerFunc(s.askOwnerAssistant)))
 	mux.Handle("GET /api/v1/assistant/hints", s.withAuth(http.HandlerFunc(s.ownerAssistantHints)))

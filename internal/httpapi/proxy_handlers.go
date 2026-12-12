@@ -32,10 +32,26 @@ func (s *Server) updateProxySettings(writer http.ResponseWriter, request *http.R
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
-	item, err := proxyconfig.Normalize(payload)
+	item, ok := s.saveProxySettings(writer, request, payload)
+	if !ok {
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "proxy": item})
+}
+
+// saveProxySettings validates payload against the stored settings and saves
+// it through the managed-proxy controller when present. It writes the error
+// response itself and reports whether the save succeeded.
+func (s *Server) saveProxySettings(writer http.ResponseWriter, request *http.Request, payload domain.ProxySettings) (domain.ProxySettings, bool) {
+	current, err := s.store.ProxySettings(request.Context())
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "proxy_settings_failed")
+		return domain.ProxySettings{}, false
+	}
+	item, err := proxyconfig.NormalizeUpdate(payload, current)
 	if err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_proxy", "message": err.Error()})
-		return
+		return domain.ProxySettings{}, false
 	}
 	item.UpdatedAt = time.Now().UTC()
 	if s.outboundProxy != nil {
@@ -45,10 +61,10 @@ func (s *Server) updateProxySettings(writer http.ResponseWriter, request *http.R
 	}
 	if err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "update_proxy_failed", "message": err.Error()})
-		return
+		return domain.ProxySettings{}, false
 	}
 	s.audit(request, "proxy.update", "settings", "proxy", nil)
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "proxy": item})
+	return item, true
 }
 
 func (s *Server) testProxySettings(writer http.ResponseWriter, request *http.Request) {

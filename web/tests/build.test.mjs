@@ -4173,7 +4173,8 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // The budget stays.
   // task-1099 turns the setup guide into a dialog and moves all of its rules
   // (and the return bar's) into onboarding.css, loaded with the guide chunk:
-  // 303,868 on 63849e5 (task-1096 included), 303,653 after. The budget stays.
+  // 303,868 on 63849e5 (task-1096 included), 303,665 after (the stylesheet now
+  // loads only when the guide opens). The budget stays.
   const FIRST_SCREEN_GZIP_BUDGET = 303872;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a

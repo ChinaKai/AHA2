@@ -1,7 +1,8 @@
 import {api} from "./api.js";
+import {SUPPORTED_BACKENDS} from "./backends.js";
 import {currentLocale, t as translate} from "./i18n.js";
 import {createModelHealthState, forgetModelHealth, runModelHealthCheck} from "./model_health.js";
-import type {OnboardingSource, OnboardingView, ProxySettings, Task, Workspace} from "./types.js";
+import type {OnboardingSource, OnboardingView, Task, Workspace} from "./types.js";
 
 // The setup guide is a lazily loaded chunk: its copy, markup and styles
 // (onboarding.css) never count toward the first-screen budget.
@@ -35,12 +36,24 @@ const copy: Record<string, Record<string, string>> = {
     "proxySave": "保存代理",
     "proxySaved": "代理已保存，已重新检测。",
     "proxyFailed": "代理保存失败：{message}",
+    "proxyAddressRequired": "开启代理时要填写代理地址。",
+    "network": "网络",
+    "networkChecking": "正在检测能否直连海外模型服务…",
+    "networkOK": "网络正常，可跳过代理。",
+    "networkDown": "连不上海外模型服务（api.openai.com、api.anthropic.com）。",
+    "networkProxyOn": "已开启代理，检测结果：{result}",
+    "networkReachable": "能连上海外模型服务",
+    "networkUnreachable": "连不上海外模型服务",
+    "networkDomestic": "如果只使用国内第三方 Provider，可不配代理直接继续。",
+    "networkRecheck": "重新测网",
     "backends": "Backend CLI 与可用模型来源",
     "cliInstalled": "CLI 已安装",
     "cliMissing": "CLI 未安装",
     "install": "安装方法",
     "installHint": "在运行 AHA2 的服务端执行，装好后点「重新检测」，不用重启 AHA2。",
     "installDocs": "按官方文档在 AHA2 服务端安装，装好后点「重新检测」，不用重启 AHA2。",
+    "installAlt": "也可以用 npm：",
+    "docs": "官方文档",
     "copy": "复制",
     "copied": "已复制",
     "loginReady": "本机已登录",
@@ -72,6 +85,8 @@ const copy: Record<string, Record<string, string>> = {
     "petWaking": "宠物已唤醒，正在做自我介绍。",
     "petFailed": "宠物唤醒失败：{message}",
     "petCurrent": "当前模型：{label}",
+    "petNoSource": "还没有宠物能用的模型。",
+    "petNeedsCodexAccount": "宠物用 Codex 官方模型时需要托管账号，本机 Codex 登录只能跑普通任务。请到模型页导入 Codex 账号，或改选其他已就绪来源。",
     "workspaceTitle": "选一个工作区",
     "workspaceExisting": "使用已有工作区",
     "workspaceStarter": "新手练习目录（AHA2 自动创建的安全沙盒）",
@@ -96,6 +111,8 @@ const copy: Record<string, Record<string, string>> = {
     "modelFailed": "所选模型暂不可用，请回到第 1 步换一个。",
     "workspaceMissing": "先选择或创建一个工作区。",
     "permissionsFailed": "读回的任务权限和只读模板不一致，请在任务设置里检查权限。",
+    "agyNeedsGit": "agy 只能在 Git 仓库里运行只读任务，而这个目录不是 Git 仓库（或还没有提交）。请换一个 Git 目录，或改用其他来源。",
+    "noTaskSource": "这个工作区还没有可用的模型来源：本机工作区看本机 CLI，WSL/SSH 工作区看那台主机上探测到的 CLI 和登录。",
     "dirRelative": "请填写服务端上的绝对路径。",
     "dirMissing": "服务端上找不到这个目录。",
     "dirNotDirectory": "这个路径是文件，不是目录。",
@@ -146,12 +163,24 @@ const copy: Record<string, Record<string, string>> = {
     "proxySave": "Save proxy",
     "proxySaved": "Proxy saved and status rechecked.",
     "proxyFailed": "Couldn't save the proxy: {message}",
+    "proxyAddressRequired": "Enter a proxy address to turn the proxy on.",
+    "network": "Network",
+    "networkChecking": "Checking whether overseas model services are reachable…",
+    "networkOK": "The network works. You can skip the proxy.",
+    "networkDown": "Overseas model services (api.openai.com, api.anthropic.com) are unreachable.",
+    "networkProxyOn": "The proxy is on. Check result: {result}",
+    "networkReachable": "overseas model services are reachable",
+    "networkUnreachable": "overseas model services are unreachable",
+    "networkDomestic": "If you only use providers in mainland China, you can continue without a proxy.",
+    "networkRecheck": "Check network again",
     "backends": "Backend CLIs and model sources",
     "cliInstalled": "CLI installed",
     "cliMissing": "CLI not installed",
     "install": "How to install",
     "installHint": "Run this on the machine running AHA2, then choose Recheck. No restart needed.",
     "installDocs": "Install it on the AHA2 server following the official docs, then choose Recheck. No restart needed.",
+    "installAlt": "Or with npm:",
+    "docs": "Official docs",
     "copy": "Copy",
     "copied": "Copied",
     "loginReady": "Signed in on this host",
@@ -183,6 +212,8 @@ const copy: Record<string, Record<string, string>> = {
     "petWaking": "Your pet is awake and introducing itself.",
     "petFailed": "Couldn't wake your pet: {message}",
     "petCurrent": "Current model: {label}",
+    "petNoSource": "No model your pet can use yet.",
+    "petNeedsCodexAccount": "Your pet needs a managed account for official Codex models; a Codex sign-in on this host only runs ordinary tasks. Import a Codex account on the Models page or pick another ready source.",
     "workspaceTitle": "Choose a workspace",
     "workspaceExisting": "Use an existing workspace",
     "workspaceStarter": "Starter folder (a safe sandbox AHA2 creates)",
@@ -207,6 +238,8 @@ const copy: Record<string, Record<string, string>> = {
     "modelFailed": "The selected model isn't available. Go back to step 1 and pick another.",
     "workspaceMissing": "Choose or create a workspace first.",
     "permissionsFailed": "The saved task permissions differ from the read-only template. Check the task's permissions.",
+    "agyNeedsGit": "agy runs read-only tasks only in a Git repository with a commit, and this folder isn't one. Choose a Git folder or another source.",
+    "noTaskSource": "No model source works in this workspace yet: a local workspace needs the CLI on this server, a WSL/SSH workspace the CLI and sign-in detected on that host.",
     "dirRelative": "Enter an absolute path on the server.",
     "dirMissing": "The server has no folder at this path.",
     "dirNotDirectory": "This path is a file, not a folder.",
@@ -241,16 +274,35 @@ function escapeHTML(value: string): string {
 }
 
 const backendNames: Record<string, string> = {claude: "Claude Code", codex: "Codex", agy: "Antigravity (agy)", dsh: "DSH"};
-// Only commands published by the CLI vendors; the others point to their docs.
-const installCommands: Record<string, string> = {
-  claude: "npm install -g @anthropic-ai/claude-code",
-  codex: "npm install -g @openai/codex",
-};
+// The vendors' published install commands for the AHA2 host's OS (host_os),
+// plus an npm alternative where the vendor offers one.
+function installCommand(backend: string, hostOS: string): {command: string; alternative?: string} | null {
+  const windows = hostOS === "windows";
+  switch (backend) {
+    case "claude":
+      return windows
+        ? {command: "irm https://claude.ai/install.ps1 | iex", alternative: "npm install -g @anthropic-ai/claude-code"}
+        : {command: "curl -fsSL https://claude.ai/install.sh | bash", alternative: "npm install -g @anthropic-ai/claude-code"};
+    case "codex":
+      return {command: "npm install -g @openai/codex"};
+    case "agy":
+      return {command: windows ? "irm https://antigravity.google/cli/install.ps1 | iex" : "curl -fsSL https://antigravity.google/cli/install.sh | bash"};
+    case "dsh":
+      return {command: "npm install -g @deepseek-ai/dsh"};
+  }
+  return null;
+}
+
+function backendDocs(backend: string): string {
+  return SUPPORTED_BACKENDS.find(item => item.id === backend)?.docURL || "";
+}
 
 type Operation = "dismiss" | "proxy" | "pet" | "task" | "recheck";
+type NetworkState = "idle" | "checking" | "ok" | "down";
 export type OnboardingDestination = "models" | "projects" | "proxy" | "channels" | "browser" | "hardware" | "mail" | "knowledge" | "sync" | "tasks";
 
 interface OnboardingNavigation {
+  loadStyles(): Promise<void>;
   open(destination: OnboardingDestination): void;
   openTask(id: string): void;
   updateCatalog(): Promise<void>;
@@ -279,8 +331,14 @@ export class OnboardingChecklist {
   private path = "";
   private title: string | null = null;
   private request: string | null = null;
-  private proxyOpen = false;
+  // null follows the network check: open when the proxy is on or the network
+  // is down, closed when direct access works. A click makes it explicit.
+  private proxyOpen: boolean | null = null;
   private proxyEnabled: boolean | null = null;
+  private network: NetworkState = "idle";
+  private networkSeq = 0;
+  private loadSeq = 0;
+  private styles: "none" | "loading" | "ready" = "none";
   private proxyURL: string | null = null;
   private pending: Operation | null = null;
   private feedback = "";
@@ -342,7 +400,11 @@ export class OnboardingChecklist {
     this.dialog?.close();
     this.dialog?.remove();
     this.dialog = null;
-    this.loadFailed = this.manual = this.suppressed = this.proxyOpen = false;
+    this.loadFailed = this.manual = this.suppressed = false;
+    this.proxyOpen = null;
+    this.network = "idle";
+    this.networkSeq++;
+    this.loadSeq++;
     this.setParked(false);
     this.step = -1;
     this.sourceKey = this.petSourceKey = this.taskSourceKey = this.petName = this.petPersonality = "";
@@ -354,9 +416,12 @@ export class OnboardingChecklist {
   refresh(recheck = false): Promise<void> {
     if (this.load && (!recheck || this.loadRefresh)) return this.load;
     const generation = this.generation;
+    // Only the newest read may update the view: a slower plain read that
+    // started before a Recheck must not put a just-detected CLI back to missing.
+    const seq = ++this.loadSeq;
     this.loadRefresh = recheck;
     const load = api.request<OnboardingView>(recheck ? "/api/v1/onboarding?refresh=1" : "/api/v1/onboarding").then(view => {
-      if (generation !== this.generation || typeof view.show_automatically !== "boolean") return;
+      if (generation !== this.generation || seq !== this.loadSeq || typeof view.show_automatically !== "boolean") return;
       for (const source of this.sources()) {
         const next = (view.backends || []).flatMap(item => item.sources).find(item => item.key === source.key);
         if (source.model_id && next?.updated_at !== source.updated_at) forgetModelHealth(this.health, source.model_id);
@@ -367,7 +432,7 @@ export class OnboardingChecklist {
       const ready = this.readySources();
       const keep = (key: string) => ready.some(item => item.key === key) ? key : "";
       this.sourceKey = keep(this.sourceKey) || view.recommended?.key || ready[0]?.key || "";
-      this.petSourceKey = keep(this.petSourceKey);
+      this.petSourceKey = this.petSources().some(item => item.key === this.petSourceKey) ? this.petSourceKey : "";
       this.taskSourceKey = keep(this.taskSourceKey);
       if (this.workspaceID && !view.workspaces.some(item => item.id === this.workspaceID)) this.workspaceID = "";
       if (!this.workspaceID) this.workspaceID = view.task_workspace_id || view.workspaces[0]?.id || "";
@@ -377,7 +442,7 @@ export class OnboardingChecklist {
       if (this.step < 0) this.step = this.firstOpenStep();
       if (!this.stepAllowed(this.step)) this.step = 0;
     }).catch(() => {
-      if (generation === this.generation) this.loadFailed = true;
+      if (generation === this.generation && seq === this.loadSeq) this.loadFailed = true;
     }).finally(() => {
       if (generation === this.generation && this.load === load) {
         this.load = null;
@@ -398,6 +463,48 @@ export class OnboardingChecklist {
 
   private source(key: string): OnboardingSource | undefined {
     return this.readySources().find(item => item.key === key);
+  }
+
+  // Sources the pet runtime accepts (pet_supported comes from the server).
+  private petSources(): OnboardingSource[] {
+    return this.readySources().filter(item => item.pet_supported);
+  }
+
+  private petSource(): OnboardingSource | undefined {
+    const sources = this.petSources();
+    const preferred = [this.petSourceKey, this.sourceKey, this.view?.recommended_pet?.key || ""];
+    for (const key of preferred) {
+      const match = sources.find(item => item.key === key);
+      if (match) return match;
+    }
+    return sources[0];
+  }
+
+  // Sources usable for the first task in the chosen workspace. An existing
+  // workspace uses the server's per-workspace list (WSL/SSH probes count, the
+  // local CLI does not); a new local folder uses the local readiness.
+  private taskSources(): OnboardingSource[] {
+    const view = this.view;
+    if (view && this.workspaceMode === "existing" && this.workspaceID && view.workspace_sources) {
+      const keys = new Set(view.workspace_sources[this.workspaceID] || []);
+      return this.sources().filter(item => keys.has(item.key));
+    }
+    return this.readySources();
+  }
+
+  private taskSource(): OnboardingSource | undefined {
+    const sources = this.taskSources();
+    return sources.find(item => item.key === this.taskSourceKey) || sources.find(item => item.key === this.sourceKey) || sources[0];
+  }
+
+  // agy's read-only check needs a Git checkout with a commit. Known up front
+  // for existing workspaces and the starter folder; a typed folder is checked
+  // by the server.
+  private agyBlocked(source: OnboardingSource | undefined): boolean {
+    if (source?.backend !== "agy" || !this.view) return false;
+    if (this.workspaceMode === "existing") return this.view.workspace_git?.[this.workspaceID] === false;
+    if (this.workspaceMode === "starter") return this.view.starter_git === false;
+    return false;
   }
 
   private firstOpenStep(): number {
@@ -493,6 +600,7 @@ export class OnboardingChecklist {
   private onClick(event: Event): void {
     const target = event.target as Element;
     const button = target.closest<HTMLElement>("[data-onboarding-action],[data-onboarding-step],[data-onboarding-go],[data-onboarding-copy]");
+    if (target.closest("a[href]")) return;
     if (!button || (button as HTMLButtonElement).disabled) return;
     if (button.dataset.onboardingStep !== undefined) {
       const step = Number(button.dataset.onboardingStep);
@@ -504,7 +612,9 @@ export class OnboardingChecklist {
       return;
     }
     if (button.dataset.onboardingCopy) {
-      const command = installCommands[button.dataset.onboardingCopy] || "";
+      const [backend, variant] = button.dataset.onboardingCopy.split(":");
+      const install = installCommand(backend, this.view?.host_os || "");
+      const command = (variant === "alt" ? install?.alternative : install?.command) || "";
       void navigator.clipboard?.writeText(command).catch(() => {});
       this.copied = button.dataset.onboardingCopy;
       this.render();
@@ -532,8 +642,11 @@ export class OnboardingChecklist {
         this.goTo(Math.max(0, this.step - 1));
         break;
       case "proxy-toggle":
-        this.proxyOpen = !this.proxyOpen;
+        this.proxyOpen = !this.proxyIsOpen();
         this.render();
+        break;
+      case "network-recheck":
+        void this.checkNetwork();
         break;
       case "test": {
         const id = this.source(this.sourceKey)?.model_id;
@@ -564,18 +677,45 @@ export class OnboardingChecklist {
 
   private async saveProxy(): Promise<void> {
     const enabled = this.proxyEnabled ?? Boolean(this.view?.proxy?.enabled);
-    const address = (this.proxyURL ?? this.view?.proxy?.address ?? "").trim();
+    // The field starts from a credential-free summary. Only an address the
+    // owner actually typed (or cleared) is sent; otherwise the server keeps
+    // the stored HTTP/HTTPS proxies, credentials included, as they are.
+    const payload: {enabled: boolean; url?: string} = {enabled};
+    if (this.proxyURL !== null) payload.url = this.proxyURL.trim();
     await this.run("proxy", async () => {
-      // The settings endpoint replaces the whole record: start from it so the
-      // bypass list and managed-proxy fields stay untouched.
-      const {proxy} = await api.request<{proxy: ProxySettings}>("/api/v1/settings/proxy");
-      const payload: ProxySettings = {...proxy, mode: enabled ? "external" : "off"};
-      if (enabled) payload.http_proxy = payload.https_proxy = address;
-      await api.request("/api/v1/settings/proxy", {method: "PUT", body: JSON.stringify(payload)});
-      this.proxyOpen = false;
+      await api.request("/api/v1/onboarding/proxy", {method: "PUT", body: JSON.stringify(payload)});
+      this.proxyOpen = null;
       this.proxyEnabled = this.proxyURL = null;
+      void this.checkNetwork();
       await this.refresh(true);
     }, () => { this.notice = t("proxySaved"); });
+  }
+
+  // checkNetwork asks the server whether the overseas model APIs answer
+  // through the proxy in effect. It never blocks the dialog, and only the
+  // newest answer counts.
+  private async checkNetwork(): Promise<void> {
+    const seq = ++this.networkSeq;
+    const generation = this.generation;
+    this.network = "checking";
+    this.render();
+    let state: NetworkState = "down";
+    try {
+      const result = await api.request<{reachable: boolean}>("/api/v1/onboarding/network-check", {method: "POST", body: "{}"});
+      state = result.reachable ? "ok" : "down";
+    } catch {
+      state = "down";
+    }
+    if (seq !== this.networkSeq || generation !== this.generation) return;
+    this.network = state;
+    this.render();
+  }
+
+  private proxyIsOpen(): boolean {
+    if (this.proxyOpen !== null) return this.proxyOpen;
+    const proxy = this.view?.proxy;
+    if (proxy?.mode === "managed_hysteria2") return false;
+    return Boolean(proxy?.enabled) || this.network === "down";
   }
 
   private selectionPayload(source: OnboardingSource): Record<string, string> {
@@ -587,7 +727,7 @@ export class OnboardingChecklist {
   }
 
   private async wakePet(): Promise<void> {
-    const source = this.source(this.petSourceKey || this.sourceKey);
+    const source = this.petSource();
     if (!source) return;
     await this.run("pet", () => api.request("/api/v1/onboarding/pet", {method: "POST", body: JSON.stringify({
       ...this.selectionPayload(source), name: this.petName.trim(), personality: this.petPersonality.trim(),
@@ -595,8 +735,8 @@ export class OnboardingChecklist {
   }
 
   private async createTask(): Promise<void> {
-    const source = this.source(this.taskSourceKey || this.sourceKey);
-    if (!source) return;
+    const source = this.taskSource();
+    if (!source || this.agyBlocked(source)) return;
     await this.run("task", async () => {
       let workspaceID = this.workspaceMode === "existing" ? this.workspaceID : "";
       if (this.workspaceMode === "starter" || this.workspaceMode === "path") {
@@ -653,11 +793,12 @@ export class OnboardingChecklist {
     if (error instanceof TypeError) return t("onboarding.loadFailed");
     const message = error.message || "";
     if (operation === "dismiss") return t("dismissFailed");
-    if (operation === "proxy") return t("proxyFailed", {message});
+    if (operation === "proxy") return error.code === "proxy_address_required" ? t("proxyAddressRequired") : t("proxyFailed", {message});
     if (operation === "pet") return t("petFailed", {message});
     if (operation === "recheck") return t("onboarding.loadFailed");
-    const source = this.source(this.taskSourceKey || this.sourceKey);
+    const source = this.taskSource();
     switch (error.code) {
+      case "onboarding_agy_needs_git": return t("agyNeedsGit");
       case "onboarding_cli_missing": return t("cliMissingFor", {backend: backendNames[source?.backend || ""] || source?.backend || ""});
       case "onboarding_model_unavailable": return t("modelFailed");
       case "onboarding_workspace_unavailable": return t("workspaceMissing");
@@ -677,7 +818,18 @@ export class OnboardingChecklist {
       if (this.dialog?.open) this.dialog.close();
       return;
     }
+    if (this.styles !== "ready") {
+      // Fetch onboarding.css on first show and open the dialog once it is in
+      // place; a failed load still opens it rather than hiding the guide.
+      if (this.styles === "none") {
+        this.styles = "loading";
+        const settle = () => { this.styles = "ready"; this.render(); };
+        this.navigation.loadStyles().then(settle, settle);
+      }
+      return;
+    }
     const dialog = this.dialog ??= this.createDialog();
+    if (view && this.step === 0 && this.network === "idle") queueMicrotask(() => { if (this.network === "idle") void this.checkNetwork(); });
     const focused = dialog.contains(document.activeElement) ? (document.activeElement as HTMLElement).id : "";
     if (!dialog.open) {
       // Once shown, the guide stays until the owner closes or finishes it:
@@ -746,27 +898,47 @@ export class OnboardingChecklist {
     return `${name} · ${t(source.kind)}${detail}`;
   }
 
-  private sourceSelect(id: string, name: string, selected: string, label: string): string {
-    const ready = this.readySources();
-    return `<label for="${id}">${label}</label><select id="${id}" name="${name}" ${this.pending ? "disabled" : ""}>${ready.map(item =>
+  private sourceSelect(id: string, name: string, selected: string, label: string, sources = this.readySources()): string {
+    return `<label for="${id}">${label}</label><select id="${id}" name="${name}" ${this.pending ? "disabled" : ""}>${sources.map(item =>
       `<option value="${escapeHTML(item.key)}" ${item.key === selected ? "selected" : ""}>${escapeHTML(this.sourceLabel(item))}</option>`).join("")}</select>`;
   }
 
   private proxyBar(view: OnboardingView): string {
     const proxy = view.proxy || {mode: "off", enabled: false};
     const status = proxy.mode === "managed_hysteria2" ? t("proxyManaged") : proxy.enabled ? t("proxyOn", {address: proxy.address || ""}) : t("proxyOff");
+    const open = this.proxyIsOpen();
     const action = proxy.mode === "managed_hysteria2"
       ? `<button type="button" data-onboarding-go="proxy">${t("proxyManage")}</button>`
-      : `<button type="button" id="onboarding-proxy-toggle" data-onboarding-action="proxy-toggle" aria-expanded="${this.proxyOpen}" aria-controls="onboarding-proxy-form">${t("proxyEdit")}</button>`;
+      : `<button type="button" id="onboarding-proxy-toggle" data-onboarding-action="proxy-toggle" aria-expanded="${open}" aria-controls="onboarding-proxy-form">${t("proxyEdit")}</button>`;
     const enabled = this.proxyEnabled ?? proxy.enabled;
     const disabled = this.pending ? "disabled" : "";
-    const form = this.proxyOpen && proxy.mode !== "managed_hysteria2" ? `<form id="onboarding-proxy-form" class="onboarding-proxy-form">
+    const network = this.network === "checking" || this.network === "idle" ? t("networkChecking")
+      : proxy.enabled ? t("networkProxyOn", {result: t(this.network === "ok" ? "networkReachable" : "networkUnreachable")})
+      : t(this.network === "ok" ? "networkOK" : "networkDown");
+    const domestic = this.network === "down" || (proxy.enabled && this.network !== "checking") ? `<p class="field-help" id="onboarding-network-domestic">${t("networkDomestic")}</p>` : "";
+    const form = open && proxy.mode !== "managed_hysteria2" ? `<form id="onboarding-proxy-form" class="onboarding-proxy-form">
       <label class="onboarding-check"><input type="checkbox" id="onboarding-proxy-enabled" name="proxy_enabled" ${enabled ? "checked" : ""} ${disabled}><span>${t("proxyUse")}</span></label>
       <label for="onboarding-proxy-url">${t("proxyAddress")}</label>
-      <input id="onboarding-proxy-url" name="proxy_url" type="url" inputmode="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:7897" value="${escapeHTML(this.proxyURL ?? proxy.address ?? "")}" ${enabled ? "required" : ""} ${disabled}>
+      <input id="onboarding-proxy-url" name="proxy_url" type="url" inputmode="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:7897" value="${escapeHTML(this.proxyURL ?? proxy.address ?? "")}" ${disabled}>
       <div class="onboarding-actions"><button type="submit" id="onboarding-proxy-save" ${disabled}>${t("proxySave")}</button></div>
     </form>` : "";
-    return `<section class="onboarding-proxy" aria-label="${t("proxy")}"><div class="onboarding-proxy-row"><span><strong>${t("proxy")}</strong> <span id="onboarding-proxy-status">${escapeHTML(status)}</span></span>${action}</div>${form}</section>`;
+    return `<section class="onboarding-proxy" aria-label="${t("proxy")}" data-network="${this.network}">
+      <div class="onboarding-proxy-row"><span><strong>${t("proxy")}</strong> <span id="onboarding-proxy-status">${escapeHTML(status)}</span></span>${action}</div>
+      <div class="onboarding-proxy-row onboarding-network"><span id="onboarding-network-status" role="status">${escapeHTML(network)}</span>
+        <button type="button" id="onboarding-network-recheck" data-onboarding-action="network-recheck" ${this.network === "checking" ? "disabled" : ""}>${t("networkRecheck")}</button></div>
+      ${domestic}${form}</section>`;
+  }
+
+  private installHTML(backend: string, hostOS: string): string {
+    const install = installCommand(backend, hostOS);
+    const docs = backendDocs(backend);
+    const copyButton = (key: string) => `<button type="button" data-onboarding-copy="${key}">${this.copied === key ? t("copied") : t("copy")}</button>`;
+    const commands = install ? `<div class="onboarding-command"><code>${escapeHTML(install.command)}</code>${copyButton(backend)}</div>
+      ${install.alternative ? `<p class="field-help">${t("installAlt")}</p><div class="onboarding-command"><code>${escapeHTML(install.alternative)}</code>${copyButton(backend + ":alt")}</div>` : ""}
+      <p class="field-help">${t("installHint")}</p>` : `<p class="field-help">${t("installDocs")}</p>`;
+    return `<details class="onboarding-install" data-onboarding-install="${backend}" ${this.expanded.has(backend) ? "open" : ""}><summary>${t("install")}</summary>
+      ${commands}${docs ? `<p class="field-help"><a href="${escapeHTML(docs)}" target="_blank" rel="noopener noreferrer">${t("docs")}</a></p>` : ""}
+    </details>`;
   }
 
   private environment(view: OnboardingView): string {
@@ -776,11 +948,7 @@ export class OnboardingChecklist {
       const login = backend.workspace_login === "logged_in" ? t("loginReady") : backend.workspace_login === "not_logged_in" ? t("loginMissing")
         : backend.workspace_login === "unsupported" ? "" : t("loginUnknown");
       const parts = [login, managed ? t("managedCount", {n: managed}) : "", providers ? t("providerCount", {n: providers}) : ""].filter(Boolean);
-      const command = installCommands[backend.id];
-      const install = backend.cli_installed ? "" : `<details class="onboarding-install" data-onboarding-install="${backend.id}" ${this.expanded.has(backend.id) ? "open" : ""}><summary>${t("install")}</summary>
-        ${command ? `<div class="onboarding-command"><code>${escapeHTML(command)}</code><button type="button" data-onboarding-copy="${backend.id}">${this.copied === backend.id ? t("copied") : t("copy")}</button></div><p class="field-help">${t("installHint")}</p>`
-          : `<p class="field-help">${t("installDocs")}</p>`}
-      </details>`;
+      const install = backend.cli_installed ? "" : this.installHTML(backend.id, view.host_os || "");
       return `<li class="onboarding-backend${backend.ready ? " ready" : ""}" data-backend="${backend.id}">
         <div class="onboarding-backend-row"><strong>${escapeHTML(backend.name || backendNames[backend.id] || backend.id)}</strong>
           <span class="status ${backend.cli_installed ? "good" : "warn"}" data-cli-status>${t(backend.cli_installed ? "cliInstalled" : "cliMissing")}${backend.cli_version ? ` · ${escapeHTML(backend.cli_version)}` : ""}</span></div>
@@ -807,18 +975,24 @@ export class OnboardingChecklist {
   private pet(view: OnboardingView): string {
     const pet = view.pet || {enabled: false, model_configured: false, model_available: false, activated: false};
     const disabled = this.pending ? "disabled" : "";
+    const petSource = this.petSource();
+    // A Codex host login is ready for tasks, but the pet needs a managed
+    // Codex account: say so instead of offering a choice that must fail.
+    const codexOnly = this.readySources().some(item => item.pet_reason === "pet_needs_codex_account") &&
+      !this.petSources().some(item => item.backend === "codex");
     const ready = pet.activated ? `<p class="onboarding-done" id="onboarding-pet-ready">${t("petReady", {name: pet.name ? ` · ${escapeHTML(pet.name)}` : ""})}</p>
       ${pet.model_label ? `<p class="field-help">${escapeHTML(t("petCurrent", {label: pet.model_label}))}</p>` : ""}` : "";
     return `<h3 tabindex="-1">${t("step2")}</h3>
       <p>${t("petIntro")}</p>
       ${ready}
       <form id="onboarding-pet-form" class="onboarding-form">
-        ${this.sourceSelect("onboarding-pet-source", "pet_source", this.petSourceKey || this.sourceKey, t("petModel"))}
+        ${petSource ? this.sourceSelect("onboarding-pet-source", "pet_source", petSource.key, t("petModel"), this.petSources()) : `<p class="onboarding-empty" id="onboarding-pet-empty">${t("petNoSource")}</p>`}
+        ${codexOnly ? `<p class="field-help" id="onboarding-pet-codex-hint">${t("petNeedsCodexAccount")} <button type="button" data-onboarding-go="models">${t("openModels")}</button></p>` : ""}
         <div class="onboarding-grid">
           <span><label for="onboarding-pet-name">${t("petName")}</label><input id="onboarding-pet-name" name="pet_name" maxlength="40" autocomplete="off" placeholder="${t("petNameHint")}" value="${escapeHTML(this.petName || pet.name || "")}" ${disabled}></span>
           <span><label for="onboarding-pet-personality">${t("petPersonality")}</label><input id="onboarding-pet-personality" name="pet_personality" maxlength="200" autocomplete="off" placeholder="${t("petPersonalityHint")}" value="${escapeHTML(this.petPersonality)}" ${disabled}></span>
         </div>
-        <div class="onboarding-actions"><button type="submit" id="onboarding-pet-wake" class="${pet.activated ? "" : "primary"}" ${disabled}>${t("petWake")}</button></div>
+        <div class="onboarding-actions"><button type="submit" id="onboarding-pet-wake" class="${pet.activated ? "" : "primary"}" ${petSource ? disabled : "disabled"}>${t("petWake")}</button></div>
       </form>`;
   }
 
@@ -834,6 +1008,9 @@ export class OnboardingChecklist {
     const mode = this.workspaceMode;
     const radio = (value: string, label: string) => `<label class="onboarding-check"><input type="radio" name="workspace_mode" value="${value}" id="onboarding-mode-${value}" ${mode === value ? "checked" : ""} ${disabled}><span>${label}</span></label>`;
     const workspaces = view.workspaces;
+    const taskSources = this.taskSources();
+    const taskSource = this.taskSource();
+    const agyBlocked = this.agyBlocked(taskSource);
     const transport = (item: Workspace) => item.transport === "ssh" ? "SSH" : item.transport === "wsl" ? "WSL" : "";
     return `<h3 tabindex="-1">${t("step3")}</h3>
       <form id="onboarding-task-form" class="onboarding-form">
@@ -848,13 +1025,14 @@ export class OnboardingChecklist {
           ${radio("remote", t("workspaceRemote"))}
           ${mode === "remote" ? `<p class="field-help">${t("workspaceRemoteHint")}</p><button type="button" id="onboarding-remote" data-onboarding-go="projects">${t("workspaceRemoteGo")}</button>` : ""}
         </fieldset>
-        ${mode === "remote" ? "" : `${this.sourceSelect("onboarding-task-source", "task_source", this.taskSourceKey || this.sourceKey, t("taskModel"))}
+        ${mode === "remote" ? "" : `${taskSource ? this.sourceSelect("onboarding-task-source", "task_source", taskSource.key, t("taskModel"), taskSources) : `<p class="onboarding-empty" id="onboarding-task-empty">${t("noTaskSource")}</p>`}
+        ${agyBlocked ? `<p class="field-help error" id="onboarding-agy-git">${t("agyNeedsGit")}</p>` : ""}
         <label for="onboarding-task-title">${t("taskTitle")}</label>
         <input id="onboarding-task-title" name="title" required maxlength="200" value="${escapeHTML(this.title ?? t("templateTitle"))}" ${disabled}>
         <label for="onboarding-task-request">${t("taskRequest")}</label>
         <textarea id="onboarding-task-request" name="request" required rows="3" ${disabled}>${escapeHTML(this.request ?? t("templateRequest"))}</textarea>
         <p class="field-help onboarding-readonly">${t("readOnly")}</p>
-        <div class="onboarding-actions"><button id="onboarding-create-task" class="primary" type="submit" ${mode === "existing" && !this.workspaceID ? "disabled" : disabled}>${t("createTask")}</button></div>`}
+        <div class="onboarding-actions"><button id="onboarding-create-task" class="primary" type="submit" ${(mode === "existing" && !this.workspaceID) || !taskSource || agyBlocked ? "disabled" : disabled}>${t("createTask")}</button></div>`}
       </form>`;
   }
 

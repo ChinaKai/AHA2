@@ -688,7 +688,7 @@ func (c *Controller) UpdateSettings(ctx context.Context, input domain.ProxySetti
 		input.ManagedNodeID = current.ManagedNodeID
 	}
 	input.ManagedSubscriptionAt = current.ManagedSubscriptionAt
-	input, err = proxyconfig.Normalize(input)
+	input, err = proxyconfig.NormalizeUpdate(input, current)
 	if err != nil {
 		return domain.ProxySettings{}, err
 	}

@@ -844,8 +844,11 @@ let loadingOnboarding: Promise<OnboardingChecklist> | null = null;
 
 function loadOnboarding(): Promise<OnboardingChecklist> {
   if (onboarding) return Promise.resolve(onboarding);
-  return loadingOnboarding ??= Promise.all([import("./onboarding.js"), loadStylesheet("/onboarding.css")]).then(([{OnboardingChecklist}]) => {
+  // The guide's stylesheet loads only when the dialog is about to show, so an
+  // owner who finished or dismissed it never downloads onboarding.css.
+  return loadingOnboarding ??= import("./onboarding.js").then(({OnboardingChecklist}) => {
     onboarding = new OnboardingChecklist({
+      loadStyles: () => loadStylesheet("/onboarding.css"),
       open: target => {
         if (target === "browser" || target === "hardware" || target === "mail") {
           state.resourcesTab = target;

@@ -380,6 +380,11 @@ type Service struct {
 	sharedContexts       map[string]*sharedContextState
 	latestShared         map[string]string
 
+	// taskRuntimeLocks serializes runtime-config writes (Agent permissions,
+	// collaboration limits) per Task with flows that must read those settings
+	// and act on them atomically, such as starting the read-only setup Task.
+	taskRuntimeLocks sync.Map
+
 	// scheduleSnapshotHook is a test seam that runs after scheduleAgent has read
 	// the pending inbox snapshot and before it claims it. Production leaves it nil.
 	scheduleSnapshotHook func()

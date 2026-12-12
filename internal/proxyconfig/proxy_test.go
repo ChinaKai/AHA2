@@ -164,3 +164,19 @@ func TestExternalModeClientUsesStoredProxy(t *testing.T) {
 		t.Fatalf("external mode did not use its proxy: body=%q hits=%d", strings.TrimSpace(string(body)), proxyHits.Load())
 	}
 }
+
+// A stored address with credentials survives an unchanged save; any new
+// address is still validated in full.
+func TestNormalizeUpdateKeepsOnlyUnchangedStoredCredentials(t *testing.T) {
+	current := domain.ProxySettings{Mode: "external", HTTPProxy: "http://user:pw@10.0.0.1:8080", HTTPSProxy: "http://10.0.0.2:8443"}
+	kept, err := NormalizeUpdate(domain.ProxySettings{Mode: "off", HTTPProxy: current.HTTPProxy, HTTPSProxy: current.HTTPSProxy}, current)
+	if err != nil || kept.HTTPProxy != current.HTTPProxy || kept.HTTPSProxy != current.HTTPSProxy {
+		t.Fatalf("unchanged values: %+v %v", kept, err)
+	}
+	if _, err := NormalizeUpdate(domain.ProxySettings{Mode: "external", HTTPProxy: current.HTTPProxy, HTTPSProxy: "http://new:pw@10.0.0.3:1"}, current); err == nil {
+		t.Fatal("new credentials must be refused")
+	}
+	if _, err := Normalize(current); err == nil {
+		t.Fatal("Normalize without a stored value still refuses credentials")
+	}
+}

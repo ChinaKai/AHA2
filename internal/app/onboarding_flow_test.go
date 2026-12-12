@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
+	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 // onboardingNamedExecutor gives each backend a unique binary name so a real
@@ -54,8 +56,12 @@ func addOnboardingProviderModel(t *testing.T, db *store.Store, backend string) d
 	if err := db.UpsertProvider(ctx, provider); err != nil {
 		t.Fatal(err)
 	}
+	wireAPI := "responses"
+	if backend == "claude" {
+		wireAPI = "anthropic_messages"
+	}
 	model := domain.Model{ID: "model-" + backend, DisplayName: "Model " + backend, ProviderID: provider.ID, Source: domain.ModelSourceProvider,
-		Backend: backend, WireAPI: "responses", WireModel: "example", CreatedAt: now, UpdatedAt: now}
+		Backend: backend, WireAPI: wireAPI, WireModel: "example", CreatedAt: now, UpdatedAt: now}
 	if err := db.UpsertModel(ctx, model); err != nil {
 		t.Fatal(err)
 	}
@@ -194,8 +200,15 @@ func TestOnboardingRefreshRedetectsStaleHostProbes(t *testing.T) {
 func TestOnboardingTaskAcceptsNativeSourceAndStartsAfterVerification(t *testing.T) {
 	service, db := newOnboardingTestService(t)
 	ctx := context.Background()
+	if _, err := workspacepkg.LookPathLive("git"); err != nil {
+		t.Skip("git is not installed")
+	}
 	found := map[string]bool{"agy": false}
 	service.onboardingLookPathFn = func(name string) (string, error) {
+		if name == "git" {
+			// The starter folder becomes a Git repository, which agy needs.
+			return workspacepkg.LookPathLive("git")
+		}
 		if found[strings.TrimPrefix(name, "aha-onboarding-test-")] {
 			return "/opt/cli/" + name, nil
 		}
@@ -394,5 +407,188 @@ func TestOnboardingPetActivationSeedsNameAndStartsIntroduction(t *testing.T) {
 	}
 	if name := service.onboardingPetName(ctx); name != "Mochi" {
 		t.Fatalf("an introduced pet was renamed to %q", name)
+	}
+}
+
+// The default start submits the request as the first Turn, and that Turn runs
+// with the verified read-only snapshot. A retry neither re-sends the request
+// nor starts a second Turn.
+func TestOnboardingTaskStartsOneReadOnlyFirstTurn(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
+	model := addOnboardingProviderModel(t, db, "dsh")
+	root := t.TempDir()
+	workspace, err := service.CreateOnboardingWorkspace(ctx, "Existing", &root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "Summarize README.md"}
+	task, err := service.CreateOnboardingTask(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := service.CreateOnboardingTask(ctx, input); err != nil {
+			t.Fatalf("retry %d: %v", attempt, err)
+		}
+	}
+	assertOnboardingFirstTurn(t, db, task.ID, "Summarize README.md")
+}
+
+// An Agent config edit racing the start must wait until the first Turn has
+// captured the read-only snapshot.
+func TestOnboardingTaskStartLocksPermissionsUntilFirstTurn(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
+	model := addOnboardingProviderModel(t, db, "dsh")
+	root := t.TempDir()
+	workspace, err := service.CreateOnboardingWorkspace(ctx, "Existing", &root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R", StartMode: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	widened := make(chan error, 1)
+	var once sync.Once
+	service.scheduleSnapshotHook = func() {
+		once.Do(func() {
+			go func() {
+				_, err := service.UpdateAgentConfig(context.Background(), draft.ID, "main", UpdateAgentConfigInput{Filesystem: "workspace-write"})
+				widened <- err
+			}()
+			// Give the edit every chance to land inside the window.
+			select {
+			case err := <-widened:
+				widened <- err
+			case <-time.After(time.Second):
+			}
+		})
+	}
+	if _, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-widened; err != nil {
+		t.Fatalf("the edit should apply after the start: %v", err)
+	}
+	assertOnboardingFirstTurn(t, db, draft.ID, "R")
+	// The widened Task is no longer the read-only setup Task: a retry refuses
+	// it and starts nothing.
+	if _, err := service.CreateOnboardingTask(ctx, OnboardingTaskInput{WorkspaceID: workspace.ID, ModelID: model.ID, Title: "T", Request: "R"}); !errors.Is(err, ErrOnboardingPermissions) {
+		t.Fatalf("a widened task must be refused, got %v", err)
+	}
+	if count, err := db.TaskTurnCount(ctx, draft.ID); err != nil || count != 1 {
+		t.Fatalf("turn count after refused retry = %d %v", count, err)
+	}
+}
+
+func assertOnboardingFirstTurn(t *testing.T, db *store.Store, taskID, request string) {
+	t.Helper()
+	ctx := context.Background()
+	turns, err := db.ListTurns(ctx, taskID)
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("first turns = %+v %v", turns, err)
+	}
+	snapshot, err := db.RuntimeSnapshot(ctx, turns[0].RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var permissions map[string]string
+	_ = json.Unmarshal([]byte(snapshot.PermissionsJSON), &permissions)
+	if permissions["filesystem"] != "read-only" || permissions["approval"] != "never" {
+		t.Fatalf("first turn snapshot is not read-only: %+v", permissions)
+	}
+	messages, err := db.ListMessages(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	for _, message := range messages {
+		if message.Role == "user" {
+			sent++
+			if message.Content != request {
+				t.Fatalf("first message = %q", message.Content)
+			}
+		}
+	}
+	if sent != 1 {
+		t.Fatalf("the request was queued %d times", sent)
+	}
+}
+
+// A failed activation rolls the seeded identity back only while it still holds
+// what the activation wrote; a workbench save in between must survive, even
+// when the save races the rollback.
+func TestOnboardingPetIdentityRollbackKeepsNewerEdits(t *testing.T) {
+	service, _ := newOnboardingTestService(t)
+	ctx := context.Background()
+	if _, err := service.ensurePetWorkspace(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ensurePetWorkspaceFiles(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(service.petWorkspaceRoot(ctx), filepath.FromSlash(petCoreIdentityPath))
+	read := func() string {
+		t.Helper()
+		content, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(content)
+	}
+	template := read()
+
+	restore, err := service.seedOnboardingPetIdentity(ctx, "Mochi", "")
+	if err != nil || restore == nil || !strings.Contains(read(), "Mochi") {
+		t.Fatalf("seed: %v %q", err, read())
+	}
+	restore()
+	if read() != template {
+		t.Fatalf("an untouched seed was not rolled back: %q", read())
+	}
+
+	// A save that lands before the rollback wins.
+	restore, err = service.seedOnboardingPetIdentity(ctx, "Mochi", "")
+	if err != nil || restore == nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := service.PetSaveWorkbenchDocument(ctx, "core", "identity.md", "# 身份\n\n- 名字：Owner edit\n"); err != nil {
+		t.Fatal(err)
+	}
+	restore()
+	if got := read(); got != "# 身份\n\n- 名字：Owner edit\n" {
+		t.Fatalf("the rollback overwrote a newer edit: %q", got)
+	}
+	if err := service.PetSaveWorkbenchDocument(ctx, "core", "identity.md", template); err != nil {
+		t.Fatal(err)
+	}
+
+	for attempt := 0; attempt < 20; attempt++ {
+		restore, err := service.seedOnboardingPetIdentity(ctx, "Mochi", "")
+		if err != nil || restore == nil {
+			t.Fatalf("seed %d: %v", attempt, err)
+		}
+		edited := fmt.Sprintf("# 身份\n\n- 名字：Owner edit %d\n", attempt)
+		var wait sync.WaitGroup
+		wait.Add(2)
+		go func() { defer wait.Done(); restore() }()
+		go func() {
+			defer wait.Done()
+			if err := service.PetSaveWorkbenchDocument(ctx, "core", "identity.md", edited); err != nil {
+				t.Error(err)
+			}
+		}()
+		wait.Wait()
+		if got := read(); got != edited {
+			t.Fatalf("attempt %d: the owner's edit was overwritten: %q", attempt, got)
+		}
+		// Back to the template for the next round.
+		if err := service.PetSaveWorkbenchDocument(ctx, "core", "identity.md", template); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

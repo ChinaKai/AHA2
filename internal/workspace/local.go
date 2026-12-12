@@ -31,8 +31,23 @@ func (LocalRunner) StreamsInput() bool { return true }
 func (runner LocalRunner) Run(parent context.Context, command Command, onLine LineHandler) (Result, error) {
 	command, _ = markCommand(parent, command)
 	env := localEnvironment(os.Environ(), command.Env)
-	command.Executable = resolveExecutable(command.Executable, env)
+	if explicitPath(command.Env) {
+		// The caller chose the search path: honour it before the process PATH.
+		command.Executable = resolveExecutableIn(command.Executable, env, false)
+	} else {
+		command.Executable = resolveExecutable(command.Executable, env)
+	}
 	return runProcess(parent, command, env, onLine)
+}
+
+// explicitPath reports whether a command environment sets PATH itself.
+func explicitPath(overrides map[string]string) bool {
+	for key := range overrides {
+		if strings.EqualFold(key, "PATH") {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveExecutable finds executable inside the PATH of env. os/exec only
@@ -41,12 +56,20 @@ func (runner LocalRunner) Run(parent context.Context, command Command, onLine Li
 // searched. Names that already carry a separator and lookups that fail fall
 // through unchanged, keeping the original exec error visible.
 func resolveExecutable(executable string, env []string) string {
+	return resolveExecutableIn(executable, env, true)
+}
+
+// resolveExecutableIn searches the PATH of env; processFirst keeps the
+// historical order of trying the process PATH before it.
+func resolveExecutableIn(executable string, env []string, processFirst bool) string {
 	if executable == "" || strings.ContainsRune(executable, '/') ||
 		(runtime.GOOS == "windows" && strings.ContainsRune(executable, '\\')) {
 		return executable
 	}
-	if resolved, err := exec.LookPath(executable); err == nil {
-		return resolved
+	if processFirst {
+		if resolved, err := exec.LookPath(executable); err == nil {
+			return resolved
+		}
 	}
 	for _, dir := range strings.Split(environmentValue(env, "PATH"), string(os.PathListSeparator)) {
 		dir = strings.TrimSpace(dir)

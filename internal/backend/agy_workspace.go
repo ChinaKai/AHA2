@@ -136,6 +136,14 @@ type agyWorkspaceSnapshot struct {
 	folder bool
 }
 
+// CheckAgyReadOnlyWorkspace runs the pre-Turn check a read-only agy Turn runs
+// in dir: dir must be the top of a Git checkout with a commit to fingerprint.
+// The setup guide uses it to refuse a folder agy would reject at start.
+func CheckAgyReadOnlyWorkspace(ctx context.Context, runner workspace.Runner, dir string) error {
+	_, err := prepareAgyWorkspaceCheck(ctx, Request{Runner: runner, WorkDir: dir, AgyWorkspaceRoot: dir}, true)
+	return err
+}
+
 func prepareAgyWorkspaceCheck(ctx context.Context, request Request, readOnly bool) (agyWorkspaceSnapshot, error) {
 	root := request.AgyWorkspaceRoot
 	if readOnly {

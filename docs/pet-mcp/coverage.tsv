@@ -381,8 +381,9 @@ POST /api/v1/mcp-servers/test	httpapi	internal/httpapi/server.go	testMCPServer	o
 POST /api/v1/models	httpapi	internal/httpapi/server.go	createModel	owner_session	v2:ee2e0f2d3a7d	pending	pending	pending	pending	pending
 POST /api/v1/models/batch-delete	httpapi	internal/httpapi/server.go	requestBatchDeleteModels	owner_session	v2:137c152abb5b	pending	pending	pending	pending	pending
 POST /api/v1/models/{id}/health-check	httpapi	internal/httpapi/server.go	checkModelHealth	owner_session	v2:e5a177e8c760	pending	pending	pending	pending	pending
+POST /api/v1/onboarding/network-check	httpapi	internal/httpapi/server.go	onboardingNetworkCheck	owner_session	v2:5b52c2f73230	pending	pending	pending	pending	pending
 POST /api/v1/onboarding/pet	httpapi	internal/httpapi/server.go	activateOnboardingPet	owner_session	v2:28b4f2e1d777	pending	pending	pending	pending	pending
-POST /api/v1/onboarding/task	httpapi	internal/httpapi/server.go	createOnboardingTask	owner_session	v2:c071673dae18	pending	pending	pending	pending	pending
+POST /api/v1/onboarding/task	httpapi	internal/httpapi/server.go	createOnboardingTask	owner_session	v2:f410b422acf9	pending	pending	pending	pending	pending
 POST /api/v1/onboarding/workspace	httpapi	internal/httpapi/server.go	createOnboardingWorkspace	owner_session	v2:e28e8db3ad16	pending	pending	pending	pending	pending
 POST /api/v1/pet/approvals/{id}/resolve	httpapi	internal/httpapi/server.go	resolvePetApproval	owner_session	v2:15c2fe133905	pending	pending	pending	pending	pending
 POST /api/v1/pet/brain	httpapi	internal/httpapi/server.go	ownerPetBrain	owner_session	v2:1f4910c88c4b	pending	pending	pending	pending	pending
@@ -478,6 +479,7 @@ PUT /api/v1/mail-bindings/{id}	httpapi	internal/httpapi/server.go	updateMailBind
 PUT /api/v1/mail-templates/{id}	httpapi	internal/httpapi/server.go	updateMailTemplate	owner_session	v2:f2ab4aedf78e	pending	pending	pending	pending	pending
 PUT /api/v1/models/{id}	httpapi	internal/httpapi/server.go	updateModel	owner_session	v2:6e1d8cc9ea85	pending	pending	pending	pending	pending
 PUT /api/v1/onboarding/dismiss	httpapi	internal/httpapi/server.go	dismissOnboarding	owner_session	v2:d31a0e58ce9f	pending	pending	pending	pending	pending
+PUT /api/v1/onboarding/proxy	httpapi	internal/httpapi/server.go	updateOnboardingProxy	owner_session	v2:13b4bb0f5a1f	pending	pending	pending	pending	pending
 PUT /api/v1/pet	httpapi	internal/httpapi/server.go	updateOwnerPetState	owner_session	v2:beaf01dec104	pending	pending	pending	pending	pending
 PUT /api/v1/pet/settings	httpapi	internal/httpapi/server.go	updateOwnerPetSettings	owner_session	v2:1e0afedacd0c	pending	pending	pending	pending	pending
 PUT /api/v1/pet/workbench/core/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:73271591a4cd	pending	pending	pending	pending	pending
@@ -491,7 +493,7 @@ PUT /api/v1/settings/general	httpapi	internal/httpapi/server.go	updateGeneralSet
 PUT /api/v1/settings/knowledge-review	httpapi	internal/httpapi/server.go	updateKnowledgeReviewSettings	owner_session	v2:d2a2193c5a87	pending	pending	pending	pending	pending
 PUT /api/v1/settings/knowledge-vault	httpapi	internal/httpapi/server.go	updateKnowledgeVaultSettings	owner_session	v2:0e0964a7398b	pending	pending	pending	pending	pending
 PUT /api/v1/settings/network	httpapi	internal/httpapi/server.go	updateNetworkSettings	owner_session	v2:6f59656365d2	pending	pending	pending	pending	pending
-PUT /api/v1/settings/proxy	httpapi	internal/httpapi/server.go	updateProxySettings	owner_session	v2:a4ba2632e27e	pending	pending	pending	pending	pending
+PUT /api/v1/settings/proxy	httpapi	internal/httpapi/server.go	updateProxySettings	owner_session	v2:24a0261de0fb	pending	pending	pending	pending	pending
 PUT /api/v1/settings/security	httpapi	internal/httpapi/server.go	updateSecuritySettings	owner_session	v2:1d52ecb57a73	pending	pending	pending	pending	pending
 PUT /api/v1/settings/security/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	updateWorkspaceTerminalSettings	owner_session	v2:82f9c2a81579	pending	pending	pending	pending	pending
 PUT /api/v1/settings/sync	httpapi	internal/httpapi/server.go	updateSyncSettings	owner_session	v2:3471cc027add	pending	pending	pending	pending	pending

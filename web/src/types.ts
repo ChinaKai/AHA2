@@ -478,6 +478,8 @@ export interface OnboardingSource {
   label: string;
   ready: boolean;
   reason?: string;
+  pet_supported?: boolean;
+  pet_reason?: string;
   updated_at?: string;
 }
 
@@ -499,6 +501,11 @@ export interface OnboardingView {
   models: {id: string; name: string; backend: string; updated_at: string}[];
   backends?: OnboardingBackend[];
   recommended?: OnboardingSource;
+  recommended_pet?: OnboardingSource;
+  host_os?: string;
+  workspace_sources?: Record<string, string[]>;
+  workspace_git?: Record<string, boolean>;
+  starter_git?: boolean;
   proxy?: {mode: string; enabled: boolean; address?: string};
   pet?: {enabled: boolean; model_configured: boolean; model_available: boolean; model_label?: string; reason?: string; activated: boolean; name?: string; task_id?: string};
   workspaces: Workspace[];

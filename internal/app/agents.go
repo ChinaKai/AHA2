@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
@@ -325,7 +326,17 @@ func (s *Service) runtimeSnapshotAvailability(ctx context.Context, snapshot doma
 	return model, ""
 }
 
+// lockTaskRuntime holds the Task's runtime-config lock; call the returned
+// function to release it.
+func (s *Service) lockTaskRuntime(taskID string) func() {
+	value, _ := s.taskRuntimeLocks.LoadOrStore(strings.TrimSpace(taskID), &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (s *Service) UpdateTaskCollaboration(ctx context.Context, taskID, mode string, maxAgents int) (domain.Task, error) {
+	defer s.lockTaskRuntime(taskID)()
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		return domain.Task{}, err
@@ -384,6 +395,7 @@ func (s *Service) ApplyAgentConfig(
 	agentID string,
 	input UpdateAgentConfigInput,
 ) (AgentConfigUpdateResult, error) {
+	defer s.lockTaskRuntime(taskID)()
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

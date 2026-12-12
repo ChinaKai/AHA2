@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/backend"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	workspacepkg "github.com/ChinaKai/AHA2/internal/workspace"
 )
@@ -25,6 +28,9 @@ var (
 	ErrOnboardingCLI         = errors.New("onboarding_cli_missing")
 	ErrOnboardingPermissions = errors.New("onboarding_permissions_mismatch")
 	ErrOnboardingPet         = errors.New("onboarding_pet_unavailable")
+	// ErrOnboardingAgyGit refuses an agy first task in a folder its read-only
+	// pre-Turn check would reject (no Git checkout or no commit).
+	ErrOnboardingAgyGit = errors.New("onboarding_agy_needs_git")
 )
 
 // OnboardingDirectoryError keeps the stable ErrOnboardingDirectory code and
@@ -59,20 +65,28 @@ type OnboardingModel struct {
 // official account or a Provider model. Its fields are exactly what
 // CreateOnboardingTask and ActivateOnboardingPet accept.
 type OnboardingSource struct {
-	Key             string     `json:"key"`
-	Kind            string     `json:"kind"` // workspace_login | managed_account | provider
-	Backend         string     `json:"backend"`
-	ModelSource     string     `json:"model_source"`
-	ModelID         string     `json:"model_id,omitempty"`
-	WireModel       string     `json:"wire_model,omitempty"`
-	AccountMode     string     `json:"account_mode,omitempty"`
-	CodexAccountID  string     `json:"codex_account_id,omitempty"`
-	ClaudeAccountID string     `json:"claude_account_id,omitempty"`
-	AgyAccountID    string     `json:"agy_account_id,omitempty"`
-	Label           string     `json:"label"`
-	Ready           bool       `json:"ready"`
-	Reason          string     `json:"reason,omitempty"`
-	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
+	Key             string `json:"key"`
+	Kind            string `json:"kind"` // workspace_login | managed_account | provider
+	Backend         string `json:"backend"`
+	ModelSource     string `json:"model_source"`
+	ModelID         string `json:"model_id,omitempty"`
+	WireModel       string `json:"wire_model,omitempty"`
+	AccountMode     string `json:"account_mode,omitempty"`
+	CodexAccountID  string `json:"codex_account_id,omitempty"`
+	ClaudeAccountID string `json:"claude_account_id,omitempty"`
+	AgyAccountID    string `json:"agy_account_id,omitempty"`
+	Label           string `json:"label"`
+	Ready           bool   `json:"ready"`
+	Reason          string `json:"reason,omitempty"`
+	// PetSupported marks a ready source the pet runtime accepts as is; the
+	// pet needs a managed account for official Codex, so a Codex host login
+	// is ready for tasks but not for the pet (PetReason says why).
+	PetSupported bool       `json:"pet_supported"`
+	PetReason    string     `json:"pet_reason,omitempty"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+	// configured is Ready without the local CLI requirement: the account,
+	// model or host login itself is usable.
+	configured bool
 }
 
 type OnboardingBackend struct {
@@ -114,15 +128,28 @@ type OnboardingView struct {
 	Models      []OnboardingModel   `json:"models"`
 	Backends    []OnboardingBackend `json:"backends"`
 	Recommended *OnboardingSource   `json:"recommended,omitempty"`
-	Proxy       OnboardingProxy     `json:"proxy"`
-	Pet         OnboardingPet       `json:"pet"`
+	// RecommendedPet is the first source the pet runtime accepts.
+	RecommendedPet *OnboardingSource `json:"recommended_pet,omitempty"`
+	// HostOS is the AHA host's GOOS; install commands follow it.
+	HostOS string          `json:"host_os"`
+	Proxy  OnboardingProxy `json:"proxy"`
+	Pet    OnboardingPet   `json:"pet"`
 	// Workspaces lists folders the first task may use: local folders on the
 	// AHA host and existing WSL/SSH workspaces.
-	Workspaces      []domain.Workspace `json:"workspaces"`
-	TaskID          string             `json:"task_id,omitempty"`
-	TaskWorkspaceID string             `json:"task_workspace_id,omitempty"`
-	TaskStatus      string             `json:"task_status,omitempty"`
-	TaskError       string             `json:"task_error,omitempty"`
+	Workspaces []domain.Workspace `json:"workspaces"`
+	// WorkspaceSources lists, per workspace, the source keys whose CLI and
+	// login are available there: the live local CLI for local folders and the
+	// workspace's own probe for WSL/SSH.
+	WorkspaceSources map[string][]string `json:"workspace_sources"`
+	// WorkspaceGit marks workspaces that are Git checkouts (agy needs one).
+	WorkspaceGit map[string]bool `json:"workspace_git"`
+	// StarterGit reports whether a new starter folder becomes a Git
+	// repository (git is installed on the AHA host).
+	StarterGit      bool   `json:"starter_git"`
+	TaskID          string `json:"task_id,omitempty"`
+	TaskWorkspaceID string `json:"task_workspace_id,omitempty"`
+	TaskStatus      string `json:"task_status,omitempty"`
+	TaskError       string `json:"task_error,omitempty"`
 }
 
 // onboardingCLI is one live lookup. A missing CLI is never cached.
@@ -146,6 +173,10 @@ func (s *Service) onboardingLookPath(backend string) (string, error) {
 	if binary == "" {
 		binary = backend
 	}
+	return s.onboardingLookPathBinary(binary)
+}
+
+func (s *Service) onboardingLookPathBinary(binary string) (string, error) {
 	if s.onboardingLookPathFn != nil {
 		return s.onboardingLookPathFn(binary)
 	}
@@ -259,6 +290,14 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 		view.Backends = append(view.Backends, item)
 	}
 	view.Recommended = recommendOnboardingSource(sources)
+	petSources := make([]OnboardingSource, 0, len(sources))
+	for _, source := range sources {
+		if source.PetSupported {
+			petSources = append(petSources, source)
+		}
+	}
+	view.RecommendedPet = recommendOnboardingSource(petSources)
+	view.HostOS = runtime.GOOS
 	models, err := s.store.ListModels(ctx)
 	if err != nil {
 		return OnboardingView{}, err
@@ -275,6 +314,9 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 	if err != nil {
 		return OnboardingView{}, err
 	}
+	view.WorkspaceSources, view.WorkspaceGit = s.onboardingWorkspaceSources(ctx, view.Workspaces, sources, installed)
+	_, gitErr := s.onboardingLookPathBinary("git")
+	view.StarterGit = gitErr == nil
 	view.Proxy = s.onboardingProxy(ctx)
 	view.Pet = s.onboardingPet(ctx)
 	task, err := s.store.OnboardingTask(ctx)
@@ -343,11 +385,18 @@ func onboardingWorkspaceLogin(host domain.Workspace, backend string) string {
 func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, installed map[string]bool) ([]OnboardingSource, error) {
 	sources := []OnboardingSource{}
 	add := func(source OnboardingSource, usable bool, reason string) {
+		source.configured = usable
 		source.Ready = usable && installed[source.Backend]
 		if !installed[source.Backend] {
 			source.Reason = "cli_missing"
 		} else if !source.Ready {
 			source.Reason = reason
+		}
+		source.PetSupported = source.Ready
+		if source.Kind == "workspace_login" && source.ModelSource == domain.ModelSourceOfficial {
+			// resolvePetRuntimeSelection requires a managed Codex account for
+			// the official source; a host login cannot run the pet.
+			source.PetSupported, source.PetReason = false, "pet_needs_codex_account"
 		}
 		sources = append(sources, source)
 	}
@@ -458,6 +507,12 @@ func (s *Service) onboardingProxy(ctx context.Context) OnboardingProxy {
 	if err != nil {
 		return OnboardingProxy{Mode: "off"}
 	}
+	return SummarizeOnboardingProxy(settings)
+}
+
+// SummarizeOnboardingProxy is the credential-free proxy summary the guide
+// shows: the mode and, for an external proxy, scheme://host[:port] only.
+func SummarizeOnboardingProxy(settings domain.ProxySettings) OnboardingProxy {
 	proxy := OnboardingProxy{Mode: emptyAs(strings.TrimSpace(settings.Mode), "off")}
 	proxy.Enabled = proxy.Mode != "off"
 	if proxy.Mode == "external" {
@@ -628,6 +683,41 @@ func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace,
 	return append(local, remote...), nil
 }
 
+// onboardingWorkspaceSources decides per workspace which sources can run
+// there. A local folder uses the live CLI lookup and the host login; a WSL or
+// SSH workspace runs the CLI on its own host, so its saved probe decides both
+// the CLI and a host-login source.
+func (s *Service) onboardingWorkspaceSources(ctx context.Context, workspaces []domain.Workspace, sources []OnboardingSource, installed map[string]bool) (map[string][]string, map[string]bool) {
+	usable := make(map[string][]string, len(workspaces))
+	git := make(map[string]bool, len(workspaces))
+	for _, workspace := range workspaces {
+		local := onboardingLocalWorkspace(workspace)
+		if local {
+			git[workspace.ID] = onboardingIsGitRoot(workspace.RootPath)
+		} else if project, err := s.store.Project(ctx, workspace.ProjectID); err == nil {
+			git[workspace.ID] = project.ProjectType == "git"
+		}
+		keys := []string{}
+		for _, source := range sources {
+			var cli, configured bool
+			if local {
+				cli, configured = installed[source.Backend], source.configured
+			} else {
+				cli = workspacepkg.CheckBackendProbe(workspace, source.Backend) == nil
+				configured = source.configured
+				if source.Kind == "workspace_login" {
+					configured = onboardingWorkspaceLogin(workspace, source.Backend) == claudeAuthLoggedIn
+				}
+			}
+			if cli && configured {
+				keys = append(keys, source.Key)
+			}
+		}
+		usable[workspace.ID] = keys
+	}
+	return usable, git
+}
+
 func onboardingLocalWorkspace(workspace domain.Workspace) bool {
 	return !workspace.ReadOnly && !workspace.ChannelRetired && workspace.Locality == "local" && workspace.Transport == "native"
 }
@@ -661,6 +751,55 @@ func onboardingCheckDirectory(path string) error {
 		return &OnboardingDirectoryError{Reason: "permission", Err: err}
 	}
 	return dir.Close()
+}
+
+// onboardingCheckAgyWorkspace runs agy's own read-only pre-Turn check on a
+// local folder, so a first task that agy would refuse at start is refused here
+// with a clear reason. A WSL/SSH workspace is judged by its project type.
+func (s *Service) onboardingCheckAgyWorkspace(ctx context.Context, workspace domain.Workspace, local bool) error {
+	if !local {
+		if project, err := s.store.Project(ctx, workspace.ProjectID); err == nil && project.ProjectType == "git" {
+			return nil
+		}
+		return ErrOnboardingAgyGit
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := backend.CheckAgyReadOnlyWorkspace(checkCtx, workspacepkg.LocalRunner{}, workspace.RootPath); err != nil {
+		return fmt.Errorf("%w: %v", ErrOnboardingAgyGit, err)
+	}
+	return nil
+}
+
+// onboardingInitStarterGit turns the starter folder into a Git repository
+// with one commit of the practice files. Only command-line settings are used:
+// global and system Git configuration (identity, hooks, signing, default
+// branch) are ignored. On any failure the folder stays a plain folder.
+func (s *Service) onboardingInitStarterGit(ctx context.Context, root string) bool {
+	git, err := s.onboardingLookPathBinary("git")
+	if err != nil {
+		return false
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	settings := []string{
+		"-c", "user.name=AHA", "-c", "user.email=aha@local", "-c", "init.defaultBranch=main",
+		"-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.autocrlf=false",
+	}
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
+	for _, args := range [][]string{
+		{"init", "--quiet"},
+		{"add", "--", "README.md", "notes/ideas.md"},
+		{"commit", "--quiet", "--no-verify", "-m", "AHA2 starter workspace"},
+	} {
+		command := exec.CommandContext(gitCtx, git, append(append([]string{}, settings...), args...)...)
+		command.Dir, command.Env = root, env
+		if err := command.Run(); err != nil {
+			_ = os.RemoveAll(filepath.Join(root, ".git"))
+			return false
+		}
+	}
+	return true
 }
 
 func onboardingIsGitRoot(path string) bool {
@@ -768,6 +907,11 @@ func (s *Service) CreateOnboardingWorkspace(ctx context.Context, name string, ro
 		}
 		if err := os.WriteFile(filepath.Join(root, "notes", "ideas.md"), []byte(onboardingStarterIdeas), 0o600); err != nil {
 			return domain.Workspace{}, err
+		}
+		// A committed Git repository lets every backend run here, including
+		// agy, whose read-only check fingerprints the checkout.
+		if s.onboardingInitStarterGit(ctx, root) {
+			project.ProjectType = "git"
 		}
 	}
 	workspace := domain.Workspace{
@@ -931,6 +1075,11 @@ func (s *Service) CreateOnboardingTask(ctx context.Context, input OnboardingTask
 		} else if err := workspacepkg.CheckBackendProbe(workspace, selection.Backend); err != nil {
 			return domain.Task{}, ErrOnboardingCLI
 		}
+		if selection.Backend == "agy" {
+			if err := s.onboardingCheckAgyWorkspace(ctx, workspace, local); err != nil {
+				return domain.Task{}, err
+			}
+		}
 		proxy, _ := s.store.ProxySettings(ctx)
 		autoSkills := false
 		task, err = s.CreateTask(ctx, CreateTaskInput{
@@ -951,19 +1100,75 @@ func (s *Service) CreateOnboardingTask(ctx context.Context, input OnboardingTask
 			return domain.Task{}, err
 		}
 	}
+	return s.startOnboardingTask(ctx, task.ID, startMode == "auto")
+}
+
+// startOnboardingTask verifies the read-only boundary and, for the default
+// start mode, activates the draft and submits its request as the first Turn.
+// The Task's runtime-config lock is held from the verification until the
+// first Turn has captured its runtime snapshot, so an Agent config edit cannot
+// widen the permissions in between. A retry finds the existing Round and only
+// repairs scheduling, so it never queues the request twice.
+func (s *Service) startOnboardingTask(ctx context.Context, taskID string, start bool) (domain.Task, error) {
+	unlock := s.lockTaskRuntime(taskID)
+	defer unlock()
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
 	if err := s.verifyOnboardingTask(ctx, task); err != nil {
 		return domain.Task{}, err
 	}
-	// The draft starts only after its read-only boundary was read back, so no
-	// Turn can ever run with different permissions.
-	if startMode == "auto" && task.Status == domain.TaskDraft {
+	if !start {
+		return task, nil
+	}
+	if task.Status == domain.TaskDraft {
 		started, err := s.StartTask(ctx, task.ID)
 		if err != nil {
 			return task, fmt.Errorf("onboarding task start: %w", err)
 		}
 		task = started
 	}
+	if task.Status.Terminal() || task.Status == domain.TaskBlocked {
+		return task, nil
+	}
+	if _, err := s.store.LatestRound(ctx, task.ID); errors.Is(err, sql.ErrNoRows) {
+		if _, err := s.SubmitMessage(ctx, task.ID, task.OriginalRequest); err != nil {
+			return task, fmt.Errorf("onboarding first turn: %w", err)
+		}
+	} else if err != nil {
+		return task, err
+	} else if count, err := s.store.TaskTurnCount(ctx, task.ID); err == nil && count == 0 {
+		// The request was queued but never scheduled (for example the
+		// process stopped in between): schedule it instead of re-sending.
+		if _, _, err := s.scheduleAgent(ctx, task.ID, "main"); err != nil {
+			return task, fmt.Errorf("onboarding first turn: %w", err)
+		}
+	}
+	turns, err := s.store.ListTurns(ctx, task.ID)
+	if err != nil {
+		return task, err
+	}
+	for _, turn := range turns {
+		if !onboardingSnapshotReadOnly(ctx, s, turn.RuntimeConfigSnapshotID) {
+			_ = s.InterruptTurn(context.WithoutCancel(ctx), turn.ID)
+			return task, ErrOnboardingPermissions
+		}
+	}
+	if current, err := s.store.Task(ctx, task.ID); err == nil {
+		task = current
+	}
 	return task, nil
+}
+
+func onboardingSnapshotReadOnly(ctx context.Context, s *Service, snapshotID string) bool {
+	snapshot, err := s.store.RuntimeSnapshot(ctx, snapshotID)
+	if err != nil {
+		return false
+	}
+	var permissions map[string]string
+	return json.Unmarshal([]byte(snapshot.PermissionsJSON), &permissions) == nil &&
+		permissions["filesystem"] == "read-only" && permissions["approval"] == "never"
 }
 
 func (s *Service) verifyOnboardingTask(ctx context.Context, task domain.Task) error {
@@ -974,13 +1179,10 @@ func (s *Service) verifyOnboardingTask(ctx context.Context, task domain.Task) er
 	if err != nil {
 		return err
 	}
-	snapshot, err := s.store.RuntimeSnapshot(ctx, agent.RuntimeConfigSnapshotID)
-	if err != nil {
+	if _, err := s.store.RuntimeSnapshot(ctx, agent.RuntimeConfigSnapshotID); err != nil {
 		return err
 	}
-	var permissions map[string]string
-	if json.Unmarshal([]byte(snapshot.PermissionsJSON), &permissions) != nil ||
-		permissions["filesystem"] != "read-only" || permissions["approval"] != "never" {
+	if !onboardingSnapshotReadOnly(ctx, s, agent.RuntimeConfigSnapshotID) {
 		return ErrOnboardingPermissions
 	}
 	return nil
@@ -1075,7 +1277,23 @@ func (s *Service) seedOnboardingPetIdentity(ctx context.Context, name, personali
 		return nil, err
 	}
 	root := strings.TrimSpace(s.petWorkspaceRoot(ctx))
-	content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(petCoreIdentityPath)))
+	if root == "" {
+		return nil, nil
+	}
+	directory := filepath.Join(root, "core")
+	target := filepath.Join(root, filepath.FromSlash(petCoreIdentityPath))
+	contentIs := func(want string) func() (bool, error) {
+		return func() (bool, error) {
+			current, err := os.ReadFile(target)
+			return err == nil && string(current) == want, nil
+		}
+	}
+	// The workbench file lock serializes this with owner edits from the pet
+	// workbench; the content checks right before each rename make both the
+	// seed and its rollback compare-and-swap writes.
+	s.petWorkbenchFilesMu.Lock()
+	defer s.petWorkbenchFilesMu.Unlock()
+	content, err := os.ReadFile(target)
 	if err != nil {
 		return nil, nil
 	}
@@ -1088,10 +1306,14 @@ func (s *Service) seedOnboardingPetIdentity(ctx context.Context, name, personali
 	default:
 		return nil, nil
 	}
-	if err := s.PetSaveWorkbenchDocument(ctx, "core", "identity.md", seeded); err != nil {
+	if err := replacePetWorkbenchFile(directory, "identity.md", seeded, contentIs(string(content))); err != nil {
 		return nil, err
 	}
 	return func() {
-		_ = s.PetSaveWorkbenchDocument(context.WithoutCancel(ctx), "core", "identity.md", string(content))
+		// Put the template back only if identity.md still holds exactly what
+		// this activation wrote; a newer edit (workbench save, the pet) wins.
+		s.petWorkbenchFilesMu.Lock()
+		defer s.petWorkbenchFilesMu.Unlock()
+		_ = replacePetWorkbenchFile(directory, "identity.md", string(content), contentIs(seeded))
 	}, nil
 }

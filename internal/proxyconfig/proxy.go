@@ -12,6 +12,14 @@ import (
 )
 
 func Normalize(input domain.ProxySettings) (domain.ProxySettings, error) {
+	return NormalizeUpdate(input, domain.ProxySettings{})
+}
+
+// NormalizeUpdate is Normalize for a save over current: an HTTP or HTTPS
+// proxy URL left exactly as stored is kept verbatim even if it carries
+// credentials saved before they were refused, so turning the proxy off and on
+// again neither fails nor drops them. Every new value is fully validated.
+func NormalizeUpdate(input, current domain.ProxySettings) (domain.ProxySettings, error) {
 	input.Mode = strings.TrimSpace(input.Mode)
 	if input.Mode == "" {
 		// The historical default was "external" with a local 127.0.0.1:7897
@@ -31,8 +39,9 @@ func Normalize(input domain.ProxySettings) (domain.ProxySettings, error) {
 	input.HTTPProxy = strings.TrimSpace(input.HTTPProxy)
 	input.HTTPSProxy = strings.TrimSpace(input.HTTPSProxy)
 	input.NoProxy = strings.TrimSpace(input.NoProxy)
+	stored := map[string]string{"HTTP_PROXY": strings.TrimSpace(current.HTTPProxy), "HTTPS_PROXY": strings.TrimSpace(current.HTTPSProxy)}
 	for name, value := range map[string]string{"HTTP_PROXY": input.HTTPProxy, "HTTPS_PROXY": input.HTTPSProxy} {
-		if value == "" {
+		if value == "" || value == stored[name] {
 			continue
 		}
 		parsed, err := url.Parse(value)
