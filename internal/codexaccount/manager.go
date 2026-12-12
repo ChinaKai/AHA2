@@ -68,12 +68,15 @@ type Manager struct {
 
 	// codexBinary is probed with --version whenever a request needs
 	// client_version; see currentClientVersion.
-	codexBinary      string
-	detectVersion    codexVersionDetector
-	clock            func() time.Time
-	versionProbeMu   sync.Mutex
+	codexBinary   string
+	detectVersion codexVersionDetector
+	clock         func() time.Time
+	// versionMu guards the three fields below; it is never held while
+	// codex runs.
+	versionMu        sync.Mutex
 	clientVersion    string // last successfully detected version, "" if none
 	versionCheckedAt time.Time
+	versionProbe     chan struct{} // closed when the running probe ends; nil if none
 
 	importValidationConcurrency  int
 	importValidationTimeout      time.Duration

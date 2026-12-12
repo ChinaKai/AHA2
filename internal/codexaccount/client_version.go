@@ -32,14 +32,15 @@ const (
 type codexVersionDetector func(ctx context.Context, binary string) (string, error)
 
 var (
-	labelledCodexVersion = regexp.MustCompile(`(?i)\bcodex(?:-cli)?\s+v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-+]*)?)(?:\s|$)`)
+	labelledCodexVersion = regexp.MustCompile(`^codex-cli\s+v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-+]*)?)$`)
 	bareCodexVersion     = regexp.MustCompile(`^v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-+]*)?)$`)
 )
 
 // parseCodexVersion extracts the version from `codex --version` output. A
-// "codex-cli X.Y.Z" line wins; otherwise only a line that is nothing but a
-// version is accepted, so warnings or error text are never taken as the
-// version.
+// line that is exactly "codex-cli X.Y.Z" wins; otherwise only a line that is
+// nothing but a version is accepted. Both are whole-line matches, so an
+// update notice such as "WARNING: codex-cli 0.180.0 is available" or other
+// error text is never taken as the installed version.
 func parseCodexVersion(output string) (string, bool) {
 	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
 	for _, line := range lines {
@@ -87,33 +88,66 @@ func detectCodexClientVersion(ctx context.Context, binary string) (string, error
 	return "", errors.New("codex --version printed no version")
 }
 
-// currentClientVersion returns the codex version to send to OpenAI. It probes
-// the local binary again once the previous probe is older than the TTL, so an
-// upgraded codex takes effect without restarting AHA. Concurrent callers wait
-// for the same probe; versionProbeMu guards every read and write of the
-// cached version. A failed probe keeps the last known version; the
+// currentClientVersion returns the codex version to send to OpenAI. Once the
+// previous probe is older than the TTL it probes the local binary again, so an
+// upgraded codex takes effect without restarting AHA. Callers share one
+// running probe (singleflight); the lock is released before codex runs, and a
+// caller whose ctx ends stops waiting and gets the last known version. The
+// probe itself runs on the Manager context, so one caller's cancellation does
+// not fail it for the others. A failed probe keeps the last known version; the
 // fallback is used only while no probe has ever succeeded.
 func (m *Manager) currentClientVersion(ctx context.Context) string {
-	m.versionProbeMu.Lock()
-	defer m.versionProbeMu.Unlock()
-	now := m.now()
-	if m.versionCheckedAt.IsZero() || now.Sub(m.versionCheckedAt) >= codexVersionProbeTTL {
-		detect := m.detectVersion
-		if detect == nil {
-			detect = detectCodexClientVersion
-		}
-		version, err := detect(ctx, m.codexBinary)
-		version = strings.TrimSpace(version)
-		switch {
-		case err == nil && version != "":
-			m.clientVersion = version
-			m.versionCheckedAt = m.now()
-		case ctx.Err() == nil:
-			// The caller's own cancellation says nothing about the binary;
-			// only a real failure counts as a check.
-			m.versionCheckedAt = m.now()
-		}
+	m.versionMu.Lock()
+	if !m.versionCheckedAt.IsZero() && m.now().Sub(m.versionCheckedAt) < codexVersionProbeTTL {
+		version := m.knownClientVersionLocked()
+		m.versionMu.Unlock()
+		return version
 	}
+	done := m.versionProbe
+	if done == nil {
+		done = make(chan struct{})
+		m.versionProbe = done
+		go m.runVersionProbe(done)
+	}
+	m.versionMu.Unlock()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	m.versionMu.Lock()
+	defer m.versionMu.Unlock()
+	return m.knownClientVersionLocked()
+}
+
+func (m *Manager) runVersionProbe(done chan struct{}) {
+	base := m.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	detect := m.detectVersion
+	if detect == nil {
+		detect = detectCodexClientVersion
+	}
+	version, err := detect(base, m.codexBinary)
+	version = strings.TrimSpace(version)
+
+	m.versionMu.Lock()
+	defer m.versionMu.Unlock()
+	switch {
+	case err == nil && version != "":
+		m.clientVersion = version
+		m.versionCheckedAt = m.now()
+	case base.Err() == nil:
+		// A probe cut short by AHA shutting down says nothing about the
+		// binary; only a real failure counts as a check.
+		m.versionCheckedAt = m.now()
+	}
+	m.versionProbe = nil
+	close(done)
+}
+
+func (m *Manager) knownClientVersionLocked() string {
 	if m.clientVersion == "" {
 		return fallbackCodexClientVersion
 	}

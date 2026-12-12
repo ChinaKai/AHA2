@@ -141,7 +141,7 @@ func (m *Manager) fetchUsage(
 	client *http.Client,
 	credentials accountCredentials,
 ) (domain.CodexUsage, string, error) {
-	body, err := m.accountGET(ctx, client, m.usageURL, credentials)
+	body, err := m.accountGET(ctx, client, m.usageURL, credentials, m.currentClientVersion(ctx))
 	if err != nil {
 		return domain.CodexUsage{}, "", err
 	}
@@ -196,9 +196,12 @@ func (m *Manager) fetchModels(
 		return nil, fmt.Errorf("模型目录地址无效")
 	}
 	query := endpoint.Query()
-	query.Set("client_version", m.currentClientVersion(ctx))
+	// One version for both the query and the User-Agent, even if this
+	// request straddles the probe TTL.
+	version := m.currentClientVersion(ctx)
+	query.Set("client_version", version)
 	endpoint.RawQuery = query.Encode()
-	body, err := m.accountGET(ctx, client, endpoint.String(), credentials)
+	body, err := m.accountGET(ctx, client, endpoint.String(), credentials, version)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +240,7 @@ func (m *Manager) accountGET(
 	client *http.Client,
 	endpoint string,
 	credentials accountCredentials,
+	clientVersion string,
 ) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -244,7 +248,7 @@ func (m *Manager) accountGET(
 	}
 	request.Header.Set("Authorization", "Bearer "+credentials.AccessToken)
 	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", "codex-cli/"+m.currentClientVersion(ctx))
+	request.Header.Set("User-Agent", "codex-cli/"+clientVersion)
 	accountID := strings.TrimSpace(credentials.AccountID)
 	if accountID != "" {
 		request.Header.Set("ChatGPT-Account-Id", accountID)

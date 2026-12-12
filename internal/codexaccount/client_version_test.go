@@ -36,6 +36,10 @@ func TestParseCodexVersion(t *testing.T) {
 		{"empty", "", "", false},
 		{"error text", "'codex' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", "", false},
 		{"version only inside a warning", "WARNING: node v20.1.0 is deprecated\n", "", false},
+		{"update notice before the version line",
+			"WARNING: codex-cli 0.180.0 is available\ncodex-cli 0.177.3\n", "0.177.3", true},
+		{"update notice alone", "WARNING: codex-cli 0.180.0 is available\n", "", false},
+		{"labelled line with a suffix", "codex-cli 0.180.0 is available\n", "", false},
 		{"not a version", "codex-cli unknown\n", "", false},
 	}
 	for _, tc := range cases {
@@ -55,6 +59,9 @@ type fakeVersionSource struct {
 	version string
 	err     error
 	calls   atomic.Int32
+	// gate, when set, holds every probe until it is closed (a slow codex).
+	gate    chan struct{}
+	started chan struct{}
 }
 
 func (f *fakeVersionSource) set(version string, err error) {
@@ -65,6 +72,18 @@ func (f *fakeVersionSource) set(version string, err error) {
 
 func (f *fakeVersionSource) detect(ctx context.Context, _ string) (string, error) {
 	f.calls.Add(1)
+	f.mu.Lock()
+	gate, started := f.gate, f.started
+	f.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -235,17 +254,112 @@ func TestClientVersionKeepsLastKnownVersionWhenProbeFails(t *testing.T) {
 		}
 	}
 
-	// A cancelled caller is not a check of the binary: the next caller probes
-	// again instead of waiting for the TTL.
-	source.set("0.178.0", nil)
+}
+
+// M1: the probe runs outside the lock. A caller whose ctx ends stops waiting
+// for a slow codex at once, while uncancelled callers share that one probe
+// and the probe itself is not failed by the cancelled caller.
+func TestSlowProbeDoesNotHoldCancelledCallers(t *testing.T) {
+	source := &fakeVersionSource{version: "0.166.0"}
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, _, _ := newVersionTestManager(source, clock)
+	ctx := context.Background()
+	if got := manager.currentClientVersion(ctx); got != "0.166.0" {
+		t.Fatalf("initial version %q", got)
+	}
+
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	source.mu.Lock()
+	source.version, source.gate, source.started = "0.177.3", gate, started
+	source.mu.Unlock()
+	released := false
+	defer func() {
+		if !released {
+			close(gate)
+		}
+	}()
 	clock.Advance(codexVersionProbeTTL)
+	before := source.calls.Load()
+
+	const waiters = 8
+	results := make(chan string, waiters)
+	for range waiters {
+		go func() { results <- manager.currentClientVersion(ctx) }()
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe did not start")
+	}
+
+	// The lock is free while codex runs: a cancelled caller returns the
+	// last known version without waiting for the probe.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if got := manager.currentClientVersion(cancelled); got != "0.177.3" {
-		t.Fatalf("cancelled probe: got %q", got)
+	if got, elapsed := versionWithin(t, manager, cancelled); got != "0.166.0" || elapsed > 200*time.Millisecond {
+		t.Fatalf("cancelled caller got %q after %s, want last known 0.166.0 at once", got, elapsed)
 	}
-	if got := manager.currentClientVersion(ctx); got != "0.178.0" {
-		t.Fatalf("probe after a cancelled one: got %q, want 0.178.0", got)
+	// A caller whose deadline passes mid-wait also gives up promptly.
+	short, cancelShort := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancelShort()
+	if got, elapsed := versionWithin(t, manager, short); got != "0.166.0" || elapsed > 300*time.Millisecond {
+		t.Fatalf("timed-out caller got %q after %s", got, elapsed)
+	}
+	select {
+	case got := <-results:
+		t.Fatalf("an uncancelled caller returned %q before the probe finished", got)
+	default:
+	}
+
+	close(gate)
+	released = true
+	for range waiters {
+		select {
+		case got := <-results:
+			if got != "0.177.3" {
+				t.Fatalf("waiter got %q, want 0.177.3", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("waiter never returned")
+		}
+	}
+	if calls := source.calls.Load() - before; calls != 1 {
+		t.Fatalf("concurrent callers started %d probes, want 1 shared probe", calls)
+	}
+}
+
+// versionWithin calls currentClientVersion but fails instead of hanging when
+// the call blocks, e.g. on a lock held by a slow probe.
+func versionWithin(t *testing.T, manager *Manager, ctx context.Context) (string, time.Duration) {
+	t.Helper()
+	start := time.Now()
+	result := make(chan string, 1)
+	go func() { result <- manager.currentClientVersion(ctx) }()
+	select {
+	case got := <-result:
+		return got, time.Since(start)
+	case <-time.After(2 * time.Second):
+		t.Fatal("currentClientVersion blocked behind the running probe despite a done ctx")
+		return "", 0
+	}
+}
+
+// A probe cut short by the Manager's own context (AHA shutting down) is not
+// a check of the binary, so the next caller probes again.
+func TestProbeStoppedByManagerContextIsNotAFailure(t *testing.T) {
+	source := &fakeVersionSource{version: "0.177.3"}
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, _, _ := newVersionTestManager(source, clock)
+	managerCtx, stop := context.WithCancel(context.Background())
+	manager.ctx = managerCtx
+	stop()
+	if got := manager.currentClientVersion(context.Background()); got != fallbackCodexClientVersion {
+		t.Fatalf("stopped manager got %q", got)
+	}
+	manager.ctx = context.Background()
+	if got := manager.currentClientVersion(context.Background()); got != "0.177.3" {
+		t.Fatalf("probe after restart got %q, want 0.177.3 without waiting for the TTL", got)
 	}
 }
 
@@ -411,5 +525,33 @@ func TestNewDoesNotProbeTheCodexBinary(t *testing.T) {
 	}
 	if !manager.versionCheckedAt.IsZero() || manager.codexBinary != "test-codex-binary-unavailable" {
 		t.Fatal("New should keep the binary and probe lazily")
+	}
+}
+
+// S1: a models request reads the version once, so its client_version query
+// and User-Agent agree even when the TTL lapses between building the two.
+func TestModelsRequestUsesOneVersionForQueryAndUserAgent(t *testing.T) {
+	ctx := context.Background()
+	var probes atomic.Int32
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	manager, store, secrets := newVersionTestManager(&fakeVersionSource{}, clock)
+	manager.detectVersion = func(context.Context, string) (string, error) {
+		return fmt.Sprintf("0.177.%d", probes.Add(1)), nil
+	}
+	// Every clock read jumps a whole TTL: each version lookup re-probes.
+	manager.clock = func() time.Time {
+		clock.Advance(codexVersionProbeTTL)
+		return clock.Now()
+	}
+	seen := &seenVersions{seen: map[string][]string{}}
+	server := versionRecordingServer(t, seen)
+	manager.SetHTTPEndpoints(server.URL+"/oauth/token", server.URL+"/usage", server.URL+"/models")
+	addVersionTestAccount(store, secrets, "acct-1")
+	if _, err := manager.RefreshAccount(ctx, "acct-1"); err != nil {
+		t.Fatal(err)
+	}
+	query, userAgent := seen.last("models-query"), seen.last("models-ua")
+	if query == "" || query != userAgent {
+		t.Fatalf("models client_version %q != User-Agent %q", query, userAgent)
 	}
 }
