@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -213,11 +214,12 @@ func TestOnboardingTasksSkipsChannelTasksAndSortsByRealTime(t *testing.T) {
 	action("action-running", "", "executing")
 	add(ChannelCreateTaskID("action-running"), start.Add(-2*time.Hour))
 	// The base Task held the conversation; its continuation took over.
-	add("task_continuation", start.Add(-time.Hour))
+	continuation := ChannelContinuationTaskID(base.ID, "inbox-1")
+	add(continuation, start.Add(-time.Hour))
 	if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET created_at=? WHERE id=?`, timeString(start.Add(-4*time.Hour)), base.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, channel.instance.ID, channel.conversation.ID, "task_continuation", start); err != nil {
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, channel.instance.ID, channel.conversation.ID, continuation, start); err != nil {
 		t.Fatal(err)
 	}
 	template, first, err := database.OnboardingTasks(ctx)
@@ -231,7 +233,7 @@ func TestOnboardingTasksSkipsChannelTasksAndSortsByRealTime(t *testing.T) {
 	}
 	// Without the base Task in front (and its continuation after it, as
 	// always), real time decides between task_whole and task_ms.
-	for id, at := range map[string]time.Time{base.ID: start.Add(time.Hour), "task_continuation": start.Add(2 * time.Hour)} {
+	for id, at := range map[string]time.Time{base.ID: start.Add(time.Hour), continuation: start.Add(2 * time.Hour)} {
 		if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET created_at=? WHERE id=?`, timeString(at), id); err != nil {
 			t.Fatal(err)
 		}
@@ -244,31 +246,34 @@ func TestOnboardingTasksSkipsChannelTasksAndSortsByRealTime(t *testing.T) {
 	}
 }
 
-// A conversation whose channel-made Task finished goes on in a continuation
-// Task in the same ordinary project. The continuation is channel-made too and
-// must not become the owner's first Task, even though it is older than the
-// owner's own.
-func TestOnboardingTasksSkipsChannelContinuation(t *testing.T) {
+// Review of task-1104: routes don't tell whether a Task is a channel
+// continuation. The Owner can bind an own Task into a conversation a channel
+// Task held before, and it stays the owner's; deleting the Task a
+// continuation followed takes that Task's routes along, and the continuation
+// stays channel-made.
+func TestOnboardingTasksTellsChannelTasksByIDNotRoutes(t *testing.T) {
 	ctx := context.Background()
 	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	owner := createStoreTestTask(t, database)
+	base := createStoreTestTask(t, database)
 	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	add := func(id string, at time.Time) {
 		t.Helper()
-		task := owner
+		task := base
 		task.ID, task.Code, task.Title, task.CreatedAt, task.UpdatedAt = id, "", id, at, at
 		if err := database.CreateTask(ctx, task); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET created_at=? WHERE id=?`, timeString(start), owner.ID); err != nil {
+	// The base Task comes last; the fixture's handoff names task_handoff.
+	if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET created_at=? WHERE id=?`, timeString(start.Add(10*time.Hour)), base.ID); err != nil {
 		t.Fatal(err)
 	}
 	add("task_handoff", start.Add(-5*time.Hour))
+	// A channel-made Task held the conversation and finished ...
 	made := ChannelCreateTaskID("action-made")
 	add(made, start.Add(-3*time.Hour))
 	channel := createChannelHistoryFixture(t, database, "task_handoff", made)
@@ -286,11 +291,54 @@ func TestOnboardingTasksSkipsChannelContinuation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	add("task_continuation", start.Add(-2*time.Hour))
-	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, channel.instance.ID, channel.conversation.ID, "task_continuation", start); err != nil {
+	// ... its continuation took over ...
+	continuation := ChannelContinuationTaskID(made, "inbox-2")
+	add(continuation, start.Add(-2*time.Hour))
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, channel.instance.ID, channel.conversation.ID, continuation, start); err != nil {
 		t.Fatal(err)
 	}
-	if _, first, err := database.OnboardingTasks(ctx); err != nil || first.ID != owner.ID {
-		t.Fatalf("first = %q, %v", first.ID, err)
+	// The Owner's own Task, made after both.
+	own := domain.NewTaskID("task-007")
+	add(own, start.Add(-time.Hour))
+	check := func(stage string) {
+		t.Helper()
+		if _, first, err := database.OnboardingTasks(ctx); err != nil || first.ID != own {
+			t.Fatalf("%s: first = %q, want the Owner's %q (%v)", stage, first.ID, own, err)
+		}
+	}
+	check("a continuation in the conversation")
+	// Deleting the Task the continuation followed takes its routes along.
+	if err := database.DeleteTask(ctx, made); err != nil {
+		t.Fatal(err)
+	}
+	var routes int
+	if err := database.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM channel_task_routes WHERE target_task_id=?`, made).Scan(&routes); err != nil || routes != 0 {
+		t.Fatalf("the deleted Task keeps %d routes (%v)", routes, err)
+	}
+	check("the continued Task deleted")
+	// The Owner binds the own Task into the conversation the continuation held.
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, channel.instance.ID, channel.conversation.ID, own, start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	check("the Owner's Task bound to the channel conversation")
+}
+
+// Only channels pick Task IDs of the hash shape; the IDs the store, the guide
+// and the pet give never have it.
+func TestIsChannelTaskIDOnlyMatchesChannelIDs(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		for _, id := range []string{domain.NewTaskID(fmt.Sprintf("task-%03d", i)), domain.NewID("task"), domain.NewID("task_starter")} {
+			if IsChannelTaskID(id) {
+				t.Fatalf("%q taken for a channel Task", id)
+			}
+		}
+	}
+	for _, id := range []string{"task_pet", "task_0123456789ABCDEF01234567", "task_0123456789abcdef0123456", "task_0123456789abcdef012345678"} {
+		if IsChannelTaskID(id) {
+			t.Fatalf("%q taken for a channel Task", id)
+		}
+	}
+	if !IsChannelTaskID(ChannelCreateTaskID("a")) || !IsChannelTaskID(ChannelContinuationTaskID("task_1_abcdef", "r")) {
+		t.Fatal("channel IDs not recognized")
 	}
 }

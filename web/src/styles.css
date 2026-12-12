@@ -4230,6 +4230,7 @@ dialog.onboarding-dialog form.onboarding-form { padding: 0; }
 .onboarding-bar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .onboarding-tour { margin: 0 0 12px; padding: 12px 14px; border: 1px solid var(--color-border); border-left: 3px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-surface); }
 .onboarding-tour-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.onboarding-tour-head button { flex: none; white-space: nowrap; }
 .onboarding-tour h2 { margin: 0; font-size: 14px; }
 .onboarding-tour ol { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px 16px; margin: 8px 0 0; padding-inline-start: 18px; font-size: 13px; line-height: 1.5; }
 .onboarding-tour strong { display: block; }
@@ -4268,6 +4269,16 @@ body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active
   body.task-view-active .workspace > .onboarding-tour ol { gap: 4px; margin-top: 4px; }
   body.task-view-active .workspace > .onboarding-tour .onboarding-tour-head { position: sticky; top: -6px; z-index: 1; background: var(--color-surface); }
   .onboarding-grid, .onboarding-cards { grid-template-columns: minmax(0,1fr); }
+}
+/* Short landscape screens (667x375): the Task alone needs most of the height,
+   but width is to spare, so the bar and the tour sit in a column beside it and
+   the Task keeps its full height, composer included. */
+@media (max-height: 480px) and (min-width: 560px) {
+  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) { display: grid; grid-template-columns: minmax(0,1fr) minmax(190px,32%); grid-template-rows: auto minmax(0,1fr); }
+  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > :not(.onboarding-return-bar, .onboarding-tour) { grid-column: 1; grid-row: 1 / span 2; }
+  body.task-view-active .workspace > .onboarding-return-bar { grid-column: 2; grid-row: 1; margin: 8px 8px 0; max-height: none; }
+  body.task-view-active .workspace > .onboarding-tour { grid-column: 2; grid-row: 2; align-self: start; margin: 8px; max-height: calc(100% - 16px); }
+  body.task-view-active .workspace > .onboarding-return-bar .onboarding-bar-hint { flex-basis: 100%; }
 }
 /* onboarding:end */
 

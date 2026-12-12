@@ -555,13 +555,20 @@ try {
   await second.locator("#command-palette-input").press("Enter");
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
   assert.equal(guideStyles.length, 1, "reopening loads the guide stylesheet");
-  // A reopened guide hides behind the bar like any other.
-  await second.locator("dialog.onboarding-dialog[open] #onboarding-park").click();
+  // A reopened guide hides behind the bar like any other. That bar belongs
+  // to a finished guide: a reload keeps it, and its step (task-1104 review).
+  const reopened = second.locator("dialog.onboarding-dialog[open]");
+  await reopened.locator('[data-onboarding-step="2"]').click();
+  await reopened.locator("#onboarding-projects").click();
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
-  await second.locator(".onboarding-return-bar").waitFor();
-  // That bar belongs to a guide reopened after finishing: a reload keeps it.
+  await second.locator('.onboarding-return-bar[data-onboarding-page="projects"]').waitFor();
   await second.reload();
-  await second.locator(".onboarding-return-bar").waitFor();
+  await second.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+  await second.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+  await reopened.waitFor();
+  assert.equal(await reopened.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "back to step 3 of the reopened guide");
+  await reopened.locator("#onboarding-park").click();
+  await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   assert.deepEqual(pageErrors, []);
   await context.close();
 
@@ -689,9 +696,13 @@ try {
   const parkedDialog = await parkTo(parkedPage);
   await parkedPage.reload();
   await parkedPage.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+  // Two more tabs park the same guide and miss the finish.
   const missing = await parkedContext.newPage();
   await parkTo(missing);
   await missing.goto("about:blank");
+  const failing = await parkedContext.newPage();
+  await parkTo(failing);
+  await failing.goto("about:blank");
   await parkedPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
   await parkedDialog.waitFor();
   assert.equal(await parkedDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "back to step 3 after the reload");
@@ -700,16 +711,33 @@ try {
   await parkedDialog.locator("#onboarding-finish-confirm").click();
   await parkedPage.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
   assert.ok(mock.dismissedAt);
+  // Its first read is slow: the stale bar must not show (and invite a click
+  // that reopens a finished guide) while it is under way.
+  mock.slowPlainRead = true;
   await missing.goto(url);
   await missing.locator(".command-palette-trigger").waitFor();
-  await delay(800);
+  await delay(300);
+  assert.ok(mock.plainInFlight > 0, "the first read is still under way");
+  assert.equal(await missing.locator(".onboarding-return-bar").count(), 0, "a stale bar showed before the first read");
+  await delay(1800);
+  mock.slowPlainRead = false;
   assert.equal(await missing.locator(".onboarding-return-bar, dialog.onboarding-dialog[open]").count(), 0, "a guide finished in another tab came back");
+  assert.equal(await missing.evaluate(() => sessionStorage.getItem("aha2.onboarding.parked")), null, "the stale parking stays behind");
+  // A first read that fails shows the bar after all; returning through it
+  // re-reads, finds the guide finished and closes the dialog again.
+  // (Plain reads fail; Return re-detects with ?refresh=1, which goes through.)
+  const failPlainReads = route => route.abort();
+  await failing.route(/\/api\/v1\/onboarding$/, failPlainReads);
+  await failing.goto(url);
+  await failing.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+  await failing.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open && !document.querySelector(".onboarding-return-bar"), null, {timeout: 5000});
+  await failing.unroute(/\/api\/v1\/onboarding$/, failPlainReads);
   await parkedContext.close();
 
   // 17. Narrow phones in English (task-1104 review): with the return bar and
   // the quick tour on the first task, the composer stays above the bottom
   // navigation and takes a tap.
-  for (const [width, height] of [[320, 568], [360, 640]]) {
+  for (const [width, height] of [[320, 568], [360, 640], [667, 375]]) {
     Object.assign(mock, {dismissedAt: null, task: false, firstTask: true, guideMissesFirstTask: false, slowPlainRead: false, noWorkspace: false, language: "en-US"});
     mock.pet = {enabled: true, activated: true, name: "Mochi"};
     const narrow = await browser.newContext({locale: "en-US", viewport: {width, height}});
@@ -743,14 +771,14 @@ try {
     await narrowPage.locator(".onboarding-tour").getByRole("button", {name: "Got it"}).click();
     await narrowPage.locator(".onboarding-tour").waitFor({state: "detached"});
     // Step four words the task status as the task list does, in English too.
-    const [status, label] = width === 320 ? ["preparing", "Preparing"] : ["blocked", "Blocked"];
+    const [status, label] = width === 320 ? ["preparing", "Preparing"] : width === 360 ? ["blocked", "Blocked"] : ["queued", "Queued"];
     firstTask.status = status;
     await narrowPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
     await narrowPage.locator("dialog.onboarding-dialog[open] .onboarding-summary").getByText(`Read the README · ${label}`).waitFor();
     firstTask.status = "waiting_user";
     await narrow.close();
   }
-  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list with a late guide read, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload, finish missed by a parked tab, 320x568/360x640 composer reachable, shared status words)");
+  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list with a late guide read, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload (also of a reopened guide), finish missed by a parked tab with a slow or failed first read, 320x568/360x640/667x375 composer reachable, shared status words)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

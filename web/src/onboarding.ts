@@ -310,16 +310,17 @@ export type OnboardingDestination = "models" | "projects" | "proxy" | "channels"
 // the first Task's detail page.
 type BarPage = "models" | "projects" | "tasks" | "task-first" | "other";
 
-// "Hide for now" survives a reload of this tab: "step:<n>" while the guide is
-// unfinished, with the step to come back to, or "done" when the owner reopened
-// a finished guide. The quick tour stays away once the owner chose "Got it".
+// "Hide for now" survives a reload of this tab: "open:<n>" while the guide is
+// unfinished, "done:<n>" when the owner reopened a finished guide, both with
+// the step to come back to. Older values ("1", "step:<n>", "done") still read.
+// The quick tour stays away once the owner chose "Got it".
 const PARKED_KEY = "aha2.onboarding.parked";
 const TOUR_KEY = "aha2.onboarding.tour-seen";
 
 function savedParking(): {parked: boolean; done: boolean; step: number} {
   const value = readStorage(() => sessionStorage, PARKED_KEY);
-  const step = /^step:([0-3])$/.exec(value);
-  return {parked: value !== "", done: value === "done", step: step ? Number(step[1]) : -1};
+  const match = /^(open|done|step):([0-3])$/.exec(value);
+  return {parked: value !== "", done: value === "done" || match?.[1] === "done", step: match ? Number(match[2]) : -1};
 }
 
 function readStorage(storage: () => Storage, key: string): string {
@@ -359,6 +360,9 @@ export class OnboardingChecklist {
   // Parked after the guide was already finished (reopened from Settings):
   // a finish seen on the next read must not take that bar away.
   private parkedDone = savedParking().done;
+  // The dialog was opened from a bar no read had confirmed yet: if the first
+  // read finds the guide finished elsewhere, it closes again.
+  private returnUnverified = false;
   // Set once the guide is finished here or in another tab: the quick tour
   // and the return bar are for a guide still in progress.
   private dismissed = false;
@@ -430,6 +434,7 @@ export class OnboardingChecklist {
   open(): void {
     this.manual = true;
     const returning = this.parked;
+    this.returnUnverified = returning && !this.parkedDone && !this.view;
     // Back from the first Task's page: the last step is next.
     if (returning && this.barPage === "task-first" && this.stepAllowed(3)) this.step = 3;
     // Show the dialog first: a failing page re-render behind it must not keep
@@ -486,12 +491,13 @@ export class OnboardingChecklist {
       // Finished in a way this tab did not hear about (also before its first
       // read, e.g. a reload after the other tab's message): drop the return
       // bar of a guide parked unfinished.
-      if (view.onboarding_dismissed_at && ((this.view && !this.view.onboarding_dismissed_at) || (this.parked && !this.parkedDone))) {
+      if (view.onboarding_dismissed_at && ((this.view && !this.view.onboarding_dismissed_at) || (this.parked && !this.parkedDone) || this.returnUnverified)) {
         this.dismissed = true;
+        if (this.returnUnverified) this.manual = this.confirming = false;
         if (!this.manual) this.setParked(false);
       }
       this.view = view;
-      this.loadFailed = false;
+      this.loadFailed = this.returnUnverified = false;
       if (view.onboarding_dismissed_at) this.suppressed = true;
       const ready = this.readySources();
       this.sourceKey = (ready.some(item => item.key === this.sourceKey) ? this.sourceKey : "") || view.recommended?.key || ready[0]?.key || "";
@@ -570,7 +576,7 @@ export class OnboardingChecklist {
     const changed = this.parked !== value;
     this.parked = value;
     if (value) this.parkedDone = Boolean(this.dismissed || this.view?.onboarding_dismissed_at);
-    writeStorage(() => sessionStorage, PARKED_KEY, !value ? "" : this.parkedDone ? "done" : `step:${Math.max(0, this.step)}`);
+    writeStorage(() => sessionStorage, PARKED_KEY, value ? `${this.parkedDone ? "done" : "open"}:${Math.max(0, this.step)}` : "");
     if (changed) this.navigation.returnChanged();
   }
 
@@ -639,7 +645,10 @@ export class OnboardingChecklist {
     const kind = page === "models" || page === "task-first" || (step >= 2 && page !== "other") ? page : "parked";
     const hint = {models: t("barModels"), projects: t("barProjects"), tasks: t("barTasks"), "task-first": t(tour ? "barTask" : "barTaskSeen")}[kind as string]
       ?? t("barParked", {n: step + 1, step: t("step" + (step + 1))});
-    const bar = this.parked ? `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="${kind}">
+    // A bar parked in an unfinished guide waits for the first read (or its
+    // failure): another tab may have finished the guide in the meantime.
+    const confirmed = this.parkedDone || this.loadFailed || Boolean(this.view && !this.view.onboarding_dismissed_at);
+    const bar = this.parked && confirmed ? `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="${kind}">
       <p class="onboarding-bar-hint">${escapeHTML(hint)}</p>
       <span class="onboarding-bar-actions">${kind === "projects" ? `<button type="button" data-onboarding-bar="tasks">${t("barGoTasks")}</button>` : ""}<button type="button" class="primary" data-onboarding-return>${t("onboarding.return")}</button></span>
     </div>` : "";
