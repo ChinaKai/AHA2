@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import {setTimeout as delay} from "node:timers/promises";
-import {bubble, codexAccount, launchBrowser, mock, next, now, providerModel, reset, startServer, waitStep} from "./onboarding_walk_server.mjs";
+import {assertSpot, bubble, codexAccount, launchBrowser, mock, next, now, providerModel, reset, startServer, waitStep} from "./onboarding_walk_server.mjs";
 
 // What the task-1106 review asked the setup guide to hold to (M1–M7, S),
 // against the isolated fake server: a wake never switches a pet off or
 // overrides one that is already awake, a failed introduction is retried
 // only on request and a reload shows this wake's, late answers never undo
-// the owner's choice or send them to the wrong step, a save is confirmed
-// before the walk moves on, the mask lets nothing but the area through
-// (mouse or Enter), and a hidden walk leaves the forms alone. Real source
-// choices on the pet settings page reach the wake request as chosen.
+// the owner's choice or send them to the wrong step, an unprobed workspace is
+// not "ready", a save is confirmed before the walk moves on, the mask lets
+// nothing but the area through (mouse or Enter), and a hidden walk leaves
+// the forms alone. Real source choices on the pet settings page reach the
+// wake request as chosen.
 const server = await startServer();
 const {url} = server;
 const browser = await launchBrowser();
@@ -184,6 +185,37 @@ try {
     await context.close();
   }
 
+  // M4. A saved SSH workspace that was never detected is not ready: step 3
+  // says so and offers to check it; the walk leads to its Refresh status
+  // and moves on once the detection's result is read back.
+  reset();
+  Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi"});
+  mock.projects.push({id: "project_r", name: "Remote box", project_type: "git", created_at: now(), updated_at: now()});
+  mock.workspaces.push({id: "workspace_r", project_id: "project_r", name: "Build host", root_path: "/home/owner/repo", transport: "ssh", locality: "remote",
+    health: "unknown", check: "unprobed", created_at: now()});
+  {
+    const {context, page, errors} = await newPage();
+    await page.goto(url);
+    const dialog = page.locator("dialog.onboarding-dialog[open]");
+    const reason = dialog.locator('#onboarding-workspace-empty[data-workspace-check="unprobed"]');
+    await reason.waitFor();
+    assert.match(await reason.innerText(), /Build host/);
+    assert.match(await reason.innerText(), /hasn't been checked/);
+    assert.equal(await dialog.locator("#onboarding-tasks").isDisabled(), true, "an unprobed workspace made the first task possible");
+    assert.equal(await dialog.locator("#onboarding-workspace-ready").count(), 0);
+    await dialog.getByRole("button", {name: "Check the workspace on the Projects page"}).click();
+    await waitStep(page, "Open the project", "M4 enter");
+    await page.locator('.project-row[data-project="project_r"]').click();
+    await waitStep(page, "Check this workspace", "M4 detect");
+    await assertSpot(page, '[data-detect="workspace_r"]', "M4 detect");
+    await page.locator('[data-detect="workspace_r"]').click();
+    await page.locator(".ob-spot").waitFor({state: "detached", timeout: 8000});
+    assert.equal(mock.detections, 1);
+    await page.locator(".onboarding-return-bar").getByText(/Remote box/).waitFor();
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
   // M5. The read after "Create project" is slow: the walk waits on the save
   // (whole page dimmed, "New project" out of reach) instead of offering it
   // again, then goes on to the new project.
@@ -331,7 +363,7 @@ try {
     await context.close();
   }
 
-  console.log("Onboarding walk guards passed (old tab wake keeps the awake pet and saves nothing, reload restores this wake's introduction, failed introduction retried once on request, late status read keeps the owner's model, return after wake opens step 3 and stays, slow read after Create project holds the walk, per-field holes and no Enter submit before the create step, hidden walk leaves the task form alone, managed Codex account and SSH-only agy reach the wake request)");
+  console.log("Onboarding walk guards passed (old tab wake keeps the awake pet and saves nothing, reload restores this wake's introduction, failed introduction retried once on request, late status read keeps the owner's model, return after wake opens step 3 and stays, unprobed SSH workspace checked through Refresh status, slow read after Create project holds the walk, per-field holes and no Enter submit before the create step, hidden walk leaves the task form alone, managed Codex account and SSH-only agy reach the wake request)");
 } finally {
   await browser.close();
   await server.close();

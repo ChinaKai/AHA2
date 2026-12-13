@@ -135,3 +135,66 @@ func TestOnboardingPetReportsItsFirstIntroduction(t *testing.T) {
 		t.Fatalf("failed introduction: %+v", failed)
 	}
 }
+
+// A WSL/SSH workspace counts for the first task only once its own detection
+// reached the host and found the CLI ready. Saved but never detected (health
+// unknown, no probe) is "unprobed", and a detection that failed or found no
+// ready CLI is "failed": the guide sends the owner to detect or fix it
+// instead of treating it as usable (task-1106 review M4).
+func TestOnboardingRemoteWorkspaceNeedsItsProbe(t *testing.T) {
+	service, db := newOnboardingTestService(t)
+	ctx := context.Background()
+	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
+	model := addOnboardingProviderModel(t, db, "codex")
+	now := time.Now().UTC()
+	project := domain.Project{ID: "project-remote", Name: "Remote", ProjectType: "git", KnowledgePolicy: "inherit", CreatedAt: now, UpdatedAt: now}
+	if err := db.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	remote := func(id, health string, capabilities map[string]any) domain.Workspace {
+		workspace := domain.Workspace{ID: id, ProjectID: project.ID, Name: id, RootPath: "/home/owner/" + id,
+			Locality: "remote", Transport: "ssh", SSHHost: "example.invalid", SSHUser: "owner", SSHPort: 22,
+			Health: health, Capabilities: capabilities, CreatedAt: now, UpdatedAt: now}
+		if err := db.CreateWorkspace(ctx, workspace); err != nil {
+			t.Fatal(err)
+		}
+		return workspace
+	}
+	// Exactly what POST /api/v1/workspaces stores before any detection.
+	unprobed := remote("ws-unprobed", "unknown", nil)
+	// The last detection failed; the probe it left from before says nothing.
+	failed := remote("ws-failed", "error", map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in"}})
+	missing := remote("ws-no-cli", "ready", map[string]any{"codex": map[string]any{"status": "not_installed"}})
+	// A probe that never ran for codex is not a yes either.
+	silent := remote("ws-silent", "ready", map[string]any{"claude": map[string]any{"status": "ready"}})
+	view, err := service.Onboarding(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, workspace := range []domain.Workspace{unprobed, failed, missing, silent} {
+		if keys := view.WorkspaceSources[workspace.ID]; len(keys) != 0 {
+			t.Fatalf("%s is not confirmed yet but offers %v", workspace.ID, keys)
+		}
+	}
+	want := map[string]string{unprobed.ID: "unprobed", failed.ID: "failed", missing.ID: "failed", silent.ID: "failed"}
+	for id, check := range want {
+		if view.WorkspaceChecks[id] != check {
+			t.Fatalf("checks = %v, want %s=%s", view.WorkspaceChecks, id, check)
+		}
+	}
+	// The owner detects it: the probe now says codex is ready there.
+	unprobed.Health, unprobed.LastDetectedAt = "degraded", now
+	unprobed.Capabilities = map[string]any{"codex": map[string]any{"status": "ready", "auth_status": "logged_in"}}
+	if err := db.UpdateWorkspaceDetection(ctx, unprobed); err != nil {
+		t.Fatal(err)
+	}
+	if view, err = service.Onboarding(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if keys := strings.Join(view.WorkspaceSources[unprobed.ID], ","); !strings.Contains(keys, "provider:"+model.ID) {
+		t.Fatalf("detected workspace sources = %q", keys)
+	}
+	if _, listed := view.WorkspaceChecks[unprobed.ID]; listed {
+		t.Fatalf("a usable workspace still has a check: %v", view.WorkspaceChecks)
+	}
+}

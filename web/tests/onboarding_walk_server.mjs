@@ -61,7 +61,9 @@ function onboardingView() {
     projects: mock.projects.map(project => ({id: project.id, name: project.name, project_type: project.project_type, created_at: project.created_at,
       workspace_count: mock.workspaces.filter(item => item.project_id === project.id).length})).reverse(),
     workspaces: mock.workspaces,
-    workspace_sources: Object.fromEntries(mock.workspaces.map(item => [item.id, [source.key]])),
+    // A workspace marked check (never detected, or a failed detection) runs nothing yet.
+    workspace_sources: Object.fromEntries(mock.workspaces.map(item => [item.id, item.check ? [] : [source.key]])),
+    workspace_checks: Object.fromEntries(mock.workspaces.filter(item => item.check).map(item => [item.id, item.check])),
     workspace_git: {}, starter_git: false,
     // The pet's own task never counts as the first task.
     first_task_id: first?.id, first_task_title: first?.title, first_task_status: first?.status, first_task_workspace_id: first?.workspace_id,
@@ -165,6 +167,17 @@ const server = createServer(async (request, response) => {
       transport: "native", locality: payload.locality || "local", health: "ready", capabilities: {codex: {status: "ready", version: "codex-cli 1.2.3"}}, created_at: now(), updated_at: now()};
     mock.workspaces.push(workspace);
     return json({workspace}, 201);
+  }
+  const detect = pathname.match(/^\/api\/v1\/workspaces\/([^/]+)\/detect$/);
+  if (detect && method === "POST") {
+    // A detection that reaches the host and finds codex ready.
+    const workspace = mock.workspaces.find(item => item.id === detect[1]);
+    if (!workspace) return json({ok: false, error: "not_found"}, 404);
+    await delay(mock.detectDelay || 0);
+    mock.detections = (mock.detections || 0) + 1;
+    delete workspace.check;
+    Object.assign(workspace, {health: "ready", capabilities: {codex: {status: "ready", version: "codex-cli 1.2.3"}}});
+    return json({workspace});
   }
   if (pathname === "/api/v1/workspaces") {
     const project = url.searchParams.get("project_id");

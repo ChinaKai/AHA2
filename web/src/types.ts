@@ -504,6 +504,8 @@ export interface OnboardingView {
   recommended_pet?: OnboardingSource;
   host_os?: string;
   workspace_sources?: Record<string, string[]>;
+  /** WSL/SSH workspaces not confirmed usable yet: "unprobed" or "failed". */
+  workspace_checks?: Record<string, "unprobed" | "failed">;
   workspace_git?: Record<string, boolean>;
   starter_git?: boolean;
   proxy?: {mode: string; enabled: boolean; address?: string};

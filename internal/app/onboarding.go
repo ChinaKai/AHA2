@@ -171,6 +171,11 @@ type OnboardingView struct {
 	WorkspaceSources map[string][]string `json:"workspace_sources"`
 	// WorkspaceGit marks workspaces that are Git checkouts (agy needs one).
 	WorkspaceGit map[string]bool `json:"workspace_git"`
+	// WorkspaceChecks names, for a WSL/SSH workspace no source can run in
+	// yet, what is missing: "unprobed" (never detected, so nothing is known
+	// about its CLIs) or "failed" (the last detection failed, or found no
+	// ready CLI). The guide sends the owner to detect or fix it.
+	WorkspaceChecks map[string]string `json:"workspace_checks,omitempty"`
 	// StarterGit reports whether a new starter folder becomes a Git
 	// repository (git is installed on the AHA host).
 	StarterGit      bool   `json:"starter_git"`
@@ -348,7 +353,7 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 	if err != nil {
 		return OnboardingView{}, err
 	}
-	view.WorkspaceSources, view.WorkspaceGit = s.onboardingWorkspaceSources(ctx, view.Workspaces, sources, installed)
+	view.WorkspaceSources, view.WorkspaceGit, view.WorkspaceChecks = s.onboardingWorkspaceSources(ctx, view.Workspaces, sources, installed)
 	_, gitErr := s.onboardingLookPathBinary("git")
 	view.StarterGit = gitErr == nil
 	view.Proxy = s.onboardingProxy(ctx)
@@ -853,10 +858,13 @@ func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace,
 // onboardingWorkspaceSources decides per workspace which sources can run
 // there. A local folder uses the live CLI lookup and the host login; a WSL or
 // SSH workspace runs the CLI on its own host, so its saved probe decides both
-// the CLI and a host-login source.
-func (s *Service) onboardingWorkspaceSources(ctx context.Context, workspaces []domain.Workspace, sources []OnboardingSource, installed map[string]bool) (map[string][]string, map[string]bool) {
+// the CLI and a host-login source. Only a probe that ran and found the CLI
+// ready counts: a workspace never detected (health unknown, no probe) is
+// not usable yet, and checks says what to do about it.
+func (s *Service) onboardingWorkspaceSources(ctx context.Context, workspaces []domain.Workspace, sources []OnboardingSource, installed map[string]bool) (map[string][]string, map[string]bool, map[string]string) {
 	usable := make(map[string][]string, len(workspaces))
 	git := make(map[string]bool, len(workspaces))
+	checks := map[string]string{}
 	for _, workspace := range workspaces {
 		local := onboardingLocalWorkspace(workspace)
 		if local {
@@ -870,7 +878,7 @@ func (s *Service) onboardingWorkspaceSources(ctx context.Context, workspaces []d
 			if local {
 				cli, configured = installed[source.Backend], source.configured
 			} else {
-				cli = workspacepkg.CheckBackendProbe(workspace, source.Backend) == nil
+				cli = onboardingRemoteProbeReady(workspace, source.Backend)
 				configured = source.configured
 				if source.Kind == "workspace_login" {
 					configured = onboardingWorkspaceLogin(workspace, source.Backend) == claudeAuthLoggedIn
@@ -881,8 +889,31 @@ func (s *Service) onboardingWorkspaceSources(ctx context.Context, workspaces []d
 			}
 		}
 		usable[workspace.ID] = keys
+		if !local && len(keys) == 0 {
+			checks[workspace.ID] = "failed"
+			if workspace.Health == "" || workspace.Health == "unknown" {
+				checks[workspace.ID] = "unprobed"
+			}
+		}
 	}
-	return usable, git
+	return usable, git, checks
+}
+
+// onboardingRemoteDetected reports whether a WSL/SSH workspace's detection
+// ran and reached the host: "degraded" still has per-CLI probes.
+func onboardingRemoteDetected(workspace domain.Workspace) bool {
+	return workspace.Health == "ready" || workspace.Health == "degraded"
+}
+
+// onboardingRemoteProbeReady is a WSL/SSH workspace's own confirmation that
+// a backend CLI is there: a detection that reached the host and a probe for
+// that CLI that came back ready. A missing probe is not a yes.
+func onboardingRemoteProbeReady(workspace domain.Workspace, backend string) bool {
+	if !onboardingRemoteDetected(workspace) {
+		return false
+	}
+	probe, _ := workspace.Capabilities[backend].(map[string]any)
+	return probe["status"] == "ready"
 }
 
 func onboardingLocalWorkspace(workspace domain.Workspace) bool {

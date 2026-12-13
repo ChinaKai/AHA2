@@ -97,6 +97,10 @@ const copy: Record<string, Record<string, string>> = {
     "needUsable": "现有工作区还不能运行已就绪的模型来源（例如远程主机没装对应 CLI）。到项目页检查，或另加一个工作区。",
     "goNewProject": "前往项目页，新建项目",
     "goAddWorkspace": "前往项目页，添加工作区",
+    "needCheck": "工作区「{workspace}」还没有检测确认能用：{why}。到项目页点它的「刷新状态」检测；检测不通过时按提示修好再检测，或另加一个工作区。",
+    "checkUnprobed": "保存后还没有检测过，不知道那台机器上有没有 CLI",
+    "checkFailed": "上次检测没有通过，或没找到可用的 CLI",
+    "goCheckWorkspace": "前往项目页，检测工作区",
     "taskDisabledReason": "要先有项目和可用的工作区，才能创建首个任务。",
     "readyLine": "已就绪：项目「{project}」· 工作区「{workspace}」",
     "goTasks": "前往任务页创建首个任务",
@@ -201,6 +205,8 @@ const copy: Record<string, Record<string, string>> = {
     "spTaskCreate": "检查无误后点「创建任务」立即开始，或「创建，稍后启动」。失败时表单里会提示，改好再点。",
     "spTaskNotReady": "还没有可用的项目和工作区。先回首装引导准备好再来。",
     "spTaskMissing": "回到任务列表页继续这一步。",
+    "spWsDetectTitle": "检测这个工作区",
+    "spWsDetect": "点「刷新状态」检测目录和那台机器上的 CLI。检测通过就能用来创建首个任务；不通过时页面会提示原因，按提示修好再检测。",
     "spSavingTitle": "正在确认刚才的保存",
     "spSaving": "正在向服务器核对刚保存的结果，确认后自动进入下一步。",
     "exampleTitle": "认识这个工作区",
@@ -308,6 +314,10 @@ const copy: Record<string, Record<string, string>> = {
     "needUsable": "Your workspaces can't run any ready model source yet (for example, the remote host lacks the CLI). Check them on the Projects page or add another workspace.",
     "goNewProject": "Create a project on the Projects page",
     "goAddWorkspace": "Add a workspace on the Projects page",
+    "needCheck": "Workspace “{workspace}” isn't confirmed usable yet: {why}. On the Projects page, choose its Refresh status to check it; if the check fails, fix what it says and check again, or add another workspace.",
+    "checkUnprobed": "it hasn't been checked since it was saved, so nothing is known about its CLIs",
+    "checkFailed": "the last check failed or found no usable CLI",
+    "goCheckWorkspace": "Check the workspace on the Projects page",
     "taskDisabledReason": "You need a project and a usable workspace before creating the first task.",
     "readyLine": "Ready: project “{project}” · workspace “{workspace}”",
     "goTasks": "Create the first task on the Tasks page",
@@ -412,6 +422,8 @@ const copy: Record<string, Record<string, string>> = {
     "spTaskCreate": "When it looks right, choose Create Task to start now, or Create, start later. If it fails, the form says why; fix it and try again.",
     "spTaskNotReady": "There's no usable project and workspace yet. Return to setup to prepare them first.",
     "spTaskMissing": "Go back to the task list to continue this step.",
+    "spWsDetectTitle": "Check this workspace",
+    "spWsDetect": "Choose Refresh status to check the folder and the CLIs on that machine. Once it passes, it can run your first task; if not, the page says why. Fix it and check again.",
     "spSavingTitle": "Checking what you saved",
     "spSaving": "Checking the save with the server; the next step follows once it is confirmed.",
     "exampleTitle": "Get to know this workspace",
@@ -668,6 +680,9 @@ export class OnboardingChecklist {
   // Back from the pet walk with the wake not yet in a read: the read that
   // shows it moves the guide on to the first task.
   private petReturn = false;
+  // A workspace detection the owner started during the project walk: once
+  // its button is usable again the guide reads what it found.
+  private detecting = "";
 
   constructor(private navigation: OnboardingNavigation) {
     if (this.channel) this.channel.onmessage = ({data}) => {
@@ -688,6 +703,8 @@ export class OnboardingChecklist {
     };
     // The bar lives in the page shell, outside the dialog.
     document.addEventListener("click", event => {
+      const detect = (event.target as Element | null)?.closest?.<HTMLButtonElement>("[data-detect]");
+      if (detect && this.flow?.flow === "project") this.detecting = detect.dataset.detect || "";
       const button = (event.target as Element | null)?.closest?.<HTMLElement>("[data-onboarding-bar]");
       if (!button) return;
       const action = button.dataset.onboardingBar;
@@ -982,6 +999,17 @@ export class OnboardingChecklist {
     return [...this.usableWorkspaces()].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
   }
 
+  // A WSL/SSH workspace the owner set up that no source runs in yet only
+  // because it was never detected or its detection failed: the guide sends
+  // them to detect or fix that one rather than to add another.
+  private workspaceToCheck(): (OnboardingView["workspaces"][number] & {check: "unprobed" | "failed"}) | undefined {
+    if (this.usableWorkspaces().length) return undefined;
+    const checks = this.view?.workspace_checks || {};
+    const found = [...(this.view?.workspaces || [])].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))
+      .find(item => checks[item.id]);
+    return found ? {...found, check: checks[found.id]!} : undefined;
+  }
+
   private projectName(id: string): string {
     return this.view?.projects?.find(item => item.id === id)?.name || id;
   }
@@ -1093,6 +1121,18 @@ export class OnboardingChecklist {
     const flow = this.flow;
     if (!flow) return;
     this.trackDialogs();
+    if (this.detecting && !query<HTMLButtonElement>(`[data-detect="${CSS.escape(this.detecting)}"]`)?.disabled) {
+      // Finished (the page re-rendered it enabled, or left it): read again,
+      // holding the step meanwhile like a closed save dialog.
+      this.detecting = "";
+      this.saving = "detect";
+      const settle = () => {
+        if (this.saving !== "detect") return;
+        this.saving = "";
+        this.scheduleSync();
+      };
+      void this.refresh(false, true).then(settle, settle);
+    }
     const guideOpen = Boolean(this.dialog?.open);
     const step = !this.parked || flow.paused || guideOpen || this.dismissed && !this.parkedDone ? null : this.flowStep(flow);
     if (!step) {
@@ -1287,6 +1327,21 @@ export class OnboardingChecklist {
   }
 
   private projectStep(flow: FlowState): SpotStep | null {
+    const check = this.workspaceToCheck();
+    if (check) {
+      // A workspace is there but unconfirmed: into its project, then its
+      // Refresh status. The read after the detection decides.
+      const detail = Boolean(query(`[data-detect="${CSS.escape(check.id)}"]`));
+      const missing = t("spProjMissing");
+      return this.pick(flow, [
+        {id: "proj-enter", title: "spProjEnterTitle", body: t("spProjEnter", {project: this.projectName(check.project_id)}), variant: check.project_id, missing,
+          targets: () => all(`.project-row[data-project="${CSS.escape(check.project_id)}"]`), done: () => detail},
+        {id: "ws-detect", title: "spWsDetectTitle", variant: `${check.id}:${check.check}`, missing,
+          // Refresh status, and Edit to fix what a failed check reported.
+          targets: () => all(`[data-detect="${CSS.escape(check.id)}"]`, `[data-edit-workspace="${CSS.escape(check.id)}"]`),
+          done: () => this.flowDone("project")},
+      ]);
+    }
     const projects = this.view?.projects || [];
     const pending = projects.find(item => item.workspace_count === 0) || projects[0];
     const projectDialog = Boolean(query("#project-dialog[open]"));
@@ -1905,9 +1960,11 @@ export class OnboardingChecklist {
         <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-tasks" data-onboarding-go="tasks" data-onboarding-flow="task" ${disabled}>${t("goTasks")}</button></div>`;
     } else {
       const pending = projects.find(item => item.workspace_count === 0) || projects[0];
-      const reason = !projects.length ? t("needProject") : view.workspaces?.length ? t("needUsable") : t("needWorkspace", {project: pending?.name || ""});
-      body = `<p class="field-help" id="onboarding-workspace-empty">${escapeHTML(reason)}</p>
-        <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-projects" data-onboarding-go="projects" data-onboarding-flow="project" ${disabled}>${t(projects.length ? "goAddWorkspace" : "goNewProject")}</button>
+      const check = this.workspaceToCheck();
+      const reason = check ? t("needCheck", {workspace: check.name || check.root_path, why: t(check.check === "unprobed" ? "checkUnprobed" : "checkFailed")})
+        : !projects.length ? t("needProject") : view.workspaces?.length ? t("needUsable") : t("needWorkspace", {project: pending?.name || ""});
+      body = `<p class="field-help" id="onboarding-workspace-empty"${check ? ` data-workspace-check="${escapeHTML(check.check)}"` : ""}>${escapeHTML(reason)}</p>
+        <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-projects" data-onboarding-go="projects" data-onboarding-flow="project" ${disabled}>${t(check ? "goCheckWorkspace" : projects.length ? "goAddWorkspace" : "goNewProject")}</button>
           <button type="button" id="onboarding-tasks" disabled aria-describedby="onboarding-tasks-reason">${t("goTasks")}</button></div>
         <p class="field-help" id="onboarding-tasks-reason">${t("taskDisabledReason")}</p>`;
     }
