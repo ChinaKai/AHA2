@@ -44,8 +44,16 @@ const members = {
 const contacts = {a1: [{identity_link_id: "alice", display_name: "Alice A1", collaboration_role: "APP", is_bot: false}], a2: [], b1: []};
 const topics = {a1: [{thread_id: "omt_a1_topic", sender_name: "Alice A1", summary: "A1 话题", last_activity_at: NOW, inbound_count: 1, outbound_count: 1}], a2: [], b1: []};
 window.__requests = [];
+// A rebind elsewhere gives the group a new route ID.
+window.__routeRev = {};
+window.__setMembers = (id, list) => { members[id] = list; };
+// Held requests wait until the test releases them, to model slow responses.
+window.__holds = {};
+window.__held = key => typeof window.__holds[key] === "function";
+window.__release = key => { const resume = window.__holds[key]; delete window.__holds[key]; if (typeof resume === "function") resume(); };
+const routeID = id => "route-" + id + (window.__routeRev[id] ? "-" + window.__routeRev[id] : "");
 const routesFor = taskID => order.filter(id => owner[id] === taskID).map(id => ({
-  id: "route-" + id, conversation_id: id, instance_id: conversations[id].instance_id, target_task_id: taskID, state: "active", revision: 1,
+  id: routeID(id), conversation_id: id, instance_id: conversations[id].instance_id, target_task_id: taskID, state: "active", revision: 1,
   instance_name: conversations[id].instance_name, provider_key: "feishu", endpoint_kind: conversations[id].endpoint_kind,
   display_name: conversations[id].display_name, status: "active", contact_count: (contacts[id] || []).length, topic_count: (topics[id] || []).length,
 }));
@@ -79,6 +87,8 @@ window.fetch = async (input, init = {}) => {
   const method = (init.method || "GET").toUpperCase();
   const parts = path.split("/");
   if (path.includes("/channel")) window.__requests.push({method, path, query: url.search, body: init.body ? JSON.parse(init.body) : null});
+  const holdKey = method === "PUT" ? "PUT" : method === "GET" && path.endsWith("/channel-routes") ? "GET:" + (url.searchParams.get("conversation_id") || "") : "";
+  if (holdKey && window.__holds[holdKey] === true) await new Promise(resume => { window.__holds[holdKey] = resume; });
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: LANG}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
@@ -100,7 +110,7 @@ window.fetch = async (input, init = {}) => {
     return json({route: routesFor(parts[4]).find(route => route.conversation_id === id), previous_task_id: occupant});
   }
   if (path.includes("/channel-routes/") && method === "DELETE") {
-    delete owner[parts[6].replace(/^route-/, "")];
+    delete owner[parts[6].replace(/^route-/, "").replace(/-\d+$/, "")];
     return json({ok: true});
   }
   if (path.endsWith("/channel-contacts") && method === "PUT") {
@@ -213,6 +223,115 @@ try {
     assert.equal(put.body.conversation_id, "b1");
     assert.deepEqual(put.body.contacts.map(contact => contact.identity_link_id), ["bob"]);
     await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "b1");
+    await page.waitForFunction(() => document.querySelector("#task-channel-member-count")?.textContent.includes("已选 1"));
+
+    // Unsaved contact edits survive a live refresh of the same group.
+    const reloaded = async () => {
+      const before = await page.evaluate(() => window.__requests.filter(item => item.method === "GET").length);
+      return () => page.waitForFunction(count => window.__requests.filter(item => item.method === "GET").length > count && document.querySelector("#task-channel-contacts-form"), before);
+    };
+    const checkedMembers = () => page.locator('#task-channel-contacts-form input[name="contact_id"]:checked').evaluateAll(nodes => nodes.map(node => node.value));
+    await page.check('#task-channel-contacts-form input[value="cara"]');
+    await page.fill('#task-channel-contacts-form input[name="role_cara"]', "云端");
+    // A focused text field defers redraws; leave it so the refresh really redraws.
+    await page.locator('#task-channel-contacts-form input[name="role_cara"]').blur();
+    await page.waitForSelector("[data-draft-pending]");
+    let waitReload = await reloaded();
+    await page.evaluate(() => window.__emit("channel_routes_changed"));
+    await waitReload();
+    await page.waitForSelector("[data-draft-pending]");
+    assert.deepEqual(await checkedMembers(), ["bob", "cara"], `${label}: draft lost on refresh`);
+    assert.equal(await page.locator('#task-channel-contacts-form input[name="role_cara"]').inputValue(), "云端");
+    assert.match(await page.locator("#task-channel-member-count").innerText(), /已选 2/);
+
+    // A drafted member who left the group is named, and is not saved.
+    await page.evaluate(() => window.__setMembers("b1", [{identity_link_id: "bob", display_name: "Bob B1", is_bot: false, source: "provider"}]));
+    waitReload = await reloaded();
+    await page.evaluate(() => window.__emit("channel_routes_changed"));
+    await waitReload();
+    await page.waitForSelector("[data-draft-missing]");
+    assert.match(await page.locator("[data-draft-missing]").innerText(), /这些已勾选的成员已不在群成员列表中，保存时不会包含：Cara B1/);
+    await page.evaluate(() => window.__setMembers("b1", [{identity_link_id: "bob", display_name: "Bob B1", is_bot: false, source: "provider"}, {identity_link_id: "cara", display_name: "Cara B1", is_bot: false, source: "provider"}]));
+    waitReload = await reloaded();
+    await page.evaluate(() => window.__emit("channel_routes_changed"));
+    await waitReload();
+    await page.waitForFunction(() => !document.querySelector("[data-draft-missing]"));
+    assert.deepEqual(await checkedMembers(), ["bob", "cara"]);
+
+    // Another group never shows b1's draft; coming back to b1 does.
+    await page.click('[data-task-channel-select="a1"]');
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "a1");
+    assert.equal(await page.locator("[data-draft-pending]").count(), 0);
+    assert.deepEqual(await checkedMembers(), ["alice"]);
+    assert.equal(await page.locator('#task-channel-contacts-form input[name="role_alice"]').inputValue(), "APP");
+    await page.click('[data-task-channel-select="b1"]');
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "b1");
+    await page.waitForSelector("[data-draft-pending]");
+    assert.deepEqual(await checkedMembers(), ["bob", "cara"]);
+
+    // A slow save sends what was on screen; edits made meanwhile stay as a draft.
+    await requests(page);
+    await page.evaluate(() => { window.__holds.PUT = true; });
+    await page.click('#task-channel-contacts-form button[type="submit"]');
+    await page.waitForFunction(() => window.__held("PUT"));
+    await page.uncheck('#task-channel-contacts-form input[value="bob"]');
+    await page.evaluate(() => window.__release("PUT"));
+    await page.waitForFunction(() => document.querySelector(".message")?.textContent.includes("联调人及身份已保存") || document.body.innerText.includes("联调人及身份已保存"));
+    const slowPut = (await requests(page)).find(item => item.method === "PUT");
+    assert.equal(slowPut.body.conversation_id, "b1");
+    assert.deepEqual(slowPut.body.contacts, [{identity_link_id: "bob", collaboration_role: ""}, {identity_link_id: "cara", collaboration_role: "云端"}]);
+    await page.waitForSelector("[data-draft-pending]");
+    assert.deepEqual(await checkedMembers(), ["cara"], `${label}: edit made during the save was lost`);
+    // Discarding returns to what the server holds.
+    await page.click("#task-channel-discard-draft");
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form") && !document.querySelector("[data-draft-pending]"));
+    assert.deepEqual(await checkedMembers(), ["bob", "cara"]);
+
+    // A rebind made elsewhere (new route) discards the draft with a notice.
+    await page.uncheck('#task-channel-contacts-form input[value="cara"]');
+    await page.waitForSelector("[data-draft-pending]");
+    waitReload = await reloaded();
+    await page.evaluate(() => { window.__routeRev.b1 = 2; window.__emit("channel_routes_changed"); });
+    await waitReload();
+    await page.waitForSelector("[data-draft-discarded]");
+    assert.match(await page.locator("[data-draft-discarded]").innerText(), /绑定已变化，未保存的联调人修改已丢弃：飞书 B · 产品群/);
+    assert.equal(await page.locator("[data-draft-pending]").count(), 0);
+    assert.deepEqual(await checkedMembers(), ["bob", "cara"]);
+    const noteOverflow = await page.locator(".task-channel-tool").evaluate(node => node.scrollWidth - node.clientWidth);
+    assert.ok(noteOverflow <= 1, `${label}: draft notice overflows by ${noteOverflow}px`);
+    await page.screenshot({path: resolve(output, `task-channel-draft-discarded-${label}.png`)});
+    waitReload = await reloaded();
+    await page.evaluate(() => { delete window.__routeRev.b1; window.__emit("channel_routes_changed"); });
+    await waitReload();
+
+    // A takeover by another Task drops the draft too; giving the group back
+    // starts from the server's contacts.
+    await page.uncheck('#task-channel-contacts-form input[value="bob"]');
+    await page.waitForSelector("[data-draft-pending]");
+    waitReload = await reloaded();
+    await page.evaluate(() => { window.__setOwner("b1", "t-b"); window.__emit("channel_routes_changed"); });
+    await waitReload();
+    await page.waitForFunction(() => document.querySelectorAll(".task-channel-route-item").length === 1);
+    assert.match(await page.locator("[data-draft-discarded]").innerText(), /飞书 B · 产品群/);
+    await page.evaluate(() => { window.__setOwner("b1", "t-a"); window.__emit("channel_routes_changed"); });
+    await page.waitForFunction(() => document.querySelectorAll(".task-channel-route-item").length === 2);
+    await page.click('[data-task-channel-select="b1"]');
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "b1");
+    assert.equal(await page.locator("[data-draft-pending]").count(), 0);
+    assert.deepEqual(await checkedMembers(), ["bob", "cara"]);
+
+    // A slow live refresh for b1 cannot replace a group picked meanwhile.
+    await page.evaluate(() => { window.__holds["GET:b1"] = true; window.__emit("channel_routes_changed"); });
+    await page.waitForFunction(() => window.__held("GET:b1"));
+    await page.click('[data-task-channel-select="a1"]');
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "a1");
+    await page.evaluate(() => window.__release("GET:b1"));
+    await page.waitForTimeout(300);
+    assert.equal(await formGroup(page), "a1", `${label}: stale group answer replaced the selection`);
+    assert.equal(await selected(page), "a1");
+    await page.click('[data-task-channel-select="b1"]');
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "b1");
+    await requests(page);
 
     // Add a2, which Task B holds: one confirmation names the takeover and the shared context.
     dialogs.length = 0;
@@ -244,6 +363,9 @@ try {
     assert.deepEqual(await routeItems(page), ["研发群"]);
 
     // Switching Tasks keeps nothing from Task A's panel.
+    // An unsaved edit on Task A is not carried to Task B.
+    await page.uncheck('#task-channel-contacts-form input[value="alice"]');
+    await page.waitForSelector("[data-draft-pending]");
     await backToList(page);
     await openTask(page, "t-b");
     await page.locator('[data-task-tool="channel"]').click().catch(() => undefined);
@@ -259,6 +381,13 @@ try {
 
     // Restore Task A for the next viewport.
     await page.evaluate(() => { window.__setOwner("b1", "t-a"); window.__setOwner("a2", "t-b"); window.__setOwner("a1", "t-a"); });
+    // Task A's draft does not come back after visiting Task B.
+    await backToList(page);
+    await openTask(page, "t-a");
+    await page.locator('[data-task-tool="channel"]').click().catch(() => undefined);
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "a1");
+    assert.equal(await page.locator("[data-draft-pending]").count(), 0, `${label}: Task A draft survived a Task switch`);
+    assert.deepEqual(await checkedMembers(), ["alice"]);
     assert.deepEqual(errors, []);
     await page.close();
     console.log(`multi-group channel panel passed at ${label}px`);
@@ -275,6 +404,16 @@ try {
   assert.match(await page.locator(".task-channel-shared-note").innerText(), /These groups share one Task's working context/);
   assert.match(await page.locator(".task-channel-route-item").first().innerText(), /飞书 A · Group chat · Connected · Topic 1 · Contacts 1/);
   assert.match(await page.locator('label:has(select[name="conversation_id"])').innerText(), /Add channel/);
+  // Draft notices in English.
+  await page.fill('#task-channel-contacts-form input[name="role_alice"]', "Firmware");
+  await page.locator('#task-channel-contacts-form input[name="role_alice"]').blur();
+  await page.waitForFunction(() => document.querySelector("[data-draft-pending]")?.textContent.includes("Unsaved contact changes"));
+  assert.match(await page.locator("#task-channel-discard-draft").innerText(), /Discard changes/);
+  await page.evaluate(() => { window.__setMembers("a1", []); window.__emit("channel_routes_changed"); });
+  await page.waitForFunction(() => document.querySelector("[data-draft-missing]")?.textContent.includes("These selected members are no longer in the group and will not be saved"));
+  assert.match(await page.locator("[data-draft-missing]").innerText(), /Alice A1/);
+  await page.evaluate(() => { window.__setOwner("a1", "t-b"); window.__emit("channel_routes_changed"); });
+  await page.waitForFunction(() => document.querySelector("[data-draft-discarded]")?.textContent.includes("The binding changed; unsaved contact changes were discarded"));
   await page.close();
   console.log("multi-group channel panel passed in English");
 } finally {

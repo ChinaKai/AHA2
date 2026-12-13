@@ -103,3 +103,54 @@ test("conversation cards name the instance, group and topic of the source or tar
   assert.equal(tasks.channelTargetLabel({instance_name: "飞书 B", chat_display_name: "研发群"}, ""), "飞书 B · 研发群");
   assert.equal(tasks.channelTargetLabel({}, "外部渠道"), "外部渠道");
 });
+
+test("an unsaved contact draft is redrawn only for its own Task, group and route", () => {
+  const members = [
+    {identity_link_id: "bob", display_name: "Bob", is_bot: false, source: "provider"},
+    {identity_link_id: "cara", display_name: "Cara", is_bot: false, source: "provider"},
+  ];
+  const withContacts = (selected, extra = {}) => ({...fixture(selected), members, contacts: [{identity_link_id: "bob", display_name: "Bob", collaboration_role: "APP", is_bot: false}], ...extra});
+  const checked = html => [...html.matchAll(/name="contact_id" value="([^"]+)"[^>]*\schecked/g)].map(match => match[1]);
+  panel.storeContactDraft("task-1", "b1", "route-b1", "飞书 B · 产品群", new Map([["cara", ["云端", "Cara"]]]));
+
+  let html = panel.renderTaskChannelPanel(view(withContacts("b1")));
+  assert.deepEqual(checked(html), ["cara"]);
+  assert.match(html, /name="role_cara" [^>]*value="云端"/);
+  assert.match(html, /data-draft-pending/);
+  assert.match(html, /已选 1 \/ 共 2/);
+  assert.doesNotMatch(html, /data-draft-missing|data-draft-discarded/);
+
+  // Another group of the same Task shows the server's contacts.
+  html = panel.renderTaskChannelPanel(view(withContacts("a1")));
+  assert.deepEqual(checked(html), ["bob"]);
+  assert.doesNotMatch(html, /data-draft-pending/);
+
+  // A drafted member who left the group is named and not drawn as a row.
+  html = panel.renderTaskChannelPanel(view(withContacts("b1", {members: members.slice(0, 1)})));
+  assert.match(html, /data-draft-missing>这些已勾选的成员已不在群成员列表中，保存时不会包含：<span data-i18n-ignore>Cara<\/span>/);
+  assert.deepEqual(checked(html), []);
+
+  // A rebind (new route ID) drops the draft once, with a notice.
+  const rebound = withContacts("b1");
+  rebound.routes = rebound.routes.map(item => item.conversation_id === "b1" ? {...item, id: "route-b1-2"} : item);
+  html = panel.renderTaskChannelPanel(view(rebound));
+  assert.match(html, /data-draft-discarded>绑定已变化，未保存的联调人修改已丢弃：<span data-i18n-ignore>飞书 B · 产品群<\/span>/);
+  assert.deepEqual(checked(html), ["bob"]);
+  assert.doesNotMatch(html, /data-draft-pending/);
+  // The redraw also gets new control keys, so the page cannot restore old edits.
+  assert.match(html, /data-ui-key="contact:route-b1-2:1:cara"/);
+  html = panel.renderTaskChannelPanel(view(rebound));
+  assert.doesNotMatch(html, /data-draft-discarded/);
+
+  // An unbound group's draft is dropped too, even if the group comes back.
+  panel.storeContactDraft("task-1", "b1", "route-b1", "飞书 B · 产品群", new Map([["cara", ["", "Cara"]]]));
+  const unbound = withContacts("a1");
+  unbound.routes = unbound.routes.filter(item => item.conversation_id !== "b1");
+  assert.match(panel.renderTaskChannelPanel(view(unbound)), /data-draft-discarded>[^<]*<span data-i18n-ignore>飞书 B · 产品群/);
+  assert.doesNotMatch(panel.renderTaskChannelPanel(view(withContacts("b1"))), /data-draft-pending/);
+
+  // Another Task never sees this Task's draft, and coming back finds none.
+  panel.storeContactDraft("task-1", "b1", "route-b1", "飞书 B · 产品群", new Map([["cara", ["", "Cara"]]]));
+  assert.doesNotMatch(panel.renderTaskChannelPanel(view(withContacts("b1"), {taskID: "task-2"})), /data-draft-pending|data-draft-discarded/);
+  assert.doesNotMatch(panel.renderTaskChannelPanel(view(withContacts("b1"))), /data-draft-pending|data-draft-discarded/);
+});

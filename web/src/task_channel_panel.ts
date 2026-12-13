@@ -148,21 +148,120 @@ function addFormHTML(view: TaskChannelPanelView, routes: TaskChannelRouteView[])
   </form>`;
 }
 
+// Unsaved contact edits survive re-renders (live refresh, member sync, another
+// panel reload) for the same Task, group and route. A draft is keyed by Task
+// and conversation and pinned to the route it was made under, so switching
+// groups never shows another group's picks, and an unbind, rebind or takeover
+// in the meantime discards it instead of carrying it to the new binding.
+export interface ContactDraft {
+  routeID: string;
+  label: string;
+  // identity_link_id -> [role, display name at the time of the edit]
+  contacts: Map<string, [string, string]>;
+  version: number;
+}
+const contactDrafts = new Map<string, ContactDraft>();
+// Bumped whenever a draft is dropped. The page restores edited controls by key
+// after a redraw; keying the contact controls by route and epoch keeps a
+// discarded, saved or rebound group from getting the old edits back.
+const draftEpochs = new Map<string, number>();
+let contactDraftTaskID = "";
+let discardedDraftLabels: string[] = [];
+
+function draftKey(taskID: string, conversationID: string): string {
+  return `${taskID}\u0000${conversationID}`;
+}
+
+function forgetDraft(key: string): void {
+  contactDrafts.delete(key);
+  draftEpochs.set(key, (draftEpochs.get(key) || 0) + 1);
+}
+
+// Only the open Task's drafts are kept; another Task's edits never come back
+// after the panel moved on.
+function useDraftTask(taskID: string): void {
+  if (contactDraftTaskID === taskID) return;
+  for (const key of contactDrafts.keys()) forgetDraft(key);
+  discardedDraftLabels = [];
+  contactDraftTaskID = taskID;
+}
+
+export function contactDraftFor(taskID: string, route: TaskChannelRouteView): ContactDraft | undefined {
+  useDraftTask(taskID);
+  const key = draftKey(taskID, route.conversation_id);
+  const draft = contactDrafts.get(key);
+  if (draft && draft.routeID !== route.id) {
+    forgetDraft(key);
+    discardedDraftLabels.push(draft.label);
+    return undefined;
+  }
+  return draft;
+}
+
+// Drafts for conversations no longer bound are dropped with a notice, so a
+// later rebind of the same group starts from the server's contacts.
+function pruneDrafts(taskID: string, routes: TaskChannelRouteView[]): void {
+  useDraftTask(taskID);
+  for (const [key, draft] of contactDrafts) {
+    if (!routes.some(route => draftKey(taskID, route.conversation_id) === key && route.id === draft.routeID)) {
+      forgetDraft(key);
+      discardedDraftLabels.push(draft.label);
+    }
+  }
+}
+
+// Records a draft for one group. Exported so the rendering rules can be tested
+// without a DOM form.
+export function storeContactDraft(taskID: string, conversationID: string, routeID: string, label: string, contacts: Map<string, [string, string]>): ContactDraft {
+  useDraftTask(taskID);
+  const key = draftKey(taskID, conversationID);
+  const draft = {routeID, label, contacts, version: (contactDrafts.get(key)?.version || 0) + 1};
+  contactDrafts.set(key, draft);
+  return draft;
+}
+
+function captureDraft(taskID: string, conversationID: string, routeID: string, form: HTMLFormElement): ContactDraft {
+  const contacts = new Map<string, [string, string]>();
+  form.querySelectorAll<HTMLInputElement>('input[name="contact_id"]:checked').forEach(input => {
+    const role = form.querySelector<HTMLInputElement>(`input[name="role_${CSS.escape(input.value)}"]`);
+    contacts.set(input.value, [role?.value.trim() || "", input.dataset.memberName || input.value]);
+  });
+  return storeContactDraft(taskID, conversationID, routeID, form.dataset.routeLabel || "", contacts);
+}
+
+function dropDraft(taskID: string, conversationID: string, version?: number): void {
+  const key = draftKey(taskID, conversationID);
+  const draft = contactDrafts.get(key);
+  // A save that finished after further edits leaves the newer draft alone.
+  if (version === undefined || draft?.version === version) forgetDraft(key);
+}
+
+function draftPendingHTML(): string {
+  return `<p class="task-channel-draft-note" role="status" data-draft-pending><span>${escapeHTML(tr("有未保存的联调人修改"))}</span><button type="button" id="task-channel-discard-draft" class="task-channel-member-action">${escapeHTML(tr("放弃修改"))}</button></p>`;
+}
+
 function groupDetailHTML(view: TaskChannelPanelView, route: TaskChannelRouteView): string {
   const result = view.result!;
-  const selected = new Map(result.contacts.map(contact => [contact.identity_link_id, contact]));
+  const draft = contactDraftFor(view.taskID, route);
+  const selected = new Map<string, {collaboration_role?: string}>(draft
+    ? [...draft.contacts].map(([id, [role]]) => [id, {collaboration_role: role}])
+    : result.contacts.map(contact => [contact.identity_link_id, contact]));
+  const memberIDs = new Set(result.members.map(member => member.identity_link_id));
+  const missing = draft ? [...draft.contacts].filter(([id]) => !memberIDs.has(id)).map(([, [, name]]) => name) : [];
+  const selectedCount = result.members.filter(member => selected.has(member.identity_link_id)).length;
+  const uiScope = `${route.id}:${draftEpochs.get(draftKey(view.taskID, route.conversation_id)) || 0}`;
   const query = view.memberQuery.trim().toLocaleLowerCase();
   const memberRows = result.members.map(member => {
     const contact = selected.get(member.identity_link_id);
     const hidden = !memberMatches(member, query);
     return `<div class="task-channel-member ${member.is_bot ? "bot" : ""} ${member.is_self ? "self" : ""}" data-member-name="${escapeHTML(member.display_name)}" ${hidden ? "hidden" : ""}>
       <label class="task-channel-member-pick">
-        <input type="checkbox" name="contact_id" value="${escapeHTML(member.identity_link_id)}" data-member-name="${escapeHTML(member.display_name)}" data-member-bot="${member.is_bot}" ${member.is_self ? "disabled" : ""} ${contact ? "checked" : ""}>
+        <input type="checkbox" name="contact_id" value="${escapeHTML(member.identity_link_id)}" data-ui-key="${escapeHTML(`contact:${uiScope}:${member.identity_link_id}`)}" data-member-name="${escapeHTML(member.display_name)}" data-member-bot="${member.is_bot}" ${member.is_self ? "disabled" : ""} ${contact ? "checked" : ""}>
         <span class="task-channel-member-text"><strong>${escapeHTML(member.display_name)}</strong><small class="task-channel-member-tag">${memberSourceLabel(member)}</small></span>
       </label>
       <label class="task-channel-member-role">
         <span class="visually-hidden">身份</span>
-        <input name="role_${escapeHTML(member.identity_link_id)}" list="task-channel-role-options" maxlength="40" value="${escapeHTML(contact?.collaboration_role || "")}" placeholder="APP / 云端 / 固件" aria-label="身份" ${contact ? "" : "disabled"}>
+        <input name="role_${escapeHTML(member.identity_link_id)}" data-ui-key="${escapeHTML(`role:${uiScope}:${member.identity_link_id}`)}" list="task-channel-role-options" maxlength="40" value="${escapeHTML(contact?.collaboration_role || "")}" placeholder="APP / 云端 / 固件" aria-label="身份" ${contact ? "" : "disabled"}>
       </label>
     </div>`;
   }).join("");
@@ -171,7 +270,9 @@ function groupDetailHTML(view: TaskChannelPanelView, route: TaskChannelRouteView
     : '<div class="empty-state">暂无成员，点击“同步群成员”读取。</div>';
   return `<div class="task-channel-group-head"><div><strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}</strong><small>${escapeHTML(route.instance_name)} · ${result.members.length} 名已登记成员</small></div></div>
     ${route.provider_key === "feishu" ? topicsHTML(result.topics ?? []) : ""}
-    <form id="task-channel-contacts-form" data-conversation-id="${escapeHTML(route.conversation_id)}">
+    <form id="task-channel-contacts-form" data-conversation-id="${escapeHTML(route.conversation_id)}" data-route-id="${escapeHTML(route.id)}" data-route-label="${escapeHTML(`${route.instance_name} · ${conversationName(route.endpoint_kind, route.display_name)}`)}">
+      ${draft ? draftPendingHTML() : ""}
+      ${missing.length ? `<p class="task-channel-draft-note warning" role="alert" data-draft-missing>${escapeHTML(tr("这些已勾选的成员已不在群成员列表中，保存时不会包含"))}：<span data-i18n-ignore>${escapeHTML(missing.join("、"))}</span></p>` : ""}
       <div class="task-channel-people">
         <section class="task-channel-members-section">
           <header><div><strong>群聊成员</strong><small>勾选加入联调 · Agent 只会看到这里的人</small></div><button type="button" id="refresh-task-channel-members">${icon("refresh")}同步群成员</button></header>
@@ -179,7 +280,7 @@ function groupDetailHTML(view: TaskChannelPanelView, route: TaskChannelRouteView
             <label class="task-channel-member-search"><span class="visually-hidden">按姓名搜索成员</span><input id="task-channel-member-search" type="search" placeholder="按姓名搜索" value="${escapeHTML(view.memberQuery)}" autocomplete="off"></label>
             <button type="button" id="task-channel-select-all" class="task-channel-member-action">全选</button>
             <button type="button" id="task-channel-clear" class="task-channel-member-action">清空</button>
-            <small id="task-channel-member-count" class="task-channel-member-count" aria-live="polite">已选 ${result.contacts.length} / 共 ${result.members.length}</small>
+            <small id="task-channel-member-count" class="task-channel-member-count" aria-live="polite">已选 ${draft ? selectedCount : result.contacts.length} / 共 ${result.members.length}</small>
           </div>
           <div class="task-channel-member-list" data-task-channel-member-list>${memberRows}${memberEmpty}</div>
         </section>
@@ -199,6 +300,12 @@ export function renderTaskChannelPanel(view: TaskChannelPanelView): string {
   }
   const routes = boundRoutes(result);
   const route = selectedRoute(result);
+  pruneDrafts(view.taskID, routes);
+  if (route) contactDraftFor(view.taskID, route);
+  const discarded = discardedDraftLabels.splice(0);
+  const discardedNote = discarded.length
+    ? `<p class="task-channel-draft-note warning" role="status" data-draft-discarded>${escapeHTML(tr("绑定已变化，未保存的联调人修改已丢弃"))}：<span data-i18n-ignore>${escapeHTML(discarded.join("、"))}</span></p>`
+    : "";
   let detail = "";
   if (!route) {
     detail = topicsHTML([], "连接飞书群聊后可查看参与的话题。");
@@ -207,7 +314,7 @@ export function renderTaskChannelPanel(view: TaskChannelPanelView): string {
   } else {
     detail = `<section class="task-channel-private"><span class="channel-route-icon">${icon("channel")}</span><div><strong>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}</strong><small>${escapeHTML(route.instance_name)} · 私聊</small></div></section>`;
   }
-  return `<div class="task-channel-tool">${routeListHTML(routes, route)}${addFormHTML(view, routes)}${detail}${view.approvalsHTML}</div>`;
+  return `<div class="task-channel-tool">${routeListHTML(routes, route)}${addFormHTML(view, routes)}${discardedNote}${detail}${view.approvalsHTML}</div>`;
 }
 
 function syncMemberCounts(form: HTMLFormElement): void {
@@ -291,6 +398,8 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
     if (!routeID || !actions.confirm(`解绑「${label}」？只影响这个渠道，Task 状态和其他渠道不变。`)) return;
     void actions.runWithFeedback(button, "解除中", async () => {
       await api.unbindTaskChannelRoute(taskID, routeID);
+      const unbound = routes.find(route => route.id === routeID);
+      if (unbound) dropDraft(taskID, unbound.conversation_id);
       await actions.reload();
       actions.notify("notice", `已解绑：${label}`);
     });
@@ -339,6 +448,21 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
   // The form names the group it was rendered for, so a save never lands on a
   // group selected after the form was drawn.
   const conversationID = form.dataset.conversationId || "";
+  const routeID = form.dataset.routeId || "";
+  const bindDiscard = () => form.querySelector("#task-channel-discard-draft")?.addEventListener("click", () => {
+    dropDraft(taskID, conversationID);
+    void actions.reload().catch(() => undefined);
+  });
+  const remember = () => {
+    captureDraft(taskID, conversationID, routeID, form);
+    if (form.querySelector("[data-draft-pending]")) return;
+    form.insertAdjacentHTML("afterbegin", draftPendingHTML());
+    bindDiscard();
+  };
+  const editsContacts = (target: EventTarget | null) => target instanceof HTMLInputElement && (target.name === "contact_id" || target.name.startsWith("role_"));
+  form.addEventListener("change", event => { if (editsContacts(event.target)) remember(); });
+  form.addEventListener("input", event => { if (editsContacts(event.target)) remember(); });
+  bindDiscard();
   document.querySelector("#refresh-task-channel-members")?.addEventListener("click", () => {
     void actions.runWithFeedback(document.querySelector<HTMLElement>("#refresh-task-channel-members"), "同步中", async () => {
       const refreshed = await api.refreshTaskChannelMembers(taskID, conversationID);
@@ -357,6 +481,7 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
       input.checked = checked;
     });
     syncContactSelection(form);
+    remember();
   };
   form.querySelector("#task-channel-select-all")?.addEventListener("click", () => pickVisible(true));
   form.querySelector("#task-channel-clear")?.addEventListener("click", () => pickVisible(false));
@@ -368,8 +493,12 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
       const identityID = String(value);
       return {identity_link_id: identityID, collaboration_role: String(values.get(`role_${identityID}`) || "").trim()};
     });
+    // Saving names the group the form was drawn for. A draft edited again while
+    // the save was in flight is newer than what was sent and stays.
+    const saved = captureDraft(taskID, conversationID, routeID, form).version;
     void actions.runWithFeedback(event.submitter as HTMLElement | null, "保存中", async () => {
       await api.updateTaskChannelContacts(taskID, contacts, conversationID);
+      dropDraft(taskID, conversationID, saved);
       await actions.reload();
       actions.notify("notice", "联调人及身份已保存");
     }, message => {
