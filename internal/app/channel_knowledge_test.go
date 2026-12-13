@@ -51,7 +51,7 @@ func newChannelKnowledgeFixtureWithPolicies(t *testing.T, seedPolicies bool) *ch
 	t.Helper()
 	withUnsetEnv(t, knowledgeVaultReadProjectsEnv)
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

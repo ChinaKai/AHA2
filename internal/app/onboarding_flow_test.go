@@ -30,7 +30,7 @@ func (onboardingNamedExecutor) BackendBinary(name string) string {
 func newOnboardingTestService(t *testing.T) (*Service, *store.Store) {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	db, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

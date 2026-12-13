@@ -826,7 +826,7 @@ func newCollaborationRecoveryState(t *testing.T, input collaborationRecoveryInpu
 	t.Helper()
 	ctx := context.Background()
 	databasePath := filepath.Join(t.TempDir(), "aha2.db")
-	database, err := store.Open(ctx, databasePath)
+	database, err := currentSchemaStoreTemplate.Open(ctx, databasePath)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -52,7 +52,7 @@ func newAgyTurnFixture(t *testing.T, executor agyTurnExecutor) agyTurnFixture {
 	ctx := t.Context()
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
-	db, err := store.Open(ctx, filepath.Join(dir, "test.db"))
+	db, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

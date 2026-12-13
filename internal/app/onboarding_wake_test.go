@@ -67,7 +67,7 @@ func newOnboardingWakeService(t *testing.T, executor Executor) (*Service, *store
 	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "aha2.db")
-	db, err := store.Open(ctx, path)
+	db, err := currentSchemaStoreTemplate.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}

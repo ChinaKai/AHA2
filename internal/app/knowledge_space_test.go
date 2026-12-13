@@ -30,7 +30,7 @@ func (v provisioningVault) ProvisionProjectSpace(ctx context.Context, projectID,
 func newSpaceTestService(t *testing.T) (*Service, *store.Store, *knowledgevault.Manager, knowledgevault.Config) {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

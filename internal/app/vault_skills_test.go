@@ -105,7 +105,7 @@ func newVaultSkillsFixtureWithManager(t *testing.T, manager *knowledgevault.Mana
 func newVaultSkillsFixtureForProject(t *testing.T, manager *knowledgevault.Manager, project domain.Project) vaultSkillsFixture {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,7 @@ func newAgentAPIProxyTestServiceWithPath(t *testing.T) (*Service, *store.Store, 
 	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "aha2.db")
-	database, err := store.Open(ctx, path)
+	database, err := currentSchemaStoreTemplate.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}

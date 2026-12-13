@@ -69,7 +69,7 @@ func (executor *streamInputExecutor) Execute(ctx context.Context, request Execut
 func newLiveInboxTask(t *testing.T, backendName string, executor Executor) (*Service, *store.Store, domain.Task) {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
