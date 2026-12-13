@@ -85,7 +85,7 @@ type ActionPreviewInput struct {
 	TargetID  string         `json:"target_id,omitempty"`
 	Intent    map[string]any `json:"intent,omitempty"`
 	// InboundReceiptID names the Owner private-chat message the action answers.
-	// Without it the latest private-chat message of the Turn is used.
+	// It is required when the Turn holds messages from several sources.
 	InboundReceiptID string `json:"inbound_receipt_id,omitempty"`
 }
 
@@ -2682,13 +2682,14 @@ func menuSafeText(value string) string {
 
 // channelAgentContext resolves the channel message a private-chat or group
 // tool acts for, from that message's own source, never from whatever else the
-// Turn received. An explicit receipt must be one delivered to this Turn. The
-// Owner private-chat tools otherwise use the latest private-chat message the
-// Turn received (a Task has at most one private chat, and an Owner instruction
-// that arrived mid-Turn counts); a Turn without one has no private-chat tools,
-// even when a group or the Web shares it. Group tools without a receipt use the
-// Turn's channel context only while all its channel messages come from one
-// conversation and topic.
+// Turn received. An explicit receipt must be one delivered to this Turn.
+// Without one, a Turn whose channel messages come from several conversations
+// or topics is refused with the list of receipts: neither the starting
+// conversation nor the latest private-chat message stands in for the message a
+// call is about. When every channel message came from the private chat, the
+// private-chat tools act for it (the latest one); a Turn without one has no
+// private-chat tools, even when the Web shares it. Group tools likewise use
+// the Turn's channel context only while it has a single source.
 func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claims, endpointRequired, receiptID string) (app.AgentCallContext, map[string]any, domain.ChannelIdentityLink, error) {
 	call, err := s.application.AgentCallContext(ctx, claims, true)
 	if err != nil {
@@ -2702,6 +2703,11 @@ func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claim
 	case endpointRequired == domain.ChannelEndpointAssistantDM:
 		var receipts []store.TurnChannelReceipt
 		receipts, err = s.store.TurnChannelReceipts(ctx, call.Task.ID, call.Turn.ID)
+		if err == nil {
+			if sourcesErr := store.TurnChannelSourcesError(receipts); sourcesErr != nil {
+				return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, sourcesErr
+			}
+		}
 		for index := len(receipts) - 1; err == nil && index >= 0; index-- {
 			if receipts[index].Endpoint == domain.ChannelEndpointAssistantDM {
 				channelContext = receipts[index].Context
@@ -2734,8 +2740,8 @@ func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claim
 	return call, channelContext, identity, nil
 }
 
-func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims) (map[string]any, error) {
-	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM, "")
+func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims, receiptID string) (map[string]any, error) {
+	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM, receiptID)
 	if err != nil {
 		return nil, err
 	}

@@ -28,7 +28,9 @@ func (s *Server) agentChannelCatalog(writer http.ResponseWriter, request *http.R
 		return
 	}
 	claims, _ := agentClaimsFromContext(request.Context())
-	value, err := s.channels.AgentCatalog(request.Context(), claims)
+	// inbound_receipt_id names the private-chat message the catalog is for;
+	// it is required when the Turn holds messages from several sources.
+	value, err := s.channels.AgentCatalog(request.Context(), claims, request.URL.Query().Get("inbound_receipt_id"))
 	if err != nil {
 		writeAgentChannelError(writer, err)
 		return

@@ -339,12 +339,25 @@ func TestOneTurnAnswersPrivateChatAndSeveralGroupsSeparately(t *testing.T) {
 	if replyDM := deliveries("DM-REPLY"); len(replyDM) != 1 || replyDM[0].ConversationID != privateChat.ConversationID {
 		t.Fatalf("private chat reply deliveries=%+v", replyDM)
 	}
-	// The private-chat action now acts for the Owner's private-chat message,
-	// and a group member's receipt cannot stand in for it.
+	// A private-chat action names the Owner's private-chat message it acts
+	// for: with several sources the latest private-chat message does not
+	// stand in for it, and a group member's receipt cannot either.
 	if response := preview(map[string]any{"operation": "exit", "inbound_receipt_id": receiptB.ID}); response.StatusCode != http.StatusForbidden {
 		t.Fatalf("private-chat action with a group receipt status=%d body=%s", response.StatusCode, readBody(t, response))
 	}
-	actionResponse := preview(map[string]any{"operation": "exit"})
+	unnamed := preview(map[string]any{"operation": "exit"})
+	if body := readBody(t, unnamed); unnamed.StatusCode != http.StatusBadRequest || !strings.Contains(body, store.ChannelRouteErrorReceiptRequired) || !strings.Contains(body, receiptDM.ID) {
+		t.Fatalf("private-chat action without a receipt status=%d body=%s", unnamed.StatusCode, body)
+	}
+	catalog := agentRequest(t, server.URL+"/api/v1/agent/channel/catalog", http.MethodGet, token, nil)
+	if body := readBody(t, catalog); catalog.StatusCode != http.StatusBadRequest || !strings.Contains(body, store.ChannelRouteErrorReceiptRequired) {
+		t.Fatalf("private-chat catalog without a receipt status=%d body=%s", catalog.StatusCode, body)
+	}
+	catalog = agentRequest(t, server.URL+"/api/v1/agent/channel/catalog?inbound_receipt_id="+receiptDM.ID, http.MethodGet, token, nil)
+	if body := readBody(t, catalog); catalog.StatusCode != http.StatusOK {
+		t.Fatalf("private-chat catalog for the private-chat message status=%d body=%s", catalog.StatusCode, body)
+	}
+	actionResponse := preview(map[string]any{"operation": "exit", "inbound_receipt_id": receiptDM.ID})
 	var created struct {
 		Action domain.ChannelPendingAction `json:"action"`
 	}
