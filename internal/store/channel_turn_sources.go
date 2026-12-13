@@ -85,6 +85,21 @@ func TurnChannelSourcesError(receipts []TurnChannelReceipt) error {
 	if len(sources) < 2 {
 		return nil
 	}
+	return channelReceiptRequired(receipts, "本轮收到了多个会话或话题的渠道消息，请用 inbound_receipt_id 指定这次处理的是哪一条")
+}
+
+// TurnLiveChannelReceiptsError is the refusal for a Turn that did not start
+// from a channel message (the Owner's Web, for example) but took channel
+// messages live: there is no default message to act for, so a call must name
+// one, and the refusal lists those that arrived. Nil when none did.
+func TurnLiveChannelReceiptsError(receipts []TurnChannelReceipt) error {
+	if len(receipts) == 0 {
+		return nil
+	}
+	return channelReceiptRequired(receipts, "本轮不是由渠道消息开始的，渠道消息是中途到达的；请用 inbound_receipt_id 指定这次处理的是哪一条")
+}
+
+func channelReceiptRequired(receipts []TurnChannelReceipt, message string) error {
 	targets := make([]ChannelRouteTarget, 0, len(receipts))
 	for _, receipt := range receipts {
 		targets = append(targets, ChannelRouteTarget{
@@ -92,9 +107,5 @@ func TurnChannelSourcesError(receipts []TurnChannelReceipt) error {
 			DisplayName: receipt.DisplayName, ReceiptID: receipt.ReceiptID, ThreadID: receipt.ThreadID,
 		})
 	}
-	return &ChannelRouteError{
-		Code:    ChannelRouteErrorReceiptRequired,
-		Message: "本轮收到了多个会话或话题的渠道消息，请用 inbound_receipt_id 指定这次处理的是哪一条",
-		Targets: targets,
-	}
+	return &ChannelRouteError{Code: ChannelRouteErrorReceiptRequired, Message: message, Targets: targets}
 }

@@ -255,16 +255,23 @@ func (s *Service) AgentGlobalSkillAllowed(ctx context.Context, call AgentCallCon
 // with the list of its receipts, so the caller names the message instead of
 // the server guessing the first or the latest one.
 func (s *Service) TurnDefaultChannelContext(ctx context.Context, call AgentCallContext) (map[string]any, error) {
-	channelContext, err := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
-	if err != nil {
-		return nil, err
-	}
+	channelContext, batchErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
 	receipts, err := s.store.TurnChannelReceipts(ctx, call.Task.ID, call.Turn.ID)
 	if err != nil {
 		return nil, err
 	}
 	if err := store.TurnChannelSourcesError(receipts); err != nil {
 		return nil, err
+	}
+	if batchErr != nil {
+		// No channel message started the Turn. One that arrived live is not
+		// the default either; the refusal names it so the call can.
+		if errors.Is(batchErr, sql.ErrNoRows) {
+			if err := store.TurnLiveChannelReceiptsError(receipts); err != nil {
+				return nil, err
+			}
+		}
+		return nil, batchErr
 	}
 	return channelContext, nil
 }

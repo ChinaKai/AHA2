@@ -173,3 +173,39 @@ func receiptSources(receipts []store.TurnChannelReceipt, names map[string]string
 	}
 	return strings.Join(parts, ", ")
 }
+
+// A Turn the Owner started from the Web has no channel message of its own.
+// When a group message then arrives, a reply that names no message is still
+// refused (the Turn does not fall back to the latest channel message), but
+// the refusal names the message that did arrive so the model can pick it.
+func TestWebStartedTurnNamesTheLiveChannelMessageToAnswer(t *testing.T) {
+	h := newMultiSourceHarness(t)
+	h.mustBind(h.work.ID, h.groupB.ID, "")
+	h.webMessage(h.work.ID, "Web：先整理一下")
+	turn := h.nextTurn(h.work.ID)
+	token := h.token(turn)
+	var live []domain.LiveInboxMessage
+	var cursor int64
+	receiptB := h.group(h.groupB, "b-1", "omt_b1", "B：版本号？")
+	h.takeLive(token, &cursor, &live, 1)
+	mcp := h.server.URL + "/api/v1/agent/channel/mcp"
+	unnamed := coreMCPCallTool(t, mcp, token, "channel_reply", map[string]any{"message": "WEB-GUESS"})
+	if !unnamed.IsError || !strings.Contains(unnamed.Text, "inbound_receipt_id="+receiptB.ID) || !strings.Contains(unnamed.Text, "thread_id=omt_b1") {
+		t.Fatalf("unnamed reply in a Web-started Turn=%#v", unnamed)
+	}
+	t.Logf("evidence Web-started Turn, unnamed reply: %s", strings.ReplaceAll(unnamed.Text, receiptB.ID, "<receipt-b>"))
+	if named := coreMCPCallTool(t, mcp, token, "channel_reply", map[string]any{"message": "WEB-B 1.2", "inbound_receipt_id": receiptB.ID}); named.IsError {
+		t.Fatalf("named reply=%#v", named)
+	}
+	deliveries, err := h.database.ChannelDeliveries(h.ctx, h.instance.ID, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, delivery := range deliveries {
+		if payload, _ := json.Marshal(delivery.SemanticPayload); strings.Contains(string(payload), "WEB-GUESS") {
+			t.Fatalf("the unnamed reply was queued: %s", payload)
+		}
+	}
+	h.executor.release <- struct{}{}
+	waitForTaskStatus(t, h.database, h.work.ID, domain.TaskWaitingUser)
+}
