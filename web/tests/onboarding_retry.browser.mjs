@@ -1,0 +1,443 @@
+import assert from "node:assert/strict";
+import {setTimeout as delay} from "node:timers/promises";
+import {bubble, holdWrite, launchBrowser, mock, next, now, reset, startServer, waitStep} from "./onboarding_walk_server.mjs";
+
+// One guide create, one object (task-1106, sixth review). A create the walk
+// sends carries an operation id; until its outcome is known for sure every
+// new attempt at that form sends the same id, and the server makes one
+// object per id. So a save still on its way when its tab closed, reloaded or
+// went quiet, and the retry the walk then allows, make one object between
+// them, in either order. A proxy error after the server saved is "unknown",
+// never "nothing was created". A late answer never reaches a later use of
+// the form, and forms the walk did not open go out once, without an id.
+// The counts below are what the tabs together sent and what the server made.
+const server = await startServer();
+const {url} = server;
+const browser = await launchBrowser();
+
+const freshContext = () => browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+async function newTab(context, init) {
+  const page = await context.newPage();
+  page.errors = [];
+  page.on("pageerror", error => page.errors.push(error.message));
+  if (init) await page.addInitScript(init);
+  await page.goto(`${url}/`);
+  return page;
+}
+async function openFromPalette(page) {
+  await page.locator(".command-palette-trigger").first().waitFor({state: "attached"});
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette-input").fill("open setup");
+  await page.locator("#command-palette-input").press("Enter");
+  await page.locator("dialog.onboarding-dialog[open]").waitFor();
+}
+async function takeOver(ctx) {
+  const taker = await newTab(ctx);
+  await openFromPalette(taker);
+  return taker;
+}
+function wokenPet() {
+  Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi", introStatus: "done", intro: "Hello", introTurn: "turn_1"});
+}
+const readyCaps = {codex: {status: "ready", version: "codex-cli 1.2.3"}};
+function projectReady() {
+  mock.projects.push({id: "project_a", name: "Alpha", project_type: "folder", created_at: now(), updated_at: now()});
+  mock.workspaces.push({id: "workspace_A", project_id: "project_a", name: "Older", root_path: "/srv/a", transport: "native", locality: "local", health: "ready", capabilities: readyCaps, created_at: "2026-01-01T00:00:00Z"});
+}
+const barHint = page => page.locator(".onboarding-bar-hint");
+const spotTitle = async page => (await page.locator("#ob-spot-title").textContent({timeout: 5000})).trim();
+const waitTitle = (page, text, timeout = 6000) => page.locator("#ob-spot-title", {hasText: text}).waitFor({timeout});
+const ops = posts => posts.map(post => post.onboarding_operation_id);
+async function until(check, label, timeout = 5000) {
+  const end = Date.now() + timeout;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`timed out: ${label}`);
+    await delay(50);
+  }
+}
+
+// The walk remembers the information steps already seen (also across a
+// reload), so the form may open at Create the project directly.
+async function openProjectStep(page, name, label) {
+  await page.locator('[data-dialog="project"]').first().click();
+  await page.locator("#project-dialog[open]").waitFor();
+  await page.locator(".ob-spot-bubble #ob-spot-title").waitFor();
+  await delay(300);
+  await page.locator("#project-name").fill(name);
+  for (let step = 0; step < 3 && await spotTitle(page) !== "Create the project"; step++) await next(page);
+  await waitStep(page, "Create the project", `${label}: create`);
+}
+async function walkToCreate(page, name, label) {
+  await page.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+  await openProjectStep(page, name, label);
+}
+async function takerWaits(taker) {
+  await taker.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+  await taker.locator(".ob-spot").waitFor();
+  await delay(700);
+  return spotTitle(taker);
+}
+const createButton = page => page.locator("#project-dialog .dialog-actions .primary");
+const nothingCreated = /nothing was created|没有创建/;
+
+try {
+  // 1. The old tab's create is held before the server handles it; the old
+  // tab closes; the tab that took over reads again, finds nothing yet and
+  // creates again. Then the old request goes on. Both orders: the retry
+  // lands first, or the old request does while the retry waits.
+  for (const order of ["retry lands first", "old request lands first"]) {
+    const label = `closed tab, ${order}`;
+    reset();
+    wokenPet();
+    const ctx = await freshContext();
+    const old = await newTab(ctx);
+    await walkToCreate(old, "Same name", label);
+    const oldGate = holdWrite("project", "before");
+    await createButton(old).click();
+    await oldGate.reached;
+    const taker = await takeOver(ctx);
+    assert.equal(await takerWaits(taker), "Another tab is saving", `${label}: the taker did not wait`);
+    await old.close();
+    await waitTitle(taker, "Another tab's save has no known result");
+    await bubble(taker).getByRole("button", {name: "Read again"}).click();
+    await waitStep(taker, "Create a project", `${label}: read again found nothing yet`);
+    assert.equal(mock.projects.length, 0);
+    await taker.locator('[data-dialog="project"]').first().click();
+    await waitStep(taker, "Name the project", `${label}: retry`);
+    assert.match(await taker.locator("#project-dialog [data-onboarding-retry]").innerText(), /same operation/, `${label}: the retry form did not say it reuses the save`);
+    await taker.locator("#project-name").fill("Same name");
+    await next(taker);
+    await next(taker);
+    await waitStep(taker, "Create the project", `${label}: retry create`);
+    if (order === "retry lands first") {
+      await createButton(taker).click();
+      await taker.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+      assert.equal(mock.projects.length, 1);
+      oldGate.release();
+    } else {
+      const retryGate = holdWrite("project", "before");
+      await createButton(taker).click();
+      await retryGate.reached;
+      oldGate.release();
+      await until(() => mock.projects.length === 1, "old request created");
+      retryGate.release();
+      await taker.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+    }
+    await waitStep(taker, "Open the project", `${label}: goes on from what was saved`);
+    await delay(500);
+    assert.equal(mock.projectPosts.length, 2, `${label}: posts`);
+    assert.equal(mock.projects.length, 1, `${label}: ${mock.projects.length} projects`);
+    const [first, second] = ops(mock.projectPosts);
+    assert.ok(first && first === second, `${label}: the retry did not reuse the operation (${first} / ${second})`);
+    assert.equal(await taker.evaluate(() => localStorage.getItem("aha2.onboarding.saving")), null, `${label}: the settled save left its mark`);
+    assert.deepEqual(taker.errors, [], label);
+    if (order === "retry lands first") {
+      // An ordinary create with the same name is its own project.
+      await bubble(taker).getByRole("button", {name: "Hide for now"}).click();
+      await taker.locator(".ob-spot").waitFor({state: "detached"});
+      await taker.locator('[data-dialog="project"]').first().click();
+      await taker.locator("#project-dialog[open]").waitFor();
+      await taker.locator("#project-name").fill("Same name");
+      await createButton(taker).click();
+      await taker.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+      assert.equal(mock.projects.length, 2, "an ordinary create with the same name was refused");
+      assert.equal(mock.projectPosts[2].onboarding_operation_id, undefined, "an ordinary create carried an operation id");
+    }
+    await ctx.close();
+  }
+
+  // 2. The old tab is alive but its "still saving" answer comes late: the
+  // taker counts it gone, reads again, finds nothing and creates again.
+  // The old request then lands: one project, and the old tab says it saved.
+  {
+    const label = "late answer from a live tab";
+    reset();
+    wokenPet();
+    const ctx = await freshContext();
+    const old = await newTab(ctx, () => {
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function (data) {
+        if (data?.type === "save!") {
+          setTimeout(() => post.call(this, data), 6000);
+          return;
+        }
+        return post.call(this, data);
+      };
+    });
+    await walkToCreate(old, "Late", label);
+    const oldGate = holdWrite("project", "before");
+    await createButton(old).click();
+    await oldGate.reached;
+    const taker = await takeOver(ctx);
+    await taker.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+    await waitTitle(taker, "Another tab's save has no known result");
+    await bubble(taker).getByRole("button", {name: "Read again"}).click();
+    await waitStep(taker, "Create a project", `${label}: read again found nothing yet`);
+    await openProjectStep(taker, "Late", label);
+    await createButton(taker).click();
+    await taker.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+    oldGate.release();
+    await barHint(old).filter({hasText: /went through/}).waitFor({timeout: 4000});
+    await waitStep(taker, "Open the project", `${label}: taker goes on`);
+    assert.equal(mock.projects.length, 1, `${label}: ${mock.projects.length} projects`);
+    assert.equal(mock.projectPosts.length, 2);
+    assert.ok(ops(mock.projectPosts)[0] && ops(mock.projectPosts)[0] === ops(mock.projectPosts)[1], `${label}: operation not reused`);
+    assert.deepEqual([...old.errors, ...taker.errors], [], label);
+    await ctx.close();
+  }
+
+  // 3. The same tab reloads while its create is on its way: the mark stays,
+  // the walk says the result is unknown and offers to read again; the
+  // retry reuses the operation. The old request lands after the retry.
+  {
+    const label = "reload while saving";
+    reset();
+    wokenPet();
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await walkToCreate(page, "Reloaded", label);
+    const gate = holdWrite("project", "before");
+    await createButton(page).click();
+    await gate.reached;
+    await page.reload();
+    const mark = JSON.parse(await page.evaluate(() => localStorage.getItem("aha2.onboarding.saving")) || "null");
+    assert.ok(mark?.op && mark.op === mock.projectPosts[0].onboarding_operation_id, `${label}: the reload dropped the mark (${JSON.stringify(mark)})`);
+    assert.equal(Object.keys(mark).sort().join(), "dialog,op,outcome,tab", `${label}: the mark holds more than ids`);
+    await waitTitle(page, "The last save has no known result");
+    assert.doesNotMatch(await bubble(page).innerText(), nothingCreated);
+    await bubble(page).getByRole("button", {name: "Read again"}).click();
+    await waitStep(page, "Create a project", `${label}: read again found nothing yet`);
+    await openProjectStep(page, "Reloaded", label);
+    await createButton(page).click();
+    await page.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+    gate.release();
+    await waitStep(page, "Open the project", `${label}: goes on`);
+    await delay(500);
+    assert.equal(mock.projects.length, 1, `${label}: ${mock.projects.length} projects`);
+    assert.equal(mock.projectPosts.length, 2);
+    assert.ok(ops(mock.projectPosts)[0] === ops(mock.projectPosts)[1], `${label}: operation not reused`);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+
+  // 4. The server saved, a proxy answered 502. Alone: the form says the
+  // result is unknown (not that nothing was created); reading again finds
+  // the project. Taken over: the old tab says unknown, the taker reads
+  // again and finds the same project.
+  for (const after of ["sent again", "closed"]) {
+    const label = `502 after the save, one tab, form ${after}`;
+    reset();
+    wokenPet();
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await walkToCreate(page, "Masked", label);
+    mock.maskWrites = {project: 502};
+    await createButton(page).click();
+    await page.locator("#project-dialog[open] [data-onboarding-retry]").waitFor({timeout: 4000});
+    assert.equal(mock.projects.length, 1);
+    assert.doesNotMatch(await page.locator("body").innerText(), nothingCreated, `${label}: said nothing was created`);
+    const mark = JSON.parse(await page.evaluate(() => localStorage.getItem("aha2.onboarding.saving")) || "null");
+    assert.equal(mark?.outcome, "unknown", `${label}: the unknown result was not kept`);
+    if (after === "sent again") {
+      // The same form sent again: the same operation, the same project.
+      await waitStep(page, "Create the project", `${label}: the walk stays on the form`);
+      await createButton(page).click();
+      await page.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+      assert.equal(mock.projectPosts.length, 2);
+      assert.ok(ops(mock.projectPosts)[0] && ops(mock.projectPosts)[0] === ops(mock.projectPosts)[1], `${label}: operation not reused`);
+    } else {
+      // Closed: the walk holds on the unknown result until the owner reads
+      // again, which finds what the server saved.
+      await page.evaluate(() => document.querySelector("#project-dialog").close());
+      await waitTitle(page, "The last save has no known result");
+      assert.doesNotMatch(await bubble(page).innerText(), nothingCreated);
+      await bubble(page).getByRole("button", {name: "Read again"}).click();
+      assert.equal(mock.projectPosts.length, 1);
+    }
+    await waitStep(page, "Open the project", `${label}: goes on from what was saved`);
+    assert.equal(mock.projects.length, 1);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+  {
+    const label = "502 after the save, taken over";
+    reset();
+    wokenPet();
+    const ctx = await freshContext();
+    const old = await newTab(ctx);
+    await walkToCreate(old, "Masked", label);
+    mock.maskWrites = {project: 502};
+    const gate = holdWrite("project", "after");
+    await createButton(old).click();
+    await gate.reached;
+    const taker = await takeOver(ctx);
+    assert.equal(await takerWaits(taker), "Another tab is saving");
+    gate.release();
+    await old.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 4000});
+    await barHint(old).filter({hasText: /no clear answer/}).waitFor({timeout: 4000});
+    assert.doesNotMatch(await barHint(old).innerText(), nothingCreated, `${label}: the old tab said nothing was created`);
+    await waitTitle(taker, "Another tab's save has no known result");
+    await bubble(taker).getByRole("button", {name: "Read again"}).click();
+    await waitStep(taker, "Open the project", `${label}: the taker found the same project`);
+    assert.equal(mock.projectPosts.length, 1);
+    assert.equal(mock.projects.length, 1);
+    assert.deepEqual([...old.errors, ...taker.errors], [], label);
+    await ctx.close();
+  }
+
+  // 5. The old tab closes its busy form after the takeover and opens an
+  // ordinary one in the same dialog: the old request's answer, refused or
+  // saved, neither closes, resets nor writes into it, and it saves once,
+  // without an operation id.
+  for (const outcome of ["refused", "saved"]) {
+    const label = `old answer ${outcome}, new form`;
+    reset();
+    wokenPet();
+    const ctx = await freshContext();
+    const old = await newTab(ctx);
+    await walkToCreate(old, "Old", label);
+    const gate = holdWrite("project", "before");
+    await createButton(old).click();
+    await gate.reached;
+    const taker = await takeOver(ctx);
+    await old.locator("#project-dialog[open] [data-onboarding-taken]").waitFor({timeout: 4000});
+    await old.keyboard.press("Escape");
+    await old.locator("#project-dialog[open]").waitFor({state: "detached"});
+    await old.locator('[data-dialog="project"]').first().click();
+    await old.locator("#project-dialog[open]").waitFor();
+    await old.locator("#project-name").fill("Fresh");
+    if (outcome === "refused") mock.failWrites = {project: 422};
+    gate.release();
+    await until(() => outcome === "refused" ? !mock.failWrites.project : mock.projects.length === 1, "old answer");
+    await delay(800);
+    assert.equal(await old.locator("#project-dialog[open]").count(), 1, `${label}: the old answer closed the new form`);
+    assert.equal(await old.locator("#project-name").inputValue(), "Fresh", `${label}: the new form was reset`);
+    assert.equal(await old.locator("#project-dialog [data-form-error], #project-dialog [data-onboarding-taken]").count(), 0, `${label}: the old answer wrote into the new form`);
+    assert.equal(await old.locator("#project-form").getAttribute("data-submitting"), null, `${label}: the new form is stuck busy`);
+    await createButton(old).click();
+    await old.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+    assert.equal(mock.projectPosts.length, 2, `${label}: the new form did not save once`);
+    assert.equal(mock.projectPosts[1].name, "Fresh");
+    assert.equal(mock.projectPosts[1].onboarding_operation_id, undefined, `${label}: the ordinary form carried an operation id`);
+    assert.deepEqual(mock.projects.map(item => item.name), outcome === "refused" ? ["Fresh"] : ["Old", "Fresh"]);
+    assert.deepEqual([...old.errors, ...taker.errors], [], label);
+    await ctx.close();
+  }
+
+  // 6. Storage events never arrive in the old tab: an ordinary form opened
+  // away from the walk saves on its first click, once, without an id.
+  {
+    const label = "missed storage event, ordinary form";
+    reset();
+    wokenPet();
+    projectReady();
+    const ctx = await freshContext();
+    const old = await newTab(ctx);
+    await old.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+    await waitStep(old, "Create a task", `${label}: walk under way`);
+    await old.evaluate(() => Object.defineProperty(StorageEvent.prototype, "key", {configurable: true, get: () => null}));
+    for (let attempt = 0; attempt < 5 && !(await old.locator('[data-dialog="project"]').first().isVisible().catch(() => false)); attempt++) {
+      await old.evaluate(() => { location.hash = "#projects"; });
+      await delay(600);
+    }
+    await old.locator('[data-dialog="project"]').first().click();
+    await old.locator("#project-dialog[open]").waitFor();
+    await old.locator("#project-name").fill("Ordinary");
+    const taker = await takeOver(ctx);
+    await delay(800);
+    await createButton(old).click();
+    await old.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+    assert.equal(mock.projectPosts.length, 1, `${label}: the first submit did not go out once`);
+    assert.equal(mock.projectPosts[0].onboarding_operation_id, undefined);
+    assert.deepEqual([...old.errors, ...taker.errors], [], label);
+    await ctx.close();
+  }
+
+  // 7. The first task: the old tab closes with its create held, the taker
+  // creates again; one task, started once.
+  {
+    const label = "first task, closed tab";
+    reset();
+    wokenPet();
+    projectReady();
+    const ctx = await freshContext();
+    const toCreate = async (page, step) => {
+      await page.locator('[data-dialog="task"]').first().click();
+      await waitStep(page, "Choose the project and workspace", `${label}: ${step} where`);
+      await next(page);
+      await waitStep(page, "Check the model", `${label}: ${step} runtime`);
+      await next(page);
+      await waitStep(page, "Say what to do", `${label}: ${step} content`);
+      await page.locator('#task-form input[name="title"]').fill("Same task");
+      await page.locator('#task-form textarea[name="request"]').fill("Read only, please.");
+      await next(page);
+      await waitStep(page, "Create it yourself", `${label}: ${step} create`);
+    };
+    const old = await newTab(ctx);
+    await old.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+    await toCreate(old, "old");
+    const gate = holdWrite("task", "before");
+    await old.locator("#task-dialog .dialog-actions .primary").click();
+    await gate.reached;
+    const taker = await takeOver(ctx);
+    await taker.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+    await old.close();
+    await waitTitle(taker, "Another tab's save has no known result");
+    await bubble(taker).getByRole("button", {name: "Read again"}).click();
+    await waitStep(taker, "Create a task", `${label}: read again found nothing yet`);
+    await toCreate(taker, "retry");
+    await taker.locator("#task-dialog .dialog-actions .primary").click();
+    await taker.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    gate.release();
+    await delay(1200);
+    assert.equal(mock.taskPosts.length, 2);
+    assert.ok(ops(mock.taskPosts)[0] && ops(mock.taskPosts)[0] === ops(mock.taskPosts)[1], `${label}: operation not reused`);
+    assert.equal(mock.tasks.length, 1, `${label}: ${mock.tasks.length} tasks`);
+    assert.equal(mock.taskStarts, 1, `${label}: started ${mock.taskStarts} times`);
+    assert.deepEqual(taker.errors, [], label);
+    await ctx.close();
+  }
+
+  // 8. The same tab, no takeover: the walk's busy form is closed and the
+  // page's own form opened again (a new element: the page re-renders its
+  // dialogs once one closes). The old answer, refused or saved, leaves it
+  // alone; it saves once, without an operation id.
+  for (const outcome of ["refused", "saved"]) {
+    const label = `own tab, old answer ${outcome}`;
+    reset();
+    wokenPet();
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await walkToCreate(page, "Old", label);
+    const gate = holdWrite("project", "before");
+    await createButton(page).click();
+    await gate.reached;
+    await page.evaluate(() => document.querySelector("#project-dialog").close());
+    await delay(600);
+    await bubble(page).getByRole("button", {name: "Hide for now"}).click().catch(() => {});
+    await page.locator(".ob-spot").waitFor({state: "detached", timeout: 3000}).catch(() => {});
+    await page.locator('[data-dialog="project"]').first().click();
+    await page.locator("#project-dialog[open]").waitFor();
+    await page.locator("#project-name").fill("Fresh");
+    if (outcome === "refused") mock.failWrites = {project: 422};
+    gate.release();
+    await until(() => outcome === "refused" ? !mock.failWrites.project : mock.projects.length === 1, "old answer");
+    await delay(800);
+    assert.equal(await page.locator("#project-dialog[open]").count(), 1, `${label}: the old answer closed the new form`);
+    assert.equal(await page.locator("#project-name").inputValue(), "Fresh", `${label}: the new form was reset`);
+    assert.equal(await page.locator("#project-dialog [data-form-error]").count(), 0, `${label}: the old answer wrote into the new form`);
+    assert.equal(await page.locator("#project-form").getAttribute("data-submitting"), null, `${label}: the new form is stuck busy`);
+    await createButton(page).click();
+    await page.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+    assert.equal(mock.projectPosts.length, 2);
+    assert.equal(mock.projectPosts[1].onboarding_operation_id, undefined, `${label}: the ordinary form carried an operation id`);
+    assert.deepEqual(mock.projects.map(item => item.name), outcome === "refused" ? ["Fresh"] : ["Old", "Fresh"]);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed)");
+} finally {
+  await browser.close();
+  await server.close();
+}

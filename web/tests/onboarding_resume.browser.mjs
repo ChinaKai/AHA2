@@ -924,7 +924,9 @@ try {
   const flights = [
     {label: "in flight", phase: "before"},
     {label: "201 on its way", phase: "after"},
-    {label: "refused", phase: "before", fail: 500},
+    // Refused for sure (the server answered and made nothing): a 4xx. A
+    // 5xx or a proxy error leaves it unknown (onboarding_retry.browser.mjs).
+    {label: "refused", phase: "before", fail: 422},
     {label: "old tab closed", phase: "before", close: true},
   ];
   for (const flight of flights) {

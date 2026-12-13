@@ -146,26 +146,18 @@ export interface APIRequestSample {
 export type APIRequestObserver = (sample: APIRequestSample) => void;
 
 /**
- * A write as it goes out ("sent") and once it has an answer or failed
- * ("settled" with the HTTP status; 0 when no response came: a network
- * error or an abort).
- * Path only, never bodies or headers.
+ * Wraps each write: called as it goes out with the method and path (never
+ * the body or headers) and the send itself; what it returns is what the
+ * caller gets. The setup guide uses it to follow the saves of the forms its
+ * walk opened, and to keep a form's late answer from reaching another use of
+ * that form.
  */
-export interface APIWriteEvent {
-  id: number;
-  phase: "sent" | "settled";
-  method: string;
-  path: string;
-  status: number;
-}
+export type APIWriteHook = <T>(method: string, path: string, send: () => Promise<T>) => Promise<T>;
 
-let writeListener: ((event: APIWriteEvent) => void) | null = null;
-let writeSeq = 0;
+let writeHook: APIWriteHook | null = null;
 
-// The setup guide follows the saves of the forms its walk opened: whether
-// one is still on its way, failed or went through.
-export function setAPIWriteListener(listener: ((event: APIWriteEvent) => void) | null): void {
-  writeListener = listener;
+export function setAPIWriteHook(hook: APIWriteHook | null): void {
+  writeHook = hook;
 }
 
 let requestObserver: APIRequestObserver | null = null;
@@ -222,8 +214,13 @@ class APIClient {
     return tracked;
   }
 
-  async request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  request<T>(path: string, options: RequestInit = {}): Promise<T> {
     const method = (options.method || "GET").toUpperCase();
+    const send = () => this.send<T>(path, options, method);
+    return writeHook && method !== "GET" && method !== "HEAD" ? writeHook(method, requestPath(path), send) : send();
+  }
+
+  private async send<T>(path: string, options: RequestInit, method: string): Promise<T> {
     const isWrite = method !== "GET" && method !== "HEAD";
     if (isWrite) this.readGeneration++;
     const observer = requestObserver;
@@ -235,8 +232,6 @@ class APIClient {
     }
     let status = 0;
     let ok = false;
-    const write = isWrite && writeListener ? {id: ++writeSeq, method, path: requestPath(path)} : null;
-    if (write) writeListener?.({...write, phase: "sent", status: 0});
     try {
       const response = await fetch(path, {...options, headers, credentials: "same-origin", cache: "no-store"});
       status = response.status;
@@ -258,7 +253,6 @@ class APIClient {
       // from the pre-commit state. Move to a new generation when the write
       // settles so a refresh issued now cannot reuse that read's promise.
       if (isWrite) this.readGeneration++;
-      if (write) writeListener?.({...write, phase: "settled", status});
       // A failed fetch has no response; recording status 0 / ok false keeps the
       // failure visible without inventing an HTTP status.
       if (observer) {

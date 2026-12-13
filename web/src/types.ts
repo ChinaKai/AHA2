@@ -408,6 +408,7 @@ export interface Workspace {
   system_builtin?: boolean;
   active_runtime?: boolean;
   id: string;
+  created_at?: string;
   project_id: string;
   name: string;
   locality: "local" | "remote";

@@ -1,4 +1,4 @@
-import {api, setAPIWriteListener, type APIWriteEvent} from "./api.js";
+import {api, setAPIWriteHook} from "./api.js";
 import {SUPPORTED_BACKENDS} from "./backends.js";
 import {currentLocale, t as translate} from "./i18n.js";
 import {createModelHealthState, forgetModelHealth, runModelHealthCheck} from "./model_health.js";
@@ -141,12 +141,15 @@ const copy: Record<string, Record<string, string>> = {
     "barTakenPending": "首装引导已在另一个标签页继续。这里刚才的保存已经发出，正在等服务器的结果，那边会等它确认后再继续。",
     "barTakenSaved": "这里刚才的保存已成功，首装引导在另一个标签页继续。",
     "barTakenFailed": "这里刚才的保存没有成功，没有创建任何内容；首装引导在另一个标签页继续，可以在那边重试。",
-    "barTakenUnknown": "这里刚才的保存没有收到服务器的结果，不确定是否已保存；请在另一个标签页的引导里重新读取核对。",
+    "barTakenUnknown": "这里刚才的保存没有得到明确结果（没有答复，或服务器、代理出错），不确定是否已保存；请在另一个标签页的引导里重新读取核对。",
     "spForeignTitle": "另一个标签页正在保存",
     "spForeign": "另一个标签页的引导刚才发出了保存，还没有结果。有结果后，这里会按实际情况继续，不会再让你重复创建。现在可以暂时收起。",
     "spForeignUnknownTitle": "另一个标签页的保存结果未知",
     "spForeignUnknown": "那个标签页已关闭或没有收到服务器的答复，不确定刚才是否已保存。点「重新读取」，按服务器上的实际情况继续。",
     "spForeignRead": "重新读取",
+    "spSaveUnknownTitle": "刚才的保存结果未知",
+    "spSaveUnknown": "没有收到服务器的明确答复（页面刷新、连接中断或中间代理出错），不确定是否已保存。点「重新读取」按服务器上的实际情况继续；如果还没有，再次保存会沿用同一次操作，不会重复创建。",
+    "formRetry": "上一次保存还没有确认结果。这次保存会沿用同一次操作：服务器只会创建一个，不会重复。",
     "barOffer": "上次的首装引导还没走完，停在「{where}」。点「继续引导」直接回到那一步。",
     "offerPet": "宠物设置",
     "offerProject": "准备项目和工作区",
@@ -372,12 +375,15 @@ const copy: Record<string, Record<string, string>> = {
     "barTakenPending": "The setup guide went on in another tab. The save sent from here is waiting for the server's answer; the other tab waits for it before going on.",
     "barTakenSaved": "The save sent from here went through; the setup guide goes on in another tab.",
     "barTakenFailed": "The save sent from here failed and nothing was created; the setup guide goes on in another tab, where you can try again.",
-    "barTakenUnknown": "The save sent from here got no answer from the server, so it may or may not have saved; read again in the other tab's guide to check.",
+    "barTakenUnknown": "The save sent from here got no clear answer (none at all, or a server or proxy error), so it may or may not have saved; read again in the other tab's guide to check.",
     "spForeignTitle": "Another tab is saving",
     "spForeign": "The guide in another tab just sent a save that has no answer yet. Once it has one, the guide goes on from what was actually saved, without asking you to create it again. You can hide the guide for now.",
     "spForeignUnknownTitle": "Another tab's save has no known result",
     "spForeignUnknown": "That tab closed or got no answer from the server, so it is not known whether it saved. Choose Read again to go on from what the server has.",
     "spForeignRead": "Read again",
+    "spSaveUnknownTitle": "The last save has no known result",
+    "spSaveUnknown": "No clear answer came from the server (a reload, a dropped connection or a proxy error), so it is not known whether it saved. Choose Read again to go on from what the server has; if it is not there yet, saving again reuses the same operation and creates nothing twice.",
+    "formRetry": "The last save has no confirmed result yet. This save goes out under the same operation: the server creates one, never two.",
     "barOffer": "Your setup guide isn't finished; it stopped at “{where}”. Choose Resume guide to go straight back there.",
     "offerPet": "Pet settings",
     "offerProject": "Project and workspace",
@@ -549,12 +555,30 @@ const WALK_DIALOGS: Record<string, string[]> = {project: ["project-dialog", "wor
 // A save a walk's form sent and has no answer for yet, shared by the tabs:
 // a tab that takes the walk over meanwhile waits for its outcome (written
 // here once known) instead of offering to create the same thing again.
-// Only which tab and which form, never what was typed.
+// Only which tab, which form and the save's operation id, never what was
+// typed. A create the walk sends carries that id (OPERATION_FIELD); the
+// server makes one object per id, so until the outcome is known for sure
+// (saved, or refused and nothing made) every new attempt at that form,
+// here, after a reload or in the tab that took over, sends the same id.
+// retry: read again found nothing yet; the next attempt reuses the id.
 const SAVE_KEY = "aha2.onboarding.saving";
+const OPERATION_FIELD = "onboarding_operation_id";
 type SaveOutcome = "ok" | "failed" | "unknown";
 // How often a tab waiting for another tab's save checks that tab is there.
 const FOREIGN_ASK_MS = 2000;
-interface SaveMark { tab: string; dialog: string; outcome?: SaveOutcome }
+interface SaveMark { tab: string; dialog: string; op: string; outcome?: SaveOutcome | "retry" }
+interface WalkSave {
+  dialog: string;
+  tab: string;
+  op: string;
+  // The opening of the dialog that sent it, and its form.
+  token: number;
+  form: HTMLFormElement;
+  // taken: the walk went to another tab meanwhile. orphan: that opening
+  // closed first; the late answer then goes nowhere near the form.
+  taken: boolean;
+  orphan: boolean;
+}
 // The pet source the first step chose; the pet settings page starts from it.
 const PET_SOURCE_KEY = "aha2.onboarding.pet-source";
 // The workspace the project walk finished with; the task walk preselects it.
@@ -591,9 +615,25 @@ function savedSave(): SaveMark | null {
   try {
     const value = JSON.parse(readStorage(() => localStorage, SAVE_KEY) || "null");
     if (!value || typeof value.tab !== "string" || typeof value.dialog !== "string") return null;
-    return {tab: value.tab, dialog: value.dialog, outcome: ["ok", "failed", "unknown"].includes(value.outcome) ? value.outcome : undefined};
+    const op = typeof value.op === "string" && /^[\w-]{8,128}$/.test(value.op) ? value.op : "";
+    return {tab: value.tab, dialog: value.dialog, op, outcome: ["ok", "failed", "unknown", "retry"].includes(value.outcome) ? value.outcome : undefined};
   } catch {
     return null;
+  }
+}
+
+// An explicit refusal: the server answered and made nothing. A timeout, a
+// conflict, a busy answer, a 5xx (also from a proxy in between) or no answer
+// at all leaves it open whether the save went through.
+function saveOutcome(status: number): SaveOutcome {
+  return status >= 200 && status < 300 ? "ok" : status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status) ? "failed" : "unknown";
+}
+
+function newOperation(): string {
+  try {
+    return `guide_${[...crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, "0")).join("")}`;
+  } catch {
+    return `guide_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
   }
 }
 
@@ -761,7 +801,7 @@ export class OnboardingChecklist {
   private released = false;
   // The save a walk's form here sent and its state: sent and waiting, then
   // its outcome. taken: the walk went to another tab meanwhile.
-  private walkSave: {id: number; dialog: string; tab: string; taken: boolean} | null = null;
+  private walkSave: WalkSave | null = null;
   // A save another tab's walk sent before this tab took the walk over: the
   // walk here holds until its outcome is known and read back. waiting: the
   // tab answered it is still on it; gone: no answer (closed); unknown: it
@@ -857,13 +897,14 @@ export class OnboardingChecklist {
       if (event.key === RESUME_KEY) this.dropTakenWalk();
       else if (event.key === SAVE_KEY) this.checkForeignSave();
     });
-    setAPIWriteListener(event => this.onWrite(event));
+    setAPIWriteHook((method, path, send) => this.followWrite(method, path, send));
     // Leaving with a save still out: its answer will never arrive here, so
-    // whoever goes on with the walk learns its result is unknown.
+    // whoever goes on with the walk (this tab after a reload too) learns its
+    // result is unknown, and retries it under the same operation.
     window.addEventListener("pagehide", () => {
       const save = this.walkSave;
       if (!save) return;
-      if (savedSave()?.tab === save.tab) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: save.tab, dialog: save.dialog, outcome: "unknown"}));
+      if (this.ownsMark(save)) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: save.tab, dialog: save.dialog, op: save.op, outcome: "unknown"}));
       this.channel?.postMessage({type: "saved", tab: save.tab, outcome: "unknown"});
     });
     // The walk's step opens a form only through its own target: a click on
@@ -881,16 +922,23 @@ export class OnboardingChecklist {
     // the walk; a takeover whose storage event has not arrived yet stops it
     // (and ends the form, so a second click or Enter has nothing to send).
     // Also a form the walk opened that is still up after the walk was hidden.
+    // Any other form is the page's own: it goes out as it is, without an
+    // operation id, also when this check is what lets the walk go.
     document.addEventListener("submit", event => {
-      const form = event.target as Element | null;
-      const walked = [...this.walkDialogs.keys()].some(id => form?.closest?.(`dialog#${CSS.escape(id)}`));
-      if (!walked && !this.walkActive()) return;
+      const form = event.target instanceof HTMLFormElement ? event.target : null;
+      const walked = form ? [...this.walkDialogs.keys()].find(id => form.closest(`dialog#${CSS.escape(id)}`)) || "" : "";
+      if (form) this.markOperation(form, walked);
+      if (!walked) {
+        if (this.walkActive()) this.dropTakenWalk();
+        return;
+      }
       if (this.dropTakenWalk()) {
         event.preventDefault();
         event.stopImmediatePropagation();
-      } else if (walked && this.foreign) {
+      } else if (this.foreign && this.foreign.state !== "unknown" && this.foreign.state !== "gone") {
         // Another tab's save is still out (the walk hidden here, its form
         // up): nothing goes out twice. The walk comes back and says so.
+        // With its result unknown, a retry goes out under its operation.
         event.preventDefault();
         event.stopImmediatePropagation();
         if (this.flow?.paused) {
@@ -916,15 +964,18 @@ export class OnboardingChecklist {
     this.flow = null;
     this.released = true;
     writeStorage(() => sessionStorage, FLOW_KEY, "");
-    for (const id of this.walkDialogs.keys()) {
+    const save = this.walkSave;
+    if (save) {
+      // A save already out: its answer decides what the bar says
+      // (settleSave). The other tab's walk waits for it meanwhile.
+      save.taken = true;
+      this.takenNote = "pending";
+    }
+    for (const [id, token] of this.walkDialogs) {
       const dialog = document.getElementById(id);
       if (!(dialog instanceof HTMLDialogElement) || !dialog.open) continue;
-      if (this.walkSave?.dialog === id) {
-        // Its save is already out: the form stays busy until the answer,
-        // which then decides what the bar says (onWrite). The other tab's
-        // walk waits for it meanwhile.
-        this.walkSave.taken = true;
-        this.takenNote = "pending";
+      if (save && !save.orphan && save.dialog === id && save.token === token) {
+        // The form that sent it stays busy until the answer.
         // Said in the form itself: the page behind it waits to re-render.
         const note = document.createElement("p");
         note.className = "onboarding-taken-note";
@@ -967,60 +1018,132 @@ export class OnboardingChecklist {
     if (auto) this.saveResume();
   }
 
-  // A write goes out or settles. A save of a form the walk's step opened
-  // here is followed until its answer: in flight it is shared (SAVE_KEY) so
-  // a tab taking the walk over waits for it; the answer then says what
-  // happened. A late answer never takes the walk back.
-  private onWrite(event: APIWriteEvent): void {
-    if (event.phase === "sent") {
-      const dialog = saveDialog(event.method, event.path);
-      const form = dialog && this.walkDialogs.has(dialog) ? query<HTMLFormElement>(`#${dialog} form[data-submitting="true"]`) : null;
-      if (!form || !this.flow || this.flow.offer) return;
-      this.walkSave = {id: event.id, dialog, tab: this.tab, taken: false};
-      writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: this.tab, dialog}));
-      return;
-    }
-    const save = this.walkSave;
-    if (!save || save.id !== event.id) return;
+  // A write goes out. A save of a form the walk's step opened here is
+  // followed until its answer: in flight it is shared (SAVE_KEY) so a tab
+  // taking the walk over waits for it; the answer then says what happened.
+  // A late answer never takes the walk back, and never closes a later use
+  // of the form (the page re-renders its dialogs once one closes, so its
+  // own handling of a late answer only meets the old, detached form).
+  private followWrite<T>(method: string, path: string, send: () => Promise<T>): Promise<T> {
+    const dialog = saveDialog(method, path);
+    const token = this.walkDialogs.get(dialog);
+    const form = token ? query<HTMLFormElement>(`#${dialog} form[data-submitting="true"]`) : null;
+    if (!form || !token || !this.flow || this.flow.offer) return send();
+    const op = form.querySelector<HTMLInputElement>(`input[name="${OPERATION_FIELD}"]`)?.value || "";
+    const save: WalkSave = {dialog, tab: this.tab, op, token, form, taken: false, orphan: false};
+    this.walkSave = save;
+    writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: this.tab, dialog, op}));
+    return send().then(value => {
+      this.settleSave(save, 200);
+      return value;
+    }, (error: unknown) => {
+      this.settleSave(save, Number((error as {status?: number} | null)?.status) || 0);
+      throw error;
+    });
+  }
+
+  // The SAVE_KEY mark is this save's (not yet replaced by another tab's).
+  private ownsMark(save: WalkSave): boolean {
+    const mark = savedSave();
+    return Boolean(mark && mark.tab === save.tab && mark.dialog === save.dialog && mark.op === save.op);
+  }
+
+  private settleSave(save: WalkSave, status: number): void {
     // Taken over without this tab hearing of it yet: let go now, keeping
     // the busy form for its answer like a takeover heard in time.
-    if (!save.taken) this.dropTakenWalk();
-    this.walkSave = null;
-    // An answer is the outcome; no answer at all leaves it open (the server
-    // may or may not have saved).
-    const outcome: SaveOutcome = event.status >= 200 && event.status < 300 ? "ok" : event.status >= 400 ? "failed" : "unknown";
-    const mark = savedSave();
+    if (!save.taken && this.walkSave === save) this.dropTakenWalk();
+    if (this.walkSave === save) this.walkSave = null;
+    const outcome = saveOutcome(status);
+    const ours = this.ownsMark(save);
+    // The opening that sent it is still up (its close marks it orphan).
+    const same = !save.orphan;
     if (!save.taken) {
-      if (mark?.tab === save.tab) writeStorage(() => localStorage, SAVE_KEY, "");
-      // No answer: hold the walk until a fresh read says what is there,
-      // rather than inviting a second Create on a form that may have saved.
-      if (outcome === "unknown" && this.flow) this.confirmSave(save.dialog);
+      if (outcome !== "unknown") {
+        if (ours) writeStorage(() => localStorage, SAVE_KEY, "");
+        return;
+      }
+      // Not known whether it saved: kept, so the next attempt at this form
+      // reuses its operation, and the walk holds until a fresh read.
+      if (ours || !savedSave()) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: save.tab, dialog: save.dialog, op: save.op, outcome}));
+      // The form still up says so, and sending it again reuses the
+      // operation; once it closes the walk holds on "Read again".
+      if (same && save.op) this.noteRetry(save.form);
+      else if (this.flow) {
+        this.checkForeignSave();
+        this.confirmSave(save.dialog);
+      }
       return;
     }
     // The walk went on in another tab, which waits for this outcome.
-    if (mark?.tab === save.tab) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({...mark, outcome}));
+    if (ours) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: save.tab, dialog: save.dialog, op: save.op, outcome}));
     this.channel?.postMessage({type: "saved", tab: save.tab, outcome});
     document.querySelectorAll("[data-onboarding-taken]").forEach(note => note.remove());
     // A form that did not save is not left to be sent again from here.
-    if (outcome !== "ok") document.querySelector<HTMLDialogElement>(`#${save.dialog}[open]`)?.close();
+    if (outcome !== "ok" && same) document.querySelector<HTMLDialogElement>(`#${save.dialog}[open]`)?.close();
     this.takenNote = outcome;
     this.navigation.returnChanged();
   }
 
+  // The operation id a walk form's create sends: the one of a save of that
+  // form whose outcome is not known for sure, else a new one. Ordinary
+  // forms and edits send none.
+  private markOperation(form: HTMLFormElement, dialog: string): void {
+    let input = form.querySelector<HTMLInputElement>(`input[name="${OPERATION_FIELD}"]`);
+    const editing = [...form.querySelectorAll<HTMLInputElement>('input[name$="edit_id"]')].some(field => field.value);
+    if (!dialog || editing) {
+      input?.remove();
+      return;
+    }
+    if (!input) {
+      input = document.createElement("input");
+      input.type = "hidden";
+      input.name = OPERATION_FIELD;
+      form.prepend(input);
+    }
+    input.value = this.pendingOperation(dialog) || newOperation();
+  }
+
+  private pendingOperation(dialog: string): string {
+    const save = this.walkSave;
+    if (save?.dialog === dialog && save.op) return save.op;
+    const mark = savedSave();
+    return mark?.dialog === dialog && mark.op && mark.outcome !== "ok" && mark.outcome !== "failed" ? mark.op : "";
+  }
+
+  // Said in the walk's form: the save before had no known result, and this
+  // one goes out under the same operation.
+  private noteRetry(form: HTMLFormElement): void {
+    if (form.querySelector("[data-onboarding-retry]")) return;
+    const note = document.createElement("p");
+    note.className = "onboarding-taken-note";
+    note.dataset.onboardingRetry = "";
+    note.setAttribute("role", "status");
+    note.textContent = t("formRetry");
+    form.querySelector(".dialog-actions")?.before(note);
+  }
+
   // The walk taken up here meets a save another tab sent and has no answer
   // for (or the outcome it wrote): hold until it is known and read back.
+  // A mark of this tab's own that no save here follows was left by this
+  // tab before a reload: the page that waited for it is gone.
   private checkForeignSave(): void {
     const mark = savedSave();
-    if (!mark || mark.tab === this.tab || mark.tab === this.walkSave?.tab || !this.flow || this.flow.offer) {
-      if (this.foreign && this.foreign.state !== "checking" && (!mark || mark.tab !== this.foreign.tab)) {
+    const save = this.walkSave;
+    const live = Boolean(mark && save && mark.tab === save.tab && mark.op === save.op && mark.dialog === save.dialog);
+    if (!mark || mark.outcome === "retry" || live || !this.flow || this.flow.offer) {
+      if (this.foreign && this.foreign.state !== "checking" && (!mark || mark.tab !== this.foreign.tab || mark.outcome === "retry")) {
         // Cleared without an outcome reaching here: read what is there.
         this.foreign = null;
         if (this.flow) this.confirmSave("foreign");
       }
       return;
     }
-    if (mark.outcome) {
-      this.settleForeign(mark.tab, mark.outcome);
+    // This tab's own unknown save with its form still up here: the form
+    // says so (noteRetry) and may be sent again under the same operation.
+    if (mark.tab === this.tab && this.walkDialogs.has(mark.dialog)) return;
+    const outcome = mark.outcome || (mark.tab === this.tab ? "unknown" : undefined);
+    if (outcome) {
+      this.settleForeign(mark.tab, outcome);
       return;
     }
     if (this.foreign?.tab === mark.tab) return;
@@ -1062,6 +1185,15 @@ export class OnboardingChecklist {
     if (savedSave()?.tab === tab) writeStorage(() => localStorage, SAVE_KEY, "");
   }
 
+  // Read again found nothing (yet): the walk goes on, and the next attempt
+  // at that form reuses the operation, so a save still on its way and the
+  // new one make one object between them.
+  private retrySave(tab: string): void {
+    const mark = savedSave();
+    if (!mark || mark.tab !== tab) return;
+    writeStorage(() => localStorage, SAVE_KEY, mark.op ? JSON.stringify({tab: this.tab, dialog: mark.dialog, op: mark.op, outcome: "retry"}) : "");
+  }
+
   // "Read again" on a save whose result is unknown: read what the server
   // has, and ask once more whether its tab still waits. With no tab on it
   // any more, the walk follows what is there.
@@ -1077,7 +1209,7 @@ export class OnboardingChecklist {
         foreign.state = "unknown";
       } else {
         this.foreign = null;
-        this.forgetSave(foreign.tab);
+        this.retrySave(foreign.tab);
       }
       this.scheduleSync();
     });
@@ -1618,7 +1750,13 @@ export class OnboardingChecklist {
       this.navigation.returnChanged();
       // Done by the page's own result (the pet woke, a workspace was
       // saved): confirm it with a fresh read.
-      if (place.endsWith(":done")) void this.refresh();
+      if (place.endsWith(":done")) {
+        void this.refresh();
+        // Finished from what is really there: an unsettled create of this
+        // walk has nothing left to retry.
+        const mark = savedSave();
+        if (mark && (mark.outcome === "retry" || mark.outcome === "unknown") && !this.walkSave) writeStorage(() => localStorage, SAVE_KEY, "");
+      }
     }
   }
 
@@ -1661,8 +1799,16 @@ export class OnboardingChecklist {
     this.opening = "";
     const token = ++this.walkOpenings;
     this.walkDialogs.set(id, token);
+    const form = dialog.querySelector("form");
+    form?.querySelector("[data-onboarding-retry]")?.remove();
+    if (form && this.pendingOperation(id) && ![...form.querySelectorAll<HTMLInputElement>('input[name$="edit_id"]')].some(field => field.value)) this.noteRetry(form);
     dialog.addEventListener("close", () => {
       if (this.walkDialogs.get(id) === token) this.walkDialogs.delete(id);
+      form?.querySelector("[data-onboarding-retry]")?.remove();
+      const save = this.walkSave;
+      // That opening ended before its save's answer: the answer no longer
+      // closes or annotates the dialog.
+      if (save && save.token === token) save.orphan = true;
     }, {once: true});
   }
 
@@ -1799,7 +1945,8 @@ export class OnboardingChecklist {
       const open = foreign.state === "asking" || foreign.state === "waiting";
       const checking = foreign.state === "checking";
       return {key: `foreign:${open ? "waiting" : foreign.state}`, index: 1, total: 1, block: true, targets: () => [],
-        title: t(open ? "spForeignTitle" : "spForeignUnknownTitle"), body: t(open ? "spForeign" : checking ? "spSaving" : "spForeignUnknown"), missing: t("spForeign"),
+        title: t(open ? "spForeignTitle" : foreign.tab === this.tab ? "spSaveUnknownTitle" : "spForeignUnknownTitle"),
+        body: t(open ? "spForeign" : checking ? "spSaving" : foreign.tab === this.tab ? "spSaveUnknown" : "spForeignUnknown"), missing: t("spForeign"),
         actions: open || checking ? [] : [{id: "foreign-read", label: t("spForeignRead"), primary: true}]};
     }
     switch (flow.flow) {

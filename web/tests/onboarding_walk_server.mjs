@@ -24,7 +24,10 @@ export const codexAccount = {id: "acc1", label: "Work", status: "ready", credent
 const petWorkspace = () => mock.petOnSSH ? sshPetWorkspace : localPetWorkspace;
 
 export let mock;
+// Guide create operations: op -> {kind, fingerprint, object, busy}.
+const operations = new Map();
 export function reset(overrides = {}) {
+  operations.clear();
   mock = {
     dismissedAt: null, language: "en-US",
     pet: {enabled: false, activated: false, name: "", model: false, intro: "", introStatus: "", introTurn: ""},
@@ -64,6 +67,42 @@ function failing(kind) {
   const status = mock.failWrites?.[kind];
   if (status) delete mock.failWrites[kind];
   return status;
+}
+// A save of that kind goes through once, but a proxy in between answers the
+// browser with this status (502) instead of the server's 201.
+function masked(kind) {
+  const status = mock.maskWrites?.[kind];
+  if (status) delete mock.maskWrites[kind];
+  return status;
+}
+
+// The guide's creates carry onboarding_operation_id, like the real server:
+// one object per (kind, operation); a retry with the same content gets it
+// back (200, replayed), other content is refused (409). Retries of one
+// operation wait for the attempt in progress. Creates without it are
+// ordinary and always make a new object.
+async function guideCreate(kind, payload, json, create) {
+  const op = payload.onboarding_operation_id;
+  if (!op) return create();
+  const {onboarding_operation_id: _op, ssh_password: password, ...content} = payload;
+  const fingerprint = JSON.stringify({kind, ...content, password: Boolean(password)});
+  const previous = operations.get(op)?.busy || Promise.resolve();
+  let done;
+  const busy = new Promise(resolve => { done = resolve; });
+  const record = operations.get(op) || {};
+  operations.set(op, {...record, busy});
+  await previous;
+  try {
+    const current = operations.get(op);
+    if (current.object) {
+      if (current.kind === kind && current.fingerprint === fingerprint) return json({ok: true, [kind]: current.object, replayed: true});
+      return json({ok: false, error: "onboarding_operation_conflict", message: "This guide save was already made with other content", object_id: current.object.id}, 409);
+    }
+    const response = await create(object => Object.assign(operations.get(op), {kind, fingerprint, object}));
+    return response;
+  } finally {
+    done();
+  }
 }
 
 function onboardingPet() {
@@ -182,25 +221,41 @@ const server = createServer(async (request, response) => {
     const payload = await body();
     mock.projectPosts.push(payload);
     await gateWrite("project", "before");
-    const failed = failing("project");
-    if (failed) return json({ok: false, error: "rejected", message: "Could not create the project"}, failed);
-    const project = {id: `project_${mock.projects.length + 1}`, name: payload.name, project_type: payload.project_type, description: "", created_at: now(), updated_at: now()};
-    mock.projects.push(project);
-    await gateWrite("project", "after");
-    return json({project}, 201);
+    return guideCreate("project", payload, json, async bind => {
+      const failed = failing("project");
+      if (failed) return json({ok: false, error: "rejected", message: "Could not create the project"}, failed);
+      const project = {id: `project_${mock.projects.length + 1}`, name: payload.name, project_type: payload.project_type, description: "", created_at: now(), updated_at: now()};
+      mock.projects.push(project);
+      bind?.(project);
+      await gateWrite("project", "after");
+      const proxy = masked("project");
+      if (proxy) {
+        response.writeHead(proxy, {"Content-Type": "text/html"});
+        return response.end("<html>Bad Gateway</html>");
+      }
+      return json({project}, 201);
+    });
   }
   if (pathname === "/api/v1/projects") return json({projects: [...mock.projects].reverse(), has_more: false});
   if (pathname === "/api/v1/workspaces" && method === "POST") {
     const payload = await body();
     mock.workspacePosts.push(payload);
     await gateWrite("workspace", "before");
-    const failed = failing("workspace");
-    if (failed) return json({ok: false, error: "rejected", message: "Could not add the workspace"}, failed);
-    const workspace = {id: `workspace_${mock.workspaces.length + 1}`, project_id: payload.project_id, name: payload.name || "Main", root_path: payload.root_path,
-      transport: "native", locality: payload.locality || "local", health: "ready", capabilities: {codex: {status: "ready", version: "codex-cli 1.2.3"}}, created_at: now(), updated_at: now()};
-    mock.workspaces.push(workspace);
-    await gateWrite("workspace", "after");
-    return json({workspace}, 201);
+    return guideCreate("workspace", payload, json, async bind => {
+      const failed = failing("workspace");
+      if (failed) return json({ok: false, error: "rejected", message: "Could not add the workspace"}, failed);
+      const workspace = {id: `workspace_${mock.workspaces.length + 1}`, project_id: payload.project_id, name: payload.name || "Main", root_path: payload.root_path,
+        transport: "native", locality: payload.locality || "local", health: "ready", capabilities: {codex: {status: "ready", version: "codex-cli 1.2.3"}}, created_at: now(), updated_at: now()};
+      mock.workspaces.push(workspace);
+      bind?.(workspace);
+      await gateWrite("workspace", "after");
+      const proxy = masked("workspace");
+      if (proxy) {
+        response.writeHead(proxy, {"Content-Type": "text/html"});
+        return response.end("<html>Bad Gateway</html>");
+      }
+      return json({workspace}, 201);
+    });
   }
   const edit = pathname.match(/^\/api\/v1\/workspaces\/([^/]+)$/);
   if (edit && method === "PUT") {
@@ -231,14 +286,25 @@ const server = createServer(async (request, response) => {
     const payload = await body();
     mock.taskPosts.push(payload);
     await gateWrite("task", "before");
-    const failed = failing("task");
-    if (failed) return json({ok: false, error: "rejected", message: "Could not create the task"}, failed);
-    const task = {id: `task_${mock.tasks.length + 1}`, code: `task-00${mock.tasks.length + 1}`, project_id: payload.project_id, workspace_id: payload.workspace_id,
-      title: payload.title, status: "waiting_user", collaboration_mode: "single", max_agents: 1, original_request: payload.request, current_goal: payload.request,
-      runtime_config_snapshot_id: "runtime-1", total_tokens: 0, created_at: now(), updated_at: now()};
-    mock.tasks.push(task);
-    await gateWrite("task", "after");
-    return json({task, started: false}, 201);
+    return guideCreate("task", payload, json, async bind => {
+      const failed = failing("task");
+      if (failed) return json({ok: false, error: "rejected", message: "Could not create the task"}, failed);
+      const task = {id: `task_${mock.tasks.length + 1}`, code: `task-00${mock.tasks.length + 1}`, project_id: payload.project_id, workspace_id: payload.workspace_id,
+        title: payload.title, status: "waiting_user", collaboration_mode: "single", max_agents: 1, original_request: payload.request, current_goal: payload.request,
+        runtime_config_snapshot_id: "runtime-1", total_tokens: 0, created_at: now(), updated_at: now()};
+      mock.tasks.push(task);
+      // Each Task made here is started once (the real server starts it,
+      // and a replay never starts it again).
+      if (payload.start_mode !== "manual") mock.taskStarts = (mock.taskStarts || 0) + 1;
+      bind?.(task);
+      await gateWrite("task", "after");
+      const proxy = masked("task");
+      if (proxy) {
+        response.writeHead(proxy, {"Content-Type": "text/html"});
+        return response.end("<html>Bad Gateway</html>");
+      }
+      return json({task, started: false}, 201);
+    });
   }
   if (pathname === "/api/v1/tasks") {
     const petTask = mock.petTask ? [{id: "task_pet", code: "task-pet", project_id: "project_pet", workspace_id: petWorkspace().id, title: "Pet", status: "waiting_user", created_at: now(), updated_at: now()}] : [];
