@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -65,4 +66,69 @@ func TestToolsOfAWebOrPrivateChatTurnThatAGroupTopicJoins(t *testing.T) {
 		h.executor.release <- struct{}{}
 		waitForTaskStatus(t, h.database, h.work.ID, domain.TaskWaitingUser)
 	}
+}
+
+// A Web-started Turn of a Task bound to groups A and B takes a topic message
+// from each live. The answer to B carries a file and the answer to A does
+// not: the file goes out once, to B's topic, after B's text, and nothing of
+// it reaches A.
+func TestAFileAnswerGoesOnlyToTheGroupItNames(t *testing.T) {
+	h := newMultiSourceHarness(t)
+	for _, conversationID := range []string{h.groupA.ID, h.groupB.ID} {
+		h.mustBind(h.work.ID, conversationID, "")
+	}
+	h.webMessage(h.work.ID, "Web：把结果发到群里")
+	turn := h.nextTurn(h.work.ID)
+	token := h.token(turn)
+	var live []domain.LiveInboxMessage
+	var cursor int64
+	receiptA := h.group(h.groupA, "file-a", "omt_file_a", "A：结论是什么")
+	receiptB := h.group(h.groupB, "file-b", "omt_file_b", "B：把报告发我")
+	h.takeLive(token, &cursor, &live, 2)
+	report, err := h.database.CreateAttachment(h.ctx, h.work.ID, "report.txt", "text/plain", []byte("fixture report"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcp := h.server.URL + "/api/v1/agent/channel/mcp"
+	for _, args := range []map[string]any{
+		{"message": "FILE-B 报告见附件", "inbound_receipt_id": receiptB.ID, "attachment_ids": []string{report.ID}},
+		{"message": "FILE-A 结论是通过", "inbound_receipt_id": receiptA.ID},
+	} {
+		if result := coreMCPCallTool(t, mcp, token, "channel_reply", args); result.IsError {
+			t.Fatalf("reply %v: %#v", args, result)
+		}
+	}
+	deliveries, err := h.database.ChannelDeliveries(h.ctx, h.instance.ID, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var textB, fileB, textA int64
+	var files int
+	for _, delivery := range deliveries {
+		target, err := h.database.ChannelDeliveryTarget(h.ctx, delivery.ConversationID, delivery.SourceEventSequence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case delivery.SemanticPayload["attachment_id"] == report.ID:
+			files++
+			if delivery.ConversationID != h.groupB.ID || target["thread_id"] != "omt_file_b" || target["reply_message_id"] != "message-file-b" {
+				t.Fatalf("the file went to %s %v", delivery.ConversationID, target)
+			}
+			fileB = delivery.StreamSequence
+		case delivery.SemanticPayload["text"] == "FILE-B 报告见附件":
+			textB = delivery.StreamSequence
+		case delivery.SemanticPayload["text"] == "FILE-A 结论是通过":
+			if delivery.ConversationID != h.groupA.ID || target["thread_id"] != "omt_file_a" {
+				t.Fatalf("A's answer went to %s %v", delivery.ConversationID, target)
+			}
+			textA = delivery.StreamSequence
+		}
+	}
+	if files != 1 || textB == 0 || textA == 0 || fileB != textB+1 {
+		t.Fatalf("files=%d B text=%d B file=%d A text=%d", files, textB, fileB, textA)
+	}
+	t.Logf("evidence FILE-B text + report.txt -> group B / omt_file_b / message-file-b (file right after the text); FILE-A text only -> group A / omt_file_a; files to A: 0")
+	h.executor.release <- struct{}{}
+	waitForTaskStatus(t, h.database, h.work.ID, domain.TaskWaitingUser)
 }
