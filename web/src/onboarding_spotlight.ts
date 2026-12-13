@@ -3,12 +3,14 @@
 // needs and the guide's own controls), lets that area's edge breathe, and
 // puts a bubble beside it with the step number, what to do and why.
 //
-// It never clicks or submits anything itself. The hole is cut with an
-// evenodd clip-path, which also cuts hit testing, so the page under the hole
-// takes clicks and typing exactly as without the guide while everything else
-// stays out of reach. Inside a native modal dialog the layer moves into that
-// dialog, the only place the page still takes input. "Hide" (or Escape in the
-// bubble) removes it at once.
+// It never clicks or submits anything itself. Each target gets its own hole,
+// cut with an evenodd clip-path, which also cuts hit testing, so the page
+// under a hole takes clicks and typing exactly as without the guide while
+// everything else, including whatever lies between two targets, stays out of
+// reach. A form can only be submitted from the step whose area holds its
+// submit button, so Enter in a field cannot skip ahead. Inside a native modal
+// dialog the layer moves into that dialog, the only place the page still
+// takes input. "Hide" (or Escape in the bubble) removes it at once.
 
 export interface SpotAction {
   id: string;
@@ -23,7 +25,7 @@ export interface SpotStep {
   total: number;
   title: string;
   body: string;
-  /** The area to use; several elements make one hole around all of them. */
+  /** The area to use; each element gets its own hole. */
   targets: () => Element[];
   /** Further elements that stay usable, e.g. a menu the area opens. */
   allow?: () => Element[];
@@ -32,6 +34,8 @@ export interface SpotStep {
   missing: string;
   /** A result to report in the bubble, e.g. a failed save. */
   status?: string;
+  /** Dim the whole page with no hole (a save being confirmed). */
+  block?: boolean;
 }
 
 export interface SpotLabels {
@@ -61,6 +65,29 @@ function focusable(root: Element): HTMLElement | null {
 
 type Box = {left: number; top: number; right: number; bottom: number};
 
+// The union of boxes as disjoint rectangles. Overlapping holes drawn as
+// separate evenodd subpaths would cancel out where they overlap; cells of
+// the grid their edges make never overlap, and each row's covered cells
+// merge into runs.
+export function unionBoxes(boxes: Box[]): Box[] {
+  if (boxes.length < 2) return boxes;
+  const xs = [...new Set(boxes.flatMap(box => [box.left, box.right]))].sort((a, b) => a - b);
+  const ys = [...new Set(boxes.flatMap(box => [box.top, box.bottom]))].sort((a, b) => a - b);
+  const result: Box[] = [];
+  for (let row = 0; row + 1 < ys.length; row++) {
+    const top = ys[row], bottom = ys[row + 1];
+    let run: Box | null = null;
+    for (let column = 0; column + 1 < xs.length; column++) {
+      const left = xs[column], right = xs[column + 1];
+      const covered = boxes.some(box => box.left <= left && box.right >= right && box.top <= top && box.bottom >= bottom);
+      if (covered && run && run.right === left) run.right = right;
+      else if (covered) result.push(run = {left, top, right, bottom});
+      else run = null;
+    }
+  }
+  return result;
+}
+
 export class Spotlight {
   private root: HTMLElement | null = null;
   private shade!: HTMLElement;
@@ -74,8 +101,10 @@ export class Spotlight {
   private scrolled = "";
   private focusedKey = "";
   private missingNow = false;
+  private parts: HTMLElement[] = [];
   private readonly onFocus = (event: FocusEvent) => this.keepFocus(event);
   private readonly onKey = (event: KeyboardEvent) => this.keydown(event);
+  private readonly onSubmit = (event: SubmitEvent) => this.guardSubmit(event);
 
   constructor(private labels: SpotLabels, private onAction: (id: string) => void) {}
 
@@ -104,8 +133,10 @@ export class Spotlight {
     if (!this.root) return;
     document.removeEventListener("focusin", this.onFocus, true);
     document.removeEventListener("keydown", this.onKey, true);
+    document.removeEventListener("submit", this.onSubmit, true);
     this.root.remove();
     this.root = null;
+    this.parts = [];
     this.geometry = this.content = this.signature = this.scrolled = this.focusedKey = "";
   }
 
@@ -128,6 +159,7 @@ export class Spotlight {
     this.root = root;
     document.addEventListener("focusin", this.onFocus, true);
     document.addEventListener("keydown", this.onKey, true);
+    document.addEventListener("submit", this.onSubmit, true);
   }
 
   private readonly tick = () => {
@@ -172,15 +204,17 @@ export class Spotlight {
       right: (rect.right - frame.left) / scale, bottom: (rect.bottom - frame.top) / scale,
     });
     const targets = this.targets();
-    const rects = targets.map(element => element.getBoundingClientRect()).filter(rect => rect.width > 0 && rect.height > 0);
-    const missing = rects.length === 0;
+    const block = Boolean(step.block);
+    const rects = block ? [] : targets.map(element => element.getBoundingClientRect()).filter(rect => rect.width > 0 && rect.height > 0);
+    const missing = !block && rects.length === 0;
+    root.classList.toggle("ob-spot-block", block);
     if (missing !== this.missingNow) {
       this.missingNow = missing;
       root.classList.toggle("ob-spot-missing", missing);
       this.geometry = "";
     }
     this.render(step);
-    if (!missing && this.scrolled !== step.key) {
+    if (!missing && !block && this.scrolled !== step.key) {
       this.scrolled = step.key;
       const first = targets[0].getBoundingClientRect();
       if (first.top < 0 || first.bottom > innerHeight || first.left < 0 || first.right > innerWidth) {
@@ -188,21 +222,45 @@ export class Spotlight {
         return;
       }
     }
-    const boxes = rects.map(local);
+    const round = (value: number) => Math.round(value * 10) / 10;
+    // One hole per target: what lies between two targets stays dimmed and
+    // out of reach. hole is their outline, which the bubble keeps clear of.
+    const boxes = rects.map(local).map(box => ({
+      left: round(Math.max(0, box.left - PAD)), top: round(Math.max(0, box.top - PAD)),
+      right: round(Math.min(width, box.right + PAD)), bottom: round(Math.min(height, box.bottom + PAD)),
+    }));
     const hole: Box | null = missing ? null : {
-      left: Math.max(0, Math.min(...boxes.map(box => box.left)) - PAD), top: Math.max(0, Math.min(...boxes.map(box => box.top)) - PAD),
-      right: Math.min(width, Math.max(...boxes.map(box => box.right)) + PAD), bottom: Math.min(height, Math.max(...boxes.map(box => box.bottom)) + PAD),
+      left: Math.min(...boxes.map(box => box.left)), top: Math.min(...boxes.map(box => box.top)),
+      right: Math.max(...boxes.map(box => box.right)), bottom: Math.max(...boxes.map(box => box.bottom)),
     };
-    const extras = missing ? [] : this.allowed().map(element => local(element.getBoundingClientRect()));
+    const extras = missing ? [] : this.allowed().map(element => local(element.getBoundingClientRect()))
+      .map(box => ({left: round(box.left), top: round(box.top), right: round(box.right), bottom: round(box.bottom)}));
     const bw = this.bubble.offsetWidth, bh = this.bubble.offsetHeight;
-    const key = JSON.stringify([width, height, bw, bh, hole && [hole.left, hole.top, hole.right, hole.bottom].map(Math.round), extras.map(box => [box.left, box.top, box.right, box.bottom].map(Math.round))]);
+    const flat = (list: Box[]) => list.map(box => [box.left, box.top, box.right, box.bottom].map(Math.round));
+    const key = JSON.stringify([block, width, height, bw, bh, flat(missing ? [] : boxes), flat(extras)]);
     if (key === this.geometry) return;
     this.geometry = key;
-    const round = (value: number) => Math.round(value * 10) / 10;
-    if (hole) {
-      const holes = [hole, ...extras].map(box => `M${round(box.left)} ${round(box.top)}H${round(box.right)}V${round(box.bottom)}H${round(box.left)}Z`).join("");
+    if (block) {
+      this.shade.style.clipPath = "none";
+      for (const part of this.parts.splice(0)) part.remove();
+    } else if (hole) {
+      const holes = unionBoxes([...boxes, ...extras]).map(box => `M${box.left} ${box.top}H${box.right}V${box.bottom}H${box.left}Z`).join("");
       this.shade.style.clipPath = `path(evenodd, "M0 0H${width}V${height}H0Z${holes}")`;
-      Object.assign(this.ring.style, {left: `${hole.left}px`, top: `${hole.top}px`, width: `${hole.right - hole.left}px`, height: `${hole.bottom - hole.top}px`});
+      const at = (element: HTMLElement, box: Box) => Object.assign(element.style, {left: `${box.left}px`, top: `${box.top}px`, width: `${box.right - box.left}px`, height: `${box.bottom - box.top}px`});
+      at(this.ring, hole);
+      // Several targets: the outline only places things, each hole gets
+      // its own breathing edge.
+      const split = boxes.length > 1;
+      this.ring.classList.toggle("ob-spot-ring-outline", split);
+      while (this.parts.length < (split ? boxes.length : 0)) {
+        const part = document.createElement("div");
+        part.className = "ob-spot-ring ob-spot-ring-part";
+        part.setAttribute("aria-hidden", "true");
+        this.ring.after(part);
+        this.parts.push(part);
+      }
+      for (const part of this.parts.splice(split ? boxes.length : 0)) part.remove();
+      this.parts.forEach((part, index) => at(part, boxes[index]));
     }
     this.place(hole, width, height, bw, bh);
     this.settleFocus(step, targets);
@@ -296,6 +354,22 @@ export class Spotlight {
     const bubble = this.bubble.querySelector<HTMLElement>(".ob-spot-actions button:last-child");
     const next = fromArea || !area ? bubble : area;
     if (next) queueMicrotask(() => next.focus());
+  }
+
+  // A form under the layer submits only from the step whose area holds its
+  // submit button: Enter in a field on an earlier step (which submits with
+  // the form's default button) or a button outside the holes does nothing.
+  private guardSubmit(event: SubmitEvent): void {
+    if (!this.step || this.missingNow) return;
+    const form = event.target as HTMLFormElement;
+    const areas = [...this.targets(), ...this.allowed()];
+    const submitter = event.submitter;
+    const allowed = submitter ? areas.some(area => area.contains(submitter))
+      : areas.some(area => [...form.querySelectorAll("button[type=submit],input[type=submit],button:not([type])")].some(button => area.contains(button)));
+    if (allowed) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    this.bubble.querySelector<HTMLElement>("#ob-spot-title")?.focus({preventScroll: true});
   }
 
   private keydown(event: KeyboardEvent): void {

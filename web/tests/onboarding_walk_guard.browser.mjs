@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import {setTimeout as delay} from "node:timers/promises";
-import {codexAccount, launchBrowser, mock, now, providerModel, reset, startServer} from "./onboarding_walk_server.mjs";
+import {bubble, codexAccount, launchBrowser, mock, next, now, providerModel, reset, startServer, waitStep} from "./onboarding_walk_server.mjs";
 
-// What the task-1106 review asked of the pet's first wake (M1–M3, S),
+// What the task-1106 review asked the setup guide to hold to (M1–M7, S),
 // against the isolated fake server: a wake never switches a pet off or
 // overrides one that is already awake, a failed introduction is retried
-// only on request and a reload shows this wake's, and a late status read
-// never undoes the owner's model. Real source choices on the pet settings
-// page reach the wake request as chosen.
+// only on request and a reload shows this wake's, late answers never undo
+// the owner's choice or send them to the wrong step, a save is confirmed
+// before the walk moves on, the mask lets nothing but the area through
+// (mouse or Enter), and a hidden walk leaves the forms alone. Real source
+// choices on the pet settings page reach the wake request as chosen.
 const server = await startServer();
 const {url} = server;
 const browser = await launchBrowser();
@@ -31,6 +33,7 @@ function hold(page, match) {
     },
   };
 }
+const guideRead = (target, method) => target.pathname === "/api/v1/onboarding" && method === "GET";
 const petStatusRead = (target, method) => target.pathname === "/api/v1/onboarding/pet" && method === "GET";
 
 async function newPage(options = {}) {
@@ -52,6 +55,16 @@ async function wake(page) {
   await page.locator("#pet-enabled").check();
   await page.locator("#pet-first-wake-button").click();
   await page.locator('#pet-first-wake[data-state="done"]').waitFor();
+}
+
+// Whether a click at the center of selector would reach it or the shade.
+function hitAt(page, selector) {
+  return page.evaluate(selector => {
+    const target = document.querySelector(selector);
+    const rect = target.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return hit === target || target.contains(hit) ? "target" : hit?.closest(".ob-spot-shade") ? "shade" : hit?.closest(".ob-spot-bubble") ? "bubble" : hit?.outerHTML.slice(0, 60);
+  }, selector);
 }
 
 try {
@@ -138,6 +151,150 @@ try {
     await context.close();
   }
 
+  // M3b. "Return to setup and create the first task" right after the wake,
+  // before any guide read has it: the guide opens on step 3 (the wake's own
+  // result decides, as it decided the button), and later reads keep it.
+  reset();
+  {
+    const {context, page, errors} = await newPage();
+    await page.goto(url);
+    const dialog = page.locator("dialog.onboarding-dialog[open]");
+    await dialog.locator("#onboarding-pet-go").click();
+    await waitStep(page, "look", "M3b pet look");
+    const reads = hold(page, guideRead);
+    await reads.start();
+    await next(page);
+    await waitStep(page, "Name", "M3b identity");
+    await next(page);
+    await waitStep(page, "model", "M3b model");
+    await next(page);
+    await waitStep(page, "Enable it yourself", "M3b enable");
+    await page.locator("#pet-enabled").check();
+    await waitStep(page, "wake", "M3b wake");
+    await page.locator("#pet-first-wake-button").click();
+    await page.locator('#pet-first-wake[data-state="done"]').waitFor();
+    const back = page.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup and create the first task"});
+    await back.click();
+    await dialog.waitFor();
+    assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "the return button led to step 2");
+    await reads.release();
+    await delay(400);
+    assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "a later read moved the guide back");
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
+  // M5. The read after "Create project" is slow: the walk waits on the save
+  // (whole page dimmed, "New project" out of reach) instead of offering it
+  // again, then goes on to the new project.
+  reset();
+  Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi"});
+  {
+    const {context, page, errors} = await newPage();
+    await page.goto(url);
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+    await waitStep(page, "Create a project", "M5 new");
+    await page.locator('[data-dialog="project"]').first().click();
+    await waitStep(page, "Name the project", "M5 name");
+    await page.locator("#project-name").fill("Docs site");
+    await next(page);
+    await waitStep(page, "type", "M5 type");
+    await next(page);
+    await waitStep(page, "Create the project", "M5 create");
+    const reads = hold(page, guideRead);
+    await reads.start();
+    await page.locator("#project-dialog .dialog-actions .primary").click();
+    await waitStep(page, "Checking what you saved", "M5 confirming");
+    await page.locator('.project-row[data-project="project_1"]').waitFor();
+    assert.ok(["shade", "bubble"].includes(await hitAt(page, '[data-dialog="project"]')), "New project stayed clickable while the save was confirmed");
+    assert.equal(await page.locator(".ob-spot").evaluate(root => root.classList.contains("ob-spot-block")), true);
+    await delay(300);
+    assert.notEqual(await page.locator("#ob-spot-title").textContent(), "Create a project", "a slow read offered New project again");
+    await reads.release();
+    await waitStep(page, "Open the project", "M5 next");
+    assert.equal(mock.projectPosts.length, 1);
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
+  // M6 + M7 share a project with two workspaces: A comes first in the form,
+  // B is the newer one the walk preselects.
+  const twoWorkspaces = () => {
+    reset();
+    Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi"});
+    mock.projects.push({id: "project_a", name: "Alpha", project_type: "folder", created_at: now(), updated_at: now()});
+    const capabilities = {codex: {status: "ready", version: "codex-cli 1.2.3"}};
+    mock.workspaces.push({id: "workspace_A", project_id: "project_a", name: "Older", root_path: "/srv/a", transport: "native", locality: "local", health: "ready", capabilities, created_at: "2026-01-01T00:00:00Z"});
+    mock.workspaces.push({id: "workspace_B", project_id: "project_a", name: "Newer", root_path: "/srv/b", transport: "native", locality: "local", health: "ready", capabilities, created_at: "2026-06-01T00:00:00Z"});
+  };
+
+  // M6. On "Say what to do" only the title and goal take input: the
+  // workspace select between them is under the mask, and Enter in a field
+  // does not create the task before the create step.
+  twoWorkspaces();
+  {
+    const {context, page, errors} = await newPage();
+    await page.goto(url);
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+    await waitStep(page, "Create a task", "M6 new");
+    await page.locator('[data-dialog="task"]').first().click();
+    await waitStep(page, "Choose the project and workspace", "M6 where");
+    assert.equal(await page.locator("#task-workspace").inputValue(), "workspace_B", "the walk preselects the newest workspace");
+    await next(page);
+    await waitStep(page, "Check the model", "M6 runtime");
+    await next(page);
+    await waitStep(page, "Say what to do", "M6 content");
+    await delay(150);
+    assert.equal(await hitAt(page, '#task-form input[name="title"]'), "target");
+    assert.equal(await hitAt(page, '#task-form textarea[name="request"]'), "target");
+    assert.equal(await hitAt(page, "#task-workspace"), "shade", "the workspace select between the two fields took clicks");
+    assert.equal(await page.locator(".ob-spot-ring-part").count(), 2, "one edge per field");
+    await page.locator('#task-form input[name="title"]').fill("Look around");
+    await page.locator('#task-form textarea[name="request"]').fill("Read only, please.");
+    assert.equal(await page.locator("#task-form").evaluate(form => form.checkValidity()), true, "the form must be valid, so only the guide can stop Enter");
+    await page.locator('#task-form input[name="title"]').press("Enter");
+    await delay(300);
+    assert.equal(mock.taskPosts.length, 0, "Enter created the task before the create step");
+    assert.equal(await page.locator("#task-dialog[open]").count(), 1);
+    assert.equal(await page.locator("#ob-spot-title").textContent(), "Say what to do");
+    await next(page);
+    await waitStep(page, "Create it yourself", "M6 create");
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    assert.equal(mock.taskPosts.length, 1);
+    assert.equal(mock.taskPosts[0].workspace_id, "workspace_B");
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
+  // M7. With the task walk hidden, Create Task keeps the form's own default
+  // and the owner's pick, and Enter submits as it always does.
+  twoWorkspaces();
+  {
+    const {context, page, errors} = await newPage();
+    await page.goto(url);
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+    await waitStep(page, "Create a task", "M7 new");
+    await bubble(page).getByRole("button", {name: "Hide for now"}).click();
+    await page.locator(".ob-spot").waitFor({state: "detached"});
+    await page.locator('[data-dialog="task"]').first().click();
+    await page.locator("#task-dialog[open]").waitFor();
+    assert.equal(await page.locator("#task-workspace option").first().getAttribute("value"), "workspace_A");
+    await delay(300);
+    assert.equal(await page.locator("#task-workspace").inputValue(), "workspace_A", "a hidden walk changed the workspace");
+    await page.locator('#task-form input[name="title"]').fill("My own task");
+    await page.locator('#task-form textarea[name="request"]').fill("Something else.");
+    await page.locator("#task-workspace").selectOption("workspace_A");
+    await delay(300);
+    assert.equal(await page.locator("#task-workspace").inputValue(), "workspace_A");
+    await page.locator('#task-form input[name="title"]').press("Enter");
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    assert.equal(mock.taskPosts.length, 1, "Enter did not submit with the walk hidden");
+    assert.equal(mock.taskPosts[0].workspace_id, "workspace_A");
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
   // S1. The settings page's model picker: a managed Codex account's model
   // reaches the wake as chosen (official, managed, that account, its model).
   reset({dismissedAt: now(), codexAccounts: [codexAccount]});
@@ -174,7 +331,7 @@ try {
     await context.close();
   }
 
-  console.log("Onboarding walk guards passed (old tab wake keeps the awake pet and saves nothing, reload restores this wake's introduction, failed introduction retried once on request, late status read keeps the owner's model, managed Codex account and SSH-only agy reach the wake request)");
+  console.log("Onboarding walk guards passed (old tab wake keeps the awake pet and saves nothing, reload restores this wake's introduction, failed introduction retried once on request, late status read keeps the owner's model, return after wake opens step 3 and stays, slow read after Create project holds the walk, per-field holes and no Enter submit before the create step, hidden walk leaves the task form alone, managed Codex account and SSH-only agy reach the wake request)");
 } finally {
   await browser.close();
   await server.close();

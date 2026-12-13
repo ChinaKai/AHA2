@@ -201,6 +201,8 @@ const copy: Record<string, Record<string, string>> = {
     "spTaskCreate": "检查无误后点「创建任务」立即开始，或「创建，稍后启动」。失败时表单里会提示，改好再点。",
     "spTaskNotReady": "还没有可用的项目和工作区。先回首装引导准备好再来。",
     "spTaskMissing": "回到任务列表页继续这一步。",
+    "spSavingTitle": "正在确认刚才的保存",
+    "spSaving": "正在向服务器核对刚保存的结果，确认后自动进入下一步。",
     "exampleTitle": "认识这个工作区",
     "exampleRequest": "只读查看这个工作区，介绍目录结构，并告诉我你能帮我做什么。请勿修改文件。",
     "spTourChatTitle": "主对话",
@@ -410,6 +412,8 @@ const copy: Record<string, Record<string, string>> = {
     "spTaskCreate": "When it looks right, choose Create Task to start now, or Create, start later. If it fails, the form says why; fix it and try again.",
     "spTaskNotReady": "There's no usable project and workspace yet. Return to setup to prepare them first.",
     "spTaskMissing": "Go back to the task list to continue this step.",
+    "spSavingTitle": "Checking what you saved",
+    "spSaving": "Checking the save with the server; the next step follows once it is confirmed.",
     "exampleTitle": "Get to know this workspace",
     "exampleRequest": "Look through this workspace read-only, describe its folder structure, and tell me what you can help me with. Do not modify any files.",
     "spTourChatTitle": "Conversation",
@@ -657,6 +661,13 @@ export class OnboardingChecklist {
   // A fresh tab found a closed tab's progress and is asking whether a live
   // tab still owns it; the guide stays out of sight meanwhile.
   private offerPending = false;
+  // The walk's dialog that just closed, until a read made after it closed
+  // confirms what it saved: the step held meanwhile, so a slow read can't
+  // bring back "New project" and invite a second save.
+  private saving = "";
+  // Back from the pet walk with the wake not yet in a read: the read that
+  // shows it moves the guide on to the first task.
+  private petReturn = false;
 
   constructor(private navigation: OnboardingNavigation) {
     if (this.channel) this.channel.onmessage = ({data}) => {
@@ -809,7 +820,10 @@ export class OnboardingChecklist {
       // Back from a walk: the step that walk belongs to, or the next one
       // once it is done.
       const flow = this.flow?.flow;
-      const next = flow === "pet" ? (this.view?.pet?.activated ? 2 : 1)
+      // The pet walk's own result (the wake on the settings page, or the
+      // read) decides, as it decides the bar's "create the first task".
+      this.petReturn = flow === "pet";
+      const next = flow === "pet" ? (this.flowDone("pet") ? 2 : 1)
         : flow === "project" ? 2
         : flow === "task" ? 2
         : flow === "tour" || this.barPage === "task-first" ? 3 : -1;
@@ -858,8 +872,10 @@ export class OnboardingChecklist {
     this.health = createModelHealthState();
   }
 
-  refresh(recheck = false): Promise<void> {
-    if (this.load && (!recheck || this.loadRefresh)) return this.load;
+  /** fresh starts a new read even while one is under way (which may predate a save). */
+  refresh(recheck = false, fresh = false): Promise<void> {
+    if (this.load && !fresh && (!recheck || this.loadRefresh)) return this.load;
+    if (fresh) recheck ||= Boolean(this.load && this.loadRefresh);
     const generation = this.generation;
     // Only the newest read may update the view: a slower plain read that
     // started before a Recheck must not put a just-detected CLI back to missing.
@@ -891,6 +907,10 @@ export class OnboardingChecklist {
       this.sourceKey = (ready.some(item => item.key === this.sourceKey) ? this.sourceKey : "") || view.recommended?.key || ready[0]?.key || "";
       if (this.step < 0) this.step = this.firstOpenStep();
       if (!this.stepAllowed(this.step)) this.step = this.firstOpenStep();
+      if (this.petReturn && view.pet?.activated) {
+        this.petReturn = false;
+        if (this.step === 1 && this.stepAllowed(2)) this.step = 2;
+      }
     }).catch(() => {
       if (generation === this.generation && seq === this.loadSeq) this.loadFailed = true;
     }).finally(() => {
@@ -1095,22 +1115,43 @@ export class OnboardingChecklist {
   // forget the information steps seen inside it.
   private trackDialogs(): void {
     const open = new Set([...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].map(dialog => dialog.id).filter(Boolean));
-    let closed = false;
+    let closed = "";
     for (const id of this.openDialogs) {
       if (!open.has(id)) {
-        closed = true;
+        closed ||= id;
         const prefix = ({"project-dialog": "proj-", "workspace-dialog": "ws-", "task-dialog": "task-"} as Record<string, string>)[id];
         if (prefix && this.flow) this.flow.seen = this.flow.seen.filter(key => !key.startsWith(prefix) || key === "task-new");
       }
     }
     for (const id of open) {
-      if (!this.openDialogs.has(id) && id === "task-dialog" && this.flow?.flow === "task") this.preselectWorkspace();
+      // Only the walk under way preselects: once hidden (or not yet taken
+      // up in a new tab) the form keeps its own default and the owner's pick.
+      if (!this.openDialogs.has(id) && id === "task-dialog" && this.flow?.flow === "task" && this.walkActive()) this.preselectWorkspace();
     }
     this.openDialogs = open;
     if (closed) {
       this.saveFlow();
-      void this.refresh();
+      const walked = this.walkActive() && ({project: ["project-dialog", "workspace-dialog"], task: ["task-dialog"]} as Record<string, string[]>)[this.flow!.flow]?.includes(closed);
+      if (!walked) {
+        void this.refresh();
+        return;
+      }
+      // Hold the step until a read made after the dialog closed says what
+      // it saved; an older read still under way could predate the save.
+      this.saving = closed;
+      const settle = () => {
+        if (this.saving !== closed) return;
+        this.saving = "";
+        this.scheduleSync();
+      };
+      void this.refresh(false, true).then(settle, settle);
     }
+  }
+
+  /** The walk is on screen: taken up, not hidden, the guide itself closed. */
+  private walkActive(): boolean {
+    const flow = this.flow;
+    return Boolean(flow && !flow.paused && !flow.offer && this.parked && !this.dialog?.open && !(this.dismissed && !this.parkedDone));
   }
 
   private spotAction(action: string): void {
@@ -1200,6 +1241,10 @@ export class OnboardingChecklist {
   }
 
   private flowStep(flow: FlowState): SpotStep | null {
+    if (this.saving) {
+      // Nothing to use meanwhile: the whole page stays dimmed.
+      return {key: "saving", index: 1, total: 1, title: t("spSavingTitle"), body: t("spSaving"), missing: t("spSaving"), targets: () => [], block: true};
+    }
     if (this.flowDone(flow.flow)) return null;
     switch (flow.flow) {
       case "pet": return this.barPage === "pet-settings" ? this.petStep(flow) : null;
