@@ -73,7 +73,7 @@ func newOnboardingPetFixture(t *testing.T, localAgy, localCodex bool) onboarding
 	if localAgy {
 		agy = executable
 	}
-	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(dataDir, "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

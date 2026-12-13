@@ -14,7 +14,6 @@ import (
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
-	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const codexWindow = 258400
@@ -25,7 +24,7 @@ const codexWindow = 258400
 func codexWindowFixture(t *testing.T, transcriptWindow int) windowFixture {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

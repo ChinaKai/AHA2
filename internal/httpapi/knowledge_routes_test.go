@@ -61,7 +61,7 @@ func knowledgeRouteHTTPServer(t *testing.T, manager *knowledgevault.Manager) (*h
 	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(dataDir, "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -58,7 +58,7 @@ type streamHarness struct {
 
 func newStreamHarness(t *testing.T, ttl ...time.Duration) *streamHarness {
 	t.Helper()
-	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "aha.db"))
+	db, err := currentSchemaStoreTemplate.Open(context.Background(), filepath.Join(t.TempDir(), "aha.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -58,7 +58,7 @@ func claudeWindowFixtureWith(t *testing.T, options windowOptions) windowFixture 
 	t.Helper()
 	wireModel, envModel := options.wireModel, options.envModel
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

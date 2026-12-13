@@ -41,7 +41,7 @@ type taskListPerfFixture struct {
 func seedTaskListPerfFixture(tb testing.TB) *taskListPerfFixture {
 	tb.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(tb.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(tb.TempDir(), "aha2.db"))
 	if err != nil {
 		tb.Fatal(err)
 	}

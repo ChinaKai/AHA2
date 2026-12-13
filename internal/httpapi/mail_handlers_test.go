@@ -64,7 +64,7 @@ func newMailAPIFixtureWith(t *testing.T, mutate func(*Config)) *mailAPIFixture {
 	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "aha2.db")
-	database, err := store.Open(ctx, path)
+	database, err := currentSchemaStoreTemplate.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}

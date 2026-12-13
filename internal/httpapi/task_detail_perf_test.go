@@ -36,7 +36,7 @@ func seedTaskDetailPerfFixture(tb testing.TB) *taskDetailPerfFixture {
 	tb.Helper()
 	ctx := context.Background()
 	dbPath := filepath.Join(tb.TempDir(), "aha2.db")
-	database, err := store.Open(ctx, dbPath)
+	database, err := currentSchemaStoreTemplate.Open(ctx, dbPath)
 	if err != nil {
 		tb.Fatal(err)
 	}

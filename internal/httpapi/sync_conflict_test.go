@@ -20,7 +20,7 @@ import (
 func newConflictTestServer(t *testing.T, endpoint string) (*store.Store, *httptest.Server, *http.Client, string) {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

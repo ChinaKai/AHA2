@@ -13,7 +13,6 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
-	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 func TestPasswordChangeInvalidatesOtherSessionsAndOldPassword(t *testing.T) {
@@ -149,7 +148,7 @@ func TestPasswordEndpointsRejectCrossOriginRequests(t *testing.T) {
 
 func newAuthTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	database, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

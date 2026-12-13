@@ -244,7 +244,7 @@ func knowledgeVaultServerAt(t *testing.T, manager *knowledgevault.Manager, dataD
 func knowledgeVaultServerWithCapabilities(t *testing.T, manager *knowledgevault.Manager, dataDir string, capabilities *agentapi.Capabilities) (*httptest.Server, *http.Client, string, *store.Store) {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(dataDir, "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -48,7 +48,7 @@ func newOnboardingCreateFixture(t *testing.T) *onboardingCreateFixture {
 	gitHelper(t, root, "commit", "--allow-empty", "-m", "base")
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "aha2.db")
-	database, err := store.Open(ctx, dbPath)
+	database, err := currentSchemaStoreTemplate.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

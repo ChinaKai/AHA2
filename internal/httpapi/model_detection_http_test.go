@@ -77,7 +77,7 @@ func TestDetectModelsHandlerCancelsProviderRequest(t *testing.T) {
 
 func newModelDetectionHTTPTest(t *testing.T, jobs *modelDetectionJobs) (*httptest.Server, *http.Client, string, domain.Provider) {
 	t.Helper()
-	database, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
+	database, err := currentSchemaStoreTemplate.Open(context.Background(), filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
