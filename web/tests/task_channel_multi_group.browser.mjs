@@ -64,7 +64,7 @@ const channelState = (taskID, selected) => {
   return {
     destinations: order.map(key => ({...conversations[key], target_task_id: owner[key] || "", target_task_code: owner[key] === "t-b" ? "task-902" : owner[key] === "t-a" ? "task-901" : ""})),
     route: routes.length === 1 ? routes[0] : null, routes, selected_conversation_id: id,
-    shared_context_notice: "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务",
+    shared_context_notice: "同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务",
     contacts: contacts[id] || [], members: members[id] || [], topics: topics[id] || [],
   };
 };
@@ -209,7 +209,7 @@ try {
     assert.match(await page.locator(".task-channel-route-item").first().innerText(), /飞书 A · 群聊 · 已连接 · 话题 1 · 联调人 1/);
     assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["a2", "dm"]);
     assert.match(await page.locator('#task-channel-route-form option[value="a2"]').innerText(), /飞书 A · 群聊 · 研发群 · #a2 · 将从 task-902 接管/);
-    assert.match(await page.locator(".task-channel-shared-note").innerText(), /这些群会共享同一个任务的工作上下文/);
+    assert.match(await page.locator(".task-channel-shared-note").innerText(), /同一任务的私聊和各群共享工作上下文/);
     const overflow = await page.locator(".task-channel-tool").evaluate(node => node.scrollWidth - node.clientWidth);
     assert.ok(overflow <= 1, `${label}: panel overflows by ${overflow}px`);
     await page.screenshot({path: resolve(output, `task-channel-multi-group-${label}.png`)});
@@ -438,8 +438,8 @@ try {
     await page.evaluate(() => window.__release("POST"));
     await page.waitForFunction(() => document.querySelectorAll(".task-channel-route-item").length === 3);
     assert.equal(dialogs.length, 1, `${label}: ${JSON.stringify(dialogs)}`);
-    assert.match(dialogs[0], /该群当前绑定 task-902。继续会把这个群转到当前 Task，只转移这个群/);
-    assert.match(dialogs[0], /这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
+    assert.match(dialogs[0], /该群当前绑定 task-902。继续会把它转到当前 Task，只转移这一个会话，不影响两个 Task 的其他绑定/);
+    assert.match(dialogs[0], /同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务/);
     const post = (await requests(page)).find(item => item.method === "POST");
     assert.deepEqual(post.body, {conversation_id: "a2", takeover_from_task_id: "t-b", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
     await page.waitForTimeout(300);
@@ -510,7 +510,7 @@ try {
   await page.locator('[data-task-tool="channel"]').click();
   await page.waitForSelector("#task-channel-contacts-form", {timeout: 8000});
   await page.waitForFunction(() => document.querySelector(".task-channel-bound h3")?.textContent.includes("Bound channels"));
-  assert.match(await page.locator(".task-channel-shared-note").innerText(), /These groups share one Task's working context/);
+  assert.match(await page.locator(".task-channel-shared-note").innerText(), /A Task's private chat and groups share its working context/);
   assert.match(await page.locator(".task-channel-route-item").first().innerText(), /飞书 A · Group chat · Connected · Topic 1 · Contacts 1/);
   assert.match(await page.locator('label:has(select[name="conversation_id"])').innerText(), /Add channel/);
   // Draft notices in English.
