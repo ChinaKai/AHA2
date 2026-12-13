@@ -30,6 +30,10 @@ const (
 	ChannelRouteErrorTargetRequired   = "channel_target_required"
 	ChannelRouteErrorTargetInvalid    = "channel_target_invalid"
 	ChannelRouteErrorRouteChanged     = "channel_route_changed"
+	// ChannelRouteErrorReceiptRequired refuses a call that would default to
+	// "the Turn's channel message" when the Turn has received messages from
+	// more than one conversation or topic. Targets list each receipt.
+	ChannelRouteErrorReceiptRequired = "channel_receipt_required"
 )
 
 // ChannelRouteTarget describes one bound conversation in errors and listings.
@@ -41,6 +45,10 @@ type ChannelRouteTarget struct {
 	InstanceName   string `json:"instance_name"`
 	EndpointKind   string `json:"endpoint_kind"`
 	DisplayName    string `json:"display_name"`
+	// ReceiptID and ThreadID name one inbound message when a refusal lists
+	// the messages a Turn received instead of bound conversations.
+	ReceiptID string `json:"inbound_receipt_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
 }
 
 func (target ChannelRouteTarget) Label() string {
@@ -70,7 +78,14 @@ func (err *ChannelRouteError) Error() string {
 	}
 	labels := make([]string, 0, len(err.Targets))
 	for _, target := range err.Targets {
-		labels = append(labels, fmt.Sprintf("%s (conversation_id=%s)", target.Label(), target.ConversationID))
+		label := fmt.Sprintf("%s (conversation_id=%s", target.Label(), target.ConversationID)
+		if target.ThreadID != "" {
+			label += ", thread_id=" + target.ThreadID
+		}
+		if target.ReceiptID != "" {
+			label += ", inbound_receipt_id=" + target.ReceiptID
+		}
+		labels = append(labels, label+")")
 	}
 	return err.Message + "：" + strings.Join(labels, "；")
 }

@@ -349,6 +349,10 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			return
 		}
 		receiptID, err := s.channelMCPReceiptID(request, claims, input.InboundReceiptID)
+		if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+			toolError(err.Error())
+			return
+		}
 		if err != nil {
 			ctx := request.Context()
 			if agentCall, callErr := s.app.AgentCallContext(ctx, claims, true); callErr == nil &&
@@ -426,7 +430,11 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 		if receiptID := strings.TrimSpace(input.InboundReceiptID); receiptID != "" {
 			channelContext, err = s.store.ChannelContextForReceipt(request.Context(), claims.TaskID, agentCall.Turn.ID, receiptID)
 		} else {
-			channelContext, err = s.store.ChannelContextForInboxBatch(request.Context(), agentCall.Turn.InboxBatchID)
+			channelContext, err = s.app.TurnDefaultChannelContext(request.Context(), agentCall)
+		}
+		if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+			toolError(err.Error())
+			return
 		}
 		if err != nil {
 			toolError("this Turn has no channel context for the requested message")
@@ -484,6 +492,10 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			return
 		}
 		receiptID, err := s.channelMCPReceiptID(request, claims, input.InboundReceiptID)
+		if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+			toolError(err.Error())
+			return
+		}
 		if err != nil {
 			toolError("this Turn has no routed channel message to resolve")
 			return

@@ -63,13 +63,16 @@ func (s *Server) createAgentChannelHandoff(writer http.ResponseWriter, request *
 	var payload struct {
 		Summary string `json:"summary"`
 		Details string `json:"details"`
+		// InboundReceiptID names the group message the handoff is for; it is
+		// required when the Turn received messages from several sources.
+		InboundReceiptID string `json:"inbound_receipt_id"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
 	claims, _ := agentClaimsFromContext(request.Context())
-	handoff, err := s.channels.CreateAgentHandoff(request.Context(), claims, payload.Summary, payload.Details)
+	handoff, err := s.channels.CreateAgentHandoff(request.Context(), claims, payload.Summary, payload.Details, payload.InboundReceiptID)
 	if err != nil {
 		writeAgentChannelError(writer, err)
 		return

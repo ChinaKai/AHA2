@@ -84,6 +84,9 @@ type ActionPreviewInput struct {
 	Operation string         `json:"operation"`
 	TargetID  string         `json:"target_id,omitempty"`
 	Intent    map[string]any `json:"intent,omitempty"`
+	// InboundReceiptID names the Owner private-chat message the action answers.
+	// Without it the latest private-chat message of the Turn is used.
+	InboundReceiptID string `json:"inbound_receipt_id,omitempty"`
 }
 
 type AgentOutreachInput struct {
@@ -2677,12 +2680,43 @@ func menuSafeText(value string) string {
 	return strings.NewReplacer("\\", "\\\\", "*", "\\*", "`", "'", "[", "\\[", "]", "\\]", "<", "&lt;", ">", "&gt;").Replace(value)
 }
 
-func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claims, endpointRequired string) (app.AgentCallContext, map[string]any, domain.ChannelIdentityLink, error) {
+// channelAgentContext resolves the channel message a private-chat or group
+// tool acts for, from that message's own source, never from whatever else the
+// Turn received. An explicit receipt must be one delivered to this Turn. The
+// Owner private-chat tools otherwise use the latest private-chat message the
+// Turn received (a Task has at most one private chat, and an Owner instruction
+// that arrived mid-Turn counts); a Turn without one has no private-chat tools,
+// even when a group or the Web shares it. Group tools without a receipt use the
+// Turn's channel context only while all its channel messages come from one
+// conversation and topic.
+func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claims, endpointRequired, receiptID string) (app.AgentCallContext, map[string]any, domain.ChannelIdentityLink, error) {
 	call, err := s.application.AgentCallContext(ctx, claims, true)
 	if err != nil {
 		return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, err
 	}
-	channelContext, err := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
+	var channelContext map[string]any
+	receiptID = strings.TrimSpace(receiptID)
+	switch {
+	case receiptID != "":
+		channelContext, err = s.store.ChannelContextForReceipt(ctx, call.Task.ID, call.Turn.ID, receiptID)
+	case endpointRequired == domain.ChannelEndpointAssistantDM:
+		var receipts []store.TurnChannelReceipt
+		receipts, err = s.store.TurnChannelReceipts(ctx, call.Task.ID, call.Turn.ID)
+		for index := len(receipts) - 1; err == nil && index >= 0; index-- {
+			if receipts[index].Endpoint == domain.ChannelEndpointAssistantDM {
+				channelContext = receipts[index].Context
+				break
+			}
+		}
+		if err == nil && channelContext == nil {
+			channelContext, err = s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
+		}
+	default:
+		channelContext, err = s.application.TurnDefaultChannelContext(ctx, call)
+		if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+			return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, err
+		}
+	}
 	if err != nil || strings.TrimSpace(fmt.Sprint(channelContext["endpoint"])) != endpointRequired {
 		return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, app.ErrAgentCallForbidden
 	}
@@ -2701,7 +2735,7 @@ func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claim
 }
 
 func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims) (map[string]any, error) {
-	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM)
+	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM, "")
 	if err != nil {
 		return nil, err
 	}
@@ -2713,8 +2747,8 @@ func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims) (map
 	return map[string]any{"projects": catalog.projects, "workspaces": catalog.workspaces, "tasks": catalog.tasks, "handoffs": handoffs}, nil
 }
 
-func (s *Service) CreateAgentHandoff(ctx context.Context, claims agentapi.Claims, summary, details string) (domain.ChannelHandoff, error) {
-	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointGroupDigitalHuman)
+func (s *Service) CreateAgentHandoff(ctx context.Context, claims agentapi.Claims, summary, details, receiptID string) (domain.ChannelHandoff, error) {
+	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointGroupDigitalHuman, receiptID)
 	if err != nil {
 		return domain.ChannelHandoff{}, err
 	}
@@ -2724,7 +2758,7 @@ func (s *Service) CreateAgentHandoff(ctx context.Context, claims agentapi.Claims
 	}
 	instanceID := strings.TrimSpace(fmt.Sprint(channelContext["instance_id"]))
 	conversationID := strings.TrimSpace(fmt.Sprint(channelContext["conversation_id"]))
-	receiptID := strings.TrimSpace(fmt.Sprint(channelContext["inbound_receipt_id"]))
+	receiptID = strings.TrimSpace(fmt.Sprint(channelContext["inbound_receipt_id"]))
 	actor, _ := channelContext["actor"].(map[string]any)
 	identityID := strings.TrimSpace(fmt.Sprint(actor["identity_link_id"]))
 	if receiptID == "" || identityID == "" {
@@ -2752,8 +2786,9 @@ func (s *Service) AgentChannelContext(ctx context.Context, claims agentapi.Claim
 }
 
 // AgentTaskChannelContacts returns one group's contacts. The group is the
-// explicit conversation, else the group the Turn's channel input came from,
-// else the Task's only group; several groups without a choice are refused.
+// explicit conversation, else the group the Turn's channel input came from
+// (when it all came from one group), else the Task's only group; several
+// groups without a choice are refused.
 func (s *Service) AgentTaskChannelContacts(ctx context.Context, claims agentapi.Claims, conversationID string) (domain.ChannelDestination, []domain.ChannelContact, error) {
 	call, err := s.application.AgentCallContext(ctx, claims, true)
 	if err != nil {
@@ -2761,7 +2796,9 @@ func (s *Service) AgentTaskChannelContacts(ctx context.Context, claims agentapi.
 	}
 	conversationID = strings.TrimSpace(conversationID)
 	if conversationID == "" {
-		if channelContext, contextErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID); contextErr == nil &&
+		// The Turn's group is a default only while all its channel messages
+		// come from that one group and topic.
+		if channelContext, contextErr := s.application.TurnDefaultChannelContext(ctx, call); contextErr == nil &&
 			stringField(channelContext, "endpoint") == domain.ChannelEndpointGroupDigitalHuman {
 			origin := stringField(channelContext, "conversation_id")
 			if _, routeErr := s.store.ActiveChannelTaskRouteForTaskConversation(ctx, call.Task.ID, origin); routeErr == nil {
@@ -3033,7 +3070,7 @@ func (s *Service) replyMentionIDs(ctx context.Context, claims agentapi.Claims, r
 }
 
 func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims, input ActionPreviewInput) (domain.ChannelPendingAction, error) {
-	_, channelContext, identity, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM)
+	_, channelContext, identity, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM, input.InboundReceiptID)
 	if err != nil {
 		return domain.ChannelPendingAction{}, err
 	}
