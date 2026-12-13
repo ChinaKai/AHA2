@@ -536,30 +536,42 @@ func (s *Service) ValidateTaskChannelHandoff(ctx context.Context, ownerID, sourc
 // another local Task. Only the conversations named in conversationIDs move;
 // without a selection the source's only route moves, and a source with
 // several routes moves nothing and reports the choice. The whole selection is
-// checked before anything moves. Each source route is superseded in the same
-// transaction that creates the new one because a conversation cannot route to
-// two active Tasks; a group that changed hands since the check is refused.
+// checked first and then moved in one transaction: a group that changed hands
+// since the check refuses the handoff and no group moves.
 func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, conversationIDs []string) ([]domain.ChannelTaskRoute, error) {
 	target, err := s.store.Task(ctx, targetTaskID)
 	if err != nil || target.ReadOnly || s.store.IsManagedChannelTask(ctx, targetTaskID) || !taskRouteEligible(target.Status) {
 		return nil, fmt.Errorf("task is not eligible for a primary channel")
 	}
 	items, err := s.handoffSelection(ctx, ownerID, sourceTaskID, conversationIDs)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	selected := make([]string, 0, len(items))
+	for _, item := range items {
+		selected = append(selected, item.route.ConversationID)
+	}
+	moved, err := s.store.TransferOwnerChannelTaskRoutes(ctx, ownerID, sourceTaskID, targetTaskID, selected, s.now().UTC())
+	if routeErr, ok := store.IsChannelRouteError(err); ok {
+		// Name the group with the labels the Owner chose from.
+		for index, refused := range routeErr.Targets {
+			for _, item := range items {
+				if item.route.ConversationID == refused.ConversationID {
+					routeErr.Targets[index] = store.ChannelRouteTarget{
+						RouteID: item.route.ID, ConversationID: item.route.ConversationID, InstanceID: item.route.InstanceID,
+						InstanceName: item.destination.InstanceName, EndpointKind: item.destination.EndpointKind, DisplayName: item.destination.DisplayName,
+					}
+				}
+			}
+		}
+		return nil, routeErr
+	}
 	if err != nil {
 		return nil, err
 	}
-	moved := make([]domain.ChannelTaskRoute, 0, len(items))
-	for _, item := range items {
-		route, transferred, err := s.store.TransferOwnerChannelTaskRoute(ctx, ownerID, sourceTaskID, targetTaskID, item.route.ConversationID, s.now().UTC())
-		if err != nil {
-			return moved, err
-		}
-		if !transferred {
-			return moved, fmt.Errorf("channel destination binding changed during handoff: %s", item.destination.InstanceName+" · "+item.destination.DisplayName)
-		}
-		moved = append(moved, route)
-		s.publishChannelRoutesChanged(ctx, sourceTaskID, targetTaskID)
-		if item.destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
+	s.publishChannelRoutesChanged(ctx, sourceTaskID, targetTaskID)
+	for index, route := range moved {
+		if items[index].destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
 			if conversation, conversationErr := s.store.ChannelConversation(ctx, route.ConversationID); conversationErr == nil {
 				_, _ = s.enqueueChannelMemberSync(ctx, route, conversation)
 			}

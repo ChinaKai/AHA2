@@ -228,10 +228,35 @@ func TestMultiGroupTakeoverMovesOnlyTheNamedGroup(t *testing.T) {
 	if err != nil || len(contacts) != 1 || contacts[0].CollaborationRole != "测试" {
 		t.Fatalf("copied contacts=%#v err=%v", contacts, err)
 	}
-	// The legacy transfer helper reports a concurrent change instead of
-	// moving a group that is no longer held by the source.
-	if _, transferred, err := f.database.TransferOwnerChannelTaskRoute(f.ctx, "multi-owner", f.taskOne.ID, f.taskTwo.ID, f.groupA2.ID, f.now); err != nil || transferred {
-		t.Fatalf("stale transfer transferred=%v err=%v", transferred, err)
+	// A handoff of several groups is all or nothing: A2 no longer belongs
+	// to the source, so A1 (listed first) must not move either.
+	successor := createStoreTestTask(t, f.database)
+	_, err = f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, []string{f.groupA1.ID, f.groupA2.ID}, f.now)
+	if refused := requireRouteError(t, err, ChannelRouteErrorRouteChanged); len(refused.Targets) != 1 || refused.Targets[0].ConversationID != f.groupA2.ID {
+		t.Fatalf("partial handoff refusal=%#v", refused)
+	}
+	if got := activeRouteConversations(t, f, f.taskOne.ID); strings.Join(got, ",") != f.groupA1.ID+","+f.groupB1.ID {
+		t.Fatalf("source routes after a refused handoff=%v", got)
+	}
+	if got := activeRouteConversations(t, f, successor.ID); len(got) != 0 {
+		t.Fatalf("refused handoff moved %v", got)
+	}
+	// Naming a group twice (already moved) is refused the same way.
+	if _, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, []string{f.groupB1.ID, f.groupB1.ID}, f.now); err == nil {
+		t.Fatal("duplicate conversation in one handoff was accepted")
+	}
+	if got := activeRouteConversations(t, f, successor.ID); len(got) != 0 {
+		t.Fatalf("refused duplicate handoff moved %v", got)
+	}
+	moved2, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, []string{f.groupA1.ID, f.groupB1.ID}, f.now)
+	if err != nil || len(moved2) != 2 || moved2[0].ConversationID != f.groupA1.ID || moved2[1].ConversationID != f.groupB1.ID {
+		t.Fatalf("handoff=%#v err=%v", moved2, err)
+	}
+	if got := activeRouteConversations(t, f, f.taskOne.ID); len(got) != 0 {
+		t.Fatalf("source routes after handoff=%v", got)
+	}
+	if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.groupA2.ID {
+		t.Fatalf("an unrelated Task's group moved: %v", got)
 	}
 }
 

@@ -303,8 +303,16 @@ func (s *Store) BindOwnerChannelTaskRoute(ctx context.Context, input ChannelRout
 		return ChannelRouteBindResult{}, err
 	}
 	defer tx.Rollback()
+	result, err := bindOwnerChannelTaskRouteTx(ctx, tx, input, at)
+	if err != nil {
+		return ChannelRouteBindResult{}, err
+	}
+	return result, tx.Commit()
+}
+
+func bindOwnerChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, input ChannelRouteBindInput, at time.Time) (ChannelRouteBindResult, error) {
 	var instanceID string
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT conversation.instance_id
 		FROM channel_conversations conversation
 		JOIN channel_instances instance ON instance.id=conversation.instance_id
@@ -359,7 +367,7 @@ func (s *Store) BindOwnerChannelTaskRoute(ctx context.Context, input ChannelRout
 	if err != nil {
 		return ChannelRouteBindResult{}, err
 	}
-	return result, tx.Commit()
+	return result, nil
 }
 
 type channelRouteActivation struct {

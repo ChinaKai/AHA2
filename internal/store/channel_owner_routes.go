@@ -157,25 +157,39 @@ func (s *Store) ActiveChannelTaskRouteForTask(ctx context.Context, taskID string
 	return route, err
 }
 
-// TransferOwnerChannelTaskRoute moves one conversation from the source Task to
-// a new Task and copies that conversation's contacts in one transaction. The
-// source keeps its other conversations. A conversation has only one active
-// Task, so this is a handoff, not a second subscription.
-func (s *Store) TransferOwnerChannelTaskRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID, conversationID string, at time.Time) (domain.ChannelTaskRoute, bool, error) {
-	source := sourceTaskID
-	result, err := s.BindOwnerChannelTaskRoute(ctx, ChannelRouteBindInput{
-		OwnerID: ownerID, TaskID: targetTaskID, ConversationID: conversationID,
-		ExpectedOccupantTaskID: &source, SharedContextAcknowledged: true, CopyContacts: true,
-	}, at)
-	if routeErr, ok := IsChannelRouteError(err); ok && routeErr.Code == ChannelRouteErrorOccupantChanged {
-		return domain.ChannelTaskRoute{}, false, nil
-	}
+// TransferOwnerChannelTaskRoutes hands several conversations from the source
+// Task to a new Task in one transaction: either every named conversation
+// moves (with its contacts) or none does. A conversation that changed hands,
+// or that the target already held, refuses the whole handoff with a
+// route_changed error naming it, so a failure never leaves part of the
+// selection moved.
+func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, conversationIDs []string, at time.Time) ([]domain.ChannelTaskRoute, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return domain.ChannelTaskRoute{}, false, err
+		return nil, err
 	}
-	// Unchanged means the target already held the group: nothing moved from
-	// the source, so the caller must not report a handoff.
-	return result.Route, !result.Unchanged, nil
+	defer tx.Rollback()
+	routes := make([]domain.ChannelTaskRoute, 0, len(conversationIDs))
+	for _, conversationID := range conversationIDs {
+		source := sourceTaskID
+		result, err := bindOwnerChannelTaskRouteTx(ctx, tx, ChannelRouteBindInput{
+			OwnerID: ownerID, TaskID: targetTaskID, ConversationID: conversationID,
+			ExpectedOccupantTaskID: &source, SharedContextAcknowledged: true, CopyContacts: true,
+		}, at)
+		routeErr, typed := IsChannelRouteError(err)
+		if (typed && routeErr.Code == ChannelRouteErrorOccupantChanged) || (err == nil && result.Unchanged) {
+			return nil, &ChannelRouteError{
+				Code:    ChannelRouteErrorRouteChanged,
+				Message: "交接期间群绑定已变化，没有转移任何群，请重新选择",
+				Targets: []ChannelRouteTarget{{ConversationID: conversationID}},
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		routes = append(routes, result.Route)
+	}
+	return routes, tx.Commit()
 }
 
 // ActivateOwnerChannelTaskRoute connects a conversation to a Task without the
