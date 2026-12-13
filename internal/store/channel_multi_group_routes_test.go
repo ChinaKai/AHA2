@@ -251,7 +251,26 @@ func TestMultiGroupPrivateChatStaysExclusive(t *testing.T) {
 	if got := activeRouteConversations(t, f, f.taskOne.ID); len(got) != 2 {
 		t.Fatalf("refused switch changed routes: %v", got)
 	}
-	switched, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, ReplaceExclusive: true})
+	// The confirmation names the routes it showed. A group bound after it was
+	// shown is not released; the switch is refused with the current list.
+	routeA1, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupA1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeB1, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupB1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := []string{routeA1.ID}
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, ReplaceExclusive: true, ConfirmedReleaseRouteIDs: &shown})
+	if routeErr := requireRouteError(t, err, ChannelRouteErrorPrivateExclusive); len(routeErr.Targets) != 2 {
+		t.Fatalf("stale confirmation refusal targets=%#v", routeErr.Targets)
+	}
+	if got := activeRouteConversations(t, f, f.taskOne.ID); len(got) != 2 {
+		t.Fatalf("stale confirmation released routes: %v", got)
+	}
+	shown = []string{routeA1.ID, routeB1.ID}
+	switched, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, ReplaceExclusive: true, ConfirmedReleaseRouteIDs: &shown})
 	if err != nil || len(switched.Released) != 2 {
 		t.Fatalf("explicit switch=%#v err=%v", switched, err)
 	}
@@ -440,5 +459,57 @@ func TestMultiGroupMigrationUpgradesLegacyDatabaseAndRestarts(t *testing.T) {
 	t.Cleanup(func() { database.Close() })
 	if got := activeRouteConversations(t, f, f.taskOne.ID); strings.Join(got, ",") != f.groupA1.ID+","+f.groupB1.ID {
 		t.Fatalf("multi-group routes after restarts=%v", got)
+	}
+}
+
+// A private-chat takeover card releases only the routes its preview listed.
+// A group bound to the Task after the card was shown keeps its binding and
+// the card is refused; a card from before the list was recorded is refused
+// whenever something would be released.
+func TestPrivateChatTakeoverCardReleasesOnlyWhatItShowed(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	owner, err := f.database.UpsertChannelParticipant(f.ctx, domain.ChannelIdentityLink{
+		ID: "owner-link", InstanceID: f.instanceA.ID, ExternalUserID: "u-owner", Role: "owner", DisplayName: "Owner", Status: "active", LinkedAt: f.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The card is posted into the private chat, which needs a host Task.
+	if _, err := f.database.db.ExecContext(f.ctx, `UPDATE channel_conversations SET host_task_id=? WHERE id=?`, f.taskOne.ID, f.privateA.ID); err != nil {
+		t.Fatal(err)
+	}
+	action := func(id string, precondition map[string]any) domain.ChannelPendingAction {
+		t.Helper()
+		item := domain.ChannelPendingAction{
+			ID: id, InstanceID: f.instanceA.ID, ConversationID: f.privateA.ID, ActorIdentityLinkID: owner.ID,
+			Operation: "takeover", TargetType: "task", TargetID: f.taskTwo.ID, Intent: map[string]any{}, Preview: map[string]any{},
+			Precondition: precondition, PreconditionHash: "hash-" + id, Status: "pending", ExpiresAt: f.now.Add(time.Hour), CreatedAt: f.now, UpdatedAt: f.now,
+		}
+		created, err := f.database.CreateChannelPendingAction(f.ctx, item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
+	}
+	// The card was shown while Task two held nothing; A2 is bound afterwards.
+	shownEmpty := action("card-empty", map[string]any{"release_route_ids": []any{}})
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID}); err != nil {
+		t.Fatal(err)
+	}
+	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, shownEmpty, f.now), ChannelRouteErrorPrivateExclusive)
+	legacy := action("card-legacy", map[string]any{})
+	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, legacy, f.now), ChannelRouteErrorPrivateExclusive)
+	if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.groupA2.ID {
+		t.Fatalf("refused cards changed routes: %v", got)
+	}
+	routeA2, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupA2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.ActivateChannelTaskRoute(f.ctx, action("card-listed", map[string]any{"release_route_ids": []any{routeA2.ID}}), f.now); err != nil {
+		t.Fatal(err)
+	}
+	if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.privateA.ID {
+		t.Fatalf("routes after the confirmed takeover: %v", got)
 	}
 }

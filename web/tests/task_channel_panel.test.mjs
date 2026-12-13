@@ -77,7 +77,7 @@ test("binding confirmations name the takeover, the released private chat and the
   const [a1, a2, b1, dm] = result.destinations;
   // A free second group needs only the shared-context acknowledgement.
   let plan = panel.bindConfirmations("task-1", {...a1, conversation_id: "a3"}, result.routes, panel.SHARED_CONTEXT_NOTICE);
-  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: false, shared_context_acknowledged: true});
+  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
   assert.deepEqual(plan.messages, [panel.SHARED_CONTEXT_NOTICE]);
   // An occupied group names its holder and moves only that group.
   plan = panel.bindConfirmations("task-1", a2, result.routes, panel.SHARED_CONTEXT_NOTICE);
@@ -86,12 +86,14 @@ test("binding confirmations name the takeover, the released private chat and the
   // Switching to the private chat lists every route it releases.
   plan = panel.bindConfirmations("task-1", dm, result.routes, panel.SHARED_CONTEXT_NOTICE);
   assert.equal(plan.options.replace_existing, true);
+  // Only the routes the confirmation listed may be released.
+  assert.deepEqual(plan.options.replace_route_ids, ["route-a1", "route-b1"]);
   assert.equal(plan.options.shared_context_acknowledged, false);
   assert.match(plan.messages[0], /飞书 A · 群聊 · 研发群、飞书 B · 群聊 · 产品群/);
   // A first group on a Task with only the private chat releases the private chat.
   const dmRoute = route("dm", "飞书 A", "", {endpoint_kind: "assistant_dm"});
   plan = panel.bindConfirmations("task-1", b1, [dmRoute], panel.SHARED_CONTEXT_NOTICE);
-  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: true, shared_context_acknowledged: false});
+  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: true, replace_route_ids: ["route-dm"], shared_context_acknowledged: false});
   assert.match(plan.messages[0], /Owner 私聊不能与群聊同时绑定到一个 Task/);
   // The first group on an empty Task needs no confirmation.
   plan = panel.bindConfirmations("task-1", b1, [], panel.SHARED_CONTEXT_NOTICE);

@@ -268,6 +268,10 @@ type ChannelRouteBindInput struct {
 	// ReplaceExclusive allows releasing this Task's routes that cannot coexist
 	// with the new one (private chat versus groups).
 	ReplaceExclusive bool
+	// ConfirmedReleaseRouteIDs lists the routes the confirmation showed. With
+	// ReplaceExclusive, only these may be released; nil keeps the legacy
+	// request that releases whatever conflicts at commit time.
+	ConfirmedReleaseRouteIDs *[]string
 	// SharedContextAcknowledged confirms the shared-context notice for a
 	// second or later group.
 	SharedContextAcknowledged bool
@@ -326,6 +330,7 @@ func (s *Store) BindOwnerChannelTaskRoute(ctx context.Context, input ChannelRout
 	}
 	activation, err := activateChannelTaskRouteTx(ctx, tx, instanceID, input.ConversationID, input.TaskID, channelRouteActivation{
 		replaceExclusive:        input.ReplaceExclusive,
+		confirmedReleases:       input.ConfirmedReleaseRouteIDs,
 		requireSharedContextAck: input.RequireSharedContextAck,
 		sharedContextAck:        input.SharedContextAcknowledged,
 	}, at)
@@ -358,8 +363,12 @@ func (s *Store) BindOwnerChannelTaskRoute(ctx context.Context, input ChannelRout
 }
 
 type channelRouteActivation struct {
-	pendingActionID         string
-	replaceExclusive        bool
+	pendingActionID  string
+	replaceExclusive bool
+	// confirmedReleases, when set, lists the routes the Owner saw would be
+	// released. A route outside it (bound after the confirmation was shown)
+	// is never released; the bind is refused with the current list instead.
+	confirmedReleases       *[]string
 	requireSharedContextAck bool
 	sharedContextAck        bool
 }

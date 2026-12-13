@@ -396,6 +396,10 @@ type BindTaskChannelOptions struct {
 	// ReplaceExclusive confirms releasing this Task's routes that cannot
 	// coexist with the new one (private chat versus groups).
 	ReplaceExclusive bool
+	// ReplaceRouteIDs are the routes the confirmation named; only those are
+	// released. nil (an older client) releases nothing that conflicts and
+	// asks for a confirmation with the current list instead.
+	ReplaceRouteIDs *[]string
 	// SharedContextAcknowledged confirms ChannelSharedContextNotice for a
 	// second or later group.
 	SharedContextAcknowledged bool
@@ -406,6 +410,13 @@ type BindTaskChannelResult struct {
 	PreviousTaskID string                    `json:"previous_task_id,omitempty"`
 	Released       []domain.ChannelTaskRoute `json:"released,omitempty"`
 	Unchanged      bool                      `json:"unchanged,omitempty"`
+}
+
+func confirmedReleases(options BindTaskChannelOptions) *[]string {
+	if options.ReplaceRouteIDs != nil {
+		return options.ReplaceRouteIDs
+	}
+	return &[]string{}
 }
 
 // BindTaskChannelRoute adds a conversation to the Task. A repeat is
@@ -428,6 +439,7 @@ func (s *Service) BindTaskChannelRoute(ctx context.Context, ownerID, taskID, con
 		OwnerID: ownerID, TaskID: taskID, ConversationID: conversationID,
 		ExpectedOccupantTaskID:    options.ExpectedOccupantTaskID,
 		ReplaceExclusive:          options.ReplaceExclusive,
+		ConfirmedReleaseRouteIDs:  confirmedReleases(options),
 		SharedContextAcknowledged: options.SharedContextAcknowledged,
 		RequireSharedContextAck:   true,
 		CopyContacts:              true,
@@ -2916,8 +2928,12 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 			return domain.ChannelPendingAction{}, fmt.Errorf("target task is not eligible for takeover")
 		}
 		targetType = "task"
-		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt)}
-		preview = map[string]any{"operation": operation, "task_id": task.ID, "task_code": task.Code, "title": task.Title, "effect": s.takeoverEffect(ctx, task.ID, conversationID)}
+		effect, releases, effectErr := s.takeoverEffect(ctx, task.ID, conversationID)
+		if effectErr != nil {
+			return domain.ChannelPendingAction{}, effectErr
+		}
+		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt), "release_route_ids": releases}
+		preview = map[string]any{"operation": operation, "task_id": task.ID, "task_code": task.Code, "title": task.Title, "effect": effect}
 	case "exit":
 		route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID)
 		if err != nil {
@@ -2988,21 +3004,24 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 // card connects the Owner private chat, which cannot share a Task with group
 // routes, so every other route of the Task is named instead of being cleared
 // silently.
-func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) string {
+// takeoverEffect describes what the private-chat takeover releases and lists
+// those routes, so the confirmation can only release what the card showed.
+func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) (string, []string, error) {
 	targets, err := s.store.ActiveChannelRouteTargetsForTask(ctx, taskID)
 	if err != nil {
-		return "把 Owner 私聊连接到此 Task；该 Task 已绑定的其他渠道会被解除，不迁移或改变 Task"
+		return "", nil, err
 	}
-	labels := []string{}
+	labels, routeIDs := []string{}, []string{}
 	for _, target := range targets {
 		if target.ConversationID != conversationID {
 			labels = append(labels, target.Label())
+			routeIDs = append(routeIDs, target.RouteID)
 		}
 	}
 	if len(labels) == 0 {
-		return "把 Owner 私聊连接到此 Task；不迁移或改变 Task"
+		return "把 Owner 私聊连接到此 Task；不迁移或改变 Task", routeIDs, nil
 	}
-	return fmt.Sprintf("把 Owner 私聊连接到此 Task；该 Task 当前绑定的 %d 个渠道会被解除（%s），不迁移或改变 Task", len(labels), strings.Join(labels, "、"))
+	return fmt.Sprintf("把 Owner 私聊连接到此 Task；该 Task 当前绑定的 %d 个渠道会被解除（%s），不迁移或改变 Task", len(labels), strings.Join(labels, "、")), routeIDs, nil
 }
 
 func stringField(values map[string]any, key string) string {
@@ -3144,8 +3163,12 @@ func (s *Service) processMenuCardAction(ctx context.Context, receipt domain.Chan
 		if target.ID == "" || !taskRouteEligible(target.Status) {
 			return fmt.Errorf("menu takeover target is not eligible")
 		}
-		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt)}
-		preview := map[string]any{"operation": "takeover", "task_code": target.Code, "title": target.Title, "effect": s.takeoverEffect(ctx, target.ID, conversation.ID)}
+		effect, releases, effectErr := s.takeoverEffect(ctx, target.ID, conversation.ID)
+		if effectErr != nil {
+			return effectErr
+		}
+		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt), "release_route_ids": releases}
+		preview := map[string]any{"operation": "takeover", "task_code": target.Code, "title": target.Title, "effect": effect}
 		if err := s.createMenuPendingAction(ctx, instance, conversation, identity, "takeover", "task", target.ID, map[string]any{}, preview, precondition); err != nil {
 			return err
 		}

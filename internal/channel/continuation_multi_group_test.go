@@ -3,6 +3,8 @@ package channel
 import (
 	"context"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +99,18 @@ func TestContinueFinishedMultiGroupTaskContinuesOnlySourceGroup(t *testing.T) {
 					}
 				}
 				groups[key], routes[key] = conversation, route
+			}
+
+			if !released {
+				// A private-chat takeover card lists exactly the routes it releases.
+				effect, releases, err := service.takeoverEffect(ctx, finished.ID, "private-chat")
+				if err != nil || len(releases) != 2 || !slices.Contains(releases, routes["a"].ID) || !slices.Contains(releases, routes["b"].ID) || !strings.Contains(effect, "2 个渠道会被解除") {
+					t.Fatalf("takeover effect=%q releases=%v err=%v", effect, releases, err)
+				}
+				// A bind without the confirmed list (an older client) releases nothing it did not name.
+				if list := confirmedReleases(BindTaskChannelOptions{ReplaceExclusive: true}); list == nil || len(*list) != 0 {
+					t.Fatalf("legacy confirmation list=%v", list)
+				}
 			}
 
 			mentionRoute := func(key string) domain.ChannelTaskRoute {

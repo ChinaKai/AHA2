@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -218,9 +219,16 @@ func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.Chan
 	}
 	defer tx.Rollback()
 	// The card preview listed the routes the private chat replaces, so the
-	// Owner's confirmation covers releasing them.
+	// Owner's confirmation covers releasing exactly those. A card from before
+	// the list was recorded confirms none, so any route to release refuses it.
+	confirmed := []string{}
+	if listed, ok := action.Precondition["release_route_ids"].([]any); ok {
+		for _, id := range listed {
+			confirmed = append(confirmed, fmt.Sprint(id))
+		}
+	}
 	if _, err := activateChannelTaskRouteTx(ctx, tx, action.InstanceID, action.ConversationID, action.TargetID,
-		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true}, at); err != nil {
+		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true, confirmedReleases: &confirmed}, at); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_pending_actions SET status='succeeded',updated_at=? WHERE id=? AND status='executing'`, timeString(at), action.ID); err != nil {
@@ -266,10 +274,25 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 			groups = append(groups, other)
 		}
 	}
-	if len(conflicts) > 0 && !opts.replaceExclusive {
+	unconfirmed := len(conflicts) > 0 && !opts.replaceExclusive
+	if len(conflicts) > 0 && opts.replaceExclusive && opts.confirmedReleases != nil {
+		confirmed := make(map[string]bool, len(*opts.confirmedReleases))
+		for _, id := range *opts.confirmedReleases {
+			confirmed[strings.TrimSpace(id)] = true
+		}
+		for _, conflict := range conflicts {
+			if !confirmed[conflict.route.ID] {
+				unconfirmed = true
+			}
+		}
+	}
+	if unconfirmed {
 		message := "Owner 私聊不能与群聊同时绑定到一个 Task；继续会解除以下绑定"
 		if kind == domain.ChannelEndpointAssistantDM {
 			message = "切换到 Owner 私聊会解除此 Task 当前绑定的全部渠道"
+		}
+		if opts.replaceExclusive {
+			message += "（确认之后绑定已有变化，请按当前列表重新确认）"
 		}
 		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorPrivateExclusive, Message: message, Targets: targetsOf(conflicts)}
 	}

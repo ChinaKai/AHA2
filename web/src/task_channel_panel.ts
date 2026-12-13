@@ -361,7 +361,7 @@ function targetLabels(targets: Array<{instance_name?: string; endpoint_kind?: st
 
 // The confirmations the server would otherwise refuse with 409. Each one names
 // exactly what changes so nothing is released or shared silently.
-export function bindConfirmations(taskID: string, destination: ChannelDestination, routes: TaskChannelRouteView[], notice: string): {messages: string[]; options: {takeover_from_task_id: string; replace_existing: boolean; shared_context_acknowledged: boolean}} {
+export function bindConfirmations(taskID: string, destination: ChannelDestination, routes: TaskChannelRouteView[], notice: string): {messages: string[]; options: {takeover_from_task_id: string; replace_existing: boolean; replace_route_ids: string[]; shared_context_acknowledged: boolean}} {
   const group = destination.endpoint_kind === GROUP;
   const occupant = destination.target_task_id && destination.target_task_id !== taskID ? destination.target_task_id : "";
   const others = routes.filter(route => route.conversation_id !== destination.conversation_id);
@@ -378,7 +378,9 @@ export function bindConfirmations(taskID: string, destination: ChannelDestinatio
   }
   const shared = group && groups.length > 0;
   if (shared) messages.push(notice);
-  return {messages, options: {takeover_from_task_id: occupant, replace_existing: conflicts.length > 0, shared_context_acknowledged: shared}};
+  // The server releases only the routes named here; one bound after this
+  // confirmation was shown is refused and confirmed again.
+  return {messages, options: {takeover_from_task_id: occupant, replace_existing: conflicts.length > 0, replace_route_ids: conflicts.map(route => route.id), shared_context_acknowledged: shared}};
 }
 
 export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelData | null, actions: TaskChannelPanelActions): void {
@@ -428,6 +430,7 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
           }
           if (attempt === 0 && failure.code === "channel_route_private_exclusive" && actions.confirm(`${failure.message}：${targetLabels(failure.body?.targets || [])}\n\n继续？`)) {
             options.replace_existing = true;
+            options.replace_route_ids = (failure.body?.targets || []).map(target => target.route_id);
             continue;
           }
           if (failure.code === "channel_route_occupant_changed") {

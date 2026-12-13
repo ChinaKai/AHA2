@@ -142,9 +142,12 @@ func (s *Server) bindTaskChannelRoute(writer http.ResponseWriter, request *http.
 		ConversationID string `json:"conversation_id"`
 		// TakeoverFromTaskID is the Task the client showed as the current
 		// holder ("" for a free group). Absent keeps the legacy request.
-		TakeoverFromTaskID        *string `json:"takeover_from_task_id"`
-		ReplaceExisting           bool    `json:"replace_existing"`
-		SharedContextAcknowledged bool    `json:"shared_context_acknowledged"`
+		TakeoverFromTaskID *string `json:"takeover_from_task_id"`
+		ReplaceExisting    bool    `json:"replace_existing"`
+		// ReplaceRouteIDs names the routes the confirmation listed; only
+		// those may be released.
+		ReplaceRouteIDs           *[]string `json:"replace_route_ids"`
+		SharedContextAcknowledged bool      `json:"shared_context_acknowledged"`
 	}
 	if err := decodeJSON(request, &payload); err != nil || strings.TrimSpace(payload.ConversationID) == "" {
 		writeError(writer, http.StatusBadRequest, "invalid_task_channel_route")
@@ -154,6 +157,7 @@ func (s *Server) bindTaskChannelRoute(writer http.ResponseWriter, request *http.
 	result, err := s.channels.BindTaskChannelRoute(request.Context(), session.OwnerID, request.PathValue("id"), payload.ConversationID, channel.BindTaskChannelOptions{
 		ExpectedOccupantTaskID:    payload.TakeoverFromTaskID,
 		ReplaceExclusive:          payload.ReplaceExisting,
+		ReplaceRouteIDs:           payload.ReplaceRouteIDs,
 		SharedContextAcknowledged: payload.SharedContextAcknowledged,
 	})
 	if err != nil {

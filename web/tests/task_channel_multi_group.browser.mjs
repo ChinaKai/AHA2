@@ -342,7 +342,7 @@ try {
     assert.match(dialogs[0], /该群当前绑定 task-902。继续会把这个群转到当前 Task，只转移这个群/);
     assert.match(dialogs[0], /这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
     const post = (await requests(page)).find(item => item.method === "POST");
-    assert.deepEqual(post.body, {conversation_id: "a2", takeover_from_task_id: "t-b", replace_existing: false, shared_context_acknowledged: true});
+    assert.deepEqual(post.body, {conversation_id: "a2", takeover_from_task_id: "t-b", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
     await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "a2");
     assert.deepEqual(await routeItems(page), ["研发群", "产品群", "研发群"]);
     assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["dm"]);

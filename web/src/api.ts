@@ -983,7 +983,7 @@ class APIClient {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-routes${query}`);
   }
 
-  bindTaskChannelRoute(id: string, conversationID: string, options: {takeover_from_task_id?: string; replace_existing?: boolean; shared_context_acknowledged?: boolean} = {}): Promise<{route: ChannelTaskRoute; previous_task_id?: string; released?: ChannelTaskRoute[]; unchanged?: boolean}> {
+  bindTaskChannelRoute(id: string, conversationID: string, options: {takeover_from_task_id?: string; replace_existing?: boolean; replace_route_ids?: string[]; shared_context_acknowledged?: boolean} = {}): Promise<{route: ChannelTaskRoute; previous_task_id?: string; released?: ChannelTaskRoute[]; unchanged?: boolean}> {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-routes`, {
       method: "POST", body: JSON.stringify({conversation_id: conversationID, ...options}),
     });
