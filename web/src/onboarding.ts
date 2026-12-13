@@ -558,12 +558,17 @@ function savedResume(): ResumeMark | null {
   }
 }
 
-function currentTab(): string {
-  let id = readStorage(() => sessionStorage, TAB_KEY);
-  if (!id) {
-    id = Math.random().toString(36).slice(2, 12);
-    writeStorage(() => sessionStorage, TAB_KEY, id);
-  }
+// existed: the id came with the tab's sessionStorage, from a reload of this
+// tab or copied into a duplicate (window.open, "Duplicate tab").
+function currentTab(): {id: string; existed: boolean} {
+  const saved = readStorage(() => sessionStorage, TAB_KEY);
+  if (saved) return {id: saved, existed: true};
+  return {id: newTab(), existed: false};
+}
+
+function newTab(): string {
+  const id = Math.random().toString(36).slice(2, 12);
+  writeStorage(() => sessionStorage, TAB_KEY, id);
   return id;
 }
 
@@ -669,7 +674,13 @@ export class OnboardingChecklist {
   // saved a project, workspace or task, so the guide reads again.
   private openDialogs = new Set<string>();
   private channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("aha2.onboarding") : null;
-  private tab = currentTab();
+  private tab = "";
+  // Checking whether this tab's id is still live in another tab: then this is
+  // a duplicate that copied its sessionStorage, not a reload. Nothing of the
+  // copied walk or bar shows meanwhile. tabNonce stays valid after the wait,
+  // so a late answer from a busy original still takes the copy's walk away.
+  private tabCheck = false;
+  private tabNonce = "";
   // A fresh tab found a closed tab's progress and is asking whether a live
   // tab still owns it; the guide stays out of sight meanwhile.
   private offerPending = false;
@@ -685,9 +696,11 @@ export class OnboardingChecklist {
   private detecting = "";
 
   constructor(private navigation: OnboardingNavigation) {
+    const tab = currentTab();
+    this.tab = tab.id;
     if (this.channel) this.channel.onmessage = ({data}) => {
       if (data && typeof data === "object") {
-        this.ownerMessage(data as {type?: string; tab?: string});
+        this.ownerMessage(data as {type?: string; tab?: string; nonce?: string});
         return;
       }
       if (!this.view && !this.host && !this.manual && !this.parked) return;
@@ -732,8 +745,41 @@ export class OnboardingChecklist {
         this.navigation.returnChanged();
       }
     });
+    if (tab.existed && this.channel) this.checkTab();
     if (this.flow) this.watch();
     else if (!this.parked) this.adoptClosedTab();
+  }
+
+  // Asks whether a live tab has this tab's id. No answer within the wait: a
+  // reload, and the walk and bar come back as they were.
+  private checkTab(): void {
+    this.tabNonce = Math.random().toString(36).slice(2, 12);
+    this.tabCheck = Boolean(this.flow || this.parked);
+    this.channel!.postMessage({type: "tab?", tab: this.tab, nonce: this.tabNonce});
+    window.setTimeout(() => {
+      if (!this.tabCheck) return;
+      this.tabCheck = false;
+      this.saveResume();
+      this.navigation.returnChanged();
+      this.render();
+      this.scheduleSync();
+    }, OWNER_WAIT_MS);
+  }
+
+  // The original answered: this tab is a copy. It becomes a new tab of its
+  // own, with no spotlight, bar or parking from the original, which keeps
+  // its walk. Also when the answer comes late and the copy already shows it.
+  private becomeCopy(): void {
+    this.tabNonce = "";
+    this.tabCheck = false;
+    this.tab = newTab();
+    this.flow = null;
+    writeStorage(() => sessionStorage, FLOW_KEY, "");
+    this.unwatch();
+    this.parked = this.parkedDone = false;
+    writeStorage(() => sessionStorage, PARKED_KEY, "");
+    this.navigation.returnChanged();
+    this.render();
   }
 
   // A fresh tab (nothing of its own in this tab) with progress a closed tab
@@ -768,8 +814,13 @@ export class OnboardingChecklist {
     window.setTimeout(take, OWNER_WAIT_MS);
   }
 
-  private ownerMessage(data: {type?: string; tab?: string}): void {
-    if (data.type === "owner?") {
+  private ownerMessage(data: {type?: string; tab?: string; nonce?: string}): void {
+    if (data.type === "tab?") {
+      // A tab opened as a copy of this one asks: this one is live.
+      if (data.tab === this.tab && data.nonce !== this.tabNonce) this.channel?.postMessage({type: "tab!", tab: data.tab, nonce: data.nonce});
+    } else if (data.type === "tab!") {
+      if (data.nonce && data.nonce === this.tabNonce && data.tab === this.tab) this.becomeCopy();
+    } else if (data.type === "owner?") {
       // Still open and owning the progress: say so, the new tab stays plain.
       if (!this.dismissed && savedResume()?.tab === this.tab && (this.parked || this.flow || this.dialog?.open)) {
         this.channel?.postMessage({type: "owner", tab: data.tab});
@@ -805,7 +856,7 @@ export class OnboardingChecklist {
   // Keeps what a new tab needs to resume, while this tab has an unfinished
   // guide in hand. An offer not yet taken up leaves the closed tab's mark.
   private saveResume(): void {
-    if (this.dismissed || this.parkedDone || this.view?.onboarding_dismissed_at || this.flow?.offer || this.offerPending) return;
+    if (this.tabCheck || this.dismissed || this.parkedDone || this.view?.onboarding_dismissed_at || this.flow?.offer || this.offerPending) return;
     if (!this.parked && !this.flow && !this.dialog?.open && !this.manual) return;
     writeStorage(() => localStorage, RESUME_KEY, JSON.stringify({flow: this.flow?.flow || "", seen: this.flow?.seen || [], step: Math.max(0, this.step), tab: this.tab}));
   }
@@ -1134,7 +1185,7 @@ export class OnboardingChecklist {
       void this.refresh(false, true).then(settle, settle);
     }
     const guideOpen = Boolean(this.dialog?.open);
-    const step = !this.parked || flow.paused || guideOpen || this.dismissed && !this.parkedDone ? null : this.flowStep(flow);
+    const step = !this.parked || flow.paused || guideOpen || this.tabCheck || this.dismissed && !this.parkedDone ? null : this.flowStep(flow);
     if (!step) {
       this.spot?.hide();
     } else if (this.ensureStyles()) {
@@ -1191,7 +1242,7 @@ export class OnboardingChecklist {
   /** The walk is on screen: taken up, not hidden, the guide itself closed. */
   private walkActive(): boolean {
     const flow = this.flow;
-    return Boolean(flow && !flow.paused && !flow.offer && this.parked && !this.dialog?.open && !(this.dismissed && !this.parkedDone));
+    return Boolean(flow && !flow.paused && !flow.offer && this.parked && !this.tabCheck && !this.dialog?.open && !(this.dismissed && !this.parkedDone));
   }
 
   private spotAction(action: string): void {
@@ -1454,7 +1505,7 @@ export class OnboardingChecklist {
   }
 
   private barHTML(): string {
-    if (!this.parked) return "";
+    if (!this.parked || this.tabCheck) return "";
     // A bar parked in an unfinished guide waits for the first read (or its
     // failure): another tab may have finished the guide in the meantime.
     const confirmed = this.parkedDone || this.loadFailed || Boolean(this.view && !this.view.onboarding_dismissed_at);

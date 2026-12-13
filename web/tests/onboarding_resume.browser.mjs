@@ -273,7 +273,67 @@ try {
   assert.deepEqual(page.errors, []);
   await locked.close();
 
-  console.log("Onboarding resume passed (closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
+  // 6. A copied tab: window.open copies sessionStorage (this tab's id, its
+  // walk, its bar). The copy finds the original still live and becomes a new
+  // tab of its own: no second mask or bar, the original keeps its walk, and a
+  // reload of the original is not mistaken for a copy. A late answer (the
+  // original busy) still takes a walk the copy already showed away again.
+  reset();
+  wokenPet();
+  const dup = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+  const original = await newTab(dup);
+  await original.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+  await waitStep(original, "Create a project", "copy: original walk");
+  const tabOf = target => target.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab"));
+  const flowOf = target => target.evaluate(() => sessionStorage.getItem("aha2.onboarding.flow"));
+  const originalTab = await tabOf(original);
+  const openCopy = async () => {
+    const [copy] = await Promise.all([dup.waitForEvent("page"), original.evaluate(() => { window.open(location.href); })]);
+    copy.errors = [];
+    copy.on("pageerror", error => copy.errors.push(error.message));
+    await copy.waitForLoadState();
+    return copy;
+  };
+  const copy = await openCopy();
+  await copy.locator('[data-dialog="project"]').first().waitFor();
+  await delay(900);
+  assert.equal(await copy.locator(".ob-spot").count(), 0, "the copy showed a second spotlight");
+  assert.equal(await copy.locator(".onboarding-return-bar").count(), 0, "the copy showed the original's bar");
+  assert.notEqual(await tabOf(copy), originalTab, "the copy kept the original's tab id");
+  assert.equal(await flowOf(copy), null, "the copy kept the original's walk");
+  // Like any new tab next to a live one, the copy may show the guide itself
+  // (show_automatically), never the original's walk.
+  await waitStep(original, "Create a project", "copy: original keeps its walk");
+  assert.equal(await tabOf(original), originalTab);
+  // A reload of the original: the copy (another id now) does not answer, so
+  // the walk comes back there and only there.
+  await original.reload();
+  await waitStep(original, "Create a project", "copy: original reloaded");
+  assert.equal(await tabOf(original), originalTab);
+  assert.equal(await copy.locator(".ob-spot").count(), 0);
+  // The original answers late, as a busy tab would: its "this id is mine"
+  // goes out 1.5 s after the copy asked.
+  await original.evaluate(() => {
+    const post = BroadcastChannel.prototype.postMessage;
+    BroadcastChannel.prototype.postMessage = function (data) {
+      if (data?.type === "tab!") setTimeout(() => post.call(this, data), 1500);
+      else post.call(this, data);
+    };
+  });
+  const lateCopy = await openCopy();
+  // No answer within the wait: the copy takes itself for a reload at first…
+  await lateCopy.locator(".ob-spot").waitFor({timeout: 4000});
+  // …and gives the walk back once the original's answer arrives.
+  await lateCopy.locator(".ob-spot").waitFor({state: "detached", timeout: 5000});
+  assert.equal(await flowOf(lateCopy), null);
+  assert.notEqual(await tabOf(lateCopy), originalTab);
+  assert.equal(await lateCopy.locator(".onboarding-return-bar").count(), 0);
+  await waitStep(original, "Create a project", "copy: original after a late answer");
+  assert.equal(mock.projectPosts.length, 0, "a copy submitted something");
+  assert.deepEqual([...original.errors, ...copy.errors, ...lateCopy.errors], []);
+  await dup.close();
+
+  console.log("Onboarding resume passed (copied tab via window.open gets no second mask or bar and a new id, original keeps its walk and survives a reload, a late answer takes a copy's walk back, closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
 } finally {
   await browser.close();
   await server.close();
