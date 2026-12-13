@@ -519,4 +519,131 @@ func TestOneTurnAnswersPrivateChatAndSeveralGroupsSeparately(t *testing.T) {
 		}
 	}
 	t.Logf("evidence status cards after the Turn: %v", statuses)
+
+	// Delivery retry. The provider fails B's reply once (retryable), then for
+	// good; the Owner replays it. Each retry keeps B's group, topic and the
+	// quoted message, and A's and the private chat's replies are delivered
+	// once, untouched by B's failures.
+	byID := func(id string) domain.ChannelDelivery {
+		t.Helper()
+		item, err := database.ChannelDelivery(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	claim := func() map[string]domain.ChannelDelivery {
+		t.Helper()
+		leased, err := database.ClaimChannelDeliveries(ctx, instance.ID, 100, time.Now().UTC(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]domain.ChannelDelivery{}
+		for _, item := range leased {
+			out[item.ID] = item
+		}
+		return out
+	}
+	targetOf := func(item domain.ChannelDelivery) map[string]string {
+		t.Helper()
+		target, err := database.ChannelDeliveryTarget(ctx, item.ConversationID, item.SourceEventSequence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	replyDM := deliveries("DM-REPLY")
+	// Each conversation sends in stream order: earlier messages (A's
+	// acknowledgement, the private chat's first answer) go out first.
+	wanted := map[string]bool{replyA[0].ID: true, replyB[0].ID: true, replyDM[0].ID: true}
+	leased := map[string]domain.ChannelDelivery{}
+	for round := 0; len(leased) < len(wanted) && round < 10; round++ {
+		for id, item := range claim() {
+			if wanted[id] {
+				leased[id] = item
+				continue
+			}
+			if err := database.AckChannelDelivery(ctx, instance.ID, id, item.LeaseID, "provider-"+id, "", nil, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(leased) != len(wanted) {
+		t.Fatalf("reply deliveries claimed=%v, want %v", leased, wanted)
+	}
+	now = time.Now().UTC()
+	if err := database.NackChannelDelivery(ctx, instance.ID, replyB[0].ID, leased[replyB[0].ID].LeaseID, "provider_timeout", "unknown", 0, false, "", now); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{replyA[0].ID, replyDM[0].ID} {
+		if err := database.AckChannelDelivery(ctx, instance.ID, id, leased[id].LeaseID, "provider-"+id, "", nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evidence("delivery", "group-B", receiptB.ID, "nack(retryable)")
+	// claimOnly delivers whatever else is due (later control cards) and
+	// returns the wanted delivery; A's and the private chat's replies must
+	// never come back.
+	claimOnly := func(want string) domain.ChannelDelivery {
+		t.Helper()
+		for round := 0; round < 10; round++ {
+			var found *domain.ChannelDelivery
+			for id, item := range claim() {
+				if id == replyA[0].ID || id == replyDM[0].ID {
+					t.Fatalf("an accepted reply was sent again: %+v", item)
+				}
+				if id == want {
+					found = &item
+					continue
+				}
+				if err := database.AckChannelDelivery(ctx, instance.ID, id, item.LeaseID, "provider-"+id, "", nil, time.Now().UTC()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if found != nil {
+				return *found
+			}
+		}
+		t.Fatalf("delivery %s never became due", want)
+		return domain.ChannelDelivery{}
+	}
+	retry := claimOnly(replyB[0].ID)
+	if retry.ConversationID != groupB.ID || retry.Attempts < 1 {
+		t.Fatalf("B retry=%+v", retry)
+	}
+	if target := targetOf(retry); target["thread_id"] != "omt_b" || target["reply_message_id"] != "message-b-1" {
+		t.Fatalf("B retry target=%v", target)
+	}
+	if err := database.NackChannelDelivery(ctx, instance.ID, retry.ID, retry.LeaseID, "provider_rejected", "confirmed_failure", 0, true, "", now); err != nil {
+		t.Fatal(err)
+	}
+	if state := byID(replyB[0].ID).State; state != "dead_letter" {
+		t.Fatalf("B after a permanent failure state=%s", state)
+	}
+	evidence("delivery", "group-B", receiptB.ID, "nack(permanent)->dead_letter")
+	replay, err := database.ReplayChannelDelivery(ctx, replyB[0].ID, instance.ID, now)
+	if err != nil || replay.ConversationID != groupB.ID || replay.ReplayOfID != replyB[0].ID {
+		t.Fatalf("replay=%+v err=%v", replay, err)
+	}
+	if target := targetOf(replay); target["thread_id"] != "omt_b" || target["reply_message_id"] != "message-b-1" {
+		t.Fatalf("B replay target=%v", target)
+	}
+	replayed := claimOnly(replay.ID)
+	if err := database.AckChannelDelivery(ctx, instance.ID, replay.ID, replayed.LeaseID, "provider-replay", "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	evidence("delivery", "group-B", receiptB.ID, "replay->delivered")
+	for _, id := range []string{replyA[0].ID, replyDM[0].ID} {
+		if item := byID(id); item.State != "delivered" || item.Attempts != 1 {
+			t.Fatalf("delivery %s after B's retries: state=%s attempts=%d", id, item.State, item.Attempts)
+		}
+	}
+	if marker := deliveries("B-REPLY"); len(marker) != 2 {
+		t.Fatalf("B's reply rows (original + one replay)=%d", len(marker))
+	}
+	for _, marker := range []string{"A-REPLY", "DM-REPLY"} {
+		if rows := deliveries(marker); len(rows) != 1 {
+			t.Fatalf("%s rows=%d after B's retries", marker, len(rows))
+		}
+	}
 }
