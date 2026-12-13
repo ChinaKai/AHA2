@@ -57,13 +57,32 @@ function escapeHTML(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-function focusable(root: Element): HTMLElement | null {
-  const selector = "button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),a[href],[tabindex]:not([tabindex='-1'])";
-  if (root.matches(selector)) return root as HTMLElement;
-  return [...root.querySelectorAll<HTMLElement>(selector)].find(visible) || null;
+const FOCUSABLE = "button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),a[href],[tabindex]:not([tabindex='-1'])";
+
+// The visible controls Tab stops at in and under these roots, in page order.
+function tabStops(roots: Element[]): HTMLElement[] {
+  const stops = new Set(roots.flatMap(root => [root, ...root.querySelectorAll(FOCUSABLE)]).filter(element => element.matches(FOCUSABLE) && visible(element)));
+  return [...stops].sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1) as HTMLElement[];
 }
 
 type Box = {left: number; top: number; right: number; bottom: number};
+
+// The part of an element left on screen by the boxes that scroll or clip it
+// (a dialog's scrolling body, the dialog itself), up to the layer's host;
+// null when none is. A hole never opens over what those boxes hide.
+function shownBox(element: Element, host: Element): Box | null {
+  const rect = element.getBoundingClientRect();
+  let box: Box = {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom};
+  for (let parent = element.parentElement; parent && parent !== document.body && parent !== document.documentElement; parent = parent.parentElement) {
+    const style = getComputedStyle(parent);
+    if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+      const edge = parent.getBoundingClientRect();
+      box = {left: Math.max(box.left, edge.left), top: Math.max(box.top, edge.top), right: Math.min(box.right, edge.right), bottom: Math.min(box.bottom, edge.bottom)};
+    }
+    if (parent === host) break;
+  }
+  return box.right > box.left && box.bottom > box.top ? box : null;
+}
 
 // The union of boxes as disjoint rectangles. Overlapping holes drawn as
 // separate evenodd subpaths would cancel out where they overlap; cells of
@@ -100,6 +119,10 @@ export class Spotlight {
   private signature = "";
   private scrolled = "";
   private focusedKey = "";
+  // The targets brought into view on this step, by their height then: one
+  // that comes up or grows later (a panel unfolding) is scrolled to once,
+  // then left to the owner.
+  private revealed = new WeakMap<Element, number>();
   private missingNow = false;
   private parts: HTMLElement[] = [];
   private readonly onFocus = (event: FocusEvent) => this.keepFocus(event);
@@ -143,6 +166,7 @@ export class Spotlight {
     this.root = null;
     this.parts = [];
     this.geometry = this.content = this.signature = this.scrolled = this.focusedKey = "";
+    this.revealed = new WeakMap();
   }
 
   private create(): void {
@@ -204,13 +228,13 @@ export class Spotlight {
     // the layer's own pixels differ; convert through the layer's box.
     const scale = root.offsetWidth ? frame.width / root.offsetWidth : 1;
     const width = root.offsetWidth, height = root.offsetHeight;
-    const local = (rect: DOMRect): Box => ({
+    const local = (rect: Box): Box => ({
       left: (rect.left - frame.left) / scale, top: (rect.top - frame.top) / scale,
       right: (rect.right - frame.left) / scale, bottom: (rect.bottom - frame.top) / scale,
     });
     const targets = this.targets();
     const block = Boolean(step.block);
-    const rects = block ? [] : targets.map(element => element.getBoundingClientRect()).filter(rect => rect.width > 0 && rect.height > 0);
+    const rects = block ? [] : targets.map(element => shownBox(element, host)).filter((rect): rect is Box => rect !== null);
     const missing = !block && rects.length === 0;
     root.classList.toggle("ob-spot-block", block);
     if (missing !== this.missingNow) {
@@ -221,10 +245,25 @@ export class Spotlight {
     this.render(step);
     if (!missing && !block && this.scrolled !== step.key) {
       this.scrolled = step.key;
+      this.revealed = new WeakMap();
       const first = targets[0].getBoundingClientRect();
       if (first.top < 0 || first.bottom > innerHeight || first.left < 0 || first.right > innerWidth) {
         targets[0].scrollIntoView({block: "center", inline: "nearest"});
         return;
+      }
+    }
+    // A target partly scrolled out of its box (a panel further up a
+    // dialog's scrolling body, or one that just came up or unfolded) is
+    // brought in once, so the pointer can reach it through its hole.
+    if (!block) {
+      for (const target of targets) {
+        const rect = target.getBoundingClientRect(), shown = shownBox(target, host);
+        if (this.revealed.get(target) === Math.round(rect.height)) continue;
+        this.revealed.set(target, Math.round(rect.height));
+        if (rect.height < innerHeight && (!shown || shown.top > rect.top + 1 || shown.bottom < rect.bottom - 1)) {
+          target.scrollIntoView({block: "nearest", inline: "nearest"});
+          return;
+        }
       }
     }
     const round = (value: number) => Math.round(value * 10) / 10;
@@ -238,7 +277,7 @@ export class Spotlight {
       left: Math.min(...boxes.map(box => box.left)), top: Math.min(...boxes.map(box => box.top)),
       right: Math.max(...boxes.map(box => box.right)), bottom: Math.max(...boxes.map(box => box.bottom)),
     };
-    const extras = missing ? [] : this.allowed().map(element => local(element.getBoundingClientRect()))
+    const extras = missing ? [] : this.allowed().map(element => local(element.getBoundingClientRect() as Box))
       .map(box => ({left: round(box.left), top: round(box.top), right: round(box.right), bottom: round(box.bottom)}));
     const bw = this.bubble.offsetWidth, bh = this.bubble.offsetHeight;
     const flat = (list: Box[]) => list.map(box => [box.left, box.top, box.right, box.bottom].map(Math.round));
@@ -355,7 +394,7 @@ export class Spotlight {
   private keepFocus(event: FocusEvent): void {
     if (!this.step || this.missingNow || this.inside(event.target as Node)) return;
     const fromArea = this.targets().some(element => element.contains(event.relatedTarget as Node));
-    const area = this.targets().map(focusable).find(Boolean);
+    const area = tabStops(this.targets())[0];
     const bubble = this.bubble.querySelector<HTMLElement>(".ob-spot-actions button:last-child");
     const next = fromArea || !area ? bubble : area;
     if (next) queueMicrotask(() => next.focus());
@@ -382,16 +421,23 @@ export class Spotlight {
     else if (event.key === "Escape") this.escape(event);
   }
 
-  // Tab past the bubble's last button would leave the document (the layer
-  // is last in it), where no focusin can bring it back: wrap to the area.
+  // Tab and Shift+Tab go round the controls in the holes and the bubble's,
+  // in page order, from wherever focus is: every lit control is reachable
+  // both ways (a panel up the form as well as the buttons at its foot), and
+  // nothing under the shade is.
   private wrapTab(event: KeyboardEvent): void {
-    if (!this.step || this.missingNow || event.shiftKey) return;
-    const buttons = [...this.bubble.querySelectorAll<HTMLElement>("button:not([disabled])")];
-    if (document.activeElement !== buttons.at(-1)) return;
-    const area = this.targets().map(focusable).find(Boolean);
-    if (!area) return;
+    if (!this.step || this.missingNow) return;
+    const host = this.host();
+    const stops = tabStops([...this.targets(), ...this.allowed().filter(element => host.contains(element)), this.bubble]);
+    if (!stops.length) return;
+    const active = document.activeElement;
+    const follows = (element: Element) => !active || active === document.body
+      || Boolean(active.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const next = event.shiftKey
+      ? stops.filter(element => element !== active && !follows(element)).at(-1) || stops.at(-1)
+      : stops.find(element => element !== active && follows(element)) || stops[0];
     event.preventDefault();
-    area.focus();
+    next?.focus();
   }
 
   // Escape in the bubble hides the guide. Elsewhere it keeps its own meaning
