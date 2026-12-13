@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -48,11 +47,7 @@ func TestRestartFindsOldAnswersRepeatedWithTheirOwnWhitespace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := sql.Open("sqlite", filepath.Join(h.dataDir, "aha2.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
+	raw := openLegacyFixtureDB(t, h)
 
 	type answer struct {
 		name, text  string

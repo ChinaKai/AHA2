@@ -72,11 +72,7 @@ func TestRestartAfterUpgradeDoesNotResendAnswersTheOldVersionQueued(t *testing.T
 	// is the same write; the only thing this version adds to the row, its
 	// reply_origin, is taken off again, so the row is what the old version
 	// left: request ID from the old algorithm, trimmed text, files bound.
-	raw, err := sql.Open("sqlite", filepath.Join(h.dataDir, "aha2.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
+	raw := openLegacyFixtureDB(t, h)
 	oldReply := func(receiptID, message string, attachmentIDs ...string) {
 		t.Helper()
 		requestID := legacyChannelMCPRequestID(turn1.ID, receiptID, message)
@@ -283,6 +279,26 @@ func TestRestartAfterUpgradeDoesNotResendAnswersTheOldVersionQueued(t *testing.T
 	waitForTaskStatus(t, h2.database, h.work.ID, domain.TaskWaitingUser)
 }
 
+// legacyFixtureOptions are the options the Store opens every connection
+// with (store.sqliteConnectionOptions). The fixtures write the same file
+// while the Store's own loops write it too, so each of their connections
+// waits for SQLite's single writer the way the Store's do instead of failing
+// with SQLITE_BUSY. The options are in the DSN, so they apply to every
+// connection database/sql opens, not only the first.
+const legacyFixtureOptions = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+
+// openLegacyFixtureDB opens the harness's database for the fixtures that
+// rewrite rows into the shape an older version left.
+func openLegacyFixtureDB(t *testing.T, h *multiSourceHarness) *sql.DB {
+	t.Helper()
+	raw, err := sql.Open("sqlite", filepath.Join(h.dataDir, "aha2.db")+"?"+legacyFixtureOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	return raw
+}
+
 // outboxStates lists each reply part's state per message for a log line.
 func outboxStates(t *testing.T, h *multiSourceHarness, names map[string]string) map[string][]string {
 	t.Helper()
@@ -352,5 +368,36 @@ func TestRepeatedReplyWithoutPartStatesSaysTheyAreUnknown(t *testing.T) {
 	got := server.channelReplyResultText(t.Context(), domain.ChannelDelivery{ID: "channel_delivery_x", State: "delivered"}, false)
 	if !strings.Contains(got, "cannot be read") || strings.Contains(got, "delivered") || !strings.Contains(got, "Nothing new was queued") {
 		t.Fatalf("repeat without part states: %q", got)
+	}
+}
+
+// Every connection the fixture pool opens waits for the writer like the
+// Store's do, not just the first one: hold several at once and ask each.
+func TestLegacyFixtureConnectionsWaitForTheWriterLikeTheStore(t *testing.T) {
+	h := &multiSourceHarness{dataDir: t.TempDir()}
+	raw := openLegacyFixtureDB(t, h)
+	var conns []*sql.Conn
+	for range 4 {
+		conn, err := raw.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conns = append(conns, conn)
+	}
+	for index, conn := range conns {
+		var timeout, foreignKeys int
+		if err := conn.QueryRowContext(t.Context(), `PRAGMA busy_timeout`).Scan(&timeout); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(t.Context(), `PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+			t.Fatal(err)
+		}
+		if timeout != 5000 || foreignKeys != 1 {
+			t.Fatalf("connection %d: busy_timeout=%d foreign_keys=%d, want the Store's 5000 and 1", index, timeout, foreignKeys)
+		}
+	}
+	if stats := raw.Stats(); stats.OpenConnections != len(conns) {
+		t.Fatalf("held %d connections, the pool has %d open", len(conns), stats.OpenConnections)
 	}
 }
