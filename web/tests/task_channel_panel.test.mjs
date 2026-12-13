@@ -1,0 +1,105 @@
+// Multi-group channel panel: rendering and binding confirmations without a browser.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {resolve} from "node:path";
+import {pathToFileURL} from "node:url";
+
+const root = resolve(import.meta.dirname, "..");
+const panel = await import(pathToFileURL(resolve(root, "build", "task_channel_panel.js")));
+const tasks = await import(pathToFileURL(resolve(root, "build", "task_agents.js")));
+
+const GROUP = "group_digital_human";
+const destination = (id, instance, name, extra = {}) => ({
+  conversation_id: id, instance_id: `inst-${instance}`, instance_name: instance, provider_key: "feishu",
+  endpoint_kind: GROUP, display_name: name, status: "active", updated_at: "", ...extra,
+});
+const route = (id, instance, name, extra = {}) => ({
+  id: `route-${id}`, conversation_id: id, instance_id: `inst-${instance}`, target_task_id: "task-1", state: "active",
+  instance_name: instance, provider_key: "feishu", endpoint_kind: GROUP, display_name: name, status: "active",
+  contact_count: 0, topic_count: 0, ...extra,
+});
+
+// Two groups in one instance share the name 研发群; a third lives in another instance.
+function fixture(selected = "a1") {
+  return {
+    destinations: [
+      destination("a1", "飞书 A", "研发群"),
+      destination("a2", "飞书 A", "研发群", {target_task_id: "task-2", target_task_code: "task-2"}),
+      destination("b1", "飞书 B", "产品群"),
+      destination("dm", "飞书 A", "", {endpoint_kind: "assistant_dm"}),
+    ],
+    routes: [route("a1", "飞书 A", "研发群", {contact_count: 2, topic_count: 1}), route("b1", "飞书 B", "产品群")],
+    selected_conversation_id: selected,
+    shared_context_notice: panel.SHARED_CONTEXT_NOTICE,
+    contacts: [], members: [], topics: [],
+  };
+}
+
+const view = (result, extra = {}) => ({taskID: "task-1", loading: false, result, memberQuery: "", approvalsHTML: "<section id=\"approvals\"></section>", ...extra});
+
+test("the panel lists every bound group with its instance and marks only the selected one", () => {
+  const html = panel.renderTaskChannelPanel(view(fixture("b1")));
+  assert.match(html, /已绑定渠道 <small>2<\/small>/);
+  assert.equal((html.match(/data-task-channel-select=/g) || []).length, 2);
+  assert.match(html, /data-task-channel-select="b1" aria-pressed="true"/);
+  assert.match(html, /data-task-channel-select="a1" aria-pressed="false"/);
+  assert.match(html, /飞书 A · 群聊 · 已连接 · 话题 1 · 联调人 2/);
+  assert.match(html, /data-task-channel-unbind="route-a1" data-task-channel-label="飞书 A · 群聊 · 研发群"/);
+  // The contacts form is drawn for the selected group and names it.
+  assert.match(html, /id="task-channel-contacts-form" data-conversation-id="b1"/);
+  assert.match(html, /id="approvals"/);
+});
+
+test("bound groups are not offered again and same-name groups stay distinguishable", () => {
+  const html = panel.renderTaskChannelPanel(view(fixture()));
+  const options = html.match(/<option value="[^"]*">[^<]*<\/option>/g) || [];
+  assert.deepEqual(options.map(option => option.match(/value="([^"]*)"/)[1]), ["a2", "dm"]);
+  assert.match(html, /<option value="a2">飞书 A · 群聊 · 研发群 · 将从 task-2 接管<\/option>/);
+  assert.match(html, /task-channel-shared-note">这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
+});
+
+test("a selection that is no longer bound falls back to the first route", () => {
+  const result = fixture("gone");
+  assert.equal(panel.selectedRoute(result).conversation_id, "a1");
+  assert.equal(panel.selectedRoute({...result, routes: []}), undefined);
+});
+
+test("an older server's single route still renders", () => {
+  const result = {...fixture(), routes: undefined, route: {id: "route-b1", conversation_id: "b1", instance_id: "inst-飞书 B"}};
+  const routes = panel.boundRoutes(result);
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].display_name, "产品群");
+  assert.equal(routes[0].instance_name, "飞书 B");
+});
+
+test("binding confirmations name the takeover, the released private chat and the shared context", () => {
+  const result = fixture();
+  const [a1, a2, b1, dm] = result.destinations;
+  // A free second group needs only the shared-context acknowledgement.
+  let plan = panel.bindConfirmations("task-1", {...a1, conversation_id: "a3"}, result.routes, panel.SHARED_CONTEXT_NOTICE);
+  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: false, shared_context_acknowledged: true});
+  assert.deepEqual(plan.messages, [panel.SHARED_CONTEXT_NOTICE]);
+  // An occupied group names its holder and moves only that group.
+  plan = panel.bindConfirmations("task-1", a2, result.routes, panel.SHARED_CONTEXT_NOTICE);
+  assert.equal(plan.options.takeover_from_task_id, "task-2");
+  assert.match(plan.messages[0], /只转移这个群，不影响两个 Task 的其他绑定/);
+  // Switching to the private chat lists every route it releases.
+  plan = panel.bindConfirmations("task-1", dm, result.routes, panel.SHARED_CONTEXT_NOTICE);
+  assert.equal(plan.options.replace_existing, true);
+  assert.equal(plan.options.shared_context_acknowledged, false);
+  assert.match(plan.messages[0], /飞书 A · 群聊 · 研发群、飞书 B · 群聊 · 产品群/);
+  // A first group on a Task with only the private chat releases the private chat.
+  const dmRoute = route("dm", "飞书 A", "", {endpoint_kind: "assistant_dm"});
+  plan = panel.bindConfirmations("task-1", b1, [dmRoute], panel.SHARED_CONTEXT_NOTICE);
+  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: true, shared_context_acknowledged: false});
+  assert.match(plan.messages[0], /Owner 私聊不能与群聊同时绑定到一个 Task/);
+  // The first group on an empty Task needs no confirmation.
+  plan = panel.bindConfirmations("task-1", b1, [], panel.SHARED_CONTEXT_NOTICE);
+  assert.deepEqual(plan.messages, []);
+});
+
+test("conversation cards name the instance, group and topic of the source or target", () => {
+  assert.equal(tasks.channelTargetLabel({instance_name: "飞书 A", display_name: "研发群", thread_id: "omt_0123456789abcdef"}, "群聊"), "飞书 A · 研发群 · 话题 89abcdef");
+  assert.equal(tasks.channelTargetLabel({instance_name: "飞书 B", chat_display_name: "研发群"}, ""), "飞书 B · 研发群");
+  assert.equal(tasks.channelTargetLabel({}, "外部渠道"), "外部渠道");
+});

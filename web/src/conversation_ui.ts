@@ -2,7 +2,7 @@ import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {t, tr} from "./i18n.js";
 import {markdownSummary, renderMarkdown} from "./markdown.js";
-import {conversationItemsWithContent, renderConversationWithOrchestration, visibleAgentText} from "./task_agents.js";
+import {channelTargetLabel, conversationItemsWithContent, renderConversationWithOrchestration, visibleAgentText} from "./task_agents.js";
 import {stableTextSignature} from "./ui_helpers.js";
 import type {ConversationItem, TaskDetail} from "./types.js";
 
@@ -65,7 +65,9 @@ function renderConversationItem(item: ConversationItem): string {
   const channelContext = payload.channel_context && typeof payload.channel_context === "object" ? payload.channel_context as Record<string, unknown> : {};
   const actor = channelContext.actor && typeof channelContext.actor === "object" ? channelContext.actor as Record<string, unknown> : {};
   const actorName = String(actor.display_name || "").trim();
-  const chatName = String(channelContext.chat_display_name || "").trim();
+  // Inbound source: instance, group and topic, so two bound groups with the
+  // same name stay distinguishable.
+  const chatName = String(channelContext.chat_display_name || "").trim() ? channelTargetLabel(channelContext, "") : "";
   const sender = actorName ? `${actorName}${chatName ? ` · ${chatName}` : ""}` : item.from_agent_id || item.agent_id || (user ? "owner" : "main");
   const badge = error ? "错误" : tool ? "工具" : routed ? "路由" : actorName ? "渠道" : reasoning ? "思考" : update ? "Update" : "";
   const text = readableConversationText(item);

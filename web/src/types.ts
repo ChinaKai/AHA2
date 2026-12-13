@@ -1655,6 +1655,26 @@ export interface ChannelTaskRoute {
   activated_at?: string;
 }
 
+// One bound conversation in the task channel panel. A Task can hold several
+// group chats; the Owner private chat is exclusive.
+export interface TaskChannelRouteView extends ChannelTaskRoute {
+  instance_name: string;
+  provider_key: string;
+  endpoint_kind: "assistant_dm" | "group_digital_human" | "";
+  display_name: string;
+  status: string;
+  contact_count: number;
+  topic_count: number;
+}
+
+export interface TaskChannelRouteTarget {
+  route_id: string;
+  conversation_id: string;
+  instance_name: string;
+  endpoint_kind: string;
+  display_name: string;
+}
+
 export interface ChannelDestination {
   conversation_id: string;
   instance_id: string;

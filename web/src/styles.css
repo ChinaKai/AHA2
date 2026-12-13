@@ -1627,7 +1627,18 @@ dialog > .dialog-head { margin: 0; padding: 18px 18px 0; }
 .task-channel-switcher label { min-width: 0; margin: 0; gap: 4px; font-size: 9px; }
 .task-channel-switcher select { height: 34px; min-width: 0; }
 .task-channel-switcher button { min-height: 34px; padding: 0 10px; }
-.task-channel-switcher #disconnect-task-channel { grid-column: 1 / -1; justify-self: end; min-height: 28px; border-color: transparent; font-size: 11px; }
+.task-channel-shared-note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 9px; }
+.task-channel-bound h3 { margin: 0; padding: 10px 12px 4px; font-size: var(--font-size-12); }
+.task-channel-bound h3 small, .task-channel-bound-empty { color: var(--muted); }
+.task-channel-bound-empty { margin: 0; padding: 12px; font-size: 11px; }
+.task-channel-route-list { display: grid; gap: 4px; margin: 0; padding: 4px 12px 10px; list-style: none; }
+.task-channel-route-item { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 6px; border: 1px solid var(--color-border); border-radius: 6px; }
+.task-channel-route-item.selected { border-color: var(--accent); background: var(--color-surface-muted); }
+.task-channel-route-pick { display: grid; justify-content: stretch; justify-items: start; gap: 2px; min-width: 0; height: auto; padding: 6px 8px; border: 0; background: none; text-align: left; }
+.task-channel-route-pick strong, .task-channel-route-pick small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-channel-route-pick small { color: var(--muted); font-size: 9px; font-weight: 400; }
+.task-channel-route-item.unavailable small { color: var(--danger); }
+.task-channel-route-unbind { min-height: 28px; margin-right: 6px; padding: 0 8px; font-size: 11px; }
 .danger-quiet { color: var(--muted); }
 .danger-quiet:hover { border-color: #e2b4b0; background: #fff1f0; color: var(--red); }
 .task-channel-empty { display: grid; place-items: center; gap: 8px; min-height: 260px; padding: 24px; color: var(--color-text-muted); font-size: var(--font-size-13); text-align: center; }
