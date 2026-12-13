@@ -3648,6 +3648,7 @@ const legacyEnglish: Record<string, string> = {
   "请勾选要转到新任务的渠道，或把接续渠道改为“不接续”。": "Check the channels to move to the new Task, or set Continue channels from to \"Don't continue\".",
   "创建任务对话框已重新打开，请重新确认接续渠道。": "The create dialog was reopened; confirm the channels to continue again.",
   "来源任务的渠道已变化，请重新确认要转移的渠道": "The source Task's channels changed; confirm the channels to move again",
+  "这些渠道的绑定已变化，已取消勾选，请重新选择": "These channels' bindings changed and they were unchecked; pick them again",
   "任务已创建，但渠道未转移": "Task created, but its channels were not moved",
   "这些已勾选的成员已不在群成员列表中，保存时不会包含": "These selected members are no longer in the group and will not be saved",
   "绑定已变化，未保存的联调人修改已丢弃": "The binding changed; unsaved contact changes were discarded",

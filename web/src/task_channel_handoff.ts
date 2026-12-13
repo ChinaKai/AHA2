@@ -18,6 +18,8 @@ interface HandoffSources {
 
 // One dialog at a time; a reopened dialog ignores answers meant for the last one.
 let mountVersion = 0;
+// Only the latest refresh may redraw the picks.
+let refreshVersion = 0;
 const loaded = new WeakMap<HTMLElement, HandoffSources>();
 
 function escapeHTML(value: unknown): string {
@@ -54,12 +56,13 @@ export function handoffTargetLabels(targets: TaskChannelRouteTarget[]): string[]
   return labels.map((label, index) => labels.indexOf(label) !== labels.lastIndexOf(label) ? `${label} · #${targets[index].conversation_id.slice(-6)}` : label);
 }
 
-function renderTargets(root: HTMLElement, targets: TaskChannelRouteTarget[], checked: string[]): void {
+// pickSingle is set only when the owner has just chosen the source: a source
+// with one channel is the old one-click handoff and starts picked. A redraw
+// after a refresh never picks for the owner, even when one channel is left.
+function renderTargets(root: HTMLElement, targets: TaskChannelRouteTarget[], checked: string[], pickSingle = false): void {
   const list = root.querySelector<HTMLElement>("[data-handoff-targets]");
   if (!list) return;
-  // A single channel is the old one-click handoff and starts picked; several
-  // start empty so the owner names each group that moves.
-  const picked = new Set(targets.length === 1 && !checked.length ? [targets[0].conversation_id] : checked);
+  const picked = new Set(pickSingle && targets.length === 1 && !checked.length ? [targets[0].conversation_id] : checked);
   const labels = handoffTargetLabels(targets);
   list.innerHTML = targets.map((target, index) => `<label class="task-handoff-target"><input type="checkbox" data-handoff-target value="${escapeHTML(target.conversation_id)}" ${picked.has(target.conversation_id) ? "checked" : ""}><span data-i18n-ignore>${escapeHTML(labels[index])}</span></label>`).join("");
   list.hidden = targets.length === 0;
@@ -75,6 +78,15 @@ function syncShared(root: HTMLElement): void {
   if (shared) shared.hidden = groups.length < 2;
   const help = root.querySelector<HTMLElement>("[data-handoff-help]");
   if (help) help.hidden = !source;
+}
+
+// Names the picks a refresh dropped because their binding changed or could
+// not be confirmed; an empty list hides the note.
+function showDroppedPicks(root: HTMLElement, labels: string[]): void {
+  const note = root.querySelector<HTMLElement>("[data-handoff-changed]");
+  if (!note) return;
+  note.hidden = labels.length === 0;
+  note.innerHTML = labels.length ? `${escapeHTML(tr("这些渠道的绑定已变化，已取消勾选，请重新选择"))}：<span data-i18n-ignore>${escapeHTML(labels.join("、"))}</span>` : "";
 }
 
 function renderSources(root: HTMLElement, sources: HandoffSources, keepSource = ""): void {
@@ -95,11 +107,13 @@ export async function mountTaskChannelHandoff(root: HTMLElement): Promise<void> 
   root.innerHTML = `<label>${escapeHTML(tr("接续渠道"))}<select data-handoff-source><option value="">${escapeHTML(tr("不接续"))}</option></select></label>
     <div class="task-handoff-targets" data-handoff-targets role="group" aria-label="${escapeHTML(tr("要转到新任务的渠道"))}" hidden></div>
     <p class="field-help" data-handoff-help hidden>${escapeHTML(tr("只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要用“创建任务”立即启动。"))}</p>
-    <p class="field-help task-handoff-shared" data-handoff-shared hidden>${escapeHTML(tr(SHARED_CONTEXT))}</p>`;
+    <p class="field-help task-handoff-shared" data-handoff-shared hidden>${escapeHTML(tr(SHARED_CONTEXT))}</p>
+    <p class="field-help task-handoff-changed" data-handoff-changed role="status" hidden></p>`;
   const select = sourceSelect(root)!;
   select.addEventListener("change", () => {
     // A new source starts with nothing picked from the previous one.
-    renderTargets(root, loaded.get(root)?.routes[select.value] || [], []);
+    showDroppedPicks(root, []);
+    renderTargets(root, loaded.get(root)?.routes[select.value] || [], [], true);
   });
   root.addEventListener("change", event => {
     if (event.target instanceof HTMLInputElement && event.target.matches("[data-handoff-target]")) syncShared(root);
@@ -145,15 +159,31 @@ export async function taskChannelHandoffPayload(root: HTMLElement, startMode: st
   return {source_task_id: source, clone_channel: true, clone_channel_conversation_ids: picked, clone_channel_route_ids: picked.map(id => current(id)?.route_id || "")};
 }
 
-// After the server refused the handoff, show the source's current channels and
-// keep only picks that are still bound to it.
+// After the server refused the handoff, show the source's current channels.
+// A pick stays only when its source Task, group and binding are all unchanged;
+// a group that left, was bound again or cannot be confirmed is unpicked and
+// named, so it is never handed over on a binding the owner did not pick.
 export async function refreshTaskChannelHandoff(root: HTMLElement): Promise<void> {
   const version = mountVersion;
+  const refresh = ++refreshVersion;
   const source = sourceSelect(root)?.value || "";
-  const picked = checkedIDs(root);
+  const before = loaded.get(root)?.routes[source] || [];
+  const labels = handoffTargetLabels(before);
+  const picks = checkedIDs(root).map(id => {
+    const index = before.findIndex(target => target.conversation_id === id);
+    return {id, routeID: before[index]?.route_id || "", label: labels[index] || ""};
+  });
+  const shown = () => `${sourceSelect(root)?.value || ""}\u0000${checkedIDs(root).join("\u0000")}`;
+  const started = shown();
   const fresh = await fetchSources().catch(() => null);
-  if (!fresh || version !== mountVersion || !root.isConnected) return;
+  if (!fresh || version !== mountVersion || refresh !== refreshVersion || !root.isConnected) return;
+  // The owner changed the source or the picks while this loaded: their choice
+  // stands, and the next submit checks it against the server again.
+  if (shown() !== started) return;
   renderSources(root, fresh, source);
-  const targets = fresh.routes[sourceSelect(root)?.value || ""] || [];
-  renderTargets(root, targets, picked.filter(id => targets.some(target => target.conversation_id === id)));
+  const current = sourceSelect(root)?.value || "";
+  const now = current === source ? fresh.routes[source] || [] : [];
+  const kept = picks.filter(pick => pick.routeID && now.some(target => target.conversation_id === pick.id && target.route_id === pick.routeID));
+  renderTargets(root, fresh.routes[current] || [], kept.map(pick => pick.id));
+  showDroppedPicks(root, picks.filter(pick => !kept.includes(pick)).map(pick => pick.label || pick.id));
 }

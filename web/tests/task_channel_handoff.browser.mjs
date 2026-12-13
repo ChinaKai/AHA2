@@ -53,6 +53,12 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/tasks" && method === "GET") return json({tasks, has_more: false, counts: {}});
   if (path === "/api/v1/task-clone-sources") {
     window.__sourceReads++;
+    // A held read waits for the test, to model a slow refresh.
+    if (window.__holdSources) {
+      window.__holdSources = false;
+      await new Promise(resume => { window.__releaseSources = resume; });
+      window.__releaseSources = null;
+    }
     const routes = Object.fromEntries(Object.entries(window.__routes).filter(([, list]) => list.length));
     return json({tasks, channel_routes: routes});
   }
@@ -60,7 +66,8 @@ window.fetch = async (input, init = {}) => {
     const body = JSON.parse(init.body || "{}");
     window.__creates.push(body);
     const answer = window.__createAnswers.shift();
-    if (answer) return json(answer.body, answer.status);
+    // "then" changes the bindings while the server refuses, as a concurrent rebind would.
+    if (answer) { answer.then?.(); return json(answer.body, answer.status); }
     const created = {...base, id: "t-new-" + window.__creates.length, code: "task-99" + window.__creates.length, title: body.title};
     tasks.unshift(created);
     return json({task: created, started: true});
@@ -114,6 +121,135 @@ async function openDialog(page) {
   await page.waitForFunction(() => document.querySelectorAll("#task-channel-handoff [data-handoff-source] option").length > 1);
   await page.fill('#task-form input[name="title"]', "Continue work");
   await page.fill('#task-form textarea[name="request"]', "Pick up the chosen groups");
+}
+
+// Refreshes after a refusal or a stale pick keep only what the owner picked,
+// on the binding they picked it on. Each case starts on a fresh page whose
+// "No channel" Task holds groups C and D.
+async function refreshCases(browser, viewport, lang = "") {
+  const C = "conv-0000c1", D = "conv-0000d1";
+  const fresh = async () => {
+    const page = await browser.newPage({viewport});
+    const errors = [];
+    page.on("pageerror", error => { errors.push(error.message); console.error("pageerror:", error.message); });
+    await page.goto(lang ? `${url}?lang=${lang}` : url, {waitUntil: "networkidle"});
+    await page.waitForSelector(".task-card", {timeout: 15000});
+    await page.evaluate(([C, D]) => {
+      const target = (id, instance, name) => ({route_id: "route-" + id, conversation_id: id, instance_id: "inst-" + instance, instance_name: instance, endpoint_kind: "group_digital_human", display_name: name});
+      window.__routes["t-none"] = [target(C, "飞书 C", "测试群"), target(D, "飞书 D", "运维群")];
+      window.__rebind = id => { const item = window.__routes["t-none"].find(target => target.conversation_id === id); item.route_id += "-again"; };
+      window.__drop = id => { window.__routes["t-none"] = window.__routes["t-none"].filter(target => target.conversation_id !== id); };
+    }, [C, D]);
+    await openDialog(page);
+    await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-none");
+    return {page, errors};
+  };
+  const picked = async page => (await targets(page)).map(item => `${item.id.slice(-2)}:${item.checked ? "on" : "off"}`).join(",");
+  const submit = page => page.locator("#task-form button.primary").click();
+  const errorIncludes = (page, text) => page.waitForFunction(text => document.querySelector("#task-form [data-form-error]")?.textContent.includes(text), text);
+  // The server refuses the next create and, while refusing, applies fn to group id.
+  const refuse = (page, fn, id) => page.evaluate(([fn, id]) => window.__createAnswers.push({
+    status: 409, body: {ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"},
+    then: () => window[fn](id),
+  }), [fn, id]);
+  const afterRefresh = async (page, reads) => page.waitForFunction(count => window.__sourceReads >= count + 2, reads);
+  const pickedNote = page => page.locator("#task-channel-handoff [data-handoff-changed]");
+  const en = lang === "en-US";
+
+  // Only C picked; C leaves the source and only unpicked D remains. D stays
+  // unpicked, and submitting again moves nothing instead of handing over D.
+  {
+    const {page, errors} = await fresh();
+    assert.equal(await picked(page), "c1:off,d1:off");
+    await page.check(`#task-channel-handoff input[value="${C}"]`);
+    await page.evaluate(id => window.__drop(id), C);
+    await submit(page);
+    await errorIncludes(page, en ? "The source Task's channels changed" : "来源任务的渠道已变化");
+    assert.equal(await picked(page), "d1:off", `${viewport.width}: a lone remaining group was picked for the owner`);
+    await submit(page);
+    await errorIncludes(page, en ? "Check the channels to move" : "请勾选要转到新任务的渠道");
+    assert.equal(await creates(page), 0, `${viewport.width}: an unpicked group was handed over`);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // C is rebound (same group, new binding) while the server refuses; the
+  // refresh unpicks it with a notice and does not move the new binding.
+  {
+    const {page, errors} = await fresh();
+    await page.check(`#task-channel-handoff input[value="${C}"]`);
+    const reads = await page.evaluate(() => window.__sourceReads);
+    await refuse(page, "__rebind", C);
+    await submit(page);
+    await afterRefresh(page, reads);
+    await page.waitForFunction(() => document.querySelector("#task-channel-handoff [data-handoff-changed]")?.hidden === false);
+    assert.equal(await picked(page), "c1:off,d1:off", `${viewport.width}: a rebound pick survived the refresh`);
+    assert.match(await pickedNote(page).innerText(), /飞书 C/);
+    assert.match(await pickedNote(page).innerText(), en ? /These channels' bindings changed and they were unchecked; pick them again/ : /这些渠道的绑定已变化，已取消勾选，请重新选择/);
+    await submit(page);
+    await errorIncludes(page, en ? "Check the channels to move" : "请勾选要转到新任务的渠道");
+    assert.equal(await creates(page), 1, `${viewport.width}: the new binding was handed over without a new pick`);
+    // Picking it again sends the new binding.
+    await page.check(`#task-channel-handoff input[value="${C}"]`);
+    await submit(page);
+    await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open);
+    const sent = await page.evaluate(() => window.__creates.at(-1));
+    assert.deepEqual([sent.clone_channel_conversation_ids, sent.clone_channel_route_ids], [[C], [`route-${C}-again`]]);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // C and D picked; only D is rebound. C stays picked, D is unpicked and named.
+  {
+    const {page, errors} = await fresh();
+    await page.check(`#task-channel-handoff input[value="${C}"]`);
+    await page.check(`#task-channel-handoff input[value="${D}"]`);
+    const reads = await page.evaluate(() => window.__sourceReads);
+    await refuse(page, "__rebind", D);
+    await submit(page);
+    await afterRefresh(page, reads);
+    await page.waitForFunction(() => document.querySelector("#task-channel-handoff [data-handoff-changed]")?.hidden === false);
+    assert.equal(await picked(page), "c1:on,d1:off");
+    assert.match(await pickedNote(page).innerText(), /飞书 D/);
+    assert.doesNotMatch(await pickedNote(page).innerText(), /飞书 C/);
+    await submit(page);
+    await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open);
+    const sent = await page.evaluate(() => window.__creates.at(-1));
+    assert.deepEqual([sent.clone_channel_conversation_ids, sent.clone_channel_route_ids], [[C], [`route-${C}`]]);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // A slow refresh does not undo what the owner did meanwhile: a changed
+  // pick, or a switched source, stays as the owner left it.
+  for (const meanwhile of ["pick", "source"]) {
+    const {page, errors} = await fresh();
+    await page.check(`#task-channel-handoff input[value="${C}"]`);
+    await page.check(`#task-channel-handoff input[value="${D}"]`);
+    await refuse(page, "__rebind", D);
+    await page.evaluate(() => { const answer = window.__createAnswers.at(-1); const then = answer.then; answer.then = () => { then(); window.__holdSources = true; }; });
+    await submit(page);
+    await page.waitForFunction(() => typeof window.__releaseSources === "function");
+    if (meanwhile === "pick") await page.uncheck(`#task-channel-handoff input[value="${C}"]`);
+    else await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-single");
+    await page.evaluate(() => window.__releaseSources());
+    await page.waitForFunction(() => !window.__releaseSources);
+    await page.waitForTimeout(200);
+    if (meanwhile === "pick") {
+      assert.equal(await picked(page), "c1:off,d1:on", `${viewport.width}: a slow refresh replaced the owner's pick`);
+      // D was rebound: the next submit catches it and hands over nothing.
+      const before = await creates(page);
+      await submit(page);
+      await errorIncludes(page, en ? "The source Task's channels changed" : "来源任务的渠道已变化");
+      assert.equal(await creates(page), before);
+      assert.equal(await picked(page), "c1:off,d1:off");
+    } else {
+      assert.equal(await page.locator("#task-channel-handoff [data-handoff-source]").inputValue(), "t-single", `${viewport.width}: a slow refresh switched the source back`);
+      assert.equal(await picked(page), "s1:on");
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
 }
 
 let browser;
@@ -242,6 +378,7 @@ try {
 
     assert.deepEqual(errors, []);
     await page.close();
+    await refreshCases(browser, viewport);
     console.log(`channel handoff passed at ${label}px`);
   }
 
@@ -257,6 +394,7 @@ try {
   await page.waitForFunction(() => document.querySelector("#task-form [data-form-error]")?.textContent.includes("Check the channels to move to the new Task"));
   assert.match(await page.locator("[data-handoff-help]").innerText(), /Only the checked channels move/);
   await page.close();
+  await refreshCases(browser, {width: 1280, height: 900}, "en-US");
   console.log("channel handoff passed in English");
 } finally {
   await browser?.close();
