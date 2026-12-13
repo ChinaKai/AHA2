@@ -308,19 +308,35 @@ func (s *Service) PetStartTask(ctx context.Context, taskID string) (domain.Task,
 	// active Task with no Turn. The guide may be sending that first message
 	// at the same moment (its recovery waits on this preparation): under the
 	// same lock, a message it already saved means the first message is sent.
+	// A Turn count or message read that fails leaves that unknown: nothing is
+	// sent on a guess, and the start is not reported as done (the workspace
+	// is prepared, the first message unconfirmed; ErrFirstMessageUnknown).
 	if err := func() error {
 		s.firstMessageMu.Lock()
 		defer s.firstMessageMu.Unlock()
-		turns, turnErr := s.store.TaskTurnCount(ctx, started.ID)
-		if turnErr != nil || turns > 0 || strings.TrimSpace(started.OriginalRequest) == "" {
+		if strings.TrimSpace(started.OriginalRequest) == "" {
 			return nil
 		}
-		if sent, sentErr := s.store.TaskHasUserMessage(ctx, started.ID); sentErr != nil || sent {
+		turns, err := s.store.TaskTurnCount(ctx, started.ID)
+		if err != nil {
+			return startUnknownError{err}
+		}
+		if turns > 0 {
 			return nil
 		}
-		_, err := s.SubmitPetDelegatedMessage(ctx, started.ID, started.OriginalRequest)
+		sent, err := s.store.TaskHasUserMessage(ctx, started.ID)
+		if err != nil {
+			return startUnknownError{err}
+		}
+		if sent {
+			return nil
+		}
+		_, err = s.SubmitPetDelegatedMessage(ctx, started.ID, started.OriginalRequest)
 		return err
 	}(); err != nil {
+		if errors.Is(err, ErrFirstMessageUnknown) {
+			return started, startUnknownError{fmt.Errorf("Task 的工作区已准备好，但无法确认首条消息是否已提交，没有补发（稍后查看该 Task 的消息再决定）：%w", err)}
+		}
 		return started, fmt.Errorf("Task 已启动但首条消息提交失败：%w", err)
 	}
 	s.recordPetWork(ctx, "task_started", started.ID, string(started.Status))

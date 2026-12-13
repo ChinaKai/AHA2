@@ -2,11 +2,15 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 // Tenth review (task-1106): the pet starting a guide draft (aha_start_task,
@@ -164,5 +168,67 @@ func TestGuideRecheckRacesPetStartWhileTurnsFail(t *testing.T) {
 		f.faultTurns(false)
 		wantStartState(t, "recheck once Turns work", f.post(recheck, startBody(op)), http.StatusOK, taskStarted)
 		f.wantStarted("resumed, round "+op, taskID, 1, 1)
+	}
+}
+
+// Eleventh review (task-1106): the pet's start prepared the workspace, then
+// could not read whether the Task already has its first Turn or message.
+// It sends nothing on a guess and does not say the Task started: the caller
+// sees the first message as unknown, the Task stays active with no message
+// and no Turn. Once the reads work, the guide's recheck sends the one first
+// message (1 message, 1 Turn) and never again; later same-words owner input
+// is ordinary.
+func TestPetStartUnreadableReadsLeaveFirstMessageUnknown(t *testing.T) {
+	t.Parallel()
+	for _, table := range []string{"messages", "turns"} {
+		t.Run(table, func(t *testing.T) {
+			t.Parallel()
+			f := newOnboardingCreateFixture(t)
+			f.letPetStartTasks()
+			op := "op_task_petread" + table[:1]
+			taskID, payload := f.manualGuideDraft("Pet start, "+table+" unreadable", op)
+			held := f.holdPreparation()
+			type outcome struct {
+				task domain.Task
+				err  error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				task, err := f.app.PetStartTask(context.Background(), taskID)
+				done <- outcome{task, err}
+			}()
+			waitFor(t, held.reached, "the pet start's preparation")
+			// Unreadable from the end of preparation on (renamed, as in
+			// TestOnboardingTaskStartUnknownThenRecovered).
+			f.exec(`ALTER TABLE ` + table + ` RENAME TO ` + table + `_hidden_by_test`)
+			held.outcome <- nil
+			got := <-done
+			f.exec(`ALTER TABLE ` + table + `_hidden_by_test RENAME TO ` + table)
+			if got.err == nil || !errors.Is(got.err, app.ErrFirstMessageUnknown) ||
+				!strings.Contains(got.err.Error(), "无法确认首条消息") || strings.Contains(got.err.Error(), "提交失败") {
+				t.Fatalf("pet start while %s cannot be read = %v, want the first message unknown", table, got.err)
+			}
+			if got.task.ID != taskID || got.task.Status != domain.TaskActive {
+				t.Fatalf("pet start returned %s %s, want the prepared Task", got.task.ID, got.task.Status)
+			}
+			current, err := f.database.Task(context.Background(), taskID)
+			if err != nil || current.Status != domain.TaskActive {
+				t.Fatalf("task after the pet start = %s (%v), want active", current.Status, err)
+			}
+			f.wantStarted("pet start with "+table+" unreadable", taskID, 0, 0)
+
+			recheck := "/api/v1/tasks/" + taskID + "/onboarding-start"
+			for _, reply := range concurrently(3, recheck, startBody(op), f) {
+				wantStartState(t, "recheck once "+table+" can be read", reply, http.StatusOK, taskStarted)
+			}
+			wantStartState(t, "recheck again", f.post(recheck, startBody(op)), http.StatusOK, taskStarted)
+			wantStartState(t, "replay", f.post("/api/v1/tasks", payload), http.StatusOK, taskStarted)
+			f.wantStarted("after the recheck", taskID, 1, 1)
+			f.idle(taskID)
+			f.say(taskID, "first request")
+			if messages, _ := f.started(taskID); messages != 2 {
+				t.Fatalf("owner messages after a later same-words message = %d, want 2", messages)
+			}
+		})
 	}
 }
