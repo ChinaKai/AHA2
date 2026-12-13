@@ -346,6 +346,35 @@ func (s *Store) exitChannelTaskRoute(ctx context.Context, routeID, taskID, reaso
 	return tx.Commit()
 }
 
+// ChannelTaskHeldGroupWhenFinished reports whether the Task still held a group
+// when it finished at finishedAt: a group binding that is active now, or that
+// ended at or after that moment (terminal cleanup, a group continuation, or
+// an Owner rebinding the group afterwards). A group the Owner unbound before
+// the Task finished does not count.
+func (s *Store) ChannelTaskHeldGroupWhenFinished(ctx context.Context, taskID string, finishedAt time.Time) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT route.state,route.exited_at FROM channel_task_routes route
+		JOIN channel_conversations conversation ON conversation.id=route.conversation_id
+		JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
+		WHERE route.target_task_id=? AND endpoint.kind=? AND route.state IN ('active','exited','superseded')`,
+		taskID, domain.ChannelEndpointGroupDigitalHuman)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	held := false
+	for rows.Next() {
+		var state, exitedAt string
+		if err := rows.Scan(&state, &exitedAt); err != nil {
+			return false, err
+		}
+		if state == "active" || (exitedAt != "" && !parseTime(exitedAt).Before(finishedAt)) {
+			held = true
+		}
+	}
+	return held, rows.Err()
+}
+
 func (s *Store) TerminalChannelTaskRoutes(ctx context.Context) ([]domain.ChannelTaskRoute, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT route.id,route.instance_id,route.conversation_id,route.target_task_id,route.state,

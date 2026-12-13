@@ -60,6 +60,10 @@ type Service struct {
 	runtimeBaseURL     string
 	runCtx             context.Context
 	claudeNativeAuth   func(ctx context.Context, workspaceID string) (available bool, detail string)
+	// beforeFinishedPrivateChatRelease runs between reading a finished Task's
+	// private chat binding and releasing it. Tests use it to put terminal
+	// cleanup or an Owner rebinding in that gap; it is nil otherwise.
+	beforeFinishedPrivateChatRelease func()
 }
 
 var (
@@ -2328,6 +2332,18 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 			s.logger.Warn("record channel member observation failed", "conversation_id", conversation.ID, "identity_link_id", identity.ID, "error", err)
 		}
 	}
+	if endpointKind == domain.ChannelEndpointAssistantDM {
+		released, err := s.releaseFinishedMixedPrivateChat(ctx, conversation.ID)
+		if err != nil {
+			return err
+		}
+		if released {
+			// Cleanup may have moved the private chat's own Task.
+			if conversation, err = s.store.ChannelConversation(ctx, conversation.ID); err != nil {
+				return err
+			}
+		}
+	}
 	targetTaskID, routeMode := conversation.HostTaskID, "assistant"
 	if groupRoute.ID != "" {
 		targetTaskID, routeMode = groupRoute.TargetTaskID, "task_route"
@@ -3619,6 +3635,57 @@ func (s *Service) executePendingAction(ctx context.Context, action domain.Channe
 	default:
 		return fmt.Errorf("unsupported channel action")
 	}
+}
+
+// releaseFinishedMixedPrivateChat ends the private chat's binding to a
+// completed normal Task that also held a group when it finished, the way
+// terminal cleanup does, before the message is routed. The Owner decided
+// that once such a Task is completed, a new private chat message goes back
+// to the private chat's own Task in assistant mode, the same Task it reaches
+// after cleanup. Without this the message would continue the finished work
+// when it happened to arrive before cleanup, and go back to the private chat
+// Task when it arrived after. The groups are left to cleanup and continue on
+// their own.
+//
+// It reports whether the private chat was bound to such a Task. If cleanup or
+// an Owner rebinding changed the binding first, the release finds nothing to
+// end and the message is routed by what is there now, so a newer binding is
+// kept. A Task bound to the private chat alone, a cancelled Task, a managed
+// Task and a Task that is not finished are left as they were.
+func (s *Service) releaseFinishedMixedPrivateChat(ctx context.Context, conversationID string) (bool, error) {
+	route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	task, err := s.store.Task(ctx, route.TargetTaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if task.Status != domain.TaskCompleted || s.store.IsManagedChannelTask(ctx, task.ID) {
+		return false, nil
+	}
+	mixed, err := s.store.ChannelTaskHeldGroupWhenFinished(ctx, task.ID, task.CompletedAt)
+	if err != nil || !mixed {
+		return false, err
+	}
+	if s.beforeFinishedPrivateChatRelease != nil {
+		s.beforeFinishedPrivateChatRelease()
+	}
+	switch err := s.store.ExitTerminalChannelTaskRoute(ctx, route.ID, task.ID, s.now().UTC()); {
+	case err == nil:
+		s.adoptLatestReusableChannelTask(ctx, conversationID, task.ID)
+	case errors.Is(err, sql.ErrNoRows):
+		// Cleanup released it, or the Owner bound the private chat again.
+	default:
+		return false, err
+	}
+	return true, nil
 }
 
 func taskRouteEligible(status domain.TaskStatus) bool {
