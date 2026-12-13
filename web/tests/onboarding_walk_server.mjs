@@ -91,7 +91,9 @@ const startMessages = {draft: "任务草稿已创建，可先完成配置", star
 // As the server: what happened to a created Task's first Turn.
 function taskStartAnswer(task, payload) {
   const state = payload.start_mode === "manual" ? "draft" : mock.unstarted.includes(task.id) ? mock.taskStart : "started";
-  return {start_state: state, started: state === "started", start_message: startMessages[state] + (state.startsWith("start_") ? "：injected" : "")};
+  // As the server: the message in Chinese, with the error's own words.
+  const error = state.startsWith("start_") ? "injected: turns unreadable" : undefined;
+  return {start_state: state, started: state === "started", start_message: startMessages[state] + (error ? `：${error}` : ""), start_error: error};
 }
 
 async function guideCreate(kind, payload, json, create) {

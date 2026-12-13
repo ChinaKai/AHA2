@@ -515,10 +515,14 @@ try {
     await waitStep(page, "Create it yourself", `${label}: create`);
     await page.locator("#task-dialog .dialog-actions .primary").click();
     await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
-    await page.locator(".banner.error", {hasText: "首轮是否已启动暂时无法确认"}).waitFor({timeout: 4000});
-    assert.doesNotMatch(await page.locator("body").innerText(), /任务已创建并启动/, `${label}: said started`);
+    // In the page's language (en-US here), with the error's own words.
+    const banner = page.locator(".banner.error", {hasText: "whether its first turn started is not known yet"});
+    await banner.waitFor({timeout: 4000});
+    assert.match(await banner.innerText(), /injected: turns unreadable/, `${label}: the error's words went`);
+    assert.doesNotMatch(await page.locator("body").innerText(), /任务已创建|首轮|created and started/, `${label}: Chinese start words or said started`);
     const startBar = page.locator('[data-onboarding-start="start_unknown"]');
     await startBar.waitFor({timeout: 4000});
+    assert.match(await startBar.innerText(), /not known yet\. injected: turns unreadable$/, `${label}: the bar's words`);
     const startMark = async () => JSON.parse(await page.evaluate(() => localStorage.getItem("aha2.onboarding.task-start")) || "null");
     const mark = await startMark();
     assert.equal(mark?.task, "task_1", `${label}: no way back kept`);

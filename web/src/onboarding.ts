@@ -150,6 +150,8 @@ const copy: Record<string, Record<string, string>> = {
     "spSaveUnknownTitle": "刚才的保存结果未知",
     "spSaveUnknown": "没有收到服务器的明确答复（页面刷新、连接中断或中间代理出错），不确定是否已保存。点「重新读取」按服务器上的实际情况继续；如果还没有，再次保存会沿用同一次操作，不会重复创建。",
     "formRetry": "上一次保存还没有确认结果。这次保存会沿用同一次操作：服务器只会创建一个，不会重复。",
+    "startDone": "首个任务已创建并启动。",
+    "startDraft": "首个任务的草稿已创建，可先完成配置再启动。",
     "startPreparing": "首个任务已创建，工作区还在准备，首轮还没开始。",
     "startFailed": "首个任务已创建，但首轮没有启动。",
     "startUnknown": "首个任务已创建，首轮是否已启动还不确定。",
@@ -391,6 +393,8 @@ const copy: Record<string, Record<string, string>> = {
     "spSaveUnknownTitle": "The last save has no known result",
     "spSaveUnknown": "No clear answer came from the server (a reload, a dropped connection or a proxy error), so it is not known whether it saved. Choose Read again to go on from what the server has; if it is not there yet, saving again reuses the same operation and creates nothing twice.",
     "formRetry": "The last save has no confirmed result yet. This save goes out under the same operation: the server creates one, never two.",
+    "startDone": "The first task is created and started.",
+    "startDraft": "The first task's draft is created; finish setting it up, then start it.",
     "startPreparing": "The first task is created; its workspace is still being prepared and its first turn has not begun.",
     "startFailed": "The first task is created, but its first turn did not start.",
     "startUnknown": "The first task is created; whether its first turn started is not known yet.",
@@ -677,12 +681,17 @@ function savedStart(): StartMark | null {
 
 // Keeps or clears the mark from a guide Task answer (a create, a replay or a
 // check): only a Task created under an operation and not started keeps one.
+// The server says the start state in Chinese; the answer the page goes on to
+// show says it in the page's language, keeping the error's own words. The
+// mark keeps only those words: the bar says the state itself.
 function noteStart(answer: unknown, op: string): void {
-  const value = answer as {task?: {id?: string}; start_state?: string; start_message?: string} | null;
+  const value = answer as {task?: {id?: string}; start_state?: string; start_message?: string; start_error?: string} | null;
   const task = value?.task?.id;
   if (!task || !value?.start_state) return;
+  const detail = value.start_error || "";
+  value.start_message = `${t({started: "startDone", draft: "startDraft", preparing: "startPreparing", start_failed: "startFailed"}[value.start_state] || "startUnknown")}${detail ? ` ${detail}` : ""}`;
   if (op && START_STATES.includes(value.start_state)) {
-    writeStorage(() => localStorage, START_KEY, JSON.stringify({task, op, state: value.start_state, message: value.start_message || ""}));
+    writeStorage(() => localStorage, START_KEY, JSON.stringify({task, op, state: value.start_state, message: detail}));
   } else if (savedStart()?.task === task) writeStorage(() => localStorage, START_KEY, "");
 }
 
@@ -1090,7 +1099,7 @@ export class OnboardingChecklist {
       // Task): whether its first Turn started is unknown, so it keeps the
       // way back by this operation.
       const made = (error as {body?: {kind?: string; object_id?: string}} | null)?.body;
-      if (dialog === "task-dialog" && made?.kind === "task") noteStart({task: {id: made.object_id}, start_state: "start_unknown", start_message: (error as Error).message}, op);
+      if (dialog === "task-dialog" && made?.kind === "task") noteStart({task: {id: made.object_id}, start_state: "start_unknown"}, op);
       this.settleSave(save, Number((error as {status?: number} | null)?.status) || 0);
       throw error;
     });
