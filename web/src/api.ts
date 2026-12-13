@@ -926,7 +926,9 @@ class APIClient {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/mcp-servers`, {method: "PUT", body: JSON.stringify({server_ids: serverIDs})});
   }
 
-  createTask(payload: Record<string, unknown>): Promise<{task: Task; turn?: {id: string}; started?: boolean; start_error?: string; clone_warnings?: string[]}> {
+  // start_state: draft | started | preparing | start_failed | start_unknown;
+  // start_message says it (the page shows that, never "started" from a 2xx).
+  createTask(payload: Record<string, unknown>): Promise<{task: Task; turn?: {id: string}; started?: boolean; start_state?: string; start_message?: string; start_error?: string; clone_warnings?: string[]}> {
     return this.request("/api/v1/tasks", {method: "POST", body: JSON.stringify(payload)});
   }
 

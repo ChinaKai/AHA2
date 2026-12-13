@@ -8659,9 +8659,10 @@ function bindCommon(): void {
       // A storage quota or browser preference must not interrupt task creation.
     }
     state.tasks = [result.task, ...state.tasks.filter(item => item.id !== result.task.id)];
-    setMessage("notice", result.task.status === "draft" ? "任务草稿已创建，可先完成配置" : "任务已创建并启动");
     await openTask(result.task.id);
-    if (result.start_error) setMessage("error", `Task 已创建，但首个 Turn 启动失败：${result.start_error}`);
+    // The server's start state, in its words: "started" only when it is;
+    // preparing, start_failed and start_unknown are not.
+    setMessage(/^(start_|prep)/.test(result.start_state || "") ? "error" : "notice", result.start_message || "任务已创建");
   }, "创建中", false);
   document.querySelector<HTMLElement>("#start-task")?.addEventListener("click", () => {
     if (!state.selectedTask) return;

@@ -455,36 +455,30 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		"project_id": item.ProjectID, "start_mode": startMode, "source_task_id": sourceTaskID,
 		"clone_hardware": payload.CloneHardware, "clone_channel": payload.CloneChannel,
 	})
-	if startMode == "manual" {
-		writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "task": item, "started": false, "clone_warnings": cloneWarnings})
-		return
-	}
-	var turn domain.Turn
-	var startErr error
-	if op != nil {
+	body := map[string]any{"ok": true, "task": item, "clone_warnings": cloneWarnings}
+	switch {
+	case startMode == "manual":
+		setTaskStart(body, taskStartDraft, domain.Turn{}, nil)
+	case op != nil:
 		// The guide's first message belongs to the operation: a retry finds
 		// it and resumes it rather than sending it again.
-		var start app.FirstMessageStart
-		start, startErr = s.app.StartTaskFirstMessage(request.Context(), item.ID, item.OriginalRequest)
-		turn = start.Turn
-	} else {
-		turn, startErr = s.app.SubmitMessage(request.Context(), item.ID, item.OriginalRequest)
+		s.startGuideTask(request.Context(), body, item)
+	default:
+		if turn, startErr := s.app.SubmitMessage(request.Context(), item.ID, item.OriginalRequest); startErr != nil {
+			setTaskStart(body, taskStartFailed, domain.Turn{}, startErr)
+		} else {
+			setTaskStart(body, taskStarted, turn, nil)
+		}
 	}
-	if startErr != nil {
-		writeJSON(writer, http.StatusCreated, map[string]any{
-			"ok": true, "task": item, "start_error": startErr.Error(), "clone_warnings": cloneWarnings,
-		})
-		return
-	}
-	writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "task": item, "turn": turn, "started": true, "clone_warnings": cloneWarnings})
+	writeJSON(writer, http.StatusCreated, body)
 }
 
 // replayOnboardingTask answers a retry of the guide's first Task with the
 // Task the operation made. An immediate Task's first message is part of the
-// operation: the replay sends it only when no attempt has (looked up by its
-// key in the database, not by counting Turns or by this process's lock), and
-// when an earlier attempt queued it without starting a Turn, resumes that
-// message.
+// operation: it is sent only once the Task's workspace is prepared (by the
+// stored status, waiting a bounded time while another attempt prepares it),
+// only when no attempt has sent it (looked up by its key in the database),
+// and a message an earlier attempt queued without starting a Turn is resumed.
 func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.Request, taskID, startMode string) bool {
 	item, err := s.store.Task(request.Context(), taskID)
 	if onboardingObjectGone(err) {
@@ -494,19 +488,77 @@ func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.
 		writeOnboardingUnsettled(writer, "task", taskID)
 		return true
 	}
-	body := map[string]any{"ok": true, "task": item, "replayed": true, "started": false, "clone_warnings": []string{}}
-	if startMode != "manual" {
-		start, startErr := s.app.StartTaskFirstMessage(request.Context(), item.ID, item.OriginalRequest)
-		if start.Turn.ID != "" {
-			body["turn"] = start.Turn
-		}
-		body["started"] = start.Started
-		if startErr != nil {
-			body["start_error"] = startErr.Error()
-		}
+	body := map[string]any{"ok": true, "task": item, "replayed": true, "clone_warnings": []string{}}
+	status := http.StatusOK
+	if startMode == "manual" {
+		s.reportManualTaskStart(request.Context(), body, item)
+	} else {
+		status = s.startGuideTask(request.Context(), body, item)
 	}
-	writeJSON(writer, http.StatusOK, body)
+	writeJSON(writer, status, body)
 	return true
+}
+
+// reportManualTaskStart reports a manual Task without starting it: the owner
+// starts it (which sends its first message) with the Start action.
+func (s *Server) reportManualTaskStart(ctx context.Context, body map[string]any, item domain.Task) {
+	if item.Status == domain.TaskDraft {
+		setTaskStart(body, taskStartDraft, domain.Turn{}, nil)
+		return
+	}
+	turns, err := s.store.TaskTurnCount(ctx, item.ID)
+	switch {
+	case err != nil:
+		setTaskStart(body, taskStartUnknown, domain.Turn{}, err)
+	case turns > 0:
+		setTaskStart(body, taskStarted, domain.Turn{}, nil)
+	case item.Status == domain.TaskPreparing:
+		setTaskStart(body, taskStartPreparing, domain.Turn{}, nil)
+	default:
+		setTaskStart(body, taskStartUnknown, domain.Turn{}, nil)
+	}
+}
+
+// startOnboardingTask is the way back for a guide Task whose first Turn is
+// not known to have started: by the operation that made it (the owner's,
+// for a Task, naming this Task), it starts or resumes the one first message
+// once the workspace is prepared, and answers the start state. It never
+// creates a Task or sends a second first message.
+func (s *Server) startOnboardingTask(writer http.ResponseWriter, request *http.Request) {
+	taskID := request.PathValue("id")
+	var payload struct {
+		OperationID string `json:"onboarding_operation_id"`
+	}
+	if err := decodeJSON(request, &payload); err != nil {
+		writeError(writer, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	session, ok := sessionFromContext(request.Context())
+	operationID := strings.TrimSpace(payload.OperationID)
+	if !ok || session.OwnerID == "" || !onboardingOperationPattern.MatchString(operationID) {
+		writeError(writer, http.StatusBadRequest, "invalid_onboarding_operation")
+		return
+	}
+	record, err := s.store.OnboardingCreate(request.Context(), session.OwnerID, operationID)
+	if onboardingObjectGone(err) || (err == nil && (record.Kind != "task" || record.ObjectID != taskID)) {
+		writeError(writer, http.StatusNotFound, "onboarding_operation_not_found")
+		return
+	}
+	if err != nil {
+		writeOnboardingUnsettled(writer, "task", "")
+		return
+	}
+	item, err := s.store.Task(request.Context(), taskID)
+	if onboardingObjectGone(err) {
+		writeError(writer, http.StatusNotFound, "task_not_found")
+		return
+	}
+	if err != nil {
+		writeOnboardingUnsettled(writer, "task", taskID)
+		return
+	}
+	body := map[string]any{"ok": true, "task": item}
+	writeJSON(writer, s.startGuideTask(request.Context(), body, item), body)
 }
 
 func (s *Server) startTask(writer http.ResponseWriter, request *http.Request) {

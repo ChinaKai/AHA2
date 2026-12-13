@@ -37,6 +37,11 @@ export function reset(overrides = {}) {
     codexAccounts: [], petOnSSH: false,
     projects: [], workspaces: [], tasks: [], petTask: false,
     projectPosts: [], workspacePosts: [], taskPosts: [],
+    // taskStart: the start state a create answers ("started" by default);
+    // unstarted: Tasks created without their first Turn; startChecks: the
+    // onboarding-start requests; startCheckFailures: statuses those answer
+    // first, one each, before they go through.
+    taskStart: "started", unstarted: [], startChecks: [], startCheckFailures: [],
     onboardingReads: 0,
     ...overrides,
   };
@@ -81,6 +86,14 @@ function masked(kind) {
 // back (200, replayed), other content is refused (409). Retries of one
 // operation wait for the attempt in progress. Creates without it are
 // ordinary and always make a new object.
+const startMessages = {draft: "任务草稿已创建，可先完成配置", started: "任务已创建并启动", preparing: "任务已创建，工作区还在准备，首轮还没开始；稍后可重新核实",
+  start_failed: "任务已创建，但首轮未能启动", start_unknown: "任务已创建，首轮是否已启动暂时无法确认"};
+// As the server: what happened to a created Task's first Turn.
+function taskStartAnswer(task, payload) {
+  const state = payload.start_mode === "manual" ? "draft" : mock.unstarted.includes(task.id) ? mock.taskStart : "started";
+  return {start_state: state, started: state === "started", start_message: startMessages[state] + (state.startsWith("start_") ? "：injected" : "")};
+}
+
 async function guideCreate(kind, payload, json, create) {
   const op = payload.onboarding_operation_id;
   if (!op) return create();
@@ -95,6 +108,7 @@ async function guideCreate(kind, payload, json, create) {
   try {
     const current = operations.get(op);
     if (current.object) {
+      if (current.kind === kind && current.fingerprint === fingerprint && kind === "task") return json({ok: true, task: current.object, replayed: true, ...taskStartAnswer(current.object, payload)});
       if (current.kind === kind && current.fingerprint === fingerprint) {
         // As the server: a replay stores no password and says so.
         const unsaved = kind === "workspace" && password ? {ssh_password_saved: false, notice: "已创建工作区，本次输入的密码未保存，如需更改请在工作区编辑"} : {};
@@ -299,7 +313,8 @@ const server = createServer(async (request, response) => {
       mock.tasks.push(task);
       // Each Task made here is started once (the real server starts it,
       // and a replay never starts it again).
-      if (payload.start_mode !== "manual") mock.taskStarts = (mock.taskStarts || 0) + 1;
+      if (payload.start_mode !== "manual" && mock.taskStart === "started") mock.taskStarts = (mock.taskStarts || 0) + 1;
+      else if (payload.start_mode !== "manual") mock.unstarted.push(task.id);
       bind?.(task);
       await gateWrite("task", "after");
       const proxy = masked("task");
@@ -307,7 +322,7 @@ const server = createServer(async (request, response) => {
         response.writeHead(proxy, {"Content-Type": "text/html"});
         return response.end("<html>Bad Gateway</html>");
       }
-      return json({task, started: false}, 201);
+      return json({task, ...taskStartAnswer(task, payload)}, 201);
     });
   }
   if (pathname === "/api/v1/tasks") {
@@ -317,6 +332,20 @@ const server = createServer(async (request, response) => {
   const taskMatch = pathname.match(/^\/api\/v1\/tasks\/([^/]+)(\/.*)?$/);
   const task = taskMatch && mock.tasks.find(item => item.id === taskMatch[1]);
   if (task && !taskMatch[2] && method === "GET") return json(taskDetail(task));
+  if (task && taskMatch[2] === "/onboarding-start" && method === "POST") {
+    // As the server: by the operation that made this Task, start or resume
+    // its one first message; never a new Task.
+    const {onboarding_operation_id: op} = await body();
+    mock.startChecks.push(op);
+    if (operations.get(op)?.object?.id !== task.id) return json({ok: false, error: "onboarding_operation_not_found"}, 404);
+    const failure = mock.startCheckFailures.shift();
+    if (failure) return json({ok: false, error: "injected"}, failure);
+    if (mock.unstarted.includes(task.id)) {
+      mock.unstarted = mock.unstarted.filter(id => id !== task.id);
+      mock.taskStarts = (mock.taskStarts || 0) + 1;
+    }
+    return json({ok: true, task, start_state: "started", started: true, start_message: startMessages.started});
+  }
   if (task && taskMatch[2]) {
     const rest = taskMatch[2];
     if (rest.endsWith("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});

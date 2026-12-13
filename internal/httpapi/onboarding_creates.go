@@ -134,8 +134,19 @@ func (s *Server) beginOnboardingCreate(writer http.ResponseWriter, request *http
 		return nil, true
 	}
 	if !reserved {
+		// An operation belongs to one owner (the key), one kind and one
+		// target: never another, also after its object was deleted.
+		if existing.Kind != kind || existing.Scope != scope {
+			op.done()
+			writeJSON(writer, http.StatusConflict, map[string]any{
+				"ok": false, "error": "onboarding_operation_conflict",
+				"message": "这次引导操作属于原来的目标，不能改到别的项目或工作区；新填写的内容没有保存",
+				"kind":    existing.Kind, "object_id": existing.ObjectID,
+			})
+			return nil, true
+		}
 		switch {
-		case existing.ObjectID != "" && existing.Kind == kind && existing.Scope == scope && existing.Fingerprint == fingerprint:
+		case existing.ObjectID != "" && existing.Fingerprint == fingerprint:
 			if replay(existing.ObjectID) {
 				op.done()
 				return nil, true
@@ -144,14 +155,12 @@ func (s *Server) beginOnboardingCreate(writer http.ResponseWriter, request *http
 				return nil, true
 			}
 		case existing.ObjectID != "":
-			// Other content. While the operation's object exists the change is
-			// refused; when it is gone (deleted since), the operation creates
-			// again with the new content. Only a lookup that found no such
-			// object counts as gone: a failed read leaves the result unknown.
-			gone, err := false, error(nil)
-			if existing.Kind == kind {
-				gone, err = s.onboardingObjectMissing(request.Context(), existing.Kind, existing.ObjectID)
-			}
+			// Other content for the same target. While the operation's
+			// object exists the change is refused; when it is gone (deleted
+			// since), the operation creates again with the new content. Only
+			// a lookup that found no such object counts as gone: a failed
+			// read leaves the result unknown.
+			gone, err := s.onboardingObjectMissing(request.Context(), existing.Kind, existing.ObjectID)
 			if err != nil {
 				op.done()
 				writeOnboardingUnsettled(writer, kind, "")
@@ -170,10 +179,16 @@ func (s *Server) beginOnboardingCreate(writer http.ResponseWriter, request *http
 				return nil, true
 			}
 		default:
-			// An earlier attempt made nothing; this one replaces it.
-			if _, err := s.store.RetargetOnboardingCreate(request.Context(), op.claim); err != nil {
+			// An earlier attempt made nothing; this one replaces its content.
+			retargeted, err := s.store.RetargetOnboardingCreate(request.Context(), op.claim)
+			if err != nil {
 				op.done()
 				writeError(writer, http.StatusInternalServerError, "onboarding_operation_failed")
+				return nil, true
+			}
+			if !retargeted {
+				op.done()
+				writeOnboardingInProgress(writer)
 				return nil, true
 			}
 		}

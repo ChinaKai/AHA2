@@ -104,3 +104,53 @@ func TestOnboardingClaimBindsOneObject(t *testing.T) {
 func isBusy(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "SQLITE_BUSY") || strings.Contains(err.Error(), "database is locked"))
 }
+
+// An operation keeps its kind and scope: retargeting an unbound record or
+// reopening a deleted object's record changes only the content, and only
+// for the same kind and scope.
+func TestOnboardingOperationKeepsKindAndScope(t *testing.T) {
+	ctx := t.Context()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	claim := OnboardingCreate{OwnerID: "owner", OperationID: "op_scope_00001", Kind: "task", Scope: "p1/w1", Fingerprint: "fp"}
+	if _, reserved, err := database.ReserveOnboardingCreate(ctx, claim); err != nil || !reserved {
+		t.Fatalf("reserve = %v %v", reserved, err)
+	}
+	for _, other := range []OnboardingCreate{
+		{OwnerID: "owner", OperationID: claim.OperationID, Kind: "task", Scope: "p1/w2", Fingerprint: "moved"},
+		{OwnerID: "owner", OperationID: claim.OperationID, Kind: "task", Scope: "p2/w3", Fingerprint: "moved"},
+		{OwnerID: "owner", OperationID: claim.OperationID, Kind: "workspace", Scope: "p1/w1", Fingerprint: "moved"},
+		{OwnerID: "other", OperationID: claim.OperationID, Kind: "task", Scope: "p1/w1", Fingerprint: "moved"},
+	} {
+		if changed, err := database.RetargetOnboardingCreate(ctx, other); err != nil || changed {
+			t.Fatalf("retarget to %+v = %v %v", other, changed, err)
+		}
+	}
+	corrected := claim
+	corrected.Fingerprint = "corrected"
+	if changed, err := database.RetargetOnboardingCreate(ctx, corrected); err != nil || !changed {
+		t.Fatalf("retarget same target = %v %v", changed, err)
+	}
+	if _, err := database.db.ExecContext(ctx, `UPDATE onboarding_creates SET object_id='task_gone' WHERE operation_id=?`, claim.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []OnboardingCreate{
+		{OwnerID: "owner", OperationID: claim.OperationID, Kind: "task", Scope: "p1/w2", Fingerprint: "moved"},
+		{OwnerID: "owner", OperationID: claim.OperationID, Kind: "task", Scope: "p2/w3", Fingerprint: "moved"},
+		{OwnerID: "owner", OperationID: claim.OperationID, Kind: "project", Scope: "p1/w1", Fingerprint: "moved"},
+	} {
+		if reopened, err := database.ReopenOnboardingCreate(ctx, other, "task_gone"); err != nil || reopened {
+			t.Fatalf("reopen to %+v = %v %v", other, reopened, err)
+		}
+	}
+	if reopened, err := database.ReopenOnboardingCreate(ctx, claim, "task_gone"); err != nil || !reopened {
+		t.Fatalf("reopen same target = %v %v", reopened, err)
+	}
+	record, err := database.OnboardingCreate(ctx, "owner", claim.OperationID)
+	if err != nil || record.Kind != "task" || record.Scope != "p1/w1" || record.ObjectID != "" || record.Fingerprint != "fp" {
+		t.Fatalf("record = %+v %v", record, err)
+	}
+}

@@ -150,6 +150,13 @@ const copy: Record<string, Record<string, string>> = {
     "spSaveUnknownTitle": "刚才的保存结果未知",
     "spSaveUnknown": "没有收到服务器的明确答复（页面刷新、连接中断或中间代理出错），不确定是否已保存。点「重新读取」按服务器上的实际情况继续；如果还没有，再次保存会沿用同一次操作，不会重复创建。",
     "formRetry": "上一次保存还没有确认结果。这次保存会沿用同一次操作：服务器只会创建一个，不会重复。",
+    "startPreparing": "首个任务已创建，工作区还在准备，首轮还没开始。",
+    "startFailed": "首个任务已创建，但首轮没有启动。",
+    "startUnknown": "首个任务已创建，首轮是否已启动还不确定。",
+    "startCheck": "重新核实首轮",
+    "startChecking": "核实中…",
+    "startCheckFailed": "这次没能核实，稍后再试。",
+    "startOpen": "打开任务",
     "barOffer": "上次的首装引导还没走完，停在「{where}」。点「继续引导」直接回到那一步。",
     "offerPet": "宠物设置",
     "offerProject": "准备项目和工作区",
@@ -384,6 +391,13 @@ const copy: Record<string, Record<string, string>> = {
     "spSaveUnknownTitle": "The last save has no known result",
     "spSaveUnknown": "No clear answer came from the server (a reload, a dropped connection or a proxy error), so it is not known whether it saved. Choose Read again to go on from what the server has; if it is not there yet, saving again reuses the same operation and creates nothing twice.",
     "formRetry": "The last save has no confirmed result yet. This save goes out under the same operation: the server creates one, never two.",
+    "startPreparing": "The first task is created; its workspace is still being prepared and its first turn has not begun.",
+    "startFailed": "The first task is created, but its first turn did not start.",
+    "startUnknown": "The first task is created; whether its first turn started is not known yet.",
+    "startCheck": "Check the first turn again",
+    "startChecking": "Checking…",
+    "startCheckFailed": "That check did not get through; try again shortly.",
+    "startOpen": "Open the task",
     "barOffer": "Your setup guide isn't finished; it stopped at “{where}”. Choose Resume guide to go straight back there.",
     "offerPet": "Pet settings",
     "offerProject": "Project and workspace",
@@ -562,6 +576,14 @@ const WALK_DIALOGS: Record<string, string[]> = {project: ["project-dialog", "wor
 // here, after a reload or in the tab that took over, sends the same id.
 // retry: read again found nothing yet; the next attempt reuses the id.
 const SAVE_KEY = "aha2.onboarding.saving";
+// A guide Task that was created but whose first Turn is not known to have
+// started (start_state preparing, start_failed or start_unknown): its id,
+// the operation that made it and the server's state and words. The bar
+// offers to check again by that operation (which starts or resumes the one
+// first message, never a new Task) until the server says it started.
+const START_KEY = "aha2.onboarding.task-start";
+interface StartMark { task: string; op: string; state: string; message: string; checking?: boolean; failed?: boolean }
+const START_STATES = ["preparing", "start_failed", "start_unknown"];
 const OPERATION_FIELD = "onboarding_operation_id";
 type SaveOutcome = "ok" | "failed" | "unknown";
 // How often a tab waiting for another tab's save checks that tab is there.
@@ -642,6 +664,26 @@ function saveDialog(method: string, path: string): string {
   const [, kind, id] = path.match(/^\/api\/v1\/(projects|workspaces|tasks)(\/[^/]+)?$/) || [];
   if (!kind || (method !== (id ? "PUT" : "POST")) || (kind === "tasks" && id)) return "";
   return `${kind.slice(0, -1)}-dialog`;
+}
+
+function savedStart(): StartMark | null {
+  try {
+    const value = JSON.parse(readStorage(() => localStorage, START_KEY) || "null");
+    return value && typeof value.task === "string" && typeof value.op === "string" && START_STATES.includes(value.state) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// Keeps or clears the mark from a guide Task answer (a create, a replay or a
+// check): only a Task created under an operation and not started keeps one.
+function noteStart(answer: unknown, op: string): void {
+  const value = answer as {task?: {id?: string}; start_state?: string; start_message?: string} | null;
+  const task = value?.task?.id;
+  if (!task || !value?.start_state) return;
+  if (op && START_STATES.includes(value.start_state)) {
+    writeStorage(() => localStorage, START_KEY, JSON.stringify({task, op, state: value.start_state, message: value.start_message || ""}));
+  } else if (savedStart()?.task === task) writeStorage(() => localStorage, START_KEY, "");
 }
 
 function savedResume(): ResumeMark | null {
@@ -878,7 +920,10 @@ export class OnboardingChecklist {
       const button = (event.target as Element | null)?.closest?.<HTMLElement>("[data-onboarding-bar]");
       if (!button) return;
       const action = button.dataset.onboardingBar;
-      if (action === "tasks") this.navigation.open("tasks");
+      const start = savedStart();
+      if (action === "start-open" && start) this.navigation.openTask(start.task);
+      else if (action === "start-check" && start) void this.checkStart(start);
+      else if (action === "tasks") this.navigation.open("tasks");
       else if (action === "continue" && this.flow) void this.continueOffer();
       else if (action === "resume" && this.flow) {
         this.flow.paused = false;
@@ -894,7 +939,8 @@ export class OnboardingChecklist {
     // Another tab took the walk over: one spotlight at a time. Or the tab
     // whose save this walk waits for has an outcome.
     window.addEventListener("storage", event => {
-      if (event.key === RESUME_KEY) this.dropTakenWalk();
+      if (event.key === START_KEY) this.navigation.returnChanged();
+      else if (event.key === RESUME_KEY) this.dropTakenWalk();
       else if (event.key === SAVE_KEY) this.checkForeignSave();
     });
     setAPIWriteHook((method, path, send) => this.followWrite(method, path, send));
@@ -1034,6 +1080,7 @@ export class OnboardingChecklist {
     this.walkSave = save;
     writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: this.tab, dialog, op}));
     return send().then(value => {
+      if (dialog === "task-dialog") noteStart(value, op);
       this.settleSave(save, 200);
       return value;
     }, (error: unknown) => {
@@ -1407,7 +1454,7 @@ export class OnboardingChecklist {
 
   /** True while the owner left the guide for another page and can come back. */
   get showReturn(): boolean {
-    return this.parked;
+    return this.parked || Boolean(savedStart());
   }
 
   mount(host: HTMLElement | null): void {
@@ -2120,12 +2167,49 @@ export class OnboardingChecklist {
     if (this.barHTML() !== this.barMarkup) this.navigation.returnChanged();
   }
 
+  // The way back for a guide Task not known to have started: its words and
+  // actions lead the bar, on the Tasks pages whatever the guide's own state,
+  // until the server says it started.
+  private startParts(): [string, string] | null {
+    const start = savedStart();
+    if (!start) return null;
+    const hint = start.checking ? t("startChecking") : start.failed ? t("startCheckFailed")
+      : t({preparing: "startPreparing", start_failed: "startFailed"}[start.state] || "startUnknown");
+    const open = this.barTaskID === start.task ? "" : `<button type="button" data-onboarding-bar="start-open">${escapeHTML(t("startOpen"))}</button>`;
+    return [`<span data-onboarding-start="${escapeHTML(start.state)}">${escapeHTML(hint)}${start.message ? ` ${escapeHTML(start.message)}` : ""}</span>`,
+      `${open}<button type="button" class="primary" data-onboarding-bar="start-check"${start.checking ? " disabled" : ""}>${escapeHTML(t("startCheck"))}</button>`];
+  }
+
+  // Asks the server by the Task's operation: it starts or resumes the one
+  // first message once the workspace is ready, and answers the state.
+  private async checkStart(start: StartMark): Promise<void> {
+    const show = (mark: StartMark | null) => {
+      writeStorage(() => localStorage, START_KEY, mark ? JSON.stringify(mark) : "");
+      this.navigation.returnChanged();
+    };
+    show({...start, checking: true, failed: false});
+    try {
+      const answer = await api.request(`/api/v1/tasks/${encodeURIComponent(start.task)}/onboarding-start`, {
+        method: "POST", body: JSON.stringify({[OPERATION_FIELD]: start.op}),
+      });
+      noteStart(answer, start.op);
+      this.navigation.returnChanged();
+      if (!savedStart()) this.navigation.openTask(start.task);
+    } catch (error) {
+      // The operation or the Task is gone: nothing is left to start.
+      show(Number((error as {status?: number} | null)?.status) === 404 ? null : {...start, checking: false, failed: true});
+    }
+  }
+
   private barHTML(): string {
-    if (!this.parked || this.tabCheck) return "";
+    const start = this.startParts();
+    const startBar = () => start ? `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="start">
+      <p class="onboarding-bar-hint">${start[0]}</p><span class="onboarding-bar-actions">${start[1]}</span></div>` : "";
+    if (!this.parked || this.tabCheck) return startBar();
     // A bar parked in an unfinished guide waits for the first read (or its
     // failure): another tab may have finished the guide in the meantime.
     const confirmed = this.parkedDone || this.loadFailed || Boolean(this.view && !this.view.onboarding_dismissed_at);
-    if (!confirmed) return "";
+    if (!confirmed) return startBar();
     const page = this.barPage;
     const step = Math.max(0, this.step);
     const button = (action: string, label: string) => `<button type="button" data-onboarding-bar="${action}">${escapeHTML(label)}</button>`;
@@ -2164,8 +2248,8 @@ export class OnboardingChecklist {
       if (kind === "projects") actions = button("tasks", t("barGoTasks"));
     }
     return `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="${kind}">
-      <p class="onboarding-bar-hint">${escapeHTML(hint)}</p>
-      <span class="onboarding-bar-actions">${actions}<button type="button" class="${kind.endsWith("-offer") ? "" : "primary"}" data-onboarding-return>${escapeHTML(back)}</button></span>
+      <p class="onboarding-bar-hint">${start ? `${start[0]} ` : ""}${escapeHTML(hint)}</p>
+      <span class="onboarding-bar-actions">${start?.[1] || ""}${actions}<button type="button" class="${kind.endsWith("-offer") || start ? "" : "primary"}" data-onboarding-return>${escapeHTML(back)}</button></span>
     </div>`;
   }
 

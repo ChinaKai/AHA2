@@ -488,7 +488,93 @@ try {
     await ctx.close();
   }
 
-  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved)");
+  // 10. The first task is created but whether its first Turn started is
+  // unknown (the server could not read it). The page says exactly that,
+  // never "started"; the bar keeps a way back across a reload and from
+  // another page; a failed check keeps it; a check that goes through starts
+  // the one first message and clears it. No second task, no second start.
+  // An ordinary create with the same answer keeps no way back.
+  {
+    const label = "first task, start unknown";
+    reset();
+    wokenPet();
+    projectReady();
+    mock.taskStart = "start_unknown";
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+    await page.locator('[data-dialog="task"]').first().click();
+    await waitStep(page, "Choose the project and workspace", `${label}: where`);
+    await next(page);
+    await waitStep(page, "Check the model", `${label}: runtime`);
+    await next(page);
+    await waitStep(page, "Say what to do", `${label}: content`);
+    await page.locator('#task-form input[name="title"]').fill("Unknown start");
+    await page.locator('#task-form textarea[name="request"]').fill("Read only, please.");
+    await next(page);
+    await waitStep(page, "Create it yourself", `${label}: create`);
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    await page.locator(".banner.error", {hasText: "首轮是否已启动暂时无法确认"}).waitFor({timeout: 4000});
+    assert.doesNotMatch(await page.locator("body").innerText(), /任务已创建并启动/, `${label}: said started`);
+    const startBar = page.locator('[data-onboarding-start="start_unknown"]');
+    await startBar.waitFor({timeout: 4000});
+    const startMark = async () => JSON.parse(await page.evaluate(() => localStorage.getItem("aha2.onboarding.task-start")) || "null");
+    const mark = await startMark();
+    assert.equal(mark?.task, "task_1", `${label}: no way back kept`);
+    assert.equal(mark?.op, ops(mock.taskPosts)[0], `${label}: the way back is not the create's operation`);
+    assert.equal(mock.taskStarts || 0, 0);
+    // A reload keeps it; another page offers to open the task.
+    await page.reload();
+    await startBar.waitFor({timeout: 6000});
+    await page.evaluate(() => { location.hash = "#projects"; });
+    await page.getByRole("button", {name: "Open the task"}).click({timeout: 6000});
+    // On the task's own page the bar no longer offers to open it.
+    await page.getByRole("button", {name: "Open the task"}).waitFor({state: "detached", timeout: 4000});
+    await startBar.waitFor();
+    // A failed check keeps the way back.
+    mock.startCheckFailures = [500];
+    await page.getByRole("button", {name: "Check the first turn again"}).click();
+    await page.getByText("That check did not get through").waitFor({timeout: 4000});
+    assert.equal((await startMark())?.task, "task_1", `${label}: a failed check dropped the way back`);
+    // A check that goes through starts it and clears the way back.
+    await page.getByRole("button", {name: "Check the first turn again"}).click();
+    await startBar.waitFor({state: "detached", timeout: 4000});
+    assert.equal(await startMark(), null, `${label}: the way back stayed after the start`);
+    assert.equal(mock.taskStarts, 1, `${label}: started ${mock.taskStarts} times`);
+    assert.deepEqual(mock.startChecks, [mark.op, mark.op]);
+    assert.equal(mock.taskPosts.length, 1);
+    assert.equal(mock.tasks.length, 1);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+  {
+    const label = "ordinary task, start unknown";
+    reset();
+    wokenPet();
+    projectReady();
+    mock.tasks.push({id: "task_old", code: "task-000", project_id: "project_a", workspace_id: "workspace_A", title: "Earlier", status: "waiting_user", created_at: now(), updated_at: now()});
+    mock.dismissedAt = now();
+    mock.taskStart = "start_failed";
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await page.evaluate(() => { location.hash = "#tasks"; });
+    await page.locator('[data-dialog="task"]').first().click();
+    await page.locator("#task-dialog[open]").waitFor();
+    await page.locator('#task-form input[name="title"]').fill("Ordinary");
+    await page.locator('#task-form textarea[name="request"]').fill("Read only, please.");
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    await page.locator(".banner.error", {hasText: "首轮未能启动"}).waitFor({timeout: 4000});
+    assert.doesNotMatch(await page.locator("body").innerText(), /任务已创建并启动/, `${label}: said started`);
+    assert.equal(mock.taskPosts[0].onboarding_operation_id, undefined);
+    assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.task-start")), null, `${label}: kept a way back`);
+    assert.equal(await page.locator("[data-onboarding-start]").count(), 0);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked)");
 } finally {
   await browser.close();
   await server.close();

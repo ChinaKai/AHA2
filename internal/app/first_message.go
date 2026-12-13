@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -18,9 +19,14 @@ type FirstMessageStart struct {
 	Started   bool
 }
 
-// ErrFirstMessageNotRunnable reports a first message that is queued but whose
-// Task can no longer take a Turn (it was finished, cancelled or blocked since).
-var ErrFirstMessageNotRunnable = errors.New("task cannot start: it is no longer active")
+// ErrFirstMessageNotRunnable reports a Task that can no longer take its first
+// Turn: its workspace preparation failed (blocked), or it was finished or
+// cancelled. The returned error names the status.
+var ErrFirstMessageNotRunnable = errors.New("任务已不能启动首轮")
+
+// ErrTaskPreparing reports a Task whose workspace is still being prepared
+// (by this or another process): nothing is sent until that ends.
+var ErrTaskPreparing = errors.New("任务的工作区还在准备")
 
 // firstMessageKey is the idempotency key of a Task's first owner message. The
 // messages table keeps client_request_id unique, so every attempt (another
@@ -36,6 +42,16 @@ func firstMessageKey(taskID string) string {
 // atomic in the store, so concurrent attempts start one Turn. It only covers
 // the first message: later owner input goes through SubmitMessage.
 func (s *Service) StartTaskFirstMessage(ctx context.Context, taskID, content string) (FirstMessageStart, error) {
+	// A Task record exists before its workspace is ready. Only the stored
+	// status counts: while it is preparing nothing is queued or scheduled;
+	// it moves on to active (prepared) or blocked (failed), never back.
+	current, err := s.store.Task(ctx, taskID)
+	if err != nil {
+		return FirstMessageStart{}, err
+	}
+	if current.Status == domain.TaskPreparing {
+		return FirstMessageStart{}, ErrTaskPreparing
+	}
 	key := firstMessageKey(taskID)
 	existing, found, err := s.store.LocalOwnerMessageByClientRequestID(ctx, key)
 	if err != nil {
@@ -43,6 +59,18 @@ func (s *Service) StartTaskFirstMessage(ctx context.Context, taskID, content str
 	}
 	if found && existing.TaskID != taskID {
 		return FirstMessageStart{}, store.ErrLocalIngestRequestConflict
+	}
+	result := FirstMessageStart{MessageID: existing.ID, Duplicate: found}
+	switch current.Status {
+	case domain.TaskDraft, domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked:
+		// Never queue or schedule for a Task that is not started, whose
+		// preparation failed, or that has ended; it started if it has a
+		// Turn, otherwise its first message can no longer run.
+		result, err = s.firstMessageStarted(ctx, taskID, result)
+		if err == nil && !result.Started {
+			err = fmt.Errorf("%w（状态：%s）", ErrFirstMessageNotRunnable, current.Status)
+		}
+		return result, err
 	}
 	if !found {
 		submitted, err := s.submitMessageWithSourceResult(ctx, taskID, "main", content, nil, "", "", "", nil,
@@ -53,23 +81,11 @@ func (s *Service) StartTaskFirstMessage(ctx context.Context, taskID, content str
 		if !submitted.Duplicate {
 			return s.firstMessageStarted(ctx, taskID, FirstMessageStart{Turn: submitted.Turn, MessageID: submitted.MessageID})
 		}
-		existing.ID = submitted.MessageID
+		result = FirstMessageStart{MessageID: submitted.MessageID, Duplicate: true}
 	}
-	result := FirstMessageStart{MessageID: existing.ID, Duplicate: true}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		return result, err
-	}
-	switch task.Status {
-	case domain.TaskDraft, domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked:
-		// Never schedule for a Task that has ended since; it started if
-		// it has a Turn, otherwise its first message can no longer run.
-		result, err = s.firstMessageStarted(ctx, taskID, result)
-		if err == nil && !result.Started {
-			err = ErrFirstMessageNotRunnable
-		}
-		return result, err
-	}
+	// The message is queued by an earlier (or concurrent) attempt: resume
+	// its delivery. scheduleAgent claims the inbox atomically, so this
+	// starts at most one Turn.
 	turn, started, err := s.scheduleAgent(ctx, taskID, "main")
 	if err != nil {
 		return result, err

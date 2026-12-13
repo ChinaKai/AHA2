@@ -153,14 +153,15 @@ func (s *Store) OnboardingCreate(ctx context.Context, ownerID, operationID strin
 	return item, nil
 }
 
-// RetargetOnboardingCreate replaces what an operation without an object was
-// for (an earlier attempt created nothing). It changes nothing once the
-// operation has its object.
+// RetargetOnboardingCreate replaces the content an operation without an
+// object was for (an earlier attempt created nothing). An operation keeps its
+// owner, kind and scope: only a record with the same ones changes, and none
+// once the operation has its object.
 func (s *Store) RetargetOnboardingCreate(ctx context.Context, item OnboardingCreate) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE onboarding_creates SET kind=?, scope=?, fingerprint=?, updated_at=?
-		WHERE owner_id=? AND operation_id=? AND object_id=''`,
-		item.Kind, item.Scope, item.Fingerprint, timeString(time.Now().UTC()), item.OwnerID, item.OperationID)
+		UPDATE onboarding_creates SET fingerprint=?, updated_at=?
+		WHERE owner_id=? AND operation_id=? AND kind=? AND scope=? AND object_id=''`,
+		item.Fingerprint, timeString(time.Now().UTC()), item.OwnerID, item.OperationID, item.Kind, item.Scope)
 	if err != nil {
 		return false, err
 	}
@@ -169,13 +170,14 @@ func (s *Store) RetargetOnboardingCreate(ctx context.Context, item OnboardingCre
 }
 
 // ReopenOnboardingCreate frees an operation whose object has since been
-// deleted, for what this attempt is for: the owner removed what it made, so
-// a retry creates again instead of answering with an object that is gone.
+// deleted, for this attempt's content: the owner removed what it made, so a
+// retry creates again instead of answering with an object that is gone. It
+// reopens only within the operation's owner, kind and scope.
 func (s *Store) ReopenOnboardingCreate(ctx context.Context, item OnboardingCreate, goneObjectID string) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE onboarding_creates SET kind=?, scope=?, fingerprint=?, object_id='', updated_at=?
-		WHERE owner_id=? AND operation_id=? AND object_id=?`,
-		item.Kind, item.Scope, item.Fingerprint, timeString(time.Now().UTC()), item.OwnerID, item.OperationID, goneObjectID)
+		UPDATE onboarding_creates SET fingerprint=?, object_id='', updated_at=?
+		WHERE owner_id=? AND operation_id=? AND kind=? AND scope=? AND object_id=?`,
+		item.Fingerprint, timeString(time.Now().UTC()), item.OwnerID, item.OperationID, item.Kind, item.Scope, goneObjectID)
 	if err != nil {
 		return false, err
 	}
