@@ -200,15 +200,22 @@ func (h *multiSourceHarness) private(id, content string) domain.ChannelInboxRece
 
 func (h *multiSourceHarness) nextTurn(taskID string) domain.Turn {
 	h.t.Helper()
+	return h.nextRequest(taskID).Turn
+}
+
+// nextRequest is nextTurn with the whole request the backend received,
+// including the tools allowed for the Turn.
+func (h *multiSourceHarness) nextRequest(taskID string) app.ExecutionRequest {
+	h.t.Helper()
 	select {
 	case request := <-h.executor.started:
 		if taskID != "" && request.Task.ID != taskID {
 			h.t.Fatalf("Turn started for %s, want %s", request.Task.ID, taskID)
 		}
-		return request.Turn
+		return request
 	case <-time.After(15 * time.Second):
 		h.t.Fatalf("no Turn started for %s", taskID)
-		return domain.Turn{}
+		return app.ExecutionRequest{}
 	}
 }
 
