@@ -141,6 +141,7 @@ const copy: Record<string, Record<string, string>> = {
     "barTakenPending": "首装引导已在另一个标签页继续。这里刚才的保存已经发出，正在等服务器的结果，那边会等它确认后再继续。",
     "barTakenSaved": "这里刚才的保存已成功，首装引导在另一个标签页继续。",
     "barTakenFailed": "这里刚才的保存没有成功，没有创建任何内容；首装引导在另一个标签页继续，可以在那边重试。",
+    "barTakenKept": "这里刚才的修改没有保存：原来那次保存已经建好了。首装引导在另一个标签页继续，那边再次保存仍沿用同一次操作，不会再建一个。",
     "barTakenUnknown": "这里刚才的保存没有得到明确结果（没有答复，或服务器、代理出错），不确定是否已保存；请在另一个标签页的引导里重新读取核对。",
     "spForeignTitle": "另一个标签页正在保存",
     "spForeign": "另一个标签页的引导刚才发出了保存，还没有结果。有结果后，这里会按实际情况继续，不会再让你重复创建。现在可以暂时收起。",
@@ -150,6 +151,8 @@ const copy: Record<string, Record<string, string>> = {
     "spSaveUnknownTitle": "刚才的保存结果未知",
     "spSaveUnknown": "没有收到服务器的明确答复（页面刷新、连接中断或中间代理出错），不确定是否已保存。点「重新读取」按服务器上的实际情况继续；如果还没有，再次保存会沿用同一次操作，不会重复创建。",
     "formRetry": "上一次保存还没有确认结果。这次保存会沿用同一次操作：服务器只会创建一个，不会重复。",
+    "formKept": "原来那次保存已经建好了，这次的修改没有保存。再次保存仍沿用同一次操作：改回原来填写的内容（包括项目和工作区）会找回已经建好的那个，不会再建一个。",
+    "formFresh": "原来那次保存建的已经不在了，这次也没有保存任何内容。再次保存会作为一次新的创建。",
     "startDone": "首个任务已创建并启动。",
     "startDraft": "首个任务的草稿已创建，可先完成配置再启动。",
     "startPreparing": "首个任务已创建，工作区还在准备，首轮还没开始。",
@@ -384,6 +387,7 @@ const copy: Record<string, Record<string, string>> = {
     "barTakenPending": "The setup guide went on in another tab. The save sent from here is waiting for the server's answer; the other tab waits for it before going on.",
     "barTakenSaved": "The save sent from here went through; the setup guide goes on in another tab.",
     "barTakenFailed": "The save sent from here failed and nothing was created; the setup guide goes on in another tab, where you can try again.",
+    "barTakenKept": "The change sent from here was not saved: the earlier save was made. The setup guide goes on in another tab, where saving again still uses the same operation and makes nothing twice.",
     "barTakenUnknown": "The save sent from here got no clear answer (none at all, or a server or proxy error), so it may or may not have saved; read again in the other tab's guide to check.",
     "spForeignTitle": "Another tab is saving",
     "spForeign": "The guide in another tab just sent a save that has no answer yet. Once it has one, the guide goes on from what was actually saved, without asking you to create it again. You can hide the guide for now.",
@@ -393,6 +397,8 @@ const copy: Record<string, Record<string, string>> = {
     "spSaveUnknownTitle": "The last save has no known result",
     "spSaveUnknown": "No clear answer came from the server (a reload, a dropped connection or a proxy error), so it is not known whether it saved. Choose Read again to go on from what the server has; if it is not there yet, saving again reuses the same operation and creates nothing twice.",
     "formRetry": "The last save has no confirmed result yet. This save goes out under the same operation: the server creates one, never two.",
+    "formKept": "The earlier save was made; this change was not saved. Saving again still goes out under the same operation: with what was first filled in (project and workspace too) it finds the one already made, and never makes a second.",
+    "formFresh": "What the earlier save made is gone, and nothing was saved now. Saving again goes out as a new create.",
     "startDone": "The first task is created and started.",
     "startDraft": "The first task's draft is created; finish setting it up, then start it.",
     "startPreparing": "The first task is created; its workspace is still being prepared and its first turn has not begun.",
@@ -579,6 +585,11 @@ const WALK_DIALOGS: Record<string, string[]> = {project: ["project-dialog", "wor
 // (saved, or refused and nothing made) every new attempt at that form,
 // here, after a reload or in the tab that took over, sends the same id.
 // retry: read again found nothing yet; the next attempt reuses the id.
+// kept: the server refused this attempt's content as a conflict with the
+// operation's earlier save, whose object is there (or not known to be
+// gone): that save went through, and the next attempt from the form still
+// up reuses the id, so the first content finds it again. No hold: nothing
+// is unknown; once that form closes it settles like any known outcome.
 const SAVE_KEY = "aha2.onboarding.saving";
 // A guide Task that was created but whose first Turn is not known to have
 // started (start_state preparing, start_failed or start_unknown): its id,
@@ -586,13 +597,18 @@ const SAVE_KEY = "aha2.onboarding.saving";
 // offers to check again by that operation (which starts or resumes the one
 // first message, never a new Task) until the server says it started.
 const START_KEY = "aha2.onboarding.task-start";
-interface StartMark { task: string; op: string; state: string; message: string; failed?: boolean }
+// round: the last check sent for it (any tab); seen: the check whose answer
+// the mark holds. A check's answer counts only when nothing newer is known.
+interface StartMark { task: string; op: string; state: string; message: string; failed?: boolean; round?: number; seen?: number }
 const START_STATES = ["preparing", "start_failed", "start_unknown"];
 const OPERATION_FIELD = "onboarding_operation_id";
-type SaveOutcome = "ok" | "failed" | "unknown";
+type SaveOutcome = "ok" | "failed" | "unknown" | "kept";
 // How often a tab waiting for another tab's save checks that tab is there.
 const FOREIGN_ASK_MS = 2000;
 interface SaveMark { tab: string; dialog: string; op: string; outcome?: SaveOutcome | "retry" }
+// The notes a walk form shows about its operation (noteForm).
+const FORM_NOTES = {formRetry: "data-onboarding-retry", formKept: "data-onboarding-kept", formFresh: "data-onboarding-fresh"} as const;
+const FORM_NOTE_SELECTOR = Object.values(FORM_NOTES).map(name => `[${name}]`).join(",");
 interface WalkSave {
   dialog: string;
   tab: string;
@@ -642,7 +658,7 @@ function savedSave(): SaveMark | null {
     const value = JSON.parse(readStorage(() => localStorage, SAVE_KEY) || "null");
     if (!value || typeof value.tab !== "string" || typeof value.dialog !== "string") return null;
     const op = typeof value.op === "string" && /^[\w-]{8,128}$/.test(value.op) ? value.op : "";
-    return {tab: value.tab, dialog: value.dialog, op, outcome: ["ok", "failed", "unknown", "retry"].includes(value.outcome) ? value.outcome : undefined};
+    return {tab: value.tab, dialog: value.dialog, op, outcome: ["ok", "failed", "unknown", "retry", "kept"].includes(value.outcome) ? value.outcome : undefined};
   } catch {
     return null;
   }
@@ -650,13 +666,52 @@ function savedSave(): SaveMark | null {
 
 // An explicit refusal: the server answered and made nothing. That includes
 // a guide operation's conflict (onboarding_operation_conflict: the operation
-// belongs to its original save, this content was not saved), whatever object
-// it names. A timeout, another conflict, a busy answer (also
+// belongs to its original save, this content was not saved); whether that
+// original save's object is still there decides what the next attempt
+// sends (settleSave). A timeout, another conflict, a busy answer (also
 // onboarding_operation_in_progress), a 5xx (also from a proxy in between) or
 // no answer at all leaves it open whether the save went through.
 function saveOutcome(status: number, code = ""): SaveOutcome {
   if (code === "onboarding_operation_conflict") return "failed";
   return status >= 200 && status < 300 ? "ok" : status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status) ? "failed" : "unknown";
+}
+
+// Said in the walk's form, in place of what it said before: the save
+// before had no known result and this one goes out under the same
+// operation (formRetry); the change was refused and the operation still
+// stands for its earlier save (formKept); or the next save is a new
+// create (formFresh).
+function noteForm(form: HTMLFormElement, key: keyof typeof FORM_NOTES): void {
+  const current = form.querySelector(FORM_NOTE_SELECTOR);
+  if (current?.hasAttribute(FORM_NOTES[key])) return;
+  current?.remove();
+  const note = document.createElement("p");
+  note.className = "onboarding-taken-note";
+  note.setAttribute(FORM_NOTES[key], "");
+  note.setAttribute("role", "status");
+  note.textContent = t(key);
+  form.querySelector(".dialog-actions")?.before(note);
+}
+
+// Whether the object a guide operation's conflict names is still there: a
+// lookup that finds it, or that cannot tell, says yes; only one that finds
+// it missing (or no object at all) says no.
+async function conflictKept(kind = "", id = ""): Promise<boolean> {
+  if (!id) return false;
+  try {
+    if (kind === "task") {
+      await api.request(`/api/v1/tasks/${encodeURIComponent(id)}`);
+      return true;
+    }
+    const list = kind === "project" ? "projects" : kind === "workspace" ? "workspaces" : "";
+    if (!list) return true;
+    const answer = await api.request<Record<string, unknown>>(`/api/v1/${list}`);
+    const items = answer?.[list];
+    if (!Array.isArray(items)) return true;
+    return items.some(item => (item as {id?: string} | null)?.id === id) || Boolean(answer.has_more);
+  } catch (error) {
+    return Number((error as {status?: number} | null)?.status) !== 404;
+  }
 }
 
 function newOperation(): string {
@@ -688,14 +743,14 @@ function savedStart(): StartMark | null {
 // The server says the start state in Chinese; the answer the page goes on to
 // show says it in the page's language, keeping the error's own words. The
 // mark keeps only those words: the bar says the state itself.
-function noteStart(answer: unknown, op: string): void {
+function noteStart(answer: unknown, op: string, rounds: {round?: number; seen?: number} = {}): void {
   const value = answer as {task?: {id?: string}; start_state?: string; start_message?: string; start_error?: string} | null;
   const task = value?.task?.id;
   if (!task || !value?.start_state) return;
   const detail = value.start_error || "";
   value.start_message = `${t({started: "startDone", draft: "startDraft", preparing: "startPreparing", start_failed: "startFailed"}[value.start_state] || "startUnknown")}${detail ? ` ${detail}` : ""}`;
   if (op && START_STATES.includes(value.start_state)) {
-    writeStorage(() => localStorage, START_KEY, JSON.stringify({task, op, state: value.start_state, message: detail}));
+    writeStorage(() => localStorage, START_KEY, JSON.stringify({task, op, state: value.start_state, message: detail, ...rounds}));
   } else if (savedStart()?.task === task) writeStorage(() => localStorage, START_KEY, "");
 }
 
@@ -1098,7 +1153,7 @@ export class OnboardingChecklist {
       if (dialog === "task-dialog") noteStart(value, op);
       this.settleSave(save, 200);
       return value;
-    }, (error: unknown) => {
+    }, async (error: unknown) => {
       const failure = error as {status?: number; code?: string; body?: {kind?: string; object_id?: string}} | null;
       // Made by this save, but what came after did not finish (500
       // onboarding_create_incomplete naming the Task): whether its first
@@ -1108,7 +1163,13 @@ export class OnboardingChecklist {
       if (dialog === "task-dialog" && failure?.code === "onboarding_create_incomplete" && failure.body?.kind === "task") {
         noteStart({task: {id: failure.body.object_id}, start_state: "start_unknown"}, op);
       }
-      this.settleSave(save, Number(failure?.status) || 0, failure?.code);
+      // A conflict: this content was refused. Whether the operation's
+      // earlier save went through decides the next attempt: its object
+      // still there (or not known to be gone) keeps the operation, so the
+      // first content finds it again; gone (or never made) frees the form
+      // for a new create.
+      const kept = failure?.code === "onboarding_operation_conflict" && await conflictKept(failure.body?.kind, failure.body?.object_id);
+      this.settleSave(save, Number(failure?.status) || 0, failure?.code, kept);
       throw error;
     });
   }
@@ -1119,18 +1180,29 @@ export class OnboardingChecklist {
     return Boolean(mark && mark.tab === save.tab && mark.dialog === save.dialog && mark.op === save.op);
   }
 
-  private settleSave(save: WalkSave, status: number, code = ""): void {
+  private settleSave(save: WalkSave, status: number, code = "", kept = false): void {
     // Taken over without this tab hearing of it yet: let go now, keeping
     // the busy form for its answer like a takeover heard in time.
     if (!save.taken && this.walkSave === save) this.dropTakenWalk();
     if (this.walkSave === save) this.walkSave = null;
-    const outcome = saveOutcome(status, code);
+    const conflict = code === "onboarding_operation_conflict";
+    const outcome: SaveOutcome = conflict && kept && save.op ? "kept" : saveOutcome(status, code);
     const ours = this.ownsMark(save);
     // The opening that sent it is still up (its close marks it orphan).
     const same = !save.orphan;
     if (!save.taken) {
+      if (outcome === "kept") {
+        // Said in the form as it is: this change was refused, the earlier
+        // save stands, and the next save still goes out under its operation.
+        if (ours || !savedSave()) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: save.tab, dialog: save.dialog, op: save.op, outcome}));
+        if (same) noteForm(save.form, "formKept");
+        return;
+      }
       if (outcome !== "unknown") {
         if (ours) writeStorage(() => localStorage, SAVE_KEY, "");
+        // A conflict whose earlier object is gone: the next save is new.
+        if (conflict && same) noteForm(save.form, "formFresh");
+        else if (same) save.form.querySelector(FORM_NOTE_SELECTOR)?.remove();
         return;
       }
       // Not known whether it saved: kept, so the next attempt at this form
@@ -1138,7 +1210,7 @@ export class OnboardingChecklist {
       if (ours || !savedSave()) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: save.tab, dialog: save.dialog, op: save.op, outcome}));
       // The form still up says so, and sending it again reuses the
       // operation; once it closes the walk holds on "Read again".
-      if (same && save.op) this.noteRetry(save.form);
+      if (same && save.op) noteForm(save.form, "formRetry");
       else if (this.flow) {
         this.checkForeignSave();
         this.confirmSave(save.dialog);
@@ -1181,18 +1253,6 @@ export class OnboardingChecklist {
     return mark?.dialog === dialog && mark.op && mark.outcome !== "ok" && mark.outcome !== "failed" ? mark.op : "";
   }
 
-  // Said in the walk's form: the save before had no known result, and this
-  // one goes out under the same operation.
-  private noteRetry(form: HTMLFormElement): void {
-    if (form.querySelector("[data-onboarding-retry]")) return;
-    const note = document.createElement("p");
-    note.className = "onboarding-taken-note";
-    note.dataset.onboardingRetry = "";
-    note.setAttribute("role", "status");
-    note.textContent = t("formRetry");
-    form.querySelector(".dialog-actions")?.before(note);
-  }
-
   // The walk taken up here meets a save another tab sent and has no answer
   // for (or the outcome it wrote): hold until it is known and read back.
   // A mark of this tab's own that no save here follows was left by this
@@ -1210,7 +1270,7 @@ export class OnboardingChecklist {
       return;
     }
     // This tab's own unknown save with its form still up here: the form
-    // says so (noteRetry) and may be sent again under the same operation.
+    // says so (noteForm) and may be sent again under the same operation.
     if (mark.tab === this.tab && this.walkDialogs.has(mark.dialog)) return;
     const outcome = mark.outcome || (mark.tab === this.tab ? "unknown" : undefined);
     if (outcome) {
@@ -1871,11 +1931,13 @@ export class OnboardingChecklist {
     const token = ++this.walkOpenings;
     this.walkDialogs.set(id, token);
     const form = dialog.querySelector("form");
-    form?.querySelector("[data-onboarding-retry]")?.remove();
-    if (form && this.pendingOperation(id) && ![...form.querySelectorAll<HTMLInputElement>('input[name$="edit_id"]')].some(field => field.value)) this.noteRetry(form);
+    form?.querySelector(FORM_NOTE_SELECTOR)?.remove();
+    if (form && this.pendingOperation(id) && ![...form.querySelectorAll<HTMLInputElement>('input[name$="edit_id"]')].some(field => field.value)) {
+      noteForm(form, savedSave()?.outcome === "kept" && savedSave()?.dialog === id && !this.walkSave ? "formKept" : "formRetry");
+    }
     dialog.addEventListener("close", () => {
       if (this.walkDialogs.get(id) === token) this.walkDialogs.delete(id);
-      form?.querySelector("[data-onboarding-retry]")?.remove();
+      form?.querySelector(FORM_NOTE_SELECTOR)?.remove();
       const save = this.walkSave;
       // That opening ended before its save's answer: the answer no longer
       // closes or annotates the dialog.
@@ -2214,33 +2276,50 @@ export class OnboardingChecklist {
   // first message once the workspace is ready, and answers the state.
   // A check under way is this page's alone, never stored: a page closed
   // before its answer leaves the way back ready to check again.
+  //
+  // Tabs may check the same way back at once, and answers come back in any
+  // order. Each check takes the next round (stored with the mark); an
+  // answer only changes the mark it was sent for (same Task and operation:
+  // never one another tab cleared or a newer one), and then:
+  // - started (or another final answer) ends it, whatever the round;
+  // - a state from the server counts unless an answer to a later check is
+  //   already there, so the newest known state and its words stay;
+  // - a failed check (no answer, a proxy error) only says so when it is the
+  //   last check sent: one still out may yet answer.
   private async checkStart(start: StartMark): Promise<void> {
     const done = (mark?: StartMark | null) => {
       this.startChecking = "";
       if (mark !== undefined) writeStorage(() => localStorage, START_KEY, mark ? JSON.stringify(mark) : "");
       this.navigation.returnChanged();
     };
-    this.startChecking = start.task;
-    this.navigation.returnChanged();
-    // Another tab may have settled this way back meanwhile (cleared it, or
-    // a newer one replaced it): an answer that comes later leaves what is
-    // stored alone, so a late failure never brings back a cleared way back
-    // or overwrites a newer one.
     const current = () => {
       const mark = savedStart();
-      return mark?.task === start.task && mark.op === start.op;
+      return mark?.task === start.task && mark.op === start.op ? mark : null;
     };
+    const sent = current();
+    if (!sent) {
+      this.navigation.returnChanged();
+      return;
+    }
+    const round = (sent.round || 0) + 1;
+    writeStorage(() => localStorage, START_KEY, JSON.stringify({...sent, round}));
+    this.startChecking = start.task;
+    this.navigation.returnChanged();
     try {
-      const answer = await api.request(`/api/v1/tasks/${encodeURIComponent(start.task)}/onboarding-start`, {
+      const answer = await api.request<{start_state?: string}>(`/api/v1/tasks/${encodeURIComponent(start.task)}/onboarding-start`, {
         method: "POST", body: JSON.stringify({[OPERATION_FIELD]: start.op}),
       });
-      const mine = current();
-      if (mine) noteStart(answer, start.op);
+      const mark = current();
+      const final = !START_STATES.includes(answer?.start_state || "");
+      if (mark && (final || round > (mark.seen || 0))) noteStart(answer, start.op, {round: Math.max(mark.round || 0, round), seen: round});
       done();
-      if (mine && !savedStart()) this.navigation.openTask(start.task);
+      if (mark && final && !savedStart()) this.navigation.openTask(start.task);
     } catch (error) {
+      const mark = current();
       // The operation or the Task is gone: nothing is left to start.
-      done(!current() ? undefined : Number((error as {status?: number} | null)?.status) === 404 ? null : {...start, failed: true});
+      if (mark && Number((error as {status?: number} | null)?.status) === 404) done(null);
+      else if (mark && (mark.round || 0) === round) done({...mark, failed: true});
+      else done();
     }
   }
 
@@ -2263,7 +2342,7 @@ export class OnboardingChecklist {
     const place = this.flowPlace();
     if (this.takenNote && !this.flow) {
       kind = "taken";
-      hint = t({closed: "barTaken", pending: "barTakenPending", ok: "barTakenSaved", failed: "barTakenFailed", unknown: "barTakenUnknown"}[this.takenNote]);
+      hint = t({closed: "barTaken", pending: "barTakenPending", ok: "barTakenSaved", failed: "barTakenFailed", unknown: "barTakenUnknown", kept: "barTakenKept"}[this.takenNote]);
     } else if (this.flow && place) {
       const [flow, where] = place.split(":") as [Flow, string];
       kind = `${flow}-${where}`;

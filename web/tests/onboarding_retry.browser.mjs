@@ -682,6 +682,7 @@ try {
     await page.locator("#task-dialog[open] [data-form-error]", {hasText: "新填写的内容没有保存"}).waitFor({timeout: 4000});
     assert.equal(await startMarkOf(page), null, `${label}: kept a way back to the deleted task`);
     assert.equal(await page.locator("[data-onboarding-retry]").count(), 0, `${label}: said the result is not known`);
+    assert.match(await page.locator("#task-dialog[open] [data-onboarding-fresh]").innerText(), /new create/, `${label}: the form does not say the next save is new`);
     await page.locator("#task-dialog[open] .dialog-actions [data-close]").click();
     await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
     await delay(600);
@@ -776,6 +777,165 @@ try {
     assert.deepEqual([...page.errors, ...other.errors], [], label);
     await ctx.close();
   }
+  // 14. The create went through but a proxy answered 502. The same form,
+  // its title changed, goes out again under that operation and is refused
+  // as a conflict: the form says the change was not saved and the earlier
+  // save stands (not that the result is unknown, and no hold over the
+  // page); the operation stays, so with the first title back it finds that
+  // task. Three posts, one operation, one task, one start. Closed instead,
+  // nothing is held: the walk goes on from the task that is there. With
+  // that task deleted meanwhile, the changed form makes it again under the
+  // operation.
+  for (const variant of ["first title back", "form closed", "original deleted"]) {
+    const label = `first task, 502 then a changed retry, ${variant}`;
+    reset();
+    wokenPet();
+    projectReady();
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await walkToFirstTask(page, "Original", label);
+    const submit = page.locator("#task-dialog .dialog-actions .primary");
+    mock.maskWrites = {task: 502};
+    await submit.click();
+    await page.locator("#task-dialog[open] [data-onboarding-retry]").waitFor({timeout: 4000});
+    assert.equal(mock.tasks.length, 1);
+    await page.locator('#task-form input[name="title"]').fill("Changed");
+    if (variant === "original deleted") {
+      mock.tasks.length = 0;
+      await submit.click();
+      await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+      const [first, again] = ops(mock.taskPosts);
+      assert.ok(first && first === again, `${label}: the operation changed`);
+      assert.deepEqual(mock.tasks.map(task => task.title), ["Changed"]);
+      assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.saving")), null);
+      assert.deepEqual(page.errors, [], label);
+      await ctx.close();
+      continue;
+    }
+    await submit.click();
+    const kept = page.locator("#task-dialog[open] [data-onboarding-kept]");
+    await kept.waitFor({timeout: 4000});
+    assert.match(await kept.innerText(), /same operation/, `${label}: the form does not say the operation stays`);
+    assert.equal(await page.locator("#task-dialog[open] [data-onboarding-retry]").count(), 0, `${label}: still says the result is unknown`);
+    assert.match(await page.locator("#task-dialog[open] [data-form-error]").innerText(), /新填写的内容没有保存/);
+    assert.equal((JSON.parse(await page.evaluate(() => localStorage.getItem("aha2.onboarding.saving")) || "null"))?.outcome, "kept");
+    assert.doesNotMatch(await page.locator("body").innerText(), /The last save has no known result/, `${label}: an unknown hold after the conflict`);
+    assert.equal(await startMarkOf(page), null, `${label}: a way back after the conflict`);
+    assert.equal(mock.tasks.length, 1);
+    if (variant === "form closed") {
+      await page.locator("#task-dialog[open] .dialog-actions [data-close]").click();
+      await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+      await until(async () => !(await page.evaluate(() => localStorage.getItem("aha2.onboarding.saving"))), `${label}: the operation stayed once the walk went on`);
+      await delay(400);
+      assert.doesNotMatch(await page.locator("body").innerText(), /The last save has no known result|Another tab's save has no known result/, `${label}: an unknown hold once the form closed`);
+      assert.equal(await page.locator("dialog.onboarding-dialog[open] #onboarding-tasks").count() + await page.locator("#task-dialog[open]").count(), 0, `${label}: asked to create the first task again`);
+      assert.equal(mock.tasks.length, 1);
+      assert.equal(mock.taskPosts.length, 2);
+      assert.deepEqual(page.errors, [], label);
+      await ctx.close();
+      continue;
+    }
+    await page.locator('#task-form input[name="title"]').fill("Original");
+    const answer = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/tasks");
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    const found = await (await answer).json();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    assert.equal(found.task?.id, "task_1", `${label}: the first content did not find the task`);
+    assert.equal(found.replayed, true);
+    const posted = ops(mock.taskPosts);
+    assert.equal(posted.length, 3);
+    assert.ok(posted[0] && posted.every(op => op === posted[0]), `${label}: operations ${posted.join(", ")}`);
+    assert.equal(mock.tasks.length, 1);
+    assert.equal(mock.taskStarts, 1);
+    assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.saving")), null, `${label}: the operation stayed after it found its task`);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+
+  // 15. Two tabs check the same way back at once and the answers come back
+  // in either order. The later check's start_failed with its reason stays,
+  // whether the earlier check's proxy 502 comes after it or before it (and
+  // before it, no failure is shown while the later check is still out),
+  // and when the earlier check's older state comes after it; a start from
+  // the earlier check ends it even after that. A failure of a check sent
+  // after those still keeps it to check again, and one that goes through
+  // starts the task once.
+  for (const order of ["502 after", "502 before", "older state after", "started after"]) {
+    const label = `two tabs check at once, ${order}`;
+    reset();
+    wokenPet();
+    projectReady();
+    mock.taskStart = "start_unknown";
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await walkToFirstTask(page, "Rounds", label);
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    await page.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 4000});
+    const other = await newTab(ctx);
+    await other.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 6000});
+    const holdChecks = async tab => {
+      const queue = [];
+      let wake = () => {};
+      await tab.route("**/onboarding-start", route => { queue.push(route); wake(); });
+      return () => queue.length ? Promise.resolve(queue.shift()) : new Promise(resolve => { wake = () => { wake = () => {}; resolve(queue.shift()); }; });
+    };
+    const pageCheck = await holdChecks(page);
+    const otherCheck = await holdChecks(other);
+    const check = tab => tab.getByRole("button", {name: "Check the first turn again"}).click();
+    await check(page);
+    const early = await pageCheck();
+    await check(other);
+    const late = await otherCheck();
+    const failedAnswer = {ok: true, task: mock.tasks[0], start_state: "start_failed", started: false, start_message: "首轮没有启动：工作区准备失败", start_error: "工作区准备失败"};
+    const proxy = route => route.fulfill({status: 502, contentType: "text/html", body: "<html>Bad Gateway</html>"});
+    if (order === "502 before") {
+      await proxy(early);
+      await delay(400);
+      assert.ok(!(await startMarkOf(page))?.failed, `${label}: a failure shown while a later check was out`);
+      assert.equal(await page.getByText("That check did not get through").count(), 0, `${label}: a failure shown while a later check was out`);
+    }
+    await late.fulfill({status: 200, contentType: "application/json", body: JSON.stringify(failedAnswer)});
+    await other.locator('[data-onboarding-start="start_failed"]', {hasText: "工作区准备失败"}).waitFor({timeout: 4000});
+    if (order === "502 after") await proxy(early);
+    if (order === "older state after") {
+      await early.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({...failedAnswer, start_state: "start_unknown", start_message: "首轮是否已启动暂时无法确认", start_error: ""})});
+    }
+    if (order === "started after") {
+      await early.continue();
+      await until(() => mock.taskStarts === 1, `${label}: the earlier check did not reach the server`);
+      await delay(400);
+      assert.equal(await startMarkOf(page), null, `${label}: a start did not end the way back`);
+      for (const tab of [page, other]) assert.equal(await tab.locator("[data-onboarding-start]").count(), 0, `${label}: a way back after the start`);
+      assert.deepEqual([...page.errors, ...other.errors], [], label);
+      await ctx.close();
+      continue;
+    }
+    await delay(400);
+    const mark = await startMarkOf(page);
+    assert.equal(mark?.state, "start_failed", `${label}: the newer state was lost`);
+    assert.equal(mark?.message, "工作区准备失败", `${label}: its reason was lost`);
+    assert.ok(!mark?.failed, `${label}: an older failure was shown over the newer answer`);
+    for (const tab of [page, other]) {
+      await tab.locator('[data-onboarding-start="start_failed"]', {hasText: "工作区准备失败"}).waitFor({timeout: 4000});
+      assert.equal(await tab.getByText("That check did not get through").count(), 0, `${label}: a stale failure shown`);
+    }
+    // A check sent now that fails: kept, with its reason, to check again.
+    await check(page);
+    await proxy(await pageCheck());
+    await page.getByText("That check did not get through").waitFor({timeout: 4000});
+    const failed = await startMarkOf(page);
+    assert.ok(failed?.failed && failed.state === "start_failed" && failed.message === "工作区准备失败", `${label}: a real failure lost the way back or its reason`);
+    // One that goes through starts the task once and ends it everywhere.
+    await other.unroute("**/onboarding-start");
+    await check(other);
+    for (const tab of [page, other]) await tab.locator("[data-onboarding-start]").waitFor({state: "detached", timeout: 4000});
+    await page.unroute("**/onboarding-start");
+    assert.equal(mock.taskStarts, 1);
+    assert.equal(mock.tasks.length, 1);
+    assert.deepEqual([...page.errors, ...other.errors], [], label);
+    await ctx.close();
+  }
   {
     const label = "ordinary task, start unknown";
     reset();
@@ -802,7 +962,7 @@ try {
     await ctx.close();
   }
 
-  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again; a conflict naming a deleted task keeps no way back and no unknown hold, and the next create makes the task under a new operation; a late 502 from another tab's check never overwrites a newer way back or brings back a cleared one)");
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again; a conflict naming a deleted task keeps no way back and no unknown hold, and the next create makes the task under a new operation; a late 502 from another tab's check never overwrites a newer way back or brings back a cleared one; a changed retry after a 502 is refused as a conflict, keeps its operation without an unknown hold, and the first content finds the one task; checks from two tabs answered in either order keep the newest state and its reason)");
 } finally {
   await browser.close();
   await server.close();

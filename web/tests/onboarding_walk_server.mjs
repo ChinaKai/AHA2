@@ -101,6 +101,9 @@ async function guideCreate(kind, payload, json, create) {
   if (!op) return create();
   const {onboarding_operation_id: _op, ssh_password: password, ...content} = payload;
   const fingerprint = JSON.stringify({kind, ...content, password: Boolean(password)});
+  // As the server: an operation's target (a task's project and workspace,
+  // a workspace's project).
+  const scope = kind === "task" ? `${payload.project_id}/${payload.workspace_id}` : kind === "workspace" ? String(payload.project_id || "") : "";
   const previous = operations.get(op)?.busy || Promise.resolve();
   let done;
   const busy = new Promise(resolve => { done = resolve; });
@@ -110,17 +113,23 @@ async function guideCreate(kind, payload, json, create) {
   try {
     const current = operations.get(op);
     if (current.object) {
-      if (current.kind === kind && current.fingerprint === fingerprint && kind === "task") return json({ok: true, task: current.object, replayed: true, ...taskStartAnswer(current.object, payload)});
-      if (current.kind === kind && current.fingerprint === fingerprint) {
+      // As the server: another kind or target is refused, naming the
+      // operation's original kind and object (which may be gone since).
+      if (current.kind !== kind || current.scope !== scope) {
+        return json({ok: false, error: "onboarding_operation_conflict", message: "这次引导操作属于原来的目标，不能改到别的项目或工作区；新填写的内容没有保存", kind: current.kind, object_id: current.object.id}, 409);
+      }
+      const gone = !{project: mock.projects, workspace: mock.workspaces, task: mock.tasks}[kind].some(item => item.id === current.object.id);
+      if (!gone && current.fingerprint === fingerprint && kind === "task") return json({ok: true, task: current.object, replayed: true, ...taskStartAnswer(current.object, payload)});
+      if (!gone && current.fingerprint === fingerprint) {
         // As the server: a replay stores no password and says so.
         const unsaved = kind === "workspace" && password ? {ssh_password_saved: false, notice: "已创建工作区，本次输入的密码未保存，如需更改请在工作区编辑"} : {};
         return json({ok: true, [kind]: current.object, replayed: true, ...unsaved});
       }
-      // As the server: the operation's original kind and object, which may
-      // have been deleted since.
-      return json({ok: false, error: "onboarding_operation_conflict", message: "这次引导创建已经保存过，新填写的内容没有保存", kind: current.kind, object_id: current.object.id}, 409);
+      // Other content while the object is there: refused. Gone (deleted
+      // since): the operation creates again, with this content.
+      if (!gone) return json({ok: false, error: "onboarding_operation_conflict", message: "这次引导创建已经保存过，新填写的内容没有保存", kind: current.kind, object_id: current.object.id}, 409);
     }
-    const response = await create(object => Object.assign(operations.get(op), {kind, fingerprint, object}));
+    const response = await create(object => Object.assign(operations.get(op), {kind, fingerprint, scope, object}));
     return response;
   } finally {
     done();
@@ -349,6 +358,7 @@ const server = createServer(async (request, response) => {
   const taskMatch = pathname.match(/^\/api\/v1\/tasks\/([^/]+)(\/.*)?$/);
   const task = taskMatch && mock.tasks.find(item => item.id === taskMatch[1]);
   if (task && !taskMatch[2] && method === "GET") return json(taskDetail(task));
+  if (taskMatch && !task && !taskMatch[2] && method === "GET") return json({ok: false, error: "task_not_found"}, 404);
   if (task && taskMatch[2] === "/onboarding-start" && method === "POST") {
     // As the server: by the operation that made this Task, start or resume
     // its one first message; never a new Task.
