@@ -325,13 +325,26 @@ async function guideCases(browser, viewport, lang = "") {
     await page.check(`#task-channel-handoff input[value="${B1}"]`);
     return {page, errors};
   };
-  // What the guide's markOperation adds to its form.
+  // What the guide's markOperation adds to its form as the submit goes out.
+  // The guide does that in a capture listener that also strips the field
+  // from a form its walk did not open, so this one (added later, so run
+  // after it) sets the field on every submit of the task form.
   const markGuide = page => page.evaluate(op => {
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = "onboarding_operation_id";
-    input.value = op;
-    document.querySelector("#task-form").prepend(input);
+    window.__guideOp = op;
+    if (window.__guideMarker) return;
+    window.__guideMarker = true;
+    document.addEventListener("submit", event => {
+      const form = event.target;
+      if (!window.__guideOp || !(form instanceof HTMLFormElement) || form.id !== "task-form") return;
+      let input = form.querySelector('input[name="onboarding_operation_id"]');
+      if (!input) {
+        input = document.createElement("input");
+        input.type = "hidden";
+        input.name = "onboarding_operation_id";
+        form.prepend(input);
+      }
+      input.value = window.__guideOp;
+    }, true);
   }, OP);
   const submit = page => page.locator("#task-form button.primary").click();
   const errorIncludes = (page, value) => page.waitForFunction(value => document.querySelector("#task-form [data-form-error]")?.textContent.includes(value), value);
