@@ -9,6 +9,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
+	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 	"github.com/ChinaKai/AHA2/plugins/feishu/cloudread"
 )
@@ -69,10 +70,15 @@ func (s *Service) AgentChannelDocumentWrite(ctx context.Context, claims agentapi
 	write := action != "" && action != cloudread.ListBlocks
 	var access channelDocumentAccess
 	var allowed bool
+	var ambiguous error
 	if pet {
 		access, allowed = s.petChannelDocumentAccess(ctx, call, true, write)
 	} else {
-		access, allowed = s.channelDocumentTurnAccess(ctx, call, false, write)
+		access, allowed, ambiguous = s.channelDocumentTurnAccess(ctx, call, false, write, documentReceiptID(args))
+	}
+	if ambiguous != nil {
+		auditRejection("", store.ChannelRouteErrorReceiptRequired)
+		return cloudread.WriteResult{}, ambiguous
 	}
 	if !allowed {
 		auditRejection("", "channel_doc_forbidden")

@@ -20,6 +20,10 @@ type ChannelDocumentBinding struct {
 	// Turn that has no channel input to pick one. Only an Owner Web Turn may
 	// then read, and it must choose the instance explicitly.
 	Ambiguous bool
+	// Selected marks a binding chosen through one inbound receipt of a Turn
+	// that may also hold other conversations' messages. The Turn scope then
+	// counts only that conversation's messages, as if it were alone.
+	Selected bool
 }
 
 // ChannelDocumentRoute checks the three persisted instance IDs before using a
@@ -30,6 +34,16 @@ type ChannelDocumentBinding struct {
 // route of that input's conversation; any other Turn uses the single route,
 // or the common instance of all routes, and is ambiguous otherwise.
 func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn domain.Turn) (ChannelDocumentBinding, error) {
+	return s.ChannelDocumentRouteForReceipt(ctx, taskID, turn, "")
+}
+
+// ChannelDocumentRouteForReceipt is ChannelDocumentRoute for one named
+// message. A Turn can hold messages from the Owner private chat and several
+// groups; a document call then names the message it is for, and the binding
+// of that message's conversation applies. The receipt must have been
+// delivered to this Turn. Without one, a Turn with several conversations is
+// refused with the list of its receipts rather than guessing one.
+func (s *Store) ChannelDocumentRouteForReceipt(ctx context.Context, taskID string, turn domain.Turn, receiptID string) (ChannelDocumentBinding, error) {
 	routes, err := activeChannelRoutesForTask(ctx, s.db, taskID)
 	if err != nil || len(routes) == 0 {
 		return ChannelDocumentBinding{}, err
@@ -37,6 +51,28 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn do
 	conversations, err := s.channelDocumentTurnConversations(ctx, turn)
 	if err != nil {
 		return ChannelDocumentBinding{}, err
+	}
+	explicit := receiptID != ""
+	if explicit || len(conversations) > 1 {
+		receipts, err := s.TurnChannelReceipts(ctx, taskID, turn.ID)
+		if err != nil {
+			return ChannelDocumentBinding{}, err
+		}
+		if !explicit {
+			if sourcesErr := TurnChannelSourcesError(receipts); sourcesErr != nil {
+				return ChannelDocumentBinding{}, sourcesErr
+			}
+			return ChannelDocumentBinding{}, errors.New("document Turn mixes channel conversations")
+		}
+		found := false
+		for _, receipt := range receipts {
+			if receipt.ReceiptID == receiptID {
+				conversations, found = []string{receipt.ConversationID}, true
+			}
+		}
+		if !found {
+			return ChannelDocumentBinding{}, errors.New("document receipt was not delivered to this Turn")
+		}
 	}
 	var selected *channelRouteWithTarget
 	switch {
@@ -70,7 +106,7 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn do
 	if err := s.validateChannelDocumentRoute(ctx, selected.route); err != nil {
 		return ChannelDocumentBinding{}, err
 	}
-	return ChannelDocumentBinding{InstanceID: selected.route.InstanceID, ConversationID: selected.route.ConversationID, RouteID: selected.route.ID}, nil
+	return ChannelDocumentBinding{InstanceID: selected.route.InstanceID, ConversationID: selected.route.ConversationID, RouteID: selected.route.ID, Selected: explicit}, nil
 }
 
 func (s *Store) validateChannelDocumentRoute(ctx context.Context, route domain.ChannelTaskRoute) error {
@@ -187,8 +223,14 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 			return ChannelDocumentWriteScope{}, errors.New("invalid document Turn provenance")
 		}
 		if channel, present := payload["channel_context"]; present {
-			otherInput = true
 			var provenance channelDocumentProvenance
+			if err := json.Unmarshal(channel, &provenance); err == nil && binding.Selected && binding.ConversationID != "" &&
+				provenance.ConversationID != binding.ConversationID {
+				// Another conversation's message in the same Turn: it neither
+				// grants nor limits the access asked for through this receipt.
+				continue
+			}
+			otherInput = true
 			if err := json.Unmarshal(channel, &provenance); err != nil ||
 				binding.InstanceID == "" || provenance.InstanceID != binding.InstanceID ||
 				provenance.ConversationID != binding.ConversationID || provenance.Route.Mode != "task_route" ||

@@ -118,6 +118,7 @@ func channelDocumentMCPTools() []mcpTool {
 	specs := []gateway.ChatTool{app.ChannelDocumentTool(), app.ChannelDocumentMediaTool(), app.ChannelDocumentWriteTool()}
 	tools := make([]mcpTool, 0, len(specs))
 	for _, spec := range specs {
+		spec = app.WithChannelReceiptParameter(spec)
 		tools = append(tools, mcpTool{Name: spec.Name, Description: spec.Description, InputSchema: spec.Parameters})
 	}
 	return tools

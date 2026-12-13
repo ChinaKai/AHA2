@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
+	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/plugins/feishu/cloudread"
 )
 
@@ -28,6 +30,21 @@ type channelDocumentInput struct {
 	Kind       string `json:"kind"`
 	Token      string `json:"token"`
 	InstanceID string `json:"channel_instance_id"`
+	// ReceiptID names the channel message a call is for when the Turn holds
+	// messages from several conversations; the binding of that message's
+	// conversation applies.
+	ReceiptID string `json:"inbound_receipt_id"`
+}
+
+// documentReceiptID reads only the optional receipt, before the access check
+// and the strict argument validation, so a malformed call is still refused
+// by those.
+func documentReceiptID(args json.RawMessage) string {
+	var input struct {
+		ReceiptID string `json:"inbound_receipt_id"`
+	}
+	_ = json.Unmarshal(args, &input)
+	return strings.TrimSpace(input.ReceiptID)
 }
 
 // DocReader validates and prepares a document read for one provider. It must
@@ -66,6 +83,20 @@ func ChannelDocumentTool() gateway.ChatTool {
 	}
 }
 
+// WithChannelReceiptParameter adds the optional inbound_receipt_id to a
+// document tool of an ordinary Task's channel MCP, whose Turn can hold
+// messages from the Owner private chat and several groups. The pet's copies
+// of these tools have no receipts and keep their schema.
+func WithChannelReceiptParameter(tool gateway.ChatTool) gateway.ChatTool {
+	parameters := maps.Clone(tool.Parameters)
+	properties, _ := parameters["properties"].(map[string]any)
+	properties = maps.Clone(properties)
+	properties["inbound_receipt_id"] = map[string]any{"type": "string"}
+	parameters["properties"] = properties
+	tool.Parameters = parameters
+	return tool
+}
+
 func channelDocumentParameters() map[string]any {
 	return map[string]any{
 		"type": "object",
@@ -94,37 +125,46 @@ type channelDocumentAccess struct {
 	permissionRequestIDs []string
 }
 
-func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallContext, pet, write bool) (channelDocumentAccess, bool) {
+// channelDocumentTurnAccess decides document access for the Turn, or for the
+// one message receiptID names. The error is the typed refusal listing the
+// Turn's receipts when the Turn holds several conversations and the call did
+// not name one; any other refusal is reported as not allowed.
+func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallContext, pet, write bool, receiptID string) (channelDocumentAccess, bool, error) {
 	if !pet && !ordinaryChannelDocumentAgent(call.Task, call.Turn.AgentID) {
-		return channelDocumentAccess{}, false
+		return channelDocumentAccess{}, false, nil
 	}
-	binding, err := s.store.ChannelDocumentRoute(ctx, call.Task.ID, call.Turn)
+	binding, err := s.store.ChannelDocumentRouteForReceipt(ctx, call.Task.ID, call.Turn, receiptID)
+	if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+		return channelDocumentAccess{}, false, err
+	}
 	if err != nil {
-		return channelDocumentAccess{}, false
+		return channelDocumentAccess{}, false, nil
 	}
 	access := channelDocumentAccess{boundID: binding.InstanceID}
 	if write {
 		scope, err := s.store.ChannelDocumentWriteTurnScope(ctx, call.Turn, binding)
 		if err != nil || (binding.Ambiguous && !scope.OwnerOnly) {
-			return channelDocumentAccess{}, false
+			return channelDocumentAccess{}, false, nil
 		}
 		access.crossInstance = scope.OwnerOnly
 		access.writeAllowed = scope.WriteAllowed
 		access.permissionRequestIDs = scope.PermissionRequestIDs
-		return access, true
+		return access, true, nil
 	}
 	access.crossInstance, err = s.store.ChannelDocumentTurnScope(ctx, call.Turn, binding)
 	// Routes on several instances leave no default bot. Only an Owner Web
 	// Turn, which may pick an instance explicitly, keeps access.
 	if binding.Ambiguous && !access.crossInstance {
-		return channelDocumentAccess{}, false
+		return channelDocumentAccess{}, false, nil
 	}
-	return access, err == nil
+	return access, err == nil, nil
 }
 
+// AgentChannelDocumentAllowed is the discovery gate. A Turn holding several
+// conversations still offers the tools; each call then names its message.
 func (s *Service) AgentChannelDocumentAllowed(ctx context.Context, call AgentCallContext) bool {
-	_, allowed := s.channelDocumentTurnAccess(ctx, call, false, false)
-	return allowed
+	_, allowed, ambiguous := s.channelDocumentTurnAccess(ctx, call, false, false, "")
+	return allowed || ambiguous != nil
 }
 
 func petChannelDocumentAgent(call AgentCallContext) bool {
@@ -141,7 +181,7 @@ func (s *Service) PetChannelDocumentToolsAllowed(ctx context.Context, call Agent
 	if err != nil {
 		return false, false
 	}
-	if _, allowed := s.channelDocumentTurnAccess(ctx, call, true, false); !allowed {
+	if _, allowed, _ := s.channelDocumentTurnAccess(ctx, call, true, false, ""); !allowed {
 		return false, false
 	}
 	return true, assistant.PetAllowManageChannels && s.AgentWriteAllowed(ctx, call)
@@ -160,7 +200,8 @@ func (s *Service) petChannelDocumentAccess(ctx context.Context, call AgentCallCo
 	} else if _, err := s.petChannelReadable(ctx); err != nil {
 		return channelDocumentAccess{}, false
 	}
-	return s.channelDocumentTurnAccess(ctx, call, true, mutation)
+	access, allowed, _ := s.channelDocumentTurnAccess(ctx, call, true, mutation, "")
+	return access, allowed
 }
 
 func (s *Service) AgentReadChannelDocument(ctx context.Context, call AgentCallContext, args json.RawMessage) (ChannelDocument, error) {
@@ -174,10 +215,15 @@ func (s *Service) AgentReadPetChannelDocument(ctx context.Context, call AgentCal
 func (s *Service) readChannelDocumentForTurn(ctx context.Context, call AgentCallContext, pet bool, args json.RawMessage) (ChannelDocument, error) {
 	var access channelDocumentAccess
 	var allowed bool
+	var ambiguous error
 	if pet {
 		access, allowed = s.petChannelDocumentAccess(ctx, call, false, false)
 	} else {
-		access, allowed = s.channelDocumentTurnAccess(ctx, call, false, false)
+		access, allowed, ambiguous = s.channelDocumentTurnAccess(ctx, call, false, false, documentReceiptID(args))
+	}
+	if ambiguous != nil {
+		s.auditChannelDocument(ctx, ChannelDocumentToolName, call.Task.ID, "", "", store.ChannelRouteErrorReceiptRequired)
+		return ChannelDocument{}, ambiguous
 	}
 	if !allowed {
 		s.auditChannelDocument(ctx, ChannelDocumentToolName, call.Task.ID, "", "", "channel_doc_forbidden")

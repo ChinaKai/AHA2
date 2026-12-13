@@ -314,6 +314,85 @@ func TestOneTurnAnswersPrivateChatAndSeveralGroupsSeparately(t *testing.T) {
 		t.Fatalf("receipt-less group handoff status=%d body=%s", handoff.StatusCode, body)
 	}
 
+	// Document tools stay offered in the mixed Turn and act for the message
+	// they name. The link is deliberately unsupported: a call that passed
+	// the access check fails only on the link, before any provider request.
+	listed := agentRequest(t, mcp, http.MethodPost, token, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	var toolList struct {
+		Result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				InputSchema map[string]any `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	decodeResponse(t, listed, &toolList)
+	documentTools := 0
+	for _, tool := range toolList.Result.Tools {
+		if strings.HasPrefix(tool.Name, "channel_doc_") {
+			properties, _ := tool.InputSchema["properties"].(map[string]any)
+			if _, ok := properties["inbound_receipt_id"]; !ok {
+				t.Fatalf("%s has no inbound_receipt_id: %v", tool.Name, tool.InputSchema)
+			}
+			documentTools++
+		}
+	}
+	if documentTools != 3 {
+		t.Fatalf("document tools offered in the mixed Turn=%d: %+v", documentTools, toolList.Result.Tools)
+	}
+	aliases := map[string]string{receiptA.ID: "receipt-A", receiptB.ID: "receipt-B", receiptDM.ID: "receipt-DM", "": "none", "channel_inbox_not_in_turn": "foreign"}
+	evidence := func(tool, source, receiptID, result string) {
+		t.Logf("evidence tool=%s source=%s receipt=%s result=%s", tool, source, aliases[receiptID], result)
+	}
+	const unsupportedLink = "https://example.invalid/not-a-feishu-doc"
+	for _, check := range []struct {
+		source, receiptID, want string
+	}{
+		{"none", "", store.ChannelRouteErrorReceiptRequired},
+		{"group-A", receiptA.ID, "channel_doc_unsupported_link"},
+		{"group-B", receiptB.ID, "channel_doc_unsupported_link"},
+		{"private-chat", receiptDM.ID, "channel_doc_unsupported_link"},
+		{"foreign", "channel_inbox_not_in_turn", "forbidden"},
+	} {
+		arguments := map[string]any{"url": unsupportedLink}
+		if check.receiptID != "" {
+			arguments["inbound_receipt_id"] = check.receiptID
+		}
+		read := coreMCPCallTool(t, mcp, token, "channel_doc_read", arguments)
+		got := "ok"
+		switch {
+		case strings.Contains(read.Text, "本轮收到了多个会话"):
+			got = store.ChannelRouteErrorReceiptRequired
+		case strings.Contains(read.Text, "channel_doc_unsupported_link"):
+			got = "channel_doc_unsupported_link"
+		case strings.Contains(read.Text, "forbidden"):
+			got = "forbidden"
+		}
+		if !read.IsError || got != check.want {
+			t.Fatalf("channel_doc_read for %s=%#v, want %s", check.source, read, check.want)
+		}
+		evidence("channel_doc_read", check.source, check.receiptID, got)
+	}
+	write := coreMCPCallTool(t, mcp, token, "channel_doc_write", map[string]any{"action": "insert_markdown", "url": unsupportedLink, "markdown": "x", "inbound_receipt_id": receiptB.ID})
+	if !write.IsError || !strings.Contains(write.Text, "channel_doc_permission_required") {
+		t.Fatalf("an unapproved group member's document write=%#v", write)
+	}
+	evidence("channel_doc_write", "group-B", receiptB.ID, "channel_doc_permission_required")
+	if write := coreMCPCallTool(t, mcp, token, "channel_doc_write", map[string]any{"action": "insert_markdown", "url": unsupportedLink, "markdown": "x"}); !write.IsError || !strings.Contains(write.Text, "本轮收到了多个会话") {
+		t.Fatalf("an unnamed document write=%#v", write)
+	}
+	evidence("channel_doc_write", "none", "", store.ChannelRouteErrorReceiptRequired)
+
+	// Contacts and outreach name their group when the Task has several.
+	if contacts := coreMCPCallTool(t, mcp, token, "channel_contacts", map[string]any{}); !contacts.IsError || !strings.Contains(contacts.Text, groupA.ID) || !strings.Contains(contacts.Text, groupB.ID) {
+		t.Fatalf("contacts without a group=%#v", contacts)
+	}
+	evidence("channel_contacts", "none", "", "target_required(lists both groups)")
+	if contacts := coreMCPCallTool(t, mcp, token, "channel_contacts", map[string]any{"conversation_id": groupB.ID}); contacts.IsError || !strings.Contains(contacts.Text, groupB.ID) || strings.Contains(contacts.Text, groupA.ID) {
+		t.Fatalf("contacts of group B=%#v", contacts)
+	}
+	evidence("channel_contacts", "explicit group-B", "", "ok(group-B only)")
+
 	// B is answered first, in group B's own topic.
 	if reply := coreMCPCallTool(t, mcp, token, "channel_reply", map[string]any{"message": "B-REPLY 版本是 1.2", "inbound_receipt_id": receiptB.ID}); reply.IsError {
 		t.Fatalf("reply to B=%#v", reply)
