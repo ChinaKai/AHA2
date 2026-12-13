@@ -3003,7 +3003,9 @@ test("task creation supports manual draft and explicit start", async () => {
   // Continuing channels is its own lazy module: the pick is checked before
   // the create request, and a warning after the Task exists says it was created.
   assert.match(main, /taskChannelHandoffPayload\(handoff, String\(payload\.start_mode/);
-  assert.match(main, /result\.clone_warnings\?\.length\) setMessage\("error"/);
+  // It keeps a start failure said just before it: started and handed off
+  // are separate facts.
+  assert.match(main, /result\.clone_warnings\?\.length\) \{[\s\S]{0,160}setMessage\("error", result\.start_error && state\.error \? `\$\{state\.error\}；\$\{warning\}` : warning\)/);
   assert.match(api, /\/tasks\/\$\{encodeURIComponent\(id\)\}\/start/);
 });
 

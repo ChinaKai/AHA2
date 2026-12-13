@@ -8625,7 +8625,12 @@ function bindCommon(): void {
     await openTask(result.task.id);
     if (result.start_error) setMessage("error", `Task 已创建，但首个 Turn 启动失败：${result.start_error}`);
     // The Task exists now; say so, so a failed handoff is not retried as a second create.
-    if (result.clone_warnings?.length) setMessage("error", `${tr("任务已创建，但渠道未转移")}：${result.clone_warnings.join("；")}`);
+    // Whether it started and whether its channels moved are separate facts:
+    // keep a start failure said just above next to the handoff warning.
+    if (result.clone_warnings?.length) {
+      const warning = `${tr("任务已创建，但渠道未转移")}：${result.clone_warnings.join("；")}`;
+      setMessage("error", result.start_error && state.error ? `${state.error}；${warning}` : warning);
+    }
   }, "创建中", false);
   document.querySelector<HTMLElement>("#start-task")?.addEventListener("click", () => {
     if (!state.selectedTask) return;

@@ -295,7 +295,9 @@ async function guideCases(browser, viewport, lang = "") {
         if (known) {
           if (known.key !== key) return json({ok: false, error: "onboarding_operation_conflict", message: "这次引导创建已经保存过，新填写的内容没有保存", kind: "task", object_id: known.task.id}, 409);
           const missing = known.moved ? [] : ids;
-          return json({ok: true, task: known.task, replayed: true, started: true, channel_handoff: {missing_conversation_ids: missing},
+          // __replayStart: how the replay's start went (a queued first
+          // message that failed to start answers started:false, start_error).
+          return json({ok: true, task: known.task, replayed: true, started: true, ...(window.__replayStart || {}), channel_handoff: {missing_conversation_ids: missing},
             clone_warnings: missing.length ? ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"] : []});
         }
         const mode = window.__modes.shift() || "ok";
@@ -364,9 +366,15 @@ async function guideCases(browser, viewport, lang = "") {
     await page.evaluate(() => window.__modes.push("cut"));
     await submit(page);
     await errorIncludes(page, text.unknown);
+    // The replay also says its start failed: the handoff warning must not
+    // hide that, and neither reads as a reason to create again.
+    await page.evaluate(() => { window.__replayStart = {started: false, start_error: "模拟启动失败 start-failed"}; });
     await submit(page);
     await closed(page);
     await page.waitForFunction(value => document.body.innerText.includes(value), text.notMoved);
+    const shown = await page.locator("body").innerText();
+    assert.ok(shown.includes("模拟启动失败 start-failed"), `${viewport.width}: the handoff warning hid the start failure`);
+    assert.equal(await page.locator("#task-dialog[open]").count(), 0, `${viewport.width}: a handoff warning reopened the create`);
     assert.deepEqual(await sent(page), [original, original]);
     assert.deepEqual(await counts(page), {made: 1, handoffs: 0, creates: 2});
     assert.deepEqual(await page.evaluate(() => window.__routes["t-multi"].map(target => target.conversation_id)), [A1, A2, B1], `${viewport.width}: groups moved for an unfinished handoff`);
