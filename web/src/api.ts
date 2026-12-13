@@ -145,6 +145,29 @@ export interface APIRequestSample {
 
 export type APIRequestObserver = (sample: APIRequestSample) => void;
 
+/**
+ * A write as it goes out ("sent") and once it has an answer or failed
+ * ("settled" with the HTTP status; 0 when no response came: a network
+ * error or an abort).
+ * Path only, never bodies or headers.
+ */
+export interface APIWriteEvent {
+  id: number;
+  phase: "sent" | "settled";
+  method: string;
+  path: string;
+  status: number;
+}
+
+let writeListener: ((event: APIWriteEvent) => void) | null = null;
+let writeSeq = 0;
+
+// The setup guide follows the saves of the forms its walk opened: whether
+// one is still on its way, failed or went through.
+export function setAPIWriteListener(listener: ((event: APIWriteEvent) => void) | null): void {
+  writeListener = listener;
+}
+
 let requestObserver: APIRequestObserver | null = null;
 
 // Request timing is strictly opt-in. `?perf=1` installs an observer from main;
@@ -212,6 +235,8 @@ class APIClient {
     }
     let status = 0;
     let ok = false;
+    const write = isWrite && writeListener ? {id: ++writeSeq, method, path: requestPath(path)} : null;
+    if (write) writeListener?.({...write, phase: "sent", status: 0});
     try {
       const response = await fetch(path, {...options, headers, credentials: "same-origin", cache: "no-store"});
       status = response.status;
@@ -233,6 +258,7 @@ class APIClient {
       // from the pre-commit state. Move to a new generation when the write
       // settles so a refresh issued now cannot reuse that read's promise.
       if (isWrite) this.readGeneration++;
+      if (write) writeListener?.({...write, phase: "settled", status});
       // A failed fetch has no response; recording status 0 / ok false keeps the
       // failure visible without inventing an HTTP status.
       if (observer) {

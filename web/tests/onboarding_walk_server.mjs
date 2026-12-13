@@ -40,6 +40,32 @@ export function reset(overrides = {}) {
 }
 reset();
 
+// Holds the next save of a kind (project, workspace, task) at a phase:
+// "before" it is processed (in flight, nothing created yet) or "after" it
+// was created and before the 201 goes out. reached resolves when the
+// request gets there; release lets it go on.
+export function holdWrite(kind, phase) {
+  let release, arrived;
+  const reached = new Promise(resolve => { arrived = resolve; });
+  const gate = {phase, released: new Promise(resolve => { release = resolve; }), reached, arrived};
+  gate.release = release;
+  (mock.gates ||= {})[kind] = gate;
+  return gate;
+}
+async function gateWrite(kind, phase) {
+  const gate = mock.gates?.[kind];
+  if (!gate || gate.phase !== phase) return;
+  delete mock.gates[kind];
+  gate.arrived();
+  await gate.released;
+}
+// A save of that kind fails once with this status, creating nothing.
+function failing(kind) {
+  const status = mock.failWrites?.[kind];
+  if (status) delete mock.failWrites[kind];
+  return status;
+}
+
 function onboardingPet() {
   const pet = mock.pet;
   return {enabled: pet.enabled, model_configured: pet.model, model_available: pet.model, model_label: pet.model ? "Provider · Gateway / dsh-chat" : undefined,
@@ -155,17 +181,25 @@ const server = createServer(async (request, response) => {
   if (pathname === "/api/v1/projects" && method === "POST") {
     const payload = await body();
     mock.projectPosts.push(payload);
+    await gateWrite("project", "before");
+    const failed = failing("project");
+    if (failed) return json({ok: false, error: "rejected", message: "Could not create the project"}, failed);
     const project = {id: `project_${mock.projects.length + 1}`, name: payload.name, project_type: payload.project_type, description: "", created_at: now(), updated_at: now()};
     mock.projects.push(project);
+    await gateWrite("project", "after");
     return json({project}, 201);
   }
   if (pathname === "/api/v1/projects") return json({projects: [...mock.projects].reverse(), has_more: false});
   if (pathname === "/api/v1/workspaces" && method === "POST") {
     const payload = await body();
     mock.workspacePosts.push(payload);
+    await gateWrite("workspace", "before");
+    const failed = failing("workspace");
+    if (failed) return json({ok: false, error: "rejected", message: "Could not add the workspace"}, failed);
     const workspace = {id: `workspace_${mock.workspaces.length + 1}`, project_id: payload.project_id, name: payload.name || "Main", root_path: payload.root_path,
       transport: "native", locality: payload.locality || "local", health: "ready", capabilities: {codex: {status: "ready", version: "codex-cli 1.2.3"}}, created_at: now(), updated_at: now()};
     mock.workspaces.push(workspace);
+    await gateWrite("workspace", "after");
     return json({workspace}, 201);
   }
   const edit = pathname.match(/^\/api\/v1\/workspaces\/([^/]+)$/);
@@ -196,10 +230,14 @@ const server = createServer(async (request, response) => {
   if (pathname === "/api/v1/tasks" && method === "POST") {
     const payload = await body();
     mock.taskPosts.push(payload);
+    await gateWrite("task", "before");
+    const failed = failing("task");
+    if (failed) return json({ok: false, error: "rejected", message: "Could not create the task"}, failed);
     const task = {id: `task_${mock.tasks.length + 1}`, code: `task-00${mock.tasks.length + 1}`, project_id: payload.project_id, workspace_id: payload.workspace_id,
       title: payload.title, status: "waiting_user", collaboration_mode: "single", max_agents: 1, original_request: payload.request, current_goal: payload.request,
       runtime_config_snapshot_id: "runtime-1", total_tokens: 0, created_at: now(), updated_at: now()};
     mock.tasks.push(task);
+    await gateWrite("task", "after");
     return json({task, started: false}, 201);
   }
   if (pathname === "/api/v1/tasks") {

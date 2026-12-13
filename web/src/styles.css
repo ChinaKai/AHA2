@@ -4308,6 +4308,8 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
 .pet-first-intro-bubble.waiting p { color: var(--color-text-muted); }
 .pet-first-intro-bubble.error p { color: var(--color-danger-ink); }
 .pet-first-where { grid-column: 1 / -1; margin: 0; }
+/* A walk's form whose save is still out when another tab took the guide. */
+.onboarding-taken-note { margin-top: 12px; padding: 9px 11px; border: 1px solid var(--color-accent); border-radius: var(--radius-control); background: var(--color-accent-soft); color: var(--color-accent-ink); font-size: var(--font-size-12); line-height: 1.5; }
 /* onboarding:end */
 
 /* Task workspace viewer */

@@ -1,4 +1,4 @@
-import {api} from "./api.js";
+import {api, setAPIWriteListener, type APIWriteEvent} from "./api.js";
 import {SUPPORTED_BACKENDS} from "./backends.js";
 import {currentLocale, t as translate} from "./i18n.js";
 import {createModelHealthState, forgetModelHealth, runModelHealthCheck} from "./model_health.js";
@@ -138,6 +138,15 @@ const copy: Record<string, Record<string, string>> = {
     "barTaskSeen": "这是你的首个任务。点「返回首装引导」进入最后一步。",
     "barResume": "继续引导",
     "barTaken": "首装引导已在另一个标签页继续，这里由引导打开的表单已关闭，没有提交。",
+    "barTakenPending": "首装引导已在另一个标签页继续。这里刚才的保存已经发出，正在等服务器的结果，那边会等它确认后再继续。",
+    "barTakenSaved": "这里刚才的保存已成功，首装引导在另一个标签页继续。",
+    "barTakenFailed": "这里刚才的保存没有成功，没有创建任何内容；首装引导在另一个标签页继续，可以在那边重试。",
+    "barTakenUnknown": "这里刚才的保存没有收到服务器的结果，不确定是否已保存；请在另一个标签页的引导里重新读取核对。",
+    "spForeignTitle": "另一个标签页正在保存",
+    "spForeign": "另一个标签页的引导刚才发出了保存，还没有结果。有结果后，这里会按实际情况继续，不会再让你重复创建。现在可以暂时收起。",
+    "spForeignUnknownTitle": "另一个标签页的保存结果未知",
+    "spForeignUnknown": "那个标签页已关闭或没有收到服务器的答复，不确定刚才是否已保存。点「重新读取」，按服务器上的实际情况继续。",
+    "spForeignRead": "重新读取",
     "barOffer": "上次的首装引导还没走完，停在「{where}」。点「继续引导」直接回到那一步。",
     "offerPet": "宠物设置",
     "offerProject": "准备项目和工作区",
@@ -360,6 +369,15 @@ const copy: Record<string, Record<string, string>> = {
     "barTaskSeen": "This is your first task. Choose Return to setup for the last step.",
     "barResume": "Resume guide",
     "barTaken": "The setup guide went on in another tab, so the form it opened here was closed without saving.",
+    "barTakenPending": "The setup guide went on in another tab. The save sent from here is waiting for the server's answer; the other tab waits for it before going on.",
+    "barTakenSaved": "The save sent from here went through; the setup guide goes on in another tab.",
+    "barTakenFailed": "The save sent from here failed and nothing was created; the setup guide goes on in another tab, where you can try again.",
+    "barTakenUnknown": "The save sent from here got no answer from the server, so it may or may not have saved; read again in the other tab's guide to check.",
+    "spForeignTitle": "Another tab is saving",
+    "spForeign": "The guide in another tab just sent a save that has no answer yet. Once it has one, the guide goes on from what was actually saved, without asking you to create it again. You can hide the guide for now.",
+    "spForeignUnknownTitle": "Another tab's save has no known result",
+    "spForeignUnknown": "That tab closed or got no answer from the server, so it is not known whether it saved. Choose Read again to go on from what the server has.",
+    "spForeignRead": "Read again",
     "barOffer": "Your setup guide isn't finished; it stopped at “{where}”. Choose Resume guide to go straight back there.",
     "offerPet": "Pet settings",
     "offerProject": "Project and workspace",
@@ -527,6 +545,16 @@ const TAB_KEY = "aha2.onboarding.tab";
 const OWNER_WAIT_MS = 400;
 // The app's dialogs a walk leads through, and the prefix of their steps.
 const DIALOG_PREFIX: Record<string, string> = {"project-dialog": "proj-", "workspace-dialog": "ws-", "task-dialog": "task-"};
+const WALK_DIALOGS: Record<string, string[]> = {project: ["project-dialog", "workspace-dialog"], task: ["task-dialog"]};
+// A save a walk's form sent and has no answer for yet, shared by the tabs:
+// a tab that takes the walk over meanwhile waits for its outcome (written
+// here once known) instead of offering to create the same thing again.
+// Only which tab and which form, never what was typed.
+const SAVE_KEY = "aha2.onboarding.saving";
+type SaveOutcome = "ok" | "failed" | "unknown";
+// How often a tab waiting for another tab's save checks that tab is there.
+const FOREIGN_ASK_MS = 2000;
+interface SaveMark { tab: string; dialog: string; outcome?: SaveOutcome }
 // The pet source the first step chose; the pet settings page starts from it.
 const PET_SOURCE_KEY = "aha2.onboarding.pet-source";
 // The workspace the project walk finished with; the task walk preselects it.
@@ -557,6 +585,23 @@ interface ResumeMark {
   seen: string[];
   step: number;
   tab: string;
+}
+
+function savedSave(): SaveMark | null {
+  try {
+    const value = JSON.parse(readStorage(() => localStorage, SAVE_KEY) || "null");
+    if (!value || typeof value.tab !== "string" || typeof value.dialog !== "string") return null;
+    return {tab: value.tab, dialog: value.dialog, outcome: ["ok", "failed", "unknown"].includes(value.outcome) ? value.outcome : undefined};
+  } catch {
+    return null;
+  }
+}
+
+// The walk dialog a write saves (Create or Save in that form), or "".
+function saveDialog(method: string, path: string): string {
+  const [, kind, id] = path.match(/^\/api\/v1\/(projects|workspaces|tasks)(\/[^/]+)?$/) || [];
+  if (!kind || (method !== (id ? "PUT" : "POST")) || (kind === "tasks" && id)) return "";
+  return `${kind.slice(0, -1)}-dialog`;
 }
 
 function savedResume(): ResumeMark | null {
@@ -695,13 +740,33 @@ export class OnboardingChecklist {
   // The modal dialogs open at the last sync: one that closes may have just
   // saved a project, workspace or task, so the guide reads again.
   private openDialogs = new Set<string>();
-  // The app's project, workspace and task dialogs the walk had on screen
-  // when they opened: when another tab takes the walk over they are ended
-  // here, not left behind as a second filled-in form that can still save.
-  private walkDialogs = new Set<string>();
-  // Such a form was just closed because the walk moved to another tab: the
-  // bar says why, until the guide is taken up here again.
-  private takenNote = false;
+  // The app's project, workspace and task dialogs the walk's own step
+  // opened (the owner clicked the step's New project, Add workspace, Edit
+  // or Create Task), each with the token of that opening: when another tab
+  // takes the walk over they are ended here, not left behind as a second
+  // filled-in form that can still save. A close ends the opening; the
+  // dialog's next ordinary use is the page's own.
+  private walkDialogs = new Map<string, number>();
+  private walkOpenings = 0;
+  // The dialog the step's opener just asked for, until it opens; any other
+  // click forgets it.
+  private opening = "";
+  // What became of a walk's form here after another tab took the walk over,
+  // for the bar: closed unsent, or a save sent before the takeover still on
+  // its way, then saved, failed or of unknown result.
+  private takenNote: "" | "closed" | "pending" | SaveOutcome = "";
+  // Another tab took the walk from this one: nothing here starts a walk by
+  // itself (the first task's tour after a late save) until the guide is
+  // taken up here again.
+  private released = false;
+  // The save a walk's form here sent and its state: sent and waiting, then
+  // its outcome. taken: the walk went to another tab meanwhile.
+  private walkSave: {id: number; dialog: string; tab: string; taken: boolean} | null = null;
+  // A save another tab's walk sent before this tab took the walk over: the
+  // walk here holds until its outcome is known and read back. waiting: the
+  // tab answered it is still on it; gone: no answer (closed); unknown: it
+  // ended without a response; checking: reading again on the owner's word.
+  private foreign: {tab: string; state: "asking" | "waiting" | "gone" | "unknown" | "checking"} | null = null;
   private channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("aha2.onboarding") : null;
   private tab = "";
   // Checking whether this tab's id is still live in another tab: then this is
@@ -745,7 +810,7 @@ export class OnboardingChecklist {
     this.tab = tab.id;
     if (this.channel) this.channel.onmessage = ({data}) => {
       if (data && typeof data === "object") {
-        this.ownerMessage(data as {type?: string; tab?: string; nonce?: string});
+        this.ownerMessage(data as {type?: string; tab?: string; nonce?: string; outcome?: string});
         return;
       }
       if (data === "dismiss") {
@@ -786,20 +851,55 @@ export class OnboardingChecklist {
         else this.navigation.open(({pet: "pet-settings", project: "projects", task: "tasks", tour: "tasks"} as const)[this.flow.flow]);
       }
     });
-    // Another tab took the walk over: one spotlight at a time.
+    // Another tab took the walk over: one spotlight at a time. Or the tab
+    // whose save this walk waits for has an outcome.
     window.addEventListener("storage", event => {
       if (event.key === RESUME_KEY) this.dropTakenWalk();
+      else if (event.key === SAVE_KEY) this.checkForeignSave();
     });
+    setAPIWriteListener(event => this.onWrite(event));
+    // Leaving with a save still out: its answer will never arrive here, so
+    // whoever goes on with the walk learns its result is unknown.
+    window.addEventListener("pagehide", () => {
+      const save = this.walkSave;
+      if (!save) return;
+      if (savedSave()?.tab === save.tab) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: save.tab, dialog: save.dialog, outcome: "unknown"}));
+      this.channel?.postMessage({type: "saved", tab: save.tab, outcome: "unknown"});
+    });
+    // The walk's step opens a form only through its own target: a click on
+    // it arms that dialog; any other click (the walk away, nothing masked)
+    // is the page's ordinary use.
+    document.addEventListener("click", event => {
+      const target = event.target as Element | null;
+      this.opening = "";
+      if (!target?.closest || !this.walkActive() || !this.spot?.hits(target)) return;
+      const opener = target.closest<HTMLElement>("[data-dialog],[data-edit-workspace]");
+      const id = !opener ? "" : opener.dataset.dialog ? `${opener.dataset.dialog}-dialog` : "workspace-dialog";
+      if (WALK_DIALOGS[this.flow!.flow]?.includes(id)) this.opening = id;
+    }, true);
     // And before a walk's submit goes out, check that this tab still holds
     // the walk; a takeover whose storage event has not arrived yet stops it
     // (and ends the form, so a second click or Enter has nothing to send).
     // Also a form the walk opened that is still up after the walk was hidden.
     document.addEventListener("submit", event => {
       const form = event.target as Element | null;
-      const walked = [...this.walkDialogs].some(id => form?.closest?.(`dialog#${CSS.escape(id)}`));
-      if ((!walked && !this.walkActive()) || !this.dropTakenWalk()) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      const walked = [...this.walkDialogs.keys()].some(id => form?.closest?.(`dialog#${CSS.escape(id)}`));
+      if (!walked && !this.walkActive()) return;
+      if (this.dropTakenWalk()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      } else if (walked && this.foreign) {
+        // Another tab's save is still out (the walk hidden here, its form
+        // up): nothing goes out twice. The walk comes back and says so.
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (this.flow?.paused) {
+          this.flow.paused = false;
+          this.saveFlow();
+          this.navigation.returnChanged();
+        }
+        this.scheduleSync();
+      }
     }, true);
     if (tab.existed && !tab.reload && this.channel) this.checkTab();
     if (this.flow) this.watch();
@@ -814,12 +914,27 @@ export class OnboardingChecklist {
     const mark = savedResume();
     if (!mark || mark.tab === this.tab) return false;
     this.flow = null;
+    this.released = true;
     writeStorage(() => sessionStorage, FLOW_KEY, "");
-    for (const id of this.walkDialogs) {
+    for (const id of this.walkDialogs.keys()) {
       const dialog = document.getElementById(id);
-      if (dialog instanceof HTMLDialogElement && dialog.open) {
+      if (!(dialog instanceof HTMLDialogElement) || !dialog.open) continue;
+      if (this.walkSave?.dialog === id) {
+        // Its save is already out: the form stays busy until the answer,
+        // which then decides what the bar says (onWrite). The other tab's
+        // walk waits for it meanwhile.
+        this.walkSave.taken = true;
+        this.takenNote = "pending";
+        // Said in the form itself: the page behind it waits to re-render.
+        const note = document.createElement("p");
+        note.className = "onboarding-taken-note";
+        note.dataset.onboardingTaken = "";
+        note.setAttribute("role", "status");
+        note.textContent = t("barTakenPending");
+        dialog.querySelector("form .dialog-actions")?.before(note);
+      } else {
         dialog.close();
-        this.takenNote = true;
+        this.takenNote = "closed";
       }
     }
     this.unwatch();
@@ -831,7 +946,8 @@ export class OnboardingChecklist {
   // or using a dialog that opened by itself): a borrowed id becomes this
   // tab's own first.
   private claimTab(): void {
-    this.takenNote = false;
+    this.takenNote = "";
+    this.released = false;
     if (!this.borrowed) return;
     this.borrowed = false;
     this.tabNonce = "";
@@ -849,6 +965,123 @@ export class OnboardingChecklist {
     this.asked = this.manual = true;
     this.elsewhere = false;
     if (auto) this.saveResume();
+  }
+
+  // A write goes out or settles. A save of a form the walk's step opened
+  // here is followed until its answer: in flight it is shared (SAVE_KEY) so
+  // a tab taking the walk over waits for it; the answer then says what
+  // happened. A late answer never takes the walk back.
+  private onWrite(event: APIWriteEvent): void {
+    if (event.phase === "sent") {
+      const dialog = saveDialog(event.method, event.path);
+      const form = dialog && this.walkDialogs.has(dialog) ? query<HTMLFormElement>(`#${dialog} form[data-submitting="true"]`) : null;
+      if (!form || !this.flow || this.flow.offer) return;
+      this.walkSave = {id: event.id, dialog, tab: this.tab, taken: false};
+      writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({tab: this.tab, dialog}));
+      return;
+    }
+    const save = this.walkSave;
+    if (!save || save.id !== event.id) return;
+    // Taken over without this tab hearing of it yet: let go now, keeping
+    // the busy form for its answer like a takeover heard in time.
+    if (!save.taken) this.dropTakenWalk();
+    this.walkSave = null;
+    // An answer is the outcome; no answer at all leaves it open (the server
+    // may or may not have saved).
+    const outcome: SaveOutcome = event.status >= 200 && event.status < 300 ? "ok" : event.status >= 400 ? "failed" : "unknown";
+    const mark = savedSave();
+    if (!save.taken) {
+      if (mark?.tab === save.tab) writeStorage(() => localStorage, SAVE_KEY, "");
+      // No answer: hold the walk until a fresh read says what is there,
+      // rather than inviting a second Create on a form that may have saved.
+      if (outcome === "unknown" && this.flow) this.confirmSave(save.dialog);
+      return;
+    }
+    // The walk went on in another tab, which waits for this outcome.
+    if (mark?.tab === save.tab) writeStorage(() => localStorage, SAVE_KEY, JSON.stringify({...mark, outcome}));
+    this.channel?.postMessage({type: "saved", tab: save.tab, outcome});
+    document.querySelectorAll("[data-onboarding-taken]").forEach(note => note.remove());
+    // A form that did not save is not left to be sent again from here.
+    if (outcome !== "ok") document.querySelector<HTMLDialogElement>(`#${save.dialog}[open]`)?.close();
+    this.takenNote = outcome;
+    this.navigation.returnChanged();
+  }
+
+  // The walk taken up here meets a save another tab sent and has no answer
+  // for (or the outcome it wrote): hold until it is known and read back.
+  private checkForeignSave(): void {
+    const mark = savedSave();
+    if (!mark || mark.tab === this.tab || mark.tab === this.walkSave?.tab || !this.flow || this.flow.offer) {
+      if (this.foreign && this.foreign.state !== "checking" && (!mark || mark.tab !== this.foreign.tab)) {
+        // Cleared without an outcome reaching here: read what is there.
+        this.foreign = null;
+        if (this.flow) this.confirmSave("foreign");
+      }
+      return;
+    }
+    if (mark.outcome) {
+      this.settleForeign(mark.tab, mark.outcome);
+      return;
+    }
+    if (this.foreign?.tab === mark.tab) return;
+    this.foreign = {tab: mark.tab, state: "asking"};
+    this.askForeign();
+  }
+
+  // Asks whether the tab that sent the save is still waiting for it, and
+  // again every few seconds while it says so: a tab that went away without
+  // a word (closed, crashed) then counts as gone, and its save as unknown.
+  // This only tells whether the tab is still there, never what was saved.
+  private askForeign(): void {
+    const foreign = this.foreign;
+    if (!foreign) return;
+    foreign.state = "asking";
+    this.channel?.postMessage({type: "save?", tab: foreign.tab});
+    window.setTimeout(() => {
+      if (this.foreign !== foreign || foreign.state !== "asking") return;
+      foreign.state = "gone";
+      this.scheduleSync();
+    }, OWNER_WAIT_MS);
+    this.scheduleSync();
+  }
+
+  private settleForeign(tab: string, outcome: SaveOutcome): void {
+    if (this.foreign && this.foreign.tab !== tab) return;
+    if (outcome === "unknown") {
+      this.foreign = {tab, state: "unknown"};
+      this.scheduleSync();
+      return;
+    }
+    // Saved or refused for sure: a fresh read says where the walk stands.
+    this.foreign = null;
+    this.forgetSave(tab);
+    if (this.flow) this.confirmSave("foreign");
+  }
+
+  private forgetSave(tab: string): void {
+    if (savedSave()?.tab === tab) writeStorage(() => localStorage, SAVE_KEY, "");
+  }
+
+  // "Read again" on a save whose result is unknown: read what the server
+  // has, and ask once more whether its tab still waits. With no tab on it
+  // any more, the walk follows what is there.
+  private recheckForeign(): void {
+    const foreign = this.foreign;
+    if (!foreign) return;
+    foreign.state = "checking";
+    this.channel?.postMessage({type: "save?", tab: foreign.tab});
+    const wait = new Promise(resolve => window.setTimeout(resolve, OWNER_WAIT_MS));
+    void Promise.all([this.refresh(false, true).catch(() => undefined), wait]).then(() => {
+      if (this.foreign !== foreign || foreign.state !== "checking") return;
+      if (this.loadFailed) {
+        foreign.state = "unknown";
+      } else {
+        this.foreign = null;
+        this.forgetSave(foreign.tab);
+      }
+      this.scheduleSync();
+    });
+    this.scheduleSync();
   }
 
   // Asks whether a live tab has this tab's id (a reload in place never
@@ -951,8 +1184,20 @@ export class OnboardingChecklist {
     window.setTimeout(take, OWNER_WAIT_MS);
   }
 
-  private ownerMessage(data: {type?: string; tab?: string; nonce?: string}): void {
-    if (data.type === "tab?") {
+  private ownerMessage(data: {type?: string; tab?: string; nonce?: string; outcome?: string}): void {
+    if (data.type === "save?") {
+      if (this.walkSave && this.walkSave.tab === data.tab) this.channel?.postMessage({type: "save!", tab: data.tab});
+    } else if (data.type === "save!") {
+      const foreign = this.foreign;
+      if (foreign && foreign.tab === data.tab && (foreign.state === "asking" || foreign.state === "gone" || foreign.state === "checking")) {
+        foreign.state = "waiting";
+        window.setTimeout(() => { if (this.foreign === foreign && foreign.state === "waiting") this.askForeign(); }, FOREIGN_ASK_MS);
+        this.scheduleSync();
+      }
+    } else if (data.type === "saved") {
+      const outcome = data.outcome as SaveOutcome;
+      if (data.tab && this.foreign?.tab === data.tab && ["ok", "failed", "unknown"].includes(outcome)) this.settleForeign(data.tab, outcome);
+    } else if (data.type === "tab?") {
       // A tab opened as a copy of this one asks: this one is live.
       if (data.tab === this.tab && data.nonce !== this.tabNonce) this.channel?.postMessage({type: "tab!", tab: data.tab, nonce: data.nonce});
     } else if (data.type === "tab!") {
@@ -1088,7 +1333,8 @@ export class OnboardingChecklist {
     this.dialog?.remove();
     this.dialog = null;
     this.clearResume();
-    this.offerPending = this.offered = this.elsewhere = this.asked = this.takenNote = false;
+    this.offerPending = this.offered = this.elsewhere = this.asked = this.released = false;
+    this.takenNote = "";
     this.loadFailed = this.manual = this.suppressed = this.dismissed = this.confirming = false;
     this.proxyOpen = null;
     this.network = "idle";
@@ -1327,6 +1573,7 @@ export class OnboardingChecklist {
     this.syncFrame = 0;
     this.openDialogs.clear();
     this.walkDialogs.clear();
+    this.opening = "";
   }
 
   private scheduleSync(): void {
@@ -1350,6 +1597,7 @@ export class OnboardingChecklist {
     const flow = this.flow;
     if (!flow) return;
     this.trackDialogs();
+    if (!this.foreign && this.walkActive()) this.checkForeignSave();
     if (this.detecting && !query<HTMLButtonElement>(`[data-detect="${CSS.escape(this.detecting)}"]`)?.disabled) {
       // Finished (the page re-rendered it enabled, or left it): read again,
       // holding the step meanwhile like a closed save dialog.
@@ -1382,13 +1630,12 @@ export class OnboardingChecklist {
     for (const id of this.openDialogs) {
       if (!open.has(id)) {
         closed ||= id;
-        this.walkDialogs.delete(id);
         const prefix = DIALOG_PREFIX[id];
         if (prefix && this.flow) this.flow.seen = this.flow.seen.filter(key => !key.startsWith(prefix) || key === "task-new");
       }
     }
     for (const id of open) {
-      if (!this.openDialogs.has(id) && id in DIALOG_PREFIX && this.walkActive()) this.walkDialogs.add(id);
+      if (!this.openDialogs.has(id) && id === this.opening) this.recordWalkDialog(id);
       // Only the walk under way preselects: once hidden (or not yet taken
       // up in a new tab) the form keeps its own default and the owner's pick.
       if (!this.openDialogs.has(id) && id === "task-dialog" && this.flow?.flow === "task" && this.walkActive()) this.preselectWorkspace();
@@ -1396,7 +1643,7 @@ export class OnboardingChecklist {
     this.openDialogs = open;
     if (closed) {
       this.saveFlow();
-      const walked = this.walkActive() && ({project: ["project-dialog", "workspace-dialog"], task: ["task-dialog"]} as Record<string, string[]>)[this.flow!.flow]?.includes(closed);
+      const walked = this.walkActive() && WALK_DIALOGS[this.flow!.flow]?.includes(closed);
       if (!walked) {
         void this.refresh();
         return;
@@ -1405,6 +1652,18 @@ export class OnboardingChecklist {
       // it saved; an older read still under way could predate the save.
       this.confirmSave(closed);
     }
+  }
+
+  // This opening of the dialog belongs to the walk until the dialog closes.
+  private recordWalkDialog(id: string): void {
+    const dialog = document.getElementById(id);
+    if (!dialog) return;
+    this.opening = "";
+    const token = ++this.walkOpenings;
+    this.walkDialogs.set(id, token);
+    dialog.addEventListener("close", () => {
+      if (this.walkDialogs.get(id) === token) this.walkDialogs.delete(id);
+    }, {once: true});
   }
 
   // Holds the walk on "Checking what you saved" until a read made now
@@ -1454,6 +1713,9 @@ export class OnboardingChecklist {
         break;
       case "return":
         this.open(true);
+        return;
+      case "foreign-read":
+        if (this.foreign?.state !== "checking") this.recheckForeign();
         return;
       case "recheck-save":
         // Only the read again: nothing is saved a second time.
@@ -1530,6 +1792,16 @@ export class OnboardingChecklist {
       return {key: "saving", index: 1, total: 1, title: t("spSavingTitle"), body: t("spSaving"), missing: t("spSaving"), targets: () => [], block: true};
     }
     if (this.flowDone(flow.flow)) return null;
+    const foreign = this.foreign;
+    if (foreign) {
+      // Another tab's save is out: nothing to create meanwhile. Unknown,
+      // only reading again (and hiding the walk for now) is offered.
+      const open = foreign.state === "asking" || foreign.state === "waiting";
+      const checking = foreign.state === "checking";
+      return {key: `foreign:${open ? "waiting" : foreign.state}`, index: 1, total: 1, block: true, targets: () => [],
+        title: t(open ? "spForeignTitle" : "spForeignUnknownTitle"), body: t(open ? "spForeign" : checking ? "spSaving" : "spForeignUnknown"), missing: t("spForeign"),
+        actions: open || checking ? [] : [{id: "foreign-read", label: t("spForeignRead"), primary: true}]};
+    }
     switch (flow.flow) {
       case "pet": return this.barPage === "pet-settings" ? this.petStep(flow) : null;
       case "project": return this.barPage === "projects" ? this.projectStep(flow) : null;
@@ -1677,7 +1949,7 @@ export class OnboardingChecklist {
       void this.refresh();
     }
     // The first Task opened by this tab's guide gets its tour.
-    if (this.barPage === "task-first" && this.parked && !this.dismissed && (!this.flow || this.flow.flow === "task")
+    if (this.barPage === "task-first" && this.parked && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
       && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     this.barMarkup = this.barHTML();
     if (this.barMarkup) this.ensureStyles();
@@ -1695,7 +1967,7 @@ export class OnboardingChecklist {
     const page = this.pageFor(this.barView, this.barTaskID);
     if (page !== this.barPage) {
       this.barPage = page;
-      if (page === "task-first" && this.parked && !this.dismissed && (!this.flow || this.flow.flow === "task")
+      if (page === "task-first" && this.parked && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
         && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     }
     if (this.barHTML() !== this.barMarkup) this.navigation.returnChanged();
@@ -1717,7 +1989,7 @@ export class OnboardingChecklist {
     const place = this.flowPlace();
     if (this.takenNote && !this.flow) {
       kind = "taken";
-      hint = t("barTaken");
+      hint = t({closed: "barTaken", pending: "barTakenPending", ok: "barTakenSaved", failed: "barTakenFailed", unknown: "barTakenUnknown"}[this.takenNote]);
     } else if (this.flow && place) {
       const [flow, where] = place.split(":") as [Flow, string];
       kind = `${flow}-${where}`;
@@ -1910,6 +2182,10 @@ export class OnboardingChecklist {
     this.step = step;
     this.feedback = this.notice = "";
     this.confirming = false;
+    // The step the owner is on now is the one to come back to; a tab that
+    // lost the guide to another does not write over that tab's.
+    const mark = savedResume();
+    if (!mark || mark.tab === this.tab) this.saveResume();
     this.render();
     this.dialog?.querySelector<HTMLElement>(".onboarding-body h3")?.focus();
   }

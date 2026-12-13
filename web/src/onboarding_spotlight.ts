@@ -112,6 +112,11 @@ export class Spotlight {
     return Boolean(this.step);
   }
 
+  /** Whether an element is inside the step's own targets (a hole). */
+  hits(element: Element): boolean {
+    return this.targets().some(target => target.contains(element));
+  }
+
   /** The step on screen, or "" when hidden. */
   get key(): string {
     return this.step?.key || "";
