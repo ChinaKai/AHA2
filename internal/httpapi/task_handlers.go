@@ -459,7 +459,17 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "task": item, "started": false, "clone_warnings": cloneWarnings})
 		return
 	}
-	turn, startErr := s.app.SubmitMessage(request.Context(), item.ID, item.OriginalRequest)
+	var turn domain.Turn
+	var startErr error
+	if op != nil {
+		// The guide's first message belongs to the operation: a retry finds
+		// it and resumes it rather than sending it again.
+		var start app.FirstMessageStart
+		start, startErr = s.app.StartTaskFirstMessage(request.Context(), item.ID, item.OriginalRequest)
+		turn = start.Turn
+	} else {
+		turn, startErr = s.app.SubmitMessage(request.Context(), item.ID, item.OriginalRequest)
+	}
 	if startErr != nil {
 		writeJSON(writer, http.StatusCreated, map[string]any{
 			"ok": true, "task": item, "start_error": startErr.Error(), "clone_warnings": cloneWarnings,
@@ -470,9 +480,11 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 }
 
 // replayOnboardingTask answers a retry of the guide's first Task with the
-// Task the operation made. The caller holds the operation, so when the first
-// attempt's start never happened (its Turn count is still zero) this starts
-// it exactly once.
+// Task the operation made. An immediate Task's first message is part of the
+// operation: the replay sends it only when no attempt has (looked up by its
+// key in the database, not by counting Turns or by this process's lock), and
+// when an earlier attempt queued it without starting a Turn, resumes that
+// message.
 func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.Request, taskID, startMode string) bool {
 	item, err := s.store.Task(request.Context(), taskID)
 	if onboardingObjectGone(err) {
@@ -483,20 +495,14 @@ func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.
 		return true
 	}
 	body := map[string]any{"ok": true, "task": item, "replayed": true, "started": false, "clone_warnings": []string{}}
-	turns, countErr := s.store.TaskTurnCount(request.Context(), taskID)
-	switch {
-	case countErr != nil:
-		writeOnboardingUnsettled(writer, "task", taskID)
-		return true
-	case startMode == "manual":
-	case turns > 0:
-		body["started"] = true
-	default:
-		turn, startErr := s.app.SubmitMessage(request.Context(), item.ID, item.OriginalRequest)
+	if startMode != "manual" {
+		start, startErr := s.app.StartTaskFirstMessage(request.Context(), item.ID, item.OriginalRequest)
+		if start.Turn.ID != "" {
+			body["turn"] = start.Turn
+		}
+		body["started"] = start.Started
 		if startErr != nil {
 			body["start_error"] = startErr.Error()
-		} else {
-			body["turn"], body["started"] = turn, true
 		}
 	}
 	writeJSON(writer, http.StatusOK, body)

@@ -8496,7 +8496,7 @@ function bindCommon(): void {
       ssh_port: Number(payload.ssh_port || 22),
     };
     delete body.ws_edit_id;
-    let result;
+    let result, notice;
     if (editId) {
       result = await api.updateWorkspace(editId, {
         ...body,
@@ -8505,11 +8505,14 @@ function bindCommon(): void {
     } else {
       delete body.clear_ssh_password;
       result = await api.createWorkspace(body);
+      // Only a replayed guide create that sent an SSH password has a notice:
+      // the workspace exists, the password sent now was not saved.
+      notice = result.notice;
     }
     state.workspaces = editId
       ? state.workspaces.map(item => item.id === result.workspace.id ? result.workspace : item)
       : [result.workspace, ...state.workspaces.filter(item => item.id !== result.workspace.id)];
-    setMessage("notice", editId ? "Workspace 已更新" : "Workspace 已创建");
+    setMessage("notice", notice || (editId ? "Workspace 已更新" : "Workspace 已创建"));
   }, "保存中", false);
   document.querySelectorAll<HTMLButtonElement>("#save-provider, #save-provider-and-add").forEach(button => {
     button.addEventListener("click", () => saveProviderFromDialog(button));

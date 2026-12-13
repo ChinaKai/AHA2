@@ -28,6 +28,10 @@ var onboardingOperationPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
 
 const onboardingCreateWait = 10 * time.Second
 
+// onboardingPasswordNotSaved answers a replayed workspace create that sent an
+// SSH password: the workspace exists, this request's password was not stored.
+const onboardingPasswordNotSaved = "已创建工作区，本次输入的密码未保存，如需更改请在工作区编辑"
+
 type onboardingCreateLocks struct {
 	mu   sync.Mutex
 	held map[string]chan struct{}
@@ -119,7 +123,7 @@ func (s *Server) beginOnboardingCreate(writer http.ResponseWriter, request *http
 	locks.at("arrived", claim)
 	unlock, ok := locks.lock(request.Context(), session.OwnerID+"\x00"+operationID)
 	if !ok {
-		writeErrorDetail(writer, http.StatusConflict, "onboarding_operation_in_progress", "上一次保存仍在处理，结果还不确定，请稍后重新读取")
+		writeOnboardingInProgress(writer)
 		return nil, true
 	}
 	op := &onboardingCreate{server: s, unlock: unlock, claim: claim}
@@ -136,19 +140,35 @@ func (s *Server) beginOnboardingCreate(writer http.ResponseWriter, request *http
 				op.done()
 				return nil, true
 			}
-			if _, err := s.store.ReopenOnboardingCreate(request.Context(), op.claim, existing.ObjectID); err != nil {
-				op.done()
-				writeError(writer, http.StatusInternalServerError, "onboarding_operation_failed")
+			if !s.reopenOnboardingCreate(writer, request, op, existing.ObjectID) {
 				return nil, true
 			}
 		case existing.ObjectID != "":
-			op.done()
-			writeJSON(writer, http.StatusConflict, map[string]any{
-				"ok": false, "error": "onboarding_operation_conflict",
-				"message": "这次引导创建已经保存过，新填写的内容没有保存",
-				"kind":    existing.Kind, "object_id": existing.ObjectID,
-			})
-			return nil, true
+			// Other content. While the operation's object exists the change is
+			// refused; when it is gone (deleted since), the operation creates
+			// again with the new content. Only a lookup that found no such
+			// object counts as gone: a failed read leaves the result unknown.
+			gone, err := false, error(nil)
+			if existing.Kind == kind {
+				gone, err = s.onboardingObjectMissing(request.Context(), existing.Kind, existing.ObjectID)
+			}
+			if err != nil {
+				op.done()
+				writeOnboardingUnsettled(writer, kind, "")
+				return nil, true
+			}
+			if !gone {
+				op.done()
+				writeJSON(writer, http.StatusConflict, map[string]any{
+					"ok": false, "error": "onboarding_operation_conflict",
+					"message": "这次引导创建已经保存过，新填写的内容没有保存",
+					"kind":    existing.Kind, "object_id": existing.ObjectID,
+				})
+				return nil, true
+			}
+			if !s.reopenOnboardingCreate(writer, request, op, existing.ObjectID) {
+				return nil, true
+			}
 		default:
 			// An earlier attempt made nothing; this one replaces it.
 			if _, err := s.store.RetargetOnboardingCreate(request.Context(), op.claim); err != nil {
@@ -160,6 +180,28 @@ func (s *Server) beginOnboardingCreate(writer http.ResponseWriter, request *http
 	}
 	locks.at("reserved", claim)
 	return op, false
+}
+
+// reopenOnboardingCreate frees the operation of its deleted object for this
+// attempt. Another process on the same database may have reopened or rebound
+// it first: then the outcome is that attempt's, still in progress.
+func (s *Server) reopenOnboardingCreate(writer http.ResponseWriter, request *http.Request, op *onboardingCreate, goneObjectID string) bool {
+	reopened, err := s.store.ReopenOnboardingCreate(request.Context(), op.claim, goneObjectID)
+	if err != nil {
+		op.done()
+		writeError(writer, http.StatusInternalServerError, "onboarding_operation_failed")
+		return false
+	}
+	if !reopened {
+		op.done()
+		writeOnboardingInProgress(writer)
+		return false
+	}
+	return true
+}
+
+func writeOnboardingInProgress(writer http.ResponseWriter) {
+	writeErrorDetail(writer, http.StatusConflict, "onboarding_operation_in_progress", "上一次保存仍在处理，结果还不确定，请稍后重新读取")
 }
 
 // context makes the store bind the created object to the operation.
@@ -189,6 +231,27 @@ func (op *onboardingCreate) failed(ctx context.Context) (objectID string, landed
 		return "", false, false
 	}
 	return "", false, true
+}
+
+// onboardingObjectMissing looks the operation's object up by its kind and
+// reports whether it no longer exists. Only "no such row" is missing; any
+// other read error is returned, never taken for missing.
+func (s *Server) onboardingObjectMissing(ctx context.Context, kind, objectID string) (bool, error) {
+	var err error
+	switch kind {
+	case "project":
+		_, err = s.store.Project(ctx, objectID)
+	case "workspace":
+		_, err = s.store.Workspace(ctx, objectID)
+	case "task":
+		_, err = s.store.Task(ctx, objectID)
+	default:
+		return false, errors.New("unknown onboarding object kind")
+	}
+	if onboardingObjectGone(err) {
+		return true, nil
+	}
+	return false, err
 }
 
 // onboardingObjectGone reports a lookup that found no such object.

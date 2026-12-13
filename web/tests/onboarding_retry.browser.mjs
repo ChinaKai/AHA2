@@ -436,7 +436,59 @@ try {
     await ctx.close();
   }
 
-  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed)");
+  // 9. An SSH workspace with a password: the server saved it and a proxy
+  // answered 502; the form sent again replays the same operation. The
+  // server stores no password on a replay and says so; the page shows that
+  // instead of "created" (seventh review).
+  {
+    const label = "SSH workspace 502, sent again";
+    reset();
+    wokenPet();
+    mock.projects.push({id: "project_a", name: "Alpha", project_type: "folder", created_at: now(), updated_at: now()});
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+    await page.locator('.project-row[data-project="project_a"]').click();
+    await waitStep(page, "Add a workspace", `${label}: add`);
+    await page.locator('[data-dialog="workspace"]').first().click();
+    await waitStep(page, "Choose where it runs", `${label}: where`);
+    await page.evaluate(() => {
+      const form = document.querySelector("#workspace-form");
+      const set = (name, value) => {
+        const field = form.querySelector(`[name="${name}"]`);
+        field.value = value;
+        field.dispatchEvent(new Event("change", {bubbles: true}));
+      };
+      set("locality", "remote");
+      set("transport", "ssh");
+      set("ssh_host", "build.invalid");
+      set("ssh_user", "owner");
+      set("ssh_auth", "password");
+      set("ssh_password", "mock-pass");
+    });
+    await next(page);
+    await waitStep(page, "Enter the folder", `${label}: path`);
+    await page.locator("#ws-root-path").fill("/home/owner/repo");
+    await next(page);
+    await waitStep(page, "Save the workspace", `${label}: save`);
+    mock.maskWrites = {workspace: 502};
+    await page.locator("#workspace-dialog .dialog-actions .primary").click();
+    await page.locator("#workspace-dialog[open] [data-onboarding-retry]").waitFor({timeout: 4000});
+    assert.equal(mock.workspaces.length, 1);
+    mock.maskWrites = {};
+    await page.locator("#workspace-dialog .dialog-actions .primary").click();
+    await page.locator("#workspace-dialog[open]").waitFor({state: "detached", timeout: 3000});
+    await page.locator(".banner.success", {hasText: "本次输入的密码未保存"}).waitFor({timeout: 3000});
+    assert.doesNotMatch(await page.locator("body").innerText(), /Workspace 已创建/, `${label}: said the workspace was simply created`);
+    assert.equal(mock.workspacePosts.length, 2);
+    assert.ok(ops(mock.workspacePosts)[0] && ops(mock.workspacePosts)[0] === ops(mock.workspacePosts)[1], `${label}: operation not reused`);
+    assert.deepEqual(mock.workspacePosts.map(post => [post.transport, Boolean(post.ssh_password)]), [["ssh", true], ["ssh", true]]);
+    assert.equal(mock.workspaces.length, 1);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved)");
 } finally {
   await browser.close();
   await server.close();

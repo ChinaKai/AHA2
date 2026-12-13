@@ -23,6 +23,8 @@ import (
 type onboardingCreateFixture struct {
 	t         *testing.T
 	database  *store.Store
+	dbPath    string
+	secrets   *secrets.FileStore
 	app       *app.Service
 	server    *Server
 	url       string
@@ -45,7 +47,8 @@ func newOnboardingCreateFixture(t *testing.T) *onboardingCreateFixture {
 	gitHelper(t, root, "init", "-b", "main")
 	gitHelper(t, root, "commit", "--allow-empty", "-m", "base")
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	dbPath := filepath.Join(t.TempDir(), "aha2.db")
+	database, err := store.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +58,7 @@ func newOnboardingCreateFixture(t *testing.T) *onboardingCreateFixture {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	fixture := &onboardingCreateFixture{t: t, database: database}
+	fixture := &onboardingCreateFixture{t: t, database: database, dbPath: dbPath, secrets: secretStore}
 	fixture.project = domain.Project{ID: "project-guide-existing", Name: "Existing", ProjectType: "git", CreatedAt: now, UpdatedAt: now}
 	fixture.workspace = domain.Workspace{ID: "workspace-guide-existing", ProjectID: fixture.project.ID, Name: "local", Locality: "local", Transport: "native", RootPath: root, Health: "ready", CreatedAt: now, UpdatedAt: now}
 	envGroup := domain.EnvGroup{ID: "env-guide", Name: "stub", ProviderID: "stub", Backend: "stub", Revision: 1, Environment: map[string]string{}, SecretRefs: map[string]string{}, CreatedAt: now, UpdatedAt: now}

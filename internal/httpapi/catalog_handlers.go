@@ -350,8 +350,8 @@ func (s *Server) createWorkspace(writer http.ResponseWriter, request *http.Reque
 			return
 		}
 	}
-	// The password itself stays out of the fingerprint; whether one was sent
-	// is part of it.
+	// The password itself (and anything derived from it) stays out of the
+	// fingerprint; whether one was sent is part of it.
 	op, answered := s.beginOnboardingCreate(writer, request, strings.TrimSpace(payload.OnboardingOperationID), "workspace", item.ProjectID,
 		onboardingFingerprint("workspace", item.ProjectID, item.Name, item.Locality, item.Transport, item.RootPath, item.SSHHost, item.SSHUser,
 			item.SSHPort, item.SSHAuth, payload.SSHPassword != "", item.Distro, item.AgentAPIMode, item.AgentAPIURL),
@@ -364,7 +364,15 @@ func (s *Server) createWorkspace(writer http.ResponseWriter, request *http.Reque
 				writeOnboardingUnsettled(writer, "workspace", objectID)
 				return true
 			}
-			writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "workspace": existing, "replayed": true})
+			body := map[string]any{"ok": true, "workspace": existing, "replayed": true}
+			if payload.SSHPassword != "" {
+				// A replay never writes the credential, and with no copy of
+				// the saved password kept to compare, a password sent again
+				// is not known to be the one saved: say it was not saved.
+				body["ssh_password_saved"] = false
+				body["notice"] = onboardingPasswordNotSaved
+			}
+			writeJSON(writer, http.StatusOK, body)
 			return true
 		})
 	if answered {

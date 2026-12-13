@@ -95,7 +95,11 @@ async function guideCreate(kind, payload, json, create) {
   try {
     const current = operations.get(op);
     if (current.object) {
-      if (current.kind === kind && current.fingerprint === fingerprint) return json({ok: true, [kind]: current.object, replayed: true});
+      if (current.kind === kind && current.fingerprint === fingerprint) {
+        // As the server: a replay stores no password and says so.
+        const unsaved = kind === "workspace" && password ? {ssh_password_saved: false, notice: "已创建工作区，本次输入的密码未保存，如需更改请在工作区编辑"} : {};
+        return json({ok: true, [kind]: current.object, replayed: true, ...unsaved});
+      }
       return json({ok: false, error: "onboarding_operation_conflict", message: "This guide save was already made with other content", object_id: current.object.id}, 409);
     }
     const response = await create(object => Object.assign(operations.get(op), {kind, fingerprint, object}));

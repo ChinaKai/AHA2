@@ -618,7 +618,9 @@ class APIClient {
     return this.request(`/api/v1/workspaces${query}`);
   }
 
-  createWorkspace(payload: Record<string, unknown>): Promise<{workspace: Workspace}> {
+  // notice: a replayed guide create that sent an SSH password says the
+  // password was not saved (ssh_password_saved false).
+  createWorkspace(payload: Record<string, unknown>): Promise<{workspace: Workspace; notice?: string; ssh_password_saved?: boolean}> {
     return this.request("/api/v1/workspaces", {method: "POST", body: JSON.stringify(payload)});
   }
 
