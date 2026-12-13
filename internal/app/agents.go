@@ -1321,6 +1321,11 @@ func inboxChannelConversation(channelContext map[string]any) string {
 	if threadID := text("thread_id"); threadID != "" {
 		name += " · topic " + threadID
 	}
+	// Two groups of one instance can share a name; the live label carries
+	// the same ID.
+	if conversationID := text("conversation_id"); conversationID != "" {
+		name += " (conversation_id=" + conversationID + ")"
+	}
 	return name
 }
 

@@ -63,6 +63,32 @@ func (target ChannelRouteTarget) Label() string {
 	return strings.TrimSpace(target.InstanceName) + " · " + name
 }
 
+// ChannelRouteTargetLabels labels a Task's bound conversations for a
+// channel-side card, keyed by conversation ID. Conversations that share an
+// instance and a name get the tag the Web channel panel shows (# and the last
+// six characters of the conversation ID), so the Owner can tell them apart;
+// other labels are unchanged.
+func ChannelRouteTargetLabels(targets []ChannelRouteTarget) map[string]string {
+	conversations := map[string]map[string]bool{}
+	for _, target := range targets {
+		label := target.Label()
+		if conversations[label] == nil {
+			conversations[label] = map[string]bool{}
+		}
+		conversations[label][target.ConversationID] = true
+	}
+	labels := make(map[string]string, len(targets))
+	for _, target := range targets {
+		label := target.Label()
+		if len(conversations[label]) > 1 {
+			id := []rune(target.ConversationID)
+			label += " #" + string(id[max(0, len(id)-6):])
+		}
+		labels[target.ConversationID] = label
+	}
+	return labels
+}
+
 // ChannelRouteError is a typed binding or targeting refusal. HTTP maps it to
 // 409 (binding) or 400 (targeting) and passes Code, Message and Targets through.
 type ChannelRouteError struct {

@@ -107,7 +107,7 @@ func TestContinueFinishedMultiGroupTaskContinuesOnlySourceGroup(t *testing.T) {
 				// records who holds the chat now: "" for a free chat.
 				effect, releases, shared, occupant, err := service.takeoverEffect(ctx, finished.ID, "private-chat")
 				if err != nil || occupant != "" || len(releases) != 0 || len(shared) != 2 || !slices.Contains(shared, routes["a"].ID) || !slices.Contains(shared, routes["b"].ID) ||
-					!strings.Contains(effect, "还绑定了 2 个群聊") || strings.Contains(effect, "解除") {
+					!strings.Contains(effect, "还绑定了 2 个群聊（Multi continuation · 未命名群聊 #roup-a、Multi continuation · 未命名群聊 #roup-b）") || strings.Contains(effect, "解除") {
 					t.Fatalf("takeover effect=%q releases=%v shared=%v occupant=%q err=%v", effect, releases, shared, occupant, err)
 				}
 				if _, releases, shared, occupant, err := service.takeoverEffect(ctx, finished.ID, groups["a"].ID); err != nil || occupant != routes["a"].ID ||

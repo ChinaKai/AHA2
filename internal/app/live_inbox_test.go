@@ -211,4 +211,20 @@ func TestLiveInboxInjectionTextNamesEachConversation(t *testing.T) {
 	if items[0].ChannelConversation != "飞书 B · 研发群 · topic omt_1" || items[1].ChannelConversation != "飞书 A · Owner private chat" {
 		t.Fatalf("batch conversation labels=%q, %q", items[0].ChannelConversation, items[1].ChannelConversation)
 	}
+	// Two groups of one instance with the same name and topic ID start a
+	// Turn together: the starting batch tells them apart as the live text does.
+	items = inboxTemplateItems([]domain.AgentInboxItem{
+		{SourceKind: "channel_group_message", Payload: map[string]any{"channel_context": map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman, "instance_name": "飞书 A", "chat_display_name": "研发群", "conversation_id": "conv-a1", "thread_id": "omt_1"}}},
+		{SourceKind: "channel_group_message", Payload: map[string]any{"channel_context": map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman, "instance_name": "飞书 A", "chat_display_name": "研发群", "conversation_id": "conv-a2", "thread_id": "omt_1"}}},
+		{SourceKind: "owner_message", Payload: map[string]any{"channel_context": map[string]any{"endpoint": domain.ChannelEndpointAssistantDM, "instance_name": "飞书 A", "conversation_id": "conv-dm"}}},
+	})
+	for index, want := range []string{
+		"飞书 A · 研发群 · topic omt_1 (conversation_id=conv-a1)",
+		"飞书 A · 研发群 · topic omt_1 (conversation_id=conv-a2)",
+		"飞书 A · Owner private chat (conversation_id=conv-dm)",
+	} {
+		if items[index].ChannelConversation != want {
+			t.Fatalf("batch label %d=%q, want %q", index, items[index].ChannelConversation, want)
+		}
+	}
 }

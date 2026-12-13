@@ -3229,16 +3229,17 @@ func (s *Service) takeoverReleases(ctx context.Context, taskID, conversationID s
 	if err != nil {
 		return "", nil, nil, err
 	}
+	labels := store.ChannelRouteTargetLabels(targets)
 	releaseLabels, releases, sharedLabels, shared := []string{}, []string{}, []string{}, []string{}
 	for _, target := range targets {
 		if target.ConversationID == conversationID {
 			continue
 		}
 		if target.EndpointKind == domain.ChannelEndpointAssistantDM {
-			releaseLabels = append(releaseLabels, target.Label())
+			releaseLabels = append(releaseLabels, labels[target.ConversationID])
 			releases = append(releases, target.RouteID)
 		} else {
-			sharedLabels = append(sharedLabels, target.Label())
+			sharedLabels = append(sharedLabels, labels[target.ConversationID])
 			shared = append(shared, target.RouteID)
 		}
 	}
