@@ -525,4 +525,81 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 		len(routes[created.Task.ID]) != 1 {
 		t.Fatalf("clone sources after the Owner change=%s", body)
 	}
+
+	// A read-only Task and a Task whose channel the system manages list no
+	// channel either; the ordinary handoff Task beside them still does.
+	// Both start out as ordinary bound Tasks that are listed with their group.
+	mirror := domain.Workspace{ID: "multi-mirror-workspace", ProjectID: project.ID, Name: "Mirror", Locality: "local", Transport: "native", RootPath: dataDir, Health: "ready", AgentAPIMode: "global", AgentAPIStatus: "unknown", CreatedAt: now, UpdatedAt: now}
+	if err := database.CreateWorkspace(ctx, mirror); err != nil {
+		t.Fatal(err)
+	}
+	readOnlyTask, err := appService.CreateTask(ctx, app.CreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: mirror.ID, Title: "只读", Request: "只读",
+		Isolation: "inplace", Backend: model.Backend, ModelSource: model.Source, ModelID: model.ID, WireModel: model.WireModel,
+		Filesystem: "workspace-write", Approval: "never", CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "inherit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedTask := newTask("托管")
+	groupD := domain.ChannelConversation{
+		ID: "multi-conversation-d", InstanceID: instance.ID, EndpointID: endpoint.ID, ScopeKeyVersion: 2, ScopeKey: "scope-d",
+		ExternalChatID: "provider-chat-d", DisplayName: "只读任务群", Status: "active", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.CreateChannelConversation(ctx, groupD, domain.ChannelSession{ID: "multi-session-d", ConversationID: groupD.ID, Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	readOnlyRoute, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, groupD.ID, readOnlyTask.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedRoute, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, groupB.ID, managedTask.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listedTask := func(body, id string) bool {
+		t.Helper()
+		var listed struct {
+			Tasks []domain.Task `json:"tasks"`
+		}
+		if err := json.Unmarshal([]byte(body), &listed); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range listed.Tasks {
+			if item.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	routes, body = cloneSources()
+	if len(routes[readOnlyTask.ID]) != 1 || routes[readOnlyTask.ID][0].RouteID != readOnlyRoute.ID ||
+		len(routes[managedTask.ID]) != 1 || routes[managedTask.ID][0].RouteID != managedRoute.ID || len(routes[created.Task.ID]) != 1 {
+		t.Fatalf("clone sources before the Tasks became read-only and managed=%s", body)
+	}
+	if _, err := raw.Exec(`UPDATE workspaces SET read_only=1 WHERE id=?`, mirror.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.EnsureConversationHostSubscription(ctx, instance.ID, groupB.ID, managedTask.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if !database.IsManagedChannelTask(ctx, managedTask.ID) {
+		t.Fatal("fixture: the Task's channel is not system-managed")
+	}
+	routes, body = cloneSources()
+	if len(routes[readOnlyTask.ID]) != 0 || strings.Contains(body, readOnlyRoute.ID) || strings.Contains(body, groupD.ID) || strings.Contains(body, "只读任务群") || listedTask(body, readOnlyTask.ID) {
+		t.Fatalf("clone sources list a read-only Task's channel: %s", body)
+	}
+	if len(routes[managedTask.ID]) != 0 || strings.Contains(body, managedRoute.ID) || !listedTask(body, managedTask.ID) {
+		t.Fatalf("clone sources list a system-managed Task's channel: %s", body)
+	}
+	if len(routes[created.Task.ID]) != 1 || routes[created.Task.ID][0].ConversationID != groupA.ID || !listedTask(body, created.Task.ID) {
+		t.Fatalf("the ordinary Task lost its channel in the clone sources: %s", body)
+	}
+	// Their bindings are untouched; only the list leaves them out.
+	for _, kept := range []domain.ChannelTaskRoute{readOnlyRoute, managedRoute} {
+		if route, err := database.ActiveChannelTaskRoute(ctx, kept.ConversationID); err != nil || route.ID != kept.ID {
+			t.Fatalf("binding %s after listing=%#v err=%v", kept.ID, route, err)
+		}
+	}
 }
