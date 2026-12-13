@@ -128,6 +128,49 @@ try {
     await context.close();
   }
 
+  // M2b (second round). The server has woken the pet but its answer is
+  // held back, and the page reloads: the reload finds this wake and shows
+  // its introduction. Nothing is sent again and nothing of the draft (the
+  // typed name) is kept in the tab.
+  reset({dismissedAt: now()});
+  {
+    const {context, page, errors} = await newPage();
+    await openPetSettings(page);
+    let fetched;
+    const served = new Promise(done => { fetched = done; });
+    let drop;
+    const dropped = new Promise(done => { drop = done; });
+    await page.route("**/api/v1/onboarding/pet", async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      await route.fetch();
+      fetched();
+      await dropped;
+      await route.abort().catch(() => {});
+    });
+    await page.locator("#pet-first-name").fill("Draftname");
+    await page.locator("#pet-enabled").check();
+    await page.locator("#pet-first-wake-button").click();
+    await served;
+    assert.equal(mock.pet.activated, true, "precondition: the server woke the pet");
+    assert.equal(await page.locator('#pet-first-wake[data-state="busy"]').count(), 1, "precondition: the answer has not arrived");
+    const marker = await page.evaluate(() => sessionStorage.getItem("aha2.pet.first-wake"));
+    assert.deepEqual(Object.keys(JSON.parse(marker)).sort(), ["at", "before"]);
+    await page.reload();
+    drop();
+    await page.locator("#pet-settings-host #pet-enabled").waitFor();
+    const intro = page.locator("#pet-first-intro .pet-first-intro-bubble");
+    await intro.waitFor({timeout: 6000});
+    assert.equal(await intro.getAttribute("data-intro-state"), "pending", "a reload before the answer lost this wake");
+    Object.assign(mock.pet, {introStatus: "done", intro: "Hi there, nice to meet you.", introTurn: "turn_intro_1"});
+    await page.locator('#pet-first-intro [data-intro-state="done"]').getByText("Hi there, nice to meet you.").waitFor({timeout: 6000});
+    assert.equal(await page.locator("#pet-first-wake-button:visible").count(), 0, "the form came back after the reload");
+    assert.equal(mock.petPosts.length, 1, "the reload sent the wake again");
+    const stored = await page.evaluate(() => JSON.stringify({...sessionStorage}) + JSON.stringify({...localStorage}));
+    assert.doesNotMatch(stored, /Draftname/, "the draft was kept in the tab");
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
   // M3a. The status read is slow and the owner picks a model meanwhile: the
   // late answer must not put the guide's source back over that choice.
   reset({dismissedAt: now(), extraModels: [{...providerModel, id: "model-two", display_name: "two-chat", wire_model: "two-chat"}]});

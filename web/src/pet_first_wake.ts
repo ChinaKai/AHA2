@@ -269,13 +269,19 @@ async function wakePet(panel: HTMLElement, section: HTMLElement, hooks: PetFirst
     const account = source === "claude_native" ? draft.pet_claude_account_id : source === "agy_native" ? draft.pet_agy_account_id : "";
     const backend = ({official: "codex", claude_native: "claude", agy_native: "agy"} as Record<string, string>)[source] || "";
     const accountMode = source === "official" ? "managed" : backend ? (account ? "managed" : "workspace") : "";
+    // Marked before the request goes out: a reload while it is under way
+    // (the server may already have woken the pet, the answer lost) still
+    // finds this wake and shows its introduction instead of the form. Only
+    // the introduction seen before and the time: nothing of the draft.
+    const sentAt = Date.now();
+    writeMarker({before, at: sentAt});
     const {pet} = await api.request<{pet: OnboardingPet}>("/api/v1/onboarding/pet", {method: "POST", body: JSON.stringify({
       backend, account_mode: accountMode, model_source: source, model_id: draft.pet_model_id || "",
       wire_model: draft.pet_wire_model || "", codex_account_id: draft.pet_codex_account_id || "",
       claude_account_id: draft.pet_claude_account_id || "", agy_account_id: draft.pet_agy_account_id || "",
       name, personality, settings: {...draft, enabled: true},
     })});
-    const startedAt = Date.now();
+    const startedAt = sentAt;
     // Another tab's wake is shown as it is: its introduction is not "old".
     const already = Boolean(pet?.already_awake);
     const from = already ? "" : before;
@@ -288,6 +294,8 @@ async function wakePet(panel: HTMLElement, section: HTMLElement, hooks: PetFirst
     showWoke(panel, section);
   } catch (error) {
     busy = false;
+    // The marker stays: an answer lost on the way may hide a wake the server
+    // made. A reload's read decides; a pet still asleep clears it.
     setState(section, "failed");
     status.classList.add("error");
     status.textContent = t("failed", {message: error instanceof Error ? error.message : String(error)});
