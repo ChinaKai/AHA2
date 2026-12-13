@@ -40,8 +40,12 @@ export function reset(overrides = {}) {
     // taskStart: the start state a create answers ("started" by default);
     // unstarted: Tasks created without their first Turn; startChecks: the
     // onboarding-start requests; startCheckFailures: statuses those answer
-    // first, one each, before they go through.
-    taskStart: "started", unstarted: [], startChecks: [], startCheckFailures: [],
+    // first, one each, before they go through. holdStarts: hold every
+    // onboarding-start in startsHeld ({tab: its x-test-tab header, answer})
+    // until answer(kind) lets it go with "started" (goes through), a
+    // "start_failed", a 202 "preparing" or a "502": answers called in one
+    // go leave the server together, on their own connections.
+    taskStart: "started", unstarted: [], startChecks: [], startCheckFailures: [], holdStarts: false, startsHeld: [],
     onboardingReads: 0,
     ...overrides,
   };
@@ -365,6 +369,15 @@ const server = createServer(async (request, response) => {
     const {onboarding_operation_id: op} = await body();
     mock.startChecks.push(op);
     if (operations.get(op)?.object?.id !== task.id) return json({ok: false, error: "onboarding_operation_not_found"}, 404);
+    if (mock.holdStarts) {
+      const kind = await new Promise(resolve => mock.startsHeld.push({tab: String(request.headers["x-test-tab"] || ""), answer: resolve}));
+      if (kind === "502") {
+        response.writeHead(502, {"Content-Type": "text/html"});
+        return response.end("<html>Bad Gateway</html>");
+      }
+      if (kind === "start_failed") return json({ok: true, task, start_state: "start_failed", started: false, start_message: "首轮没有启动：工作区准备失败", start_error: "工作区准备失败"});
+      if (kind === "preparing") return json({ok: true, task, start_state: "preparing", started: false, start_message: startMessages.preparing}, 202);
+    }
     const failure = mock.startCheckFailures.shift();
     if (failure) return json({ok: false, error: "injected"}, failure);
     if (mock.unstarted.includes(task.id)) {
