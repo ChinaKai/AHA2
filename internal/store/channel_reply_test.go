@@ -723,6 +723,97 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	if len(after) != len(before) {
 		t.Fatalf("rebind queued %d extra deliveries", len(after)-len(before))
 	}
+
+	// Receipts written before route IDs were stamped into the Task inbox. The
+	// group receipt row still names the binding; failing that, only a receipt
+	// that arrived after the current binding started can be answered on it.
+	currentRoute, err := database.ActiveChannelTaskRoute(ctx, conversation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyReceipt := func(name string, receivedAt time.Time, groupRouteID string) string {
+		t.Helper()
+		receiptID := domain.NewID("channel_inbox")
+		normalized, _ := json.Marshal(map[string]any{"external_message_id": "provider-" + name, "mentioned_bot": true})
+		legacyContext := make(map[string]any, len(channelContext))
+		for key, value := range channelContext {
+			legacyContext[key] = value
+		}
+		legacyContext["inbound_receipt_id"] = receiptID
+		legacyContext["route"] = map[string]any{"mode": "task_route", "target_task_id": task.ID}
+		payloadJSON := encodeJSON(map[string]any{"channel_receipt_id": receiptID, "channel_context": legacyContext})
+		if _, err := database.db.ExecContext(ctx, `
+			INSERT INTO channel_inbox_dedup(
+				id,instance_id,external_event_id,event_type,payload_digest,normalized_payload_json,
+				state,lease_id,lease_until,conversation_id,aha_message_id,outcome,
+				occurred_at,received_at,processed_at
+			) VALUES(?,?,?,?,?,?, 'processed','','',?,'','delivered_to_task',?,?,?)`,
+			receiptID, instance.ID, "reply-"+name, "message", "digest-"+name, string(normalized),
+			conversation.ID, timeString(receivedAt), timeString(receivedAt), timeString(receivedAt),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if groupRouteID != "" {
+			if _, err := database.db.ExecContext(ctx, `
+				INSERT INTO channel_group_receipts(receipt_id,conversation_id,route_id,target_task_id,thread_id,batch_id,ready_ms)
+				VALUES(?,?,?,?, '', ?, 0)`, receiptID, conversation.ID, groupRouteID, task.ID, "batch-"+name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := database.db.ExecContext(ctx, `
+			INSERT INTO conversation_items(
+				id,task_id,round_id,turn_id,agent_id,stream_agent_id,from_agent_id,to_agent_id,
+				route_kind,category,kind,summary,payload_json,created_at
+			) VALUES(?,?,?,?, 'owner','main','owner','main','owner_message','chat','user_message',?,?,?)`,
+			domain.NewID("conversation"), task.ID, approvalRound.ID, approvalTurn.ID,
+			"旧回执 "+name, payloadJSON, timeString(receivedAt),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.db.ExecContext(ctx, `
+			INSERT INTO agent_inbox(
+				id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,
+				message_id,content,payload_json,status,batch_id,created_at,claimed_at,processed_at,
+				delivered_turn_id,delivered_at
+			) VALUES(?,?,?, 'main','owner','owner_message','','',?,?, 'delivered_in_turn','',?,?,?,?,?)`,
+			domain.NewID("inbox"), task.ID, approvalRound.ID, "旧回执 "+name, payloadJSON,
+			timeString(receivedAt), timeString(receivedAt), "", approvalTurn.ID, timeString(receivedAt),
+		); err != nil {
+			t.Fatal(err)
+		}
+		return receiptID
+	}
+	for _, refused := range []struct {
+		name, groupRouteID string
+		receivedAt         time.Time
+	}{
+		{"received-before-rebind", "", now.Add(time.Second)},
+		{"group-row-names-old-binding", pinnedRoute.ID, now.Add(9 * time.Second)},
+	} {
+		receiptID := legacyReceipt(refused.name, refused.receivedAt, refused.groupRouteID)
+		_, _, _, err := database.EnqueueAgentChannelReply(ctx, task.ID, approvalTurn.ID, "legacy-"+refused.name, receiptID, "收到", nil, now.Add(10*time.Second))
+		if routeErr, ok := IsChannelRouteError(err); !ok || routeErr.Code != ChannelRouteErrorRouteChanged {
+			t.Fatalf("%s: err=%v, want channel_route_changed", refused.name, err)
+		}
+		if onRoute, err := database.ChannelReceiptOnRoute(ctx, task.ID, receiptID, currentRoute.ID); err != nil || onRoute {
+			t.Fatalf("%s: on current route=%v err=%v", refused.name, onRoute, err)
+		}
+	}
+	for _, accepted := range []struct {
+		name, groupRouteID string
+	}{
+		{"received-after-rebind", ""},
+		{"group-row-names-current-binding", currentRoute.ID},
+	} {
+		receiptID := legacyReceipt(accepted.name, now.Add(9*time.Second), accepted.groupRouteID)
+		if onRoute, err := database.ChannelReceiptOnRoute(ctx, task.ID, receiptID, currentRoute.ID); err != nil || !onRoute {
+			t.Fatalf("%s: on current route=%v err=%v", accepted.name, onRoute, err)
+		}
+		reply, _, created, err := database.EnqueueAgentChannelReply(ctx, task.ID, approvalTurn.ID, "legacy-"+accepted.name, receiptID, "收到", nil, now.Add(10*time.Second))
+		if err != nil || !created || reply.ConversationID != conversation.ID {
+			t.Fatalf("%s: reply=%#v created=%v err=%v", accepted.name, reply, created, err)
+		}
+	}
 }
 
 func TestChannelStatusOutcome(t *testing.T) {

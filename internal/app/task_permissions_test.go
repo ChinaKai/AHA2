@@ -1,7 +1,9 @@
 package app
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -186,5 +188,68 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 	if scope, err := fixture.database.ChannelDocumentWriteTurnScope(fixture.ctx, turn, binding); err != nil || scope.OwnerOnly || !scope.WriteAllowed {
 		t.Fatalf("Web continuation scope = %+v, %v", scope, err)
 	}
+	if route["route_id"] == "" || route["route_id"] == nil {
+		t.Fatalf("continuation does not name its binding: %#v", route)
+	}
 
+	// A request raised before the group was unbound and bound again cannot be
+	// tied to the new binding: approving it resumes nothing, and the earlier
+	// approval's Turn no longer grants document writes.
+	raise := func(name string, at time.Time) domain.TaskPermissionRequest {
+		t.Helper()
+		item, _, err := fixture.database.ReceiveChannelInbox(fixture.ctx, domain.ChannelInboxReceipt{
+			ID: "continuation-receipt-" + name, InstanceID: instance.ID, ExternalEventID: "continuation-event-" + name,
+			EventType: "message", PayloadDigest: "digest-" + name, NormalizedPayload: map[string]any{"mentioned_bot": false},
+			State: "processed", ConversationID: conversation.ID, Outcome: "delivered_to_task",
+			OccurredAt: at, ReceivedAt: at, ProcessedAt: at,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := fixture.service.CreateTaskPermissionRequest(fixture.ctx, TaskPermissionRequestInput{
+			TaskID: task.ID, InboundReceiptID: item.ID, ChannelInstanceID: instance.ID,
+			ChannelConversationID: conversation.ID, ApplicantIdentityLinkID: "continuation-member",
+			ApplicantName: "张三", Action: "push " + name, Reason: "联调需要", Risk: "medium",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		approved, changed, err := fixture.service.ResolveTaskPermissionRequest(fixture.ctx, request.ID, "approve", "", "Owner", "同意")
+		if err != nil || !changed {
+			t.Fatalf("resolve %s: %#v changed=%v err=%v", name, approved, changed, err)
+		}
+		return approved
+	}
+	stale := raise("before-rebind", now.Add(time.Second))
+	oldRoute, err := fixture.database.ActiveChannelTaskRoute(fixture.ctx, conversation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.ExitOwnerChannelTaskRoute(fixture.ctx, oldRoute.ID, task.ID, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.database.ActivateOwnerChannelTaskRoute(fixture.ctx, instance.ID, conversation.ID, task.ID, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.SubmitTaskPermissionApprovalContinuation(fixture.ctx, stale, "Owner 已批准权限申请，请继续执行。"); err == nil || !strings.Contains(err.Error(), "重新申请") {
+		t.Fatalf("continuation of a request from the earlier binding: %v", err)
+	}
+	if rebound, err := fixture.database.ChannelDocumentRoute(fixture.ctx, task.ID, turn); err == nil {
+		if scope, err := fixture.database.ChannelDocumentWriteTurnScope(fixture.ctx, turn, rebound); err == nil && scope.WriteAllowed {
+			t.Fatalf("earlier approval still grants writes on the new binding: %+v", scope)
+		}
+	}
+	// A request raised under the current binding still resumes and writes.
+	fresh := raise("after-rebind", now.Add(3*time.Second))
+	freshTurn, err := fixture.service.SubmitTaskPermissionApprovalContinuation(fixture.ctx, fresh, "Owner 已批准权限申请，请继续执行。")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshBinding, err := fixture.database.ChannelDocumentRoute(fixture.ctx, task.ID, freshTurn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scope, err := fixture.database.ChannelDocumentWriteTurnScope(fixture.ctx, freshTurn, freshBinding); err != nil || !scope.WriteAllowed {
+		t.Fatalf("current-binding continuation scope = %+v, %v", scope, err)
+	}
 }

@@ -131,6 +131,20 @@ func (s *Service) taskPermissionContinuationContext(
 	if conversation.InstanceID != instance.ID {
 		return nil, fmt.Errorf("permission request channel route is inconsistent")
 	}
+	// Resume only on the binding the request was raised under. After the group
+	// was unbound and bound again, or taken over, the old request cannot be
+	// matched to the new binding and has to be raised again.
+	route, err := s.store.ActiveChannelTaskRoute(ctx, conversation.ID)
+	if err != nil || route.TargetTaskID != request.TaskID {
+		return nil, fmt.Errorf("这个群已不再绑定该任务，原权限申请无法续接；请在当前绑定下重新申请")
+	}
+	onRoute, err := s.store.ChannelReceiptOnRoute(ctx, request.TaskID, request.InboundReceiptID, route.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !onRoute {
+		return nil, fmt.Errorf("群绑定在申请之后发生了变化，无法确认原绑定，原权限申请不能续接；请在当前绑定下重新申请")
+	}
 	return map[string]any{
 		"schema": "aha.channel-context/v1", "instance_id": instance.ID, "provider": instance.ProviderKey,
 		"endpoint": domain.ChannelEndpointGroupDigitalHuman, "conversation_id": conversation.ID,
@@ -138,7 +152,7 @@ func (s *Service) taskPermissionContinuationContext(
 		"actor": map[string]any{
 			"identity_link_id": "", "role": "owner", "display_name": "Owner", "is_bot": false,
 		},
-		"route":              map[string]any{"mode": "task_route", "target_task_id": request.TaskID},
+		"route":              map[string]any{"mode": "task_route", "target_task_id": request.TaskID, "route_id": route.ID},
 		"inbound_receipt_id": request.InboundReceiptID,
 		"permission_request": map[string]any{
 			"id":                         request.ID,

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -341,6 +342,55 @@ func TestPetChannelSendRequiresApprovalAndExecutes(t *testing.T) {
 		!slices.Equal(sender.mentions, input.MentionIdentityLinkIDs) {
 		t.Fatalf("sender args task=%q message=%q request=%q mentions=%v", sender.taskID, sender.message, sender.requestID, sender.mentions)
 	}
+
+	t.Run("an approval from before targets were recorded only uses a binding it predates", func(t *testing.T) {
+		legacy := func() domain.PetApproval {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]any{
+				"task_id": task.ID, "request_id": domain.NewID("pet_channel_send"), "turn_id": domain.NewID("pet_channel"),
+				"purpose": "blocker", "message": "旧审批消息", "mention_none": true,
+			})
+			approval, err := fixture.service.CreatePetApproval(fixture.ctx, PetApprovalInput{
+				Kind: "external_channel_send", Title: "对外渠道发送：测试群", Summary: "旧版审批", Reason: "升级前留下的审批", Risk: "high", Payload: string(payload),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return approval
+		}
+		route, err := fixture.database.ActiveChannelTaskRoute(fixture.ctx, conversation.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The Task's only binding existed when the approval was made: it is used.
+		before := sender.calls
+		if resolved, err := fixture.service.ResolvePetApproval(fixture.ctx, legacy().ID, "approve", ""); err != nil || resolved.Status != petApprovalApproved {
+			t.Fatalf("legacy approval on its binding: %#v err=%v", resolved, err)
+		}
+		if sender.calls != before+1 || sender.request.RouteID != route.ID || sender.request.ConversationID != conversation.ID {
+			t.Fatalf("legacy send request=%#v calls=%d", sender.request, sender.calls)
+		}
+		// The group is unbound and bound again after the approval was made:
+		// the approval cannot be tied to the new binding and sends nothing.
+		stale := legacy()
+		if err := fixture.service.PetUnbindTaskChannel(fixture.ctx, task.ID, route.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.service.PetBindTaskChannel(fixture.ctx, PetBindTaskChannelInput{TaskID: task.ID, InstanceID: instance.ID, ConversationID: conversation.ID}); err != nil {
+			t.Fatal(err)
+		}
+		before = sender.calls
+		resolved, err := fixture.service.ResolvePetApproval(fixture.ctx, stale.ID, "approve", "")
+		if sender.calls != before {
+			t.Fatalf("stale legacy approval was sent: %#v", sender.request)
+		}
+		if err == nil && resolved.Status == petApprovalApproved {
+			t.Fatalf("stale legacy approval succeeded: %#v", resolved)
+		}
+		if text := fmt.Sprint(err) + resolved.Resolution + resolved.DecisionReason; !strings.Contains(text, "重新申请") {
+			t.Fatalf("stale legacy approval outcome lacks a re-request hint: %q", text)
+		}
+	})
 
 	t.Run("second group needs an explicit target and fixes it in the approval", func(t *testing.T) {
 		second := domain.ChannelConversation{

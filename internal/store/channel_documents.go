@@ -13,6 +13,9 @@ import (
 type ChannelDocumentBinding struct {
 	InstanceID     string
 	ConversationID string
+	// RouteID names the binding of a single selected conversation. Channel
+	// input and approvals from an earlier binding of it do not count.
+	RouteID string
 	// Ambiguous marks a Task bound to conversations of several instances in a
 	// Turn that has no channel input to pick one. Only an Owner Web Turn may
 	// then read, and it must choose the instance explicitly.
@@ -67,7 +70,7 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn do
 	if err := s.validateChannelDocumentRoute(ctx, selected.route); err != nil {
 		return ChannelDocumentBinding{}, err
 	}
-	return ChannelDocumentBinding{InstanceID: selected.route.InstanceID, ConversationID: selected.route.ConversationID}, nil
+	return ChannelDocumentBinding{InstanceID: selected.route.InstanceID, ConversationID: selected.route.ConversationID, RouteID: selected.route.ID}, nil
 }
 
 func (s *Store) validateChannelDocumentRoute(ctx context.Context, route domain.ChannelTaskRoute) error {
@@ -146,6 +149,7 @@ type channelDocumentProvenance struct {
 	Route struct {
 		Mode         string `json:"mode"`
 		TargetTaskID string `json:"target_task_id"`
+		RouteID      string `json:"route_id"`
 	} `json:"route"`
 	Permission *struct {
 		ID                 string `json:"id"`
@@ -188,7 +192,8 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 			if err := json.Unmarshal(channel, &provenance); err != nil ||
 				binding.InstanceID == "" || provenance.InstanceID != binding.InstanceID ||
 				provenance.ConversationID != binding.ConversationID || provenance.Route.Mode != "task_route" ||
-				(provenance.Route.TargetTaskID != "" && provenance.Route.TargetTaskID != turn.TaskID) {
+				(provenance.Route.TargetTaskID != "" && provenance.Route.TargetTaskID != turn.TaskID) ||
+				(binding.RouteID != "" && provenance.Route.RouteID != "" && provenance.Route.RouteID != binding.RouteID) {
 				return ChannelDocumentWriteScope{}, errors.New("document Turn provenance does not match its active route")
 			}
 			if !checkWrite {
@@ -245,6 +250,17 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 			request.DeciderIdentityLinkID != provenance.Actor.ID ||
 			(request.DeciderIdentityLinkID == "" && provenance.ReceiptID != request.InboundReceiptID) {
 			return ChannelDocumentWriteScope{}, nil
+		}
+		// The request must have been raised under the binding it now grants
+		// access through; one from before an unbind and rebind does not carry.
+		if binding.RouteID != "" {
+			onRoute, err := s.ChannelReceiptOnRoute(ctx, turn.TaskID, request.InboundReceiptID, binding.RouteID)
+			if err != nil {
+				return ChannelDocumentWriteScope{}, err
+			}
+			if !onRoute {
+				return ChannelDocumentWriteScope{}, nil
+			}
 		}
 		approved[documentApplicant{request.InboundReceiptID, request.ApplicantIdentityLinkID}] = true
 		permissionRequestIDs = append(permissionRequestIDs, request.ID)
