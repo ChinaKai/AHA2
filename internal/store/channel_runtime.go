@@ -1097,6 +1097,10 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 // in its own key space, so it can never be an HTTP caller's request_id (or
 // the other way round) whatever the two look like, and only an MCP reply is
 // matched against earlier MCP answers that say the same.
+//
+// message is the text as the endpoint received it. The reply is stored and
+// sent trimmed; the text as received is only used to recognise an answer an
+// older version queued, whose request ID hashed it whitespace and all.
 func (s *Store) EnqueueAgentChannelReplyFrom(
 	ctx context.Context,
 	origin ChannelReplyOrigin,
@@ -1104,6 +1108,8 @@ func (s *Store) EnqueueAgentChannelReplyFrom(
 	extraMentionIDs, attachmentIDs []string,
 	at time.Time,
 ) (domain.ChannelDelivery, string, bool, error) {
+	received := message
+	message = strings.TrimSpace(message)
 	requestKey, err := origin.requestKey(requestID)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
@@ -1281,7 +1287,7 @@ func (s *Store) EnqueueAgentChannelReplyFrom(
 		}
 	}
 	if origin == ChannelReplyFromMCP {
-		item, found, err := equivalentChannelMCPReplyTx(ctx, tx, taskID, inboundReceiptID, message, payload["mention_identity_link_ids"], attachmentIDs)
+		item, found, err := equivalentChannelMCPReplyTx(ctx, tx, taskID, inboundReceiptID, received, payload["mention_identity_link_ids"], attachmentIDs)
 		if err != nil {
 			return domain.ChannelDelivery{}, "", false, err
 		}

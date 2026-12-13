@@ -3081,8 +3081,10 @@ func (s *Service) SendAgentChannelReplyOnce(ctx context.Context, claims agentapi
 	if err != nil {
 		return domain.ChannelDelivery{}, false, err
 	}
+	// The store sends the trimmed text. It gets the text as received so it
+	// can recognise an answer an older version hashed whitespace and all.
 	delivery, conversationItemID, created, err := s.store.EnqueueAgentChannelReplyFrom(
-		ctx, origin, claims.TaskID, claims.TurnID, requestID, receiptID, message, mentionIDs, input.AttachmentIDs, s.now().UTC(),
+		ctx, origin, claims.TaskID, claims.TurnID, requestID, receiptID, input.Message, mentionIDs, input.AttachmentIDs, s.now().UTC(),
 	)
 	if err != nil {
 		reason := ""

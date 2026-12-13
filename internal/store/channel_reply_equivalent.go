@@ -76,7 +76,11 @@ func (origin ChannelReplyOrigin) sourcePayload(payload map[string]any) map[strin
 // in the MCP key space. An old one has no reply_origin and the old ID shape,
 // and its ID must be the old hash of its own Turn, receipt and text: an HTTP
 // reply whose request_id merely starts with "mcp-" is never one of them.
-func equivalentChannelMCPReplyTx(ctx context.Context, tx *sql.Tx, taskID, receiptID, message string, mentions any, attachmentIDs []string) (domain.ChannelDelivery, bool, error) {
+//
+// received is the reply text as the channel_reply tool received it, before
+// trimming; the reply is the trimmed text.
+func equivalentChannelMCPReplyTx(ctx context.Context, tx *sql.Tx, taskID, receiptID, received string, mentions any, attachmentIDs []string) (domain.ChannelDelivery, bool, error) {
+	message := strings.TrimSpace(received)
 	// "mcp-" < "mcp." < "mcp/" < "mcp0": one source_key range holds both
 	// the old IDs and the MCP key space ("+task_id" keeps the planner on the
 	// source_key index; the task is in the key).
@@ -109,7 +113,7 @@ func equivalentChannelMCPReplyTx(ctx context.Context, tx *sql.Tx, taskID, receip
 		request := strings.TrimPrefix(sourceKey, base)
 		switch {
 		case strings.HasPrefix(request, channelMCPKeySpace):
-		case payload.Origin == nil && legacyChannelMCPRequestID(request, turnID, receiptID, payload.Text):
+		case payload.Origin == nil && legacyChannelMCPRequestID(request, turnID, receiptID, received, payload.Text):
 		default:
 			continue
 		}
@@ -138,21 +142,30 @@ func equivalentChannelMCPReplyTx(ctx context.Context, tx *sql.Tx, taskID, receip
 }
 
 // legacyChannelMCPRequestID reports whether requestID is the one the channel
-// MCP made up to 32e73fac for a reply in turnID to receiptID: "mcp-" and the
-// first 12 bytes of sha256(turnID, receiptID, raw message), hex. Only the
-// trimmed text was stored, so the raw message is tried as stored and with the
+// MCP made up to 32e73fac (v0.5.672) for a reply in turnID to receiptID:
+// "mcp-" and the first 12 bytes of sha256(turnID, receiptID, raw message),
+// hex. The old version hashed the text exactly as the tool received it and
+// stored it trimmed. The same answer given again carries that whole text, so
+// received (this answer as the tool received it) is checked first, whatever
+// whitespace is around it. An answer given again with other whitespace than
+// the old one is still found when the old text was the stored text with the
 // whitespace a model most often leaves around it. A match is the old
-// algorithm's own output, not a guess; an MCP answer that had other
-// whitespace around it is not recognised (and could be queued once more).
-func legacyChannelMCPRequestID(requestID, turnID, receiptID, text string) bool {
+// algorithm's own output, not a guess.
+func legacyChannelMCPRequestID(requestID, turnID, receiptID, received, stored string) bool {
 	digest, ok := strings.CutPrefix(requestID, legacyChannelMCPRequestPrefix)
 	if !ok || len(digest) != 24 || strings.Trim(digest, "0123456789abcdef") != "" || turnID == "" {
 		return false
 	}
+	hashed := func(text string) bool {
+		sum := sha256.Sum256([]byte(turnID + "\x00" + receiptID + "\x00" + text))
+		return hex.EncodeToString(sum[:12]) == digest
+	}
+	if hashed(received) {
+		return true
+	}
 	for _, before := range []string{"", "\n", " "} {
 		for _, after := range []string{"", "\n", " ", "\n\n", "\r\n"} {
-			sum := sha256.Sum256([]byte(turnID + "\x00" + receiptID + "\x00" + before + text + after))
-			if hex.EncodeToString(sum[:12]) == digest {
+			if hashed(before + stored + after) {
 				return true
 			}
 		}

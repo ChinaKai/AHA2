@@ -344,6 +344,8 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	// The model's raw message had a newline after it; only the trimmed text
 	// was stored.
 	legacyNewline := oldReply(oldMCPID("带换行的答复\n"), "带换行的答复", nil)
+	// Whitespace no list would guess: the same answer given again carries it.
+	legacyWide := oldReply(oldMCPID("  宽空白答复\t\u3000\r\n"), "宽空白答复", nil)
 	oldReply("mcp-old-http-client", "旧 HTTP 同句", nil)
 	lookalike := sha256.Sum256([]byte("an HTTP caller's own token"))
 	oldReply("mcp-"+hex.EncodeToString(lookalike[:12]), "旧 HTTP 形似", nil)
@@ -373,6 +375,8 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 		{"HTTP, same text, same @s", ChannelReplyFromHTTP, "http-own-token", "同一句话", []string{actor.ID}, ""},
 		{"HTTP with an mcp- request_id, same text, same @s", ChannelReplyFromHTTP, "mcp-000000000000000000000001", "同一句话", []string{actor.ID}, ""},
 		{"MCP, the old answer that had a newline after it", ChannelReplyFromMCP, "mcp-000000000000000000000003", "带换行的答复", nil, legacyNewline.ID},
+		{"MCP, an old answer given again with its own whitespace", ChannelReplyFromMCP, "mcp-000000000000000000000008", "  宽空白答复\t\u3000\r\n", nil, legacyWide.ID},
+		{"MCP, that answer's text with other whitespace", ChannelReplyFromMCP, "mcp-000000000000000000000009", "宽空白答复 ", nil, ""},
 		{"MCP, the text of an old HTTP reply with an mcp- request_id", ChannelReplyFromMCP, "mcp-000000000000000000000004", "旧 HTTP 同句", nil, ""},
 		{"MCP, the text of an old HTTP reply shaped like the old MCP ID", ChannelReplyFromMCP, "mcp-000000000000000000000005", "旧 HTTP 形似", nil, ""},
 		{"MCP, the text of an old HTTP reply that used the old MCP algorithm", ChannelReplyFromMCP, "mcp-000000000000000000000006", "旧 HTTP 恰用旧算法", nil, ambiguous.ID},
@@ -398,7 +402,7 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 		  COALESCE(SUM(instr(source_key,':mcp/')=0 AND json_extract(semantic_payload_json,'$.reply_origin')='http'),0),
 		  (SELECT COUNT(*) FROM channel_delivery_outbox WHERE json_extract(semantic_payload_json,'$.reply_origin') IS NOT NULL)
 		FROM channel_source_events WHERE source_key LIKE ?`, "agent-channel-reply:"+task.ID+":"+ownerReceiptID+":%",
-	).Scan(&mcpRows, &httpRows, &leaked); err != nil || mcpRows != 4 || httpRows < 3 || leaked != 0 {
+	).Scan(&mcpRows, &httpRows, &leaked); err != nil || mcpRows != 5 || httpRows < 3 || leaked != 0 {
 		t.Fatalf("reply origins: MCP rows=%d HTTP rows=%d parts carrying it=%d err=%v", mcpRows, httpRows, leaked, err)
 	}
 
