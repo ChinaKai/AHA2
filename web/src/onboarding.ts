@@ -2092,7 +2092,12 @@ export class OnboardingChecklist {
       {id: "task-runtime", title: "spTaskRuntimeTitle", missing, targets: () => all("#task-dialog[open] .agent-config-execution")},
       {id: "task-content", title: "spTaskContentTitle", missing, actions: [{id: "example", label: t("spTaskExample")}],
         targets: () => all('#task-dialog[open] input[name="title"]', '#task-dialog[open] textarea[name="request"]').map(item => item.closest("label") || item)},
-      {id: "task-create", title: "spTaskCreateTitle", missing, targets: () => all("#task-dialog[open] .dialog-actions"), done: () => this.flowDone("task")},
+      // The create buttons, and what the page puts up beside them on the
+      // way: the channel handoff panel (pick a group, an unknown result,
+      // open the original Task) and a create error. Each is a hole while it
+      // is there and visible (the spotlight drops hidden ones); the rest of
+      // the form stays covered.
+      {id: "task-create", title: "spTaskCreateTitle", missing, targets: () => all("#task-dialog[open] .dialog-actions", "#task-dialog[open] #task-channel-handoff", "#task-dialog[open] [data-form-error]"), done: () => this.flowDone("task")},
     ]);
   }
 
