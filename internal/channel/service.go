@@ -3030,15 +3030,19 @@ func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID st
 	return delivery, err
 }
 
+// SendAgentChannelReply queues a reply from the HTTP API; input.RequestID is
+// the caller's own token.
 func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Claims, input AgentChannelReplyInput) (domain.ChannelDelivery, error) {
-	delivery, _, err := s.SendAgentChannelReplyOnce(ctx, claims, input)
+	delivery, _, err := s.SendAgentChannelReplyOnce(ctx, claims, input, store.ChannelReplyFromHTTP)
 	return delivery, err
 }
 
-// SendAgentChannelReplyOnce is SendAgentChannelReply that also reports
-// whether the reply is new. A request ID that was already used returns the
-// earlier delivery (in whatever state it is now) and queues nothing.
-func (s *Service) SendAgentChannelReplyOnce(ctx context.Context, claims agentapi.Claims, input AgentChannelReplyInput) (domain.ChannelDelivery, bool, error) {
+// SendAgentChannelReplyOnce is SendAgentChannelReply for a reply that came in
+// through origin, the endpoint the caller serves, and also reports whether
+// the reply is new. A request ID that was already used from the same origin
+// returns the earlier delivery (in whatever state it is now) and queues
+// nothing.
+func (s *Service) SendAgentChannelReplyOnce(ctx context.Context, claims agentapi.Claims, input AgentChannelReplyInput, origin store.ChannelReplyOrigin) (domain.ChannelDelivery, bool, error) {
 	if s.application == nil {
 		return domain.ChannelDelivery{}, false, app.ErrAgentCallForbidden
 	}
@@ -3061,8 +3065,8 @@ func (s *Service) SendAgentChannelReplyOnce(ctx context.Context, claims agentapi
 	if err != nil {
 		return domain.ChannelDelivery{}, false, err
 	}
-	delivery, conversationItemID, created, err := s.store.EnqueueAgentChannelReplyWithMentions(
-		ctx, claims.TaskID, claims.TurnID, requestID, receiptID, message, mentionIDs, input.AttachmentIDs, s.now().UTC(),
+	delivery, conversationItemID, created, err := s.store.EnqueueAgentChannelReplyFrom(
+		ctx, origin, claims.TaskID, claims.TurnID, requestID, receiptID, message, mentionIDs, input.AttachmentIDs, s.now().UTC(),
 	)
 	if err != nil {
 		reason := ""

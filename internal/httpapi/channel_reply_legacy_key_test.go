@@ -2,8 +2,12 @@ package httpapi
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -60,13 +64,43 @@ func TestRestartAfterUpgradeDoesNotResendAnswersTheOldVersionQueued(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The old version's channel_reply: request ID from the old algorithm,
-	// the trimmed text stored, attachments bound.
+	// The old version's channel_reply. v0.5.672 had one store write for both
+	// endpoints, and its rows say nothing about where they came from: the
+	// request ID verbatim in the key, the Turn, and kind, task_id, text,
+	// reply_to_receipt_id, mention_identity_link_ids and attachments (a run
+	// of that version's own store test, logged for M5). The store write here
+	// is the same write; the only thing this version adds to the row, its
+	// reply_origin, is taken off again, so the row is what the old version
+	// left: request ID from the old algorithm, trimmed text, files bound.
+	raw, err := sql.Open("sqlite", filepath.Join(h.dataDir, "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
 	oldReply := func(receiptID, message string, attachmentIDs ...string) {
 		t.Helper()
+		requestID := legacyChannelMCPRequestID(turn1.ID, receiptID, message)
 		if _, _, created, err := h.database.EnqueueAgentChannelReplyWithMentions(h.ctx, h.work.ID, turn1.ID,
-			legacyChannelMCPRequestID(turn1.ID, receiptID, message), receiptID, strings.TrimSpace(message), nil, attachmentIDs, time.Now().UTC()); err != nil || !created {
+			requestID, receiptID, strings.TrimSpace(message), nil, attachmentIDs, time.Now().UTC()); err != nil || !created {
 			t.Fatalf("old-version reply %q: created=%v err=%v", message, created, err)
+		}
+		key := "agent-channel-reply:" + h.work.ID + ":" + receiptID + ":" + requestID
+		if _, err := raw.ExecContext(h.ctx, `UPDATE channel_source_events SET semantic_payload_json=json_remove(semantic_payload_json,'$.reply_origin') WHERE source_key=?`, key); err != nil {
+			t.Fatal(err)
+		}
+		var turnID, payload string
+		if err := raw.QueryRowContext(h.ctx, `SELECT turn_id,semantic_payload_json FROM channel_source_events WHERE source_key=?`, key).Scan(&turnID, &payload); err != nil {
+			t.Fatalf("old-version reply %q has no row under the old key: %v", message, err)
+		}
+		var fields map[string]any
+		_ = json.Unmarshal([]byte(payload), &fields)
+		for name := range fields {
+			if !slices.Contains([]string{"kind", "task_id", "text", "reply_to_receipt_id", "mention_identity_link_ids", "attachments"}, name) {
+				t.Fatalf("old-version reply %q has a field v0.5.672 never wrote: %s", message, name)
+			}
+		}
+		if turnID != turn1.ID {
+			t.Fatalf("old-version reply %q: turn %q", message, turnID)
 		}
 	}
 	oldReply(receiptA1.ID, "A1 答复：回归通过")
@@ -309,4 +343,14 @@ func drainClaims(t *testing.T, h *multiSourceHarness) []domain.ChannelDelivery {
 	}
 	t.Fatal("the outbox did not drain")
 	return nil
+}
+
+// When the parts of an earlier reply cannot be read, the repeat says so
+// instead of letting the first part's state stand for the whole reply.
+func TestRepeatedReplyWithoutPartStatesSaysTheyAreUnknown(t *testing.T) {
+	server := &Server{}
+	got := server.channelReplyResultText(t.Context(), domain.ChannelDelivery{ID: "channel_delivery_x", State: "delivered"}, false)
+	if !strings.Contains(got, "cannot be read") || strings.Contains(got, "delivered") || !strings.Contains(got, "Nothing new was queued") {
+		t.Fatalf("repeat without part states: %q", got)
+	}
 }

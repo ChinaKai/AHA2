@@ -1081,12 +1081,33 @@ func (s *Store) EnqueueAgentChannelReply(
 // the Task's channel contacts. Typing "@name" in the text notifies nobody, so
 // this is the only way a reply can summon someone other than the sender. Extra
 // mentions are ignored outside a group, where there is nobody else to mention.
+// The reply comes from the HTTP API: requestID is the caller's own token.
 func (s *Store) EnqueueAgentChannelReplyWithMentions(
 	ctx context.Context,
 	taskID, turnID, requestID, inboundReceiptID, message string,
 	extraMentionIDs, attachmentIDs []string,
 	at time.Time,
 ) (domain.ChannelDelivery, string, bool, error) {
+	return s.EnqueueAgentChannelReplyFrom(ctx, ChannelReplyFromHTTP, taskID, turnID, requestID, inboundReceiptID, message, extraMentionIDs, attachmentIDs, at)
+}
+
+// EnqueueAgentChannelReplyFrom is EnqueueAgentChannelReplyWithMentions for a
+// reply that came in through origin. The caller says which endpoint it
+// serves; nothing in the request decides it. An MCP reply's request ID lives
+// in its own key space, so it can never be an HTTP caller's request_id (or
+// the other way round) whatever the two look like, and only an MCP reply is
+// matched against earlier MCP answers that say the same.
+func (s *Store) EnqueueAgentChannelReplyFrom(
+	ctx context.Context,
+	origin ChannelReplyOrigin,
+	taskID, turnID, requestID, inboundReceiptID, message string,
+	extraMentionIDs, attachmentIDs []string,
+	at time.Time,
+) (domain.ChannelDelivery, string, bool, error) {
+	requestKey, err := origin.requestKey(requestID)
+	if err != nil {
+		return domain.ChannelDelivery{}, "", false, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
@@ -1217,8 +1238,8 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 		}
 	}
 
-	sourceKey := "agent-channel-reply:" + taskID + ":" + inboundReceiptID + ":" + requestID
-	conversationItemID := stableStoreID("conversation_channel_reply", taskID, turnID, inboundReceiptID, requestID)
+	sourceKey := "agent-channel-reply:" + taskID + ":" + inboundReceiptID + ":" + requestKey
+	conversationItemID := stableStoreID("conversation_channel_reply", taskID, turnID, inboundReceiptID, requestKey)
 	idempotencyKey := "channel-reply:" + sourceKey
 	if item, lookupErr := scanChannelDelivery(tx.QueryRowContext(ctx, `SELECT `+channelDeliveryColumns+` FROM channel_delivery_outbox WHERE idempotency_key=?`, idempotencyKey)); lookupErr == nil {
 		return item, conversationItemID, false, tx.Commit()
@@ -1259,7 +1280,7 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 			payload["mention_identity_link_ids"] = mentionIDs
 		}
 	}
-	if strings.HasPrefix(requestID, channelMCPRequestPrefix) {
+	if origin == ChannelReplyFromMCP {
 		item, found, err := equivalentChannelMCPReplyTx(ctx, tx, taskID, inboundReceiptID, message, payload["mention_identity_link_ids"], attachmentIDs)
 		if err != nil {
 			return domain.ChannelDelivery{}, "", false, err
@@ -1281,7 +1302,7 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 			id,source_key,source_revision,task_id,round_id,turn_id,conversation_item_id,
 			event_class,event_type,semantic_payload_json,occurred_at
 		) VALUES(?,?,1,?,?,?,?, 'message','agent_reply',?,?)`,
-		sourceID, sourceKey, taskID, roundID, turnID, conversationItemID, encodeJSON(payload), timeString(at),
+		sourceID, sourceKey, taskID, roundID, turnID, conversationItemID, encodeJSON(origin.sourcePayload(payload)), timeString(at),
 	)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err

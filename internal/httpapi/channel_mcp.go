@@ -374,7 +374,7 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			AttachmentIDs:    input.AttachmentIDs,
 
 			MentionIdentityLinkIDs: input.MentionIdentityLinkIDs,
-		})
+		}, store.ChannelReplyFromMCP)
 		if err != nil {
 			toolError(err.Error())
 			return
@@ -552,11 +552,16 @@ func (s *Server) channelReplyResultText(ctx context.Context, delivery domain.Cha
 	if delivery.ID == "" {
 		return "This reply was already given for this message; nothing new was queued."
 	}
-	parts := []domain.ChannelDelivery{delivery}
+	var parts []domain.ChannelDelivery
 	if s.store != nil {
-		if found, err := s.store.ChannelReplyParts(ctx, delivery.ConversationID, delivery.SourceEventSequence); err == nil && len(found) > 0 {
+		if found, err := s.store.ChannelReplyParts(ctx, delivery.ConversationID, delivery.SourceEventSequence); err == nil {
 			parts = found
 		}
+	}
+	if len(parts) == 0 {
+		// Without each part's state, the first part's would stand for the
+		// whole reply (its text for every file), so say none.
+		return "This reply was already given for this message (delivery " + delivery.ID + "); the state of its parts cannot be read right now. Nothing new was queued."
 	}
 	failed := 0
 	for _, part := range parts {
