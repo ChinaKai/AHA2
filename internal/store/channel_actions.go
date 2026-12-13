@@ -342,6 +342,25 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 			return channelRouteActivationResult{}, err
 		}
 	}
+	// A continuation can arrive before terminal cleanup has released the
+	// finished Task's binding. It ends that binding the way cleanup would, so
+	// the finished Task's queued last replies go out in either order.
+	if opts.continuation {
+		finished := `SELECT route.id FROM channel_task_routes route JOIN tasks task ON task.id=route.target_task_id
+			WHERE route.state='active' AND route.conversation_id=? AND task.status IN (?,?)`
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE channel_subscriptions SET state='closed',updated_at=?
+			WHERE kind='task_route' AND state='active' AND route_id IN (`+finished+`)`,
+			timeString(at), conversationID, domain.TaskCompleted, domain.TaskCancelled); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE channel_task_routes SET state='exited',revision=revision+1,exited_at=?,exit_reason=?
+			WHERE id IN (`+finished+`)`,
+			timeString(at), channelTerminalRouteExitReason, conversationID, domain.TaskCompleted, domain.TaskCancelled); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+	}
 	// The conversation's previous Task loses only this conversation.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channel_subscriptions SET state='closed',updated_at=?

@@ -254,3 +254,178 @@ func TestTerminalDeliveryExemptionEndsAtAnExplicitRebind(t *testing.T) {
 		requireRouteError(t, err, ChannelRouteErrorRouteChanged)
 	}
 }
+
+// A finished Task's queued closing messages go out the same way whether a
+// group message continues the Task before or after terminal cleanup releases
+// its binding, and whichever continuation path runs. An explicit rebind of
+// the group afterwards still stops them.
+func TestNaturalContinuationKeepsClosingMessagesInEitherOrder(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	groups := []domain.ChannelConversation{f.groupA1, f.groupA2, f.groupB1}
+	for i, conversation := range groups {
+		if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: conversation.ID, SharedContextAcknowledged: i > 0, RequireSharedContextAck: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sequence := int64(0)
+	enqueue := func(conversation domain.ChannelConversation, state string) domain.ChannelDelivery {
+		t.Helper()
+		route, err := f.database.ActiveChannelTaskRoute(f.ctx, conversation.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var subscriptionID string
+		if err := f.database.db.QueryRowContext(f.ctx, `SELECT id FROM channel_subscriptions WHERE route_id=? AND kind='task_route' AND state='active'`, route.ID).Scan(&subscriptionID); err != nil {
+			t.Fatal(err)
+		}
+		sequence++
+		sourceID := domain.NewID("source")
+		if _, err := f.database.db.ExecContext(f.ctx, `INSERT INTO channel_source_events(id,source_key,source_revision,task_id,round_id,turn_id,conversation_item_id,event_class,event_type,semantic_payload_json,occurred_at)
+			VALUES(?,?,1,?,'','','', 'message','agent_outreach','{}',?)`,
+			sourceID, domain.NewID("source-key"), route.TargetTaskID, timeString(f.now)); err != nil {
+			t.Fatal(err)
+		}
+		var sourceSequence int64
+		if err := f.database.db.QueryRowContext(f.ctx, `SELECT sequence FROM channel_source_events WHERE id=?`, sourceID).Scan(&sourceSequence); err != nil {
+			t.Fatal(err)
+		}
+		item, err := f.database.EnqueueChannelDelivery(f.ctx, domain.ChannelDelivery{
+			ID: domain.NewID("channel_delivery"), InstanceID: conversation.InstanceID, ConversationID: conversation.ID,
+			SubscriptionID: subscriptionID, SourceEventSequence: sourceSequence, StreamSequence: sequence, IdempotencyKey: domain.NewID("delivery-key"),
+			PayloadVersion: 1, SemanticPayload: map[string]any{"kind": "agent_outreach", "task_id": route.TargetTaskID, "text": "closing"},
+			State: state, AvailableAt: f.now, CreatedAt: f.now, UpdatedAt: f.now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	claim := func(instanceID string, at time.Time) []string {
+		t.Helper()
+		claimed, err := f.database.ClaimChannelDeliveries(f.ctx, instanceID, 20, at, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := []string{}
+		for _, item := range claimed {
+			ids = append(ids, item.ID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	sorted := func(ids ...string) []string { slices.Sort(ids); return ids }
+	stateOf := func(id string) string {
+		t.Helper()
+		var state string
+		if err := f.database.db.QueryRowContext(f.ctx, `SELECT state FROM channel_delivery_outbox WHERE id=?`, id).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+
+	// Each group has a closing message in flight and two dead letters when
+	// Task one finishes.
+	retry, dead, laterDead := map[string]domain.ChannelDelivery{}, map[string]domain.ChannelDelivery{}, map[string]domain.ChannelDelivery{}
+	oldRoutes := map[string]domain.ChannelTaskRoute{}
+	for _, conversation := range groups {
+		retry[conversation.ID] = enqueue(conversation, "pending")
+		dead[conversation.ID] = enqueue(conversation, "dead_letter")
+		laterDead[conversation.ID] = enqueue(conversation, "dead_letter")
+		route, err := f.database.ActiveChannelTaskRoute(f.ctx, conversation.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldRoutes[conversation.ID] = route
+	}
+	if got := claim(f.instanceA.ID, f.now); !slices.Equal(got, sorted(retry[f.groupA1.ID].ID, retry[f.groupA2.ID].ID)) {
+		t.Fatalf("first A claim %v", got)
+	}
+	if got := claim(f.instanceB.ID, f.now); !slices.Equal(got, []string{retry[f.groupB1.ID].ID}) {
+		t.Fatalf("first B claim %v", got)
+	}
+	if _, err := f.database.db.ExecContext(f.ctx, `UPDATE tasks SET status='completed' WHERE id=?`, f.taskOne.ID); err != nil {
+		t.Fatal(err)
+	}
+	at := f.now.Add(time.Second)
+
+	// A1: terminal cleanup first, then a mention continues the Task.
+	if err := f.database.ExitTerminalChannelTaskRoute(f.ctx, oldRoutes[f.groupA1.ID].ID, f.taskOne.ID, at); err != nil {
+		t.Fatal(err)
+	}
+	continueByMention := func(conversation domain.ChannelConversation) domain.Task {
+		t.Helper()
+		continuation := createStoreTestTask(t, f.database)
+		previous, err := f.database.ChannelTaskRouteForMention(f.ctx, conversation.ID)
+		if err != nil || previous.ID != oldRoutes[conversation.ID].ID {
+			t.Fatalf("mention route=%#v err=%v", previous, err)
+		}
+		if err := f.database.ContinueChannelGroupTaskRoute(f.ctx, previous, continuation.ID, "", at.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		return continuation
+	}
+	continueByMention(f.groupA1)
+	// B1: the mention arrives before cleanup; the binding is still active.
+	continuationB := continueByMention(f.groupB1)
+	// A2: the other continuation path, also before cleanup.
+	continuationA2 := createStoreTestTask(t, f.database)
+	if _, err := f.database.ActivateOwnerChannelTaskRoute(f.ctx, f.instanceA.ID, f.groupA2.ID, continuationA2.ID, at.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// The reconciler runs late and finds nothing left to release.
+	terminal, err := f.database.TerminalChannelTaskRoutes(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range terminal {
+		if route.TargetTaskID == f.taskOne.ID {
+			t.Fatalf("finished Task route %s still active after its continuation", route.ID)
+		}
+	}
+
+	// Each closing message is retried once its lease expires, exactly once
+	// per group, and the dead letters replay.
+	later := f.now.Add(5 * time.Minute)
+	if got := claim(f.instanceA.ID, later); !slices.Equal(got, sorted(retry[f.groupA1.ID].ID, retry[f.groupA2.ID].ID)) {
+		t.Fatalf("A retries after continuation claimed %v", got)
+	}
+	if got := claim(f.instanceB.ID, later); !slices.Equal(got, []string{retry[f.groupB1.ID].ID}) {
+		t.Fatalf("B retry after continuation before cleanup claimed %v", got)
+	}
+	if got := claim(f.instanceA.ID, later.Add(time.Second)); len(got) != 0 {
+		t.Fatalf("claimed %v again while the retries are in flight", got)
+	}
+	for _, conversation := range groups {
+		if _, err := f.database.ReplayChannelDelivery(f.ctx, dead[conversation.ID].ID, conversation.InstanceID, later.Add(time.Second)); err != nil {
+			t.Fatalf("%s replay after continuation: %v", conversation.DisplayName, err)
+		}
+	}
+
+	// All three old bindings end the same way as terminal cleanup.
+	for _, conversation := range groups {
+		var state, reason string
+		if err := f.database.db.QueryRowContext(f.ctx, `SELECT state,exit_reason FROM channel_task_routes WHERE id=?`, oldRoutes[conversation.ID].ID).Scan(&state, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if state != "exited" || reason != channelTerminalRouteExitReason {
+			t.Fatalf("%s old route state=%s reason=%q, want the terminal release", conversation.DisplayName, state, reason)
+		}
+	}
+	// An explicit rebind of B1 still stops the finished Task's messages.
+	occupant := continuationB.ID
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupB1.ID, ExpectedOccupantTaskID: &occupant}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := enqueue(f.groupB1, "pending")
+	if got := claim(f.instanceB.ID, later.Add(5*time.Minute)); !slices.Equal(got, []string{fresh.ID}) {
+		t.Fatalf("claimed %v after an explicit rebind, want only the new binding's message", got)
+	}
+	if state := stateOf(retry[f.groupB1.ID].ID); state != "skipped" {
+		t.Fatalf("finished Task's retry state=%s after an explicit rebind", state)
+	}
+	if _, err := f.database.ReplayChannelDelivery(f.ctx, laterDead[f.groupB1.ID].ID, f.instanceB.ID, later.Add(6*time.Minute)); err == nil {
+		t.Fatal("replayed a finished Task's dead letter under an explicit new binding")
+	} else {
+		requireRouteError(t, err, ChannelRouteErrorRouteChanged)
+	}
+}
