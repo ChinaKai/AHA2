@@ -41,7 +41,7 @@ try {
   throw new Error("esbuild is not installed; run `npm ci` in web/ before building");
 }
 
-const moduleNames = ["api", "i18n", "icons", "types", "date_time", "lazy_page", "pet_bubble", "pet_character", "pet_navigation", "pet_inspection_settings", "pet_approvals", "pet_workbench", "pet_desk", "pet_lifecycle", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "hardware_terminal", "hardware_panel", "hardware_resources", "browser_kinds", "browser_login", "browser_resources", "browser_task_panel", "mail_cards", "mail_editor", "mail_resources", "mail_task", "resources", "desktop_panel", "task_tools", "mcp_page", "markdown", "conversation_ui", "ui_helpers", "model_health", "model_add", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "skill_groups", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "model_source_picker", "channels", "assistant", "backends", "onboarding", "pet_first_wake", "project_list", "workspace_viewer", "workspace_terminal", "terminal_assets", "command_palette", "main"];
+const moduleNames = ["api", "i18n", "icons", "types", "date_time", "lazy_page", "pet_bubble", "pet_character", "pet_navigation", "pet_inspection_settings", "pet_approvals", "pet_workbench", "pet_desk", "pet_lifecycle", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "hardware_terminal", "hardware_panel", "hardware_resources", "browser_kinds", "browser_login", "browser_resources", "browser_task_panel", "mail_cards", "mail_editor", "mail_resources", "mail_task", "resources", "desktop_panel", "task_tools", "mcp_page", "markdown", "conversation_ui", "ui_helpers", "model_health", "model_add", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "skill_groups", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "model_source_picker", "channels", "assistant", "backends", "onboarding", "onboarding_spotlight", "pet_first_wake", "project_list", "workspace_viewer", "workspace_terminal", "terminal_assets", "command_palette", "main"];
 
 async function writeAssets(target) {
   await mkdir(resolve(target, "vendor"), {recursive: true});
@@ -104,7 +104,7 @@ async function buildModules() {
     "model_add_dialog.js": ["api", "backends", "i18n", "icons", "model_add", "ui_helpers"],
     "model_selection.js": ["ui_helpers"],
     "ui_helpers.js": ["i18n"],
-    "onboarding.js": ["api", "i18n", "model_health"],
+    "onboarding.js": ["api", "i18n", "model_health", "onboarding_spotlight"],
     "pet_first_wake.js": ["api", "i18n", "terminal_assets"],
     "runtime_picker.js": ["i18n", "backends"],
     "task_agents.js": ["i18n", "icons", "runtime_picker", "ui_helpers"],

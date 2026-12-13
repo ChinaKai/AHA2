@@ -4228,25 +4228,12 @@ dialog.onboarding-dialog form.onboarding-form { padding: 0; }
 .onboarding-return-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 0 0 12px; padding: 10px 14px; border: 1px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-accent-soft); color: var(--color-accent-ink); }
 .onboarding-bar-hint { flex: 1 1 320px; min-width: 0; margin: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .onboarding-bar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.onboarding-tour { margin: 0 0 12px; padding: 12px 14px; border: 1px solid var(--color-border); border-left: 3px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-surface); }
-.onboarding-tour-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.onboarding-tour-head button { flex: none; white-space: nowrap; }
-.onboarding-tour h2 { margin: 0; font-size: 14px; }
-.onboarding-tour ol { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px 16px; margin: 8px 0 0; padding-inline-start: 18px; font-size: 13px; line-height: 1.5; }
-.onboarding-tour strong { display: block; }
-.onboarding-flow { display: grid; gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; counter-reset: onboarding-flow; }
-.onboarding-flow > li { padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); counter-increment: onboarding-flow; }
-.onboarding-flow > li.done { border-color: var(--color-success-ink); background: var(--color-success-soft); }
-.onboarding-body .onboarding-flow h4 { margin: 0 0 4px; color: var(--color-text); }
-.onboarding-flow h4::before { content: counter(onboarding-flow) ". "; }
-.onboarding-flow li.done h4::before { content: "✓ "; color: var(--color-success-ink); }
 .onboarding-summary .link-button { padding: 0 4px; border: 0; background: none; color: var(--color-accent-ink); font-size: inherit; text-decoration: underline; }
-/* On a Task page the bar and the tour share the screen with the Task: the
-   Task takes what is left instead of a full viewport, so the composer stays
-   in view. */
-body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) { display: flex; flex-direction: column; }
-body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > .task-screen { flex: 1 1 auto; min-height: 0; height: auto; }
-body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active .workspace > .onboarding-tour { flex: 0 0 auto; margin: 12px 28px 0; }
+/* On a Task page the bar shares the screen with the Task: the Task takes
+   what is left instead of a full viewport, so the composer stays in view. */
+body.task-view-active .workspace:has(> .onboarding-return-bar) { display: flex; flex-direction: column; }
+body.task-view-active .workspace:has(> .onboarding-return-bar) > .task-screen { flex: 1 1 auto; min-height: 0; height: auto; }
+body.task-view-active .workspace > .onboarding-return-bar { flex: 0 0 auto; margin: 12px 28px 0; }
 .onboarding-confirm { flex: 1 1 100%; padding: 10px 12px; border: 1px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-accent-soft); }
 .onboarding-confirm p { margin: 4px 0 0; font-size: 13px; line-height: 1.5; }
 @media (max-width: 760px) {
@@ -4257,37 +4244,53 @@ body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active
   .onboarding-progress-nav { padding-inline: 14px; }
   .onboarding-step-label { display: none; }
   .onboarding-progress .current .onboarding-step-label { display: inline; }
-  .onboarding-tour ol { grid-template-columns: minmax(0,1fr); }
-  body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active .workspace > .onboarding-tour { margin: 8px 8px 0; }
-  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) { height: calc(var(--visual-viewport-height) - var(--mobile-bottom-nav-height)); }
-  /* Short phones: the bar and the tour each keep to about a quarter of the
-     space above the bottom navigation and scroll inside it, so the Task's
-     composer stays in view and takes a tap (320x568 in English). */
-  body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active .workspace > .onboarding-tour { max-height: calc((var(--visual-viewport-height) - var(--mobile-bottom-nav-height)) * .24); overflow-y: auto; overscroll-behavior: contain; padding: 6px 10px; }
+  body.task-view-active .workspace > .onboarding-return-bar { margin: 8px 8px 0; }
+  body.task-view-active .workspace:has(> .onboarding-return-bar) { height: calc(var(--visual-viewport-height) - var(--mobile-bottom-nav-height)); }
+  /* Short phones: the bar keeps to about a quarter of the space above the
+     bottom navigation and scrolls inside it, so the Task's composer stays in
+     view and takes a tap (320x568 in English). */
+  body.task-view-active .workspace > .onboarding-return-bar { max-height: calc((var(--visual-viewport-height) - var(--mobile-bottom-nav-height)) * .24); overflow-y: auto; overscroll-behavior: contain; padding: 6px 10px; }
   body.task-view-active .workspace > .onboarding-return-bar { gap: 4px 8px; }
-  body.task-view-active .workspace > .onboarding-return-bar .onboarding-bar-hint, body.task-view-active .workspace > .onboarding-tour ol { font-size: 12px; line-height: 1.4; }
-  body.task-view-active .workspace > .onboarding-tour ol { gap: 4px; margin-top: 4px; }
-  body.task-view-active .workspace > .onboarding-tour .onboarding-tour-head { position: sticky; top: -6px; z-index: 1; background: var(--color-surface); }
+  body.task-view-active .workspace > .onboarding-return-bar .onboarding-bar-hint { font-size: 12px; line-height: 1.4; }
   .onboarding-grid, .onboarding-cards { grid-template-columns: minmax(0,1fr); }
 }
 /* Short landscape screens (667x375, 761x375): the Task alone needs most of
-   the height, but width is to spare, so the bar and the tour sit in a column
+   the height, but width is to spare, so the bar sits in a column
    beside it and the Task keeps its full height, composer included. A failed
    load notice and the banners keep their own full-width rows above. */
 @media (max-height: 480px) and (min-width: 560px) {
-  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) { display: grid; grid-template-columns: minmax(0,1fr) minmax(190px,32%); grid-template-rows: auto auto auto minmax(0,1fr); grid-template-areas: "status status" "banner banner" "task bar" "task tour"; }
-  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > :not(.onboarding-return-bar, .onboarding-tour, .resource-error, .banner-stack) { grid-area: task; min-height: 0; height: auto; }
-  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > .resource-error { grid-area: status; }
-  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > .banner-stack { grid-area: banner; }
+  body.task-view-active .workspace:has(> .onboarding-return-bar) { display: grid; grid-template-columns: minmax(0,1fr) minmax(190px,32%); grid-template-rows: auto auto auto minmax(0,1fr); grid-template-areas: "status status" "banner banner" "task bar" "task ."; }
+  body.task-view-active .workspace:has(> .onboarding-return-bar) > :not(.onboarding-return-bar, .resource-error, .banner-stack) { grid-area: task; min-height: 0; height: auto; }
+  body.task-view-active .workspace:has(> .onboarding-return-bar) > .resource-error { grid-area: status; }
+  body.task-view-active .workspace:has(> .onboarding-return-bar) > .banner-stack { grid-area: banner; }
   body.task-view-active .workspace > .onboarding-return-bar { grid-area: bar; margin: 8px 8px 0; max-height: none; }
-  body.task-view-active .workspace > .onboarding-tour { grid-area: tour; align-self: start; margin: 8px; max-height: calc(100% - 16px); overflow-y: auto; overscroll-behavior: contain; }
   body.task-view-active .workspace > .onboarding-return-bar .onboarding-bar-hint { flex-basis: 100%; }
-  body.task-view-active .workspace > .onboarding-tour ol { grid-template-columns: minmax(0,1fr); }
 }
 /* Short desktop windows give the Task its padding back as room. */
 @media (max-height: 480px) and (min-width: 761px) {
-  body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > .task-screen { padding: 8px 0 8px 8px; }
+  body.task-view-active .workspace:has(> .onboarding-return-bar) > .task-screen { padding: 8px 0 8px 8px; }
 }
+/* The spotlight (onboarding_spotlight.ts): the shade dims everything but
+   the hole its clip-path cuts, which also lets clicks through only there. */
+.ob-spot { position: fixed; inset: 0; z-index: 2147483000; pointer-events: none; }
+.ob-spot-shade { position: absolute; inset: 0; background: rgba(15,23,42,.52); pointer-events: auto; }
+dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
+.ob-spot-ring { position: absolute; border: 2px solid var(--color-accent); border-radius: var(--radius-card); box-shadow: 0 0 0 3px rgba(37,99,235,.28); animation: ob-spot-breathe 2.4s ease-in-out infinite; pointer-events: none; }
+@keyframes ob-spot-breathe { 0%,100% { box-shadow: 0 0 0 2px rgba(37,99,235,.32); } 50% { box-shadow: 0 0 0 7px rgba(37,99,235,.1); } }
+.ob-spot-missing .ob-spot-shade, .ob-spot-missing .ob-spot-ring { display: none; }
+.ob-spot-bubble { position: absolute; display: flex; flex-direction: column; width: min(360px,calc(100% - 16px)); max-height: calc(100% - 16px); overflow: hidden; padding: 12px 14px; border: 1px solid var(--color-border); border-radius: var(--radius-popover); background: var(--color-surface); color: var(--color-text); box-shadow: 0 12px 32px rgba(15,23,42,.24); pointer-events: auto; text-align: start; }
+@media (max-width: 559px) { .ob-spot-bubble { width: calc(100% - 16px); } }
+.ob-spot-progress { margin: 0 0 2px; color: var(--color-text-muted); font-size: 12px; }
+.ob-spot-bubble h2 { margin: 0 0 6px; font-size: 15px; line-height: 1.4; }
+.ob-spot-bubble h2:focus { outline: none; }
+.ob-spot-bubble > * { flex: none; }
+.ob-spot-bubble p { margin: 0 0 8px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.ob-spot-bubble #ob-spot-body { flex: 0 1 auto; min-height: 44px; overflow-y: auto; }
+.ob-spot-status { color: var(--color-danger-ink); font-weight: 600; }
+.ob-spot-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ob-spot-actions button { min-height: 32px; padding: 4px 12px; font-size: 13px; }
+.ob-spot-spacer { flex: 1 1 auto; }
+@media (prefers-reduced-motion: reduce) { .ob-spot-ring { animation: none; } }
 /* The pet settings page's first wake (pet_first_wake.ts). */
 .pet-first-wake[hidden], .pet-first-wake [hidden], .pet-first-identity[hidden] { display: none !important; }
 .pet-first-wake { display: grid; gap: 8px; margin-top: 10px; }

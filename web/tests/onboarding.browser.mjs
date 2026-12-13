@@ -5,10 +5,11 @@ import {resolve} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {pathToFileURL} from "node:url";
 
-// The setup guide (task-1099, reworked in task-1102): a centered four-step
-// dialog that hides behind a context bar at the top of the page instead of
-// closing for good, walks the real Projects and Tasks pages in step 3, shows a
-// quick tour on the first Task and asks before finishing. A fake server
+// The setup guide (task-1099, reworked in task-1102 and task-1106): a
+// centered four-step dialog that hides behind a context bar at the top of the
+// page instead of closing for good, sends the owner to the real pet settings,
+// Projects and Tasks pages (the spotlight walks there are covered in depth by
+// onboarding_walk.browser.mjs), tours the first Task and asks before finishing. A fake server
 // stands in for the onboarding API so the test can install a CLI, sign in,
 // add a workspace and create the first task between two reads.
 const root = resolve(import.meta.dirname, "../..");
@@ -64,6 +65,7 @@ function onboardingView() {
     proxy: proxySummary(),
     pet: {enabled: mock.pet.enabled, model_configured: mock.pet.enabled, model_available: mock.pet.enabled, activated: mock.pet.activated, name: mock.pet.name, task_id: mock.pet.enabled ? "task_pet" : undefined, model_label: mock.pet.enabled ? "Codex Work" : undefined},
     workspaces,
+    projects: [...new Set(workspaces.map(item => item.project_id))].map(id => ({id, name: id === remote.project_id ? remote.name : workspace.name, project_type: "git", workspace_count: 1})),
     // The remote host has its own DSH; the AHA host does not.
     workspace_sources: {[remote.id]: mock.remoteReady ? ["provider:model-dsh"] : [], [workspace.id]: ready.map(item => item.key)},
     workspace_git: {[remote.id]: true, [workspace.id]: mock.starterGit},
@@ -150,6 +152,7 @@ const server = createServer(async (request, response) => {
     mock.dismissedAt ||= new Date().toISOString();
     return json({ok: true});
   }
+  if (pathname === "/api/v1/onboarding/pet" && request.method === "GET") return json({ok: true, pet: onboardingView().pet});
   if (pathname === "/api/v1/onboarding/pet") {
     const payload = await body();
     mock.petRequests.push(payload);
@@ -369,11 +372,13 @@ try {
   assert.equal(await dialog.locator("#onboarding-next").isEnabled(), true);
   assert.equal(await codexRow.evaluate(element => element.classList.contains("ready")), true);
 
-  // 7. Step two offers only sources the pet runtime accepts. A Codex host
-  // login runs tasks but not the pet, and the guide says what to do.
+  // 7. Step two only explains and leads to the real pet settings (the walk
+  // there is onboarding_walk.browser.mjs). A Codex host login runs tasks but
+  // not the pet, and the guide says what to do.
   await dialog.locator("#onboarding-next").click();
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "1");
-  assert.deepEqual(await dialog.locator("#onboarding-pet-source option").allTextContents(), ["Antigravity (agy) · Host sign-in"]);
+  await dialog.locator("#onboarding-pet-go").waitFor();
+  assert.equal(await dialog.locator("#onboarding-pet-source, #onboarding-pet-wake").count(), 0, "the pet form lives on the settings page now");
   await dialog.locator("#onboarding-pet-codex-hint").getByText(/needs a managed account for official Codex/).waitFor();
   // Importing a Codex account on the Models page parks the guide behind a return bar.
   await dialog.locator("#onboarding-pet-codex-hint button").click();
@@ -392,22 +397,19 @@ try {
   await page.waitForFunction(() => !document.querySelector(".onboarding-return-bar"));
   assert.ok(mock.refreshReads > refreshes, "returning to the guide rechecks the environment");
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "1");
-  await dialog.locator('#onboarding-pet-source option[value="codex_account:acc1"]').waitFor({state: "attached"});
-  assert.equal(await dialog.locator("#onboarding-pet-codex-hint").count(), 0);
-  await dialog.locator("#onboarding-pet-source").selectOption("codex_account:acc1");
-  await dialog.locator("#onboarding-pet-name").fill("Mochi");
-  await dialog.locator("#onboarding-pet-personality").fill("quiet");
-  // Step three starts without any workspace.
+  await dialog.locator("#onboarding-pet-go").waitFor();
+  await dialog.locator("#onboarding-pet-codex-hint").waitFor({state: "detached"});
+  // Woken on the settings page (here: elsewhere); the guide's next read shows
+  // it, with no second wake button. Step three starts without any workspace.
   mock.noWorkspace = true;
-  await dialog.locator("#onboarding-pet-wake").click();
-  await dialog.locator("#onboarding-pet-ready").getByText("Your pet is ready · Mochi").waitFor();
-  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.account_mode, item.codex_account_id, item.wire_model, item.backend, item.name, item.personality]),
-    [["official", "managed", "acc1", "gpt-5", "codex", "Mochi", "quiet"]]);
-  // The request body is exactly what the server's OnboardingPetInput declares
-  // (internal/app/onboarding.go); its decoder refuses any other field, which
-  // is how backend/account_mode used to fail with invalid_json.
-  assert.deepEqual(Object.keys(mock.petRequests[0]).sort(),
-    ["account_mode", "agy_account_id", "backend", "claude_account_id", "codex_account_id", "model_id", "model_source", "name", "personality", "wire_model"]);
+  mock.pet = {enabled: true, activated: true, name: "Mochi"};
+  await dialog.locator('[data-onboarding-step="0"]').click();
+  refreshes = mock.refreshReads;
+  await dialog.locator("#onboarding-recheck").click();
+  while (mock.refreshReads === refreshes) await delay(20);
+  await dialog.locator('[data-onboarding-step="1"]').click();
+  await dialog.locator("#onboarding-pet-summary").getByText("Mochi").waitFor();
+  assert.equal(await dialog.locator("#onboarding-pet-go, #onboarding-pet-wake").count(), 0);
   assert.equal(await dialog.locator(".onboarding-progress li").nth(1).evaluate(element => element.classList.contains("done")), true);
 
   // A second tab follows the guide over BroadcastChannel.
@@ -415,34 +417,36 @@ try {
   await second.goto(url);
   await second.locator("dialog.onboarding-dialog[open]").waitFor();
 
-  // 8. Step three walks the real flow: no form inside the dialog, only where
-  // things stand and buttons to the Projects and Tasks pages.
+  // 8. Step three shows only the next thing to do. No project or workspace:
+  // creating the first task is disabled, with the reason.
   await dialog.locator("#onboarding-next").click();
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
-  await dialog.locator("#onboarding-workspace-empty").getByText(/No workspace yet/).waitFor();
+  await dialog.locator("#onboarding-workspace-empty").getByText(/No project yet/).waitFor();
   assert.equal(await dialog.locator("#onboarding-task-form, #onboarding-create-task, #onboarding-mode-starter").count(), 0, "the black-box task form is gone");
   const projectsButton = dialog.locator("#onboarding-projects");
-  assert.equal(await projectsButton.textContent(), "Create a project and workspace on the Projects page");
+  assert.equal(await projectsButton.textContent(), "Create a project on the Projects page");
   assert.equal(await projectsButton.evaluate(element => element.classList.contains("primary")), true);
-  assert.equal(await dialog.locator("#onboarding-next").count(), 0);
-  await dialog.locator("#onboarding-skip").waitFor();
+  assert.equal(await dialog.locator("#onboarding-tasks").isDisabled(), true);
+  assert.equal(await dialog.locator('[data-onboarding-step="3"]').isDisabled(), true, "step 4 before the first task");
+  assert.equal(await dialog.locator("#onboarding-next, #onboarding-skip").count(), 0, "the first task cannot be skipped");
   await projectsButton.click();
   await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
-  await page.locator(".onboarding-return-bar[data-onboarding-page=\"projects\"]").getByText(/Choose New project first/).waitFor();
+  await page.locator('.onboarding-return-bar[data-onboarding-page="project-active"]').waitFor();
+  await page.locator(".ob-spot-bubble #ob-spot-title").getByText("Create a project").waitFor();
   assert.equal(mock.dismissedAt, null);
-  // The owner adds a workspace there, then follows the bar to the Tasks page.
+  // The owner adds a workspace there (onboarding_walk covers the walk), then returns.
   mock.noWorkspace = false;
-  await returnBar.getByRole("button", {name: "Go to Tasks"}).click();
-  await page.locator(".onboarding-return-bar[data-onboarding-page=\"tasks\"]").getByText(/Choose Create Task at the top right/).waitFor();
   await returnBar.getByRole("button", {name: "Return to setup"}).click();
   await dialog.waitFor();
-  await dialog.locator("#onboarding-workspace-ready").getByText("Ready: 1 workspace(s) (Build box).").waitFor();
+  await dialog.locator("#onboarding-workspace-ready").getByText("Ready: project “Build box” · workspace “Build box”").waitFor();
+  assert.equal(await page.locator(".ob-spot").count(), 0, "no spotlight over the guide");
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
-  assert.equal(await dialog.locator("#onboarding-projects").textContent(), "Open the Projects page");
+  assert.equal(await dialog.locator("#onboarding-projects").count(), 0, "Go to Projects is gone once ready");
   assert.equal(await dialog.locator("#onboarding-tasks").evaluate(element => element.classList.contains("primary")), true);
   await dialog.locator("#onboarding-tasks").click();
   await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
-  await page.locator(".onboarding-return-bar[data-onboarding-page=\"tasks\"]").waitFor();
+  await page.locator('.onboarding-return-bar[data-onboarding-page="task-active"]').waitFor();
+  await page.locator(".ob-spot-bubble #ob-spot-title").getByText("Create a task").waitFor();
   // The first task is made on the Tasks page, not through the guide's API.
   mock.firstTask = true;
   await returnBar.getByRole("button", {name: "Return to setup"}).click();
@@ -451,18 +455,16 @@ try {
   assert.equal(await dialog.locator("#onboarding-next").textContent(), "Next: Ready");
   assert.equal(mock.taskRequests.length, 0, "step 3 no longer creates tasks itself");
 
-  // 9. Opening the first task keeps the guide: the return bar says what this
-  // page is, and a quick tour sits on top until "Got it".
+  // 9. Opening the first task keeps the guide and tours it area by area.
   await dialog.locator("#onboarding-open-task").click();
   await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
-  const taskBar = page.locator(".onboarding-return-bar[data-onboarding-page=\"task-first\"]");
-  await taskBar.getByText(/This is your first task/).waitFor();
-  const tour = page.locator(".onboarding-tour");
-  await tour.waitFor();
-  assert.equal(await tour.locator("li").count(), 3);
-  assert.match(await tour.innerText(), /Conversation[\s\S]*Side panel[\s\S]*Extensions/);
+  const taskBar = page.locator('.onboarding-return-bar[data-onboarding-page="tour-active"]');
+  await taskBar.waitFor();
+  const spotTitle = page.locator(".ob-spot-bubble #ob-spot-title");
+  await spotTitle.getByText("Conversation").waitFor();
+  assert.equal(await page.locator(".ob-spot-progress").textContent(), "Step 1 of 5");
   assert.equal(mock.dismissedAt, null, "opening the first task must not end the guide");
-  // The Task shares the screen with the bar and the tour: its composer stays in view.
+  // The Task shares the screen with the bar: its composer stays in view.
   const composerFits = target => target.evaluate(() => {
     const composer = document.querySelector("#message-form").getBoundingClientRect();
     const nav = document.querySelector(".bottom-nav");
@@ -470,18 +472,14 @@ try {
     return composer.bottom <= limit + 1 ? true : {composer: composer.bottom, limit};
   });
   assert.equal(await composerFits(page), true, "desktop composer pushed off screen");
-  await tour.getByRole("button", {name: "Got it"}).click();
-  await tour.waitFor({state: "detached"});
+  await page.locator(".ob-spot-bubble").getByRole("button", {name: "Skip the tour"}).click();
+  await page.locator(".ob-spot").waitFor({state: "detached"});
   assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.tour-seen")), "1");
-  await taskBar.waitFor();
-  // With the tour gone the bar no longer points at it.
-  assert.doesNotMatch(await taskBar.innerText(), /quick tour/i);
   // Back from the first task the guide goes on with the last step.
-  await taskBar.getByRole("button", {name: "Return to setup"}).click();
+  await page.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
   await dialog.waitFor();
   await dialog.locator(".onboarding-summary").waitFor();
   assert.equal(await dialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "3");
-  assert.equal(await page.locator(".onboarding-tour").count(), 0, "the tour stays away once acknowledged");
 
   // 10. Step four: one primary button, no duplicate "Open first task".
   assert.match(await dialog.locator(".onboarding-summary").innerText(), /Codex · Host sign-in[\s\S]*Mochi[\s\S]*Read the README · Waiting for input/);
@@ -560,9 +558,11 @@ try {
   // to a finished guide: a reload keeps it, and its step (task-1104 review).
   const reopened = second.locator("dialog.onboarding-dialog[open]");
   await reopened.locator('[data-onboarding-step="2"]').click();
-  await reopened.locator("#onboarding-projects").click();
+  await reopened.locator("#onboarding-task-created").waitFor();
+  assert.equal(await reopened.locator("#onboarding-projects, #onboarding-tasks").count(), 0, "an existing first task needs no second one");
+  await reopened.locator("#onboarding-park").click();
   await second.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
-  await second.locator('.onboarding-return-bar[data-onboarding-page="projects"]').waitFor();
+  await second.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
   await second.reload();
   await second.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
   await second.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
@@ -611,7 +611,7 @@ try {
 
   // 14. The pet runs on an SSH host that has agy while the AHA host has no
   // CLI at all: the source is not ready for local tasks but pet_supported,
-  // so the guide opens on step 2, offers it and wakes the pet with it.
+  // so the guide opens on step 2 and hands that source to the pet settings.
   Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, remoteReady: false, codexAccount: false, petOnSSH: true, petRequests: []});
   mock.cli = {claude: false, codex: false, agy: false, dsh: false};
   mock.pet = {enabled: false, activated: false, name: ""};
@@ -620,22 +620,24 @@ try {
   const sshPage = await sshPet.newPage();
   await sshPage.goto(url);
   const sshDialog = sshPage.locator("dialog.onboarding-dialog[open]");
-  await sshDialog.locator("#onboarding-pet-source").waitFor();
+  await sshDialog.locator("#onboarding-pet-go").waitFor();
   assert.equal(await sshDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "1");
-  assert.deepEqual(await sshDialog.locator("#onboarding-pet-source option").allTextContents(), ["Antigravity (agy) · Host sign-in"]);
   await sshDialog.locator('[data-onboarding-step="0"]').click();
   await sshDialog.locator("#onboarding-pet-remote-ready").getByText(/the pet's workspace can run a CLI/).waitFor();
   assert.equal(await sshDialog.locator('.onboarding-backend[data-backend="agy"]').evaluate(element => element.classList.contains("ready")), false);
   await sshDialog.locator("#onboarding-next").click();
-  await sshDialog.locator("#onboarding-pet-wake").click();
-  await sshDialog.locator("#onboarding-pet-ready").waitFor();
-  assert.deepEqual(mock.petRequests.map(item => [item.model_source, item.wire_model, item.agy_account_id || ""]), [["agy_native", "default", ""]]);
+  await sshDialog.locator("#onboarding-pet-go").click();
+  await sshPage.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+  assert.deepEqual(await sshPage.evaluate(() => JSON.parse(sessionStorage.getItem("aha2.onboarding.pet-source"))),
+    {model_source: "agy_native", model_id: "", wire_model: "default", codex_account_id: "", claude_account_id: "", agy_account_id: ""});
+  assert.equal(mock.petRequests.length, 0, "the guide never wakes the pet itself");
   await sshPet.close();
   // 15. On a phone, the first task opened straight from the Tasks page,
   // created after the guide's last read: opening it re-reads the guide once,
   // and the bar and the quick tour follow.
   // The Chinese copy this time.
-  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, petRequests: [], language: "zh-CN"});
+  // The remote host can run DSH again, so its workspace is usable.
+  Object.assign(mock, {dismissedAt: null, task: false, firstTask: false, petRequests: [], language: "zh-CN", remoteReady: true});
   mock.pet = {enabled: true, activated: true, name: "Mochi"};
   const fromList = await browser.newContext({locale: "zh-CN", viewport: {width: 390, height: 800}});
   await fromList.addCookies([{name: "onboarding-test", value: "1", url}]);
@@ -648,28 +650,59 @@ try {
   assert.equal(await listDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2");
   assert.equal(await listDialog.locator("#onboarding-park").textContent(), "暂时收起");
   await listDialog.locator("#onboarding-tasks").click();
-  await listPage.locator('.onboarding-return-bar[data-onboarding-page="tasks"]').getByText(/点右上角「创建任务」/).waitFor();
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="task-active"]').getByText(/按高亮创建/).waitFor();
+  const listBubble = listPage.locator(".ob-spot-bubble");
+  await listBubble.locator("#ob-spot-title").getByText("创建任务").waitFor();
   // The task exists, but the guide has not seen it yet.
   Object.assign(mock, {firstTask: true, guideMissesFirstTask: true});
   await listPage.reload();
-  await listPage.locator('.onboarding-return-bar[data-onboarding-page="tasks"]').waitFor();
+  await listBubble.locator("#ob-spot-title").getByText("创建任务").waitFor();
   mock.guideMissesFirstTask = false;
+  // Hidden for free use: the task list takes clicks again.
+  await listBubble.getByRole("button", {name: "暂时收起"}).click();
+  await listPage.locator(".ob-spot").waitFor({state: "detached"});
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="task-paused"]').getByRole("button", {name: "继续引导"}).waitFor();
   // The re-read answers well after the Task page is drawn: its answer alone
-  // has to turn the generic bar into the first-task bar with the tour.
+  // has to turn this into the first task, with its tour.
   mock.slowPlainRead = true;
   await listPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
   await listPage.locator("#message-form").waitFor();
-  await listPage.waitForFunction(() => document.querySelector(".onboarding-return-bar")?.dataset.onboardingPage === "other" || document.querySelector('.onboarding-return-bar[data-onboarding-page="parked"]'));
-  assert.equal(await listPage.locator(".onboarding-tour").count(), 0, "the guide has not seen the first task yet");
-  await listPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').getByText(/这是你的首个任务/).waitFor({timeout: 5000});
+  assert.equal(await listPage.locator(".ob-spot").count(), 0, "the guide has not seen the first task yet");
+  await listPage.locator('.onboarding-return-bar[data-onboarding-page="tour-active"]').getByText(/首个任务导览中/).waitFor({timeout: 5000});
   mock.slowPlainRead = false;
-  await listPage.locator(".onboarding-tour").getByText("首个任务速览").waitFor();
-  assert.match(await listPage.locator(".onboarding-tour").innerText(), /主对话区[\s\S]*右侧面板[\s\S]*扩展能力/);
-  assert.equal(await listPage.locator(".onboarding-tour").getByRole("button", {name: "知道了"}).count(), 1);
+  await listBubble.locator("#ob-spot-title").getByText("主对话").waitFor();
+  assert.equal(await listBubble.getByRole("button", {name: "跳过介绍"}).count(), 1);
   assert.equal(await composerFits(listPage), true, "phone composer hidden behind the bottom navigation");
-  await listPage.locator(".onboarding-tour").getByRole("button", {name: "知道了"}).click();
-  await listPage.locator(".onboarding-tour").waitFor({state: "detached"});
-  assert.doesNotMatch(await listPage.locator(".onboarding-return-bar").innerText(), /速览/, "the bar still points at a tour that is gone");
+  // Area by area on a phone: the bubble stays on screen and off the area.
+  const titles = [];
+  for (let index = 0; index < 5; index++) {
+    const title = await listBubble.locator("#ob-spot-title").textContent();
+    titles.push(title);
+    const layout = await listPage.evaluate(() => {
+      const bubble = document.querySelector(".ob-spot-bubble").getBoundingClientRect();
+      const ring = document.querySelector(".ob-spot-ring").getBoundingClientRect();
+      const missing = document.querySelector(".ob-spot").classList.contains("ob-spot-missing");
+      const overlap = !missing && bubble.left < ring.right - 1 && ring.left < bubble.right - 1 && bubble.top < ring.bottom - 1 && ring.top < bubble.bottom - 1;
+      const inside = bubble.left >= 0 && bubble.top >= 0 && bubble.right <= innerWidth + 1 && bubble.bottom <= innerHeight + 1;
+      return {ok: inside && (!overlap || ring.height > innerHeight * 0.6), inside, overlap, missing, bubble: [bubble.top, bubble.bottom].map(Math.round), ring: [ring.top, ring.bottom].map(Math.round)};
+    });
+    assert.equal(layout.ok, true, `phone tour ${title}: ${JSON.stringify(layout)}`);
+    if (index === 1) {
+      // The follow-up step leaves the composer usable.
+      const hit = await listPage.evaluate(() => {
+        const input = document.querySelector("#message-form textarea").getBoundingClientRect();
+        const x = input.left + input.width / 2, y = input.top + Math.min(input.height / 2, 12);
+        return {ok: document.elementFromPoint(x, y) === document.querySelector("#message-form textarea"), x, y};
+      });
+      assert.equal(hit.ok, true, `composer covered during its tour step ${JSON.stringify(hit)}`);
+    }
+    const last = index === 4;
+    await listBubble.getByRole("button", {name: last ? "完成导览" : "下一步", exact: true}).click();
+    if (!last) await listPage.waitForFunction(previous => document.querySelector("#ob-spot-title")?.textContent !== previous, title);
+  }
+  assert.deepEqual(titles, ["主对话", "追问和纠偏", "任务状态与控制", "目标、工作区与改动", "扩展能力"]);
+  await listPage.locator(".ob-spot").waitFor({state: "detached"});
+  assert.doesNotMatch(await listPage.locator(".onboarding-return-bar").innerText(), /导览中/, "the bar still points at a tour that is gone");
   assert.equal(mock.dismissedAt, null);
   assert.deepEqual(listErrors, []);
   await fromList.close();
@@ -687,16 +720,17 @@ try {
   const parkTo = async target => {
     await target.goto(url);
     const guide = target.locator("dialog.onboarding-dialog[open]");
-    await guide.locator("#onboarding-pet-source").waitFor();
+    await guide.locator("#onboarding-pet-go").waitFor();
     await guide.locator("#onboarding-skip").click();
     await guide.locator("#onboarding-projects").click();
-    await target.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+    await target.locator('.onboarding-return-bar[data-onboarding-page="project-active"]').waitFor();
     return guide;
   };
   const parkedPage = await parkedContext.newPage();
   const parkedDialog = await parkTo(parkedPage);
   await parkedPage.reload();
-  await parkedPage.locator('.onboarding-return-bar[data-onboarding-page="projects"]').getByText(/Choose New project first/).waitFor();
+  await parkedPage.locator('.onboarding-return-bar[data-onboarding-page="project-active"]').waitFor();
+  await parkedPage.locator(".ob-spot-bubble #ob-spot-title").getByText("Create a project").waitFor();
   // Two more tabs park the same guide and miss the finish.
   const missing = await parkedContext.newPage();
   await parkTo(missing);
@@ -710,7 +744,12 @@ try {
   await parkedPage.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
   await parkedDialog.waitFor();
   assert.equal(await parkedDialog.locator('[aria-current="step"]').getAttribute("data-onboarding-step"), "2", "back to step 3 after the reload");
-  await parkedDialog.locator('[data-onboarding-step="3"]').click();
+  // Only a first task opens the last step; then the guide can finish.
+  assert.equal(await parkedDialog.locator('[data-onboarding-step="3"]').isDisabled(), true);
+  Object.assign(mock, {noWorkspace: false, firstTask: true});
+  await parkedDialog.locator('[data-onboarding-step="0"]').click();
+  await parkedDialog.locator("#onboarding-recheck").click();
+  await parkedDialog.locator('[data-onboarding-step="3"]:not([disabled])').click();
   await parkedDialog.locator("#onboarding-finish").click();
   await parkedDialog.locator("#onboarding-finish-confirm").click();
   await parkedPage.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
@@ -783,8 +822,8 @@ try {
   await parkedContext.close();
 
   // 17. Narrow phones in English (task-1104 review): with the return bar and
-  // the quick tour on the first task, the composer stays above the bottom
-  // navigation and takes a tap.
+  // the tour on the first task, the composer stays above the bottom
+  // navigation and takes a tap on its tour step.
   for (const [width, height] of [[320, 568], [360, 640], [667, 375], [761, 375]]) {
     // Short screens also get a failed load notice (Projects answers 503): it
     // must keep its own row, with Retry in reach, beside the guide's column.
@@ -797,8 +836,9 @@ try {
     const narrowPage = await narrow.newPage();
     await narrowPage.goto(`${url}/#tasks`);
     await narrowPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
-    await narrowPage.locator('.onboarding-return-bar[data-onboarding-page="task-first"]').waitFor();
-    await narrowPage.locator(".onboarding-tour").waitFor();
+    await narrowPage.locator('.onboarding-return-bar[data-onboarding-page="tour-active"]').waitFor();
+    const narrowBubble = narrowPage.locator(".ob-spot-bubble");
+    await narrowBubble.locator("#ob-spot-title").getByText("Conversation").waitFor();
     await delay(300);
     if (failing503) {
       const retry = await narrowPage.locator("#retry-view-data").evaluate(button => {
@@ -814,17 +854,11 @@ try {
       assert.ok(mock.projectReads > reads, "Retry read the projects again");
       await delay(200);
     }
-    // The tour is one column, inside the screen, and scrolls to its end.
-    const tourLayout = await narrowPage.locator(".onboarding-tour").evaluate(tour => {
-      const list = tour.querySelector("ol");
-      tour.scrollTop = tour.scrollHeight;
-      const box = tour.getBoundingClientRect(), last = list.lastElementChild.getBoundingClientRect();
-      const columns = getComputedStyle(list).gridTemplateColumns.split(" ").length;
-      const overflowX = tour.scrollWidth > tour.clientWidth + 1 || [...list.children].some(item => item.scrollWidth > item.clientWidth + 1);
-      return {ok: columns === 1 && !overflowX && last.bottom <= box.bottom + 1 && box.bottom <= innerHeight + 1, columns, overflowX, last: Math.round(last.bottom), box: Math.round(box.bottom), innerHeight};
-    });
-    assert.equal(tourLayout.ok, true, `${width}x${height}: tour cut off ${JSON.stringify(tourLayout)}`);
-    await narrowPage.locator(".onboarding-tour").evaluate(tour => { tour.scrollTop = 0; });
+    // The follow-up step: the composer stays above the bottom navigation,
+    // takes a tap through the spotlight, and the bubble keeps off it.
+    await narrowBubble.getByRole("button", {name: "Next", exact: true}).click();
+    await narrowBubble.locator("#ob-spot-title").getByText("Follow up and correct course").waitFor();
+    await delay(300);
     const reach = await narrowPage.evaluate(() => {
       const input = document.querySelector("#message-form textarea");
       const rect = input.getBoundingClientRect();
@@ -837,15 +871,19 @@ try {
       const back = document.querySelector(".onboarding-return-bar [data-onboarding-return]").getBoundingClientRect();
       const bar = document.querySelector(".onboarding-return-bar").getBoundingClientRect();
       const backVisible = back.top >= bar.top - 1 && back.bottom <= bar.bottom + 1;
-      return {ok: rect.top >= 0 && rect.bottom <= limit + 1 && input === hit && backVisible, backVisible, x, y,
-        input: [Math.round(rect.top), Math.round(rect.bottom)], limit: Math.round(limit), bar: box(".onboarding-return-bar"), tour: box(".onboarding-tour"), screen: box(".task-screen"), hit: hit?.className || hit?.tagName};
+      const bubble = document.querySelector(".ob-spot-bubble").getBoundingClientRect();
+      const form = document.querySelector("#message-form").getBoundingClientRect();
+      const bubbleClear = bubble.bottom <= form.top + 1 || bubble.top >= form.bottom - 1;
+      const bubbleInside = bubble.top >= 0 && bubble.bottom <= innerHeight + 1 && bubble.left >= 0 && bubble.right <= innerWidth + 1;
+      return {ok: rect.top >= 0 && rect.bottom <= limit + 1 && input === hit && backVisible && bubbleClear && bubbleInside, backVisible, bubbleClear, bubbleInside, x, y,
+        input: [Math.round(rect.top), Math.round(rect.bottom)], limit: Math.round(limit), bar: box(".onboarding-return-bar"), bubble: box(".ob-spot-bubble"), screen: box(".task-screen"), hit: hit?.className || hit?.tagName};
     });
     assert.equal(reach.ok, true, `${width}x${height}: composer out of reach ${JSON.stringify(reach)}`);
     await narrowPage.mouse.click(reach.x, reach.y);
     assert.equal(await narrowPage.evaluate(() => document.activeElement === document.querySelector("#message-form textarea")), true, `${width}x${height}: tapping the composer did not focus it`);
-    // The tour still closes from its own button.
-    await narrowPage.locator(".onboarding-tour").getByRole("button", {name: "Got it"}).click();
-    await narrowPage.locator(".onboarding-tour").waitFor({state: "detached"});
+    // The tour can be skipped from its bubble.
+    await narrowBubble.getByRole("button", {name: "Skip the tour"}).click();
+    await narrowPage.locator(".ob-spot").waitFor({state: "detached"});
     // Step four words the task status as the task list does, in English too.
     const [status, label] = ({320: ["preparing", "Preparing"], 360: ["blocked", "Blocked"], 667: ["queued", "Queued"]})[width] || ["interrupted", "Interrupted"];
     firstTask.status = status;
@@ -854,7 +892,7 @@ try {
     firstTask.status = "waiting_user";
     await narrow.close();
   }
-  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 3 real Projects→Tasks flow, first-task tour and return to step 4, finish confirmation with reopen hints, full wake payload keys, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, pet-supported sources, first task opened from the Tasks list with a late guide read, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload (also of a reopened guide), finish missed by a parked tab with a slow or failed first read, palette open during that read, 320x568/360x640/667x375/761x375 composer reachable, failed-load Retry and one-column tour on short screens, shared status words)");
+  console.log("Onboarding dialog flow passed (hide-for-now bar with page hints for models/projects/tasks/first task, step 2 leads to pet settings with the step-1 source, step 3 disabled until a usable workspace and no step-4 bypass, project/task walks start under the spotlight, first-task tour and return to step 4, finish confirmation with reopen hints, centered, ui-scale 1.5, phone, network check fold/unfold and ordering, proxy kept/changed/cleared, 4 install commands on Linux and Windows, refused clipboard, remote-only sources unlock the steps, pet on an SSH host with agy only there, stale read vs Recheck, first task opened from the Tasks list with a late guide read after hiding the walk, phone tour area by area, return bar, dismissal without onboarding.css, palette reopen, two tabs, parked step kept over a reload (also of a reopened guide), finish missed by a parked tab with a slow or failed first read, palette open during that read, 320x568/360x640/667x375/761x375 composer reachable on its tour step with the bubble clear, failed-load Retry reachable under the spotlight, shared status words)");
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

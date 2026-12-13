@@ -508,6 +508,7 @@ export interface OnboardingView {
   starter_git?: boolean;
   proxy?: {mode: string; enabled: boolean; address?: string};
   pet?: OnboardingPet;
+  projects?: {id: string; name: string; project_type: string; workspace_count: number; created_at?: string}[];
   workspaces: Workspace[];
   task_id?: string;
   task_workspace_id?: string;
@@ -516,6 +517,7 @@ export interface OnboardingView {
   first_task_id?: string;
   first_task_title?: string;
   first_task_status?: string;
+  first_task_workspace_id?: string;
 }
 
 /** The pet part of the setup guide; intro_* describe the first self-introduction. */

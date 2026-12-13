@@ -2,6 +2,7 @@ import {api} from "./api.js";
 import {SUPPORTED_BACKENDS} from "./backends.js";
 import {currentLocale, t as translate} from "./i18n.js";
 import {createModelHealthState, forgetModelHealth, runModelHealthCheck} from "./model_health.js";
+import {Spotlight, type SpotAction, type SpotStep} from "./onboarding_spotlight.js";
 import type {OnboardingSource, OnboardingView} from "./types.js";
 
 // The setup guide is a lazily loaded chunk: its copy, markup and styles
@@ -76,36 +77,40 @@ const copy: Record<string, Record<string, string>> = {
     "testOK": "连通性测试通过。",
     "testFailed": "测试未通过，可以先继续，稍后在模型页排查。",
     "petIntro": "宠物是你的分身：替你盯任务进度、整理要你决定的事，也能陪你聊天。",
-    "petModel": "宠物使用的模型",
-    "petName": "名字（可选）",
-    "petNameHint": "留空就让宠物自己起名",
-    "petPersonality": "性格偏好（可选）",
-    "petPersonalityHint": "例如：话少、靠谱",
-    "petWake": "保存并唤醒宠物",
-    "petBusy": "正在唤醒宠物…",
+    "petGoIntro": "接下来打开真实的宠物设置页，按高亮依次选形象、起名（可选）、选模型，由你亲自启用并唤醒。唤醒后它会做一次自我介绍。这一步可以跳过。",
+    "petGo": "前往宠物设置",
+    "petAwake": "宠物已唤醒",
+    "petNameLabel": "名字",
+    "petModelLabel": "模型",
+    "petStatusLabel": "状态",
+    "petUnnamed": "还没起名",
+    "petOn": "已启用，在后台工作",
+    "petOff": "已停用",
+    "petModelNone": "未配置",
+    "petSettings": "打开宠物设置",
     "petReady": "宠物已就绪{name}",
-    "petWaking": "宠物已唤醒，正在做自我介绍。",
-    "petFailed": "宠物唤醒失败：{message}",
-    "petCurrent": "当前模型：{label}",
     "petNoSource": "还没有宠物能用的模型。",
     "petNeedsCodexAccount": "宠物用 Codex 官方模型时需要托管账号，本机 Codex 登录只能跑普通任务。请到模型页导入 Codex 账号，或改选其他已就绪来源。",
-    "flowIntro": "这一步按 AHA2 的真实流程走一遍：先在项目页建项目和工作区，再到任务页创建任务。引导会先收起，页面顶部的引导条会提示下一步。",
-    "flowWorkspace": "准备项目与工作区",
-    "flowWorkspaceEmpty": "还没有可用的工作区。在项目页点「新建项目」，再为它配置本机目录或 WSL/SSH 远程目录作为工作区。",
-    "flowWorkspaceReady": "已就绪：{n} 个工作区（{names}）。",
-    "goProjectsCreate": "前往项目页创建项目与工作区",
-    "goProjects": "前往项目页",
-    "flowTask": "创建首个任务",
-    "flowTaskHint": "在任务页点右上角「创建任务」，选择项目、工作区和模型，发出第一个任务。",
+    "step3Intro": "第一个任务要在某个项目的工作区里运行。引导按实际进度只带你做缺的那一步：先在项目页准备项目和工作区，再到任务页创建任务。",
+    "needProject": "还没有项目。先到项目页新建一个项目，再为它添加工作区。",
+    "needWorkspace": "项目「{project}」还没有工作区。到项目页为它添加本机、WSL 或 SSH 目录。",
+    "needUsable": "现有工作区还不能运行已就绪的模型来源（例如远程主机没装对应 CLI）。到项目页检查，或另加一个工作区。",
+    "goNewProject": "前往项目页，新建项目",
+    "goAddWorkspace": "前往项目页，添加工作区",
+    "taskDisabledReason": "要先有项目和可用的工作区，才能创建首个任务。",
+    "readyLine": "已就绪：项目「{project}」· 工作区「{workspace}」",
     "goTasks": "前往任务页创建首个任务",
+    "taskHint": "在任务页按高亮点「创建任务」，确认项目、工作区、模型和运行方式，填好内容后由你确认创建。",
     "taskCreated": "首个任务已创建：{title}",
     "openTask": "打开首个任务",
     "nextReady": "下一步：准备就绪",
     "summary": "已经配好的",
     "summaryModel": "模型",
     "summaryPet": "宠物",
+    "summaryProject": "项目和工作区",
     "summaryTask": "首个任务",
     "summaryNone": "未设置",
+    "summaryPetNone": "未唤醒",
     "sayHello": "和宠物打招呼",
     "open": "打开",
     "finish": "完成引导",
@@ -126,16 +131,86 @@ const copy: Record<string, Record<string, string>> = {
     "barProjects": "先点「新建项目」，再为它配置本机或远程（WSL/SSH）工作区目录。配好后可以去「任务」页创建首个任务，或点右侧「返回首装引导」。",
     "barGoTasks": "去任务页",
     "barTasks": "点右上角「创建任务」，选择刚建好的项目、工作区和模型，发出你的第一个任务。",
-    "barTask": "这是你的首个任务。看完下方速览后，点「返回首装引导」进入最后一步。",
     "barTaskSeen": "这是你的首个任务。点「返回首装引导」进入最后一步。",
-    "tourTitle": "首个任务速览",
-    "tourChatLabel": "主对话区",
-    "tourChat": "实时查看 Agent 的思考过程、工具调用和最终回复；底部输入框随时追问或纠偏。",
-    "tourPanelLabel": "右侧面板",
-    "tourPanel": "查看当前任务的目标、模型、权限、工作区状态和代码改动。",
-    "tourExtendLabel": "扩展能力",
-    "tourExtend": "按需在顶部或右侧接入知识库、内置浏览器、硬件调试或邮箱。",
-    "tourDismiss": "知道了",
+    "barResume": "继续引导",
+    "barPaused": "引导已暂时收起，页面可以自由使用。",
+    "barPetFlow": "宠物设置引导中：按高亮依次完成形象、名字、模型、启用和唤醒。",
+    "barPetAway": "宠物设置引导还没做完。",
+    "barGoPet": "回到宠物设置",
+    "barPetDone": "宠物已唤醒。以后点页面右下角的宠物和它聊天，或从侧栏「宠物」打开工作台。",
+    "barPetReturn": "返回首装引导，创建首个任务",
+    "barProjectFlow": "项目引导中：按高亮准备项目和工作区。",
+    "barProjectAway": "项目和工作区还没准备好。",
+    "barGoProjects": "回到项目页",
+    "barProjectDone": "项目「{project}」和工作区「{workspace}」已就绪。回到首装引导创建首个任务。",
+    "barTaskFlow": "任务引导中：按高亮创建你的第一个任务。",
+    "barTaskAway": "首个任务还没创建。",
+    "barGoTaskPage": "回到任务页",
+    "barTourFlow": "首个任务导览中，随时可以跳过，任务照常运行。",
+    "barTourDone": "导览结束，任务会继续运行。点「返回首装引导」进入最后一步。",
+    "spotHide": "暂时收起",
+    "spotNext": "下一步",
+    "spotProgress": "第 {n} / {total} 步",
+    "spotRegion": "首装引导提示",
+    "spPetLookTitle": "选一个形象",
+    "spPetLook": "点一个喜欢的形象，它会出现在页面右下角。只改外观、不影响能力；不选就用当前这个。",
+    "spPetIdTitle": "名字和性格（可选）",
+    "spPetId": "可以给它起个名字、写几句性格偏好；都留空也行，它会在第一次自我介绍时自己起名。",
+    "spPetModelTitle": "选宠物用的模型",
+    "spPetModel": "宠物聊天和自主工作都用这个模型。第一步选的来源宠物能用时已带入，已有的可用选择会保留。Codex 官方模型需要托管账号。",
+    "spPetEnableTitle": "由你亲自启用",
+    "spPetEnable": "打开「启用宠物」开关。启用后它会在后台按巡检间隔自主查看任务、整理要你决定的事，每次工作都会调用模型、消耗额度；能做什么以页面上的「权限」开关为准，引导不会替你改。",
+    "spPetWakeTitle": "保存并第一次唤醒",
+    "spPetWake": "点「保存并唤醒」：先保存这页的设置，再让宠物用选好的模型做一次自我介绍。",
+    "spPetWakeFailed": "没有唤醒成功。按页面上的提示改好后，可以再点一次。",
+    "spPetMissing": "宠物设置还在加载，或这一步的内容暂时不在页面上。",
+    "spProjNewTitle": "新建项目",
+    "spProjNew": "点「新建项目」。项目把同一件事的工作区和任务归在一起。",
+    "spProjNameTitle": "给项目取名",
+    "spProjName": "填一个好认的名字，例如仓库名或要做的事；描述可以不填。",
+    "spProjTypeTitle": "选项目类型",
+    "spProjType": "普通文件夹适合任意目录；Git 仓库会记录默认分支，任务可以用独立 worktree 隔离改动。",
+    "spProjCreateTitle": "创建项目",
+    "spProjCreate": "确认后点「创建项目」。失败时对话框里会提示原因，改好再点即可。",
+    "spProjEnterTitle": "进入项目",
+    "spProjEnter": "点开项目「{project}」，在里面为它添加工作区。",
+    "spWsAddTitle": "添加工作区",
+    "spWsAdd": "点「添加 Workspace」。工作区是 Agent 实际读写文件的目录。",
+    "spWsWhereTitle": "选在哪台机器上运行",
+    "spWsWhere": "本地 + native：AHA 所在电脑上的目录；本地 + WSL：Windows 上的 Linux 子系统；远程 + SSH：另一台服务器，要填主机和用户。Agent 的 CLI 要装在那台机器上。",
+    "spWsPathTitle": "填写目录",
+    "spWsPath": "Root Path 填那台机器上已有目录的绝对路径，例如 /home/me/project 或 E:\\project；名称随意。",
+    "spWsSaveTitle": "保存工作区",
+    "spWsSave": "点「添加 Workspace」。AHA 会检测目录和 CLI，失败时对话框里会提示，改好再保存。",
+    "spProjMissing": "回到项目页继续这一步。",
+    "spTaskNewTitle": "创建任务",
+    "spTaskNew": "点「创建任务」打开表单。",
+    "spTaskWhereTitle": "选项目和工作区",
+    "spTaskWhere": "已经预选了刚配好的工作区，也可以换成别的。",
+    "spTaskRuntimeTitle": "确认模型和运行方式",
+    "spTaskRuntime": "这里选 Agent 用的 Backend、模型和推理强度；沙箱决定能不能写文件，审批决定执行前要不要问你。第一次保持默认即可。",
+    "spTaskContentTitle": "写下要做的事",
+    "spTaskContent": "填标题和目标。不知道写什么，可以点「填入示例」，用一个只读的入门任务。",
+    "spTaskExample": "填入示例",
+    "spTaskCreateTitle": "由你确认创建",
+    "spTaskCreate": "检查无误后点「创建任务」立即开始，或「创建，稍后启动」。失败时表单里会提示，改好再点。",
+    "spTaskNotReady": "还没有可用的项目和工作区。先回首装引导准备好再来。",
+    "spTaskMissing": "回到任务列表页继续这一步。",
+    "exampleTitle": "认识这个工作区",
+    "exampleRequest": "只读查看这个工作区，介绍目录结构，并告诉我你能帮我做什么。请勿修改文件。",
+    "spTourChatTitle": "主对话",
+    "spTourChat": "这里实时显示 Agent 的思考、工具调用和最终回复。",
+    "spTourComposerTitle": "追问和纠偏",
+    "spTourComposer": "任务运行中也能在这里补充要求、追问或纠正方向，消息会送到正在工作的 Agent。",
+    "spTourStatusTitle": "任务状态与控制",
+    "spTourStatus": "标题旁是任务状态；运行时对话下方的进度卡会显示进展，可以在那里中断或停止。",
+    "spTourPanelTitle": "目标、工作区与改动",
+    "spTourPanel": "这一排按钮打开右侧面板：Task Memory 看目标和进展，Context 看上下文，文件夹按钮查看工作区和代码改动。",
+    "spTourExtendTitle": "扩展能力",
+    "spTourExtend": "渠道、硬件调试、邮件和共享浏览器都从这里按需接入。",
+    "spTourSkip": "跳过介绍",
+    "spTourDone": "完成导览",
+    "spTourMissing": "这块区域在当前窗口里没有显示，可以先看下一项。",
   },
   "en-US": {
     "title": "Getting started",
@@ -206,36 +281,40 @@ const copy: Record<string, Record<string, string>> = {
     "testOK": "Connection test passed.",
     "testFailed": "The test did not pass. You can continue and check it later on the Models page.",
     "petIntro": "Your pet is your stand-in: it watches task progress, collects what needs your decision, and chats with you.",
-    "petModel": "Model for your pet",
-    "petName": "Name (optional)",
-    "petNameHint": "Leave empty to let your pet pick one",
-    "petPersonality": "Personality (optional)",
-    "petPersonalityHint": "For example: quiet, dependable",
-    "petWake": "Save and wake pet",
-    "petBusy": "Waking your pet…",
+    "petGoIntro": "Next, the real pet settings page opens. Follow the highlights to pick a look, a name (optional) and a model, then enable and wake your pet yourself. It introduces itself once awake. You can skip this step.",
+    "petGo": "Open pet settings",
+    "petAwake": "Your pet is awake",
+    "petNameLabel": "Name",
+    "petModelLabel": "Model",
+    "petStatusLabel": "Status",
+    "petUnnamed": "No name yet",
+    "petOn": "Enabled, working in the background",
+    "petOff": "Disabled",
+    "petModelNone": "Not set",
+    "petSettings": "Open pet settings",
     "petReady": "Your pet is ready{name}",
-    "petWaking": "Your pet is awake and introducing itself.",
-    "petFailed": "Couldn't wake your pet: {message}",
-    "petCurrent": "Current model: {label}",
     "petNoSource": "No model your pet can use yet.",
     "petNeedsCodexAccount": "Your pet needs a managed account for official Codex models; a Codex sign-in on this host only runs ordinary tasks. Import a Codex account on the Models page or pick another ready source.",
-    "flowIntro": "This step walks the real AHA2 flow: create a project and workspace on the Projects page, then a task on the Tasks page. The guide hides meanwhile; the bar at the top of the page says what to do next.",
-    "flowWorkspace": "Set up a project and workspace",
-    "flowWorkspaceEmpty": "No workspace yet. On the Projects page choose New project, then give it a local folder or a WSL/SSH folder as its workspace.",
-    "flowWorkspaceReady": "Ready: {n} workspace(s) ({names}).",
-    "goProjectsCreate": "Create a project and workspace on the Projects page",
-    "goProjects": "Open the Projects page",
-    "flowTask": "Create your first task",
-    "flowTaskHint": "On the Tasks page choose Create Task at the top right, pick the project, workspace and model, and send your first task.",
+    "step3Intro": "Your first task runs in a workspace of a project. The guide follows where you actually are and only takes you through what's missing: a project and workspace on the Projects page, then the task on the Tasks page.",
+    "needProject": "No project yet. Create one on the Projects page, then add a workspace to it.",
+    "needWorkspace": "Project “{project}” has no workspace yet. Add a local, WSL or SSH folder to it on the Projects page.",
+    "needUsable": "Your workspaces can't run any ready model source yet (for example, the remote host lacks the CLI). Check them on the Projects page or add another workspace.",
+    "goNewProject": "Create a project on the Projects page",
+    "goAddWorkspace": "Add a workspace on the Projects page",
+    "taskDisabledReason": "You need a project and a usable workspace before creating the first task.",
+    "readyLine": "Ready: project “{project}” · workspace “{workspace}”",
     "goTasks": "Create the first task on the Tasks page",
+    "taskHint": "On the Tasks page, follow the highlights: choose Create Task, check the project, workspace, model and run settings, fill in what to do, and create it yourself.",
     "taskCreated": "First task created: {title}",
     "openTask": "Open first task",
     "nextReady": "Next: Ready",
     "summary": "What's set up",
     "summaryModel": "Model",
     "summaryPet": "Pet",
+    "summaryProject": "Project and workspace",
     "summaryTask": "First task",
     "summaryNone": "Not set",
+    "summaryPetNone": "Not awake",
     "sayHello": "Say hello to your pet",
     "open": "Open",
     "finish": "Finish setup",
@@ -256,16 +335,86 @@ const copy: Record<string, Record<string, string>> = {
     "barProjects": "Choose New project first, then give it a local or WSL/SSH workspace folder. Once it's ready, go to Tasks to create your first task, or choose Return to setup on the right.",
     "barGoTasks": "Go to Tasks",
     "barTasks": "Choose Create Task at the top right, pick the project, workspace and model you just set up, and send your first task.",
-    "barTask": "This is your first task. After the quick tour below, choose Return to setup for the last step.",
     "barTaskSeen": "This is your first task. Choose Return to setup for the last step.",
-    "tourTitle": "Your first task at a glance",
-    "tourChatLabel": "Conversation",
-    "tourChat": "Follow the agent's reasoning, tool calls and final reply live; ask a follow-up or correct course from the box at the bottom.",
-    "tourPanelLabel": "Side panel",
-    "tourPanel": "See the task's goal, model, permissions, workspace status and code changes.",
-    "tourExtendLabel": "Extensions",
-    "tourExtend": "Add the knowledge base, built-in browser, hardware debugging or mail from the top or side when you need them.",
-    "tourDismiss": "Got it",
+    "barResume": "Resume guide",
+    "barPaused": "The guide is hidden for now; use the page freely.",
+    "barPetFlow": "Pet setup in progress: follow the highlights through look, name, model, enabling and waking.",
+    "barPetAway": "Pet setup isn't finished yet.",
+    "barGoPet": "Back to pet settings",
+    "barPetDone": "Your pet is awake. To find it later, choose the pet at the bottom right to chat, or open its workbench from Pet in the sidebar.",
+    "barPetReturn": "Return to setup and create the first task",
+    "barProjectFlow": "Project setup in progress: follow the highlights to prepare a project and workspace.",
+    "barProjectAway": "The project and workspace aren't ready yet.",
+    "barGoProjects": "Back to Projects",
+    "barProjectDone": "Project “{project}” and workspace “{workspace}” are ready. Return to setup to create the first task.",
+    "barTaskFlow": "Task setup in progress: follow the highlights to create your first task.",
+    "barTaskAway": "The first task hasn't been created yet.",
+    "barGoTaskPage": "Back to Tasks",
+    "barTourFlow": "Touring your first task. Skip any time; the task keeps running.",
+    "barTourDone": "Tour finished; the task keeps running. Choose Return to setup for the last step.",
+    "spotHide": "Hide for now",
+    "spotNext": "Next",
+    "spotProgress": "Step {n} of {total}",
+    "spotRegion": "Setup guide tip",
+    "spPetLookTitle": "Pick a look",
+    "spPetLook": "Choose a look you like; your pet shows up at the bottom right. It only changes appearance, not abilities. Skip it to keep the current one.",
+    "spPetIdTitle": "Name and personality (optional)",
+    "spPetId": "Give it a name and a few words about its personality, or leave both empty and it names itself in its first introduction.",
+    "spPetModelTitle": "Choose your pet's model",
+    "spPetModel": "Your pet chats and works with this model. The source from step 1 is filled in when the pet can use it; a working choice you already have is kept. Official Codex models need a managed account.",
+    "spPetEnableTitle": "Enable it yourself",
+    "spPetEnable": "Turn on Enable pet. Once enabled it checks on tasks in the background on its own schedule and collects what needs your decision; every run calls the model and uses your quota. What it may do follows the Permissions switches on this page; the guide never changes them.",
+    "spPetWakeTitle": "Save and wake it for the first time",
+    "spPetWake": "Choose Save and wake: this page's settings are saved, then your pet introduces itself with the model you chose.",
+    "spPetWakeFailed": "Your pet didn't wake. Fix what the page says and try again.",
+    "spPetMissing": "Pet settings are still loading, or this part isn't on the page right now.",
+    "spProjNewTitle": "Create a project",
+    "spProjNew": "Choose New project. A project groups the workspaces and tasks for one piece of work.",
+    "spProjNameTitle": "Name the project",
+    "spProjName": "Pick a name you'll recognize, such as the repository or the job; the description is optional.",
+    "spProjTypeTitle": "Choose the project type",
+    "spProjType": "A plain folder fits any directory; a Git repository records the default branch so tasks can isolate changes in their own worktree.",
+    "spProjCreateTitle": "Create the project",
+    "spProjCreate": "When it looks right, choose Create project. If it fails, the dialog says why; fix it and try again.",
+    "spProjEnterTitle": "Open the project",
+    "spProjEnter": "Open project “{project}” to add a workspace to it.",
+    "spWsAddTitle": "Add a workspace",
+    "spWsAdd": "Choose Add Workspace. A workspace is the folder the agent actually reads and writes.",
+    "spWsWhereTitle": "Choose where it runs",
+    "spWsWhere": "Local + native: a folder on the computer running AHA. Local + WSL: the Linux subsystem on Windows. Remote + SSH: another server; enter its host and user. The agent's CLI must be installed on that machine.",
+    "spWsPathTitle": "Enter the folder",
+    "spWsPath": "Root Path is the absolute path of an existing folder on that machine, such as /home/me/project or E:\\project. Any name will do.",
+    "spWsSaveTitle": "Save the workspace",
+    "spWsSave": "Choose Add Workspace. AHA checks the folder and CLI; if it fails, the dialog says why. Fix it and save again.",
+    "spProjMissing": "Go back to the Projects page to continue this step.",
+    "spTaskNewTitle": "Create a task",
+    "spTaskNew": "Choose Create Task to open the form.",
+    "spTaskWhereTitle": "Choose the project and workspace",
+    "spTaskWhere": "The workspace you just set up is preselected; pick another if you like.",
+    "spTaskRuntimeTitle": "Check the model and run settings",
+    "spTaskRuntime": "Pick the agent's backend, model and reasoning effort. The sandbox decides whether it may write files; approval decides whether it asks before running commands. Defaults are fine for a first task.",
+    "spTaskContentTitle": "Say what to do",
+    "spTaskContent": "Fill in a title and goal. Not sure what to write? Choose Fill in an example for a read-only first task.",
+    "spTaskExample": "Fill in an example",
+    "spTaskCreateTitle": "Create it yourself",
+    "spTaskCreate": "When it looks right, choose Create Task to start now, or Create, start later. If it fails, the form says why; fix it and try again.",
+    "spTaskNotReady": "There's no usable project and workspace yet. Return to setup to prepare them first.",
+    "spTaskMissing": "Go back to the task list to continue this step.",
+    "exampleTitle": "Get to know this workspace",
+    "exampleRequest": "Look through this workspace read-only, describe its folder structure, and tell me what you can help me with. Do not modify any files.",
+    "spTourChatTitle": "Conversation",
+    "spTourChat": "The agent's reasoning, tool calls and final reply show up here live.",
+    "spTourComposerTitle": "Follow up and correct course",
+    "spTourComposer": "Even while the task runs, add to the request, ask a follow-up or correct course here; the message goes to the working agent.",
+    "spTourStatusTitle": "Task status and controls",
+    "spTourStatus": "The task status sits next to the title. While it runs, the progress card under the conversation shows what's happening and lets you interrupt or stop it.",
+    "spTourPanelTitle": "Goal, workspace and changes",
+    "spTourPanel": "These buttons open the side panel: Task Memory for the goal and progress, Context for what the agent sees, and the folder button for the workspace and code changes.",
+    "spTourExtendTitle": "Extensions",
+    "spTourExtend": "Channels, hardware debugging, mail and the shared browser are added from here when you need them.",
+    "spTourSkip": "Skip the tour",
+    "spTourDone": "Finish tour",
+    "spTourMissing": "This area isn't shown in the current window; go on to the next one.",
   },
 };
 
@@ -303,24 +452,51 @@ function backendDocs(backend: string): string {
   return SUPPORTED_BACKENDS.find(item => item.id === backend)?.docURL || "";
 }
 
-type Operation = "dismiss" | "proxy" | "pet" | "recheck";
+type Operation = "dismiss" | "proxy" | "recheck";
 type NetworkState = "idle" | "checking" | "ok" | "down";
-export type OnboardingDestination = "models" | "projects" | "proxy" | "channels" | "browser" | "hardware" | "mail" | "knowledge" | "sync" | "tasks";
+export type OnboardingDestination = "models" | "projects" | "proxy" | "channels" | "browser" | "hardware" | "mail" | "knowledge" | "sync" | "tasks" | "pet-settings";
 // What the top bar explains: the page the owner is on, plus "task-first" for
 // the first Task's detail page.
-type BarPage = "models" | "projects" | "tasks" | "task-first" | "other";
+type BarPage = "models" | "projects" | "tasks" | "task-first" | "pet-settings" | "other";
+// A walk through a real page under the spotlight (task-1106): pet settings,
+// the Projects page, the Tasks page, and the first Task's detail page.
+type Flow = "pet" | "project" | "task" | "tour";
+interface FlowState {
+  flow: Flow;
+  /** "Hide for now" in the bubble: no spotlight until Resume. */
+  paused: boolean;
+  /** Information steps the owner moved past with Next. */
+  seen: string[];
+}
 
 // "Hide for now" survives a reload of this tab: "open:<n>" while the guide is
 // unfinished, "done:<n>" when the owner reopened a finished guide, both with
 // the step to come back to. Older values ("1", "step:<n>", "done") still read.
-// The quick tour stays away once the owner chose "Got it".
+// The first-task tour stays away once the owner finished or skipped it.
 const PARKED_KEY = "aha2.onboarding.parked";
 const TOUR_KEY = "aha2.onboarding.tour-seen";
+// The walk in progress, per tab: another tab (or a plain visit) never gets a
+// spotlight it did not ask for.
+const FLOW_KEY = "aha2.onboarding.flow";
+// The pet source the first step chose; the pet settings page starts from it.
+const PET_SOURCE_KEY = "aha2.onboarding.pet-source";
+// The workspace the project walk finished with; the task walk preselects it.
+const FLOWS: readonly Flow[] = ["pet", "project", "task", "tour"];
 
 function savedParking(): {parked: boolean; done: boolean; step: number} {
   const value = readStorage(() => sessionStorage, PARKED_KEY);
   const match = /^(open|done|step):([0-3])$/.exec(value);
   return {parked: value !== "", done: value === "done" || match?.[1] === "done", step: match ? Number(match[2]) : -1};
+}
+
+function savedFlow(): FlowState | null {
+  try {
+    const value = JSON.parse(readStorage(() => sessionStorage, FLOW_KEY) || "null");
+    if (!value || !FLOWS.includes(value.flow)) return null;
+    return {flow: value.flow, paused: Boolean(value.paused), seen: Array.isArray(value.seen) ? value.seen.filter((item: unknown) => typeof item === "string") : []};
+  } catch {
+    return null;
+  }
 }
 
 function readStorage(storage: () => Storage, key: string): string {
@@ -334,6 +510,30 @@ function writeStorage(storage: () => Storage, key: string, value: string): void 
   } catch {
     // Private mode or a full quota: the state then lasts for this page only.
   }
+}
+
+function query<T extends Element = HTMLElement>(selector: string): T | null {
+  return document.querySelector<T>(selector);
+}
+
+function all(...selectors: string[]): Element[] {
+  return selectors.flatMap(selector => [...document.querySelectorAll(selector)]);
+}
+
+interface WalkStep {
+  id: string;
+  title: string;
+  body?: string;
+  variant?: string;
+  missing: string;
+  targets: () => Element[];
+  allow?: () => Element[];
+  actions?: SpotAction[];
+  /** An action step: passed once its real result is there. */
+  done?: () => boolean;
+  /** Not part of this walk as things stand. */
+  skip?: () => boolean;
+  status?: () => string;
 }
 
 interface OnboardingNavigation {
@@ -364,15 +564,12 @@ export class OnboardingChecklist {
   // the read failed): if a read then finds the guide finished elsewhere, it
   // closes again.
   private returnUnverified = false;
-  // Set once the guide is finished here or in another tab: the quick tour
-  // and the return bar are for a guide still in progress.
+  // Set once the guide is finished here or in another tab: the walks and
+  // the return bar are for a guide still in progress.
   private dismissed = false;
   private confirming = false;
   private step = savedParking().step;
   private sourceKey = "";
-  private petSourceKey = "";
-  private petName = "";
-  private petPersonality = "";
   // null follows the network check: open when the proxy is on or the network
   // is down, closed when direct access works. A click makes it explicit.
   private proxyOpen: boolean | null = null;
@@ -394,7 +591,15 @@ export class OnboardingChecklist {
   private barView = "";
   private barTaskID = "";
   private barMarkup = "";
+  private barPlace = "";
   private checkedTaskID = "";
+  private flow: FlowState | null = savedFlow();
+  private spot: Spotlight | null = null;
+  private observer: MutationObserver | null = null;
+  private syncFrame = 0;
+  // The modal dialogs open at the last sync: one that closes may have just
+  // saved a project, workspace or task, so the guide reads again.
+  private openDialogs = new Set<string>();
   private channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("aha2.onboarding") : null;
 
   constructor(private navigation: OnboardingNavigation) {
@@ -403,23 +608,30 @@ export class OnboardingChecklist {
       if (data === "dismiss") {
         this.suppressed = this.dismissed = true;
         this.manual = this.confirming = false;
+        this.setFlow(null);
         this.setParked(false);
         this.render();
       }
       void this.refresh();
     };
-    // The bar and the tour live in the page shell, outside the dialog.
+    // The bar lives in the page shell, outside the dialog.
     document.addEventListener("click", event => {
       const button = (event.target as Element | null)?.closest?.<HTMLElement>("[data-onboarding-bar]");
       if (!button) return;
-      if (button.dataset.onboardingBar === "tour-done") {
-        writeStorage(() => localStorage, TOUR_KEY, "1");
-        button.closest(".onboarding-tour")?.remove();
+      const action = button.dataset.onboardingBar;
+      if (action === "tasks") this.navigation.open("tasks");
+      else if (action === "resume" && this.flow) {
+        this.flow.paused = false;
+        this.saveFlow();
         this.navigation.returnChanged();
-      } else if (button.dataset.onboardingBar === "tasks") {
-        this.navigation.open("tasks");
+        this.scheduleSync();
+      } else if (action === "goto" && this.flow) {
+        const first = this.firstTask();
+        if (this.flow.flow === "tour" && first) this.navigation.openTask(first.id);
+        else this.navigation.open(({pet: "pet-settings", project: "projects", task: "tasks", tour: "tasks"} as const)[this.flow.flow]);
       }
     });
+    if (this.flow) this.watch();
   }
 
   /** True while the owner left the guide for another page and can come back. */
@@ -441,8 +653,17 @@ export class OnboardingChecklist {
     this.manual = true;
     const returning = this.parked;
     this.returnUnverified = fromBar && returning && !this.parkedDone && !this.view;
-    // Back from the first Task's page: the last step is next.
-    if (returning && this.barPage === "task-first" && this.stepAllowed(3)) this.step = 3;
+    if (returning) {
+      // Back from a walk: the step that walk belongs to, or the next one
+      // once it is done.
+      const flow = this.flow?.flow;
+      const next = flow === "pet" ? (this.view?.pet?.activated ? 2 : 1)
+        : flow === "project" ? 2
+        : flow === "task" ? 2
+        : flow === "tour" || this.barPage === "task-first" ? 3 : -1;
+      if (next >= 0) this.step = this.stepAllowed(next) ? next : this.stepAllowed(2) ? 2 : this.step;
+    }
+    this.setFlow(null);
     // Show the dialog first: a failing page re-render behind it must not keep
     // the owner from getting back into the guide.
     this.parked = this.parkedDone = false;
@@ -471,11 +692,12 @@ export class OnboardingChecklist {
     this.network = "idle";
     this.networkSeq++;
     this.loadSeq++;
+    this.setFlow(null);
     this.setParked(false);
     this.parkedDone = false;
     this.step = -1;
-    this.sourceKey = this.petSourceKey = this.petName = this.petPersonality = "";
-    this.feedback = this.notice = this.copied = this.barMarkup = this.barView = this.barTaskID = this.checkedTaskID = "";
+    this.sourceKey = "";
+    this.feedback = this.notice = this.copied = this.barMarkup = this.barView = this.barTaskID = this.checkedTaskID = this.barPlace = "";
     this.pending = this.proxyEnabled = this.proxyURL = null;
     this.barPage = "other";
     this.health = createModelHealthState();
@@ -500,16 +722,18 @@ export class OnboardingChecklist {
       if (view.onboarding_dismissed_at && ((this.view && !this.view.onboarding_dismissed_at) || (this.parked && !this.parkedDone) || this.returnUnverified)) {
         this.dismissed = true;
         if (this.returnUnverified) this.manual = this.confirming = false;
-        if (!this.manual) this.setParked(false);
+        if (!this.manual) {
+          this.setFlow(null);
+          this.setParked(false);
+        }
       }
       this.view = view;
       this.loadFailed = this.returnUnverified = false;
       if (view.onboarding_dismissed_at) this.suppressed = true;
       const ready = this.readySources();
       this.sourceKey = (ready.some(item => item.key === this.sourceKey) ? this.sourceKey : "") || view.recommended?.key || ready[0]?.key || "";
-      this.petSourceKey = this.petSources().some(item => item.key === this.petSourceKey) ? this.petSourceKey : "";
       if (this.step < 0) this.step = this.firstOpenStep();
-      if (!this.stepAllowed(this.step)) this.step = 0;
+      if (!this.stepAllowed(this.step)) this.step = this.firstOpenStep();
     }).catch(() => {
       if (generation === this.generation && seq === this.loadSeq) this.loadFailed = true;
     }).finally(() => {
@@ -517,6 +741,7 @@ export class OnboardingChecklist {
         this.load = null;
         this.render();
         this.barChanged();
+        this.scheduleSync();
       }
     });
     this.load = load;
@@ -542,10 +767,10 @@ export class OnboardingChecklist {
     return this.sources().filter(item => item.pet_supported);
   }
 
+  // The step-one choice when the pet can use it, else the server's pick.
   private petSource(): OnboardingSource | undefined {
     const sources = this.petSources();
-    const preferred = [this.petSourceKey, this.sourceKey, this.view?.recommended_pet?.key || ""];
-    for (const key of preferred) {
+    for (const key of [this.sourceKey, this.view?.recommended_pet?.key || ""]) {
       const match = sources.find(item => item.key === key);
       if (match) return match;
     }
@@ -553,17 +778,35 @@ export class OnboardingChecklist {
   }
 
   // The owner's first Task: the guide's own template Task from older
-  // versions, or the first one made on the Tasks page.
-  private firstTask(): {id: string; title: string; status: string} | null {
+  // versions, or the first one made on the Tasks page. The server never
+  // counts the pet's Task, system or channel Tasks.
+  private firstTask(): {id: string; title: string; status: string; workspaceID: string} | null {
     const view = this.view;
     const id = view?.task_id || view?.first_task_id || "";
-    return id ? {id, title: view?.first_task_title || id, status: view?.first_task_status || view?.task_status || ""} : null;
+    return id ? {id, title: view?.first_task_title || id, status: view?.first_task_status || view?.task_status || "",
+      workspaceID: view?.first_task_workspace_id || view?.task_workspace_id || ""} : null;
   }
 
   // A WSL/SSH workspace runs the CLI on its own host, so a source ready
   // there is enough to continue even when the AHA host has none.
   private workspaceReady(): boolean {
     return Object.values(this.view?.workspace_sources || {}).some(keys => keys.length > 0);
+  }
+
+  /** Workspaces of the owner's projects where a ready source can run. */
+  private usableWorkspaces(): OnboardingView["workspaces"] {
+    const sources = this.view?.workspace_sources || {};
+    return (this.view?.workspaces || []).filter(item => (sources[item.id] || []).length > 0);
+  }
+
+  // The workspace to preselect: the newest usable one, which is the one the
+  // project walk just set up.
+  private preferredWorkspace(): OnboardingView["workspaces"][number] | undefined {
+    return [...this.usableWorkspaces()].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
+  }
+
+  private projectName(id: string): string {
+    return this.view?.projects?.find(item => item.id === id)?.name || id;
   }
 
   private firstOpenStep(): number {
@@ -574,8 +817,11 @@ export class OnboardingChecklist {
     return 3;
   }
 
+  // Step four needs the first ordinary Task: no way around it, from the
+  // progress bar, Next, a restored parking or a return from a walk.
   private stepAllowed(step: number): boolean {
-    return step === 0 || Boolean(this.source(this.sourceKey)) || this.workspaceReady() || this.petSources().length > 0 || (step === 3 && Boolean(this.firstTask()));
+    if (step === 3) return Boolean(this.firstTask());
+    return step === 0 || Boolean(this.source(this.sourceKey)) || this.workspaceReady() || this.petSources().length > 0;
   }
 
   private setParked(value: boolean): void {
@@ -602,19 +848,313 @@ export class OnboardingChecklist {
       // Fetch onboarding.css on first use; a failed load still shows the
       // guide rather than hiding it.
       this.styles = "loading";
-      const settle = () => { this.styles = "ready"; this.render(); };
+      const settle = () => { this.styles = "ready"; this.render(); this.scheduleSync(); };
       this.navigation.loadStyles().then(settle, settle);
     }
     return this.styles === "ready";
   }
 
+  /* Walks under the spotlight -------------------------------------------- */
+
+  private setFlow(flow: Flow | null): void {
+    this.flow = flow ? {flow, paused: false, seen: []} : null;
+    this.saveFlow();
+    if (flow) this.watch();
+    else this.unwatch();
+  }
+
+  private saveFlow(): void {
+    writeStorage(() => sessionStorage, FLOW_KEY, this.flow ? JSON.stringify(this.flow) : "");
+  }
+
+  // One observer and one set of listeners for the whole page, connected
+  // only while a walk is under way.
+  private watch(): void {
+    if (!this.observer) {
+      this.observer = new MutationObserver(records => {
+        if (records.every(record => (record.target as Element).closest?.("[data-ob-spot]"))) return;
+        this.scheduleSync();
+      });
+      const schedule = () => { if (this.flow) this.scheduleSync(); };
+      document.addEventListener("input", schedule, true);
+      document.addEventListener("change", schedule, true);
+      window.addEventListener("hashchange", schedule);
+    }
+    this.observer.disconnect();
+    this.observer.observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["open", "hidden", "class", "data-state", "disabled"]});
+    this.scheduleSync();
+  }
+
+  private unwatch(): void {
+    this.observer?.disconnect();
+    this.spot?.hide();
+    cancelAnimationFrame(this.syncFrame);
+    this.syncFrame = 0;
+    this.openDialogs.clear();
+  }
+
+  private scheduleSync(): void {
+    if (this.syncFrame || !this.flow) return;
+    this.syncFrame = requestAnimationFrame(() => {
+      this.syncFrame = 0;
+      this.sync();
+    });
+  }
+
+  private spotlight(): Spotlight {
+    return this.spot ??= new Spotlight({
+      hide: t("spotHide"), region: t("spotRegion"),
+      progress: (n, total) => t("spotProgress", {n, total}),
+    }, action => this.spotAction(action));
+  }
+
+  // Works out where the walk stands from the page and the real state, then
+  // shows that step, or nothing.
+  private sync(): void {
+    const flow = this.flow;
+    if (!flow) return;
+    this.trackDialogs();
+    const guideOpen = Boolean(this.dialog?.open);
+    const step = !this.parked || flow.paused || guideOpen || this.dismissed && !this.parkedDone ? null : this.flowStep(flow);
+    if (!step) {
+      this.spot?.hide();
+    } else if (this.ensureStyles()) {
+      this.spotlight().show(step);
+    }
+    // A walk that just finished changes what the bar says.
+    const place = this.flowPlace();
+    if (place !== this.barPlace) {
+      this.barPlace = place;
+      this.navigation.returnChanged();
+      // Done by the page's own result (the pet woke, a workspace was
+      // saved): confirm it with a fresh read.
+      if (place.endsWith(":done")) void this.refresh();
+    }
+  }
+
+  // A modal dialog that closed may have saved something: read again, and
+  // forget the information steps seen inside it.
+  private trackDialogs(): void {
+    const open = new Set([...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].map(dialog => dialog.id).filter(Boolean));
+    let closed = false;
+    for (const id of this.openDialogs) {
+      if (!open.has(id)) {
+        closed = true;
+        const prefix = ({"project-dialog": "proj-", "workspace-dialog": "ws-", "task-dialog": "task-"} as Record<string, string>)[id];
+        if (prefix && this.flow) this.flow.seen = this.flow.seen.filter(key => !key.startsWith(prefix) || key === "task-new");
+      }
+    }
+    for (const id of open) {
+      if (!this.openDialogs.has(id) && id === "task-dialog" && this.flow?.flow === "task") this.preselectWorkspace();
+    }
+    this.openDialogs = open;
+    if (closed) {
+      this.saveFlow();
+      void this.refresh();
+    }
+  }
+
+  private spotAction(action: string): void {
+    const flow = this.flow;
+    if (!flow) return;
+    const key = this.spot?.key.split(":")[0] || "";
+    switch (action) {
+      case "hide":
+        // Off at once: no shade, no focus rules; the bar offers Resume.
+        flow.paused = true;
+        this.spot?.hide();
+        this.saveFlow();
+        this.navigation.returnChanged();
+        return;
+      case "next":
+        if (key && !flow.seen.includes(key)) flow.seen.push(key);
+        break;
+      case "example":
+        this.fillExample();
+        break;
+      case "tour-skip":
+      case "tour-done":
+        writeStorage(() => localStorage, TOUR_KEY, "1");
+        flow.seen.push("tour-end");
+        break;
+      case "return":
+        this.open(true);
+        return;
+    }
+    this.saveFlow();
+    this.sync();
+  }
+
+  // The owner asked for it from the bubble: an example only fills fields,
+  // it never submits the form.
+  private fillExample(): void {
+    const title = query<HTMLInputElement>('#task-form input[name="title"]');
+    const request = query<HTMLTextAreaElement>('#task-form textarea[name="request"]');
+    if (title && !title.value.trim()) {
+      title.value = t("exampleTitle");
+      title.dispatchEvent(new Event("input", {bubbles: true}));
+    }
+    if (request) {
+      request.value = t("exampleRequest");
+      request.dispatchEvent(new Event("input", {bubbles: true}));
+      request.focus();
+    }
+  }
+
+  // Preselects the workspace the project walk set up (or the newest usable
+  // one) once, when Create Task opens; the owner can change it.
+  private preselectWorkspace(): void {
+    const workspace = this.preferredWorkspace();
+    const project = query<HTMLSelectElement>("#task-project");
+    if (!workspace || !project || ![...project.options].some(option => option.value === workspace.project_id)) return;
+    if (project.value !== workspace.project_id) {
+      project.value = workspace.project_id;
+      project.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    const select = query<HTMLSelectElement>("#task-workspace");
+    if (select && [...select.options].some(option => option.value === workspace.id) && select.value !== workspace.id) {
+      select.value = workspace.id;
+      select.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+  }
+
+  /** Whether the walk is "done", under way on its page, or waiting "away" from it. */
+  private flowPlace(): string {
+    const flow = this.flow;
+    if (!flow) return "";
+    if (this.flowDone(flow.flow)) return `${flow.flow}:done`;
+    const page = {pet: "pet-settings", project: "projects", task: "tasks", tour: "task-first"}[flow.flow];
+    return `${flow.flow}:${this.barPage === page ? (flow.paused ? "paused" : "active") : "away"}`;
+  }
+
+  private flowDone(flow: Flow): boolean {
+    switch (flow) {
+      case "pet": {
+        const state = query("#pet-first-wake")?.dataset.state;
+        return Boolean(this.view?.pet?.activated) || state === "done" || state === "awake";
+      }
+      case "project": return this.usableWorkspaces().length > 0;
+      case "task": return Boolean(this.firstTask());
+      case "tour": return Boolean(this.flow?.seen.includes("tour-end")) || readStorage(() => localStorage, TOUR_KEY) === "1";
+    }
+  }
+
+  private flowStep(flow: FlowState): SpotStep | null {
+    if (this.flowDone(flow.flow)) return null;
+    switch (flow.flow) {
+      case "pet": return this.barPage === "pet-settings" ? this.petStep(flow) : null;
+      case "project": return this.barPage === "projects" ? this.projectStep(flow) : null;
+      case "task": return this.barPage === "tasks" ? this.taskStep(flow) : null;
+      case "tour": return this.barPage === "task-first" ? this.tourStep(flow) : null;
+    }
+  }
+
+  // Walks a list of steps in order: the first information step not yet
+  // seen, or the first action step whose result is not there yet.
+  private pick(flow: FlowState, steps: WalkStep[]): SpotStep | null {
+    const total = steps.length;
+    for (const [index, step] of steps.entries()) {
+      if (step.done ? step.done() : flow.seen.includes(step.id)) continue;
+      if (step.skip?.()) continue;
+      const next: SpotAction[] = step.done ? [] : [{id: "next", label: t("spotNext"), primary: true}];
+      return {
+        key: `${step.id}:${step.variant || ""}`, index: index + 1, total, title: t(step.title), body: step.body ?? t(step.title.replace(/Title$/, "")),
+        targets: step.targets, allow: step.allow, missing: step.missing, status: step.status?.(),
+        actions: [...(step.actions || []), ...next],
+      };
+    }
+    return null;
+  }
+
+  private petStep(flow: FlowState): SpotStep | null {
+    const section = () => query("#pet-first-wake");
+    const missing = t("spPetMissing");
+    return this.pick(flow, [
+      {id: "pet-look", title: "spPetLookTitle", missing, targets: () => all("#pet-settings-host #pet-character-options").map(item => item.closest("section") || item)},
+      {id: "pet-id", title: "spPetIdTitle", missing, targets: () => all("#pet-first-identity:not([hidden])")},
+      {id: "pet-model", title: "spPetModelTitle", missing, targets: () => all("#pet-settings-host #pet-model-source-host")},
+      {id: "pet-enable", title: "spPetEnableTitle", missing, targets: () => all("#pet-settings-host #pet-enabled").map(item => item.closest("label") || item),
+        done: () => Boolean(query<HTMLInputElement>("#pet-settings-host #pet-enabled")?.checked) || section()?.dataset.state === "busy"},
+      {id: "pet-wake", title: "spPetWakeTitle", missing, targets: () => all("#pet-first-wake-button:not([hidden])", "#pet-first-wake-status"),
+        done: () => this.flowDone("pet"), status: () => section()?.dataset.state === "failed" ? t("spPetWakeFailed") : "",
+        variant: section()?.dataset.state === "failed" ? "failed" : ""},
+    ]);
+  }
+
+  private projectStep(flow: FlowState): SpotStep | null {
+    const projects = this.view?.projects || [];
+    const pending = projects.find(item => item.workspace_count === 0) || projects[0];
+    const projectDialog = Boolean(query("#project-dialog[open]"));
+    const workspaceDialog = Boolean(query("#workspace-dialog[open]"));
+    const detail = Boolean(query("#back-projects"));
+    const missing = t("spProjMissing");
+    const noProject = () => projects.length === 0;
+    return this.pick(flow, [
+      {id: "proj-new", title: "spProjNewTitle", missing, targets: () => all('[data-dialog="project"]'), done: () => !noProject() || projectDialog},
+      {id: "proj-name", title: "spProjNameTitle", missing, targets: () => all("#project-dialog[open] #project-name").map(item => item.closest("label") || item), skip: () => !noProject()},
+      {id: "proj-type", title: "spProjTypeTitle", missing, targets: () => all("#project-dialog[open] #project-type").map(item => item.closest("label") || item), skip: () => !noProject()},
+      {id: "proj-create", title: "spProjCreateTitle", missing, targets: () => all("#project-dialog[open] .dialog-actions .primary"), done: () => !noProject()},
+      {id: "proj-enter", title: "spProjEnterTitle", body: t("spProjEnter", {project: pending?.name || ""}), variant: pending?.id, missing,
+        targets: () => pending ? all(`.project-row[data-project="${CSS.escape(pending.id)}"]`) : [], done: () => detail || workspaceDialog},
+      {id: "ws-add", title: "spWsAddTitle", body: this.view?.workspaces?.length ? `${t("spWsAdd")} ${t("needUsable")}` : t("spWsAdd"), missing,
+        targets: () => all('[data-dialog="workspace"]'), done: () => workspaceDialog},
+      {id: "ws-where", title: "spWsWhereTitle", missing, targets: () => all("#workspace-dialog[open] #ws-locality").map(item => item.closest(".two") || item)},
+      {id: "ws-path", title: "spWsPathTitle", missing,
+        targets: () => [...all("#workspace-dialog[open] #ws-root-path").map(item => item.closest("label") || item), ...all("#workspace-dialog[open] .wsl-fields", "#workspace-dialog[open] .ssh-fields")]},
+      {id: "ws-save", title: "spWsSaveTitle", missing, targets: () => all("#workspace-dialog[open] .dialog-actions .primary"), done: () => this.flowDone("project")},
+    ]);
+  }
+
+  private taskStep(flow: FlowState): SpotStep | null {
+    if (!this.usableWorkspaces().length) {
+      return {key: "task-not-ready", index: 1, total: 1, title: t("step3"), body: t("spTaskNotReady"), missing: t("spTaskNotReady"),
+        targets: () => [], actions: [{id: "return", label: t("onboarding.return"), primary: true}]};
+    }
+    const dialog = Boolean(query("#task-dialog[open]"));
+    const missing = t("spTaskMissing");
+    return this.pick(flow, [
+      {id: "task-new", title: "spTaskNewTitle", missing, targets: () => all('[data-dialog="task"]'), done: () => dialog},
+      {id: "task-where", title: "spTaskWhereTitle", missing, targets: () => all("#task-dialog[open] #task-project").map(item => item.closest(".two") || item)},
+      {id: "task-runtime", title: "spTaskRuntimeTitle", missing, targets: () => all("#task-dialog[open] .agent-config-execution")},
+      {id: "task-content", title: "spTaskContentTitle", missing, actions: [{id: "example", label: t("spTaskExample")}],
+        targets: () => all('#task-dialog[open] input[name="title"]', '#task-dialog[open] textarea[name="request"]').map(item => item.closest("label") || item)},
+      {id: "task-create", title: "spTaskCreateTitle", missing, targets: () => all("#task-dialog[open] .dialog-actions"), done: () => this.flowDone("task")},
+    ]);
+  }
+
+  private tourStep(flow: FlowState): SpotStep | null {
+    const missing = t("spTourMissing");
+    const skip: SpotAction = {id: "tour-skip", label: t("spTourSkip")};
+    const step = this.pick(flow, [
+      {id: "tour-chat", title: "spTourChatTitle", missing, targets: () => all(".task-screen .conversation-stream"), actions: [skip]},
+      {id: "tour-composer", title: "spTourComposerTitle", missing, targets: () => all(".task-screen #message-form"), actions: [skip]},
+      {id: "tour-status", title: "spTourStatusTitle", missing, targets: () => all(".task-screen .task-title-block"), actions: [skip]},
+      {id: "tour-panel", title: "spTourPanelTitle", missing, actions: [skip],
+        targets: () => all(".task-screen .task-tool-panel:not([hidden])").length ? all(".task-screen .task-tool-panel:not([hidden])")
+          : all('.task-screen [data-task-tool="memory"]', '.task-screen [data-task-tool="context"]', ".task-screen .task-tool-actions .workspace-viewer-entry")},
+      {id: "tour-extend", title: "spTourExtendTitle", missing, actions: [skip],
+        targets: () => all('.task-screen [data-task-tool="channel"]', '.task-screen [data-task-tool="hardware"]', '.task-screen [data-task-tool="mail"]', '.task-screen [data-task-tool="browser"]')},
+    ]);
+    if (!step) {
+      // Past the last area: Next there finishes the tour.
+      writeStorage(() => localStorage, TOUR_KEY, "1");
+      if (!flow.seen.includes("tour-end")) {
+        flow.seen.push("tour-end");
+        this.saveFlow();
+      }
+      return null;
+    }
+    if (step.index === step.total) step.actions = [{id: "tour-done", label: t("spTourDone"), primary: true}];
+    return step;
+  }
+
   /**
    * The bar at the top of the page while the guide is hidden, with what to do
-   * on the page the owner is on, and the quick tour on the first Task's page.
-   * The shell calls it on every render.
+   * on the page the owner is on. The shell calls it on every render.
    */
   bar(view: string, taskID?: string): string {
     const first = this.firstTask();
+    const moved = view !== this.barView || (taskID || "") !== this.barTaskID;
     this.barView = view;
     this.barTaskID = taskID || "";
     this.barPage = this.pageFor(view, this.barTaskID);
@@ -624,46 +1164,76 @@ export class OnboardingChecklist {
     if (taskID && !first && this.view && !this.load && !this.dismissed && taskID !== this.checkedTaskID) {
       this.checkedTaskID = taskID;
       void this.refresh();
+    } else if (moved && this.flow && this.view && !this.load) {
+      // A walk checks the real state again on every page it reaches.
+      void this.refresh();
     }
+    // The first Task opened by this tab's guide gets its tour.
+    if (this.barPage === "task-first" && this.parked && !this.dismissed && (!this.flow || this.flow.flow === "task")
+      && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     this.barMarkup = this.barHTML();
     if (this.barMarkup) this.ensureStyles();
+    if (this.flow) this.scheduleSync();
     return this.barMarkup;
   }
 
   private pageFor(view: string, taskID: string): BarPage {
     if (taskID) return taskID === this.firstTask()?.id ? "task-first" : "other";
-    return view === "models" || view === "projects" || view === "tasks" ? view : "other";
+    return view === "models" || view === "projects" || view === "tasks" || view === "pet-settings" ? view : "other";
   }
 
   // After a read: the open Task may only now be known as the first one.
   private barChanged(): void {
-    this.barPage = this.pageFor(this.barView, this.barTaskID);
+    const page = this.pageFor(this.barView, this.barTaskID);
+    if (page !== this.barPage) {
+      this.barPage = page;
+      if (page === "task-first" && this.parked && !this.dismissed && (!this.flow || this.flow.flow === "task")
+        && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
+    }
     if (this.barHTML() !== this.barMarkup) this.navigation.returnChanged();
   }
 
   private barHTML(): string {
-    const page = this.barPage;
-    const tour = page === "task-first" && this.view && !this.dismissed && !this.view.onboarding_dismissed_at && readStorage(() => localStorage, TOUR_KEY) !== "1";
-    if (!this.parked && !tour) return "";
-    const step = Math.max(0, this.step);
-    // The Projects and Tasks pages get their how-to once the guide reached
-    // step 3; before that the bar just says where the guide stands.
-    const kind = page === "models" || page === "task-first" || (step >= 2 && page !== "other") ? page : "parked";
-    const hint = {models: t("barModels"), projects: t("barProjects"), tasks: t("barTasks"), "task-first": t(tour ? "barTask" : "barTaskSeen")}[kind as string]
-      ?? t("barParked", {n: step + 1, step: t("step" + (step + 1))});
+    if (!this.parked) return "";
     // A bar parked in an unfinished guide waits for the first read (or its
     // failure): another tab may have finished the guide in the meantime.
     const confirmed = this.parkedDone || this.loadFailed || Boolean(this.view && !this.view.onboarding_dismissed_at);
-    const bar = this.parked && confirmed ? `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="${kind}">
+    if (!confirmed) return "";
+    const page = this.barPage;
+    const step = Math.max(0, this.step);
+    const button = (action: string, label: string) => `<button type="button" data-onboarding-bar="${action}">${escapeHTML(label)}</button>`;
+    let kind: string = page;
+    let hint = "";
+    let actions = "";
+    let back = t("onboarding.return");
+    const place = this.flowPlace();
+    if (this.flow && place) {
+      const [flow, where] = place.split(":") as [Flow, string];
+      kind = `${flow}-${where}`;
+      const workspace = this.preferredWorkspace();
+      if (where === "done") {
+        hint = flow === "pet" ? t("barPetDone") : flow === "project" ? t("barProjectDone", {project: this.projectName(workspace?.project_id || ""), workspace: workspace?.name || ""})
+          : flow === "task" ? t("barTaskSeen") : t("barTourDone");
+        if (flow === "pet") back = t("barPetReturn");
+      } else if (where === "away") {
+        hint = t({pet: "barPetAway", project: "barProjectAway", task: "barTaskAway", tour: "barTourFlow"}[flow]);
+        actions = button("goto", t({pet: "barGoPet", project: "barGoProjects", task: "barGoTaskPage", tour: "openTask"}[flow]));
+      } else {
+        hint = `${t({pet: "barPetFlow", project: "barProjectFlow", task: "barTaskFlow", tour: "barTourFlow"}[flow])}${where === "paused" ? ` ${t("barPaused")}` : ""}`;
+        if (where === "paused") actions = button("resume", t("barResume"));
+      }
+    } else {
+      // The Projects and Tasks pages get their how-to once the guide reached
+      // step 3; before that the bar just says where the guide stands.
+      kind = page === "models" || page === "task-first" || (step >= 2 && (page === "projects" || page === "tasks")) ? page : "parked";
+      hint = {models: t("barModels"), projects: t("barProjects"), tasks: t("barTasks"), "task-first": t("barTaskSeen")}[kind as string]
+        ?? t("barParked", {n: step + 1, step: t("step" + (step + 1))});
+      if (kind === "projects") actions = button("tasks", t("barGoTasks"));
+    }
+    return `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="${kind}">
       <p class="onboarding-bar-hint">${escapeHTML(hint)}</p>
-      <span class="onboarding-bar-actions">${kind === "projects" ? `<button type="button" data-onboarding-bar="tasks">${t("barGoTasks")}</button>` : ""}<button type="button" class="primary" data-onboarding-return>${t("onboarding.return")}</button></span>
-    </div>` : "";
-    const point = (key: string) => `<li><strong>${t(key + "Label")}</strong>${escapeHTML(t(key))}</li>`;
-    const card = tour ? `<section class="onboarding-tour" aria-labelledby="onboarding-tour-title">
-      <div class="onboarding-tour-head"><h2 id="onboarding-tour-title">${t("tourTitle")}</h2><button type="button" data-onboarding-bar="tour-done">${t("tourDismiss")}</button></div>
-      <ol>${point("tourChat")}${point("tourPanel")}${point("tourExtend")}</ol>
-    </section>` : "";
-    return bar + card;
+      <span class="onboarding-bar-actions">${actions}<button type="button" class="primary" data-onboarding-return>${escapeHTML(back)}</button></span>
+    </div>`;
   }
 
   private createDialog(): HTMLDialogElement {
@@ -697,14 +1267,11 @@ export class OnboardingChecklist {
     }, true);
     dialog.addEventListener("input", event => {
       const field = event.target as HTMLInputElement;
-      if (field.name === "pet_name") this.petName = field.value;
-      if (field.name === "pet_personality") this.petPersonality = field.value;
       if (field.name === "proxy_url") this.proxyURL = field.value;
     });
     dialog.addEventListener("change", event => {
       const field = event.target as HTMLInputElement;
       if (field.name === "source") this.sourceKey = field.value;
-      else if (field.name === "pet_source") this.petSourceKey = field.value;
       else if (field.name === "proxy_enabled") this.proxyEnabled = field.checked;
       else return;
       this.feedback = "";
@@ -714,7 +1281,6 @@ export class OnboardingChecklist {
       event.preventDefault();
       const form = event.target as HTMLFormElement;
       if (form.id === "onboarding-proxy-form") void this.saveProxy();
-      if (form.id === "onboarding-pet-form") void this.wakePet();
     });
     document.body.append(dialog);
     return dialog;
@@ -731,6 +1297,11 @@ export class OnboardingChecklist {
       return;
     }
     if (button.dataset.onboardingGo) {
+      const flow = button.dataset.onboardingFlow as Flow | undefined;
+      if (flow) {
+        if (flow === "pet") this.rememberPetSource();
+        this.setFlow(flow);
+      }
       this.park(button.dataset.onboardingGo as OnboardingDestination);
       return;
     }
@@ -791,9 +1362,11 @@ export class OnboardingChecklist {
       }
       case "open-task": {
         // The guide is not finished yet: keep the return bar so the owner
-        // can come back for the last step.
+        // can come back for the last step; the first Task's tour follows
+        // unless it was already taken.
         const first = this.firstTask();
         if (first) {
+          this.setFlow(readStorage(() => localStorage, TOUR_KEY) === "1" ? null : "tour");
           this.park("tasks");
           this.navigation.openTask(first.id);
         }
@@ -865,23 +1438,15 @@ export class OnboardingChecklist {
     return Boolean(proxy?.enabled) || this.network === "down";
   }
 
-  // The selection as the server's OnboardingPetInput (and OnboardingTaskInput)
-  // declares it. Those handlers refuse unknown fields, so a field added here
-  // must be added on the Go side as well.
-  private selectionPayload(source: OnboardingSource): Record<string, string> {
-    return {
+  // The pet settings page starts from the step-one source when the pet can
+  // use it (and keeps a working choice it already has).
+  private rememberPetSource(): void {
+    const source = this.petSource();
+    writeStorage(() => sessionStorage, PET_SOURCE_KEY, source ? JSON.stringify({
       model_source: source.model_source, model_id: source.model_id || "", wire_model: source.wire_model || "",
       codex_account_id: source.codex_account_id || "", claude_account_id: source.claude_account_id || "",
-      agy_account_id: source.agy_account_id || "", account_mode: source.account_mode || "", backend: source.backend,
-    };
-  }
-
-  private async wakePet(): Promise<void> {
-    const source = this.petSource();
-    if (!source) return;
-    await this.run("pet", () => api.request("/api/v1/onboarding/pet", {method: "POST", body: JSON.stringify({
-      ...this.selectionPayload(source), name: this.petName.trim(), personality: this.petPersonality.trim(),
-    })}), () => { this.notice = t("petWaking"); });
+      agy_account_id: source.agy_account_id || "",
+    }) : "");
   }
 
   private async run(operation: Operation, submit: () => Promise<unknown>, after?: () => void): Promise<void> {
@@ -897,16 +1462,9 @@ export class OnboardingChecklist {
         this.manual = this.confirming = false;
         this.suppressed = this.dismissed = true;
         this.setParked(false);
-      } else if (operation === "pet") {
-        void this.navigation.updateCatalog().catch(() => {});
       }
       after?.();
       if (operation !== "recheck") this.channel?.postMessage(operation);
-      if (operation === "pet") {
-        // A focus refresh may have read the state before this write committed.
-        await this.load;
-        if (generation === this.generation) await this.refresh();
-      }
     } catch (error) {
       if (generation !== this.generation) return;
       this.feedback = this.failure(operation, error as Error & {code?: string});
@@ -923,7 +1481,6 @@ export class OnboardingChecklist {
     const message = error.message || "";
     if (operation === "dismiss") return t("dismissFailed");
     if (operation === "proxy") return error.code === "proxy_address_required" ? t("proxyAddressRequired") : t("proxyFailed", {message});
-    if (operation === "pet") return t("petFailed", {message});
     return t("onboarding.loadFailed");
   }
 
@@ -965,7 +1522,7 @@ export class OnboardingChecklist {
       }
     });
     if (focused && !dialog.contains(document.activeElement)) document.getElementById(focused)?.focus();
-    const status = this.feedback || (this.pending === "pet" ? t("petBusy") : this.pending === "recheck" ? t("rechecking") : this.notice);
+    const status = this.feedback || (this.pending === "recheck" ? t("rechecking") : this.notice);
     const feedback = dialog.querySelector<HTMLElement>(".onboarding-feedback")!;
     if (feedback.textContent !== status) feedback.textContent = status;
     feedback.classList.toggle("error", Boolean(this.feedback));
@@ -1003,7 +1560,8 @@ export class OnboardingChecklist {
     if (this.step === 3) return `${back}<span class="onboarding-foot-spacer"></span><button type="button" class="primary" id="onboarding-finish" data-onboarding-action="finish" ${disabled}>${t("finish")}</button>`;
     const recheck = this.step === 0 ? `<button type="button" id="onboarding-recheck" data-onboarding-action="recheck" ${disabled}>${t("recheck")}</button>` : "";
     const done = this.step === 1 ? view.pet?.activated : Boolean(this.firstTask());
-    const skip = this.step > 0 && !done
+    // The pet is optional; the first ordinary Task is not.
+    const skip = this.step === 1 && !done
       ? `<button type="button" id="onboarding-skip" data-onboarding-action="next" ${disabled}>${t("skip")}</button>` : "";
     const next = this.step === 0 || done
       ? `<button type="button" class="primary" id="onboarding-next" data-onboarding-action="next" ${this.stepAllowed(this.step + 1) ? disabled : "disabled"}>${t(this.step === 2 ? "nextReady" : "next")}</button>` : "";
@@ -1090,63 +1648,76 @@ export class OnboardingChecklist {
       <p class="field-help" role="status" aria-live="polite">${healthText}</p>`;
   }
 
+  // Step two only points at the real pet settings page, where the owner
+  // picks, enables and wakes the pet under the spotlight. An awake pet is
+  // summed up here instead, with no second wake button.
   private pet(view: OnboardingView): string {
     const pet = view.pet || {enabled: false, model_configured: false, model_available: false, activated: false};
     const disabled = this.pending ? "disabled" : "";
-    const petSource = this.petSource();
     // A Codex host login is ready for tasks, but the pet needs a managed
     // Codex account: say so instead of offering a choice that must fail.
     const codexOnly = this.readySources().some(item => item.pet_reason === "pet_needs_codex_account") &&
       !this.petSources().some(item => item.backend === "codex");
-    const ready = pet.activated ? `<p class="onboarding-done" id="onboarding-pet-ready">${t("petReady", {name: pet.name ? ` · ${escapeHTML(pet.name)}` : ""})}</p>
-      ${pet.model_label ? `<p class="field-help">${escapeHTML(t("petCurrent", {label: pet.model_label}))}</p>` : ""}` : "";
+    const hints = `${this.petSources().length ? "" : `<p class="onboarding-empty" id="onboarding-pet-empty">${t("petNoSource")}</p>`}
+      ${codexOnly ? `<p class="field-help" id="onboarding-pet-codex-hint">${t("petNeedsCodexAccount")} <button type="button" data-onboarding-go="models">${t("openModels")}</button></p>` : ""}`;
+    if (pet.activated) {
+      const rows = [
+        [t("petNameLabel"), escapeHTML(pet.name || t("petUnnamed"))],
+        [t("petModelLabel"), escapeHTML(pet.model_label || t("petModelNone"))],
+        [t("petStatusLabel"), t(pet.enabled ? "petOn" : "petOff")],
+      ];
+      return `<h3 tabindex="-1">${t("step2")}</h3>
+        <p class="onboarding-done" id="onboarding-pet-ready">${t("petAwake")}</p>
+        <dl class="onboarding-summary" id="onboarding-pet-summary">${rows.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+        <div class="onboarding-actions"><button type="button" id="onboarding-pet-settings" data-onboarding-go="pet-settings" ${disabled}>${t("petSettings")}</button></div>`;
+    }
     return `<h3 tabindex="-1">${t("step2")}</h3>
       <p>${t("petIntro")}</p>
-      ${ready}
-      <form id="onboarding-pet-form" class="onboarding-form">
-        ${petSource ? this.sourceSelect("onboarding-pet-source", "pet_source", petSource.key, t("petModel"), this.petSources()) : `<p class="onboarding-empty" id="onboarding-pet-empty">${t("petNoSource")}</p>`}
-        ${codexOnly ? `<p class="field-help" id="onboarding-pet-codex-hint">${t("petNeedsCodexAccount")} <button type="button" data-onboarding-go="models">${t("openModels")}</button></p>` : ""}
-        <div class="onboarding-grid">
-          <span><label for="onboarding-pet-name">${t("petName")}</label><input id="onboarding-pet-name" name="pet_name" maxlength="40" autocomplete="off" placeholder="${t("petNameHint")}" value="${escapeHTML(this.petName || pet.name || "")}" ${disabled}></span>
-          <span><label for="onboarding-pet-personality">${t("petPersonality")}</label><input id="onboarding-pet-personality" name="pet_personality" maxlength="200" autocomplete="off" placeholder="${t("petPersonalityHint")}" value="${escapeHTML(this.petPersonality)}" ${disabled}></span>
-        </div>
-        <div class="onboarding-actions"><button type="submit" id="onboarding-pet-wake" class="${pet.activated ? "" : "primary"}" ${petSource ? disabled : "disabled"}>${t("petWake")}</button></div>
-      </form>`;
+      <p class="field-help">${t("petGoIntro")}</p>
+      ${hints}
+      <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-pet-go" data-onboarding-go="pet-settings" data-onboarding-flow="pet" ${disabled}>${t("petGo")}</button></div>`;
   }
 
-  // Step 3 walks the real flow: the Projects page for a project and its
-  // workspace, then the Tasks page for the first Task. The guide only shows
-  // where things stand and parks itself behind the return bar on the way.
+  // Step three shows where things really stand and offers the one thing to
+  // do next. Creating the first Task stays disabled, with the reason, until
+  // a project has a usable workspace.
   private task(view: OnboardingView): string {
-    const workspaces = view.workspaces || [];
     const first = this.firstTask();
-    const names = workspaces.slice(0, 3).map(item => item.name || item.root_path).join(currentLocale() === "zh-CN" ? "、" : ", ") + (workspaces.length > 3 ? "…" : "");
-    const workspaceStep = workspaces.length
-      ? `<p class="field-help good" id="onboarding-workspace-ready">${escapeHTML(t("flowWorkspaceReady", {n: workspaces.length, names}))}</p>
-        <div class="onboarding-actions"><button type="button" id="onboarding-projects" data-onboarding-go="projects">${t("goProjects")}</button></div>`
-      : `<p class="field-help" id="onboarding-workspace-empty">${t("flowWorkspaceEmpty")}</p>
-        <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-projects" data-onboarding-go="projects">${t("goProjectsCreate")}</button></div>`;
-    const taskStep = first
-      ? `<p class="onboarding-done" id="onboarding-task-created">${escapeHTML(t("taskCreated", {title: first.title}))}</p>
-        <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-open-task" data-onboarding-action="open-task">${t("openTask")}</button></div>`
-      : `<p class="field-help">${t("flowTaskHint")}</p>
-        <div class="onboarding-actions"><button type="button" id="onboarding-tasks" class="${workspaces.length ? "primary" : ""}" data-onboarding-go="tasks">${t("goTasks")}</button></div>`;
+    const projects = view.projects || [];
+    const usable = this.preferredWorkspace();
+    const disabled = this.pending ? "disabled" : "";
+    let body: string;
+    if (first) {
+      body = `<p class="onboarding-done" id="onboarding-task-created">${escapeHTML(t("taskCreated", {title: first.title}))}</p>
+        <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-open-task" data-onboarding-action="open-task" ${disabled}>${t("openTask")}</button></div>`;
+    } else if (usable) {
+      body = `<p class="field-help good" id="onboarding-workspace-ready">${escapeHTML(t("readyLine", {project: this.projectName(usable.project_id), workspace: usable.name || usable.root_path}))}</p>
+        <p class="field-help">${t("taskHint")}</p>
+        <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-tasks" data-onboarding-go="tasks" data-onboarding-flow="task" ${disabled}>${t("goTasks")}</button></div>`;
+    } else {
+      const pending = projects.find(item => item.workspace_count === 0) || projects[0];
+      const reason = !projects.length ? t("needProject") : view.workspaces?.length ? t("needUsable") : t("needWorkspace", {project: pending?.name || ""});
+      body = `<p class="field-help" id="onboarding-workspace-empty">${escapeHTML(reason)}</p>
+        <div class="onboarding-actions"><button type="button" class="primary" id="onboarding-projects" data-onboarding-go="projects" data-onboarding-flow="project" ${disabled}>${t(projects.length ? "goAddWorkspace" : "goNewProject")}</button>
+          <button type="button" id="onboarding-tasks" disabled aria-describedby="onboarding-tasks-reason">${t("goTasks")}</button></div>
+        <p class="field-help" id="onboarding-tasks-reason">${t("taskDisabledReason")}</p>`;
+    }
     return `<h3 tabindex="-1">${t("step3")}</h3>
-      <p>${t("flowIntro")}</p>
-      <ol class="onboarding-flow">
-        <li class="${workspaces.length ? "done" : ""}" data-flow="workspace"><h4>${t("flowWorkspace")}</h4>${workspaceStep}</li>
-        <li class="${first ? "done" : ""}" data-flow="task"><h4>${t("flowTask")}</h4>${taskStep}</li>
-      </ol>`;
+      <p>${t("step3Intro")}</p>
+      ${body}`;
   }
 
   private done(view: OnboardingView): string {
     const source = this.source(this.sourceKey);
     const pet = view.pet;
     const first = this.firstTask();
+    const workspace = view.workspaces.find(item => item.id === first?.workspaceID);
     const link = (id: string, action: string, label: string) => ` <button type="button" class="link-button" id="${id}" data-onboarding-action="${action}">${label}</button>`;
+    const petLine = pet?.activated ? [pet.name || t("petReady", {name: ""}), pet.model_label || "", t(pet.enabled ? "petOn" : "petOff")].filter(Boolean).join(" · ") : "";
     const rows = [
       [t("summaryModel"), escapeHTML(source ? this.sourceLabel(source) : t("summaryNone"))],
-      [t("summaryPet"), pet?.activated ? escapeHTML(pet.name || t("petReady", {name: ""})) + (pet.task_id ? link("onboarding-say-hello", "say-hello", t("sayHello")) : "") : t("summaryNone")],
+      [t("summaryPet"), pet?.activated ? escapeHTML(petLine) + (pet.task_id ? link("onboarding-say-hello", "say-hello", t("sayHello")) : "") : t("summaryPetNone")],
+      [t("summaryProject"), workspace ? escapeHTML(`${this.projectName(workspace.project_id)} · ${workspace.name || workspace.root_path}`) : t("summaryNone")],
       [t("summaryTask"), first ? escapeHTML([first.title, this.navigation.statusLabel(first.status)].filter(Boolean).join(" · ")) + link("onboarding-summary-task", "open-task", t("open")) : t("summaryNone")],
     ];
     const cards: [OnboardingDestination, string][] = [["channels", "channels"], ["browser", "browser"], ["hardware", "hardware"], ["mail", "mail"], ["knowledge", "knowledge"], ["sync", "sync"]];

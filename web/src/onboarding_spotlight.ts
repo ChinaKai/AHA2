@@ -1,0 +1,328 @@
+// The setup guide's spotlight (task-1106): it dims the page, leaves a hole
+// over the one area the owner should use next (plus the popups that area
+// needs and the guide's own controls), lets that area's edge breathe, and
+// puts a bubble beside it with the step number, what to do and why.
+//
+// It never clicks or submits anything itself. The hole is cut with an
+// evenodd clip-path, which also cuts hit testing, so the page under the hole
+// takes clicks and typing exactly as without the guide while everything else
+// stays out of reach. Inside a native modal dialog the layer moves into that
+// dialog, the only place the page still takes input. "Hide" (or Escape in the
+// bubble) removes it at once.
+
+export interface SpotAction {
+  id: string;
+  label: string;
+  primary?: boolean;
+}
+
+export interface SpotStep {
+  /** Changes whenever the step or its wording changes. */
+  key: string;
+  index: number;
+  total: number;
+  title: string;
+  body: string;
+  /** The area to use; several elements make one hole around all of them. */
+  targets: () => Element[];
+  /** Further elements that stay usable, e.g. a menu the area opens. */
+  allow?: () => Element[];
+  actions?: SpotAction[];
+  /** Said when no target is on screen; nothing is dimmed meanwhile. */
+  missing: string;
+  /** A result to report in the bubble, e.g. a failed save. */
+  status?: string;
+}
+
+export interface SpotLabels {
+  hide: string;
+  progress: (index: number, total: number) => string;
+  region: string;
+}
+
+const PAD = 6;
+const GAP = 12;
+const MARGIN = 8;
+const MIN_TEXT = 44;
+
+function visible(element: Element): boolean {
+  return element.isConnected && element.getClientRects().length > 0;
+}
+
+function escapeHTML(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
+function focusable(root: Element): HTMLElement | null {
+  const selector = "button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),a[href],[tabindex]:not([tabindex='-1'])";
+  if (root.matches(selector)) return root as HTMLElement;
+  return [...root.querySelectorAll<HTMLElement>(selector)].find(visible) || null;
+}
+
+type Box = {left: number; top: number; right: number; bottom: number};
+
+export class Spotlight {
+  private root: HTMLElement | null = null;
+  private shade!: HTMLElement;
+  private ring!: HTMLElement;
+  private bubble!: HTMLElement;
+  private step: SpotStep | null = null;
+  private frame = 0;
+  private geometry = "";
+  private content = "";
+  private signature = "";
+  private scrolled = "";
+  private focusedKey = "";
+  private missingNow = false;
+  private readonly onFocus = (event: FocusEvent) => this.keepFocus(event);
+  private readonly onKey = (event: KeyboardEvent) => this.keydown(event);
+
+  constructor(private labels: SpotLabels, private onAction: (id: string) => void) {}
+
+  get shown(): boolean {
+    return Boolean(this.step);
+  }
+
+  /** The step on screen, or "" when hidden. */
+  get key(): string {
+    return this.step?.key || "";
+  }
+
+  show(step: SpotStep): void {
+    const changed = step.key !== this.step?.key || step.status !== this.step?.status;
+    this.step = step;
+    if (!this.root) this.create();
+    if (changed) this.geometry = "";
+    this.layout();
+    if (!this.frame) this.frame = requestAnimationFrame(this.tick);
+  }
+
+  hide(): void {
+    this.step = null;
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    if (!this.root) return;
+    document.removeEventListener("focusin", this.onFocus, true);
+    document.removeEventListener("keydown", this.onKey, true);
+    this.root.remove();
+    this.root = null;
+    this.geometry = this.content = this.signature = this.scrolled = this.focusedKey = "";
+  }
+
+  private create(): void {
+    const root = document.createElement("div");
+    root.className = "ob-spot";
+    root.dataset.obSpot = "";
+    root.innerHTML = `<div class="ob-spot-shade"></div><div class="ob-spot-ring" aria-hidden="true"></div>
+      <section class="ob-spot-bubble" role="dialog" aria-modal="false" aria-labelledby="ob-spot-title" aria-describedby="ob-spot-body"></section>`;
+    this.shade = root.querySelector(".ob-spot-shade")!;
+    this.ring = root.querySelector(".ob-spot-ring")!;
+    this.bubble = root.querySelector(".ob-spot-bubble")!;
+    this.bubble.setAttribute("aria-label", this.labels.region);
+    this.bubble.addEventListener("click", event => {
+      const button = (event.target as Element).closest<HTMLButtonElement>("[data-ob-spot-action]");
+      if (button && !button.disabled) this.onAction(button.dataset.obSpotAction!);
+    });
+    // The shade swallows clicks outside the hole; it never acts on them.
+    this.shade.addEventListener("click", event => event.preventDefault());
+    this.root = root;
+    document.addEventListener("focusin", this.onFocus, true);
+    document.addEventListener("keydown", this.onKey, true);
+  }
+
+  private readonly tick = () => {
+    this.frame = requestAnimationFrame(this.tick);
+    this.layout();
+  };
+
+  // The topmost open modal dialog other than the guide's own: the rest of
+  // the page is inert while it is open, so the layer has to live inside it.
+  private host(): Element {
+    const modal = [...document.querySelectorAll("dialog[open]")]
+      .filter(dialog => dialog.matches(":modal") && !dialog.classList.contains("onboarding-dialog")).at(-1);
+    return modal || document.body;
+  }
+
+  private targets(): Element[] {
+    return this.step ? this.step.targets().filter(visible) : [];
+  }
+
+  private allowed(): Element[] {
+    const extra = this.step?.allow?.() || [];
+    // The guide's bar, and a failed load's Retry: a failure stays fixable.
+    return [...extra, ...document.querySelectorAll(".onboarding-return-bar, .resource-error")].filter(visible);
+  }
+
+  private layout(): void {
+    const step = this.step;
+    const root = this.root;
+    if (!step || !root) return;
+    const host = this.host();
+    if (root.parentElement !== host) {
+      host.append(root);
+      this.geometry = "";
+    }
+    const frame = root.getBoundingClientRect();
+    // CSS zoom on <html> (the interface scale) can make client rectangles and
+    // the layer's own pixels differ; convert through the layer's box.
+    const scale = root.offsetWidth ? frame.width / root.offsetWidth : 1;
+    const width = root.offsetWidth, height = root.offsetHeight;
+    const local = (rect: DOMRect): Box => ({
+      left: (rect.left - frame.left) / scale, top: (rect.top - frame.top) / scale,
+      right: (rect.right - frame.left) / scale, bottom: (rect.bottom - frame.top) / scale,
+    });
+    const targets = this.targets();
+    const rects = targets.map(element => element.getBoundingClientRect()).filter(rect => rect.width > 0 && rect.height > 0);
+    const missing = rects.length === 0;
+    if (missing !== this.missingNow) {
+      this.missingNow = missing;
+      root.classList.toggle("ob-spot-missing", missing);
+      this.geometry = "";
+    }
+    this.render(step);
+    if (!missing && this.scrolled !== step.key) {
+      this.scrolled = step.key;
+      const first = targets[0].getBoundingClientRect();
+      if (first.top < 0 || first.bottom > innerHeight || first.left < 0 || first.right > innerWidth) {
+        targets[0].scrollIntoView({block: "center", inline: "nearest"});
+        return;
+      }
+    }
+    const boxes = rects.map(local);
+    const hole: Box | null = missing ? null : {
+      left: Math.max(0, Math.min(...boxes.map(box => box.left)) - PAD), top: Math.max(0, Math.min(...boxes.map(box => box.top)) - PAD),
+      right: Math.min(width, Math.max(...boxes.map(box => box.right)) + PAD), bottom: Math.min(height, Math.max(...boxes.map(box => box.bottom)) + PAD),
+    };
+    const extras = missing ? [] : this.allowed().map(element => local(element.getBoundingClientRect()));
+    const bw = this.bubble.offsetWidth, bh = this.bubble.offsetHeight;
+    const key = JSON.stringify([width, height, bw, bh, hole && [hole.left, hole.top, hole.right, hole.bottom].map(Math.round), extras.map(box => [box.left, box.top, box.right, box.bottom].map(Math.round))]);
+    if (key === this.geometry) return;
+    this.geometry = key;
+    const round = (value: number) => Math.round(value * 10) / 10;
+    if (hole) {
+      const holes = [hole, ...extras].map(box => `M${round(box.left)} ${round(box.top)}H${round(box.right)}V${round(box.bottom)}H${round(box.left)}Z`).join("");
+      this.shade.style.clipPath = `path(evenodd, "M0 0H${width}V${height}H0Z${holes}")`;
+      Object.assign(this.ring.style, {left: `${hole.left}px`, top: `${hole.top}px`, width: `${hole.right - hole.left}px`, height: `${hole.bottom - hole.top}px`});
+    }
+    this.place(hole, width, height, bw, bh);
+    this.settleFocus(step, targets);
+  }
+
+  // Below the hole if it fits, else above, else beside it, else at the
+  // bottom of the screen. Narrow screens get a full-width card.
+  private place(hole: Box | null, width: number, height: number, bw: number, bh: number): void {
+    const style = this.bubble.style;
+    if (!hole) {
+      style.left = `${Math.max(MARGIN, (width - bw) / 2)}px`;
+      style.top = `${Math.max(MARGIN, (height - bh) / 2)}px`;
+      return;
+    }
+    const narrow = width < 560;
+    const clampX = (x: number) => Math.min(Math.max(MARGIN, x), Math.max(MARGIN, width - bw - MARGIN));
+    const clampY = (y: number) => Math.min(Math.max(MARGIN, y), Math.max(MARGIN, height - bh - MARGIN));
+    let left = narrow ? MARGIN : clampX(hole.left);
+    let top: number;
+    if (height - hole.bottom - GAP >= bh + MARGIN) top = hole.bottom + GAP;
+    else if (hole.top - GAP >= bh + MARGIN) top = hole.top - GAP - bh;
+    else if (!narrow && width - hole.right - GAP >= bw + MARGIN) { left = hole.right + GAP; top = clampY(hole.top); }
+    else if (!narrow && hole.left - GAP >= bw + MARGIN) { left = hole.left - GAP - bw; top = clampY(hole.top); }
+    else {
+      // No side fits the whole bubble: shrink it into the larger free band
+      // (its text scrolls, the buttons stay) rather than cover the area.
+      // Only a band too thin for that leaves the bubble over the area.
+      const above = hole.top - GAP - MARGIN, below = height - hole.bottom - GAP - MARGIN;
+      const band = Math.floor(Math.max(above, below));
+      // Everything but the text keeps its size; the text keeps two lines.
+      const body = this.bubble.querySelector<HTMLElement>("#ob-spot-body");
+      const minimum = bh - (body?.offsetHeight || 0) + MIN_TEXT;
+      if (band >= minimum) {
+        style.maxHeight = `${band}px`;
+        top = above >= below ? hole.top - GAP - Math.min(bh, band) : hole.bottom + GAP;
+      } else {
+        const center = (hole.top + hole.bottom) / 2;
+        top = center > height / 2 ? MARGIN : height - bh - MARGIN;
+      }
+    }
+    style.left = `${left}px`;
+    style.top = `${clampY(top)}px`;
+  }
+
+  // The text changes only with the step, so it never flickers while the
+  // hole follows scrolling or resizing.
+  private render(step: SpotStep): void {
+    const signature = `${step.key}\u0000${this.missingNow}\u0000${step.status || ""}`;
+    if (signature === this.signature) return;
+    this.signature = signature;
+    const text = this.missingNow ? step.missing : step.body;
+    const actions = (step.actions || []).map(action =>
+      `<button type="button" class="${action.primary ? "primary" : ""}" data-ob-spot-action="${escapeHTML(action.id)}">${escapeHTML(action.label)}</button>`).join("");
+    const html = `<p class="ob-spot-progress">${escapeHTML(this.labels.progress(step.index, step.total))}</p>
+      <h2 id="ob-spot-title" tabindex="-1">${escapeHTML(step.title)}</h2>
+      <p id="ob-spot-body">${escapeHTML(text)}</p>
+      ${step.status ? `<p class="ob-spot-status" role="alert">${escapeHTML(step.status)}</p>` : ""}
+      <div class="ob-spot-actions"><button type="button" data-ob-spot-action="hide">${escapeHTML(this.labels.hide)}</button><span class="ob-spot-spacer"></span>${actions}</div>`;
+    if (html === this.content) return;
+    const hadFocus = this.bubble.contains(document.activeElement);
+    const focusedAction = (document.activeElement as HTMLElement | null)?.dataset?.obSpotAction;
+    this.content = html;
+    this.bubble.innerHTML = html;
+    // New text is measured at its natural height before placing it.
+    this.bubble.style.maxHeight = "";
+    if (hadFocus) (this.bubble.querySelector<HTMLElement>(`[data-ob-spot-action="${focusedAction}"]`) || this.bubble.querySelector<HTMLElement>("#ob-spot-title"))?.focus();
+  }
+
+  // A new step reads out where focus is not already on the area to use.
+  private settleFocus(step: SpotStep, targets: Element[]): void {
+    if (this.focusedKey === step.key) return;
+    this.focusedKey = step.key;
+    const active = document.activeElement;
+    if (active && active !== document.body && (targets.some(target => target.contains(active)) || this.bubble.contains(active))) return;
+    this.bubble.querySelector<HTMLElement>("#ob-spot-title")?.focus({preventScroll: true});
+  }
+
+  private inside(node: Node | null): boolean {
+    if (!node || !this.root) return false;
+    if (this.root.contains(node)) return true;
+    return [...this.targets(), ...this.allowed()].some(element => element.contains(node));
+  }
+
+  // Tab stays between the area and the bubble: focus that lands elsewhere is
+  // sent back, to the bubble when it came from the area and to the area
+  // otherwise. Nothing is held while no target is on screen.
+  private keepFocus(event: FocusEvent): void {
+    if (!this.step || this.missingNow || this.inside(event.target as Node)) return;
+    const fromArea = this.targets().some(element => element.contains(event.relatedTarget as Node));
+    const area = this.targets().map(focusable).find(Boolean);
+    const bubble = this.bubble.querySelector<HTMLElement>(".ob-spot-actions button:last-child");
+    const next = fromArea || !area ? bubble : area;
+    if (next) queueMicrotask(() => next.focus());
+  }
+
+  private keydown(event: KeyboardEvent): void {
+    if (event.key === "Tab") this.wrapTab(event);
+    else if (event.key === "Escape") this.escape(event);
+  }
+
+  // Tab past the bubble's last button would leave the document (the layer
+  // is last in it), where no focusin can bring it back: wrap to the area.
+  private wrapTab(event: KeyboardEvent): void {
+    if (!this.step || this.missingNow || event.shiftKey) return;
+    const buttons = [...this.bubble.querySelectorAll<HTMLElement>("button:not([disabled])")];
+    if (document.activeElement !== buttons.at(-1)) return;
+    const area = this.targets().map(focusable).find(Boolean);
+    if (!area) return;
+    event.preventDefault();
+    area.focus();
+  }
+
+  // Escape in the bubble hides the guide. Elsewhere it keeps its own meaning
+  // (closing a dialog), and on the bare page it hides the guide too.
+  private escape(event: KeyboardEvent): void {
+    if (!this.step || event.isComposing) return;
+    const inBubble = this.bubble.contains(document.activeElement);
+    if (!inBubble && this.host() !== document.body) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.onAction("hide");
+  }
+}
