@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -646,4 +647,65 @@ func TestPrivateChatTakeoverCardChecksTheSnapshotItShowed(t *testing.T) {
 	if routes := activeRouteConversations(t, f, holder.ID); len(routes) != 0 {
 		t.Fatalf("the previous holder kept the private chat: %v", routes)
 	}
+}
+
+// A contacts form carries the binding it was drawn for, and the store checks
+// it in the transaction that writes. After the group is unbound and bound to
+// the same Task again, the old form is refused and the contacts stay as they
+// were; a form drawn for the new binding saves.
+func TestContactsFormWritesOnlyToTheBindingItWasDrawnFor(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	first, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := f.database.UpsertChannelParticipant(f.ctx, domain.ChannelIdentityLink{
+		ID: "form-member", InstanceID: f.instanceA.ID, ExternalUserID: "u-form", Role: "participant", DisplayName: "小王", Status: "active", LinkedAt: f.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpsertChannelConversationMember(f.ctx, f.groupA1.ID, member.ID, false, f.now); err != nil {
+		t.Fatal(err)
+	}
+	save := func(routeID, role string) error {
+		return f.database.ReplaceTaskChannelContactsOnRoute(f.ctx, f.taskOne.ID, f.instanceA.ID, f.groupA1.ID, routeID,
+			[]TaskChannelContactInput{{IdentityLinkID: member.ID, CollaborationRole: role}}, f.now)
+	}
+	role := func() string {
+		t.Helper()
+		contacts, err := f.database.TaskChannelContacts(f.ctx, f.taskOne.ID, f.instanceA.ID, f.groupA1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(contacts) != 1 {
+			return fmt.Sprintf("%d contacts", len(contacts))
+		}
+		return contacts[0].CollaborationRole
+	}
+	if err := save(first.Route.ID, "开发"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, first.Route.ID, f.taskOne.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID})
+	if err != nil || second.Route.ID == first.Route.ID {
+		t.Fatalf("rebind = %+v, %v", second, err)
+	}
+	requireRouteError(t, save(first.Route.ID, "旧表单"), ChannelRouteErrorRouteChanged)
+	if got := role(); got != "开发" {
+		t.Fatalf("a refused old form changed the contacts: %q", got)
+	}
+	if err := save(second.Route.ID, "测试"); err != nil {
+		t.Fatal(err)
+	}
+	if got := role(); got != "测试" {
+		t.Fatalf("contacts after saving on the current binding: %q", got)
+	}
+	// Once unbound, a form for the last binding has nowhere to land.
+	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, second.Route.ID, f.taskOne.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	requireRouteError(t, save(second.Route.ID, "解绑后"), ChannelRouteErrorRouteChanged)
 }

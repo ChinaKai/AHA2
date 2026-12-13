@@ -375,12 +375,14 @@ func (s *Service) SetOwnerTaskChannelContacts(ctx context.Context, ownerID, task
 		return nil, err
 	}
 	if expectedRouteID != "" && route.ID != expectedRouteID {
-		return nil, &store.ChannelRouteError{Code: store.ChannelRouteErrorRouteChanged, Message: "这个群的绑定已变化，联调人没有保存，请按当前绑定重新选择"}
+		return nil, store.ErrContactsRouteChanged
 	}
 	if destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
 		return nil, fmt.Errorf("task channel is not a group chat")
 	}
-	if err := s.store.ReplaceTaskChannelContacts(ctx, taskID, route.InstanceID, route.ConversationID, contacts, s.now().UTC()); err != nil {
+	// The early check gives a quick answer; the store repeats it in the
+	// transaction that writes, which is the one that counts.
+	if err := s.store.ReplaceTaskChannelContactsOnRoute(ctx, taskID, route.InstanceID, route.ConversationID, expectedRouteID, contacts, s.now().UTC()); err != nil {
 		return nil, err
 	}
 	return s.store.TaskChannelContacts(ctx, taskID, route.InstanceID, route.ConversationID)
