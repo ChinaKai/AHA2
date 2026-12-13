@@ -305,13 +305,23 @@ func (s *Service) PetStartTask(ctx context.Context, taskID string) (domain.Task,
 	}
 	// The Web creation flow submits the requirement as the first message. A pet
 	// starting an existing draft should produce the same runnable Task, not an
-	// active Task with no Turn.
-	if turns, turnErr := s.store.TaskTurnCount(ctx, started.ID); turnErr == nil && turns == 0 {
-		if strings.TrimSpace(started.OriginalRequest) != "" {
-			if _, err := s.SubmitPetDelegatedMessage(ctx, started.ID, started.OriginalRequest); err != nil {
-				return started, fmt.Errorf("Task 已启动但首条消息提交失败：%w", err)
-			}
+	// active Task with no Turn. The guide may be sending that first message
+	// at the same moment (its recovery waits on this preparation): under the
+	// same lock, a message it already saved means the first message is sent.
+	if err := func() error {
+		s.firstMessageMu.Lock()
+		defer s.firstMessageMu.Unlock()
+		turns, turnErr := s.store.TaskTurnCount(ctx, started.ID)
+		if turnErr != nil || turns > 0 || strings.TrimSpace(started.OriginalRequest) == "" {
+			return nil
 		}
+		if sent, sentErr := s.store.TaskHasUserMessage(ctx, started.ID); sentErr != nil || sent {
+			return nil
+		}
+		_, err := s.SubmitPetDelegatedMessage(ctx, started.ID, started.OriginalRequest)
+		return err
+	}(); err != nil {
+		return started, fmt.Errorf("Task 已启动但首条消息提交失败：%w", err)
 	}
 	s.recordPetWork(ctx, "task_started", started.ID, string(started.Status))
 	return started, nil

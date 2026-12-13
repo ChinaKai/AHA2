@@ -66,6 +66,8 @@ func (s *Service) StartTaskFirstMessage(ctx context.Context, taskID, content str
 	if current.Status == domain.TaskPreparing {
 		return FirstMessageStart{}, ErrTaskPreparing
 	}
+	s.firstMessageMu.Lock()
+	defer s.firstMessageMu.Unlock()
 	key := firstMessageKey(taskID)
 	existing, found, err := s.store.LocalOwnerMessageByClientRequestID(ctx, key)
 	if err != nil {
@@ -97,18 +99,29 @@ func (s *Service) StartTaskFirstMessage(ctx context.Context, taskID, content str
 			result.Started = true
 			return result, nil
 		}
-		submitted, err := s.submitMessageWithSourceResult(ctx, taskID, "main", content, nil, "", "", "", nil,
-			"owner", "owner_message", false, &localOwnerMessageMeta{ClientRequestID: key}, nil, domain.PetWake{}, "")
+		// Or that way saved its message and has not made the Turn yet (or
+		// could not): that is the first message, resumed below, not sent
+		// again.
+		sent, err := s.store.TaskHasUserMessage(ctx, taskID)
 		if err != nil {
-			return s.startAttemptFailed(ctx, taskID, FirstMessageStart{MessageID: submitted.MessageID}, err)
+			return result, startUnknownError{err}
 		}
-		if !submitted.Duplicate {
-			return s.firstMessageStarted(ctx, taskID, FirstMessageStart{Turn: submitted.Turn, MessageID: submitted.MessageID})
+		if sent {
+			result.Duplicate = true
+		} else {
+			submitted, err := s.submitMessageWithSourceResult(ctx, taskID, "main", content, nil, "", "", "", nil,
+				"owner", "owner_message", false, &localOwnerMessageMeta{ClientRequestID: key}, nil, domain.PetWake{}, "")
+			if err != nil {
+				return s.startAttemptFailed(ctx, taskID, FirstMessageStart{MessageID: submitted.MessageID}, err)
+			}
+			if !submitted.Duplicate {
+				return s.firstMessageStarted(ctx, taskID, FirstMessageStart{Turn: submitted.Turn, MessageID: submitted.MessageID})
+			}
+			result = FirstMessageStart{MessageID: submitted.MessageID, Duplicate: true}
 		}
-		result = FirstMessageStart{MessageID: submitted.MessageID, Duplicate: true}
 	}
-	// The message is queued by an earlier (or concurrent) attempt: resume
-	// its delivery. scheduleAgent claims the inbox atomically, so this
+	// The message is queued by an earlier (or concurrent) attempt, or by
+	// another way of starting: resume its delivery. scheduleAgent claims the inbox atomically, so this
 	// starts at most one Turn.
 	turn, started, err := s.scheduleAgent(ctx, taskID, "main")
 	if err != nil {

@@ -976,6 +976,14 @@ func (s *Store) TaskTurnCount(ctx context.Context, taskID string) (int, error) {
 	return count, err
 }
 
+// TaskHasUserMessage reports whether the Task has any user message (from
+// the owner or the pet), queued or delivered (idx_messages_task).
+func (s *Store) TaskHasUserMessage(ctx context.Context, taskID string) (bool, error) {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE task_id=? AND role='user')`, taskID).Scan(&found)
+	return found, err
+}
+
 func (s *Store) Turn(ctx context.Context, id string) (domain.Turn, error) {
 	return scanTurn(s.db.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE id=?`, id))
 }

@@ -349,6 +349,14 @@ type Service struct {
 	activityMu sync.Mutex
 	activities map[string]*domain.TurnActivityState
 
+	// firstMessageMu serializes sending a Task's first message between the
+	// ways that send it: under its key (Start, a guide create, its replay
+	// or recovery) and without it (a pet starting the draft). Each checks
+	// for a message already saved before sending, so one never sends after
+	// another saved its message and before that one's Turn exists. One
+	// process serves a data directory (instancelock), so this lock covers it.
+	firstMessageMu sync.Mutex
+
 	mu                  sync.Mutex
 	cancels             map[string]context.CancelFunc
 	runContext          context.Context
