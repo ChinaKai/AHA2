@@ -597,9 +597,16 @@ const SAVE_KEY = "aha2.onboarding.saving";
 // offers to check again by that operation (which starts or resumes the one
 // first message, never a new Task) until the server says it started.
 const START_KEY = "aha2.onboarding.task-start";
-// round: the last check sent for it (any tab); seen: the check whose answer
-// the mark holds. A check's answer counts only when nothing newer is known.
-interface StartMark { task: string; op: string; state: string; message: string; failed?: boolean; round?: number; seen?: number }
+// check: the id of the last check sent for it (any tab), until an answer
+// is written; seen: when the check whose answer the mark holds was sent.
+interface StartMark { task: string; op: string; state: string; message: string; check?: string; seen?: number }
+// The id of a check that did not get through (no answer, a proxy error).
+// Kept apart from the mark and never written into it: it only counts while
+// the mark still carries that check (no other check sent, no answer
+// written since), so a late failure from one tab can neither overwrite
+// what another tab's answer wrote nor bring back a cleared mark, whatever
+// the order the tabs' writes reach each other in.
+const START_FAILED_KEY = "aha2.onboarding.task-start-failed";
 const START_STATES = ["preparing", "start_failed", "start_unknown"];
 const OPERATION_FIELD = "onboarding_operation_id";
 type SaveOutcome = "ok" | "failed" | "unknown" | "kept";
@@ -743,7 +750,7 @@ function savedStart(): StartMark | null {
 // The server says the start state in Chinese; the answer the page goes on to
 // show says it in the page's language, keeping the error's own words. The
 // mark keeps only those words: the bar says the state itself.
-function noteStart(answer: unknown, op: string, rounds: {round?: number; seen?: number} = {}): void {
+function noteStart(answer: unknown, op: string, rounds: {seen?: number} = {}): void {
   const value = answer as {task?: {id?: string}; start_state?: string; start_message?: string; start_error?: string} | null;
   const task = value?.task?.id;
   if (!task || !value?.start_state) return;
@@ -1009,7 +1016,7 @@ export class OnboardingChecklist {
     // Another tab took the walk over: one spotlight at a time. Or the tab
     // whose save this walk waits for has an outcome.
     window.addEventListener("storage", event => {
-      if (event.key === START_KEY) this.navigation.returnChanged();
+      if (event.key === START_KEY || event.key === START_FAILED_KEY) this.navigation.returnChanged();
       else if (event.key === RESUME_KEY) this.dropTakenWalk();
       else if (event.key === SAVE_KEY) this.checkForeignSave();
     });
@@ -2265,7 +2272,8 @@ export class OnboardingChecklist {
     const start = savedStart();
     if (!start) return null;
     const checking = this.startChecking === start.task;
-    const hint = checking ? t("startChecking") : start.failed ? t("startCheckFailed")
+    const failed = Boolean(start.check) && readStorage(() => localStorage, START_FAILED_KEY) === start.check;
+    const hint = checking ? t("startChecking") : failed ? t("startCheckFailed")
       : t({preparing: "startPreparing", start_failed: "startFailed"}[start.state] || "startUnknown");
     const open = this.barTaskID === start.task ? "" : `<button type="button" data-onboarding-bar="start-open">${escapeHTML(t("startOpen"))}</button>`;
     return [`<span data-onboarding-start="${escapeHTML(start.state)}">${escapeHTML(hint)}${start.message ? ` ${escapeHTML(start.message)}` : ""}</span>`,
@@ -2277,19 +2285,21 @@ export class OnboardingChecklist {
   // A check under way is this page's alone, never stored: a page closed
   // before its answer leaves the way back ready to check again.
   //
-  // Tabs may check the same way back at once, and answers come back in any
-  // order. Each check takes the next round (stored with the mark); an
-  // answer only changes the mark it was sent for (same Task and operation:
-  // never one another tab cleared or a newer one), and then:
-  // - started (or another final answer) ends it, whatever the round;
-  // - a state from the server counts unless an answer to a later check is
-  //   already there, so the newest known state and its words stay;
-  // - a failed check (no answer, a proxy error) only says so when it is the
-  //   last check sent: one still out may yet answer.
+  // Tabs may check the same way back at once (also in the same instant),
+  // and answers come back in any order. Each check marks the way back with
+  // an id of its own; an answer only changes the way back it was sent for
+  // (same Task and operation: never one another tab cleared or a newer
+  // one), and then:
+  // - started (or another final answer) ends it, whatever came before;
+  // - a state from the server counts unless the mark holds an answer to a
+  //   check sent later, so the newest known state and its words stay;
+  //   writing it drops the check id, so no failure older than it shows;
+  // - a failed check only notes its id apart (START_FAILED_KEY), which
+  //   shows while the mark still carries that id: never over an answer,
+  //   and never while a check sent after it is out.
   private async checkStart(start: StartMark): Promise<void> {
-    const done = (mark?: StartMark | null) => {
+    const done = () => {
       this.startChecking = "";
-      if (mark !== undefined) writeStorage(() => localStorage, START_KEY, mark ? JSON.stringify(mark) : "");
       this.navigation.returnChanged();
     };
     const current = () => {
@@ -2301,8 +2311,9 @@ export class OnboardingChecklist {
       this.navigation.returnChanged();
       return;
     }
-    const round = (sent.round || 0) + 1;
-    writeStorage(() => localStorage, START_KEY, JSON.stringify({...sent, round}));
+    const check = newOperation();
+    const at = Date.now();
+    writeStorage(() => localStorage, START_KEY, JSON.stringify({...sent, check}));
     this.startChecking = start.task;
     this.navigation.returnChanged();
     try {
@@ -2311,15 +2322,15 @@ export class OnboardingChecklist {
       });
       const mark = current();
       const final = !START_STATES.includes(answer?.start_state || "");
-      if (mark && (final || round > (mark.seen || 0))) noteStart(answer, start.op, {round: Math.max(mark.round || 0, round), seen: round});
+      if (mark && (final || at > (mark.seen || 0))) noteStart(answer, start.op, {seen: at});
       done();
       if (mark && final && !savedStart()) this.navigation.openTask(start.task);
     } catch (error) {
       const mark = current();
       // The operation or the Task is gone: nothing is left to start.
-      if (mark && Number((error as {status?: number} | null)?.status) === 404) done(null);
-      else if (mark && (mark.round || 0) === round) done({...mark, failed: true});
-      else done();
+      if (mark && Number((error as {status?: number} | null)?.status) === 404) writeStorage(() => localStorage, START_KEY, "");
+      else if (mark?.check === check) writeStorage(() => localStorage, START_FAILED_KEY, check);
+      done();
     }
   }
 
