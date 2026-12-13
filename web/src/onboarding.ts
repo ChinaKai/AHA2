@@ -137,6 +137,7 @@ const copy: Record<string, Record<string, string>> = {
     "barTasks": "点右上角「创建任务」，选择刚建好的项目、工作区和模型，发出你的第一个任务。",
     "barTaskSeen": "这是你的首个任务。点「返回首装引导」进入最后一步。",
     "barResume": "继续引导",
+    "barTaken": "首装引导已在另一个标签页继续，这里由引导打开的表单已关闭，没有提交。",
     "barOffer": "上次的首装引导还没走完，停在「{where}」。点「继续引导」直接回到那一步。",
     "offerPet": "宠物设置",
     "offerProject": "准备项目和工作区",
@@ -358,6 +359,7 @@ const copy: Record<string, Record<string, string>> = {
     "barTasks": "Choose Create Task at the top right, pick the project, workspace and model you just set up, and send your first task.",
     "barTaskSeen": "This is your first task. Choose Return to setup for the last step.",
     "barResume": "Resume guide",
+    "barTaken": "The setup guide went on in another tab, so the form it opened here was closed without saving.",
     "barOffer": "Your setup guide isn't finished; it stopped at “{where}”. Choose Resume guide to go straight back there.",
     "offerPet": "Pet settings",
     "offerProject": "Project and workspace",
@@ -523,6 +525,8 @@ const RESUME_KEY = "aha2.onboarding.resume";
 const TAB_KEY = "aha2.onboarding.tab";
 // How long a new tab waits for a live tab that owns the walk to answer.
 const OWNER_WAIT_MS = 400;
+// The app's dialogs a walk leads through, and the prefix of their steps.
+const DIALOG_PREFIX: Record<string, string> = {"project-dialog": "proj-", "workspace-dialog": "ws-", "task-dialog": "task-"};
 // The pet source the first step chose; the pet settings page starts from it.
 const PET_SOURCE_KEY = "aha2.onboarding.pet-source";
 // The workspace the project walk finished with; the task walk preselects it.
@@ -691,6 +695,13 @@ export class OnboardingChecklist {
   // The modal dialogs open at the last sync: one that closes may have just
   // saved a project, workspace or task, so the guide reads again.
   private openDialogs = new Set<string>();
+  // The app's project, workspace and task dialogs the walk had on screen
+  // when they opened: when another tab takes the walk over they are ended
+  // here, not left behind as a second filled-in form that can still save.
+  private walkDialogs = new Set<string>();
+  // Such a form was just closed because the walk moved to another tab: the
+  // bar says why, until the guide is taken up here again.
+  private takenNote = false;
   private channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("aha2.onboarding") : null;
   private tab = "";
   // Checking whether this tab's id is still live in another tab: then this is
@@ -780,9 +791,13 @@ export class OnboardingChecklist {
       if (event.key === RESUME_KEY) this.dropTakenWalk();
     });
     // And before a walk's submit goes out, check that this tab still holds
-    // the walk; a takeover whose storage event has not arrived yet stops it.
+    // the walk; a takeover whose storage event has not arrived yet stops it
+    // (and ends the form, so a second click or Enter has nothing to send).
+    // Also a form the walk opened that is still up after the walk was hidden.
     document.addEventListener("submit", event => {
-      if (!this.walkActive() || !this.dropTakenWalk()) return;
+      const form = event.target as Element | null;
+      const walked = [...this.walkDialogs].some(id => form?.closest?.(`dialog#${CSS.escape(id)}`));
+      if ((!walked && !this.walkActive()) || !this.dropTakenWalk()) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     }, true);
@@ -791,25 +806,49 @@ export class OnboardingChecklist {
     else if (!this.parked) this.adoptClosedTab();
   }
 
-  // The walk now belongs to another tab (the resume mark names it): let go.
+  // The walk now belongs to another tab (the resume mark names it): let go,
+  // and end the forms it opened here; forms opened afterwards are the
+  // page's own again.
   private dropTakenWalk(): boolean {
     if (!this.flow || this.flow.offer) return false;
     const mark = savedResume();
     if (!mark || mark.tab === this.tab) return false;
     this.flow = null;
     writeStorage(() => sessionStorage, FLOW_KEY, "");
+    for (const id of this.walkDialogs) {
+      const dialog = document.getElementById(id);
+      if (dialog instanceof HTMLDialogElement && dialog.open) {
+        dialog.close();
+        this.takenNote = true;
+      }
+    }
     this.unwatch();
     this.navigation.returnChanged();
     return true;
   }
 
-  // Taking the guide up here (Resume guide, Return to setup, the palette):
-  // a borrowed id becomes this tab's own first.
+  // Taking the guide up here (Resume guide, Return to setup, the palette,
+  // or using a dialog that opened by itself): a borrowed id becomes this
+  // tab's own first.
   private claimTab(): void {
+    this.takenNote = false;
     if (!this.borrowed) return;
     this.borrowed = false;
     this.tabNonce = "";
     this.tab = newTab();
+  }
+
+  // The owner used the dialog that opened here by itself (changed step,
+  // typed, chose a walk): it is now in hand here, as if opened on purpose.
+  // A late "the guide is mine" no longer closes it, and with an id of its
+  // own a late "this id is mine" no longer resets a copy.
+  private takeUp(): void {
+    if (!this.dialog?.open || this.dismissed) return;
+    const auto = !this.asked || this.borrowed;
+    this.claimTab();
+    this.asked = this.manual = true;
+    this.elsewhere = false;
+    if (auto) this.saveResume();
   }
 
   // Asks whether a live tab has this tab's id (a reload in place never
@@ -1049,7 +1088,7 @@ export class OnboardingChecklist {
     this.dialog?.remove();
     this.dialog = null;
     this.clearResume();
-    this.offerPending = this.offered = this.elsewhere = this.asked = false;
+    this.offerPending = this.offered = this.elsewhere = this.asked = this.takenNote = false;
     this.loadFailed = this.manual = this.suppressed = this.dismissed = this.confirming = false;
     this.proxyOpen = null;
     this.network = "idle";
@@ -1246,6 +1285,7 @@ export class OnboardingChecklist {
   /* Walks under the spotlight -------------------------------------------- */
 
   private setFlow(flow: Flow | null): void {
+    if (flow) this.claimTab();
     this.flow = flow ? {flow, paused: false, seen: []} : null;
     // Starting a walk is taking the guide up here.
     this.saveFlow(Boolean(flow));
@@ -1286,6 +1326,7 @@ export class OnboardingChecklist {
     cancelAnimationFrame(this.syncFrame);
     this.syncFrame = 0;
     this.openDialogs.clear();
+    this.walkDialogs.clear();
   }
 
   private scheduleSync(): void {
@@ -1341,11 +1382,13 @@ export class OnboardingChecklist {
     for (const id of this.openDialogs) {
       if (!open.has(id)) {
         closed ||= id;
-        const prefix = ({"project-dialog": "proj-", "workspace-dialog": "ws-", "task-dialog": "task-"} as Record<string, string>)[id];
+        this.walkDialogs.delete(id);
+        const prefix = DIALOG_PREFIX[id];
         if (prefix && this.flow) this.flow.seen = this.flow.seen.filter(key => !key.startsWith(prefix) || key === "task-new");
       }
     }
     for (const id of open) {
+      if (!this.openDialogs.has(id) && id in DIALOG_PREFIX && this.walkActive()) this.walkDialogs.add(id);
       // Only the walk under way preselects: once hidden (or not yet taken
       // up in a new tab) the form keeps its own default and the owner's pick.
       if (!this.openDialogs.has(id) && id === "task-dialog" && this.flow?.flow === "task" && this.walkActive()) this.preselectWorkspace();
@@ -1672,7 +1715,10 @@ export class OnboardingChecklist {
     let actions = "";
     let back = t("onboarding.return");
     const place = this.flowPlace();
-    if (this.flow && place) {
+    if (this.takenNote && !this.flow) {
+      kind = "taken";
+      hint = t("barTaken");
+    } else if (this.flow && place) {
       const [flow, where] = place.split(":") as [Flow, string];
       kind = `${flow}-${where}`;
       const workspace = this.preferredWorkspace();
@@ -1724,6 +1770,11 @@ export class OnboardingChecklist {
       if (this.confirming) this.cancelFinish();
       else this.park();
     });
+    // Using the dialog in any way takes it up here, before the click acts.
+    dialog.addEventListener("click", event => {
+      if ((event.target as Element).closest("button,a[href],input,select,textarea,summary,label")) this.takeUp();
+    }, true);
+    dialog.addEventListener("input", () => this.takeUp(), true);
     dialog.addEventListener("click", event => this.onClick(event));
     // toggle does not bubble; keep install details open across re-renders.
     dialog.addEventListener("toggle", event => {

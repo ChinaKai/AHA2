@@ -404,8 +404,17 @@ try {
   await activeCopy.locator("#project-dialog[open]").waitFor({state: "detached"});
   await original.locator("#project-dialog .dialog-actions .primary").click();
   await original.locator(".ob-spot").waitFor({state: "detached", timeout: 3000});
+  // The form the walk opened there is ended, not left as an ordinary
+  // filled-in form: a second click or Enter has nothing to send
+  // (task-1106 review M8, fourth round).
+  await original.locator("#project-dialog .dialog-actions .primary").click({timeout: 800}).catch(() => {});
+  await delay(500);
+  assert.deepEqual(mock.projectPosts.map(item => item.name), ["From the copy"], "the original's second Create sent its form");
+  assert.equal(await original.locator("#project-dialog[open]").count(), 0, "the original kept the walk's form open");
+  await original.keyboard.press("Enter");
   await delay(500);
   assert.deepEqual(mock.projectPosts.map(item => item.name), ["From the copy"], "both tabs created a project");
+  if (await original.locator("#project-dialog[open]").count()) await original.keyboard.press("Escape");
   assert.equal(await flowOf(original), null, "the original kept a walk the copy took over");
   assert.equal(JSON.parse(await resumeMark(original)).tab, copyTab, "the original wrote the walk back");
   // The late answer for the old id arrives: the copy keeps its walk.
@@ -565,7 +574,61 @@ try {
   assert.equal(await purposeful.locator("dialog.onboarding-dialog[open]").count(), 1, "a late answer closed a guide opened on purpose");
   await shownHome.locator("dialog.onboarding-dialog[open]").waitFor();
   assert.equal(mock.projectPosts.length, 0);
-  assert.deepEqual([...shownHome.errors, ...purposeful.errors, ...copyErrors], []);
+  await purposeful.close();
+  // Used before the late answer (task-1106 review M10, fourth round): a
+  // new tab whose auto-opened dialog changed step, and a copy that started
+  // the project walk from its auto-opened dialog. Both took the guide up
+  // there, under an id of their own: the late "the guide is mine" or "this
+  // id is mine" closes or resets neither.
+  await shownHome.evaluate(() => localStorage.removeItem("aha2.onboarding.resume"));
+  await slowAnswers();
+  const stepper = await newTab(shown);
+  const stepperDialog = stepper.locator("dialog.onboarding-dialog[open]");
+  await stepperDialog.waitFor({timeout: 1400});
+  const otherStep = stepperDialog.locator("[data-onboarding-step]:not([disabled]):not([aria-current])").first();
+  const picked = await otherStep.getAttribute("data-onboarding-step");
+  await otherStep.click();
+  await stepperDialog.locator(`[data-onboarding-step="${picked}"][aria-current="step"]`).waitFor({timeout: 1000});
+  await delay(2500);
+  assert.equal(await stepper.locator("dialog.onboarding-dialog[open]").count(), 1, "a late answer closed a guide the owner had moved on");
+  assert.equal(await stepperDialog.locator("[aria-current=step]").getAttribute("data-onboarding-step"), picked, "a late answer reset the step");
+  await stepper.close();
+  await shownHome.evaluate(() => localStorage.removeItem("aha2.onboarding.resume"));
+  const homeTab = await shownHome.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab"));
+  for (const late of [["owner", "tab!"], ["tab!", "owner"]]) {
+    // Both answers late; the first named comes first, the other 0.4 s later.
+    await shownHome.evaluate(late => {
+      window.lateOrder = late;
+      if (window.orderPatched) return;
+      window.orderPatched = true;
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function (data) {
+        const at = window.lateOrder.indexOf(data?.type);
+        if (at >= 0) setTimeout(() => post.call(this, data), 1500 + 400 * at);
+        else post.call(this, data);
+      };
+    }, late);
+    const [walker] = await Promise.all([shown.waitForEvent("page"), shownHome.evaluate(() => { window.open(location.href); })]);
+    walker.errors = [];
+    walker.on("pageerror", error => walker.errors.push(error.message));
+    const startedAt = Date.now();
+    await walker.locator("dialog.onboarding-dialog[open] #onboarding-projects").click({timeout: 1400});
+    await waitStep(walker, "Create a project", `copy walk, late ${late[0]} first`);
+    assert.ok(Date.now() - startedAt < 1500, "precondition: the walk started before the late answers");
+    const walkerTab = await walker.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab"));
+    await delay(Math.max(0, 2600 - (Date.now() - startedAt)));
+    const kept = JSON.parse(await walker.evaluate(() => sessionStorage.getItem("aha2.onboarding.flow")) || "null");
+    assert.ok(kept && !kept.offer && !kept.paused, `a late ${late.join(" and ")} took the copy's walk away (left ${JSON.stringify(kept)})`);
+    assert.notEqual(walkerTab, homeTab, "a copy started the walk under the original's id");
+    assert.equal(await walker.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab")), walkerTab);
+    await waitStep(walker, "Create a project", `copy walk kept, late ${late[0]} first`);
+    assert.deepEqual(walker.errors, []);
+    await walker.close();
+    await shownHome.evaluate(() => localStorage.removeItem("aha2.onboarding.resume"));
+  }
+  await shownHome.locator("dialog.onboarding-dialog[open]").waitFor();
+  assert.equal(mock.projectPosts.length, 0);
+  assert.deepEqual([...shownHome.errors, ...purposeful.errors, ...copyErrors, ...stepper.errors], []);
   await shown.close();
 
   // 9. Same takeover, the original on an information step: its Next does
@@ -601,7 +664,123 @@ try {
   assert.deepEqual([...unaware.errors, ...taker.errors], []);
   await nextCtx.close();
 
-  console.log("Onboarding resume passed (a copy that takes the walk up before a late answer gets its own id and the only create, a late answer takes down an auto-opened second dialog but not one opened on purpose, only one tab opens the guide by itself: new tabs and copies next to an open or hidden guide stay ordinary and usable, also with a slow first read or a late answer, the first tab still opens it, opening on purpose works anywhere, copied tab via window.open gets no second mask or bar and a new id, original keeps its walk and survives a reload, a late answer takes a copy's walk back, closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
+  // 10. The forms a walk opened, when another tab takes the guide over
+  // (task-1106 review M8, fourth round): the project, workspace and task
+  // dialogs, with the takeover's storage event heard (the form ends at
+  // once, before any click) and missed (the first Create finds out and ends
+  // it, also when the walk was hidden meanwhile with its form still up).
+  // Neither a click nor Enter sends anything afterwards, the bar says why,
+  // and a form the owner opens afterwards saves as usual.
+  const capabilities = {codex: {status: "ready", version: "codex-cli 1.2.3"}};
+  const kinds = {
+    project: {
+      setup: () => {},
+      walk: async page => {
+        await page.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+        await page.locator('[data-dialog="project"]').first().click();
+        await waitStep(page, "Name the project", "taken project: name");
+        await page.locator("#project-name").fill("Old tab");
+        await next(page);
+        await next(page);
+        await waitStep(page, "Create the project", "taken project: create");
+      },
+      dialog: "#project-dialog", field: "#project-name", sent: () => mock.projectPosts.length,
+    },
+    workspace: {
+      setup: () => {
+        mock.projects.push({id: "project_r", name: "Remote box", project_type: "git", created_at: now(), updated_at: now()});
+        mock.workspaces.push({id: "workspace_r", project_id: "project_r", name: "Build host", root_path: "/home/owner/repo", transport: "ssh", locality: "remote",
+          ssh_host: "build.example.test", ssh_user: "owner", ssh_port: 22, health: "unknown", check: "unprobed", created_at: now()});
+      },
+      walk: async page => {
+        await page.locator("dialog.onboarding-dialog[open]").getByRole("button", {name: "Check the workspace on the Projects page"}).click();
+        await page.locator('.project-row[data-project="project_r"]').click();
+        await waitStep(page, "Check this workspace", "taken workspace: detect");
+        await page.locator('[data-edit-workspace="workspace_r"]').click();
+        await waitStep(page, "Fix this workspace", "taken workspace: edit");
+        await page.locator("#ws-name").fill("Old tab");
+      },
+      dialog: "#workspace-dialog", field: "#ws-name", sent: () => (mock.workspacePuts || []).length + mock.workspacePosts.length,
+    },
+    task: {
+      setup: () => {
+        mock.projects.push({id: "project_a", name: "Alpha", project_type: "folder", created_at: now(), updated_at: now()});
+        mock.workspaces.push({id: "workspace_A", project_id: "project_a", name: "Older", root_path: "/srv/a", transport: "native", locality: "local", health: "ready", capabilities, created_at: "2026-01-01T00:00:00Z"});
+      },
+      walk: async page => {
+        await page.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+        await page.locator('[data-dialog="task"]').first().click();
+        await waitStep(page, "Choose the project and workspace", "taken task: where");
+        await next(page);
+        await waitStep(page, "Check the model", "taken task: runtime");
+        await next(page);
+        await waitStep(page, "Say what to do", "taken task: content");
+        await page.locator('#task-form input[name="title"]').fill("Old tab");
+        await page.locator('#task-form textarea[name="request"]').fill("Read only, please.");
+        await next(page);
+        await waitStep(page, "Create it yourself", "taken task: create");
+      },
+      dialog: "#task-dialog", field: '#task-form input[name="title"]', sent: () => mock.taskPosts.length,
+    },
+  };
+  for (const [kind, spec] of Object.entries(kinds)) {
+    for (const mode of kind === "project" ? ["heard", "missed", "hidden"] : ["heard", "missed"]) {
+      const heard = mode === "heard";
+      const label = `taken ${kind} form, storage event ${heard ? "heard" : "missed"}${mode === "hidden" ? ", walk hidden" : ""}`;
+      reset();
+      wokenPet();
+      spec.setup();
+      const ctx = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+      const old = await newTab(ctx);
+      await spec.walk(old);
+      if (mode === "hidden") {
+        await bubble(old).getByRole("button", {name: "Hide for now"}).click();
+        await old.locator(".ob-spot").waitFor({state: "detached"});
+      }
+      const primary = old.locator(`${spec.dialog} .dialog-actions .primary`);
+      if (!heard) await old.evaluate(() => Object.defineProperty(StorageEvent.prototype, "key", {configurable: true, get: () => null}));
+      const taker = await newTab(ctx);
+      await openFromPalette(taker);
+      await delay(500);
+      if (!heard) {
+        assert.equal(await old.locator(`${spec.dialog}[open]`).count(), 1, `${label}: precondition, the old tab heard of the takeover`);
+        // The first try is Create, or Enter in a field (the workspace form).
+        if (kind === "workspace") await old.locator(spec.field).press("Enter");
+        else await primary.click();
+        await delay(600);
+        assert.equal(spec.sent(), 0, `${label}: the first try sent the old tab's form`);
+      }
+      // (Another) try at Create: the form is gone, nothing to click.
+      await primary.click({timeout: 800}).catch(() => {});
+      await delay(600);
+      assert.equal(spec.sent(), 0, `${label}: Create sent the old tab's form`);
+      assert.equal(await old.locator(`${spec.dialog}[open]`).count(), 0, `${label}: the walk's form stayed open`);
+      // And Enter: it lands where focus went back to (the button that
+      // opened the form), which at most opens a new form of the page's own.
+      await old.keyboard.press("Enter");
+      await delay(600);
+      assert.equal(spec.sent(), 0, `${label}: Enter sent the old tab's form`);
+      if (await old.locator(`${spec.dialog}[open]`).count()) {
+        await old.keyboard.press("Escape");
+        await old.locator(`${spec.dialog}[open]`).waitFor({state: "detached", timeout: 2000});
+      }
+      assert.equal(await old.locator(".ob-spot").count(), 0, `${label}: the old tab kept a spotlight`);
+      assert.match(await old.locator(".onboarding-bar-hint").innerText(), /another tab.*closed without saving/, `${label}: the bar does not say why the form went`);
+      if (kind === "project" && heard) {
+        // The page is the owner's again: a form opened now saves.
+        await old.locator('[data-dialog="project"]').first().click();
+        await old.locator("#project-dialog[open]").waitFor();
+        await old.locator("#project-name").fill("Opened later");
+        await primary.click();
+        await old.locator("#project-dialog[open]").waitFor({state: "detached", timeout: 3000});
+        assert.deepEqual(mock.projectPosts.map(item => item.name), ["Opened later"], `${label}: a form opened afterwards did not save`);
+      }
+      assert.deepEqual([...old.errors, ...taker.errors], [], label);
+      await ctx.close();
+    }
+  }
+
+  console.log("Onboarding resume passed (the forms a walk opened end when another tab takes the guide over, heard or not, for projects, workspaces and tasks, with nothing sent twice and later forms usable, a dialog used before a late answer keeps its step and a copy's walk keeps its own id, a copy that takes the walk up before a late answer gets its own id and the only create, a late answer takes down an auto-opened second dialog but not one opened on purpose, only one tab opens the guide by itself: new tabs and copies next to an open or hidden guide stay ordinary and usable, also with a slow first read or a late answer, the first tab still opens it, opening on purpose works anywhere, copied tab via window.open gets no second mask or bar and a new id, original keeps its walk and survives a reload, a late answer takes a copy's walk back, closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
 } finally {
   await browser.close();
   await server.close();
