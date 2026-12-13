@@ -177,3 +177,179 @@ func conversationByID(f *multiGroupFixture, id string) domain.ChannelConversatio
 	}
 	return domain.ChannelConversation{}
 }
+
+// One group, three topics in one Turn: the Owner asks in topic 1, a member
+// asks in topic 2, another member asks in topic 3 and the Owner approved
+// that request on a card. A document call that names a message is judged by
+// that message's sender, topic and the approval tied to it: the Owner's
+// write is not held back by a member in another topic, the topic-2 member
+// still needs an approval, and the topic-3 approval covers only topic 3.
+// Without a name the topics are several sources and the call is refused
+// with their receipts.
+func TestDocumentAccessFollowsTheNamedTopicInOneGroup(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID, RequireSharedContextAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	round, turn := multiGroupTurn(t, f)
+	turn.TaskID, turn.AgentID = f.taskOne.ID, "main"
+	deliver := func(id string) {
+		t.Helper()
+		if _, err := f.database.db.ExecContext(f.ctx, `UPDATE agent_inbox SET status='delivered_in_turn',delivered_turn_id=?,delivered_at=? WHERE id=?`,
+			turn.ID, timeString(time.Now().UTC()), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receiptOf := func(inboxID string) string {
+		t.Helper()
+		var receiptID string
+		if err := f.database.db.QueryRowContext(f.ctx, `SELECT json_extract(payload_json,'$.channel_receipt_id') FROM agent_inbox WHERE id=?`, inboxID).Scan(&receiptID); err != nil {
+			t.Fatal(err)
+		}
+		return receiptID
+	}
+	ownerReceipt := "owner-topic-1"
+	owner := f.insertInbox(t, round, "owner_message", map[string]any{
+		"channel_receipt_id": ownerReceipt, "channel_context": f.channelContext(t, f.groupA1, "omt-1", "task_route", ownerReceipt, true),
+	}, "Owner：把文档第一段改掉")
+	member := f.routedGroupMessage(t, round, f.groupA1, "omt-2", "task_route", "成员：顺便把第二段也改了")
+	approved := f.routedGroupMessage(t, round, f.groupA1, "omt-3", "task_route", "成员：我要改第三段")
+	for _, id := range []string{owner, member, approved} {
+		deliver(id)
+	}
+	now := time.Now().UTC()
+	request := domain.TaskPermissionRequest{
+		ID: "topic-3-request", TaskID: f.taskOne.ID, TurnID: turn.ID, InboundReceiptID: receiptOf(approved),
+		ChannelInstanceID: f.groupA1.InstanceID, ChannelConversationID: f.groupA1.ID,
+		ApplicantIdentityLinkID: "identity-participant", Status: "pending", CreatedAt: now, UpdatedAt: now, Action: "写文档", Scope: "第三段",
+	}
+	if err := f.database.CreateTaskPermissionRequest(f.ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := f.database.ResolveTaskPermissionRequest(f.ctx, request.ID, "approved", "identity-owner", "Owner", "", now); err != nil || !changed {
+		t.Fatalf("approve: changed=%v err=%v", changed, err)
+	}
+	cardContext := f.channelContext(t, f.groupA1, "omt-3", "task_route", "topic-3-card", true)
+	cardContext["permission_request"] = map[string]any{
+		"id": request.ID, "decision": "approved", "applicant_identity_link_id": "identity-participant", "applicant_receipt_id": request.InboundReceiptID,
+	}
+	deliver(f.insertInbox(t, round, "owner_message", map[string]any{"channel_receipt_id": "topic-3-card", "channel_context": cardContext}, "批准"))
+
+	// Unnamed: three topics are three sources.
+	_, err := f.database.ChannelDocumentRoute(f.ctx, f.taskOne.ID, turn)
+	var routeErr *ChannelRouteError
+	if !errors.As(err, &routeErr) || routeErr.Code != ChannelRouteErrorReceiptRequired {
+		t.Errorf("unnamed call with three topics of one group: err=%v, want channel_receipt_required", err)
+	} else {
+		for _, receiptID := range []string{ownerReceipt, receiptOf(member), receiptOf(approved)} {
+			if !strings.Contains(err.Error(), receiptID) {
+				t.Fatalf("refusal does not list %s: %v", receiptID, err)
+			}
+		}
+		t.Logf("evidence unnamed document call, one group three topics: %s", routeErr.Code)
+	}
+
+	type outcome struct {
+		write     bool
+		approvals int
+	}
+	for _, check := range []struct {
+		name    string
+		receipt string
+		want    outcome
+	}{
+		{"Owner, topic 1", ownerReceipt, outcome{true, 0}},
+		{"member, topic 2", receiptOf(member), outcome{false, 0}},
+		{"approved member, topic 3", receiptOf(approved), outcome{true, 1}},
+		{"approval card, topic 3", "topic-3-card", outcome{true, 1}},
+	} {
+		binding, err := f.database.ChannelDocumentRouteForReceipt(f.ctx, f.taskOne.ID, turn, check.receipt)
+		if err != nil {
+			t.Fatalf("%s: %v", check.name, err)
+		}
+		if _, err := f.database.ChannelDocumentTurnScope(f.ctx, turn, binding); err != nil {
+			t.Fatalf("%s read scope: %v", check.name, err)
+		}
+		scope, err := f.database.ChannelDocumentWriteTurnScope(f.ctx, turn, binding)
+		got := outcome{scope.WriteAllowed, len(scope.PermissionRequestIDs)}
+		if err != nil || got != check.want {
+			t.Errorf("%s: write=%+v err=%v, want %+v", check.name, got, err, check.want)
+			continue
+		}
+		t.Logf("evidence channel_doc access %s receipt=%s -> read=true write=%v approvals=%d", check.name, check.receipt, got.write, got.approvals)
+	}
+
+	// Control: a member without approval in the Owner's own topic still holds
+	// the Owner's write back, as it always did for one conversation.
+	deliver(f.routedGroupMessage(t, round, f.groupA1, "omt-1", "task_route", "成员：我也在话题一里"))
+	binding, err := f.database.ChannelDocumentRouteForReceipt(f.ctx, f.taskOne.ID, turn, ownerReceipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := f.database.ChannelDocumentWriteTurnScope(f.ctx, turn, binding)
+	if err != nil || scope.WriteAllowed {
+		t.Fatalf("Owner with an unapproved member in the same topic: scope=%+v err=%v", scope, err)
+	}
+	t.Logf("evidence channel_doc access Owner, topic 1 with an unapproved member in topic 1 -> write=false")
+}
+
+// A member's request in a topic and the Owner's approval card for it in the
+// same Turn are one source: the card's continuation has no topic of its own.
+// An unnamed document call then acts for that topic as before. A second
+// topic makes the Turn ambiguous again.
+func TestDocumentApprovalCardCountsAsItsRequestsTopic(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID, RequireSharedContextAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	round, turn := multiGroupTurn(t, f)
+	turn.TaskID, turn.AgentID = f.taskOne.ID, "main"
+	deliver := func(id string) {
+		t.Helper()
+		if _, err := f.database.db.ExecContext(f.ctx, `UPDATE agent_inbox SET status='delivered_in_turn',delivered_turn_id=?,delivered_at=? WHERE id=?`,
+			turn.ID, timeString(time.Now().UTC()), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	member := f.routedGroupMessage(t, round, f.groupA1, "omt-3", "task_route", "成员：我要改第三段")
+	deliver(member)
+	var memberReceipt string
+	if err := f.database.db.QueryRowContext(f.ctx, `SELECT json_extract(payload_json,'$.channel_receipt_id') FROM agent_inbox WHERE id=?`, member).Scan(&memberReceipt); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	request := domain.TaskPermissionRequest{
+		ID: "card-topic-request", TaskID: f.taskOne.ID, TurnID: turn.ID, InboundReceiptID: memberReceipt,
+		ChannelInstanceID: f.groupA1.InstanceID, ChannelConversationID: f.groupA1.ID,
+		ApplicantIdentityLinkID: "identity-participant", Status: "pending", CreatedAt: now, UpdatedAt: now, Action: "写文档", Scope: "第三段",
+	}
+	if err := f.database.CreateTaskPermissionRequest(f.ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := f.database.ResolveTaskPermissionRequest(f.ctx, request.ID, "approved", "identity-owner", "Owner", "", now); err != nil || !changed {
+		t.Fatalf("approve: changed=%v err=%v", changed, err)
+	}
+	cardContext := f.channelContext(t, f.groupA1, "", "task_route", "card-topic-card", true)
+	cardContext["permission_request"] = map[string]any{
+		"id": request.ID, "decision": "approved", "applicant_identity_link_id": "identity-participant", "applicant_receipt_id": memberReceipt,
+	}
+	deliver(f.insertInbox(t, round, "owner_message", map[string]any{"channel_receipt_id": "card-topic-card", "channel_context": cardContext}, "批准"))
+
+	binding, err := f.database.ChannelDocumentRoute(f.ctx, f.taskOne.ID, turn)
+	if err != nil {
+		t.Fatalf("unnamed call with a request and its approval card: %v", err)
+	}
+	scope, err := f.database.ChannelDocumentWriteTurnScope(f.ctx, turn, binding)
+	if err != nil || !scope.WriteAllowed || len(scope.PermissionRequestIDs) != 1 {
+		t.Fatalf("unnamed write with a request and its approval card: scope=%+v err=%v", scope, err)
+	}
+	t.Logf("evidence unnamed document call, request in omt-3 + its approval card -> write=true approvals=1")
+
+	deliver(f.routedGroupMessage(t, round, f.groupA1, "omt-4", "task_route", "成员：另一个话题"))
+	_, err = f.database.ChannelDocumentRoute(f.ctx, f.taskOne.ID, turn)
+	var routeErr *ChannelRouteError
+	if !errors.As(err, &routeErr) || routeErr.Code != ChannelRouteErrorReceiptRequired {
+		t.Fatalf("unnamed call after a second topic joined: %v", err)
+	}
+	t.Logf("evidence unnamed document call after omt-4 joined -> %s", routeErr.Code)
+}
