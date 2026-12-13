@@ -58,6 +58,15 @@ async function wake(page) {
   await page.locator('#pet-first-wake[data-state="done"]').waitFor();
 }
 
+// Opening the guide on purpose: Ctrl+K, "open setup".
+async function openFromPalette(page) {
+  await page.locator(".command-palette-trigger").first().waitFor({state: "attached"});
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette-input").fill("open setup");
+  await page.locator("#command-palette-input").press("Enter");
+  await page.locator("dialog.onboarding-dialog[open]").waitFor();
+}
+
 // Whether a click at the center of selector would reach it or the shade.
 function hitAt(page, selector) {
   return page.evaluate(selector => {
@@ -353,6 +362,63 @@ try {
     assert.equal(mock.projectPosts.length, 1, "a project was created twice");
     await page.unroute("**/api/v1/onboarding**", fail);
     assert.deepEqual(errors.filter(message => !/busy|503/.test(message)), []);
+    await context.close();
+  }
+
+  // M9 (second round). Finished in another tab while an old tab still waits:
+  // its "who owns the guide?" wait is slow (3 s here) and its first guide
+  // read was answered before the finish but arrives after it. Neither the
+  // wait ending nor the stale answer brings the guide or its bar back.
+  reset();
+  Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi"});
+  mock.projects.push({id: "project_a", name: "Alpha", project_type: "git", created_at: now(), updated_at: now()});
+  mock.workspaces.push({id: "workspace_a", project_id: "project_a", name: "Main", root_path: "/srv/a", transport: "native", locality: "local", health: "ready", capabilities: {codex: {status: "ready"}}, created_at: now()});
+  mock.tasks.push({id: "task_a", code: "task-001", project_id: "project_a", workspace_id: "workspace_a", title: "Look around", status: "waiting_user", current_goal: "Look around", created_at: now(), updated_at: now()});
+  {
+    const {context, page: first, errors} = await newPage();
+    await first.goto(url);
+    await openFromPalette(first);
+    await first.locator("#onboarding-park").click();
+    await first.locator(".onboarding-return-bar").waitFor();
+    await first.close();
+    const old = await context.newPage();
+    old.on("pageerror", error => errors.push(error.message));
+    await old.addInitScript(() => {
+      const later = window.setTimeout;
+      window.setTimeout = (fn, ms, ...rest) => later(fn, ms === 400 ? 3000 : ms, ...rest);
+    });
+    let answered;
+    const fetched = new Promise(done => { answered = done; });
+    let deliver;
+    const delivered = new Promise(done => { deliver = done; });
+    let held = false;
+    await old.route("**/api/v1/onboarding**", async route => {
+      if (held || !guideRead(new URL(route.request().url()), route.request().method())) return route.continue();
+      held = true;
+      const response = await route.fetch();
+      answered();
+      await delivered;
+      await route.fulfill({response}).catch(() => {});
+    });
+    await old.goto(`${url}/#models`);
+    await fetched;
+    // Another tab takes the hidden guide up from its bar and finishes it.
+    const finisher = await context.newPage();
+    await finisher.goto(url);
+    await finisher.locator(".onboarding-return-bar").getByRole("button", {name: "Return to setup"}).click();
+    const finishDialog = finisher.locator("dialog.onboarding-dialog[open]");
+    await finishDialog.locator('[data-onboarding-step="3"]:not([disabled])').click();
+    await finishDialog.locator("#onboarding-finish").click();
+    await finishDialog.locator("#onboarding-finish-confirm").click();
+    await finisher.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
+    assert.ok(mock.dismissedAt, "precondition: the guide was finished");
+    // The old tab's wait ends after the finish, then its stale read arrives.
+    await delay(3300);
+    deliver();
+    await delay(1500);
+    assert.equal(await old.locator(".onboarding-return-bar, .ob-spot, dialog.onboarding-dialog[open]").count(), 0, "a finished guide came back in the old tab");
+    assert.equal(await old.evaluate(() => localStorage.getItem("aha2.onboarding.resume")), null, "the old tab wrote the resume mark again");
+    assert.deepEqual(errors, []);
     await context.close();
   }
 

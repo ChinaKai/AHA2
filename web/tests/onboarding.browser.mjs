@@ -194,6 +194,14 @@ await new Promise(done => server.listen(0, "127.0.0.1", done));
 const url = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
 
+// Opening the guide on purpose: Ctrl+K, "open setup".
+async function openFromPalette(page) {
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette-input").fill("open setup");
+  await page.locator("#command-palette-input").press("Enter");
+  await page.locator("dialog.onboarding-dialog[open]").waitFor();
+}
+
 async function geometry(page) {
   return page.locator("dialog.onboarding-dialog").evaluate(dialog => {
     const rect = dialog.getBoundingClientRect();
@@ -412,10 +420,15 @@ try {
   assert.equal(await dialog.locator("#onboarding-pet-go, #onboarding-pet-wake").count(), 0);
   assert.equal(await dialog.locator(".onboarding-progress li").nth(1).evaluate(element => element.classList.contains("done")), true);
 
-  // A second tab follows the guide over BroadcastChannel.
+  // A second tab next to one with the guide open is an ordinary visit: no
+  // dialog of its own, the page takes clicks. Opened there on purpose, it
+  // follows the guide over BroadcastChannel.
   const second = await context.newPage();
   await second.goto(url);
-  await second.locator("dialog.onboarding-dialog[open]").waitFor();
+  await second.locator(".command-palette-trigger").waitFor();
+  await delay(900);
+  assert.equal(await second.locator("dialog.onboarding-dialog[open], .ob-spot").count(), 0, "a second tab opened the guide by itself");
+  await openFromPalette(second);
 
   // 8. Step three shows only the next thing to do. No project or workspace:
   // creating the first task is disabled, with the reason.
@@ -526,9 +539,9 @@ try {
   await confirmBody.waitFor({state: "detached"});
   assert.equal(await dialog.isVisible(), true, "Escape backs out of the confirmation only");
   await dialog.locator("#onboarding-finish").click();
-  // The second tab opened on its own; the first task turns
-  // show_automatically off, but a guide in progress must stay until finished.
-  assert.equal(await second.evaluate(() => document.querySelector("dialog.onboarding-dialog")?.open), true, "an auto-opened guide survives the first task");
+  // The first task turns show_automatically off, but the second tab's guide
+  // in progress must stay until finished.
+  assert.equal(await second.evaluate(() => document.querySelector("dialog.onboarding-dialog")?.open), true, "an open guide survives the first task");
   // The second tab's own polling would also see the dismissal; cut it off so
   // only the BroadcastChannel message can close its dialog.
   const blockSecondGuideReads = route => route.abort();
@@ -721,10 +734,15 @@ try {
     await target.goto(url);
     const guide = target.locator("dialog.onboarding-dialog[open]");
     // A tab opened after the one that owned the walk went away is offered
-    // that walk on the bar instead (task-1106): parked already.
+    // that walk on the bar instead (task-1106): parked already. Next to a
+    // live tab with the guide in hand it shows nothing and is opened on
+    // purpose.
     const offer = target.locator('.onboarding-return-bar[data-onboarding-page$="-offer"]');
-    await guide.locator("#onboarding-pet-go").or(offer).waitFor();
+    await target.locator(".command-palette-trigger").waitFor();
+    await guide.locator("#onboarding-pet-go").or(offer).waitFor({timeout: 1500}).catch(() => {});
     if (await offer.count()) return guide;
+    if (!await guide.count()) await openFromPalette(target);
+    await guide.locator("#onboarding-pet-go").waitFor();
     await guide.locator("#onboarding-skip").click();
     await guide.locator("#onboarding-projects").click();
     await target.locator('.onboarding-return-bar[data-onboarding-page="project-active"]').waitFor();

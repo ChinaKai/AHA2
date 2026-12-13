@@ -30,6 +30,26 @@ async function assertQuiet(page, label) {
   assert.equal(await page.locator(".ob-spot").count(), 0, `${label}: a spotlight came back by itself`);
   assert.equal(await page.locator("dialog.onboarding-dialog[open]").count(), 0, `${label}: the guide popped up over the offer`);
 }
+// Opening the guide on purpose: Ctrl+K, "open setup".
+async function openFromPalette(page) {
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette-input").fill("open setup");
+  await page.locator("#command-palette-input").press("Enter");
+  await page.locator("dialog.onboarding-dialog[open]").waitFor();
+}
+// An ordinary visit: no guide dialog, spotlight or bar of its own, and the
+// page takes clicks (New project opens its dialog; closed without saving).
+async function assertOrdinary(page, label) {
+  await page.locator(".command-palette-trigger").waitFor();
+  await delay(900);
+  assert.equal(await page.locator("dialog.onboarding-dialog[open]").count(), 0, `${label}: the guide dialog opened by itself`);
+  assert.equal(await page.locator(".ob-spot, .onboarding-return-bar").count(), 0, `${label}: a spotlight or bar showed`);
+  if (!new URL(page.url()).hash.startsWith("#/projects")) await page.evaluate(() => { location.hash = "#/projects"; });
+  await page.locator('[data-dialog="project"]').first().click();
+  await page.locator("#project-dialog[open]").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#project-dialog[open]").waitFor({state: "detached"});
+}
 function wokenPet() {
   Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi", introStatus: "done", intro: "Hello", introTurn: "turn_1"});
 }
@@ -130,9 +150,8 @@ try {
   // While the owner tab is open, another tab is an ordinary visit.
   const visitor = await newTab(shared);
   await visitor.locator('[data-dialog="project"]').first().waitFor();
-  await delay(800);
+  await assertOrdinary(visitor, "visitor next to a hidden walk");
   assert.equal(await offerBar(visitor).count(), 0, "a live tab's walk was offered elsewhere");
-  assert.equal(await visitor.locator(".ob-spot").count(), 0);
   await visitor.close();
   // Closed while hidden: the next tab offers it and stays quiet until asked.
   await owner.close();
@@ -141,10 +160,12 @@ try {
   await assertQuiet(first, "after closing a hidden walk");
   await offerBar(first).getByRole("button", {name: "Resume guide"}).click();
   await waitStep(first, "Create a project", "resumed hidden walk");
-  // Another tab that starts the walk takes it over: the first one lets go.
+  // Another tab that opens the guide on purpose and starts the walk takes it
+  // over: the first one lets go.
   const second = await newTab(shared);
-  await delay(800);
+  await assertOrdinary(second, "tab next to a resumed walk");
   assert.equal(await offerBar(second).count(), 0);
+  await openFromPalette(second);
   await second.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
   await waitStep(second, "Create a project", "second tab walk");
   await first.locator(".ob-spot").waitFor({state: "detached", timeout: 5000});
@@ -276,8 +297,10 @@ try {
   // 6. A copied tab: window.open copies sessionStorage (this tab's id, its
   // walk, its bar). The copy finds the original still live and becomes a new
   // tab of its own: no second mask or bar, the original keeps its walk, and a
-  // reload of the original is not mistaken for a copy. A late answer (the
-  // original busy) still takes a walk the copy already showed away again.
+  // reload of the original is not mistaken for a copy. While no answer has
+  // come (the original busy), the copy only offers the walk on its bar:
+  // nothing dims, runs or submits there, and the late answer takes even the
+  // offer back (task-1106 review M8, second round).
   reset();
   wokenPet();
   const dup = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
@@ -301,8 +324,9 @@ try {
   assert.equal(await copy.locator(".onboarding-return-bar").count(), 0, "the copy showed the original's bar");
   assert.notEqual(await tabOf(copy), originalTab, "the copy kept the original's tab id");
   assert.equal(await flowOf(copy), null, "the copy kept the original's walk");
-  // Like any new tab next to a live one, the copy may show the guide itself
-  // (show_automatically), never the original's walk.
+  // Nor the guide dialog the server shows a fresh visitor: the original has
+  // the guide in hand.
+  await assertOrdinary(copy, "copy of a walking tab");
   await waitStep(original, "Create a project", "copy: original keeps its walk");
   assert.equal(await tabOf(original), originalTab);
   // A reload of the original: the copy (another id now) does not answer, so
@@ -311,29 +335,135 @@ try {
   await waitStep(original, "Create a project", "copy: original reloaded");
   assert.equal(await tabOf(original), originalTab);
   assert.equal(await copy.locator(".ob-spot").count(), 0);
-  // The original answers late, as a busy tab would: its "this id is mine"
-  // goes out 1.5 s after the copy asked.
+  // The original answers late, as a busy tab would: what it says while
+  // busy ("this id is mine", "the guide is mine") goes out 3.5 s later.
   await original.evaluate(() => {
     const post = BroadcastChannel.prototype.postMessage;
+    window.busyTab = true;
     BroadcastChannel.prototype.postMessage = function (data) {
-      if (data?.type === "tab!") setTimeout(() => post.call(this, data), 1500);
-      else post.call(this, data);
+      if (window.busyTab && (data?.type === "tab!" || data?.type === "owner")) {
+        setTimeout(() => {
+          window.busyTab = false;
+          post.call(this, data);
+        }, 3500);
+      } else post.call(this, data);
     };
   });
   const lateCopy = await openCopy();
-  // No answer within the wait: the copy takes itself for a reload at first…
-  await lateCopy.locator(".ob-spot").waitFor({timeout: 4000});
-  // …and gives the walk back once the original's answer arrives.
-  await lateCopy.locator(".ob-spot").waitFor({state: "detached", timeout: 5000});
+  // No answer within the wait: the copy has not got the walk, it only
+  // offers it. No spotlight at any point, no dialog, and the page is usable.
+  await offerBar(lateCopy).getByRole("button", {name: "Resume guide"}).waitFor({timeout: 3000});
+  const spotSeen = lateCopy.locator(".ob-spot").waitFor({timeout: 2500}).then(() => true, () => false);
+  assert.equal(await spotSeen, false, "the copy showed the walk before the original answered");
+  assert.equal(await lateCopy.locator("dialog.onboarding-dialog[open]").count(), 0);
+  assert.equal(mock.projectPosts.length, 0, "the copy submitted before the original answered");
+  // The answer arrives: even the offer goes.
+  await offerBar(lateCopy).waitFor({state: "detached", timeout: 5000});
   assert.equal(await flowOf(lateCopy), null);
   assert.notEqual(await tabOf(lateCopy), originalTab);
   assert.equal(await lateCopy.locator(".onboarding-return-bar").count(), 0);
+  await assertOrdinary(lateCopy, "copy after a late answer");
   await waitStep(original, "Create a project", "copy: original after a late answer");
   assert.equal(mock.projectPosts.length, 0, "a copy submitted something");
   assert.deepEqual([...original.errors, ...copy.errors, ...lateCopy.errors], []);
   await dup.close();
 
-  console.log("Onboarding resume passed (copied tab via window.open gets no second mask or bar and a new id, original keeps its walk and survives a reload, a late answer takes a copy's walk back, closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
+  // 7. Only one tab opens the guide by itself (task-1106 review): next to a
+  // live tab with the guide open or hidden for now, a new tab or a copy is
+  // an ordinary visit, also with a slow first read or a late answer. The
+  // first tab still opens it, the guide can be opened on purpose anywhere,
+  // and once the owning tab is gone a new tab offers to continue.
+  reset();
+  wokenPet();
+  const quiet = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+  const opened = async target => {
+    const [tab] = await Promise.all([quiet.waitForEvent("page"), target.evaluate(() => { window.open(location.href); })]);
+    tab.errors = [];
+    tab.on("pageerror", error => tab.errors.push(error.message));
+    await tab.waitForLoadState();
+    return tab;
+  };
+  const home = await newTab(quiet);
+  // The very first tab: the guide opens by itself.
+  await home.locator("dialog.onboarding-dialog[open]").waitFor();
+  assert.equal(await resumeMark(home), null, "precondition: a guide only shown leaves no resume mark");
+  // Guide shown, nothing touched: a new tab and a copy stay ordinary.
+  const plain = await newTab(quiet);
+  await assertOrdinary(plain, "new tab next to an open guide");
+  await plain.close();
+  const shownCopy = await opened(home);
+  await assertOrdinary(shownCopy, "copy of a tab with the guide open");
+  assert.notEqual(await shownCopy.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab")), await home.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab")));
+  await shownCopy.close();
+  await home.locator("dialog.onboarding-dialog[open]").waitFor();
+  // The walk, hidden for now.
+  await home.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+  await waitStep(home, "Create a project", "quiet: walk");
+  await bubble(home).getByRole("button", {name: "Hide for now"}).click();
+  await home.locator(".ob-spot").waitFor({state: "detached"});
+  await home.locator(".onboarding-return-bar").waitFor();
+  const hiddenCopy = await opened(home);
+  await assertOrdinary(hiddenCopy, "copy of a hidden walk");
+  await hiddenCopy.close();
+  // A slow first read: the answer from the live tab comes first, the read
+  // after it, and still nothing opens.
+  const slow = await quiet.newPage();
+  slow.errors = [];
+  slow.on("pageerror", error => slow.errors.push(error.message));
+  let releaseRead;
+  const readHeld = new Promise(done => { releaseRead = done; });
+  let readSent;
+  const readSeen = new Promise(done => { readSent = done; });
+  await slow.route(/\/api\/v1\/onboarding(\?|$)/, async route => { readSent(); await readHeld; await route.continue(); });
+  await slow.goto(url);
+  await readSeen;
+  await delay(900);
+  const readDone = slow.waitForResponse(response => /\/api\/v1\/onboarding(\?|$)/.test(response.url()));
+  releaseRead();
+  await readDone;
+  await assertOrdinary(slow, "slow first read next to a hidden walk");
+  await slow.close();
+  // A busy owner answers late: the new tab first offers the walk on its
+  // bar, as for a closed tab, and takes the offer back when the answer comes.
+  await home.evaluate(() => {
+    const post = BroadcastChannel.prototype.postMessage;
+    window.lateOwner = true;
+    BroadcastChannel.prototype.postMessage = function (data) {
+      if (window.lateOwner && data?.type === "owner") setTimeout(() => post.call(this, data), 1500);
+      else post.call(this, data);
+    };
+  });
+  const late = await newTab(quiet);
+  await offerBar(late).waitFor({timeout: 4000});
+  await offerBar(late).waitFor({state: "detached", timeout: 5000});
+  assert.equal(await late.evaluate(() => sessionStorage.getItem("aha2.onboarding.flow")), null, "the late answer left the offer's walk behind");
+  await assertOrdinary(late, "new tab after a late owner answer");
+  assert.equal(JSON.parse(await resumeMark(home)).tab, await home.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab")), "the late tab took the resume mark");
+  await home.evaluate(() => { window.lateOwner = false; });
+  // The owner tab still has its walk and resumes it.
+  await home.locator(".onboarding-return-bar").getByRole("button", {name: "Resume guide"}).click();
+  await waitStep(home, "Create a project", "quiet: owner resumes after the others");
+  await bubble(home).getByRole("button", {name: "Hide for now"}).click();
+  await home.locator(".ob-spot").waitFor({state: "detached"});
+  assert.deepEqual([...home.errors, ...late.errors, ...slow.errors], []);
+  await late.close();
+  // The owning tab gone: the next one offers to continue, and continues.
+  await home.close();
+  const after = await newTab(quiet);
+  await offerBar(after).waitFor();
+  assert.equal(await after.locator("dialog.onboarding-dialog[open]").count(), 0);
+  await offerBar(after).getByRole("button", {name: "Resume guide"}).click();
+  await waitStep(after, "Create a project", "quiet: continued after the owner closed");
+  // Next to it, opened on purpose in an ordinary tab: the guide shows there.
+  const purpose = await newTab(quiet);
+  await assertOrdinary(purpose, "new tab next to a continued walk");
+  await openFromPalette(purpose);
+  await purpose.locator("dialog.onboarding-dialog[open] .onboarding-body h3").waitFor();
+  assert.equal(mock.projectPosts.length, 0, "a quiet tab submitted something");
+  assert.deepEqual([...after.errors, ...purpose.errors], []);
+  await quiet.close();
+
+  console.log("Onboarding resume passed (only one tab opens the guide by itself: new tabs and copies next to an open or hidden guide stay ordinary and usable, also with a slow first read or a late answer, the first tab still opens it, opening on purpose works anywhere, copied tab via window.open gets no second mask or bar and a new id, original keeps its walk and survives a reload, a late answer takes a copy's walk back, closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
 } finally {
   await browser.close();
   await server.close();

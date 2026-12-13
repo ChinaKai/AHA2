@@ -568,10 +568,20 @@ function savedResume(): ResumeMark | null {
 
 // existed: the id came with the tab's sessionStorage, from a reload of this
 // tab or copied into a duplicate (window.open, "Duplicate tab").
-function currentTab(): {id: string; existed: boolean} {
+// reload: the page was reloaded in place, so it is this tab whatever else
+// is open (a copy never starts as a reload).
+function currentTab(): {id: string; existed: boolean; reload: boolean} {
   const saved = readStorage(() => sessionStorage, TAB_KEY);
-  if (saved) return {id: saved, existed: true};
-  return {id: newTab(), existed: false};
+  if (saved) return {id: saved, existed: true, reload: navigationType() === "reload"};
+  return {id: newTab(), existed: false, reload: false};
+}
+
+function navigationType(): string {
+  try {
+    return (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type || "";
+  } catch {
+    return "";
+  }
 }
 
 function newTab(): string {
@@ -692,6 +702,15 @@ export class OnboardingChecklist {
   // A fresh tab found a closed tab's progress and is asking whether a live
   // tab still owns it; the guide stays out of sight meanwhile.
   private offerPending = false;
+  // The closed tab's progress taken up on the bar here, not yet acted on:
+  // a late answer from a live tab that owns it takes it back.
+  private offered = false;
+  // Another live tab has the guide in hand (open, walking or hidden for now):
+  // this tab is an ordinary visit and never opens the guide by itself. The
+  // owner can still open it here (palette, Settings), which takes it over.
+  private elsewhere = false;
+  // The owner opened the guide in this tab (palette, Settings, the bar).
+  private asked = false;
   // The walk's dialog that just closed, until a read made after it closed
   // confirms what it saved: the step held meanwhile, so a slow read can't
   // bring back "New project" and invite a second save.
@@ -713,15 +732,22 @@ export class OnboardingChecklist {
         this.ownerMessage(data as {type?: string; tab?: string; nonce?: string});
         return;
       }
-      if (!this.view && !this.host && !this.manual && !this.parked) return;
       if (data === "dismiss") {
+        // Finished in another tab: also before this tab's first read, while
+        // it still asks who owns the guide or has taken a closed tab's
+        // progress up. Reads under way predate the finish and are dropped;
+        // nothing pending may bring the guide or its bar back.
         this.suppressed = this.dismissed = true;
         this.manual = this.confirming = false;
+        this.offerPending = this.offered = this.tabCheck = false;
+        this.generation++;
+        this.load = null;
         this.clearResume();
         this.setFlow(null);
         this.setParked(false);
         this.render();
-      }
+        if (!this.view && !this.host) return;
+      } else if (!this.view && !this.host && !this.manual && !this.parked) return;
       void this.refresh();
     };
     // The bar lives in the page shell, outside the dialog.
@@ -755,20 +781,32 @@ export class OnboardingChecklist {
         this.navigation.returnChanged();
       }
     });
-    if (tab.existed && this.channel) this.checkTab();
+    if (tab.existed && !tab.reload && this.channel) this.checkTab();
     if (this.flow) this.watch();
     else if (!this.parked) this.adoptClosedTab();
   }
 
-  // Asks whether a live tab has this tab's id. No answer within the wait: a
-  // reload, and the walk and bar come back as they were.
+  // Asks whether a live tab has this tab's id (a reload in place never
+  // asks). No answer within the wait does not prove this tab owns the walk
+  // (the original may just be busy): the walk comes back as an offer on the
+  // bar, like a closed tab's, and nothing runs, dims or submits until the
+  // owner resumes it. A late answer still makes this tab a copy.
   private checkTab(): void {
     this.tabNonce = Math.random().toString(36).slice(2, 12);
-    this.tabCheck = Boolean(this.flow || this.parked);
+    // Nothing shows on its own meanwhile, the guide dialog included: a copy
+    // of a tab that has it open must not open a second one.
+    this.tabCheck = true;
     this.channel!.postMessage({type: "tab?", tab: this.tab, nonce: this.tabNonce});
     window.setTimeout(() => {
       if (!this.tabCheck) return;
       this.tabCheck = false;
+      if (this.flow && !this.flow.offer) {
+        this.flow.offer = this.flow.paused = true;
+        // No dialog came along: its steps start over, as for a closed tab.
+        this.flow.seen = this.flow.seen.filter(key => !/^(proj|ws|task)-/.test(key) || key === "task-new");
+        writeStorage(() => sessionStorage, FLOW_KEY, JSON.stringify(this.flow));
+      }
+      if (this.flow || this.parked) this.offered = true;
       this.saveResume();
       this.navigation.returnChanged();
       this.render();
@@ -779,6 +817,10 @@ export class OnboardingChecklist {
   // The original answered: this tab is a copy. It becomes a new tab of its
   // own, with no spotlight, bar or parking from the original, which keeps
   // its walk. Also when the answer comes late and the copy already shows it.
+  // Then it asks, like any new tab, whether a live tab owns the guide: the
+  // original usually does, and the copy stays an ordinary visit with no
+  // guide of its own. A guide the owner opened here meanwhile stays open
+  // and now belongs to this tab.
   private becomeCopy(): void {
     this.tabNonce = "";
     this.tabCheck = false;
@@ -788,18 +830,36 @@ export class OnboardingChecklist {
     this.unwatch();
     this.parked = this.parkedDone = false;
     writeStorage(() => sessionStorage, PARKED_KEY, "");
+    this.offered = false;
+    const kept = this.asked && Boolean(this.dialog?.open);
+    if (!kept) this.manual = this.confirming = false;
+    // Ask before the shell re-renders (returnChanged mounts and renders the
+    // guide): the wait must already hold the dialog back.
+    if (kept) this.saveResume();
+    else this.adoptClosedTab();
     this.navigation.returnChanged();
     this.render();
   }
 
-  // A fresh tab (nothing of its own in this tab) with progress a closed tab
-  // left behind: if no live tab owns it, offer it on the bar.
+  // A fresh tab (nothing of its own in this tab) first asks whether a live
+  // tab has the guide in hand: then it stays an ordinary visit (elsewhere).
+  // Otherwise progress a closed tab left behind is offered on the bar, and
+  // with none the guide shows as the server says.
   private adoptClosedTab(): void {
-    const mark = savedResume();
-    if (!mark || mark.tab === this.tab) return;
+    const saved = savedResume();
+    const mark = saved && saved.tab !== this.tab ? saved : null;
+    if (!mark && !this.channel) return;
     const take = () => {
       if (!this.offerPending) return;
       this.offerPending = false;
+      // The mark as it is now: a finish in another tab (or a tab that took
+      // the guide over) changed or cleared it during the wait.
+      const now = savedResume();
+      if (!mark || this.dismissed || !now || now.tab !== mark.tab) {
+        this.render();
+        return;
+      }
+      this.offered = true;
       this.parked = true;
       this.parkedDone = false;
       this.step = mark.step;
@@ -831,11 +891,26 @@ export class OnboardingChecklist {
     } else if (data.type === "tab!") {
       if (data.nonce && data.nonce === this.tabNonce && data.tab === this.tab) this.becomeCopy();
     } else if (data.type === "owner?") {
-      // Still open and owning the progress: say so, the new tab stays plain.
-      if (!this.dismissed && savedResume()?.tab === this.tab && (this.parked || this.flow || this.dialog?.open)) {
+      // The guide open, walking or hidden for now here: say so, the new tab
+      // stays an ordinary visit. A closed tab's progress only offered on the
+      // bar here is not in hand: the new tab gets the same offer.
+      if (!this.dismissed && !this.offered && (this.parked || this.flow || this.dialog?.open)) {
         this.channel?.postMessage({type: "owner", tab: data.tab});
       }
-    } else if (data.type === "owner" && data.tab === this.tab && this.offerPending) {
+    } else if (data.type === "owner" && data.tab === this.tab && (this.offerPending || this.offered)) {
+      // A live tab owns the guide: nothing of it here, not even the dialog
+      // the server would show a fresh visitor. Also when the answer comes
+      // late and this tab already put the closed tab's progress on its bar.
+      this.elsewhere = true;
+      if (this.offered) {
+        this.offered = false;
+        this.flow = null;
+        writeStorage(() => sessionStorage, FLOW_KEY, "");
+        this.unwatch();
+        this.parked = this.parkedDone = false;
+        writeStorage(() => sessionStorage, PARKED_KEY, "");
+        this.navigation.returnChanged();
+      }
       this.offerPending = false;
       this.render();
     }
@@ -847,6 +922,7 @@ export class OnboardingChecklist {
   private async continueOffer(): Promise<void> {
     const flow = this.flow;
     if (!flow) return;
+    this.offered = false;
     flow.offer = false;
     flow.paused = false;
     this.saveFlow();
@@ -891,7 +967,8 @@ export class OnboardingChecklist {
    * the palette or Settings is explicit and stays open whatever the read says.
    */
   open(fromBar = false): void {
-    this.manual = true;
+    this.manual = this.asked = true;
+    this.offered = false;
     const returning = this.parked;
     this.returnUnverified = fromBar && returning && !this.parkedDone && !this.view;
     if (returning) {
@@ -933,7 +1010,7 @@ export class OnboardingChecklist {
     this.dialog?.remove();
     this.dialog = null;
     this.clearResume();
-    this.offerPending = false;
+    this.offerPending = this.offered = this.elsewhere = this.asked = false;
     this.loadFailed = this.manual = this.suppressed = this.dismissed = this.confirming = false;
     this.proxyOpen = null;
     this.network = "idle";
@@ -1834,7 +1911,7 @@ export class OnboardingChecklist {
 
   private render(): void {
     const view = this.view;
-    const visible = !this.parked && !this.offerPending && (this.manual || (Boolean(this.host) && !this.suppressed && Boolean(view?.show_automatically)));
+    const visible = !this.parked && !this.offerPending && !this.tabCheck && (this.manual || (Boolean(this.host) && !this.suppressed && !this.elsewhere && Boolean(view?.show_automatically)));
     if (!visible) {
       if (this.dialog?.open) this.dialog.close();
       return;
