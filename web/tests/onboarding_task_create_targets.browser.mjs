@@ -30,7 +30,9 @@ const handoffStyle = `.task-handoff { display: grid; gap: 6px; margin-bottom: 13
 function placeHandoff(page) {
   return page.evaluate(style => {
     document.head.insertAdjacentHTML("beforeend", `<style>${style}</style>`);
-    document.querySelector("#task-git-isolation").insertAdjacentHTML("beforebegin", '<div id="task-channel-handoff" class="task-handoff" hidden></div>');
+    // The form holds the real panel; replace it with this case's copy, so
+    // the real module (mounted on the old node) cannot redraw it.
+    document.querySelector("#task-channel-handoff").outerHTML = '<div id="task-channel-handoff" class="task-handoff" hidden></div>';
   }, handoffStyle);
 }
 
@@ -153,6 +155,9 @@ try {
       capabilities: {codex: {status: "ready", version: "codex-cli 1.2.3"}}, created_at: "2026-01-01T00:00:00Z"});
     const ctx = await browser.newContext({locale: "en-US", viewport});
     const page = await ctx.newPage();
+    // This case's copy of the panel stands alone: the real handoff module
+    // (covered by task_channel_handoff.browser.mjs) would check its sources.
+    await page.route(/task_channel_handoff\.js/, route => route.abort());
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(`${server.url}/`);

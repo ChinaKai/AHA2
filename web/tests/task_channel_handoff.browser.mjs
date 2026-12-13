@@ -82,7 +82,7 @@ window.fetch = async (input, init = {}) => {
     if (answer) { answer.then?.(); return json(answer.body, answer.status); }
     const created = {...base, id: "t-new-" + window.__creates.length, code: "task-99" + window.__creates.length, title: body.title};
     tasks.unshift(created);
-    return json({task: created, started: true});
+    return json({task: created, started: true, start_state: "started", start_message: "任务已创建并启动"});
   }
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project One", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"}], has_more: false});
   if (path === "/api/v1/workspaces") return json({workspaces: [{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready", auth_status: "logged_in"}}}]});
@@ -181,10 +181,10 @@ async function warningCases(browser, viewport, lang = "") {
     {name: "unknown", warnings: ["新的提示 something new"], has: [say.other, "新的提示 something new"], not: [say.channels, say.hardware], raw: ["新的提示 something new"]},
     // The start failure line is the first-install branch's to word (start_message).
     {name: "start failure and channels", warnings: ["渠道配置复制失败：渠道服务不可用"], start: "模拟启动失败 start-failed", has: ["模拟启动失败 start-failed", say.channels, say.unavailable], not: [say.hardware],
-      raw: ["Task 已创建，但首个 Turn 启动失败：模拟启动失败 start-failed"]},
+      raw: ["任务已创建，但首轮未能启动：模拟启动失败 start-failed"]},
     {name: "start failure and binding change", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], start: "模拟启动失败 start-failed",
       has: ["模拟启动失败 start-failed", say.channels, say.changed, SENT], not: [say.hardware, "重新选择", "again"],
-      raw: ["Task 已创建，但首个 Turn 启动失败：模拟启动失败 start-failed", SENT]},
+      raw: ["任务已创建，但首轮未能启动：模拟启动失败 start-failed", SENT]},
     // Without the handoff module (its chunk failed) the warnings are shown as
     // sent, still saying the Task exists.
     {name: "no handoff module", noModule: true, warnings: ["渠道配置复制失败：渠道服务不可用"], has: [en ? "Task created：" : "任务已创建：", "渠道配置复制失败：渠道服务不可用"], not: [say.channels],
@@ -213,7 +213,7 @@ async function warningCases(browser, viewport, lang = "") {
     }
     await page.evaluate(([warnings, start]) => window.__createAnswers.push({status: 201, body: {
       task: {id: "t-new-warn", code: "task-990", title: "Continue work", status: "active", project_id: "project-1", workspace_id: "workspace-1"},
-      started: !start, ...(start ? {start_error: start} : {}), clone_warnings: warnings,
+      started: !start, ...(start ? {start_error: start, start_state: "start_failed", start_message: `任务已创建，但首轮未能启动：${start}`} : {start_state: "started", start_message: "任务已创建并启动"}), clone_warnings: warnings,
     }}), [item.warnings, item.start || ""]);
     await page.locator("#task-form button.primary").click();
     await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open);
@@ -407,7 +407,7 @@ async function guideCases(browser, viewport, lang = "") {
           const missing = known.moved ? [] : ids;
           // __replayStart: how the replay's start went (a queued first
           // message that failed to start answers started:false, start_error).
-          return json({ok: true, task: known.task, replayed: true, started: true, ...(window.__replayStart || {}), channel_handoff: {missing_conversation_ids: missing},
+          return json({ok: true, task: known.task, replayed: true, started: true, start_state: "started", start_message: "任务已创建并启动", ...(window.__replayStart || {}), channel_handoff: {missing_conversation_ids: missing},
             clone_warnings: missing.length ? ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"] : []});
         }
         const mode = window.__modes.shift() || "ok";
@@ -440,7 +440,7 @@ async function guideCases(browser, viewport, lang = "") {
         window.__ops[op] = {key, task, moved};
         if (mode === "lose" || mode === "cut") throw new TypeError("Failed to fetch");
         if (mode === "502") return json({}, 502);
-        return json({ok: true, task, started: true, clone_warnings: []});
+        return json({ok: true, task, started: true, start_state: "started", start_message: "任务已创建并启动", clone_warnings: []});
       };
     });
     await openDialog(page);
@@ -519,7 +519,7 @@ async function guideCases(browser, viewport, lang = "") {
     await errorIncludes(page, text.unknown);
     // The replay also says its start failed: the handoff warning must not
     // hide that, and neither reads as a reason to create again.
-    await page.evaluate(() => { window.__replayStart = {started: false, start_error: "模拟启动失败 start-failed"}; });
+    await page.evaluate(() => { window.__replayStart = {started: false, start_state: "start_failed", start_message: "任务已创建，但首轮未能启动：模拟启动失败 start-failed", start_error: "模拟启动失败 start-failed"}; });
     await submit(page);
     await closed(page);
     await page.waitForFunction(value => document.body.innerText.includes(value), text.notMoved);
@@ -826,7 +826,7 @@ try {
 
     // The accepted pick names only the checked group; a handoff warning after
     // the Task exists says it was created, so it is not retried.
-    await page.evaluate(() => { window.__createAnswers.push({status: 201, body: {task: {id: "t-new-warn", code: "task-990", title: "Continue work", status: "active", project_id: "project-1", workspace_id: "workspace-1"}, started: true, clone_warnings: ["渠道配置复制失败：模拟"]}}); });
+    await page.evaluate(() => { window.__createAnswers.push({status: 201, body: {task: {id: "t-new-warn", code: "task-990", title: "Continue work", status: "active", project_id: "project-1", workspace_id: "workspace-1"}, started: true, start_state: "started", start_message: "任务已创建并启动", clone_warnings: ["渠道配置复制失败：模拟"]}}); });
     await page.locator("#task-form button.primary").click();
     await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open);
     const sent = await page.evaluate(() => window.__creates.at(-1));

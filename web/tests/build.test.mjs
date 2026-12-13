@@ -3006,7 +3006,9 @@ test("task creation supports manual draft and explicit start", async () => {
   // It keeps a start failure said just before it: started and handed off
   // are separate facts.
   // The handoff module names the part that was not copied (channels, hardware).
-  assert.match(main, /result\.clone_warnings\?\.length\) \{[\s\S]{0,400}module\.cloneWarningsText\(result\.clone_warnings\)[\s\S]{0,160}setMessage\("error", result\.start_error && state\.error \? `\$\{state\.error\}；\$\{warning\}` : warning\)/);
+  assert.match(main, /result\.clone_warnings\?\.length\) \{[\s\S]{0,400}module\.cloneWarningsText\(result\.clone_warnings\)[\s\S]{0,160}setMessage\("error", startProblem && state\.error \? `\$\{state\.error\}；\$\{warning\}` : warning\)/);
+  // The start report follows the server's start_state/start_message.
+  assert.match(main, /const startProblem = \/\^\(start_\|prep\)\/\.test\(result\.start_state \|\| ""\);\s*setMessage\(startProblem \? "error" : "notice", result\.start_message/);
   assert.match(api, /\/tasks\/\$\{encodeURIComponent\(id\)\}\/start/);
 });
 
