@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -65,6 +66,16 @@ func handoffPairCases() []handoffPairCase {
 			bad: func(f *handoffFixture) map[string]any {
 				return lists([]string{"", f.group["a"]}, []string{f.routeOf("c"), f.routeOf("a")})
 			}},
+		// A group list with a blank item is not the default choice: the
+		// channel service would read the blank item as "the source's only
+		// group" (refused while the source holds several), while the
+		// operation's key dropped it and matched the legal request.
+		{name: "blank group among omitted routes", bound: []string{"a", "b"}, legal: func(f *handoffFixture) map[string]any { return lists([]string{f.group["a"]}, nil) }, moved: []string{"a"},
+			bad: func(f *handoffFixture) map[string]any { return lists([]string{f.group["a"], "  "}, nil) }},
+		{name: "empty group among omitted routes", bound: []string{"a", "b"}, legal: func(f *handoffFixture) map[string]any { return lists([]string{f.group["a"]}, nil) }, moved: []string{"a"},
+			bad: func(f *handoffFixture) map[string]any { return lists([]string{"", f.group["a"]}, nil) }},
+		{name: "blank group list against default", bound: []string{"a"}, legal: func(*handoffFixture) map[string]any { return defaultChoice }, moved: []string{"a"},
+			bad: func(*handoffFixture) map[string]any { return lists([]string{"  "}, nil) }},
 	}
 }
 
@@ -191,9 +202,9 @@ func TestOnboardingTaskHandoffRefusesMismatchedPairs(t *testing.T) {
 }
 
 // The same legal choice written another way is still the same request:
-// pairs in another order, a pair repeated, padded IDs, and blank groups
-// without routes or an empty route list for the default choice (the channel
-// service reads each of these the same way). Another choice, and default against
+// pairs in another order, a pair repeated, padded IDs, and an empty route
+// list for the default choice. (A group list of blank items is no longer
+// read as the default choice: see "blank group list against default".) Another choice, and default against
 // explicit, are still refused as another request.
 func TestOnboardingTaskHandoffEquivalentPairs(t *testing.T) {
 	f := newHandoffFixture(t, "a", "b", "c")
@@ -237,9 +248,6 @@ func TestOnboardingTaskHandoffEquivalentPairs(t *testing.T) {
 	if reply := g.create("op_pairs_default", map[string]any{"clone_channel_conversation_ids": []string{}, "clone_channel_route_ids": []string{}}); reply.status != http.StatusOK || reply.taskID() != first.taskID() {
 		t.Fatalf("default with empty lists = %d %v", reply.status, reply.body)
 	}
-	if reply := g.create("op_pairs_default", map[string]any{"clone_channel_conversation_ids": []string{"", "  "}, "clone_channel_route_ids": nil}); reply.status != http.StatusOK || reply.taskID() != first.taskID() {
-		t.Fatalf("default with blank groups and no routes = %d %v", reply.status, reply.body)
-	}
 	if reply := g.create("op_pairs_default", g.pick("a")); reply.status != http.StatusConflict || reply.body["object_id"] != first.taskID() {
 		t.Fatalf("explicit against default = %d %v", reply.status, reply.body)
 	}
@@ -256,19 +264,23 @@ func keys(set map[string]bool) []string {
 	return out
 }
 
-// An ordinary create (no guide operation) keeps the channel service's own
-// answers to these lists: blank routes as a changed binding, route IDs with
-// no group as an invalid choice, and nothing is created.
+// An ordinary create (no guide operation) reads the group and route lists by
+// the same rules as a guide create: route IDs with no group, a blank route
+// and a blank group item are refused as an invalid choice (a blank route
+// used to be answered as a changed binding, and a blank group item as "the
+// source's only group"), and nothing is created.
 func TestOrdinaryTaskCreateKeepsChannelPairAnswers(t *testing.T) {
 	f := newHandoffFixture(t, "a", "b")
 	tasks0 := f.tasks()
-	blank := f.create("", map[string]any{"onboarding_operation_id": nil, "clone_channel_conversation_ids": []string{f.group["a"]}, "clone_channel_route_ids": []string{""}})
-	if blank.status != http.StatusConflict || blank.body["error"] != store.ChannelRouteErrorRouteChanged {
-		t.Fatalf("ordinary blank route = %d %v", blank.status, blank.body)
-	}
-	orphan := f.create("", map[string]any{"onboarding_operation_id": nil, "clone_channel_conversation_ids": nil, "clone_channel_route_ids": []string{f.routeOf("a")}})
-	if orphan.status != http.StatusBadRequest || orphan.body["error"] != store.ChannelRouteErrorTargetInvalid {
-		t.Fatalf("ordinary orphan route = %d %v", orphan.status, orphan.body)
+	for name, extra := range map[string]map[string]any{
+		"blank route":           {"clone_channel_conversation_ids": []string{f.group["a"]}, "clone_channel_route_ids": []string{""}},
+		"routes without groups": {"clone_channel_conversation_ids": nil, "clone_channel_route_ids": []string{f.routeOf("a")}},
+		"blank group item":      {"clone_channel_conversation_ids": []string{f.group["a"], "  "}, "clone_channel_route_ids": nil},
+	} {
+		extra["onboarding_operation_id"] = nil
+		if reply := f.create("", extra); reply.status != http.StatusBadRequest || reply.body["error"] != store.ChannelRouteErrorTargetInvalid {
+			t.Fatalf("ordinary %s = %d %v", name, reply.status, reply.body)
+		}
 	}
 	if f.tasks() != tasks0 || !sameHeld(f.holds(f.source.ID), "a", "b") {
 		t.Fatalf("tasks=%d source holds %v", f.tasks()-tasks0, f.holds(f.source.ID))
@@ -276,5 +288,123 @@ func TestOrdinaryTaskCreateKeepsChannelPairAnswers(t *testing.T) {
 	made := f.create("", map[string]any{"onboarding_operation_id": nil, "clone_channel_conversation_ids": []string{f.group["a"]}, "clone_channel_route_ids": []string{f.routeOf("a")}})
 	if made.status != http.StatusCreated || !sameHeld(f.holds(made.taskID()), "a") {
 		t.Fatalf("ordinary create = %d %v", made.status, made.body)
+	}
+}
+
+// staleFixture binds a, b, c to the source and then binds a again, so the
+// route the owner picked for a is stale; it returns that stale route.
+func staleFixture(t *testing.T) (*handoffFixture, string) {
+	f := newHandoffFixture(t, "a", "b", "c")
+	stale := f.routeOf("a")
+	f.unbindSource("a")
+	f.bindSource("a")
+	if f.routeOf("a") == stale {
+		t.Fatal("rebinding kept the route")
+	}
+	return f, stale
+}
+
+// A group named with spaces, or more than once, is the same group with the
+// same pairing: a stale route is refused as a changed binding (nothing is
+// created or moved) exactly as for the plain ID, and the current route
+// creates the Task and moves the group. The same holds for ordinary and
+// guide creates.
+func TestTaskCreateHandoffNormalizedPairsKeepRouteCheck(t *testing.T) {
+	forms := map[string]func(a string) []string{
+		"plain":           func(a string) []string { return []string{a} },
+		"padded":          func(a string) []string { return []string{" " + a + " "} },
+		"repeated":        func(a string) []string { return []string{a, a} },
+		"repeated padded": func(a string) []string { return []string{a, " " + a} },
+	}
+	for _, mode := range []string{"ordinary", "guide"} {
+		op := func(name string) any {
+			if mode == "ordinary" {
+				return nil
+			}
+			return "op_norm_" + strings.ReplaceAll(name, " ", "_")
+		}
+		for name, form := range forms {
+			t.Run(mode+"/"+name+"/stale route", func(t *testing.T) {
+				f, stale := staleFixture(t)
+				convs := form(f.group["a"])
+				routes := make([]string, len(convs))
+				for index := range routes {
+					routes[index] = stale
+				}
+				tasks0 := f.tasks()
+				reply := f.create("", map[string]any{"onboarding_operation_id": op(name + " stale"), "clone_channel_conversation_ids": convs, "clone_channel_route_ids": routes})
+				if reply.status != http.StatusConflict || reply.body["error"] != store.ChannelRouteErrorRouteChanged {
+					t.Fatalf("stale route = %d %v", reply.status, reply.body)
+				}
+				if f.tasks() != tasks0 || !sameHeld(f.holds(f.source.ID), "a", "b", "c") {
+					t.Fatalf("stale route made %d Tasks; source holds %v", f.tasks()-tasks0, f.holds(f.source.ID))
+				}
+			})
+			t.Run(mode+"/"+name+"/current route", func(t *testing.T) {
+				f, _ := staleFixture(t)
+				convs := form(f.group["a"])
+				routes := make([]string, len(convs))
+				for index := range routes {
+					routes[index] = f.routeOf("a")
+				}
+				reply := f.create("", map[string]any{"onboarding_operation_id": op(name + " current"), "clone_channel_conversation_ids": convs, "clone_channel_route_ids": routes})
+				if reply.status != http.StatusCreated || !sameHeld(f.holds(reply.taskID()), "a") || !sameHeld(f.holds(f.source.ID), "b", "c") {
+					t.Fatalf("current route = %d %v (holds %v)", reply.status, reply.body, f.holds(reply.taskID()))
+				}
+				if f.turns(reply.taskID()) != 1 || f.ownerMessages(reply.taskID()) != 1 {
+					t.Fatalf("turns=%d messages=%d", f.turns(reply.taskID()), f.ownerMessages(reply.taskID()))
+				}
+			})
+		}
+		t.Run(mode+"/one group with its stale and current routes", func(t *testing.T) {
+			f, stale := staleFixture(t)
+			tasks0 := f.tasks()
+			reply := f.create("", map[string]any{"onboarding_operation_id": op("mixed"), "clone_channel_conversation_ids": []string{f.group["a"], " " + f.group["a"]}, "clone_channel_route_ids": []string{f.routeOf("a"), stale}})
+			if reply.status != http.StatusBadRequest || reply.body["error"] != store.ChannelRouteErrorTargetInvalid || f.tasks() != tasks0 || !sameHeld(f.holds(f.source.ID), "a", "b", "c") {
+				t.Fatalf("mixed routes = %d %v (tasks %d)", reply.status, reply.body, f.tasks()-tasks0)
+			}
+		})
+	}
+	// A guide operation that made its Task with the current route: the same
+	// group with spaces and the stale route is another request (refused
+	// without effect), with the route it sent it is the same request,
+	// whether the operation finished or was cut before its first message.
+	for _, cut := range []bool{false, true} {
+		label := map[bool]string{false: "guide/after the handoff", true: "guide/cut before the first message"}[cut]
+		t.Run(label, func(t *testing.T) {
+			f, stale := staleFixture(t)
+			legal := map[string]any{"clone_channel_conversation_ids": []string{f.group["a"]}, "clone_channel_route_ids": []string{f.routeOf("a")}}
+			var taskID string
+			wantHeld, wantSource := []string{"a"}, []string{"b", "c"}
+			if cut {
+				guideInterruptOnce(f)
+				if reply := f.create("op_norm_done", legal); reply.err == nil {
+					t.Fatalf("interrupted attempt answered %d %v", reply.status, reply.body)
+				}
+				taskID = f.newestGuideTask()
+				wantHeld, wantSource = nil, []string{"a", "b", "c"}
+			} else {
+				made := f.create("op_norm_done", legal)
+				if made.status != http.StatusCreated {
+					t.Fatalf("legal create = %d %v", made.status, made.body)
+				}
+				taskID = made.taskID()
+			}
+			turns0, messages0, tasks0 := f.turns(taskID), f.ownerMessages(taskID), f.tasks()
+			padded := []string{" " + f.group["a"] + " "}
+			if reply := f.create("op_norm_done", map[string]any{"clone_channel_conversation_ids": padded, "clone_channel_route_ids": []string{stale}}); reply.status != http.StatusConflict || reply.body["error"] != "onboarding_operation_conflict" || reply.body["object_id"] != taskID {
+				t.Fatalf("padded stale retry = %d %v", reply.status, reply.body)
+			}
+			if f.tasks() != tasks0 || f.turns(taskID) != turns0 || f.ownerMessages(taskID) != messages0 || !sameHeld(f.holds(taskID), wantHeld...) || !sameHeld(f.holds(f.source.ID), wantSource...) {
+				t.Fatalf("after refusal tasks=%d turns=%d messages=%d Task holds %v source holds %v", f.tasks()-tasks0, f.turns(taskID), f.ownerMessages(taskID), f.holds(taskID), f.holds(f.source.ID))
+			}
+			sent := map[string]any{"clone_channel_conversation_ids": padded, "clone_channel_route_ids": legal["clone_channel_route_ids"]}
+			if reply := f.create("op_norm_done", sent); reply.status != http.StatusOK || reply.taskID() != taskID || reply.body["start_state"] != "started" {
+				t.Fatalf("padded legal retry = %d %v", reply.status, reply.body)
+			}
+			if f.tasks() != tasks0 || f.turns(taskID) != 1 || f.ownerMessages(taskID) != 1 || !sameHeld(f.holds(taskID), wantHeld...) || !sameHeld(f.holds(f.source.ID), wantSource...) {
+				t.Fatalf("after legal retry tasks=%d turns=%d messages=%d Task holds %v source holds %v", f.tasks()-tasks0, f.turns(taskID), f.ownerMessages(taskID), f.holds(taskID), f.holds(f.source.ID))
+			}
+		})
 	}
 }

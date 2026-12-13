@@ -499,16 +499,19 @@ type channelHandoffItem struct {
 // whose active route is no longer that one (also when it was bound to the
 // source again) refuses the selection.
 func (s *Service) handoffSelection(ctx context.Context, ownerID, sourceTaskID string, conversationIDs, routeIDs []string) ([]channelHandoffItem, error) {
+	// One reading of the lists for every step: lookups and the route
+	// comparison below use the same trimmed group IDs.
+	selection, err := NormalizeHandoffSelection(conversationIDs, routeIDs)
+	if err != nil {
+		return nil, err
+	}
 	picked := map[string]string{}
-	if routeIDs != nil {
-		if len(routeIDs) != len(conversationIDs) {
-			return nil, &store.ChannelRouteError{Code: store.ChannelRouteErrorTargetInvalid, Message: "所选渠道与绑定不对应，请重新选择要转移的渠道"}
-		}
-		for index, conversationID := range conversationIDs {
-			picked[strings.TrimSpace(conversationID)] = strings.TrimSpace(routeIDs[index])
+	for index, conversationID := range selection.ConversationIDs {
+		if selection.RouteIDs != nil {
+			picked[conversationID] = selection.RouteIDs[index]
 		}
 	}
-	selected := uniqueStrings(conversationIDs)
+	selected := selection.ConversationIDs
 	if len(selected) == 0 {
 		route, _, err := s.store.ResolveTaskChannelRoute(ctx, sourceTaskID, "", false)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -575,6 +578,13 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 	if err != nil || target.ReadOnly || s.store.IsManagedChannelTask(ctx, targetTaskID) || !taskRouteEligible(target.Status) {
 		return nil, fmt.Errorf("task is not eligible for a primary channel")
 	}
+	// Lists that do not pair up are refused as they are, not as a binding
+	// that changed after the check.
+	selection, err := NormalizeHandoffSelection(conversationIDs, routeIDs)
+	if err != nil {
+		return nil, err
+	}
+	conversationIDs, routeIDs = selection.ConversationIDs, selection.RouteIDs
 	items, err := s.handoffSelection(ctx, ownerID, sourceTaskID, conversationIDs, routeIDs)
 	if _, isRouteErr := store.IsChannelRouteError(err); isRouteErr && len(routeIDs) > 0 && len(routeIDs) == len(conversationIDs) {
 		// The picks were checked and pinned to their routes before the new

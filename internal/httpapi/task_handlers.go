@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/channel"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -376,16 +377,26 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusBadRequest, "clone_source_required")
 		return
 	}
-	// A guide create's group and route lists must line up before anything
-	// else: its group choice is part of the operation, and the replay of an
-	// operation that already made its Task starts that Task. A choice the
-	// channel service would refuse or read differently (see
-	// handoffPairsLineUp) is refused here the same way whether the operation
-	// is new, done or cut off. This looks only at the request; whether the
-	// picks still match the source is checked after the operation is taken.
-	if strings.TrimSpace(payload.OnboardingOperationID) != "" && payload.CloneChannel && !handoffPairsLineUp(payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs) {
-		writeChannelRouteError(writer, "clone_channel", &store.ChannelRouteError{Code: store.ChannelRouteErrorTargetInvalid, Message: "所选渠道与绑定不对应，请重新选择要转移的渠道"})
-		return
+	// The group and route lists are read once, by the rules every later step
+	// uses (channel.NormalizeHandoffSelection): the guide operation's key,
+	// the check before the Task exists, the handoff and a replay all see the
+	// same picks. A guide create whose lists do not pair up is refused here,
+	// before its operation is taken or replayed, the same way whether the
+	// operation is new, done or cut off; this looks only at the request, and
+	// whether the picks still match the source is checked after the
+	// operation is taken. An ordinary create gets the same answer from that
+	// check.
+	var selection channel.HandoffSelection
+	if payload.CloneChannel {
+		normalized, err := channel.NormalizeHandoffSelection(payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs)
+		switch {
+		case err == nil:
+			selection = normalized
+			payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs = normalized.ConversationIDs, normalized.RouteIDs
+		case strings.TrimSpace(payload.OnboardingOperationID) != "":
+			writeChannelRouteError(writer, "clone_channel", err)
+			return
+		}
 	}
 	// checkCloneSource runs after the guide operation is taken: a retry of an
 	// operation that already made its Task is answered from that Task, since
@@ -477,12 +488,11 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		payload.FastMode, payload.StreamIdleTimeoutMS, payload.StreamMaxRetries, filesystem, approval, payload.ProxyEnabled,
 		payload.CollaborationMode, payload.MaxAgents, payload.KnowledgePolicy, payload.SkillIDs, payload.ApplyAutoSkills,
 		payload.MCPServerIDs, capabilities, startMode, sourceTaskID, payload.CloneHardware, payload.CloneChannel)
-	selection := handoffSelectionKey(payload.CloneChannel, payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs)
-	if len(selection) > 0 {
+	if picks := selection.Key(); len(picks) > 0 {
 		// Only an explicit group choice joins the fingerprint, so every other
 		// create keeps the fingerprint it had before. A default choice (the
 		// source's only route) is a different request from any explicit one.
-		fingerprint = onboardingFingerprint("task", scope, fingerprint, selection)
+		fingerprint = onboardingFingerprint("task", scope, fingerprint, picks)
 	}
 	op, answered := s.beginOnboardingCreate(writer, request, strings.TrimSpace(payload.OnboardingOperationID), "task", scope, fingerprint,
 		func(objectID string) bool {
@@ -591,7 +601,8 @@ func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.
 			holds[target.ConversationID] = true
 			heldIDs = append(heldIDs, target.ConversationID)
 		}
-		picked := uniqueTrimmed(conversationIDs)
+		// conversationIDs are the normalized picks createTask read.
+		picked := conversationIDs
 		missing := []string{}
 		for _, id := range picked {
 			if !holds[id] {
@@ -2033,77 +2044,4 @@ func writeSSE(writer http.ResponseWriter, event any) {
 		return
 	}
 	_, _ = fmt.Fprintf(writer, "event: update\ndata: %s\n\n", data)
-}
-
-// handoffPairsLineUp reports whether a create's group and route lists pair
-// up one to one. Without a route list (older clients) any group list lines
-// up. With one, every group needs exactly one non-blank route: a list of
-// another length (route IDs with no group, for the default choice, included),
-// a blank group or route in a pair, or one group paired with two routes does
-// not line up. The channel service refuses another length and a blank
-// route, but drops a blank group's route and keeps only a group's last
-// route; handoffSelectionKey reads a blank route as an omitted one and drops
-// route IDs with no group, so it could not tell any of these from a legal
-// request.
-func handoffPairsLineUp(conversationIDs, routeIDs []string) bool {
-	if routeIDs == nil {
-		return true
-	}
-	if len(routeIDs) != len(conversationIDs) {
-		return false
-	}
-	picked := map[string]string{}
-	for index, id := range conversationIDs {
-		id, route := strings.TrimSpace(id), strings.TrimSpace(routeIDs[index])
-		if id == "" || route == "" {
-			return false
-		}
-		if earlier, seen := picked[id]; seen && earlier != route {
-			return false
-		}
-		picked[id] = route
-	}
-	return true
-}
-
-// handoffSelectionKey is the group choice of a create as conversation and
-// route pairs in a stable order: the same pairs in another order are the
-// same choice, while another group or another route for a group is not.
-// It is empty when the create moves no channel or names no group (the
-// source's only route), and marks pairs that do not line up (a guide create
-// with such pairs is refused before its key is taken; see handoffPairsLineUp).
-func handoffSelectionKey(cloneChannel bool, conversationIDs, routeIDs []string) []string {
-	if !cloneChannel || len(uniqueTrimmed(conversationIDs)) == 0 {
-		return nil
-	}
-	if routeIDs != nil && len(routeIDs) != len(conversationIDs) {
-		return []string{"mismatched", strings.Join(conversationIDs, "\x00"), strings.Join(routeIDs, "\x00")}
-	}
-	picked := map[string]string{}
-	for index, id := range conversationIDs {
-		route := ""
-		if routeIDs != nil {
-			route = strings.TrimSpace(routeIDs[index])
-		}
-		picked[strings.TrimSpace(id)] = route
-	}
-	pairs := []string{}
-	for _, id := range uniqueTrimmed(conversationIDs) {
-		pairs = append(pairs, id+"\x00"+picked[id])
-	}
-	slices.Sort(pairs)
-	return pairs
-}
-
-func uniqueTrimmed(values []string) []string {
-	seen := map[string]bool{}
-	out := []string{}
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value != "" && !seen[value] {
-			seen[value] = true
-			out = append(out, value)
-		}
-	}
-	return out
 }
