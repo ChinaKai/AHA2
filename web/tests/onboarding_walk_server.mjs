@@ -168,6 +168,16 @@ const server = createServer(async (request, response) => {
     mock.workspaces.push(workspace);
     return json({workspace}, 201);
   }
+  const edit = pathname.match(/^\/api\/v1\/workspaces\/([^/]+)$/);
+  if (edit && method === "PUT") {
+    // An edit keeps the workspace unconfirmed until it is detected again.
+    const workspace = mock.workspaces.find(item => item.id === edit[1]);
+    if (!workspace) return json({ok: false, error: "not_found"}, 404);
+    const payload = await body();
+    (mock.workspacePuts ||= []).push(payload);
+    Object.assign(workspace, {name: payload.name || workspace.name, root_path: payload.root_path || workspace.root_path, health: "unknown", check: "unprobed", updated_at: now()});
+    return json({workspace});
+  }
   const detect = pathname.match(/^\/api\/v1\/workspaces\/([^/]+)\/detect$/);
   if (detect && method === "POST") {
     // A detection that reaches the host and finds codex ready.

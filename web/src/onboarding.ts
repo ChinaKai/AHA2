@@ -207,6 +207,10 @@ const copy: Record<string, Record<string, string>> = {
     "spTaskMissing": "回到任务列表页继续这一步。",
     "spWsDetectTitle": "检测这个工作区",
     "spWsDetect": "点「刷新状态」检测目录和那台机器上的 CLI。检测通过就能用来创建首个任务；不通过时页面会提示原因，按提示修好再检测。",
+    "spWsEditTitle": "修改这个工作区",
+    "spWsEdit": "按检测提示修改目录或连接信息，改完点保存；保存后回到「刷新状态」再检测一次。",
+    "spSaveCheckFailedTitle": "没能确认刚才的保存",
+    "spSaveCheckFailed": "刚才已经提交，但读取结果失败了。点「重试」重新读取，不会再保存一次；也可以先暂时收起。",
     "spSavingTitle": "正在确认刚才的保存",
     "spSaving": "正在向服务器核对刚保存的结果，确认后自动进入下一步。",
     "exampleTitle": "认识这个工作区",
@@ -424,6 +428,10 @@ const copy: Record<string, Record<string, string>> = {
     "spTaskMissing": "Go back to the task list to continue this step.",
     "spWsDetectTitle": "Check this workspace",
     "spWsDetect": "Choose Refresh status to check the folder and the CLIs on that machine. Once it passes, it can run your first task; if not, the page says why. Fix it and check again.",
+    "spWsEditTitle": "Fix this workspace",
+    "spWsEdit": "Change the folder or the connection as the check said, then Save. After saving, check it again with Refresh status.",
+    "spSaveCheckFailedTitle": "Couldn't confirm the save",
+    "spSaveCheckFailed": "What you saved was sent, but reading it back failed. Retry reads it again without saving twice; you can also hide the guide for now.",
     "spSavingTitle": "Checking what you saved",
     "spSaving": "Checking the save with the server; the next step follows once it is confirmed.",
     "exampleTitle": "Get to know this workspace",
@@ -688,6 +696,8 @@ export class OnboardingChecklist {
   // confirms what it saved: the step held meanwhile, so a slow read can't
   // bring back "New project" and invite a second save.
   private saving = "";
+  // The read confirming that save failed: the hold stays, with Read again.
+  private savingFailed = false;
   // Back from the pet walk with the wake not yet in a read: the read that
   // shows it moves the guide on to the first task.
   private petReturn = false;
@@ -970,6 +980,12 @@ export class OnboardingChecklist {
       }
       this.view = view;
       this.loadFailed = this.returnUnverified = false;
+      // Any read that answers after a failed confirmation was made after
+      // the save: it confirms it.
+      if (this.savingFailed) {
+        this.saving = "";
+        this.savingFailed = false;
+      }
       if (view.onboarding_dismissed_at) this.suppressed = true;
       const ready = this.readySources();
       this.sourceKey = (ready.some(item => item.key === this.sourceKey) ? this.sourceKey : "") || view.recommended?.key || ready[0]?.key || "";
@@ -1176,13 +1192,7 @@ export class OnboardingChecklist {
       // Finished (the page re-rendered it enabled, or left it): read again,
       // holding the step meanwhile like a closed save dialog.
       this.detecting = "";
-      this.saving = "detect";
-      const settle = () => {
-        if (this.saving !== "detect") return;
-        this.saving = "";
-        this.scheduleSync();
-      };
-      void this.refresh(false, true).then(settle, settle);
+      this.confirmSave("detect");
     }
     const guideOpen = Boolean(this.dialog?.open);
     const step = !this.parked || flow.paused || guideOpen || this.tabCheck || this.dismissed && !this.parkedDone ? null : this.flowStep(flow);
@@ -1229,14 +1239,24 @@ export class OnboardingChecklist {
       }
       // Hold the step until a read made after the dialog closed says what
       // it saved; an older read still under way could predate the save.
-      this.saving = closed;
-      const settle = () => {
-        if (this.saving !== closed) return;
-        this.saving = "";
-        this.scheduleSync();
-      };
-      void this.refresh(false, true).then(settle, settle);
+      this.confirmSave(closed);
     }
+  }
+
+  // Holds the walk on "Checking what you saved" until a read made now
+  // answers. A failed read keeps the hold and offers to read again: the
+  // save happened, so the step before it (New project, Add workspace) must
+  // not come back and invite a second one.
+  private confirmSave(kind: string): void {
+    this.saving = kind;
+    this.savingFailed = false;
+    const settle = () => {
+      if (this.saving !== kind) return;
+      if (this.loadFailed) this.savingFailed = true;
+      else this.saving = "";
+      this.scheduleSync();
+    };
+    void this.refresh(false, true).then(settle, settle);
   }
 
   /** The walk is on screen: taken up, not hidden, the guide itself closed. */
@@ -1270,6 +1290,11 @@ export class OnboardingChecklist {
         break;
       case "return":
         this.open(true);
+        return;
+      case "recheck-save":
+        // Only the read again: nothing is saved a second time.
+        if (this.saving) this.confirmSave(this.saving);
+        this.sync();
         return;
     }
     this.saveFlow();
@@ -1334,6 +1359,10 @@ export class OnboardingChecklist {
   private flowStep(flow: FlowState): SpotStep | null {
     if (this.saving) {
       // Nothing to use meanwhile: the whole page stays dimmed.
+      if (this.savingFailed) {
+        return {key: "saving:failed", index: 1, total: 1, title: t("spSaveCheckFailedTitle"), body: t("spSaveCheckFailed"), missing: t("spSaveCheckFailed"), targets: () => [], block: true,
+          actions: [{id: "recheck-save", label: t("common.retry"), primary: true}]};
+      }
       return {key: "saving", index: 1, total: 1, title: t("spSavingTitle"), body: t("spSaving"), missing: t("spSaving"), targets: () => [], block: true};
     }
     if (this.flowDone(flow.flow)) return null;
@@ -1383,10 +1412,14 @@ export class OnboardingChecklist {
       // A workspace is there but unconfirmed: into its project, then its
       // Refresh status. The read after the detection decides.
       const detail = Boolean(query(`[data-detect="${CSS.escape(check.id)}"]`));
+      const editing = Boolean(query("#workspace-dialog[open]"));
       const missing = t("spProjMissing");
       return this.pick(flow, [
         {id: "proj-enter", title: "spProjEnterTitle", body: t("spProjEnter", {project: this.projectName(check.project_id)}), variant: check.project_id, missing,
-          targets: () => all(`.project-row[data-project="${CSS.escape(check.project_id)}"]`), done: () => detail},
+          targets: () => all(`.project-row[data-project="${CSS.escape(check.project_id)}"]`), done: () => detail || editing},
+        // Edit, chosen from the check step: the whole form takes input until
+        // it is saved or closed; the read after it brings the check back.
+        {id: "ws-edit", title: "spWsEditTitle", missing, targets: () => all("#workspace-dialog[open] #workspace-form"), done: () => !editing},
         {id: "ws-detect", title: "spWsDetectTitle", variant: `${check.id}:${check.check}`, missing,
           // Refresh status, and Edit to fix what a failed check reported.
           targets: () => all(`[data-detect="${CSS.escape(check.id)}"]`, `[data-edit-workspace="${CSS.escape(check.id)}"]`),

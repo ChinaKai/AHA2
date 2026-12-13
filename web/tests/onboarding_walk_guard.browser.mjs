@@ -235,7 +235,7 @@ try {
   Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi"});
   mock.projects.push({id: "project_r", name: "Remote box", project_type: "git", created_at: now(), updated_at: now()});
   mock.workspaces.push({id: "workspace_r", project_id: "project_r", name: "Build host", root_path: "/home/owner/repo", transport: "ssh", locality: "remote",
-    health: "unknown", check: "unprobed", created_at: now()});
+    ssh_host: "build.example.test", ssh_user: "owner", ssh_port: 22, health: "unknown", check: "unprobed", created_at: now()});
   {
     const {context, page, errors} = await newPage();
     await page.goto(url);
@@ -251,6 +251,22 @@ try {
     await page.locator('.project-row[data-project="project_r"]').click();
     await waitStep(page, "Check this workspace", "M4 detect");
     await assertSpot(page, '[data-detect="workspace_r"]', "M4 detect");
+    // Edit from the check step (second round): the form takes input and
+    // saves, and the walk comes back to the check.
+    await page.locator('[data-edit-workspace="workspace_r"]').click();
+    await page.locator("#workspace-dialog[open]").waitFor();
+    await waitStep(page, "Fix this workspace", "M4 edit");
+    for (const field of ["#ws-root-path", "#ws-name", "#workspace-dialog .dialog-actions .primary"]) {
+      assert.equal(await hitAt(page, `#workspace-dialog[open] ${field.replace("#workspace-dialog ", "")}`), "target", `M4 edit: ${field} is under the mask`);
+    }
+    await page.locator("#ws-root-path").fill("/home/owner/fixed-repo");
+    assert.equal(await page.locator("#workspace-form").evaluate(form => form.checkValidity()), true, "precondition: the edit form is valid");
+    await page.locator("#workspace-dialog .dialog-actions .primary").click();
+    await page.locator("#workspace-dialog[open]").waitFor({state: "detached"});
+    await waitStep(page, "Check this workspace", "M4 back to the check");
+    assert.equal(mock.workspacePuts?.length, 1, "the edit was not saved");
+    assert.equal(mock.workspacePuts[0].root_path, "/home/owner/fixed-repo");
+    assert.equal(mock.detections || 0, 0, "precondition: not detected yet");
     await page.locator('[data-detect="workspace_r"]').click();
     await page.locator(".ob-spot").waitFor({state: "detached", timeout: 8000});
     assert.equal(mock.detections, 1);
@@ -289,6 +305,54 @@ try {
     await waitStep(page, "Open the project", "M5 next");
     assert.equal(mock.projectPosts.length, 1);
     assert.deepEqual(errors, []);
+    await context.close();
+  }
+
+  // M5b (second round). The read after "Create project" fails (503): the
+  // walk keeps the save's hold and offers to read again, never "New
+  // project"; Hide for now still works; the retry only reads, and the walk
+  // goes on to the new project. One project created.
+  reset();
+  Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Mochi"});
+  {
+    const {context, page, errors} = await newPage();
+    await page.goto(url);
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+    await waitStep(page, "Create a project", "M5b new");
+    await page.locator('[data-dialog="project"]').first().click();
+    await waitStep(page, "Name the project", "M5b name");
+    await page.locator("#project-name").fill("Docs site");
+    await next(page);
+    await next(page);
+    await waitStep(page, "Create the project", "M5b create");
+    let failing = true;
+    const fail = route => failing && guideRead(new URL(route.request().url()), route.request().method())
+      ? route.fulfill({status: 503, contentType: "application/json", body: JSON.stringify({ok: false, error: "unavailable", message: "busy"})})
+      : route.continue();
+    await page.route("**/api/v1/onboarding**", fail);
+    const reads = mock.onboardingReads;
+    await page.locator("#project-dialog .dialog-actions .primary").click();
+    await waitStep(page, "Couldn't confirm the save", "M5b failed read");
+    await page.locator('.project-row[data-project="project_1"]').waitFor();
+    assert.equal(await page.locator(".ob-spot").evaluate(root => root.classList.contains("ob-spot-block")), true, "the hold let go after a failed read");
+    assert.ok(["shade", "bubble"].includes(await hitAt(page, '[data-dialog="project"]')), "New project was offered again after a failed read");
+    await delay(2500);
+    assert.equal(await page.locator("#ob-spot-title").textContent(), "Couldn't confirm the save", "a failed read let the walk fall back");
+    // A retry that fails again keeps the hold.
+    await bubble(page).getByRole("button", {name: "Retry"}).click();
+    await waitStep(page, "Couldn't confirm the save", "M5b failed again");
+    // Hide for now and back: still holding.
+    await bubble(page).getByRole("button", {name: "Hide for now"}).click();
+    await page.locator(".ob-spot").waitFor({state: "detached"});
+    await page.locator(".onboarding-return-bar").getByRole("button", {name: "Resume guide"}).click();
+    await waitStep(page, "Couldn't confirm the save", "M5b resumed");
+    failing = false;
+    await bubble(page).getByRole("button", {name: "Retry"}).click();
+    await waitStep(page, "Open the project", "M5b next");
+    assert.ok(mock.onboardingReads > reads, "the retry did not read");
+    assert.equal(mock.projectPosts.length, 1, "a project was created twice");
+    await page.unroute("**/api/v1/onboarding**", fail);
+    assert.deepEqual(errors.filter(message => !/busy|503/.test(message)), []);
     await context.close();
   }
 
