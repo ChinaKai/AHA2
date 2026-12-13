@@ -99,4 +99,30 @@ func TestChannelDocumentWriteRequiresMatchingApprovedRequest(t *testing.T) {
 		!strings.Contains(err.Error(), "does not match its active route") {
 		t.Fatalf("provenance from another binding: scope=%+v err=%v", scope, err)
 	}
+	// Reading is held to the same contract: a record from another binding
+	// is refused for reading too, and the refusal changes nothing on file.
+	// The same record named for the current binding reads.
+	var payloadBefore string
+	if err := database.db.QueryRowContext(ctx, `SELECT payload_json FROM agent_inbox WHERE id=?`, messageID).Scan(&payloadBefore); err != nil {
+		t.Fatal(err)
+	}
+	if ownerOnly, err := database.ChannelDocumentTurnScope(ctx, turn, binding); err == nil || ownerOnly ||
+		!strings.Contains(err.Error(), "does not match its active route") {
+		t.Fatalf("reading a record from another binding: ownerOnly=%v err=%v", ownerOnly, err)
+	}
+	var payloadAfter string
+	if err := database.db.QueryRowContext(ctx, `SELECT payload_json FROM agent_inbox WHERE id=?`, messageID).Scan(&payloadAfter); err != nil {
+		t.Fatal(err)
+	}
+	if payloadAfter != payloadBefore {
+		t.Fatalf("a refused read changed the record: before=%s after=%s", payloadBefore, payloadAfter)
+	}
+	if approved, err := database.TaskPermissionRequest(ctx, request.ID); err != nil || approved.Status != "approved" {
+		t.Fatalf("a refused read changed the approval: %+v err=%v", approved, err)
+	}
+	routeID = binding.RouteID
+	setProvenance(request.ID, request.InboundReceiptID, "owner-id")
+	if ownerOnly, err := database.ChannelDocumentTurnScope(ctx, turn, binding); err != nil || ownerOnly {
+		t.Fatalf("reading under the current binding: ownerOnly=%v err=%v", ownerOnly, err)
+	}
 }

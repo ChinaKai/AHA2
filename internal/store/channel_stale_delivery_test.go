@@ -204,6 +204,11 @@ func TestTerminalDeliveryExemptionEndsAtAnExplicitRebind(t *testing.T) {
 	if got := claim(f.instanceB.ID, f.now); !slices.Equal(got, []string{retryB.ID}) {
 		t.Fatalf("first B claim %v", got)
 	}
+	// B also has a closing message queued that no sender has claimed yet.
+	queuedB := enqueue(f.groupB1, "pending")
+	if state := stateOf(queuedB.ID); state != "pending" {
+		t.Fatalf("unclaimed message state=%s before the Task finished", state)
+	}
 	if _, err := f.database.db.ExecContext(f.ctx, `UPDATE tasks SET status='completed' WHERE id=?`, f.taskOne.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -247,6 +252,22 @@ func TestTerminalDeliveryExemptionEndsAtAnExplicitRebind(t *testing.T) {
 	}
 	if state := stateOf(retryB.ID); state != "skipped" {
 		t.Fatalf("finished Task's retry state=%s after an explicit rebind", state)
+	}
+	// The message that was never claimed is dropped the same way, with the
+	// route-changed reason, and is not handed out on a later claim either.
+	var queuedState, queuedCode string
+	var queuedAttempts int
+	if err := f.database.db.QueryRowContext(f.ctx, `SELECT state,last_error_code,attempts FROM channel_delivery_outbox WHERE id=?`, queuedB.ID).Scan(&queuedState, &queuedCode, &queuedAttempts); err != nil {
+		t.Fatal(err)
+	}
+	if queuedState != "skipped" || queuedCode != "channel_route_changed" || queuedAttempts != 0 {
+		t.Fatalf("never-claimed message state=%s code=%s attempts=%d after an explicit rebind", queuedState, queuedCode, queuedAttempts)
+	}
+	if got := claim(f.instanceB.ID, f.now.Add(10*time.Minute)); slices.Contains(got, queuedB.ID) || slices.Contains(got, retryB.ID) {
+		t.Fatalf("claimed %v after the rebind, including the finished Task's messages", got)
+	}
+	if route, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupB1.ID); err != nil || route.TargetTaskID != f.taskTwo.ID {
+		t.Fatalf("group B binding after the rebind=%#v err=%v", route, err)
 	}
 	if _, err := f.database.ReplayChannelDelivery(f.ctx, deadB.ID, f.instanceB.ID, f.now.Add(6*time.Minute)); err == nil {
 		t.Fatal("replayed a finished Task's dead letter under an explicit new binding")
