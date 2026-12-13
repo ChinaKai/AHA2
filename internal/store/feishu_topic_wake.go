@@ -136,6 +136,8 @@ func restoreFeishuTopicOnMention(ctx context.Context, tx *sql.Tx, receipt domain
 
 // Resolve authorization from a delivered receipt, preferring the newest when
 // none was specified. An unbound group can only be revoked by its host.
+// Without a named receipt, the candidates of every instance are read so that
+// a group joined by the bots of two instances is not guessed.
 var feishuTopicWakeReceiptQuery = `
 		SELECT c.instance_id,r.id
 		FROM turns t
@@ -159,19 +161,59 @@ var feishuTopicWakeReceiptQuery = `
 		            AND bound.endpoint_id=c.endpoint_id AND bound.external_chat_id=c.external_chat_id
 		      ))
 		  )
-		ORDER BY a.sequence DESC LIMIT 1`
+		ORDER BY a.sequence DESC`
 
+// RevokeFeishuTopicWake revokes topic wake for the instance of the receipt.
+// One Feishu group can be joined by the bots of several instances; when the
+// Turn holds this topic's messages from more than one of them and no receipt
+// is named, the call is refused with those messages instead of taking the
+// newest.
 func (s *Store) RevokeFeishuTopicWake(ctx context.Context, taskID, agentID, turnID, chatID, threadID, requestedReceipt, reason string, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var instanceID, receiptID string
-	err = tx.QueryRowContext(ctx, feishuTopicWakeReceiptQuery,
-		turnID, taskID, agentID, requestedReceipt, requestedReceipt, chatID, threadID).Scan(&instanceID, &receiptID)
+	rows, err := tx.QueryContext(ctx, feishuTopicWakeReceiptQuery,
+		turnID, taskID, agentID, requestedReceipt, requestedReceipt, chatID, threadID)
 	if err != nil {
 		return err
+	}
+	var instanceID, receiptID string
+	candidates := map[string]bool{}
+	instances := map[string]bool{}
+	for rows.Next() {
+		var candidateInstance, candidateReceipt string
+		if err := rows.Scan(&candidateInstance, &candidateReceipt); err != nil {
+			rows.Close()
+			return err
+		}
+		if instanceID == "" {
+			instanceID, receiptID = candidateInstance, candidateReceipt
+		}
+		candidates[candidateReceipt], instances[candidateInstance] = true, true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if instanceID == "" {
+		return sql.ErrNoRows
+	}
+	if requestedReceipt == "" && len(instances) > 1 {
+		if err := tx.Rollback(); err != nil {
+			return err
+		}
+		receipts, err := s.TurnChannelReceipts(ctx, taskID, turnID)
+		if err != nil {
+			return err
+		}
+		listed := receipts[:0]
+		for _, receipt := range receipts {
+			if candidates[receipt.ReceiptID] {
+				listed = append(listed, receipt)
+			}
+		}
+		return channelReceiptRequired(listed, "这个群通过多个渠道实例绑定了本任务，本轮收到了同一话题来自不同实例的消息；请用 inbound_receipt_id 指定要撤销哪个实例的话题免 @ 唤醒")
 	}
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO channel_feishu_topic_revocations(instance_id,chat_id,thread_id,task_id,agent_id,turn_id,receipt_id,reason,revoked_at)
