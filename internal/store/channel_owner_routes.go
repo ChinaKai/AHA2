@@ -231,8 +231,10 @@ func channelTaskRouteForMention(ctx context.Context, db interface {
 
 // ContinueChannelGroupTaskRoute changes the binding and the queued mention
 // receipts together. Non-mentions retain their original route and cannot
-// follow a terminal Task into a continuation.
-func (s *Store) ContinueChannelGroupTaskRoute(ctx context.Context, previous domain.ChannelTaskRoute, taskID string, at time.Time) error {
+// follow a terminal Task into a continuation. The triggering receipt always
+// moves: after terminal cleanup released the route it was stored without
+// one, and it must still anchor replies in the continuation's topic.
+func (s *Store) ContinueChannelGroupTaskRoute(ctx context.Context, previous domain.ChannelTaskRoute, taskID, triggerReceiptID string, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -265,6 +267,13 @@ func (s *Store) ContinueChannelGroupTaskRoute(ctx context.Context, previous doma
 		      AND json_extract(normalized_payload_json,'$.mentioned_bot')=1
 		)`, routeID, taskID, current.ID, current.TargetTaskID, current.ConversationID); err != nil {
 		return err
+	}
+	if triggerReceiptID != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE channel_group_receipts SET route_id=?,target_task_id=?
+			WHERE receipt_id=? AND conversation_id=?`, routeID, taskID, triggerReceiptID, current.ConversationID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

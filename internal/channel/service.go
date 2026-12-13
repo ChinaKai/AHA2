@@ -3430,7 +3430,7 @@ func (s *Service) continueFinishedChannelTask(ctx context.Context, instance doma
 	// Feishu mentions can resume a terminal group route after cleanup released
 	// it. The store moves pending mentions together with the new binding.
 	if previousGroupRoute.ID != "" {
-		err = s.store.ContinueChannelGroupTaskRoute(ctx, previousGroupRoute, task.ID, s.now().UTC())
+		err = s.store.ContinueChannelGroupTaskRoute(ctx, previousGroupRoute, task.ID, receiptID, s.now().UTC())
 	} else {
 		_, err = s.store.ActivateOwnerChannelTaskRoute(ctx, instance.ID, conversation.ID, task.ID, s.now().UTC())
 	}
