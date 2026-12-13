@@ -118,6 +118,27 @@ type OnboardingPet struct {
 	Activated       bool   `json:"activated"`
 	Name            string `json:"name,omitempty"`
 	TaskID          string `json:"task_id,omitempty"`
+	// Intro* describe the pet Task's first main Turn, the self-introduction
+	// the first wake asks for: IntroStatus is "" (no Turn yet), "pending"
+	// (queued or running), "done" or "failed". Intro is that Turn's own reply
+	// and never an older one; IntroTurnID lets the settings page tell a new
+	// introduction from one made before it woke the pet.
+	IntroStatus string `json:"intro_status,omitempty"`
+	Intro       string `json:"intro,omitempty"`
+	IntroError  string `json:"intro_error,omitempty"`
+	IntroTurnID string `json:"intro_turn_id,omitempty"`
+}
+
+// OnboardingProject is one of the owner's own projects (no system, channel or
+// knowledge project) with the number of its workspaces the first task could
+// use, so the guide can send an owner with a project but no workspace straight
+// to the missing step.
+type OnboardingProject struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	ProjectType    string    `json:"project_type"`
+	WorkspaceCount int       `json:"workspace_count"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type OnboardingView struct {
@@ -134,6 +155,8 @@ type OnboardingView struct {
 	HostOS string          `json:"host_os"`
 	Proxy  OnboardingProxy `json:"proxy"`
 	Pet    OnboardingPet   `json:"pet"`
+	// Projects lists the owner's own projects, newest first.
+	Projects []OnboardingProject `json:"projects"`
 	// Workspaces lists folders the first task may use: local folders on the
 	// AHA host and existing WSL/SSH workspaces.
 	Workspaces []domain.Workspace `json:"workspaces"`
@@ -157,6 +180,9 @@ type OnboardingView struct {
 	FirstTaskID     string `json:"first_task_id,omitempty"`
 	FirstTaskTitle  string `json:"first_task_title,omitempty"`
 	FirstTaskStatus string `json:"first_task_status,omitempty"`
+	// FirstTaskWorkspaceID lets the last step name the first Task's project
+	// and workspace.
+	FirstTaskWorkspaceID string `json:"first_task_workspace_id,omitempty"`
 }
 
 // onboardingCLI is one live lookup. A missing CLI is never cached.
@@ -254,7 +280,7 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 	}
 	view := OnboardingView{
 		DismissedAt: dismissedAt, ShowAutomatically: automatic,
-		BackendCLI: map[string]bool{}, Models: []OnboardingModel{}, Workspaces: []domain.Workspace{},
+		BackendCLI: map[string]bool{}, Models: []OnboardingModel{}, Workspaces: []domain.Workspace{}, Projects: []OnboardingProject{},
 	}
 	clis := make([]onboardingCLI, len(onboardingBackends))
 	var wait sync.WaitGroup
@@ -313,7 +339,7 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 			}
 		}
 	}
-	view.Workspaces, err = s.onboardingWorkspaces(ctx)
+	view.Workspaces, view.Projects, err = s.onboardingWorkspaces(ctx)
 	if err != nil {
 		return OnboardingView{}, err
 	}
@@ -338,6 +364,7 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 	}
 	if task = first; task.ID != "" {
 		view.FirstTaskID, view.FirstTaskTitle, view.FirstTaskStatus = task.ID, task.Title, string(task.Status)
+		view.FirstTaskWorkspaceID = task.WorkspaceID
 	}
 	return view, nil
 }
@@ -620,11 +647,44 @@ func (s *Service) onboardingPet(ctx context.Context) OnboardingPet {
 			pet.TaskID = task.ID
 			if turns, err := s.store.TaskTurnCount(ctx, task.ID); err == nil && turns > 0 {
 				pet.Activated = assistant.PetEnabled
+				s.fillOnboardingPetIntro(ctx, &pet)
 			}
 			break
 		}
 	}
 	return pet
+}
+
+// onboardingPetIntroRunes caps the introduction the settings page shows.
+const onboardingPetIntroRunes = 600
+
+// fillOnboardingPetIntro reports the pet Task's first main Turn: the one the
+// first wake starts with the self-introduction request.
+func (s *Service) fillOnboardingPetIntro(ctx context.Context, pet *OnboardingPet) {
+	turn, err := s.store.FirstMainTurn(ctx, pet.TaskID)
+	if err != nil {
+		return
+	}
+	pet.IntroTurnID = turn.ID
+	switch turn.Status {
+	case domain.TurnSucceeded:
+		if text := strings.TrimSpace(turn.Result); text != "" {
+			pet.IntroStatus, pet.Intro = "done", truncateAssistantText(text, onboardingPetIntroRunes)
+		} else {
+			pet.IntroStatus, pet.IntroError = "failed", "empty_reply"
+		}
+	case domain.TurnFailed, domain.TurnInterrupted, domain.TurnBlocked:
+		pet.IntroStatus = "failed"
+		pet.IntroError = truncateAssistantText(strings.TrimSpace(firstLine(turn.Error)), 200)
+	default:
+		pet.IntroStatus = "pending"
+	}
+}
+
+// OnboardingPetStatus is the pet part of the guide alone, without the CLI
+// probes: the pet settings page polls it while the introduction is written.
+func (s *Service) OnboardingPetStatus(ctx context.Context) OnboardingPet {
+	return s.onboardingPet(ctx)
 }
 
 // onboardingPetName reads the name line of the pet's identity document.
@@ -723,32 +783,44 @@ func (s *Service) redetectOnboardingWorkspace(ctx context.Context, workspace dom
 	return detected
 }
 
-func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace, error) {
+func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace, []OnboardingProject, error) {
 	workspaces, err := s.store.ListWorkspaces(ctx, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	projects, err := s.store.ListProjects(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	userProjects := make(map[string]bool, len(projects))
 	for _, project := range projects {
-		userProjects[project.ID] = !domain.IsSystemManagedProject(project) && project.ProjectType != "knowledge"
+		userProjects[project.ID] = !domain.IsSystemManagedProject(project) && project.ProjectType != "knowledge" &&
+			project.ID != petProjectID && !project.ChannelRetired
 	}
 	local, remote := []domain.Workspace{}, []domain.Workspace{}
+	counts := map[string]int{}
 	for _, workspace := range workspaces {
-		if !userProjects[workspace.ProjectID] {
+		if !userProjects[workspace.ProjectID] || workspace.ID == petWorkspaceID {
 			continue
 		}
 		if onboardingLocalWorkspace(workspace) && onboardingCheckDirectory(workspace.RootPath) == nil {
 			local = append(local, workspace)
+			counts[workspace.ProjectID]++
 		} else if onboardingRemoteWorkspace(workspace) {
 			workspace.SSHPassword = ""
 			remote = append(remote, workspace)
+			counts[workspace.ProjectID]++
 		}
 	}
-	return append(local, remote...), nil
+	owned := []OnboardingProject{}
+	for _, project := range projects {
+		if userProjects[project.ID] {
+			owned = append(owned, OnboardingProject{ID: project.ID, Name: project.Name, ProjectType: project.ProjectType,
+				WorkspaceCount: counts[project.ID], CreatedAt: project.CreatedAt})
+		}
+	}
+	slices.SortStableFunc(owned, func(a, b OnboardingProject) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	return append(local, remote...), owned, nil
 }
 
 // onboardingWorkspaceSources decides per workspace which sources can run

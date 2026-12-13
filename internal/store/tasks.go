@@ -977,6 +977,11 @@ func (s *Store) Turn(ctx context.Context, id string) (domain.Turn, error) {
 	return scanTurn(s.db.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE id=?`, id))
 }
 
+// FirstMainTurn is a Task's first Turn of its main Agent (idx_turns_agent).
+func (s *Store) FirstMainTurn(ctx context.Context, taskID string) (domain.Turn, error) {
+	return scanTurn(s.db.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE task_id=? AND agent_id='main' ORDER BY sequence LIMIT 1`, taskID))
+}
+
 func (s *Store) ListTurns(ctx context.Context, taskID string) ([]domain.Turn, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE task_id=? ORDER BY sequence`, taskID)
 	if err != nil {

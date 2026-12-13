@@ -94,6 +94,12 @@ func (s *Server) createOnboardingTask(writer http.ResponseWriter, request *http.
 
 // activateOnboardingPet saves the pet model (keeping every other pet setting)
 // and lets the existing pet start send its self-introduction.
+// onboardingPet is the pet part of the guide without its CLI probes; the pet
+// settings page polls it while the first self-introduction is written.
+func (s *Server) onboardingPet(writer http.ResponseWriter, request *http.Request) {
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "pet": s.app.OnboardingPetStatus(request.Context())})
+}
+
 func (s *Server) activateOnboardingPet(writer http.ResponseWriter, request *http.Request) {
 	var payload app.OnboardingPetInput
 	if err := decodeJSON(request, &payload); err != nil {

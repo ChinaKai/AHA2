@@ -148,6 +148,7 @@ GET /api/v1/mcp-servers	httpapi	internal/httpapi/server.go	listMCPServers	owner_
 GET /api/v1/mcp-servers/{id}	httpapi	internal/httpapi/server.go	mcpServerDetail	owner_session	v2:77bedeb9707c	pending	pending	pending	pending	pending
 GET /api/v1/models	httpapi	internal/httpapi/server.go	listModels	owner_session	v2:2edc805403fb	pending	pending	pending	pending	pending
 GET /api/v1/onboarding	httpapi	internal/httpapi/server.go	onboarding	owner_session	v2:dd2bd7429d59	pending	pending	pending	pending	pending
+GET /api/v1/onboarding/pet	httpapi	internal/httpapi/server.go	onboardingPet	owner_session	v2:d10f830eb4f3	pending	pending	pending	pending	pending
 GET /api/v1/pet	httpapi	internal/httpapi/server.go	ownerPetState	owner_session	v2:bf6b306bfdc3	pending	pending	pending	pending	pending
 GET /api/v1/pet/activity	httpapi	internal/httpapi/server.go	ownerPetActivity	owner_session	v2:f25ad1fb2a43	pending	pending	pending	pending	pending
 GET /api/v1/pet/approvals/pending-count	httpapi	internal/httpapi/server.go	petPendingApprovalCount	owner_session	v2:6b24470e8932	pending	pending	pending	pending	pending

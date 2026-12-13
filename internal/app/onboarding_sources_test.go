@@ -414,7 +414,7 @@ func TestOnboardingFirstTaskIncludesTasksPageTasks(t *testing.T) {
 	if view, err = service.Onboarding(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if view.FirstTaskID != task.ID || view.FirstTaskTitle != task.Title || view.FirstTaskStatus != string(domain.TaskDraft) || view.TaskID != "" {
+	if view.FirstTaskID != task.ID || view.FirstTaskTitle != task.Title || view.FirstTaskStatus != string(domain.TaskDraft) || view.FirstTaskWorkspaceID != task.WorkspaceID || view.TaskID != "" {
 		t.Fatalf("first task = %q %q %q, template %q", view.FirstTaskID, view.FirstTaskTitle, view.FirstTaskStatus, view.TaskID)
 	}
 }

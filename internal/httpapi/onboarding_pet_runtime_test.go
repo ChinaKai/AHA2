@@ -451,3 +451,53 @@ func TestOnboardingHTTPPetAccountModeBoundaries(t *testing.T) {
 		t.Fatalf("legacy agy wake: enabled=%v agy account=%q", after.PetEnabled, after.PetAgyAccountID)
 	}
 }
+
+// GET /api/v1/onboarding/pet is the pet part of the guide without the CLI
+// probes: the pet settings page polls it after the first wake (task-1106). It
+// needs a signed-in owner and reports the self-introduction's status.
+func TestOnboardingHTTPPetStatusReportsIntroduction(t *testing.T) {
+	f := newOnboardingAgyPetFixture(t, true)
+	anonymous := requestJSON(t, http.DefaultClient, http.MethodGet, f.base+"/api/v1/onboarding/pet", nil, "")
+	anonymous.Body.Close()
+	if anonymous.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous GET onboarding/pet: %d", anonymous.StatusCode)
+	}
+	read := func() (pet struct {
+		Enabled     bool   `json:"enabled"`
+		Activated   bool   `json:"activated"`
+		IntroStatus string `json:"intro_status"`
+		IntroTurnID string `json:"intro_turn_id"`
+	}) {
+		var body struct {
+			OK  bool `json:"ok"`
+			Pet *struct {
+				Enabled     bool   `json:"enabled"`
+				Activated   bool   `json:"activated"`
+				IntroStatus string `json:"intro_status"`
+				IntroTurnID string `json:"intro_turn_id"`
+			} `json:"pet"`
+		}
+		response := requestJSON(t, f.client, http.MethodGet, f.base+"/api/v1/onboarding/pet", nil, "")
+		decodeResponse(t, response, &body)
+		if response.StatusCode != http.StatusOK || !body.OK || body.Pet == nil {
+			t.Fatalf("GET onboarding/pet: %d %+v", response.StatusCode, body)
+		}
+		pet.Enabled, pet.Activated, pet.IntroStatus, pet.IntroTurnID = body.Pet.Enabled, body.Pet.Activated, body.Pet.IntroStatus, body.Pet.IntroTurnID
+		return pet
+	}
+	if pet := read(); pet.Enabled || pet.Activated || pet.IntroStatus != "" || pet.IntroTurnID != "" {
+		t.Fatalf("before the first wake: %+v", pet)
+	}
+	if status := f.wake(t, onboardingAgyPetPayloads[0]); status != http.StatusOK {
+		t.Fatalf("wake: %d", status)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	pet := read()
+	for pet.IntroTurnID == "" && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		pet = read()
+	}
+	if !pet.Enabled || pet.IntroTurnID == "" || pet.IntroStatus == "" {
+		t.Fatalf("after the first wake: %+v", pet)
+	}
+}

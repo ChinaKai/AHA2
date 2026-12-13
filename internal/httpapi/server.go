@@ -376,6 +376,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("PUT /api/v1/onboarding/dismiss", s.withAuth(http.HandlerFunc(s.dismissOnboarding)))
 	mux.Handle("POST /api/v1/onboarding/workspace", s.withAuth(http.HandlerFunc(s.createOnboardingWorkspace)))
 	mux.Handle("POST /api/v1/onboarding/task", s.withAuth(http.HandlerFunc(s.createOnboardingTask)))
+	mux.Handle("GET /api/v1/onboarding/pet", s.withAuth(http.HandlerFunc(s.onboardingPet)))
 	mux.Handle("POST /api/v1/onboarding/pet", s.withAuth(http.HandlerFunc(s.activateOnboardingPet)))
 	mux.Handle("PUT /api/v1/onboarding/proxy", s.withAuth(http.HandlerFunc(s.updateOnboardingProxy)))
 	mux.Handle("POST /api/v1/onboarding/network-check", s.withAuth(http.HandlerFunc(s.onboardingNetworkCheck)))
