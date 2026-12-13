@@ -136,6 +136,62 @@ async function openDialog(page) {
   await page.fill('#task-form textarea[name="request"]', "Pick up the chosen groups");
 }
 
+// What the page says when the Task exists but something was not copied: the
+// server's clone_warnings carry one prefix per part (channels, hardware).
+// Each part is named for what it is, in the page's language; a detail the
+// page does not know is kept as sent; a start failure said before stays.
+async function warningCases(browser, viewport, lang = "") {
+  const en = lang === "en-US";
+  const say = {
+    channels: en ? "Task created, but its channels were not moved" : "任务已创建，但渠道未转移",
+    hardware: en ? "Task created, but its hardware settings were not copied" : "任务已创建，但硬件配置未复制",
+    other: en ? "Task created, but some settings were not copied" : "任务已创建，但有设置没有复制",
+    changed: en ? "the group bindings changed during the handoff; no group was moved" : "交接期间群绑定已变化，没有转移任何群",
+    unavailable: en ? "the channel service is unavailable" : "渠道服务不可用",
+  };
+  const LABEL = "飞书 A · 群聊 · 研发群";
+  const cases = [
+    {name: "hardware only", warnings: ["硬件配置复制失败：disk gone"], has: [say.hardware, "disk gone"], not: [say.channels, say.other]},
+    {name: "channels only", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "请重新选择"]},
+    {name: "both", warnings: ["硬件配置复制失败：disk gone", "渠道配置复制失败：渠道服务不可用"], has: [say.hardware, "disk gone", say.channels, say.unavailable], not: [say.other]},
+    // The guide's replay of an operation whose handoff did not finish.
+    {name: "replay, picked groups missing", warnings: ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"],
+      has: [say.channels, en ? "some picked groups are not on this Task, and a retry does not move them" : "所选的部分群不在这个任务上，重试不会再次转移"], not: [say.hardware, say.other]},
+    {name: "replay, default choice", warnings: ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移"],
+      has: [say.channels, en ? "this Task holds no channel now" : "这个任务现在没有任何渠道绑定"], not: [say.hardware, say.other]},
+    {name: "unknown", warnings: ["新的提示 something new"], has: [say.other, "新的提示 something new"], not: [say.channels, say.hardware]},
+    {name: "start failure and channels", warnings: ["渠道配置复制失败：渠道服务不可用"], start: "模拟启动失败 start-failed", has: ["模拟启动失败 start-failed", say.channels, say.unavailable], not: [say.hardware]},
+  ];
+  for (const item of cases) {
+    const label = `${viewport.width}${en ? " en" : ""} ${item.name}`;
+    const page = await browser.newPage({viewport});
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(lang ? `${url}?lang=${lang}` : url, {waitUntil: "networkidle"});
+    await page.waitForSelector(".task-card", {timeout: 15000});
+    await openDialog(page);
+    await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
+    await page.check('#task-channel-handoff input[value="conv-0000a1"]');
+    await page.evaluate(([warnings, start]) => window.__createAnswers.push({status: 201, body: {
+      task: {id: "t-new-warn", code: "task-990", title: "Continue work", status: "active", project_id: "project-1", workspace_id: "workspace-1"},
+      started: !start, ...(start ? {start_error: start} : {}), clone_warnings: warnings,
+    }}), [item.warnings, item.start || ""]);
+    await page.locator("#task-form button.primary").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open);
+    const banner = page.locator(".banner.error");
+    await banner.waitFor({timeout: 10000});
+    const shown = await banner.innerText();
+    for (const text of item.has) assert.ok(shown.includes(text), `${label}: "${text}" is missing from: ${shown}`);
+    for (const text of item.not) assert.ok(!shown.includes(text), `${label}: "${text}" is shown in: ${shown}`);
+    // The start failure line is the first-install branch's to word (start_message).
+    if (en && !item.start) assert.doesNotMatch(shown.replace(LABEL, "").replace("新的提示", ""), /[\u4e00-\u9fff]/, `${label}: a known warning is shown in Chinese: ${shown}`);
+    assert.equal(await page.locator("#task-dialog[open]").count(), 0, `${label}: a warning reopened the create`);
+    assert.equal(await page.evaluate(() => window.__creates.length), 1, `${label}: created again`);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
 // Refreshes after a refusal or a stale pick keep only what the owner picked,
 // on the binding they picked it on. Each case starts on a fresh page whose
 // "No channel" Task holds groups C and D.
@@ -762,6 +818,7 @@ try {
 
     assert.deepEqual(errors, []);
     await page.close();
+    await warningCases(browser, viewport);
     await refreshCases(browser, viewport);
     await guideCases(browser, viewport);
     console.log(`channel handoff passed at ${label}px`);
@@ -779,6 +836,7 @@ try {
   await page.waitForFunction(() => document.querySelector("#task-form [data-form-error]")?.textContent.includes("Check the channels to move to the new Task"));
   assert.match(await page.locator("[data-handoff-help]").innerText(), /Only the checked channels move/);
   await page.close();
+  await warningCases(browser, {width: 1280, height: 900}, "en-US");
   await refreshCases(browser, {width: 1280, height: 900}, "en-US");
   await guideCases(browser, {width: 1280, height: 900}, "en-US");
   console.log("channel handoff passed in English");

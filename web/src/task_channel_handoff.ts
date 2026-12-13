@@ -21,7 +21,50 @@ const ENGLISH: Record<string, string> = {
   "创建任务对话框已重新打开，请重新确认接续渠道。": "The create dialog was reopened; confirm the channels to continue again.",
   "上次创建的结果还不确定，任务可能已经建好并转走了这些渠道，请先在任务列表中查看": "The last create's result is not known yet; the Task may already exist and have taken these channels. Check the task list first",
   "来源任务的渠道已变化，请重新确认要转移的渠道": "The source Task's channels changed; confirm the channels to move again",
+  "任务已创建，但渠道未转移": "Task created, but its channels were not moved",
+  "任务已创建，但硬件配置未复制": "Task created, but its hardware settings were not copied",
+  "任务已创建，但有设置没有复制": "Task created, but some settings were not copied",
 };
+
+// What the server reports in clone_warnings after the Task exists, one
+// prefix per part it could not copy (the guide's replay reports an
+// unfinished handoff the same way). The part is named for what it is; a
+// prefix that says more than the heading stays in the detail.
+const CHANNELS = "任务已创建，但渠道未转移";
+const NOT_COPIED: [prefix: string, heading: string, keep?: boolean][] = [
+  ["渠道配置复制失败：", CHANNELS],
+  ["渠道交接没有完成：", CHANNELS],
+  ["这个任务现在没有任何渠道绑定：", CHANNELS, true],
+  ["硬件配置复制失败：", "任务已创建，但硬件配置未复制"],
+];
+// Known details, said in the page's language. The Task exists by then, so
+// a detail asking to pick again (as before a create) is said without that:
+// the way on is the new Task, not another create. Any other detail is kept
+// as sent, and the rest of a known one (the groups it names) too.
+const DETAILS: Record<string, [zh: string, en: string]> = {
+  "渠道服务不可用": ["渠道服务不可用", "the channel service is unavailable"],
+  "交接期间群绑定已变化，没有转移任何群，请重新选择": ["交接期间群绑定已变化，没有转移任何群", "the group bindings changed during the handoff; no group was moved"],
+  "来源任务的渠道绑定已变化，没有转移任何群，请重新选择": ["来源任务的渠道绑定已变化，没有转移任何群", "the source Task's channel bindings changed; no group was moved"],
+  "所选渠道与绑定不对应，请重新选择要转移的渠道": ["所选渠道与绑定不对应，没有转移任何群", "the picked channels did not match their bindings; no group was moved"],
+  "task is not eligible for a primary channel": ["新任务不能接收渠道", "the new Task cannot take channels"],
+  "channel destination is not available": ["渠道目标不可用", "the channel destination is not available"],
+  "channel destination is not eligible for this task": ["渠道目标不适用于这个任务", "the channel destination is not eligible for this Task"],
+  "所选的部分群不在这个任务上，重试不会再次转移": ["所选的部分群不在这个任务上，重试不会再次转移", "some picked groups are not on this Task, and a retry does not move them"],
+  "这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移": ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移", "this Task holds no channel now: if the source Task held groups then, the handoff did not finish, and a retry does not move them"],
+};
+
+export function cloneWarningsText(warnings: string[]): string {
+  const en = currentLocale() === "en-US";
+  const parts = new Map<string, string[]>();
+  for (const warning of warnings) {
+    const [prefix, heading, keep] = NOT_COPIED.find(([prefix]) => warning.startsWith(prefix)) || ["", "任务已创建，但有设置没有复制"];
+    let detail = keep ? warning : warning.slice(prefix.length);
+    const known = Object.keys(DETAILS).find(text => detail.startsWith(text));
+    if (known) detail = DETAILS[known][en ? 1 : 0] + detail.slice(known.length).replace(/^：/, en ? ": " : "：");
+    parts.set(heading, [...(parts.get(heading) || []), detail]);
+  }
+  return [...parts].map(([heading, details]) => say(heading) + (en ? ": " : "：") + details.join(en ? "; " : "；")).join(en ? "; " : "；");
+}
 
 function say(text: string): string {
   return currentLocale() === "en-US" ? ENGLISH[text] ?? text : text;

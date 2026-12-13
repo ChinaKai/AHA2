@@ -3640,7 +3640,6 @@ const legacyEnglish: Record<string, string> = {
   "有未保存的联调人修改": "Unsaved contact changes",
   "这个渠道当前不可用（实例已停用或群已归档），联调人和成员暂时无法读取。可以在上方解绑它，其他渠道不受影响。": "This channel is unavailable (instance disabled or group archived), so its contacts and members cannot be read. You can unbind it above; other channels are not affected.",
   "放弃修改": "Discard changes",
-  "任务已创建，但渠道未转移": "Task created, but its channels were not moved",
   "创建结果还不确定，任务可能已经建好": "The create's result is not known; the Task may already exist",
   "可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看": "Choose Create Task again to retry; the same operation never creates twice. Or check the task list first",
   "打开原任务": "Open the original Task",

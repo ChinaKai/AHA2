@@ -8634,7 +8634,10 @@ function bindCommon(): void {
     // Whether it started and whether its channels moved are separate facts:
     // keep a start failure said just above next to the handoff warning.
     if (result.clone_warnings?.length) {
-      const warning = `${tr("任务已创建，但渠道未转移")}：${result.clone_warnings.join("；")}`;
+      // The handoff module names each part that was not copied; it sent the
+      // handoff, so it is loaded (without it, the warnings as sent).
+      const module = await taskChannelHandoffPage.load();
+      const warning = module ? module.cloneWarningsText(result.clone_warnings) : result.clone_warnings.join("；");
       setMessage("error", result.start_error && state.error ? `${state.error}；${warning}` : warning);
     }
   }, "创建中", false, {perOpening: true});

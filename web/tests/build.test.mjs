@@ -3005,7 +3005,8 @@ test("task creation supports manual draft and explicit start", async () => {
   assert.match(main, /taskChannelHandoffPayload\(handoff, String\(payload\.start_mode/);
   // It keeps a start failure said just before it: started and handed off
   // are separate facts.
-  assert.match(main, /result\.clone_warnings\?\.length\) \{[\s\S]{0,160}setMessage\("error", result\.start_error && state\.error \? `\$\{state\.error\}；\$\{warning\}` : warning\)/);
+  // The handoff module names the part that was not copied (channels, hardware).
+  assert.match(main, /result\.clone_warnings\?\.length\) \{[\s\S]{0,400}module\.cloneWarningsText\(result\.clone_warnings\)[\s\S]{0,160}setMessage\("error", result\.start_error && state\.error \? `\$\{state\.error\}；\$\{warning\}` : warning\)/);
   assert.match(api, /\/tasks\/\$\{encodeURIComponent\(id\)\}\/start/);
 });
 
