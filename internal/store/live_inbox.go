@@ -69,18 +69,28 @@ type liveInboxEligibility struct {
 	sourceLoaded bool
 }
 
-// liveChannelSource is the group conversation and topic of channel input and
-// "" otherwise. A Turn takes group input from one source only: the first group
-// item it received fixes it, and Web, private-chat and other input keep
-// joining any Turn as before. It matches the scheduler's batch split, so a
-// live group message never joins a Turn the scheduler would not have batched
-// it with.
+// liveChannelSource is the group conversation and topic of input from a
+// hosted (managed) group and "" otherwise. A hosted group's Turn mirrors its
+// answer into one topic, so it takes group input from one source only: the
+// first group item it received fixes it. Input that reached a normal Task
+// through its bindings (task_route: private chat or any bound group and topic),
+// Web and other input join any Turn: every routed message keeps its own receipt
+// and reply target, so several groups, topics and the Owner can share one
+// Turn. It matches the scheduler's batch split for hosted groups, so a live
+// group message never joins a Turn the scheduler would not have batched it with.
 func liveChannelSource(payload map[string]any) string {
 	channelContext, _ := payload["channel_context"].(map[string]any)
-	if len(channelContext) == 0 || stringValue(channelContext["endpoint"]) != domain.ChannelEndpointGroupDigitalHuman {
+	if len(channelContext) == 0 || stringValue(channelContext["endpoint"]) != domain.ChannelEndpointGroupDigitalHuman ||
+		liveChannelRouted(channelContext) {
 		return ""
 	}
 	return "channel\x00" + stringValue(channelContext["conversation_id"]) + "\x00" + stringValue(channelContext["thread_id"])
+}
+
+// liveChannelRouted reports channel input delivered through a Task binding.
+func liveChannelRouted(channelContext map[string]any) bool {
+	route, _ := channelContext["route"].(map[string]any)
+	return stringValue(route["mode"]) == "task_route"
 }
 
 var liveChannelSourceQuery = `
@@ -146,10 +156,11 @@ func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sq
 	}
 	switch item.SourceKind {
 	case "owner_message":
-		// Groups without topic batching and permission continuations submit
-		// owner_message with group provenance. A Turn without group input
-		// takes the first one; after that only the same group and topic join.
-		// Web and private-chat input keep steering any Turn as before.
+		// Hosted groups without topic batching submit owner_message with group
+		// provenance. A Turn without group input takes the first one; after
+		// that only the same group and topic join. Web, private-chat and
+		// routed group input (permission continuations, bound groups without
+		// topic batching) keep steering any Turn.
 		source := liveChannelSource(item.Payload)
 		if source == "" {
 			return "", nil
@@ -199,9 +210,6 @@ func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sq
 }
 
 func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem) (string, error) {
-	if err := eligibility.loadAnchor(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
-		return "", err
-	}
 	receiptID := stringValue(item.Payload["channel_receipt_id"])
 	var incoming liveChannelTopic
 	err := tx.QueryRowContext(ctx, `
@@ -214,14 +222,24 @@ func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context,
 	if err != nil {
 		return "", err
 	}
-	if anchor := eligibility.anchor; anchor.conversationID != "" && anchor != incoming {
-		return "channel_topic_mismatch", nil
-	}
-	// Group owner_messages (permission continuations, groups without topic
-	// batching) count as this Turn's source too.
+	// A routed message carries its own receipt, route and topic, so any bound
+	// group and topic may join the Turn. A hosted group stays on the topic the
+	// Turn started with.
+	channelContext, _ := item.Payload["channel_context"].(map[string]any)
+	routed := incoming.routeID != "" && liveChannelRouted(channelContext)
 	source := "channel\x00" + incoming.conversationID + "\x00" + incoming.threadID
-	if reason, err := eligibility.sourceMismatch(ctx, tx, item, source); reason != "" || err != nil {
-		return reason, err
+	if !routed {
+		if err := eligibility.loadAnchor(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
+			return "", err
+		}
+		if anchor := eligibility.anchor; anchor.conversationID != "" && anchor != incoming {
+			return "channel_topic_mismatch", nil
+		}
+		// Hosted-group owner_messages (groups without topic batching) count as
+		// this Turn's source too.
+		if reason, err := eligibility.sourceMismatch(ctx, tx, item, source); reason != "" || err != nil {
+			return reason, err
+		}
 	}
 	decision, _, err := channelTopicDecisionTx(ctx, tx, eligibility.turn.id, incoming.conversationID, incoming.threadID)
 	if err != nil {
@@ -234,7 +252,7 @@ func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context,
 	if errors.Is(err, ErrChannelGroupUnbound) || errors.Is(err, ErrChannelGroupNotAllowed) {
 		return err.Error(), nil
 	}
-	if err == nil {
+	if err == nil && !routed {
 		eligibility.anchor = incoming
 		eligibility.source = source
 	}

@@ -408,17 +408,21 @@ func checkGroupInboxRoute(ctx context.Context, tx *sql.Tx, receiptID, taskID str
 	return checkGroupRouteTx(ctx, tx, route, chatID, mentioned)
 }
 
+// markChannelTopicLiveHuman records every group topic that reached the Turn
+// through the live inbox, so each topic's consecutive bot-turn count sees this
+// Turn. A Turn can take several groups and topics; each topic is counted on its
+// own, and a human message in one topic does not reset another topic's count.
 func markChannelTopicLiveHuman(ctx context.Context, tx *sql.Tx, turnID string) error {
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO channel_topic_turns(turn_id,conversation_id,thread_id,queued_ms,bot_only)
 		SELECT ?, receipt.conversation_id,receipt.thread_id,
-		       CAST(strftime('%s',inbox.delivered_at) AS INTEGER)*1000,
-		       COALESCE(json_extract(inbox.payload_json,'$.channel_context.actor.is_bot'),0)
+		       COALESCE(CAST(strftime('%s',MIN(NULLIF(inbox.delivered_at,''))) AS INTEGER)*1000,0),
+		       MIN(COALESCE(json_extract(inbox.payload_json,'$.channel_context.actor.is_bot'),0))
 		FROM agent_inbox inbox JOIN channel_group_receipts receipt
 		  ON receipt.receipt_id=json_extract(inbox.payload_json,'$.channel_receipt_id')
 		WHERE inbox.delivered_turn_id=? AND inbox.delivered_turn_id<>''
 		  AND inbox.status='delivered_in_turn' AND inbox.source_kind='channel_group_message'
-		ORDER BY inbox.sequence LIMIT 1
+		GROUP BY receipt.conversation_id,receipt.thread_id
 		ON CONFLICT(turn_id,conversation_id,thread_id) DO UPDATE SET queued_ms=excluded.queued_ms,bot_only=excluded.bot_only
 		WHERE channel_topic_turns.queued_ms=0`, turnID, turnID); err != nil {
 		return err
@@ -426,10 +430,13 @@ func markChannelTopicLiveHuman(ctx context.Context, tx *sql.Tx, turnID string) e
 	_, err := tx.ExecContext(ctx, `
 		UPDATE channel_topic_turns SET bot_only=0
 		WHERE turn_id=? AND bot_only=1 AND EXISTS (
-			SELECT 1 FROM agent_inbox
-			WHERE delivered_turn_id=channel_topic_turns.turn_id AND delivered_turn_id<>''
-			  AND status='delivered_in_turn' AND source_kind='channel_group_message'
-			  AND COALESCE(json_extract(payload_json,'$.channel_context.actor.is_bot'),0)=0
+			SELECT 1 FROM agent_inbox inbox JOIN channel_group_receipts receipt
+			  ON receipt.receipt_id=json_extract(inbox.payload_json,'$.channel_receipt_id')
+			WHERE inbox.delivered_turn_id=channel_topic_turns.turn_id AND inbox.delivered_turn_id<>''
+			  AND inbox.status='delivered_in_turn' AND inbox.source_kind='channel_group_message'
+			  AND receipt.conversation_id=channel_topic_turns.conversation_id
+			  AND receipt.thread_id=channel_topic_turns.thread_id
+			  AND COALESCE(json_extract(inbox.payload_json,'$.channel_context.actor.is_bot'),0)=0
 		)`, turnID)
 	return err
 }

@@ -1269,9 +1269,9 @@ func inboxTemplateItems(items []domain.AgentInboxItem) []prompt.InboxTemplateIte
 			if receiptID := strings.TrimSpace(fmt.Sprint(channelContext["inbound_receipt_id"])); receiptID != "" && receiptID != "<nil>" {
 				rendered.ChannelReceiptID = receiptID
 			}
-			if chatName := strings.TrimSpace(fmt.Sprint(channelContext["chat_display_name"])); chatName != "" && chatName != "<nil>" {
-				rendered.ChannelConversation = chatName
-			}
+			// The instance and kind keep the private chat and groups (possibly
+			// with the same name) apart when one Turn takes several of them.
+			rendered.ChannelConversation = inboxChannelConversation(channelContext)
 			if rawMentions, ok := channelContext["mentions"].([]any); ok {
 				var names []string
 				for _, rawMention := range rawMentions {
@@ -1298,6 +1298,30 @@ func inboxTemplateItems(items []domain.AgentInboxItem) []prompt.InboxTemplateIte
 		result = append(result, rendered)
 	}
 	return result
+}
+
+func inboxChannelConversation(channelContext map[string]any) string {
+	text := func(key string) string {
+		value := strings.TrimSpace(fmt.Sprint(channelContext[key]))
+		if value == "<nil>" {
+			return ""
+		}
+		return value
+	}
+	name := text("chat_display_name")
+	if name == "" && text("endpoint") == domain.ChannelEndpointAssistantDM {
+		name = "Owner private chat"
+	}
+	if name == "" {
+		return ""
+	}
+	if instance := text("instance_name"); instance != "" {
+		name = instance + " · " + name
+	}
+	if threadID := text("thread_id"); threadID != "" {
+		name += " · topic " + threadID
+	}
+	return name
 }
 
 func (s *Service) routeAgentOutcome(ctx context.Context, task domain.Task, turn domain.Turn) bool {

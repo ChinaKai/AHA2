@@ -178,3 +178,37 @@ func TestLiveInboxInjectionTextEmptyMessages(t *testing.T) {
 		t.Fatalf("empty injection text = %q", got)
 	}
 }
+
+// One Turn can take the Owner private chat and several groups, two of them
+// with the same name in different instances. Each injected message names its
+// own instance, conversation, topic and receipt.
+func TestLiveInboxInjectionTextNamesEachConversation(t *testing.T) {
+	t.Parallel()
+	message := func(id, receipt string, channelContext map[string]any) domain.LiveInboxMessage {
+		return domain.LiveInboxMessage{
+			ID: id, Content: id, Payload: map[string]any{"channel_receipt_id": receipt, "channel_context": channelContext},
+			Source: domain.LiveInboxSource{Kind: "channel", Authority: "task_channel_participant", DisplayName: "成员", Role: "participant"},
+		}
+	}
+	text := liveInboxInjectionText([]domain.LiveInboxMessage{
+		message("group-a", "channel_inbox_a", map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman, "instance_name": "飞书 A", "chat_display_name": "研发群", "conversation_id": "conv-a", "thread_id": "omt_1"}),
+		message("group-b", "channel_inbox_b", map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman, "instance_name": "飞书 B", "chat_display_name": "研发群", "conversation_id": "conv-b", "thread_id": "omt_1"}),
+		message("private", "channel_inbox_dm", map[string]any{"endpoint": domain.ChannelEndpointAssistantDM, "instance_name": "飞书 A", "conversation_id": "conv-dm"}),
+	}, nil, nil)
+	for _, expected := range []string{
+		"Channel conversation: 飞书 A · group 研发群 (conversation_id=conv-a)\nChannel topic: omt_1",
+		"Channel conversation: 飞书 B · group 研发群 (conversation_id=conv-b)\nChannel topic: omt_1",
+		"Channel reply receipt: channel_inbox_dm (use this with the channel reply API if this message needs a reply)\nChannel conversation: 飞书 A · Owner private chat (conversation_id=conv-dm)\nprivate",
+	} {
+		if !strings.Contains(text, expected) {
+			t.Fatalf("injection text missing %q:\n%s", expected, text)
+		}
+	}
+	items := inboxTemplateItems([]domain.AgentInboxItem{
+		{SourceKind: "owner_message", Payload: map[string]any{"channel_context": map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman, "instance_name": "飞书 B", "chat_display_name": "研发群", "thread_id": "omt_1"}}},
+		{SourceKind: "owner_message", Payload: map[string]any{"channel_context": map[string]any{"endpoint": domain.ChannelEndpointAssistantDM, "instance_name": "飞书 A"}}},
+	})
+	if items[0].ChannelConversation != "飞书 B · 研发群 · topic omt_1" || items[1].ChannelConversation != "飞书 A · Owner private chat" {
+		t.Fatalf("batch conversation labels=%q, %q", items[0].ChannelConversation, items[1].ChannelConversation)
+	}
+}
