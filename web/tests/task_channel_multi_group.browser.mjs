@@ -292,6 +292,40 @@ try {
     await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form") && !document.querySelector("[data-draft-pending]"));
     assert.deepEqual(await checkedMembers(), ["bob", "cara"]);
 
+    // A save still in flight when its draft was discarded must not take a
+    // draft made later: discard, visit another group, come back, edit, and
+    // only then let the old save finish. Each edit below records the draft
+    // exactly once, so with per-group numbering the new draft would get the
+    // same version as the one the old save sent; versions are never reused.
+    const toggle = (id, checked) => page.evaluate(([id, checked]) => {
+      const input = document.querySelector(`#task-channel-contacts-form input[value="${id}"]`);
+      input.checked = checked;
+      input.dispatchEvent(new Event("change", {bubbles: true}));
+    }, [id, checked]);
+    await toggle("cara", false);
+    await page.waitForSelector("[data-draft-pending]");
+    await toggle("cara", true);
+    await page.evaluate(() => { window.__holds.PUT = true; });
+    await page.click('#task-channel-contacts-form button[type="submit"]');
+    await page.waitForFunction(() => window.__held("PUT"));
+    await page.click("#task-channel-discard-draft");
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form") && !document.querySelector("[data-draft-pending]"));
+    await page.click('[data-task-channel-select="a1"]');
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "a1");
+    await page.click('[data-task-channel-select="b1"]');
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "b1");
+    assert.equal(await page.locator("[data-draft-pending]").count(), 0);
+    for (const [id, checked] of [["bob", false], ["cara", false], ["cara", true]]) await toggle(id, checked);
+    await page.waitForSelector("[data-draft-pending]");
+    waitReload = await reloaded();
+    await page.evaluate(() => window.__release("PUT"));
+    await waitReload();
+    await page.waitForSelector("[data-draft-pending]");
+    assert.deepEqual(await checkedMembers(), ["cara"], `${label}: a late save completion dropped a newer draft`);
+    await page.click("#task-channel-discard-draft");
+    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form") && !document.querySelector("[data-draft-pending]"));
+    assert.deepEqual(await checkedMembers(), ["bob", "cara"]);
+
     // A rebind made elsewhere (new route) discards the draft with a notice.
     await page.uncheck('#task-channel-contacts-form input[value="cara"]');
     await page.waitForSelector("[data-draft-pending]");

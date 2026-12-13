@@ -200,6 +200,32 @@ test("an unsaved contact draft is redrawn only for its own Task, group and route
   assert.doesNotMatch(panel.renderTaskChannelPanel(view(withContacts("b1"))), /data-draft-pending|data-draft-discarded/);
 });
 
+test("a late save clears only the exact draft it sent, on its own binding", () => {
+  const b1 = route("b1", "飞书 B", "产品群");
+  const draft = (routeID, id) => panel.storeContactDraft("task-3", "b1", routeID, "飞书 B · 产品群", new Map([[id, ["", id]]]));
+  // The draft a save sent is cleared when that save finishes.
+  const sent = draft("route-b1", "bob");
+  panel.finishContactSave("task-3", "b1", "route-b1", sent.version);
+  assert.equal(panel.contactDraftFor("task-3", b1), undefined);
+
+  // Saved, then dropped (discard, a finished save, a rebind) and drafted
+  // again: the new draft never reuses the version the old save sent.
+  const first = draft("route-b1", "bob");
+  panel.finishContactSave("task-3", "b1", "route-b1", first.version);
+  const again = draft("route-b1", "cara");
+  assert.notEqual(again.version, first.version);
+  panel.finishContactSave("task-3", "b1", "route-b1", first.version);
+  assert.equal(panel.contactDraftFor("task-3", b1)?.contacts.has("cara"), true, "a late save cleared a newer draft");
+
+  // A save sent for an earlier binding leaves a draft for the current one,
+  // even when it names the same version.
+  const current = draft("route-b1-2", "cara");
+  panel.finishContactSave("task-3", "b1", "route-b1", current.version);
+  assert.equal(panel.contactDraftFor("task-3", {...b1, id: "route-b1-2"})?.version, current.version, "a save for another binding cleared the draft");
+  panel.finishContactSave("task-3", "b1", "route-b1-2", current.version);
+  assert.equal(panel.contactDraftFor("task-3", {...b1, id: "route-b1-2"}), undefined);
+});
+
 test("handoff choices tell same-name groups apart by a stable suffix", async () => {
   const handoff = await import(pathToFileURL(resolve(root, "build", "task_channel_handoff.js")));
   const target = (id, instance, name, kind = GROUP) => ({route_id: `route-${id}`, conversation_id: id, instance_name: instance, endpoint_kind: kind, display_name: name});

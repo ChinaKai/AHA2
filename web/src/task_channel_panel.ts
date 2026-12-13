@@ -200,6 +200,10 @@ const contactDrafts = new Map<string, ContactDraft>();
 // after a redraw; keying the contact controls by route and epoch keeps a
 // discarded, saved or rebound group from getting the old edits back.
 const draftEpochs = new Map<string, number>();
+// Draft versions count up across every group and are never reused, so a save
+// that finishes late can only clear the exact draft it sent, not a draft made
+// after that one was discarded, saved or dropped by a rebind.
+let lastDraftVersion = 0;
 let contactDraftTaskID = "";
 let discardedDraftLabels: string[] = [];
 
@@ -250,7 +254,7 @@ function pruneDrafts(taskID: string, routes: TaskChannelRouteView[]): void {
 export function storeContactDraft(taskID: string, conversationID: string, routeID: string, label: string, contacts: Map<string, [string, string]>): ContactDraft {
   useDraftTask(taskID);
   const key = draftKey(taskID, conversationID);
-  const draft = {routeID, label, contacts, version: (contactDrafts.get(key)?.version || 0) + 1};
+  const draft = {routeID, label, contacts, version: ++lastDraftVersion};
   contactDrafts.set(key, draft);
   return draft;
 }
@@ -264,11 +268,17 @@ function captureDraft(taskID: string, conversationID: string, routeID: string, f
   return storeContactDraft(taskID, conversationID, routeID, form.dataset.routeLabel || "", contacts);
 }
 
-function dropDraft(taskID: string, conversationID: string, version?: number): void {
+function dropDraft(taskID: string, conversationID: string): void {
+  forgetDraft(draftKey(taskID, conversationID));
+}
+
+// A finished save clears its draft only when that exact draft, on the binding
+// the save was sent for, is still the current one. Edits made meanwhile, or a
+// draft for a newer binding of the group, stay. Exported for tests.
+export function finishContactSave(taskID: string, conversationID: string, routeID: string, version: number): void {
   const key = draftKey(taskID, conversationID);
   const draft = contactDrafts.get(key);
-  // A save that finished after further edits leaves the newer draft alone.
-  if (version === undefined || draft?.version === version) forgetDraft(key);
+  if (draft && draft.version === version && draft.routeID === routeID) forgetDraft(key);
 }
 
 function draftPendingHTML(): string {
@@ -547,7 +557,7 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
     const button = (event.submitter as HTMLElement | null) || form.querySelector<HTMLElement>('button[type="submit"]');
     void actions.runWithFeedback(button, "保存中", async () => {
       await api.updateTaskChannelContacts(taskID, contacts, conversationID, routeID);
-      dropDraft(taskID, conversationID, saved);
+      finishContactSave(taskID, conversationID, routeID, saved);
       await actions.reload();
       actions.notify("notice", "联调人及身份已保存");
     }, message => {
