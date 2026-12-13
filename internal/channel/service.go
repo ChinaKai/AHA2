@@ -2726,6 +2726,9 @@ func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claim
 	if err != nil || strings.TrimSpace(fmt.Sprint(channelContext["endpoint"])) != endpointRequired {
 		return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, app.ErrAgentCallForbidden
 	}
+	if err := s.channelContextStillBound(ctx, call.Task.ID, channelContext); err != nil {
+		return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, err
+	}
 	instanceID := strings.TrimSpace(fmt.Sprint(channelContext["instance_id"]))
 	identity, err := s.store.ChannelOwnerIdentity(ctx, instanceID)
 	if err != nil && endpointRequired == domain.ChannelEndpointAssistantDM {
@@ -2738,6 +2741,42 @@ func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claim
 		}
 	}
 	return call, channelContext, identity, nil
+}
+
+// channelContextStillBound keeps an operation of a Task-bound conversation
+// with the message it came from: that message's binding must still be the
+// conversation's active binding, to this Task. After an unbind, a rebind or a
+// move to another Task (a private chat taken over by another Task, say), the
+// old message no longer acts for anyone, so no confirmation card is created
+// against the new binding. Hosted conversations keep their own rules.
+func (s *Service) channelContextStillBound(ctx context.Context, taskID string, channelContext map[string]any) error {
+	route, _ := channelContext["route"].(map[string]any)
+	if stringField(route, "mode") != "task_route" {
+		return nil
+	}
+	changed := &store.ChannelRouteError{
+		Code:    store.ChannelRouteErrorRouteChanged,
+		Message: "这条渠道消息所属的绑定已变化（已解绑、换绑或转到其他任务），不能再按它操作，也不会生成确认卡；请在当前绑定的任务里处理",
+		Targets: []store.ChannelRouteTarget{{ConversationID: stringField(channelContext, "conversation_id"), ReceiptID: stringField(channelContext, "inbound_receipt_id")}},
+	}
+	active, err := s.store.ActiveChannelTaskRoute(ctx, stringField(channelContext, "conversation_id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		return changed
+	}
+	if err != nil {
+		return err
+	}
+	if active.TargetTaskID != taskID {
+		return changed
+	}
+	onRoute, err := s.store.ChannelReceiptOnRoute(ctx, taskID, stringField(channelContext, "inbound_receipt_id"), active.ID)
+	if err != nil {
+		return err
+	}
+	if !onRoute {
+		return changed
+	}
+	return nil
 }
 
 func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims, receiptID string) (map[string]any, error) {

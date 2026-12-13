@@ -1,20 +1,12 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/cookiejar"
-	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/ChinaKai/AHA2/internal/agentapi"
-	"github.com/ChinaKai/AHA2/internal/app"
-	"github.com/ChinaKai/AHA2/internal/auth"
-	"github.com/ChinaKai/AHA2/internal/channel"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -33,156 +25,11 @@ import (
 // requests and private-chat actions follow the message they are for; and that
 // the Web answer is not mirrored into any of the conversations.
 func TestOneTurnAnswersPrivateChatAndSeveralGroupsSeparately(t *testing.T) {
-	ctx := context.Background()
-	dataDir := t.TempDir()
-	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-	executor := &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 8), release: make(chan struct{}, 8), done: make(chan struct{})}
-	appService := app.NewService(database, nil, executor)
-	secrets := &fakeSecretStore{values: map[string]string{}}
-	channelService := channel.New(channel.Config{Store: database, App: appService, Secrets: secrets, DataDir: dataDir})
-	capabilities := agentapi.NewCapabilities()
-	server := httptest.NewServer(New(Config{
-		Store: database, Auth: auth.NewService(database, "setup-test", time.Hour),
-		App: appService, Channels: channelService, AgentCapabilities: capabilities, Secrets: secrets,
-	}).Handler())
-	defer server.Close()
-	appService.SetAgentAPI(capabilities, server.URL)
-	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
-	csrf := registerOwner(t, client, server.URL)
-	owner, err := database.OwnerByUsername(ctx, "owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	work := createHardwareAPITask(t, database)
-	if work.Status == domain.TaskDraft {
-		stamp := now.Format(time.RFC3339Nano)
-		if err := database.UpdateTaskStatus(ctx, work.ID, domain.TaskDraft, domain.TaskPreparing, stamp, ""); err != nil {
-			t.Fatal(err)
-		}
-		if err := database.UpdateTaskStatus(ctx, work.ID, domain.TaskPreparing, domain.TaskActive, stamp, ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-	snapshot, err := database.RuntimeSnapshot(ctx, work.RuntimeConfigSnapshotID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	plugin := domain.ChannelPlugin{ID: "multi-source-plugin", ProviderKey: "feishu", DisplayName: "飞书", ManifestVersion: 1, PackageVersion: "1", ProtocolMin: 1, ProtocolMax: 1, InstallState: "installed", Enabled: true, Revision: 1, DiscoveredAt: now, UpdatedAt: now}
-	if err := database.UpsertChannelPlugin(ctx, plugin); err != nil {
-		t.Fatal(err)
-	}
-	hostProject := domain.Project{ID: "multi-source-host-project", Name: "Channel", ProjectType: "channel", DefaultWorkspaceID: "multi-source-host-workspace", KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
-	hostWorkspace := domain.Workspace{ID: hostProject.DefaultWorkspaceID, ProjectID: hostProject.ID, Name: "Channel", Locality: "local", Transport: "native", RootPath: dataDir, Health: "ready", AgentAPIMode: "global", AgentAPIStatus: "unknown", CreatedAt: now, UpdatedAt: now}
-	instance := domain.ChannelInstance{ID: "multi-source-instance", PluginID: plugin.ID, OwnerID: owner.ID, RuntimeDeviceID: "local", Name: "团队飞书", Status: "ready", Revision: 1, HostProjectID: hostProject.ID, HostWorkspaceID: hostWorkspace.ID,
-		Config: map[string]any{"operation_scope_mode": "all", "runtime_bot_open_id": "multi-source-bot", "channel_permission_ids": []string{domain.FeishuFullGroupPermission}}, CreatedAt: now, UpdatedAt: now}
-	groupEndpoint := domain.ChannelEndpoint{ID: "multi-source-group-endpoint", InstanceID: instance.ID, Kind: domain.ChannelEndpointGroupDigitalHuman, Enabled: true, Config: map[string]any{}, CreatedAt: now, UpdatedAt: now}
-	privateEndpoint := domain.ChannelEndpoint{ID: "multi-source-private-endpoint", InstanceID: instance.ID, Kind: domain.ChannelEndpointAssistantDM, Enabled: true, Config: map[string]any{}, CreatedAt: now, UpdatedAt: now}
-	if err := database.CreateChannelInstanceWithHost(ctx, hostProject, hostWorkspace, instance, []domain.ChannelEndpoint{groupEndpoint, privateEndpoint}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.BindChannelOwnerIdentity(ctx, domain.ChannelIdentityLink{ID: "multi-source-owner", InstanceID: instance.ID, OwnerID: owner.ID, ExternalUserID: "owner-open", Role: "owner", DisplayName: "Owner", Status: "active", LinkedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	makeGroup := func(key string) domain.ChannelConversation {
-		t.Helper()
-		host, err := appService.CreateTask(ctx, app.CreateTaskInput{ProjectID: hostProject.ID, WorkspaceID: hostWorkspace.ID, Title: "飞书群聊 · " + key, Request: "host", Isolation: "inplace", ModelID: snapshot.ModelID, Filesystem: "read-only", Approval: "never", CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled", AllowSystemProject: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		conversation := domain.ChannelConversation{ID: "multi-source-" + key, InstanceID: instance.ID, EndpointID: groupEndpoint.ID, ScopeKeyVersion: 2, ScopeKey: "scope-" + key, ExternalChatID: "oc_" + key, DisplayName: "研发群", HostTaskID: host.ID, Status: "active", CreatedAt: now, UpdatedAt: now}
-		if err := database.CreateChannelConversation(ctx, conversation, domain.ChannelSession{ID: "session-" + key, ConversationID: conversation.ID, Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now}); err != nil {
-			t.Fatal(err)
-		}
-		if err := database.EnsureConversationHostSubscription(ctx, instance.ID, conversation.ID, host.ID, now); err != nil {
-			t.Fatal(err)
-		}
-		return conversation
-	}
-	groupA, groupB := makeGroup("a"), makeGroup("b")
-	participant, err := database.UpsertChannelParticipant(ctx, domain.ChannelIdentityLink{ID: "multi-source-member", InstanceID: instance.ID, ExternalUserID: "member-open", Role: "participant", DisplayName: "李四", Status: "active", LinkedAt: now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, conversation := range []domain.ChannelConversation{groupA, groupB} {
-		if err := database.UpsertChannelConversationMember(ctx, conversation.ID, participant.ID, false, now); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	runCtx, stop := context.WithCancel(ctx)
-	channelService.Start(runCtx)
-	defer func() {
-		stop()
-		close(executor.release)
-		shutdownCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		if err := appService.Shutdown(shutdownCtx); err != nil {
-			t.Errorf("waiting for Turns to stop: %v", err)
-		}
-	}()
-	inbound := func(envelope domain.ChannelInboundEnvelope) domain.ChannelInboxReceipt {
-		t.Helper()
-		envelope.SchemaVersion, envelope.InstanceID, envelope.EventType, envelope.OccurredAt = 1, instance.ID, "message", time.Now().UTC()
-		receipt, duplicate, err := channelService.ReceiveInbound(ctx, channel.RuntimeClaims{InstanceID: instance.ID, Scopes: map[string]bool{"channel.inbound.write": true}}, envelope)
-		if err != nil || duplicate {
-			t.Fatalf("inbound %s: receipt=%#v duplicate=%v err=%v", envelope.ExternalEventID, receipt, duplicate, err)
-		}
-		return receipt
-	}
-	group := func(conversation domain.ChannelConversation, id, thread, content string) domain.ChannelInboxReceipt {
-		return inbound(domain.ChannelInboundEnvelope{ExternalEventID: "event-" + id, ChatType: "group", ExternalChatID: conversation.ExternalChatID,
-			ExternalSenderID: "member-open", ExternalMessageID: "message-" + id, Content: content, ChatDisplayName: conversation.DisplayName, SenderDisplayName: "李四", SenderType: "user",
-			ThreadID: thread, RootID: "root-" + thread, MentionedBot: true})
-	}
-	private := func(id, content string) domain.ChannelInboxReceipt {
-		return inbound(domain.ChannelInboundEnvelope{ExternalEventID: "event-" + id, ChatType: "p2p", ExternalChatID: "chat-owner",
-			ExternalSenderID: "owner-open", ExternalMessageID: "message-" + id, Content: content})
-	}
-	nextTurn := func(taskID string) domain.Turn {
-		t.Helper()
-		select {
-		case request := <-executor.started:
-			if taskID != "" && request.Task.ID != taskID {
-				t.Fatalf("Turn started for %s, want %s", request.Task.ID, taskID)
-			}
-			return request.Turn
-		case <-time.After(15 * time.Second):
-			t.Fatalf("no Turn started for %s", taskID)
-			return domain.Turn{}
-		}
-	}
-
-	// The Owner private chat exists once the Owner has written to it; its own
-	// assistant Task answers that first message.
-	first := private("dm-first", "你好")
-	_ = first
-	hostTurn := nextTurn("")
-	executor.release <- struct{}{}
-	_ = hostTurn
-	var privateChat domain.ChannelDestination
-	deadline := time.Now().Add(5 * time.Second)
-	for privateChat.ConversationID == "" && time.Now().Before(deadline) {
-		destinations, err := database.ChannelDestinations(ctx, owner.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, destination := range destinations {
-			if destination.EndpointKind == domain.ChannelEndpointAssistantDM {
-				privateChat = destination
-			}
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if privateChat.ConversationID == "" {
-		t.Fatal("the private chat was not registered")
-	}
+	h := newMultiSourceHarness(t)
+	ctx, database, executor, server, client, csrf := h.ctx, h.database, h.executor, h.server, h.client, h.csrf
+	capabilities, work, instance, now := h.capabilities, h.work, h.instance, time.Now().UTC()
+	groupA, groupB, participant, privateChat := h.groupA, h.groupB, h.participant, h.privateChat
+	group, private, nextTurn := h.group, h.private, h.nextTurn
 
 	// Owner Web binds group A, the private chat and group B to the Task.
 	bind := func(conversationID string, shared bool) *http.Response {
