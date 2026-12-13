@@ -193,7 +193,8 @@ func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sou
 }
 
 // ActivateOwnerChannelTaskRoute connects a conversation to a Task without the
-// Owner confirmations (continuations and internal callers). It keeps the
+// Owner confirmations. Its only caller resumes a finished Task, so it counts
+// as a continuation. It keeps the
 // Task's other group routes and refuses to mix a private chat with groups.
 func (s *Store) ActivateOwnerChannelTaskRoute(ctx context.Context, instanceID, conversationID, taskID string, at time.Time) (domain.ChannelTaskRoute, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -201,7 +202,7 @@ func (s *Store) ActivateOwnerChannelTaskRoute(ctx context.Context, instanceID, c
 		return domain.ChannelTaskRoute{}, err
 	}
 	defer tx.Rollback()
-	activation, err := activateChannelTaskRouteTx(ctx, tx, instanceID, conversationID, taskID, channelRouteActivation{}, at)
+	activation, err := activateChannelTaskRouteTx(ctx, tx, instanceID, conversationID, taskID, channelRouteActivation{continuation: true}, at)
 	if err != nil {
 		return domain.ChannelTaskRoute{}, err
 	}
@@ -268,7 +269,7 @@ func (s *Store) ContinueChannelGroupTaskRoute(ctx context.Context, previous doma
 	if status != domain.TaskCompleted && status != domain.TaskCancelled {
 		return ErrChannelRevision
 	}
-	activation, err := activateChannelTaskRouteTx(ctx, tx, current.InstanceID, current.ConversationID, taskID, channelRouteActivation{}, at)
+	activation, err := activateChannelTaskRouteTx(ctx, tx, current.InstanceID, current.ConversationID, taskID, channelRouteActivation{continuation: true}, at)
 	if err != nil {
 		return err
 	}

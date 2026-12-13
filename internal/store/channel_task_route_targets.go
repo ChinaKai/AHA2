@@ -379,6 +379,9 @@ type channelRouteActivation struct {
 	confirmedReleases       *[]string
 	requireSharedContextAck bool
 	sharedContextAck        bool
+	// continuation marks the natural resume of a finished Task's binding; it
+	// keeps that binding's terminal delivery exemption.
+	continuation bool
 }
 
 type channelRouteActivationResult struct {

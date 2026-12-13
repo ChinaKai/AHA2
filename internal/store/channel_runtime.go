@@ -239,13 +239,14 @@ func (s *Store) EnqueueChannelDelivery(ctx context.Context, item domain.ChannelD
 // staleRouteSubscriptions selects Task route subscriptions whose binding was
 // unbound, taken over or replaced. Their unsent messages belong to a binding
 // that no longer exists and must not reach the group under the new one. A
-// route released because its Task finished is not stale: the Task's last
-// replies still go out.
+// route released because its Task finished is not stale, so the Task's last
+// replies still go out, until an explicit new binding of the group revokes
+// that subscription (a continuation of the finished Task does not).
 const staleRouteSubscriptions = `
 	SELECT sub.id FROM channel_subscriptions sub
 	JOIN channel_task_routes route ON route.id=sub.route_id
 	WHERE sub.kind='task_route' AND route.state<>'active'
-	  AND NOT (route.state='exited' AND route.exit_reason='` + channelTerminalRouteExitReason + `')`
+	  AND (sub.state='revoked' OR NOT (route.state='exited' AND route.exit_reason='` + channelTerminalRouteExitReason + `'))`
 
 func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, limit int, now time.Time, leaseDuration time.Duration) ([]domain.ChannelDelivery, error) {
 	if limit < 1 || limit > 100 {

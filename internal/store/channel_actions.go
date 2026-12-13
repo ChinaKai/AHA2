@@ -299,6 +299,19 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 	if kind == domain.ChannelEndpointGroupDigitalHuman && len(groups) > 0 && opts.requireSharedContextAck && !opts.sharedContextAck {
 		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorSharedContext, Message: ChannelSharedContextNotice, Targets: targetsOf(groups)}
 	}
+	// A route released because its Task finished keeps sending that Task's
+	// last replies, but only until someone explicitly binds the group again.
+	// A continuation of the finished Task keeps the exemption; any other new
+	// binding withdraws it, so those replies never reach the group under it.
+	if !opts.continuation {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE channel_subscriptions SET state='revoked',updated_at=?
+			WHERE kind='task_route' AND state='closed' AND route_id IN (
+				SELECT id FROM channel_task_routes WHERE conversation_id=? AND state='exited' AND exit_reason=?
+			)`, timeString(at), conversationID, channelTerminalRouteExitReason); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+	}
 	// The conversation's previous Task loses only this conversation.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channel_subscriptions SET state='closed',updated_at=?
