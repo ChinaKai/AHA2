@@ -300,6 +300,20 @@ func (s *Service) TaskChannelRoutes(ctx context.Context, ownerID, taskID string)
 	if err != nil {
 		return nil, nil, err
 	}
+	// Routes on another Owner's instances are never listed, even when their
+	// destination is no longer selectable (disabled instance, archived group).
+	owners := map[string]bool{}
+	for _, route := range routes {
+		owned, seen := owners[route.InstanceID]
+		if !seen {
+			instance, instanceErr := s.store.ChannelInstance(ctx, route.InstanceID)
+			owned = instanceErr == nil && instance.OwnerID == ownerID
+			owners[route.InstanceID] = owned
+		}
+		if !owned {
+			return nil, nil, fmt.Errorf("task channel route belongs to another owner")
+		}
+	}
 	return destinations, routes, nil
 }
 

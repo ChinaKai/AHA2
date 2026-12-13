@@ -1649,6 +1649,8 @@ dialog > .dialog-head { margin: 0; padding: 18px 18px 0; }
 .task-channel-draft-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 12px 0; padding: 7px 10px; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface-muted); color: var(--color-text); font-size: var(--font-size-12); line-height: 1.5; overflow-wrap: anywhere; }
 .task-channel-draft-note.warning { display: block; border-color: var(--color-warning-bright); background: var(--color-warning-soft); color: var(--color-warning-ink); }
 .task-channel-draft-note button { min-height: 26px; margin-left: auto; padding: 0 8px; font-size: 11px; }
+.task-channel-unavailable { display: grid; gap: 4px; margin: 8px 12px; padding: 10px 12px; border: 1px solid var(--color-warning-bright); border-radius: 6px; background: var(--color-warning-soft); color: var(--color-warning-ink); overflow-wrap: anywhere; }
+.task-channel-unavailable p { margin: 0; font-size: var(--font-size-12); line-height: 1.5; }
 .task-handoff { display: grid; gap: 6px; }
 .task-handoff[hidden], .task-handoff [hidden] { display: none !important; }
 .task-handoff-targets { display: grid; gap: 4px; padding: 6px 8px; border: 1px solid var(--color-border); border-radius: 6px; }

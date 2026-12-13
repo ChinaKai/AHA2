@@ -64,6 +64,21 @@ test("a selection that is no longer bound falls back to the first route", () => 
   assert.equal(panel.selectedRoute({...result, routes: []}), undefined);
 });
 
+test("an unavailable group is listed and unbindable but shows no contacts form", () => {
+  const result = fixture("a1");
+  result.routes[0] = {...result.routes[0], status: "unavailable"};
+  result.details_unavailable = "channel unavailable";
+  const html = panel.renderTaskChannelPanel(view(result));
+  assert.match(html, /task-channel-route-item selected unavailable/);
+  assert.match(html, /飞书 A · 群聊 · 不可用/);
+  assert.match(html, /data-task-channel-unbind="route-a1"/);
+  assert.match(html, /data-channel-unavailable/);
+  assert.doesNotMatch(html, /task-channel-contacts-form/);
+  // The usable group still opens with its form.
+  const other = panel.renderTaskChannelPanel(view({...result, selected_conversation_id: "b1", details_unavailable: ""}));
+  assert.match(other, /id="task-channel-contacts-form" data-conversation-id="b1"/);
+});
+
 test("an older server's single route still renders", () => {
   const result = {...fixture(), routes: undefined, route: {id: "route-b1", conversation_id: "b1", instance_id: "inst-飞书 B"}};
   const routes = panel.boundRoutes(result);

@@ -135,6 +135,7 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 		Routes                 []routeView              `json:"routes"`
 		SelectedConversationID string                   `json:"selected_conversation_id"`
 		Contacts               []domain.ChannelContact  `json:"contacts"`
+		DetailsUnavailable     string                   `json:"details_unavailable"`
 		Notice                 string                   `json:"shared_context_notice"`
 	}
 	type bindResult struct {
@@ -399,5 +400,59 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 	}
 	if kept := list(other.ID, ""); len(kept.Routes) != 1 || kept.Routes[0].ConversationID != groupB.ID {
 		t.Fatalf("source routes after handoff=%#v", kept.Routes)
+	}
+
+	// A disabled instance must not hide the panel. The other Task's first
+	// group (B) belongs to the instance that gets disabled; its group on a
+	// second instance stays readable and the disabled one can be unbound.
+	spare := domain.ChannelInstance{
+		ID: "multi-instance-spare", PluginID: plugin.ID, OwnerID: owner.ID, RuntimeDeviceID: "local",
+		Name: "备用飞书", Status: "ready", Revision: 1, HostProjectID: "multi-spare-project", HostWorkspaceID: "multi-spare-workspace",
+		Config: map[string]any{"operation_scope_mode": "all"}, CreatedAt: now, UpdatedAt: now,
+	}
+	spareProject := domain.Project{ID: spare.HostProjectID, Name: "Spare", ProjectType: "channel", DefaultWorkspaceID: spare.HostWorkspaceID, KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
+	spareWorkspace := domain.Workspace{ID: spare.HostWorkspaceID, ProjectID: spareProject.ID, Name: "Spare", Locality: "local", Transport: "native", RootPath: dataDir, Health: "ready", AgentAPIMode: "global", AgentAPIStatus: "unknown", CreatedAt: now, UpdatedAt: now}
+	spareEndpoint := domain.ChannelEndpoint{ID: "multi-endpoint-spare", InstanceID: spare.ID, Kind: domain.ChannelEndpointGroupDigitalHuman, Enabled: true, Config: map[string]any{}, CreatedAt: now, UpdatedAt: now}
+	if err := database.CreateChannelInstanceWithHost(ctx, spareProject, spareWorkspace, spare, []domain.ChannelEndpoint{spareEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	groupC := domain.ChannelConversation{
+		ID: "multi-conversation-c", InstanceID: spare.ID, EndpointID: spareEndpoint.ID, ScopeKeyVersion: 2, ScopeKey: "scope-c",
+		ExternalChatID: "provider-chat-c", DisplayName: "测试群", Status: "active", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.CreateChannelConversation(ctx, groupC, domain.ChannelSession{ID: "multi-session-c", ConversationID: groupC.ID, Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	var third bindResult
+	bind(other.ID, map[string]any{"conversation_id": groupC.ID, "takeover_from_task_id": "", "shared_context_acknowledged": true}, http.StatusCreated, &third)
+	_, _ = channelService.ClaimCommands(ctx, channel.RuntimeClaims{InstanceID: spare.ID, Scopes: map[string]bool{"channel.command.claim": true}}, 10)
+	routeB := list(other.ID, groupB.ID).Routes[0]
+	current, err := database.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := channelService.SetInstanceEnabled(ctx, owner.ID, instance.ID, false, current.Revision); err != nil {
+		t.Fatal(err)
+	}
+	panel := list(other.ID, "")
+	if len(panel.Routes) != 2 || panel.Routes[0].ConversationID != groupB.ID || panel.Routes[0].Status != "unavailable" ||
+		panel.Routes[1].Status == "unavailable" || panel.SelectedConversationID != groupC.ID || panel.DetailsUnavailable != "" {
+		t.Fatalf("panel with a disabled first instance=%#v", panel)
+	}
+	// Asking for the disabled group shows it without details instead of failing.
+	if picked := list(other.ID, groupB.ID); picked.SelectedConversationID != groupB.ID || picked.DetailsUnavailable == "" || len(picked.Contacts) != 0 {
+		t.Fatalf("disabled group selected=%#v", picked)
+	}
+	response = requestJSON(t, client, http.MethodDelete, routesURL(other.ID)+"/"+routeB.ID, nil, csrf)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("unbind disabled group status=%d body=%s", response.StatusCode, readBody(t, response))
+	}
+	response.Body.Close()
+	if left := list(other.ID, ""); len(left.Routes) != 1 || left.Routes[0].ConversationID != groupC.ID || left.SelectedConversationID != groupC.ID {
+		t.Fatalf("routes after unbinding the disabled group=%#v", left.Routes)
+	}
+	// The handoff Task's only group is on the disabled instance: still listed.
+	if only := list(created.Task.ID, ""); len(only.Routes) != 1 || only.Routes[0].Status != "unavailable" || only.DetailsUnavailable == "" {
+		t.Fatalf("handoff Task with only a disabled group=%#v", only)
 	}
 }

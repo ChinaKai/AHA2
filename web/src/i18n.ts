@@ -3638,6 +3638,7 @@ const legacyEnglish: Record<string, string> = {
   "群成员来自渠道同步；观察其他机器人时，请在同一条群消息里同时 @ 当前渠道机器人和目标机器人。": "Group members come from channel sync; to observe another bot, mention the current channel bot and the target bot in the same group message.",
   "联调人及身份已保存": "Contact identities saved",
   "有未保存的联调人修改": "Unsaved contact changes",
+  "这个渠道当前不可用（实例已停用或群已归档），联调人和成员暂时无法读取。可以在上方解绑它，其他渠道不受影响。": "This channel is unavailable (instance disabled or group archived), so its contacts and members cannot be read. You can unbind it above; other channels are not affected.",
   "放弃修改": "Discard changes",
   "接续渠道": "Continue channels from",
   "不接续": "Don't continue",

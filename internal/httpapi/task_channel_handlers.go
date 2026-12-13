@@ -88,16 +88,22 @@ func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Req
 		views = append(views, view)
 	}
 	// Details (contacts, members, topics) belong to one selected group. The
-	// client names it; otherwise the first route in binding order is shown.
+	// client names it; otherwise the first usable route in binding order is
+	// shown, so a disabled instance or archived group never hides the rest.
 	selected := strings.TrimSpace(request.URL.Query().Get("conversation_id"))
-	var selectedRoute domain.ChannelTaskRoute
-	for _, route := range routes {
+	selectedIndex := -1
+	for index, route := range routes {
 		if route.ConversationID == selected {
-			selectedRoute = route
+			selectedIndex = index
 		}
 	}
-	if selectedRoute.ID == "" && len(routes) > 0 {
-		selectedRoute = routes[0]
+	for index := range views {
+		if selectedIndex < 0 && views[index].Status != "unavailable" {
+			selectedIndex = index
+		}
+	}
+	if selectedIndex < 0 && len(routes) > 0 {
+		selectedIndex = 0
 	}
 	var activeRoute any
 	if len(routes) == 1 {
@@ -108,29 +114,41 @@ func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Req
 	contacts := []domain.ChannelContact{}
 	members := []domain.ChannelGroupMember{}
 	topics := []domain.TaskChannelTopic{}
-	if selectedRoute.ID != "" {
-		contacts, err = s.channels.OwnerTaskChannelContacts(request.Context(), session.OwnerID, taskID, selectedRoute.ConversationID)
-		if err != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_contacts_unavailable", "message": err.Error()})
-			return
-		}
-		members, err = s.channels.OwnerTaskChannelMembers(request.Context(), session.OwnerID, taskID, selectedRoute.ConversationID)
-		if err != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_members_unavailable", "message": err.Error()})
-			return
-		}
-		topics, err = s.channels.OwnerTaskChannelTopics(request.Context(), session.OwnerID, selectedRoute)
-		if err != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_topics_unavailable", "message": err.Error()})
-			return
+	selectedConversationID, detailsUnavailable := "", ""
+	if selectedIndex >= 0 {
+		selectedRoute := routes[selectedIndex]
+		selectedConversationID = selectedRoute.ConversationID
+		if views[selectedIndex].Status == "unavailable" {
+			detailsUnavailable = "channel unavailable"
+		} else if detailsUnavailable = s.taskChannelDetails(request, session.OwnerID, taskID, selectedRoute, &contacts, &members, &topics); detailsUnavailable != "" {
+			contacts, members, topics = []domain.ChannelContact{}, []domain.ChannelGroupMember{}, []domain.TaskChannelTopic{}
 		}
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok": true, "destinations": destinations, "route": activeRoute, "routes": views,
-		"selected_conversation_id": selectedRoute.ConversationID,
-		"contacts":                 contacts, "members": members, "topics": topics,
+		"selected_conversation_id": selectedConversationID,
+		// details_unavailable is set when the selected group's contacts,
+		// members or topics cannot be read; the list itself stays usable.
+		"details_unavailable": detailsUnavailable,
+		"contacts":            contacts, "members": members, "topics": topics,
 		"shared_context_notice": store.ChannelSharedContextNotice,
 	})
+}
+
+// taskChannelDetails reads one group's contacts, members and topics. It
+// returns the first error message instead of failing the whole panel.
+func (s *Server) taskChannelDetails(request *http.Request, ownerID, taskID string, route domain.ChannelTaskRoute, contacts *[]domain.ChannelContact, members *[]domain.ChannelGroupMember, topics *[]domain.TaskChannelTopic) string {
+	var err error
+	if *contacts, err = s.channels.OwnerTaskChannelContacts(request.Context(), ownerID, taskID, route.ConversationID); err != nil {
+		return err.Error()
+	}
+	if *members, err = s.channels.OwnerTaskChannelMembers(request.Context(), ownerID, taskID, route.ConversationID); err != nil {
+		return err.Error()
+	}
+	if *topics, err = s.channels.OwnerTaskChannelTopics(request.Context(), ownerID, route); err != nil {
+		return err.Error()
+	}
+	return ""
 }
 
 func (s *Server) bindTaskChannelRoute(writer http.ResponseWriter, request *http.Request) {

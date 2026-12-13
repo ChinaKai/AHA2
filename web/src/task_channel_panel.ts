@@ -15,6 +15,9 @@ export interface TaskChannelPanelData {
   route?: ChannelTaskRoute | null;
   routes?: TaskChannelRouteView[];
   selected_conversation_id?: string;
+  // Set when the selected group's contacts, members or topics cannot be read
+  // (instance disabled, group archived); the route list stays usable.
+  details_unavailable?: string;
   shared_context_notice?: string;
   contacts: ChannelContact[];
   members: ChannelGroupMember[];
@@ -309,6 +312,9 @@ export function renderTaskChannelPanel(view: TaskChannelPanelView): string {
   let detail = "";
   if (!route) {
     detail = topicsHTML([], "连接飞书群聊后可查看参与的话题。");
+  } else if (route.status === "unavailable" || result.details_unavailable) {
+    // No contacts form: a save would target a group that cannot be read.
+    detail = `<section class="task-channel-unavailable" role="status" data-channel-unavailable><strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}</strong><small data-i18n-ignore>${escapeHTML(route.instance_name)}</small><p>${escapeHTML(tr("这个渠道当前不可用（实例已停用或群已归档），联调人和成员暂时无法读取。可以在上方解绑它，其他渠道不受影响。"))}</p></section>`;
   } else if (route.endpoint_kind === GROUP) {
     detail = groupDetailHTML(view, route);
   } else {
