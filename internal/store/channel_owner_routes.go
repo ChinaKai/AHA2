@@ -180,7 +180,7 @@ func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sou
 	changed := func(conversationID string) error {
 		return &ChannelRouteError{
 			Code:    ChannelRouteErrorRouteChanged,
-			Message: "交接期间群绑定已变化，没有转移任何群，请重新选择",
+			Message: "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择",
 			Targets: []ChannelRouteTarget{{ConversationID: conversationID}},
 		}
 	}

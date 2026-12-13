@@ -161,7 +161,7 @@ func TestCreateWhosePickedGroupChangesBeforeTheHandoffMovesNoGroup(t *testing.T)
 	if after := countTasks(); after != 1 {
 		t.Fatalf("the create made %d Tasks", after)
 	}
-	want := "渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：团队飞书 · 研发群 (conversation_id=changed-a)"
+	want := "渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道：团队飞书 · 研发群 (conversation_id=changed-a)"
 	if len(created.CloneWarnings) != 1 || created.CloneWarnings[0] != want {
 		t.Fatalf("clone warnings=%q, want only %q", created.CloneWarnings, want)
 	}

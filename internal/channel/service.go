@@ -541,7 +541,7 @@ func (s *Service) handoffSelection(ctx context.Context, ownerID, sourceTaskID st
 		}
 		if want, ok := picked[conversationID]; ok && want != sourceRoute.ID {
 			return nil, &store.ChannelRouteError{
-				Code: store.ChannelRouteErrorRouteChanged, Message: "来源任务的渠道绑定已变化，没有转移任何群，请重新选择",
+				Code: store.ChannelRouteErrorRouteChanged, Message: "来源任务的渠道绑定已变化，没有转移任何渠道，请重新选择",
 				Targets: []store.ChannelRouteTarget{{
 					RouteID: sourceRoute.ID, ConversationID: sourceRoute.ConversationID, InstanceID: sourceRoute.InstanceID,
 					InstanceName: destination.InstanceName, EndpointKind: destination.EndpointKind, DisplayName: destination.DisplayName,
@@ -642,7 +642,7 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 // says what happened and does not ask to pick again: another create would
 // make another Task. Before the create, the selection check still asks to
 // choose again.
-const handoffChangedAfterCreate = "交接期间群绑定已变化，没有转移任何群"
+const handoffChangedAfterCreate = "交接期间渠道绑定已变化，没有转移任何渠道"
 
 // handoffPicksChanged is the refusal for a pinned handoff selection that no
 // longer resolves: nothing moved, and the groups named are the picked ones
