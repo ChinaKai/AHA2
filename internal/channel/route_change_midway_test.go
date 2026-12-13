@@ -402,3 +402,53 @@ func TestHandoffSelectionChangedAfterTheCheckMovesNoGroup(t *testing.T) {
 		t.Fatalf("target contacts after the handoff=%q", got)
 	}
 }
+
+// When a pick checked before the create is no longer the source's binding by
+// the time the handoff resolves it, the refusal says the bindings changed
+// and names only the picked groups that changed: not the pre-create prompt
+// to choose, and not the source's other groups. Nothing moves.
+func TestHandoffWhosePickNoLongerResolvesNamesOnlyTheChangedPicks(t *testing.T) {
+	t.Parallel()
+	f := newMidwayFixture(t, "midway-source", "midway-target", "midway-holder")
+	groupA := f.group(t, "midway-a", "研发群")
+	groupB := f.group(t, "midway-b", "测试群")
+	groupC := f.group(t, "midway-c", "产品群")
+	routeA, routeB, routeC := f.bind(t, groupA.ID, "midway-source"), f.bind(t, groupB.ID, "midway-source"), f.bind(t, groupC.ID, "midway-source")
+	for _, step := range []struct {
+		name   string
+		change func() domain.ChannelTaskRoute // returns A's binding after the change
+	}{
+		{"unbound", func() domain.ChannelTaskRoute { f.unbind(t, routeA); return domain.ChannelTaskRoute{} }},
+		{"taken over", func() domain.ChannelTaskRoute { return f.bind(t, groupA.ID, "midway-holder") }},
+	} {
+		picks, err := f.service.ValidateTaskChannelHandoff(f.ctx, f.owner, "midway-source", []string{groupA.ID, groupB.ID}, nil)
+		if err != nil || len(picks) != 2 {
+			t.Fatalf("%s: pre-create check picks=%#v err=%v", step.name, picks, err)
+		}
+		afterA := step.change()
+		moved, err := f.service.HandoffTaskChannelRoute(f.ctx, f.owner, "midway-source", "midway-target",
+			[]string{picks[0].ConversationID, picks[1].ConversationID}, []string{picks[0].RouteID, picks[1].RouteID})
+		refused := requireChannelRouteError(t, err, store.ChannelRouteErrorRouteChanged)
+		if len(moved) != 0 || refused.Message != "交接期间群绑定已变化，没有转移任何群，请重新选择" ||
+			len(refused.Targets) != 1 || refused.Targets[0].ConversationID != groupA.ID || refused.Targets[0].DisplayName != "研发群" ||
+			refused.Targets[0].InstanceName != "团队飞书" {
+			t.Fatalf("%s: moved=%#v refused=%#v", step.name, moved, refused)
+		}
+		if text := err.Error(); strings.Contains(text, groupB.ID) || strings.Contains(text, groupC.ID) || strings.Contains(text, "请从当前绑定的群聊中选择") {
+			t.Fatalf("%s: the refusal offers the source's other groups: %s", step.name, text)
+		}
+		for _, kept := range []domain.ChannelTaskRoute{routeB, routeC} {
+			if route := f.activeRoute(t, kept.ConversationID); route.ID != kept.ID || route.TargetTaskID != "midway-source" {
+				t.Fatalf("%s: %s after the refused handoff=%#v", step.name, kept.ConversationID, route)
+			}
+		}
+		if routes, err := f.database.ActiveChannelTaskRoutesForTask(f.ctx, "midway-target"); err != nil || len(routes) != 0 {
+			t.Fatalf("%s: the new Task holds %#v err=%v", step.name, routes, err)
+		}
+		// Put A back on the source for the next step.
+		if afterA.ID != "" {
+			f.unbind(t, afterA)
+		}
+		routeA = f.bind(t, groupA.ID, "midway-source")
+	}
+}

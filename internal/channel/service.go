@@ -575,6 +575,13 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 		return nil, fmt.Errorf("task is not eligible for a primary channel")
 	}
 	items, err := s.handoffSelection(ctx, ownerID, sourceTaskID, conversationIDs, routeIDs)
+	if _, isRouteErr := store.IsChannelRouteError(err); isRouteErr && len(routeIDs) > 0 && len(routeIDs) == len(conversationIDs) {
+		// The picks were checked and pinned to their routes before the new
+		// Task was created, so a refusal now means a picked group changed
+		// since. Say that and name only those groups, not the source's other
+		// groups as if the choice were still open.
+		return nil, s.handoffPicksChanged(ctx, ownerID, sourceTaskID, conversationIDs, routeIDs)
+	}
 	if err != nil || len(items) == 0 {
 		return nil, err
 	}
@@ -611,6 +618,33 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 		}
 	}
 	return moved, nil
+}
+
+// handoffPicksChanged is the refusal for a pinned handoff selection that no
+// longer resolves: nothing moved, and the groups named are the picked ones
+// whose binding on the source is not the pinned route any more.
+func (s *Service) handoffPicksChanged(ctx context.Context, ownerID, sourceTaskID string, conversationIDs, routeIDs []string) error {
+	changed := []store.ChannelRouteTarget{}
+	seen := map[string]bool{}
+	for index, raw := range conversationIDs {
+		conversationID, routeID := strings.TrimSpace(raw), strings.TrimSpace(routeIDs[index])
+		if conversationID == "" || seen[conversationID] {
+			continue
+		}
+		seen[conversationID] = true
+		if current, err := s.store.ActiveChannelTaskRouteForTaskConversation(ctx, sourceTaskID, conversationID); err == nil && current.ID == routeID {
+			continue
+		}
+		target := store.ChannelRouteTarget{RouteID: routeID, ConversationID: conversationID}
+		if destination, err := s.store.ChannelDestination(ctx, ownerID, conversationID); err == nil {
+			target.InstanceID, target.InstanceName = destination.InstanceID, destination.InstanceName
+			target.EndpointKind, target.DisplayName = destination.EndpointKind, destination.DisplayName
+		}
+		changed = append(changed, target)
+	}
+	return &store.ChannelRouteError{
+		Code: store.ChannelRouteErrorRouteChanged, Message: "交接期间群绑定已变化，没有转移任何群，请重新选择", Targets: changed,
+	}
 }
 
 func (s *Service) UnbindTaskChannelRoute(ctx context.Context, ownerID, taskID, routeID string) error {
