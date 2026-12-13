@@ -8580,7 +8580,10 @@ function bindCommon(): void {
     // empty or stale pick is reported here and nothing is left behind.
     const handoff = document.querySelector<HTMLElement>("#task-channel-handoff");
     const handoffModule = taskChannelHandoffPage.loaded();
-    const channelHandoff = handoff && handoffModule ? await handoffModule.taskChannelHandoffPayload(handoff, String(payload.start_mode || "")) : {};
+    // The setup guide marks its create with an operation id; a retry of that
+    // operation is answered by the server as the same create.
+    const operation = String(payload.onboarding_operation_id || "").trim();
+    const channelHandoff = handoff && handoffModule ? await handoffModule.taskChannelHandoffPayload(handoff, String(payload.start_mode || ""), operation) : {};
     const result = await api.createTask({
       ...taskPayload,
       ...channelHandoff,
@@ -8594,9 +8597,22 @@ function bindCommon(): void {
       stream_idle_timeout_ms: Number(streamIdleTimeoutSeconds || 120) * 1000,
       stream_max_retries: Number(payload.stream_max_retries || 0),
     }).catch(async (error: unknown) => {
+      const outcome = createTaskOutcome(error);
+      const handedOff = Boolean(handoff && handoffModule && "clone_channel" in channelHandoff);
+      if (operation && outcome.kind === "unknown") {
+        // The guide's create may have happened and moved the groups: keep the
+        // picks as sent, so sending the form again repeats this operation.
+        if (handedOff) handoffModule!.holdTaskChannelHandoff(handoff!, operation, channelHandoff);
+        throw new Error(`${tr("创建结果还不确定，任务可能已经建好")}：${errorText(error)}。${tr("可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看")}`);
+      }
+      if (outcome.kind === "made") {
+        // The operation already made its Task; this attempt changed nothing.
+        if (handedOff) handoffModule!.forgetTaskChannelHandoff(handoff!);
+        throw Object.assign(new Error(errorText(error)), {openTaskID: outcome.taskID});
+      }
       // The server refused the handoff before creating anything; show the
       // source's current channels so the owner can pick again.
-      if (handoff && handoffModule && "clone_channel" in channelHandoff) await handoffModule.refreshTaskChannelHandoff(handoff);
+      if (handedOff) await handoffModule!.refreshTaskChannelHandoff(handoff!);
       throw error;
     });
     try {
@@ -9281,6 +9297,24 @@ function bindTaskChannelPanel(): void {
   bindTaskPermissionSection();
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// What a failed create says about the Task. "made": the server names the Task
+// this operation already created (a guide retry with other content, or a
+// create whose later steps failed). "unknown": no answer (network, gateway or
+// server error) or an attempt still in progress, so it may have been created.
+// "refused": the server turned it down and created nothing.
+function createTaskOutcome(error: unknown): {kind: "made"; taskID: string} | {kind: "unknown" | "refused"} {
+  const failure = error as {status?: unknown; code?: unknown; body?: Record<string, unknown>} | null;
+  const status = typeof failure?.status === "number" ? failure.status : 0;
+  const body = failure?.body || {};
+  if (body.kind === "task" && typeof body.object_id === "string" && body.object_id) return {kind: "made", taskID: body.object_id};
+  if (!status || status >= 500 || failure?.code === "onboarding_operation_in_progress") return {kind: "unknown"};
+  return {kind: "refused"};
+}
+
 function bindForm(selector: string, action: (form: FormData) => Promise<void>, pendingLabel = "提交中", refreshAfter = true): void {
   document.querySelector<HTMLFormElement>(selector)?.addEventListener("submit", async event => {
     event.preventDefault();
@@ -9314,6 +9348,20 @@ function bindForm(selector: string, action: (form: FormData) => Promise<void>, p
         feedback.dataset.formError = "true";
         feedback.setAttribute("role", "alert");
         feedback.textContent = message;
+        // A create the server already made elsewhere offers that Task.
+        const openTaskID = (error as {openTaskID?: unknown} | null)?.openTaskID;
+        if (typeof openTaskID === "string" && openTaskID) {
+          const open = document.createElement("button");
+          open.type = "button";
+          open.className = "link-button";
+          open.dataset.openOriginalTask = openTaskID;
+          open.textContent = tr("打开原任务");
+          open.addEventListener("click", () => {
+            dialog?.close();
+            void openTask(openTaskID);
+          });
+          feedback.append(" ", open);
+        }
         form.querySelector(".dialog-actions")?.before(feedback);
       } else {
         render();
