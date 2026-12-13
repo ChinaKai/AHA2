@@ -376,6 +376,17 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusBadRequest, "clone_source_required")
 		return
 	}
+	// A guide create's group and route lists must line up before anything
+	// else: its group choice is part of the operation, and the replay of an
+	// operation that already made its Task starts that Task. A choice the
+	// channel service would refuse or read differently (see
+	// handoffPairsLineUp) is refused here the same way whether the operation
+	// is new, done or cut off. This looks only at the request; whether the
+	// picks still match the source is checked after the operation is taken.
+	if strings.TrimSpace(payload.OnboardingOperationID) != "" && payload.CloneChannel && !handoffPairsLineUp(payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs) {
+		writeChannelRouteError(writer, "clone_channel", &store.ChannelRouteError{Code: store.ChannelRouteErrorTargetInvalid, Message: "所选渠道与绑定不对应，请重新选择要转移的渠道"})
+		return
+	}
 	// checkCloneSource runs after the guide operation is taken: a retry of an
 	// operation that already made its Task is answered from that Task, since
 	// a completed handoff left the source without the groups it moved.
@@ -2024,11 +2035,43 @@ func writeSSE(writer http.ResponseWriter, event any) {
 	_, _ = fmt.Fprintf(writer, "event: update\ndata: %s\n\n", data)
 }
 
+// handoffPairsLineUp reports whether a create's group and route lists pair
+// up one to one. Without a route list (older clients) any group list lines
+// up. With one, every group needs exactly one non-blank route: a list of
+// another length (route IDs with no group, for the default choice, included),
+// a blank group or route in a pair, or one group paired with two routes does
+// not line up. The channel service refuses another length and a blank
+// route, but drops a blank group's route and keeps only a group's last
+// route; handoffSelectionKey reads a blank route as an omitted one and drops
+// route IDs with no group, so it could not tell any of these from a legal
+// request.
+func handoffPairsLineUp(conversationIDs, routeIDs []string) bool {
+	if routeIDs == nil {
+		return true
+	}
+	if len(routeIDs) != len(conversationIDs) {
+		return false
+	}
+	picked := map[string]string{}
+	for index, id := range conversationIDs {
+		id, route := strings.TrimSpace(id), strings.TrimSpace(routeIDs[index])
+		if id == "" || route == "" {
+			return false
+		}
+		if earlier, seen := picked[id]; seen && earlier != route {
+			return false
+		}
+		picked[id] = route
+	}
+	return true
+}
+
 // handoffSelectionKey is the group choice of a create as conversation and
 // route pairs in a stable order: the same pairs in another order are the
 // same choice, while another group or another route for a group is not.
 // It is empty when the create moves no channel or names no group (the
-// source's only route), and marks pairs that do not line up.
+// source's only route), and marks pairs that do not line up (a guide create
+// with such pairs is refused before its key is taken; see handoffPairsLineUp).
 func handoffSelectionKey(cloneChannel bool, conversationIDs, routeIDs []string) []string {
 	if !cloneChannel || len(uniqueTrimmed(conversationIDs)) == 0 {
 		return nil
