@@ -507,7 +507,7 @@ export interface OnboardingView {
   workspace_git?: Record<string, boolean>;
   starter_git?: boolean;
   proxy?: {mode: string; enabled: boolean; address?: string};
-  pet?: {enabled: boolean; model_configured: boolean; model_available: boolean; model_label?: string; reason?: string; activated: boolean; name?: string; task_id?: string};
+  pet?: OnboardingPet;
   workspaces: Workspace[];
   task_id?: string;
   task_workspace_id?: string;
@@ -516,6 +516,13 @@ export interface OnboardingView {
   first_task_id?: string;
   first_task_title?: string;
   first_task_status?: string;
+}
+
+/** The pet part of the setup guide; intro_* describe the first self-introduction. */
+export interface OnboardingPet {
+  enabled: boolean; model_configured: boolean; model_available: boolean; model_label?: string; reason?: string;
+  activated: boolean; name?: string; task_id?: string;
+  intro_status?: "" | "pending" | "done" | "failed"; intro?: string; intro_error?: string; intro_turn_id?: string;
 }
 
 /** Account usability of a configured model, measured by one real call. */

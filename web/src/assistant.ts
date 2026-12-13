@@ -1011,6 +1011,7 @@ export async function showPetSettings(lastSweep = ""): Promise<void> {
       settingsPanel.removeAttribute("hidden");
       settingsPanel.classList.add("assistant-settings-inline");
       try { renderPetSettings(); } catch (error) { console.error("pet settings render failed", error); }
+      void import("./pet_first_wake.js").then(m => m.mountPetFirstWake(settingsPanel, {read: readPetSettings, select: selection => { renderPetModelPicker(selection); updatePetSettingsDraft(); }, done: async () => { await refreshAssistant(); renderPetSettings(); }}));
       const card = settingsPanel.querySelector(".assistant-settings-card");
       card?.removeAttribute("role");
       card?.removeAttribute("aria-modal");

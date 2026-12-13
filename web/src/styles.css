@@ -4288,6 +4288,22 @@ body.task-view-active .workspace > .onboarding-return-bar, body.task-view-active
 @media (max-height: 480px) and (min-width: 761px) {
   body.task-view-active .workspace:has(> .onboarding-return-bar, > .onboarding-tour) > .task-screen { padding: 8px 0 8px 8px; }
 }
+/* The pet settings page's first wake (pet_first_wake.ts). */
+.pet-first-wake[hidden], .pet-first-wake [hidden], .pet-first-identity[hidden] { display: none !important; }
+.pet-first-wake { display: grid; gap: 8px; margin-top: 10px; }
+.pet-first-wake > button { justify-self: start; }
+.pet-first-wake-status { margin: 0; font-size: 13px; color: var(--color-text-muted); }
+.pet-first-wake-status:empty { display: none; }
+.pet-first-wake-status.error { color: var(--color-danger-ink); }
+.pet-first-intro { display: grid; grid-template-columns: 72px minmax(0,1fr); gap: 4px 12px; align-items: start; }
+.pet-first-intro-art { display: grid; place-items: center; width: 72px; height: 72px; overflow: hidden; }
+.pet-first-intro-art > * { max-width: 100%; max-height: 100%; }
+.pet-first-intro-bubble { position: relative; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface-muted); }
+.pet-first-intro-bubble::before { content: ""; position: absolute; top: 18px; left: -7px; width: 12px; height: 12px; border-left: 1px solid var(--color-border); border-bottom: 1px solid var(--color-border); background: inherit; transform: rotate(45deg); }
+.pet-first-intro-bubble p { margin: 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pet-first-intro-bubble.waiting p { color: var(--color-text-muted); }
+.pet-first-intro-bubble.error p { color: var(--color-danger-ink); }
+.pet-first-where { grid-column: 1 / -1; margin: 0; }
 /* onboarding:end */
 
 /* Task workspace viewer */
