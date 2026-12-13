@@ -1079,6 +1079,207 @@ try {
       await one.ctx.close();
     }
   }
+  // 17. Two tabs check the same way back in the same millisecond (Date.now
+  // held at one value in both tabs while both clicks go out together; the
+  // check ids still differ), so which check is newer cannot be told. The
+  // answer that tells more stays, whichever came back first: start_failed
+  // with its reason over preparing (202) and over start_unknown, preparing
+  // over start_unknown; both bars end on the same state and reason. A start
+  // in the same millisecond still ends it, before or after the failure, and
+  // nothing brings it back. With the real clock and one check sent after
+  // the other, the later check's answer stays in either arrival order, also
+  // preparing over an earlier start_failed; and both at once on the real
+  // clock end the two tabs on the same state. Each run logs the requests,
+  // the answers, the times the checks were sent at and both bars.
+  {
+    const label = "two tabs check in the same millisecond";
+    const failedBody = {start_state: "start_failed", start_message: "首轮没有启动：工作区准备失败", start_error: "工作区准备失败"};
+    const bodies = {
+      start_failed: [200, failedBody],
+      preparing: [202, {start_state: "preparing", start_message: "工作区正在准备"}],
+      start_unknown: [200, {start_state: "start_unknown", start_message: "首轮状态未知"}],
+    };
+    const fresh = async () => {
+      reset();
+      wokenPet();
+      projectReady();
+      mock.taskStart = "start_unknown";
+      const ctx = await freshContext();
+      const page = await newTab(ctx);
+      await walkToFirstTask(page, "Same millisecond", label);
+      await page.locator("#task-dialog .dialog-actions .primary").click();
+      await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+      await page.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 4000});
+      const other = await newTab(ctx);
+      await other.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 6000});
+      const arrived = [];
+      const queues = {A: [], B: []};
+      const tabs = {A: page, B: other};
+      for (const name of ["A", "B"]) await tabs[name].route("**/onboarding-start", route => { arrived.push(name); queues[name].push(route); });
+      return {ctx, tabs, arrived, queues, mark: await startMarkOf(page)};
+    };
+    const bar = async tab => await tab.locator("[data-onboarding-start]").count() ? tab.locator("[data-onboarding-start]").innerText() : "";
+    // Clicks the check in a tab with Date.now held at `clock` (or the real
+    // clock, recorded) while the click runs; gives the time it read and the
+    // id the check marked the way back with.
+    const click = (tab, clock) => tab.evaluate(held => {
+      const real = Date.now;
+      const read = [];
+      Date.now = () => { const value = held ?? real.call(Date); read.push(value); return value; };
+      try {
+        document.querySelector('[data-onboarding-bar="start-check"]').click();
+      } finally {
+        Date.now = real;
+      }
+      return {at: read[0], check: JSON.parse(localStorage.getItem("aha2.onboarding.task-start") || "{}").check};
+    }, clock);
+    const answer = async (env, name, kind, log) => {
+      const route = env.queues[name].shift();
+      log.push(`${name}:${kind}`);
+      if (kind === "started") return route.continue();
+      const [status, body] = bodies[kind];
+      return route.fulfill({status, contentType: "application/json", body: JSON.stringify({ok: true, task: mock.tasks[0], started: false, ...body})});
+    };
+    const resetMark = async env => {
+      await env.tabs.A.evaluate(value => {
+        localStorage.removeItem("aha2.onboarding.task-start-failed");
+        localStorage.setItem("aha2.onboarding.task-start", JSON.stringify(value));
+        // The tab that writes hears no storage event of its own.
+        window.dispatchEvent(new StorageEvent("storage", {key: "aha2.onboarding.task-start"}));
+      }, env.mark);
+      for (const tab of Object.values(env.tabs)) {
+        await tab.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 4000});
+        await tab.locator('[data-onboarding-bar="start-check"]:not([disabled])').waitFor({timeout: 4000});
+      }
+    };
+    const report = async (env, run, requests, answers, sent) => {
+      const bars = {A: await bar(env.tabs.A), B: await bar(env.tabs.B)};
+      console.log(`  ${run}: requests ${requests.join(" ")}; answers ${answers.join(" ")}; sent at ${JSON.stringify(sent)}; bars ${JSON.stringify(bars)}`);
+      return bars;
+    };
+    // Both clicks together; `clock` holds both clocks at one value.
+    const both = async (env, run, clock) => {
+      env.arrived.length = 0;
+      const [a, b] = await Promise.all([click(env.tabs.A, clock), click(env.tabs.B, clock)]);
+      await until(() => env.queues.A.length === 1 && env.queues.B.length === 1, `${label}: ${run}: both checks did not go out`);
+      assert.ok(a.check && b.check && a.check !== b.check, `${label}: ${run}: the two checks share an id`);
+      return {requests: [...env.arrived], sent: {A: a.at, B: b.at}};
+    };
+    const expectBars = (bars, state, run) => {
+      const words = {start_failed: /did not start\. 工作区准备失败$/, preparing: /still being prepared/, start_unknown: /not known yet/}[state];
+      for (const [tab, text] of Object.entries(bars)) {
+        assert.match(text, words, `${label}: ${run}: tab ${tab} does not show ${state} and its words: ${text}`);
+        assert.doesNotMatch(text, /did not get through/, `${label}: ${run}: tab ${tab} says the check did not get through`);
+      }
+      assert.equal(bars.A, bars.B, `${label}: ${run}: the two tabs differ`);
+    };
+    const settle = async (env, state) => {
+      for (const tab of Object.values(env.tabs)) await tab.locator(`[data-onboarding-start="${state}"]`).waitFor({timeout: 4000});
+      await delay(400);
+    };
+
+    // Same millisecond: each pair, either arrival order, either tab told first.
+    const env = await fresh();
+    const tied = [["preparing", "start_failed", "start_failed"], ["start_unknown", "start_failed", "start_failed"], ["start_unknown", "preparing", "preparing"]];
+    let clock = 1_900_000_000_000;
+    for (const [weak, strong, wins] of tied) {
+      for (const [order, run] of [["weak first", 0], ["weak first", 1], ["strong first", 0], ["strong first", 1]]) {
+        const [first, second] = run ? ["B", "A"] : ["A", "B"];
+        const kinds = order === "weak first" ? [weak, strong] : [strong, weak];
+        const name = `same ms: ${kinds[0]}, then ${kinds[1]} (${first} first)`;
+        clock += 1000;
+        await resetMark(env);
+        const {requests, sent} = await both(env, name, clock);
+        assert.deepEqual(sent, {A: clock, B: clock}, `${label}: ${name}: the checks were not sent in one millisecond`);
+        const answers = [];
+        await answer(env, first, kinds[0], answers);
+        await settle(env, kinds[0]);
+        await answer(env, second, kinds[1], answers);
+        await delay(500);
+        const bars = await report(env, name, requests, answers, sent);
+        const mark = await startMarkOf(env.tabs.A);
+        assert.equal(mark?.state, wins, `${label}: ${name}: ${wins} was lost`);
+        assert.equal(mark?.seen, clock, `${label}: ${name}: the answer is not from the checks sent at ${clock}`);
+        if (wins === "start_failed") assert.equal(mark?.message, "工作区准备失败", `${label}: ${name}: its reason was lost`);
+        assert.ok(!mark?.failed, `${label}: ${name}: shown as a failed check`);
+        expectBars(bars, wins, name);
+      }
+    }
+    // The real clock, one check sent after the other: the later one's answer
+    // stays, in either arrival order (preparing over an earlier failure too).
+    for (const [early, late] of [["start_failed", "preparing"], ["preparing", "start_failed"]]) {
+      for (const order of ["early answer first", "late answer first"]) {
+        const name = `real clock, A sent ${early} then B ${late}, ${order}`;
+        await resetMark(env);
+        env.arrived.length = 0;
+        const {at: a} = await click(env.tabs.A);
+        await until(() => env.queues.A.length === 1, `${label}: ${name}: A did not go out`);
+        await delay(20);
+        const {at: b} = await click(env.tabs.B);
+        await until(() => env.queues.B.length === 1, `${label}: ${name}: B did not go out`);
+        assert.ok(b > a, `${label}: ${name}: B was not sent later`);
+        const answers = [];
+        const steps = order === "early answer first" ? [["A", early], ["B", late]] : [["B", late], ["A", early]];
+        await answer(env, ...steps[0], answers);
+        await settle(env, steps[0][1]);
+        await answer(env, steps[1][0], steps[1][1], answers);
+        await delay(500);
+        const bars = await report(env, name, [...env.arrived], answers, {A: a, B: b});
+        const mark = await startMarkOf(env.tabs.A);
+        assert.equal(mark?.state, late, `${label}: ${name}: the later check's answer was lost`);
+        assert.equal(mark?.seen, b, `${label}: ${name}: not the later check's answer`);
+        expectBars(bars, late, name);
+      }
+    }
+    // The real clock, both at once: whatever the clocks read, the two tabs end
+    // on one state: the later check's, or with one millisecond the failure.
+    const native = {tied: 0, apart: 0};
+    for (let run = 0; run < 8; run++) {
+      const kinds = run % 2 ? ["start_failed", "preparing"] : ["preparing", "start_failed"];
+      const name = `real clock at once: ${kinds[0]} (A), then ${kinds[1]} (B) #${run}`;
+      await resetMark(env);
+      const {requests, sent} = await both(env, name);
+      const answers = [];
+      await answer(env, "A", kinds[0], answers);
+      await settle(env, kinds[0]);
+      await answer(env, "B", kinds[1], answers);
+      await delay(500);
+      const bars = await report(env, name, requests, answers, sent);
+      const wins = sent.A === sent.B ? "start_failed" : sent.A > sent.B ? kinds[0] : kinds[1];
+      native[sent.A === sent.B ? "tied" : "apart"]++;
+      assert.equal((await startMarkOf(env.tabs.A))?.state, wins, `${label}: ${name}: ${wins} was lost`);
+      expectBars(bars, wins, name);
+    }
+    console.log(`  real clock at once: ${native.tied} in one millisecond, ${native.apart} apart`);
+    assert.deepEqual([...env.tabs.A.errors, ...env.tabs.B.errors], [], label);
+    await env.ctx.close();
+
+    // A start in the same millisecond ends it, before or after the failure,
+    // and is not brought back.
+    for (const [kinds, run] of [[["start_failed", "started"], 0], [["started", "start_failed"], 1]]) {
+      const [first, second] = run ? ["B", "A"] : ["A", "B"];
+      const name = `same ms: ${kinds[0]}, then ${kinds[1]} (${first} first)`;
+      const one = await fresh();
+      clock += 1000;
+      const {requests, sent} = await both(one, name, clock);
+      assert.deepEqual(sent, {A: clock, B: clock});
+      const answers = [];
+      await answer(one, first, kinds[0], answers);
+      if (kinds[0] === "started") {
+        for (const tab of Object.values(one.tabs)) await tab.locator("[data-onboarding-start]").waitFor({state: "detached", timeout: 4000});
+      } else await settle(one, kinds[0]);
+      await answer(one, second, kinds[1], answers);
+      await until(() => mock.taskStarts === 1, `${label}: ${name}: the start did not reach the server`);
+      await delay(500);
+      const bars = await report(one, name, requests, answers, sent);
+      assert.equal(await startMarkOf(one.tabs.A), null, `${label}: ${name}: the way back stayed or came back`);
+      assert.deepEqual(bars, {A: "", B: ""}, `${label}: ${name}: a bar after the start`);
+      assert.equal(mock.taskStarts, 1);
+      assert.equal(mock.tasks.length, 1);
+      assert.deepEqual([...one.tabs.A.errors, ...one.tabs.B.errors], [], label);
+      await one.ctx.close();
+    }
+  }
   {
     const label = "ordinary task, start unknown";
     reset();
@@ -1105,7 +1306,7 @@ try {
     await ctx.close();
   }
 
-  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again; a conflict naming a deleted task keeps no way back and no unknown hold, and the next create makes the task under a new operation; a late 502 from another tab's check never overwrites a newer way back or brings back a cleared one; a changed retry after a 502 is refused as a conflict, keeps its operation without an unknown hold, and the first content finds the one task; checks from two tabs answered in either order keep the newest state and its reason, also when both go out in the same instant)");
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again; a conflict naming a deleted task keeps no way back and no unknown hold, and the next create makes the task under a new operation; a late 502 from another tab's check never overwrites a newer way back or brings back a cleared one; a changed retry after a 502 is refused as a conflict, keeps its operation without an unknown hold, and the first content finds the one task; checks from two tabs answered in either order keep the newest state and its reason, also when both go out in the same instant; in one millisecond the answer that tells more stays in both tabs whichever came first, a start still ends it, and on the real clock the later check wins)");
 } finally {
   await browser.close();
   await server.close();

@@ -608,6 +608,18 @@ interface StartMark { task: string; op: string; state: string; message: string; 
 // the order the tabs' writes reach each other in.
 const START_FAILED_KEY = "aha2.onboarding.task-start-failed";
 const START_STATES = ["preparing", "start_failed", "start_unknown"];
+// What a state tells about the first turn: a failure (with its words) most,
+// then preparing, then not known. Weighs two answers whose checks went out
+// in the same millisecond, where which is newer cannot be told.
+const START_WEIGHT: Record<string, number> = {start_unknown: 0, preparing: 1, start_failed: 2};
+
+// Whether a state answer to a check sent at `at` replaces the one the mark
+// holds: the answer to the check sent later wins; for checks sent in the
+// same millisecond, the answer that tells more, whichever came back first.
+function newerStart(mark: StartMark, state: string, at: number): boolean {
+  const seen = mark.seen || 0;
+  return at > seen || (at === seen && (START_WEIGHT[state] ?? 0) > (START_WEIGHT[mark.state] ?? 0));
+}
 const OPERATION_FIELD = "onboarding_operation_id";
 type SaveOutcome = "ok" | "failed" | "unknown" | "kept";
 // How often a tab waiting for another tab's save checks that tab is there.
@@ -2292,7 +2304,9 @@ export class OnboardingChecklist {
   // one), and then:
   // - started (or another final answer) ends it, whatever came before;
   // - a state from the server counts unless the mark holds an answer to a
-  //   check sent later, so the newest known state and its words stay;
+  //   check sent later, so the newest known state and its words stay; for
+  //   checks sent in the same millisecond the one that tells more stays
+  //   (newerStart), so both tabs end on it whichever answer came first;
   //   writing it drops the check id, so no failure older than it shows;
   // - a failed check only notes its id apart (START_FAILED_KEY), which
   //   shows while the mark still carries that id: never over an answer,
@@ -2322,7 +2336,7 @@ export class OnboardingChecklist {
       });
       const mark = current();
       const final = !START_STATES.includes(answer?.start_state || "");
-      if (mark && (final || at > (mark.seen || 0))) noteStart(answer, start.op, {seen: at});
+      if (mark && (final || newerStart(mark, answer.start_state || "", at))) noteStart(answer, start.op, {seen: at});
       done();
       if (mark && final && !savedStart()) this.navigation.openTask(start.task);
     } catch (error) {
