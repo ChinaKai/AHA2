@@ -45,6 +45,8 @@ const NOT_COPIED: [prefix: string, heading: string, keep?: boolean][] = [
 // a channel one that only starts like a known one) is kept as sent.
 const DETAILS: Record<string, [zh: string, en: string]> = {
   "渠道服务不可用": ["渠道服务不可用", "the channel service is unavailable"],
+  "交接期间群绑定已变化，没有转移任何群": ["交接期间群绑定已变化，没有转移任何群", "the group bindings changed during the handoff; no group was moved"],
+  // An older server said it with the pre-create request to pick again.
   "交接期间群绑定已变化，没有转移任何群，请重新选择": ["交接期间群绑定已变化，没有转移任何群", "the group bindings changed during the handoff; no group was moved"],
   "来源任务的渠道绑定已变化，没有转移任何群，请重新选择": ["来源任务的渠道绑定已变化，没有转移任何群", "the source Task's channel bindings changed; no group was moved"],
   "所选渠道与绑定不对应，请重新选择要转移的渠道": ["所选渠道与绑定不对应，没有转移任何群", "the picked channels did not match their bindings; no group was moved"],
@@ -56,7 +58,7 @@ const DETAILS: Record<string, [zh: string, en: string]> = {
 };
 
 // Route refusals that name their groups after "：" (ChannelRouteError).
-const GROUPS_NAMED = ["交接期间群绑定已变化，没有转移任何群，请重新选择", "来源任务的渠道绑定已变化，没有转移任何群，请重新选择"];
+const GROUPS_NAMED = ["交接期间群绑定已变化，没有转移任何群", "交接期间群绑定已变化，没有转移任何群，请重新选择", "来源任务的渠道绑定已变化，没有转移任何群，请重新选择"];
 
 export function cloneWarningsText(warnings: string[]): string {
   const en = currentLocale() === "en-US";

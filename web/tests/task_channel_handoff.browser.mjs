@@ -152,9 +152,16 @@ async function warningCases(browser, viewport, lang = "") {
     unavailable: en ? "the channel service is unavailable" : "渠道服务不可用",
   };
   const LABEL = "飞书 A · 群聊 · 研发群";
+  const SENT = `${LABEL} (conversation_id=conv-0000a1)`;
   const cases = [
     {name: "hardware only", warnings: ["硬件配置复制失败：disk gone"], has: [say.hardware, "disk gone"], not: [say.channels, say.other]},
-    {name: "channels only", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "请重新选择"], raw: [LABEL]},
+    // The server says a binding change after the create without asking to
+    // pick again, naming the changed groups as sent (label and ID kept).
+    {name: "channels only", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], has: [say.channels, say.changed, SENT], not: [say.hardware, say.other, "重新选择", "again"], raw: [SENT]},
+    {name: "binding change without groups", warnings: ["渠道配置复制失败：交接期间群绑定已变化，没有转移任何群"], has: [say.channels, say.changed], not: [say.other, "重新选择", "again"]},
+    // An older server added the pre-create request to pick again; the page
+    // says it the same way, without that request.
+    {name: "channels only, older server", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "重新选择", "again"], raw: [LABEL]},
     // Only a known channel detail is said again; a hardware detail, an
     // unknown warning, or a channel detail that only starts like a known
     // one stays as sent.
@@ -175,10 +182,16 @@ async function warningCases(browser, viewport, lang = "") {
     // The start failure line is the first-install branch's to word (start_message).
     {name: "start failure and channels", warnings: ["渠道配置复制失败：渠道服务不可用"], start: "模拟启动失败 start-failed", has: ["模拟启动失败 start-failed", say.channels, say.unavailable], not: [say.hardware],
       raw: ["Task 已创建，但首个 Turn 启动失败：模拟启动失败 start-failed"]},
+    {name: "start failure and binding change", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], start: "模拟启动失败 start-failed",
+      has: ["模拟启动失败 start-failed", say.channels, say.changed, SENT], not: [say.hardware, "重新选择", "again"],
+      raw: ["Task 已创建，但首个 Turn 启动失败：模拟启动失败 start-failed", SENT]},
     // Without the handoff module (its chunk failed) the warnings are shown as
     // sent, still saying the Task exists.
     {name: "no handoff module", noModule: true, warnings: ["渠道配置复制失败：渠道服务不可用"], has: [en ? "Task created：" : "任务已创建：", "渠道配置复制失败：渠道服务不可用"], not: [say.channels],
       raw: ["渠道配置复制失败：渠道服务不可用"]},
+    {name: "no handoff module, binding change", noModule: true, warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`],
+      has: [en ? "Task created：" : "任务已创建：", `渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], not: [say.channels, "重新选择", "again"],
+      raw: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`]},
   ];
   for (const item of cases) {
     const label = `${viewport.width}${en ? " en" : ""} ${item.name}`;
