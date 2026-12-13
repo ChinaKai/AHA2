@@ -60,16 +60,16 @@ type PetBindTaskChannelInput struct {
 	// TakeoverFromTaskID confirms moving a group that is bound to another
 	// Task; it must name that Task.
 	TakeoverFromTaskID *string `json:"takeover_from_task_id,omitempty"`
-	// SharedContextAcknowledged confirms store.ChannelSharedContextNotice for
-	// a second or later group.
+	// SharedContextAcknowledged confirms store.ChannelSharedContextNotice when
+	// the Task already has another conversation (group or private chat).
 	SharedContextAcknowledged bool `json:"shared_context_acknowledged,omitempty"`
 }
 
 // PetBindTaskChannel adds one conversation to a Task. Like the Web panel it
-// keeps the Task's other groups, needs an explicit takeover target for a group
-// bound elsewhere and the shared-context acknowledgement for a second group.
-// Unlike the Web panel it never releases routes to switch between the Owner
-// private chat and groups.
+// keeps the Task's other conversations, needs an explicit takeover target for
+// a conversation bound elsewhere and the shared-context acknowledgement when
+// the Task already has another one. Unlike the Web panel it never releases the
+// Task's current private chat to bind another one.
 func (s *Service) PetBindTaskChannel(ctx context.Context, input PetBindTaskChannelInput) (domain.ChannelTaskRoute, error) {
 	task, _, err := s.petManageableTask(ctx, input.TaskID)
 	if err != nil {
@@ -113,8 +113,8 @@ func (s *Service) PetBindTaskChannel(ctx context.Context, input PetBindTaskChann
 	}, s.now().UTC())
 	if routeErr, ok := store.IsChannelRouteError(err); ok && routeErr.Code == store.ChannelRouteErrorPrivateExclusive {
 		// The pet never releases other bindings as a side effect: the Owner
-		// unbinds them one by one, or switches in the Web panel.
-		return domain.ChannelTaskRoute{}, fmt.Errorf("%w；未做任何改动。确需切换，请先用 unbind 逐个解除这些绑定，或在 Web 任务详情里切换", err)
+		// unbinds the current private chat first, or switches in the Web panel.
+		return domain.ChannelTaskRoute{}, fmt.Errorf("%w；未做任何改动。确需更换私聊，请先用 unbind 解除当前私聊，或在 Web 任务详情里更换", err)
 	}
 	if err != nil {
 		return domain.ChannelTaskRoute{}, err

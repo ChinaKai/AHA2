@@ -416,15 +416,15 @@ type BindTaskChannelOptions struct {
 	// ("" when it was free). nil is the legacy request without a takeover
 	// precondition.
 	ExpectedOccupantTaskID *string
-	// ReplaceExclusive confirms releasing this Task's routes that cannot
-	// coexist with the new one (private chat versus groups).
+	// ReplaceExclusive confirms releasing this Task's previous Owner private
+	// chat when another private chat is bound.
 	ReplaceExclusive bool
 	// ReplaceRouteIDs are the routes the confirmation named; only those are
 	// released. nil (an older client) releases nothing that conflicts and
 	// asks for a confirmation with the current list instead.
 	ReplaceRouteIDs *[]string
-	// SharedContextAcknowledged confirms ChannelSharedContextNotice for a
-	// second or later group.
+	// SharedContextAcknowledged confirms ChannelSharedContextNotice when the
+	// Task already has another conversation.
 	SharedContextAcknowledged bool
 }
 
@@ -443,7 +443,7 @@ func confirmedReleases(options BindTaskChannelOptions) *[]string {
 }
 
 // BindTaskChannelRoute adds a conversation to the Task. A repeat is
-// idempotent, other groups stay bound, and a takeover moves only this
+// idempotent, the other conversations stay bound, and a takeover moves only this
 // conversation from its previous Task.
 func (s *Service) BindTaskChannelRoute(ctx context.Context, ownerID, taskID, conversationID string, options BindTaskChannelOptions) (BindTaskChannelResult, error) {
 	task, err := s.store.Task(ctx, taskID)
@@ -3049,11 +3049,11 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 			return domain.ChannelPendingAction{}, fmt.Errorf("target task is not eligible for takeover")
 		}
 		targetType = "task"
-		effect, releases, occupant, effectErr := s.takeoverEffect(ctx, task.ID, conversationID)
+		effect, releases, shared, occupant, effectErr := s.takeoverEffect(ctx, task.ID, conversationID)
 		if effectErr != nil {
 			return domain.ChannelPendingAction{}, effectErr
 		}
-		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt), "release_route_ids": releases, "occupant_route_id": occupant}
+		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt), "release_route_ids": releases, "shared_route_ids": shared, "occupant_route_id": occupant}
 		preview = map[string]any{"operation": operation, "task_id": task.ID, "task_code": task.Code, "title": task.Title, "effect": effect}
 	case "exit":
 		route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID)
@@ -3121,41 +3121,53 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 	})
 }
 
-// takeoverEffect spells out what a channel-side takeover card replaces. The
-// card connects the Owner private chat, which cannot share a Task with group
-// routes, so every other route of the Task is named instead of being cleared
-// silently.
-// takeoverEffect describes what the private-chat takeover releases and lists
-// those routes, so the confirmation can only release what the card showed.
-// It also returns the route holding the private chat now ("" when free); the
-// confirmation is refused if that holder changed after the card was shown.
-func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) (string, []string, string, error) {
+// takeoverEffect spells out what a channel-side takeover card changes. It
+// lists the routes the card releases (the Task's previous private chat) and the
+// ones that stay and share the Task's context, so the confirmation can only do
+// what the card showed. It also returns the route holding the private chat now
+// ("" when free); the confirmation is refused if that holder changed after the
+// card was shown.
+func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) (string, []string, []string, string, error) {
 	occupant := ""
 	if route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID); err == nil {
 		occupant = route.ID
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return "", nil, "", err
+		return "", nil, nil, "", err
 	}
-	effect, releases, err := s.takeoverReleases(ctx, taskID, conversationID)
-	return effect, releases, occupant, err
+	effect, releases, shared, err := s.takeoverReleases(ctx, taskID, conversationID)
+	return effect, releases, shared, occupant, err
 }
 
-func (s *Service) takeoverReleases(ctx context.Context, taskID, conversationID string) (string, []string, error) {
+// takeoverReleases describes what connecting the Owner private chat to a Task
+// does to that Task's other bindings. Only a private chat already bound to it
+// (from another instance) is released; groups stay bound and share the Task's
+// working context with the private chat, so the card names them too.
+func (s *Service) takeoverReleases(ctx context.Context, taskID, conversationID string) (string, []string, []string, error) {
 	targets, err := s.store.ActiveChannelRouteTargetsForTask(ctx, taskID)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	labels, routeIDs := []string{}, []string{}
+	releaseLabels, releases, sharedLabels, shared := []string{}, []string{}, []string{}, []string{}
 	for _, target := range targets {
-		if target.ConversationID != conversationID {
-			labels = append(labels, target.Label())
-			routeIDs = append(routeIDs, target.RouteID)
+		if target.ConversationID == conversationID {
+			continue
+		}
+		if target.EndpointKind == domain.ChannelEndpointAssistantDM {
+			releaseLabels = append(releaseLabels, target.Label())
+			releases = append(releases, target.RouteID)
+		} else {
+			sharedLabels = append(sharedLabels, target.Label())
+			shared = append(shared, target.RouteID)
 		}
 	}
-	if len(labels) == 0 {
-		return "把 Owner 私聊连接到此 Task；不迁移或改变 Task", routeIDs, nil
+	parts := []string{"把 Owner 私聊连接到此 Task；不迁移或改变 Task"}
+	if len(releaseLabels) > 0 {
+		parts = append(parts, fmt.Sprintf("一个 Task 只能绑定一个 Owner 私聊，会解除它现在的私聊（%s），群聊绑定不变", strings.Join(releaseLabels, "、")))
 	}
-	return fmt.Sprintf("把 Owner 私聊连接到此 Task；该 Task 当前绑定的 %d 个渠道会被解除（%s），不迁移或改变 Task", len(labels), strings.Join(labels, "、")), routeIDs, nil
+	if len(sharedLabels) > 0 {
+		parts = append(parts, fmt.Sprintf("此 Task 还绑定了 %d 个群聊（%s），会保持绑定。%s", len(sharedLabels), strings.Join(sharedLabels, "、"), store.ChannelSharedContextNotice))
+	}
+	return strings.Join(parts, "。"), releases, shared, nil
 }
 
 func stringField(values map[string]any, key string) string {
@@ -3297,11 +3309,11 @@ func (s *Service) processMenuCardAction(ctx context.Context, receipt domain.Chan
 		if target.ID == "" || !taskRouteEligible(target.Status) {
 			return fmt.Errorf("menu takeover target is not eligible")
 		}
-		effect, releases, occupant, effectErr := s.takeoverEffect(ctx, target.ID, conversation.ID)
+		effect, releases, shared, occupant, effectErr := s.takeoverEffect(ctx, target.ID, conversation.ID)
 		if effectErr != nil {
 			return effectErr
 		}
-		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt), "release_route_ids": releases, "occupant_route_id": occupant}
+		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt), "release_route_ids": releases, "shared_route_ids": shared, "occupant_route_id": occupant}
 		preview := map[string]any{"operation": "takeover", "task_code": target.Code, "title": target.Title, "effect": effect}
 		if err := s.createMenuPendingAction(ctx, instance, conversation, identity, "takeover", "task", target.ID, map[string]any{}, preview, precondition); err != nil {
 			return err

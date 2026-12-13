@@ -59,7 +59,7 @@ test("bound groups are not offered again and same-name groups stay distinguishab
   const options = html.match(/<option value="[^"]*">[^<]*<\/option>/g) || [];
   assert.deepEqual(options.map(option => option.match(/value="([^"]*)"/)[1]), ["a2", "dm"]);
   assert.match(html, /<option value="a2">飞书 A · 群聊 · 研发群 · #a2 · 将从 task-2 接管<\/option>/);
-  assert.match(html, /task-channel-shared-note">这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
+  assert.match(html, /task-channel-shared-note">同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务/);
 });
 
 test("a selection that is no longer bound falls back to the first route", () => {
@@ -95,7 +95,7 @@ test("an older server's single route still renders", () => {
   assert.equal(routes[0].instance_name, "飞书 B");
 });
 
-test("binding confirmations name the takeover, the released private chat and the shared context", () => {
+test("binding confirmations name the takeover, the replaced private chat and the shared context", () => {
   const result = fixture();
   const [a1, a2, b1, dm] = result.destinations;
   // A free second group needs only the shared-context acknowledgement.
@@ -105,21 +105,28 @@ test("binding confirmations name the takeover, the released private chat and the
   // An occupied group names its holder and moves only that group.
   plan = panel.bindConfirmations("task-1", a2, result.routes, panel.SHARED_CONTEXT_NOTICE);
   assert.equal(plan.options.takeover_from_task_id, "task-2");
-  assert.match(plan.messages[0], /只转移这个群，不影响两个 Task 的其他绑定/);
-  // Switching to the private chat lists every route it releases.
+  assert.match(plan.messages[0], /该群当前绑定 task-2。继续会把它转到当前 Task，只转移这一个会话，不影响两个 Task 的其他绑定/);
+  // The private chat joins a Task with groups: nothing is released, the
+  // groups stay and share the context.
   plan = panel.bindConfirmations("task-1", dm, result.routes, panel.SHARED_CONTEXT_NOTICE);
-  assert.equal(plan.options.replace_existing, true);
-  // Only the routes the confirmation listed may be released.
-  assert.deepEqual(plan.options.replace_route_ids, ["route-a1", "route-b1"]);
-  assert.equal(plan.options.shared_context_acknowledged, false);
-  assert.match(plan.messages[0], /飞书 A · 群聊 · 研发群、飞书 B · 群聊 · 产品群/);
-  // A first group on a Task with only the private chat releases the private chat.
+  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
+  assert.deepEqual(plan.messages, [panel.SHARED_CONTEXT_NOTICE]);
+  // A group joining a Task with only the private chat keeps it too.
   const dmRoute = route("dm", "飞书 A", "", {endpoint_kind: "assistant_dm"});
   plan = panel.bindConfirmations("task-1", b1, [dmRoute], panel.SHARED_CONTEXT_NOTICE);
-  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: true, replace_route_ids: ["route-dm"], shared_context_acknowledged: false});
-  assert.match(plan.messages[0], /Owner 私聊不能与群聊同时绑定到一个 Task/);
-  // The first group on an empty Task needs no confirmation.
+  assert.deepEqual(plan.options, {takeover_from_task_id: "", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
+  // Another instance's private chat replaces only the current private chat;
+  // the groups stay bound.
+  const otherDM = destination("dm-b", "飞书 B", "", {endpoint_kind: "assistant_dm", target_task_id: "task-2", target_task_code: "task-2"});
+  plan = panel.bindConfirmations("task-1", otherDM, [...result.routes, dmRoute], panel.SHARED_CONTEXT_NOTICE);
+  assert.deepEqual(plan.options, {takeover_from_task_id: "task-2", replace_existing: true, replace_route_ids: ["route-dm"], shared_context_acknowledged: true});
+  assert.match(plan.messages[0], /该私聊当前绑定 task-2/);
+  assert.match(plan.messages[1], /一个 Task 只能绑定一个 Owner 私聊，继续会解除：飞书 A · 私聊 · Owner 私聊。群聊绑定不变。/);
+  assert.equal(plan.messages[2], panel.SHARED_CONTEXT_NOTICE);
+  // The first conversation on an empty Task needs no confirmation.
   plan = panel.bindConfirmations("task-1", b1, [], panel.SHARED_CONTEXT_NOTICE);
+  assert.deepEqual(plan.messages, []);
+  plan = panel.bindConfirmations("task-1", dm, [], panel.SHARED_CONTEXT_NOTICE);
   assert.deepEqual(plan.messages, []);
 });
 

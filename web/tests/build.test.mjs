@@ -253,9 +253,9 @@ test("task channel panel explains takeover, private-chat exclusivity and shared 
   assert.match(panel, /result\.destinations\.filter\(item => !bound\.has\(item\.conversation_id\)\)/);
   assert.match(panel, /const occupied = Boolean\(item\.target_task_id && item\.target_task_id !== view\.taskID\)/);
   assert.match(panel, /item\.target_task_code \|\| item\.target_task_name \|\| "其他 Task"/);
-  assert.match(panel, /只转移这个群，不影响两个 Task 的其他绑定/);
-  assert.match(panel, /Owner 私聊不能与群聊同时绑定到一个 Task，继续会解除/);
-  assert.match(panel, /这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
+  assert.match(panel, /只转移这一个会话，不影响两个 Task 的其他绑定/);
+  assert.match(panel, /一个 Task 只能绑定一个 Owner 私聊，继续会解除/);
+  assert.match(panel, /同一任务的私聊和各群共享工作上下文/);
   assert.match(panel, /channel_route_occupant_changed/);
   // The old single-route switch that replaced the previous channel is gone.
   assert.doesNotMatch(main, /切换后旧渠道将停止接收该 Task 的回复/);

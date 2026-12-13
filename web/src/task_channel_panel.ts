@@ -1,7 +1,7 @@
-// Task detail channel panel. A Task can be bound to several registered group
-// chats (same or different channel instances); the Owner private chat stays
-// exclusive. The panel lists the bound conversations, adds one with the
-// takeover / private-chat / shared-context confirmations the server enforces,
+// Task detail channel panel. A Task can be bound to one Owner private chat and
+// several registered group chats (same or different channel instances) at
+// once. The panel lists the bound conversations, adds one with the takeover /
+// private-chat replacement / shared-context confirmations the server enforces,
 // and manages contacts, members and topics for one selected group at a time.
 // It is loaded on first use so it stays out of the first-screen bundle.
 import {api} from "./api.js";
@@ -46,7 +46,7 @@ export interface TaskChannelPanelActions {
 }
 
 const GROUP = "group_digital_human";
-export const SHARED_CONTEXT_NOTICE = "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务";
+export const SHARED_CONTEXT_NOTICE = "同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务";
 
 function escapeHTML(value: unknown): string {
   return String(value ?? "")
@@ -146,7 +146,7 @@ function topicsHTML(topics: TaskChannelTopic[], emptyText = "这个 Task 暂未�
 
 function routeListHTML(routes: TaskChannelRouteView[], selected: TaskChannelRouteView | undefined, tags: Map<string, string>): string {
   if (!routes.length) {
-    return `<section class="task-channel-bound"><p class="task-channel-bound-empty">${tr("还没有绑定渠道。在下方添加已登记的群聊或 Owner 私聊；一个 Task 可以绑定多个群聊。")}</p></section>`;
+    return `<section class="task-channel-bound"><p class="task-channel-bound-empty">${tr("还没有绑定渠道。在下方添加已登记的群聊或 Owner 私聊；一个 Task 可以同时绑定一个 Owner 私聊和多个群聊。")}</p></section>`;
   }
   const rows = routes.map(route => {
     const current = route.conversation_id === selected?.conversation_id;
@@ -175,11 +175,10 @@ function addFormHTML(view: TaskChannelPanelView, routes: TaskChannelRouteView[],
     const suffix = occupied ? ` · 将从 ${item.target_task_code || item.target_task_name || "其他 Task"} 接管` : "";
     return `<option value="${escapeHTML(item.conversation_id)}">${escapeHTML(taggedLabel(item, tags) + suffix)}</option>`;
   }).join("");
-  const groups = routes.filter(route => route.endpoint_kind === GROUP).length;
   return `<form id="task-channel-route-form" class="task-channel-switcher">
     <label>添加渠道<select name="conversation_id" required>${options || '<option value="">暂无可添加的渠道</option>'}</select></label>
     <button type="submit" class="primary" ${options ? "" : "disabled"}>${icon("link")}添加</button>
-    ${groups ? `<p class="task-channel-shared-note">${escapeHTML(result.shared_context_notice || SHARED_CONTEXT_NOTICE)}</p>` : ""}
+    ${routes.length ? `<p class="task-channel-shared-note">${escapeHTML(result.shared_context_notice || SHARED_CONTEXT_NOTICE)}</p>` : ""}
   </form>`;
 }
 
@@ -412,23 +411,22 @@ function targetLabels(targets: Array<{instance_name?: string; endpoint_kind?: st
 }
 
 // The confirmations the server would otherwise refuse with 409. Each one names
-// exactly what changes so nothing is released or shared silently.
+// exactly what changes so nothing is released or shared silently. Only a
+// second Owner private chat releases anything: the Task's current one.
 export function bindConfirmations(taskID: string, destination: ChannelDestination, routes: TaskChannelRouteView[], notice: string): {messages: string[]; options: {takeover_from_task_id: string; replace_existing: boolean; replace_route_ids: string[]; shared_context_acknowledged: boolean}} {
   const group = destination.endpoint_kind === GROUP;
   const occupant = destination.target_task_id && destination.target_task_id !== taskID ? destination.target_task_id : "";
   const others = routes.filter(route => route.conversation_id !== destination.conversation_id);
-  const conflicts = group ? others.filter(route => route.endpoint_kind !== GROUP) : others;
-  const groups = others.filter(route => route.endpoint_kind === GROUP);
+  const conflicts = group ? [] : others.filter(route => route.endpoint_kind !== GROUP);
+  const staying = others.filter(route => !conflicts.includes(route));
   const messages: string[] = [];
   if (occupant) {
-    messages.push(`该群当前绑定 ${destination.target_task_code || destination.target_task_name || "其他 Task"}。继续会把这个群转到当前 Task，只转移这个群，不影响两个 Task 的其他绑定。`);
+    messages.push(`该${group ? "群" : "私聊"}当前绑定 ${destination.target_task_code || destination.target_task_name || "其他 Task"}。继续会把它转到当前 Task，只转移这一个会话，不影响两个 Task 的其他绑定。`);
   }
   if (conflicts.length) {
-    messages.push(group
-      ? `Owner 私聊不能与群聊同时绑定到一个 Task，继续会解除：${targetLabels(conflicts)}`
-      : `切换到 Owner 私聊会解除此 Task 当前绑定的全部渠道：${targetLabels(conflicts)}`);
+    messages.push(`一个 Task 只能绑定一个 Owner 私聊，继续会解除：${targetLabels(conflicts)}。群聊绑定不变。`);
   }
-  const shared = group && groups.length > 0;
+  const shared = staying.length > 0;
   if (shared) messages.push(notice);
   // The server releases only the routes named here; one bound after this
   // confirmation was shown is refused and confirmed again.

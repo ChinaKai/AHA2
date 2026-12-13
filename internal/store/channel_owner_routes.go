@@ -217,7 +217,7 @@ func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sou
 // ActivateOwnerChannelTaskRoute connects a conversation to a Task without the
 // Owner confirmations. Its only caller resumes a finished Task, so it counts
 // as a continuation. It keeps the
-// Task's other group routes and refuses to mix a private chat with groups.
+// Task's other routes and refuses a second private chat.
 func (s *Store) ActivateOwnerChannelTaskRoute(ctx context.Context, instanceID, conversationID, taskID string, at time.Time) (domain.ChannelTaskRoute, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

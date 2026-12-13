@@ -78,7 +78,7 @@ function say(text: string): string {
 }
 
 const GROUP = "group_digital_human";
-const SHARED_CONTEXT = "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务";
+const SHARED_CONTEXT = "同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务";
 
 interface HandoffSources {
   tasks: Task[];
@@ -167,9 +167,11 @@ function syncShared(root: HTMLElement): void {
   const sources = loaded.get(root);
   const source = sourceSelect(root)?.value || "";
   const targets = sources?.routes[source] || [];
-  const groups = checkedIDs(root).filter(id => targets.some(target => target.conversation_id === id && target.endpoint_kind === GROUP));
+  // A private chat and groups handed over together share the new Task's
+  // context just like several groups do.
+  const picked = checkedIDs(root).filter(id => targets.some(target => target.conversation_id === id));
   const shared = root.querySelector<HTMLElement>("[data-handoff-shared]");
-  if (shared) shared.hidden = groups.length < 2;
+  if (shared) shared.hidden = picked.length < 2;
   const help = root.querySelector<HTMLElement>("[data-handoff-help]");
   if (help) help.hidden = !source;
 }

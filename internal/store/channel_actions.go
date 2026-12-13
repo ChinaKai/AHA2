@@ -243,8 +243,18 @@ func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.Chan
 	if !recorded || occupant != shownOccupant {
 		return &ChannelRouteError{Code: ChannelRouteErrorOccupantChanged, Message: privateTakeoverChangedMessage}
 	}
+	// The card also listed the target Task's conversations the private chat
+	// would share the working context with. A card from before private chats
+	// and groups could coexist listed none, so a Task that has gained another
+	// conversation since refuses it the same way.
+	shared := []string{}
+	if listed, ok := action.Precondition["shared_route_ids"].([]any); ok {
+		for _, id := range listed {
+			shared = append(shared, fmt.Sprint(id))
+		}
+	}
 	if _, err := activateChannelTaskRouteTx(ctx, tx, action.InstanceID, action.ConversationID, action.TargetID,
-		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true, confirmedReleases: &confirmed, exactReleases: true}, at); err != nil {
+		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true, confirmedReleases: &confirmed, exactReleases: true, confirmedShared: &shared}, at); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_pending_actions SET status='succeeded',updated_at=? WHERE id=? AND status='executing'`, timeString(at), action.ID); err != nil {
@@ -259,8 +269,9 @@ func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.Chan
 
 // activateChannelTaskRouteTx routes one conversation to a Task. It supersedes
 // the conversation's previous route (a takeover moves only this conversation)
-// and keeps the Task's other routes, except those that cannot coexist with the
-// new one: an Owner private chat is exclusive of every other route.
+// and keeps the Task's other routes. The one exception is a second Owner
+// private chat: a Task holds at most one, so a new private chat releases only
+// the Task's previous private chat, never a group.
 func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, conversationID, taskID string, opts channelRouteActivation, at time.Time) (channelRouteActivationResult, error) {
 	var existing string
 	err := tx.QueryRowContext(ctx, `SELECT id FROM channel_task_routes WHERE conversation_id=? AND target_task_id=? AND instance_id=? AND state='active'`,
@@ -279,15 +290,18 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 	if err != nil {
 		return channelRouteActivationResult{}, err
 	}
-	var conflicts, groups []channelRouteWithTarget
+	// Only another Owner private chat conflicts: a Task has at most one, so
+	// binding a private chat replaces the Task's current one (from any
+	// instance) and nothing else. Groups and a private chat coexist.
+	var conflicts, shared []channelRouteWithTarget
 	for _, other := range others {
 		if other.route.ConversationID == conversationID {
 			continue
 		}
-		if kind == domain.ChannelEndpointAssistantDM || other.target.EndpointKind == domain.ChannelEndpointAssistantDM {
+		if kind == domain.ChannelEndpointAssistantDM && other.target.EndpointKind == domain.ChannelEndpointAssistantDM {
 			conflicts = append(conflicts, other)
-		} else if other.target.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
-			groups = append(groups, other)
+		} else {
+			shared = append(shared, other)
 		}
 	}
 	unconfirmed := len(conflicts) > 0 && !opts.replaceExclusive
@@ -303,7 +317,9 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 		}
 	}
 	// A confirmation that must match what it showed also fails when a listed
-	// route is gone: the release it described is no longer what would happen.
+	// route is gone or is no longer released by this bind (a card from before
+	// private chats and groups could coexist listed the groups): the release it
+	// described is no longer what would happen, so nothing moves.
 	if opts.exactReleases && opts.confirmedReleases != nil && !unconfirmed {
 		current := make(map[string]bool, len(conflicts))
 		for _, conflict := range conflicts {
@@ -317,17 +333,28 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 		}
 	}
 	if unconfirmed {
-		message := "Owner 私聊不能与群聊同时绑定到一个 Task；继续会解除以下绑定"
-		if kind == domain.ChannelEndpointAssistantDM {
-			message = "切换到 Owner 私聊会解除此 Task 当前绑定的全部渠道"
-		}
+		message := "一个 Task 只能绑定一个 Owner 私聊；继续只会解除以下私聊，群聊绑定不变"
 		if opts.replaceExclusive {
 			message += "（确认之后绑定已有变化，请按当前列表重新确认）"
 		}
 		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorPrivateExclusive, Message: message, Targets: targetsOf(conflicts)}
 	}
-	if kind == domain.ChannelEndpointGroupDigitalHuman && len(groups) > 0 && opts.requireSharedContextAck && !opts.sharedContextAck {
-		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorSharedContext, Message: ChannelSharedContextNotice, Targets: targetsOf(groups)}
+	// Joining a Task that already has another conversation shares its working
+	// context. The confirmation names the conversations it showed; one bound
+	// after that is refused so the Owner confirms the current set.
+	if len(shared) > 0 && opts.confirmedShared != nil {
+		shown := make(map[string]bool, len(*opts.confirmedShared))
+		for _, id := range *opts.confirmedShared {
+			shown[strings.TrimSpace(id)] = true
+		}
+		for _, other := range shared {
+			if !shown[other.route.ID] {
+				return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorSharedContext,
+					Message: privateTakeoverChangedMessage, Targets: targetsOf(shared)}
+			}
+		}
+	} else if len(shared) > 0 && opts.requireSharedContextAck && !opts.sharedContextAck {
+		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorSharedContext, Message: ChannelSharedContextNotice, Targets: targetsOf(shared)}
 	}
 	// A route released because its Task finished keeps sending that Task's
 	// last replies, but only until someone explicitly binds the group again.
@@ -383,7 +410,7 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 		}
 		updated, err := tx.ExecContext(ctx, `
 			UPDATE channel_task_routes
-			SET state='superseded',revision=revision+1,exited_at=?,exit_reason='superseded by private chat exclusivity'
+			SET state='superseded',revision=revision+1,exited_at=?,exit_reason='superseded by private chat replacement'
 			WHERE id=? AND state='active'`, timeString(at), conflict.route.ID)
 		if err != nil {
 			return channelRouteActivationResult{}, err
