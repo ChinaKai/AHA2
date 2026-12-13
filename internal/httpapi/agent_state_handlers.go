@@ -36,8 +36,9 @@ func (s *Server) agentCapabilityMap(ctx context.Context, claims agentapi.Claims,
 	channelReplyDecision := false
 	if main && s.channels != nil {
 		channelReply = true
-		_, _, channelErr := s.channels.AgentTaskChannelContacts(ctx, claims)
-		channelOutreach = channelErr == nil
+		// A Task with several groups can still reach out; each send names
+		// its group, so availability means at least one usable group.
+		channelOutreach, _ = s.channels.AgentChannelToolsAllowed(ctx, call, true)
 		channelOutreachMCP = channelOutreach && s.app.AgentOwnerChannelOutreachAllowed(ctx, call)
 	}
 	if s.store != nil {

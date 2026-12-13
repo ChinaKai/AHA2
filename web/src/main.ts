@@ -10,6 +10,7 @@ import {createPetWorkbenchLoader, createPetWorkbenchPageKeeper, mapPetWorkbenchT
 import type {PetRecordGroup, PetWorkbenchIntent, PetWorkbenchPageBinding} from "./pet_workbench.js";
 import {applyPetSilentInspectionUpdate, conversationItemKeys, conversationRenderableItems, conversationWindow, isPetSilentInspection, renderConversationList} from "./conversation_ui.js";
 import type {ConversationWindow, ConversationWindowOptions} from "./conversation_ui.js";
+import type {TaskChannelPanelData} from "./task_channel_panel.js";
 import {chunkErrorHTML, chunkLoadingHTML, createLazyPage, retryLazyPage} from "./lazy_page.js";
 import type {LazyPage} from "./lazy_page.js";
 import {icon} from "./icons.js";
@@ -68,13 +69,10 @@ import type {
   AgyAccount,
   ClaudeAccount,
   AgyLocalLogin,
-  ChannelContact,
   ChannelDestination,
-  ChannelGroupMember,
   ChannelInstance,
   ChannelPlugin,
-  ChannelTaskRoute,
-  TaskChannelTopic,
+  TaskChannelRouteView,
   ConversationCategory,
   ConversationItem,
   ConversationPurgeResult,
@@ -134,13 +132,7 @@ const RESOURCE_KEYS = [
 type ResourceKey = typeof RESOURCE_KEYS[number];
 type TaskFilterKind = "project" | "status" | "device";
 interface ResourceState {loading: boolean; loaded: boolean; error: string; updatedAt: number}
-interface TaskChannelState {
-  destinations: ChannelDestination[];
-  route?: ChannelTaskRoute | null;
-  contacts: ChannelContact[];
-  members: ChannelGroupMember[];
-  topics: TaskChannelTopic[];
-}
+type TaskChannelState = TaskChannelPanelData;
 interface State extends ModelHealthState {
   auth: AuthStatus | null;
   view: View;
@@ -248,6 +240,8 @@ interface State extends ModelHealthState {
   taskChannelState: TaskChannelState | null;
   taskChannelLoading: boolean;
   taskChannelMemberQuery: string;
+  // Group whose contacts/members/topics the channel panel shows.
+  taskChannelSelected: string;
   taskPermissionHistory: boolean;
   selectedTaskAgent: string;
   selectedProject: Project | null;
@@ -449,6 +443,11 @@ function bindTaskMailPanel(...args: Parameters<MailTaskPageModule["bindTaskMailP
   if (module) module.bindTaskMailPanel(...args);
   else void mailTaskPage.load();
 }
+
+type TaskChannelPanelModule = typeof import("./task_channel_panel.js");
+const taskChannelPanelPage = createLazyPage<TaskChannelPanelModule>("task-channel", () => import("./task_channel_panel.js"), {onChange: () => render()});
+type TaskChannelHandoffModule = typeof import("./task_channel_handoff.js");
+const taskChannelHandoffPage = createLazyPage<TaskChannelHandoffModule>("task-channel-handoff", () => import("./task_channel_handoff.js"));
 
 type MCPPageModule = typeof import("./mcp_page.js");
 const mcpPage = createLazyPage<MCPPageModule>("mcp", () => import("./mcp_page.js"), {onChange: () => render()});
@@ -815,6 +814,7 @@ const state: State = {
   taskChannelState: null,
   taskChannelLoading: false,
   taskChannelMemberQuery: "",
+  taskChannelSelected: "",
   taskPermissionHistory: false,
   selectedTaskAgent: "main",
   selectedProject: null,
@@ -2345,6 +2345,8 @@ async function showTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boole
   taskSkillsDirty = false;
   syncTaskWorkspaces();
   dialog.showModal();
+  const handoff = dialog.querySelector<HTMLElement>("#task-channel-handoff");
+  if (handoff) void taskChannelHandoffPage.load().then(module => module?.mountTaskChannelHandoff(handoff)).catch(() => undefined);
   if (draft) {
     const title = dialog.querySelector<HTMLInputElement>('[name="title"]')!;
     title.value = draft.title;
@@ -3880,6 +3882,7 @@ function showTaskLoading(task: Task): void {
   state.taskChannelState = null;
   state.taskChannelLoading = false;
   state.taskChannelMemberQuery = "";
+  state.taskChannelSelected = "";
   state.taskPermissionHistory = false;
   taskChannelLoadVersion++;
   state.taskDetailLoading = true;
@@ -3970,6 +3973,8 @@ async function openTask(taskID: string): Promise<void> {
 
 function taskChannelButtonLabel(destination: ChannelDestination | null | undefined): string {
   if (!destination) return "连接渠道";
+  const bound = state.taskChannelState?.routes?.length || 0;
+  if (bound > 1) return `已绑定 ${bound} 个渠道`;
   const kind = destination.endpoint_kind === "group_digital_human" ? "群聊" : "私聊";
   const name = destination.display_name || (kind === "群聊" ? "未命名群聊" : "Owner 私聊");
   return `主渠道已连接 · ${kind} · ${destination.instance_name} · ${name}`;
@@ -3998,13 +4003,9 @@ async function loadTaskChannelDestination(taskID: string, version: number): Prom
   if (!state.selectedTask || state.selectedTask.task.id !== taskID || state.selectedTask.task.read_only || state.selectedTask.task.channel_instance_id) return;
   const loadVersion = ++taskChannelLoadVersion;
   try {
-    const result = await api.taskChannelRoutes(taskID);
+    const result = await api.taskChannelRoutes(taskID, state.taskChannelSelected);
     if (loadVersion !== taskChannelLoadVersion || version !== taskOpenVersion || !state.selectedTask || state.selectedTask.task.id !== taskID) return;
-    state.taskChannelState = result;
-    const current = result.route;
-    state.taskChannelDestination = current
-      ? result.destinations.find(item => item.conversation_id === current.conversation_id) || null
-      : null;
+    applyTaskChannelResult(result);
     updateTaskChannelButton();
   } catch {
     // Opening the channel tool retries the full request and surfaces the error.
@@ -6057,6 +6058,7 @@ function taskDialog(): string {
         <h3>任务设置</h3>
         <div class="two"><label>协作模式<select name="collaboration_mode"><option value="auto">Auto</option><option value="single">Single</option></select></label><label>最大 Agent 数<input name="max_agents" type="number" min="1" value="3"></label></div>
         <label>Knowledge<select name="knowledge_policy"><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
+        <div id="task-channel-handoff" class="task-handoff" hidden></div>
         <div id="task-git-isolation"><label>任务隔离<select name="isolation" id="task-isolation"><option value="inplace" selected>原地执行（默认）</option><option value="worktree">独立 Worktree</option></select></label><div id="task-worktree-settings"><label>Worktree 根目录<input name="worktree_dir" id="task-worktree-dir" placeholder="默认：仓库上一级/.aha2-worktrees"></label><div class="field-help">系统会在根目录下追加 Task ID；切换为原地执行后不使用此配置。</div></div><div class="two" id="task-branches"><label>目标分支<input name="target_branch" placeholder="默认当前分支"></label><label>任务分支<input name="task_branch" placeholder="aha/task-name"></label></div></div>
       </section>
     </div>
@@ -6182,38 +6184,6 @@ function taskChannelRouteEditable(detail: TaskDetail | null | undefined): boolea
   return Boolean(detail && !detail.task.read_only && !detail.task.channel_instance_id);
 }
 
-function taskChannelMemberSourceLabel(member: ChannelGroupMember): string {
-  if (member.is_self) return "当前渠道机器人";
-  if (member.is_bot) return "渠道已观察机器人";
-  return member.source === "provider" ? "群成员" : "已观察成员";
-}
-
-function taskChannelMemberMatches(member: ChannelGroupMember, query: string): boolean {
-  if (!query) return true;
-  return member.display_name.toLocaleLowerCase().includes(query);
-}
-
-function taskChannelTopicsHTML(topics: TaskChannelTopic[], emptyText = "这个 Task 暂未参与群聊话题。"): string {
-  const rows = topics.map(topic => {
-    const summary = topic.summary
-      ? [topic.sender_name, topic.summary].filter(Boolean).join(" · ")
-      : `${tr("话题")} ${topic.thread_id.slice(-12)}`;
-    return `<li class="task-channel-topic">
-      <strong data-i18n-ignore>${escapeHTML(summary)}</strong>
-      <code>${escapeHTML(topic.thread_id)}</code>
-      <div class="task-channel-topic-meta">
-        <time datetime="${escapeHTML(topic.last_activity_at)}" title="${escapeHTML(tr("最后活动"))}">${escapeHTML(formatDateTime(topic.last_activity_at, "minute"))}</time>
-        <span>${escapeHTML(tr("入站"))} ${topic.inbound_count} · ${escapeHTML(tr("出站"))} ${topic.outbound_count}</span>
-      </div>
-    </li>`;
-  }).join("");
-  return `<section class="task-channel-topics" aria-labelledby="task-channel-topics-title">
-    <h3 id="task-channel-topics-title">${tr("参与的话题")}</h3>
-    ${rows ? `<ul class="task-channel-topic-list" tabindex="0" aria-labelledby="task-channel-topics-title">${rows}</ul>`
-      : `<p class="task-channel-topics-empty">${tr(emptyText)}</p>`}
-  </section>`;
-}
-
 function taskChannelPanelHTML(): string {
   const detail = state.selectedTask;
   const approvals = detail ? taskPermissionSectionHtml(detail) : "";
@@ -6222,79 +6192,50 @@ function taskChannelPanelHTML(): string {
   if (!taskChannelRouteEditable(detail)) {
     return `<div class="task-channel-tool">${approvals}</div>`;
   }
-  if (state.taskChannelLoading) {
-    return `<div class="task-channel-tool"><div class="ctx-loading">${icon("spinner", true)}正在读取可用渠道...</div>${approvals}</div>`;
+  const module = taskChannelPanelPage.loaded();
+  if (!module) {
+    void taskChannelPanelPage.load();
+    return `<div class="task-channel-tool">${lazyPageState(taskChannelPanelPage)}${approvals}</div>`;
   }
-  const result = state.taskChannelState;
-  const taskID = detail?.task.id || "";
-  if (!result) {
-    return `<div class="task-channel-tool"><div class="task-channel-empty"><strong>渠道信息尚未加载</strong><button type="button" id="reload-task-channel">${icon("refresh")}重新加载</button></div>${approvals}</div>`;
-  }
-  const current = result.route;
-  const currentDestination = current ? result.destinations.find(item => item.conversation_id === current.conversation_id) : undefined;
-  const options = result.destinations.map(item => {
-    const kind = item.endpoint_kind === "group_digital_human" ? "群聊" : "私聊";
-    const label = item.display_name || (kind === "群聊" ? "未命名群聊" : "Owner 私聊");
-    const occupied = Boolean(item.target_task_id && item.target_task_id !== taskID);
-    const occupiedBy = item.target_task_code || item.target_task_name || "其他 Task";
-    const suffix = occupied ? ` · 将从 ${occupiedBy} 接管` : "";
-    return `<option value="${escapeHTML(item.conversation_id)}" ${item.conversation_id === current?.conversation_id ? "selected" : ""}>${escapeHTML(item.instance_name)} · ${kind} · ${escapeHTML(label + suffix)}</option>`;
-  }).join("");
-  const switcher = `<form id="task-channel-route-form" class="task-channel-switcher" data-current-channel="${escapeHTML(current?.conversation_id || "")}">
-    <label>绑定渠道<select name="conversation_id" required>${options || '<option value="">暂无可用渠道</option>'}</select></label>
-    <button type="submit" class="primary" ${!result.destinations.length || currentDestination ? "disabled" : ""}>${icon("link")}${current ? "切换" : "连接"}</button>
-    ${current ? `<button type="button" id="disconnect-task-channel" class="danger-quiet">解除主渠道</button>` : ""}
-  </form>`;
-  if (!current || !currentDestination) {
-    return `<div class="task-channel-tool">${switcher}${taskChannelTopicsHTML([], "连接飞书群聊后可查看参与的话题。")}<div class="task-channel-empty"><strong>未连接主渠道</strong><p>先在上方选择已登记的私聊或群聊。每个 Task 只能连接一个主渠道。</p></div>${approvals}</div>`;
-  }
-  if (currentDestination.endpoint_kind !== "group_digital_human") {
-    return `<div class="task-channel-tool">${switcher}<section class="task-channel-private"><span class="channel-route-icon">${icon("channel")}</span><div><strong>${escapeHTML(currentDestination.display_name || "Owner 私聊")}</strong><small>${escapeHTML(currentDestination.instance_name)} · 私聊主渠道</small></div></section>${approvals}</div>`;
-  }
-  const selected = new Map(result.contacts.map(contact => [contact.identity_link_id, contact]));
-  const query = state.taskChannelMemberQuery.trim().toLocaleLowerCase();
-  const memberRows = result.members.map(member => {
-    const contact = selected.get(member.identity_link_id);
-    const hidden = !taskChannelMemberMatches(member, query);
-    return `<div class="task-channel-member ${member.is_bot ? "bot" : ""} ${member.is_self ? "self" : ""}" data-member-name="${escapeHTML(member.display_name)}" ${hidden ? "hidden" : ""}>
-      <label class="task-channel-member-pick">
-        <input type="checkbox" name="contact_id" value="${escapeHTML(member.identity_link_id)}" data-member-name="${escapeHTML(member.display_name)}" data-member-bot="${member.is_bot}" ${member.is_self ? "disabled" : ""} ${contact ? "checked" : ""}>
-        <span class="task-channel-member-text"><strong>${escapeHTML(member.display_name)}</strong><small class="task-channel-member-tag">${taskChannelMemberSourceLabel(member)}</small></span>
-      </label>
-      <label class="task-channel-member-role">
-        <span class="visually-hidden">身份</span>
-        <input name="role_${escapeHTML(member.identity_link_id)}" list="task-channel-role-options" maxlength="40" value="${escapeHTML(contact?.collaboration_role || "")}" placeholder="APP / 云端 / 固件" aria-label="身份" ${contact ? "" : "disabled"}>
-      </label>
-    </div>`;
-  }).join("");
-  const memberEmpty = result.members.length
-    ? `<div class="task-channel-member-empty empty-state" ${query ? "" : "hidden"}>没有匹配的成员</div>`
-    : '<div class="empty-state">暂无成员，点击“同步群成员”读取。</div>';
-  return `<div class="task-channel-tool">
-    ${switcher}
-    <div class="task-channel-group-head"><div><strong>${escapeHTML(currentDestination.display_name || "未命名群聊")}</strong><small>${escapeHTML(currentDestination.instance_name)} · ${result.members.length} 名已登记成员</small></div></div>
-    ${currentDestination.provider_key === "feishu" ? taskChannelTopicsHTML(result.topics ?? []) : ""}
-    <form id="task-channel-contacts-form">
-      <div class="task-channel-people">
-        <section class="task-channel-members-section">
-          <header><div><strong>群聊成员</strong><small>勾选加入联调 · Agent 只会看到这里的人</small></div><button type="button" id="refresh-task-channel-members">${icon("refresh")}同步群成员</button></header>
-          <div class="task-channel-member-tools">
-            <label class="task-channel-member-search"><span class="visually-hidden">按姓名搜索成员</span><input id="task-channel-member-search" type="search" placeholder="按姓名搜索" value="${escapeHTML(state.taskChannelMemberQuery)}" autocomplete="off"></label>
-            <button type="button" id="task-channel-select-all" class="task-channel-member-action">全选</button>
-            <button type="button" id="task-channel-clear" class="task-channel-member-action">清空</button>
-            <small id="task-channel-member-count" class="task-channel-member-count" aria-live="polite">已选 ${result.contacts.length} / 共 ${result.members.length}</small>
-          </div>
-          <div class="task-channel-member-list" data-task-channel-member-list>${memberRows}${memberEmpty}</div>
-        </section>
-      </div>
-      <datalist id="task-channel-role-options"><option value="APP"><option value="云端"><option value="固件"></datalist>
-      <footer><small>群成员来自渠道同步；观察其他机器人时，请在同一条群消息里同时 @ 当前渠道机器人和目标机器人。</small><button type="submit" class="primary">${icon("save")}保存联调人</button></footer>
-    </form>
-    ${approvals}
-  </div>`;
+  return module.renderTaskChannelPanel({
+    taskID: detail?.task.id || "", loading: state.taskChannelLoading, result: state.taskChannelState,
+    memberQuery: state.taskChannelMemberQuery, approvalsHTML: approvals,
+  });
 }
 
-async function reloadTaskChannelState(renderAfter = true): Promise<void> {
+// The toolbar entry shows whether any channel is bound; the selected group
+// comes from the server, which falls back to the first route when the
+// remembered group was unbound or moved to another Task.
+function applyTaskChannelResult(result: TaskChannelState): void {
+  state.taskChannelState = result;
+  const routes = result.routes ?? (result.route ? [result.route] : []);
+  const selected = routes.find(route => route.conversation_id === result.selected_conversation_id) || routes[0];
+  if (selected?.conversation_id !== state.taskChannelSelected) state.taskChannelMemberQuery = "";
+  state.taskChannelSelected = selected?.conversation_id || "";
+  // A route whose conversation left the selectable list still counts as bound.
+  const view: Partial<TaskChannelRouteView> = selected || {};
+  state.taskChannelDestination = selected
+    ? result.destinations.find(item => item.conversation_id === selected.conversation_id) || {
+      conversation_id: selected.conversation_id, instance_id: selected.instance_id, instance_name: view.instance_name || "",
+      provider_key: view.provider_key || "", endpoint_kind: view.endpoint_kind === "group_digital_human" ? "group_digital_human" : "assistant_dm",
+      display_name: view.display_name || "", status: "unavailable", updated_at: "",
+    }
+    : null;
+}
+
+// Another page, the pet or a takeover changed this Task's bindings. The open
+// panel reloads with the selected group (the server falls back to the first
+// route if that group left); a closed panel only refreshes the toolbar entry.
+function refreshTaskChannelRoutes(taskID: string): void {
+  if (!state.selectedTask || state.selectedTask.task.id !== taskID || !taskChannelRouteEditable(state.selectedTask)) return;
+  if (state.taskTool === "channel") {
+    void reloadTaskChannelState(false).then(() => render()).catch(() => undefined);
+  } else {
+    void loadTaskChannelDestination(taskID, taskOpenVersion);
+  }
+}
+
+async function reloadTaskChannelState(renderAfter = true, conversationID = ""): Promise<void> {
   // Channel-hosted and read-only Tasks cannot have a primary route; asking the
   // server would return 400 and surface a false error just because the channel
   // page is pinned. The page still renders approvals.
@@ -6304,12 +6245,9 @@ async function reloadTaskChannelState(renderAfter = true): Promise<void> {
   state.taskChannelLoading = true;
   if (renderAfter) render();
   try {
-    const result = await api.taskChannelRoutes(taskID);
+    const result = await api.taskChannelRoutes(taskID, conversationID || state.taskChannelSelected);
     if (loadVersion !== taskChannelLoadVersion || !state.selectedTask || state.selectedTask.task.id !== taskID) return;
-    state.taskChannelState = result;
-    state.taskChannelDestination = result.route
-      ? result.destinations.find(item => item.conversation_id === result.route?.conversation_id) || null
-      : null;
+    applyTaskChannelResult(result);
   } finally {
     if (loadVersion !== taskChannelLoadVersion) return;
     state.taskChannelLoading = false;
@@ -8642,8 +8580,17 @@ function bindCommon(): void {
       availableMCPIDs: [...document.querySelectorAll<HTMLInputElement>('#task-mcp-fold input[name="mcp_server_ids"]')].map(input => input.value),
     });
     if (configErrors.length) throw new Error(configErrors[0]);
+    // Channels to continue are checked before the Task is created, so an
+    // empty or stale pick is reported here and nothing is left behind.
+    const handoff = document.querySelector<HTMLElement>("#task-channel-handoff");
+    const handoffModule = taskChannelHandoffPage.loaded();
+    // The setup guide marks its create with an operation id; a retry of that
+    // operation is answered by the server as the same create.
+    const operation = String(payload.onboarding_operation_id || "").trim();
+    const channelHandoff = handoff && handoffModule ? await handoffModule.taskChannelHandoffPayload(handoff, String(payload.start_mode || ""), operation) : {};
     const result = await api.createTask({
       ...taskPayload,
+      ...channelHandoff,
       ...account,
       skill_ids: form.getAll("skill_ids").map(String),
       apply_auto_skills: false,
@@ -8653,18 +8600,54 @@ function bindCommon(): void {
       ...fastModePayload("task"),
       stream_idle_timeout_ms: Number(streamIdleTimeoutSeconds || 120) * 1000,
       stream_max_retries: Number(payload.stream_max_retries || 0),
+    }).catch(async (error: unknown) => {
+      const outcome = createTaskOutcome(error);
+      const handedOff = Boolean(handoff && handoffModule && "clone_channel" in channelHandoff);
+      if (operation && outcome.kind === "unknown") {
+        // The guide's create may have happened and moved the groups: keep the
+        // picks as sent, so sending the form again repeats this operation.
+        if (handedOff) handoffModule!.holdTaskChannelHandoff(handoff!, operation, channelHandoff);
+        unknownCreate = {operation, message: `${tr("创建结果还不确定，任务可能已经建好")}：${errorText(error)}。${tr("可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看")}`};
+        throw new Error(unknownCreate.message);
+      }
+      // A sure answer settles the operation: nothing is kept to repeat it, and
+      // this happens before the refresh below, so whatever the refresh shows
+      // (or if it fails), the next submit checks the source again.
+      const current = handoff && handoffModule ? handoffModule.settleTaskChannelHandoff(handoff, operation, channelHandoff) : true;
+      if (outcome.kind === "made") {
+        // The operation already made its Task; this attempt changed nothing.
+        throw Object.assign(new Error(errorText(error)), {openTaskID: outcome.taskID});
+      }
+      // The server refused the handoff before creating anything; show the
+      // source's current channels so the owner can pick again.
+      if (handedOff && current) await handoffModule!.refreshTaskChannelHandoff(handoff!);
+      throw error;
     });
     try {
       commandPaletteStorage()?.setItem(recentTaskProjectKey, payload.project_id);
     } catch {
       // A storage quota or browser preference must not interrupt task creation.
     }
+    if (handoff && handoffModule) handoffModule.settleTaskChannelHandoff(handoff, operation, channelHandoff);
+    settleUnknownCreate(operation);
     state.tasks = [result.task, ...state.tasks.filter(item => item.id !== result.task.id)];
     await openTask(result.task.id);
     // The server's start state, in its words: "started" only when it is;
     // preparing, start_failed and start_unknown are not.
-    setMessage(/^(start_|prep)/.test(result.start_state || "") ? "error" : "notice", result.start_message || "任务已创建");
-  }, "创建中", false);
+    const startProblem = /^(start_|prep)/.test(result.start_state || "");
+    setMessage(startProblem ? "error" : "notice", result.start_message || "任务已创建");
+    // The Task exists now; say so, so a failed handoff is not retried as a second create.
+    // Whether it started and whether its channels moved are separate facts:
+    // keep a start problem said just above next to the handoff warning.
+    if (result.clone_warnings?.length) {
+      // The handoff module names each part that was not copied; it sent the
+      // handoff, so it is loaded (without it, the warnings as sent, still
+      // saying the Task exists, so they are not read as a reason to create again).
+      const module = await taskChannelHandoffPage.load();
+      const warning = module ? module.cloneWarningsText(result.clone_warnings) : `${tr("任务已创建")}：${result.clone_warnings.join("；")}`;
+      setMessage("error", startProblem && state.error ? `${state.error}；${warning}` : warning);
+    }
+  }, "创建中", false, {perOpening: true});
   document.querySelector<HTMLElement>("#start-task")?.addEventListener("click", () => {
     if (!state.selectedTask) return;
     const taskID = state.selectedTask.task.id;
@@ -9252,50 +9235,6 @@ function bindSessionActions(): void {
   }));
 }
 
-function syncTaskChannelMemberCounts(): void {
-  const form = document.querySelector<HTMLFormElement>("#task-channel-contacts-form");
-  const count = form?.querySelector<HTMLElement>("#task-channel-member-count");
-  if (!form || !count) return;
-  // The count stays a whole-list number: filtering only hides rows and never
-  // clears a selected member. Select all/clear act on the filtered rows only.
-  const total = form.querySelectorAll<HTMLInputElement>('input[name="contact_id"]').length;
-  const checked = form.querySelectorAll<HTMLInputElement>('input[name="contact_id"]:checked').length;
-  count.textContent = `已选 ${checked} / 共 ${total}`;
-}
-
-// Filtering is purely visual so typing in the search box never re-renders the
-// form and never drops an edited role or an in-flight checkbox choice.
-function applyTaskChannelMemberFilter(): void {
-  const form = document.querySelector<HTMLFormElement>("#task-channel-contacts-form");
-  if (!form) return;
-  const query = state.taskChannelMemberQuery.trim().toLocaleLowerCase();
-  let visible = 0;
-  form.querySelectorAll<HTMLElement>(".task-channel-member").forEach(chip => {
-    const name = (chip.dataset.memberName || "").toLocaleLowerCase();
-    const hidden = Boolean(query) && !name.includes(query);
-    chip.hidden = hidden;
-    if (!hidden) visible += 1;
-  });
-  const empty = form.querySelector<HTMLElement>(".task-channel-member-empty");
-  if (empty) empty.hidden = !query || visible > 0;
-}
-
-function syncTaskChannelContactSelection(): void {
-  const form = document.querySelector<HTMLFormElement>("#task-channel-contacts-form");
-  if (!form) return;
-  // Unchecking a member removes their identity. The role control lives in the
-  // same row and stays hidden until the member is selected again; clearing and
-  // disabling it keeps a re-check from restoring a stale identity and keeps the
-  // value out of FormData for members that are not selected.
-  form.querySelectorAll<HTMLInputElement>('input[name="contact_id"]').forEach(input => {
-    const role = form.querySelector<HTMLInputElement>(`input[name="role_${CSS.escape(input.value)}"]`);
-    if (!role) return;
-    role.disabled = !input.checked;
-    if (!input.checked) role.value = "";
-  });
-  syncTaskChannelMemberCounts();
-}
-
 // Re-renders only the approval section. Deciding a request or switching to
 // history must not redraw the member form and discard unsaved role edits.
 function refreshTaskPermissionSection(): void {
@@ -9355,111 +9294,78 @@ function bindTaskPermissionActions(root: ParentNode = document): void {
 function bindTaskChannelPanel(): void {
   const taskID = state.selectedTask?.task.id;
   if (!taskID) return;
-  document.querySelector("#reload-task-channel")?.addEventListener("click", () => {
-    void reloadTaskChannelState().catch(error => setMessage("error", error instanceof Error ? error.message : String(error)));
-  });
-  const routeForm = document.querySelector<HTMLFormElement>("#task-channel-route-form");
-  const routeSelect = routeForm?.querySelector<HTMLSelectElement>("select");
-  const routeSubmit = routeForm?.querySelector<HTMLButtonElement>('button[type="submit"]');
-  if (routeForm && routeSelect && routeSubmit) {
-    routeSelect.onchange = () => {
-      routeSubmit.disabled = !routeSelect.value || routeSelect.value === routeForm.dataset.currentChannel;
-    };
+  const module = taskChannelPanelPage.loaded();
+  if (module && taskChannelRouteEditable(state.selectedTask)) {
+    const reportError = (error: unknown) => setMessage("error", error instanceof Error ? error.message : String(error));
+    // Callbacks can finish after the page moved to another Task; they only
+    // act on the Task the panel was drawn for.
+    const current = () => state.selectedTask?.task.id === taskID;
+    module.bindTaskChannelPanel(taskID, state.taskChannelState, {
+      reload: conversationID => current() ? reloadTaskChannelState(true, conversationID) : Promise.resolve(),
+      selected: () => current() ? state.taskChannelSelected : "",
+      select: conversationID => {
+        if (!current()) return;
+        state.taskChannelSelected = conversationID;
+        state.taskChannelMemberQuery = "";
+        void reloadTaskChannelState(true, conversationID).catch(reportError);
+      },
+      setMemberQuery: value => { state.taskChannelMemberQuery = value; },
+      notify: (type, message) => setMessage(type, message),
+      runWithFeedback,
+      confirm: message => window.confirm(message),
+    });
   }
-  routeForm?.addEventListener("submit", event => {
-    event.preventDefault();
-    const conversationID = String(new FormData(event.currentTarget).get("conversation_id") || "");
-    const current = state.taskChannelState?.route;
-    if (!conversationID || conversationID === current?.conversation_id) return;
-    const destination = state.taskChannelState?.destinations.find(item => item.conversation_id === conversationID);
-    const takeover = Boolean(destination?.target_task_id && destination.target_task_id !== taskID);
-    const occupiedBy = destination?.target_task_code || destination?.target_task_name || "其他 Task";
-    const detail = takeover
-      ? `该渠道当前绑定 ${occupiedBy}，连接后会从原 Task 自动解绑并接管。`
-      : current ? "切换后旧渠道将停止接收该 Task 的回复。" : "";
-    if (detail && !window.confirm(`${detail}继续？`)) return;
-    void runWithFeedback(event.submitter as HTMLElement | null, current ? "切换中" : "连接中", async () => {
-      await api.bindTaskChannelRoute(taskID, conversationID);
-      await reloadTaskChannelState();
-      setMessage("notice", takeover ? "Task 主渠道已连接，原 Task 已自动解绑" : current ? "Task 主渠道已切换" : "Task 主渠道已连接");
-      window.setTimeout(() => void reloadTaskChannelState().catch(() => undefined), 2200);
-    });
-  });
-  document.querySelector("#disconnect-task-channel")?.addEventListener("click", () => {
-    const route = state.taskChannelState?.route;
-    if (!route || !window.confirm("解除主渠道连接？Task 状态不会改变。")) return;
-    void runWithFeedback(document.querySelector("#disconnect-task-channel"), "解除中", async () => {
-      await api.unbindTaskChannelRoute(taskID, route.id);
-      await reloadTaskChannelState();
-      setMessage("notice", "Task 主渠道已解除");
-    });
-  });
-  document.querySelector("#refresh-task-channel-members")?.addEventListener("click", () => {
-    const button = document.querySelector<HTMLElement>("#refresh-task-channel-members");
-    void runWithFeedback(button, "同步中", async () => {
-      const result = await api.refreshTaskChannelMembers(taskID);
-      await reloadTaskChannelState();
-      setMessage("notice", result.completed ? "群成员目录已同步" : "同步请求已提交，渠道恢复后会自动完成");
-    });
-  });
-  document.querySelectorAll<HTMLInputElement>('#task-channel-contacts-form input[name="contact_id"]').forEach(input =>
-    input.addEventListener("change", syncTaskChannelContactSelection),
-  );
-  document.querySelector<HTMLInputElement>("#task-channel-member-search")?.addEventListener("input", event => {
-    state.taskChannelMemberQuery = (event.currentTarget as HTMLInputElement).value;
-    applyTaskChannelMemberFilter();
-  });
-  document.querySelector<HTMLButtonElement>("#task-channel-select-all")?.addEventListener("click", () => {
-    const form = document.querySelector<HTMLFormElement>("#task-channel-contacts-form");
-    if (!form) return;
-    // Only the rows currently visible under the search filter are affected.
-    form.querySelectorAll<HTMLInputElement>('.task-channel-member:not([hidden]) input[name="contact_id"]:not(:disabled)').forEach(input => {
-      input.checked = true;
-    });
-    syncTaskChannelContactSelection();
-  });
-  document.querySelector<HTMLButtonElement>("#task-channel-clear")?.addEventListener("click", () => {
-    const form = document.querySelector<HTMLFormElement>("#task-channel-contacts-form");
-    if (!form) return;
-    form.querySelectorAll<HTMLInputElement>('.task-channel-member:not([hidden]) input[name="contact_id"]:not(:disabled)').forEach(input => {
-      input.checked = false;
-    });
-    syncTaskChannelContactSelection();
-  });
-  document.querySelector<HTMLFormElement>("#task-channel-contacts-form")?.addEventListener("submit", event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    form.querySelector<HTMLElement>("[data-form-error]")?.remove();
-    const values = new FormData(form);
-    const contacts = values.getAll("contact_id").map(value => {
-      const identityID = String(value);
-      return {
-        identity_link_id: identityID,
-        collaboration_role: String(values.get(`role_${identityID}`) || "").trim(),
-      };
-    });
-    void runWithFeedback(event.submitter as HTMLElement | null, "保存中", async () => {
-      await api.updateTaskChannelContacts(taskID, contacts);
-      await reloadTaskChannelState();
-      setMessage("notice", "联调人及身份已保存");
-    }, message => {
-      const feedback = document.createElement("div");
-      feedback.className = "form-error";
-      feedback.dataset.formError = "true";
-      feedback.setAttribute("role", "alert");
-      feedback.textContent = message;
-      form.querySelector("footer")?.before(feedback);
-    });
-  });
   bindTaskPermissionSection();
 }
 
-function bindForm(selector: string, action: (form: FormData) => Promise<void>, pendingLabel = "提交中", refreshAfter = true): void {
+// The last guide create whose result was not known, as the page said it.
+let unknownCreate = {operation: "", message: ""};
+
+// The create of that operation succeeded: its "not known" note no longer
+// holds. (A refusal or conflict replaces the note with its own message.)
+// An answer for another operation leaves it.
+function settleUnknownCreate(operation: string): void {
+  if (!operation || unknownCreate.operation !== operation) return;
+  if (state.error === unknownCreate.message) state.error = "";
+  unknownCreate = {operation: "", message: ""};
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// What a failed create says about the Task. "made": the server names the Task
+// this operation already created (a guide retry with other content, or a
+// create whose later steps failed). "unknown": no answer (network, gateway or
+// server error) or an attempt still in progress, so it may have been created.
+// "refused": the server turned it down and created nothing.
+function createTaskOutcome(error: unknown): {kind: "made"; taskID: string} | {kind: "unknown" | "refused"} {
+  const failure = error as {status?: unknown; code?: unknown; body?: Record<string, unknown>} | null;
+  const status = typeof failure?.status === "number" ? failure.status : 0;
+  const body = failure?.body || {};
+  if (body.kind === "task" && typeof body.object_id === "string" && body.object_id) return {kind: "made", taskID: body.object_id};
+  if (!status || status >= 500 || failure?.code === "onboarding_operation_in_progress") return {kind: "unknown"};
+  return {kind: "refused"};
+}
+
+// How many times each dialog has closed. A submit whose dialog closed while
+// it was out (the owner may have opened it again since) answers an opening
+// that is gone.
+const dialogClosings = new WeakMap<HTMLDialogElement, number>();
+document.addEventListener("close", event => {
+  if (event.target instanceof HTMLDialogElement) dialogClosings.set(event.target, (dialogClosings.get(event.target) || 0) + 1);
+}, true);
+
+// perOpening: an error that comes back after the dialog was closed (and maybe
+// opened again) is only announced; it is not written into the form, which may
+// already hold what the owner typed for a new attempt.
+function bindForm(selector: string, action: (form: FormData) => Promise<void>, pendingLabel = "提交中", refreshAfter = true, options: {perOpening?: boolean} = {}): void {
   document.querySelector<HTMLFormElement>(selector)?.addEventListener("submit", async event => {
     event.preventDefault();
     const form = event.currentTarget;
     if (form.dataset.submitting === "true") return;
     const dialog = form.closest("dialog");
+    const opening = dialog ? dialogClosings.get(dialog) || 0 : 0;
     const submitButton = event.submitter instanceof HTMLButtonElement
       ? event.submitter
       : form.querySelector<HTMLButtonElement>('button[type="submit"]');
@@ -9481,17 +9387,36 @@ function bindForm(selector: string, action: (form: FormData) => Promise<void>, p
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setMessage("error", message);
-      if (dialog?.open) {
+      const sameOpening = !options.perOpening || !dialog || (dialogClosings.get(dialog) || 0) === opening;
+      if (dialog?.open && !sameOpening) {
+        // Opened again while this was out: the form is the owner's new attempt.
+      } else if (dialog?.open) {
         const feedback = document.createElement("div");
         feedback.className = "form-error";
         feedback.dataset.formError = "true";
         feedback.setAttribute("role", "alert");
         feedback.textContent = message;
+        // A create the server already made elsewhere offers that Task.
+        const openTaskID = (error as {openTaskID?: unknown} | null)?.openTaskID;
+        if (typeof openTaskID === "string" && openTaskID) {
+          const open = document.createElement("button");
+          open.type = "button";
+          open.className = "link-button";
+          open.dataset.openOriginalTask = openTaskID;
+          open.textContent = tr("打开原任务");
+          open.addEventListener("click", () => {
+            dialog?.close();
+            void openTask(openTaskID);
+          });
+          feedback.append(" ", open);
+        }
         form.querySelector(".dialog-actions")?.before(feedback);
       } else {
         render();
       }
     } finally {
+      // The form stays busy across closing and opening its dialog again (a
+      // second submit waits for this one), so this only ends this submit.
       delete form.dataset.submitting;
       form.removeAttribute("aria-busy");
       if (submitButton?.isConnected) {
@@ -9715,6 +9640,7 @@ function openEvents(taskID: string, after = 0): void {
       const payload = JSON.parse((event as MessageEvent).data) as {sequence?: number; type?: string};
       const sequence = Number(payload.sequence || 0);
       if (String(payload.type || "").startsWith("mail_")) mailRefreshRequested = true;
+      if (payload.type === "channel_routes_changed" && !(sequence && sequence <= state.taskEventCursor)) refreshTaskChannelRoutes(taskID);
       if (sequence && sequence <= state.taskEventCursor) return;
       state.taskEventCursor = Math.max(state.taskEventCursor, sequence);
     } catch {

@@ -195,7 +195,7 @@ func TestAgentMCPAttachmentUploadAndBoundChannelReply(t *testing.T) {
 		"channel_context": map[string]any{
 			"instance_id": route.InstanceID, "conversation_id": route.ConversationID,
 			"endpoint": domain.ChannelEndpointGroupDigitalHuman, "thread_id": "topic",
-			"route": map[string]any{"mode": "task_route", "target_task_id": task.ID},
+			"route": map[string]any{"mode": "task_route", "target_task_id": task.ID, "route_id": route.ID},
 		},
 	}
 	raw, err := json.Marshal(payload)

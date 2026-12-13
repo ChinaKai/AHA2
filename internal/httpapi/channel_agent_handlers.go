@@ -83,7 +83,7 @@ func (s *Server) agentTaskChannelContacts(writer http.ResponseWriter, request *h
 		return
 	}
 	claims, _ := agentClaimsFromContext(request.Context())
-	destination, contacts, err := s.channels.AgentTaskChannelContacts(request.Context(), claims)
+	destination, contacts, err := s.channels.AgentTaskChannelContacts(request.Context(), claims, request.URL.Query().Get("conversation_id"))
 	if err != nil {
 		writeAgentChannelError(writer, err)
 		return
@@ -108,7 +108,8 @@ func (s *Server) sendAgentTaskChannelMessage(writer http.ResponseWriter, request
 		return
 	}
 	s.audit(request, "agent.channel.outreach", "task", claims.TaskID, map[string]any{
-		"delivery_id": delivery.ID, "mentions": len(payload.MentionIdentityLinkIDs), "attachments": len(payload.AttachmentIDs),
+		"delivery_id": delivery.ID, "conversation_id": delivery.ConversationID,
+		"mentions": len(payload.MentionIdentityLinkIDs), "attachments": len(payload.AttachmentIDs),
 	})
 	writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "delivery": delivery})
 }
@@ -136,6 +137,9 @@ func (s *Server) sendAgentChannelReply(writer http.ResponseWriter, request *http
 }
 
 func writeAgentChannelError(writer http.ResponseWriter, err error) {
+	if writeChannelRouteError(writer, "agent_channel", err) {
+		return
+	}
 	if errors.Is(err, app.ErrAgentCallForbidden) || errors.Is(err, app.ErrAgentTurnInactive) {
 		writeError(writer, http.StatusForbidden, "channel_operation_forbidden")
 		return

@@ -236,6 +236,18 @@ func (s *Store) EnqueueChannelDelivery(ctx context.Context, item domain.ChannelD
 	return scanChannelDelivery(s.db.QueryRowContext(ctx, `SELECT `+channelDeliveryColumns+` FROM channel_delivery_outbox WHERE idempotency_key=?`, item.IdempotencyKey))
 }
 
+// staleRouteSubscriptions selects Task route subscriptions whose binding was
+// unbound, taken over or replaced. Their unsent messages belong to a binding
+// that no longer exists and must not reach the group under the new one. A
+// route released because its Task finished is not stale, so the Task's last
+// replies still go out, until an explicit new binding of the group revokes
+// that subscription (a continuation of the finished Task does not).
+const staleRouteSubscriptions = `
+	SELECT sub.id FROM channel_subscriptions sub
+	JOIN channel_task_routes route ON route.id=sub.route_id
+	WHERE sub.kind='task_route' AND route.state<>'active'
+	  AND (sub.state='revoked' OR NOT (route.state='exited' AND route.exit_reason='` + channelTerminalRouteExitReason + `'))`
+
 func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, limit int, now time.Time, leaseDuration time.Duration) ([]domain.ChannelDelivery, error) {
 	if limit < 1 || limit > 100 {
 		limit = 20
@@ -246,6 +258,11 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='pending',lease_id='',lease_until='',updated_at=? WHERE instance_id=? AND state='leased' AND lease_until<>'' AND lease_until<=?`, timeString(now), instanceID, timeString(now)); err != nil {
+		return nil, err
+	}
+	// Checked at every claim, so a retry or an expired lease is re-checked too.
+	if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='skipped',lease_id='',lease_until='',last_error_code='channel_route_changed',updated_at=?
+		WHERE instance_id=? AND state='pending' AND subscription_id IN (`+staleRouteSubscriptions+`)`, timeString(now), instanceID); err != nil {
 		return nil, err
 	}
 	// Only in-flight rows (pending for backoff and leased for an active
@@ -418,6 +435,15 @@ func (s *Store) ReplayChannelDelivery(ctx context.Context, id, ownerInstanceID s
 	}
 	if original.State != "dead_letter" {
 		return domain.ChannelDelivery{}, fmt.Errorf("delivery is not a dead letter")
+	}
+	if original.SubscriptionID != "" {
+		var stale bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(`+staleRouteSubscriptions+` AND sub.id=?)`, original.SubscriptionID).Scan(&stale); err != nil {
+			return domain.ChannelDelivery{}, err
+		}
+		if stale {
+			return domain.ChannelDelivery{}, &ChannelRouteError{Code: ChannelRouteErrorRouteChanged, Message: "这条消息所属的群绑定已解除或被接管，不能在新绑定上重发"}
+		}
 	}
 	var generation int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(replay_generation),0)+1 FROM channel_delivery_outbox WHERE conversation_id=? AND stream_sequence=?`, original.ConversationID, original.StreamSequence).Scan(&generation); err != nil {
@@ -782,6 +808,11 @@ func validateChannelOutreachThreadAnchor(ctx context.Context, tx *sql.Tx, route 
 			return errors.New("thread anchor receipt belongs to a different Task")
 		}
 	}
+	// The anchor must come from the current binding: an anchor from before the
+	// group was unbound and bound again to the same Task does not qualify.
+	if err := checkTaskReceiptBindingTx(ctx, tx, route.TargetTaskID, receiptID, route); err != nil {
+		return err
+	}
 	payload := decodeJSON(payloadJSON, map[string]any{})
 	if stringValue(payload["thread_id"]) == "" {
 		return errors.New("thread anchor receipt is not in a topic. A thread_id is required. Ordinary quoted replies do not qualify. Use channel_outreach without thread_anchor_receipt_id to post to the group")
@@ -789,7 +820,28 @@ func validateChannelOutreachThreadAnchor(ctx context.Context, tx *sql.Tx, route 
 	return nil
 }
 
+// TaskChannelOutreachRequest is a send without an inbound receipt. When the
+// Task has several routes ConversationID must name one; ExpectedRouteID pins
+// an approved send to the binding the Owner saw.
+type TaskChannelOutreachRequest struct {
+	TaskID, TurnID, RequestID, Purpose, Message string
+	ThreadAnchorReceiptID                       string
+	ConversationID                              string
+	ExpectedRouteID                             string
+	IdentityIDs, AttachmentIDs                  []string
+	At                                          time.Time
+}
+
 func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, requestID, purpose, message, threadAnchorReceiptID string, identityIDs, attachmentIDs []string, at time.Time) (domain.ChannelDelivery, string, bool, error) {
+	return s.EnqueueTaskChannelOutreachTo(ctx, TaskChannelOutreachRequest{
+		TaskID: taskID, TurnID: turnID, RequestID: requestID, Purpose: purpose, Message: message,
+		ThreadAnchorReceiptID: threadAnchorReceiptID, IdentityIDs: identityIDs, AttachmentIDs: attachmentIDs, At: at,
+	})
+}
+
+func (s *Store) EnqueueTaskChannelOutreachTo(ctx context.Context, request TaskChannelOutreachRequest) (domain.ChannelDelivery, string, bool, error) {
+	taskID, turnID, requestID, purpose, message := request.TaskID, request.TurnID, request.RequestID, request.Purpose, request.Message
+	threadAnchorReceiptID, identityIDs, attachmentIDs, at := request.ThreadAnchorReceiptID, request.IdentityIDs, request.AttachmentIDs, request.At
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
@@ -814,11 +866,15 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 			return domain.ChannelDelivery{}, "", false, errors.New("channel outreach requires an Owner Web Turn")
 		}
 	}
-	route, err := scanChannelTaskRoute(tx.QueryRowContext(ctx, `
-		SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason
-		FROM channel_task_routes WHERE target_task_id=? AND state='active'`, taskID))
+	route, _, err := resolveTaskChannelRoute(ctx, tx, taskID, request.ConversationID, true)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
+	}
+	if request.ExpectedRouteID != "" && route.ID != request.ExpectedRouteID {
+		return domain.ChannelDelivery{}, "", false, &ChannelRouteError{
+			Code:    ChannelRouteErrorRouteChanged,
+			Message: "审批时的群聊绑定已变化，消息未发送；请重新申请",
+		}
 	}
 	var endpointKind, conversationStatus, conversationName, instanceStatus, instanceName string
 	if err := tx.QueryRowContext(ctx, `
@@ -872,6 +928,12 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 	conversationItemID := stableStoreID(cardKind, taskID, turnID, requestID)
 	idempotencyKey := "channel-outreach:" + sourceKey
 	if item, lookupErr := scanChannelDelivery(tx.QueryRowContext(ctx, `SELECT `+channelDeliveryColumns+` FROM channel_delivery_outbox WHERE idempotency_key=?`, idempotencyKey)); lookupErr == nil {
+		if item.ConversationID != route.ConversationID {
+			// A retry keeps its first target. Reusing the request ID for
+			// another group would otherwise report the old delivery as if it
+			// had gone to the new one.
+			return domain.ChannelDelivery{}, "", false, errors.New("request_id was already used for a different group in this Turn")
+		}
 		return item, conversationItemID, false, tx.Commit()
 	} else if lookupErr != sql.ErrNoRows {
 		return domain.ChannelDelivery{}, "", false, lookupErr
@@ -885,6 +947,13 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 			return domain.ChannelDelivery{}, "", false, err
 		}
 		payload["reply_to_receipt_id"] = threadAnchorReceiptID
+	}
+	outreachThreadID := ""
+	if threadAnchorReceiptID != "" {
+		var anchorPayload string
+		if err := tx.QueryRowContext(ctx, `SELECT normalized_payload_json FROM channel_inbox_dedup WHERE id=?`, threadAnchorReceiptID).Scan(&anchorPayload); err == nil {
+			outreachThreadID = stringValue(decodeJSON(anchorPayload, map[string]any{})["thread_id"])
+		}
 	}
 	attachments, err := s.bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
 	if err != nil {
@@ -980,7 +1049,8 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 			"purpose": purpose, "message": message, "delivery_id": deliveryID, "delivery_state": "pending",
 			"channel": map[string]any{
 				"conversation_id": route.ConversationID, "display_name": conversationName,
-				"instance_name": instanceName,
+				"instance_name": instanceName, "endpoint_kind": endpointKind,
+				"thread_id": outreachThreadID,
 			},
 			"recipients": recipients,
 		},
@@ -1073,6 +1143,12 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 		taskID, conversationID, instanceID,
 	))
 	if err != nil {
+		return domain.ChannelDelivery{}, "", false, err
+	}
+	// A receipt that arrived under an earlier binding of this conversation
+	// (unbound and bound again, or taken over and returned) is not answered on
+	// the new binding.
+	if err := checkReceiptBindingTx(ctx, tx, inboundReceiptID, stringValue(routeContext["route_id"]), route); err != nil {
 		return domain.ChannelDelivery{}, "", false, err
 	}
 	var endpointKind, conversationStatus, conversationName, instanceStatus, instanceName string
@@ -1265,6 +1341,7 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 			"channel": map[string]any{
 				"conversation_id": conversationID, "display_name": conversationName,
 				"instance_name": instanceName, "endpoint_kind": endpointKind,
+				"thread_id": stringValue(channelContext["thread_id"]),
 			},
 			"recipient": map[string]any{
 				"identity_link_id": recipientID, "display_name": recipientName, "is_bot": recipientIsBot,
@@ -1294,3 +1371,91 @@ func compactChannelReply(message string) string {
 }
 
 func isNoRows(err error) bool { return errors.Is(err, sql.ErrNoRows) }
+
+var errReceiptFromEarlierBinding = &ChannelRouteError{
+	Code:    ChannelRouteErrorRouteChanged,
+	Message: "这条消息来自该群之前的一次绑定，绑定已变化，不在新绑定上回复",
+}
+
+// errReceiptBindingUnknown refuses a record that never named its binding
+// (written before bindings were recorded). Time order, the number of bound
+// groups or the Task alone cannot prove which binding it came from.
+var errReceiptBindingUnknown = &ChannelRouteError{
+	Code:    ChannelRouteErrorRouteChanged,
+	Message: "无法确认这条记录属于该群的当前绑定（旧记录没有记下绑定），不在当前绑定上处理；请在当前绑定下重新发送或重新申请",
+}
+
+type rowQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// channelReceiptContextRouteTx returns the binding recorded on the Task inbox
+// row the receipt was first delivered as (not a later approval continuation
+// that reuses the receipt ID).
+func channelReceiptContextRouteTx(ctx context.Context, q rowQueryer, taskID, receiptID string) (string, error) {
+	var routeID sql.NullString
+	err := q.QueryRowContext(ctx, `
+		SELECT json_extract(payload_json,'$.channel_context.route.route_id') FROM agent_inbox
+		WHERE task_id=? AND json_valid(payload_json)
+		  AND json_extract(payload_json,'$.channel_receipt_id')=?
+		  AND json_type(payload_json,'$.channel_context.permission_request') IS NULL
+		ORDER BY sequence ASC LIMIT 1`, taskID, receiptID).Scan(&routeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return strings.TrimSpace(routeID.String), err
+}
+
+// channelReceiptRouteTx returns the binding a receipt arrived under: the
+// route_id its own message context recorded, or else the one on its group
+// receipt row. "" means the binding cannot be proven.
+func channelReceiptRouteTx(ctx context.Context, q rowQueryer, receiptID, contextRouteID string) (string, error) {
+	if routeID := strings.TrimSpace(contextRouteID); routeID != "" {
+		return routeID, nil
+	}
+	var routeID sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT route_id FROM channel_group_receipts WHERE receipt_id=?`, receiptID).Scan(&routeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return strings.TrimSpace(routeID.String), err
+}
+
+// checkReceiptBindingTx confirms a receipt belongs to the binding it would be
+// answered on. Only a recorded route ID proves it: from the message context,
+// or else from the group receipt row. A receipt that names neither is refused.
+func checkReceiptBindingTx(ctx context.Context, q rowQueryer, receiptID, contextRouteID string, route domain.ChannelTaskRoute) error {
+	routeID, err := channelReceiptRouteTx(ctx, q, receiptID, contextRouteID)
+	if err != nil {
+		return err
+	}
+	switch routeID {
+	case "":
+		return errReceiptBindingUnknown
+	case route.ID:
+		return nil
+	}
+	return errReceiptFromEarlierBinding
+}
+
+// checkTaskReceiptBindingTx is checkReceiptBindingTx for a receipt the caller
+// only knows by ID: the route comes from the Task's own inbox row for it.
+func checkTaskReceiptBindingTx(ctx context.Context, q rowQueryer, taskID, receiptID string, route domain.ChannelTaskRoute) error {
+	contextRouteID, err := channelReceiptContextRouteTx(ctx, q, taskID, receiptID)
+	if err != nil {
+		return err
+	}
+	return checkReceiptBindingTx(ctx, q, receiptID, contextRouteID, route)
+}
+
+// ChannelReceiptOnRoute reports whether a Task's inbound receipt arrived under
+// the given binding, by the same rules a reply follows. Owner-approved
+// permission continuations use it so an approval made after the group was
+// unbound and bound again does not carry over to the new binding.
+func (s *Store) ChannelReceiptOnRoute(ctx context.Context, taskID, receiptID, routeID string) (bool, error) {
+	err := checkTaskReceiptBindingTx(ctx, s.db, taskID, receiptID, domain.ChannelTaskRoute{ID: routeID})
+	if errors.Is(err, errReceiptFromEarlierBinding) || errors.Is(err, errReceiptBindingUnknown) {
+		return false, nil
+	}
+	return err == nil, err
+}

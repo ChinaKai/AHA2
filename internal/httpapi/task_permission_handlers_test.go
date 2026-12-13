@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,7 +19,8 @@ import (
 // the follow-up Turn can answer the group instead of stopping at AHA Web.
 func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	dbPath := filepath.Join(t.TempDir(), "aha2.db")
+	database, err := store.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +125,8 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, conversation.ID, task.ID, now); err != nil {
+	activeRoute, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, conversation.ID, task.ID, now)
+	if err != nil {
 		t.Fatal(err)
 	}
 	receipt, _, err := database.ReceiveChannelInbox(ctx, domain.ChannelInboxReceipt{
@@ -134,6 +137,18 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 		OccurredAt: now, ReceivedAt: now, ProcessedAt: now,
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	// Group intake records the binding a message arrived under; that row is
+	// what proves the request belongs to the active binding.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`INSERT INTO channel_group_receipts
+		(receipt_id,conversation_id,route_id,target_task_id,thread_id,batch_id,ready_ms)
+		VALUES (?,?,?,?,'','permission-batch',0)`, receipt.ID, conversation.ID, activeRoute.ID, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	request, err := appService.CreateTaskPermissionRequest(ctx, app.TaskPermissionRequestInput{
@@ -169,7 +184,7 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 		permission["applicant_identity_link_id"] != "permission-member" {
 		t.Fatalf("web approval continuation channel context=%#v", channelContext)
 	}
-	binding, err := database.ChannelDocumentRoute(ctx, task.ID)
+	binding, err := database.ChannelDocumentRoute(ctx, task.ID, turn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +196,7 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 	seedDocumentInbox(t, harness, task, turn, "channel", "channel_group_message", `{
 		"channel_context":{
 			"instance_id":"permission-instance","conversation_id":"permission-conversation",
-			"inbound_receipt_id":"different-live-request","route":{"mode":"task_route"},
+			"inbound_receipt_id":"different-live-request","route":{"mode":"task_route","route_id":"`+activeRoute.ID+`"},
 			"actor":{"identity_link_id":"permission-member","role":"participant","is_owner":false}
 		}
 	}`, true)

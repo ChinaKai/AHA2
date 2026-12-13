@@ -144,10 +144,22 @@ Task Agent 运行时的模型源切换（Owner `PATCH /api/v1/tasks/{id}/agents/
 [Task Agent 模型源配置](task-agent-model-source.md)。跨模型源切换必须显式指定
 `model_source` 或目录中的 `model_id`；被拒绝或未产生变化的请求会返回明确状态，不会静默成功。
 
-## Task 主渠道主动联系
+## Task 渠道主动联系
 
-Owner 在 AHA Web 发起本轮，并明确要求将消息或附件发到当前 Task 的群聊主渠道时，Main 使用
-`aha2_channel.channel_outreach`。群聊主渠道必须处于活动状态，宠物 Task 和渠道来源的 Turn
+一个普通 Task 可以同时绑定多个已登记的群聊（同一渠道实例或不同实例），按实例和会话识别，
+不按群名；同一群同一时间仍只接一个 Task，Owner 私聊与群聊互斥。这些群共享同一个 Task 的
+工作上下文，服务端不会在群之间自动转述、广播或镜像。回复群消息（`channel_reply`）按回执
+回到原群、原话题，不需要选群；回执固定在收到时的绑定上，群被解绑重绑或接管后，用旧回执
+回复（包括重试）会以 `channel_route_changed` 拒绝。
+
+主动发送和联系人查询必须明确目标群：Task 只绑定一个群时可以省略 `conversation_id`
+（兼容旧调用）；绑定多个群时必须传 Owner 指定的 `conversation_id`，缺省返回
+`channel_target_required`，传入未绑定或已解绑的群返回 `channel_target_invalid`，两者都附带
+`targets` 列表，服务端不会猜第一个或最近活跃的群。@ 的联系人和话题锚点回执都必须属于目标群。
+发送入队时固定目标群；同一 `request_id` 重试只返回第一次的投递，换群必须用新的 `request_id`。
+
+Owner 在 AHA Web 发起本轮，并明确要求将消息或附件发到当前 Task 的某个群时，Main 使用
+`aha2_channel.channel_outreach`。目标群必须处于活动状态，宠物 Task 和渠道来源的 Turn
 没有该工具。Web Turn 中途收到渠道消息后，主动外发工具也会收起，仍可用 `channel_reply`
 和收到的 `inbound_receipt_id` 回复原消息。
 
@@ -160,7 +172,8 @@ Owner 在本轮 Web 明确要求回复已有话题时，传入 `thread_anchor_re
 同一轮重用同一个 `request_id` 会返回第一次投递的 ID，即使正文或锚点已经改过。发送新消息或更换锚点时使用新的 `request_id`。
 `channel_outreach_mcp` 能力标志表示该 MCP 当前可用，`channel_outreach` 能力标志仍对应下面的 HTTP 接口。
 
-普通 Task 已连接群聊主渠道后，活动 Main Turn 可读取 Owner 在 Task 渠道右栏选定的联调人，
+普通 Task 已连接群聊后，活动 Main Turn 可读取 Owner 在 Task 渠道右栏为某个群选定的联调人
+（`GET .../contacts?conversation_id=<群>`，多群时必填），
 包括显示名、联调身份和是否机器人，并发送一条持久化的主动协调消息：
 
 ```text
@@ -176,12 +189,13 @@ POST /api/v1/agent/channel/reply-decision
   "request_id": "firmware-api-blocker-1",
   "purpose": "blocker",
   "message": "接口返回字段与约定不一致，请确认最终契约和可联调时间。",
+  "conversation_id": "channel_conversation_example",
   "mention_identity_link_ids": ["channel_identity_example"],
   "attachment_ids": ["attachment_example"]
 }
 ```
 
-联系人必须来自当前 Task 的活动群聊主渠道，并且已经被 Owner 在渠道界面明确绑定；不要求
+联系人必须来自目标群，并且已经被 Owner 在渠道界面为这个群明确绑定；不要求
 联系人此前发言。服务端只向 Agent 暴露内部 identity link 和显示名，飞书原始用户 ID 仅在
 渠道投递边界内解析。HTTP 端点最多接收 8 个当前 Task 的草稿附件；正文和原生
 图片/文件按顺序投递。`purpose` 只接受 `blocker`；相同 Turn 使用相同 `request_id` 重试不会

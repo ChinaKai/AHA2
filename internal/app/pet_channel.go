@@ -297,7 +297,10 @@ func (s *Service) PetRequestChannelEnabled(ctx context.Context, instanceID strin
 }
 
 type PetChannelSendInput struct {
-	TaskID                 string   `json:"task_id"`
+	TaskID string `json:"task_id"`
+	// ConversationID names the target group; required when the Task is bound
+	// to several groups.
+	ConversationID         string   `json:"conversation_id"`
 	Reason                 string   `json:"reason"`
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
@@ -350,9 +353,12 @@ func (s *Service) PetRequestChannelSend(ctx context.Context, input PetChannelSen
 	if task.ReadOnly {
 		return domain.PetApproval{}, fmt.Errorf("该 Task 只读")
 	}
-	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, task.ID)
+	route, target, err := s.store.ResolveTaskChannelRoute(ctx, task.ID, input.ConversationID, true)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.PetApproval{}, fmt.Errorf("该 Task 没有绑定群聊，请先绑定渠道")
+	}
 	if err != nil {
-		return domain.PetApproval{}, fmt.Errorf("该 Task 没有活动渠道路由，请先绑定渠道")
+		return domain.PetApproval{}, err
 	}
 	ownerID, err := s.store.PrimaryOwnerID(ctx)
 	if err != nil {
@@ -401,16 +407,22 @@ func (s *Service) PetRequestChannelSend(ctx context.Context, input PetChannelSen
 	}
 	requestID := domain.NewID("pet_channel_send")
 	turnID := "pet_channel_" + requestID
+	// The approval fixes the target group and the binding the Owner sees.
+	// Delivery refuses a group that was unbound, rebound or taken over since.
 	payload, _ := json.Marshal(map[string]any{
 		"task_id": task.ID, "request_id": requestID, "turn_id": turnID,
 		"purpose": "blocker", "message": message,
 		"mention_identity_link_ids": mentions, "mention_display_names": names,
 		"mention_none": input.MentionNone, "attachment_ids": input.AttachmentIDs,
+		"conversation_id": route.ConversationID, "route_id": route.ID,
+		"instance_id": route.InstanceID, "instance_name": target.InstanceName,
+		"channel_display_name": destination.DisplayName,
 	})
+	targetLabel := target.Label()
 	return s.CreatePetApproval(ctx, PetApprovalInput{
 		Kind:    "external_channel_send",
-		Title:   "对外渠道发送：" + destination.DisplayName,
-		Summary: fmt.Sprintf("宠物申请向渠道「%s」发送消息：%s", destination.DisplayName, truncateAssistantText(message, 300)),
+		Title:   "对外渠道发送：" + targetLabel,
+		Summary: fmt.Sprintf("宠物申请向渠道「%s」发送消息：%s", targetLabel, truncateAssistantText(message, 300)),
 		Reason:  reasonText, Risk: "high", Payload: string(payload),
 	})
 }

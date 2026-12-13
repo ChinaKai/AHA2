@@ -65,6 +65,43 @@ type liveInboxEligibility struct {
 	turn         liveInboxTurn
 	anchor       liveChannelTopic
 	anchorLoaded bool
+	source       string
+	sourceLoaded bool
+}
+
+// liveChannelSource is the group conversation and topic of channel input and
+// "" otherwise. A Turn takes group input from one source only: the first group
+// item it received fixes it, and Web, private-chat and other input keep
+// joining any Turn as before. It matches the scheduler's batch split, so a
+// live group message never joins a Turn the scheduler would not have batched
+// it with.
+func liveChannelSource(payload map[string]any) string {
+	channelContext, _ := payload["channel_context"].(map[string]any)
+	if len(channelContext) == 0 || stringValue(channelContext["endpoint"]) != domain.ChannelEndpointGroupDigitalHuman {
+		return ""
+	}
+	return "channel\x00" + stringValue(channelContext["conversation_id"]) + "\x00" + stringValue(channelContext["thread_id"])
+}
+
+var liveChannelSourceQuery = `
+	SELECT payload_json FROM agent_inbox
+	WHERE sequence IN (` + turnInboxScope + `)
+	  AND json_extract(payload_json,'$.channel_context.endpoint')=?5
+	ORDER BY sequence LIMIT 1`
+
+func (eligibility *liveInboxEligibility) loadSource(ctx context.Context, tx *sql.Tx, taskID, agentID string) error {
+	if eligibility.sourceLoaded {
+		return nil
+	}
+	var payloadJSON string
+	err := tx.QueryRowContext(ctx, liveChannelSourceQuery, taskID, agentID, eligibility.turn.batchID, eligibility.turn.id,
+		domain.ChannelEndpointGroupDigitalHuman).Scan(&payloadJSON)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	eligibility.source = liveChannelSource(decodeJSON(payloadJSON, map[string]any{}))
+	eligibility.sourceLoaded = true
+	return nil
 }
 
 const liveInboxCandidatePageSize = 50
@@ -108,7 +145,30 @@ func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sq
 		return "round_mismatch", nil
 	}
 	switch item.SourceKind {
-	case "owner_message", "peer_task_message":
+	case "owner_message":
+		// Groups without topic batching and permission continuations submit
+		// owner_message with group provenance. A Turn without group input
+		// takes the first one; after that only the same group and topic join.
+		// Web and private-chat input keep steering any Turn as before.
+		source := liveChannelSource(item.Payload)
+		if source == "" {
+			return "", nil
+		}
+		// One source rule for both group entry points, so a group message
+		// and a group owner_message from another group never share a Turn.
+		if reason, err := eligibility.sourceMismatch(ctx, tx, item, source); reason != "" || err != nil {
+			return reason, err
+		}
+		if err := eligibility.loadAnchor(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
+			return "", err
+		}
+		if anchor := eligibility.anchor; anchor.conversationID != "" &&
+			source != "channel\x00"+anchor.conversationID+"\x00"+anchor.threadID {
+			return "channel_source_mismatch", nil
+		}
+		eligibility.source = source
+		return "", nil
+	case "peer_task_message":
 		return "", nil
 	case "agent_result", "agent_error":
 		if item.TargetAgentID != "main" {
@@ -157,6 +217,12 @@ func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context,
 	if anchor := eligibility.anchor; anchor.conversationID != "" && anchor != incoming {
 		return "channel_topic_mismatch", nil
 	}
+	// Group owner_messages (permission continuations, groups without topic
+	// batching) count as this Turn's source too.
+	source := "channel\x00" + incoming.conversationID + "\x00" + incoming.threadID
+	if reason, err := eligibility.sourceMismatch(ctx, tx, item, source); reason != "" || err != nil {
+		return reason, err
+	}
 	decision, _, err := channelTopicDecisionTx(ctx, tx, eligibility.turn.id, incoming.conversationID, incoming.threadID)
 	if err != nil {
 		return "", err
@@ -170,8 +236,21 @@ func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context,
 	}
 	if err == nil {
 		eligibility.anchor = incoming
+		eligibility.source = source
 	}
 	return "", err
+}
+
+// sourceMismatch reports a group source other than the one this Turn already
+// took, from earlier claims or earlier in this claim.
+func (eligibility *liveInboxEligibility) sourceMismatch(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem, source string) (string, error) {
+	if err := eligibility.loadSource(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
+		return "", err
+	}
+	if eligibility.source != "" && eligibility.source != source {
+		return "channel_source_mismatch", nil
+	}
+	return "", nil
 }
 
 func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, turnID string, after int64, limit int, wait bool) ([]domain.AgentInboxItem, error) {

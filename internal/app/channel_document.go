@@ -98,14 +98,14 @@ func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallC
 	if !pet && !ordinaryChannelDocumentAgent(call.Task, call.Turn.AgentID) {
 		return channelDocumentAccess{}, false
 	}
-	binding, err := s.store.ChannelDocumentRoute(ctx, call.Task.ID)
+	binding, err := s.store.ChannelDocumentRoute(ctx, call.Task.ID, call.Turn)
 	if err != nil {
 		return channelDocumentAccess{}, false
 	}
 	access := channelDocumentAccess{boundID: binding.InstanceID}
 	if write {
 		scope, err := s.store.ChannelDocumentWriteTurnScope(ctx, call.Turn, binding)
-		if err != nil {
+		if err != nil || (binding.Ambiguous && !scope.OwnerOnly) {
 			return channelDocumentAccess{}, false
 		}
 		access.crossInstance = scope.OwnerOnly
@@ -114,6 +114,11 @@ func (s *Service) channelDocumentTurnAccess(ctx context.Context, call AgentCallC
 		return access, true
 	}
 	access.crossInstance, err = s.store.ChannelDocumentTurnScope(ctx, call.Turn, binding)
+	// Routes on several instances leave no default bot. Only an Owner Web
+	// Turn, which may pick an instance explicitly, keeps access.
+	if binding.Ambiguous && !access.crossInstance {
+		return channelDocumentAccess{}, false
+	}
 	return access, err == nil
 }
 

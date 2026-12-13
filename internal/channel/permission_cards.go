@@ -54,11 +54,36 @@ func (s *Service) resolveTaskPermissionCardAction(
 	if decision == "" {
 		return fmt.Errorf("invalid permission decision")
 	}
-	resolved, changed, err := s.application.ResolveTaskPermissionRequest(
-		ctx, request.ID, decision, identity.ID, identity.DisplayName, "decided in channel group",
+	// An approval continues on the group's current binding, so the request
+	// must have been raised under it. One from before an unbind and rebind or
+	// a takeover, or an old record that never named its binding, is refused
+	// and stays pending; it has to be raised again. The store decides this in
+	// the transaction that writes the approval, so a binding change that
+	// commits first cannot slip in between, and a Task it cannot read refuses
+	// the approval. A terminal Task gets no continuation; its approval is
+	// only recorded below.
+	var (
+		resolved  domain.TaskPermissionRequest
+		changed   bool
+		continues bool
+		route     domain.ChannelTaskRoute
 	)
-	if err != nil {
-		return err
+	if decision == "approve" {
+		approval, approveErr := s.store.ApproveChannelTaskPermissionRequest(
+			ctx, request.ID, action.ConversationID, identity.ID, identity.DisplayName, "decided in channel group",
+			app.TaskAcceptsApprovalResultWake, s.now().UTC(),
+		)
+		if approveErr != nil {
+			return approveErr
+		}
+		resolved, changed, continues, route = approval.Request, approval.Changed, approval.Continues, approval.Route
+	} else {
+		resolved, changed, err = s.application.ResolveTaskPermissionRequest(
+			ctx, request.ID, decision, identity.ID, identity.DisplayName, "decided in channel group",
+		)
+		if err != nil {
+			return err
+		}
 	}
 	if !changed {
 		return fmt.Errorf("permission request is no longer pending")
@@ -95,8 +120,7 @@ func (s *Service) resolveTaskPermissionCardAction(
 		Decider: identity.DisplayName, At: s.now().UTC(),
 	}) + fmt.Sprintf(" 申请人：%s。请继续执行已授权的动作：%s。不要扩大范围，完成后向渠道汇报结果。",
 		resolved.ApplicantName, resolved.Action)
-	task, taskErr := s.store.Task(ctx, resolved.TaskID)
-	if taskErr != nil || !app.TaskAcceptsApprovalResultWake(task.Status) {
+	if !continues {
 		// A terminal Task cannot run the continuation. Keep the same result as
 		// history only and do not disturb the state machine. The receipt must
 		// still finish processing; no continuation message consumes it here.
@@ -120,7 +144,7 @@ func (s *Service) resolveTaskPermissionCardAction(
 			"identity_link_id": identity.ID, "role": "owner",
 			"display_name": identity.DisplayName, "is_bot": false,
 		},
-		"route":              map[string]any{"mode": "task_route", "target_task_id": resolved.TaskID},
+		"route":              map[string]any{"mode": "task_route", "target_task_id": resolved.TaskID, "route_id": route.ID},
 		"inbound_receipt_id": receipt.ID,
 		// The approval Turn answers the applicant's original request, not the
 		// Owner's card click. Keep enough context for the reply to quote that

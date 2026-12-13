@@ -230,11 +230,21 @@ type ProxyRuntime interface {
 // channel sends are executed only after an owner approval, so the pet service
 // needs a narrow send path that does not depend on an Agent API Turn token.
 type PetChannelSender interface {
-	SendPetTaskChannelMessage(ctx context.Context, taskID, turnID, requestID, purpose, message string, mentionIDs, attachmentIDs []string, at time.Time) (domain.ChannelDelivery, error)
+	SendPetTaskChannelMessage(ctx context.Context, send PetChannelSendRequest) (domain.ChannelDelivery, error)
 	SetInstanceEnabled(ctx context.Context, ownerID, id string, enabled bool, expectedRevision int) (domain.ChannelInstance, error)
 	ResetBinding(ctx context.Context, ownerID, id string, expectedRevision int) (domain.ChannelInstance, error)
 	ArchiveInstance(ctx context.Context, ownerID, id string, expectedRevision int) (domain.ChannelInstance, error)
 	PurgeInstance(ctx context.Context, ownerID, id string, expectedRevision int) (domain.ChannelInstance, error)
+}
+
+// PetChannelSendRequest is an Owner-approved pet send. ConversationID and
+// RouteID are the target fixed when the approval was created; delivery
+// rechecks that the same route is still active.
+type PetChannelSendRequest struct {
+	TaskID, TurnID, RequestID, Purpose, Message string
+	ConversationID, RouteID                     string
+	MentionIDs, AttachmentIDs                   []string
+	At                                          time.Time
 }
 
 // PetSecurityApplier applies an owner-approved security settings change to the

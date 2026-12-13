@@ -427,11 +427,26 @@ function renderOrchestrationCard(item: ConversationItem, detail: TaskDetail): st
   return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item, detail.turns])}" class="aha-orchestration-card"><header><strong>${icon("bot")}AHA 系统路由</strong><time>${time}</time></header><p>${escapeHTML(item.summary || `AHA 已向 ${agentIDs.length} 个子 Agent 路由任务`)}</p><div>${rows}</div></article>`;
 }
 
+// A Task can be bound to several groups, possibly with the same name, so cards
+// name the channel instance, the group and, when present, the topic.
+export function channelTargetLabel(channel: Record<string, unknown>, fallback: string, withConversationTag = false): string {
+  const instance = String(channel.instance_name || "").trim();
+  const name = String(channel.display_name || channel.chat_display_name || "").trim();
+  const thread = String(channel.thread_id || "").trim();
+  const conversationID = String(channel.conversation_id || "").trim();
+  const parts = [instance, name].filter(Boolean);
+  if (!parts.length) parts.push(fallback);
+  // The same tag the channel panel shows for same-name groups.
+  if (withConversationTag && conversationID) parts.push(`#${conversationID.slice(-6)}`);
+  if (thread) parts.push(`${tr("话题")} ${thread.slice(-8)}`);
+  return parts.join(" · ");
+}
+
 function renderChannelOutreachCard(item: ConversationItem): string {
   const payload = item.payload || {};
   const recipients = Array.isArray(payload.recipients) ? payload.recipients as Array<Record<string, unknown>> : [];
   const channel = payload.channel && typeof payload.channel === "object" ? payload.channel as Record<string, unknown> : {};
-  const destination = String(channel.display_name || channel.instance_name || "群聊主渠道");
+  const destination = channelTargetLabel(channel, "群聊", true);
   const message = String(payload.message || item.summary || "");
   const purposeLabel = payload.purpose === "owner_request" ? "按 Owner 要求发送" : "阻塞协调";
   const status = channelDeliveryStateLabel(String(payload.delivery_state || "pending"));
@@ -440,14 +455,14 @@ function renderChannelOutreachCard(item: ConversationItem): string {
     const role = String(recipient.collaboration_role || (recipient.is_bot ? "机器人" : "群成员"));
     return `<div><strong>${escapeHTML(name)}</strong><span>${escapeHTML(role)}</span><b>${escapeHTML(status)}</b></div>`;
   }).join("");
-  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 主动路由</strong><span>${purposeLabel}</span><time>${systemCardTime(item)}</time></header><p>${escapeHTML(message)}</p><div>${rows || `<div><strong>${escapeHTML(destination)}</strong><span>群聊主渠道</span><b>${escapeHTML(status)}</b></div>`}</div></article>`;
+  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 主动路由</strong><span>${purposeLabel}</span><time>${systemCardTime(item)}</time></header>${rows ? `<p class="aha-channel-route-target" data-i18n-ignore>${escapeHTML(destination)}</p>` : ""}<p>${escapeHTML(message)}</p><div>${rows || `<div><strong>${escapeHTML(destination)}</strong><span>群聊</span><b>${escapeHTML(status)}</b></div>`}</div></article>`;
 }
 
 function renderChannelReplyCard(item: ConversationItem, repeatedReply: boolean): string {
   const payload = item.payload || {};
   const channel = payload.channel && typeof payload.channel === "object" ? payload.channel as Record<string, unknown> : {};
   const recipient = payload.recipient && typeof payload.recipient === "object" ? payload.recipient as Record<string, unknown> : {};
-  const destination = String(channel.display_name || channel.instance_name || "外部渠道");
+  const destination = channelTargetLabel(channel, "外部渠道");
   const recipientName = String(recipient.display_name || "渠道参与者");
   const endpointKind = String(channel.endpoint_kind || "");
   const sourceLabel = endpointKind === "group_digital_human" ? "群聊" : endpointKind === "assistant_dm" ? "私聊" : "渠道";
@@ -467,7 +482,7 @@ function channelReplyBody(message: string, label = "", collapsed = false): strin
 function renderChannelRouteCard(item: ConversationItem, repeatedReply: boolean): string {
   const payload = item.payload || {};
   const channel = payload.channel && typeof payload.channel === "object" ? payload.channel as Record<string, unknown> : {};
-  const destination = String(channel.display_name || channel.instance_name || "外部渠道");
+  const destination = channelTargetLabel(channel, "外部渠道");
   if (payload.status_card === true) {
     const messageStatus = String(payload.message_status || "");
     const reason = String(payload.status_reason || "");

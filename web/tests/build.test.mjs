@@ -246,17 +246,20 @@ test("forms and action groups stay aligned without narrow-window button distorti
   assert.match(styles, /@container ui-viewport \(max-width:\s*360px\)[\s\S]*?\.hardware-terminal-keys \{[^}]*grid-template-columns:\s*repeat\(4,minmax\(0,1fr\)\);[^}]*overflow:\s*visible/);
 });
 
-test("task channel selector explains and confirms occupied destination takeover", async () => {
+test("task channel panel explains takeover, private-chat exclusivity and shared context before binding", async () => {
   const main = await readFile(resolve(import.meta.dirname, "..", "src", "main.ts"), "utf8");
-  assert.match(main, /const options = result\.destinations\.map\(item =>/);
-  assert.match(main, /const occupied = Boolean\(item\.target_task_id && item\.target_task_id !== taskID\)/);
-  assert.match(main, /item\.target_task_code \|\| item\.target_task_name \|\| "其他 Task"/);
-  assert.match(main, /将从 \$\{occupiedBy\} 接管/);
-  assert.match(main, /const takeover = Boolean\(destination\?\.target_task_id/);
-  assert.match(main, /连接后会从原 Task 自动解绑并接管/);
-  assert.match(main, /Task 主渠道已连接，原 Task 已自动解绑/);
-  assert.match(main, /!result\.destinations\.length \|\| currentDestination \? "disabled" : ""/);
-  assert.doesNotMatch(main, /const available = result\.destinations\.filter/);
+  const panel = await readFile(resolve(import.meta.dirname, "..", "src", "task_channel_panel.ts"), "utf8");
+  // Already bound conversations are not offered again; occupied ones say who holds them.
+  assert.match(panel, /result\.destinations\.filter\(item => !bound\.has\(item\.conversation_id\)\)/);
+  assert.match(panel, /const occupied = Boolean\(item\.target_task_id && item\.target_task_id !== view\.taskID\)/);
+  assert.match(panel, /item\.target_task_code \|\| item\.target_task_name \|\| "其他 Task"/);
+  assert.match(panel, /只转移这个群，不影响两个 Task 的其他绑定/);
+  assert.match(panel, /Owner 私聊不能与群聊同时绑定到一个 Task，继续会解除/);
+  assert.match(panel, /这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
+  assert.match(panel, /channel_route_occupant_changed/);
+  // The old single-route switch that replaced the previous channel is gone.
+  assert.doesNotMatch(main, /切换后旧渠道将停止接收该 Task 的回复/);
+  assert.doesNotMatch(panel, /切换后旧渠道将停止接收该 Task 的回复/);
 });
 
 test("channel lifecycle renders active and retired actions with guarded purge", async () => {
@@ -1205,15 +1208,18 @@ test("sidebar shows service version and live uptime", async () => {
 test("task detail can bind one primary private or group channel", async () => {
   const root = resolve(import.meta.dirname, "..");
   const script = await readFile(resolve(root, "build", "app.js"), "utf8");
+  const panel = await readFile(resolve(root, "build", "task_channel_panel.js"), "utf8");
   const api = await readFile(resolve(root, "build", "api.js"), "utf8");
   const conversation = await readFile(resolve(root, "build", "conversation_ui.js"), "utf8");
   const styles = await readFile(resolve(root, "build", "styles.css"), "utf8");
-  for (const marker of ["task-channel-route-form", "disconnect-task-channel", "task-channel-contacts-form", "群聊成员", "勾选加入联调 · Agent 只会看到这里的人", "同步群成员", "保存联调人", "task-channel-member-role", "refresh-task-channel-members"]) {
-    assert.match(script, new RegExp(marker));
+  for (const marker of ["task-channel-route-form", "data-task-channel-unbind", "data-task-channel-select", "task-channel-contacts-form", "群聊成员", "勾选加入联调 · Agent 只会看到这里的人", "同步群成员", "保存联调人", "task-channel-member-role", "refresh-task-channel-members"]) {
+    assert.match(panel, new RegExp(marker));
   }
-  assert.match(script, /同时 @ 当前渠道机器人和目标机器人/);
+  assert.match(panel, /同时 @ 当前渠道机器人和目标机器人/);
+  assert.match(script, /import\("\.\/task_channel_panel\.js\?v=[0-9a-f]+"\)/);
   assert.doesNotMatch(script, /task-channel-route-dialog/);
   assert.doesNotMatch(script, /可 @ 联调人/);
+  assert.doesNotMatch(panel, /可 @ 联调人/);
   assert.match(script, /renderTaskToolPanel\([\s\S]*?taskChannelPanelHTML\(\)/);
   assert.match(api, /\/tasks\/\$\{encodeURIComponent\(id\)\}\/channel-routes/);
   assert.match(api, /channel-members:refresh/);
@@ -1241,10 +1247,16 @@ test("task channel saves preserve drafts and stale loads cannot overwrite curren
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
   assert.match(main, /let taskChannelLoadVersion = 0/);
   assert.match(main, /const loadVersion = \+\+taskChannelLoadVersion/);
+  const panel = await readFile(resolve(root, "src", "task_channel_panel.ts"), "utf8");
   assert.match(main, /loadVersion !== taskChannelLoadVersion/);
-  assert.match(main, /form\.querySelector<HTMLElement>\("\[data-form-error\]"\)\?\.remove\(\)/);
-  assert.match(main, /feedback\.dataset\.formError = "true"/);
-  assert.match(main, /form\.querySelector\("footer"\)\?\.before\(feedback\)/);
+  assert.match(panel, /form\.querySelector<HTMLElement>\("\[data-form-error\]"\)\?\.remove\(\)/);
+  assert.match(panel, /feedback\.dataset\.formError = "true"/);
+  assert.match(panel, /form\.querySelector\("footer"\)\?\.before\(feedback\)/);
+  // A save names the group and binding the form was drawn for, never the current selection.
+  assert.match(panel, /data-conversation-id="\$\{escapeHTML\(route\.conversation_id\)\}"/);
+  assert.match(panel, /api\.updateTaskChannelContacts\(taskID, contacts, conversationID, routeID\)/);
+  // Switching Tasks forgets the selected group.
+  assert.match(main, /state\.taskChannelSelected = "";/);
 });
 
 test("built web contains responsive application", async () => {
@@ -2988,7 +3000,13 @@ test("task creation supports manual draft and explicit start", async () => {
   assert.match(main, /if \(state\.selectedTask\.task\.status === "draft"\) \{[\s\S]{0,160}state\.taskContext = null;[\s\S]{0,80}render\(\);[\s\S]{0,80}return;/);
   assert.doesNotMatch(main, /id="task-clone-source"/);
   assert.doesNotMatch(main, /旧任务配置/);
-  assert.doesNotMatch(main, /clone_warnings/);
+  // Continuing channels is its own lazy module: the pick is checked before
+  // the create request, and a warning after the Task exists says it was created.
+  assert.match(main, /taskChannelHandoffPayload\(handoff, String\(payload\.start_mode/);
+  // It keeps a start failure said just before it: started and handed off
+  // are separate facts.
+  // The handoff module names the part that was not copied (channels, hardware).
+  assert.match(main, /result\.clone_warnings\?\.length\) \{[\s\S]{0,400}module\.cloneWarningsText\(result\.clone_warnings\)[\s\S]{0,160}setMessage\("error", result\.start_error && state\.error \? `\$\{state\.error\}；\$\{warning\}` : warning\)/);
   assert.match(api, /\/tasks\/\$\{encodeURIComponent\(id\)\}\/start/);
 });
 
@@ -3495,6 +3513,7 @@ test("task detail renders owner permission request decisions inside the channel 
 test("task channel page is a compact member picker with pending approvals", async () => {
   const root = resolve(import.meta.dirname, "..");
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
+  const panel = await readFile(resolve(root, "src", "task_channel_panel.ts"), "utf8");
   const styles = await readFile(resolve(root, "src", "styles.css"), "utf8");
   const i18n = await readFile(resolve(root, "src", "i18n.ts"), "utf8");
   for (const marker of [
@@ -3502,9 +3521,13 @@ test("task channel page is a compact member picker with pending approvals", asyn
     'id="task-channel-select-all"',
     'id="task-channel-clear"',
     'id="task-channel-member-count"',
-    "已选 ${result.contacts.length} / 共 ${result.members.length}",
+    "已选 ${draft ? selectedCount : result.contacts.length} / 共 ${result.members.length}",
     'class="task-channel-member-role"',
     'name="role_${escapeHTML(member.identity_link_id)}"',
+  ]) {
+    assert.ok(panel.includes(marker), `task_channel_panel.ts missing ${marker}`);
+  }
+  for (const marker of [
     'id="toggle-task-permission-history"',
     'data-task-permission-history="${history}"',
     "只看待审批",
@@ -3513,13 +3536,13 @@ test("task channel page is a compact member picker with pending approvals", asyn
     assert.ok(main.includes(marker), `main.ts missing ${marker}`);
   }
   // The separate contact list is gone; identities render inside the member row.
-  assert.doesNotMatch(main, /可 @ 联调人/);
-  assert.doesNotMatch(main, /task-channel-contact-list/);
-  assert.doesNotMatch(main, /data-remove-task-contact/);
-  assert.match(main, /applyTaskChannelMemberFilter\(\)/);
-  assert.match(main, /\.task-channel-member:not\(\[hidden\]\) input\[name="contact_id"\]/);
-  assert.match(main, /role\.disabled = !input\.checked/);
-  assert.match(main, /role\.value = ""/);
+  assert.doesNotMatch(panel, /可 @ 联调人/);
+  assert.doesNotMatch(panel, /task-channel-contact-list/);
+  assert.doesNotMatch(panel, /data-remove-task-contact/);
+  assert.match(panel, /applyMemberFilter\(form, value\)/);
+  assert.match(panel, /\.task-channel-member:not\(\[hidden\]\) input\[name="contact_id"\]/);
+  assert.match(panel, /role\.disabled = !input\.checked/);
+  assert.match(panel, /role\.value = ""/);
   // Two-column cards carry the identity control; narrow screens use one.
   assert.match(styles, /\.task-channel-member-list \{[^}]*grid-template-columns: repeat\(2,minmax\(0,1fr\)\)/);
   assert.match(styles, /\.task-channel-member:has\(input\[name="contact_id"\]:checked\) \.task-channel-member-role \{ display: block; \}/);

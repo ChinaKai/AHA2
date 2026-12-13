@@ -73,6 +73,7 @@ const zhCN: Record<string, string> = {
   "context.inbox.reason.round_mismatch": "不属于当前 Round",
   "context.inbox.reason.turn_mismatch": "由原协作批次后续投递",
   "context.inbox.reason.channel_topic_mismatch": "与当前渠道话题不同",
+  "context.inbox.reason.channel_source_mismatch": "来自另一个群聊或话题，下一轮单独处理",
   "context.inbox.reason.channel_topic_ended": "当前渠道话题已结束",
   "context.inbox.reason.channel_receipt_mismatch": "渠道回执不属于此任务",
   "context.inbox.reason.group_task_route_required": "渠道绑定已失效",
@@ -1285,6 +1286,7 @@ const enUS: Record<string, string> = {
   "context.inbox.reason.round_mismatch": "Not part of the current round",
   "context.inbox.reason.turn_mismatch": "Awaiting collaboration fallback",
   "context.inbox.reason.channel_topic_mismatch": "Different channel topic",
+  "context.inbox.reason.channel_source_mismatch": "From another group or topic; handled in its own turn",
   "context.inbox.reason.channel_topic_ended": "Channel topic ended",
   "context.inbox.reason.channel_receipt_mismatch": "Channel receipt does not belong to this task",
   "context.inbox.reason.group_task_route_required": "Channel binding is no longer active",
@@ -3635,6 +3637,23 @@ const legacyEnglish: Record<string, string> = {
   "暂无成员，点击“同步群成员”读取。": "No members yet; click \"Sync group members\" to load them.",
   "群成员来自渠道同步；观察其他机器人时，请在同一条群消息里同时 @ 当前渠道机器人和目标机器人。": "Group members come from channel sync; to observe another bot, mention the current channel bot and the target bot in the same group message.",
   "联调人及身份已保存": "Contact identities saved",
+  "有未保存的联调人修改": "Unsaved contact changes",
+  "这个渠道当前不可用（实例已停用或群已归档），联调人和成员暂时无法读取。可以在上方解绑它，其他渠道不受影响。": "This channel is unavailable (instance disabled or group archived), so its contacts and members cannot be read. You can unbind it above; other channels are not affected.",
+  "放弃修改": "Discard changes",
+  "创建结果还不确定，任务可能已经建好": "The create's result is not known; the Task may already exist",
+  "可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看": "Choose Create Task again to retry; the same operation never creates twice. Or check the task list first",
+  "打开原任务": "Open the original Task",
+  "这些已勾选的成员已不在群成员列表中，保存时不会包含": "These selected members are no longer in the group and will not be saved",
+  "绑定已变化，未保存的联调人修改已丢弃": "The binding changed; unsaved contact changes were discarded",
+  "联调人": "Contacts",
+  "不可用": "Unavailable",
+  "已绑定渠道": "Bound channels",
+  "添加渠道": "Add channel",
+  "添加中": "Adding",
+  "解除中": "Removing",
+  "暂无可添加的渠道": "No channels to add",
+  "还没有绑定渠道。在下方添加已登记的群聊或 Owner 私聊；一个 Task 可以绑定多个群聊。": "No channel is bound yet. Add a registered group chat or the Owner direct chat below; a Task can be bound to several group chats.",
+  "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务": "These groups share one Task's working context. Use separate Tasks when their confidentiality differs",
   "按姓名搜索成员": "Search members by name",
   "按姓名搜索": "Search by name",
   "没有匹配的成员": "No matching members",
@@ -3850,6 +3869,10 @@ function translatePatternText(text: string): string | null {
   // static part when known and always translate the pending suffix.
   match = /^(.+?)（(\d+) 条待审批）$/.exec(text);
   if (match) return `${legacyEnglish[match[1].trim()] ?? match[1]} (${match[2]} pending)`;
+  match = /^已绑定 (\d+) 个渠道$/.exec(text);
+  if (match) return `${match[1]} channels bound`;
+  match = /^已(解绑|添加|接管)：(.+)$/.exec(text);
+  if (match) return `${match[1] === "解绑" ? "Unbound" : match[1] === "添加" ? "Added" : "Took over"}: ${match[2]}`;
   match = /^已选 (\d+) \/ 共 (\d+)$/.exec(text);
   if (match) return `Selected ${match[1]} / ${match[2]} total`;
   match = /^(.+) · (\d+) 名已登记成员$/.exec(text);

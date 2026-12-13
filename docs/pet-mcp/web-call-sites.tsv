@@ -251,9 +251,9 @@ web/src/api.ts	GET/see-source	"/api/v1/tasks${query.size ? `?${query}` : """"}"	
 web/src/api.ts	DELETE	/api/v1/tasks/${encodeURIComponent(id)}	1
 web/src/api.ts	PATCH	/api/v1/tasks/${encodeURIComponent(id)}	2
 web/src/api.ts	PUT	/api/v1/tasks/${encodeURIComponent(id)}/channel-contacts	1
-web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(id)}/channel-members:refresh	1
-web/src/api.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(id)}/channel-routes	1
+web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(id)}/channel-members:refresh${query}	1
 web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(id)}/channel-routes	1
+web/src/api.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(id)}/channel-routes${query}	1
 web/src/api.ts	DELETE	/api/v1/tasks/${encodeURIComponent(id)}/channel-routes/${encodeURIComponent(routeID)}	1
 web/src/api.ts	PUT	/api/v1/tasks/${encodeURIComponent(id)}/hardware-bindings	1
 web/src/api.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(id)}/lifecycle	1
@@ -316,10 +316,12 @@ web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/${acti
 web/src/main.ts	GET/see-source	/api/v1/events	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(item.task_id)}/attachments/${encodeURIComponent(item.id)}	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${taskID}/events?after=${after}	1
+web/src/onboarding.ts	GET/see-source	/api/v1/${list}	1
 web/src/onboarding.ts	GET/see-source	/api/v1/onboarding	1
 web/src/onboarding.ts	POST	/api/v1/onboarding/network-check	1
 web/src/onboarding.ts	PUT	/api/v1/onboarding/proxy	1
 web/src/onboarding.ts	GET/see-source	/api/v1/onboarding?refresh=1	1
+web/src/onboarding.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(id)}	1
 web/src/onboarding.ts	POST	/api/v1/tasks/${encodeURIComponent(start.task)}/onboarding-start	1
 web/src/pet_first_wake.ts	GET/see-source	/api/v1/onboarding/pet	1
 web/src/pet_first_wake.ts	POST	/api/v1/onboarding/pet	2

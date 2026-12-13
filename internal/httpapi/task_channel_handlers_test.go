@@ -481,13 +481,15 @@ func TestTaskChannelRouteAPI(t *testing.T) {
 	}
 	response.Body.Close()
 
-	// Unverified members are refused before any delivery is queued.
+	// Unverified members are refused before any delivery is queued. Mentions
+	// are checked against the group the receipt came from, so a receipt this
+	// Turn does not own cannot carry any mention.
 	for name, probe := range map[string]struct {
 		mentions []string
 		want     string
 	}{
-		"unknown contact": {[]string{"channel-route-unknown"}, "channel contact is not available"},
-		"unverified list": {[]string{"a", "b", "c", "d", "e", "f"}, "channel contact is not available"},
+		"unknown contact": {[]string{"channel-route-unknown"}, "mentions are only available when replying in the Task's group channel"},
+		"unverified list": {[]string{"a", "b", "c", "d", "e", "f"}, "mentions are only available when replying in the Task's group channel"},
 	} {
 		response = agentRequest(t, server.URL+"/api/v1/agent/channel/replies", http.MethodPost, token, map[string]any{
 			"request_id": "reply-mention-probe", "inbound_receipt_id": "channel_inbox_missing", "message": "不应发送",
@@ -499,7 +501,7 @@ func TestTaskChannelRouteAPI(t *testing.T) {
 		}
 	}
 
-	refreshCommand, err := channelService.RefreshOwnerTaskChannelMembers(ctx, owner.ID, task.ID)
+	refreshCommand, err := channelService.RefreshOwnerTaskChannelMembers(ctx, owner.ID, task.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -211,13 +212,39 @@ func (s *Store) FinishChannelPendingAction(ctx context.Context, id, targetID, st
 	return tx.Commit()
 }
 
+const privateTakeoverChangedMessage = "私聊的绑定在接管卡显示之后已有变化，这次确认没有移动任何绑定；请重新打开接管卡，按当前情况确认"
+
 func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.ChannelPendingAction, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := activateChannelTaskRouteTx(ctx, tx, action.InstanceID, action.ConversationID, action.TargetID, action.ID, at); err != nil {
+	// The card preview listed the routes the private chat replaces, so the
+	// Owner's confirmation covers releasing exactly those. A card from before
+	// the list was recorded confirms none, so any route to release refuses it.
+	confirmed := []string{}
+	if listed, ok := action.Precondition["release_route_ids"].([]any); ok {
+		for _, id := range listed {
+			confirmed = append(confirmed, fmt.Sprint(id))
+		}
+	}
+	// The card also showed who held the private chat ("" when it was free).
+	// That holder and the release list are checked here, in the transaction
+	// that moves the bindings: if either changed, nothing moves and the Owner
+	// confirms again. A card that never recorded the holder cannot be checked
+	// and is refused the same way.
+	shownOccupant, recorded := action.Precondition["occupant_route_id"].(string)
+	occupant := ""
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM channel_task_routes WHERE conversation_id=? AND state='active'`,
+		action.ConversationID).Scan(&occupant); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !recorded || occupant != shownOccupant {
+		return &ChannelRouteError{Code: ChannelRouteErrorOccupantChanged, Message: privateTakeoverChangedMessage}
+	}
+	if _, err := activateChannelTaskRouteTx(ctx, tx, action.InstanceID, action.ConversationID, action.TargetID,
+		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true, confirmedReleases: &confirmed, exactReleases: true}, at); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_pending_actions SET status='succeeded',updated_at=? WHERE id=? AND status='executing'`, timeString(at), action.ID); err != nil {
@@ -230,51 +257,162 @@ func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.Chan
 	return tx.Commit()
 }
 
-func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, conversationID, taskID, pendingActionID string, at time.Time) (string, error) {
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE channel_sessions
-		SET mode=CASE
-			WHEN conversation_id IN (
-				SELECT c.id FROM channel_conversations c JOIN channel_endpoints e ON e.id=c.endpoint_id
-				WHERE e.kind='group_digital_human'
-			) THEN 'group_qa'
-			ELSE 'assistant'
-		END
-		WHERE status='active' AND conversation_id IN (
-			SELECT conversation_id FROM channel_task_routes
-			WHERE state='active' AND (conversation_id=? OR target_task_id=?)
-		)`, conversationID, taskID); err != nil {
-		return "", err
+// activateChannelTaskRouteTx routes one conversation to a Task. It supersedes
+// the conversation's previous route (a takeover moves only this conversation)
+// and keeps the Task's other routes, except those that cannot coexist with the
+// new one: an Owner private chat is exclusive of every other route.
+func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, conversationID, taskID string, opts channelRouteActivation, at time.Time) (channelRouteActivationResult, error) {
+	var existing string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM channel_task_routes WHERE conversation_id=? AND target_task_id=? AND instance_id=? AND state='active'`,
+		conversationID, taskID, instanceID).Scan(&existing)
+	if err == nil {
+		return channelRouteActivationResult{routeID: existing, unchanged: true}, nil
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return channelRouteActivationResult{}, err
+	}
+	kind, err := channelConversationEndpointKindTx(ctx, tx, instanceID, conversationID)
+	if err != nil {
+		return channelRouteActivationResult{}, err
+	}
+	others, err := activeChannelRoutesForTask(ctx, tx, taskID)
+	if err != nil {
+		return channelRouteActivationResult{}, err
+	}
+	var conflicts, groups []channelRouteWithTarget
+	for _, other := range others {
+		if other.route.ConversationID == conversationID {
+			continue
+		}
+		if kind == domain.ChannelEndpointAssistantDM || other.target.EndpointKind == domain.ChannelEndpointAssistantDM {
+			conflicts = append(conflicts, other)
+		} else if other.target.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
+			groups = append(groups, other)
+		}
+	}
+	unconfirmed := len(conflicts) > 0 && !opts.replaceExclusive
+	if len(conflicts) > 0 && opts.replaceExclusive && opts.confirmedReleases != nil {
+		confirmed := make(map[string]bool, len(*opts.confirmedReleases))
+		for _, id := range *opts.confirmedReleases {
+			confirmed[strings.TrimSpace(id)] = true
+		}
+		for _, conflict := range conflicts {
+			if !confirmed[conflict.route.ID] {
+				unconfirmed = true
+			}
+		}
+	}
+	// A confirmation that must match what it showed also fails when a listed
+	// route is gone: the release it described is no longer what would happen.
+	if opts.exactReleases && opts.confirmedReleases != nil && !unconfirmed {
+		current := make(map[string]bool, len(conflicts))
+		for _, conflict := range conflicts {
+			current[conflict.route.ID] = true
+		}
+		for _, id := range *opts.confirmedReleases {
+			if !current[strings.TrimSpace(id)] {
+				return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorPrivateExclusive,
+					Message: privateTakeoverChangedMessage, Targets: targetsOf(conflicts)}
+			}
+		}
+	}
+	if unconfirmed {
+		message := "Owner 私聊不能与群聊同时绑定到一个 Task；继续会解除以下绑定"
+		if kind == domain.ChannelEndpointAssistantDM {
+			message = "切换到 Owner 私聊会解除此 Task 当前绑定的全部渠道"
+		}
+		if opts.replaceExclusive {
+			message += "（确认之后绑定已有变化，请按当前列表重新确认）"
+		}
+		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorPrivateExclusive, Message: message, Targets: targetsOf(conflicts)}
+	}
+	if kind == domain.ChannelEndpointGroupDigitalHuman && len(groups) > 0 && opts.requireSharedContextAck && !opts.sharedContextAck {
+		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorSharedContext, Message: ChannelSharedContextNotice, Targets: targetsOf(groups)}
+	}
+	// A route released because its Task finished keeps sending that Task's
+	// last replies, but only until someone explicitly binds the group again.
+	// A continuation of the finished Task keeps the exemption; any other new
+	// binding withdraws it, so those replies never reach the group under it.
+	if !opts.continuation {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE channel_subscriptions SET state='revoked',updated_at=?
+			WHERE kind='task_route' AND state='closed' AND route_id IN (
+				SELECT id FROM channel_task_routes WHERE conversation_id=? AND state='exited' AND exit_reason=?
+			)`, timeString(at), conversationID, channelTerminalRouteExitReason); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+	}
+	// A continuation can arrive before terminal cleanup has released the
+	// finished Task's binding. It ends that binding the way cleanup would, so
+	// the finished Task's queued last replies go out in either order.
+	if opts.continuation {
+		finished := `SELECT route.id FROM channel_task_routes route JOIN tasks task ON task.id=route.target_task_id
+			WHERE route.state='active' AND route.conversation_id=? AND task.status IN (?,?)`
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE channel_subscriptions SET state='closed',updated_at=?
+			WHERE kind='task_route' AND state='active' AND route_id IN (`+finished+`)`,
+			timeString(at), conversationID, domain.TaskCompleted, domain.TaskCancelled); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE channel_task_routes SET state='exited',revision=revision+1,exited_at=?,exit_reason=?
+			WHERE id IN (`+finished+`)`,
+			timeString(at), channelTerminalRouteExitReason, conversationID, domain.TaskCompleted, domain.TaskCancelled); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+	}
+	// The conversation's previous Task loses only this conversation.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channel_subscriptions SET state='closed',updated_at=?
 		WHERE kind='task_route' AND state='active' AND route_id IN (
-			SELECT id FROM channel_task_routes
-			WHERE state='active' AND (conversation_id=? OR target_task_id=?)
-		)`, timeString(at), conversationID, taskID); err != nil {
-		return "", err
+			SELECT id FROM channel_task_routes WHERE state='active' AND conversation_id=?
+		)`, timeString(at), conversationID); err != nil {
+		return channelRouteActivationResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channel_task_routes
 		SET state='superseded',revision=revision+1,exited_at=?,exit_reason='superseded by primary channel change'
-		WHERE state='active' AND (conversation_id=? OR target_task_id=?)`, timeString(at), conversationID, taskID); err != nil {
-		return "", err
+		WHERE state='active' AND conversation_id=?`, timeString(at), conversationID); err != nil {
+		return channelRouteActivationResult{}, err
+	}
+	result := channelRouteActivationResult{}
+	for _, conflict := range conflicts {
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_subscriptions SET state='closed',updated_at=? WHERE route_id=? AND kind='task_route' AND state='active'`,
+			timeString(at), conflict.route.ID); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		updated, err := tx.ExecContext(ctx, `
+			UPDATE channel_task_routes
+			SET state='superseded',revision=revision+1,exited_at=?,exit_reason='superseded by private chat exclusivity'
+			WHERE id=? AND state='active'`, timeString(at), conflict.route.ID)
+		if err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		if affected, _ := updated.RowsAffected(); affected != 1 {
+			return channelRouteActivationResult{}, ErrChannelRevision
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_sessions SET mode=? WHERE conversation_id=? AND status='active'`,
+			channelSessionDefaultMode(conflict.target.EndpointKind), conflict.route.ConversationID); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		result.released = append(result.released, conflict.route)
 	}
 	routeID := domain.NewID("channel_route")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_task_routes(id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason) VALUES(?,?,?,?, 'active',1,?,?, '','')`,
-		routeID, instanceID, conversationID, taskID, nullableString(pendingActionID), timeString(at)); err != nil {
-		return "", err
+		routeID, instanceID, conversationID, taskID, nullableString(opts.pendingActionID), timeString(at)); err != nil {
+		return channelRouteActivationResult{}, err
 	}
 	var cursor int64
 	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM channel_source_events`).Scan(&cursor)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_subscriptions(id,instance_id,conversation_id,route_id,source_task_id,kind,filter_version,filter_json,source_cursor,state,created_at,updated_at) VALUES(?,?,?,?,?,'task_route',1,'{}',?,'active',?,?)`,
 		domain.NewID("channel_subscription"), instanceID, conversationID, routeID, taskID, cursor, timeString(at), timeString(at)); err != nil {
-		return "", err
+		return channelRouteActivationResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_sessions SET mode='task_route' WHERE conversation_id=? AND status='active'`, conversationID); err != nil {
-		return "", err
+		return channelRouteActivationResult{}, err
 	}
-	return routeID, nil
+	result.routeID = routeID
+	return result, nil
 }
 
 func (s *Store) ExitChannelTaskRoute(ctx context.Context, action domain.ChannelPendingAction, at time.Time) error {

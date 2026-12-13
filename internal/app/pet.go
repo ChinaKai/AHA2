@@ -1683,9 +1683,10 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_send_channel_message", Description: "Request Owner approval to send. Groups use mention_identity_link_ids or mention_none. Typed names do not mention people.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":                   map[string]any{"type": "string"},
+				"conversation_id":           map[string]any{"type": "string"},
 				"message":                   map[string]any{"type": "string"},
 				"reason":                    map[string]any{"type": "string", "description": "At least 8 characters."},
-				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Group contact IDs unless mention_none."},
+				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"mention_none":              map[string]any{"type": "boolean", "description": "For untargeted group announcements."},
 				"attachment_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"task_id", "message", "reason"},
@@ -2216,14 +2217,16 @@ func ahaPetTools() []gateway.ChatTool {
 				"enabled":             map[string]any{"type": "boolean"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_channel_route", Description: "Read a Task's channel route.", Parameters: map[string]any{
+		{Name: "aha_task_channel_route", Description: "Read a Task's channel routes.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_bind_task_channel", Description: "Bind a Task to a channel conversation.", Parameters: map[string]any{
+		{Name: "aha_bind_task_channel", Description: "Add a channel conversation to a Task; other groups stay bound.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"task_id":         map[string]any{"type": "string"},
-				"instance_id":     map[string]any{"type": "string"},
-				"conversation_id": map[string]any{"type": "string"},
+				"task_id":                     map[string]any{"type": "string"},
+				"instance_id":                 map[string]any{"type": "string"},
+				"conversation_id":             map[string]any{"type": "string"},
+				"takeover_from_task_id":       map[string]any{"type": "string"},
+				"shared_context_acknowledged": map[string]any{"type": "boolean"},
 			}, "required": []string{"task_id", "instance_id", "conversation_id"},
 		}},
 		{Name: "aha_unbind_task_channel", Description: "Remove a Task's channel route.", Parameters: map[string]any{
@@ -2340,7 +2343,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":     map[string]any{"type": "string", "description": "Required for other Tasks, 8+ characters."},
 			}, "required": []string{"task_id", "server_ids"},
 		}},
-		{Name: "aha_request_mcp_server_create", Description: "Request owner approval to create an external MCP. No secret values or shell wrappers. Verify source before approval.", Parameters: map[string]any{
+		{Name: "aha_request_mcp_server_create", Description: "Request owner approval to create an external MCP. No secret values or shell wrappers; env/header keys only. Verify source before approval.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"name":        map[string]any{"type": "string"},
 				"server_id":   map[string]any{"type": "string", "description": "Generated if omitted."},
@@ -2349,8 +2352,8 @@ func ahaPetTools() []gateway.ChatTool {
 				"command":     map[string]any{"type": "string", "description": "Stdio binary only. No shells or script hosts."},
 				"args":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"url":         map[string]any{"type": "string", "description": "HTTP(S), no credentials or query string."},
-				"env_keys":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Keys only. Owner sets values separately."},
-				"header_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Keys only. Owner sets values separately."},
+				"env_keys":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"header_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"enabled":     map[string]any{"type": "boolean"},
 				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"name", "transport", "reason"},

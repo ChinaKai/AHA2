@@ -709,6 +709,8 @@ type petApprovalPayload struct {
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
 	AttachmentIDs          []string `json:"attachment_ids"`
+	ConversationID         string   `json:"conversation_id"`
+	RouteID                string   `json:"route_id"`
 }
 
 func (s *Service) executePetApproval(ctx context.Context, item domain.PetApproval) error {
@@ -807,10 +809,15 @@ func (s *Service) executePetApproval(ctx context.Context, item domain.PetApprova
 		if s.petChannels == nil {
 			return fmt.Errorf("渠道运行时不可用")
 		}
-		delivery, err := s.petChannels.SendPetTaskChannelMessage(
-			ctx, payload.TaskID, payload.TurnID, payload.RequestID, payload.Purpose,
-			payload.Message, payload.MentionIdentityLinkIDs, payload.AttachmentIDs, s.now().UTC(),
-		)
+		routeID, conversationID, err := petChannelSendTarget(payload.ConversationID, payload.RouteID)
+		if err != nil {
+			return err
+		}
+		delivery, err := s.petChannels.SendPetTaskChannelMessage(ctx, PetChannelSendRequest{
+			TaskID: payload.TaskID, TurnID: payload.TurnID, RequestID: payload.RequestID, Purpose: payload.Purpose,
+			Message: payload.Message, ConversationID: conversationID, RouteID: routeID,
+			MentionIDs: payload.MentionIdentityLinkIDs, AttachmentIDs: payload.AttachmentIDs, At: s.now().UTC(),
+		})
 		if err != nil {
 			return err
 		}
@@ -1110,4 +1117,15 @@ func (s *Service) petTaskDetail(ctx context.Context, taskID, turnID string, page
 
 func (s *Service) PetPendingApprovalCount(ctx context.Context) (int, error) {
 	return s.store.CountPendingPetApprovals(ctx)
+}
+
+// petChannelSendTarget returns the binding an approved send may use. Current
+// approvals name it. One that names none (created before bindings were
+// recorded) cannot be matched to a binding by time or by the number of bound
+// groups, so it is refused and has to be requested again.
+func petChannelSendTarget(conversationID, routeID string) (string, string, error) {
+	if strings.TrimSpace(routeID) == "" {
+		return "", "", fmt.Errorf("这条发送审批没有记录目标群的绑定，无法确认它对应哪次绑定；请重新申请发送")
+	}
+	return routeID, conversationID, nil
 }

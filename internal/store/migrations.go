@@ -2270,9 +2270,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("apply schema v55: %w", err)
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_task_routes_one_active_task ON channel_task_routes(target_task_id) WHERE state='active'`); err != nil {
-		return fmt.Errorf("apply schema v55 active task route index: %w", err)
-	}
+	// v55 used to recreate the one-route-per-Task index on every start. v194
+	// drops it so a Task can hold several group routes; recreating it here
+	// would undo that on the next restart.
 	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(55, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
 		return fmt.Errorf("record schema v55: %w", err)
 	}
@@ -4484,6 +4484,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if err := s.migrateTurnCloseoutIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v193 turn closeout indexes: %w", err)
+	}
+	if err := s.migrateMultiGroupTaskRoutes(ctx); err != nil {
+		return fmt.Errorf("apply schema v194 multi-group task routes: %w", err)
 	}
 	if err := s.migrateOnboardingCreates(ctx); err != nil {
 		return fmt.Errorf("apply schema v195 onboarding creates: %w", err)

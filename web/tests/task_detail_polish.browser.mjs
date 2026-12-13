@@ -379,12 +379,11 @@ async function testPanels(page, viewport) {
         const form = panel.locator("#task-channel-route-form");
         await form.waitFor();
         const submit = form.locator('button[type="submit"]');
-        assert.equal(await submit.isDisabled(), true);
-        await form.locator("select").selectOption("other");
+        // The bound group is listed above the form and is not offered again.
+        assert.deepEqual(await form.locator("select option").evaluateAll(nodes => nodes.map(node => node.value)), ["other"]);
         assert.equal(await submit.isEnabled(), true);
-        await form.locator("select").selectOption("group");
-        assert.equal(await submit.isDisabled(), true);
-        assert.equal(await form.locator("#disconnect-task-channel").innerText(), "解除主渠道");
+        assert.equal(await panel.locator(".task-channel-route-item").count(), 1);
+        assert.equal(await panel.locator('[data-task-channel-unbind="route"]').innerText(), "解绑");
         assert.equal(await panel.locator(".task-channel-members-section header #refresh-task-channel-members").count(), 1);
         assert.equal(await form.evaluate(node => getComputedStyle(node).position), "static");
         await body.evaluate(node => { node.scrollTop = node.querySelector(".task-channel-group-head").offsetTop; });

@@ -12,6 +12,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/channel"
 	"github.com/ChinaKai/AHA2/internal/gateway"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 // agentChannelMCP exposes receipt-scoped tools to task routes, Owner Web
@@ -203,7 +204,9 @@ func channelContactsMCPTool() mcpTool {
 		Name:        "channel_contacts",
 		Description: "Get group mention IDs for channel_reply or channel_outreach.",
 		InputSchema: map[string]any{
-			"type": "object", "properties": map[string]any{},
+			"type": "object", "properties": map[string]any{
+				"conversation_id": map[string]any{"type": "string"},
+			},
 			"additionalProperties": false,
 		},
 	}
@@ -212,20 +215,22 @@ func channelContactsMCPTool() mcpTool {
 func channelOutreachMCPTool() mcpTool {
 	return mcpTool{
 		Name: "channel_outreach",
-		Description: "Use only when the Owner explicitly asks in this Web Turn to post a message or files to this Task's current primary group channel. " +
+		Description: "Use only when the Owner explicitly asks in this Web Turn to post a message or files to one of this Task's group channels. " +
+			"When the Task has several groups, set conversation_id to the group the Owner named; never guess. " +
 			"Use thread_anchor_receipt_id only when the Owner explicitly asks in this Web Turn to reply in an existing topic. Omit it to post a new group message. " +
 			"For channel-origin Turns, use receipt-bound channel_reply. The same request_id in this Turn returns the first delivery. Use a new request_id if the anchor changes.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"message": map[string]any{"type": "string", "minLength": 1, "maxLength": 1000},
+				"message":         map[string]any{"type": "string", "minLength": 1, "maxLength": 1000},
+				"conversation_id": map[string]any{"type": "string"},
 				"request_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 120, "pattern": `^[^\s/\\]+$`,
 					"description": "Stable token. Reuse it for retries of the same send.",
 				},
 				"thread_anchor_receipt_id": map[string]any{
 					"type":        "string",
-					"description": "Processed inbound receipt ID with a non-empty thread_id for the requested topic in this Task's current group. A root_id alone cannot identify a topic. Use a receipt you have. Never invent one.",
+					"description": "Processed inbound receipt ID with a non-empty thread_id for the requested topic in the target group. A root_id alone cannot identify a topic. Use a receipt you have. Never invent one.",
 				},
 				"attachment_ids": map[string]any{
 					"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 8,
@@ -330,7 +335,7 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			return
 		}
 		respond(map[string]any{
-			"content": []map[string]any{{"type": "text", "text": "Message queued for the primary group channel. Delivery ID: " + delivery.ID}},
+			"content": []map[string]any{{"type": "text", "text": "Message queued for group conversation " + delivery.ConversationID + ". Delivery ID: " + delivery.ID}},
 		})
 	case "channel_reply":
 		var input struct {
@@ -348,7 +353,7 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			ctx := request.Context()
 			if agentCall, callErr := s.app.AgentCallContext(ctx, claims, true); callErr == nil &&
 				s.channels.AgentOwnerChannelOutreachAllowed(ctx, agentCall) {
-				toolError("this Turn has no routed channel message to reply to. Use channel_outreach if the Owner asked in Web to post to the primary group channel.")
+				toolError("this Turn has no routed channel message to reply to. Use channel_outreach if the Owner asked in Web to post to a group channel.")
 				return
 			}
 			toolError("this Turn has no routed channel message to reply to. For live inbox messages, pass inbound_receipt_id.")
@@ -370,8 +375,19 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			"content": []map[string]any{{"type": "text", "text": "Reply queued for the channel."}},
 		})
 	case "channel_contacts":
-		_, contacts, err := s.channels.AgentTaskChannelContacts(request.Context(), claims)
+		var input struct {
+			ConversationID string `json:"conversation_id"`
+		}
+		if err := json.Unmarshal(call.Arguments, &input); err != nil {
+			toolError("invalid channel_contacts arguments")
+			return
+		}
+		destination, contacts, err := s.channels.AgentTaskChannelContacts(request.Context(), claims, input.ConversationID)
 		if err != nil {
+			if _, ok := store.IsChannelRouteError(err); ok {
+				toolError(err.Error())
+				return
+			}
 			toolError("this Turn has no group channel with mentionable contacts")
 			return
 		}
@@ -382,7 +398,10 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 				"role": contact.Role, "collaboration_role": contact.CollaborationRole, "is_bot": contact.IsBot,
 			})
 		}
-		text, _ := json.Marshal(map[string]any{"contacts": items})
+		text, _ := json.Marshal(map[string]any{"contacts": items, "channel": map[string]any{
+			"conversation_id": destination.ConversationID, "instance_name": destination.InstanceName,
+			"display_name": destination.DisplayName,
+		}})
 		respond(map[string]any{
 			"content": []map[string]any{{"type": "text", "text": string(text)}},
 		})

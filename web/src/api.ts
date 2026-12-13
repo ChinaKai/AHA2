@@ -29,6 +29,7 @@ import type {
   ChannelPurgePreview,
   ChannelTaskRoute,
   TaskChannelTopic,
+  TaskChannelRouteView,
   DataCleanupResult,
   DataInventory,
   DataBackupPreview,
@@ -843,7 +844,7 @@ class APIClient {
     return this.request(`/api/v1/tasks${query.size ? `?${query}` : ""}`);
   }
 
-  taskCloneSources(): Promise<{tasks: Task[]}> {
+  taskCloneSources(): Promise<{tasks: Task[]; channel_routes?: Record<string, import("./types").TaskChannelRouteTarget[]>}> {
     return this.request("/api/v1/task-clone-sources");
   }
 
@@ -999,13 +1000,16 @@ class APIClient {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/takeover`, {method: "POST", body: JSON.stringify(payload)});
   }
 
-  taskChannelRoutes(id: string): Promise<{destinations: ChannelDestination[]; route?: ChannelTaskRoute | null; contacts: ChannelContact[]; members: ChannelGroupMember[]; topics: TaskChannelTopic[]}> {
-    return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-routes`);
+  // conversationID selects which bound group the contacts, members and topics
+  // belong to; the server falls back to the first bound route.
+  taskChannelRoutes(id: string, conversationID = ""): Promise<{destinations: ChannelDestination[]; route?: ChannelTaskRoute | null; routes?: TaskChannelRouteView[]; selected_conversation_id?: string; shared_context_notice?: string; contacts: ChannelContact[]; members: ChannelGroupMember[]; topics: TaskChannelTopic[]}> {
+    const query = conversationID ? `?conversation_id=${encodeURIComponent(conversationID)}` : "";
+    return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-routes${query}`);
   }
 
-  bindTaskChannelRoute(id: string, conversationID: string): Promise<{route: ChannelTaskRoute}> {
+  bindTaskChannelRoute(id: string, conversationID: string, options: {takeover_from_task_id?: string; replace_existing?: boolean; replace_route_ids?: string[]; shared_context_acknowledged?: boolean} = {}): Promise<{route: ChannelTaskRoute; previous_task_id?: string; released?: ChannelTaskRoute[]; unchanged?: boolean}> {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-routes`, {
-      method: "POST", body: JSON.stringify({conversation_id: conversationID}),
+      method: "POST", body: JSON.stringify({conversation_id: conversationID, ...options}),
     });
   }
 
@@ -1013,13 +1017,14 @@ class APIClient {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-routes/${encodeURIComponent(routeID)}`, {method: "DELETE"});
   }
 
-  refreshTaskChannelMembers(id: string): Promise<{ok: boolean; completed: boolean; command: {id: string; state: string}; members?: ChannelGroupMember[]}> {
-    return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-members:refresh`, {method: "POST"});
+  refreshTaskChannelMembers(id: string, conversationID = ""): Promise<{ok: boolean; completed: boolean; command: {id: string; state: string}; members?: ChannelGroupMember[]}> {
+    const query = conversationID ? `?conversation_id=${encodeURIComponent(conversationID)}` : "";
+    return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-members:refresh${query}`, {method: "POST"});
   }
 
-  updateTaskChannelContacts(id: string, contacts: Array<{identity_link_id: string; collaboration_role: string}>): Promise<{contacts: ChannelContact[]}> {
+  updateTaskChannelContacts(id: string, contacts: Array<{identity_link_id: string; collaboration_role: string}>, conversationID = "", routeID = ""): Promise<{contacts: ChannelContact[]}> {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-contacts`, {
-      method: "PUT", body: JSON.stringify({contacts}),
+      method: "PUT", body: JSON.stringify(routeID ? {contacts, conversation_id: conversationID, route_id: routeID} : {contacts, conversation_id: conversationID}),
     });
   }
 

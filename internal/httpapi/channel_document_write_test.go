@@ -238,7 +238,8 @@ func TestChannelDocumentWriteMCPRequiresGroupPermission(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.database.ActivateOwnerChannelTaskRoute(f.ctx, f.instance.ID, conversation.ID, f.task.ID, now); err != nil {
+	route, err := f.database.ActivateOwnerChannelTaskRoute(f.ctx, f.instance.ID, conversation.ID, f.task.ID, now)
+	if err != nil {
 		t.Fatal(err)
 	}
 	owner, err := f.database.BindChannelOwnerIdentity(f.ctx, domain.ChannelIdentityLink{
@@ -253,7 +254,7 @@ func TestChannelDocumentWriteMCPRequiresGroupPermission(t *testing.T) {
 		provenance := map[string]any{
 			"instance_id": f.instance.ID, "conversation_id": conversation.ID, "endpoint": f.endpoint.Kind,
 			"inbound_receipt_id": receiptID,
-			"route":              map[string]any{"mode": "task_route", "target_task_id": f.task.ID},
+			"route":              map[string]any{"mode": "task_route", "target_task_id": f.task.ID, "route_id": route.ID},
 			"actor":              map[string]any{"identity_link_id": actorID, "role": role, "is_owner": role == "owner", "is_bot": bot, "display_name": "Fixture"},
 		}
 		raw, err := json.Marshal(map[string]any{"channel_receipt_id": receiptID, "channel_context": provenance})

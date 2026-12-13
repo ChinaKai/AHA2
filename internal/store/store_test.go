@@ -292,9 +292,13 @@ func TestChannelPrimaryRouteMigration(t *testing.T) {
 	if err := database.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_channel_bot_directory')`).Scan(&botDirectoryTable); err != nil || botDirectoryTable {
 		t.Fatalf("channel bot directory table=%v err=%v", botDirectoryTable, err)
 	}
-	var primaryRouteIndex bool
-	if err := database.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_channel_task_routes_one_active_task')`).Scan(&primaryRouteIndex); err != nil || !primaryRouteIndex {
-		t.Fatalf("primary route index=%v err=%v", primaryRouteIndex, err)
+	// v194: a Task can hold several group routes, so the per-Task unique index
+	// is gone; the per-conversation index remains.
+	var primaryRouteIndex, conversationRouteIndex bool
+	if err := database.db.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_channel_task_routes_one_active_task'),
+		EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_channel_task_routes_one_active')`).Scan(&primaryRouteIndex, &conversationRouteIndex); err != nil || primaryRouteIndex || !conversationRouteIndex {
+		t.Fatalf("route indexes per-task=%v per-conversation=%v err=%v", primaryRouteIndex, conversationRouteIndex, err)
 	}
 }
 

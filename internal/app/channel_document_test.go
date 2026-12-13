@@ -190,7 +190,7 @@ func TestChannelDocumentRuntimeInjection(t *testing.T) {
 					message_id,content,payload_json,status,batch_id,created_at,claimed_at,processed_at)
 				VALUES(?,?,'round-channel-document','main','channel','channel_message','','','fixture',?,'claimed',?,?,?,'')`,
 				domain.NewID("inbox"), task.ID,
-				`{"channel_context":{"instance_id":"channel","conversation_id":"conversation","route":{"mode":"task_route"}}}`,
+				`{"channel_context":{"instance_id":"channel","conversation_id":"conversation","route":{"mode":"task_route","route_id":"`+route.ID+`"}}}`,
 				batchID, stamp, stamp); err != nil {
 				t.Fatal(err)
 			}

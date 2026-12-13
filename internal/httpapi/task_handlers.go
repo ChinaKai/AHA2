@@ -167,7 +167,24 @@ func (s *Server) listTaskCloneSources(writer http.ResponseWriter, request *http.
 		writeError(writer, http.StatusInternalServerError, "list_task_clone_sources_failed")
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "tasks": tasks})
+	// The channels each source could hand off, so the create panel can show
+	// them by instance and group name and require an explicit pick. The
+	// same Owner rule as the Task's channel detail applies: a source with a
+	// route on another Owner's instance, or one whose channel is managed by
+	// the system, lists no channel at all.
+	session, _ := sessionFromContext(request.Context())
+	routes, err := s.store.OwnerActiveChannelRouteTargetsByTask(request.Context(), session.OwnerID)
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "list_task_clone_sources_failed")
+		return
+	}
+	channelRoutes := map[string][]store.ChannelRouteTarget{}
+	for _, task := range tasks {
+		if targets := routes[task.ID]; len(targets) > 0 && !task.ReadOnly && !s.store.IsManagedChannelTask(request.Context(), task.ID) {
+			channelRoutes[task.ID] = targets
+		}
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "tasks": tasks, "channel_routes": channelRoutes})
 }
 
 func (s *Server) applyTaskTokenTotals(ctx context.Context, tasks []domain.Task) {
@@ -320,6 +337,14 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		// OnboardingOperationID marks the setup guide's first Task: retries
 		// of the operation get this Task back and start it at most once.
 		OnboardingOperationID string `json:"onboarding_operation_id"`
+		// CloneChannelConversationIDs selects which of the source Task's
+		// conversations move to the new Task. A source with several routes
+		// needs an explicit selection.
+		CloneChannelConversationIDs []string `json:"clone_channel_conversation_ids"`
+		// CloneChannelRouteIDs pairs each selected conversation with the
+		// route the Owner picked (optional for older clients). A group bound
+		// again since then refuses the handoff.
+		CloneChannelRouteIDs []string `json:"clone_channel_route_ids"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
@@ -346,29 +371,62 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	sourceTaskID := strings.TrimSpace(payload.SourceTaskID)
+	var handoffConversationIDs, handoffRouteIDs []string
 	if (payload.CloneHardware || payload.CloneChannel) && sourceTaskID == "" {
 		writeError(writer, http.StatusBadRequest, "clone_source_required")
 		return
 	}
-	if sourceTaskID != "" {
+	// checkCloneSource runs after the guide operation is taken: a retry of an
+	// operation that already made its Task is answered from that Task, since
+	// a completed handoff left the source without the groups it moved.
+	checkCloneSource := func() bool {
+		if sourceTaskID == "" {
+			return true
+		}
 		sourceTask, sourceErr := s.store.Task(request.Context(), sourceTaskID)
 		if sourceErr != nil {
 			writeError(writer, http.StatusBadRequest, "clone_source_not_found")
-			return
+			return false
 		}
 		sourceWorkspace, sourceWorkspaceErr := s.store.Workspace(request.Context(), sourceTask.WorkspaceID)
 		if sourceWorkspaceErr != nil || sourceWorkspace.Locality != "local" || sourceWorkspace.ReadOnly {
 			writeError(writer, http.StatusBadRequest, "clone_source_not_local")
-			return
+			return false
 		}
 		if payload.CloneHardware && (workspaceErr != nil || workspace.Locality != "local" || workspace.ReadOnly) {
 			writeError(writer, http.StatusBadRequest, "clone_target_not_local")
-			return
+			return false
 		}
 		if payload.CloneChannel && s.store.IsManagedChannelTask(request.Context(), sourceTaskID) {
 			writeError(writer, http.StatusBadRequest, "clone_source_channel_unavailable")
-			return
+			return false
 		}
+		// The group choice is checked before the Task exists: a missing or
+		// stale selection is refused here, so a retry never leaves a Task
+		// behind that the client did not mean to create.
+		if payload.CloneChannel && strings.TrimSpace(payload.StartMode) == "manual" {
+			// A draft cannot hold a channel route, so the handoff would only
+			// fail after the Task exists.
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "clone_channel_needs_start", "message": "接续渠道需要创建后立即启动；稍后启动的草稿不能接续渠道"})
+			return false
+		}
+		if payload.CloneChannel && s.channels != nil {
+			session, _ := sessionFromContext(request.Context())
+			picks, err := s.channels.ValidateTaskChannelHandoff(request.Context(), session.OwnerID, sourceTaskID, payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs)
+			// The handoff after creation moves exactly the routes checked here.
+			handoffConversationIDs, handoffRouteIDs = []string{}, []string{}
+			for _, pick := range picks {
+				handoffConversationIDs = append(handoffConversationIDs, pick.ConversationID)
+				handoffRouteIDs = append(handoffRouteIDs, pick.RouteID)
+			}
+			if err != nil {
+				if !writeChannelRouteError(writer, "clone_channel", err) {
+					writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "clone_channel_unavailable", "message": err.Error()})
+				}
+				return false
+			}
+		}
+		return true
 	}
 	filesystem := strings.TrimSpace(payload.Filesystem)
 	if filesystem == "" {
@@ -402,18 +460,31 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		startMode = "immediate"
 	}
 	scope := payload.ProjectID + "/" + payload.WorkspaceID
-	op, answered := s.beginOnboardingCreate(writer, request, strings.TrimSpace(payload.OnboardingOperationID), "task", scope,
-		onboardingFingerprint("task", scope, payload.Title, payload.Request, payload.TargetBranch, payload.BaseCommit, payload.TaskBranch,
-			payload.Isolation, payload.WorktreeDir, payload.Backend, payload.ModelSource, payload.ModelID, payload.WireModel,
-			payload.CodexAccountID, payload.AgyAccountID, payload.ClaudeAccountID, payload.AccountMode, payload.ReasoningEffort,
-			payload.FastMode, payload.StreamIdleTimeoutMS, payload.StreamMaxRetries, filesystem, approval, payload.ProxyEnabled,
-			payload.CollaborationMode, payload.MaxAgents, payload.KnowledgePolicy, payload.SkillIDs, payload.ApplyAutoSkills,
-			payload.MCPServerIDs, capabilities, startMode, sourceTaskID, payload.CloneHardware, payload.CloneChannel),
-		func(objectID string) bool { return s.replayOnboardingTask(writer, request, objectID) })
+	fingerprint := onboardingFingerprint("task", scope, payload.Title, payload.Request, payload.TargetBranch, payload.BaseCommit, payload.TaskBranch,
+		payload.Isolation, payload.WorktreeDir, payload.Backend, payload.ModelSource, payload.ModelID, payload.WireModel,
+		payload.CodexAccountID, payload.AgyAccountID, payload.ClaudeAccountID, payload.AccountMode, payload.ReasoningEffort,
+		payload.FastMode, payload.StreamIdleTimeoutMS, payload.StreamMaxRetries, filesystem, approval, payload.ProxyEnabled,
+		payload.CollaborationMode, payload.MaxAgents, payload.KnowledgePolicy, payload.SkillIDs, payload.ApplyAutoSkills,
+		payload.MCPServerIDs, capabilities, startMode, sourceTaskID, payload.CloneHardware, payload.CloneChannel)
+	selection := handoffSelectionKey(payload.CloneChannel, payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs)
+	if len(selection) > 0 {
+		// Only an explicit group choice joins the fingerprint, so every other
+		// create keeps the fingerprint it had before. A default choice (the
+		// source's only route) is a different request from any explicit one.
+		fingerprint = onboardingFingerprint("task", scope, fingerprint, selection)
+	}
+	op, answered := s.beginOnboardingCreate(writer, request, strings.TrimSpace(payload.OnboardingOperationID), "task", scope, fingerprint,
+		func(objectID string) bool {
+			return s.replayOnboardingTask(writer, request, objectID, payload.CloneChannel, payload.CloneChannelConversationIDs)
+		})
 	if answered {
 		return
 	}
 	defer op.done()
+	if !checkCloneSource() {
+		op.failed(request.Context())
+		return
+	}
 	item, err := s.app.CreateTask(op.context(request.Context()), app.CreateTaskInput{
 		ProjectID: payload.ProjectID, WorkspaceID: payload.WorkspaceID, Title: payload.Title, Request: payload.Request,
 		TargetBranch: payload.TargetBranch, BaseCommit: payload.BaseCommit, TaskBranch: payload.TaskBranch,
@@ -435,6 +506,9 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "create_task_failed", "message": err.Error()})
 		return
 	}
+	if op != nil {
+		s.onboardingCreates.at("created", op.claim)
+	}
 	cloneWarnings := []string{}
 	if payload.CloneHardware {
 		if err := s.app.CloneTaskHardware(request.Context(), sourceTaskID, item.ID); err != nil {
@@ -446,8 +520,10 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 			cloneWarnings = append(cloneWarnings, "渠道配置复制失败：渠道服务不可用")
 		} else {
 			session, _ := sessionFromContext(request.Context())
-			if _, _, err := s.channels.HandoffTaskChannelRoute(request.Context(), session.OwnerID, sourceTaskID, item.ID); err != nil {
-				cloneWarnings = append(cloneWarnings, "渠道配置复制失败："+err.Error())
+			if len(handoffConversationIDs) > 0 {
+				if _, err := s.channels.HandoffTaskChannelRoute(request.Context(), session.OwnerID, sourceTaskID, item.ID, handoffConversationIDs, handoffRouteIDs); err != nil {
+					cloneWarnings = append(cloneWarnings, "渠道配置复制失败："+err.Error())
+				}
 			}
 		}
 	}
@@ -479,7 +555,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 // stored status, waiting a bounded time while another attempt prepares it),
 // only when no attempt has sent it (looked up by its key in the database),
 // and a message an earlier attempt queued without starting a Turn is resumed.
-func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.Request, taskID string) bool {
+func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.Request, taskID string, cloneChannel bool, conversationIDs []string) bool {
 	item, err := s.store.Task(request.Context(), taskID)
 	if onboardingObjectGone(err) {
 		return false
@@ -489,6 +565,42 @@ func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.
 		return true
 	}
 	body := map[string]any{"ok": true, "task": item, "replayed": true, "clone_warnings": []string{}}
+	if cloneChannel {
+		// The handoff is never repeated or completed here: report which
+		// groups the Task holds now, so an unfinished first handoff is not
+		// shown as done and no group the source holds now is taken.
+		held, heldErr := s.store.ActiveChannelRouteTargetsForTask(request.Context(), taskID)
+		if heldErr != nil {
+			writeOnboardingUnsettled(writer, "task", taskID)
+			return true
+		}
+		holds := map[string]bool{}
+		heldIDs := []string{}
+		for _, target := range held {
+			holds[target.ConversationID] = true
+			heldIDs = append(heldIDs, target.ConversationID)
+		}
+		picked := uniqueTrimmed(conversationIDs)
+		missing := []string{}
+		for _, id := range picked {
+			if !holds[id] {
+				missing = append(missing, id)
+			}
+		}
+		report := map[string]any{"held_conversation_ids": heldIDs, "missing_conversation_ids": missing, "selection": "explicit"}
+		switch {
+		case len(picked) > 0 && len(missing) > 0:
+			body["clone_warnings"] = []string{"渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"}
+		case len(picked) == 0:
+			// A default choice was never pinned to a group, so the group it
+			// meant is not known now; say what the Task holds.
+			report["selection"] = "default"
+			if len(heldIDs) == 0 {
+				body["clone_warnings"] = []string{"这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移"}
+			}
+		}
+		body["channel_handoff"] = report
+	}
 	// A manual Task stays a draft until the owner starts it; once started
 	// (by hand or not), a replay resumes or reports the one first message
 	// under the key the Start action shares.
@@ -1910,4 +2022,45 @@ func writeSSE(writer http.ResponseWriter, event any) {
 		return
 	}
 	_, _ = fmt.Fprintf(writer, "event: update\ndata: %s\n\n", data)
+}
+
+// handoffSelectionKey is the group choice of a create as conversation and
+// route pairs in a stable order: the same pairs in another order are the
+// same choice, while another group or another route for a group is not.
+// It is empty when the create moves no channel or names no group (the
+// source's only route), and marks pairs that do not line up.
+func handoffSelectionKey(cloneChannel bool, conversationIDs, routeIDs []string) []string {
+	if !cloneChannel || len(uniqueTrimmed(conversationIDs)) == 0 {
+		return nil
+	}
+	if routeIDs != nil && len(routeIDs) != len(conversationIDs) {
+		return []string{"mismatched", strings.Join(conversationIDs, "\x00"), strings.Join(routeIDs, "\x00")}
+	}
+	picked := map[string]string{}
+	for index, id := range conversationIDs {
+		route := ""
+		if routeIDs != nil {
+			route = strings.TrimSpace(routeIDs[index])
+		}
+		picked[strings.TrimSpace(id)] = route
+	}
+	pairs := []string{}
+	for _, id := range uniqueTrimmed(conversationIDs) {
+		pairs = append(pairs, id+"\x00"+picked[id])
+	}
+	slices.Sort(pairs)
+	return pairs
+}
+
+func uniqueTrimmed(values []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" && !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	return out
 }

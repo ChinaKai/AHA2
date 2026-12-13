@@ -229,17 +229,50 @@ func (s *Store) TaskChannelContacts(ctx context.Context, taskID, instanceID, con
 }
 
 func (s *Store) ReplaceTaskChannelContacts(ctx context.Context, taskID, instanceID, conversationID string, contacts []TaskChannelContactInput, at time.Time) error {
+	return s.ReplaceTaskChannelContactsOnRoute(ctx, taskID, instanceID, conversationID, "", contacts, at)
+}
+
+// ErrContactsRouteChanged refuses a contacts form drawn for a binding that is
+// no longer the group's active one, even when the group was bound to the same
+// Task again in the meantime.
+var ErrContactsRouteChanged = &ChannelRouteError{Code: ChannelRouteErrorRouteChanged, Message: "这个群的绑定已变化，联调人没有保存，请按当前绑定重新选择"}
+
+// ReplaceTaskChannelContactsOnRoute replaces one group's contacts. A
+// non-empty expectedRouteID is checked in the same transaction as the write,
+// so a rebind between the form's check and the save cannot receive it.
+func (s *Store) ReplaceTaskChannelContactsOnRoute(ctx context.Context, taskID, instanceID, conversationID, expectedRouteID string, contacts []TaskChannelContactInput, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var routeCount int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM channel_task_routes
+	var routeIDs []string
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id FROM channel_task_routes
 		WHERE target_task_id=? AND instance_id=? AND conversation_id=? AND state='active'`,
-		taskID, instanceID, conversationID).Scan(&routeCount); err != nil || routeCount != 1 {
+		taskID, instanceID, conversationID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		routeIDs = append(routeIDs, id)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(routeIDs) != 1 {
+		if expectedRouteID != "" {
+			return ErrContactsRouteChanged
+		}
 		return errors.New("active task channel route changed")
+	}
+	if expectedRouteID != "" && routeIDs[0] != expectedRouteID {
+		return ErrContactsRouteChanged
 	}
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM channel_task_contacts WHERE task_id=? AND conversation_id=?`,
