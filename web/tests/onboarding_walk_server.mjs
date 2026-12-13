@@ -44,8 +44,12 @@ export function reset(overrides = {}) {
     // onboarding-start in startsHeld ({tab: its x-test-tab header, answer})
     // until answer(kind) lets it go with "started" (goes through), a
     // "start_failed", a 202 "preparing" or a "502": answers called in one
-    // go leave the server together, on their own connections.
-    taskStart: "started", unstarted: [], startChecks: [], startCheckFailures: [], holdStarts: false, startsHeld: [],
+    // go leave the server together, on their own connections. startReplies:
+    // kinds the next onboarding-starts answer with, one each (the same kinds,
+    // and answers no server gives: "html200", "204", "nostate" (200 JSON
+    // without start_state), "oddstate" (a start_state not in the protocol,
+    // started: true)).
+    taskStart: "started", unstarted: [], startChecks: [], startCheckFailures: [], holdStarts: false, startsHeld: [], startReplies: [],
     onboardingReads: 0,
     ...overrides,
   };
@@ -369,15 +373,20 @@ const server = createServer(async (request, response) => {
     const {onboarding_operation_id: op} = await body();
     mock.startChecks.push(op);
     if (operations.get(op)?.object?.id !== task.id) return json({ok: false, error: "onboarding_operation_not_found"}, 404);
-    if (mock.holdStarts) {
-      const kind = await new Promise(resolve => mock.startsHeld.push({tab: String(request.headers["x-test-tab"] || ""), answer: resolve}));
-      if (kind === "502") {
-        response.writeHead(502, {"Content-Type": "text/html"});
-        return response.end("<html>Bad Gateway</html>");
-      }
-      if (kind === "start_failed") return json({ok: true, task, start_state: "start_failed", started: false, start_message: "首轮没有启动：工作区准备失败", start_error: "工作区准备失败"});
-      if (kind === "preparing") return json({ok: true, task, start_state: "preparing", started: false, start_message: startMessages.preparing}, 202);
+    const kind = mock.holdStarts ? await new Promise(resolve => mock.startsHeld.push({tab: String(request.headers["x-test-tab"] || ""), answer: resolve}))
+      : mock.startReplies.shift();
+    if (kind === "502" || kind === "html200") {
+      response.writeHead(kind === "502" ? 502 : 200, {"Content-Type": "text/html"});
+      return response.end(kind === "502" ? "<html>Bad Gateway</html>" : "<html>OK</html>");
     }
+    if (kind === "204") {
+      response.writeHead(204);
+      return response.end();
+    }
+    if (kind === "nostate") return json({ok: true, task});
+    if (kind === "oddstate") return json({ok: true, task, start_state: "resumed", started: true});
+    if (kind === "start_failed") return json({ok: true, task, start_state: "start_failed", started: false, start_message: "首轮没有启动：工作区准备失败", start_error: "工作区准备失败"});
+    if (kind === "preparing") return json({ok: true, task, start_state: "preparing", started: false, start_message: startMessages.preparing}, 202);
     const failure = mock.startCheckFailures.shift();
     if (failure) return json({ok: false, error: "injected"}, failure);
     if (mock.unstarted.includes(task.id)) {

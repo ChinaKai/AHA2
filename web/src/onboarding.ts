@@ -616,6 +616,11 @@ interface StartCheck { task: string; op: string; at: number; state?: string; mes
 // Where builds before kept a failed check's id (cleared with the records).
 const START_FAILED_KEY = "aha2.onboarding.task-start-failed";
 const START_STATES = ["preparing", "start_failed", "start_unknown"];
+// The states that end a way back (the server's start_state protocol): it
+// started, or it is a draft to start by hand. Only these clear it; an answer
+// with no start state or one not known here counts as a check that did not
+// get through.
+const START_FINAL = ["started", "draft"];
 // What a state tells about the first turn: a failure (with its words) most,
 // then preparing, then not known. Weighs two answers whose checks went out
 // in the same millisecond, where which is newer cannot be told.
@@ -839,7 +844,7 @@ function noteStart(answer: unknown, op: string): void {
   if (op && START_STATES.includes(value.start_state)) {
     writeStorage(() => localStorage, START_KEY, JSON.stringify({task, op, state: value.start_state, message: detail, at: Date.now()}));
     pruneStartChecks();
-  } else if (savedStart()?.task === task) {
+  } else if (START_FINAL.includes(value.start_state) && savedStart()?.task === task) {
     writeStorage(() => localStorage, START_KEY, "");
     pruneStartChecks();
   }
@@ -2377,8 +2382,9 @@ export class OnboardingChecklist {
   // them, so no tab overwrites another's answer from what it read before.
   // A start also clears the mark (for this way back only: never a newer
   // one); a record written after that belongs to no way back, so a failure
-  // answered at that moment never brings it back. 404: the operation or
-  // the Task is gone, nothing is left to start.
+  // answered at that moment never brings it back. Only a final state the
+  // protocol names (START_FINAL) ends it. 404: the operation or the Task is
+  // gone, nothing is left to start.
   private async checkStart(start: StartMark): Promise<void> {
     const done = () => {
       this.startChecking = "";
@@ -2402,9 +2408,16 @@ export class OnboardingChecklist {
       const answer = await api.request<{start_state?: string; start_error?: string}>(`/api/v1/tasks/${encodeURIComponent(start.task)}/onboarding-start`, {
         method: "POST", body: JSON.stringify({[OPERATION_FIELD]: start.op}),
       });
-      const state = answer?.start_state || "";
+      const state = typeof answer?.start_state === "string" ? answer.start_state : "";
       if (START_STATES.includes(state)) {
         note({state, message: answer.start_error || "", done: Date.now()});
+        done();
+        return;
+      }
+      // A 200 page, a 204, JSON without start_state: nothing says it
+      // started, so it keeps the way back, as a check that did not get through.
+      if (!START_FINAL.includes(state)) {
+        note({failed: true});
         done();
         return;
       }

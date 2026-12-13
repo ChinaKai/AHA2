@@ -1416,6 +1416,138 @@ try {
       await one.ctx.close();
     }
   }
+  // 18. A check answered without a start state the server's protocol names
+  // (a 200 page, a 204, 200 JSON without start_state or with one it does not
+  // name, even saying started: true): it starts nothing,
+  // so it counts as a check that did not get through. Both tabs keep the
+  // way back with the earlier start_failed and its reason, also after a
+  // reload, and checking again under the same operation starts it once.
+  // At the same moment as another tab's start_failed (checks sent in one
+  // millisecond, both answers let out together) that failure and its reason
+  // stay; at the same moment as a start, the start ends it in both tabs and
+  // nothing brings it back, also after a reload.
+  {
+    const label = "a check answered without a start state";
+    const fresh = async () => {
+      reset();
+      wokenPet();
+      projectReady();
+      mock.taskStart = "start_unknown";
+      const ctx = await freshContext();
+      const page = await newTab(ctx);
+      await walkToFirstTask(page, "No state", label);
+      await page.locator("#task-dialog .dialog-actions .primary").click();
+      await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+      await page.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 4000});
+      const other = await newTab(ctx);
+      await other.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 6000});
+      return {ctx, tabs: {A: page, B: other}, mark: await startMarkOf(page)};
+    };
+    const bar = async tab => await tab.locator("[data-onboarding-start]").count() ? tab.locator("[data-onboarding-start]").innerText() : "";
+    const bars = async env => ({A: await bar(env.tabs.A), B: await bar(env.tabs.B)});
+    const ready = tab => tab.locator('[data-onboarding-bar="start-check"]:not([disabled])').waitFor({timeout: 6000});
+    const check = async tab => {
+      await ready(tab);
+      await tab.getByRole("button", {name: "Check the first turn again"}).click();
+    };
+    for (const kind of ["html200", "204", "nostate", "oddstate"]) {
+      const env = await fresh();
+      mock.startReplies.push("start_failed");
+      await check(env.tabs.A);
+      for (const tab of Object.values(env.tabs)) await tab.locator('[data-onboarding-start="start_failed"]', {hasText: "工作区准备失败"}).waitFor({timeout: 4000});
+      mock.startReplies.push(kind);
+      await check(env.tabs.B);
+      await until(() => mock.startChecks.length === 2, `${label}: ${kind}: the check did not go out`);
+      await env.tabs.B.waitForFunction(() => !document.querySelector('[data-onboarding-bar="start-check"][disabled]'));
+      await delay(500);
+      const after = await bars(env);
+      console.log(`  ${kind} after start_failed: bars ${JSON.stringify(after)}; starts ${mock.taskStarts || 0}`);
+      const mark = await startMarkOf(env.tabs.A);
+      assert.equal(mark?.state, "start_failed", `${label}: ${kind}: the way back or its state was lost`);
+      assert.equal(mark?.message, "工作区准备失败", `${label}: ${kind}: its reason was lost`);
+      for (const [tab, text] of Object.entries(after)) assert.match(text, /did not get through.* 工作区准备失败$/, `${label}: ${kind}: tab ${tab}: ${text}`);
+      assert.equal(mock.taskStarts || 0, 0, `${label}: ${kind}: started`);
+      for (const tab of Object.values(env.tabs)) {
+        await tab.reload();
+        await tab.locator("[data-onboarding-start]").waitFor({timeout: 6000}).catch(() => {});
+      }
+      const reloaded = await bars(env);
+      console.log(`  ${kind} after reloading both: bars ${JSON.stringify(reloaded)}`);
+      for (const [tab, text] of Object.entries(reloaded)) assert.match(text, / 工作区准备失败$/, `${label}: ${kind}: tab ${tab} after a reload: ${text}`);
+      if (!await env.tabs.A.getByRole("button", {name: "Check the first turn again"}).count()) {
+        assert.fail(`${label}: ${kind}: nothing left to check again`);
+        await env.ctx.close();
+        continue;
+      }
+      await check(env.tabs.A);
+      for (const tab of Object.values(env.tabs)) await tab.locator("[data-onboarding-start]").waitFor({state: "detached", timeout: 4000});
+      assert.equal(mock.taskStarts, 1, `${label}: ${kind}: checked again, not started once`);
+      assert.equal(mock.tasks.length, 1);
+      assert.deepEqual([...new Set(mock.startChecks)], [env.mark.op], `${label}: ${kind}: a check under another operation`);
+      assert.deepEqual([...env.tabs.A.errors, ...env.tabs.B.errors], [], label);
+      await env.ctx.close();
+    }
+    // At the same moment as another tab's start_failed or start.
+    let clock = 1_950_000_000_000;
+    const runs = [["html200", "start_failed"], ["204", "start_failed"], ["nostate", "start_failed"], ["oddstate", "start_failed"], ["html200", "started"], ["204", "started"], ["nostate", "started"], ["oddstate", "started"]];
+    for (const [index, [odd, known]] of runs.entries()) {
+      const kinds = index % 2 ? {A: known, B: odd} : {A: odd, B: known};
+      const name = `same moment: A ${kinds.A}, B ${kinds.B}`;
+      const env = await fresh();
+      const queues = {A: [], B: []};
+      for (const tab of ["A", "B"]) await env.tabs[tab].route("**/onboarding-start", route => { queues[tab].push(route); });
+      clock += 1000;
+      const sent = await Promise.all(["A", "B"].map(tab => env.tabs[tab].evaluate(held => {
+        const real = Date.now;
+        let read = 0;
+        Date.now = () => (read = held);
+        try {
+          document.querySelector('[data-onboarding-bar="start-check"]').click();
+        } finally {
+          Date.now = real;
+        }
+        return read;
+      }, clock)));
+      assert.deepEqual(sent, [clock, clock], `${label}: ${name}: not sent in one millisecond`);
+      await until(() => queues.A.length === 1 && queues.B.length === 1, `${label}: ${name}: both checks did not go out`);
+      mock.holdStarts = true;
+      mock.startsHeld = [];
+      await Promise.all(["A", "B"].map(tab => {
+        const route = queues[tab].shift();
+        return route.continue({headers: {...route.request().headers(), "x-test-tab": tab}});
+      }));
+      await until(() => mock.startsHeld.length === 2, `${label}: ${name}: the server did not get both checks`);
+      const held = mock.startsHeld.splice(0);
+      mock.holdStarts = false;
+      for (const each of held) each.answer(kinds[each.tab]);
+      if (known === "started") await until(() => mock.taskStarts === 1, `${label}: ${name}: the start did not reach the server`);
+      await delay(600);
+      const shown = await bars(env);
+      console.log(`  ${name}: answers ${held.map(each => `${each.tab}:${kinds[each.tab]}`).join(" ")}; bars ${JSON.stringify(shown)}; starts ${mock.taskStarts || 0}`);
+      if (known === "started") {
+        assert.equal(await startMarkOf(env.tabs.A), null, `${label}: ${name}: the way back stayed or came back`);
+        assert.deepEqual(shown, {A: "", B: ""}, `${label}: ${name}: a bar after the start`);
+        for (const tab of Object.values(env.tabs)) assert.equal(await tab.getByRole("button", {name: "Check the first turn again"}).count(), 0, `${label}: ${name}: offers to check again after the start`);
+        await env.tabs.B.reload();
+        await env.tabs.B.locator("body").waitFor();
+        await delay(800);
+        assert.equal(await env.tabs.B.locator("[data-onboarding-start]").count(), 0, `${label}: ${name}: the bar is back after a reload`);
+        assert.equal(mock.taskStarts, 1);
+      } else {
+        const mark = await startMarkOf(env.tabs.A);
+        assert.equal(mark?.state, "start_failed", `${label}: ${name}: the failure was lost`);
+        assert.equal(mark?.message, "工作区准备失败", `${label}: ${name}: its reason was lost`);
+        for (const [tab, text] of Object.entries(shown)) assert.match(text, /did not start\. 工作区准备失败$/, `${label}: ${name}: tab ${tab}: ${text}`);
+        await env.tabs.B.reload();
+        await env.tabs.B.locator("[data-onboarding-start]").waitFor({timeout: 6000}).catch(() => {});
+        assert.match(await bar(env.tabs.B), / 工作区准备失败$/, `${label}: ${name}: the failure is gone after a reload`);
+        assert.equal(mock.taskStarts || 0, 0, `${label}: ${name}: started`);
+      }
+      assert.equal(mock.tasks.length, 1);
+      assert.deepEqual([...env.tabs.A.errors, ...env.tabs.B.errors], [], label);
+      await env.ctx.close();
+    }
+  }
   {
     const label = "ordinary task, start unknown";
     reset();
@@ -1442,7 +1574,7 @@ try {
     await ctx.close();
   }
 
-  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again; a conflict naming a deleted task keeps no way back and no unknown hold, and the next create makes the task under a new operation; a late 502 from another tab's check never overwrites a newer way back or brings back a cleared one; a changed retry after a 502 is refused as a conflict, keeps its operation without an unknown hold, and the first content finds the one task; checks from two tabs answered in either order keep the newest state and its reason, also when both go out in the same instant; in one millisecond the answer that tells more stays in both tabs whichever came first, a start still ends it, and on the real clock the later check wins; with both answers handled at the same moment both tabs still end on one state, a start is started once and never brought back as a retry)");
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again; a conflict naming a deleted task keeps no way back and no unknown hold, and the next create makes the task under a new operation; a late 502 from another tab's check never overwrites a newer way back or brings back a cleared one; a changed retry after a 502 is refused as a conflict, keeps its operation without an unknown hold, and the first content finds the one task; checks from two tabs answered in either order keep the newest state and its reason, also when both go out in the same instant; in one millisecond the answer that tells more stays in both tabs whichever came first, a start still ends it, and on the real clock the later check wins; with both answers handled at the same moment both tabs still end on one state, a start is started once and never brought back as a retry; a check answered without a start state keeps the way back, its state and reason in both tabs and after a reload, starts once when checked again, and never undoes a start)");
 } finally {
   await browser.close();
   await server.close();
