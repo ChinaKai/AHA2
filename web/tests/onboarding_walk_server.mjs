@@ -116,7 +116,9 @@ async function guideCreate(kind, payload, json, create) {
         const unsaved = kind === "workspace" && password ? {ssh_password_saved: false, notice: "已创建工作区，本次输入的密码未保存，如需更改请在工作区编辑"} : {};
         return json({ok: true, [kind]: current.object, replayed: true, ...unsaved});
       }
-      return json({ok: false, error: "onboarding_operation_conflict", message: "This guide save was already made with other content", object_id: current.object.id}, 409);
+      // As the server: the operation's original kind and object, which may
+      // have been deleted since.
+      return json({ok: false, error: "onboarding_operation_conflict", message: "这次引导创建已经保存过，新填写的内容没有保存", kind: current.kind, object_id: current.object.id}, 409);
     }
     const response = await create(object => Object.assign(operations.get(op), {kind, fingerprint, object}));
     return response;
@@ -309,6 +311,14 @@ const server = createServer(async (request, response) => {
     return guideCreate("task", payload, json, async bind => {
       const failed = failing("task");
       if (failed) return json({ok: false, error: "rejected", message: "Could not create the task"}, failed);
+      // As the server when this operation already belongs to another save
+      // (another target, or other content) whose Task is gone: 409 naming
+      // that old Task, nothing made now.
+      if (mock.conflictWrites?.task) {
+        const gone = mock.conflictWrites.task;
+        delete mock.conflictWrites.task;
+        return json({ok: false, error: "onboarding_operation_conflict", message: "这次引导操作属于原来的目标，不能改到别的项目或工作区；新填写的内容没有保存", kind: "task", object_id: gone}, 409);
+      }
       const task = {id: `task_${mock.tasks.length + 1}`, code: `task-00${mock.tasks.length + 1}`, project_id: payload.project_id, workspace_id: payload.workspace_id,
         title: payload.title, status: "waiting_user", collaboration_mode: "single", max_agents: 1, original_request: payload.request, current_goal: payload.request,
         runtime_config_snapshot_id: "runtime-1", total_tokens: 0, created_at: now(), updated_at: now()};

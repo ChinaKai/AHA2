@@ -77,6 +77,21 @@ async function takerWaits(taker) {
   await delay(700);
   return spotTitle(taker);
 }
+// The first task's walk up to its last step, the form filled.
+async function walkToFirstTask(page, title, label) {
+  await page.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+  await page.locator('[data-dialog="task"]').first().click();
+  await waitStep(page, "Choose the project and workspace", `${label}: where`);
+  await next(page);
+  await waitStep(page, "Check the model", `${label}: runtime`);
+  await next(page);
+  await waitStep(page, "Say what to do", `${label}: content`);
+  await page.locator('#task-form input[name="title"]').fill(title);
+  await page.locator('#task-form textarea[name="request"]').fill("Read only, please.");
+  await next(page);
+  await waitStep(page, "Create it yourself", `${label}: create`);
+}
+const startMarkOf = async page => JSON.parse(await page.evaluate(() => localStorage.getItem("aha2.onboarding.task-start")) || "null");
 const createButton = page => page.locator("#project-dialog .dialog-actions .primary");
 const nothingCreated = /nothing was created|没有创建/;
 
@@ -648,6 +663,119 @@ try {
     assert.deepEqual([...errors, ...again.errors], [], label);
     await ctx2.close();
   }
+  // 12. The create meets a conflict: this operation already belongs to an
+  // earlier save whose task is gone (409 onboarding_operation_conflict
+  // naming that old task, as the server answers). Nothing was made: no way
+  // back to the old task, no "the last save has no known result" hold over
+  // the page once the form closes, and the next create goes out under a new
+  // operation and makes the one task.
+  {
+    const label = "first task, conflict naming a deleted task";
+    reset();
+    wokenPet();
+    projectReady();
+    mock.conflictWrites = {task: "task_gone"};
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await walkToFirstTask(page, "Conflicted", label);
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.locator("#task-dialog[open] [data-form-error]", {hasText: "新填写的内容没有保存"}).waitFor({timeout: 4000});
+    assert.equal(await startMarkOf(page), null, `${label}: kept a way back to the deleted task`);
+    assert.equal(await page.locator("[data-onboarding-retry]").count(), 0, `${label}: said the result is not known`);
+    await page.locator("#task-dialog[open] .dialog-actions [data-close]").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    await delay(600);
+    const body = await page.locator("body").innerText();
+    assert.doesNotMatch(body, /The last save has no known result|first task is created|首轮/, `${label}: an unknown hold or a created task after the conflict`);
+    assert.equal(await page.locator("[data-onboarding-start]").count(), 0, `${label}: a way back after the conflict`);
+    assert.equal(mock.tasks.length, 0);
+    // Created again from the guide: a new operation, one task, started.
+    mock.conflictWrites = {};
+    await openFromPalette(page);
+    await walkToFirstTask(page, "Created", `${label}: again`);
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    const [conflicted, created] = ops(mock.taskPosts);
+    assert.ok(conflicted && created && conflicted !== created, `${label}: the next create reused the conflicted operation`);
+    assert.equal(mock.tasks.length, 1);
+    assert.equal(mock.taskStarts, 1);
+    assert.deepEqual(page.errors, [], label);
+    await ctx.close();
+  }
+
+  // 13. Two tabs check the same way back. A check the other tab answers late
+  // with a proxy 502 leaves what is stored alone: it never overwrites a
+  // newer way back, and never brings back one the first tab's check cleared.
+  // A real failure in the tab that checks still keeps it to check again.
+  {
+    const label = "two tabs check, a late 502";
+    reset();
+    wokenPet();
+    projectReady();
+    mock.taskStart = "start_unknown";
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await walkToFirstTask(page, "Two tabs", label);
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.waitForFunction(() => !document.querySelector("#task-dialog[open]"));
+    await page.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 4000});
+    const mark = await startMarkOf(page);
+    assert.equal(mark?.task, "task_1");
+    // A real failure here keeps it.
+    mock.startCheckFailures = [502];
+    await page.getByRole("button", {name: "Check the first turn again"}).click();
+    await page.getByText("That check did not get through").waitFor({timeout: 4000});
+    assert.equal((await startMarkOf(page))?.op, mark.op, `${label}: a real failure dropped the way back`);
+    const other = await newTab(ctx);
+    await other.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 6000});
+    const held = [];
+    let arrived;
+    let sent = new Promise(resolve => { arrived = resolve; });
+    await other.route("**/onboarding-start", route => { held.push(route); arrived(); });
+    const late502 = async () => {
+      await held.shift().fulfill({status: 502, contentType: "text/html", body: "<html>Bad Gateway</html>"});
+      await delay(400);
+    };
+    // A newer way back replaces this one while the other tab's check is out.
+    await other.getByRole("button", {name: "Check the first turn again"}).click();
+    await sent;
+    const newer = {task: "task_1", op: "guide_newer_operation", state: "preparing", message: ""};
+    await page.evaluate(value => localStorage.setItem("aha2.onboarding.task-start", JSON.stringify(value)), newer);
+    await late502();
+    assert.deepEqual(await startMarkOf(page), newer, `${label}: a late 502 overwrote the newer way back`);
+    await other.locator('[data-onboarding-start="preparing"]').waitFor({timeout: 4000});
+    assert.equal(await other.getByText("That check did not get through").count(), 0, `${label}: the other tab shows a stale failure`);
+    // The same with an answer that went through late: the start it reports
+    // belongs to the replaced way back, so the newer one stays.
+    await page.evaluate(value => localStorage.setItem("aha2.onboarding.task-start", JSON.stringify(value)), {...mark, failed: undefined});
+    await other.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 4000});
+    sent = new Promise(resolve => { arrived = resolve; });
+    await other.getByRole("button", {name: "Check the first turn again"}).click();
+    await sent;
+    await page.evaluate(value => localStorage.setItem("aha2.onboarding.task-start", JSON.stringify(value)), newer);
+    await held.shift().continue();
+    await until(() => mock.taskStarts === 1, `${label}: the late check did not reach the server`);
+    await delay(400);
+    assert.deepEqual(await startMarkOf(page), newer, `${label}: a late start answer cleared the newer way back`);
+    // Back to the first way back; the other tab checks, the first tab's
+    // check starts it and clears it, then the late 502 arrives.
+    await page.evaluate(value => localStorage.setItem("aha2.onboarding.task-start", JSON.stringify(value)), {...mark, failed: undefined});
+    await other.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 4000});
+    sent = new Promise(resolve => { arrived = resolve; });
+    await other.getByRole("button", {name: "Check the first turn again"}).click();
+    await sent;
+    await page.getByRole("button", {name: "Check the first turn again"}).click();
+    await page.locator("[data-onboarding-start]").waitFor({state: "detached", timeout: 4000});
+    assert.equal(mock.taskStarts, 1);
+    await late502();
+    assert.equal(await startMarkOf(page), null, `${label}: a late 502 brought back the cleared way back`);
+    for (const tab of [page, other]) assert.equal(await tab.locator("[data-onboarding-start]").count(), 0, `${label}: a way back is shown again`);
+    await other.unroute("**/onboarding-start");
+    assert.equal(mock.taskStarts, 1);
+    assert.equal(mock.tasks.length, 1);
+    assert.deepEqual([...page.errors, ...other.errors], [], label);
+    await ctx.close();
+  }
   {
     const label = "ordinary task, start unknown";
     reset();
@@ -674,7 +802,7 @@ try {
     await ctx.close();
   }
 
-  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again)");
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again; a conflict naming a deleted task keeps no way back and no unknown hold, and the next create makes the task under a new operation; a late 502 from another tab's check never overwrites a newer way back or brings back a cleared one)");
 } finally {
   await browser.close();
   await server.close();

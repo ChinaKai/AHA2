@@ -648,10 +648,14 @@ function savedSave(): SaveMark | null {
   }
 }
 
-// An explicit refusal: the server answered and made nothing. A timeout, a
-// conflict, a busy answer, a 5xx (also from a proxy in between) or no answer
-// at all leaves it open whether the save went through.
-function saveOutcome(status: number): SaveOutcome {
+// An explicit refusal: the server answered and made nothing. That includes
+// a guide operation's conflict (onboarding_operation_conflict: the operation
+// belongs to its original save, this content was not saved), whatever object
+// it names. A timeout, another conflict, a busy answer (also
+// onboarding_operation_in_progress), a 5xx (also from a proxy in between) or
+// no answer at all leaves it open whether the save went through.
+function saveOutcome(status: number, code = ""): SaveOutcome {
+  if (code === "onboarding_operation_conflict") return "failed";
   return status >= 200 && status < 300 ? "ok" : status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status) ? "failed" : "unknown";
 }
 
@@ -1095,12 +1099,16 @@ export class OnboardingChecklist {
       this.settleSave(save, 200);
       return value;
     }, (error: unknown) => {
-      // Made, but what came after did not finish (the answer names the
-      // Task): whether its first Turn started is unknown, so it keeps the
-      // way back by this operation.
-      const made = (error as {body?: {kind?: string; object_id?: string}} | null)?.body;
-      if (dialog === "task-dialog" && made?.kind === "task") noteStart({task: {id: made.object_id}, start_state: "start_unknown"}, op);
-      this.settleSave(save, Number((error as {status?: number} | null)?.status) || 0);
+      const failure = error as {status?: number; code?: string; body?: {kind?: string; object_id?: string}} | null;
+      // Made by this save, but what came after did not finish (500
+      // onboarding_create_incomplete naming the Task): whether its first
+      // Turn started is unknown, so it keeps the way back by this operation.
+      // A conflict names the operation's original object, which may be long
+      // gone: nothing was made, nothing is kept.
+      if (dialog === "task-dialog" && failure?.code === "onboarding_create_incomplete" && failure.body?.kind === "task") {
+        noteStart({task: {id: failure.body.object_id}, start_state: "start_unknown"}, op);
+      }
+      this.settleSave(save, Number(failure?.status) || 0, failure?.code);
       throw error;
     });
   }
@@ -1111,12 +1119,12 @@ export class OnboardingChecklist {
     return Boolean(mark && mark.tab === save.tab && mark.dialog === save.dialog && mark.op === save.op);
   }
 
-  private settleSave(save: WalkSave, status: number): void {
+  private settleSave(save: WalkSave, status: number, code = ""): void {
     // Taken over without this tab hearing of it yet: let go now, keeping
     // the busy form for its answer like a takeover heard in time.
     if (!save.taken && this.walkSave === save) this.dropTakenWalk();
     if (this.walkSave === save) this.walkSave = null;
-    const outcome = saveOutcome(status);
+    const outcome = saveOutcome(status, code);
     const ours = this.ownsMark(save);
     // The opening that sent it is still up (its close marks it orphan).
     const same = !save.orphan;
@@ -2214,16 +2222,25 @@ export class OnboardingChecklist {
     };
     this.startChecking = start.task;
     this.navigation.returnChanged();
+    // Another tab may have settled this way back meanwhile (cleared it, or
+    // a newer one replaced it): an answer that comes later leaves what is
+    // stored alone, so a late failure never brings back a cleared way back
+    // or overwrites a newer one.
+    const current = () => {
+      const mark = savedStart();
+      return mark?.task === start.task && mark.op === start.op;
+    };
     try {
       const answer = await api.request(`/api/v1/tasks/${encodeURIComponent(start.task)}/onboarding-start`, {
         method: "POST", body: JSON.stringify({[OPERATION_FIELD]: start.op}),
       });
-      noteStart(answer, start.op);
+      const mine = current();
+      if (mine) noteStart(answer, start.op);
       done();
-      if (!savedStart()) this.navigation.openTask(start.task);
+      if (mine && !savedStart()) this.navigation.openTask(start.task);
     } catch (error) {
       // The operation or the Task is gone: nothing is left to start.
-      done(Number((error as {status?: number} | null)?.status) === 404 ? null : {...start, failed: true});
+      done(!current() ? undefined : Number((error as {status?: number} | null)?.status) === 404 ? null : {...start, failed: true});
     }
   }
 
