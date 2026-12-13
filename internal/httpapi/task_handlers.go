@@ -409,7 +409,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 			payload.FastMode, payload.StreamIdleTimeoutMS, payload.StreamMaxRetries, filesystem, approval, payload.ProxyEnabled,
 			payload.CollaborationMode, payload.MaxAgents, payload.KnowledgePolicy, payload.SkillIDs, payload.ApplyAutoSkills,
 			payload.MCPServerIDs, capabilities, startMode, sourceTaskID, payload.CloneHardware, payload.CloneChannel),
-		func(objectID string) bool { return s.replayOnboardingTask(writer, request, objectID, startMode) })
+		func(objectID string) bool { return s.replayOnboardingTask(writer, request, objectID) })
 	if answered {
 		return
 	}
@@ -479,7 +479,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 // stored status, waiting a bounded time while another attempt prepares it),
 // only when no attempt has sent it (looked up by its key in the database),
 // and a message an earlier attempt queued without starting a Turn is resumed.
-func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.Request, taskID, startMode string) bool {
+func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.Request, taskID string) bool {
 	item, err := s.store.Task(request.Context(), taskID)
 	if onboardingObjectGone(err) {
 		return false
@@ -489,34 +489,12 @@ func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.
 		return true
 	}
 	body := map[string]any{"ok": true, "task": item, "replayed": true, "clone_warnings": []string{}}
-	status := http.StatusOK
-	if startMode == "manual" {
-		s.reportManualTaskStart(request.Context(), body, item)
-	} else {
-		status = s.startGuideTask(request.Context(), body, item)
-	}
+	// A manual Task stays a draft until the owner starts it; once started
+	// (by hand or not), a replay resumes or reports the one first message
+	// under the key the Start action shares.
+	status := s.startGuideTask(request.Context(), body, item)
 	writeJSON(writer, status, body)
 	return true
-}
-
-// reportManualTaskStart reports a manual Task without starting it: the owner
-// starts it (which sends its first message) with the Start action.
-func (s *Server) reportManualTaskStart(ctx context.Context, body map[string]any, item domain.Task) {
-	if item.Status == domain.TaskDraft {
-		setTaskStart(body, taskStartDraft, domain.Turn{}, nil)
-		return
-	}
-	turns, err := s.store.TaskTurnCount(ctx, item.ID)
-	switch {
-	case err != nil:
-		setTaskStart(body, taskStartUnknown, domain.Turn{}, err)
-	case turns > 0:
-		setTaskStart(body, taskStarted, domain.Turn{}, nil)
-	case item.Status == domain.TaskPreparing:
-		setTaskStart(body, taskStartPreparing, domain.Turn{}, nil)
-	default:
-		setTaskStart(body, taskStartUnknown, domain.Turn{}, nil)
-	}
 }
 
 // startOnboardingTask is the way back for a guide Task whose first Turn is
@@ -585,12 +563,16 @@ func (s *Server) startTask(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	s.audit(request, "task.start", "task", item.ID, map[string]any{"project_id": item.ProjectID})
-	turn, startErr := s.app.SubmitMessage(request.Context(), item.ID, item.OriginalRequest)
+	// The first message goes under the Task's one first-message key, the
+	// same one a guide create and its recovery use, so starting by hand and
+	// by the guide (in either order, at once, or on another process) sends
+	// it once. Later owner messages are not keyed by it.
+	start, startErr := s.app.StartTaskFirstMessage(request.Context(), item.ID, item.OriginalRequest)
 	if startErr != nil {
 		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "task": item, "started": true, "start_error": startErr.Error()})
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "task": item, "turn": turn, "started": true})
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "task": item, "turn": start.Turn, "started": true})
 }
 
 // taskDetailPanicRecorder records a panic recovered from one parallel detail

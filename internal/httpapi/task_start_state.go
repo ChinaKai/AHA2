@@ -92,6 +92,10 @@ func (s *Server) startGuideTask(ctx context.Context, body map[string]any, task d
 			}
 			setTaskStart(body, taskStartPreparing, domain.Turn{}, nil)
 			return http.StatusAccepted
+		case errors.Is(err, app.ErrFirstMessageUnknown):
+			// Its Turns could not be read: it may well have started.
+			setTaskStart(body, taskStartUnknown, domain.Turn{}, err)
+			return http.StatusOK
 		case errors.Is(err, app.ErrFirstMessageNotRunnable) || start.MessageID != "" || errors.Is(err, store.ErrTaskNotRunnable):
 			// Definitely not started: the Task cannot run, or its queued
 			// message could not be scheduled (a retry resumes it).

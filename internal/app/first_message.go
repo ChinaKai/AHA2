@@ -28,6 +28,18 @@ var ErrFirstMessageNotRunnable = errors.New("任务已不能启动首轮")
 // (by this or another process): nothing is sent until that ends.
 var ErrTaskPreparing = errors.New("任务的工作区还在准备")
 
+// ErrFirstMessageUnknown matches an error that leaves it unknown whether the
+// Task's first Turn started: its Turns could not be read. It is never a
+// failure to start, and a later check reads it again without sending.
+var ErrFirstMessageUnknown = errors.New("首轮是否已启动暂时无法确认")
+
+// startUnknownError keeps the cause's text and matches ErrFirstMessageUnknown.
+type startUnknownError struct{ err error }
+
+func (e startUnknownError) Error() string        { return e.err.Error() }
+func (e startUnknownError) Unwrap() error        { return e.err }
+func (e startUnknownError) Is(target error) bool { return target == ErrFirstMessageUnknown }
+
 // firstMessageKey is the idempotency key of a Task's first owner message. The
 // messages table keeps client_request_id unique, so every attempt (another
 // request, another process on the same database) queues the message once.
@@ -36,7 +48,9 @@ func firstMessageKey(taskID string) string {
 }
 
 // StartTaskFirstMessage sends content as the Task's first owner message at
-// most once and starts its Turn. An attempt that finds the message already
+// most once and starts its Turn. Every way of starting a Task's first message
+// (the Start action, a guide create or its recovery) goes through it, so they
+// share one key and one message. An attempt that finds the message already
 // queued (an earlier one wrote it and then failed, or is still running)
 // resumes its delivery instead of writing a second message; the Turn claim is
 // atomic in the store, so concurrent attempts start one Turn. It only covers
@@ -73,10 +87,20 @@ func (s *Service) StartTaskFirstMessage(ctx context.Context, taskID, content str
 		return result, err
 	}
 	if !found {
+		// A Task that already has a Turn started by another way (a pet
+		// starting the draft, for one): its first message was sent.
+		turns, err := s.store.TaskTurnCount(ctx, taskID)
+		if err != nil {
+			return result, startUnknownError{err}
+		}
+		if turns > 0 {
+			result.Started = true
+			return result, nil
+		}
 		submitted, err := s.submitMessageWithSourceResult(ctx, taskID, "main", content, nil, "", "", "", nil,
 			"owner", "owner_message", false, &localOwnerMessageMeta{ClientRequestID: key}, nil, domain.PetWake{}, "")
 		if err != nil {
-			return FirstMessageStart{MessageID: submitted.MessageID}, err
+			return s.startAttemptFailed(ctx, taskID, FirstMessageStart{MessageID: submitted.MessageID}, err)
 		}
 		if !submitted.Duplicate {
 			return s.firstMessageStarted(ctx, taskID, FirstMessageStart{Turn: submitted.Turn, MessageID: submitted.MessageID})
@@ -88,7 +112,7 @@ func (s *Service) StartTaskFirstMessage(ctx context.Context, taskID, content str
 	// starts at most one Turn.
 	turn, started, err := s.scheduleAgent(ctx, taskID, "main")
 	if err != nil {
-		return result, err
+		return s.startAttemptFailed(ctx, taskID, result, err)
 	}
 	if started {
 		result.Turn = turn
@@ -103,8 +127,23 @@ func (s *Service) firstMessageStarted(ctx context.Context, taskID string, result
 	}
 	turns, err := s.store.TaskTurnCount(ctx, taskID)
 	if err != nil {
-		return result, err
+		return result, startUnknownError{err}
 	}
 	result.Started = turns > 0
 	return result, nil
+}
+
+// startAttemptFailed settles an attempt that failed to queue or schedule the
+// first message. A Turn that exists (made by an earlier or concurrent
+// attempt) means it started; Turns that cannot be read leave it unknown;
+// only no Turn at all keeps the failure.
+func (s *Service) startAttemptFailed(ctx context.Context, taskID string, result FirstMessageStart, cause error) (FirstMessageStart, error) {
+	checked, err := s.firstMessageStarted(ctx, taskID, result)
+	if err != nil {
+		return result, err
+	}
+	if checked.Started {
+		return checked, nil
+	}
+	return result, cause
 }
