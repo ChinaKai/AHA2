@@ -5,8 +5,27 @@
 // again right before the Task is created; the server checks it once more
 // before the Task exists, so a stale or empty pick never leaves a Task behind.
 import {api} from "./api.js";
-import {tr} from "./i18n.js";
+import {currentLocale, tr} from "./i18n.js";
 import type {Task, TaskChannelRouteTarget} from "./types.js";
+
+// Words only this lazy module shows live here rather than in the shared
+// dictionary, which every page loads on first paint. Shared words use tr().
+const ENGLISH: Record<string, string> = {
+  "这些渠道的绑定已变化，已取消勾选，请重新选择": "These channels' bindings changed and they were unchecked; pick them again",
+  "不接续": "Don't continue",
+  "接续渠道": "Continue channels from",
+  "要转到新任务的渠道": "Channels to move to the new Task",
+  "只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要用“创建任务”立即启动。": "Only the checked channels move; the source Task keeps its other channels. Continuing channels needs \"Create Task\" to start right away.",
+  "接续渠道需要创建后立即启动。请点“创建任务”，或把接续渠道改为“不接续”。": "Continuing channels needs the Task to start right away. Click \"Create Task\", or set Continue channels from to \"Don't continue\".",
+  "请勾选要转到新任务的渠道，或把接续渠道改为“不接续”。": "Check the channels to move to the new Task, or set Continue channels from to \"Don't continue\".",
+  "创建任务对话框已重新打开，请重新确认接续渠道。": "The create dialog was reopened; confirm the channels to continue again.",
+  "上次创建的结果还不确定，任务可能已经建好并转走了这些渠道，请先在任务列表中查看": "The last create's result is not known yet; the Task may already exist and have taken these channels. Check the task list first",
+  "来源任务的渠道已变化，请重新确认要转移的渠道": "The source Task's channels changed; confirm the channels to move again",
+};
+
+function say(text: string): string {
+  return currentLocale() === "en-US" ? ENGLISH[text] ?? text : text;
+}
 
 const GROUP = "group_digital_human";
 const SHARED_CONTEXT = "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务";
@@ -109,7 +128,7 @@ function showDroppedPicks(root: HTMLElement, labels: string[]): void {
   const note = root.querySelector<HTMLElement>("[data-handoff-changed]");
   if (!note) return;
   note.hidden = labels.length === 0;
-  note.innerHTML = labels.length ? `${escapeHTML(tr("这些渠道的绑定已变化，已取消勾选，请重新选择"))}：<span data-i18n-ignore>${escapeHTML(labels.join("、"))}</span>` : "";
+  note.innerHTML = labels.length ? `${escapeHTML(say("这些渠道的绑定已变化，已取消勾选，请重新选择"))}：<span data-i18n-ignore>${escapeHTML(labels.join("、"))}</span>` : "";
 }
 
 function renderSources(root: HTMLElement, sources: HandoffSources, keepSource = ""): void {
@@ -119,7 +138,7 @@ function renderSources(root: HTMLElement, sources: HandoffSources, keepSource = 
   const select = sourceSelect(root);
   if (!select) return;
   const previous = keepSource || select.value;
-  select.innerHTML = `<option value="">${escapeHTML(tr("不接续"))}</option>${usable.map(task => `<option value="${escapeHTML(task.id)}">${escapeHTML(sourceLabel(task))}</option>`).join("")}`;
+  select.innerHTML = `<option value="">${escapeHTML(say("不接续"))}</option>${usable.map(task => `<option value="${escapeHTML(task.id)}">${escapeHTML(sourceLabel(task))}</option>`).join("")}`;
   select.value = usable.some(task => task.id === previous) ? previous : "";
 }
 
@@ -128,9 +147,9 @@ export async function mountTaskChannelHandoff(root: HTMLElement): Promise<void> 
   const version = ++mountVersion;
   pendingHandoffs.delete(root);
   root.hidden = true;
-  root.innerHTML = `<label>${escapeHTML(tr("接续渠道"))}<select data-handoff-source><option value="">${escapeHTML(tr("不接续"))}</option></select></label>
-    <div class="task-handoff-targets" data-handoff-targets role="group" aria-label="${escapeHTML(tr("要转到新任务的渠道"))}" hidden></div>
-    <p class="field-help" data-handoff-help hidden>${escapeHTML(tr("只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要用“创建任务”立即启动。"))}</p>
+  root.innerHTML = `<label>${escapeHTML(say("接续渠道"))}<select data-handoff-source><option value="">${escapeHTML(say("不接续"))}</option></select></label>
+    <div class="task-handoff-targets" data-handoff-targets role="group" aria-label="${escapeHTML(say("要转到新任务的渠道"))}" hidden></div>
+    <p class="field-help" data-handoff-help hidden>${escapeHTML(say("只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要用“创建任务”立即启动。"))}</p>
     <p class="field-help task-handoff-shared" data-handoff-shared hidden>${escapeHTML(tr(SHARED_CONTEXT))}</p>
     <p class="field-help task-handoff-changed" data-handoff-changed role="status" hidden></p>`;
   const select = sourceSelect(root)!;
@@ -167,8 +186,8 @@ export async function taskChannelHandoffPayload(root: HTMLElement, startMode: st
   const source = sourceSelect(root)?.value || "";
   if (root.hidden || !source) return {};
   const picked = checkedIDs(root);
-  if (startMode === "manual") throw new Error(tr("接续渠道需要创建后立即启动。请点“创建任务”，或把接续渠道改为“不接续”。"));
-  if (!picked.length) throw new Error(tr("请勾选要转到新任务的渠道，或把接续渠道改为“不接续”。"));
+  if (startMode === "manual") throw new Error(say("接续渠道需要创建后立即启动。请点“创建任务”，或把接续渠道改为“不接续”。"));
+  if (!picked.length) throw new Error(say("请勾选要转到新任务的渠道，或把接续渠道改为“不接续”。"));
   const version = mountVersion;
   const pending = pendingHandoffs.get(root);
   if (operation && pending && pending.operation === operation && pending.version === version && pending.source === source && pending.picks === pickKey(picked)) {
@@ -177,7 +196,7 @@ export async function taskChannelHandoffPayload(root: HTMLElement, startMode: st
     return repeat;
   }
   const fresh = await fetchSources();
-  if (version !== mountVersion || !root.isConnected) throw new Error(tr("创建任务对话框已重新打开，请重新确认接续渠道。"));
+  if (version !== mountVersion || !root.isConnected) throw new Error(say("创建任务对话框已重新打开，请重新确认接续渠道。"));
   const before = loaded.get(root)?.routes[source] || [];
   const now = fresh.routes[source] || [];
   // A group counts as changed when it left the source, and also when it was
@@ -191,8 +210,8 @@ export async function taskChannelHandoffPayload(root: HTMLElement, startMode: st
     renderSources(root, fresh, source);
     renderTargets(root, fresh.routes[sourceSelect(root)?.value || ""] || [], picked.filter(id => !gone.includes(id)));
     // A guide create that may already have happened could have moved them.
-    const maybeMade = operation && uncertainOperations.has(operation) ? `${tr("上次创建的结果还不确定，任务可能已经建好并转走了这些渠道，请先在任务列表中查看")}。` : "";
-    throw new Error(`${maybeMade}${tr("来源任务的渠道已变化，请重新确认要转移的渠道")}${names.length ? `：${names.join("、")}` : ""}`);
+    const maybeMade = operation && uncertainOperations.has(operation) ? `${say("上次创建的结果还不确定，任务可能已经建好并转走了这些渠道，请先在任务列表中查看")}。` : "";
+    throw new Error(`${maybeMade}${say("来源任务的渠道已变化，请重新确认要转移的渠道")}${names.length ? `：${names.join("、")}` : ""}`);
   }
   loaded.set(root, fresh);
   // The server moves only these bindings and refuses if any changed since.
