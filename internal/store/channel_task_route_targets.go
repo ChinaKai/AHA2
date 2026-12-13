@@ -376,7 +376,10 @@ type channelRouteActivation struct {
 	// confirmedReleases, when set, lists the routes the Owner saw would be
 	// released. A route outside it (bound after the confirmation was shown)
 	// is never released; the bind is refused with the current list instead.
-	confirmedReleases       *[]string
+	confirmedReleases *[]string
+	// exactReleases also refuses when a listed route is no longer one this
+	// bind would release, so the confirmation matches the current effect.
+	exactReleases           bool
 	requireSharedContextAck bool
 	sharedContextAck        bool
 	// continuation marks the natural resume of a finished Task's binding; it

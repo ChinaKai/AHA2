@@ -212,6 +212,8 @@ func (s *Store) FinishChannelPendingAction(ctx context.Context, id, targetID, st
 	return tx.Commit()
 }
 
+const privateTakeoverChangedMessage = "私聊的绑定在接管卡显示之后已有变化，这次确认没有移动任何绑定；请重新打开接管卡，按当前情况确认"
+
 func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.ChannelPendingAction, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -227,8 +229,22 @@ func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.Chan
 			confirmed = append(confirmed, fmt.Sprint(id))
 		}
 	}
+	// The card also showed who held the private chat ("" when it was free).
+	// That holder and the release list are checked here, in the transaction
+	// that moves the bindings: if either changed, nothing moves and the Owner
+	// confirms again. A card that never recorded the holder cannot be checked
+	// and is refused the same way.
+	shownOccupant, recorded := action.Precondition["occupant_route_id"].(string)
+	occupant := ""
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM channel_task_routes WHERE conversation_id=? AND state='active'`,
+		action.ConversationID).Scan(&occupant); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !recorded || occupant != shownOccupant {
+		return &ChannelRouteError{Code: ChannelRouteErrorOccupantChanged, Message: privateTakeoverChangedMessage}
+	}
 	if _, err := activateChannelTaskRouteTx(ctx, tx, action.InstanceID, action.ConversationID, action.TargetID,
-		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true, confirmedReleases: &confirmed}, at); err != nil {
+		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true, confirmedReleases: &confirmed, exactReleases: true}, at); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_pending_actions SET status='succeeded',updated_at=? WHERE id=? AND status='executing'`, timeString(at), action.ID); err != nil {
@@ -283,6 +299,20 @@ func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, con
 		for _, conflict := range conflicts {
 			if !confirmed[conflict.route.ID] {
 				unconfirmed = true
+			}
+		}
+	}
+	// A confirmation that must match what it showed also fails when a listed
+	// route is gone: the release it described is no longer what would happen.
+	if opts.exactReleases && opts.confirmedReleases != nil && !unconfirmed {
+		current := make(map[string]bool, len(conflicts))
+		for _, conflict := range conflicts {
+			current[conflict.route.ID] = true
+		}
+		for _, id := range *opts.confirmedReleases {
+			if !current[strings.TrimSpace(id)] {
+				return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorPrivateExclusive,
+					Message: privateTakeoverChangedMessage, Targets: targetsOf(conflicts)}
 			}
 		}
 	}

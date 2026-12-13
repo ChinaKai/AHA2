@@ -817,7 +817,7 @@ func TestInboundOwnerAndGroupScopesAreServerEnforcedAndIdempotent(t *testing.T) 
 		t.Fatal("ordinary Task completion did not produce an owner notification payload")
 	}
 	actionNow := time.Now().UTC()
-	action := domain.ChannelPendingAction{ID: "action-takeover", InstanceID: instance.ID, ConversationID: conversation.ID, ActorIdentityLinkID: "channel-owner", Operation: "takeover", TargetType: "task", TargetID: target.ID, Intent: map[string]any{}, Preview: map[string]any{"task": target.ID}, Precondition: map[string]any{}, PreconditionHash: "hash", Status: "pending", ExpiresAt: actionNow.Add(time.Hour), CreatedAt: actionNow, UpdatedAt: actionNow}
+	action := domain.ChannelPendingAction{ID: "action-takeover", InstanceID: instance.ID, ConversationID: conversation.ID, ActorIdentityLinkID: "channel-owner", Operation: "takeover", TargetType: "task", TargetID: target.ID, Intent: map[string]any{}, Preview: map[string]any{"task": target.ID}, Precondition: map[string]any{"occupant_route_id": ""}, PreconditionHash: "hash", Status: "pending", ExpiresAt: actionNow.Add(time.Hour), CreatedAt: actionNow, UpdatedAt: actionNow}
 	if _, err := database.CreateChannelPendingAction(ctx, action); err != nil {
 		t.Fatal(err)
 	}

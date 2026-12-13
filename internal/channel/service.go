@@ -2961,11 +2961,11 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 			return domain.ChannelPendingAction{}, fmt.Errorf("target task is not eligible for takeover")
 		}
 		targetType = "task"
-		effect, releases, effectErr := s.takeoverEffect(ctx, task.ID, conversationID)
+		effect, releases, occupant, effectErr := s.takeoverEffect(ctx, task.ID, conversationID)
 		if effectErr != nil {
 			return domain.ChannelPendingAction{}, effectErr
 		}
-		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt), "release_route_ids": releases}
+		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt), "release_route_ids": releases, "occupant_route_id": occupant}
 		preview = map[string]any{"operation": operation, "task_id": task.ID, "task_code": task.Code, "title": task.Title, "effect": effect}
 	case "exit":
 		route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID)
@@ -3039,7 +3039,20 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 // silently.
 // takeoverEffect describes what the private-chat takeover releases and lists
 // those routes, so the confirmation can only release what the card showed.
-func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) (string, []string, error) {
+// It also returns the route holding the private chat now ("" when free); the
+// confirmation is refused if that holder changed after the card was shown.
+func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) (string, []string, string, error) {
+	occupant := ""
+	if route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID); err == nil {
+		occupant = route.ID
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return "", nil, "", err
+	}
+	effect, releases, err := s.takeoverReleases(ctx, taskID, conversationID)
+	return effect, releases, occupant, err
+}
+
+func (s *Service) takeoverReleases(ctx context.Context, taskID, conversationID string) (string, []string, error) {
 	targets, err := s.store.ActiveChannelRouteTargetsForTask(ctx, taskID)
 	if err != nil {
 		return "", nil, err
@@ -3196,11 +3209,11 @@ func (s *Service) processMenuCardAction(ctx context.Context, receipt domain.Chan
 		if target.ID == "" || !taskRouteEligible(target.Status) {
 			return fmt.Errorf("menu takeover target is not eligible")
 		}
-		effect, releases, effectErr := s.takeoverEffect(ctx, target.ID, conversation.ID)
+		effect, releases, occupant, effectErr := s.takeoverEffect(ctx, target.ID, conversation.ID)
 		if effectErr != nil {
 			return effectErr
 		}
-		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt), "release_route_ids": releases}
+		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt), "release_route_ids": releases, "occupant_route_id": occupant}
 		preview := map[string]any{"operation": "takeover", "task_code": target.Code, "title": target.Title, "effect": effect}
 		if err := s.createMenuPendingAction(ctx, instance, conversation, identity, "takeover", "task", target.ID, map[string]any{}, preview, precondition); err != nil {
 			return err
