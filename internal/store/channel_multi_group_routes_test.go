@@ -709,3 +709,45 @@ func TestContactsFormWritesOnlyToTheBindingItWasDrawnFor(t *testing.T) {
 	}
 	requireRouteError(t, save(second.Route.ID, "解绑后"), ChannelRouteErrorRouteChanged)
 }
+
+// The clone source list follows the Task channel detail's Owner rule: only
+// the current Owner's routes are listed, and a Task with any route on another
+// Owner's instance lists none, so no other Owner's group name or route leaks.
+func TestCloneSourceRoutesFollowTheDetailOwnerRule(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	for _, step := range []struct {
+		task         domain.Task
+		conversation domain.ChannelConversation
+	}{{f.taskOne, f.groupA1}, {f.taskTwo, f.groupA2}, {f.taskTwo, f.groupB1}} {
+		if _, err := f.bind(t, ChannelRouteBindInput{TaskID: step.task.ID, ConversationID: step.conversation.ID, SharedContextAcknowledged: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed := func(ownerID string) map[string][]ChannelRouteTarget {
+		t.Helper()
+		routes, err := f.database.OwnerActiveChannelRouteTargetsByTask(f.ctx, ownerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return routes
+	}
+	if routes := listed("multi-owner"); len(routes[f.taskOne.ID]) != 1 || len(routes[f.taskTwo.ID]) != 2 {
+		t.Fatalf("own routes = %#v", routes)
+	}
+	if err := f.database.CreateOwner(f.ctx, domain.Owner{ID: "other-owner", Username: "other-owner", PasswordHash: "hash", CreatedAt: f.now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.db.ExecContext(f.ctx, `UPDATE channel_instances SET owner_id='other-owner' WHERE id=?`, f.instanceB.ID); err != nil {
+		t.Fatal(err)
+	}
+	mine := listed("multi-owner")
+	if len(mine) != 1 || len(mine[f.taskOne.ID]) != 1 || mine[f.taskOne.ID][0].ConversationID != f.groupA1.ID {
+		t.Fatalf("routes for the Owner of instance A = %#v", mine)
+	}
+	if theirs := listed("other-owner"); len(theirs) != 0 {
+		t.Fatalf("a Task bound across Owners leaked to the other Owner: %#v", theirs)
+	}
+	if nobody := listed(""); len(nobody) != 0 {
+		t.Fatalf("routes without an Owner = %#v", nobody)
+	}
+}

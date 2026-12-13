@@ -168,15 +168,19 @@ func (s *Server) listTaskCloneSources(writer http.ResponseWriter, request *http.
 		return
 	}
 	// The channels each source could hand off, so the create panel can show
-	// them by instance and group name and require an explicit pick.
-	routes, err := s.store.ActiveChannelRouteTargetsByTask(request.Context())
+	// them by instance and group name and require an explicit pick. The
+	// same Owner rule as the Task's channel detail applies: a source with a
+	// route on another Owner's instance, or one whose channel is managed by
+	// the system, lists no channel at all.
+	session, _ := sessionFromContext(request.Context())
+	routes, err := s.store.OwnerActiveChannelRouteTargetsByTask(request.Context(), session.OwnerID)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "list_task_clone_sources_failed")
 		return
 	}
 	channelRoutes := map[string][]store.ChannelRouteTarget{}
 	for _, task := range tasks {
-		if targets := routes[task.ID]; len(targets) > 0 {
+		if targets := routes[task.ID]; len(targets) > 0 && !task.ReadOnly && !s.store.IsManagedChannelTask(request.Context(), task.ID) {
 			channelRoutes[task.ID] = targets
 		}
 	}

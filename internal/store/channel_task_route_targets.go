@@ -84,10 +84,13 @@ func IsChannelRouteError(err error) (*ChannelRouteError, bool) {
 	return nil, false
 }
 
-// ActiveChannelRouteTargetsByTask lists every Task's active routes in binding
-// order, keyed by Task ID.
-func (s *Store) ActiveChannelRouteTargetsByTask(ctx context.Context) (map[string][]ChannelRouteTarget, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+channelRouteTargetColumns+channelRouteTargetJoins+`
+// OwnerActiveChannelRouteTargetsByTask lists Tasks' active routes in binding
+// order, keyed by Task ID, with the rule the Task's channel detail uses: a
+// Task with any route on another Owner's instance (or on an instance that no
+// longer exists) is left out entirely, so none of that Owner's group names or
+// routes are returned.
+func (s *Store) OwnerActiveChannelRouteTargetsByTask(ctx context.Context, ownerID string) (map[string][]ChannelRouteTarget, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+channelRouteTargetColumns+`,COALESCE(instance.owner_id,'')`+channelRouteTargetJoins+`
 		WHERE route.state='active'
 		ORDER BY route.target_task_id,route.activated_at,route.rowid`)
 	if err != nil {
@@ -95,14 +98,26 @@ func (s *Store) ActiveChannelRouteTargetsByTask(ctx context.Context) (map[string
 	}
 	defer rows.Close()
 	result := map[string][]ChannelRouteTarget{}
+	foreign := map[string]bool{}
 	for rows.Next() {
-		item, err := scanChannelRouteWithTarget(rows)
+		var instanceOwner string
+		item, err := scanChannelRouteWithTarget(trailingScanner{rows, []any{&instanceOwner}})
 		if err != nil {
 			return nil, err
 		}
+		if strings.TrimSpace(ownerID) == "" || instanceOwner != ownerID {
+			foreign[item.route.TargetTaskID] = true
+			continue
+		}
 		result[item.route.TargetTaskID] = append(result[item.route.TargetTaskID], item.target)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for taskID := range foreign {
+		delete(result, taskID)
+	}
+	return result, nil
 }
 
 type routeQueryer interface {
@@ -124,6 +139,16 @@ const channelRouteTargetJoins = `
 type channelRouteWithTarget struct {
 	route  domain.ChannelTaskRoute
 	target ChannelRouteTarget
+}
+
+// trailingScanner scans extra columns selected after the usual ones.
+type trailingScanner struct {
+	rows  *sql.Rows
+	extra []any
+}
+
+func (t trailingScanner) Scan(dest ...any) error {
+	return t.rows.Scan(append(dest, t.extra...)...)
 }
 
 func scanChannelRouteWithTarget(scanner interface{ Scan(...any) error }) (channelRouteWithTarget, error) {

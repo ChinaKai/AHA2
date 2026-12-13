@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -476,5 +478,44 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 	// The handoff Task's only group is on the disabled instance: still listed.
 	if only := list(created.Task.ID, ""); len(only.Routes) != 1 || only.Routes[0].Status != "unavailable" || only.DetailsUnavailable == "" {
 		t.Fatalf("handoff Task with only a disabled group=%#v", only)
+	}
+
+	// The clone source list uses the detail's Owner rule. Once group C's
+	// instance belongs to another Owner, the detail refuses the other Task
+	// and the list names none of its groups; the handoff Task is unaffected.
+	cloneSources := func() (map[string][]store.ChannelRouteTarget, string) {
+		t.Helper()
+		response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/task-clone-sources", nil, "")
+		body := readBody(t, response)
+		var listed struct {
+			ChannelRoutes map[string][]store.ChannelRouteTarget `json:"channel_routes"`
+		}
+		if response.StatusCode != http.StatusOK || json.Unmarshal([]byte(body), &listed) != nil {
+			t.Fatalf("clone sources status=%d body=%s", response.StatusCode, body)
+		}
+		return listed.ChannelRoutes, body
+	}
+	if routes, _ := cloneSources(); len(routes[other.ID]) != 1 || routes[other.ID][0].ConversationID != groupC.ID || len(routes[created.Task.ID]) != 1 {
+		t.Fatalf("clone sources before the Owner change=%#v", routes)
+	}
+	if err := database.CreateOwner(ctx, domain.Owner{ID: "multi-foreign-owner", Username: "multi-foreign-owner", PasswordHash: "hash", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(dataDir, "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE channel_instances SET owner_id='multi-foreign-owner' WHERE id=?`, spare.ID); err != nil {
+		t.Fatal(err)
+	}
+	response = requestJSON(t, client, http.MethodGet, routesURL(other.ID), nil, "")
+	if body := readBody(t, response); response.StatusCode == http.StatusOK {
+		t.Fatalf("detail of a Task bound on another Owner's instance=%s", body)
+	}
+	routes, body := cloneSources()
+	if len(routes[other.ID]) != 0 || strings.Contains(body, groupC.ID) || strings.Contains(body, "测试群") || strings.Contains(body, "备用飞书") ||
+		len(routes[created.Task.ID]) != 1 {
+		t.Fatalf("clone sources after the Owner change=%s", body)
 	}
 }
