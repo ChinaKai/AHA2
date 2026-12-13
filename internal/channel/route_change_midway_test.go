@@ -319,9 +319,9 @@ func TestHandoffSelectionChangedAfterTheCheckMovesNoGroup(t *testing.T) {
 			conversations, routes = append(conversations, pick.ConversationID), append(routes, pick.RouteID)
 		}
 		// The service reads its clock only for the transfer, after its own
-		// selection check; a refusal that comes from the transfer (its
-		// message says the binding changed during the handoff) proves the
-		// change landed in between.
+		// selection check passed (a selection that no longer resolves is
+		// refused without reading it), so a refusal with the clock read
+		// came from the transfer: the change landed in between.
 		f.onNextClock(change)
 		moved, err := f.service.HandoffTaskChannelRoute(f.ctx, f.owner, "midway-source", "midway-target", conversations, routes)
 		if f.clocks == 0 {
@@ -348,7 +348,7 @@ func TestHandoffSelectionChangedAfterTheCheckMovesNoGroup(t *testing.T) {
 	refused := requireChannelRouteError(t, err, store.ChannelRouteErrorRouteChanged)
 	if len(moved) != 0 || len(refused.Targets) != 1 || refused.Targets[0].ConversationID != groupB.ID ||
 		refused.Targets[0].DisplayName != "测试群" || refused.Targets[0].InstanceName != "团队飞书" ||
-		!strings.Contains(err.Error(), "交接期间群绑定已变化，没有转移任何群") {
+		err.Error() != "交接期间群绑定已变化，没有转移任何群：团队飞书 · 测试群 (conversation_id=midway-b)" {
 		t.Fatalf("handoff after B changed hands: moved=%#v refused=%#v err=%v", moved, refused, err)
 	}
 	if route := f.activeRoute(t, groupA.ID); route.ID != routeA.ID || route.TargetTaskID != "midway-source" {
@@ -374,7 +374,7 @@ func TestHandoffSelectionChangedAfterTheCheckMovesNoGroup(t *testing.T) {
 	})
 	refused = requireChannelRouteError(t, err, store.ChannelRouteErrorRouteChanged)
 	if len(moved) != 0 || len(refused.Targets) != 1 || refused.Targets[0].ConversationID != groupA.ID ||
-		!strings.Contains(err.Error(), "交接期间群绑定已变化") {
+		err.Error() != "交接期间群绑定已变化，没有转移任何群：团队飞书 · 研发群 (conversation_id=midway-a)" {
 		t.Fatalf("handoff after A was bound again: moved=%#v refused=%#v", moved, refused)
 	}
 	if route := f.activeRoute(t, groupA.ID); route.ID != reboundA.ID || route.TargetTaskID != "midway-source" {
@@ -429,7 +429,7 @@ func TestHandoffWhosePickNoLongerResolvesNamesOnlyTheChangedPicks(t *testing.T) 
 		moved, err := f.service.HandoffTaskChannelRoute(f.ctx, f.owner, "midway-source", "midway-target",
 			[]string{picks[0].ConversationID, picks[1].ConversationID}, []string{picks[0].RouteID, picks[1].RouteID})
 		refused := requireChannelRouteError(t, err, store.ChannelRouteErrorRouteChanged)
-		if len(moved) != 0 || refused.Message != "交接期间群绑定已变化，没有转移任何群，请重新选择" ||
+		if len(moved) != 0 || refused.Message != "交接期间群绑定已变化，没有转移任何群" ||
 			len(refused.Targets) != 1 || refused.Targets[0].ConversationID != groupA.ID || refused.Targets[0].DisplayName != "研发群" ||
 			refused.Targets[0].InstanceName != "团队飞书" {
 			t.Fatalf("%s: moved=%#v refused=%#v", step.name, moved, refused)

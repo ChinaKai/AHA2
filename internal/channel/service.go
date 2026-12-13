@@ -568,7 +568,8 @@ func (s *Service) ValidateTaskChannelHandoff(ctx context.Context, ownerID, sourc
 // without a selection the source's only route moves, and a source with
 // several routes moves nothing and reports the choice. The whole selection is
 // checked first and then moved in one transaction: a group that changed hands
-// since the check refuses the handoff and no group moves.
+// since the check refuses the handoff and no group moves. Either refusal of a
+// changed binding says handoffChangedAfterCreate and names the changed picks.
 func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, conversationIDs, routeIDs []string) ([]domain.ChannelTaskRoute, error) {
 	target, err := s.store.Task(ctx, targetTaskID)
 	if err != nil || target.ReadOnly || s.store.IsManagedChannelTask(ctx, targetTaskID) || !taskRouteEligible(target.Status) {
@@ -593,6 +594,9 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 	}
 	moved, err := s.store.TransferOwnerChannelTaskRoutes(ctx, ownerID, sourceTaskID, targetTaskID, selected, s.now().UTC())
 	if routeErr, ok := store.IsChannelRouteError(err); ok {
+		if routeErr.Code == store.ChannelRouteErrorRouteChanged {
+			routeErr.Message = handoffChangedAfterCreate
+		}
 		// Name the group with the labels the Owner chose from.
 		for index, refused := range routeErr.Targets {
 			for _, item := range items {
@@ -620,6 +624,13 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 	return moved, nil
 }
 
+// handoffChangedAfterCreate is what a handoff refused because a picked
+// group's binding changed says. The new Task already exists by then, so it
+// says what happened and does not ask to pick again: another create would
+// make another Task. Before the create, the selection check still asks to
+// choose again.
+const handoffChangedAfterCreate = "交接期间群绑定已变化，没有转移任何群"
+
 // handoffPicksChanged is the refusal for a pinned handoff selection that no
 // longer resolves: nothing moved, and the groups named are the picked ones
 // whose binding on the source is not the pinned route any more.
@@ -643,7 +654,7 @@ func (s *Service) handoffPicksChanged(ctx context.Context, ownerID, sourceTaskID
 		changed = append(changed, target)
 	}
 	return &store.ChannelRouteError{
-		Code: store.ChannelRouteErrorRouteChanged, Message: "交接期间群绑定已变化，没有转移任何群，请重新选择", Targets: changed,
+		Code: store.ChannelRouteErrorRouteChanged, Message: handoffChangedAfterCreate, Targets: changed,
 	}
 }
 

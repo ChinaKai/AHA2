@@ -21,8 +21,8 @@ import (
 // A create whose group choice passed the check before the Task existed, but
 // one of whose picked groups was unbound from the source before the handoff,
 // creates the Task once, moves no group, and says so: the warning names the
-// picked group that changed and neither repeats the pre-create prompt to
-// choose nor lists the source's other groups.
+// picked group that changed, does not ask to choose again (the Task already
+// exists) and does not list the source's other groups.
 //
 // Layer: HTTP create handler with the real channel service and an isolated
 // database. The binding change is made by a trigger in that database on the
@@ -161,13 +161,18 @@ func TestCreateWhosePickedGroupChangesBeforeTheHandoffMovesNoGroup(t *testing.T)
 	if after := countTasks(); after != 1 {
 		t.Fatalf("the create made %d Tasks", after)
 	}
-	want := "渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：团队飞书 · 研发群 (conversation_id=changed-a)"
+	want := "渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：团队飞书 · 研发群 (conversation_id=changed-a)"
 	if len(created.CloneWarnings) != 1 || created.CloneWarnings[0] != want {
 		t.Fatalf("clone warnings=%q, want only %q", created.CloneWarnings, want)
 	}
 	if text := strings.Join(created.CloneWarnings, "\n"); strings.Contains(text, routeB.ConversationID) || strings.Contains(text, routeC.ConversationID) ||
 		strings.Contains(text, "测试群") || strings.Contains(text, "产品群") || strings.Contains(text, "请从当前绑定的群聊中选择") {
 		t.Fatalf("the warning offers the source's other groups: %s", text)
+	}
+	// The Task exists, so nothing asks to choose again: an HTTP caller, or a
+	// page without the handoff module, sees this text as sent.
+	if text := strings.Join(created.CloneWarnings, "\n"); strings.Contains(text, "重新选择") || strings.Contains(text, "请重新") {
+		t.Fatalf("the warning after the create asks to choose again: %s", text)
 	}
 	// What the warning says is what happened: no group moved, B and C stay
 	// on the source under the same bindings, A is unbound by the change.
