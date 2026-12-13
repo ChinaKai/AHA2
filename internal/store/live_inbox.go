@@ -154,16 +154,19 @@ func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sq
 		if source == "" {
 			return "", nil
 		}
-		if err := eligibility.loadSource(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
+		// One source rule for both group entry points, so a group message
+		// and a group owner_message from another group never share a Turn.
+		if reason, err := eligibility.sourceMismatch(ctx, tx, item, source); reason != "" || err != nil {
+			return reason, err
+		}
+		if err := eligibility.loadAnchor(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
 			return "", err
 		}
-		if eligibility.source == "" {
-			eligibility.source = source
-			return "", nil
-		}
-		if source != eligibility.source {
+		if anchor := eligibility.anchor; anchor.conversationID != "" &&
+			source != "channel\x00"+anchor.conversationID+"\x00"+anchor.threadID {
 			return "channel_source_mismatch", nil
 		}
+		eligibility.source = source
 		return "", nil
 	case "peer_task_message":
 		return "", nil
@@ -214,6 +217,12 @@ func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context,
 	if anchor := eligibility.anchor; anchor.conversationID != "" && anchor != incoming {
 		return "channel_topic_mismatch", nil
 	}
+	// Group owner_messages (permission continuations, groups without topic
+	// batching) count as this Turn's source too.
+	source := "channel\x00" + incoming.conversationID + "\x00" + incoming.threadID
+	if reason, err := eligibility.sourceMismatch(ctx, tx, item, source); reason != "" || err != nil {
+		return reason, err
+	}
 	decision, _, err := channelTopicDecisionTx(ctx, tx, eligibility.turn.id, incoming.conversationID, incoming.threadID)
 	if err != nil {
 		return "", err
@@ -227,8 +236,21 @@ func (eligibility *liveInboxEligibility) channelDeferReason(ctx context.Context,
 	}
 	if err == nil {
 		eligibility.anchor = incoming
+		eligibility.source = source
 	}
 	return "", err
+}
+
+// sourceMismatch reports a group source other than the one this Turn already
+// took, from earlier claims or earlier in this claim.
+func (eligibility *liveInboxEligibility) sourceMismatch(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem, source string) (string, error) {
+	if err := eligibility.loadSource(ctx, tx, item.TaskID, item.TargetAgentID); err != nil {
+		return "", err
+	}
+	if eligibility.source != "" && eligibility.source != source {
+		return "channel_source_mismatch", nil
+	}
+	return "", nil
 }
 
 func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, turnID string, after int64, limit int, wait bool) ([]domain.AgentInboxItem, error) {

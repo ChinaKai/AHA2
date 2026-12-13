@@ -116,3 +116,92 @@ func TestLiveInboxWebTurnTakesOneGroupSource(t *testing.T) {
 		t.Fatalf("second claim=%+v err=%v", items, err)
 	}
 }
+
+// Group input reaches Main two ways: topic-batched group messages
+// (channel_group_message) and group owner_messages (permission continuations,
+// groups without topic batching). Both follow one source rule, so group A
+// and group B, in two instances with the same topic ID, never share a Turn,
+// whichever arrives first, in one claim or across later polls.
+func TestLiveInboxKeepsGroupSourcesApartAcrossEntryPoints(t *testing.T) {
+	for _, ownerFirst := range []bool{false, true} {
+		name := "group message first"
+		if ownerFirst {
+			name = "group owner_message first"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newMultiGroupFixture(t)
+			for i, conversation := range []domain.ChannelConversation{f.groupA1, f.groupB1} {
+				if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: conversation.ID, SharedContextAcknowledged: i > 0, RequireSharedContextAck: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now().UTC()
+			message := domain.Message{ID: domain.NewID("message"), TaskID: f.taskOne.ID, Role: "user", Sender: "owner", Content: "start", CreatedAt: now}
+			round := domain.TaskRound{ID: domain.NewID("round"), TaskID: f.taskOne.ID, InputMessageID: message.ID, Status: domain.RoundRunning, CreatedAt: now, StartedAt: now}
+			turn := domain.Turn{
+				ID: domain.NewID("turn"), TaskID: f.taskOne.ID, RoundID: round.ID, AgentID: "main", InputMessageID: message.ID,
+				Status: domain.TurnRunning, RuntimeConfigSnapshotID: f.taskOne.RuntimeConfigSnapshotID,
+				InboxBatchID: "batch-entry-points", Attempt: 1, Required: true, QueuedAt: now,
+			}
+			if _, _, err := f.database.CreateMessageRoundAndTurn(f.ctx, message, round, turn); err != nil {
+				t.Fatal(err)
+			}
+			channelContext := func(conversation domain.ChannelConversation) map[string]any {
+				return map[string]any{"endpoint": domain.ChannelEndpointGroupDigitalHuman, "conversation_id": conversation.ID, "instance_id": conversation.InstanceID, "thread_id": "omt-same"}
+			}
+			insertInbox := func(sourceKind string, payload map[string]any, content string) string {
+				t.Helper()
+				id := domain.NewID("inbox")
+				if _, err := f.database.db.ExecContext(f.ctx, `
+					INSERT INTO agent_inbox(
+						id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,message_id,
+						content,payload_json,status,batch_id,created_at,claimed_at,processed_at
+					) VALUES(?,?,?,'main','owner',?,'','',?,?,'pending','',?,'','')`,
+					id, f.taskOne.ID, round.ID, sourceKind, content, encodeJSON(payload), timeString(now)); err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			groupMessage := func() string {
+				t.Helper()
+				route, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupA1.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				receiptID := domain.NewID("channel_inbox")
+				normalized := encodeJSON(map[string]any{"external_chat_id": f.groupA1.ExternalChatID, "mentioned_bot": true})
+				if _, err := f.database.db.ExecContext(f.ctx, `
+					INSERT INTO channel_inbox_dedup(id,instance_id,external_event_id,event_type,payload_digest,normalized_payload_json,
+						state,lease_id,lease_until,conversation_id,aha_message_id,outcome,occurred_at,received_at,processed_at)
+					VALUES(?,?,?,'message','digest',?, 'processed','','',?,'','delivered_to_task',?,?,?)`,
+					receiptID, f.instanceA.ID, receiptID, normalized, f.groupA1.ID, timeString(now), timeString(now), timeString(now)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.database.db.ExecContext(f.ctx, `
+					INSERT INTO channel_group_receipts(receipt_id,conversation_id,route_id,target_task_id,thread_id,batch_id,ready_ms)
+					VALUES(?,?,?,?, 'omt-same', ?, 0)`, receiptID, f.groupA1.ID, route.ID, f.taskOne.ID, "topic-"+receiptID); err != nil {
+					t.Fatal(err)
+				}
+				return insertInbox("channel_group_message", map[string]any{"channel_receipt_id": receiptID, "channel_context": channelContext(f.groupA1)}, "A 群话题消息")
+			}
+			ownerMessage := func() string {
+				return insertInbox("owner_message", map[string]any{"channel_context": channelContext(f.groupB1)}, "B 群权限续接")
+			}
+			var first, second string
+			if ownerFirst {
+				first, second = ownerMessage(), groupMessage()
+			} else {
+				first, second = groupMessage(), ownerMessage()
+			}
+			items, err := f.database.ClaimOwnerInboxForLiveInjection(f.ctx, f.taskOne.ID, "main", round.ID, turn.ID, 20)
+			if err != nil || len(items) != 1 || items[0].ID != first {
+				t.Fatalf("one claim mixed groups: %+v err=%v (first=%s second=%s)", items, err, first, second)
+			}
+			// A later poll still refuses the other group.
+			items, err = f.database.ClaimOwnerInboxForLiveInjection(f.ctx, f.taskOne.ID, "main", round.ID, turn.ID, 20)
+			if err != nil || len(items) != 0 {
+				t.Fatalf("later poll claimed %+v err=%v", items, err)
+			}
+		})
+	}
+}
