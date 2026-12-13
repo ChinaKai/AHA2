@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -879,5 +880,68 @@ func TestCloneSourceRoutesFollowTheDetailOwnerRule(t *testing.T) {
 	}
 	if nobody := listed(""); len(nobody) != 0 {
 		t.Fatalf("routes without an Owner = %#v", nobody)
+	}
+}
+
+// A create handoff can carry the Owner private chat together with groups: the
+// picked conversations move to the new Task, the rest stay, and a target that
+// already holds another private chat refuses the whole handoff instead of
+// releasing that private chat without the Owner's confirmation.
+func TestHandoffMovesThePrivateChatWithPickedGroupsOnly(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	routeOf := map[string]string{}
+	for index, conversation := range []domain.ChannelConversation{f.groupA1, f.privateA, f.groupA2} {
+		bound, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: conversation.ID, SharedContextAcknowledged: index > 0, RequireSharedContextAck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		routeOf[conversation.ID] = bound.Route.ID
+	}
+	privateB, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.privateB.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeOf[f.privateB.ID] = privateB.Route.ID
+	pick := func(conversations ...domain.ChannelConversation) []ChannelRouteHandoff {
+		items := []ChannelRouteHandoff{}
+		for _, conversation := range conversations {
+			items = append(items, ChannelRouteHandoff{ConversationID: conversation.ID, RouteID: routeOf[conversation.ID]})
+		}
+		return items
+	}
+	sorted := func(taskID string) string {
+		got := activeRouteConversations(t, f, taskID)
+		sort.Strings(got)
+		return strings.Join(got, ",")
+	}
+	join := func(ids ...string) string {
+		sort.Strings(ids)
+		return strings.Join(ids, ",")
+	}
+	// Task Two already holds instance B's private chat: moving instance A's
+	// private chat in would need the Owner's replacement confirmation.
+	_, err = f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, f.taskTwo.ID, pick(f.groupA1, f.privateA), f.now)
+	requireRouteError(t, err, ChannelRouteErrorPrivateExclusive)
+	if sorted(f.taskOne.ID) != join(f.groupA1.ID, f.privateA.ID, f.groupA2.ID) || sorted(f.taskTwo.ID) != f.privateB.ID {
+		t.Fatalf("refused handoff moved something: one=%s two=%s", sorted(f.taskOne.ID), sorted(f.taskTwo.ID))
+	}
+	successor := createStoreTestTask(t, f.database)
+	moved, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, pick(f.privateA, f.groupA1), f.now)
+	if err != nil || len(moved) != 2 {
+		t.Fatalf("handoff=%#v err=%v", moved, err)
+	}
+	if sorted(successor.ID) != join(f.privateA.ID, f.groupA1.ID) || sorted(f.taskOne.ID) != f.groupA2.ID || sorted(f.taskTwo.ID) != f.privateB.ID {
+		t.Fatalf("after handoff: successor=%s one=%s two=%s", sorted(successor.ID), sorted(f.taskOne.ID), sorted(f.taskTwo.ID))
+	}
+	// Unbinding the private chat leaves the group bound.
+	for _, route := range moved {
+		if route.ConversationID == f.privateA.ID {
+			if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, route.ID, successor.ID, f.now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if sorted(successor.ID) != f.groupA1.ID {
+		t.Fatalf("after unbinding the private chat: successor=%s", sorted(successor.ID))
 	}
 }
