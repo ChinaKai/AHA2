@@ -392,11 +392,17 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 		{map[string]any{"clone_channel_conversation_ids": []string{"multi-conversation-missing"}}, store.ChannelRouteErrorTargetInvalid},
 		{map[string]any{"clone_channel_conversation_ids": []string{groupA.ID, "multi-conversation-missing"}}, store.ChannelRouteErrorTargetInvalid},
 		{map[string]any{"clone_channel_conversation_ids": []string{groupA.ID}, "start_mode": "manual"}, "clone_channel_needs_start"},
+		// The picked route is not group A's binding any more.
+		{map[string]any{"clone_channel_conversation_ids": []string{groupA.ID}, "clone_channel_route_ids": []string{"channel_route_earlier"}}, store.ChannelRouteErrorRouteChanged},
 	} {
 		var refused multiGroupRouteError
 		response := createClone(refusal.extra)
 		decodeResponse(t, response, &refused)
-		if response.StatusCode != http.StatusBadRequest || refused.Error != refusal.code {
+		status := http.StatusBadRequest
+		if refusal.code == store.ChannelRouteErrorRouteChanged {
+			status = http.StatusConflict
+		}
+		if response.StatusCode != status || refused.Error != refusal.code {
 			t.Fatalf("clone %v status=%d refusal=%#v", refusal.extra, response.StatusCode, refused)
 		}
 		if refusal.code == store.ChannelRouteErrorTargetRequired && len(refused.Targets) != 2 {
@@ -410,7 +416,8 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 		Task          domain.Task `json:"task"`
 		CloneWarnings []string    `json:"clone_warnings"`
 	}
-	response = createClone(map[string]any{"clone_channel_conversation_ids": []string{groupA.ID}})
+	pickedA := sources.ChannelRoutes[other.ID][1]
+	response = createClone(map[string]any{"clone_channel_conversation_ids": []string{groupA.ID}, "clone_channel_route_ids": []string{pickedA.RouteID}})
 	decodeResponse(t, response, &created)
 	if response.StatusCode != http.StatusCreated || len(created.CloneWarnings) != 0 {
 		t.Fatalf("clone status=%d result=%#v", response.StatusCode, created)

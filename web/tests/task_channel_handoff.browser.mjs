@@ -181,6 +181,19 @@ try {
     await page.locator("#task-channel-handoff").scrollIntoViewIfNeeded();
     await page.screenshot({path: resolve(output, `task-channel-handoff-${label}.png`)});
 
+    // A picked group unbound and bound to the same source again is a new
+    // binding: it is named as changed, unpicked, and nothing is created.
+    await page.evaluate(() => { window.__routes["t-multi"].find(item => item.conversation_id === "conv-0000a1").route_id = "route-conv-0000a1-rebound"; });
+    await page.locator("#task-form button.primary").click();
+    await page.waitForFunction(() => document.querySelector("#task-form [data-form-error]")?.textContent.includes("来源任务的渠道已变化"));
+    assert.match(await formError(page), /飞书 A · 群聊 · 研发群/);
+    assert.equal(await creates(page), 0);
+    assert.deepEqual(await targets(page), [
+      {id: "conv-0000a1", checked: false, label: "飞书 A · 群聊 · 研发群"},
+      {id: "conv-0000b1", checked: false, label: "飞书 B · 群聊 · 产品群"},
+    ]);
+    await page.check('#task-channel-handoff input[value="conv-0000a1"]');
+
     // The server refusing the handoff (it moved between the two checks) creates
     // nothing, keeps the dialog and reloads the source's channels.
     const reads = await page.evaluate(() => window.__sourceReads);
@@ -199,6 +212,7 @@ try {
     assert.equal(sent.source_task_id, "t-multi");
     assert.equal(sent.clone_channel, true);
     assert.deepEqual(sent.clone_channel_conversation_ids, ["conv-0000a1"]);
+    assert.deepEqual(sent.clone_channel_route_ids, ["route-conv-0000a1-rebound"]);
     assert.equal(sent.start_mode, "immediate");
     assert.equal(Object.keys(sent).some(key => key.startsWith("handoff")), false);
     await page.waitForFunction(() => document.body.innerText.includes("任务已创建，但渠道未转移"));
@@ -215,6 +229,7 @@ try {
     const single = await page.evaluate(() => window.__creates.at(-1));
     assert.equal(single.source_task_id, "t-single");
     assert.deepEqual(single.clone_channel_conversation_ids, ["conv-0000s1"]);
+    assert.deepEqual(single.clone_channel_route_ids, ["route-conv-0000s1"]);
 
     // Without a source the request carries no handoff fields.
     await page.locator("#back-tasks").click().catch(() => undefined);

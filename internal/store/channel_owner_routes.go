@@ -157,32 +157,54 @@ func (s *Store) ActiveChannelTaskRouteForTask(ctx context.Context, taskID string
 	return route, err
 }
 
+// ChannelRouteHandoff names one conversation of a handoff and the source
+// route the Owner selected for it.
+type ChannelRouteHandoff struct {
+	ConversationID string
+	RouteID        string
+}
+
 // TransferOwnerChannelTaskRoutes hands several conversations from the source
 // Task to a new Task in one transaction: either every named conversation
-// moves (with its contacts) or none does. A conversation that changed hands,
-// or that the target already held, refuses the whole handoff with a
-// route_changed error naming it, so a failure never leaves part of the
-// selection moved.
-func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, conversationIDs []string, at time.Time) ([]domain.ChannelTaskRoute, error) {
+// moves (with its contacts) or none does. Each item's selected route must
+// still be the conversation's active route of the source Task; a group that
+// changed hands, was bound again (even to the same Task) or that the target
+// already held refuses the whole handoff with a route_changed error naming
+// it, so a failure never leaves part of the selection moved.
+func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, items []ChannelRouteHandoff, at time.Time) ([]domain.ChannelTaskRoute, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	routes := make([]domain.ChannelTaskRoute, 0, len(conversationIDs))
-	for _, conversationID := range conversationIDs {
+	changed := func(conversationID string) error {
+		return &ChannelRouteError{
+			Code:    ChannelRouteErrorRouteChanged,
+			Message: "交接期间群绑定已变化，没有转移任何群，请重新选择",
+			Targets: []ChannelRouteTarget{{ConversationID: conversationID}},
+		}
+	}
+	for _, item := range items {
+		var current string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM channel_task_routes WHERE conversation_id=? AND target_task_id=? AND state='active'`,
+			item.ConversationID, sourceTaskID).Scan(&current)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if strings.TrimSpace(item.RouteID) == "" || current != item.RouteID {
+			return nil, changed(item.ConversationID)
+		}
+	}
+	routes := make([]domain.ChannelTaskRoute, 0, len(items))
+	for _, item := range items {
 		source := sourceTaskID
 		result, err := bindOwnerChannelTaskRouteTx(ctx, tx, ChannelRouteBindInput{
-			OwnerID: ownerID, TaskID: targetTaskID, ConversationID: conversationID,
+			OwnerID: ownerID, TaskID: targetTaskID, ConversationID: item.ConversationID,
 			ExpectedOccupantTaskID: &source, SharedContextAcknowledged: true, CopyContacts: true,
 		}, at)
 		routeErr, typed := IsChannelRouteError(err)
 		if (typed && routeErr.Code == ChannelRouteErrorOccupantChanged) || (err == nil && result.Unchanged) {
-			return nil, &ChannelRouteError{
-				Code:    ChannelRouteErrorRouteChanged,
-				Message: "交接期间群绑定已变化，没有转移任何群，请重新选择",
-				Targets: []ChannelRouteTarget{{ConversationID: conversationID}},
-			}
+			return nil, changed(item.ConversationID)
 		}
 		if err != nil {
 			return nil, err

@@ -195,6 +195,22 @@ func TestMultiGroupTakeoverMovesOnlyTheNamedGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The routes the Owner would pick from for a later handoff.
+	selected := map[string]string{}
+	for _, conversation := range []domain.ChannelConversation{f.groupA1, f.groupA2, f.groupB1} {
+		route, err := f.database.ActiveChannelTaskRoute(f.ctx, conversation.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected[conversation.ID] = route.ID
+	}
+	pick := func(conversations ...domain.ChannelConversation) []ChannelRouteHandoff {
+		items := make([]ChannelRouteHandoff, 0, len(conversations))
+		for _, conversation := range conversations {
+			items = append(items, ChannelRouteHandoff{ConversationID: conversation.ID, RouteID: selected[conversation.ID]})
+		}
+		return items
+	}
 	member, err := f.database.UpsertChannelParticipant(f.ctx, domain.ChannelIdentityLink{
 		ID: "takeover-member", InstanceID: f.instanceA.ID, ExternalUserID: "u-takeover", Role: "participant", DisplayName: "小李", Status: "active", LinkedAt: f.now,
 	})
@@ -234,7 +250,7 @@ func TestMultiGroupTakeoverMovesOnlyTheNamedGroup(t *testing.T) {
 	// A handoff of several groups is all or nothing: A2 no longer belongs
 	// to the source, so A1 (listed first) must not move either.
 	successor := createStoreTestTask(t, f.database)
-	_, err = f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, []string{f.groupA1.ID, f.groupA2.ID}, f.now)
+	_, err = f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, pick(f.groupA1, f.groupA2), f.now)
 	if refused := requireRouteError(t, err, ChannelRouteErrorRouteChanged); len(refused.Targets) != 1 || refused.Targets[0].ConversationID != f.groupA2.ID {
 		t.Fatalf("partial handoff refusal=%#v", refused)
 	}
@@ -245,13 +261,36 @@ func TestMultiGroupTakeoverMovesOnlyTheNamedGroup(t *testing.T) {
 		t.Fatalf("refused handoff moved %v", got)
 	}
 	// Naming a group twice (already moved) is refused the same way.
-	if _, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, []string{f.groupB1.ID, f.groupB1.ID}, f.now); err == nil {
+	if _, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, pick(f.groupB1, f.groupB1), f.now); err == nil {
 		t.Fatal("duplicate conversation in one handoff was accepted")
 	}
 	if got := activeRouteConversations(t, f, successor.ID); len(got) != 0 {
 		t.Fatalf("refused duplicate handoff moved %v", got)
 	}
-	moved2, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, []string{f.groupA1.ID, f.groupB1.ID}, f.now)
+	// A1 is unbound and bound to the same source Task again after it was
+	// picked: the group is still the source's, but not the binding the Owner
+	// chose, so the handoff is refused and B1 does not move either.
+	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, selected[f.groupA1.ID], f.taskOne.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID, SharedContextAcknowledged: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, pick(f.groupB1, f.groupA1), f.now)
+	if refused := requireRouteError(t, err, ChannelRouteErrorRouteChanged); len(refused.Targets) != 1 || refused.Targets[0].ConversationID != f.groupA1.ID {
+		t.Fatalf("rebind handoff refusal=%#v", refused)
+	}
+	if got := activeRouteConversations(t, f, successor.ID); len(got) != 0 {
+		t.Fatalf("handoff after a same-Task rebind moved %v", got)
+	}
+	// A pick without a route ID cannot be checked and is refused too.
+	if _, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID,
+		[]ChannelRouteHandoff{{ConversationID: f.groupB1.ID}}, f.now); err == nil {
+		t.Fatal("a handoff without the picked route was accepted")
+	}
+	selected[f.groupA1.ID] = rebound.Route.ID
+	moved2, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, pick(f.groupA1, f.groupB1), f.now)
 	if err != nil || len(moved2) != 2 || moved2[0].ConversationID != f.groupA1.ID || moved2[1].ConversationID != f.groupB1.ID {
 		t.Fatalf("handoff=%#v err=%v", moved2, err)
 	}

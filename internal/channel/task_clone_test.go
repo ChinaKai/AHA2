@@ -150,24 +150,36 @@ func TestHandoffTaskChannelRouteCopiesContactsAndPreservesSingleActiveTarget(t *
 	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, second.ID, "clone-channel-source", now); err != nil {
 		t.Fatal(err)
 	}
-	if moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", nil); !isRouteError(err, store.ChannelRouteErrorTargetRequired) || len(moved) != 0 {
+	if moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", nil, nil); !isRouteError(err, store.ChannelRouteErrorTargetRequired) || len(moved) != 0 {
 		t.Fatalf("unselected handoff moved=%#v err=%v", moved, err)
 	}
 	// One stale name in the selection refuses the whole handoff before any
 	// group moves, and the check alone moves nothing either.
-	if err := service.ValidateTaskChannelHandoff(ctx, instance.OwnerID, "clone-channel-source", []string{conversation.ID, "clone-channel-gone"}); !isRouteError(err, store.ChannelRouteErrorTargetInvalid) {
+	if _, err := service.ValidateTaskChannelHandoff(ctx, instance.OwnerID, "clone-channel-source", []string{conversation.ID, "clone-channel-gone"}, nil); !isRouteError(err, store.ChannelRouteErrorTargetInvalid) {
 		t.Fatalf("stale selection check err=%v", err)
 	}
-	if moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", []string{conversation.ID, "clone-channel-gone"}); !isRouteError(err, store.ChannelRouteErrorTargetInvalid) || len(moved) != 0 {
+	if moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", []string{conversation.ID, "clone-channel-gone"}, nil); !isRouteError(err, store.ChannelRouteErrorTargetInvalid) || len(moved) != 0 {
 		t.Fatalf("stale selection moved=%#v err=%v", moved, err)
 	}
-	if err := service.ValidateTaskChannelHandoff(ctx, instance.OwnerID, "clone-channel-source", []string{conversation.ID}); err != nil {
-		t.Fatal(err)
+	picks, err := service.ValidateTaskChannelHandoff(ctx, instance.OwnerID, "clone-channel-source", []string{conversation.ID}, nil)
+	if err != nil || len(picks) != 1 || picks[0].ConversationID != conversation.ID || picks[0].RouteID == "" {
+		t.Fatalf("picks=%#v err=%v", picks, err)
+	}
+	// The route the Owner picked must still be the group's binding: a stale
+	// route ID, or route IDs that do not pair with the groups, are refused.
+	if _, err := service.ValidateTaskChannelHandoff(ctx, instance.OwnerID, "clone-channel-source", []string{conversation.ID}, []string{"channel_route_earlier"}); !isRouteError(err, store.ChannelRouteErrorRouteChanged) {
+		t.Fatalf("stale route pick err=%v", err)
+	}
+	if moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", []string{conversation.ID}, []string{"channel_route_earlier"}); !isRouteError(err, store.ChannelRouteErrorRouteChanged) || len(moved) != 0 {
+		t.Fatalf("stale route handoff moved=%#v err=%v", moved, err)
+	}
+	if _, err := service.ValidateTaskChannelHandoff(ctx, instance.OwnerID, "clone-channel-source", []string{conversation.ID, second.ID}, []string{picks[0].RouteID}); !isRouteError(err, store.ChannelRouteErrorTargetInvalid) {
+		t.Fatalf("unpaired route picks err=%v", err)
 	}
 	if routes, err := database.ActiveChannelTaskRoutesForTask(ctx, "clone-channel-source"); err != nil || len(routes) != 2 {
 		t.Fatalf("source routes after refused handoffs=%#v err=%v", routes, err)
 	}
-	moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", []string{conversation.ID})
+	moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", []string{picks[0].ConversationID}, []string{picks[0].RouteID})
 	if err != nil {
 		t.Fatal(err)
 	}

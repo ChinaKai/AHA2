@@ -128,7 +128,11 @@ export async function taskChannelHandoffPayload(root: HTMLElement, startMode: st
   if (version !== mountVersion || !root.isConnected) throw new Error(tr("创建任务对话框已重新打开，请重新确认接续渠道。"));
   const before = loaded.get(root)?.routes[source] || [];
   const now = fresh.routes[source] || [];
-  const gone = picked.filter(id => !now.some(target => target.conversation_id === id));
+  // A group counts as changed when it left the source, and also when it was
+  // bound to the source again: the binding the owner picked is gone.
+  const seen = (id: string) => before.find(target => target.conversation_id === id)?.route_id || "";
+  const current = (id: string) => now.find(target => target.conversation_id === id && (!seen(id) || target.route_id === seen(id)));
+  const gone = picked.filter(id => !current(id));
   if (gone.length || !fresh.tasks.some(task => task.id === source)) {
     const beforeLabels = handoffTargetLabels(before);
     const names = gone.map(id => beforeLabels[before.findIndex(target => target.conversation_id === id)]).filter(Boolean);
@@ -137,7 +141,8 @@ export async function taskChannelHandoffPayload(root: HTMLElement, startMode: st
     throw new Error(`${tr("来源任务的渠道已变化，请重新确认要转移的渠道")}${names.length ? `：${names.join("、")}` : ""}`);
   }
   loaded.set(root, fresh);
-  return {source_task_id: source, clone_channel: true, clone_channel_conversation_ids: picked};
+  // The server moves only these bindings and refuses if any changed since.
+  return {source_task_id: source, clone_channel: true, clone_channel_conversation_ids: picked, clone_channel_route_ids: picked.map(id => current(id)?.route_id || "")};
 }
 
 // After the server refused the handoff, show the source's current channels and

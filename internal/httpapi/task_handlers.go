@@ -338,6 +338,10 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		// conversations move to the new Task. A source with several routes
 		// needs an explicit selection.
 		CloneChannelConversationIDs []string `json:"clone_channel_conversation_ids"`
+		// CloneChannelRouteIDs pairs each selected conversation with the
+		// route the Owner picked (optional for older clients). A group bound
+		// again since then refuses the handoff.
+		CloneChannelRouteIDs []string `json:"clone_channel_route_ids"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
@@ -364,6 +368,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	sourceTaskID := strings.TrimSpace(payload.SourceTaskID)
+	var handoffConversationIDs, handoffRouteIDs []string
 	if (payload.CloneHardware || payload.CloneChannel) && sourceTaskID == "" {
 		writeError(writer, http.StatusBadRequest, "clone_source_required")
 		return
@@ -398,7 +403,14 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		}
 		if payload.CloneChannel && s.channels != nil {
 			session, _ := sessionFromContext(request.Context())
-			if err := s.channels.ValidateTaskChannelHandoff(request.Context(), session.OwnerID, sourceTaskID, payload.CloneChannelConversationIDs); err != nil {
+			picks, err := s.channels.ValidateTaskChannelHandoff(request.Context(), session.OwnerID, sourceTaskID, payload.CloneChannelConversationIDs, payload.CloneChannelRouteIDs)
+			// The handoff after creation moves exactly the routes checked here.
+			handoffConversationIDs, handoffRouteIDs = []string{}, []string{}
+			for _, pick := range picks {
+				handoffConversationIDs = append(handoffConversationIDs, pick.ConversationID)
+				handoffRouteIDs = append(handoffRouteIDs, pick.RouteID)
+			}
+			if err != nil {
 				if !writeChannelRouteError(writer, "clone_channel", err) {
 					writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "clone_channel_unavailable", "message": err.Error()})
 				}
@@ -461,8 +473,10 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 			cloneWarnings = append(cloneWarnings, "渠道配置复制失败：渠道服务不可用")
 		} else {
 			session, _ := sessionFromContext(request.Context())
-			if _, err := s.channels.HandoffTaskChannelRoute(request.Context(), session.OwnerID, sourceTaskID, item.ID, payload.CloneChannelConversationIDs); err != nil {
-				cloneWarnings = append(cloneWarnings, "渠道配置复制失败："+err.Error())
+			if len(handoffConversationIDs) > 0 {
+				if _, err := s.channels.HandoffTaskChannelRoute(request.Context(), session.OwnerID, sourceTaskID, item.ID, handoffConversationIDs, handoffRouteIDs); err != nil {
+					cloneWarnings = append(cloneWarnings, "渠道配置复制失败："+err.Error())
+				}
 			}
 		}
 	}
