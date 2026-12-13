@@ -32,6 +32,7 @@ async function assertQuiet(page, label) {
 }
 // Opening the guide on purpose: Ctrl+K, "open setup".
 async function openFromPalette(page) {
+  await page.locator(".command-palette-trigger").first().waitFor({state: "attached"});
   await page.keyboard.press("Control+k");
   await page.locator("#command-palette-input").fill("open setup");
   await page.locator("#command-palette-input").press("Enter");
@@ -365,7 +366,54 @@ try {
   await assertOrdinary(lateCopy, "copy after a late answer");
   await waitStep(original, "Create a project", "copy: original after a late answer");
   assert.equal(mock.projectPosts.length, 0, "a copy submitted something");
-  assert.deepEqual([...original.errors, ...copy.errors, ...lateCopy.errors], []);
+  // The owner chooses Resume guide in such a copy before the busy original
+  // answers (task-1106 review M8, third round). The original is already on
+  // "Create the project" with the form filled. The copy takes the walk up
+  // under an id of its own, as a new tab would. The original has not heard
+  // (its storage events held back here): its Create checks that it still
+  // holds the walk and lets go instead of submitting, and its Next would
+  // not write the walk back either. The late answer for the old id takes
+  // nothing from the copy. One project, the copy's.
+  await original.locator('[data-dialog="project"]').first().click();
+  await waitStep(original, "Name the project", "active copy: original name");
+  await original.locator("#project-name").fill("From the original");
+  await next(original);
+  await next(original);
+  await waitStep(original, "Create the project", "active copy: original create");
+  await original.evaluate(() => {
+    window.busyTab = true;
+    Object.defineProperty(StorageEvent.prototype, "key", {configurable: true, get: () => null});
+  });
+  const activeCopy = await openCopy();
+  const askedAt = Date.now();
+  await offerBar(activeCopy).getByRole("button", {name: "Resume guide"}).click();
+  await waitStep(activeCopy, "Create a project", "active copy: walk taken up");
+  const copyTab = await tabOf(activeCopy);
+  assert.notEqual(copyTab, originalTab, "the copy took the walk up under the original's id");
+  assert.equal(JSON.parse(await resumeMark(activeCopy)).tab, copyTab, "the walk was not handed to the copy");
+  assert.ok(Date.now() - askedAt < 3500, "precondition: taken up before the original answered");
+  await activeCopy.locator('[data-dialog="project"]').first().click();
+  await waitStep(activeCopy, "Name the project", "active copy: name");
+  await activeCopy.locator("#project-name").fill("From the copy");
+  await next(activeCopy);
+  await next(activeCopy);
+  await waitStep(activeCopy, "Create the project", "active copy: create");
+  // The original still shows its walk (it has not heard of the takeover).
+  await waitStep(original, "Create the project", "active copy: original unaware");
+  await activeCopy.locator("#project-dialog .dialog-actions .primary").click();
+  await activeCopy.locator("#project-dialog[open]").waitFor({state: "detached"});
+  await original.locator("#project-dialog .dialog-actions .primary").click();
+  await original.locator(".ob-spot").waitFor({state: "detached", timeout: 3000});
+  await delay(500);
+  assert.deepEqual(mock.projectPosts.map(item => item.name), ["From the copy"], "both tabs created a project");
+  assert.equal(await flowOf(original), null, "the original kept a walk the copy took over");
+  assert.equal(JSON.parse(await resumeMark(original)).tab, copyTab, "the original wrote the walk back");
+  // The late answer for the old id arrives: the copy keeps its walk.
+  await delay(Math.max(0, 3800 - (Date.now() - askedAt)));
+  assert.equal(await tabOf(activeCopy), copyTab);
+  assert.notEqual(await flowOf(activeCopy), null, "the late answer took the copy's walk away");
+  await activeCopy.locator(".ob-spot").waitFor({timeout: 4000});
+  assert.deepEqual([...original.errors, ...copy.errors, ...lateCopy.errors, ...activeCopy.errors], []);
   await dup.close();
 
   // 7. Only one tab opens the guide by itself (task-1106 review): next to a
@@ -463,7 +511,97 @@ try {
   assert.deepEqual([...after.errors, ...purpose.errors], []);
   await quiet.close();
 
-  console.log("Onboarding resume passed (only one tab opens the guide by itself: new tabs and copies next to an open or hidden guide stay ordinary and usable, also with a slow first read or a late answer, the first tab still opens it, opening on purpose works anywhere, copied tab via window.open gets no second mask or bar and a new id, original keeps its walk and survives a reload, a late answer takes a copy's walk back, closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
+  // 8. The original only shows the guide dialog by itself (no resume mark)
+  // and answers late (task-1106 review M10). A new tab and a copy may open
+  // their own dialog after the wait, but the late answer takes it down again
+  // and the page takes clicks. A dialog opened there on purpose stays. The
+  // first tab still opens it by itself, also after a reload.
+  reset();
+  wokenPet();
+  const shown = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+  const shownHome = await newTab(shown);
+  await shownHome.locator("dialog.onboarding-dialog[open]").waitFor();
+  await shownHome.reload();
+  await shownHome.locator("dialog.onboarding-dialog[open]").waitFor();
+  assert.equal(await resumeMark(shownHome), null, "precondition: no resume mark");
+  // What the original says while busy (owner, tab! or both) goes out 1.5 s
+  // later; the first late message ends the busy spell.
+  const slowAnswers = (types = ["owner"]) => shownHome.evaluate(types => {
+    window.busyTypes = types;
+    if (window.slowPatched) return;
+    window.slowPatched = true;
+    const post = BroadcastChannel.prototype.postMessage;
+    BroadcastChannel.prototype.postMessage = function (data) {
+      if (window.busyTypes.includes(data?.type)) {
+        setTimeout(() => {
+          window.busyTypes = [];
+          post.call(this, data);
+        }, 1500);
+      } else post.call(this, data);
+    };
+  }, types);
+  await slowAnswers();
+  const slowVisitor = await newTab(shown);
+  await slowVisitor.locator("dialog.onboarding-dialog[open]").waitFor({timeout: 1400});
+  await slowVisitor.locator("dialog.onboarding-dialog[open]").waitFor({state: "detached", timeout: 4000});
+  await assertOrdinary(slowVisitor, "new tab after a late answer to an auto-shown guide");
+  await slowVisitor.close();
+  // A copy, with "the guide is mine" late, then with "this id is mine" late.
+  const copyErrors = [];
+  for (const late of [["owner"], ["tab!"]]) {
+    await slowAnswers(late);
+    const [slowCopy] = await Promise.all([shown.waitForEvent("page"), shownHome.evaluate(() => { window.open(location.href); })]);
+    slowCopy.on("pageerror", error => copyErrors.push(error.message));
+    await slowCopy.waitForLoadState();
+    await delay(2500);
+    await assertOrdinary(slowCopy, `copy after a late ${late[0]} to an auto-shown guide`);
+    await slowCopy.close();
+  }
+  // Opened on purpose while the answer is late: it stays.
+  await slowAnswers();
+  const purposeful = await newTab(shown);
+  await openFromPalette(purposeful);
+  await delay(2500);
+  assert.equal(await purposeful.locator("dialog.onboarding-dialog[open]").count(), 1, "a late answer closed a guide opened on purpose");
+  await shownHome.locator("dialog.onboarding-dialog[open]").waitFor();
+  assert.equal(mock.projectPosts.length, 0);
+  assert.deepEqual([...shownHome.errors, ...purposeful.errors, ...copyErrors], []);
+  await shown.close();
+
+  // 9. Same takeover, the original on an information step: its Next does
+  // not write the walk back over the copy's; it lets go, and the copy keeps
+  // its walk (task-1106 review M8, third round).
+  reset();
+  wokenPet();
+  const nextCtx = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}});
+  const unaware = await newTab(nextCtx);
+  await unaware.locator("dialog.onboarding-dialog[open] #onboarding-projects").click();
+  await unaware.locator('[data-dialog="project"]').first().click();
+  await waitStep(unaware, "Name the project", "next: original name");
+  await unaware.evaluate(() => {
+    const post = BroadcastChannel.prototype.postMessage;
+    BroadcastChannel.prototype.postMessage = function (data) {
+      if (data?.type === "tab!" || data?.type === "owner") setTimeout(() => post.call(this, data), 3500);
+      else post.call(this, data);
+    };
+    Object.defineProperty(StorageEvent.prototype, "key", {configurable: true, get: () => null});
+  });
+  const [taker] = await Promise.all([nextCtx.waitForEvent("page"), unaware.evaluate(() => { window.open(location.href); })]);
+  taker.errors = [];
+  taker.on("pageerror", error => taker.errors.push(error.message));
+  await taker.waitForLoadState();
+  await offerBar(taker).getByRole("button", {name: "Resume guide"}).click();
+  await waitStep(taker, "Create a project", "next: copy took the walk up");
+  const takerTab = await taker.evaluate(() => sessionStorage.getItem("aha2.onboarding.tab"));
+  await next(unaware);
+  await unaware.locator(".ob-spot").waitFor({state: "detached", timeout: 3000});
+  assert.equal(JSON.parse(await resumeMark(unaware)).tab, takerTab, "the original's Next wrote the walk back");
+  await delay(800);
+  await waitStep(taker, "Create a project", "next: copy keeps its walk");
+  assert.deepEqual([...unaware.errors, ...taker.errors], []);
+  await nextCtx.close();
+
+  console.log("Onboarding resume passed (a copy that takes the walk up before a late answer gets its own id and the only create, a late answer takes down an auto-opened second dialog but not one opened on purpose, only one tab opens the guide by itself: new tabs and copies next to an open or hidden guide stay ordinary and usable, also with a slow first read or a late answer, the first tab still opens it, opening on purpose works anywhere, copied tab via window.open gets no second mask or bar and a new id, original keeps its walk and survives a reload, a late answer takes a copy's walk back, closed tab mid project dialog and mid workspace form resumed from the bar with no typed text kept and nothing submitted twice, done walk offers the next step, hidden walk stays quiet, live owner tab keeps its walk, takeover leaves one spotlight, phone tour resumed at its area, missing first task falls back to step 3, finish in another tab clears stale tabs and new tabs, whole browser closed and reopened, storage that throws)");
 } finally {
   await browser.close();
   await server.close();

@@ -711,6 +711,11 @@ export class OnboardingChecklist {
   private elsewhere = false;
   // The owner opened the guide in this tab (palette, Settings, the bar).
   private asked = false;
+  // This tab's id came along with copied sessionStorage and no live tab has
+  // claimed it (a copy whose original is busy, or this tab after a plain
+  // navigation). Taking the guide up here first moves it to an id of its own,
+  // as a new tab would: a late answer for the old id then changes nothing.
+  private borrowed = false;
   // The walk's dialog that just closed, until a read made after it closed
   // confirms what it saved: the step held meanwhile, so a slow read can't
   // bring back "New project" and invite a second save.
@@ -761,7 +766,7 @@ export class OnboardingChecklist {
       else if (action === "continue" && this.flow) void this.continueOffer();
       else if (action === "resume" && this.flow) {
         this.flow.paused = false;
-        this.saveFlow();
+        this.saveFlow(true);
         this.navigation.returnChanged();
         this.scheduleSync();
       } else if (action === "goto" && this.flow) {
@@ -772,18 +777,39 @@ export class OnboardingChecklist {
     });
     // Another tab took the walk over: one spotlight at a time.
     window.addEventListener("storage", event => {
-      if (event.key !== RESUME_KEY || !this.flow || this.flow.offer) return;
-      const mark = savedResume();
-      if (mark && mark.tab !== this.tab) {
-        this.flow = null;
-        writeStorage(() => sessionStorage, FLOW_KEY, "");
-        this.unwatch();
-        this.navigation.returnChanged();
-      }
+      if (event.key === RESUME_KEY) this.dropTakenWalk();
     });
+    // And before a walk's submit goes out, check that this tab still holds
+    // the walk; a takeover whose storage event has not arrived yet stops it.
+    document.addEventListener("submit", event => {
+      if (!this.walkActive() || !this.dropTakenWalk()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
     if (tab.existed && !tab.reload && this.channel) this.checkTab();
     if (this.flow) this.watch();
     else if (!this.parked) this.adoptClosedTab();
+  }
+
+  // The walk now belongs to another tab (the resume mark names it): let go.
+  private dropTakenWalk(): boolean {
+    if (!this.flow || this.flow.offer) return false;
+    const mark = savedResume();
+    if (!mark || mark.tab === this.tab) return false;
+    this.flow = null;
+    writeStorage(() => sessionStorage, FLOW_KEY, "");
+    this.unwatch();
+    this.navigation.returnChanged();
+    return true;
+  }
+
+  // Taking the guide up here (Resume guide, Return to setup, the palette):
+  // a borrowed id becomes this tab's own first.
+  private claimTab(): void {
+    if (!this.borrowed) return;
+    this.borrowed = false;
+    this.tabNonce = "";
+    this.tab = newTab();
   }
 
   // Asks whether a live tab has this tab's id (a reload in place never
@@ -796,6 +822,7 @@ export class OnboardingChecklist {
     // Nothing shows on its own meanwhile, the guide dialog included: a copy
     // of a tab that has it open must not open a second one.
     this.tabCheck = true;
+    this.borrowed = true;
     this.channel!.postMessage({type: "tab?", tab: this.tab, nonce: this.tabNonce});
     window.setTimeout(() => {
       if (!this.tabCheck) return;
@@ -823,6 +850,7 @@ export class OnboardingChecklist {
   // and now belongs to this tab.
   private becomeCopy(): void {
     this.tabNonce = "";
+    this.borrowed = false;
     this.tabCheck = false;
     this.tab = newTab();
     this.flow = null;
@@ -897,11 +925,14 @@ export class OnboardingChecklist {
       if (!this.dismissed && !this.offered && (this.parked || this.flow || this.dialog?.open)) {
         this.channel?.postMessage({type: "owner", tab: data.tab});
       }
-    } else if (data.type === "owner" && data.tab === this.tab && (this.offerPending || this.offered)) {
+    } else if (data.type === "owner" && data.tab === this.tab && (this.offerPending || this.offered || this.autoShown())) {
       // A live tab owns the guide: nothing of it here, not even the dialog
       // the server would show a fresh visitor. Also when the answer comes
       // late and this tab already put the closed tab's progress on its bar.
       this.elsewhere = true;
+      // The dialog the server shows a fresh visitor, opened here after the
+      // wait and not used since: it goes, the live tab has the guide.
+      if (this.autoShown()) this.manual = this.confirming = false;
       if (this.offered) {
         this.offered = false;
         this.flow = null;
@@ -916,16 +947,23 @@ export class OnboardingChecklist {
     }
   }
 
+  // The guide dialog shows by itself here, untouched: not opened on purpose,
+  // no walk started or hidden from it.
+  private autoShown(): boolean {
+    return Boolean(this.dialog?.open) && !this.asked && !this.flow && !this.parked;
+  }
+
   // Resume guide on the bar of a tab that took over a closed tab's progress:
   // check the server first, then go straight to the walk's page, or to the
   // guide step that comes next when that walk is already done.
   private async continueOffer(): Promise<void> {
     const flow = this.flow;
     if (!flow) return;
+    this.claimTab();
     this.offered = false;
     flow.offer = false;
     flow.paused = false;
-    this.saveFlow();
+    this.saveFlow(true);
     await this.refresh();
     if (this.flow !== flow || this.dismissed) return;
     const first = this.firstTask();
@@ -967,6 +1005,7 @@ export class OnboardingChecklist {
    * the palette or Settings is explicit and stays open whatever the read says.
    */
   open(fromBar = false): void {
+    this.claimTab();
     this.manual = this.asked = true;
     this.offered = false;
     const returning = this.parked;
@@ -1208,12 +1247,17 @@ export class OnboardingChecklist {
 
   private setFlow(flow: Flow | null): void {
     this.flow = flow ? {flow, paused: false, seen: []} : null;
-    this.saveFlow();
+    // Starting a walk is taking the guide up here.
+    this.saveFlow(Boolean(flow));
     if (flow) this.watch();
     else this.unwatch();
   }
 
-  private saveFlow(): void {
+  // claim: the owner took the walk up here on purpose (started it, resumed
+  // it). Otherwise a walk another tab has taken over meanwhile (the resume
+  // mark names that tab) is not written back over it: this tab lets go.
+  private saveFlow(claim = false): void {
+    if (!claim && this.dropTakenWalk()) return;
     writeStorage(() => sessionStorage, FLOW_KEY, this.flow ? JSON.stringify(this.flow) : "");
     this.saveResume();
   }
