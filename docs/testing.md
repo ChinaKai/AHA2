@@ -20,6 +20,34 @@ scripts/test-release-go.py --package ./internal/knowledgevault --shards 8 --time
 
 任一支路失败时，入口返回非零，并打印日志目录。目录内有测试清单、各片 `.log` 和 `.exit`，以及其余包的日志和退出码。测试二进制和临时数据会清理。需要保留成功轮的记录时，用 `--log-dir` 指定一个已存在的目录。
 
+## 发布前一键检查
+
+发布前要过的本地检查可以用一条命令跑完，各项相互独立，同时启动：
+
+```bash
+python3 -B scripts/test-release.py --version 0.5.672
+```
+
+它跑的就是发布时手工跑的那几条命令，没有删减：
+
+| 项 | 命令 |
+| --- | --- |
+| go | `scripts/test-release-go.py`（上一节的全仓 Go 全量，不用缓存结果，分片对账） |
+| vet | `go vet ./...` |
+| web | `node scripts/build-web.mjs`，然后 `npm test --prefix web`（完整单测） |
+| notes | `scripts/build-release-notes.py v<版本>` 输出非空，然后 `scripts/test_build_release_notes.py` |
+| package | `scripts/build-windows-package.sh --version <版本>`（包内 Web 构建测试、飞书插件测试和 vet），然后 `scripts/verify-windows-package.mjs` 按 manifest 逐个核对包内文件 |
+
+前提：检出必须干净（没有未提交或未跟踪的文件），`web/node_modules` 已装好。入口启动时记下 HEAD，结束时再查一次；HEAD 变了或工作区变脏，整轮不算通过。Web 版本号由同一次运行固定日期后算出，验包时要求包里的 `web_version` 与它一致，带 `.dirty` 的包验不过。
+
+每项在自己的进程组里运行，日志单独存放。某项失败时其余项继续跑完，最后打印每项的退出码、墙钟和失败项日志的最后 40 行。所有项都退出 0、所有子进程都已结束、检出没变，才打印 `release checks: PASS` 并返回 0。
+
+- `--log-dir DIR`：在已存在的目录下保留每项的 `.log`、`.exit` 和 Go 分片日志。不传时，通过就删日志，失败时保留并打印目录。
+- `--package-dir DIR`：把 Windows 包留在这个空目录里。不传时包建在临时目录，跑完删除。
+- `TMPDIR`、`GO_BIN`、`AHA2_NODE_RUNTIME_CACHE` 照常传给各项。
+
+这个入口不推送、不打标签、不上传，也不跑 `test-windows-installer.ps1`；后者需要 PowerShell，仍由 Release 工作流在 Windows 上执行。
+
 ## 快速档
 
 适用场景：

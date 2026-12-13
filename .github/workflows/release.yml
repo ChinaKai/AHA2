@@ -1,5 +1,6 @@
 # Packaging and publishing only: the tag must be verified locally before it is
-# pushed (Web build, Go/plugin tests and vet, and the real package build). CI
+# pushed (Web build, Go/plugin tests and vet, and the real package build;
+# `python3 -B scripts/test-release.py --version X.Y.Z` runs them all). CI
 # does not run the test suite again; a tag that reaches this workflow is
 # already considered verified, so the only failures expected here are build or
 # packaging problems.
