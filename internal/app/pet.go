@@ -2330,7 +2330,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":     map[string]any{"type": "string", "description": "Required for other Tasks, 8+ characters."},
 			}, "required": []string{"task_id", "server_ids"},
 		}},
-		{Name: "aha_request_mcp_server_create", Description: "Request owner approval to create an external MCP. Env/header keys only; owner sets values. No shell wrappers. Verify source before approval.", Parameters: map[string]any{
+		{Name: "aha_request_mcp_server_create", Description: "Request owner approval to create an external MCP. No secret values or shell wrappers; env/header keys only. Verify source before approval.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"name":        map[string]any{"type": "string"},
 				"server_id":   map[string]any{"type": "string", "description": "Generated if omitted."},

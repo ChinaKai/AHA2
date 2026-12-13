@@ -187,7 +187,9 @@ func TestOwnerWebChannelOutreachMCP(t *testing.T) {
 		provenance := map[string]any{
 			"instance_id": route.InstanceID, "conversation_id": route.ConversationID,
 			"endpoint": domain.ChannelEndpointGroupDigitalHuman, "inbound_receipt_id": receipt.ID,
-			"route": map[string]any{"mode": "task_route", "target_task_id": task.ID},
+			// Inbound processing pins the receipt to the binding it arrived
+			// under; the fixture's timestamp predates the route.
+			"route": map[string]any{"mode": "task_route", "target_task_id": task.ID, "route_id": route.ID},
 			"actor": map[string]any{"identity_link_id": contact.ID, "display_name": contact.DisplayName, "role": contact.Role},
 		}
 		_, live, _, _, err := h.database.EnqueueChannelOwnerMessage(h.ctx, receipt.ID, receipt.LeaseID, route.ConversationID,
