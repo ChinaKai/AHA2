@@ -986,9 +986,9 @@ func TestInboundOwnerAndGroupScopesAreServerEnforcedAndIdempotent(t *testing.T) 
 	}
 	groupConversation.ScopeKeyVersion = 1
 	groupConversation.ScopeKey = "legacy-per-sender-scope"
-	destinations, activeRoute, err := service.TaskChannelRoutes(ctx, owner.ID, target.ID)
-	if err != nil || activeRoute.ID != "" {
-		t.Fatalf("task channel destinations=%#v route=%#v err=%v", destinations, activeRoute, err)
+	destinations, activeRoutes, err := service.TaskChannelRoutes(ctx, owner.ID, target.ID)
+	if err != nil || len(activeRoutes) != 0 {
+		t.Fatalf("task channel destinations=%#v routes=%#v err=%v", destinations, activeRoutes, err)
 	}
 	groupDestinationFound := false
 	for _, destination := range destinations {
@@ -997,10 +997,11 @@ func TestInboundOwnerAndGroupScopesAreServerEnforcedAndIdempotent(t *testing.T) 
 	if !groupDestinationFound {
 		t.Fatalf("legacy group destination missing: %#v", destinations)
 	}
-	groupRoute, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupConversation.ID)
-	if err != nil || groupRoute.ConversationID != groupConversation.ID {
-		t.Fatalf("group route=%#v err=%v", groupRoute, err)
+	groupBind, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupConversation.ID, BindTaskChannelOptions{})
+	if err != nil || groupBind.Route.ConversationID != groupConversation.ID {
+		t.Fatalf("group route=%#v err=%v", groupBind, err)
 	}
+	groupRoute := groupBind.Route
 	groupBScope, err := service.scopeKey(instance.ID, groupEndpoint.Kind, "", "group-b", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1009,15 +1010,22 @@ func TestInboundOwnerAndGroupScopesAreServerEnforcedAndIdempotent(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacedRoute, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupBConversation.ID)
-	if err != nil || replacedRoute.ConversationID != groupBConversation.ID {
-		t.Fatalf("replacement route=%#v err=%v", replacedRoute, err)
+	// A second group needs the shared-context acknowledgement and keeps the
+	// first group bound instead of replacing it.
+	if _, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupBConversation.ID, BindTaskChannelOptions{}); !isRouteError(err, store.ChannelRouteErrorSharedContext) {
+		t.Fatalf("second group without acknowledgement err=%v", err)
 	}
-	if _, err := database.ActiveChannelTaskRoute(ctx, groupConversation.ID); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("previous primary channel remained active: %v", err)
+	secondBind, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupBConversation.ID, BindTaskChannelOptions{SharedContextAcknowledged: true})
+	if err != nil || secondBind.Route.ConversationID != groupBConversation.ID {
+		t.Fatalf("second group route=%#v err=%v", secondBind, err)
 	}
-	groupRoute, err = service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupConversation.ID)
-	if err != nil {
+	if kept, err := database.ActiveChannelTaskRoute(ctx, groupConversation.ID); err != nil || kept.ID != groupRoute.ID {
+		t.Fatalf("first group lost its route: %#v %v", kept, err)
+	}
+	if again, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupConversation.ID, BindTaskChannelOptions{}); err != nil || !again.Unchanged || again.Route.ID != groupRoute.ID {
+		t.Fatalf("repeat bind was not idempotent: %#v %v", again, err)
+	}
+	if err := service.UnbindTaskChannelRoute(ctx, owner.ID, target.ID, secondBind.Route.ID); err != nil {
 		t.Fatal(err)
 	}
 	webTurn, err := appService.SubmitMessage(ctx, target.ID, "Web 发起的消息不应回到群聊")
@@ -1129,10 +1137,11 @@ func TestInboundOwnerAndGroupScopesAreServerEnforcedAndIdempotent(t *testing.T) 
 	if err := database.ExitOwnerChannelTaskRoute(ctx, historicalRoute.ID, historical.ID, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	groupRoute, err = service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupConversation.ID)
+	rebound, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, groupConversation.ID, BindTaskChannelOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	groupRoute = rebound.Route
 	beforeUnbind, err := database.ChannelConversation(ctx, groupConversation.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -1347,7 +1356,7 @@ func TestCompletedChannelTaskContinuesInNewTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, conversation.ID); err != nil {
+	if _, err := service.BindTaskChannelRoute(ctx, owner.ID, target.ID, conversation.ID, BindTaskChannelOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	target.SkillIDs = []string{}

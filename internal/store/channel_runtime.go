@@ -789,7 +789,28 @@ func validateChannelOutreachThreadAnchor(ctx context.Context, tx *sql.Tx, route 
 	return nil
 }
 
+// TaskChannelOutreachRequest is a send without an inbound receipt. When the
+// Task has several routes ConversationID must name one; ExpectedRouteID pins
+// an approved send to the binding the Owner saw.
+type TaskChannelOutreachRequest struct {
+	TaskID, TurnID, RequestID, Purpose, Message string
+	ThreadAnchorReceiptID                       string
+	ConversationID                              string
+	ExpectedRouteID                             string
+	IdentityIDs, AttachmentIDs                  []string
+	At                                          time.Time
+}
+
 func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, requestID, purpose, message, threadAnchorReceiptID string, identityIDs, attachmentIDs []string, at time.Time) (domain.ChannelDelivery, string, bool, error) {
+	return s.EnqueueTaskChannelOutreachTo(ctx, TaskChannelOutreachRequest{
+		TaskID: taskID, TurnID: turnID, RequestID: requestID, Purpose: purpose, Message: message,
+		ThreadAnchorReceiptID: threadAnchorReceiptID, IdentityIDs: identityIDs, AttachmentIDs: attachmentIDs, At: at,
+	})
+}
+
+func (s *Store) EnqueueTaskChannelOutreachTo(ctx context.Context, request TaskChannelOutreachRequest) (domain.ChannelDelivery, string, bool, error) {
+	taskID, turnID, requestID, purpose, message := request.TaskID, request.TurnID, request.RequestID, request.Purpose, request.Message
+	threadAnchorReceiptID, identityIDs, attachmentIDs, at := request.ThreadAnchorReceiptID, request.IdentityIDs, request.AttachmentIDs, request.At
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
@@ -814,11 +835,15 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 			return domain.ChannelDelivery{}, "", false, errors.New("channel outreach requires an Owner Web Turn")
 		}
 	}
-	route, err := scanChannelTaskRoute(tx.QueryRowContext(ctx, `
-		SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason
-		FROM channel_task_routes WHERE target_task_id=? AND state='active'`, taskID))
+	route, _, err := resolveTaskChannelRoute(ctx, tx, taskID, request.ConversationID, true)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
+	}
+	if request.ExpectedRouteID != "" && route.ID != request.ExpectedRouteID {
+		return domain.ChannelDelivery{}, "", false, &ChannelRouteError{
+			Code:    ChannelRouteErrorRouteChanged,
+			Message: "审批时的群聊绑定已变化，消息未发送；请重新申请",
+		}
 	}
 	var endpointKind, conversationStatus, conversationName, instanceStatus, instanceName string
 	if err := tx.QueryRowContext(ctx, `
@@ -872,6 +897,12 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 	conversationItemID := stableStoreID(cardKind, taskID, turnID, requestID)
 	idempotencyKey := "channel-outreach:" + sourceKey
 	if item, lookupErr := scanChannelDelivery(tx.QueryRowContext(ctx, `SELECT `+channelDeliveryColumns+` FROM channel_delivery_outbox WHERE idempotency_key=?`, idempotencyKey)); lookupErr == nil {
+		if item.ConversationID != route.ConversationID {
+			// A retry keeps its first target. Reusing the request ID for
+			// another group would otherwise report the old delivery as if it
+			// had gone to the new one.
+			return domain.ChannelDelivery{}, "", false, errors.New("request_id was already used for a different group in this Turn")
+		}
 		return item, conversationItemID, false, tx.Commit()
 	} else if lookupErr != sql.ErrNoRows {
 		return domain.ChannelDelivery{}, "", false, lookupErr
@@ -885,6 +916,13 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 			return domain.ChannelDelivery{}, "", false, err
 		}
 		payload["reply_to_receipt_id"] = threadAnchorReceiptID
+	}
+	outreachThreadID := ""
+	if threadAnchorReceiptID != "" {
+		var anchorPayload string
+		if err := tx.QueryRowContext(ctx, `SELECT normalized_payload_json FROM channel_inbox_dedup WHERE id=?`, threadAnchorReceiptID).Scan(&anchorPayload); err == nil {
+			outreachThreadID = stringValue(decodeJSON(anchorPayload, map[string]any{})["thread_id"])
+		}
 	}
 	attachments, err := s.bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
 	if err != nil {
@@ -980,7 +1018,8 @@ func (s *Store) EnqueueTaskChannelOutreach(ctx context.Context, taskID, turnID, 
 			"purpose": purpose, "message": message, "delivery_id": deliveryID, "delivery_state": "pending",
 			"channel": map[string]any{
 				"conversation_id": route.ConversationID, "display_name": conversationName,
-				"instance_name": instanceName,
+				"instance_name": instanceName, "endpoint_kind": endpointKind,
+				"thread_id": outreachThreadID,
 			},
 			"recipients": recipients,
 		},
@@ -1074,6 +1113,16 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 	))
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err
+	}
+	// A receipt that arrived under an earlier binding of this conversation
+	// (unbound and bound again, or taken over and returned) is not answered on
+	// the new binding. Older receipts carry no route ID and keep the
+	// conversation check above.
+	if receiptRouteID := stringValue(routeContext["route_id"]); receiptRouteID != "" && receiptRouteID != route.ID {
+		return domain.ChannelDelivery{}, "", false, &ChannelRouteError{
+			Code:    ChannelRouteErrorRouteChanged,
+			Message: "这条消息来自该群之前的一次绑定，绑定已变化，不在新绑定上回复",
+		}
 	}
 	var endpointKind, conversationStatus, conversationName, instanceStatus, instanceName string
 	if err := tx.QueryRowContext(ctx, `
@@ -1265,6 +1314,7 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 			"channel": map[string]any{
 				"conversation_id": conversationID, "display_name": conversationName,
 				"instance_name": instanceName, "endpoint_kind": endpointKind,
+				"thread_id": stringValue(channelContext["thread_id"]),
 			},
 			"recipient": map[string]any{
 				"identity_link_id": recipientID, "display_name": recipientName, "is_bot": recipientIsBot,

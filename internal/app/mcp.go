@@ -171,14 +171,14 @@ func (s *Service) channelMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	return domain.MCPServer{
 		ID: "mcp_channel", Name: "渠道（内置）",
-		Description: "渠道 Turn 可回复原消息。Owner 在 Web 明确要求发送时，Main 可向 Task 的群聊主渠道发消息和附件。飞书话题支持撤销免 @ 唤醒。",
+		Description: "渠道 Turn 可回复原消息。Owner 在 Web 明确要求发送时，Main 可向 Task 已绑定的某个群发消息和附件，多群时须指定 conversation_id。飞书话题支持撤销免 @ 唤醒。",
 		Transport:   "builtin", Enabled: true, Builtin: true, AutoInject: true, Health: "ok",
 		Tools: []domain.MCPTool{
 			{Name: "channel_reply", Description: "回复触发本 Turn 的渠道消息；立即送达，只在最终答复时调用一次。群聊里自动 @ 发送者，可另外 @ 联系人。"},
 			{Name: "channel_reply_decision", Description: "结案一条飞书路由消息。理由显示在 AHA Web 状态卡。"},
 			{Name: "channel_request_permission", Description: "为非 Owner 群成员的敏感操作申请权限。申请会一直等待 Owner 批准或拒绝，批准后才能执行。"},
-			{Name: "channel_contacts", Description: "列出本 Task 群里可以 @ 的联系人及其 ID，供渠道回复或主动发送使用。"},
-			{Name: "channel_outreach", Description: "仅当 Owner 在本轮 Web 对话明确要求时，向 Task 当前的群聊主渠道发送消息和附件。指定已有话题时，传入该话题的入站回执 ID。"},
+			{Name: "channel_contacts", Description: "列出本 Task 某个群里可以 @ 的联系人及其 ID，供渠道回复或主动发送使用。多群时按 conversation_id 指定群。"},
+			{Name: "channel_outreach", Description: "仅当 Owner 在本轮 Web 对话明确要求时，向 Task 已绑定的一个群发送消息和附件。Task 绑定多个群时必须传 conversation_id，不会自动选群。指定已有话题时，传入该话题的入站回执 ID。"},
 			{Name: "channel_revoke_topic_wake", Description: "问题处理完后，撤销当前飞书群话题的免 @ 唤醒。再次 @ 机器人可恢复。"},
 			{Name: ChannelDocumentToolName, Description: "读取飞书 wiki 和 docx 正文。工具按 Turn 动态注入，读取需要可用的飞书实例。"},
 			{Name: ChannelDocumentMediaToolName, Description: "列举或下载飞书 wiki 和 docx 的文件和图片。工具按 Turn 动态注入，下载需要 Task 写权限。"},

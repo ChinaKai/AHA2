@@ -709,6 +709,8 @@ type petApprovalPayload struct {
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
 	AttachmentIDs          []string `json:"attachment_ids"`
+	ConversationID         string   `json:"conversation_id"`
+	RouteID                string   `json:"route_id"`
 }
 
 func (s *Service) executePetApproval(ctx context.Context, item domain.PetApproval) error {
@@ -807,10 +809,13 @@ func (s *Service) executePetApproval(ctx context.Context, item domain.PetApprova
 		if s.petChannels == nil {
 			return fmt.Errorf("渠道运行时不可用")
 		}
-		delivery, err := s.petChannels.SendPetTaskChannelMessage(
-			ctx, payload.TaskID, payload.TurnID, payload.RequestID, payload.Purpose,
-			payload.Message, payload.MentionIdentityLinkIDs, payload.AttachmentIDs, s.now().UTC(),
-		)
+		// Approvals created before multi-group binding carry no target; they
+		// still resolve to the Task's only group and fail when it has several.
+		delivery, err := s.petChannels.SendPetTaskChannelMessage(ctx, PetChannelSendRequest{
+			TaskID: payload.TaskID, TurnID: payload.TurnID, RequestID: payload.RequestID, Purpose: payload.Purpose,
+			Message: payload.Message, ConversationID: payload.ConversationID, RouteID: payload.RouteID,
+			MentionIDs: payload.MentionIdentityLinkIDs, AttachmentIDs: payload.AttachmentIDs, At: s.now().UTC(),
+		})
 		if err != nil {
 			return err
 		}

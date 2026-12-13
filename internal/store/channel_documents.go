@@ -13,34 +13,106 @@ import (
 type ChannelDocumentBinding struct {
 	InstanceID     string
 	ConversationID string
+	// Ambiguous marks a Task bound to conversations of several instances in a
+	// Turn that has no channel input to pick one. Only an Owner Web Turn may
+	// then read, and it must choose the instance explicitly.
+	Ambiguous bool
 }
 
 // ChannelDocumentRoute checks the three persisted instance IDs before using a
 // route as authority to access a bot's credentials. An inconsistent active
 // route is an error even for a pet that would otherwise be allowed unbound.
-func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string) (ChannelDocumentBinding, error) {
-	var binding ChannelDocumentBinding
+//
+// A Task can hold several group routes. A Turn with channel input uses the
+// route of that input's conversation; any other Turn uses the single route,
+// or the common instance of all routes, and is ambiguous otherwise.
+func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn domain.Turn) (ChannelDocumentBinding, error) {
+	routes, err := activeChannelRoutesForTask(ctx, s.db, taskID)
+	if err != nil || len(routes) == 0 {
+		return ChannelDocumentBinding{}, err
+	}
+	conversations, err := s.channelDocumentTurnConversations(ctx, turn)
+	if err != nil {
+		return ChannelDocumentBinding{}, err
+	}
+	var selected *channelRouteWithTarget
+	switch {
+	case len(conversations) > 1:
+		return ChannelDocumentBinding{}, errors.New("document Turn mixes channel conversations")
+	case len(conversations) == 1:
+		for index := range routes {
+			if routes[index].route.ConversationID == conversations[0] {
+				selected = &routes[index]
+			}
+		}
+		if selected == nil {
+			return ChannelDocumentBinding{}, errors.New("document Turn provenance does not match its active route")
+		}
+	case len(routes) == 1:
+		selected = &routes[0]
+	default:
+		instanceID := routes[0].route.InstanceID
+		for _, item := range routes[1:] {
+			if item.route.InstanceID != instanceID {
+				return ChannelDocumentBinding{Ambiguous: true}, nil
+			}
+		}
+		for _, item := range routes {
+			if err := s.validateChannelDocumentRoute(ctx, item.route); err != nil {
+				return ChannelDocumentBinding{}, err
+			}
+		}
+		return ChannelDocumentBinding{InstanceID: instanceID}, nil
+	}
+	if err := s.validateChannelDocumentRoute(ctx, selected.route); err != nil {
+		return ChannelDocumentBinding{}, err
+	}
+	return ChannelDocumentBinding{InstanceID: selected.route.InstanceID, ConversationID: selected.route.ConversationID}, nil
+}
+
+func (s *Store) validateChannelDocumentRoute(ctx context.Context, route domain.ChannelTaskRoute) error {
 	var conversationInstance, endpointInstance, status, kind string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT route.instance_id, route.conversation_id,
-		       COALESCE(conversation.instance_id, ''), COALESCE(endpoint.instance_id, ''),
+		SELECT COALESCE(conversation.instance_id, ''), COALESCE(endpoint.instance_id, ''),
 		       COALESCE(conversation.status, ''), COALESCE(endpoint.kind, '')
 		FROM channel_task_routes route
 		LEFT JOIN channel_conversations conversation ON conversation.id=route.conversation_id
 		LEFT JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
-		WHERE route.target_task_id=? AND route.state='active'`, taskID).Scan(
-		&binding.InstanceID, &binding.ConversationID, &conversationInstance, &endpointInstance, &status, &kind)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ChannelDocumentBinding{}, nil
-	}
+		WHERE route.id=?`, route.ID).Scan(&conversationInstance, &endpointInstance, &status, &kind)
 	if err != nil {
-		return ChannelDocumentBinding{}, err
+		return err
 	}
-	if binding.InstanceID == "" || binding.InstanceID != conversationInstance || binding.InstanceID != endpointInstance ||
+	if route.InstanceID == "" || route.InstanceID != conversationInstance || route.InstanceID != endpointInstance ||
 		status != "active" || (kind != domain.ChannelEndpointGroupDigitalHuman && kind != domain.ChannelEndpointAssistantDM) {
-		return ChannelDocumentBinding{}, errors.New("invalid channel document route")
+		return errors.New("invalid channel document route")
 	}
-	return binding, nil
+	return nil
+}
+
+// channelDocumentTurnConversations lists the distinct channel conversations in
+// the Turn's initial batch and live inbox.
+func (s *Store) channelDocumentTurnConversations(ctx context.Context, turn domain.Turn) ([]string, error) {
+	if turn.InboxBatchID == "" && turn.ID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT json_extract(payload_json,'$.channel_context.conversation_id') FROM agent_inbox
+		WHERE sequence IN (`+turnInboxScope+`)
+		  AND json_valid(payload_json) AND json_type(payload_json,'$.channel_context') IS NOT NULL`,
+		turn.TaskID, turn.AgentID, turn.InboxBatchID, turn.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var conversations []string
+	for rows.Next() {
+		var conversationID sql.NullString
+		if err := rows.Scan(&conversationID); err != nil {
+			return nil, err
+		}
+		conversations = append(conversations, conversationID.String)
+	}
+	return conversations, rows.Err()
 }
 
 // ChannelDocumentTurnScope reads server-written provenance from both the

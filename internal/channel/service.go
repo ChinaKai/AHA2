@@ -87,8 +87,11 @@ type ActionPreviewInput struct {
 }
 
 type AgentOutreachInput struct {
-	RequestID              string   `json:"request_id"`
-	Purpose                string   `json:"purpose"`
+	RequestID string `json:"request_id"`
+	Purpose   string `json:"purpose"`
+	// ConversationID names the target group. It is required when the Task is
+	// bound to more than one group.
+	ConversationID         string   `json:"conversation_id,omitempty"`
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
 	AttachmentIDs          []string `json:"attachment_ids,omitempty"`
@@ -97,6 +100,7 @@ type AgentOutreachInput struct {
 
 type OwnerChannelOutreachInput struct {
 	RequestID              string   `json:"request_id"`
+	ConversationID         string   `json:"conversation_id,omitempty"`
 	Message                string   `json:"message"`
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids"`
 	AttachmentIDs          []string `json:"attachment_ids"`
@@ -278,51 +282,60 @@ func (s *Service) adoptLatestReusableChannelTask(ctx context.Context, conversati
 	}
 }
 
-func (s *Service) TaskChannelRoutes(ctx context.Context, ownerID, taskID string) ([]domain.ChannelDestination, domain.ChannelTaskRoute, error) {
+// TaskChannelRoutes lists the destinations the Owner can bind and every
+// active route of the Task, in binding order.
+func (s *Service) TaskChannelRoutes(ctx context.Context, ownerID, taskID string) ([]domain.ChannelDestination, []domain.ChannelTaskRoute, error) {
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil || task.ReadOnly || s.store.IsManagedChannelTask(ctx, taskID) {
 		if err == nil {
 			err = fmt.Errorf("task is not eligible for a primary channel")
 		}
-		return nil, domain.ChannelTaskRoute{}, err
+		return nil, nil, err
 	}
 	destinations, err := s.store.ChannelDestinations(ctx, ownerID)
 	if err != nil {
-		return nil, domain.ChannelTaskRoute{}, err
+		return nil, nil, err
 	}
-	route, routeErr := s.store.ActiveChannelTaskRouteForTask(ctx, taskID)
-	if routeErr != nil && !errors.Is(routeErr, sql.ErrNoRows) {
-		return nil, domain.ChannelTaskRoute{}, routeErr
+	routes, err := s.store.ActiveChannelTaskRoutesForTask(ctx, taskID)
+	if err != nil {
+		return nil, nil, err
 	}
-	return destinations, route, nil
+	return destinations, routes, nil
 }
 
-func (s *Service) OwnerTaskChannelContacts(ctx context.Context, ownerID, taskID string) ([]domain.ChannelContact, error) {
-	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, taskID)
+// ownerTaskRoute resolves the route an Owner panel action targets. An
+// explicit conversation must be one of the Task's routes; without one the
+// Task's only route is used and several routes are refused.
+func (s *Service) ownerTaskRoute(ctx context.Context, ownerID, taskID, conversationID string) (domain.ChannelTaskRoute, domain.ChannelDestination, error) {
+	route, _, err := s.store.ResolveTaskChannelRoute(ctx, taskID, conversationID, false)
+	if err != nil {
+		return domain.ChannelTaskRoute{}, domain.ChannelDestination{}, err
+	}
+	destination, err := s.store.ChannelDestination(ctx, ownerID, route.ConversationID)
+	if err != nil {
+		return domain.ChannelTaskRoute{}, domain.ChannelDestination{}, err
+	}
+	return route, destination, nil
+}
+
+func (s *Service) OwnerTaskChannelContacts(ctx context.Context, ownerID, taskID, conversationID string) ([]domain.ChannelContact, error) {
+	route, destination, err := s.ownerTaskRoute(ctx, ownerID, taskID, conversationID)
 	if err != nil {
 		return nil, err
 	}
-	destination, err := s.store.ChannelDestination(ctx, ownerID, route.ConversationID)
-	if err != nil || destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
-		if err == nil {
-			return []domain.ChannelContact{}, nil
-		}
-		return nil, err
+	if destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
+		return []domain.ChannelContact{}, nil
 	}
 	return s.store.TaskChannelContacts(ctx, taskID, route.InstanceID, route.ConversationID)
 }
 
-func (s *Service) OwnerTaskChannelMembers(ctx context.Context, ownerID, taskID string) ([]domain.ChannelGroupMember, error) {
-	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, taskID)
+func (s *Service) OwnerTaskChannelMembers(ctx context.Context, ownerID, taskID, conversationID string) ([]domain.ChannelGroupMember, error) {
+	route, destination, err := s.ownerTaskRoute(ctx, ownerID, taskID, conversationID)
 	if err != nil {
 		return nil, err
 	}
-	destination, err := s.store.ChannelDestination(ctx, ownerID, route.ConversationID)
-	if err != nil || destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
-		if err == nil {
-			return []domain.ChannelGroupMember{}, nil
-		}
-		return nil, err
+	if destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
+		return []domain.ChannelGroupMember{}, nil
 	}
 	return s.store.ChannelMembersForConversation(ctx, route.InstanceID, route.ConversationID)
 }
@@ -338,14 +351,13 @@ func (s *Service) OwnerTaskChannelTopics(ctx context.Context, ownerID string, ro
 	return s.store.TaskChannelTopics(ctx, route)
 }
 
-func (s *Service) SetOwnerTaskChannelContacts(ctx context.Context, ownerID, taskID string, contacts []store.TaskChannelContactInput) ([]domain.ChannelContact, error) {
-	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, taskID)
+func (s *Service) SetOwnerTaskChannelContacts(ctx context.Context, ownerID, taskID, conversationID string, contacts []store.TaskChannelContactInput) ([]domain.ChannelContact, error) {
+	route, destination, err := s.ownerTaskRoute(ctx, ownerID, taskID, conversationID)
 	if err != nil {
 		return nil, err
 	}
-	destination, err := s.store.ChannelDestination(ctx, ownerID, route.ConversationID)
-	if err != nil || destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
-		return nil, fmt.Errorf("task primary channel is not a group chat")
+	if destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
+		return nil, fmt.Errorf("task channel is not a group chat")
 	}
 	if err := s.store.ReplaceTaskChannelContacts(ctx, taskID, route.InstanceID, route.ConversationID, contacts, s.now().UTC()); err != nil {
 		return nil, err
@@ -353,14 +365,13 @@ func (s *Service) SetOwnerTaskChannelContacts(ctx context.Context, ownerID, task
 	return s.store.TaskChannelContacts(ctx, taskID, route.InstanceID, route.ConversationID)
 }
 
-func (s *Service) RefreshOwnerTaskChannelMembers(ctx context.Context, ownerID, taskID string) (domain.ChannelPluginCommand, error) {
-	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, taskID)
+func (s *Service) RefreshOwnerTaskChannelMembers(ctx context.Context, ownerID, taskID, conversationID string) (domain.ChannelPluginCommand, error) {
+	route, destination, err := s.ownerTaskRoute(ctx, ownerID, taskID, conversationID)
 	if err != nil {
 		return domain.ChannelPluginCommand{}, err
 	}
-	destination, err := s.store.ChannelDestination(ctx, ownerID, route.ConversationID)
-	if err != nil || destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
-		return domain.ChannelPluginCommand{}, fmt.Errorf("task primary channel is not a group chat")
+	if destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
+		return domain.ChannelPluginCommand{}, fmt.Errorf("task channel is not a group chat")
 	}
 	conversation, err := s.store.ChannelConversation(ctx, route.ConversationID)
 	if err != nil || strings.TrimSpace(conversation.ExternalChatID) == "" {
@@ -376,84 +387,121 @@ func (s *Service) enqueueChannelMemberSync(ctx context.Context, route domain.Cha
 	})
 }
 
-func (s *Service) BindTaskChannelRoute(ctx context.Context, ownerID, taskID, conversationID string) (domain.ChannelTaskRoute, error) {
+// BindTaskChannelOptions carries the Owner confirmations for a bind.
+type BindTaskChannelOptions struct {
+	// ExpectedOccupantTaskID is the Task the Owner saw on the conversation
+	// ("" when it was free). nil is the legacy request without a takeover
+	// precondition.
+	ExpectedOccupantTaskID *string
+	// ReplaceExclusive confirms releasing this Task's routes that cannot
+	// coexist with the new one (private chat versus groups).
+	ReplaceExclusive bool
+	// SharedContextAcknowledged confirms ChannelSharedContextNotice for a
+	// second or later group.
+	SharedContextAcknowledged bool
+}
+
+type BindTaskChannelResult struct {
+	Route          domain.ChannelTaskRoute   `json:"route"`
+	PreviousTaskID string                    `json:"previous_task_id,omitempty"`
+	Released       []domain.ChannelTaskRoute `json:"released,omitempty"`
+	Unchanged      bool                      `json:"unchanged,omitempty"`
+}
+
+// BindTaskChannelRoute adds a conversation to the Task. A repeat is
+// idempotent, other groups stay bound, and a takeover moves only this
+// conversation from its previous Task.
+func (s *Service) BindTaskChannelRoute(ctx context.Context, ownerID, taskID, conversationID string, options BindTaskChannelOptions) (BindTaskChannelResult, error) {
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil || task.ReadOnly || s.store.IsManagedChannelTask(ctx, taskID) || !taskRouteEligible(task.Status) {
-		return domain.ChannelTaskRoute{}, fmt.Errorf("task is not eligible for a primary channel")
+		return BindTaskChannelResult{}, fmt.Errorf("task is not eligible for a primary channel")
 	}
 	destination, err := s.store.ChannelDestination(ctx, ownerID, conversationID)
 	if err != nil {
-		return domain.ChannelTaskRoute{}, fmt.Errorf("channel destination is not available")
+		return BindTaskChannelResult{}, fmt.Errorf("channel destination is not available")
 	}
 	instance, err := s.store.ChannelInstance(ctx, destination.InstanceID)
 	if err != nil || (instance.Status != "ready" && instance.Status != "degraded") {
-		return domain.ChannelTaskRoute{}, fmt.Errorf("channel destination is not eligible for this task")
+		return BindTaskChannelResult{}, fmt.Errorf("channel destination is not eligible for this task")
 	}
-	if current, currentErr := s.store.ActiveChannelTaskRouteForTask(ctx, taskID); currentErr == nil && current.ConversationID == conversationID {
-		return current, nil
+	bound, err := s.store.BindOwnerChannelTaskRoute(ctx, store.ChannelRouteBindInput{
+		OwnerID: ownerID, TaskID: taskID, ConversationID: conversationID,
+		ExpectedOccupantTaskID:    options.ExpectedOccupantTaskID,
+		ReplaceExclusive:          options.ReplaceExclusive,
+		SharedContextAcknowledged: options.SharedContextAcknowledged,
+		RequireSharedContextAck:   true,
+		CopyContacts:              true,
+	}, s.now().UTC())
+	if err != nil {
+		return BindTaskChannelResult{}, err
 	}
-	if destination.TargetTaskID != "" && destination.TargetTaskID != taskID {
-		route, transferred, err := s.store.TransferOwnerChannelTaskRoute(
-			ctx, ownerID, destination.TargetTaskID, taskID, s.now().UTC(),
-		)
+	result := BindTaskChannelResult{Route: bound.Route, PreviousTaskID: bound.PreviousTaskID, Released: bound.Released, Unchanged: bound.Unchanged}
+	for _, released := range bound.Released {
+		s.adoptLatestReusableChannelTask(ctx, released.ConversationID, taskID)
+	}
+	if !bound.Unchanged {
+		s.publishChannelRoutesChanged(ctx, taskID, bound.PreviousTaskID)
+	}
+	if !bound.Unchanged && destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
+		if conversation, conversationErr := s.store.ChannelConversation(ctx, conversationID); conversationErr == nil {
+			_, _ = s.enqueueChannelMemberSync(ctx, bound.Route, conversation)
+		}
+	}
+	return result, nil
+}
+
+// HandoffTaskChannelRoute lets a newly-created Task inherit conversations of
+// another local Task. Only the conversations named in conversationIDs move;
+// without a selection the source's only route moves, and a source with
+// several routes moves nothing and reports the choice. Each source route is
+// superseded in the same transaction that creates the new one because a
+// conversation cannot route to two active Tasks.
+func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, conversationIDs []string) ([]domain.ChannelTaskRoute, error) {
+	target, err := s.store.Task(ctx, targetTaskID)
+	if err != nil || target.ReadOnly || s.store.IsManagedChannelTask(ctx, targetTaskID) || !taskRouteEligible(target.Status) {
+		return nil, fmt.Errorf("task is not eligible for a primary channel")
+	}
+	selected := uniqueStrings(conversationIDs)
+	if len(selected) == 0 {
+		route, _, err := s.store.ResolveTaskChannelRoute(ctx, sourceTaskID, "", false)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
 		if err != nil {
-			return domain.ChannelTaskRoute{}, err
+			return nil, err
+		}
+		selected = []string{route.ConversationID}
+	}
+	moved := make([]domain.ChannelTaskRoute, 0, len(selected))
+	for _, conversationID := range selected {
+		sourceRoute, _, err := s.store.ResolveTaskChannelRoute(ctx, sourceTaskID, conversationID, false)
+		if err != nil {
+			return moved, err
+		}
+		destination, err := s.store.ChannelDestination(ctx, ownerID, sourceRoute.ConversationID)
+		if err != nil || destination.InstanceID != sourceRoute.InstanceID {
+			return moved, fmt.Errorf("channel destination is not available")
+		}
+		instance, err := s.store.ChannelInstance(ctx, destination.InstanceID)
+		if err != nil || (instance.Status != "ready" && instance.Status != "degraded") {
+			return moved, fmt.Errorf("channel destination is not eligible for this task")
+		}
+		route, transferred, err := s.store.TransferOwnerChannelTaskRoute(ctx, ownerID, sourceTaskID, targetTaskID, sourceRoute.ConversationID, s.now().UTC())
+		if err != nil {
+			return moved, err
 		}
 		if !transferred {
-			return domain.ChannelTaskRoute{}, fmt.Errorf("channel destination binding changed during takeover")
+			return moved, fmt.Errorf("channel destination binding changed during handoff")
 		}
+		moved = append(moved, route)
+		s.publishChannelRoutesChanged(ctx, sourceTaskID, targetTaskID)
 		if destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
-			if conversation, conversationErr := s.store.ChannelConversation(ctx, conversationID); conversationErr == nil {
+			if conversation, conversationErr := s.store.ChannelConversation(ctx, route.ConversationID); conversationErr == nil {
 				_, _ = s.enqueueChannelMemberSync(ctx, route, conversation)
 			}
 		}
-		return route, nil
 	}
-	route, err := s.store.ActivateOwnerChannelTaskRoute(ctx, destination.InstanceID, conversationID, taskID, s.now().UTC())
-	if err != nil {
-		return domain.ChannelTaskRoute{}, err
-	}
-	if destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
-		if conversation, conversationErr := s.store.ChannelConversation(ctx, conversationID); conversationErr == nil {
-			_, _ = s.enqueueChannelMemberSync(ctx, route, conversation)
-		}
-	}
-	return route, nil
-}
-
-// HandoffTaskChannelRoute lets a newly-created Task inherit another local
-// Task's primary channel. The source route is superseded in the same
-// transaction because a conversation cannot route to two active Tasks.
-func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID string) (domain.ChannelTaskRoute, bool, error) {
-	target, err := s.store.Task(ctx, targetTaskID)
-	if err != nil || target.ReadOnly || s.store.IsManagedChannelTask(ctx, targetTaskID) || !taskRouteEligible(target.Status) {
-		return domain.ChannelTaskRoute{}, false, fmt.Errorf("task is not eligible for a primary channel")
-	}
-	sourceRoute, err := s.store.ActiveChannelTaskRouteForTask(ctx, sourceTaskID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.ChannelTaskRoute{}, false, nil
-	}
-	if err != nil {
-		return domain.ChannelTaskRoute{}, false, err
-	}
-	destination, err := s.store.ChannelDestination(ctx, ownerID, sourceRoute.ConversationID)
-	if err != nil || destination.InstanceID != sourceRoute.InstanceID {
-		return domain.ChannelTaskRoute{}, false, fmt.Errorf("channel destination is not available")
-	}
-	instance, err := s.store.ChannelInstance(ctx, destination.InstanceID)
-	if err != nil || (instance.Status != "ready" && instance.Status != "degraded") {
-		return domain.ChannelTaskRoute{}, false, fmt.Errorf("channel destination is not eligible for this task")
-	}
-	route, transferred, err := s.store.TransferOwnerChannelTaskRoute(ctx, ownerID, sourceTaskID, targetTaskID, s.now().UTC())
-	if err != nil || !transferred {
-		return route, transferred, err
-	}
-	if destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
-		if conversation, conversationErr := s.store.ChannelConversation(ctx, route.ConversationID); conversationErr == nil {
-			_, _ = s.enqueueChannelMemberSync(ctx, route, conversation)
-		}
-	}
-	return route, true, nil
+	return moved, nil
 }
 
 func (s *Service) UnbindTaskChannelRoute(ctx context.Context, ownerID, taskID, routeID string) error {
@@ -465,7 +513,14 @@ func (s *Service) UnbindTaskChannelRoute(ctx context.Context, ownerID, taskID, r
 		return err
 	}
 	s.adoptLatestReusableChannelTask(ctx, route.ConversationID, taskID)
+	s.publishChannelRoutesChanged(ctx, taskID)
 	return nil
+}
+
+func (s *Service) publishChannelRoutesChanged(ctx context.Context, taskIDs ...string) {
+	if s.application != nil {
+		s.application.PublishChannelRoutesChanged(ctx, taskIDs...)
+	}
 }
 
 func (s *Service) SetPluginEnabled(ctx context.Context, id string, enabled bool, revision int) (domain.ChannelPlugin, error) {
@@ -2205,12 +2260,21 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		}
 		botDialogueTurns++
 	}
+	routeContext := map[string]any{"mode": routeMode, "target_task_id": targetTaskID}
+	if routeMode == "task_route" {
+		// Pin the receipt to the binding it arrived under. A reply after the
+		// group was unbound and bound again, or taken over, is refused.
+		if route, routeErr := s.store.ActiveChannelTaskRoute(ctx, conversation.ID); routeErr == nil && route.TargetTaskID == targetTaskID {
+			routeContext["route_id"] = route.ID
+		}
+	}
 	provenance := map[string]any{
 		"schema": "aha.channel-context/v1", "instance_id": instance.ID, "provider": instance.ProviderKey,
-		"endpoint": endpointKind, "conversation_id": conversation.ID, "chat_display_name": conversation.DisplayName,
+		"instance_name": instance.Name,
+		"endpoint":      endpointKind, "conversation_id": conversation.ID, "chat_display_name": conversation.DisplayName,
 		"actor":    map[string]any{"identity_link_id": identity.ID, "role": role, "is_owner": role == "owner", "display_name": identity.DisplayName, "is_bot": envelope.SenderIsBot},
 		"mentions": mentions,
-		"route":    map[string]any{"mode": routeMode, "target_task_id": targetTaskID}, "inbound_receipt_id": receipt.ID,
+		"route":    routeContext, "inbound_receipt_id": receipt.ID,
 	}
 	if feishuGroup {
 		provenance["chat_id"] = envelope.ExternalChatID
@@ -2523,17 +2587,36 @@ func (s *Service) AgentChannelContext(ctx context.Context, claims agentapi.Claim
 	return value, nil
 }
 
-func (s *Service) AgentTaskChannelContacts(ctx context.Context, claims agentapi.Claims) (domain.ChannelDestination, []domain.ChannelContact, error) {
+// AgentTaskChannelContacts returns one group's contacts. The group is the
+// explicit conversation, else the group the Turn's channel input came from,
+// else the Task's only group; several groups without a choice are refused.
+func (s *Service) AgentTaskChannelContacts(ctx context.Context, claims agentapi.Claims, conversationID string) (domain.ChannelDestination, []domain.ChannelContact, error) {
 	call, err := s.application.AgentCallContext(ctx, claims, true)
 	if err != nil {
 		return domain.ChannelDestination{}, nil, err
 	}
-	return s.taskChannelContacts(ctx, call.Task.ID)
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		if channelContext, contextErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID); contextErr == nil &&
+			stringField(channelContext, "endpoint") == domain.ChannelEndpointGroupDigitalHuman {
+			origin := stringField(channelContext, "conversation_id")
+			if _, routeErr := s.store.ActiveChannelTaskRouteForTaskConversation(ctx, call.Task.ID, origin); routeErr == nil {
+				conversationID = origin
+			}
+		}
+	}
+	return s.taskChannelContacts(ctx, call.Task.ID, conversationID)
 }
 
-func (s *Service) taskChannelContacts(ctx context.Context, taskID string) (domain.ChannelDestination, []domain.ChannelContact, error) {
-	route, err := s.store.ActiveChannelTaskRouteForTask(ctx, taskID)
+// taskChannelContacts resolves one group route of the Task and returns its
+// contacts. A ChannelRouteError lists the choices when the target is missing
+// or invalid; other failures are reported as forbidden.
+func (s *Service) taskChannelContacts(ctx context.Context, taskID, conversationID string) (domain.ChannelDestination, []domain.ChannelContact, error) {
+	route, _, err := s.store.ResolveTaskChannelRoute(ctx, taskID, conversationID, true)
 	if err != nil {
+		if _, ok := store.IsChannelRouteError(err); ok {
+			return domain.ChannelDestination{}, nil, err
+		}
 		return domain.ChannelDestination{}, nil, app.ErrAgentCallForbidden
 	}
 	conversation, err := s.store.ChannelConversation(ctx, route.ConversationID)
@@ -2564,14 +2647,14 @@ func (s *Service) SendAgentTaskChannelMessage(ctx context.Context, claims agenta
 	if err != nil {
 		return domain.ChannelDelivery{}, err
 	}
-	_, contacts, err := s.taskChannelContacts(ctx, call.Task.ID)
+	destination, contacts, err := s.taskChannelContacts(ctx, call.Task.ID, input.ConversationID)
 	if err != nil {
 		return domain.ChannelDelivery{}, err
 	}
 	if strings.TrimSpace(input.Purpose) != "blocker" {
 		return domain.ChannelDelivery{}, fmt.Errorf("purpose must be blocker")
 	}
-	return s.sendTaskChannelOutreach(ctx, call.Task.ID, call.Turn.ID, contacts, input, s.now().UTC())
+	return s.sendTaskChannelOutreach(ctx, call.Task.ID, call.Turn.ID, destination, contacts, input, "", s.now().UTC())
 }
 
 func (s *Service) AgentOwnerChannelOutreachAllowed(ctx context.Context, call app.AgentCallContext) bool {
@@ -2580,14 +2663,27 @@ func (s *Service) AgentOwnerChannelOutreachAllowed(ctx context.Context, call app
 }
 
 // AgentChannelToolsAllowed evaluates both discovery gates with the already
-// authenticated Turn and a shared contact lookup.
+// authenticated Turn. A Task with several groups still offers the tools; each
+// call then has to name its group.
 func (s *Service) AgentChannelToolsAllowed(ctx context.Context, call app.AgentCallContext, checkContacts bool) (contacts, outreach bool) {
 	outreach = s.application.AgentOwnerChannelOutreachAllowed(ctx, call)
 	if !checkContacts && !outreach {
 		return false, false
 	}
-	_, _, err := s.taskChannelContacts(ctx, call.Task.ID)
-	return checkContacts && err == nil, outreach && err == nil
+	available := false
+	routes, err := s.store.ActiveChannelRouteTargetsForTask(ctx, call.Task.ID)
+	if err == nil {
+		for _, route := range routes {
+			if route.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
+				continue
+			}
+			if _, _, contactErr := s.taskChannelContacts(ctx, call.Task.ID, route.ConversationID); contactErr == nil {
+				available = true
+				break
+			}
+		}
+	}
+	return checkContacts && available, outreach && available
 }
 
 func (s *Service) SendOwnerRequestedChannelMessage(ctx context.Context, claims agentapi.Claims, input OwnerChannelOutreachInput) (domain.ChannelDelivery, error) {
@@ -2601,46 +2697,47 @@ func (s *Service) SendOwnerRequestedChannelMessage(ctx context.Context, claims a
 	if strings.IndexFunc(input.RequestID, unicode.IsSpace) >= 0 {
 		return domain.ChannelDelivery{}, fmt.Errorf("request_id must be a stable token up to 120 characters")
 	}
-	_, contacts, err := s.taskChannelContacts(ctx, call.Task.ID)
+	destination, contacts, err := s.taskChannelContacts(ctx, call.Task.ID, input.ConversationID)
 	if err != nil {
 		return domain.ChannelDelivery{}, err
 	}
-	return s.sendTaskChannelOutreach(ctx, call.Task.ID, call.Turn.ID, contacts, AgentOutreachInput{
+	return s.sendTaskChannelOutreach(ctx, call.Task.ID, call.Turn.ID, destination, contacts, AgentOutreachInput{
 		RequestID: input.RequestID, Purpose: domain.ChannelOutreachOwnerRequest, Message: input.Message,
 		MentionIdentityLinkIDs: input.MentionIdentityLinkIDs, AttachmentIDs: input.AttachmentIDs,
 		ThreadAnchorReceiptID: input.ThreadAnchorReceiptID,
-	}, s.now().UTC())
+	}, "", s.now().UTC())
 }
 
 // SendPetTaskChannelMessage is the owner-approved path for the pet. It still
 // requires a live Task channel route and a ready primary channel, but does not
 // depend on an Agent API Turn token because the approval itself carries the
 // owner's authority.
-func (s *Service) SendPetTaskChannelMessage(ctx context.Context, taskID, turnID, requestID, purpose, message string, mentionIDs, attachmentIDs []string, at time.Time) (domain.ChannelDelivery, error) {
+func (s *Service) SendPetTaskChannelMessage(ctx context.Context, send app.PetChannelSendRequest) (domain.ChannelDelivery, error) {
 	if s.application == nil {
 		return domain.ChannelDelivery{}, errors.New("channel runtime is unavailable")
 	}
-	task, err := s.store.Task(ctx, taskID)
+	task, err := s.store.Task(ctx, send.TaskID)
 	if err != nil || task.ReadOnly {
 		return domain.ChannelDelivery{}, errors.New("task is not eligible for channel outreach")
 	}
-	_, contacts, err := s.taskChannelContacts(ctx, task.ID)
+	destination, contacts, err := s.taskChannelContacts(ctx, task.ID, send.ConversationID)
 	if err != nil {
 		return domain.ChannelDelivery{}, err
 	}
+	at := send.At
 	if at.IsZero() {
 		at = s.now().UTC()
 	}
-	if strings.TrimSpace(purpose) != "blocker" {
+	if strings.TrimSpace(send.Purpose) != "blocker" {
 		return domain.ChannelDelivery{}, fmt.Errorf("purpose must be blocker")
 	}
-	return s.sendTaskChannelOutreach(ctx, task.ID, turnID, contacts, AgentOutreachInput{
-		RequestID: requestID, Purpose: purpose, Message: message,
-		MentionIdentityLinkIDs: mentionIDs, AttachmentIDs: attachmentIDs,
-	}, at)
+	return s.sendTaskChannelOutreach(ctx, task.ID, send.TurnID, destination, contacts, AgentOutreachInput{
+		RequestID: send.RequestID, Purpose: send.Purpose, Message: send.Message,
+		MentionIdentityLinkIDs: send.MentionIDs, AttachmentIDs: send.AttachmentIDs,
+	}, send.RouteID, at)
 }
 
-func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID string, contacts []domain.ChannelContact, input AgentOutreachInput, at time.Time) (domain.ChannelDelivery, error) {
+func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID string, destination domain.ChannelDestination, contacts []domain.ChannelContact, input AgentOutreachInput, expectedRouteID string, at time.Time) (domain.ChannelDelivery, error) {
 	requestID := strings.TrimSpace(input.RequestID)
 	purpose := strings.TrimSpace(input.Purpose)
 	message := strings.TrimSpace(input.Message)
@@ -2658,7 +2755,7 @@ func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID st
 	// be posted to the group itself, with nobody to summon. Requiring a mention
 	// made the Agent pick a random member just to pass validation, which pinged
 	// an uninvolved person. When mentions are given they must still be real
-	// contacts of this group.
+	// contacts of the target group, not of another group of the same Task.
 	available := map[string]bool{}
 	for _, contact := range contacts {
 		available[contact.IdentityLinkID] = true
@@ -2668,14 +2765,19 @@ func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID st
 	for _, identityID := range input.MentionIdentityLinkIDs {
 		identityID = strings.TrimSpace(identityID)
 		if identityID == "" || seen[identityID] || !available[identityID] {
-			return domain.ChannelDelivery{}, fmt.Errorf("channel contact is not available in the primary channel")
+			return domain.ChannelDelivery{}, fmt.Errorf("channel contact is not available in the target group")
 		}
 		seen[identityID] = true
 		identityIDs = append(identityIDs, identityID)
 	}
-	delivery, conversationItemID, created, err := s.store.EnqueueTaskChannelOutreach(
-		ctx, taskID, turnID, requestID, purpose, message, input.ThreadAnchorReceiptID, identityIDs, input.AttachmentIDs, at,
-	)
+	if expectedRouteID == "" {
+		expectedRouteID = destination.RouteID
+	}
+	delivery, conversationItemID, created, err := s.store.EnqueueTaskChannelOutreachTo(ctx, store.TaskChannelOutreachRequest{
+		TaskID: taskID, TurnID: turnID, RequestID: requestID, Purpose: purpose, Message: message,
+		ThreadAnchorReceiptID: input.ThreadAnchorReceiptID, ConversationID: destination.ConversationID,
+		ExpectedRouteID: expectedRouteID, IdentityIDs: identityIDs, AttachmentIDs: input.AttachmentIDs, At: at,
+	})
 	if err == nil && created && s.application != nil {
 		s.application.PublishAgentChannelOutreach(ctx, taskID, turnID, conversationItemID, len(identityIDs))
 	}
@@ -2701,7 +2803,7 @@ func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Cla
 	if message == "" || len([]rune(message)) > 4000 {
 		return domain.ChannelDelivery{}, fmt.Errorf("message must contain 1 to 4000 characters")
 	}
-	mentionIDs, err := s.replyMentionIDs(ctx, claims.TaskID, input.MentionIdentityLinkIDs)
+	mentionIDs, err := s.replyMentionIDs(ctx, claims, receiptID, input.MentionIdentityLinkIDs)
 	if err != nil {
 		return domain.ChannelDelivery{}, err
 	}
@@ -2731,13 +2833,18 @@ func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Cla
 }
 
 // replyMentionIDs validates the extra people a reply wants to @. They must be
-// contacts the Owner selected for this Task's group, the same rule a blocker
-// outreach message follows, so a reply cannot summon someone outreach could not.
-func (s *Service) replyMentionIDs(ctx context.Context, taskID string, requested []string) ([]string, error) {
+// contacts the Owner selected for the group the receipt came from, the same
+// rule a blocker outreach message follows, so a reply cannot summon someone
+// outreach could not, nor a contact of another group bound to the same Task.
+func (s *Service) replyMentionIDs(ctx context.Context, claims agentapi.Claims, receiptID string, requested []string) ([]string, error) {
 	if len(requested) == 0 {
 		return nil, nil
 	}
-	_, contacts, err := s.taskChannelContacts(ctx, taskID)
+	channelContext, err := s.store.ChannelContextForReceipt(ctx, claims.TaskID, claims.TurnID, receiptID)
+	if err != nil || stringField(channelContext, "endpoint") != domain.ChannelEndpointGroupDigitalHuman {
+		return nil, fmt.Errorf("mentions are only available when replying in the Task's group channel")
+	}
+	_, contacts, err := s.taskChannelContacts(ctx, claims.TaskID, stringField(channelContext, "conversation_id"))
 	if err != nil {
 		return nil, fmt.Errorf("mentions are only available when replying in the Task's group channel")
 	}
@@ -2750,7 +2857,7 @@ func (s *Service) replyMentionIDs(ctx context.Context, taskID string, requested 
 	for _, identityID := range requested {
 		identityID = strings.TrimSpace(identityID)
 		if identityID == "" || !available[identityID] {
-			return nil, fmt.Errorf("channel contact is not available in the primary channel")
+			return nil, fmt.Errorf("channel contact is not available in the group this message came from")
 		}
 		if seen[identityID] {
 			continue
@@ -2779,7 +2886,7 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 		}
 		targetType = "task"
 		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt)}
-		preview = map[string]any{"operation": operation, "task_id": task.ID, "task_code": task.Code, "title": task.Title, "effect": "连接为 Task 主渠道；已有主渠道会被替换，不迁移或改变 Task"}
+		preview = map[string]any{"operation": operation, "task_id": task.ID, "task_code": task.Code, "title": task.Title, "effect": s.takeoverEffect(ctx, task.ID, conversationID)}
 	case "exit":
 		route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID)
 		if err != nil {
@@ -2844,6 +2951,27 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 		Operation: operation, TargetType: targetType, TargetID: targetID, Intent: input.Intent, Preview: preview,
 		Precondition: precondition, PreconditionHash: hex.EncodeToString(digest[:]), Status: "pending", ExpiresAt: now.Add(15 * time.Minute), CreatedAt: now, UpdatedAt: now,
 	})
+}
+
+// takeoverEffect spells out what a channel-side takeover card replaces. The
+// card connects the Owner private chat, which cannot share a Task with group
+// routes, so every other route of the Task is named instead of being cleared
+// silently.
+func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) string {
+	targets, err := s.store.ActiveChannelRouteTargetsForTask(ctx, taskID)
+	if err != nil {
+		return "把 Owner 私聊连接到此 Task；该 Task 已绑定的其他渠道会被解除，不迁移或改变 Task"
+	}
+	labels := []string{}
+	for _, target := range targets {
+		if target.ConversationID != conversationID {
+			labels = append(labels, target.Label())
+		}
+	}
+	if len(labels) == 0 {
+		return "把 Owner 私聊连接到此 Task；不迁移或改变 Task"
+	}
+	return fmt.Sprintf("把 Owner 私聊连接到此 Task；该 Task 当前绑定的 %d 个渠道会被解除（%s），不迁移或改变 Task", len(labels), strings.Join(labels, "、"))
 }
 
 func stringField(values map[string]any, key string) string {
@@ -2986,7 +3114,7 @@ func (s *Service) processMenuCardAction(ctx context.Context, receipt domain.Chan
 			return fmt.Errorf("menu takeover target is not eligible")
 		}
 		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt)}
-		preview := map[string]any{"operation": "takeover", "task_code": target.Code, "title": target.Title, "effect": "连接为 Task 主渠道；已有主渠道会被替换，不迁移或改变 Task"}
+		preview := map[string]any{"operation": "takeover", "task_code": target.Code, "title": target.Title, "effect": s.takeoverEffect(ctx, target.ID, conversation.ID)}
 		if err := s.createMenuPendingAction(ctx, instance, conversation, identity, "takeover", "task", target.ID, map[string]any{}, preview, precondition); err != nil {
 			return err
 		}

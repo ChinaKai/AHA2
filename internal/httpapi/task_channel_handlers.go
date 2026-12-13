@@ -5,9 +5,50 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/channel"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+// taskChannelRouteView is one bound conversation in the task channel panel.
+// Counts let the list show topics and contacts without loading every group.
+type taskChannelRouteView struct {
+	domain.ChannelTaskRoute
+	InstanceName string `json:"instance_name"`
+	ProviderKey  string `json:"provider_key"`
+	EndpointKind string `json:"endpoint_kind"`
+	DisplayName  string `json:"display_name"`
+	Status       string `json:"status"`
+	ContactCount int    `json:"contact_count"`
+	TopicCount   int    `json:"topic_count"`
+}
+
+// writeChannelRouteError maps typed binding and targeting refusals. Binding
+// conflicts need an Owner confirmation (409); a missing or stale target is a
+// bad request (400). Both carry the bound groups so a client can offer them.
+func writeChannelRouteError(writer http.ResponseWriter, fallback string, err error) bool {
+	routeErr, ok := store.IsChannelRouteError(err)
+	if !ok {
+		return false
+	}
+	status := http.StatusConflict
+	if routeErr.Code == store.ChannelRouteErrorTargetRequired || routeErr.Code == store.ChannelRouteErrorTargetInvalid {
+		status = http.StatusBadRequest
+	}
+	targets := routeErr.Targets
+	if targets == nil {
+		targets = []store.ChannelRouteTarget{}
+	}
+	body := map[string]any{"ok": false, "error": routeErr.Code, "message": routeErr.Message, "targets": targets, "operation": fallback}
+	if routeErr.OccupantTaskID != "" {
+		body["occupant_task_id"] = routeErr.OccupantTaskID
+	}
+	if routeErr.Code == store.ChannelRouteErrorSharedContext {
+		body["notice"] = store.ChannelSharedContextNotice
+	}
+	writeJSON(writer, status, body)
+	return true
+}
 
 func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Request) {
 	if s.channels == nil {
@@ -15,34 +56,81 @@ func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	session, _ := sessionFromContext(request.Context())
-	destinations, route, err := s.channels.TaskChannelRoutes(request.Context(), session.OwnerID, request.PathValue("id"))
+	taskID := request.PathValue("id")
+	destinations, routes, err := s.channels.TaskChannelRoutes(request.Context(), session.OwnerID, taskID)
 	if err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_routes_unavailable", "message": err.Error()})
 		return
 	}
+	byConversation := make(map[string]domain.ChannelDestination, len(destinations))
+	for _, destination := range destinations {
+		byConversation[destination.ConversationID] = destination
+	}
+	views := make([]taskChannelRouteView, 0, len(routes))
+	for _, route := range routes {
+		destination := byConversation[route.ConversationID]
+		view := taskChannelRouteView{
+			ChannelTaskRoute: route, InstanceName: destination.InstanceName, ProviderKey: destination.ProviderKey,
+			EndpointKind: destination.EndpointKind, DisplayName: destination.DisplayName, Status: destination.Status,
+		}
+		if destination.ConversationID == "" {
+			// The conversation left the selectable list (instance disabled or
+			// group archived) but the route is still active.
+			view.Status = "unavailable"
+		} else if destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
+			if contacts, contactErr := s.store.TaskChannelContacts(request.Context(), taskID, route.InstanceID, route.ConversationID); contactErr == nil {
+				view.ContactCount = len(contacts)
+			}
+			if topics, topicErr := s.channels.OwnerTaskChannelTopics(request.Context(), session.OwnerID, route); topicErr == nil {
+				view.TopicCount = len(topics)
+			}
+		}
+		views = append(views, view)
+	}
+	// Details (contacts, members, topics) belong to one selected group. The
+	// client names it; otherwise the first route in binding order is shown.
+	selected := strings.TrimSpace(request.URL.Query().Get("conversation_id"))
+	var selectedRoute domain.ChannelTaskRoute
+	for _, route := range routes {
+		if route.ConversationID == selected {
+			selectedRoute = route
+		}
+	}
+	if selectedRoute.ID == "" && len(routes) > 0 {
+		selectedRoute = routes[0]
+	}
 	var activeRoute any
+	if len(routes) == 1 {
+		// Older clients read a single "route"; a Task with several groups has
+		// no single route, so they see none instead of an arbitrary one.
+		activeRoute = routes[0]
+	}
 	contacts := []domain.ChannelContact{}
 	members := []domain.ChannelGroupMember{}
 	topics := []domain.TaskChannelTopic{}
-	if route.ID != "" {
-		activeRoute = route
-		contacts, err = s.channels.OwnerTaskChannelContacts(request.Context(), session.OwnerID, request.PathValue("id"))
+	if selectedRoute.ID != "" {
+		contacts, err = s.channels.OwnerTaskChannelContacts(request.Context(), session.OwnerID, taskID, selectedRoute.ConversationID)
 		if err != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_contacts_unavailable", "message": err.Error()})
 			return
 		}
-		members, err = s.channels.OwnerTaskChannelMembers(request.Context(), session.OwnerID, request.PathValue("id"))
+		members, err = s.channels.OwnerTaskChannelMembers(request.Context(), session.OwnerID, taskID, selectedRoute.ConversationID)
 		if err != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_members_unavailable", "message": err.Error()})
 			return
 		}
-		topics, err = s.channels.OwnerTaskChannelTopics(request.Context(), session.OwnerID, route)
+		topics, err = s.channels.OwnerTaskChannelTopics(request.Context(), session.OwnerID, selectedRoute)
 		if err != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_topics_unavailable", "message": err.Error()})
 			return
 		}
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "destinations": destinations, "route": activeRoute, "contacts": contacts, "members": members, "topics": topics})
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"ok": true, "destinations": destinations, "route": activeRoute, "routes": views,
+		"selected_conversation_id": selectedRoute.ConversationID,
+		"contacts":                 contacts, "members": members, "topics": topics,
+		"shared_context_notice": store.ChannelSharedContextNotice,
+	})
 }
 
 func (s *Server) bindTaskChannelRoute(writer http.ResponseWriter, request *http.Request) {
@@ -52,19 +140,44 @@ func (s *Server) bindTaskChannelRoute(writer http.ResponseWriter, request *http.
 	}
 	var payload struct {
 		ConversationID string `json:"conversation_id"`
+		// TakeoverFromTaskID is the Task the client showed as the current
+		// holder ("" for a free group). Absent keeps the legacy request.
+		TakeoverFromTaskID        *string `json:"takeover_from_task_id"`
+		ReplaceExisting           bool    `json:"replace_existing"`
+		SharedContextAcknowledged bool    `json:"shared_context_acknowledged"`
 	}
 	if err := decodeJSON(request, &payload); err != nil || strings.TrimSpace(payload.ConversationID) == "" {
 		writeError(writer, http.StatusBadRequest, "invalid_task_channel_route")
 		return
 	}
 	session, _ := sessionFromContext(request.Context())
-	route, err := s.channels.BindTaskChannelRoute(request.Context(), session.OwnerID, request.PathValue("id"), payload.ConversationID)
+	result, err := s.channels.BindTaskChannelRoute(request.Context(), session.OwnerID, request.PathValue("id"), payload.ConversationID, channel.BindTaskChannelOptions{
+		ExpectedOccupantTaskID:    payload.TakeoverFromTaskID,
+		ReplaceExclusive:          payload.ReplaceExisting,
+		SharedContextAcknowledged: payload.SharedContextAcknowledged,
+	})
 	if err != nil {
+		if writeChannelRouteError(writer, "bind", err) {
+			return
+		}
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_route_failed", "message": err.Error()})
 		return
 	}
-	s.audit(request, "task.channel.bind", "task", route.TargetTaskID, map[string]any{"route_id": route.ID, "instance_id": route.InstanceID, "conversation_id": route.ConversationID})
-	writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "route": route})
+	route := result.Route
+	if !result.Unchanged {
+		released := make([]string, 0, len(result.Released))
+		for _, item := range result.Released {
+			released = append(released, item.ID)
+		}
+		s.audit(request, "task.channel.bind", "task", route.TargetTaskID, map[string]any{
+			"route_id": route.ID, "instance_id": route.InstanceID, "conversation_id": route.ConversationID,
+			"previous_task_id": result.PreviousTaskID, "released_route_ids": released,
+		})
+	}
+	writeJSON(writer, http.StatusCreated, map[string]any{
+		"ok": true, "route": route, "previous_task_id": result.PreviousTaskID,
+		"released": result.Released, "unchanged": result.Unchanged,
+	})
 }
 
 func (s *Server) unbindTaskChannelRoute(writer http.ResponseWriter, request *http.Request) {
@@ -88,8 +201,12 @@ func (s *Server) refreshTaskChannelMembers(writer http.ResponseWriter, request *
 		return
 	}
 	session, _ := sessionFromContext(request.Context())
-	command, err := s.channels.RefreshOwnerTaskChannelMembers(request.Context(), session.OwnerID, request.PathValue("id"))
+	conversationID := strings.TrimSpace(request.URL.Query().Get("conversation_id"))
+	command, err := s.channels.RefreshOwnerTaskChannelMembers(request.Context(), session.OwnerID, request.PathValue("id"), conversationID)
 	if err != nil {
+		if writeChannelRouteError(writer, "refresh_members", err) {
+			return
+		}
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_member_refresh_failed", "message": err.Error()})
 		return
 	}
@@ -98,7 +215,7 @@ func (s *Server) refreshTaskChannelMembers(writer http.ResponseWriter, request *
 	for time.Now().Before(deadline) {
 		current, lookupErr := s.store.ChannelCommand(request.Context(), command.InstanceID, command.ID)
 		if lookupErr == nil && current.State == "completed" {
-			members, membersErr := s.channels.OwnerTaskChannelMembers(request.Context(), session.OwnerID, request.PathValue("id"))
+			members, membersErr := s.channels.OwnerTaskChannelMembers(request.Context(), session.OwnerID, request.PathValue("id"), conversationID)
 			if membersErr != nil {
 				writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_members_unavailable", "message": membersErr.Error()})
 				return
@@ -132,7 +249,10 @@ func (s *Server) updateTaskChannelContacts(writer http.ResponseWriter, request *
 		return
 	}
 	var payload struct {
-		Contacts []struct {
+		// ConversationID names the group whose contacts are replaced. It is
+		// required when the Task is bound to several groups.
+		ConversationID string `json:"conversation_id"`
+		Contacts       []struct {
 			IdentityLinkID    string `json:"identity_link_id"`
 			CollaborationRole string `json:"collaboration_role"`
 		} `json:"contacts"`
@@ -149,11 +269,14 @@ func (s *Server) updateTaskChannelContacts(writer http.ResponseWriter, request *
 		})
 	}
 	session, _ := sessionFromContext(request.Context())
-	updated, err := s.channels.SetOwnerTaskChannelContacts(request.Context(), session.OwnerID, request.PathValue("id"), contacts)
+	updated, err := s.channels.SetOwnerTaskChannelContacts(request.Context(), session.OwnerID, request.PathValue("id"), strings.TrimSpace(payload.ConversationID), contacts)
 	if err != nil {
+		if writeChannelRouteError(writer, "update_contacts", err) {
+			return
+		}
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "task_channel_contacts_update_failed", "message": err.Error()})
 		return
 	}
-	s.audit(request, "task.channel.contacts.update", "task", request.PathValue("id"), map[string]any{"contacts": len(updated)})
+	s.audit(request, "task.channel.contacts.update", "task", request.PathValue("id"), map[string]any{"contacts": len(updated), "conversation_id": strings.TrimSpace(payload.ConversationID)})
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "contacts": updated})
 }

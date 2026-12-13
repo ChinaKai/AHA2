@@ -1110,20 +1110,49 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 
 // Start a group Turn from one receipt. A pinned re-review also gets its own
 // Turn so a verdict always has a single captured baseline.
+//
+// A Task can be bound to several groups, so one Turn takes group input from
+// one conversation and topic only: the first group item fixes it. Messages
+// from another group or topic wait for their own Turn instead of sharing a
+// reply context with this one. Web and private-chat input batch as before.
 func selectInboxBatch(items []domain.AgentInboxItem) []domain.AgentInboxItem {
 	if items[0].SourceKind == "channel_group_message" || items[0].Payload["pet_review_head"] != nil {
 		return items[:1]
 	}
-	selected := items[:0]
+	source := ""
+	selected := make([]domain.AgentInboxItem, 0, len(items))
 	for _, item := range items {
 		if item.Payload["pet_review_head"] != nil {
 			break
 		}
-		if item.SourceKind != "channel_group_message" {
-			selected = append(selected, item)
+		if item.SourceKind == "channel_group_message" {
+			continue
 		}
+		if itemSource := inboxBatchSource(item); itemSource != "" {
+			if source == "" {
+				source = itemSource
+			} else if itemSource != source {
+				continue
+			}
+		}
+		selected = append(selected, item)
 	}
 	return selected
+}
+
+// inboxBatchSource is the group conversation plus topic for group input and
+// "" otherwise.
+func inboxBatchSource(item domain.AgentInboxItem) string {
+	channelContext, _ := item.Payload["channel_context"].(map[string]any)
+	if len(channelContext) == 0 {
+		return ""
+	}
+	if endpoint, _ := channelContext["endpoint"].(string); endpoint != domain.ChannelEndpointGroupDigitalHuman {
+		return ""
+	}
+	conversationID, _ := channelContext["conversation_id"].(string)
+	threadID, _ := channelContext["thread_id"].(string)
+	return "channel\x00" + conversationID + "\x00" + threadID
 }
 
 func (s *Service) ScheduleChannelGroupInbox(ctx context.Context, taskID string) error {

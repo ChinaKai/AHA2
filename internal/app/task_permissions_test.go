@@ -179,7 +179,7 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 	); err != nil || conversationStatus.State != "processed" {
 		t.Fatalf("continuation changed receipt state=%#v err=%v", conversationStatus, err)
 	}
-	binding, err := fixture.database.ChannelDocumentRoute(fixture.ctx, task.ID)
+	binding, err := fixture.database.ChannelDocumentRoute(fixture.ctx, task.ID, turn)
 	if err != nil {
 		t.Fatal(err)
 	}

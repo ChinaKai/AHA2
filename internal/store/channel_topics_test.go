@@ -419,6 +419,14 @@ func TestFeishuLiveInboxAnchorsOwnerTurn(t *testing.T) {
 	if err != nil || snapshot.Count != 3 || snapshot.Items[2].Preview != afterEnd.Content || snapshot.Items[2].DeferReason != "channel_topic_ended" {
 		t.Fatalf("snapshot after end=%+v, err=%v", snapshot, err)
 	}
+	// Re-activating an active route is idempotent; a real rebind is unbind
+	// followed by bind, which yields a new route.
+	if same, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, firstConversation.ID, task.ID, now); err != nil || same.ID != firstRoute.ID {
+		t.Fatalf("repeat activation=%+v, err=%v", same, err)
+	}
+	if err := database.ExitOwnerChannelTaskRoute(ctx, firstRoute.ID, task.ID, now); err != nil {
+		t.Fatal(err)
+	}
 	rebound, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, firstConversation.ID, task.ID, now)
 	if err != nil || rebound.ID == firstRoute.ID {
 		t.Fatalf("rebind=%+v, err=%v", rebound, err)

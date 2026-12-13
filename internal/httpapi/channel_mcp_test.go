@@ -159,10 +159,21 @@ func TestChannelDocumentMCPDispatch(t *testing.T) {
 	delete(args, "channel_instance_id")
 	check(token, true, "channel_doc_unsupported_provider")
 
-	// Rebinding cannot send the new instance's credentials to a Turn with
-	// provenance from the old conversation, even when both are the same owner.
+	// A second group on another instance joins the Task. The Turn that came
+	// from the first group keeps that group's instance and still cannot pick
+	// the other one.
 	rebound, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, other.InstanceID, other.ID, task.ID, time.Now())
 	if err != nil {
+		t.Fatal(err)
+	}
+	check(token, true, "channel_doc_unsupported_provider")
+	args["channel_instance_id"] = other.InstanceID
+	check(token, true, "channel_doc_instance_forbidden")
+	delete(args, "channel_instance_id")
+	// Unbinding the source group cannot hand the remaining group's
+	// credentials to a Turn with provenance from the old conversation, even
+	// when both are the same owner.
+	if err := h.database.ExitOwnerChannelTaskRoute(h.ctx, route.ID, task.ID, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	check(token, false, app.ErrAgentCallForbidden.Error())
@@ -219,9 +230,15 @@ func TestPetChannelDocumentMCPDispatch(t *testing.T) {
 	delete(args, "channel_instance_id")
 	// An inconsistent active route cannot turn into the pet's unbound
 	// fallback, even if a second ready instance belongs to the same owner.
-	if _, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, other.InstanceID, route.ConversationID, pet.ID, time.Now()); err != nil {
+	// No service path can create such a route, so the fixture writes it.
+	raw, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := raw.ExecContext(h.ctx, `UPDATE channel_task_routes SET instance_id=? WHERE id=?`, other.InstanceID, route.ID); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
 	status, names, _ = coreMCPToolsList(t, url, token)
 	if status != http.StatusOK || slices.Contains(names, app.ChannelDocumentToolName) ||
 		slices.Contains(names, app.ChannelDocumentWriteToolName) {

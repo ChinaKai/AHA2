@@ -467,6 +467,21 @@ func (s *Service) PublishAgentChannelOutreach(ctx context.Context, taskID, turnI
 	})
 }
 
+// PublishChannelRoutesChanged tells open Task pages that a Task's channel
+// bindings changed (bind, unbind, takeover or handoff), so a page showing the
+// old list reloads it instead of acting on a stale group.
+func (s *Service) PublishChannelRoutesChanged(ctx context.Context, taskIDs ...string) {
+	seen := map[string]bool{}
+	for _, taskID := range taskIDs {
+		taskID = strings.TrimSpace(taskID)
+		if taskID == "" || seen[taskID] {
+			continue
+		}
+		seen[taskID] = true
+		s.emit(ctx, taskID, "task", taskID, "channel_routes_changed", nil)
+	}
+}
+
 func (s *Service) PublishAgentChannelReply(ctx context.Context, taskID, turnID, conversationItemID string) {
 	s.emit(ctx, taskID, "conversation", conversationItemID, "agent_channel_reply", map[string]any{
 		"turn_id": turnID, "conversation_item_id": conversationItemID,

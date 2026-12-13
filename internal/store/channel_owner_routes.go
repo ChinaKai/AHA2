@@ -149,68 +149,55 @@ func scanChannelTaskRoute(scanner interface{ Scan(...any) error }) (domain.Chann
 	return item, err
 }
 
+// ActiveChannelTaskRouteForTask returns the Task's only active route. A Task
+// bound to several conversations has no single route: callers must name a
+// conversation, so this reports a ChannelRouteError instead of picking one.
 func (s *Store) ActiveChannelTaskRouteForTask(ctx context.Context, taskID string) (domain.ChannelTaskRoute, error) {
-	return scanChannelTaskRoute(s.db.QueryRowContext(ctx, `
-		SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason
-		FROM channel_task_routes WHERE target_task_id=? AND state='active'`, taskID))
+	route, _, err := s.ResolveTaskChannelRoute(ctx, taskID, "", false)
+	return route, err
 }
 
-// TransferOwnerChannelTaskRoute moves the source Task's active primary channel
-// to a new Task and copies its participant configuration in one transaction.
-// A conversation has only one active Task, so this is deliberately a handoff,
-// not a second subscription.
-func (s *Store) TransferOwnerChannelTaskRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, at time.Time) (domain.ChannelTaskRoute, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return domain.ChannelTaskRoute{}, false, err
-	}
-	defer tx.Rollback()
-	route, err := scanChannelTaskRoute(tx.QueryRowContext(ctx, `
-		SELECT route.id,route.instance_id,route.conversation_id,route.target_task_id,route.state,
-		       route.revision,route.pending_action_id,route.activated_at,route.exited_at,route.exit_reason
-		FROM channel_task_routes route
-		JOIN channel_instances instance ON instance.id=route.instance_id
-		WHERE route.target_task_id=? AND route.state='active' AND instance.owner_id=?`,
-		sourceTaskID, ownerID))
-	if errors.Is(err, sql.ErrNoRows) {
+// TransferOwnerChannelTaskRoute moves one conversation from the source Task to
+// a new Task and copies that conversation's contacts in one transaction. The
+// source keeps its other conversations. A conversation has only one active
+// Task, so this is a handoff, not a second subscription.
+func (s *Store) TransferOwnerChannelTaskRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID, conversationID string, at time.Time) (domain.ChannelTaskRoute, bool, error) {
+	source := sourceTaskID
+	result, err := s.BindOwnerChannelTaskRoute(ctx, ChannelRouteBindInput{
+		OwnerID: ownerID, TaskID: targetTaskID, ConversationID: conversationID,
+		ExpectedOccupantTaskID: &source, SharedContextAcknowledged: true, CopyContacts: true,
+	}, at)
+	if routeErr, ok := IsChannelRouteError(err); ok && routeErr.Code == ChannelRouteErrorOccupantChanged {
 		return domain.ChannelTaskRoute{}, false, nil
 	}
 	if err != nil {
 		return domain.ChannelTaskRoute{}, false, err
 	}
-	if _, err := activateChannelTaskRouteTx(ctx, tx, route.InstanceID, route.ConversationID, targetTaskID, "", at); err != nil {
-		return domain.ChannelTaskRoute{}, false, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO channel_task_contacts(
-			task_id,conversation_id,identity_link_id,collaboration_role,created_at,updated_at
-		)
-		SELECT ?,conversation_id,identity_link_id,collaboration_role,?,?
-		FROM channel_task_contacts
-		WHERE task_id=? AND conversation_id=?`,
-		targetTaskID, timeString(at), timeString(at), sourceTaskID, route.ConversationID); err != nil {
-		return domain.ChannelTaskRoute{}, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return domain.ChannelTaskRoute{}, false, err
-	}
-	transferred, err := s.ActiveChannelTaskRouteForTask(ctx, targetTaskID)
-	return transferred, true, err
+	// Unchanged means the target already held the group: nothing moved from
+	// the source, so the caller must not report a handoff.
+	return result.Route, !result.Unchanged, nil
 }
 
+// ActivateOwnerChannelTaskRoute connects a conversation to a Task without the
+// Owner confirmations (continuations and internal callers). It keeps the
+// Task's other group routes and refuses to mix a private chat with groups.
 func (s *Store) ActivateOwnerChannelTaskRoute(ctx context.Context, instanceID, conversationID, taskID string, at time.Time) (domain.ChannelTaskRoute, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ChannelTaskRoute{}, err
 	}
 	defer tx.Rollback()
-	if _, err := activateChannelTaskRouteTx(ctx, tx, instanceID, conversationID, taskID, "", at); err != nil {
+	activation, err := activateChannelTaskRouteTx(ctx, tx, instanceID, conversationID, taskID, channelRouteActivation{}, at)
+	if err != nil {
 		return domain.ChannelTaskRoute{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	route, err := scanChannelTaskRoute(tx.QueryRowContext(ctx, `
+		SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason
+		FROM channel_task_routes WHERE id=?`, activation.routeID))
+	if err != nil {
 		return domain.ChannelTaskRoute{}, err
 	}
-	return s.ActiveChannelTaskRouteForTask(ctx, taskID)
+	return route, tx.Commit()
 }
 
 func (s *Store) ExitOwnerChannelTaskRoute(ctx context.Context, routeID, taskID string, at time.Time) error {
@@ -265,10 +252,11 @@ func (s *Store) ContinueChannelGroupTaskRoute(ctx context.Context, previous doma
 	if status != domain.TaskCompleted && status != domain.TaskCancelled {
 		return ErrChannelRevision
 	}
-	routeID, err := activateChannelTaskRouteTx(ctx, tx, current.InstanceID, current.ConversationID, taskID, "", at)
+	activation, err := activateChannelTaskRouteTx(ctx, tx, current.InstanceID, current.ConversationID, taskID, channelRouteActivation{}, at)
 	if err != nil {
 		return err
 	}
+	routeID := activation.routeID
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channel_group_receipts SET route_id=?,target_task_id=?
 		WHERE route_id=? AND target_task_id=? AND receipt_id IN (

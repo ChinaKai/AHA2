@@ -1,0 +1,325 @@
+package httpapi
+
+import (
+	"context"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/agentapi"
+	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/auth"
+	"github.com/ChinaKai/AHA2/internal/channel"
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
+)
+
+type multiGroupRouteError struct {
+	Error          string                     `json:"error"`
+	Message        string                     `json:"message"`
+	Notice         string                     `json:"notice"`
+	OccupantTaskID string                     `json:"occupant_task_id"`
+	Targets        []store.ChannelRouteTarget `json:"targets"`
+}
+
+// TestTaskChannelMultiGroupAPI drives the Owner panel and Agent endpoints for
+// one Task bound to two groups that share a name: adding the second group,
+// listing and selecting, a single-group takeover, explicit targets for
+// proactive sends, and unbinding one group.
+func TestTaskChannelMultiGroupAPI(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	executor := &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 1), release: make(chan struct{}), done: make(chan struct{})}
+	appService := app.NewService(database, nil, executor)
+	channelService := channel.New(channel.Config{Store: database, App: appService, DataDir: dataDir})
+	capabilities := agentapi.NewCapabilities()
+	server := httptest.NewServer(New(Config{
+		Store: database, Auth: auth.NewService(database, "setup-test", time.Hour),
+		App: appService, Channels: channelService, AgentCapabilities: capabilities,
+	}).Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, server.URL)
+	owner, err := database.OwnerByUsername(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	env := domain.EnvGroup{ID: "multi-env", Name: "Multi", ProviderID: "stub", Backend: "stub", Revision: 1, Environment: map[string]string{}, SecretRefs: map[string]string{}, CreatedAt: now, UpdatedAt: now}
+	model := domain.Model{ID: "multi-model", DisplayName: "Multi", ProviderID: "stub", Backend: "stub", WireModel: "stub", DefaultEnvGroupID: env.ID, CreatedAt: now, UpdatedAt: now}
+	if err := database.UpsertEnvGroup(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	project := domain.Project{ID: "multi-project", Name: "Firmware", DefaultWorkspaceID: "multi-workspace", KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
+	workspace := domain.Workspace{ID: project.DefaultWorkspaceID, ProjectID: project.ID, Name: "Firmware", Locality: "local", Transport: "native", RootPath: dataDir, Health: "ready", AgentAPIMode: "global", AgentAPIStatus: "unknown", CreatedAt: now, UpdatedAt: now}
+	if err := database.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.CreateWorkspace(ctx, workspace); err != nil {
+		t.Fatal(err)
+	}
+	newTask := func(title string) domain.Task {
+		task, err := appService.CreateTask(ctx, app.CreateTaskInput{
+			ProjectID: project.ID, WorkspaceID: workspace.ID, Title: title, Request: title,
+			Isolation: "inplace", Backend: model.Backend, ModelSource: model.Source, ModelID: model.ID, WireModel: model.WireModel,
+			Filesystem: "workspace-write", Approval: "never", CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "inherit",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	task, other := newTask("联调"), newTask("另一个任务")
+	plugin := domain.ChannelPlugin{
+		ID: "multi-plugin", ProviderKey: "feishu", DisplayName: "飞书", ManifestVersion: 1, PackageVersion: "1",
+		ProtocolMin: 1, ProtocolMax: 1, InstallState: "installed", Enabled: true, Revision: 1, DiscoveredAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertChannelPlugin(ctx, plugin); err != nil {
+		t.Fatal(err)
+	}
+	hostProject := domain.Project{ID: "multi-host-project", Name: "Channel", ProjectType: "channel", DefaultWorkspaceID: "multi-host-workspace", KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
+	hostWorkspace := domain.Workspace{ID: hostProject.DefaultWorkspaceID, ProjectID: hostProject.ID, Name: "Channel", Locality: "local", Transport: "native", RootPath: dataDir, Health: "ready", AgentAPIMode: "global", AgentAPIStatus: "unknown", CreatedAt: now, UpdatedAt: now}
+	instance := domain.ChannelInstance{
+		ID: "multi-instance", PluginID: plugin.ID, OwnerID: owner.ID, RuntimeDeviceID: "local",
+		Name: "团队飞书", Status: "ready", Revision: 1, HostProjectID: hostProject.ID, HostWorkspaceID: hostWorkspace.ID,
+		Config: map[string]any{"operation_scope_mode": "all"}, CreatedAt: now, UpdatedAt: now,
+	}
+	endpoint := domain.ChannelEndpoint{ID: "multi-endpoint", InstanceID: instance.ID, Kind: domain.ChannelEndpointGroupDigitalHuman, Enabled: true, Config: map[string]any{}, CreatedAt: now, UpdatedAt: now}
+	if err := database.CreateChannelInstanceWithHost(ctx, hostProject, hostWorkspace, instance, []domain.ChannelEndpoint{endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	groups := []domain.ChannelConversation{}
+	for _, suffix := range []string{"a", "b"} {
+		conversation := domain.ChannelConversation{
+			ID: "multi-conversation-" + suffix, InstanceID: instance.ID, EndpointID: endpoint.ID, ScopeKeyVersion: 2, ScopeKey: "scope-" + suffix,
+			ExternalChatID: "provider-chat-" + suffix, DisplayName: "研发群", Status: "active", CreatedAt: now, UpdatedAt: now,
+		}
+		if err := database.CreateChannelConversation(ctx, conversation, domain.ChannelSession{ID: "multi-session-" + suffix, ConversationID: conversation.ID, Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		member, err := database.UpsertChannelParticipant(ctx, domain.ChannelIdentityLink{
+			ID: "multi-member-" + suffix, InstanceID: instance.ID, ExternalUserID: "provider-user-" + suffix,
+			Role: "participant", DisplayName: "成员" + suffix, Status: "active", LinkedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := database.UpsertChannelConversationMember(ctx, conversation.ID, member.ID, false, now); err != nil {
+			t.Fatal(err)
+		}
+		groups = append(groups, conversation)
+	}
+	groupA, groupB := groups[0], groups[1]
+	routesURL := func(taskID string) string { return server.URL + "/api/v1/tasks/" + taskID + "/channel-routes" }
+	type routeView struct {
+		domain.ChannelTaskRoute
+		InstanceName string `json:"instance_name"`
+		DisplayName  string `json:"display_name"`
+		Status       string `json:"status"`
+	}
+	type routeList struct {
+		Route                  *domain.ChannelTaskRoute `json:"route"`
+		Routes                 []routeView              `json:"routes"`
+		SelectedConversationID string                   `json:"selected_conversation_id"`
+		Contacts               []domain.ChannelContact  `json:"contacts"`
+		Notice                 string                   `json:"shared_context_notice"`
+	}
+	type bindResult struct {
+		Route          domain.ChannelTaskRoute `json:"route"`
+		PreviousTaskID string                  `json:"previous_task_id"`
+		Unchanged      bool                    `json:"unchanged"`
+	}
+	bind := func(taskID string, body map[string]any, wantStatus int, out any) {
+		t.Helper()
+		response := requestJSON(t, client, http.MethodPost, routesURL(taskID), body, csrf)
+		if response.StatusCode != wantStatus {
+			t.Fatalf("bind %v status=%d body=%s", body, response.StatusCode, readBody(t, response))
+		}
+		decodeResponse(t, response, out)
+	}
+	list := func(taskID, selected string) routeList {
+		t.Helper()
+		url := routesURL(taskID)
+		if selected != "" {
+			url += "?conversation_id=" + selected
+		}
+		var listed routeList
+		response := requestJSON(t, client, http.MethodGet, url, nil, "")
+		decodeResponse(t, response, &listed)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("list status=%d", response.StatusCode)
+		}
+		return listed
+	}
+	// Drain the member sync command each bind queues so commands stay tidy.
+	drain := func() {
+		_, _ = channelService.ClaimCommands(ctx, channel.RuntimeClaims{InstanceID: instance.ID, Scopes: map[string]bool{"channel.command.claim": true}}, 10)
+	}
+
+	var first bindResult
+	bind(task.ID, map[string]any{"conversation_id": groupA.ID, "takeover_from_task_id": ""}, http.StatusCreated, &first)
+	drain()
+	var refusal multiGroupRouteError
+	bind(task.ID, map[string]any{"conversation_id": groupB.ID, "takeover_from_task_id": ""}, http.StatusConflict, &refusal)
+	if refusal.Error != store.ChannelRouteErrorSharedContext || refusal.Notice != store.ChannelSharedContextNotice ||
+		len(refusal.Targets) != 1 || refusal.Targets[0].ConversationID != groupA.ID {
+		t.Fatalf("second group refusal=%#v", refusal)
+	}
+	var second bindResult
+	bind(task.ID, map[string]any{"conversation_id": groupB.ID, "takeover_from_task_id": "", "shared_context_acknowledged": true}, http.StatusCreated, &second)
+	drain()
+	var repeat bindResult
+	bind(task.ID, map[string]any{"conversation_id": groupA.ID}, http.StatusCreated, &repeat)
+	if !repeat.Unchanged || repeat.Route.ID != first.Route.ID {
+		t.Fatalf("repeat bind=%#v", repeat)
+	}
+	listed := list(task.ID, "")
+	if listed.Route != nil || len(listed.Routes) != 2 || listed.Routes[0].ConversationID != groupA.ID || listed.Routes[1].ConversationID != groupB.ID ||
+		listed.Routes[0].InstanceName != "团队飞书" || listed.Routes[1].DisplayName != "研发群" || listed.SelectedConversationID != groupA.ID ||
+		listed.Notice != store.ChannelSharedContextNotice {
+		t.Fatalf("multi-group list=%#v", listed)
+	}
+	if selected := list(task.ID, groupB.ID); selected.SelectedConversationID != groupB.ID {
+		t.Fatalf("selected list=%#v", selected)
+	}
+	// Contacts are kept per group.
+	response := requestJSON(t, client, http.MethodPut, server.URL+"/api/v1/tasks/"+task.ID+"/channel-contacts", map[string]any{
+		"conversation_id": groupB.ID, "contacts": []map[string]any{{"identity_link_id": "multi-member-b"}},
+	}, csrf)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("save group B contacts status=%d body=%s", response.StatusCode, readBody(t, response))
+	}
+	response.Body.Close()
+	if a, b := list(task.ID, groupA.ID), list(task.ID, groupB.ID); len(a.Contacts) != 0 || len(b.Contacts) != 1 || b.Contacts[0].IdentityLinkID != "multi-member-b" {
+		t.Fatalf("contacts A=%#v B=%#v", a.Contacts, b.Contacts)
+	}
+
+	// Proactive Agent sends name their group.
+	turn, err := appService.SubmitMessage(ctx, task.ID, "需要时联系群里的同事")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-executor.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("agent turn did not start")
+	}
+	defer close(executor.release)
+	token, err := capabilities.Issue(task.ID, "main", turn.ID, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentRefusal := func(response *http.Response, wantStatus int, wantCode string) multiGroupRouteError {
+		t.Helper()
+		var refused multiGroupRouteError
+		decodeResponse(t, response, &refused)
+		if response.StatusCode != wantStatus || refused.Error != wantCode {
+			t.Fatalf("status=%d refusal=%#v want %d %s", response.StatusCode, refused, wantStatus, wantCode)
+		}
+		return refused
+	}
+	missing := agentRefusal(agentRequest(t, server.URL+"/api/v1/agent/channel/messages", http.MethodPost, token, map[string]any{
+		"request_id": "multi-missing", "purpose": "blocker", "message": "不应发送",
+	}), http.StatusBadRequest, store.ChannelRouteErrorTargetRequired)
+	if len(missing.Targets) != 2 {
+		t.Fatalf("missing target refusal lists %d groups", len(missing.Targets))
+	}
+	agentRefusal(agentRequest(t, server.URL+"/api/v1/agent/channel/contacts", http.MethodGet, token, nil), http.StatusBadRequest, store.ChannelRouteErrorTargetRequired)
+	response = agentRequest(t, server.URL+"/api/v1/agent/channel/contacts?conversation_id="+groupB.ID, http.MethodGet, token, nil)
+	if body := readBody(t, response); response.StatusCode != http.StatusOK || !strings.Contains(body, "multi-member-b") || strings.Contains(body, "provider-user-b") {
+		t.Fatalf("group B contacts status=%d body=%s", response.StatusCode, body)
+	}
+	response = agentRequest(t, server.URL+"/api/v1/agent/channel/messages", http.MethodPost, token, map[string]any{
+		"request_id": "multi-wrong-mention", "purpose": "blocker", "message": "不应发送", "conversation_id": groupA.ID,
+		"mention_identity_link_ids": []string{"multi-member-b"},
+	})
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("cross-group mention status=%d body=%s", response.StatusCode, readBody(t, response))
+	}
+	response.Body.Close()
+	var sent struct {
+		Delivery domain.ChannelDelivery `json:"delivery"`
+	}
+	response = agentRequest(t, server.URL+"/api/v1/agent/channel/messages", http.MethodPost, token, map[string]any{
+		"request_id": "multi-explicit", "purpose": "blocker", "message": "请 B 群同事看一下", "conversation_id": groupB.ID,
+		"mention_identity_link_ids": []string{"multi-member-b"},
+	})
+	decodeResponse(t, response, &sent)
+	if response.StatusCode != http.StatusCreated || sent.Delivery.ConversationID != groupB.ID {
+		t.Fatalf("explicit send status=%d delivery=%#v", response.StatusCode, sent.Delivery)
+	}
+
+	// Another Task takes over group B only, after naming the holder it saw.
+	bind(other.ID, map[string]any{"conversation_id": groupB.ID, "takeover_from_task_id": ""}, http.StatusConflict, &refusal)
+	if refusal.Error != store.ChannelRouteErrorOccupantChanged || refusal.OccupantTaskID != task.ID {
+		t.Fatalf("stale takeover refusal=%#v", refusal)
+	}
+	var moved bindResult
+	bind(other.ID, map[string]any{"conversation_id": groupB.ID, "takeover_from_task_id": task.ID}, http.StatusCreated, &moved)
+	drain()
+	if moved.PreviousTaskID != task.ID || moved.Route.TargetTaskID != other.ID {
+		t.Fatalf("takeover=%#v", moved)
+	}
+	afterTakeover := list(task.ID, "")
+	if afterTakeover.Route == nil || afterTakeover.Route.ConversationID != groupA.ID || len(afterTakeover.Routes) != 1 {
+		t.Fatalf("source after takeover=%#v", afterTakeover)
+	}
+	// The single remaining group is the legacy fallback again, and a retry of
+	// the earlier send keeps its first group instead of moving to group A.
+	response = agentRequest(t, server.URL+"/api/v1/agent/channel/messages", http.MethodPost, token, map[string]any{
+		"request_id": "multi-legacy", "purpose": "blocker", "message": "单群不需要指定",
+	})
+	decodeResponse(t, response, &sent)
+	if response.StatusCode != http.StatusCreated || sent.Delivery.ConversationID != groupA.ID {
+		t.Fatalf("single-group send status=%d delivery=%#v", response.StatusCode, sent.Delivery)
+	}
+	agentRefusal(agentRequest(t, server.URL+"/api/v1/agent/channel/messages", http.MethodPost, token, map[string]any{
+		"request_id": "multi-after-takeover", "purpose": "blocker", "message": "B 群已被接管", "conversation_id": groupB.ID,
+	}), http.StatusBadRequest, store.ChannelRouteErrorTargetInvalid)
+
+	// Unbinding group A leaves the other Task's group B untouched.
+	response = requestJSON(t, client, http.MethodDelete, routesURL(task.ID)+"/"+first.Route.ID, nil, csrf)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("unbind status=%d", response.StatusCode)
+	}
+	response.Body.Close()
+	if left := list(task.ID, ""); len(left.Routes) != 0 {
+		t.Fatalf("routes after unbind=%#v", left.Routes)
+	}
+	if kept := list(other.ID, ""); len(kept.Routes) != 1 || kept.Routes[0].ConversationID != groupB.ID {
+		t.Fatalf("other Task routes=%#v", kept.Routes)
+	}
+	// Open Task pages learn about each change: two binds, the takeover and the
+	// unbind for this Task, the takeover for the other; the repeat bind and
+	// refused attempts changed nothing and say nothing.
+	routeEvents := func(taskID string) int {
+		t.Helper()
+		events, err := database.EventsAfter(ctx, "task", taskID, 0, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, event := range events {
+			if event.Type == "channel_routes_changed" {
+				count++
+			}
+		}
+		return count
+	}
+	if got, gotOther := routeEvents(task.ID), routeEvents(other.ID); got != 4 || gotOther != 1 {
+		t.Fatalf("channel_routes_changed events task=%d other=%d", got, gotOther)
+	}
+}

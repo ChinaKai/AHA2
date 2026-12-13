@@ -317,6 +317,10 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		SourceTaskID        string           `json:"source_task_id"`
 		CloneHardware       bool             `json:"clone_hardware"`
 		CloneChannel        bool             `json:"clone_channel"`
+		// CloneChannelConversationIDs selects which of the source Task's
+		// conversations move to the new Task. A source with several routes
+		// needs an explicit selection.
+		CloneChannelConversationIDs []string `json:"clone_channel_conversation_ids"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
@@ -422,7 +426,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 			cloneWarnings = append(cloneWarnings, "渠道配置复制失败：渠道服务不可用")
 		} else {
 			session, _ := sessionFromContext(request.Context())
-			if _, _, err := s.channels.HandoffTaskChannelRoute(request.Context(), session.OwnerID, sourceTaskID, item.ID); err != nil {
+			if _, err := s.channels.HandoffTaskChannelRoute(request.Context(), session.OwnerID, sourceTaskID, item.ID, payload.CloneChannelConversationIDs); err != nil {
 				cloneWarnings = append(cloneWarnings, "渠道配置复制失败："+err.Error())
 			}
 		}

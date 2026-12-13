@@ -217,7 +217,10 @@ func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.Chan
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := activateChannelTaskRouteTx(ctx, tx, action.InstanceID, action.ConversationID, action.TargetID, action.ID, at); err != nil {
+	// The card preview listed the routes the private chat replaces, so the
+	// Owner's confirmation covers releasing them.
+	if _, err := activateChannelTaskRouteTx(ctx, tx, action.InstanceID, action.ConversationID, action.TargetID,
+		channelRouteActivation{pendingActionID: action.ID, replaceExclusive: true}, at); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_pending_actions SET status='succeeded',updated_at=? WHERE id=? AND status='executing'`, timeString(at), action.ID); err != nil {
@@ -230,51 +233,101 @@ func (s *Store) ActivateChannelTaskRoute(ctx context.Context, action domain.Chan
 	return tx.Commit()
 }
 
-func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, conversationID, taskID, pendingActionID string, at time.Time) (string, error) {
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE channel_sessions
-		SET mode=CASE
-			WHEN conversation_id IN (
-				SELECT c.id FROM channel_conversations c JOIN channel_endpoints e ON e.id=c.endpoint_id
-				WHERE e.kind='group_digital_human'
-			) THEN 'group_qa'
-			ELSE 'assistant'
-		END
-		WHERE status='active' AND conversation_id IN (
-			SELECT conversation_id FROM channel_task_routes
-			WHERE state='active' AND (conversation_id=? OR target_task_id=?)
-		)`, conversationID, taskID); err != nil {
-		return "", err
+// activateChannelTaskRouteTx routes one conversation to a Task. It supersedes
+// the conversation's previous route (a takeover moves only this conversation)
+// and keeps the Task's other routes, except those that cannot coexist with the
+// new one: an Owner private chat is exclusive of every other route.
+func activateChannelTaskRouteTx(ctx context.Context, tx *sql.Tx, instanceID, conversationID, taskID string, opts channelRouteActivation, at time.Time) (channelRouteActivationResult, error) {
+	var existing string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM channel_task_routes WHERE conversation_id=? AND target_task_id=? AND instance_id=? AND state='active'`,
+		conversationID, taskID, instanceID).Scan(&existing)
+	if err == nil {
+		return channelRouteActivationResult{routeID: existing, unchanged: true}, nil
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return channelRouteActivationResult{}, err
+	}
+	kind, err := channelConversationEndpointKindTx(ctx, tx, instanceID, conversationID)
+	if err != nil {
+		return channelRouteActivationResult{}, err
+	}
+	others, err := activeChannelRoutesForTask(ctx, tx, taskID)
+	if err != nil {
+		return channelRouteActivationResult{}, err
+	}
+	var conflicts, groups []channelRouteWithTarget
+	for _, other := range others {
+		if other.route.ConversationID == conversationID {
+			continue
+		}
+		if kind == domain.ChannelEndpointAssistantDM || other.target.EndpointKind == domain.ChannelEndpointAssistantDM {
+			conflicts = append(conflicts, other)
+		} else if other.target.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
+			groups = append(groups, other)
+		}
+	}
+	if len(conflicts) > 0 && !opts.replaceExclusive {
+		message := "Owner 私聊不能与群聊同时绑定到一个 Task；继续会解除以下绑定"
+		if kind == domain.ChannelEndpointAssistantDM {
+			message = "切换到 Owner 私聊会解除此 Task 当前绑定的全部渠道"
+		}
+		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorPrivateExclusive, Message: message, Targets: targetsOf(conflicts)}
+	}
+	if kind == domain.ChannelEndpointGroupDigitalHuman && len(groups) > 0 && opts.requireSharedContextAck && !opts.sharedContextAck {
+		return channelRouteActivationResult{}, &ChannelRouteError{Code: ChannelRouteErrorSharedContext, Message: ChannelSharedContextNotice, Targets: targetsOf(groups)}
+	}
+	// The conversation's previous Task loses only this conversation.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channel_subscriptions SET state='closed',updated_at=?
 		WHERE kind='task_route' AND state='active' AND route_id IN (
-			SELECT id FROM channel_task_routes
-			WHERE state='active' AND (conversation_id=? OR target_task_id=?)
-		)`, timeString(at), conversationID, taskID); err != nil {
-		return "", err
+			SELECT id FROM channel_task_routes WHERE state='active' AND conversation_id=?
+		)`, timeString(at), conversationID); err != nil {
+		return channelRouteActivationResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channel_task_routes
 		SET state='superseded',revision=revision+1,exited_at=?,exit_reason='superseded by primary channel change'
-		WHERE state='active' AND (conversation_id=? OR target_task_id=?)`, timeString(at), conversationID, taskID); err != nil {
-		return "", err
+		WHERE state='active' AND conversation_id=?`, timeString(at), conversationID); err != nil {
+		return channelRouteActivationResult{}, err
+	}
+	result := channelRouteActivationResult{}
+	for _, conflict := range conflicts {
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_subscriptions SET state='closed',updated_at=? WHERE route_id=? AND kind='task_route' AND state='active'`,
+			timeString(at), conflict.route.ID); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		updated, err := tx.ExecContext(ctx, `
+			UPDATE channel_task_routes
+			SET state='superseded',revision=revision+1,exited_at=?,exit_reason='superseded by private chat exclusivity'
+			WHERE id=? AND state='active'`, timeString(at), conflict.route.ID)
+		if err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		if affected, _ := updated.RowsAffected(); affected != 1 {
+			return channelRouteActivationResult{}, ErrChannelRevision
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_sessions SET mode=? WHERE conversation_id=? AND status='active'`,
+			channelSessionDefaultMode(conflict.target.EndpointKind), conflict.route.ConversationID); err != nil {
+			return channelRouteActivationResult{}, err
+		}
+		result.released = append(result.released, conflict.route)
 	}
 	routeID := domain.NewID("channel_route")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_task_routes(id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason) VALUES(?,?,?,?, 'active',1,?,?, '','')`,
-		routeID, instanceID, conversationID, taskID, nullableString(pendingActionID), timeString(at)); err != nil {
-		return "", err
+		routeID, instanceID, conversationID, taskID, nullableString(opts.pendingActionID), timeString(at)); err != nil {
+		return channelRouteActivationResult{}, err
 	}
 	var cursor int64
 	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM channel_source_events`).Scan(&cursor)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_subscriptions(id,instance_id,conversation_id,route_id,source_task_id,kind,filter_version,filter_json,source_cursor,state,created_at,updated_at) VALUES(?,?,?,?,?,'task_route',1,'{}',?,'active',?,?)`,
 		domain.NewID("channel_subscription"), instanceID, conversationID, routeID, taskID, cursor, timeString(at), timeString(at)); err != nil {
-		return "", err
+		return channelRouteActivationResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_sessions SET mode='task_route' WHERE conversation_id=? AND status='active'`, conversationID); err != nil {
-		return "", err
+		return channelRouteActivationResult{}, err
 	}
-	return routeID, nil
+	result.routeID = routeID
+	return result, nil
 }
 
 func (s *Store) ExitChannelTaskRoute(ctx context.Context, action domain.ChannelPendingAction, at time.Time) error {

@@ -1670,6 +1670,7 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_send_channel_message", Description: "Request Owner approval to send. Groups use mention_identity_link_ids or mention_none. Typed names do not mention people.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":                   map[string]any{"type": "string"},
+				"conversation_id":           map[string]any{"type": "string"},
 				"message":                   map[string]any{"type": "string"},
 				"reason":                    map[string]any{"type": "string", "description": "At least 8 characters."},
 				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Group contact IDs unless mention_none."},
@@ -2203,14 +2204,16 @@ func ahaPetTools() []gateway.ChatTool {
 				"enabled":             map[string]any{"type": "boolean"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_task_channel_route", Description: "Read a Task's channel route.", Parameters: map[string]any{
+		{Name: "aha_task_channel_route", Description: "Read a Task's channel routes.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_bind_task_channel", Description: "Bind a Task to a channel conversation.", Parameters: map[string]any{
+		{Name: "aha_bind_task_channel", Description: "Add a channel conversation to a Task; other groups stay bound.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
-				"task_id":         map[string]any{"type": "string"},
-				"instance_id":     map[string]any{"type": "string"},
-				"conversation_id": map[string]any{"type": "string"},
+				"task_id":                     map[string]any{"type": "string"},
+				"instance_id":                 map[string]any{"type": "string"},
+				"conversation_id":             map[string]any{"type": "string"},
+				"takeover_from_task_id":       map[string]any{"type": "string"},
+				"shared_context_acknowledged": map[string]any{"type": "boolean"},
 			}, "required": []string{"task_id", "instance_id", "conversation_id"},
 		}},
 		{Name: "aha_unbind_task_channel", Description: "Remove a Task's channel route.", Parameters: map[string]any{

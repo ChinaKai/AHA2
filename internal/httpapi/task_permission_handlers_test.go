@@ -169,7 +169,7 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 		permission["applicant_identity_link_id"] != "permission-member" {
 		t.Fatalf("web approval continuation channel context=%#v", channelContext)
 	}
-	binding, err := database.ChannelDocumentRoute(ctx, task.ID)
+	binding, err := database.ChannelDocumentRoute(ctx, task.ID, turn)
 	if err != nil {
 		t.Fatal(err)
 	}

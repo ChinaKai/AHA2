@@ -1,0 +1,444 @@
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+)
+
+type multiGroupFixture struct {
+	ctx                  context.Context
+	database             *Store
+	path                 string
+	now                  time.Time
+	instanceA, instanceB domain.ChannelInstance
+	groupA1, groupA2     domain.ChannelConversation // same instance, same name
+	groupB1              domain.ChannelConversation // other instance, same name
+	privateA             domain.ChannelConversation
+	taskOne, taskTwo     domain.Task
+}
+
+func newMultiGroupFixture(t *testing.T) *multiGroupFixture {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "aha2.db")
+	database, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	now := time.Now().UTC()
+	f := &multiGroupFixture{ctx: ctx, database: database, path: path, now: now}
+	f.taskOne = createStoreTestTask(t, database)
+	f.taskTwo = createStoreTestTask(t, database)
+	if err := database.CreateOwner(ctx, domain.Owner{ID: "multi-owner", Username: "multi-owner", PasswordHash: "hash", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	plugin := domain.ChannelPlugin{
+		ID: domain.NewID("plugin"), ProviderKey: "feishu", DisplayName: "Feishu",
+		ManifestVersion: 1, PackageVersion: "1", ProtocolMin: 1, ProtocolMax: 1,
+		InstallState: "installed", Enabled: true, Revision: 1, DiscoveredAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertChannelPlugin(ctx, plugin); err != nil {
+		t.Fatal(err)
+	}
+	makeInstance := func(name string) (domain.ChannelInstance, domain.ChannelEndpoint, domain.ChannelEndpoint) {
+		hostProject := domain.Project{
+			ID: domain.NewID("project"), Name: name, ProjectType: "channel",
+			DefaultWorkspaceID: domain.NewID("workspace"), KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
+		}
+		hostWorkspace := domain.Workspace{
+			ID: hostProject.DefaultWorkspaceID, ProjectID: hostProject.ID, Name: name,
+			Locality: "local", Transport: "native", RootPath: t.TempDir(), Health: "ready", CreatedAt: now, UpdatedAt: now,
+		}
+		instance := domain.ChannelInstance{
+			ID: domain.NewID("instance"), PluginID: plugin.ID, OwnerID: "multi-owner",
+			RuntimeDeviceID: "local", Name: name, Status: "ready", Revision: 1,
+			HostProjectID: hostProject.ID, HostWorkspaceID: hostWorkspace.ID,
+			Config: map[string]any{}, CreatedAt: now, UpdatedAt: now,
+		}
+		group := domain.ChannelEndpoint{ID: domain.NewID("endpoint"), InstanceID: instance.ID, Kind: domain.ChannelEndpointGroupDigitalHuman, Enabled: true, Config: map[string]any{}, CreatedAt: now, UpdatedAt: now}
+		private := domain.ChannelEndpoint{ID: domain.NewID("endpoint"), InstanceID: instance.ID, Kind: domain.ChannelEndpointAssistantDM, Enabled: true, Config: map[string]any{}, CreatedAt: now, UpdatedAt: now}
+		if err := database.CreateChannelInstanceWithHost(ctx, hostProject, hostWorkspace, instance, []domain.ChannelEndpoint{group, private}); err != nil {
+			t.Fatal(err)
+		}
+		return instance, group, private
+	}
+	makeConversation := func(instance domain.ChannelInstance, endpoint domain.ChannelEndpoint, scope, name, mode string) domain.ChannelConversation {
+		conversation := domain.ChannelConversation{
+			ID: domain.NewID("conversation"), InstanceID: instance.ID, EndpointID: endpoint.ID,
+			ScopeKeyVersion: 2, ScopeKey: scope, ExternalChatID: "oc_" + scope,
+			DisplayName: name, Status: "active", CreatedAt: now, UpdatedAt: now,
+		}
+		if err := database.CreateChannelConversation(ctx, conversation, domain.ChannelSession{
+			ID: domain.NewID("session"), ConversationID: conversation.ID, Generation: 1, Mode: mode, Status: "active", StartedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return conversation
+	}
+	var groupA, privateA, groupB domain.ChannelEndpoint
+	f.instanceA, groupA, privateA = makeInstance("飞书 A")
+	f.instanceB, groupB, _ = makeInstance("飞书 B")
+	f.groupA1 = makeConversation(f.instanceA, groupA, "a1", "研发群", "group_qa")
+	f.groupA2 = makeConversation(f.instanceA, groupA, "a2", "研发群", "group_qa")
+	f.groupB1 = makeConversation(f.instanceB, groupB, "b1", "研发群", "group_qa")
+	f.privateA = makeConversation(f.instanceA, privateA, "dm", "", "assistant")
+	return f
+}
+
+func (f *multiGroupFixture) bind(t *testing.T, input ChannelRouteBindInput) (ChannelRouteBindResult, error) {
+	t.Helper()
+	if input.OwnerID == "" {
+		input.OwnerID = "multi-owner"
+	}
+	return f.database.BindOwnerChannelTaskRoute(f.ctx, input, f.now)
+}
+
+func requireRouteError(t *testing.T, err error, code string) *ChannelRouteError {
+	t.Helper()
+	routeErr, ok := IsChannelRouteError(err)
+	if !ok || routeErr.Code != code {
+		t.Fatalf("err=%v, want %s", err, code)
+	}
+	return routeErr
+}
+
+func activeRouteConversations(t *testing.T, f *multiGroupFixture, taskID string) []string {
+	t.Helper()
+	routes, err := f.database.ActiveChannelTaskRoutesForTask(f.ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, 0, len(routes))
+	for _, route := range routes {
+		out = append(out, route.ConversationID)
+	}
+	return out
+}
+
+func TestMultiGroupBindKeepsOtherGroupsAndRefusesToGuessTargets(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	first, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID, RequireSharedContextAck: true})
+	if err != nil || first.Route.ConversationID != f.groupA1.ID {
+		t.Fatalf("first bind=%#v err=%v", first, err)
+	}
+	// A legacy single-route Task still resolves without a target.
+	if route, err := f.database.ActiveChannelTaskRouteForTask(f.ctx, f.taskOne.ID); err != nil || route.ID != first.Route.ID {
+		t.Fatalf("single route fallback=%#v err=%v", route, err)
+	}
+	// Same name, same instance: still a different group, and the second one
+	// needs the shared-context acknowledgement.
+	routeErr := requireRouteError(t, func() error {
+		_, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA2.ID, RequireSharedContextAck: true})
+		return err
+	}(), ChannelRouteErrorSharedContext)
+	if routeErr.Message != ChannelSharedContextNotice || len(routeErr.Targets) != 1 || routeErr.Targets[0].ConversationID != f.groupA1.ID {
+		t.Fatalf("shared context refusal=%#v", routeErr)
+	}
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA2.ID, RequireSharedContextAck: true, SharedContextAcknowledged: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupB1.ID, RequireSharedContextAck: true, SharedContextAcknowledged: true}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID, RequireSharedContextAck: true})
+	if err != nil || !again.Unchanged || again.Route.ID != first.Route.ID {
+		t.Fatalf("repeat bind=%#v err=%v", again, err)
+	}
+	got := activeRouteConversations(t, f, f.taskOne.ID)
+	if strings.Join(got, ",") != strings.Join([]string{f.groupA1.ID, f.groupA2.ID, f.groupB1.ID}, ",") {
+		t.Fatalf("active routes=%v", got)
+	}
+	var subscriptions int
+	if err := f.database.db.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM channel_subscriptions WHERE source_task_id=? AND kind='task_route' AND state='active'`, f.taskOne.ID).Scan(&subscriptions); err != nil || subscriptions != 3 {
+		t.Fatalf("active subscriptions=%d err=%v", subscriptions, err)
+	}
+
+	if _, err := f.database.ActiveChannelTaskRouteForTask(f.ctx, f.taskOne.ID); err == nil {
+		t.Fatal("several routes resolved without a target")
+	}
+	_, _, err = f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, "", true)
+	routeErr = requireRouteError(t, err, ChannelRouteErrorTargetRequired)
+	if len(routeErr.Targets) != 3 || routeErr.Targets[0].InstanceName != "飞书 A" || routeErr.Targets[2].InstanceName != "飞书 B" {
+		t.Fatalf("target list=%#v", routeErr.Targets)
+	}
+	_, _, err = f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, f.privateA.ID, true)
+	requireRouteError(t, err, ChannelRouteErrorTargetInvalid)
+	route, target, err := f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, f.groupA2.ID, true)
+	if err != nil || route.ConversationID != f.groupA2.ID || target.DisplayName != "研发群" || target.InstanceID != f.instanceA.ID {
+		t.Fatalf("explicit target route=%#v target=%#v err=%v", route, target, err)
+	}
+
+	// Unbinding one group leaves the others and the Task alone.
+	a2, _ := f.database.ActiveChannelTaskRoute(f.ctx, f.groupA2.ID)
+	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, a2.ID, f.taskOne.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	got = activeRouteConversations(t, f, f.taskOne.ID)
+	if strings.Join(got, ",") != f.groupA1.ID+","+f.groupB1.ID {
+		t.Fatalf("after unbind routes=%v", got)
+	}
+}
+
+func TestMultiGroupTakeoverMovesOnlyTheNamedGroup(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	for i, conversation := range []domain.ChannelConversation{f.groupA1, f.groupA2, f.groupB1} {
+		if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: conversation.ID, SharedContextAcknowledged: i > 0, RequireSharedContextAck: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	member, err := f.database.UpsertChannelParticipant(f.ctx, domain.ChannelIdentityLink{
+		ID: "takeover-member", InstanceID: f.instanceA.ID, ExternalUserID: "u-takeover", Role: "participant", DisplayName: "小李", Status: "active", LinkedAt: f.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpsertChannelConversationMember(f.ctx, f.groupA2.ID, member.ID, false, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.ReplaceTaskChannelContacts(f.ctx, f.taskOne.ID, f.instanceA.ID, f.groupA2.ID, []TaskChannelContactInput{{IdentityLinkID: member.ID, CollaborationRole: "测试"}}, f.now); err != nil {
+		t.Fatal(err)
+	}
+	// The client saw the group as free; it is not, so the bind is refused.
+	free := ""
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID, ExpectedOccupantTaskID: &free})
+	if routeErr := requireRouteError(t, err, ChannelRouteErrorOccupantChanged); routeErr.OccupantTaskID != f.taskOne.ID {
+		t.Fatalf("occupant=%q", routeErr.OccupantTaskID)
+	}
+	stale := f.taskTwo.ID
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID, ExpectedOccupantTaskID: &stale})
+	requireRouteError(t, err, ChannelRouteErrorOccupantChanged)
+	occupant := f.taskOne.ID
+	moved, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID, ExpectedOccupantTaskID: &occupant, CopyContacts: true})
+	if err != nil || moved.PreviousTaskID != f.taskOne.ID {
+		t.Fatalf("takeover=%#v err=%v", moved, err)
+	}
+	if got := activeRouteConversations(t, f, f.taskOne.ID); strings.Join(got, ",") != f.groupA1.ID+","+f.groupB1.ID {
+		t.Fatalf("source routes after takeover=%v", got)
+	}
+	if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.groupA2.ID {
+		t.Fatalf("target routes after takeover=%v", got)
+	}
+	contacts, err := f.database.TaskChannelContacts(f.ctx, f.taskTwo.ID, f.instanceA.ID, f.groupA2.ID)
+	if err != nil || len(contacts) != 1 || contacts[0].CollaborationRole != "测试" {
+		t.Fatalf("copied contacts=%#v err=%v", contacts, err)
+	}
+	// The legacy transfer helper reports a concurrent change instead of
+	// moving a group that is no longer held by the source.
+	if _, transferred, err := f.database.TransferOwnerChannelTaskRoute(f.ctx, "multi-owner", f.taskOne.ID, f.taskTwo.ID, f.groupA2.ID, f.now); err != nil || transferred {
+		t.Fatalf("stale transfer transferred=%v err=%v", transferred, err)
+	}
+}
+
+func TestMultiGroupPrivateChatStaysExclusive(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupB1.ID, SharedContextAcknowledged: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID})
+	routeErr := requireRouteError(t, err, ChannelRouteErrorPrivateExclusive)
+	if len(routeErr.Targets) != 2 {
+		t.Fatalf("private chat refusal must list the groups it would release: %#v", routeErr.Targets)
+	}
+	if got := activeRouteConversations(t, f, f.taskOne.ID); len(got) != 2 {
+		t.Fatalf("refused switch changed routes: %v", got)
+	}
+	switched, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, ReplaceExclusive: true})
+	if err != nil || len(switched.Released) != 2 {
+		t.Fatalf("explicit switch=%#v err=%v", switched, err)
+	}
+	if got := activeRouteConversations(t, f, f.taskOne.ID); strings.Join(got, ",") != f.privateA.ID {
+		t.Fatalf("routes after switch=%v", got)
+	}
+	var mode string
+	if err := f.database.db.QueryRowContext(f.ctx, `SELECT mode FROM channel_sessions WHERE conversation_id=? AND status='active'`, f.groupA1.ID).Scan(&mode); err != nil || mode != "group_qa" {
+		t.Fatalf("released group session mode=%q err=%v", mode, err)
+	}
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA2.ID, SharedContextAcknowledged: true})
+	requireRouteError(t, err, ChannelRouteErrorPrivateExclusive)
+}
+
+// Concurrent binds of the private chat and of groups to one Task must never
+// leave both kinds active: each bind checks and inserts in one immediate write
+// transaction.
+func TestMultiGroupConcurrentBindsKeepPrivateChatExclusive(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	for round := 0; round < 10; round++ {
+		conversations := []string{f.privateA.ID, f.groupA1.ID, f.groupA2.ID, f.groupB1.ID}
+		errs := make(chan error, len(conversations))
+		start := make(chan struct{})
+		for _, conversationID := range conversations {
+			go func(conversationID string) {
+				<-start
+				_, err := f.database.BindOwnerChannelTaskRoute(f.ctx, ChannelRouteBindInput{
+					OwnerID: "multi-owner", TaskID: f.taskOne.ID, ConversationID: conversationID, SharedContextAcknowledged: true,
+				}, time.Now().UTC())
+				errs <- err
+			}(conversationID)
+		}
+		close(start)
+		for range conversations {
+			if err := <-errs; err != nil {
+				if _, ok := IsChannelRouteError(err); !ok {
+					t.Fatalf("round %d unexpected err=%v", round, err)
+				}
+			}
+		}
+		got := activeRouteConversations(t, f, f.taskOne.ID)
+		hasPrivate := false
+		for _, conversationID := range got {
+			hasPrivate = hasPrivate || conversationID == f.privateA.ID
+		}
+		if len(got) == 0 || (hasPrivate && len(got) != 1) {
+			t.Fatalf("round %d mixed routes=%v", round, got)
+		}
+		routes, _ := f.database.ActiveChannelTaskRoutesForTask(f.ctx, f.taskOne.ID)
+		for _, route := range routes {
+			if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, route.ID, f.taskOne.ID, f.now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestMultiGroupOutreachNeedsAnExplicitTarget(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	send := func(requestID, conversationID, expectedRouteID string, mentions []string) (domain.ChannelDelivery, error) {
+		delivery, _, _, err := f.database.EnqueueTaskChannelOutreachTo(f.ctx, TaskChannelOutreachRequest{
+			TaskID: f.taskOne.ID, TurnID: "turn-outreach", RequestID: requestID, Purpose: "blocker",
+			Message: "请看一下", ConversationID: conversationID, ExpectedRouteID: expectedRouteID, IdentityIDs: mentions, At: f.now,
+		})
+		return delivery, err
+	}
+	// Single group: an old caller without a target keeps working.
+	single, err := send("single", "", "", nil)
+	if err != nil || single.ConversationID != f.groupA1.ID {
+		t.Fatalf("single-group send=%#v err=%v", single, err)
+	}
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA2.ID, SharedContextAcknowledged: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = send("missing", "", "", nil)
+	if routeErr := requireRouteError(t, err, ChannelRouteErrorTargetRequired); len(routeErr.Targets) != 2 {
+		t.Fatalf("missing target refusal=%#v", routeErr)
+	}
+	_, err = send("unbound", f.groupB1.ID, "", nil)
+	requireRouteError(t, err, ChannelRouteErrorTargetInvalid)
+	// A contact of group A1 cannot be mentioned in group A2.
+	member, err := f.database.UpsertChannelParticipant(f.ctx, domain.ChannelIdentityLink{
+		ID: "outreach-member", InstanceID: f.instanceA.ID, ExternalUserID: "u-outreach", Role: "participant", DisplayName: "小王", Status: "active", LinkedAt: f.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpsertChannelConversationMember(f.ctx, f.groupA1.ID, member.ID, false, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.ReplaceTaskChannelContacts(f.ctx, f.taskOne.ID, f.instanceA.ID, f.groupA1.ID, []TaskChannelContactInput{{IdentityLinkID: member.ID}}, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := send("wrong-group-mention", f.groupA2.ID, "", []string{member.ID}); err == nil || !strings.Contains(err.Error(), "no longer available") {
+		t.Fatalf("cross-group mention err=%v", err)
+	}
+	a2Route, _ := f.database.ActiveChannelTaskRoute(f.ctx, f.groupA2.ID)
+	delivery, err := send("explicit", f.groupA2.ID, a2Route.ID, nil)
+	if err != nil || delivery.ConversationID != f.groupA2.ID {
+		t.Fatalf("explicit send=%#v err=%v", delivery, err)
+	}
+	// A retry keeps its group; reusing the request for another group fails.
+	if retry, err := send("explicit", f.groupA2.ID, "", nil); err != nil || retry.ID != delivery.ID {
+		t.Fatalf("retry=%#v err=%v", retry, err)
+	}
+	if _, err := send("explicit", f.groupA1.ID, "", nil); err == nil || !strings.Contains(err.Error(), "different group") {
+		t.Fatalf("request reused for another group err=%v", err)
+	}
+	// An approval fixed to route A2 is void once A2 is rebound.
+	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, a2Route.ID, f.taskOne.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA2.ID, SharedContextAcknowledged: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = send("approved-before-rebind", f.groupA2.ID, a2Route.ID, nil)
+	requireRouteError(t, err, ChannelRouteErrorRouteChanged)
+}
+
+func TestMultiGroupMigrationUpgradesLegacyDatabaseAndRestarts(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.privateA.ID}); err != nil {
+		t.Fatal(err)
+	}
+	// Put the schema back to v193: per-Task unique index.
+	if _, err := f.database.db.ExecContext(f.ctx, `
+		CREATE UNIQUE INDEX idx_channel_task_routes_one_active_task ON channel_task_routes(target_task_id) WHERE state='active';
+		DELETE FROM schema_migrations WHERE version=194;`); err != nil {
+		t.Fatal(err)
+	}
+	third := createStoreTestTask(t, f.database)
+	if err := f.database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for restart := 0; restart < 3; restart++ {
+		database, err := Open(f.ctx, f.path)
+		if err != nil {
+			t.Fatalf("restart %d: %v", restart, err)
+		}
+		f.database = database
+		var perTask, perConversation bool
+		if err := database.db.QueryRowContext(f.ctx, `SELECT
+			EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_channel_task_routes_one_active_task'),
+			EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_channel_task_routes_one_active')`).Scan(&perTask, &perConversation); err != nil {
+			t.Fatal(err)
+		}
+		if perTask || !perConversation {
+			t.Fatalf("restart %d indexes per-task=%v per-conversation=%v", restart, perTask, perConversation)
+		}
+		want := f.groupA1.ID
+		if restart > 0 {
+			want += "," + f.groupB1.ID
+		}
+		if got := activeRouteConversations(t, f, f.taskOne.ID); strings.Join(got, ",") != want {
+			t.Fatalf("restart %d routes=%v want %s", restart, got, want)
+		}
+		if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.privateA.ID {
+			t.Fatalf("restart %d lost the legacy private route: %v", restart, got)
+		}
+		if restart == 0 {
+			if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupB1.ID, SharedContextAcknowledged: true}); err != nil {
+				t.Fatalf("second group after upgrade: %v", err)
+			}
+		}
+		// A second group stays bound across restarts; the per-conversation
+		// index still refuses a second Task on the same group.
+		if _, err := database.db.ExecContext(f.ctx, `INSERT INTO channel_task_routes(id,instance_id,conversation_id,target_task_id,state,revision,activated_at,exited_at,exit_reason) VALUES(?,?,?,?,'active',1,?,'','')`,
+			domain.NewID("channel_route"), f.instanceA.ID, f.groupA1.ID, third.ID, timeString(f.now)); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+			t.Fatalf("restart %d: two Tasks on one group err=%v", restart, err)
+		}
+		if err := database.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	database, err := Open(f.ctx, f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.database = database
+	t.Cleanup(func() { database.Close() })
+	if got := activeRouteConversations(t, f, f.taskOne.ID); strings.Join(got, ",") != f.groupA1.ID+","+f.groupB1.ID {
+		t.Fatalf("multi-group routes after restarts=%v", got)
+	}
+}

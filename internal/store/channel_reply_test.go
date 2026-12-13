@@ -652,6 +652,77 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == webDelivery.ID }) {
 		t.Fatalf("ordinary final reply leaked into task route: %#v err=%v", deliveries, err)
 	}
+
+	// A receipt pinned to the binding it arrived under is answered only on
+	// that binding. After an unbind and rebind of the same group, neither a
+	// new reply nor a retry is queued on the new binding, and the earlier
+	// delivery keeps its group.
+	pinnedRoute, err := database.ActiveChannelTaskRoute(ctx, conversation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedReceiptID := domain.NewID("channel_inbox")
+	pinnedNormalized, _ := json.Marshal(map[string]any{"external_message_id": "provider-message-pinned", "mentioned_bot": true})
+	pinnedContext := make(map[string]any, len(channelContext))
+	for key, value := range channelContext {
+		pinnedContext[key] = value
+	}
+	pinnedContext["inbound_receipt_id"] = pinnedReceiptID
+	pinnedContext["route"] = map[string]any{"mode": "task_route", "target_task_id": task.ID, "route_id": pinnedRoute.ID}
+	pinnedPayloadJSON := encodeJSON(map[string]any{"channel_receipt_id": pinnedReceiptID, "channel_context": pinnedContext})
+	if _, err := database.db.ExecContext(ctx, `
+		INSERT INTO channel_inbox_dedup(
+			id,instance_id,external_event_id,event_type,payload_digest,normalized_payload_json,
+			state,lease_id,lease_until,conversation_id,aha_message_id,outcome,
+			occurred_at,received_at,processed_at
+		) VALUES(?,?,?,?,?,?, 'processed','','',?,'','delivered_to_task',?,?,?)`,
+		pinnedReceiptID, instance.ID, "reply-pinned-event", "message", "digest-pinned", string(pinnedNormalized),
+		conversation.ID, timeString(now), timeString(now), timeString(now),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.db.ExecContext(ctx, `
+		INSERT INTO conversation_items(
+			id,task_id,round_id,turn_id,agent_id,stream_agent_id,from_agent_id,to_agent_id,
+			route_kind,category,kind,summary,payload_json,created_at
+		) VALUES(?,?,?,?, 'owner','main','owner','main','owner_message','chat','user_message',?,?,?)`,
+		domain.NewID("conversation"), task.ID, approvalRound.ID, approvalTurn.ID,
+		"绑定变化前的问题", pinnedPayloadJSON, timeString(now.Add(5*time.Second)),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.db.ExecContext(ctx, `
+		INSERT INTO agent_inbox(
+			id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,
+			message_id,content,payload_json,status,batch_id,created_at,claimed_at,processed_at,
+			delivered_turn_id,delivered_at
+		) VALUES(?,?,?, 'main','owner','owner_message','','',?,?, 'delivered_in_turn','',?,?,?,?,?)`,
+		domain.NewID("inbox"), task.ID, approvalRound.ID, "绑定变化前的问题", pinnedPayloadJSON,
+		timeString(now), timeString(now), "", approvalTurn.ID, timeString(now),
+	); err != nil {
+		t.Fatal(err)
+	}
+	pinnedDelivery, _, pinnedCreated, err := database.EnqueueAgentChannelReply(ctx, task.ID, approvalTurn.ID, "pinned-reply", pinnedReceiptID, "收到", nil, now.Add(5*time.Second))
+	if err != nil || !pinnedCreated || pinnedDelivery.ConversationID != conversation.ID {
+		t.Fatalf("pinned reply delivery=%#v created=%v err=%v", pinnedDelivery, pinnedCreated, err)
+	}
+	if err := database.ExitOwnerChannelTaskRoute(ctx, pinnedRoute.ID, task.ID, now.Add(6*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, conversation.ID, task.ID, now.Add(7*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := database.ChannelDeliveries(ctx, instance.ID, 50)
+	for _, requestID := range []string{"pinned-reply", "pinned-reply-after-rebind"} {
+		_, _, _, err := database.EnqueueAgentChannelReply(ctx, task.ID, approvalTurn.ID, requestID, pinnedReceiptID, "收到", nil, now.Add(8*time.Second))
+		if routeErr, ok := IsChannelRouteError(err); !ok || routeErr.Code != ChannelRouteErrorRouteChanged {
+			t.Fatalf("%s after rebind err=%v", requestID, err)
+		}
+	}
+	after, _ := database.ChannelDeliveries(ctx, instance.ID, 50)
+	if len(after) != len(before) {
+		t.Fatalf("rebind queued %d extra deliveries", len(after)-len(before))
+	}
 }
 
 func TestChannelStatusOutcome(t *testing.T) {

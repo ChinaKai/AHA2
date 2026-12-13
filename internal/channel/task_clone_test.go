@@ -134,15 +134,34 @@ func TestHandoffTaskChannelRouteCopiesContactsAndPreservesSingleActiveTarget(t *
 		t.Fatal(err)
 	}
 
-	route, transferred, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target")
+	// A second group on the source Task: without a selection the handoff
+	// moves nothing instead of picking one, and a selection moves only the
+	// chosen group.
+	second := domain.ChannelConversation{
+		ID: "clone-channel-second", InstanceID: instance.ID, EndpointID: endpoint.ID, ScopeKeyVersion: 2,
+		ScopeKey: "scope-second", ExternalChatID: "chat-second", DisplayName: "Group",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.CreateChannelConversation(ctx, second, domain.ChannelSession{
+		ID: "clone-channel-second-session", ConversationID: second.ID, Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, second.ID, "clone-channel-source", now); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", nil); !isRouteError(err, store.ChannelRouteErrorTargetRequired) || len(moved) != 0 {
+		t.Fatalf("unselected handoff moved=%#v err=%v", moved, err)
+	}
+	moved, err := service.HandoffTaskChannelRoute(ctx, instance.OwnerID, "clone-channel-source", "clone-channel-target", []string{conversation.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !transferred || route.TargetTaskID != "clone-channel-target" || route.ConversationID != conversation.ID {
-		t.Fatalf("transferred=%v route=%#v", transferred, route)
+	if len(moved) != 1 || moved[0].TargetTaskID != "clone-channel-target" || moved[0].ConversationID != conversation.ID {
+		t.Fatalf("moved=%#v", moved)
 	}
-	if _, err := database.ActiveChannelTaskRouteForTask(ctx, "clone-channel-source"); err == nil {
-		t.Fatal("source channel route remained active")
+	if kept, err := database.ActiveChannelTaskRouteForTask(ctx, "clone-channel-source"); err != nil || kept.ConversationID != second.ID {
+		t.Fatalf("source kept route=%#v err=%v", kept, err)
 	}
 	contacts, err := database.TaskChannelContacts(ctx, "clone-channel-target", instance.ID, conversation.ID)
 	if err != nil || len(contacts) != 1 || contacts[0].IdentityLinkID != participant.ID || contacts[0].CollaborationRole != "firmware" {

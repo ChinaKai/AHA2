@@ -319,7 +319,7 @@ func TestTaskPermissionCardApprovalAuthorizesDocumentContinuation(t *testing.T) 
 	if permission["id"] != request.ID || permission["applicant_receipt_id"] != applicant.ID {
 		t.Fatalf("bad card continuation context: %+v", channelCtx)
 	}
-	binding, err := f.database.ChannelDocumentRoute(f.ctx, f.task.ID)
+	binding, err := f.database.ChannelDocumentRoute(f.ctx, f.task.ID, turn)
 	if err != nil {
 		t.Fatal(err)
 	}
