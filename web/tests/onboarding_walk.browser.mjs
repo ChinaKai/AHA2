@@ -87,13 +87,15 @@ try {
   await page.locator('#pet-first-wake[data-state="done"]').waitFor();
   mock.wakeDelay = 0;
   assert.equal(mock.petPosts.length, 2, "one request per wake attempt");
-  // The wake saves the settings first (still off), then wakes with exactly
-  // the fields the server's decoder accepts.
-  assert.equal(mock.petPuts.at(-1).enabled, false);
-  assert.equal(mock.petPuts.at(-1).pet_model_source, "provider");
+  // One request wakes the pet with exactly the fields the server's decoder
+  // accepts; the rest of the page rides along as settings, saved in the
+  // same step. No disabled draft is saved first (task-1106 review M1).
+  assert.equal(mock.petPuts.length, 0, "the wake saved a disabled draft first");
   assert.deepEqual(Object.keys(mock.petPosts.at(-1)).sort(),
-    ["account_mode", "agy_account_id", "backend", "claude_account_id", "codex_account_id", "model_id", "model_source", "name", "personality", "wire_model"]);
+    ["account_mode", "agy_account_id", "backend", "claude_account_id", "codex_account_id", "model_id", "model_source", "name", "personality", "settings", "wire_model"]);
   assert.deepEqual([mock.petPosts.at(-1).name, mock.petPosts.at(-1).personality, mock.petPosts.at(-1).model_id], ["Mochi", "quiet", providerModel.id]);
+  assert.equal(mock.petSettings.enabled, true);
+  assert.equal(mock.petSettings.pet_model_source, "provider");
   // Awake: no mask, still on the settings page, the intro is reported as
   // being written (no made-up text), and the bar leads back to step 3.
   await page.locator(".ob-spot").waitFor({state: "detached"});

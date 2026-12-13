@@ -321,7 +321,7 @@ web/src/onboarding.ts	POST	/api/v1/onboarding/network-check	1
 web/src/onboarding.ts	PUT	/api/v1/onboarding/proxy	1
 web/src/onboarding.ts	GET/see-source	/api/v1/onboarding?refresh=1	1
 web/src/pet_first_wake.ts	GET/see-source	/api/v1/onboarding/pet	1
-web/src/pet_first_wake.ts	POST	/api/v1/onboarding/pet	1
+web/src/pet_first_wake.ts	POST	/api/v1/onboarding/pet	2
 web/src/system_update.ts	GET/see-source	/api/v1/health	1
 web/src/system_update.ts	GET/see-source	/api/v1/system/update	1
 web/src/system_update.ts	POST	/api/v1/system/update/apply	1

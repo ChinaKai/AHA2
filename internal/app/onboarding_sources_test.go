@@ -64,6 +64,9 @@ func TestOnboardingPetSupportedSourcesActivateThePet(t *testing.T) {
 	checked := 0
 	for _, item := range view.Backends {
 		for _, source := range item.Sources {
+			// A wake only applies its selection to a sleeping pet; each
+			// source is checked on its own.
+			switchOnboardingPetOff(t, service)
 			if source.Key == "workspace:codex" {
 				if !source.Ready || source.PetSupported || source.PetReason != "pet_needs_codex_account" {
 					t.Fatalf("Codex host login: %+v", source)

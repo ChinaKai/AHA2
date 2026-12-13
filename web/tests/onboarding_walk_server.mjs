@@ -15,14 +15,23 @@ export const {chromium} = await import(pathToFileURL(process.env.AHA_PLAYWRIGHT_
 export const now = () => new Date().toISOString();
 export const providerModel = {id: "model-dsh", display_name: "dsh-chat", provider_name: "Gateway", provider_id: "provider-gw", source: "provider", backend: "codex",
   wire_model: "dsh-chat", wire_api: "chat", codex_account_id: "", created_at: now(), updated_at: now()};
-const petWorkspace = {id: "workspace_pet", project_id: "project_pet", name: "pet-workspace", root_path: "/aha/pet", transport: "native", locality: "local", health: "ready", created_at: now()};
+const localPetWorkspace = {id: "workspace_pet", project_id: "project_pet", name: "pet-workspace", root_path: "/aha/pet", transport: "native", locality: "local", health: "ready", created_at: now()};
+/** The pet's runtime on an SSH host whose only CLI is agy. */
+export const sshPetWorkspace = {id: "workspace_pet_ssh", project_id: "project_pet", name: "pet-ssh", root_path: "/home/owner/pet", transport: "ssh", locality: "remote", health: "ready",
+  capabilities: {agy: {status: "ready", auth_status: "logged_in", model_ids: ["default"], current_model_id: "default"}, codex: {status: "not_installed"}, claude: {status: "not_installed"}}, created_at: now()};
+/** A managed Codex account offering gpt-5. */
+export const codexAccount = {id: "acc1", label: "Work", status: "ready", credential_configured: true, available_models: [{wire_model: "gpt-5", display_name: "GPT-5"}], created_at: now(), updated_at: now()};
+const petWorkspace = () => mock.petOnSSH ? sshPetWorkspace : localPetWorkspace;
 
 export let mock;
 export function reset(overrides = {}) {
   mock = {
     dismissedAt: null, language: "en-US",
     pet: {enabled: false, activated: false, name: "", model: false, intro: "", introStatus: "", introTurn: ""},
-    petPuts: [], petPosts: [], wakeFailures: 0, wakeDelay: 0,
+    // petSettings: what the last successful wake saved; cancelledWakes counts
+    // pending wakes a PUT enabled:false cancelled, as the real server does.
+    petPuts: [], petPosts: [], wakeFailures: 0, wakeDelay: 0, petSettings: null, cancelledWakes: 0, introRetries: 0,
+    codexAccounts: [], petOnSSH: false,
     projects: [], workspaces: [], tasks: [], petTask: false,
     projectPosts: [], workspacePosts: [], taskPosts: [],
     onboardingReads: 0,
@@ -34,7 +43,7 @@ reset();
 function onboardingPet() {
   const pet = mock.pet;
   return {enabled: pet.enabled, model_configured: pet.model, model_available: pet.model, model_label: pet.model ? "Provider · Gateway / dsh-chat" : undefined,
-    activated: pet.activated, name: pet.name, task_id: pet.activated ? "task_pet" : undefined,
+    activated: pet.activated && pet.enabled, name: pet.name, task_id: pet.activated ? "task_pet" : undefined,
     intro_status: pet.introStatus, intro: pet.intro, intro_error: pet.introError, intro_turn_id: pet.introTurn};
 }
 
@@ -69,7 +78,7 @@ function assistantView() {
     messages: [], models: [providerModel], model_name: pet.model ? providerModel.display_name : "",
     pet_model_id: pet.model ? providerModel.id : "", pet_model_source: pet.model ? "provider" : "", pet_wire_model: pet.model ? providerModel.wire_model : "",
     pet_model_label: pet.model ? "Provider · Gateway / dsh-chat" : "", pet_model_available: pet.model, pet_model_unavailable_reason: "",
-    pet_workspace_id: petWorkspace.id, tools: [],
+    pet_workspace_id: petWorkspace().id, tools: [],
   };
 }
 
@@ -106,10 +115,21 @@ const server = createServer(async (request, response) => {
     const payload = await body();
     mock.petPosts.push(payload);
     await delay(mock.wakeDelay);
+    if (payload.retry_intro) {
+      // Only the failed introduction it names is asked for again.
+      if (mock.pet.enabled && mock.pet.introStatus === "failed" && payload.intro_turn_id === mock.pet.introTurn) {
+        mock.introRetries++;
+        Object.assign(mock.pet, {introStatus: "pending", intro: "", introError: "", introTurn: ""});
+      }
+      return json({ok: true, pet: onboardingPet()});
+    }
     if (mock.wakeFailures > 0) {
       mock.wakeFailures--;
       return json({ok: false, error: "pet_model_unavailable", message: "The pet model is not reachable"}, 409);
     }
+    // Already awake: the server saves nothing and returns that wake.
+    if (mock.pet.enabled && mock.pet.activated) return json({ok: true, pet: {...onboardingPet(), already_awake: true}});
+    mock.petSettings = payload.settings || null;
     Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: payload.name || "Pip", introStatus: "pending", introTurn: "turn_intro_1"});
     return json({ok: true, pet: onboardingPet()});
   }
@@ -117,6 +137,8 @@ const server = createServer(async (request, response) => {
   if (pathname === "/api/v1/pet/settings" && method === "PUT") {
     const payload = await body();
     mock.petPuts.push(payload);
+    // Switching off cancels a wake still waiting to run, like the real store.
+    if (!payload.enabled && mock.pet.enabled && mock.pet.introStatus === "pending") mock.cancelledWakes++;
     mock.pet.enabled = Boolean(payload.enabled);
     if (payload.pet_model_source) mock.pet.model = true;
     return json({ok: true, ...assistantView()});
@@ -125,8 +147,8 @@ const server = createServer(async (request, response) => {
   if (pathname === "/api/v1/pet" && method === "GET") return json({state: {id: "pet", mood: "neutral", action: "idle", zone: "desk", character: "gugugaga"}});
   if (pathname === "/api/v1/pet/activity") return json({events: []});
   if (pathname === "/api/v1/pet/approvals/pending-count") return json({ok: true, pending: 0});
-  if (pathname === "/api/v1/models") return json({models: [providerModel]});
-  if (pathname === "/api/v1/codex-accounts") return json({accounts: []});
+  if (pathname === "/api/v1/models") return json({models: [providerModel, ...(mock.extraModels || [])]});
+  if (pathname === "/api/v1/codex-accounts") return json({accounts: mock.codexAccounts});
   if (pathname === "/api/v1/agy-accounts") return json({accounts: [], local_login: null, local_usage: null});
   if (pathname === "/api/v1/projects" && method === "POST") {
     const payload = await body();
@@ -146,7 +168,7 @@ const server = createServer(async (request, response) => {
   }
   if (pathname === "/api/v1/workspaces") {
     const project = url.searchParams.get("project_id");
-    return json({workspaces: [...mock.workspaces, petWorkspace].filter(item => !project || item.project_id === project)});
+    return json({workspaces: [...mock.workspaces, petWorkspace()].filter(item => !project || item.project_id === project)});
   }
   if (pathname === "/api/v1/tasks" && method === "POST") {
     const payload = await body();
@@ -158,7 +180,7 @@ const server = createServer(async (request, response) => {
     return json({task, started: false}, 201);
   }
   if (pathname === "/api/v1/tasks") {
-    const petTask = mock.petTask ? [{id: "task_pet", code: "task-pet", project_id: "project_pet", workspace_id: petWorkspace.id, title: "Pet", status: "waiting_user", created_at: now(), updated_at: now()}] : [];
+    const petTask = mock.petTask ? [{id: "task_pet", code: "task-pet", project_id: "project_pet", workspace_id: petWorkspace().id, title: "Pet", status: "waiting_user", created_at: now(), updated_at: now()}] : [];
     return json({tasks: [...mock.tasks, ...petTask], has_more: false});
   }
   const taskMatch = pathname.match(/^\/api\/v1\/tasks\/([^/]+)(\/.*)?$/);
@@ -253,4 +275,3 @@ export async function assertSpot(page, selector, label) {
   }
   assert.fail(`${label}: ${JSON.stringify(shape)}`);
 }
-

@@ -118,15 +118,20 @@ type OnboardingPet struct {
 	Activated       bool   `json:"activated"`
 	Name            string `json:"name,omitempty"`
 	TaskID          string `json:"task_id,omitempty"`
-	// Intro* describe the pet Task's first main Turn, the self-introduction
-	// the first wake asks for: IntroStatus is "" (no Turn yet), "pending"
-	// (queued or running), "done" or "failed". Intro is that Turn's own reply
-	// and never an older one; IntroTurnID lets the settings page tell a new
-	// introduction from one made before it woke the pet.
+	// Intro* describe the newest self-introduction request in the pet Task:
+	// the first wake's, or the explicit retry after it failed. IntroStatus is
+	// "" (never asked), "pending" (queued or running), "done" or "failed".
+	// Intro is the reply of the Turn that answered that request and never an
+	// older one; IntroTurnID lets the settings page tell a new introduction
+	// from one made before it woke the pet.
 	IntroStatus string `json:"intro_status,omitempty"`
 	Intro       string `json:"intro,omitempty"`
 	IntroError  string `json:"intro_error,omitempty"`
 	IntroTurnID string `json:"intro_turn_id,omitempty"`
+	// AlreadyAwake is set on an activation that found the pet already awake
+	// (another tab or the guide woke it first): nothing was saved and the
+	// rest of this answer is the wake that is already in effect.
+	AlreadyAwake bool `json:"already_awake,omitempty"`
 }
 
 // OnboardingProject is one of the owner's own projects (no system, channel or
@@ -645,10 +650,12 @@ func (s *Service) onboardingPet(ctx context.Context) OnboardingPet {
 		}
 		if task, err := s.store.Task(ctx, id); err == nil {
 			pet.TaskID = task.ID
-			if turns, err := s.store.TaskTurnCount(ctx, task.ID); err == nil && turns > 0 {
-				pet.Activated = assistant.PetEnabled
-				s.fillOnboardingPetIntro(ctx, &pet)
-			}
+			turns, _ := s.store.TaskTurnCount(ctx, task.ID)
+			asked := s.fillOnboardingPetIntro(ctx, &pet, turns > 0)
+			// Awake: enabled, and the first wake really reached the Task (its
+			// introduction is queued or ran). An activation finding this
+			// returns it instead of saving again.
+			pet.Activated = assistant.PetEnabled && (turns > 0 || asked)
 			break
 		}
 	}
@@ -658,12 +665,31 @@ func (s *Service) onboardingPet(ctx context.Context) OnboardingPet {
 // onboardingPetIntroRunes caps the introduction the settings page shows.
 const onboardingPetIntroRunes = 600
 
-// fillOnboardingPetIntro reports the pet Task's first main Turn: the one the
-// first wake starts with the self-introduction request.
-func (s *Service) fillOnboardingPetIntro(ctx context.Context, pet *OnboardingPet) {
-	turn, err := s.store.FirstMainTurn(ctx, pet.TaskID)
+// fillOnboardingPetIntro reports the newest self-introduction request in the
+// pet Task (the first wake's, or a retry's) and the Turn that answered it. A
+// Task from before requests were looked up this way falls back to its first
+// main Turn. It reports whether a live (not cancelled) request exists.
+func (s *Service) fillOnboardingPetIntro(ctx context.Context, pet *OnboardingPet, hasTurns bool) bool {
+	status, turn, found, err := s.store.LatestInboxRequestTurn(ctx, pet.TaskID, domain.PetWakeSourceKind, petTaskIntro)
 	if err != nil {
-		return
+		return false
+	}
+	if found && turn.ID == "" {
+		if status == "cancelled" {
+			// Switched off before it ran: nothing will answer it.
+			pet.IntroStatus, pet.IntroError = "failed", "cancelled"
+			return false
+		}
+		pet.IntroStatus = "pending"
+		return true
+	}
+	if !found {
+		if !hasTurns {
+			return false
+		}
+		if turn, err = s.store.FirstMainTurn(ctx, pet.TaskID); err != nil {
+			return false
+		}
 	}
 	pet.IntroTurnID = turn.ID
 	switch turn.Status {
@@ -679,6 +705,7 @@ func (s *Service) fillOnboardingPetIntro(ctx context.Context, pet *OnboardingPet
 	default:
 		pet.IntroStatus = "pending"
 	}
+	return found
 }
 
 // OnboardingPetStatus is the pet part of the guide alone, without the CLI
@@ -1399,15 +1426,30 @@ type OnboardingPetInput struct {
 	AgyAccountID    string `json:"agy_account_id"`
 	Name            string `json:"name"`
 	Personality     string `json:"personality"`
+	// Settings is the rest of the pet settings page's draft (look, actions,
+	// quiet hours, permissions…). It is saved together with enabling the pet,
+	// in the same step, so the page never has to save a disabled draft first:
+	// that would switch off a pet another tab just woke and cancel its
+	// pending wake. nil keeps every stored setting (the setup guide).
+	Settings *PetSettingsInput `json:"settings,omitempty"`
+	// RetryIntro asks the pet again for its self-introduction after the one
+	// for IntroTurnID failed or came back empty. Nothing else changes; a
+	// request whose introduction is pending, done, or already retried gets
+	// the current state back.
+	RetryIntro  bool   `json:"retry_intro,omitempty"`
+	IntroTurnID string `json:"intro_turn_id,omitempty"`
 }
 
-// ActivateOnboardingPet is a thin wrapper over UpdateOwnerPetSettings: it keeps
-// every stored setting, enables the pet with the chosen model, and lets the
-// existing lazy start send the self-introduction.
+// ActivateOnboardingPet wakes the pet for the first time, once: it enables
+// the pet with the chosen model (and the page's draft when given) and starts
+// the self-introduction. A pet that is already awake is returned as it is,
+// with AlreadyAwake set and nothing saved, so a late or repeated activation
+// (an old tab, a double submit) never overrides the wake in effect.
 func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPetInput) (OnboardingPet, error) {
-	// Seed, save and roll back as one unit: two overlapping activations
-	// (two tabs, a double submit) would otherwise interleave, and the failing
-	// one's rollback would put the template back over the winner's identity.
+	// Check, seed, save and roll back as one unit: two overlapping
+	// activations (two tabs, a double submit) would otherwise both see a
+	// sleeping pet, and the failing one's rollback would put the template
+	// back over the winner's identity.
 	s.onboardingPetMu.Lock()
 	defer s.onboardingPetMu.Unlock()
 	if _, err := s.ensurePetWorkspace(ctx); err != nil {
@@ -1416,6 +1458,13 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
 	if err != nil {
 		return OnboardingPet{}, err
+	}
+	if input.RetryIntro {
+		return s.retryOnboardingPetIntroLocked(ctx, assistant, strings.TrimSpace(input.IntroTurnID))
+	}
+	if current := s.onboardingPet(ctx); current.Activated {
+		current.AlreadyAwake = true
+		return current, nil
 	}
 	source, ok := domain.NormalizeModelSource(input.ModelSource)
 	if !ok {
@@ -1428,6 +1477,9 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 	// A host-login runtime is checked against the pet workspace's saved probe;
 	// refresh it when it predates a CLI installed after AHA started.
 	runtimeWorkspaceID := emptyAs(strings.TrimSpace(assistant.PetWorkspaceID), petWorkspaceID)
+	if input.Settings != nil && strings.TrimSpace(input.Settings.WorkspaceID) != "" {
+		runtimeWorkspaceID = strings.TrimSpace(input.Settings.WorkspaceID)
+	}
 	if source == domain.ModelSourceAgyNative || source == domain.ModelSourceClaudeNative || source == domain.ModelSourceOfficial {
 		if workspace, err := s.store.Workspace(ctx, runtimeWorkspaceID); err == nil && onboardingLocalWorkspace(workspace) {
 			backend := map[string]string{domain.ModelSourceAgyNative: "agy", domain.ModelSourceClaudeNative: "claude", domain.ModelSourceOfficial: "codex"}[source]
@@ -1438,15 +1490,22 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 	}
 	claudeAccountID, agyAccountID := strings.TrimSpace(input.ClaudeAccountID), strings.TrimSpace(input.AgyAccountID)
 	settings := PetSettingsInput{
-		Enabled: true, WorkspaceID: runtimeWorkspaceID,
-		PetModelSource: source, PetModelID: strings.TrimSpace(input.ModelID), PetWireModel: strings.TrimSpace(input.WireModel),
-		PetCodexAccountID:  strings.TrimSpace(input.CodexAccountID),
-		PetClaudeAccountID: &claudeAccountID, PetAgyAccountID: &agyAccountID,
 		Actions: assistant.PetActions, IdleMinutes: assistant.PetIdleMinutes,
 		QuietStart: assistant.PetQuietStart, QuietEnd: assistant.PetQuietEnd, HourlyLimit: assistant.PetHourlyLimit,
 	}
-	quiet := assistant.PetQuietEnabled
-	settings.QuietEnabled = &quiet
+	if input.Settings != nil {
+		settings = *input.Settings
+	}
+	// The model choice and enabling always come from the activation itself.
+	settings.Enabled, settings.WorkspaceID = true, runtimeWorkspaceID
+	settings.BrainModelID, settings.ChatModelID = "", ""
+	settings.PetModelSource, settings.PetModelID, settings.PetWireModel = source, strings.TrimSpace(input.ModelID), strings.TrimSpace(input.WireModel)
+	settings.PetCodexAccountID = strings.TrimSpace(input.CodexAccountID)
+	settings.PetClaudeAccountID, settings.PetAgyAccountID = &claudeAccountID, &agyAccountID
+	if settings.QuietEnabled == nil {
+		quiet := assistant.PetQuietEnabled
+		settings.QuietEnabled = &quiet
+	}
 	if len(settings.Actions) == 0 {
 		settings.Actions = []string{"walk", "jump", "happy", "angry"}
 	}
@@ -1467,6 +1526,44 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 		if restoreIdentity != nil {
 			restoreIdentity()
 		}
+		return OnboardingPet{}, fmt.Errorf("%w: %v", ErrOnboardingPet, err)
+	}
+	// UpdateOwnerPetSettings ends by reading the assistant, which starts the
+	// pet Task and queues the introduction: still under the lock, so an
+	// overlapping activation already finds the pet awake.
+	return s.onboardingPet(ctx), nil
+}
+
+// retryOnboardingPetIntroLocked asks for the self-introduction again, only
+// when the one for turnID failed or came back empty. It never changes a
+// setting, and a pending or done introduction, or one already retried by
+// another tab, is returned as it is. Requires onboardingPetMu.
+func (s *Service) retryOnboardingPetIntroLocked(ctx context.Context, assistant domain.OwnerAssistant, turnID string) (OnboardingPet, error) {
+	pet := s.onboardingPet(ctx)
+	if !assistant.PetEnabled || pet.TaskID == "" {
+		return OnboardingPet{}, fmt.Errorf("%w: pet is not awake", ErrOnboardingPet)
+	}
+	if pet.IntroStatus != "failed" || pet.IntroTurnID != turnID {
+		return pet, nil
+	}
+	// Reopens a finished or failed pet Task the way any later wake does.
+	if _, err := s.ensureOwnerPetTask(ctx, &assistant); err != nil {
+		return OnboardingPet{}, fmt.Errorf("%w: %v", ErrOnboardingPet, err)
+	}
+	s.petTaskMu.Lock()
+	enabled := false
+	if current, err := s.store.OwnerAssistant(ctx, assistant.ID); err == nil {
+		enabled = current.PetEnabled
+	}
+	var err error
+	if enabled {
+		_, err = s.enqueuePetWake(ctx, pet.TaskID, petTaskIntro, domain.PetWake{Kind: domain.PetWakeAutonomous})
+	}
+	s.petTaskMu.Unlock()
+	if !enabled {
+		return OnboardingPet{}, fmt.Errorf("%w: pet is not awake", ErrOnboardingPet)
+	}
+	if err != nil {
 		return OnboardingPet{}, fmt.Errorf("%w: %v", ErrOnboardingPet, err)
 	}
 	return s.onboardingPet(ctx), nil

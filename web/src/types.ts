@@ -525,6 +525,8 @@ export interface OnboardingPet {
   enabled: boolean; model_configured: boolean; model_available: boolean; model_label?: string; reason?: string;
   activated: boolean; name?: string; task_id?: string;
   intro_status?: "" | "pending" | "done" | "failed"; intro?: string; intro_error?: string; intro_turn_id?: string;
+  /** Set on an activation that found the pet already awake: nothing was saved. */
+  already_awake?: boolean;
 }
 
 /** Account usability of a configured model, measured by one real call. */

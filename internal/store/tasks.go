@@ -982,6 +982,30 @@ func (s *Store) FirstMainTurn(ctx context.Context, taskID string) (domain.Turn, 
 	return scanTurn(s.db.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE task_id=? AND agent_id='main' ORDER BY sequence LIMIT 1`, taskID))
 }
 
+// LatestInboxRequestTurn finds the newest request with exactly this content
+// and source in a Task's main inbox, and the Turn that answered it. found is
+// false when there is no such request; turn.ID stays empty while the request
+// waits for a Turn (status tells pending from cancelled).
+func (s *Store) LatestInboxRequestTurn(ctx context.Context, taskID, sourceKind, content string) (status string, turn domain.Turn, found bool, err error) {
+	var batchID string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT status,batch_id FROM agent_inbox
+		WHERE task_id=? AND target_agent_id='main' AND source_kind=? AND content=?
+		ORDER BY sequence DESC LIMIT 1`, taskID, sourceKind, content).Scan(&status, &batchID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", domain.Turn{}, false, nil
+	}
+	if err != nil || batchID == "" {
+		return status, domain.Turn{}, err == nil, err
+	}
+	turn, err = scanTurn(s.db.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns
+		WHERE task_id=? AND agent_id='main' AND inbox_batch_id=? ORDER BY sequence DESC LIMIT 1`, taskID, batchID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return status, domain.Turn{}, true, nil
+	}
+	return status, turn, err == nil, err
+}
+
 func (s *Store) ListTurns(ctx context.Context, taskID string) ([]domain.Turn, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE task_id=? ORDER BY sequence`, taskID)
 	if err != nil {

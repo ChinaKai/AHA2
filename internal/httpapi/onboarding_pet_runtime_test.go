@@ -176,6 +176,18 @@ func (f onboardingAgyPetFixture) movePetTo(t *testing.T, agyProbe map[string]any
 	}
 }
 
+// switchOff turns the pet off through the normal settings API. A wake only
+// applies its selection to a sleeping pet (an awake one is returned as it is),
+// so a test that wakes with one selection after another switches off first.
+func (f onboardingAgyPetFixture) switchOff(t *testing.T) {
+	t.Helper()
+	response := requestJSON(t, f.client, http.MethodPut, f.base+"/api/v1/pet/settings", map[string]any{"enabled": false, "actions": []string{"walk"}}, f.csrf)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("switch the pet off: %d", response.StatusCode)
+	}
+}
+
 func (f onboardingAgyPetFixture) wake(t *testing.T, payload map[string]any) int {
 	t.Helper()
 	response := requestJSON(t, f.client, http.MethodPost, f.base+"/api/v1/onboarding/pet", payload, f.csrf)
@@ -247,6 +259,7 @@ func TestOnboardingHTTPAgyPetOnSSHWithoutLocalCLI(t *testing.T) {
 		if status := f.wake(t, payload); status != http.StatusOK {
 			t.Fatalf("waking the pet with %v: %d, want 200", payload, status)
 		}
+		f.switchOff(t)
 	}
 }
 
@@ -345,6 +358,7 @@ func TestOnboardingHTTPPetAcceptsGuideWakePayload(t *testing.T) {
 		if source.ModelSource == domain.ModelSourceProvider && assistant.BrainModelID != source.ModelID {
 			t.Fatalf("%s: pet model = %q", source.Key, assistant.BrainModelID)
 		}
+		f.switchOff(t)
 	}
 	for key, seen := range want {
 		if !seen {
@@ -381,6 +395,7 @@ func TestOnboardingHTTPPetChecksBackendAndAccountMode(t *testing.T) {
 	if assistant.PetAgyAccountID != "" {
 		t.Fatalf("account_mode=workspace kept the managed account %q", assistant.PetAgyAccountID)
 	}
+	f.switchOff(t)
 	status, body = f.wakeBody(t, map[string]any{"model_source": "agy_native", "wire_model": "default", "backend": "agy",
 		"account_mode": "managed", "agy_account_id": "agy-managed"})
 	if status != http.StatusOK {
@@ -443,6 +458,7 @@ func TestOnboardingHTTPPetAccountModeBoundaries(t *testing.T) {
 		{"model_source": "official", "wire_model": "gpt-5", "backend": "codex", "account_mode": "managed", "codex_account_id": "codex-managed"},
 		{"model_source": "agy_native", "wire_model": "default"},
 	} {
+		f.switchOff(t)
 		if status, body := f.wakeBody(t, payload); status != http.StatusOK {
 			t.Fatalf("waking the pet with %v: %d %v", payload, status, body)
 		}

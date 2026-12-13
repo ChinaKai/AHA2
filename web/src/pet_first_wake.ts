@@ -5,12 +5,15 @@ import type {OnboardingPet} from "./types.js";
 
 // The pet settings page's first wake (task-1106). Until the pet has woken
 // once, the page gets what only the first wake needs: an optional name and
-// personality, and "Save and wake" next to the owner's own Enable switch. It
-// saves the page's draft, then wakes the pet through the same activation the
-// setup guide used (POST /api/v1/onboarding/pet), and shows the
-// self-introduction that wake really produced: pending while it is written,
-// its own text when done, the error when it failed. Never an older reply and
-// never made-up text. Everything else on the page stays as it was.
+// personality, and "Save and wake" next to the owner's own Enable switch. One
+// request (POST /api/v1/onboarding/pet) carries the page's draft and the
+// model: the server saves and enables in one step, and when the pet is
+// already awake (another tab woke it) it saves nothing and returns that wake.
+// The page never saves a disabled draft first, so it cannot switch off a pet
+// another tab woke or cancel its pending wake. It shows the self-introduction
+// that wake really produced: pending while it is written, its own text when
+// done, the error and a retry when it failed or came back empty. Never an
+// older reply and never made-up text. Everything else on the page stays.
 
 const copy: Record<string, Record<string, string>> = {
   "zh-CN": {
@@ -26,8 +29,11 @@ const copy: Record<string, Record<string, string>> = {
     woke: "宠物已唤醒。",
     pending: "正在写自我介绍…第一次回复可能要几十秒。可以先继续，不用等。",
     slow: "自我介绍还在生成。可以先继续，稍后在右下角或宠物工作台看它的回复。",
-    introFailed: "这次自我介绍没有生成成功：{message}。宠物已经启用，可以先继续，稍后再和它聊天。",
+    introFailed: "这次自我介绍没有生成成功：{message}。宠物已经启用，可以请它再介绍一次，或先继续。",
     introOld: "它之前已经做过自我介绍，这次没有生成新的介绍。",
+    retry: "请它再介绍一次",
+    retryFailed: "没能再请它介绍：{message}。可以再试一次。",
+    already: "宠物已经在别的页面唤醒，这里的改动没有保存；下面是那次唤醒的结果。",
     unknown: "原因未知",
     where: "以后找它：点页面右下角的宠物和它聊天，或从侧栏「宠物」打开宠物工作台。",
     introLabel: "宠物的自我介绍",
@@ -45,8 +51,11 @@ const copy: Record<string, Record<string, string>> = {
     woke: "Your pet is awake.",
     pending: "Writing its introduction… The first reply can take up to a minute. You can go on without waiting.",
     slow: "The introduction is still being written. Go on; its reply shows up at the bottom right and in the pet workbench.",
-    introFailed: "The introduction didn't come through: {message}. Your pet is enabled; go on and chat with it later.",
+    introFailed: "The introduction didn't come through: {message}. Your pet is enabled; ask it again, or go on.",
     introOld: "Your pet introduced itself before, so this wake wrote no new introduction.",
+    retry: "Ask it again",
+    retryFailed: "Couldn't ask again: {message}. Try once more.",
+    already: "Your pet was already woken in another tab, so nothing here was saved. Below is that wake.",
     unknown: "unknown reason",
     where: "To find it later, choose the pet at the bottom right to chat, or open the pet workbench from Pet in the sidebar.",
     introLabel: "Your pet's introduction",
@@ -80,16 +89,46 @@ export interface PetFirstWakeHooks {
 
 /** The source the guide's first step chose, kept for the pet (sessionStorage). */
 export const PET_SOURCE_KEY = "aha2.onboarding.pet-source";
+/** This tab's wake: only the introduction Turn before it and when it began. */
+const WAKE_KEY = "aha2.pet.first-wake";
 const POLL_MS = 2000;
 const SLOW_MS = 180000;
+const MODEL_KEYS = ["pet_model_source", "pet_model_id", "pet_wire_model", "pet_codex_account_id", "pet_claude_account_id", "pet_agy_account_id"] as const;
 
 type IntroView = {state: "pending" | "slow" | "done" | "failed" | "old"; text: string};
 
-// One wake per page load: it outlives the settings page being left and
-// opened again, so its introduction keeps showing until the page reloads.
-let wake: {before: string; startedAt: number; intro: IntroView; timer: number} | null = null;
+// One wake per tab: it outlives the settings page being left and opened
+// again, and a reload picks it up from WAKE_KEY and the server's answer, so
+// its introduction keeps showing. turn is the introduction Turn last seen
+// (what a retry names); already marks a wake another tab made.
+let wake: {before: string; startedAt: number; intro: IntroView; timer: number; turn: string; already: boolean} | null = null;
 let busy = false;
+let retrying = false;
 let mounts = 0;
+
+function readMarker(): {before: string; at: number} | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(WAKE_KEY) || "null");
+    return value && typeof value.before === "string" && Number.isFinite(value.at) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeMarker(value: {before: string; at: number} | null): void {
+  try {
+    if (value) sessionStorage.setItem(WAKE_KEY, JSON.stringify(value));
+    else sessionStorage.removeItem(WAKE_KEY);
+  } catch { /* the wake still shows until the page reloads */ }
+}
+
+function modelKey(draft: PetSettingsDraft): string {
+  return MODEL_KEYS.map(key => String(draft[key] ?? "")).join("\u0000");
+}
+
+function startWake(pet: OnboardingPet, before: string, startedAt: number, already: boolean): void {
+  wake = {before, startedAt, intro: introView(pet, before, Date.now() - startedAt), timer: 0, turn: pet.intro_turn_id || "", already};
+}
 
 // Rejects when the answer has no pet, like a failed read.
 function readStatus(): Promise<OnboardingPet> {
@@ -153,23 +192,43 @@ export function mountPetFirstWake(panel: HTMLElement, hooks: PetFirstWakeHooks):
     return;
   }
   setState(host, "idle");
+  // The model as the page drew it. A choice the owner makes while the status
+  // read is slow is theirs: the late answer must not replace it.
+  const drawn = modelKey(hooks.read());
+  let picked = false;
+  const onPick = (event: Event) => {
+    if ((event.target as HTMLElement | null)?.id?.startsWith("pet-model")) picked = true;
+  };
+  panel.addEventListener("change", onPick, true);
   void readStatus().then(pet => {
+    panel.removeEventListener("change", onPick, true);
     if (mount !== mounts || wake) return;
+    const marker = readMarker();
     if (pet.activated) {
-      identityHost.hidden = host.hidden = true;
+      identityHost.hidden = true;
+      if (marker) {
+        // Reloaded while (or after) this tab woke the pet: show that wake's
+        // introduction from the server, not the plain settings page.
+        startWake(pet, marker.before, marker.at, false);
+        showWoke(panel, host);
+        return;
+      }
+      host.hidden = true;
       setState(host, "awake");
       return;
     }
+    if (marker) writeMarker(null);
     identityHost.hidden = host.hidden = false;
     // Keep a working choice; otherwise start from the guide's first step.
     const source = storedSource();
-    if (source && (!pet.model_configured || !pet.model_available)) {
+    if (source && (!pet.model_configured || !pet.model_available) && !picked && modelKey(hooks.read()) === drawn) {
       const accountID = source.model_source === "claude_native" ? source.claude_account_id
         : source.model_source === "agy_native" ? source.agy_account_id : source.codex_account_id;
       hooks.select({source: source.model_source, modelID: source.model_id || "", wireModel: source.wire_model || "", accountID: accountID || ""});
     }
     syncButton(panel, host);
   }, () => {
+    panel.removeEventListener("change", onPick, true);
     // Without the status the page keeps working as before; the first-wake
     // fields only show once it is known that the pet never woke.
     if (mount === mounts) setState(host, "unknown");
@@ -201,19 +260,28 @@ async function wakePet(panel: HTMLElement, section: HTMLElement, hooks: PetFirst
   try {
     const draft = hooks.read();
     const before = (await readStatus()).intro_turn_id || "";
-    // Save the rest of the page first, still disabled: enabling is the
-    // activation's job, after the name and personality are in place.
-    await api.updatePetSettings({...draft, enabled: false} as Parameters<typeof api.updatePetSettings>[0]);
     const name = panel.querySelector<HTMLInputElement>("#pet-first-name")?.value.trim() || "";
     const personality = panel.querySelector<HTMLInputElement>("#pet-first-personality")?.value.trim() || "";
-    // Exactly the fields the server's OnboardingPetInput declares.
-    await api.request("/api/v1/onboarding/pet", {method: "POST", body: JSON.stringify({
-      backend: "", account_mode: "", model_source: draft.pet_model_source || "", model_id: draft.pet_model_id || "",
+    // Exactly the fields the server's OnboardingPetInput declares; settings
+    // is the rest of the page, saved in the same step as enabling. backend
+    // and account_mode state what the choice is, so the server checks it.
+    const source = draft.pet_model_source || "";
+    const account = source === "claude_native" ? draft.pet_claude_account_id : source === "agy_native" ? draft.pet_agy_account_id : "";
+    const backend = ({official: "codex", claude_native: "claude", agy_native: "agy"} as Record<string, string>)[source] || "";
+    const accountMode = source === "official" ? "managed" : backend ? (account ? "managed" : "workspace") : "";
+    const {pet} = await api.request<{pet: OnboardingPet}>("/api/v1/onboarding/pet", {method: "POST", body: JSON.stringify({
+      backend, account_mode: accountMode, model_source: source, model_id: draft.pet_model_id || "",
       wire_model: draft.pet_wire_model || "", codex_account_id: draft.pet_codex_account_id || "",
       claude_account_id: draft.pet_claude_account_id || "", agy_account_id: draft.pet_agy_account_id || "",
-      name, personality,
+      name, personality, settings: {...draft, enabled: true},
     })});
-    wake = {before, startedAt: Date.now(), intro: {state: "pending", text: t("pending")}, timer: 0};
+    const startedAt = Date.now();
+    // Another tab's wake is shown as it is: its introduction is not "old".
+    const already = Boolean(pet?.already_awake);
+    const from = already ? "" : before;
+    if (pet) startWake(pet, from, startedAt, already);
+    else wake = {before, startedAt, intro: {state: "pending", text: t("pending")}, timer: 0, turn: "", already};
+    writeMarker({before: from, at: startedAt});
     busy = false;
     await hooks.done().catch(() => {});
     panel.querySelector<HTMLElement>("#pet-first-identity")?.setAttribute("hidden", "");
@@ -235,7 +303,7 @@ function showWoke(panel: HTMLElement, section: HTMLElement): void {
   section.querySelector<HTMLElement>("#pet-first-wake-button")!.hidden = true;
   const status = section.querySelector<HTMLElement>("#pet-first-wake-status")!;
   status.classList.remove("error");
-  status.textContent = t("woke");
+  status.textContent = wake.already ? t("already") : t("woke");
   renderIntro(panel, section);
   if (wake.intro.state === "pending" || wake.intro.state === "slow") poll(panel, section);
 }
@@ -245,15 +313,50 @@ function renderIntro(panel: HTMLElement, section: HTMLElement): void {
   if (!wake) return;
   const art = panel.querySelector(".pet-character-option.active .assistant-character-preview")?.innerHTML || "";
   const waiting = wake.intro.state === "pending" || wake.intro.state === "slow";
+  const failed = wake.intro.state === "failed";
   const html = `<span class="pet-first-intro-art" aria-hidden="true">${art}</span>
-    <div class="pet-first-intro-bubble${waiting ? " waiting" : ""}${wake.intro.state === "failed" ? " error" : ""}" role="status" aria-live="polite" aria-label="${escapeHTML(t("introLabel"))}" data-intro-state="${wake.intro.state}"><p></p></div>
+    <div class="pet-first-intro-bubble${waiting ? " waiting" : ""}${failed ? " error" : ""}" role="status" aria-live="polite" aria-label="${escapeHTML(t("introLabel"))}" data-intro-state="${wake.intro.state}"><p></p>${failed ? `<button type="button" class="secondary" id="pet-first-intro-retry">${t("retry")}</button>` : ""}</div>
     <p class="assistant-settings-note pet-first-where">${t("where")}</p>`;
   if (intro.dataset.rendered !== html) {
     intro.dataset.rendered = html;
     intro.innerHTML = html;
+    intro.querySelector("#pet-first-intro-retry")?.addEventListener("click", () => void retryIntro(panel, section));
   }
   intro.querySelector("p")!.textContent = wake.intro.text;
+  const retry = intro.querySelector<HTMLButtonElement>("#pet-first-intro-retry");
+  if (retry) retry.disabled = retrying;
   intro.hidden = false;
+}
+
+// Asks for the introduction again, for the Turn that failed. The server
+// starts one new request only if that Turn is still the failed one, so a
+// second tab or a double click gets the current state back instead.
+async function retryIntro(panel: HTMLElement, section: HTMLElement): Promise<void> {
+  if (!wake || retrying || wake.intro.state !== "failed") return;
+  retrying = true;
+  renderIntro(panel, section);
+  try {
+    const {pet} = await api.request<{pet: OnboardingPet}>("/api/v1/onboarding/pet", {method: "POST",
+      body: JSON.stringify({retry_intro: true, intro_turn_id: wake.turn})});
+    retrying = false;
+    if (!wake) return;
+    if (pet) {
+      if (pet.intro_turn_id !== wake.turn || pet.intro_status !== "failed") wake.startedAt = Date.now();
+      wake.turn = pet.intro_turn_id || "";
+      wake.intro = introView(pet, wake.before, Date.now() - wake.startedAt);
+    }
+    if (section.isConnected) {
+      renderIntro(panel, section);
+      if (wake.intro.state === "pending" || wake.intro.state === "slow") poll(panel, section);
+    }
+  } catch (error) {
+    retrying = false;
+    if (!wake) return;
+    if (section.isConnected) {
+      renderIntro(panel, section);
+      section.querySelector<HTMLElement>("#pet-first-intro p")!.textContent = t("retryFailed", {message: error instanceof Error ? error.message : String(error)});
+    }
+  }
 }
 
 function poll(panel: HTMLElement, section: HTMLElement): void {
@@ -264,7 +367,10 @@ function poll(panel: HTMLElement, section: HTMLElement): void {
     let pet: OnboardingPet | null = null;
     try { pet = await readStatus(); } catch { /* try again on the next round */ }
     if (!wake) return;
-    if (pet) wake.intro = introView(pet, wake.before, Date.now() - wake.startedAt);
+    if (pet) {
+      wake.turn = pet.intro_turn_id || "";
+      wake.intro = introView(pet, wake.before, Date.now() - wake.startedAt);
+    }
     // Keep going while the page shows it; a later open picks it up again.
     if (section.isConnected) renderIntro(panel, section);
     if ((wake.intro.state === "pending" || wake.intro.state === "slow") && section.isConnected) poll(panel, section);
