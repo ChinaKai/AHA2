@@ -81,6 +81,10 @@ test("an unavailable group is listed and unbindable but shows no contacts form",
   // The usable group still opens with its form.
   const other = panel.renderTaskChannelPanel(view({...result, selected_conversation_id: "b1", details_unavailable: ""}));
   assert.match(other, /id="task-channel-contacts-form" data-conversation-id="b1"/);
+  // Only the server's explicit flag hides the form: an older server's route
+  // without a status keeps it.
+  const legacy = panel.renderTaskChannelPanel(view({...result, details_unavailable: undefined}));
+  assert.match(legacy, /id="task-channel-contacts-form" data-conversation-id="a1"/);
 });
 
 test("an older server's single route still renders", () => {
