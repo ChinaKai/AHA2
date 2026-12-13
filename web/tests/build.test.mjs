@@ -3000,7 +3000,10 @@ test("task creation supports manual draft and explicit start", async () => {
   assert.match(main, /if \(state\.selectedTask\.task\.status === "draft"\) \{[\s\S]{0,160}state\.taskContext = null;[\s\S]{0,80}render\(\);[\s\S]{0,80}return;/);
   assert.doesNotMatch(main, /id="task-clone-source"/);
   assert.doesNotMatch(main, /旧任务配置/);
-  assert.doesNotMatch(main, /clone_warnings/);
+  // Continuing channels is its own lazy module: the pick is checked before
+  // the create request, and a warning after the Task exists says it was created.
+  assert.match(main, /taskChannelHandoffPayload\(handoff, String\(payload\.start_mode/);
+  assert.match(main, /result\.clone_warnings\?\.length\) setMessage\("error"/);
   assert.match(api, /\/tasks\/\$\{encodeURIComponent\(id\)\}\/start/);
 });
 
@@ -3515,7 +3518,7 @@ test("task channel page is a compact member picker with pending approvals", asyn
     'id="task-channel-select-all"',
     'id="task-channel-clear"',
     'id="task-channel-member-count"',
-    "已选 ${result.contacts.length} / 共 ${result.members.length}",
+    "已选 ${draft ? selectedCount : result.contacts.length} / 共 ${result.members.length}",
     'class="task-channel-member-role"',
     'name="role_${escapeHTML(member.identity_link_id)}"',
   ]) {

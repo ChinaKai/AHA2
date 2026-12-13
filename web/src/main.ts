@@ -446,6 +446,8 @@ function bindTaskMailPanel(...args: Parameters<MailTaskPageModule["bindTaskMailP
 
 type TaskChannelPanelModule = typeof import("./task_channel_panel.js");
 const taskChannelPanelPage = createLazyPage<TaskChannelPanelModule>("task-channel", () => import("./task_channel_panel.js"), {onChange: () => render()});
+type TaskChannelHandoffModule = typeof import("./task_channel_handoff.js");
+const taskChannelHandoffPage = createLazyPage<TaskChannelHandoffModule>("task-channel-handoff", () => import("./task_channel_handoff.js"));
 
 type MCPPageModule = typeof import("./mcp_page.js");
 const mcpPage = createLazyPage<MCPPageModule>("mcp", () => import("./mcp_page.js"), {onChange: () => render()});
@@ -2342,6 +2344,8 @@ async function showTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boole
   taskSkillsDirty = false;
   syncTaskWorkspaces();
   dialog.showModal();
+  const handoff = dialog.querySelector<HTMLElement>("#task-channel-handoff");
+  if (handoff) void taskChannelHandoffPage.load().then(module => module?.mountTaskChannelHandoff(handoff)).catch(() => undefined);
   if (draft) {
     const title = dialog.querySelector<HTMLInputElement>('[name="title"]')!;
     title.value = draft.title;
@@ -6053,6 +6057,7 @@ function taskDialog(): string {
         <h3>任务设置</h3>
         <div class="two"><label>协作模式<select name="collaboration_mode"><option value="auto">Auto</option><option value="single">Single</option></select></label><label>最大 Agent 数<input name="max_agents" type="number" min="1" value="3"></label></div>
         <label>Knowledge<select name="knowledge_policy"><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
+        <div id="task-channel-handoff" class="task-handoff" hidden></div>
         <div id="task-git-isolation"><label>任务隔离<select name="isolation" id="task-isolation"><option value="inplace" selected>原地执行（默认）</option><option value="worktree">独立 Worktree</option></select></label><div id="task-worktree-settings"><label>Worktree 根目录<input name="worktree_dir" id="task-worktree-dir" placeholder="默认：仓库上一级/.aha2-worktrees"></label><div class="field-help">系统会在根目录下追加 Task ID；切换为原地执行后不使用此配置。</div></div><div class="two" id="task-branches"><label>目标分支<input name="target_branch" placeholder="默认当前分支"></label><label>任务分支<input name="task_branch" placeholder="aha/task-name"></label></div></div>
       </section>
     </div>
@@ -8571,8 +8576,14 @@ function bindCommon(): void {
       availableMCPIDs: [...document.querySelectorAll<HTMLInputElement>('#task-mcp-fold input[name="mcp_server_ids"]')].map(input => input.value),
     });
     if (configErrors.length) throw new Error(configErrors[0]);
+    // Channels to continue are checked before the Task is created, so an
+    // empty or stale pick is reported here and nothing is left behind.
+    const handoff = document.querySelector<HTMLElement>("#task-channel-handoff");
+    const handoffModule = taskChannelHandoffPage.loaded();
+    const channelHandoff = handoff && handoffModule ? await handoffModule.taskChannelHandoffPayload(handoff, String(payload.start_mode || "")) : {};
     const result = await api.createTask({
       ...taskPayload,
+      ...channelHandoff,
       ...account,
       skill_ids: form.getAll("skill_ids").map(String),
       apply_auto_skills: false,
@@ -8582,6 +8593,11 @@ function bindCommon(): void {
       ...fastModePayload("task"),
       stream_idle_timeout_ms: Number(streamIdleTimeoutSeconds || 120) * 1000,
       stream_max_retries: Number(payload.stream_max_retries || 0),
+    }).catch(async (error: unknown) => {
+      // The server refused the handoff before creating anything; show the
+      // source's current channels so the owner can pick again.
+      if (handoff && handoffModule && "clone_channel" in channelHandoff) await handoffModule.refreshTaskChannelHandoff(handoff);
+      throw error;
     });
     try {
       commandPaletteStorage()?.setItem(recentTaskProjectKey, payload.project_id);
@@ -8592,6 +8608,8 @@ function bindCommon(): void {
     setMessage("notice", result.task.status === "draft" ? "任务草稿已创建，可先完成配置" : "任务已创建并启动");
     await openTask(result.task.id);
     if (result.start_error) setMessage("error", `Task 已创建，但首个 Turn 启动失败：${result.start_error}`);
+    // The Task exists now; say so, so a failed handoff is not retried as a second create.
+    if (result.clone_warnings?.length) setMessage("error", `${tr("任务已创建，但渠道未转移")}：${result.clone_warnings.join("；")}`);
   }, "创建中", false);
   document.querySelector<HTMLElement>("#start-task")?.addEventListener("click", () => {
     if (!state.selectedTask) return;

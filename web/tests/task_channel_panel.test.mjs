@@ -154,3 +154,12 @@ test("an unsaved contact draft is redrawn only for its own Task, group and route
   assert.doesNotMatch(panel.renderTaskChannelPanel(view(withContacts("b1"), {taskID: "task-2"})), /data-draft-pending|data-draft-discarded/);
   assert.doesNotMatch(panel.renderTaskChannelPanel(view(withContacts("b1"))), /data-draft-pending|data-draft-discarded/);
 });
+
+test("handoff choices tell same-name groups apart by a stable suffix", async () => {
+  const handoff = await import(pathToFileURL(resolve(root, "build", "task_channel_handoff.js")));
+  const target = (id, instance, name, kind = GROUP) => ({route_id: `route-${id}`, conversation_id: id, instance_name: instance, endpoint_kind: kind, display_name: name});
+  assert.deepEqual(handoff.handoffTargetLabels([
+    target("conv-0000a1", "飞书 A", "研发群"), target("conv-0000a2", "飞书 A", "研发群"),
+    target("conv-0000b1", "飞书 B", "研发群"), target("dm-1", "飞书 A", "", "assistant_dm"),
+  ]), ["飞书 A · 群聊 · 研发群 · #0000a1", "飞书 A · 群聊 · 研发群 · #0000a2", "飞书 B · 群聊 · 研发群", "飞书 A · 私聊 · Owner 私聊"]);
+});

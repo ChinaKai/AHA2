@@ -822,7 +822,7 @@ class APIClient {
     return this.request(`/api/v1/tasks${query.size ? `?${query}` : ""}`);
   }
 
-  taskCloneSources(): Promise<{tasks: Task[]}> {
+  taskCloneSources(): Promise<{tasks: Task[]; channel_routes?: Record<string, import("./types").TaskChannelRouteTarget[]>}> {
     return this.request("/api/v1/task-clone-sources");
   }
 
