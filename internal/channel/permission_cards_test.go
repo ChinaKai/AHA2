@@ -25,12 +25,14 @@ type permissionCardFixture struct {
 	task         domain.Task
 	identity     domain.ChannelIdentityLink
 	now          time.Time
+	path         string
 }
 
 func newPermissionCardFixture(t *testing.T, executor app.Executor) *permissionCardFixture {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	path := filepath.Join(t.TempDir(), "aha2.db")
+	database, err := store.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +123,7 @@ func newPermissionCardFixture(t *testing.T, executor app.Executor) *permissionCa
 	return &permissionCardFixture{
 		ctx: ctx, database: database, appService: appService,
 		service:  New(Config{Store: database, App: appService, Secrets: secretStore, DataDir: t.TempDir()}),
-		instance: instance, conversation: conversation, task: task, identity: identity, now: now,
+		instance: instance, conversation: conversation, task: task, identity: identity, now: now, path: path,
 	}
 }
 

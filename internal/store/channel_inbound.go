@@ -401,10 +401,14 @@ func (s *Store) UpdateChannelConversationDisplayName(ctx context.Context, id, di
 }
 
 func (s *Store) ActiveChannelTaskRoute(ctx context.Context, conversationID string) (domain.ChannelTaskRoute, error) {
+	return activeChannelTaskRouteTx(ctx, s.db, conversationID)
+}
+
+func activeChannelTaskRouteTx(ctx context.Context, q rowQueryer, conversationID string) (domain.ChannelTaskRoute, error) {
 	var item domain.ChannelTaskRoute
 	var pendingAction sql.NullString
 	var activated, exited string
-	err := s.db.QueryRowContext(ctx, `SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason FROM channel_task_routes WHERE conversation_id=? AND state='active'`, conversationID).
+	err := q.QueryRowContext(ctx, `SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason FROM channel_task_routes WHERE conversation_id=? AND state='active'`, conversationID).
 		Scan(&item.ID, &item.InstanceID, &item.ConversationID, &item.TargetTaskID, &item.State, &item.Revision, &pendingAction, &activated, &exited, &item.ExitReason)
 	if pendingAction.Valid {
 		item.PendingActionID = pendingAction.String
