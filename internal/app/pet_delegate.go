@@ -809,7 +809,7 @@ func (s *Service) executePetApproval(ctx context.Context, item domain.PetApprova
 		if s.petChannels == nil {
 			return fmt.Errorf("渠道运行时不可用")
 		}
-		routeID, conversationID, err := s.petChannelSendTarget(ctx, item, payload.TaskID, payload.ConversationID, payload.RouteID)
+		routeID, conversationID, err := petChannelSendTarget(payload.ConversationID, payload.RouteID)
 		if err != nil {
 			return err
 		}
@@ -1120,21 +1120,12 @@ func (s *Service) PetPendingApprovalCount(ctx context.Context) (int, error) {
 }
 
 // petChannelSendTarget returns the binding an approved send may use. Current
-// approvals name it. Approvals created before multi-group binding name none;
-// such an approval may only use the Task's single binding when that binding
-// already existed when the approval was created, so it cannot reach a group
-// bound later. Anything else has to be requested again.
-func (s *Service) petChannelSendTarget(ctx context.Context, item domain.PetApproval, taskID, conversationID, routeID string) (string, string, error) {
-	if strings.TrimSpace(routeID) != "" {
-		return routeID, conversationID, nil
+// approvals name it. One that names none (created before bindings were
+// recorded) cannot be matched to a binding by time or by the number of bound
+// groups, so it is refused and has to be requested again.
+func petChannelSendTarget(conversationID, routeID string) (string, string, error) {
+	if strings.TrimSpace(routeID) == "" {
+		return "", "", fmt.Errorf("这条发送审批没有记录目标群的绑定，无法确认它对应哪次绑定；请重新申请发送")
 	}
-	routes, err := s.store.ActiveChannelTaskRoutesForTask(ctx, taskID)
-	if err != nil {
-		return "", "", err
-	}
-	if len(routes) != 1 || item.CreatedAt.IsZero() || routes[0].ActivatedAt.After(item.CreatedAt) ||
-		(strings.TrimSpace(conversationID) != "" && routes[0].ConversationID != conversationID) {
-		return "", "", fmt.Errorf("这条发送审批没有记录目标群，无法确认它对应的绑定（任务的群绑定在申请后已变化或有多个群）；请重新申请发送")
-	}
-	return routes[0].ID, routes[0].ConversationID, nil
+	return routeID, conversationID, nil
 }

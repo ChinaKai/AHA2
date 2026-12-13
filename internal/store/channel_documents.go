@@ -196,6 +196,13 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 				(binding.RouteID != "" && provenance.Route.RouteID != "" && provenance.Route.RouteID != binding.RouteID) {
 				return ChannelDocumentWriteScope{}, errors.New("document Turn provenance does not match its active route")
 			}
+			// The input must prove it came in under this binding; an old
+			// record that never named one is refused like a stale reply.
+			if binding.RouteID != "" {
+				if err := checkReceiptBindingTx(ctx, s.db, provenance.ReceiptID, provenance.Route.RouteID, domain.ChannelTaskRoute{ID: binding.RouteID}); err != nil {
+					return ChannelDocumentWriteScope{}, err
+				}
+			}
 			if !checkWrite {
 				continue
 			}

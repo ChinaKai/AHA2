@@ -807,6 +807,11 @@ func validateChannelOutreachThreadAnchor(ctx context.Context, tx *sql.Tx, route 
 			return errors.New("thread anchor receipt belongs to a different Task")
 		}
 	}
+	// The anchor must come from the current binding: an anchor from before the
+	// group was unbound and bound again to the same Task does not qualify.
+	if err := checkTaskReceiptBindingTx(ctx, tx, route.TargetTaskID, receiptID, route); err != nil {
+		return err
+	}
 	payload := decodeJSON(payloadJSON, map[string]any{})
 	if stringValue(payload["thread_id"]) == "" {
 		return errors.New("thread anchor receipt is not in a topic. A thread_id is required. Ordinary quoted replies do not qualify. Use channel_outreach without thread_anchor_receipt_id to post to the group")
@@ -1371,35 +1376,75 @@ var errReceiptFromEarlierBinding = &ChannelRouteError{
 	Message: "这条消息来自该群之前的一次绑定，绑定已变化，不在新绑定上回复",
 }
 
-// checkReceiptBindingTx confirms a receipt belongs to the binding it would be
-// answered on. The route ID comes from the Task inbox context, or else from
-// the group receipt row. A receipt that names neither is accepted only when it
-// arrived after the current binding started; otherwise its binding cannot be
-// confirmed and it is refused.
-func checkReceiptBindingTx(ctx context.Context, tx interface {
+// errReceiptBindingUnknown refuses a record that never named its binding
+// (written before bindings were recorded). Time order, the number of bound
+// groups or the Task alone cannot prove which binding it came from.
+var errReceiptBindingUnknown = &ChannelRouteError{
+	Code:    ChannelRouteErrorRouteChanged,
+	Message: "无法确认这条记录属于该群的当前绑定（旧记录没有记下绑定），不在当前绑定上处理；请在当前绑定下重新发送或重新申请",
+}
+
+type rowQueryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, receiptID, contextRouteID string, route domain.ChannelTaskRoute) error {
-	routeID := strings.TrimSpace(contextRouteID)
-	if routeID == "" {
-		err := tx.QueryRowContext(ctx, `SELECT route_id FROM channel_group_receipts WHERE receipt_id=?`, receiptID).Scan(&routeID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
+}
+
+// channelReceiptContextRouteTx returns the binding recorded on the Task inbox
+// row the receipt was first delivered as (not a later approval continuation
+// that reuses the receipt ID).
+func channelReceiptContextRouteTx(ctx context.Context, q rowQueryer, taskID, receiptID string) (string, error) {
+	var routeID sql.NullString
+	err := q.QueryRowContext(ctx, `
+		SELECT json_extract(payload_json,'$.channel_context.route.route_id') FROM agent_inbox
+		WHERE task_id=? AND json_valid(payload_json)
+		  AND json_extract(payload_json,'$.channel_receipt_id')=?
+		  AND json_type(payload_json,'$.channel_context.permission_request') IS NULL
+		ORDER BY sequence ASC LIMIT 1`, taskID, receiptID).Scan(&routeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
 	}
-	if routeID != "" {
-		if routeID != route.ID {
-			return errReceiptFromEarlierBinding
-		}
-		return nil
+	return strings.TrimSpace(routeID.String), err
+}
+
+// channelReceiptRouteTx returns the binding a receipt arrived under: the
+// route_id its own message context recorded, or else the one on its group
+// receipt row. "" means the binding cannot be proven.
+func channelReceiptRouteTx(ctx context.Context, q rowQueryer, receiptID, contextRouteID string) (string, error) {
+	if routeID := strings.TrimSpace(contextRouteID); routeID != "" {
+		return routeID, nil
 	}
-	var receivedAt string
-	if err := tx.QueryRowContext(ctx, `SELECT received_at FROM channel_inbox_dedup WHERE id=?`, receiptID).Scan(&receivedAt); err != nil {
+	var routeID sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT route_id FROM channel_group_receipts WHERE receipt_id=?`, receiptID).Scan(&routeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return strings.TrimSpace(routeID.String), err
+}
+
+// checkReceiptBindingTx confirms a receipt belongs to the binding it would be
+// answered on. Only a recorded route ID proves it: from the message context,
+// or else from the group receipt row. A receipt that names neither is refused.
+func checkReceiptBindingTx(ctx context.Context, q rowQueryer, receiptID, contextRouteID string, route domain.ChannelTaskRoute) error {
+	routeID, err := channelReceiptRouteTx(ctx, q, receiptID, contextRouteID)
+	if err != nil {
 		return err
 	}
-	if parseTime(receivedAt).Before(route.ActivatedAt) {
-		return errReceiptFromEarlierBinding
+	switch routeID {
+	case "":
+		return errReceiptBindingUnknown
+	case route.ID:
+		return nil
 	}
-	return nil
+	return errReceiptFromEarlierBinding
+}
+
+// checkTaskReceiptBindingTx is checkReceiptBindingTx for a receipt the caller
+// only knows by ID: the route comes from the Task's own inbox row for it.
+func checkTaskReceiptBindingTx(ctx context.Context, q rowQueryer, taskID, receiptID string, route domain.ChannelTaskRoute) error {
+	contextRouteID, err := channelReceiptContextRouteTx(ctx, q, taskID, receiptID)
+	if err != nil {
+		return err
+	}
+	return checkReceiptBindingTx(ctx, q, receiptID, contextRouteID, route)
 }
 
 // ChannelReceiptOnRoute reports whether a Task's inbound receipt arrived under
@@ -1407,25 +1452,8 @@ func checkReceiptBindingTx(ctx context.Context, tx interface {
 // permission continuations use it so an approval made after the group was
 // unbound and bound again does not carry over to the new binding.
 func (s *Store) ChannelReceiptOnRoute(ctx context.Context, taskID, receiptID, routeID string) (bool, error) {
-	route, err := scanChannelTaskRoute(s.db.QueryRowContext(ctx, `
-		SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason
-		FROM channel_task_routes WHERE id=?`, routeID))
-	if err != nil {
-		return false, err
-	}
-	// The receipt's own message, not a later continuation that reuses its ID.
-	var contextRouteID sql.NullString
-	err = s.db.QueryRowContext(ctx, `
-		SELECT json_extract(payload_json,'$.channel_context.route.route_id') FROM agent_inbox
-		WHERE task_id=? AND json_valid(payload_json)
-		  AND json_extract(payload_json,'$.channel_receipt_id')=?
-		  AND json_type(payload_json,'$.channel_context.permission_request') IS NULL
-		ORDER BY sequence ASC LIMIT 1`, taskID, receiptID).Scan(&contextRouteID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	err = checkReceiptBindingTx(ctx, s.db, receiptID, contextRouteID.String, route)
-	if errors.Is(err, errReceiptFromEarlierBinding) || errors.Is(err, sql.ErrNoRows) {
+	err := checkTaskReceiptBindingTx(ctx, s.db, taskID, receiptID, domain.ChannelTaskRoute{ID: routeID})
+	if errors.Is(err, errReceiptFromEarlierBinding) || errors.Is(err, errReceiptBindingUnknown) {
 		return false, nil
 	}
 	return err == nil, err

@@ -54,6 +54,25 @@ func (s *Service) resolveTaskPermissionCardAction(
 	if decision == "" {
 		return fmt.Errorf("invalid permission decision")
 	}
+	// An approval continues on the group's current binding, so the request
+	// must have been raised under it. One from before an unbind and rebind or
+	// a takeover, or an old record that never named its binding, is refused
+	// before anything is decided and has to be raised again. A terminal Task
+	// gets no continuation; its approval is only recorded below.
+	var route domain.ChannelTaskRoute
+	if task, taskErr := s.store.Task(ctx, request.TaskID); decision == "approve" && taskErr == nil && app.TaskAcceptsApprovalResultWake(task.Status) {
+		route, err = s.store.ActiveChannelTaskRoute(ctx, action.ConversationID)
+		if err != nil || route.TargetTaskID != request.TaskID {
+			return fmt.Errorf("这个群已不再绑定该任务，原权限申请不能批准；请在当前绑定下重新申请")
+		}
+		onRoute, routeErr := s.store.ChannelReceiptOnRoute(ctx, request.TaskID, request.InboundReceiptID, route.ID)
+		if routeErr != nil {
+			return routeErr
+		}
+		if !onRoute {
+			return fmt.Errorf("无法确认这条权限申请属于该群的当前绑定，不能批准；请在当前绑定下重新申请")
+		}
+	}
 	resolved, changed, err := s.application.ResolveTaskPermissionRequest(
 		ctx, request.ID, decision, identity.ID, identity.DisplayName, "decided in channel group",
 	)
@@ -120,7 +139,7 @@ func (s *Service) resolveTaskPermissionCardAction(
 			"identity_link_id": identity.ID, "role": "owner",
 			"display_name": identity.DisplayName, "is_bot": false,
 		},
-		"route":              map[string]any{"mode": "task_route", "target_task_id": resolved.TaskID},
+		"route":              map[string]any{"mode": "task_route", "target_task_id": resolved.TaskID, "route_id": route.ID},
 		"inbound_receipt_id": receipt.ID,
 		// The approval Turn answers the applicant's original request, not the
 		// Owner's card click. Keep enough context for the reply to quote that

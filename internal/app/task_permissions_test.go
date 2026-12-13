@@ -134,15 +134,35 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	receipt, _, err := fixture.database.ReceiveChannelInbox(fixture.ctx, domain.ChannelInboxReceipt{
-		ID: "continuation-receipt", InstanceID: instance.ID, ExternalEventID: "continuation-event",
-		EventType: "message", PayloadDigest: "digest", NormalizedPayload: map[string]any{"mentioned_bot": false},
-		State: "processed", ConversationID: conversation.ID, Outcome: "delivered_to_task",
-		OccurredAt: now, ReceivedAt: now, ProcessedAt: now,
-	})
-	if err != nil {
-		t.Fatal(err)
+	// A group message received under the current binding, stored the way
+	// inbound processing stores it (the group receipt row names the binding).
+	// pinned=false leaves out that record, like data from before bindings
+	// were recorded.
+	receive := func(id string, at time.Time, pinned bool) domain.ChannelInboxReceipt {
+		t.Helper()
+		item := domain.ChannelInboxReceipt{
+			ID: id, InstanceID: instance.ID, ExternalEventID: "event-" + id,
+			EventType: "message", PayloadDigest: "digest-" + id, NormalizedPayload: map[string]any{"mentioned_bot": true},
+			State: "processed", ConversationID: conversation.ID, Outcome: "delivered_to_task",
+			OccurredAt: at, ReceivedAt: at, ProcessedAt: at,
+		}
+		var stored domain.ChannelInboxReceipt
+		var err error
+		if pinned {
+			route, routeErr := fixture.database.ActiveChannelTaskRoute(fixture.ctx, conversation.ID)
+			if routeErr != nil {
+				t.Fatal(routeErr)
+			}
+			stored, _, err = fixture.database.ReceiveChannelGroupMessage(fixture.ctx, item, route, domain.ChannelInboundEnvelope{ExternalChatID: conversation.ExternalChatID, MentionedBot: true})
+		} else {
+			stored, _, err = fixture.database.ReceiveChannelInbox(fixture.ctx, item)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
 	}
+	receipt := receive("continuation-receipt", now, true)
 	request, err := fixture.service.CreateTaskPermissionRequest(fixture.ctx, TaskPermissionRequestInput{
 		TaskID: task.ID, InboundReceiptID: receipt.ID, ChannelInstanceID: instance.ID,
 		ChannelConversationID: conversation.ID, ApplicantIdentityLinkID: "continuation-member",
@@ -195,17 +215,9 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 	// A request raised before the group was unbound and bound again cannot be
 	// tied to the new binding: approving it resumes nothing, and the earlier
 	// approval's Turn no longer grants document writes.
-	raise := func(name string, at time.Time) domain.TaskPermissionRequest {
+	raise := func(name string, at time.Time, pinned bool) domain.TaskPermissionRequest {
 		t.Helper()
-		item, _, err := fixture.database.ReceiveChannelInbox(fixture.ctx, domain.ChannelInboxReceipt{
-			ID: "continuation-receipt-" + name, InstanceID: instance.ID, ExternalEventID: "continuation-event-" + name,
-			EventType: "message", PayloadDigest: "digest-" + name, NormalizedPayload: map[string]any{"mentioned_bot": false},
-			State: "processed", ConversationID: conversation.ID, Outcome: "delivered_to_task",
-			OccurredAt: at, ReceivedAt: at, ProcessedAt: at,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		item := receive("continuation-receipt-"+name, at, pinned)
 		request, err := fixture.service.CreateTaskPermissionRequest(fixture.ctx, TaskPermissionRequestInput{
 			TaskID: task.ID, InboundReceiptID: item.ID, ChannelInstanceID: instance.ID,
 			ChannelConversationID: conversation.ID, ApplicantIdentityLinkID: "continuation-member",
@@ -220,7 +232,7 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 		}
 		return approved
 	}
-	stale := raise("before-rebind", now.Add(time.Second))
+	stale := raise("before-rebind", now.Add(time.Second), true)
 	oldRoute, err := fixture.database.ActiveChannelTaskRoute(fixture.ctx, conversation.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -239,8 +251,14 @@ func TestTaskPermissionApprovalContinuationKeepsChannelRoute(t *testing.T) {
 			t.Fatalf("earlier approval still grants writes on the new binding: %+v", scope)
 		}
 	}
+	// A request whose receipt never recorded a binding is refused even though
+	// it arrived after the current binding started.
+	unproven := raise("unproven", now.Add(3*time.Second), false)
+	if _, err := fixture.service.SubmitTaskPermissionApprovalContinuation(fixture.ctx, unproven, "Owner 已批准权限申请，请继续执行。"); err == nil || !strings.Contains(err.Error(), "重新申请") {
+		t.Fatalf("continuation of a request without a recorded binding: %v", err)
+	}
 	// A request raised under the current binding still resumes and writes.
-	fresh := raise("after-rebind", now.Add(3*time.Second))
+	fresh := raise("after-rebind", now.Add(4*time.Second), true)
 	freshTurn, err := fixture.service.SubmitTaskPermissionApprovalContinuation(fixture.ctx, fresh, "Owner 已批准权限申请，请继续执行。")
 	if err != nil {
 		t.Fatal(err)

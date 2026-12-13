@@ -92,9 +92,10 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.ActivateOwnerChannelTaskRoute(
+	firstRoute, err := database.ActivateOwnerChannelTaskRoute(
 		ctx, instance.ID, conversation.ID, task.ID, now,
-	); err != nil {
+	)
+	if err != nil {
 		t.Fatal(err)
 	}
 	actor, err := database.UpsertChannelParticipant(ctx, domain.ChannelIdentityLink{
@@ -116,7 +117,8 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 		"schema": "aha.channel-context/v1", "provider": "feishu", "instance_id": instance.ID,
 		"conversation_id": conversation.ID, "endpoint": endpoint.Kind,
 		"chat_display_name": conversation.DisplayName, "inbound_receipt_id": receiptID, "thread_id": "omt_human",
-		"route": map[string]any{"mode": "task_route", "target_task_id": task.ID},
+		// Inbound processing records the binding the message arrived under.
+		"route": map[string]any{"mode": "task_route", "target_task_id": task.ID, "route_id": firstRoute.ID},
 		"actor": map[string]any{
 			"identity_link_id": actor.ID, "display_name": actor.DisplayName,
 			"role": actor.Role, "is_bot": false,
@@ -593,7 +595,7 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 		"conversation_id": conversation.ID, "endpoint": endpoint.Kind,
 		"chat_display_name":  conversation.DisplayName,
 		"inbound_receipt_id": receiptID,
-		"route":              map[string]any{"mode": "task_route", "target_task_id": task.ID},
+		"route":              map[string]any{"mode": "task_route", "target_task_id": task.ID, "route_id": firstRoute.ID},
 		"actor": map[string]any{
 			"identity_link_id": "", "role": "owner", "display_name": "Owner", "is_bot": false,
 		},
@@ -725,8 +727,8 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	}
 
 	// Receipts written before route IDs were stamped into the Task inbox. The
-	// group receipt row still names the binding; failing that, only a receipt
-	// that arrived after the current binding started can be answered on it.
+	// group receipt row may still name the binding; failing that the binding
+	// cannot be proven, whatever the timing, and the receipt is refused.
 	currentRoute, err := database.ActiveChannelTaskRoute(ctx, conversation.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -788,6 +790,7 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 		receivedAt         time.Time
 	}{
 		{"received-before-rebind", "", now.Add(time.Second)},
+		{"received-after-rebind-without-a-binding", "", now.Add(9 * time.Second)},
 		{"group-row-names-old-binding", pinnedRoute.ID, now.Add(9 * time.Second)},
 	} {
 		receiptID := legacyReceipt(refused.name, refused.receivedAt, refused.groupRouteID)
@@ -802,7 +805,6 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	for _, accepted := range []struct {
 		name, groupRouteID string
 	}{
-		{"received-after-rebind", ""},
 		{"group-row-names-current-binding", currentRoute.ID},
 	} {
 		receiptID := legacyReceipt(accepted.name, now.Add(9*time.Second), accepted.groupRouteID)

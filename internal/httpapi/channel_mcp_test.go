@@ -308,7 +308,7 @@ func seedDocumentChannelInbox(t *testing.T, h *coreMCPHarness, task domain.Task,
 	payload, err := json.Marshal(map[string]any{
 		"channel_context": map[string]any{
 			"instance_id": route.InstanceID, "conversation_id": route.ConversationID,
-			"route": map[string]any{"mode": "task_route", "target_task_id": task.ID},
+			"route": map[string]any{"mode": "task_route", "target_task_id": task.ID, "route_id": route.ID},
 		},
 	})
 	if err != nil {

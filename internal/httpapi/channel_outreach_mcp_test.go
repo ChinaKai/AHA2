@@ -329,6 +329,8 @@ func TestOwnerWebChannelOutreachThreadAnchorMCP(t *testing.T) {
 	seedReceipt("other-task", route.ConversationID, "processed", topic)
 	seedReceipt("other-route", route.ConversationID, "processed", topic)
 	seedReceipt("other-task-message", route.ConversationID, "processed", topic)
+	seedReceipt("earlier-binding", route.ConversationID, "processed", topic)
+	seedReceipt("unproven", route.ConversationID, "processed", topic)
 
 	db, err := sql.Open("sqlite", h.dbPath)
 	if err != nil {
@@ -338,10 +340,31 @@ func TestOwnerWebChannelOutreachThreadAnchorMCP(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO channel_group_receipts
 		(receipt_id,conversation_id,route_id,target_task_id,thread_id,batch_id,ready_ms)
 		VALUES ('topic',?,?,?,'omt_topic','old-batch',0),
+		       ('root-only',?,?,?,'','old-batch',0),
+		       ('other-topic',?,?,?,'omt_other_topic','old-batch',0),
+		       ('no-topic',?,?,?,'','old-batch',0),
 		       ('other-task',?,NULL,?,'omt_topic','old-batch',0),
-		       ('other-route',?,?,'','omt_topic','old-batch',0)`,
+		       ('other-route',?,?,'','omt_topic','old-batch',0),
+		       ('unproven',?,NULL,?,'omt_topic','old-batch',0)`,
 		route.ConversationID, route.ID, task.ID,
-		route.ConversationID, foreignTask.ID, route.ConversationID, foreignRoute.ID); err != nil {
+		route.ConversationID, route.ID, task.ID,
+		route.ConversationID, route.ID, task.ID,
+		route.ConversationID, route.ID, task.ID,
+		route.ConversationID, foreignTask.ID, route.ConversationID, foreignRoute.ID,
+		route.ConversationID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	// An anchor received while the group was bound to the same Task before an
+	// unbind and rebind belongs to that earlier binding, not the current one.
+	if _, err := db.Exec(`INSERT INTO channel_task_routes
+		(id,instance_id,conversation_id,target_task_id,state,revision,activated_at,exited_at,exit_reason)
+		VALUES ('earlier-route',?,?,?,'exited',1,?,?,'unbound')`,
+		route.InstanceID, route.ConversationID, task.ID, now.Add(-time.Hour).Format(time.RFC3339Nano), now.Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO channel_group_receipts
+		(receipt_id,conversation_id,route_id,target_task_id,thread_id,batch_id,ready_ms)
+		VALUES ('earlier-binding',?,'earlier-route',?,'omt_topic','old-batch',0)`, route.ConversationID, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	message := domain.Message{ID: domain.NewID("message"), TaskID: foreignTask.ID, Role: "user", Sender: "Author", Content: "old input", CreatedAt: now}
@@ -388,6 +411,8 @@ func TestOwnerWebChannelOutreachThreadAnchorMCP(t *testing.T) {
 		{"other task", "other-task", "different Task"},
 		{"other task route", "other-route", "different Task"},
 		{"other task message", "other-task-message", "different Task"},
+		{"earlier binding of the same Task", "earlier-binding", "之前的一次绑定"},
+		{"binding never recorded", "unproven", "旧记录没有记下绑定"},
 		{"invalid parameter type", 42, "invalid channel_outreach arguments"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,14 +31,19 @@ func TestChannelDocumentWriteRequiresMatchingApprovedRequest(t *testing.T) {
 	}
 
 	messageID := insertLiveInboxItemWithSource(t, database, task, round.ID, "owner", "owner_message", "claimed", "permission continuation")
+	routeID := ""
 	setProvenance := func(id, applicantReceipt, decider string) {
 		t.Helper()
+		route := map[string]any{"mode": "task_route", "target_task_id": task.ID}
+		if routeID != "" {
+			route["route_id"] = routeID
+		}
 		payload := map[string]any{
 			"channel_receipt_id": "card-receipt",
 			"channel_context": map[string]any{
 				"inbound_receipt_id": "card-receipt", "instance_id": binding.InstanceID, "conversation_id": binding.ConversationID,
 				"actor": map[string]any{"identity_link_id": decider, "role": "owner"},
-				"route": map[string]any{"mode": "task_route", "target_task_id": task.ID},
+				"route": route,
 				"permission_request": map[string]any{
 					"id": id, "decision": "approved", "applicant_identity_link_id": "member", "applicant_receipt_id": applicantReceipt,
 				},
@@ -71,4 +77,26 @@ func TestChannelDocumentWriteRequiresMatchingApprovedRequest(t *testing.T) {
 	check(false)
 	setProvenance(request.ID, request.InboundReceiptID, "wrong-owner")
 	check(false)
+
+	// Once the group is bound by a known route, the continuation must prove
+	// it came in under that route. A record that never named its binding is
+	// refused rather than guessed at, and one naming another binding is too.
+	// (The approved path under a known route, where the applicant's receipt
+	// is also on that route, is covered by the permission card tests.)
+	binding.RouteID = "current-route"
+	routeID = ""
+	setProvenance(request.ID, request.InboundReceiptID, "owner-id")
+	if scope, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding); err == nil || scope.WriteAllowed ||
+		!strings.Contains(err.Error(), "旧记录没有记下绑定") {
+		t.Fatalf("unproven provenance: scope=%+v err=%v", scope, err)
+	}
+	if _, err := database.ChannelDocumentTurnScope(ctx, turn, binding); err == nil {
+		t.Fatal("reading under an unproven binding should be refused too")
+	}
+	routeID = "earlier-route"
+	setProvenance(request.ID, request.InboundReceiptID, "owner-id")
+	if scope, err := database.ChannelDocumentWriteTurnScope(ctx, turn, binding); err == nil || scope.WriteAllowed ||
+		!strings.Contains(err.Error(), "does not match its active route") {
+		t.Fatalf("provenance from another binding: scope=%+v err=%v", scope, err)
+	}
 }
