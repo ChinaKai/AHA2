@@ -1259,6 +1259,15 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 			payload["mention_identity_link_ids"] = mentionIDs
 		}
 	}
+	if strings.HasPrefix(requestID, channelMCPRequestPrefix) {
+		item, found, err := equivalentChannelMCPReplyTx(ctx, tx, taskID, inboundReceiptID, message, payload["mention_identity_link_ids"], attachmentIDs)
+		if err != nil {
+			return domain.ChannelDelivery{}, "", false, err
+		}
+		if found {
+			return item, conversationItemID, false, tx.Commit()
+		}
+	}
 	attachments, err := s.bindAttachmentsTx(ctx, tx, taskID, conversationItemID, attachmentIDs)
 	if err != nil {
 		return domain.ChannelDelivery{}, "", false, err

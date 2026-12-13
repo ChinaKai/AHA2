@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -379,7 +380,7 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			return
 		}
 		respond(map[string]any{
-			"content": []map[string]any{{"type": "text", "text": channelReplyResultText(delivery, created)}},
+			"content": []map[string]any{{"type": "text", "text": s.channelReplyResultText(request.Context(), delivery, created)}},
 		})
 	case "channel_contacts":
 		var input struct {
@@ -540,15 +541,47 @@ func (s *Server) channelMCPReceiptID(request *http.Request, claims agentapi.Clai
 
 // channelReplyResultText tells the model whether its reply is new. The same
 // reply given again for the same message (after a restart, for example) is
-// not sent twice; an earlier send that failed for good is resent only by the
-// Owner from the Web.
-func channelReplyResultText(delivery domain.ChannelDelivery, created bool) string {
+// not sent twice. The answer says where each part of the earlier reply is,
+// the text and every file on its own, so a text that went out is not taken
+// for a whole report that went out. A part that failed for good is resent
+// only by the Owner from the Web.
+func (s *Server) channelReplyResultText(ctx context.Context, delivery domain.ChannelDelivery, created bool) string {
 	if created {
 		return "Reply queued for the channel."
 	}
-	text := "This reply was already given for this message (delivery " + delivery.ID + ", state " + delivery.State + "); nothing new was queued."
-	if delivery.State == "dead_letter" {
-		text += " Its send failed for good; the Owner can resend it from the Web."
+	if delivery.ID == "" {
+		return "This reply was already given for this message; nothing new was queued."
+	}
+	parts := []domain.ChannelDelivery{delivery}
+	if s.store != nil {
+		if found, err := s.store.ChannelReplyParts(ctx, delivery.ConversationID, delivery.SourceEventSequence); err == nil && len(found) > 0 {
+			parts = found
+		}
+	}
+	failed := 0
+	for _, part := range parts {
+		if part.State == "dead_letter" {
+			failed++
+		}
+	}
+	if len(parts) == 1 {
+		text := "This reply was already given for this message (delivery " + delivery.ID + ", state " + parts[0].State + "); nothing new was queued."
+		if failed > 0 {
+			text += " Its send failed for good; the Owner can resend it from the Web."
+		}
+		return text
+	}
+	states := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name := "text"
+		if part.SemanticPayload["attachment_id"] != nil {
+			name = fmt.Sprint(part.SemanticPayload["name"])
+		}
+		states = append(states, name+" "+part.State)
+	}
+	text := "This reply was already given for this message (delivery " + delivery.ID + ": " + strings.Join(states, ", ") + "); nothing new was queued."
+	if failed > 0 {
+		text += " The parts marked dead_letter failed for good; the Owner can resend them from the Web."
 	}
 	return text
 }

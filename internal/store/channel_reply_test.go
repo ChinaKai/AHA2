@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -311,6 +313,43 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	mentionTarget, err := database.ChannelDeliveryTarget(ctx, conversation.ID, mentionDelivery.SourceEventSequence)
 	if err != nil || mentionTarget["mention_user_ids"] != `["provider-user-owner","provider-user-reply"]` {
 		t.Fatalf("mention reply target=%#v err=%v", mentionTarget, err)
+	}
+
+	// A channel_reply the old MCP queued (its request ID hashed the Turn, the
+	// receipt and the text only) is found again by what it says: the same text
+	// with the same @s is that reply, the same text with other @s is not, and
+	// an HTTP caller's own request_id is never matched by content.
+	legacySum := sha256.Sum256([]byte(turn.ID + "\x00" + ownerReceiptID + "\x00" + "同一句话"))
+	legacyDeliveryIDs := []string{}
+	legacy, _, legacyCreated, err := database.EnqueueAgentChannelReplyWithMentions(
+		ctx, task.ID, turn.ID, "mcp-"+hex.EncodeToString(legacySum[:12]), ownerReceiptID, "同一句话",
+		[]string{actor.ID}, nil, now.Add(3*time.Second),
+	)
+	if err != nil || !legacyCreated {
+		t.Fatalf("old-version reply created=%v err=%v", legacyCreated, err)
+	}
+	legacyDeliveryIDs = append(legacyDeliveryIDs, legacy.ID)
+	for _, check := range []struct {
+		name      string
+		requestID string
+		mentions  []string
+		created   bool
+	}{
+		// The sender is always @'d first, so naming the sender again changes nothing.
+		{"same text, same @s, new-version ID", "mcp-000000000000000000000001", []string{actor.ID, ownerIdentity.ID, actor.ID}, false},
+		{"same text, no extra @", "mcp-000000000000000000000002", nil, true},
+		{"same text, same @s, HTTP request_id", "http-own-token", []string{actor.ID}, true},
+	} {
+		got, _, created, err := database.EnqueueAgentChannelReplyWithMentions(
+			ctx, task.ID, turn.ID, check.requestID, ownerReceiptID, "同一句话", check.mentions, nil, now.Add(4*time.Second),
+		)
+		if err != nil || created != check.created || (!created && got.ID != legacy.ID) {
+			t.Fatalf("%s: delivery=%s created=%v err=%v, want created=%v", check.name, got.ID, created, err, check.created)
+		}
+		if created {
+			legacyDeliveryIDs = append(legacyDeliveryIDs, got.ID)
+		}
+		t.Logf("evidence old-version reply vs %s -> created=%v", check.name, created)
 	}
 
 	botReceiptID := domain.NewID("channel_inbox")
@@ -644,14 +683,17 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	deliveries, err := database.ChannelDeliveries(ctx, instance.ID, 20)
-	if err != nil || len(deliveries) != 7 ||
+	if err != nil || len(deliveries) != 7+len(legacyDeliveryIDs) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == humanDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == delivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == mentionDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == ownerDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == botDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == approvalDelivery.ID }) ||
-		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == webDelivery.ID }) {
+		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == webDelivery.ID }) ||
+		slices.ContainsFunc(legacyDeliveryIDs, func(id string) bool {
+			return !slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == id })
+		}) {
 		t.Fatalf("ordinary final reply leaked into task route: %#v err=%v", deliveries, err)
 	}
 
