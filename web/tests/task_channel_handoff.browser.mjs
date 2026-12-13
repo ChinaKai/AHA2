@@ -41,6 +41,8 @@ window.__routes = {
 window.__creates = [];
 window.__sourceReads = 0;
 window.__createAnswers = [];
+// The order of source reads and create requests, to check a read came first.
+window.__log = [];
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const MODEL = {id: "model-1", display_name: "Stub model", provider_id: "provider-1", source: "provider", backend: "codex", wire_model: "stub", default_env_group_id: "env-1", created_at: NOW, updated_at: NOW};
 // Guide cases install window.__guide to answer creates that carry an operation id.
@@ -55,6 +57,12 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/tasks" && method === "GET") return json({tasks, has_more: false, counts: {}});
   if (path === "/api/v1/task-clone-sources") {
     window.__sourceReads++;
+    window.__log.push("read");
+    // __failSources: that many reads fail, as a refresh that could not load.
+    if (window.__failSources > 0) {
+      window.__failSources--;
+      return json({ok: false, error: "list_task_clone_sources_failed"}, 500);
+    }
     // A held read waits for the test, to model a slow refresh.
     if (window.__holdSources) {
       window.__holdSources = false;
@@ -67,6 +75,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/tasks" && method === "POST") {
     const body = JSON.parse(init.body || "{}");
     window.__creates.push(body);
+    window.__log.push("create");
     if (body.onboarding_operation_id && window.__guide) return window.__guide(body, body.onboarding_operation_id);
     const answer = window.__createAnswers.shift();
     // "then" changes the bindings while the server refuses, as a concurrent rebind would.
@@ -301,7 +310,16 @@ async function guideCases(browser, viewport, lang = "") {
             clone_warnings: missing.length ? ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"] : []});
         }
         const mode = window.__modes.shift() || "ok";
-        if (mode === "refuse") {
+        // drop: lost on the way, nothing made. refuse-same: refused for a
+        // binding change the source does not show yet. busy: an earlier
+        // attempt still holds the operation; nothing is known yet.
+        if (mode === "drop") throw new TypeError("Failed to fetch");
+        // held-refuse: answered only when the test releases it, then refused
+        // as "refuse" below (the first picked group was bound again).
+        if (mode === "held-refuse") await new Promise(resume => { window.__releaseGuide = resume; });
+        if (mode === "refuse-same") return json({ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"}, 409);
+        if (mode === "busy") return json({ok: false, error: "onboarding_operation_in_progress", message: "上一次保存仍在处理，结果还不确定，请稍后重新读取"}, 409);
+        if (mode === "refuse" || mode === "held-refuse") {
           window.__routes[body.source_task_id] = window.__routes[body.source_task_id].map(target => target.conversation_id === ids[0] ? {...target, route_id: target.route_id + "-again"} : target);
           return json({ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"}, 409);
         }
@@ -370,6 +388,17 @@ async function guideCases(browser, viewport, lang = "") {
     assert.equal(await page.evaluate(() => window.__opened), "t-guide-1");
     // The retry settled it: the "not known" note does not stay up beside it.
     assert.equal(await page.evaluate(value => document.body.innerText.includes(value), text.unknown), false, `${viewport.width} ${mode}: a stale "not known" note stayed after the retry`);
+    // Nor does the operation still count as maybe created: the dialog opened
+    // again on the same operation refuses a stale pick without that hint.
+    await page.locator("#back-tasks").click().catch(() => undefined);
+    await openDialog(page);
+    await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
+    assert.equal(await picked(page), "a2");
+    await page.evaluate(A2 => { window.__routes["t-multi"] = window.__routes["t-multi"].map(target => target.conversation_id === A2 ? {...target, route_id: target.route_id + "-again"} : target); }, A2);
+    await submit(page);
+    await errorIncludes(page, text.changed);
+    assert.doesNotMatch(await formError(page), new RegExp(text.maybeMade), `${viewport.width} ${mode}: a finished operation still says it may have been created`);
+    assert.equal((await counts(page)).creates, 2);
     assert.deepEqual(errors, []);
     await page.close();
   }
@@ -419,10 +448,23 @@ async function guideCases(browser, viewport, lang = "") {
     const box = await open.boundingBox();
     assert.ok(box && box.x >= 0 && box.x + box.width <= viewport.width, `${viewport.width}: the open button is off screen`);
     assert.deepEqual((await sent(page)).at(-1), {op: OP, ids: [A2], routes: [`route-${A2}`]});
+    // The conflict settled the operation: a later stale pick is refused
+    // without saying the Task may have been created.
+    await page.evaluate(A2 => { window.__routes["t-multi"] = window.__routes["t-multi"].map(target => target.conversation_id === A2 ? {...target, route_id: target.route_id + "-again"} : target); }, A2);
+    await submit(page);
+    await errorIncludes(page, text.changed);
+    assert.doesNotMatch(await formError(page), new RegExp(text.maybeMade), `${viewport.width}: a conflict left the "may have been created" hint`);
+    assert.equal((await counts(page)).creates, 2);
+    await page.locator("#task-dialog").evaluate(dialog => dialog.close());
+    await openDialog(page);
+    await markGuide(page);
+    await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
+    await submit(page);
+    await open.waitFor();
     await open.click();
     await closed(page);
     assert.equal(await page.evaluate(() => window.__opened), "t-guide-1");
-    assert.deepEqual(await counts(page), {made: 1, handoffs: 1, creates: 2});
+    assert.deepEqual(await counts(page), {made: 1, handoffs: 1, creates: 3});
     assert.deepEqual(errors, []);
     await page.close();
   }
@@ -443,6 +485,85 @@ async function guideCases(browser, viewport, lang = "") {
     await submit(page);
     await page.locator("#task-form [data-form-error] [data-open-original-task]").waitFor();
     assert.deepEqual((await sent(page)).at(-1), {op: OP, ids: [A2], routes: [`route-${A2}`]});
+    assert.deepEqual(await counts(page), {made: 1, handoffs: 1, creates: 2});
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // D: the first attempt's answer is lost (nothing was made), the owner's
+  // retry repeats it and is refused outright. The refused attempt's handoff
+  // is never sent again: whatever the refresh shows (the same picks, or
+  // nothing because it failed), the next submit reads the source first, so
+  // a change since is caught and an unchanged pick goes out as checked now.
+  // The refusal settles the operation: no "may have been created" hint after.
+  for (const [refresh, change] of [["same", true], ["fail", true], ["same", false]]) {
+    const label = `${viewport.width} ${refresh}/${change ? "changed" : "unchanged"}`;
+    const {page, errors} = await fresh();
+    await page.evaluate(() => window.__modes.push("drop", "refuse-same"));
+    await submit(page);
+    await errorIncludes(page, text.unknown);
+    if (refresh === "fail") await page.evaluate(() => { window.__failSources = 1; });
+    const readsBefore = await page.evaluate(() => window.__sourceReads);
+    await submit(page);
+    await errorIncludes(page, "交接期间群绑定已变化");
+    await page.waitForFunction(count => window.__sourceReads > count, readsBefore);
+    await page.waitForTimeout(300);
+    assert.equal(await picked(page), "a1,b1", `${label}: the refresh did not show the same picks`);
+    assert.deepEqual(await sent(page), [original, original], `${label}: the retry did not repeat the operation`);
+    assert.equal(await page.evaluate(value => document.body.innerText.includes(value), text.unknown), false, `${label}: the "not known" note stayed after a refusal`);
+    if (change) await page.evaluate(B1 => { window.__routes["t-multi"] = window.__routes["t-multi"].map(target => target.conversation_id === B1 ? {...target, route_id: target.route_id + "-again"} : target); }, B1);
+    const mark = await page.evaluate(() => window.__log.length);
+    await submit(page);
+    if (change) {
+      await errorIncludes(page, text.changed);
+      assert.doesNotMatch(await formError(page), new RegExp(text.maybeMade), `${label}: a settled operation still says it may have been created`);
+      assert.deepEqual(await page.evaluate(mark => window.__log.slice(mark), mark), ["read"], `${label}: the third submit did not read the source first, or sent the old handoff`);
+      assert.deepEqual(await counts(page), {made: 0, handoffs: 0, creates: 2});
+    } else {
+      await closed(page);
+      assert.deepEqual(await page.evaluate(mark => window.__log.slice(mark), mark), ["read", "create"], `${label}: the third submit did not read the source first`);
+      assert.deepEqual((await sent(page)).at(-1), original, `${label}: an unchanged pick did not go out as checked`);
+      assert.deepEqual(await counts(page), {made: 1, handoffs: 1, creates: 3});
+      assert.equal(await page.evaluate(value => document.body.innerText.includes(value), text.unknown), false, `${label}: a stale "not known" note stayed`);
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // E: an answer that arrives after the dialog was closed and opened again
+  // belongs to the earlier opening: it neither refreshes nor unpicks what
+  // the owner picked in the new one.
+  {
+    const {page, errors} = await fresh();
+    await page.evaluate(() => window.__modes.push("held-refuse"));
+    await submit(page);
+    await page.waitForFunction(() => typeof window.__releaseGuide === "function");
+    await page.locator("#task-dialog").evaluate(dialog => dialog.close());
+    await openDialog(page);
+    await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
+    await page.check(`#task-channel-handoff input[value="${A1}"]`);
+    const reads = await page.evaluate(() => window.__sourceReads);
+    await page.evaluate(() => window.__releaseGuide());
+    await page.waitForFunction(() => window.__routes["t-multi"].some(target => target.route_id.endsWith("-again")));
+    await page.waitForTimeout(800);
+    assert.equal(await page.evaluate(() => window.__sourceReads), reads, `${viewport.width}: a late answer refreshed the new opening`);
+    assert.equal(await picked(page), "a1", `${viewport.width}: a late answer changed the new opening's picks`);
+    assert.equal(await page.locator("#task-channel-handoff [data-handoff-changed]").isHidden(), true);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // An attempt still in progress (409 onboarding_operation_in_progress) is
+  // not a refusal: the operation and its picks stay for an explicit retry.
+  {
+    const {page, errors} = await fresh();
+    await page.evaluate(() => window.__modes.push("busy"));
+    await submit(page);
+    await errorIncludes(page, text.unknown);
+    assert.equal(await picked(page), "a1,b1", `${viewport.width} busy: the picks were cleared`);
+    await submit(page);
+    await closed(page);
+    assert.deepEqual(await sent(page), [original, original], `${viewport.width} busy: the retry did not repeat the operation`);
     assert.deepEqual(await counts(page), {made: 1, handoffs: 1, creates: 2});
     assert.deepEqual(errors, []);
     await page.close();

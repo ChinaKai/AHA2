@@ -46,7 +46,8 @@ const loaded = new WeakMap<HTMLElement, HandoffSources>();
 // missing from the source now. Sending the same form again with the same
 // operation repeats exactly the handoff it carried, and the server answers it
 // as that operation. Kept in memory for this opening of the dialog only, and
-// dropped as soon as the owner changes the source or a pick.
+// dropped as soon as the owner changes the source or a pick, or any answer
+// settles the operation (made, refused or done).
 interface PendingHandoff {
   operation: string;
   version: number;
@@ -55,7 +56,8 @@ interface PendingHandoff {
   payload: Record<string, unknown>;
 }
 const pendingHandoffs = new WeakMap<HTMLElement, PendingHandoff>();
-// What each returned payload was built from, to hold it after the request.
+// What each returned payload was built from (also an empty one), to hold it
+// after the request or tell a late answer for an earlier opening apart.
 const sentHandoffs = new WeakMap<object, {root: HTMLElement; version: number; source: string; picks: string}>();
 // Guide operations whose create may have happened, for a hint on a stale pick.
 const uncertainOperations = new Set<string>();
@@ -184,7 +186,11 @@ export async function mountTaskChannelHandoff(root: HTMLElement): Promise<void> 
 // first attempt may already have changed.
 export async function taskChannelHandoffPayload(root: HTMLElement, startMode: string, operation = ""): Promise<Record<string, unknown>> {
   const source = sourceSelect(root)?.value || "";
-  if (root.hidden || !source) return {};
+  if (root.hidden || !source) {
+    const none = {};
+    sentHandoffs.set(none, {root, version: mountVersion, source: "", picks: ""});
+    return none;
+  }
   const picked = checkedIDs(root);
   if (startMode === "manual") throw new Error(say("接续渠道需要创建后立即启动。请点“创建任务”，或把接续渠道改为“不接续”。"));
   if (!picked.length) throw new Error(say("请勾选要转到新任务的渠道，或把接续渠道改为“不接续”。"));
@@ -233,9 +239,20 @@ export function holdTaskChannelHandoff(root: HTMLElement, operation: string, pay
   return true;
 }
 
-// The create was answered for sure; nothing is held for a retry.
-export function forgetTaskChannelHandoff(root: HTMLElement): void {
-  pendingHandoffs.delete(root);
+// The create that sent payload got a sure answer (made, refused or done):
+// the operation is settled, so nothing is kept to repeat it and a later stale
+// pick no longer says it may have been created. Runs before anything awaits.
+// An answer for an earlier opening of the dialog changes nothing; reports
+// whether the answer belongs to the open one.
+export function settleTaskChannelHandoff(root: HTMLElement, operation: string, payload: Record<string, unknown>): boolean {
+  const sent = sentHandoffs.get(payload);
+  if (!sent) return true;
+  if (sent.root !== root || sent.version !== mountVersion) return false;
+  if (operation) {
+    if (pendingHandoffs.get(root)?.operation === operation) pendingHandoffs.delete(root);
+    uncertainOperations.delete(operation);
+  }
+  return true;
 }
 
 // After the server refused the handoff, show the source's current channels.
@@ -243,6 +260,8 @@ export function forgetTaskChannelHandoff(root: HTMLElement): void {
 // a group that left, was bound again or cannot be confirmed is unpicked and
 // named, so it is never handed over on a binding the owner did not pick.
 export async function refreshTaskChannelHandoff(root: HTMLElement): Promise<void> {
+  // Whatever this shows, the next submit checks the source again.
+  pendingHandoffs.delete(root);
   const version = mountVersion;
   const refresh = ++refreshVersion;
   const source = sourceSelect(root)?.value || "";

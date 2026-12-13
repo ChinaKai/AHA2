@@ -8603,17 +8603,20 @@ function bindCommon(): void {
         // The guide's create may have happened and moved the groups: keep the
         // picks as sent, so sending the form again repeats this operation.
         if (handedOff) handoffModule!.holdTaskChannelHandoff(handoff!, operation, channelHandoff);
-        unknownCreateMessage = `${tr("创建结果还不确定，任务可能已经建好")}：${errorText(error)}。${tr("可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看")}`;
-        throw new Error(unknownCreateMessage);
+        unknownCreate = {operation, message: `${tr("创建结果还不确定，任务可能已经建好")}：${errorText(error)}。${tr("可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看")}`};
+        throw new Error(unknownCreate.message);
       }
+      // A sure answer settles the operation: nothing is kept to repeat it, and
+      // this happens before the refresh below, so whatever the refresh shows
+      // (or if it fails), the next submit checks the source again.
+      const current = handoff && handoffModule ? handoffModule.settleTaskChannelHandoff(handoff, operation, channelHandoff) : true;
       if (outcome.kind === "made") {
         // The operation already made its Task; this attempt changed nothing.
-        if (handedOff) handoffModule!.forgetTaskChannelHandoff(handoff!);
         throw Object.assign(new Error(errorText(error)), {openTaskID: outcome.taskID});
       }
       // The server refused the handoff before creating anything; show the
       // source's current channels so the owner can pick again.
-      if (handedOff) await handoffModule!.refreshTaskChannelHandoff(handoff!);
+      if (handedOff && current) await handoffModule!.refreshTaskChannelHandoff(handoff!);
       throw error;
     });
     try {
@@ -8621,9 +8624,8 @@ function bindCommon(): void {
     } catch {
       // A storage quota or browser preference must not interrupt task creation.
     }
-    // A retry that settled an unknown create: its "not known" note is stale.
-    if (unknownCreateMessage && state.error === unknownCreateMessage) state.error = "";
-    unknownCreateMessage = "";
+    if (handoff && handoffModule) handoffModule.settleTaskChannelHandoff(handoff, operation, channelHandoff);
+    settleUnknownCreate(operation);
     state.tasks = [result.task, ...state.tasks.filter(item => item.id !== result.task.id)];
     setMessage("notice", result.task.status === "draft" ? "任务草稿已创建，可先完成配置" : "任务已创建并启动");
     await openTask(result.task.id);
@@ -9307,7 +9309,16 @@ function bindTaskChannelPanel(): void {
 }
 
 // The last guide create whose result was not known, as the page said it.
-let unknownCreateMessage = "";
+let unknownCreate = {operation: "", message: ""};
+
+// The create of that operation succeeded: its "not known" note no longer
+// holds. (A refusal or conflict replaces the note with its own message.)
+// An answer for another operation leaves it.
+function settleUnknownCreate(operation: string): void {
+  if (!operation || unknownCreate.operation !== operation) return;
+  if (state.error === unknownCreate.message) state.error = "";
+  unknownCreate = {operation: "", message: ""};
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
