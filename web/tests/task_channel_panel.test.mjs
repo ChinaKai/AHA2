@@ -1,6 +1,7 @@
 // Multi-group channel panel: rendering and binding confirmations without a browser.
 import test from "node:test";
 import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
@@ -151,6 +152,25 @@ test("one Turn's status cards tell the private chat and same-name groups apart",
   assert.match(html, /<p>飞书 A · 研发群 · #aaaaaa · 话题 aaaa1111 · 李四<\/p>/);
   assert.match(html, /<p>飞书 A · 研发群 · #bbbbbb · 话题 bbbb2222 · 李四<\/p>/);
   assert.match(html, /data-channel-status="pending_reply"><header><strong>[^<]*<svg[\s\S]*?<\/svg>AHA 渠道消息<\/strong><span>等待回复<\/span>[\s\S]*?<p>飞书 A · Owner 私聊 · Owner<\/p>/);
+});
+
+test("the status cards the server rebuilt for one mixed Turn keep each message's source", async () => {
+  // Written by TestStatusCardsKeepEachMessagesSource from the real cards: A
+  // acknowledged then answered (two cards, one receipt), B's first topic
+  // answered, B's second topic closed without a reply, the private chat answered.
+  const cards = JSON.parse(await readFile(resolve(import.meta.dirname, "fixtures", "multi_source_status_cards.json"), "utf8"));
+  assert.equal(cards.length, 5);
+  assert.equal(new Set(cards.map(card => card.payload.inbound_receipt_id)).size, 4);
+  const html = tasks.renderConversationWithOrchestration(cards, null, () => "");
+  const lines = [...html.matchAll(/data-channel-status="([a-z_]+)">[\s\S]*?<p>([^<]*)<\/p>/g)].map(match => `${match[1]}: ${match[2]}`);
+  assert.deepEqual(lines, [
+    "replied: 团队飞书 · 研发群 · #urce-a · 话题 omt_a1 · 李四",
+    "replied: 团队飞书 · 研发群 · #urce-b · 话题 omt_b1 · 李四",
+    "not_replied: 团队飞书 · 研发群 · #urce-b · 话题 omt_b2 · 李四",
+    "replied: 团队飞书 · Owner 私聊 · Owner",
+    "replied: 团队飞书 · 研发群 · #urce-a · 话题 omt_a1 · 李四",
+  ]);
+  assert.match(html, /data-channel-status="not_replied"><header><strong>[^<]*<svg[\s\S]*?<\/svg>AHA 渠道消息<\/strong><span>无需回复<\/span>[\s\S]*?<strong>无需回复：<\/strong>通知类消息，无需回复<\/div><div class="aha-route-message">B：仅通知，无需回复<\/div>/);
 });
 
 test("same-name tags come from the conversation id and only mark real namesakes", () => {

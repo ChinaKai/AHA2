@@ -22,6 +22,11 @@ await mkdir(output, {recursive: true});
 const csp = (await readFile(resolve(root, "internal/httpapi/server.go"), "utf8")).match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 
 const now = new Date().toISOString();
+// The status cards the server rebuilt for one mixed Turn (A acknowledged and
+// answered, B's two topics, the private chat), written by the Go test
+// TestStatusCardsKeepEachMessagesSource.
+const statusCards = JSON.parse(await readFile(resolve(root, "web/tests/fixtures/multi_source_status_cards.json"), "utf8"))
+  .map((card, index) => ({...card, task_id: "t-a", sequence: 10 + index}));
 const bootstrap = `
 const LANG = new URL(location.href).searchParams.get("lang") || "zh-CN";
 const NOW = ${JSON.stringify(now)};
@@ -78,6 +83,7 @@ const conversationItems = [
   // The Owner private chat in the same Turn: no name, so it is named as such.
   {id: "in-dm", task_id: "t-a", agent_id: "main", kind: "user_message", category: "chat", summary: "私聊的提问", created_at: NOW, sequence: 4,
     payload: {channel_context: {instance_name: "飞书 A", conversation_id: "dm", endpoint: "assistant_dm", chat_display_name: "", actor: {display_name: "Owner"}}}},
+  ...${JSON.stringify(statusCards)},
 ];
 const detailFor = id => ({task: id === "t-b" ? taskB : taskA, turns: [],
   agents: [{task_id: id, agent_id: "main", role: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}],
@@ -125,7 +131,7 @@ window.fetch = async (input, init = {}) => {
     contacts[body.conversation_id] = body.contacts.map(contact => ({...contact, display_name: contact.identity_link_id, is_bot: false}));
     return json({contacts: contacts[body.conversation_id]});
   }
-  if (path === "/api/v1/tasks/t-a/agents/main/conversation") return json({conversation: {items: conversationItems, has_more: false, next_before: 0, latest_sequence: 4}});
+  if (path === "/api/v1/tasks/t-a/agents/main/conversation") return json({conversation: {items: conversationItems, has_more: false, next_before: 0, latest_sequence: 14}});
   if (path.startsWith("/api/v1/tasks/") && path.endsWith("/agents/main/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   return json({});
 };
@@ -165,6 +171,7 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${server.address().port}`;
 
 const requests = page => page.evaluate(() => window.__requests.splice(0));
+const statusLines = page => page.locator(".aha-channel-status-card").evaluateAll(nodes => nodes.map(node => `${node.dataset.channelStatus} ${node.querySelector(":scope > p").innerText}`));
 const formGroup = page => page.locator("#task-channel-contacts-form").getAttribute("data-conversation-id");
 const routeItems = page => page.locator(".task-channel-route-pick strong").allInnerTexts();
 const selected = page => page.locator('.task-channel-route-pick[aria-pressed="true"]').getAttribute("data-task-channel-select");
@@ -202,6 +209,17 @@ try {
     assert.equal(await page.locator('[data-message-id="in-a2"] header strong').innerText(), "Dora A2 · 飞书 A · 研发群 · #a2");
     assert.equal(await page.locator('[data-message-id="in-dm"] header strong').innerText(), "Owner · 飞书 A · Owner 私聊");
     assert.match(await page.locator('[data-message-id="out-b1"]').innerText(), /飞书 B · 产品群 · 话题 bbbb2222 · 回复 Bob B1/);
+    assert.deepEqual(await statusLines(page), [
+      "replied 团队飞书 · 研发群 · #urce-a · 话题 omt_a1 · 李四",
+      "replied 团队飞书 · 研发群 · #urce-b · 话题 omt_b1 · 李四",
+      "not_replied 团队飞书 · 研发群 · #urce-b · 话题 omt_b2 · 李四",
+      "replied 团队飞书 · Owner 私聊 · Owner",
+      "replied 团队飞书 · 研发群 · #urce-a · 话题 omt_a1 · 李四",
+    ], `${label}: status card sources`);
+    assert.match(await page.locator('[data-channel-status="not_replied"] header span').innerText(), /无需回复/);
+    const cardOverflow = await page.locator(".aha-channel-status-card").evaluateAll(nodes => Math.max(...nodes.map(node => node.scrollWidth - node.clientWidth)));
+    assert.ok(cardOverflow <= 1, `${label}: a status card overflows by ${cardOverflow}px`);
+    await page.locator('[data-channel-status="not_replied"]').screenshot({path: resolve(output, `task-channel-status-cards-${label}.png`)});
 
     // Toolbar: several groups are summarised, not one picked.
     await page.waitForFunction(() => document.querySelector('[data-task-tool="channel"]')?.getAttribute("aria-label") === "已绑定 2 个渠道");
@@ -513,6 +531,14 @@ try {
   await openTask(page, "t-a");
   await page.waitForSelector('[data-message-id="in-dm"]', {timeout: 8000});
   assert.equal(await page.locator('[data-message-id="in-dm"] header strong').innerText(), "Owner · 飞书 A · Owner direct chat");
+  assert.deepEqual(await statusLines(page), [
+    "replied 团队飞书 · 研发群 · #urce-a · Topic omt_a1 · 李四",
+    "replied 团队飞书 · 研发群 · #urce-b · Topic omt_b1 · 李四",
+    "not_replied 团队飞书 · 研发群 · #urce-b · Topic omt_b2 · 李四",
+    "replied 团队飞书 · Owner direct chat · Owner",
+    "replied 团队飞书 · 研发群 · #urce-a · Topic omt_a1 · 李四",
+  ]);
+  assert.match(await page.locator('[data-channel-status="not_replied"] header span').innerText(), /No reply needed/);
   await page.waitForFunction(() => document.querySelector('[data-task-tool="channel"]')?.getAttribute("aria-label")?.includes("2"));
   await page.locator('[data-task-tool="channel"]').click();
   await page.waitForSelector("#task-channel-contacts-form", {timeout: 8000});
