@@ -15,10 +15,14 @@ import (
 
 func (s *Store) CreateProject(ctx context.Context, project domain.Project) error {
 	project.UpdatedAt = s.sharedTimeVersion(ctx, "project", project.ID, project.UpdatedAt)
-	if err := insertProject(ctx, s.db, project); err != nil {
+	if _, ok := onboardingClaim(ctx, "project"); ok {
+		if err := s.inClaimTx(ctx, "project", project.ID, func(tx *sql.Tx) error { return insertProject(ctx, tx, project) }); err != nil {
+			return err
+		}
+	} else if err := insertProject(ctx, s.db, project); err != nil {
 		return err
 	}
-	return s.createProjectKnowledgeRoots(ctx, project)
+	return s.createProjectKnowledgeRoots(withoutOnboardingClaim(ctx), project)
 }
 
 // CreateProjectWithWorkspace commits the first workspace and its project
@@ -147,6 +151,9 @@ func (s *Store) UpdateProject(ctx context.Context, item domain.Project) error {
 }
 
 func (s *Store) CreateWorkspace(ctx context.Context, item domain.Workspace) error {
+	if _, ok := onboardingClaim(ctx, "workspace"); ok {
+		return s.inClaimTx(ctx, "workspace", item.ID, func(tx *sql.Tx) error { return insertWorkspace(ctx, tx, item) })
+	}
 	return insertWorkspace(ctx, s.db, item)
 }
 

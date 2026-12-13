@@ -80,12 +80,13 @@ func (s *Server) listProjects(writer http.ResponseWriter, request *http.Request)
 
 func (s *Server) createProject(writer http.ResponseWriter, request *http.Request) {
 	var payload struct {
-		Name               string `json:"name"`
-		Description        string `json:"description"`
-		ProjectType        string `json:"project_type"`
-		RepositoryIdentity string `json:"repository_identity"`
-		DefaultBranch      string `json:"default_branch"`
-		KnowledgePolicy    string `json:"knowledge_policy"`
+		Name                  string `json:"name"`
+		Description           string `json:"description"`
+		ProjectType           string `json:"project_type"`
+		RepositoryIdentity    string `json:"repository_identity"`
+		DefaultBranch         string `json:"default_branch"`
+		KnowledgePolicy       string `json:"knowledge_policy"`
+		OnboardingOperationID string `json:"onboarding_operation_id"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
@@ -112,13 +113,33 @@ func (s *Server) createProject(writer http.ResponseWriter, request *http.Request
 		KnowledgePolicy: normalizeProjectKnowledgePolicy(payload.KnowledgePolicy),
 		CreatedAt:       now, UpdatedAt: now,
 	}
+	op, answered := s.beginOnboardingCreate(writer, request, strings.TrimSpace(payload.OnboardingOperationID), "project", "",
+		onboardingFingerprint("project", "", item.Name, item.Description, item.ProjectType, item.RepositoryIdentity, item.DefaultBranch, item.KnowledgePolicy),
+		func(objectID string) bool {
+			existing, err := s.store.Project(request.Context(), objectID)
+			if onboardingObjectGone(err) {
+				return false
+			}
+			if err != nil {
+				writeOnboardingUnsettled(writer, "project", objectID)
+				return true
+			}
+			writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "project": existing, "replayed": true})
+			return true
+		})
+	if answered {
+		return
+	}
+	defer op.done()
+	ctx := op.context(request.Context())
 	var createErr error
 	if s.app != nil {
-		item, createErr = s.app.CreateProject(request.Context(), item)
+		item, createErr = s.app.CreateProject(ctx, item)
 	} else {
-		createErr = s.store.CreateProject(request.Context(), item)
+		createErr = s.store.CreateProject(ctx, item)
 	}
 	if createErr != nil {
+		objectID, landed, known := op.failed(request.Context())
 		var spaceErr *app.KnowledgeSpaceError
 		if errors.As(createErr, &spaceErr) {
 			status := http.StatusInternalServerError
@@ -129,6 +150,10 @@ func (s *Server) createProject(writer http.ResponseWriter, request *http.Request
 				"ok": false, "error": spaceErr.Code, "message": spaceErr.Message,
 				"project": item,
 			})
+			return
+		}
+		if landed || !known {
+			writeOnboardingUnsettled(writer, "project", objectID)
 			return
 		}
 		writeError(writer, http.StatusInternalServerError, "create_project_failed")
@@ -254,20 +279,21 @@ func (s *Server) listWorkspaces(writer http.ResponseWriter, request *http.Reques
 
 func (s *Server) createWorkspace(writer http.ResponseWriter, request *http.Request) {
 	var payload struct {
-		ProjectID        string `json:"project_id"`
-		Name             string `json:"name"`
-		Locality         string `json:"locality"`
-		Transport        string `json:"transport"`
-		RootPath         string `json:"root_path"`
-		SSHHost          string `json:"ssh_host"`
-		SSHUser          string `json:"ssh_user"`
-		SSHPort          int    `json:"ssh_port"`
-		SSHAuth          string `json:"ssh_auth"`
-		SSHPassword      string `json:"ssh_password"`
-		ClearSSHPassword bool   `json:"clear_ssh_password"`
-		Distro           string `json:"distro"`
-		AgentAPIMode     string `json:"agent_api_mode"`
-		AgentAPIURL      string `json:"agent_api_url"`
+		ProjectID             string `json:"project_id"`
+		Name                  string `json:"name"`
+		Locality              string `json:"locality"`
+		Transport             string `json:"transport"`
+		RootPath              string `json:"root_path"`
+		SSHHost               string `json:"ssh_host"`
+		SSHUser               string `json:"ssh_user"`
+		SSHPort               int    `json:"ssh_port"`
+		SSHAuth               string `json:"ssh_auth"`
+		SSHPassword           string `json:"ssh_password"`
+		ClearSSHPassword      bool   `json:"clear_ssh_password"`
+		Distro                string `json:"distro"`
+		AgentAPIMode          string `json:"agent_api_mode"`
+		AgentAPIURL           string `json:"agent_api_url"`
+		OnboardingOperationID string `json:"onboarding_operation_id"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
@@ -323,14 +349,42 @@ func (s *Server) createWorkspace(writer http.ResponseWriter, request *http.Reque
 			})
 			return
 		}
-		if payload.SSHPassword != "" {
-			if err := s.secrets.PutMany(map[string]string{item.SSHCredentialRef: payload.SSHPassword}); err != nil {
-				writeError(writer, http.StatusInternalServerError, "store_secrets_failed")
-				return
+	}
+	// The password itself stays out of the fingerprint; whether one was sent
+	// is part of it.
+	op, answered := s.beginOnboardingCreate(writer, request, strings.TrimSpace(payload.OnboardingOperationID), "workspace", item.ProjectID,
+		onboardingFingerprint("workspace", item.ProjectID, item.Name, item.Locality, item.Transport, item.RootPath, item.SSHHost, item.SSHUser,
+			item.SSHPort, item.SSHAuth, payload.SSHPassword != "", item.Distro, item.AgentAPIMode, item.AgentAPIURL),
+		func(objectID string) bool {
+			existing, err := s.store.Workspace(request.Context(), objectID)
+			if onboardingObjectGone(err) {
+				return false
 			}
+			if err != nil {
+				writeOnboardingUnsettled(writer, "workspace", objectID)
+				return true
+			}
+			writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "workspace": existing, "replayed": true})
+			return true
+		})
+	if answered {
+		return
+	}
+	defer op.done()
+	if payload.SSHPassword != "" && item.SSHCredentialRef != "" {
+		if err := s.secrets.PutMany(map[string]string{item.SSHCredentialRef: payload.SSHPassword}); err != nil {
+			op.failed(request.Context())
+			writeError(writer, http.StatusInternalServerError, "store_secrets_failed")
+			return
 		}
 	}
-	if err := s.store.CreateWorkspace(request.Context(), item); err != nil {
+	if err := s.store.CreateWorkspace(op.context(request.Context()), item); err != nil {
+		objectID, landed, known := op.failed(request.Context())
+		if landed || !known {
+			// The insert may have committed: keep the password it refers to.
+			writeOnboardingUnsettled(writer, "workspace", objectID)
+			return
+		}
 		if item.SSHCredentialRef != "" && s.secrets != nil {
 			_ = s.secrets.DeleteMany([]string{item.SSHCredentialRef})
 		}

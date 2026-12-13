@@ -105,6 +105,9 @@ func (s *Store) CreateTaskWithSnapshot(ctx context.Context, snapshot domain.Runt
 	); err != nil {
 		return domain.Task{}, err
 	}
+	if err := bindOnboardingClaim(ctx, tx, "task", item.ID); err != nil {
+		return domain.Task{}, err
+	}
 	return item, tx.Commit()
 }
 

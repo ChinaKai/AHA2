@@ -4485,6 +4485,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateTurnCloseoutIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v193 turn closeout indexes: %w", err)
 	}
+	if err := s.migrateOnboardingCreates(ctx); err != nil {
+		return fmt.Errorf("apply schema v195 onboarding creates: %w", err)
+	}
 	return nil
 }
 

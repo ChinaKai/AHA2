@@ -317,6 +317,9 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		SourceTaskID        string           `json:"source_task_id"`
 		CloneHardware       bool             `json:"clone_hardware"`
 		CloneChannel        bool             `json:"clone_channel"`
+		// OnboardingOperationID marks the setup guide's first Task: retries
+		// of the operation get this Task back and start it at most once.
+		OnboardingOperationID string `json:"onboarding_operation_id"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
@@ -394,7 +397,24 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	if payload.AgentCapabilities != nil {
 		capabilities = normalizeTaskAgentCapabilities(*payload.AgentCapabilities)
 	}
-	item, err := s.app.CreateTask(request.Context(), app.CreateTaskInput{
+	startMode := strings.TrimSpace(payload.StartMode)
+	if startMode == "" {
+		startMode = "immediate"
+	}
+	scope := payload.ProjectID + "/" + payload.WorkspaceID
+	op, answered := s.beginOnboardingCreate(writer, request, strings.TrimSpace(payload.OnboardingOperationID), "task", scope,
+		onboardingFingerprint("task", scope, payload.Title, payload.Request, payload.TargetBranch, payload.BaseCommit, payload.TaskBranch,
+			payload.Isolation, payload.WorktreeDir, payload.Backend, payload.ModelSource, payload.ModelID, payload.WireModel,
+			payload.CodexAccountID, payload.AgyAccountID, payload.ClaudeAccountID, payload.AccountMode, payload.ReasoningEffort,
+			payload.FastMode, payload.StreamIdleTimeoutMS, payload.StreamMaxRetries, filesystem, approval, payload.ProxyEnabled,
+			payload.CollaborationMode, payload.MaxAgents, payload.KnowledgePolicy, payload.SkillIDs, payload.ApplyAutoSkills,
+			payload.MCPServerIDs, capabilities, startMode, sourceTaskID, payload.CloneHardware, payload.CloneChannel),
+		func(objectID string) bool { return s.replayOnboardingTask(writer, request, objectID, startMode) })
+	if answered {
+		return
+	}
+	defer op.done()
+	item, err := s.app.CreateTask(op.context(request.Context()), app.CreateTaskInput{
 		ProjectID: payload.ProjectID, WorkspaceID: payload.WorkspaceID, Title: payload.Title, Request: payload.Request,
 		TargetBranch: payload.TargetBranch, BaseCommit: payload.BaseCommit, TaskBranch: payload.TaskBranch,
 		Isolation: payload.Isolation, WorktreeDir: payload.WorktreeDir, Backend: payload.Backend,
@@ -408,6 +428,10 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		AgentCapabilities: capabilities, StartMode: payload.StartMode,
 	})
 	if err != nil {
+		if objectID, landed, known := op.failed(request.Context()); landed || !known {
+			writeOnboardingUnsettled(writer, "task", objectID)
+			return
+		}
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "create_task_failed", "message": err.Error()})
 		return
 	}
@@ -427,10 +451,6 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
-	startMode := strings.TrimSpace(payload.StartMode)
-	if startMode == "" {
-		startMode = "immediate"
-	}
 	s.audit(request, "task.create", "task", item.ID, map[string]any{
 		"project_id": item.ProjectID, "start_mode": startMode, "source_task_id": sourceTaskID,
 		"clone_hardware": payload.CloneHardware, "clone_channel": payload.CloneChannel,
@@ -447,6 +467,40 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	writeJSON(writer, http.StatusCreated, map[string]any{"ok": true, "task": item, "turn": turn, "started": true, "clone_warnings": cloneWarnings})
+}
+
+// replayOnboardingTask answers a retry of the guide's first Task with the
+// Task the operation made. The caller holds the operation, so when the first
+// attempt's start never happened (its Turn count is still zero) this starts
+// it exactly once.
+func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.Request, taskID, startMode string) bool {
+	item, err := s.store.Task(request.Context(), taskID)
+	if onboardingObjectGone(err) {
+		return false
+	}
+	if err != nil {
+		writeOnboardingUnsettled(writer, "task", taskID)
+		return true
+	}
+	body := map[string]any{"ok": true, "task": item, "replayed": true, "started": false, "clone_warnings": []string{}}
+	turns, countErr := s.store.TaskTurnCount(request.Context(), taskID)
+	switch {
+	case countErr != nil:
+		writeOnboardingUnsettled(writer, "task", taskID)
+		return true
+	case startMode == "manual":
+	case turns > 0:
+		body["started"] = true
+	default:
+		turn, startErr := s.app.SubmitMessage(request.Context(), item.ID, item.OriginalRequest)
+		if startErr != nil {
+			body["start_error"] = startErr.Error()
+		} else {
+			body["turn"], body["started"] = turn, true
+		}
+	}
+	writeJSON(writer, http.StatusOK, body)
+	return true
 }
 
 func (s *Server) startTask(writer http.ResponseWriter, request *http.Request) {

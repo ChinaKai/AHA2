@@ -176,6 +176,8 @@ type Server struct {
 	// onboardingNetworkProbe replaces the guide's outbound reachability probe
 	// in tests; nil uses a HEAD request through the configured proxy.
 	onboardingNetworkProbe func(ctx context.Context, client *http.Client, target string) error
+	// onboardingCreates serializes retries of one guide create operation.
+	onboardingCreates onboardingCreateLocks
 }
 
 func New(config Config) *Server {
