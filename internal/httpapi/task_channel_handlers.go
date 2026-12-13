@@ -274,7 +274,9 @@ func (s *Server) updateTaskChannelContacts(writer http.ResponseWriter, request *
 		// ConversationID names the group whose contacts are replaced. It is
 		// required when the Task is bound to several groups.
 		ConversationID string `json:"conversation_id"`
-		Contacts       []struct {
+		// RouteID is the binding the form was drawn for (optional).
+		RouteID  string `json:"route_id"`
+		Contacts []struct {
 			IdentityLinkID    string `json:"identity_link_id"`
 			CollaborationRole string `json:"collaboration_role"`
 		} `json:"contacts"`
@@ -291,7 +293,7 @@ func (s *Server) updateTaskChannelContacts(writer http.ResponseWriter, request *
 		})
 	}
 	session, _ := sessionFromContext(request.Context())
-	updated, err := s.channels.SetOwnerTaskChannelContacts(request.Context(), session.OwnerID, request.PathValue("id"), strings.TrimSpace(payload.ConversationID), contacts)
+	updated, err := s.channels.SetOwnerTaskChannelContacts(request.Context(), session.OwnerID, request.PathValue("id"), strings.TrimSpace(payload.ConversationID), strings.TrimSpace(payload.RouteID), contacts)
 	if err != nil {
 		if writeChannelRouteError(writer, "update_contacts", err) {
 			return

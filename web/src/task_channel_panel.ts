@@ -36,6 +36,9 @@ export interface TaskChannelPanelActions {
   // reload re-reads the panel for the given group ("" keeps the current one).
   reload: (conversationID?: string) => Promise<void>;
   select: (conversationID: string) => void;
+  // The group the open panel shows now, so a slow add does not move the
+  // panel away from a group picked while it was in flight.
+  selected?: () => string;
   setMemberQuery: (value: string) => void;
   notify: (type: "error" | "notice", message: string) => void;
   runWithFeedback: (button: HTMLElement | null, label: string, action: () => Promise<void>, onError?: (message: string) => void) => Promise<void>;
@@ -420,6 +423,7 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
     const plan = bindConfirmations(taskID, destination, routes, notice);
     if (plan.messages.length && !actions.confirm(`${plan.messages.join("\n\n")}\n\n继续？`)) return;
     const label = channelRouteLabel(destination);
+    const startedOn = actions.selected?.();
     void actions.runWithFeedback(event.submitter as HTMLElement | null, "添加中", async () => {
       const options = {...plan.options};
       for (let attempt = 0; ; attempt++) {
@@ -446,7 +450,8 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
           throw error;
         }
       }
-      await actions.reload(conversationID);
+      // Show the added group unless another one was picked meanwhile.
+      await actions.reload(actions.selected && actions.selected() !== startedOn ? "" : conversationID);
       actions.notify("notice", plan.options.takeover_from_task_id ? `已接管：${label}` : `已添加：${label}`);
       // Binding starts a member sync in the background; pick it up shortly.
       window.setTimeout(() => void actions.reload().catch(() => undefined), 2200);
@@ -505,8 +510,10 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
     // Saving names the group the form was drawn for. A draft edited again while
     // the save was in flight is newer than what was sent and stays.
     const saved = captureDraft(taskID, conversationID, routeID, form).version;
-    void actions.runWithFeedback(event.submitter as HTMLElement | null, "保存中", async () => {
-      await api.updateTaskChannelContacts(taskID, contacts, conversationID);
+    // A submit without a submitter (Enter, requestSubmit) still reports errors on the form.
+    const button = (event.submitter as HTMLElement | null) || form.querySelector<HTMLElement>('button[type="submit"]');
+    void actions.runWithFeedback(button, "保存中", async () => {
+      await api.updateTaskChannelContacts(taskID, contacts, conversationID, routeID);
       dropDraft(taskID, conversationID, saved);
       await actions.reload();
       actions.notify("notice", "联调人及身份已保存");

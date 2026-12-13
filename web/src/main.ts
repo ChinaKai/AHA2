@@ -9260,9 +9260,14 @@ function bindTaskChannelPanel(): void {
   const module = taskChannelPanelPage.loaded();
   if (module && taskChannelRouteEditable(state.selectedTask)) {
     const reportError = (error: unknown) => setMessage("error", error instanceof Error ? error.message : String(error));
+    // Callbacks can finish after the page moved to another Task; they only
+    // act on the Task the panel was drawn for.
+    const current = () => state.selectedTask?.task.id === taskID;
     module.bindTaskChannelPanel(taskID, state.taskChannelState, {
-      reload: conversationID => reloadTaskChannelState(true, conversationID),
+      reload: conversationID => current() ? reloadTaskChannelState(true, conversationID) : Promise.resolve(),
+      selected: () => current() ? state.taskChannelSelected : "",
       select: conversationID => {
+        if (!current()) return;
         state.taskChannelSelected = conversationID;
         state.taskChannelMemberQuery = "";
         void reloadTaskChannelState(true, conversationID).catch(reportError);

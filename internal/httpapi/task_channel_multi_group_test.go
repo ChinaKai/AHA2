@@ -207,6 +207,28 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 	if a, b := list(task.ID, groupA.ID), list(task.ID, groupB.ID); len(a.Contacts) != 0 || len(b.Contacts) != 1 || b.Contacts[0].IdentityLinkID != "multi-member-b" {
 		t.Fatalf("contacts A=%#v B=%#v", a.Contacts, b.Contacts)
 	}
+	// A form drawn for an earlier binding of group B is refused and changes
+	// nothing; the current binding saves.
+	for _, attempt := range []struct {
+		routeID string
+		status  int
+	}{{first.Route.ID, http.StatusConflict}, {second.Route.ID, http.StatusOK}} {
+		response := requestJSON(t, client, http.MethodPut, server.URL+"/api/v1/tasks/"+task.ID+"/channel-contacts", map[string]any{
+			"conversation_id": groupB.ID, "route_id": attempt.routeID, "contacts": []map[string]any{},
+		}, csrf)
+		var refused multiGroupRouteError
+		decodeResponse(t, response, &refused)
+		if response.StatusCode != attempt.status || (attempt.status == http.StatusConflict && refused.Error != store.ChannelRouteErrorRouteChanged) {
+			t.Fatalf("save with route %s status=%d body=%#v", attempt.routeID, response.StatusCode, refused)
+		}
+		if b := list(task.ID, groupB.ID); attempt.status == http.StatusConflict && len(b.Contacts) != 1 {
+			t.Fatalf("refused save changed contacts: %#v", b.Contacts)
+		}
+	}
+	response = requestJSON(t, client, http.MethodPut, server.URL+"/api/v1/tasks/"+task.ID+"/channel-contacts", map[string]any{
+		"conversation_id": groupB.ID, "contacts": []map[string]any{{"identity_link_id": "multi-member-b"}},
+	}, csrf)
+	response.Body.Close()
 
 	// Proactive Agent sends name their group.
 	turn, err := appService.SubmitMessage(ctx, task.ID, "需要时联系群里的同事")

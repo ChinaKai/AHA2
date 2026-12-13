@@ -87,7 +87,7 @@ window.fetch = async (input, init = {}) => {
   const method = (init.method || "GET").toUpperCase();
   const parts = path.split("/");
   if (path.includes("/channel")) window.__requests.push({method, path, query: url.search, body: init.body ? JSON.parse(init.body) : null});
-  const holdKey = method === "PUT" ? "PUT" : method === "GET" && path.endsWith("/channel-routes") ? "GET:" + (url.searchParams.get("conversation_id") || "") : "";
+  const holdKey = method === "PUT" ? "PUT" : method === "POST" && path.endsWith("/channel-routes") ? "POST" : method === "GET" && path.endsWith("/channel-routes") ? "GET:" + (url.searchParams.get("conversation_id") || "") : "";
   if (holdKey && window.__holds[holdKey] === true) await new Promise(resume => { window.__holds[holdKey] = resume; });
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: LANG}});
@@ -115,6 +115,10 @@ window.fetch = async (input, init = {}) => {
   }
   if (path.endsWith("/channel-contacts") && method === "PUT") {
     const body = JSON.parse(init.body || "{}");
+    // Like the server: only this Task's group, and only the binding the form was drawn for.
+    if (owner[body.conversation_id] !== parts[4] || (body.route_id && body.route_id !== routeID(body.conversation_id))) {
+      return json({ok: false, error: "channel_route_changed", message: "这个群的绑定已变化，联调人没有保存，请按当前绑定重新选择"}, 409);
+    }
     contacts[body.conversation_id] = body.contacts.map(contact => ({...contact, display_name: contact.identity_link_id, is_bot: false}));
     return json({contacts: contacts[body.conversation_id]});
   }
@@ -333,17 +337,78 @@ try {
     await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "b1");
     await requests(page);
 
+    // a1 and a2 are in one instance, so they share Alice. A takeover of a1
+    // falls back to a2; a1's unsaved edit must never be shown on or saved to a2.
+    const alice = {identity_link_id: "alice", display_name: "Alice A1", is_bot: false, source: "provider"};
+    const dora = {identity_link_id: "dora", display_name: "Dora A2", is_bot: false, source: "provider"};
+    const formIs = id => page.waitForFunction(group => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === group, id);
+    await page.evaluate(member => { window.__setMembers("a2", [member]); window.__setOwner("a2", "t-a"); window.__setOwner("b1", ""); window.__emit("channel_routes_changed"); }, alice);
+    await page.waitForFunction(() => document.querySelector('[data-task-channel-select="a2"]') && document.querySelectorAll(".task-channel-route-item").length === 2);
+    await page.click('[data-task-channel-select="a1"]');
+    await formIs("a1");
+    await page.fill('#task-channel-contacts-form input[name="role_alice"]', "固件");
+    await page.locator('#task-channel-contacts-form input[name="role_alice"]').blur();
+    await page.waitForSelector("[data-draft-pending]");
+    await page.evaluate(() => { window.__setOwner("a1", "t-b"); window.__emit("channel_routes_changed"); });
+    await formIs("a2");
+    await page.waitForSelector("[data-draft-discarded]");
+    assert.deepEqual(await checkedMembers(), [], `${label}: a1's picks showed on a2`);
+    assert.equal(await page.locator('#task-channel-contacts-form input[name="role_alice"]').inputValue(), "");
+    await requests(page);
+    await page.click('#task-channel-contacts-form button[type="submit"]');
+    await page.waitForFunction(() => window.__requests.some(item => item.method === "PUT"));
+    let fallbackPut = (await requests(page)).find(item => item.method === "PUT");
+    assert.deepEqual(fallbackPut.body, {contacts: [], conversation_id: "a2", route_id: "route-a2"}, `${label}: a2 save carried a1's values`);
+    await page.waitForFunction(() => document.body.innerText.includes("联调人及身份已保存"));
+    // While typing, the a1 form stays on screen (redraws wait for the field).
+    // Its save still names a1 and that binding, and is refused.
+    await page.evaluate(() => { window.__setOwner("a1", "t-a"); window.__emit("channel_routes_changed"); });
+    await page.waitForFunction(() => document.querySelector('[data-task-channel-select="a1"]'));
+    await page.click('[data-task-channel-select="a1"]');
+    await formIs("a1");
+    await page.fill('#task-channel-contacts-form input[name="role_alice"]', "云端");
+    waitReload = await reloaded();
+    await page.evaluate(() => { window.__setOwner("a1", "t-b"); window.__emit("channel_routes_changed"); });
+    await waitReload();
+    await requests(page);
+    await page.evaluate(() => document.querySelector("#task-channel-contacts-form").requestSubmit());
+    await page.waitForFunction(() => window.__requests.some(item => item.method === "PUT"));
+    fallbackPut = (await requests(page)).find(item => item.method === "PUT");
+    assert.equal(fallbackPut.body.conversation_id, "a1", `${label}: a typed edit was saved to ${fallbackPut.body.conversation_id}`);
+    assert.equal(fallbackPut.body.route_id, "route-a1");
+    await page.waitForSelector("[data-form-error]");
+    assert.match(await page.locator("[data-form-error]").innerText(), /绑定已变化/);
+    await page.locator('#task-channel-contacts-form input[name="role_alice"]').blur();
+    await page.evaluate(() => window.__emit("channel_routes_changed"));
+    await formIs("a2");
+    assert.deepEqual(await checkedMembers(), []);
+    await page.evaluate(member => {
+      window.__setMembers("a2", [member]); window.__setOwner("a1", "t-a"); window.__setOwner("a2", "t-b"); window.__setOwner("b1", "t-a");
+      window.__emit("channel_routes_changed");
+    }, dora);
+    await page.waitForFunction(() => document.querySelector('[data-task-channel-select="b1"]') && document.querySelectorAll(".task-channel-route-item").length === 2);
+    await page.click('[data-task-channel-select="b1"]');
+    await formIs("b1");
+    await requests(page);
+
     // Add a2, which Task B holds: one confirmation names the takeover and the shared context.
+    // The add is slow; a group picked meanwhile stays selected afterwards.
     dialogs.length = 0;
+    await page.evaluate(() => { window.__holds.POST = true; });
     await page.selectOption("#task-channel-route-form select", "a2");
     await page.click('#task-channel-route-form button[type="submit"]');
+    await page.waitForFunction(() => window.__held("POST"));
+    await page.click('[data-task-channel-select="a1"]');
+    await formIs("a1");
+    await page.evaluate(() => window.__release("POST"));
     await page.waitForFunction(() => document.querySelectorAll(".task-channel-route-item").length === 3);
     assert.equal(dialogs.length, 1, `${label}: ${JSON.stringify(dialogs)}`);
     assert.match(dialogs[0], /该群当前绑定 task-902。继续会把这个群转到当前 Task，只转移这个群/);
     assert.match(dialogs[0], /这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
     const post = (await requests(page)).find(item => item.method === "POST");
     assert.deepEqual(post.body, {conversation_id: "a2", takeover_from_task_id: "t-b", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
-    await page.waitForFunction(() => document.querySelector("#task-channel-contacts-form")?.dataset.conversationId === "a2");
+    await page.waitForTimeout(300);
+    assert.equal(await formGroup(page), "a1", `${label}: a slow add moved the panel off the group picked meanwhile`);
     assert.deepEqual(await routeItems(page), ["研发群", "产品群", "研发群"]);
     assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["dm"]);
 
@@ -366,6 +431,12 @@ try {
     // An unsaved edit on Task A is not carried to Task B.
     await page.uncheck('#task-channel-contacts-form input[value="alice"]');
     await page.waitForSelector("[data-draft-pending]");
+    // An add still in flight when the page moves to Task B must not reload
+    // Task B with Task A's group.
+    await page.evaluate(() => { window.__holds.POST = true; });
+    await page.selectOption("#task-channel-route-form select", "b1");
+    await page.click('#task-channel-route-form button[type="submit"]');
+    await page.waitForFunction(() => window.__held("POST"));
     await backToList(page);
     await openTask(page, "t-b");
     await page.locator('[data-task-tool="channel"]').click().catch(() => undefined);
@@ -375,6 +446,9 @@ try {
     assert.equal(await formGroup(page), "a2");
     assert.deepEqual(await page.locator(".task-channel-member-text strong").allInnerTexts(), ["Dora A2"]);
     assert.equal(await page.locator('[data-task-channel-select="a1"]').count(), 0);
+    await page.evaluate(() => window.__release("POST"));
+    await page.waitForTimeout(600);
+    assert.equal(await formGroup(page), "a2");
     const switchRequests = (await requests(page)).filter(item => item.method === "GET" && item.path === "/api/v1/tasks/t-b/channel-routes");
     // The first read carries no group; later reads only name Task B's own group.
     assert.ok(switchRequests.length > 0 && switchRequests[0].query === "" && switchRequests.every(item => ["", "?conversation_id=a2"].includes(item.query)), `${label}: Task B asked for ${JSON.stringify(switchRequests)}`);

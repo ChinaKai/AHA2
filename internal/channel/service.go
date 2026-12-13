@@ -365,10 +365,17 @@ func (s *Service) OwnerTaskChannelTopics(ctx context.Context, ownerID string, ro
 	return s.store.TaskChannelTopics(ctx, route)
 }
 
-func (s *Service) SetOwnerTaskChannelContacts(ctx context.Context, ownerID, taskID, conversationID string, contacts []store.TaskChannelContactInput) ([]domain.ChannelContact, error) {
+// SetOwnerTaskChannelContacts replaces one group's contacts. A non-empty
+// expectedRouteID is the binding the form was drawn for; a save from before
+// an unbind and rebind of the same group is refused instead of landing on the
+// new binding.
+func (s *Service) SetOwnerTaskChannelContacts(ctx context.Context, ownerID, taskID, conversationID, expectedRouteID string, contacts []store.TaskChannelContactInput) ([]domain.ChannelContact, error) {
 	route, destination, err := s.ownerTaskRoute(ctx, ownerID, taskID, conversationID)
 	if err != nil {
 		return nil, err
+	}
+	if expectedRouteID != "" && route.ID != expectedRouteID {
+		return nil, &store.ChannelRouteError{Code: store.ChannelRouteErrorRouteChanged, Message: "这个群的绑定已变化，联调人没有保存，请按当前绑定重新选择"}
 	}
 	if destination.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
 		return nil, fmt.Errorf("task channel is not a group chat")

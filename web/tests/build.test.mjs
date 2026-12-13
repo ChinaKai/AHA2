@@ -1252,9 +1252,9 @@ test("task channel saves preserve drafts and stale loads cannot overwrite curren
   assert.match(panel, /form\.querySelector<HTMLElement>\("\[data-form-error\]"\)\?\.remove\(\)/);
   assert.match(panel, /feedback\.dataset\.formError = "true"/);
   assert.match(panel, /form\.querySelector\("footer"\)\?\.before\(feedback\)/);
-  // A save names the group the form was drawn for, never the current selection.
+  // A save names the group and binding the form was drawn for, never the current selection.
   assert.match(panel, /data-conversation-id="\$\{escapeHTML\(route\.conversation_id\)\}"/);
-  assert.match(panel, /api\.updateTaskChannelContacts\(taskID, contacts, conversationID\)/);
+  assert.match(panel, /api\.updateTaskChannelContacts\(taskID, contacts, conversationID, routeID\)/);
   // Switching Tasks forgets the selected group.
   assert.match(main, /state\.taskChannelSelected = "";/);
 });

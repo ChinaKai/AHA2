@@ -998,9 +998,9 @@ class APIClient {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-members:refresh${query}`, {method: "POST"});
   }
 
-  updateTaskChannelContacts(id: string, contacts: Array<{identity_link_id: string; collaboration_role: string}>, conversationID = ""): Promise<{contacts: ChannelContact[]}> {
+  updateTaskChannelContacts(id: string, contacts: Array<{identity_link_id: string; collaboration_role: string}>, conversationID = "", routeID = ""): Promise<{contacts: ChannelContact[]}> {
     return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/channel-contacts`, {
-      method: "PUT", body: JSON.stringify({contacts, conversation_id: conversationID}),
+      method: "PUT", body: JSON.stringify(routeID ? {contacts, conversation_id: conversationID, route_id: routeID} : {contacts, conversation_id: conversationID}),
     });
   }
 
