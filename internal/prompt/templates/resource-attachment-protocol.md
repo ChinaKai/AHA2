@@ -37,4 +37,4 @@ The server gives transferred attachments new IDs in the target Task and returns 
 
 For a bound channel reply, include this Task's uploaded IDs in `aha2_channel.channel_reply` using `attachment_ids`. Send them with the final reply. Text and native image/file deliveries are ordered and share the same idempotent request.
 
-If the Owner explicitly asks in this Web Turn to post files to the Task's active primary group channel, pass this Turn's uploaded IDs in `aha2_channel.channel_outreach` using `attachment_ids`. Reuse the same `request_id` if you retry the send.
+If the Owner explicitly asks in this Web Turn to post files to one of the Task's active group channels, pass this Turn's uploaded IDs in `aha2_channel.channel_outreach` using `attachment_ids` (with `conversation_id` when the Task has several groups). Reuse the same `request_id` if you retry the send.
