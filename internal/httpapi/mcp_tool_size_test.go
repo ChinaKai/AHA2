@@ -95,10 +95,7 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		tools, schema, withSummary int
 	}{
 		{"five_servers", false, 84, 49_000, 72_000},
-		// +300 B for multi-group targeting (conversation_id on channel_contacts
-		// and aha_send_channel_message, takeover and shared-context fields on
-		// aha_task_channel); the base left 10 B of headroom.
-		{"full_resources", true, 106, 58_000, 87_300},
+		{"full_resources", true, 106, 58_000, 87_000},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0

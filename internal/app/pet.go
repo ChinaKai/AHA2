@@ -1673,7 +1673,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"conversation_id":           map[string]any{"type": "string"},
 				"message":                   map[string]any{"type": "string"},
 				"reason":                    map[string]any{"type": "string", "description": "At least 8 characters."},
-				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Group contact IDs unless mention_none."},
+				"mention_identity_link_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"mention_none":              map[string]any{"type": "boolean", "description": "For untargeted group announcements."},
 				"attachment_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "required": []string{"task_id", "message", "reason"},
@@ -2330,7 +2330,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":     map[string]any{"type": "string", "description": "Required for other Tasks, 8+ characters."},
 			}, "required": []string{"task_id", "server_ids"},
 		}},
-		{Name: "aha_request_mcp_server_create", Description: "Request owner approval to create an external MCP. No secret values or shell wrappers. Verify source before approval.", Parameters: map[string]any{
+		{Name: "aha_request_mcp_server_create", Description: "Request owner approval to create an external MCP. Env/header keys only; owner sets values. No shell wrappers. Verify source before approval.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"name":        map[string]any{"type": "string"},
 				"server_id":   map[string]any{"type": "string", "description": "Generated if omitted."},
@@ -2339,8 +2339,8 @@ func ahaPetTools() []gateway.ChatTool {
 				"command":     map[string]any{"type": "string", "description": "Stdio binary only. No shells or script hosts."},
 				"args":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"url":         map[string]any{"type": "string", "description": "HTTP(S), no credentials or query string."},
-				"env_keys":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Keys only. Owner sets values separately."},
-				"header_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Keys only. Owner sets values separately."},
+				"env_keys":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"header_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"enabled":     map[string]any{"type": "boolean"},
 				"reason":      map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"name", "transport", "reason"},

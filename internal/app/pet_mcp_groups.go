@@ -48,7 +48,7 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_prompt_template", "List, read, or request an owner-approved edit. Protected templates are read-only.", []petMCPAction{
 		{"list", "aha_list_prompt_templates"}, {"get", "aha_prompt_template_detail"}, {"request_update", "aha_update_prompt_template"},
 	}},
-	{"aha_channels", "Read channel instances, endpoints, destinations and contacts. No credentials.", []petMCPAction{
+	{"aha_channels", "Read-only channel data. No credentials.", []petMCPAction{
 		{"list", "aha_list_channels"}, {"get", "aha_channel_detail"},
 		{"destinations", "aha_list_channel_destinations"}, {"contacts", "aha_channel_contacts"},
 	}},
@@ -56,7 +56,7 @@ var petMCPGroups = []petMCPGroup{
 		{"set_enabled", "aha_set_channel_enabled"}, {"request_reset", "aha_reset_channel_binding"},
 		{"request_archive", "aha_archive_channel"}, {"request_purge", "aha_purge_channel"},
 	}},
-	{"aha_task_channel", "Read, bind or unbind a Task channel route.", []petMCPAction{
+	{"aha_task_channel", "Task channel routes.", []petMCPAction{
 		{"get", "aha_task_channel_route"}, {"bind", "aha_bind_task_channel"}, {"unbind", "aha_unbind_task_channel"},
 	}},
 	{"aha_provider", "Manage model providers. Credential changes need a reason. Deletion needs approval and no model references. No keys returned.", []petMCPAction{
@@ -123,7 +123,7 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_mcp_discovery", "List MCP servers or probe connectivity and tools/list. Credential keys only. Errors are redacted.", []petMCPAction{
 		{"list", "aha_list_mcp_servers"}, {"test", "aha_test_mcp_server"},
 	}},
-	{"aha_mcp_server", "External MCP changes need owner approval. No secret values or shell wrappers. Verify source: servers run as the AHA service user.", []petMCPAction{
+	{"aha_mcp_server", "External MCP changes need owner approval. Env/header keys only; owner sets values. No shell wrappers. Verify source: servers run as the AHA service user.", []petMCPAction{
 		{"request_create", "aha_request_mcp_server_create"}, {"request_update", "aha_request_mcp_server_update"},
 		{"request_delete", "aha_request_mcp_server_delete"},
 	}},
