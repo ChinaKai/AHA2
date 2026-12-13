@@ -876,8 +876,9 @@ async function refreshOnboarding(): Promise<void> {
   if (!state.auth?.authenticated) return;
   try {
     // A guide hidden behind its return bar ("Hide for now") follows the owner
-    // to every page, also after a reload, and a new tab after a closed one.
-    if (state.view !== "tasks" && state.view !== "projects" && !sessionStorage.getItem("aha2.onboarding.parked") && !localStorage.getItem("aha2.onboarding.resume")) return;
+    // to every page, also after a reload, and a new tab after a closed one;
+    // so does the way back to a guide Task's first Turn, guide done or not.
+    if (state.view !== "tasks" && state.view !== "projects" && !sessionStorage.getItem("aha2.onboarding.parked") && !localStorage.getItem("aha2.onboarding.resume") && !localStorage.getItem("aha2.onboarding.task-start")) return;
     const guide = await loadOnboarding();
     if (state.auth?.authenticated) await guide.refresh();
   } catch {

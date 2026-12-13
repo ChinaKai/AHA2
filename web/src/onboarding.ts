@@ -582,7 +582,7 @@ const SAVE_KEY = "aha2.onboarding.saving";
 // offers to check again by that operation (which starts or resumes the one
 // first message, never a new Task) until the server says it started.
 const START_KEY = "aha2.onboarding.task-start";
-interface StartMark { task: string; op: string; state: string; message: string; checking?: boolean; failed?: boolean }
+interface StartMark { task: string; op: string; state: string; message: string; failed?: boolean }
 const START_STATES = ["preparing", "start_failed", "start_unknown"];
 const OPERATION_FIELD = "onboarding_operation_id";
 type SaveOutcome = "ok" | "failed" | "unknown";
@@ -813,6 +813,8 @@ export class OnboardingChecklist {
   private barView = "";
   private barTaskID = "";
   private barMarkup = "";
+  // The Task whose first Turn this page is checking now (not stored).
+  private startChecking = "";
   private barPlace = "";
   private checkedTaskID = "";
   private flow: FlowState | null = savedFlow();
@@ -1084,6 +1086,11 @@ export class OnboardingChecklist {
       this.settleSave(save, 200);
       return value;
     }, (error: unknown) => {
+      // Made, but what came after did not finish (the answer names the
+      // Task): whether its first Turn started is unknown, so it keeps the
+      // way back by this operation.
+      const made = (error as {body?: {kind?: string; object_id?: string}} | null)?.body;
+      if (dialog === "task-dialog" && made?.kind === "task") noteStart({task: {id: made.object_id}, start_state: "start_unknown", start_message: (error as Error).message}, op);
       this.settleSave(save, Number((error as {status?: number} | null)?.status) || 0);
       throw error;
     });
@@ -2178,31 +2185,36 @@ export class OnboardingChecklist {
   private startParts(): [string, string] | null {
     const start = savedStart();
     if (!start) return null;
-    const hint = start.checking ? t("startChecking") : start.failed ? t("startCheckFailed")
+    const checking = this.startChecking === start.task;
+    const hint = checking ? t("startChecking") : start.failed ? t("startCheckFailed")
       : t({preparing: "startPreparing", start_failed: "startFailed"}[start.state] || "startUnknown");
     const open = this.barTaskID === start.task ? "" : `<button type="button" data-onboarding-bar="start-open">${escapeHTML(t("startOpen"))}</button>`;
     return [`<span data-onboarding-start="${escapeHTML(start.state)}">${escapeHTML(hint)}${start.message ? ` ${escapeHTML(start.message)}` : ""}</span>`,
-      `${open}<button type="button" class="primary" data-onboarding-bar="start-check"${start.checking ? " disabled" : ""}>${escapeHTML(t("startCheck"))}</button>`];
+      `${open}<button type="button" class="primary" data-onboarding-bar="start-check"${checking ? " disabled" : ""}>${escapeHTML(t("startCheck"))}</button>`];
   }
 
   // Asks the server by the Task's operation: it starts or resumes the one
   // first message once the workspace is ready, and answers the state.
+  // A check under way is this page's alone, never stored: a page closed
+  // before its answer leaves the way back ready to check again.
   private async checkStart(start: StartMark): Promise<void> {
-    const show = (mark: StartMark | null) => {
-      writeStorage(() => localStorage, START_KEY, mark ? JSON.stringify(mark) : "");
+    const done = (mark?: StartMark | null) => {
+      this.startChecking = "";
+      if (mark !== undefined) writeStorage(() => localStorage, START_KEY, mark ? JSON.stringify(mark) : "");
       this.navigation.returnChanged();
     };
-    show({...start, checking: true, failed: false});
+    this.startChecking = start.task;
+    this.navigation.returnChanged();
     try {
       const answer = await api.request(`/api/v1/tasks/${encodeURIComponent(start.task)}/onboarding-start`, {
         method: "POST", body: JSON.stringify({[OPERATION_FIELD]: start.op}),
       });
       noteStart(answer, start.op);
-      this.navigation.returnChanged();
+      done();
       if (!savedStart()) this.navigation.openTask(start.task);
     } catch (error) {
       // The operation or the Task is gone: nothing is left to start.
-      show(Number((error as {status?: number} | null)?.status) === 404 ? null : {...start, checking: false, failed: true});
+      done(Number((error as {status?: number} | null)?.status) === 404 ? null : {...start, failed: true});
     }
   }
 

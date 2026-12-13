@@ -317,6 +317,11 @@ const server = createServer(async (request, response) => {
       else if (payload.start_mode !== "manual") mock.unstarted.push(task.id);
       bind?.(task);
       await gateWrite("task", "after");
+      // As the server when a step after the save failed: 500 naming it.
+      if (mock.incompleteWrites?.task) {
+        delete mock.incompleteWrites.task;
+        return json({ok: false, error: "onboarding_create_incomplete", message: "已经创建，但后续步骤没有完成，请重新读取", kind: "task", object_id: task.id}, 500);
+      }
       const proxy = masked("task");
       if (proxy) {
         response.writeHead(proxy, {"Content-Type": "text/html"});

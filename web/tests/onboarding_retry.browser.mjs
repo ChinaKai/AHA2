@@ -548,6 +548,102 @@ try {
     assert.deepEqual(page.errors, [], label);
     await ctx.close();
   }
+  // 11. The first task is saved but a step after it failed: 500 naming it
+  // (onboarding_create_incomplete). Its start is unknown, so the bar keeps
+  // the way back by the create's operation, also once reading again found
+  // the task, beside the form's error and a handoff warning, which stay.
+  // With the guide finished it is still there on Models after a reload. A
+  // check the server applied whose answer never came (the page closed) does
+  // not leave a disabled "Checking" behind: the next page checks again and
+  // clears it. One task, started once.
+  {
+    const label = "first task, 500 naming it";
+    reset();
+    wokenPet();
+    projectReady();
+    mock.taskStart = "start_unknown";
+    mock.incompleteWrites = {task: true};
+    const ctx = await freshContext();
+    const page = await newTab(ctx);
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-tasks").click();
+    await page.locator('[data-dialog="task"]').first().click();
+    await waitStep(page, "Choose the project and workspace", `${label}: where`);
+    await next(page);
+    await waitStep(page, "Check the model", `${label}: runtime`);
+    await next(page);
+    await waitStep(page, "Say what to do", `${label}: content`);
+    await page.locator('#task-form input[name="title"]').fill("Half made");
+    await page.locator('#task-form textarea[name="request"]').fill("Read only, please.");
+    await next(page);
+    await waitStep(page, "Create it yourself", `${label}: create`);
+    // A stand-in for the channel handoff panel's warning (task-1107).
+    await page.evaluate(() => document.querySelector("#task-form .dialog-actions")?.insertAdjacentHTML("beforebegin",
+      '<section id="task-channel-handoff"><p class="field-help warning" id="handoff-warning">Handoff warning stays</p></section>'));
+    await page.locator("#task-dialog .dialog-actions .primary").click();
+    await page.locator("#task-dialog[open] [data-form-error]", {hasText: "后续步骤没有完成"}).waitFor({timeout: 4000});
+    const startMark = async tab => JSON.parse(await tab.evaluate(() => localStorage.getItem("aha2.onboarding.task-start")) || "null");
+    const mark = await startMark(page);
+    assert.equal(mark?.task, "task_1", `${label}: no way back to the task the 500 named`);
+    assert.equal(mark?.op, ops(mock.taskPosts)[0], `${label}: the way back is not the create's operation`);
+    assert.equal(mark?.state, "start_unknown", `${label}: not kept as unknown`);
+    assert.ok(await page.locator("#task-dialog[open] #handoff-warning").isVisible(), `${label}: the handoff warning went`);
+    // The form closed, reading again finds the task; the bar offers the way back.
+    const reads = mock.onboardingReads;
+    await page.locator("#task-dialog[open] .dialog-actions button:not(.primary)").first().click();
+    await until(() => mock.onboardingReads > reads, `${label}: read again`);
+    const startBar = page.locator('[data-onboarding-start="start_unknown"]');
+    await startBar.waitFor({timeout: 4000});
+    assert.match(await startBar.innerText(), /not known/, `${label}: the bar does not say unknown`);
+    assert.doesNotMatch(await page.locator("body").innerText(), /任务已创建并启动|did not start/, `${label}: said started or failed`);
+    assert.equal(mock.tasks.length, 1);
+    // The guide is finished; the next read drops its resume mark.
+    mock.dismissedAt = now();
+    await page.reload();
+    await page.waitForFunction(() => !localStorage.getItem("aha2.onboarding.resume"), null, {timeout: 6000});
+    await page.close();
+    // On Models, in a new tab: the way back is there. The check reaches the
+    // server, which starts the task, but its answer never comes back.
+    const models = await newTab(ctx);
+    await models.evaluate(() => { location.hash = "#models"; });
+    await models.reload();
+    const modelsBar = models.locator('[data-onboarding-start="start_unknown"]');
+    await modelsBar.waitFor({timeout: 6000});
+    // The answer never comes: the whole browser session ends with it held
+    // (a page closed alone would send the request again), and what the
+    // page had stored is opened again in a new one.
+    let applied;
+    const reached = new Promise(resolve => { applied = resolve; });
+    await models.route("**/onboarding-start", async route => {
+      await route.fetch();
+      applied();
+      await new Promise(() => {});
+    });
+    await models.getByRole("button", {name: "Check the first turn again"}).click();
+    await reached;
+    assert.equal(mock.taskStarts, 1, `${label}: the check did not start it`);
+    assert.ok(await models.getByRole("button", {name: "Check the first turn again"}).isDisabled(), `${label}: no check under way shown`);
+    const stored = await ctx.storageState();
+    const errors = [...page.errors, ...models.errors];
+    await ctx.close();
+    // Opened again: ready to check, not stuck on a disabled "Checking".
+    const ctx2 = await browser.newContext({locale: "en-US", viewport: {width: 1280, height: 860}, storageState: stored});
+    const again = await newTab(ctx2);
+    await again.evaluate(() => { location.hash = "#models"; });
+    await again.reload();
+    await again.locator('[data-onboarding-start="start_unknown"]').waitFor({timeout: 6000});
+    const check = again.getByRole("button", {name: "Check the first turn again"});
+    assert.equal(await check.isDisabled(), false, `${label}: stuck on a disabled check after the page closed`);
+    assert.doesNotMatch(await again.locator(".onboarding-bar-hint").innerText(), /Checking/, `${label}: still says checking`);
+    await check.click();
+    await again.locator("[data-onboarding-start]").waitFor({state: "detached", timeout: 4000});
+    assert.equal(await startMark(again), null, `${label}: the way back stayed after the start`);
+    assert.equal(mock.taskStarts, 1, `${label}: started ${mock.taskStarts} times`);
+    assert.deepEqual(mock.startChecks, [mark.op, mark.op]);
+    assert.equal(mock.taskPosts.length, 1);
+    assert.equal(mock.tasks.length, 1);
+    assert.deepEqual([...errors, ...again.errors], [], label);
+    await ctx2.close();
+  }
   {
     const label = "ordinary task, start unknown";
     reset();
@@ -574,7 +670,7 @@ try {
     await ctx.close();
   }
 
-  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked)");
+  console.log("Onboarding retry passed (one guide create, one object: a held create whose tab closed, went quiet or reloaded and the retry the walk then allows reuse one operation and make one project or task, started once, in either order; ordinary same-name creates stay separate; a proxy 502 after the save reads as unknown in both tabs and reading again finds it; a late answer never touches a later form, taken over or not; ordinary forms save once without an id, also when storage events are missed; an SSH workspace sent again after a 502 says its password was not saved; a first task whose start is unknown says so, keeps a way back by its operation across a reload and pages, and starts once when checked; a create answered 500 naming the task keeps that way back next to the form error and handoff warning, also on Models after the guide is finished, and a check whose answer was lost leaves it ready to check again)");
 } finally {
   await browser.close();
   await server.close();
