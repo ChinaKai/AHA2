@@ -706,7 +706,20 @@ type PetSettingsInput struct {
 	AllowManageSystem     *bool `json:"allow_manage_system"`
 }
 
+// UpdateOwnerPetSettings saves the pet settings page. It shares the setup
+// guide's first-wake boundary (onboardingPetMu): a save that arrives while a
+// wake sits between its "still asleep?" check and its own save waits for it
+// and then applies, and a wake that starts after the save finds the pet
+// awake and saves nothing. Neither overwrites the other's newer choice.
 func (s *Service) UpdateOwnerPetSettings(ctx context.Context, input PetSettingsInput) (OwnerAssistantView, error) {
+	s.onboardingPetMu.Lock()
+	defer s.onboardingPetMu.Unlock()
+	return s.updateOwnerPetSettingsLocked(ctx, input)
+}
+
+// updateOwnerPetSettingsLocked is UpdateOwnerPetSettings for a caller that
+// holds onboardingPetMu.
+func (s *Service) updateOwnerPetSettingsLocked(ctx context.Context, input PetSettingsInput) (OwnerAssistantView, error) {
 	if input.WakeMode != "" && !input.WakeMode.Valid() {
 		return OwnerAssistantView{}, fmt.Errorf("pet_wake_mode 必须为 auto 或 scheduled")
 	}

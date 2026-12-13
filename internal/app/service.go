@@ -387,7 +387,8 @@ type Service struct {
 
 	// onboardingPetMu runs one setup-guide pet activation at a time, so a
 	// failed activation's identity rollback cannot undo an overlapping one
-	// that succeeded. onboardingPetSeededHook is a test seam that runs after
+	// that succeeded; a pet settings save takes it too, so a wake never
+	// saves over a choice made after its check. onboardingPetSeededHook is a test seam that runs after
 	// the identity is seeded and before the settings are saved.
 	onboardingPetMu         sync.Mutex
 	onboardingPetSeededHook func()

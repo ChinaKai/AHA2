@@ -298,3 +298,78 @@ func TestOnboardingPetIntroRetryOnlyAfterFailure(t *testing.T) {
 		t.Fatalf("a retry changed the settings: before %+v after %+v", stored, after)
 	}
 }
+
+// The pet settings page saves while a first wake from the setup guide sits
+// between its "still asleep?" check and its own save (task-1106 review M1,
+// second round). The save waits for the wake and then applies, so the
+// owner's later choice (Claude, 29 minutes) stays; the wake's (Codex, 11
+// minutes) never lands on top of it. And a wake that starts after a save
+// that turned the pet on finds it awake and saves nothing.
+func TestOnboardingPetWakeAndSettingsSaveDoNotOverwrite(t *testing.T) {
+	executor := &onboardingIntroExecutor{}
+	service, db, raw := newOnboardingWakeService(t, executor)
+	ctx := context.Background()
+	codex, claude := addOnboardingProviderModel(t, db, "codex"), addOnboardingProviderModel(t, db, "claude")
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	service.onboardingPetSeededHook = func() {
+		once.Do(func() {
+			close(paused)
+			<-resume
+		})
+	}
+	woke := make(chan error, 1)
+	var wake OnboardingPet
+	go func() {
+		var err error
+		wake, err = service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: "provider", ModelID: codex.ID, Settings: onboardingWakeDraft(11)})
+		woke <- err
+	}()
+	<-paused
+	saved := make(chan error, 1)
+	go func() {
+		_, err := service.UpdateOwnerPetSettings(ctx, PetSettingsInput{
+			Enabled: true, PetModelSource: "provider", PetModelID: claude.ID, Actions: []string{"walk"}, IdleMinutes: 29,
+		})
+		saved <- err
+	}()
+	select {
+	case err := <-saved:
+		t.Fatalf("the settings save went through while the wake was between its check and its save (err %v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(resume)
+	if err := <-woke; err != nil || wake.AlreadyAwake {
+		t.Fatalf("the wake: %+v %v", wake, err)
+	}
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	assistant, err := db.EnsureOwnerAssistant(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !assistant.PetEnabled || assistant.BrainModelID != claude.ID || assistant.PetIdleMinutes != 29 {
+		t.Fatalf("the later save was overwritten: model %q (claude %q) idle %d enabled %v", assistant.BrainModelID, claude.ID, assistant.PetIdleMinutes, assistant.PetEnabled)
+	}
+
+	// The other order: the page turns the pet on first, a wake comes after.
+	switchOnboardingPetOff(t, service)
+	if _, err := service.UpdateOwnerPetSettings(ctx, PetSettingsInput{Enabled: true, PetModelSource: "provider", PetModelID: claude.ID, Actions: []string{"walk"}, IdleMinutes: 31}); err != nil {
+		t.Fatal(err)
+	}
+	late, err := service.ActivateOnboardingPet(ctx, OnboardingPetInput{ModelSource: "provider", ModelID: codex.ID, Settings: onboardingWakeDraft(12)})
+	if err != nil || !late.AlreadyAwake {
+		t.Fatalf("a wake after the page turned the pet on: %+v %v", late, err)
+	}
+	after, err := db.EnsureOwnerAssistant(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.BrainModelID != claude.ID || after.PetIdleMinutes != 31 {
+		t.Fatalf("a late wake saved over the page: model %q idle %d", after.BrainModelID, after.PetIdleMinutes)
+	}
+	if requests := onboardingIntroRequests(t, raw); requests["all"] < 1 {
+		t.Fatalf("introduction requests: %v", requests)
+	}
+}

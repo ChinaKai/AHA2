@@ -1550,7 +1550,7 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 	if s.onboardingPetSeededHook != nil {
 		s.onboardingPetSeededHook()
 	}
-	if _, err := s.UpdateOwnerPetSettings(ctx, settings); err != nil {
+	if _, err := s.updateOwnerPetSettingsLocked(ctx, settings); err != nil {
 		// A rejected model must not leave the name behind: identity.md would
 		// no longer be the template and a retry with another name would be
 		// ignored.
@@ -1559,7 +1559,7 @@ func (s *Service) ActivateOnboardingPet(ctx context.Context, input OnboardingPet
 		}
 		return OnboardingPet{}, fmt.Errorf("%w: %v", ErrOnboardingPet, err)
 	}
-	// UpdateOwnerPetSettings ends by reading the assistant, which starts the
+	// The settings save ends by reading the assistant, which starts the
 	// pet Task and queues the introduction: still under the lock, so an
 	// overlapping activation already finds the pet awake.
 	return s.onboardingPet(ctx), nil
