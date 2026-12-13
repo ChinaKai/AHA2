@@ -198,7 +198,7 @@ GET /api/v1/tasks/{id}/attachments/{attachment}	httpapi	internal/httpapi/server.
 GET /api/v1/tasks/{id}/browser	httpapi	internal/httpapi/browser_handlers.go	taskBrowser	owner_session	v2:318d6d95a563	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
-GET /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	taskChannelRoutes	owner_session	v2:32890ae832da	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	taskChannelRoutes	owner_session	v2:b2e0d1e63c8e	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/context	httpapi	internal/httpapi/server.go	taskContext	owner_session	v2:45f299be3572	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/conversation	httpapi	internal/httpapi/server.go	taskConversation	owner_session	v2:2b3310c5e593	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop	httpapi	internal/httpapi/desktop_handlers.go	desktopStatus	owner_session	v2:52b4d609669a	pending	pending	pending	pending	pending
@@ -434,7 +434,7 @@ POST /api/v1/tasks/{id}/attachments	httpapi	internal/httpapi/server.go	uploadTas
 POST /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:0912cdfed2d4	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:0912cdfed2d4	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/channel-members:refresh	httpapi	internal/httpapi/server.go	refreshTaskChannelMembers	owner_session	v2:28c8751922ce	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	bindTaskChannelRoute	owner_session	v2:16c87db4abb7	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	bindTaskChannelRoute	owner_session	v2:74f3228f8e47	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/complete	httpapi	internal/httpapi/server.go	completeTask	owner_session	v2:ea0f1a160576	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/actions	httpapi	internal/httpapi/desktop_handlers.go	desktopAct	owner_session	v2:cefe4281291d	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/control	httpapi	internal/httpapi/desktop_handlers.go	desktopControl	owner_session	v2:2faee5399408	pending	pending	pending	pending	pending
@@ -500,7 +500,7 @@ PUT /api/v1/settings/sync	httpapi	internal/httpapi/server.go	updateSyncSettings	
 PUT /api/v1/skills/{id}	httpapi	internal/httpapi/server.go	rejectRemovedSkillWrite	owner_session	v2:2f6743290d55	none	owner session; still rejected	removed legacy Skill write; Web and API both answer 405, Skill changes use the vault Skill operations	internal/httpapi/skill_write_removed_test.go:TestRemovedSkillWriteRoutesReturnMethodNotAllowed	stale
 PUT /api/v1/system/data/conversation/retention	httpapi	internal/httpapi/server.go	updateConversationRetention	owner_session	v2:644fdb263473	pending	pending	pending	pending	pending
 PUT /api/v1/system/data/hardware-io/retention	httpapi	internal/httpapi/server.go	updateHardwareIORetention	owner_session	v2:ea34b5d8edbb	pending	pending	pending	pending	pending
-PUT /api/v1/tasks/{id}/channel-contacts	httpapi	internal/httpapi/server.go	updateTaskChannelContacts	owner_session	v2:13eb1386a97a	pending	pending	pending	pending	pending
+PUT /api/v1/tasks/{id}/channel-contacts	httpapi	internal/httpapi/server.go	updateTaskChannelContacts	owner_session	v2:fa1a86642a7d	pending	pending	pending	pending	pending
 PUT /api/v1/tasks/{id}/hardware	httpapi	internal/httpapi/server.go	updateTaskHardware	owner_session	v2:04f5b9a78262	pending	pending	pending	pending	pending
 PUT /api/v1/tasks/{id}/hardware-bindings	httpapi	internal/httpapi/server.go	updateTaskHardwareBindings	owner_session	v2:259e4671cd8d	aha2_pet.aha_task_hardware_config (action=replace)	owner session in Web; pet: live Task-management permission	same binding service and 16-resource limit as Web; existing binding IDs and created_at kept; a rejected replacement changes nothing	internal/app/agent_pet_domains_test.go:TestPetHardwareBindingReplacementPreservesIdentityAndRejectsWithoutMutation	stale
 PUT /api/v1/tasks/{id}/mcp-servers	httpapi	internal/httpapi/server.go	setTaskMCPServers	owner_session	v2:e7c7a7bba8ee	pending	pending	pending	pending	pending
