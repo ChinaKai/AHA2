@@ -355,6 +355,8 @@ async function guideCases(browser, viewport, lang = "") {
     assert.deepEqual(await sent(page), [original, original], `${viewport.width} ${mode}: the retry did not repeat the operation`);
     assert.deepEqual(await counts(page), {made: 1, handoffs: 1, creates: 2});
     assert.equal(await page.evaluate(() => window.__opened), "t-guide-1");
+    // The retry settled it: the "not known" note does not stay up beside it.
+    assert.equal(await page.evaluate(value => document.body.innerText.includes(value), text.unknown), false, `${viewport.width} ${mode}: a stale "not known" note stayed after the retry`);
     assert.deepEqual(errors, []);
     await page.close();
   }

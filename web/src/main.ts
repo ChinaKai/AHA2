@@ -8603,7 +8603,8 @@ function bindCommon(): void {
         // The guide's create may have happened and moved the groups: keep the
         // picks as sent, so sending the form again repeats this operation.
         if (handedOff) handoffModule!.holdTaskChannelHandoff(handoff!, operation, channelHandoff);
-        throw new Error(`${tr("创建结果还不确定，任务可能已经建好")}：${errorText(error)}。${tr("可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看")}`);
+        unknownCreateMessage = `${tr("创建结果还不确定，任务可能已经建好")}：${errorText(error)}。${tr("可以再点一次“创建任务”重试，同一次操作不会重复创建；也可以先到任务列表中查看")}`;
+        throw new Error(unknownCreateMessage);
       }
       if (outcome.kind === "made") {
         // The operation already made its Task; this attempt changed nothing.
@@ -8620,6 +8621,9 @@ function bindCommon(): void {
     } catch {
       // A storage quota or browser preference must not interrupt task creation.
     }
+    // A retry that settled an unknown create: its "not known" note is stale.
+    if (unknownCreateMessage && state.error === unknownCreateMessage) state.error = "";
+    unknownCreateMessage = "";
     state.tasks = [result.task, ...state.tasks.filter(item => item.id !== result.task.id)];
     setMessage("notice", result.task.status === "draft" ? "任务草稿已创建，可先完成配置" : "任务已创建并启动");
     await openTask(result.task.id);
@@ -9301,6 +9305,9 @@ function bindTaskChannelPanel(): void {
   }
   bindTaskPermissionSection();
 }
+
+// The last guide create whose result was not known, as the page said it.
+let unknownCreateMessage = "";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
