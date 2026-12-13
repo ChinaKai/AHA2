@@ -44,7 +44,11 @@ test("the panel lists every bound group with its instance and marks only the sel
   assert.match(html, /data-task-channel-select="b1" aria-pressed="true"/);
   assert.match(html, /data-task-channel-select="a1" aria-pressed="false"/);
   assert.match(html, /飞书 A · 群聊 · 已连接 · 话题 1 · 联调人 2/);
-  assert.match(html, /data-task-channel-unbind="route-a1" data-task-channel-label="飞书 A · 群聊 · 研发群"/);
+  // a1 and a2 share instance and name, so both carry their conversation tag.
+  assert.match(html, /data-task-channel-unbind="route-a1" data-task-channel-label="飞书 A · 群聊 · 研发群 · #a1"/);
+  assert.match(html, /data-task-channel-select="a1"[^>]*>\s*<strong data-i18n-ignore>研发群 <span class="task-channel-tag" data-i18n-ignore>#a1<\/span><\/strong>/);
+  // 产品群 has no namesake and stays untagged.
+  assert.match(html, /data-task-channel-unbind="route-b1" data-task-channel-label="飞书 B · 群聊 · 产品群"/);
   // The contacts form is drawn for the selected group and names it.
   assert.match(html, /id="task-channel-contacts-form" data-conversation-id="b1"/);
   assert.match(html, /id="approvals"/);
@@ -54,7 +58,7 @@ test("bound groups are not offered again and same-name groups stay distinguishab
   const html = panel.renderTaskChannelPanel(view(fixture()));
   const options = html.match(/<option value="[^"]*">[^<]*<\/option>/g) || [];
   assert.deepEqual(options.map(option => option.match(/value="([^"]*)"/)[1]), ["a2", "dm"]);
-  assert.match(html, /<option value="a2">飞书 A · 群聊 · 研发群 · 将从 task-2 接管<\/option>/);
+  assert.match(html, /<option value="a2">飞书 A · 群聊 · 研发群 · #a2 · 将从 task-2 接管<\/option>/);
   assert.match(html, /task-channel-shared-note">这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
 });
 
@@ -119,6 +123,26 @@ test("conversation cards name the instance, group and topic of the source or tar
   assert.equal(tasks.channelTargetLabel({instance_name: "飞书 A", display_name: "研发群", thread_id: "omt_0123456789abcdef"}, "群聊"), "飞书 A · 研发群 · 话题 89abcdef");
   assert.equal(tasks.channelTargetLabel({instance_name: "飞书 B", chat_display_name: "研发群"}, ""), "飞书 B · 研发群");
   assert.equal(tasks.channelTargetLabel({}, "外部渠道"), "外部渠道");
+  assert.equal(tasks.channelTargetLabel({instance_name: "飞书 A", display_name: "研发群", conversation_id: "conversation_0000a2b3c4", thread_id: "omt_0123456789abcdef"}, "群聊", true), "飞书 A · 研发群 · #a2b3c4 · 话题 89abcdef");
+});
+
+test("same-name tags come from the conversation id and only mark real namesakes", () => {
+  const tags = panel.sameNameTags([
+    destination("conversation_1111aaaaaa", "飞书 A", "研发群"), destination("conversation_2222bbbbbb", "飞书 A", "研发群"),
+    destination("conversation_3333cccccc", "飞书 B", "研发群"), destination("conversation_4444dddddd", "飞书 A", "产品群"),
+  ]);
+  assert.deepEqual([...tags], [["conversation_1111aaaaaa", "#aaaaaa"], ["conversation_2222bbbbbb", "#bbbbbb"]]);
+});
+
+test("an outreach card that mentions people still names its group and instance", () => {
+  const card = tasks.renderConversationWithOrchestration([{
+    id: "out-1", task_id: "task-1", agent_id: "aha", kind: "agent_channel_outreach", category: "update", summary: "协调", created_at: "2026-12-12T00:00:00Z",
+    payload: {message: "请看一下", delivery_state: "pending", purpose: "blocker",
+      channel: {conversation_id: "conversation_2222bbbbbb", instance_name: "飞书 A", display_name: "研发群", endpoint_kind: GROUP, thread_id: "omt_0000cccc3333"},
+      recipients: [{display_name: "Alice", collaboration_role: "APP"}]},
+  }], null, () => "");
+  assert.match(card, /class="aha-channel-route-target" data-i18n-ignore>飞书 A · 研发群 · #bbbbbb · 话题 cccc3333<\/p>/);
+  assert.match(card, /<strong>Alice<\/strong><span>APP<\/span>/);
 });
 
 test("an unsaved contact draft is redrawn only for its own Task, group and route", () => {

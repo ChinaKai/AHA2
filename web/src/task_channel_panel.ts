@@ -65,6 +65,35 @@ export function channelRouteLabel(item: {instance_name?: string; endpoint_kind?:
   return `${item.instance_name || ""} · ${kind} · ${conversationName(item.endpoint_kind || "", item.display_name || "")}`;
 }
 
+type LabelledConversation = {conversation_id: string; instance_name?: string; endpoint_kind?: string; display_name?: string};
+
+// Groups with the same instance and name get the tail of their conversation
+// id (the tag the create-Task handoff and outreach cards show), so the Owner
+// can tell which one a row, an option or a confirmation means.
+export function sameNameTags(items: LabelledConversation[]): Map<string, string> {
+  const ids = new Map<string, Set<string>>();
+  for (const item of items) {
+    const label = channelRouteLabel(item);
+    if (!ids.has(label)) ids.set(label, new Set());
+    ids.get(label)!.add(item.conversation_id);
+  }
+  const tags = new Map<string, string>();
+  for (const item of items) {
+    if ((ids.get(channelRouteLabel(item))?.size || 0) > 1) tags.set(item.conversation_id, `#${item.conversation_id.slice(-6)}`);
+  }
+  return tags;
+}
+
+function taggedLabel(item: LabelledConversation, tags: Map<string, string>): string {
+  const tag = tags.get(item.conversation_id);
+  return channelRouteLabel(item) + (tag ? ` · ${tag}` : "");
+}
+
+function tagHTML(conversationID: string, tags: Map<string, string>): string {
+  const tag = tags.get(conversationID);
+  return tag ? ` <span class="task-channel-tag" data-i18n-ignore>${escapeHTML(tag)}</span>` : "";
+}
+
 export function boundRoutes(result: TaskChannelPanelData | null): TaskChannelRouteView[] {
   if (!result) return [];
   if (result.routes) return result.routes;
@@ -115,7 +144,7 @@ function topicsHTML(topics: TaskChannelTopic[], emptyText = "这个 Task 暂未�
   </section>`;
 }
 
-function routeListHTML(routes: TaskChannelRouteView[], selected: TaskChannelRouteView | undefined): string {
+function routeListHTML(routes: TaskChannelRouteView[], selected: TaskChannelRouteView | undefined, tags: Map<string, string>): string {
   if (!routes.length) {
     return `<section class="task-channel-bound"><p class="task-channel-bound-empty">${tr("还没有绑定渠道。在下方添加已登记的群聊或 Owner 私聊；一个 Task 可以绑定多个群聊。")}</p></section>`;
   }
@@ -126,10 +155,10 @@ function routeListHTML(routes: TaskChannelRouteView[], selected: TaskChannelRout
     const counts = route.endpoint_kind === GROUP ? ` · ${tr("话题")} ${route.topic_count} · ${tr("联调人")} ${route.contact_count}` : "";
     return `<li class="task-channel-route-item${current ? " selected" : ""}${unavailable ? " unavailable" : ""}">
       <button type="button" class="task-channel-route-pick" data-task-channel-select="${escapeHTML(route.conversation_id)}" aria-pressed="${current}">
-        <strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}</strong>
+        <strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}${tagHTML(route.conversation_id, tags)}</strong>
         <small data-i18n-ignore>${escapeHTML(route.instance_name)} · ${kind} · ${tr(unavailable ? "不可用" : "已连接")}${counts}</small>
       </button>
-      <button type="button" class="danger-quiet task-channel-route-unbind" data-task-channel-unbind="${escapeHTML(route.id)}" data-task-channel-label="${escapeHTML(channelRouteLabel(route))}">解绑</button>
+      <button type="button" class="danger-quiet task-channel-route-unbind" data-task-channel-unbind="${escapeHTML(route.id)}" data-task-channel-label="${escapeHTML(taggedLabel(route, tags))}">解绑</button>
     </li>`;
   }).join("");
   return `<section class="task-channel-bound" aria-labelledby="task-channel-bound-title">
@@ -138,13 +167,13 @@ function routeListHTML(routes: TaskChannelRouteView[], selected: TaskChannelRout
   </section>`;
 }
 
-function addFormHTML(view: TaskChannelPanelView, routes: TaskChannelRouteView[]): string {
+function addFormHTML(view: TaskChannelPanelView, routes: TaskChannelRouteView[], tags: Map<string, string>): string {
   const result = view.result!;
   const bound = new Set(routes.map(route => route.conversation_id));
   const options = result.destinations.filter(item => !bound.has(item.conversation_id)).map(item => {
     const occupied = Boolean(item.target_task_id && item.target_task_id !== view.taskID);
     const suffix = occupied ? ` · 将从 ${item.target_task_code || item.target_task_name || "其他 Task"} 接管` : "";
-    return `<option value="${escapeHTML(item.conversation_id)}">${escapeHTML(channelRouteLabel(item) + suffix)}</option>`;
+    return `<option value="${escapeHTML(item.conversation_id)}">${escapeHTML(taggedLabel(item, tags) + suffix)}</option>`;
   }).join("");
   const groups = routes.filter(route => route.endpoint_kind === GROUP).length;
   return `<form id="task-channel-route-form" class="task-channel-switcher">
@@ -246,7 +275,7 @@ function draftPendingHTML(): string {
   return `<p class="task-channel-draft-note" role="status" data-draft-pending><span>${escapeHTML(tr("有未保存的联调人修改"))}</span><button type="button" id="task-channel-discard-draft" class="task-channel-member-action">${escapeHTML(tr("放弃修改"))}</button></p>`;
 }
 
-function groupDetailHTML(view: TaskChannelPanelView, route: TaskChannelRouteView): string {
+function groupDetailHTML(view: TaskChannelPanelView, route: TaskChannelRouteView, tags: Map<string, string>): string {
   const result = view.result!;
   const draft = contactDraftFor(view.taskID, route);
   const selected = new Map<string, {collaboration_role?: string}>(draft
@@ -274,9 +303,10 @@ function groupDetailHTML(view: TaskChannelPanelView, route: TaskChannelRouteView
   const memberEmpty = result.members.length
     ? `<div class="task-channel-member-empty empty-state" ${query ? "" : "hidden"}>没有匹配的成员</div>`
     : '<div class="empty-state">暂无成员，点击“同步群成员”读取。</div>';
-  return `<div class="task-channel-group-head"><div><strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}</strong><small>${escapeHTML(route.instance_name)} · ${result.members.length} 名已登记成员</small></div></div>
+  const tag = tags.get(route.conversation_id);
+  return `<div class="task-channel-group-head"><div><strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}${tagHTML(route.conversation_id, tags)}</strong><small>${escapeHTML(route.instance_name)} · ${result.members.length} 名已登记成员</small></div></div>
     ${route.provider_key === "feishu" ? topicsHTML(result.topics ?? []) : ""}
-    <form id="task-channel-contacts-form" data-conversation-id="${escapeHTML(route.conversation_id)}" data-route-id="${escapeHTML(route.id)}" data-route-label="${escapeHTML(`${route.instance_name} · ${conversationName(route.endpoint_kind, route.display_name)}`)}">
+    <form id="task-channel-contacts-form" data-conversation-id="${escapeHTML(route.conversation_id)}" data-route-id="${escapeHTML(route.id)}" data-route-label="${escapeHTML(`${route.instance_name} · ${conversationName(route.endpoint_kind, route.display_name)}${tag ? ` · ${tag}` : ""}`)}">
       ${draft ? draftPendingHTML() : ""}
       ${missing.length ? `<p class="task-channel-draft-note warning" role="alert" data-draft-missing>${escapeHTML(tr("这些已勾选的成员已不在群成员列表中，保存时不会包含"))}：<span data-i18n-ignore>${escapeHTML(missing.join("、"))}</span></p>` : ""}
       <div class="task-channel-people">
@@ -306,6 +336,7 @@ export function renderTaskChannelPanel(view: TaskChannelPanelView): string {
   }
   const routes = boundRoutes(result);
   const route = selectedRoute(result);
+  const tags = sameNameTags([...result.destinations, ...routes.filter(item => !result.destinations.some(destination => destination.conversation_id === item.conversation_id))]);
   pruneDrafts(view.taskID, routes);
   if (route) contactDraftFor(view.taskID, route);
   const discarded = discardedDraftLabels.splice(0);
@@ -317,13 +348,13 @@ export function renderTaskChannelPanel(view: TaskChannelPanelView): string {
     detail = topicsHTML([], "连接飞书群聊后可查看参与的话题。");
   } else if (route.status === "unavailable" || result.details_unavailable) {
     // No contacts form: a save would target a group that cannot be read.
-    detail = `<section class="task-channel-unavailable" role="status" data-channel-unavailable><strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}</strong><small data-i18n-ignore>${escapeHTML(route.instance_name)}</small><p>${escapeHTML(tr("这个渠道当前不可用（实例已停用或群已归档），联调人和成员暂时无法读取。可以在上方解绑它，其他渠道不受影响。"))}</p></section>`;
+    detail = `<section class="task-channel-unavailable" role="status" data-channel-unavailable><strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}${tagHTML(route.conversation_id, tags)}</strong><small data-i18n-ignore>${escapeHTML(route.instance_name)}</small><p>${escapeHTML(tr("这个渠道当前不可用（实例已停用或群已归档），联调人和成员暂时无法读取。可以在上方解绑它，其他渠道不受影响。"))}</p></section>`;
   } else if (route.endpoint_kind === GROUP) {
-    detail = groupDetailHTML(view, route);
+    detail = groupDetailHTML(view, route, tags);
   } else {
     detail = `<section class="task-channel-private"><span class="channel-route-icon">${icon("channel")}</span><div><strong>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}</strong><small>${escapeHTML(route.instance_name)} · 私聊</small></div></section>`;
   }
-  return `<div class="task-channel-tool">${routeListHTML(routes, route)}${addFormHTML(view, routes)}${discardedNote}${detail}${view.approvalsHTML}</div>`;
+  return `<div class="task-channel-tool">${routeListHTML(routes, route, tags)}${addFormHTML(view, routes, tags)}${discardedNote}${detail}${view.approvalsHTML}</div>`;
 }
 
 function syncMemberCounts(form: HTMLFormElement): void {
@@ -422,7 +453,7 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
     if (!destination) return;
     const plan = bindConfirmations(taskID, destination, routes, notice);
     if (plan.messages.length && !actions.confirm(`${plan.messages.join("\n\n")}\n\n继续？`)) return;
-    const label = channelRouteLabel(destination);
+    const label = taggedLabel(destination, sameNameTags([...result.destinations, ...routes]));
     const startedOn = actions.selected?.();
     void actions.runWithFeedback(event.submitter as HTMLElement | null, "添加中", async () => {
       const options = {...plan.options};

@@ -202,12 +202,13 @@ try {
     await page.waitForFunction(() => document.querySelector('[data-task-tool="channel"]')?.getAttribute("aria-label") === "已绑定 2 个渠道");
     await page.locator('[data-task-tool="channel"]').click();
     await page.waitForSelector("#task-channel-contacts-form", {timeout: 8000});
-    assert.deepEqual(await routeItems(page), ["研发群", "产品群"], `${label}: bound list`);
+    // a1 and a2 share instance and name; both carry their conversation tag.
+    assert.deepEqual(await routeItems(page), ["研发群 #a1", "产品群"], `${label}: bound list`);
     assert.equal(await selected(page), "a1");
     assert.equal(await formGroup(page), "a1");
     assert.match(await page.locator(".task-channel-route-item").first().innerText(), /飞书 A · 群聊 · 已连接 · 话题 1 · 联调人 1/);
     assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["a2", "dm"]);
-    assert.match(await page.locator('#task-channel-route-form option[value="a2"]').innerText(), /飞书 A · 群聊 · 研发群 · 将从 task-902 接管/);
+    assert.match(await page.locator('#task-channel-route-form option[value="a2"]').innerText(), /飞书 A · 群聊 · 研发群 · #a2 · 将从 task-902 接管/);
     assert.match(await page.locator(".task-channel-shared-note").innerText(), /这些群会共享同一个任务的工作上下文/);
     const overflow = await page.locator(".task-channel-tool").evaluate(node => node.scrollWidth - node.clientWidth);
     assert.ok(overflow <= 1, `${label}: panel overflows by ${overflow}px`);
@@ -409,7 +410,7 @@ try {
     assert.deepEqual(post.body, {conversation_id: "a2", takeover_from_task_id: "t-b", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
     await page.waitForTimeout(300);
     assert.equal(await formGroup(page), "a1", `${label}: a slow add moved the panel off the group picked meanwhile`);
-    assert.deepEqual(await routeItems(page), ["研发群", "产品群", "研发群"]);
+    assert.deepEqual(await routeItems(page), ["研发群 #a1", "产品群", "研发群 #a2"]);
     assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["dm"]);
 
     // Unbind the selected group: only that group goes, the panel falls back to a1.
@@ -425,7 +426,7 @@ try {
     // A route change made elsewhere (pet, another page) refreshes the open panel.
     await page.evaluate(() => { window.__setOwner("a2", "t-b"); window.__emit("channel_routes_changed"); });
     await page.waitForFunction(() => document.querySelectorAll(".task-channel-route-item").length === 1);
-    assert.deepEqual(await routeItems(page), ["研发群"]);
+    assert.deepEqual(await routeItems(page), ["研发群 #a1"]);
 
     // Switching Tasks keeps nothing from Task A's panel.
     // An unsaved edit on Task A is not carried to Task B.
