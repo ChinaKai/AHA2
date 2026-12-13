@@ -322,4 +322,82 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 	if got, gotOther := routeEvents(task.ID), routeEvents(other.ID); got != 4 || gotOther != 1 {
 		t.Fatalf("channel_routes_changed events task=%d other=%d", got, gotOther)
 	}
+
+	// Handing groups to a new Task needs an explicit choice once the source
+	// has several. Refusals happen before a Task is created.
+	var regained bindResult
+	bind(other.ID, map[string]any{"conversation_id": groupA.ID, "takeover_from_task_id": "", "shared_context_acknowledged": true}, http.StatusCreated, &regained)
+	drain()
+	var sources struct {
+		Tasks         []domain.Task                         `json:"tasks"`
+		ChannelRoutes map[string][]store.ChannelRouteTarget `json:"channel_routes"`
+	}
+	response = requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/task-clone-sources", nil, "")
+	decodeResponse(t, response, &sources)
+	if listed := sources.ChannelRoutes[other.ID]; len(listed) != 2 || listed[0].ConversationID != groupB.ID || listed[1].ConversationID != groupA.ID ||
+		listed[0].InstanceName != "团队飞书" || listed[1].DisplayName != "研发群" || len(sources.ChannelRoutes[task.ID]) != 0 {
+		t.Fatalf("clone sources channel routes=%#v", sources.ChannelRoutes)
+	}
+	taskCount := func() int {
+		t.Helper()
+		items, err := database.ListTaskCloneSources(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(items)
+	}
+	before := taskCount()
+	createClone := func(extra map[string]any) *http.Response {
+		t.Helper()
+		body := map[string]any{
+			"project_id": project.ID, "workspace_id": workspace.ID, "title": "接续", "request": "接续 A 群",
+			"isolation": "inplace", "backend": model.Backend, "model_source": model.Source, "model_id": model.ID, "wire_model": model.WireModel,
+			"source_task_id": other.ID, "clone_channel": true, "start_mode": "immediate",
+		}
+		for key, value := range extra {
+			body[key] = value
+		}
+		return requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/tasks", body, csrf)
+	}
+	for _, refusal := range []struct {
+		extra map[string]any
+		code  string
+	}{
+		{map[string]any{}, store.ChannelRouteErrorTargetRequired},
+		{map[string]any{"clone_channel_conversation_ids": []string{"multi-conversation-missing"}}, store.ChannelRouteErrorTargetInvalid},
+		{map[string]any{"clone_channel_conversation_ids": []string{groupA.ID, "multi-conversation-missing"}}, store.ChannelRouteErrorTargetInvalid},
+		{map[string]any{"clone_channel_conversation_ids": []string{groupA.ID}, "start_mode": "manual"}, "clone_channel_needs_start"},
+	} {
+		var refused multiGroupRouteError
+		response := createClone(refusal.extra)
+		decodeResponse(t, response, &refused)
+		if response.StatusCode != http.StatusBadRequest || refused.Error != refusal.code {
+			t.Fatalf("clone %v status=%d refusal=%#v", refusal.extra, response.StatusCode, refused)
+		}
+		if refusal.code == store.ChannelRouteErrorTargetRequired && len(refused.Targets) != 2 {
+			t.Fatalf("clone refusal lists %d groups", len(refused.Targets))
+		}
+	}
+	if after := taskCount(); after != before {
+		t.Fatalf("refused clones created %d Tasks", after-before)
+	}
+	var created struct {
+		Task          domain.Task `json:"task"`
+		CloneWarnings []string    `json:"clone_warnings"`
+	}
+	response = createClone(map[string]any{"clone_channel_conversation_ids": []string{groupA.ID}})
+	decodeResponse(t, response, &created)
+	if response.StatusCode != http.StatusCreated || len(created.CloneWarnings) != 0 {
+		t.Fatalf("clone status=%d result=%#v", response.StatusCode, created)
+	}
+	select {
+	case <-executor.started:
+	case <-time.After(2 * time.Second):
+	}
+	if moved := list(created.Task.ID, ""); len(moved.Routes) != 1 || moved.Routes[0].ConversationID != groupA.ID {
+		t.Fatalf("cloned Task routes=%#v", moved.Routes)
+	}
+	if kept := list(other.ID, ""); len(kept.Routes) != 1 || kept.Routes[0].ConversationID != groupB.ID {
+		t.Fatalf("source routes after handoff=%#v", kept.Routes)
+	}
 }

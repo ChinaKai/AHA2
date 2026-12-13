@@ -84,6 +84,27 @@ func IsChannelRouteError(err error) (*ChannelRouteError, bool) {
 	return nil, false
 }
 
+// ActiveChannelRouteTargetsByTask lists every Task's active routes in binding
+// order, keyed by Task ID.
+func (s *Store) ActiveChannelRouteTargetsByTask(ctx context.Context) (map[string][]ChannelRouteTarget, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+channelRouteTargetColumns+channelRouteTargetJoins+`
+		WHERE route.state='active'
+		ORDER BY route.target_task_id,route.activated_at,route.rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[string][]ChannelRouteTarget{}
+	for rows.Next() {
+		item, err := scanChannelRouteWithTarget(rows)
+		if err != nil {
+			return nil, err
+		}
+		result[item.route.TargetTaskID] = append(result[item.route.TargetTaskID], item.target)
+	}
+	return result, rows.Err()
+}
+
 type routeQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row

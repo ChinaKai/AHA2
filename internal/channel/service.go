@@ -450,17 +450,17 @@ func (s *Service) BindTaskChannelRoute(ctx context.Context, ownerID, taskID, con
 	return result, nil
 }
 
-// HandoffTaskChannelRoute lets a newly-created Task inherit conversations of
-// another local Task. Only the conversations named in conversationIDs move;
-// without a selection the source's only route moves, and a source with
-// several routes moves nothing and reports the choice. Each source route is
-// superseded in the same transaction that creates the new one because a
-// conversation cannot route to two active Tasks.
-func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, conversationIDs []string) ([]domain.ChannelTaskRoute, error) {
-	target, err := s.store.Task(ctx, targetTaskID)
-	if err != nil || target.ReadOnly || s.store.IsManagedChannelTask(ctx, targetTaskID) || !taskRouteEligible(target.Status) {
-		return nil, fmt.Errorf("task is not eligible for a primary channel")
-	}
+type channelHandoffItem struct {
+	route       domain.ChannelTaskRoute
+	destination domain.ChannelDestination
+}
+
+// handoffSelection resolves the source Task's routes a handoff would move.
+// Every named conversation must be one of the source's active routes on a
+// ready instance; without a selection only a single-route source qualifies,
+// and a source with several routes reports the choice. Nothing is moved here,
+// so a refused selection leaves both Tasks untouched.
+func (s *Service) handoffSelection(ctx context.Context, ownerID, sourceTaskID string, conversationIDs []string) ([]channelHandoffItem, error) {
 	selected := uniqueStrings(conversationIDs)
 	if len(selected) == 0 {
 		route, _, err := s.store.ResolveTaskChannelRoute(ctx, sourceTaskID, "", false)
@@ -472,30 +472,61 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 		}
 		selected = []string{route.ConversationID}
 	}
-	moved := make([]domain.ChannelTaskRoute, 0, len(selected))
+	items := make([]channelHandoffItem, 0, len(selected))
 	for _, conversationID := range selected {
 		sourceRoute, _, err := s.store.ResolveTaskChannelRoute(ctx, sourceTaskID, conversationID, false)
 		if err != nil {
-			return moved, err
+			return nil, err
 		}
 		destination, err := s.store.ChannelDestination(ctx, ownerID, sourceRoute.ConversationID)
 		if err != nil || destination.InstanceID != sourceRoute.InstanceID {
-			return moved, fmt.Errorf("channel destination is not available")
+			return nil, fmt.Errorf("channel destination is not available")
 		}
 		instance, err := s.store.ChannelInstance(ctx, destination.InstanceID)
 		if err != nil || (instance.Status != "ready" && instance.Status != "degraded") {
-			return moved, fmt.Errorf("channel destination is not eligible for this task")
+			return nil, fmt.Errorf("channel destination is not eligible for this task")
 		}
-		route, transferred, err := s.store.TransferOwnerChannelTaskRoute(ctx, ownerID, sourceTaskID, targetTaskID, sourceRoute.ConversationID, s.now().UTC())
+		items = append(items, channelHandoffItem{route: sourceRoute, destination: destination})
+	}
+	return items, nil
+}
+
+// ValidateTaskChannelHandoff checks a handoff selection before the new Task
+// exists, so a missing or stale group choice is refused in place instead of
+// after a Task was created.
+func (s *Service) ValidateTaskChannelHandoff(ctx context.Context, ownerID, sourceTaskID string, conversationIDs []string) error {
+	_, err := s.handoffSelection(ctx, ownerID, sourceTaskID, conversationIDs)
+	return err
+}
+
+// HandoffTaskChannelRoute lets a newly-created Task inherit conversations of
+// another local Task. Only the conversations named in conversationIDs move;
+// without a selection the source's only route moves, and a source with
+// several routes moves nothing and reports the choice. The whole selection is
+// checked before anything moves. Each source route is superseded in the same
+// transaction that creates the new one because a conversation cannot route to
+// two active Tasks; a group that changed hands since the check is refused.
+func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTaskID, targetTaskID string, conversationIDs []string) ([]domain.ChannelTaskRoute, error) {
+	target, err := s.store.Task(ctx, targetTaskID)
+	if err != nil || target.ReadOnly || s.store.IsManagedChannelTask(ctx, targetTaskID) || !taskRouteEligible(target.Status) {
+		return nil, fmt.Errorf("task is not eligible for a primary channel")
+	}
+	items, err := s.handoffSelection(ctx, ownerID, sourceTaskID, conversationIDs)
+	if err != nil {
+		return nil, err
+	}
+	moved := make([]domain.ChannelTaskRoute, 0, len(items))
+	for _, item := range items {
+		route, transferred, err := s.store.TransferOwnerChannelTaskRoute(ctx, ownerID, sourceTaskID, targetTaskID, item.route.ConversationID, s.now().UTC())
 		if err != nil {
 			return moved, err
 		}
 		if !transferred {
-			return moved, fmt.Errorf("channel destination binding changed during handoff")
+			return moved, fmt.Errorf("channel destination binding changed during handoff: %s", item.destination.InstanceName+" · "+item.destination.DisplayName)
 		}
 		moved = append(moved, route)
 		s.publishChannelRoutesChanged(ctx, sourceTaskID, targetTaskID)
-		if destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
+		if item.destination.EndpointKind == domain.ChannelEndpointGroupDigitalHuman {
 			if conversation, conversationErr := s.store.ChannelConversation(ctx, route.ConversationID); conversationErr == nil {
 				_, _ = s.enqueueChannelMemberSync(ctx, route, conversation)
 			}

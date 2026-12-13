@@ -167,7 +167,20 @@ func (s *Server) listTaskCloneSources(writer http.ResponseWriter, request *http.
 		writeError(writer, http.StatusInternalServerError, "list_task_clone_sources_failed")
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "tasks": tasks})
+	// The channels each source could hand off, so the create panel can show
+	// them by instance and group name and require an explicit pick.
+	routes, err := s.store.ActiveChannelRouteTargetsByTask(request.Context())
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "list_task_clone_sources_failed")
+		return
+	}
+	channelRoutes := map[string][]store.ChannelRouteTarget{}
+	for _, task := range tasks {
+		if targets := routes[task.ID]; len(targets) > 0 {
+			channelRoutes[task.ID] = targets
+		}
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "tasks": tasks, "channel_routes": channelRoutes})
 }
 
 func (s *Server) applyTaskTokenTotals(ctx context.Context, tasks []domain.Task) {
@@ -369,6 +382,24 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 		if payload.CloneChannel && s.store.IsManagedChannelTask(request.Context(), sourceTaskID) {
 			writeError(writer, http.StatusBadRequest, "clone_source_channel_unavailable")
 			return
+		}
+		// The group choice is checked before the Task exists: a missing or
+		// stale selection is refused here, so a retry never leaves a Task
+		// behind that the client did not mean to create.
+		if payload.CloneChannel && strings.TrimSpace(payload.StartMode) == "manual" {
+			// A draft cannot hold a channel route, so the handoff would only
+			// fail after the Task exists.
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "clone_channel_needs_start", "message": "接续渠道需要创建后立即启动；稍后启动的草稿不能接续渠道"})
+			return
+		}
+		if payload.CloneChannel && s.channels != nil {
+			session, _ := sessionFromContext(request.Context())
+			if err := s.channels.ValidateTaskChannelHandoff(request.Context(), session.OwnerID, sourceTaskID, payload.CloneChannelConversationIDs); err != nil {
+				if !writeChannelRouteError(writer, "clone_channel", err) {
+					writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "clone_channel_unavailable", "message": err.Error()})
+				}
+				return
+			}
 		}
 	}
 	filesystem := strings.TrimSpace(payload.Filesystem)
