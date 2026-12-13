@@ -314,12 +314,18 @@ async function guideCases(browser, viewport, lang = "") {
         // binding change the source does not show yet. busy: an earlier
         // attempt still holds the operation; nothing is known yet.
         if (mode === "drop") throw new TypeError("Failed to fetch");
-        // held-refuse: answered only when the test releases it, then refused
-        // as "refuse" below (the first picked group was bound again).
-        if (mode === "held-refuse") await new Promise(resume => { window.__releaseGuide = resume; });
+        // held: answered only when the test releases it, with the answer it
+        // names: "refuse" (a binding changed, nothing made), "made" (the
+        // operation already made a Task) or "unknown" (a gateway 502).
+        if (mode === "held") {
+          const answer = await new Promise(resume => { window.__releaseGuide = resume; });
+          if (answer === "refuse") return json({ok: false, error: "channel_route_changed", message: "旧请求：交接期间群绑定已变化"}, 409);
+          if (answer === "made") return json({ok: false, error: "onboarding_operation_conflict", message: "旧请求：这次引导创建已经保存过", kind: "task", object_id: "t-guide-old"}, 409);
+          return json({}, 502);
+        }
         if (mode === "refuse-same") return json({ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"}, 409);
         if (mode === "busy") return json({ok: false, error: "onboarding_operation_in_progress", message: "上一次保存仍在处理，结果还不确定，请稍后重新读取"}, 409);
-        if (mode === "refuse" || mode === "held-refuse") {
+        if (mode === "refuse") {
           window.__routes[body.source_task_id] = window.__routes[body.source_task_id].map(target => target.conversation_id === ids[0] ? {...target, route_id: target.route_id + "-again"} : target);
           return json({ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"}, 409);
         }
@@ -530,27 +536,54 @@ async function guideCases(browser, viewport, lang = "") {
     await page.close();
   }
 
-  // E: an answer that arrives after the dialog was closed and opened again
-  // belongs to the earlier opening: it neither refreshes nor unpicks what
-  // the owner picked in the new one.
-  {
-    const {page, errors} = await fresh();
-    await page.evaluate(() => window.__modes.push("held-refuse"));
-    await submit(page);
-    await page.waitForFunction(() => typeof window.__releaseGuide === "function");
-    await page.locator("#task-dialog").evaluate(dialog => dialog.close());
-    await openDialog(page);
-    await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
-    await page.check(`#task-channel-handoff input[value="${A1}"]`);
-    const reads = await page.evaluate(() => window.__sourceReads);
-    await page.evaluate(() => window.__releaseGuide());
-    await page.waitForFunction(() => window.__routes["t-multi"].some(target => target.route_id.endsWith("-again")));
-    await page.waitForTimeout(800);
-    assert.equal(await page.evaluate(() => window.__sourceReads), reads, `${viewport.width}: a late answer refreshed the new opening`);
-    assert.equal(await picked(page), "a1", `${viewport.width}: a late answer changed the new opening's picks`);
-    assert.equal(await page.locator("#task-channel-handoff [data-handoff-changed]").isHidden(), true);
-    assert.deepEqual(errors, []);
-    await page.close();
+  // E: the owner closes the dialog while a guide create is out and opens it
+  // again, on the same dialog node or on a new one after the page redrew.
+  // The old answer (refused, already made, or unknown) belongs to the earlier
+  // opening: it writes no error, "Open the original Task" or hint into the
+  // new form, keeps what the owner typed and picked there, and does not
+  // refresh it; once the old request has finished, the new form sends.
+  for (const path of ["same", "redrawn"]) {
+    for (const answer of ["refuse", "made", "unknown"]) {
+      const label = `${viewport.width} ${path}/${answer}`;
+      const {page, errors} = await fresh();
+      await page.evaluate(() => { window.__modes.push("held"); window.__oldForm = document.querySelector("#task-form"); });
+      await submit(page);
+      await page.waitForFunction(() => typeof window.__releaseGuide === "function");
+      await page.locator("#task-dialog[open] .dialog-head [data-close]").click();
+      await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open);
+      // A redraw while no dialog is open rebuilds the page, dialog included.
+      if (path === "redrawn") await page.locator('[data-view="tasks"]:visible').first().click();
+      await page.locator('[data-dialog="task"]').first().click();
+      await page.waitForSelector("#task-dialog[open]");
+      assert.equal(await page.evaluate(() => document.querySelector("#task-form") === window.__oldForm), path === "same", `${label}: not the dialog path under test`);
+      await page.waitForFunction(() => document.querySelectorAll("#task-channel-handoff [data-handoff-source] option").length > 1);
+      await page.fill('#task-form input[name="title"]', "New work");
+      await page.fill('#task-form textarea[name="request"]', "A new request");
+      await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
+      await page.check(`#task-channel-handoff input[value="${A2}"]`);
+      const reads = await page.evaluate(() => window.__sourceReads);
+      await page.evaluate(answer => window.__releaseGuide(answer), answer);
+      // The old submit has run to its end (its finally cleared the busy mark).
+      await page.waitForFunction(() => !window.__oldForm.dataset.submitting && !window.__oldForm.hasAttribute("aria-busy"));
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator("#task-form [data-form-error]").count(), 0, `${label}: the old answer wrote an error into the new form: ${await page.locator("#task-form [data-form-error]").allInnerTexts()}`);
+      assert.equal(await page.locator("#task-form [data-open-original-task]").count(), 0, `${label}: the old answer offered its Task in the new form`);
+      assert.equal(await page.locator("#task-channel-handoff [data-handoff-changed]").isHidden(), true, `${label}: the old answer named changed picks`);
+      assert.equal(await page.locator("#task-dialog[open]").count(), 1, `${label}: the old answer closed the new form`);
+      assert.equal(await page.evaluate(() => window.__sourceReads), reads, `${label}: the old answer refreshed the new opening`);
+      assert.equal(await page.inputValue('#task-form input[name="title"]'), "New work");
+      assert.equal(await picked(page), "a2", `${label}: the new picks changed`);
+      const button = page.locator("#task-form button.primary");
+      assert.equal(await button.isEnabled(), true, `${label}: the new form's Create stayed busy`);
+      await submit(page);
+      await closed(page);
+      const last = await page.evaluate(() => window.__creates.at(-1));
+      assert.equal(last.title, "New work", `${label}: the new form did not send`);
+      assert.deepEqual(last.clone_channel_conversation_ids, [A2]);
+      assert.equal(await page.evaluate(() => window.__creates.length), 2);
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
   }
 
   // An attempt still in progress (409 onboarding_operation_in_progress) is

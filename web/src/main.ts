@@ -8637,7 +8637,7 @@ function bindCommon(): void {
       const warning = `${tr("任务已创建，但渠道未转移")}：${result.clone_warnings.join("；")}`;
       setMessage("error", result.start_error && state.error ? `${state.error}；${warning}` : warning);
     }
-  }, "创建中", false);
+  }, "创建中", false, {perOpening: true});
   document.querySelector<HTMLElement>("#start-task")?.addEventListener("click", () => {
     if (!state.selectedTask) return;
     const taskID = state.selectedTask.task.id;
@@ -9338,12 +9338,24 @@ function createTaskOutcome(error: unknown): {kind: "made"; taskID: string} | {ki
   return {kind: "refused"};
 }
 
-function bindForm(selector: string, action: (form: FormData) => Promise<void>, pendingLabel = "提交中", refreshAfter = true): void {
+// How many times each dialog has closed. A submit whose dialog closed while
+// it was out (the owner may have opened it again since) answers an opening
+// that is gone.
+const dialogClosings = new WeakMap<HTMLDialogElement, number>();
+document.addEventListener("close", event => {
+  if (event.target instanceof HTMLDialogElement) dialogClosings.set(event.target, (dialogClosings.get(event.target) || 0) + 1);
+}, true);
+
+// perOpening: an error that comes back after the dialog was closed (and maybe
+// opened again) is only announced; it is not written into the form, which may
+// already hold what the owner typed for a new attempt.
+function bindForm(selector: string, action: (form: FormData) => Promise<void>, pendingLabel = "提交中", refreshAfter = true, options: {perOpening?: boolean} = {}): void {
   document.querySelector<HTMLFormElement>(selector)?.addEventListener("submit", async event => {
     event.preventDefault();
     const form = event.currentTarget;
     if (form.dataset.submitting === "true") return;
     const dialog = form.closest("dialog");
+    const opening = dialog ? dialogClosings.get(dialog) || 0 : 0;
     const submitButton = event.submitter instanceof HTMLButtonElement
       ? event.submitter
       : form.querySelector<HTMLButtonElement>('button[type="submit"]');
@@ -9365,7 +9377,10 @@ function bindForm(selector: string, action: (form: FormData) => Promise<void>, p
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setMessage("error", message);
-      if (dialog?.open) {
+      const sameOpening = !options.perOpening || !dialog || (dialogClosings.get(dialog) || 0) === opening;
+      if (dialog?.open && !sameOpening) {
+        // Opened again while this was out: the form is the owner's new attempt.
+      } else if (dialog?.open) {
         const feedback = document.createElement("div");
         feedback.className = "form-error";
         feedback.dataset.formError = "true";
@@ -9390,6 +9405,8 @@ function bindForm(selector: string, action: (form: FormData) => Promise<void>, p
         render();
       }
     } finally {
+      // The form stays busy across closing and opening its dialog again (a
+      // second submit waits for this one), so this only ends this submit.
       delete form.dataset.submitting;
       form.removeAttribute("aria-busy");
       if (submitButton?.isConnected) {
