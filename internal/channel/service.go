@@ -3031,27 +3031,35 @@ func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID st
 }
 
 func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Claims, input AgentChannelReplyInput) (domain.ChannelDelivery, error) {
+	delivery, _, err := s.SendAgentChannelReplyOnce(ctx, claims, input)
+	return delivery, err
+}
+
+// SendAgentChannelReplyOnce is SendAgentChannelReply that also reports
+// whether the reply is new. A request ID that was already used returns the
+// earlier delivery (in whatever state it is now) and queues nothing.
+func (s *Service) SendAgentChannelReplyOnce(ctx context.Context, claims agentapi.Claims, input AgentChannelReplyInput) (domain.ChannelDelivery, bool, error) {
 	if s.application == nil {
-		return domain.ChannelDelivery{}, app.ErrAgentCallForbidden
+		return domain.ChannelDelivery{}, false, app.ErrAgentCallForbidden
 	}
 	if _, err := s.application.AgentCallContext(ctx, claims, true); err != nil {
-		return domain.ChannelDelivery{}, err
+		return domain.ChannelDelivery{}, false, err
 	}
 	requestID := strings.TrimSpace(input.RequestID)
 	receiptID := strings.TrimSpace(input.InboundReceiptID)
 	message := strings.TrimSpace(input.Message)
 	if requestID == "" || len(requestID) > 120 || strings.ContainsAny(requestID, " \t\r\n/\\") {
-		return domain.ChannelDelivery{}, fmt.Errorf("request_id must be a stable token up to 120 characters")
+		return domain.ChannelDelivery{}, false, fmt.Errorf("request_id must be a stable token up to 120 characters")
 	}
 	if receiptID == "" {
-		return domain.ChannelDelivery{}, fmt.Errorf("inbound_receipt_id is required")
+		return domain.ChannelDelivery{}, false, fmt.Errorf("inbound_receipt_id is required")
 	}
 	if message == "" || len([]rune(message)) > 4000 {
-		return domain.ChannelDelivery{}, fmt.Errorf("message must contain 1 to 4000 characters")
+		return domain.ChannelDelivery{}, false, fmt.Errorf("message must contain 1 to 4000 characters")
 	}
 	mentionIDs, err := s.replyMentionIDs(ctx, claims, receiptID, input.MentionIdentityLinkIDs)
 	if err != nil {
-		return domain.ChannelDelivery{}, err
+		return domain.ChannelDelivery{}, false, err
 	}
 	delivery, conversationItemID, created, err := s.store.EnqueueAgentChannelReplyWithMentions(
 		ctx, claims.TaskID, claims.TurnID, requestID, receiptID, message, mentionIDs, input.AttachmentIDs, s.now().UTC(),
@@ -3067,7 +3075,7 @@ func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Cla
 				ctx, claims.TaskID, claims.TurnID, receiptID, "reply_rejected", reason, "",
 			)
 		}
-		return delivery, err
+		return delivery, false, err
 	}
 	if created {
 		s.application.PublishAgentChannelReply(ctx, claims.TaskID, claims.TurnID, conversationItemID)
@@ -3075,7 +3083,7 @@ func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Cla
 	s.application.SyncAgentChannelMessageStatuses(
 		ctx, claims.TaskID, claims.TurnID, receiptID, "replied", "", "",
 	)
-	return delivery, nil
+	return delivery, created, nil
 }
 
 // replyMentionIDs validates the extra people a reply wants to @. They must be

@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/channel"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -364,8 +366,8 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			toolError("this Turn has no routed channel message to reply to. For live inbox messages, pass inbound_receipt_id.")
 			return
 		}
-		_, err = s.channels.SendAgentChannelReply(request.Context(), claims, channel.AgentChannelReplyInput{
-			RequestID:        channelMCPRequestID(claims.TurnID, receiptID, input.Message),
+		delivery, created, err := s.channels.SendAgentChannelReplyOnce(request.Context(), claims, channel.AgentChannelReplyInput{
+			RequestID:        channelMCPRequestID(receiptID, input.Message, input.AttachmentIDs, input.MentionIdentityLinkIDs),
 			InboundReceiptID: receiptID,
 			Message:          input.Message,
 			AttachmentIDs:    input.AttachmentIDs,
@@ -377,7 +379,7 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			return
 		}
 		respond(map[string]any{
-			"content": []map[string]any{{"type": "text", "text": "Reply queued for the channel."}},
+			"content": []map[string]any{{"type": "text", "text": channelReplyResultText(delivery, created)}},
 		})
 	case "channel_contacts":
 		var input struct {
@@ -536,10 +538,39 @@ func (s *Server) channelMCPReceiptID(request *http.Request, claims agentapi.Clai
 	return s.app.AgentChannelReceiptID(request.Context(), claims)
 }
 
-// channelMCPRequestID is stable for a retry of the same reply and distinct for
-// a different message, so EnqueueAgentChannelReply stays idempotent without
-// collapsing two intentional replies into one.
-func channelMCPRequestID(turnID, receiptID, message string) string {
-	sum := sha256.Sum256([]byte(turnID + "\x00" + receiptID + "\x00" + message))
+// channelReplyResultText tells the model whether its reply is new. The same
+// reply given again for the same message (after a restart, for example) is
+// not sent twice; an earlier send that failed for good is resent only by the
+// Owner from the Web.
+func channelReplyResultText(delivery domain.ChannelDelivery, created bool) string {
+	if created {
+		return "Reply queued for the channel."
+	}
+	text := "This reply was already given for this message (delivery " + delivery.ID + ", state " + delivery.State + "); nothing new was queued."
+	if delivery.State == "dead_letter" {
+		text += " Its send failed for good; the Owner can resend it from the Web."
+	}
+	return text
+}
+
+// channelMCPRequestID names one reply: the message it answers, its text, its
+// attachments and the people it @s. It does not depend on the Turn. Delivery
+// into a Turn is at least once (a restart gives the next Turn every message
+// the crashed one held, answered or not), so the same answer given again in a
+// later Turn must be the same outbox row and reach the channel once. A
+// different text for the same message (a progress note, then the result) is
+// a new reply.
+func channelMCPRequestID(receiptID, message string, attachmentIDs, mentionIDs []string) string {
+	sorted := func(values []string) string {
+		values = slices.Clone(values)
+		for index := range values {
+			values[index] = strings.TrimSpace(values[index])
+		}
+		slices.Sort(values)
+		return strings.Join(slices.Compact(values), "\x01")
+	}
+	sum := sha256.Sum256([]byte(strings.Join([]string{
+		"v2", receiptID, strings.TrimSpace(message), sorted(attachmentIDs), sorted(mentionIDs),
+	}, "\x00")))
 	return "mcp-" + hex.EncodeToString(sum[:12])
 }

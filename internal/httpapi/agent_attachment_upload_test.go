@@ -233,8 +233,9 @@ func TestAgentMCPAttachmentUploadAndBoundChannelReply(t *testing.T) {
 		t.Fatalf("channel accepted foreign attachment: %+v", call)
 	}
 	args["attachment_ids"] = []string{item.ID}
-	for range 2 {
-		if call := coreMCPCallTool(t, url, token, "channel_reply", args); call.IsError || !strings.Contains(call.Text, "Reply queued") {
+	// The second call is the same reply: it is reported as already given.
+	for _, want := range []string{"Reply queued", "already given"} {
+		if call := coreMCPCallTool(t, url, token, "channel_reply", args); call.IsError || !strings.Contains(call.Text, want) {
 			t.Fatalf("channel reply: %+v", call)
 		}
 	}

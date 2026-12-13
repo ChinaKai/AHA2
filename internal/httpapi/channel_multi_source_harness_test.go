@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -40,6 +41,9 @@ type multiSourceHarness struct {
 	groupA, groupB domain.ChannelConversation
 	participant    domain.ChannelIdentityLink
 	privateChat    domain.ChannelDestination
+	dataDir        string
+	secrets        *fakeSecretStore
+	stopChannels   context.CancelFunc
 }
 
 func newMultiSourceHarness(t *testing.T) *multiSourceHarness {
@@ -64,7 +68,7 @@ func newMultiSourceHarness(t *testing.T) *multiSourceHarness {
 	appService.SetAgentAPI(capabilities, server.URL)
 	jar, _ := cookiejar.New(nil)
 	h := &multiSourceHarness{t: t, ctx: ctx, database: database, executor: executor, app: appService, channels: channelService,
-		capabilities: capabilities, server: server, client: &http.Client{Jar: jar}}
+		capabilities: capabilities, server: server, client: &http.Client{Jar: jar}, dataDir: dataDir, secrets: secrets}
 	h.csrf = registerOwner(t, h.client, server.URL)
 	h.owner, err = database.OwnerByUsername(ctx, "owner")
 	if err != nil {
@@ -120,6 +124,7 @@ func newMultiSourceHarness(t *testing.T) *multiSourceHarness {
 	}
 
 	runCtx, stop := context.WithCancel(ctx)
+	h.stopChannels = stop
 	channelService.Start(runCtx)
 	t.Cleanup(func() {
 		stop()
@@ -280,4 +285,56 @@ func (h *multiSourceHarness) statusCards(taskID string) []domain.ConversationIte
 		}
 	}
 	return cards
+}
+
+// restart stands in for a crash and a service restart. This server's channel
+// loops stop and its running Turn is left as a crashed process leaves it.
+// A second server then opens the same database file and starts the way
+// cmd/aha does: RecoverInterrupted, then ResumePending. The returned harness
+// shares the data (Task, groups, private chat) and the Owner's login.
+func (h *multiSourceHarness) restart() *multiSourceHarness {
+	h.t.Helper()
+	t, ctx := h.t, h.ctx
+	h.stopChannels()
+	database, err := store.Open(ctx, filepath.Join(h.dataDir, "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	result, err := database.RecoverInterrupted(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("restart: recovered turns=%d requeued=%d", result.Turns, result.RequeuedInboxItems)
+	executor := &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 8), release: make(chan struct{}, 8), done: make(chan struct{})}
+	appService := app.NewService(database, nil, executor)
+	channelService := channel.New(channel.Config{Store: database, App: appService, Secrets: h.secrets, DataDir: h.dataDir})
+	capabilities := agentapi.NewCapabilities()
+	server := httptest.NewServer(New(Config{
+		Store: database, Auth: auth.NewService(database, "setup-test", time.Hour),
+		App: appService, Channels: channelService, AgentCapabilities: capabilities, Secrets: h.secrets,
+	}).Handler())
+	t.Cleanup(server.Close)
+	appService.SetAgentAPI(capabilities, server.URL)
+	oldURL, _ := url.Parse(h.server.URL)
+	newURL, _ := url.Parse(server.URL)
+	h.client.Jar.SetCookies(newURL, h.client.Jar.Cookies(oldURL))
+	next := *h
+	next.database, next.executor, next.app, next.channels, next.capabilities, next.server = database, executor, appService, channelService, capabilities, server
+	runCtx, stop := context.WithCancel(ctx)
+	next.stopChannels = stop
+	channelService.Start(runCtx)
+	t.Cleanup(func() {
+		stop()
+		close(executor.release)
+		shutdownCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := appService.Shutdown(shutdownCtx); err != nil {
+			t.Errorf("waiting for Turns to stop after the restart: %v", err)
+		}
+	})
+	if err := appService.ResumePending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return &next
 }
