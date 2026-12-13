@@ -720,7 +720,11 @@ try {
   const parkTo = async target => {
     await target.goto(url);
     const guide = target.locator("dialog.onboarding-dialog[open]");
-    await guide.locator("#onboarding-pet-go").waitFor();
+    // A tab opened after the one that owned the walk went away is offered
+    // that walk on the bar instead (task-1106): parked already.
+    const offer = target.locator('.onboarding-return-bar[data-onboarding-page$="-offer"]');
+    await guide.locator("#onboarding-pet-go").or(offer).waitFor();
+    if (await offer.count()) return guide;
     await guide.locator("#onboarding-skip").click();
     await guide.locator("#onboarding-projects").click();
     await target.locator('.onboarding-return-bar[data-onboarding-page="project-active"]').waitFor();

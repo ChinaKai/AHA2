@@ -133,6 +133,11 @@ const copy: Record<string, Record<string, string>> = {
     "barTasks": "点右上角「创建任务」，选择刚建好的项目、工作区和模型，发出你的第一个任务。",
     "barTaskSeen": "这是你的首个任务。点「返回首装引导」进入最后一步。",
     "barResume": "继续引导",
+    "barOffer": "上次的首装引导还没走完，停在「{where}」。点「继续引导」直接回到那一步。",
+    "offerPet": "宠物设置",
+    "offerProject": "准备项目和工作区",
+    "offerTask": "创建首个任务",
+    "offerTour": "首个任务导览",
     "barPaused": "引导已暂时收起，页面可以自由使用。",
     "barPetFlow": "宠物设置引导中：按高亮依次完成形象、名字、模型、启用和唤醒。",
     "barPetAway": "宠物设置引导还没做完。",
@@ -337,6 +342,11 @@ const copy: Record<string, Record<string, string>> = {
     "barTasks": "Choose Create Task at the top right, pick the project, workspace and model you just set up, and send your first task.",
     "barTaskSeen": "This is your first task. Choose Return to setup for the last step.",
     "barResume": "Resume guide",
+    "barOffer": "Your setup guide isn't finished; it stopped at “{where}”. Choose Resume guide to go straight back there.",
+    "offerPet": "Pet settings",
+    "offerProject": "Project and workspace",
+    "offerTask": "Create the first task",
+    "offerTour": "First task tour",
     "barPaused": "The guide is hidden for now; use the page freely.",
     "barPetFlow": "Pet setup in progress: follow the highlights through look, name, model, enabling and waking.",
     "barPetAway": "Pet setup isn't finished yet.",
@@ -463,6 +473,8 @@ type BarPage = "models" | "projects" | "tasks" | "task-first" | "pet-settings" |
 type Flow = "pet" | "project" | "task" | "tour";
 interface FlowState {
   flow: Flow;
+  /** Brought over from a closed tab: offered on the bar, not yet resumed here. */
+  offer?: boolean;
   /** "Hide for now" in the bubble: no spotlight until Resume. */
   paused: boolean;
   /** Information steps the owner moved past with Next. */
@@ -478,6 +490,15 @@ const TOUR_KEY = "aha2.onboarding.tour-seen";
 // The walk in progress, per tab: another tab (or a plain visit) never gets a
 // spotlight it did not ask for.
 const FLOW_KEY = "aha2.onboarding.flow";
+// What a closed tab leaves for the next one, per browser (localStorage): the
+// walk, the information steps already seen, the guide step and the tab that
+// owns it. Nothing typed, no credentials, no conversation. A new tab offers to
+// resume it on the bar; it never resumes on its own.
+const RESUME_KEY = "aha2.onboarding.resume";
+// This tab's id (sessionStorage, so a reload keeps it).
+const TAB_KEY = "aha2.onboarding.tab";
+// How long a new tab waits for a live tab that owns the walk to answer.
+const OWNER_WAIT_MS = 400;
 // The pet source the first step chose; the pet settings page starts from it.
 const PET_SOURCE_KEY = "aha2.onboarding.pet-source";
 // The workspace the project walk finished with; the task walk preselects it.
@@ -489,14 +510,45 @@ function savedParking(): {parked: boolean; done: boolean; step: number} {
   return {parked: value !== "", done: value === "done" || match?.[1] === "done", step: match ? Number(match[2]) : -1};
 }
 
+function seenKeys(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length <= 40).slice(0, 40) : [];
+}
+
 function savedFlow(): FlowState | null {
   try {
     const value = JSON.parse(readStorage(() => sessionStorage, FLOW_KEY) || "null");
     if (!value || !FLOWS.includes(value.flow)) return null;
-    return {flow: value.flow, paused: Boolean(value.paused), seen: Array.isArray(value.seen) ? value.seen.filter((item: unknown) => typeof item === "string") : []};
+    return {flow: value.flow, paused: Boolean(value.paused), offer: Boolean(value.offer), seen: seenKeys(value.seen)};
   } catch {
     return null;
   }
+}
+
+interface ResumeMark {
+  flow: Flow | "";
+  seen: string[];
+  step: number;
+  tab: string;
+}
+
+function savedResume(): ResumeMark | null {
+  try {
+    const value = JSON.parse(readStorage(() => localStorage, RESUME_KEY) || "null");
+    if (!value || typeof value.tab !== "string") return null;
+    const step = Number(value.step);
+    return {flow: FLOWS.includes(value.flow) ? value.flow : "", seen: seenKeys(value.seen), step: step >= 0 && step <= 3 ? step : 0, tab: value.tab};
+  } catch {
+    return null;
+  }
+}
+
+function currentTab(): string {
+  let id = readStorage(() => sessionStorage, TAB_KEY);
+  if (!id) {
+    id = Math.random().toString(36).slice(2, 12);
+    writeStorage(() => sessionStorage, TAB_KEY, id);
+  }
+  return id;
 }
 
 function readStorage(storage: () => Storage, key: string): string {
@@ -601,13 +653,22 @@ export class OnboardingChecklist {
   // saved a project, workspace or task, so the guide reads again.
   private openDialogs = new Set<string>();
   private channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("aha2.onboarding") : null;
+  private tab = currentTab();
+  // A fresh tab found a closed tab's progress and is asking whether a live
+  // tab still owns it; the guide stays out of sight meanwhile.
+  private offerPending = false;
 
   constructor(private navigation: OnboardingNavigation) {
     if (this.channel) this.channel.onmessage = ({data}) => {
+      if (data && typeof data === "object") {
+        this.ownerMessage(data as {type?: string; tab?: string});
+        return;
+      }
       if (!this.view && !this.host && !this.manual && !this.parked) return;
       if (data === "dismiss") {
         this.suppressed = this.dismissed = true;
         this.manual = this.confirming = false;
+        this.clearResume();
         this.setFlow(null);
         this.setParked(false);
         this.render();
@@ -620,6 +681,7 @@ export class OnboardingChecklist {
       if (!button) return;
       const action = button.dataset.onboardingBar;
       if (action === "tasks") this.navigation.open("tasks");
+      else if (action === "continue" && this.flow) void this.continueOffer();
       else if (action === "resume" && this.flow) {
         this.flow.paused = false;
         this.saveFlow();
@@ -631,7 +693,97 @@ export class OnboardingChecklist {
         else this.navigation.open(({pet: "pet-settings", project: "projects", task: "tasks", tour: "tasks"} as const)[this.flow.flow]);
       }
     });
+    // Another tab took the walk over: one spotlight at a time.
+    window.addEventListener("storage", event => {
+      if (event.key !== RESUME_KEY || !this.flow || this.flow.offer) return;
+      const mark = savedResume();
+      if (mark && mark.tab !== this.tab) {
+        this.flow = null;
+        writeStorage(() => sessionStorage, FLOW_KEY, "");
+        this.unwatch();
+        this.navigation.returnChanged();
+      }
+    });
     if (this.flow) this.watch();
+    else if (!this.parked) this.adoptClosedTab();
+  }
+
+  // A fresh tab (nothing of its own in this tab) with progress a closed tab
+  // left behind: if no live tab owns it, offer it on the bar.
+  private adoptClosedTab(): void {
+    const mark = savedResume();
+    if (!mark || mark.tab === this.tab) return;
+    const take = () => {
+      if (!this.offerPending) return;
+      this.offerPending = false;
+      this.parked = true;
+      this.parkedDone = false;
+      this.step = mark.step;
+      writeStorage(() => sessionStorage, PARKED_KEY, `open:${mark.step}`);
+      if (mark.flow) {
+        // No dialog survives a closed tab: the steps inside one start over,
+        // as when it closes (trackDialogs).
+        const seen = mark.seen.filter(key => !/^(proj|ws|task)-/.test(key) || key === "task-new");
+        this.flow = {flow: mark.flow, paused: true, offer: true, seen};
+        writeStorage(() => sessionStorage, FLOW_KEY, JSON.stringify(this.flow));
+        this.watch();
+      }
+      this.navigation.returnChanged();
+      this.render();
+    };
+    this.offerPending = true;
+    if (!this.channel) {
+      take();
+      return;
+    }
+    this.channel.postMessage({type: "owner?", tab: this.tab});
+    window.setTimeout(take, OWNER_WAIT_MS);
+  }
+
+  private ownerMessage(data: {type?: string; tab?: string}): void {
+    if (data.type === "owner?") {
+      // Still open and owning the progress: say so, the new tab stays plain.
+      if (!this.dismissed && savedResume()?.tab === this.tab && (this.parked || this.flow || this.dialog?.open)) {
+        this.channel?.postMessage({type: "owner", tab: data.tab});
+      }
+    } else if (data.type === "owner" && data.tab === this.tab && this.offerPending) {
+      this.offerPending = false;
+      this.render();
+    }
+  }
+
+  // Resume guide on the bar of a tab that took over a closed tab's progress:
+  // check the server first, then go straight to the walk's page, or to the
+  // guide step that comes next when that walk is already done.
+  private async continueOffer(): Promise<void> {
+    const flow = this.flow;
+    if (!flow) return;
+    flow.offer = false;
+    flow.paused = false;
+    this.saveFlow();
+    await this.refresh();
+    if (this.flow !== flow || this.dismissed) return;
+    const first = this.firstTask();
+    if (this.flowDone(flow.flow) || (flow.flow === "tour" && !first)) {
+      this.open(true);
+      return;
+    }
+    if (flow.flow === "tour" && first) this.navigation.openTask(first.id);
+    else this.navigation.open(({pet: "pet-settings", project: "projects", task: "tasks", tour: "tasks"} as const)[flow.flow]);
+    this.navigation.returnChanged();
+    this.scheduleSync();
+  }
+
+  // Keeps what a new tab needs to resume, while this tab has an unfinished
+  // guide in hand. An offer not yet taken up leaves the closed tab's mark.
+  private saveResume(): void {
+    if (this.dismissed || this.parkedDone || this.view?.onboarding_dismissed_at || this.flow?.offer || this.offerPending) return;
+    if (!this.parked && !this.flow && !this.dialog?.open && !this.manual) return;
+    writeStorage(() => localStorage, RESUME_KEY, JSON.stringify({flow: this.flow?.flow || "", seen: this.flow?.seen || [], step: Math.max(0, this.step), tab: this.tab}));
+  }
+
+  private clearResume(): void {
+    writeStorage(() => localStorage, RESUME_KEY, "");
   }
 
   /** True while the owner left the guide for another page and can come back. */
@@ -669,6 +821,7 @@ export class OnboardingChecklist {
     this.parked = this.parkedDone = false;
     writeStorage(() => sessionStorage, PARKED_KEY, "");
     this.render();
+    this.saveResume();
     if (returning) this.navigation.returnChanged();
     // Coming back from the models or projects page usually means something
     // was installed or signed in: re-detect instead of only re-reading.
@@ -687,6 +840,8 @@ export class OnboardingChecklist {
     this.dialog?.close();
     this.dialog?.remove();
     this.dialog = null;
+    this.clearResume();
+    this.offerPending = false;
     this.loadFailed = this.manual = this.suppressed = this.dismissed = this.confirming = false;
     this.proxyOpen = null;
     this.network = "idle";
@@ -719,6 +874,8 @@ export class OnboardingChecklist {
       // Finished in a way this tab did not hear about (also before its first
       // read, e.g. a reload after the other tab's message): drop the return
       // bar of a guide parked unfinished.
+      // A finished guide leaves nothing for a new tab to resume.
+      if (view.onboarding_dismissed_at && !this.parkedDone) this.clearResume();
       if (view.onboarding_dismissed_at && ((this.view && !this.view.onboarding_dismissed_at) || (this.parked && !this.parkedDone) || this.returnUnverified)) {
         this.dismissed = true;
         if (this.returnUnverified) this.manual = this.confirming = false;
@@ -829,6 +986,7 @@ export class OnboardingChecklist {
     this.parked = value;
     if (value) this.parkedDone = Boolean(this.dismissed || this.view?.onboarding_dismissed_at);
     writeStorage(() => sessionStorage, PARKED_KEY, value ? `${this.parkedDone ? "done" : "open"}:${Math.max(0, this.step)}` : "");
+    if (value) this.saveResume();
     if (changed) this.navigation.returnChanged();
   }
 
@@ -865,6 +1023,7 @@ export class OnboardingChecklist {
 
   private saveFlow(): void {
     writeStorage(() => sessionStorage, FLOW_KEY, this.flow ? JSON.stringify(this.flow) : "");
+    this.saveResume();
   }
 
   // One observer and one set of listeners for the whole page, connected
@@ -1023,6 +1182,7 @@ export class OnboardingChecklist {
     const flow = this.flow;
     if (!flow) return "";
     if (this.flowDone(flow.flow)) return `${flow.flow}:done`;
+    if (flow.offer) return `${flow.flow}:offer`;
     const page = {pet: "pet-settings", project: "projects", task: "tasks", tour: "task-first"}[flow.flow];
     return `${flow.flow}:${this.barPage === page ? (flow.paused ? "paused" : "active") : "away"}`;
   }
@@ -1215,6 +1375,9 @@ export class OnboardingChecklist {
         hint = flow === "pet" ? t("barPetDone") : flow === "project" ? t("barProjectDone", {project: this.projectName(workspace?.project_id || ""), workspace: workspace?.name || ""})
           : flow === "task" ? t("barTaskSeen") : t("barTourDone");
         if (flow === "pet") back = t("barPetReturn");
+      } else if (where === "offer") {
+        hint = t("barOffer", {where: t({pet: "offerPet", project: "offerProject", task: "offerTask", tour: "offerTour"}[flow])});
+        actions = `<button type="button" class="primary" data-onboarding-bar="continue">${escapeHTML(t("barResume"))}</button>`;
       } else if (where === "away") {
         hint = t({pet: "barPetAway", project: "barProjectAway", task: "barTaskAway", tour: "barTourFlow"}[flow]);
         actions = button("goto", t({pet: "barGoPet", project: "barGoProjects", task: "barGoTaskPage", tour: "openTask"}[flow]));
@@ -1232,7 +1395,7 @@ export class OnboardingChecklist {
     }
     return `<div class="onboarding-return-bar" role="region" aria-label="${t("bar")}" data-onboarding-page="${kind}">
       <p class="onboarding-bar-hint">${escapeHTML(hint)}</p>
-      <span class="onboarding-bar-actions">${actions}<button type="button" class="primary" data-onboarding-return>${escapeHTML(back)}</button></span>
+      <span class="onboarding-bar-actions">${actions}<button type="button" class="${kind.endsWith("-offer") ? "" : "primary"}" data-onboarding-return>${escapeHTML(back)}</button></span>
     </div>`;
   }
 
@@ -1459,6 +1622,7 @@ export class OnboardingChecklist {
       await submit();
       if (generation !== this.generation) return;
       if (operation === "dismiss") {
+        this.clearResume();
         this.manual = this.confirming = false;
         this.suppressed = this.dismissed = true;
         this.setParked(false);
@@ -1486,7 +1650,7 @@ export class OnboardingChecklist {
 
   private render(): void {
     const view = this.view;
-    const visible = !this.parked && (this.manual || (Boolean(this.host) && !this.suppressed && Boolean(view?.show_automatically)));
+    const visible = !this.parked && !this.offerPending && (this.manual || (Boolean(this.host) && !this.suppressed && Boolean(view?.show_automatically)));
     if (!visible) {
       if (this.dialog?.open) this.dialog.close();
       return;
