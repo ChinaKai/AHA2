@@ -106,16 +106,21 @@ let busy = false;
 let retrying = false;
 let mounts = 0;
 
-function readMarker(): {before: string; at: number} | null {
+// rejected: nothing of this tab's wake was saved. The server refused it
+// (4xx) or answered that another tab had woken the pet already; a pet found
+// awake later is shown as another tab's wake.
+type WakeMarker = {before: string; at: number; rejected?: boolean};
+
+function readMarker(): WakeMarker | null {
   try {
     const value = JSON.parse(sessionStorage.getItem(WAKE_KEY) || "null");
-    return value && typeof value.before === "string" && Number.isFinite(value.at) ? value : null;
+    return value && typeof value.before === "string" && Number.isFinite(value.at) ? {before: value.before, at: value.at, rejected: value.rejected === true} : null;
   } catch {
     return null;
   }
 }
 
-function writeMarker(value: {before: string; at: number} | null): void {
+function writeMarker(value: WakeMarker | null): void {
   try {
     if (value) sessionStorage.setItem(WAKE_KEY, JSON.stringify(value));
     else sessionStorage.removeItem(WAKE_KEY);
@@ -208,8 +213,11 @@ export function mountPetFirstWake(panel: HTMLElement, hooks: PetFirstWakeHooks):
       identityHost.hidden = true;
       if (marker) {
         // Reloaded while (or after) this tab woke the pet: show that wake's
-        // introduction from the server, not the plain settings page.
-        startWake(pet, marker.before, marker.at, false);
+        // introduction from the server, not the plain settings page. A wake
+        // the server refused here was another tab's: say this page's choices
+        // were not saved.
+        if (marker.rejected) startWake(pet, "", marker.at, true);
+        else startWake(pet, marker.before, marker.at, false);
         showWoke(panel, host);
         return;
       }
@@ -257,6 +265,7 @@ async function wakePet(panel: HTMLElement, section: HTMLElement, hooks: PetFirst
   syncButton(panel, section);
   status.classList.remove("error");
   status.textContent = t("busy");
+  let sentAt = 0;
   try {
     const draft = hooks.read();
     const before = (await readStatus()).intro_turn_id || "";
@@ -273,7 +282,7 @@ async function wakePet(panel: HTMLElement, section: HTMLElement, hooks: PetFirst
     // (the server may already have woken the pet, the answer lost) still
     // finds this wake and shows its introduction instead of the form. Only
     // the introduction seen before and the time: nothing of the draft.
-    const sentAt = Date.now();
+    sentAt = Date.now();
     writeMarker({before, at: sentAt});
     const {pet} = await api.request<{pet: OnboardingPet}>("/api/v1/onboarding/pet", {method: "POST", body: JSON.stringify({
       backend, account_mode: accountMode, model_source: source, model_id: draft.pet_model_id || "",
@@ -287,15 +296,22 @@ async function wakePet(panel: HTMLElement, section: HTMLElement, hooks: PetFirst
     const from = already ? "" : before;
     if (pet) startWake(pet, from, startedAt, already);
     else wake = {before, startedAt, intro: {state: "pending", text: t("pending")}, timer: 0, turn: "", already};
-    writeMarker({before: from, at: startedAt});
+    // Another tab's wake: after a reload it is still shown as that, with
+    // nothing of this page saved.
+    writeMarker(already ? {before: "", at: startedAt, rejected: true} : {before: from, at: startedAt});
     busy = false;
     await hooks.done().catch(() => {});
     panel.querySelector<HTMLElement>("#pet-first-identity")?.setAttribute("hidden", "");
     showWoke(panel, section);
   } catch (error) {
     busy = false;
-    // The marker stays: an answer lost on the way may hide a wake the server
-    // made. A reload's read decides; a pet still asleep clears it.
+    // Refused by the server (4xx): this request woke nothing. Otherwise
+    // (no answer, a server error) the marker stays: an answer lost on the way
+    // may hide a wake the server made. A reload's read decides; a pet still
+    // asleep clears it.
+    const code = (error as {status?: number}).status || 0;
+    const marker = readMarker();
+    if (code >= 400 && code < 500 && sentAt && marker?.at === sentAt) writeMarker({...marker, rejected: true});
     setState(section, "failed");
     status.classList.add("error");
     status.textContent = t("failed", {message: error instanceof Error ? error.message : String(error)});

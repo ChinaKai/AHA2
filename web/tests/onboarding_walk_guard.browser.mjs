@@ -180,6 +180,36 @@ try {
     await context.close();
   }
 
+  // S (third round). Tab A's wake is refused (409); tab B then wakes the
+  // pet. A reload of A shows B's wake as another tab's, saying A's choices
+  // were not saved, never as A's own; nothing of A's draft is kept.
+  reset({dismissedAt: now()});
+  {
+    const {context, page: tabA, errors} = await newPage();
+    await openPetSettings(tabA);
+    const tabB = await context.newPage();
+    await openPetSettings(tabB);
+    mock.wakeFailures = 1;
+    await tabA.locator("#pet-first-name").fill("Refused name");
+    await tabA.locator("#pet-enabled").check();
+    await tabA.locator("#pet-first-wake-button").click();
+    await tabA.locator('#pet-first-wake[data-state="failed"]').waitFor();
+    assert.equal(mock.pet.activated, false, "precondition: A's wake was refused");
+    await tabB.locator("#pet-first-name").fill("Bee");
+    await wake(tabB);
+    await tabA.reload();
+    await tabA.locator("#pet-settings-host #pet-enabled").waitFor();
+    await tabA.locator('#pet-first-wake[data-state="done"]').waitFor({timeout: 6000});
+    assert.match(await tabA.locator("#pet-first-wake-status").textContent(), /already woken in another tab, so nothing here was saved/, "A took B's wake for its own");
+    assert.equal(await tabA.locator("#pet-first-intro [data-intro-state]").getAttribute("data-intro-state"), "pending", "B's wake is shown, not as old");
+    assert.equal(mock.petPosts.length, 2);
+    assert.equal(mock.pet.name, "Bee");
+    const stored = await tabA.evaluate(() => JSON.stringify({...sessionStorage}) + JSON.stringify({...localStorage}));
+    assert.doesNotMatch(stored, /Refused name/, "A's draft was kept in the tab");
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+
   // M3a. The status read is slow and the owner picks a model meanwhile: the
   // late answer must not put the guide's source back over that choice.
   reset({dismissedAt: now(), extraModels: [{...providerModel, id: "model-two", display_name: "two-chat", wire_model: "two-chat"}]});
