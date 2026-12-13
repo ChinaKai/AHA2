@@ -36,29 +36,89 @@ func (s *Store) CreateChannelPendingAction(ctx context.Context, item domain.Chan
 		return domain.ChannelPendingAction{}, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE channel_pending_actions SET status='superseded',updated_at=?
-		WHERE conversation_id=? AND status='pending' AND operation<>'task_permission'`,
-		timeString(item.CreatedAt), item.ConversationID); err != nil {
-		return domain.ChannelPendingAction{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_pending_actions(id,instance_id,conversation_id,actor_identity_link_id,operation,target_type,target_id,intent_json,preview_json,precondition_json,precondition_hash,status,provider_message_id,expires_at,consumed_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		item.ID, item.InstanceID, item.ConversationID, item.ActorIdentityLinkID, item.Operation, item.TargetType, item.TargetID,
-		encodeJSON(item.Intent), encodeJSON(item.Preview), encodeJSON(item.Precondition), item.PreconditionHash, item.Status,
-		item.ProviderMessageID, timeString(item.ExpiresAt), timeString(item.ConsumedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt)); err != nil {
-		return domain.ChannelPendingAction{}, err
-	}
-	payload := map[string]any{"kind": "confirmation", "action_id": item.ID, "operation": item.Operation, "preview": item.Preview}
-	if item.Operation != "task_permission" {
-		payload["expires_at"] = timeString(item.ExpiresAt)
-	}
-	if err := enqueueChannelActionDeliveryTx(ctx, tx, item.InstanceID, item.ConversationID, item.ID+":preview", "action_preview", payload, item.CreatedAt); err != nil {
+	if err := createChannelPendingActionTx(ctx, tx, item); err != nil {
 		return domain.ChannelPendingAction{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.ChannelPendingAction{}, err
 	}
 	return item, nil
+}
+
+// ChannelReceiptBindingChangedMessage refuses an operation asked for on behalf
+// of a channel message whose conversation is no longer bound to that Task on
+// the binding the message arrived under.
+const ChannelReceiptBindingChangedMessage = "这条渠道消息所属的绑定已变化（已解绑、换绑或转到其他任务），不能再按它操作，也不会生成确认卡；请在当前绑定的任务里处理"
+
+// CreateChannelPendingActionForTaskRoute writes a pending action a Task's
+// Turn asked for on behalf of one routed channel message (receiptID). In the
+// same transaction as the write it checks that the message's conversation is
+// still bound to taskID, on the binding the message arrived under, and that an
+// exit card releases exactly that binding. When the binding moved (unbound,
+// rebound, taken over or handed to another Task) nothing is written: no card,
+// no delivery, and the pending action of whichever Task holds the
+// conversation now stays as it is.
+func (s *Store) CreateChannelPendingActionForTaskRoute(ctx context.Context, item domain.ChannelPendingAction, taskID, receiptID string) (domain.ChannelPendingAction, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ChannelPendingAction{}, err
+	}
+	defer tx.Rollback()
+	changed := &ChannelRouteError{
+		Code: ChannelRouteErrorRouteChanged, Message: ChannelReceiptBindingChangedMessage,
+		Targets: []ChannelRouteTarget{{ConversationID: item.ConversationID, ReceiptID: receiptID}},
+	}
+	route, err := scanChannelTaskRoute(tx.QueryRowContext(ctx, `
+		SELECT id,instance_id,conversation_id,target_task_id,state,revision,pending_action_id,activated_at,exited_at,exit_reason
+		FROM channel_task_routes
+		WHERE conversation_id=? AND instance_id=? AND state='active'`,
+		item.ConversationID, item.InstanceID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ChannelPendingAction{}, changed
+	}
+	if err != nil {
+		return domain.ChannelPendingAction{}, err
+	}
+	if route.TargetTaskID != taskID {
+		return domain.ChannelPendingAction{}, changed
+	}
+	if err := checkTaskReceiptBindingTx(ctx, tx, taskID, receiptID, route); err != nil {
+		if errors.Is(err, errReceiptFromEarlierBinding) || errors.Is(err, errReceiptBindingUnknown) {
+			return domain.ChannelPendingAction{}, changed
+		}
+		return domain.ChannelPendingAction{}, err
+	}
+	if item.Operation == "exit" && (stringValue(item.Precondition["route_id"]) != route.ID || item.TargetID != taskID) {
+		return domain.ChannelPendingAction{}, changed
+	}
+	if err := createChannelPendingActionTx(ctx, tx, item); err != nil {
+		return domain.ChannelPendingAction{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.ChannelPendingAction{}, err
+	}
+	return item, nil
+}
+
+func createChannelPendingActionTx(ctx context.Context, tx *sql.Tx, item domain.ChannelPendingAction) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE channel_pending_actions SET status='superseded',updated_at=?
+		WHERE conversation_id=? AND status='pending' AND operation<>'task_permission'`,
+		timeString(item.CreatedAt), item.ConversationID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_pending_actions(id,instance_id,conversation_id,actor_identity_link_id,operation,target_type,target_id,intent_json,preview_json,precondition_json,precondition_hash,status,provider_message_id,expires_at,consumed_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		item.ID, item.InstanceID, item.ConversationID, item.ActorIdentityLinkID, item.Operation, item.TargetType, item.TargetID,
+		encodeJSON(item.Intent), encodeJSON(item.Preview), encodeJSON(item.Precondition), item.PreconditionHash, item.Status,
+		item.ProviderMessageID, timeString(item.ExpiresAt), timeString(item.ConsumedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt)); err != nil {
+		return err
+	}
+	payload := map[string]any{"kind": "confirmation", "action_id": item.ID, "operation": item.Operation, "preview": item.Preview}
+	if item.Operation != "task_permission" {
+		payload["expires_at"] = timeString(item.ExpiresAt)
+	}
+	return enqueueChannelActionDeliveryTx(ctx, tx, item.InstanceID, item.ConversationID, item.ID+":preview", "action_preview", payload, item.CreatedAt)
 }
 
 func enqueueChannelActionDeliveryTx(ctx context.Context, tx *sql.Tx, instanceID, conversationID, sourceKey, eventType string, payload map[string]any, at time.Time) error {

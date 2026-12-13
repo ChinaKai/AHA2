@@ -2756,7 +2756,7 @@ func (s *Service) channelContextStillBound(ctx context.Context, taskID string, c
 	}
 	changed := &store.ChannelRouteError{
 		Code:    store.ChannelRouteErrorRouteChanged,
-		Message: "这条渠道消息所属的绑定已变化（已解绑、换绑或转到其他任务），不能再按它操作，也不会生成确认卡；请在当前绑定的任务里处理",
+		Message: store.ChannelReceiptBindingChangedMessage,
 		Targets: []store.ChannelRouteTarget{{ConversationID: stringField(channelContext, "conversation_id"), ReceiptID: stringField(channelContext, "inbound_receipt_id")}},
 	}
 	active, err := s.store.ActiveChannelTaskRoute(ctx, stringField(channelContext, "conversation_id"))
@@ -3204,11 +3204,19 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 	raw, _ := json.Marshal(precondition)
 	digest := sha256.Sum256(raw)
 	now := s.now().UTC()
-	return s.store.CreateChannelPendingAction(ctx, domain.ChannelPendingAction{
+	action := domain.ChannelPendingAction{
 		ID: domain.NewID("channel_action"), InstanceID: instanceID, ConversationID: conversationID, ActorIdentityLinkID: identity.ID,
 		Operation: operation, TargetType: targetType, TargetID: targetID, Intent: input.Intent, Preview: preview,
 		Precondition: precondition, PreconditionHash: hex.EncodeToString(digest[:]), Status: "pending", ExpiresAt: now.Add(15 * time.Minute), CreatedAt: now, UpdatedAt: now,
-	})
+	}
+	// A private chat bound to this Task: the card is written only while the
+	// chat is still bound to it on the binding the message came under, checked
+	// in the transaction that writes the card. The check above can be passed
+	// by a handoff that lands before this write.
+	if route, _ := channelContext["route"].(map[string]any); stringField(route, "mode") == "task_route" {
+		return s.store.CreateChannelPendingActionForTaskRoute(ctx, action, claims.TaskID, stringField(channelContext, "inbound_receipt_id"))
+	}
+	return s.store.CreateChannelPendingAction(ctx, action)
 }
 
 // takeoverEffect spells out what a channel-side takeover card changes. It
