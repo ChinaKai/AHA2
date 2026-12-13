@@ -140,6 +140,8 @@ async function openDialog(page) {
 // server's clone_warnings carry one prefix per part (channels, hardware).
 // Each part is named for what it is, in the page's language; a detail the
 // page does not know is kept as sent; a start failure said before stays.
+// raw: the text each case must show as sent (the only Chinese the English
+// page may show).
 async function warningCases(browser, viewport, lang = "") {
   const en = lang === "en-US";
   const say = {
@@ -152,26 +154,50 @@ async function warningCases(browser, viewport, lang = "") {
   const LABEL = "飞书 A · 群聊 · 研发群";
   const cases = [
     {name: "hardware only", warnings: ["硬件配置复制失败：disk gone"], has: [say.hardware, "disk gone"], not: [say.channels, say.other]},
-    {name: "channels only", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "请重新选择"]},
+    {name: "channels only", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "请重新选择"], raw: [LABEL]},
+    // Only a known channel detail is said again; a hardware detail, an
+    // unknown warning, or a channel detail that only starts like a known
+    // one stays as sent.
+    {name: "hardware detail like a channel one", warnings: ["硬件配置复制失败：渠道服务不可用"], has: [say.hardware, "渠道服务不可用"], not: [say.channels, "the channel service is unavailable"], raw: ["渠道服务不可用"]},
+    {name: "unknown like a known detail", warnings: ["channel destination is not available yet"], has: [say.other, "channel destination is not available yet"], not: ["渠道目标不可用", "the channel destination"]},
+    {name: "channel detail longer than a known one", warnings: ["渠道配置复制失败：channel destination is not available yet"], has: [say.channels, "channel destination is not available yet"], not: ["渠道目标不可用", "the channel destination"]},
+    {name: "group-naming detail without groups", warnings: ["渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择后再试"], has: [say.channels, "交接期间群绑定已变化，没有转移任何群，请重新选择后再试"], not: en ? [say.changed] : [],
+      raw: ["交接期间群绑定已变化，没有转移任何群，请重新选择后再试"]},
+    {name: "channel detail named like an object key", warnings: ["渠道配置复制失败：toString"], has: [say.channels, "toString"], not: ["undefined"]},
+    {name: "channel detail with more words", warnings: ["渠道配置复制失败：渠道服务不可用（维护中）"], has: [say.channels, "渠道服务不可用（维护中）"], not: en ? [say.unavailable] : [], raw: ["渠道服务不可用（维护中）"]},
     {name: "both", warnings: ["硬件配置复制失败：disk gone", "渠道配置复制失败：渠道服务不可用"], has: [say.hardware, "disk gone", say.channels, say.unavailable], not: [say.other]},
     // The guide's replay of an operation whose handoff did not finish.
     {name: "replay, picked groups missing", warnings: ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"],
       has: [say.channels, en ? "some picked groups are not on this Task, and a retry does not move them" : "所选的部分群不在这个任务上，重试不会再次转移"], not: [say.hardware, say.other]},
     {name: "replay, default choice", warnings: ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移"],
       has: [say.channels, en ? "this Task holds no channel now" : "这个任务现在没有任何渠道绑定"], not: [say.hardware, say.other]},
-    {name: "unknown", warnings: ["新的提示 something new"], has: [say.other, "新的提示 something new"], not: [say.channels, say.hardware]},
-    {name: "start failure and channels", warnings: ["渠道配置复制失败：渠道服务不可用"], start: "模拟启动失败 start-failed", has: ["模拟启动失败 start-failed", say.channels, say.unavailable], not: [say.hardware]},
+    {name: "unknown", warnings: ["新的提示 something new"], has: [say.other, "新的提示 something new"], not: [say.channels, say.hardware], raw: ["新的提示 something new"]},
+    // The start failure line is the first-install branch's to word (start_message).
+    {name: "start failure and channels", warnings: ["渠道配置复制失败：渠道服务不可用"], start: "模拟启动失败 start-failed", has: ["模拟启动失败 start-failed", say.channels, say.unavailable], not: [say.hardware],
+      raw: ["Task 已创建，但首个 Turn 启动失败：模拟启动失败 start-failed"]},
+    // Without the handoff module (its chunk failed) the warnings are shown as
+    // sent, still saying the Task exists.
+    {name: "no handoff module", noModule: true, warnings: ["渠道配置复制失败：渠道服务不可用"], has: [en ? "Task created：" : "任务已创建：", "渠道配置复制失败：渠道服务不可用"], not: [say.channels],
+      raw: ["渠道配置复制失败：渠道服务不可用"]},
   ];
   for (const item of cases) {
     const label = `${viewport.width}${en ? " en" : ""} ${item.name}`;
     const page = await browser.newPage({viewport});
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    if (item.noModule) await page.route(/task_channel_handoff\.js/, route => route.abort());
     await page.goto(lang ? `${url}?lang=${lang}` : url, {waitUntil: "networkidle"});
     await page.waitForSelector(".task-card", {timeout: 15000});
-    await openDialog(page);
-    await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
-    await page.check('#task-channel-handoff input[value="conv-0000a1"]');
+    if (item.noModule) {
+      await page.locator('[data-dialog="task"]').first().click();
+      await page.waitForSelector("#task-dialog[open]");
+      await page.fill('#task-form input[name="title"]', "Continue work");
+      await page.fill('#task-form textarea[name="request"]', "Pick up the chosen groups");
+    } else {
+      await openDialog(page);
+      await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-multi");
+      await page.check('#task-channel-handoff input[value="conv-0000a1"]');
+    }
     await page.evaluate(([warnings, start]) => window.__createAnswers.push({status: 201, body: {
       task: {id: "t-new-warn", code: "task-990", title: "Continue work", status: "active", project_id: "project-1", workspace_id: "workspace-1"},
       started: !start, ...(start ? {start_error: start} : {}), clone_warnings: warnings,
@@ -183,8 +209,14 @@ async function warningCases(browser, viewport, lang = "") {
     const shown = await banner.innerText();
     for (const text of item.has) assert.ok(shown.includes(text), `${label}: "${text}" is missing from: ${shown}`);
     for (const text of item.not) assert.ok(!shown.includes(text), `${label}: "${text}" is shown in: ${shown}`);
-    // The start failure line is the first-install branch's to word (start_message).
-    if (en && !item.start) assert.doesNotMatch(shown.replace(LABEL, "").replace("新的提示", ""), /[\u4e00-\u9fff]/, `${label}: a known warning is shown in Chinese: ${shown}`);
+    if (en) {
+      let said = shown;
+      for (const text of item.raw || []) {
+        assert.ok(said.includes(text), `${label}: "${text}" is not shown as sent: ${shown}`);
+        said = said.replace(text, "");
+      }
+      assert.doesNotMatch(said, /[\u4e00-\u9fff]/, `${label}: a known warning is shown in Chinese: ${shown}`);
+    }
     assert.equal(await page.locator("#task-dialog[open]").count(), 0, `${label}: a warning reopened the create`);
     assert.equal(await page.evaluate(() => window.__creates.length), 1, `${label}: created again`);
     assert.deepEqual(errors, []);

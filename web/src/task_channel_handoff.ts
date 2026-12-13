@@ -37,10 +37,12 @@ const NOT_COPIED: [prefix: string, heading: string, keep?: boolean][] = [
   ["这个任务现在没有任何渠道绑定：", CHANNELS, true],
   ["硬件配置复制失败：", "任务已创建，但硬件配置未复制"],
 ];
-// Known details, said in the page's language. The Task exists by then, so
-// a detail asking to pick again (as before a create) is said without that:
-// the way on is the new Task, not another create. Any other detail is kept
-// as sent, and the rest of a known one (the groups it names) too.
+// Known channel details, said in the page's language. The Task exists by
+// then, so a detail asking to pick again (as before a create) is said
+// without that: the way on is the new Task, not another create. Only a whole
+// known detail is said again, or one of GROUPS_NAMED followed by the groups
+// it names, which are kept as sent. Any other detail (hardware, unknown, or
+// a channel one that only starts like a known one) is kept as sent.
 const DETAILS: Record<string, [zh: string, en: string]> = {
   "渠道服务不可用": ["渠道服务不可用", "the channel service is unavailable"],
   "交接期间群绑定已变化，没有转移任何群，请重新选择": ["交接期间群绑定已变化，没有转移任何群", "the group bindings changed during the handoff; no group was moved"],
@@ -53,14 +55,17 @@ const DETAILS: Record<string, [zh: string, en: string]> = {
   "这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移": ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移", "this Task holds no channel now: if the source Task held groups then, the handoff did not finish, and a retry does not move them"],
 };
 
+// Route refusals that name their groups after "：" (ChannelRouteError).
+const GROUPS_NAMED = ["交接期间群绑定已变化，没有转移任何群，请重新选择", "来源任务的渠道绑定已变化，没有转移任何群，请重新选择"];
+
 export function cloneWarningsText(warnings: string[]): string {
   const en = currentLocale() === "en-US";
   const parts = new Map<string, string[]>();
   for (const warning of warnings) {
     const [prefix, heading, keep] = NOT_COPIED.find(([prefix]) => warning.startsWith(prefix)) || ["", "任务已创建，但有设置没有复制"];
     let detail = keep ? warning : warning.slice(prefix.length);
-    const known = Object.keys(DETAILS).find(text => detail.startsWith(text));
-    if (known) detail = DETAILS[known][en ? 1 : 0] + detail.slice(known.length).replace(/^：/, en ? ": " : "：");
+    const known = heading !== CHANNELS ? "" : Object.hasOwn(DETAILS, detail) ? detail : GROUPS_NAMED.find(text => detail.startsWith(text + "："));
+    if (known) detail = DETAILS[known][en ? 1 : 0] + (detail.length > known.length ? (en ? ": " : "：") + detail.slice(known.length + 1) : "");
     parts.set(heading, [...(parts.get(heading) || []), detail]);
   }
   return [...parts].map(([heading, details]) => say(heading) + (en ? ": " : "：") + details.join(en ? "; " : "；")).join(en ? "; " : "；");

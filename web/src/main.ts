@@ -8635,9 +8635,10 @@ function bindCommon(): void {
     // keep a start failure said just above next to the handoff warning.
     if (result.clone_warnings?.length) {
       // The handoff module names each part that was not copied; it sent the
-      // handoff, so it is loaded (without it, the warnings as sent).
+      // handoff, so it is loaded (without it, the warnings as sent, still
+      // saying the Task exists, so they are not read as a reason to create again).
       const module = await taskChannelHandoffPage.load();
-      const warning = module ? module.cloneWarningsText(result.clone_warnings) : result.clone_warnings.join("；");
+      const warning = module ? module.cloneWarningsText(result.clone_warnings) : `${tr("任务已创建")}：${result.clone_warnings.join("；")}`;
       setMessage("error", result.start_error && state.error ? `${state.error}；${warning}` : warning);
     }
   }, "创建中", false, {perOpening: true});
