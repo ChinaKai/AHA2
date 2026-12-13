@@ -2419,6 +2419,7 @@ const legacyEnglish: Record<string, string> = {
   "网络": "Network",
   "群聊": "Group chat",
   "私聊": "Direct chat",
+  "Owner 私聊": "Owner direct chat",
   "审批": "Approvals",
   "设置": "Settings",
   "高级设置": "Advanced settings",

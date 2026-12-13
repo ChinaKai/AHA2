@@ -137,6 +137,22 @@ test("conversation cards name the instance, group and topic of the source or tar
   assert.equal(tasks.channelTargetLabel({instance_name: "飞书 A", display_name: "研发群", conversation_id: "conversation_0000a2b3c4", thread_id: "omt_0123456789abcdef"}, "群聊", true), "飞书 A · 研发群 · #a2b3c4 · 话题 89abcdef");
 });
 
+test("one Turn's status cards tell the private chat and same-name groups apart", () => {
+  // The private chat has no name and needs no tag; groups carry their tag.
+  assert.equal(tasks.channelTargetLabel({instance_name: "飞书 A", endpoint: "assistant_dm", conversation_id: "conversation_9999ffffff"}, "", true), "飞书 A · Owner 私聊");
+  assert.equal(tasks.channelTargetLabel({instance_name: "飞书 A", endpoint_kind: "assistant_dm", conversation_id: "conversation_9999ffffff"}, "外部渠道", true), "飞书 A · Owner 私聊");
+  const card = (id, channel, receipt) => ({id, task_id: "task-1", agent_id: "aha", kind: "agent_channel_route", category: "update", summary: "", created_at: "2026-12-12T00:00:00Z",
+    payload: {status_card: true, message_status: id === "dm" ? "pending_reply" : "replied", delivery_state: "pending", reply_message: `回复 ${id}`, inbound_message: `问题 ${id}`, inbound_receipt_id: receipt, channel, actor: {display_name: id === "dm" ? "Owner" : "李四"}}});
+  const html = tasks.renderConversationWithOrchestration([
+    card("a", {conversation_id: "conversation_1111aaaaaa", instance_name: "飞书 A", display_name: "研发群", endpoint_kind: GROUP, thread_id: "omt_0000aaaa1111"}, "receipt-a"),
+    card("b", {conversation_id: "conversation_2222bbbbbb", instance_name: "飞书 A", display_name: "研发群", endpoint_kind: GROUP, thread_id: "omt_0000bbbb2222"}, "receipt-b"),
+    card("dm", {conversation_id: "conversation_9999ffffff", instance_name: "飞书 A", endpoint_kind: "assistant_dm"}, "receipt-dm"),
+  ], null, () => "");
+  assert.match(html, /<p>飞书 A · 研发群 · #aaaaaa · 话题 aaaa1111 · 李四<\/p>/);
+  assert.match(html, /<p>飞书 A · 研发群 · #bbbbbb · 话题 bbbb2222 · 李四<\/p>/);
+  assert.match(html, /data-channel-status="pending_reply"><header><strong>[^<]*<svg[\s\S]*?<\/svg>AHA 渠道消息<\/strong><span>等待回复<\/span>[\s\S]*?<p>飞书 A · Owner 私聊 · Owner<\/p>/);
+});
+
 test("same-name tags come from the conversation id and only mark real namesakes", () => {
   const tags = panel.sameNameTags([
     destination("conversation_1111aaaaaa", "飞书 A", "研发群"), destination("conversation_2222bbbbbb", "飞书 A", "研发群"),

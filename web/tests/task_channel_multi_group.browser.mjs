@@ -70,11 +70,14 @@ const channelState = (taskID, selected) => {
 };
 const conversationItems = [
   {id: "in-a1", task_id: "t-a", agent_id: "main", kind: "user_message", category: "chat", summary: "A1 的提问", created_at: NOW, sequence: 1,
-    payload: {channel_context: {instance_name: "飞书 A", chat_display_name: "研发群", thread_id: "omt_0000aaaa1111", actor: {display_name: "Alice A1"}}}},
+    payload: {channel_context: {instance_name: "飞书 A", conversation_id: "a1", endpoint: "group_digital_human", chat_display_name: "研发群", thread_id: "omt_0000aaaa1111", actor: {display_name: "Alice A1"}}}},
   {id: "in-a2", task_id: "t-a", agent_id: "main", kind: "user_message", category: "chat", summary: "A2 的提问", created_at: NOW, sequence: 2,
-    payload: {channel_context: {instance_name: "飞书 A", chat_display_name: "研发群", actor: {display_name: "Dora A2"}}}},
+    payload: {channel_context: {instance_name: "飞书 A", conversation_id: "a2", endpoint: "group_digital_human", chat_display_name: "研发群", actor: {display_name: "Dora A2"}}}},
   {id: "out-b1", task_id: "t-a", agent_id: "aha", from_agent_id: "aha", kind: "agent_channel_reply", category: "update", route_kind: "channel_route", summary: "回复 B1", created_at: NOW, sequence: 3,
     payload: {message: "B1 的回复", delivery_state: "provider_accepted", channel: {instance_name: "飞书 B", display_name: "产品群", endpoint_kind: "group_digital_human", thread_id: "omt_0000bbbb2222"}, recipient: {display_name: "Bob B1"}}},
+  // The Owner private chat in the same Turn: no name, so it is named as such.
+  {id: "in-dm", task_id: "t-a", agent_id: "main", kind: "user_message", category: "chat", summary: "私聊的提问", created_at: NOW, sequence: 4,
+    payload: {channel_context: {instance_name: "飞书 A", conversation_id: "dm", endpoint: "assistant_dm", chat_display_name: "", actor: {display_name: "Owner"}}}},
 ];
 const detailFor = id => ({task: id === "t-b" ? taskB : taskA, turns: [],
   agents: [{task_id: id, agent_id: "main", role: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}],
@@ -122,7 +125,7 @@ window.fetch = async (input, init = {}) => {
     contacts[body.conversation_id] = body.contacts.map(contact => ({...contact, display_name: contact.identity_link_id, is_bot: false}));
     return json({contacts: contacts[body.conversation_id]});
   }
-  if (path === "/api/v1/tasks/t-a/agents/main/conversation") return json({conversation: {items: conversationItems, has_more: false, next_before: 0, latest_sequence: 3}});
+  if (path === "/api/v1/tasks/t-a/agents/main/conversation") return json({conversation: {items: conversationItems, has_more: false, next_before: 0, latest_sequence: 4}});
   if (path.startsWith("/api/v1/tasks/") && path.endsWith("/agents/main/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   return json({});
 };
@@ -191,11 +194,13 @@ try {
     await openTask(page, "t-a");
     const label = viewport.width;
 
-    // Source and target labels name the instance, group and topic, so the two
-    // groups called 研发群 stay apart.
+    // Source and target labels name the instance, the private chat or the
+    // group with its tag, and the topic, so the two groups called 研发群 and
+    // the private chat stay apart in one Turn.
     await page.waitForSelector('[data-message-id="in-a1"]', {timeout: 8000});
-    assert.equal(await page.locator('[data-message-id="in-a1"] header strong').innerText(), "Alice A1 · 飞书 A · 研发群 · 话题 aaaa1111");
-    assert.equal(await page.locator('[data-message-id="in-a2"] header strong').innerText(), "Dora A2 · 飞书 A · 研发群");
+    assert.equal(await page.locator('[data-message-id="in-a1"] header strong').innerText(), "Alice A1 · 飞书 A · 研发群 · #a1 · 话题 aaaa1111");
+    assert.equal(await page.locator('[data-message-id="in-a2"] header strong').innerText(), "Dora A2 · 飞书 A · 研发群 · #a2");
+    assert.equal(await page.locator('[data-message-id="in-dm"] header strong').innerText(), "Owner · 飞书 A · Owner 私聊");
     assert.match(await page.locator('[data-message-id="out-b1"]').innerText(), /飞书 B · 产品群 · 话题 bbbb2222 · 回复 Bob B1/);
 
     // Toolbar: several groups are summarised, not one picked.
@@ -506,6 +511,8 @@ try {
   const page = await browser.newPage({viewport: {width: 1280, height: 900}});
   await page.goto(`${url}?lang=en-US`, {waitUntil: "networkidle"});
   await openTask(page, "t-a");
+  await page.waitForSelector('[data-message-id="in-dm"]', {timeout: 8000});
+  assert.equal(await page.locator('[data-message-id="in-dm"] header strong').innerText(), "Owner · 飞书 A · Owner direct chat");
   await page.waitForFunction(() => document.querySelector('[data-task-tool="channel"]')?.getAttribute("aria-label")?.includes("2"));
   await page.locator('[data-task-tool="channel"]').click();
   await page.waitForSelector("#task-channel-contacts-form", {timeout: 8000});
