@@ -44,9 +44,13 @@ python3 -B scripts/test-release.py --version 0.5.672
 
 每项在自己的进程组里运行，日志单独存放。某项失败时其余项继续跑完，最后打印每项的退出码、墙钟和失败项日志的最后 40 行；Go 失败时另列失败的分片、对账不符的行、失败用例名及其所在日志路径。所有项都退出 0、所有子进程都已结束、检出没变，才打印 `release checks: PASS` 并返回 0。
 
-本轮启动的每个进程都继承环境变量 `AHA2_RELEASE_CHECK_RUN=<本轮随机值>`。Go 分片和部分测试会另开进程组，项的进程组管不到它们；结束时入口按这个值在 `/proc` 里找本轮留下的进程，逐个以 `WARNING` 打印 PID 和命令行后结束掉，所以入口返回时本轮的进程都已结束。只认带本轮随机值的进程，不碰其他任务或其他用户的进程，也不清理共享目录。正常跑完时这类残留只告警、不判失败：`internal/workspace` 的测试单独 `go test` 也会留下 `sleep`（如 `TestKillMarkedProcessesEndsTheWholeMarkedTree` 的 `sleep 300`），那是测试自身的问题，不是检查没过。
+本轮启动的每个进程都继承环境变量 `AHA2_RELEASE_CHECK_RUN=<本轮随机值>`。Go 分片和部分测试会另开进程组，项的进程组管不到它们。结束时，入口按这个值在 `/proc` 里找本轮留下的进程并 SIGKILL，5 秒内反复复查。日志里只写 PID 和进程名，不写命令行，因为命令行里可能带敏感参数。只认带本轮随机值的进程，不碰其他任务或其他用户的进程，也不清理共享目录。结果分两种：
+- 找到过残留、复查时都已结束：只打 `WARNING`，不影响结果。`internal/workspace` 的测试单独 `go test` 也会留下 `sleep`（如 `TestKillMarkedProcessesEndsTheWholeMarkedTree` 的 `sleep 300`），那是测试自身的问题，不是检查没过。
+- 5 秒后仍有本轮进程，或本轮工作目录删不干净：打 `ERROR`，列出进程或删不掉的路径，保留日志，结果是 `FAIL (cleanup failed)`，返回 1。原来就失败的项照样逐项列出，不会被清理结果盖掉。
 
-取消：收到 SIGINT 或 SIGTERM 后不再启动新项，给每个还在跑的项的进程组发 SIGTERM，让它自己收尾（Go 入口停掉分片并删临时目录，打包脚本删掉临时构建副本），最多等 30 秒；超时或在等待时再收到一次信号，就直接 SIGKILL 剩下的进程组。之后按上面的随机值清掉本轮残留，删掉入口自己的临时目录，保留日志并打印目录，最后打印 `release checks: CANCELLED (SIGTERM)` 之类，以 128 + 第一个信号的编号退出（SIGINT 130，SIGTERM 143）。
+入口自身的清理和取消有一组独立测试，用小 bash 脚本代替真实检查，几秒跑完：`python3 -B scripts/test_test_release.py`。它覆盖：通过、残留被清掉只告警、残留一直不退出（用替换 kill 函数模拟，不制造真正杀不掉的进程）、工作目录删不掉、项失败加清理问题、SIGTERM、SIGINT 加清理失败，以及等待时第二次信号。
+
+取消：收到 SIGINT 或 SIGTERM 后不再启动新项，给每个还在跑的项的进程组发 SIGTERM，让它自己收尾（Go 入口停掉分片并删临时目录，打包脚本删掉临时构建副本），最多等 30 秒；超时或在等待时再收到一次信号，就直接 SIGKILL 剩下的进程组。之后按上面的随机值清掉本轮残留，删掉入口自己的临时目录，保留日志并打印目录，最后打印 `release checks: CANCELLED (SIGTERM)` 之类，以 128 + 第一个信号的编号退出（SIGINT 130，SIGTERM 143）。取消时如果清理失败，同样打 `ERROR` 诊断，结果写成 `CANCELLED (SIGINT); cleanup failed`，退出码不变。
 
 - `--log-dir DIR`：在已存在的目录下保留每项的 `.log`、`.exit` 和 Go 分片日志。不传时，通过就删日志，失败或取消时保留并打印目录。
 - `--package-dir DIR`：把 Windows 包留在这个空目录里。不传时包建在临时目录，跑完删除。

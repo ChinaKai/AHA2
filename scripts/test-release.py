@@ -43,6 +43,8 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = re.compile(r"^v?(\d+\.\d+\.\d+)$")
 GRACE_SECONDS = 30
+# How long leftover processes of the run get to disappear after SIGKILL.
+RECLAIM_SECONDS = 5
 # Every process this run starts inherits RUN_MARK=<random value>, so anything
 # still alive at the end is known to belong to this run and nothing else.
 RUN_MARK = "AHA2_RELEASE_CHECK_RUN"
@@ -151,8 +153,24 @@ class Step:
             pass
 
 
+def kill_process(pid):
+    """SIGKILL one process; a separate function so tests can simulate one that stays."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def process_name(pid):
+    # Only the executable name: command lines can carry tokens or other secrets.
+    try:
+        return (Path("/proc") / str(pid) / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return "?"
+
+
 def marked_processes(mark):
-    """Processes started under this run: they inherited its RUN_MARK value.
+    """PIDs of processes started under this run: they inherited its RUN_MARK value.
 
     Some steps start subprocesses in process groups of their own (the Go entry
     does for every shard, and some tests do), so the step's process group
@@ -160,36 +178,51 @@ def marked_processes(mark):
     own processes, so other users' processes are never matched.
     """
     needle = f"\0{RUN_MARK}={mark}\0".encode()
-    found = {}
+    found = set()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
         try:
             if needle in b"\0" + (entry / "environ").read_bytes():
-                command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-                found[int(entry.name)] = command.strip()
+                found.add(int(entry.name))
         except OSError:
             continue
     return found
 
 
-def kill_marked(mark):
-    """Kill and list what is left of this run; returns how many there were."""
-    seen = {}
-    deadline = time.monotonic() + 5
-    while (current := marked_processes(mark)) and time.monotonic() < deadline:
-        for pid, command in sorted(current.items()):
-            if pid not in seen:
-                seen[pid] = command
-                report(f"WARNING left running by this run, killing: pid {pid}: {command[:200]}")
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+def reclaim(mark):
+    """Kill what is left of this run and check again until RECLAIM_SECONDS pass.
+
+    Returns the processes found at any point and those still there at the end,
+    each as {pid: name}.
+    """
+    found = {}
+    deadline = time.monotonic() + RECLAIM_SECONDS
+    while True:
+        remaining = marked_processes(mark)
+        if not remaining or time.monotonic() >= deadline:
+            break
+        for pid in sorted(remaining):
+            found.setdefault(pid, process_name(pid))
+            kill_process(pid)
         time.sleep(0.1)
-    if current:
-        report(f"still running after SIGKILL: {sorted(current)}")
-    return len(seen)
+    return found, {pid: found.get(pid) or process_name(pid) for pid in remaining}
+
+
+def remove_tree(path):
+    """Remove a directory tree; returns False, after saying why, if anything is left."""
+    failures = []
+    if path.exists():
+        shutil.rmtree(path, onexc=lambda _function, failed, error: failures.append((failed, error)))
+    if not path.exists():
+        return True
+    first = f"; first: {failures[0][0]}: {failures[0][1]}" if failures else ""
+    report(f"ERROR: could not remove {path} ({len(failures)} entries failed{first})")
+    return False
+
+
+def describe(processes):
+    return ", ".join(f"pid {pid} ({name})" for pid, name in sorted(processes.items()))
 
 
 def go_failures(log):
@@ -208,49 +241,27 @@ def go_failures(log):
     return summary
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--version", required=True, help="release version, x.y.z or vx.y.z")
-    parser.add_argument("--package-dir", type=Path,
-                        help="empty or missing directory to keep the Windows package in (default: removed)")
-    parser.add_argument("--log-dir", type=Path, help="existing directory under which to keep all logs")
-    args = parser.parse_args()
-    match = VERSION.fullmatch(args.version)
-    if not match:
-        parser.error("--version must look like x.y.z or vx.y.z")
-    version = match[1]
-    go = shutil.which(os.environ.get("GO_BIN", "go"))
-    node = shutil.which("node")
-    if go is None or node is None:
-        parser.error("go and node must be on PATH (or set GO_BIN)")
-    go = os.path.abspath(go)
-    if args.package_dir and args.package_dir.exists() and any(args.package_dir.iterdir()):
-        parser.error("--package-dir must be empty or missing so no old file is verified")
-
+def catch_signals():
+    """Record SIGINT and SIGTERM instead of dying, so the run can clean up."""
     signals = []
     signal.signal(signal.SIGTERM, lambda signum, _frame: signals.append(signum))
     signal.signal(signal.SIGINT, lambda signum, _frame: signals.append(signum))
-    commit, dirty = checkout_state()
-    if dirty:
-        report("the checkout has uncommitted or untracked files; commit or remove them first:\n" + dirty)
-        return 1
-    # One build date for the whole run, so the package and the expected Web
-    # version agree even across midnight. web-version.sh also proves the tree
-    # is clean (no .dirty suffix).
-    mark = secrets.token_hex(8)
-    env = dict(os.environ, AHA2_BUILD_DATE=time.strftime("%Y%m%d", time.gmtime()), **{RUN_MARK: mark})
-    web_version = subprocess.check_output(
-        ["bash", "scripts/web-version.sh", version], cwd=ROOT, env=env, encoding="utf-8").strip()
+    return signals
 
+
+def run(bodies, env, logs, work, signals, keep_logs=False, still_same=lambda: True):
+    """Run the steps in parallel, clean up after them and return the exit code.
+
+    bodies maps step names to bash scripts. logs and work are directories this
+    run owns; work is always removed, logs only after a pass when keep_logs is
+    false. still_same says whether the input is unchanged at the end.
+    """
     started = time.monotonic()
-    logs = Path(tempfile.mkdtemp(prefix="aha2-release-check-", dir=args.log_dir or os.environ.get("TMPDIR")))
-    work = Path(tempfile.mkdtemp(prefix="aha2-release-work-", dir=os.environ.get("TMPDIR")))
-    package_dir = args.package_dir.resolve() if args.package_dir else work / "package"
-    report(f"commit {commit}, version {version}, web version {web_version}")
+    mark = secrets.token_hex(8)
+    env = dict(env, **{RUN_MARK: mark})
     running = []
-    ok = False
+    steps_ok = False
     try:
-        bodies = steps(go, node, commit, version, web_version, package_dir, work / "release-notes.md", logs)
         for name, body in bodies.items():
             if signals:
                 break
@@ -290,11 +301,7 @@ def main():
                     report("\n".join(summary[:40]) if summary else "(none found; read the log above)")
                     if len(summary) > 40:
                         report(f"... and {len(summary) - 40} more lines")
-            end_commit, end_dirty = checkout_state()
-            if (end_commit, end_dirty) != (commit, ""):
-                report(f"the checkout changed during the run (HEAD {end_commit}); the result does not count:\n"
-                       + end_dirty)
-            ok = not failed and (end_commit, end_dirty) == (commit, "")
+            steps_ok = not failed and still_same()
     finally:
         for step in running:
             if step.status is None:  # only after an error in this script
@@ -304,23 +311,78 @@ def main():
         # Steps can start process groups of their own (every Go shard runs in
         # one), which outlive the step's group if nothing stops them. Some
         # tests also leave processes behind after they pass (internal/workspace
-        # does with plain go test too); those are listed and killed here but
-        # do not fail the run, so the run ends with nothing of it running.
-        if kill_marked(mark) and not signals:
-            report("WARNING: the processes above were still running after their step ended; "
-                   "a test or tool did not stop them")
-        shutil.rmtree(work, ignore_errors=True)
-        ok = ok and not signals
-        if args.log_dir or not ok:
+        # does with plain go test too). Leftovers that are gone after this only
+        # warn; any that are still running, or a work directory that cannot be
+        # removed, fail the run.
+        found, remaining = reclaim(mark)
+        if found:
+            report(f"WARNING: killed processes of this run that outlived their step: {describe(found)}")
+        if remaining:
+            report(f"ERROR: processes of this run still running {RECLAIM_SECONDS}s after SIGKILL: "
+                   f"{describe(remaining)}")
+        cleaned = remove_tree(work) and not remaining
+        ok = steps_ok and cleaned and not signals
+        if not ok or keep_logs:
             report(f"logs and exit codes: {logs}")
+        elif not remove_tree(logs):
+            cleaned = ok = False
+            report(f"logs and exit codes: {logs}")
+        if signals:
+            result = f"CANCELLED ({signal.Signals(signals[0]).name})" + ("" if cleaned else "; cleanup failed")
         else:
-            shutil.rmtree(logs, ignore_errors=True)
-        result = (f"CANCELLED ({signal.Signals(signals[0]).name})" if signals
-                  else "PASS" if ok else "FAIL")
+            result = "PASS" if ok else "FAIL" + ("" if cleaned else " (cleanup failed)")
         report(f"release checks: {result} wall={time.monotonic() - started:.2f}s")
     if signals:
         return 128 + signals[0]
     return 0 if ok else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", required=True, help="release version, x.y.z or vx.y.z")
+    parser.add_argument("--package-dir", type=Path,
+                        help="empty or missing directory to keep the Windows package in (default: removed)")
+    parser.add_argument("--log-dir", type=Path, help="existing directory under which to keep all logs")
+    args = parser.parse_args()
+    match = VERSION.fullmatch(args.version)
+    if not match:
+        parser.error("--version must look like x.y.z or vx.y.z")
+    version = match[1]
+    go = shutil.which(os.environ.get("GO_BIN", "go"))
+    node = shutil.which("node")
+    if go is None or node is None:
+        parser.error("go and node must be on PATH (or set GO_BIN)")
+    go = os.path.abspath(go)
+    if args.package_dir and args.package_dir.exists() and any(args.package_dir.iterdir()):
+        parser.error("--package-dir must be empty or missing so no old file is verified")
+
+    signals = catch_signals()
+    commit, dirty = checkout_state()
+    if dirty:
+        report("the checkout has uncommitted or untracked files; commit or remove them first:\n" + dirty)
+        return 1
+    # One build date for the whole run, so the package and the expected Web
+    # version agree even across midnight. web-version.sh also proves the tree
+    # is clean (no .dirty suffix).
+    env = dict(os.environ, AHA2_BUILD_DATE=time.strftime("%Y%m%d", time.gmtime()))
+    web_version = subprocess.check_output(
+        ["bash", "scripts/web-version.sh", version], cwd=ROOT, env=env, encoding="utf-8").strip()
+
+    logs = Path(tempfile.mkdtemp(prefix="aha2-release-check-", dir=args.log_dir or os.environ.get("TMPDIR")))
+    work = Path(tempfile.mkdtemp(prefix="aha2-release-work-", dir=os.environ.get("TMPDIR")))
+    package_dir = args.package_dir.resolve() if args.package_dir else work / "package"
+    report(f"commit {commit}, version {version}, web version {web_version}")
+
+    def still_same():
+        end_commit, end_dirty = checkout_state()
+        if (end_commit, end_dirty) != (commit, ""):
+            report(f"the checkout changed during the run (HEAD {end_commit}); the result does not count:\n"
+                   + end_dirty)
+            return False
+        return True
+
+    bodies = steps(go, node, commit, version, web_version, package_dir, work / "release-notes.md", logs)
+    return run(bodies, env, logs, work, signals, keep_logs=bool(args.log_dir), still_same=still_same)
 
 
 def stop(running, signals):
