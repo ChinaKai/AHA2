@@ -236,7 +236,11 @@ fi
 "$node_bin" "$build_dir/scripts/build-web.mjs"
 if ((run_web_test)); then
   printf '==> Test Web build\n'
-  (cd "$build_dir" && "$node_bin" --test "$build_dir/web/tests/build.test.mjs")
+  # NODE_OPTIONS can carry --test-name-pattern or --test-skip-pattern, which
+  # would run fewer tests and still report success; NODE_TEST_CONTEXT changes
+  # how the runner reports. Neither belongs to the package build.
+  (cd "$build_dir" && env -u NODE_OPTIONS -u NODE_TEST_CONTEXT \
+    "$node_bin" --test "$build_dir/web/tests/build.test.mjs")
 fi
 
 printf '==> Sync embedded Web assets\n'
@@ -261,24 +265,96 @@ printf '==> Build Windows tray\n'
 
 # The Feishu plugin is a nested Go module; neither the root `go test ./...` nor
 # the plugin compile reaches its tests, so the package build runs them itself.
-# The success marker is printed only after the captured test output reports an
-# ok package, so deleting the execution line fails the build instead of leaving
-# a green banner behind.
+# They run in Go's default scope: GOFLAGS from the environment or saved with
+# `go env -w` (for example -run=^$ or -short) would narrow or skip them, and a
+# whitespace value overrides both without touching the machine's settings.
+# "ok" alone is no evidence that anything ran (`[no tests to run]` is also ok),
+# so every package with test files must run exactly the top-level tests that
+# `go test -list` finds in it. The success marker is printed only after that
+# check, so deleting the execution line fails the build instead of leaving a
+# green banner behind.
 printf '==> Test Feishu plugin\n'
-plugin_test_output="$(cd "$build_dir/plugins/feishu" && "$go_bin" test ./... 2>&1)" || {
-  printf '%s\n' "$plugin_test_output" >&2
-  printf 'Feishu plugin tests failed.\n' >&2
-  exit 1
-}
-printf '%s\n' "$plugin_test_output"
-# Either an ok package or an explicit "no test files" result is evidence that
-# `go test` ran; empty output means the invocation was removed.
-if ! grep -Eq '^(ok|\?)[[:space:]]' <<<"$plugin_test_output"; then
-  printf 'Feishu plugin tests did not report a package result.\n' >&2
+plugin_dir="$build_dir/plugins/feishu"
+plugin_packages="$build_dir/feishu-test-packages.txt"
+plugin_list="$build_dir/feishu-test-list.txt"
+plugin_json="$build_dir/feishu-test.json"
+(cd "$plugin_dir" && GOFLAGS=" " "$go_bin" list \
+  -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...) > "$plugin_packages"
+if ! (cd "$plugin_dir" && GOFLAGS=" " "$go_bin" test ./... -list '^(Test|Example|Fuzz)') > "$plugin_list" 2>&1; then
+  cat "$plugin_list" >&2
+  printf 'Feishu plugin tests could not be listed.\n' >&2
   exit 1
 fi
+plugin_test_status=0
+(cd "$plugin_dir" && GOFLAGS=" " "$go_bin" test ./... -count=1 -json) > "$plugin_json" 2>&1 || plugin_test_status=$?
+"$node_bin" --input-type=module - "$plugin_packages" "$plugin_list" "$plugin_json" "$plugin_test_status" <<'NODE' || exit 1
+import fs from "node:fs";
+
+const [packagesPath, listPath, jsonPath, status] = process.argv.slice(2);
+const lines = (path) => fs.readFileSync(path, "utf8").split("\n");
+const withTests = lines(packagesPath).map((line) => line.trim()).filter(Boolean);
+
+// `go test -list` prints one package's names, then "ok <package> <time>".
+const listed = new Map();
+let names = [];
+for (const line of lines(listPath)) {
+  const result = /^(ok|\?)\s+(\S+)/.exec(line);
+  if (result) {
+    if (result[1] === "ok") listed.set(result[2], names);
+    names = [];
+  } else if (/^(Test|Example|Fuzz)\w*$/.test(line.trim())) {
+    names.push(line.trim());
+  }
+}
+
+const ran = new Map();
+const problems = [];
+for (const line of lines(jsonPath)) {
+  if (!line.trim()) continue;
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    console.log(line); // build errors and other non-JSON output
+    continue;
+  }
+  if (event.Action === "output" && (!event.Test || status !== "0")) {
+    process.stdout.write(event.Output);
+  }
+  if (!event.Test) {
+    if (event.Action === "fail") problems.push(`${event.Package} failed`);
+    continue;
+  }
+  if (event.Test.includes("/") || !["pass", "fail", "skip"].includes(event.Action)) continue;
+  const results = ran.get(event.Package) ?? [];
+  results.push([event.Test, event.Action]);
+  ran.set(event.Package, results);
+  if (event.Action === "fail") problems.push(`${event.Package}: ${event.Test} failed`);
+}
+
+if (withTests.length === 0) problems.push("no Feishu plugin package has test files");
+for (const pkg of withTests) {
+  const expected = listed.get(pkg) ?? [];
+  const results = ran.get(pkg) ?? [];
+  const actual = results.map(([name]) => name);
+  const missing = expected.filter((name) => !actual.includes(name));
+  const extra = actual.filter((name) => !expected.includes(name));
+  const repeated = actual.filter((name, index) => actual.indexOf(name) !== index);
+  if (expected.length === 0) problems.push(`${pkg} has test files but lists no tests`);
+  const some = (list) => list.slice(0, 5).join(", ") + (list.length > 5 ? ", ..." : "");
+  if (missing.length) problems.push(`${pkg} did not run ${missing.length} listed tests: ${some(missing)}`);
+  if (extra.length || repeated.length) problems.push(`${pkg} ran unexpected tests: ${some([...extra, ...repeated])}`);
+  const skipped = results.filter(([, action]) => action === "skip").length;
+  console.log(`${pkg}: ran ${actual.length} of ${expected.length} listed tests, ${skipped} skipped`);
+}
+if (status !== "0") problems.push(`go test exited ${status}`);
+if (problems.length) {
+  console.error(`Feishu plugin tests failed:\n  ${problems.join("\n  ")}`);
+  process.exit(1);
+}
+NODE
 printf '==> Vet Feishu plugin\n'
-(cd "$build_dir/plugins/feishu" && "$go_bin" vet ./...)
+(cd "$plugin_dir" && GOFLAGS=" " "$go_bin" vet ./...)
 printf '==> Feishu plugin tests passed\n'
 printf '==> Build Feishu plugin\n'
 GO_BIN="$go_bin" AHA2_PLUGIN_OUTPUT_DIR="$feishu_dir" \

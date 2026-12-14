@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -560,6 +561,95 @@ func TestWindowsPackageBuildAcceptsBareGoCommand(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(output, "release-manifest.json")); err != nil {
 		t.Fatalf("release manifest missing from the GO_BIN=go build: %v", err)
+	}
+}
+
+// buildPluginTestPackage builds the package with --skip-web-test and the given
+// extra environment, returning the combined output and the build error.
+func buildPluginTestPackage(t *testing.T, env ...string) (string, error) {
+	t.Helper()
+	root := repoRoot(t)
+	cmd := exec.Command(buildScriptPath(root),
+		"--version", "1.2.3",
+		"--commit", "0123456789abcdef0123456789abcdef01234567",
+		"--output-dir", filepath.Join(t.TempDir(), "package"),
+		"--skip-web-test",
+	)
+	cmd.Dir = root
+	cmd.Env = append(append(os.Environ(), "VERSION=", "AHA2_BUILD_DATE=20260101"), env...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+var pluginTestsRan = regexp.MustCompile(`(?m)^(\S+): ran (\d+) of (\d+) listed tests`)
+
+// TestWindowsPackageBuildRunsPluginTestsDespiteInheritedGoFlags proves that a
+// GOFLAGS value that would skip every test, whether set in the environment or
+// saved with `go env -w`, does not reach the Feishu plugin tests: each plugin
+// package with tests runs all of its listed tests. Opt-in like the build test:
+//
+//	AHA2_BUILD_E2E=1 go test ./scripts/ -run TestWindowsPackageBuildRunsPluginTests -v
+func TestWindowsPackageBuildRunsPluginTestsDespiteInheritedGoFlags(t *testing.T) {
+	requirePackageBuildTools(t)
+	saved := filepath.Join(t.TempDir(), "go.env")
+	setup := exec.Command("go", "env", "-w", "GOFLAGS=-run=^$")
+	setup.Env = append(os.Environ(), "GOENV="+saved)
+	if out, err := setup.CombinedOutput(); err != nil {
+		t.Fatalf("go env -w: %v\n%s", err, out)
+	}
+	for name, env := range map[string][]string{
+		"environment": {"GOFLAGS=-run=^$"},
+		"go env -w":   {"GOFLAGS=", "GOENV=" + saved},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := buildPluginTestPackage(t, env...)
+			if err != nil {
+				t.Fatalf("build-windows-package.sh failed: %v\n%s", err, out)
+			}
+			ran := pluginTestsRan.FindAllStringSubmatch(out, -1)
+			if len(ran) < 2 {
+				t.Fatalf("expected a run count for each plugin package with tests:\n%s", out)
+			}
+			for _, match := range ran {
+				if match[2] != match[3] || match[2] == "0" {
+					t.Errorf("%s ran %s of %s listed tests", match[1], match[2], match[3])
+				}
+			}
+			if strings.Contains(out, "[no tests to run]") {
+				t.Errorf("a plugin package ran no tests:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestWindowsPackageBuildFailsWhenPluginTestsDoNotRun replaces go with a
+// wrapper whose `go test` runs nothing. go test still exits 0 and prints ok
+// with [no tests to run]; the package build must fail instead of reporting the
+// plugin tests as passed.
+func TestWindowsPackageBuildFailsWhenPluginTestsDoNotRun(t *testing.T) {
+	requirePackageBuildTools(t)
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go is not on PATH")
+	}
+	wrapper := filepath.Join(t.TempDir(), "go-without-tests")
+	script := "#!/usr/bin/env bash\n" +
+		"if [ \"${1:-}\" = test ] && [[ \" $* \" != *\" -list \"* ]]; then exec \"$AHA2_REAL_GO\" \"$@\" -run='^$'; fi\n" +
+		"exec \"$AHA2_REAL_GO\" \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := buildPluginTestPackage(t, "GO_BIN="+wrapper, "AHA2_REAL_GO="+realGo)
+	if err == nil {
+		t.Fatalf("package build passed although no plugin test ran:\n%s", out)
+	}
+	for _, want := range []string{"[no tests to run]", "did not run", "Feishu plugin tests failed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "==> Feishu plugin tests passed") {
+		t.Errorf("package build reported the plugin tests as passed:\n%s", out)
 	}
 }
 
