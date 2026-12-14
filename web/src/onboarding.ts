@@ -180,8 +180,8 @@ const copy: Record<string, Record<string, string>> = {
     "barTaskFlow": "任务引导中：按高亮创建你的第一个任务。",
     "barTaskAway": "首个任务还没创建。",
     "barGoTaskPage": "回到任务页",
-    "barTourFlow": "首个任务导览中，随时可以跳过，任务照常运行。",
-    "barTourDone": "导览结束，任务会继续运行。点「返回首装引导」进入最后一步。",
+    "barTourFlow": "首个任务导览中，随时可以跳过。",
+    "barTourDone": "导览结束。点击「返回首装引导」进入最后一步。",
     "spotHide": "暂时收起",
     "spotNext": "下一步",
     "spotProgress": "第 {n} / {total} 步",
@@ -426,8 +426,8 @@ const copy: Record<string, Record<string, string>> = {
     "barTaskFlow": "Task setup in progress: follow the highlights to create your first task.",
     "barTaskAway": "The first task hasn't been created yet.",
     "barGoTaskPage": "Back to Tasks",
-    "barTourFlow": "Touring your first task. Skip any time; the task keeps running.",
-    "barTourDone": "Tour finished; the task keeps running. Choose Return to setup for the last step.",
+    "barTourFlow": "Touring your first task. Skip any time.",
+    "barTourDone": "Tour finished. Choose Return to setup for the last step.",
     "spotHide": "Hide for now",
     "spotNext": "Next",
     "spotProgress": "Step {n} of {total}",
@@ -2291,11 +2291,15 @@ export class OnboardingChecklist {
       {id: "tour-chat", title: "spTourChatTitle", missing, targets: () => all(".task-screen .conversation-stream"), actions: [skip]},
       {id: "tour-composer", title: "spTourComposerTitle", missing, targets: () => all(".task-screen #message-form"), actions: [skip]},
       {id: "tour-status", title: "spTourStatusTitle", missing, targets: () => all(".task-screen .task-title-block"), actions: [skip]},
+      // The last two areas are the buttons in the Task's title bar, never
+      // the side panel they open: that panel stays in the page while closed,
+      // moved off to the right inside the Task grid, and lighting it would
+      // scroll the grid sideways over the conversation (task-1119). An open
+      // panel is the owner's own choice and stays as it is.
       {id: "tour-panel", title: "spTourPanelTitle", missing, actions: [skip],
-        targets: () => all(".task-screen .task-tool-panel:not([hidden])").length ? all(".task-screen .task-tool-panel:not([hidden])")
-          : all('.task-screen [data-task-tool="memory"]', '.task-screen [data-task-tool="context"]', ".task-screen .task-tool-actions .workspace-viewer-entry")},
+        targets: () => all(".task-screen .task-tool-actions .workspace-viewer-entry", '.task-screen .task-tool-actions [data-task-tool="context"]', '.task-screen .task-tool-actions [data-task-tool="memory"]')},
       {id: "tour-extend", title: "spTourExtendTitle", missing, actions: [skip],
-        targets: () => all('.task-screen [data-task-tool="channel"]', '.task-screen [data-task-tool="hardware"]', '.task-screen [data-task-tool="mail"]', '.task-screen [data-task-tool="browser"]')},
+        targets: () => all(...["channel", "hardware", "mail", "browser"].map(tool => `.task-screen .task-tool-actions [data-task-tool="${tool}"]`))},
     ]);
     if (!step) {
       // Past the last area: Next there finishes the tour.
