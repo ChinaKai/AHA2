@@ -22,6 +22,11 @@ await mkdir(output, {recursive: true});
 const csp = (await readFile(resolve(root, "internal/httpapi/server.go"), "utf8")).match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 
 const now = new Date().toISOString();
+// The status cards the server rebuilt for one mixed Turn (A acknowledged and
+// answered, B's two topics, the private chat), written by the Go test
+// TestStatusCardsKeepEachMessagesSource.
+const statusCards = JSON.parse(await readFile(resolve(root, "web/tests/fixtures/multi_source_status_cards.json"), "utf8"))
+  .map((card, index) => ({...card, task_id: "t-a", sequence: 10 + index}));
 const bootstrap = `
 const LANG = new URL(location.href).searchParams.get("lang") || "zh-CN";
 const NOW = ${JSON.stringify(now)};
@@ -64,17 +69,21 @@ const channelState = (taskID, selected) => {
   return {
     destinations: order.map(key => ({...conversations[key], target_task_id: owner[key] || "", target_task_code: owner[key] === "t-b" ? "task-902" : owner[key] === "t-a" ? "task-901" : ""})),
     route: routes.length === 1 ? routes[0] : null, routes, selected_conversation_id: id,
-    shared_context_notice: "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务",
+    shared_context_notice: "同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务",
     contacts: contacts[id] || [], members: members[id] || [], topics: topics[id] || [],
   };
 };
 const conversationItems = [
   {id: "in-a1", task_id: "t-a", agent_id: "main", kind: "user_message", category: "chat", summary: "A1 的提问", created_at: NOW, sequence: 1,
-    payload: {channel_context: {instance_name: "飞书 A", chat_display_name: "研发群", thread_id: "omt_0000aaaa1111", actor: {display_name: "Alice A1"}}}},
+    payload: {channel_context: {instance_name: "飞书 A", conversation_id: "a1", endpoint: "group_digital_human", chat_display_name: "研发群", thread_id: "omt_0000aaaa1111", actor: {display_name: "Alice A1"}}}},
   {id: "in-a2", task_id: "t-a", agent_id: "main", kind: "user_message", category: "chat", summary: "A2 的提问", created_at: NOW, sequence: 2,
-    payload: {channel_context: {instance_name: "飞书 A", chat_display_name: "研发群", actor: {display_name: "Dora A2"}}}},
+    payload: {channel_context: {instance_name: "飞书 A", conversation_id: "a2", endpoint: "group_digital_human", chat_display_name: "研发群", actor: {display_name: "Dora A2"}}}},
   {id: "out-b1", task_id: "t-a", agent_id: "aha", from_agent_id: "aha", kind: "agent_channel_reply", category: "update", route_kind: "channel_route", summary: "回复 B1", created_at: NOW, sequence: 3,
     payload: {message: "B1 的回复", delivery_state: "provider_accepted", channel: {instance_name: "飞书 B", display_name: "产品群", endpoint_kind: "group_digital_human", thread_id: "omt_0000bbbb2222"}, recipient: {display_name: "Bob B1"}}},
+  // The Owner private chat in the same Turn: no name, so it is named as such.
+  {id: "in-dm", task_id: "t-a", agent_id: "main", kind: "user_message", category: "chat", summary: "私聊的提问", created_at: NOW, sequence: 4,
+    payload: {channel_context: {instance_name: "飞书 A", conversation_id: "dm", endpoint: "assistant_dm", chat_display_name: "", actor: {display_name: "Owner"}}}},
+  ...${JSON.stringify(statusCards)},
 ];
 const detailFor = id => ({task: id === "t-b" ? taskB : taskA, turns: [],
   agents: [{task_id: id, agent_id: "main", role: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}],
@@ -122,7 +131,7 @@ window.fetch = async (input, init = {}) => {
     contacts[body.conversation_id] = body.contacts.map(contact => ({...contact, display_name: contact.identity_link_id, is_bot: false}));
     return json({contacts: contacts[body.conversation_id]});
   }
-  if (path === "/api/v1/tasks/t-a/agents/main/conversation") return json({conversation: {items: conversationItems, has_more: false, next_before: 0, latest_sequence: 3}});
+  if (path === "/api/v1/tasks/t-a/agents/main/conversation") return json({conversation: {items: conversationItems, has_more: false, next_before: 0, latest_sequence: 14}});
   if (path.startsWith("/api/v1/tasks/") && path.endsWith("/agents/main/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   return json({});
 };
@@ -162,6 +171,7 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${server.address().port}`;
 
 const requests = page => page.evaluate(() => window.__requests.splice(0));
+const statusLines = page => page.locator(".aha-channel-status-card").evaluateAll(nodes => nodes.map(node => `${node.dataset.channelStatus} ${node.querySelector(":scope > p").innerText}`));
 const formGroup = page => page.locator("#task-channel-contacts-form").getAttribute("data-conversation-id");
 const routeItems = page => page.locator(".task-channel-route-pick strong").allInnerTexts();
 const selected = page => page.locator('.task-channel-route-pick[aria-pressed="true"]').getAttribute("data-task-channel-select");
@@ -191,12 +201,25 @@ try {
     await openTask(page, "t-a");
     const label = viewport.width;
 
-    // Source and target labels name the instance, group and topic, so the two
-    // groups called 研发群 stay apart.
+    // Source and target labels name the instance, the private chat or the
+    // group with its tag, and the topic, so the two groups called 研发群 and
+    // the private chat stay apart in one Turn.
     await page.waitForSelector('[data-message-id="in-a1"]', {timeout: 8000});
-    assert.equal(await page.locator('[data-message-id="in-a1"] header strong').innerText(), "Alice A1 · 飞书 A · 研发群 · 话题 aaaa1111");
-    assert.equal(await page.locator('[data-message-id="in-a2"] header strong').innerText(), "Dora A2 · 飞书 A · 研发群");
+    assert.equal(await page.locator('[data-message-id="in-a1"] header strong').innerText(), "Alice A1 · 飞书 A · 研发群 · #a1 · 话题 aaaa1111");
+    assert.equal(await page.locator('[data-message-id="in-a2"] header strong').innerText(), "Dora A2 · 飞书 A · 研发群 · #a2");
+    assert.equal(await page.locator('[data-message-id="in-dm"] header strong').innerText(), "Owner · 飞书 A · Owner 私聊");
     assert.match(await page.locator('[data-message-id="out-b1"]').innerText(), /飞书 B · 产品群 · 话题 bbbb2222 · 回复 Bob B1/);
+    assert.deepEqual(await statusLines(page), [
+      "replied 团队飞书 · 研发群 · #urce-a · 话题 omt_a1 · 李四",
+      "replied 团队飞书 · 研发群 · #urce-b · 话题 omt_b1 · 李四",
+      "not_replied 团队飞书 · 研发群 · #urce-b · 话题 omt_b2 · 李四",
+      "replied 团队飞书 · Owner 私聊 · Owner",
+      "replied 团队飞书 · 研发群 · #urce-a · 话题 omt_a1 · 李四",
+    ], `${label}: status card sources`);
+    assert.match(await page.locator('[data-channel-status="not_replied"] header span').innerText(), /无需回复/);
+    const cardOverflow = await page.locator(".aha-channel-status-card").evaluateAll(nodes => Math.max(...nodes.map(node => node.scrollWidth - node.clientWidth)));
+    assert.ok(cardOverflow <= 1, `${label}: a status card overflows by ${cardOverflow}px`);
+    await page.locator('[data-channel-status="not_replied"]').screenshot({path: resolve(output, `task-channel-status-cards-${label}.png`)});
 
     // Toolbar: several groups are summarised, not one picked.
     await page.waitForFunction(() => document.querySelector('[data-task-tool="channel"]')?.getAttribute("aria-label") === "已绑定 2 个渠道");
@@ -209,7 +232,7 @@ try {
     assert.match(await page.locator(".task-channel-route-item").first().innerText(), /飞书 A · 群聊 · 已连接 · 话题 1 · 联调人 1/);
     assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["a2", "dm"]);
     assert.match(await page.locator('#task-channel-route-form option[value="a2"]').innerText(), /飞书 A · 群聊 · 研发群 · #a2 · 将从 task-902 接管/);
-    assert.match(await page.locator(".task-channel-shared-note").innerText(), /这些群会共享同一个任务的工作上下文/);
+    assert.match(await page.locator(".task-channel-shared-note").innerText(), /同一任务的私聊和各群共享工作上下文/);
     const overflow = await page.locator(".task-channel-tool").evaluate(node => node.scrollWidth - node.clientWidth);
     assert.ok(overflow <= 1, `${label}: panel overflows by ${overflow}px`);
     await page.screenshot({path: resolve(output, `task-channel-multi-group-${label}.png`)});
@@ -438,8 +461,8 @@ try {
     await page.evaluate(() => window.__release("POST"));
     await page.waitForFunction(() => document.querySelectorAll(".task-channel-route-item").length === 3);
     assert.equal(dialogs.length, 1, `${label}: ${JSON.stringify(dialogs)}`);
-    assert.match(dialogs[0], /该群当前绑定 task-902。继续会把这个群转到当前 Task，只转移这个群/);
-    assert.match(dialogs[0], /这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务/);
+    assert.match(dialogs[0], /该群当前绑定 task-902。继续会把它转到当前 Task，只转移这一个会话，不影响两个 Task 的其他绑定/);
+    assert.match(dialogs[0], /同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务/);
     const post = (await requests(page)).find(item => item.method === "POST");
     assert.deepEqual(post.body, {conversation_id: "a2", takeover_from_task_id: "t-b", replace_existing: false, replace_route_ids: [], shared_context_acknowledged: true});
     await page.waitForTimeout(300);
@@ -506,11 +529,21 @@ try {
   const page = await browser.newPage({viewport: {width: 1280, height: 900}});
   await page.goto(`${url}?lang=en-US`, {waitUntil: "networkidle"});
   await openTask(page, "t-a");
+  await page.waitForSelector('[data-message-id="in-dm"]', {timeout: 8000});
+  assert.equal(await page.locator('[data-message-id="in-dm"] header strong').innerText(), "Owner · 飞书 A · Owner direct chat");
+  assert.deepEqual(await statusLines(page), [
+    "replied 团队飞书 · 研发群 · #urce-a · Topic omt_a1 · 李四",
+    "replied 团队飞书 · 研发群 · #urce-b · Topic omt_b1 · 李四",
+    "not_replied 团队飞书 · 研发群 · #urce-b · Topic omt_b2 · 李四",
+    "replied 团队飞书 · Owner direct chat · Owner",
+    "replied 团队飞书 · 研发群 · #urce-a · Topic omt_a1 · 李四",
+  ]);
+  assert.match(await page.locator('[data-channel-status="not_replied"] header span').innerText(), /No reply needed/);
   await page.waitForFunction(() => document.querySelector('[data-task-tool="channel"]')?.getAttribute("aria-label")?.includes("2"));
   await page.locator('[data-task-tool="channel"]').click();
   await page.waitForSelector("#task-channel-contacts-form", {timeout: 8000});
   await page.waitForFunction(() => document.querySelector(".task-channel-bound h3")?.textContent.includes("Bound channels"));
-  assert.match(await page.locator(".task-channel-shared-note").innerText(), /These groups share one Task's working context/);
+  assert.match(await page.locator(".task-channel-shared-note").innerText(), /A Task's private chat and groups share its working context/);
   assert.match(await page.locator(".task-channel-route-item").first().innerText(), /飞书 A · Group chat · Connected · Topic 1 · Contacts 1/);
   assert.match(await page.locator('label:has(select[name="conversation_id"])').innerText(), /Add channel/);
   // Draft notices in English.

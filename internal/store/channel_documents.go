@@ -20,6 +20,13 @@ type ChannelDocumentBinding struct {
 	// Turn that has no channel input to pick one. Only an Owner Web Turn may
 	// then read, and it must choose the instance explicitly.
 	Ambiguous bool
+	// Selected marks a binding chosen through one inbound receipt of a Turn
+	// that may also hold other conversations' or topics' messages. The Turn
+	// scope then counts only that message's topic and the approvals tied to
+	// it, as if it were alone.
+	Selected bool
+	// ReceiptID is the message a Selected binding was chosen through.
+	ReceiptID string
 }
 
 // ChannelDocumentRoute checks the three persisted instance IDs before using a
@@ -30,6 +37,17 @@ type ChannelDocumentBinding struct {
 // route of that input's conversation; any other Turn uses the single route,
 // or the common instance of all routes, and is ambiguous otherwise.
 func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn domain.Turn) (ChannelDocumentBinding, error) {
+	return s.ChannelDocumentRouteForReceipt(ctx, taskID, turn, "")
+}
+
+// ChannelDocumentRouteForReceipt is ChannelDocumentRoute for one named
+// message. A Turn can hold messages from the Owner private chat and several
+// groups; a document call then names the message it is for, and the binding
+// of that message's conversation applies. The receipt must have been
+// delivered to this Turn. Without one, a Turn with several conversations, or
+// several topics of one group, is refused with the list of its receipts
+// rather than guessing one.
+func (s *Store) ChannelDocumentRouteForReceipt(ctx context.Context, taskID string, turn domain.Turn, receiptID string) (ChannelDocumentBinding, error) {
 	routes, err := activeChannelRoutesForTask(ctx, s.db, taskID)
 	if err != nil || len(routes) == 0 {
 		return ChannelDocumentBinding{}, err
@@ -37,6 +55,30 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn do
 	conversations, err := s.channelDocumentTurnConversations(ctx, turn)
 	if err != nil {
 		return ChannelDocumentBinding{}, err
+	}
+	explicit := receiptID != ""
+	// Several topics of one group are several sources too, so any Turn with
+	// channel input checks its receipts, not only one with several groups.
+	if explicit || (len(conversations) > 0 && turn.ID != "") {
+		receipts, err := s.TurnChannelReceipts(ctx, taskID, turn.ID)
+		if err != nil {
+			return ChannelDocumentBinding{}, err
+		}
+		if !explicit {
+			if sourcesErr := channelDocumentSourcesError(receipts); sourcesErr != nil {
+				return ChannelDocumentBinding{}, sourcesErr
+			}
+		} else {
+			found := false
+			for _, receipt := range receipts {
+				if receipt.ReceiptID == receiptID {
+					conversations, found = []string{receipt.ConversationID}, true
+				}
+			}
+			if !found {
+				return ChannelDocumentBinding{}, errors.New("document receipt was not delivered to this Turn")
+			}
+		}
 	}
 	var selected *channelRouteWithTarget
 	switch {
@@ -70,7 +112,36 @@ func (s *Store) ChannelDocumentRoute(ctx context.Context, taskID string, turn do
 	if err := s.validateChannelDocumentRoute(ctx, selected.route); err != nil {
 		return ChannelDocumentBinding{}, err
 	}
-	return ChannelDocumentBinding{InstanceID: selected.route.InstanceID, ConversationID: selected.route.ConversationID, RouteID: selected.route.ID}, nil
+	binding := ChannelDocumentBinding{InstanceID: selected.route.InstanceID, ConversationID: selected.route.ConversationID, RouteID: selected.route.ID, Selected: explicit}
+	if explicit {
+		binding.ReceiptID = receiptID
+	}
+	return binding, nil
+}
+
+// channelDocumentSourcesError is TurnChannelSourcesError for documents. Every
+// topic of a group is its own source. An approval card's continuation carries
+// no topic of its own; it counts as the topic of the request it approves when
+// that request is in the Turn, so a request and its approval stay one source.
+func channelDocumentSourcesError(receipts []TurnChannelReceipt) error {
+	sourceOf := make(map[string]string, len(receipts))
+	for _, receipt := range receipts {
+		sourceOf[receipt.ReceiptID] = receipt.Source()
+	}
+	sources := map[string]bool{}
+	for _, receipt := range receipts {
+		source := receipt.Source()
+		if permission, _ := receipt.Context["permission_request"].(map[string]any); permission != nil {
+			if applicant, ok := sourceOf[stringValue(permission["applicant_receipt_id"])]; ok {
+				source = applicant
+			}
+		}
+		sources[source] = true
+	}
+	if len(sources) < 2 {
+		return nil
+	}
+	return channelReceiptRequired(receipts, "本轮收到了多个会话或话题的渠道消息，请用 inbound_receipt_id 指定这次处理的是哪一条")
 }
 
 func (s *Store) validateChannelDocumentRoute(ctx context.Context, route domain.ChannelTaskRoute) error {
@@ -139,6 +210,7 @@ func (s *Store) ChannelDocumentWriteTurnScope(ctx context.Context, turn domain.T
 type channelDocumentProvenance struct {
 	InstanceID     string `json:"instance_id"`
 	ConversationID string `json:"conversation_id"`
+	ThreadID       string `json:"thread_id"`
 	ReceiptID      string `json:"inbound_receipt_id"`
 	Actor          struct {
 		ID      string `json:"identity_link_id"`
@@ -159,6 +231,73 @@ type channelDocumentProvenance struct {
 	} `json:"permission_request"`
 }
 
+type channelDocumentTurnItem struct {
+	source, sourceAgent, raw string
+}
+
+// channelDocumentRelatedReceipts narrows a Selected binding to the message it
+// was chosen through: the messages of that message's topic, approvals given
+// for one of them, and, when the named message is itself an approval, the
+// topic of the request it approves. Nil keeps every message of the binding's
+// conversation.
+func channelDocumentRelatedReceipts(items []channelDocumentTurnItem, binding ChannelDocumentBinding) func(map[string]json.RawMessage, channelDocumentProvenance) bool {
+	if !binding.Selected || binding.ReceiptID == "" {
+		return nil
+	}
+	type parsed struct {
+		receiptID  string
+		provenance channelDocumentProvenance
+	}
+	var channelItems []parsed
+	for _, item := range items {
+		var payload map[string]json.RawMessage
+		if json.Unmarshal([]byte(item.raw), &payload) != nil || payload == nil {
+			continue
+		}
+		channel, present := payload["channel_context"]
+		var entry parsed
+		if !present || json.Unmarshal(channel, &entry.provenance) != nil ||
+			entry.provenance.ConversationID != binding.ConversationID {
+			continue
+		}
+		_ = json.Unmarshal(payload["channel_receipt_id"], &entry.receiptID)
+		channelItems = append(channelItems, entry)
+	}
+	topicOf := func(receiptID string) (string, bool) {
+		for _, entry := range channelItems {
+			if entry.provenance.Permission == nil && entry.receiptID == receiptID {
+				return entry.provenance.ThreadID, true
+			}
+		}
+		return "", false
+	}
+	topic, found := topicOf(binding.ReceiptID)
+	if !found {
+		for _, entry := range channelItems {
+			if entry.provenance.Permission != nil && entry.receiptID == binding.ReceiptID {
+				topic, found = topicOf(entry.provenance.Permission.ApplicantReceiptID)
+				break
+			}
+		}
+	}
+	topicReceipts := map[string]bool{}
+	if found {
+		for _, entry := range channelItems {
+			if entry.provenance.Permission == nil && entry.provenance.ThreadID == topic {
+				topicReceipts[entry.receiptID] = true
+			}
+		}
+	}
+	return func(payload map[string]json.RawMessage, provenance channelDocumentProvenance) bool {
+		var receiptID string
+		_ = json.Unmarshal(payload["channel_receipt_id"], &receiptID)
+		if provenance.Permission != nil {
+			return receiptID == binding.ReceiptID || topicReceipts[provenance.Permission.ApplicantReceiptID]
+		}
+		return topicReceipts[receiptID]
+	}
+}
+
 type documentApplicant struct {
 	receipt, identity string
 }
@@ -174,21 +313,45 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 		return ChannelDocumentWriteScope{}, err
 	}
 	defer rows.Close()
+	var items []channelDocumentTurnItem
+	for rows.Next() {
+		var item channelDocumentTurnItem
+		if err := rows.Scan(&item.source, &item.sourceAgent, &item.raw); err != nil {
+			return ChannelDocumentWriteScope{}, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return ChannelDocumentWriteScope{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return ChannelDocumentWriteScope{}, err
+	}
+	related := channelDocumentRelatedReceipts(items, binding)
 	var ownerInput, otherInput bool
 	var approvals []channelDocumentProvenance
 	var applicants []documentApplicant
-	for rows.Next() {
-		var source, sourceAgent, raw string
-		if err := rows.Scan(&source, &sourceAgent, &raw); err != nil {
-			return ChannelDocumentWriteScope{}, err
-		}
+	for _, item := range items {
+		source, sourceAgent, raw := item.source, item.sourceAgent, item.raw
 		var payload map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload == nil {
 			return ChannelDocumentWriteScope{}, errors.New("invalid document Turn provenance")
 		}
 		if channel, present := payload["channel_context"]; present {
-			otherInput = true
 			var provenance channelDocumentProvenance
+			if err := json.Unmarshal(channel, &provenance); err == nil && binding.Selected && binding.ConversationID != "" &&
+				provenance.ConversationID != binding.ConversationID {
+				// Another conversation's message in the same Turn: it neither
+				// grants nor limits the access asked for through this receipt.
+				continue
+			}
+			if related != nil && !related(payload, provenance) {
+				// Another topic of the same group, or an approval for one: it
+				// neither grants nor limits access asked for through this
+				// receipt.
+				continue
+			}
+			otherInput = true
 			if err := json.Unmarshal(channel, &provenance); err != nil ||
 				binding.InstanceID == "" || provenance.InstanceID != binding.InstanceID ||
 				provenance.ConversationID != binding.ConversationID || provenance.Route.Mode != "task_route" ||
@@ -230,12 +393,6 @@ func (s *Store) channelDocumentTurnScope(ctx context.Context, turn domain.Turn, 
 		} else {
 			otherInput = true
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return ChannelDocumentWriteScope{}, err
-	}
-	if err := rows.Close(); err != nil {
-		return ChannelDocumentWriteScope{}, err
 	}
 	approved := make(map[documentApplicant]bool, len(approvals))
 	var permissionRequestIDs []string

@@ -2220,7 +2220,7 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_task_channel_route", Description: "Read a Task's channel routes.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_bind_task_channel", Description: "Add a channel conversation to a Task; other groups stay bound.", Parameters: map[string]any{
+		{Name: "aha_bind_task_channel", Description: "Add a channel conversation to a Task; others stay bound.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":                     map[string]any{"type": "string"},
 				"instance_id":                 map[string]any{"type": "string"},

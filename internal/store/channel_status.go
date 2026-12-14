@@ -35,6 +35,34 @@ var channelContextForReceiptQuery = `
 	  AND json_extract(payload_json,'$.channel_receipt_id')=?3
 	ORDER BY sequence DESC LIMIT 1`
 
+// channelStatusSource is where a status card's message came from, taken from
+// the inbound message itself so every card (replied, not replied, failed)
+// names the same instance, conversation, endpoint and topic. A Task can hold
+// the Owner private chat and several groups that share a name, so a card
+// keeps the conversation ID for its tag and never fills a conversation name
+// with the sender's name: a private chat has no name of its own. The reply's
+// channel only fills what an older inbound record did not carry.
+func channelStatusSource(channelContext, replyChannel map[string]any) map[string]any {
+	source := map[string]any{
+		"conversation_id": stringValue(channelContext["conversation_id"]),
+		"instance_id":     stringValue(channelContext["instance_id"]),
+		"instance_name":   stringValue(channelContext["instance_name"]),
+		"endpoint_kind":   stringValue(channelContext["endpoint"]),
+		"display_name":    stringValue(channelContext["chat_display_name"]),
+		"thread_id":       stringValue(channelContext["thread_id"]),
+	}
+	for key, value := range source {
+		if value == "" {
+			if fallback := stringValue(replyChannel[key]); fallback != "" {
+				source[key] = fallback
+			} else {
+				delete(source, key)
+			}
+		}
+	}
+	return source
+}
+
 // ReconcileChannelMessageStatuses creates or updates one Web-visible status card
 // for every channel receipt delivered to the current main Turn.
 func (s *Store) ReconcileChannelMessageStatuses(
@@ -128,10 +156,6 @@ func (s *Store) ReconcileChannelMessageStatuses(
 			}
 		}
 		actor, _ := channelContext["actor"].(map[string]any)
-		channelName := strings.TrimSpace(fmt.Sprint(channelContext["chat_display_name"]))
-		if channelName == "" || channelName == "<nil>" {
-			channelName = strings.TrimSpace(fmt.Sprint(actor["display_name"]))
-		}
 		inboundMessage := compactChannelReply(inbound.content)
 		replyMessage := strings.TrimSpace(stringValue(replyPayload["message"]))
 		message := inboundMessage
@@ -143,15 +167,7 @@ func (s *Store) ReconcileChannelMessageStatuses(
 			itemID = replyItemID
 		}
 		replyChannel, _ := replyPayload["channel"].(map[string]any)
-		channelPayload := map[string]any{
-			"display_name":  channelName,
-			"endpoint_kind": stringValue(channelContext["endpoint"]),
-		}
-		for _, key := range []string{"conversation_id", "instance_name", "endpoint_kind"} {
-			if value := stringValue(replyChannel[key]); value != "" {
-				channelPayload[key] = value
-			}
-		}
+		channelPayload := channelStatusSource(channelContext, replyChannel)
 		recipientPayload := map[string]any{
 			"identity_link_id": stringValue(actor["identity_link_id"]),
 			"display_name":     stringValue(actor["display_name"]),

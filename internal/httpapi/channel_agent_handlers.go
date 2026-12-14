@@ -28,7 +28,9 @@ func (s *Server) agentChannelCatalog(writer http.ResponseWriter, request *http.R
 		return
 	}
 	claims, _ := agentClaimsFromContext(request.Context())
-	value, err := s.channels.AgentCatalog(request.Context(), claims)
+	// inbound_receipt_id names the private-chat message the catalog is for;
+	// it is required when the Turn holds messages from several sources.
+	value, err := s.channels.AgentCatalog(request.Context(), claims, request.URL.Query().Get("inbound_receipt_id"))
 	if err != nil {
 		writeAgentChannelError(writer, err)
 		return
@@ -63,13 +65,16 @@ func (s *Server) createAgentChannelHandoff(writer http.ResponseWriter, request *
 	var payload struct {
 		Summary string `json:"summary"`
 		Details string `json:"details"`
+		// InboundReceiptID names the group message the handoff is for; it is
+		// required when the Turn received messages from several sources.
+		InboundReceiptID string `json:"inbound_receipt_id"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
 	claims, _ := agentClaimsFromContext(request.Context())
-	handoff, err := s.channels.CreateAgentHandoff(request.Context(), claims, payload.Summary, payload.Details)
+	handoff, err := s.channels.CreateAgentHandoff(request.Context(), claims, payload.Summary, payload.Details, payload.InboundReceiptID)
 	if err != nil {
 		writeAgentChannelError(writer, err)
 		return

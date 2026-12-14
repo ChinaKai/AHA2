@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -311,6 +313,97 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	mentionTarget, err := database.ChannelDeliveryTarget(ctx, conversation.ID, mentionDelivery.SourceEventSequence)
 	if err != nil || mentionTarget["mention_user_ids"] != `["provider-user-owner","provider-user-reply"]` {
 		t.Fatalf("mention reply target=%#v err=%v", mentionTarget, err)
+	}
+
+	// Rows up to v0.5.672 do not say which endpoint wrote them: the HTTP
+	// API and the channel MCP went through the same store write. oldReply
+	// leaves such a row (this version's write minus the reply_origin it adds).
+	// An old MCP answer is told from an old HTTP reply only by its request ID
+	// being the old MCP hash of its own Turn, receipt and text.
+	legacyDeliveryIDs := []string{}
+	oldMCPID := func(raw string) string {
+		sum := sha256.Sum256([]byte(turn.ID + "\x00" + ownerReceiptID + "\x00" + raw))
+		return "mcp-" + hex.EncodeToString(sum[:12])
+	}
+	oldReply := func(requestID, text string, mentions []string) domain.ChannelDelivery {
+		t.Helper()
+		item, _, created, err := database.EnqueueAgentChannelReplyWithMentions(
+			ctx, task.ID, turn.ID, requestID, ownerReceiptID, text, mentions, nil, now.Add(3*time.Second),
+		)
+		if err != nil || !created {
+			t.Fatalf("old-version reply %s created=%v err=%v", requestID, created, err)
+		}
+		if _, err := database.db.ExecContext(ctx, `UPDATE channel_source_events SET semantic_payload_json=json_remove(semantic_payload_json,'$.reply_origin') WHERE source_key=?`,
+			"agent-channel-reply:"+task.ID+":"+ownerReceiptID+":"+requestID); err != nil {
+			t.Fatal(err)
+		}
+		legacyDeliveryIDs = append(legacyDeliveryIDs, item.ID)
+		return item
+	}
+	legacy := oldReply(oldMCPID("同一句话"), "同一句话", []string{actor.ID})
+	// The model's raw message had a newline after it; only the trimmed text
+	// was stored.
+	legacyNewline := oldReply(oldMCPID("带换行的答复\n"), "带换行的答复", nil)
+	// Whitespace no list would guess: the same answer given again carries it.
+	legacyWide := oldReply(oldMCPID("  宽空白答复\t\u3000\r\n"), "宽空白答复", nil)
+	oldReply("mcp-old-http-client", "旧 HTTP 同句", nil)
+	lookalike := sha256.Sum256([]byte("an HTTP caller's own token"))
+	oldReply("mcp-"+hex.EncodeToString(lookalike[:12]), "旧 HTTP 形似", nil)
+	// The one case the old rows cannot tell apart: an old HTTP caller that
+	// used the old MCP algorithm itself. It is taken for that MCP answer.
+	ambiguous := oldReply(oldMCPID("旧 HTTP 恰用旧算法"), "旧 HTTP 恰用旧算法", nil)
+	// After the upgrade an HTTP reply says where it came from, whatever its
+	// request_id.
+	upgraded, _, upgradedCreated, err := database.EnqueueAgentChannelReplyWithMentions(
+		ctx, task.ID, turn.ID, oldMCPID("升级后 HTTP 用旧算法"), ownerReceiptID, "升级后 HTTP 用旧算法", nil, nil, now.Add(3*time.Second),
+	)
+	if err != nil || !upgradedCreated {
+		t.Fatalf("HTTP reply after the upgrade created=%v err=%v", upgradedCreated, err)
+	}
+	legacyDeliveryIDs = append(legacyDeliveryIDs, upgraded.ID)
+	for _, check := range []struct {
+		name      string
+		origin    ChannelReplyOrigin
+		requestID string
+		text      string
+		mentions  []string
+		same      string // the delivery it must return, or "" for a new one
+	}{
+		// The sender is always @'d first, so naming the sender again changes nothing.
+		{"MCP, same text, same @s", ChannelReplyFromMCP, "mcp-000000000000000000000001", "同一句话", []string{actor.ID, ownerIdentity.ID, actor.ID}, legacy.ID},
+		{"MCP, same text, no extra @", ChannelReplyFromMCP, "mcp-000000000000000000000002", "同一句话", nil, ""},
+		{"HTTP, same text, same @s", ChannelReplyFromHTTP, "http-own-token", "同一句话", []string{actor.ID}, ""},
+		{"HTTP with an mcp- request_id, same text, same @s", ChannelReplyFromHTTP, "mcp-000000000000000000000001", "同一句话", []string{actor.ID}, ""},
+		{"MCP, the old answer that had a newline after it", ChannelReplyFromMCP, "mcp-000000000000000000000003", "带换行的答复", nil, legacyNewline.ID},
+		{"MCP, an old answer given again with its own whitespace", ChannelReplyFromMCP, "mcp-000000000000000000000008", "  宽空白答复\t\u3000\r\n", nil, legacyWide.ID},
+		{"MCP, that answer's text with other whitespace", ChannelReplyFromMCP, "mcp-000000000000000000000009", "宽空白答复 ", nil, ""},
+		{"MCP, the text of an old HTTP reply with an mcp- request_id", ChannelReplyFromMCP, "mcp-000000000000000000000004", "旧 HTTP 同句", nil, ""},
+		{"MCP, the text of an old HTTP reply shaped like the old MCP ID", ChannelReplyFromMCP, "mcp-000000000000000000000005", "旧 HTTP 形似", nil, ""},
+		{"MCP, the text of an old HTTP reply that used the old MCP algorithm", ChannelReplyFromMCP, "mcp-000000000000000000000006", "旧 HTTP 恰用旧算法", nil, ambiguous.ID},
+		{"MCP, the text of an HTTP reply after the upgrade that used the old algorithm", ChannelReplyFromMCP, "mcp-000000000000000000000007", "升级后 HTTP 用旧算法", nil, ""},
+	} {
+		got, _, created, err := database.EnqueueAgentChannelReplyFrom(
+			ctx, check.origin, task.ID, turn.ID, check.requestID, ownerReceiptID, check.text, check.mentions, nil, now.Add(4*time.Second),
+		)
+		if err != nil || created != (check.same == "") || (!created && got.ID != check.same) {
+			t.Fatalf("%s: delivery=%s created=%v err=%v, want delivery %q", check.name, got.ID, created, err, check.same)
+		}
+		if created {
+			legacyDeliveryIDs = append(legacyDeliveryIDs, got.ID)
+		}
+		t.Logf("evidence %s -> created=%v", check.name, created)
+	}
+	// A row written from now on says where it came from, an MCP reply's key
+	// is in its own space, and the plugin's parts do not carry the origin.
+	var mcpRows, httpRows, leaked int
+	if err := database.db.QueryRowContext(ctx, `
+		SELECT
+		  COALESCE(SUM(instr(source_key,':mcp/')>0 AND json_extract(semantic_payload_json,'$.reply_origin')='mcp'),0),
+		  COALESCE(SUM(instr(source_key,':mcp/')=0 AND json_extract(semantic_payload_json,'$.reply_origin')='http'),0),
+		  (SELECT COUNT(*) FROM channel_delivery_outbox WHERE json_extract(semantic_payload_json,'$.reply_origin') IS NOT NULL)
+		FROM channel_source_events WHERE source_key LIKE ?`, "agent-channel-reply:"+task.ID+":"+ownerReceiptID+":%",
+	).Scan(&mcpRows, &httpRows, &leaked); err != nil || mcpRows != 5 || httpRows < 3 || leaked != 0 {
+		t.Fatalf("reply origins: MCP rows=%d HTTP rows=%d parts carrying it=%d err=%v", mcpRows, httpRows, leaked, err)
 	}
 
 	botReceiptID := domain.NewID("channel_inbox")
@@ -643,15 +736,18 @@ func TestAgentChannelReplyIsReceiptBoundAndIdempotent(t *testing.T) {
 	}, ""); err != nil {
 		t.Fatal(err)
 	}
-	deliveries, err := database.ChannelDeliveries(ctx, instance.ID, 20)
-	if err != nil || len(deliveries) != 7 ||
+	deliveries, err := database.ChannelDeliveries(ctx, instance.ID, 50)
+	if err != nil || len(deliveries) != 7+len(legacyDeliveryIDs) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == humanDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == delivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == mentionDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == ownerDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == botDelivery.ID }) ||
 		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == approvalDelivery.ID }) ||
-		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == webDelivery.ID }) {
+		!slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == webDelivery.ID }) ||
+		slices.ContainsFunc(legacyDeliveryIDs, func(id string) bool {
+			return !slices.ContainsFunc(deliveries, func(item domain.ChannelDelivery) bool { return item.ID == id })
+		}) {
 		t.Fatalf("ordinary final reply leaked into task route: %#v err=%v", deliveries, err)
 	}
 

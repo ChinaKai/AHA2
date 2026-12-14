@@ -60,6 +60,10 @@ type Service struct {
 	runtimeBaseURL     string
 	runCtx             context.Context
 	claudeNativeAuth   func(ctx context.Context, workspaceID string) (available bool, detail string)
+	// beforeFinishedPrivateChatRelease runs between reading a finished Task's
+	// private chat binding and releasing it. Tests use it to put terminal
+	// cleanup or an Owner rebinding in that gap; it is nil otherwise.
+	beforeFinishedPrivateChatRelease func()
 }
 
 var (
@@ -84,6 +88,9 @@ type ActionPreviewInput struct {
 	Operation string         `json:"operation"`
 	TargetID  string         `json:"target_id,omitempty"`
 	Intent    map[string]any `json:"intent,omitempty"`
+	// InboundReceiptID names the Owner private-chat message the action answers.
+	// It is required when the Turn holds messages from several sources.
+	InboundReceiptID string `json:"inbound_receipt_id,omitempty"`
 }
 
 type AgentOutreachInput struct {
@@ -416,15 +423,15 @@ type BindTaskChannelOptions struct {
 	// ("" when it was free). nil is the legacy request without a takeover
 	// precondition.
 	ExpectedOccupantTaskID *string
-	// ReplaceExclusive confirms releasing this Task's routes that cannot
-	// coexist with the new one (private chat versus groups).
+	// ReplaceExclusive confirms releasing this Task's previous Owner private
+	// chat when another private chat is bound.
 	ReplaceExclusive bool
 	// ReplaceRouteIDs are the routes the confirmation named; only those are
 	// released. nil (an older client) releases nothing that conflicts and
 	// asks for a confirmation with the current list instead.
 	ReplaceRouteIDs *[]string
-	// SharedContextAcknowledged confirms ChannelSharedContextNotice for a
-	// second or later group.
+	// SharedContextAcknowledged confirms ChannelSharedContextNotice when the
+	// Task already has another conversation.
 	SharedContextAcknowledged bool
 }
 
@@ -443,7 +450,7 @@ func confirmedReleases(options BindTaskChannelOptions) *[]string {
 }
 
 // BindTaskChannelRoute adds a conversation to the Task. A repeat is
-// idempotent, other groups stay bound, and a takeover moves only this
+// idempotent, the other conversations stay bound, and a takeover moves only this
 // conversation from its previous Task.
 func (s *Service) BindTaskChannelRoute(ctx context.Context, ownerID, taskID, conversationID string, options BindTaskChannelOptions) (BindTaskChannelResult, error) {
 	task, err := s.store.Task(ctx, taskID)
@@ -538,7 +545,7 @@ func (s *Service) handoffSelection(ctx context.Context, ownerID, sourceTaskID st
 		}
 		if want, ok := picked[conversationID]; ok && want != sourceRoute.ID {
 			return nil, &store.ChannelRouteError{
-				Code: store.ChannelRouteErrorRouteChanged, Message: "来源任务的渠道绑定已变化，没有转移任何群，请重新选择",
+				Code: store.ChannelRouteErrorRouteChanged, Message: "来源任务的渠道绑定已变化，没有转移任何渠道，请重新选择",
 				Targets: []store.ChannelRouteTarget{{
 					RouteID: sourceRoute.ID, ConversationID: sourceRoute.ConversationID, InstanceID: sourceRoute.InstanceID,
 					InstanceName: destination.InstanceName, EndpointKind: destination.EndpointKind, DisplayName: destination.DisplayName,
@@ -639,7 +646,7 @@ func (s *Service) HandoffTaskChannelRoute(ctx context.Context, ownerID, sourceTa
 // says what happened and does not ask to pick again: another create would
 // make another Task. Before the create, the selection check still asks to
 // choose again.
-const handoffChangedAfterCreate = "交接期间群绑定已变化，没有转移任何群"
+const handoffChangedAfterCreate = "交接期间渠道绑定已变化，没有转移任何渠道"
 
 // handoffPicksChanged is the refusal for a pinned handoff selection that no
 // longer resolves: nothing moved, and the groups named are the picked ones
@@ -2325,6 +2332,18 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 			s.logger.Warn("record channel member observation failed", "conversation_id", conversation.ID, "identity_link_id", identity.ID, "error", err)
 		}
 	}
+	if endpointKind == domain.ChannelEndpointAssistantDM {
+		released, err := s.releaseFinishedMixedPrivateChat(ctx, conversation.ID)
+		if err != nil {
+			return err
+		}
+		if released {
+			// Cleanup may have moved the private chat's own Task.
+			if conversation, err = s.store.ChannelConversation(ctx, conversation.ID); err != nil {
+				return err
+			}
+		}
+	}
 	targetTaskID, routeMode := conversation.HostTaskID, "assistant"
 	if groupRoute.ID != "" {
 		targetTaskID, routeMode = groupRoute.TargetTaskID, "task_route"
@@ -2677,14 +2696,54 @@ func menuSafeText(value string) string {
 	return strings.NewReplacer("\\", "\\\\", "*", "\\*", "`", "'", "[", "\\[", "]", "\\]", "<", "&lt;", ">", "&gt;").Replace(value)
 }
 
-func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claims, endpointRequired string) (app.AgentCallContext, map[string]any, domain.ChannelIdentityLink, error) {
+// channelAgentContext resolves the channel message a private-chat or group
+// tool acts for, from that message's own source, never from whatever else the
+// Turn received. An explicit receipt must be one delivered to this Turn.
+// Without one, a Turn whose channel messages come from several conversations
+// or topics is refused with the list of receipts: neither the starting
+// conversation nor the latest private-chat message stands in for the message a
+// call is about. When every channel message came from the private chat, the
+// private-chat tools act for it (the latest one); a Turn without one has no
+// private-chat tools, even when the Web shares it. Group tools likewise use
+// the Turn's channel context only while it has a single source.
+func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claims, endpointRequired, receiptID string) (app.AgentCallContext, map[string]any, domain.ChannelIdentityLink, error) {
 	call, err := s.application.AgentCallContext(ctx, claims, true)
 	if err != nil {
 		return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, err
 	}
-	channelContext, err := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
+	var channelContext map[string]any
+	receiptID = strings.TrimSpace(receiptID)
+	switch {
+	case receiptID != "":
+		channelContext, err = s.store.ChannelContextForReceipt(ctx, call.Task.ID, call.Turn.ID, receiptID)
+	case endpointRequired == domain.ChannelEndpointAssistantDM:
+		var receipts []store.TurnChannelReceipt
+		receipts, err = s.store.TurnChannelReceipts(ctx, call.Task.ID, call.Turn.ID)
+		if err == nil {
+			if sourcesErr := store.TurnChannelSourcesError(receipts); sourcesErr != nil {
+				return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, sourcesErr
+			}
+		}
+		for index := len(receipts) - 1; err == nil && index >= 0; index-- {
+			if receipts[index].Endpoint == domain.ChannelEndpointAssistantDM {
+				channelContext = receipts[index].Context
+				break
+			}
+		}
+		if err == nil && channelContext == nil {
+			channelContext, err = s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
+		}
+	default:
+		channelContext, err = s.application.TurnDefaultChannelContext(ctx, call)
+		if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+			return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, err
+		}
+	}
 	if err != nil || strings.TrimSpace(fmt.Sprint(channelContext["endpoint"])) != endpointRequired {
 		return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, app.ErrAgentCallForbidden
+	}
+	if err := s.channelContextStillBound(ctx, call.Task.ID, channelContext); err != nil {
+		return app.AgentCallContext{}, nil, domain.ChannelIdentityLink{}, err
 	}
 	instanceID := strings.TrimSpace(fmt.Sprint(channelContext["instance_id"]))
 	identity, err := s.store.ChannelOwnerIdentity(ctx, instanceID)
@@ -2700,8 +2759,44 @@ func (s *Service) channelAgentContext(ctx context.Context, claims agentapi.Claim
 	return call, channelContext, identity, nil
 }
 
-func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims) (map[string]any, error) {
-	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM)
+// channelContextStillBound keeps an operation of a Task-bound conversation
+// with the message it came from: that message's binding must still be the
+// conversation's active binding, to this Task. After an unbind, a rebind or a
+// move to another Task (a private chat taken over by another Task, say), the
+// old message no longer acts for anyone, so no confirmation card is created
+// against the new binding. Hosted conversations keep their own rules.
+func (s *Service) channelContextStillBound(ctx context.Context, taskID string, channelContext map[string]any) error {
+	route, _ := channelContext["route"].(map[string]any)
+	if stringField(route, "mode") != "task_route" {
+		return nil
+	}
+	changed := &store.ChannelRouteError{
+		Code:    store.ChannelRouteErrorRouteChanged,
+		Message: store.ChannelReceiptBindingChangedMessage,
+		Targets: []store.ChannelRouteTarget{{ConversationID: stringField(channelContext, "conversation_id"), ReceiptID: stringField(channelContext, "inbound_receipt_id")}},
+	}
+	active, err := s.store.ActiveChannelTaskRoute(ctx, stringField(channelContext, "conversation_id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		return changed
+	}
+	if err != nil {
+		return err
+	}
+	if active.TargetTaskID != taskID {
+		return changed
+	}
+	onRoute, err := s.store.ChannelReceiptOnRoute(ctx, taskID, stringField(channelContext, "inbound_receipt_id"), active.ID)
+	if err != nil {
+		return err
+	}
+	if !onRoute {
+		return changed
+	}
+	return nil
+}
+
+func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims, receiptID string) (map[string]any, error) {
+	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM, receiptID)
 	if err != nil {
 		return nil, err
 	}
@@ -2713,8 +2808,8 @@ func (s *Service) AgentCatalog(ctx context.Context, claims agentapi.Claims) (map
 	return map[string]any{"projects": catalog.projects, "workspaces": catalog.workspaces, "tasks": catalog.tasks, "handoffs": handoffs}, nil
 }
 
-func (s *Service) CreateAgentHandoff(ctx context.Context, claims agentapi.Claims, summary, details string) (domain.ChannelHandoff, error) {
-	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointGroupDigitalHuman)
+func (s *Service) CreateAgentHandoff(ctx context.Context, claims agentapi.Claims, summary, details, receiptID string) (domain.ChannelHandoff, error) {
+	_, channelContext, _, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointGroupDigitalHuman, receiptID)
 	if err != nil {
 		return domain.ChannelHandoff{}, err
 	}
@@ -2724,7 +2819,7 @@ func (s *Service) CreateAgentHandoff(ctx context.Context, claims agentapi.Claims
 	}
 	instanceID := strings.TrimSpace(fmt.Sprint(channelContext["instance_id"]))
 	conversationID := strings.TrimSpace(fmt.Sprint(channelContext["conversation_id"]))
-	receiptID := strings.TrimSpace(fmt.Sprint(channelContext["inbound_receipt_id"]))
+	receiptID = strings.TrimSpace(fmt.Sprint(channelContext["inbound_receipt_id"]))
 	actor, _ := channelContext["actor"].(map[string]any)
 	identityID := strings.TrimSpace(fmt.Sprint(actor["identity_link_id"]))
 	if receiptID == "" || identityID == "" {
@@ -2752,8 +2847,9 @@ func (s *Service) AgentChannelContext(ctx context.Context, claims agentapi.Claim
 }
 
 // AgentTaskChannelContacts returns one group's contacts. The group is the
-// explicit conversation, else the group the Turn's channel input came from,
-// else the Task's only group; several groups without a choice are refused.
+// explicit conversation, else the group the Turn's channel input came from
+// (when it all came from one group), else the Task's only group; several
+// groups without a choice are refused.
 func (s *Service) AgentTaskChannelContacts(ctx context.Context, claims agentapi.Claims, conversationID string) (domain.ChannelDestination, []domain.ChannelContact, error) {
 	call, err := s.application.AgentCallContext(ctx, claims, true)
 	if err != nil {
@@ -2761,7 +2857,9 @@ func (s *Service) AgentTaskChannelContacts(ctx context.Context, claims agentapi.
 	}
 	conversationID = strings.TrimSpace(conversationID)
 	if conversationID == "" {
-		if channelContext, contextErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID); contextErr == nil &&
+		// The Turn's group is a default only while all its channel messages
+		// come from that one group and topic.
+		if channelContext, contextErr := s.application.TurnDefaultChannelContext(ctx, call); contextErr == nil &&
 			stringField(channelContext, "endpoint") == domain.ChannelEndpointGroupDigitalHuman {
 			origin := stringField(channelContext, "conversation_id")
 			if _, routeErr := s.store.ActiveChannelTaskRouteForTaskConversation(ctx, call.Task.ID, origin); routeErr == nil {
@@ -2948,31 +3046,45 @@ func (s *Service) sendTaskChannelOutreach(ctx context.Context, taskID, turnID st
 	return delivery, err
 }
 
+// SendAgentChannelReply queues a reply from the HTTP API; input.RequestID is
+// the caller's own token.
 func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Claims, input AgentChannelReplyInput) (domain.ChannelDelivery, error) {
+	delivery, _, err := s.SendAgentChannelReplyOnce(ctx, claims, input, store.ChannelReplyFromHTTP)
+	return delivery, err
+}
+
+// SendAgentChannelReplyOnce is SendAgentChannelReply for a reply that came in
+// through origin, the endpoint the caller serves, and also reports whether
+// the reply is new. A request ID that was already used from the same origin
+// returns the earlier delivery (in whatever state it is now) and queues
+// nothing.
+func (s *Service) SendAgentChannelReplyOnce(ctx context.Context, claims agentapi.Claims, input AgentChannelReplyInput, origin store.ChannelReplyOrigin) (domain.ChannelDelivery, bool, error) {
 	if s.application == nil {
-		return domain.ChannelDelivery{}, app.ErrAgentCallForbidden
+		return domain.ChannelDelivery{}, false, app.ErrAgentCallForbidden
 	}
 	if _, err := s.application.AgentCallContext(ctx, claims, true); err != nil {
-		return domain.ChannelDelivery{}, err
+		return domain.ChannelDelivery{}, false, err
 	}
 	requestID := strings.TrimSpace(input.RequestID)
 	receiptID := strings.TrimSpace(input.InboundReceiptID)
 	message := strings.TrimSpace(input.Message)
 	if requestID == "" || len(requestID) > 120 || strings.ContainsAny(requestID, " \t\r\n/\\") {
-		return domain.ChannelDelivery{}, fmt.Errorf("request_id must be a stable token up to 120 characters")
+		return domain.ChannelDelivery{}, false, fmt.Errorf("request_id must be a stable token up to 120 characters")
 	}
 	if receiptID == "" {
-		return domain.ChannelDelivery{}, fmt.Errorf("inbound_receipt_id is required")
+		return domain.ChannelDelivery{}, false, fmt.Errorf("inbound_receipt_id is required")
 	}
 	if message == "" || len([]rune(message)) > 4000 {
-		return domain.ChannelDelivery{}, fmt.Errorf("message must contain 1 to 4000 characters")
+		return domain.ChannelDelivery{}, false, fmt.Errorf("message must contain 1 to 4000 characters")
 	}
 	mentionIDs, err := s.replyMentionIDs(ctx, claims, receiptID, input.MentionIdentityLinkIDs)
 	if err != nil {
-		return domain.ChannelDelivery{}, err
+		return domain.ChannelDelivery{}, false, err
 	}
-	delivery, conversationItemID, created, err := s.store.EnqueueAgentChannelReplyWithMentions(
-		ctx, claims.TaskID, claims.TurnID, requestID, receiptID, message, mentionIDs, input.AttachmentIDs, s.now().UTC(),
+	// The store sends the trimmed text. It gets the text as received so it
+	// can recognise an answer an older version hashed whitespace and all.
+	delivery, conversationItemID, created, err := s.store.EnqueueAgentChannelReplyFrom(
+		ctx, origin, claims.TaskID, claims.TurnID, requestID, receiptID, input.Message, mentionIDs, input.AttachmentIDs, s.now().UTC(),
 	)
 	if err != nil {
 		reason := ""
@@ -2985,7 +3097,7 @@ func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Cla
 				ctx, claims.TaskID, claims.TurnID, receiptID, "reply_rejected", reason, "",
 			)
 		}
-		return delivery, err
+		return delivery, false, err
 	}
 	if created {
 		s.application.PublishAgentChannelReply(ctx, claims.TaskID, claims.TurnID, conversationItemID)
@@ -2993,7 +3105,7 @@ func (s *Service) SendAgentChannelReply(ctx context.Context, claims agentapi.Cla
 	s.application.SyncAgentChannelMessageStatuses(
 		ctx, claims.TaskID, claims.TurnID, receiptID, "replied", "", "",
 	)
-	return delivery, nil
+	return delivery, created, nil
 }
 
 // replyMentionIDs validates the extra people a reply wants to @. They must be
@@ -3033,7 +3145,7 @@ func (s *Service) replyMentionIDs(ctx context.Context, claims agentapi.Claims, r
 }
 
 func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims, input ActionPreviewInput) (domain.ChannelPendingAction, error) {
-	_, channelContext, identity, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM)
+	_, channelContext, identity, err := s.channelAgentContext(ctx, claims, domain.ChannelEndpointAssistantDM, input.InboundReceiptID)
 	if err != nil {
 		return domain.ChannelPendingAction{}, err
 	}
@@ -3049,11 +3161,11 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 			return domain.ChannelPendingAction{}, fmt.Errorf("target task is not eligible for takeover")
 		}
 		targetType = "task"
-		effect, releases, occupant, effectErr := s.takeoverEffect(ctx, task.ID, conversationID)
+		effect, releases, shared, occupant, effectErr := s.takeoverEffect(ctx, task.ID, conversationID)
 		if effectErr != nil {
 			return domain.ChannelPendingAction{}, effectErr
 		}
-		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt), "release_route_ids": releases, "occupant_route_id": occupant}
+		precondition = map[string]any{"task_id": task.ID, "status": task.Status, "updated_at": timeStringUTC(task.UpdatedAt), "release_route_ids": releases, "shared_route_ids": shared, "occupant_route_id": occupant}
 		preview = map[string]any{"operation": operation, "task_id": task.ID, "task_code": task.Code, "title": task.Title, "effect": effect}
 	case "exit":
 		route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID)
@@ -3114,48 +3226,69 @@ func (s *Service) PreviewAgentAction(ctx context.Context, claims agentapi.Claims
 	raw, _ := json.Marshal(precondition)
 	digest := sha256.Sum256(raw)
 	now := s.now().UTC()
-	return s.store.CreateChannelPendingAction(ctx, domain.ChannelPendingAction{
+	action := domain.ChannelPendingAction{
 		ID: domain.NewID("channel_action"), InstanceID: instanceID, ConversationID: conversationID, ActorIdentityLinkID: identity.ID,
 		Operation: operation, TargetType: targetType, TargetID: targetID, Intent: input.Intent, Preview: preview,
 		Precondition: precondition, PreconditionHash: hex.EncodeToString(digest[:]), Status: "pending", ExpiresAt: now.Add(15 * time.Minute), CreatedAt: now, UpdatedAt: now,
-	})
+	}
+	// A private chat bound to this Task: the card is written only while the
+	// chat is still bound to it on the binding the message came under, checked
+	// in the transaction that writes the card. The check above can be passed
+	// by a handoff that lands before this write.
+	if route, _ := channelContext["route"].(map[string]any); stringField(route, "mode") == "task_route" {
+		return s.store.CreateChannelPendingActionForTaskRoute(ctx, action, claims.TaskID, stringField(channelContext, "inbound_receipt_id"))
+	}
+	return s.store.CreateChannelPendingAction(ctx, action)
 }
 
-// takeoverEffect spells out what a channel-side takeover card replaces. The
-// card connects the Owner private chat, which cannot share a Task with group
-// routes, so every other route of the Task is named instead of being cleared
-// silently.
-// takeoverEffect describes what the private-chat takeover releases and lists
-// those routes, so the confirmation can only release what the card showed.
-// It also returns the route holding the private chat now ("" when free); the
-// confirmation is refused if that holder changed after the card was shown.
-func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) (string, []string, string, error) {
+// takeoverEffect spells out what a channel-side takeover card changes. It
+// lists the routes the card releases (the Task's previous private chat) and the
+// ones that stay and share the Task's context, so the confirmation can only do
+// what the card showed. It also returns the route holding the private chat now
+// ("" when free); the confirmation is refused if that holder changed after the
+// card was shown.
+func (s *Service) takeoverEffect(ctx context.Context, taskID, conversationID string) (string, []string, []string, string, error) {
 	occupant := ""
 	if route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID); err == nil {
 		occupant = route.ID
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return "", nil, "", err
+		return "", nil, nil, "", err
 	}
-	effect, releases, err := s.takeoverReleases(ctx, taskID, conversationID)
-	return effect, releases, occupant, err
+	effect, releases, shared, err := s.takeoverReleases(ctx, taskID, conversationID)
+	return effect, releases, shared, occupant, err
 }
 
-func (s *Service) takeoverReleases(ctx context.Context, taskID, conversationID string) (string, []string, error) {
+// takeoverReleases describes what connecting the Owner private chat to a Task
+// does to that Task's other bindings. Only a private chat already bound to it
+// (from another instance) is released; groups stay bound and share the Task's
+// working context with the private chat, so the card names them too.
+func (s *Service) takeoverReleases(ctx context.Context, taskID, conversationID string) (string, []string, []string, error) {
 	targets, err := s.store.ActiveChannelRouteTargetsForTask(ctx, taskID)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	labels, routeIDs := []string{}, []string{}
+	labels := store.ChannelRouteTargetLabels(targets)
+	releaseLabels, releases, sharedLabels, shared := []string{}, []string{}, []string{}, []string{}
 	for _, target := range targets {
-		if target.ConversationID != conversationID {
-			labels = append(labels, target.Label())
-			routeIDs = append(routeIDs, target.RouteID)
+		if target.ConversationID == conversationID {
+			continue
+		}
+		if target.EndpointKind == domain.ChannelEndpointAssistantDM {
+			releaseLabels = append(releaseLabels, labels[target.ConversationID])
+			releases = append(releases, target.RouteID)
+		} else {
+			sharedLabels = append(sharedLabels, labels[target.ConversationID])
+			shared = append(shared, target.RouteID)
 		}
 	}
-	if len(labels) == 0 {
-		return "把 Owner 私聊连接到此 Task；不迁移或改变 Task", routeIDs, nil
+	parts := []string{"把 Owner 私聊连接到此 Task；不迁移或改变 Task"}
+	if len(releaseLabels) > 0 {
+		parts = append(parts, fmt.Sprintf("一个 Task 只能绑定一个 Owner 私聊，会解除它现在的私聊（%s），群聊绑定不变", strings.Join(releaseLabels, "、")))
 	}
-	return fmt.Sprintf("把 Owner 私聊连接到此 Task；该 Task 当前绑定的 %d 个渠道会被解除（%s），不迁移或改变 Task", len(labels), strings.Join(labels, "、")), routeIDs, nil
+	if len(sharedLabels) > 0 {
+		parts = append(parts, fmt.Sprintf("此 Task 还绑定了 %d 个群聊（%s），会保持绑定。%s", len(sharedLabels), strings.Join(sharedLabels, "、"), store.ChannelSharedContextNotice))
+	}
+	return strings.Join(parts, "。"), releases, shared, nil
 }
 
 func stringField(values map[string]any, key string) string {
@@ -3297,11 +3430,11 @@ func (s *Service) processMenuCardAction(ctx context.Context, receipt domain.Chan
 		if target.ID == "" || !taskRouteEligible(target.Status) {
 			return fmt.Errorf("menu takeover target is not eligible")
 		}
-		effect, releases, occupant, effectErr := s.takeoverEffect(ctx, target.ID, conversation.ID)
+		effect, releases, shared, occupant, effectErr := s.takeoverEffect(ctx, target.ID, conversation.ID)
 		if effectErr != nil {
 			return effectErr
 		}
-		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt), "release_route_ids": releases, "occupant_route_id": occupant}
+		precondition := map[string]any{"task_id": target.ID, "status": target.Status, "updated_at": timeStringUTC(target.UpdatedAt), "release_route_ids": releases, "shared_route_ids": shared, "occupant_route_id": occupant}
 		preview := map[string]any{"operation": "takeover", "task_code": target.Code, "title": target.Title, "effect": effect}
 		if err := s.createMenuPendingAction(ctx, instance, conversation, identity, "takeover", "task", target.ID, map[string]any{}, preview, precondition); err != nil {
 			return err
@@ -3504,6 +3637,57 @@ func (s *Service) executePendingAction(ctx context.Context, action domain.Channe
 	default:
 		return fmt.Errorf("unsupported channel action")
 	}
+}
+
+// releaseFinishedMixedPrivateChat ends the private chat's binding to a
+// completed normal Task that also held a group when it finished, the way
+// terminal cleanup does, before the message is routed. The Owner decided
+// that once such a Task is completed, a new private chat message goes back
+// to the private chat's own Task in assistant mode, the same Task it reaches
+// after cleanup. Without this the message would continue the finished work
+// when it happened to arrive before cleanup, and go back to the private chat
+// Task when it arrived after. The groups are left to cleanup and continue on
+// their own.
+//
+// It reports whether the private chat was bound to such a Task. If cleanup or
+// an Owner rebinding changed the binding first, the release finds nothing to
+// end and the message is routed by what is there now, so a newer binding is
+// kept. A Task bound to the private chat alone, a cancelled Task, a managed
+// Task and a Task that is not finished are left as they were.
+func (s *Service) releaseFinishedMixedPrivateChat(ctx context.Context, conversationID string) (bool, error) {
+	route, err := s.store.ActiveChannelTaskRoute(ctx, conversationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	task, err := s.store.Task(ctx, route.TargetTaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if task.Status != domain.TaskCompleted || s.store.IsManagedChannelTask(ctx, task.ID) {
+		return false, nil
+	}
+	mixed, err := s.store.ChannelTaskHeldGroupWhenFinished(ctx, task.ID, task.CompletedAt)
+	if err != nil || !mixed {
+		return false, err
+	}
+	if s.beforeFinishedPrivateChatRelease != nil {
+		s.beforeFinishedPrivateChatRelease()
+	}
+	switch err := s.store.ExitTerminalChannelTaskRoute(ctx, route.ID, task.ID, s.now().UTC()); {
+	case err == nil:
+		s.adoptLatestReusableChannelTask(ctx, conversationID, task.ID)
+	case errors.Is(err, sql.ErrNoRows):
+		// Cleanup released it, or the Owner bound the private chat again.
+	default:
+		return false, err
+	}
+	return true, nil
 }
 
 func taskRouteEligible(status domain.TaskStatus) bool {

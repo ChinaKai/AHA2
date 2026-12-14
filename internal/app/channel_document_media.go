@@ -8,6 +8,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
+	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/plugins/feishu/cloudread"
 )
 
@@ -51,7 +52,11 @@ type ChannelDocumentMedia struct {
 
 func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallContext, args json.RawMessage) (ChannelDocumentMedia, error) {
 	taskID := call.Task.ID
-	access, allowed := s.channelDocumentTurnAccess(ctx, call, false, false)
+	access, allowed, ambiguous := s.channelDocumentTurnAccess(ctx, call, false, false, documentReceiptID(args))
+	if ambiguous != nil {
+		s.auditChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, "", "", store.ChannelRouteErrorReceiptRequired)
+		return ChannelDocumentMedia{}, ambiguous
+	}
 	if !allowed {
 		s.auditChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, "", "", "channel_doc_forbidden")
 		return ChannelDocumentMedia{}, ErrAgentCallForbidden

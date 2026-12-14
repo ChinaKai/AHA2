@@ -1,0 +1,221 @@
+[
+  {
+    "sequence": 1,
+    "id": "conversation_channel_reply-1",
+    "task_id": "task-work",
+    "turn_id": "turn-1",
+    "agent_id": "aha",
+    "from_agent_id": "aha",
+    "route_kind": "channel_route",
+    "category": "update",
+    "kind": "agent_channel_route",
+    "summary": "AHA 渠道回复已生成",
+    "payload": {
+      "actor": {
+        "display_name": "李四",
+        "is_bot": false
+      },
+      "channel": {
+        "conversation_id": "multi-source-a",
+        "display_name": "研发群",
+        "endpoint_kind": "group_digital_human",
+        "instance_id": "multi-source-instance",
+        "instance_name": "团队飞书",
+        "thread_id": "omt_a1"
+      },
+      "delivery_id": "channel_delivery-2",
+      "delivery_state": "pending",
+      "inbound_message": "A：跑回归",
+      "inbound_receipt_id": "receipt-a",
+      "is_bot_dialogue": false,
+      "message": "A 已开始",
+      "message_status": "replied",
+      "recipient": {
+        "display_name": "李四",
+        "identity_link_id": "multi-source-member",
+        "is_bot": false
+      },
+      "reply_decision": "",
+      "reply_message": "A 已开始",
+      "status_card": true,
+      "status_reason": "",
+      "status_reason_text": ""
+    },
+    "created_at": "2026-12-14T00:00:00Z"
+  },
+  {
+    "sequence": 2,
+    "id": "conversation_channel_reply-3",
+    "task_id": "task-work",
+    "turn_id": "turn-1",
+    "agent_id": "aha",
+    "from_agent_id": "aha",
+    "route_kind": "channel_route",
+    "category": "update",
+    "kind": "agent_channel_route",
+    "summary": "AHA 渠道回复已生成",
+    "payload": {
+      "actor": {
+        "display_name": "李四",
+        "is_bot": false
+      },
+      "channel": {
+        "conversation_id": "multi-source-b",
+        "display_name": "研发群",
+        "endpoint_kind": "group_digital_human",
+        "instance_id": "multi-source-instance",
+        "instance_name": "团队飞书",
+        "thread_id": "omt_b1"
+      },
+      "delivery_id": "channel_delivery-4",
+      "delivery_state": "pending",
+      "inbound_message": "B：版本号？",
+      "inbound_receipt_id": "receipt-b1",
+      "is_bot_dialogue": false,
+      "message": "B 版本 1.2",
+      "message_status": "replied",
+      "recipient": {
+        "display_name": "李四",
+        "identity_link_id": "multi-source-member",
+        "is_bot": false
+      },
+      "reply_decision": "",
+      "reply_message": "B 版本 1.2",
+      "status_card": true,
+      "status_reason": "",
+      "status_reason_text": ""
+    },
+    "created_at": "2026-12-14T00:00:00Z"
+  },
+  {
+    "sequence": 3,
+    "id": "conversation_channel_status-5",
+    "task_id": "task-work",
+    "turn_id": "turn-1",
+    "agent_id": "aha",
+    "from_agent_id": "aha",
+    "route_kind": "channel_route",
+    "category": "update",
+    "kind": "agent_channel_route",
+    "summary": "AHA 已处理并选择不回复",
+    "payload": {
+      "actor": {
+        "display_name": "李四",
+        "is_bot": false
+      },
+      "channel": {
+        "conversation_id": "multi-source-b",
+        "display_name": "研发群",
+        "endpoint_kind": "group_digital_human",
+        "instance_id": "multi-source-instance",
+        "instance_name": "团队飞书",
+        "thread_id": "omt_b2"
+      },
+      "delivery_id": "",
+      "delivery_state": "",
+      "inbound_message": "B：仅通知，无需回复",
+      "inbound_receipt_id": "receipt-b2",
+      "is_bot_dialogue": false,
+      "message": "B：仅通知，无需回复",
+      "message_status": "not_replied",
+      "receipt_reply_end": "通知类消息，无需回复",
+      "recipient": {
+        "display_name": "李四",
+        "identity_link_id": "multi-source-member",
+        "is_bot": false
+      },
+      "reply_decision": "end",
+      "reply_message": "",
+      "status_card": true,
+      "status_reason": "reply_decision_end",
+      "status_reason_text": "通知类消息，无需回复"
+    },
+    "created_at": "2026-12-14T00:00:00Z"
+  },
+  {
+    "sequence": 4,
+    "id": "conversation_channel_reply-6",
+    "task_id": "task-work",
+    "turn_id": "turn-1",
+    "agent_id": "aha",
+    "from_agent_id": "aha",
+    "route_kind": "channel_route",
+    "category": "update",
+    "kind": "agent_channel_route",
+    "summary": "AHA 渠道回复已生成",
+    "payload": {
+      "actor": {
+        "display_name": "Owner",
+        "is_bot": false
+      },
+      "channel": {
+        "conversation_id": "conversation-private",
+        "endpoint_kind": "assistant_dm",
+        "instance_id": "multi-source-instance",
+        "instance_name": "团队飞书"
+      },
+      "delivery_id": "channel_delivery-7",
+      "delivery_state": "pending",
+      "inbound_message": "私聊：结论发我",
+      "inbound_receipt_id": "receipt-dm",
+      "is_bot_dialogue": false,
+      "message": "私聊：稍后发你",
+      "message_status": "replied",
+      "recipient": {
+        "display_name": "Owner",
+        "identity_link_id": "multi-source-owner",
+        "is_bot": false
+      },
+      "reply_decision": "",
+      "reply_message": "私聊：稍后发你",
+      "status_card": true,
+      "status_reason": "",
+      "status_reason_text": ""
+    },
+    "created_at": "2026-12-14T00:00:00Z"
+  },
+  {
+    "sequence": 5,
+    "id": "conversation_channel_reply-8",
+    "task_id": "task-work",
+    "turn_id": "turn-1",
+    "agent_id": "aha",
+    "from_agent_id": "aha",
+    "route_kind": "channel_route",
+    "category": "update",
+    "kind": "agent_channel_route",
+    "summary": "AHA 渠道回复已生成",
+    "payload": {
+      "actor": {
+        "display_name": "李四",
+        "is_bot": false
+      },
+      "channel": {
+        "conversation_id": "multi-source-a",
+        "display_name": "研发群",
+        "endpoint_kind": "group_digital_human",
+        "instance_id": "multi-source-instance",
+        "instance_name": "团队飞书",
+        "thread_id": "omt_a1"
+      },
+      "delivery_id": "channel_delivery-9",
+      "delivery_state": "pending",
+      "inbound_message": "A：跑回归",
+      "inbound_receipt_id": "receipt-a",
+      "is_bot_dialogue": false,
+      "message": "A 回归通过",
+      "message_status": "replied",
+      "recipient": {
+        "display_name": "李四",
+        "identity_link_id": "multi-source-member",
+        "is_bot": false
+      },
+      "reply_decision": "",
+      "reply_message": "A 回归通过",
+      "status_card": true,
+      "status_reason": "",
+      "status_reason_text": ""
+    },
+    "created_at": "2026-12-14T00:00:00Z"
+  }
+]

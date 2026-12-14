@@ -102,15 +102,17 @@ func TestContinueFinishedMultiGroupTaskContinuesOnlySourceGroup(t *testing.T) {
 			}
 
 			if !released {
-				// A private-chat takeover card lists exactly the routes it releases.
-				// It also records who holds the chat now: "" for a free chat.
-				effect, releases, occupant, err := service.takeoverEffect(ctx, finished.ID, "private-chat")
-				if err != nil || occupant != "" || len(releases) != 2 || !slices.Contains(releases, routes["a"].ID) || !slices.Contains(releases, routes["b"].ID) || !strings.Contains(effect, "2 个渠道会被解除") {
-					t.Fatalf("takeover effect=%q releases=%v occupant=%q err=%v", effect, releases, occupant, err)
+				// A private-chat takeover card releases no group: it lists the
+				// groups as staying bound and sharing the Task's context. It also
+				// records who holds the chat now: "" for a free chat.
+				effect, releases, shared, occupant, err := service.takeoverEffect(ctx, finished.ID, "private-chat")
+				if err != nil || occupant != "" || len(releases) != 0 || len(shared) != 2 || !slices.Contains(shared, routes["a"].ID) || !slices.Contains(shared, routes["b"].ID) ||
+					!strings.Contains(effect, "还绑定了 2 个群聊（Multi continuation · 未命名群聊 #roup-a、Multi continuation · 未命名群聊 #roup-b）") || strings.Contains(effect, "解除") {
+					t.Fatalf("takeover effect=%q releases=%v shared=%v occupant=%q err=%v", effect, releases, shared, occupant, err)
 				}
-				if _, releases, occupant, err := service.takeoverEffect(ctx, finished.ID, groups["a"].ID); err != nil || occupant != routes["a"].ID ||
-					len(releases) != 1 || releases[0] != routes["b"].ID {
-					t.Fatalf("held conversation: releases=%v occupant=%q err=%v", releases, occupant, err)
+				if _, releases, shared, occupant, err := service.takeoverEffect(ctx, finished.ID, groups["a"].ID); err != nil || occupant != routes["a"].ID ||
+					len(releases) != 0 || len(shared) != 1 || shared[0] != routes["b"].ID {
+					t.Fatalf("held conversation: releases=%v shared=%v occupant=%q err=%v", releases, shared, occupant, err)
 				}
 				// A bind without the confirmed list (an older client) releases nothing it did not name.
 				if list := confirmedReleases(BindTaskChannelOptions{ReplaceExclusive: true}); list == nil || len(*list) != 0 {

@@ -18,7 +18,7 @@ func mediaTestService(t *testing.T) (*Service, domain.ChannelInstance, RuntimeCl
 	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
+	database, err := channelStoreTemplate.Open(ctx, filepath.Join(dataDir, "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -180,7 +180,7 @@ func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sou
 	changed := func(conversationID string) error {
 		return &ChannelRouteError{
 			Code:    ChannelRouteErrorRouteChanged,
-			Message: "交接期间群绑定已变化，没有转移任何群，请重新选择",
+			Message: "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择",
 			Targets: []ChannelRouteTarget{{ConversationID: conversationID}},
 		}
 	}
@@ -217,7 +217,7 @@ func (s *Store) TransferOwnerChannelTaskRoutes(ctx context.Context, ownerID, sou
 // ActivateOwnerChannelTaskRoute connects a conversation to a Task without the
 // Owner confirmations. Its only caller resumes a finished Task, so it counts
 // as a continuation. It keeps the
-// Task's other group routes and refuses to mix a private chat with groups.
+// Task's other routes and refuses a second private chat.
 func (s *Store) ActivateOwnerChannelTaskRoute(ctx context.Context, instanceID, conversationID, taskID string, at time.Time) (domain.ChannelTaskRoute, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -344,6 +344,35 @@ func (s *Store) exitChannelTaskRoute(ctx context.Context, routeID, taskID, reaso
 		return err
 	}
 	return tx.Commit()
+}
+
+// ChannelTaskHeldGroupWhenFinished reports whether the Task still held a group
+// when it finished at finishedAt: a group binding that is active now, or that
+// ended at or after that moment (terminal cleanup, a group continuation, or
+// an Owner rebinding the group afterwards). A group the Owner unbound before
+// the Task finished does not count.
+func (s *Store) ChannelTaskHeldGroupWhenFinished(ctx context.Context, taskID string, finishedAt time.Time) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT route.state,route.exited_at FROM channel_task_routes route
+		JOIN channel_conversations conversation ON conversation.id=route.conversation_id
+		JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
+		WHERE route.target_task_id=? AND endpoint.kind=? AND route.state IN ('active','exited','superseded')`,
+		taskID, domain.ChannelEndpointGroupDigitalHuman)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	held := false
+	for rows.Next() {
+		var state, exitedAt string
+		if err := rows.Scan(&state, &exitedAt); err != nil {
+			return false, err
+		}
+		if state == "active" || (exitedAt != "" && !parseTime(exitedAt).Before(finishedAt)) {
+			held = true
+		}
+	}
+	return held, rows.Err()
 }
 
 func (s *Store) TerminalChannelTaskRoutes(ctx context.Context) ([]domain.ChannelTaskRoute, error) {
