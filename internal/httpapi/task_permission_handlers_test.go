@@ -26,6 +26,7 @@ func TestResolveTaskPermissionFromWebKeepsChannelReplyRoute(t *testing.T) {
 	}
 	defer database.Close()
 	appService := app.NewService(database, nil, app.StubExecutor{})
+	defer shutdownServiceTurns(t, appService)
 	server := httptest.NewServer(New(Config{
 		Store: database, Auth: auth.NewService(database, "setup-test", time.Hour), App: appService,
 	}).Handler())

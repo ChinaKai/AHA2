@@ -42,6 +42,7 @@ func TestTaskChannelMultiGroupAPI(t *testing.T) {
 	defer database.Close()
 	executor := &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 1), release: make(chan struct{}), done: make(chan struct{})}
 	appService := app.NewService(database, nil, executor)
+	defer shutdownServiceTurns(t, appService)
 	channelService := channel.New(channel.Config{Store: database, App: appService, DataDir: dataDir})
 	capabilities := agentapi.NewCapabilities()
 	server := httptest.NewServer(New(Config{

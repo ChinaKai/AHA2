@@ -37,7 +37,7 @@ func (f *onboardingCreateFixture) peer() *onboardingCreateFixture {
 	f.t.Cleanup(func() { database.Close() })
 	appService := app.NewService(database, f.secrets, app.StubExecutor{})
 	appService.SetWorkspacePreparer(execution.WorkspacePreparer{})
-	stopOnboardingTurns(f.t, appService)
+	stopServiceTurns(f.t, appService)
 	authService := auth.NewService(database, "setup-test", time.Hour)
 	server := New(Config{Store: database, Auth: authService, App: appService, Secrets: f.secrets})
 	httpServer := httptest.NewServer(server.Handler())

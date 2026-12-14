@@ -103,6 +103,15 @@ func newLiveInboxTask(t *testing.T, backendName string, executor Executor) (*Ser
 		}
 	}
 	service := NewService(database, secretStore, executor)
+	// Stop the Turns before the database closes (cleanups run last in,
+	// first out), or a Turn records its end in a closed database.
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := service.Shutdown(shutdownCtx); err != nil {
+			t.Errorf("stop the service's Turns: %v", err)
+		}
+	})
 	task, err := service.CreateTask(ctx, CreateTaskInput{
 		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "claude live", Request: "work", ModelID: model.ID,
 	})

@@ -57,6 +57,7 @@ func newCoreMCPHarness(t *testing.T) *coreMCPHarness {
 	}
 	t.Cleanup(func() { _ = database.Close() })
 	service := app.NewService(database, nil, app.StubExecutor{})
+	stopServiceTurns(t, service)
 	capabilities := agentapi.NewCapabilities()
 	processes := managedprocess.NewManager()
 	service.SetManagedProcesses(processes)

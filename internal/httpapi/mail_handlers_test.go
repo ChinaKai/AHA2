@@ -74,6 +74,7 @@ func newMailAPIFixtureWith(t *testing.T, mutate func(*Config)) *mailAPIFixture {
 	tester := &fakeMailTester{}
 	authService := auth.NewService(database, "setup-test", time.Hour)
 	appService := app.NewService(database, nil, app.StubExecutor{})
+	stopServiceTurns(t, appService)
 	config := Config{
 		Store: database, Auth: authService, App: appService,
 		Secrets: secretsStore, MailTester: tester,

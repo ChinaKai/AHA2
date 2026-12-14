@@ -69,6 +69,7 @@ func newPetFallbackAPIFixture(t *testing.T) *petFallbackAPIFixture {
 	}
 	authService := auth.NewService(database, "setup-test", time.Hour)
 	appService := app.NewService(database, secretStore, app.StubExecutor{})
+	stopServiceTurns(t, appService)
 	server := httptest.NewServer(New(Config{Store: database, Auth: authService, App: appService}).Handler())
 	t.Cleanup(server.Close)
 	jar, _ := cookiejar.New(nil)
