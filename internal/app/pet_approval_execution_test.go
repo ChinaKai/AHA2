@@ -58,11 +58,18 @@ func TestHeavyPetApprovalConcurrentResolveClaimsOnce(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("accepted resolves=%d, want exactly 1 (results=%v)", accepted, results)
 	}
-	if got := executions.Load(); got != 1 {
-		t.Fatalf("background executions=%d, want exactly 1", got)
-	}
 	if final := waitPetApprovalFinal(t, fixture, approval.ID); final.Status != petApprovalApproved {
 		t.Fatalf("approval did not finish approved: %#v", final)
+	}
+	// Resolve returns once the execution is started, not run, so count only
+	// after every background execution has ended: Shutdown waits for them.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := fixture.service.Shutdown(shutdownCtx); err != nil {
+		t.Fatal(err)
+	}
+	if got := executions.Load(); got != 1 {
+		t.Fatalf("background executions=%d, want exactly 1", got)
 	}
 }
 
