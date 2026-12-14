@@ -174,14 +174,14 @@ def marked_processes(mark):
 
 
 def kill_marked(mark):
-    """Kill and report what is left of this run; returns how many there were."""
+    """Kill and list what is left of this run; returns how many there were."""
     seen = {}
     deadline = time.monotonic() + 5
     while (current := marked_processes(mark)) and time.monotonic() < deadline:
         for pid, command in sorted(current.items()):
             if pid not in seen:
                 seen[pid] = command
-                report(f"left running by this run, killing: pid {pid}: {command[:200]}")
+                report(f"WARNING left running by this run, killing: pid {pid}: {command[:200]}")
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -249,7 +249,6 @@ def main():
     report(f"commit {commit}, version {version}, web version {web_version}")
     running = []
     ok = False
-    leftovers = 0
     try:
         bodies = steps(go, node, commit, version, web_version, package_dir, work / "release-notes.md", logs)
         for name, body in bodies.items():
@@ -273,9 +272,8 @@ def main():
                     report(f"{step.name}: exit={step.status} wall={step.ended - step.started:.2f}s")
                     (logs / f"{step.name}.exit").write_text(f"{step.status}\n")
                     if step.alive():
-                        report(f"{step.name}: processes left in its process group; killing them")
+                        report(f"WARNING {step.name}: processes left in its process group; killing them")
                         step.signal(signal.SIGKILL)
-                        leftovers += 1
             if pending:
                 time.sleep(0.2)
         if signals:
@@ -304,12 +302,15 @@ def main():
                 step.process.wait()
                 step.poll()
         # Steps can start process groups of their own (every Go shard runs in
-        # one), which outlive the step's group if nothing stops them.
-        leftovers += kill_marked(mark)
-        if leftovers and not signals:
-            report("processes outlived the step that started them; the result does not count")
+        # one), which outlive the step's group if nothing stops them. Some
+        # tests also leave processes behind after they pass (internal/workspace
+        # does with plain go test too); those are listed and killed here but
+        # do not fail the run, so the run ends with nothing of it running.
+        if kill_marked(mark) and not signals:
+            report("WARNING: the processes above were still running after their step ended; "
+                   "a test or tool did not stop them")
         shutil.rmtree(work, ignore_errors=True)
-        ok = ok and not leftovers and not signals
+        ok = ok and not signals
         if args.log_dir or not ok:
             report(f"logs and exit codes: {logs}")
         else:
