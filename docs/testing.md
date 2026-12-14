@@ -137,12 +137,21 @@ go test -short ./internal/httpapi -count=1 -v \
 | 入口隔离过滤参数、修好取消之后（`2f320db0`） | 一键并行 | 0 / 0 | 78.8s / 74.2s | 78.7s / 74.1s |
 | 同上，继承 `GOFLAGS=-run=^$`（环境变量和 `go env -w` 各一份）与 `NODE_OPTIONS=--test-skip-pattern=.` | 一键并行 | 0 | 79.6s | 79.5s |
 | 同上，负例：飞书插件目录里的 `go test` 被换成零用例 | 一键并行 | 1 | 78.8s | 78.7s |
+| 清理失败判非零之后（`5be08436`） | 一键并行 | 1 / 1 / 1 | 79.0s / 78.8s / 76.0s | 78.9s / 78.7s / 75.9s |
+| 同上，继承过滤参数 / 负例 | 一键并行 | 0 / 1 | 79.0s / 78.8s | 79.0s / 78.7s |
+| 加上三个偶发失败的测试修复（`8522fe8f`） | 一键并行 | 1 / 0 | 80.2s / 75.4s | 80.1s / 75.3s |
 
 除 Go 以外的各项串行时都很短：vet 0.4–2.0s，Web 构建 0.5s，825 项单测 2.5–2.8s，发布说明两项 1.2s，Windows 打包 8.4–10.4s，验包 0.3s。打包里测试约 4s（包内 Web 103 项 0.5s，飞书插件测试 3.1s、vet 0.3s），其余是复制、staging、npm ci、Web 构建和三个 Windows 二进制的编译。整轮的关键路径始终是 Go 全量。
 
 Go 全量里，原来最慢的是 httpapi 分支（约 120s，其中 shard-03 约 107s 花在顺序执行的用例上）。CPU profile 显示这一片 72% 的时间在 `store.migrate`：每个夹具都在新库上重放全部迁移。httpapi 和 app 里常用的夹具改成从 `internal/testsqlite` 模板复制已迁移的库，再用 `store.Open` 打开之后，httpapi 分支降到约 72s，app 分支从约 84s 降到约 62s。现在的关键路径是普通包那一支（约 77s，其中 `internal/workspace` 约 76s），httpapi 紧随其后。用例数没有变：每轮四个长包都启动并结束 2,073 个顶层用例，分片对账无漏无重，普通包仍是 50 个。
 
 后三行在同一个干净提交上背靠背连跑，开跑时的 1 分钟负载 2.7–21.8，主要是上一轮自己留下的。三轮正常和带过滤的运行结果一样：Go 54 个包（四个长包 2,073 个顶层用例对账无漏无重），飞书插件 81/81 和 13/13，Web 825 项，验包 461 个文件。负例里打包按用例对账失败，列出两个包没跑的 81 个和 13 个用例，其余各项照常通过，总入口返回 1。每轮结束时入口都结束了 `internal/workspace` 测试留下的三个 `sleep` 并告警。在这之前的 `c7c0a723` 上，同样四轮所有项都过了，只因这些残留被判失败（78.8s / 79.2s / 78.8s / 78.8s），所以改成只告警。
+
+`5be08436` 的三轮正常运行各有一个既有的偶发失败，失败的用例在本分支都没改过，入口按用例列出了失败和日志路径：
+- httpapi 的 `TestOpaqueMCPResourceNamesCannotSkipLiveAuthorization` 和 `TestWorkspaceProcessMCPForPetIsScopedAndPermissionGated`：托管进程刚启动时状态还是 `starting`，测试却立刻要求 `running`。
+- app 的 `TestOnboardingPetReportsItsFirstIntroduction`：裸数据库连接没设 busy_timeout，报 SQLITE_BUSY。
+
+这些问题以纯测试提交修复（`619b51b7`、`ba04e9f8`），一起修复的还有一批用例结束前没停 Turn 的夹具（`8522fe8f`）。`8522fe8f` 第一轮失败在 `internal/gateway` 的两个探测用例上：`http: CloseIdleConnections called`，也是既有偶发，还没找到确定性复现。另外，`5be08436` 的第四轮跑到一半时 AHA 服务重启，入口收到 SIGTERM 后按取消流程退出（143），没有残留进程和工作目录。
 
 取消在同一台机器上实测：运行中收到 SIGTERM 或 SIGINT，以及等待收尾时再收到一次信号，入口都在 0.6 秒内以 143 或 130 退出。退出后没有带本轮标记的进程，共享 `TMPDIR` 里没有新增条目，日志都保留。
 
