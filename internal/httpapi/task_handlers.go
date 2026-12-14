@@ -612,13 +612,13 @@ func (s *Server) replayOnboardingTask(writer http.ResponseWriter, request *http.
 		report := map[string]any{"held_conversation_ids": heldIDs, "missing_conversation_ids": missing, "selection": "explicit"}
 		switch {
 		case len(picked) > 0 && len(missing) > 0:
-			body["clone_warnings"] = []string{"渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"}
+			body["clone_warnings"] = []string{"渠道交接没有完成：所选的部分渠道不在这个任务上，重试不会再次转移"}
 		case len(picked) == 0:
 			// A default choice was never pinned to a group, so the group it
 			// meant is not known now; say what the Task holds.
 			report["selection"] = "default"
 			if len(heldIDs) == 0 {
-				body["clone_warnings"] = []string{"这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移"}
+				body["clone_warnings"] = []string{"这个任务现在没有任何渠道绑定：如果来源任务当时绑定了渠道，交接没有完成；重试不会再次转移"}
 			}
 		}
 		body["channel_handoff"] = report

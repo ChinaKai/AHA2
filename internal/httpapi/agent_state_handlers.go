@@ -675,6 +675,9 @@ func writeAgentSkillWriteError(writer http.ResponseWriter, err error) {
 }
 
 func writeAgentControlError(writer http.ResponseWriter, err error) {
+	if writeChannelRouteError(writer, "agent_channel", err) {
+		return
+	}
 	switch {
 	case errors.Is(err, app.ErrAgentCallForbidden):
 		writeError(writer, http.StatusForbidden, "agent_operation_forbidden")

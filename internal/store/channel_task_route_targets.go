@@ -11,17 +11,17 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-// A Task can be bound to several group conversations at once. A conversation
-// still routes to at most one Task (idx_channel_task_routes_one_active), and an
-// Owner private chat stays exclusive: a Task routed by a private chat has no
-// other route, and a Task with group routes has no private chat. Everything
-// that sends on the Task's behalf without an inbound receipt must therefore name
-// one conversation when the Task has more than one route.
+// A Task can be bound to several group conversations and at most one Owner
+// private chat at once. A conversation still routes to at most one Task
+// (idx_channel_task_routes_one_active); binding a second private chat replaces
+// only the Task's previous one. Everything that sends on the Task's behalf
+// without an inbound receipt must therefore name one conversation when the
+// Task has more than one route.
 
 // ChannelSharedContextNotice is shown before a second or later group joins a
 // Task. The server returns it with the acknowledgement error, so every client
 // (Web, pet, API) surfaces the same boundary.
-const ChannelSharedContextNotice = "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务"
+const ChannelSharedContextNotice = "同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务"
 
 const (
 	ChannelRouteErrorPrivateExclusive = "channel_route_private_exclusive"
@@ -30,6 +30,10 @@ const (
 	ChannelRouteErrorTargetRequired   = "channel_target_required"
 	ChannelRouteErrorTargetInvalid    = "channel_target_invalid"
 	ChannelRouteErrorRouteChanged     = "channel_route_changed"
+	// ChannelRouteErrorReceiptRequired refuses a call that would default to
+	// "the Turn's channel message" when the Turn has received messages from
+	// more than one conversation or topic. Targets list each receipt.
+	ChannelRouteErrorReceiptRequired = "channel_receipt_required"
 )
 
 // ChannelRouteTarget describes one bound conversation in errors and listings.
@@ -41,6 +45,10 @@ type ChannelRouteTarget struct {
 	InstanceName   string `json:"instance_name"`
 	EndpointKind   string `json:"endpoint_kind"`
 	DisplayName    string `json:"display_name"`
+	// ReceiptID and ThreadID name one inbound message when a refusal lists
+	// the messages a Turn received instead of bound conversations.
+	ReceiptID string `json:"inbound_receipt_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
 }
 
 func (target ChannelRouteTarget) Label() string {
@@ -53,6 +61,32 @@ func (target ChannelRouteTarget) Label() string {
 		}
 	}
 	return strings.TrimSpace(target.InstanceName) + " · " + name
+}
+
+// ChannelRouteTargetLabels labels a Task's bound conversations for a
+// channel-side card, keyed by conversation ID. Conversations that share an
+// instance and a name get the tag the Web channel panel shows (# and the last
+// six characters of the conversation ID), so the Owner can tell them apart;
+// other labels are unchanged.
+func ChannelRouteTargetLabels(targets []ChannelRouteTarget) map[string]string {
+	conversations := map[string]map[string]bool{}
+	for _, target := range targets {
+		label := target.Label()
+		if conversations[label] == nil {
+			conversations[label] = map[string]bool{}
+		}
+		conversations[label][target.ConversationID] = true
+	}
+	labels := make(map[string]string, len(targets))
+	for _, target := range targets {
+		label := target.Label()
+		if len(conversations[label]) > 1 {
+			id := []rune(target.ConversationID)
+			label += " #" + string(id[max(0, len(id)-6):])
+		}
+		labels[target.ConversationID] = label
+	}
+	return labels
 }
 
 // ChannelRouteError is a typed binding or targeting refusal. HTTP maps it to
@@ -70,7 +104,14 @@ func (err *ChannelRouteError) Error() string {
 	}
 	labels := make([]string, 0, len(err.Targets))
 	for _, target := range err.Targets {
-		labels = append(labels, fmt.Sprintf("%s (conversation_id=%s)", target.Label(), target.ConversationID))
+		label := fmt.Sprintf("%s (conversation_id=%s", target.Label(), target.ConversationID)
+		if target.ThreadID != "" {
+			label += ", thread_id=" + target.ThreadID
+		}
+		if target.ReceiptID != "" {
+			label += ", inbound_receipt_id=" + target.ReceiptID
+		}
+		labels = append(labels, label+")")
 	}
 	return err.Message + "：" + strings.Join(labels, "；")
 }
@@ -262,7 +303,7 @@ func resolveTaskChannelRoute(ctx context.Context, db routeQueryer, taskID, conve
 		}
 		return domain.ChannelTaskRoute{}, ChannelRouteTarget{}, &ChannelRouteError{
 			Code:    ChannelRouteErrorTargetInvalid,
-			Message: "目标群聊没有绑定到此 Task 或已解绑，请从当前绑定的群聊中选择",
+			Message: "目标会话没有绑定到此 Task 或已解绑，请从当前绑定的会话中选择",
 			Targets: targetsOf(candidates),
 		}
 	}
@@ -274,7 +315,7 @@ func resolveTaskChannelRoute(ctx context.Context, db routeQueryer, taskID, conve
 	}
 	return domain.ChannelTaskRoute{}, ChannelRouteTarget{}, &ChannelRouteError{
 		Code:    ChannelRouteErrorTargetRequired,
-		Message: "此 Task 绑定了多个群聊，请用 conversation_id 指定一个目标群",
+		Message: "此 Task 绑定了多个渠道会话，请用 conversation_id 指定一个目标会话",
 		Targets: targetsOf(candidates),
 	}
 }
@@ -290,15 +331,15 @@ type ChannelRouteBindInput struct {
 	// concurrent change and the bind is refused. nil keeps the legacy
 	// behaviour of older clients that confirmed a takeover in their own UI.
 	ExpectedOccupantTaskID *string
-	// ReplaceExclusive allows releasing this Task's routes that cannot coexist
-	// with the new one (private chat versus groups).
+	// ReplaceExclusive allows releasing this Task's previous Owner private
+	// chat when another private chat is bound.
 	ReplaceExclusive bool
 	// ConfirmedReleaseRouteIDs lists the routes the confirmation showed. With
 	// ReplaceExclusive, only these may be released; nil keeps the legacy
 	// request that releases whatever conflicts at commit time.
 	ConfirmedReleaseRouteIDs *[]string
-	// SharedContextAcknowledged confirms the shared-context notice for a
-	// second or later group.
+	// SharedContextAcknowledged confirms the shared-context notice when the
+	// Task already has another conversation (group or private chat).
 	SharedContextAcknowledged bool
 	// RequireSharedContextAck enforces the notice. Continuations and the
 	// channel-side takeover card do not add a group to an existing set.
@@ -312,8 +353,8 @@ type ChannelRouteBindResult struct {
 	Route domain.ChannelTaskRoute
 	// PreviousTaskID is the Task that held the conversation before a takeover.
 	PreviousTaskID string
-	// Released lists this Task's own routes that were closed because of
-	// private/group exclusivity.
+	// Released lists this Task's previous private chat route when another
+	// private chat replaced it.
 	Released []domain.ChannelTaskRoute
 	// Unchanged reports an idempotent repeat of an existing binding.
 	Unchanged bool
@@ -407,6 +448,10 @@ type channelRouteActivation struct {
 	exactReleases           bool
 	requireSharedContextAck bool
 	sharedContextAck        bool
+	// confirmedShared, when set, lists the Task's other routes a confirmation
+	// card showed as sharing the context. It replaces the acknowledgement: a
+	// route outside it (bound after the card was shown) refuses the bind.
+	confirmedShared *[]string
 	// continuation marks the natural resume of a finished Task's binding; it
 	// keeps that binding's terminal delivery exemption.
 	continuation bool
@@ -439,7 +484,7 @@ func channelSessionDefaultMode(endpointKind string) string {
 
 // migrateMultiGroupTaskRoutes lets one Task hold several active routes. The
 // per-conversation unique index stays; the per-Task one from v55 goes. The
-// Owner private chat stays exclusive through activateChannelTaskRouteTx: every
+// one-private-chat-per-Task rule is kept by activateChannelTaskRouteTx: every
 // route insert runs in a write transaction (_txlock=immediate), so the check
 // and the insert cannot interleave with another writer. A cross-table trigger
 // was considered and left out because it breaks later rebuilds of

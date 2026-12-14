@@ -40,25 +40,39 @@ const NOT_COPIED: [prefix: string, heading: string, keep?: boolean][] = [
 // Known channel details, said in the page's language. The Task exists by
 // then, so a detail asking to pick again (as before a create) is said
 // without that: the way on is the new Task, not another create. Only a whole
-// known detail is said again, or one of GROUPS_NAMED followed by the groups
-// it names, which are kept as sent. Any other detail (hardware, unknown, or
+// known detail is said again, or one of GROUPS_NAMED followed by the
+// channels it names, which are kept as sent. Any other detail (hardware, unknown, or
 // a channel one that only starts like a known one) is kept as sent.
+const CHANGED: [zh: string, en: string] = ["交接期间渠道绑定已变化，没有转移任何渠道", "the channel bindings changed during the handoff; no channel was moved"];
+const SOURCE_CHANGED: [zh: string, en: string] = ["来源任务的渠道绑定已变化，没有转移任何渠道", "the source Task's channel bindings changed; no channel was moved"];
+const PICKS_MISSING: [zh: string, en: string] = ["所选的部分渠道不在这个任务上，重试不会再次转移", "some picked channels are not on this Task, and a retry does not move them"];
+const NONE_HELD: [zh: string, en: string] = ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了渠道，交接没有完成；重试不会再次转移", "this Task holds no channel now: if the source Task held channels then, the handoff did not finish, and a retry does not move them"];
 const DETAILS: Record<string, [zh: string, en: string]> = {
   "渠道服务不可用": ["渠道服务不可用", "the channel service is unavailable"],
-  "交接期间群绑定已变化，没有转移任何群": ["交接期间群绑定已变化，没有转移任何群", "the group bindings changed during the handoff; no group was moved"],
-  // An older server said it with the pre-create request to pick again.
-  "交接期间群绑定已变化，没有转移任何群，请重新选择": ["交接期间群绑定已变化，没有转移任何群", "the group bindings changed during the handoff; no group was moved"],
-  "来源任务的渠道绑定已变化，没有转移任何群，请重新选择": ["来源任务的渠道绑定已变化，没有转移任何群", "the source Task's channel bindings changed; no group was moved"],
-  "所选渠道与绑定不对应，请重新选择要转移的渠道": ["所选渠道与绑定不对应，没有转移任何群", "the picked channels did not match their bindings; no group was moved"],
+  "交接期间渠道绑定已变化，没有转移任何渠道": CHANGED,
+  "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择": CHANGED,
+  "来源任务的渠道绑定已变化，没有转移任何渠道，请重新选择": SOURCE_CHANGED,
+  "所选渠道与绑定不对应，请重新选择要转移的渠道": ["所选渠道与绑定不对应，没有转移任何渠道", "the picked channels did not match their bindings; no channel was moved"],
   "task is not eligible for a primary channel": ["新任务不能接收渠道", "the new Task cannot take channels"],
   "channel destination is not available": ["渠道目标不可用", "the channel destination is not available"],
   "channel destination is not eligible for this task": ["渠道目标不适用于这个任务", "the channel destination is not eligible for this Task"],
-  "所选的部分群不在这个任务上，重试不会再次转移": ["所选的部分群不在这个任务上，重试不会再次转移", "some picked groups are not on this Task, and a retry does not move them"],
-  "这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移": ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移", "this Task holds no channel now: if the source Task held groups then, the handoff did not finish, and a retry does not move them"],
+  "所选的部分渠道不在这个任务上，重试不会再次转移": PICKS_MISSING,
+  "这个任务现在没有任何渠道绑定：如果来源任务当时绑定了渠道，交接没有完成；重试不会再次转移": NONE_HELD,
+  // An older server said "群" for what may also be the private chat, and
+  // once said the binding change with the pre-create request to pick again.
+  "交接期间群绑定已变化，没有转移任何群": CHANGED,
+  "交接期间群绑定已变化，没有转移任何群，请重新选择": CHANGED,
+  "来源任务的渠道绑定已变化，没有转移任何群，请重新选择": SOURCE_CHANGED,
+  "所选的部分群不在这个任务上，重试不会再次转移": PICKS_MISSING,
+  "这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移": NONE_HELD,
 };
 
-// Route refusals that name their groups after "：" (ChannelRouteError).
-const GROUPS_NAMED = ["交接期间群绑定已变化，没有转移任何群", "交接期间群绑定已变化，没有转移任何群，请重新选择", "来源任务的渠道绑定已变化，没有转移任何群，请重新选择"];
+// Route refusals that name their channels after "：" (ChannelRouteError),
+// from this server and an older one.
+const GROUPS_NAMED = [
+  "交接期间渠道绑定已变化，没有转移任何渠道", "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择", "来源任务的渠道绑定已变化，没有转移任何渠道，请重新选择",
+  "交接期间群绑定已变化，没有转移任何群", "交接期间群绑定已变化，没有转移任何群，请重新选择", "来源任务的渠道绑定已变化，没有转移任何群，请重新选择",
+];
 
 export function cloneWarningsText(warnings: string[]): string {
   const en = currentLocale() === "en-US";
@@ -78,7 +92,7 @@ function say(text: string): string {
 }
 
 const GROUP = "group_digital_human";
-const SHARED_CONTEXT = "这些群会共享同一个任务的工作上下文。保密范围不同请使用独立任务";
+const SHARED_CONTEXT = "同一任务的私聊和各群共享工作上下文：回复只发回来源会话，但不保证内容互不可见。保密范围不同请使用独立任务";
 
 interface HandoffSources {
   tasks: Task[];
@@ -167,9 +181,11 @@ function syncShared(root: HTMLElement): void {
   const sources = loaded.get(root);
   const source = sourceSelect(root)?.value || "";
   const targets = sources?.routes[source] || [];
-  const groups = checkedIDs(root).filter(id => targets.some(target => target.conversation_id === id && target.endpoint_kind === GROUP));
+  // A private chat and groups handed over together share the new Task's
+  // context just like several groups do.
+  const picked = checkedIDs(root).filter(id => targets.some(target => target.conversation_id === id));
   const shared = root.querySelector<HTMLElement>("[data-handoff-shared]");
-  if (shared) shared.hidden = groups.length < 2;
+  if (shared) shared.hidden = picked.length < 2;
   const help = root.querySelector<HTMLElement>("[data-handoff-help]");
   if (help) help.hidden = !source;
 }

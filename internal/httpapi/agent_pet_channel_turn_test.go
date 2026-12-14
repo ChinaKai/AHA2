@@ -341,10 +341,11 @@ func TestPetChannelTurnUsesEveryChannelToolThroughARealTaskRoute(t *testing.T) {
 		t.Fatalf("closed receipt accepted a reply: %#v", reply)
 	}
 
-	// channel_reply: queued once for this receipt; a retry is idempotent.
-	for attempt := 0; attempt < 2; attempt++ {
+	// channel_reply: queued once for this receipt; a retry is idempotent and
+	// says the reply was already given.
+	for attempt, want := range []string{"Reply queued", "already given"} {
 		reply := coreMCPCallTool(t, url, token, "channel_reply", map[string]any{"message": "PET-CHANNEL-REPLY"})
-		if reply.IsError || !strings.Contains(reply.Text, "Reply queued") {
+		if reply.IsError || !strings.Contains(reply.Text, want) {
 			t.Fatalf("reply attempt %d=%#v", attempt, reply)
 		}
 		t.Logf("evidence channel_reply attempt=%d status=%d isError=%v text=%s", attempt, reply.Status, reply.IsError, reply.Text)

@@ -247,15 +247,49 @@ func (s *Service) AgentGlobalSkillAllowed(ctx context.Context, call AgentCallCon
 	return true
 }
 
+// TurnDefaultChannelContext is the channel context a call without an explicit
+// receipt acts on: the Turn's starting channel context. It is only a safe
+// default while every channel message the Turn received (starting batch and
+// live inbox) comes from one conversation and topic. A Turn that also took a
+// message from another group, topic or the private chat refuses the default
+// with the list of its receipts, so the caller names the message instead of
+// the server guessing the first or the latest one.
+func (s *Service) TurnDefaultChannelContext(ctx context.Context, call AgentCallContext) (map[string]any, error) {
+	channelContext, batchErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
+	receipts, err := s.store.TurnChannelReceipts(ctx, call.Task.ID, call.Turn.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.TurnChannelSourcesError(receipts); err != nil {
+		return nil, err
+	}
+	if batchErr != nil {
+		// No channel message started the Turn. One that arrived live is not
+		// the default either; the refusal names it so the call can.
+		if errors.Is(batchErr, sql.ErrNoRows) {
+			if err := store.TurnLiveChannelReceiptsError(receipts); err != nil {
+				return nil, err
+			}
+		}
+		return nil, batchErr
+	}
+	return channelContext, nil
+}
+
 // AgentChannelReceiptID resolves the routed channel receipt delivered to this
 // Turn. It backs the narrow channel MCP: the tool answers the current routed
-// message, so the model never has to reproduce an opaque receipt id.
+// message, so the model never has to reproduce an opaque receipt id. With
+// messages from several conversations or topics it returns the typed
+// refusal listing them.
 func (s *Service) AgentChannelReceiptID(ctx context.Context, claims agentapi.Claims) (string, error) {
 	call, err := s.AgentCallContext(ctx, claims, true)
 	if err != nil {
 		return "", err
 	}
-	channelContext, err := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
+	channelContext, err := s.TurnDefaultChannelContext(ctx, call)
+	if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+		return "", err
+	}
 	if err != nil {
 		return "", ErrAgentCallForbidden
 	}
@@ -305,7 +339,10 @@ func (s *Service) SetAgentChannelReplyDecision(ctx context.Context, claims agent
 			ctx, claims.TaskID, call.Turn.ID, inboundReceiptID,
 		)
 	} else {
-		channelContext, err = s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
+		channelContext, err = s.TurnDefaultChannelContext(ctx, call)
+		if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
+			return err
+		}
 	}
 	if err != nil {
 		return ErrAgentCallForbidden

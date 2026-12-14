@@ -32,7 +32,8 @@ func writeChannelRouteError(writer http.ResponseWriter, fallback string, err err
 		return false
 	}
 	status := http.StatusConflict
-	if routeErr.Code == store.ChannelRouteErrorTargetRequired || routeErr.Code == store.ChannelRouteErrorTargetInvalid {
+	if routeErr.Code == store.ChannelRouteErrorTargetRequired || routeErr.Code == store.ChannelRouteErrorTargetInvalid ||
+		routeErr.Code == store.ChannelRouteErrorReceiptRequired {
 		status = http.StatusBadRequest
 	}
 	targets := routeErr.Targets

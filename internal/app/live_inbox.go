@@ -277,6 +277,9 @@ func liveInboxInjectionText(
 			fmt.Fprintf(&output, "Channel reply receipt: %s (use this with the channel reply API if this message needs a reply)\n", strings.TrimSpace(receipt))
 		}
 		channelContext, _ := message.Payload["channel_context"].(map[string]any)
+		if conversation := liveChannelConversationLabel(channelContext); conversation != "" {
+			fmt.Fprintf(&output, "Channel conversation: %s\n", conversation)
+		}
 		if threadID, _ := channelContext["thread_id"].(string); threadID != "" {
 			fmt.Fprintf(&output, "Channel topic: %s\n", threadID)
 		}
@@ -289,6 +292,36 @@ func liveInboxInjectionText(
 		output.WriteString(liveInboxAttachmentLines(message.Payload, materialized, omitted))
 	}
 	return strings.TrimSpace(output.String())
+}
+
+// liveChannelConversationLabel names the instance and conversation a channel
+// message came from, so messages from the private chat and from several groups
+// (possibly with the same name) stay apart within one Turn.
+func liveChannelConversationLabel(channelContext map[string]any) string {
+	if len(channelContext) == 0 {
+		return ""
+	}
+	text := func(key string) string {
+		value, _ := channelContext[key].(string)
+		return strings.TrimSpace(value)
+	}
+	kind := "group"
+	if text("endpoint") == domain.ChannelEndpointAssistantDM {
+		kind = "Owner private chat"
+	}
+	parts := []string{}
+	if instance := text("instance_name"); instance != "" {
+		parts = append(parts, instance)
+	}
+	if name := text("chat_display_name"); name != "" {
+		kind += " " + name
+	}
+	parts = append(parts, kind)
+	label := strings.Join(parts, " · ")
+	if conversationID := text("conversation_id"); conversationID != "" {
+		label += " (conversation_id=" + conversationID + ")"
+	}
+	return label
 }
 
 func liveInboxSourceLabel(message domain.LiveInboxMessage) string {

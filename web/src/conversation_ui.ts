@@ -65,9 +65,10 @@ function renderConversationItem(item: ConversationItem): string {
   const channelContext = payload.channel_context && typeof payload.channel_context === "object" ? payload.channel_context as Record<string, unknown> : {};
   const actor = channelContext.actor && typeof channelContext.actor === "object" ? channelContext.actor as Record<string, unknown> : {};
   const actorName = String(actor.display_name || "").trim();
-  // Inbound source: instance, group and topic, so two bound groups with the
-  // same name stay distinguishable.
-  const chatName = String(channelContext.chat_display_name || "").trim() ? channelTargetLabel(channelContext, "") : "";
+  // Inbound source: instance, the private chat or the group with its tag, and
+  // the topic, so the private chat and two bound groups with the same name
+  // stay distinguishable in one Turn.
+  const chatName = String(channelContext.chat_display_name || "").trim() || channelContext.endpoint === "assistant_dm" ? channelTargetLabel(channelContext, "", true) : "";
   const sender = actorName ? `${actorName}${chatName ? ` · ${chatName}` : ""}` : item.from_agent_id || item.agent_id || (user ? "owner" : "main");
   const badge = error ? "错误" : tool ? "工具" : routed ? "路由" : actorName ? "渠道" : reasoning ? "思考" : update ? "Update" : "";
   const text = readableConversationText(item);

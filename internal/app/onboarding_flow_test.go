@@ -29,14 +29,90 @@ func (onboardingNamedExecutor) BackendBinary(name string) string {
 
 func newOnboardingTestService(t *testing.T) (*Service, *store.Store) {
 	t.Helper()
+	return newOnboardingTestServiceWithExecutor(t, onboardingNamedExecutor{})
+}
+
+func newOnboardingTestServiceWithExecutor(t *testing.T, executor Executor) (*Service, *store.Store) {
+	t.Helper()
 	ctx := context.Background()
 	db, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := NewService(db, nil, onboardingNamedExecutor{})
+	service := NewService(db, nil, executor)
 	t.Cleanup(func() { _ = service.Shutdown(ctx); _ = db.Close() })
 	return service, db
+}
+
+// onboardingGatedExecutor holds every Turn inside Execute until the test lets
+// it go. The service's own runner then makes every status change of every
+// Turn, from queued through running to the finish; the test only decides when
+// a Turn may leave running, so it never writes a Turn status itself.
+type onboardingGatedExecutor struct {
+	onboardingNamedExecutor
+	entered chan string
+	release chan struct{}
+}
+
+func newOnboardingGatedExecutor() *onboardingGatedExecutor {
+	return &onboardingGatedExecutor{entered: make(chan string), release: make(chan struct{})}
+}
+
+func (e *onboardingGatedExecutor) Execute(ctx context.Context, request ExecutionRequest, _ func(ExecutionEvent)) (ExecutionResult, error) {
+	select {
+	case e.entered <- request.Turn.ID:
+	case <-ctx.Done():
+		return ExecutionResult{}, ctx.Err()
+	}
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+		return ExecutionResult{}, ctx.Err()
+	}
+	return ExecutionResult{Reply: "done", ProviderSessionID: "onboarding-" + request.Task.ID}, nil
+}
+
+// awaitRunning returns once the runner has moved turnID to running and handed
+// it to the executor, which keeps it there until finish.
+func (e *onboardingGatedExecutor) awaitRunning(t *testing.T, db *store.Store, turnID string) domain.Turn {
+	t.Helper()
+	select {
+	case got := <-e.entered:
+		if got != turnID {
+			t.Fatalf("the runner started turn %s, want %s", got, turnID)
+		}
+	case <-time.After(15 * time.Second):
+		turn, _ := db.Turn(context.Background(), turnID)
+		t.Fatalf("turn %s never reached the executor: %+v", turnID, turn)
+	}
+	turn, err := db.Turn(context.Background(), turnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return turn
+}
+
+// finish lets the held Turn return and waits until the runner has settled it,
+// including the follow-up scheduling after the terminal status. A Turn the
+// runner starts after it fails the test: nothing here asks for one.
+func (e *onboardingGatedExecutor) finish(t *testing.T, service *Service, db *store.Store, turnID string) {
+	t.Helper()
+	select {
+	case e.release <- struct{}{}:
+	case <-time.After(15 * time.Second):
+		turn, _ := db.Turn(context.Background(), turnID)
+		t.Fatalf("turn %s is no longer held by the executor: status=%s error=%q", turnID, turn.Status, turn.Error)
+	}
+	waitForTurn(t, db, turnID, domain.TurnSucceeded)
+	idle := make(chan struct{})
+	go func() { service.runWG.Wait(); close(idle) }()
+	select {
+	case <-idle:
+	case started := <-e.entered:
+		t.Fatalf("after turn %s the runner started another turn %s", turnID, started)
+	case <-time.After(15 * time.Second):
+		t.Fatalf("the runner did not settle turn %s", turnID)
+	}
 }
 
 func onboardingBackend(view OnboardingView, id string) OnboardingBackend {
@@ -490,7 +566,8 @@ func TestOnboardingTaskStartLocksPermissionsUntilFirstTurn(t *testing.T) {
 // the later ones alone, whether they are still running or done, and whatever
 // the Agent is configured with now.
 func TestOnboardingRetryIgnoresLaterOwnerTurns(t *testing.T) {
-	service, db := newOnboardingTestService(t)
+	executor := newOnboardingGatedExecutor()
+	service, db := newOnboardingTestServiceWithExecutor(t, executor)
 	ctx := context.Background()
 	service.onboardingLookPathFn = func(name string) (string, error) { return "/opt/cli/" + name, nil }
 	model := addOnboardingProviderModel(t, db, "dsh")
@@ -504,44 +581,14 @@ func TestOnboardingRetryIgnoresLaterOwnerTurns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(turnID string) domain.Turn {
-		t.Helper()
-		turn, err := db.Turn(ctx, turnID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		next := map[domain.TurnStatus]domain.TurnStatus{domain.TurnQueued: domain.TurnPreparing, domain.TurnPreparing: domain.TurnStarting, domain.TurnStarting: domain.TurnRunning}
-		for turn.Status != domain.TurnRunning {
-			from := turn.Status
-			turn.Status, turn.StartedAt = next[from], time.Now().UTC()
-			if err := db.UpdateTurn(ctx, turn, from); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return turn
-	}
-	finish := func(turnID string) {
-		t.Helper()
-		turn := run(turnID)
-		from, now := turn.Status, time.Now().UTC()
-		session := domain.BackendSession{
-			ID: "session-" + turn.ID, TaskID: task.ID, AgentID: "main", WorkspaceID: task.WorkspaceID,
-			Backend: model.Backend, ModelID: model.ID, EnvGroupRevision: 1,
-			Status: "active", CreatedAt: now, LastUsedAt: now,
-		}
-		turn.Status, turn.FinishedAt, turn.BackendSessionID = domain.TurnSucceeded, now, session.ID
-		if err := db.FinishTurn(ctx, turn, from, session, false); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.MarkInboxBatchProcessed(ctx, turn.InboxBatchID, now); err != nil {
-			t.Fatal(err)
-		}
-	}
 	turns, err := db.ListTurns(ctx, task.ID)
 	if err != nil || len(turns) != 1 {
 		t.Fatalf("first turns = %+v %v", turns, err)
 	}
-	finish(turns[0].ID)
+	if first := executor.awaitRunning(t, db, turns[0].ID); first.Status != domain.TurnRunning {
+		t.Fatalf("first turn status = %s", first.Status)
+	}
+	executor.finish(t, service, db, turns[0].ID)
 	if _, err := service.UpdateAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{Filesystem: "workspace-write"}); err != nil {
 		t.Fatal(err)
 	}
@@ -577,11 +624,11 @@ func TestOnboardingRetryIgnoresLaterOwnerTurns(t *testing.T) {
 			t.Fatalf("%s: GET task_id=%q task_error=%q %v", label, view.TaskID, view.TaskError, err)
 		}
 	}
-	if running := run(second.ID); running.Status != domain.TurnRunning {
+	if running := executor.awaitRunning(t, db, second.ID); running.Status != domain.TurnRunning {
 		t.Fatalf("second turn status = %s", running.Status)
 	}
 	retry("second turn running, agent widened")
-	finish(second.ID)
+	executor.finish(t, service, db, second.ID)
 	retry("second turn done, agent widened")
 	if _, err := service.UpdateAgentConfig(ctx, task.ID, "main", UpdateAgentConfigInput{Filesystem: "read-only"}); err != nil {
 		t.Fatal(err)

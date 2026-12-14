@@ -148,7 +148,9 @@ async function warningCases(browser, viewport, lang = "") {
     channels: en ? "Task created, but its channels were not moved" : "任务已创建，但渠道未转移",
     hardware: en ? "Task created, but its hardware settings were not copied" : "任务已创建，但硬件配置未复制",
     other: en ? "Task created, but some settings were not copied" : "任务已创建，但有设置没有复制",
-    changed: en ? "the group bindings changed during the handoff; no group was moved" : "交接期间群绑定已变化，没有转移任何群",
+    changed: en ? "the channel bindings changed during the handoff; no channel was moved" : "交接期间渠道绑定已变化，没有转移任何渠道",
+    // The words an older server used; a page never says them again.
+    oldWords: en ? ["group"] : ["没有转移任何群", "部分群", "绑定了群"],
     unavailable: en ? "the channel service is unavailable" : "渠道服务不可用",
   };
   const LABEL = "飞书 A · 群聊 · 研发群";
@@ -157,41 +159,50 @@ async function warningCases(browser, viewport, lang = "") {
     {name: "hardware only", warnings: ["硬件配置复制失败：disk gone"], has: [say.hardware, "disk gone"], not: [say.channels, say.other]},
     // The server says a binding change after the create without asking to
     // pick again, naming the changed groups as sent (label and ID kept).
-    {name: "channels only", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], has: [say.channels, say.changed, SENT], not: [say.hardware, say.other, "重新选择", "again"], raw: [SENT]},
-    {name: "binding change without groups", warnings: ["渠道配置复制失败：交接期间群绑定已变化，没有转移任何群"], has: [say.channels, say.changed], not: [say.other, "重新选择", "again"]},
+    {name: "channels only", warnings: [`渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道：${SENT}`], has: [say.channels, say.changed, SENT], not: [say.hardware, say.other, "重新选择", "again", ...say.oldWords], raw: [SENT]},
+    {name: "binding change without groups", warnings: ["渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道"], has: [say.channels, say.changed], not: [say.other, "重新选择", "again", ...say.oldWords]},
+    // A server that still says "群" (the handoff may carry the private chat
+    // too) is said in this server's words.
+    {name: "channels only, server saying groups", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], has: [say.channels, say.changed, SENT], not: [say.hardware, say.other, "重新选择", "again", ...say.oldWords], raw: [SENT]},
+    {name: "binding change without groups, server saying groups", warnings: ["渠道配置复制失败：交接期间群绑定已变化，没有转移任何群"], has: [say.channels, say.changed], not: [say.other, "重新选择", "again", ...say.oldWords]},
     // An older server added the pre-create request to pick again; the page
     // says it the same way, without that request.
-    {name: "channels only, older server", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "重新选择", "again"], raw: [LABEL]},
+    {name: "channels only, older server", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "重新选择", "again", ...say.oldWords], raw: [LABEL]},
+    {name: "channels only, pick-again wording", warnings: [`渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道，请重新选择：${LABEL}`], has: [say.channels, say.changed, LABEL], not: [say.hardware, say.other, "重新选择", "again", ...say.oldWords], raw: [LABEL]},
     // Only a known channel detail is said again; a hardware detail, an
     // unknown warning, or a channel detail that only starts like a known
     // one stays as sent.
     {name: "hardware detail like a channel one", warnings: ["硬件配置复制失败：渠道服务不可用"], has: [say.hardware, "渠道服务不可用"], not: [say.channels, "the channel service is unavailable"], raw: ["渠道服务不可用"]},
     {name: "unknown like a known detail", warnings: ["channel destination is not available yet"], has: [say.other, "channel destination is not available yet"], not: ["渠道目标不可用", "the channel destination"]},
     {name: "channel detail longer than a known one", warnings: ["渠道配置复制失败：channel destination is not available yet"], has: [say.channels, "channel destination is not available yet"], not: ["渠道目标不可用", "the channel destination"]},
-    {name: "group-naming detail without groups", warnings: ["渠道配置复制失败：交接期间群绑定已变化，没有转移任何群，请重新选择后再试"], has: [say.channels, "交接期间群绑定已变化，没有转移任何群，请重新选择后再试"], not: en ? [say.changed] : [],
-      raw: ["交接期间群绑定已变化，没有转移任何群，请重新选择后再试"]},
+    {name: "group-naming detail without groups", warnings: ["渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道，请重新选择后再试"], has: [say.channels, "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择后再试"], not: en ? [say.changed] : [],
+      raw: ["交接期间渠道绑定已变化，没有转移任何渠道，请重新选择后再试"]},
     {name: "channel detail named like an object key", warnings: ["渠道配置复制失败：toString"], has: [say.channels, "toString"], not: ["undefined"]},
     {name: "channel detail with more words", warnings: ["渠道配置复制失败：渠道服务不可用（维护中）"], has: [say.channels, "渠道服务不可用（维护中）"], not: en ? [say.unavailable] : [], raw: ["渠道服务不可用（维护中）"]},
     {name: "both", warnings: ["硬件配置复制失败：disk gone", "渠道配置复制失败：渠道服务不可用"], has: [say.hardware, "disk gone", say.channels, say.unavailable], not: [say.other]},
     // The guide's replay of an operation whose handoff did not finish.
-    {name: "replay, picked groups missing", warnings: ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"],
-      has: [say.channels, en ? "some picked groups are not on this Task, and a retry does not move them" : "所选的部分群不在这个任务上，重试不会再次转移"], not: [say.hardware, say.other]},
-    {name: "replay, default choice", warnings: ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移"],
-      has: [say.channels, en ? "this Task holds no channel now" : "这个任务现在没有任何渠道绑定"], not: [say.hardware, say.other]},
+    {name: "replay, picked channels missing", warnings: ["渠道交接没有完成：所选的部分渠道不在这个任务上，重试不会再次转移"],
+      has: [say.channels, en ? "some picked channels are not on this Task, and a retry does not move them" : "所选的部分渠道不在这个任务上，重试不会再次转移"], not: [say.hardware, say.other, ...say.oldWords]},
+    {name: "replay, picked groups missing, server saying groups", warnings: ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"],
+      has: [say.channels, en ? "some picked channels are not on this Task, and a retry does not move them" : "所选的部分渠道不在这个任务上，重试不会再次转移"], not: [say.hardware, say.other, ...say.oldWords]},
+    {name: "replay, default choice", warnings: ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了渠道，交接没有完成；重试不会再次转移"],
+      has: [say.channels, en ? "if the source Task held channels then" : "如果来源任务当时绑定了渠道"], not: [say.hardware, say.other, ...say.oldWords]},
+    {name: "replay, default choice, server saying groups", warnings: ["这个任务现在没有任何渠道绑定：如果来源任务当时绑定了群，交接没有完成；重试不会再次转移"],
+      has: [say.channels, en ? "if the source Task held channels then" : "如果来源任务当时绑定了渠道"], not: [say.hardware, say.other, ...say.oldWords]},
     {name: "unknown", warnings: ["新的提示 something new"], has: [say.other, "新的提示 something new"], not: [say.channels, say.hardware], raw: ["新的提示 something new"]},
     // The start failure line is the first-install branch's to word (start_message).
     {name: "start failure and channels", warnings: ["渠道配置复制失败：渠道服务不可用"], start: "模拟启动失败 start-failed", has: ["模拟启动失败 start-failed", say.channels, say.unavailable], not: [say.hardware],
       raw: ["任务已创建，但首轮未能启动：模拟启动失败 start-failed"]},
-    {name: "start failure and binding change", warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], start: "模拟启动失败 start-failed",
+    {name: "start failure and binding change", warnings: [`渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道：${SENT}`], start: "模拟启动失败 start-failed",
       has: ["模拟启动失败 start-failed", say.channels, say.changed, SENT], not: [say.hardware, "重新选择", "again"],
       raw: ["任务已创建，但首轮未能启动：模拟启动失败 start-failed", SENT]},
     // Without the handoff module (its chunk failed) the warnings are shown as
     // sent, still saying the Task exists.
     {name: "no handoff module", noModule: true, warnings: ["渠道配置复制失败：渠道服务不可用"], has: [en ? "Task created：" : "任务已创建：", "渠道配置复制失败：渠道服务不可用"], not: [say.channels],
       raw: ["渠道配置复制失败：渠道服务不可用"]},
-    {name: "no handoff module, binding change", noModule: true, warnings: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`],
-      has: [en ? "Task created：" : "任务已创建：", `渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`], not: [say.channels, "重新选择", "again"],
-      raw: [`渠道配置复制失败：交接期间群绑定已变化，没有转移任何群：${SENT}`]},
+    {name: "no handoff module, binding change", noModule: true, warnings: [`渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道：${SENT}`],
+      has: [en ? "Task created：" : "任务已创建：", `渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道：${SENT}`], not: [say.channels, "重新选择", "again"],
+      raw: [`渠道配置复制失败：交接期间渠道绑定已变化，没有转移任何渠道：${SENT}`]},
   ];
   for (const item of cases) {
     const label = `${viewport.width}${en ? " en" : ""} ${item.name}`;
@@ -263,7 +274,7 @@ async function refreshCases(browser, viewport, lang = "") {
   const errorIncludes = (page, text) => page.waitForFunction(text => document.querySelector("#task-form [data-form-error]")?.textContent.includes(text), text);
   // The server refuses the next create and, while refusing, applies fn to group id.
   const refuse = (page, fn, id) => page.evaluate(([fn, id]) => window.__createAnswers.push({
-    status: 409, body: {ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"},
+    status: 409, body: {ok: false, error: "channel_route_changed", message: "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择"},
     then: () => window[fn](id),
   }), [fn, id]);
   const afterRefresh = async (page, reads) => page.waitForFunction(count => window.__sourceReads >= count + 2, reads);
@@ -408,7 +419,7 @@ async function guideCases(browser, viewport, lang = "") {
           // __replayStart: how the replay's start went (a queued first
           // message that failed to start answers started:false, start_error).
           return json({ok: true, task: known.task, replayed: true, started: true, start_state: "started", start_message: "任务已创建并启动", ...(window.__replayStart || {}), channel_handoff: {missing_conversation_ids: missing},
-            clone_warnings: missing.length ? ["渠道交接没有完成：所选的部分群不在这个任务上，重试不会再次转移"] : []});
+            clone_warnings: missing.length ? ["渠道交接没有完成：所选的部分渠道不在这个任务上，重试不会再次转移"] : []});
         }
         const mode = window.__modes.shift() || "ok";
         // drop: lost on the way, nothing made. refuse-same: refused for a
@@ -420,15 +431,15 @@ async function guideCases(browser, viewport, lang = "") {
         // operation already made a Task) or "unknown" (a gateway 502).
         if (mode === "held") {
           const answer = await new Promise(resume => { window.__releaseGuide = resume; });
-          if (answer === "refuse") return json({ok: false, error: "channel_route_changed", message: "旧请求：交接期间群绑定已变化"}, 409);
+          if (answer === "refuse") return json({ok: false, error: "channel_route_changed", message: "旧请求：交接期间渠道绑定已变化"}, 409);
           if (answer === "made") return json({ok: false, error: "onboarding_operation_conflict", message: "旧请求：这次引导创建已经保存过", kind: "task", object_id: "t-guide-old"}, 409);
           return json({}, 502);
         }
-        if (mode === "refuse-same") return json({ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"}, 409);
+        if (mode === "refuse-same") return json({ok: false, error: "channel_route_changed", message: "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择"}, 409);
         if (mode === "busy") return json({ok: false, error: "onboarding_operation_in_progress", message: "上一次保存仍在处理，结果还不确定，请稍后重新读取"}, 409);
         if (mode === "refuse") {
           window.__routes[body.source_task_id] = window.__routes[body.source_task_id].map(target => target.conversation_id === ids[0] ? {...target, route_id: target.route_id + "-again"} : target);
-          return json({ok: false, error: "channel_route_changed", message: "交接期间群绑定已变化，没有转移任何群，请重新选择"}, 409);
+          return json({ok: false, error: "channel_route_changed", message: "交接期间渠道绑定已变化，没有转移任何渠道，请重新选择"}, 409);
         }
         const task = {...base, id: `t-guide-${++window.__made}`, code: `task-80${window.__made}`, title: body.title};
         tasks.unshift(task);
@@ -612,7 +623,7 @@ async function guideCases(browser, viewport, lang = "") {
     if (refresh === "fail") await page.evaluate(() => { window.__failSources = 1; });
     const readsBefore = await page.evaluate(() => window.__sourceReads);
     await submit(page);
-    await errorIncludes(page, "交接期间群绑定已变化");
+    await errorIncludes(page, "交接期间渠道绑定已变化");
     await page.waitForFunction(count => window.__sourceReads > count, readsBefore);
     await page.waitForTimeout(300);
     assert.equal(await picked(page), "a1,b1", `${label}: the refresh did not show the same picks`);

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ type multiGroupFixture struct {
 	instanceA, instanceB domain.ChannelInstance
 	groupA1, groupA2     domain.ChannelConversation // same instance, same name
 	groupB1              domain.ChannelConversation // other instance, same name
-	privateA             domain.ChannelConversation
+	privateA, privateB   domain.ChannelConversation // Owner private chats of instances A and B
 	taskOne, taskTwo     domain.Task
 }
 
@@ -84,13 +85,14 @@ func newMultiGroupFixture(t *testing.T) *multiGroupFixture {
 		}
 		return conversation
 	}
-	var groupA, privateA, groupB domain.ChannelEndpoint
+	var groupA, privateA, groupB, privateB domain.ChannelEndpoint
 	f.instanceA, groupA, privateA = makeInstance("飞书 A")
-	f.instanceB, groupB, _ = makeInstance("飞书 B")
+	f.instanceB, groupB, privateB = makeInstance("飞书 B")
 	f.groupA1 = makeConversation(f.instanceA, groupA, "a1", "研发群", "group_qa")
 	f.groupA2 = makeConversation(f.instanceA, groupA, "a2", "研发群", "group_qa")
 	f.groupB1 = makeConversation(f.instanceB, groupB, "b1", "研发群", "group_qa")
 	f.privateA = makeConversation(f.instanceA, privateA, "dm", "", "assistant")
+	f.privateB = makeConversation(f.instanceB, privateB, "dm-b", "", "assistant")
 	return f
 }
 
@@ -302,63 +304,136 @@ func TestMultiGroupTakeoverMovesOnlyTheNamedGroup(t *testing.T) {
 	}
 }
 
-func TestMultiGroupPrivateChatStaysExclusive(t *testing.T) {
+// A Task holds the Owner private chat and groups together. Adding either
+// kind keeps the other bound and asks for the shared-context acknowledgement;
+// a second private chat (another instance) replaces only the first one.
+func TestPrivateChatAndGroupsCoexistAndReplaceOnlyThePrivateChat(t *testing.T) {
 	f := newMultiGroupFixture(t)
-	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupB1.ID, SharedContextAcknowledged: true}); err != nil {
-		t.Fatal(err)
-	}
-	_, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID})
-	routeErr := requireRouteError(t, err, ChannelRouteErrorPrivateExclusive)
-	if len(routeErr.Targets) != 2 {
-		t.Fatalf("private chat refusal must list the groups it would release: %#v", routeErr.Targets)
-	}
-	if got := activeRouteConversations(t, f, f.taskOne.ID); len(got) != 2 {
-		t.Fatalf("refused switch changed routes: %v", got)
-	}
-	// The confirmation names the routes it showed. A group bound after it was
-	// shown is not released; the switch is refused with the current list.
-	routeA1, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupA1.ID)
+	a1, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA1.ID, RequireSharedContextAck: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	routeB1, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupB1.ID)
-	if err != nil {
-		t.Fatal(err)
+	// Private chat joining a Task with a group: shared context, nothing released.
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, RequireSharedContextAck: true})
+	if routeErr := requireRouteError(t, err, ChannelRouteErrorSharedContext); len(routeErr.Targets) != 1 || routeErr.Targets[0].RouteID != a1.Route.ID {
+		t.Fatalf("private chat shared-context refusal targets=%#v", routeErr.Targets)
 	}
-	shown := []string{routeA1.ID}
-	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, ReplaceExclusive: true, ConfirmedReleaseRouteIDs: &shown})
-	if routeErr := requireRouteError(t, err, ChannelRouteErrorPrivateExclusive); len(routeErr.Targets) != 2 {
-		t.Fatalf("stale confirmation refusal targets=%#v", routeErr.Targets)
+	privateA, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, RequireSharedContextAck: true, SharedContextAcknowledged: true})
+	if err != nil || len(privateA.Released) != 0 {
+		t.Fatalf("private chat with groups=%#v err=%v", privateA, err)
 	}
-	if got := activeRouteConversations(t, f, f.taskOne.ID); len(got) != 2 {
-		t.Fatalf("stale confirmation released routes: %v", got)
+	// Group joining a Task with a private chat and a group, both directions.
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupB1.ID, RequireSharedContextAck: true})
+	if routeErr := requireRouteError(t, err, ChannelRouteErrorSharedContext); len(routeErr.Targets) != 2 {
+		t.Fatalf("group shared-context refusal targets=%#v", routeErr.Targets)
 	}
-	shown = []string{routeA1.ID, routeB1.ID}
-	switched, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, ReplaceExclusive: true, ConfirmedReleaseRouteIDs: &shown})
-	if err != nil || len(switched.Released) != 2 {
-		t.Fatalf("explicit switch=%#v err=%v", switched, err)
+	b1, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupB1.ID, RequireSharedContextAck: true, SharedContextAcknowledged: true})
+	if err != nil || len(b1.Released) != 0 {
+		t.Fatalf("group with private chat=%#v err=%v", b1, err)
 	}
-	if got := activeRouteConversations(t, f, f.taskOne.ID); strings.Join(got, ",") != f.privateA.ID {
-		t.Fatalf("routes after switch=%v", got)
+	if got := strings.Join(activeRouteConversations(t, f, f.taskOne.ID), ","); got != f.groupA1.ID+","+f.privateA.ID+","+f.groupB1.ID {
+		t.Fatalf("coexisting routes=%v", got)
 	}
-	var mode string
-	if err := f.database.db.QueryRowContext(f.ctx, `SELECT mode FROM channel_sessions WHERE conversation_id=? AND status='active'`, f.groupA1.ID).Scan(&mode); err != nil || mode != "group_qa" {
-		t.Fatalf("released group session mode=%q err=%v", mode, err)
+	// Idempotent repeat of the private chat keeps the same route.
+	if again, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, RequireSharedContextAck: true}); err != nil || !again.Unchanged || again.Route.ID != privateA.Route.ID {
+		t.Fatalf("private repeat=%#v err=%v", again, err)
 	}
-	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.groupA2.ID, SharedContextAcknowledged: true})
+	// Without a target, a send cannot guess between a private chat and groups.
+	if _, _, err := f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, "", false); err == nil {
+		t.Fatal("a send without a target picked one of several conversations")
+	} else if routeErr := requireRouteError(t, err, ChannelRouteErrorTargetRequired); len(routeErr.Targets) != 3 {
+		t.Fatalf("target-required targets=%#v", routeErr.Targets)
+	}
+	if route, _, err := f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, f.privateA.ID, false); err != nil || route.ID != privateA.Route.ID {
+		t.Fatalf("explicit private target=%#v err=%v", route, err)
+	}
+	if _, _, err := f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, f.privateA.ID, true); err == nil {
+		t.Fatal("a group-only target accepted the private chat")
+	}
+
+	// A second private chat replaces only the first one.
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateB.ID, RequireSharedContextAck: true, SharedContextAcknowledged: true})
+	if routeErr := requireRouteError(t, err, ChannelRouteErrorPrivateExclusive); len(routeErr.Targets) != 1 || routeErr.Targets[0].RouteID != privateA.Route.ID {
+		t.Fatalf("second private chat refusal targets=%#v", routeErr.Targets)
+	}
+	// An older Web client's confirmation also lists the groups it expected
+	// to release. It covers the old private chat, so the bind goes ahead, but
+	// only the private chat is released.
+	stale := []string{privateA.Route.ID, a1.Route.ID}
+	replaced, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateB.ID, ReplaceExclusive: true, ConfirmedReleaseRouteIDs: &stale,
+		RequireSharedContextAck: true, SharedContextAcknowledged: true})
+	if err != nil || len(replaced.Released) != 1 || replaced.Released[0].ID != privateA.Route.ID {
+		t.Fatalf("private chat replacement=%#v err=%v", replaced, err)
+	}
+	if got := strings.Join(activeRouteConversations(t, f, f.taskOne.ID), ","); got != f.groupA1.ID+","+f.groupB1.ID+","+f.privateB.ID {
+		t.Fatalf("routes after replacing the private chat=%v", got)
+	}
+	// The groups kept their routes, subscriptions and sessions.
+	for _, route := range []ChannelRouteBindResult{a1, b1} {
+		var state, mode string
+		if err := f.database.db.QueryRowContext(f.ctx, `SELECT sub.state,session.mode FROM channel_subscriptions sub
+			JOIN channel_sessions session ON session.conversation_id=sub.conversation_id AND session.status='active'
+			WHERE sub.route_id=? AND sub.kind='task_route'`, route.Route.ID).Scan(&state, &mode); err != nil || state != "active" || mode != "task_route" {
+			t.Fatalf("group %s subscription=%q session=%q err=%v", route.Route.ConversationID, state, mode, err)
+		}
+	}
+	var releasedState, releasedMode string
+	if err := f.database.db.QueryRowContext(f.ctx, `SELECT route.state,session.mode FROM channel_task_routes route
+		JOIN channel_sessions session ON session.conversation_id=route.conversation_id AND session.status='active'
+		WHERE route.id=?`, privateA.Route.ID).Scan(&releasedState, &releasedMode); err != nil || releasedState != "superseded" || releasedMode != "assistant" {
+		t.Fatalf("replaced private chat route=%q session=%q err=%v", releasedState, releasedMode, err)
+	}
+	// A confirmation that did not name the current private chat releases nothing.
+	onlyGroups := []string{a1.Route.ID}
+	_, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: f.privateA.ID, ReplaceExclusive: true, ConfirmedReleaseRouteIDs: &onlyGroups,
+		RequireSharedContextAck: true, SharedContextAcknowledged: true})
 	requireRouteError(t, err, ChannelRouteErrorPrivateExclusive)
+	if got := strings.Join(activeRouteConversations(t, f, f.taskOne.ID), ","); got != f.groupA1.ID+","+f.groupB1.ID+","+f.privateB.ID {
+		t.Fatalf("refused switch changed routes=%v", got)
+	}
 }
 
-// Concurrent binds of the private chat and of groups to one Task must never
-// leave both kinds active: each bind checks and inserts in one immediate write
-// transaction.
-func TestMultiGroupConcurrentBindsKeepPrivateChatExclusive(t *testing.T) {
+// Taking the private chat or a group from another Task moves only that
+// conversation: the previous Task keeps its other private chat or groups.
+func TestPrivateChatTakeoverMovesOnlyThatConversation(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	for _, conversationID := range []string{f.privateA.ID, f.groupA1.ID, f.groupA2.ID} {
+		if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: conversationID, SharedContextAcknowledged: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupB1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	one := f.taskOne.ID
+	moved, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.privateA.ID, ExpectedOccupantTaskID: &one,
+		RequireSharedContextAck: true, SharedContextAcknowledged: true})
+	if err != nil || moved.PreviousTaskID != f.taskOne.ID || len(moved.Released) != 0 {
+		t.Fatalf("private takeover=%#v err=%v", moved, err)
+	}
+	if got := strings.Join(activeRouteConversations(t, f, f.taskOne.ID), ","); got != f.groupA1.ID+","+f.groupA2.ID {
+		t.Fatalf("previous Task routes=%v", got)
+	}
+	if got := strings.Join(activeRouteConversations(t, f, f.taskTwo.ID), ","); got != f.groupB1.ID+","+f.privateA.ID {
+		t.Fatalf("new Task routes=%v", got)
+	}
+	moved, err = f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA1.ID, ExpectedOccupantTaskID: &one,
+		RequireSharedContextAck: true, SharedContextAcknowledged: true})
+	if err != nil || moved.PreviousTaskID != f.taskOne.ID || len(moved.Released) != 0 {
+		t.Fatalf("group takeover=%#v err=%v", moved, err)
+	}
+	if got := strings.Join(activeRouteConversations(t, f, f.taskTwo.ID), ","); got != f.groupB1.ID+","+f.privateA.ID+","+f.groupA1.ID {
+		t.Fatalf("new Task routes after group takeover=%v", got)
+	}
+}
+
+// Concurrent binds of private chats and groups to one Task never leave two
+// private chats active: each bind checks and inserts in one immediate write
+// transaction. Groups and one private chat may all end up bound.
+func TestConcurrentBindsKeepOnePrivateChatPerTask(t *testing.T) {
 	f := newMultiGroupFixture(t)
 	for round := 0; round < 10; round++ {
-		conversations := []string{f.privateA.ID, f.groupA1.ID, f.groupA2.ID, f.groupB1.ID}
+		conversations := []string{f.privateA.ID, f.privateB.ID, f.groupA1.ID, f.groupA2.ID, f.groupB1.ID}
 		errs := make(chan error, len(conversations))
 		start := make(chan struct{})
 		for _, conversationID := range conversations {
@@ -373,18 +448,20 @@ func TestMultiGroupConcurrentBindsKeepPrivateChatExclusive(t *testing.T) {
 		close(start)
 		for range conversations {
 			if err := <-errs; err != nil {
-				if _, ok := IsChannelRouteError(err); !ok {
+				if routeErr, ok := IsChannelRouteError(err); !ok || routeErr.Code != ChannelRouteErrorPrivateExclusive {
 					t.Fatalf("round %d unexpected err=%v", round, err)
 				}
 			}
 		}
 		got := activeRouteConversations(t, f, f.taskOne.ID)
-		hasPrivate := false
+		privates := 0
 		for _, conversationID := range got {
-			hasPrivate = hasPrivate || conversationID == f.privateA.ID
+			if conversationID == f.privateA.ID || conversationID == f.privateB.ID {
+				privates++
+			}
 		}
-		if len(got) == 0 || (hasPrivate && len(got) != 1) {
-			t.Fatalf("round %d mixed routes=%v", round, got)
+		if privates != 1 || len(got) != 4 {
+			t.Fatalf("round %d routes=%v privates=%d", round, got, privates)
 		}
 		routes, _ := f.database.ActiveChannelTaskRoutesForTask(f.ctx, f.taskOne.ID)
 		for _, route := range routes {
@@ -529,10 +606,11 @@ func TestMultiGroupMigrationUpgradesLegacyDatabaseAndRestarts(t *testing.T) {
 	}
 }
 
-// A private-chat takeover card releases only the routes its preview listed.
-// A group bound to the Task after the card was shown keeps its binding and
-// the card is refused; a card from before the list was recorded is refused
-// whenever something would be released.
+// A private-chat takeover card releases only the Task's previous private
+// chat, and only when its preview listed it. It also lists the conversations
+// the private chat will share the Task with: a group bound to the Task after
+// the card was shown refuses it, and so does a card from before private chats
+// and groups could coexist (it listed groups for release, or nothing to share).
 func TestPrivateChatTakeoverCardReleasesOnlyWhatItShowed(t *testing.T) {
 	f := newMultiGroupFixture(t)
 	owner, err := f.database.UpsertChannelParticipant(f.ctx, domain.ChannelIdentityLink{
@@ -559,26 +637,36 @@ func TestPrivateChatTakeoverCardReleasesOnlyWhatItShowed(t *testing.T) {
 		return created
 	}
 	// The card was shown while Task two held nothing; A2 is bound afterwards.
-	shownEmpty := action("card-empty", map[string]any{"release_route_ids": []any{}, "occupant_route_id": ""})
-	if _, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID}); err != nil {
+	shownEmpty := action("card-empty", map[string]any{"release_route_ids": []any{}, "shared_route_ids": []any{}, "occupant_route_id": ""})
+	a2, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID})
+	if err != nil {
 		t.Fatal(err)
 	}
-	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, shownEmpty, f.now), ChannelRouteErrorPrivateExclusive)
-	unlisted := action("card-unlisted", map[string]any{"occupant_route_id": ""})
-	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, unlisted, f.now), ChannelRouteErrorPrivateExclusive)
+	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, shownEmpty, f.now), ChannelRouteErrorSharedContext)
+	// A card from before shared_route_ids was recorded showed no sharing.
+	unlisted := action("card-unlisted", map[string]any{"release_route_ids": []any{}, "occupant_route_id": ""})
+	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, unlisted, f.now), ChannelRouteErrorSharedContext)
+	// A card from before coexistence listed the group for release.
+	releasedGroup := action("card-old-release", map[string]any{"release_route_ids": []any{a2.Route.ID}, "occupant_route_id": ""})
+	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, releasedGroup, f.now), ChannelRouteErrorPrivateExclusive)
 	legacy := action("card-legacy", map[string]any{})
 	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, legacy, f.now), ChannelRouteErrorOccupantChanged)
 	if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.groupA2.ID {
 		t.Fatalf("refused cards changed routes: %v", got)
 	}
-	routeA2, err := f.database.ActiveChannelTaskRoute(f.ctx, f.groupA2.ID)
+	// Task two also gets instance B's private chat. The current card names it
+	// for release and A2 for sharing: only the old private chat leaves.
+	privateB, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.privateB.ID, SharedContextAcknowledged: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.database.ActivateChannelTaskRoute(f.ctx, action("card-listed", map[string]any{"release_route_ids": []any{routeA2.ID}, "occupant_route_id": ""}), f.now); err != nil {
+	withoutRelease := action("card-no-release", map[string]any{"release_route_ids": []any{}, "shared_route_ids": []any{a2.Route.ID}, "occupant_route_id": ""})
+	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, withoutRelease, f.now), ChannelRouteErrorPrivateExclusive)
+	current := action("card-current", map[string]any{"release_route_ids": []any{privateB.Route.ID}, "shared_route_ids": []any{a2.Route.ID}, "occupant_route_id": ""})
+	if err := f.database.ActivateChannelTaskRoute(f.ctx, current, f.now); err != nil {
 		t.Fatal(err)
 	}
-	if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.privateA.ID {
+	if got := activeRouteConversations(t, f, f.taskTwo.ID); strings.Join(got, ",") != f.groupA2.ID+","+f.privateA.ID {
 		t.Fatalf("routes after the confirmed takeover: %v", got)
 	}
 }
@@ -599,16 +687,19 @@ func TestPrivateChatTakeoverCardChecksTheSnapshotItShowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	holder := createStoreTestTask(t, f.database)
-	action := func(id, occupant string, releases ...string) domain.ChannelPendingAction {
+	action := func(id, occupant string, shared []string, releases ...string) domain.ChannelPendingAction {
 		t.Helper()
-		listed := []any{}
+		listed, sharing := []any{}, []any{}
 		for _, routeID := range releases {
 			listed = append(listed, routeID)
+		}
+		for _, routeID := range shared {
+			sharing = append(sharing, routeID)
 		}
 		created, err := f.database.CreateChannelPendingAction(f.ctx, domain.ChannelPendingAction{
 			ID: id, InstanceID: f.instanceA.ID, ConversationID: f.privateA.ID, ActorIdentityLinkID: owner.ID,
 			Operation: "takeover", TargetType: "task", TargetID: f.taskTwo.ID, Intent: map[string]any{}, Preview: map[string]any{},
-			Precondition:     map[string]any{"release_route_ids": listed, "occupant_route_id": occupant},
+			Precondition:     map[string]any{"release_route_ids": listed, "shared_route_ids": sharing, "occupant_route_id": occupant},
 			PreconditionHash: "hash-" + id, Status: "pending", ExpiresAt: f.now.Add(time.Hour), CreatedAt: f.now, UpdatedAt: f.now,
 		})
 		if err != nil {
@@ -638,7 +729,7 @@ func TestPrivateChatTakeoverCardChecksTheSnapshotItShowed(t *testing.T) {
 	}
 
 	// Shown while the private chat was free; another Task took it since.
-	shownFree := action("card-free", "")
+	shownFree := action("card-free", "", nil)
 	first, err := f.bind(t, ChannelRouteBindInput{TaskID: holder.ID, ConversationID: f.privateA.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -648,7 +739,7 @@ func TestPrivateChatTakeoverCardChecksTheSnapshotItShowed(t *testing.T) {
 
 	// Shown with that holder; the chat was unbound and bound to the same
 	// Task again, which is a different binding.
-	shownFirst := action("card-first", first.Route.ID)
+	shownFirst := action("card-first", first.Route.ID, nil)
 	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, first.Route.ID, holder.ID, f.now); err != nil {
 		t.Fatal(err)
 	}
@@ -659,28 +750,29 @@ func TestPrivateChatTakeoverCardChecksTheSnapshotItShowed(t *testing.T) {
 	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, shownFirst, f.now), ChannelRouteErrorOccupantChanged)
 	unchanged(second.Route.ID, "")
 
-	// Shown listing group A2 for release; A2 was unbound since, so the
-	// release the card described no longer matches.
-	a2, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID})
+	// Shown listing instance B's private chat for release; it was unbound
+	// since, so the release the card described no longer matches.
+	privateB, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.privateB.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	shownA2 := action("card-a2", second.Route.ID, a2.Route.ID)
-	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, a2.Route.ID, f.taskTwo.ID, f.now); err != nil {
+	shownB := action("card-b", second.Route.ID, nil, privateB.Route.ID)
+	if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, privateB.Route.ID, f.taskTwo.ID, f.now); err != nil {
 		t.Fatal(err)
 	}
-	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, shownA2, f.now), ChannelRouteErrorPrivateExclusive)
+	requireRouteError(t, f.database.ActivateChannelTaskRoute(f.ctx, shownB, f.now), ChannelRouteErrorPrivateExclusive)
 	unchanged(second.Route.ID, "")
 
-	// A card matching the current holder and release list moves the chat.
+	// A card matching the current holder, release list and shared groups
+	// moves the chat and keeps the group.
 	b, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.groupA2.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.database.ActivateChannelTaskRoute(f.ctx, action("card-current", second.Route.ID, b.Route.ID), f.now); err != nil {
+	if err := f.database.ActivateChannelTaskRoute(f.ctx, action("card-current", second.Route.ID, []string{b.Route.ID}), f.now); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(activeRouteConversations(t, f, f.taskTwo.ID), ","); got != f.privateA.ID {
+	if got := strings.Join(activeRouteConversations(t, f, f.taskTwo.ID), ","); got != f.groupA2.ID+","+f.privateA.ID {
 		t.Fatalf("routes after the confirmed takeover: %v", got)
 	}
 	if routes := activeRouteConversations(t, f, holder.ID); len(routes) != 0 {
@@ -788,5 +880,68 @@ func TestCloneSourceRoutesFollowTheDetailOwnerRule(t *testing.T) {
 	}
 	if nobody := listed(""); len(nobody) != 0 {
 		t.Fatalf("routes without an Owner = %#v", nobody)
+	}
+}
+
+// A create handoff can carry the Owner private chat together with groups: the
+// picked conversations move to the new Task, the rest stay, and a target that
+// already holds another private chat refuses the whole handoff instead of
+// releasing that private chat without the Owner's confirmation.
+func TestHandoffMovesThePrivateChatWithPickedGroupsOnly(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	routeOf := map[string]string{}
+	for index, conversation := range []domain.ChannelConversation{f.groupA1, f.privateA, f.groupA2} {
+		bound, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskOne.ID, ConversationID: conversation.ID, SharedContextAcknowledged: index > 0, RequireSharedContextAck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		routeOf[conversation.ID] = bound.Route.ID
+	}
+	privateB, err := f.bind(t, ChannelRouteBindInput{TaskID: f.taskTwo.ID, ConversationID: f.privateB.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeOf[f.privateB.ID] = privateB.Route.ID
+	pick := func(conversations ...domain.ChannelConversation) []ChannelRouteHandoff {
+		items := []ChannelRouteHandoff{}
+		for _, conversation := range conversations {
+			items = append(items, ChannelRouteHandoff{ConversationID: conversation.ID, RouteID: routeOf[conversation.ID]})
+		}
+		return items
+	}
+	sorted := func(taskID string) string {
+		got := activeRouteConversations(t, f, taskID)
+		sort.Strings(got)
+		return strings.Join(got, ",")
+	}
+	join := func(ids ...string) string {
+		sort.Strings(ids)
+		return strings.Join(ids, ",")
+	}
+	// Task Two already holds instance B's private chat: moving instance A's
+	// private chat in would need the Owner's replacement confirmation.
+	_, err = f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, f.taskTwo.ID, pick(f.groupA1, f.privateA), f.now)
+	requireRouteError(t, err, ChannelRouteErrorPrivateExclusive)
+	if sorted(f.taskOne.ID) != join(f.groupA1.ID, f.privateA.ID, f.groupA2.ID) || sorted(f.taskTwo.ID) != f.privateB.ID {
+		t.Fatalf("refused handoff moved something: one=%s two=%s", sorted(f.taskOne.ID), sorted(f.taskTwo.ID))
+	}
+	successor := createStoreTestTask(t, f.database)
+	moved, err := f.database.TransferOwnerChannelTaskRoutes(f.ctx, "multi-owner", f.taskOne.ID, successor.ID, pick(f.privateA, f.groupA1), f.now)
+	if err != nil || len(moved) != 2 {
+		t.Fatalf("handoff=%#v err=%v", moved, err)
+	}
+	if sorted(successor.ID) != join(f.privateA.ID, f.groupA1.ID) || sorted(f.taskOne.ID) != f.groupA2.ID || sorted(f.taskTwo.ID) != f.privateB.ID {
+		t.Fatalf("after handoff: successor=%s one=%s two=%s", sorted(successor.ID), sorted(f.taskOne.ID), sorted(f.taskTwo.ID))
+	}
+	// Unbinding the private chat leaves the group bound.
+	for _, route := range moved {
+		if route.ConversationID == f.privateA.ID {
+			if err := f.database.ExitOwnerChannelTaskRoute(f.ctx, route.ID, successor.ID, f.now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if sorted(successor.ID) != f.groupA1.ID {
+		t.Fatalf("after unbinding the private chat: successor=%s", sorted(successor.ID))
 	}
 }
