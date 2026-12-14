@@ -16,13 +16,21 @@ GOFLAGS (including a value saved with `go env -w`) and NODE_OPTIONS could
 otherwise narrow or skip tests while still exiting 0. The run passes only when
 every step exits 0, the checkout is clean, and HEAD did not move between the
 start and the end, so every step saw the same input. A failing step does not
-stop the others; every failure is reported with its log.
+stop the others; every failure is reported with its log, and a failing Go step
+also lists its failing shards and tests.
+
+SIGINT or SIGTERM stops the run: each running step gets SIGTERM so it can clean
+up (the Go entry stops its shards, the package build removes its temporary
+copy), and whatever is still running after GRACE_SECONDS, or right away on a
+second signal, is killed. The run then exits 128 + the first signal and keeps
+its logs.
 """
 
 import argparse
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -34,6 +42,10 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+GRACE_SECONDS = 30
+# Every process this run starts inherits RUN_MARK=<random value>, so anything
+# still alive at the end is known to belong to this run and nothing else.
+RUN_MARK = "AHA2_RELEASE_CHECK_RUN"
 # The Web unit tests run with node directly, so an npm "node-options" setting
 # cannot add test filters; the package.json script must still match.
 WEB_TEST_SCRIPT = "node --test tests/*.test.mjs"
@@ -64,9 +76,7 @@ def script(*commands):
 
 def steps(go, node, commit, version, web_version, package_dir, notes, go_log_dir):
     tag = f"v{version}"
-    go_release = [sys.executable, "-B", "scripts/test-release-go.py"]
-    if go_log_dir:
-        go_release += ["--log-dir", go_log_dir]
+    go_release = [sys.executable, "-B", "scripts/test-release-go.py", "--log-dir", go_log_dir]
     package = Path(package_dir)
     feishu = package / "plugins/feishu/windows-amd64"
     web_test_script = " ".join(
@@ -121,25 +131,81 @@ class Step:
 
     def poll(self):
         if self.status is None and (status := self.process.poll()) is not None:
-            self.finish(status)
+            self.status = 128 - status if status < 0 else status
+            self.ended = time.monotonic()
         return self.status
 
-    def finish(self, status):
-        # Reap anything the step left behind so "finished" means every
-        # subprocess has ended, not just the top-level shell.
-        self.kill()
-        self.status = 128 - status if status < 0 else status
-        self.ended = time.monotonic()
-
-    def kill(self):
+    def alive(self):
+        """Whether any process is left in the step's own process group."""
+        self.poll()
         try:
-            os.killpg(self.process.pid, signal.SIGKILL)
+            os.killpg(self.process.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def signal(self, signum):
+        try:
+            os.killpg(self.process.pid, signum)
         except ProcessLookupError:
             pass
 
 
-def interrupted(signum, _frame):
-    raise SystemExit(128 + signum)
+def marked_processes(mark):
+    """Processes started under this run: they inherited its RUN_MARK value.
+
+    Some steps start subprocesses in process groups of their own (the Go entry
+    does for every shard, and some tests do), so the step's process group
+    alone does not reach them. Reading /proc/<pid>/environ only works for our
+    own processes, so other users' processes are never matched.
+    """
+    needle = f"\0{RUN_MARK}={mark}\0".encode()
+    found = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if needle in b"\0" + (entry / "environ").read_bytes():
+                command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                found[int(entry.name)] = command.strip()
+        except OSError:
+            continue
+    return found
+
+
+def kill_marked(mark):
+    """Kill and report what is left of this run; returns how many there were."""
+    seen = {}
+    deadline = time.monotonic() + 5
+    while (current := marked_processes(mark)) and time.monotonic() < deadline:
+        for pid, command in sorted(current.items()):
+            if pid not in seen:
+                seen[pid] = command
+                report(f"left running by this run, killing: pid {pid}: {command[:200]}")
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.1)
+    if current:
+        report(f"still running after SIGKILL: {sorted(current)}")
+    return len(seen)
+
+
+def go_failures(log):
+    """Failing shards and tests, with their logs, from the Go step log."""
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    summary = [line for line in lines if re.search(r": exit=[1-9]|coverage mismatch| failed=[1-9]", line)]
+    directory = next((line.split(": ", 1)[1] for line in lines if line.startswith("logs and exit codes: ")), None)
+    if directory and Path(directory).is_dir():
+        for path in sorted(Path(directory).rglob("*.log")):
+            with path.open(encoding="utf-8", errors="replace") as output:
+                for line in output:
+                    if match := re.match(r"\s*--- FAIL: (\S+)", line):
+                        summary.append(f"FAIL {match[1]}  ({path})")
+                    elif match := re.match(r"FAIL\s+(\S+)\s", line):
+                        summary.append(f"FAIL package {match[1]}  ({path})")
+    return summary
 
 
 def main():
@@ -161,6 +227,9 @@ def main():
     if args.package_dir and args.package_dir.exists() and any(args.package_dir.iterdir()):
         parser.error("--package-dir must be empty or missing so no old file is verified")
 
+    signals = []
+    signal.signal(signal.SIGTERM, lambda signum, _frame: signals.append(signum))
+    signal.signal(signal.SIGINT, lambda signum, _frame: signals.append(signum))
     commit, dirty = checkout_state()
     if dirty:
         report("the checkout has uncommitted or untracked files; commit or remove them first:\n" + dirty)
@@ -168,12 +237,11 @@ def main():
     # One build date for the whole run, so the package and the expected Web
     # version agree even across midnight. web-version.sh also proves the tree
     # is clean (no .dirty suffix).
-    env = dict(os.environ, AHA2_BUILD_DATE=time.strftime("%Y%m%d", time.gmtime()))
+    mark = secrets.token_hex(8)
+    env = dict(os.environ, AHA2_BUILD_DATE=time.strftime("%Y%m%d", time.gmtime()), **{RUN_MARK: mark})
     web_version = subprocess.check_output(
         ["bash", "scripts/web-version.sh", version], cwd=ROOT, env=env, encoding="utf-8").strip()
 
-    signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGINT, interrupted)
     started = time.monotonic()
     logs = Path(tempfile.mkdtemp(prefix="aha2-release-check-", dir=args.log_dir or os.environ.get("TMPDIR")))
     work = Path(tempfile.mkdtemp(prefix="aha2-release-work-", dir=os.environ.get("TMPDIR")))
@@ -181,43 +249,99 @@ def main():
     report(f"commit {commit}, version {version}, web version {web_version}")
     running = []
     ok = False
+    leftovers = 0
     try:
-        bodies = steps(go, node, commit, version, web_version, package_dir, work / "release-notes.md",
-                       str(logs) if args.log_dir else None)
+        bodies = steps(go, node, commit, version, web_version, package_dir, work / "release-notes.md", logs)
         for name, body in bodies.items():
-            running.append(Step(name, body, logs / f"{name}.log", env))
+            if signals:
+                break
+            # Each step gets its own temporary directory inside the run's work
+            # directory, so whatever a step leaves there (go build directories
+            # of a killed go command, files of tests that do not clean up) is
+            # removed with the run and nothing is left in the shared TMPDIR.
+            temp = work / "tmp" / name
+            temp.mkdir(parents=True)
+            step_env = dict(env, TMPDIR=str(temp), GOTMPDIR=str(temp))
+            running.append(Step(name, body, logs / f"{name}.log", step_env))
             report(f"{name}: started")
         # Poll every step on each pass so each one gets its own end time.
         pending = list(running)
-        while pending:
+        while pending and not signals:
             for step in list(pending):
                 if step.poll() is not None:
                     pending.remove(step)
                     report(f"{step.name}: exit={step.status} wall={step.ended - step.started:.2f}s")
                     (logs / f"{step.name}.exit").write_text(f"{step.status}\n")
+                    if step.alive():
+                        report(f"{step.name}: processes left in its process group; killing them")
+                        step.signal(signal.SIGKILL)
+                        leftovers += 1
             if pending:
                 time.sleep(0.2)
-        failed = [step for step in running if step.status]
-        for step in failed:
-            report(f"--- {step.name} failed; last lines of {step.log}:")
-            report("\n".join(step.log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]))
-        end_commit, end_dirty = checkout_state()
-        if (end_commit, end_dirty) != (commit, ""):
-            report(f"the checkout changed during the run (HEAD {end_commit}); the result does not count:\n"
-                   + end_dirty)
-        ok = not failed and (end_commit, end_dirty) == (commit, "")
+        if signals:
+            report(f"{signal.Signals(signals[0]).name}: stopping the running steps")
+            stop(running, signals)
+        else:
+            failed = [step for step in running if step.status]
+            for step in failed:
+                report(f"--- {step.name} failed; last lines of {step.log}:")
+                report("\n".join(step.log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]))
+                if step.name == "go":
+                    summary = go_failures(step.log)
+                    report("--- failing Go shards and tests:")
+                    report("\n".join(summary[:40]) if summary else "(none found; read the log above)")
+                    if len(summary) > 40:
+                        report(f"... and {len(summary) - 40} more lines")
+            end_commit, end_dirty = checkout_state()
+            if (end_commit, end_dirty) != (commit, ""):
+                report(f"the checkout changed during the run (HEAD {end_commit}); the result does not count:\n"
+                       + end_dirty)
+            ok = not failed and (end_commit, end_dirty) == (commit, "")
     finally:
         for step in running:
-            if step.status is None:
-                step.kill()
+            if step.status is None:  # only after an error in this script
+                step.signal(signal.SIGKILL)
                 step.process.wait()
+                step.poll()
+        # Steps can start process groups of their own (every Go shard runs in
+        # one), which outlive the step's group if nothing stops them.
+        leftovers += kill_marked(mark)
+        if leftovers and not signals:
+            report("processes outlived the step that started them; the result does not count")
         shutil.rmtree(work, ignore_errors=True)
+        ok = ok and not leftovers and not signals
         if args.log_dir or not ok:
             report(f"logs and exit codes: {logs}")
         else:
             shutil.rmtree(logs, ignore_errors=True)
-        report(f"release checks: {'PASS' if ok else 'FAIL'} wall={time.monotonic() - started:.2f}s")
+        result = (f"CANCELLED ({signal.Signals(signals[0]).name})" if signals
+                  else "PASS" if ok else "FAIL")
+        report(f"release checks: {result} wall={time.monotonic() - started:.2f}s")
+    if signals:
+        return 128 + signals[0]
     return 0 if ok else 1
+
+
+def stop(running, signals):
+    """Give every step GRACE_SECONDS to clean up after SIGTERM, then kill it.
+
+    A second signal skips the rest of the wait.
+    """
+    first = len(signals)
+    live = [step for step in running if step.alive()]
+    for step in live:
+        step.signal(signal.SIGTERM)
+    deadline = time.monotonic() + GRACE_SECONDS
+    while live and time.monotonic() < deadline and len(signals) == first:
+        time.sleep(0.2)
+        live = [step for step in live if step.alive()]
+    for step in live:
+        report(f"{step.name}: still running after SIGTERM; killing its process group")
+        step.signal(signal.SIGKILL)
+    for step in running:
+        step.process.wait()
+        step.poll()
+        (step.log.parent / f"{step.name}.exit").write_text(f"{step.status}\n")
 
 
 if __name__ == "__main__":
