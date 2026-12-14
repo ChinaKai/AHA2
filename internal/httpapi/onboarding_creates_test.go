@@ -75,6 +75,7 @@ func newOnboardingCreateFixture(t *testing.T) *onboardingCreateFixture {
 	}
 	appService := app.NewService(database, secretStore, app.StubExecutor{})
 	appService.SetWorkspacePreparer(execution.WorkspacePreparer{})
+	stopOnboardingTurns(t, appService)
 	authService := auth.NewService(database, "setup-test", time.Hour)
 	fixture.app = appService
 	fixture.server = New(Config{Store: database, Auth: authService, App: appService, Secrets: secretStore})
@@ -84,6 +85,25 @@ func newOnboardingCreateFixture(t *testing.T) *onboardingCreateFixture {
 	fixture.client = newCookieClient(t)
 	fixture.csrf = registerOwner(t, fixture.client, fixture.url)
 	return fixture
+}
+
+// stopOnboardingTurns stops the service's background Turns when the test
+// ends. A Turn runs on with real Git after the request that started it: one
+// still preparing appends to the workspace's .git/info/exclude and writes the
+// Task's context, so it would write into the temporary directories while they
+// are removed, and into the database after it is closed. Cleanups run last in,
+// first out: registered after the database and directories and before the
+// HTTP server, Shutdown runs once the server has finished its requests and
+// waits (bounded) for every Turn to return, before the database is closed.
+func stopOnboardingTurns(t *testing.T, service *app.Service) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := service.Shutdown(ctx); err != nil {
+			t.Errorf("stop the app service's Turns: %v", err)
+		}
+	})
 }
 
 type onboardingReply struct {
