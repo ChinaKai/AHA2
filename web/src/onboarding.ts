@@ -1007,7 +1007,9 @@ export class OnboardingChecklist {
   private checkedTaskID = "";
   // The Task's conversation sat at its newest message when the guide's
   // dialog opened over it (which takes the bar above the Task away).
-  private listPinned = false;
+  // The Task whose conversation was at its newest message when the guide
+  // opened over it ("" when none).
+  private listPinned = "";
   private flow: FlowState | null = savedFlow();
   private spot: Spotlight | null = null;
   private observer: MutationObserver | null = null;
@@ -1677,9 +1679,10 @@ export class OnboardingChecklist {
    * the palette or Settings is explicit and stays open whatever the read says.
    */
   open(fromBar = false): void {
-    // Before the bar goes (the conversation grows, then shrinks back when
-    // the bar returns): whether the reader was at the newest message.
-    this.listPinned = this.parked && conversationAtEnd();
+    // Before the bar goes, or before it first comes (the conversation grows
+    // or shrinks when the dialog closes): whether the reader was at the
+    // newest message, and of which Task.
+    this.listPinned = this.barTaskID && conversationAtEnd() ? this.barTaskID : "";
     this.claimTab();
     this.manual = this.asked = true;
     this.offered = false;
@@ -1905,11 +1908,12 @@ export class OnboardingChecklist {
     this.suppressed = true;
     this.dialog?.close();
     this.setParked(true);
-    // The bar is back above the Task and the conversation lost its height
-    // again: one that was at its newest message stays there. A reader
-    // further up keeps the position as it is.
-    if (this.listPinned) keepConversationAtEnd();
-    this.listPinned = false;
+    // The bar is (back) above the Task and the conversation lost height: one
+    // that was at its newest message stays there, on the same Task only (a
+    // destination opens a page of its own). A reader further up keeps the
+    // position as it is.
+    if (!destination && this.listPinned && this.listPinned === this.barTaskID) keepConversationAtEnd();
+    this.listPinned = "";
     if (destination) this.navigation.open(destination);
   }
 
@@ -2371,9 +2375,10 @@ export class OnboardingChecklist {
       // A walk checks the real state again on every page it reaches.
       void this.refresh();
     }
-    // The first Task opened by this tab's unfinished guide gets its tour; a
-    // finished guide (reopened, then hidden) only tours it from its Open.
-    if (this.barPage === "task-first" && this.parked && !this.parkedDone && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
+    // The first Task reached on this tab's unfinished guide's task walk (it
+    // made it) gets its tour. Any other way there (the Tasks list with the
+    // guide only hidden, a finished guide) tours it from the guide's Open.
+    if (this.barPage === "task-first" && this.parked && !this.parkedDone && !this.dismissed && !this.released && this.flow?.flow === "task"
       && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     this.barMarkup = this.barHTML();
     if (this.barMarkup) this.ensureStyles();
@@ -2391,7 +2396,7 @@ export class OnboardingChecklist {
     const page = this.pageFor(this.barView, this.barTaskID);
     if (page !== this.barPage) {
       this.barPage = page;
-      if (page === "task-first" && this.parked && !this.parkedDone && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
+      if (page === "task-first" && this.parked && !this.parkedDone && !this.dismissed && !this.released && this.flow?.flow === "task"
         && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     }
     if (this.barHTML() !== this.barMarkup) this.navigation.returnChanged();

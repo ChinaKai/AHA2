@@ -23,8 +23,9 @@ const browser = await launchBrowser();
 const firstTask = {id: "task_a", code: "task-001", project_id: "project_a", workspace_id: "workspace_a", title: "Look around", status: "waiting_user",
   current_goal: "Look around", created_at: now(), updated_at: now()};
 // The interface language comes from the server's general settings.
-function seed(language = "zh-CN") {
+function seed(language = "zh-CN", {dismissed = false} = {}) {
   reset({language});
+  if (dismissed) mock.dismissedAt = now();
   Object.assign(mock.pet, {enabled: true, activated: true, model: true, name: "Pip", introStatus: "done", intro: "Hi"});
   mock.projects.push({id: "project_a", name: "Alpha", project_type: "git", created_at: now(), updated_at: now()});
   mock.workspaces.push({id: "workspace_a", project_id: "project_a", name: "Main", root_path: "/srv/a", transport: "native", locality: "local", health: "ready",
@@ -335,6 +336,61 @@ try {
     await context.close();
   }
 
+  // 4b. A finished guide and no bar: the first task opened from the Tasks
+  // list (no bar above it), the conversation at its newest message or
+  // scrolled back, the tour seen or not. The guide from the palette, then
+  // Open in its summary on the same task: the bar comes up above the Task
+  // for the first time and the conversation loses height. One at its newest
+  // message stays there (the newest message in view), one scrolled back
+  // keeps its place, through area 1, Skip or Finish, and after.
+  for (const [viewport, language, words, reading, seen] of [
+    [{width: 390, height: 800}, "en-US", en, false, false], [{width: 390, height: 800}, "en-US", en, false, true],
+    [{width: 390, height: 800}, "en-US", en, true, true], [{width: 1912, height: 912}, "zh-CN", zh, false, true]]) {
+    const label = `${viewport.width}x${viewport.height} no bar, ${reading ? "scrolled back" : "at the newest message"}, tour ${seen ? "seen" : "never seen"}`;
+    seed(language, {dismissed: true});
+    const {context, page} = await open(viewport, language);
+    // Straight onto the Tasks list (a hash set while the app still starts
+    // may be lost).
+    if (seen) await context.addInitScript(() => localStorage.setItem("aha2.onboarding.tour-seen", "1"));
+    await page.goto(`${url}#tasks`);
+    await page.locator(`.task-card[data-task="${firstTask.id}"] [data-task-open]`).click();
+    await page.locator("#message-form").waitFor();
+    await page.waitForFunction(() => [...document.querySelectorAll("#conversation-list *")].some(element => !element.children.length && element.textContent.includes("Message 80:")));
+    await delay(500);
+    if (reading) {
+      // A real wheel: a task just opened keeps a list set by script at its
+      // newest message.
+      const box = await page.locator("#conversation-list").boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.wheel(0, -1500);
+      await delay(600);
+    }
+    const base = await snapshot(page);
+    assert.equal(await page.locator(".onboarding-return-bar").count(), 0, `${label}: no bar to start with`);
+    const [, top, gap] = base.scrolls["div#conversation-list.messages"];
+    if (reading) assert.ok(top > 0 && gap > 2 && !base.lastShown, `${label}: ${JSON.stringify(base)}`);
+    else assert.ok(top > 0 && gap <= 2 && base.lastShown, `${label}: ${JSON.stringify(base)}`);
+    const moved = {barChanged: reading ? "top" : true};
+    await page.keyboard.press("Control+k");
+    await page.locator("#command-palette-input").fill("setup");
+    await page.locator("#command-palette-input").press("Enter");
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-summary-task").click();
+    await waitStep(page, words.chat, `${label} area 1`);
+    await page.locator(".onboarding-return-bar").waitFor();
+    await settled(page, base, `${label} area 1`, moved);
+    if (seen) {
+      await bubble(page).getByRole("button", {name: words.skip, exact: true}).click();
+    } else {
+      for (const title of [words.composer, words.status, words.panel, words.extend]) await nextTo(page, title, words.next);
+      await settled(page, base, `${label} area 5`, moved);
+      await bubble(page).getByRole("button", {name: words.done, exact: true}).click();
+    }
+    await page.locator(".ob-spot").waitFor({state: "detached"});
+    await settled(page, base, `${label} after the tour`, moved);
+    assert.deepEqual(page.errors, [], `${label}: page errors`);
+    await context.close();
+  }
+
   // 5. Buttons the page does not show: the step lights the rest; with none
   // of them it says the area is not shown, dims nothing and scrolls nothing.
   {
@@ -362,7 +418,7 @@ try {
     await context.close();
   }
 
-  console.log("Onboarding tour panel passed (steps 4 and 5 light the title bar's buttons and never the side panel: at 1912x912, 1024x768, 820x700 and 390x800 nothing scrolls, the closed panel stays outside the screen and off the conversation through Next, one Next from 4 to 5, Finish and after; an open panel (split and overlay) stays as left through Hide/Resume, 4, 5 and Finish; Return to setup and back on the same task with the conversation at its newest message (1912x912, 390x800; the newest message stays in view) or scrolled back (its place kept), Skip from 4; missing buttons left out and none at all reported without scrolling; the bar and the end of the tour promise nothing about the task running)");
+  console.log("Onboarding tour panel passed (steps 4 and 5 light the title bar's buttons and never the side panel: at 1912x912, 1024x768, 820x700 and 390x800 nothing scrolls, the closed panel stays outside the screen and off the conversation through Next, one Next from 4 to 5, Finish and after; an open panel (split and overlay) stays as left through Hide/Resume, 4, 5 and Finish; Return to setup and back on the same task with the conversation at its newest message (1912x912, 390x800; the newest message stays in view) or scrolled back (its place kept), Skip from 4; the same with a finished guide and no bar before (390x800 seen and never seen, scrolled back; 1912x912); missing buttons left out and none at all reported without scrolling; the bar and the end of the tour promise nothing about the task running)");
 } finally {
   await browser.close();
   await server.close();

@@ -301,7 +301,37 @@ try {
     await context.close();
   }
 
-  // 5. No task: the summary offers no Open.
+  // 5. An existing first task, the guide unfinished and the tour never seen:
+  // the guide opened, then only hidden (no task walk), and the task opened
+  // from the Tasks list brings no tour, nor does a reload. Open in the
+  // guide's summary then takes it from area 1 (not as a replay).
+  for (const [viewport, language, words] of [[{width: 1912, height: 912}, "zh-CN", zh], [{width: 820, height: 700}, "en-US", en], [{width: 390, height: 800}, "en-US", en]]) {
+    const label = `${viewport.width}x${viewport.height} unfinished guide hidden`;
+    seed(language, {task: true});
+    const {context, page} = await newPage(viewport, language);
+    await page.goto(url);
+    // With a task already there the guide may not show by itself.
+    await dialog(page).waitFor({timeout: 3000}).catch(() => {});
+    if (!await dialog(page).count()) await openGuide(page);
+    await dialog(page).locator("#onboarding-park").click();
+    await bar(page).waitFor();
+    await openFromList(page, "task_a");
+    await assertNoTour(page, `${label}, list open`);
+    await reloadTask(page);
+    await assertNoTour(page, `${label}, reload`);
+    assert.equal(await seenMark(page), null);
+    await bar(page).getByRole("button", {name: words.back}).click();
+    await openFromSummary(page);
+    await waitStep(page, words.chat, `${label}, Open`);
+    assert.equal(await progress(page), words === zh ? "第 1 / 5 步" : "Step 1 of 5");
+    assert.match(await bar(page).innerText(), words === zh ? /首个任务导览中，随时可以跳过。/ : /Touring your first task\. Skip any time\./, `${label}, Open bar`);
+    assert.equal(mock.dismissedAt, null, `${label}: the guide stays unfinished`);
+    assert.deepEqual(page.writes, [], `${label}: writes`);
+    assert.deepEqual(page.errors, []);
+    await context.close();
+  }
+
+  // 6. No task: the summary offers no Open.
   seed("zh-CN", {dismissed: true});
   {
     const {context, page} = await newPage({width: 1912, height: 912}, "zh-CN");
@@ -313,7 +343,7 @@ try {
     await context.close();
   }
 
-  console.log("Onboarding tour replay passed (first tour by itself once after the first task is created; Open in the summary and step 3's Open first task take it from area 1 every time: on the open task, after Skip, after Finish, twice in a row with the guide finished, never seen and seen, at 1912x912, 820x700 and 390x800; the Tasks list and reloads bring none back (also with a finished guide hidden and the tour never seen) and a reload mid-tour keeps its area; Hide/Resume; the bar words a replay and its end by the guide's state; areas 4 and 5 leave the grid still; no task, no Open; no storage deleted, nothing written but the create and the finish)");
+  console.log("Onboarding tour replay passed (first tour by itself once after the first task is created; Open in the summary and step 3's Open first task take it from area 1 every time: on the open task, after Skip, after Finish, twice in a row with the guide finished, never seen and seen, at 1912x912, 820x700 and 390x800; the Tasks list and reloads bring none back (also with the guide hidden, finished or not, and the tour never seen; at 1912x912, 820x700 and 390x800) and a reload mid-tour keeps its area; Hide/Resume; the bar words a replay and its end by the guide's state; areas 4 and 5 leave the grid still; no task, no Open; no storage deleted, nothing written but the create and the finish)");
 } finally {
   await browser.close();
   await server.close();
