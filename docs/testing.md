@@ -34,9 +34,11 @@ python3 -B scripts/test-release.py --version 0.5.672
 | --- | --- |
 | go | `scripts/test-release-go.py`（上一节的全仓 Go 全量，不用缓存结果，分片对账） |
 | vet | `go vet ./...` |
-| web | `node scripts/build-web.mjs`，然后 `npm test --prefix web`（完整单测） |
+| web | `node scripts/build-web.mjs`，然后在 `web/` 下跑 `node --test tests/*.test.mjs`（完整单测，即 `npm test` 的命令） |
 | notes | `scripts/build-release-notes.py v<版本>` 输出非空，然后 `scripts/test_build_release_notes.py` |
 | package | `scripts/build-windows-package.sh --version <版本>`（包内 Web 构建测试、飞书插件测试和 vet），然后 `scripts/verify-windows-package.mjs` 按 manifest 逐个核对包内文件 |
+
+继承来的环境变量不能筛减用例。`GOFLAGS`（包括用 `go env -w` 存下的默认值）里的 `-run` 和 `NODE_OPTIONS` 里的 `--test-name-pattern`、`--test-skip-pattern` 都会让测试少跑却照样返回 0。所以 go、vet 和打包里的 Go 命令都用 `GOFLAGS=" "`（一个空格能盖过 `go env -w` 的值，不改机器设置），Web 单测和包内 Web 构建测试去掉 `NODE_OPTIONS`、`NODE_TEST_CONTEXT` 后直接用 node 跑，不经 npm，npmrc 里的 `node-options` 也带不进来。入口先核对 `web/package.json` 的 `test` 脚本仍是 `node --test tests/*.test.mjs`，不一致就失败，提示同步入口。打包里的飞书插件测试先用 `go test -list` 列出每个有测试的包的用例，再按 `go test -json` 的事件逐个对账：列出的每个用例都要真的跑过，少跑、多跑、重复、零用例、失败都会让打包失败，不只看 `ok` 或退出码。
 
 前提：检出必须干净（没有未提交或未跟踪的文件），`web/node_modules` 已装好。入口启动时记下 HEAD，结束时再查一次；HEAD 变了或工作区变脏，整轮不算通过。Web 版本号由同一次运行固定日期后算出，验包时要求包里的 `web_version` 与它一致，带 `.dirty` 的包验不过。
 

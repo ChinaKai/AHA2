@@ -10,11 +10,13 @@ The steps are the ones a release has to pass before its tag is pushed:
   package  real Windows package build (it runs its own Web build test and the
            Feishu plugin tests and vet), then verify-windows-package.mjs
 
-Each step runs exactly the command a release would run by hand, in its own
-process group with its own log. The run passes only when every step exits 0,
-the checkout is clean, and HEAD did not move between the start and the end, so
-every step saw the same input. A failing step does not stop the others; every
-failure is reported with its log.
+Each step runs the command a release would run by hand, in its own process
+group with its own log. Test and vet commands run without inherited filters:
+GOFLAGS (including a value saved with `go env -w`) and NODE_OPTIONS could
+otherwise narrow or skip tests while still exiting 0. The run passes only when
+every step exits 0, the checkout is clean, and HEAD did not move between the
+start and the end, so every step saw the same input. A failing step does not
+stop the others; every failure is reported with its log.
 """
 
 import argparse
@@ -32,6 +34,9 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+# The Web unit tests run with node directly, so an npm "node-options" setting
+# cannot add test filters; the package.json script must still match.
+WEB_TEST_SCRIPT = "node --test tests/*.test.mjs"
 
 
 def report(message):
@@ -47,9 +52,13 @@ def checkout_state():
 
 
 def script(*commands):
-    """Join commands into one bash script that stops at the first failure."""
+    """Join commands into one bash script that stops at the first failure.
+
+    A list is quoted word by word; a string is a shell line used as it is.
+    """
     return "set -euo pipefail\n" + "\n".join(
-        " ".join(shlex.quote(str(part)) for part in command) for command in commands
+        command if isinstance(command, str) else " ".join(shlex.quote(str(part)) for part in command)
+        for command in commands
     )
 
 
@@ -60,12 +69,19 @@ def steps(go, node, commit, version, web_version, package_dir, notes, go_log_dir
         go_release += ["--log-dir", go_log_dir]
     package = Path(package_dir)
     feishu = package / "plugins/feishu/windows-amd64"
+    web_test_script = " ".join(
+        shlex.quote(part) for part in [node, "-p", 'require("./web/package.json").scripts.test'])
     return {
         "go": script(go_release),
-        "vet": script([go, "vet", "./..."]),
+        # A single space overrides GOFLAGS from the environment and from go env.
+        "vet": script(["env", "GOFLAGS= ", go, "vet", "./..."]),
         "web": script(
             [node, "scripts/build-web.mjs"],
-            [shutil.which("npm") or "npm", "test", "--prefix", "web"],
+            f'[ "$({web_test_script})" = {shlex.quote(WEB_TEST_SCRIPT)} ] || '
+            '{ echo "web/package.json has a new test script; update WEB_TEST_SCRIPT" >&2; exit 1; }',
+            "cd web",
+            # NODE_OPTIONS can carry --test-name-pattern or --test-skip-pattern.
+            f"env -u NODE_OPTIONS -u NODE_TEST_CONTEXT {shlex.quote(node)} --test tests/*.test.mjs",
         ),
         # The notes go to a file so the log stays short; an empty result fails
         # like it does in the Release workflow.
