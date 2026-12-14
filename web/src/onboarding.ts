@@ -107,9 +107,6 @@ const copy: Record<string, Record<string, string>> = {
     "taskHint": "在任务页按高亮点「创建任务」，确认项目、工作区、模型和运行方式，填好内容后由你确认创建。",
     "taskCreated": "首个任务已创建：{title}",
     "openTask": "打开首个任务",
-    "summaryOpenTask": "打开任务",
-    "summaryTourTake": "体验导览",
-    "summaryTourReplay": "重新体验导览",
     "nextReady": "下一步：准备就绪",
     "summary": "已经配好的",
     "summaryModel": "模型",
@@ -119,6 +116,7 @@ const copy: Record<string, Record<string, string>> = {
     "summaryNone": "未设置",
     "summaryPetNone": "未唤醒",
     "sayHello": "和宠物打招呼",
+    "open": "打开",
     "finish": "完成引导",
     "confirmTitle": "完成首装引导？",
     "confirmBody": "完成后首装引导会关闭，不再自动弹出。以后想再看，随时可以点左下角设置 ⚙ →「打开首装引导」，或按 {key} 搜索「首装引导」重新打开。",
@@ -357,9 +355,6 @@ const copy: Record<string, Record<string, string>> = {
     "taskHint": "On the Tasks page, follow the highlights: choose Create Task, check the project, workspace, model and run settings, fill in what to do, and create it yourself.",
     "taskCreated": "First task created: {title}",
     "openTask": "Open first task",
-    "summaryOpenTask": "Open task",
-    "summaryTourTake": "Take the tour",
-    "summaryTourReplay": "Replay the tour",
     "nextReady": "Next: Ready",
     "summary": "What's set up",
     "summaryModel": "Model",
@@ -369,6 +364,7 @@ const copy: Record<string, Record<string, string>> = {
     "summaryNone": "Not set",
     "summaryPetNone": "Not awake",
     "sayHello": "Say hello to your pet",
+    "open": "Open",
     "finish": "Finish setup",
     "confirmTitle": "Finish the setup guide?",
     "confirmBody": "The guide closes and won't open by itself again. To see it later, choose Settings ⚙ at the bottom left → Open setup checklist, or press {key} and search for “setup”.",
@@ -561,8 +557,8 @@ interface FlowState {
   paused: boolean;
   /** Information steps the owner moved past with Next. */
   seen: string[];
-  /** The first-task tour taken again on purpose from the guide's summary:
-   * it runs whether or not the tour was seen before. */
+  /** The first-task tour opened again from the guide after it was seen:
+   * it runs past the seen mark until its own Finish or Skip. */
   replay?: boolean;
 }
 
@@ -919,6 +915,21 @@ function all(...selectors: string[]): Element[] {
   return selectors.flatMap(selector => [...document.querySelectorAll(selector)]);
 }
 
+// The open Task's conversation list scrolled to its newest message.
+function conversationAtEnd(): boolean {
+  const list = query("#conversation-list");
+  return Boolean(list && list.scrollHeight - list.scrollTop - list.clientHeight <= 2);
+}
+
+// Back at the newest message, now and once the page has laid out again.
+function keepConversationAtEnd(): void {
+  const list = query("#conversation-list");
+  if (!list) return;
+  const pin = () => { if (list.isConnected) list.scrollTop = list.scrollHeight; };
+  pin();
+  requestAnimationFrame(() => { pin(); requestAnimationFrame(pin); });
+}
+
 interface WalkStep {
   id: string;
   title: string;
@@ -994,9 +1005,9 @@ export class OnboardingChecklist {
   private startChecking = "";
   private barPlace = "";
   private checkedTaskID = "";
-  // The first Task opened from the summary with "Open task": no tour starts
-  // by itself on it in this page.
-  private tourHeld = "";
+  // The Task's conversation sat at its newest message when the guide's
+  // dialog opened over it (which takes the bar above the Task away).
+  private listPinned = false;
   private flow: FlowState | null = savedFlow();
   private spot: Spotlight | null = null;
   private observer: MutationObserver | null = null;
@@ -1666,6 +1677,9 @@ export class OnboardingChecklist {
    * the palette or Settings is explicit and stays open whatever the read says.
    */
   open(fromBar = false): void {
+    // Before the bar goes (the conversation grows, then shrinks back when
+    // the bar returns): whether the reader was at the newest message.
+    this.listPinned = this.parked && conversationAtEnd();
     this.claimTab();
     this.manual = this.asked = true;
     this.offered = false;
@@ -1891,6 +1905,11 @@ export class OnboardingChecklist {
     this.suppressed = true;
     this.dialog?.close();
     this.setParked(true);
+    // The bar is back above the Task and the conversation lost its height
+    // again: one that was at its newest message stays there. A reader
+    // further up keeps the position as it is.
+    if (this.listPinned) keepConversationAtEnd();
+    this.listPinned = false;
     if (destination) this.navigation.open(destination);
   }
 
@@ -2352,9 +2371,10 @@ export class OnboardingChecklist {
       // A walk checks the real state again on every page it reaches.
       void this.refresh();
     }
-    // The first Task opened by this tab's guide gets its tour.
-    if (this.barPage === "task-first" && this.parked && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
-      && this.tourHeld !== this.barTaskID && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
+    // The first Task opened by this tab's unfinished guide gets its tour; a
+    // finished guide (reopened, then hidden) only tours it from its Open.
+    if (this.barPage === "task-first" && this.parked && !this.parkedDone && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
+      && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     this.barMarkup = this.barHTML();
     if (this.barMarkup) this.ensureStyles();
     if (this.flow) this.scheduleSync();
@@ -2371,8 +2391,8 @@ export class OnboardingChecklist {
     const page = this.pageFor(this.barView, this.barTaskID);
     if (page !== this.barPage) {
       this.barPage = page;
-      if (page === "task-first" && this.parked && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
-        && this.tourHeld !== this.barTaskID && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
+      if (page === "task-first" && this.parked && !this.parkedDone && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
+        && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     }
     if (this.barHTML() !== this.barMarkup) this.navigation.returnChanged();
   }
@@ -2640,33 +2660,19 @@ export class OnboardingChecklist {
         if (id) void runModelHealthCheck(this.health, id, async model => (await api.checkModelHealth(model)).health, () => this.render());
         break;
       }
-      case "open-task-only":
-      case "replay-tour": {
-        // From the summary: the first Task as it is, or its tour from the
-        // first area again (also with the guide finished, the tour seen or
-        // skipped, or that Task already open here). Neither touches the
-        // tour-seen mark, the guide's state or the Task.
-        const first = this.firstTask();
-        if (!first) break;
-        const tour = button.dataset.onboardingAction === "replay-tour";
-        if (!tour) this.tourHeld = first.id;
-        // A tour already seen is taken again as a replay (it runs past the
-        // seen mark and says so on the bar); one never seen is the tour.
-        this.setFlow(tour ? "tour" : null, tour && readStorage(() => localStorage, TOUR_KEY) === "1");
-        const here = this.barPage === "task-first" && this.barTaskID === first.id;
-        this.park(here ? undefined : "tasks");
-        if (!here) this.navigation.openTask(first.id);
-        break;
-      }
       case "open-task": {
-        // The guide is not finished yet: keep the return bar so the owner
-        // can come back for the last step; the first Task's tour follows
-        // unless it was already taken.
+        // Opening the first Task from the guide (step 3 or the summary)
+        // always takes its tour from the first area: also with the guide
+        // finished, the tour seen or skipped, or that Task already open here
+        // (it is then not opened again). A tour already seen runs as a
+        // replay, past the seen mark. The guide keeps its return bar; the
+        // mark, the guide's state and the Task are left alone.
         const first = this.firstTask();
         if (first) {
-          this.setFlow(readStorage(() => localStorage, TOUR_KEY) === "1" ? null : "tour");
-          this.park("tasks");
-          this.navigation.openTask(first.id);
+          this.setFlow("tour", readStorage(() => localStorage, TOUR_KEY) === "1");
+          const here = this.barPage === "task-first" && this.barTaskID === first.id;
+          this.park(here ? undefined : "tasks");
+          if (!here) this.navigation.openTask(first.id);
         }
         break;
       }
@@ -3023,11 +3029,7 @@ export class OnboardingChecklist {
       [t("summaryModel"), escapeHTML(source ? this.sourceLabel(source) : t("summaryNone"))],
       [t("summaryPet"), pet?.activated ? escapeHTML(petLine) + (pet.task_id ? link("onboarding-say-hello", "say-hello", t("sayHello")) : "") : t("summaryPetNone")],
       [t("summaryProject"), workspace ? escapeHTML(`${this.projectName(workspace.project_id)} · ${workspace.name || workspace.root_path}`) : t("summaryNone")],
-      // Open task never starts the tour; the tour button always does, from
-      // its first area (Take the tour while it was never seen).
-      [t("summaryTask"), first ? escapeHTML([first.title, this.navigation.statusLabel(first.status)].filter(Boolean).join(" · "))
-        + link("onboarding-summary-task", "open-task-only", t("summaryOpenTask"))
-        + link("onboarding-summary-tour", "replay-tour", t(readStorage(() => localStorage, TOUR_KEY) === "1" ? "summaryTourReplay" : "summaryTourTake")) : t("summaryNone")],
+      [t("summaryTask"), first ? escapeHTML([first.title, this.navigation.statusLabel(first.status)].filter(Boolean).join(" · ")) + link("onboarding-summary-task", "open-task", t("open")) : t("summaryNone")],
     ];
     const cards: [OnboardingDestination, string][] = [["channels", "channels"], ["browser", "browser"], ["hardware", "hardware"], ["mail", "mail"], ["knowledge", "knowledge"], ["sync", "sync"]];
     return `<h3 tabindex="-1">${t("step4")}</h3>

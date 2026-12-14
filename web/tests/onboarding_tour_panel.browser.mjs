@@ -53,15 +53,15 @@ async function open(viewport, locale) {
   return {context, page};
 }
 
-// Opening the guide on purpose (Ctrl+K) and the first task's tour from its
-// summary (onboarding_tour_replay.browser.mjs covers that button).
+// Opening the guide on purpose (Ctrl+K) and the first task from its summary,
+// which always takes its tour from area 1 (onboarding_tour_replay covers it).
 async function startTour(page, title) {
   await page.goto(url);
   await page.locator(".command-palette-trigger").first().waitFor({state: "attached"});
   await page.keyboard.press("Control+k");
   await page.locator("#command-palette-input").fill("setup");
   await page.locator("#command-palette-input").press("Enter");
-  await page.locator("dialog.onboarding-dialog[open] #onboarding-summary-tour").click();
+  await page.locator("dialog.onboarding-dialog[open] #onboarding-summary-task").click();
   await page.locator(".task-screen .conversation-stream .conversation-item, .task-screen .conversation-stream [data-sequence]").first().waitFor({timeout: 8000}).catch(() => {});
   await waitStep(page, title, "tour starts");
 }
@@ -90,6 +90,14 @@ function snapshot(page) {
       panel: rect(panel), panelOpen: Boolean(panel?.classList.contains("open")), panelTool: panel?.dataset.taskPanel ?? null, panelMode: panel?.classList.contains("fullscreen") ? "fullscreen" : "split",
       conversation: rect(document.querySelector(".task-screen .conversation")), stream: rect(document.querySelector(".task-screen .conversation-stream")),
       streamScroll: Math.round(conversationScroller()?.scrollTop ?? -1),
+      // The newest message (the fixture's last) wholly inside the list.
+      lastShown: (() => {
+        const list = document.querySelector("#conversation-list");
+        const last = list && [...list.querySelectorAll("*")].find(element => !element.children.length && element.textContent.includes(`Message ${80}:`));
+        if (!last) return false;
+        const box = last.getBoundingClientRect(), edge = list.getBoundingClientRect();
+        return box.height > 0 && box.top >= edge.top - 1 && box.bottom <= edge.bottom + 1;
+      })(),
       layout: localStorage.getItem("aha2.task-tool-layout") ?? Object.keys(localStorage).filter(key => /tool/i.test(key)).map(key => `${key}=${localStorage.getItem(key)}`).join(";"),
       width: innerWidth, height: innerHeight, title: document.querySelector("#ob-spot-title")?.textContent || "", spot: Boolean(document.querySelector(".ob-spot")),
     };
@@ -119,14 +127,14 @@ const overlap = (a, b) => Boolean(a && b && a.left < b.right - 1 && b.left < a.r
 // With barChanged, the guide's bar above the Task is gone (its dialog is
 // open), the conversation grows and a list kept at its newest message keeps
 // its distance from the bottom instead.
-// listMoved: only sideways scrolling counts (the bar came back without
-// the task being drawn again).
-function assertUndisturbed(state, base, label, {barChanged = false, listMoved = false} = {}) {
+// barChanged "top": a list the reader scrolled back keeps its offset from
+// the top instead.
+function assertUndisturbed(state, base, label, {barChanged = false} = {}) {
   const where = `${label}: ${JSON.stringify(state)}`;
   assert.equal(state.gridScroll, 0, `task grid scrolled sideways — ${where}`);
-  const scrolled = scrolls => Object.fromEntries(Object.entries(scrolls).map(([key, [left, top, gap]]) => [key, listMoved ? [left] : barChanged ? [left, gap] : [left, top]]));
+  const scrolled = scrolls => Object.fromEntries(Object.entries(scrolls).map(([key, [left, top, gap]]) => [key, barChanged === "top" ? [left, top] : barChanged ? [left, gap] : [left, top]]));
   assert.deepEqual(scrolled(state.scrolls), scrolled(base.scrolls), `something on the page scrolled — ${where}`);
-  if (!barChanged && !listMoved) assert.equal(state.streamScroll, base.streamScroll, `conversation scroll moved — ${where}`);
+  if (!barChanged) assert.equal(state.streamScroll, base.streamScroll, `conversation scroll moved — ${where}`);
   assert.equal(state.panelOpen, base.panelOpen, `panel opened or closed — ${where}`);
   assert.equal(state.panelTool, base.panelTool, `panel tool changed — ${where}`);
   assert.equal(state.panelMode, base.panelMode, `panel mode changed — ${where}`);
@@ -136,6 +144,7 @@ function assertUndisturbed(state, base, label, {barChanged = false, listMoved = 
   // Sideways it never moves; the guide's own bar above the Task may come
   // and go (the guide dialog replaces it) and shift it up or down.
   assert.deepEqual([state.conversation.left, state.conversation.right], [base.conversation.left, base.conversation.right], `conversation moved — ${where}`);
+  if (base.lastShown) assert.equal(state.lastShown, true, `newest message hidden — ${where}`);
   if (!state.panelOpen) {
     // Off to the right of the grid, which clips it: none of it is drawn.
     assert.ok(state.panel.left >= Math.min(state.grid.right, state.width), `closed panel came into the screen — ${where}`);
@@ -287,37 +296,40 @@ try {
     await context.close();
   }
 
-  // 4. Panel closed: Return to setup from step 4, back into the tour from
-  // the guide's summary, then Skip from step 4, at the owner's size.
-  {
-    const label = "1912x912 skip and return";
+  // 4. Panel closed: Return to setup from step 4, the guide's tour button
+  // on the same (not redrawn) task, then Skip from step 4, at the owner's
+  // size. The guide's dialog takes the bar above the Task away and gives it
+  // back: a conversation at its newest message is there again afterwards,
+  // one the reader scrolled back keeps its place, all as before Return.
+  for (const [viewport, reading] of [[{width: 1912, height: 912}, false], [{width: 1912, height: 912}, true], [{width: 390, height: 800}, false]]) {
+    const label = `${viewport.width}x${viewport.height} skip and return, ${reading ? "scrolled back" : "at the newest message"}`;
     seed();
-    const {context, page} = await open({width: 1912, height: 912}, "zh-CN");
+    const {context, page} = await open(viewport, "zh-CN");
     await startTour(page, zh.chat);
     await nextTo(page, zh.composer, zh.next);
     await nextTo(page, zh.status, zh.next);
+    if (reading) await scrollConversationBack(page);
     const base = await snapshot(page);
+    const [, top, gap] = base.scrolls["div#conversation-list.messages"];
+    if (reading) assert.ok(top > 0 && gap > 2 && !base.lastShown, `${label}: ${JSON.stringify(base)}`);
+    else assert.ok(top > 0 && gap <= 2 && base.lastShown, `${label}: ${JSON.stringify(base)}`);
     await nextTo(page, zh.panel, zh.next);
     await settled(page, base, `${label} step 4`);
     await page.locator(".onboarding-return-bar").getByRole("button", {name: "返回首装引导"}).click();
     await page.locator("dialog.onboarding-dialog[open]").waitFor();
-    await settled(page, base, `${label} guide open over step 4`, {barChanged: true});
-    // The guide's tour button starts the tour over on the open task, which
-    // is not drawn again: the conversation list keeps the position it had
-    // while the guide's bar was away, so the page as it stands at area 3
-    // is what areas 4 and Skip must leave alone.
-    await page.locator("dialog.onboarding-dialog[open] #onboarding-summary-tour").click();
+    await settled(page, base, `${label} guide open over step 4`, {barChanged: reading ? "top" : true});
+    // Open in the guide's summary starts the tour over on the task already open.
+    await page.locator("dialog.onboarding-dialog[open] #onboarding-summary-task").click();
     await waitStep(page, zh.chat, `${label} tour again`);
+    await settled(page, base, `${label} area 1 again`);
     await nextTo(page, zh.composer, zh.next);
     await nextTo(page, zh.status, zh.next);
-    const again = await snapshot(page);
-    assertUndisturbed(again, base, `${label} area 3 again`, {barChanged: true, listMoved: true});
     await nextTo(page, zh.panel, zh.next);
-    await settled(page, again, `${label} step 4 again`);
+    await settled(page, base, `${label} step 4 again`);
     await assertLit(page, step4, `${label} step 4 buttons again`);
     await bubble(page).getByRole("button", {name: zh.skip, exact: true}).click();
     await page.locator(".ob-spot").waitFor({state: "detached"});
-    await settled(page, again, `${label} after Skip`);
+    await settled(page, base, `${label} after Skip`);
     assert.equal(await page.evaluate(() => localStorage.getItem("aha2.onboarding.tour-seen")), "1");
     assert.deepEqual(page.errors, [], `${label}: page errors`);
     await context.close();
@@ -350,7 +362,7 @@ try {
     await context.close();
   }
 
-  console.log("Onboarding tour panel passed (steps 4 and 5 light the title bar's buttons and never the side panel: at 1912x912, 1024x768, 820x700 and 390x800 nothing scrolls, the closed panel stays outside the screen and off the conversation through Next, one Next from 4 to 5, Finish and after; an open panel (split and overlay) stays as left through Hide/Resume, 4, 5 and Finish; Return to setup and back, Skip from 4; missing buttons left out and none at all reported without scrolling; the bar and the end of the tour promise nothing about the task running)");
+  console.log("Onboarding tour panel passed (steps 4 and 5 light the title bar's buttons and never the side panel: at 1912x912, 1024x768, 820x700 and 390x800 nothing scrolls, the closed panel stays outside the screen and off the conversation through Next, one Next from 4 to 5, Finish and after; an open panel (split and overlay) stays as left through Hide/Resume, 4, 5 and Finish; Return to setup and back on the same task with the conversation at its newest message (1912x912, 390x800; the newest message stays in view) or scrolled back (its place kept), Skip from 4; missing buttons left out and none at all reported without scrolling; the bar and the end of the tour promise nothing about the task running)");
 } finally {
   await browser.close();
   await server.close();

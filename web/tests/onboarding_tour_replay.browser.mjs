@@ -2,26 +2,25 @@ import assert from "node:assert/strict";
 import {setTimeout as delay} from "node:timers/promises";
 import {bubble, launchBrowser, mock, next, now, reset, startServer, waitStep} from "./onboarding_walk_server.mjs";
 
-// The first task's tour comes up by itself once, after the first task is
-// created; after that only on purpose (task-1119). The guide's summary has
-// two buttons next to the first task: "Open task" opens it with no tour,
-// "Replay the tour" ("Take the tour" while it was never seen) starts it
-// from area 1 every time: with the guide unfinished or finished, after the
-// tour was finished or skipped, and while that task is already open. A
-// replay keeps its area over Hide/Resume and a reload, and once it is over
-// an ordinary open or a reload brings no tour back. Nothing here deletes the
-// tour-seen mark (or any storage), and nothing changes the guide's finish,
-// the task or its messages, or creates or starts a task. Areas 4 and 5 of a
-// replay leave the Task grid where it was. Desktop (1912x912, Chinese) and
-// a phone (390x800, English).
+// The first task's tour (task-1119): it comes up by itself once, after the
+// first task is created. Opening the first task from the guide (Open in the
+// summary, or step 3's Open first task) always takes the tour from area 1:
+// with the guide unfinished or finished, after the tour was finished or
+// skipped, and while that task is already open. Opening the task from the
+// Tasks list brings no tour, a reload never restarts a tour under way (nor
+// brings back one that is over), and Hide/Resume works as before. Nothing
+// here deletes the tour-seen mark (or any storage), and nothing changes the
+// guide's finish or the task, or creates or starts a task. Areas 4 and 5
+// leave the Task grid where it was. Desktop (1912x912, Chinese), 820x700
+// and a phone (390x800, English).
 const server = await startServer();
 const {url} = server;
 const browser = await launchBrowser();
 
 const zh = {chat: "主对话", composer: "追问和纠偏", status: "任务状态与控制", panel: "目标、工作区与改动", extend: "扩展能力", next: "下一步", done: "完成导览", skip: "跳过介绍",
-  hide: "暂时收起", resume: "继续引导", back: "返回首装引导", open: "打开任务", replay: "重新体验导览", take: "体验导览"};
+  hide: "暂时收起", resume: "继续引导", back: "返回首装引导", open: "打开"};
 const en = {chat: "Conversation", composer: "Follow up and correct course", status: "Task status and controls", panel: "Goal, workspace and changes", extend: "Extensions",
-  next: "Next", done: "Finish tour", skip: "Skip the tour", hide: "Hide for now", resume: "Resume guide", back: "Return to setup", open: "Open task", replay: "Replay the tour", take: "Take the tour"};
+  next: "Next", done: "Finish tour", skip: "Skip the tour", hide: "Hide for now", resume: "Resume guide", back: "Return to setup", open: "Open"};
 const titles = words => [words.chat, words.composer, words.status, words.panel, words.extend];
 
 function seed(language, {task = false, dismissed = false} = {}) {
@@ -64,12 +63,6 @@ async function openGuide(page) {
   await page.locator("#command-palette-input").press("Enter");
   await dialog(page).waitFor();
 }
-// The guide's summary (step 4) with the first task's two buttons.
-async function summary(page) {
-  await dialog(page).locator(".onboarding-summary").waitFor();
-  return dialog(page).locator(".onboarding-summary");
-}
-
 // An ordinary open: the Tasks list, then the task's card.
 async function openFromList(page, id) {
   await page.evaluate(() => { location.hash = "#tasks"; });
@@ -139,6 +132,12 @@ async function walkTour(page, words, from, label) {
 
 const seenMark = page => page.evaluate(() => localStorage.getItem("aha2.onboarding.tour-seen"));
 
+// Open next to the first task in the guide's summary.
+async function openFromSummary(page) {
+  await dialog(page).locator(".onboarding-summary").waitFor();
+  await dialog(page).locator("#onboarding-summary-task").click();
+}
+
 try {
   // 1. Desktop, Chinese: the first task made through the guide's task walk,
   // its tour comes up by itself once.
@@ -160,49 +159,49 @@ try {
   await page.locator("#message-form").waitFor();
   assert.equal(mock.tasks.length, 1);
   assert.equal(await seenMark(page), null);
+  assert.match(await bar(page).innerText(), /首个任务导览中，随时可以跳过。/);
   await walkTour(page, zh, 0, "first tour");
   assert.equal(await seenMark(page), "1", "the first tour leaves its mark");
   assert.match(await bar(page).innerText(), /导览结束。点击「返回首装引导」进入最后一步。/);
 
-  // An ordinary open of the task (from the Tasks list) and a reload: no
-  // tour comes back.
+  // The Tasks list and reloads bring no tour back.
   await openFromList(page, "task_1");
-  await assertNoTour(page, "ordinary open after the first tour");
+  await assertNoTour(page, "list open after the first tour");
   await reloadTask(page);
   await assertNoTour(page, "reload after the first tour");
 
-  // 2. The guide unfinished: Open task opens it with no tour.
+  // 2. The guide unfinished: Open in the summary, with that task open here,
+  // takes the tour from area 1 as a replay. Skip at area 2, then Open
+  // again: area 1, all the way through.
   await bar(page).getByRole("button", {name: zh.back}).click();
-  let rows = await summary(page);
-  assert.equal(await rows.getByRole("button", {name: zh.open, exact: true}).count(), 1);
-  assert.equal(await rows.getByRole("button", {name: zh.replay, exact: true}).count(), 1, "the tour was seen: Replay");
-  await rows.getByRole("button", {name: zh.open, exact: true}).click();
-  await page.locator("#message-form").waitFor();
-  await assertNoTour(page, "Open task");
-  assert.match(await bar(page).innerText(), /这是你的首个任务/);
-
-  // Replay, with that task already open here: from area 1. Skip at area 2.
-  await bar(page).getByRole("button", {name: zh.back}).click();
-  rows = await summary(page);
-  await rows.getByRole("button", {name: zh.replay, exact: true}).click();
-  await waitStep(page, zh.chat, "replay on the open task");
+  await openFromSummary(page);
+  await waitStep(page, zh.chat, "Open on the open task");
   assert.equal(await progress(page), "第 1 / 5 步");
   assert.match(await bar(page).innerText(), /正在重新体验首个任务导览，随时可以跳过。/);
   await next(page, zh.next);
   await waitStep(page, zh.composer, "replay area 2");
   await bubble(page).getByRole("button", {name: zh.skip, exact: true}).click();
   await spot(page).waitFor({state: "detached"});
-  // The guide is unfinished: the last step is still to come.
   assert.match(await bar(page).innerText(), /导览结束。点击「返回首装引导」进入最后一步。/);
-
-  // Skipped, then taken again: from area 1, all the way through.
   await bar(page).getByRole("button", {name: zh.back}).click();
-  rows = await summary(page);
-  await rows.getByRole("button", {name: zh.replay, exact: true}).click();
-  await walkTour(page, zh, 0, "replay after Skip");
+  await openFromSummary(page);
+  await walkTour(page, zh, 0, "Open after Skip");
 
-  // 3. Finish the guide, then replay twice in a row from the finished
-  // guide, as the palette and the bar open it.
+  // Step 3's Open first task, from the Tasks list (not on the task): the
+  // same, from area 1.
+  await page.evaluate(() => { location.hash = "#tasks"; });
+  await page.locator('.task-card[data-task="task_1"]').waitFor();
+  await bar(page).getByRole("button", {name: zh.back}).click();
+  await dialog(page).locator('[data-onboarding-step="2"]').click();
+  await dialog(page).locator("#onboarding-open-task").click();
+  await page.locator("#message-form").waitFor();
+  await waitStep(page, zh.chat, "step 3 Open first task");
+  assert.equal(await progress(page), "第 1 / 5 步");
+  await bubble(page).getByRole("button", {name: zh.skip, exact: true}).click();
+  await spot(page).waitFor({state: "detached"});
+
+  // 3. Finish the guide; the Tasks list still brings no tour; Open from the
+  // finished guide twice in a row (palette, then the bar).
   await bar(page).getByRole("button", {name: zh.back}).click();
   await dialog(page).locator("#onboarding-finish").click();
   await dialog(page).locator("#onboarding-finish-confirm").click();
@@ -210,46 +209,37 @@ try {
   const finishedAt = mock.dismissedAt;
   assert.ok(finishedAt, "the guide is finished");
   await openFromList(page, "task_1");
-  await assertNoTour(page, "ordinary open after finishing");
+  await assertNoTour(page, "list open after finishing");
   await openGuide(page);
-  rows = await summary(page);
-  await rows.getByRole("button", {name: zh.replay, exact: true}).click();
-  await walkTour(page, zh, 0, "replay 1 after finishing");
+  await openFromSummary(page);
+  await walkTour(page, zh, 0, "Open 1 after finishing");
   assert.match(await bar(page).innerText(), /导览结束。需要时可以点击「返回首装引导」再次体验。/, "a finished guide has no last step to go to");
   await bar(page).getByRole("button", {name: zh.back}).click();
-  rows = await summary(page);
-  await rows.getByRole("button", {name: zh.replay, exact: true}).click();
-  await waitStep(page, zh.chat, "replay 2 after finishing");
+  await openFromSummary(page);
+  await waitStep(page, zh.chat, "Open 2 after finishing");
   assert.equal(await progress(page), "第 1 / 5 步");
   // Hide, then Resume: back at its area.
   await next(page, zh.next);
-  await waitStep(page, zh.composer, "replay 2 area 2");
+  await waitStep(page, zh.composer, "Open 2 area 2");
   await bubble(page).getByRole("button", {name: zh.hide, exact: true}).click();
   await spot(page).waitFor({state: "detached"});
   await bar(page).getByRole("button", {name: zh.resume}).click();
-  await waitStep(page, zh.composer, "replay 2 resumed");
-  // A reload in the middle keeps the replay at its area.
+  await waitStep(page, zh.composer, "Open 2 resumed");
+  // A reload in the middle does not restart it.
   await next(page, zh.next);
-  await waitStep(page, zh.status, "replay 2 area 3");
+  await waitStep(page, zh.status, "Open 2 area 3");
   await reloadTask(page);
-  await waitStep(page, zh.status, "replay 2 after a reload");
+  await waitStep(page, zh.status, "Open 2 after a reload");
   assert.equal(await progress(page), "第 3 / 5 步");
-  await walkTour(page, zh, 2, "replay 2 to the end");
+  await walkTour(page, zh, 2, "Open 2 to the end");
 
-  // Over: reloads and ordinary opens bring no tour back.
+  // Over: reloads and the Tasks list bring no tour back.
   await reloadTask(page);
-  await assertNoTour(page, "reload after a replay");
+  await assertNoTour(page, "reload after a tour from the guide");
   await openFromList(page, "task_1");
-  await assertNoTour(page, "ordinary open after a replay");
-  // Open task from the finished guide, on that open task: no tour.
-  await openGuide(page);
-  rows = await summary(page);
-  await rows.getByRole("button", {name: zh.open, exact: true}).click();
-  await page.waitForFunction(() => !document.querySelector("dialog.onboarding-dialog")?.open);
-  await assertNoTour(page, "Open task from the finished guide");
+  await assertNoTour(page, "list open after a tour from the guide");
 
-  // Nothing but reads and the guide's one finish went out: no task made or
-  // started again, the guide finished once, the mark still set.
+  // Nothing but reads, the create and the guide's one finish went out.
   assert.equal(mock.dismissedAt, finishedAt, "the finish was not redone");
   assert.equal(mock.tasks.length, 1);
   assert.equal(mock.taskPosts.length, 1);
@@ -259,81 +249,71 @@ try {
   assert.deepEqual(page.errors, []);
   await context.close();
 
-  // 4. A phone, English, an existing task whose tour was seen and a
-  // finished guide (the mark set, never deleted): the two buttons fit and
-  // take a tap, Replay runs from area 1 twice, Open task brings no tour.
-  seed("en-US", {task: true, dismissed: true});
-  {
-    const {context, page} = await newPage({width: 390, height: 800}, "en-US");
+  // 4. A finished guide and an existing task, at 820x700 (Chinese) and on a
+  // phone (English): never seen first (a plain tour, not a replay), then
+  // seen; Open takes it from area 1 each time and fits a phone; a reload
+  // after it is over and the Tasks list bring none back.
+  for (const [viewport, language, words] of [[{width: 820, height: 700}, "zh-CN", zh], [{width: 390, height: 800}, "en-US", en]]) {
+    const label = `${viewport.width}x${viewport.height} finished guide`;
+    seed(language, {task: true, dismissed: true});
+    const {context, page} = await newPage(viewport, language);
     await page.goto(url);
-    await page.evaluate(() => localStorage.setItem("aha2.onboarding.tour-seen", "1"));
-    await page.reload();
-    for (const round of [1, 2]) {
+    // The guide opened and hidden (its bar up), the tour never seen: the
+    // task from the Tasks list brings no tour, also after a reload.
+    await openGuide(page);
+    await dialog(page).locator("#onboarding-park").click();
+    await bar(page).waitFor();
+    await openFromList(page, "task_a");
+    await assertNoTour(page, `${label} list open with the guide hidden`);
+    await reloadTask(page);
+    await assertNoTour(page, `${label} reload with the guide hidden`);
+    assert.equal(await seenMark(page), null);
+    for (const round of [1, 2, 3]) {
       await openGuide(page);
-      const rows = await summary(page);
-      for (const name of [en.open, en.replay]) {
-        const fits = await rows.getByRole("button", {name, exact: true}).evaluate(button => {
-          button.scrollIntoView({block: "nearest"});
-          const box = button.getBoundingClientRect();
-          const top = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
-          return {inside: box.left >= 0 && box.right <= innerWidth + 1 && box.height >= 20, hit: Boolean(top && button.contains(top)), box: [box.left, box.top, box.right, box.bottom].map(Math.round)};
-        });
-        assert.ok(fits.inside && fits.hit, `phone ${name} round ${round}: ${JSON.stringify(fits)}`);
-      }
-      await rows.getByRole("button", {name: en.replay, exact: true}).click();
+      await dialog(page).locator(".onboarding-summary").waitFor();
+      const fits = await dialog(page).locator("#onboarding-summary-task").evaluate(button => {
+        button.scrollIntoView({block: "nearest"});
+        const box = button.getBoundingClientRect();
+        const top = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+        return {inside: box.left >= 0 && box.right <= innerWidth + 1 && box.height >= 16, hit: Boolean(top && button.contains(top)), box: [box.left, box.top, box.right, box.bottom].map(Math.round)};
+      });
+      assert.ok(fits.inside && fits.hit, `${label} Open round ${round}: ${JSON.stringify(fits)}`);
+      await dialog(page).locator("#onboarding-summary-task").click();
       await page.locator("#message-form").waitFor();
-      await walkTour(page, en, 0, `phone replay ${round}`);
-      assert.match(await bar(page).innerText(), /Tour finished\. Choose Return to setup to take it again any time\./);
+      await waitStep(page, words.chat, `${label} round ${round}`);
+      const plain = words === zh ? /首个任务导览中，随时可以跳过。/ : /Touring your first task\. Skip any time\./;
+      const replay = words === zh ? /正在重新体验首个任务导览/ : /Replaying the first task tour/;
+      assert.match(await bar(page).innerText(), round === 1 ? plain : replay, `${label} round ${round} bar`);
+      if (round === 2) {
+        await bubble(page).getByRole("button", {name: words.skip, exact: true}).click();
+        await spot(page).waitFor({state: "detached"});
+      } else {
+        await walkTour(page, words, 0, `${label} round ${round}`);
+      }
+      await reloadTask(page);
+      await assertNoTour(page, `${label} reload after round ${round}`);
     }
-    await openGuide(page);
-    await (await summary(page)).getByRole("button", {name: en.open, exact: true}).click();
-    await page.locator("#message-form").waitFor();
-    await assertNoTour(page, "phone Open task");
-    assert.deepEqual(page.writes, [], "the phone sent writes");
+    await openFromList(page, "task_a");
+    await assertNoTour(page, `${label} list open`);
+    assert.deepEqual(page.writes, [], `${label}: writes`);
     assert.equal(await seenMark(page), "1");
     assert.deepEqual(page.errors, []);
     await context.close();
   }
 
-  // 5. Never seen, the guide unfinished, the task made before (outside the
-  // guide's walk): "Take the tour" says it as it is, and Open task brings
-  // no tour, also on a reload.
-  seed("en-US", {task: true});
-  {
-    const {context, page} = await newPage({width: 1912, height: 912}, "en-US");
-    await page.goto(url);
-    await openGuide(page);
-    let rows = await summary(page);
-    assert.equal(await rows.getByRole("button", {name: en.take, exact: true}).count(), 1, "never seen: Take the tour");
-    await rows.getByRole("button", {name: en.open, exact: true}).click();
-    await page.locator("#message-form").waitFor();
-    await assertNoTour(page, "Open task, tour never seen");
-    await bar(page).getByRole("button", {name: en.back}).click();
-    rows = await summary(page);
-    await rows.getByRole("button", {name: en.take, exact: true}).click();
-    await waitStep(page, en.chat, "take the tour");
-    // Never seen: the tour, not a replay.
-    assert.match(await bar(page).innerText(), /Touring your first task\. Skip any time\./);
-    await walkTour(page, en, 0, "take the tour");
-    assert.equal(await seenMark(page), "1");
-    assert.deepEqual(page.errors, []);
-    await context.close();
-  }
-
-  // 6. No task: the summary offers neither button.
+  // 5. No task: the summary offers no Open.
   seed("zh-CN", {dismissed: true});
   {
     const {context, page} = await newPage({width: 1912, height: 912}, "zh-CN");
     await page.goto(url);
     await openGuide(page);
     await delay(300);
-    assert.equal(await dialog(page).locator("#onboarding-summary-task, #onboarding-summary-tour").count(), 0, "no task, no buttons");
-    assert.equal(await dialog(page).getByRole("button", {name: zh.replay}).count(), 0);
+    assert.equal(await dialog(page).locator("#onboarding-summary-task, #onboarding-open-task").count(), 0, "no task, no Open");
     assert.deepEqual(page.errors, []);
     await context.close();
   }
 
-  console.log("Onboarding tour replay passed (first tour by itself once after the first task is created; ordinary opens and reloads bring none back; summary Open task never tours, also on the open task and with a finished guide; Replay from area 1 on the open task, after Skip, twice in a row with the guide finished, over Hide/Resume and a reload; the bar words the replay and its end by the guide's state; areas 4 and 5 leave the grid still; phone buttons fit and take taps; Take the tour while never seen; no task, no buttons; no storage deleted, nothing written but the create and the finish)");
+  console.log("Onboarding tour replay passed (first tour by itself once after the first task is created; Open in the summary and step 3's Open first task take it from area 1 every time: on the open task, after Skip, after Finish, twice in a row with the guide finished, never seen and seen, at 1912x912, 820x700 and 390x800; the Tasks list and reloads bring none back (also with a finished guide hidden and the tour never seen) and a reload mid-tour keeps its area; Hide/Resume; the bar words a replay and its end by the guide's state; areas 4 and 5 leave the grid still; no task, no Open; no storage deleted, nothing written but the create and the finish)");
 } finally {
   await browser.close();
   await server.close();
