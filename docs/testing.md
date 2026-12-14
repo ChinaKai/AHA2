@@ -40,7 +40,7 @@ python3 -B scripts/test-release.py --version 0.5.672
 
 继承来的环境变量不能筛减用例。`GOFLAGS`（包括用 `go env -w` 存下的默认值）里的 `-run` 和 `NODE_OPTIONS` 里的 `--test-name-pattern`、`--test-skip-pattern` 都会让测试少跑却照样返回 0。所以 go、vet 和打包里的 Go 命令都用 `GOFLAGS=" "`（一个空格能盖过 `go env -w` 的值，不改机器设置），Web 单测和包内 Web 构建测试去掉 `NODE_OPTIONS`、`NODE_TEST_CONTEXT` 后直接用 node 跑，不经 npm，npmrc 里的 `node-options` 也带不进来。入口先核对 `web/package.json` 的 `test` 脚本仍是 `node --test tests/*.test.mjs`，不一致就失败，提示同步入口。打包里的飞书插件测试先用 `go test -list` 列出每个有测试的包的用例，再按 `go test -json` 的事件逐个对账：列出的每个用例都要真的跑过，少跑、多跑、重复、零用例、失败都会让打包失败，不只看 `ok` 或退出码。
 
-前提：检出必须干净（没有未提交或未跟踪的文件），`web/node_modules` 已装好。入口启动时记下 HEAD，结束时再查一次；HEAD 变了或工作区变脏，整轮不算通过。Web 版本号由同一次运行固定日期后算出，验包时要求包里的 `web_version` 与它一致，带 `.dirty` 的包验不过。
+前提：检出必须干净（没有未提交或未跟踪的文件），`web/node_modules` 已装好。入口启动时记下 HEAD，结束时再查一次；HEAD 变了或工作区变脏，整轮不算通过。这个检查只比对开头和结尾两个时刻：运行中改了文件、结束前又改回原样，或者先提交再退回原来的 HEAD，入口都发现不了，运行期间不要动这个检出。Web 版本号由同一次运行固定日期后算出，验包时要求包里的 `web_version` 与它一致，带 `.dirty` 的包验不过。
 
 每项在自己的进程组里运行，日志单独存放。某项失败时其余项继续跑完，最后打印每项的退出码、墙钟和失败项日志的最后 40 行；Go 失败时另列失败的分片、对账不符的行、失败用例名及其所在日志路径。所有项都退出 0、所有子进程都已结束、检出没变，才打印 `release checks: PASS` 并返回 0。
 
@@ -48,7 +48,7 @@ python3 -B scripts/test-release.py --version 0.5.672
 - 找到过残留、复查时都已结束：只打 `WARNING`，不影响结果。`internal/workspace` 的测试单独 `go test` 也会留下 `sleep`（如 `TestKillMarkedProcessesEndsTheWholeMarkedTree` 的 `sleep 300`），那是测试自身的问题，不是检查没过。
 - 5 秒后仍有本轮进程，或本轮工作目录删不干净：打 `ERROR`，列出进程或删不掉的路径，保留日志，结果是 `FAIL (cleanup failed)`，返回 1。原来就失败的项照样逐项列出，不会被清理结果盖掉。
 
-入口自身的清理和取消有一组独立测试，用小 bash 脚本代替真实检查，几秒跑完：`python3 -B scripts/test_test_release.py`。它覆盖：通过、残留被清掉只告警、残留一直不退出（用替换 kill 函数模拟，不制造真正杀不掉的进程）、工作目录删不掉、项失败加清理问题、SIGTERM、SIGINT 加清理失败，以及等待时第二次信号。
+入口自身的清理和取消有一组独立测试，用小 bash 脚本代替真实检查，几秒跑完：`python3 -B scripts/test_test_release.py`。它覆盖：通过、残留被清掉只告警、残留一直不退出（用替换 kill 函数模拟，不制造真正杀不掉的进程）、工作目录删不掉、项失败加清理问题、SIGTERM、SIGINT 加清理失败，以及等待时第二次信号。`remove_tree` 另有三例：用 Python 3.12 之前（只有 `onerror`）和 3.12 起（有 `onexc`）两种签名的假 `rmtree` 各测一次报错路径和真实异常，不管用哪个解释器跑，两种形态都覆盖到；`rmtree` 自己抛的 `TypeError` 要原样抛出。Builder 上用 `python3.10` 和 `python3` 各跑一遍。
 
 取消：收到 SIGINT 或 SIGTERM 后不再启动新项，给每个还在跑的项的进程组发 SIGTERM，让它自己收尾（Go 入口停掉分片并删临时目录，打包脚本删掉临时构建副本），最多等 30 秒；超时或在等待时再收到一次信号，就直接 SIGKILL 剩下的进程组。之后按上面的随机值清掉本轮残留，删掉入口自己的临时目录，保留日志并打印目录，最后打印 `release checks: CANCELLED (SIGTERM)` 之类，以 128 + 第一个信号的编号退出（SIGINT 130，SIGTERM 143）。取消时如果清理失败，同样打 `ERROR` 诊断，结果写成 `CANCELLED (SIGINT); cleanup failed`，退出码不变。
 
@@ -145,7 +145,7 @@ go test -short ./internal/httpapi -count=1 -v \
 
 Go 全量里，原来最慢的是 httpapi 分支（约 120s，其中 shard-03 约 107s 花在顺序执行的用例上）。CPU profile 显示这一片 72% 的时间在 `store.migrate`：每个夹具都在新库上重放全部迁移。httpapi 和 app 里常用的夹具改成从 `internal/testsqlite` 模板复制已迁移的库，再用 `store.Open` 打开之后，httpapi 分支降到约 72s，app 分支从约 84s 降到约 62s。现在的关键路径是普通包那一支（约 77s，其中 `internal/workspace` 约 76s），httpapi 紧随其后。用例数没有变：每轮四个长包都启动并结束 2,073 个顶层用例，分片对账无漏无重，普通包仍是 50 个。
 
-后三行在同一个干净提交上背靠背连跑，开跑时的 1 分钟负载 2.7–21.8，主要是上一轮自己留下的。三轮正常和带过滤的运行结果一样：Go 54 个包（四个长包 2,073 个顶层用例对账无漏无重），飞书插件 81/81 和 13/13，Web 825 项，验包 461 个文件。负例里打包按用例对账失败，列出两个包没跑的 81 个和 13 个用例，其余各项照常通过，总入口返回 1。每轮结束时入口都结束了 `internal/workspace` 测试留下的三个 `sleep` 并告警。在这之前的 `c7c0a723` 上，同样四轮所有项都过了，只因这些残留被判失败（78.8s / 79.2s / 78.8s / 78.8s），所以改成只告警。
+`2f320db0` 的三行（两轮正常、一轮继承过滤参数、一轮负例）在同一个干净提交上背靠背连跑，开跑时的 1 分钟负载 2.7–21.8，主要是上一轮自己留下的。三轮正常和带过滤的运行结果一样：Go 54 个包（四个长包 2,073 个顶层用例对账无漏无重），飞书插件 81/81 和 13/13，Web 825 项，验包 461 个文件。负例里打包按用例对账失败，列出两个包没跑的 81 个和 13 个用例，其余各项照常通过，总入口返回 1。每轮结束时入口都结束了 `internal/workspace` 测试留下的三个 `sleep` 并告警。在这之前的 `c7c0a723` 上，同样四轮所有项都过了，只因这些残留被判失败（78.8s / 79.2s / 78.8s / 78.8s），所以改成只告警。
 
 `5be08436` 的三轮正常运行各有一个既有的偶发失败，失败的用例在本分支都没改过，入口按用例列出了失败和日志路径：
 - httpapi 的 `TestOpaqueMCPResourceNamesCannotSkipLiveAuthorization` 和 `TestWorkspaceProcessMCPForPetIsScopedAndPermissionGated`：托管进程刚启动时状态还是 `starting`，测试却立刻要求 `running`。

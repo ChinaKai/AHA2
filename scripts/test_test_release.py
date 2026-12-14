@@ -159,6 +159,52 @@ class RunTest(Fixture):
         self.assertEqual((self.logs / "a.exit").read_text().strip(), "2")
 
 
+class RemoveTreeTest(Fixture):
+    """remove_tree with the rmtree of Python before 3.12 and of 3.12+.
+
+    Both run on any Python, so the interpreter running these tests does not
+    decide which form is covered. The fakes keep the real signatures: passing a
+    keyword the version lacks raises TypeError, as the real rmtree does.
+    """
+
+    def remove(self, rmtree):
+        target = self.work / "tree"
+        (target / "inner").mkdir(parents=True)
+        output = io.StringIO()
+        with mock.patch.object(release.shutil, "rmtree", rmtree), contextlib.redirect_stdout(output):
+            removed = release.remove_tree(target)
+        return removed, output.getvalue(), target
+
+    def test_rmtree_before_3_12_reports_through_onerror(self):
+        def rmtree(path, ignore_errors=False, onerror=None):
+            try:
+                raise PermissionError(13, "Permission denied", str(path / "inner"))
+            except PermissionError:
+                onerror(os.rmdir, str(path / "inner"), sys.exc_info())
+
+        removed, output, target = self.remove(rmtree)
+        self.assertFalse(removed)
+        self.assertIn(f"ERROR: could not remove {target} (1 entries failed; first: {target / 'inner'}: "
+                      f"[Errno 13] Permission denied: '{target / 'inner'}')", output)
+
+    def test_rmtree_since_3_12_reports_through_onexc(self):
+        def rmtree(path, ignore_errors=False, onerror=None, *, onexc=None, dir_fd=None):
+            self.assertIsNone(onerror, "onerror is deprecated where onexc exists")
+            onexc(os.rmdir, str(path / "inner"), PermissionError(13, "Permission denied", str(path / "inner")))
+
+        removed, output, target = self.remove(rmtree)
+        self.assertFalse(removed)
+        self.assertIn(f"ERROR: could not remove {target} (1 entries failed; first: {target / 'inner'}: "
+                      f"[Errno 13] Permission denied: '{target / 'inner'}')", output)
+
+    def test_type_error_from_rmtree_is_not_swallowed(self):
+        def rmtree(path, ignore_errors=False, onerror=None):
+            raise TypeError("broken rmtree")
+
+        with self.assertRaisesRegex(TypeError, "broken rmtree"):
+            self.remove(rmtree)
+
+
 HARNESS = """
 import importlib.util, json, os, sys
 from pathlib import Path

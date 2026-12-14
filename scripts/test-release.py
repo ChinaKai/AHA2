@@ -27,6 +27,7 @@ its logs.
 """
 
 import argparse
+import inspect
 import os
 from pathlib import Path
 import re
@@ -212,8 +213,17 @@ def reclaim(mark):
 def remove_tree(path):
     """Remove a directory tree; returns False, after saying why, if anything is left."""
     failures = []
+
+    def failed(_function, entry, error):
+        # onexc (Python 3.12+) passes the exception; onerror, the only hook
+        # before 3.12, passes sys.exc_info().
+        failures.append((entry, error[1] if isinstance(error, tuple) else error))
+
     if path.exists():
-        shutil.rmtree(path, onexc=lambda _function, failed, error: failures.append((failed, error)))
+        if "onexc" in inspect.signature(shutil.rmtree).parameters:
+            shutil.rmtree(path, onexc=failed)
+        else:
+            shutil.rmtree(path, onerror=failed)
     if not path.exists():
         return True
     first = f"; first: {failures[0][0]}: {failures[0][1]}" if failures else ""
