@@ -45,7 +45,7 @@ func TestPetOpenTaskCandidatesMergesCreatedAndFollowedTasks(t *testing.T) {
 		createdByPet bool
 	}
 	var got []source
-	for _, task := range petOpenTaskCandidates(created, tasks, watches) {
+	for _, task := range petOpenTaskCandidates(created, tasks, watches, nil) {
 		got = append(got, source{task.ID, task.createdByPet})
 	}
 	want := []source{{"z-oldest", false}, {"a-later", false}, {"b-created", true}, {"c-both", true}}

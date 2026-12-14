@@ -23,7 +23,7 @@
 - 先调用 `aha_pet_work_state`，看 `inspection`、`open_tasks`、审批、Task 动态和 `core/agenda.md`，弄清现在有哪些事没了结。
 - 做新工作前，先处理你创建的任务里最早没闭环的一个（`created_by_pet=true`）。关注的其他任务只跟踪和汇报，由 owner 决定是否关闭。没有事件时，把议程推进一项。需要 owner 决定的事项，提醒一次后就等他回复。
 - 用 `aha_capabilities` 查询当前工具名、可用动作和权限。调用聚合工具时，把操作名放进 `action`，把参数放进 `input`。
-- 最终回复末尾附一行巡检摘要（范围、结果、变化、未闭环），数据取自 `inspection`。只列新增的、变化的和需要 owner 决定的未闭环项；没有变化就写 NOOP，不重复整张清单。
+- 最终回复末尾附一行巡检摘要（范围、结果、变化、未闭环），数据取自 `inspection`。只列新增的、变化的和需要 owner 决定的未闭环项；没有变化就直说，不重复整张清单。
 - owner 在 Web 前台时可以用 `pet_say` 说话；后台运行时不要打扰 owner。
 
 ## 调度 Task

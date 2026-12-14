@@ -190,10 +190,13 @@ func (s *Service) OwnerPetPrompts(ctx context.Context) (PetPromptView, error) {
 }
 
 const petBrainCooldown = 30 * time.Second
-const petNoopRecheckTTL = 2 * time.Hour
 
 // AskOwnerPetBrain serves both the background scheduler and the Web inspection
 // button. Only a work or free-time wake needs a model or an hourly slot.
+//
+// Work is scheduled item by item: earlier wakes are settled from their Turn's
+// outcome first, then the state is read, every item is recorded, and only new,
+// changed, due or retried items wake the pet. The reply text plays no part.
 func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (PetBrainResult, error) {
 	s.petInspectionMu.Lock()
 	defer s.petInspectionMu.Unlock()
@@ -235,25 +238,22 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 		return PetBrainResult{}, err
 	}
 
-	var state PetWorkState
-	var workFingerprint, noopTurnID string
-	needsWork := true
-	if assistant.PetWakeMode != domain.PetWakeScheduled || assistant.PetFreeDailyTurns > 0 {
-		state, err = s.PetWorkStateWithOptions(ctx, PetWorkStateOptions{inspectionOnly: true})
-		needsWork = petHasPendingWork(state, err)
-		if needsWork && err == nil && assistant.PetWakeMode != domain.PetWakeScheduled {
-			workFingerprint = petPendingWorkFingerprint(state)
-			wake, lookupErr := s.store.LatestPetWorkWake(ctx, taskID)
-			if lookupErr == nil && wake.Fingerprint == workFingerprint && petReplyIsNoop(wake.Reply) {
-				recheck := !wake.FinishedAt.IsZero() && now.Sub(wake.FinishedAt) >= petNoopRecheckTTL &&
-					petHasPendingLedgerWork(state)
-				if !recheck {
-					needsWork = false
-					noopTurnID = wake.TurnID
-				}
-			}
-		}
+	if err := s.reconcilePetWorkWakes(ctx, taskID); err != nil {
+		// Without the settled outcome the same items would wake again.
+		return PetBrainResult{}, fmt.Errorf("确认上次巡检结果失败：%w", err)
 	}
+
+	state, readErr := s.PetWorkStateWithOptions(ctx, PetWorkStateOptions{inspectionOnly: true})
+	var due petWorkDue
+	if readErr == nil {
+		due, readErr = s.petDueWork(ctx, now, state)
+	}
+	// A failed read is work: the pet should investigate rather than record a
+	// healthy check or spend the Turn on free time. It confirms nothing.
+	// The scheduled mode wakes on its interval whenever work exists, and
+	// only spends an idle interval on free time.
+	needsWork := readErr != nil || len(due.items) > 0 ||
+		(assistant.PetWakeMode == domain.PetWakeScheduled && due.present > 0)
 	freeDay := ""
 	if !needsWork && assistant.PetFreeDailyTurns > 0 {
 		day := now.Local().Format(time.DateOnly)
@@ -271,7 +271,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 		}
 	}
 	if !needsWork && freeDay == "" && assistant.PetWakeMode != domain.PetWakeScheduled {
-		return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection, noopTurnID)
+		return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection)
 	}
 
 	idleMinutes := input.IdleSeconds / 60
@@ -303,11 +303,16 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 		return PetBrainResult{}, err
 	}
 	english := s.petUsesEnglish(ctx)
-	message := petAutonomousMessage(english, idleMinutes, page, input.Layout)
+	message := petAutonomousMessage(english, idleMinutes, page, input.Layout) + petWorkDeltaMessage(english, due.items, due.more, readErr)
+	wake := domain.PetWake{Kind: domain.PetWakeAutonomous}
+	if readErr == nil {
+		wake.Tracked, wake.Items, wake.WorkFingerprint = true, due.items, petWorkFingerprintOf(due.items)
+	}
 	if freeDay != "" {
 		message = petFreeTimeMessage(english, assistant.PetFreeUsed, assistant.PetFreeDailyTurns, page, input.Layout)
+		wake = domain.PetWake{Kind: domain.PetWakeAutonomous}
 	}
-	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "", domain.PetWake{Kind: domain.PetWakeAutonomous, WorkFingerprint: workFingerprint})
+	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "", wake)
 	if !queued {
 		s.releasePetBrainRun(deviceID, now)
 		return PetBrainResult{}, err
@@ -354,7 +359,7 @@ func (s *Service) petBrainBusy(ctx context.Context, taskID string) error {
 	return err
 }
 
-func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, now time.Time, snapshot PetInspection, noopTurnID string) (PetBrainResult, error) {
+func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, now time.Time, snapshot PetInspection) (PetBrainResult, error) {
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	assistant, err := s.petAssistant(ctx)
@@ -373,7 +378,7 @@ func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, 
 	event, err := s.store.RecordPetSilentInspection(ctx, taskID, now, petBrainCooldown, store.PetSilentInspection{
 		Health: snapshot.Health, TasksTotal: snapshot.TasksTotal, ChannelsTotal: snapshot.ChannelsTotal,
 		DegradedChannelCount: snapshot.DegradedChannelCount, Version: snapshot.Version,
-	}, noopTurnID)
+	})
 	if errors.Is(err, store.ErrActiveTurn) {
 		return PetBrainResult{}, errPetBrainBusy
 	}
@@ -1441,6 +1446,10 @@ func petToolAllowed(assistant domain.OwnerAssistant, name string) bool {
 	switch name {
 	case "aha_overview", "aha_pet_work_state", "aha_pet_permissions", "aha_request_permission_change", "aha_capabilities", "pet_request_approval", "pet_list_approvals", "pet_submit_idea", "aha_ack_knowledge_sync_notification", "aha_recover_knowledge_sync":
 		return true
+	case "pet_recheck_work", "pet_hand_back_task", "pet_reclaim_task":
+		// Follow-up of a Task the pet did not create still needs view_tasks;
+		// the handler checks it per Task.
+		return true
 	case "pet_say", "pet_play", "pet_move_to", "pet_walk_path", "pet_mood", "pet_open_task", "pet_thinking", "pet_sleep", "pet_wake",
 		"pet_update_core", "pet_write_worklog":
 		return true
@@ -2384,6 +2393,17 @@ func ahaPetTools() []gateway.ChatTool {
 		}},
 		{Name: "pet_unwatch_task", Description: "Unfollow a Task. Owner holds apply.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
+		}},
+		{Name: "pet_hand_back_task", Description: "Stop nudging a Task that follows itself up. Watch and Task unchanged.", Parameters: map[string]any{
+			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
+		}},
+		{Name: "pet_reclaim_task", Description: "Follow up a handed-back Task again.", Parameters: map[string]any{
+			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
+		}},
+		{Name: "pet_recheck_work", Description: "Mark a wake item handled; wake again after minutes unless it changes.", Parameters: map[string]any{
+			"type": "object", "properties": map[string]any{
+				"item": map[string]any{"type": "string"}, "minutes": map[string]any{"type": "integer"},
+			}, "required": []string{"item", "minutes"},
 		}},
 		{Name: "pet_submit_idea", Description: "Submit an idea for owner review. Approval grants neither execution nor permissions.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
@@ -3846,6 +3866,37 @@ func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name s
 			return "", err
 		}
 		return `{"ok":true}`, nil
+	case "pet_hand_back_task", "pet_reclaim_task":
+		var input struct {
+			TaskID string `json:"task_id"`
+		}
+		if err := json.Unmarshal(args, &input); err != nil {
+			return "", fmt.Errorf("invalid task follow-up request")
+		}
+		apply := s.PetReclaimTask
+		if name == "pet_hand_back_task" {
+			apply = s.PetHandBackTask
+		}
+		result, err := apply(ctx, input.TaskID)
+		if err != nil {
+			return "", err
+		}
+		data, _ := json.Marshal(result)
+		return string(data), nil
+	case "pet_recheck_work":
+		var input struct {
+			Item    string `json:"item"`
+			Minutes int    `json:"minutes"`
+		}
+		if err := json.Unmarshal(args, &input); err != nil {
+			return "", fmt.Errorf("invalid recheck request")
+		}
+		result, err := s.RecheckPetWork(ctx, input.Item, input.Minutes)
+		if err != nil {
+			return "", err
+		}
+		data, _ := json.Marshal(result)
+		return string(data), nil
 	}
 	result, err := s.ControlOwnerPetTool(ctx, name, args)
 	if err != nil {

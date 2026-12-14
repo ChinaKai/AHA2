@@ -28,8 +28,11 @@ type PetTaskWatchView struct {
 	Reason    string               `json:"reason"`
 	Ignored   bool                 `json:"ignored"`
 	IgnoredAt time.Time            `json:"ignored_at,omitempty"`
-	CreatedAt time.Time            `json:"created_at"`
-	UpdatedAt time.Time            `json:"updated_at"`
+	// HandedBack means the pet no longer follows the Task up; the watch and
+	// its status notifications are separate and unchanged.
+	HandedBack bool      `json:"handed_back,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 func petStatusNotifies(status domain.TaskStatus) bool {
@@ -112,6 +115,14 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 		return
 	}
 	ctx := context.Background()
+	// The wake carries the Task's work item as of now, so the inspection does
+	// not wake the pet again for the change this notification shows.
+	wake := domain.PetWake{Kind: domain.PetWakeTaskStatus}
+	if items, err := s.petTaskWakeItems(ctx, taskID); err == nil {
+		wake.Tracked, wake.Items = true, items
+	} else {
+		log.Printf("read watched task work item: %v", err)
+	}
 	// An Owner ignore and a status wake serialize through enqueue and terminal
 	// cleanup, including when delivery was deferred during quiet hours.
 	s.petTaskMu.Lock()
@@ -119,7 +130,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.IsIgnored() {
 		return
 	}
-	if _, err := s.submitPetWakeLocked(ctx, message, false, domain.PetWake{Kind: domain.PetWakeTaskStatus}); err != nil {
+	if _, err := s.submitPetWakeLocked(ctx, message, false, wake); err != nil {
 		if !errors.Is(err, errPetDisabled) {
 			log.Printf("notify pet task about watched task status: %v", err)
 		}
@@ -273,6 +284,10 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 	if err != nil {
 		return nil, err
 	}
+	handbacks, err := s.store.PetTaskHandbacks(ctx)
+	if err != nil {
+		return nil, err
+	}
 	ordinaryProjects := make(map[string]bool, len(projects))
 	for _, project := range projects {
 		if !domain.IsSystemManagedProject(project) {
@@ -289,6 +304,7 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 		if state == domain.PetWatchIgnored {
 			reason = petWatchReasonIgnored
 		}
+		_, handedBack := handbacks[task.ID]
 		if !hasWatch && (task.Status.Terminal() || !ordinaryProjects[task.ProjectID]) {
 			continue
 		}
@@ -299,7 +315,7 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 		views = append(views, PetTaskWatchView{
 			TaskID: task.ID, Code: task.Code, Title: task.Title, Status: task.Status,
 			Watched: state == domain.PetWatchFollowed, State: state, Reason: reason, Ignored: state == domain.PetWatchIgnored,
-			IgnoredAt: watch.IgnoredAt, CreatedAt: task.CreatedAt, UpdatedAt: updatedAt,
+			IgnoredAt: watch.IgnoredAt, HandedBack: handedBack, CreatedAt: task.CreatedAt, UpdatedAt: updatedAt,
 		})
 	}
 	sort.SliceStable(views, func(i, j int) bool {

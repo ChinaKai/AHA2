@@ -156,8 +156,8 @@ function watchReasonLabel(reason: string, translate: Translate): string {
 }
 
 const PET_WATCH_COPY = {
-  "zh-CN": {followed: "关注", unfollowed: "非关注", ignored: "忽略", cancelIgnore: "取消忽略", ignoredAt: "忽略于 {time}", count: "{state}（{count}）"},
-  "en-US": {followed: "Following", unfollowed: "Not following", ignored: "Ignored", cancelIgnore: "Stop ignoring", ignoredAt: "Ignored at {time}", count: "{state} ({count})"},
+  "zh-CN": {followed: "关注", unfollowed: "非关注", ignored: "忽略", cancelIgnore: "取消忽略", ignoredAt: "忽略于 {time}", count: "{state}（{count}）", handedBack: "已交还，宠物不催办"},
+  "en-US": {followed: "Following", unfollowed: "Not following", ignored: "Ignored", cancelIgnore: "Stop ignoring", ignoredAt: "Ignored at {time}", count: "{state} ({count})", handedBack: "Handed back; the pet does not nudge it"},
 };
 
 function watchCopy(key: keyof typeof PET_WATCH_COPY["en-US"], values: Record<string, string> = {}): string {
@@ -201,6 +201,7 @@ function renderWatchRow(item: PetTaskWatch, options: PetOverviewOptions): string
     metadata.push(time);
     if (state === "followed" && item.reason) metadata.push(watchReasonLabel(item.reason, options.translate));
   }
+  if (item.handed_back === true) metadata.push(watchCopy("handedBack"));
   const details = escapeHTML(metadata.filter(Boolean).join(" · "));
   return `<article class="pet-watch-row${petWatchAnomaly(item) ? " anomaly" : ""}">
     <button type="button" class="pet-watch-row-main" data-pet-task-lifecycle="${escapeHTML(item.task_id)}">
@@ -940,9 +941,9 @@ export const PET_DESK_COPY = {
     ledgerWaiting: "等待", ledgerOpen: "未闭环", ledgerBlocked: "卡住", ledgerNext: "待推进",
     ledgerDoing: "进行中", ledgerDone: "已完成", ledgerClosed: "已闭环", ledgerCancelled: "已取消", ledgerFailed: "失败",
     insightActions: "宠物自己办了", insightAsked: "提给你", insightCorrections: "你纠正了", insightWakes: "模型唤醒",
-    insightNoop: "模型回复 NOOP {count} 次",
+    insightNoop: "无动作 {count} 次",
     wakeTokens: "用了约 {count} 万 token", wakeTokensHistory: "用了约 {count} 万 token（全部历史）",
-    wakeNoopSummary: "上次巡检{time}：没有要动的事", wakeSummaryTime: "（{time}）",
+    wakeNoopSummary: "上次巡检{time}：没有执行动作", wakeSummaryTime: "（{time}）",
     ledgerWaitTotal: "承诺和议程里仍在等 {count} 条（已提待审批的不计）",
     stalled: "停着没人推", stalledCount: "{count} 个停着", continueTask: "让它继续", send: "发送", sending: "发送中…", sent: "已发送继续消息",
     continueMessage: "继续：按状态卡上的下一步往下做；做不了就说明卡在哪。", sendFailed: "发送失败：{message}", sendFailedUnknown: "没有收到失败原因",
@@ -960,9 +961,9 @@ export const PET_DESK_COPY = {
     ledgerWaiting: "Waiting", ledgerOpen: "Open", ledgerBlocked: "Blocked", ledgerNext: "Next",
     ledgerDoing: "In progress", ledgerDone: "Done", ledgerClosed: "Closed", ledgerCancelled: "Cancelled", ledgerFailed: "Failed",
     insightActions: "Handled by the pet", insightAsked: "Put to you", insightCorrections: "Your corrections", insightWakes: "Model wake-ups",
-    insightNoop: "{count} model NOOP replies",
+    insightNoop: "{count} with no action",
     wakeTokens: "About {count}k tokens", wakeTokensHistory: "About {count}k tokens (all history)",
-    wakeNoopSummary: "Last check{time}: Nothing needed attention", wakeSummaryTime: " ({time})",
+    wakeNoopSummary: "Last check{time}: no action taken", wakeSummaryTime: " ({time})",
     ledgerWaitTotal: "Waiting entries in open loops and agenda: {count} (excludes pending approvals)",
     stalled: "Stalled", stalledCount: "{count} stalled", continueTask: "Ask to continue", send: "Send", sending: "Sending…", sent: "Continue message sent",
     continueMessage: "Continue with the next step on your status card. If you cannot proceed, say what is blocking you.", sendFailed: "Could not send: {message}", sendFailedUnknown: "No reason was returned",

@@ -14,6 +14,40 @@ const (
 type PetWake struct {
 	Kind            string
 	WorkFingerprint string
+	// Tracked records Items with the inbox row in the same transaction. A
+	// successful, unmixed Turn for that row confirms exactly these versions.
+	Tracked bool
+	Items   []PetWakeItem
+}
+
+// PetWakeItem is one work item as the server saw it when the wake was queued.
+type PetWakeItem struct {
+	Key         string `json:"key"`
+	Kind        string `json:"kind"`
+	Subject     string `json:"subject,omitempty"`
+	Label       string `json:"label,omitempty"`
+	Fingerprint string `json:"fingerprint"`
+	Reason      string `json:"reason,omitempty"`
+	// Detail is the item's own state in short form, e.g. why a Task is listed.
+	Detail string `json:"detail,omitempty"`
+	// RecheckSeconds is the fallback after a successful wake: work that needs
+	// pushing is looked at again even when nothing changed.
+	RecheckSeconds int64 `json:"recheck_seconds,omitempty"`
+}
+
+// Follow-up responsibility for a Task is separate from who created it and
+// from status notifications. A handed-back Task is owned by its own Agent or
+// the Owner; the pet's inspection no longer nudges it.
+const (
+	PetFollowupPet        = "pet"
+	PetFollowupHandedBack = "handed_back"
+)
+
+type PetTaskHandback struct {
+	TaskID    string    `json:"task_id"`
+	Actor     string    `json:"actor"`
+	Note      string    `json:"note,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 func ValidPetWakeKind(kind string) bool {

@@ -24,7 +24,7 @@ func TestPetMCPGroupsKeepEveryAliasAndSchemaField(t *testing.T) {
 		}
 		published[tool.Name] = tool
 	}
-	if len(legacy) != 120 || len(published) != 56 {
+	if len(legacy) != 123 || len(published) != 56 {
 		t.Fatalf("legacy=%d published=%d", len(legacy), len(published))
 	}
 	allowed := petMCPAllowedTools(domain.Task{ID: petTaskID})
@@ -66,11 +66,9 @@ func TestPetMCPGroupsKeepEveryAliasAndSchemaField(t *testing.T) {
 				if !slices.Contains(actions, action.action) {
 					t.Fatal("action is missing from the enum")
 				}
-				if required, _ := original["required"].([]string); len(required) != 0 {
-					hint := action.action + "(" + strings.Join(required, ",") + ")"
-					if !strings.Contains(tool.Description, hint) {
-						t.Fatalf("missing requirement %s", hint)
-					}
+				required, _ := original["required"].([]string)
+				if got, want := petMCPRequiredHints(tool.Description)[action.action], strings.Join(required, ","); got != want {
+					t.Fatalf("requirement of %s is %q, want %q", action.action, got, want)
 				}
 				for name, field := range original["properties"].(map[string]any) {
 					want := maps.Clone(field.(map[string]any))
@@ -103,6 +101,26 @@ func TestPetMCPGroupsKeepEveryAliasAndSchemaField(t *testing.T) {
 			t.Errorf("legacy %s changed at dispatch", name)
 		}
 	}
+}
+
+// petMCPRequiredHints reads "Required: a/b(x,y) c(z)." back into the
+// required fields of each action.
+func petMCPRequiredHints(description string) map[string]string {
+	hints := map[string]string{}
+	_, summary, found := strings.Cut(description, " Required: ")
+	if !found {
+		return hints
+	}
+	for _, entry := range strings.Fields(strings.TrimSuffix(summary, ".")) {
+		names, fields, ok := strings.Cut(strings.TrimSuffix(entry, ")"), "(")
+		if !ok {
+			continue
+		}
+		for _, name := range strings.Split(names, "/") {
+			hints[name] = fields
+		}
+	}
+	return hints
 }
 
 func TestPetMCPGroupEnvelopeValidation(t *testing.T) {

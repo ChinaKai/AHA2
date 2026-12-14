@@ -13,12 +13,12 @@ import (
 
 func TestPetAutonomousMessageFollowsOwnerLanguage(t *testing.T) {
 	message := petAutonomousMessage(true, 20, "后台（服务端调度）", PetLayout{}) + petWakeActionContract(true, domain.OwnerAssistant{})
-	for _, want := range []string{"[Autonomous behavior]", "20 minutes since the last autonomous review", "background (server scheduler)", "Page layout unavailable", "work wake-up", "core/agenda.md", "aha_pet_work_state", "inspection", "open_tasks", "owner_decision", "pet_request_approval", "NOOP"} {
+	for _, want := range []string{"[Autonomous behavior]", "20 minutes since the last autonomous review", "background (server scheduler)", "Page layout unavailable", "work wake-up", "core/agenda.md", "aha_pet_work_state", "inspection", "open_tasks", "owner_decision", "pet_request_approval", "recheck", "hand_back", "no reply format is needed"} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("English autonomous message missing %q: %s", want, message)
 		}
 	}
-	for _, unwanted := range []string{"[自主行为]", "主人已经", "页面布局", "Task A | check next turn"} {
+	for _, unwanted := range []string{"[自主行为]", "主人已经", "页面布局", "Task A | check next turn", "NOOP"} {
 		if strings.Contains(message, unwanted) {
 			t.Fatalf("English autonomous message still contains %q: %s", unwanted, message)
 		}
@@ -29,12 +29,12 @@ func TestPetAutonomousMessageFollowsOwnerLanguage(t *testing.T) {
 		}
 	}
 	chinese := petAutonomousMessage(false, 20, "后台（服务端调度）", PetLayout{}) + petWakeActionContract(false, domain.OwnerAssistant{})
-	for _, want := range []string{"[自主行为] 距上次自主复盘约 20 分钟", "工作唤醒", "core/agenda.md", "aha_pet_work_state", "inspection", "open_tasks", "owner_decision", "pet_request_approval", "巡检摘要", "NOOP"} {
+	for _, want := range []string{"[自主行为] 距上次自主复盘约 20 分钟", "工作唤醒", "core/agenda.md", "aha_pet_work_state", "inspection", "open_tasks", "owner_decision", "pet_request_approval", "巡检摘要", "recheck", "hand_back", "回复不需要特定格式"} {
 		if !strings.Contains(chinese, want) {
 			t.Fatalf("Chinese autonomous message missing %q: %s", want, chinese)
 		}
 	}
-	if strings.Contains(chinese, "任务 A") {
+	if strings.Contains(chinese, "任务 A") || strings.Contains(chinese, "NOOP") {
 		t.Fatalf("Chinese autonomous message should not inline open loops: %s", chinese)
 	}
 	for _, want := range []string{"created_by_pet=true 的任务里最早还没闭环的一个", "created_by_pet=false 的关注任务由 owner 决定完成或取消"} {

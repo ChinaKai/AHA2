@@ -32,6 +32,19 @@ and `reason`. Action `archive` takes `knowledge_id` and `reason` and keeps the
 original text under `archive/`. Both return the new vault-relative `path` and
 require live `manage_knowledge` permission and a writable pet Main Turn.
 
+`aha_task_lifecycle` separates three things about a Task: who created it,
+whether the pet is notified about it (`watch`/`unwatch`), and whether the pet
+follows it up. `hand_back` with `task_id` stops the autonomous inspection from
+nudging a Task that moves on its own, such as a resident Task that receives
+group messages itself; the Task, its watch, channels and hardware are not
+touched, and it stays in `open_tasks` with `followup: "handed_back"`.
+`reclaim` undoes it. Without `view_tasks` the pet may only hand back Tasks it
+created. `recheck` with `item` (a key from the wake or from `work_items` in
+`aha_pet_work_state`) and `minutes` (10 to 10080) marks the item's current
+version handled and wakes the pet again after that time; a change still
+wakes it earlier. The Owner uses `PATCH /api/v1/pet/watches/{task}` with
+`{"handed_back": true|false}`.
+
 Ordinary project Tasks use `aha2_knowledge.knowledge_submit` or
 `POST /api/v1/agent/knowledge/entries` with `mode: "move"` or
 `mode: "archive"` and an `entry_id`. A move also takes a topic index
@@ -144,11 +157,14 @@ from that project.
 | `aha_update_workspace` | `aha_workspace` | `update` |
 | `aha_upload_task_attachment` | `aha_task_attachment` | `upload` |
 | `channel_doc_read` | `channel_doc_read` | Same arguments |
+| `pet_hand_back_task` | `aha_task_lifecycle` | `hand_back` |
 | `pet_list_approvals` | `pet_list_approvals` | Same arguments |
 | `pet_mood` | `pet_presence` | `mood` |
 | `pet_move_to` | `pet_presence` | `move_to` |
 | `pet_open_task` | `pet_open_task` | Same arguments |
 | `pet_play` | `pet_presence` | `play` |
+| `pet_recheck_work` | `aha_task_lifecycle` | `recheck` |
+| `pet_reclaim_task` | `aha_task_lifecycle` | `reclaim` |
 | `pet_request_approval` | `pet_request_approval` | Same arguments |
 | `pet_say` | `pet_say` | Same arguments |
 | `pet_sleep` | `pet_presence` | `sleep` |

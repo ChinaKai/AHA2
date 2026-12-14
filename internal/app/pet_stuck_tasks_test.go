@@ -255,10 +255,18 @@ func TestPetDelegateAnswersSettingsAndRules(t *testing.T) {
 			if rules == "" || !strings.Contains(wake, rules) {
 				t.Fatalf("work state and wakes disagree: %q", rules)
 			}
-			for _, key := range []string{"owner_decision", "pending_approval_id", "recommended", "60", "NOOP", "stalled_tasks", "stuck_tasks"} {
+			for _, key := range []string{"owner_decision", "pending_approval_id", "recommended", "stalled_tasks", "stuck_tasks"} {
 				if !strings.Contains(rules, key) {
 					t.Fatalf("rule missing %s: %q", key, rules)
 				}
+			}
+			// The 60-minute message cooldown only matters when the pet may message.
+			if got := strings.Contains(rules, "60"); got != permissions.message {
+				t.Fatalf("message cooldown wording=%t, message permission=%t: %q", got, permissions.message, rules)
+			}
+			// Scheduling no longer reads the reply, so no wording asks for a prefix.
+			if strings.Contains(wake, "NOOP") || !strings.Contains(wake, "recheck") || !strings.Contains(wake, "hand_back") {
+				t.Fatalf("wake contract still depends on the reply or lacks recheck/hand_back: %q", wake)
 			}
 			if got := strings.Contains(rules, "aha_send_task_message") && strings.Contains(rules, "【宠物代答】"); got != (permissions.answer && permissions.message) {
 				t.Fatalf("unexpected ability to answer: %q", rules)

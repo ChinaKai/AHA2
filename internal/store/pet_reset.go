@@ -80,9 +80,9 @@ func (s *Store) ResetPetRecords(ctx context.Context, assistantID string, taskIDs
 	}
 
 	// These tables only exist in builds that added the autonomy ledger,
-	// capability registry or global Skill update proposals. They are all
-	// pet-owned data and should disappear with the rest of the reset.
-	for _, table := range []string{"pet_autonomy_actions", "pet_capabilities", "pet_project_autonomy"} {
+	// capability registry, per-item inspection schedule or hand-backs. They
+	// are all pet-owned data and should disappear with the rest of the reset.
+	for _, table := range []string{"pet_autonomy_actions", "pet_capabilities", "pet_project_autonomy", "pet_work_items", "pet_work_wakes", "pet_task_handbacks"} {
 		exists, err := tableExistsTx(ctx, tx, table)
 		if err != nil {
 			return PetResetCounts{}, err

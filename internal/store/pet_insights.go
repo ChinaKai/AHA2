@@ -139,7 +139,8 @@ type PetTurnWindowCounts struct {
 }
 
 // PetMainTurnsStartedInWindow counts the pet's Main Agent Turns that started in
-// [from, to) and how many replied with NOOP. When requested, the same read
+// [from, to) and how many replied with NOOP. The NOOP count is only meaningful
+// for legacy Turns from before tracked wakes (see FirstPetWorkWakeAt). When requested, the same read
 // returns partial Turns for the token counter, ordered by sequence.
 func (s *Store) PetMainTurnsStartedInWindow(ctx context.Context, from, to time.Time, includeUsage bool) (PetTurnWindowCounts, []domain.Turn, error) {
 	var counts PetTurnWindowCounts
@@ -178,6 +179,7 @@ func (s *Store) PetMainTurnsStartedInWindow(ctx context.Context, from, to time.T
 // the inbox batch it answered contained a server wake.
 type PetLastReply struct {
 	TurnID     string
+	BatchID    string
 	Status     string
 	Result     string
 	FinishedAt time.Time
@@ -218,7 +220,7 @@ func (s *Store) LatestFinishedMainTurnReply(ctx context.Context, taskID string, 
 	query += `
 			ORDER BY t.sequence DESC LIMIT 1
 		)
-		SELECT t.id,t.status,t.result,t.finished_at,
+		SELECT t.id,t.inbox_batch_id,t.status,t.result,t.finished_at,
 		       EXISTS(SELECT 1 FROM agent_inbox i WHERE t.inbox_batch_id<>'' AND i.batch_id=t.inbox_batch_id AND i.task_id=t.task_id AND i.source_kind=?),
 		       EXISTS(SELECT 1 FROM agent_inbox i WHERE t.inbox_batch_id<>'' AND i.batch_id=t.inbox_batch_id AND i.task_id=t.task_id AND i.source_kind<>?)
 		FROM latest t`
@@ -226,7 +228,7 @@ func (s *Store) LatestFinishedMainTurnReply(ctx context.Context, taskID string, 
 	var reply PetLastReply
 	var finished string
 	var fromWake, mixed int
-	err := s.db.QueryRowContext(ctx, query, args...).Scan(&reply.TurnID, &reply.Status, &reply.Result, &finished, &fromWake, &mixed)
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&reply.TurnID, &reply.BatchID, &reply.Status, &reply.Result, &finished, &fromWake, &mixed)
 	if err != nil {
 		return PetLastReply{}, err
 	}

@@ -4491,6 +4491,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateOnboardingCreates(ctx); err != nil {
 		return fmt.Errorf("apply schema v195 onboarding creates: %w", err)
 	}
+	if err := s.migratePetWorkItems(ctx); err != nil {
+		return fmt.Errorf("apply schema v196 pet work items: %w", err)
+	}
 	return nil
 }
 

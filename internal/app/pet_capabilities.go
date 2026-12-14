@@ -60,7 +60,8 @@ func petCapabilityCategory(name string) string {
 	case name == "aha_overview", name == "aha_pet_work_state", name == "aha_pet_permissions",
 		name == "aha_capabilities", name == "aha_request_permission_change",
 		name == "pet_request_approval", name == "pet_list_approvals", name == "pet_submit_idea",
-		name == "pet_watch_task", name == "pet_unwatch_task":
+		name == "pet_watch_task", name == "pet_unwatch_task",
+		name == "pet_hand_back_task", name == "pet_reclaim_task", name == "pet_recheck_work":
 		return "core"
 	case name == "pet_update_core", name == "pet_write_worklog":
 		return "memory"

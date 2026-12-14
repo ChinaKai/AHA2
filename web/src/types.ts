@@ -2122,6 +2122,8 @@ export interface PetTaskWatch {
   ignored: boolean;
   state?: PetWatchState;
   ignored_at?: string;
+  /** The pet handed the follow-up back to the Task; notifications are separate. */
+  handed_back?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -2409,7 +2411,7 @@ export interface PetDeskLastReply {
   /** Present when the overview needs the full text beyond the short preview. */
   full_text?: string;
   finished_at: string;
-  /** The reply starts with NOOP: the wake had nothing to move. */
+  /** The tracked wake succeeded with no recorded action (a legacy reply starting with NOOP counts). */
   noop: boolean;
   /** The Turn answered a server wake; false means "the latest reply". */
   from_wake: boolean;

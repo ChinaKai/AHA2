@@ -1680,7 +1680,7 @@ async function checkOverviewEleven(browser) {
     assert.equal(await tokenNote.locator("xpath=..").locator("strong").innerText(),"40");
 
     await go(language,"&reply11=noop&token11=cumulative");
-    assert.match(await conclusion.innerText(),zh ? /上次巡检（.+）：没有要动的事/ : /Last check \(.+\): Nothing needed attention/);
+    assert.match(await conclusion.innerText(),zh ? /上次巡检（.+）：没有执行动作/ : /Last check \(.+\): no action taken/);
     await footer.locator("summary").press("Enter");
     await tokenNote.waitFor();
     assert.equal(await tokenNote.innerText(),zh ? "用了约 12.35 万 token（全部历史）" : "About 123.46k tokens (all history)");

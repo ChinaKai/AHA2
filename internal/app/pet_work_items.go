@@ -1,0 +1,270 @@
+package app
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
+)
+
+const (
+	petWorkRecheckMinMinutes = 10
+	petWorkRecheckMaxMinutes = 7 * 24 * 60
+	petWorkItemViewLimit     = 20
+)
+
+// petWorkActionKinds are the pet events that count as something a wake did.
+var petWorkActionKinds = func() []string {
+	kinds := []string{store.PetTaskHandedBackEvent, store.PetTaskReclaimedEvent}
+	for kind := range petWorkKinds {
+		kinds = append(kinds, kind)
+	}
+	sort.Strings(kinds)
+	return kinds
+}()
+
+// reconcilePetWorkWakes settles the tracked wakes whose Turn has ended. It is
+// idempotent, so the inspection and the Turn's end may both run it.
+func (s *Service) reconcilePetWorkWakes(ctx context.Context, taskID string) error {
+	_, err := s.store.ReconcilePetWorkWakes(ctx, taskID, s.now().UTC(), petWorkActionKinds)
+	return err
+}
+
+// petWorkDue is what one inspection found.
+type petWorkDue struct {
+	items   []domain.PetWakeItem
+	more    int // due past the cap
+	present int // every item seen, due or not
+}
+
+// petDueWork records what a successfully read inspection-only state holds
+// and returns the items due now.
+func (s *Service) petDueWork(ctx context.Context, now time.Time, state PetWorkState) (petWorkDue, error) {
+	candidates := petWorkCandidates(state, now)
+	observed := make([]store.PetWorkObservation, 0, len(candidates))
+	for _, candidate := range candidates {
+		observed = append(observed, candidate.PetWorkObservation)
+	}
+	stored, err := s.store.SyncPetWorkItems(ctx, now, observed, petWorkForgetAfter)
+	if err != nil {
+		return petWorkDue{}, err
+	}
+	items, more := petDueWorkItems(candidates, stored, now)
+	return petWorkDue{items: items, more: more, present: len(candidates)}, nil
+}
+
+// petTaskWakeItems is the Task's item as the inspection would see it now. A
+// status wake carries it, so the next inspection does not wake the pet a
+// second time for the change the notification already showed.
+func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain.PetWakeItem, error) {
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := s.store.PetCreatedTaskIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	watches, err := s.petTaskWatchIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	handbacks, err := s.store.PetTaskHandbacks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	assistant, err := s.petAssistant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	items := []domain.PetWakeItem{}
+	candidates := petOpenTaskCandidates(ids, []domain.Task{task}, watches, handbacks)
+	if len(candidates) == 0 {
+		return items, nil
+	}
+	open, stalled, stuck, err := s.petOpenTasks(ctx, candidates, PetWorkStateOptions{inspectionOnly: true}, assistant.PetAllowViewTasks)
+	if err != nil {
+		return nil, err
+	}
+	state := PetWorkState{OpenTasks: open, StalledTasks: stalled, StuckTasks: stuck, Inspection: PetInspection{Health: "ok"}}
+	for _, candidate := range petWorkCandidates(state, s.now().UTC()) {
+		items = append(items, petWakeItem(candidate, "event"))
+	}
+	return items, nil
+}
+
+// PetWorkRecheck is the pet's structured "look again at this later".
+type PetWorkRecheck struct {
+	Item        string `json:"item"`
+	NextCheckAt string `json:"next_check_at"`
+	Note        string `json:"note"`
+}
+
+// RecheckPetWork confirms the item's current version and schedules one more
+// look. Any change before then still wakes the pet.
+func (s *Service) RecheckPetWork(ctx context.Context, key string, minutes int) (PetWorkRecheck, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return PetWorkRecheck{}, fmt.Errorf("item is required: use a key from the wake or from work_items in aha_pet_work_state")
+	}
+	if minutes < petWorkRecheckMinMinutes || minutes > petWorkRecheckMaxMinutes {
+		return PetWorkRecheck{}, fmt.Errorf("minutes must be between %d and %d", petWorkRecheckMinMinutes, petWorkRecheckMaxMinutes)
+	}
+	now := s.now().UTC()
+	at := now.Add(time.Duration(minutes) * time.Minute)
+	if _, err := s.store.RecheckPetWorkItem(ctx, key, at, now); errors.Is(err, sql.ErrNoRows) {
+		return PetWorkRecheck{}, fmt.Errorf("work item %q is not present now", key)
+	} else if err != nil {
+		return PetWorkRecheck{}, err
+	}
+	return PetWorkRecheck{
+		Item: key, NextCheckAt: at.Format(time.RFC3339),
+		Note: "The current version counts as handled. A change wakes you earlier.",
+	}, nil
+}
+
+// PetTaskFollowupResult reports a hand-back or reclaim.
+type PetTaskFollowupResult struct {
+	TaskID   string `json:"task_id"`
+	Followup string `json:"followup"`
+	Changed  bool   `json:"changed"`
+	Note     string `json:"note,omitempty"`
+}
+
+func (s *Service) petFollowupTask(ctx context.Context, taskID string, fromPet bool) (domain.Task, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return domain.Task{}, fmt.Errorf("task_id is required")
+	}
+	if taskID == petTaskID {
+		return domain.Task{}, fmt.Errorf("the pet's own Task has no follow-up to hand back")
+	}
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if !fromPet {
+		return task, nil
+	}
+	assistant, err := s.petAssistant(ctx)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	if assistant.PetAllowViewTasks {
+		return task, nil
+	}
+	ids, err := s.store.PetCreatedTaskIDs(ctx)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	for _, id := range ids {
+		if id == taskID {
+			return task, nil
+		}
+	}
+	return domain.Task{}, fmt.Errorf("permission denied: view_tasks is off and the pet did not create this Task")
+}
+
+// PetHandBackTask stops the pet's follow-up of a Task. The Task, its watch,
+// channels, hardware and Turns stay as they are.
+func (s *Service) PetHandBackTask(ctx context.Context, taskID string) (PetTaskFollowupResult, error) {
+	return s.setPetTaskHandedBack(ctx, taskID, true, "pet")
+}
+
+// PetReclaimTask makes a handed-back Task the pet's to follow up again.
+func (s *Service) PetReclaimTask(ctx context.Context, taskID string) (PetTaskFollowupResult, error) {
+	return s.setPetTaskHandedBack(ctx, taskID, false, "pet")
+}
+
+// SetPetTaskHandedBack is the Owner's switch for the same state.
+func (s *Service) SetPetTaskHandedBack(ctx context.Context, taskID string, handedBack bool) (PetTaskFollowupResult, error) {
+	return s.setPetTaskHandedBack(ctx, taskID, handedBack, "owner")
+}
+
+func (s *Service) setPetTaskHandedBack(ctx context.Context, taskID string, handedBack bool, actor string) (PetTaskFollowupResult, error) {
+	task, err := s.petFollowupTask(ctx, taskID, actor == "pet")
+	if err != nil {
+		return PetTaskFollowupResult{}, err
+	}
+	now := s.now().UTC()
+	result := PetTaskFollowupResult{TaskID: task.ID}
+	if handedBack {
+		result.Followup = domain.PetFollowupHandedBack
+		result.Changed, err = s.store.HandBackPetTask(ctx, task.ID, actor, "", now)
+		result.Note = "Inspections no longer nudge this Task. Watches and status notifications are unchanged."
+	} else {
+		result.Followup = domain.PetFollowupPet
+		result.Changed, err = s.store.ReclaimPetTask(ctx, task.ID, actor, now)
+	}
+	if err != nil {
+		return PetTaskFollowupResult{}, err
+	}
+	return result, nil
+}
+
+// PetWorkItemView is the diagnostic view of one remembered work item.
+type PetWorkItemView struct {
+	Key         string `json:"key"`
+	Kind        string `json:"kind"`
+	Label       string `json:"label,omitempty"`
+	State       string `json:"state"`
+	Reasons     string `json:"reasons,omitempty"`
+	HandledAt   string `json:"handled_at,omitempty"`
+	Disposition string `json:"disposition,omitempty"`
+	NextCheckAt string `json:"next_check_at,omitempty"`
+	NextCheckBy string `json:"next_check_by,omitempty"`
+	Failures    int    `json:"failures,omitempty"`
+	RetryAt     string `json:"retry_at,omitempty"`
+}
+
+// petWorkItemViews lists present items, unconfirmed first. A Task title is
+// only shown when the pet may see it now.
+func (s *Service) petWorkItemViews(ctx context.Context, canViewTasks bool, createdIDs []string) []PetWorkItemView {
+	items, err := s.store.PetWorkItems(ctx)
+	if err != nil {
+		log.Printf("read pet work items: %v", err)
+		return nil
+	}
+	created := make(map[string]bool, len(createdIDs))
+	for _, id := range createdIDs {
+		created[id] = true
+	}
+	views := make([]PetWorkItemView, 0, len(items))
+	for _, item := range items {
+		if !item.AbsentSince.IsZero() {
+			continue
+		}
+		view := PetWorkItemView{Key: item.Key, Kind: item.Kind, Label: item.Label, Reasons: item.Reasons, State: "pending",
+			Disposition: item.Disposition, NextCheckBy: item.NextCheckSource, Failures: item.Failures}
+		if item.Kind == petWorkKindTask && !canViewTasks && !created[item.Subject] {
+			view.Label = item.Subject
+		}
+		if item.HandledFingerprint == item.Fingerprint {
+			view.State = "handled"
+		}
+		if !item.HandledAt.IsZero() {
+			view.HandledAt = item.HandledAt.Format(time.RFC3339)
+		}
+		if !item.NextCheckAt.IsZero() {
+			view.NextCheckAt = item.NextCheckAt.Format(time.RFC3339)
+		}
+		if !item.RetryAt.IsZero() {
+			view.RetryAt = item.RetryAt.Format(time.RFC3339)
+		}
+		views = append(views, view)
+	}
+	sort.SliceStable(views, func(i, j int) bool {
+		if views[i].State != views[j].State {
+			return views[i].State == "pending"
+		}
+		return views[i].Key < views[j].Key
+	})
+	return views[:min(len(views), petWorkItemViewLimit)]
+}

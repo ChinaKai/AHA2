@@ -635,6 +635,9 @@ func (s *Store) enqueueUserMessage(
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	if err := insertPetWorkWakeTx(ctx, tx, inbox, wake); err != nil {
+		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+	}
 	if err := tx.Commit(); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}

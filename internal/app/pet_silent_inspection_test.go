@@ -15,18 +15,22 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-func TestPetHasPendingWork(t *testing.T) {
+// A first sighting of each kind of work is due unless it waits for an
+// approval's result or the message cooldown.
+func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 	recent, boundary := petTaskMessageCooldownMinutes-1, petTaskMessageCooldownMinutes
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name   string
 		change func(*PetWorkState)
-		err    error
 		want   bool
 	}{
 		{name: "healthy"},
-		{name: "read failed", err: errors.New("unavailable"), want: true},
 		{name: "health degraded", change: func(s *PetWorkState) { s.Inspection.Health = "degraded" }, want: true},
-		{name: "channel degraded", change: func(s *PetWorkState) { s.Inspection.DegradedChannelCount = 1 }, want: true},
+		{name: "channel degraded", change: func(s *PetWorkState) {
+			s.Inspection.Health = "degraded"
+			s.Inspection.pendingChannels = []petPendingChannel{{ID: "channel", Status: "error"}}
+		}, want: true},
 		{name: "correction", change: func(s *PetWorkState) { s.Corrections = []PetCorrection{{}} }, want: true},
 		{name: "unread notification", change: func(s *PetWorkState) { s.Notifications = []PetNotification{{}} }, want: true},
 		{name: "stuck task", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{}} }, want: true},
@@ -49,6 +53,9 @@ func TestPetHasPendingWork(t *testing.T) {
 		{name: "pet awaiting review", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "waiting_user", pausedOrUnderReview: true}}
 		}},
+		{name: "pet waiting handed back", change: func(s *PetWorkState) {
+			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "waiting_user", Followup: domain.PetFollowupHandedBack}}
+		}},
 		{name: "agenda next", change: func(s *PetWorkState) { s.Agenda = "# Agenda\n- [next] | Work" }, want: true},
 		{name: "agenda waiting", change: func(s *PetWorkState) { s.Agenda = "- waiting | Work" }},
 	} {
@@ -57,8 +64,9 @@ func TestPetHasPendingWork(t *testing.T) {
 			if tc.change != nil {
 				tc.change(&state)
 			}
-			if got := petHasPendingWork(state, tc.err); got != tc.want {
-				t.Fatalf("pending work = %v, want %v", got, tc.want)
+			due, _ := petDueWorkItems(petWorkCandidates(state, now), map[string]store.PetWorkItem{}, now)
+			if got := len(due) > 0; got != tc.want {
+				t.Fatalf("due = %+v, want due=%v", due, tc.want)
 			}
 		})
 	}

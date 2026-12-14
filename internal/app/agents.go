@@ -2057,6 +2057,12 @@ func (s *Service) afterTurnTerminal(ctx context.Context, task domain.Task, turn 
 		status = "interrupted"
 	}
 	_ = s.store.UpdateTaskAgentStatus(ctx, task.ID, turn.AgentID, status, s.now().UTC())
+	if task.ID == petTaskID && turn.AgentID == "main" {
+		// Settle tracked wakes now; the next inspection does it again if this fails.
+		if err := s.reconcilePetWorkWakes(ctx, task.ID); err != nil {
+			log.Printf("settle pet work wakes: %v", err)
+		}
+	}
 	routedOutcome := false
 	if turn.AgentID != "main" {
 		routedOutcome = s.routeAgentOutcome(ctx, task, turn)

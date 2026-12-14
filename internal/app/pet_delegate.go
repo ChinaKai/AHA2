@@ -238,7 +238,11 @@ func (s *Service) petWorkbenchInspection(ctx context.Context, tasks []domain.Tas
 	if err != nil {
 		return PetInspection{}, err
 	}
-	candidates := petOpenTaskCandidates(ids, tasks, watches)
+	handbacks, err := s.store.PetTaskHandbacks(ctx)
+	if err != nil {
+		return PetInspection{}, err
+	}
+	candidates := petOpenTaskCandidates(ids, tasks, watches, handbacks)
 	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, candidates, petPendingApprovalTaskMap(pendingApprovals), channels)
 	// The workbench already renders the full channel cards, so keep the
 	// embedded snapshot compact; callers that need the rows use PetWorkState.
