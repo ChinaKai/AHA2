@@ -151,7 +151,7 @@ Go 全量里，原来最慢的是 httpapi 分支（约 120s，其中 shard-03 �
 - httpapi 的 `TestOpaqueMCPResourceNamesCannotSkipLiveAuthorization` 和 `TestWorkspaceProcessMCPForPetIsScopedAndPermissionGated`：托管进程刚启动时状态还是 `starting`，测试却立刻要求 `running`。
 - app 的 `TestOnboardingPetReportsItsFirstIntroduction`：裸数据库连接没设 busy_timeout，报 SQLITE_BUSY。
 
-这些问题以纯测试提交修复（`619b51b7`、`ba04e9f8`），一起修复的还有一批用例结束前没停 Turn 的夹具（`8522fe8f`）。`8522fe8f` 第一轮失败在 `internal/gateway` 的两个探测用例上：`http: CloseIdleConnections called`，也是既有偶发，还没找到确定性复现。另外，`5be08436` 的第四轮跑到一半时 AHA 服务重启，入口收到 SIGTERM 后按取消流程退出（143），没有残留进程和工作目录。
+这些问题以纯测试提交修复（`619b51b7`、`ba04e9f8`），一起修复的还有一批用例结束前没停 Turn 的夹具（`8522fe8f`）。`8522fe8f` 第一轮失败在 `internal/gateway` 的两个探测用例上：`http: CloseIdleConnections called`，也是既有偶发。原因是响应没有正文时，连接在交给等待中的调用方之前就回到了默认 transport 的空闲池，这时并行用例的 `httptest.Server.Close` 会把它关掉。用 httptrace 的 `PutIdleConn` 钩子在这个窗口里关闭一个无关服务器，可以逐字复现两条报错；经默认 transport 发真实请求的用例改为不并行之后（`d88b0fc9`），整包运行中再没有发生“关闭空闲连接时有请求在途”的情况。另外，`5be08436` 的第四轮跑到一半时 AHA 服务重启，入口收到 SIGTERM 后按取消流程退出（143），没有残留进程和工作目录。
 
 取消在同一台机器上实测：运行中收到 SIGTERM 或 SIGINT，以及等待收尾时再收到一次信号，入口都在 0.6 秒内以 143 或 130 退出。退出后没有带本轮标记的进程，共享 `TMPDIR` 里没有新增条目，日志都保留。
 
