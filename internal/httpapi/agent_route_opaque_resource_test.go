@@ -87,7 +87,7 @@ func TestOpaqueMCPResourceNamesCannotSkipLiveAuthorization(t *testing.T) {
 		t.Fatal("authorized process fixture failed")
 	}
 	response.Body.Close()
-	beforeProcess, err := h.processes.Status(task.ID, "mcp")
+	beforeProcess, err := waitManagedProcessStarted(t, h.processes, task.ID, "mcp")
 	if err != nil || beforeProcess.State != "running" {
 		t.Fatal("real managed process is not running")
 	}

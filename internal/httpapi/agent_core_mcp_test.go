@@ -32,6 +32,21 @@ type coreMCPHarness struct {
 	server    *httptest.Server
 }
 
+// waitManagedProcessStarted reads a just-started process once it has left
+// "starting". Start answers before its goroutine marks the process running,
+// so a read right after the start request may still see "starting".
+func waitManagedProcessStarted(t *testing.T, processes *managedprocess.Manager, taskID, name string) (managedprocess.Status, error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, err := processes.Status(taskID, name)
+		if err != nil || status.State != "starting" || time.Now().After(deadline) {
+			return status, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func newCoreMCPHarness(t *testing.T) *coreMCPHarness {
 	t.Helper()
 	ctx := context.Background()

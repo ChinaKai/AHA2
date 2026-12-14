@@ -279,7 +279,7 @@ func TestWorkspaceProcessMCPForPetIsScopedAndPermissionGated(t *testing.T) {
 		t.Fatalf("pet start=%#v", result)
 	}
 	t.Cleanup(func() { _, _ = h.processes.Stop(pet.ID, "pet-fixture") })
-	if status, err := h.processes.Status(pet.ID, "pet-fixture"); err != nil || status.State != "running" {
+	if status, err := waitManagedProcessStarted(t, h.processes, pet.ID, "pet-fixture"); err != nil || status.State != "running" {
 		t.Fatalf("process=%#v err=%v", status, err)
 	}
 	for _, tool := range []string{"workspace_list", "workspace_runtime_list", "workspace_process_list"} {

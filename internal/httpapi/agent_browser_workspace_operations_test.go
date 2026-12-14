@@ -95,7 +95,7 @@ func TestWorkspaceMCPStartsAndStopsOnlyCurrentTaskProcess(t *testing.T) {
 	if started.Status != http.StatusOK || started.IsError {
 		t.Fatalf("start=%#v", started)
 	}
-	status, err := h.processes.Status(task.ID, "fixture")
+	status, err := waitManagedProcessStarted(t, h.processes, task.ID, "fixture")
 	if err != nil || status.State != "running" {
 		t.Fatalf("process=%#v err=%v", status, err)
 	}
