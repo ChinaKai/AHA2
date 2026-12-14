@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
+// Not parallel: the chat helpers use http.DefaultTransport (see models_test.go).
 func TestChatOpenAICompatible(t *testing.T) {
-	t.Parallel()
 	var seenAuth, seenModel string
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/v1/chat/completions" {
@@ -48,7 +48,6 @@ func TestChatOpenAICompatible(t *testing.T) {
 }
 
 func TestChatAnthropicCompatible(t *testing.T) {
-	t.Parallel()
 	var seenKey, seenVersion string
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/v1/messages" {

@@ -41,8 +41,13 @@ func TestExtractModelsOpenAIStyle(t *testing.T) {
 	}
 }
 
+// Tests that send real requests through http.DefaultTransport (a nil client,
+// or the chat helpers) do not call t.Parallel. httptest.Server.Close in any
+// test running at the same time closes DefaultTransport's idle connections,
+// and the connection of a response without a body is already back in the idle
+// pool while its caller still waits for that response, so the caller can fail
+// with "http: CloseIdleConnections called".
 func TestDetectModelsTriesAuthAndEndpoints(t *testing.T) {
-	t.Parallel()
 	// Gateway that only answers /v1/models with a Bearer token.
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/v1/models" {
@@ -70,7 +75,6 @@ func TestDetectModelsTriesAuthAndEndpoints(t *testing.T) {
 }
 
 func TestDetectModelsAnthropicStyle(t *testing.T) {
-	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/models" {
 			http.NotFound(writer, request)
@@ -104,7 +108,6 @@ func TestDetectModelsRejectsEmptyBaseURL(t *testing.T) {
 }
 
 func TestDetectModelsErrorAggregatesUpstreamMessage(t *testing.T) {
-	t.Parallel()
 	const apiKey = "secret-key-should-not-leak"
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
@@ -137,7 +140,6 @@ func TestDetectModelsErrorAggregatesUpstreamMessage(t *testing.T) {
 }
 
 func TestDetectModelsToleratesEmptyAndNonJSONErrorBodies(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name string
 		body string
@@ -149,7 +151,6 @@ func TestDetectModelsToleratesEmptyAndNonJSONErrorBodies(t *testing.T) {
 	for _, testCase := range cases {
 		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
 			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				writer.WriteHeader(http.StatusUnauthorized)
 				_, _ = io.WriteString(writer, testCase.body)
@@ -197,7 +198,6 @@ func TestModelDetectFailureSummaryDeduplicatesAndRedacts(t *testing.T) {
 }
 
 func TestProbeModelCapabilitiesRunsProtocolsConcurrentlyAndReportsTimeout(t *testing.T) {
-	t.Parallel()
 	var active, peak int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current := atomic.AddInt32(&active, 1)
@@ -339,7 +339,6 @@ func containsString(values []string, want string) bool {
 }
 
 func TestProbeModelCapabilitiesPrefersConfiguredAnthropicBaseURL(t *testing.T) {
-	t.Parallel()
 	base, baseAnthropicPaths := newProbeTestServer(t, nil)
 	anthropic, anthropicPaths := newProbeTestServer(t, map[string]int{
 		"/apps/anthropic/v1/messages": http.StatusOK,
@@ -364,7 +363,6 @@ func TestProbeModelCapabilitiesPrefersConfiguredAnthropicBaseURL(t *testing.T) {
 }
 
 func TestProbeModelCapabilitiesConfiguredAnthropicBaseEndingWithV1(t *testing.T) {
-	t.Parallel()
 	base, _ := newProbeTestServer(t, nil)
 	anthropic, anthropicPaths := newProbeTestServer(t, map[string]int{
 		"/apps/anthropic/v1/messages": http.StatusOK,
@@ -382,7 +380,6 @@ func TestProbeModelCapabilitiesConfiguredAnthropicBaseEndingWithV1(t *testing.T)
 }
 
 func TestProbeModelCapabilitiesDerivesAnthropicBaseWhenUnset(t *testing.T) {
-	t.Parallel()
 	base, basePaths := newProbeTestServer(t, map[string]int{
 		"/anthropic/v1/messages": http.StatusOK,
 	})
@@ -401,7 +398,6 @@ func TestProbeModelCapabilitiesDerivesAnthropicBaseWhenUnset(t *testing.T) {
 }
 
 func TestProbeModelCapabilitiesConfiguredAnthropicBaseHonorsAuthStyle(t *testing.T) {
-	t.Parallel()
 	base, _ := newProbeTestServer(t, nil)
 	var mu sync.Mutex
 	var seen []http.Header
@@ -523,7 +519,6 @@ func newAnthropicProbeServer(t *testing.T, anthropicStatus int) *httptest.Server
 }
 
 func TestProbeModelCapabilitiesReportsAllNotFoundCandidates(t *testing.T) {
-	t.Parallel()
 	base := newAnthropicProbeServer(t, http.StatusNotFound)
 	anthropic := newAnthropicProbeServer(t, http.StatusNotFound)
 
@@ -549,7 +544,6 @@ func TestProbeModelCapabilitiesReportsAllNotFoundCandidates(t *testing.T) {
 }
 
 func TestProbeModelCapabilitiesReportsUnauthorizedCandidate(t *testing.T) {
-	t.Parallel()
 	base := newAnthropicProbeServer(t, http.StatusNotFound)
 	anthropic := newAnthropicProbeServer(t, http.StatusUnauthorized)
 
@@ -569,7 +563,6 @@ func TestProbeModelCapabilitiesReportsUnauthorizedCandidate(t *testing.T) {
 }
 
 func TestProbeModelCapabilitiesReportsFallbackServerErrors(t *testing.T) {
-	t.Parallel()
 	base := newAnthropicProbeServer(t, http.StatusInternalServerError)
 	anthropic := newAnthropicProbeServer(t, http.StatusNotFound)
 
@@ -1119,7 +1112,6 @@ func TestProbeStatusForCodeClassifiesProtocolRejections(t *testing.T) {
 // sees the status code, so it must report an ambiguous rejection instead of
 // claiming the protocol endpoint is absent.
 func TestProbeModelCapabilitiesKeepsHTTP400Ambiguous(t *testing.T) {
-	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/responses":
@@ -1154,7 +1146,6 @@ func TestProbeModelCapabilitiesKeepsHTTP400Ambiguous(t *testing.T) {
 // A 400 on the configured Anthropic entry point must not stop the probe: the
 // gateway may still serve Anthropic Messages under another candidate base.
 func TestProbeModelCapabilitiesAnthropicFallbackAfterRejectedCandidate(t *testing.T) {
-	t.Parallel()
 	base, paths := newProbeTestServer(t, map[string]int{
 		"/wrong/messages":        http.StatusBadRequest,
 		"/wrong/v1/messages":     http.StatusBadRequest,
@@ -1178,7 +1169,6 @@ func TestProbeModelCapabilitiesAnthropicFallbackAfterRejectedCandidate(t *testin
 // gateway rather than the base path, so the probe keeps the first candidate's
 // verdict and does not multiply requests across every candidate.
 func TestProbeModelCapabilitiesAnthropicFallbackStopsOnNonPathFailures(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name   string
 		status int
@@ -1190,7 +1180,6 @@ func TestProbeModelCapabilitiesAnthropicFallbackStopsOnNonPathFailures(t *testin
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			base, paths := newProbeTestServer(t, map[string]int{
 				"/wrong/messages":    tc.status,
 				"/wrong/v1/messages": tc.status,
@@ -1215,7 +1204,6 @@ func TestProbeModelCapabilitiesAnthropicFallbackStopsOnNonPathFailures(t *testin
 // A rate-limited fallback candidate is still the working Anthropic entry
 // point: keep the rate_limited status, return that base, and stop probing.
 func TestProbeModelCapabilitiesAnthropicFallbackRecordsRateLimitedBase(t *testing.T) {
-	t.Parallel()
 	base, paths := newProbeTestServer(t, map[string]int{
 		"/wrong/messages":    http.StatusBadRequest,
 		"/wrong/v1/messages": http.StatusBadRequest,
