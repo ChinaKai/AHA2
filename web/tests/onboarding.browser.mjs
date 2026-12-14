@@ -854,7 +854,13 @@ try {
     mock.pet = {enabled: true, activated: true, name: "Mochi"};
     const narrow = await browser.newContext({locale: "en-US", viewport: {width, height}});
     await narrow.addCookies([{name: "onboarding-test", value: "1", url}]);
-    await narrow.addInitScript(() => { if (!sessionStorage.getItem("aha2.onboarding.parked")) sessionStorage.setItem("aha2.onboarding.parked", "step:2"); });
+    // The guide's task walk hidden on the Tasks page (only that walk tours
+    // the first task by itself).
+    await narrow.addInitScript(() => {
+      if (sessionStorage.getItem("aha2.onboarding.parked")) return;
+      sessionStorage.setItem("aha2.onboarding.parked", "step:2");
+      sessionStorage.setItem("aha2.onboarding.flow", JSON.stringify({flow: "task", paused: true, offer: false, seen: ["task-new"]}));
+    });
     const narrowPage = await narrow.newPage();
     await narrowPage.goto(`${url}/#tasks`);
     await narrowPage.locator(`.task-card[data-task="${firstTask.id}"]`).click();
