@@ -123,7 +123,9 @@ func TestOnboardingPetReportsItsFirstIntroduction(t *testing.T) {
 		t.Fatalf("a later Turn replaced the introduction: %+v", again)
 	}
 	// A failed first Turn is reported as failed, with its error line.
-	raw, err := sql.Open("sqlite", path)
+	// The service can still be writing in the background; wait for its lock
+	// instead of failing at once with SQLITE_BUSY.
+	raw, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
