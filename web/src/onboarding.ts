@@ -107,6 +107,9 @@ const copy: Record<string, Record<string, string>> = {
     "taskHint": "在任务页按高亮点「创建任务」，确认项目、工作区、模型和运行方式，填好内容后由你确认创建。",
     "taskCreated": "首个任务已创建：{title}",
     "openTask": "打开首个任务",
+    "summaryOpenTask": "打开任务",
+    "summaryTourTake": "体验导览",
+    "summaryTourReplay": "重新体验导览",
     "nextReady": "下一步：准备就绪",
     "summary": "已经配好的",
     "summaryModel": "模型",
@@ -116,7 +119,6 @@ const copy: Record<string, Record<string, string>> = {
     "summaryNone": "未设置",
     "summaryPetNone": "未唤醒",
     "sayHello": "和宠物打招呼",
-    "open": "打开",
     "finish": "完成引导",
     "confirmTitle": "完成首装引导？",
     "confirmBody": "完成后首装引导会关闭，不再自动弹出。以后想再看，随时可以点左下角设置 ⚙ →「打开首装引导」，或按 {key} 搜索「首装引导」重新打开。",
@@ -182,6 +184,8 @@ const copy: Record<string, Record<string, string>> = {
     "barGoTaskPage": "回到任务页",
     "barTourFlow": "首个任务导览中，随时可以跳过。",
     "barTourDone": "导览结束。点击「返回首装引导」进入最后一步。",
+    "barTourReplay": "正在重新体验首个任务导览，随时可以跳过。",
+    "barTourReplayDone": "导览结束。需要时可以点击「返回首装引导」再次体验。",
     "spotHide": "暂时收起",
     "spotNext": "下一步",
     "spotProgress": "第 {n} / {total} 步",
@@ -353,6 +357,9 @@ const copy: Record<string, Record<string, string>> = {
     "taskHint": "On the Tasks page, follow the highlights: choose Create Task, check the project, workspace, model and run settings, fill in what to do, and create it yourself.",
     "taskCreated": "First task created: {title}",
     "openTask": "Open first task",
+    "summaryOpenTask": "Open task",
+    "summaryTourTake": "Take the tour",
+    "summaryTourReplay": "Replay the tour",
     "nextReady": "Next: Ready",
     "summary": "What's set up",
     "summaryModel": "Model",
@@ -362,7 +369,6 @@ const copy: Record<string, Record<string, string>> = {
     "summaryNone": "Not set",
     "summaryPetNone": "Not awake",
     "sayHello": "Say hello to your pet",
-    "open": "Open",
     "finish": "Finish setup",
     "confirmTitle": "Finish the setup guide?",
     "confirmBody": "The guide closes and won't open by itself again. To see it later, choose Settings ⚙ at the bottom left → Open setup checklist, or press {key} and search for “setup”.",
@@ -428,6 +434,8 @@ const copy: Record<string, Record<string, string>> = {
     "barGoTaskPage": "Back to Tasks",
     "barTourFlow": "Touring your first task. Skip any time.",
     "barTourDone": "Tour finished. Choose Return to setup for the last step.",
+    "barTourReplay": "Replaying the first task tour. Skip any time.",
+    "barTourReplayDone": "Tour finished. Choose Return to setup to take it again any time.",
     "spotHide": "Hide for now",
     "spotNext": "Next",
     "spotProgress": "Step {n} of {total}",
@@ -553,6 +561,9 @@ interface FlowState {
   paused: boolean;
   /** Information steps the owner moved past with Next. */
   seen: string[];
+  /** The first-task tour taken again on purpose from the guide's summary:
+   * it runs whether or not the tour was seen before. */
+  replay?: boolean;
 }
 
 // "Hide for now" survives a reload of this tab: "open:<n>" while the guide is
@@ -732,7 +743,7 @@ function savedFlow(): FlowState | null {
   try {
     const value = JSON.parse(readStorage(() => sessionStorage, FLOW_KEY) || "null");
     if (!value || !FLOWS.includes(value.flow)) return null;
-    return {flow: value.flow, paused: Boolean(value.paused), offer: Boolean(value.offer), seen: seenKeys(value.seen)};
+    return {flow: value.flow, paused: Boolean(value.paused), offer: Boolean(value.offer), seen: seenKeys(value.seen), ...(value.flow === "tour" && value.replay === true ? {replay: true} : {})};
   } catch {
     return null;
   }
@@ -743,6 +754,7 @@ interface ResumeMark {
   seen: string[];
   step: number;
   tab: string;
+  replay?: boolean;
 }
 
 function savedSave(): SaveMark | null {
@@ -855,7 +867,8 @@ function savedResume(): ResumeMark | null {
     const value = JSON.parse(readStorage(() => localStorage, RESUME_KEY) || "null");
     if (!value || typeof value.tab !== "string") return null;
     const step = Number(value.step);
-    return {flow: FLOWS.includes(value.flow) ? value.flow : "", seen: seenKeys(value.seen), step: step >= 0 && step <= 3 ? step : 0, tab: value.tab};
+    return {flow: FLOWS.includes(value.flow) ? value.flow : "", seen: seenKeys(value.seen), step: step >= 0 && step <= 3 ? step : 0, tab: value.tab,
+      ...(value.flow === "tour" && value.replay === true ? {replay: true} : {})};
   } catch {
     return null;
   }
@@ -981,6 +994,9 @@ export class OnboardingChecklist {
   private startChecking = "";
   private barPlace = "";
   private checkedTaskID = "";
+  // The first Task opened from the summary with "Open task": no tour starts
+  // by itself on it in this page.
+  private tourHeld = "";
   private flow: FlowState | null = savedFlow();
   private spot: Spotlight | null = null;
   private observer: MutationObserver | null = null;
@@ -1528,7 +1544,7 @@ export class OnboardingChecklist {
         // No dialog survives a closed tab: the steps inside one start over,
         // as when it closes (trackDialogs).
         const seen = mark.seen.filter(key => !/^(proj|ws|task)-/.test(key) || key === "task-new");
-        this.flow = {flow: mark.flow, paused: true, offer: true, seen};
+        this.flow = {flow: mark.flow, paused: true, offer: true, seen, ...(mark.replay ? {replay: true} : {})};
         writeStorage(() => sessionStorage, FLOW_KEY, JSON.stringify(this.flow));
         this.watch();
       }
@@ -1626,7 +1642,8 @@ export class OnboardingChecklist {
   private saveResume(): void {
     if (this.tabCheck || this.dismissed || this.parkedDone || this.view?.onboarding_dismissed_at || this.flow?.offer || this.offerPending) return;
     if (!this.parked && !this.flow && !this.dialog?.open && !this.manual) return;
-    writeStorage(() => localStorage, RESUME_KEY, JSON.stringify({flow: this.flow?.flow || "", seen: this.flow?.seen || [], step: Math.max(0, this.step), tab: this.tab}));
+    writeStorage(() => localStorage, RESUME_KEY, JSON.stringify({flow: this.flow?.flow || "", seen: this.flow?.seen || [], step: Math.max(0, this.step), tab: this.tab,
+      ...(this.flow?.replay ? {replay: true} : {})}));
   }
 
   private clearResume(): void {
@@ -1890,9 +1907,9 @@ export class OnboardingChecklist {
 
   /* Walks under the spotlight -------------------------------------------- */
 
-  private setFlow(flow: Flow | null): void {
+  private setFlow(flow: Flow | null, replay = false): void {
     if (flow) this.claimTab();
-    this.flow = flow ? {flow, paused: false, seen: []} : null;
+    this.flow = flow ? {flow, paused: false, seen: [], ...(replay ? {replay: true} : {})} : null;
     // Starting a walk is taking the guide up here.
     this.saveFlow(Boolean(flow));
     if (flow) this.watch();
@@ -2154,7 +2171,8 @@ export class OnboardingChecklist {
       }
       case "project": return this.usableWorkspaces().length > 0;
       case "task": return Boolean(this.firstTask());
-      case "tour": return Boolean(this.flow?.seen.includes("tour-end")) || readStorage(() => localStorage, TOUR_KEY) === "1";
+      // A replay ends only with its own Finish or Skip.
+      case "tour": return Boolean(this.flow?.seen.includes("tour-end")) || (!this.flow?.replay && readStorage(() => localStorage, TOUR_KEY) === "1");
     }
   }
 
@@ -2336,7 +2354,7 @@ export class OnboardingChecklist {
     }
     // The first Task opened by this tab's guide gets its tour.
     if (this.barPage === "task-first" && this.parked && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
-      && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
+      && this.tourHeld !== this.barTaskID && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     this.barMarkup = this.barHTML();
     if (this.barMarkup) this.ensureStyles();
     if (this.flow) this.scheduleSync();
@@ -2354,7 +2372,7 @@ export class OnboardingChecklist {
     if (page !== this.barPage) {
       this.barPage = page;
       if (page === "task-first" && this.parked && !this.dismissed && !this.released && (!this.flow || this.flow.flow === "task")
-        && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
+        && this.tourHeld !== this.barTaskID && readStorage(() => localStorage, TOUR_KEY) !== "1") this.setFlow("tour");
     }
     if (this.barHTML() !== this.barMarkup) this.navigation.returnChanged();
   }
@@ -2467,16 +2485,16 @@ export class OnboardingChecklist {
       const workspace = this.preferredWorkspace();
       if (where === "done") {
         hint = flow === "pet" ? t("barPetDone") : flow === "project" ? t("barProjectDone", {project: this.projectName(workspace?.project_id || ""), workspace: workspace?.name || ""})
-          : flow === "task" ? t("barTaskSeen") : t("barTourDone");
+          : flow === "task" ? t("barTaskSeen") : t(this.parkedDone ? "barTourReplayDone" : "barTourDone");
         if (flow === "pet") back = t("barPetReturn");
       } else if (where === "offer") {
         hint = t("barOffer", {where: t({pet: "offerPet", project: "offerProject", task: "offerTask", tour: "offerTour"}[flow])});
         actions = `<button type="button" class="primary" data-onboarding-bar="continue">${escapeHTML(t("barResume"))}</button>`;
       } else if (where === "away") {
-        hint = t({pet: "barPetAway", project: "barProjectAway", task: "barTaskAway", tour: "barTourFlow"}[flow]);
+        hint = t({pet: "barPetAway", project: "barProjectAway", task: "barTaskAway", tour: this.flow.replay ? "barTourReplay" : "barTourFlow"}[flow]);
         actions = button("goto", t({pet: "barGoPet", project: "barGoProjects", task: "barGoTaskPage", tour: "openTask"}[flow]));
       } else {
-        hint = `${t({pet: "barPetFlow", project: "barProjectFlow", task: "barTaskFlow", tour: "barTourFlow"}[flow])}${where === "paused" ? ` ${t("barPaused")}` : ""}`;
+        hint = `${t({pet: "barPetFlow", project: "barProjectFlow", task: "barTaskFlow", tour: this.flow.replay ? "barTourReplay" : "barTourFlow"}[flow])}${where === "paused" ? ` ${t("barPaused")}` : ""}`;
         if (where === "paused") actions = button("resume", t("barResume"));
       }
     } else {
@@ -2620,6 +2638,24 @@ export class OnboardingChecklist {
       case "test": {
         const id = this.source(this.sourceKey)?.model_id;
         if (id) void runModelHealthCheck(this.health, id, async model => (await api.checkModelHealth(model)).health, () => this.render());
+        break;
+      }
+      case "open-task-only":
+      case "replay-tour": {
+        // From the summary: the first Task as it is, or its tour from the
+        // first area again (also with the guide finished, the tour seen or
+        // skipped, or that Task already open here). Neither touches the
+        // tour-seen mark, the guide's state or the Task.
+        const first = this.firstTask();
+        if (!first) break;
+        const tour = button.dataset.onboardingAction === "replay-tour";
+        if (!tour) this.tourHeld = first.id;
+        // A tour already seen is taken again as a replay (it runs past the
+        // seen mark and says so on the bar); one never seen is the tour.
+        this.setFlow(tour ? "tour" : null, tour && readStorage(() => localStorage, TOUR_KEY) === "1");
+        const here = this.barPage === "task-first" && this.barTaskID === first.id;
+        this.park(here ? undefined : "tasks");
+        if (!here) this.navigation.openTask(first.id);
         break;
       }
       case "open-task": {
@@ -2987,7 +3023,11 @@ export class OnboardingChecklist {
       [t("summaryModel"), escapeHTML(source ? this.sourceLabel(source) : t("summaryNone"))],
       [t("summaryPet"), pet?.activated ? escapeHTML(petLine) + (pet.task_id ? link("onboarding-say-hello", "say-hello", t("sayHello")) : "") : t("summaryPetNone")],
       [t("summaryProject"), workspace ? escapeHTML(`${this.projectName(workspace.project_id)} · ${workspace.name || workspace.root_path}`) : t("summaryNone")],
-      [t("summaryTask"), first ? escapeHTML([first.title, this.navigation.statusLabel(first.status)].filter(Boolean).join(" · ")) + link("onboarding-summary-task", "open-task", t("open")) : t("summaryNone")],
+      // Open task never starts the tour; the tour button always does, from
+      // its first area (Take the tour while it was never seen).
+      [t("summaryTask"), first ? escapeHTML([first.title, this.navigation.statusLabel(first.status)].filter(Boolean).join(" · "))
+        + link("onboarding-summary-task", "open-task-only", t("summaryOpenTask"))
+        + link("onboarding-summary-tour", "replay-tour", t(readStorage(() => localStorage, TOUR_KEY) === "1" ? "summaryTourReplay" : "summaryTourTake")) : t("summaryNone")],
     ];
     const cards: [OnboardingDestination, string][] = [["channels", "channels"], ["browser", "browser"], ["hardware", "hardware"], ["mail", "mail"], ["knowledge", "knowledge"], ["sync", "sync"]];
     return `<h3 tabindex="-1">${t("step4")}</h3>

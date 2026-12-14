@@ -187,7 +187,8 @@ try {
   await page.keyboard.press("Control+k");
   await page.locator("#command-palette-input").fill("setup");
   await page.locator("#command-palette-input").press("Enter");
-  await page.locator("dialog.onboarding-dialog[open] #onboarding-summary-task").click();
+  // The summary's tour button (Open task next to it never tours).
+  await page.locator("dialog.onboarding-dialog[open] #onboarding-summary-tour").click();
   await waitStep(page, "Conversation", "tour starts");
   await next(page);
   await waitStep(page, "Follow up", "tour composer");
