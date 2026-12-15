@@ -34,6 +34,17 @@ func (s *Store) ResetPetRecords(ctx context.Context, assistantID string, taskIDs
 	defer tx.Rollback()
 
 	counts := PetResetCounts{}
+	// Ordinary Task transitions survive a pet reset. Only undelivered
+	// notifications belong to the old pet.
+	columns, err := tableColumnsTx(ctx, tx, "task_rounds")
+	if err != nil {
+		return PetResetCounts{}, err
+	}
+	if columns["pending_task_status"] {
+		if err := cancelRoundNotesTx(ctx, tx, nil); err != nil {
+			return PetResetCounts{}, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE type='pet_silent_inspection'`); err != nil {
 		return PetResetCounts{}, err
 	}

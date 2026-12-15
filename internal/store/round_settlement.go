@@ -270,3 +270,23 @@ func (s *Store) DismissRoundNote(ctx context.Context, roundID string, seq int64)
 	_, err := consumeRoundNote(ctx, s.db, roundID, seq)
 	return err
 }
+
+// Cancel only deliveries already produced by settlement. In particular,
+// watched_failure still owes its Task transition and must survive a reopen.
+// A nil taskID means a global disable or reset.
+func cancelRoundNotesTx(ctx context.Context, tx *sql.Tx, taskID *string) error {
+	query := `UPDATE task_rounds SET pending_task_status='' WHERE pending_task_status<>'' AND pending_task_status LIKE 'notify:%'`
+	var args []any
+	if taskID != nil {
+		query += " AND task_id=?"
+		args = append(args, *taskID)
+	}
+	_, err := tx.ExecContext(ctx, query, args...)
+	return err
+}
+
+func (s *Store) HasPendingRoundNotes(ctx context.Context) (bool, error) {
+	var pending bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_rounds WHERE pending_task_status<>'' AND pending_task_status LIKE 'notify:%')`).Scan(&pending)
+	return pending, err
+}

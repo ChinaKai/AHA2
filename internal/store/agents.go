@@ -1205,6 +1205,11 @@ func (s *Store) ClaimInboxAndCreateTurn(
 		return domain.Turn{}, nil, err
 	}
 	switch domain.TaskStatus(taskStatus) {
+	case domain.TaskPreparing:
+		// The input is durable. Preparation publishes the workspace before
+		// activating the Task and draining pending agents. No Turn may use
+		// the unfinished workspace, including a concurrent startup sweep.
+		return domain.Turn{}, nil, nil
 	case domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked:
 		return domain.Turn{}, nil, ErrTaskNotRunnable
 	}

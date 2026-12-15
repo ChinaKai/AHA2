@@ -166,6 +166,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake,
 		return
 	}
 	s.petWorkStage("status-deliver")
+	defer s.petWorkStage("status-exit")
 	s.mu.Lock()
 	closing := s.closing
 	s.mu.Unlock()

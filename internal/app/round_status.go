@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"maps"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -40,6 +42,30 @@ func (s *Service) finishRoundStatus(ctx context.Context, round domain.TaskRound,
 	return err
 }
 
+// A failed first close leaves a running row that must not be reused as
+// if its Main Turn were still executing. Retry only known failed closes.
+// The original sweep remains responsible for finishing the status receipt,
+// even if enqueue subsequently fails. Ordinary live input still joins its
+// open Round. Startup reconstructs the same set from persisted Turns.
+func (s *Service) admitRoundInput(ctx context.Context, taskID string, enqueue func() error) error {
+	s.settleMu.Lock()
+	defer s.settleMu.Unlock()
+	s.mu.Lock()
+	var failed []string
+	for id, task := range s.roundCloses {
+		if task == taskID {
+			failed = append(failed, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, id := range failed {
+		if _, _, err := s.closeRoundLocked(ctx, taskID, id); err != nil {
+			return fmt.Errorf("close preceding round %s before accepting input: %w", id, err)
+		}
+	}
+	return enqueue()
+}
+
 // Only retry known failed closes online. Scanning all idle Rounds could
 // race an automatic Turn retry or a collaboration result still being routed.
 func (s *Service) retryRoundClose(taskID, roundID string) {
@@ -54,8 +80,7 @@ func (s *Service) retryRoundClose(taskID, roundID string) {
 
 func (s *Service) resumeRoundStatuses(ctx context.Context) {
 	s.mu.Lock()
-	closes := s.roundCloses
-	s.roundCloses = nil
+	closes := maps.Clone(s.roundCloses)
 	s.mu.Unlock()
 	for id, taskID := range closes {
 		s.settleRound(ctx, taskID, id)

@@ -129,6 +129,7 @@ func (s *Service) rotateAgentSession(
 	s.emit(ctx, taskID, "backend_session", session.ID, kind, map[string]any{
 		"agent_id": agentID, "old_backend_session_id": session.ID, "mode": status,
 	})
+	s.retryPetNotesAfterRecovery(ctx, taskID, agentID)
 	return session, nil
 }
 
@@ -524,6 +525,7 @@ func (s *Service) ApplyAgentConfig(
 		}
 		return AgentConfigUpdateResult{}, err
 	}
+	s.retryPetNotesAfterRecovery(ctx, taskID, agentID)
 	agents, err := s.TaskAgents(ctx, taskID)
 	if err != nil {
 		return AgentConfigUpdateResult{}, err

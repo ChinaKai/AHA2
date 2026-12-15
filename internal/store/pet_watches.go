@@ -75,14 +75,39 @@ func (s *Store) PetTaskWatches(ctx context.Context) ([]domain.PetTaskWatch, erro
 	return result, rows.Err()
 }
 
+// A change of follow and cancellation of its already prepared notes are
+// one decision. Restoring the follow cannot revive the old delivery.
+func (s *Store) cancelFollow(ctx context.Context, taskID, query string, args ...any) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if err := cancelRoundNotesTx(ctx, tx, &taskID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *Store) DeletePetTaskWatch(ctx context.Context, taskID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM pet_task_watches WHERE task_id=?`, taskID)
+	_, err := s.cancelFollow(ctx, taskID, `DELETE FROM pet_task_watches WHERE task_id=?`, taskID)
 	return err
 }
 
 // IgnorePetTaskWatch replaces the follow source atomically with an ignore.
 func (s *Store) IgnorePetTaskWatch(ctx context.Context, taskID, reason string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.cancelFollow(ctx, taskID, `
 		INSERT INTO pet_task_watches(task_id,reason,created_at,updated_at,ignored_at)
 		VALUES(?,?,?,?,?)
 		ON CONFLICT(task_id) DO UPDATE SET reason=excluded.reason,ignored_at=excluded.ignored_at,updated_at=excluded.updated_at`,
@@ -106,14 +131,9 @@ func (s *Store) CancelPetTaskWatchIgnore(ctx context.Context, taskID string) (bo
 // RemovePetTaskFollow leaves an ignore intact even when the unfollow request
 // was sent before the ignore or from an old view of the watch list.
 func (s *Store) RemovePetTaskFollow(ctx context.Context, taskID string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `
+	return s.cancelFollow(ctx, taskID, `
 		DELETE FROM pet_task_watches WHERE task_id=? AND ignored_at='' AND reason<>?`,
 		taskID, domain.PetWatchIgnoredReason)
-	if err != nil {
-		return false, err
-	}
-	count, err := result.RowsAffected()
-	return count != 0, err
 }
 
 func (s *Store) MarkPetTaskWatchNotified(ctx context.Context, taskID, status, turnID string, at time.Time) error {

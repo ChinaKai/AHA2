@@ -80,3 +80,16 @@ func (s *Service) dropBillingPausedWakes(ctx context.Context, items []domain.Age
 	}
 	return items, nil
 }
+
+// A billing pause leaves status deliveries in their durable notify phase.
+// Explicit recovery signals re-arm the shared sweep. It rechecks billing
+// at delivery and claims the receipt atomically with the inbox insert.
+// Nothing needs to poll or invoke a model while the account stays paused.
+func (s *Service) retryPetNotesAfterRecovery(ctx context.Context, taskID, agentID string) {
+	if taskID != petTaskID || agentID != "main" {
+		return
+	}
+	if pending, err := s.store.HasPendingRoundNotes(ctx); err != nil || pending {
+		s.scheduleRoundStatusRetry()
+	}
+}

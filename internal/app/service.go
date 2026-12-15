@@ -394,7 +394,7 @@ type Service struct {
 	// inspection read its state, with "enqueue" before it queues its wake,
 	// and during notification at "status-origin" (after commit), "status-note"
 	// (before the read), "status-snapshot" (before item derivation) and
-	// "status-deliver" (before delivery). "input-admitted" and
+	// "status-deliver" / "status-exit" (delivery start and exit). "input-admitted" and
 	// "round-before-write" bracket the writes competing for Task status.
 	// Production leaves it nil.
 	petWorkInspectionHook func(stage string)
@@ -912,6 +912,20 @@ func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.W
 	}
 	task.Status = domain.TaskActive
 	s.emit(ctx, task.ID, "task", task.ID, eventType, map[string]any{"title": task.Title, "workspace_id": task.WorkspaceID})
+	// A Web submission may have queued input during preparation. Submissions
+	// committed after activation also schedule themselves. The inbox claim
+	// arbitrates both schedulers and StartTaskFirstMessage.
+	readyCtx, cancel := terminalWriteContext()
+	defer cancel()
+	agents, err := s.store.PendingInboxAgents(readyCtx, task.ID)
+	if err != nil {
+		return task, fmt.Errorf("read prepared task inbox: %w", err)
+	}
+	for _, agent := range agents {
+		if _, _, err := s.scheduleAgent(readyCtx, task.ID, agent); err != nil {
+			return task, fmt.Errorf("schedule prepared task input: %w", err)
+		}
+	}
 	return task, nil
 }
 
@@ -1187,30 +1201,35 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	var inbox domain.AgentInboxItem
 	var createdRound, inserted, duplicate bool
 	var enqueuedMessageID string
-	if channelReceiptID != "" {
-		if channelContinuation {
-			round, inbox, createdRound, err = s.store.EnqueueChannelContinuationMessage(ctx, channelReceiptID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+	// Only the enqueue belongs inside the close/admission boundary.
+	// Never hold it while invoking the executor or a watched status listener.
+	err = s.admitRoundInput(ctx, task.ID, func() error {
+		if channelReceiptID != "" {
+			if channelContinuation {
+				round, inbox, createdRound, err = s.store.EnqueueChannelContinuationMessage(ctx, channelReceiptID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+				inserted = err == nil
+			} else {
+				round, inbox, createdRound, inserted, err = s.store.EnqueueChannelOwnerMessage(ctx, channelReceiptID, channelReceiptLeaseID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+			}
+		} else if sourceKind == "pet_delegate_message" {
+			round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessageAtHead(ctx, message, agentID, attachmentIDs, attachmentSource, reviewHead)
 			inserted = err == nil
+		} else if sourceKind == domain.PetWakeSourceKind {
+			round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID, wake)
+			inserted = err == nil
+		} else if sourceKind == peerTaskMessageKind {
+			round, inbox, createdRound, err = s.store.EnqueuePeerTaskMessage(
+				ctx, message, agentID, strings.TrimPrefix(sender, "task:"), attachmentIDs, attachmentSource,
+			)
+			inserted = err == nil
+		} else if local != nil {
+			round, inbox, createdRound, inserted, duplicate, enqueuedMessageID, err = s.store.EnqueueLocalOwnerMessage(ctx, message, agentID, attachmentIDs)
 		} else {
-			round, inbox, createdRound, inserted, err = s.store.EnqueueChannelOwnerMessage(ctx, channelReceiptID, channelReceiptLeaseID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+			round, inbox, createdRound, err = s.store.EnqueueOwnerMessage(ctx, message, agentID, attachmentIDs)
+			inserted = err == nil
 		}
-	} else if sourceKind == "pet_delegate_message" {
-		round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessageAtHead(ctx, message, agentID, attachmentIDs, attachmentSource, reviewHead)
-		inserted = err == nil
-	} else if sourceKind == domain.PetWakeSourceKind {
-		round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID, wake)
-		inserted = err == nil
-	} else if sourceKind == peerTaskMessageKind {
-		round, inbox, createdRound, err = s.store.EnqueuePeerTaskMessage(
-			ctx, message, agentID, strings.TrimPrefix(sender, "task:"), attachmentIDs, attachmentSource,
-		)
-		inserted = err == nil
-	} else if local != nil {
-		round, inbox, createdRound, inserted, duplicate, enqueuedMessageID, err = s.store.EnqueueLocalOwnerMessage(ctx, message, agentID, attachmentIDs)
-	} else {
-		round, inbox, createdRound, err = s.store.EnqueueOwnerMessage(ctx, message, agentID, attachmentIDs)
-		inserted = err == nil
-	}
+		return err
+	})
 	if err != nil {
 		return submittedMessage{}, err
 	}
@@ -1246,6 +1265,9 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 		s.emit(ctx, task.ID, "inbox", inbox.ID, "agent_message_queued", map[string]any{
 			"round_id": round.ID, "agent_id": agentID, "source": source, "inbox_sequence": inbox.Sequence,
 		})
+	}
+	if inserted && sourceKind != domain.PetWakeSourceKind {
+		s.retryPetNotesAfterRecovery(ctx, task.ID, agentID)
 	}
 	turn, started, err := s.scheduleAgent(ctx, task.ID, agentID)
 	if err != nil {
@@ -3462,55 +3484,61 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 		return
 	}
 	s.settleMu.Lock()
-	defer s.settleMu.Unlock()
-	round, err := s.store.Round(ctx, roundID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	round, origin, err := s.closeRoundLocked(ctx, taskID, roundID)
+	if err != nil {
 		s.retryRoundClose(taskID, roundID)
+	} else {
+		s.mu.Lock()
+		delete(s.roundCloses, roundID)
+		s.mu.Unlock()
+	}
+	s.settleMu.Unlock()
+	if err != nil {
+		log.Printf("settle round %s: %v", roundID, err)
 		return
 	}
-	if err != nil || round.TaskID != taskID {
-		return
-	}
-	var origin *domain.Turn
-	if !round.Status.Terminal() {
-		turns, err := s.store.TurnsForRound(ctx, roundID)
-		if err != nil {
-			s.retryRoundClose(taskID, roundID)
-			return
-		}
-		if len(turns) == 0 {
-			return
-		}
-		for _, turn := range turns {
-			if !turn.Status.Terminal() {
-				return
-			}
-		}
-		main := latestTurnsByAgent(turns)["main"]
-		origin = &main
-		previous := round.Status
-		round.FinishedAt = s.now().UTC()
-		switch main.Status {
-		case domain.TurnSucceeded:
-			round.Status = domain.RoundCompleted
-		case domain.TurnInterrupted:
-			round.Status = domain.RoundInterrupted
-		default:
-			round.Status = domain.RoundFailed
-		}
-		settled, err := s.store.SettleRound(ctx, round, previous, turns[len(turns)-1].Sequence)
-		if err != nil {
-			s.retryRoundClose(taskID, roundID)
-			log.Printf("settle round %s: %v", roundID, err)
-			return
-		}
-		if !settled {
-			return
+	if round.ID != "" {
+		if err := s.finishRoundStatus(ctx, round, origin, false, store.TaskStatusSourceDefault); err != nil {
+			log.Printf("finish round %s: %v", round.ID, err)
 		}
 	}
-	if err := s.finishRoundStatus(ctx, round, origin, false, store.TaskStatusSourceDefault); err != nil {
-		log.Printf("finish round %s: %v", round.ID, err)
+}
+
+// closeRoundLocked publishes the terminal Round and its v199 receipt. A
+// zero Round means the snapshot no longer permits a close.
+func (s *Service) closeRoundLocked(ctx context.Context, taskID, roundID string) (domain.TaskRound, *domain.Turn, error) {
+	round, err := s.store.Round(ctx, roundID)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && round.TaskID != taskID {
+		return domain.TaskRound{}, nil, nil
 	}
+	if err != nil || round.Status.Terminal() {
+		return round, nil, err
+	}
+	turns, err := s.store.TurnsForRound(ctx, roundID)
+	if err != nil || len(turns) == 0 {
+		return domain.TaskRound{}, nil, err
+	}
+	for _, turn := range turns {
+		if !turn.Status.Terminal() {
+			return domain.TaskRound{}, nil, nil
+		}
+	}
+	main := latestTurnsByAgent(turns)["main"]
+	previous := round.Status
+	round.FinishedAt = s.now().UTC()
+	switch main.Status {
+	case domain.TurnSucceeded:
+		round.Status = domain.RoundCompleted
+	case domain.TurnInterrupted:
+		round.Status = domain.RoundInterrupted
+	default:
+		round.Status = domain.RoundFailed
+	}
+	settled, err := s.store.SettleRound(ctx, round, previous, turns[len(turns)-1].Sequence)
+	if err != nil || !settled {
+		return domain.TaskRound{}, nil, err
+	}
+	return round, &main, nil
 }
 
 func latestTurnsByAgent(turns []domain.Turn) map[string]domain.Turn {

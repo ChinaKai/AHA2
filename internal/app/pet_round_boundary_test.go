@@ -102,7 +102,7 @@ func TestPetRoundAdmission(t *testing.T) {
 					wait := petWorkNoteTurn(t, f, ex, "Read the new outcome.", nil)
 					close(release)
 					waitForTurnTerminal(t, f.database, next.turn.ID)
-					f.service.runWG.Wait()
+					waitTaskNote(t, f, next.turn.ID)
 					if watch, err := f.database.PetTaskWatch(f.ctx, old.TaskID); err != nil || watch.LastNotifiedTurnID != next.turn.ID {
 						t.Fatalf("missing new notification: %+v %v", watch, err)
 					}
@@ -304,13 +304,19 @@ func TestPetRoundNotificationRollback(t *testing.T) {
     BEGIN SELECT RAISE(ROLLBACK,'injected notification rollback'); END`); err != nil {
 		t.Fatal(err)
 	}
+	exit := petWorkHoldStage(t, f, "status-exit", 5)
+	gate := petWorkHoldStage(t, f, "status-deliver", 5)
+	for i := range 3 {
+		gate.let(i)
+	}
 	f.service.settleRound(f.ctx, turn.TaskID, turn.RoundID)
-	f.service.runWG.Wait()
+	exit.wait(t, 0)
+	exit.let(0)
 	var seq int64
 	if err := db.QueryRow("SELECT event_seq FROM pet_work_events WHERE item_key=?", "task:"+turn.TaskID).Scan(&seq); err != nil || seq < 1 {
 		t.Fatalf("event=%d %v", seq, err)
 	}
-	for range 2 {
+	for i := 1; i <= 2; i++ {
 		if pending, err := f.database.PendingRoundStatuses(f.ctx); err != nil || len(pending) != 1 || pending[0].ID != turn.RoundID {
 			t.Fatalf("lost notification: %+v %v", pending, err)
 		}
@@ -318,22 +324,26 @@ func TestPetRoundNotificationRollback(t *testing.T) {
 			t.Fatal("rolled back enqueue executed")
 		}
 		f.service.resumeRoundStatuses(f.ctx)
-		f.service.runWG.Wait()
+		exit.wait(t, i)
+		exit.let(i)
 	}
 	if _, err := db.Exec("DROP TRIGGER reject_note"); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
 	wait := petWorkNoteTurn(t, f, ex, "Read once.", nil)
-	gate := petWorkHoldStage(t, f, "status-deliver", 2)
+
 	f.service.resumeRoundStatuses(f.ctx)
-	gate.wait(t, 0)
+	gate.wait(t, 3)
 	f.service.resumeRoundStatuses(f.ctx)
-	gate.wait(t, 1)
-	gate.let(1)
-	gate.let(0)
+	gate.wait(t, 4)
+	gate.let(4)
+	gate.let(3)
 	wait()
-	f.service.runWG.Wait()
+	exit.wait(t, 3)
+	exit.let(3)
+	exit.wait(t, 4)
+	exit.let(4)
 	restartRoundService(t, f, ex)
 	checkRoundSettled(t, f, turn.TaskID, domain.TaskFailed, 1)
 	var after int64
@@ -373,7 +383,7 @@ func TestPetRoundAdmissionRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForTurn(t, f.database, next.ID, domain.TurnSucceeded)
-	f.service.runWG.Wait()
+	waitForTask(t, f.database, task.ID, domain.TaskWaitingUser)
 	checkRoundSettled(t, f, task.ID, domain.TaskWaitingUser, 2)
 }
 
@@ -391,7 +401,7 @@ func TestPetRoundFirstCloseLiveTimer(t *testing.T) {
 	f.service.StartPetTaskNotifications()
 	before := f.turnCount(t)
 	turn := petWorkRunAndFail(t, f, ex, task)
-	f.service.runWG.Wait()
+	waitFailedClose(t, f, turn)
 	if got := f.mustRound(t, turn.RoundID); got.Status != domain.RoundRunning {
 		t.Fatalf("close was not rolled back: %s", got.Status)
 	}
