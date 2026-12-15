@@ -152,7 +152,7 @@ func TestPetWorkSlowInspectionDoesNotOverrideALaterStatusNote(t *testing.T) {
 				t.Fatalf("V2 setup: turns %d -> %d, %+v (V1 %s)", before, f.turnCount(t), v2, v1.Fingerprint)
 			}
 			err := slow.finish(t)
-			if !v2Fails && err != nil {
+			if err != nil || f.petBrainRunsFor("slow") != 0 {
 				t.Fatalf("the slow inspection: %v", err)
 			}
 			waitPetWorkIdle(t, f)

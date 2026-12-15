@@ -4500,6 +4500,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateFeishuWebhooks(ctx); err != nil {
 		return fmt.Errorf("apply schema v197 Feishu group webhooks: %w", err)
 	}
+	if err := s.migratePetWorkEvents(ctx); err != nil {
+		return fmt.Errorf("apply schema v198 watched task events: %w", err)
+	}
 	return nil
 }
 

@@ -117,7 +117,11 @@ func (s *Store) RemovePetTaskFollow(ctx context.Context, taskID string) (bool, e
 }
 
 func (s *Store) MarkPetTaskWatchNotified(ctx context.Context, taskID, status, turnID string, at time.Time) error {
-	result, err := s.db.ExecContext(ctx, `
+	return markPetTaskWatchNotified(ctx, s.db, taskID, status, turnID, at)
+}
+
+func markPetTaskWatchNotified(ctx context.Context, db petWorkItemExecer, taskID, status, turnID string, at time.Time) error {
+	result, err := db.ExecContext(ctx, `
 		UPDATE pet_task_watches
 		SET last_status=?,last_turn_id=?,last_notified_status=?,last_notified_turn_id=?,updated_at=?
 		WHERE task_id=? AND ignored_at='' AND reason<>?`,

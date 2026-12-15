@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const (
@@ -316,7 +317,7 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 			return err
 		}
 		candidates = petOpenTaskCandidates(ids, tasks, watches, handbacks)
-		openTasks, stalledTasks, stuckTasks, err = s.petOpenTasks(ctx, candidates, opts, assistant.PetAllowViewTasks)
+		openTasks, stalledTasks, stuckTasks, err = s.petOpenTasks(ctx, candidates, opts, assistant.PetAllowViewTasks, nil)
 		return err
 	}); err != nil {
 		return PetWorkState{}, err
@@ -704,7 +705,7 @@ func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string
 	return candidates
 }
 
-func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, opts PetWorkStateOptions, canViewTasks bool) ([]PetOpenTask, []PetStalledTask, []PetStuckTask, error) {
+func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, opts PetWorkStateOptions, canViewTasks bool, snapshot *domain.Turn) ([]PetOpenTask, []PetStalledTask, []PetStuckTask, error) {
 	activeReviews, err := s.petActiveReviewLabels(ctx, tasks, opts.inspectionOnly)
 	if err != nil {
 		return nil, nil, nil, err
@@ -725,9 +726,19 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	if err != nil && opts.inspectionOnly {
 		return nil, nil, nil, err
 	}
-	finishes, err := s.store.LatestMainTurnBriefsWithResults(ctx, cardIDs, opts.IncludeTurnResults)
-	if err != nil {
-		return nil, nil, nil, err
+	var finishes map[string]store.MainTurnBrief
+	if snapshot != nil && len(cardIDs) > 0 {
+		// A single-task note already has the Turn used in its text. Never
+		// look up a second, possibly newer, Main Turn to make its fingerprint.
+		finishes = map[string]store.MainTurnBrief{snapshot.TaskID: {
+			ID: snapshot.ID, TaskID: snapshot.TaskID, Status: string(snapshot.Status), Error: snapshot.Error,
+			QueuedAt: snapshot.QueuedAt, StartedAt: snapshot.StartedAt, FinishedAt: snapshot.FinishedAt,
+		}}
+	} else {
+		finishes, err = s.store.LatestMainTurnBriefsWithResults(ctx, cardIDs, opts.IncludeTurnResults)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, goalIDs)
 	if err != nil {

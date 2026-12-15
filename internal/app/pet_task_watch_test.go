@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
-	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing.T) {
@@ -112,7 +111,12 @@ func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing
 	if _, err := fixture.service.FollowPetTask(fixture.ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
-	fixture.service.handlePetTaskStatusChange(fixture.ctx, store.TaskStatusChange{TaskID: task.ID, To: domain.TaskWaitingUser})
+	// Commit a real transition without starting a new Turn.
+	for _, step := range [][2]domain.TaskStatus{{domain.TaskWaitingUser, domain.TaskActive}, {domain.TaskActive, domain.TaskWaitingUser}} {
+		if err := fixture.database.UpdateTaskStatus(fixture.ctx, task.ID, step[0], step[1], timeString(fixture.service.now()), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		messages := statusMessages()
@@ -226,7 +230,12 @@ func TestOwnerFollowOfIgnoredTaskNotifiesOnSameStatusAndTurn(t *testing.T) {
 	if err != nil || followed.IsIgnored() || followed.Reason != "manual" || followed.LastNotifiedStatus != "" || followed.LastNotifiedTurnID != "" {
 		t.Fatalf("new follow did not clear deduplication: %+v err=%v", followed, err)
 	}
-	fixture.service.handlePetTaskStatusChange(fixture.ctx, store.TaskStatusChange{TaskID: task.ID, To: domain.TaskWaitingUser})
+	// Commit a real transition without starting a new Turn.
+	for _, step := range [][2]domain.TaskStatus{{domain.TaskWaitingUser, domain.TaskActive}, {domain.TaskActive, domain.TaskWaitingUser}} {
+		if err := fixture.database.UpdateTaskStatus(fixture.ctx, task.ID, step[0], step[1], timeString(fixture.service.now()), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if latest, err := fixture.database.LatestTurnForAgent(fixture.ctx, task.ID, "main"); err != nil || latest.ID != turn.ID {
 		t.Fatalf("reopen changed the latest Main Turn: got %s want %s err=%v", latest.ID, turn.ID, err)
 	}

@@ -35,15 +35,6 @@ type PetTaskWatchView struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
-func petStatusNotifies(status domain.TaskStatus) bool {
-	switch status {
-	case domain.TaskCompleted, domain.TaskFailed, domain.TaskBlocked, domain.TaskWaitingUser, domain.TaskCancelled:
-		return true
-	default:
-		return false
-	}
-}
-
 // StartPetTaskNotifications wires the store status listener. It is called by
 // the server process, not by every test fixture, so tests opt in explicitly.
 func (s *Service) StartPetTaskNotifications() {
@@ -61,57 +52,17 @@ func (s *Service) StopPetTaskNotifications() {
 }
 
 func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.TaskStatusChange) {
-	if s == nil || change.TaskID == "" || change.TaskID == petTaskID || !petStatusNotifies(change.To) {
+	event := change.PetEvent
+	if s == nil || event == nil {
 		return
 	}
-	// Keep the follow and its deduplication state for a later independent Turn.
-	if change.Source == store.TaskStatusSourcePetControl {
-		return
+	s.petWorkStage("status-origin")
+	task := event.Task
+	if err := s.store.ProjectPetWorkEvent(ctx, petWorkKindTask+":"+task.ID, event.Seq, s.now().UTC()); err != nil {
+		log.Printf("watched task event is durable, item update deferred: %v", err)
 	}
-	// The change is committed before the listener runs. An observation
-	// numbered after this one read the changed Task, so only such an
-	// observation can already have shown the pet this change; an earlier
-	// confirmation of the same version (before a reopen, say) does not.
-	changeSeq, seqErr := s.store.NextPetWorkSeq(ctx)
-	watch, err := s.store.PetTaskWatch(ctx, change.TaskID)
-	if err != nil || watch.IsIgnored() {
-		return
-	}
-	task, err := s.store.Task(ctx, change.TaskID)
-	if err != nil {
-		return
-	}
-	turn, _ := s.store.LatestTurnForAgent(ctx, task.ID, "main")
-	// Reopening after a silent pet completion can return to the same status
-	// and Turn that were last reported. The completed state makes this new.
-	if change.From != domain.TaskCompleted && watch.LastNotifiedStatus == string(change.To) && watch.LastNotifiedTurnID == turn.ID {
-		return
-	}
-	if err := s.store.MarkPetTaskWatchNotified(ctx, task.ID, string(change.To), turn.ID, s.now().UTC()); err != nil {
-		return
-	}
-	// The change starts a new occurrence of the Task's item, even when it
-	// returns to a version the pet confirmed before, and whether or not the
-	// note below can list the item or is delivered at all: the pet has to
-	// be shown it again, by this note or by an inspection.
-	if seqErr == nil {
-		if err := s.store.StartPetWorkOccurrence(ctx, petWorkKindTask+":"+task.ID, changeSeq, s.now().UTC()); err != nil {
-			log.Printf("start watched task occurrence: %v", err)
-		}
-	}
-	// The text and the Task's item come from one read, so the wake can only
-	// be covered by, and only confirms, the version this notification
-	// describes, even if delivery waits.
 	s.petWorkStage("status-note")
-	note := s.petTaskStatusNote(ctx, task, turn, change.To)
-	if len(note.wake.Items) > 0 {
-		note.wake.EventSeq = changeSeq
-		if seqErr != nil {
-			// Without the change's number, only the note's own read and
-			// later ones count as having shown it.
-			note.wake.EventSeq = note.wake.ObservedSeq - 1
-		}
-	}
+	note := s.petTaskStatusNote(ctx, *event)
 	assistant, err := s.petAssistant(ctx)
 	if err != nil || !assistant.PetEnabled {
 		return
@@ -136,29 +87,21 @@ type petStatusWake struct {
 	wake    domain.PetWake
 }
 
-// petTaskStatusNote writes the notification for a change to status `to`,
-// which the listener saw with the Task as task and its latest Main Turn as
-// turn. The text and the item it lists come from one read of the Task.
-//
-// When that read no longer shows the change (the Task was reopened, or ran
-// again, before the note could read it), the item already holds a later
-// state the text does not describe: a version shown or confirmed for that
-// later state says nothing about whether the pet saw this change, and this
-// note must not confirm it either. The note then reports the change as the
-// listener saw it, with its original Turn, and lists no item: it is always
-// queued and confirms nothing. The later state has its own note and the
-// inspection.
-func (s *Service) petTaskStatusNote(ctx context.Context, task domain.Task, turn domain.Turn, to domain.TaskStatus) petStatusWake {
-	read, err := s.petTaskWakeRead(ctx, task.ID)
+// Only bind an item when the observation still describes the original
+// change. A later occurrence can even have the same status and Turn ID.
+func (s *Service) petTaskStatusNote(ctx context.Context, event store.PetTaskEvent) petStatusWake {
+	message := s.petTaskStatusMessage(ctx, event.Task, event.Task.Status, event.Turn)
+	read, err := s.petTaskWakeRead(ctx, event.Task.ID)
 	if err != nil {
 		log.Printf("read watched task work item: %v", err)
-		return petStatusWake{message: s.petTaskStatusMessage(ctx, task, to, turn), wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
 	}
-	if read.task.Status != to || read.turn.ID != turn.ID {
-		return petStatusWake{message: s.petTaskStatusMessage(ctx, task, to, turn),
-			wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
+	if !event.Matches(read.snapshot) || read.obs.seq <= event.Seq {
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
 	}
-	return s.petTaskStatusWakeFrom(ctx, read, s.petTaskStatusMessage(ctx, read.task, to, read.turn))
+	note := s.petTaskStatusWakeFrom(ctx, read, message)
+	note.wake.EventSeq = event.Seq
+	return note
 }
 
 // petTaskStatusWake reads the Task's item once and lists it in the message,

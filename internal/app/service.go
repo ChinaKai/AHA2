@@ -390,9 +390,9 @@ type Service struct {
 	petObserveMu sync.Mutex
 	// petWorkInspectionHook is a test seam called with "read" after an
 	// inspection read its state, with "enqueue" before it queues its wake,
-	// with "status-note" when the status listener has numbered a change and
-	// is about to read the Task, and with "status-deliver" when a written
-	// status note is about to be delivered. Production leaves it nil.
+	// and during notification at "status-origin" (after commit), "status-note"
+	// (before the read), "status-snapshot" (before item derivation) and
+	// "status-deliver" (before delivery). Production leaves it nil.
 	petWorkInspectionHook func(stage string)
 	petBrainMu            sync.Mutex
 	petBrainAt            map[string]time.Time
@@ -3521,7 +3521,7 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 		if nextTaskStatus == domain.TaskFailed {
 			completedAt = timeString(now)
 		}
-		_ = s.store.UpdateTaskStatus(ctx, task.ID, task.Status, nextTaskStatus, timeString(now), completedAt)
+		_ = s.store.UpdateTaskStatusFromRound(ctx, task.ID, task.Status, nextTaskStatus, timeString(now), completedAt, mainTurn)
 	}
 	s.emit(ctx, taskID, "round", roundID, "round_"+string(round.Status), map[string]any{
 		"round_id": roundID, "round_sequence": round.Sequence,

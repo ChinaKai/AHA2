@@ -289,6 +289,9 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 		}
 	}
 	if !needsWork && freeDay == "" && assistant.PetWakeMode != domain.PetWakeScheduled {
+		if due.covered {
+			return s.recordPetCoveredInspection(ctx, taskID, now, state.Inspection)
+		}
 		return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection)
 	}
 

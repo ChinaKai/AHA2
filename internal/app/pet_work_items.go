@@ -74,8 +74,9 @@ func (s *Service) petWorkStage(stage string) {
 // petWorkDue is what one inspection found.
 type petWorkDue struct {
 	items   []domain.PetWakeItem
-	more    int // due past the cap
-	present int // every item seen, due or not
+	more    int  // due past the cap
+	present int  // every item seen, due or not
+	covered bool // a later observation or event superseded this read
 }
 
 // petDueWork records what a successfully read inspection-only state holds,
@@ -94,13 +95,13 @@ func (s *Service) petDueWork(ctx context.Context, now time.Time, seq int64, stat
 	}
 	current := candidates[:0:0]
 	for _, candidate := range candidates {
-		if row, ok := stored[candidate.Key]; ok && row.SeenSeq > seq {
+		if row, ok := stored[candidate.Key]; ok && (row.SeenSeq > seq || row.ChangedSeq > seq) {
 			continue
 		}
 		current = append(current, candidate)
 	}
 	items, more := petDueWorkItems(current, stored, now)
-	return petWorkDue{items: items, more: more, present: len(candidates)}, nil
+	return petWorkDue{items: items, more: more, present: len(candidates), covered: len(current) < len(candidates)}, nil
 }
 
 var petWorkErrorDigits = regexp.MustCompile(`[0-9]+`)
@@ -129,10 +130,9 @@ func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, seq int
 // petTaskRead is one numbered read of a Task: its state, its latest Main
 // Turn and its item as the inspection would see it.
 type petTaskRead struct {
-	task  domain.Task
-	turn  domain.Turn
-	items []domain.PetWakeItem
-	obs   petObservation
+	snapshot store.PetTaskEvent
+	items    []domain.PetWakeItem
+	obs      petObservation
 }
 
 // petTaskWakeItems is the Task's item as the inspection would see it now. A
@@ -151,16 +151,16 @@ func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain
 // the same moment.
 func (s *Service) petTaskWakeRead(ctx context.Context, taskID string) (petTaskRead, error) {
 	var obs petObservation
-	var current domain.Task
-	var latest domain.Turn
+	var snapshot store.PetTaskEvent
 	items := []domain.PetWakeItem{}
 	err := s.petObserve(ctx, &obs, func() error {
-		task, err := s.store.Task(ctx, taskID)
+		var err error
+		snapshot, err = s.store.PetTaskSnapshot(ctx, taskID)
 		if err != nil {
 			return err
 		}
-		current = task
-		latest, _ = s.store.LatestTurnForAgent(ctx, task.ID, "main")
+		s.petWorkStage("status-snapshot")
+		task := snapshot.Task
 		ids, err := s.store.PetCreatedTaskIDs(ctx)
 		if err != nil {
 			return err
@@ -181,9 +181,18 @@ func (s *Service) petTaskWakeRead(ctx context.Context, taskID string) (petTaskRe
 		if len(candidates) == 0 {
 			return nil
 		}
-		open, stalled, stuck, err := s.petOpenTasks(ctx, candidates, PetWorkStateOptions{inspectionOnly: true}, assistant.PetAllowViewTasks)
+		open, stalled, stuck, err := s.petOpenTasks(ctx, candidates, PetWorkStateOptions{inspectionOnly: true}, assistant.PetAllowViewTasks, &snapshot.Turn)
 		if err != nil {
 			return err
+		}
+		// A retry can start while we load the card and approvals. The note
+		// then reports the original event alone, without confirming any item.
+		latest, err := s.store.PetTaskSnapshot(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if !snapshot.Matches(latest) {
+			return nil
 		}
 		state := PetWorkState{OpenTasks: open, StalledTasks: stalled, StuckTasks: stuck, Inspection: PetInspection{Health: "ok"}}
 		for _, candidate := range petWorkCandidates(state, obs.at) {
@@ -194,7 +203,7 @@ func (s *Service) petTaskWakeRead(ctx context.Context, taskID string) (petTaskRe
 	if err != nil {
 		return petTaskRead{}, err
 	}
-	return petTaskRead{task: current, turn: latest, items: items, obs: obs}, nil
+	return petTaskRead{snapshot: snapshot, items: items, obs: obs}, nil
 }
 
 // PetWorkRecheck is the pet's structured "look again at this later".

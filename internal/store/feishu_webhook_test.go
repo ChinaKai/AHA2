@@ -193,12 +193,11 @@ func TestFeishuWebhookExclusionsAndRate(t *testing.T) {
 	}
 }
 
-// The adjacent release owns v196. Only this disposable fixture models the
-// presence of its migration row. The application never writes that version.
 // v196 (pet work items) and v197 (Feishu webhooks) each check their own
 // marker. Every database a user can have upgrades to both, once: a fresh
 // one, one at v195, one from the current main (v197 only) and one from a
-// pet work candidate (v196 only). A version that was already applied keeps
+// pet work candidate (v196 only). All of them, including a candidate
+// with both markers, also gain v198. A version already applied keeps
 // its applied_at and its data; a version applied by the upgrade is applied
 // on the first open and never again, and its data survives reopening.
 func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
@@ -223,6 +222,7 @@ func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
 		has196, has197 bool
 	}{
 		{"fresh", true, true},
+		{"integrated-v196-v197", true, true},
 		{"v195", false, false},
 		{"main-v197-only", false, true},
 		{"candidate-v196", true, false},
@@ -278,6 +278,11 @@ func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if c.name != "fresh" {
+				if _, err := f.database.db.ExecContext(f.ctx, "DROP TABLE pet_work_events; DELETE FROM schema_migrations WHERE version=198;"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := f.database.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -290,7 +295,7 @@ func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
 				for _, v := range []struct {
 					version int
 					had     bool
-				}{{196, c.has196}, {197, c.has197}} {
+				}{{196, c.has196}, {197, c.has197}, {198, false}} {
 					var count int
 					var at string
 					if err := db.db.QueryRowContext(f.ctx, `SELECT COUNT(*),COALESCE(MAX(applied_at),'') FROM schema_migrations WHERE version=?`, v.version).Scan(&count, &at); err != nil {

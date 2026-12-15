@@ -16,6 +16,7 @@ import (
 // The pet's autonomous inspection is scheduled per work item. pet_work_items
 // keeps, for each stable item key, the version last observed, the version a
 // successful wake confirmed, how it was handled and when to look again.
+// pet_work_events keeps the latest watched transition even without an item.
 // pet_work_wakes is the snapshot a wake carried; it is written in the same
 // transaction as the inbox row, so a wake is never confirmed for a version it
 // did not show. pet_work_rechecks holds the rechecks the pet asked for during
@@ -180,6 +181,9 @@ type PetWorkItem struct {
 	// defer or back off this occurrence; failures from before it belong to
 	// an earlier one.
 	ChangedSeq int64
+	// EventSeq is the most recent watched change, even if it arrived before
+	// this item existed. Only strictly later reads can cover the change.
+	EventSeq int64
 }
 
 // Confirmed reports whether a wake confirmed the current occurrence of the
@@ -200,7 +204,8 @@ func (item PetWorkItem) confirms(fingerprint string) bool {
 
 const petWorkItemColumns = `item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,absent_since,
 	handled_fingerprint,handled_at,handled_turn_id,disposition,next_check_at,next_check_source,next_check_set_at,failures,retry_at,
-	changed_at,hold_fingerprint,seen_seq,handled_seq,next_check_seq,failed_seq,changed_seq`
+	changed_at,hold_fingerprint,seen_seq,handled_seq,next_check_seq,failed_seq,changed_seq,
+	COALESCE((SELECT event_seq FROM pet_work_events WHERE item_key=pet_work_items.item_key),0)`
 
 func scanPetWorkItem(scanner interface{ Scan(...any) error }) (PetWorkItem, error) {
 	var item PetWorkItem
@@ -208,12 +213,22 @@ func scanPetWorkItem(scanner interface{ Scan(...any) error }) (PetWorkItem, erro
 	err := scanner.Scan(&item.Key, &item.Kind, &item.Subject, &item.Label, &item.Reasons, &item.Fingerprint,
 		&first, &last, &absent, &item.HandledFingerprint, &handled, &item.HandledTurnID, &item.Disposition,
 		&next, &item.NextCheckSource, &nextSet, &item.Failures, &retry, &changed, &item.HoldFingerprint,
-		&item.SeenSeq, &item.HandledSeq, &item.NextCheckSeq, &item.FailedSeq, &item.ChangedSeq)
+		&item.SeenSeq, &item.HandledSeq, &item.NextCheckSeq, &item.FailedSeq, &item.ChangedSeq, &item.EventSeq)
 	item.FirstSeenAt, item.LastSeenAt, item.AbsentSince = parseTime(first), parseTime(last), parseTime(absent)
 	item.HandledAt, item.NextCheckAt, item.NextCheckSetAt, item.RetryAt = parseTime(handled), parseTime(next), parseTime(nextSet), parseTime(retry)
 	item.ChangedAt = parseTime(changed)
 	if item.ChangedAt.IsZero() {
 		item.ChangedAt = item.FirstSeenAt
+	}
+	if item.EventSeq > 0 && item.EventSeq >= item.ChangedSeq {
+		item.ChangedSeq = item.EventSeq + 1
+		if item.FailedSeq < item.ChangedSeq {
+			item.Failures = 0
+			item.RetryAt = time.Time{}
+		}
+		if item.HandledSeq < item.ChangedSeq {
+			item.HoldFingerprint = ""
+		}
 	}
 	return item, err
 }
@@ -233,9 +248,16 @@ func (s *Store) NextPetWorkSeq(ctx context.Context) (int64, error) {
 	a := s.petWorkSeq
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.nextLocked(ctx, s.db)
+}
+
+func (a *petWorkSeqAllocator) nextLocked(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int64, error) {
 	if !a.seeded {
 		var last int64
-		if err := s.db.QueryRowContext(ctx, `SELECT MAX(
+		if err := db.QueryRowContext(ctx, `SELECT MAX(
+			(SELECT COALESCE(MAX(event_seq),0) FROM pet_work_events),
 			(SELECT COALESCE(MAX(MAX(seen_seq,handled_seq,next_check_seq,failed_seq,changed_seq)),0) FROM pet_work_items),
 			(SELECT COALESCE(MAX(observed_seq),0) FROM pet_work_wakes),
 			(SELECT COALESCE(MAX(observed_seq),0) FROM pet_work_rechecks))`).Scan(&last); err != nil {
@@ -279,7 +301,8 @@ func upsertPetWorkItemTx(ctx context.Context, tx *sql.Tx, item PetWorkObservatio
 	if err != nil {
 		return false, err
 	}
-	if current, exists := rows[item.Key]; exists && current.SeenSeq > seq {
+	current, exists := rows[item.Key]
+	if exists && current.SeenSeq > seq {
 		if current.Fingerprint != item.Fingerprint && current.ChangedSeq <= seq {
 			if err := startPetWorkOccurrenceTx(ctx, tx, item.Key, current.Fingerprint, seq, time.Time{}); err != nil {
 				return false, err
@@ -287,35 +310,38 @@ func upsertPetWorkItemTx(ctx context.Context, tx *sql.Tx, item PetWorkObservatio
 		}
 		return false, nil
 	}
+	// A late read can be the first to populate a key. Preserve the boundary
+	// even then. Reading it and updating the item share the writer transaction.
+	if !exists {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event_seq+1 FROM pet_work_events WHERE item_key=?),0)`, item.Key).Scan(&current.ChangedSeq); err != nil {
+			return false, err
+		}
+	}
+	changed := current.ChangedSeq
+	if exists && current.Fingerprint != item.Fingerprint {
+		changed = max(changed, current.SeenSeq+1)
+	}
+	hold := ""
+	if current.Fingerprint == item.Fingerprint && current.Confirmed() {
+		if keepHold {
+			hold = current.HoldFingerprint
+		} else if item.Hold {
+			hold = current.HandledFingerprint
+		}
+	}
 	stamp := timeString(observedAt)
-	hold := 0
-	if item.Hold {
-		hold = 1
-	}
-	if keepHold {
-		hold = -1
-	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO pet_work_items(item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,changed_at,updated_at,seen_seq)
-		VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?7,?7,?9)
+		INSERT INTO pet_work_items(item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,changed_at,updated_at,seen_seq,changed_seq,hold_fingerprint)
+		VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?7,?7,?8,?9,?10)
 		ON CONFLICT(item_key) DO UPDATE SET kind=excluded.kind,subject_id=excluded.subject_id,label=excluded.label,
 			reasons=excluded.reasons,
-			failures=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint THEN 0 ELSE pet_work_items.failures END,
-			retry_at=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint THEN '' ELSE pet_work_items.retry_at END,
-			changed_at=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint OR pet_work_items.changed_at='' THEN excluded.changed_at
-				ELSE pet_work_items.changed_at END,
-			changed_seq=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint THEN pet_work_items.seen_seq+1
-				ELSE pet_work_items.changed_seq END,
-			hold_fingerprint=CASE
-				WHEN ?8=-1 THEN pet_work_items.hold_fingerprint
-				WHEN ?8=0 THEN ''
-				WHEN pet_work_items.hold_fingerprint<>'' THEN pet_work_items.hold_fingerprint
-				WHEN pet_work_items.handled_fingerprint=pet_work_items.fingerprint
-					AND pet_work_items.handled_seq<pet_work_items.changed_seq THEN ''
-				ELSE pet_work_items.handled_fingerprint END,
+			failures=CASE WHEN fingerprint<>excluded.fingerprint OR failed_seq<excluded.changed_seq THEN 0 ELSE failures END,
+			retry_at=CASE WHEN fingerprint<>excluded.fingerprint OR failed_seq<excluded.changed_seq THEN '' ELSE retry_at END,
+			changed_at=CASE WHEN fingerprint<>excluded.fingerprint OR changed_at='' OR changed_seq<excluded.changed_seq THEN excluded.changed_at ELSE changed_at END,
+			changed_seq=excluded.changed_seq,hold_fingerprint=excluded.hold_fingerprint,
 			fingerprint=excluded.fingerprint,last_seen_at=excluded.last_seen_at,absent_since='',updated_at=excluded.updated_at,
 			seen_seq=excluded.seen_seq`,
-		item.Key, item.Kind, item.Subject, item.Label, item.Reasons, item.Fingerprint, stamp, hold, seq)
+		item.Key, item.Kind, item.Subject, item.Label, item.Reasons, item.Fingerprint, stamp, seq, changed, hold)
 	return err == nil, err
 }
 
@@ -328,6 +354,7 @@ func upsertPetWorkItemTx(ctx context.Context, tx *sql.Tx, item PetWorkObservatio
 // occurrence was first seen.
 func startPetWorkOccurrenceTx(ctx context.Context, tx petWorkItemExecer, key, fingerprint string, after int64, at time.Time) error {
 	_, err := tx.ExecContext(ctx, `UPDATE pet_work_items SET changed_seq=?3,
+			hold_fingerprint=CASE WHEN handled_seq<?3 THEN '' ELSE hold_fingerprint END,
 			changed_at=CASE WHEN ?4<>'' THEN ?4 ELSE changed_at END,
 			failures=CASE WHEN failed_seq<?3 THEN 0 ELSE failures END,
 			retry_at=CASE WHEN failed_seq<?3 THEN '' ELSE retry_at END
@@ -345,9 +372,20 @@ type petWorkItemExecer interface {
 // stored for key, it is a new occurrence from then on, whether or not a
 // read lists it yet. Nothing confirmed, rechecked or failed before the
 // change covers it, so a version equal to one confirmed earlier is still
-// owed. A key with no stored row is left alone; its first read is news.
+// owed. The boundary survives even when there is no item row yet.
 func (s *Store) StartPetWorkOccurrence(ctx context.Context, key string, after int64, at time.Time) error {
-	return startPetWorkOccurrenceTx(ctx, s.db, key, "", after, at)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := recordPetWorkEventTx(ctx, tx, key, after); err != nil {
+		return err
+	}
+	if err := startPetWorkOccurrenceTx(ctx, tx, key, "", after, at); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type petWorkItemQueryer interface {
@@ -512,7 +550,7 @@ func PetWorkDueReason(stored PetWorkItem, in PetWorkDueInput, now time.Time) str
 		return ""
 	}
 	if !stored.confirms(in.Fingerprint) {
-		if in.Hold && in.Fingerprint == stored.HoldFingerprint {
+		if in.Hold && in.Fingerprint == stored.HoldFingerprint && stored.HandledSeq >= stored.ChangedSeq {
 			return ""
 		}
 		switch {
@@ -652,14 +690,24 @@ func petWakeUncoveredTx(ctx context.Context, tx *sql.Tx, taskID string, wake dom
 			kept = append(kept, item)
 			continue
 		}
-		if seq, ok := showing[[2]string{item.Key, item.Fingerprint}]; ok && seq > wake.EventSeq {
-			continue
-		}
 		stored, err := petWorkItemsTx(ctx, tx, ` WHERE item_key=?`, item.Key)
 		if err != nil {
 			return nil, err
 		}
-		if row, ok := stored[item.Key]; ok {
+		row := stored[item.Key]
+		if wake.Kind == domain.PetWakeAutonomous && row.EventSeq > 0 && wake.ObservedSeq <= row.EventSeq {
+			continue
+		}
+		// A queued wake for a previous occurrence cannot hide a retry after a
+		// reopen, even when this inspection has no EventSeq of its own.
+		coveredAfter := wake.EventSeq
+		if wake.ObservedSeq >= row.ChangedSeq {
+			coveredAfter = max(coveredAfter, row.ChangedSeq-1)
+		}
+		if seq, ok := showing[[2]string{item.Key, item.Fingerprint}]; ok && seq > coveredAfter {
+			continue
+		}
+		if row.Key != "" {
 			// A change is settled only by what was read after it.
 			settledAfter := row.HandledSeq > wake.EventSeq || row.FailedSeq > wake.EventSeq
 			if row.Fingerprint == item.Fingerprint && settledAfter && PetWorkDueReason(row, petWakeDueInput(item), now) == "" {
@@ -1019,7 +1067,7 @@ func (s *Store) settlePetTurnRechecks(ctx context.Context, turnID string) error 
 			if !exists || row.HandledSeq > item.seq {
 				continue // a later observation's version is confirmed
 			}
-			if row.Fingerprint == item.fingerprint && row.ChangedSeq > item.seq {
+			if row.EventSeq > 0 && row.EventSeq >= item.seq || row.Fingerprint == item.fingerprint && row.ChangedSeq > item.seq {
 				continue // asked about an earlier occurrence of this version
 			}
 			next, source, nextSet, nextSeq := item.at, PetWorkNextCheckAgent, timeString(handledAt), item.seq
@@ -1251,7 +1299,7 @@ func acknowledgePetWorkItemsTx(ctx context.Context, tx *sql.Tx, wake PetWorkWake
 			return err
 		}
 		current, exists := rows[item.Key]
-		if exists && current.HandledSeq > wake.ObservedSeq {
+		if exists && (current.HandledSeq > wake.ObservedSeq || current.EventSeq > 0 && current.EventSeq >= wake.ObservedSeq) {
 			continue
 		}
 		if exists && current.NextCheckSource == PetWorkNextCheckAgent && current.HandledSeq >= wake.ObservedSeq &&
@@ -1277,8 +1325,10 @@ func acknowledgePetWorkItemsTx(ctx context.Context, tx *sql.Tx, wake PetWorkWake
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO pet_work_items(item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,changed_at,
 					handled_fingerprint,handled_at,handled_turn_id,disposition,next_check_at,next_check_source,next_check_set_at,
-					seen_seq,handled_seq,next_check_seq,updated_at)
-				VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?7,?6,?8,?9,?10,?11,?12,?8,?13,?13,?13,?8)`,
+					seen_seq,handled_seq,next_check_seq,updated_at,changed_seq)
+				SELECT ?1,?2,?3,?4,?5,?6,?7,?7,?7,?6,?8,?9,?10,?11,?12,?8,?13,?13,?13,?8,boundary
+				FROM (SELECT COALESCE((SELECT event_seq+1 FROM pet_work_events WHERE item_key=?1),0) AS boundary)
+				WHERE boundary<=?13`,
 				item.Key, item.Kind, item.Subject, item.Label, item.Reason, item.Fingerprint, seen,
 				stamp, wake.TurnID, disposition, next, source, wake.ObservedSeq); err != nil {
 				return err

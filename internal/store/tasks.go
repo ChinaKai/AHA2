@@ -510,11 +510,12 @@ const (
 )
 
 type TaskStatusChange struct {
-	TaskID string
-	From   domain.TaskStatus
-	To     domain.TaskStatus
-	At     time.Time
-	Source TaskStatusSource
+	TaskID   string
+	From     domain.TaskStatus
+	To       domain.TaskStatus
+	At       time.Time
+	Source   TaskStatusSource
+	PetEvent *PetTaskEvent
 }
 
 type TaskStatusListener func(context.Context, TaskStatusChange)
@@ -530,20 +531,26 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, id string, from, to domain
 }
 
 func (s *Store) UpdateTaskStatusWithSource(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, source TaskStatusSource) error {
-	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, nil, false, source)
+	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, nil, false, source, nil)
+}
+
+// UpdateTaskStatusFromRound retains the exact Main Turn used by settlement,
+// even if another round is already starting when the listener runs.
+func (s *Store) UpdateTaskStatusFromRound(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, main domain.Turn) error {
+	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, nil, false, TaskStatusSourceDefault, &main)
 }
 
 // ReopenTaskWithWorkspace publishes the replacement worktree and reopened
 // status together. The existing binding is preserved when workspace is nil.
 func (s *Store) ReopenTaskWithWorkspace(ctx context.Context, task domain.Task, workspace *domain.Task, updatedAt string, source TaskStatusSource) error {
-	return s.updateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, updatedAt, "", nil, workspace, true, source)
+	return s.updateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, updatedAt, "", nil, workspace, true, source, nil)
 }
 
 // updateTaskStatus writes the status with a compare-and-set on the current
 // value. guardNoActiveTurn additionally makes the write conditional on there
 // being no queued/active Turn in the same statement, so task completion cannot
 // race a scheduler that just created a Turn.
-func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, workspace *domain.Task, guardNoActiveTurn bool, source TaskStatusSource) error {
+func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, workspace *domain.Task, guardNoActiveTurn bool, source TaskStatusSource, origin *domain.Turn) error {
 	if err := domain.ValidateTaskTransition(from, to); err != nil {
 		return err
 	}
@@ -568,7 +575,17 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 		)`
 		args = append(args, id)
 	}
-	result, err := s.db.ExecContext(ctx, query, args...)
+	s.statusMu.RLock()
+	listener := s.statusListener
+	s.statusMu.RUnlock()
+	change := TaskStatusChange{TaskID: id, From: from, To: to, Source: source, At: time.Now().UTC()}
+	var result sql.Result
+	var err error
+	if listener != nil && change.mayNotifyPet() {
+		result, err = s.writeWatchedStatus(ctx, &change, origin, query, args...)
+	} else {
+		result, err = s.db.ExecContext(ctx, query, args...)
+	}
 	if err != nil {
 		return err
 	}
@@ -581,11 +598,8 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 		}
 		return fmt.Errorf("task status changed concurrently")
 	}
-	s.statusMu.RLock()
-	listener := s.statusListener
-	s.statusMu.RUnlock()
 	if listener != nil {
-		listener(ctx, TaskStatusChange{TaskID: id, From: from, To: to, At: time.Now().UTC(), Source: source})
+		listener(ctx, change)
 	}
 	return nil
 }
