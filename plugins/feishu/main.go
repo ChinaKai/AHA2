@@ -17,7 +17,6 @@ import (
 	"time"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
-	larkchannel "github.com/larksuite/oapi-sdk-go/v3/channel"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkevent "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
@@ -40,6 +39,8 @@ type bootstrap struct {
 	AppID                 string   `json:"app_id"`
 	AppSecret             string   `json:"app_secret"`
 	TenantBrand           string   `json:"tenant_brand"`
+	ProviderTenantID      string   `json:"provider_tenant_id,omitempty"`
+	BotOpenID             string   `json:"bot_open_id,omitempty"`
 	Registration          bool     `json:"registration"`
 	GroupMessageAllowlist []string `json:"group_message_allowlist,omitempty"`
 }
@@ -447,6 +448,7 @@ type channelHealthState struct {
 	mu                       sync.Mutex
 	status                   string
 	errorCode                string
+	botOpenID, botName       string
 	lastInboundAt            time.Time
 	lastNonMentionBotTopicAt time.Time
 }
@@ -473,6 +475,9 @@ func (s *channelHealthState) snapshot() (string, string, map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	metadata := map[string]string{}
+	if s.botOpenID != "" {
+		metadata["bot_open_id"], metadata["bot_display_name"] = s.botOpenID, s.botName
+	}
 	if !s.lastInboundAt.IsZero() {
 		metadata["last_inbound_at"] = s.lastInboundAt.Format(time.RFC3339Nano)
 	}
@@ -549,20 +554,13 @@ func registerChannelHealth(callbacks channelLifecycle, set func(status, errorCod
 
 func runChannel(ctx context.Context, runtime *runtimeClient, boot bootstrap) error {
 	client, wsClient := newFeishuClients(boot)
-	selfBotOpenID, selfBotName := feishuBotIdentity(ctx, client)
-	allowlist := boot.GroupMessageAllowlist
-	if !runtime.groupTopics {
-		allowlist = nil
-	}
-	channel := larkchannel.NewChannel(client, wsClient, inboundChannelOptions(allowlist)...)
-	healthMetadata := map[string]string{"bot_open_id": selfBotOpenID, "bot_display_name": selfBotName}
 	healthState := &channelHealthState{}
 	reporter := newChannelHealthReporter(healthState, func(reportCtx context.Context, status, errorCode string, metadata map[string]string) error {
-		return runtime.health(reportCtx, status, errorCode, healthMetadata, metadata)
+		return runtime.health(reportCtx, status, errorCode, metadata)
 	})
+	channel := runtime.newInboundChannel(ctx, boot, client, wsClient, reporter)
 	go reporter.run(ctx)
 	registerChannelHealth(channel, reporter.set)
-	channel.OnMessage(runtime.inboundMessageHandler(client, allowlist, selfBotOpenID, reporter))
 	wsClient.EventHandler().OnP2BotMenuV6(func(eventCtx context.Context, event *larkapplication.P2BotMenuV6) error {
 		if event == nil || event.Event == nil || event.Event.Operator == nil || event.Event.Operator.OperatorId == nil || event.Event.Operator.OperatorId.OpenId == nil || event.Event.EventKey == nil || event.EventV2Base == nil || event.EventV2Base.Header == nil {
 			return nil
@@ -605,10 +603,11 @@ func runChannel(ctx context.Context, runtime *runtimeClient, boot bootstrap) err
 	return channel.Start(ctx)
 }
 
-func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowlist []string, selfBotOpenID string, reporter *channelHealthReporter) func(context.Context, *channeltypes.NormalizedMessage) error {
+func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowlist []string, bot inboundBotIdentity, reporter *channelHealthReporter) func(context.Context, *channeltypes.NormalizedMessage) error {
 	var reactions receiptReactions
 	return func(eventCtx context.Context, message *channeltypes.NormalizedMessage) error {
-		if !allowInboundMessage(message, allowlist) {
+		selfBotOpenID, accepted := bot.resolve(eventCtx, message, reporter)
+		if !accepted || !allowInboundMessage(message, allowlist) {
 			return nil
 		}
 		reporter.state.inbound()

@@ -851,6 +851,9 @@ func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, 
 			merged[key] = value
 		}
 		for key, value := range config {
+			if key == "tenant_brand" || key == "runtime_bot_open_id" || key == "runtime_bot_scope" {
+				continue
+			}
 			merged[key] = value
 		}
 		// Operation scope was removed: clean legacy keys on the next settings save
@@ -2026,6 +2029,8 @@ func (s *Service) UpdateHealth(ctx context.Context, claims RuntimeClaims, status
 		delete(s.processFailures, claims.InstanceID)
 		s.processMu.Unlock()
 	}
+	// A reset can revoke the process while its health request is in flight.
+	metadata = append(metadata, map[string]string{"capability_id": claims.CapabilityID})
 	return s.store.UpdateChannelInstanceHealth(ctx, claims.InstanceID, status, errorCode, s.now().UTC(), metadata...)
 }
 

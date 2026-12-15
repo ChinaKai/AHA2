@@ -73,7 +73,7 @@ func TestInboundGetReaction(t *testing.T) {
 			defer unblock()
 			client := lark.NewClient("reaction-test", "test-secret", lark.WithOpenBaseUrl(server.URL), lark.WithHttpClient(server.Client()))
 			runtime := &runtimeClient{baseURL: server.URL, instanceID: "feishu", http: server.Client(), groupTopics: true}
-			handler := runtime.inboundMessageHandler(client, []string{""}, "ou_bot", &channelHealthReporter{state: &channelHealthState{}})
+			handler := runtime.inboundMessageHandler(client, []string{""}, inboundBotIdentity{fallback: "ou_bot"}, &channelHealthReporter{state: &channelHealthState{}})
 
 			for _, eventID := range []string{"first-event", "duplicate-event"} {
 				done := make(chan error, 1)

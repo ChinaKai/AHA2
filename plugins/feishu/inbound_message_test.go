@@ -59,7 +59,7 @@ func TestInboundMessageKeepsOriginalText(t *testing.T) {
 	}))
 	defer server.Close()
 	runtime := &runtimeClient{baseURL: server.URL, instanceID: "feishu", http: server.Client(), groupTopics: true}
-	handler := runtime.inboundMessageHandler(client, []string{"oc_inbound_message_test"}, "ou_bot", &channelHealthReporter{state: &channelHealthState{}})
+	handler := runtime.inboundMessageHandler(client, []string{"oc_inbound_message_test"}, inboundBotIdentity{fallback: "ou_bot"}, &channelHealthReporter{state: &channelHealthState{}})
 
 	for _, chatType := range []string{"p2p", "group"} {
 		t.Run(chatType, func(t *testing.T) {

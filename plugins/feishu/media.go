@@ -181,14 +181,19 @@ func repairedInboundPost(message *channeltypes.NormalizedMessage) (string, []cha
 		return message.Content, message.Resources
 	}
 	raw := []byte(*event.Event.Message.Content)
-	var body map[string]json.RawMessage
+	var body map[string]any
 	if json.Unmarshal(raw, &body) != nil {
 		return message.Content, message.Resources
 	}
-	if len(body["content"]) == 0 && len(body["content_v2"]) == 0 {
+	if body["content"] != nil || body["content_v2"] != nil {
+		body = map[string]any{"zh_cn": body}
+	} else if len(message.Mentions) == 0 {
 		return message.Content, message.Resources
 	}
-	wrapped, err := json.Marshal(map[string]json.RawMessage{"zh_cn": raw})
+	if len(message.Mentions) != 0 {
+		restorePostMentionKeys(body, message.Mentions)
+	}
+	wrapped, err := json.Marshal(body)
 	if err != nil {
 		return message.Content, message.Resources
 	}
@@ -197,6 +202,38 @@ func repairedInboundPost(message *channeltypes.NormalizedMessage) (string, []cha
 		return message.Content, message.Resources
 	}
 	return content, resources
+}
+
+// The SDK renders an at node as either "@name" or "@" + user_id.
+// Preserve structured keys until replaceInboundMentionKeys so literal names
+// in the surrounding text are never used to identify or remove a mention.
+func restorePostMentionKeys(body map[string]any, mentions []channeltypes.Mention) {
+	keys := make(map[string]string)
+	for _, m := range mentions {
+		if m.Key != "" {
+			keys[m.Key] = m.Key
+			if m.OpenID != "" {
+				keys[m.OpenID] = m.Key
+			}
+		}
+	}
+	for _, locale := range body {
+		post, _ := locale.(map[string]any)
+		paragraphs, _ := post["content_v2"].([]any)
+		if len(paragraphs) == 0 {
+			paragraphs, _ = post["content"].([]any)
+		}
+		for _, paragraph := range paragraphs {
+			nodes, _ := paragraph.([]any)
+			for i, node := range nodes {
+				el, _ := node.(map[string]any)
+				id, _ := el["user_id"].(string)
+				if el["tag"] == "at" && keys[id] != "" {
+					nodes[i] = map[string]any{"tag": "text", "text": keys[id]}
+				}
+			}
+		}
+	}
 }
 
 func normalizedInboundMentions(message *channeltypes.NormalizedMessage, selfBotOpenID ...string) []map[string]any {
@@ -213,7 +250,7 @@ func normalizedInboundMentions(message *channeltypes.NormalizedMessage, selfBotO
 		if externalID == "" {
 			continue
 		}
-		if mention.IsBot && selfID != "" && externalID == selfID {
+		if selfID != "" && externalID == selfID {
 			continue
 		}
 		result = append(result, map[string]any{

@@ -60,9 +60,7 @@ func TestFeishuGroupListeningAndImmediateTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	setTestGroupReception(t, service, instance, chat, true)
-	instance.Config["runtime_bot_open_id"] = "sender-self"
-	instance, err = database.UpdateChannelInstance(ctx, instance, instance.Revision)
-	if err != nil {
+	if err := database.UpdateChannelInstanceHealth(ctx, instance.ID, "ready", "", clock, map[string]string{"runtime_bot_open_id": "sender-self"}); err != nil {
 		t.Fatal(err)
 	}
 	if receipt, err := send("self", chat, "omt_a", "", "app", "self-authored message", false); !errors.Is(err, store.ErrChannelGroupSelf) || receipt.ID != "" {
@@ -501,4 +499,40 @@ func waitForFeishuHostTurnContext(t *testing.T, database *store.Store, taskID st
 	}
 	t.Fatalf("expected %d host Turns to finish", count)
 	return nil
+}
+
+func TestFeishuBotIdentityCannotBeRestoredByOldProcessOrSettings(t *testing.T) {
+	s, i, claims := mediaTestService(t)
+	ctx := context.Background()
+	i, err := s.StoreExistingCredential(ctx, i.OwnerID, i.ID, "cli_first", "synthetic", i.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, capability, err := s.IssueCapability(ctx, i.ID, runtimeScopes(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims.CapabilityID = capability.ID
+	report := func() {
+		t.Helper()
+		if err := s.UpdateHealth(ctx, claims, "ready", "", map[string]string{"runtime_bot_open_id": "ou_first"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	i, err = s.UpdateInstance(ctx, i.OwnerID, i.ID, "", map[string]any{
+		"runtime_bot_open_id": "ou_injected", "runtime_bot_scope": "forged", "tenant_brand": "lark",
+	}, i.Revision)
+	if err != nil || i.Config["runtime_bot_open_id"] != "ou_first" || i.Config["tenant_brand"] != nil {
+		t.Fatalf("settings changed runtime identity or brand, err=%v", err)
+	}
+	i, err = s.StoreExistingCredential(ctx, i.OwnerID, i.ID, "cli_second", "synthetic", i.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report() // Simulate a request already authenticated before the rebind.
+	i, err = s.store.ChannelInstance(ctx, i.ID)
+	if err != nil || i.Config["runtime_bot_open_id"] != nil || i.OwnerBound || i.Status != "onboarding" {
+		t.Fatalf("late heartbeat revived old binding, status=%s err=%v", i.Status, err)
+	}
 }
