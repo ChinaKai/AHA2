@@ -342,3 +342,43 @@ func TestAnchoredOutreachRepliesInTopicOrFails(t *testing.T) {
 		})
 	}
 }
+
+func TestFeishuWebhookMonthlySignal(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		status                int
+		body, code, certainty string
+		permanent             bool
+	}{
+		{"monthly_reply", 429, `{"code":99991403}`, "feishu_monthly_quota_exceeded", "confirmed_failure", true},
+		{"monthly_create", 200, `{"code":99991403}`, "feishu_monthly_quota_exceeded", "confirmed_failure", true},
+		{"burst", 429, `{"code":99991400}`, "feishu_rate_limited", "confirmed_failure", false},
+		{"incomplete", 200, `{"code":0}`, "feishu_reply_invalid_response", "unknown", false},
+		{"outage", 503, `{"code":1}`, "feishu_provider_unavailable", "unknown", false},
+		{"timeout", 408, `{"code":1}`, "feishu_send_ambiguous", "unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := lark.NewClient("monthly-"+tc.name, "test", lark.WithHttpClient(mockHTTPClient{do: func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, "/auth/") {
+					return mediaTestResponse(200, `{"code":0,"tenant_access_token":"fake","expire":3600}`), nil
+				}
+				calls++
+				return deliveryResponse(tc.status, "req", tc.body), nil
+			}}))
+			item := delivery{Attempts: 1, IdempotencyKey: "key", Target: map[string]string{"chat_id": "oc_example", "reply_message_id": "om_one", "thread_id": "omt_1"}, SemanticPayload: map[string]any{"kind": "agent_reply", "text": "reply"}}
+			if tc.name == "monthly_create" {
+				item.Target = map[string]string{"chat_id": "oc_example"}
+			}
+			_, err := sendDelivery(context.Background(), client, item)
+			if err == nil {
+				t.Fatal("unexpected success")
+			}
+			failure := classifyDeliveryError(err)
+			certainty, permanent := deliveryRetryDecision(item, failure, time.Now())
+			if calls != 1 || failure.code != tc.code || certainty != tc.certainty || permanent != tc.permanent {
+				t.Fatalf("calls=%d code=%s certainty=%s permanent=%v", calls, failure.code, certainty, permanent)
+			}
+		})
+	}
+}

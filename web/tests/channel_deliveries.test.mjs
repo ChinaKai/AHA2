@@ -63,3 +63,19 @@ test("replay and skip require confirmation, disable buttons, and refresh after s
   // The archive export keeps reading the same deliveries endpoint.
   assert.match(source, /api\.channelHandoffs\(instanceID\), api\.channelDeliveries\(instanceID\)/);
 });
+
+test("group webhook requires explicit confirmation and keeps secrets write-only", () => {
+  const group = {chat_id: "oc_alpha", topic_wake_mode: "full"};
+  const html = channels.conversationCard({endpoint_kind: "group_digital_human", group});
+  assert.match(html, /data-group-webhook="oc_alpha"/);
+  assert.doesNotMatch(channels.conversationCard({endpoint_kind: "assistant_dm"}), /data-group-webhook/);
+  const fields = channels.groupWebhookFields({mode: "auto", topics: false, ready: true, configured: true, limited: true, last_failure: "feishu_webhook_unknown", address: "must-not-echo", signing_key: "must-not-echo"});
+  assert.doesNotMatch(fields, /must-not-echo|data-hook-code/);
+  assert.equal(fields.match(/type="password"/g).length, 2);
+  assert.match(fields, /data-hook-action="test"/);
+  assert.match(fields, /data-hook-action="resume"/);
+  assert.match(fields, /全群可见/);
+  assert.match(fields, /上次失败/);
+  const failure = channels.renderChannelDeliveryIssues("id", [delivery("too-long", "dead_letter", {last_error_code: "feishu_webhook_too_large"})]);
+  assert.match(failure, /超过 20 KB/);
+});

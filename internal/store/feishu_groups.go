@@ -174,6 +174,13 @@ func (s *Store) CompleteFeishuGroupRefresh(ctx context.Context, instanceID, id, 
 				return err
 			}
 		}
+		// Losing the group invalidates the previous destination proof.
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,challenge='',revision=lower(hex(randomblob(16)))
+         WHERE instance_id=? AND (verified=1 OR challenge<>'') AND NOT EXISTS(
+           SELECT 1 FROM channel_feishu_groups g WHERE g.instance_id=channel_feishu_webhooks.instance_id
+            AND g.chat_id=channel_feishu_webhooks.chat_id AND g.provider_listed=1)`, instanceID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

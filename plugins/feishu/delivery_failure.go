@@ -38,6 +38,12 @@ func (failure deliverySendFailure) Error() string { return failure.code }
 func providerDeliveryFailure(stage string, status, code int) deliverySendFailure {
 	failure := deliverySendFailure{providerCode: code, status: status}
 	switch code {
+	case 99991403:
+		if status == http.StatusTooManyRequests || status == http.StatusOK {
+			failure.code = "feishu_monthly_quota_exceeded"
+		} else {
+			failure.code, failure.retryable, failure.ambiguous = "feishu_send_ambiguous", true, true
+		}
 	case 230011:
 		// The reply target was withdrawn or no longer exists. Replying again
 		// can never succeed; the caller chooses the fallback for the chat or topic.
@@ -62,10 +68,12 @@ func providerDeliveryFailure(stage string, status, code int) deliverySendFailure
 		failure.code, failure.retryable = "feishu_rate_limited", true
 	default:
 		switch {
-		case status == http.StatusTooManyRequests, status == http.StatusRequestTimeout:
+		case status == http.StatusRequestTimeout:
+			failure.code, failure.retryable, failure.ambiguous = "feishu_send_ambiguous", true, true
+		case status == http.StatusTooManyRequests:
 			failure.code, failure.retryable = "feishu_rate_limited", true
 		case status >= http.StatusInternalServerError:
-			failure.code, failure.retryable = "feishu_provider_unavailable", true
+			failure.code, failure.retryable, failure.ambiguous = "feishu_provider_unavailable", true, true
 		case code > 0:
 			// Unknown business codes stay retryable for the bounded attempt
 			// window; known permanent codes above opt out explicitly.
@@ -80,14 +88,14 @@ func providerDeliveryFailure(stage string, status, code int) deliverySendFailure
 }
 
 func invalidDeliveryResponse(stage string) deliverySendFailure {
-	return deliverySendFailure{code: "feishu_" + stage + "_invalid_response", retryable: true}
+	return deliverySendFailure{code: "feishu_" + stage + "_invalid_response", retryable: true, ambiguous: true}
 }
 
 // deliveryResponseError keeps the legacy media stage code shape for native
 // attachment sends while still classifying the failure for retry decisions.
 func deliveryResponseError(item delivery, stage string, status, code int) error {
 	failure := providerDeliveryFailure(stage, status, code)
-	if stringValue(item.SemanticPayload, "kind") == "provider_media" && failure.providerCode > 0 && !failure.replyTargetInvalid {
+	if code != 99991403 && stringValue(item.SemanticPayload, "kind") == "provider_media" && failure.providerCode > 0 && !failure.replyTargetInvalid {
 		return mediaFailure{code: fmt.Sprintf("media_send_provider_%d", failure.providerCode)}
 	}
 	return failure
@@ -135,5 +143,5 @@ func classifyDeliveryError(err error) deliverySendFailure {
 	if isAmbiguous(err) {
 		return deliverySendFailure{code: "feishu_send_ambiguous", retryable: true, ambiguous: true}
 	}
-	return deliverySendFailure{code: "feishu_send_failed", retryable: true}
+	return deliverySendFailure{code: "feishu_send_failed", retryable: true, ambiguous: true}
 }
