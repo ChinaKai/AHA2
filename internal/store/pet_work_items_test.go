@@ -335,7 +335,10 @@ func TestPetWorkWakeMixedFailedAndDroppedConfirmNothing(t *testing.T) {
 	if got.HandledFingerprint != "" || got.Failures != 1 || !got.RetryAt.Equal(failedTurn.FinishedAt.Add(5*time.Minute)) {
 		t.Fatalf("a failure must back off without confirming: %+v", got)
 	}
-	// The retry of the same batch succeeds: its newest Turn decides.
+	// Once the backoff has passed, the retry of the same batch succeeds:
+	// its newest Turn decides. (During the backoff the enqueue drops the
+	// item as settled.)
+	f.clock = got.RetryAt
 	wake = f.enqueue("retry", item)
 	if _, err := db.db.ExecContext(ctx, `UPDATE agent_inbox SET status='processed',batch_id='batch-retry' WHERE id=?`, wake.ID); err != nil {
 		t.Fatal(err)
@@ -576,6 +579,8 @@ func TestPetWorkBackoffBelongsToTheFailedVersion(t *testing.T) {
 		if got.Failures != i+1 || !got.RetryAt.Equal(finished.Add(want*time.Minute)) {
 			t.Fatalf("failure %d: %+v, want retry after %v", i+1, got, want*time.Minute)
 		}
+		// The next wake for a1 is the retry once the backoff has passed.
+		f.clock = got.RetryAt
 		f.sync(a1, b1)
 	}
 	if got := f.item("channel:b"); got.Failures != 0 || !got.RetryAt.IsZero() {

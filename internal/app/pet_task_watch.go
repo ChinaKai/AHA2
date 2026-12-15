@@ -68,6 +68,11 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	if change.Source == store.TaskStatusSourcePetControl {
 		return
 	}
+	// The change is committed before the listener runs. An observation
+	// numbered after this one read the changed Task, so only such an
+	// observation can already have shown the pet this change; an earlier
+	// confirmation of the same version (before a reopen, say) does not.
+	changeSeq, seqErr := s.store.NextPetWorkSeq(ctx)
 	watch, err := s.store.PetTaskWatch(ctx, change.TaskID)
 	if err != nil || watch.IsIgnored() {
 		return
@@ -87,7 +92,16 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	}
 	// The Task's item is read now, with the message, so the wake confirms
 	// the version this notification describes even if delivery waits.
+	s.petWorkStage("status-note")
 	note := s.petTaskStatusWake(ctx, task.ID, s.petTaskStatusMessage(ctx, task, change.To, turn))
+	if note.wake.Tracked {
+		note.wake.EventSeq = changeSeq
+		if seqErr != nil {
+			// Without the change's number, only the note's own read and
+			// later ones count as having shown it.
+			note.wake.EventSeq = note.wake.ObservedSeq - 1
+		}
+	}
 	assistant, err := s.petAssistant(ctx)
 	if err != nil || !assistant.PetEnabled {
 		return
@@ -122,9 +136,15 @@ func (s *Service) petTaskStatusWake(ctx context.Context, taskID, message string)
 		log.Printf("read watched task work item: %v", err)
 		return note
 	}
+	english := s.petUsesEnglish(ctx)
 	note.wake.Tracked, note.wake.Items = true, items
 	note.wake.ObservedAt, note.wake.ObservedSeq = obs.at, obs.seq
-	note.message += petWorkDeltaMessage(s.petUsesEnglish(ctx), items, 0, nil)
+	note.message += petWorkDeltaMessage(english, items, 0, nil)
+	// The notification text stays; only the item list follows what the
+	// enqueue still lets through.
+	note.wake.Render = func(kept []domain.PetWakeItem) (string, string) {
+		return message + petWorkDeltaMessage(english, kept, 0, nil), ""
+	}
 	return note
 }
 
@@ -146,7 +166,9 @@ func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake,
 	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.IsIgnored() {
 		return
 	}
-	if _, err := s.submitPetWakeLocked(ctx, note.message, false, note.wake); err != nil {
+	// A note whose item another wake already shows, or that is settled at
+	// this version, is not queued; it still counts as delivered.
+	if _, err := s.submitPetWakeLocked(ctx, note.message, false, note.wake); err != nil && !errors.Is(err, store.ErrPetWakeCovered) {
 		if !errors.Is(err, errPetDisabled) {
 			log.Printf("notify pet task about watched task status: %v", err)
 		}

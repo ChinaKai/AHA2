@@ -24,7 +24,34 @@ type PetWake struct {
 	// never overrides a newer observation. Zero means "read when queued".
 	ObservedAt  time.Time
 	ObservedSeq int64
+	// Render rewrites the message and the work fingerprint for the items
+	// still to be shown when the enqueue drops items that another wake is
+	// already showing or that are already settled at the listed version.
+	// It runs inside the enqueue transaction and must not touch the store.
+	// Without it, a wake is either queued whole or not at all.
+	Render func(items []PetWakeItem) (content, workFingerprint string)
+	// KeepEmpty still queues the wake when every item was dropped (the
+	// scheduled mode wakes on its interval whenever work exists).
+	KeepEmpty bool
+	// EventSeq is set on a wake that reports a change (a status note): the
+	// observation number taken when the change was received, after it was
+	// committed. Only observations numbered above it read the changed Task,
+	// so only they can already have shown the change. Zero means the wake
+	// reports state, which any observation of the same version covers.
+	EventSeq int64
 }
+
+// ChecksCoverage reports whether the enqueue checks the wake's items against
+// the wakes already queued or running and the items' settled state.
+func (w PetWake) ChecksCoverage() bool {
+	return w.Tracked && len(w.Items) > 0
+}
+
+// Holds a listed item can carry; see PetWakeItem.Hold.
+const (
+	PetWakeHoldApproval = "approval"
+	PetWakeHoldCooldown = "message_cooldown"
+)
 
 // PetWakeItem is one work item as the server saw it when the wake was queued.
 type PetWakeItem struct {

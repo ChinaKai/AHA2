@@ -40,15 +40,15 @@ const (
 	// A wake lists at most this many items; the rest stay due for the next.
 	petWorkWakeItemLimit = 40
 
-	petWorkHoldApproval = "approval"
-	petWorkHoldCooldown = "message_cooldown"
+	petWorkHoldApproval = domain.PetWakeHoldApproval
+	petWorkHoldCooldown = domain.PetWakeHoldCooldown
 
-	petWorkReasonNew     = "new"
-	petWorkReasonChanged = "changed"
-	petWorkReasonDue     = "due"
-	petWorkReasonRetry   = "retry"
+	petWorkReasonNew     = store.PetWorkReasonNew
+	petWorkReasonChanged = store.PetWorkReasonChanged
+	petWorkReasonDue     = store.PetWorkReasonDue
+	petWorkReasonRetry   = store.PetWorkReasonRetry
 	petWorkReasonEvent   = "event"
-	petWorkReasonReclaim = "reclaimed"
+	petWorkReasonReclaim = store.PetWorkReasonReclaim
 )
 
 // These fields are only used by preflight. The full state card is available
@@ -359,56 +359,15 @@ func petWorkCandidates(state PetWorkState, now time.Time) []petWorkCandidate {
 	return append(result, petLedgerCandidates(petWorkKindAgenda, agenda)...)
 }
 
-// petWorkDueReason reports why a present item should wake the pet now.
-//
-// A version the pet has not confirmed is due (new, changed, or a retry once
-// its backoff for that same version has passed), with one exception: under
-// an approval hold, the version the hold began at waits for the result
-// event. Any other version is an independent change and wakes the pet even
-// under a hold or the message cooldown; the wake marks the hold so the pet
-// does not repeat the nudge or the approval.
-//
-// A confirmed version is due again only at its next check, and not while an
-// approval is pending or the Task was messaged within the hour.
+// petWorkDueReason reports why a present item should wake the pet now. The
+// rule lives in the store (store.PetWorkDueReason) because the enqueue
+// applies the same rule again when it decides whether a wake still has
+// anything to show.
 func petWorkDueReason(candidate petWorkCandidate, stored store.PetWorkItem, now time.Time) string {
-	if stored.Failures > 0 && stored.Fingerprint == candidate.Fingerprint && now.Before(stored.RetryAt) {
-		return ""
-	}
-	if stored.HandledFingerprint != candidate.Fingerprint {
-		if candidate.Hold && candidate.Fingerprint == stored.HoldFingerprint {
-			return ""
-		}
-		switch {
-		case stored.Failures > 0 && stored.Fingerprint == candidate.Fingerprint:
-			return petWorkReasonRetry
-		case stored.HandledFingerprint == "":
-			return petWorkReasonNew
-		default:
-			return petWorkReasonChanged
-		}
-	}
-	if candidate.Hold || now.Before(candidate.cooldownUntil) {
-		return ""
-	}
-	next := time.Time{}
-	switch {
-	case stored.NextCheckSource == store.PetWorkNextCheckAgent || stored.NextCheckSource == store.PetWorkNextCheckReclaim:
-		next = stored.NextCheckAt
-	case candidate.recheck > 0 && !stored.HandledAt.IsZero():
-		// The policy is read now, so an item that became work to push
-		// after it was confirmed still gets its fallback.
-		next = stored.HandledAt.Add(candidate.recheck)
-	}
-	if next.IsZero() || now.Before(next) {
-		return ""
-	}
-	if stored.Failures > 0 {
-		return petWorkReasonRetry
-	}
-	if stored.NextCheckSource == store.PetWorkNextCheckReclaim {
-		return petWorkReasonReclaim
-	}
-	return petWorkReasonDue
+	return store.PetWorkDueReason(stored, store.PetWorkDueInput{
+		Fingerprint: candidate.Fingerprint, Hold: candidate.Hold,
+		Cooling: now.Before(candidate.cooldownUntil), Recheck: candidate.recheck,
+	}, now)
 }
 
 // petWorkWaitingSince is when the item started waiting for this wake: when

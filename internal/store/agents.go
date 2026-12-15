@@ -430,6 +430,11 @@ func (s *Store) EnqueueOwnerMessage(
 
 // EnqueuePetWake identifies server-generated messages so disabling the pet
 // can cancel queued wakes while leaving owner messages and history intact.
+// A tracked wake with items is checked against the wakes already queued or
+// running and the items' stored state in the enqueue transaction: covered
+// items are dropped (Render rewrites the message), a wake with nothing left
+// is not queued and returns ErrPetWakeCovered, and the pet Task is moved
+// from waiting or failed to active in the same transaction.
 func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID string, wake domain.PetWake) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
 	if !domain.ValidPetWakeKind(wake.Kind) {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, fmt.Errorf("invalid pet wake kind")
@@ -540,6 +545,31 @@ func (s *Store) enqueueUserMessage(
 	if !exists {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", sql.ErrNoRows
 	}
+	var activatedFrom domain.TaskStatus
+	if sourceKind == domain.PetWakeSourceKind && wake.ChecksCoverage() {
+		// Whether the items still need showing is decided in this
+		// transaction, together with queuing them.
+		kept, err := petWakeUncoveredTx(ctx, tx, message.TaskID, wake, message.CreatedAt)
+		if err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+		}
+		if len(kept) == 0 && !wake.KeepEmpty {
+			// No message, no Turn; the observations stay recorded.
+			if err := tx.Commit(); err != nil {
+				return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+			}
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", ErrPetWakeCovered
+		}
+		if len(kept) < len(wake.Items) && wake.Render != nil {
+			message.Content, wake.WorkFingerprint = wake.Render(kept)
+			wake.Items = kept
+		}
+		// The Task is activated here rather than before the enqueue, so a
+		// covered wake leaves it waiting.
+		if activatedFrom, err = activatePetWakeTaskTx(ctx, tx, message.TaskID, message.CreatedAt); err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+		}
+	}
 	round, err := scanRound(tx.QueryRowContext(ctx, `
 		SELECT `+roundColumns+` FROM task_rounds
 		WHERE task_id=? AND status IN ('running','waiting')
@@ -648,6 +678,14 @@ func (s *Store) enqueueUserMessage(
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+	}
+	if activatedFrom != "" {
+		s.statusMu.RLock()
+		listener := s.statusListener
+		s.statusMu.RUnlock()
+		if listener != nil {
+			listener(ctx, TaskStatusChange{TaskID: message.TaskID, From: activatedFrom, To: domain.TaskActive, At: time.Now().UTC()})
+		}
 	}
 	return round, inbox, createdRound, true, false, message.ID, nil
 }

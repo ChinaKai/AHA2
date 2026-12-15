@@ -102,8 +102,13 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		  ) OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`) AND delivered_turn_id IN (
 			-- A crash can happen after the Turn ends but before its inbox sweep.
 			SELECT id FROM turns WHERE agent_id='main' AND status IN ('succeeded','failed','interrupted','blocked')
+		  )) OR (status='claimed_in_turn' AND source_kind=? AND delivered_turn_id IN (
+			-- The same crash leaves a pet notification claimed for a Turn
+			-- that ended without receiving it. Nothing else returns it, and
+			-- a watched Task's note may have no inspection item to repeat it.
+			SELECT id FROM turns WHERE status IN ('succeeded','failed','interrupted','blocked')
 		  )))`,
-		domain.TurnInterrupted, finishedAt,
+		domain.TurnInterrupted, finishedAt, domain.PetWakeSourceKind,
 	)
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover live inbox: %w", err)

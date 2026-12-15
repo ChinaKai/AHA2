@@ -404,11 +404,25 @@ func (s *Service) submitPetWakeLocked(ctx context.Context, message string, freeT
 	}
 	// Attach the rules at enqueue time. A notification prepared during quiet
 	// hours uses the permissions in effect when it is actually sent.
+	contract := ""
 	if !freeTime {
-		message += petWakeActionContract(s.petUsesEnglish(ctx), assistant)
+		contract = petWakeActionContract(s.petUsesEnglish(ctx), assistant)
 	}
-	if freeTime || assistant.PetWakeMode == domain.PetWakeScheduled {
+	message += contract
+	keepFingerprint := !freeTime && assistant.PetWakeMode != domain.PetWakeScheduled
+	if !keepFingerprint {
 		wake.WorkFingerprint = ""
+	}
+	// When the enqueue drops items another wake already shows, the message
+	// is rendered again for the rest, with the same rules attached.
+	if render := wake.Render; render != nil {
+		wake.Render = func(items []domain.PetWakeItem) (string, string) {
+			content, fingerprint := render(items)
+			if !keepFingerprint {
+				fingerprint = ""
+			}
+			return strings.TrimSpace(content + contract), fingerprint
+		}
 	}
 	return s.enqueuePetWake(ctx, petTaskID, message, wake)
 }

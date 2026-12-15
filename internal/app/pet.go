@@ -321,9 +321,17 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 		return PetBrainResult{}, err
 	}
 	english := s.petUsesEnglish(ctx)
-	message := petAutonomousMessage(english, idleMinutes, page, input.Layout) + petWorkDeltaMessage(english, due.items, due.more, readErr)
+	intro := petAutonomousMessage(english, idleMinutes, page, input.Layout)
+	message := intro + petWorkDeltaMessage(english, due.items, due.more, readErr)
+	// The enqueue checks the items again, in its own transaction, against
+	// the wakes already queued or running and what settled since the read:
+	// a status note that read the same version and was queued or settled
+	// first covers it. Render lists what is left.
 	wake := domain.PetWake{Kind: domain.PetWakeAutonomous, Tracked: true, Items: due.items, WorkFingerprint: petWorkFingerprintOf(due.items),
-		ObservedAt: observedAt, ObservedSeq: obs.seq}
+		ObservedAt: observedAt, ObservedSeq: obs.seq, KeepEmpty: assistant.PetWakeMode == domain.PetWakeScheduled,
+		Render: func(items []domain.PetWakeItem) (string, string) {
+			return intro + petWorkDeltaMessage(english, items, due.more, readErr), petWorkFingerprintOf(items)
+		}}
 	if freeDay != "" {
 		message = petFreeTimeMessage(english, assistant.PetFreeUsed, assistant.PetFreeDailyTurns, page, input.Layout)
 		wake = domain.PetWake{Kind: domain.PetWakeAutonomous}
@@ -332,6 +340,11 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	queued, err := s.submitPetWakeWithMode(ctx, message, freeDay != "", wake)
 	if !queued {
 		s.releasePetBrainRun(deviceID, now)
+		if errors.Is(err, store.ErrPetWakeCovered) {
+			// Everything due was already shown by another wake or settled
+			// since the read: no Turn, no hourly slot, a silent poll.
+			return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection)
+		}
 		return PetBrainResult{}, err
 	}
 	if freeDay != "" {

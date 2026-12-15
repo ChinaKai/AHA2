@@ -389,8 +389,9 @@ type Service struct {
 	// petObserveMu orders the pet's work observations: see petObserve.
 	petObserveMu sync.Mutex
 	// petWorkInspectionHook is a test seam called with "read" after an
-	// inspection read its state and with "enqueue" before it queues its
-	// wake. Production leaves it nil.
+	// inspection read its state, with "enqueue" before it queues its wake,
+	// and with "status-note" when the status listener has numbered a change
+	// and is about to read the Task. Production leaves it nil.
 	petWorkInspectionHook func(stage string)
 	petBrainMu            sync.Mutex
 	petBrainAt            map[string]time.Time
@@ -1143,7 +1144,11 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 			return submittedMessage{}, err
 		}
 	}
-	if task.Status == domain.TaskWaitingUser || task.Status == domain.TaskFailed {
+	// A pet wake whose items the store checks is activated in the enqueue
+	// transaction instead: if every item is covered, nothing is queued and
+	// the Task stays as it was.
+	activateInEnqueue := sourceKind == domain.PetWakeSourceKind && wake.ChecksCoverage()
+	if (task.Status == domain.TaskWaitingUser || task.Status == domain.TaskFailed) && !activateInEnqueue {
 		now := s.now().UTC()
 		if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskActive, timeString(now), ""); err != nil {
 			return submittedMessage{}, err

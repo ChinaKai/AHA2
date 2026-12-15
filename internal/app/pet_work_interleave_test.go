@@ -26,12 +26,16 @@ func petWorkPauseInspection(t *testing.T, f *petDeskFixture, stage, device strin
 	t.Helper()
 	p := &petWorkPausedInspection{reached: make(chan struct{}), resume: make(chan struct{}), done: make(chan error, 1)}
 	var once sync.Once
+	prev := f.service.petWorkInspectionHook
 	f.service.petWorkInspectionHook = func(at string) {
 		if at == stage {
 			once.Do(func() {
 				close(p.reached)
 				<-p.resume
 			})
+		}
+		if prev != nil {
+			prev(at)
 		}
 	}
 	go func() {
