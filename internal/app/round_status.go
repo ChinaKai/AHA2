@@ -48,6 +48,20 @@ func (s *Service) finishRoundStatus(ctx context.Context, round domain.TaskRound,
 // receipt can be retried without creating a duplicate message.
 var ErrRoundClosePending = errors.New("preceding round not closed")
 
+// A persisted terminal Turn can still belong to this process: its
+// callback may be creating a retry or routing a result. Both recovery
+// scans and input admission defer to that callback.
+func (s *Service) roundHasLocalTurn(turns []domain.Turn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, turn := range turns {
+		if s.cancels[turn.ID] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // A failed first close leaves a running row that must not be reused as
 // if its Main Turn were still executing. Retry only known failed closes.
 // The original sweep remains responsible for finishing the status receipt,
@@ -69,18 +83,7 @@ func (s *Service) admitRoundInput(ctx context.Context, taskID string, enqueue fu
 			if err != nil {
 				return fmt.Errorf("%w: %w", ErrRoundClosePending, err)
 			}
-			// A Turn still owned by this process may be routing its result or
-			// creating a retry. Let its terminal callback decide in that case.
-			s.mu.Lock()
-			live := false
-			for _, turn := range turns {
-				if s.cancels[turn.ID] != nil {
-					live = true
-					break
-				}
-			}
-			s.mu.Unlock()
-			if !live {
+			if !s.roundHasLocalTurn(turns) {
 				s.retryRoundClose(taskID, round.ID)
 			}
 		}
@@ -94,7 +97,7 @@ func (s *Service) admitRoundInput(ctx context.Context, taskID string, enqueue fu
 	}
 	s.mu.Unlock()
 	for _, id := range failed {
-		if _, _, err := s.closeRoundLocked(ctx, taskID, id); err != nil {
+		if _, _, err := s.closeRoundLocked(ctx, taskID, id, false); err != nil {
 			return fmt.Errorf("%w (%s): %w", ErrRoundClosePending, id, err)
 		}
 	}

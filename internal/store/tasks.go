@@ -534,6 +534,24 @@ func (s *Store) UpdateTaskStatusWithSource(ctx context.Context, id string, from,
 	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, nil, false, source)
 }
 
+// BeginPreparationRetry records the explicit reopen before invoking the
+// preparer. If the binding is published and activation is interrupted,
+// startup can resume this Task without re-running workspace creation.
+func (s *Store) BeginPreparationRetry(ctx context.Context, id string, at time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE tasks SET status='preparing',updated_at=?
+		WHERE id=? AND status='blocked'
+		  AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=tasks.id)
+		  AND (preparation_interrupted=1 OR EXISTS (
+			SELECT 1 FROM agent_inbox WHERE task_id=tasks.id AND status='pending'
+		  ))`, timeString(at), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 // ReopenTaskWithWorkspace publishes the replacement worktree and reopened
 // status together. The existing binding is preserved when workspace is nil.
 func (s *Store) ReopenTaskWithWorkspace(ctx context.Context, task domain.Task, workspace *domain.Task, updatedAt string, source TaskStatusSource) error {
@@ -550,6 +568,9 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	}
 	query := `UPDATE tasks SET status=?,updated_at=?,completed_at=?`
 	args := []any{to, updatedAt, completedAt}
+	if to != domain.TaskBlocked {
+		query += ",preparation_interrupted=0"
+	}
 	if from == domain.TaskCompleted && to != domain.TaskCompleted || to == domain.TaskCompleted && decision == nil {
 		query += `,review_decision_json='{}'`
 	} else if decision != nil {

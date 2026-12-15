@@ -531,7 +531,7 @@ func (s *Store) enqueueChannelMessage(
 	}
 	var activatedFrom domain.TaskStatus
 	if message.ActivateTask {
-		activatedFrom, err = activateMessageTaskTx(ctx, tx, message.TaskID, message.CreatedAt)
+		activatedFrom, err = activateMessageTaskTx(ctx, tx, message.TaskID, message.CreatedAt, false)
 		if err != nil {
 			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, err
 		}

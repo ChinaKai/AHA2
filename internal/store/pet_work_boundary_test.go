@@ -220,3 +220,29 @@ func TestPetFinalWatchCleanupChecksEvent(t *testing.T) {
 		t.Fatal("current cleanup missed")
 	}
 }
+
+// A pre-receipt wake can be rolled back, but a billing pause must never
+// invent a watched Round or notification from its text or item key.
+func TestPetLegacyClaimDoesNotInventReceipt(t *testing.T) {
+	f := newPetTaskWakeFixture(t)
+	ctx := t.Context()
+	note := f.enqueueSeen("no-source", domain.PetWakeTaskStatus, 0, petOrderItem("task:a", "a1"))
+	turn := f.turn("live", "", domain.TurnRunning, 1)
+	f.claimLive(turn, note)
+	if err := f.db.IgnorePetTaskWatch(ctx, "a", domain.PetWatchIgnoredReason, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CancelPetTaskWatchIgnore(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpsertPetTaskWatch(ctx, "a", "manual", f.clock); err != nil {
+		t.Fatal(err)
+	}
+	f.ackLive(turn, false, note)
+	if err := f.db.CancelPendingPetWakes(ctx, domain.PetTaskID, "main", f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if f.inboxStatus(note.ID) != "cancelled" || f.count("SELECT COUNT(*) FROM task_rounds WHERE pending_task_status<>''") != 0 {
+		t.Fatal("legacy wake recreated a receipt")
+	}
+}

@@ -66,9 +66,13 @@ func (s *Service) dropBillingPausedWakes(ctx context.Context, items []domain.Age
 		if err != nil || !paused {
 			return items, err
 		}
+		s.petWorkStage("billing-return")
 		if err := s.store.CancelPendingPetWakes(ctx, agent.TaskID, agent.AgentID, s.now().UTC()); err != nil {
 			return nil, err
 		}
+		// A reset may have committed after the pause check but before
+		// the returned receipt was visible to the recovery signal.
+		s.retryPetNotesAfterRecovery(ctx, agent.TaskID, agent.AgentID)
 		log.Printf("skipped queued pet wakes for %s/%s: Claude billing is paused", agent.TaskID, agent.AgentID)
 		kept := items[:0]
 		for _, pending := range items {
@@ -89,7 +93,26 @@ func (s *Service) retryPetNotesAfterRecovery(ctx context.Context, taskID, agentI
 	if taskID != petTaskID || agentID != "main" {
 		return
 	}
-	if pending, err := s.store.HasPendingRoundNotes(ctx); err != nil || pending {
+	// Check the durable receipt first, then the current runtime. Whichever
+	// side committed last (return or recovery) can see the other one.
+	if ready, err := s.roundNotesReady(ctx, taskID, agentID); err != nil || ready {
 		s.scheduleRoundStatusRetry()
 	}
+}
+
+func (s *Service) roundNotesReady(ctx context.Context, taskID, agentID string) (bool, error) {
+	pending, err := s.store.HasPendingRoundNotes(ctx)
+	if err != nil || !pending {
+		return false, err
+	}
+	agent, err := s.store.TaskAgent(ctx, taskID, agentID)
+	if err != nil {
+		return false, err
+	}
+	snapshot, err := s.store.RuntimeSnapshot(ctx, agent.RuntimeConfigSnapshotID)
+	if err != nil {
+		return false, err
+	}
+	paused, err := s.claudeBillingPausesWake(ctx, taskID, agentID, snapshot)
+	return !paused, err
 }

@@ -288,15 +288,22 @@ func cancelRoundNotesTx(ctx context.Context, tx *sql.Tx, taskID *string) error {
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return err
 	}
-	// An explicit cancellation must also win over a later billing pause.
-	// Only pending, unclaimed status notes have a transferable receipt.
+	// The backend still decides whether its live claim was delivered.
+	// Record cancellation on the specific unconfirmed row so a rollback
+	// cannot revive it, even after a refollow or restart. A positive ack
+	// still wins. Older rows without a source receipt are not inferred.
+	scope := `task_id='task_pet' AND target_agent_id='main' AND source_kind='pet_wake'
+		AND json_type(payload_json,'$.status_round_id')='text'
+		AND json_type(payload_json,'$.status_receipt')='text'`
 	if taskID != nil {
-		_, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='cancelled',processed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-			WHERE task_id=? AND target_agent_id='main' AND status='pending' AND source_kind=?
-			  AND json_extract(payload_json,'$.status_round_id') IN (SELECT id FROM task_rounds WHERE task_id=?)`, domain.PetTaskID, domain.PetWakeSourceKind, *taskID)
-		return err
+		scope += ` AND json_extract(payload_json,'$.status_round_id') IN (SELECT id FROM task_rounds WHERE task_id=?)`
 	}
-	return nil
+	_, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET
+		status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END,
+		processed_at=CASE WHEN status='pending' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE processed_at END,
+		payload_json=CASE WHEN status='claimed_in_turn' THEN json_set(payload_json,'$.cancel_on_rollback',1) ELSE payload_json END
+		WHERE status IN ('pending','claimed_in_turn') AND `+scope, args...)
+	return err
 }
 
 func (s *Store) HasPendingRoundNotes(ctx context.Context) (bool, error) {

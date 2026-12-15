@@ -30,6 +30,7 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		DROP INDEX idx_agent_inbox_pending_task;
 		DROP INDEX idx_collaboration_batches_open_round;
 		DROP TABLE onboarding_creates;
+		ALTER TABLE tasks DROP COLUMN preparation_interrupted;
 		DROP INDEX idx_round_pending_status;
 		ALTER TABLE task_rounds DROP COLUMN pending_task_status;
 		DROP TABLE pet_work_events;
@@ -44,7 +45,7 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		ALTER TABLE channel_delivery_attempts DROP COLUMN transport;
 		ALTER TABLE channel_delivery_attempts DROP COLUMN app_error;
 		ALTER TABLE channel_delivery_attempts DROP COLUMN certainty;
-		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199);`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199,200);`); err != nil {
 		t.Fatal(err)
 	}
 	var version int

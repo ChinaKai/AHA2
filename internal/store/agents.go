@@ -510,10 +510,14 @@ func (s *Store) EnqueuePeerTaskMessage(
 // activateMessageTaskTx puts a waiting or failed Task back to active in
 // the enqueue transaction, so a wake dropped as covered leaves the Task as it
 // was. It returns the status it moved from, if any.
-func activateMessageTaskTx(ctx context.Context, tx *sql.Tx, taskID string, at time.Time) (domain.TaskStatus, error) {
+func activateMessageTaskTx(ctx context.Context, tx *sql.Tx, taskID string, at time.Time, webOwner bool) (domain.TaskStatus, error) {
 	var status domain.TaskStatus
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=?`, taskID).Scan(&status); err != nil {
+	var interrupted bool
+	if err := tx.QueryRowContext(ctx, `SELECT status,preparation_interrupted FROM tasks WHERE id=?`, taskID).Scan(&status, &interrupted); err != nil {
 		return "", err
+	}
+	if webOwner && status == domain.TaskBlocked && interrupted {
+		return "", nil
 	}
 	switch status {
 	case domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked, domain.TaskDraft:
@@ -612,7 +616,7 @@ func (s *Store) enqueueUserMessage(
 	// Admission and publication are one write. An older settlement can win
 	// before this transaction (reactivate here) or after it (newer Round).
 	if message.ActivateTask || wake.ChecksCoverage() {
-		if activatedFrom, err = activateMessageTaskTx(ctx, tx, message.TaskID, message.CreatedAt); err != nil {
+		if activatedFrom, err = activateMessageTaskTx(ctx, tx, message.TaskID, message.CreatedAt, sourceKind == "owner_message" && message.Source == domain.OwnerWebMessageSource); err != nil {
 			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 		}
 	}
@@ -875,6 +879,7 @@ func scanInbox(scanner interface{ Scan(...any) error }, extra ...any) (domain.Ag
 		// Recovery metadata is private to the store, including on live input.
 		delete(item.Payload, "status_round_id")
 		delete(item.Payload, "status_receipt")
+		delete(item.Payload, "cancel_on_rollback")
 	}
 	item.CreatedAt = parseTime(createdAt)
 	item.ClaimedAt = parseTime(claimedAt)
@@ -942,18 +947,13 @@ func (s *Store) RequeueClaimedInboxForTurn(ctx context.Context, turnID string) (
 	if turnID == "" {
 		return 0, nil
 	}
-	result, err := s.db.ExecContext(ctx, `
+	return countLiveRequeues(s.db.writer.QueryContext(ctx, `
 		UPDATE agent_inbox `+requeueLiveInboxFields+`
 		WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND (
 			status='claimed_in_turn' OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`))
-		)`,
+		) RETURNING status`,
 		turnID,
-	)
-	if err != nil {
-		return 0, err
-	}
-	affected, _ := result.RowsAffected()
-	return int(affected), nil
+	))
 }
 
 // ClaimOwnerInboxForLiveInjection reserves messages until the backend acks the steer.
@@ -1048,10 +1048,11 @@ func (s *Store) AckLiveInboxForTurn(
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_inbox
-			SET status='pending',batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
-			    recovery_attempts=recovery_attempts+1
+			SET status=CASE WHEN `+cancelledLiveNoteSQL+` THEN 'cancelled' ELSE 'pending' END,
+			    processed_at=CASE WHEN `+cancelledLiveNoteSQL+` THEN ? ELSE processed_at END,
+			    batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',recovery_attempts=recovery_attempts+1
 			WHERE id=? AND status='claimed_in_turn'`,
-			id,
+			timeString(at), id,
 		); err != nil {
 			return 0, err
 		}
@@ -1213,11 +1214,15 @@ func (s *Store) ClaimInboxAndCreateTurn(
 	// CompleteTask/Cancel/Block therefore either commits before this check and
 	// refuses the Turn, or waits for this claim and sees the new active Turn.
 	var taskStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=?`, turn.TaskID).Scan(&taskStatus); err != nil {
+	var interrupted bool
+	if err := tx.QueryRowContext(ctx, `SELECT status,preparation_interrupted FROM tasks WHERE id=?`, turn.TaskID).Scan(&taskStatus, &interrupted); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Turn{}, nil, ErrTaskNotRunnable
 		}
 		return domain.Turn{}, nil, err
+	}
+	if domain.TaskStatus(taskStatus) == domain.TaskBlocked && interrupted {
+		return domain.Turn{}, nil, nil
 	}
 	switch domain.TaskStatus(taskStatus) {
 	case domain.TaskPreparing:

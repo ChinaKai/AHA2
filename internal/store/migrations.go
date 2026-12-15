@@ -4506,6 +4506,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePendingRoundStatus(ctx); err != nil {
 		return fmt.Errorf("apply schema v199 pending round status: %w", err)
 	}
+	if err := s.migrateInterruptedPreparation(ctx); err != nil {
+		return fmt.Errorf("apply schema v200 interrupted first preparation: %w", err)
+	}
 	return nil
 }
 

@@ -397,6 +397,7 @@ type Service struct {
 	// (before the read), "status-snapshot" (before item derivation) and
 	// "status-deliver" / "status-exit" (delivery start and exit). "input-admitted" and
 	// "round-before-write" bracket the writes competing for Task status.
+	// "workspace-bound" and "billing-return" bracket recovery handoffs.
 	// Production leaves it nil.
 	petWorkInspectionHook func(stage string)
 	petBrainMu            sync.Mutex
@@ -882,10 +883,12 @@ func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.W
 	now := s.now().UTC()
 	// A blocked first start is retried only on explicit reopen. Reuse a
 	// binding already saved by an earlier attempt.
-	if task.Status == domain.TaskBlocked && task.TaskWorkspacePath == "" && task.Isolation == "worktree" && s.preparer == nil {
+	reopening := eventType == "task_reopened"
+	if reopening && task.TaskWorkspacePath == "" && task.Isolation == "worktree" && s.preparer == nil {
+		_ = s.store.UpdateTaskStatus(ctx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
 		return task, fmt.Errorf("无法恢复隔离工作区：Workspace 准备器不可用")
 	}
-	if s.preparer != nil && (task.Status != domain.TaskBlocked || task.TaskWorkspacePath == "") {
+	if s.preparer != nil && (!reopening || task.TaskWorkspacePath == "") {
 		s.loadWorkspaceSSHPassword(&workspace)
 		var prepared PreparedWorkspace
 		var prepareErr error
@@ -898,9 +901,7 @@ func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.W
 			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			prepareErr = redactWorkspaceSSHError(workspace, prepareErr)
-			if task.Status == domain.TaskPreparing {
-				_ = s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
-			}
+			_ = s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
 			task.Status = domain.TaskBlocked
 			s.emit(failureCtx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": prepareErr.Error()})
 			return task, fmt.Errorf("prepare task workspace: %w", prepareErr)
@@ -915,10 +916,11 @@ func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.W
 			return task, err
 		}
 	}
+	s.petWorkStage("workspace-bound")
 	if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskActive, timeString(now), ""); err != nil {
 		return domain.Task{}, err
 	}
-	if task.Status == domain.TaskBlocked {
+	if reopening {
 		s.recordTaskLifecycleGoalEvent(ctx, task, "reopen", "Task 重新打开（系统记录）")
 	}
 	task.Status = domain.TaskActive
@@ -1169,7 +1171,9 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	if _, unavailable := s.runtimeSnapshotAvailability(ctx, snapshot); unavailable != "" {
 		return submittedMessage{}, fmt.Errorf("%s，请修改 %s 模型配置", unavailable, agentID)
 	}
-	if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled || task.Status == domain.TaskBlocked {
+	// Only the Web owner may queue input for interrupted first preparation.
+	// The enqueue transaction checks the durable marker before accepting it.
+	if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled || task.Status == domain.TaskBlocked && sourceKind != domain.OwnerWebMessageSource {
 		return submittedMessage{}, fmt.Errorf("task is %s", task.Status)
 	}
 	if sourceKind == domain.PetWakeSourceKind {
@@ -1468,26 +1472,21 @@ func (s *Service) reopenTask(ctx context.Context, taskID string, source store.Ta
 	default:
 		return fmt.Errorf("task is %s", task.Status)
 	}
-	// A failed first preparation has accepted input but no execution.
-	// Resume it through activation, not the idle waiting_user transition.
+	// Record explicit permission to retry an interrupted first preparation,
+	// even when its first input has yet to arrive.
 	if task.Status == domain.TaskBlocked {
-		pending, err := s.store.PendingInboxCount(ctx, task.ID)
+		w, err := s.store.Workspace(ctx, task.WorkspaceID)
 		if err != nil {
 			return err
 		}
-		if pending > 0 {
-			count, err := s.store.TaskTurnCount(ctx, task.ID)
-			if err != nil {
-				return err
-			}
-			if count == 0 {
-				w, err := s.store.Workspace(ctx, task.WorkspaceID)
-				if err != nil {
-					return err
-				}
-				_, err = s.prepareAndActivateTask(ctx, w, task, "task_reopened")
-				return err
-			}
+		retry, err := s.store.BeginPreparationRetry(ctx, task.ID, s.now().UTC())
+		if err != nil {
+			return err
+		}
+		if retry {
+			task.Status = domain.TaskPreparing
+			_, err = s.prepareAndActivateTask(ctx, w, task, "task_reopened")
+			return err
 		}
 	}
 	binding, err := s.reopenTaskWorktree(ctx, task)
@@ -3513,14 +3512,20 @@ func normalizedSubAgentID(value string, fallback int) string {
 }
 
 func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
+	s.settleRoundWithOwnership(ctx, taskID, roundID, false)
+}
+
+func (s *Service) settleRoundWithOwnership(ctx context.Context, taskID, roundID string, recovery bool) {
 	if roundID == "" {
 		return
 	}
 	s.settleMu.Lock()
-	round, origin, err := s.closeRoundLocked(ctx, taskID, roundID)
+	round, origin, err := s.closeRoundLocked(ctx, taskID, roundID, recovery)
 	if err != nil {
 		s.retryRoundClose(taskID, roundID)
-	} else {
+	} else if !recovery || round.ID != "" {
+		// A scan that deferred to a local callback did not resolve a failed
+		// close the callback may already have registered.
 		s.mu.Lock()
 		delete(s.roundCloses, roundID)
 		s.mu.Unlock()
@@ -3539,7 +3544,7 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 
 // closeRoundLocked publishes the terminal Round and its v199 receipt. A
 // zero Round means the snapshot no longer permits a close.
-func (s *Service) closeRoundLocked(ctx context.Context, taskID, roundID string) (domain.TaskRound, *domain.Turn, error) {
+func (s *Service) closeRoundLocked(ctx context.Context, taskID, roundID string, recovery bool) (domain.TaskRound, *domain.Turn, error) {
 	round, err := s.store.Round(ctx, roundID)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && round.TaskID != taskID {
 		return domain.TaskRound{}, nil, nil
@@ -3550,6 +3555,9 @@ func (s *Service) closeRoundLocked(ctx context.Context, taskID, roundID string) 
 	turns, err := s.store.TurnsForRound(ctx, roundID)
 	if err != nil || len(turns) == 0 {
 		return domain.TaskRound{}, nil, err
+	}
+	if recovery && s.roundHasLocalTurn(turns) {
+		return domain.TaskRound{}, nil, nil
 	}
 	for _, turn := range turns {
 		if !turn.Status.Terminal() {

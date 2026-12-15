@@ -140,7 +140,7 @@ func (s *Service) ResumePending(ctx context.Context) error {
 	}
 	s.petWorkStage("resume-scan")
 	for _, round := range roundsToClose {
-		s.settleRound(ctx, round.TaskID, round.ID)
+		s.settleRoundWithOwnership(ctx, round.TaskID, round.ID, true)
 	}
 	s.settleMu.Lock()
 	s.roundRecoveryDone = true
@@ -166,7 +166,7 @@ func (s *Service) ResumePending(ctx context.Context) error {
 		return err
 	}
 	for _, round := range rounds {
-		s.settleRound(ctx, round.TaskID, round.ID)
+		s.settleRoundWithOwnership(ctx, round.TaskID, round.ID, true)
 	}
 	batches, err := s.store.OpenCollaborationBatchIDs(ctx)
 	if err != nil {
