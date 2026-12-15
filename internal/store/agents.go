@@ -507,6 +507,35 @@ func (s *Store) EnqueuePeerTaskMessage(
 	return round, inbox, createdRound, err
 }
 
+// activateMessageTaskTx puts a waiting or failed Task back to active in
+// the enqueue transaction, so a wake dropped as covered leaves the Task as it
+// was. It returns the status it moved from, if any.
+func activateMessageTaskTx(ctx context.Context, tx *sql.Tx, taskID string, at time.Time) (domain.TaskStatus, error) {
+	var status domain.TaskStatus
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=?`, taskID).Scan(&status); err != nil {
+		return "", err
+	}
+	switch status {
+	case domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked, domain.TaskDraft:
+		return "", fmt.Errorf("task is %s", status)
+	case domain.TaskWaitingUser, domain.TaskFailed:
+	default:
+		return "", nil
+	}
+	if err := domain.ValidateTaskTransition(status, domain.TaskActive); err != nil {
+		return "", err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?,updated_at=?,completed_at='' WHERE id=? AND status=?`,
+		domain.TaskActive, timeString(at), taskID, status)
+	if err != nil {
+		return "", err
+	}
+	if count, _ := result.RowsAffected(); count != 1 {
+		return "", fmt.Errorf("task status changed concurrently")
+	}
+	return status, nil
+}
+
 func (s *Store) enqueueUserMessage(
 	ctx context.Context,
 	message domain.Message,
@@ -545,6 +574,21 @@ func (s *Store) enqueueUserMessage(
 	if !exists {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", sql.ErrNoRows
 	}
+	if wake.StatusRoundID != "" {
+		// A racing recovery can prepare the same note. Exactly one writer
+		// consumes the receipt, with either the inbox row or the coverage
+		// decision. Any subsequent error rolls the receipt back.
+		if sourceKind != domain.PetWakeSourceKind || wake.Kind != domain.PetWakeTaskStatus || message.TaskID != domain.PetTaskID {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", fmt.Errorf("invalid status notification")
+		}
+		won, err := consumeRoundNote(ctx, tx, wake.StatusRoundID, wake.EventSeq)
+		if err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+		}
+		if !won {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", ErrPetWakeCovered
+		}
+	}
 	var activatedFrom domain.TaskStatus
 	if sourceKind == domain.PetWakeSourceKind && wake.ChecksCoverage() {
 		// Whether the items still need showing is decided in this
@@ -564,9 +608,11 @@ func (s *Store) enqueueUserMessage(
 			message.Content, wake.WorkFingerprint = wake.Render(kept)
 			wake.Items = kept
 		}
-		// The Task is activated here rather than before the enqueue, so a
-		// covered wake leaves it waiting.
-		if activatedFrom, err = activatePetWakeTaskTx(ctx, tx, message.TaskID, message.CreatedAt); err != nil {
+	}
+	// Admission and publication are one write. An older settlement can win
+	// before this transaction (reactivate here) or after it (newer Round).
+	if message.ActivateTask || wake.ChecksCoverage() {
+		if activatedFrom, err = activateMessageTaskTx(ctx, tx, message.TaskID, message.CreatedAt); err != nil {
 			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 		}
 	}
@@ -679,15 +725,19 @@ func (s *Store) enqueueUserMessage(
 	if err := tx.Commit(); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	s.reportActivation(ctx, message.TaskID, activatedFrom)
+	return round, inbox, createdRound, true, false, message.ID, nil
+}
+
+func (s *Store) reportActivation(ctx context.Context, taskID string, activatedFrom domain.TaskStatus) {
 	if activatedFrom != "" {
 		s.statusMu.RLock()
 		listener := s.statusListener
 		s.statusMu.RUnlock()
 		if listener != nil {
-			listener(ctx, TaskStatusChange{TaskID: message.TaskID, From: activatedFrom, To: domain.TaskActive, At: time.Now().UTC()})
+			listener(ctx, TaskStatusChange{TaskID: taskID, From: activatedFrom, To: domain.TaskActive, At: time.Now().UTC()})
 		}
 	}
-	return round, inbox, createdRound, true, false, message.ID, nil
 }
 
 type agentAssignmentQueryer interface {

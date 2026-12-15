@@ -133,6 +133,13 @@ func (s *Service) rotateAgentSession(
 }
 
 func (s *Service) ResumePending(ctx context.Context) error {
+	roundsToClose, err := s.store.RoundsReadyToClose(ctx)
+	if err != nil {
+		return err
+	}
+	for _, round := range roundsToClose {
+		s.settleRound(ctx, round.TaskID, round.ID)
+	}
 	s.resumeRoundStatuses(ctx)
 	agents, err := s.store.AllPendingAgents(ctx)
 	if err != nil {

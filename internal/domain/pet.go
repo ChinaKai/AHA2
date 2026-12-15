@@ -34,11 +34,14 @@ type PetWake struct {
 	// scheduled mode wakes on its interval whenever work exists).
 	KeepEmpty bool
 	// EventSeq is set on a wake that reports a change (a status note): the
-	// observation number taken when the change was received, after it was
-	// committed. Only observations numbered above it read the changed Task,
+	// sequence allocated by the transaction that recorded the change.
+	// Only observations numbered above it can confirm the changed Task,
 	// so only they can already have shown the change. Zero means the wake
 	// reports state, which any observation of the same version covers.
 	EventSeq int64
+	// StatusRoundID identifies a durable status notification. Its receipt
+	// is consumed with the inbox write, including a covered wake.
+	StatusRoundID string
 }
 
 // ChecksCoverage reports whether the enqueue checks the wake's items against

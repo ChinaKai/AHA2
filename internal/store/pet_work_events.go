@@ -42,9 +42,10 @@ func recordPetWorkEventTx(ctx context.Context, tx *sql.Tx, key string, seq int64
 // PetTaskEvent carries the origin of a watched transition across commit.
 // For round settlement Turn is the Main Turn that determined the outcome.
 type PetTaskEvent struct {
-	Task domain.Task
-	Turn domain.Turn
-	Seq  int64
+	Task          domain.Task
+	Turn          domain.Turn
+	Seq           int64
+	StatusRoundID string
 }
 
 func (change TaskStatusChange) mayNotifyPet() bool {

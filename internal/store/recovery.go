@@ -41,7 +41,7 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	rows, err := tx.QueryContext(ctx, `
 		UPDATE turns SET status=?,finished_at=?,exit_code=130,error='AHA service restarted during this turn'
 		WHERE status IN (?,?,?,?,?)
-		RETURNING task_id,agent_id,backend_session_id,sequence,usage_json`,
+		RETURNING task_id,agent_id,backend_session_id,sequence,usage_json,round_id`,
 		domain.TurnInterrupted, finishedAt,
 		domain.TurnQueued, domain.TurnPreparing, domain.TurnStarting, domain.TurnRunning, domain.TurnWaiting,
 	)
@@ -52,16 +52,20 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		taskID, agentID, sessionID string
 	}
 	var turns int
+	interruptedRounds := []string{}
 	usages := make(map[sessionKey][]sessionUsageChange)
 	for rows.Next() {
 		var key sessionKey
 		var sequence int
-		var raw string
-		if err := rows.Scan(&key.taskID, &key.agentID, &key.sessionID, &sequence, &raw); err != nil {
+		var raw, roundID string
+		if err := rows.Scan(&key.taskID, &key.agentID, &key.sessionID, &sequence, &raw, &roundID); err != nil {
 			rows.Close()
 			return RecoveryResult{}, err
 		}
 		turns++
+		if roundID != "" {
+			interruptedRounds = append(interruptedRounds, roundID)
+		}
 		if key.sessionID != "" {
 			usage := decodeJSON(raw, map[string]any{})
 			if len(usage) > 0 {
@@ -131,12 +135,18 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover agents: %w", err)
 	}
+	// An open Round with only pre-existing terminal Turns may have failed
+	// its first close write. Its result survives for ResumePending. Only
+	// interrupt empty Rounds or ones whose Turns we actually interrupted.
 	// Let collaboration recovery deliver outstanding fallback results, or
 	// settle the Round from already consumed batches without waking Main.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_rounds
 		SET status=?,finished_at=?
 		WHERE status IN ('running','waiting')
+		  AND (id IN (SELECT value FROM json_each(?)) OR NOT EXISTS (
+			SELECT 1 FROM turns WHERE round_id=task_rounds.id
+		  ))
 		  AND NOT EXISTS (
 			SELECT 1 FROM agent_inbox
 			WHERE agent_inbox.round_id=task_rounds.id AND agent_inbox.status='pending'
@@ -144,7 +154,7 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 			SELECT 1 FROM collaboration_batches
 			WHERE round_id=task_rounds.id AND status IN ('fallback','consumed')
 		  )`,
-		domain.RoundInterrupted, finishedAt,
+		domain.RoundInterrupted, finishedAt, encodeJSON(interruptedRounds),
 	); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover rounds: %w", err)
 	}

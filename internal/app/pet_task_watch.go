@@ -65,8 +65,11 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	}
 	s.petWorkStage("status-note")
 	note := s.petTaskStatusNote(ctx, *event)
+	note.wake.StatusRoundID = event.StatusRoundID
+	note.wake.EventSeq = event.Seq
 	assistant, err := s.petAssistant(ctx)
 	if err != nil || !assistant.PetEnabled {
+		s.finishUndeliveredNote(ctx, note, err)
 		return
 	}
 	// A completed or cancelled Task no longer needs a follow. Remove the watch
@@ -80,7 +83,17 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 			return
 		}
 	}
-	go s.deliverPetTaskStatusMessage(task.ID, note, removeWatch)
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
+	s.runWG.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.runWG.Done()
+		s.deliverPetTaskStatusMessage(task.ID, note, removeWatch)
+	}()
 }
 
 // petStatusWake is a status notification with the Task item it shows.
@@ -104,9 +117,7 @@ func (s *Service) petTaskStatusNote(ctx context.Context, event store.PetTaskEven
 	if !event.Matches(read.snapshot) || read.obs.seq <= event.Seq {
 		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
 	}
-	note := s.petTaskStatusWakeFrom(ctx, read, message)
-	note.wake.EventSeq = event.Seq
-	return note
+	return s.petTaskStatusWakeFrom(ctx, read, message)
 }
 
 // petTaskStatusWake reads the Task's item once and lists it in the message,
@@ -136,6 +147,20 @@ func (s *Service) petTaskStatusWakeFrom(ctx context.Context, read petTaskRead, m
 	return note
 }
 
+// A disabled pet, unfollow or ignore cancels the delivery. Storage errors
+// leave the receipt for the same sweep that retries failed Task updates.
+func (s *Service) finishUndeliveredNote(ctx context.Context, note petStatusWake, cause error) {
+	if note.wake.StatusRoundID == "" {
+		return
+	}
+	if cause == nil || errors.Is(cause, errPetDisabled) {
+		cause = s.store.DismissRoundNote(ctx, note.wake.StatusRoundID, note.wake.EventSeq)
+	}
+	if cause != nil {
+		s.scheduleRoundStatusRetry()
+	}
+}
+
 func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake, removeWatch bool) {
 	if s == nil || strings.TrimSpace(note.message) == "" {
 		return
@@ -153,11 +178,18 @@ func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake,
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.IsIgnored() {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
+		s.finishUndeliveredNote(ctx, note, err)
 		return
 	}
 	// A note whose item another wake already shows, or that is settled at
 	// this version, is not queued; it still counts as delivered.
-	if _, err := s.submitPetWakeLocked(ctx, note.message, false, note.wake); err != nil && !errors.Is(err, store.ErrPetWakeCovered) {
+	if queued, err := s.submitPetWakeLocked(ctx, note.message, false, note.wake); err != nil && !errors.Is(err, store.ErrPetWakeCovered) {
+		if !queued {
+			s.finishUndeliveredNote(ctx, note, err)
+		}
 		if !errors.Is(err, errPetDisabled) {
 			log.Printf("notify pet task about watched task status: %v", err)
 		}

@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -83,8 +86,24 @@ func (s *Store) InterruptRound(ctx context.Context, round domain.TaskRound, from
 	return nil
 }
 
+// RoundsReadyToClose is used on startup, before scheduling new work.
+// SettleRound repeats the sequence, pending-input and collaboration guards.
+func (s *Store) RoundsReadyToClose(ctx context.Context) ([]domain.TaskRound, error) {
+	return s.roundStatusRows(ctx, `SELECT `+roundColumns+` FROM task_rounds r
+		WHERE status IN ('running','waiting')
+		AND EXISTS(SELECT 1 FROM turns WHERE round_id=r.id)
+		AND NOT EXISTS(SELECT 1 FROM turns WHERE round_id=r.id AND status IN ('queued','preparing','starting','running','waiting'))
+		AND NOT EXISTS(SELECT 1 FROM agent_inbox WHERE task_id=r.task_id AND status='pending')
+		AND NOT EXISTS(SELECT 1 FROM collaboration_batches WHERE round_id=r.id AND status<>'consumed')
+		ORDER BY task_id,sequence`)
+}
+
 func (s *Store) PendingRoundStatuses(ctx context.Context) ([]domain.TaskRound, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+roundColumns+` FROM task_rounds WHERE pending_task_status<>'' ORDER BY task_id,sequence`)
+	return s.roundStatusRows(ctx, `SELECT `+roundColumns+` FROM task_rounds WHERE pending_task_status<>'' ORDER BY task_id,sequence`)
+}
+
+func (s *Store) roundStatusRows(ctx context.Context, query string) ([]domain.TaskRound, error) {
+	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -100,9 +119,9 @@ func (s *Store) PendingRoundStatuses(ctx context.Context) ([]domain.TaskRound, e
 	return rounds, rows.Err()
 }
 
-// FinishRoundStatus consumes the receipt, changes the Task and records the
-// watch marker and event in one transaction. Only the winner calls the
-// listener, after releasing the writer and the observation sequence lock.
+// FinishRoundStatus changes the Task, records the watched event and moves
+// the receipt to notification delivery in one transaction. The listener is
+// called outside both locks. Replaying delivery never rewrites the Task.
 func (s *Store) FinishRoundStatus(ctx context.Context, round domain.TaskRound, main domain.Turn, repairInterrupt bool, source TaskStatusSource) (bool, error) {
 	if !round.Status.Terminal() || main.ID != "" && (main.RoundID != round.ID || main.TaskID != round.TaskID || main.AgentID != "main") {
 		return false, fmt.Errorf("round status update does not match its Main Turn")
@@ -134,6 +153,32 @@ func (s *Store) finishRoundStatus(ctx context.Context, round domain.TaskRound, m
 		FROM task_rounds r JOIN tasks t ON t.id=r.task_id WHERE r.id=? AND t.id=? AND r.status=?`, round.ID, round.TaskID, round.Status).Scan(&pending, &from, &latest); err != nil {
 		return false, err
 	}
+	// InterruptRound accepts cancellation immediately. The Turn's own
+	// terminal callback (or recovery) supplies the final notification.
+	if round.Status == domain.RoundInterrupted && main.ID != "" && !main.Status.Terminal() {
+		return false, nil
+	}
+	to := domain.TaskWaitingUser
+	at := timeString(round.FinishedAt)
+	completed := ""
+	if round.Status == domain.RoundFailed {
+		to, completed = domain.TaskFailed, at
+	}
+	if value, ok := strings.CutPrefix(pending, roundNotifyPrefix); ok {
+		// Delivery may have stopped after commit but before the inbox write.
+		// Read the original Round's Main Turn, never the latest of another Round.
+		if !notify {
+			return false, nil
+		}
+		seq, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return false, err
+		}
+		if err := roundNoteTx(ctx, tx, round, main, to, seq, change); err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
+	}
 	if pending == "" {
 		// Keep the legacy idempotent interrupt path for an interrupted Round
 		// closed before this migration. Never repair a newer or failed Round.
@@ -153,40 +198,75 @@ func (s *Store) finishRoundStatus(ctx context.Context, round domain.TaskRound, m
 			return false, fmt.Errorf("could not clear pending round status")
 		}
 	}
-	to := domain.TaskWaitingUser
-	at := timeString(round.FinishedAt)
-	completed := ""
-	if round.Status == domain.RoundFailed {
-		to, completed = domain.TaskFailed, at
-	}
-	if !latest || from.Terminal() || from == to {
+	// Only the current, still active execution owns the Task. An Owner
+	// completion and reopen can supersede it without creating a new Round.
+	if !latest || from != domain.TaskActive {
 		// If a newer Round won the race with a failed commit, the original
 		// failure is still news, but cannot change or confirm the new Task.
 		if pending == "watched_failure" && notify && round.TaskID != domain.PetTaskID {
-			task, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id=?`, round.TaskID))
-			if err != nil {
+			if err := roundNoteTx(ctx, tx, round, main, to, 0, change); err != nil {
 				return false, err
 			}
-			task.Status = to
-			*change = TaskStatusChange{TaskID: task.ID, To: to, At: round.FinishedAt, PetEvent: &PetTaskEvent{Task: task, Turn: main}}
 		}
-		return pending != "", tx.Commit()
-	}
-	if err := domain.ValidateTaskTransition(from, to); err != nil {
-		return false, err
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?,updated_at=?,completed_at=? WHERE id=? AND status=?`, to, at, completed, round.TaskID, from)
-	if err != nil {
-		return false, err
-	}
-	if n, _ := result.RowsAffected(); n != 1 {
-		return false, fmt.Errorf("round task status was not updated")
-	}
-	*change = TaskStatusChange{TaskID: round.TaskID, From: from, To: to, At: round.FinishedAt, Source: source}
-	if notify && change.mayNotifyPet() {
-		if err := s.recordWatchedStatusTx(ctx, tx, change, &main); err != nil {
+	} else {
+		if err := domain.ValidateTaskTransition(from, to); err != nil {
 			return false, err
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?,updated_at=?,completed_at=? WHERE id=? AND status=?`, to, at, completed, round.TaskID, from)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := result.RowsAffected(); n != 1 {
+			return false, fmt.Errorf("round task status was not updated")
+		}
+		*change = TaskStatusChange{TaskID: round.TaskID, From: from, To: to, At: round.FinishedAt, Source: source}
+		if notify && change.mayNotifyPet() {
+			if err := s.recordWatchedStatusTx(ctx, tx, change, &main); err != nil {
+				return false, err
+			}
+		}
+	}
+	if event := change.PetEvent; event != nil {
+		event.StatusRoundID = round.ID
+		saved, err := tx.ExecContext(ctx, `UPDATE task_rounds SET pending_task_status=? WHERE id=?`, roundNotifyKey(event.Seq), round.ID)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := saved.RowsAffected(); n != 1 {
+			return false, fmt.Errorf("could not record pending round notification")
 		}
 	}
 	return pending != "", tx.Commit()
+}
+
+// v199 uses an empty string for completed work. A positive sequence
+// identifies the watched event. Zero means report the old failure only.
+const roundNotifyPrefix = "notify:"
+
+func roundNotifyKey(seq int64) string { return roundNotifyPrefix + strconv.FormatInt(seq, 10) }
+
+func roundNoteTx(ctx context.Context, tx *sql.Tx, round domain.TaskRound, main domain.Turn, to domain.TaskStatus, seq int64, change *TaskStatusChange) error {
+	task, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id=?`, round.TaskID))
+	if err != nil {
+		return err
+	}
+	task.Status, task.UpdatedAt = to, round.FinishedAt
+	*change = TaskStatusChange{TaskID: task.ID, To: to, At: round.FinishedAt, PetEvent: &PetTaskEvent{Task: task, Turn: main, Seq: seq, StatusRoundID: round.ID}}
+	return nil
+}
+
+func consumeRoundNote(ctx context.Context, db petWorkItemExecer, roundID string, seq int64) (bool, error) {
+	result, err := db.ExecContext(ctx, `UPDATE task_rounds SET pending_task_status='' WHERE id=? AND pending_task_status=?`, roundID, roundNotifyKey(seq))
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+// DismissRoundNote discards only this delivery when the pet or watch
+// was explicitly disabled. A failed read is not a dismissal.
+func (s *Store) DismissRoundNote(ctx context.Context, roundID string, seq int64) error {
+	_, err := consumeRoundNote(ctx, s.db, roundID, seq)
+	return err
 }

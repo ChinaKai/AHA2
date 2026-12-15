@@ -21,6 +21,15 @@ func (s *Service) finishRoundStatus(ctx context.Context, round domain.TaskRound,
 		main := latestTurnsByAgent(turns)["main"]
 		origin = &main
 	}
+	s.petWorkStage("round-before-write")
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	s.runWG.Add(1)
+	s.mu.Unlock()
+	defer s.runWG.Done()
 	applied, err := s.store.FinishRoundStatus(ctx, round, *origin, interrupt, source)
 	if applied && err == nil {
 		s.emit(ctx, round.TaskID, "round", round.ID, "round_"+string(round.Status), map[string]any{"round_id": round.ID, "round_sequence": round.Sequence})
@@ -31,7 +40,27 @@ func (s *Service) finishRoundStatus(ctx context.Context, round domain.TaskRound,
 	return err
 }
 
+// Only retry known failed closes online. Scanning all idle Rounds could
+// race an automatic Turn retry or a collaboration result still being routed.
+func (s *Service) retryRoundClose(taskID, roundID string) {
+	s.mu.Lock()
+	if s.roundCloses == nil {
+		s.roundCloses = make(map[string]string)
+	}
+	s.roundCloses[roundID] = taskID
+	s.mu.Unlock()
+	s.scheduleRoundStatusRetry()
+}
+
 func (s *Service) resumeRoundStatuses(ctx context.Context) {
+	s.mu.Lock()
+	closes := s.roundCloses
+	s.roundCloses = nil
+	s.mu.Unlock()
+	for id, taskID := range closes {
+		s.settleRound(ctx, taskID, id)
+	}
+
 	rounds, err := s.store.PendingRoundStatuses(ctx)
 	if err != nil {
 		log.Printf("load unfinished round status updates: %v", err)

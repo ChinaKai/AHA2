@@ -373,7 +373,8 @@ type Service struct {
 	runWG               sync.WaitGroup
 	closing             bool
 	settleMu            sync.Mutex
-	roundRetry          *time.Timer // guarded by mu
+	roundRetry          *time.Timer       // guarded by mu
+	roundCloses         map[string]string // failed first writes, round ID to Task ID, guarded by mu
 	scheduleMu          sync.Mutex
 	worktreeLifecycleMu sync.Mutex
 	mergeMu             sync.Mutex
@@ -393,7 +394,9 @@ type Service struct {
 	// inspection read its state, with "enqueue" before it queues its wake,
 	// and during notification at "status-origin" (after commit), "status-note"
 	// (before the read), "status-snapshot" (before item derivation) and
-	// "status-deliver" (before delivery). Production leaves it nil.
+	// "status-deliver" (before delivery). "input-admitted" and
+	// "round-before-write" bracket the writes competing for Task status.
+	// Production leaves it nil.
 	petWorkInspectionHook func(stage string)
 	petBrainMu            sync.Mutex
 	petBrainAt            map[string]time.Time
@@ -640,7 +643,6 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.StopPetTaskNotifications()
 	s.mu.Lock()
 	s.closing = true
 	if s.roundRetry != nil {
@@ -663,6 +665,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.runWG.Wait()
+		// A sweep already writing a watched outcome still needs the listener.
+		s.StopPetTaskNotifications()
 		close(done)
 	}()
 	select {
@@ -1149,32 +1153,20 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 			return submittedMessage{}, err
 		}
 	}
-	// A pet wake whose items the store checks is activated in the enqueue
-	// transaction instead: if every item is covered, nothing is queued and
-	// the Task stays as it was.
-	activateInEnqueue := sourceKind == domain.PetWakeSourceKind && wake.ChecksCoverage()
-	if (task.Status == domain.TaskWaitingUser || task.Status == domain.TaskFailed) && !activateInEnqueue {
-		now := s.now().UTC()
-		if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskActive, timeString(now), ""); err != nil {
-			return submittedMessage{}, err
-		}
-		task.Status = domain.TaskActive
-	}
-	// Re-read the status after the transition above so a concurrent
-	// CompleteTask/Cancel/Block cannot still take a new message. The claim
-	// transaction repeats this check atomically before creating the Turn.
-	if current, currentErr := s.store.Task(ctx, task.ID); currentErr == nil &&
-		(current.Status == domain.TaskCompleted || current.Status == domain.TaskCancelled || current.Status == domain.TaskBlocked) {
-		return submittedMessage{}, fmt.Errorf("task is %s", current.Status)
+	// The enqueue transaction checks status and activates the Task. An
+	// earlier Round can still finish after this preflight.
+	if task.ID != petTaskID {
+		s.petWorkStage("input-admitted")
 	}
 	now := s.now().UTC()
 	message := domain.Message{
-		ID:        domain.NewID("message"),
-		TaskID:    task.ID,
-		Role:      "user",
-		Sender:    sender,
-		Content:   content,
-		CreatedAt: now,
+		ActivateTask: true,
+		ID:           domain.NewID("message"),
+		TaskID:       task.ID,
+		Role:         "user",
+		Sender:       sender,
+		Content:      content,
+		CreatedAt:    now,
 	}
 	if sourceKind == domain.OwnerWebMessageSource {
 		message.Source = domain.OwnerWebMessageSource
@@ -3472,13 +3464,21 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 	s.settleMu.Lock()
 	defer s.settleMu.Unlock()
 	round, err := s.store.Round(ctx, roundID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.retryRoundClose(taskID, roundID)
+		return
+	}
 	if err != nil || round.TaskID != taskID {
 		return
 	}
 	var origin *domain.Turn
 	if !round.Status.Terminal() {
 		turns, err := s.store.TurnsForRound(ctx, roundID)
-		if err != nil || len(turns) == 0 {
+		if err != nil {
+			s.retryRoundClose(taskID, roundID)
+			return
+		}
+		if len(turns) == 0 {
 			return
 		}
 		for _, turn := range turns {
@@ -3500,6 +3500,7 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 		}
 		settled, err := s.store.SettleRound(ctx, round, previous, turns[len(turns)-1].Sequence)
 		if err != nil {
+			s.retryRoundClose(taskID, roundID)
 			log.Printf("settle round %s: %v", roundID, err)
 			return
 		}

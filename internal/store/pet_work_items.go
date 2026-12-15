@@ -722,35 +722,6 @@ func petWakeUncoveredTx(ctx context.Context, tx *sql.Tx, taskID string, wake dom
 	return kept, nil
 }
 
-// activatePetWakeTaskTx puts a waiting or failed pet Task back to active in
-// the enqueue transaction, so a wake dropped as covered leaves the Task as it
-// was. It returns the status it moved from, if any.
-func activatePetWakeTaskTx(ctx context.Context, tx *sql.Tx, taskID string, at time.Time) (domain.TaskStatus, error) {
-	var status domain.TaskStatus
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=?`, taskID).Scan(&status); err != nil {
-		return "", err
-	}
-	switch status {
-	case domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked, domain.TaskDraft:
-		return "", fmt.Errorf("task is %s", status)
-	case domain.TaskWaitingUser, domain.TaskFailed:
-	default:
-		return "", nil
-	}
-	if err := domain.ValidateTaskTransition(status, domain.TaskActive); err != nil {
-		return "", err
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?,updated_at=?,completed_at='' WHERE id=? AND status=?`,
-		domain.TaskActive, timeString(at), taskID, status)
-	if err != nil {
-		return "", err
-	}
-	if count, _ := result.RowsAffected(); count != 1 {
-		return "", fmt.Errorf("task status changed concurrently")
-	}
-	return status, nil
-}
-
 // ErrPetRecheckOutsideWake rejects a recheck asked for outside a Turn that
 // answers a tracked wake: only such a Turn can settle it cleanly.
 var ErrPetRecheckOutsideWake = errors.New("recheck outside an inspection wake")
