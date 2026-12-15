@@ -203,3 +203,68 @@ func TestFeishuWebhookHostPlainReply(t *testing.T) {
 	}
 	t.Fatal("no group delivery")
 }
+
+// The database commit precedes deletion of the detached vault entry.
+type failingHookCleanup struct {
+	SecretStore
+	hookVault
+}
+
+func (f failingHookCleanup) DeleteMany([]string) error {
+	return errors.New("synthetic private cleanup detail")
+}
+
+func TestFeishuWebhookCleanupFailureAfterCommit(t *testing.T) {
+	s, i, claims := mediaTestService(t)
+	ctx := context.Background()
+	const chat = "oc_cleanup"
+	syncTestFeishuGroups(t, s, claims, chat)
+	s.secrets = failingHookCleanup{s.secrets, s.secrets.(hookVault)}
+	s.hookTransport = mockFeishuHook(func(*http.Request) (*http.Response, error) {
+		t.Fatal("saving must never post")
+		return nil, nil
+	})
+	const address = "https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-"
+	save := func(mode, suffix, revision string) store.FeishuWebhook {
+		t.Helper()
+		in := FeishuWebhookInput{Action: "save", Mode: mode, Revision: revision}
+		if suffix != "" {
+			in.Address = address + suffix
+			in.SigningKey = "synthetic-key"
+		}
+		got, err := s.UpdateFeishuWebhook(ctx, i.OwnerID, i.ID, chat, in)
+		current, readErr := s.OwnerFeishuWebhook(ctx, i.OwnerID, i.ID, chat)
+		if readErr != nil || current.Revision == revision || current.Mode != mode {
+			t.Fatal("settings were not committed")
+		}
+		if err != nil {
+			t.Errorf("committed %s but returned save failure", mode)
+			return current
+		}
+		if current.Revision != got.Revision || got.Configured != (mode != "app") || got.Verified || got.AwaitingCode {
+			t.Fatal("stale save result")
+		}
+		check := func(state store.FeishuWebhook, wantWarning bool) {
+			t.Helper()
+			data, err := json.Marshal(state)
+			var status struct {
+				CleanupFailed bool `json:"cleanup_failed"`
+			}
+			if err != nil || json.Unmarshal(data, &status) != nil || status.CleanupFailed != wantWarning || strings.Contains(string(data), "synthetic") || strings.Contains(string(data), "feishu-webhook/") {
+				t.Fatal("missing or unsafe cleanup warning")
+			}
+		}
+		check(got, revision != "")
+		check(current, false)
+		return got
+	}
+	first := save("auto", "first", "")
+	replaced := save("webhook", "second", first.Revision)
+	if replaced.SecretRef == first.SecretRef || replaced.Fingerprint != hookDigest(address+"second") {
+		t.Fatal("old credential still active")
+	}
+	disabled := save("app", "", replaced.Revision)
+	if disabled.SecretRef != "" || disabled.Configured {
+		t.Fatal("old credential still bound after disabling")
+	}
+}

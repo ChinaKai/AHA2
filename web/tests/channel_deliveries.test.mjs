@@ -79,3 +79,17 @@ test("group webhook requires explicit confirmation and keeps secrets write-only"
   const failure = channels.renderChannelDeliveryIssues("id", [delivery("too-long", "dead_letter", {last_error_code: "feishu_webhook_too_large"})]);
   assert.match(failure, /超过 20 KB/);
 });
+
+test("webhook settings distinguish dead letters from delayed delivery and cleanup warnings", () => {
+  const pending = channels.groupWebhookFields({mode: "webhook", configured: true, verified: false, ready: true});
+  assert.match(pending, /未确认.*死信.*不会改用原机器人/);
+  const limited = channels.groupWebhookFields({mode: "app", limited: true, ready: true});
+  assert.match(limited, /私聊.*未配置.*死信/);
+  const saved = channels.groupWebhookFields({mode: "app", cleanup_failed: true});
+  assert.match(saved, /已保存.*旧凭据.*无需重新提交/);
+  assert.doesNotMatch(saved, /保存失败/);
+  for (const code of ["feishu_monthly_quota_exceeded", "feishu_webhook_unverified"]) {
+    const issue = channels.renderChannelDeliveryIssues("channel", [delivery(code, "dead_letter", {last_error_code: code})]);
+    assert.match(issue, /手动重放/);
+  }
+});

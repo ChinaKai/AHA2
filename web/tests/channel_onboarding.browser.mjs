@@ -58,6 +58,7 @@ window.fetch = async (input, init = {}) => {
         hook.configured = data.mode !== "app";
         hook.verified = false;
         hook.signed = Boolean(data.signing_key);
+        hook.cleanup_failed = data.mode === "app";
       }
       if (data.action === "test" && data.confirm_send) hook.awaiting_code = true;
       if (data.action === "confirm") {
@@ -217,6 +218,8 @@ try {
   await page.click('[data-group-webhook="oc_demo"]');
   const panel = page.locator(".channel-hook-dialog");
   const action = id => panel.locator('[data-hook-action="' + id + '"]').click();
+  await panel.locator("[data-hook-mode]").selectOption("webhook");
+  assert.match(await panel.innerText(), /未确认.*死信.*不会改用原机器人/);
   await panel.locator("[data-hook-mode]").selectOption("auto");
   await panel.locator("[data-hook-topics]").check();
   assert.match(await panel.innerText(), /不在原话题内/);
@@ -246,6 +249,9 @@ try {
   await panel.locator("[data-hook-mode]").selectOption("app");
   await action("save");
   await panel.getByText("未设置备用机器人").waitFor();
+  assert.match(await panel.innerText(), /已保存.*旧凭据.*无需重新提交/);
+  assert.doesNotMatch(await panel.innerText(), /保存失败/);
+  assert.deepEqual(await page.evaluate(() => window.hookEvents), ["save", "test", "confirm", "confirm", "save"]);
   await panel.locator("[data-hook-close]").first().click();
   await panel.waitFor({state: "detached"});
   assert.deepEqual(errors, []);

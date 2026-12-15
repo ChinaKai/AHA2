@@ -27,6 +27,7 @@ type deliverySendFailure struct {
 	status             int
 	retryable          bool
 	ambiguous          bool
+	useTransportWindow bool
 	replyTargetInvalid bool
 }
 
@@ -37,11 +38,22 @@ func (failure deliverySendFailure) Error() string { return failure.code }
 // HTTP status and the response code must be inspected.
 func providerDeliveryFailure(stage string, status, code int) deliverySendFailure {
 	failure := deliverySendFailure{providerCode: code, status: status}
+	// A timeout or server error cannot prove rejection, even if a
+	// gateway included a business code in the response body.
+	switch {
+	case status == http.StatusRequestTimeout:
+		failure.code, failure.retryable, failure.ambiguous = "feishu_send_ambiguous", true, true
+		return failure
+	case status >= http.StatusInternalServerError:
+		failure.code, failure.retryable, failure.ambiguous = "feishu_provider_unavailable", true, true
+		return failure
+	}
 	switch code {
 	case 99991403:
-		if status == http.StatusTooManyRequests || status == http.StatusOK {
+		switch status {
+		case http.StatusOK, http.StatusTooManyRequests, http.StatusBadRequest, http.StatusForbidden:
 			failure.code = "feishu_monthly_quota_exceeded"
-		} else {
+		default:
 			failure.code, failure.retryable, failure.ambiguous = "feishu_send_ambiguous", true, true
 		}
 	case 230011:
@@ -68,12 +80,8 @@ func providerDeliveryFailure(stage string, status, code int) deliverySendFailure
 		failure.code, failure.retryable = "feishu_rate_limited", true
 	default:
 		switch {
-		case status == http.StatusRequestTimeout:
-			failure.code, failure.retryable, failure.ambiguous = "feishu_send_ambiguous", true, true
 		case status == http.StatusTooManyRequests:
 			failure.code, failure.retryable = "feishu_rate_limited", true
-		case status >= http.StatusInternalServerError:
-			failure.code, failure.retryable, failure.ambiguous = "feishu_provider_unavailable", true, true
 		case code > 0:
 			// Unknown business codes stay retryable for the bounded attempt
 			// window; known permanent codes above opt out explicitly.
@@ -95,24 +103,24 @@ func invalidDeliveryResponse(stage string) deliverySendFailure {
 // attachment sends while still classifying the failure for retry decisions.
 func deliveryResponseError(item delivery, stage string, status, code int) error {
 	failure := providerDeliveryFailure(stage, status, code)
-	if code != 99991403 && stringValue(item.SemanticPayload, "kind") == "provider_media" && failure.providerCode > 0 && !failure.replyTargetInvalid {
+	if code != 99991403 && !failure.ambiguous && stringValue(item.SemanticPayload, "kind") == "provider_media" && failure.providerCode > 0 && !failure.replyTargetInvalid {
 		return mediaFailure{code: fmt.Sprintf("media_send_provider_%d", failure.providerCode)}
 	}
 	return failure
 }
 
-// deliveryRetryDecision returns the NACK certainty and whether the delivery
-// must terminate as a dead letter. Permanent provider errors stop immediately;
-// ambiguous transport errors keep retrying only inside the deduplication
-// window; every delivery stops after deliveryMaxAttempts attempts.
+// Certainty prevents cross-transport replay in the core. Only transport
+// disconnects and timeouts use the original 55-minute retry window. HTTP
+// errors and incomplete responses retain their original attempt budget.
 func deliveryRetryDecision(item delivery, failure deliverySendFailure, now time.Time) (string, bool) {
 	certainty := deliveryCertaintyFailure
-	permanent := item.Attempts >= deliveryMaxAttempts || (!failure.retryable && !failure.ambiguous)
 	if failure.ambiguous {
 		certainty = deliveryCertaintyUnknown
-		permanent = !item.FirstAttemptAt.IsZero() && now.Sub(item.FirstAttemptAt) >= deliveryAmbiguousWindow
 	}
-	return certainty, permanent
+	if failure.useTransportWindow {
+		return certainty, !item.FirstAttemptAt.IsZero() && now.Sub(item.FirstAttemptAt) >= deliveryAmbiguousWindow
+	}
+	return certainty, !failure.retryable || item.Attempts >= deliveryMaxAttempts
 }
 
 // classifyDeliveryError converts any send-path error into retry semantics.
@@ -138,10 +146,10 @@ func classifyDeliveryError(err error) deliverySendFailure {
 		// must use the bounded uncertain-outcome window rather than claiming a
 		// confirmed failure.
 		ambiguous := mediaErr.cause != nil && isAmbiguous(mediaErr.cause)
-		return deliverySendFailure{code: mediaErr.code, retryable: true, ambiguous: ambiguous}
+		return deliverySendFailure{code: mediaErr.code, retryable: true, ambiguous: ambiguous, useTransportWindow: ambiguous}
 	}
 	if isAmbiguous(err) {
-		return deliverySendFailure{code: "feishu_send_ambiguous", retryable: true, ambiguous: true}
+		return deliverySendFailure{code: "feishu_send_ambiguous", retryable: true, ambiguous: true, useTransportWindow: true}
 	}
 	return deliverySendFailure{code: "feishu_send_failed", retryable: true, ambiguous: true}
 }

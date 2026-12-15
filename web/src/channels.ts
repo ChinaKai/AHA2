@@ -602,6 +602,7 @@ function conversationBoundTask(item: ChannelConversationSummary): string {
 }
 
 interface GroupWebhook {
+  cleanup_failed?: boolean;
   mode: "app" | "auto" | "webhook";
   topics: boolean;
   configured: boolean;
@@ -625,7 +626,8 @@ const hookLabels: Record<string, string> = {
   provider_accepted: "飞书已接受备用消息",
   confirmed_failure: "备用消息未发送成功",
   unknown: "结果未知，请先核对群消息，避免重复发送",
-  feishu_webhook_unverified: "尚未确认目标群",
+  feishu_monthly_quota_exceeded: "月限拒绝，未能切换备用发送。额度恢复后核对消息，按需手动重放。",
+  feishu_webhook_unverified: "目标群未确认，消息已进死信。确认落点后按需手动重放。",
   feishu_webhook_too_large: "请求超过 20 KB，请缩短答复后另发",
   feishu_webhook_rate_limited: "发送太频繁，请稍后再试",
   feishu_webhook_receipt_invalid: "原回执与本群绑定不符",
@@ -640,11 +642,13 @@ const hookLabels: Record<string, string> = {
 };
 
 export function groupWebhookFields(h: GroupWebhook): string {
-  const verification = !h.configured ? "未设置备用机器人" : h.verified ? "已确认目标群" : "未确认目标群，暂停备用发送";
-  const quota = h.limited ? "本月额度已用尽，次月自动重试原机器人" : "未检测到月限";
+  const verification = !h.configured ? "未设置备用机器人" : h.verified ? "已确认目标群" : "目标群未确认";
+  const quota = h.limited ? "本月额度已用尽，自动模式次月起对新消息重试原机器人" : "未检测到月限";
   const disabled = !h.ready ? "disabled" : "";
   return `<section class="hook-state">
     <strong>${verification}</strong>
+    ${h.cleanup_failed ? `<small role="alert" class="hook-error">设置已保存，旧凭据已解绑，但本地清理失败。无需重新提交，请联系管理员处理残留。</small>` : ""}
+    ${h.limited ? `<small>私聊、未配置备用的群和其他无法切换的消息被月限拒绝后会进死信。额度恢复后，在「投递异常」核对并按需手动重放。</small>` : ""}
     <small>${h.shared ? "同一企业" : "当前渠道"} · ${quota}${h.ready ? "" : " · 渠道未就绪"}</small>
     ${h.last_result ? `<small>最近结果 · ${escapeHTML(hookLabels[h.last_result] || h.last_result)} · ${escapeHTML(formatChannelTime(h.last_at))}</small>` : ""}
     ${h.last_failure ? `<small class="hook-error">上次失败 · ${escapeHTML(hookLabels[h.last_failure] || h.last_failure)}</small>` : ""}
@@ -656,6 +660,7 @@ export function groupWebhookFields(h: GroupWebhook): string {
     <option value="webhook" ${h.mode === "webhook" ? "selected" : ""}>仅 Webhook · 合格群文本直接发送</option>
   </select></label>
   <section data-hook-options ${h.mode === "app" ? "hidden" : ""}>
+    <small data-hook-only-warning class="hook-error" ${h.mode === "webhook" ? "" : "hidden"}>仅 Webhook 模式下，未确认目标群时，群文本会直接进死信，不会改用原机器人。确认后需手动重放。</small>
     <label class="channel-check"><input type="checkbox" data-hook-topics ${h.topics ? "checked" : ""}>允许把话题答复发到群里</label>
     <small>备用回复是同群独立消息，不在原话题内。全群可见提问人、问题摘要和答复。关闭此项时，自动模式仍尝试原机器人，仅 Webhook 模式下话题答复会失败。</small>
     <label>飞书 Webhook 地址<input data-hook-url type="password" autocomplete="new-password" spellcheck="false" placeholder="${h.configured ? "已保存，留空保留" : "粘贴本群自定义机器人的地址"}"></label>
@@ -704,7 +709,7 @@ function openGroupWebhook(instanceID: string, chatID: string, name: string): voi
       const code = (error as {code?: string})?.code;
       status.textContent = code === "channel_revision_conflict" ? "配置已变化，请刷新状态后再操作。" :
         code === "feishu_webhook_code_invalid" ? "确认码错误或已过期，请核对群和最新测试消息。" :
-        payload?.action === "save" ? "保存失败，请检查飞书地址、密钥和群绑定。一个地址只能绑定本渠道的一个群。" :
+        code === "feishu_webhook_settings_failed" && payload?.action === "save" ? "保存失败，请检查飞书地址、密钥和群绑定。一个地址只能绑定本渠道的一个群。" :
         "操作结果未知，请刷新状态并核对群消息。";
     } finally {
       fields.disabled = reload.disabled = false;
@@ -712,6 +717,7 @@ function openGroupWebhook(instanceID: string, chatID: string, name: string): voi
   };
   fields.addEventListener("change", () => {
     fields.querySelector<HTMLElement>("[data-hook-options]")!.hidden = input("mode").value === "app";
+    fields.querySelector<HTMLElement>("[data-hook-only-warning]")!.hidden = input("mode").value !== "webhook";
   });
   fields.addEventListener("click", event => {
     const action = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-hook-action]")?.dataset.hookAction;
@@ -734,7 +740,7 @@ function openGroupWebhook(instanceID: string, chatID: string, name: string): voi
       status.textContent = "设置有改动，请先保存或刷新状态。";
       return;
     }
-    if (action === "test" && window.confirm(`将向已保存的地址实际发送一条确认码，预期群为“${name}”（${chatID}）。确认前将暂停备用发送。现在发送？`)) {
+    if (action === "test" && window.confirm(`将向已保存的地址实际发送一条确认码，预期群为“${name}”（${chatID}）。重新确认前，需要走备用的群文本会进死信，需手动重放。现在发送？`)) {
       void request({action, confirm_send: true});
     } else if (action === "confirm") {
       void request({action, code: input("code").value.trim()});

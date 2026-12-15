@@ -190,3 +190,89 @@ func (f *fakeSecretStore) PutFeishuWebhook(ref, value string) error {
 	return f.PutMany(map[string]string{ref: value})
 }
 func (f *fakeSecretStore) FeishuWebhook(ref string) (string, bool) { return f.Get(ref) }
+
+func TestFeishuWebhookMonthlyDeadLetters(t *testing.T) {
+	c := &hookCapture{codes: map[string]string{}, posts: map[string][]string{}}
+	h := newMultiSourceHarnessWithHook(t, c)
+	ctx, instance, chat := h.ctx, h.instance.ID, h.groupA.ExternalChatID
+	h.mustBind(h.work.ID, h.groupA.ID, "")
+	claims := channel.RuntimeClaims{InstanceID: instance, Scopes: map[string]bool{"channel.delivery.claim": true, "channel.delivery.ack": true}}
+	// Drain the fixture's initial private reply on its own path.
+	claim := func() []domain.ChannelDelivery {
+		t.Helper()
+		items, err := h.channels.ClaimDeliveries(ctx, claims, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var groups []domain.ChannelDelivery
+		for _, d := range items {
+			if d.ConversationID == h.privateChat.ConversationID {
+				if err := h.channels.AckDelivery(ctx, claims, d.ID, d.LeaseID, "om_dm", "", nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				groups = append(groups, d)
+			}
+		}
+		return groups
+	}
+	enqueue := func(id string) domain.ChannelDelivery {
+		t.Helper()
+		d, _, _, err := h.database.EnqueueTaskChannelOutreachTo(ctx, store.TaskChannelOutreachRequest{
+			TaskID: h.work.ID, TurnID: "turn", RequestID: id, Message: "合成文本", Purpose: "blocker", ConversationID: h.groupA.ID, At: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	reject := func(id, certainty string) {
+		t.Helper()
+		items := claim()
+		if len(items) != 1 || items[0].ID != id {
+			t.Fatalf("expected original API attempt for %s", id)
+		}
+		if err := h.channels.NackDelivery(ctx, claims, id, items[0].LeaseID, store.FeishuMonthLimit, certainty, 0, false, "req"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id, code, certainty string, attempts int) {
+		t.Helper()
+		got, err := h.database.ChannelDelivery(ctx, id)
+		if err != nil || got.State != "dead_letter" || got.Attempts != attempts || got.LastErrorCode != code || got.OutcomeCertainty != certainty {
+			t.Fatalf("unexpected state=%s attempts=%d code=%s certainty=%s err=%v", got.State, got.Attempts, got.LastErrorCode, got.OutcomeCertainty, err)
+		}
+		if len(claim()) != 0 || len(c.posts) != 0 || len(c.codes) != 0 {
+			t.Fatal("unexpected retry or webhook POST")
+		}
+	}
+	claim()
+	unconfigured := enqueue("no-hook")
+	reject(unconfigured.ID, "confirmed_failure")
+	check(unconfigured.ID, store.FeishuMonthLimit, "confirmed_failure", 1)
+
+	cfg, err := h.channels.UpdateFeishuWebhook(ctx, h.owner.ID, instance, chat, channel.FeishuWebhookInput{Action: "save", Mode: "webhook", Address: "https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-dead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unverified := enqueue("not-verified")
+	if len(claim()) != 0 {
+		t.Fatal("unverified webhook fell back to original API")
+	}
+	check(unverified.ID, "feishu_webhook_unverified", "confirmed_failure", 1)
+
+	cfg.Mode, cfg.Verified = "auto", true
+	if err = h.database.SaveFeishuWebhook(ctx, h.owner.ID, &cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.channels.UpdateFeishuWebhook(ctx, h.owner.ID, instance, chat, channel.FeishuWebhookInput{Action: "resume", Revision: cfg.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	uncertain := enqueue("previous-unknown")
+	reject(uncertain.ID, "unknown")
+	if got, err := h.channels.OwnerFeishuWebhook(ctx, h.owner.ID, instance, chat); err != nil || got.Limited {
+		t.Fatal("unknown NACK set quota")
+	}
+	reject(uncertain.ID, "confirmed_failure")
+	check(uncertain.ID, "feishu_webhook_prior_unknown", "unknown", 2)
+}

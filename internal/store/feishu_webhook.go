@@ -79,6 +79,8 @@ type FeishuWebhook struct {
 	Fingerprint  string `json:"-"`
 	Challenge    string `json:"-"`
 	ExpiresMS    int64  `json:"-"`
+
+	CleanupFailed bool `json:"cleanup_failed,omitempty"` // Save response only, never persisted.
 }
 
 func readHook(ctx context.Context, q rowQueryer, instance, chat string) (FeishuWebhook, error) {

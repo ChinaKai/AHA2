@@ -128,10 +128,13 @@ func (s *Service) UpdateFeishuWebhook(ctx context.Context, owner, instance, chat
 		}
 		return store.FeishuWebhook{}, err
 	}
-	if old != "" && old != h.SecretRef && s.secrets != nil {
-		if err = s.secrets.DeleteMany([]string{old}); err != nil {
-			return store.FeishuWebhook{}, ErrWebhookSettings
-		}
+	if old != "" && old != h.SecretRef {
+		// The swap has committed. A detached vault entry cannot roll back
+		// the new revision, and resubmitting would replace it a second time.
+		h.CleanupFailed = s.secrets == nil || s.secrets.DeleteMany([]string{old}) != nil
+		h.Configured = h.SecretRef != ""
+		h.AwaitingCode = false
+		return h, nil
 	}
 	return s.OwnerFeishuWebhook(ctx, owner, instance, chat)
 }
