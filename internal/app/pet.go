@@ -342,8 +342,10 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 		s.releasePetBrainRun(deviceID, now)
 		if errors.Is(err, store.ErrPetWakeCovered) {
 			// Everything due was already shown by another wake or settled
-			// since the read: no Turn, no hourly slot, a silent poll.
-			return s.recordPetSilentInspection(ctx, taskID, now, state.Inspection)
+			// since the read: no Turn, no hourly slot, a silent poll, even
+			// if the wake that covered it failed and left the pet Task
+			// failed in the meantime.
+			return s.recordPetCoveredInspection(ctx, taskID, now, state.Inspection)
 		}
 		return PetBrainResult{}, err
 	}
@@ -394,6 +396,18 @@ func (s *Service) petBrainBusy(ctx context.Context, taskID string) error {
 }
 
 func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, now time.Time, snapshot PetInspection) (PetBrainResult, error) {
+	return s.recordPetSilentPoll(ctx, taskID, now, snapshot, true)
+}
+
+// recordPetCoveredInspection records a poll whose due items another wake
+// already showed or settled when it tried to queue them. That is the same
+// silent outcome, whatever the pet Task's status: the covering wake may have
+// failed and left the Task failed since this poll checked it.
+func (s *Service) recordPetCoveredInspection(ctx context.Context, taskID string, now time.Time, snapshot PetInspection) (PetBrainResult, error) {
+	return s.recordPetSilentPoll(ctx, taskID, now, snapshot, false)
+}
+
+func (s *Service) recordPetSilentPoll(ctx context.Context, taskID string, now time.Time, snapshot PetInspection, requireReady bool) (PetBrainResult, error) {
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	assistant, err := s.petAssistant(ctx)
@@ -406,8 +420,10 @@ func (s *Service) recordPetSilentInspection(ctx context.Context, taskID string, 
 	if assistant.PetWakeMode == domain.PetWakeScheduled {
 		return PetBrainResult{}, errPetWakeModeChanged
 	}
-	if err := s.petBrainTaskReady(ctx, taskID); err != nil {
-		return PetBrainResult{}, err
+	if requireReady {
+		if err := s.petBrainTaskReady(ctx, taskID); err != nil {
+			return PetBrainResult{}, err
+		}
 	}
 	event, err := s.store.RecordPetSilentInspection(ctx, taskID, now, petBrainCooldown, store.PetSilentInspection{
 		Health: snapshot.Health, TasksTotal: snapshot.TasksTotal, ChannelsTotal: snapshot.ChannelsTotal,

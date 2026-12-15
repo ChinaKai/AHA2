@@ -126,6 +126,15 @@ func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, seq int
 	return petWorkDue{items: items, more: more, present: 1}, nil
 }
 
+// petTaskRead is one numbered read of a Task: its state, its latest Main
+// Turn and its item as the inspection would see it.
+type petTaskRead struct {
+	task  domain.Task
+	turn  domain.Turn
+	items []domain.PetWakeItem
+	obs   petObservation
+}
+
 // petTaskWakeItems is the Task's item as the inspection would see it now. A
 // status wake carries it, so the next inspection does not wake the pet a
 // second time for the change the notification already showed. The read is
@@ -133,13 +142,25 @@ func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, seq int
 // never overrides a newer observation, and a newer note is never overridden
 // by an inspection that read the Task before it.
 func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain.PetWakeItem, petObservation, error) {
+	read, err := s.petTaskWakeRead(ctx, taskID)
+	return read.items, read.obs, err
+}
+
+// petTaskWakeRead reads the Task, its latest Main Turn and its item in one
+// observation, so a status note's text and the version it lists come from
+// the same moment.
+func (s *Service) petTaskWakeRead(ctx context.Context, taskID string) (petTaskRead, error) {
 	var obs petObservation
+	var current domain.Task
+	var latest domain.Turn
 	items := []domain.PetWakeItem{}
 	err := s.petObserve(ctx, &obs, func() error {
 		task, err := s.store.Task(ctx, taskID)
 		if err != nil {
 			return err
 		}
+		current = task
+		latest, _ = s.store.LatestTurnForAgent(ctx, task.ID, "main")
 		ids, err := s.store.PetCreatedTaskIDs(ctx)
 		if err != nil {
 			return err
@@ -171,9 +192,9 @@ func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain
 		return nil
 	})
 	if err != nil {
-		return nil, petObservation{}, err
+		return petTaskRead{}, err
 	}
-	return items, obs, nil
+	return petTaskRead{task: current, turn: latest, items: items, obs: obs}, nil
 }
 
 // PetWorkRecheck is the pet's structured "look again at this later".
@@ -356,7 +377,7 @@ func (s *Service) petWorkItemViews(ctx context.Context, canViewTasks bool, creat
 		if item.Kind == petWorkKindTask && !canViewTasks && !created[item.Subject] {
 			view.Label = item.Subject
 		}
-		if item.HandledFingerprint == item.Fingerprint {
+		if item.Confirmed() {
 			view.State = "handled"
 		}
 		if !item.HandledAt.IsZero() {

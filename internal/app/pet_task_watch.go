@@ -90,11 +90,21 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	if err := s.store.MarkPetTaskWatchNotified(ctx, task.ID, string(change.To), turn.ID, s.now().UTC()); err != nil {
 		return
 	}
-	// The Task's item is read now, with the message, so the wake confirms
-	// the version this notification describes even if delivery waits.
+	// The change starts a new occurrence of the Task's item, even when it
+	// returns to a version the pet confirmed before, and whether or not the
+	// note below can list the item or is delivered at all: the pet has to
+	// be shown it again, by this note or by an inspection.
+	if seqErr == nil {
+		if err := s.store.StartPetWorkOccurrence(ctx, petWorkKindTask+":"+task.ID, changeSeq, s.now().UTC()); err != nil {
+			log.Printf("start watched task occurrence: %v", err)
+		}
+	}
+	// The text and the Task's item come from one read, so the wake can only
+	// be covered by, and only confirms, the version this notification
+	// describes, even if delivery waits.
 	s.petWorkStage("status-note")
-	note := s.petTaskStatusWake(ctx, task.ID, s.petTaskStatusMessage(ctx, task, change.To, turn))
-	if note.wake.Tracked {
+	note := s.petTaskStatusNote(ctx, task, turn, change.To)
+	if len(note.wake.Items) > 0 {
 		note.wake.EventSeq = changeSeq
 		if seqErr != nil {
 			// Without the change's number, only the note's own read and
@@ -126,16 +136,46 @@ type petStatusWake struct {
 	wake    domain.PetWake
 }
 
+// petTaskStatusNote writes the notification for a change to status `to`,
+// which the listener saw with the Task as task and its latest Main Turn as
+// turn. The text and the item it lists come from one read of the Task.
+//
+// When that read no longer shows the change (the Task was reopened, or ran
+// again, before the note could read it), the item already holds a later
+// state the text does not describe: a version shown or confirmed for that
+// later state says nothing about whether the pet saw this change, and this
+// note must not confirm it either. The note then reports the change as the
+// listener saw it, with its original Turn, and lists no item: it is always
+// queued and confirms nothing. The later state has its own note and the
+// inspection.
+func (s *Service) petTaskStatusNote(ctx context.Context, task domain.Task, turn domain.Turn, to domain.TaskStatus) petStatusWake {
+	read, err := s.petTaskWakeRead(ctx, task.ID)
+	if err != nil {
+		log.Printf("read watched task work item: %v", err)
+		return petStatusWake{message: s.petTaskStatusMessage(ctx, task, to, turn), wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+	}
+	if read.task.Status != to || read.turn.ID != turn.ID {
+		return petStatusWake{message: s.petTaskStatusMessage(ctx, task, to, turn),
+			wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
+	}
+	return s.petTaskStatusWakeFrom(ctx, read, s.petTaskStatusMessage(ctx, read.task, to, read.turn))
+}
+
 // petTaskStatusWake reads the Task's item once and lists it in the message,
 // so the text and the version the wake confirms come from the same read. A
 // later change is a newer version that the inspection still wakes for.
 func (s *Service) petTaskStatusWake(ctx context.Context, taskID, message string) petStatusWake {
-	note := petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
-	items, obs, err := s.petTaskWakeItems(ctx, taskID)
+	read, err := s.petTaskWakeRead(ctx, taskID)
 	if err != nil {
 		log.Printf("read watched task work item: %v", err)
-		return note
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
 	}
+	return s.petTaskStatusWakeFrom(ctx, read, message)
+}
+
+func (s *Service) petTaskStatusWakeFrom(ctx context.Context, read petTaskRead, message string) petStatusWake {
+	note := petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+	items, obs := read.items, read.obs
 	english := s.petUsesEnglish(ctx)
 	note.wake.Tracked, note.wake.Items = true, items
 	note.wake.ObservedAt, note.wake.ObservedSeq = obs.at, obs.seq
@@ -152,6 +192,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake,
 	if s == nil || strings.TrimSpace(note.message) == "" {
 		return
 	}
+	s.petWorkStage("status-deliver")
 	s.mu.Lock()
 	closing := s.closing
 	s.mu.Unlock()

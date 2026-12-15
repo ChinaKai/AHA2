@@ -203,7 +203,9 @@ func TestPetWorkOneChangeWakesThePetOnce(t *testing.T) {
 				}
 				close(release)
 				waitPetWorkIdle(t, f)
-			case "succeeded":
+			case "succeeded", "failed":
+				// Covered is a silent skip, even with the pet Task failed
+				// by the note's Turn.
 				if err != nil {
 					t.Fatalf("the inspection after the note = %v", err)
 				}

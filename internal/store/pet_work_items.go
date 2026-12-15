@@ -90,6 +90,7 @@ func (s *Store) migratePetWorkItems(ctx context.Context) error {
 			handled_seq INTEGER NOT NULL DEFAULT 0,
 			next_check_seq INTEGER NOT NULL DEFAULT 0,
 			failed_seq INTEGER NOT NULL DEFAULT 0,
+			changed_seq INTEGER NOT NULL DEFAULT 0,
 			updated_at TEXT NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS pet_work_wakes(
@@ -170,11 +171,36 @@ type PetWorkItem struct {
 	// NextCheckSeq the observation (or reclaim) that set the next check;
 	// FailedSeq the observation whose failed wake set Failures last.
 	SeenSeq, HandledSeq, NextCheckSeq, FailedSeq int64
+	// ChangedSeq is where the current occurrence of Fingerprint begins: the
+	// first observation number that may have seen it (zero when no earlier
+	// occurrence is known). One fingerprint can stand for two different
+	// changes: a Task that returns to a state the pet confirmed before
+	// (reopened, followed again, back from another version) is news again.
+	// Only a wake that read the item at or after ChangedSeq can confirm,
+	// defer or back off this occurrence; failures from before it belong to
+	// an earlier one.
+	ChangedSeq int64
+}
+
+// Confirmed reports whether a wake confirmed the current occurrence of the
+// item's version.
+func (item PetWorkItem) Confirmed() bool {
+	return item.HandledFingerprint != "" && item.HandledFingerprint == item.Fingerprint && item.HandledSeq >= item.ChangedSeq
+}
+
+// confirms reports whether fingerprint counts as confirmed: the current
+// version only for its current occurrence, an older version whenever a wake
+// confirmed it.
+func (item PetWorkItem) confirms(fingerprint string) bool {
+	if fingerprint == item.Fingerprint {
+		return item.Confirmed()
+	}
+	return fingerprint != "" && item.HandledFingerprint == fingerprint
 }
 
 const petWorkItemColumns = `item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,absent_since,
 	handled_fingerprint,handled_at,handled_turn_id,disposition,next_check_at,next_check_source,next_check_set_at,failures,retry_at,
-	changed_at,hold_fingerprint,seen_seq,handled_seq,next_check_seq,failed_seq`
+	changed_at,hold_fingerprint,seen_seq,handled_seq,next_check_seq,failed_seq,changed_seq`
 
 func scanPetWorkItem(scanner interface{ Scan(...any) error }) (PetWorkItem, error) {
 	var item PetWorkItem
@@ -182,7 +208,7 @@ func scanPetWorkItem(scanner interface{ Scan(...any) error }) (PetWorkItem, erro
 	err := scanner.Scan(&item.Key, &item.Kind, &item.Subject, &item.Label, &item.Reasons, &item.Fingerprint,
 		&first, &last, &absent, &item.HandledFingerprint, &handled, &item.HandledTurnID, &item.Disposition,
 		&next, &item.NextCheckSource, &nextSet, &item.Failures, &retry, &changed, &item.HoldFingerprint,
-		&item.SeenSeq, &item.HandledSeq, &item.NextCheckSeq, &item.FailedSeq)
+		&item.SeenSeq, &item.HandledSeq, &item.NextCheckSeq, &item.FailedSeq, &item.ChangedSeq)
 	item.FirstSeenAt, item.LastSeenAt, item.AbsentSince = parseTime(first), parseTime(last), parseTime(absent)
 	item.HandledAt, item.NextCheckAt, item.NextCheckSetAt, item.RetryAt = parseTime(handled), parseTime(next), parseTime(nextSet), parseTime(retry)
 	item.ChangedAt = parseTime(changed)
@@ -210,7 +236,7 @@ func (s *Store) NextPetWorkSeq(ctx context.Context) (int64, error) {
 	if !a.seeded {
 		var last int64
 		if err := s.db.QueryRowContext(ctx, `SELECT MAX(
-			(SELECT COALESCE(MAX(MAX(seen_seq,handled_seq,next_check_seq,failed_seq)),0) FROM pet_work_items),
+			(SELECT COALESCE(MAX(MAX(seen_seq,handled_seq,next_check_seq,failed_seq,changed_seq)),0) FROM pet_work_items),
 			(SELECT COALESCE(MAX(observed_seq),0) FROM pet_work_wakes),
 			(SELECT COALESCE(MAX(observed_seq),0) FROM pet_work_rechecks))`).Scan(&last); err != nil {
 			return 0, err
@@ -240,12 +266,25 @@ func (s *Store) petWorkSeqOrNext(ctx context.Context, seq int64) (int64, error) 
 // not know it). Otherwise the baseline is the confirmed version when a hold
 // begins, and empty when there is none; it is cleared when the hold ends.
 // It reports whether the observation was recorded.
+//
+// A new version starts a new occurrence right after the last observation
+// that recorded the old one (or the item's absence): a read numbered after
+// that may already have seen the new version, one numbered before it saw an
+// earlier occurrence. A first sighting has no earlier occurrence. An older
+// observation that saw another version than the stored one still tells
+// something: the stored version was not there at seq, so its current
+// occurrence began after it.
 func upsertPetWorkItemTx(ctx context.Context, tx *sql.Tx, item PetWorkObservation, observedAt time.Time, seq int64, keepHold bool) (bool, error) {
 	rows, err := petWorkItemsTx(ctx, tx, ` WHERE item_key=?`, item.Key)
 	if err != nil {
 		return false, err
 	}
 	if current, exists := rows[item.Key]; exists && current.SeenSeq > seq {
+		if current.Fingerprint != item.Fingerprint && current.ChangedSeq <= seq {
+			if err := startPetWorkOccurrenceTx(ctx, tx, item.Key, current.Fingerprint, seq, time.Time{}); err != nil {
+				return false, err
+			}
+		}
 		return false, nil
 	}
 	stamp := timeString(observedAt)
@@ -265,15 +304,50 @@ func upsertPetWorkItemTx(ctx context.Context, tx *sql.Tx, item PetWorkObservatio
 			retry_at=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint THEN '' ELSE pet_work_items.retry_at END,
 			changed_at=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint OR pet_work_items.changed_at='' THEN excluded.changed_at
 				ELSE pet_work_items.changed_at END,
+			changed_seq=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint THEN pet_work_items.seen_seq+1
+				ELSE pet_work_items.changed_seq END,
 			hold_fingerprint=CASE
 				WHEN ?8=-1 THEN pet_work_items.hold_fingerprint
 				WHEN ?8=0 THEN ''
 				WHEN pet_work_items.hold_fingerprint<>'' THEN pet_work_items.hold_fingerprint
+				WHEN pet_work_items.handled_fingerprint=pet_work_items.fingerprint
+					AND pet_work_items.handled_seq<pet_work_items.changed_seq THEN ''
 				ELSE pet_work_items.handled_fingerprint END,
 			fingerprint=excluded.fingerprint,last_seen_at=excluded.last_seen_at,absent_since='',updated_at=excluded.updated_at,
 			seen_seq=excluded.seen_seq`,
 		item.Key, item.Kind, item.Subject, item.Label, item.Reasons, item.Fingerprint, stamp, hold, seq)
 	return err == nil, err
+}
+
+// startPetWorkOccurrenceTx records that the stored version of key, still
+// fingerprint (any stored version when fingerprint is empty), began a new
+// occurrence after observation after: a wake that read it at or before
+// after saw an earlier occurrence, so its confirmation, recheck or failure
+// does not count for this one. Failures counted before belong to the
+// earlier occurrence and are cleared. at, when set, is when the new
+// occurrence was first seen.
+func startPetWorkOccurrenceTx(ctx context.Context, tx petWorkItemExecer, key, fingerprint string, after int64, at time.Time) error {
+	_, err := tx.ExecContext(ctx, `UPDATE pet_work_items SET changed_seq=?3,
+			changed_at=CASE WHEN ?4<>'' THEN ?4 ELSE changed_at END,
+			failures=CASE WHEN failed_seq<?3 THEN 0 ELSE failures END,
+			retry_at=CASE WHEN failed_seq<?3 THEN '' ELSE retry_at END
+		WHERE item_key=?1 AND (?2='' OR fingerprint=?2) AND changed_seq<?3`,
+		key, fingerprint, after+1, timeString(at))
+	return err
+}
+
+type petWorkItemExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// StartPetWorkOccurrence records a change of key's subject that observation
+// after was numbered for (a followed Task's status change): whatever is
+// stored for key, it is a new occurrence from then on, whether or not a
+// read lists it yet. Nothing confirmed, rechecked or failed before the
+// change covers it, so a version equal to one confirmed earlier is still
+// owed. A key with no stored row is left alone; its first read is news.
+func (s *Store) StartPetWorkOccurrence(ctx context.Context, key string, after int64, at time.Time) error {
+	return startPetWorkOccurrenceTx(ctx, s.db, key, "", after, at)
 }
 
 type petWorkItemQueryer interface {
@@ -419,20 +493,32 @@ type PetWorkDueInput struct {
 // an approval hold, the version the hold began at waits for the result
 // event. Any other version is an independent change and wakes the pet even
 // under a hold or the message cooldown; the wake marks the hold so the pet
-// does not repeat the nudge or the approval.
+// does not repeat the nudge or the approval. Confirmed means confirmed for
+// the current occurrence: a Task back at a version the pet confirmed before
+// it changed is unconfirmed again (see ChangedSeq).
 //
 // A confirmed version is due again only at its next check, and not while an
 // approval is pending or the Task was messaged within the hour.
+//
+// A backoff holds the version back until its retry time, except for the one
+// look a reclaim owes: a reclaim numbered after the failure that set the
+// backoff was not answered by that failure, so it is due at once, whichever
+// was settled first. A failure of that look backs off as usual.
 func PetWorkDueReason(stored PetWorkItem, in PetWorkDueInput, now time.Time) string {
-	if stored.Failures > 0 && stored.Fingerprint == in.Fingerprint && now.Before(stored.RetryAt) {
+	current := stored.Fingerprint == in.Fingerprint
+	reclaimOwed := current && stored.NextCheckSource == PetWorkNextCheckReclaim && stored.NextCheckSeq > stored.FailedSeq
+	backingOff := current && stored.Failures > 0 && now.Before(stored.RetryAt)
+	if backingOff && !reclaimOwed {
 		return ""
 	}
-	if stored.HandledFingerprint != in.Fingerprint {
+	if !stored.confirms(in.Fingerprint) {
 		if in.Hold && in.Fingerprint == stored.HoldFingerprint {
 			return ""
 		}
 		switch {
-		case stored.Failures > 0 && stored.Fingerprint == in.Fingerprint:
+		case backingOff:
+			return PetWorkReasonReclaim
+		case stored.Failures > 0 && current:
 			return PetWorkReasonRetry
 		case stored.HandledFingerprint == "":
 			return PetWorkReasonNew
@@ -455,7 +541,7 @@ func PetWorkDueReason(stored PetWorkItem, in PetWorkDueInput, now time.Time) str
 	if next.IsZero() || now.Before(next) {
 		return ""
 	}
-	if stored.Failures > 0 {
+	if stored.Failures > 0 && !reclaimOwed {
 		return PetWorkReasonRetry
 	}
 	if stored.NextCheckSource == PetWorkNextCheckReclaim {
@@ -501,6 +587,13 @@ func petWakeDueInput(item domain.PetWakeItem) PetWorkDueInput {
 // fell due, a retry after its backoff, and the one look after a reclaim.
 // Nothing is remembered by key or fingerprint alone: once the covering wake
 // settles, the stored state decides again.
+//
+// A status note's change also starts a new occurrence of the stored version
+// when the note shows that version: a confirmation, recheck or failure from
+// a read before the change is about an earlier occurrence, so until a wake
+// that read the item after the change settles cleanly, the change stays
+// owed, whether the note's own Turn fails, takes Owner input or is
+// cancelled, and across a restart.
 func petWakeUncoveredTx(ctx context.Context, tx *sql.Tx, taskID string, wake domain.PetWake, now time.Time) ([]domain.PetWakeItem, error) {
 	observedAt := wake.ObservedAt
 	if observedAt.IsZero() {
@@ -517,6 +610,11 @@ func petWakeUncoveredTx(ctx context.Context, tx *sql.Tx, taskID string, wake dom
 			Key: item.Key, Kind: item.Kind, Subject: item.Subject, Label: item.Label, Reasons: item.Detail, Fingerprint: item.Fingerprint,
 		}, observedAt, wake.ObservedSeq, true); err != nil {
 			return nil, err
+		}
+		if wake.EventSeq > 0 {
+			if err := startPetWorkOccurrenceTx(ctx, tx, item.Key, item.Fingerprint, wake.EventSeq, observedAt); err != nil {
+				return nil, err
+			}
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT w.items_json,w.observed_seq FROM pet_work_wakes w JOIN agent_inbox i ON i.id=w.inbox_id
@@ -726,7 +824,9 @@ func (s *Store) RegisterPetWorkRecheck(ctx context.Context, turnID, key string, 
 		return PetWorkItem{}, ErrPetRecheckNotShown
 	case !ok:
 		return PetWorkItem{}, sql.ErrNoRows
-	case item.Fingerprint != shown.Fingerprint:
+	case item.Fingerprint != shown.Fingerprint || item.ChangedSeq > from.seq:
+		// Changed since, or changed and back: the wake showed an earlier
+		// occurrence of this version.
 		return PetWorkItem{}, ErrPetRecheckStale
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -918,6 +1018,9 @@ func (s *Store) settlePetTurnRechecks(ctx context.Context, turnID string) error 
 			row, exists := current[item.key]
 			if !exists || row.HandledSeq > item.seq {
 				continue // a later observation's version is confirmed
+			}
+			if row.Fingerprint == item.fingerprint && row.ChangedSeq > item.seq {
+				continue // asked about an earlier occurrence of this version
 			}
 			next, source, nextSet, nextSeq := item.at, PetWorkNextCheckAgent, timeString(handledAt), item.seq
 			if row.NextCheckSource == PetWorkNextCheckReclaim && row.NextCheckSeq > item.seq {
@@ -1136,6 +1239,8 @@ func petTurnActionTargetsTx(ctx context.Context, tx *sql.Tx, started, finished t
 // settle in: a confirmation of a later observation is never replaced; a
 // recheck the pet asked for about this same observation (or a later one)
 // keeps its time; a reclaim made after this wake's read keeps its one look.
+// A wake that read an earlier occurrence of the current version records its
+// confirmation, which does not confirm the current occurrence (Confirmed).
 func acknowledgePetWorkItemsTx(ctx context.Context, tx *sql.Tx, wake PetWorkWakeResult, handledAt time.Time, targets map[string]bool) error {
 	for _, item := range wake.Items {
 		if item.Key == "" || item.Fingerprint == "" {
@@ -1203,7 +1308,9 @@ func acknowledgePetWorkItemsTx(ctx context.Context, tx *sql.Tx, wake PetWorkWake
 // It is also ordered by observation number, like confirmations: the failed
 // wake (observation seq) adds no backoff once a later observation was
 // confirmed or the Task was reclaimed after it (that look is owed now), or
-// once a later observation's failure was counted.
+// once a later observation's failure was counted. A wake that read an
+// earlier occurrence of the same version (before ChangedSeq) did not show
+// the current one, so its failure does not hold the current one back.
 func backOffPetWorkItemsTx(ctx context.Context, tx *sql.Tx, items []domain.PetWakeItem, seq int64, finished time.Time) error {
 	for _, item := range items {
 		rows, err := petWorkItemsTx(ctx, tx, ` WHERE item_key=?`, item.Key)
@@ -1211,7 +1318,7 @@ func backOffPetWorkItemsTx(ctx context.Context, tx *sql.Tx, items []domain.PetWa
 			return err
 		}
 		current, exists := rows[item.Key]
-		if !exists || current.Fingerprint != item.Fingerprint || current.HandledSeq > seq || current.FailedSeq > seq ||
+		if !exists || current.Fingerprint != item.Fingerprint || current.ChangedSeq > seq || current.HandledSeq > seq || current.FailedSeq > seq ||
 			current.NextCheckSource == PetWorkNextCheckReclaim && current.NextCheckSeq > seq {
 			continue
 		}

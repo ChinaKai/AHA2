@@ -390,8 +390,9 @@ type Service struct {
 	petObserveMu sync.Mutex
 	// petWorkInspectionHook is a test seam called with "read" after an
 	// inspection read its state, with "enqueue" before it queues its wake,
-	// and with "status-note" when the status listener has numbered a change
-	// and is about to read the Task. Production leaves it nil.
+	// with "status-note" when the status listener has numbered a change and
+	// is about to read the Task, and with "status-deliver" when a written
+	// status note is about to be delivered. Production leaves it nil.
 	petWorkInspectionHook func(stage string)
 	petBrainMu            sync.Mutex
 	petBrainAt            map[string]time.Time
