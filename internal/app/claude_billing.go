@@ -68,6 +68,11 @@ func (s *Service) dropBillingPausedWakes(ctx context.Context, items []domain.Age
 		}
 		s.petWorkStage("billing-return")
 		if err := s.store.CancelPendingPetWakes(ctx, agent.TaskID, agent.AgentID, s.now().UTC()); err != nil {
+			// Rollback leaves the inbox, not the source Round, responsible.
+			// A reset may already have checked for a notify marker and found none.
+			if agent.TaskID == petTaskID && agent.AgentID == "main" {
+				s.retryBillingReturn(item.RoundID)
+			}
 			return nil, err
 		}
 		// A reset may have committed after the pause check but before
@@ -115,4 +120,25 @@ func (s *Service) roundNotesReady(ctx context.Context, taskID, agentID string) (
 	}
 	paused, err := s.claudeBillingPausesWake(ctx, taskID, agentID, snapshot)
 	return !paused, err
+}
+
+// Retry through the ordinary scheduler, which re-reads both pending input
+// and the current billing state. A cancelled or claimed row stays gone.
+// After a restart ResumePending finds the same durable inbox directly.
+func (s *Service) retryBillingReturn(roundID string) {
+	s.mu.Lock()
+	s.billingRetryRound = roundID
+	s.mu.Unlock()
+	s.scheduleRoundStatusRetry()
+}
+
+func (s *Service) resumeBillingReturn(ctx context.Context, roundID string) {
+	if _, started, err := s.scheduleAgent(ctx, petTaskID, "main"); err != nil {
+		s.retryBillingReturn(roundID)
+		log.Printf("retry pending pet delivery for round %s: %v", roundID, err)
+	} else if !started {
+		// A successful return or an explicit cancellation may have removed
+		// the last pending input keeping the failed Round open.
+		s.settleRoundWithOwnership(ctx, petTaskID, roundID, true)
+	}
 }

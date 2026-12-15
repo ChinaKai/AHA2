@@ -246,3 +246,50 @@ func TestPetLegacyClaimDoesNotInventReceipt(t *testing.T) {
 		t.Fatal("legacy wake recreated a receipt")
 	}
 }
+
+// A delivery ACK only retires notifications that identify their source
+// Round. An older wake retains its ordinary interrupted-Turn replay.
+func TestPetLegacyLiveAckRecovery(t *testing.T) {
+	f := newPetTaskWakeFixture(t)
+	note := f.enqueueSeen("legacy", domain.PetWakeTaskStatus, 0, petOrderItem("task:a", "a1"))
+	turn := f.turn("interrupted", "", domain.TurnRunning, 1)
+	f.claimLive(turn, note)
+	f.ackLive(turn, true, note)
+	if recovered, err := f.db.RecoverInterrupted(t.Context(), f.clock); err != nil || recovered.RequeuedInboxItems != 1 || f.inboxStatus(note.ID) != "pending" {
+		t.Fatalf("legacy delivery changed: %+v err=%v", recovered, err)
+	}
+}
+
+// v200 left an event, not a failure bit. Preserve ordinary blocks and
+// ignore superseded failures even when neither Task has a Turn yet.
+func TestPetPreparationFailureMigration(t *testing.T) {
+	ctx := t.Context()
+	f, path := newPetWakeFixtureAt(t)
+	failed := f.task
+	ordinary := createStoreTestTask(t, f.db)
+	later := createStoreTestTask(t, f.db)
+	if _, err := f.db.db.ExecContext(ctx, `
+  ALTER TABLE tasks DROP COLUMN preparation_failed;
+  DELETE FROM schema_migrations WHERE version=201;
+  UPDATE tasks SET status='blocked';
+ `); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []struct{ id, kind string }{{failed.ID, "task_workspace_failed"}, {later.ID, "task_workspace_failed"}, {later.ID, "task_reopened"}} {
+		if _, err := f.db.AppendEvent(ctx, domain.Event{ID: domain.NewID("event"), AggregateType: "task", AggregateID: event.id, Type: event.kind, OccurredAt: f.clock}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		f.restart(path)
+		if f.count("SELECT COUNT(*) FROM tasks WHERE preparation_failed=1") != 1 || f.count("SELECT COUNT(*) FROM tasks WHERE id=? AND preparation_failed=1", failed.ID) != 1 {
+			t.Fatal("missing or excessive preparation backfill")
+		}
+	}
+	for _, id := range []string{ordinary.ID, later.ID, failed.ID} {
+		retry, err := f.db.BeginPreparationRetry(ctx, id, f.clock)
+		if err != nil || retry != (id == failed.ID) {
+			t.Fatalf("retry=%t err=%v", retry, err)
+		}
+	}
+}

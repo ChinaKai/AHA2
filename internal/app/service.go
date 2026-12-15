@@ -374,10 +374,12 @@ type Service struct {
 	closing             bool
 	settleMu            sync.Mutex
 	roundRecoveryDone   bool              // guarded by settleMu
+	billingRetryRound   string            // protected by mu, only after a failed return
 	roundRetry          *time.Timer       // guarded by mu
 	roundCloses         map[string]string // failed first writes, round ID to Task ID, guarded by mu
 	scheduleMu          sync.Mutex
 	worktreeLifecycleMu sync.Mutex
+	preparationRetries  map[string]failedPreparation // guarded by worktreeLifecycleMu
 	mergeMu             sync.Mutex
 	mergeDelay          time.Duration
 	mergeTimers         map[string]*time.Timer
@@ -879,46 +881,96 @@ func (s *Service) StartTask(ctx context.Context, taskID string) (domain.Task, er
 	return s.prepareAndActivateTask(ctx, workspace, task, "task_started")
 }
 
+// A failed binding write may leave a real worktree on disk. Retain
+// the returned binding for a same-process retry. After restart only a
+// committed binding may be reused.
+type failedPreparation struct {
+	created     time.Time
+	workspaceID string
+	binding     *PreparedWorkspace
+}
+
+func (s *Service) failedPreparationFor(task domain.Task) (failedPreparation, bool) {
+	retry, ok := s.preparationRetries[task.ID]
+	if !ok || retry.workspaceID != task.WorkspaceID || !retry.created.Equal(task.CreatedAt) {
+		return failedPreparation{}, false
+	}
+	return retry, true
+}
+
 func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.Workspace, task domain.Task, eventType string) (domain.Task, error) {
 	now := s.now().UTC()
 	// A blocked first start is retried only on explicit reopen. Reuse a
 	// binding already saved by an earlier attempt.
 	reopening := eventType == "task_reopened"
-	if reopening && task.TaskWorkspacePath == "" && task.Isolation == "worktree" && s.preparer == nil {
-		_ = s.store.UpdateTaskStatus(ctx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
-		return task, fmt.Errorf("无法恢复隔离工作区：Workspace 准备器不可用")
+	var retry failedPreparation
+	if reopening {
+		retry, _ = s.failedPreparationFor(task)
 	}
-	if s.preparer != nil && (!reopening || task.TaskWorkspacePath == "") {
-		s.loadWorkspaceSSHPassword(&workspace)
+	// Once this attempt has stopped, return ownership to an explicit
+	// reopen, even if the request was cancelled. If the failure write also
+	// fails, remember that this process no longer owns a live preparation.
+	fail := func(cause error, binding *PreparedWorkspace) (domain.Task, error) {
+		failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		// Reopen already owns this lock. A concurrent explicit reopen may
+		// see the failure only after the binding and fallback state agree.
+		if !reopening {
+			s.worktreeLifecycleMu.Lock()
+			defer s.worktreeLifecycleMu.Unlock()
+		}
+		err := s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(s.now().UTC()), "")
+		if err != nil || binding != nil {
+			if s.preparationRetries == nil {
+				s.preparationRetries = make(map[string]failedPreparation)
+			}
+			s.preparationRetries[task.ID] = failedPreparation{created: task.CreatedAt, workspaceID: task.WorkspaceID, binding: binding}
+		} else {
+			delete(s.preparationRetries, task.ID)
+		}
+		if err != nil {
+			return task, errors.Join(cause, fmt.Errorf("record failed preparation: %w", err))
+		}
+		task.Status = domain.TaskBlocked
+		s.emit(failureCtx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": cause.Error()})
+		return task, cause
+	}
+	if reopening && task.TaskWorkspacePath == "" && retry.binding == nil && s.preparer == nil {
+		return fail(fmt.Errorf("无法恢复工作区：Workspace 准备器不可用"), nil)
+	}
+	if (s.preparer != nil || retry.binding != nil) && (!reopening || task.TaskWorkspacePath == "") {
 		var prepared PreparedWorkspace
 		var prepareErr error
-		if pinned, ok := s.preparer.(pinnedWorkspacePreparer); ok && task.Isolation == "worktree" && task.BaseCommit != "" {
-			prepared, prepareErr = pinned.PrepareAtBase(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.WorktreeDir, task.BaseCommit)
+		if retry.binding != nil {
+			prepared = *retry.binding
 		} else {
-			prepared, prepareErr = s.preparer.Prepare(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.Isolation, task.WorktreeDir)
+			s.loadWorkspaceSSHPassword(&workspace)
+			if pinned, ok := s.preparer.(pinnedWorkspacePreparer); ok && task.Isolation == "worktree" && task.BaseCommit != "" {
+				prepared, prepareErr = pinned.PrepareAtBase(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.WorktreeDir, task.BaseCommit)
+			} else {
+				prepared, prepareErr = s.preparer.Prepare(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.Isolation, task.WorktreeDir)
+			}
 		}
 		if prepareErr != nil {
-			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			prepareErr = redactWorkspaceSSHError(workspace, prepareErr)
-			_ = s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
-			task.Status = domain.TaskBlocked
-			s.emit(failureCtx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": prepareErr.Error()})
-			return task, fmt.Errorf("prepare task workspace: %w", prepareErr)
+			return fail(fmt.Errorf("prepare task workspace: %w", redactWorkspaceSSHError(workspace, prepareErr)), nil)
 		}
-		task.TaskWorkspacePath = prepared.Path
-		task.BaseCommit = prepared.BaseCommit
-		task.TaskBranch = prepared.Branch
-		if prepared.TargetBranch != "" {
-			task.TargetBranch = prepared.TargetBranch
+		if strings.TrimSpace(prepared.Path) == "" {
+			return fail(errors.New("prepare task workspace: missing workspace path"), nil)
 		}
-		if err := s.store.UpdateTaskWorkspace(ctx, task.ID, task.TaskWorkspacePath, task.BaseCommit, task.TaskBranch, task.TargetBranch, timeString(now)); err != nil {
-			return task, err
+		if prepared.TargetBranch == "" {
+			prepared.TargetBranch = task.TargetBranch
 		}
+		if err := s.store.UpdateTaskWorkspace(ctx, task.ID, prepared.Path, prepared.BaseCommit, prepared.Branch, prepared.TargetBranch, timeString(now)); err != nil {
+			return fail(err, &prepared)
+		}
+		task.TaskWorkspacePath, task.BaseCommit, task.TaskBranch, task.TargetBranch = prepared.Path, prepared.BaseCommit, prepared.Branch, prepared.TargetBranch
+	}
+	if reopening {
+		delete(s.preparationRetries, task.ID)
 	}
 	s.petWorkStage("workspace-bound")
 	if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskActive, timeString(now), ""); err != nil {
-		return domain.Task{}, err
+		return fail(err, nil)
 	}
 	if reopening {
 		s.recordTaskLifecycleGoalEvent(ctx, task, "reopen", "Task 重新打开（系统记录）")
@@ -1466,6 +1518,16 @@ func (s *Service) reopenTask(ctx context.Context, taskID string, source store.Ta
 		return store.ErrActiveTurn
 	} else if !errors.Is(activeErr, sql.ErrNoRows) {
 		return activeErr
+	}
+	if task.Status == domain.TaskPreparing {
+		// Never take over another request's live preparation. Only a failed
+		// attempt whose fallback write also failed can leave this handle.
+		if _, abandoned := s.failedPreparationFor(task); abandoned {
+			if err := s.store.UpdateTaskStatus(ctx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(s.now().UTC()), ""); err != nil {
+				return err
+			}
+			task.Status = domain.TaskBlocked
+		}
 	}
 	switch task.Status {
 	case domain.TaskCompleted, domain.TaskFailed, domain.TaskBlocked, domain.TaskCancelled:

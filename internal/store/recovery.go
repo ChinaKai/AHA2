@@ -21,6 +21,15 @@ type RecoveryResult struct {
 // back with the process, so the row only needs to become retryable again.
 const PetApprovalRestartInterrupted = "服务重启导致执行中断，请重试"
 
+// A positive backend ACK proves delivery of this Round notification.
+// Older rows without the source receipt and ordinary input retain their
+// own replay rules. Keep the Turn id and delivery timestamp as evidence.
+const confirmedLiveRoundNoteSQL = `task_id='task_pet' AND target_agent_id='main'
+	AND source_kind='pet_wake' AND status='delivered_in_turn' AND steered_at<>''
+	AND json_extract(payload_json,'$.wake_kind') IS 'task_status'
+	AND json_type(payload_json,'$.status_round_id') IS 'text'
+	AND json_type(payload_json,'$.status_receipt') IS 'text'`
+
 // Explicit rollback, Turn cleanup and startup recovery must all respect
 // cancellation recorded while a live status delivery was unconfirmed.
 const cancelledLiveNoteSQL = `source_kind='pet_wake' AND status='claimed_in_turn'
@@ -81,6 +90,42 @@ func (s *Store) migrateInterruptedPreparation(ctx context.Context) error {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(200,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// A reported preparation failure requires another explicit preparation,
+// but unlike an interrupted start does not grant Web input admission.
+// Earlier builds emitted task_workspace_failed on preparer errors. Do
+// not infer failure from an empty inbox, a missing path or blocked alone.
+func (s *Store) migrateFailedPreparation(ctx context.Context) error {
+	var applied bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=201)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cols, err := tableColumnsTx(ctx, tx, "tasks")
+	if err != nil {
+		return err
+	}
+	if !cols["preparation_failed"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN preparation_failed INTEGER NOT NULL DEFAULT 0 CHECK(preparation_failed IN (0,1))`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET preparation_failed=1
+		WHERE status='blocked' AND preparation_interrupted=0 AND task_workspace_path=''
+		  AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=tasks.id)
+		  AND (SELECT type FROM events WHERE aggregate_type='task' AND aggregate_id=tasks.id
+		       AND type IN ('task_workspace_failed','task_created','task_started','task_reopened')
+		       ORDER BY sequence DESC LIMIT 1)='task_workspace_failed';
+		INSERT INTO schema_migrations(version,applied_at) VALUES(201,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -150,6 +195,14 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	)
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover inbox: %w", err)
+	}
+	// Finish confirmed notifications before replaying interrupted input.
+	// The unconfirmed path below still obeys cancel_on_rollback.
+	if _, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='processed',processed_at=?
+		WHERE `+confirmedLiveRoundNoteSQL+` AND delivered_turn_id<>''
+		  AND EXISTS (SELECT 1 FROM turns WHERE id=agent_inbox.delivered_turn_id
+		      AND status IN ('succeeded','failed','interrupted','blocked'))`, finishedAt); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover confirmed pet notifications: %w", err)
 	}
 	liveRequeued, err := countLiveRequeues(tx.QueryContext(ctx, `
 		UPDATE agent_inbox `+requeueLiveInboxFields+`
@@ -229,7 +282,7 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	// on every boot can repeat worktree creation or other external effects.
 	prepared, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET status=CASE WHEN trim(task_workspace_path)='' THEN 'blocked' ELSE 'active' END,
-			preparation_interrupted=(trim(task_workspace_path)=''),updated_at=?
+			preparation_interrupted=(trim(task_workspace_path)=''),preparation_failed=0,updated_at=?
 		WHERE status='preparing'
 		  AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=tasks.id)`, finishedAt)
 	if err != nil {

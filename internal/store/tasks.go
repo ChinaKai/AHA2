@@ -539,12 +539,10 @@ func (s *Store) UpdateTaskStatusWithSource(ctx context.Context, id string, from,
 // startup can resume this Task without re-running workspace creation.
 func (s *Store) BeginPreparationRetry(ctx context.Context, id string, at time.Time) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE tasks SET status='preparing',updated_at=?
+		UPDATE tasks SET status='preparing',preparation_failed=0,updated_at=?
 		WHERE id=? AND status='blocked'
 		  AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=tasks.id)
-		  AND (preparation_interrupted=1 OR EXISTS (
-			SELECT 1 FROM agent_inbox WHERE task_id=tasks.id AND status='pending'
-		  ))`, timeString(at), id)
+		  AND (preparation_interrupted=1 OR preparation_failed=1)`, timeString(at), id)
 	if err != nil {
 		return false, err
 	}
@@ -568,8 +566,10 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	}
 	query := `UPDATE tasks SET status=?,updated_at=?,completed_at=?`
 	args := []any{to, updatedAt, completedAt}
-	if to != domain.TaskBlocked {
-		query += ",preparation_interrupted=0"
+	if from == domain.TaskPreparing && to == domain.TaskBlocked {
+		query += ",preparation_failed=1"
+	} else if to != domain.TaskBlocked {
+		query += ",preparation_interrupted=0,preparation_failed=0"
 	}
 	if from == domain.TaskCompleted && to != domain.TaskCompleted || to == domain.TaskCompleted && decision == nil {
 		query += `,review_decision_json='{}'`

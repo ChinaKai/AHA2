@@ -4509,6 +4509,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateInterruptedPreparation(ctx); err != nil {
 		return fmt.Errorf("apply schema v200 interrupted first preparation: %w", err)
 	}
+	if err := s.migrateFailedPreparation(ctx); err != nil {
+		return fmt.Errorf("apply schema v201 failed first preparation: %w", err)
+	}
 	return nil
 }
 

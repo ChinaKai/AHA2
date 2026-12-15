@@ -119,7 +119,12 @@ func (s *Service) retryRoundClose(taskID, roundID string) {
 func (s *Service) resumeRoundStatuses(ctx context.Context) {
 	s.mu.Lock()
 	closes := maps.Clone(s.roundCloses)
+	billingRound := s.billingRetryRound
+	s.billingRetryRound = ""
 	s.mu.Unlock()
+	if billingRound != "" {
+		s.resumeBillingReturn(ctx, billingRound)
+	}
 	for id, taskID := range closes {
 		s.settleRound(ctx, taskID, id)
 	}
