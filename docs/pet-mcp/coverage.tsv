@@ -94,6 +94,7 @@ GET /api/v1/channel-deliveries/{id}/attempts	httpapi	internal/httpapi/server.go	
 GET /api/v1/channel-instances	httpapi	internal/httpapi/server.go	channelInstances	owner_session	v2:4277661e7ff3	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}	httpapi	internal/httpapi/server.go	channelInstance	owner_session	v2:a81aef5aa84a	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/conversations	httpapi	internal/httpapi/server.go	channelConversationSummaries	owner_session	v2:5dbba1df092d	pending	pending	pending	pending	pending
+GET /api/v1/channel-instances/{id}/conversations/groups/{chatID}/webhook	httpapi	internal/httpapi/server.go	channelGroupWebhook	owner_session	v2:2f4e971ac3f2	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/deliveries	httpapi	internal/httpapi/server.go	channelDeliveries	owner_session	v2:d97aba430565	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/handoffs	httpapi	internal/httpapi/server.go	channelHandoffs	owner_session	v2:4043b706b133	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/knowledge-bindings	httpapi	internal/httpapi/server.go	channelKnowledgeBindings	owner_session	v2:89d25c276e52	pending	pending	pending	pending	pending
@@ -325,6 +326,7 @@ POST /api/v1/channel-deliveries/{id}/replay	httpapi	internal/httpapi/server.go	r
 POST /api/v1/channel-deliveries/{id}/skip	httpapi	internal/httpapi/server.go	skipChannelDelivery	owner_session	v2:adc9a8270d08	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances	httpapi	internal/httpapi/server.go	createChannelInstance	owner_session	v2:31c1763b92fc	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/archive	httpapi	internal/httpapi/server.go	archiveChannelInstance	owner_session	v2:9c5e6143a1e0	pending	pending	pending	pending	pending
+POST /api/v1/channel-instances/{id}/conversations/groups/{chatID}/webhook	httpapi	internal/httpapi/server.go	channelGroupWebhook	owner_session	v2:2f4e971ac3f2	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/conversations/refresh	httpapi	internal/httpapi/server.go	channelConversationsRefresh	owner_session	v2:2ad739fafdd3	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/onboarding-sessions	httpapi	internal/httpapi/server.go	startChannelOnboarding	owner_session	v2:a34da4192511	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/purge	httpapi	internal/httpapi/server.go	purgeChannelInstance	owner_session	v2:56ec2188ecfb	pending	pending	pending	pending	pending

@@ -1825,6 +1825,8 @@ export interface ChannelDelivery {
 }
 
 export interface ChannelDeliveryAttempt {
+  transport?: string;
+  app_error?: string;
   id: string;
   delivery_id: string;
   attempt_no: number;

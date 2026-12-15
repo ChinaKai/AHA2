@@ -137,7 +137,7 @@ func TestDeliveryRetryDecision(t *testing.T) {
 	if certainty, dead := deliveryRetryDecision(delivery{Attempts: deliveryMaxAttempts}, retryable, now); certainty != deliveryCertaintyFailure || !dead {
 		t.Fatalf("attempt limit certainty=%s dead=%v", certainty, dead)
 	}
-	ambiguous := deliverySendFailure{code: "feishu_send_ambiguous", retryable: true, ambiguous: true}
+	ambiguous := classifyDeliveryError(errors.New("connection reset by peer"))
 	if certainty, dead := deliveryRetryDecision(delivery{Attempts: 1, FirstAttemptAt: now.Add(-time.Minute)}, ambiguous, now); certainty != deliveryCertaintyUnknown || dead {
 		t.Fatalf("ambiguous retry certainty=%s dead=%v", certainty, dead)
 	}
@@ -337,6 +337,99 @@ func TestAnchoredOutreachRepliesInTopicOrFails(t *testing.T) {
 			default:
 				if replies != 1 || err != nil || sent.messageID != "om_sent" {
 					t.Fatalf("valid target: replies=%d message=%q err=%v", replies, sent.messageID, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFeishuWebhookMonthlySignal(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		status                int
+		body, code, certainty string
+		permanent             bool
+	}{
+		{"monthly_reply", 429, `{"code":99991403}`, "feishu_monthly_quota_exceeded", "confirmed_failure", true},
+		{"monthly_create", 200, `{"code":99991403}`, "feishu_monthly_quota_exceeded", "confirmed_failure", true},
+		// Synthetic 400 and 403 are compatibility cases. Feishu documents 429.
+		{"monthly_bad_request", 400, `{"code":99991403}`, "feishu_monthly_quota_exceeded", "confirmed_failure", true},
+		{"monthly_forbidden", 403, `{"code":99991403}`, "feishu_monthly_quota_exceeded", "confirmed_failure", true},
+		{"monthly_timeout", 408, `{"code":99991403}`, "feishu_send_ambiguous", "unknown", false},
+		{"monthly_gateway", 502, `{"code":99991403}`, "feishu_provider_unavailable", "unknown", false},
+		{"permission", 403, `{"code":230008}`, "feishu_permission_denied", "confirmed_failure", true},
+		{"other_rejection", 400, `{"code":230002}`, "feishu_target_unavailable", "confirmed_failure", true},
+		{"burst", 429, `{"code":99991400}`, "feishu_rate_limited", "confirmed_failure", false},
+		{"invalid_json", 200, `{"code":99991403`, "feishu_send_failed", "unknown", false},
+		{"blank_id", 200, `{"code":0,"data":{"message_id":""}}`, "feishu_reply_invalid_response", "unknown", false},
+		{"gateway_invalid_success", 503, `{"code":0,"data":{"message_id":"om_bad"}}`, "feishu_provider_unavailable", "unknown", false},
+		{"incomplete", 200, `{"code":0}`, "feishu_reply_invalid_response", "unknown", false},
+		{"outage", 503, `{"code":1}`, "feishu_provider_unavailable", "unknown", false},
+		{"timeout", 408, `{"code":1}`, "feishu_send_ambiguous", "unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := lark.NewClient("monthly-"+tc.name, "test", lark.WithHttpClient(mockHTTPClient{do: func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, "/auth/") {
+					return mediaTestResponse(200, `{"code":0,"tenant_access_token":"fake","expire":3600}`), nil
+				}
+				calls++
+				return deliveryResponse(tc.status, "req", tc.body), nil
+			}}))
+			item := delivery{Attempts: 1, IdempotencyKey: "key", Target: map[string]string{"chat_id": "oc_example", "reply_message_id": "om_one", "thread_id": "omt_1"}, SemanticPayload: map[string]any{"kind": "agent_reply", "text": "reply"}}
+			if tc.name == "monthly_create" {
+				item.Target = map[string]string{"chat_id": "oc_example"}
+			}
+			var nack struct {
+				Code      string `json:"error_code"`
+				Certainty string `json:"outcome_certainty"`
+				Permanent bool   `json:"permanent"`
+			}
+			reports := 0
+			runtime := runtimeClient{baseURL: "https://runtime.invalid", http: &http.Client{Transport: runtimeRoundTripper(func(req *http.Request) (*http.Response, error) {
+				reports++
+				if !strings.HasSuffix(req.URL.Path, "/nack") || json.NewDecoder(req.Body).Decode(&nack) != nil {
+					t.Fatal("missing NACK")
+				}
+				return deliveryResponse(200, "", `{"ok":true}`), nil
+			})}}
+			runtime.deliver(context.Background(), client, item)
+			if calls != 1 || reports != 1 || nack.Code != tc.code || nack.Certainty != tc.certainty || nack.Permanent != tc.permanent {
+				t.Fatalf("calls=%d reports=%d nack=%+v", calls, reports, nack)
+			}
+		})
+	}
+}
+
+func TestFeishuWebhookRetryCompatibility(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	for _, tc := range []struct {
+		name          string
+		failure       deliverySendFailure
+		wantCertainty string
+		window        bool
+	}{
+		{"5xx", providerDeliveryFailure("reply", 503, 0), "unknown", false},
+		{"408", providerDeliveryFailure("create", 408, 99991403), "unknown", false},
+		{"generic", classifyDeliveryError(errors.New("unexpected EOF")), "unknown", false},
+		{"invalid", invalidDeliveryResponse("create"), "unknown", false},
+		{"burst", providerDeliveryFailure("reply", 429, 99991400), "confirmed_failure", false},
+		{"disconnect", classifyDeliveryError(errors.New("connection reset by peer")), "unknown", true},
+		{"transport_timeout", classifyDeliveryError(context.DeadlineExceeded), "unknown", true},
+		{"media_disconnect", classifyDeliveryError(mediaStageError("send", errors.New("connection lost"))), "unknown", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, point := range []struct {
+				attempt int
+				age     time.Duration
+			}{{11, time.Minute}, {12, time.Minute}, {13, 55*time.Minute - time.Second}, {2, 55 * time.Minute}, {12, time.Hour}} {
+				got, stop := deliveryRetryDecision(delivery{Attempts: point.attempt, FirstAttemptAt: now.Add(-point.age)}, tc.failure, now)
+				wantStop := point.attempt >= 12
+				if tc.window {
+					wantStop = point.age >= 55*time.Minute
+				}
+				if got != tc.wantCertainty || stop != wantStop {
+					t.Errorf("attempt=%d age=%s certainty=%s stop=%v", point.attempt, point.age, got, stop)
 				}
 			}
 		})

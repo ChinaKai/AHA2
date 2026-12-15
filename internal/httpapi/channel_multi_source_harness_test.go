@@ -48,6 +48,11 @@ type multiSourceHarness struct {
 
 func newMultiSourceHarness(t *testing.T) *multiSourceHarness {
 	t.Helper()
+	return newMultiSourceHarnessWithHook(t, nil)
+}
+
+func newMultiSourceHarnessWithHook(t *testing.T, transport http.RoundTripper) *multiSourceHarness {
+	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
@@ -58,7 +63,7 @@ func newMultiSourceHarness(t *testing.T) *multiSourceHarness {
 	executor := &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 8), release: make(chan struct{}, 8), done: make(chan struct{})}
 	appService := app.NewService(database, nil, executor)
 	secrets := &fakeSecretStore{values: map[string]string{}}
-	channelService := channel.New(channel.Config{Store: database, App: appService, Secrets: secrets, DataDir: dataDir})
+	channelService := channel.New(channel.Config{FeishuWebhookTransport: transport, Store: database, App: appService, Secrets: secrets, DataDir: dataDir})
 	capabilities := agentapi.NewCapabilities()
 	server := httptest.NewServer(New(Config{
 		Store: database, Auth: auth.NewService(database, "setup-test", time.Hour),

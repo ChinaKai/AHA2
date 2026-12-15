@@ -390,6 +390,8 @@ type FeishuGroup struct {
 const ChannelOutreachOwnerRequest = "owner_request"
 
 type ChannelDelivery struct {
+	CheckFeishuWebhook bool `json:"-"`
+
 	ID                  string            `json:"id"`
 	InstanceID          string            `json:"instance_id"`
 	ConversationID      string            `json:"conversation_id"`
@@ -443,6 +445,8 @@ type ChannelOutboxHealth struct {
 }
 
 type ChannelDeliveryAttempt struct {
+	Transport         string    `json:"transport,omitempty"`
+	AppError          string    `json:"app_error,omitempty"`
 	ID                string    `json:"id"`
 	DeliveryID        string    `json:"delivery_id"`
 	AttemptNo         int       `json:"attempt_no"`

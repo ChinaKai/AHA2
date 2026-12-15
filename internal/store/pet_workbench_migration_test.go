@@ -34,7 +34,14 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		DROP TABLE pet_work_wakes;
 		DROP TABLE pet_work_rechecks;
 		DROP TABLE pet_task_handbacks;
-		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196);`); err != nil {
+		DROP TABLE channel_feishu_webhooks;
+		DROP TABLE channel_feishu_quota;
+		DROP TABLE channel_feishu_hook_rate;
+		ALTER TABLE channel_delivery_attempts DROP COLUMN hook_revision;
+		ALTER TABLE channel_delivery_attempts DROP COLUMN transport;
+		ALTER TABLE channel_delivery_attempts DROP COLUMN app_error;
+		ALTER TABLE channel_delivery_attempts DROP COLUMN certainty;
+		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197);`); err != nil {
 		t.Fatal(err)
 	}
 	var version int

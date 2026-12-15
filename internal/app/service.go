@@ -2102,12 +2102,18 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	latestSessionUsage := cloneUsageMap(sessionUsageBaseline)
 	mcpServers, allowedTools := s.mcpRuntimeForTurn(ctx, task, turn.AgentID, agentAPIURL, turn.InboxBatchID)
 	var liveInbox backend.LiveInbox
+	var claudeReplies claudeTurnReplies
 	if snapshot.Backend == "claude" || snapshot.Backend == "codex" {
 		// The adapter claims this inbox when the runner can stream stdin. On a
 		// transport that cannot, the inbox stays unclaimed and the next Turn
 		// receives the messages through the normal path.
 		liveInbox = turnLiveInbox{service: s, task: task, turn: turn}
+		if snapshot.Backend == "claude" && turn.AgentID == "main" {
+			claudeReplies.LiveInbox = liveInbox
+			liveInbox = &claudeReplies
+		}
 	}
+	var claudeCleanupUnconfirmed bool
 	result, executeErr := s.executor.Execute(ctx, ExecutionRequest{
 		Turn: turn, Task: task, Project: project, Workspace: workspace, Snapshot: snapshot,
 		Model: s.withLiveCodexFastSupport(ctx, snapshot, model), EnvGroup: envGroup, Environment: environment, Prompt: packedPrompt,
@@ -2132,6 +2138,15 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			}
 		case "agent_resumed":
 			turn.StalledAt = time.Time{}
+		case "claude_exit_grace_expired":
+			claudeCleanupUnconfirmed = event.Data["process_tree_stopped"] != true
+		case "claude_finalizing":
+			// Expose the same phase to SSE, refreshed detail and inbox
+			// admission. A replay can move the CLI back to active work.
+			turn.StalledAt, turn.BackendFinishedAt = time.Time{}, time.Time{}
+			if event.Data["finalizing"] == true {
+				turn.BackendFinishedAt = now
+			}
 		}
 		if event.Type == "agent_usage" {
 			if usage, ok := event.Data["usage"].(map[string]any); ok {
@@ -2144,7 +2159,25 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 				}
 			}
 		}
-		_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)
+		// Only a validated Claude protocol result has an ordinal. Never
+		// promote a stream placeholder, transcript guess or another backend.
+		index, _ := event.Data["claude_result_index"].(int)
+		text, _ := event.Data["text"].(string)
+		if snapshot.Backend == "claude" && turn.AgentID == "main" && event.Type == "agent_message" &&
+			event.Data["final"] == true && index > claudeReplies.index && strings.TrimSpace(text) != "" {
+			turn.Result = strings.TrimSpace(text)
+			claudeReplies.record(s, turn, index, now)
+			event.Data["conversation_item_id"] = claudeReplies.latest.ID
+		} else {
+			_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)
+		}
+		if previous, ok := event.Data["claude_previous_result"].(int); ok && previous == claudeReplies.index && previous > 0 {
+			// Keep the existing channel update without duplicating the
+			// conversation, including when the chat write is pending.
+			event.Data["conversation_item_id"] = claudeReplies.latest.ID
+			s.emitTurn(context.Background(), turn, event.Type, event.Data)
+			return
+		}
 		s.recordExecutionEvent(context.Background(), turn, event)
 	})
 	if syncClaudeProfile != nil {
@@ -2178,6 +2211,20 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 	}
 	turn.BackendFinishedAt = s.now().UTC()
+	if claudeReplies.index > 0 {
+		if len(claudeReplies.pending) > 0 {
+			writeCtx, cancel := terminalWriteContext()
+			claudeReplies.flush(writeCtx, s, turn)
+			cancel()
+			if len(claudeReplies.pending) > 0 {
+				turn.Result = claudeReplies.unsavedText()
+				executeErr = errors.Join(executeErr, errors.New("could not persist Claude's final reply in chat"))
+			}
+		}
+		if ctx.Err() != nil {
+			executeErr = ctx.Err()
+		}
+	}
 	_ = s.store.UpdateTurn(context.Background(), turn, turn.Status)
 	now := s.now().UTC()
 	backendSession := domain.BackendSession{
@@ -2185,6 +2232,11 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		Backend: snapshot.Backend, ModelID: model.ID, EnvGroupRevision: snapshot.EnvGroupRevision,
 		CodexAccountID: snapshot.CodexAccountID, AgyAccountID: snapshot.AgyAccountID, ClaudeAccountID: snapshot.ClaudeAccountID, IdentityContext: identityContext,
 		ProviderSession: result.ProviderSessionID, Status: "active", CreatedAt: now, LastUsedAt: now,
+	}
+	if claudeCleanupUnconfirmed {
+		// Keep the session and usage on record, but never resume a
+		// transcript that may still have a live writer.
+		backendSession.Status = "superseded"
 	}
 	if len(latestSessionUsage) > 0 {
 		usageJSON, _ := json.Marshal(latestSessionUsage)
@@ -2210,6 +2262,11 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			}
 			return
 		}
+		if claudeReplies.index > 0 && len(claudeReplies.replayed) > 0 {
+			if err := s.store.RequeueUnansweredClaudeInputs(context.Background(), turn.ID, claudeReplies.replayed); err != nil {
+				log.Printf("turn %s: requeue unanswered Claude input: %v", turn.ID, err)
+			}
+		}
 		switch {
 		case snapshot.AccountMode == domain.AccountModeWorkspace && backend.IsWorkspaceAuthenticationError(executeErr):
 			host := "本机"
@@ -2224,11 +2281,14 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			turn.WaitingReason = waitingReasonClaudeBilling
 			// Keep a newly reported session addressable so an explicit reset
 			// can clear the circuit even if the first Turn failed.
-			if session.ID == "" && result.ProviderSessionID != "" {
+			if claudeReplies.index == 0 && session.ID == "" && result.ProviderSessionID != "" {
 				if err := s.store.UpsertBackendSession(ctx, backendSession); err != nil {
 					log.Printf("save Claude billing session %s: %v", turn.ID, err)
 				}
 			}
+		case claudeReplies.index > 0:
+			// Only unanswered input may continue. Rotating the session and
+			// retrying the original batch would repeat completed work.
 		case errors.Is(executeErr, backend.ErrBackendIdleTimeout):
 			turn.WaitingReason = waitingReasonBackendIdleTimeout
 		case errors.Is(executeErr, backend.ErrContextWindowExceeded):
@@ -2245,8 +2305,16 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 				}
 			}
 		}
-		s.failTurn(context.Background(), &turn, task, executeErr)
-		return
+		if claudeReplies.index == 0 {
+			s.failTurn(context.Background(), &turn, task, executeErr)
+			return
+		}
+		// The original batch already has an answer. Commit the session,
+		// usage and failure together without failing over that batch.
+		turn.Error, result.Reply = executeErr.Error(), turn.Result
+		if result.ExitCode == 0 {
+			result.ExitCode = 1
+		}
 	}
 	turn.BackendSessionID = sessionID
 	turn.Result = strings.TrimSpace(result.Reply)
@@ -2266,27 +2334,34 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		return
 	}
 	s.updateOrchestrationRouteStatus(context.Background(), turn)
-	if turn.Result != "" {
-		message := domain.Message{
-			ID: domain.NewID("message"), TaskID: task.ID, TurnID: turn.ID, Role: "assistant",
-			Sender: turn.AgentID, Content: turn.Result, CreatedAt: now,
+	if turn.Result != "" && executeErr == nil {
+		publish := turn.AgentID == "main" && !s.mainReplyIsIntermediate(context.Background(), turn)
+		finalItem := claudeReplies.latest
+		if claudeReplies.index == 0 {
+			message := domain.Message{
+				ID: domain.NewID("message"), TaskID: task.ID, TurnID: turn.ID, Role: "assistant",
+				Sender: turn.AgentID, Content: turn.Result, CreatedAt: now,
+			}
+			category, kind := "chat", "agent_message"
+			if !publish {
+				category, kind = "update", "agent_result"
+			}
+			payload := map[string]any{"attempt": turn.Attempt, "generation": turn.Generation}
+			if webOnly {
+				payload["web_only"] = true
+			}
+			var finalizeErr error
+			finalItem, finalizeErr = s.store.FinalizeTurnReply(context.Background(), message, domain.ConversationItem{
+				ID: domain.NewID("conversation"), TaskID: task.ID, RoundID: turn.RoundID, TurnID: turn.ID,
+				AgentID: turn.AgentID, Category: category, Kind: kind, Summary: turn.Result,
+				Payload: payload, CreatedAt: now,
+			})
+			if finalizeErr != nil {
+				log.Printf("finish turn reply %s: %v", turn.ID, finalizeErr)
+				publish = false
+			}
 		}
-		category := "chat"
-		kind := "agent_message"
-		if turn.AgentID != "main" || s.mainReplyIsIntermediate(context.Background(), turn) {
-			category = "update"
-			kind = "agent_result"
-		}
-		payload := map[string]any{"attempt": turn.Attempt, "generation": turn.Generation}
-		if webOnly {
-			payload["web_only"] = true
-		}
-		finalItem, finalizeErr := s.store.FinalizeTurnReply(context.Background(), message, domain.ConversationItem{
-			ID: domain.NewID("conversation"), TaskID: task.ID, RoundID: turn.RoundID, TurnID: turn.ID,
-			AgentID: turn.AgentID, Category: category, Kind: kind, Summary: turn.Result,
-			Payload: payload, CreatedAt: now,
-		})
-		if finalizeErr == nil && turn.AgentID == "main" && category == "chat" {
+		if publish && finalItem.Category == "chat" {
 			s.emit(context.Background(), task.ID, "conversation", finalItem.ID, "agent_reply", map[string]any{
 				"round_id": turn.RoundID, "turn_id": turn.ID, "agent_id": turn.AgentID, "text": turn.Result,
 			})
@@ -2574,6 +2649,10 @@ func (s *Service) mainReplyIsIntermediate(ctx context.Context, turn domain.Turn)
 	if pending, err := s.store.PendingInboxCount(ctx, turn.TaskID); err == nil && pending > 0 {
 		return true
 	}
+	return s.mainHasConcurrentAgents(ctx, turn)
+}
+
+func (s *Service) mainHasConcurrentAgents(ctx context.Context, turn domain.Turn) bool {
 	turns, err := s.store.TurnsForRound(ctx, turn.RoundID)
 	if err != nil {
 		return false
@@ -3514,6 +3593,12 @@ func (s *Service) recordExecutionEvent(ctx context.Context, turn domain.Turn, ev
 		summary = fmt.Sprintf("Backend 无在途工具，已静默 %s，触发空闲超时", watchdogIdle(event.Data))
 		if firstText(event.Data, "timeout_reason") == "active_tool_idle_timeout" {
 			summary = fmt.Sprintf("在途工具 %s 已静默 %s，达到工具静默上限，已取消本轮", watchdogToolLabel(event.Data), watchdogIdle(event.Data))
+		}
+	case "claude_exit_grace_expired":
+		category = "update"
+		summary = "Claude 已返回答复，但未按时退出，无法确认本次执行的进程是否已停止。下轮将使用新会话"
+		if event.Data["process_tree_stopped"] == true {
+			summary = "Claude 已返回答复，但未按时退出，Runner 已确认停止本次执行的进程"
 		}
 	case "agent_turn_timeout":
 		category = "error"

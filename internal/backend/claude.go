@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,8 @@ type Claude struct {
 	// LiveReplayGrace overrides how long stdin stays open after a result for
 	// a written live message that has not been replayed yet.
 	LiveReplayGrace time.Duration
+	// ExitGrace bounds the wait for CLI exit after a completed result.
+	ExitGrace time.Duration
 }
 
 func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Event)) (turnResult Result, turnErr error) {
@@ -119,25 +122,41 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	if request.ClaudeManagedAccount {
 		workspace.ManagedClaudeEnvironment(command.Env)
 	}
+	completion := claudeCompletion{live: live, activity: activity, cancel: cancelRun, exitGrace: adapter.ExitGrace}
+	if completion.exitGrace <= 0 {
+		completion.exitGrace = defaultClaudeExitGrace
+	}
 	if live != nil {
 		command.Input = live.input
-		go live.run(runContext)
+		live.start(runContext, &completion)
 	}
+	resultIndex := 0
 	result, err := request.Runner.Run(runContext, command, func(line string) {
-		if live != nil {
-			live.observe(runContext, line)
-		}
 		if request.ClaudeManagedAccount {
 			line = redactClaudeOAuth(line)
 		}
-		events, parsedReply, parsedSession := parseClaudeLine(line)
+		var payload map[string]any
+		if json.Unmarshal([]byte(line), &payload) != nil {
+			return
+		}
+		events, parsedReply, parsedSession := parseClaudePayload(payload)
+		finalizing, changed, duplicate := completion.observe(runContext, payload, events, parsedReply)
+		if duplicate {
+			stream.dropEcho(strings.TrimSpace(parsedReply))
+			return
+		}
+		if changed {
+			send(Event{Type: "claude_finalizing", Data: map[string]any{"finalizing": finalizing}})
+		}
 		if parsedReply != "" {
 			if reply != "" {
 				// A live message queued behind a result is answered by a
 				// further result in the same run. Only the last one becomes
 				// the Turn reply, so keep the earlier answer visible.
-				send(Event{Type: "agent_message", Data: map[string]any{"text": reply, "intermediate": true}})
+				send(Event{Type: "agent_message", Data: map[string]any{"text": reply, "intermediate": true, "claude_previous_result": resultIndex}})
 			}
+			resultIndex++
+			events[0].Data["claude_result_index"] = resultIndex
 			reply = parsedReply
 			// A live-inbox run can produce several results. A later success
 			// supersedes an earlier failed result; without this reset the first
@@ -149,8 +168,8 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		if parsedSession != "" {
 			sessionID = parsedSession
 		}
-		for _, event := range events {
-			activity.observe(event)
+		if payload["type"] == "result" && parsedReply == "" && len(events) == 0 && reply != "" {
+			terminalError, providerError = true, "Claude returned an empty follow-up result"
 		}
 		for _, event := range stream.Consume(events) {
 			if event.Type == "agent_error" {
@@ -161,7 +180,7 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 				if IsClaudeBillingFailure(providerError) {
 					billingError = providerError
 				}
-				if terminal, _ := event.Data["terminal"].(bool); terminal {
+				if terminal, _ := event.Data["terminal"].(bool); terminal || reply != "" {
 					terminalError = true
 				}
 			}
@@ -171,6 +190,9 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 			send(event)
 		}
 	})
+	ready, unanswered := completion.finish()
+	cancelRun(context.Canceled)
+	<-monitorDone
 	if live != nil {
 		live.finish(ctx)
 	}
@@ -178,15 +200,41 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		send(event)
 	}
 	cause := context.Cause(runContext)
-	cancelRun(context.Canceled)
-	<-monitorDone
-	if watchdogErr := backendWatchdogError(cause); watchdogErr != nil {
-		return Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}, watchdogErr
-	}
 	if sessionID == "" {
 		sessionID = request.ProviderSessionID
 	}
 	runResult := Result{Reply: reply, ExitCode: result.ExitCode, ProviderSessionID: sessionID}
+	expired := errors.Is(cause, errClaudeExitGrace)
+	if expired {
+		send(Event{Type: "claude_exit_grace_expired", Data: map[string]any{
+			"grace_ms": completion.exitGrace.Milliseconds(), "process_tree_stopped": result.ProcessTreeStopped,
+		}})
+	}
+	if ctx.Err() != nil {
+		return runResult, activity.reportDeadline(ctx.Err(), send)
+	}
+	if watchdogErr := backendWatchdogError(cause); watchdogErr != nil {
+		return runResult, watchdogErr
+	}
+	if expired {
+		// Only our own teardown cancellation can replace a process exit.
+		// Output drained during shutdown can still revoke completion.
+		if !ready {
+			return runResult, errors.New("Claude received more work during process cleanup")
+		}
+		if err == context.Canceled || err == errClaudeExitGrace {
+			// Unix uses -1 for a killed process. A Windows job terminated
+			// by the runner can also report a positive exit code.
+			jobKilled := runtime.GOOS == "windows" && result.ExitCode == 1 && result.ProcessTreeStopped
+			if result.ExitCode > 0 && !jobKilled {
+				return runResult, fmt.Errorf("claude exited with code %d during cleanup", result.ExitCode)
+			}
+			err, result.ExitCode, runResult.ExitCode = nil, 0, 0
+		} else if errors.Is(err, context.Canceled) {
+			// A joined teardown error must not impersonate owner cancellation.
+			return runResult, errors.New("Claude runner reported an additional error during process cleanup")
+		}
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled), ctx.Err() != nil:
@@ -235,6 +283,9 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 	// when there was no clean result.
 	if terminalError || claudeLocalBlockingLimit(providerError) || claudeContextWindowExceeded(providerError) {
 		return runResult, claudeDiagnostic(providerError)
+	}
+	if unanswered {
+		return runResult, fmt.Errorf("Claude exited before answering a replayed input: %w", ErrNoAgentMessage)
 	}
 	if strings.TrimSpace(reply) == "" {
 		for _, detail := range []string{transcriptError, providerError} {
@@ -397,6 +448,10 @@ func parseClaudeLine(line string) ([]Event, string, string) {
 	if json.Unmarshal([]byte(line), &payload) != nil {
 		return nil, "", ""
 	}
+	return parseClaudePayload(payload)
+}
+
+func parseClaudePayload(payload map[string]any) ([]Event, string, string) {
 	rawType, _ := payload["type"].(string)
 	switch rawType {
 	case "system":
@@ -416,9 +471,11 @@ func parseClaudeLine(line string) ([]Event, string, string) {
 	case "result":
 		sessionID, _ := payload["session_id"].(string)
 		subtype, _ := payload["subtype"].(string)
-		isError := boolValue(payload["is_error"]) || boolValue(payload["isError"])
+		isError := payload["is_error"] != nil && payload["is_error"] != false ||
+			payload["isError"] != nil && payload["isError"] != false ||
+			errorValueText(payload["errors"]) != "" || payload["error"] != false && errorValueText(payload["error"]) != ""
 		if subtype == "success" && !isError && claudeString(payload, "terminal_reason", "terminalReason") != "blocking_limit" {
-			if text, ok := payload["result"].(string); ok && text != "" {
+			if text, ok := payload["result"].(string); ok && strings.TrimSpace(text) != "" {
 				data := map[string]any{"text": text, "final": true}
 				if usage, ok := payload["usage"].(map[string]any); ok {
 					data["usage"] = usage
@@ -822,12 +879,16 @@ func (stream *claudeStream) Flush() []Event {
 	return stream.flush("")
 }
 
+func (stream *claudeStream) dropEcho(text string) {
+	for text != "" && len(stream.pending) > 0 && stream.pending[len(stream.pending)-1] == text {
+		stream.pending = stream.pending[:len(stream.pending)-1]
+	}
+}
+
 func (stream *claudeStream) flush(trimTail string) []Event {
+	stream.dropEcho(trimTail)
 	texts := stream.pending
 	stream.pending = nil
-	if trimTail != "" && len(texts) > 0 && texts[len(texts)-1] == trimTail {
-		texts = texts[:len(texts)-1]
-	}
 	joined := strings.TrimSpace(strings.Join(texts, "\n\n"))
 	if joined == "" {
 		return nil

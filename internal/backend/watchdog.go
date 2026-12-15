@@ -82,6 +82,7 @@ type backendActivity struct {
 	lastEvent    string
 	tools        map[string]string
 	replied      bool
+	finalizing   bool // Claude has a separate bounded replay/exit timer.
 	// toolIdleTimeout is the silence limit while any tool is outstanding.
 	// Zero uses defaultBackendToolIdleTimeout; tests inject milliseconds.
 	toolIdleTimeout time.Duration
@@ -159,6 +160,10 @@ type backendIdleState struct {
 
 func (a *backendActivity) sample(now time.Time, timeout time.Duration) backendIdleState {
 	a.mu.Lock()
+	if a.finalizing {
+		a.mu.Unlock()
+		return backendIdleState{}
+	}
 	state := backendIdleState{
 		idle: now.Sub(a.lastActivity), lastEvent: a.lastEvent,
 		toolCount: len(a.tools), replied: a.replied,
