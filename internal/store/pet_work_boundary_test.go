@@ -145,3 +145,27 @@ func TestPetWorkQueuedBeforeUnlistedEvent(t *testing.T) {
 		t.Fatal("new occurrence not confirmed")
 	}
 }
+
+func TestPetWorkFactoryResetClearsEventBeforeFirstRead(t *testing.T) {
+	f, path := newPetWakeFixtureAt(t)
+	ctx := t.Context()
+	assistant, err := f.db.EnsureOwnerAssistant(ctx, f.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "task:reset"
+	if err := f.db.StartPetWorkOccurrence(ctx, key, f.read(), f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if f.count("SELECT COUNT(*) FROM pet_work_events") != 1 {
+		t.Fatal("missing event before reset")
+	}
+	if _, err := f.db.ResetPetRecords(ctx, assistant.ID, nil, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(path)
+	f.syncSeq(f.read(), petOrderObservation(key, "new"))
+	if got := f.item(key); got.ChangedSeq != 0 || f.count("SELECT COUNT(*) FROM pet_work_events") != 0 {
+		t.Fatalf("event survived reset: %+v", got)
+	}
+}

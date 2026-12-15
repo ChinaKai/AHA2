@@ -66,7 +66,7 @@ var databaseCatalog = []databaseCategoryDef{
 	}},
 	{"I", "pet", domain.DatabaseSafetyKeep, "", []string{
 		"owner_assistants", "pet_states", "pet_approvals", "pet_events", "pet_task_watches", "pet_navigation_actions",
-		"pet_code_reviews", "pet_work_items", "pet_work_wakes", "pet_work_rechecks", "pet_task_handbacks",
+		"pet_code_reviews", "pet_work_items", "pet_work_events", "pet_work_wakes", "pet_work_rechecks", "pet_task_handbacks",
 	}},
 	{"J", "attachments", domain.DatabaseSafetyReadOnly, "", []string{
 		"attachments", "build_artifacts",
