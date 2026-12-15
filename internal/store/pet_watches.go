@@ -136,6 +136,27 @@ func (s *Store) RemovePetTaskFollow(ctx context.Context, taskID string) (bool, e
 		taskID, domain.PetWatchIgnoredReason)
 }
 
+// A terminal callback can outlive an unfollow, reopen and new follow.
+// The event sequence identifies this transition even when the Task later
+// returns to the same status and Turn. Never cancel another Round's notes
+// as a side effect of automatic cleanup.
+const finalWatchCondition = `task_id=?1 AND ignored_at='' AND reason<>?2
+	AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status=?3)
+	AND COALESCE((SELECT event_seq FROM pet_work_events WHERE item_key='task:'||?1),0)=?5
+	AND ((?5>0 AND last_notified_status=?3 AND last_notified_turn_id=?4)
+	  OR (?5=0 AND last_notified_status='' AND last_notified_turn_id=''))`
+
+func (s *Store) CurrentFinalWatch(ctx context.Context, taskID string, status domain.TaskStatus, turnID string, seq int64) (bool, error) {
+	var current bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pet_task_watches WHERE `+finalWatchCondition+`)`, taskID, domain.PetWatchIgnoredReason, status, turnID, seq).Scan(&current)
+	return current, err
+}
+
+func (s *Store) RemoveFinalWatch(ctx context.Context, taskID string, status domain.TaskStatus, turnID string, seq int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pet_task_watches WHERE `+finalWatchCondition, taskID, domain.PetWatchIgnoredReason, status, turnID, seq)
+	return err
+}
+
 func (s *Store) MarkPetTaskWatchNotified(ctx context.Context, taskID, status, turnID string, at time.Time) error {
 	return markPetTaskWatchNotified(ctx, s.db, taskID, status, turnID, at)
 }

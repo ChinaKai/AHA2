@@ -169,6 +169,17 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover pet approvals: %w", err)
 	}
+	// Only a published binding proves that preparation finished. Leave
+	// unbound first inputs blocked for an explicit reopen: preparing again
+	// on every boot can repeat worktree creation or other external effects.
+	prepared, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET status=CASE WHEN trim(task_workspace_path)='' THEN 'blocked' ELSE 'active' END,updated_at=?
+		WHERE status='preparing'
+		  AND EXISTS (SELECT 1 FROM agent_inbox WHERE task_id=tasks.id AND status='pending')
+		  AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=tasks.id)`, finishedAt)
+	if err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover pending workspace preparation: %w", err)
+	}
 	// A requested interrupt may have closed its Round before the service
 	// stopped. Let ResumePending apply its Task status with the original
 	// source and watch, after the status listener is installed.
@@ -191,6 +202,8 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		return RecoveryResult{}, err
 	}
 	tasks, _ := taskResult.RowsAffected()
+	preparedTasks, _ := prepared.RowsAffected()
+	tasks += preparedTasks
 	requeued, _ := requeueResult.RowsAffected()
 	liveRequeued, _ := liveRequeueResult.RowsAffected()
 	approvals, _ := approvalResult.RowsAffected()

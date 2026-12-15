@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -42,6 +44,10 @@ func (s *Service) finishRoundStatus(ctx context.Context, round domain.TaskRound,
 	return err
 }
 
+// ErrRoundClosePending means no input was committed. A leased channel
+// receipt can be retried without creating a duplicate message.
+var ErrRoundClosePending = errors.New("preceding round not closed")
+
 // A failed first close leaves a running row that must not be reused as
 // if its Main Turn were still executing. Retry only known failed closes.
 // The original sweep remains responsible for finishing the status receipt,
@@ -50,6 +56,35 @@ func (s *Service) finishRoundStatus(ctx context.Context, round domain.TaskRound,
 func (s *Service) admitRoundInput(ctx context.Context, taskID string, enqueue func() error) error {
 	s.settleMu.Lock()
 	defer s.settleMu.Unlock()
+	// Channels can accept input while ResumePending is still starting.
+	// Consult the same durable eligibility rule for this Task until the
+	// scan has either closed each Round or registered its retry.
+	if !s.roundRecoveryDone {
+		round, err := s.store.TaskRoundReadyToClose(ctx, taskID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %w", ErrRoundClosePending, err)
+		}
+		if err == nil {
+			turns, err := s.store.TurnsForRound(ctx, round.ID)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrRoundClosePending, err)
+			}
+			// A Turn still owned by this process may be routing its result or
+			// creating a retry. Let its terminal callback decide in that case.
+			s.mu.Lock()
+			live := false
+			for _, turn := range turns {
+				if s.cancels[turn.ID] != nil {
+					live = true
+					break
+				}
+			}
+			s.mu.Unlock()
+			if !live {
+				s.retryRoundClose(taskID, round.ID)
+			}
+		}
+	}
 	s.mu.Lock()
 	var failed []string
 	for id, task := range s.roundCloses {
@@ -60,7 +95,7 @@ func (s *Service) admitRoundInput(ctx context.Context, taskID string, enqueue fu
 	s.mu.Unlock()
 	for _, id := range failed {
 		if _, _, err := s.closeRoundLocked(ctx, taskID, id); err != nil {
-			return fmt.Errorf("close preceding round %s before accepting input: %w", id, err)
+			return fmt.Errorf("%w (%s): %w", ErrRoundClosePending, id, err)
 		}
 	}
 	return enqueue()

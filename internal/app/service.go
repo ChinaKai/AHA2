@@ -373,6 +373,7 @@ type Service struct {
 	runWG               sync.WaitGroup
 	closing             bool
 	settleMu            sync.Mutex
+	roundRecoveryDone   bool              // guarded by settleMu
 	roundRetry          *time.Timer       // guarded by mu
 	roundCloses         map[string]string // failed first writes, round ID to Task ID, guarded by mu
 	scheduleMu          sync.Mutex
@@ -879,7 +880,12 @@ func (s *Service) StartTask(ctx context.Context, taskID string) (domain.Task, er
 
 func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.Workspace, task domain.Task, eventType string) (domain.Task, error) {
 	now := s.now().UTC()
-	if s.preparer != nil {
+	// A blocked first start is retried only on explicit reopen. Reuse a
+	// binding already saved by an earlier attempt.
+	if task.Status == domain.TaskBlocked && task.TaskWorkspacePath == "" && task.Isolation == "worktree" && s.preparer == nil {
+		return task, fmt.Errorf("无法恢复隔离工作区：Workspace 准备器不可用")
+	}
+	if s.preparer != nil && (task.Status != domain.TaskBlocked || task.TaskWorkspacePath == "") {
 		s.loadWorkspaceSSHPassword(&workspace)
 		var prepared PreparedWorkspace
 		var prepareErr error
@@ -892,7 +898,9 @@ func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.W
 			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			prepareErr = redactWorkspaceSSHError(workspace, prepareErr)
-			_ = s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
+			if task.Status == domain.TaskPreparing {
+				_ = s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
+			}
 			task.Status = domain.TaskBlocked
 			s.emit(failureCtx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": prepareErr.Error()})
 			return task, fmt.Errorf("prepare task workspace: %w", prepareErr)
@@ -907,8 +915,11 @@ func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.W
 			return task, err
 		}
 	}
-	if err := s.store.UpdateTaskStatus(ctx, task.ID, domain.TaskPreparing, domain.TaskActive, timeString(now), ""); err != nil {
+	if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskActive, timeString(now), ""); err != nil {
 		return domain.Task{}, err
+	}
+	if task.Status == domain.TaskBlocked {
+		s.recordTaskLifecycleGoalEvent(ctx, task, "reopen", "Task 重新打开（系统记录）")
 	}
 	task.Status = domain.TaskActive
 	s.emit(ctx, task.ID, "task", task.ID, eventType, map[string]any{"title": task.Title, "workspace_id": task.WorkspaceID})
@@ -1456,6 +1467,28 @@ func (s *Service) reopenTask(ctx context.Context, taskID string, source store.Ta
 	case domain.TaskCompleted, domain.TaskFailed, domain.TaskBlocked, domain.TaskCancelled:
 	default:
 		return fmt.Errorf("task is %s", task.Status)
+	}
+	// A failed first preparation has accepted input but no execution.
+	// Resume it through activation, not the idle waiting_user transition.
+	if task.Status == domain.TaskBlocked {
+		pending, err := s.store.PendingInboxCount(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if pending > 0 {
+			count, err := s.store.TaskTurnCount(ctx, task.ID)
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				w, err := s.store.Workspace(ctx, task.WorkspaceID)
+				if err != nil {
+					return err
+				}
+				_, err = s.prepareAndActivateTask(ctx, w, task, "task_reopened")
+				return err
+			}
+		}
 	}
 	binding, err := s.reopenTaskWorktree(ctx, task)
 	if err != nil {

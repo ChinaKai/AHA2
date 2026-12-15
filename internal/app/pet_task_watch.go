@@ -65,6 +65,7 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	}
 	s.petWorkStage("status-note")
 	note := s.petTaskStatusNote(ctx, *event)
+	note.status, note.turnID = change.To, event.Turn.ID
 	note.wake.StatusRoundID = event.StatusRoundID
 	note.wake.EventSeq = event.Seq
 	assistant, err := s.petAssistant(ctx)
@@ -98,6 +99,8 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 
 // petStatusWake is a status notification with the Task item it shows.
 type petStatusWake struct {
+	status  domain.TaskStatus
+	turnID  string
 	message string
 	wake    domain.PetWake
 }
@@ -133,7 +136,7 @@ func (s *Service) petTaskStatusWake(ctx context.Context, taskID, message string)
 }
 
 func (s *Service) petTaskStatusWakeFrom(ctx context.Context, read petTaskRead, message string) petStatusWake {
-	note := petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+	note := petStatusWake{message: message, status: read.snapshot.Task.Status, turnID: read.snapshot.Turn.ID, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
 	items, obs := read.items, read.obs
 	english := s.petUsesEnglish(ctx)
 	note.wake.Tracked, note.wake.Items = true, items
@@ -185,6 +188,12 @@ func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake,
 		s.finishUndeliveredNote(ctx, note, err)
 		return
 	}
+	if removeWatch {
+		current, err := s.store.CurrentFinalWatch(ctx, taskID, note.status, note.turnID, note.wake.EventSeq)
+		if err != nil || !current {
+			return
+		}
+	}
 	// A note whose item another wake already shows, or that is settled at
 	// this version, is not queued; it still counts as delivered.
 	if queued, err := s.submitPetWakeLocked(ctx, note.message, false, note.wake); err != nil && !errors.Is(err, store.ErrPetWakeCovered) {
@@ -197,7 +206,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake,
 		return
 	}
 	if removeWatch {
-		if _, err := s.store.RemovePetTaskFollow(ctx, taskID); err != nil {
+		if err := s.store.RemoveFinalWatch(ctx, taskID, note.status, note.turnID, note.wake.EventSeq); err != nil {
 			log.Printf("remove completed pet task watch: %v", err)
 		}
 	}

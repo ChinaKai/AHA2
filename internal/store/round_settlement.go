@@ -86,16 +86,20 @@ func (s *Store) InterruptRound(ctx context.Context, round domain.TaskRound, from
 	return nil
 }
 
-// RoundsReadyToClose is used on startup, before scheduling new work.
-// SettleRound repeats the sequence, pending-input and collaboration guards.
-func (s *Store) RoundsReadyToClose(ctx context.Context) ([]domain.TaskRound, error) {
-	return s.roundStatusRows(ctx, `SELECT `+roundColumns+` FROM task_rounds r
+// Startup recovery and admission must agree even before the first scan.
+const readyToCloseSQL = `SELECT ` + roundColumns + ` FROM task_rounds r
 		WHERE status IN ('running','waiting')
 		AND EXISTS(SELECT 1 FROM turns WHERE round_id=r.id)
 		AND NOT EXISTS(SELECT 1 FROM turns WHERE round_id=r.id AND status IN ('queued','preparing','starting','running','waiting'))
 		AND NOT EXISTS(SELECT 1 FROM agent_inbox WHERE task_id=r.task_id AND status='pending')
-		AND NOT EXISTS(SELECT 1 FROM collaboration_batches WHERE round_id=r.id AND status<>'consumed')
-		ORDER BY task_id,sequence`)
+		AND NOT EXISTS(SELECT 1 FROM collaboration_batches WHERE round_id=r.id AND status<>'consumed')`
+
+func (s *Store) RoundsReadyToClose(ctx context.Context) ([]domain.TaskRound, error) {
+	return s.roundStatusRows(ctx, readyToCloseSQL+" ORDER BY task_id,sequence")
+}
+
+func (s *Store) TaskRoundReadyToClose(ctx context.Context, taskID string) (domain.TaskRound, error) {
+	return scanRound(s.db.QueryRowContext(ctx, readyToCloseSQL+" AND r.task_id=?", taskID))
 }
 
 func (s *Store) PendingRoundStatuses(ctx context.Context) ([]domain.TaskRound, error) {
@@ -281,8 +285,18 @@ func cancelRoundNotesTx(ctx context.Context, tx *sql.Tx, taskID *string) error {
 		query += " AND task_id=?"
 		args = append(args, *taskID)
 	}
-	_, err := tx.ExecContext(ctx, query, args...)
-	return err
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	// An explicit cancellation must also win over a later billing pause.
+	// Only pending, unclaimed status notes have a transferable receipt.
+	if taskID != nil {
+		_, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='cancelled',processed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+			WHERE task_id=? AND target_agent_id='main' AND status='pending' AND source_kind=?
+			  AND json_extract(payload_json,'$.status_round_id') IN (SELECT id FROM task_rounds WHERE task_id=?)`, domain.PetTaskID, domain.PetWakeSourceKind, *taskID)
+		return err
+	}
+	return nil
 }
 
 func (s *Store) HasPendingRoundNotes(ctx context.Context) (bool, error) {

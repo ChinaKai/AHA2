@@ -138,9 +138,13 @@ func (s *Service) ResumePending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.petWorkStage("resume-scan")
 	for _, round := range roundsToClose {
 		s.settleRound(ctx, round.TaskID, round.ID)
 	}
+	s.settleMu.Lock()
+	s.roundRecoveryDone = true
+	s.settleMu.Unlock()
 	s.resumeRoundStatuses(ctx)
 	agents, err := s.store.AllPendingAgents(ctx)
 	if err != nil {
@@ -2082,6 +2086,11 @@ func (s *Service) afterTurnTerminal(ctx context.Context, task domain.Task, turn 
 	_, _, _ = s.scheduleAgent(ctx, task.ID, turn.AgentID)
 	if routedOutcome {
 		s.scheduleMainAfterAgentResult(ctx, task.ID, turn.RoundID)
+	}
+	if task.ID == petTaskID && turn.AgentID == "main" && turn.Status == domain.TurnSucceeded {
+		// A queued owner message may have arrived before a subsequent billing
+		// failure. The earlier scan can run while that recovery is still live.
+		s.retryPetNotesAfterRecovery(ctx, task.ID, turn.AgentID)
 	}
 	s.settleRound(ctx, task.ID, turn.RoundID)
 }

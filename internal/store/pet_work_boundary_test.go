@@ -169,3 +169,54 @@ func TestPetWorkFactoryResetClearsEventBeforeFirstRead(t *testing.T) {
 		t.Fatalf("event survived reset: %+v", got)
 	}
 }
+
+// Two completions can have the same status, Turn and timestamp. A new
+// follow owns the latter. Recheck the event at DELETE time.
+func TestPetFinalWatchCleanupChecksEvent(t *testing.T) {
+	f := newPetWakeFixture(t)
+	ctx := t.Context()
+	id := f.task.ID
+	at := timeString(f.clock)
+	var seq int64
+	f.db.SetTaskStatusListener(func(_ context.Context, c TaskStatusChange) {
+		if c.PetEvent != nil {
+			seq = c.PetEvent.Seq
+		}
+	})
+	follow := func() {
+		if err := f.db.UpsertPetTaskWatch(ctx, id, "manual", f.clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	complete := func(from domain.TaskStatus) {
+		if err := f.db.UpdateTaskStatus(ctx, id, from, domain.TaskCompleted, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	follow()
+	complete(domain.TaskActive)
+	old := seq
+	if ok, err := f.db.CurrentFinalWatch(ctx, id, domain.TaskCompleted, "", old); err != nil || !ok || old == 0 {
+		t.Fatalf("missing original watch: %v", err)
+	}
+	if _, err := f.db.RemovePetTaskFollow(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpdateTaskStatus(ctx, id, domain.TaskCompleted, domain.TaskWaitingUser, at, ""); err != nil {
+		t.Fatal(err)
+	}
+	follow()
+	complete(domain.TaskWaitingUser)
+	if err := f.db.RemoveFinalWatch(ctx, id, domain.TaskCompleted, "", old); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.db.CurrentFinalWatch(ctx, id, domain.TaskCompleted, "", seq); err != nil || !ok || seq <= old {
+		t.Fatalf("old cleanup removed new watch: %v", err)
+	}
+	if err := f.db.RemoveFinalWatch(ctx, id, domain.TaskCompleted, "", seq); err != nil {
+		t.Fatal(err)
+	}
+	if f.count("SELECT COUNT(*) FROM pet_task_watches WHERE task_id=?", id) != 0 {
+		t.Fatal("current cleanup missed")
+	}
+}

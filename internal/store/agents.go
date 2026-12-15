@@ -699,6 +699,12 @@ func (s *Store) enqueueUserMessage(
 	); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	// Keep the delivery source on the inbox row only. A billing pause
+	// can still return an unclaimed notification to its original Round.
+	if wake.StatusRoundID != "" {
+		payload["status_round_id"] = wake.StatusRoundID
+		payload["status_receipt"] = roundNotifyKey(wake.EventSeq)
+	}
 	inbox := domain.AgentInboxItem{
 		ID: domain.NewID("inbox"), TaskID: message.TaskID, RoundID: round.ID,
 		TargetAgentID: targetAgentID, SourceAgentID: sourceAgentID, SourceKind: sourceKind,
@@ -718,6 +724,10 @@ func (s *Store) enqueueUserMessage(
 	inbox.Sequence, err = result.LastInsertId()
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+	}
+	if wake.StatusRoundID != "" {
+		delete(inbox.Payload, "status_round_id")
+		delete(inbox.Payload, "status_receipt")
 	}
 	if err := insertPetWorkWakeTx(ctx, tx, inbox, wake); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
@@ -861,6 +871,11 @@ func scanInbox(scanner interface{ Scan(...any) error }, extra ...any) (domain.Ag
 		&item.Content, &payload, &item.Status, &item.BatchID, &createdAt, &claimedAt, &processedAt,
 	}, extra...)...)
 	item.Payload = decodeJSON(payload, map[string]any{})
+	if item.SourceKind == domain.PetWakeSourceKind {
+		// Recovery metadata is private to the store, including on live input.
+		delete(item.Payload, "status_round_id")
+		delete(item.Payload, "status_receipt")
+	}
 	item.CreatedAt = parseTime(createdAt)
 	item.ClaimedAt = parseTime(claimedAt)
 	item.ProcessedAt = parseTime(processedAt)
@@ -1429,14 +1444,38 @@ func (s *Store) CancelPendingInboxForRound(ctx context.Context, roundID string, 
 	return err
 }
 
-// CancelPendingPetWakes drops only server-generated messages after the
-// billing circuit opens. Owner messages can still start an explicit Turn.
+// CancelPendingPetWakes drops ordinary automatic wakes on a billing pause.
+// Pending Round notifications return to their source. Owner messages can
+// still start an explicit Turn.
 func (s *Store) CancelPendingPetWakes(ctx context.Context, taskID, agentID string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Billing suspension is temporary. Return only undelivered status
+	// notifications to their original receipt before cancelling the queue
+	// entries. Never resurrect a claimed, delivered or explicitly cancelled
+	// message, or overwrite a newer receipt.
+	if taskID == domain.PetTaskID && agentID == "main" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_rounds SET pending_task_status=held.receipt
+			FROM (SELECT json_extract(payload_json,'$.status_round_id') AS rid,
+			     json_extract(payload_json,'$.status_receipt') AS receipt
+			     FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND source_kind=?
+			     AND status='pending' AND json_extract(payload_json,'$.wake_kind')=?) AS held
+			WHERE task_rounds.id=held.rid AND task_rounds.pending_task_status=''
+			  AND held.receipt LIKE 'notify:%'`, taskID, agentID, domain.PetWakeSourceKind, domain.PetWakeTaskStatus); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE agent_inbox SET status='cancelled',processed_at=?
 		WHERE task_id=? AND target_agent_id=? AND source_kind=? AND status='pending'`,
-		timeString(at), taskID, agentID, domain.PetWakeSourceKind)
-	return err
+		timeString(at), taskID, agentID, domain.PetWakeSourceKind); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LatestBackendTurnResult ignores interruptions, which do not clear a
