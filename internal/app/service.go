@@ -373,6 +373,7 @@ type Service struct {
 	runWG               sync.WaitGroup
 	closing             bool
 	settleMu            sync.Mutex
+	roundRetry          *time.Timer // guarded by mu
 	scheduleMu          sync.Mutex
 	worktreeLifecycleMu sync.Mutex
 	mergeMu             sync.Mutex
@@ -642,6 +643,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	s.StopPetTaskNotifications()
 	s.mu.Lock()
 	s.closing = true
+	if s.roundRetry != nil {
+		s.roundRetry.Stop()
+	}
 	cancels := make([]context.CancelFunc, 0, len(s.cancels))
 	for _, cancel := range s.cancels {
 		cancels = append(cancels, cancel)
@@ -1311,7 +1315,7 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 		return err
 	}
 	now := s.now().UTC()
-	closed := false
+
 	if !round.Status.Terminal() {
 		// Close the Round before cancelling its Turns. afterTurnTerminal calls
 		// scheduleAgent, which reuses a running Round and would create a new Turn
@@ -1320,10 +1324,10 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 		previous := round.Status
 		round.Status = domain.RoundInterrupted
 		round.FinishedAt = now
-		if err := s.store.UpdateRound(ctx, round, previous); err != nil {
+		if err := s.store.InterruptRound(ctx, round, previous, source); err != nil {
 			// A concurrent settlement may have closed the Round after our read.
-			// That already satisfies the interrupt request; anything else is a
-			// genuine conflict and is reported to the caller.
+			// Its Task write can still be pending. Help finish it before
+			// acknowledging the interrupt.
 			current, readErr := s.store.Round(ctx, roundID)
 			if readErr != nil {
 				return err
@@ -1331,9 +1335,8 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 			if !current.Status.Terminal() {
 				return err
 			}
-			return nil
+			round = current
 		}
-		closed = true
 		s.cancelMainResultMerge(round.TaskID)
 		_ = s.store.CancelPendingInboxForRound(ctx, round.ID, now)
 	}
@@ -1360,18 +1363,9 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 	// claimed inbox item; the interrupted Round must not schedule Main work.
 	s.cancelMainResultMerge(round.TaskID)
 	if err := s.store.CancelPendingInboxForRound(ctx, round.ID, s.now().UTC()); err != nil {
-		log.Printf("interrupt round %s: cancel pending inbox: %v", roundID, err)
+		return fmt.Errorf("interrupt round %s: cancel pending inbox: %w", roundID, err)
 	}
-	task, err := s.store.Task(ctx, round.TaskID)
-	if err == nil && !task.Status.Terminal() && task.Status != domain.TaskWaitingUser {
-		_ = s.store.UpdateTaskStatusWithSource(ctx, task.ID, task.Status, domain.TaskWaitingUser, timeString(now), "", source)
-	}
-	if closed {
-		s.emit(ctx, round.TaskID, "round", round.ID, "round_interrupted", map[string]any{
-			"round_id": round.ID, "round_sequence": round.Sequence,
-		})
-	}
-	return nil
+	return s.finishRoundStatus(ctx, round, nil, true, source)
 }
 
 func (s *Service) CompleteTask(ctx context.Context, taskID string) error {
@@ -3478,54 +3472,44 @@ func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
 	s.settleMu.Lock()
 	defer s.settleMu.Unlock()
 	round, err := s.store.Round(ctx, roundID)
-	if err != nil || round.Status.Terminal() {
+	if err != nil || round.TaskID != taskID {
 		return
 	}
-	turns, err := s.store.TurnsForRound(ctx, roundID)
-	if err != nil || len(turns) == 0 {
-		return
-	}
-	for _, turn := range turns {
-		if !turn.Status.Terminal() {
+	var origin *domain.Turn
+	if !round.Status.Terminal() {
+		turns, err := s.store.TurnsForRound(ctx, roundID)
+		if err != nil || len(turns) == 0 {
+			return
+		}
+		for _, turn := range turns {
+			if !turn.Status.Terminal() {
+				return
+			}
+		}
+		main := latestTurnsByAgent(turns)["main"]
+		origin = &main
+		previous := round.Status
+		round.FinishedAt = s.now().UTC()
+		switch main.Status {
+		case domain.TurnSucceeded:
+			round.Status = domain.RoundCompleted
+		case domain.TurnInterrupted:
+			round.Status = domain.RoundInterrupted
+		default:
+			round.Status = domain.RoundFailed
+		}
+		settled, err := s.store.SettleRound(ctx, round, previous, turns[len(turns)-1].Sequence)
+		if err != nil {
+			log.Printf("settle round %s: %v", roundID, err)
+			return
+		}
+		if !settled {
 			return
 		}
 	}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		return
+	if err := s.finishRoundStatus(ctx, round, origin, false, store.TaskStatusSourceDefault); err != nil {
+		log.Printf("finish round %s: %v", round.ID, err)
 	}
-	latest := latestTurnsByAgent(turns)
-	mainTurn, hasMain := latest["main"]
-	previous := round.Status
-	now := s.now().UTC()
-	round.FinishedAt = now
-	nextTaskStatus := domain.TaskWaitingUser
-	switch {
-	case hasMain && mainTurn.Status == domain.TurnSucceeded:
-		round.Status = domain.RoundCompleted
-	case hasMain && mainTurn.Status == domain.TurnInterrupted:
-		round.Status = domain.RoundInterrupted
-	default:
-		round.Status = domain.RoundFailed
-		nextTaskStatus = domain.TaskFailed
-	}
-	settled, err := s.store.SettleRound(ctx, round, previous, turns[len(turns)-1].Sequence)
-	if err != nil || !settled {
-		return
-	}
-	// Recovery can settle a superseded collaboration Round after a later
-	// Round has taken over. Only the latest Round determines Task status.
-	if latestRound, err := s.store.LatestRound(ctx, taskID); err == nil && latestRound.ID == roundID &&
-		!task.Status.Terminal() && task.Status != nextTaskStatus {
-		completedAt := ""
-		if nextTaskStatus == domain.TaskFailed {
-			completedAt = timeString(now)
-		}
-		_ = s.store.UpdateTaskStatusFromRound(ctx, task.ID, task.Status, nextTaskStatus, timeString(now), completedAt, mainTurn)
-	}
-	s.emit(ctx, taskID, "round", roundID, "round_"+string(round.Status), map[string]any{
-		"round_id": roundID, "round_sequence": round.Sequence,
-	})
 }
 
 func latestTurnsByAgent(turns []domain.Turn) map[string]domain.Turn {

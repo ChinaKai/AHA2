@@ -159,9 +159,15 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover pet approvals: %w", err)
 	}
+	// A requested interrupt may have closed its Round before the service
+	// stopped. Let ResumePending apply its Task status with the original
+	// source and watch, after the status listener is installed.
 	taskResult, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET status=?,updated_at=?
-		WHERE status IN (?,?) AND EXISTS (
+		WHERE status IN (?,?) AND NOT EXISTS (
+			SELECT 1 FROM task_rounds r WHERE r.task_id=tasks.id AND r.pending_task_status<>''
+				AND r.sequence=(SELECT MAX(sequence) FROM task_rounds WHERE task_id=tasks.id)
+		) AND EXISTS (
 			SELECT 1 FROM turns WHERE turns.task_id=tasks.id AND turns.status=? AND turns.finished_at=?
 		) AND NOT EXISTS (
 			SELECT 1 FROM agent_inbox WHERE agent_inbox.task_id=tasks.id AND agent_inbox.status='pending'

@@ -58,8 +58,10 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	}
 	s.petWorkStage("status-origin")
 	task := event.Task
-	if err := s.store.ProjectPetWorkEvent(ctx, petWorkKindTask+":"+task.ID, event.Seq, s.now().UTC()); err != nil {
-		log.Printf("watched task event is durable, item update deferred: %v", err)
+	if event.Seq > 0 {
+		if err := s.store.ProjectPetWorkEvent(ctx, petWorkKindTask+":"+task.ID, event.Seq, s.now().UTC()); err != nil {
+			log.Printf("watched task event is durable, item update deferred: %v", err)
+		}
 	}
 	s.petWorkStage("status-note")
 	note := s.petTaskStatusNote(ctx, *event)
@@ -91,6 +93,9 @@ type petStatusWake struct {
 // change. A later occurrence can even have the same status and Turn ID.
 func (s *Service) petTaskStatusNote(ctx context.Context, event store.PetTaskEvent) petStatusWake {
 	message := s.petTaskStatusMessage(ctx, event.Task, event.Task.Status, event.Turn)
+	if event.Seq == 0 {
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
+	}
 	read, err := s.petTaskWakeRead(ctx, event.Task.ID)
 	if err != nil {
 		log.Printf("read watched task work item: %v", err)

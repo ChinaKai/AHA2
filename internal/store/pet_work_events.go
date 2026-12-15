@@ -61,7 +61,7 @@ func (change TaskStatusChange) mayNotifyPet() bool {
 // Commit the status, watch deduplication marker and event boundary together.
 // An inspection allocated before this transaction might see either state.
 // No observation numbered after the event may see the pre-commit state.
-func (s *Store) writeWatchedStatus(ctx context.Context, change *TaskStatusChange, origin *domain.Turn, query string, args ...any) (sql.Result, error) {
+func (s *Store) writeWatchedStatus(ctx context.Context, change *TaskStatusChange, query string, args ...any) (sql.Result, error) {
 	// Use the allocator-before-connection order of NextPetWorkSeq, including
 	// on a single-connection in-memory store during initial seeding.
 	s.petWorkSeq.mu.Lock()
@@ -78,38 +78,46 @@ func (s *Store) writeWatchedStatus(ctx context.Context, change *TaskStatusChange
 	if count, _ := result.RowsAffected(); count != 1 {
 		return result, nil
 	}
+	if err := s.recordWatchedStatusTx(ctx, tx, change, nil); err != nil {
+		return nil, err
+	}
+	return result, tx.Commit()
+}
+
+// Caller owns the writer transaction and sequence lock through commit.
+func (s *Store) recordWatchedStatusTx(ctx context.Context, tx *sql.Tx, change *TaskStatusChange, origin *domain.Turn) error {
 	watch, err := scanPetTaskWatch(tx.QueryRowContext(ctx, `SELECT `+petTaskWatchColumns+` FROM pet_task_watches WHERE task_id=?`, change.TaskID))
 	if errors.Is(err, sql.ErrNoRows) || err == nil && watch.IsIgnored() {
-		return result, tx.Commit()
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	event := &PetTaskEvent{}
 	if origin != nil {
 		event.Turn = *origin
 	} else if event.Turn, err = latestPetMainTurnTx(ctx, tx, change.TaskID); err != nil {
-		return nil, err
+		return err
 	}
 	// A silent completion by the pet can leave the same watch and
 	// Turn ID in place. Reopening it is still a new change.
 	if change.From != domain.TaskCompleted && watch.LastNotifiedStatus == string(change.To) && watch.LastNotifiedTurnID == event.Turn.ID {
-		return result, tx.Commit()
+		return nil
 	}
 	if event.Task, err = scanTask(tx.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id=?`, change.TaskID)); err != nil {
-		return nil, err
+		return err
 	}
 	if err := markPetTaskWatchNotified(ctx, tx, change.TaskID, string(change.To), event.Turn.ID, change.At); err != nil {
-		return nil, err
+		return err
 	}
 	if event.Seq, err = s.petWorkSeq.nextLocked(ctx, tx); err != nil {
-		return nil, err
+		return err
 	}
 	if err := recordPetWorkEventTx(ctx, tx, "task:"+change.TaskID, event.Seq); err != nil {
-		return nil, err
+		return err
 	}
 	change.PetEvent = event
-	return result, tx.Commit()
+	return nil
 }
 
 func latestPetMainTurnTx(ctx context.Context, tx *sql.Tx, id string) (domain.Turn, error) {

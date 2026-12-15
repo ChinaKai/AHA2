@@ -4503,6 +4503,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migratePetWorkEvents(ctx); err != nil {
 		return fmt.Errorf("apply schema v198 watched task events: %w", err)
 	}
+	if err := s.migratePendingRoundStatus(ctx); err != nil {
+		return fmt.Errorf("apply schema v199 pending round status: %w", err)
+	}
 	return nil
 }
 
