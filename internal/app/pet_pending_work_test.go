@@ -204,11 +204,14 @@ func TestPetWorkLedgerPreflight(t *testing.T) {
 		t.Fatal("expected a loops read error")
 	}
 	prompt := petWorkWake(t, f, executor, "loops-read-error", "Checked")
-	if !strings.Contains(prompt, "服务端没能读取巡检状态") {
+	if !strings.Contains(prompt, "服务端没能读取巡检状态") || !strings.Contains(prompt, "key="+petWorkReadErrorKey) {
 		t.Fatalf("read error was not explained:\n%s", prompt)
 	}
-	// A wake for an unreadable state confirms nothing, so it wakes again.
-	petWorkWake(t, f, executor, "loops-read-error-again", "Checked again")
+	// The same failure does not wake the pet again; see
+	// TestPetWorkReadFailureWakesOnceAndBacksOff.
+	if _, err := f.service.AskOwnerPetBrain(f.ctx, PetBrainContext{DeviceID: "loops-read-error-again", IdleSeconds: 900}); !errors.Is(err, errPetReadFailureKnown) || !IsPetBrainSkip(err) {
+		t.Fatalf("a known read failure woke the pet again: %v", err)
+	}
 }
 
 // Work the pet pushes itself comes back after two hours even when nothing
@@ -385,7 +388,71 @@ func TestPetWorkWakesOnlyOnSubstantiveChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	petWorkWake(t, f, executor, "inspection-read-error", "NOOP")
-	petWorkWake(t, f, executor, "inspection-read-error-again", "NOOP")
+	if _, err := f.service.AskOwnerPetBrain(f.ctx, PetBrainContext{DeviceID: "inspection-read-error-again", IdleSeconds: 900}); !errors.Is(err, errPetReadFailureKnown) {
+		t.Fatalf("a known read failure woke the pet again: %v", err)
+	}
+}
+
+// A state that cannot be read is one item. A lasting failure wakes the pet
+// once, then only on its fallback or when the failure changes; the other
+// items keep their versions and are checked again once reads recover.
+func TestPetWorkReadFailureWakesOnceAndBacksOff(t *testing.T) {
+	f, task, executor := newPetWorkWakeFixture(t)
+	advance := petWorkClock(f)
+	petWorkWake(t, f, executor, "before", "Waiting for the Owner.")
+	before := f.turnCount(t)
+	agenda := f.service.petAgendaPath(f.ctx)
+	if err := os.Remove(agenda); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(agenda, 0700); err != nil {
+		t.Fatal(err)
+	}
+	poll := func(at time.Duration) error {
+		t.Helper()
+		advance(at)
+		executor.next.Store(&petWorkTestReply{text: "Looked at the read failure."})
+		_, err := f.service.AskOwnerPetBrain(f.ctx, PetBrainContext{DeviceID: "server_autonomy", IdleSeconds: 300})
+		waitPetWorkIdle(t, f)
+		return err
+	}
+	for minute := 0; minute <= 20; minute += 5 {
+		err := poll(time.Duration(minute) * time.Minute)
+		switch {
+		case minute == 0 && err != nil:
+			t.Fatalf("the first read failure did not wake the pet: %v", err)
+		case minute > 0 && (!errors.Is(err, errPetReadFailureKnown) || !IsPetBrainSkip(err)):
+			t.Fatalf("minute %d: a known read failure must be a quiet skip: %v", minute, err)
+		}
+	}
+	if got := f.turnCount(t); got != before+1 {
+		t.Fatalf("a lasting read failure started %d Turns in 20 minutes", got-before)
+	}
+	prompts, _ := executor.requestHistory()
+	if prompt := prompts[len(prompts)-1]; !strings.Contains(prompt, "key="+petWorkReadErrorKey) || strings.Contains(prompt, "key=task:") {
+		t.Fatalf("the read failure wake must list only itself:\n%s", prompt)
+	}
+	items, err := f.database.PetWorkItems(f.ctx)
+	if err != nil || items["task:"+task.ID].HandledFingerprint == "" || !items["task:"+task.ID].AbsentSince.IsZero() {
+		t.Fatalf("the read failure touched the other items: %+v, %v", items["task:"+task.ID], err)
+	}
+	// The fallback brings the same failure back after two hours.
+	if err := poll(2*time.Hour + time.Minute); err != nil {
+		t.Fatalf("the read failure fallback did not wake the pet: %v", err)
+	}
+	if got := f.turnCount(t); got != before+2 {
+		t.Fatalf("got %d Turns, want 2", got-before)
+	}
+	// Reads recover 40 minutes later: the Task's confirmed item is still
+	// known, so nothing wakes.
+	if err := os.Remove(agenda); err != nil {
+		t.Fatal(err)
+	}
+	advance(2*time.Hour + 41*time.Minute)
+	petWorkSilent(t, f, "recovered")
+	if got := f.turnCount(t); got != before+2 {
+		t.Fatalf("recovery re-reported old items: %d Turns", got-before)
+	}
 }
 
 func TestPetWorkConfirmsOnlyTheQueuedVersion(t *testing.T) {
@@ -559,21 +626,52 @@ func TestPetWorkCandidatesUseStableFields(t *testing.T) {
 		}
 		before = after
 	}
-	// The message cooldown delays a nudge without changing the item.
+	// The message cooldown neither changes an item nor hides a version the
+	// pet has not confirmed; the wake marks it so the pet does not nudge
+	// again. It only delays the timed recheck of a confirmed version.
 	minutes = 59
 	if got := petWorkFingerprints(state, now); !mapsEqual(got, before) {
 		t.Fatal("the cooldown changed an item")
 	}
-	due, _ := petDueWorkItems(petWorkCandidates(state, now), map[string]store.PetWorkItem{}, now)
-	for _, item := range due {
-		if item.Key == "task:stuck" {
-			t.Fatal("a Task messaged within the cooldown is due")
+	candidates := petWorkCandidates(state, now)
+	due, _ := petDueWorkItems(candidates, petWorkSynced(candidates, now), now)
+	if !slices.ContainsFunc(due, func(item domain.PetWakeItem) bool {
+		return item.Key == "task:stuck" && item.Hold == petWorkHoldCooldown
+	}) {
+		t.Fatalf("a new version during the cooldown must wake, marked: %+v", due)
+	}
+	state.StalledTasks[0].LastPetMessageMinutes = &minutes
+	candidates = petWorkCandidates(state, now)
+	confirmed := petWorkSynced(candidates, now.Add(-3*time.Hour))
+	for key, item := range confirmed {
+		item.HandledFingerprint, item.HandledAt = item.Fingerprint, now.Add(-3*time.Hour)
+		confirmed[key] = item
+	}
+	due, _ = petDueWorkItems(candidates, confirmed, now)
+	if slices.ContainsFunc(due, func(item domain.PetWakeItem) bool { return item.Key == "task:stalled" }) {
+		t.Fatalf("a timed recheck ran during the cooldown: %+v", due)
+	}
+	minutes = 60 // a minute later
+	due, _ = petDueWorkItems(petWorkCandidates(state, now.Add(time.Minute)), confirmed, now.Add(time.Minute))
+	if !slices.ContainsFunc(due, func(item domain.PetWakeItem) bool {
+		return item.Key == "task:stalled" && item.Reason == petWorkReasonDue
+	}) {
+		t.Fatalf("the cooldown did not end: %+v", due)
+	}
+}
+
+// petWorkSynced is the stored state SyncPetWorkItems leaves for items seen
+// for the first time at `at`, including the hold baseline.
+func petWorkSynced(candidates []petWorkCandidate, at time.Time) map[string]store.PetWorkItem {
+	stored := make(map[string]store.PetWorkItem, len(candidates))
+	for _, candidate := range candidates {
+		item := store.PetWorkItem{Key: candidate.Key, Kind: candidate.Kind, Fingerprint: candidate.Fingerprint, FirstSeenAt: at, LastSeenAt: at, ChangedAt: at}
+		if candidate.Hold {
+			item.HoldFingerprint = candidate.Fingerprint
 		}
+		stored[candidate.Key] = item
 	}
-	due, _ = petDueWorkItems(petWorkCandidates(state, now), map[string]store.PetWorkItem{}, now.Add(time.Minute))
-	if !slices.ContainsFunc(due, func(item domain.PetWakeItem) bool { return item.Key == "task:stuck" }) {
-		t.Fatal("the cooldown did not end")
-	}
+	return stored
 }
 
 func mapsEqual(a, b map[string]string) bool {
@@ -807,8 +905,10 @@ func TestPetWorkRecheckRegisteredDuringTheWake(t *testing.T) {
 	advance(3*time.Hour + time.Minute)
 	petWorkSilent(t, f, "after-recheck")
 
-	if _, err := f.service.RecheckPetWork(f.ctx, "task:"+task.ID, 600); err != nil {
-		t.Fatal(err)
+	// Outside a wake Turn there is nothing to settle the request, so it is
+	// refused rather than confirming the item early.
+	if _, err := f.service.RecheckPetWork(f.ctx, "task:"+task.ID, 600); err == nil || !strings.Contains(err.Error(), "inspection wake") {
+		t.Fatalf("a recheck outside a wake: %v", err)
 	}
 	f.card(task.ID, "Waiting for a choice", nil, []string{"Which option, now?"}, f.now)
 	petWorkWake(t, f, executor, "changed-before-recheck", "Saw the change.")
@@ -855,7 +955,7 @@ func TestPetWorkStatusWakeCoversTheInspection(t *testing.T) {
 	}
 	before := f.turnCount(t)
 	executor.next.Store(&petWorkTestReply{text: "Saw the update."})
-	f.service.deliverPetTaskStatusMessage(task.ID, "[任务动态] watched waiting_user", false)
+	f.service.deliverPetTaskStatusMessage(task.ID, f.service.petTaskStatusWake(f.ctx, task.ID, "[任务动态] watched waiting_user"), false)
 	waitPetWorkIdle(t, f)
 	if f.turnCount(t) != before+1 {
 		t.Fatal("status notification did not wake the pet")
@@ -888,7 +988,7 @@ func TestPetWorkMixedWithOwnerInputConfirmsNothing(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("owner Turn did not start")
 	}
-	f.service.deliverPetTaskStatusMessage(task.ID, "[任务动态] watched waiting_user", false)
+	f.service.deliverPetTaskStatusMessage(task.ID, f.service.petTaskStatusWake(f.ctx, task.ID, "[任务动态] watched waiting_user"), false)
 	if _, err := f.service.SubmitOwnerWebMessageWithAttachments(f.ctx, petTaskID, "main", "Second Owner message", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -898,9 +998,12 @@ func TestPetWorkMixedWithOwnerInputConfirmsNothing(t *testing.T) {
 	if err != nil || len(wakes) != 0 {
 		t.Fatalf("wakes left unsettled after the Turns ended: %+v, %v", wakes, err)
 	}
-	counts, err := f.database.PetWorkWakeCountsInWindow(f.ctx, petTaskID, f.now.Add(-time.Hour), f.now.Add(time.Hour))
-	if err != nil || counts.Total != 1 || counts.Acknowledged != 0 || counts.Failed != 0 {
-		t.Fatalf("status wake should settle as mixed: %+v, %v", counts, err)
+	turn, err := f.database.LatestTurnForAgent(f.ctx, petTaskID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wake, err := f.database.PetWorkWakeForTurn(f.ctx, petTaskID, turn.ID, turn.InboxBatchID); err != nil || wake.Status != store.PetWorkWakeMixed {
+		t.Fatalf("status wake should settle as mixed: %+v, %v", wake, err)
 	}
 	if prompt := petWorkWake(t, f, executor, "after-mixed", "Checked."); !strings.Contains(prompt, "key=task:"+task.ID) {
 		t.Fatalf("the item was not offered again after a mixed wake:\n%s", prompt)

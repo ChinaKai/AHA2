@@ -78,7 +78,7 @@ func TestIgnoredPetWatchSuppressesNotificationsAndPetCannotReactivate(t *testing
 		t.Fatalf("ignored watch was notified: %#v", watch)
 	}
 	// Exercise the delivery-time gate for a callback queued before the ignore.
-	fixture.service.deliverPetTaskStatusMessage(task.ID, fixture.service.petTaskStatusMessage(fixture.ctx, task, domain.TaskCompleted, domain.Turn{}), true)
+	fixture.service.deliverPetTaskStatusMessage(task.ID, fixture.service.petTaskStatusWake(fixture.ctx, task.ID, fixture.service.petTaskStatusMessage(fixture.ctx, task, domain.TaskCompleted, domain.Turn{})), true)
 	if watch, err := fixture.database.PetTaskWatch(fixture.ctx, task.ID); err != nil || !watch.Ignored {
 		t.Fatalf("deferred delivery removed ignore: watch=%+v err=%v", watch, err)
 	}

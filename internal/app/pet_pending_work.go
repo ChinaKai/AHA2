@@ -25,6 +25,11 @@ const (
 	petWorkKindCorrection   = "correction"
 	petWorkKindLoop         = "loop"
 	petWorkKindAgenda       = "agenda"
+	// petWorkKindReadError stands for an inspection that could not read its
+	// state. It is the only item such an inspection records, so a lasting
+	// failure wakes the pet once, backs off and comes back on its fallback.
+	petWorkKindReadError = "read_error"
+	petWorkReadErrorKey  = petWorkKindReadError
 
 	// Work the pet itself has to push is looked at again after this long
 	// even when nothing changed. Waiting on others only wakes on a change.
@@ -42,6 +47,8 @@ const (
 	petWorkReasonChanged = "changed"
 	petWorkReasonDue     = "due"
 	petWorkReasonRetry   = "retry"
+	petWorkReasonEvent   = "event"
+	petWorkReasonReclaim = "reclaimed"
 )
 
 // These fields are only used by preflight. The full state card is available
@@ -79,11 +86,13 @@ type petPendingChannel struct {
 }
 
 // petWorkCandidate is one item the inspection sees now, with when it may wake.
+// An approval hold (Observation.Hold) waits for the result event unless the
+// item changes from the version it was held at; the message cooldown
+// (cooldownUntil) only stops timed rechecks. Neither swallows a change.
 type petWorkCandidate struct {
 	store.PetWorkObservation
-	recheck   time.Duration
-	hold      string
-	notBefore time.Time
+	recheck       time.Duration
+	cooldownUntil time.Time
 }
 
 func petWorkHash(value any) string {
@@ -206,9 +215,7 @@ func petTaskWorkCandidate(work petTaskWork, now time.Time) (petWorkCandidate, bo
 	if work.open != nil {
 		pendingApproval = pendingApproval || work.open.PendingApprovalID != "" || work.open.approvalUnresolved
 	}
-	if pendingApproval {
-		candidate.hold = petWorkHoldApproval
-	}
+	candidate.Hold = pendingApproval
 	// The 60-minute message cooldown still applies to nudges.
 	var lastMessage *int
 	switch {
@@ -220,7 +227,7 @@ func petTaskWorkCandidate(work petTaskWork, now time.Time) (petWorkCandidate, bo
 		lastMessage = work.stalled.LastPetMessageMinutes
 	}
 	if lastMessage != nil && *lastMessage < petTaskMessageCooldownMinutes {
-		candidate.notBefore = now.Add(time.Duration(petTaskMessageCooldownMinutes-*lastMessage) * time.Minute)
+		candidate.cooldownUntil = now.Add(time.Duration(petTaskMessageCooldownMinutes-*lastMessage) * time.Minute)
 	}
 	return candidate, true
 }
@@ -352,20 +359,27 @@ func petWorkCandidates(state PetWorkState, now time.Time) []petWorkCandidate {
 	return append(result, petLedgerCandidates(petWorkKindAgenda, agenda)...)
 }
 
-// petWorkDueReason reports why a present item should wake the pet now. A
-// held item waits for its result event or cooldown; a failed one waits for
-// its retry time. Otherwise a version the pet has not confirmed is due, and
-// a confirmed one is due again only at its next check.
+// petWorkDueReason reports why a present item should wake the pet now.
+//
+// A version the pet has not confirmed is due (new, changed, or a retry once
+// its backoff for that same version has passed), with one exception: under
+// an approval hold, the version the hold began at waits for the result
+// event. Any other version is an independent change and wakes the pet even
+// under a hold or the message cooldown; the wake marks the hold so the pet
+// does not repeat the nudge or the approval.
+//
+// A confirmed version is due again only at its next check, and not while an
+// approval is pending or the Task was messaged within the hour.
 func petWorkDueReason(candidate petWorkCandidate, stored store.PetWorkItem, now time.Time) string {
-	if candidate.hold != "" || now.Before(candidate.notBefore) {
-		return ""
-	}
-	if !stored.RetryAt.IsZero() && now.Before(stored.RetryAt) {
+	if stored.Failures > 0 && stored.Fingerprint == candidate.Fingerprint && now.Before(stored.RetryAt) {
 		return ""
 	}
 	if stored.HandledFingerprint != candidate.Fingerprint {
+		if candidate.Hold && candidate.Fingerprint == stored.HoldFingerprint {
+			return ""
+		}
 		switch {
-		case stored.Failures > 0:
+		case stored.Failures > 0 && stored.Fingerprint == candidate.Fingerprint:
 			return petWorkReasonRetry
 		case stored.HandledFingerprint == "":
 			return petWorkReasonNew
@@ -373,10 +387,14 @@ func petWorkDueReason(candidate petWorkCandidate, stored store.PetWorkItem, now 
 			return petWorkReasonChanged
 		}
 	}
+	if candidate.Hold || now.Before(candidate.cooldownUntil) {
+		return ""
+	}
 	next := time.Time{}
-	if stored.NextCheckSource == "agent" {
+	switch {
+	case stored.NextCheckSource == store.PetWorkNextCheckAgent || stored.NextCheckSource == store.PetWorkNextCheckReclaim:
 		next = stored.NextCheckAt
-	} else if candidate.recheck > 0 && !stored.HandledAt.IsZero() {
+	case candidate.recheck > 0 && !stored.HandledAt.IsZero():
 		// The policy is read now, so an item that became work to push
 		// after it was confirmed still gets its fallback.
 		next = stored.HandledAt.Add(candidate.recheck)
@@ -387,32 +405,76 @@ func petWorkDueReason(candidate petWorkCandidate, stored store.PetWorkItem, now 
 	if stored.Failures > 0 {
 		return petWorkReasonRetry
 	}
+	if stored.NextCheckSource == store.PetWorkNextCheckReclaim {
+		return petWorkReasonReclaim
+	}
 	return petWorkReasonDue
 }
 
-var petWorkKindOrder = map[string]int{
-	petWorkKindCorrection: 0, petWorkKindNotification: 1, petWorkKindHealth: 2, petWorkKindChannel: 3,
-	petWorkKindTask: 4, petWorkKindLoop: 5, petWorkKindAgenda: 6,
+// petWorkWaitingSince is when the item started waiting for this wake: when
+// its current version appeared, when its check fell due, or when its retry
+// opened. Unconfirmed versions get a head start of one fallback interval,
+// so new and changed items go first, yet any item that keeps waiting
+// eventually outranks newer arrivals and is listed.
+func petWorkWaitingSince(reason string, candidate petWorkCandidate, stored store.PetWorkItem) time.Time {
+	switch reason {
+	case petWorkReasonNew, petWorkReasonChanged:
+		return stored.ChangedAt.Add(-petWorkRecheckAfter)
+	case petWorkReasonRetry:
+		if !stored.RetryAt.IsZero() {
+			return stored.RetryAt
+		}
+	}
+	if stored.NextCheckSource == store.PetWorkNextCheckAgent || stored.NextCheckSource == store.PetWorkNextCheckReclaim {
+		return stored.NextCheckAt
+	}
+	if candidate.recheck > 0 && !stored.HandledAt.IsZero() {
+		return stored.HandledAt.Add(candidate.recheck)
+	}
+	return stored.ChangedAt
 }
 
-// petDueWorkItems returns the due items in a stable order, capped, and how
-// many more were due.
+var petWorkKindOrder = map[string]int{
+	petWorkKindReadError: 0, petWorkKindCorrection: 1, petWorkKindNotification: 2, petWorkKindHealth: 3,
+	petWorkKindChannel: 4, petWorkKindTask: 5, petWorkKindLoop: 6, petWorkKindAgenda: 7,
+}
+
+// petDueWorkItems returns the due items, longest waiting first, capped, and
+// how many more were due.
 func petDueWorkItems(candidates []petWorkCandidate, stored map[string]store.PetWorkItem, now time.Time) ([]domain.PetWakeItem, int) {
-	var due []domain.PetWakeItem
+	type dueItem struct {
+		item  domain.PetWakeItem
+		since time.Time
+	}
+	var due []dueItem
 	for _, candidate := range candidates {
-		reason := petWorkDueReason(candidate, stored[candidate.Key], now)
+		row := stored[candidate.Key]
+		reason := petWorkDueReason(candidate, row, now)
 		if reason == "" {
 			continue
 		}
-		due = append(due, petWakeItem(candidate, reason))
+		item := petWakeItem(candidate, reason)
+		if candidate.Hold {
+			item.Hold = petWorkHoldApproval
+		} else if now.Before(candidate.cooldownUntil) {
+			item.Hold = petWorkHoldCooldown
+		}
+		due = append(due, dueItem{item: item, since: petWorkWaitingSince(reason, candidate, row)})
 	}
 	sort.SliceStable(due, func(i, j int) bool {
-		return petWorkKindOrder[due[i].Kind] < petWorkKindOrder[due[j].Kind]
+		if !due[i].since.Equal(due[j].since) {
+			return due[i].since.Before(due[j].since)
+		}
+		if left, right := petWorkKindOrder[due[i].item.Kind], petWorkKindOrder[due[j].item.Kind]; left != right {
+			return left < right
+		}
+		return due[i].item.Key < due[j].item.Key
 	})
-	if len(due) > petWorkWakeItemLimit {
-		return due[:petWorkWakeItemLimit], len(due) - petWorkWakeItemLimit
+	items := make([]domain.PetWakeItem, 0, min(len(due), petWorkWakeItemLimit))
+	for _, entry := range due[:min(len(due), petWorkWakeItemLimit)] {
+		items = append(items, entry.item)
 	}
-	return due, 0
+	return items, len(due) - len(items)
 }
 
 func petWakeItem(candidate petWorkCandidate, reason string) domain.PetWakeItem {
@@ -451,19 +513,18 @@ func petWorkDeltaMessage(english bool, items []domain.PetWakeItem, more int, rea
 	var b strings.Builder
 	if readErr != nil {
 		if english {
-			fmt.Fprintf(&b, "\n\nThe server could not read the inspection state (%s). Diagnose it with aha_pet_work_state; this wake confirms nothing.", truncateRunes(readErr.Error(), 200))
+			fmt.Fprintf(&b, "\n\nThe server could not read the inspection state (%s). Diagnose it with aha_pet_work_state. Other items keep their last known state until a full read; this failure is listed below as its own item.", truncateRunes(readErr.Error(), 200))
 		} else {
-			fmt.Fprintf(&b, "\n\n服务端没能读取巡检状态（%s）。用 aha_pet_work_state 诊断；本轮不确认任何事项。", truncateRunes(readErr.Error(), 200))
+			fmt.Fprintf(&b, "\n\n服务端没能读取巡检状态（%s）。用 aha_pet_work_state 诊断。其他事项保留上次读到的状态，等读取恢复再核对；这次读取故障作为单独一项列在下面。", truncateRunes(readErr.Error(), 200))
 		}
-		return b.String()
 	}
 	if len(items) == 0 {
-		return ""
+		return b.String()
 	}
 	if english {
-		b.WriteString("\n\nThis wake (new, changed, due or retried items only; the server confirms them when this Turn succeeds):")
+		b.WriteString("\n\nItems in this wake (the server confirms them when this Turn succeeds with no other input):")
 	} else {
-		b.WriteString("\n\n本轮事项（只列新出现、有变化、到期复查或重试的；本轮成功结束后由服务端确认）：")
+		b.WriteString("\n\n本轮事项（本轮成功结束、且没有混入其他输入时，由服务端确认）：")
 	}
 	for _, item := range items {
 		fmt.Fprintf(&b, "\n- [%s] %s %s", petWorkReasonText(english, item.Reason), petWorkKindText(english, item.Kind), item.Label)
@@ -473,6 +534,9 @@ func petWorkDeltaMessage(english bool, items []domain.PetWakeItem, more int, rea
 				separator = ": "
 			}
 			b.WriteString(separator + item.Detail)
+		}
+		if hold := petWorkHoldText(english, item.Hold); hold != "" {
+			b.WriteString(hold)
 		}
 		fmt.Fprintf(&b, " (key=%s)", item.Key)
 	}
@@ -486,10 +550,28 @@ func petWorkDeltaMessage(english bool, items []domain.PetWakeItem, more int, rea
 	return b.String()
 }
 
+// petWorkHoldText tells a changed item apart from a repeat: the item woke
+// the pet because something new happened, not to repeat the earlier action.
+func petWorkHoldText(english bool, hold string) string {
+	texts := map[string][2]string{
+		petWorkHoldApproval: {"（已有待处理审批：只处理新情况，别重复提审批）", " (an approval is pending: handle what is new, do not file it again)"},
+		petWorkHoldCooldown: {"（60 分钟内发过消息：只处理新情况，别重复催办）", " (messaged within 60 minutes: handle what is new, do not nudge again)"},
+	}
+	text, ok := texts[hold]
+	if !ok {
+		return ""
+	}
+	if english {
+		return text[1]
+	}
+	return text[0]
+}
+
 func petWorkReasonText(english bool, reason string) string {
 	texts := map[string][2]string{
 		petWorkReasonNew: {"新出现", "new"}, petWorkReasonChanged: {"有变化", "changed"},
 		petWorkReasonDue: {"到期复查", "due"}, petWorkReasonRetry: {"重试", "retry"},
+		petWorkReasonEvent: {"状态通知", "status update"}, petWorkReasonReclaim: {"恢复跟进后复核", "reclaimed"},
 	}
 	text, ok := texts[reason]
 	if !ok {
@@ -506,6 +588,7 @@ func petWorkKindText(english bool, kind string) string {
 		petWorkKindTask: {"任务", "Task"}, petWorkKindChannel: {"渠道", "channel"}, petWorkKindHealth: {"巡检健康", "health"},
 		petWorkKindNotification: {"通知", "notification"}, petWorkKindCorrection: {"owner 纠正", "Owner correction"},
 		petWorkKindLoop: {"开放闭环", "open loop"}, petWorkKindAgenda: {"议程", "agenda"},
+		petWorkKindReadError: {"巡检读取故障", "inspection read failure"},
 	}
 	text, ok := texts[kind]
 	if !ok {

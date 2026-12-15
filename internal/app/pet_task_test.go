@@ -170,7 +170,7 @@ func TestPetLiveInboxNotificationSources(t *testing.T) {
 	if err := database.UpsertPetTaskWatch(ctx, task.ID, "test watch", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	service.deliverPetTaskStatusMessage(task.ID, "watched task status note", false)
+	service.deliverPetTaskStatusMessage(task.ID, service.petTaskStatusWake(context.Background(), task.ID, "watched task status note"), false)
 	if err := service.submitTaskApprovalWake(ctx, task.ID, "approval resolved note"); err != nil {
 		t.Fatal(err)
 	}

@@ -147,7 +147,7 @@ func (s *Service) PetInsights(ctx context.Context, tokens PetInsightsTokenCounte
 		return PetInsights{}, err
 	}
 	result.Wakes.Turns = wakes.Started
-	if result.Wakes.Noop, err = s.petNoActionWakes(ctx, from, to, wakes.Noop); err != nil {
+	if result.Wakes.Noop, err = s.petNoActionWakes(ctx, from, to); err != nil {
 		return PetInsights{}, err
 	}
 	if result.Wakes.SilentSkipped, err = s.store.CountPetSilentInspections(ctx, petTaskID, from, to); err != nil {
@@ -320,38 +320,20 @@ func petReadCoreFile(root, relative string) string {
 	return string(data)
 }
 
-// petNoActionWakes counts wakes in [from, to) that ended with nothing done:
-// tracked wakes whose Turn succeeded without a recorded action, plus legacy
-// NOOP replies from before the first tracked wake.
-func (s *Service) petNoActionWakes(ctx context.Context, from, to time.Time, legacyInWindow int) (int, error) {
-	first, err := s.store.FirstPetWorkWakeAt(ctx, petTaskID)
+// petNoActionWakes counts the Turns started in [from, to) that ended with
+// nothing done. It counts Turns, the unit of the wake count beside it, in
+// the same window: legacy Turns from before per-item scheduling by their
+// NOOP reply, later ones by a tracked wake they settled without an action.
+func (s *Service) petNoActionWakes(ctx context.Context, from, to time.Time) (int, error) {
+	boundary, err := s.store.PetWorkLegacyBoundary(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if first.IsZero() {
-		return legacyInWindow, nil
-	}
-	legacy := 0
-	if first.After(from) {
-		end := to
-		if first.Before(end) {
-			end = first
-		}
-		counts, _, err := s.store.PetMainTurnsStartedInWindow(ctx, from, end, false)
-		if err != nil {
-			return 0, err
-		}
-		legacy = counts.Noop
-	}
-	tracked, err := s.store.PetWorkWakeCountsInWindow(ctx, petTaskID, from, to)
-	if err != nil {
-		return 0, err
-	}
-	return legacy + tracked.NoAction, nil
+	return s.store.PetMainTurnsWithNoActionInWindow(ctx, from, to, boundary)
 }
 
 // petTurnHadNoAction reads the structured outcome of the wake a Turn answered.
-// Reply text decides only for a Turn that finished before tracked wakes.
+// Reply text decides only for a legacy Turn from before per-item scheduling.
 func (s *Service) petTurnHadNoAction(ctx context.Context, reply store.PetLastReply, text string) bool {
 	wake, err := s.store.PetWorkWakeForTurn(ctx, petTaskID, reply.TurnID, reply.BatchID)
 	if err == nil {
@@ -361,10 +343,10 @@ func (s *Service) petTurnHadNoAction(ctx context.Context, reply store.PetLastRep
 		log.Printf("read pet wake outcome: %v", err)
 		return false
 	}
-	first, err := s.store.FirstPetWorkWakeAt(ctx, petTaskID)
+	boundary, err := s.store.PetWorkLegacyBoundary(ctx)
 	if err != nil {
-		log.Printf("read first pet wake: %v", err)
+		log.Printf("read pet wake boundary: %v", err)
 		return false
 	}
-	return (first.IsZero() || reply.FinishedAt.Before(first)) && petReplyIsNoop(text)
+	return reply.FinishedAt.Before(boundary) && petReplyIsNoop(text)
 }

@@ -93,7 +93,12 @@ type PetOpenTask struct {
 	OwnerQuestions int `json:"owner_questions,omitempty"`
 	// Followup is "handed_back" when the pet handed the Task's follow-up back
 	// to the Task itself: it stays listed but is no longer nudged.
-	Followup              string `json:"followup,omitempty"`
+	Followup string `json:"followup,omitempty"`
+	// Unwatched marks a Task the pet created or took over that has no
+	// watch: status notifications are off, but the pet still follows it up.
+	// Before hand-backs existed, unwatching was how the pet let go of a Task
+	// that follows itself up; such a Task needs an explicit hand_back.
+	Unwatched             bool `json:"unwatched,omitempty"`
 	lastPetMessageMinutes *int
 	approvalUnresolved    bool
 	pausedOrUnderReview   bool
@@ -609,9 +614,12 @@ func (state *PetWorkState) fitFollowedTaskDetails(limit int) {
 		if task.CreatedByPet {
 			continue
 		}
+		// Responsibility fields stay: a trimmed row must still say whether
+		// the pet follows the Task up.
 		reference := PetOpenTask{
 			ID: task.ID, Code: task.Code, Status: task.Status, LastTurnStatus: task.LastTurnStatus,
-			PendingApprovalID: task.PendingApprovalID,
+			PendingApprovalID: task.PendingApprovalID, NeedsAttention: task.NeedsAttention,
+			Followup: task.Followup, Unwatched: task.Unwatched,
 		}
 		state.OpenTaskDetailsTruncated = state.OpenTaskDetailsTruncated || *task != reference
 		*task = reference
@@ -648,6 +656,7 @@ type petOpenTaskCandidate struct {
 	domain.Task
 	createdByPet bool
 	handedBack   bool
+	watched      bool
 }
 
 // petOpenTaskCandidates is shared by the wake-up briefing and Web inspection.
@@ -668,7 +677,7 @@ func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string
 			continue
 		}
 		_, handedBack := handbacks[task.ID]
-		candidates = append(candidates, petOpenTaskCandidate{Task: task, createdByPet: createdByPet, handedBack: handedBack})
+		candidates = append(candidates, petOpenTaskCandidate{Task: task, createdByPet: createdByPet, handedBack: handedBack, watched: watched})
 		seen[task.ID] = true
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
@@ -777,6 +786,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		if task.handedBack {
 			item.Followup = domain.PetFollowupHandedBack
 		}
+		item.Unwatched = task.createdByPet && !task.watched && !task.handedBack
 		if opts.inspectionOnly {
 			item.pendingState = &pendingState
 			item.Status = string(task.Status)

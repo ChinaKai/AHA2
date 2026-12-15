@@ -236,6 +236,12 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	var reviews map[string][]store.PetCodeReviewLink
 	var finishes map[string]time.Time
 	var unresolved map[string]bool
+	// A handed-back Task follows itself up, so it is never shown as a
+	// stall for the pet to push; it is listed like any other waiting Task.
+	handbacks, err := s.store.PetTaskHandbacks(ctx)
+	if err != nil {
+		return PetDesk{}, err
+	}
 	recentCutoff := input.now.Add(-petDeskRecentWindow)
 	var recentSince time.Time
 	if len(recentIDs) > 0 {
@@ -355,7 +361,9 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 		if task.Status == domain.TaskWaitingUser {
 			wait := taskStuckOn(card.Lines)
 			need.StuckOn = wait.on
-			if idle, ok := taskStall(task, card, wait, turn, goalChanges[task.ID], input.now, false, unresolved[task.ID], false); ok {
+			if _, handedBack := handbacks[task.ID]; handedBack {
+				// Fall through to the ordinary waiting lists.
+			} else if idle, ok := taskStall(task, card, wait, turn, goalChanges[task.ID], input.now, false, unresolved[task.ID], false); ok {
 				desk.Stalled = append(desk.Stalled, idle)
 				continue
 			}

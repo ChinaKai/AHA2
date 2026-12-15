@@ -30,6 +30,10 @@ type PetWakeItem struct {
 	Reason      string `json:"reason,omitempty"`
 	// Detail is the item's own state in short form, e.g. why a Task is listed.
 	Detail string `json:"detail,omitempty"`
+	// Hold says why the pet should not repeat an action on this item even
+	// though it changed: "approval" (one is pending) or "message_cooldown"
+	// (the Task was messaged within the hour).
+	Hold string `json:"hold,omitempty"`
 	// RecheckSeconds is the fallback after a successful wake: work that needs
 	// pushing is looked at again even when nothing changed.
 	RecheckSeconds int64 `json:"recheck_seconds,omitempty"`

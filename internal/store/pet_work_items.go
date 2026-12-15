@@ -17,8 +17,10 @@ import (
 // successful wake confirmed, how it was handled and when to look again.
 // pet_work_wakes is the snapshot a wake carried; it is written in the same
 // transaction as the inbox row, so a wake is never confirmed for a version it
-// did not show. pet_task_handbacks records the Tasks whose follow-up the pet
-// handed back: they keep their creator and watch, but stop producing items.
+// did not show. pet_work_rechecks holds the rechecks the pet asked for during
+// a wake Turn; they take effect only when that Turn settles cleanly.
+// pet_task_handbacks records the Tasks whose follow-up was handed back: they
+// keep their creator and watch, but stop producing items.
 const (
 	PetWorkWakeQueued       = "queued"
 	PetWorkWakeAcknowledged = "acknowledged"
@@ -32,6 +34,12 @@ const (
 
 	petWorkRetryBase = 5 * time.Minute
 	petWorkRetryMax  = time.Hour
+
+	// Sources of next_check_at: the item's own fallback, the pet's recheck,
+	// and the one look after a reclaim.
+	PetWorkNextCheckPolicy  = "policy"
+	PetWorkNextCheckAgent   = "agent"
+	PetWorkNextCheckReclaim = "reclaim"
 
 	PetTaskHandedBackEvent = "task_handed_back"
 	PetTaskReclaimedEvent  = "task_reclaimed"
@@ -67,6 +75,8 @@ func (s *Store) migratePetWorkItems(ctx context.Context) error {
 			next_check_set_at TEXT NOT NULL DEFAULT '',
 			failures INTEGER NOT NULL DEFAULT 0,
 			retry_at TEXT NOT NULL DEFAULT '',
+			changed_at TEXT NOT NULL DEFAULT '',
+			hold_fingerprint TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS pet_work_wakes(
@@ -84,6 +94,14 @@ func (s *Store) migratePetWorkItems(ctx context.Context) error {
 		CREATE INDEX IF NOT EXISTS idx_pet_work_wakes_queued ON pet_work_wakes(task_id, created_at) WHERE status='queued';
 		CREATE INDEX IF NOT EXISTS idx_pet_work_wakes_created ON pet_work_wakes(rtrim(created_at,'Z'));
 		CREATE INDEX IF NOT EXISTS idx_pet_work_wakes_turn ON pet_work_wakes(turn_id) WHERE turn_id<>'';
+		CREATE TABLE IF NOT EXISTS pet_work_rechecks(
+			turn_id TEXT NOT NULL,
+			item_key TEXT NOT NULL,
+			fingerprint TEXT NOT NULL,
+			next_check_at TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			PRIMARY KEY(turn_id,item_key)
+		);
 		CREATE TABLE IF NOT EXISTS pet_task_handbacks(
 			task_id TEXT PRIMARY KEY,
 			actor TEXT NOT NULL,
@@ -92,60 +110,23 @@ func (s *Store) migratePetWorkItems(ctx context.Context) error {
 		);`); err != nil {
 		return err
 	}
-	if err := migrateUnwatchedPetTasksTx(ctx, tx, time.Now().UTC()); err != nil {
-		return err
-	}
+	// No Task is handed back here. A missing watch row is no evidence that
+	// the pet let go of a Task: auto-watch writes can fail, the Owner can
+	// remove a follow, an ignore can be lifted, and completion drops the
+	// watch before a reopen. Those Tasks keep the pet's follow-up; a
+	// hand-back only comes from an explicit hand_back or the Owner.
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(196,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// petMigrationHandbackNote marks rows written by the one-time upgrade, so the
-// Owner can tell them from a hand-back the pet or the Owner chose later.
-const petMigrationHandbackNote = "unwatched_before_handback"
-
-// migrateUnwatchedPetTasksTx runs once with v196. Before hand-backs existed,
-// the only way the pet could let go of a Task it created was to unwatch it,
-// and the inspection kept nudging such a Task anyway. Exactly those Tasks are
-// handed back: created or taken over by the pet, still open, and with no watch
-// row at all. A followed or ignored Task, a Task the pet did not create and
-// every terminal Task are left as they are. Each row also gets a pet event, so
-// the Owner can see and undo the migration per Task.
-func migrateUnwatchedPetTasksTx(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT t.id FROM tasks t
-		WHERE t.id<>? AND t.status NOT IN ('completed','cancelled')
-		  AND t.id IN (SELECT detail FROM pet_events WHERE detail<>'' AND (kind='task_created' OR (kind='task_takeover' AND actor='pet')))
-		  AND NOT EXISTS (SELECT 1 FROM pet_task_watches w WHERE w.task_id=t.id)
-		  AND NOT EXISTS (SELECT 1 FROM pet_task_handbacks h WHERE h.task_id=t.id)
-		ORDER BY t.id`, domain.PetTaskID)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if _, err := handBackPetTaskTx(ctx, tx, id, "aha", petMigrationHandbackNote, now); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// PetWorkObservation is one item the inspection sees now.
+// PetWorkObservation is one item the inspection sees now. Hold is set while
+// the item waits for a result event (an approval); the version it held at is
+// remembered so that only a change from it wakes the pet.
 type PetWorkObservation struct {
 	Key, Kind, Subject, Label, Reasons, Fingerprint string
+	Hold                                            bool
 }
 
 // PetWorkItem is the persisted state of one item.
@@ -158,22 +139,67 @@ type PetWorkItem struct {
 	NextCheckAt                                     time.Time
 	NextCheckSource                                 string
 	NextCheckSetAt                                  time.Time
-	Failures                                        int
-	RetryAt                                         time.Time
+	// Failures and RetryAt always belong to Fingerprint: a new version
+	// clears them, and a failure of an older version is not counted.
+	Failures int
+	RetryAt  time.Time
+	// ChangedAt is when the current version was first seen.
+	ChangedAt       time.Time
+	HoldFingerprint string
 }
 
 const petWorkItemColumns = `item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,absent_since,
-	handled_fingerprint,handled_at,handled_turn_id,disposition,next_check_at,next_check_source,next_check_set_at,failures,retry_at`
+	handled_fingerprint,handled_at,handled_turn_id,disposition,next_check_at,next_check_source,next_check_set_at,failures,retry_at,
+	changed_at,hold_fingerprint`
 
 func scanPetWorkItem(scanner interface{ Scan(...any) error }) (PetWorkItem, error) {
 	var item PetWorkItem
-	var first, last, absent, handled, next, nextSet, retry string
+	var first, last, absent, handled, next, nextSet, retry, changed string
 	err := scanner.Scan(&item.Key, &item.Kind, &item.Subject, &item.Label, &item.Reasons, &item.Fingerprint,
 		&first, &last, &absent, &item.HandledFingerprint, &handled, &item.HandledTurnID, &item.Disposition,
-		&next, &item.NextCheckSource, &nextSet, &item.Failures, &retry)
+		&next, &item.NextCheckSource, &nextSet, &item.Failures, &retry, &changed, &item.HoldFingerprint)
 	item.FirstSeenAt, item.LastSeenAt, item.AbsentSince = parseTime(first), parseTime(last), parseTime(absent)
 	item.HandledAt, item.NextCheckAt, item.NextCheckSetAt, item.RetryAt = parseTime(handled), parseTime(next), parseTime(nextSet), parseTime(retry)
+	item.ChangedAt = parseTime(changed)
+	if item.ChangedAt.IsZero() {
+		item.ChangedAt = item.FirstSeenAt
+	}
 	return item, err
+}
+
+// upsertPetWorkItemTx records one observation. A different fingerprint is a
+// new version: it gets a new changed_at and clears the old version's
+// failures and retry time, so a backoff never holds back a new situation.
+// keepHold leaves the hold baseline alone (a wake snapshot does not know it).
+// Otherwise the baseline is set when a hold begins: the confirmed version if
+// there is one, else the version seen now; it is cleared when the hold ends.
+func upsertPetWorkItemTx(ctx context.Context, tx *sql.Tx, item PetWorkObservation, now time.Time, keepHold bool) error {
+	stamp := timeString(now)
+	hold := 0
+	if item.Hold {
+		hold = 1
+	}
+	if keepHold {
+		hold = -1
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO pet_work_items(item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,changed_at,hold_fingerprint,updated_at)
+		VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?7,CASE WHEN ?8=1 THEN ?6 ELSE '' END,?7)
+		ON CONFLICT(item_key) DO UPDATE SET kind=excluded.kind,subject_id=excluded.subject_id,label=excluded.label,
+			reasons=excluded.reasons,
+			failures=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint THEN 0 ELSE pet_work_items.failures END,
+			retry_at=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint THEN '' ELSE pet_work_items.retry_at END,
+			changed_at=CASE WHEN pet_work_items.fingerprint<>excluded.fingerprint OR pet_work_items.changed_at='' THEN excluded.changed_at
+				ELSE pet_work_items.changed_at END,
+			hold_fingerprint=CASE
+				WHEN ?8=-1 THEN pet_work_items.hold_fingerprint
+				WHEN ?8=0 THEN ''
+				WHEN pet_work_items.hold_fingerprint<>'' THEN pet_work_items.hold_fingerprint
+				WHEN pet_work_items.handled_fingerprint<>'' THEN pet_work_items.handled_fingerprint
+				ELSE excluded.fingerprint END,
+			fingerprint=excluded.fingerprint,last_seen_at=excluded.last_seen_at,absent_since='',updated_at=excluded.updated_at`,
+		item.Key, item.Kind, item.Subject, item.Label, item.Reasons, item.Fingerprint, stamp, hold)
+	return err
 }
 
 type petWorkItemQueryer interface {
@@ -232,13 +258,7 @@ func (s *Store) SyncPetWorkItems(ctx context.Context, now time.Time, observed []
 			continue
 		}
 		seen[item.Key] = true
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO pet_work_items(item_key,kind,subject_id,label,reasons,fingerprint,first_seen_at,last_seen_at,updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(item_key) DO UPDATE SET kind=excluded.kind,subject_id=excluded.subject_id,label=excluded.label,
-				reasons=excluded.reasons,fingerprint=excluded.fingerprint,last_seen_at=excluded.last_seen_at,
-				absent_since='',updated_at=excluded.updated_at`,
-			item.Key, item.Kind, item.Subject, item.Label, item.Reasons, item.Fingerprint, stamp, stamp, stamp); err != nil {
+		if err := upsertPetWorkItemTx(ctx, tx, item, now, false); err != nil {
 			return nil, err
 		}
 	}
@@ -256,15 +276,56 @@ func (s *Store) SyncPetWorkItems(ctx context.Context, now time.Time, observed []
 	return current, tx.Commit()
 }
 
-// RecheckPetWorkItem is the pet's structured "look at this again later". It
-// handles the version present now and schedules one more look at `at`. A
-// change before then still wakes the pet. It reports whether the item exists.
-func (s *Store) RecheckPetWorkItem(ctx context.Context, key string, at, now time.Time) (PetWorkItem, error) {
+// ObservePetWorkItem records a single item without touching the others. It
+// is for an inspection that could not read its state: the items it would
+// have listed keep their last known versions until a complete read.
+func (s *Store) ObservePetWorkItem(ctx context.Context, now time.Time, item PetWorkObservation) (PetWorkItem, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return PetWorkItem{}, err
 	}
 	defer tx.Rollback()
+	if err := upsertPetWorkItemTx(ctx, tx, item, now, false); err != nil {
+		return PetWorkItem{}, err
+	}
+	items, err := petWorkItemsTx(ctx, tx, ` WHERE item_key=?`, item.Key)
+	if err != nil {
+		return PetWorkItem{}, err
+	}
+	return items[item.Key], tx.Commit()
+}
+
+// ErrPetRecheckOutsideWake rejects a recheck asked for outside a Turn that
+// answers a tracked wake: only such a Turn can settle it cleanly.
+var ErrPetRecheckOutsideWake = errors.New("recheck outside an inspection wake")
+
+// RegisterPetWorkRecheck records the pet's "look at this again at `at`"
+// for the version present now, bound to the running Turn. Nothing changes
+// until that Turn ends: if it succeeds with nothing but server wakes as
+// input, the version counts as handled until `at`; otherwise the request is
+// dropped. sql.ErrNoRows means the item is not present.
+func (s *Store) RegisterPetWorkRecheck(ctx context.Context, turnID, key string, at, now time.Time) (PetWorkItem, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PetWorkItem{}, err
+	}
+	defer tx.Rollback()
+	var batchID, status string
+	if err := tx.QueryRowContext(ctx, `SELECT inbox_batch_id,status FROM turns WHERE id=?`, turnID).Scan(&batchID, &status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PetWorkItem{}, ErrPetRecheckOutsideWake
+		}
+		return PetWorkItem{}, err
+	}
+	var tracked bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pet_work_wakes w JOIN agent_inbox i ON i.id=w.inbox_id
+		WHERE w.status='queued' AND ((?1<>'' AND i.batch_id=?1) OR (i.delivered_turn_id<>'' AND i.delivered_turn_id=?2)))`,
+		batchID, turnID).Scan(&tracked); err != nil {
+		return PetWorkItem{}, err
+	}
+	if !tracked || domain.TurnStatus(status).Terminal() {
+		return PetWorkItem{}, ErrPetRecheckOutsideWake
+	}
 	items, err := petWorkItemsTx(ctx, tx, ` WHERE item_key=? AND absent_since=''`, key)
 	if err != nil {
 		return PetWorkItem{}, err
@@ -273,15 +334,12 @@ func (s *Store) RecheckPetWorkItem(ctx context.Context, key string, at, now time
 	if !ok {
 		return PetWorkItem{}, sql.ErrNoRows
 	}
-	stamp := timeString(now)
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE pet_work_items SET handled_fingerprint=fingerprint,handled_at=?,handled_turn_id='',disposition=?,
-			next_check_at=?,next_check_source='agent',next_check_set_at=?,failures=0,retry_at='',updated_at=?
-		WHERE item_key=?`, stamp, PetWorkDispositionDeferred, timeString(at), stamp, stamp, key); err != nil {
+		INSERT INTO pet_work_rechecks(turn_id,item_key,fingerprint,next_check_at,created_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(turn_id,item_key) DO UPDATE SET fingerprint=excluded.fingerprint,next_check_at=excluded.next_check_at,
+			created_at=excluded.created_at`, turnID, key, item.Fingerprint, timeString(at), timeString(now)); err != nil {
 		return PetWorkItem{}, err
 	}
-	item.HandledFingerprint, item.HandledAt, item.HandledTurnID, item.Disposition = item.Fingerprint, now, "", PetWorkDispositionDeferred
-	item.NextCheckAt, item.NextCheckSource, item.NextCheckSetAt, item.Failures, item.RetryAt = at, "agent", now, 0, time.Time{}
 	return item, tx.Commit()
 }
 
@@ -297,10 +355,24 @@ func insertPetWorkWakeTx(ctx context.Context, tx *sql.Tx, inbox domain.AgentInbo
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO pet_work_wakes(inbox_id,task_id,wake_kind,items_json,status,created_at)
-		VALUES(?,?,?,?,?,?)`, inbox.ID, inbox.TaskID, wake.Kind, string(data), PetWorkWakeQueued, timeString(inbox.CreatedAt))
-	return err
+		VALUES(?,?,?,?,?,?)`, inbox.ID, inbox.TaskID, wake.Kind, string(data), PetWorkWakeQueued, timeString(inbox.CreatedAt)); err != nil {
+		return err
+	}
+	// Every item a wake shows exists from this moment, so even the first
+	// status wake about a Task can be rechecked, backed off and confirmed.
+	for _, item := range items {
+		if item.Key == "" || item.Fingerprint == "" {
+			continue
+		}
+		if err := upsertPetWorkItemTx(ctx, tx, PetWorkObservation{
+			Key: item.Key, Kind: item.Kind, Subject: item.Subject, Label: item.Label, Reasons: item.Detail, Fingerprint: item.Fingerprint,
+		}, inbox.CreatedAt, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PetWorkWakeResult is the settled outcome of one tracked wake.
@@ -345,7 +417,115 @@ func (s *Store) ReconcilePetWorkWakes(ctx context.Context, taskID string, now ti
 			settled = append(settled, result)
 		}
 	}
-	return settled, nil
+	return settled, s.settlePetWorkRechecks(ctx, taskID)
+}
+
+// settlePetWorkRechecks applies or drops the rechecks of Turns that ended.
+// A recheck counts only when its Turn succeeded and took nothing but server
+// wakes as input (its batch and anything injected while it ran), with at
+// least one tracked wake among them. Then the version the pet saw when it
+// asked counts as handled until the time it asked for. A failed,
+// interrupted, cancelled or mixed Turn drops the request: the item stays as
+// it was, and the earlier confirmation, if any, is untouched.
+func (s *Store) settlePetWorkRechecks(ctx context.Context, taskID string) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT r.turn_id,COALESCE(t.status,'') FROM pet_work_rechecks r LEFT JOIN turns t ON t.id=r.turn_id
+		WHERE t.id IS NULL OR t.task_id=?`, taskID)
+	if err != nil {
+		return err
+	}
+	var ended []string
+	for rows.Next() {
+		var turnID, status string
+		if err := rows.Scan(&turnID, &status); err != nil {
+			rows.Close()
+			return err
+		}
+		if status == "" || domain.TurnStatus(status).Terminal() {
+			ended = append(ended, turnID)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, turnID := range ended {
+		if err := s.settlePetTurnRechecks(ctx, turnID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) settlePetTurnRechecks(ctx context.Context, turnID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var taskID, status, batchID, finished string
+	err = tx.QueryRowContext(ctx, `SELECT task_id,status,inbox_batch_id,finished_at FROM turns WHERE id=?`, turnID).
+		Scan(&taskID, &status, &batchID, &finished)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	clean := err == nil && status == string(domain.TurnSucceeded) && batchID != ""
+	if clean {
+		var mixed, tracked bool
+		if err := tx.QueryRowContext(ctx, petWakeMixedInputQuery,
+			taskID, batchID, domain.PetWakeSourceKind, taskID, turnID, domain.PetWakeSourceKind).Scan(&mixed); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pet_work_wakes w JOIN agent_inbox i ON i.id=w.inbox_id
+			WHERE i.task_id=? AND i.batch_id=?)`, taskID, batchID).Scan(&tracked); err != nil {
+			return err
+		}
+		clean = !mixed && tracked
+	}
+	if clean {
+		type recheck struct{ key, fingerprint, at string }
+		rows, err := tx.QueryContext(ctx, `SELECT item_key,fingerprint,next_check_at FROM pet_work_rechecks WHERE turn_id=?`, turnID)
+		if err != nil {
+			return err
+		}
+		var rechecks []recheck
+		for rows.Next() {
+			var item recheck
+			if err := rows.Scan(&item.key, &item.fingerprint, &item.at); err != nil {
+				rows.Close()
+				return err
+			}
+			rechecks = append(rechecks, item)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		handledAt := parseTime(finished)
+		for _, item := range rechecks {
+			current, err := petWorkItemsTx(ctx, tx, ` WHERE item_key=?`, item.key)
+			if err != nil {
+				return err
+			}
+			row, exists := current[item.key]
+			if !exists || row.HandledAt.After(handledAt) {
+				continue
+			}
+			// The failures belong to the current version; only clear them
+			// when that is the version being deferred.
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE pet_work_items SET handled_fingerprint=?1,handled_at=?2,handled_turn_id=?3,disposition=?4,
+					next_check_at=?5,next_check_source=?6,next_check_set_at=?2,
+					failures=CASE WHEN fingerprint=?1 THEN 0 ELSE failures END,
+					retry_at=CASE WHEN fingerprint=?1 THEN '' ELSE retry_at END,updated_at=?2
+				WHERE item_key=?7`, item.fingerprint, timeString(handledAt), turnID, PetWorkDispositionDeferred,
+				item.at, PetWorkNextCheckAgent, item.key); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pet_work_rechecks WHERE turn_id=?`, turnID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // petWakeMixedInputQuery finds any input other than a server wake in the
@@ -545,7 +725,7 @@ func acknowledgePetWorkItemsTx(ctx context.Context, tx *sql.Tx, wake PetWorkWake
 		if exists && current.HandledAt.After(handledAt) {
 			continue
 		}
-		if exists && current.NextCheckSource == "agent" && !current.NextCheckSetAt.Before(wake.CreatedAt) {
+		if exists && current.NextCheckSource == PetWorkNextCheckAgent && !current.NextCheckSetAt.Before(wake.CreatedAt) {
 			continue
 		}
 		disposition := PetWorkDispositionSeen
@@ -568,10 +748,14 @@ func acknowledgePetWorkItemsTx(ctx context.Context, tx *sql.Tx, wake PetWorkWake
 			}
 			continue
 		}
+		// The backoff belongs to the current version; a late confirmation
+		// of an older one leaves it alone.
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE pet_work_items SET handled_fingerprint=?,handled_at=?,handled_turn_id=?,disposition=?,
-				next_check_at=?,next_check_source=?,next_check_set_at=?,failures=0,retry_at='',updated_at=?
-			WHERE item_key=?`,
+			UPDATE pet_work_items SET handled_fingerprint=?1,handled_at=?2,handled_turn_id=?3,disposition=?4,
+				next_check_at=?5,next_check_source=?6,next_check_set_at=?7,
+				failures=CASE WHEN fingerprint=?1 THEN 0 ELSE failures END,
+				retry_at=CASE WHEN fingerprint=?1 THEN '' ELSE retry_at END,updated_at=?8
+			WHERE item_key=?9`,
 			item.Fingerprint, stamp, wake.TurnID, disposition, next, petNextCheckSource(next), stamp, stamp, item.Key); err != nil {
 			return err
 		}
@@ -583,11 +767,13 @@ func petNextCheckSource(next string) string {
 	if next == "" {
 		return ""
 	}
-	return "policy"
+	return PetWorkNextCheckPolicy
 }
 
 // backOffPetWorkItemsTx keeps the items pending but delays the retry, so a
 // model that keeps failing does not burn the hourly budget on one item set.
+// The backoff belongs to the version that failed: a failure that settles
+// after the item already changed is not counted against the new version.
 func backOffPetWorkItemsTx(ctx context.Context, tx *sql.Tx, items []domain.PetWakeItem, finished time.Time) error {
 	for _, item := range items {
 		rows, err := petWorkItemsTx(ctx, tx, ` WHERE item_key=?`, item.Key)
@@ -595,7 +781,7 @@ func backOffPetWorkItemsTx(ctx context.Context, tx *sql.Tx, items []domain.PetWa
 			return err
 		}
 		current, exists := rows[item.Key]
-		if !exists {
+		if !exists || current.Fingerprint != item.Fingerprint {
 			continue
 		}
 		failures := current.Failures + 1
@@ -629,34 +815,35 @@ func (s *Store) PetWorkWakeForTurn(ctx context.Context, taskID, turnID, batchID 
 	return result, nil
 }
 
-// FirstPetWorkWakeAt is when structured wakes began. Reply text before it is
-// legacy data whose NOOP prefix is still honoured for display and counts.
-func (s *Store) FirstPetWorkWakeAt(ctx context.Context, taskID string) (time.Time, error) {
-	var created sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT MIN(created_at) FROM pet_work_wakes WHERE task_id=?`, taskID).Scan(&created)
-	if err != nil || !created.Valid {
-		return time.Time{}, err
+// PetWorkLegacyBoundary is when this database started scheduling wakes per
+// item: the time schema v196 was applied. A pet Turn that started before it
+// is legacy data whose NOOP prefix still counts; nothing after it does, not
+// even an Owner chat reply. A new database has no legacy Turns at all.
+func (s *Store) PetWorkLegacyBoundary(ctx context.Context) (time.Time, error) {
+	var applied string
+	err := s.db.QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version=196`).Scan(&applied)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
 	}
-	return parseTime(created.String), nil
+	return parseTime(applied), err
 }
 
-// PetWorkWakeCounts summarizes tracked wakes created in [from, to).
-type PetWorkWakeCounts struct {
-	Total, Acknowledged, NoAction, Failed int
-}
+// petMainTurnNoActionQuery counts the pet's Main Turns that started in the
+// window and ended with nothing done. It counts Turns, like the wake count
+// it is shown next to, so it can never exceed it: one Turn that answered
+// several wakes is one Turn. Before the boundary a NOOP reply decides; after
+// it, a Turn settled a tracked wake as acknowledged with no recorded action.
+const petMainTurnNoActionQuery = `SELECT COUNT(*)` + petMainTurnWindowFilter + `
+	AND CASE WHEN rtrim(started_at,'Z')<rtrim(?3,'Z') THEN ` + petMainTurnIsNoop + `
+		ELSE EXISTS(SELECT 1 FROM pet_work_wakes w WHERE w.turn_id=turns.id AND w.turn_id<>''
+			AND w.status='acknowledged' AND w.actions=0) END`
 
-const petWorkWakeWindowQuery = `SELECT COUNT(*),
-	COALESCE(SUM(status='acknowledged'),0),
-	COALESCE(SUM(status='acknowledged' AND actions=0),0),
-	COALESCE(SUM(status='failed'),0)
-	FROM pet_work_wakes INDEXED BY idx_pet_work_wakes_created
-	WHERE rtrim(created_at,'Z')>=rtrim(?,'Z') AND rtrim(created_at,'Z')<rtrim(?,'Z') AND task_id=?`
-
-func (s *Store) PetWorkWakeCountsInWindow(ctx context.Context, taskID string, from, to time.Time) (PetWorkWakeCounts, error) {
-	var counts PetWorkWakeCounts
-	err := s.db.QueryRowContext(ctx, petWorkWakeWindowQuery, timeString(from), timeString(to), taskID).
-		Scan(&counts.Total, &counts.Acknowledged, &counts.NoAction, &counts.Failed)
-	return counts, err
+// PetMainTurnsWithNoActionInWindow counts the pet's Main Turns started in
+// [from, to) that ended with nothing done; see petMainTurnNoActionQuery.
+func (s *Store) PetMainTurnsWithNoActionInWindow(ctx context.Context, from, to, legacyBoundary time.Time) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, petMainTurnNoActionQuery, timeString(from), timeString(to), timeString(legacyBoundary)).Scan(&count)
+	return count, err
 }
 
 // PetTaskHandbacks returns every Task whose follow-up was handed back.
@@ -704,17 +891,16 @@ func handBackPetTaskTx(ctx context.Context, tx *sql.Tx, taskID, actor, note stri
 	if count, err := result.RowsAffected(); err != nil || count == 0 {
 		return false, err
 	}
-	status := actor
-	if note == petMigrationHandbackNote {
-		status = "migrated"
-	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO pet_events(id,at,actor,kind,detail,status) VALUES(?,?,?,?,?,?)`,
-		domain.NewID("pet_event"), timeString(at), actor, PetTaskHandedBackEvent, taskID, status)
+		domain.NewID("pet_event"), timeString(at), actor, PetTaskHandedBackEvent, taskID, actor)
 	return err == nil, err
 }
 
-// ReclaimPetTask returns a handed-back Task to the pet's follow-up.
-func (s *Store) ReclaimPetTask(ctx context.Context, taskID, actor string, at time.Time) (bool, error) {
+// ReclaimPetTask returns a handed-back Task to the pet's follow-up. A
+// remembered item of the Task (itemKey) is due once more right away, so the
+// pet looks at it again even when nothing changed while it was handed back;
+// a forgotten one comes back as new anyway.
+func (s *Store) ReclaimPetTask(ctx context.Context, taskID, itemKey, actor string, at time.Time) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -730,6 +916,12 @@ func (s *Store) ReclaimPetTask(ctx context.Context, taskID, actor string, at tim
 	if _, err := tx.ExecContext(ctx, `INSERT INTO pet_events(id,at,actor,kind,detail,status) VALUES(?,?,?,?,?,?)`,
 		domain.NewID("pet_event"), timeString(at), actor, PetTaskReclaimedEvent, taskID, actor); err != nil {
 		return false, err
+	}
+	if itemKey != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE pet_work_items SET next_check_at=?1,next_check_source=?2,next_check_set_at=?1,updated_at=?1
+			WHERE item_key=?3`, timeString(at), PetWorkNextCheckReclaim, itemKey); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
 }

@@ -32,6 +32,7 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		DROP TABLE onboarding_creates;
 		DROP TABLE pet_work_items;
 		DROP TABLE pet_work_wakes;
+		DROP TABLE pet_work_rechecks;
 		DROP TABLE pet_task_handbacks;
 		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196);`); err != nil {
 		t.Fatal(err)

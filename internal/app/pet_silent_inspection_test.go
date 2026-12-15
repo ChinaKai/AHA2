@@ -16,7 +16,8 @@ import (
 )
 
 // A first sighting of each kind of work is due unless it waits for an
-// approval's result or the message cooldown.
+// approval's result. The message cooldown does not hide a first sighting; it
+// marks it so the pet does not nudge again.
 func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 	recent, boundary := petTaskMessageCooldownMinutes-1, petTaskMessageCooldownMinutes
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -35,8 +36,8 @@ func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 		{name: "unread notification", change: func(s *PetWorkState) { s.Notifications = []PetNotification{{}} }, want: true},
 		{name: "stuck task", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{}} }, want: true},
 		{name: "stuck pending approval", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{PendingApprovalID: "approval"}} }},
-		{name: "stuck cooldown", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{LastPetMessageMinutes: &recent}} }},
-		{name: "stalled cooldown", change: func(s *PetWorkState) { s.StalledTasks = []PetStalledTask{{LastPetMessageMinutes: &recent}} }},
+		{name: "stuck cooldown", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{LastPetMessageMinutes: &recent}} }, want: true},
+		{name: "stalled cooldown", change: func(s *PetWorkState) { s.StalledTasks = []PetStalledTask{{LastPetMessageMinutes: &recent}} }, want: true},
 		{name: "stalled cooldown expired", change: func(s *PetWorkState) {
 			s.StalledTasks = []PetStalledTask{{LastPetMessageMinutes: &boundary}}
 		}, want: true},
@@ -49,7 +50,7 @@ func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 		}},
 		{name: "pet blocked during cooldown", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "blocked", lastPetMessageMinutes: &recent}}
-		}},
+		}, want: true},
 		{name: "pet awaiting review", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "waiting_user", pausedOrUnderReview: true}}
 		}},
@@ -64,9 +65,13 @@ func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 			if tc.change != nil {
 				tc.change(&state)
 			}
-			due, _ := petDueWorkItems(petWorkCandidates(state, now), map[string]store.PetWorkItem{}, now)
+			candidates := petWorkCandidates(state, now)
+			due, _ := petDueWorkItems(candidates, petWorkSynced(candidates, now), now)
 			if got := len(due) > 0; got != tc.want {
 				t.Fatalf("due = %+v, want due=%v", due, tc.want)
+			}
+			if strings.Contains(tc.name, "cooldown") && tc.want && due[0].Hold == "" && !strings.Contains(tc.name, "expired") {
+				t.Fatalf("a wake during the cooldown is not marked: %+v", due)
 			}
 		})
 	}

@@ -38,12 +38,16 @@ follows it up. `hand_back` with `task_id` stops the autonomous inspection from
 nudging a Task that moves on its own, such as a resident Task that receives
 group messages itself; the Task, its watch, channels and hardware are not
 touched, and it stays in `open_tasks` with `followup: "handed_back"`.
-`reclaim` undoes it. Without `view_tasks` the pet may only hand back Tasks it
+`reclaim` undoes it and has the next inspection look at the Task once more.
+Without `view_tasks` the pet may only hand back, reclaim or recheck Tasks it
 created. `recheck` with `item` (a key from the wake or from `work_items` in
-`aha_pet_work_state`) and `minutes` (10 to 10080) marks the item's current
-version handled and wakes the pet again after that time; a change still
-wakes it earlier. The Owner uses `PATCH /api/v1/pet/watches/{task}` with
-`{"handed_back": true|false}`.
+`aha_pet_work_state`) and `minutes` (10 to 10080) only works inside an
+inspection wake Turn: it is bound to that Turn and to the version seen now,
+and when the Turn succeeds with nothing but server wakes as input, that
+version counts as handled until the time asked for. A failed, interrupted or
+mixed Turn drops it. A change still wakes the pet earlier. The Owner uses
+`PATCH /api/v1/pet/watches/{task}` with `{"handed_back": true|false}` or
+`{"ignored": true|false}`, one switch per request.
 
 Ordinary project Tasks use `aha2_knowledge.knowledge_submit` or
 `POST /api/v1/agent/knowledge/entries` with `mode: "move"` or

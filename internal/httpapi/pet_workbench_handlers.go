@@ -78,12 +78,14 @@ func (s *Server) deletePetWatch(writer http.ResponseWriter, request *http.Reques
 
 func (s *Server) updatePetWatch(writer http.ResponseWriter, request *http.Request) {
 	// ignored is the Owner's hold on notifications and nudges; handed_back
-	// only stops the pet's follow-up. Either or both may be sent.
+	// only stops the pet's follow-up. They are separate switches, so a
+	// request sets exactly one: a combined request could fail halfway after
+	// the first had already been written.
 	var input struct {
 		Ignored    *bool `json:"ignored"`
 		HandedBack *bool `json:"handed_back"`
 	}
-	if err := decodeJSON(request, &input); err != nil || (input.Ignored == nil && input.HandedBack == nil) {
+	if err := decodeJSON(request, &input); err != nil || (input.Ignored == nil) == (input.HandedBack == nil) {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}

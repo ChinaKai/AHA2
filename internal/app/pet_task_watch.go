@@ -85,7 +85,9 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	if err := s.store.MarkPetTaskWatchNotified(ctx, task.ID, string(change.To), turn.ID, s.now().UTC()); err != nil {
 		return
 	}
-	message := s.petTaskStatusMessage(ctx, task, change.To, turn)
+	// The Task's item is read now, with the message, so the wake confirms
+	// the version this notification describes even if delivery waits.
+	note := s.petTaskStatusWake(ctx, task.ID, s.petTaskStatusMessage(ctx, task, change.To, turn))
 	assistant, err := s.petAssistant(ctx)
 	if err != nil || !assistant.PetEnabled {
 		return
@@ -97,15 +99,36 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	if petQuietNow(assistant, now) && (change.To == domain.TaskCompleted || change.To == domain.TaskCancelled) {
 		delay := petQuietRemaining(assistant, now)
 		if delay > 0 {
-			time.AfterFunc(delay, func() { s.deliverPetTaskStatusMessage(task.ID, message, removeWatch) })
+			time.AfterFunc(delay, func() { s.deliverPetTaskStatusMessage(task.ID, note, removeWatch) })
 			return
 		}
 	}
-	go s.deliverPetTaskStatusMessage(task.ID, message, removeWatch)
+	go s.deliverPetTaskStatusMessage(task.ID, note, removeWatch)
 }
 
-func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatch bool) {
-	if s == nil || strings.TrimSpace(message) == "" {
+// petStatusWake is a status notification with the Task item it shows.
+type petStatusWake struct {
+	message string
+	wake    domain.PetWake
+}
+
+// petTaskStatusWake reads the Task's item once and lists it in the message,
+// so the text and the version the wake confirms come from the same read. A
+// later change is a newer version that the inspection still wakes for.
+func (s *Service) petTaskStatusWake(ctx context.Context, taskID, message string) petStatusWake {
+	note := petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+	items, err := s.petTaskWakeItems(ctx, taskID)
+	if err != nil {
+		log.Printf("read watched task work item: %v", err)
+		return note
+	}
+	note.wake.Tracked, note.wake.Items = true, items
+	note.message += petWorkDeltaMessage(s.petUsesEnglish(ctx), items, 0, nil)
+	return note
+}
+
+func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake, removeWatch bool) {
+	if s == nil || strings.TrimSpace(note.message) == "" {
 		return
 	}
 	s.mu.Lock()
@@ -115,14 +138,6 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 		return
 	}
 	ctx := context.Background()
-	// The wake carries the Task's work item as of now, so the inspection does
-	// not wake the pet again for the change this notification shows.
-	wake := domain.PetWake{Kind: domain.PetWakeTaskStatus}
-	if items, err := s.petTaskWakeItems(ctx, taskID); err == nil {
-		wake.Tracked, wake.Items = true, items
-	} else {
-		log.Printf("read watched task work item: %v", err)
-	}
 	// An Owner ignore and a status wake serialize through enqueue and terminal
 	// cleanup, including when delivery was deferred during quiet hours.
 	s.petTaskMu.Lock()
@@ -130,7 +145,7 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.IsIgnored() {
 		return
 	}
-	if _, err := s.submitPetWakeLocked(ctx, message, false, wake); err != nil {
+	if _, err := s.submitPetWakeLocked(ctx, note.message, false, note.wake); err != nil {
 		if !errors.Is(err, errPetDisabled) {
 			log.Printf("notify pet task about watched task status: %v", err)
 		}
@@ -305,7 +320,9 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 			reason = petWatchReasonIgnored
 		}
 		_, handedBack := handbacks[task.ID]
-		if !hasWatch && (task.Status.Terminal() || !ordinaryProjects[task.ProjectID]) {
+		// A handed-back Task stays visible, even failed and without a
+		// watch, so the Owner can see and undo the hand-back.
+		if !hasWatch && !handedBack && (task.Status.Terminal() || !ordinaryProjects[task.ProjectID]) {
 			continue
 		}
 		updatedAt := task.UpdatedAt

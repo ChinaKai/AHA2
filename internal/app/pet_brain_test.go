@@ -23,7 +23,7 @@ func TestPetAutonomousMessageFollowsOwnerLanguage(t *testing.T) {
 			t.Fatalf("English autonomous message still contains %q: %s", unwanted, message)
 		}
 	}
-	for _, want := range []string{"oldest open Task with created_by_pet=true", "followed Tasks with created_by_pet=false", "leave completion or cancellation to the Owner"} {
+	for _, want := range []string{"oldest open Task with created_by_pet=true, including takeovers, that is not handed back", "followed Tasks with created_by_pet=false", "leave completion or cancellation to the Owner"} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("English wake-up ownership rule missing %q", want)
 		}
@@ -37,7 +37,7 @@ func TestPetAutonomousMessageFollowsOwnerLanguage(t *testing.T) {
 	if strings.Contains(chinese, "任务 A") || strings.Contains(chinese, "NOOP") {
 		t.Fatalf("Chinese autonomous message should not inline open loops: %s", chinese)
 	}
-	for _, want := range []string{"created_by_pet=true 的任务里最早还没闭环的一个", "created_by_pet=false 的关注任务由 owner 决定完成或取消"} {
+	for _, want := range []string{"created_by_pet=true、且没有交还（followup 不是 handed_back）的任务里最早还没闭环的一个", "created_by_pet=false 的关注任务由 owner 决定完成或取消"} {
 		if !strings.Contains(chinese, want) {
 			t.Fatalf("Chinese wake-up ownership rule missing %q", want)
 		}

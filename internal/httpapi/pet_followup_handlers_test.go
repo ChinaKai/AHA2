@@ -145,6 +145,17 @@ func TestPetWatchAPIHandBackAndReclaim(t *testing.T) {
 	if status, _ := patch(map[string]any{}); status != http.StatusBadRequest {
 		t.Fatalf("an empty PATCH should be rejected: %d", status)
 	}
+	// Both switches in one request are refused before anything is written,
+	// so a failure of the second can never leave the first applied.
+	if status, _ := patch(map[string]any{"handed_back": true, "ignored": true}); status != http.StatusBadRequest {
+		t.Fatalf("a combined PATCH should be rejected: %d", status)
+	}
+	if handbacks, err := database.PetTaskHandbacks(ctx); err != nil || len(handbacks) != 0 {
+		t.Fatalf("a refused PATCH handed the Task back: %+v, %v", handbacks, err)
+	}
+	if _, err := database.PetTaskWatch(ctx, task.ID); err == nil {
+		t.Fatal("a refused PATCH wrote a watch")
+	}
 	status, result := patch(map[string]any{"handed_back": true})
 	if status != http.StatusOK || result.Followup.Followup != domain.PetFollowupHandedBack || !result.Followup.Changed || result.Watch != nil {
 		t.Fatalf("hand back: %d %+v", status, result)

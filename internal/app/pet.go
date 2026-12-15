@@ -248,12 +248,21 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	if readErr == nil {
 		due, readErr = s.petDueWork(ctx, now, state)
 	}
-	// A failed read is work: the pet should investigate rather than record a
-	// healthy check or spend the Turn on free time. It confirms nothing.
+	if readErr != nil {
+		// A failed read is its own item: the first one wakes the pet, a
+		// lasting one backs off and comes back on its fallback, and the
+		// other items keep their last known state until a full read.
+		var recordErr error
+		if due, recordErr = s.petReadFailureWork(ctx, now, readErr); recordErr != nil {
+			return PetBrainResult{}, fmt.Errorf("读取巡检状态失败：%v；登记这次故障也失败：%w", readErr, recordErr)
+		}
+		if len(due.items) == 0 {
+			return PetBrainResult{}, fmt.Errorf("%w：%v", errPetReadFailureKnown, readErr)
+		}
+	}
 	// The scheduled mode wakes on its interval whenever work exists, and
 	// only spends an idle interval on free time.
-	needsWork := readErr != nil || len(due.items) > 0 ||
-		(assistant.PetWakeMode == domain.PetWakeScheduled && due.present > 0)
+	needsWork := len(due.items) > 0 || (assistant.PetWakeMode == domain.PetWakeScheduled && due.present > 0)
 	freeDay := ""
 	if !needsWork && assistant.PetFreeDailyTurns > 0 {
 		day := now.Local().Format(time.DateOnly)
@@ -304,10 +313,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	}
 	english := s.petUsesEnglish(ctx)
 	message := petAutonomousMessage(english, idleMinutes, page, input.Layout) + petWorkDeltaMessage(english, due.items, due.more, readErr)
-	wake := domain.PetWake{Kind: domain.PetWakeAutonomous}
-	if readErr == nil {
-		wake.Tracked, wake.Items, wake.WorkFingerprint = true, due.items, petWorkFingerprintOf(due.items)
-	}
+	wake := domain.PetWake{Kind: domain.PetWakeAutonomous, Tracked: true, Items: due.items, WorkFingerprint: petWorkFingerprintOf(due.items)}
 	if freeDay != "" {
 		message = petFreeTimeMessage(english, assistant.PetFreeUsed, assistant.PetFreeDailyTurns, page, input.Layout)
 		wake = domain.PetWake{Kind: domain.PetWakeAutonomous}
@@ -339,6 +345,10 @@ func (s *Service) petBrainTaskReady(ctx context.Context, taskID string) error {
 }
 
 var errPetBrainBusy = errors.New("宠物 Task 正在执行，跳过本次自主行为")
+
+// errPetReadFailureKnown is an inspection that still cannot read its state
+// after the pet was already woken for that failure.
+var errPetReadFailureKnown = errors.New("巡检状态仍读取失败，已通知过宠物，等复查或重试")
 
 func (s *Service) petBrainBusy(ctx context.Context, taskID string) error {
 	if _, err := s.store.ActiveTurn(ctx, taskID); !errors.Is(err, sql.ErrNoRows) {
@@ -2400,7 +2410,7 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "pet_reclaim_task", Description: "Follow up a handed-back Task again.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"},
 		}},
-		{Name: "pet_recheck_work", Description: "Mark a wake item handled; wake again after minutes unless it changes.", Parameters: map[string]any{
+		{Name: "pet_recheck_work", Description: "In a wake Turn: once it succeeds cleanly, count the item handled; wake again after minutes unless it changes.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"item": map[string]any{"type": "string"}, "minutes": map[string]any{"type": "integer"},
 			}, "required": []string{"item", "minutes"},

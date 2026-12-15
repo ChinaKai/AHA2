@@ -140,7 +140,7 @@ type PetTurnWindowCounts struct {
 
 // PetMainTurnsStartedInWindow counts the pet's Main Agent Turns that started in
 // [from, to) and how many replied with NOOP. The NOOP count is only meaningful
-// for legacy Turns from before tracked wakes (see FirstPetWorkWakeAt). When requested, the same read
+// for legacy Turns from before per-item scheduling (see PetWorkLegacyBoundary). When requested, the same read
 // returns partial Turns for the token counter, ordered by sequence.
 func (s *Store) PetMainTurnsStartedInWindow(ctx context.Context, from, to time.Time, includeUsage bool) (PetTurnWindowCounts, []domain.Turn, error) {
 	var counts PetTurnWindowCounts
