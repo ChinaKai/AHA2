@@ -434,6 +434,14 @@ func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targ
 	if !domain.ValidPetWakeKind(wake.Kind) {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, fmt.Errorf("invalid pet wake kind")
 	}
+	if wake.Tracked && wake.ObservedSeq == 0 {
+		// Items read for this wake without a number were read now.
+		seq, err := s.NextPetWorkSeq(ctx)
+		if err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, err
+		}
+		wake.ObservedSeq = seq
+	}
 	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil, wake, "")
 	return round, inbox, createdRound, err
 }

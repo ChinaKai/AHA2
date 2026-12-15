@@ -125,7 +125,7 @@ func TestPetWorkItemsSyncRemembersAbsentItemsUntilForgotten(t *testing.T) {
 	start := time.Date(2026, 12, 14, 8, 0, 0, 0, time.UTC)
 	a := PetWorkObservation{Key: "task:a", Kind: "task", Subject: "a", Fingerprint: "fa"}
 	b := PetWorkObservation{Key: "channel:b", Kind: "channel", Subject: "b", Fingerprint: "fb"}
-	items, err := db.SyncPetWorkItems(ctx, start, []PetWorkObservation{a, b}, 30*time.Minute)
+	items, err := db.SyncPetWorkItems(ctx, start, 0, []PetWorkObservation{a, b}, 30*time.Minute)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("first sync = %v, %v", items, err)
 	}
@@ -133,7 +133,7 @@ func TestPetWorkItemsSyncRemembersAbsentItemsUntilForgotten(t *testing.T) {
 	if _, err := db.db.ExecContext(ctx, `UPDATE pet_work_items SET handled_fingerprint='fa',handled_at=? WHERE item_key='task:a'`, timeString(start)); err != nil {
 		t.Fatal(err)
 	}
-	items, err = db.SyncPetWorkItems(ctx, start.Add(10*time.Minute), []PetWorkObservation{b}, 30*time.Minute)
+	items, err = db.SyncPetWorkItems(ctx, start.Add(10*time.Minute), 0, []PetWorkObservation{b}, 30*time.Minute)
 	if err != nil || len(items) != 1 || items["channel:b"].Fingerprint != "fb" {
 		t.Fatalf("sync without a = %v, %v", items, err)
 	}
@@ -142,15 +142,15 @@ func TestPetWorkItemsSyncRemembersAbsentItemsUntilForgotten(t *testing.T) {
 		t.Fatalf("absent a = %+v, %v", all["task:a"], err)
 	}
 	// Back within the window: the handled version is still known.
-	items, err = db.SyncPetWorkItems(ctx, start.Add(20*time.Minute), []PetWorkObservation{a, b}, 30*time.Minute)
+	items, err = db.SyncPetWorkItems(ctx, start.Add(20*time.Minute), 0, []PetWorkObservation{a, b}, 30*time.Minute)
 	if err != nil || items["task:a"].HandledFingerprint != "fa" || !items["task:a"].AbsentSince.IsZero() {
 		t.Fatalf("returning a = %+v, %v", items["task:a"], err)
 	}
-	if _, err := db.SyncPetWorkItems(ctx, start.Add(30*time.Minute), nil, 30*time.Minute); err != nil {
+	if _, err := db.SyncPetWorkItems(ctx, start.Add(30*time.Minute), 0, nil, 30*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	// Gone for the whole window: a return is a new item.
-	items, err = db.SyncPetWorkItems(ctx, start.Add(61*time.Minute), []PetWorkObservation{a}, 30*time.Minute)
+	items, err = db.SyncPetWorkItems(ctx, start.Add(61*time.Minute), 0, []PetWorkObservation{a}, 30*time.Minute)
 	if err != nil || items["task:a"].HandledFingerprint != "" || !items["task:a"].FirstSeenAt.Equal(start.Add(61*time.Minute)) {
 		t.Fatalf("a after it was forgotten = %+v, %v", items["task:a"], err)
 	}
@@ -229,7 +229,7 @@ func TestPetWorkWakeConfirmsOnlyTheQueuedVersionOfASuccessfulUnmixedTurn(t *test
 	}
 	defer db.Close()
 	f := &petWakeFixture{t: t, db: db, task: createStoreTestTask(t, db), clock: time.Date(2026, 12, 14, 8, 0, 0, 0, time.UTC)}
-	if _, err := db.SyncPetWorkItems(ctx, f.clock, []PetWorkObservation{
+	if _, err := db.SyncPetWorkItems(ctx, f.clock, 0, []PetWorkObservation{
 		{Key: "task:x", Kind: "task", Subject: "x", Fingerprint: "x1"},
 		{Key: "loop:y", Kind: "loop", Fingerprint: "y1"},
 	}, 30*time.Minute); err != nil {
@@ -251,7 +251,7 @@ func TestPetWorkWakeConfirmsOnlyTheQueuedVersionOfASuccessfulUnmixedTurn(t *test
 		t.Fatalf("a running wake settled: %+v", results)
 	}
 	// The state changes while the Turn runs; the next sync sees x2.
-	if _, err := db.SyncPetWorkItems(ctx, f.clock, []PetWorkObservation{
+	if _, err := db.SyncPetWorkItems(ctx, f.clock, 0, []PetWorkObservation{
 		{Key: "task:x", Kind: "task", Subject: "x", Fingerprint: "x2"},
 		{Key: "loop:y", Kind: "loop", Fingerprint: "y1"},
 	}, 30*time.Minute); err != nil {
@@ -289,7 +289,7 @@ func TestPetWorkWakeMixedFailedAndDroppedConfirmNothing(t *testing.T) {
 	defer db.Close()
 	f := &petWakeFixture{t: t, db: db, task: createStoreTestTask(t, db), clock: time.Date(2026, 12, 14, 8, 0, 0, 0, time.UTC)}
 	item := domain.PetWakeItem{Key: "task:x", Kind: "task", Subject: "x", Fingerprint: "x1"}
-	if _, err := db.SyncPetWorkItems(ctx, f.clock, []PetWorkObservation{{Key: "task:x", Kind: "task", Subject: "x", Fingerprint: "x1"}}, time.Hour); err != nil {
+	if _, err := db.SyncPetWorkItems(ctx, f.clock, 0, []PetWorkObservation{{Key: "task:x", Kind: "task", Subject: "x", Fingerprint: "x1"}}, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 
@@ -381,7 +381,7 @@ func newPetWakeFixture(t *testing.T) *petWakeFixture {
 
 func (f *petWakeFixture) sync(observed ...PetWorkObservation) {
 	f.t.Helper()
-	if _, err := f.db.SyncPetWorkItems(context.Background(), f.clock, observed, time.Hour); err != nil {
+	if _, err := f.db.SyncPetWorkItems(context.Background(), f.clock, 0, observed, time.Hour); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -625,7 +625,7 @@ func TestPetWorkReclaimSchedulesOneLook(t *testing.T) {
 		t.Fatal(err)
 	}
 	reclaimed := f.clock.Add(10 * time.Minute)
-	if changed, err := f.db.ReclaimPetTask(ctx, f.task.ID, "task:r", "owner", reclaimed); err != nil || !changed {
+	if changed, err := f.db.ReclaimPetTask(ctx, f.task.ID, "task:r", "owner", reclaimed, 0); err != nil || !changed {
 		t.Fatalf("reclaim = %t, %v", changed, err)
 	}
 	if got := f.item("task:r"); got.NextCheckSource != PetWorkNextCheckReclaim || !got.NextCheckAt.Equal(reclaimed) {

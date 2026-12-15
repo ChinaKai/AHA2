@@ -386,12 +386,18 @@ type Service struct {
 	petTaskMu           sync.Mutex
 	petWorkbenchFilesMu sync.Mutex
 	petInspectionMu     sync.Mutex
-	petBrainMu          sync.Mutex
-	petBrainAt          map[string]time.Time
-	petAutonomyLast     time.Time
-	petAutonomyNext     time.Time
-	petBrainRuns        map[string][]time.Time
-	onboardingMu        sync.Mutex
+	// petObserveMu orders the pet's work observations: see petObserve.
+	petObserveMu sync.Mutex
+	// petWorkInspectionHook is a test seam called with "read" after an
+	// inspection read its state and with "enqueue" before it queues its
+	// wake. Production leaves it nil.
+	petWorkInspectionHook func(stage string)
+	petBrainMu            sync.Mutex
+	petBrainAt            map[string]time.Time
+	petAutonomyLast       time.Time
+	petAutonomyNext       time.Time
+	petBrainRuns          map[string][]time.Time
+	onboardingMu          sync.Mutex
 	// onboardingLookPathFn replaces the live CLI lookup in tests.
 	onboardingLookPathFn func(string) (string, error)
 	sharedContextMu      sync.Mutex

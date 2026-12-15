@@ -41,13 +41,17 @@ touched, and it stays in `open_tasks` with `followup: "handed_back"`.
 `reclaim` undoes it and has the next inspection look at the Task once more.
 Without `view_tasks` the pet may only hand back, reclaim or recheck Tasks it
 created. `recheck` with `item` and `minutes` (10 to 10080) only works inside
-an inspection wake Turn and only for an item a wake of that Turn listed, at
-the version it listed: an item it did not list (a key known from
-`work_items` in `aha_pet_work_state`, or one past the 40-item limit) and an
-item that changed after it was listed are refused, and the newer version
-wakes the pet by the usual rules. The recheck is bound to that Turn, and
-when the Turn succeeds with nothing but server wakes as input, the listed
-version counts as handled until the time asked for. A failed, interrupted or
+an inspection wake Turn and only for an item a wake that Turn received
+listed, at the version it listed. Received means the Turn's starting batch,
+or a wake injected while it ran once the backend confirmed the injection; a
+wake only claimed for injection, or rolled back, was not received. An item
+no received wake listed (a key known from `work_items` in
+`aha_pet_work_state`, or one past the 40-item limit) and an item that
+changed after it was listed are refused, and the newer version wakes the
+pet by the usual rules. The recheck is bound to that Turn, to the wake that
+delivered the item and to its version, and when the Turn succeeds with
+nothing but server wakes as input and that wake still counts as delivered,
+the listed version counts as handled until the time asked for. A failed, interrupted or
 mixed Turn drops it. A change still wakes the pet earlier. The Owner has no
 workbench switch for this: the follow list only labels a handed-back Task.
 The Owner uses `PATCH /api/v1/pet/watches/{task}` with

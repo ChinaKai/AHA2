@@ -10,15 +10,26 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-// enqueueSeen queues a tracked wake whose items were read at observed,
-// which can be earlier than the queue time, like a status note that waited
-// for its delivery.
-func (f *petWakeFixture) enqueueSeen(id, kind string, observed time.Time, items ...domain.PetWakeItem) domain.AgentInboxItem {
+// read numbers an observation made now, like a status note reading the
+// Task before it waits for its delivery.
+func (f *petWakeFixture) read() int64 {
+	f.t.Helper()
+	seq, err := f.db.NextPetWorkSeq(context.Background())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return seq
+}
+
+// enqueueSeen queues a tracked wake whose items were read as observation
+// seq (zero: read now), which can be earlier than the queue time, like a
+// status note that waited for its delivery.
+func (f *petWakeFixture) enqueueSeen(id, kind string, seq int64, items ...domain.PetWakeItem) domain.AgentInboxItem {
 	f.t.Helper()
 	f.clock = f.clock.Add(time.Minute)
 	round, inbox, _, err := f.db.EnqueuePetWake(context.Background(), domain.Message{
 		ID: id, TaskID: f.task.ID, Role: "user", Sender: "aha", Content: "wake " + id, CreatedAt: f.clock,
-	}, "main", domain.PetWake{Kind: kind, Tracked: true, Items: items, ObservedAt: observed})
+	}, "main", domain.PetWake{Kind: kind, Tracked: true, Items: items, ObservedSeq: seq})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -100,7 +111,7 @@ func TestPetWorkRecheckOnlyForTheVersionThisWakeListed(t *testing.T) {
 			oldRound, oldMessage := f.round, f.message
 			var note domain.AgentInboxItem
 			if noteFirst {
-				note = f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, f.clock, petOrderItem("task:a", "a2"))
+				note = f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, 0, petOrderItem("task:a", "a2"))
 				if _, err := f.db.RegisterPetWorkRecheck(ctx, old.ID, "task:a", f.clock.Add(7*24*time.Hour), f.clock); !errors.Is(err, ErrPetRecheckStale) {
 					t.Fatalf("the old round deferred a version queued for the next one: %v", err)
 				}
@@ -108,7 +119,7 @@ func TestPetWorkRecheckOnlyForTheVersionThisWakeListed(t *testing.T) {
 				if _, err := f.db.RegisterPetWorkRecheck(ctx, old.ID, "task:a", f.clock.Add(7*24*time.Hour), f.clock); err != nil {
 					t.Fatal(err)
 				}
-				note = f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, f.clock, petOrderItem("task:a", "a2"))
+				note = f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, 0, petOrderItem("task:a", "a2"))
 			}
 			f.finish(old, domain.TurnSucceeded)
 			f.reconcile()
@@ -125,22 +136,22 @@ func TestPetWorkRecheckOnlyForTheVersionThisWakeListed(t *testing.T) {
 	}
 }
 
-// Observations are ordered by when they were read, not when they were
-// queued or settled. A status note that waited for its delivery neither
+// Observations are ordered by when they were read (their sequence number),
+// not when they were queued or settled, nor by their wall-clock stamps. A status note that waited for its delivery neither
 // rolls a newer version back when it is queued nor replaces a newer
 // confirmation or backoff when its Turn settles. A note that is the newest
 // read still registers or updates its item, and its failure backs it off.
 func TestPetWorkLateNoteDoesNotRollBackANewerVersion(t *testing.T) {
 	type stage struct {
 		f       *petWakeFixture
-		seen    time.Time
+		seen    int64
 		changed time.Time
 	}
 	// The V1 note is read, then V2 is synced before the note is queued.
 	setup := func(t *testing.T) stage {
 		f := newPetWakeFixture(t)
 		f.sync(petOrderObservation("task:a", "a1"))
-		seen := f.clock
+		seen := f.read()
 		f.clock = f.clock.Add(time.Minute)
 		f.sync(petOrderObservation("task:a", "a2"))
 		return stage{f: f, seen: seen, changed: f.clock}
@@ -175,16 +186,19 @@ func TestPetWorkLateNoteDoesNotRollBackANewerVersion(t *testing.T) {
 			t.Fatalf("a late V1 note cleared V2's backoff: %+v", got)
 		}
 	})
+	// The inspection read V1 before the note read V2 but writes after it,
+	// stamped later than the note: the stamp does not make it newer.
 	t.Run("stale-inspection-read", func(t *testing.T) {
 		f := newPetWakeFixture(t)
 		f.sync(petOrderObservation("task:a", "a1"))
-		read := f.clock
+		read := f.read()
 		f.clock = f.clock.Add(time.Minute)
-		f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, f.clock, petOrderItem("task:a", "a2"))
-		if _, err := f.db.SyncPetWorkItems(context.Background(), read, []PetWorkObservation{petOrderObservation("task:a", "a1")}, time.Hour); err != nil {
+		f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, 0, petOrderItem("task:a", "a2"))
+		late := f.clock.Add(time.Hour)
+		if _, err := f.db.SyncPetWorkItems(context.Background(), late, read, []PetWorkObservation{petOrderObservation("task:a", "a1")}, 2*time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.db.SyncPetWorkItems(context.Background(), read, nil, time.Hour); err != nil {
+		if _, err := f.db.SyncPetWorkItems(context.Background(), late, read, nil, 2*time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		if got := f.item("task:a"); got.Fingerprint != "a2" || !got.AbsentSince.IsZero() {
@@ -195,7 +209,7 @@ func TestPetWorkLateNoteDoesNotRollBackANewerVersion(t *testing.T) {
 		f := newPetWakeFixture(t)
 		f.sync(petOrderObservation("task:a", "a1"))
 		f.clock = f.clock.Add(time.Minute)
-		seen := f.clock
+		seen := f.read()
 		f.clock = f.clock.Add(time.Minute)
 		f.sync()
 		gone := f.item("task:a").AbsentSince
@@ -209,10 +223,11 @@ func TestPetWorkLateNoteDoesNotRollBackANewerVersion(t *testing.T) {
 	})
 	t.Run("newer-and-first-notes", func(t *testing.T) {
 		f := newPetWakeFixture(t)
+		firstRead := f.read()
 		f.sync(petOrderObservation("task:a", "a1"))
 		f.clock = f.clock.Add(time.Minute)
-		newer := f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, f.clock, petOrderItem("task:a", "a2"))
-		first := f.enqueueSeen("note-n1", domain.PetWakeTaskStatus, f.clock.Add(-time.Hour), petOrderItem("task:n", "n1"))
+		newer := f.enqueueSeen("note-a2", domain.PetWakeTaskStatus, 0, petOrderItem("task:a", "a2"))
+		first := f.enqueueSeen("note-n1", domain.PetWakeTaskStatus, firstRead, petOrderItem("task:n", "n1"))
 		if got := f.item("task:a"); got.Fingerprint != "a2" {
 			t.Fatalf("a newer note did not update its item: %+v", got)
 		}
@@ -242,7 +257,7 @@ func TestPetWorkReclaimDuringAnOldWakeKeepsItsLook(t *testing.T) {
 		t.Fatal(err)
 	}
 	reclaimed := f.clock.Add(time.Minute)
-	if changed, err := f.db.ReclaimPetTask(ctx, f.task.ID, "task:r", "owner", reclaimed); err != nil || !changed {
+	if changed, err := f.db.ReclaimPetTask(ctx, f.task.ID, "task:r", "owner", reclaimed, 0); err != nil || !changed {
 		t.Fatalf("reclaim = %t, %v", changed, err)
 	}
 	f.clock = reclaimed

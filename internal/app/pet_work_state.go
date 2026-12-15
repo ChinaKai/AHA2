@@ -233,6 +233,9 @@ type PetWorkStateOptions struct {
 	// true. Zero keeps the full result; a positive value is a rune limit.
 	TurnResultChars int
 	inspectionOnly  bool
+	// observation, when set, numbers this read among the pet's work
+	// observations: see Service.petObserve.
+	observation *petObservation
 }
 
 func defaultPetWorkStateOptions() PetWorkStateOptions {
@@ -277,36 +280,48 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		}
 		approvals = history
 	}
-	pendingApprovals, err := s.store.ListPendingPetApprovals(ctx, 200)
-	if err != nil {
+	// Everything the Task items are derived from is read in one numbered
+	// observation, so a status note read before or after it is ordered
+	// against it by what each actually read.
+	var (
+		pendingApprovals []domain.PetApproval
+		tasks            []domain.Task
+		ids              []string
+		watches          map[string]domain.PetTaskWatch
+		assistant        domain.OwnerAssistant
+		candidates       []petOpenTaskCandidate
+		openTasks        []PetOpenTask
+		stalledTasks     []PetStalledTask
+		stuckTasks       []PetStuckTask
+	)
+	if err := s.petObserve(ctx, opts.observation, func() error {
+		var err error
+		if pendingApprovals, err = s.store.ListPendingPetApprovals(ctx, 200); err != nil {
+			return err
+		}
+		if tasks, err = s.store.ListTasks(ctx, ""); err != nil {
+			return err
+		}
+		if watches, err = s.petTaskWatchIndex(ctx); err != nil {
+			return err
+		}
+		if ids, err = s.store.PetCreatedTaskIDs(ctx); err != nil {
+			return err
+		}
+		handbacks, err := s.store.PetTaskHandbacks(ctx)
+		if err != nil {
+			return err
+		}
+		if assistant, err = s.petAssistant(ctx); err != nil {
+			return err
+		}
+		candidates = petOpenTaskCandidates(ids, tasks, watches, handbacks)
+		openTasks, stalledTasks, stuckTasks, err = s.petOpenTasks(ctx, candidates, opts, assistant.PetAllowViewTasks)
+		return err
+	}); err != nil {
 		return PetWorkState{}, err
 	}
-	tasks, err := s.store.ListTasks(ctx, "")
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	watches, err := s.petTaskWatchIndex(ctx)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	ids, err := s.store.PetCreatedTaskIDs(ctx)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	handbacks, err := s.store.PetTaskHandbacks(ctx)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	assistant, err := s.petAssistant(ctx)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	candidates := petOpenTaskCandidates(ids, tasks, watches, handbacks)
 	pendingByTask := petPendingApprovalTaskMap(pendingApprovals)
-	openTasks, stalledTasks, stuckTasks, err := s.petOpenTasks(ctx, candidates, opts, assistant.PetAllowViewTasks)
-	if err != nil {
-		return PetWorkState{}, err
-	}
 	now := s.now().UTC()
 	channels := s.petChannelSnapshotValues(ctx, now)
 	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, candidates, pendingByTask, channels)

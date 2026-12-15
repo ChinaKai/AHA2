@@ -38,6 +38,39 @@ func (s *Service) reconcilePetWorkWakes(ctx context.Context, taskID string) erro
 	return err
 }
 
+// petObservation numbers one read of the pet's work.
+type petObservation struct {
+	seq int64
+	at  time.Time
+}
+
+// petObserve runs read as one numbered observation. Every read of Task state
+// that becomes work items (an inspection, a status note) and every reclaim
+// takes its number and does its read or write under petObserveMu, so the
+// numbers follow the order of the reads: a higher number saw the Task state
+// no earlier than a lower one. The store compares these numbers to decide
+// which observation is newer, so a slow inspection or a delayed note never
+// overrides what a later read recorded. obs nil just runs read.
+func (s *Service) petObserve(ctx context.Context, obs *petObservation, read func() error) error {
+	if obs == nil {
+		return read()
+	}
+	s.petObserveMu.Lock()
+	defer s.petObserveMu.Unlock()
+	seq, err := s.store.NextPetWorkSeq(ctx)
+	if err != nil {
+		return err
+	}
+	obs.seq, obs.at = seq, s.now().UTC()
+	return read()
+}
+
+func (s *Service) petWorkStage(stage string) {
+	if hook := s.petWorkInspectionHook; hook != nil {
+		hook(stage)
+	}
+}
+
 // petWorkDue is what one inspection found.
 type petWorkDue struct {
 	items   []domain.PetWakeItem
@@ -45,19 +78,28 @@ type petWorkDue struct {
 	present int // every item seen, due or not
 }
 
-// petDueWork records what a successfully read inspection-only state holds
-// and returns the items due now.
-func (s *Service) petDueWork(ctx context.Context, now time.Time, state PetWorkState) (petWorkDue, error) {
+// petDueWork records what a successfully read inspection-only state holds,
+// as observation seq, and returns the items due now. An item a later
+// observation already recorded (a status note read after this inspection)
+// belongs to that observation: this inspection neither changes nor lists it.
+func (s *Service) petDueWork(ctx context.Context, now time.Time, seq int64, state PetWorkState) (petWorkDue, error) {
 	candidates := petWorkCandidates(state, now)
 	observed := make([]store.PetWorkObservation, 0, len(candidates))
 	for _, candidate := range candidates {
 		observed = append(observed, candidate.PetWorkObservation)
 	}
-	stored, err := s.store.SyncPetWorkItems(ctx, now, observed, petWorkForgetAfter)
+	stored, err := s.store.SyncPetWorkItems(ctx, now, seq, observed, petWorkForgetAfter)
 	if err != nil {
 		return petWorkDue{}, err
 	}
-	items, more := petDueWorkItems(candidates, stored, now)
+	current := candidates[:0:0]
+	for _, candidate := range candidates {
+		if row, ok := stored[candidate.Key]; ok && row.SeenSeq > seq {
+			continue
+		}
+		current = append(current, candidate)
+	}
+	items, more := petDueWorkItems(current, stored, now)
 	return petWorkDue{items: items, more: more, present: len(candidates)}, nil
 }
 
@@ -67,7 +109,7 @@ var petWorkErrorDigits = regexp.MustCompile(`[0-9]+`)
 // a single item and returns it when due. Its version is the error with
 // numbers masked, so the same failure is one version and a different one is
 // a change. No other item is touched.
-func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, readErr error) (petWorkDue, error) {
+func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, seq int64, readErr error) (petWorkDue, error) {
 	text := readErr.Error()
 	candidate := petWorkCandidate{
 		PetWorkObservation: store.PetWorkObservation{
@@ -76,7 +118,7 @@ func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, readErr
 		},
 		recheck: petWorkRecheckAfter,
 	}
-	stored, err := s.store.ObservePetWorkItem(ctx, now, candidate.PetWorkObservation)
+	stored, err := s.store.ObservePetWorkItem(ctx, now, seq, candidate.PetWorkObservation)
 	if err != nil {
 		return petWorkDue{}, err
 	}
@@ -86,45 +128,52 @@ func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, readErr
 
 // petTaskWakeItems is the Task's item as the inspection would see it now. A
 // status wake carries it, so the next inspection does not wake the pet a
-// second time for the change the notification already showed.
-// The returned time is when the item was read; the wake carries it so a
-// delayed note never overrides a newer observation.
-func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain.PetWakeItem, time.Time, error) {
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	ids, err := s.store.PetCreatedTaskIDs(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	watches, err := s.petTaskWatchIndex(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	handbacks, err := s.store.PetTaskHandbacks(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	assistant, err := s.petAssistant(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
+// second time for the change the notification already showed. The read is
+// one numbered observation; the wake carries its number, so a delayed note
+// never overrides a newer observation, and a newer note is never overridden
+// by an inspection that read the Task before it.
+func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain.PetWakeItem, petObservation, error) {
+	var obs petObservation
 	items := []domain.PetWakeItem{}
-	candidates := petOpenTaskCandidates(ids, []domain.Task{task}, watches, handbacks)
-	if len(candidates) == 0 {
-		return items, s.now().UTC(), nil
-	}
-	open, stalled, stuck, err := s.petOpenTasks(ctx, candidates, PetWorkStateOptions{inspectionOnly: true}, assistant.PetAllowViewTasks)
+	err := s.petObserve(ctx, &obs, func() error {
+		task, err := s.store.Task(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		ids, err := s.store.PetCreatedTaskIDs(ctx)
+		if err != nil {
+			return err
+		}
+		watches, err := s.petTaskWatchIndex(ctx)
+		if err != nil {
+			return err
+		}
+		handbacks, err := s.store.PetTaskHandbacks(ctx)
+		if err != nil {
+			return err
+		}
+		assistant, err := s.petAssistant(ctx)
+		if err != nil {
+			return err
+		}
+		candidates := petOpenTaskCandidates(ids, []domain.Task{task}, watches, handbacks)
+		if len(candidates) == 0 {
+			return nil
+		}
+		open, stalled, stuck, err := s.petOpenTasks(ctx, candidates, PetWorkStateOptions{inspectionOnly: true}, assistant.PetAllowViewTasks)
+		if err != nil {
+			return err
+		}
+		state := PetWorkState{OpenTasks: open, StalledTasks: stalled, StuckTasks: stuck, Inspection: PetInspection{Health: "ok"}}
+		for _, candidate := range petWorkCandidates(state, obs.at) {
+			items = append(items, petWakeItem(candidate, petWorkReasonEvent, obs.at))
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, petObservation{}, err
 	}
-	now := s.now().UTC()
-	state := PetWorkState{OpenTasks: open, StalledTasks: stalled, StuckTasks: stuck, Inspection: PetInspection{Health: "ok"}}
-	for _, candidate := range petWorkCandidates(state, now) {
-		items = append(items, petWakeItem(candidate, petWorkReasonEvent, now))
-	}
-	return items, now, nil
+	return items, obs, nil
 }
 
 // PetWorkRecheck is the pet's structured "look again at this later".
@@ -254,7 +303,14 @@ func (s *Service) setPetTaskHandedBack(ctx context.Context, taskID string, hande
 		result.Note = "Inspections no longer nudge this Task. Watches and status notifications are unchanged."
 	} else {
 		result.Followup = domain.PetFollowupPet
-		result.Changed, err = s.store.ReclaimPetTask(ctx, task.ID, petWorkKindTask+":"+task.ID, actor, now)
+		// The reclaim is numbered among the observations: a wake that read
+		// the Task before it does not settle the one look it asks for.
+		var obs petObservation
+		err = s.petObserve(ctx, &obs, func() error {
+			var reclaimErr error
+			result.Changed, reclaimErr = s.store.ReclaimPetTask(ctx, task.ID, petWorkKindTask+":"+task.ID, actor, now, obs.seq)
+			return reclaimErr
+		})
 		result.Note = "The next inspection looks at this Task once more, even if nothing changed."
 	}
 	if err != nil {
