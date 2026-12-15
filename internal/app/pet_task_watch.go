@@ -117,12 +117,12 @@ type petStatusWake struct {
 // later change is a newer version that the inspection still wakes for.
 func (s *Service) petTaskStatusWake(ctx context.Context, taskID, message string) petStatusWake {
 	note := petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
-	items, err := s.petTaskWakeItems(ctx, taskID)
+	items, observedAt, err := s.petTaskWakeItems(ctx, taskID)
 	if err != nil {
 		log.Printf("read watched task work item: %v", err)
 		return note
 	}
-	note.wake.Tracked, note.wake.Items = true, items
+	note.wake.Tracked, note.wake.Items, note.wake.ObservedAt = true, items, observedAt
 	note.message += petWorkDeltaMessage(s.petUsesEnglish(ctx), items, 0, nil)
 	return note
 }

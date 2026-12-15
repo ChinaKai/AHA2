@@ -666,9 +666,6 @@ func petWorkSynced(candidates []petWorkCandidate, at time.Time) map[string]store
 	stored := make(map[string]store.PetWorkItem, len(candidates))
 	for _, candidate := range candidates {
 		item := store.PetWorkItem{Key: candidate.Key, Kind: candidate.Kind, Fingerprint: candidate.Fingerprint, FirstSeenAt: at, LastSeenAt: at, ChangedAt: at}
-		if candidate.Hold {
-			item.HoldFingerprint = candidate.Fingerprint
-		}
 		stored[candidate.Key] = item
 	}
 	return stored
@@ -927,13 +924,20 @@ func TestPetWorkApprovalHoldsUntilTheResult(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The pet never confirmed a version before the approval, so the server
+	// cannot tell what the approval covers: it wakes the pet once, marked,
+	// and then waits for the result.
 	approve("approval-1")
+	if prompt := petWorkWake(t, f, executor, "unconfirmed-under-approval", "Noted."); !strings.Contains(prompt, petWorkHoldText(false, petWorkHoldApproval)) {
+		t.Fatalf("the first sighting under an approval is not marked:\n%s", prompt)
+	}
 	petWorkSilent(t, f, "held")
+	// The pet already saw this version; the result reaches it as its own
+	// wake (ResolvePetApproval in the service), not through the inspection.
 	if err := f.database.ResolvePetApproval(f.ctx, "approval-1", petApprovalRejected, "no", f.now); err != nil {
 		t.Fatal(err)
 	}
-	petWorkWake(t, f, executor, "released", "Asked again.")
-	petWorkSilent(t, f, "handled")
+	petWorkSilent(t, f, "released")
 	approve("approval-2")
 	petWorkSilent(t, f, "held-again")
 	if err := f.database.ResolvePetApproval(f.ctx, "approval-2", petApprovalRejected, "no", f.now); err != nil {

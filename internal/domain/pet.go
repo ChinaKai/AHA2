@@ -18,6 +18,10 @@ type PetWake struct {
 	// successful, unmixed Turn for that row confirms exactly these versions.
 	Tracked bool
 	Items   []PetWakeItem
+	// ObservedAt is when Items were read. A wake queued later than that, such
+	// as a status note held over quiet hours, still carries its read time, so
+	// it never overrides a newer observation. Zero means the queue time.
+	ObservedAt time.Time
 }
 
 // PetWakeItem is one work item as the server saw it when the wake was queued.

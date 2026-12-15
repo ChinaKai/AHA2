@@ -244,16 +244,19 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	}
 
 	state, readErr := s.PetWorkStateWithOptions(ctx, PetWorkStateOptions{inspectionOnly: true})
+	// The items are stamped with the time they were read, so a status note
+	// read earlier and delivered later never overrides them.
+	observedAt := s.now().UTC()
 	var due petWorkDue
 	if readErr == nil {
-		due, readErr = s.petDueWork(ctx, now, state)
+		due, readErr = s.petDueWork(ctx, observedAt, state)
 	}
 	if readErr != nil {
 		// A failed read is its own item: the first one wakes the pet, a
 		// lasting one backs off and comes back on its fallback, and the
 		// other items keep their last known state until a full read.
 		var recordErr error
-		if due, recordErr = s.petReadFailureWork(ctx, now, readErr); recordErr != nil {
+		if due, recordErr = s.petReadFailureWork(ctx, observedAt, readErr); recordErr != nil {
 			return PetBrainResult{}, fmt.Errorf("读取巡检状态失败：%v；登记这次故障也失败：%w", readErr, recordErr)
 		}
 		if len(due.items) == 0 {
@@ -313,7 +316,7 @@ func (s *Service) AskOwnerPetBrain(ctx context.Context, input PetBrainContext) (
 	}
 	english := s.petUsesEnglish(ctx)
 	message := petAutonomousMessage(english, idleMinutes, page, input.Layout) + petWorkDeltaMessage(english, due.items, due.more, readErr)
-	wake := domain.PetWake{Kind: domain.PetWakeAutonomous, Tracked: true, Items: due.items, WorkFingerprint: petWorkFingerprintOf(due.items)}
+	wake := domain.PetWake{Kind: domain.PetWakeAutonomous, Tracked: true, Items: due.items, WorkFingerprint: petWorkFingerprintOf(due.items), ObservedAt: observedAt}
 	if freeDay != "" {
 		message = petFreeTimeMessage(english, assistant.PetFreeUsed, assistant.PetFreeDailyTurns, page, input.Layout)
 		wake = domain.PetWake{Kind: domain.PetWakeAutonomous}

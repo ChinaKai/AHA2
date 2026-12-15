@@ -87,41 +87,44 @@ func (s *Service) petReadFailureWork(ctx context.Context, now time.Time, readErr
 // petTaskWakeItems is the Task's item as the inspection would see it now. A
 // status wake carries it, so the next inspection does not wake the pet a
 // second time for the change the notification already showed.
-func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain.PetWakeItem, error) {
+// The returned time is when the item was read; the wake carries it so a
+// delayed note never overrides a newer observation.
+func (s *Service) petTaskWakeItems(ctx context.Context, taskID string) ([]domain.PetWakeItem, time.Time, error) {
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	ids, err := s.store.PetCreatedTaskIDs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	watches, err := s.petTaskWatchIndex(ctx)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	handbacks, err := s.store.PetTaskHandbacks(ctx)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	items := []domain.PetWakeItem{}
 	candidates := petOpenTaskCandidates(ids, []domain.Task{task}, watches, handbacks)
 	if len(candidates) == 0 {
-		return items, nil
+		return items, s.now().UTC(), nil
 	}
 	open, stalled, stuck, err := s.petOpenTasks(ctx, candidates, PetWorkStateOptions{inspectionOnly: true}, assistant.PetAllowViewTasks)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
+	now := s.now().UTC()
 	state := PetWorkState{OpenTasks: open, StalledTasks: stalled, StuckTasks: stuck, Inspection: PetInspection{Health: "ok"}}
-	for _, candidate := range petWorkCandidates(state, s.now().UTC()) {
-		items = append(items, petWakeItem(candidate, petWorkReasonEvent))
+	for _, candidate := range petWorkCandidates(state, now) {
+		items = append(items, petWakeItem(candidate, petWorkReasonEvent, now))
 	}
-	return items, nil
+	return items, now, nil
 }
 
 // PetWorkRecheck is the pet's structured "look again at this later".
@@ -131,17 +134,19 @@ type PetWorkRecheck struct {
 	Note        string `json:"note"`
 }
 
-// RecheckPetWork asks for one more look at an item later. It is bound to
-// the pet's running Turn and the version present now, and takes effect only
-// if that Turn answers a tracked wake and succeeds with nothing but server
-// wakes as input. A failed, interrupted or mixed Turn drops it, so it can
-// never confirm a version early. Any change before the time still wakes the
-// pet. A Task item follows the Task's visibility: without view_tasks only
-// the pet's own Tasks may be deferred.
+// RecheckPetWork asks for one more look at an item later. It only works for
+// an item a wake of the pet's running Turn listed, at the version listed:
+// knowing a key from earlier, or from the full state, is not having seen its
+// current version, and an item that changed since it was listed wakes the
+// pet by the usual rules. The request takes effect only if that Turn
+// succeeds with nothing but server wakes as input. A failed, interrupted or
+// mixed Turn drops it, so it can never confirm a version early. Any change
+// before the time still wakes the pet. A Task item follows the Task's
+// visibility: without view_tasks only the pet's own Tasks may be deferred.
 func (s *Service) RecheckPetWork(ctx context.Context, key string, minutes int) (PetWorkRecheck, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
-		return PetWorkRecheck{}, fmt.Errorf("item is required: use a key from the wake or from work_items in aha_pet_work_state")
+		return PetWorkRecheck{}, fmt.Errorf("item is required: use a key this wake listed")
 	}
 	if minutes < petWorkRecheckMinMinutes || minutes > petWorkRecheckMaxMinutes {
 		return PetWorkRecheck{}, fmt.Errorf("minutes must be between %d and %d", petWorkRecheckMinMinutes, petWorkRecheckMaxMinutes)
@@ -163,6 +168,10 @@ func (s *Service) RecheckPetWork(ctx context.Context, key string, minutes int) (
 	switch _, err := s.store.RegisterPetWorkRecheck(ctx, turn.ID, key, at, now); {
 	case errors.Is(err, sql.ErrNoRows):
 		return PetWorkRecheck{}, fmt.Errorf("work item %q is not present now", key)
+	case errors.Is(err, store.ErrPetRecheckNotShown):
+		return PetWorkRecheck{}, fmt.Errorf("work item %q was not listed in this wake; only listed items can be deferred", key)
+	case errors.Is(err, store.ErrPetRecheckStale):
+		return PetWorkRecheck{}, fmt.Errorf("work item %q changed after this wake listed it; the newer version wakes you by the usual rules", key)
 	case errors.Is(err, store.ErrPetRecheckOutsideWake):
 		return PetWorkRecheck{}, fmt.Errorf("recheck only works inside an inspection wake; note the follow-up in core/agenda.md instead")
 	case err != nil:
@@ -170,7 +179,7 @@ func (s *Service) RecheckPetWork(ctx context.Context, key string, minutes int) (
 	}
 	return PetWorkRecheck{
 		Item: key, NextCheckAt: at.Format(time.RFC3339),
-		Note: "Takes effect if this inspection Turn succeeds without other input; then the version you see now counts as handled until then. A change wakes you earlier.",
+		Note: "Takes effect if this inspection Turn succeeds without other input; then the version this wake listed counts as handled until then. A change wakes you earlier.",
 	}, nil
 }
 

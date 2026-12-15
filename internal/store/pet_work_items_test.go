@@ -465,7 +465,7 @@ func TestPetWorkRecheckTakesEffectOnlyAfterACleanTurn(t *testing.T) {
 				t.Fatalf("a finished Turn accepted a recheck: %v", err)
 			}
 			turn := f.turn("turn-v2", "batch-v2", domain.TurnRunning, 2, f.enqueue("wake-v2", v2))
-			if _, err := f.db.RegisterPetWorkRecheck(ctx, turn.ID, "task:missing", f.clock, f.clock); !errors.Is(err, sql.ErrNoRows) {
+			if _, err := f.db.RegisterPetWorkRecheck(ctx, turn.ID, "task:missing", f.clock, f.clock); !errors.Is(err, ErrPetRecheckNotShown) {
 				t.Fatalf("recheck of an unknown item = %v", err)
 			}
 			week := f.clock.Add(7 * 24 * time.Hour)

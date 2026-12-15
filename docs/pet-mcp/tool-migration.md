@@ -40,14 +40,19 @@ group messages itself; the Task, its watch, channels and hardware are not
 touched, and it stays in `open_tasks` with `followup: "handed_back"`.
 `reclaim` undoes it and has the next inspection look at the Task once more.
 Without `view_tasks` the pet may only hand back, reclaim or recheck Tasks it
-created. `recheck` with `item` (a key from the wake or from `work_items` in
-`aha_pet_work_state`) and `minutes` (10 to 10080) only works inside an
-inspection wake Turn: it is bound to that Turn and to the version seen now,
-and when the Turn succeeds with nothing but server wakes as input, that
+created. `recheck` with `item` and `minutes` (10 to 10080) only works inside
+an inspection wake Turn and only for an item a wake of that Turn listed, at
+the version it listed: an item it did not list (a key known from
+`work_items` in `aha_pet_work_state`, or one past the 40-item limit) and an
+item that changed after it was listed are refused, and the newer version
+wakes the pet by the usual rules. The recheck is bound to that Turn, and
+when the Turn succeeds with nothing but server wakes as input, the listed
 version counts as handled until the time asked for. A failed, interrupted or
-mixed Turn drops it. A change still wakes the pet earlier. The Owner uses
-`PATCH /api/v1/pet/watches/{task}` with `{"handed_back": true|false}` or
-`{"ignored": true|false}`, one switch per request.
+mixed Turn drops it. A change still wakes the pet earlier. The Owner has no
+workbench switch for this: the follow list only labels a handed-back Task.
+The Owner uses `PATCH /api/v1/pet/watches/{task}` with
+`{"handed_back": true|false}` or `{"ignored": true|false}`, one switch per
+request, or asks the pet to `hand_back` or `reclaim`.
 
 Ordinary project Tasks use `aha2_knowledge.knowledge_submit` or
 `POST /api/v1/agent/knowledge/entries` with `mode: "move"` or

@@ -15,9 +15,10 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-// A first sighting of each kind of work is due unless it waits for an
-// approval's result. The message cooldown does not hide a first sighting; it
-// marks it so the pet does not nudge again.
+// A first sighting of each kind of work is due. A pending approval or the
+// message cooldown does not hide it: the pet never confirmed a version, so
+// the server cannot tell what the approval or the message covered. The wake
+// marks the item so the pet does not file the approval or nudge again.
 func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 	recent, boundary := petTaskMessageCooldownMinutes-1, petTaskMessageCooldownMinutes
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -35,7 +36,7 @@ func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 		{name: "correction", change: func(s *PetWorkState) { s.Corrections = []PetCorrection{{}} }, want: true},
 		{name: "unread notification", change: func(s *PetWorkState) { s.Notifications = []PetNotification{{}} }, want: true},
 		{name: "stuck task", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{}} }, want: true},
-		{name: "stuck pending approval", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{PendingApprovalID: "approval"}} }},
+		{name: "stuck pending approval", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{PendingApprovalID: "approval"}} }, want: true},
 		{name: "stuck cooldown", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{LastPetMessageMinutes: &recent}} }, want: true},
 		{name: "stalled cooldown", change: func(s *PetWorkState) { s.StalledTasks = []PetStalledTask{{LastPetMessageMinutes: &recent}} }, want: true},
 		{name: "stalled cooldown expired", change: func(s *PetWorkState) {
@@ -47,7 +48,7 @@ func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 		{name: "pet waiting", change: func(s *PetWorkState) { s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "waiting_user"}} }, want: true},
 		{name: "pet blocked on approval", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "blocked", PendingApprovalID: "approval"}}
-		}},
+		}, want: true},
 		{name: "pet blocked during cooldown", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "blocked", lastPetMessageMinutes: &recent}}
 		}, want: true},
@@ -70,8 +71,11 @@ func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 			if got := len(due) > 0; got != tc.want {
 				t.Fatalf("due = %+v, want due=%v", due, tc.want)
 			}
-			if strings.Contains(tc.name, "cooldown") && tc.want && due[0].Hold == "" && !strings.Contains(tc.name, "expired") {
+			if strings.Contains(tc.name, "cooldown") && tc.want && due[0].Hold != petWorkHoldCooldown && !strings.Contains(tc.name, "expired") {
 				t.Fatalf("a wake during the cooldown is not marked: %+v", due)
+			}
+			if strings.Contains(tc.name, "approval") && due[0].Hold != petWorkHoldApproval {
+				t.Fatalf("a wake under a pending approval is not marked: %+v", due)
 			}
 		})
 	}

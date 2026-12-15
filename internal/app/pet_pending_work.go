@@ -453,12 +453,7 @@ func petDueWorkItems(candidates []petWorkCandidate, stored map[string]store.PetW
 		if reason == "" {
 			continue
 		}
-		item := petWakeItem(candidate, reason)
-		if candidate.Hold {
-			item.Hold = petWorkHoldApproval
-		} else if now.Before(candidate.cooldownUntil) {
-			item.Hold = petWorkHoldCooldown
-		}
+		item := petWakeItem(candidate, reason, now)
 		due = append(due, dueItem{item: item, since: petWorkWaitingSince(reason, candidate, row)})
 	}
 	sort.SliceStable(due, func(i, j int) bool {
@@ -477,12 +472,21 @@ func petDueWorkItems(candidates []petWorkCandidate, stored map[string]store.PetW
 	return items, len(due) - len(items)
 }
 
-func petWakeItem(candidate petWorkCandidate, reason string) domain.PetWakeItem {
-	return domain.PetWakeItem{
+// petWakeItem is one listed item. Inspection wakes and status notes mark it
+// the same way, so the pet reads the same "do not repeat" hint either way.
+func petWakeItem(candidate petWorkCandidate, reason string, now time.Time) domain.PetWakeItem {
+	item := domain.PetWakeItem{
 		Key: candidate.Key, Kind: candidate.Kind, Subject: candidate.Subject, Label: candidate.Label,
 		Fingerprint: candidate.Fingerprint, Reason: reason, Detail: candidate.Reasons,
 		RecheckSeconds: int64(candidate.recheck / time.Second),
 	}
+	switch {
+	case candidate.Hold:
+		item.Hold = petWorkHoldApproval
+	case now.Before(candidate.cooldownUntil):
+		item.Hold = petWorkHoldCooldown
+	}
+	return item
 }
 
 // petWorkFingerprintOf summarizes a wake's items for the inbox row.

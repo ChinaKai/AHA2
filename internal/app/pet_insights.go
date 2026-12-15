@@ -332,21 +332,28 @@ func (s *Service) petNoActionWakes(ctx context.Context, from, to time.Time) (int
 	return s.store.PetMainTurnsWithNoActionInWindow(ctx, from, to, boundary)
 }
 
-// petTurnHadNoAction reads the structured outcome of the wake a Turn answered.
-// Reply text decides only for a legacy Turn from before per-item scheduling.
+// petTurnHadNoAction decides like the no-action count beside it: a Turn that
+// started before per-item scheduling (schema v196) by its NOOP reply, any
+// later Turn by the structured outcome of the wake it answered.
 func (s *Service) petTurnHadNoAction(ctx context.Context, reply store.PetLastReply, text string) bool {
-	wake, err := s.store.PetWorkWakeForTurn(ctx, petTaskID, reply.TurnID, reply.BatchID)
-	if err == nil {
-		return wake.Status == store.PetWorkWakeAcknowledged && wake.Actions == 0
-	}
-	if !store.IsNoRows(err) {
-		log.Printf("read pet wake outcome: %v", err)
-		return false
-	}
 	boundary, err := s.store.PetWorkLegacyBoundary(ctx)
 	if err != nil {
 		log.Printf("read pet wake boundary: %v", err)
 		return false
 	}
-	return reply.FinishedAt.Before(boundary) && petReplyIsNoop(text)
+	started := reply.StartedAt
+	if started.IsZero() {
+		started = reply.FinishedAt
+	}
+	if started.Before(boundary) {
+		return petReplyIsNoop(text)
+	}
+	wake, err := s.store.PetWorkWakeForTurn(ctx, petTaskID, reply.TurnID, reply.BatchID)
+	if err != nil {
+		if !store.IsNoRows(err) {
+			log.Printf("read pet wake outcome: %v", err)
+		}
+		return false
+	}
+	return wake.Status == store.PetWorkWakeAcknowledged && wake.Actions == 0
 }
