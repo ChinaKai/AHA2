@@ -4491,8 +4491,26 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateOnboardingCreates(ctx); err != nil {
 		return fmt.Errorf("apply schema v195 onboarding creates: %w", err)
 	}
+	// Each version checks its own marker, so a database that already has
+	// v197 (Feishu webhooks, released first) still gets v196, and one that
+	// ran a v196 candidate still gets v197.
+	if err := s.migratePetWorkItems(ctx); err != nil {
+		return fmt.Errorf("apply schema v196 pet work items: %w", err)
+	}
 	if err := s.migrateFeishuWebhooks(ctx); err != nil {
 		return fmt.Errorf("apply schema v197 Feishu group webhooks: %w", err)
+	}
+	if err := s.migratePetWorkEvents(ctx); err != nil {
+		return fmt.Errorf("apply schema v198 watched task events: %w", err)
+	}
+	if err := s.migratePendingRoundStatus(ctx); err != nil {
+		return fmt.Errorf("apply schema v199 pending round status: %w", err)
+	}
+	if err := s.migrateInterruptedPreparation(ctx); err != nil {
+		return fmt.Errorf("apply schema v200 interrupted first preparation: %w", err)
+	}
+	if err := s.migrateFailedPreparation(ctx); err != nil {
+		return fmt.Errorf("apply schema v201 failed first preparation: %w", err)
 	}
 	return nil
 }

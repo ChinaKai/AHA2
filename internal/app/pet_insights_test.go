@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 // petInsightsFixture fixes the clock at local 2026-11-26 10:00 so the window
@@ -181,6 +182,107 @@ func TestPetInsightsCountsTheSevenDayWindowAndItsEdges(t *testing.T) {
 	}
 	if insights.Wakes.TokenScope != PetTokenScopeCumulative || insights.Wakes.Tokens != 0 {
 		t.Fatalf("without a token counter the scope is cumulative and zero: %+v", insights.Wakes)
+	}
+}
+
+// No-action wakes are counted per Turn in the wake window, so they never
+// exceed the wakes beside them. A NOOP reply decides only for Turns from
+// before this database scheduled per item (schema v196 applied), not before
+// the first tracked wake: an Owner chat answered "NOOP" after the upgrade is
+// not a no-action wake.
+func TestPetInsightsCountsNoActionTurnsFromTheUpgrade(t *testing.T) {
+	f := newPetInsightsFixture(t)
+	upgrade := f.from.Add(2 * 24 * time.Hour)
+	raw, err := sql.Open("sqlite", f.databasePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE schema_migrations SET applied_at=? WHERE version=196`, timeString(upgrade.UTC())); err != nil {
+		t.Fatal(err)
+	}
+	wake := func(turn domain.Turn, index int, status string, actions int) {
+		t.Helper()
+		if _, err := raw.Exec(`
+			INSERT INTO pet_work_wakes(inbox_id,task_id,wake_kind,status,turn_id,actions,created_at,resolved_at)
+			VALUES(?,?,'task_status',?,?,?,?,?)`,
+			fmt.Sprintf("inbox-insights-%d-%d", turn.Sequence, index), petTaskID, status, turn.ID, actions,
+			timeString(turn.StartedAt), timeString(turn.FinishedAt)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.turn("main", upgrade.Add(-2*time.Hour), "Messaged task-a.", nil, domain.PetWakeSourceKind)
+	legacy := f.turn("main", upgrade.Add(-time.Hour), "NOOP", nil, domain.PetWakeSourceKind)
+	chat := f.turn("main", upgrade.Add(time.Hour), "NOOP", nil, "owner_message")
+	// Five status notes answered in one Turn without an action: one Turn.
+	merged := f.turn("main", upgrade.Add(24*time.Hour), "Looked at five updates.", nil,
+		domain.PetWakeSourceKind, domain.PetWakeSourceKind, domain.PetWakeSourceKind, domain.PetWakeSourceKind, domain.PetWakeSourceKind)
+	for index := range 5 {
+		wake(merged, index, "acknowledged", 0)
+	}
+	acted := f.turn("main", upgrade.Add(25*time.Hour), "NOOP", nil, domain.PetWakeSourceKind)
+	wake(acted, 0, "acknowledged", 1)
+	mixed := f.turn("main", upgrade.Add(26*time.Hour), "Answered the Owner.", nil, domain.PetWakeSourceKind, "owner_message")
+	wake(mixed, 0, "mixed", 0)
+
+	insights, err := f.service.PetInsights(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if insights.Wakes.Turns != 6 || insights.Wakes.Noop != 2 {
+		t.Fatalf("wakes = %+v, want 6 Turns with 2 without an action (the legacy NOOP and the merged Turn)", insights.Wakes)
+	}
+	// The desk's last reply follows the same boundary.
+	for _, tc := range []struct {
+		turn domain.Turn
+		want bool
+	}{{legacy, true}, {chat, false}, {merged, true}, {acted, false}} {
+		reply := store.PetLastReply{TurnID: tc.turn.ID, BatchID: tc.turn.InboxBatchID, FinishedAt: tc.turn.FinishedAt}
+		if got := f.service.petTurnHadNoAction(f.ctx, reply, tc.turn.Result); got != tc.want {
+			t.Fatalf("%s (%q): no action = %t, want %t", tc.turn.ID, tc.turn.Result, got, tc.want)
+		}
+	}
+}
+
+// A Turn that started before the upgrade and finished after it is legacy
+// data for both the stats and the desk's last reply: both judge a Turn by
+// when it started.
+func TestPetInsightsTurnAcrossTheUpgradeIsJudgedByItsStart(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		noop  bool
+	}{{"NOOP", true}, {"Messaged task-a.", false}} {
+		t.Run(tc.reply, func(t *testing.T) {
+			f := newPetInsightsFixture(t)
+			upgrade := f.now.Add(-time.Hour)
+			raw, err := sql.Open("sqlite", f.databasePath+"?_pragma=busy_timeout(5000)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if _, err := raw.Exec(`UPDATE schema_migrations SET applied_at=? WHERE version=196`, timeString(upgrade.UTC())); err != nil {
+				t.Fatal(err)
+			}
+			across := f.turn("main", upgrade.Add(-30*time.Second), tc.reply, nil, domain.PetWakeSourceKind)
+			if !across.StartedAt.Before(upgrade) || !across.FinishedAt.After(upgrade) {
+				t.Fatalf("the Turn does not straddle the upgrade: %+v", across)
+			}
+			insights, err := f.service.PetInsights(f.ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if tc.noop {
+				want = 1
+			}
+			if insights.Wakes.Turns != 1 || insights.Wakes.Noop != want {
+				t.Fatalf("wakes = %+v, want 1 Turn with %d without an action", insights.Wakes, want)
+			}
+			reply, err := f.service.petDeskLastReply(f.ctx)
+			if err != nil || reply == nil || reply.Noop != tc.noop {
+				t.Fatalf("last reply = %+v, %v; want no action = %t like the stats", reply, err, tc.noop)
+			}
+		})
 	}
 }
 

@@ -15,24 +15,30 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-func TestPetHasPendingWork(t *testing.T) {
+// A first sighting of each kind of work is due. A pending approval or the
+// message cooldown does not hide it: the pet never confirmed a version, so
+// the server cannot tell what the approval or the message covered. The wake
+// marks the item so the pet does not file the approval or nudge again.
+func TestPetWorkCandidatesDueOnFirstSighting(t *testing.T) {
 	recent, boundary := petTaskMessageCooldownMinutes-1, petTaskMessageCooldownMinutes
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name   string
 		change func(*PetWorkState)
-		err    error
 		want   bool
 	}{
 		{name: "healthy"},
-		{name: "read failed", err: errors.New("unavailable"), want: true},
 		{name: "health degraded", change: func(s *PetWorkState) { s.Inspection.Health = "degraded" }, want: true},
-		{name: "channel degraded", change: func(s *PetWorkState) { s.Inspection.DegradedChannelCount = 1 }, want: true},
+		{name: "channel degraded", change: func(s *PetWorkState) {
+			s.Inspection.Health = "degraded"
+			s.Inspection.pendingChannels = []petPendingChannel{{ID: "channel", Status: "error"}}
+		}, want: true},
 		{name: "correction", change: func(s *PetWorkState) { s.Corrections = []PetCorrection{{}} }, want: true},
 		{name: "unread notification", change: func(s *PetWorkState) { s.Notifications = []PetNotification{{}} }, want: true},
 		{name: "stuck task", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{}} }, want: true},
-		{name: "stuck pending approval", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{PendingApprovalID: "approval"}} }},
-		{name: "stuck cooldown", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{LastPetMessageMinutes: &recent}} }},
-		{name: "stalled cooldown", change: func(s *PetWorkState) { s.StalledTasks = []PetStalledTask{{LastPetMessageMinutes: &recent}} }},
+		{name: "stuck pending approval", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{PendingApprovalID: "approval"}} }, want: true},
+		{name: "stuck cooldown", change: func(s *PetWorkState) { s.StuckTasks = []PetStuckTask{{LastPetMessageMinutes: &recent}} }, want: true},
+		{name: "stalled cooldown", change: func(s *PetWorkState) { s.StalledTasks = []PetStalledTask{{LastPetMessageMinutes: &recent}} }, want: true},
 		{name: "stalled cooldown expired", change: func(s *PetWorkState) {
 			s.StalledTasks = []PetStalledTask{{LastPetMessageMinutes: &boundary}}
 		}, want: true},
@@ -42,12 +48,15 @@ func TestPetHasPendingWork(t *testing.T) {
 		{name: "pet waiting", change: func(s *PetWorkState) { s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "waiting_user"}} }, want: true},
 		{name: "pet blocked on approval", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "blocked", PendingApprovalID: "approval"}}
-		}},
+		}, want: true},
 		{name: "pet blocked during cooldown", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "blocked", lastPetMessageMinutes: &recent}}
-		}},
+		}, want: true},
 		{name: "pet awaiting review", change: func(s *PetWorkState) {
 			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "waiting_user", pausedOrUnderReview: true}}
+		}},
+		{name: "pet waiting handed back", change: func(s *PetWorkState) {
+			s.OpenTasks = []PetOpenTask{{CreatedByPet: true, Status: "waiting_user", Followup: domain.PetFollowupHandedBack}}
 		}},
 		{name: "agenda next", change: func(s *PetWorkState) { s.Agenda = "# Agenda\n- [next] | Work" }, want: true},
 		{name: "agenda waiting", change: func(s *PetWorkState) { s.Agenda = "- waiting | Work" }},
@@ -57,8 +66,16 @@ func TestPetHasPendingWork(t *testing.T) {
 			if tc.change != nil {
 				tc.change(&state)
 			}
-			if got := petHasPendingWork(state, tc.err); got != tc.want {
-				t.Fatalf("pending work = %v, want %v", got, tc.want)
+			candidates := petWorkCandidates(state, now)
+			due, _ := petDueWorkItems(candidates, petWorkSynced(candidates, now), now)
+			if got := len(due) > 0; got != tc.want {
+				t.Fatalf("due = %+v, want due=%v", due, tc.want)
+			}
+			if strings.Contains(tc.name, "cooldown") && tc.want && due[0].Hold != petWorkHoldCooldown && !strings.Contains(tc.name, "expired") {
+				t.Fatalf("a wake during the cooldown is not marked: %+v", due)
+			}
+			if strings.Contains(tc.name, "approval") && due[0].Hold != petWorkHoldApproval {
+				t.Fatalf("a wake under a pending approval is not marked: %+v", due)
 			}
 		})
 	}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const (
@@ -90,7 +91,15 @@ type PetOpenTask struct {
 	PendingApprovalID string `json:"pending_approval_id,omitempty"`
 	// OwnerQuestions counts the decisions the Task's own state card says are
 	// waiting on the Owner. aha_task_detail returns their text.
-	OwnerQuestions        int `json:"owner_questions,omitempty"`
+	OwnerQuestions int `json:"owner_questions,omitempty"`
+	// Followup is "handed_back" when the pet handed the Task's follow-up back
+	// to the Task itself: it stays listed but is no longer nudged.
+	Followup string `json:"followup,omitempty"`
+	// Unwatched marks a Task the pet created or took over that has no
+	// watch: status notifications are off, but the pet still follows it up.
+	// Before hand-backs existed, unwatching was how the pet let go of a Task
+	// that follows itself up; such a Task needs an explicit hand_back.
+	Unwatched             bool `json:"unwatched,omitempty"`
 	lastPetMessageMinutes *int
 	approvalUnresolved    bool
 	pausedOrUnderReview   bool
@@ -184,21 +193,24 @@ type PetWorkState struct {
 	Notifications []PetNotification `json:"notifications"`
 	// Corrections are decisions the Owner rejected, with the Owner's reason,
 	// that the pet has not yet turned into a principle.
-	Corrections     []PetCorrection  `json:"corrections,omitempty"`
-	CorrectionsNote string           `json:"corrections_note,omitempty"`
-	Work            []PetWorkItem    `json:"work"`
-	OpenTasks       []PetOpenTask    `json:"open_tasks"`
-	IgnoredTasks    []PetIgnoredTask `json:"ignored_tasks"`
-	Inspection      PetInspection    `json:"inspection"`
-	Core            PetCoreDigest    `json:"core"`
-	OpenLoops       string           `json:"open_loops,omitempty"`
-	OpenLoopsPath   string           `json:"open_loops_path,omitempty"`
-	OpenLoopsNote   string           `json:"open_loops_note,omitempty"`
-	Agenda          string           `json:"agenda,omitempty"`
-	AgendaPath      string           `json:"agenda_path,omitempty"`
-	AgendaNote      string           `json:"agenda_note,omitempty"`
-	LabPath         string           `json:"lab_path,omitempty"`
-	Note            string           `json:"note,omitempty"`
+	Corrections     []PetCorrection `json:"corrections,omitempty"`
+	CorrectionsNote string          `json:"corrections_note,omitempty"`
+	Work            []PetWorkItem   `json:"work"`
+	// WorkItems is how the server schedules autonomous wakes: one row per
+	// item, whether its current version is handled and when it is due again.
+	WorkItems     []PetWorkItemView `json:"work_items,omitempty"`
+	OpenTasks     []PetOpenTask     `json:"open_tasks"`
+	IgnoredTasks  []PetIgnoredTask  `json:"ignored_tasks"`
+	Inspection    PetInspection     `json:"inspection"`
+	Core          PetCoreDigest     `json:"core"`
+	OpenLoops     string            `json:"open_loops,omitempty"`
+	OpenLoopsPath string            `json:"open_loops_path,omitempty"`
+	OpenLoopsNote string            `json:"open_loops_note,omitempty"`
+	Agenda        string            `json:"agenda,omitempty"`
+	AgendaPath    string            `json:"agenda_path,omitempty"`
+	AgendaNote    string            `json:"agenda_note,omitempty"`
+	LabPath       string            `json:"lab_path,omitempty"`
+	Note          string            `json:"note,omitempty"`
 	// HistoryTruncated reports that the default 16 KB budget dropped older
 	// approvals/work rows. Callers can set history_limit=50 or
 	// include_turn_results=true to expand explicitly.
@@ -222,6 +234,9 @@ type PetWorkStateOptions struct {
 	// true. Zero keeps the full result; a positive value is a rune limit.
 	TurnResultChars int
 	inspectionOnly  bool
+	// observation, when set, numbers this read among the pet's work
+	// observations: see Service.petObserve.
+	observation *petObservation
 }
 
 func defaultPetWorkStateOptions() PetWorkStateOptions {
@@ -266,32 +281,48 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		}
 		approvals = history
 	}
-	pendingApprovals, err := s.store.ListPendingPetApprovals(ctx, 200)
-	if err != nil {
+	// Everything the Task items are derived from is read in one numbered
+	// observation, so a status note read before or after it is ordered
+	// against it by what each actually read.
+	var (
+		pendingApprovals []domain.PetApproval
+		tasks            []domain.Task
+		ids              []string
+		watches          map[string]domain.PetTaskWatch
+		assistant        domain.OwnerAssistant
+		candidates       []petOpenTaskCandidate
+		openTasks        []PetOpenTask
+		stalledTasks     []PetStalledTask
+		stuckTasks       []PetStuckTask
+	)
+	if err := s.petObserve(ctx, opts.observation, func() error {
+		var err error
+		if pendingApprovals, err = s.store.ListPendingPetApprovals(ctx, 200); err != nil {
+			return err
+		}
+		if tasks, err = s.store.ListTasks(ctx, ""); err != nil {
+			return err
+		}
+		if watches, err = s.petTaskWatchIndex(ctx); err != nil {
+			return err
+		}
+		if ids, err = s.store.PetCreatedTaskIDs(ctx); err != nil {
+			return err
+		}
+		handbacks, err := s.store.PetTaskHandbacks(ctx)
+		if err != nil {
+			return err
+		}
+		if assistant, err = s.petAssistant(ctx); err != nil {
+			return err
+		}
+		candidates = petOpenTaskCandidates(ids, tasks, watches, handbacks)
+		openTasks, stalledTasks, stuckTasks, err = s.petOpenTasks(ctx, candidates, opts, assistant.PetAllowViewTasks, nil)
+		return err
+	}); err != nil {
 		return PetWorkState{}, err
 	}
-	tasks, err := s.store.ListTasks(ctx, "")
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	watches, err := s.petTaskWatchIndex(ctx)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	ids, err := s.store.PetCreatedTaskIDs(ctx)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	assistant, err := s.petAssistant(ctx)
-	if err != nil {
-		return PetWorkState{}, err
-	}
-	candidates := petOpenTaskCandidates(ids, tasks, watches)
 	pendingByTask := petPendingApprovalTaskMap(pendingApprovals)
-	openTasks, stalledTasks, stuckTasks, err := s.petOpenTasks(ctx, candidates, opts, assistant.PetAllowViewTasks)
-	if err != nil {
-		return PetWorkState{}, err
-	}
 	now := s.now().UTC()
 	channels := s.petChannelSnapshotValues(ctx, now)
 	inspection := s.petInspectionWithChannelSnapshot(now, tasks, pendingApprovals, candidates, pendingByTask, channels)
@@ -353,7 +384,8 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 		Work:          make([]PetWorkItem, 0),
 		OpenLoops:     loops, OpenLoopsPath: core.Paths.Loops, OpenLoopsNote: petLoopsNote(loops),
 		Agenda: agenda, AgendaPath: core.Paths.Agenda, AgendaNote: petAgendaNote(agenda),
-		LabPath: labPath,
+		LabPath:   labPath,
+		WorkItems: s.petWorkItemViews(ctx, assistant.PetAllowViewTasks, ids),
 	}
 	if len(stalledTasks) > 0 {
 		state.StalledTasksNote = petStalledAdvanceRule(english, assistant)
@@ -598,9 +630,12 @@ func (state *PetWorkState) fitFollowedTaskDetails(limit int) {
 		if task.CreatedByPet {
 			continue
 		}
+		// Responsibility fields stay: a trimmed row must still say whether
+		// the pet follows the Task up.
 		reference := PetOpenTask{
 			ID: task.ID, Code: task.Code, Status: task.Status, LastTurnStatus: task.LastTurnStatus,
-			PendingApprovalID: task.PendingApprovalID,
+			PendingApprovalID: task.PendingApprovalID, NeedsAttention: task.NeedsAttention,
+			Followup: task.Followup, Unwatched: task.Unwatched,
 		}
 		state.OpenTaskDetailsTruncated = state.OpenTaskDetailsTruncated || *task != reference
 		*task = reference
@@ -636,10 +671,15 @@ func petWorkStateWatchIgnored(watch domain.PetTaskWatch) bool {
 type petOpenTaskCandidate struct {
 	domain.Task
 	createdByPet bool
+	handedBack   bool
+	watched      bool
 }
 
 // petOpenTaskCandidates is shared by the wake-up briefing and Web inspection.
-func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string]domain.PetTaskWatch) []petOpenTaskCandidate {
+// Who created a Task, whether the pet is notified about it and whether the pet
+// follows it up are separate: a handed-back Task stays a candidate, but it is
+// never stuck, stalled or in need of the pet's attention.
+func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string]domain.PetTaskWatch, handbacks map[string]domain.PetTaskHandback) []petOpenTaskCandidate {
 	created := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		created[id] = true
@@ -652,7 +692,8 @@ func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string
 		if !petTaskInFollowLists(task) || petWorkStateWatchIgnored(watch) || (!createdByPet && !watched) || seen[task.ID] {
 			continue
 		}
-		candidates = append(candidates, petOpenTaskCandidate{Task: task, createdByPet: createdByPet})
+		_, handedBack := handbacks[task.ID]
+		candidates = append(candidates, petOpenTaskCandidate{Task: task, createdByPet: createdByPet, handedBack: handedBack, watched: watched})
 		seen[task.ID] = true
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
@@ -664,7 +705,7 @@ func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string
 	return candidates
 }
 
-func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, opts PetWorkStateOptions, canViewTasks bool) ([]PetOpenTask, []PetStalledTask, []PetStuckTask, error) {
+func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, opts PetWorkStateOptions, canViewTasks bool, snapshot *domain.Turn) ([]PetOpenTask, []PetStalledTask, []PetStuckTask, error) {
 	activeReviews, err := s.petActiveReviewLabels(ctx, tasks, opts.inspectionOnly)
 	if err != nil {
 		return nil, nil, nil, err
@@ -685,9 +726,19 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	if err != nil && opts.inspectionOnly {
 		return nil, nil, nil, err
 	}
-	finishes, err := s.store.LatestMainTurnBriefsWithResults(ctx, cardIDs, opts.IncludeTurnResults)
-	if err != nil {
-		return nil, nil, nil, err
+	var finishes map[string]store.MainTurnBrief
+	if snapshot != nil && len(cardIDs) > 0 {
+		// A single-task note already has the Turn used in its text. Never
+		// look up a second, possibly newer, Main Turn to make its fingerprint.
+		finishes = map[string]store.MainTurnBrief{snapshot.TaskID: {
+			ID: snapshot.ID, TaskID: snapshot.TaskID, Status: string(snapshot.Status), Error: snapshot.Error,
+			QueuedAt: snapshot.QueuedAt, StartedAt: snapshot.StartedAt, FinishedAt: snapshot.FinishedAt,
+		}}
+	} else {
+		finishes, err = s.store.LatestMainTurnBriefsWithResults(ctx, cardIDs, opts.IncludeTurnResults)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	goalChanges, err := s.store.LatestTaskGoalChangeTypes(ctx, goalIDs)
 	if err != nil {
@@ -731,7 +782,9 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		if opts.inspectionOnly {
 			pendingState = newPetPendingTaskState(task.Task, card, turn)
 		}
-		if row, ok := taskStall(task.Task, card, wait, turn,
+		if task.handedBack {
+			// Its own Agent or the Owner moves it; the pet does not nudge it.
+		} else if row, ok := taskStall(task.Task, card, wait, turn,
 			goalChanges[task.ID], now, false, approval.Unresolved, activeReviews[task.ID] != ""); ok {
 			item := PetStalledTask{ID: row.TaskID, Code: row.TaskCode, IdleMinutes: int(now.Sub(row.Since) / time.Minute)}
 			if canViewTasks || task.createdByPet {
@@ -756,9 +809,16 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 			PendingApprovalID: approval.PendingID,
 		}
 		item.NeedsAttention = task.needsAttention(item.PendingApprovalID)
+		if task.handedBack {
+			item.Followup = domain.PetFollowupHandedBack
+		}
+		item.Unwatched = task.createdByPet && !task.watched && !task.handedBack
 		if opts.inspectionOnly {
 			item.pendingState = &pendingState
 			item.Status = string(task.Status)
+			if canViewTasks || task.createdByPet {
+				item.Title = task.Title
+			}
 			item.lastPetMessageMinutes = petMessageAgeMinutes(lastMessages[task.ID], now)
 			item.approvalUnresolved = approval.Unresolved
 			item.pausedOrUnderReview = activeReviews[task.ID] != "" || goalChanges[task.ID] == "pause" || goalChanges[task.ID] == "complete"
@@ -785,7 +845,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 			item.TurnID = turn.ID
 			item.LastTurnResult, item.PetTurnResultMeta = petTurnResultPreview(turn.Result, opts.TurnResultChars)
 		}
-		if task.createdByPet {
+		if task.createdByPet && !task.handedBack {
 			item.AttentionReason = petOpenTaskAttentionReason(task.Status, domain.TurnStatus(item.LastTurnStatus), activeReviews[task.ID])
 			if item.AttentionReason != "" && item.PendingApprovalID != "" {
 				item.AttentionReason = "已提交待审批 " + item.PendingApprovalID
@@ -855,7 +915,7 @@ func petCodeReviewInFlight(status domain.TaskStatus) bool {
 }
 
 func (task petOpenTaskCandidate) needsAttention(pendingApprovalID string) bool {
-	return task.createdByPet && pendingApprovalID == "" && petOpenTaskAttentionReason(task.Status, "", "") != ""
+	return task.createdByPet && !task.handedBack && pendingApprovalID == "" && petOpenTaskAttentionReason(task.Status, "", "") != ""
 }
 
 // petOpenTaskAttentionReason describes why an open Task is listed for the

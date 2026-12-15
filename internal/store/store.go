@@ -72,6 +72,10 @@ type Store struct {
 	// purgeProgress is the in-memory snapshot served while a manual B/C
 	// cleanup is still running. It is never persisted; a restart clears it.
 	purgeProgress purgeProgressTracker
+
+	// petWorkSeq orders the pet's work observations. OpenSecondary shares
+	// it, so there is one allocator per database.
+	petWorkSeq *petWorkSeqAllocator
 }
 
 // SetLegacyKnowledgeRootsGuard installs the predicate that decides whether
@@ -112,7 +116,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := &Store{db: &sqlitePools{reader: writer, writer: writer}, dataDir: filepath.Dir(path), path: path}
+	result := &Store{db: &sqlitePools{reader: writer, writer: writer}, dataDir: filepath.Dir(path), path: path, petWorkSeq: &petWorkSeqAllocator{}}
 	if err := result.migrate(ctx); err != nil {
 		writer.Close()
 		return nil, err
@@ -153,7 +157,7 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: &sqlitePools{reader: db, writer: db}, dataDir: filepath.Dir(absolute), path: absolute}, nil
+	return &Store{db: &sqlitePools{reader: db, writer: db}, dataDir: filepath.Dir(absolute), path: absolute, petWorkSeq: &petWorkSeqAllocator{}}, nil
 }
 
 func openSQLiteDB(path string) (*sql.DB, error) {
@@ -213,7 +217,7 @@ func (s *Store) OpenSecondary(ctx context.Context) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	secondary := &Store{db: &sqlitePools{reader: db, writer: s.db.writer}, dataDir: s.dataDir, path: s.path, hardwareIO: s.hardwareIO}
+	secondary := &Store{db: &sqlitePools{reader: db, writer: s.db.writer}, dataDir: s.dataDir, path: s.path, hardwareIO: s.hardwareIO, petWorkSeq: s.petWorkSeq}
 	var journal string
 	var foreignKeys, busyTimeout int
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {

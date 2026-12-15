@@ -89,6 +89,7 @@ var petMCPGroups = []petMCPGroup{
 		{"start", "aha_start_task"}, {"reopen", "aha_reopen_task"},
 		{"interrupt", "aha_interrupt_task"}, {"request_delete", "aha_delete_task"},
 		{"watch", "pet_watch_task"}, {"unwatch", "pet_unwatch_task"},
+		{"hand_back", "pet_hand_back_task"}, {"reclaim", "pet_reclaim_task"}, {"recheck", "pet_recheck_work"},
 	}},
 	{"aha_task_session", "Reset the Main Agent session with optional compaction.", []petMCPAction{
 		{"compact", "aha_compact_task_session"}, {"reset", "aha_reset_task_session"},
@@ -196,7 +197,10 @@ func advertisedPetMCPTools() []gateway.ChatTool {
 
 func (group petMCPGroup) schema(legacy map[string]gateway.ChatTool) gateway.ChatTool {
 	actions := make([]string, 0, len(group.actions))
-	requirements := make([]string, 0, len(group.actions))
+	// Actions with the same required fields share one entry, e.g.
+	// "start/reopen(task_id)", in the order they first appear.
+	var requiredOrder []string
+	requiredBy := map[string][]string{}
 	properties := map[string]any{}
 	for _, action := range group.actions {
 		actions = append(actions, action.action)
@@ -205,7 +209,11 @@ func (group petMCPGroup) schema(legacy map[string]gateway.ChatTool) gateway.Chat
 			schema = petMCPGroupedInputs[action.tool]
 		}
 		if required, _ := schema["required"].([]string); len(required) > 0 {
-			requirements = append(requirements, action.action+"("+strings.Join(required, ",")+")")
+			fields := strings.Join(required, ",")
+			if requiredBy[fields] == nil {
+				requiredOrder = append(requiredOrder, fields)
+			}
+			requiredBy[fields] = append(requiredBy[fields], action.action)
 		}
 		fields, _ := schema["properties"].(map[string]any)
 		for name, field := range fields {
@@ -216,6 +224,10 @@ func (group petMCPGroup) schema(legacy map[string]gateway.ChatTool) gateway.Chat
 				properties[name] = field
 			}
 		}
+	}
+	requirements := make([]string, 0, len(requiredOrder))
+	for _, fields := range requiredOrder {
+		requirements = append(requirements, strings.Join(requiredBy[fields], "/")+"("+fields+")")
 	}
 	description := group.description
 	if len(requirements) > 0 {

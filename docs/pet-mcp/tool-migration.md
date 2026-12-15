@@ -32,6 +32,32 @@ and `reason`. Action `archive` takes `knowledge_id` and `reason` and keeps the
 original text under `archive/`. Both return the new vault-relative `path` and
 require live `manage_knowledge` permission and a writable pet Main Turn.
 
+`aha_task_lifecycle` separates three things about a Task: who created it,
+whether the pet is notified about it (`watch`/`unwatch`), and whether the pet
+follows it up. `hand_back` with `task_id` stops the autonomous inspection from
+nudging a Task that moves on its own, such as a resident Task that receives
+group messages itself; the Task, its watch, channels and hardware are not
+touched, and it stays in `open_tasks` with `followup: "handed_back"`.
+`reclaim` undoes it and has the next inspection look at the Task once more.
+Without `view_tasks` the pet may only hand back, reclaim or recheck Tasks it
+created. `recheck` with `item` and `minutes` (10 to 10080) only works inside
+an inspection wake Turn and only for an item a wake that Turn received
+listed, at the version it listed. Received means the Turn's starting batch,
+or a wake injected while it ran once the backend confirmed the injection; a
+wake only claimed for injection, or rolled back, was not received. An item
+no received wake listed (a key known from `work_items` in
+`aha_pet_work_state`, or one past the 40-item limit) and an item that
+changed after it was listed are refused, and the newer version wakes the
+pet by the usual rules. The recheck is bound to that Turn, to the wake that
+delivered the item and to its version, and when the Turn succeeds with
+nothing but server wakes as input and that wake still counts as delivered,
+the listed version counts as handled until the time asked for. A failed, interrupted or
+mixed Turn drops it. A change still wakes the pet earlier. The Owner has no
+workbench switch for this: the follow list only labels a handed-back Task.
+The Owner uses `PATCH /api/v1/pet/watches/{task}` with
+`{"handed_back": true|false}` or `{"ignored": true|false}`, one switch per
+request, or asks the pet to `hand_back` or `reclaim`.
+
 Ordinary project Tasks use `aha2_knowledge.knowledge_submit` or
 `POST /api/v1/agent/knowledge/entries` with `mode: "move"` or
 `mode: "archive"` and an `entry_id`. A move also takes a topic index
@@ -144,11 +170,14 @@ from that project.
 | `aha_update_workspace` | `aha_workspace` | `update` |
 | `aha_upload_task_attachment` | `aha_task_attachment` | `upload` |
 | `channel_doc_read` | `channel_doc_read` | Same arguments |
+| `pet_hand_back_task` | `aha_task_lifecycle` | `hand_back` |
 | `pet_list_approvals` | `pet_list_approvals` | Same arguments |
 | `pet_mood` | `pet_presence` | `mood` |
 | `pet_move_to` | `pet_presence` | `move_to` |
 | `pet_open_task` | `pet_open_task` | Same arguments |
 | `pet_play` | `pet_presence` | `play` |
+| `pet_recheck_work` | `aha_task_lifecycle` | `recheck` |
+| `pet_reclaim_task` | `aha_task_lifecycle` | `reclaim` |
 | `pet_request_approval` | `pet_request_approval` | Same arguments |
 | `pet_say` | `pet_say` | Same arguments |
 | `pet_sleep` | `pet_presence` | `sleep` |

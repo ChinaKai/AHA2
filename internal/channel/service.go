@@ -2209,6 +2209,11 @@ func (s *Service) processInboundBatch(ctx context.Context) error {
 	}
 	for _, receipt := range items {
 		if err := s.processInbound(ctx, receipt); err != nil {
+			if errors.Is(err, app.ErrRoundClosePending) {
+				// Keep the original processing lease. ClaimChannelInbox will
+				// reclaim it on expiry. No message or attachment was bound.
+				continue
+			}
 			s.logger.Warn("channel inbound receipt failed", "receipt_id", receipt.ID, "error", err)
 			_ = s.store.FinishChannelInbox(ctx, receipt.ID, receipt.LeaseID, "failed", receipt.ConversationID, "", safeOutcome(err), s.now().UTC())
 		}

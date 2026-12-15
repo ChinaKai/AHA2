@@ -71,6 +71,11 @@ func TestPetInsightsWindowQueriesUseTheirIndexes(t *testing.T) {
 			t.Fatalf("turn %s query must use the index for the task, agent and time range:\n%s", name, plan)
 		}
 	}
+	plan = petInsightsPlan(t, database, petMainTurnNoActionQuery, timeString(from), timeString(to), timeString(from.Add(time.Hour)))
+	t.Logf("no-action turn plan:\n%s", plan)
+	if !strings.Contains(plan, "idx_turns_pet_insights (task_id=? AND agent_id=? AND <expr>>? AND <expr><?)") || !strings.Contains(plan, "idx_pet_work_wakes_turn (turn_id=?)") {
+		t.Fatalf("the no-action count must walk the window index and look wakes up by Turn:\n%s", plan)
+	}
 	plan = petInsightsPlan(t, database, petApprovalWindowCountsQuery, timeString(from), timeString(to))
 	t.Logf("approval window plan (no created_at index, table scan expected):\n%s", plan)
 

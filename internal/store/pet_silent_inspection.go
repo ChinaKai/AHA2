@@ -67,8 +67,10 @@ type petInspectionCard struct {
 // RecordPetSilentInspection merges a check only when the timeline and the
 // latest Turn still match the previous check. The event commits with the card
 // so each recorded check can be replayed and counted in an exact time window.
-// A zero event means a concurrent poll already recorded the check.
-func (s *Store) RecordPetSilentInspection(ctx context.Context, taskID string, now time.Time, dedupe time.Duration, snapshot PetSilentInspection, noopTurnID string) (domain.Event, error) {
+// A zero event means a concurrent poll already recorded the check. The quiet
+// decision itself comes from the per-item schedule; a queued or running Turn
+// that started after the caller's preflight still rejects the card here.
+func (s *Store) RecordPetSilentInspection(ctx context.Context, taskID string, now time.Time, dedupe time.Duration, snapshot PetSilentInspection) (domain.Event, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Event{}, err
@@ -89,16 +91,6 @@ func (s *Store) RecordPetSilentInspection(ctx context.Context, taskID string, no
 	}
 	if busy {
 		return domain.Event{}, ErrActiveTurn
-	}
-	// An owner message or a new wake can win after the caller's preflight.
-	if noopTurnID != "" {
-		wake, err := latestPetWorkWake(ctx, tx, taskID)
-		if err != nil {
-			return domain.Event{}, err
-		}
-		if wake.TurnID != noopTurnID {
-			return domain.Event{}, ErrActiveTurn
-		}
 	}
 	var sequence int64
 	var id, data string

@@ -881,6 +881,9 @@ type Message struct {
 	Source          string    `json:"source,omitempty"`
 	ClientRequestID string    `json:"client_request_id,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
+	// ActivateTask is a server-side enqueue option for a live submission.
+	// Importing or recording history must not change the Task's state.
+	ActivateTask bool `json:"-"`
 }
 
 type Attachment struct {

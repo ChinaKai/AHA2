@@ -430,9 +430,22 @@ func (s *Store) EnqueueOwnerMessage(
 
 // EnqueuePetWake identifies server-generated messages so disabling the pet
 // can cancel queued wakes while leaving owner messages and history intact.
+// A tracked wake with items is checked against the wakes already queued or
+// running and the items' stored state in the enqueue transaction: covered
+// items are dropped (Render rewrites the message), a wake with nothing left
+// is not queued and returns ErrPetWakeCovered, and the pet Task is moved
+// from waiting or failed to active in the same transaction.
 func (s *Store) EnqueuePetWake(ctx context.Context, message domain.Message, targetAgentID string, wake domain.PetWake) (domain.TaskRound, domain.AgentInboxItem, bool, error) {
 	if !domain.ValidPetWakeKind(wake.Kind) {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, fmt.Errorf("invalid pet wake kind")
+	}
+	if wake.Tracked && wake.ObservedSeq == 0 {
+		// Items read for this wake without a number were read now.
+		seq, err := s.NextPetWorkSeq(ctx)
+		if err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, err
+		}
+		wake.ObservedSeq = seq
 	}
 	round, inbox, createdRound, _, _, _, err := s.enqueueUserMessage(ctx, message, targetAgentID, "aha", domain.PetWakeSourceKind, domain.PetWakeSourceKind, nil, nil, wake, "")
 	return round, inbox, createdRound, err
@@ -494,6 +507,39 @@ func (s *Store) EnqueuePeerTaskMessage(
 	return round, inbox, createdRound, err
 }
 
+// activateMessageTaskTx puts a waiting or failed Task back to active in
+// the enqueue transaction, so a wake dropped as covered leaves the Task as it
+// was. It returns the status it moved from, if any.
+func activateMessageTaskTx(ctx context.Context, tx *sql.Tx, taskID string, at time.Time, webOwner bool) (domain.TaskStatus, error) {
+	var status domain.TaskStatus
+	var interrupted bool
+	if err := tx.QueryRowContext(ctx, `SELECT status,preparation_interrupted FROM tasks WHERE id=?`, taskID).Scan(&status, &interrupted); err != nil {
+		return "", err
+	}
+	if webOwner && status == domain.TaskBlocked && interrupted {
+		return "", nil
+	}
+	switch status {
+	case domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked, domain.TaskDraft:
+		return "", fmt.Errorf("task is %s", status)
+	case domain.TaskWaitingUser, domain.TaskFailed:
+	default:
+		return "", nil
+	}
+	if err := domain.ValidateTaskTransition(status, domain.TaskActive); err != nil {
+		return "", err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?,updated_at=?,completed_at='' WHERE id=? AND status=?`,
+		domain.TaskActive, timeString(at), taskID, status)
+	if err != nil {
+		return "", err
+	}
+	if count, _ := result.RowsAffected(); count != 1 {
+		return "", fmt.Errorf("task status changed concurrently")
+	}
+	return status, nil
+}
+
 func (s *Store) enqueueUserMessage(
 	ctx context.Context,
 	message domain.Message,
@@ -531,6 +577,48 @@ func (s *Store) enqueueUserMessage(
 	}
 	if !exists {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", sql.ErrNoRows
+	}
+	if wake.StatusRoundID != "" {
+		// A racing recovery can prepare the same note. Exactly one writer
+		// consumes the receipt, with either the inbox row or the coverage
+		// decision. Any subsequent error rolls the receipt back.
+		if sourceKind != domain.PetWakeSourceKind || wake.Kind != domain.PetWakeTaskStatus || message.TaskID != domain.PetTaskID {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", fmt.Errorf("invalid status notification")
+		}
+		won, err := consumeRoundNote(ctx, tx, wake.StatusRoundID, wake.EventSeq)
+		if err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+		}
+		if !won {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", ErrPetWakeCovered
+		}
+	}
+	var activatedFrom domain.TaskStatus
+	if sourceKind == domain.PetWakeSourceKind && wake.ChecksCoverage() {
+		// Whether the items still need showing is decided in this
+		// transaction, together with queuing them.
+		kept, err := petWakeUncoveredTx(ctx, tx, message.TaskID, wake, message.CreatedAt)
+		if err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+		}
+		if len(kept) == 0 && !wake.KeepEmpty {
+			// No message, no Turn; the observations stay recorded.
+			if err := tx.Commit(); err != nil {
+				return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+			}
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", ErrPetWakeCovered
+		}
+		if len(kept) < len(wake.Items) && wake.Render != nil {
+			message.Content, wake.WorkFingerprint = wake.Render(kept)
+			wake.Items = kept
+		}
+	}
+	// Admission and publication are one write. An older settlement can win
+	// before this transaction (reactivate here) or after it (newer Round).
+	if message.ActivateTask || wake.ChecksCoverage() {
+		if activatedFrom, err = activateMessageTaskTx(ctx, tx, message.TaskID, message.CreatedAt, sourceKind == "owner_message" && message.Source == domain.OwnerWebMessageSource); err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+		}
 	}
 	round, err := scanRound(tx.QueryRowContext(ctx, `
 		SELECT `+roundColumns+` FROM task_rounds
@@ -615,6 +703,12 @@ func (s *Store) enqueueUserMessage(
 	); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	// Keep the delivery source on the inbox row only. A billing pause
+	// can still return an unclaimed notification to its original Round.
+	if wake.StatusRoundID != "" {
+		payload["status_round_id"] = wake.StatusRoundID
+		payload["status_receipt"] = roundNotifyKey(wake.EventSeq)
+	}
 	inbox := domain.AgentInboxItem{
 		ID: domain.NewID("inbox"), TaskID: message.TaskID, RoundID: round.ID,
 		TargetAgentID: targetAgentID, SourceAgentID: sourceAgentID, SourceKind: sourceKind,
@@ -635,10 +729,29 @@ func (s *Store) enqueueUserMessage(
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	if wake.StatusRoundID != "" {
+		delete(inbox.Payload, "status_round_id")
+		delete(inbox.Payload, "status_receipt")
+	}
+	if err := insertPetWorkWakeTx(ctx, tx, inbox, wake); err != nil {
+		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
+	}
 	if err := tx.Commit(); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	s.reportActivation(ctx, message.TaskID, activatedFrom)
 	return round, inbox, createdRound, true, false, message.ID, nil
+}
+
+func (s *Store) reportActivation(ctx context.Context, taskID string, activatedFrom domain.TaskStatus) {
+	if activatedFrom != "" {
+		s.statusMu.RLock()
+		listener := s.statusListener
+		s.statusMu.RUnlock()
+		if listener != nil {
+			listener(ctx, TaskStatusChange{TaskID: taskID, From: activatedFrom, To: domain.TaskActive, At: time.Now().UTC()})
+		}
+	}
 }
 
 type agentAssignmentQueryer interface {
@@ -762,6 +875,12 @@ func scanInbox(scanner interface{ Scan(...any) error }, extra ...any) (domain.Ag
 		&item.Content, &payload, &item.Status, &item.BatchID, &createdAt, &claimedAt, &processedAt,
 	}, extra...)...)
 	item.Payload = decodeJSON(payload, map[string]any{})
+	if item.SourceKind == domain.PetWakeSourceKind {
+		// Recovery metadata is private to the store, including on live input.
+		delete(item.Payload, "status_round_id")
+		delete(item.Payload, "status_receipt")
+		delete(item.Payload, "cancel_on_rollback")
+	}
 	item.CreatedAt = parseTime(createdAt)
 	item.ClaimedAt = parseTime(claimedAt)
 	item.ProcessedAt = parseTime(processedAt)
@@ -828,18 +947,13 @@ func (s *Store) RequeueClaimedInboxForTurn(ctx context.Context, turnID string) (
 	if turnID == "" {
 		return 0, nil
 	}
-	result, err := s.db.ExecContext(ctx, `
+	return countLiveRequeues(s.db.writer.QueryContext(ctx, `
 		UPDATE agent_inbox `+requeueLiveInboxFields+`
 		WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND (
 			status='claimed_in_turn' OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`))
-		)`,
+		) RETURNING status`,
 		turnID,
-	)
-	if err != nil {
-		return 0, err
-	}
-	affected, _ := result.RowsAffected()
-	return int(affected), nil
+	))
 }
 
 // ClaimOwnerInboxForLiveInjection reserves messages until the backend acks the steer.
@@ -934,10 +1048,11 @@ func (s *Store) AckLiveInboxForTurn(
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_inbox
-			SET status='pending',batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
-			    recovery_attempts=recovery_attempts+1
+			SET status=CASE WHEN `+cancelledLiveNoteSQL+` THEN 'cancelled' ELSE 'pending' END,
+			    processed_at=CASE WHEN `+cancelledLiveNoteSQL+` THEN ? ELSE processed_at END,
+			    batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',recovery_attempts=recovery_attempts+1
 			WHERE id=? AND status='claimed_in_turn'`,
-			id,
+			timeString(at), id,
 		); err != nil {
 			return 0, err
 		}
@@ -1099,13 +1214,22 @@ func (s *Store) ClaimInboxAndCreateTurn(
 	// CompleteTask/Cancel/Block therefore either commits before this check and
 	// refuses the Turn, or waits for this claim and sees the new active Turn.
 	var taskStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=?`, turn.TaskID).Scan(&taskStatus); err != nil {
+	var interrupted bool
+	if err := tx.QueryRowContext(ctx, `SELECT status,preparation_interrupted FROM tasks WHERE id=?`, turn.TaskID).Scan(&taskStatus, &interrupted); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Turn{}, nil, ErrTaskNotRunnable
 		}
 		return domain.Turn{}, nil, err
 	}
+	if domain.TaskStatus(taskStatus) == domain.TaskBlocked && interrupted {
+		return domain.Turn{}, nil, nil
+	}
 	switch domain.TaskStatus(taskStatus) {
+	case domain.TaskPreparing:
+		// The input is durable. Preparation publishes the workspace before
+		// activating the Task and draining pending agents. No Turn may use
+		// the unfinished workspace, including a concurrent startup sweep.
+		return domain.Turn{}, nil, nil
 	case domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked:
 		return domain.Turn{}, nil, ErrTaskNotRunnable
 	}
@@ -1325,14 +1449,38 @@ func (s *Store) CancelPendingInboxForRound(ctx context.Context, roundID string, 
 	return err
 }
 
-// CancelPendingPetWakes drops only server-generated messages after the
-// billing circuit opens. Owner messages can still start an explicit Turn.
+// CancelPendingPetWakes drops ordinary automatic wakes on a billing pause.
+// Pending Round notifications return to their source. Owner messages can
+// still start an explicit Turn.
 func (s *Store) CancelPendingPetWakes(ctx context.Context, taskID, agentID string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Billing suspension is temporary. Return only undelivered status
+	// notifications to their original receipt before cancelling the queue
+	// entries. Never resurrect a claimed, delivered or explicitly cancelled
+	// message, or overwrite a newer receipt.
+	if taskID == domain.PetTaskID && agentID == "main" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_rounds SET pending_task_status=held.receipt
+			FROM (SELECT json_extract(payload_json,'$.status_round_id') AS rid,
+			     json_extract(payload_json,'$.status_receipt') AS receipt
+			     FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND source_kind=?
+			     AND status='pending' AND json_extract(payload_json,'$.wake_kind')=?) AS held
+			WHERE task_rounds.id=held.rid AND task_rounds.pending_task_status=''
+			  AND held.receipt LIKE 'notify:%'`, taskID, agentID, domain.PetWakeSourceKind, domain.PetWakeTaskStatus); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE agent_inbox SET status='cancelled',processed_at=?
 		WHERE task_id=? AND target_agent_id=? AND source_kind=? AND status='pending'`,
-		timeString(at), taskID, agentID, domain.PetWakeSourceKind)
-	return err
+		timeString(at), taskID, agentID, domain.PetWakeSourceKind); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LatestBackendTurnResult ignores interruptions, which do not clear a

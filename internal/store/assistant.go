@@ -208,6 +208,9 @@ func (s *Store) updateOwnerPetSettings(ctx context.Context, id string, enabled b
 		}
 	}
 	if !enabled {
+		if err := cancelRoundNotesTx(ctx, tx, nil); err != nil {
+			return err
+		}
 		// Keep the conversation and running Turn. Pending system wakes must
 		// not become follow-up Turns after the owner switches the pet off.
 		if _, err := tx.ExecContext(ctx, `

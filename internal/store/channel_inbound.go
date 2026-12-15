@@ -529,6 +529,13 @@ func (s *Store) enqueueChannelMessage(
 	if !exists {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, sql.ErrNoRows
 	}
+	var activatedFrom domain.TaskStatus
+	if message.ActivateTask {
+		activatedFrom, err = activateMessageTaskTx(ctx, tx, message.TaskID, message.CreatedAt, false)
+		if err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, err
+		}
+	}
 	round, err := scanRound(tx.QueryRowContext(ctx, `SELECT `+roundColumns+` FROM task_rounds WHERE task_id=? AND status IN ('running','waiting') ORDER BY sequence DESC LIMIT 1`, message.TaskID))
 	createdRound := false
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -592,6 +599,7 @@ func (s *Store) enqueueChannelMessage(
 	if err := tx.Commit(); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, err
 	}
+	s.reportActivation(ctx, message.TaskID, activatedFrom)
 	return round, inbox, createdRound, true, nil
 }
 

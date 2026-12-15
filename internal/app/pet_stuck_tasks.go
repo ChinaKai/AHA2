@@ -133,7 +133,7 @@ func petTaskAdvanceRules(english bool, assistant domain.OwnerAssistant) string {
 			"The Owner must decide personally: merging, deploying, publishing; deleting; spending money; external messages; changing permissions or security settings; changing a Task's goal or scope; and decisions reserved by the principles.",
 			"Waiting for someone else: if the Task has a bound channel and the contact is in the group, request external-send approval once and @ the person you are following up with. If the contact is not in the group or unreachable, report who you are waiting for and for how long; do not send. Skip if an approval is pending.")
 		rules = append(rules, petStalledAdvanceRule(english, assistant))
-		rules = append(rules, "If stuck_task_details_truncated is set, read the full authorized details before deciding. For private rows, respect view permissions and report why you could not act. In the final inspection, account for each stuck_tasks and stalled_tasks row and what you did or why you left it. Reply NOOP only when no other work is pending and either both lists are empty or every row already has a pending approval or a message within 60 minutes.")
+		rules = append(rules, "If stuck_task_details_truncated is set, read the full authorized details before deciding. For private rows, respect view permissions and report why you could not act. In the final inspection, say what you did with each stuck_tasks and stalled_tasks row this wake lists, or why you left it.")
 	} else {
 		if canAnswer {
 			rules = append(rules, "等 owner 的事，如果 core/principles.md 有明确答案，或 owner 对同类问题有过明确决定，且不属于下列必须 owner 亲自定的事，用 aha_send_task_message 代答。以「【宠物代答】」开头，写清答案、引用的原则或决定，并说明 owner 可以推翻。")
@@ -146,7 +146,7 @@ func petTaskAdvanceRules(english bool, assistant domain.OwnerAssistant) string {
 			"必须 owner 亲自定的事：合并、部署、发布；删除；花钱；对外发消息；改权限或安全设置；改任务的目标或范围；以及原则里写明要 owner 定的。",
 			"等别人的事，任务绑定了渠道且对方是群内联系人，就提一次对外发送审批去催，并 @ 被催的人。联系人不在群里或联系不到，就汇报在等谁、等了多久，不发消息。已有待处理审批就不再提。")
 		rules = append(rules, petStalledAdvanceRule(english, assistant))
-		rules = append(rules, "stuck_task_details_truncated 表示详情已精简，决定前先读取有权限查看的完整详情。看不到详情时遵守查看权限，说明为什么没动。最终巡检摘要逐条交代 stuck_tasks 和 stalled_tasks 做了什么，或为什么没动。只有没有其他工作，且两份名单都空或每一条都已有待处理审批或 60 分钟内发过消息，才回 NOOP。")
+		rules = append(rules, "stuck_task_details_truncated 表示详情已精简，决定前先读取有权限查看的完整详情。看不到详情时遵守查看权限，说明为什么没动。最终巡检摘要逐条交代本轮列出的 stuck_tasks 和 stalled_tasks 做了什么，或为什么没动。")
 	}
 	return strings.Join(rules, "\n")
 }
@@ -155,10 +155,25 @@ func petWakeActionContract(english bool, assistant domain.OwnerAssistant) string
 	rules := petTaskAdvanceRules(english, assistant)
 	if english {
 		return "\n\nThis is a work wake-up. Read aha_pet_work_state for inspection, stuck_tasks, stalled_tasks, open_tasks, approvals, active self/open/next in core/loops.md and next in core/agenda.md. Act on ignored_tasks only at the Owner's request.\n" +
-			rules + "\nHandle events and pending work before starting anything new. Pick the oldest open Task with created_by_pet=true, including takeovers. Verify before completing or cancelling it. Escalate real blockers once and retry failed Tasks once before escalating. For followed Tasks with created_by_pet=false, leave completion or cancellation to the Owner.\n" +
-			"Add a compact inspection line with scope, result, changes and unclosed work. Approvals and ideas go in the approval center once, agenda/loops keep references and status, and worklog keeps execution evidence. Do not invent work to avoid NOOP."
+			rules + "\nHandle events and pending work before starting anything new. Pick the oldest open Task with created_by_pet=true, including takeovers, that is not handed back (followup is not handed_back). Verify before completing or cancelling it. Escalate real blockers once and retry failed Tasks once before escalating. For followed Tasks with created_by_pet=false, leave completion or cancellation to the Owner.\n" +
+			"Add a compact inspection line with scope, result, changes and unclosed work. Approvals and ideas go in the approval center once, agenda/loops keep references and status, and worklog keeps execution evidence. Do not invent work.\n" +
+			petWorkScheduleRule(english)
 	}
 	return "\n\n工作唤醒：读 aha_pet_work_state 的 inspection、stuck_tasks、stalled_tasks、open_tasks 和待审批项，以及 core/loops.md 活跃区的 self/open/next 和 core/agenda.md 的 next。仅按 owner 要求处理 ignored_tasks。\n" +
-		rules + "\n先处理事件和待办，再考虑新工作。挑出 created_by_pet=true 的任务里最早还没闭环的一个（包括接管的任务），验证后再完成或取消。真实阻塞只升级一次，失败先重试一次再升级。created_by_pet=false 的关注任务由 owner 决定完成或取消。\n" +
-		"巡检摘要附一行范围、结果、变化和未闭环情况。审批和想法只在审批中心建一次，agenda/loops 写引用和状态，worklog 留执行证据。不要为了不回 NOOP 而找事做。"
+		rules + "\n先处理事件和待办，再考虑新工作。挑出 created_by_pet=true、且没有交还（followup 不是 handed_back）的任务里最早还没闭环的一个（包括接管的任务），验证后再完成或取消。真实阻塞只升级一次，失败先重试一次再升级。created_by_pet=false 的关注任务由 owner 决定完成或取消。\n" +
+		"巡检摘要附一行范围、结果、变化和未闭环情况。审批和想法只在审批中心建一次，agenda/loops 写引用和状态，worklog 留执行证据。不要没事找事。\n" +
+		petWorkScheduleRule(english)
+}
+
+// petWorkScheduleRule explains how wakes are scheduled. The server decides
+// from state and recorded actions, so the reply needs no special form.
+func petWorkScheduleRule(english bool) string {
+	if english {
+		return "The server wakes you per item and confirms the items a wake listed once its Turn succeeds; no reply format is needed. " +
+			"To look again later without a change, call aha_task_lifecycle recheck with the item key. " +
+			"For a Task that follows itself up (for example it receives group messages on its own), use hand_back so inspections stop nudging it; reclaim undoes it. Unwatch only stops status notifications."
+	}
+	return "服务端按事项唤醒你，本轮成功结束后确认本轮列出的事项，回复不需要特定格式。" +
+		"没有变化也想过段时间再看，用 aha_task_lifecycle 的 recheck 并带上事项 key。" +
+		"能自己跟进的任务（比如自己接收群消息的常驻任务）用 hand_back 交还，巡检就不再催它；reclaim 撤销交还。unwatch 只取消状态通知。"
 }

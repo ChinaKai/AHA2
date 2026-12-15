@@ -129,10 +129,23 @@ func (s *Service) rotateAgentSession(
 	s.emit(ctx, taskID, "backend_session", session.ID, kind, map[string]any{
 		"agent_id": agentID, "old_backend_session_id": session.ID, "mode": status,
 	})
+	s.retryPetNotesAfterRecovery(ctx, taskID, agentID)
 	return session, nil
 }
 
 func (s *Service) ResumePending(ctx context.Context) error {
+	roundsToClose, err := s.store.RoundsReadyToClose(ctx)
+	if err != nil {
+		return err
+	}
+	s.petWorkStage("resume-scan")
+	for _, round := range roundsToClose {
+		s.settleRoundWithOwnership(ctx, round.TaskID, round.ID, true)
+	}
+	s.settleMu.Lock()
+	s.roundRecoveryDone = true
+	s.settleMu.Unlock()
+	s.resumeRoundStatuses(ctx)
 	agents, err := s.store.AllPendingAgents(ctx)
 	if err != nil {
 		return err
@@ -153,7 +166,7 @@ func (s *Service) ResumePending(ctx context.Context) error {
 		return err
 	}
 	for _, round := range rounds {
-		s.settleRound(ctx, round.TaskID, round.ID)
+		s.settleRoundWithOwnership(ctx, round.TaskID, round.ID, true)
 	}
 	batches, err := s.store.OpenCollaborationBatchIDs(ctx)
 	if err != nil {
@@ -516,6 +529,7 @@ func (s *Service) ApplyAgentConfig(
 		}
 		return AgentConfigUpdateResult{}, err
 	}
+	s.retryPetNotesAfterRecovery(ctx, taskID, agentID)
 	agents, err := s.TaskAgents(ctx, taskID)
 	if err != nil {
 		return AgentConfigUpdateResult{}, err
@@ -2057,6 +2071,12 @@ func (s *Service) afterTurnTerminal(ctx context.Context, task domain.Task, turn 
 		status = "interrupted"
 	}
 	_ = s.store.UpdateTaskAgentStatus(ctx, task.ID, turn.AgentID, status, s.now().UTC())
+	if task.ID == petTaskID && turn.AgentID == "main" {
+		// Settle tracked wakes now; the next inspection does it again if this fails.
+		if err := s.reconcilePetWorkWakes(ctx, task.ID); err != nil {
+			log.Printf("settle pet work wakes: %v", err)
+		}
+	}
 	routedOutcome := false
 	if turn.AgentID != "main" {
 		routedOutcome = s.routeAgentOutcome(ctx, task, turn)
@@ -2066,6 +2086,11 @@ func (s *Service) afterTurnTerminal(ctx context.Context, task domain.Task, turn 
 	_, _, _ = s.scheduleAgent(ctx, task.ID, turn.AgentID)
 	if routedOutcome {
 		s.scheduleMainAfterAgentResult(ctx, task.ID, turn.RoundID)
+	}
+	if task.ID == petTaskID && turn.AgentID == "main" && turn.Status == domain.TurnSucceeded {
+		// A queued owner message may have arrived before a subsequent billing
+		// failure. The earlier scan can run while that recovery is still live.
+		s.retryPetNotesAfterRecovery(ctx, task.ID, turn.AgentID)
 	}
 	s.settleRound(ctx, task.ID, turn.RoundID)
 }

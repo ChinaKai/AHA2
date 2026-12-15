@@ -390,7 +390,7 @@ var builtinTemplates = []domain.PromptTemplate{
 	{ID: "identity.task-agent", Name: "Task Agent Identity", Layer: "identity", Description: "代码与项目任务场景身份", Editable: true, Required: false, Version: 2},
 	{ID: "identity.channel-assistant", Name: "Channel Assistant Identity", Layer: "identity", Description: "Owner 私聊渠道助手身份", Editable: true, Required: false, Version: 2},
 	{ID: "identity.channel-digital-human", Name: "Channel Digital Human Identity", Layer: "identity", Description: "受限群聊电子人身份", Editable: true, Required: false, Version: 3},
-	{ID: "identity.pet-task", Name: "Pet Task Identity", Layer: "identity", Description: "宠物 Task 的电子分身定位、owner-delegate 权限和 core/worklog 路径", Editable: true, Required: false, Version: 14},
+	{ID: "identity.pet-task", Name: "Pet Task Identity", Layer: "identity", Description: "宠物 Task 的电子分身定位、owner-delegate 权限和 core/worklog 路径", Editable: true, Required: false, Version: 15},
 	{ID: "channel.web", Name: "AHA Web Channel", Layer: "channel", Description: "Web 渠道消息行为", Editable: true, Required: false, Version: 2},
 	{ID: "channel.external-channel", Name: "External Channel", Layer: "channel", Description: "外部渠道消息行为", Editable: true, Required: false, Version: 9},
 	{ID: "policy.auto", Name: "Auto Collaboration", Layer: "policy", Description: "AHA 自动协作策略", Editable: true, Required: false, Version: 2},
@@ -547,6 +547,31 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"41877414dfa11c8d0a5945f7d9d01f13e9d4c7b6cb1623f54f77aeb7c3ae3f67": true,
 		"20e40b8e28d7708a3c08e603a87728172ea8fbbe0c4e6d2413a30ae627aaee0b": true,
 		"121b709cf85a67e3ddbaab3b2d4df9ff80ec95b266fd8dbf94437e46a48f6729": true,
+		// The v14 builtins before wakes were scheduled per item and the reply
+		// stopped needing a NOOP prefix. v14 shipped five contents: the avatar
+		// and free-time revision, visible principle changes, grouped MCP
+		// actions, the rewritten Task orchestration rules, and sub-agent model
+		// edits (en, zh-CN; LF and CRLF).
+		"1d4d85713a145dcd78f398172daaf71ac560db6afa3f341b240228bf99349efa": true,
+		"f71e5c2765b1ef9c6ab645264f8c8315c2463b9f20d8b91fa8637024001c8fcd": true,
+		"30b10174b70c888c9e7501705cbf01a628a92d47cca38c51a9c00123d48881c4": true,
+		"c6f9fb73512b2e6748e372ae0d065b13887d06738bfaba55b564ece68bda59c9": true,
+		"4e405b864edc563d0900a4f3fd11f47ae820905393b3890952ac07bf15457ef4": true,
+		"2d6e6b09049224541dcd412a6eeaebd2930c1ef46fd0a129bedfa9dd50d3a286": true,
+		"7eb4fd0a7e0bdf8dca7b06acc6ddad1b6197e4ae81b104f70e617a9271a30393": true,
+		"116332620001c3eda1a062b2cfef2d1c1e43a89f425bcf5852d36949b57fe790": true,
+		"e3d2b2713d62d274c22e498b7e39fee8ccd396e988ecc179556c4de9b609e831": true,
+		"ce995a410de339cd5afa8f22a6f733575eadedb6e0ac047efa4c7003c22dc2af": true,
+		"6a8dffd0e853734e9ef853d3150bfd64a0b7d301b53981fc59a5da36c38904b4": true,
+		"ffea57e0d4c15e3f3e0309f7c5deade7d62fab70a1cc00b9067e54ded15dea5a": true,
+		"e8a86e61b36eb55e2dbfb06886392658cc4e0f3243acea982e9adcddeda61839": true,
+		"647553145340b8a87dd8615d67121e4758018d6cdffc839abcfe055eb16dd916": true,
+		"7a99e828bc7f9746e806adf27ba78537e6f871c28aafd1cce899d3514ba3fcc5": true,
+		"3f244b7581342da1c843446cfbad93d6e5931597939aeb52777e150d1620705b": true,
+		"321d31f11eeee798a2682efc0df5d10b066b1dec228d7ed3f9d5b7e138b476fd": true,
+		"4a95c727ab6213d417c425a575d34b351669a6bf8f3ba6a5645563b8651fa204": true,
+		"6e6ed48c9b9b38ea59a38d7c8fb4eac576400c9ed93aaf7d4a95f0e778a43e43": true,
+		"305e19c8f8c3244a381180783f601dbbe4d93f9edab0fcec6ee5157ccbf2e2bc": true,
 	},
 	"context.recent-context": {
 		// The builtins before abnormal (failed/interrupted) rounds were kept.

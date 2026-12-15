@@ -77,23 +77,43 @@ func (s *Server) deletePetWatch(writer http.ResponseWriter, request *http.Reques
 }
 
 func (s *Server) updatePetWatch(writer http.ResponseWriter, request *http.Request) {
+	// ignored is the Owner's hold on notifications and nudges; handed_back
+	// only stops the pet's follow-up. They are separate switches, so a
+	// request sets exactly one: a combined request could fail halfway after
+	// the first had already been written.
 	var input struct {
-		Ignored *bool `json:"ignored"`
+		Ignored    *bool `json:"ignored"`
+		HandedBack *bool `json:"handed_back"`
 	}
-	if err := decodeJSON(request, &input); err != nil || input.Ignored == nil {
+	if err := decodeJSON(request, &input); err != nil || (input.Ignored == nil) == (input.HandedBack == nil) {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
 	taskID := strings.TrimSpace(request.PathValue("task"))
-	watch, err := s.app.SetPetTaskWatchIgnored(request.Context(), taskID, *input.Ignored)
-	if err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]any{
-			"ok": false, "error": "pet_watch_update_failed", "message": err.Error(),
-		})
-		return
+	response := map[string]any{"ok": true}
+	if input.HandedBack != nil {
+		followup, err := s.app.SetPetTaskHandedBack(request.Context(), taskID, *input.HandedBack)
+		if err != nil {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{
+				"ok": false, "error": "pet_watch_update_failed", "message": err.Error(),
+			})
+			return
+		}
+		s.audit(request, "pet.watch.followup", "task", taskID, map[string]any{"handed_back": *input.HandedBack})
+		response["followup"] = followup
 	}
-	s.audit(request, "pet.watch.update", "task", taskID, map[string]any{"ignored": watch.IsIgnored()})
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "watch": watch})
+	if input.Ignored != nil {
+		watch, err := s.app.SetPetTaskWatchIgnored(request.Context(), taskID, *input.Ignored)
+		if err != nil {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{
+				"ok": false, "error": "pet_watch_update_failed", "message": err.Error(),
+			})
+			return
+		}
+		s.audit(request, "pet.watch.update", "task", taskID, map[string]any{"ignored": watch.IsIgnored()})
+		response["watch"] = watch
+	}
+	writeJSON(writer, http.StatusOK, response)
 }
 
 func (s *Server) savePetWorkbenchDocument(section string) http.HandlerFunc {

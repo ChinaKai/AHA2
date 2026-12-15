@@ -73,6 +73,7 @@ func (s *Store) RequeueUnansweredClaudeInputs(ctx context.Context, turnID string
 	_, err := s.db.ExecContext(ctx, `UPDATE agent_inbox `+requeueLiveInboxFields+`,steered_at=''
 		WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND status='delivered_in_turn'
 		  AND steered_at<>'' AND source_kind NOT IN (`+liveInboxResultSources+`)
+		  AND NOT (`+confirmedLiveRoundNoteSQL+`)
 		  AND id IN (SELECT value FROM json_each(?))`, turnID, encodeJSON(unanswered))
 	return err
 }

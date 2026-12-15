@@ -28,17 +28,11 @@ type PetTaskWatchView struct {
 	Reason    string               `json:"reason"`
 	Ignored   bool                 `json:"ignored"`
 	IgnoredAt time.Time            `json:"ignored_at,omitempty"`
-	CreatedAt time.Time            `json:"created_at"`
-	UpdatedAt time.Time            `json:"updated_at"`
-}
-
-func petStatusNotifies(status domain.TaskStatus) bool {
-	switch status {
-	case domain.TaskCompleted, domain.TaskFailed, domain.TaskBlocked, domain.TaskWaitingUser, domain.TaskCancelled:
-		return true
-	default:
-		return false
-	}
+	// HandedBack means the pet no longer follows the Task up; the watch and
+	// its status notifications are separate and unchanged.
+	HandedBack bool      `json:"handed_back,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // StartPetTaskNotifications wires the store status listener. It is called by
@@ -58,33 +52,25 @@ func (s *Service) StopPetTaskNotifications() {
 }
 
 func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.TaskStatusChange) {
-	if s == nil || change.TaskID == "" || change.TaskID == petTaskID || !petStatusNotifies(change.To) {
+	event := change.PetEvent
+	if s == nil || event == nil {
 		return
 	}
-	// Keep the follow and its deduplication state for a later independent Turn.
-	if change.Source == store.TaskStatusSourcePetControl {
-		return
+	s.petWorkStage("status-origin")
+	task := event.Task
+	if event.Seq > 0 {
+		if err := s.store.ProjectPetWorkEvent(ctx, petWorkKindTask+":"+task.ID, event.Seq, s.now().UTC()); err != nil {
+			log.Printf("watched task event is durable, item update deferred: %v", err)
+		}
 	}
-	watch, err := s.store.PetTaskWatch(ctx, change.TaskID)
-	if err != nil || watch.IsIgnored() {
-		return
-	}
-	task, err := s.store.Task(ctx, change.TaskID)
-	if err != nil {
-		return
-	}
-	turn, _ := s.store.LatestTurnForAgent(ctx, task.ID, "main")
-	// Reopening after a silent pet completion can return to the same status
-	// and Turn that were last reported. The completed state makes this new.
-	if change.From != domain.TaskCompleted && watch.LastNotifiedStatus == string(change.To) && watch.LastNotifiedTurnID == turn.ID {
-		return
-	}
-	if err := s.store.MarkPetTaskWatchNotified(ctx, task.ID, string(change.To), turn.ID, s.now().UTC()); err != nil {
-		return
-	}
-	message := s.petTaskStatusMessage(ctx, task, change.To, turn)
+	s.petWorkStage("status-note")
+	note := s.petTaskStatusNote(ctx, *event)
+	note.status, note.turnID = change.To, event.Turn.ID
+	note.wake.StatusRoundID = event.StatusRoundID
+	note.wake.EventSeq = event.Seq
 	assistant, err := s.petAssistant(ctx)
 	if err != nil || !assistant.PetEnabled {
+		s.finishUndeliveredNote(ctx, note, err)
 		return
 	}
 	// A completed or cancelled Task no longer needs a follow. Remove the watch
@@ -94,17 +80,96 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 	if petQuietNow(assistant, now) && (change.To == domain.TaskCompleted || change.To == domain.TaskCancelled) {
 		delay := petQuietRemaining(assistant, now)
 		if delay > 0 {
-			time.AfterFunc(delay, func() { s.deliverPetTaskStatusMessage(task.ID, message, removeWatch) })
+			time.AfterFunc(delay, func() { s.deliverPetTaskStatusMessage(task.ID, note, removeWatch) })
 			return
 		}
 	}
-	go s.deliverPetTaskStatusMessage(task.ID, message, removeWatch)
-}
-
-func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatch bool) {
-	if s == nil || strings.TrimSpace(message) == "" {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
 		return
 	}
+	s.runWG.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.runWG.Done()
+		s.deliverPetTaskStatusMessage(task.ID, note, removeWatch)
+	}()
+}
+
+// petStatusWake is a status notification with the Task item it shows.
+type petStatusWake struct {
+	status  domain.TaskStatus
+	turnID  string
+	message string
+	wake    domain.PetWake
+}
+
+// Only bind an item when the observation still describes the original
+// change. A later occurrence can even have the same status and Turn ID.
+func (s *Service) petTaskStatusNote(ctx context.Context, event store.PetTaskEvent) petStatusWake {
+	message := s.petTaskStatusMessage(ctx, event.Task, event.Task.Status, event.Turn)
+	if event.Seq == 0 {
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
+	}
+	read, err := s.petTaskWakeRead(ctx, event.Task.ID)
+	if err != nil {
+		log.Printf("read watched task work item: %v", err)
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+	}
+	if !event.Matches(read.snapshot) || read.obs.seq <= event.Seq {
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
+	}
+	return s.petTaskStatusWakeFrom(ctx, read, message)
+}
+
+// petTaskStatusWake reads the Task's item once and lists it in the message,
+// so the text and the version the wake confirms come from the same read. A
+// later change is a newer version that the inspection still wakes for.
+func (s *Service) petTaskStatusWake(ctx context.Context, taskID, message string) petStatusWake {
+	read, err := s.petTaskWakeRead(ctx, taskID)
+	if err != nil {
+		log.Printf("read watched task work item: %v", err)
+		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+	}
+	return s.petTaskStatusWakeFrom(ctx, read, message)
+}
+
+func (s *Service) petTaskStatusWakeFrom(ctx context.Context, read petTaskRead, message string) petStatusWake {
+	note := petStatusWake{message: message, status: read.snapshot.Task.Status, turnID: read.snapshot.Turn.ID, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus}}
+	items, obs := read.items, read.obs
+	english := s.petUsesEnglish(ctx)
+	note.wake.Tracked, note.wake.Items = true, items
+	note.wake.ObservedAt, note.wake.ObservedSeq = obs.at, obs.seq
+	note.message += petWorkDeltaMessage(english, items, 0, nil)
+	// The notification text stays; only the item list follows what the
+	// enqueue still lets through.
+	note.wake.Render = func(kept []domain.PetWakeItem) (string, string) {
+		return message + petWorkDeltaMessage(english, kept, 0, nil), ""
+	}
+	return note
+}
+
+// A disabled pet, unfollow or ignore cancels the delivery. Storage errors
+// leave the receipt for the same sweep that retries failed Task updates.
+func (s *Service) finishUndeliveredNote(ctx context.Context, note petStatusWake, cause error) {
+	if note.wake.StatusRoundID == "" {
+		return
+	}
+	if cause == nil || errors.Is(cause, errPetDisabled) {
+		cause = s.store.DismissRoundNote(ctx, note.wake.StatusRoundID, note.wake.EventSeq)
+	}
+	if cause != nil {
+		s.scheduleRoundStatusRetry()
+	}
+}
+
+func (s *Service) deliverPetTaskStatusMessage(taskID string, note petStatusWake, removeWatch bool) {
+	if s == nil || strings.TrimSpace(note.message) == "" {
+		return
+	}
+	s.petWorkStage("status-deliver")
+	defer s.petWorkStage("status-exit")
 	s.mu.Lock()
 	closing := s.closing
 	s.mu.Unlock()
@@ -117,16 +182,31 @@ func (s *Service) deliverPetTaskStatusMessage(taskID, message string, removeWatc
 	s.petTaskMu.Lock()
 	defer s.petTaskMu.Unlock()
 	if watch, err := s.store.PetTaskWatch(ctx, taskID); err != nil || watch.IsIgnored() {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
+		s.finishUndeliveredNote(ctx, note, err)
 		return
 	}
-	if _, err := s.submitPetWakeLocked(ctx, message, false, domain.PetWake{Kind: domain.PetWakeTaskStatus}); err != nil {
+	if removeWatch {
+		current, err := s.store.CurrentFinalWatch(ctx, taskID, note.status, note.turnID, note.wake.EventSeq)
+		if err != nil || !current {
+			return
+		}
+	}
+	// A note whose item another wake already shows, or that is settled at
+	// this version, is not queued; it still counts as delivered.
+	if queued, err := s.submitPetWakeLocked(ctx, note.message, false, note.wake); err != nil && !errors.Is(err, store.ErrPetWakeCovered) {
+		if !queued {
+			s.finishUndeliveredNote(ctx, note, err)
+		}
 		if !errors.Is(err, errPetDisabled) {
 			log.Printf("notify pet task about watched task status: %v", err)
 		}
 		return
 	}
 	if removeWatch {
-		if _, err := s.store.RemovePetTaskFollow(ctx, taskID); err != nil {
+		if err := s.store.RemoveFinalWatch(ctx, taskID, note.status, note.turnID, note.wake.EventSeq); err != nil {
 			log.Printf("remove completed pet task watch: %v", err)
 		}
 	}
@@ -273,6 +353,10 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 	if err != nil {
 		return nil, err
 	}
+	handbacks, err := s.store.PetTaskHandbacks(ctx)
+	if err != nil {
+		return nil, err
+	}
 	ordinaryProjects := make(map[string]bool, len(projects))
 	for _, project := range projects {
 		if !domain.IsSystemManagedProject(project) {
@@ -289,7 +373,10 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 		if state == domain.PetWatchIgnored {
 			reason = petWatchReasonIgnored
 		}
-		if !hasWatch && (task.Status.Terminal() || !ordinaryProjects[task.ProjectID]) {
+		_, handedBack := handbacks[task.ID]
+		// A handed-back Task stays visible, even failed and without a
+		// watch, so the Owner can see and undo the hand-back.
+		if !hasWatch && !handedBack && (task.Status.Terminal() || !ordinaryProjects[task.ProjectID]) {
 			continue
 		}
 		updatedAt := task.UpdatedAt
@@ -299,7 +386,7 @@ func (s *Service) petTaskWatchListWithTasks(ctx context.Context, tasks []domain.
 		views = append(views, PetTaskWatchView{
 			TaskID: task.ID, Code: task.Code, Title: task.Title, Status: task.Status,
 			Watched: state == domain.PetWatchFollowed, State: state, Reason: reason, Ignored: state == domain.PetWatchIgnored,
-			IgnoredAt: watch.IgnoredAt, CreatedAt: task.CreatedAt, UpdatedAt: updatedAt,
+			IgnoredAt: watch.IgnoredAt, HandedBack: handedBack, CreatedAt: task.CreatedAt, UpdatedAt: updatedAt,
 		})
 	}
 	sort.SliceStable(views, func(i, j int) bool {

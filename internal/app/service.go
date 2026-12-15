@@ -373,8 +373,13 @@ type Service struct {
 	runWG               sync.WaitGroup
 	closing             bool
 	settleMu            sync.Mutex
+	roundRecoveryDone   bool              // guarded by settleMu
+	billingRetryRound   string            // protected by mu, only after a failed return
+	roundRetry          *time.Timer       // guarded by mu
+	roundCloses         map[string]string // failed first writes, round ID to Task ID, guarded by mu
 	scheduleMu          sync.Mutex
 	worktreeLifecycleMu sync.Mutex
+	preparationRetries  map[string]failedPreparation // guarded by worktreeLifecycleMu
 	mergeMu             sync.Mutex
 	mergeDelay          time.Duration
 	mergeTimers         map[string]*time.Timer
@@ -386,12 +391,23 @@ type Service struct {
 	petTaskMu           sync.Mutex
 	petWorkbenchFilesMu sync.Mutex
 	petInspectionMu     sync.Mutex
-	petBrainMu          sync.Mutex
-	petBrainAt          map[string]time.Time
-	petAutonomyLast     time.Time
-	petAutonomyNext     time.Time
-	petBrainRuns        map[string][]time.Time
-	onboardingMu        sync.Mutex
+	// petObserveMu orders the pet's work observations: see petObserve.
+	petObserveMu sync.Mutex
+	// petWorkInspectionHook is a test seam called with "read" after an
+	// inspection read its state, with "enqueue" before it queues its wake,
+	// and during notification at "status-origin" (after commit), "status-note"
+	// (before the read), "status-snapshot" (before item derivation) and
+	// "status-deliver" / "status-exit" (delivery start and exit). "input-admitted" and
+	// "round-before-write" bracket the writes competing for Task status.
+	// "workspace-bound" and "billing-return" bracket recovery handoffs.
+	// Production leaves it nil.
+	petWorkInspectionHook func(stage string)
+	petBrainMu            sync.Mutex
+	petBrainAt            map[string]time.Time
+	petAutonomyLast       time.Time
+	petAutonomyNext       time.Time
+	petBrainRuns          map[string][]time.Time
+	onboardingMu          sync.Mutex
 	// onboardingLookPathFn replaces the live CLI lookup in tests.
 	onboardingLookPathFn func(string) (string, error)
 	sharedContextMu      sync.Mutex
@@ -631,9 +647,11 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.StopPetTaskNotifications()
 	s.mu.Lock()
 	s.closing = true
+	if s.roundRetry != nil {
+		s.roundRetry.Stop()
+	}
 	cancels := make([]context.CancelFunc, 0, len(s.cancels))
 	for _, cancel := range s.cancels {
 		cancels = append(cancels, cancel)
@@ -651,6 +669,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.runWG.Wait()
+		// A sweep already writing a watched outcome still needs the listener.
+		s.StopPetTaskNotifications()
 		close(done)
 	}()
 	select {
@@ -861,41 +881,116 @@ func (s *Service) StartTask(ctx context.Context, taskID string) (domain.Task, er
 	return s.prepareAndActivateTask(ctx, workspace, task, "task_started")
 }
 
+// A failed binding write may leave a real worktree on disk. Retain
+// the returned binding for a same-process retry. After restart only a
+// committed binding may be reused.
+type failedPreparation struct {
+	created     time.Time
+	workspaceID string
+	binding     *PreparedWorkspace
+}
+
+func (s *Service) failedPreparationFor(task domain.Task) (failedPreparation, bool) {
+	retry, ok := s.preparationRetries[task.ID]
+	if !ok || retry.workspaceID != task.WorkspaceID || !retry.created.Equal(task.CreatedAt) {
+		return failedPreparation{}, false
+	}
+	return retry, true
+}
+
 func (s *Service) prepareAndActivateTask(ctx context.Context, workspace domain.Workspace, task domain.Task, eventType string) (domain.Task, error) {
 	now := s.now().UTC()
-	if s.preparer != nil {
-		s.loadWorkspaceSSHPassword(&workspace)
+	// A blocked first start is retried only on explicit reopen. Reuse a
+	// binding already saved by an earlier attempt.
+	reopening := eventType == "task_reopened"
+	var retry failedPreparation
+	if reopening {
+		retry, _ = s.failedPreparationFor(task)
+	}
+	// Once this attempt has stopped, return ownership to an explicit
+	// reopen, even if the request was cancelled. If the failure write also
+	// fails, remember that this process no longer owns a live preparation.
+	fail := func(cause error, binding *PreparedWorkspace) (domain.Task, error) {
+		failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		// Reopen already owns this lock. A concurrent explicit reopen may
+		// see the failure only after the binding and fallback state agree.
+		if !reopening {
+			s.worktreeLifecycleMu.Lock()
+			defer s.worktreeLifecycleMu.Unlock()
+		}
+		err := s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(s.now().UTC()), "")
+		if err != nil || binding != nil {
+			if s.preparationRetries == nil {
+				s.preparationRetries = make(map[string]failedPreparation)
+			}
+			s.preparationRetries[task.ID] = failedPreparation{created: task.CreatedAt, workspaceID: task.WorkspaceID, binding: binding}
+		} else {
+			delete(s.preparationRetries, task.ID)
+		}
+		if err != nil {
+			return task, errors.Join(cause, fmt.Errorf("record failed preparation: %w", err))
+		}
+		task.Status = domain.TaskBlocked
+		s.emit(failureCtx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": cause.Error()})
+		return task, cause
+	}
+	if reopening && task.TaskWorkspacePath == "" && retry.binding == nil && s.preparer == nil {
+		return fail(fmt.Errorf("无法恢复工作区：Workspace 准备器不可用"), nil)
+	}
+	if (s.preparer != nil || retry.binding != nil) && (!reopening || task.TaskWorkspacePath == "") {
 		var prepared PreparedWorkspace
 		var prepareErr error
-		if pinned, ok := s.preparer.(pinnedWorkspacePreparer); ok && task.Isolation == "worktree" && task.BaseCommit != "" {
-			prepared, prepareErr = pinned.PrepareAtBase(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.WorktreeDir, task.BaseCommit)
+		if retry.binding != nil {
+			prepared = *retry.binding
 		} else {
-			prepared, prepareErr = s.preparer.Prepare(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.Isolation, task.WorktreeDir)
+			s.loadWorkspaceSSHPassword(&workspace)
+			if pinned, ok := s.preparer.(pinnedWorkspacePreparer); ok && task.Isolation == "worktree" && task.BaseCommit != "" {
+				prepared, prepareErr = pinned.PrepareAtBase(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.WorktreeDir, task.BaseCommit)
+			} else {
+				prepared, prepareErr = s.preparer.Prepare(ctx, workspace, task.ID, task.TargetBranch, task.TaskBranch, task.Isolation, task.WorktreeDir)
+			}
 		}
 		if prepareErr != nil {
-			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			prepareErr = redactWorkspaceSSHError(workspace, prepareErr)
-			_ = s.store.UpdateTaskStatus(failureCtx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(now), "")
-			task.Status = domain.TaskBlocked
-			s.emit(failureCtx, task.ID, "task", task.ID, "task_workspace_failed", map[string]any{"error": prepareErr.Error()})
-			return task, fmt.Errorf("prepare task workspace: %w", prepareErr)
+			return fail(fmt.Errorf("prepare task workspace: %w", redactWorkspaceSSHError(workspace, prepareErr)), nil)
 		}
-		task.TaskWorkspacePath = prepared.Path
-		task.BaseCommit = prepared.BaseCommit
-		task.TaskBranch = prepared.Branch
-		if prepared.TargetBranch != "" {
-			task.TargetBranch = prepared.TargetBranch
+		if strings.TrimSpace(prepared.Path) == "" {
+			return fail(errors.New("prepare task workspace: missing workspace path"), nil)
 		}
-		if err := s.store.UpdateTaskWorkspace(ctx, task.ID, task.TaskWorkspacePath, task.BaseCommit, task.TaskBranch, task.TargetBranch, timeString(now)); err != nil {
-			return task, err
+		if prepared.TargetBranch == "" {
+			prepared.TargetBranch = task.TargetBranch
 		}
+		if err := s.store.UpdateTaskWorkspace(ctx, task.ID, prepared.Path, prepared.BaseCommit, prepared.Branch, prepared.TargetBranch, timeString(now)); err != nil {
+			return fail(err, &prepared)
+		}
+		task.TaskWorkspacePath, task.BaseCommit, task.TaskBranch, task.TargetBranch = prepared.Path, prepared.BaseCommit, prepared.Branch, prepared.TargetBranch
 	}
-	if err := s.store.UpdateTaskStatus(ctx, task.ID, domain.TaskPreparing, domain.TaskActive, timeString(now), ""); err != nil {
-		return domain.Task{}, err
+	if reopening {
+		delete(s.preparationRetries, task.ID)
+	}
+	s.petWorkStage("workspace-bound")
+	if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskActive, timeString(now), ""); err != nil {
+		return fail(err, nil)
+	}
+	if reopening {
+		s.recordTaskLifecycleGoalEvent(ctx, task, "reopen", "Task 重新打开（系统记录）")
 	}
 	task.Status = domain.TaskActive
 	s.emit(ctx, task.ID, "task", task.ID, eventType, map[string]any{"title": task.Title, "workspace_id": task.WorkspaceID})
+	// A Web submission may have queued input during preparation. Submissions
+	// committed after activation also schedule themselves. The inbox claim
+	// arbitrates both schedulers and StartTaskFirstMessage.
+	readyCtx, cancel := terminalWriteContext()
+	defer cancel()
+	agents, err := s.store.PendingInboxAgents(readyCtx, task.ID)
+	if err != nil {
+		return task, fmt.Errorf("read prepared task inbox: %w", err)
+	}
+	for _, agent := range agents {
+		if _, _, err := s.scheduleAgent(readyCtx, task.ID, agent); err != nil {
+			return task, fmt.Errorf("schedule prepared task input: %w", err)
+		}
+	}
 	return task, nil
 }
 
@@ -1128,7 +1223,9 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	if _, unavailable := s.runtimeSnapshotAvailability(ctx, snapshot); unavailable != "" {
 		return submittedMessage{}, fmt.Errorf("%s，请修改 %s 模型配置", unavailable, agentID)
 	}
-	if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled || task.Status == domain.TaskBlocked {
+	// Only the Web owner may queue input for interrupted first preparation.
+	// The enqueue transaction checks the durable marker before accepting it.
+	if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled || task.Status == domain.TaskBlocked && sourceKind != domain.OwnerWebMessageSource {
 		return submittedMessage{}, fmt.Errorf("task is %s", task.Status)
 	}
 	if sourceKind == domain.PetWakeSourceKind {
@@ -1137,28 +1234,20 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 			return submittedMessage{}, err
 		}
 	}
-	if task.Status == domain.TaskWaitingUser || task.Status == domain.TaskFailed {
-		now := s.now().UTC()
-		if err := s.store.UpdateTaskStatus(ctx, task.ID, task.Status, domain.TaskActive, timeString(now), ""); err != nil {
-			return submittedMessage{}, err
-		}
-		task.Status = domain.TaskActive
-	}
-	// Re-read the status after the transition above so a concurrent
-	// CompleteTask/Cancel/Block cannot still take a new message. The claim
-	// transaction repeats this check atomically before creating the Turn.
-	if current, currentErr := s.store.Task(ctx, task.ID); currentErr == nil &&
-		(current.Status == domain.TaskCompleted || current.Status == domain.TaskCancelled || current.Status == domain.TaskBlocked) {
-		return submittedMessage{}, fmt.Errorf("task is %s", current.Status)
+	// The enqueue transaction checks status and activates the Task. An
+	// earlier Round can still finish after this preflight.
+	if task.ID != petTaskID {
+		s.petWorkStage("input-admitted")
 	}
 	now := s.now().UTC()
 	message := domain.Message{
-		ID:        domain.NewID("message"),
-		TaskID:    task.ID,
-		Role:      "user",
-		Sender:    sender,
-		Content:   content,
-		CreatedAt: now,
+		ActivateTask: true,
+		ID:           domain.NewID("message"),
+		TaskID:       task.ID,
+		Role:         "user",
+		Sender:       sender,
+		Content:      content,
+		CreatedAt:    now,
 	}
 	if sourceKind == domain.OwnerWebMessageSource {
 		message.Source = domain.OwnerWebMessageSource
@@ -1179,30 +1268,35 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	var inbox domain.AgentInboxItem
 	var createdRound, inserted, duplicate bool
 	var enqueuedMessageID string
-	if channelReceiptID != "" {
-		if channelContinuation {
-			round, inbox, createdRound, err = s.store.EnqueueChannelContinuationMessage(ctx, channelReceiptID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+	// Only the enqueue belongs inside the close/admission boundary.
+	// Never hold it while invoking the executor or a watched status listener.
+	err = s.admitRoundInput(ctx, task.ID, func() error {
+		if channelReceiptID != "" {
+			if channelContinuation {
+				round, inbox, createdRound, err = s.store.EnqueueChannelContinuationMessage(ctx, channelReceiptID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+				inserted = err == nil
+			} else {
+				round, inbox, createdRound, inserted, err = s.store.EnqueueChannelOwnerMessage(ctx, channelReceiptID, channelReceiptLeaseID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+			}
+		} else if sourceKind == "pet_delegate_message" {
+			round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessageAtHead(ctx, message, agentID, attachmentIDs, attachmentSource, reviewHead)
 			inserted = err == nil
+		} else if sourceKind == domain.PetWakeSourceKind {
+			round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID, wake)
+			inserted = err == nil
+		} else if sourceKind == peerTaskMessageKind {
+			round, inbox, createdRound, err = s.store.EnqueuePeerTaskMessage(
+				ctx, message, agentID, strings.TrimPrefix(sender, "task:"), attachmentIDs, attachmentSource,
+			)
+			inserted = err == nil
+		} else if local != nil {
+			round, inbox, createdRound, inserted, duplicate, enqueuedMessageID, err = s.store.EnqueueLocalOwnerMessage(ctx, message, agentID, attachmentIDs)
 		} else {
-			round, inbox, createdRound, inserted, err = s.store.EnqueueChannelOwnerMessage(ctx, channelReceiptID, channelReceiptLeaseID, channelConversationID, message, agentID, channelProvenance, attachmentIDs...)
+			round, inbox, createdRound, err = s.store.EnqueueOwnerMessage(ctx, message, agentID, attachmentIDs)
+			inserted = err == nil
 		}
-	} else if sourceKind == "pet_delegate_message" {
-		round, inbox, createdRound, err = s.store.EnqueuePetDelegatedMessageAtHead(ctx, message, agentID, attachmentIDs, attachmentSource, reviewHead)
-		inserted = err == nil
-	} else if sourceKind == domain.PetWakeSourceKind {
-		round, inbox, createdRound, err = s.store.EnqueuePetWake(ctx, message, agentID, wake)
-		inserted = err == nil
-	} else if sourceKind == peerTaskMessageKind {
-		round, inbox, createdRound, err = s.store.EnqueuePeerTaskMessage(
-			ctx, message, agentID, strings.TrimPrefix(sender, "task:"), attachmentIDs, attachmentSource,
-		)
-		inserted = err == nil
-	} else if local != nil {
-		round, inbox, createdRound, inserted, duplicate, enqueuedMessageID, err = s.store.EnqueueLocalOwnerMessage(ctx, message, agentID, attachmentIDs)
-	} else {
-		round, inbox, createdRound, err = s.store.EnqueueOwnerMessage(ctx, message, agentID, attachmentIDs)
-		inserted = err == nil
-	}
+		return err
+	})
 	if err != nil {
 		return submittedMessage{}, err
 	}
@@ -1238,6 +1332,9 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 		s.emit(ctx, task.ID, "inbox", inbox.ID, "agent_message_queued", map[string]any{
 			"round_id": round.ID, "agent_id": agentID, "source": source, "inbox_sequence": inbox.Sequence,
 		})
+	}
+	if inserted && sourceKind != domain.PetWakeSourceKind {
+		s.retryPetNotesAfterRecovery(ctx, task.ID, agentID)
 	}
 	turn, started, err := s.scheduleAgent(ctx, task.ID, agentID)
 	if err != nil {
@@ -1299,7 +1396,7 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 		return err
 	}
 	now := s.now().UTC()
-	closed := false
+
 	if !round.Status.Terminal() {
 		// Close the Round before cancelling its Turns. afterTurnTerminal calls
 		// scheduleAgent, which reuses a running Round and would create a new Turn
@@ -1308,10 +1405,10 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 		previous := round.Status
 		round.Status = domain.RoundInterrupted
 		round.FinishedAt = now
-		if err := s.store.UpdateRound(ctx, round, previous); err != nil {
+		if err := s.store.InterruptRound(ctx, round, previous, source); err != nil {
 			// A concurrent settlement may have closed the Round after our read.
-			// That already satisfies the interrupt request; anything else is a
-			// genuine conflict and is reported to the caller.
+			// Its Task write can still be pending. Help finish it before
+			// acknowledging the interrupt.
 			current, readErr := s.store.Round(ctx, roundID)
 			if readErr != nil {
 				return err
@@ -1319,9 +1416,8 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 			if !current.Status.Terminal() {
 				return err
 			}
-			return nil
+			round = current
 		}
-		closed = true
 		s.cancelMainResultMerge(round.TaskID)
 		_ = s.store.CancelPendingInboxForRound(ctx, round.ID, now)
 	}
@@ -1348,18 +1444,9 @@ func (s *Service) interruptRound(ctx context.Context, roundID string, source sto
 	// claimed inbox item; the interrupted Round must not schedule Main work.
 	s.cancelMainResultMerge(round.TaskID)
 	if err := s.store.CancelPendingInboxForRound(ctx, round.ID, s.now().UTC()); err != nil {
-		log.Printf("interrupt round %s: cancel pending inbox: %v", roundID, err)
+		return fmt.Errorf("interrupt round %s: cancel pending inbox: %w", roundID, err)
 	}
-	task, err := s.store.Task(ctx, round.TaskID)
-	if err == nil && !task.Status.Terminal() && task.Status != domain.TaskWaitingUser {
-		_ = s.store.UpdateTaskStatusWithSource(ctx, task.ID, task.Status, domain.TaskWaitingUser, timeString(now), "", source)
-	}
-	if closed {
-		s.emit(ctx, round.TaskID, "round", round.ID, "round_interrupted", map[string]any{
-			"round_id": round.ID, "round_sequence": round.Sequence,
-		})
-	}
-	return nil
+	return s.finishRoundStatus(ctx, round, nil, true, source)
 }
 
 func (s *Service) CompleteTask(ctx context.Context, taskID string) error {
@@ -1432,10 +1519,37 @@ func (s *Service) reopenTask(ctx context.Context, taskID string, source store.Ta
 	} else if !errors.Is(activeErr, sql.ErrNoRows) {
 		return activeErr
 	}
+	if task.Status == domain.TaskPreparing {
+		// Never take over another request's live preparation. Only a failed
+		// attempt whose fallback write also failed can leave this handle.
+		if _, abandoned := s.failedPreparationFor(task); abandoned {
+			if err := s.store.UpdateTaskStatus(ctx, task.ID, domain.TaskPreparing, domain.TaskBlocked, timeString(s.now().UTC()), ""); err != nil {
+				return err
+			}
+			task.Status = domain.TaskBlocked
+		}
+	}
 	switch task.Status {
 	case domain.TaskCompleted, domain.TaskFailed, domain.TaskBlocked, domain.TaskCancelled:
 	default:
 		return fmt.Errorf("task is %s", task.Status)
+	}
+	// Record explicit permission to retry an interrupted first preparation,
+	// even when its first input has yet to arrive.
+	if task.Status == domain.TaskBlocked {
+		w, err := s.store.Workspace(ctx, task.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		retry, err := s.store.BeginPreparationRetry(ctx, task.ID, s.now().UTC())
+		if err != nil {
+			return err
+		}
+		if retry {
+			task.Status = domain.TaskPreparing
+			_, err = s.prepareAndActivateTask(ctx, w, task, "task_reopened")
+			return err
+		}
 	}
 	binding, err := s.reopenTaskWorktree(ctx, task)
 	if err != nil {
@@ -3460,60 +3574,74 @@ func normalizedSubAgentID(value string, fallback int) string {
 }
 
 func (s *Service) settleRound(ctx context.Context, taskID, roundID string) {
+	s.settleRoundWithOwnership(ctx, taskID, roundID, false)
+}
+
+func (s *Service) settleRoundWithOwnership(ctx context.Context, taskID, roundID string, recovery bool) {
 	if roundID == "" {
 		return
 	}
 	s.settleMu.Lock()
-	defer s.settleMu.Unlock()
-	round, err := s.store.Round(ctx, roundID)
-	if err != nil || round.Status.Terminal() {
+	round, origin, err := s.closeRoundLocked(ctx, taskID, roundID, recovery)
+	if err != nil {
+		s.retryRoundClose(taskID, roundID)
+	} else if !recovery || round.ID != "" {
+		// A scan that deferred to a local callback did not resolve a failed
+		// close the callback may already have registered.
+		s.mu.Lock()
+		delete(s.roundCloses, roundID)
+		s.mu.Unlock()
+	}
+	s.settleMu.Unlock()
+	if err != nil {
+		log.Printf("settle round %s: %v", roundID, err)
 		return
+	}
+	if round.ID != "" {
+		if err := s.finishRoundStatus(ctx, round, origin, false, store.TaskStatusSourceDefault); err != nil {
+			log.Printf("finish round %s: %v", round.ID, err)
+		}
+	}
+}
+
+// closeRoundLocked publishes the terminal Round and its v199 receipt. A
+// zero Round means the snapshot no longer permits a close.
+func (s *Service) closeRoundLocked(ctx context.Context, taskID, roundID string, recovery bool) (domain.TaskRound, *domain.Turn, error) {
+	round, err := s.store.Round(ctx, roundID)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && round.TaskID != taskID {
+		return domain.TaskRound{}, nil, nil
+	}
+	if err != nil || round.Status.Terminal() {
+		return round, nil, err
 	}
 	turns, err := s.store.TurnsForRound(ctx, roundID)
 	if err != nil || len(turns) == 0 {
-		return
+		return domain.TaskRound{}, nil, err
+	}
+	if recovery && s.roundHasLocalTurn(turns) {
+		return domain.TaskRound{}, nil, nil
 	}
 	for _, turn := range turns {
 		if !turn.Status.Terminal() {
-			return
+			return domain.TaskRound{}, nil, nil
 		}
 	}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		return
-	}
-	latest := latestTurnsByAgent(turns)
-	mainTurn, hasMain := latest["main"]
+	main := latestTurnsByAgent(turns)["main"]
 	previous := round.Status
-	now := s.now().UTC()
-	round.FinishedAt = now
-	nextTaskStatus := domain.TaskWaitingUser
-	switch {
-	case hasMain && mainTurn.Status == domain.TurnSucceeded:
+	round.FinishedAt = s.now().UTC()
+	switch main.Status {
+	case domain.TurnSucceeded:
 		round.Status = domain.RoundCompleted
-	case hasMain && mainTurn.Status == domain.TurnInterrupted:
+	case domain.TurnInterrupted:
 		round.Status = domain.RoundInterrupted
 	default:
 		round.Status = domain.RoundFailed
-		nextTaskStatus = domain.TaskFailed
 	}
 	settled, err := s.store.SettleRound(ctx, round, previous, turns[len(turns)-1].Sequence)
 	if err != nil || !settled {
-		return
+		return domain.TaskRound{}, nil, err
 	}
-	// Recovery can settle a superseded collaboration Round after a later
-	// Round has taken over. Only the latest Round determines Task status.
-	if latestRound, err := s.store.LatestRound(ctx, taskID); err == nil && latestRound.ID == roundID &&
-		!task.Status.Terminal() && task.Status != nextTaskStatus {
-		completedAt := ""
-		if nextTaskStatus == domain.TaskFailed {
-			completedAt = timeString(now)
-		}
-		_ = s.store.UpdateTaskStatus(ctx, task.ID, task.Status, nextTaskStatus, timeString(now), completedAt)
-	}
-	s.emit(ctx, taskID, "round", roundID, "round_"+string(round.Status), map[string]any{
-		"round_id": roundID, "round_sequence": round.Sequence,
-	})
+	return round, &main, nil
 }
 
 func latestTurnsByAgent(turns []domain.Turn) map[string]domain.Turn {

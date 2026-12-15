@@ -193,17 +193,22 @@ func TestFeishuWebhookExclusionsAndRate(t *testing.T) {
 	}
 }
 
-// The adjacent release owns v196. Only this disposable fixture models the
-// presence of its migration row. The application never writes that version.
+// v196 (pet work items) and v197 (Feishu webhooks) each check their own
+// marker. Every database a user can have upgrades to both, once: a fresh
+// one, one at v195, one from the current main (v197 only) and one from a
+// pet work candidate (v196 only). All of them, including a candidate
+// with both markers, also gain v198. A version already applied keeps
+// its applied_at and its data; a version applied by the upgrade is applied
+// on the first open and never again, and its data survives reopening.
 func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
-	for _, present := range []bool{false, true} {
-		name := "v195"
-		if present {
-			name = "existing-v196"
-		}
-		t.Run(name, func(t *testing.T) {
-			f := newMultiGroupFixture(t)
-			if _, err := f.database.db.ExecContext(f.ctx, `
+	const original = "2026-12-11T01:02:03.000Z"
+	const dropPetWork = `
+    DROP TABLE pet_work_items;
+    DROP TABLE pet_work_wakes;
+    DROP TABLE pet_work_rechecks;
+    DROP TABLE pet_task_handbacks;
+    DELETE FROM schema_migrations WHERE version=196;`
+	const dropFeishuWebhooks = `
     DROP TABLE channel_feishu_webhooks;
     DROP TABLE channel_feishu_quota;
     DROP TABLE channel_feishu_hook_rate;
@@ -211,46 +216,124 @@ func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
     ALTER TABLE channel_delivery_attempts DROP COLUMN transport;
     ALTER TABLE channel_delivery_attempts DROP COLUMN app_error;
     ALTER TABLE channel_delivery_attempts DROP COLUMN certainty;
-    DELETE FROM schema_migrations WHERE version=197;`); err != nil {
-				t.Fatal(err)
+    DELETE FROM schema_migrations WHERE version=197;`
+	for _, c := range []struct {
+		name           string
+		has196, has197 bool
+	}{
+		{"fresh", true, true},
+		{"integrated-v196-v197", true, true},
+		{"v195", false, false},
+		{"main-v197-only", false, true},
+		{"candidate-v196", true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, hook, _ := hookFixture(t)
+			for _, step := range []struct {
+				keep bool
+				sql  string
+			}{{c.has196, dropPetWork}, {c.has197, dropFeishuWebhooks}} {
+				if !step.keep {
+					if _, err := f.database.db.ExecContext(f.ctx, step.sql); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
-			const original = "2026-12-11T01:02:03.000Z"
-			if present {
-				if _, err := f.database.db.ExecContext(f.ctx, "INSERT INTO schema_migrations VALUES(196,?)", original); err != nil {
+			writePetWork := func(db *Store) {
+				t.Helper()
+				if _, err := db.SyncPetWorkItems(f.ctx, f.now, 7, []PetWorkObservation{{Key: "task:fixture", Kind: "task", Subject: "fixture", Fingerprint: "f1"}}, time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.HandBackPetTask(f.ctx, f.taskOne.ID, "owner", "", f.now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFeishu := func(db *Store) {
+				t.Helper()
+				if _, err := db.db.ExecContext(f.ctx, "INSERT INTO channel_feishu_quota VALUES('fixture','2027-01')"); err != nil {
+					t.Fatal(err)
+				}
+				saved := hook
+				saved.Revision = "" // the table is new: no binding to replace
+				if err := db.SaveFeishuWebhook(f.ctx, f.instanceA.OwnerID, &saved, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The versions the database already had carry a known stamp and
+			// data written before the upgrade.
+			for _, v := range []struct {
+				has     bool
+				version int
+				write   func(*Store)
+			}{{c.has196, 196, writePetWork}, {c.has197, 197, writeFeishu}} {
+				if !v.has {
+					continue
+				}
+				if _, err := f.database.db.ExecContext(f.ctx, "UPDATE schema_migrations SET applied_at=? WHERE version=?", original, v.version); err != nil {
+					t.Fatal(err)
+				}
+				if v.version == 196 {
+					v.write(f.database)
+				} else if _, err := f.database.db.ExecContext(f.ctx, "INSERT INTO channel_feishu_quota VALUES('fixture','2027-01')"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.name != "fresh" {
+				if _, err := f.database.db.ExecContext(f.ctx, "DROP TABLE pet_work_events; DELETE FROM schema_migrations WHERE version=198;"); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if err := f.database.Close(); err != nil {
 				t.Fatal(err)
 			}
-			var first string
-			for range 2 {
+			stamps := map[int]string{}
+			for open := range 3 {
 				db, err := Open(f.ctx, f.path)
 				if err != nil {
 					t.Fatal(err)
 				}
-				var previous, current string
-				if err = db.db.QueryRowContext(f.ctx, `SELECT COALESCE((SELECT applied_at FROM schema_migrations WHERE version=196),''),applied_at FROM schema_migrations WHERE version=197`).Scan(&previous, &current); err != nil {
-					t.Fatal(err)
-				}
-				if (present && previous != original) || (!present && previous != "") || current == "" || (first != "" && current != first) {
-					t.Fatal("migration markers changed")
-				}
-				if _, err = db.db.ExecContext(f.ctx, "SELECT * FROM channel_feishu_webhooks"); err != nil {
-					t.Fatal(err)
-				}
-				if first == "" {
-					if _, err = db.db.ExecContext(f.ctx, "INSERT INTO channel_feishu_quota VALUES('fixture','2027-01')"); err != nil {
+				for _, v := range []struct {
+					version int
+					had     bool
+				}{{196, c.has196}, {197, c.has197}, {198, false}} {
+					var count int
+					var at string
+					if err := db.db.QueryRowContext(f.ctx, `SELECT COUNT(*),COALESCE(MAX(applied_at),'') FROM schema_migrations WHERE version=?`, v.version).Scan(&count, &at); err != nil {
 						t.Fatal(err)
 					}
-				} else {
-					var month string
-					if err = db.db.QueryRowContext(f.ctx, "SELECT month FROM channel_feishu_quota WHERE scope='fixture'").Scan(&month); err != nil || month != "2027-01" {
-						t.Fatal("quota lost after reopen")
+					if count != 1 || at == "" || (v.had && at != original) {
+						t.Fatalf("open %d: v%d recorded %d times at %q (had it: %t)", open, v.version, count, at, v.had)
+					}
+					if previous, ok := stamps[v.version]; ok && previous != at {
+						t.Fatalf("open %d: v%d applied again: %q -> %q", open, v.version, previous, at)
+					}
+					stamps[v.version] = at
+				}
+				if open == 0 {
+					if !c.has196 {
+						writePetWork(db)
+					}
+					if !c.has197 {
+						writeFeishu(db)
 					}
 				}
-				first = current
-				if err = db.Close(); err != nil {
+				items, err := db.PetWorkItems(f.ctx)
+				if err != nil || items["task:fixture"].Fingerprint != "f1" || items["task:fixture"].SeenSeq != 7 {
+					t.Fatalf("open %d: pet work items = %+v, %v", open, items, err)
+				}
+				handbacks, err := db.PetTaskHandbacks(f.ctx)
+				if err != nil || handbacks[f.taskOne.ID].Actor != "owner" {
+					t.Fatalf("open %d: hand-backs = %+v, %v", open, handbacks, err)
+				}
+				var month string
+				var hooks int
+				if err := db.db.QueryRowContext(f.ctx, "SELECT month FROM channel_feishu_quota WHERE scope='fixture'").Scan(&month); err != nil || month != "2027-01" {
+					t.Fatalf("open %d: quota lost: %q %v", open, month, err)
+				}
+				if err := db.db.QueryRowContext(f.ctx, "SELECT COUNT(*) FROM channel_feishu_webhooks WHERE instance_id=? AND chat_id=?", hook.InstanceID, hook.ChatID).Scan(&hooks); err != nil || hooks != 1 {
+					t.Fatalf("open %d: webhook rows = %d %v", open, hooks, err)
+				}
+				if err := db.Close(); err != nil {
 					t.Fatal(err)
 				}
 			}

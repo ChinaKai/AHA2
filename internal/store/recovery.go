@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -20,16 +21,115 @@ type RecoveryResult struct {
 // back with the process, so the row only needs to become retryable again.
 const PetApprovalRestartInterrupted = "服务重启导致执行中断，请重试"
 
+// A positive backend ACK proves delivery of this Round notification.
+// Older rows without the source receipt and ordinary input retain their
+// own replay rules. Keep the Turn id and delivery timestamp as evidence.
+const confirmedLiveRoundNoteSQL = `task_id='task_pet' AND target_agent_id='main'
+	AND source_kind='pet_wake' AND status='delivered_in_turn' AND steered_at<>''
+	AND json_extract(payload_json,'$.wake_kind') IS 'task_status'
+	AND json_type(payload_json,'$.status_round_id') IS 'text'
+	AND json_type(payload_json,'$.status_receipt') IS 'text'`
+
+// Explicit rollback, Turn cleanup and startup recovery must all respect
+// cancellation recorded while a live status delivery was unconfirmed.
+const cancelledLiveNoteSQL = `source_kind='pet_wake' AND status='claimed_in_turn'
+ AND json_extract(payload_json,'$.cancel_on_rollback')=1`
+
 // The collaboration event identifies results whose original delivery queue
 // is the batch fallback. Standalone results use the ordinary Main inbox.
 const requeueLiveInboxFields = `
-	SET status=CASE WHEN source_kind IN (` + liveInboxResultSources + `) AND EXISTS (
+	SET status=CASE WHEN ` + cancelledLiveNoteSQL + ` THEN 'cancelled'
+	WHEN source_kind IN (` + liveInboxResultSources + `) AND EXISTS (
 		SELECT 1 FROM collaboration_events event
 		WHERE event.batch_id=json_extract(agent_inbox.payload_json,'$.batch_id')
 		  AND event.child_turn_id=agent_inbox.source_turn_id
 	) THEN 'pending_collaboration' ELSE 'pending' END,
+	processed_at=CASE WHEN ` + cancelledLiveNoteSQL + ` THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE processed_at END,
 	batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
 	recovery_attempts=recovery_attempts+1`
+
+// An unresolved claim cancelled by the Owner is retired, not requeued.
+// Count only the entries actually returned to a queue.
+func countLiveRequeues(rows *sql.Rows, err error) (int, error) {
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var count int
+	for rows.Next() {
+		var status string
+		if err := rows.Scan(&status); err != nil {
+			return 0, err
+		}
+		if status != "cancelled" {
+			count++
+		}
+	}
+	return count, rows.Err()
+}
+
+// Only recovery sets this bit. A generic blocked Task must not be
+// considered an interrupted first start merely because its path is empty.
+func (s *Store) migrateInterruptedPreparation(ctx context.Context) error {
+	var applied bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=200)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cols, err := tableColumnsTx(ctx, tx, "tasks")
+	if err != nil {
+		return err
+	}
+	if !cols["preparation_interrupted"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN preparation_interrupted INTEGER NOT NULL DEFAULT 0 CHECK(preparation_interrupted IN (0,1))`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(200,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// A reported preparation failure requires another explicit preparation,
+// but unlike an interrupted start does not grant Web input admission.
+// Earlier builds emitted task_workspace_failed on preparer errors. Do
+// not infer failure from an empty inbox, a missing path or blocked alone.
+func (s *Store) migrateFailedPreparation(ctx context.Context) error {
+	var applied bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=201)`).Scan(&applied); err != nil || applied {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cols, err := tableColumnsTx(ctx, tx, "tasks")
+	if err != nil {
+		return err
+	}
+	if !cols["preparation_failed"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN preparation_failed INTEGER NOT NULL DEFAULT 0 CHECK(preparation_failed IN (0,1))`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET preparation_failed=1
+		WHERE status='blocked' AND preparation_interrupted=0 AND task_workspace_path=''
+		  AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=tasks.id)
+		  AND (SELECT type FROM events WHERE aggregate_type='task' AND aggregate_id=tasks.id
+		       AND type IN ('task_workspace_failed','task_created','task_started','task_reopened')
+		       ORDER BY sequence DESC LIMIT 1)='task_workspace_failed';
+		INSERT INTO schema_migrations(version,applied_at) VALUES(201,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (RecoveryResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -41,7 +141,7 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	rows, err := tx.QueryContext(ctx, `
 		UPDATE turns SET status=?,finished_at=?,exit_code=130,error='AHA service restarted during this turn'
 		WHERE status IN (?,?,?,?,?)
-		RETURNING task_id,agent_id,backend_session_id,sequence,usage_json`,
+		RETURNING task_id,agent_id,backend_session_id,sequence,usage_json,round_id`,
 		domain.TurnInterrupted, finishedAt,
 		domain.TurnQueued, domain.TurnPreparing, domain.TurnStarting, domain.TurnRunning, domain.TurnWaiting,
 	)
@@ -52,16 +152,20 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		taskID, agentID, sessionID string
 	}
 	var turns int
+	interruptedRounds := []string{}
 	usages := make(map[sessionKey][]sessionUsageChange)
 	for rows.Next() {
 		var key sessionKey
 		var sequence int
-		var raw string
-		if err := rows.Scan(&key.taskID, &key.agentID, &key.sessionID, &sequence, &raw); err != nil {
+		var raw, roundID string
+		if err := rows.Scan(&key.taskID, &key.agentID, &key.sessionID, &sequence, &raw, &roundID); err != nil {
 			rows.Close()
 			return RecoveryResult{}, err
 		}
 		turns++
+		if roundID != "" {
+			interruptedRounds = append(interruptedRounds, roundID)
+		}
 		if key.sessionID != "" {
 			usage := decodeJSON(raw, map[string]any{})
 			if len(usage) > 0 {
@@ -92,7 +196,15 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover inbox: %w", err)
 	}
-	liveRequeueResult, err := tx.ExecContext(ctx, `
+	// Finish confirmed notifications before replaying interrupted input.
+	// The unconfirmed path below still obeys cancel_on_rollback.
+	if _, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='processed',processed_at=?
+		WHERE `+confirmedLiveRoundNoteSQL+` AND delivered_turn_id<>''
+		  AND EXISTS (SELECT 1 FROM turns WHERE id=agent_inbox.delivered_turn_id
+		      AND status IN ('succeeded','failed','interrupted','blocked'))`, finishedAt); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover confirmed pet notifications: %w", err)
+	}
+	liveRequeued, err := countLiveRequeues(tx.QueryContext(ctx, `
 		UPDATE agent_inbox `+requeueLiveInboxFields+`
 		WHERE status IN ('claimed_in_turn','delivered_in_turn')
 		  AND (delivered_turn_id IN (
@@ -102,9 +214,14 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		  ) OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`) AND delivered_turn_id IN (
 			-- A crash can happen after the Turn ends but before its inbox sweep.
 			SELECT id FROM turns WHERE agent_id='main' AND status IN ('succeeded','failed','interrupted','blocked')
-		  )))`,
-		domain.TurnInterrupted, finishedAt,
-	)
+		  )) OR (status='claimed_in_turn' AND source_kind=? AND delivered_turn_id IN (
+			-- The same crash leaves a pet notification claimed for a Turn
+			-- that ended without receiving it. Nothing else returns it, and
+			-- a watched Task's note may have no inspection item to repeat it.
+			SELECT id FROM turns WHERE status IN ('succeeded','failed','interrupted','blocked')
+		  ))) RETURNING status`,
+		domain.TurnInterrupted, finishedAt, domain.PetWakeSourceKind,
+	))
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover live inbox: %w", err)
 	}
@@ -126,12 +243,18 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover agents: %w", err)
 	}
+	// An open Round with only pre-existing terminal Turns may have failed
+	// its first close write. Its result survives for ResumePending. Only
+	// interrupt empty Rounds or ones whose Turns we actually interrupted.
 	// Let collaboration recovery deliver outstanding fallback results, or
 	// settle the Round from already consumed batches without waking Main.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_rounds
 		SET status=?,finished_at=?
 		WHERE status IN ('running','waiting')
+		  AND (id IN (SELECT value FROM json_each(?)) OR NOT EXISTS (
+			SELECT 1 FROM turns WHERE round_id=task_rounds.id
+		  ))
 		  AND NOT EXISTS (
 			SELECT 1 FROM agent_inbox
 			WHERE agent_inbox.round_id=task_rounds.id AND agent_inbox.status='pending'
@@ -139,7 +262,7 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 			SELECT 1 FROM collaboration_batches
 			WHERE round_id=task_rounds.id AND status IN ('fallback','consumed')
 		  )`,
-		domain.RoundInterrupted, finishedAt,
+		domain.RoundInterrupted, finishedAt, encodeJSON(interruptedRounds),
 	); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover rounds: %w", err)
 	}
@@ -154,9 +277,26 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover pet approvals: %w", err)
 	}
+	// Only a published binding proves that preparation finished. Leave
+	// unbound first inputs blocked for an explicit reopen: preparing again
+	// on every boot can repeat worktree creation or other external effects.
+	prepared, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET status=CASE WHEN trim(task_workspace_path)='' THEN 'blocked' ELSE 'active' END,
+			preparation_interrupted=(trim(task_workspace_path)=''),preparation_failed=0,updated_at=?
+		WHERE status='preparing'
+		  AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=tasks.id)`, finishedAt)
+	if err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover pending workspace preparation: %w", err)
+	}
+	// A requested interrupt may have closed its Round before the service
+	// stopped. Let ResumePending apply its Task status with the original
+	// source and watch, after the status listener is installed.
 	taskResult, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET status=?,updated_at=?
-		WHERE status IN (?,?) AND EXISTS (
+		WHERE status IN (?,?) AND NOT EXISTS (
+			SELECT 1 FROM task_rounds r WHERE r.task_id=tasks.id AND r.pending_task_status<>''
+				AND r.sequence=(SELECT MAX(sequence) FROM task_rounds WHERE task_id=tasks.id)
+		) AND EXISTS (
 			SELECT 1 FROM turns WHERE turns.task_id=tasks.id AND turns.status=? AND turns.finished_at=?
 		) AND NOT EXISTS (
 			SELECT 1 FROM agent_inbox WHERE agent_inbox.task_id=tasks.id AND agent_inbox.status='pending'
@@ -170,12 +310,14 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		return RecoveryResult{}, err
 	}
 	tasks, _ := taskResult.RowsAffected()
+	preparedTasks, _ := prepared.RowsAffected()
+	tasks += preparedTasks
 	requeued, _ := requeueResult.RowsAffected()
-	liveRequeued, _ := liveRequeueResult.RowsAffected()
+
 	approvals, _ := approvalResult.RowsAffected()
 	return RecoveryResult{
 		Turns: turns, Tasks: int(tasks),
-		RequeuedInboxItems: int(requeued + liveRequeued),
+		RequeuedInboxItems: int(requeued) + liveRequeued,
 		PetApprovals:       int(approvals),
 	}, nil
 }

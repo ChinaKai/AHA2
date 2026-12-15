@@ -105,7 +105,8 @@ func IsPetBrainSkip(err error) bool { return petAutonomySkip(err) }
 // petAutonomySkip distinguishes the normal reasons a scheduled thought does
 // nothing from a real failure. Only the latter is written to pet activity.
 func petAutonomySkip(err error) bool {
-	if err == nil || errors.Is(err, errPetDisabled) || errors.Is(err, errPetWakeModeChanged) || errors.Is(err, errPetBrainBusy) {
+	if err == nil || errors.Is(err, errPetDisabled) || errors.Is(err, errPetWakeModeChanged) || errors.Is(err, errPetBrainBusy) ||
+		errors.Is(err, errPetReadFailureKnown) {
 		return true
 	}
 	message := err.Error()

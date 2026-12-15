@@ -42,8 +42,8 @@ func TestTurnInboxQueriesUseIndexes(t *testing.T) {
 		{"receipt context", channelContextForReceiptQuery, []any{"task", "turn", "receipt"}, branchLookups},
 		{"Feishu topic wake", feishuTopicWakeReceiptQuery, []any{"turn", "task", "main", "", "", "chat", "thread"}, branchLookups},
 		{"live channel anchor", liveChannelAnchorQuery, append(args, "round"), branchLookups},
-		{"pet wake", latestPetWorkWakeQuery, []any{"task", domain.PetWakeSourceKind, domain.PetWakeSourceKind},
-			[]string{"batch_id=?", "delivered_turn_id=?", "task_id=? AND target_agent_id=? AND sequence>?"}},
+		{"pet wake", petWakeMixedInputQuery, []any{"task", "batch", domain.PetWakeSourceKind, "task", "turn", domain.PetWakeSourceKind},
+			[]string{"batch_id=?", "delivered_turn_id=?"}},
 		{"batch context", channelContextForInboxBatchQuery, []any{"batch"}, []string{"batch_id=?"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

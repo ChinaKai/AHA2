@@ -34,6 +34,17 @@ func (s *Store) ResetPetRecords(ctx context.Context, assistantID string, taskIDs
 	defer tx.Rollback()
 
 	counts := PetResetCounts{}
+	// Ordinary Task transitions survive a pet reset. Only undelivered
+	// notifications belong to the old pet.
+	columns, err := tableColumnsTx(ctx, tx, "task_rounds")
+	if err != nil {
+		return PetResetCounts{}, err
+	}
+	if columns["pending_task_status"] {
+		if err := cancelRoundNotesTx(ctx, tx, nil); err != nil {
+			return PetResetCounts{}, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE type='pet_silent_inspection'`); err != nil {
 		return PetResetCounts{}, err
 	}
@@ -80,9 +91,9 @@ func (s *Store) ResetPetRecords(ctx context.Context, assistantID string, taskIDs
 	}
 
 	// These tables only exist in builds that added the autonomy ledger,
-	// capability registry or global Skill update proposals. They are all
-	// pet-owned data and should disappear with the rest of the reset.
-	for _, table := range []string{"pet_autonomy_actions", "pet_capabilities", "pet_project_autonomy"} {
+	// capability registry, per-item inspection schedule or hand-backs. They
+	// are all pet-owned data and should disappear with the rest of the reset.
+	for _, table := range []string{"pet_autonomy_actions", "pet_capabilities", "pet_project_autonomy", "pet_work_items", "pet_work_events", "pet_work_wakes", "pet_work_rechecks", "pet_task_handbacks"} {
 		exists, err := tableExistsTx(ctx, tx, table)
 		if err != nil {
 			return PetResetCounts{}, err

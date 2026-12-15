@@ -1040,7 +1040,7 @@ test("overview counts pending approvals, watched anomalies and degraded channels
     watches: [
       {task_id: "t-failed", code: "AHA-1", title: "Failed task", status: "failed", watched: true, reason: "manual", ignored: false, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-05T00:00:00Z"},
       {task_id: "t-ok", code: "AHA-2", title: "Running task", status: "active", watched: true, reason: "manual", ignored: false, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-04T00:00:00Z"},
-      {task_id: "t-unwatched", code: "AHA-3", title: "Blocked but unwatched", status: "blocked", watched: false, reason: "manual", ignored: false, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"},
+      {task_id: "t-unwatched", code: "AHA-3", title: "Blocked but unwatched", status: "blocked", watched: false, reason: "manual", ignored: false, handed_back: true, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"},
       {task_id: "t-ignored", code: "AHA-4", title: "Ignored task", status: "waiting_user", watched: false, reason: "ignored", ignored: true, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"},
     ],
     channels: [overviewChannel],
@@ -1065,6 +1065,9 @@ test("overview counts pending approvals, watched anomalies and degraded channels
   assert.match(unfollowedList, /<h3 class="pet-follow-title" id="pet-overview-unfollowed-title">非关注（1）<\/h3>/);
   assert.match(unfollowedList, /data-pet-watch-ignore="true" data-pet-watch-task="t-unwatched"/);
   assert.doesNotMatch(unfollowedList, /t-ignored/);
+  // A handed-back Task says so; following and handing back are separate.
+  assert.match(unfollowedList, /<small data-i18n-ignore title="[^"]*已交还，宠物不催办"/);
+  assert.equal((html.match(/已交还，宠物不催办/g) ?? []).length, 2, "only the handed-back row is marked (title and text)");
   // A list with rows is a keyboard-reachable scroll area under its heading.
   assert.match(ignoredList, /<div class="pet-overview-other-body pet-follow-body" tabindex="0" aria-labelledby="pet-overview-ignored-title">/);
   assert.match(html, /data-pet-overview-task="t-failed"/);
@@ -1593,7 +1596,7 @@ test("loop waits from the pet's ledgers show the item, next step and source file
   assert.doesNotMatch(waiting, /等了/, "loop waits have no time");
 });
 
-test("the last reply line shows the wake reply, NOOP copy, or the latest reply", async () => {
+test("the last reply line shows the wake reply, the no-action copy, or the latest reply", async () => {
   const i18n = await deskCatalog("zh-CN");
   const render = reply => renderDesk(deskOptions(i18n, {...deskFixture(), last_reply: reply}));
   const line = html => html.match(/<section class="pet-desk-reply"[\s\S]*?<\/section>/)?.[0] ?? "";
@@ -1601,7 +1604,7 @@ test("the last reply line shows the wake reply, NOOP copy, or the latest reply",
   assert.match(line(html), /<strong>宠物上次巡检说<\/strong><span class="pet-desk-reply-text" data-i18n-ignore>推进了 &lt;b&gt;task-1&lt;\/b&gt;<\/span><small>at 2026-11-26T01:30:00Z<\/small>/);
   assert.ok(html.indexOf("pet-desk-reply") > html.indexOf("pet-desk-status") && html.indexOf("pet-desk-reply") < html.indexOf("pet-desk-needs"), "between the status row and for-you");
   html = render({text: "NOOP · 没有变化", finished_at: "2026-11-26T01:30:00Z", noop: true, from_wake: true});
-  assert.match(line(html), /<span class="pet-desk-reply-noop">上次巡检没有要推进的事<\/span>/);
+  assert.match(line(html), /<span class="pet-desk-reply-noop">上次巡检没有执行动作<\/span>/);
   assert.doesNotMatch(line(html), /没有变化/);
   html = render({text: "好的，我来看看", finished_at: "2026-11-26T01:30:00Z", noop: false, from_wake: false});
   assert.match(line(html), /<strong>上一轮回复<\/strong>/);
@@ -1647,7 +1650,7 @@ test("the last 7 days block renders counts, outcomes and the token scope", async
   assert.match(html, /<strong>提给你 5 件<\/strong><small>已批准 2 · 已否决 1 · 已取消 1 · 还在等 1<\/small>/);
   assert.match(html, /想法 3 条/);
   assert.match(html, /你纠正了 2 次/);
-  assert.match(html, /模型唤醒 40 次，其中 31 次回复 NOOP<\/strong><small>这 7 天用了 1,234,567 Token<\/small>/);
+  assert.match(html, /模型唤醒 40 次，其中 31 次无动作<\/strong><small>这 7 天用了 1,234,567 Token<\/small>/);
   assert.match(html, /系统巡检跳过唤醒 18 次/);
   html = renderPetInsightsBody({...insights, wakes: {...insights.wakes, token_scope: "cumulative"}}, options);
   assert.doesNotMatch(html, /宠物任务累计用了|1,234,567 Token/);
@@ -1677,7 +1680,7 @@ test("the English insights, loop waits and last reply have no Chinese interface 
     assert.doesNotMatch(renderPetInsightsBody(null, {translate: i18n.t, formatTime: v => v}), /[一-鿿]/);
     const html = renderDesk(deskOptions(i18n, {...deskFixture(), waiting_others: [{kind: "loop", title: "等", detail: "下", on: "core/loops.md", since: ""}], waiting_others_total: 1, last_reply: {text: "NOOP", noop: true, from_wake: true, finished_at: "2026-11-26T01:00:00Z"}}));
     assert.doesNotMatch(chrome(html), /[一-鿿]/, chrome(html).match(/.{0,40}[一-鿿].{0,40}/)?.[0]);
-    assert.match(html, /Nothing to move at the last check/);
+    assert.match(html, /No action at the last check/);
     assert.match(html, /Waiting \(pet&#039;s notes\)/);
   } finally {
     i18n.applyLocale("zh-CN");
@@ -2261,7 +2264,7 @@ test("the progress footer uses the same weekly counts and preserves wait and err
   const html = renderPetInsightsBody(value, options);
   assert.deepEqual([...html.matchAll(/<li><strong>(\d+)<\/strong>/g)].map(match=>+match[1]), [283,61,17,1497]);
   assert.match(html.replace(/<[^>]*>/g, ""), /已批准 29 · 已否决 22 · 已取消 9 · 还在等 1/);
-  assert.match(html, /模型回复 NOOP 273 次/);
+  assert.match(html, /无动作 273 次/);
   assert.match(html, /系统巡检跳过唤醒 19 次/);
   assert.match(html, /<p class="pet-week-extras">想法 1 条<\/p>/);
   assert.match(html, /<small class="pet-week-wake-tokens">用了约 5 万 token<\/small>/);

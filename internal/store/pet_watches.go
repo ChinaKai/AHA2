@@ -75,14 +75,39 @@ func (s *Store) PetTaskWatches(ctx context.Context) ([]domain.PetTaskWatch, erro
 	return result, rows.Err()
 }
 
+// A change of follow and cancellation of its already prepared notes are
+// one decision. Restoring the follow cannot revive the old delivery.
+func (s *Store) cancelFollow(ctx context.Context, taskID, query string, args ...any) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if err := cancelRoundNotesTx(ctx, tx, &taskID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *Store) DeletePetTaskWatch(ctx context.Context, taskID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM pet_task_watches WHERE task_id=?`, taskID)
+	_, err := s.cancelFollow(ctx, taskID, `DELETE FROM pet_task_watches WHERE task_id=?`, taskID)
 	return err
 }
 
 // IgnorePetTaskWatch replaces the follow source atomically with an ignore.
 func (s *Store) IgnorePetTaskWatch(ctx context.Context, taskID, reason string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.cancelFollow(ctx, taskID, `
 		INSERT INTO pet_task_watches(task_id,reason,created_at,updated_at,ignored_at)
 		VALUES(?,?,?,?,?)
 		ON CONFLICT(task_id) DO UPDATE SET reason=excluded.reason,ignored_at=excluded.ignored_at,updated_at=excluded.updated_at`,
@@ -106,18 +131,38 @@ func (s *Store) CancelPetTaskWatchIgnore(ctx context.Context, taskID string) (bo
 // RemovePetTaskFollow leaves an ignore intact even when the unfollow request
 // was sent before the ignore or from an old view of the watch list.
 func (s *Store) RemovePetTaskFollow(ctx context.Context, taskID string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `
+	return s.cancelFollow(ctx, taskID, `
 		DELETE FROM pet_task_watches WHERE task_id=? AND ignored_at='' AND reason<>?`,
 		taskID, domain.PetWatchIgnoredReason)
-	if err != nil {
-		return false, err
-	}
-	count, err := result.RowsAffected()
-	return count != 0, err
+}
+
+// A terminal callback can outlive an unfollow, reopen and new follow.
+// The event sequence identifies this transition even when the Task later
+// returns to the same status and Turn. Never cancel another Round's notes
+// as a side effect of automatic cleanup.
+const finalWatchCondition = `task_id=?1 AND ignored_at='' AND reason<>?2
+	AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status=?3)
+	AND COALESCE((SELECT event_seq FROM pet_work_events WHERE item_key='task:'||?1),0)=?5
+	AND ((?5>0 AND last_notified_status=?3 AND last_notified_turn_id=?4)
+	  OR (?5=0 AND last_notified_status='' AND last_notified_turn_id=''))`
+
+func (s *Store) CurrentFinalWatch(ctx context.Context, taskID string, status domain.TaskStatus, turnID string, seq int64) (bool, error) {
+	var current bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pet_task_watches WHERE `+finalWatchCondition+`)`, taskID, domain.PetWatchIgnoredReason, status, turnID, seq).Scan(&current)
+	return current, err
+}
+
+func (s *Store) RemoveFinalWatch(ctx context.Context, taskID string, status domain.TaskStatus, turnID string, seq int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pet_task_watches WHERE `+finalWatchCondition, taskID, domain.PetWatchIgnoredReason, status, turnID, seq)
+	return err
 }
 
 func (s *Store) MarkPetTaskWatchNotified(ctx context.Context, taskID, status, turnID string, at time.Time) error {
-	result, err := s.db.ExecContext(ctx, `
+	return markPetTaskWatchNotified(ctx, s.db, taskID, status, turnID, at)
+}
+
+func markPetTaskWatchNotified(ctx context.Context, db petWorkItemExecer, taskID, status, turnID string, at time.Time) error {
+	result, err := db.ExecContext(ctx, `
 		UPDATE pet_task_watches
 		SET last_status=?,last_turn_id=?,last_notified_status=?,last_notified_turn_id=?,updated_at=?
 		WHERE task_id=? AND ignored_at='' AND reason<>?`,
