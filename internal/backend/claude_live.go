@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"sync"
 	"time"
 )
 
@@ -27,26 +26,17 @@ const claudeLiveReplayGrace = 30 * time.Second
 // that the CLI accepted it; it is then acknowledged as delivered. Whatever is
 // still outstanding when the process ends is rolled back to the inbox.
 //
-// Claude Code keeps reading stdin after a result and answers messages queued
-// behind it in a further step, so stdin may only be closed once a result has
-// arrived with nothing outstanding. That decision and every write happen on
-// the run goroutine, which is what keeps a message from being claimed after
-// the decision to close.
+// The first result seals admission. A batch racing the seal either has a
+// registered UUID (and gets the replay window), or goes back to the inbox.
+// Only the writer closes stdin, even when blocked sending a queued batch.
 type claudeLiveInput struct {
-	inbox LiveInbox
-	poll  time.Duration
-	input chan string
-	// resulted is signalled for every result line; stop is closed once the
-	// runner has returned; done is closed when run exits.
-	resulted chan struct{}
-	stop     chan struct{}
-	done     chan struct{}
-	// grace bounds how long stdin stays open after a result while a written
-	// message has not been replayed, so a message the CLI silently dropped
-	// cannot keep the Turn alive until the idle watchdog fires.
-	grace time.Duration
-
-	mu          sync.Mutex
+	inbox       LiveInbox
+	poll, grace time.Duration
+	input       chan string
+	stopClaims  context.CancelFunc
+	closeInput  chan struct{}
+	done        chan struct{}
+	// Protected by claudeCompletion.mu until the writer and runner stop.
 	outstanding map[string]LiveBatch
 }
 
@@ -59,7 +49,7 @@ func newClaudeLiveInput(inbox LiveInbox, poll, grace time.Duration) *claudeLiveI
 	}
 	return &claudeLiveInput{
 		inbox: inbox, poll: poll, input: make(chan string),
-		resulted: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
+		closeInput: make(chan struct{}), done: make(chan struct{}),
 		grace: grace, outstanding: map[string]LiveBatch{},
 	}
 }
@@ -84,92 +74,58 @@ func newClaudeMessageUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", value[0:4], value[4:6], value[6:8], value[8:10], value[10:16])
 }
 
-func (live *claudeLiveInput) run(ctx context.Context) {
-	defer close(live.done)
-	ticker := time.NewTicker(live.poll)
-	defer ticker.Stop()
-	var grace <-chan time.Time
-	for {
-		select {
-		case <-live.stop:
-			return
-		case <-ctx.Done():
-			return
-		case <-grace:
-			// Unreplayed batches are rolled back by finish.
-			close(live.input)
-			return
-		case <-live.resulted:
-			live.mu.Lock()
-			idle := len(live.outstanding) == 0
-			live.mu.Unlock()
-			if idle {
-				close(live.input)
-				return
-			}
-			if grace == nil {
-				timer := time.NewTimer(live.grace)
-				defer timer.Stop()
-				grace = timer.C
-			}
-		case <-ticker.C:
-			batch, err := live.inbox.Claim(ctx)
-			if err != nil || len(batch.IDs) == 0 {
-				continue
-			}
-			uuid := newClaudeMessageUUID()
-			live.mu.Lock()
-			live.outstanding[uuid] = batch
-			live.mu.Unlock()
+func (live *claudeLiveInput) start(ctx context.Context, completion *claudeCompletion) {
+	claims, stop := context.WithCancel(ctx)
+	live.stopClaims = stop
+	go func() {
+		defer close(live.done)
+		defer close(live.input)
+		ticker := time.NewTicker(live.poll)
+		defer ticker.Stop()
+		for claims.Err() == nil {
 			select {
-			case live.input <- claudeUserMessage(uuid, batch.Text):
-			case <-live.stop:
-				return
-			case <-ctx.Done():
-				return
+			case <-claims.Done():
+				continue
+			case <-ticker.C:
+				if claims.Err() != nil {
+					break
+				}
+				batch, err := live.inbox.Claim(claims)
+				if err != nil || len(batch.IDs) == 0 {
+					continue
+				}
+				uuid := newClaudeMessageUUID()
+				completion.mu.Lock()
+				sealed := claims.Err() != nil
+				if !sealed {
+					live.outstanding[uuid] = batch
+				}
+				completion.mu.Unlock()
+				if sealed {
+					_ = live.inbox.Ack(context.WithoutCancel(ctx), batch, false)
+					break
+				}
+				select {
+				case live.input <- claudeUserMessage(uuid, batch.Text):
+				case <-live.closeInput:
+					return
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
-	}
-}
-
-// observe inspects one stdout line for the replay of an outstanding message
-// or for a result.
-func (live *claudeLiveInput) observe(ctx context.Context, line string) {
-	var payload struct {
-		Type     string `json:"type"`
-		IsReplay bool   `json:"isReplay"`
-		UUID     string `json:"uuid"`
-	}
-	if json.Unmarshal([]byte(line), &payload) != nil {
-		return
-	}
-	switch {
-	case payload.Type == "user" && payload.IsReplay && payload.UUID != "":
-		live.mu.Lock()
-		batch, ok := live.outstanding[payload.UUID]
-		delete(live.outstanding, payload.UUID)
-		live.mu.Unlock()
-		if ok {
-			_ = live.inbox.Ack(context.WithoutCancel(ctx), batch, true)
-		}
-	case payload.Type == "result":
 		select {
-		case live.resulted <- struct{}{}:
-		default:
+		case <-live.closeInput:
+		case <-ctx.Done():
 		}
-	}
+	}()
 }
 
-// finish stops the run goroutine after the runner has returned and rolls
-// every batch Claude Code never replayed back to the inbox.
+// The runner has drained stdout. Even a replay that arrived after stdin
+// closed has now had a chance to acknowledge its batch.
 func (live *claudeLiveInput) finish(ctx context.Context) {
-	close(live.stop)
 	<-live.done
-	live.mu.Lock()
-	remaining := live.outstanding
-	live.outstanding = map[string]LiveBatch{}
-	live.mu.Unlock()
-	for _, batch := range remaining {
+	for _, batch := range live.outstanding {
 		_ = live.inbox.Ack(context.WithoutCancel(ctx), batch, false)
 	}
 }
