@@ -229,6 +229,10 @@ func (s *Store) ResetChannelExternalBinding(ctx context.Context, instanceID stri
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,challenge='',revision=lower(hex(randomblob(16))) WHERE instance_id=?`, instanceID); err != nil {
+		return err
+	}
+
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_identity_links SET status='revoked',revoked_at=? WHERE instance_id=? AND status='active'`, timeString(at), instanceID); err != nil {
 		return err
 	}

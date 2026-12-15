@@ -564,7 +564,7 @@ export function renderChannelDeliveryIssues(instanceID: string, deliveries: Chan
 	const deadLetters = deliveries.filter(item => item.state === "dead_letter");
 	if (!deadLetters.length) return "";
 	const rows = deadLetters.map(item => `<li class="channel-delivery-issue">
-      <div><code>${escapeHTML(item.id)}</code><small>创建于 ${escapeHTML(formatChannelTime(item.created_at))} · 尝试 ${escapeHTML(item.attempts)} 次 · 错误 ${escapeHTML(item.last_error_code || "—")}</small></div>
+      <div><code>${escapeHTML(item.id)}</code><small>创建于 ${escapeHTML(formatChannelTime(item.created_at))} · 尝试 ${escapeHTML(item.attempts)} 次 · 错误 ${escapeHTML(item.last_error_code || "—")}</small>${hookLabels[item.last_error_code || ""] ? `<small>${escapeHTML(hookLabels[item.last_error_code!])}</small>` : ""}</div>
       <span><button type="button" data-channel-delivery-action="replay" data-channel-delivery-id="${escapeHTML(item.id)}" data-channel-instance-id="${escapeHTML(instanceID)}">重放</button><button type="button" data-channel-delivery-action="skip" data-channel-delivery-id="${escapeHTML(item.id)}" data-channel-instance-id="${escapeHTML(instanceID)}">跳过</button></span>
     </li>`).join("");
 	return `<section class="channel-delivery-issues"><header><strong>投递异常</strong><span class="status bad">死信 ${deadLetters.length}</span></header><ul>${rows}</ul><small>不会自动重放或跳过；请逐条确认处理。</small></section>`;
@@ -601,6 +601,158 @@ function conversationBoundTask(item: ChannelConversationSummary): string {
   return [item.bound_task_code, item.bound_task_title].filter(Boolean).join(" · ") || item.bound_task_id;
 }
 
+interface GroupWebhook {
+  cleanup_failed?: boolean;
+  mode: "app" | "auto" | "webhook";
+  topics: boolean;
+  configured: boolean;
+  verified: boolean;
+  awaiting_code: boolean;
+  ready: boolean;
+  limited: boolean;
+  shared: boolean;
+  signed: boolean;
+  revision: string;
+  last_result: string;
+  last_failure: string;
+  last_at: string;
+}
+
+const hookLabels: Record<string, string> = {
+  test_accepted: "飞书已接受测试消息，请去目标群核对",
+  verified: "已核对测试消息",
+  test_failed: "测试未成功",
+  test_unknown: "测试结果未知，请先核对群消息",
+  provider_accepted: "飞书已接受备用消息",
+  confirmed_failure: "备用消息未发送成功",
+  unknown: "结果未知，请先核对群消息，避免重复发送",
+  feishu_monthly_quota_exceeded: "月限拒绝，未能切换备用发送。额度恢复后核对消息，按需手动重放。",
+  feishu_webhook_unverified: "目标群未确认，消息已进死信。确认落点后按需手动重放。",
+  feishu_webhook_too_large: "请求超过 20 KB，请缩短答复后另发",
+  feishu_webhook_rate_limited: "发送太频繁，请稍后再试",
+  feishu_webhook_receipt_invalid: "原回执与本群绑定不符",
+  feishu_webhook_receipt_missing: "无法确定原问题",
+  feishu_webhook_binding_changed: "群绑定、渠道状态或配置已变化",
+  feishu_webhook_topic_disabled: "未允许转发话题",
+  feishu_webhook_prior_unknown: "原机器人投递结果未知，已停止切换",
+  feishu_webhook_unknown: "飞书是否收到了消息尚不明确，请先核对群消息",
+  feishu_webhook_redirect: "飞书地址发生跳转，已拦截",
+  feishu_webhook_rejected: "飞书拒绝了请求，请检查签名、关键词和 IP 白名单",
+  feishu_webhook_secret_missing: "凭据不可用，请重新填写",
+};
+
+export function groupWebhookFields(h: GroupWebhook): string {
+  const verification = !h.configured ? "未设置备用机器人" : h.verified ? "已确认目标群" : "目标群未确认";
+  const quota = h.limited ? "本月额度已用尽，自动模式次月起对新消息重试原机器人" : "未检测到月限";
+  const disabled = !h.ready ? "disabled" : "";
+  return `<section class="hook-state">
+    <strong>${verification}</strong>
+    ${h.cleanup_failed ? `<small role="alert" class="hook-error">设置已保存，旧凭据已解绑，但本地清理失败。无需重新提交，请联系管理员处理残留。</small>` : ""}
+    ${h.limited ? `<small>私聊、未配置备用的群和其他无法切换的消息被月限拒绝后会进死信。额度恢复后，在「投递异常」核对并按需手动重放。</small>` : ""}
+    <small>${h.shared ? "同一企业" : "当前渠道"} · ${quota}${h.ready ? "" : " · 渠道未就绪"}</small>
+    ${h.last_result ? `<small>最近结果 · ${escapeHTML(hookLabels[h.last_result] || h.last_result)} · ${escapeHTML(formatChannelTime(h.last_at))}</small>` : ""}
+    ${h.last_failure ? `<small class="hook-error">上次失败 · ${escapeHTML(hookLabels[h.last_failure] || h.last_failure)}</small>` : ""}
+    ${h.limited ? `<button type="button" data-hook-action="resume">提前恢复自动模式下的原机器人</button>` : ""}
+  </section>
+  <label>群文本发送方式<select data-hook-mode>
+    <option value="app" ${h.mode === "app" ? "selected" : ""}>仅原机器人（关闭并删除备用凭据）</option>
+    <option value="auto" ${h.mode === "auto" ? "selected" : ""}>自动 · 仅明确达到月限时切换</option>
+    <option value="webhook" ${h.mode === "webhook" ? "selected" : ""}>仅 Webhook · 合格群文本直接发送</option>
+  </select></label>
+  <section data-hook-options ${h.mode === "app" ? "hidden" : ""}>
+    <small data-hook-only-warning class="hook-error" ${h.mode === "webhook" ? "" : "hidden"}>仅 Webhook 模式下，未确认目标群时，群文本会直接进死信，不会改用原机器人。确认后需手动重放。</small>
+    <label class="channel-check"><input type="checkbox" data-hook-topics ${h.topics ? "checked" : ""}>允许把话题答复发到群里</label>
+    <small>备用回复是同群独立消息，不在原话题内。全群可见提问人、问题摘要和答复。关闭此项时，自动模式仍尝试原机器人，仅 Webhook 模式下话题答复会失败。</small>
+    <label>飞书 Webhook 地址<input data-hook-url type="password" autocomplete="new-password" spellcheck="false" placeholder="${h.configured ? "已保存，留空保留" : "粘贴本群自定义机器人的地址"}"></label>
+    <label>签名密钥（可选）<input data-hook-key type="password" autocomplete="new-password" spellcheck="false" placeholder="${h.signed ? "已设置，替换地址时请重填" : "启用签名校验时填写"}"></label>
+    <small>更换地址或签名请一起重填，保存后需重新确认。仅保存不会试发。私聊、卡片和附件仍走原机器人。</small>
+  </section>
+  <div class="hook-actions"><button type="button" class="primary" data-hook-action="save">保存设置</button>
+    ${h.configured ? `<button type="button" data-hook-action="test" ${disabled}>发送测试消息…</button>` : ""}
+  </div>
+  ${h.awaiting_code ? `<section class="hook-state"><label>核对群名和群 ID 后，填入该群测试消息中的确认码<input data-hook-code autocomplete="off" maxlength="10" placeholder="10 分钟内有效"></label>
+    <button type="button" data-hook-action="confirm" ${disabled}>确认消息发到了本群</button></section>` : ""}`;
+}
+
+function openGroupWebhook(instanceID: string, chatID: string, name: string): void {
+  const path = `/api/v1/channel-instances/${encodeURIComponent(instanceID)}/conversations/groups/${encodeURIComponent(chatID)}/webhook`;
+  const dialog = document.createElement("dialog");
+  dialog.className = "channel-hook-dialog";
+  dialog.setAttribute("aria-label", "群备用发送");
+  dialog.innerHTML = `<div class="dialog-head"><div><h2>群备用发送</h2><p>${escapeHTML(name)} · ${escapeHTML(chatID)}</p></div>
+    <button type="button" class="icon-button" data-hook-close aria-label="关闭">${icon("close")}</button></div>
+    <div class="dialog-body"><fieldset></fieldset><p role="status"></p></div>
+    <div class="dialog-actions"><button type="button" data-hook-reload>刷新状态</button><button type="button" data-hook-close>关闭</button></div>`;
+  document.body.append(dialog);
+  dialog.showModal();
+  const fields = dialog.querySelector("fieldset")!;
+  const status = dialog.querySelector<HTMLElement>('[role="status"]')!;
+  const reload = dialog.querySelector<HTMLButtonElement>("[data-hook-reload]")!;
+  dialog.addEventListener("close", () => dialog.remove(), {once: true});
+  dialog.querySelectorAll("[data-hook-close]").forEach(button => button.addEventListener("click", () => dialog.close()));
+  let state: GroupWebhook | undefined;
+  const input = (key: string) => fields.querySelector<HTMLInputElement>(`[data-hook-${key}]`)!;
+  const request = async (payload?: Record<string, unknown>) => {
+    if (fields.disabled) return;
+    fields.disabled = reload.disabled = true;
+    status.textContent = payload ? "正在处理…" : "正在读取群设置…";
+    try {
+      const {webhook} = await api.request<{webhook: GroupWebhook}>(path, payload
+        ? {method: "POST", body: JSON.stringify({...payload, revision: state?.revision})} : {});
+      if (!dialog.open) return;
+      state = webhook;
+      fields.innerHTML = groupWebhookFields(webhook);
+      status.textContent = payload?.action === "save" ? "已保存，未发测试消息。" :
+        payload?.action === "test" ? (webhook.awaiting_code ? "请在目标群查看确认码。" : "请查看最近结果和上次失败。") :
+        payload?.action === "confirm" ? "已确认该群。" : "";
+    } catch (error) {
+      const code = (error as {code?: string})?.code;
+      status.textContent = code === "channel_revision_conflict" ? "配置已变化，请刷新状态后再操作。" :
+        code === "feishu_webhook_code_invalid" ? "确认码错误或已过期，请核对群和最新测试消息。" :
+        code === "feishu_webhook_settings_failed" && payload?.action === "save" ? "保存失败，请检查飞书地址、密钥和群绑定。一个地址只能绑定本渠道的一个群。" :
+        "操作结果未知，请刷新状态并核对群消息。";
+    } finally {
+      fields.disabled = reload.disabled = false;
+    }
+  };
+  fields.addEventListener("change", () => {
+    fields.querySelector<HTMLElement>("[data-hook-options]")!.hidden = input("mode").value === "app";
+    fields.querySelector<HTMLElement>("[data-hook-only-warning]")!.hidden = input("mode").value !== "webhook";
+  });
+  fields.addEventListener("click", event => {
+    const action = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-hook-action]")?.dataset.hookAction;
+    if (!state || !action || fields.disabled) return;
+    const mode = input("mode").value;
+    const topics = input("topics").checked;
+    const address = input("url").value.trim();
+    const signing_key = input("key").value.trim();
+    if (action === "save") {
+      if (mode !== "app" && !address && (!state.configured || signing_key)) {
+        status.textContent = "请填写本群 Webhook 地址。更换密钥时也要重填地址。";
+        return;
+      }
+      if (mode === "app" && state.configured && !window.confirm("关闭备用发送并删除本群保存的地址和密钥？")) return;
+      input("url").value = input("key").value = "";
+      void request(mode === "app" ? {action, mode} : {action, mode, topics, address, signing_key});
+      return;
+    }
+    if (mode !== state.mode || topics !== state.topics || address || signing_key) {
+      status.textContent = "设置有改动，请先保存或刷新状态。";
+      return;
+    }
+    if (action === "test" && window.confirm(`将向已保存的地址实际发送一条确认码，预期群为“${name}”（${chatID}）。重新确认前，需要走备用的群文本会进死信，需手动重放。现在发送？`)) {
+      void request({action, confirm_send: true});
+    } else if (action === "confirm") {
+      void request({action, code: input("code").value.trim()});
+    } else if (action === "resume" && window.confirm(`让${state.shared ? "同一企业" : "此渠道"}的自动模式群从下一条消息起重试原机器人？不会重放旧消息。`)) {
+      void request({action});
+    }
+  });
+  reload.addEventListener("click", () => void request());
+  void request();
+}
+
+
 function topicWakeHint(enabled: boolean, mode: string): string {
   if (!enabled) return "请先开启「接收全量消息」。";
   return mode === "mention" ? "话题内也要 @ 机器人。" : "机器人发过消息的话题可免 @ 唤醒。";
@@ -635,6 +787,7 @@ export function conversationCard(item: ChannelConversationSummary): string {
     <header><strong>${escapeHTML(item.display_name || `${kind}会话`)}</strong><span class="status ${item.status === "active" ? "good" : "warn"}">${kind}</span></header>
     <div class="channel-conversation-bound"><span>绑定任务</span><strong>${escapeHTML(conversationBoundTask(item))}</strong></div>
     ${groupReception}
+    ${group && item.endpoint_kind === "group_digital_human" ? `<button type="button" data-group-webhook="${escapeHTML(group.chat_id)}" data-group-name="${escapeHTML(item.display_name)}">备用发送 · Webhook</button>` : ""}
     <div class="channel-conversation-counts"><span>入站 <b>${item.inbound_count}</b></span><span>出站 <b>${item.outbound_count}</b></span></div>
     ${group ? `<small>最近入站（@）：${escapeHTML(formatInbound(item.last_mention_inbound))}</small><small>最近入站（非 @）：${escapeHTML(formatInbound(item.last_non_mention_inbound))}</small>` : `<small>最近入站：${escapeHTML(inbound)}</small>`}
     <small>最近出站：${escapeHTML(outbound)}</small>
@@ -649,7 +802,7 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
   const feishu = instance.provider_key === "feishu" && instance.status !== "retired";
   const canRefresh = feishu && ["ready", "degraded"].includes(instance.status);
   const needsPermission = feishu && !stringList(objectValue(instance.config), "channel_permission_ids", []).includes("group_message_read");
-  dialog.innerHTML = `<div class="dialog-head"><div><h2>会话</h2><p>${escapeHTML(instance.name)} · 私聊与群聊</p></div><button type="button" class="icon-button" data-close aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body">${needsPermission ? "<small>群开关在「群消息全量接收」扫码授权后生效。</small>" : ""}<div data-conversations-body><small>加载中…</small></div><small data-conversations-status role="status"></small></div><div class="dialog-actions">${canRefresh ? `<button type="button" data-refresh-groups disabled>${icon("refresh")}刷新群聊</button>` : ""}<button type="button" data-close>关闭</button></div>`;
+  dialog.innerHTML = `<div class="dialog-head"><div><h2>会话</h2><p>${escapeHTML(instance.name)} · 私聊与群聊</p></div><button type="button" class="icon-button" data-close aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body">${needsPermission ? "<small>接收全量消息和话题唤醒需要扫码授权。备用发送可单独设置。</small>" : ""}<div data-conversations-body><small>加载中…</small></div><small data-conversations-status role="status"></small></div><div class="dialog-actions">${canRefresh ? `<button type="button" data-refresh-groups disabled>${icon("refresh")}刷新群聊</button>` : ""}<button type="button" data-close>关闭</button></div>`;
   document.body.append(dialog);
   dialog.showModal();
   const close = () => { dialog.close(); dialog.remove(); };
@@ -684,6 +837,10 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
     }
   };
   refreshButton?.addEventListener("click", () => { void refreshGroups(); });
+  body.addEventListener("click", event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-group-webhook]");
+    if (feishu && button?.dataset.groupWebhook) openGroupWebhook(instance.id, button.dataset.groupWebhook, button.dataset.groupName || "群聊");
+  });
   let pendingSaves = 0;
   body.addEventListener("change", event => {
     const control = event.target;

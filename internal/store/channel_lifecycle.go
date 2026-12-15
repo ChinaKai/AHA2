@@ -34,7 +34,7 @@ func channelLifecycleRefs(ctx context.Context, tx *sql.Tx, instance domain.Chann
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT token_secret_ref FROM channel_service_capabilities WHERE instance_id=? AND token_secret_ref<>''`, instance.ID)
+	rows, err = tx.QueryContext(ctx, `SELECT token_secret_ref FROM channel_service_capabilities WHERE instance_id=? AND token_secret_ref<>'' UNION ALL SELECT secret_ref FROM channel_feishu_webhooks WHERE instance_id=? AND secret_ref<>''`, instance.ID, instance.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +95,8 @@ func (s *Store) resetChannelLifecycle(ctx context.Context, id, ownerID string, e
 		{`UPDATE channel_subscriptions SET state='revoked',updated_at=? WHERE instance_id=? AND state='active'`, []any{timeString(at), id}},
 		{`UPDATE channel_sessions SET status='closed',closed_at=? WHERE status='active' AND conversation_id IN (SELECT id FROM channel_conversations WHERE instance_id=?)`, []any{timeString(at), id}},
 		{`UPDATE channel_conversations SET status='closed',updated_at=? WHERE instance_id=? AND status='active'`, []any{timeString(at), id}},
+		{`DELETE FROM channel_feishu_webhooks WHERE instance_id=?`, []any{id}},
+		{`DELETE FROM channel_feishu_quota WHERE scope=?`, []any{"instance:" + id + ":" + instance.AppID}},
 		{`UPDATE channel_feishu_groups SET provider_listed=0 WHERE instance_id=? AND provider_listed=1`, []any{id}},
 		{`UPDATE channel_delivery_outbox SET state='skipped',lease_id='',lease_until='',last_error_code='channel_retired',updated_at=? WHERE instance_id=? AND state IN ('pending','leased')`, []any{timeString(at), id}},
 	}

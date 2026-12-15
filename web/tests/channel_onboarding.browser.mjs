@@ -17,6 +17,8 @@ window.__patch = null;
 window.__onboard = null;
 window.__resetMenus = null;
 let channelRevision = 7;
+let hook = {mode: "app", ready: true, revision: "", topics: false, configured: false, verified: false};
+window.hookEvents = [];
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const instance = () => ({
   id: "channel-1", plugin_id: "feishu", provider_key: "feishu", owner_id: "owner-1", runtime_device_id: "device-1",
@@ -45,9 +47,32 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/channel-instances") return json({instances: [instance()]});
   if (path === "/api/v1/channel-instances/channel-1/onboarding-options") return json({options});
   if (path === "/api/v1/channel-instances/channel-1/knowledge-policy") return json({policies: [{id: "policy-1", endpoint: "group_digital_human", fixed_index_entry_id: "", scope_mode: "all", revision: 1, grants: []}]});
-  if (path === "/api/v1/channel-instances/channel-1/conversations") return json({conversations: [
+  if (path === "/api/v1/channel-instances/channel-1/conversations/groups/oc_demo/webhook") {
+    if (method === "POST") {
+      const data = JSON.parse(init.body);
+      if (data.revision !== hook.revision) return json({error: "channel_revision_conflict"}, 409);
+      window.hookEvents.push(data.action);
+      if (data.action === "save") {
+        hook.mode = data.mode;
+        hook.topics = Boolean(data.topics);
+        hook.configured = data.mode !== "app";
+        hook.verified = false;
+        hook.signed = Boolean(data.signing_key);
+        hook.cleanup_failed = data.mode === "app";
+      }
+      if (data.action === "test" && data.confirm_send) hook.awaiting_code = true;
+      if (data.action === "confirm") {
+        if (data.code !== "sample") return json({error: "feishu_webhook_code_invalid"}, 400);
+        hook.awaiting_code = false;
+        hook.verified = true;
+      }
+      hook.revision += "x";
+    }
+    return json({webhook: hook});
+  }
+  if (path === "/api/v1/channel-instances/channel-1/conversations" || path === "/api/v1/channel-instances/channel-1/conversations/refresh") return json({conversations: [
     {id: "dm-1", endpoint_kind: "assistant_dm", display_name: "Owner 私聊", status: "active", bound_task_id: "task-1", bound_task_code: "task-001", bound_task_title: "Task One", inbound_count: 3, outbound_count: 2, last_inbound_at: "2026-10-22T00:00:00Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:01Z", last_outbound_state: "delivered"},
-    {id: "group-1", endpoint_kind: "group_digital_human", display_name: "研发群", status: "active", inbound_count: 5, outbound_count: 4, last_inbound_at: "2026-10-22T00:00:02Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:03Z", last_outbound_state: "delivered"}
+    {id: "group-1", group: {chat_id: "oc_demo", receive_all_messages: false}, endpoint_kind: "group_digital_human", display_name: "研发群", status: "active", inbound_count: 5, outbound_count: 4, last_inbound_at: "2026-10-22T00:00:02Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:03Z", last_outbound_state: "delivered"}
   ]});
   if (path === "/api/v1/channel-instances/channel-1/runtime-menus/reset" && method === "POST") {
     window.__resetMenus = {revision: channelRevision};
@@ -107,7 +132,8 @@ try {
   const page = await browser.newPage({viewport: {width: 1280, height: 900}});
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  page.on("dialog", dialog => dialog.accept());
+  let accept = true;
+  page.on("dialog", dialog => accept ? dialog.accept() : dialog.dismiss());
   await page.goto(url, {waitUntil: "networkidle"});
   await page.waitForSelector('[data-channel-onboard="channel-1"]', {timeout: 15000});
   await page.click('[data-channel-onboard="channel-1"]');
@@ -188,6 +214,47 @@ try {
   assert.match(conversationsText, /出站 4/);
   assert.match(conversationsText, /最近入站/);
   assert.match(conversationsText, /最近出站/);
+  assert.equal(await page.locator("[data-group-webhook]").count(), 1);
+  await page.click('[data-group-webhook="oc_demo"]');
+  const panel = page.locator(".channel-hook-dialog");
+  const action = id => panel.locator('[data-hook-action="' + id + '"]').click();
+  await panel.locator("[data-hook-mode]").selectOption("webhook");
+  assert.match(await panel.innerText(), /未确认.*死信.*不会改用原机器人/);
+  await panel.locator("[data-hook-mode]").selectOption("auto");
+  await panel.locator("[data-hook-topics]").check();
+  assert.match(await panel.innerText(), /不在原话题内/);
+  assert.match(await panel.innerText(), /oc_demo/);
+  await panel.locator("[data-hook-url]").fill("https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-demo");
+  await panel.locator("[data-hook-key]").fill("fixture-signing-key");
+  await action("save");
+  await panel.locator('[data-hook-action="test"]').waitFor();
+  assert.equal(await panel.locator("[data-hook-url]").inputValue(), "");
+  assert.equal(await panel.locator("[data-hook-key]").inputValue(), "");
+  assert.equal(await page.evaluate(() => /synthetic-demo|fixture-signing-key/.test(JSON.stringify([localStorage, sessionStorage]) + document.body.innerHTML)), false);
+  accept = false;
+  await action("test");
+  assert.deepEqual(await page.evaluate(() => window.hookEvents), ["save"]);
+  accept = true;
+  await action("test");
+  await panel.locator("[data-hook-code]").fill("wrong");
+  await action("confirm");
+  await panel.getByText(/确认码错误/).waitFor();
+  await panel.locator("[data-hook-code]").fill("sample");
+  await action("confirm");
+  await panel.getByText("已确认目标群").waitFor();
+  for (const width of [390, 760, 1200]) {
+    await page.setViewportSize({width, height: 844});
+    assert.ok(await panel.evaluate(d => d.scrollWidth <= d.clientWidth && d.querySelector(".dialog-body").scrollWidth <= d.querySelector(".dialog-body").clientWidth));
+  }
+  await panel.locator("[data-hook-mode]").selectOption("app");
+  await action("save");
+  await panel.getByText("未设置备用机器人").waitFor();
+  assert.match(await panel.innerText(), /已保存.*旧凭据.*无需重新提交/);
+  assert.doesNotMatch(await panel.innerText(), /保存失败/);
+  assert.deepEqual(await page.evaluate(() => window.hookEvents), ["save", "test", "confirm", "confirm", "save"]);
+  await panel.locator("[data-hook-close]").first().click();
+  await panel.waitFor({state: "detached"});
+  assert.deepEqual(errors, []);
   await page.locator("#channel-conversations-dialog [data-close]").first().click();
   console.log("channel onboarding options verified");
 } finally {

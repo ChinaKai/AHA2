@@ -1323,7 +1323,7 @@ func sendRenderedDelivery(ctx context.Context, client *lark.Client, item deliver
 		if err != nil {
 			return deliverySendResult{}, err
 		}
-		if !response.Success() {
+		if !response.Success() || response.StatusCode >= 400 {
 			return deliverySendResult{requestID: response.RequestId()}, deliveryResponseError(item, "patch", response.StatusCode, response.Code)
 		}
 		return deliverySendResult{messageID: updateID, requestID: response.RequestId()}, nil
@@ -1369,11 +1369,11 @@ func sendRenderedDelivery(ctx context.Context, client *lark.Client, item deliver
 	if err != nil {
 		return deliverySendResult{}, err
 	}
-	if !response.Success() || response.Data == nil || response.Data.MessageId == nil {
-		if response.Success() {
-			return deliverySendResult{requestID: response.RequestId()}, invalidDeliveryResponse("create")
-		}
+	if !response.Success() || response.StatusCode >= 400 {
 		return deliverySendResult{requestID: response.RequestId()}, deliveryResponseError(item, "create", response.StatusCode, response.Code)
+	}
+	if response.Data == nil || optionalString(response.Data.MessageId) == "" {
+		return deliverySendResult{requestID: response.RequestId()}, invalidDeliveryResponse("create")
 	}
 	return deliverySendResult{messageID: *response.Data.MessageId, requestID: response.RequestId(), threadID: response.Data.ThreadId}, nil
 }
@@ -1388,8 +1388,8 @@ func replyRenderedDelivery(ctx context.Context, client *lark.Client, item delive
 	if err != nil {
 		return deliverySendResult{}, err
 	}
-	if response.Success() {
-		if response.Data == nil || response.Data.MessageId == nil {
+	if response.Success() && response.StatusCode < 400 {
+		if response.Data == nil || optionalString(response.Data.MessageId) == "" {
 			return deliverySendResult{requestID: response.RequestId()}, invalidDeliveryResponse("reply")
 		}
 		return deliverySendResult{messageID: *response.Data.MessageId, requestID: response.RequestId(), threadID: response.Data.ThreadId}, nil

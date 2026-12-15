@@ -1549,6 +1549,20 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .channel-settings-dialog, .channel-conversations-dialog { width: min(760px,calc(calc(100 * var(--layout-vw)) - 24px)); }
 .channel-conversations-dialog .dialog-body { max-height: min(calc(72 * var(--layout-vh)),680px); overflow: auto; }
 .channel-settings-knowledge { display: grid; gap: 8px; padding-top: 4px; border-top: 1px solid var(--line); }
+.channel-hook-dialog { width: min(480px, calc(100vw - 24px)); overflow-wrap: anywhere; }
+.channel-hook-dialog .dialog-actions { display: flex; margin: 0; padding: 0 18px 18px; }
+.channel-hook-dialog .dialog-actions > button { width: auto; }
+.channel-hook-dialog [role=status]:empty { display: none; }
+.channel-hook-dialog .dialog-head p { margin-bottom: 0; }
+.channel-hook-dialog .dialog-body { max-height: 68vh; overflow: auto; }
+.channel-hook-dialog fieldset, .channel-hook-dialog section:not([hidden]) { display: grid; gap: 10px; min-width: 0; }
+.channel-hook-dialog fieldset { border: 0; margin: 0; padding: 0; }
+.channel-hook-dialog label:not(.channel-check) { display: grid; gap: 5px; min-width: 0; }
+.channel-hook-dialog input:not([type=checkbox]), .channel-hook-dialog select { width: 100%; min-width: 0; }
+.channel-hook-dialog .hook-state { background: var(--color-surface); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px; }
+.channel-hook-dialog small { color: var(--muted); line-height: 1.5; }
+.channel-hook-dialog .hook-error { color: var(--danger); }
+.channel-hook-dialog .hook-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .channel-conversation-section { display: grid; gap: 8px; margin-bottom: 14px; }
 .channel-conversation-section > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .channel-conversation-section > header span { color: var(--muted); font-size: 10px; }

@@ -169,3 +169,39 @@ func TestFileStoreKeepsLegacyCredentialReadableIfMigrationFails(t *testing.T) {
 		t.Fatal("failed migration changed the original file")
 	}
 }
+
+func TestFeishuWebhookEncryptedAndPrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	vault, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "feishu-webhook/fixture/example"
+	const value = "synthetic-hook-credential"
+	if err = vault.PutFeishuWebhook(ref, value); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(raw, []byte(value)) || !bytes.Contains(raw, []byte("feishu-webhook-aes-gcm-v1:")) {
+		t.Fatal("expected encrypted credential")
+	}
+	vault, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := vault.Get(ref); ok || len(vault.Resolve([]string{ref})) != 0 {
+		t.Fatal("generic read exposed webhook")
+	}
+	if vault.PutMany(map[string]string{ref: "replacement"}) == nil {
+		t.Fatal("generic overwrite allowed")
+	}
+	if got, ok := vault.FeishuWebhook(ref); !ok || got != value {
+		t.Fatal("credential not restored")
+	}
+	if err = vault.DeleteMany([]string{ref}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := vault.FeishuWebhook(ref); ok {
+		t.Fatal("deleted credential readable")
+	}
+}

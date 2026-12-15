@@ -257,6 +257,9 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := expireHookLeases(ctx, tx, instanceID, now); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='pending',lease_id='',lease_until='',updated_at=? WHERE instance_id=? AND state='leased' AND lease_until<>'' AND lease_until<=?`, timeString(now), instanceID, timeString(now)); err != nil {
 		return nil, err
 	}
@@ -270,8 +273,13 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 	// block later stream sequences: a dead letter is explicitly replayable or
 	// skippable, and treating it as a head-of-line blocker strands every later
 	// message forever with attempts=0.
+	// The Feishu plugin drains a batch sequentially. Once a hook is enabled,
+	// lease one at a time so a monthly rejection affects the very next claim
+	// and waiting for HTTP cannot consume the rest of a batch's leases.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT d.id FROM channel_delivery_outbox d
+		SELECT d.id,COALESCE(w.revision,'') FROM channel_delivery_outbox d
+		JOIN channel_conversations c ON c.id=d.conversation_id
+		LEFT JOIN channel_feishu_webhooks w ON w.instance_id=d.instance_id AND w.chat_id=c.external_chat_id AND w.mode<>'app'
 		WHERE d.instance_id=? AND d.state='pending' AND d.available_at<=?
 		  AND NOT EXISTS(
 		    SELECT 1 FROM channel_delivery_outbox prior
@@ -279,18 +287,21 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 		      AND prior.state IN ('pending','leased')
 		      AND (prior.stream_sequence<d.stream_sequence OR (prior.stream_sequence=d.stream_sequence AND prior.replay_generation<d.replay_generation))
 		  )
-		ORDER BY d.available_at,d.conversation_id,d.stream_sequence,d.replay_generation LIMIT ?`, instanceID, timeString(now), limit)
+		ORDER BY d.available_at,d.conversation_id,d.stream_sequence,d.replay_generation
+		LIMIT CASE WHEN EXISTS(SELECT 1 FROM channel_feishu_webhooks WHERE instance_id=? AND mode<>'app') THEN 1 ELSE ? END`, instanceID, timeString(now), instanceID, limit)
 	if err != nil {
 		return nil, err
 	}
 	ids := []string{}
+	revisions := map[string]string{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, revision string
+		if err := rows.Scan(&id, &revision); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
+		revisions[id] = revision
 	}
 	rows.Close()
 	claimed := []domain.ChannelDelivery{}
@@ -308,6 +319,7 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 		if err != nil {
 			return nil, err
 		}
+		item.CheckFeishuWebhook = revisions[id] != ""
 		item.Target, _ = channelDeliveryTarget(ctx, tx, item.ConversationID, item.SourceEventSequence)
 		if item.SemanticPayload["kind"] == "action_result" && item.Target != nil {
 			actionID := strings.TrimSpace(fmt.Sprint(item.SemanticPayload["action_id"]))
@@ -322,8 +334,8 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 		if item.Target["update_message_id"] != "" {
 			threadID = ""
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO channel_delivery_attempts(id,delivery_id,attempt_no,lease_id,outcome,error_code,retry_after_ms,provider_request_id,started_at,finished_at,feishu_thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			domain.NewID("channel_delivery_attempt"), item.ID, item.Attempts, leaseID, "leased", "", 0, "", timeString(now), "", threadID); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO channel_delivery_attempts(id,delivery_id,attempt_no,lease_id,outcome,error_code,retry_after_ms,provider_request_id,started_at,finished_at,feishu_thread_id,hook_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			domain.NewID("channel_delivery_attempt"), item.ID, item.Attempts, leaseID, "leased", "", 0, "", timeString(now), "", threadID, revisions[id]); err != nil {
 			return nil, err
 		}
 		claimed = append(claimed, item)
@@ -333,6 +345,12 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 	}
 	return claimed, nil
 }
+
+// Once a non-idempotent webhook POST has been reserved, only the core
+// may finish the lease. A duplicate runtime callback cannot put it back.
+const appDeliveryLease = ` AND NOT EXISTS(
+ SELECT 1 FROM channel_delivery_attempts a WHERE a.delivery_id=channel_delivery_outbox.id
+ AND a.lease_id=channel_delivery_outbox.lease_id AND a.transport='feishu_webhook')`
 
 // AckChannelDelivery records that the provider accepted the outbound request
 // and assigned a provider message ID. It does not prove the message reached or
@@ -344,7 +362,7 @@ func (s *Store) AckChannelDelivery(ctx context.Context, instanceID, id, leaseID,
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='delivered',provider_message_id=?,outcome_certainty='provider_accepted',lease_id='',lease_until='',updated_at=?,delivered_at=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?`,
+	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='delivered',provider_message_id=?,outcome_certainty='provider_accepted',lease_id='',lease_until='',updated_at=?,delivered_at=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?`+appDeliveryLease,
 		providerMessageID, timeString(at), timeString(at), id, instanceID, leaseID)
 	if err != nil {
 		return err
@@ -403,7 +421,7 @@ func (s *Store) NackChannelDelivery(ctx context.Context, instanceID, id, leaseID
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state=?,available_at=?,lease_id='',lease_until='',last_error_code=?,outcome_certainty=?,updated_at=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?`,
+	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state=?,available_at=?,lease_id='',lease_until='',last_error_code=?,outcome_certainty=?,updated_at=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?`+appDeliveryLease,
 		state, timeString(available), errorCode, certainty, timeString(at), id, instanceID, leaseID)
 	if err != nil {
 		return err
@@ -416,8 +434,8 @@ func (s *Store) NackChannelDelivery(ctx context.Context, instanceID, id, leaseID
 		}
 		return ErrChannelRevision
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_attempts SET outcome=?,error_code=?,retry_after_ms=?,provider_request_id=?,finished_at=? WHERE delivery_id=? AND lease_id=?`,
-		state, errorCode, retryAfter.Milliseconds(), providerRequestID, timeString(at), id, leaseID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_attempts SET outcome=?,error_code=?,retry_after_ms=?,provider_request_id=?,finished_at=?,certainty=? WHERE delivery_id=? AND lease_id=?`,
+		state, errorCode, retryAfter.Milliseconds(), providerRequestID, timeString(at), certainty, id, leaseID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -633,7 +651,7 @@ func (s *Store) ChannelDelivery(ctx context.Context, id string) (domain.ChannelD
 // oldest attempt first. Provider request IDs are retained so a failed send can
 // be traced with the provider without persisting raw responses.
 func (s *Store) ChannelDeliveryAttempts(ctx context.Context, deliveryID string) ([]domain.ChannelDeliveryAttempt, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,delivery_id,attempt_no,lease_id,outcome,error_code,retry_after_ms,provider_request_id,started_at,finished_at FROM channel_delivery_attempts WHERE delivery_id=? ORDER BY attempt_no`, deliveryID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,delivery_id,attempt_no,lease_id,outcome,error_code,retry_after_ms,provider_request_id,started_at,finished_at,transport,app_error FROM channel_delivery_attempts WHERE delivery_id=? ORDER BY attempt_no`, deliveryID)
 	if err != nil {
 		return nil, err
 	}
@@ -642,7 +660,7 @@ func (s *Store) ChannelDeliveryAttempts(ctx context.Context, deliveryID string) 
 	for rows.Next() {
 		var item domain.ChannelDeliveryAttempt
 		var started, finished string
-		if err := rows.Scan(&item.ID, &item.DeliveryID, &item.AttemptNo, &item.LeaseID, &item.Outcome, &item.ErrorCode, &item.RetryAfterMS, &item.ProviderRequestID, &started, &finished); err != nil {
+		if err := rows.Scan(&item.ID, &item.DeliveryID, &item.AttemptNo, &item.LeaseID, &item.Outcome, &item.ErrorCode, &item.RetryAfterMS, &item.ProviderRequestID, &started, &finished, &item.Transport, &item.AppError); err != nil {
 			return nil, err
 		}
 		item.StartedAt, item.FinishedAt = parseTime(started), parseTime(finished)

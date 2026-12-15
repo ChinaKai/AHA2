@@ -596,6 +596,26 @@ func (s *Store) ChannelConversationSummaries(ctx context.Context, ownerID string
 				Status: "active", Group: &group,
 			})
 		}
+		// Keep orphaned hooks reachable for removal, including groups which never
+		// produced a local conversation before the app left.
+		rows, err := s.db.QueryContext(ctx, `SELECT w.chat_id,COALESCE(g.display_name,'')
+   FROM channel_feishu_webhooks w LEFT JOIN channel_feishu_groups g
+    ON g.instance_id=w.instance_id AND g.chat_id=w.chat_id
+   WHERE w.instance_id=? AND w.secret_ref<>'' AND COALESCE(g.provider_listed,0)=0 AND COALESCE(g.receive_all_messages,0)=0`, instance.ID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var group domain.FeishuGroup
+			if err := rows.Scan(&group.ChatID, &group.DisplayName); err != nil {
+				return nil, err
+			}
+			result = append(result, domain.ChannelConversationSummary{ID: group.ChatID, EndpointKind: domain.ChannelEndpointGroupDigitalHuman, DisplayName: group.DisplayName, Group: &group, NotInBotGroupList: true})
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 		sort.SliceStable(result, func(i, j int) bool {
 			if result[i].EndpointKind != result[j].EndpointKind {
 				return result[i].EndpointKind < result[j].EndpointKind

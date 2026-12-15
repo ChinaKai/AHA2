@@ -26,11 +26,14 @@ func isAgyCredential(ref string) bool {
 
 func isClaudeCredential(ref string) bool { return strings.HasPrefix(ref, "claude-account/") }
 
-func isPrivateAccountCredential(ref string) bool {
-	return isAgyCredential(ref) || isClaudeCredential(ref)
+func isPrivateCredential(ref string) bool {
+	return isAgyCredential(ref) || isClaudeCredential(ref) || isFeishuWebhook(ref)
 }
 
 func accountEncryptedPrefix(ref string) string {
+	if isFeishuWebhook(ref) {
+		return "feishu-webhook-aes-gcm-v1:"
+	}
 	if isClaudeCredential(ref) {
 		return "claude-aes-gcm-v1:"
 	}
