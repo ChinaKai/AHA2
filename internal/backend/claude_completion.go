@@ -2,8 +2,12 @@ package backend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,6 +33,9 @@ type claudeCompletion struct {
 	finalizing             bool
 	awaitingAnswer         bool
 	unnamedTools           int
+
+	seen       map[string]bool
+	replayText string
 }
 
 func (c *claudeCompletion) closeInput() {
@@ -38,11 +45,70 @@ func (c *claudeCompletion) closeInput() {
 	}
 }
 
+// Result UUIDs are authoritative. Older CLIs can report the same result
+// again with revised timing, even after the next user input was replayed.
+// A replay by itself never proves that the matching answer was generated
+// again. Require a new matching assistant message for identical legacy steps.
+func (c *claudeCompletion) duplicateResult(payload map[string]any, events []Event, reply string) bool {
+	if c.seen == nil {
+		c.seen = make(map[string]bool)
+	}
+	switch payload["type"] {
+	case "assistant":
+		for _, e := range events {
+			if e.Type != "agent_message" {
+				continue
+			}
+			message, _ := payload["message"].(map[string]any)
+			id := claudeString(message, "id")
+			if id == "" {
+				id = claudeString(payload, "uuid")
+			}
+			if c.awaitingAnswer && (id == "" || !c.seen["assistant:"+id]) {
+				c.replayText = claudeAssistantText(payload)
+			}
+			if id != "" {
+				c.seen["assistant:"+id] = true
+			}
+			break
+		}
+	case "result":
+		id := claudeString(payload, "uuid")
+		legacy := id == ""
+		if legacy {
+			// Keep session, step, usage and diagnostic fields in the key.
+			for key := range payload {
+				if strings.HasPrefix(strings.ToLower(key), "duration") {
+					delete(payload, key)
+				}
+			}
+			encoded, _ := json.Marshal(payload)
+			id = fmt.Sprintf("legacy:%x", sha256.Sum256(encoded))
+		}
+		// Failure and success can share an ID on some gateways.
+		if reply != "" {
+			id = "success:" + id
+		} else {
+			id = "error:" + id
+		}
+		newEcho := legacy && c.awaitingAnswer && reply != "" && c.replayText == strings.TrimSpace(reply)
+		if c.seen[id] && !newEcho {
+			return true
+		}
+		c.seen[id] = true
+	}
+	return false
+}
+
 // observe runs synchronously on the stdout reader. Replay means acceptance,
 // not completion. The following result covers all inputs replayed since the
 // previous result, including corrections incorporated in the initial step.
-func (c *claudeCompletion) observe(ctx context.Context, payload map[string]any, events []Event, success bool) (finalizing, changed bool) {
+func (c *claudeCompletion) observe(ctx context.Context, payload map[string]any, events []Event, reply string) (finalizing, changed, duplicate bool) {
 	c.mu.Lock()
+	if c.duplicateResult(payload, events, reply) {
+		c.mu.Unlock()
+		return false, false, true
+	}
 	var replay LiveBatch
 	if c.live != nil && payload["type"] == "user" && payload["isReplay"] == true {
 		id, _ := payload["uuid"].(string)
@@ -50,12 +116,13 @@ func (c *claudeCompletion) observe(ctx context.Context, payload map[string]any, 
 			delete(c.live.outstanding, id)
 			replay = batch
 			c.awaitingAnswer = true
+			c.replayText = ""
 			c.stopReplayTimer()
 			c.activity.observe(Event{Type: "claude_input_replayed"})
 		}
 	}
 	if payload["type"] == "result" {
-		c.hasReply = c.hasReply || success
+		c.hasReply = c.hasReply || reply != ""
 		if c.hasReply {
 			// A later terminal failure also ends the step. Execute will
 			// surface that failure even if we have to stop the process.
@@ -104,7 +171,7 @@ func (c *claudeCompletion) observe(ctx context.Context, payload map[string]any, 
 	if len(replay.IDs) > 0 {
 		_ = c.live.inbox.Ack(context.WithoutCancel(ctx), replay, true)
 	}
-	return finalizing, changed
+	return finalizing, changed, false
 }
 
 // Closing stdin after a missed replay still allows late acknowledgment

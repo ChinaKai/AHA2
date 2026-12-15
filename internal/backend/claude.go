@@ -2,7 +2,6 @@ package backend
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,7 +130,6 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		command.Input = live.input
 		live.start(runContext, &completion)
 	}
-	seenResults := make(map[string]bool)
 	resultIndex := 0
 	result, err := request.Runner.Run(runContext, command, func(line string) {
 		if request.ClaudeManagedAccount {
@@ -142,26 +140,11 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 			return
 		}
 		events, parsedReply, parsedSession := parseClaudePayload(payload)
-		if payload["type"] == "result" {
-			// Duplicate output must not acknowledge a later replay, extend
-			// the deadline, double-charge usage or publish another reply.
-			id := claudeString(payload, "uuid")
-			if id == "" {
-				encoded, _ := json.Marshal(payload)
-				id = fmt.Sprintf("legacy:%x", sha256.Sum256(encoded))
-			}
-			// A failure is never a duplicate of a success, even on a
-			// gateway that reuses the message UUID for both.
-			if parsedReply != "" {
-				id = "success:" + id
-			}
-			if seenResults[id] {
-				stream.dropEcho(strings.TrimSpace(parsedReply))
-				return
-			}
-			seenResults[id] = true
+		finalizing, changed, duplicate := completion.observe(runContext, payload, events, parsedReply)
+		if duplicate {
+			stream.dropEcho(strings.TrimSpace(parsedReply))
+			return
 		}
-		finalizing, changed := completion.observe(runContext, payload, events, parsedReply != "")
 		if changed {
 			send(Event{Type: "claude_finalizing", Data: map[string]any{"finalizing": finalizing}})
 		}

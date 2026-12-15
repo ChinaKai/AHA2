@@ -201,3 +201,54 @@ func TestClaudeExitGracePreservesFailuresAndCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeResultIdentityAcrossReplay(t *testing.T) {
+	const first = `{"type":"result","subtype":"success","session_id":"s","result":"same","duration":1,"duration_api_ms":10,"usage":{"output_tokens":3}}`
+	const again = `{"type":"result","subtype":"success","session_id":"s","result":"same","duration":2,"duration_api_ms":30,"usage":{"output_tokens":3}}`
+	const assistant = `{"type":"assistant","message":{"id":"msg1","content":[{"type":"text","text":"same"}]}}`
+	const failure = `{"type":"result","subtype":"error_during_execution","errors":["later failure"]}`
+	for _, tc := range []struct {
+		name, initial, echo, result, wantErr string
+		want                                 int
+	}{
+		{"old frame", first, "", again, "replayed input", 1},
+		{"repeated assistant", first, assistant, again, "replayed input", 1},
+		{"new assistant", first, strings.Replace(assistant, "msg1", "msg2", 1), again, "", 2},
+		{"unnumbered assistant", first, `{"type":"assistant","message":{"content":[{"type":"text","text":"same"}]}}`, again, "", 2},
+		{"different step", first, "", strings.Replace(again, `"duration":2`, `"num_turns":2`, 1), "", 2},
+		{"different UUIDs", strings.Replace(first, `"duration":1`, `"uuid":"a"`, 1), "", strings.Replace(again, `"duration":2`, `"uuid":"b"`, 1), "", 2},
+		{"same UUID", strings.Replace(first, `"duration":1`, `"uuid":"a"`, 1), strings.Replace(assistant, "msg1", "msg2", 1), strings.Replace(again, `"duration":2`, `"uuid":"a"`, 1), "replayed input", 1},
+		{"real failure", first, "", failure, "later failure", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inbox := newFakeLiveInbox(LiveBatch{IDs: []string{"live"}, Text: "question"})
+			runner := claudeExitRunner(func(ctx context.Context, cmd workspace.Command, line workspace.LineHandler) (workspace.Result, error) {
+				var input fakeClaudeInput
+				if err := json.Unmarshal([]byte(<-cmd.Input), &input); err != nil {
+					t.Fatal(err)
+				}
+				line(assistant)
+				line(tc.initial)
+				line(fmt.Sprintf(`{"type":"user","isReplay":true,"uuid":%q}`, input.UUID))
+				if tc.echo != "" {
+					line(tc.echo)
+				}
+				line(tc.result)
+				line(tc.result)
+				return workspace.Result{}, nil
+			})
+			var usages, finals int
+			res, err := (Claude{LivePoll: time.Millisecond}).Execute(t.Context(), Request{Runner: runner, LiveInbox: inbox}, func(e Event) {
+				if e.Type == "agent_usage" {
+					usages++
+				}
+				if e.Type == "agent_message" && e.Data["final"] == true {
+					finals++
+				}
+			})
+			if (tc.wantErr == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tc.wantErr) || res.Reply != "same" || finals != tc.want || usages != tc.want {
+				t.Fatalf("reply=%q err=%v finals=%d usage=%d", res.Reply, err, finals, usages)
+			}
+		})
+	}
+}

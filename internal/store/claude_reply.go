@@ -11,7 +11,7 @@ import (
 // SaveClaudeReply commits one completed stream-json step while the CLI is
 // still running. A later result has its own sequence in chat. Only the newest
 // one is the Turn's result. No channel delivery is triggered here.
-func (s *Store) SaveClaudeReply(ctx context.Context, turn domain.Turn, index int, item domain.ConversationItem) (domain.ConversationItem, error) {
+func (s *Store) SaveClaudeReply(ctx context.Context, turn domain.Turn, index int, item domain.ConversationItem, answered []string) (domain.ConversationItem, error) {
 	if index <= 0 || turn.Status != domain.TurnRunning || turn.AgentID != "main" ||
 		turn.TaskID != item.TaskID || turn.ID != item.TurnID || turn.AgentID != item.AgentID ||
 		strings.TrimSpace(turn.Result) == "" || turn.Result != item.Summary {
@@ -56,17 +56,23 @@ func (s *Store) SaveClaudeReply(ctx context.Context, turn domain.Turn, index int
 			return domain.ConversationItem{}, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, markLiveInboxProcessedSQL, created, turn.ID); err != nil {
+	// A retry can run after a later replay. Settle only the steered
+	// inputs covered by this result. Keep the inbox/wait path unchanged.
+	if _, err := tx.ExecContext(ctx, markLiveInboxProcessedSQL+`
+		AND (steered_at='' OR id IN (SELECT value FROM json_each(?)))`,
+		created, turn.ID, encodeJSON(answered)); err != nil {
 		return domain.ConversationItem{}, err
 	}
 	return item, tx.Commit()
 }
 
 // RequeueUnansweredClaudeInputs returns only inputs replayed after the last
-// committed result. Do not retry the original batch or touch inbox/wait.
-func (s *Store) RequeueUnansweredClaudeInputs(ctx context.Context, turnID string) error {
+// successful protocol result, even if persisting that result failed.
+// Do not retry the original batch or touch inbox/wait.
+func (s *Store) RequeueUnansweredClaudeInputs(ctx context.Context, turnID string, unanswered []string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE agent_inbox `+requeueLiveInboxFields+`,steered_at=''
 		WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND status='delivered_in_turn'
-		  AND steered_at<>'' AND source_kind NOT IN (`+liveInboxResultSources+`)`, turnID)
+		  AND steered_at<>'' AND source_kind NOT IN (`+liveInboxResultSources+`)
+		  AND id IN (SELECT value FROM json_each(?))`, turnID, encodeJSON(unanswered))
 	return err
 }
