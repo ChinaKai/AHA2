@@ -80,7 +80,7 @@ func (s *Store) resetChannelLifecycle(ctx context.Context, id, ownerID string, e
 	if retire {
 		status = "disabled"
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE channel_instances SET status=?,app_id='',provider_tenant_id='',credential_configured=0,retired_at=?,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND revision=? AND retired_at=''`, status, retiredAt, timeString(at), id, ownerID, expectedRevision); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE channel_instances SET status=?,app_id='',provider_tenant_id='',credential_configured=0,config_json=`+clearBotIdentitySQL+`,retired_at=?,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND revision=? AND retired_at=''`, status, retiredAt, timeString(at), id, ownerID, expectedRevision); err != nil {
 		return domain.ChannelInstance{}, nil, err
 	}
 	statements := []struct {

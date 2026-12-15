@@ -158,6 +158,11 @@ func (s *Store) CompleteChannelRegistration(ctx context.Context, onboardingID, c
 	}
 	registrationPayload := decodeJSON(registrationPayloadJSON, map[string]any{})
 	configPatch := map[string]any{"tenant_brand": tenantBrand}
+	if brand, _ := instance.Config["tenant_brand"].(string); onboarding.Mode != "existing_app" || brand != tenantBrand {
+		// JSON merge patch removes fields with a null value.
+		configPatch["runtime_bot_open_id"], configPatch["runtime_bot_scope"] = nil, nil
+		configPatch["runtime_bot_provider_display_name"], configPatch["runtime_bot_display_name"] = nil, nil
+	}
 	if permissionIDs, present := registrationPayload["permission_ids"]; present {
 		configPatch["channel_permission_ids"] = permissionIDs
 	}

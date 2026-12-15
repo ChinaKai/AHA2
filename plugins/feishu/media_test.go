@@ -461,3 +461,21 @@ func TestMediaOutboundRetriesReusePersistedResource(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizedInboundPostMentionKeys(t *testing.T) {
+	kind := "post"
+	const raw = `{"content":[[{"tag":"at","user_id":"@_user_1","user_name":"Bot"},{"tag":"text","text":"保留文字 @Bot，问 "},{"tag":"at","user_id":"@_user_2"},{"tag":"img","image_key":"img_peer"}]]}`
+	for _, content := range []string{raw, `{"zh_cn":` + raw + `}`} {
+		message := normalize.ParseMessage(&larkim.P2MessageReceiveV1{
+			Event: &larkim.P2MessageReceiveV1Data{Message: &larkim.EventMessage{MessageType: &kind, Content: &content}},
+		})
+		message.Mentions = []channeltypes.Mention{
+			{Key: "@_user_1", OpenID: "ou_bot", Name: "Bot"},
+			{Key: "@_user_2", OpenID: "ou_peer", Name: "Alex"},
+		}
+		got, resources := normalizedInboundMedia(message, "ou_bot")
+		if got != "保留文字 @Bot，问 @Alex[图片附件]" || len(resources) != 1 {
+			t.Fatalf("content=%q resources=%d", got, len(resources))
+		}
+	}
+}

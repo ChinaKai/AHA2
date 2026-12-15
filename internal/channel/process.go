@@ -46,6 +46,8 @@ type pluginBootstrap struct {
 	AppID                 string   `json:"app_id,omitempty"`
 	AppSecret             string   `json:"app_secret,omitempty"`
 	TenantBrand           string   `json:"tenant_brand,omitempty"`
+	ProviderTenantID      string   `json:"provider_tenant_id,omitempty"`
+	BotOpenID             string   `json:"bot_open_id,omitempty"`
 	Registration          bool     `json:"registration"`
 	GroupMessageAllowlist []string `json:"group_message_allowlist,omitempty"`
 }
@@ -178,7 +180,7 @@ func (s *Service) ensurePluginProcess(instanceID, rawCapability string) error {
 	bootstrap := pluginBootstrap{
 		Schema: "channel-secret/v1", Protocol: "channel-runtime/v1", RuntimeBaseURL: runtimeBaseURL,
 		PluginID: plugin.ID, ProviderKey: plugin.ProviderKey, InstanceID: instance.ID, Capability: rawCapability,
-		AppID: instance.AppID, TenantBrand: strings.TrimSpace(fmt.Sprint(instance.Config["tenant_brand"])),
+		AppID: instance.AppID, TenantBrand: stringField(instance.Config, "tenant_brand"),
 	}
 	bootstrap.Registration, err = s.registrationProcessRequired(runCtx, instance)
 	if err != nil {
@@ -188,6 +190,14 @@ func (s *Service) ensurePluginProcess(instanceID, rawCapability string) error {
 		bootstrap.AppSecret, _ = s.secrets.Get(instance.CredentialRef)
 		if bootstrap.AppSecret == "" {
 			return fmt.Errorf("channel credential is unavailable")
+		}
+	}
+	if plugin.ProviderKey == "feishu" && bootstrap.AppSecret != "" {
+		bootstrap.ProviderTenantID = instance.ProviderTenantID
+		if id, lookupErr := s.store.FeishuBotOpenID(runCtx, instance); lookupErr != nil {
+			s.logger.Warn("Feishu saved bot identity lookup failed", "instance_id", instance.ID)
+		} else if feishuOpenID.MatchString(id) {
+			bootstrap.BotOpenID = id
 		}
 	}
 	processCtx, cancel := context.WithCancel(runCtx)

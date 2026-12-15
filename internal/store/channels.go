@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
@@ -276,15 +277,32 @@ func (s *Store) UpdateChannelInstance(ctx context.Context, item domain.ChannelIn
 		return domain.ChannelInstance{}, err
 	}
 	defer tx.Rollback()
-	var projectID, currentWorkspaceID string
-	if err := tx.QueryRowContext(ctx, `SELECT host_project_id,COALESCE(runtime_workspace_id,host_workspace_id)
+	current, err := scanChannelInstance(tx.QueryRowContext(ctx, `SELECT `+channelInstanceColumns+`
 		FROM channel_instances WHERE id=? AND owner_id=? AND revision=? AND retired_at=''`,
-		item.ID, item.OwnerID, expectedRevision).Scan(&projectID, &currentWorkspaceID); err != nil {
+		item.ID, item.OwnerID, expectedRevision))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = ErrChannelRevision
 		}
 		return domain.ChannelInstance{}, err
 	}
+	// A settings save can race a heartbeat. Only the runtime may establish
+	// bot identity, and only the same binding may keep the latest observation.
+	config := maps.Clone(item.Config)
+	if config == nil {
+		config = map[string]any{}
+	}
+	brand, _ := current.Config["tenant_brand"].(string)
+	newBrand, _ := config["tenant_brand"].(string)
+	sameBinding := current.AppID == item.AppID && current.ProviderTenantID == item.ProviderTenantID &&
+		current.CredentialConfigured == item.CredentialConfigured && brand == newBrand
+	for _, key := range []string{"runtime_bot_open_id", "runtime_bot_scope", "runtime_bot_provider_display_name", "runtime_bot_display_name"} {
+		delete(config, key)
+		if value, ok := current.Config[key]; ok && sameBinding {
+			config[key] = value
+		}
+	}
+	projectID, currentWorkspaceID := current.HostProjectID, current.ExecutionWorkspaceID()
 	workspaceID := item.RuntimeWorkspaceID
 	if workspaceID == "" {
 		workspaceID = currentWorkspaceID
@@ -302,7 +320,7 @@ func (s *Store) UpdateChannelInstance(ctx context.Context, item domain.ChannelIn
 			runtime_workspace_id=NULLIF(?,host_workspace_id),revision=revision+1,updated_at=?
 		WHERE id=?`,
 		item.Name, item.Status, item.AppID, item.ProviderTenantID, item.CredentialRef, boolInt(item.CredentialConfigured),
-		encodeJSON(item.Config), timeString(item.LastSeenAt), workspaceID, timeString(item.UpdatedAt), item.ID,
+		encodeJSON(config), timeString(item.LastSeenAt), workspaceID, timeString(item.UpdatedAt), item.ID,
 	)
 	if err != nil {
 		return domain.ChannelInstance{}, err
@@ -314,10 +332,15 @@ func (s *Store) UpdateChannelInstance(ctx context.Context, item domain.ChannelIn
 }
 
 func (s *Store) UpdateChannelInstanceHealth(ctx context.Context, id, status, errorCode string, at time.Time, metadata ...map[string]string) error {
+	var capabilityID string
 	configPatch := map[string]any{"runtime_error_code": errorCode}
 	for _, values := range metadata {
 		for key, value := range values {
 			value = strings.TrimSpace(value)
+			if key == "capability_id" {
+				capabilityID = value
+				continue
+			}
 			if key == "heartbeat" {
 				if value == "1" {
 					configPatch["runtime_heartbeat_supported"] = "1"
@@ -340,8 +363,15 @@ func (s *Store) UpdateChannelInstanceHealth(ctx context.Context, id, status, err
 			}
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE channel_instances SET status=?,last_seen_at=?,config_json=json_patch(config_json,?),updated_at=? WHERE id=? AND status<>'disabled' AND retired_at=''`,
-		status, timeString(at), encodeJSON(configPatch), timeString(at), id)
+	patch := `json_patch(config_json,?)`
+	if _, found := configPatch["runtime_bot_open_id"]; found {
+		patch = `json_set(` + patch + `,'$.runtime_bot_scope',` + botScopeSQL + `)`
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE channel_instances SET status=?,last_seen_at=?,config_json=`+patch+`,updated_at=?
+		WHERE id=? AND status<>'disabled' AND retired_at=''
+		  AND (?='' OR EXISTS(SELECT 1 FROM channel_service_capabilities c
+		      WHERE c.id=? AND c.instance_id=channel_instances.id AND c.status='active'))`,
+		status, timeString(at), encodeJSON(configPatch), timeString(at), id, capabilityID, capabilityID)
 	return err
 }
 
