@@ -56,7 +56,7 @@ func newModelBatchDeleteTestServer(t *testing.T) (*store.Store, *httptest.Server
 	return database, server, client, csrf, databasePath
 }
 
-func batchDeleteAuditRows(t *testing.T, databasePath, action string) []map[string]any {
+func modelAuditRows(t *testing.T, databasePath, action string) []map[string]any {
 	t.Helper()
 	db, err := sql.Open("sqlite", databasePath)
 	if err != nil {
@@ -113,7 +113,7 @@ func TestBatchDeleteModelsEndpointCreatesOneApproval(t *testing.T) {
 	if payload.Count != 2 || len(payload.ModelIDs) != 2 || len(payload.ModelNames) != 2 {
 		t.Fatalf("payload=%#v", payload)
 	}
-	audits := batchDeleteAuditRows(t, databasePath, "model.batch_delete_request")
+	audits := modelAuditRows(t, databasePath, "model.batch_delete_request")
 	if len(audits) != 1 {
 		t.Fatalf("submit audit rows = %d, want 1", len(audits))
 	}
