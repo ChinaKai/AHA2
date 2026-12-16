@@ -557,16 +557,22 @@ func (s *Store) ReopenTaskWithWorkspace(ctx context.Context, task domain.Task, w
 }
 
 // runnablePendingInboxSQL matches input that is still owed execution in an
-// open Round of the Task: pending inbox rows whose Round has not reached a
-// terminal status, and unconfirmed live-inbox claims or unconsumed child
-// results whose Turn callback will requeue them in that open Round.
-// Terminal Rounds' leftover pending rows and already-claimed/processed/
-// cancelled rows are excluded so completion is never blocked by retired work.
+// open Round of the Task: pending inbox rows and Main's pending_collaboration
+// results whose Round has not reached a terminal status, plus unconfirmed
+// live-inbox claims or unconsumed child results whose Turn callback will
+// requeue them in that open Round. Terminal Rounds' leftover rows and
+// already-claimed/processed/cancelled rows are excluded so completion is never
+// blocked by retired work.
 const runnablePendingInboxSQL = `
 	EXISTS (
 		SELECT 1 FROM agent_inbox inbox
 		JOIN task_rounds round ON round.id=inbox.round_id
 		WHERE inbox.task_id=? AND inbox.status='pending'
+		  AND round.status NOT IN ('completed','failed','interrupted')
+	) OR EXISTS (
+		SELECT 1 FROM agent_inbox inbox
+		JOIN task_rounds round ON round.id=inbox.round_id
+		WHERE inbox.task_id=? AND inbox.target_agent_id='main' AND inbox.status='pending_collaboration'
 		  AND round.status NOT IN ('completed','failed','interrupted')
 	) OR EXISTS (
 		SELECT 1 FROM task_rounds round
@@ -576,8 +582,9 @@ const runnablePendingInboxSQL = `
 		  AND round.status NOT IN ('completed','failed','interrupted')
 		  AND inbox.delivered_turn_id<>''
 		  AND (
-			(inbox.status='claimed_in_turn' AND NOT (
-				inbox.source_kind='pet_wake' AND json_extract(inbox.payload_json,'$.cancel_on_rollback')=1
+			(inbox.status='claimed_in_turn' AND (
+				inbox.source_kind<>'pet_wake'
+				OR CASE WHEN json_valid(inbox.payload_json) THEN json_extract(inbox.payload_json,'$.cancel_on_rollback') END IS NOT 1
 			))
 			OR (inbox.status='delivered_in_turn' AND inbox.source_kind IN (` + liveInboxResultSources + `))
 		  )
@@ -585,7 +592,7 @@ const runnablePendingInboxSQL = `
 
 func (s *Store) hasRunnablePendingInbox(ctx context.Context, taskID string) (bool, error) {
 	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT `+runnablePendingInboxSQL, taskID, taskID).Scan(&exists)
+	err := s.db.QueryRowContext(ctx, `SELECT `+runnablePendingInboxSQL, taskID, taskID, taskID).Scan(&exists)
 	return exists, err
 }
 
@@ -628,7 +635,7 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	}
 	if guardNoPendingInbox {
 		query += ` AND NOT (` + runnablePendingInboxSQL + `)`
-		args = append(args, id, id)
+		args = append(args, id, id, id)
 	}
 	s.statusMu.RLock()
 	listener := s.statusListener

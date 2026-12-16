@@ -66,11 +66,18 @@ func TestCompleteTaskRefusesPendingAndLiveClaimInOpenRound(t *testing.T) {
 		sourceKind  string
 		inboxStatus string
 		deliver     bool
+		payloadJSON string
 		wantErr     error
 	}{
 		{name: "pending-in-running-round", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "owner_message", inboxStatus: "pending", wantErr: ErrPendingInbox},
 		{name: "pending-in-waiting-round", roundStatus: domain.RoundWaiting, turnStatus: domain.TurnSucceeded, sourceKind: "owner_message", inboxStatus: "pending", wantErr: ErrPendingInbox},
+		{name: "pending-collaboration-in-running-round", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "agent_result", inboxStatus: inboxPendingCollaboration, wantErr: ErrPendingInbox},
 		{name: "claimed-in-turn-open-round", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "owner_message", inboxStatus: "claimed_in_turn", deliver: true, wantErr: ErrPendingInbox},
+		{name: "claimed-in-turn-pet-wake-empty-object", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "pet_wake", inboxStatus: "claimed_in_turn", deliver: true, payloadJSON: `{}`, wantErr: ErrPendingInbox},
+		{name: "claimed-in-turn-pet-wake-task-status", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "pet_wake", inboxStatus: "claimed_in_turn", deliver: true, payloadJSON: `{"wake_kind":"task_status"}`, wantErr: ErrPendingInbox},
+		{name: "claimed-in-turn-pet-wake-cancel-zero", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "pet_wake", inboxStatus: "claimed_in_turn", deliver: true, payloadJSON: `{"cancel_on_rollback":0}`, wantErr: ErrPendingInbox},
+		{name: "claimed-in-turn-pet-wake-empty-string-payload", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "pet_wake", inboxStatus: "claimed_in_turn", deliver: true, payloadJSON: ``, wantErr: ErrPendingInbox},
+		{name: "claimed-in-turn-pet-wake-invalid-json-payload", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "pet_wake", inboxStatus: "claimed_in_turn", deliver: true, payloadJSON: `not-json`, wantErr: ErrPendingInbox},
 		{name: "delivered-agent-result-open-round", roundStatus: domain.RoundRunning, turnStatus: domain.TurnSucceeded, sourceKind: "agent_result", inboxStatus: "delivered_in_turn", deliver: true, wantErr: ErrPendingInbox},
 		{name: "active-turn-still-reports-active-turn", roundStatus: domain.RoundRunning, turnStatus: domain.TurnRunning, sourceKind: "owner_message", inboxStatus: "pending", wantErr: ErrActiveTurn},
 	}
@@ -82,6 +89,11 @@ func TestCompleteTaskRefusesPendingAndLiveClaimInOpenRound(t *testing.T) {
 			inboxID := insertLiveInboxItemWithSource(t, database, task, round.ID, "owner", tc.sourceKind, tc.inboxStatus, "queued work")
 			if tc.deliver {
 				if _, err := database.db.ExecContext(ctx, `UPDATE agent_inbox SET delivered_turn_id=? WHERE id=?`, turn.ID, inboxID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.payloadJSON != "" || tc.name == "claimed-in-turn-pet-wake-empty-string-payload" {
+				if _, err := database.db.ExecContext(ctx, `UPDATE agent_inbox SET payload_json=? WHERE id=?`, tc.payloadJSON, inboxID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -124,6 +136,8 @@ func TestCompleteTaskAllowsRetiredAndClosedRoundInbox(t *testing.T) {
 		{name: "pending-leftover-completed-round", taskStatus: domain.TaskWaitingUser, roundStatus: domain.RoundCompleted, sourceKind: "owner_message", inboxStatus: "pending"},
 		{name: "pending-leftover-failed-round", taskStatus: domain.TaskFailed, roundStatus: domain.RoundFailed, sourceKind: "owner_message", inboxStatus: "pending"},
 		{name: "pending-leftover-interrupted-round", taskStatus: domain.TaskWaitingUser, roundStatus: domain.RoundInterrupted, sourceKind: "owner_message", inboxStatus: "pending"},
+		{name: "pending-collaboration-completed-round", taskStatus: domain.TaskWaitingUser, roundStatus: domain.RoundCompleted, sourceKind: "agent_result", inboxStatus: inboxPendingCollaboration},
+		{name: "pending-collaboration-interrupted-round", taskStatus: domain.TaskWaitingUser, roundStatus: domain.RoundInterrupted, sourceKind: "agent_result", inboxStatus: inboxPendingCollaboration},
 		{name: "claimed-in-turn-interrupted-round", taskStatus: domain.TaskWaitingUser, roundStatus: domain.RoundInterrupted, sourceKind: "owner_message", inboxStatus: "claimed_in_turn", deliver: true},
 	}
 	for _, tc := range cases {
@@ -237,7 +251,7 @@ func TestCompleteTaskPendingGuardQueryPlanUsesIndexes(t *testing.T) {
 		  AND NOT (` + runnablePendingInboxSQL + `)`
 	plan := strings.Join(explainQueryPlan(t, database, query,
 		domain.TaskCompleted, "2026-12-16T09:15:00Z", "2026-12-16T09:15:00Z",
-		"task-plan", domain.TaskActive, "task-plan", "task-plan", "task-plan",
+		"task-plan", domain.TaskActive, "task-plan", "task-plan", "task-plan", "task-plan",
 	), "\n")
 	t.Logf("complete task guard plan:\n%s", plan)
 	if strings.Contains(plan, "SCAN ") {
@@ -245,6 +259,7 @@ func TestCompleteTaskPendingGuardQueryPlanUsesIndexes(t *testing.T) {
 	}
 	for _, want := range []string{
 		"idx_agent_inbox_pending_task (task_id=?)",
+		"idx_agent_inbox_pending (task_id=? AND target_agent_id=? AND status=?)",
 		"idx_rounds_task (task_id=?)",
 		"idx_turns_round (round_id=?)",
 	} {
