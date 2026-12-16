@@ -8,6 +8,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/gateway"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -201,5 +203,106 @@ func TestModelHealthCheckRequiresOwnerSession(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated health check status=%d", response.StatusCode)
+	}
+}
+
+// Exercise stored values directly. Provider add and explicit edits normalize
+// their inputs before saving, so they cannot produce all of these records.
+func TestModelHealthProviderWire(t *testing.T) {
+	upstream := newModelHealthUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	db, server, client, csrf, model := newModelHealthTestServer(t, upstream.server.URL, "")
+	ctx := t.Context()
+	provider, err := db.Provider(ctx, model.ProviderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.AuthStyle = "none"
+	provider.AnthropicBaseURL = upstream.server.URL + "/anthropic"
+	if err := db.UpsertProvider(ctx, provider); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		responses = "/v1/responses"
+		chat      = "/v1/chat/completions"
+		messages  = "/anthropic/v1/messages"
+		claudeErr = "Claude Backend 只支持 anthropic_messages"
+	)
+	var wantAuditWires []string
+	for _, tc := range []struct {
+		backend, wire, canonical, path, detail string
+	}{
+		{"codex", "responses", "responses", responses, ""},
+		{"codex", "chat", "chat", chat, ""},
+		{"codex", "anthropic_messages", "", "", `Codex Backend 不支持 wire_api "anthropic_messages"`},
+		{"claude", "responses", "", "", claudeErr},
+		{"claude", "chat", "", "", claudeErr},
+		{"claude", "anthropic_messages", "anthropic_messages", messages, ""},
+		{"dsh", "responses", "responses", responses, ""},
+		{"dsh", "chat", "chat", chat, ""},
+		{"dsh", "anthropic_messages", "anthropic_messages", messages, ""},
+		{" CoDeX ", "", "responses", responses, ""},
+		{" CLAUDE ", " ", "anthropic_messages", messages, ""},
+		{" DSH ", "", "responses", responses, ""},
+		{"codex", " Chat_Completions ", "chat", chat, ""},
+		{"dsh", " AnThRoPiC_Messages ", "anthropic_messages", messages, ""},
+		{"codex", " Future ", "", "", `Codex Backend 不支持 wire_api " Future "`},
+		{"dsh", " Future ", "", "", `DSH Backend 不支持 wire_api " Future "`},
+		{"claude", " Chat_Completions ", "", "", claudeErr},
+		{"agy", "responses", "", "", `不支持的 backend："agy"`},
+		{"paper", "responses", "", "", `不支持的 backend："paper"`},
+		{" Other ", " Future ", "", "", `不支持的 backend：" Other "`},
+		{"auto", "responses", "", "", `不支持的 backend："auto"`},
+		{" ", "", "", "", "模型没有配置 backend"},
+	} {
+		t.Run(tc.backend+"/"+tc.wire, func(t *testing.T) {
+			model.Backend, model.WireAPI = tc.backend, tc.wire
+			if err := db.UpsertModel(ctx, model); err != nil {
+				t.Fatal(err)
+			}
+			before, err := db.Model(ctx, model.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/models/"+model.ID+"/health-check", nil, csrf)
+			var payload struct{ Health gateway.ModelHealth }
+			decodeResponse(t, response, &payload)
+			health := payload.Health
+			upstream.mu.Lock()
+			paths := upstream.paths
+			upstream.paths = nil
+			upstream.mu.Unlock()
+			// The handler already wrote the audit, even if a response assertion fails.
+			auditWire := tc.canonical
+			if tc.detail != "" {
+				auditWire = tc.wire
+			}
+			wantAuditWires = append(wantAuditWires, auditWire)
+			if response.StatusCode != http.StatusOK || health.Detail != tc.detail {
+				t.Fatalf("status=%d detail=%q want 200, %q", response.StatusCode, health.Detail, tc.detail)
+			}
+			if tc.detail != "" {
+				if health.Status != "inconclusive" || health.HTTPStatus != 0 || health.Endpoint != "" || len(paths) != 0 {
+					t.Fatalf("rejected combination: health=%+v paths=%v", health, paths)
+				}
+			} else if health.Status != "ok" || health.HTTPStatus != 200 || health.Endpoint != upstream.server.URL+tc.path || len(paths) != 1 || paths[0] != tc.path {
+				t.Fatalf("health=%+v paths=%v want one request to %s", health, paths, tc.path)
+			}
+			after, err := db.Model(ctx, model.ID)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("model changed or unreadable after check: %v", err)
+			}
+		})
+	}
+	audits := modelAuditRows(t, db.DatabasePath(), "model.health_check")
+	if len(audits) != len(wantAuditWires) {
+		t.Fatalf("got %d health audits, want %d", len(audits), len(wantAuditWires))
+	}
+	for i, wire := range wantAuditWires {
+		if got := audits[i]["wire_api"]; got != wire {
+			t.Errorf("audit %d wire_api=%q, want %q", i, got, wire)
+		}
 	}
 }

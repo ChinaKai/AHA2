@@ -170,3 +170,55 @@ func TestProviderWireEditPreservesOmittedProtocol(t *testing.T) {
 		}
 	}
 }
+
+// A legacy wire can still use an existing group. Only provisioning a new
+// group requires a protocol that the runtime understands.
+func TestProviderWireLegacyGroupRepair(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		models map[string]string
+		wantID string
+	}{
+		{"exact", map[string]string{"generic": "", "exact": "repair"}, "exact"},
+		{"fallback", map[string]string{"generic": "", "other": "different"}, "generic"},
+		{"ambiguous", map[string]string{"a": "repair", "b": "repair", "generic": ""}, ""},
+		{"none", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newProviderWireServer(t)
+			ctx := t.Context()
+			now := time.Now().UTC()
+			for id, model := range tc.models {
+				if err := s.store.UpsertEnvGroup(ctx, domain.EnvGroup{
+					ID: id, Name: id, ProviderID: "p", Backend: "codex", Revision: 1,
+					Environment: map[string]string{"OPENAI_MODEL": model}, CreatedAt: now, UpdatedAt: now,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			task, createErr := createProviderDraft(t, s, "codex", "Future")
+			saved, err := s.store.Model(ctx, "repair")
+			if err != nil || saved.WireAPI != "Future" || saved.DefaultEnvGroupID != tc.wantID {
+				t.Fatalf("wire=%q group=%q err=%v", saved.WireAPI, saved.DefaultEnvGroupID, err)
+			}
+			groups, err := s.store.ListEnvGroups(ctx)
+			if err != nil || len(groups) != len(tc.models) {
+				t.Fatalf("group count=%d want %d err=%v", len(groups), len(tc.models), err)
+			}
+			if tc.wantID == "" {
+				if createErr == nil || createErr.Error() != `Codex Backend does not support wire API "future"` || task.RuntimeConfigSnapshotID != "" {
+					t.Fatalf("unexpected draft: snapshot=%q err=%v", task.RuntimeConfigSnapshotID, createErr)
+				}
+				return
+			}
+			if createErr != nil {
+				t.Fatal(createErr)
+			}
+			snapshot, err := s.store.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
+			if err != nil || snapshot.EnvGroupID != tc.wantID || snapshot.ModelID != saved.ID {
+				t.Fatalf("snapshot group=%q model=%q err=%v", snapshot.EnvGroupID, snapshot.ModelID, err)
+			}
+		})
+	}
+}

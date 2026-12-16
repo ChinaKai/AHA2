@@ -748,3 +748,28 @@ func TestCheckModelHealthMissingCredentialIsUnauthorized(t *testing.T) {
 		t.Fatalf("http_status=%d want 0", health.HTTPStatus)
 	}
 }
+
+func TestCheckModelHealthValidationOrder(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: probeRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("validation failure reached the gateway")
+		return nil, nil
+	})}
+	for _, tc := range []struct {
+		backend, wire, model, base, status, detail string
+	}{
+		{"", "Future", "", "", "inconclusive", "模型没有配置 backend"},
+		{" AGY ", "", "", "", "inconclusive", `不支持的 backend：" AGY "`},
+		{"codex", " FutuRe ", "", "", "inconclusive", `Codex Backend 不支持 wire_api " FutuRe "`},
+		{"claude", "chat", "[1m]", "", "inconclusive", "Claude Backend 只支持 anthropic_messages"},
+		{"claude", "", " ", "", "inconclusive", "模型没有配置 wire_model"},
+		{"claude", "", "[1m]", "", "rejected", "模型 ID 去掉 [1m] 后为空，请填写网关实际提供的模型 ID"},
+		{"codex", "", "[1m]", "", "unavailable", "Provider 没有配置 Base URL"},
+		{"dsh", " Chat_Completions ", "m", "https://example.invalid", "unauthorized", "Provider 未配置 API Key"},
+	} {
+		got := CheckModelHealth(t.Context(), client, tc.base, "", "", "auto", tc.backend, tc.model, tc.wire, time.Second)
+		if got.Status != tc.status || got.Detail != tc.detail || got.HTTPStatus != 0 {
+			t.Errorf("backend=%q wire=%q model=%q: got %+v, want %s %q", tc.backend, tc.wire, tc.model, got, tc.status, tc.detail)
+		}
+	}
+}
